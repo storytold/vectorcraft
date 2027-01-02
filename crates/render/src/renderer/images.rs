@@ -593,7 +593,12 @@ impl Renderer {
             return None;
         }
         let bilevel = match of_file {
-            Some(_) => self.stack_file_bilevel(f.doc, shown, embedded, opaque)?,
+            Some(charged) => {
+                let (bilevel, read) = self.stack_file_bilevel(f.doc, shown, embedded, opaque);
+                // The rows below the first one with another color are not read.
+                self.stack_work = self.stack_work.saturating_sub(charged.saturating_sub(read));
+                bilevel?
+            }
             None => images::bilevel(&pm, opaque),
         };
         key.tint = opaque.then_some(images::Tint::OPAQUE);

@@ -300,7 +300,7 @@ fn placed_white_box(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
     }
     let (stage, maps) = rasterize_stage(symbols.document(), n)?;
     let image = placed_white_box(symbols, &stage).or_else(|| white_image_box(symbols, &stage))?;
-    Some(effects::placed_outline(&image, &maps))
+    Some(effects::placed_outline(&image, &effects::drawn_places(&maps)))
 }
 
 /// The box of the image on white that the effects of `n` draw it as, in each place that Transform
@@ -345,8 +345,7 @@ fn image_places(symbols: &SymbolBoxes, n: &Node, rows: Rows) -> Option<(Outline,
 /// Does `map` ([`rasterize_stage`]) place an image? Not when it flattens it to a line or a point,
 /// which leaves nothing to draw.
 pub(crate) fn places(map: Affine) -> bool {
-    let det = map.determinant();
-    det.is_finite() && det.abs() > 1e-12
+    effects::places_image(map)
 }
 
 /// The box the maps of [`rasterize_stage`] take `b` to, all placements together; `None` when each
@@ -901,12 +900,15 @@ fn drawn_art_bounds(symbols: &SymbolBoxes, n: &Node, ran: Option<&Node>, piece: 
     // The art of an image holds the raster effects of its fills and strokes, which spread from the art
     // without them.
     let image = matches!(n.kind, NodeKind::Image(_));
+    // Scale Strokes & Effects changes the width of a stroke, which the art alone holds.
+    let in_art = effects::has_transform_options(n) && !effects::has_painted_effects(n);
     Some(
         items
             .map(|(j, i)| {
                 let r = ran.appearance.items.get(j).unwrap_or(i);
-                let alone = || image.then(|| art_bounds(symbols, &with_plain_item_alone(n, i), piece)).flatten();
-                spread(symbols, &item_raster(ran, r), item_bounds(symbols.document(), n, i).or_else(alone).unwrap_or(b))
+                let alone = || art_bounds(symbols, &with_plain_item_alone(n, i), piece);
+                let own = if in_art { alone() } else { item_bounds(symbols.document(), n, i).or_else(|| image.then(alone).flatten()) };
+                spread(symbols, &item_raster(ran, r), own.unwrap_or(b))
             })
             .fold(b, |acc, r| acc.union(r)),
     )
@@ -1682,15 +1684,31 @@ pub(crate) fn drawn_outline_with(symbols: &SymbolBoxes, n: &Node, rows: Rows) ->
     image_or_stroke_outline(symbols, n, rows).or_else(|| art_outline(symbols, n, rows))
 }
 
-/// [`drawn_outline`] of `n` in a frame that leaves out the view `items`. The images on white in `n` hold
-/// the other guides and template layers.
-pub(crate) fn drawn_outline_in(symbols: &SymbolBoxes, n: &Node, items: ViewItems, rows: Rows) -> Option<Outline> {
+/// [`drawn_outline_with`] of `n` as a Pathfinder operation takes it: without the images on white that
+/// Rasterize effects make of `n` and of the art in it.
+pub(crate) fn cut_outline_with(symbols: &SymbolBoxes, n: &Node, rows: Rows) -> Option<Outline> {
+    if let Some(art) = effects::crop_marks_art(Some(symbols.document()), n) {
+        return cut_outline_with(symbols, art.children()?.first()?, rows);
+    }
+    let stroke = effects::cuts_to_stroke(n).then(|| stroke_outline(symbols, n)).flatten();
+    stroke.or_else(|| art_outline(symbols, n, Rows { images: false, ..rows }))
+}
+
+/// What `outline`, [`drawn_outline_with`] or [`cut_outline_with`], gives for `n` in a frame that leaves out
+/// the view `items`. The images on white in `n` hold the other guides and template layers.
+pub(crate) fn drawn_outline_in(
+    symbols: &SymbolBoxes,
+    n: &Node,
+    items: ViewItems,
+    rows: Rows,
+    outline: fn(&SymbolBoxes, &Node, Rows) -> Option<Outline>,
+) -> Option<Outline> {
     if !holds_view_items(symbols, n, ViewItems::EXPORT) {
-        return drawn_outline_with(symbols, n, rows);
+        return outline(symbols, n, rows);
     }
     let _measuring = items.measure_without();
     // `symbols` keeps the reaches of symbol art with its guides and template layers.
-    drawn_outline_with(&symbols.document().symbol_boxes(), n, rows)
+    outline(&symbols.document().symbol_boxes(), n, rows)
 }
 
 /// [`drawn_image_outline`] of `n`, else the [`stroke_outline`] of a path whose raster effects cut to
@@ -1722,7 +1740,7 @@ pub(crate) fn placed_type_outline_on_pixels(symbols: &SymbolBoxes, n: &Node, gri
         return placed_type_outline_on_pixels(symbols, image, grid, clip);
     }
     let (stage, maps) = rasterize_stage(symbols.document(), n)?;
-    Some(effects::placed_outline(&outline_on_pixels(symbols, &stage, grid, clip)?, &maps))
+    Some(effects::placed_outline(&outline_on_pixels(symbols, &stage, grid, clip)?, &effects::drawn_places(&maps)))
 }
 
 /// [`drawn_outline`] of `n` in an output image with the view and anti-aliasing in `grid`.
@@ -1857,7 +1875,7 @@ fn drawn_places(
     let (stage, maps) = rasterize_stage(symbols.document(), n)?;
     Some(match drawn_places(symbols, &stage, outline) {
         Some((art, inner)) => (art, effects::nested_places(&maps, &inner)),
-        None => (outline(symbols, &stage), maps),
+        None => (outline(symbols, &stage), effects::drawn_places(&maps)),
     })
 }
 

@@ -55,6 +55,7 @@ mod pictures;
 mod text_options;
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1597,9 +1598,25 @@ fn lies_on(symbols: &SymbolBoxes, n: &Arc<Node>, board: Rect) -> bool {
 /// Opens groups and layers in `n` whose clipping paths make copies so they show all their members.
 /// Keeps each path as an ordinary member in place ([`opened_clip`]), or keeps clipping by its region while
 /// `room` holds the copies where an effect places the art by its box. `painted`: whether a layer around `n`
-/// paints its shape. Returns whether any changed.
-fn open_copied_clips(n: &mut Arc<Node>, painted: bool, room: &ClipRoom) -> bool {
-    vectorcraft_render::effects::open_copied_clips(n, painted, room, &|painted, clip| opened_clip(painted, clip))
+/// paints its shape. `paths` gets the paths whose groups and layers open. Returns whether any changed.
+fn open_copied_clips(n: &mut Arc<Node>, painted: bool, room: &ClipRoom, paths: &OpenedPaths) -> bool {
+    vectorcraft_render::effects::open_copied_clips(n, painted, room, &|painted, clip| paths.open(painted, clip))
+}
+
+/// The clipping paths that were opened, by their address. They are held so that no other path takes it.
+#[derive(Default)]
+struct OpenedPaths(RefCell<HashMap<*const Node, Arc<Node>>>);
+
+impl OpenedPaths {
+    /// [`opened_clip`] of `clip`, which is one of these paths from now on.
+    fn open(&self, painted: bool, clip: &Arc<Node>) -> Node {
+        self.0.borrow_mut().insert(Arc::as_ptr(clip), clip.clone());
+        opened_clip(painted, clip)
+    }
+
+    fn holds(&self, clip: &Node) -> bool {
+        self.0.borrow().contains_key(&std::ptr::from_ref(clip))
+    }
 }
 
 /// Clipping path `clip` to measure as an ordinary member once it is open: without its copies, unless it paints
@@ -1618,6 +1635,8 @@ struct OpenedClips {
     opened: Document,
     /// What the regions of clipping paths in the objects placed can still be made of.
     room: ClipRoom,
+    /// The clipping paths opened in them so far.
+    paths: OpenedPaths,
 }
 
 impl OpenedClips {
@@ -1627,8 +1646,9 @@ impl OpenedClips {
         doc.layers = layers.to_vec();
         let before = doc.with_placed_art().into_owned();
         let room = ClipRoom::new(vectorcraft_doc::live::max_generated());
-        let opened = vectorcraft_render::effects::layers_with_open_clips(&before, layers, &room, &|painted, clip| opened_clip(painted, clip));
-        Self { before, opened, room }
+        let paths = OpenedPaths::default();
+        let opened = vectorcraft_render::effects::layers_with_open_clips(&before, layers, &room, &|painted, clip| paths.open(painted, clip));
+        Self { before, opened, room, paths }
     }
 }
 
@@ -1657,13 +1677,14 @@ impl PlacementMeasure {
 
     /// Whether the bounds of the `framed` objects were measured with a clip open.
     fn approximates(&self, framed: Vec<Arc<Node>>) -> bool {
-        self.clips.as_ref().is_some_and(|clips| vectorcraft_render::encode::shows_copied_clip(&clips.before, framed))
+        let shows = |clips: &OpenedClips| vectorcraft_render::encode::shows_copied_clip(&clips.before, framed, &|clip| clips.paths.holds(clip));
+        self.clips.as_ref().is_some_and(shows)
     }
 
     fn art(&self, n: &Arc<Node>, painted: bool) -> Arc<Node> {
         let Some(clips) = &self.clips else { return n.clone() };
         let mut art = n.clone();
-        open_copied_clips(&mut art, painted, &clips.room);
+        open_copied_clips(&mut art, painted, &clips.room, &clips.paths);
         art
     }
 }
@@ -3508,6 +3529,15 @@ mod tests {
         let placed = |cropped| on_artboard_with_clip_limit(&symbols, &doc.layers, board, cropped, true);
         assert_eq!(placed(false), (vec![group.clone()], Some(extent), true));
         assert_eq!(placed(true), (vec![group], None, false));
+
+        // Below an effect that places the art by its box the group keeps clipping, by the outline of its path.
+        let mut doc = doc.clone();
+        let layer = &mut doc.layers[0];
+        let halved = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"scaleH": 50}), visible: true };
+        Arc::make_mut(&mut Arc::make_mut(layer).children_mut().unwrap()[0]).appearance.effects.push(halved);
+        let board = Rect::new(0.0, 0.0, 100.0, 10.0);
+        let (art, _, opened) = on_artboard_with_clip_limit(&doc.symbol_boxes(), &doc.layers, board, false, true);
+        assert_eq!((art.len(), opened), (1, false));
     }
 
     /// Opening a marked clipping path keeps its fill, the copies that the fill paints and its place among the
@@ -3547,7 +3577,7 @@ mod tests {
             assert_eq!(placed(true), (vec![group.clone()], None, false), "{board:?}");
         }
         let mut measured = Arc::new(group);
-        assert!(open_copied_clips(&mut measured, false, &ClipRoom::new(100)));
+        assert!(open_copied_clips(&mut measured, false, &ClipRoom::new(100), &OpenedPaths::default()));
         assert!(!measured.clips());
         let members = measured.children().unwrap();
         assert_eq!(members.iter().map(|n| n.id).collect::<Vec<_>>(), order);
@@ -3571,7 +3601,7 @@ mod tests {
             let mut outer = Node::group(NodeId(3), vec![Arc::new(group)]);
             outer.appearance = around.clone().into();
             let mut outer = Arc::new(outer);
-            assert!(open_copied_clips(&mut outer, false, &ClipRoom::new(100)));
+            assert!(open_copied_clips(&mut outer, false, &ClipRoom::new(100), &OpenedPaths::default()));
             let group = &outer.children().unwrap()[0];
             assert_eq!(group.children().unwrap()[0].appearance.effects, kept);
         }

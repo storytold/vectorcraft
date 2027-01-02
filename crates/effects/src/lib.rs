@@ -184,10 +184,10 @@ pub use placed_image::PlacedImage;
 pub use placement::{ShownGradients, fits_gradients_otherwise, keeps_fit, piece_look, pinned_gradient_item, pinned_shape_appearance};
 pub use raster::{
     GAUSSIAN_BLUR_MAX_RADIUS, MAX_IMAGE_DRAWS, OutlinePlacements, PixelGrid, RASTERIZE, RasterFx, Rasterize, SHADOW_MAX_OFFSET, below_only_from,
-    blend_mode, changes_pixels, color_param, drawn_rasterize, effect_mode, follow_items, has_raster_effects, item_effects_in,
+    blend_mode, changes_pixels, color_param, drawn_places, drawn_rasterize, effect_mode, follow_items, has_area, has_raster_effects, item_effects_in,
     item_paints_without_input, members_outline, nested_places, outline_in_places, outset, over_art_without_frame, paints_with_mode,
-    paints_without_art, paints_without_input, pin_transforms, pixels_blend, placed_outline, raster_effects, raster_effects_draw, raster_effects_of,
-    raster_fx_below, rasterize_stage, stage_maps, staged, valid_stored_raster_effects, white_image_outline, without_geometry,
+    paints_without_art, paints_without_input, pin_transforms, pixels_blend, placed_outline, places_image, raster_effects, raster_effects_draw,
+    raster_effects_of, raster_fx_below, rasterize_stage, stage_maps, staged, valid_stored_raster_effects, white_image_outline, without_geometry,
 };
 pub use reshape::FittedGradients;
 pub use reshape::PendingRowEffects;

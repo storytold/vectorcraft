@@ -112,12 +112,14 @@ pub(super) fn outline_node(art: &Node, (outline, rule): (BezPath, FillRule)) -> 
 }
 
 impl Renderer {
-    /// The kept region of all that art `a` paints, for the raster effects around it in frame `f`. If
-    /// `grid` is set, its type follows that grid and the grids of members drawn on their own pixels.
-    /// Rasterize images on white contribute their boxes at any edge smoothing ([`Self::white_image`]).
+    /// The kept region of all that art `a` paints, for the raster effects around it in frame `f`, without the
+    /// guides and template layers that the frame leaves out. If `grid` is set, its type follows that grid and
+    /// the grids of members drawn on their own pixels. Rasterize images on white contribute their boxes at
+    /// any edge smoothing ([`Self::white_image`]).
     pub(crate) fn painted_region(&mut self, f: &Frame, a: &Arc<Node>, grid: Option<(Affine, AntiAlias)>) -> Option<Arc<(BezPath, FillRule)>> {
         let doc = f.doc;
-        if !paints_past_clip(a) {
+        let undrawn = ViewItems::left_out(f.opts);
+        if !paints_past_clip(a) && !fx::holds_view_items(f.symbols, a, undrawn) {
             return self.clip_on_grid(doc, a, grid);
         }
         let symbols = doc.symbol_boxes();
@@ -132,7 +134,8 @@ impl Renderer {
         // Without type on whole pixels, the region is the same in every view.
         let grid = grid.unwrap_or((Affine::IDENTITY, AntiAlias::None));
         // White image boxes depend on the raster resolution, visible guides and templates, and dash setting.
-        let key = (art_in_view(a, grid.0), raster_ppi_bits(&symbols), ViewItems::left_out(f.opts), f.opts.solid_dashes);
+        // The type of a symbol depends on whether an image over the limits is drawn in bands.
+        let key = (art_in_view(a, grid.0), raster_ppi_bits(&symbols), undrawn, f.opts.solid_dashes, self.draws_bands(f));
         if let Some((node, region, fallback, inlines, anti_alias, drawn)) = self.painted_clips.get(&key, self.stamp)
             && std::ptr::eq(node.as_ptr(), Arc::as_ptr(a))
             && inlines.hold_in(doc)
@@ -326,9 +329,10 @@ impl Renderer {
         if !drawn_as_art {
             return None;
         }
+        let outline = if snap.cut { fx::cut_outline_with } else { fx::drawn_outline_with };
         self.shown_outline(snap, art, |symbols, art| match snap.frame {
-            Some(f) => fx::drawn_outline_in(symbols, art, ViewItems::left_out(f.opts), snap.rows),
-            None => fx::drawn_outline_with(symbols, art, snap.rows),
+            Some(f) => fx::drawn_outline_in(symbols, art, ViewItems::left_out(f.opts), snap.rows, outline),
+            None => outline(symbols, art, snap.rows),
         })
     }
 
@@ -341,7 +345,7 @@ impl Renderer {
         if !snap.painted || snap.cut || !snap.rows.images || !(rasterizes_on_white(art) || outlined()) {
             return None;
         }
-        let undrawn = snap.frame.map_or_else(|| ViewItems::now().unwrap_or(ViewItems::EXPORT), |f| ViewItems::left_out(f.opts));
+        let undrawn = snap.undrawn();
         if undrawn.hold(art) {
             return None;
         }

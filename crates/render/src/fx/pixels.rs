@@ -1763,9 +1763,13 @@ impl Renderer {
                     }
                 }
                 RasterFx::Pixel(p) => {
-                    // An image on its own grid is drawn with soft edges whatever the edges of its source.
+                    // An image on its own grid can be drawn with soft edges whatever the edges of its source.
+                    let composed = match (&grid, chain.first()) {
+                        (SourceGrid::Image(..) | SourceGrid::Composed, Some(RasterFx::Rasterize(r))) => r.composes_soft(space),
+                        _ => own_pixels,
+                    };
                     let softened = |fx: &&RasterFx| matches!(fx, RasterFx::Rasterize(r) if r.softens_edges(space));
-                    let soft = source_anti_alias || own_pixels || chain.iter().take(i).any(softened);
+                    let soft = source_anti_alias || composed || chain.iter().take(i).any(softened);
                     filter_art(p, pm.data_as_u8_slice_mut(), (wz, hz), space, tight, effects::ArtBounds { rect: before, soft });
                 }
                 RasterFx::Rasterize(r) => {

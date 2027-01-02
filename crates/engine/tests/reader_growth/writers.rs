@@ -857,6 +857,28 @@ fn clips_in_unused_symbols_do_not_make_a_size_approximate() {
     let layer = d.default_layer().unwrap();
     d.insert(Some(layer), 1, shown).unwrap();
     assert_eq!(opened(&d), (true, 1));
+
+    // Below an effect that places the art by its box a group keeps clipping: by its path when that is painted,
+    // and by the outline of a path without paint.
+    let halved = || Effect { id: "distort.transform".into(), params: json!({"scaleH": 50}), visible: true };
+    let black = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    for (what, look, effects, count) in [
+        ("an open clip", black(), vec![], 1),
+        ("a painted path", black(), vec![halved()], 0),
+        ("the outline of a path", Appearance::default(), vec![halved()], 0),
+    ] {
+        let d = holding(|d| {
+            let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+            clip.appearance.effects.push(copying(4));
+            clip.set_clipping_path(true);
+            let members = vec![clip, square(d, 0)];
+            let mut n = group(d, members);
+            n.set_clips(true);
+            n.appearance.effects = effects;
+            n
+        });
+        assert_eq!(opened(&d), (true, count), "{what}");
+    }
 }
 
 /// The layer records of a PSD draw the art of the layers again. A document whose clipping path copies fit

@@ -93,6 +93,13 @@ impl<'a, 'd> Snapping<'a, 'd> {
             left,
         }
     }
+
+    /// The guides and template layers that the drawing leaves out: those of [`Self::frame`], or without one
+    /// those of the measurement on this thread, or of output.
+    pub(super) fn undrawn(&self) -> crate::view_items::ViewItems {
+        use crate::view_items::ViewItems;
+        self.frame.map_or_else(|| ViewItems::now().unwrap_or(ViewItems::EXPORT), |f| ViewItems::left_out(f.opts))
+    }
 }
 
 /// The members of group or layer `n` whose type shapes the outline of `n`, with their places in it:
@@ -989,7 +996,8 @@ impl Renderer {
     /// inline graphics of the type have their bounds resolved, as they need not be in `source`, the art
     /// that is drawn. A member in [`Snapping::grids`] takes its view and edge smoothing from there, also
     /// one that its own Rasterize effect draws. With [`Snapping::painted`], all that the art paints is in
-    /// it, outside its clipping paths ([`Self::painted_object`]).
+    /// it, outside its clipping paths ([`Self::painted_object`]), and the guides and template layers that the
+    /// drawing leaves out are hidden ([`Snapping::undrawn`]).
     pub(super) fn snapped_type(&mut self, snap: &mut Snapping, (art, source): (&Node, &Arc<Node>), grid: (Affine, AntiAlias)) -> Option<Node> {
         if snap.painted && snap.slice_cells.is_some_and(|cells| cells.contains(&Arc::as_ptr(source))) {
             return self.slice_cell_shape(snap, (art, source), grid);
@@ -1012,7 +1020,14 @@ impl Renderer {
         let mut snapped: Option<Node> = None;
         let clip = art.clipping_path_index();
         let cuts = effects::cuts_members(art);
+        let undrawn = snap.undrawn();
         for ((i, c), (_, drawn)) in shaping_members(art).zip(shaping_members(source)) {
+            if snap.painted && clip != Some(i) && undrawn.hold(c) {
+                if let Some(slot) = snapped.get_or_insert_with(|| art.clone()).children_mut().and_then(|members| members.get_mut(i)) {
+                    Arc::make_mut(slot).visible = false;
+                }
+                continue;
+            }
             let (painted, cut) = (snap.painted, snap.cut);
             snap.painted = painted && clip != Some(i);
             snap.cut = cut || cuts;
@@ -2478,6 +2493,8 @@ impl Renderer {
     fn offscreen_bounds_of_all(&mut self, f: &Frame, nodes: &[Arc<Node>]) -> Option<Rect> {
         let mut all: Option<Rect> = None;
         for n in nodes {
+            // A layer is measured in the mode its Layer Options draw it in ([`Self::draw_node`]).
+            let _mode = self.layer_mode(f).inside(n).map(LayerMode::enter);
             let bounds = self.offscreen_bounds_of(f, n)?;
             all = Some(all.map_or(bounds, |b| b.union(bounds)));
         }

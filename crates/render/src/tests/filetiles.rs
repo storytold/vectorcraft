@@ -262,6 +262,23 @@ fn a_warp_piece_reads_its_tiles_without_a_prepass() {
     assert_eq!(image_decodes() - decodes, 2);
 }
 
+/// Nothing is read of the file of a hidden image in a shown piece.
+#[test]
+fn a_hidden_image_in_a_warp_piece_reads_no_tiles() {
+    let mut d = document(pattern(29));
+    clip_warp_piece(&mut d, Rect::new(150.0, 150.0, 280.0, 280.0));
+    let image = d.layers[0].children().unwrap()[0].children().unwrap()[1].id;
+    let reads = |d: &Document| {
+        let before = image_decodes();
+        view(d, 1.0, 160, &hard_pixels());
+        image_decodes() - before
+    };
+    d.node_mut(image).unwrap().visible = false;
+    assert_eq!(reads(&d), 0);
+    d.node_mut(image).unwrap().visible = true;
+    assert_ne!(reads(&d), 0, "the piece is in view");
+}
+
 /// Wraps the image in a clipping group marked as a warp piece and enables Outline images.
 fn clip_warp_piece(d: &mut Document, bounds: Rect) {
     d.setup.outline_images = true;
@@ -328,6 +345,22 @@ fn stacked_images_past_the_limit_are_made_from_their_own_pixels() {
         };
         assert!(drawn(0.5, 450), "opaque {opaque}: halved");
         assert!(drawn(1.5, 900), "opaque {opaque}: enlarged");
+    }
+}
+
+/// Finding whether a stack is black and white takes the rows it reads from the frame's budget: one row of an
+/// image that has a color in it, and all rows of black and white images.
+#[test]
+fn a_bilevel_scan_of_a_stack_charges_for_the_rows_it_reads() {
+    let (row, file) = (u64::from(SIDE), u64::from(SIDE).pow(2));
+    let opts = RenderOptions { background: Some([255; 4]), ..hard_pixels() };
+    for (what, below, above, work) in [("colors", pattern(27), pattern(28), row), ("black and white", plate(67), plate(68), 2 * file)] {
+        let mut d = document(below);
+        stacked_with(&mut d, above, false);
+        let mut r = Renderer::new();
+        r.set_stack_budget(u64::MAX);
+        with_allowance(ALLOWANCE, || r.render(&d, 100, 100, Affine::scale(1.5), &opts));
+        assert_eq!(r.stack_work(), work, "{what}");
     }
 }
 
@@ -1198,7 +1231,9 @@ fn tiles_with_rows_between_them_are_read_together() {
     };
     let (rows, made) = read(&file);
     assert_eq!(rows, u64::from(height));
-    for (tile, top) in made.expect("read").iter().zip([0, 2 * images::TILE]) {
+    let tiles = made.expect("read");
+    assert_eq!(tiles.len(), 2, "a tile for each one wanted");
+    for (tile, top) in tiles.iter().zip([0, 2 * images::TILE]) {
         let c = tile.sample(3, 60);
         assert_eq!([c.r, c.g, c.b], color(3, top + 60, 51));
     }
