@@ -214,7 +214,8 @@ fn a_luminosity_mask_in_an_alpha_mask_chooses_the_color_mode_where_it_is_used_ag
     use super::import_fidelity::stream;
     let luminosity = first_extra(1);
     let masked = luminosity + 1;
-    let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group << /S /Transparency /CS /DeviceCMYK >>";
+    // The reader gives the CMYK colors of a luminosity mask as grays when the group of its form is in CMYK.
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group << /S /Transparency /CS /DeviceRGB >>";
     let state = |name: &str, kind: &str, form: usize| format!("/{name} << /SMask << /Type /Mask /S /{kind} /G {form} 0 R >> >>");
     let inner = state("G1", "Luminosity", luminosity);
     let gray = "0.5 g 0 0 100 50 re f";

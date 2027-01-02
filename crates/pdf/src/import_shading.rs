@@ -711,7 +711,7 @@ fn tint_axes(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&[String
 /// (leaving [`AVERAGE_EVALUATIONS`] for [`function_average`]).
 fn function_sweep(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&[String]>, budget: &FunctionBudget) -> Option<GradientPaint> {
     let (_, domain) = function_domain(sp)?;
-    if let Some(g) = sweep_over(sp, domain, colors, inks, budget) {
+    if let Some(g) = sweep_over(sp, domain, None, colors, inks, budget) {
         return Some(g);
     }
     let ShadingType::FunctionBased { matrix, .. } = sp.shading.shading_type.as_ref() else { return None };
@@ -723,14 +723,18 @@ fn function_sweep(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&[S
     }
     // The perpendicular scale of each edge offset is the area scale divided by the scale along the edge.
     let cutoff = |edge_scale: f64| (f64::from(SLIVER) * edge_scale / det) as f32;
-    let without = without_slivers(domain, cutoff(c.hypot(d)), cutoff(a.hypot(b)));
-    if without == domain { None } else { sweep_over(sp, without, colors, inks, budget) }
+    let cutoffs = [cutoff(c.hypot(d)), cutoff(a.hypot(b))];
+    let without = without_slivers(domain, cutoffs);
+    if without == domain { None } else { sweep_over(sp, without, Some(cutoffs), colors, inks, budget) }
 }
 
-/// [`function_sweep`] read over `domain`, the shading's own or one without its slivers.
+/// [`function_sweep`] read over `domain`, the shading's own or one without its slivers. `cutoffs` are the widths along x
+/// and y up to which a strip counts as a sliver, for a domain without them: each test ray is also read close to the origin
+/// ([`CLOSE_TO_ORIGIN`]) there, except within those widths or [`BESIDE_AXIS`] of the axes.
 fn sweep_over(
     sp: &ShadingPattern,
     domain: [f32; 4],
+    cutoffs: Option<[f32; 2]>,
     colors: &mut Colors<'_>,
     inks: Option<&[String]>,
     budget: &FunctionBudget,
@@ -748,8 +752,9 @@ fn sweep_over(
     // Where the ray at angle `a` runs through the domain (from that circle around the origin).
     let ray = |a: f32| ray_in_domain(a, domain).map(|(near, far)| if around { (inner, far) } else { (near, far) });
     // Along each test ray (off round angles), the color near where it enters the domain, halfway
-    // through and near where it leaves is the same. Outside, the first is a little way in, off the
-    // origin when the domain's edge runs through it.
+    // through and near where it leaves is the same. Around the origin, the first is on the circle or
+    // beside the y axis, whichever is farther out. Outside, it is a little way in, off the origin when
+    // the domain's edge runs through it.
     let mut first = None;
     let mut turns = false;
     let mut lost_tints = false;
@@ -758,10 +763,13 @@ fn sweep_over(
         let a = a0 + (a1 - a0) * grid_at(i);
         let (dx, dy) = (a.cos(), a.sin());
         let (near, far) = ray(a)?;
+        let near = if around { near.max(BESIDE_AXIS / dx.abs()).min(0.25 * far) } else { near };
         let at = |f: f32| near + (far - near) * f;
         let (c, tints) = sample(at(enter) * dx, at(enter) * dy)?;
-        // Around the origin, the stops are read at the last of these.
-        for r in [at(0.5), at(0.9), 0.25 * far].into_iter().take(if around { 3 } else { 2 }) {
+        let apart = |r: &f32, [w, h]: [f32; 2]| (r * dx).abs() > w.max(BESIDE_AXIS) && (r * dy).abs() > h.max(BESIDE_AXIS);
+        let close = CLOSE_TO_ORIGIN.map(at).into_iter().filter(|r| cutoffs.is_some_and(|c| apart(r, c)));
+        // Around the origin, the stops are read at the last of the first three.
+        for r in [at(0.5), at(0.9), 0.25 * far].into_iter().take(if around { 3 } else { 2 }).chain(close) {
             let (rgb, other) = sample(r * dx, r * dy)?;
             if !same_rgb(rgb, c) {
                 return None;
@@ -897,9 +905,17 @@ const SWEEP_SEAM: f32 = 1e-4;
 /// the colors along a ray in a strip that narrow can all differ.
 const SLIVER: f32 = 1e-2;
 
-/// Move each domain edge onto the origin if its offset is below the cutoff and a hundredth of the
-/// domain size along that axis.
-fn without_slivers([x0, x1, y0, y1]: [f32; 4], x_cutoff: f32, y_cutoff: f32) -> [f32; 4] {
+/// How far from the y axis [`function_sweep`] starts to compare colors around the origin, in units of the shading's space.
+/// PDF export writes one angle for all the points within 0.0001 of that axis, where a division has no result.
+const BESIDE_AXIS: f32 = 2e-4;
+
+/// Where [`function_sweep`] also compares the colors along a ray in a domain without its slivers, as fractions of the way
+/// across the domain: art around the origin can end before the first of the other points, a twentieth of the way out.
+const CLOSE_TO_ORIGIN: [f32; 3] = [0.0125, 0.003, 0.0008];
+
+/// Move each domain edge onto the origin if its offset is below the cutoff along that axis and a hundredth of the
+/// domain size along it.
+fn without_slivers([x0, x1, y0, y1]: [f32; 4], [x_cutoff, y_cutoff]: [f32; 2]) -> [f32; 4] {
     let moved = |v: f32, cutoff: f32, size: f32| if v.abs() < cutoff.min(size * 0.01) { 0.0 } else { v };
     [moved(x0, x_cutoff, x1 - x0), moved(x1, x_cutoff, x1 - x0), moved(y0, y_cutoff, y1 - y0), moved(y1, y_cutoff, y1 - y0)]
 }
