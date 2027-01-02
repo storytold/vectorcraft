@@ -3355,6 +3355,25 @@ fn ai_saves_report_nested_placement_refusals_in_legacy_and_editing_art() {
         ("legacy", json!({"format": "ai", "aiVersion": "7", "range": "2"})),
         ("editing-only", json!({"format": "ai", "pdfCompatible": false, "editingData": true})),
     ] {
+        if kind == "editing-only" {
+            // The private AI writer cannot keep a styled group of direct placed
+            // documents. A group of symbol instances is supported; its symbol
+            // reads the same card, so the look must sample the same 4100 nested
+            // placements while making its shadow, not merely write the links.
+            use craft_geom::Affine;
+            use std::sync::Arc;
+            use vectorcraft_doc::Symbol;
+
+            let d = Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+            let group = d.layers[0].children().unwrap()[1].id;
+            let mut card = Node::clone(&d.node(group).unwrap().children().unwrap()[0]);
+            card.id = d.alloc_id();
+            let name = "Linked card";
+            d.symbols.push(Symbol { name: name.into(), art: Arc::new(card), dynamic: false });
+            for child in d.node_mut(group).unwrap().children_mut().unwrap() {
+                *child = Arc::new(Node::new(child.id, NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY }));
+            }
+        }
         let before = vectorcraft_render::refused_placed_expansions();
         let result = host.execute("file.saveCopy", &options).unwrap();
         assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "{kind} editing artwork reached the drawing limit");

@@ -13024,12 +13024,11 @@ fn shadow_and_art_share_the_placement_limit_and_keep_large_footprints() {
     let _serial = serial();
     for count in [1, 129] {
         let key = format!("placement-budget-shadow-reuse-{count}");
-        let mut d = doc_with(&key, format!("wide {count}").as_bytes());
-        d.node_mut(vectorcraft_doc::NodeId(50)).unwrap().appearance.effects.push(Effect {
-            id: "stylize.dropShadow".into(),
-            params: json!({"x": 5, "y": 5, "blur": 2, "opacity": 75}),
-            visible: true,
-        });
+        // A raster effect directly on a placed file first expands its live art.
+        // Putting it on the surrounding group keeps the nested file draws live,
+        // so this exercises the renderer's repeated-draw placement allowance.
+        let d =
+            in_group(doc_with(&key, format!("wide {count}").as_bytes()), ("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 2, "opacity": 75})));
         let d = d.with_placed_art();
         let opts = RenderOptions { progressive_placed: false, background: None, artboards: false, ..Default::default() };
         let limit = PLACEMENT_LIMIT.replace(count);
@@ -13054,11 +13053,12 @@ fn repeated_ink_effect_with_nested_placement_keeps_its_raster() {
     use crate::placed_document::{EXPANDED, PLACEMENT_LIMIT};
     use crate::tests::placed_document::{doc_with, serial};
     let _serial = serial();
-    let mut d = doc_with("placement-budget-cmyk-reuse", b"wide 1");
+    // Keep the placed object itself live in the raster's source, rather than
+    // making outline art of it before either ink plane draws.
+    let mut d = in_group(doc_with("placement-budget-cmyk-reuse", b"wide 1"), ("sketch.tornEdges", json!({})));
     d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
-    let n = d.node_mut(vectorcraft_doc::NodeId(50)).unwrap();
-    n.opacity = 0.6;
-    n.appearance.effects.push(Effect { id: "sketch.tornEdges".into(), params: json!({}), visible: true });
+    let root = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(root).unwrap().opacity = 0.6;
     let d = d.with_placed_art();
     let opts = RenderOptions { progressive_placed: false, background: None, artboards: false, ..Default::default() };
     let limit = PLACEMENT_LIMIT.replace(1);
