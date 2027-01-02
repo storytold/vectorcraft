@@ -9395,6 +9395,60 @@ fn join_by_ids_removes_the_joined_paths_and_their_empty_compound_path() {
     assert_eq!(s.doc().unwrap().doc, before);
 }
 
+/// A join that takes the last paths of a compound path inside another compound path removes the inner one, and the
+/// outer one too when it has no other member. The same goes for a stroke that connects two paths.
+#[test]
+fn a_join_removes_each_compound_path_that_it_leaves_empty() {
+    for (join, single) in [("three paths", false), ("nearest ends", true), ("given ends", true), ("stroke", true)] {
+        for kept in [false, true] {
+            let mut s = session();
+            let compound = |s: &mut Session, members: [NodeId; 2]| {
+                s.select(|_, sel| sel.set(members)).unwrap();
+                s.execute("object.compoundPath.make", &json!({})).unwrap();
+                s.doc().unwrap().doc.parent_of(members[0]).unwrap()
+            };
+            let p = line(&mut s, 20.0, 0.0, 30.0, 0.0);
+            let others = [line(&mut s, 0.0, 100.0, 10.0, 100.0), line(&mut s, 20.0, 100.0, 30.0, 100.0)];
+            let outer = compound(&mut s, others);
+            let (q, r) = (line(&mut s, 40.0, 0.0, 50.0, 0.0), line(&mut s, 0.0, 0.0, 10.0, 0.0));
+            let inner = compound(&mut s, [q, r]);
+            s.edit("Nest", |d, _| {
+                let taken = d.remove_many(&[inner])?;
+                d.insert(Some(outer), 1, (*taken[0]).clone())?;
+                if single {
+                    d.remove(r)?;
+                }
+                if !kept {
+                    d.remove_many(&others)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let before = s.doc().unwrap().doc.clone();
+            assert_eq!([before.parent_of(q), before.parent_of(inner)], [Some(inner), Some(outer)]);
+
+            let (command, params) = match join {
+                "three paths" => ("path.join", json!({"ids": [p.0, q.0, r.0]})),
+                "nearest ends" => ("path.join", json!({"ids": [p.0, q.0]})),
+                "given ends" => ("path.join", json!({"ids": [p.0, q.0], "ends": ["last", "first"]})),
+                _ => (
+                    "path.freehand",
+                    json!({"points": [[30, 0], [35, 3], [40, 0]], "extend": {"id": p.0, "end": "end"}, "connect": {"id": q.0, "end": "start"}}),
+                ),
+            };
+            s.execute(command, &params).unwrap();
+            let case = format!("{join}, the outer compound path has other members: {kept}");
+            let d = &s.doc().unwrap().doc;
+            assert_eq!([q, r, inner, outer].map(|id| d.node(id).is_some()), [false, false, false, kept], "{case}");
+            let left: Vec<NodeId> = d.node(outer).and_then(|n| n.children()).into_iter().flatten().map(|n| n.id).collect();
+            assert_eq!(left, if kept { others.to_vec() } else { vec![] }, "{case}");
+            assert_eq!(path(&s, p).bounds().unwrap().x1, 50.0, "{case}: the path of the compound path is joined on");
+            s.undo().unwrap();
+            assert_eq!(s.doc().unwrap().doc, before, "{case}");
+        }
+    }
+}
+
 /// With one id, `subpaths` names the two subpaths to join, or one twice to close it; `ends` joins
 /// the ends asked for when the path has exactly two open subpaths.
 #[test]

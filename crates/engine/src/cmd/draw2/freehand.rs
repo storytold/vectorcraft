@@ -7,6 +7,7 @@ use super::{
     Anchor, Appearance, BTreeSet, Cap, Color, Document, EngineError, FillRule, Join, NewArt, Node, NodeId, NodeKind, Paint, PathData, Point, Result,
     Selection, Session, SimplifyOptions, SubPath, Value, bad, insert_look, json, number_or, object_param, po, remove_each, str_param, switch_or,
 };
+use crate::cmd::path::remove_joined;
 use vectorcraft_brush::Variation;
 
 // ---------- Pencil / Paintbrush ----------
@@ -801,13 +802,9 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
                     o.subpaths.remove(*osi);
                 }
                 if o.is_empty() {
-                    let holder = brush_target(d, *other);
-                    d.remove(*other)?;
                     sel.remove(*other);
-                    // The path was the only one of its compound path.
-                    if holder != *other && d.node(holder).and_then(Node::children).is_some_and(|c| c.is_empty()) {
-                        d.remove(holder)?;
-                        sel.remove(holder);
+                    for compound in remove_joined(d, *other)? {
+                        sel.remove(compound);
                     }
                 }
                 // Direct-selected anchors and segments, and the key anchor, of the subpaths after the

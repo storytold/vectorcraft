@@ -2255,7 +2255,30 @@ pub(crate) fn forget_lost_points(sel: &mut Selection, id: NodeId, subs: &[SubPat
 
 /// The compound path enclosing `id`, or `id` itself if it is not inside a compound path.
 pub(crate) fn compound_or_self(d: &Document, id: NodeId) -> NodeId {
-    d.parent_of(id).filter(|p| matches!(d.node(*p).map(|n| &n.kind), Some(NodeKind::Compound { .. }))).unwrap_or(id)
+    compound_around(d, id).unwrap_or(id)
+}
+
+/// The compound path that `id` is a member of.
+pub(super) fn compound_around(d: &Document, id: NodeId) -> Option<NodeId> {
+    d.parent_of(id).filter(|p| matches!(d.node(*p).map(|n| &n.kind), Some(NodeKind::Compound { .. })))
+}
+
+/// Remove those of the compound paths `compounds` that have no members, and each compound path around them that
+/// this leaves with none. Returns the removed ones.
+pub(super) fn remove_empty_compounds(d: &mut Document, mut compounds: BTreeSet<NodeId>) -> Result<Vec<NodeId>> {
+    let mut removed = vec![];
+    while !compounds.is_empty() {
+        let empty: Vec<NodeId> =
+            compounds.into_iter().filter(|id| d.node(*id).and_then(Node::children).is_some_and(|members| members.is_empty())).collect();
+        compounds = empty.iter().filter_map(|id| compound_around(d, *id)).collect();
+        match empty.as_slice() {
+            [] => break,
+            [id] => drop(d.remove(*id)?),
+            _ => drop(d.remove_many(&empty)?),
+        }
+        removed.extend(empty);
+    }
+    Ok(removed)
 }
 
 /// The open member paths of a compound path, or its first child if none are open.
@@ -3267,13 +3290,12 @@ fn store_joined(d: &mut Document, open_subs: &[(NodeId, usize)], merged: SubPath
             });
         } else {
             empty.push(id);
-            compounds.extend(Some(compound_or_self(d, id)).filter(|compound| *compound != id));
+            compounds.extend(compound_around(d, id));
         }
     }
-    // Removing a compound path can leave the compound path around it empty.
-    while !empty.is_empty() {
+    if !empty.is_empty() {
         d.remove_many(&empty)?;
-        empty = compounds.iter().copied().filter(|id| d.node(*id).and_then(Node::children).is_some_and(|members| members.is_empty())).collect();
+        remove_empty_compounds(d, compounds)?;
     }
     let before = gone.get(&first).map_or(0, |subs| subs.range(..si).count());
     Ok((first, si - before))
@@ -3320,15 +3342,12 @@ pub(super) fn join_step(s: &mut Session, label: &str, ids: &[NodeId], f: impl Fn
     })
 }
 
-/// Remove path `id`, whose last subpath was joined to another path, and its compound path when `id` was
-/// the only member.
-pub(super) fn remove_joined(d: &mut Document, id: NodeId) -> Result<()> {
-    let holder = compound_or_self(d, id);
+/// Remove path `id`, whose last subpath was joined to another path, and the compound paths around it that
+/// this leaves empty. Returns the removed compound paths.
+pub(super) fn remove_joined(d: &mut Document, id: NodeId) -> Result<Vec<NodeId>> {
+    let compound = compound_around(d, id);
     d.remove(id)?;
-    if holder != id && d.node(holder).and_then(Node::children).is_some_and(|members| members.is_empty()) {
-        d.remove(holder)?;
-    }
-    Ok(())
+    remove_empty_compounds(d, compound.into_iter().collect())
 }
 
 /// Join path `b` into path `a` along the specified subpaths and orientations.
@@ -3881,15 +3900,8 @@ fn remove_path_parts(
             .collect();
         let clipped = super::edit::clipped_ancestors(d, whole_ids.iter().chain(sel.keys()).chain(segments.keys()).copied());
         // The compound paths that hold a deleted object; one left with no members goes too, unless `keepEmpty`.
-        let compounds: BTreeSet<NodeId> = if keep_empty {
-            BTreeSet::new()
-        } else {
-            whole_ids
-                .iter()
-                .chain(sel.keys())
-                .filter_map(|id| d.parent_of(*id).filter(|p| matches!(d.node(*p).map(|n| &n.kind), Some(NodeKind::Compound { .. }))))
-                .collect()
-        };
+        let compounds: BTreeSet<NodeId> =
+            if keep_empty { BTreeSet::new() } else { whole_ids.iter().chain(sel.keys()).filter_map(|id| compound_around(d, *id)).collect() };
         if !whole_ids.is_empty() {
             d.remove_many(&whole_ids)?;
         }
@@ -3945,15 +3957,7 @@ fn remove_path_parts(
             }
         }
         emptied.finish(d)?;
-        // A compound path left empty by an inner one that went is checked again after it.
-        let mut compounds = compounds;
-        while let Some(p) = compounds.pop_first() {
-            if d.node(p).is_some_and(|n| n.children().is_some_and(|c| c.is_empty())) {
-                let up = d.parent_of(p).filter(|u| matches!(d.node(*u).map(|n| &n.kind), Some(NodeKind::Compound { .. })));
-                d.remove(p)?;
-                compounds.extend(up);
-            }
-        }
+        remove_empty_compounds(d, compounds)?;
         super::edit::release_empty_clips(d, clipped);
         survivors.extend(picks.iter().map(|(id, _)| *id).filter(|id| d.node(*id).is_some()));
         selection.set(survivors);

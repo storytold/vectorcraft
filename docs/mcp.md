@@ -18112,7 +18112,8 @@ two open ones. `subpaths: [i, j]` needs `ids`, and without them is an error. It 
 Every path in the `ids` of `path.join` and `path.averageJoin` must have an open subpath and be listed once (a
 compound path and its open member count as the same path), while both skip the closed paths of a selection. Only `path.join` takes one path twice, with `subpaths`: `ids: [a, a]` joins two subpaths of it.
 A compound path named with other IDs must have exactly one open member path, and with two IDs, `subpaths` requires
-the IDs of the paths themselves.
+the IDs of the paths themselves. A join that takes the last path of a compound path removes the compound path, and each
+compound path around it that is then empty.
 Join and Average & Join (`path.averageJoin`) keep the first of the open paths they join, with its ID and appearance. When one of the others is
 the clipping path of a group or a layer, or is in a compound path or group that is one, they keep that one instead, and the
 group or layer goes on clipping. When one clipping path is inside another, they keep the path in the inner one. Joining

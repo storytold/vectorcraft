@@ -1,0 +1,1 @@
+A join that takes the last path of a compound path removes that compound path, as before, and now also each compound path around it that is left with no members. This holds for Join, for the Join tool, for a Pencil stroke that connects two paths, and for Cut of direct-selected paths. Clear already did this. Headline numbers unchanged.

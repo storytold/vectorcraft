@@ -63,14 +63,14 @@ fn cut_one_at_a_time(s: &mut Session, roots: &[NodeId]) -> Result<Value> {
     ok()
 }
 
-/// Removes object `id`, and the compound path that held it when it was the compound's last member.
+/// Removes object `id`, and each compound path around it that is left with no members.
 fn remove_one(d: &mut Document, id: NodeId) -> Result<()> {
     let parent = d.parent_of(id).filter(|p| matches!(d.node(*p).map(|n| &n.kind), Some(NodeKind::Compound { .. })));
     d.remove(id)?;
     if let Some(p) = parent
         && d.node(p).is_some_and(|n| n.children().is_some_and(|c| c.is_empty()))
     {
-        d.remove(p)?;
+        remove_one(d, p)?;
     }
     Ok(())
 }
@@ -175,6 +175,37 @@ fn cut_removes_a_compound_whose_members_all_go_and_keeps_one_with_one_member_lef
     assert!(matches!(kept.kind, NodeKind::Compound { .. }));
     assert_eq!(kept.children().unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [left]);
     assert_eq!(s.doc().unwrap().selection.objects, [other], "the cut square's other sides stay selected");
+}
+
+/// Cut of one whole and one emptied member removes their compound path, and the compound path around it when that has
+/// no other member.
+#[test]
+fn cut_removes_a_compound_path_emptied_through_an_emptied_inner_one() {
+    for kept in [false, true] {
+        let make = || {
+            let mut s = new_doc();
+            let first = [(); 2].map(|()| rect(&mut s));
+            let (outer, outer_members) = compound(&mut s, &first);
+            let second = [(); 2].map(|()| rect(&mut s));
+            let (inner, inner_members) = compound(&mut s, &second);
+            s.edit("Nest", |d, _| {
+                let taken = d.remove_many(&[inner])?;
+                d.insert(Some(outer), 1, (*taken[0]).clone())?;
+                if !kept {
+                    d.remove_many(&outer_members)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(s.doc().unwrap().doc.parent_of(inner), Some(outer));
+            select_direct(&mut s, &[inner_members[0]], &[(inner_members[1], three_anchors())]);
+            (s, outer, inner)
+        };
+        let s = same_as_one_at_a_time(|| make().0);
+        let (_, outer, inner) = make();
+        let d = &s.doc().unwrap().doc;
+        assert_eq!([inner, outer].map(|id| d.node(id).is_some()), [false, kept], "the outer one has other members: {kept}");
+    }
 }
 
 /// Objects inside two groups and on the layer, removed whole, emptied or cut apart between kept

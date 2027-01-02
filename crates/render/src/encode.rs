@@ -688,8 +688,9 @@ pub(crate) struct LayerBoxes {
     brushes: bool,
     frames: bool,
     boxes: Boxes<()>,
-    /// The places in the layer of what is measured for each artboard: sublayers, objects whose bounds follow
-    /// the artboard ([`fx::brush_room_holds`]), and objects that took from the limit on brush art.
+    /// The places in the layer of what is looked at again for each artboard: sublayers, which keep boxes of
+    /// their own, objects whose bounds follow the artboard ([`fx::brush_room_holds`]), objects that took from
+    /// a limit on live or brush art, and objects whose bounds are not finite.
     others: Vec<usize>,
 }
 
