@@ -162,11 +162,22 @@ fn the_dots_of_a_group_cover_the_outside_bevel_of_a_member() {
 /// Transform effect or has a fill of its own, and when such a group is in the group with the halftone.
 #[test]
 fn the_dots_of_a_group_that_moves_or_paints_its_members_cover_their_outside_bevel() {
-    for (moves, fills, nested) in [(true, false, false), (false, true, false), (true, true, false), (true, false, true), (false, true, true)] {
-        let what = format!("Transform {moves}, fill {fills}, nested {nested}");
+    let beveled_in_group = || {
         let (mut s, id) = square("path");
         apply(&mut s, id, &(effects::VECTOR_BEVEL, json!({"direction": "outside", "join": "round", "size": 20})));
-        let inner = run(&mut s, "object.group", json!({"ids": [id]}))["id"].as_u64().unwrap();
+        let group = run(&mut s, "object.group", json!({"ids": [id]}))["id"].as_u64().unwrap();
+        (s, group)
+    };
+    // The facet beside the square is dark, so its dots leave little white between them.
+    let plain = {
+        let (mut s, group) = beveled_in_group();
+        apply(&mut s, group, &(HALFTONE, json!({"frequency": 10})));
+        black_and_white(&render(&s), 12, 24)
+    };
+    assert!(plain.0 > 200 && plain.1 > 20, "{plain:?} black and white pixels beside the square in the plain group");
+    for (moves, fills, nested) in [(true, false, false), (false, true, false), (true, true, false), (true, false, true), (false, true, true)] {
+        let what = format!("Transform {moves}, fill {fills}, nested {nested}");
+        let (mut s, inner) = beveled_in_group();
         if moves {
             apply(&mut s, inner, &("distort.transform", json!({"moveH": 6})));
         }
@@ -187,7 +198,10 @@ fn the_dots_of_a_group_that_moves_or_paints_its_members_cover_their_outside_beve
         apply(&mut s, group, &(HALFTONE, json!({"frequency": 10})));
         let canvas = render(&s);
         let (black, white) = black_and_white(&canvas, x, x + 12);
-        assert!(black > 200 && white > 200, "{what}: {black} black and {white} white pixels beside the square");
+        assert!(
+            black * 2 > plain.0 && white * 2 > plain.1,
+            "{what}: {black} black and {white} white pixels beside the square, and {plain:?} in the plain group"
+        );
         let exported = differing(&canvas, &baked(&s), 24);
         assert!(exported < EDGES, "{what}: {exported} pixels of the exported art differ");
     }
@@ -332,20 +346,25 @@ fn a_halftone_too_fine_for_dots_leaves_the_bevel() {
 }
 
 /// A color adjustment beside a halftone that is too fine to make dots recolors the shaded faces of a bevel or a
-/// solid on the canvas, in the exports and after Expand Appearance.
+/// solid on the canvas, in the exports and after Expand Appearance. Without an adjustment the faces keep their
+/// colors in all three.
 #[test]
 fn an_adjustment_beside_a_halftone_without_dots_recolors_the_shaded_faces_everywhere() {
     let bevel = (effects::VECTOR_BEVEL, json!({}));
     let extrude = ("threeD.extrude", json!({"depth": 20}));
-    for others in [vec![&bevel], vec![&extrude], vec![&bevel, &extrude]] {
+    for (others, adjusted) in
+        [(vec![&bevel], true), (vec![&bevel], false), (vec![&extrude], true), (vec![&extrude], false), (vec![&bevel, &extrude], true)]
+    {
         let (mut s, id) = square("path");
         for other in &others {
             apply(&mut s, id, other);
         }
         let plain = render(&s);
-        apply(&mut s, id, &("adjust.curves", json!({"points": "0,255 255,0"})));
+        if adjusted {
+            apply(&mut s, id, &("adjust.curves", json!({"points": "0,255 255,0"})));
+        }
         let inverted = render(&s);
-        assert!(differing(&plain, &inverted, 24) > 2000, "{others:?}: the adjustment shows");
+        assert_eq!(differing(&plain, &inverted, 24) > 2000, adjusted, "{others:?}: the adjustment shows");
         apply(&mut s, id, &(HALFTONE, json!({"frequency": 300})));
         assert_eq!(differing(&inverted, &render(&s), 8), 0, "{others:?}: on the canvas");
         let exported = render_document(&effects::bake_document(&s.doc().unwrap().doc).expect("effects to bake"));
@@ -354,6 +373,7 @@ fn an_adjustment_beside_a_halftone_without_dots_recolors_the_shaded_faces_everyw
         run(&mut s, "effect.expandAppearance", json!({"ids": [id]}));
         let expanded = differing(&inverted, &render(&s), 24);
         assert!(expanded < EDGES, "{others:?}: {expanded} pixels differ after Expand Appearance");
+        assert!(node(&s, NodeId(id)).appearance.effects.is_empty(), "{others:?}: no effects are left");
     }
 }
 
@@ -454,7 +474,8 @@ fn two_effects_that_make_art_expand_as_the_canvas_draws_them() {
     let params = |id: &str| if id == HALFTONE { json!({"frequency": 10}) } else { json!({}) };
     let small_square = |with: &[&str]| {
         let (mut s, id) = square("path");
-        run(&mut s, "object.setBounds", json!({"x": 70, "y": 70, "width": 60, "height": 60}));
+        // Its center. A revolved square goes 60 past its left side, and the crop marks go 27 past the art.
+        run(&mut s, "object.setBounds", json!({"x": 130, "y": 100, "width": 60, "height": 60}));
         for effect in with {
             apply(&mut s, id, &(*effect, params(effect)));
         }
@@ -482,7 +503,7 @@ fn two_effects_that_make_art_expand_as_the_canvas_draws_them() {
         };
         let unmarked = render(&small_square(&[marked]).0);
         let marks = crop_mark_pixels(&canvas, &unmarked);
-        assert!(marks.len() > 100, "{first}, {second}: {} pixels of crop marks", marks.len());
+        assert!(marks.len() > 150, "{first}, {second}: {} pixels of crop marks", marks.len());
         // One of the eight marks is twice this share of their pixels.
         for (way, picture) in [("exported", &export), ("expanded", &expansion)] {
             let (lost, added) = (unpainted(&marks, picture), unpainted(&crop_mark_pixels(picture, &unmarked), &canvas));
