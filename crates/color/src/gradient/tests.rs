@@ -1473,6 +1473,21 @@ fn a_radial_squashed_to_a_sliver_keeps_its_levels_and_scales_back() {
     }
 }
 
+/// A radial gradient is squashed by its aspect ratio, by a map with finite numbers for any ratio there is.
+#[test]
+fn a_radial_is_squashed_by_finite_numbers_at_any_aspect() {
+    let mut geom = GradientGeom { start: Point::new(1000.0, 1000.0), end: Point::new(1100.0, 1000.0), aspect: 1.0, focal: None };
+    for (aspect, across) in [(0.0, 0.001), (0.5, 0.5), (1e9, 1e9), (1e306, 1e12), (f64::MAX, 1e12)] {
+        geom.aspect = aspect;
+        let squash = geom.radial_squash();
+        assert!(squash.is_finite() && squash.inverse().is_finite(), "{aspect}: {squash:?}");
+        for (from, to) in [(Vec2::new(100.0, 0.0), Vec2::new(100.0, 0.0)), (Vec2::new(0.0, 1.0), Vec2::new(0.0, across))] {
+            let off = squash * (geom.start + from) - (geom.start + to);
+            assert!(off.hypot() <= 1e-9 * to.hypot().max(1.0), "{aspect}: {from:?} is off by {off:?}");
+        }
+    }
+}
+
 #[test]
 fn samples_follow_shear_and_rotation() {
     let shear = Affine::new([1.0, 0.3, 0.7, 1.2, 15.0, -4.0]) * Affine::rotate(0.4);

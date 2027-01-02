@@ -7,7 +7,7 @@ use craft_geom::Vec2;
 use krilla::geom::Transform;
 use vectorcraft_color::GradientPaint;
 use vectorcraft_doc::image_quad::max_stretch;
-use vectorcraft_doc::overprint::mode_overprints;
+use vectorcraft_doc::overprint::{mode_overprints, row_paints};
 use vectorcraft_doc::{FillLayer, MaskId, NodeId, OpacityMask};
 use vectorcraft_effects::{
     ElementSeams, PeriodCopies, PieceBoxes, TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWriter, TypeStrokes, WarpSeams,
@@ -108,14 +108,14 @@ pub(super) fn art_overprint_paint<'a>(
 }
 
 impl PaintOverprint {
-    /// The overprint `on` of a fill or stroke at `opacity`. A clear one paints nothing that could overprint.
-    pub(super) fn object(on: bool, opacity: f32) -> Self {
-        Self::Object(on && opacity > 0.0)
+    /// The overprint of fill or stroke `row`. One that puts down no color ([`row_paints`]) has none.
+    pub(super) fn object(row: &AppearanceItem) -> Self {
+        Self::Object(row.overprint() && row_paints(row))
     }
 
-    /// The same for the characters of type.
-    pub(super) fn character(on: bool, opacity: f32) -> Self {
-        Self::Character(on && opacity > 0.0)
+    /// The overprint `on` of a character fill or stroke of `paint` at `opacity`, in the same way.
+    pub(super) fn character(on: bool, paint: &Paint, opacity: f32) -> Self {
+        Self::Character(on && opacity > 0.0 && vectorcraft_doc::coverage::draws_color(paint))
     }
 
     /// Whether the fill or stroke is set to overprint.
@@ -3162,7 +3162,7 @@ impl Exporter<'_> {
                         continue;
                     }
                     self.warn_raster(&fl.effects, || "fills".into());
-                    let overprint = PaintOverprint::object(fl.overprint, fl.opacity);
+                    let overprint = PaintOverprint::object(item);
                     overprint.draw_non_contour(self, s, &fl.paint, fl.blend, |ex, s| {
                         ex.without_ink(
                             s,
@@ -3197,7 +3197,7 @@ impl Exporter<'_> {
                         continue;
                     }
                     self.warn_raster(&st.effects, || "strokes".into());
-                    let overprint = PaintOverprint::object(st.overprint, st.opacity);
+                    let overprint = PaintOverprint::object(item);
                     self.stroke(s, (bp, source), &path, r, st, page, bounds, overprint, None);
                 }
             }

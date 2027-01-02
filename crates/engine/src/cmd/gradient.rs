@@ -1078,7 +1078,9 @@ pub(crate) fn parse_gradient(g: &Value) -> Parsed<GradientPaint> {
     gp.angle = f64_or(g, "angle", 0.0);
     gp.swatch = swatch_name(g)?.map(str::to_string);
     let geom = GeomEdit::parse(g)?;
-    let aspect = geom.aspect.map(|a| aspect_for(kind, a)).transpose()?;
+    // The aspect ratio of a whole gradient is the one it has, also past the limits of an edit, as long as
+    // it can be drawn.
+    let aspect = aspect_ratio(g)?.map(|a| aspect_for(kind, GradientGeom::clamp_drawn_aspect(a))).transpose()?;
     if matches!(kind, GradientKind::Conic | GradientKind::Diamond) {
         no_focal(&geom)?;
     }
@@ -1132,20 +1134,19 @@ fn focal_offset_param(g: &Value, kind: GradientKind, e: &GeomEdit) -> Parsed<Opt
     }
 }
 
-/// The `aspect` param (a percentage) as a ratio held to [`GradientGeom::ASPECT_RANGE`], its sign
-/// kept: a negative one mirrors a conic gradient's sweep ([`aspect_for`]).
-fn aspect_param(p: &Value) -> Parsed<Option<f64>> {
-    p.get("aspect")
-        .map(|v| {
-            v.as_f64()
-                .filter(|a| a.is_finite())
-                .map(|a| GradientGeom::clamp_aspect(a / 100.0))
-                .ok_or_else(|| "`aspect` must be a number (%)".to_string())
-        })
-        .transpose()
+/// The `aspect` param (a percentage) as a ratio.
+fn aspect_ratio(p: &Value) -> Parsed<Option<f64>> {
+    let ratio = |v: &Value| v.as_f64().filter(|a| a.is_finite()).map(|a| a / 100.0);
+    p.get("aspect").map(|v| ratio(v).ok_or_else(|| "`aspect` must be a number (%)".to_string())).transpose()
 }
 
-/// Aspect ratio `a` ([`aspect_param`]) for a gradient of `kind`: a negative one mirrors a conic's
+/// The `aspect` param of an edit as a ratio held to [`GradientGeom::ASPECT_RANGE`], its sign kept: a
+/// negative one mirrors a conic gradient's sweep ([`aspect_for`]).
+fn aspect_param(p: &Value) -> Parsed<Option<f64>> {
+    Ok(aspect_ratio(p)?.map(GradientGeom::clamp_aspect))
+}
+
+/// Aspect ratio `a` ([`aspect_ratio`]) for a gradient of `kind`: a negative one mirrors a conic's
 /// sweep, and is an error for the other kinds.
 fn aspect_for(kind: GradientKind, a: f64) -> Parsed<f64> {
     if a < 0.0 && kind != GradientKind::Conic {

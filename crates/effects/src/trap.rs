@@ -176,9 +176,9 @@ pub struct TrapSource {
     /// Whether the fill's swatch is a spot colour, which prints in its own ink or on the process plate it is
     /// named for.
     pub spot: bool,
-    /// The spot colours among the swatches of a gradient's stops, by name. The color is that of the ink as the
-    /// document shows it: `None` without a document, and for a swatch that prints on the process plate it is
-    /// named for.
+    /// The spot colours among the swatches of a gradient's stops, by name. The color is that of the ink at 100%
+    /// as the document shows it, and `None` for a swatch that prints on the process plate it is named for.
+    /// Without a document it is the color that the stops show of the ink.
     pub stop_spots: BTreeMap<String, Option<Color>>,
     /// What the fill shows of the art below it: more than [`Cover::Opaque`] also for a gradient with transparent
     /// stops and a pattern.
@@ -262,14 +262,16 @@ impl TrapSource {
         let item = top.map(|i| Cover::blended(i.opacity(), i.blend()).max(Cover::of_effects(i.effects())));
         let cover = Cover::of(n).max(item.unwrap_or_default()).max(if whole { Cover::Opaque } else { Cover::Clear });
         let spot = |name: &String| doc.is_none_or(|d| d.swatch(name).is_some_and(|s| s.spot && s.paint.color().is_some()));
-        let ink = |name: String| {
-            let color = doc.and_then(|d| spot_color(d, &name));
-            (name, color)
-        };
-        let stop_spots = match &fill {
-            Paint::Gradient(g) => g.gradient.stops.iter().filter_map(|s| s.swatch.clone()).filter(|name| spot(name)).map(ink).collect(),
-            Paint::None | Paint::Solid { .. } | Paint::Pattern { .. } => BTreeMap::new(),
-        };
+        let mut linked: BTreeMap<&String, Vec<&GradientStop>> = BTreeMap::new();
+        if let Paint::Gradient(g) = &fill {
+            for s in &g.gradient.stops {
+                if let Some(name) = s.swatch.as_ref().filter(|name| spot(name)) {
+                    linked.entry(name).or_default().push(s);
+                }
+            }
+        }
+        let ink = |name: &String, stops: &[&GradientStop]| doc.map_or_else(|| Some(ink_of_stops(stops)), |d| spot_color(d, name));
+        let stop_spots = linked.into_iter().map(|(name, stops)| (name.clone(), ink(name, &stops))).collect();
         let spot = matches!(&fill, Paint::Solid { swatch: Some(name), .. } if spot(name));
         let opacity = n.opacity * top.map_or(1.0, AppearanceItem::opacity);
         TrapSource { path, rule, fill, opacity, overprint: top.is_some_and(AppearanceItem::overprint), spot, stop_spots, cover }
@@ -729,6 +731,35 @@ fn inks_of(color: Color) -> [f32; 4] {
 /// How much of an ink prints where two amounts of it are printed over each other.
 fn layered(a: f32, b: f32) -> f32 {
     1.0 - (1.0 - a) * (1.0 - b)
+}
+
+/// The color at 100% of the spot ink that the gradient stops `stops` are linked to, as far as they show it. A stop
+/// gives it that knows the color its tint is mixed from, or else the one with the most of the ink among those without
+/// process inks. Otherwise each part of the color comes from the stop that shows the most of it, without the process
+/// inks of that stop ([`layered`]) and at the full amount of the spot ink. A part that no stop shows is 0.
+fn ink_of_stops(stops: &[&GradientStop]) -> Color {
+    let alone = || {
+        let inks = stops.iter().filter(|s| s.plates.is_none() && ink_amount(s.tint) > 0.0);
+        inks.max_by(|a, b| ink_amount(a.tint).total_cmp(&ink_amount(b.tint))).map(|s| s.color.untinted(ink_amount(s.tint)))
+    };
+    if let Some(ink) = stops.iter().find_map(|s| s.tint_source()).or_else(alone) {
+        return ink;
+    }
+    let cms = vectorcraft_doc::color::cms::active();
+    // How much of each ink the best stop so far shows, and the ink there.
+    let mut best = [(0.0, 0.0); 4];
+    for s in stops {
+        let tint = ink_amount(s.tint);
+        let shown = cms.to_cmyk(&s.color, cms.settings().intent);
+        for ((best, shown), plate) in best.iter_mut().zip(shown).zip(s.plates.unwrap_or_default()) {
+            let beside = 1.0 - ink_amount(plate);
+            if beside * tint > best.0 {
+                *best = (beside * tint, ((1.0 - (1.0 - shown) / beside) / tint).clamp(0.0, 1.0));
+            }
+        }
+    }
+    let [c, m, y, k] = best.map(|(_, ink)| ink);
+    Color::cmyk(c, m, y, k)
 }
 
 /// The process inks that stop `s` of a gradient of `source` prints. `None` for an RGB or Lab color, whose
@@ -2017,6 +2048,56 @@ mod tests {
             // Its color shows the cyan look of the ink at its tint under those plates.
             let shown = stop.color.to_cmyk().iter().zip([0.2, 0.8, 0.0, 0.5]).filter(|(got, want)| (**got - want).abs() < 1e-5).count();
             assert_eq!(shown, 4, "{stop:?}");
+        }
+    }
+
+    /// Without a document, as in type whose characters are combined, a trap shows its spot ink and the process
+    /// inks it takes from the color below as it does with the document, which gives the color of the ink.
+    #[test]
+    fn a_trap_without_a_document_takes_the_color_of_a_spot_ink_from_the_stops() {
+        let (ink, rgb, lab) = (Color::cmyk(0.5, 0.0, 0.1, 0.0), Color::rgb(0.9, 0.8, 1.0), Color::lab(70.0, 40.0, -30.0));
+        let mut d = Document::new(100.0, 100.0);
+        for (name, color) in [("Pale", ink), ("Light", rgb), ("Deep", lab)] {
+            d.swatches.push(vectorcraft_doc::color::Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+        }
+        let linked = |name: &str, color: Color, tint: f32, plates: Option<[f32; 4]>| {
+            let mut stop = GradientStop::new(0.0, color);
+            (stop.swatch, stop.tint, stop.plates) = (Some(name.into()), tint, plates);
+            stop
+        };
+        // The trap takes the magenta and black of the color below it where the gradient has less magenta.
+        let magenta = Some([0.0, 0.2, 0.0, 0.0]);
+        let mixed = |tint: f32| linked("Pale", Color::cmyk(0.5 * tint, 0.2, 0.1 * tint, 0.0), tint, magenta);
+        let light = || linked("Light", rgb, 1.0, None);
+        let beside = |name: &str| linked(name, Color::cmyk(0.1, 0.3, 0.0, 0.0), 0.5, magenta);
+        let under_cyan = linked("Pale", Color::cmyk(1.0, 0.0, 0.1, 0.0), 1.0, Some([1.0, 0.0, 0.0, 0.0]));
+        let cases = [
+            ("the ink alone, and a tint with magenta", [linked("Pale", ink, 1.0, None), mixed(0.25)]),
+            ("the ink with magenta", [mixed(1.0), mixed(0.25)]),
+            ("tints with magenta", [mixed(0.5), mixed(0.25)]),
+            ("the ink under solid cyan, and a tint that shows its cyan", [under_cyan, mixed(0.5)]),
+            ("an ink of an RGB color", [light(), beside("Light")]),
+            ("none of one ink, and another ink", [mixed(0.0), light()]),
+            ("a tint of an RGB color", [linked("Light", rgb.tinted(0.25), 0.25, None), beside("Light")]),
+            ("a tint of a Lab color", [linked("Deep", lab.tinted(0.5), 0.5, None), beside("Deep")]),
+        ];
+        for (what, mut stops) in cases {
+            stops[1].offset = 1.0;
+            let g = GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()));
+            let n = Node::path(NodeId(1), rectangle(LEFT), Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0));
+            let [with, without] = [Some(&d), None].map(|doc| {
+                let source = TrapSource::of(rectangle(LEFT), FillRule::NonZero, &n, &n.appearance, doc);
+                let paint = trap_between(&source, &src(RIGHT, Color::cmyk(0.0, 0.8, 0.0, 0.5)), &TrapOptions::default());
+                gradient(&paint.expect(what)).gradient.stops.clone()
+            });
+            assert_eq!((with.len(), without.len()), (2, 2), "{what}");
+            for (with, without) in with.iter().zip(&without) {
+                assert_eq!((&without.swatch, without.tint, without.plates), (&with.swatch, with.tint, with.plates), "{what}");
+                let black = with.plates.map(|p| p[3]);
+                assert_eq!(black, Some(0.5), "{what}: the trap has the black of the color below it");
+                let off = without.color.to_cmyk().iter().zip(with.color.to_cmyk()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                assert!(off < 1e-4, "{what}: {without:?}, with the document {with:?}");
+            }
         }
     }
 

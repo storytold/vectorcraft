@@ -1350,13 +1350,27 @@ fn determinant(m: [f64; 4]) -> (f64, i32) {
 }
 
 impl GradientGeom {
-    /// The aspect ratios a command or a plug-in may set, by size (a conic's may be negative). A
-    /// transform can take a placement's aspect past them.
+    /// The aspect ratios an edit of a gradient or a plug-in may set, by size (a conic's may be negative).
+    /// A transform can take a placement's aspect past them, and a gradient that is given whole keeps the
+    /// one it has, within [`Self::DRAWN_ASPECT_RANGE`].
     pub const ASPECT_RANGE: std::ops::RangeInclusive<f64> = 0.005..=327.67;
+
+    /// The aspect ratios, by size, whose extent is drawn from finite numbers and is not flat.
+    pub const DRAWN_ASPECT_RANGE: std::ops::RangeInclusive<f64> = 1e-12..=1e12;
 
     /// Aspect `a` with its size held to [`Self::ASPECT_RANGE`] and its sign kept.
     pub fn clamp_aspect(a: f64) -> f64 {
-        a.abs().clamp(*Self::ASPECT_RANGE.start(), *Self::ASPECT_RANGE.end()).copysign(a)
+        Self::hold_aspect(a, &Self::ASPECT_RANGE)
+    }
+
+    /// Aspect `a` with its size held to [`Self::DRAWN_ASPECT_RANGE`] and its sign kept.
+    pub fn clamp_drawn_aspect(a: f64) -> f64 {
+        Self::hold_aspect(a, &Self::DRAWN_ASPECT_RANGE)
+    }
+
+    /// Aspect `a` with its size held to `range` and its sign kept.
+    fn hold_aspect(a: f64, range: &std::ops::RangeInclusive<f64>) -> f64 {
+        a.abs().clamp(*range.start(), *range.end()).copysign(a)
     }
 
     /// This placement as a gradient of `kind` uses it. A negative aspect mirrors a conic's sweep.
@@ -1764,13 +1778,16 @@ impl GradientGeom {
     }
 
     /// The map that squashes a radial gradient's circle (centre `start`, radius the vector's
-    /// length) into its extent ellipse: by `aspect` across the vector, about the centre.
+    /// length) into its extent ellipse: by `aspect` across the vector, about the centre. An aspect above
+    /// [`Self::DRAWN_ASPECT_RANGE`], for which the gradient doesn't change across the vector on any canvas,
+    /// counts as the end of that range, so the numbers of the map stay finite.
     pub fn radial_squash(&self) -> Affine {
         let angle = (self.end - self.start).atan2();
         let c = self.start.to_vec2();
+        let across = self.aspect.max(1e-3);
         Affine::translate(c)
             * Affine::rotate(angle)
-            * Affine::scale_non_uniform(1.0, self.aspect.max(1e-3))
+            * Affine::scale_non_uniform(1.0, across.min(*Self::DRAWN_ASPECT_RANGE.end()))
             * Affine::rotate(-angle)
             * Affine::translate(-c)
     }

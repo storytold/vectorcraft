@@ -491,9 +491,9 @@ fn flattening_gets_the_answer_of_a_job_with_hidden_rows_and_nested_brush_names()
     assert_eq!(answers(&d), [true; 2], "the same brush overprints when the document stroke uses it directly");
 }
 
-/// Paint that is set to overprint and puts nothing down is not marked: a paint of None, a fill or stroke at
-/// 0%, a stroke without a width, a white that Discard White Overprint knocks out, and the members of a
-/// compound path, which its own fills and strokes paint.
+/// Paint that is set to overprint and puts nothing down is not marked: a paint of None, a gradient whose stops
+/// are all clear, a fill or stroke at 0%, a stroke without a width, a white that Discard White Overprint knocks
+/// out, and the members of a compound path, which its own fills and strokes paint.
 #[test]
 fn flattening_gets_the_answer_of_a_job_with_overprinting_rows_that_paint_nothing() {
     let black = || Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
@@ -533,6 +533,72 @@ fn flattening_gets_the_answer_of_a_job_with_overprinting_rows_that_paint_nothing
     assert_eq!(answers_with(&clear_stroke), [false; 2], "a clear stroke");
     assert_eq!(answers_with(&compound(true)), [true; 2]);
     assert_eq!(answers_with(&compound(false)), [false; 2], "only a member of the compound path is set to overprint");
+
+    assert_eq!(answers_with(&fill(clear_gradient())), [false; 2], "a fill with a clear gradient");
+    let clear_gradient_stroke = |n: &mut Node| {
+        stroke(2.0)(n);
+        n.appearance.stroke_mut().unwrap().paint = clear_gradient();
+    };
+    assert_eq!(answers_with(&clear_gradient_stroke), [false; 2], "a stroke with a clear gradient");
+}
+
+/// A gradient whose stops are all at 0%, which draws nothing.
+fn clear_gradient() -> Paint {
+    let stop = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::cmyk(0.0, 0.0, 0.0, 1.0)) };
+    Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![stop(0.0), stop(1.0)]))))
+}
+
+/// A character fill or stroke that is set to overprint and draws nothing is not marked, nor is such a fill of
+/// the type object itself. Brush art has colors of its own, so it is marked on a clear stroke too.
+#[test]
+fn flattening_gets_the_answer_of_a_job_with_overprinting_type_that_paints_nothing() {
+    use vectorcraft_doc::{CharStyle, NodeKind, TextKind, TextObject};
+
+    let black = || Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let type_doc = |style: CharStyle, type_path: Option<Paint>| {
+        let mut d = in_cmyk(doc(&[(Color::cmyk(1.0, 0.0, 0.0, 0.0), false)]));
+        let mut text = TextObject::point(craft_geom::Point::new(20.0, 60.0), "A", style);
+        if let Some(paint) = type_path {
+            let mut look = Appearance::basic(paint, Paint::None, 0.0);
+            look.fill_mut().unwrap().overprint = true;
+            text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)) };
+            text.type_path_paint = Some(Box::new(look));
+        }
+        let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        d.insert(d.default_layer(), 1, n).unwrap();
+        assert!(d.has_overprint(), "the type has an overprint flag");
+        d
+    };
+    let filled = |fill: Paint, opacity: f32| {
+        let style = CharStyle { size: 40.0, fill, fill_opacity: opacity, ..Default::default() };
+        type_doc(CharStyle { overprint_fill: true, ..style }, None)
+    };
+    let stroked = |stroke: Paint, opacity: f32| {
+        let style = CharStyle { size: 40.0, fill: Paint::None, stroke, stroke_width: 2.0, stroke_opacity: opacity, ..Default::default() };
+        type_doc(CharStyle { overprint_stroke: true, ..style }, None)
+    };
+    let on_path = |paint: Paint| type_doc(CharStyle { size: 40.0, fill: black(), ..Default::default() }, Some(paint));
+    let cases = [
+        ("a character fill", filled(black(), 1.0), true),
+        ("a character fill at 0%", filled(black(), 0.0), false),
+        ("a character fill with a clear gradient", filled(clear_gradient(), 1.0), false),
+        ("a character stroke", stroked(black(), 1.0), true),
+        ("a character stroke at 0%", stroked(black(), 0.0), false),
+        ("a character stroke with a clear gradient", stroked(clear_gradient(), 1.0), false),
+        ("the fill of a type path", on_path(black()), true),
+    ];
+    for (what, d, marked) in cases {
+        assert_eq!(answers(&d), [marked; 2], "{what}");
+    }
+    assert_eq!(answers(&on_path(clear_gradient())), [false; 2], "the fill of a type path with a clear gradient");
+
+    let art = Brush { name: "Over".into(), kind: BrushKind::Art(ArtBrush { art: brush_tile(false, BlendMode::Normal), ..Default::default() }) };
+    let line = shapes::line((10.0, 30.0).into(), (90.0, 30.0).into());
+    let mut d = brushed_print_doc(&[art], &clear_gradient(), vec![line]);
+    assert_eq!(answers(&d), [false; 2], "a brushed stroke that does not overprint");
+    let children = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+    Arc::make_mut(&mut children[1]).appearance.stroke_mut().unwrap().overprint = true;
+    assert_eq!(answers(&d), [true; 2], "brush art on an overprinting stroke with a clear gradient");
 }
 
 #[test]
