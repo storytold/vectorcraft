@@ -225,6 +225,29 @@ fn an_image_is_cut_to_its_edge_where_the_clip_around_its_own_clip_goes_on() {
         assert_eq!(img.pixel(65, y), [255, 0, 0, 255], "in the image, open from {y0} to {y1}");
     }
 
+    // A part of the clip around apart from the image, and one beside it that the image's own clip leans into
+    // farther out than where it crosses the image's side.
+    let mut leaning = craft_geom::BezPath::new();
+    leaning.move_to((50.0, -60.0));
+    for p in [(62.0, 60.0), (62.0, 50.0), (80.0, 50.0), (80.0, 70.0), (62.0, 70.0), (62.0, 64.0), (50.0, -56.0)] {
+        leaning.line_to(p);
+    }
+    leaning.close_path();
+    let leaning = PathData::from_bezpath(&leaning);
+    for (own, part, rule, (x, y)) in [
+        (rect(wide), rect(Rect::new(51.0, 40.0, 57.0, 60.0)), FillRule::NonZero, (54, 50)),
+        (rect(wide), rect(Rect::new(51.0, 40.0, 57.0, 60.0)), FillRule::EvenOdd, (54, 50)),
+        (rect(wide), rect(Rect::new(51.0, 11.0, 57.0, 17.0)), FillRule::NonZero, (54, 14)),
+        (rect(wide), rect(Rect::new(80.0, 82.0, 100.0, 88.0)), FillRule::NonZero, (90, 85)),
+        (leaning, rect(Rect::new(45.0, -70.0, 60.0, 40.0)), FillRule::NonZero, (59, 36)),
+    ] {
+        let mut around = rect(frame);
+        around.subpaths.extend(part.subpaths);
+        let img = over_white(&image_in_clips(1, [(own, FillRule::NonZero), (around, rule)], Affine::IDENTITY), AntiAlias::Art);
+        assert_eq!(img.pixel(x, y), [255, 255, 255, 255], "past the image at {x}, {y}, {rule:?}");
+        assert_eq!(img.pixel(70, 55), [255, 0, 0, 255], "in the image, with the part at {x}, {y}, {rule:?}");
+    }
+
     let blurred = |own: Rect| {
         let mut d = clipped_image(1, &[own], Affine::IDENTITY);
         let group = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().remove(0);

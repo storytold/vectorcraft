@@ -433,14 +433,14 @@ pub(super) const MAX_SYMBOL_NEST: u32 = if cfg!(target_arch = "wasm32") { SHALLO
 /// How deep symbols may sit in one another's art where a deeper file is one that import refuses.
 pub(super) const SHALLOW_SYMBOL_NEST: u32 = 8;
 
-/// What an export leaves out past [`MAX_SYMBOL_NEST`].
+/// What an export leaves out past [`MAX_SYMBOL_NEST`] and [`MAX_INLINE_NEST`].
 pub(super) const NESTED_SYMBOLS: &str = "symbols nested too deep in one another are left out";
 
 /// What an export says of a file that import refuses with [`SHALLOW_SYMBOL_NEST`] too.
 pub(super) const UNREADABLE_SYMBOLS: &str = "the symbols nested in one another are too many or too deep for VectorCraft to open this file";
 
-/// How deep inline graphics may sit in the type of one another's art. The canvas draws fewer of them
-/// ([`vectorcraft_doc::MAX_INLINE_DEPTH`]).
+/// How deep inline graphics may sit in the type of one another's art. Deeper ones are left out, with a
+/// warning ([`NESTED_SYMBOLS`]). The canvas draws fewer of them ([`vectorcraft_doc::MAX_INLINE_DEPTH`]).
 pub(super) const MAX_INLINE_NEST: u32 = 8;
 
 /// How many symbol defs an export writes for a size or turn of their own because the symbol holds a
@@ -5425,7 +5425,8 @@ mod path_format_tests {
     }
 
     /// Inline graphics nested past their limit stay left out where a symbol in them was written before for
-    /// type on the page, in which it is not that deep.
+    /// type on the page, in which it is not that deep. The export warns of them, except of a graphic whose
+    /// symbol is missing.
     #[test]
     fn inline_graphics_past_the_limit_stay_left_out_when_a_symbol_is_shared() {
         use craft_svg::tree::usvg::roxmltree::{Document as Xml, Node as Element, ParsingOptions};
@@ -5440,7 +5441,15 @@ mod path_format_tests {
             own + inside.map(|c| shown(xml, c)).sum::<usize>()
         }
 
-        for (on_page, want) in [(vec!["5"], 1), (vec!["12"], 0), (vec!["5", "12"], 1)] {
+        // The type on the page is at depth 0, and the type in symbol 5 is at depth 8 when symbol 12 is on the page.
+        for (on_page, missing, want, warned) in [
+            (vec!["5"], None, 1, false),
+            (vec!["7"], None, 1, false),
+            (vec!["8"], None, 0, true),
+            (vec!["12"], None, 0, true),
+            (vec!["5", "12"], None, 1, true),
+            (vec!["12"], Some("4"), 0, false),
+        ] {
             let mut doc = Document::new(100.0, 100.0);
             let look = Appearance::basic(Paint::solid(Color::rgb8(18, 171, 52)), Paint::None, 0.0);
             let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
@@ -5456,9 +5465,12 @@ mod path_format_tests {
                 text.id = doc.alloc_id();
                 doc.insert(Some(layer), usize::MAX, text).unwrap();
             }
-            let svg = vectorcraft_doc::depth::with_deep_stack(|| crate::export(&doc, &crate::ExportOptions::default()));
+            doc.symbols.retain(|s| missing != Some(s.name.as_str()));
+            let (svg, warnings) = vectorcraft_doc::depth::with_deep_stack(|| crate::export_with_report(&doc, &crate::ExportOptions::default()));
             let xml = Xml::parse_with_options(&svg, ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
-            assert_eq!(shown(&xml, xml.root_element()), want, "{on_page:?}: {svg}");
+            assert_eq!(shown(&xml, xml.root_element()), want, "{on_page:?} without {missing:?}: {svg}");
+            let about = warnings.iter().filter(|w| *w == NESTED_SYMBOLS).count();
+            assert_eq!(about, usize::from(warned), "{on_page:?} without {missing:?}: {warnings:?}");
         }
     }
 

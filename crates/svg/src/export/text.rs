@@ -1,4 +1,4 @@
-use super::nodes::{MAX_INLINE_NEST, OutlineScale};
+use super::nodes::{MAX_INLINE_NEST, NESTED_SYMBOLS, OutlineScale};
 use super::output::{xml_attr_escape, xml_text};
 use super::{
     Affine, AppearanceItem, Arc, BTreeMap, BTreeSet, BezPath, BlendMode, CharStyle, FillRule, FontDb, FontFace, GradientKind, HashMap, ImageTag,
@@ -393,11 +393,16 @@ impl Writer<'_> {
         (bare.opacity, bare.blend, bare.isolate) = (fade, BlendMode::Normal, false);
         let anonymous = std::mem::replace(&mut self.anonymous, true);
         chars(self, &bare);
-        let inlines = if self.inline_nest < MAX_INLINE_NEST { &lay.inlines[..] } else { &[] };
-        self.art_cut |= inlines.len() < lay.inlines.len();
+        let (inlines, too_deep) = if self.inline_nest < MAX_INLINE_NEST { (&lay.inlines[..], &[][..]) } else { (&[][..], &lay.inlines[..]) };
+        self.art_cut |= !too_deep.is_empty();
+        // A graphic whose symbol is missing shows nothing at any depth.
+        let graphic = |run: usize| t.runs.get(run).and_then(|r| r.inline.as_ref());
+        if too_deep.iter().any(|ig| graphic(ig.run).is_some_and(|art| self.symbol_lookup.symbol(&art.symbol).is_some())) {
+            self.warn(NESTED_SYMBOLS);
+        }
         self.inline_nest += 1;
         for ig in inlines {
-            let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
+            let Some(art) = graphic(ig.run) else { continue };
             let placement = doc.inline_placement(&art.symbol, t.xf * ig.xf);
             let inst = Node::new(NodeId(u64::MAX), NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf: placement.xf });
             self.inline_reach = self.inline_reach.max(self.inline_nest);
