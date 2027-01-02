@@ -1150,3 +1150,58 @@ fn an_undo_scope_in_an_open_preview_is_not_taken_back_with_an_edit_left_in_place
         }
     }
 }
+
+/// A preview that was open when an undo scope began and is kept in the scope makes an undo step that leads back to before
+/// the preview. The scope cannot be taken back then, although the document is as it was when the scope began: the move of
+/// the preview would go too. It stays open with its step. The same holds for a scope in an undo group.
+#[test]
+fn an_undo_scope_is_not_taken_back_past_a_preview_that_was_open_when_it_began() {
+    for grouped in [false, true] {
+        let (mut s, square) = moved_square();
+        let count = steps(&s);
+        if grouped {
+            s.begin_undo_group();
+        }
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 3, "dy": 0})).unwrap();
+        let scope = s.begin_undo_scope().unwrap();
+        s.commit_interaction().unwrap();
+        let kept = (Some(18.0), (count.0 + 1, 0));
+        assert_eq!((left_edge(&s, square), steps(&s)), kept, "grouped {grouped}: the move is a step of the group");
+        assert!(!s.take_back_undo_scope(scope.clone()), "grouped {grouped}");
+        assert_eq!((left_edge(&s, square), steps(&s)), kept, "grouped {grouped}: the move stays");
+        assert!(s.doc().unwrap().undo_group.is_some(), "grouped {grouped}: the scope stays open");
+        s.end_undo_scope(scope, false);
+        s.end_undo_group(false);
+        assert_eq!((left_edge(&s, square), steps(&s)), kept, "grouped {grouped}: kept");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), (count.0, 1)), "grouped {grouped}: undone");
+    }
+}
+
+/// Hiding the perspective grid records no undo step, so the step of the next edit in an undo scope leads to the document
+/// with the grid hidden. Once the edits have taken each other back and the grid shows again, a scope in an undo group is
+/// taken back with its step. A scope that opened its own group would go back to the hidden grid, so it stays open.
+#[test]
+fn an_undo_scope_that_hid_the_grid_for_a_while_is_taken_back_in_an_undo_group() {
+    for grouped in [false, true] {
+        let (mut s, square) = moved_square();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+        select(&mut s, &[square]);
+        let (before, count) = (s.doc().unwrap().doc.clone(), steps(&s));
+        if grouped {
+            s.begin_undo_group();
+        }
+        let scope = s.begin_undo_scope().unwrap();
+        run(&mut s, "perspective.grid.show", json!({"visible": false}));
+        run(&mut s, "object.move", json!({"dx": 3, "dy": 0}));
+        run(&mut s, "object.move", json!({"dx": -3, "dy": 0}));
+        run(&mut s, "perspective.grid.show", json!({"visible": true}));
+        let kept = (count.0 + 1, 0);
+        assert_eq!((s.doc().unwrap().doc.is_back_at(&before), steps(&s)), (true, kept), "grouped {grouped}");
+        assert_eq!(s.take_back_undo_scope(scope.clone()), grouped, "grouped {grouped}");
+        let left = if grouped { count } else { kept };
+        assert_eq!((s.doc().unwrap().doc.is_back_at(&before), steps(&s)), (true, left), "grouped {grouped}: afterward");
+        s.end_undo_scope(scope, false);
+    }
+}
