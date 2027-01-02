@@ -1560,8 +1560,9 @@ fn art_counts() -> ((usize, usize), u64) {
 /// strokes cut at their limit since the counts ([`art_counts`]) were `before`, in the `written` areas of
 /// `doc` that the images show. The whole image was drawn over the region and at the scale `drawn`:
 /// where the images show only parts of it, the art that reaches them is drawn again to tell, for a cut
-/// stroke over no more than those parts. A symbol or group with a raster effect counts whole. Without an
-/// image there is none.
+/// stroke over no more than those parts. A symbol or group with a raster effect counts whole. Also the
+/// warning for a pattern fill in those areas that lacks repeats of its art
+/// ([`super::fileio::repeats_left_out_warning`]). Without an image there is none.
 fn written_art_warnings(
     doc: &Document,
     s: &WebSettings,
@@ -1577,10 +1578,32 @@ fn written_art_warnings(
     }
     let found: Vec<_> = contour_warnings(contours).chain(cut_brush_warning(cut_before)).collect();
     let (region, scale) = drawn;
+    // Measuring the tiles can cut brush strokes too, so it follows the last look at their count.
+    let repeats = || {
+        let (width, height) = vectorcraft_render::region_pixels(region, scale);
+        let edge = |v: f64, origin: f64, limit: u32| origin + ((v - origin) * scale).round().clamp(0.0, f64::from(limit)) / scale;
+        let areas: Vec<_> = written
+            .iter()
+            .map(|r| {
+                if *r == region {
+                    // The whole image is at least one pixel wide and one pixel high.
+                    vectorcraft_render::pixel_area(region, scale)
+                } else {
+                    Rect::new(
+                        edge(r.x0, region.x0, width),
+                        edge(r.y0, region.y0, height),
+                        edge(r.x1, region.x0, width),
+                        edge(r.y1, region.y0, height),
+                    )
+                }
+            })
+            .collect();
+        super::fileio::repeats_left_out_warning(doc, Some(&areas))
+    };
     // Slices do not overlap: together they can show all of the image.
     let covered: f64 = written.iter().map(|r| r.intersect(region).area()).sum();
     if found.is_empty() || covered >= region.area() * (1.0 - 1e-9) {
-        return found;
+        return found.into_iter().chain(repeats()).collect();
     }
     // A slice ends on a whole pixel.
     let areas: Vec<Rect> = written.iter().map(|r| r.inflate(1.0 / scale, 1.0 / scale)).collect();
@@ -1604,7 +1627,31 @@ fn written_art_warnings(
         };
         warnings.extend(without_lobe_fallback(|| vectorcraft_render::without_rasterize_band_fallbacks(|| areas.iter().find_map(cut_in))));
     }
+    warnings.extend(repeats());
     warnings
+}
+
+/// A pattern fill that lacks repeats of its art is reported for the slices that show it.
+#[cfg(test)]
+#[test]
+fn web_slices_report_the_pattern_fills_they_show_without_some_repeats() {
+    use super::fileio::{PATTERN_REPEATS_LEFT_OUT, shadowed_tile_fill};
+
+    // The object covers (10, 10) to (40, 40).
+    let (doc, _) = shadowed_tile_fill(1_000.0);
+    let region = doc.artboards[0].rect;
+    let (beside, over) = (Rect::new(0.0, 0.0, 50.0, 8.0), Rect::new(0.0, 8.0, 50.0, 50.0));
+    let settings = WebSettings::default();
+    let warnings = |written: &[Rect]| written_art_warnings(&doc, &settings, false, (region, 1.0), written, art_counts());
+    assert!([warnings(&[]), warnings(&[beside])].concat().is_empty());
+    for written in [&[region][..], &[over], &[beside, over]] {
+        assert_eq!(warnings(written), [PATTERN_REPEATS_LEFT_OUT], "{written:?}");
+    }
+    // At scale 0.28, the slice ends at pixel 3, or about y = 10.7.
+    let rounded = Rect::new(0.0, 0.0, 50.0, 9.6);
+    assert_eq!(written_art_warnings(&doc, &settings, false, (region, 0.28), &[rounded], art_counts()), [PATTERN_REPEATS_LEFT_OUT]);
+    // At scale 1, the slice ends at pixel 9.
+    assert!(warnings(&[Rect::new(0.0, 0.0, 50.0, 9.4)]).is_empty());
 }
 
 /// A brush stroke cut at its limit is reported for the images that show it: not without an image, and not

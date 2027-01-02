@@ -153,10 +153,10 @@ fn paints(i: &AppearanceItem) -> bool {
 fn printed_patterns<'a>(n: &'a Node, runs: &[&'a TextRun]) -> Vec<&'a str> {
     let image = matches!(n.kind, NodeKind::Image(_));
     let rows = n.appearance.items.iter().filter(|i| paints(i) && (!image || vectorcraft_doc::overprint::image_row_draws(i)));
-    let mut out: Vec<&str> = rows.filter_map(|i| pattern_name(i.paint())).collect();
+    let mut out: Vec<&str> = rows.filter_map(|i| drawn_pattern_name(i.paint())).collect();
     if let NodeKind::Text(t) = &n.kind {
         let ruby = ruby_runs(t);
-        out.extend(runs.iter().copied().flat_map(|r| drawn_run_paints(t, &ruby, r)).filter_map(pattern_name));
+        out.extend(runs.iter().copied().flat_map(|r| drawn_run_paints(t, &ruby, r)).filter_map(drawn_pattern_name));
     }
     out
 }
@@ -190,13 +190,26 @@ fn draws_shapes_alone(n: &Node, combined: bool, in_blend: bool) -> bool {
 
 /// The patterns that paint the frame or path of type `n` when it prints.
 fn type_path_patterns(n: &Node) -> Vec<&str> {
-    drawn_type_path_appearance(n).into_iter().flat_map(|a| a.items.iter()).filter(|i| paints(i)).filter_map(|i| pattern_name(i.paint())).collect()
+    drawn_type_path_appearance(n)
+        .into_iter()
+        .flat_map(|a| a.items.iter())
+        .filter(|i| paints(i))
+        .filter_map(|i| drawn_pattern_name(i.paint()))
+        .collect()
 }
 
 /// The name of pattern paint `p`.
 fn pattern_name(p: &Paint) -> Option<&str> {
     match p {
         Paint::Pattern { pattern, .. } => Some(pattern.as_str()),
+        _ => None,
+    }
+}
+
+/// The name of a pattern paint whose transform has an inverse.
+fn drawn_pattern_name(p: &Paint) -> Option<&str> {
+    match p {
+        Paint::Pattern { pattern, xf } if xf.inverse().is_finite() => Some(pattern.as_str()),
         _ => None,
     }
 }
@@ -672,15 +685,20 @@ pub(super) fn exported_art(
     omit_pattern_tiles: bool,
     makes_image: &dyn Fn(&Node) -> bool,
 ) -> PrintedArt {
-    let mut walk = Printed::new(d);
-    walk.fallbacks = Some(PrintedFallbacks::default());
-    walk.images = Some(BTreeMap::new());
-    walk.hidden = hidden;
+    let mut walk = Printed::for_export(d, hidden, makes_image);
     walk.omit_masks = omit_masks;
     walk.omit_pattern_tiles = omit_pattern_tiles;
-    walk.makes_image = Some(makes_image);
     walk.children(&d.layers, areas.map(PrintAreas::Sheet).as_ref());
     walk.into_art()
+}
+
+/// The patterns that a raster export of `areas` draws as tiles.
+pub(super) fn tiled_patterns(d: &Document, areas: Option<&[Rect]>) -> HashSet<String> {
+    let makes_image = |_: &Node| false;
+    let mut walk = Printed::for_export(d, HiddenArtwork::Omitted, &makes_image);
+    walk.tile_depth = Some(0);
+    walk.children(&d.layers, areas.map(PrintAreas::Sheet).as_ref());
+    walk.patterns.into_iter().map(|(name, _)| name).collect()
 }
 
 pub(super) struct PrintedArt {
@@ -1123,9 +1141,9 @@ impl PaintArt<'_> {
 /// What the walk of a resource's art depends on besides the art: whether it paints, whether it
 /// only shapes a mask, whether it is in a raster effect, whether overprinting images are omitted,
 /// whether it only shapes a clipping region, which images draw their pixels, whether its strokes
-/// count without their brushes, whether its brushes alone count, and what becomes of the inline
-/// graphics in it.
-type WalkState = (bool, bool, bool, bool, bool, ImagePixels, bool, bool, InlineArt);
+/// count without their brushes, whether its brushes alone count, what becomes of the inline
+/// graphics in it, and the tile depth when counted.
+type WalkState = (bool, bool, bool, bool, bool, ImagePixels, bool, bool, InlineArt, Option<u32>);
 
 /// [`Printed::in_effect`] and [`Printed::skip_overprints`] around an object.
 #[derive(Clone, Copy, Default)]
@@ -1219,6 +1237,8 @@ struct Printed<'a> {
     /// The symbols and patterns whose art was walked.
     symbols: BTreeSet<(String, WalkState)>,
     patterns: BTreeSet<(String, WalkState)>,
+    /// The number of tiles around the art being walked, or `None` when tiles are not counted.
+    tile_depth: Option<u32>,
     /// The symbols walked as the instances with overrides draw them, with those overrides and the
     /// color a Repeater gives the instance.
     overridden: BTreeSet<(String, String, WalkState)>,
@@ -1563,6 +1583,15 @@ impl<'a> Printed<'a> {
         Self::for_layers(d, &d.layers)
     }
 
+    fn for_export(d: &'a Document, hidden: HiddenArtwork, makes_image: &'a dyn Fn(&Node) -> bool) -> Self {
+        let mut walk = Self::new(d);
+        walk.fallbacks = Some(PrintedFallbacks::default());
+        walk.images = Some(BTreeMap::new());
+        walk.hidden = hidden;
+        walk.makes_image = Some(makes_image);
+        walk
+    }
+
     /// A walk of `layers` using the resources of `d`.
     fn for_layers(d: &'a Document, layers: &'a [Arc<Node>]) -> Self {
         let boxes = d.symbol_boxes();
@@ -1591,6 +1620,7 @@ impl<'a> Printed<'a> {
             drawn: None,
             symbols: BTreeSet::new(),
             patterns: BTreeSet::new(),
+            tile_depth: None,
             overridden: BTreeSet::new(),
             preflight: None,
             check_ruby: false,
@@ -1671,6 +1701,7 @@ impl<'a> Printed<'a> {
             self.unbrushed,
             self.brushes_only.is_some(),
             self.inline_art,
+            self.tile_depth,
         )
     }
 
@@ -2143,6 +2174,10 @@ impl<'a> Printed<'a> {
     /// The art that the fills, strokes and effects of `n` draw, whose characters `runs` draw, and that of
     /// its frame or path of type.
     fn paint_arts<'n>(&self, n: &'n Node, runs: &[&'n TextRun], (unbrushed, brushes_only): (bool, bool)) -> (PaintArt<'n>, PaintArt<'n>) {
+        if self.tile_depth.is_some() && n.is_guide() {
+            // Raster exports omit guides, even when they have a fill.
+            return (PaintArt::default(), PaintArt::default());
+        }
         let mut paint = PaintArt { brushed: !unbrushed && vectorcraft_brush::has_brush(n), ..Default::default() };
         let mut frame = PaintArt { brushed: !unbrushed && type_path_has_brush(n), ..Default::default() };
         if !brushes_only {
@@ -2744,14 +2779,19 @@ impl<'a> Printed<'a> {
         if pixels == ImagePixels::InPatterns {
             self.pixels = ImagePixels::All;
         }
-        let patterns = if self.omit_pattern_tiles && !self.in_effect { &[][..] } else { paint.patterns.as_slice() };
+        let tile_depth = self.tile_depth;
+        let tiles_omitted = self.omit_pattern_tiles && !self.in_effect;
+        let depth_limit = tile_depth.is_some_and(|depth| depth >= vectorcraft_doc::pattern::MAX_TILE_DEPTH);
+        let patterns = if tiles_omitted || depth_limit { &[][..] } else { paint.patterns.as_slice() };
         for &name in patterns {
             if self.patterns.insert((name.to_string(), self.state()))
                 && let Some(p) = d.pattern(name)
             {
+                self.tile_depth = tile_depth.map(|depth| depth + 1);
                 for art in &p.art {
                     self.resource_art(art, false);
                 }
+                self.tile_depth = tile_depth;
             }
         }
         // The symbols on the faces of 3D effects. The PDF writer omits none of their images.
@@ -5449,6 +5489,42 @@ mod tests {
             walk.children(std::slice::from_ref(&blend), areas);
             let families: Vec<String> = walk.fonts.into_iter().map(|(family, ..)| family).collect();
             assert_eq!(families, ["Tile Font"]);
+        }
+    }
+
+    /// The type in a pattern tile counts for a fill, a stroke, characters and the frame of area type, unless
+    /// the transform of the pattern has no inverse: no tile is drawn then.
+    #[test]
+    fn printed_fonts_leave_out_the_tiles_of_a_pattern_without_an_inverse_transform() {
+        use craft_geom::{Affine, Point, shapes};
+        use vectorcraft_doc::Appearance;
+
+        let frame = Rect::new(10.0, 10.0, 90.0, 70.0);
+        let style = |family: &str| CharStyle { font_family: family.into(), ..Default::default() };
+        let type_with = |change: &dyn Fn(&mut TextObject)| {
+            let mut text = TextObject::point(Point::ZERO, "x", style("Source Sans 3"));
+            text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(frame) };
+            change(&mut text);
+            Node::new(NodeId(900), NodeKind::Text(Box::new(text)))
+        };
+        let path = |look: Appearance| Node::path(NodeId(900), shapes::rectangle(frame), look);
+        for (xf, drawn) in [(Affine::scale_non_uniform(2.0, 0.5), true), (Affine::scale_non_uniform(0.0, 1.0), false)] {
+            let pattern = || Paint::Pattern { pattern: "Letters".into(), xf };
+            let objects = [
+                ("a fill", path(Appearance::basic(pattern(), Paint::None, 0.0))),
+                ("a stroke", path(Appearance::basic(Paint::None, pattern(), 2.0))),
+                ("characters", type_with(&|t| t.runs[0].style.fill = pattern())),
+                ("a type frame", type_with(&|t| t.type_path_paint = Some(Box::new(Appearance::basic(pattern(), Paint::None, 0.0))))),
+            ];
+            for (what, object) in objects {
+                let mut doc = Document::new(100.0, 80.0);
+                let letter = TextObject::point(Point::new(0.0, 10.0), "x", style("Tile Font"));
+                let tile = Arc::new(Node::new(NodeId(901), NodeKind::Text(Box::new(letter))));
+                doc.patterns.push(vectorcraft_doc::PatternDef::new("Letters", vec![tile]));
+                let mut walk = Printed::new(&doc);
+                walk.children(&[Arc::new(object)], None);
+                assert_eq!(walk.fonts.iter().any(|(family, ..)| family == "Tile Font"), drawn, "{what}, {xf:?}");
+            }
         }
     }
 

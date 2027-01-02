@@ -881,6 +881,13 @@ fn unexpanded_pattern_fills_count_when_their_tiles_are_drawn_see_through() {
         let copies = vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
         n.appearance.effects.extend([copies.clone(), copies]);
     }
+    /// Many copies of a see-through path in its own tile, and all of them again ten tiles beside it.
+    fn copied_beside(n: &mut Node) {
+        n.opacity = 0.5;
+        for params in [json!({"moveH": 0.01, "copies": 900}), json!({"moveH": 0.01, "copies": 300}), json!({"moveH": 320, "copies": 1})] {
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        }
+    }
     /// A Transform effect that makes the pattern of what it is on a thousand times as large.
     fn scaling() -> vectorcraft_doc::Effect {
         let params = json!({"scaleH": 100_000, "scaleV": 100_000, "patterns": true});
@@ -928,6 +935,8 @@ fn unexpanded_pattern_fills_count_when_their_tiles_are_drawn_see_through() {
         ("more tiles than a fill places", Affine::scale(1e-3), see_through, |_| {}, whole, [true, false]),
         ("tiles whose effects make too many copies", Affine::IDENTITY, copied, |_| {}, whole, [true, false]),
         ("such tiles with one on the page", Affine::IDENTITY, copied, |_| {}, part, [true, true]),
+        // The writers place no tile for the copies that reach the page from the tiles beside it.
+        ("one tile on the page, with copies of the tiles beside it", Affine::IDENTITY, copied_beside, |_| {}, part, [true, true]),
         ("a placement that cannot be inverted", Affine::scale(0.0), see_through, |_| {}, whole, [false, false]),
         ("a hidden shape", Affine::IDENTITY, see_through, |n| n.visible = false, whole, [false, false]),
         ("too many copies of hidden art only", Affine::IDENTITY, |n| with_copies(n, |n| n.visible = false), |_| {}, whole, [true, true]),

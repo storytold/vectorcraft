@@ -497,14 +497,16 @@ pub use super::fonts::checking_type_edges;
 /// art ([`Document::with_artboard_fills`]). The notes are type on the artboard that doesn't fit its
 /// frame or (File Handling › Warn When Type Runs Over an Artboard's Edge, [`checking_type_edges`])
 /// runs over its edge, then a stroke outline drawn with its inner lobes
-/// (`STROKE_OUTLINE_LOBES`), then those of [`with_render_warnings`], then type in a missing font or
-/// style (drawn in another one), then linked files drawn from their previews. A canceled draw gives
-/// no notes. The document's links are looked for from `base`. `trace_options` identifies
+/// (`STROKE_OUTLINE_LOBES`), then those of [`with_render_warnings`], then a pattern fill that lacks
+/// repeats of its art, then type in a missing font or style (drawn in another one), then linked files
+/// drawn from their previews. A canceled draw gives no notes. The document's links are looked for from
+/// `base`. `scale` is the number of pixels per point that `draw` draws at. `trace_options` identifies
 /// which Image Trace views draw their source images in the render.
 pub fn with_png_export_warnings<R>(
     doc: &Document,
     base: super::links::LinkBase<'_>,
     artboard: usize,
+    scale: f64,
     trace_options: Option<&RenderOptions>,
     draw: impl FnOnce(&Document) -> R,
 ) -> (R, Vec<String>) {
@@ -528,9 +530,11 @@ pub fn with_png_export_warnings<R>(
         warnings.push(STROKE_OUTLINE_LOBES.into());
     }
     warnings.extend(notes.into_iter().map(str::to_owned));
+    let areas: Vec<Rect> = regions.iter().map(|r| vectorcraft_render::pixel_area(*r, scale)).collect();
+    warnings.extend(super::fileio::repeats_left_out_warning(shown, Some(&areas)).map(str::to_owned));
     let hidden = super::fileio::HiddenArtwork::Omitted;
-    warnings.extend(super::fonts::export_font_warnings(shown, &shown.layers, Some(&regions), hidden));
-    warnings.extend(super::fonts::drawn_bitmap_preview_warnings(&linked, shown, &[], Some(&regions), hidden, trace_options));
+    warnings.extend(super::fonts::export_font_warnings(shown, &shown.layers, Some(&areas), hidden));
+    warnings.extend(super::fonts::drawn_bitmap_preview_warnings(&linked, shown, &[], Some(&areas), hidden, trace_options));
     (drawn, warnings)
 }
 

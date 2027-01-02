@@ -58,6 +58,38 @@ pub fn region_pixels(region: Rect, scale: f64) -> (u32, u32) {
     ((region.width() * scale).round().max(1.0) as u32, (region.height() * scale).round().max(1.0) as u32)
 }
 
+/// The area that the picture of `region` at `scale` pixels per point shows: whole pixels
+/// ([`region_pixels`]) from the top left corner of `region`.
+pub fn pixel_area(region: Rect, scale: f64) -> Rect {
+    let (width, height) = region_pixels(region, scale);
+    let end = |from: f64, to: f64, pixels: u32| {
+        let pixels = f64::from(pixels);
+        // A size in whole pixels keeps its edge, without the rounding errors of the division.
+        if ((to - from) * scale - pixels).abs() < 1e-6 { to } else { from + pixels / scale }
+    };
+    Rect::new(region.x0, region.y0, end(region.x0, region.x1, width), end(region.y0, region.y1, height))
+}
+
 pub(crate) fn rects_overlap(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A picture shows whole pixels from the corner of its region: part of a pixel more or less than the
+    /// region, at least one pixel, and the region itself when its size is whole.
+    #[test]
+    fn the_area_of_a_picture_ends_on_a_whole_pixel() {
+        let rows = [
+            ("a size rounded up and one rounded down", Rect::new(10.0, 20.0, 60.6, 50.4), 1.0, Rect::new(10.0, 20.0, 61.0, 50.0)),
+            ("pixels of half a point", Rect::new(0.0, 0.0, 5.3, 5.2), 2.0, Rect::new(0.0, 0.0, 5.5, 5.0)),
+            ("less than a pixel", Rect::new(3.0, 4.0, 3.2, 4.0), 1.0, Rect::new(3.0, 4.0, 4.0, 5.0)),
+            ("whole pixels", Rect::new(0.1, 0.0, 0.3, 0.7), 10.0, Rect::new(0.1, 0.0, 0.3, 0.7)),
+        ];
+        for (what, region, scale, shown) in rows {
+            assert_eq!(pixel_area(region, scale), shown, "{what}");
+        }
+    }
 }

@@ -154,6 +154,69 @@ fn near(a: Rect, b: Rect) -> bool {
 /// Instance indices `(i0, i1, j0, j1)`: columns `i0..=i1` of rows `j0..=j1`.
 type IndexRange = (i64, i64, i64, i64);
 
+/// Counts the positions in the ranges once, splitting the rows wherever a range starts or ends.
+fn position_count(ranges: &[IndexRange]) -> i64 {
+    let mut rows: Vec<_> = ranges.iter().flat_map(|r| [r.2, r.3 + 1]).collect();
+    rows.sort_unstable();
+    rows.dedup();
+    let mut columns = ranges.to_vec();
+    columns.sort_unstable_by_key(|r| r.0);
+
+    let mut total = 0;
+    for strip in rows.windows(2) {
+        let mut width = 0;
+        let mut end = i64::MIN;
+        for &(i0, i1, j0, j1) in &columns {
+            if (j0..=j1).contains(&strip[0]) {
+                width += (i1 + 1).saturating_sub(i0.max(end)).max(0);
+                end = end.max(i1 + 1);
+            }
+        }
+        total += width * strip[1].saturating_sub(strip[0]);
+    }
+    total
+}
+
+/// The most boxes of painted art far from its tile that [`extend_far_boxes`] keeps apart.
+const MAX_FAR_BOXES: usize = 32;
+
+/// Add the boxes `far` of painted art that lies far from its tile, without those inside another.
+/// Past [`MAX_FAR_BOXES`], the two boxes with the least empty space in the box around both are
+/// joined, so boxes close together are joined before distant ones.
+fn extend_far_boxes(boxes: &mut Vec<Rect>, mut far: Vec<Rect>) {
+    // A containing box sorts ahead of the boxes it contains, so later boxes cannot replace it.
+    let key = |b: &Rect| [b.x0, -b.x1, b.y0, -b.y1];
+    far.sort_unstable_by(|a, b| key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal));
+    let start = boxes.len();
+    for b in far {
+        if boxes[start..].iter().any(|held| held.contains_rect(b)) {
+            continue;
+        }
+        boxes.push(b);
+        if boxes.len() - start > MAX_FAR_BOXES {
+            let (i, j) = closest_pair(&boxes[start..]);
+            let joined = boxes.swap_remove(start + j);
+            boxes[start + i] = boxes[start + i].union(joined);
+        }
+    }
+}
+
+/// The indices, in ascending order, of the two boxes with the least empty space in the box around
+/// both. `boxes` has at least two.
+fn closest_pair(boxes: &[Rect]) -> (usize, usize) {
+    let mut best = (0, 1);
+    let mut least = f64::INFINITY;
+    for (j, b) in boxes.iter().enumerate() {
+        for (i, a) in boxes[..j].iter().enumerate() {
+            let empty = a.union(*b).area() - a.area() - b.area();
+            if empty < least {
+                (best, least) = ((i, j), empty);
+            }
+        }
+    }
+    best
+}
+
 /// The integers in the closed ranges `spans`, each once, ascending (`up`) or descending.
 fn walk(spans: impl IntoIterator<Item = (i64, i64)>, up: bool) -> Vec<i64> {
     let mut spans: Vec<(i64, i64)> = spans.into_iter().collect();
@@ -430,9 +493,69 @@ impl PatternDef {
     /// Offsets (pattern space) of every instance whose art touches `region` (pattern space), in
     /// paint order: the instances "in front" per [`Overlap`] come last.
     pub fn offsets_covering(&self, region: Rect) -> Vec<Vec2> {
-        let Some((boxes, ranges)) = self.covering_ranges(region) else {
-            return vec![];
-        };
+        self.offsets_reaching(region, &[])
+    }
+    /// [`Self::offsets_covering`] with the instances whose `painted` boxes touch `region` too: the
+    /// box of what each object paints with its effects, in the art's coordinates. The boxes add
+    /// instances only where `region` and a whole [period](Self::period) both fit the limits on
+    /// positions and on copies of the art ([`Self::copies_fit`]).
+    pub fn offsets_reaching(&self, region: Rect, painted: &[Rect]) -> Vec<Vec2> {
+        self.offsets_as_drawn(region, painted).unwrap_or_else(|| self.offsets_of_art(region))
+    }
+
+    /// The instances that show in `region` where the canvas draws a whole [period](Self::period)
+    /// with the instances of [`Self::offsets_reaching`] and repeats it: these instances too, or
+    /// those of [`Self::offsets_covering`] when a whole period with the `painted` boxes is past a
+    /// limit. `None` when the period fits the limits and `region` does not.
+    pub fn offsets_as_drawn(&self, region: Rect, painted: &[Rect]) -> Option<Vec<Vec2>> {
+        if painted.iter().any(|b| b.is_finite() && !self.tile.contains_rect(*b)) {
+            let (w, h) = self.period();
+            let period = Rect::new(0.0, 0.0, w, h);
+            let offsets = self.offsets_with_painted(region, painted);
+            let period_fits = if region == period { offsets.is_some() } else { self.offsets_with_painted(period, painted).is_some() };
+            if period_fits {
+                return offsets;
+            }
+        }
+        Some(self.offsets_of_art(region))
+    }
+
+    /// The offsets at which the box of the art or the tile touches `region`.
+    fn offsets_of_art(&self, region: Rect) -> Vec<Vec2> {
+        self.covering_ranges(region).map(|(boxes, ranges)| self.offsets_in(region, &boxes, &ranges)).unwrap_or_default()
+    }
+
+    /// How many positions [`Self::offsets_reaching`] visits for the `painted` boxes at most, in
+    /// `region` and in a whole [period](Self::period). Boxes past the limit on positions visit none.
+    pub fn painted_positions(&self, region: Rect, painted: &[Rect]) -> usize {
+        let (w, h) = self.period();
+        let count = |region| self.ranges_reaching(region, painted).map_or(0, |(_, ranges)| position_count(&ranges));
+        usize::try_from(count(region) + count(Rect::new(0.0, 0.0, w, h))).unwrap_or(usize::MAX)
+    }
+
+    /// Returns the offsets with painted bounds when the region fits both limits.
+    fn offsets_with_painted(&self, region: Rect, painted: &[Rect]) -> Option<Vec<Vec2>> {
+        let (boxes, ranges) = self.ranges_reaching(region, painted)?;
+        let offsets = self.offsets_in(region, &boxes, &ranges);
+        self.copies_fit(offsets.len()).then_some(offsets)
+    }
+
+    /// Whether the `painted` boxes show art from more instances in a whole [period](Self::period) than
+    /// those of [`Self::offsets_covering`], and [`Self::offsets_reaching`] leaves them out because the
+    /// period with them is past a limit.
+    pub fn leaves_out_painted(&self, painted: &[Rect]) -> bool {
+        let (w, h) = self.period();
+        let period = Rect::new(0.0, 0.0, w, h);
+        let Some((own, own_ranges)) = self.covering_ranges(period) else { return false };
+        // The boxes that the art's own box does not hold take the positions past the limit.
+        let Some((boxes, ranges)) = self.ranges_reaching(period, painted) else { return true };
+        let count = self.offsets_in(period, &boxes, &ranges).len();
+        !self.copies_fit(count) && count > self.offsets_in(period, &own, &own_ranges).len()
+    }
+
+    /// The offsets in `ranges` at which one of `boxes` touches `region` ([`Self::ranges_reaching`]),
+    /// in paint order.
+    fn offsets_in(&self, region: Rect, boxes: &[Rect], ranges: &[IndexRange]) -> Vec<Vec2> {
         let hits = |o: Vec2| {
             boxes.iter().any(|&ab| {
                 let r = ab + o;
@@ -467,52 +590,44 @@ impl PatternDef {
     /// tests against `region`, with the index ranges `(i0, i1, j0, j1)` it walks for each, or
     /// `None` where it places nothing.
     fn covering_ranges(&self, region: Rect) -> Option<(Vec<Rect>, Vec<IndexRange>)> {
+        self.ranges_reaching(region, &[])
+    }
+
+    /// Returns separate boxes and index ranges for art that can reach the region.
+    fn ranges_reaching(&self, region: Rect, painted: &[Rect]) -> Option<(Vec<Rect>, Vec<IndexRange>)> {
         let (w, h) = (self.width(), self.height());
         let origin = self.tile.origin().to_vec2();
-        // An instance is counted where the box round its art and its tile reaches the region: the
-        // art's own box can fall short of what the art paints (effects, symbol instances measured
-        // without their symbols), and the box round both reaches farther.
-        // Art that lies more than a tile's size from its tile (images in the tiles of some .ai
-        // files come in thousands of points away) is counted where its own box or the tile
-        // reaches the region, each apart: the box round both would count every position in
-        // between, thousands of instances whose art lies far outside the region. There, what
-        // paints outside both boxes isn't counted.
         let tile = self.tile - origin;
-        let boxes = match self.art_bounds().map(|b| b - origin) {
-            Some(art) if near(art, tile.inflate(w, h)) => vec![art.union(tile)],
+        let nearby = tile.inflate(w, h);
+        // The tile and the art's own bounds share a box when they are close. Separate boxes avoid
+        // counting the positions between the tile and distant art.
+        let mut boxes = match self.art_bounds().map(|b| b - origin) {
+            Some(art) if near(art, nearby) => vec![art.union(tile)],
             Some(art) => vec![art, tile],
             None => vec![tile],
         };
+        let painted = painted.iter().map(|&b| b - origin).filter(|b| b.is_finite() && !boxes.iter().any(|held| held.contains_rect(*b)));
+        let (close, far): (Vec<_>, Vec<_>) = painted.partition(|&b| near(b, nearby));
+        boxes.extend(close.into_iter().reduce(|a, b| a.union(b)));
+        extend_far_boxes(&mut boxes, far);
         let (sx, sy) = self.tile_type.steps(w, h);
-        // Shifts of brick/hex rows or columns are < one tile.
-        // A region whose tile indices do not fit in integers (or are not finite) gives none, as does
-        // one with no positions, or whose walk would visit more than 250,000 positions for any box
-        // or for all boxes together (positions both boxes' ranges hold count once). Ranges are
-        // inclusive: `i0..=i1` is `i1 - i0 + 1` columns.
+        // Brick and hex shifts span less than one tile. The ranges include room for those shifts
+        // and round outward to whole indices. A range that exceeds the position limit on its own
+        // makes the whole walk too large.
         let index = |v: f64| (v.abs() < 9.0e18).then_some(v as i64);
-        let mut ranges: Vec<IndexRange> = Vec::with_capacity(boxes.len());
-        let mut total = 0i64;
+        let mut ranges = Vec::with_capacity(boxes.len());
         for ab in &boxes {
-            let (Some(i0), Some(i1), Some(j0), Some(j1)) = (
-                index(((region.x0 - ab.x1 - w) / sx).floor()),
-                index(((region.x1 - ab.x0 + w) / sx).ceil()),
-                index(((region.y0 - ab.y1 - h) / sy).floor()),
-                index(((region.y1 - ab.y0 + h) / sy).ceil()),
-            ) else {
-                return None;
-            };
-            let (i0, i1, j0, j1) = (i0 - 1, i1 + 1, j0 - 1, j1 + 1);
-            let span = |a: i64, b: i64| b.saturating_sub(a).saturating_add(1).max(0);
-            let (ni, nj) = (span(i0, i1), span(j0, j1));
-            // Each box is checked alone first: counts that saturate would cancel in the total.
-            if i1 <= i0 || j1 <= j0 || ni.saturating_mul(nj) > 250_000 {
+            let i0 = index(((region.x0 - ab.x1 - w) / sx).floor())? - 1;
+            let i1 = index(((region.x1 - ab.x0 + w) / sx).ceil())? + 1;
+            let j0 = index(((region.y0 - ab.y1 - h) / sy).floor())? - 1;
+            let j1 = index(((region.y1 - ab.y0 + h) / sy).ceil())? + 1;
+            let span = |a: i64, b: i64| b.saturating_sub(a).saturating_add(1);
+            if i1 <= i0 || j1 <= j0 || span(i0, i1).saturating_mul(span(j0, j1)) > 250_000 {
                 return None;
             }
-            let shared: i64 = ranges.iter().map(|r| span(i0.max(r.0), i1.min(r.1)).saturating_mul(span(j0.max(r.2), j1.min(r.3)))).sum();
-            total = total.saturating_add(ni.saturating_mul(nj)).saturating_sub(shared);
             ranges.push((i0, i1, j0, j1));
         }
-        (total <= 250_000).then_some((boxes, ranges))
+        (position_count(&ranges) <= 250_000).then_some((boxes, ranges))
     }
     /// Offsets of the pattern-editing preview copies (`copies`×`copies` around the tile, the
     /// centre `(0, 0)` excluded), in row-major order (not paint order).
@@ -564,15 +679,15 @@ impl PatternDef {
     /// `paint_xf` (pattern space → document), fresh-id-less (id 0). The pattern paints of the art
     /// move with it, as the canvas draws them, and its strokes keep their weight: a writer draws the
     /// art of a scaled pattern under [`Self::instance_xf`] instead, and Expand uses
-    /// [`Self::instances_in_with`].
+    /// [`Self::instances_at`].
     pub fn instances_in(&self, paint_xf: Affine, region: Rect) -> Vec<Node> {
-        self.instances_in_with(paint_xf, region, Scaling { patterns: true, ..Default::default() })
-    }
-    /// [`Self::instances_in`], each instance placed with `scaling` (what scales with `paint_xf`
-    /// besides geometry).
-    pub fn instances_in_with(&self, paint_xf: Affine, region: Rect, scaling: impl Into<Scaling>) -> Vec<Node> {
         let offsets = self.offsets_covering(paint_xf.inverse().transform_rect_bbox(region));
-        self.place_tiles(&self.art, &offsets, paint_xf, scaling.into())
+        self.instances_at(&offsets, paint_xf, Scaling { patterns: true, ..Default::default() })
+    }
+    /// The instances at `offsets` under `paint_xf` as plain nodes, without ids (id 0), each placed
+    /// with `scaling` (what scales with `paint_xf` besides geometry).
+    pub fn instances_at(&self, offsets: &[Vec2], paint_xf: Affine, scaling: impl Into<Scaling>) -> Vec<Node> {
+        self.place_tiles(&self.art, offsets, paint_xf, scaling.into())
     }
 
     /// The tile's art where it is stored, without ids (id 0), for a writer that places it itself:
@@ -659,41 +774,51 @@ impl PatternDef {
     /// cloning it. `None` when the expansion has no room for the art or the tiles, for a fill that
     /// needs too many tiles ([`Self::exceeds_tile_limit`]), and when the tiles are too detailed, as
     /// stored ([`Self::copies_fit`]) or as evaluated, so the caller keeps the pattern fill. A placement
-    /// that can't be inverted lays none.
+    /// that can't be inverted lays none. The tiles are those of [`Self::offsets_covering`].
     pub fn instances_in_for_warp(&self, paint_xf: Affine, region: Rect, scaling: impl Into<Scaling>, art: crate::live::TileArt) -> Option<Vec<Node>> {
-        self.instances_in_for_warp_reserving(paint_xf, region, scaling, art, |_| true)
+        self.instances_in_for_warp_reserving(paint_xf, region, scaling, art, |_| Vec::new(), |_| true)
     }
 
-    /// [`Self::instances_in_for_warp`] with `reserve` also charged for the tiles' objects: those of the
-    /// art as it is stored before it is evaluated, and what evaluating adds to them before any tile
-    /// is cloned. `None` also when it refuses.
+    /// [`Self::instances_in_for_warp`] with the instances that only the painted art shows in
+    /// `region` too ([`Self::offsets_as_drawn`]): `painted` measures the box of what each evaluated
+    /// object paints with its effects, once, in the art's coordinates. `None` also when a whole period
+    /// with these instances fits the limits and `region` with them does not. `reserve` is charged for
+    /// the objects of the tiles: those of the art as it is stored before it is evaluated, and, before
+    /// any tile is cloned, what evaluating adds to them and the objects of the tiles that the painted
+    /// boxes add. `None` also when it refuses.
     pub fn instances_in_for_warp_reserving(
         &self,
         paint_xf: Affine,
         region: Rect,
         scaling: impl Into<Scaling>,
         art: crate::live::TileArt,
+        painted: impl Fn(&[Arc<Node>]) -> Vec<Rect>,
         reserve: impl Fn(usize) -> bool,
     ) -> Option<Vec<Node>> {
         if self.exceeds_tile_limit(paint_xf, region) {
             return None;
         }
-        let offsets = self.offsets_covering(paint_xf.inverse().transform_rect_bbox(region));
-        if offsets.is_empty() {
+        let near = paint_xf.inverse().transform_rect_bbox(region);
+        let covering = self.offsets_covering(near).len();
+        if covering == 0 {
             return Some(vec![]);
         }
-        if !self.copies_fit(offsets.len()) {
+        if !self.copies_fit(covering) {
             return None;
         }
         let size = |art: &[Arc<Node>], of: fn(&Node) -> usize| art.iter().map(|a| of(a)).fold(0usize, usize::saturating_add);
         // Evaluating the art spends its work an object at a time, which is lost where the tiles then
         // do not fit: look for room for the tiles first.
-        let work = crate::live::TileWork::start(|| size(&self.art, crate::live::placement_size), offsets.len())?;
+        let work = crate::live::TileWork::start(|| size(&self.art, crate::live::placement_size), covering)?;
         let stored = size(&self.art, Node::count_with_masks);
-        if !reserve(stored.saturating_mul(offsets.len())) {
+        if !reserve(stored.saturating_mul(covering)) {
             return None;
         }
+        let refusals = crate::live::generation_refusals();
         let art = self.art.iter().map(|a| art(a).map(Arc::new)).collect::<Option<Vec<_>>>()?;
+        // Measuring evaluates the effects that are left on the art again.
+        let boxes = crate::live::without_second_charge(refusals, || painted(&art));
+        let offsets = self.offsets_as_drawn(near, &boxes)?;
         if !art_copies_fit(&art, offsets.len()) {
             return None;
         }
@@ -702,7 +827,8 @@ impl PatternDef {
         let objects = size(&art, Node::count);
         let masked = evaluated.saturating_sub(objects).saturating_sub(stored.saturating_sub(size(&self.art, Node::count)));
         let work_fits = work.reserve_copies(|| size(&art, crate::live::placement_size), objects, masked, offsets.len());
-        let fits = work_fits && reserve(added.saturating_mul(offsets.len()));
+        let more = stored.saturating_mul(offsets.len().saturating_sub(covering));
+        let fits = work_fits && reserve(added.saturating_mul(offsets.len()).saturating_add(more));
         fits.then(|| self.place_tiles(&art, &offsets, paint_xf, scaling.into()))
     }
 
@@ -8190,6 +8316,157 @@ mod tests {
         assert_eq!(far.offsets_covering(Rect::new(0.0, 0.0, 3950.0, 3950.0)).len(), 225_025);
     }
 
+    /// The box of what the art paints adds the instances that it touches the region from, in paint
+    /// order. One that is not finite, or too large to walk the positions of, adds none.
+    #[test]
+    fn the_painted_box_adds_the_instances_that_reach_the_region() {
+        let base = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        let region = Rect::new(1.0, 1.0, 9.0, 9.0);
+        let own = [Vec2::ZERO];
+        assert_eq!(base.offsets_covering(region), own);
+        let painted = Rect::new(20.0, 0.0, 30.0, 10.0);
+        let left = Vec2::new(-20.0, 0.0);
+        for (right_in_front, expected) in [(true, [left, Vec2::ZERO]), (false, [Vec2::ZERO, left])] {
+            let def = PatternDef { overlap: Overlap { right_in_front, bottom_in_front: true }, ..base.clone() };
+            assert_eq!(def.offsets_reaching(region, &[painted]), expected, "right in front: {right_in_front}");
+        }
+        // The box is in the coordinates of the art, whose tile can start anywhere.
+        let shift = Vec2::new(300.0, -70.0);
+        let far = PatternDef { tile: base.tile + shift, ..PatternDef::new("p", vec![sq(300.0, -70.0, 10.0)]) };
+        let found = far.offsets_reaching(region, &[painted + shift]);
+        assert!(found.len() == 2 && found.contains(&left) && found.contains(&Vec2::ZERO), "{found:?}");
+        for refused in [Rect::new(-1e6, -1e6, 1e6, 1e6), Rect::new(0.0, 0.0, f64::INFINITY, 10.0), Rect::new(f64::NAN, 0.0, 10.0, 10.0)] {
+            assert_eq!(base.offsets_reaching(region, &[refused]), own, "{refused:?}");
+        }
+    }
+
+    /// Repeats count as left out only where a painted box outside the art shows them and takes a period
+    /// past a limit: on positions, or on copies of the art.
+    #[test]
+    fn repeats_are_left_out_where_painted_boxes_pass_a_limit() {
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        let points: Vec<Point> = (0..4_000).map(|i| Point::new(f64::from(i % 2) * 10.0, 5.0)).collect();
+        let detailed = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false));
+        let heavy = PatternDef { tile: def.tile, ..PatternDef::new("p", vec![Arc::new(Node::path(NodeId(1), detailed, Appearance::default()))]) };
+        let (near, past) = (Rect::new(-10.0, 0.0, 20.0, 10.0), Rect::new(-3_000.0, -3_000.0, 3_000.0, 3_000.0));
+        // A period with this box takes about 10,000 tiles: few positions, but many copies of detailed art.
+        let wide = Rect::new(0.0, 0.0, 1_000.0, 1_000.0);
+        let unbounded = Rect::new(0.0, 0.0, f64::INFINITY, 10.0);
+        let rows = [
+            ("no box", &def, vec![], false),
+            ("a box inside the tile", &def, vec![Rect::new(2.0, 2.0, 8.0, 8.0)], false),
+            ("a box over the tiles beside it", &def, vec![near], false),
+            ("a box past the positions", &def, vec![near, past], true),
+            ("a box without an end", &def, vec![unbounded], false),
+            ("plain art over many tiles", &def, vec![wide], false),
+            ("detailed art over the tiles beside it", &heavy, vec![near], false),
+            ("detailed art over many tiles", &heavy, vec![wide], true),
+        ];
+        let period = Rect::new(0.0, 0.0, 10.0, 10.0);
+        for (what, def, painted, expected) in rows {
+            assert_eq!(def.leaves_out_painted(&painted), expected, "{what}");
+            if expected {
+                assert_eq!(def.offsets_reaching(period, &painted), def.offsets_covering(period), "{what}");
+            }
+        }
+    }
+
+    /// Separate painted boxes can add repeats even when their enclosing box exceeds the position limit.
+    #[test]
+    fn diagonally_separated_painted_boxes_add_their_own_repeats() {
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 20.0)]);
+        let region = Rect::new(1.0, 1.0, 9.0, 9.0);
+        let a = Rect::new(12000.0, 12000.0, 12010.0, 12010.0);
+        let b = Rect::new(-12000.0, -12000.0, -11990.0, -11990.0);
+        assert_eq!(def.offsets_reaching(region, &[a.union(b)]), [Vec2::ZERO]);
+        assert_eq!(def.offsets_reaching(region, &[a, b]), [Vec2::new(12000.0, 12000.0), Vec2::ZERO, Vec2::new(-12000.0, -12000.0)]);
+    }
+
+    /// Distant places add their own repeats and none between them, also with more boxes than are kept
+    /// apart. The boxes of one place are joined first, even where one place alone has too many.
+    #[test]
+    fn distant_groups_of_painted_boxes_add_their_own_repeats() {
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 20.0)]);
+        let region = Rect::new(1.0, 1.0, 9.0, 9.0);
+        for (groups, boxes_per_group) in [(9, 1), (9, 5), (2, 40)] {
+            let mut painted = Vec::new();
+            let mut expected = vec![Vec2::ZERO];
+            for k in 1..=groups {
+                let y = 12_000.0 * f64::from(k);
+                for i in 0..boxes_per_group {
+                    let x = y + 20.0 * f64::from(i);
+                    painted.push(Rect::new(x, y, x + 10.0, y + 10.0));
+                    expected.push(Vec2::new(-x, -y));
+                }
+            }
+            let offsets = def.offsets_reaching(region, &painted);
+            assert_eq!(offsets.len(), expected.len(), "{groups} groups of {boxes_per_group}");
+            for offset in expected {
+                assert!(offsets.contains(&offset), "{offset:?} with {groups} groups of {boxes_per_group}");
+            }
+            // The walk of each place is short, for the region and for the period.
+            let positions = def.painted_positions(region, &painted);
+            assert!((2 * offsets.len()..10_000).contains(&positions), "{positions} positions");
+        }
+        // A box past the limit is not walked.
+        assert_eq!(def.painted_positions(region, &[Rect::new(0.0, 0.0, 1e6, 1e6)]), 0);
+    }
+
+    /// The positions that the ranges of three boxes share count once in the budget. A painted box
+    /// that takes the three past it adds no instances, and one that fits adds its own.
+    #[test]
+    fn positions_three_boxes_reach_count_once_in_the_budget() {
+        let near = PatternDef::new("near", vec![sq(0.0, 0.0, 10.0)]);
+        let far = PatternDef { tile: near.tile, ..PatternDef::new("far", vec![sq(-1000.0, -1000.0, 10.0)]) };
+        let region = Rect::new(0.0, 0.0, 3950.0, 3950.0);
+        let count = |x: f64, y: f64| far.offsets_reaching(region, &[Rect::new(x, y, x + 10.0, y + 10.0)]).len();
+        // 231,001 positions for the art and the tile, 256,051 with this box.
+        assert_eq!(count(500.0, -500.0), far.offsets_covering(region).len());
+        // 241,001 with this one.
+        assert!(count(-1000.0, 0.0) > far.offsets_covering(region).len());
+        // Two painted boxes with overlapping ranges also fit together with the art and tile.
+        let painted = [Rect::new(-1000.0, 0.0, -990.0, 10.0), Rect::new(-1000.0, -10.0, -990.0, 0.0)];
+        assert!(far.offsets_reaching(region, &painted).len() > far.offsets_covering(region).len());
+    }
+
+    /// A painted box adds no instances where the copies of the art would hold more objects and points
+    /// than a fill places. The same box adds its instances for art with fewer points.
+    #[test]
+    fn a_painted_box_adds_no_more_copies_than_a_fill_places() {
+        let region = Rect::new(1.0, 1.0, 9.0, 9.0);
+        // The box meets the region from about 10,000 instances.
+        let painted = Rect::new(0.0, 0.0, 1000.0, 1000.0);
+        let small = PatternDef::new("small", vec![sq(0.0, 0.0, 10.0)]);
+        assert!(small.offsets_reaching(region, &[painted]).len() > 5_000);
+        let on_circle = |i: u32| Point::new(5.0, 5.0) + Vec2::from_angle(f64::from(i) * std::f64::consts::TAU / 4_000.0) * 4.0;
+        let points: Vec<Point> = (0..4_000).map(on_circle).collect();
+        let ring = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
+        let many = PatternDef { tile: small.tile, ..PatternDef::new("many", vec![Arc::new(Node::path(NodeId(1), ring, Appearance::default()))]) };
+        assert_eq!(many.offsets_reaching(region, &[painted]), [Vec2::ZERO]);
+        // A box that a small region takes can be too much for the whole period, here 24 rows.
+        let wide = Rect::new(0.0, 0.0, 400.0, 400.0);
+        let rows = PatternDef { tile_type: TileType::BrickByRow { offset: 1.0 / 24.0 }, ..many };
+        let (w, h) = rows.period();
+        let period = Rect::new(0.0, 0.0, w, h);
+        assert!(rows.offsets_with_painted(region, &[wide]).unwrap().len() > 1_000);
+        assert!(rows.offsets_with_painted(period, &[wide]).is_none());
+        assert_eq!(rows.offsets_reaching(region, &[wide]), rows.offsets_covering(region));
+        assert_eq!(rows.offsets_reaching(period, &[wide]), rows.offsets_covering(period));
+        let narrower = Rect::new(0.0, 0.0, 200.0, 200.0);
+        assert!(rows.offsets_reaching(period, &[narrower]).len() > rows.offsets_covering(period).len());
+        // Where the box is too much for the period, the canvas draws the instances that cover each
+        // region. Where only the region is too large for it, the instances cannot be listed.
+        assert_eq!(rows.offsets_as_drawn(region, &[wide]), Some(rows.offsets_covering(region)));
+        assert_eq!(rows.offsets_as_drawn(period, &[wide]), Some(rows.offsets_covering(period)));
+        let tall = Rect::new(0.0, 0.0, 10.0, h * 5.0);
+        assert!(!rows.offsets_covering(tall).is_empty());
+        assert_eq!(rows.offsets_as_drawn(tall, &[narrower]), None);
+        assert_eq!(rows.offsets_reaching(tall, &[narrower]), rows.offsets_covering(tall));
+        let (w, h) = small.period();
+        let period = Rect::new(0.0, 0.0, w, h);
+        assert!(small.offsets_reaching(period, &[painted]).len() > small.offsets_covering(period).len());
+    }
+
     /// The cap bounds the positions the walk visits, both ends of each range included: a region
     /// whose ranges hold exactly 250,000 positions is placed, one whose ranges hold 250,001 isn't.
     #[test]
@@ -8213,11 +8490,42 @@ mod tests {
         let past = Rect::new(0.0, 0.0, 470.0, 47_110.0);
         let as_stored = |a: &Node| Some(a.clone());
         assert!(def.instances_in_for_warp(Affine::IDENTITY, past, false, &as_stored).is_none());
-        assert!(def.instances_in_for_warp_reserving(Affine::IDENTITY, past, false, &as_stored, |_| true).is_none());
+        assert!(def.instances_in_for_warp_reserving(Affine::IDENTITY, past, false, &as_stored, |_| Vec::new(), |_| true).is_none());
         let near = Rect::new(1.0, 1.0, 9.0, 9.0);
         assert_eq!(def.instances_in_for_warp(Affine::IDENTITY, near, false, &as_stored).map(|tiles| tiles.len()), Some(1));
-        assert_eq!(def.instances_in_for_warp_reserving(Affine::IDENTITY, near, false, &as_stored, |_| true).map(|tiles| tiles.len()), Some(1));
+        let tiles = def.instances_in_for_warp_reserving(Affine::IDENTITY, near, false, &as_stored, |_| Vec::new(), |_| true);
+        assert_eq!(tiles.map(|tiles| tiles.len()), Some(1));
         assert!(def.instances_in(Affine::IDENTITY, past).is_empty());
+    }
+
+    /// An envelope gets the tiles whose painted boxes touch the region too, and its caller is charged
+    /// for them. With boxes too large for a whole period it gets the tiles of the art alone, and where
+    /// only the region is too large it gets none.
+    #[test]
+    fn a_warp_takes_the_tiles_that_painted_boxes_add() {
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        let as_stored = |a: &Node| Some(a.clone());
+        let placed = |region: Rect, painted: Rect| {
+            let charged = std::cell::Cell::new(0);
+            let reserve = |count: usize| {
+                charged.set(charged.get() + count);
+                true
+            };
+            let tiles = def.instances_in_for_warp_reserving(Affine::IDENTITY, region, false, &as_stored, |_| vec![painted], reserve);
+            (tiles.map(|tiles| tiles.len()), charged.get())
+        };
+        let near = Rect::new(1.0, 1.0, 9.0, 9.0);
+        let rows = [
+            (near, Rect::new(2.0, 2.0, 8.0, 8.0), (Some(1), 1)),
+            // The tile to the left paints into the region.
+            (near, Rect::new(10.0, 0.0, 20.0, 10.0), (Some(2), 2)),
+            (near, Rect::new(0.0, 0.0, 6_000.0, 6_000.0), (Some(1), 1)),
+            // 40 by 40 tiles, which the painted box widens by 480 in each direction.
+            (Rect::new(0.0, 0.0, 400.0, 400.0), Rect::new(0.0, 0.0, 4_800.0, 4_800.0), (None, 1_600)),
+        ];
+        for (region, painted, expected) in rows {
+            assert_eq!(placed(region, painted), expected, "{region:?} with {painted:?}");
+        }
     }
 
     /// A caller is charged for the tiles' objects as the art is stored before it is evaluated, and
@@ -8238,7 +8546,8 @@ mod tests {
                 charged.borrow().iter().sum::<usize>() <= room
             };
             evaluated.set(0);
-            let tiles = def.instances_in_for_warp_reserving(Affine::IDENTITY, Rect::new(1.0, 1.0, 19.0, 19.0), false, &grouped, reserve);
+            let tiles =
+                def.instances_in_for_warp_reserving(Affine::IDENTITY, Rect::new(1.0, 1.0, 19.0, 19.0), false, &grouped, |_| Vec::new(), reserve);
             (tiles.map(|tiles| tiles.len()), charged.into_inner(), evaluated.get())
         };
         assert_eq!(placed(8), (Some(4), vec![4, 4], 1));

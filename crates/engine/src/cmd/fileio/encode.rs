@@ -2311,6 +2311,10 @@ fn with_drawing_notes(doc: &Document, f: &Format, base: LinkBase<'_>, encode: im
     if !matches!(f.id, "vectorcraft" | "template" | "ai" | "ait" | "pdf" | "eps" | "svg" | "svgz") {
         enc.add_warnings(crate::cmd::rasterfx::cut_brush_warning(cut_before));
     }
+    if f.raster {
+        let repeats = super::repeats_left_out_warning(doc, enc.areas.as_deref());
+        enc.add_warnings(repeats);
+    }
     // Formats that draw type: missing fonts come out in the fallback font. The encoders of PSD, PDF,
     // SVG, EPS and legacy .ai check the type they write themselves.
     if (f.raster && f.id != "psd") || matches!(f.id, "emf" | "wmf" | "pict" | "hpgl" | "cmx") {
@@ -2543,6 +2547,8 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             // those the caller holds, take from the memory it may use.
             let mut images = Vec::with_capacity(chosen.len());
             let mut held = p.get(HELD_BYTES).and_then(Value::as_u64).unwrap_or(0);
+            // What the images show of the page: an artboard up to a whole pixel.
+            let mut areas = Vec::with_capacity(chosen.len());
             for b in chosen {
                 let region = doc.artboards.get(b).ok_or_else(|| bad(C, format!("no artboard {}", b + 1)))?.rect;
                 // `width` or `height`: each file gets the scale that makes its region that size.
@@ -2584,6 +2590,8 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                         b + 1
                     )]);
                 }
+                let area = vectorcraft_render::pixel_area(region, scale);
+                areas.push(area);
                 let (image_map, left_out) = imagemap::build(doc, region, scale, map, enc.files.len());
                 enc.maps.extend(image_map);
                 links_left_out |= left_out;
@@ -2596,7 +2604,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 vectorcraft_doc::cancel::check()?;
                 let (bytes, report) = file.map_err(EngineError::Other)?;
                 if let Some(report) = report {
-                    psd_fonts.extend(crate::cmd::fonts::psd_fonts(doc, region, &report.art));
+                    psd_fonts.extend(crate::cmd::fonts::psd_fonts(doc, area, &report.art));
                     lost_blends.extend(report.lost.into_iter().filter(|l| seen_blends.insert(l.id)).map(|l| l.name));
                     enc.layer_art.extend(report.art);
                 }
@@ -2621,7 +2629,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             }
             enc.warnings.extend(lost_blends_warning(&lost_blends));
             enc.warnings.extend(crate::cmd::fonts::export_font_warnings_of(psd_fonts));
-            enc.areas = Some(regions);
+            enc.areas = Some(areas);
             return Ok(enc);
         }
         _ => return Err(bad(C, format!("no encoder for {} yet", f.label))),

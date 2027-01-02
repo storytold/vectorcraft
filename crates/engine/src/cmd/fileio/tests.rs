@@ -344,7 +344,8 @@ fn pictures_and_bounds_leave_template_sublayers_out_of_a_layers_appearance() {
         assert_eq!(web(&template.0), web(&empty.0), "{look}: Save for Web");
         let preview = |doc: &vectorcraft_doc::Document| vectorcraft_render::encode::first_artboard(doc, 100).unwrap().pixels;
         assert_eq!(preview(&template.0), preview(&empty.0), "{look}: embedded preview");
-        let holds = |doc: &vectorcraft_doc::Document| with_png_export_warnings(doc, Default::default(), 0, None, |d| d.node(template.2).is_some()).0;
+        let holds =
+            |doc: &vectorcraft_doc::Document| with_png_export_warnings(doc, Default::default(), 0, 1.0, None, |d| d.node(template.2).is_some()).0;
         assert!(!holds(&template.0) && holds(&art.0), "{look}: a picture drawn as a PNG export");
         let bounds = |doc: &vectorcraft_doc::Document| super::encode::export_art_bounds(doc, "png");
         assert_eq!(bounds(&template.0), bounds(&empty.0), "{look}: bounds of the art");
@@ -1578,8 +1579,42 @@ fn template_type_in_a_missing_font_gives_no_substitution_warning() {
                 let (_, warnings) = super::encode::encode_with_warnings(&doc, format, &params).unwrap();
                 assert_eq!(named(&warnings), warned, "{format}, {sublayer:?}, look {look}: {warnings:?}");
             }
-            let (_, warnings) = crate::cmd::rasterfx::with_png_export_warnings(&doc, Default::default(), 0, None, |_| ());
+            let (_, warnings) = crate::cmd::rasterfx::with_png_export_warnings(&doc, Default::default(), 0, 1.0, None, |_| ());
             assert_eq!(named(&warnings), warned, "a picture, {sublayer:?}, look {look}: {warnings:?}");
+        }
+    }
+}
+
+/// Exports name the missing font of the type in a pattern tile when the fill draws tiles, and not for a
+/// fill whose transform has no inverse, which draws none.
+#[test]
+fn exports_name_a_missing_font_of_a_pattern_tile_when_the_fill_draws_tiles() {
+    use craft_geom::{Affine, Point, Rect, shapes};
+    use std::sync::Arc;
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, CharStyle, Document, Node, PatternDef, TextObject};
+
+    let rows = [(Affine::IDENTITY, true), (Affine::scale_non_uniform(2.0, 0.5), true), (Affine::scale_non_uniform(0.0, 1.0), false)];
+    for (xf, warned) in rows {
+        let mut doc = Document::new(100.0, 80.0);
+        let style = CharStyle { font_family: "No Such Font Family".into(), ..Default::default() };
+        let text = TextObject::point(Point::new(2.0, 15.0), "x", style);
+        let mut tile = PatternDef::new("Letters", vec![Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text))))]);
+        tile.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        doc.patterns.push(tile);
+        let fill = Appearance::basic(Paint::Pattern { pattern: "Letters".into(), xf }, Paint::None, 0.0);
+        let object = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 70.0)), fill);
+        doc.insert(Some(doc.layers[0].id), 0, object).unwrap();
+        for (format, params) in [
+            ("png", json!({})),
+            ("psd", json!({})),
+            ("pdf", json!({"preserveEditing": false})),
+            ("eps", json!({})),
+            ("svg", json!({"outlineText": true})),
+        ] {
+            let (_, warnings) = super::encode::encode_with_warnings(&doc, format, &params).unwrap();
+            let named = warnings.iter().any(|w| w.contains("No Such Font Family"));
+            assert_eq!(named, warned, "{format}, {xf:?}: {warnings:?}");
         }
     }
 }

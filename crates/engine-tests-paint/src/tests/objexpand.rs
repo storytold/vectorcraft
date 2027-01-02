@@ -3168,6 +3168,102 @@ fn a_random_transform_in_the_tile_art_draws_every_tile_alike() {
     }
 }
 
+/// Makes `art` the art of pattern `name`.
+fn set_pattern_art(s: &mut Session, name: &str, art: Node) {
+    s.edit("Art", |d, _| {
+        d.pattern_mut(name).unwrap().art = vec![std::sync::Arc::new(art)];
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// How many pixels of `r` are red.
+fn red_pixels(r: &vectorcraft_render::Rendered) -> usize {
+    r.pixels.as_chunks::<4>().0.iter().filter(|p| p[0] > 200 && p[1] < 50 && p[2] < 50).count()
+}
+
+/// A Transform effect moves the square of a tile into the next tile or into the fifth one. The tiles
+/// beside the filled square then draw squares in it, and Expand keeps them, also where the pattern is
+/// scaled or turned and Expand makes plain paths of the squares.
+#[test]
+fn expand_keeps_art_that_an_effect_moves_into_another_tile() {
+    for by in [30, 90, -90] {
+        for matrix in [None, Some([2, 0, 0, 2, 0, 0]), Some([0, 1, -1, 0, 0, 0])] {
+            let mut s = session();
+            let id = pattern_rect(&mut s, Rect::new(20.0, 20.0, 180.0, 180.0), false);
+            let mut art = (*s.doc().unwrap().doc.pattern("Dots").unwrap().art[0]).clone();
+            art.appearance.effects.push(vectorcraft_render::effects::new_effect("distort.transform", &json!({"moveH": by})).unwrap());
+            set_pattern_art(&mut s, "Dots", art);
+            if let Some(matrix) = matrix {
+                run(&mut s, "pattern.transform", json!({"ids": [id.0], "matrix": matrix}));
+            }
+            let before = render(&s);
+            assert!(red_pixels(&before) > 3_000, "moved by {by} pt under {matrix:?}: {} red pixels", red_pixels(&before));
+            expand_to_tiles(&mut s);
+            let after = render(&s);
+            // The canvas scales the image of a tile, so edges differ a little. A missing column of
+            // squares has more pixels.
+            assert!(differing(&before, &after, 64) < 100, "moved by {by} pt under {matrix:?}: every square as on the canvas");
+        }
+    }
+}
+
+/// The art of a symbol lies in another tile than the instance. Expand keeps the squares that the
+/// tiles beside the filled square draw in it.
+#[test]
+fn expand_keeps_symbol_art_that_lies_in_another_tile() {
+    for by in [30.0, 90.0, -90.0] {
+        let mut s = session();
+        make_symbol_pattern(&mut s);
+        s.edit("Symbol", |d, _| {
+            let symbol = d.symbols.iter_mut().find(|symbol| symbol.name == "Box").unwrap();
+            std::sync::Arc::make_mut(&mut symbol.art).transform(craft_geom::Affine::translate((by, 0.0)), false);
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 160, "height": 160}));
+        run(&mut s, "paint.setFill", json!({"swatch": "Boxes"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        let before = render(&s);
+        let red = red_pixels(&before);
+        assert!(red > 3_000, "moved by {by} pt, {red} red pixels");
+        expand_to_tiles(&mut s);
+        assert_eq!(differing(&before, &render(&s), 64), 0, "moved by {by} pt: every square as on the canvas");
+    }
+}
+
+/// The tiles over the filled square fit the limit on points, and those with the tiles beside it,
+/// whose art an effect moves into it, do not. Expand keeps the pattern fill.
+#[test]
+fn a_pattern_fill_stays_when_the_tiles_beside_it_are_past_the_limit() {
+    let filled = Rect::new(20.0, 20.0, 1020.0, 1020.0);
+    for (points, fits) in [(20, true), (3_800, false)] {
+        let mut s = session();
+        let id = pattern_rect(&mut s, filled, false);
+        let zigzag: Vec<_> =
+            (0..points).map(|i| craft_geom::Point::new(f64::from(i) / f64::from(points) * 10.0, if i % 2 == 0 { 2.0 } else { 8.0 })).collect();
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&zigzag, true));
+        let mut art = Node::path(NodeId(1), path, vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        art.appearance.effects.push(vectorcraft_render::effects::new_effect("distort.transform", &json!({"moveH": 300})).unwrap());
+        set_pattern_art(&mut s, "Dots", art);
+        let over_the_square = {
+            let def = s.doc().unwrap().doc.pattern("Dots").unwrap();
+            let count = def.offsets_covering(filled).len();
+            assert!(def.copies_fit(count), "the {count} tiles over the square fit");
+            count
+        };
+        if fits {
+            expand_to_tiles(&mut s);
+            let tiles = clip_parts(&selected(&s)).1.len();
+            assert!(tiles > over_the_square, "{tiles} tiles, {over_the_square} of them over the square");
+        } else {
+            let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+            assert_eq!(error.to_string(), crate::cmd::expand::TILES_OVER_LIMIT);
+            assert!(matches!(node(&s, id).appearance.fill_paint(), Paint::Pattern { .. }));
+        }
+    }
+}
+
 /// Expanding a gradient or pattern fill leaves the fill below it, with a shadow and a random
 /// Transform effect of its own, where the canvas drew it: the effect takes its shares from the
 /// object's id, so the fill's new object has the effect with those shares as its values and Random
