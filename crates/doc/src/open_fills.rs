@@ -1878,13 +1878,17 @@ mod tests {
         let type_path = NodeKind::Text(Box::new(crate::TextObject::point(Point::ZERO, "Hi", crate::CharStyle::default())));
         let in_group = Node::new(NodeId(39), NodeKind::Group { children: vec![Arc::new(moved.clone())], clip: false });
         let d = Document::new(300.0, 300.0);
-        // An image beside a clip group that is hidden or not.
-        for visible in [true, false] {
-            let children = vec![Arc::new(moved.clone()), Arc::new(picture(40))];
+        // A Repeat of an image beside a clip group. The image alone does not show past the Repeat.
+        for (what, visible, art, shows) in [
+            ("a clip group of an image", true, picture(40), true),
+            ("a hidden clip group of an image", false, picture(40), false),
+            ("a clip group of a path", true, plain.clone(), false),
+        ] {
+            let children = vec![Arc::new(moved.clone()), Arc::new(art)];
             let group = Node { visible, ..Node::new(NodeId(43), NodeKind::Group { children, clip: true }) };
             let repeat = crate::RepeatSpec::grid(vec![Arc::new(picture(44)), Arc::new(group)], 20.0, 20.0);
             let beside = clipped(50, 200.0, Node::new(NodeId(42), NodeKind::Repeat(repeat)));
-            assert_eq!(beside.shows_image_in(Some(&d)).shows, visible, "a clip group that is visible: {visible}");
+            assert_eq!(beside.shows_image_in(Some(&d)).shows, shows, "an image beside {what}");
         }
         for (what, path, shows) in [
             ("a path", plain, false),

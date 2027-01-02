@@ -195,16 +195,18 @@ fn has_unmeasured_region(n: &Node) -> bool {
         || n.appearance.items.iter().any(|i| i.effects().iter().any(|e| e.visible))
 }
 
-/// Does `n` or an object in it clip to a path that [`has_unmeasured_region`] is true of, or that holds such an
-/// object? The box of `n` can then leave out art that it draws. Hidden objects do not count, and a hidden
-/// clipping path does. `clips` tells whether `n` is a clipping path or a part of one.
-fn clips_to_unmeasured_region(n: &Node, clips: bool) -> bool {
+/// Does `n` hold a visible image or placed document under a clipping path that is or holds an object with an
+/// unmeasured region ([`has_unmeasured_region`])? The box of `n` can then leave out where that image shows.
+/// `unmeasured` tells whether `n` itself is under such a path.
+fn holds_unmeasured_image(n: &Node, unmeasured: bool) -> bool {
+    use std::ops::ControlFlow::{Break, Continue};
+    if matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)) {
+        return unmeasured;
+    }
+    let mut look = |c: &Node| if has_unmeasured_region(c) { Break(()) } else { Continue(()) };
+    let unmeasured = unmeasured || n.clipping_path().is_some_and(|path| path.try_walk(&mut look).is_break());
     let path = n.clipping_path_index();
-    let member = |(i, c): (usize, &Arc<Node>)| {
-        let clips = clips || path == Some(i);
-        (clips || c.visible) && clips_to_unmeasured_region(c, clips)
-    };
-    (clips && has_unmeasured_region(n)) || n.children().into_iter().flatten().enumerate().any(member)
+    n.children().into_iter().flatten().enumerate().any(|(i, c)| c.visible && path != Some(i) && holds_unmeasured_image(c, unmeasured))
 }
 
 /// The box that the clipping path of `n` shows at `place`. `None` without a clipping path, for one of type,
@@ -254,7 +256,7 @@ impl Search {
                 let past = |b: Rect| xf.transform_rect_bbox(b).intersect(clip).area() <= 0.0;
                 // The steps of a blend can lie past its keys and its spine.
                 let drawn = || if matches!(n.kind, NodeKind::Blend { .. }) { n.reach_bounds() } else { n.geometric_bounds() };
-                let measured = || !crate::inline::holds_instances(n) && !clips_to_unmeasured_region(n, false);
+                let measured = || !crate::inline::holds_instances(n) && !holds_unmeasured_image(n, false);
                 (measured() && drawn().is_some_and(past) && !lays_out_copies_into(n, place, clip)).then_some(Rect::ZERO)
             }
             (shown, _) => shown,
