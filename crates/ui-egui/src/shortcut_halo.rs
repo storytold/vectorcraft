@@ -358,11 +358,11 @@ pub struct ShortcutHaloConfig {
 
 fn parse_slot(v: &Value, fallback_color: usize) -> Option<HaloSlot> {
     let obj = v.as_object()?;
-    let label = obj.get("label").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Empty").to_owned();
     let command = obj.get("command").and_then(Value::as_str).unwrap_or_default().to_owned();
     let color_index = obj.get("colorIndex").and_then(Value::as_u64).map_or(fallback_color, |n| n as usize % WHEEL_COLORS.len());
+    let raw_label = obj.get("label").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     let folder = obj.get("folder").and_then(Value::as_object).map(|fobj| {
-        let name = fobj.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&label).to_owned();
+        let name = fobj.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).or(raw_label).unwrap_or("Folder").to_owned();
         let icon = fobj.get("icon").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned);
         let items = fobj
             .get("items")
@@ -376,7 +376,12 @@ fn parse_slot(v: &Value, fallback_color: usize) -> Option<HaloSlot> {
             .unwrap_or_default();
         HaloFolder { name, icon, items }
     });
-    Some(HaloSlot { label, command, color_index, folder })
+    let mut slot = HaloSlot { label: String::new(), command, color_index, folder };
+    slot.label = match raw_label {
+        Some(label) => label.to_owned(),
+        None => fallback_slot_label(&slot),
+    };
+    Some(slot)
 }
 
 fn parse_profile(v: &Value) -> Option<HaloProfile> {
@@ -616,13 +621,23 @@ fn active_shortcut_keys(app: &VectorcraftApp) -> Vec<egui::Key> {
 }
 
 /// Records only the activation chord's modifiers and key(s) so unrelated held keys cannot trigger Flick-to-Fire.
-pub(crate) fn note_key_open(app: &mut VectorcraftApp, ctx: &egui::Context, mods: craft::keymap::Mods) {
+pub(crate) fn note_key_open(app: &mut VectorcraftApp, ctx: &egui::Context, mods: craft::keymap::Mods, shortcut_chord: Option<craft::keymap::Chord>) {
     if app.shortcut_halo.open && app.ui.shortcut_halo.active().flick_to_fire {
+        let focused_vp = ctx.input(|i| {
+            if i.focused {
+                egui::ViewportId::ROOT
+            } else {
+                i.raw.viewports.iter().find_map(|(&id, info)| (info.focused == Some(true)).then_some(id)).unwrap_or_else(|| ctx.viewport_id())
+            }
+        });
         let bound_keys = active_shortcut_keys(app);
         app.shortcut_halo.hold_active = true;
         app.shortcut_halo.hold_mods = mods;
-        app.shortcut_halo.hold_viewport = Some(ctx.viewport_id());
-        app.shortcut_halo.hold_keys = ctx.input(|i| bound_keys.into_iter().filter(|k| i.key_down(*k)).collect());
+        app.shortcut_halo.hold_viewport = Some(focused_vp);
+        app.shortcut_halo.hold_keys = match shortcut_chord.and_then(|c| keymap_key_to_egui(c.key)) {
+            Some(key) => vec![key],
+            None => ctx.input_for(focused_vp, |i| bound_keys.into_iter().filter(|k| i.key_down(*k)).collect()),
+        };
     }
 }
 
@@ -636,11 +651,16 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
             };
             let next = want.unwrap_or(!app.shortcut_halo.open);
             if next {
+                register_profile_icons(app.ui.shortcut_halo.active());
                 let pointer =
                     app.ui_ctx.as_ref().and_then(|ctx| ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()).or(i.pointer.latest_pos())));
                 let doc_uid = app.session.active().map(|s| s.uid);
                 let center = cursor_or_center(app);
                 app.shortcut_halo.start_open(center, pointer, doc_uid);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(ctx) = app.ui_ctx.as_ref() {
+                    crate::doc_windows::focus_main_window(app, ctx);
+                }
             } else {
                 app.shortcut_halo.start_close();
             }
@@ -811,6 +831,7 @@ fn assign_picked(app: &mut VectorcraftApp, pending: PendingPick, command: &str, 
     }
     if assigned {
         app.ui.shortcut_halo.sanitize();
+        register_profile_icons(app.ui.shortcut_halo.active());
         app.status(i18n_fmt("Shortcut Halo: assigned {label}", &[("label", label)]));
     }
     if let Some(ctx) = app.ui_ctx.as_ref() {
@@ -977,9 +998,11 @@ fn run_slot_command(app: &mut VectorcraftApp, command: &str, label: &str) {
 
 /// Renders the radial Shortcut Halo overlay and the floating **Shortcut Halo Settings** panel.
 pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    if !app.shortcut_halo.is_visible() && app.shortcut_halo.pick_target.is_none() {
+        return;
+    }
     let ctx = ui.ctx().clone();
     let profile = app.ui.shortcut_halo.active().clone();
-    register_profile_icons(&profile);
 
     // Advance open/close and sub-folder animations smoothly.
     let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05);
@@ -1451,6 +1474,7 @@ struct HaloStyle {
     fg_col: Color32,
     muted_col: Color32,
     bg_alpha: u8,
+    icon_alpha: f32,
 }
 
 #[derive(Default)]
@@ -1571,7 +1595,7 @@ fn draw_root_nodes(app: &mut VectorcraftApp, ui: &mut egui::Ui, painter: &egui::
         }
 
         let icon_rect = Rect::from_center_size(geom.pos, Vec2::splat(octx.m.icon_side * geom.scale));
-        let icon_tint = if is_active { accent } else { dark_icon }.linear_multiply(geom.opacity * dim);
+        let icon_tint = if is_active { accent } else { dark_icon }.linear_multiply(geom.opacity * dim * style.icon_alpha);
         paint_slot_icon(ui, icon_rect, slot, octx.tools, icon_tint);
 
         if (octx.profile.always_show_labels || is_active) && raw_t > 0.7 {
@@ -1621,7 +1645,13 @@ fn draw_sub_nodes(app: &VectorcraftApp, ui: &mut egui::Ui, painter: &egui::Paint
         let stroke = Stroke::new(if is_sub_active { 2.4 } else { 1.6 }, accent.linear_multiply(geom.opacity * dim));
         painter.circle(geom.pos, geom.radius, fill, stroke);
         let icon_rect = Rect::from_center_size(geom.pos, Vec2::splat(octx.m.icon_side * geom.scale));
-        paint_slot_icon(ui, icon_rect, item, octx.tools, if is_sub_active { accent } else { dark_icon }.linear_multiply(geom.opacity * dim));
+        paint_slot_icon(
+            ui,
+            icon_rect,
+            item,
+            octx.tools,
+            if is_sub_active { accent } else { dark_icon }.linear_multiply(geom.opacity * dim * style.icon_alpha),
+        );
 
         if (octx.profile.always_show_labels || is_sub_active) && app.shortcut_halo.folder_anim > 0.7 {
             draw_label_pill(
@@ -1705,6 +1735,7 @@ fn draw_halo_overlay(app: &mut VectorcraftApp, ctx: &egui::Context, visuals: &eg
         fg_col: visuals.text_color(),
         muted_col: visuals.weak_text_color(),
         bg_alpha: (profile.icon_opacity.clamp(45, 100) as f32 / 100.0 * 255.0).round() as u8,
+        icon_alpha: profile.icon_opacity.clamp(45, 100) as f32 / 100.0,
     };
 
     let highlight_idx = current_highlight_idx(&app.shortcut_halo, profile);
@@ -1798,6 +1829,7 @@ fn paint_slot_icon(ui: &mut egui::Ui, rect: Rect, slot: &HaloSlot, tools: ToolIc
 
 /// Native dockable **Shortcut Halo Settings** panel body (`window.panel {panel: "shortcutHaloSettings"}`).
 pub fn show_panel(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    register_profile_icons(app.ui.shortcut_halo.active());
     let tools = ToolIcons::of(&app.session.prefs);
     let mut changed = false;
     let ctx = ui.ctx().clone();
@@ -2276,10 +2308,18 @@ fn draw_mini_halo_buttons(
     slot_replaced
 }
 
-fn draw_mini_halo_move_buttons(app: &mut VectorcraftApp, ui: &mut egui::Ui, folder_idx: Option<usize>, sel_idx: usize, n: usize, changed: &mut bool) {
+fn draw_mini_halo_move_buttons(
+    app: &mut VectorcraftApp,
+    ui: &mut egui::Ui,
+    folder_idx: Option<usize>,
+    sel_idx: usize,
+    n: usize,
+    changed: &mut bool,
+) -> bool {
     if n <= 1 {
-        return;
+        return false;
     }
+    let mut moved = false;
     ui.vertical_centered(|ui| {
         ui.horizontal(|ui| {
             let row_w = 154.0;
@@ -2290,6 +2330,7 @@ fn draw_mini_halo_move_buttons(app: &mut VectorcraftApp, ui: &mut egui::Ui, fold
                 if reorder_halo_slot(app, folder_idx, sel_idx, target).is_some() {
                     app.shortcut_halo.settings_sel_idx = target;
                     *changed = true;
+                    moved = true;
                 }
             }
             if ui.small_button(tl!("Move Right")).clicked() {
@@ -2297,11 +2338,13 @@ fn draw_mini_halo_move_buttons(app: &mut VectorcraftApp, ui: &mut egui::Ui, fold
                 if reorder_halo_slot(app, folder_idx, sel_idx, target).is_some() {
                     app.shortcut_halo.settings_sel_idx = target;
                     *changed = true;
+                    moved = true;
                 }
             }
         });
     });
     ui.add_space(2.0);
+    moved
 }
 
 fn draw_mini_halo_label_field(
@@ -2575,9 +2618,9 @@ fn draw_mini_halo_editor(app: &mut VectorcraftApp, ui: &mut egui::Ui, tools: Too
     }
 
     let slot_replaced = draw_mini_halo_buttons(app, ui, folder_idx, sel_idx, &sel_slot, n, changed);
-    draw_mini_halo_move_buttons(app, ui, folder_idx, sel_idx, n, changed);
+    let moved = draw_mini_halo_move_buttons(app, ui, folder_idx, sel_idx, n, changed);
     let editing_folder_root = folder_idx.is_none() && sel_slot.folder.is_some();
-    draw_mini_halo_label_field(app, ui, folder_idx, sel_idx, &sel_slot, slot_replaced, changed);
+    draw_mini_halo_label_field(app, ui, folder_idx, sel_idx, &sel_slot, slot_replaced || moved, changed);
 
     if editing_folder_root {
         draw_folder_controls(app, ui, sel_idx, &sel_slot, changed);
@@ -2661,9 +2704,17 @@ mod tests {
         app.shortcut_halo.hold_viewport = Some(floating);
         app.shortcut_halo.hold_keys.push(egui::Key::Q);
         let ctx = egui::Context::default();
-        let mut raw = egui::RawInput { focused: false, ..Default::default() };
+        let mut raw = egui::RawInput {
+            viewport_id: floating,
+            focused: true,
+            events: vec![egui::Event::Key { key: egui::Key::Q, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+            ..Default::default()
+        };
         raw.viewports.insert(floating, egui::ViewportInfo { focused: Some(true), ..Default::default() });
-        ctx.run_ui(raw, |ui| show(&mut app, ui)).textures_delta.clear();
+        ctx.run_ui(raw, |_| {}).textures_delta.clear();
+        let mut main_raw = egui::RawInput { focused: false, ..Default::default() };
+        main_raw.viewports.insert(floating, egui::ViewportInfo { focused: Some(true), ..Default::default() });
+        ctx.run_ui(main_raw, |ui| show(&mut app, ui)).textures_delta.clear();
         assert!(app.shortcut_halo.open, "ring must stay open while another app window has focus");
         assert!(app.shortcut_halo.hold_active, "hold must remain active while secondary viewport is focused");
     }
@@ -2732,7 +2783,7 @@ mod tests {
         assert_eq!(cfg.profiles[0].slots[0].label, "Pen");
         assert_eq!(cfg.profiles[1].size, HaloSize::Standard);
         assert_eq!(cfg.profiles[1].icon_opacity, 100);
-        assert_eq!(cfg.profiles[1].slots[0].label, "Empty");
+        assert_eq!(cfg.profiles[1].slots[0].label, "Group");
         assert_eq!(cfg.profiles[1].slots[1].label, "Valid");
     }
 
@@ -2899,5 +2950,80 @@ mod tests {
         let root_center = rt.center + vec2(0.0, -m.orbit);
         assert!(point_hits_halo(&rt, &profile, root_center + vec2(18.0, 18.0)));
         assert!(!point_hits_halo(&rt, &profile, root_center + vec2(25.0, 0.0)));
+    }
+
+    #[test]
+    fn note_key_open_tracks_focused_secondary_viewport_and_fired_chord() {
+        let mut app = VectorcraftApp::new(Default::default(), Default::default());
+        app.ui.shortcut_halo.active_mut().flick_to_fire = true;
+        let center = pos2(400.0, 400.0);
+        app.shortcut_halo.start_open(center, Some(center), None);
+        let floating = egui::ViewportId::from_hash_of("shortcut_halo_note_key_open_floating");
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput {
+            focused: false,
+            events: vec![
+                egui::Event::Key { key: egui::Key::Q, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+                egui::Event::Key { key: egui::Key::W, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+            ],
+            ..Default::default()
+        };
+        raw.viewports.insert(floating, egui::ViewportInfo { focused: Some(true), ..Default::default() });
+        let chord = craft::keymap::Chord::plain(craft::keymap::Key::Q);
+        ctx.run_ui(raw, |ui| note_key_open(&mut app, ui.ctx(), craft::keymap::Mods::default(), Some(chord))).textures_delta.clear();
+        assert_eq!(app.shortcut_halo.hold_viewport, Some(floating));
+        assert_eq!(app.shortcut_halo.hold_keys, vec![egui::Key::Q]);
+    }
+
+    #[test]
+    fn moving_a_slot_while_label_is_focused_keeps_labels_with_their_slots() {
+        let mut app = VectorcraftApp::new(Default::default(), Default::default());
+        app.shortcut_halo.settings_folder_idx = None;
+        app.shortcut_halo.settings_sel_idx = 0;
+        let first_before = app.ui.shortcut_halo.active().slots[0].label.clone();
+        let second_before = app.ui.shortcut_halo.active().slots[1].label.clone();
+        assert_ne!(first_before, second_before);
+
+        let ctx = crate::testing::ui_context();
+        ctx.enable_accesskit();
+        let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 500.0))), ..Default::default() };
+        let mut move_right_pos = Pos2::ZERO;
+        let mut label_pos = Pos2::ZERO;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(raw.clone(), |ui| show_panel(&mut app, ui));
+            out.textures_delta.clear();
+            if let Some(update) = out.platform_output.accesskit_update {
+                for (_, node) in update.nodes {
+                    if node.role() == egui::Role::TextInput && node.label() == Some("Label") {
+                        if let Some(b) = node.bounds() {
+                            label_pos = pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
+                        }
+                    }
+                    if node.role() == egui::Role::Button && node.label() == Some("Move Right") {
+                        if let Some(b) = node.bounds() {
+                            move_right_pos = pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(label_pos != Pos2::ZERO && move_right_pos != Pos2::ZERO);
+        let mut click = |at: Pos2| {
+            let mut r1 = raw.clone();
+            r1.events = vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ];
+            ctx.run_ui(r1, |ui| show_panel(&mut app, ui)).textures_delta.clear();
+            let mut r2 = raw.clone();
+            r2.events =
+                vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }];
+            ctx.run_ui(r2, |ui| show_panel(&mut app, ui)).textures_delta.clear();
+        };
+        click(label_pos);
+        click(move_right_pos);
+        ctx.run_ui(raw, |ui| show_panel(&mut app, ui)).textures_delta.clear();
+        assert_eq!(app.ui.shortcut_halo.active().slots[0].label, second_before);
+        assert_eq!(app.ui.shortcut_halo.active().slots[1].label, first_before);
     }
 }

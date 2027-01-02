@@ -291,7 +291,7 @@ fn intercept_halo_pick(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fi
 /// Records the activation chord when Shortcut Halo opens via a key press so Flick-to-Fire tracks that binding.
 fn note_halo_key_open(app: &mut VectorcraftApp, ctx: &egui::Context, command: &CommandRef, fired: &Fired) {
     if command.id == crate::shortcut_halo::CMD_OPEN && fired.source == FireSource::Key && fired.phase == FirePhase::Press {
-        crate::shortcut_halo::note_key_open(app, ctx, fired.mods);
+        crate::shortcut_halo::note_key_open(app, ctx, fired.mods, fired.shortcut_chord);
     }
 }
 
