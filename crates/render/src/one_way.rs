@@ -213,8 +213,7 @@ mod tests {
         for (what, path) in [("one above the other", &wide), ("side by side", &tall)] {
             assert!(!stays(path), "bars {what}");
             let areas = areas(path);
-            assert_eq!(areas.len(), 3000, "bars {what}");
-            assert!(areas.iter().all(|area| *area == areas[0]), "bars {what} all run one way");
+            assert_eq!(areas, vec![areas[0]; 3000], "bars {what} all run one way");
         }
         // A line down or across this path meets more than a thousand of its bars on average.
         assert!(stays(&joined(&[wide, tall])));
