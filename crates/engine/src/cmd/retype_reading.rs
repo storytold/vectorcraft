@@ -5,14 +5,16 @@
 //! beside it tell which one it is. A shape becomes the glyph of its line's font that lies closest to
 //! the line's size, turn and baseline, and starts a line of its own when none continues the line.
 //! While a line holds only bars, dots and other solid shapes ([`inks::is_solid_shape`]), the next
-//! letter can still change the line's font and every glyph on it. A letter or a digit of Basic Latin
-//! comes before the other characters that lie about as close. These rules are VectorCraft's own.
+//! letter can still change the line's font and every glyph on it. Bars and dots that lie one below the
+//! other are a line that runs downward only when a letter continues it. A letter or a digit of Basic
+//! Latin comes before the other characters that lie about as close. These rules are VectorCraft's own.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use kurbo::{Point, Vec2};
+use kurbo::{Point, Shape as _, Vec2};
 use unicode_script::{Script, UnicodeScript as _};
+use vectorcraft_doc::NodeId;
 use vectorcraft_text::FontDb;
 use vectorcraft_text::retype::{GlyphMatch, MAX_CANDIDATES, RetypeIndex, is_combining_mark};
 
@@ -28,6 +30,10 @@ const MAX_OTHER_FACES: usize = 4;
 /// The most glyphs of each index that a lookup in one font adds to the matches of a shape. In the fonts that
 /// come with the app a bar fits up to 26 glyphs of one font, and a dot up to 17.
 const MAX_FACE_CANDIDATES: usize = 64;
+
+/// How much closer a letter fits a font than the first of its fonts by the votes before bars and dots are read
+/// with it in that font ([`Compared::is_read_in`]), as a share of the tolerance.
+const CLOSER_FIT: f64 = 0.075;
 
 /// Is the shape that `matches` are the near matches of a bar, a dot or another solid shape? Glyphs of
 /// many fonts look like it, so it does not tell which font it is set in. The closest glyph decides it,
@@ -108,6 +114,7 @@ impl Scripts {
 }
 
 /// What the glyphs of a command's shapes are chosen by.
+#[derive(Clone, Copy)]
 pub(super) struct Choice<'a> {
     pub(super) votes: &'a Votes,
     pub(super) scripts: &'a Scripts,
@@ -134,18 +141,19 @@ impl Choice<'_> {
         costs.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, m)| m)
     }
 
-    /// The closest line that shapes make whose poses in one font `shapes` lists: the pose of each. The
-    /// first shape gives the line its size and turn.
-    fn closest_line<'m>(&self, shapes: &'m [Vec<GlyphMatch>], slack: f64) -> Option<Vec<&'m GlyphMatch>> {
+    /// The closest line that `shapes` make: the pose of each. The first shape gives the line its size and
+    /// turn, which is at most `slack` from `turn` when one is given.
+    fn closest_line<'m>(&self, shapes: &'m [Posed], turn: Option<f64>, slack: f64) -> Option<Vec<&'m GlyphMatch>> {
         let (first, rest) = shapes.split_first()?;
         let mut closest: Option<Way> = None;
-        for m in first.iter().filter(|m| !is_combining_mark(m.ch)) {
+        let starts = |m: &&GlyphMatch| !is_combining_mark(m.ch) && turn.is_none_or(|turn| angle_apart(m.angle, turn) <= slack);
+        for m in first.poses.iter().filter(starts) {
             let least = closest.as_ref().map_or(f64::INFINITY, |way| way.cost);
             let cost = self.start_cost(m, slack);
             let Some(line) = (cost < least).then(|| Track::new(m, slack)) else { continue };
             let start = Way { glyphs: vec![m], cost, earliest: line.earliest() };
-            let ways = rest.iter().try_fold(vec![start], |ways, poses| {
-                let next = self.ways_on(&line, &ways, poses, least);
+            let ways = shapes.iter().zip(rest).try_fold(vec![start], |ways, (last, next)| {
+                let next = self.ways_on(&line, &ways, last, next, least);
                 (!next.is_empty()).then_some(next)
             });
             closest = ways.and_then(|ways| ways.into_iter().next()).or(closest);
@@ -153,12 +161,13 @@ impl Choice<'_> {
         closest.map(|way| way.glyphs)
     }
 
-    /// The ways to go on from `ways` with one of `poses`, that of the next shape on `line`, which cost
-    /// less than `least`. The cheapest way comes first. A dearer one is kept only when the glyph after it
-    /// can start farther back than after every cheaper one, since the cost and the place are all that the
-    /// shapes after it depend on.
-    fn ways_on<'m>(&self, line: &Track, ways: &[Way<'m>], poses: &'m [GlyphMatch], least: f64) -> Vec<Way<'m>> {
-        let next = poses.iter().filter(|m| line.fits(m)).filter_map(|m| {
+    /// The ways to go on from `ways`, which end with shape `last`, with a pose of shape `next` on `line`,
+    /// which cost less than `least`. The cheapest way comes first. A dearer one is kept only when the glyph
+    /// after it can start farther back than after every cheaper one, since the cost and the place are all
+    /// that the shapes after it depend on.
+    fn ways_on<'m>(&self, line: &Track, ways: &[Way<'m>], last: &Posed, next: &'m Posed, least: f64) -> Vec<Way<'m>> {
+        let is_past = next.is_past(last, line);
+        let next = next.poses.iter().filter(|m| line.fits(m) && (is_past || is_combining_mark(m.ch))).filter_map(|m| {
             // The first way that leaves room for the glyph is the cheapest of those that do.
             let at = line.along(m.origin);
             let before = ways.get(ways.partition_point(|way| way.earliest >= at))?;
@@ -180,12 +189,13 @@ impl Choice<'_> {
 
     /// The glyph of `matches` that shape `part` is at the start of a line: none when it matches only
     /// combining marks. An exact match keeps the order of its matches. A solid shape is an upright
-    /// glyph before a turned one and a usual character before a rare one, in the font most letters fit.
-    fn first_glyph<'m>(&self, part: &Part, matches: &[&'m GlyphMatch], slack: f64) -> Option<&'m GlyphMatch> {
+    /// glyph before a turned one, then a usual character before a rare one, and then the closest in the
+    /// font most letters fit.
+    fn first_glyph<'m>(&self, part: &Part, matches: &[&'m GlyphMatch]) -> Option<&'m GlyphMatch> {
         let characters = || matches.iter().copied().filter(|m| !is_combining_mark(m.ch));
-        let closer = |a: &GlyphMatch, b: &GlyphMatch| self.start_cost(a, slack).total_cmp(&self.start_cost(b, slack));
+        let closer = |a: &GlyphMatch, b: &GlyphMatch| self.start_cost(a, part.slack).total_cmp(&self.start_cost(b, part.slack));
         if part.solid {
-            let likely = |m: &GlyphMatch| (angle_apart(m.angle, 0.0) > slack, self.scripts.rareness(m.ch));
+            let likely = |m: &GlyphMatch| (angle_apart(m.angle, 0.0) > part.slack, self.scripts.rareness(m.ch) > 0);
             return characters().min_by(|a, b| {
                 let font = || self.votes.order(a.face.id(), b.face.id());
                 likely(a).cmp(&likely(b)).then_with(font).then_with(|| closer(a, b))
@@ -211,6 +221,25 @@ struct Way<'m> {
     earliest: f64,
 }
 
+/// A shape of a line that is read again, with its glyphs in one font.
+struct Posed {
+    /// The center of a solid shape: none for a letter, and for a part of a compound path.
+    middle: Option<Point>,
+    /// Each glyph in every pose it fits.
+    poses: Vec<GlyphMatch>,
+}
+
+impl Posed {
+    /// Can the shape come after shape `last` on `line`? The center of a bar or a dot lies farther along the
+    /// line than that of a bar or a dot before it.
+    fn is_past(&self, last: &Posed, line: &Track) -> bool {
+        match (last.middle, self.middle) {
+            (Some(from), Some(to)) => (to - from).dot(line.dir) > line.size * 0.05,
+            _ => true,
+        }
+    }
+}
+
 /// A shape, or the part of one that is one glyph, and the glyphs it matches.
 #[derive(Clone, Copy)]
 pub(super) struct Part<'a> {
@@ -219,13 +248,16 @@ pub(super) struct Part<'a> {
     /// Where the glyphs of one font are looked up for the whole shape: nowhere for a part of it.
     indexes: &'a [RetypeIndex],
     tolerance: f64,
+    /// The tolerance of the line that the part starts.
+    slack: f64,
+    choice: Choice<'a>,
     /// [`is_solid`].
     solid: bool,
 }
 
 impl<'a> Part<'a> {
-    pub(super) fn new(pc: &'a Piece, matches: &'a [GlyphMatch], indexes: &'a [RetypeIndex], tolerance: f64) -> Self {
-        Self { pc, matches, indexes, tolerance, solid: is_solid(matches) }
+    pub(super) fn new(pc: &'a Piece, matches: &'a [GlyphMatch], indexes: &'a [RetypeIndex], tolerance: f64, slack: f64, choice: Choice<'a>) -> Self {
+        Self { pc, matches, indexes, tolerance, slack, choice, solid: is_solid(matches) }
     }
 
     /// Does the part match its glyphs only nearly?
@@ -267,25 +299,25 @@ impl<'a> Part<'a> {
 
     /// The font most letters fit, when the part is a solid shape whose matches hold no glyph of that font or can
     /// leave some of them out ([`Self::is_looked_up_in`]). The part is looked up in it to start a line.
-    fn left_out(&self, votes: &Votes) -> Option<u32> {
-        votes.most.filter(|face| self.solid && self.is_looked_up_in(*face))
+    fn left_out(&self) -> Option<u32> {
+        self.choice.votes.most.filter(|face| self.solid && self.is_looked_up_in(*face))
     }
 
     /// Is the part kept from starting a line in the font most letters fit for lack of comparisons? `line` is the line
     /// that [`Held::start`] starts with it, if any.
-    pub(super) fn starts_cut_short(&self, line: Option<&Line>, votes: &Votes) -> bool {
-        self.left_out(votes).is_some_and(|face| line.is_none_or(|l| l.face.id() != face) && self.is_cut_short_in(face))
+    fn starts_cut_short(&self, line: Option<&Line>) -> bool {
+        self.left_out().is_some_and(|face| line.is_none_or(|l| l.face.id() != face) && self.is_cut_short_in(face))
     }
 
     /// The other character the part is, when it is on a line as a combining mark: one of `own`, its
     /// glyphs in the mark's font, else one in the font most letters fit of those the part is another
     /// character in.
-    fn beside_mark(&self, own: &[GlyphMatch], votes: &Votes) -> Option<GlyphMatch> {
+    fn beside_mark(&self, own: &[GlyphMatch]) -> Option<GlyphMatch> {
         if let Some(m) = own.iter().find(|m| !is_combining_mark(m.ch)) {
             return Some(m.clone());
         }
         let characters = || self.matches.iter().filter(|m| !is_combining_mark(m.ch));
-        let face = votes.first(characters())?;
+        let face = self.choice.votes.first(characters())?;
         characters().find(|m| m.face.id() == face).cloned()
     }
 }
@@ -311,15 +343,126 @@ impl<'a> Compared<'a> {
     fn poses_in(&mut self, face: u32) -> Vec<GlyphMatch> {
         self.in_face(face).iter().flat_map(|m| m.poses()).collect()
     }
+
+    /// The part with its [poses](Self::poses_in) in the face with id `face`.
+    fn posed_in(&mut self, face: u32) -> Posed {
+        // A part of a compound path has the outline of the whole path.
+        let is_whole = !self.part.indexes.is_empty();
+        let middle = (self.part.solid && is_whole).then(|| self.part.pc.path.bounding_box().center());
+        Posed { middle, poses: self.poses_in(face) }
+    }
+
+    /// Can this letter's line be read again in the face with id `face`? That font is the first one by the
+    /// votes of those the letter matches, or the letter fits it closer than that first one, by more than
+    /// [`CLOSER_FIT`] of the tolerance.
+    fn is_read_in(&mut self, face: u32) -> bool {
+        let part = self.part;
+        let voted = part.choice.votes.first(part.matches.iter());
+        if voted.is_none_or(|voted| voted == face) {
+            return true;
+        }
+        let leftover = closest_fit(part.matches.iter().filter(|m| Some(m.face.id()) == voted));
+        closest_fit(self.in_face(face).iter()) < leftover - part.slack * CLOSER_FIT
+    }
+}
+
+/// The least leftover distance of `matches` over the poses they fit.
+fn closest_fit<'m>(matches: impl Iterator<Item = &'m GlyphMatch>) -> f64 {
+    matches.flat_map(GlyphMatch::poses).map(|m| m.residual).fold(f64::INFINITY, f64::min)
+}
+
+/// The lines that shapes make, read in the order they are [added](Self::add) in.
+#[derive(Default)]
+pub(super) struct Reading<'a> {
+    pub(super) lines: Vec<Line>,
+    /// The shapes that become no glyph of a line.
+    pub(super) unmatched: Vec<NodeId>,
+    /// Did a lack of comparisons keep a shape off a line, or from starting one in the font most letters fit?
+    pub(super) truncated: bool,
+    pub(super) held: Held<'a>,
+    /// Can the next shape continue the last line?
+    open: bool,
+}
+
+impl<'a> Reading<'a> {
+    /// Puts `part` on the last line when it continues the line, and starts a line with it otherwise.
+    pub(super) fn add(&mut self, part: Part<'a>) {
+        let mut kept_off = self.join(Compared::new(part), false);
+        if kept_off.is_some() && self.turn_back() {
+            kept_off = kept_off.and_then(|next| self.join(next, false));
+        }
+        if let Some(first) = kept_off {
+            self.start(first);
+        }
+        if self.held.parts.len() > MAX_HELD {
+            self.turn_back();
+        }
+        if self.held.parts.len() > MAX_HELD {
+            self.held.settle();
+        }
+    }
+
+    /// Ends the last line with shape `id`, which matches no glyph: it stays as it is.
+    pub(super) fn leave(&mut self, id: NodeId) {
+        self.end_line();
+        self.unmatched.push(id);
+    }
+
+    /// The last line is complete: the next shape starts another one.
+    pub(super) fn end_line(&mut self) {
+        self.turn_back();
+        self.held.settle();
+        self.open = false;
+    }
+
+    /// Puts shape `next` on the last line when it continues the line, at the line's turn when `keeps_turn`.
+    /// The shape when it does not.
+    fn join(&mut self, next: Compared<'a>, keeps_turn: bool) -> Option<Compared<'a>> {
+        let Some(l) = self.lines.last_mut().filter(|_| self.open) else { return Some(next) };
+        let part = next.part;
+        let kept_off = self.held.join(l, next, keeps_turn);
+        self.truncated |= kept_off.is_some() && self.held.is_cut_short(l, &part);
+        kept_off
+    }
+
+    /// Starts a line with shape `first`. No line starts with a combining mark, so a shape that matches
+    /// nothing else stays an outline (a shape of several glyphs then is not whole type, see
+    /// [`super::partial_lines`]), and the shape after it starts the next line.
+    fn start(&mut self, first: Compared<'a>) {
+        let part = first.part;
+        let line = self.held.start(first);
+        self.truncated |= part.starts_cut_short(line.as_ref());
+        self.open = line.is_some();
+        match line {
+            Some(line) => self.lines.push(line),
+            None => self.unmatched.push(part.pc.id),
+        }
+    }
+
+    /// Takes the last line apart when it is turned and holds only solid shapes, the first of which started it
+    /// upright: two bars on two rows fit the letters of a line that runs downward too. Each shape then
+    /// continues the line before it at the turn of that line, or starts a line. Whether it did.
+    fn turn_back(&mut self) -> bool {
+        if !self.lines.last().is_some_and(|l| self.held.is_turned(l)) {
+            return false;
+        }
+        self.lines.pop();
+        self.open = false;
+        for next in std::mem::take(&mut self.held.parts) {
+            if let Some(first) = self.join(next, true) {
+                self.start(first);
+            }
+        }
+        true
+    }
 }
 
 /// The shapes of the last line while no letter has settled which glyphs they are.
 #[derive(Default)]
 pub(super) struct Held<'a> {
     parts: Vec<Compared<'a>>,
-    /// The shape that [`Self::join`] last kept off a line. [`Self::start`] takes it with the glyphs it
-    /// matches.
-    kept_off: Option<Compared<'a>>,
+    /// Was the first of them upright when it started the line?
+    upright: bool,
     /// The other character that a shape of any line, which is on it as a combining mark, becomes should a
     /// split leave it first on a line ([`super::verified`]). It is kept by the glyph that the shape is,
     /// since the parts of a compound path share its id.
@@ -327,56 +470,54 @@ pub(super) struct Held<'a> {
 }
 
 impl<'a> Held<'a> {
-    /// Puts `part` on the last line `l` when it continues the line: in the line's font, or, while the
-    /// line is not settled, in the first of its [other fonts](Self::other_faces) that they make a line in.
-    /// Whether it does. An exact match takes its first glyph that fits the line ([`super::join`]), unless
-    /// the shapes that are not settled include a near-matched one. A line that is read again is settled
-    /// unless it holds only solid shapes, at most [`MAX_HELD`] of them.
-    pub(super) fn join(&mut self, l: &mut Line, part: Part<'a>, choice: &Choice) -> bool {
-        self.kept_off = None;
+    /// Puts shape `next` on the last line `l` when it continues the line: in the line's font, or, while the
+    /// line is not settled, in the first of its [other fonts](Self::other_faces) that they make a line in,
+    /// at the line's turn when `keeps_turn`. The shape when it does not. An exact match takes its first
+    /// glyph that fits the line ([`super::join`]), unless the shapes that are not settled include a
+    /// near-matched one. A line that is read again is settled unless it holds only solid shapes.
+    fn join(&mut self, l: &mut Line, mut next: Compared<'a>, keeps_turn: bool) -> Option<Compared<'a>> {
+        let part = next.part;
         if !part.is_near() && !self.parts.iter().any(|p| p.part.is_near()) {
-            let voted = choice.votes.first(part.matches.iter());
+            let voted = part.choice.votes.first(part.matches.iter());
             let own: Vec<GlyphMatch> = part.matches.iter().filter(|m| Some(m.face.id()) == voted).cloned().collect();
             if !super::join(l, part.pc, &own) {
-                return false;
+                return Some(next);
             }
             self.settle();
             if let Some(m) = l.matches.last() {
-                self.keep_beside(&part, m, &own, choice.votes);
+                self.keep_beside(&part, m, &own);
             }
-            return true;
+            return None;
         }
         if !l.paints_like(part.pc) {
-            return false;
+            return Some(next);
         }
         let face = l.face.id();
-        let mut next = Compared::new(part);
         if self.parts.is_empty() {
             let poses = next.poses_in(face);
-            if let Some(m) = choice.next(&l.track(), &poses) {
-                l.push(part.pc.id, m);
-                self.keep_beside(&part, m, &poses, choice.votes);
-                return true;
-            }
-        } else if self.read_again(l, &mut next, face, choice)
-            || self.other_faces(face, &part, choice.votes).into_iter().any(|face| self.read_again(l, &mut next, face, choice))
-        {
-            self.parts.push(next);
-            if self.parts.len() > MAX_HELD || self.parts.iter().any(|p| !p.part.solid) {
-                self.settle();
-            }
-            return true;
+            let Some(m) = part.choice.next(&l.track(), &poses) else { return Some(next) };
+            l.push(part.pc.id, m);
+            self.keep_beside(&part, m, &poses);
+            return None;
         }
-        self.kept_off = Some(next);
-        false
+        let joins = self.read_again(l, &mut next, face, keeps_turn)
+            || self.other_faces(face, &part).into_iter().any(|face| self.read_again(l, &mut next, face, keeps_turn));
+        if !joins {
+            return Some(next);
+        }
+        self.parts.push(next);
+        if self.parts.iter().any(|p| !p.part.solid) {
+            self.settle();
+        }
+        None
     }
 
     /// The fonts besides `face`, that of the line, in which its shapes are read again with `part`: those
     /// `part` matches, in the order of the votes, and at most [`MAX_OTHER_FACES`]. Only the first of them
     /// takes comparisons. The others are fonts whose glyphs every shape already has ([`Part::knows`]).
-    fn other_faces(&self, face: u32, part: &Part, votes: &Votes) -> Vec<u32> {
+    fn other_faces(&self, face: u32, part: &Part) -> Vec<u32> {
         let is_known = |f: u32| part.knows(f) && self.parts.iter().all(|p| p.part.knows(f));
-        let ranked = votes.ranked(part.matches).into_iter().enumerate();
+        let ranked = part.choice.votes.ranked(part.matches).into_iter().enumerate();
         ranked.filter(|(k, f)| *f != face && (*k == 0 || is_known(*f))).map(|(_, f)| f).take(MAX_OTHER_FACES).collect()
     }
 
@@ -384,7 +525,7 @@ impl<'a> Held<'a> {
     /// a held shape runs short in the line's font, and `part` may reach the line. While shapes are held,
     /// a lookup in the line's font or the first font `part` matches by the votes also counts if the first
     /// held shape may precede a glyph that `part` matches in that font.
-    pub(super) fn is_cut_short(&self, l: &Line, part: &Part, choice: &Choice) -> bool {
+    fn is_cut_short(&self, l: &Line, part: &Part) -> bool {
         if !l.paints_like(part.pc) {
             return false;
         }
@@ -401,15 +542,14 @@ impl<'a> Held<'a> {
         };
         (cut_short(face) && (may_reach(l, part.pc) || follows(face)))
             || (!self.parts.is_empty()
-                && choice.votes.first(part.matches.iter()).is_some_and(|voted| voted != face && cut_short(voted) && follows(voted)))
+                && part.choice.votes.first(part.matches.iter()).is_some_and(|voted| voted != face && cut_short(voted) && follows(voted)))
     }
 
-    /// Starts a line with `part`: none when the part matches only combining marks. `slack` is the
-    /// tolerance near matches are taken with.
-    pub(super) fn start(&mut self, part: Part<'a>, choice: &Choice, slack: f64) -> Option<Line> {
+    /// Starts a line with shape `first`: none when it matches only combining marks.
+    fn start(&mut self, mut first: Compared<'a>) -> Option<Line> {
         self.settle();
-        let mut first = self.kept_off.take().unwrap_or_else(|| Compared::new(part));
-        let looked_up = part.left_out(choice.votes);
+        let part = first.part;
+        let looked_up = part.left_out();
         let found: &[GlyphMatch] = match looked_up {
             Some(face) => first.in_face(face),
             None => &[],
@@ -417,11 +557,18 @@ impl<'a> Held<'a> {
         // `found` holds the part's matches in that font too.
         let others = part.matches.iter().filter(|m| Some(m.face.id()) != looked_up);
         let matches: Vec<&GlyphMatch> = others.chain(found).collect();
-        let m = choice.first_glyph(&part, &matches, slack)?;
+        let m = part.choice.first_glyph(&part, &matches)?;
         let own: Vec<GlyphMatch> = matches.iter().copied().filter(|c| c.face.id() == m.face.id()).cloned().collect();
-        let line = new_line(part.pc, m, own, slack);
+        let line = new_line(part.pc, m, own, part.slack);
+        self.upright = angle_apart(m.angle, 0.0) <= part.slack;
         self.parts.push(first);
         Some(line)
+    }
+
+    /// Do the shapes turn line `l`, which the first of them started upright? A letter settles the line, so they
+    /// are solid shapes.
+    fn is_turned(&self, l: &Line) -> bool {
+        self.upright && !self.parts.is_empty() && angle_apart(l.angle, 0.0) > l.slack
     }
 
     /// No shape of the last line becomes another glyph after this.
@@ -429,16 +576,22 @@ impl<'a> Held<'a> {
         self.parts.clear();
     }
 
-    /// Makes `l` the closest line that its shapes and `next` make in the face with id `face`. Whether
-    /// they make one.
-    fn read_again(&mut self, l: &mut Line, next: &mut Compared<'a>, face: u32, choice: &Choice) -> bool {
+    /// Makes `l` the closest line that its shapes and `next` make in the face with id `face`, at the turn of
+    /// `l` when `keeps_turn`. Whether they make one. The letter among them, `next` if it is one, decides
+    /// whether they are read in that font ([`Compared::is_read_in`]).
+    fn read_again(&mut self, l: &mut Line, next: &mut Compared<'a>, face: u32, keeps_turn: bool) -> bool {
         // When `next` matches no glyph of that face, the shapes of the line are not compared with it.
         if next.in_face(face).is_empty() {
             return false;
         }
-        let mut poses: Vec<Vec<GlyphMatch>> = self.parts.iter_mut().map(|p| p.poses_in(face)).collect();
-        poses.push(next.poses_in(face));
-        let Some(glyphs) = choice.closest_line(&poses, l.slack) else { return false };
+        let letter = if next.part.solid { self.parts.iter_mut().find(|p| !p.part.solid) } else { Some(&mut *next) };
+        if letter.is_some_and(|letter| !letter.is_read_in(face)) {
+            return false;
+        }
+        let mut shapes: Vec<Posed> = self.parts.iter_mut().map(|p| p.posed_in(face)).collect();
+        shapes.push(next.posed_in(face));
+        let turn = keeps_turn.then_some(l.angle);
+        let Some(glyphs) = next.part.choice.closest_line(&shapes, turn, l.slack) else { return false };
         let parts: Vec<_> = self.parts.iter().map(|p| p.part).chain([next.part]).collect();
         let mut placed = parts.iter().zip(glyphs.iter().copied());
         let Some((first, m)) = placed.next() else { return false };
@@ -447,17 +600,17 @@ impl<'a> Held<'a> {
             line.push(p.pc.id, m);
         }
         *l = line;
-        for ((p, m), own) in parts.iter().zip(glyphs).zip(&poses) {
-            self.keep_beside(p, m, own, choice.votes);
+        for ((p, m), own) in parts.iter().zip(glyphs).zip(&shapes) {
+            self.keep_beside(p, m, &own.poses);
         }
         true
     }
 
     /// Keeps the other character that `part` is, when it is on a line as glyph `m` and that is a combining
     /// mark. `own` are its glyphs in the font of `m`.
-    fn keep_beside(&mut self, part: &Part, m: &GlyphMatch, own: &[GlyphMatch], votes: &Votes) {
+    fn keep_beside(&mut self, part: &Part, m: &GlyphMatch, own: &[GlyphMatch]) {
         if is_combining_mark(m.ch)
-            && let Some(other) = part.beside_mark(own, votes)
+            && let Some(other) = part.beside_mark(own)
         {
             self.spacing.insert(part_key(part.pc.id, m), other);
         }

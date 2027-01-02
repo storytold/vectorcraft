@@ -6,7 +6,7 @@ use vectorcraft_text::FontFace;
 use vectorcraft_text::retype::{GlyphMatch, NEAR_WORK, RetypeIndex, near_key};
 
 use super::super::touching::tests::{bundled, drawn_alike, piece};
-use super::{Choice, FaceVote, Held, Line, MAX_HELD, Part, Piece, Scripts, Votes, is_combining_mark, is_solid, part_key};
+use super::{Choice, FaceVote, Line, MAX_HELD, NodeId, Part, Piece, Reading, Scripts, Votes, is_combining_mark, is_solid, part_key};
 
 const TOLERANCE: f64 = super::super::image::DEFAULT_TOLERANCE;
 
@@ -60,21 +60,12 @@ fn read(shapes: &[(BezPath, Vec<GlyphMatch>)], index: &[RetypeIndex], votes: &[F
     let (votes, scripts) = (Votes::new(votes), Scripts::default());
     let choice = Choice { votes: &votes, scripts: &scripts };
     let pieces: Vec<Piece> = shapes.iter().enumerate().map(|(n, (path, _))| piece(n as u64, path.clone())).collect();
-    let (mut held, mut lines, mut cut_short): (Held, Vec<Line>, bool) = (Held::default(), vec![], false);
+    let mut reading = Reading::default();
     for (pc, (_, matches)) in pieces.iter().zip(shapes) {
-        let part = Part::new(pc, matches, index, TOLERANCE);
-        let joined = lines.last_mut().is_some_and(|l| {
-            let joined = held.join(l, part, &choice);
-            cut_short |= !joined && held.is_cut_short(l, &part, &choice);
-            joined
-        });
-        if !joined {
-            let line = held.start(part, &choice, TOLERANCE);
-            cut_short |= part.starts_cut_short(line.as_ref(), &votes);
-            lines.extend(line);
-        }
+        reading.add(Part::new(pc, matches, index, TOLERANCE, TOLERANCE, choice));
     }
-    (lines, cut_short)
+    reading.end_line();
+    (reading.lines, reading.truncated)
 }
 
 /// The lines that `shapes` make, each given as its near matches alone, in this order.
@@ -190,11 +181,14 @@ fn a_bar_is_a_letter_of_a_font_that_draws_many_signs_as_the_same_bar() {
 fn a_comparison_with_one_font_adds_to_the_matches_a_shape_has_in_it() {
     let bold = sans("Bold");
     let (pc, index) = (piece(0, bar(&bold, Point::ORIGIN)), [index_of_bars(&bold, NEAR_WORK)]);
+    let (votes, scripts) = (Votes::new(&[]), Scripts::default());
+    let choice = Choice { votes: &votes, scripts: &scripts };
     // The characters that the matches of the bar list, and how often the I is found with them. Fifteen matches are all
     // there are in the font, and sixteen can leave others out.
     for (listed, bars) in [("", 1), ("ABCDEFGHJKLMNOP", 0), ("ABCDEFGHJKLMNOPQ", 1), ("ABCDEFGHIJKLMNOP", 1)] {
         let matches: Vec<GlyphMatch> = listed.chars().map(|ch| near(&bold, ch, Point::ORIGIN, 0.0)).collect();
-        let found: String = Part::new(&pc, &matches, &index, TOLERANCE).in_face(bold.id()).iter().map(|m| m.ch).collect();
+        let part = Part::new(&pc, &matches, &index, TOLERANCE, TOLERANCE, choice);
+        let found: String = part.in_face(bold.id()).iter().map(|m| m.ch).collect();
         assert!(found.starts_with(listed), "{listed:?} stays in {found:?}");
         assert_eq!(found.matches('I').count(), bars, "{found:?}");
     }
@@ -271,8 +265,9 @@ fn a_bar_is_compared_once_with_each_font() {
     // Most letters fit Bold in the first set of votes and Regular in the second.
     let (bolder, lighter) = ([(bold.id(), 3, 0.03), (regular.id(), 1, 0.01)], [(regular.id(), 3, 0.03), (bold.id(), 1, 0.01)]);
     let letter = |face: &Arc<FontFace>, at: Point| (drawn(face, 'T', at), vec![near(face, 'T', at, 0.0)]);
-    // The bold bar at `start` has one listed match, glyph `ch` of the regular style at `at`.
-    let other = |ch: char, at: Point| (bar(&bold, start), vec![near(&regular, ch, at, 0.0)]);
+    // The bold bar at `place` has one listed match, glyph `ch` of the regular style at `at`.
+    let listed = |place: Point, ch: char, at: Point| (bar(&bold, place), vec![near(&regular, ch, at, 0.0)]);
+    let other = |ch: char, at: Point| listed(at, ch, at);
     let spent = |shapes: &[(BezPath, Vec<GlyphMatch>)]| {
         let index = [index_of_bars(&bold, NEAR_WORK)];
         let (lines, _) = read(shapes, &index, &bolder);
@@ -295,10 +290,11 @@ fn a_bar_is_compared_once_with_each_font() {
         assert_eq!((glyphs(&lines).as_str(), cut_short), (text, false));
     }
 
-    // Two bars make no line in either style. Another two make one in the other style before a bold T.
+    // Two bars make no line in either style. Another two make one in the other style before a bold T: the second is a
+    // bold I one line lower.
     let lower = start + Vec2::new(0.0, SIZE);
     let apart = [other('|', start), other('|', lower)];
-    let beside = [other('|', start), other('I', start + after), letter(&bold, start + after * 2.0)];
+    let beside = [other('|', start), listed(lower + after, 'I', start + after), letter(&bold, start + after * 2.0)];
     assert_eq!(spent(&apart), ("I Bold, I Bold".to_string(), 2 * once));
     assert_eq!(spent(&beside), ("|I Regular, T Bold".to_string(), 2 * once));
 }
@@ -312,34 +308,55 @@ fn a_bar_and_a_letter_are_read_in_up_to_four_other_fonts_that_both_match() {
     let faces: [Arc<FontFace>; 6] = [serif, mono, inter, sans("Regular"), sans("Semibold"), sans("Bold")];
     let after = Point::new(0.6 * SIZE, 0.0);
     // The bar is an I of the first `bar` of these fonts. The T is one of the first `letter`, a tenth larger than the bar
-    // except in the last of them.
-    let read = |bar: usize, letter: usize| -> Vec<(String, u32)> {
+    // except in the last of them, which it fits closer than the others by `closer`.
+    let read = |bar: usize, letter: usize, closer: f64| -> Vec<(String, u32)> {
         let bars: Vec<GlyphMatch> = faces[..bar].iter().map(|face| near(face, 'I', Point::ORIGIN, 0.0)).collect();
         let mut letters: Vec<GlyphMatch> = faces[..letter].iter().map(|face| near(face, 'T', after, 0.0)).collect();
         for m in &mut letters[..letter - 1] {
             m.scale *= 1.1;
+            (m.residual, m.pose_residual) = (m.residual + closer, m.pose_residual + closer);
         }
         let votes: Vec<FaceVote> = faces.iter().enumerate().map(|(k, face)| (face.id(), 9 - k, 0.01)).collect();
         lines(&[bars, letters], &votes).into_iter().map(|l| (l.matches.iter().map(|m| m.ch).collect(), l.face.id())).collect()
     };
     let line = |text: &str, k: usize| (text.to_string(), faces[k].id());
     for fonts in 1..=5 {
-        assert_eq!(read(fonts, fonts), [line("IT", fonts - 1)], "{} fonts besides that of the line", fonts - 1);
+        assert_eq!(read(fonts, fonts, 0.01), [line("IT", fonts - 1)], "{} fonts besides that of the line", fonts - 1);
     }
     let apart = [line("I", 0), line("T", 0)];
-    assert_eq!(read(6, 6), apart, "five fonts besides that of the line");
-    assert_eq!(read(2, 3), apart, "the bar has no match in the font");
+    assert_eq!(read(6, 6, 0.01), apart, "five fonts besides that of the line");
+    assert_eq!(read(2, 3, 0.01), apart, "the bar has no match in the font");
+    assert_eq!(read(2, 2, 0.002), apart, "the T fits the first font about as well");
+    assert_eq!(read(2, 2, 0.0025), [line("IT", 1)], "the T fits the other font closer");
+}
+
+#[test]
+fn a_letter_is_read_in_a_font_that_fewer_letters_fit_only_when_it_fits_that_font_closer() {
+    let (regular, bold) = (sans("Regular"), sans("Bold"));
+    let (start, after) = (Point::ORIGIN, Point::new(SIZE, 0.0));
+    let votes = [(regular.id(), 3, 0.03), (bold.id(), 1, 0.01)];
+    let fits = |face: &Arc<FontFace>, ch: char, at: Point, residual: f64| GlyphMatch { residual, pose_residual: residual, ..near(face, ch, at, 0.0) };
+    // How much closer a letter fits the bold style than the one most letters fit, and the lines that it makes after an M
+    // and before a hyphen of the bold style alone.
+    for (closer, after_m, before_hyphen) in [(0.002, "M Bold, i Regular", "T Regular, - Bold"), (0.0025, "Mi Bold", "T- Bold")] {
+        let letter = |ch: char, at: Point| vec![fits(&regular, ch, at, 0.01), fits(&bold, ch, at, 0.01 - closer)];
+        let other = |ch: char, at: Point| vec![near(&bold, ch, at, 0.0)];
+        assert_eq!(glyphs(&lines(&[other('M', start), letter('i', after)], &votes)), after_m, "closer by {closer}");
+        assert_eq!(glyphs(&lines(&[letter('T', start), other('-', after)], &votes)), before_hyphen, "closer by {closer}");
+    }
 }
 
 #[test]
 fn the_fonts_after_the_first_take_no_comparisons() {
     let (regular, bold) = (sans("Regular"), sans("Bold"));
     let (start, after) = (Point::ORIGIN, Point::new(0.6 * SIZE, 0.0));
-    let t = near(&regular, 'T', after, 0.0);
-    let letter = (drawn(&bold, 'T', after), vec![GlyphMatch { scale: t.scale * 1.1, ..t }, near(&bold, 'T', after, 0.0)]);
-    // A bar that matches an I of the style most letters fit and, one line lower, `others` of the bold style. Sixteen
-    // matches can leave out the bold I, and fifteen are all there are.
-    for others in ["|ABCDEFGHJKLMNO", "|ABCDEFGHJKLMNOP"] {
+    // A T that fits the bold style closer than the one most letters fit, in which it is a tenth larger than the bar.
+    let (t, closer) = (near(&regular, 'T', after, 0.0), near(&bold, 'T', after, 0.0));
+    let letter =
+        (drawn(&bold, 'T', after), vec![GlyphMatch { scale: t.scale * 1.1, ..t }, GlyphMatch { residual: 0.005, pose_residual: 0.005, ..closer }]);
+    // A bar that matches an I of the style most letters fit and, one line lower, `others` of the bold style. With none or
+    // sixteen of them its matches can leave out the bold I, and fifteen are all there are.
+    for others in ["", "|ABCDEFGHJKLMNO", "|ABCDEFGHJKLMNOP"] {
         let mut matches = vec![near(&regular, 'I', start, 0.0)];
         matches.extend(others.chars().map(|ch| near(&bold, ch, start + Vec2::new(0.0, SIZE), 0.0)));
         let index = [index_of_bars(&bold, NEAR_WORK)];
@@ -370,14 +387,104 @@ fn a_shape_that_is_a_mark_on_its_line_keeps_its_other_character() {
     let choice = Choice { votes: &votes, scripts: &scripts };
     for (shapes, text) in rows {
         let pieces: Vec<Piece> = (0..shapes.len()).map(|n| piece(n as u64, BezPath::new())).collect();
-        let mut parts = pieces.iter().zip(&shapes).map(|(pc, matches)| Part::new(pc, matches, &[], TOLERANCE));
-        let mut held = Held::default();
-        let mut line = held.start(parts.next().unwrap(), &choice, TOLERANCE).unwrap();
-        assert!(parts.all(|part| held.join(&mut line, part, &choice)), "{text:?} is one line");
+        let mut reading = Reading::default();
+        for (pc, matches) in pieces.iter().zip(&shapes) {
+            reading.add(Part::new(pc, matches, &[], TOLERANCE, TOLERANCE, choice));
+        }
+        reading.end_line();
+        assert_eq!(glyphs(&reading.lines), text);
+        let (line, spacing) = (&reading.lines[0], &reading.held.spacing);
         let ids = line.pieces.iter().copied();
-        let kept: Vec<Option<char>> = ids.zip(&line.matches).map(|(id, m)| held.spacing.get(&part_key(id, m)).map(|m| m.ch)).collect();
+        let kept: Vec<Option<char>> = ids.zip(&line.matches).map(|(id, m)| spacing.get(&part_key(id, m)).map(|m| m.ch)).collect();
         let marks: Vec<Option<char>> = line.matches.iter().map(|m| is_combining_mark(m.ch).then_some('.')).collect();
-        assert_eq!((glyphs(std::slice::from_ref(&line)).as_str(), kept), (text, marks));
+        assert_eq!(kept, marks, "{text:?}");
+    }
+}
+
+#[test]
+fn bars_one_below_the_other_run_downward_only_with_a_letter_after_them() {
+    let (regular, bold) = (sans("Regular"), sans("Bold"));
+    let votes = [(bold.id(), 3, 0.03), (regular.id(), 1, 0.01)];
+    let at = |x: f64, row: usize| Point::new(x * SIZE, row as f64 * SIZE);
+    // A bar that is an upright I of the bold style, and a hyphen of `face` on a line that runs downward.
+    let bar = |face: &Arc<FontFace>, x: f64, row: usize| vec![near(&bold, 'I', at(x, row), 0.0), near(face, '-', at(x, row), 90.0)];
+    let two = |face: &Arc<FontFace>| vec![bar(face, 0.0, 0), bar(face, 0.0, 1)];
+    let and = |face: &Arc<FontFace>, last: Vec<GlyphMatch>| [two(face), vec![last]].concat();
+    let hyphen = |row: usize| vec![near(&bold, '-', at(0.0, row), 90.0)];
+    let rows = [
+        (two(&bold), "I Bold, I Bold"),
+        (two(&regular), "I Bold, I Bold"),
+        // A letter below the bars that is turned like the hyphens.
+        (and(&bold, vec![near(&bold, 'T', at(0.0, 2), 90.0)]), "--T Bold"),
+        (and(&regular, vec![near(&regular, 'T', at(0.0, 2), 90.0)]), "--T Regular"),
+        // An upright letter, and another bar, beside the second bar.
+        (and(&bold, vec![near(&bold, 'T', at(0.4, 1), 0.0)]), "I Bold, IT Bold"),
+        (and(&bold, bar(&bold, 0.4, 1)), "I Bold, II Bold"),
+        // Two bars that fit no upright glyph.
+        (vec![hyphen(0), hyphen(1)], "-- Bold"),
+    ];
+    for (shapes, text) in rows {
+        assert_eq!(glyphs(&lines(&shapes, &votes)), text, "{} shapes", shapes.len());
+    }
+
+    // One bar more than a line holds before its glyphs are settled, and a letter beside the last of them.
+    let mut column: Vec<Vec<GlyphMatch>> = (0..=MAX_HELD).map(|row| bar(&bold, 0.0, row)).collect();
+    column.push(vec![near(&bold, 'T', at(0.4, MAX_HELD), 0.0)]);
+    assert_eq!(glyphs(&lines(&column, &votes)), "I Bold, ".repeat(MAX_HELD) + "IT Bold");
+}
+
+#[test]
+fn a_shape_that_matches_no_glyph_ends_the_line() {
+    let bold = sans("Bold");
+    let at = |row: usize| Point::new(0.0, row as f64 * SIZE);
+    // Two bars and a letter below them, which are one line that runs downward when no shape is between them.
+    let bar = |row: usize| vec![near(&bold, 'I', at(row), 0.0), near(&bold, '-', at(row), 90.0)];
+    let shapes = [bar(0), bar(1), vec![near(&bold, 'T', at(3), 90.0)]];
+    let pieces: Vec<Piece> = (0..shapes.len()).map(|n| piece(n as u64, BezPath::new())).collect();
+    let (votes, scripts) = (Votes::new(&[(bold.id(), 1, 0.01)]), Scripts::default());
+    let choice = Choice { votes: &votes, scripts: &scripts };
+    for (between, text) in [(None, "--T Bold"), (Some(NodeId(9)), "I Bold, I Bold, T Bold")] {
+        let mut reading = Reading::default();
+        for (k, (pc, matches)) in pieces.iter().zip(&shapes).enumerate() {
+            if let Some(id) = between.filter(|_| k == 2) {
+                reading.leave(id);
+            }
+            reading.add(Part::new(pc, matches, &[], TOLERANCE, TOLERANCE, choice));
+        }
+        reading.end_line();
+        assert_eq!((glyphs(&reading.lines).as_str(), reading.unmatched), (text, Vec::from_iter(between)));
+    }
+}
+
+#[test]
+fn two_dots_one_above_the_other_are_on_separate_lines() {
+    let bold = sans("Bold");
+    let dot = |ch: char, x: f64| {
+        let at = Point::new(x * SIZE, 0.0);
+        (drawn(&bold, ch, at), vec![near(&bold, ch, at, 0.0)])
+    };
+    // A dot at the height of the middle dot, and one on the baseline that starts `x` em farther on.
+    let index = [index_of_bars(&bold, 0)];
+    let text = |x: f64, index: &[RetypeIndex]| glyphs(&read(&[dot('\u{b7}', 0.0), dot('.', x)], index, &[(bold.id(), 1, 0.01)]).0);
+    assert_eq!(text(0.04, &index), "\u{b7} Bold, . Bold");
+    assert_eq!(text(0.06, &index), "\u{b7}. Bold");
+    // No index is given with a part of a compound path, whose outline is that of the whole path.
+    assert_eq!(text(0.04, &[]), "\u{b7}. Bold");
+}
+
+#[test]
+fn a_bar_alone_is_a_letter_and_otherwise_a_glyph_of_the_font_most_letters_fit() {
+    let (regular, bold) = (sans("Regular"), sans("Bold"));
+    let votes = [(regular.id(), 3, 0.03), (bold.id(), 1, 0.01)];
+    let glyph = |face: &Arc<FontFace>, ch: char| near(face, ch, Point::ORIGIN, 0.0);
+    let rows = [
+        ([glyph(&regular, '|'), glyph(&bold, 'I')], "I Bold"),
+        ([glyph(&bold, '_'), glyph(&regular, '\u{2013}')], "\u{2013} Regular"),
+        // In one font the rarer character counts as the farther one.
+        ([glyph(&regular, '\u{2013}'), glyph(&regular, '_')], "_ Regular"),
+    ];
+    for (matches, text) in rows {
+        assert_eq!(glyphs(&lines(&[matches.to_vec()], &votes)), text);
     }
 }
 

@@ -96,6 +96,28 @@ pub(super) fn closest_start(glyph: &[Point], rings: &[&Ring], z: (f64, f64)) -> 
     closest.map(|(squares, i, back, k)| (squares, i, k, back))
 }
 
+/// The start of `ring`, at most one point before or after point `start`, that takes `glyph`'s points, turned
+/// by `z`, closest. Between two points a reading moves along the lines that join them ([`Ring::from`]), so the
+/// sum of the squared distances is a parabola there, and its lowest place is computed.
+pub(super) fn closest_beside(glyph: &[Point], ring: &Ring, z: (f64, f64), start: usize, back: bool) -> f64 {
+    let mut closest = (f64::INFINITY, start as f64);
+    for first in [start, start + POINTS - 1] {
+        let (mut squares, mut along, mut length) = (0.0, 0.0, 0.0);
+        for ((p, from), to) in glyph.iter().zip(ring.whole(first, back)).zip(ring.whole(first + 1, back)) {
+            let (gap, step) = (mul(z, *p) - *from, *to - *from);
+            squares += gap.hypot2();
+            along += gap.dot(step);
+            length += step.hypot2();
+        }
+        let part = if length > 0.0 { (along / length).clamp(0.0, 1.0) } else { 0.0 };
+        let lowest = squares - part * (2.0 * along - part * length);
+        if lowest < closest.0 {
+            closest = (lowest, first as f64 + part);
+        }
+    }
+    closest.1
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many points [`squares_below`] compared on this thread.
@@ -198,5 +220,31 @@ mod tests {
         assert_eq!(closest_start(&glyph, &[&twice, &twice], z), Some((0.0, 0, 3, false)));
         assert_eq!(closest_start(&glyph, &[&ring], (f64::NAN, 0.0)), None);
         assert_eq!(closest_start(&glyph, &[], z), None);
+    }
+
+    #[test]
+    fn the_closest_start_beside_a_point_lies_anywhere_between_its_neighbors() {
+        let ring = Ring::new(&contour()).unwrap();
+        let mut room = [Point::ZERO; SAMPLES];
+        // The turn z takes points turned back a quarter onto the contour again.
+        let z = (0.0, 1.0);
+        let turned = |list: &[Point]| list.iter().map(|p| Point::new(p.y, -p.x)).collect::<Vec<Point>>();
+        // Starts between two sixteenths of a step, before and after the closest point, and on both sides of the
+        // contour's own start.
+        for (k, back) in [(37.03125, false), (36.59375, true), (0.28125, true), (127.71875, false), (64.0, false)] {
+            let glyph = turned(ring.from(k, back, &mut room));
+            let found = closest_beside(&glyph, &ring, z, k.round() as usize % POINTS, back);
+            let apart = (found - k).rem_euclid(POINTS as f64);
+            assert!(apart.min(POINTS as f64 - apart) < 1e-9, "start {k}, back {back}: {found}");
+        }
+        // A larger glyph lies on no start. None of a fine scan is closer than the one found.
+        let glyph: Vec<Point> = turned(ring.from(80.4, false, &mut room)).iter().map(|p| Point::new(p.x * 1.1, p.y)).collect();
+        let mut apart = |k: f64| squares_below(&glyph, ring.from(k, false, &mut room), z, f64::INFINITY);
+        let least = apart(closest_beside(&glyph, &ring, z, 80, false));
+        let scanned = (0..=200).map(|i| apart(79.0 + f64::from(i) / 100.0)).fold(f64::INFINITY, f64::min);
+        assert!(least > 0.0 && least <= scanned + 1e-12 && scanned < least * 1.01, "{least} for {scanned}");
+        // A contour drawn to one point is as close from every start: its point is kept.
+        let dot = Ring::new(&[Point::new(1.0, 0.0); POINTS]).unwrap();
+        assert_eq!(closest_beside(&glyph, &dot, z, 5, true), 5.0);
     }
 }
