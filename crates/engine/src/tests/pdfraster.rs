@@ -1302,14 +1302,23 @@ fn a_stroke_with_a_raster_effect_covers_no_fill_on_a_white_background_in_the_exp
 /// A blue square, or type with a blue frame, with an 8 pt stroke of `color` on top. With `mode` the stroke has a
 /// shadow in that blend mode, 30 pt to the right and 8 pt down. The raster effects have a white background.
 fn stroked_over_blue(framed: bool, color: Color, mode: Option<&str>) -> Document {
+    see_through_over_blue(framed, color, mode, [1.0, 1.0])
+}
+
+/// [`stroked_over_blue`] with the opacities `opacity` of the fill and the stroke.
+fn see_through_over_blue(framed: bool, color: Color, mode: Option<&str>, opacity: [f32; 2]) -> Document {
     let mut d = Document::new(200.0, 200.0);
     d.raster_effects_ppi = 72.0;
     d.raster_effects.background = Background::White;
     let mut n =
         if framed { type_over_blue_frame(&mut d, vec![]) } else { rect(&mut d, Rect::new(40.0, 40.0, 140.0, 140.0), Color::rgb(0.0, 0.0, 1.0)) };
+    let [of_fill, of_stroke] = opacity;
+    if let Some(fill) = n.appearance.fill_mut() {
+        fill.opacity = of_fill;
+    }
     n.appearance.set_stroke(Paint::solid(color));
     let stroke = n.appearance.stroke_mut().unwrap();
-    stroke.width = 8.0;
+    (stroke.width, stroke.opacity) = (8.0, of_stroke);
     if let Some(mode) = mode {
         let params = json!({"mode": mode, "shade": "darkness", "x": 30, "y": 8, "blur": 0, "opacity": 100});
         stroke.effects.push(effect("stylize.dropShadow", params));
@@ -1341,6 +1350,43 @@ fn the_shadow_of_an_upper_stroke_covers_no_paint_on_a_white_background_in_the_ex
             assert_eq!(changed(&shown), 0, "framed {framed}, {format}: all of the object's paint shows");
             // Beside the path, and under the frame of the type.
             assert_eq!(shown.pixel(170, 100)[2] < 64, !framed, "framed {framed}, {format}: the shadow lies below the object");
+        }
+    }
+}
+
+/// The image below see-through paint holds the shadow without that paint, also as ink amounts. Where no shadow falls,
+/// the paint has the color of the canvas in PDF and SVG, and the shadow shows through the stroke above it.
+#[test]
+fn the_image_of_a_shadow_holds_no_see_through_paint_of_its_object_in_the_exports() {
+    use vectorcraft_doc::ColorMode;
+
+    let off = |a: &Rendered, b: &Rendered, x: u32, y: u32| {
+        let pairs = a.pixel(x, y).into_iter().zip(b.pixel(x, y));
+        pairs.map(|(a, b)| a.abs_diff(b)).max().unwrap()
+    };
+    for (opacity, color_mode) in [([1.0, 0.5], ColorMode::Rgb), ([0.5, 0.5], ColorMode::Rgb), ([1.0, 0.5], ColorMode::Cmyk)] {
+        let drawn = |mode| {
+            let mut d = see_through_over_blue(false, Color::cmyk(0.0, 1.0, 1.0, 0.0), mode, opacity);
+            d.color_mode = color_mode;
+            d
+        };
+        let d = drawn(Some("normal"));
+        let (plain, canvas) = (render(&drawn(None)), render(&d));
+        // The pixels that no shadow reaches. Those next to one are left out, as an image's own pixels can lie elsewhere.
+        let beside = |x: u32, y: u32| (y - 1..=y + 1).all(|y| (x - 1..=x + 1).all(|x| off(&plain, &canvas, x, y) < 2));
+        let places: Vec<(u32, u32)> = (1..199).flat_map(|y| (1..199).map(move |x| (x, y))).filter(|(x, y)| beside(*x, *y)).collect();
+        for part in [(38, 100), (42, 100), (60, 100)] {
+            assert!(places.contains(&part), "no shadow reaches the stroke beside the fill and on it, and the fill, at {part:?}");
+        }
+        for (format, art) in [("PDF", crate::flatten_raster_effects(&d).unwrap()), ("SVG", crate::cmd::rasterfx::flatten_pixel_effects(&d).unwrap())]
+        {
+            let what = format!("opacity {opacity:?}, {color_mode:?}, {format}");
+            let shown = render(&art);
+            assert_eq!(image_places(&art).len(), 1, "{what}: one image");
+            let changed = places.iter().filter(|(x, y)| off(&shown, &canvas, *x, *y) > 4).count();
+            assert_eq!(changed, 0, "{what}: pixels beside the shadow with another color");
+            // The stroke lies over its shadow here, beside the fill.
+            assert!(off(&shown, &canvas, 142, 48) < 16, "{what}: the shadow shows through the stroke");
         }
     }
 }
