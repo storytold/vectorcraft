@@ -2523,8 +2523,10 @@ impl WrittenObjects<'_> {
             // The members of a compound path give it their outlines and are not painted themselves.
             let hides = |clip: &Arc<Node>| !around.members_used && !can_gain_outline(clip, around.placed) && hides_clipped(clip);
             if let Some(clip) = n.clipping_path().filter(|clip| hides(clip)) {
-                // Nothing to clip by hides the clipped art. The path that the type is in still paints.
-                if clip.clip_paint().background.is_some() {
+                // Nothing to clip by hides the clipped art. The path that the type is in still paints, and so do the
+                // strokes and Crop Marks over the clipped art.
+                let paint = vectorcraft_effects::shown_clip_paint(clip);
+                if paint.background.is_some() || paint.stroke.is_some() {
                     self.left.push((clip.clone(), Around { only_clips: true, ..around }, false));
                 }
             } else if !matches!(n.kind, NodeKind::Compound { .. }) {

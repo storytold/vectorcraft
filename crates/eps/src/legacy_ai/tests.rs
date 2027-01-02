@@ -8680,6 +8680,46 @@ fn data_of_objects_that_a_clip_without_an_outline_hides_gives_no_warning() {
     }
 }
 
+/// The file has the Crop Marks of a clipping path that is type without characters, or a group of such type, so data
+/// on that path gives the warning. Without the marks the file has nothing of the path, and it never has the art that
+/// the path hides.
+#[test]
+fn data_of_clipping_type_without_characters_gives_a_warning_where_its_crop_marks_show() {
+    for (marked, grouped, noted, warned) in [
+        (true, false, "clip", true),
+        (true, true, "clip", true),
+        (true, false, "art", false),
+        (false, false, "clip", false),
+        (false, true, "clip", false),
+    ] {
+        let what = format!("marks: {marked}, a group: {grouped}, the {noted} has a note");
+        let mut doc = Document::new(100.0, 100.0);
+        let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+        text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)) };
+        let mut clip = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        if grouped {
+            clip = Node::group(doc.alloc_id(), vec![Arc::new(clip)]);
+            clip.extras_mut().clip_pieces = true;
+        }
+        if marked {
+            clip.appearance.effects.push(effect("cropMarks", serde_json::json!({})));
+        }
+        clip.set_clipping_path(true);
+        assert!(super::hides_clipped(&clip), "{what}");
+        let mut art = shape(&mut doc, shapes::rectangle(Rect::new(5.0, 5.0, 50.0, 50.0)), red(), Paint::None);
+        (if noted == "art" { &mut art } else { &mut clip }).edit_attrs(|a| a.note = "Cut twice".into());
+        let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES), warned, "{what}: {:?}", out.warnings);
+        let mut paths = 0;
+        for layer in &crate::import(&out.bytes).unwrap().document.layers {
+            layer.walk(&mut |n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+        }
+        assert_eq!(paths > 0, marked, "{what}: {paths} paths in the file");
+    }
+}
+
 /// A Pathfinder effect takes in the outlines of objects at 0% opacity, so data on one gives a warning there,
 /// also when a symbol instance makes the object clear. The paint of such an object does not show, so data in its
 /// pattern gives none, and neither does data on a clear object that is hidden or without such an effect, nor on an

@@ -1,6 +1,7 @@
 In `.ai` files for older versions, the warning about object data that is left out looks at a symbol as each
 instance shows it, with the opacity, paints and stroke scale that the instance gives its objects. Objects that a
-clipping path without an outline hides, such as type without characters, are not in the file and give no warning. An
+clipping path without an outline hides, such as type without characters, are not in the file and give no warning.
+The path itself gives one where its type frame, strokes or Crop Marks are in the file. An
 object at 0% opacity gives one where a Pathfinder effect takes in its outline. A shadow or another raster
 effect of a layer or group whose art is hidden is reported when the hidden objects are saved as shown.
 
