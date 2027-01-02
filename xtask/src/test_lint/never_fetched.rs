@@ -118,6 +118,9 @@ const FAILS: &[&[u8]] = &[b"expect", b"unwrap"];
 /// Methods that give another value for an `Err` or a `None`.
 const DROPS: &[&[u8]] = &[b"unwrap_or", b"unwrap_or_default", b"unwrap_or_else"];
 
+/// Methods that give a `None` for a `None`. Another one, such as `or`, can give a value for it.
+const KEEPS_NONE: &[&[u8]] = &[b"and", b"and_then", b"as_deref", b"as_ref", b"cloned", b"copied", b"filter", b"flatten", b"inspect", b"map"];
+
 /// Whether the code after the message in `at..=close` gives an `Err(…)` in its block, which ends at `end`, alone or in
 /// another value, and the error leaves the code ([`leaves_code`]). One in another closure goes to what calls that
 /// closure.
@@ -151,6 +154,7 @@ fn after_methods(m: &[u8], mut next: usize, mut is_none: bool) -> ControlFlow<bo
         is_none = match name {
             b"ok" => true,
             b"ok_or" | b"ok_or_else" => false,
+            _ if is_none && !KEEPS_NONE.contains(&name) => return ControlFlow::Break(false),
             _ => is_none,
         };
         next = end;
@@ -874,6 +878,8 @@ mod tests {
             "let missing = Err::<(), _>(\"no suite\").ok();\n    println!(\"{}\", missing.is_none());",
             "Err::<(), _>(\"no suite\").ok()?;",
             "Err::<(), _>(\"no suite\").ok().unwrap_or_default();",
+            "Err::<(), _>(\"no suite\").ok().or(Some(())).unwrap();",
+            "let missing = Err::<(), _>(\"no suite\").ok();\n    missing.or(Some(())).unwrap();",
         ] {
             assert_eq!(in_test(&before_return(dropped), &[]), ["cargo xtask test262"], "{dropped}");
         }
@@ -882,6 +888,7 @@ mod tests {
             "Err::<(), _>(\"no suite\").unwrap();",
             "Err::<(), _>(\"no suite\").ok().unwrap();",
             "Err::<(), _>(\"no suite\").ok().expect(\"a suite\");",
+            "Err::<(), _>(\"no suite\").ok().map(|()| 1).unwrap();",
             "Err::<(), _>(\"no suite\").ok().ok_or(\"no suite\")?;",
             "if strict() { Err(\"no suite\") } else { Ok(()) }.ok().unwrap();",
             "let missing = Err::<(), _>(\"no suite\");\n    missing.ok().unwrap();",
