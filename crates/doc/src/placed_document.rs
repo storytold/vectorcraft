@@ -4068,12 +4068,12 @@ pub struct PlacedSwatches {
 }
 
 /// How the scan of a file that a document places ended, with the files placed in it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlacedScan {
     /// Whether all of them were read.
     pub complete: bool,
-    /// How many of them were read.
-    pub found: usize,
+    /// A number for each of them that was read, the same from scan to scan ([`PlacedSwatches::read`]).
+    pub found: Vec<u64>,
     /// How many files placed in others the scan of the document had looked in before. The more there
     /// are, the fewer of [`MAX_PLACED_READS`] are left for this file.
     pub after: usize,
@@ -4238,7 +4238,7 @@ impl FileScan {
     fn ended(&self, after: usize, shows: bool) -> PlacedScan {
         PlacedScan {
             complete: self.complete && shows,
-            found: if shows { self.files.iter().filter(|file| file.swatches.is_some()).count() } else { 0 },
+            found: self.files.iter().filter(|file| shows && file.swatches.is_some()).map(|file| file.at).collect(),
             after,
             limited: self.limited,
         }
@@ -7257,16 +7257,16 @@ pub(crate) mod tests {
         assert_eq!(unread.len(), 1);
         let mut scanned = Vec::new();
         host.read_placed_files(&unread, &mut |id, scan| scanned.push((id, scan)));
-        let cut = PlacedScan { complete: false, found: 1, after: MAX_PLACED_READS, limited: true };
-        assert_eq!(scanned, [(unread[0], cut)]);
+        let [(id, cut)] = scanned.as_slice() else { panic!("one file was asked for: {scanned:?}") };
+        assert_eq!((*id, cut.complete, cut.found.len(), cut.after, cut.limited), (unread[0], false, 1, MAX_PLACED_READS, true));
         assert!(full_bytes_cached(&extra, &preview).is_none());
 
         // Without the first file, no other nested file comes before those of the second.
         host.remove(NodeId(82)).unwrap();
         let freed = host.placed_swatches(PlacedFiles::Held);
         assert_eq!(freed.unread, unread);
-        let after: Vec<_> = freed.unread_scans.iter().map(|scan| (scan.after, scan.found)).collect();
-        assert_eq!(after, [(0, 1)]);
+        let after: Vec<_> = freed.unread_scans.iter().map(|scan| (scan.after, &scan.found)).collect();
+        assert_eq!(after, [(0, &cut.found)], "the same file is read in both scans");
     }
 
     #[test]

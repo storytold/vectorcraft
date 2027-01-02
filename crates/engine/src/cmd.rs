@@ -1048,6 +1048,8 @@ pub(crate) use object::{lengths_measured, transform_character_tiles};
 pub use object::{reflect_axis, scale_factors, shear_matrix, shear_tangent};
 pub use object::{selection_has_clipping_release_target, selection_has_ungroup_target};
 pub(crate) use paint::{colorized_images, paint_from, painting_tool_of};
+/// How far `path.moveHandles` moves with its params.
+pub use path::handle_move_distance;
 pub use plugin_call::{Location, ParamsPlace, key_location, location_in, location_keys};
 pub use select::SIMILAR;
 pub(crate) use vectorcraft_doc::range::parse_range;
