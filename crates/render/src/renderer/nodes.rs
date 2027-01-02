@@ -1809,23 +1809,45 @@ impl Renderer {
         }
         let outline = f.opts.outline;
         let (opacity, blend) = self.object_composite(f, n);
-        // Whether this container's children knock each other out.
-        let knockout = !outline && n.knocks_out(self.knockout);
+        // Whether this container's children knock each other out. The pieces that a Pathfinder effect makes of
+        // them don't, as in [`Self::draw_live`].
+        let knockout = !outline && !effects::has_pathfinder(n) && n.knocks_out(self.knockout);
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         if !outline && (opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || n.isolate || knockout) {
             let blends = self.blends_through(f.symbols, n);
             let editor_marks = f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, n);
             let bounds = if blends || editor_marks { self.offscreen_node_bounds(f, n) } else { None };
             let comp = Composite { blend, editor_marks, opacity, isolated: n.isolate, blends, bounds, ..Default::default() };
-            self.group(ctx, f, comp, &mut |r, c, fr| r.draw_content(c, fr, n, knockout));
+            self.group(ctx, f, comp, &mut |r, c, fr| r.draw_inside(c, fr, n, knockout));
         } else {
-            self.draw_content(ctx, f, n, knockout);
+            self.draw_inside(ctx, f, n, knockout);
         }
         self.knockout = enclosing;
         self.stats.drawn += 1;
     }
 
-    /// What `n` draws inside its transparency group (`knockout`: its children knock each other out).
+    /// What `n` draws inside its transparency group: the result of its Pathfinder effects, or else its
+    /// content ([`Self::draw_content`]). An object on the page with such an effect is drawn by
+    /// [`Self::draw_live`]. The art of a symbol, an opacity mask, a brush or a thumbnail with one comes here.
+    fn draw_inside(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, knockout: bool) {
+        if effects::has_pathfinder(n) {
+            self.draw_evaluated(ctx, f, n);
+        } else {
+            self.draw_content(ctx, f, n, knockout);
+        }
+    }
+
+    /// The evaluation of `n`, a live object or a group or layer with a Pathfinder effect: from the live cache
+    /// when `n` is the object that [`Self::draw_kept_node`] draws, and made again otherwise.
+    fn draw_evaluated(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node) {
+        match self.live_root.clone().filter(|a| std::ptr::eq(&**a, n)) {
+            Some(a) => self.draw_live_body(ctx, f, &a, true),
+            None => self.draw_live_node(ctx, f, n),
+        }
+    }
+
+    /// The content of `n` without the result of a Pathfinder effect of its own (`knockout`: its children knock
+    /// each other out).
     fn draw_content(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, knockout: bool) {
         match &n.kind {
             NodeKind::Group { children, clip: false } if f.opts.trace_view(n) != TraceView::Result => {
@@ -1997,10 +2019,7 @@ impl Renderer {
             | NodeKind::Repeat(_)
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. }
-            | NodeKind::Image(_) => match self.live_root.clone().filter(|a| std::ptr::eq(&**a, n)) {
-                Some(a) => self.draw_live_body(ctx, f, &a, true),
-                None => self.draw_live_node(ctx, f, n),
-            },
+            | NodeKind::Image(_) => self.draw_evaluated(ctx, f, n),
             // The canvas draws ruler guides over the art; the renderer draws nothing for them.
             NodeKind::RulerGuide { .. } => {}
         }
@@ -2281,13 +2300,14 @@ impl Renderer {
     }
 
     /// [`Self::draw_node`] of `a` (drawn whatever its visibility and bounds), whose `Arc` stays the
-    /// same from frame to frame while the art does. When `a` is a live object,
-    /// [`Self::draw_content`] draws its evaluation from the live cache ([`Self::live_root`]).
+    /// same from frame to frame while the art does. When `a` is a live object, or a group or layer with a
+    /// Pathfinder effect, [`Self::draw_evaluated`] draws its evaluation from the live cache
+    /// ([`Self::live_root`]).
     pub(crate) fn draw_kept_node(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
         if let Some(plain) = self.plain_in(self.outline_for(f, a), a) {
             return self.draw_kept_node(ctx, f, &plain);
         }
-        let live = vectorcraft_doc::live::is_drawn_live(a).then(|| a.clone());
+        let live = (vectorcraft_doc::live::is_drawn_live(a) || effects::has_pathfinder(a)).then(|| a.clone());
         let outer = std::mem::replace(&mut self.live_root, live);
         self.draw_forced_arc(ctx, f, a);
         self.live_root = outer;

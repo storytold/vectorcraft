@@ -79,6 +79,7 @@ mod swatchlib;
 mod symbol_nine_slice;
 mod symbolbounds;
 mod symboledit;
+mod symbolgradients;
 mod symbolism_options;
 mod symbolism_shift;
 mod symbollib;

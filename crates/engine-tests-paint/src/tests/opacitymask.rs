@@ -381,6 +381,32 @@ fn empty_point_type_is_not_saved_into_the_mask_during_a_cmd_press() {
     }
 }
 
+/// A batch that draws in the mask and then leaves mask editing is one undo step, with Stop Editing Opacity Mask and with
+/// Exit Isolation Mode. Its Undo gives the document from before the batch, with the mask still edited.
+#[test]
+fn a_batch_that_edits_the_mask_and_leaves_is_one_undo_step() {
+    for cmd in ["transparency.stopEditingOpacityMask", "object.exitIsolation"] {
+        let mut s = session();
+        let obj = editing_mask(&mut s);
+        let st = s.doc().unwrap();
+        let (before, steps) = (st.doc.clone(), st.history.undo.len());
+        let commands = json!([
+            {"command": "shape.rectangle", "params": {"x": 120, "y": 0, "width": 50, "height": 200}},
+            {"command": cmd},
+        ]);
+        s.execute("command.batch", &json!({"commands": commands})).unwrap();
+        let st = s.doc().unwrap();
+        let after = st.doc.clone();
+        assert!(after.mask_edit.is_none(), "{cmd}");
+        assert_eq!(mask(&s, obj).unwrap().art.geometric_bounds().unwrap().x1, 170.0, "{cmd}: the mask holds the new rectangle");
+        assert_eq!(st.history.undo.len(), steps + 1, "{cmd}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before, "{cmd}: Undo");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, after, "{cmd}: Redo");
+    }
+}
+
 /// Releasing the masks of a group and of an object inside it puts each mask's art directly above
 /// its object, as releasing one mask at a time does.
 #[test]

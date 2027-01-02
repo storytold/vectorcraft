@@ -1383,6 +1383,26 @@ fn merge_joins_members_whose_fills_differ_only_in_the_open_path_mark() {
     assert_eq!(areas(blue), [50.0, 100.0]);
 }
 
+/// Merge joins members with one gradient whose places differ by rounding, and leaves those apart whose conic gradients
+/// start the sweep on opposite sides, however short the vectors of these are.
+#[test]
+fn merge_joins_members_whose_gradients_are_at_one_place() {
+    // The vectors start at one point and end to the right or to the left of it.
+    let areas = |ends: [f64; 2]| {
+        let mut members = vec![sq(1, 0.0, Color::BLACK), sq(2, 5.0, Color::BLACK)];
+        for (member, end) in members.iter_mut().zip(ends) {
+            let mut paint = GradientPaint::new(Gradient { kind: GradientKind::Conic, ..Gradient::default() });
+            paint.geom = Some(GradientGeom { start: Point::ORIGIN, end: Point::new(end, 0.0), aspect: 1.0, focal: None });
+            Arc::make_mut(member).appearance.fill_mut().unwrap().paint = Paint::Gradient(Box::new(paint));
+        }
+        let g = with_effect(Node::group(NodeId(10), members), effect("pathfinder.merge", serde_json::json!({})));
+        pathfinder_children(None, &g, None).unwrap().iter().map(|n| area(n).round()).collect::<Vec<_>>()
+    };
+    assert_eq!(areas([40.0, 40.0 + 1e-9]), [150.0]);
+    assert_eq!(areas([4e-7, -4e-7]), [50.0, 100.0]);
+    assert_eq!(areas([40.0, -40.0]), [50.0, 100.0]);
+}
+
 /// Merge leaves a member with Isolate Blending apart from one without it when their fills are the same
 /// and have a shadow in Multiply, which only the other one shows on the art below, and joins them when
 /// the shadow is in Normal mode.

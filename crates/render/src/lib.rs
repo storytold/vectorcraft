@@ -364,9 +364,9 @@ pub struct Renderer {
     /// [`Self::draw_outline_member`] sets it to each member of a clip group or shape of an Image
     /// Trace object that it draws.
     fx_owner: Option<Arc<Node>>,
-    /// The live object [`Self::draw_kept_node`] is drawing (kept symbol art, an opacity mask's art,
-    /// a member of a clip group in Outline view, kept brush art): [`Self::draw_content`] draws its
-    /// evaluation from the live cache.
+    /// The live object, or the group or layer with a Pathfinder effect, that [`Self::draw_kept_node`] is
+    /// drawing (kept symbol art, an opacity mask's art, a member of a clip group in Outline view, kept
+    /// brush art): [`Self::draw_evaluated`] draws its evaluation from the live cache.
     live_root: Option<Arc<Node>>,
     /// Live-effect geometry per node ([`fx::FxGeom`]), keyed by `Arc` identity like `geom`, within a
     /// byte budget.

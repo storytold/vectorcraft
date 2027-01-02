@@ -3994,6 +3994,7 @@ impl Session {
             it.repeater_last = None;
             crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
             st.restore_isolation(isolation, &undone, isolation_changes);
+            st.restore_symbol_return();
             crate::cmd::globaledit::follow_history(st);
             st.take_freed_svg_source_targets(undone.peek_next_id());
         }
