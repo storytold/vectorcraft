@@ -1299,6 +1299,31 @@ fn a_right_to_left_list_paragraph_converts_to_text_read_first() {
     }
 }
 
+/// Convert to Text leaves every glyph of a list in a Standard composer where it was when Auto aligns its
+/// right-to-left paragraphs to the right edge of the area, also where a marker's letter would make a
+/// paragraph run left to right.
+#[test]
+fn convert_to_text_of_a_list_in_typed_order_keeps_every_glyph_in_place() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    for (key, value, direction, text, converted) in [
+        ("list", "bullet", "rightToLeft", "One\nTwo", "\u{2022}\tOne\n\u{2022}\tTwo"),
+        ("number", "upperLetters", "auto", "שלום\nעולם", "A.\tשלום\nB.\tעולם"),
+    ] {
+        let id = s.execute("text.create", &json!({"x": 10, "y": 10, "text": text, "area": {"width": 200, "height": 200}})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        s.execute("text.setFormat", &json!({"ids": [id], key: value, "composer": "standardEveryLine", "direction": direction})).unwrap();
+        s.execute("text.setStyle", &json!({"id": id, "justify": "auto"})).unwrap();
+        let lines = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text_at(&s, id)).lines;
+        assert_eq!(lines.iter().map(|l| (l.rtl, l.x0 > l.avail.0 + 50.0)).collect::<Vec<_>>(), [(false, true); 2], "{value}: aligned right");
+        let before = drawn_glyphs(&s, id);
+        s.execute("text.convertListToText", &json!({"ids": [id]})).unwrap();
+        assert_eq!(text_at(&s, id).plain_text(), converted);
+        assert_eq!(drawn_glyphs(&s, id), before, "{value}: every glyph is drawn where it was");
+    }
+}
+
 /// Convert to Text in threaded type writes the numbers the story counted through its frames,
 /// and both frames draw every glyph where it was. A paragraph that continues into the next
 /// frame gets its number once, where it starts, also when only the later frame is named, and

@@ -1,4 +1,4 @@
-use super::bidi::{is_rtl, para_bidi_with, visual_order};
+use super::bidi::{ParaOrder, visual_order};
 use super::breaking::{
     CustomGap, KinsokuRules, Metrics, PUSH_IN_SQUEEZE, Pen, break_line_with_mojikumi, candidates, closes, drawn_after_tab, drawn_width,
     first_word_width, hangs, largest_em, leader_outline, optical_hangs, optical_hangs_rtl, optical_punct, optical_share, roman_share, tab_advance,
@@ -468,10 +468,10 @@ pub(super) fn line_indents(para: &ParaStyle, first: bool, mirror: bool) -> (f64,
 }
 
 /// The left and the right indent ([`line_indents`]) that the first paragraph of `t`, whose text is `text`,
-/// sets the lines after its first line at.
+/// sets the lines after its first line at. Every line of a Standard composer runs left to right.
 pub(crate) fn later_line_indents(t: &TextObject, text: &str) -> (f64, f64) {
     let para = t.para_at(0);
-    let rtl = crate::paragraph_is_rtl(text, para.direction);
+    let rtl = para.composer.shapes_complex_scripts() && crate::paragraph_is_rtl(text, para.direction);
     line_indents(para, false, mirrors_indents(para, rtl, t.vertical))
 }
 
@@ -520,8 +520,12 @@ struct ParagraphData<'a, 'text> {
     para: &'a ParaStyle,
     pr: Range<usize>,
     marker_text: Option<&'a str>,
+    /// [`ParaOrder::bidi`].
     bidi: Option<BidiInfo<'text>>,
+    /// [`ParaOrder::rtl`].
     rtl: bool,
+    /// [`ParaOrder::para_rtl`].
+    para_rtl: bool,
     continued: bool,
     /// Kurikaeshi Moji Shori: the character before a `continued` paragraph in the frames before
     /// ([`TextObject::first_para_lead`]).
@@ -651,8 +655,7 @@ fn prepare_paragraph<'a, 'text>(
     // its first line) follow its own.
     pen.model = para.leading_model;
     let text = cx.text;
-    let bidi = para_bidi_with(text.get(pr.clone()).unwrap_or_default(), para.direction, &cx.char_directions(&pr));
-    let rtl = is_rtl(bidi.as_ref(), para.direction);
+    let ParaOrder { bidi, rtl, para_rtl } = cx.para_order(&pr, para, para.direction);
     let mut sg = cx.shape_para(pr.clone(), bidi.as_ref(), para);
     if para.hyphenate {
         let ends = t.polytonic_ends;
@@ -705,7 +708,7 @@ fn prepare_paragraph<'a, 'text>(
     let continued = pi == 0 && t.first_para_continues;
     // Bullets and numbers: the list marker's glyphs `0..marker` start the paragraph.
     // Justification and Optical Margin Alignment leave them as they are.
-    let marker = if continued { 0 } else { cx.prepend_marker(&pr, para, marker_text, rtl, &mut sg) };
+    let marker = if continued { 0 } else { cx.prepend_marker(&pr, para, marker_text, rtl && !cx.vertical, &mut sg) };
     if marker > 0 {
         flex.splice(0..0, vec![Flex::default(); marker]);
         if !compressed.is_empty() {
@@ -805,6 +808,7 @@ fn prepare_paragraph<'a, 'text>(
         marker_text,
         bidi,
         rtl,
+        para_rtl,
         continued,
         lead,
         sg,
@@ -1660,7 +1664,7 @@ fn justify_flow_line(cx: &Ctx<'_>, paragraph: &ParagraphData<'_, '_>, line: &Lin
     let (held, hung) = (&line.held, &line.hung);
     let room = line.width + line.opt_l + line.opt_r;
     let (mut align, mut justify) = match para.justify {
-        Justify::Auto => (if paragraph.rtl { 2 } else { 0 }, false),
+        Justify::Auto => (if paragraph.para_rtl { 2 } else { 0 }, false),
         Justify::Left => (0, false),
         Justify::Center => (1, false),
         Justify::Right => (2, false),
@@ -2282,7 +2286,7 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
     }
     cx.out.lines.push(LineInfo {
         rtl: paragraph.rtl && !cx.vertical,
-        para_rtl: paragraph.rtl,
+        para_rtl: paragraph.para_rtl,
         baseline: position.baseline,
         x0: start_x,
         x1: x_end,

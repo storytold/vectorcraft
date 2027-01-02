@@ -95,8 +95,9 @@ pub use svg_glyph::{SvgGlyphReader, set_svg_glyph_reader};
 pub use kept::{KeptLayoutsFrame, LayoutSharing, LayoutStamp, keep_layout, share_layout, shared_layout, take_kept_layout};
 use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 pub use layout::{
-    MirroredBytes, decorations, drawn, fit_first_line, fit_lines, fit_source_lines, in_file_fonts, layout, layout_and_ink, layout_for_proof,
-    layout_with, scaled, take_source_composer, uses_shaped_frame, wraps_by_box,
+    MirroredBytes, can_set_rtl, decorations, drawn, fit_first_line, fit_lines, fit_source_lines, has_rtl_letter, in_file_fonts, layout,
+    layout_and_ink, layout_for_proof, layout_with, reader_sets_rtl, scaled, take_source_composer, typed_order_can_change, uses_shaped_frame,
+    wraps_by_box,
 };
 pub use output_layouts::{OutputLayouts, laid_out};
 pub use shape::{
@@ -411,11 +412,13 @@ impl PositionedGlyph {
 /// path and `x1` the x of its end point.
 #[derive(Clone, Debug)]
 pub struct LineInfo {
-    /// Automatically detected paragraph base direction.
+    /// Whether the line runs right to left: a horizontal line of a right-to-left paragraph does,
+    /// unless a Standard composer sets it, which sets every line in typed order from left to right.
     pub rtl: bool,
-    /// Whether the line's paragraph runs right to left, in vertical type too, where `rtl` is
-    /// false: the direction an Auto paragraph of point and area type is aligned by. For type on a
-    /// path it is the first paragraph's, and `rtl` aligns the line.
+    /// Whether the direction of the line's paragraph is right to left, in vertical type and with a
+    /// Standard composer too, where `rtl` is false. An Auto paragraph of point and area type is
+    /// aligned by it. For type on a path it is the first paragraph's direction, which aligns
+    /// horizontal type.
     pub para_rtl: bool,
     pub baseline: f64,
     /// Left edge of the line content (after alignment).

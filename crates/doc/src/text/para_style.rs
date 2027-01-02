@@ -23,13 +23,17 @@ pub enum Justify {
     JustifyAll,
 }
 
-/// Paragraph composer (Paragraph panel menu): how lines are broken, and whether complex scripts
-/// (Indic, Arabic, Hebrew) are shaped. `SingleLine`, `EveryLine` and `Balanced` are the Middle
-/// Eastern & South Asian composers: they shape complex scripts with the font's layout tables, as
-/// all type is set here, and are what documents saved before the other composers existed use. The
-/// `Standard` composers break lines the same way but set a complex script glyph by glyph as the
-/// font maps its characters, with no conjuncts, marks placed or joining forms: what fonts that
-/// keep a script's glyphs on Latin character codes (legacy ANSI Indic fonts) need.
+/// Paragraph composer (Paragraph panel menu): how lines are broken, whether complex scripts (Indic,
+/// Arabic, Hebrew) are shaped, and whether right-to-left text is put in reading order. `SingleLine`,
+/// `EveryLine` and `Balanced` are the Middle Eastern & South Asian composers: they shape complex
+/// scripts with the font's layout tables and order each horizontal line by the bidirectional
+/// algorithm (UAX #9; the characters of a vertical line stay in typed order), and are what
+/// documents saved before the other composers existed use. The `Standard`
+/// composers break lines the same way but set a complex script glyph by glyph as the font maps its
+/// characters, with no conjuncts, marks placed or joining forms: what fonts that keep a script's
+/// glyphs on Latin character codes (legacy ANSI Indic fonts) need. They set each line in typed order
+/// from left to right, whatever its characters are, and draw a bracket as it is typed: what text that
+/// is stored in the order it is drawn needs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Composer {
@@ -60,8 +64,8 @@ impl Composer {
         matches!(self, Self::SingleLine | Self::StandardSingleLine)
     }
 
-    /// Does this composer shape complex scripts ([`Composer::SingleLine`], [`Composer::EveryLine`],
-    /// [`Composer::Balanced`])?
+    /// Does this composer shape complex scripts and put right-to-left text in reading order
+    /// ([`Composer::SingleLine`], [`Composer::EveryLine`], [`Composer::Balanced`])?
     pub fn shapes_complex_scripts(self) -> bool {
         matches!(self, Self::SingleLine | Self::EveryLine | Self::Balanced)
     }
@@ -277,7 +281,9 @@ pub struct ParaStyle {
     pub mojikumi_after_roman: Option<u16>,
     /// Paragraph direction (Paragraph panel): the base direction of each paragraph for
     /// bidirectional text (UAX #9). None: from each paragraph's first strong character (Hebrew or
-    /// Arabic: right to left).
+    /// Arabic: right to left). With a Standard [`Self::composer`] it only picks the side that
+    /// [`Justify::Auto`] aligns the paragraph to. With Auto, vertical type on a path starts at the
+    /// start bracket regardless of paragraph direction.
     pub direction: Option<ParaDirection>,
     /// How leading is measured (Paragraph panel menu): from baseline to baseline, or from the top
     /// of one line's ideographic em box to the next.

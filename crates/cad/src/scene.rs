@@ -5,6 +5,7 @@
 //! filled outlines where the look needs them. With [`DxfOptions::group_blocks`] each group is a
 //! block, placed by an INSERT.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -70,6 +71,9 @@ const CLIPPING: &str = "clipping masks are not applied: the art they clip is wri
 const RASTER_FX: &str = "raster effects (shadows, glows, blurs, feathering) are left out";
 const DISTORTED_IMAGES: &str = "images changed by Perspective Distort or Free Distort are written as the nearest parallelogram";
 const TYPE_ITEMS: &str = "fills and strokes added to whole type objects are left out of text entities (outline the text to keep them)";
+/// The warning for type that is outlined because text entities lose its order ([`loses_typed_order`]).
+pub(crate) const TYPED_ORDER: &str =
+    "type is written as outlines because an app that opens the file would change the character order kept by a Standard composer";
 /// The warning for an image left out because it can't be decoded: the note raster exports give
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
 const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
@@ -802,6 +806,68 @@ pub(crate) struct Scene<'a> {
     deep_brushes: HashMap<*const vectorcraft_brush::Brush, (Arc<vectorcraft_brush::Brush>, bool)>,
 }
 
+/// What one text entity holds of laid-out type: the glyphs of one run on one line, or those of a list
+/// marker without its tab.
+struct TextPiece<'a> {
+    glyphs: Vec<&'a vectorcraft_text::PositionedGlyph>,
+    /// The characters that the glyphs stand for, without the white space that ends a run's.
+    text: Cow<'a, str>,
+}
+
+/// The text entities of type with the text `plain`, laid out as `layout`, line by line. A piece that
+/// holds only white space is left out.
+fn text_pieces<'a>(plain: &'a str, layout: &'a vectorcraft_text::TextLayout) -> impl Iterator<Item = TextPiece<'a>> {
+    layout.lines.iter().flat_map(move |line| {
+        let mut pieces = vec![];
+        let Some(glyphs) = layout.glyphs.get(line.glyph_start..line.glyph_end) else { return pieces };
+        let marked: Vec<(usize, &vectorcraft_text::PositionedGlyph, Option<&vectorcraft_text::ListMarker>)> =
+            glyphs.iter().enumerate().map(|(k, g)| (line.glyph_start + k, g, layout.marker_of(line.glyph_start + k))).collect();
+        for chunk in marked.chunk_by(|x, y| x.1.run == y.1.run && x.2.is_some() == y.2.is_some()) {
+            let glyphs: Vec<&vectorcraft_text::PositionedGlyph> =
+                chunk.iter().filter(|(k, _, m)| m.is_none_or(|m| m.tab != *k)).map(|(_, g, _)| *g).collect();
+            let text = match chunk.first().and_then(|(_, _, m)| *m) {
+                // A right-to-left paragraph's marker is drawn with its number's period at the
+                // number's left; the entity holds the characters in that order.
+                Some(m) => match m.text.strip_suffix('.') {
+                    Some(number) if layout.glyphs.get(m.tab).is_some_and(|g| g.rtl) => Cow::Owned(format!(".{number}")),
+                    _ => Cow::Borrowed(m.text.as_str()),
+                },
+                None => {
+                    let from = glyphs.iter().map(|g| g.byte).min().unwrap_or_default();
+                    let to = glyphs.iter().map(|g| g.byte + g.len).max().unwrap_or_default();
+                    Cow::Borrowed(plain.get(from..to).unwrap_or_default().trim_end())
+                }
+            };
+            if !glyphs.is_empty() && !text.trim().is_empty() {
+                pieces.push(TextPiece { glyphs, text });
+            }
+        }
+        pieces
+    })
+}
+
+/// Does an app that opens the file put the characters of a text entity of type `t` in another order than
+/// the Standard composer of their paragraph, which sets them in typed order?
+fn loses_typed_order(t: &TextObject) -> bool {
+    if !vectorcraft_text::typed_order_can_change(t) {
+        return false;
+    }
+    let plain = t.plain_text();
+    let breaks: Vec<usize> = plain.match_indices('\n').map(|(at, _)| at).collect();
+    let layout = vectorcraft_text::laid_out(t);
+    text_pieces(&plain, &layout).any(|piece| {
+        let paragraph = piece.glyphs.first().map_or(0, |g| breaks.partition_point(|at| *at < g.byte));
+        if t.para_at(paragraph).composer.shapes_complex_scripts() {
+            return false;
+        }
+        // A text entity has a space for a tab and a break and leaves out other control characters, and an
+        // app can take its direction from its first letter.
+        let breaks_to_spaces = piece.text.chars().map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c });
+        let written: String = breaks_to_spaces.filter(|c| !c.is_control()).collect();
+        vectorcraft_text::has_rtl_letter(&written) || vectorcraft_text::reader_sets_rtl(&written)
+    })
+}
+
 impl<'a> Scene<'a> {
     pub fn new(doc: &'a Document, o: &'a DxfOptions) -> Self {
         let k = o.scale / o.unit.points();
@@ -1110,21 +1176,27 @@ impl<'a> Scene<'a> {
     /// again one by one. Type written as text entities counts its glyphs alone: a text entity has no
     /// stroke, and the ruby and the inline graphics in the type are not written.
     fn type_reaches_region(&self, n: &Node, b: Rect) -> bool {
+        let outlines_reach = || {
+            let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
+            reach > 0.0 && overlaps(b.inflate(reach, reach), self.o.region)
+        };
         if let NodeKind::Text(t) = &n.kind
-            && !self.outlines_type(t)
+            && self.keeps_text(t)
         {
             let on_region = |glyphs: Rect| overlaps(t.xf.transform_rect_bbox(glyphs), self.o.region);
-            // The layout's box holds the glyphs, so type whose known box is off the region is not
-            // laid out.
-            if t.cached_bounds.is_some_and(|b| !on_region(b)) {
+            // The layout's box holds the glyphs, so type whose known box is off the region is laid out
+            // only to find whether it is outlined, where its outlines can reach the region.
+            let off = t.cached_bounds.is_some_and(|b| !on_region(b));
+            if off && !outlines_reach() {
                 return false;
             }
-            let db = vectorcraft_text::FontDb::global();
-            // One by one: the region can lie between two glyphs.
-            return vectorcraft_text::laid_out(&db.font_heights_resolved(t)).glyph_inks().any(on_region);
+            if !loses_typed_order(t) {
+                let db = vectorcraft_text::FontDb::global();
+                // One by one: the region can lie between two glyphs.
+                return !off && vectorcraft_text::laid_out(&db.font_heights_resolved(t)).glyph_inks().any(on_region);
+            }
         }
-        let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
-        reach > 0.0 && overlaps(b.inflate(reach, reach), self.o.region)
+        outlines_reach()
     }
 
     /// Can the brush art along the strokes in `n` reach the region
@@ -1142,10 +1214,16 @@ impl<'a> Scene<'a> {
         n.visual_bounds_with(&self.brushed_symbols).is_some_and(|b| overlaps(b.inflate(reach, reach), self.o.region))
     }
 
-    /// Is type `t` written as glyph outlines (Preserve Appearance, Outline Text, type on a path)
-    /// rather than text entities?
+    /// Do the options keep type `t` as text entities? Preserve Appearance and Outline Text write all
+    /// type as glyph outlines, and type on a path is always outlined.
+    fn keeps_text(&self, t: &TextObject) -> bool {
+        self.o.preserve != Preserve::Appearance && !self.o.outline_text && !matches!(t.kind, TextKind::OnPath { .. })
+    }
+
+    /// Is type `t` written as glyph outlines? The options ask for them, or text entities would lose
+    /// the order that a Standard composer sets its characters in ([`loses_typed_order`]).
     fn outlines_type(&self, t: &TextObject) -> bool {
-        self.o.preserve == Preserve::Appearance || self.o.outline_text || matches!(t.kind, TextKind::OnPath { .. })
+        !self.keeps_text(t) || loses_typed_order(t)
     }
 
     /// A container's children; a clipping container's clipping path paints its fills below the
@@ -1977,6 +2055,9 @@ impl<'a> Scene<'a> {
     /// ([`vectorcraft_text::FontDb::font_heights_resolved`]).
     fn text(&mut self, n: &Node, t: &TextObject) {
         if self.outlines_type(t) {
+            if self.keeps_text(t) {
+                self.warn(TYPED_ORDER);
+            }
             if let Some(o) = vectorcraft_effects::outline_text_with_graphics(self.doc, n) {
                 self.node(&o, true);
             }
@@ -2007,52 +2088,34 @@ impl<'a> Scene<'a> {
         }
         let across = (a * d - b * c).abs() / along;
         let angle = b.atan2(a).to_degrees();
-        for line in &layout.lines {
-            let Some(glyphs) = layout.glyphs.get(line.glyph_start..line.glyph_end) else { continue };
-            // A list marker is a TEXT entity of its own, holding the marker's characters where its
-            // characters' glyphs are drawn (not its tab's).
-            let marked: Vec<(usize, &vectorcraft_text::PositionedGlyph, Option<&vectorcraft_text::ListMarker>)> =
-                glyphs.iter().enumerate().map(|(k, g)| (line.glyph_start + k, g, layout.marker_of(line.glyph_start + k))).collect();
-            for chunk in marked.chunk_by(|x, y| x.1.run == y.1.run && x.2.is_some() == y.2.is_some()) {
-                let run: Vec<&vectorcraft_text::PositionedGlyph> =
-                    chunk.iter().filter(|(k, _, m)| m.is_none_or(|m| m.tab != *k)).map(|(_, g, _)| *g).collect();
-                let Some(&first) = run.first() else { continue };
-                let lo = run.iter().map(|g| g.byte).min().unwrap_or(first.byte);
-                let hi = run.iter().map(|g| g.byte + g.len).max().unwrap_or(lo);
-                // A right-to-left paragraph's marker is drawn with its number's period at the
-                // number's left; the TEXT entity holds the characters in that order.
-                let marker = chunk.first().and_then(|(_, _, m)| *m).map(|m| match m.text.strip_suffix('.') {
-                    Some(number) if layout.glyphs.get(m.tab).is_some_and(|g| g.rtl) => format!(".{number}"),
-                    _ => m.text.clone(),
-                });
-                let Some(s) = marker.as_deref().or_else(|| plain.get(lo..hi).map(str::trim_end)).filter(|s| !s.trim().is_empty()) else { continue };
-                let Some(cs) = t.runs.get(first.run).map(|r| &r.style) else { continue };
-                let stroke = if cs.has_stroke() { &cs.stroke } else { &Paint::None };
-                let Some(rgb) = self.paint_rgb(&cs.fill).or_else(|| self.paint_rgb(stroke)) else { continue };
-                let style = self.style(rgb, 1.0, None, None);
-                let text_style = self.text_style(&cs.font_family);
-                // The height is that of the size the layout draws: Shrink Text to Fit scales the size by `layout.fit_scale`.
-                let height = cs.size * layout.fit_scale * cs.v_scale / 100.0 * cap_height(cs) * across;
-                let width = if cs.v_scale > 0.0 { cs.h_scale / cs.v_scale } else { 1.0 };
-                let origin = run.iter().map(|g| g.origin).min_by(|p, q| p.x.total_cmp(&q.x)).unwrap_or(first.origin);
-                let p = self.pt(t.xf * origin);
-                let layer = self.layer.clone();
-                let h = self.handle();
-                self.e.entity("TEXT", h, self.owner, &layer, &style, "AcDbText");
-                self.e.xyz(10, p.x, p.y);
-                self.e.num(40, height);
-                let s: String = s.chars().take(MAX_TEXT).collect();
-                self.e.str(1, &s);
-                if angle.abs() > 1e-9 {
-                    self.e.num(50, angle);
-                }
-                if (width - 1.0).abs() > 1e-9 {
-                    self.e.num(41, width);
-                }
-                self.e.str(7, &text_style);
-                if self.o.version.handles() {
-                    self.e.raw(100, "AcDbText");
-                }
+        for piece in text_pieces(&plain, &layout) {
+            let Some(&first) = piece.glyphs.first() else { continue };
+            let Some(cs) = t.runs.get(first.run).map(|r| &r.style) else { continue };
+            let stroke = if cs.has_stroke() { &cs.stroke } else { &Paint::None };
+            let Some(rgb) = self.paint_rgb(&cs.fill).or_else(|| self.paint_rgb(stroke)) else { continue };
+            let style = self.style(rgb, 1.0, None, None);
+            let text_style = self.text_style(&cs.font_family);
+            // The height is that of the size the layout draws: Shrink Text to Fit scales the size by `layout.fit_scale`.
+            let height = cs.size * layout.fit_scale * cs.v_scale / 100.0 * cap_height(cs) * across;
+            let width = if cs.v_scale > 0.0 { cs.h_scale / cs.v_scale } else { 1.0 };
+            let origin = piece.glyphs.iter().map(|g| g.origin).min_by(|p, q| p.x.total_cmp(&q.x)).unwrap_or(first.origin);
+            let p = self.pt(t.xf * origin);
+            let layer = self.layer.clone();
+            let h = self.handle();
+            self.e.entity("TEXT", h, self.owner, &layer, &style, "AcDbText");
+            self.e.xyz(10, p.x, p.y);
+            self.e.num(40, height);
+            let s: String = piece.text.chars().take(MAX_TEXT).collect();
+            self.e.str(1, &s);
+            if angle.abs() > 1e-9 {
+                self.e.num(50, angle);
+            }
+            if (width - 1.0).abs() > 1e-9 {
+                self.e.num(41, width);
+            }
+            self.e.str(7, &text_style);
+            if self.o.version.handles() {
+                self.e.raw(100, "AcDbText");
             }
         }
     }
