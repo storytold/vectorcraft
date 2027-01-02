@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
 use vectorcraft_doc::symbol_overrides::SymbolOverride;
-use vectorcraft_doc::{Appearance, Document, Effect, LayerColor, Node, NodeKind, OpacityMask, PatternDef, RepeatSpec, Symbol};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, Document, Effect, FillLayer, LayerColor, Node, NodeKind, OpacityMask, PatternDef, RepeatSpec, Symbol,
+};
 use vectorcraft_engine::cmd::print::{PreviewArtCache, preview_with_art};
 use vectorcraft_engine::cmd::rasterfx::with_png_export_warnings;
 use vectorcraft_render::effects;
@@ -711,6 +713,202 @@ fn an_export_tells_when_an_offset_around_a_symbol_instance_reshapes_faces() {
             let bytes = vectorcraft_format::base64_decode(reply["dataBase64"].as_str().unwrap()).unwrap();
             let svg = std::str::from_utf8(&bytes).unwrap();
             assert_eq!(svg.contains("<image"), !reshapes, "{container}, Offset Path: {reshapes}");
+        }
+    }
+}
+
+/// An instance can give the only fill to a path with Revolve in the art of its symbol. An Offset Path around the instance
+/// then reshapes the faces of the path. Without that fill the path draws no faces.
+#[test]
+fn an_export_tells_when_an_offset_reshapes_the_faces_of_a_fill_that_an_instance_gives() {
+    for (fill, want) in [(None, 0), (Some(Paint::solid(Color::BLACK)), 1)] {
+        let (mut s, [first, ..]) = squares();
+        s.edit("Set Up", |d, _| {
+            let mut art = d.remove(first).unwrap();
+            let n = Arc::make_mut(&mut art);
+            n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+            let params = json!({"render": {"mode": "rendered", "quality": "low"}});
+            n.appearance.effects = vec![effects::new_effect(effects::REVOLVE, &params).unwrap()];
+            d.symbols.push(Symbol { name: "Turned Square".into(), art, dynamic: true });
+            let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Turned Square".into(), xf: Affine::IDENTITY });
+            instance.extras_mut().symbol_overrides.push(SymbolOverride { fill: fill.clone(), ..Default::default() });
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+            group.appearance.effects = vec![offset()];
+            d.insert(Some(d.layers[0].id), 0, group).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let reply = s.execute("document.export", &json!({"format": "svg"})).unwrap();
+        assert_eq!(reasons(&reply), [0, want], "{fill:?}");
+    }
+}
+
+/// A 3D object off the artboard gives no reason when it is in a group, a clip group or a layer with an object on the
+/// artboard. An effect of the group that is turned off, and a fill without a paint, change nothing.
+#[test]
+fn an_export_does_not_tell_of_shaded_faces_off_the_artboard_in_a_group() {
+    for around in ["a group", "a clip group", "a layer"] {
+        for look in ["no look", "an effect that is turned off", "a fill without a paint"] {
+            let (mut s, [first, second, third]) = squares();
+            let outline = super::rect(&mut s, 0.0, 0.0, 500.0, 100.0);
+            s.edit("Set Up", |d, _| {
+                d.node_mut(third).unwrap().appearance.effects = with_graphic();
+                d.remove(second).unwrap();
+                let mut members: Vec<Arc<Node>> = [first, third].iter().map(|id| d.remove(*id).unwrap()).collect();
+                let mut outline = Arc::unwrap_or_clone(d.remove(outline).unwrap());
+                let id = d.alloc_id();
+                let mut group = if around == "a layer" { Node::layer(id, "Squares", LayerColor::Preset(1)) } else { Node::group(id, vec![]) };
+                if around == "a clip group" {
+                    outline.appearance = Appearance::default().into();
+                    outline.set_clipping_path(true);
+                    members.insert(0, Arc::new(outline));
+                }
+                *group.children_mut().unwrap() = members;
+                group.set_clips(around == "a clip group");
+                match look {
+                    "an effect that is turned off" => group.appearance.effects = vec![Effect { visible: false, ..offset() }],
+                    "a fill without a paint" => group.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into(),
+                    _ => {}
+                }
+                d.insert(Some(d.layers[0].id), 0, group).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            for (params, want) in [
+                (json!({"format": "svg", "artboard": 0}), [0, 0]),
+                (json!({"format": "png", "artboard": 0}), [0, 0]),
+                (json!({"format": "ai"}), [1, 0]),
+            ] {
+                assert_eq!(reasons(&s.execute("document.export", &params).unwrap()), want, "{around}, {look}, {params}");
+            }
+        }
+    }
+}
+
+/// A PDF without the layers that do not print has such a layer of a symbol or an opacity mask only in the image of an
+/// object with a raster effect that shows it. The 3D object on the layer gives no reason for a raster effect elsewhere.
+#[test]
+fn a_pdf_tells_of_the_shaded_faces_on_an_unprinted_layer_only_where_an_image_shows_it() {
+    let blurred = |mut n: Node| {
+        n.appearance.effects = vec![effects::new_effect("blur.radial", &json!({"amount": 4, "quality": "draft"})).unwrap()];
+        n
+    };
+    let noted = |id| Node::new(id, NodeKind::SymbolInstance { symbol: "Noted Square".into(), xf: Affine::IDENTITY });
+    for (case, want) in [
+        ("a symbol beside a blurred object", 0),
+        ("a symbol with a blurred object in it", 0),
+        ("a symbol that an unused symbol blurs", 0),
+        ("a symbol that the art of a shown symbol blurs", 1),
+        ("a mask", 0),
+        ("a mask beside a blurred object", 0),
+        ("a mask of a blurred object", 0),
+        ("a mask in a blurred group", 1),
+    ] {
+        let (mut s, [first, second, _]) = squares();
+        s.edit("Set Up", |d, _| {
+            let mut plain = Arc::unwrap_or_clone(d.remove(first).unwrap());
+            let mut raised = Node { id: d.alloc_id(), ..plain.clone() };
+            raised.appearance.effects = with_graphic();
+            let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+            if let NodeKind::Layer { printable, children, .. } = &mut notes.kind {
+                *printable = false;
+                children.push(Arc::new(raised));
+            }
+            if case == "a symbol with a blurred object in it" {
+                plain = blurred(plain);
+            }
+            let art = Node::group(d.alloc_id(), vec![Arc::new(plain), Arc::new(notes)]);
+            let n = d.node_mut(second).unwrap();
+            if case.ends_with("a blurred object") {
+                *n = blurred(n.clone());
+            }
+            let layer = d.layers[0].id;
+            if case.starts_with("a mask") {
+                let masked = if case == "a mask beside a blurred object" {
+                    let other = Node { id: d.alloc_id(), ..d.node(second).unwrap().clone() };
+                    let id = other.id;
+                    d.insert(Some(layer), 0, other).unwrap();
+                    d.node_mut(id).unwrap().appearance.effects.clear();
+                    id
+                } else {
+                    second
+                };
+                d.node_mut(masked).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+                if case == "a mask in a blurred group" {
+                    let member = d.remove(masked).unwrap();
+                    let group = blurred(Node::group(d.alloc_id(), vec![member]));
+                    d.insert(Some(layer), 0, group).unwrap();
+                }
+                return Ok(());
+            }
+            d.symbols.push(Symbol { name: "Noted Square".into(), art: Arc::new(art), dynamic: false });
+            let mut shown = noted(d.alloc_id());
+            if case.ends_with("symbol blurs") {
+                let art = Arc::new(blurred(noted(d.alloc_id())));
+                d.symbols.push(Symbol { name: "Outer".into(), art, dynamic: false });
+                if case == "a symbol that the art of a shown symbol blurs" {
+                    shown.kind = NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY };
+                }
+            }
+            d.insert(Some(layer), 0, shown).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        for (non_printing, want) in [(false, want), (true, 1)] {
+            let params = json!({"compatibility": "1.7", "preserveEditing": false, "includeNonPrinting": non_printing});
+            let reply = s.execute("document.exportPdf", &params).unwrap();
+            assert_eq!(reasons(&reply), [want, 0], "{case}, non-printing layers: {non_printing}");
+        }
+    }
+}
+
+/// Two fills of a path, and two instances of a symbol, have a layer that does not print in the tile or the symbol. The
+/// 3D object on the layer counts only when the fill or the instance that shows it has the raster effect.
+#[test]
+fn a_pdf_tells_of_an_unprinted_layer_only_for_the_blurred_fill_or_instance_that_shows_it() {
+    for resource in ["tile", "symbol"] {
+        for blurs_shown in [false, true] {
+            let (mut s, [first, second, _]) = squares();
+            s.edit("Set Up", |d, _| {
+                let blur = vec![effects::new_effect("blur.radial", &json!({"amount": 4, "quality": "draft"})).unwrap()];
+                let plain = d.remove(first).unwrap();
+                let mut raised = Node { id: d.alloc_id(), ..Node::clone(&plain) };
+                raised.appearance.effects = with_graphic();
+                let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+                if let NodeKind::Layer { printable, children, .. } = &mut notes.kind {
+                    *printable = false;
+                    children.push(Arc::new(raised));
+                }
+                let art = Arc::new(Node::group(d.alloc_id(), vec![plain, Arc::new(notes)]));
+                if resource == "tile" {
+                    d.patterns.push(PatternDef::new("Tile", vec![art]));
+                    let tile = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+                    let mut fills = [tile, Paint::solid(Color::BLACK)].map(FillLayer::new);
+                    fills[usize::from(!blurs_shown)].effects = blur;
+                    d.node_mut(second).unwrap().appearance.items = fills.map(AppearanceItem::Fill).into();
+                    return Ok(());
+                }
+                d.symbols.push(Symbol { name: "Noted Square".into(), art, dynamic: true });
+                for hides_raised in [false, true] {
+                    let kind = NodeKind::SymbolInstance { symbol: "Noted Square".into(), xf: Affine::IDENTITY };
+                    let mut instance = Node::new(d.alloc_id(), kind);
+                    if hides_raised {
+                        let hidden = SymbolOverride { path: vec![1, 0], opacity: Some(0.0), ..Default::default() };
+                        instance.extras_mut().symbol_overrides.push(hidden);
+                    }
+                    if hides_raised != blurs_shown {
+                        instance.appearance.effects = blur.clone();
+                    }
+                    d.insert(Some(d.layers[0].id), 0, instance).unwrap();
+                }
+                Ok(())
+            })
+            .unwrap();
+            for (non_printing, want) in [(false, usize::from(blurs_shown)), (true, 1)] {
+                let params = json!({"compatibility": "1.7", "preserveEditing": false, "includeNonPrinting": non_printing});
+                let reply = s.execute("document.exportPdf", &params).unwrap();
+                assert_eq!(reasons(&reply), [want, 0], "{resource}, blurs what shows the layer: {blurs_shown}, {non_printing}");
+            }
         }
     }
 }

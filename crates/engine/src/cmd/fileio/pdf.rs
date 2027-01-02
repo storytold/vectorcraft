@@ -1605,7 +1605,8 @@ fn flatten_for(
 
 /// The pages `opts` export of `doc` drawn on white, [`THUMBNAIL_SIZE`] pixels on their long side:
 /// the thumbnails Embed Page Thumbnails embeds. Layers the pages leave out ([`pdf_art`]) are left
-/// out of them too, also those in symbols, pattern tiles and opacity masks ([`without_non_printing_in_art`]).
+/// out of them too, also those in symbols, pattern tiles, opacity masks, brush art and placed files
+/// ([`without_non_printing_in_art`]).
 /// A canceled export stops before the next page.
 pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Result<Vec<Thumbnail>, PdfError> {
     let areas = vectorcraft_pdf::page_areas(doc, opts)?;
@@ -1654,25 +1655,53 @@ fn keeps_non_printing(set: &PdfSettings) -> bool {
 }
 
 /// `art`, whose own layers hold no art that does not print ([`pdf_art`]), as a picture of its pages over
-/// `areas` draws it: the layers that do not print in its symbols, pattern tiles and opacity masks become
-/// template layers. Pictures leave those out, and they keep their place in the box of a symbol. The image
-/// that a raster effect makes for a page shows such layers, so the raster effects become images first.
+/// `areas` draws it: the layers that do not print in its symbols, pattern tiles and opacity masks, in the art
+/// of its brushes and in its placed files become template layers. Pictures leave those out, and they keep
+/// their place in the box of a symbol. The image that a raster effect makes for a page shows such layers, so
+/// the raster effects become images first. The brushes of a placed file itself keep their art.
 fn without_non_printing_in_art<'a>(art: Cow<'a, Document>, areas: &[craft_geom::Rect]) -> Cow<'a, Document> {
+    use vectorcraft_brush::stored_art::StoredArt;
+
     let left_out = |n: &Node| matches!(&n.kind, NodeKind::Layer { children, template: false, printable: false, .. } if !children.is_empty());
-    if !art.any_node(left_out) {
+    let holds_left_out = |n: &Node| {
+        let mut found = false;
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| found = found || left_out(c));
+        found
+    };
+    let as_template = |n: &mut Node| {
+        if let NodeKind::Layer { template, .. } = &mut n.kind {
+            *template = true;
+        }
+    };
+    // `doc` with its placed files read, as a page draws them.
+    let with_files = |doc: &Document| {
+        let mut scoped = doc.clone();
+        vectorcraft_brush::scope_placed_brushes(&mut scoped);
+        scoped.with_placed_art().into_owned()
+    };
+    let mut all = with_files(&art);
+    StoredArt::read_all(&all).mount_as_stored(&mut all);
+    if !all.any_node(left_out) && all.placed_files_where(holds_left_out).is_empty() {
         return art;
     }
     // The pages give the warnings for the same images.
     let imaged = vectorcraft_render::without_rasterize_band_fallbacks(|| {
         vectorcraft_brush::without_counting_cuts(|| super::super::rasterfx::flatten_raster_effects(&super::export::raster_art_over_any(&art, areas)))
     });
-    let mut art = imaged.map_or(art, Cow::Owned);
-    art.to_mut().edit_nodes_where(left_out, |n| {
-        if let NodeKind::Layer { template, .. } = &mut n.kind {
-            *template = true;
-        }
-    });
-    art
+    let mut art = with_files(imaged.as_ref().unwrap_or(&art));
+    // The art of every file is set, so that it draws with the changed symbols and patterns.
+    let (files, file_art): (Vec<_>, Vec<_>) = art.placed_art().into_iter().unzip();
+    let mut held = Document::new(1.0, 1.0);
+    held.layers = file_art;
+    held.edit_nodes_where(left_out, as_template);
+    let brushes = StoredArt::read_all(&art);
+    brushes.mount_as_stored(&mut art);
+    art.edit_nodes_where(left_out, as_template);
+    brushes.write_back(&mut art);
+    for (key, changed) in files.into_iter().zip(held.layers) {
+        art.set_placed_art(&key, changed);
+    }
+    Cow::Owned(art)
 }
 
 /// `nodes` with the template layers among them and, unless `non_printing`, the layers that do not

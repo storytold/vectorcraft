@@ -593,6 +593,42 @@ fn rendered_members_at_0_opacity_give_their_group_no_warning() {
     }
 }
 
+/// An object that is edited itself draws no faces at 0% opacity, or in a group or layer at 0%, so it has no warning
+/// for the group around it: a rendered object, a group of one, an instance of a symbol with one and an object with one
+/// in its linked opacity mask.
+#[test]
+fn an_object_at_0_opacity_has_no_warning_for_the_faces_that_a_group_around_it_makes() {
+    let params =
+        serde_json::json!({"depth": 60, "rotationX": 45, "rotationY": -35.264, "rotationZ": 30, "render": {"mode": "rendered", "quality": "low"}});
+    let rendered = |id: u64| square_with(id, vec![effect(crate::solids::EXTRUDE, params.clone())]);
+    let objects = [
+        ("a rendered object", rendered(3)),
+        ("a group", Node::group(NodeId(3), vec![Arc::new(rendered(4))])),
+        ("an instance", instance_of(3, "solid")),
+        ("a mask", masked_by(square_with(3, vec![]), rendered(4), true)),
+    ];
+    for (what, object) in objects {
+        for (at_0, [own, nested, outer, layer], warning) in [
+            ("nothing", [1.0; 4], Some(crate::rendered::PATHS_ONLY)),
+            ("the object", [0.0, 1.0, 1.0, 1.0], None),
+            ("the group that holds it", [1.0, 0.0, 1.0, 1.0], None),
+            ("the group with the effect", [1.0, 1.0, 0.0, 1.0], None),
+            ("the layer", [1.0, 1.0, 1.0, 0.0], None),
+        ] {
+            let object = Node { opacity: own, ..object.clone() };
+            let inner = Node { opacity: nested, ..Node::group(NodeId(5), vec![Arc::new(object)]) };
+            let group = Node { opacity: outer, ..with_effect(Node::group(NodeId(10), vec![Arc::new(inner)]), offset_10()) };
+            let mut d = doc_with_symbols(vec![("solid", rendered(1))]);
+            let id = d.layers[0].id;
+            d.insert(Some(id), 0, group).unwrap();
+            Arc::make_mut(&mut d.layers[0]).opacity = layer;
+            let n = d.node(NodeId(3)).unwrap();
+            let told = crate::rendered_warning(&d, n).or_else(|| crate::members_rendered_warning(&d, n));
+            assert_eq!(told.as_deref(), warning, "{what}, at 0%: {at_0}");
+        }
+    }
+}
+
 /// The rendered 3D effect of an object in a member's linked opacity mask shows its faces under every geometry
 /// effect of the group, a Transform included, so the group has the warning for them. A mask that is not
 /// linked keeps its image, and a disabled one, or that of a hidden member, shows nothing.
@@ -802,7 +838,7 @@ fn a_rendered_object_gives_the_warning_with_the_opacity_that_an_instance_gives_i
 
 /// An instance can take the paint of a rendered object in its art, which then has no faces, or give it one. Each instance
 /// in the art of another symbol counts for itself, in any order, also when all of them change the opacity of the object
-/// alike.
+/// alike, and when none changes an opacity.
 #[test]
 fn a_rendered_object_gives_the_warning_with_the_paint_that_an_instance_gives_it() {
     let params =
@@ -817,21 +853,23 @@ fn a_rendered_object_gives_the_warning_with_the_paint_that_an_instance_gives_it(
         ("one without a paint below one with it", black(), vec![Some(Paint::None), None], true),
         ("one without a paint above one with it", black(), vec![None, Some(Paint::None)], true),
     ] {
-        let mut solid = square_with(1, vec![effect(crate::solids::EXTRUDE, params.clone())]);
-        solid.appearance = vectorcraft_doc::Appearance::basic(stored, Paint::None, 0.0).into();
-        solid.appearance.effects = vec![effect(crate::solids::EXTRUDE, params.clone())];
-        let instances = fills.into_iter().zip(5..).map(|(fill, id)| {
-            let mut n = instance_of(id, "solid");
-            n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { opacity: Some(0.5), fill, ..Default::default() });
-            Arc::new(n)
-        });
-        let holder = Node::group(NodeId(21), instances.collect());
-        let mut d = doc_with_symbols(vec![("solid", solid), ("holder", holder)]);
-        let group = Node::group(NodeId(10), vec![Arc::new(instance_of(9, "holder"))]);
-        let layer = d.layers[0].id;
-        d.insert(Some(layer), 0, with_effect(group, offset_10())).unwrap();
-        let warning = crate::members_rendered_warning(&d, d.node(NodeId(10)).unwrap());
-        assert_eq!(warning.as_deref(), warns.then_some(crate::rendered::PATHS_ONLY), "{what}");
+        for (id, opacity) in [crate::solids::EXTRUDE, crate::REVOLVE].into_iter().flat_map(|id| [(id, Some(0.5)), (id, None)]) {
+            let mut solid = square_with(1, vec![]);
+            solid.appearance = vectorcraft_doc::Appearance::basic(stored.clone(), Paint::None, 0.0).into();
+            solid.appearance.effects = vec![effect(id, params.clone())];
+            let instances = fills.iter().cloned().zip(5..).map(|(fill, id)| {
+                let mut n = instance_of(id, "solid");
+                n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { opacity, fill, ..Default::default() });
+                Arc::new(n)
+            });
+            let holder = Node::group(NodeId(21), instances.collect());
+            let mut d = doc_with_symbols(vec![("solid", solid), ("holder", holder)]);
+            let group = Node::group(NodeId(10), vec![Arc::new(instance_of(9, "holder"))]);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, with_effect(group, offset_10())).unwrap();
+            let warning = crate::members_rendered_warning(&d, d.node(NodeId(10)).unwrap());
+            assert_eq!(warning.as_deref(), warns.then_some(crate::rendered::PATHS_ONLY), "{what}, {id}, opacity {opacity:?}");
+        }
     }
 }
 

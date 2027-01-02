@@ -4230,7 +4230,7 @@ checks never run at once. No such dialog open, a `path` that is missing, empty o
 settings that `document.pdfSettings` refuses are errors that write nothing. The dialog stays open and the document does
 not change.
 `thumbnails: true` embeds each page drawn small (106 px on its long side, without the layers the page leaves out, also
-those in symbols, pattern tiles and opacity masks) as its `/Thumb` image. `fastWebView: true` writes a linearised file (the linearization dictionary first, then the first
+those in symbols, pattern tiles, opacity masks, brush art and placed files) as its `/Thumb` image. `fastWebView: true` writes a linearised file (the linearization dictionary first, then the first
 page with hint tables saying where every other page's objects are), which stays linearised when a password encrypts it.
 `compatibility: "1.3"` writes a PDF 1.3 file, which has no transparency: a copy of the document is flattened first
 with `flattenerPreset` (empty: High Resolution; `high`, `medium`, `low` or a saved preset, `flattener.presets.list`)
@@ -13620,8 +13620,9 @@ checks every fill and stroke, since it draws a plane for each. Revolve on a grou
 image and checks each member's surface fill or stroke; a visible member's surface below 100% opacity, its own opacity
 included, or in a blending mode other than Normal draws the shaded faces. Revolve on a fill or stroke draws that
 fill's or stroke's surface as an image under the effects after it. The status bar and
-the command result's `warning` field report when the shaded faces are drawn instead. When a texture of a library
-material can't be read, the warning tells of the texture.
+the command result's `warning` field report when the shaded faces are drawn instead. An object at 0% opacity gives no
+warning for the effects of the groups and layers around it. When a texture of a library material can't be read, the
+warning tells of the texture.
 
 Each reason is also one warning of an export or a `file.print` job that holds such faces, those in symbols, pattern
 tiles, brushes and opacity masks included, and of `print.preview`, `document.exportForWeb.preview`,
@@ -13630,7 +13631,8 @@ the opacity and the size that an instance gives it, and a symbol, a pattern or a
 reason. An object gives no reason where the object around it does not draw its faces: in a compound path or a compound shape, in a
 group, a layer or a symbol instance with a 3D effect of its own, and in a group or a layer whose Pathfinder effect gives
 the members other shapes. Under such a Pathfinder effect, the 3D effects on the fills and strokes of the members still
-count. A guide and an object without a fill or a stroke have no faces, so they give no warning of a texture either.
+count. A guide, an object without a fill or a stroke and a group that holds an image have no faces, so they give no
+warning of a texture either.
 
 The editing copy of a `.ai` or `.eps` file holds the faces of hidden objects, of objects on template layers and of
 objects off the artboards too. The effects of the groups and layers around a hidden object do not apply to it, so they
@@ -13643,11 +13645,13 @@ objects at 0% opacity and no opacity masks, so those give no reason there. The o
 hidden or at 0% too, since its steps can show them. A PSD file with `hiddenLayers` holds the faces of the hidden layers
 and objects that it has as layers. A PSD with layers also has the pixels of a layer at 0% opacity, so the objects on that
 layer count. A PDF without `includeNonPrinting` and `createLayers`, and an HP-GL plot, do not count the objects on layers
-that do not print. Those in symbols and pattern tiles do count when an object in the file has a raster effect, whose
-image can show them. PDF pages, EPS pages and the vector pages of a print job write the objects within 1 pt of their
-area, so those objects count. With stroke trimming on, PDF pages and the artboards of an EPS file write and count only
-the objects that meet them. An image counts the objects that its whole pixels show, and its last pixels can end before or
-past the edge of the artboard. A native file, which keeps the effect, and a text file, which holds no art, give no reason.
+that do not print. Those in a symbol or a pattern tile do count when a raster effect applies to an object, a fill or a
+stroke that draws with that symbol or tile, because the image of the effect shows them. Those in the opacity mask of an
+object count when a raster effect applies to a group around the object, but not when it applies only to the object itself.
+PDF pages, EPS pages and the vector pages of a print job write the objects within 1 pt of their area, so those objects
+count. With stroke trimming on, PDF pages and the artboards of an EPS file write and count only the objects that meet
+them. An image counts the objects that its whole pixels show, and its last pixels can end before or past the edge of the
+artboard. A native file, which keeps the effect, and a text file, which holds no art, give no reason.
 
 A `render` that is not an object, another key, another value, and `render` on Extrude & Bevel (Classic), Revolve
 (Classic) or Rotate (Classic) are refused before the document changes. In wireframe mode the graphics' art is not checked

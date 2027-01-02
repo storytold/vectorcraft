@@ -1186,7 +1186,13 @@ fn loses_effect_after_other_art(doc: &Document, shown: &Document, held: HeldArt)
 
 /// Whether `n` is a group or layer without an appearance of its own.
 fn is_plain_container(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) && n.appearance.items.is_empty() && n.appearance.effects.is_empty()
+    matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) && has_plain_look(n)
+}
+
+/// Whether the appearance of `n` draws nothing and changes nothing: it has no effect that is turned on, and no fill or
+/// stroke that draws.
+fn has_plain_look(n: &Node) -> bool {
+    !n.appearance.effects.iter().any(|e| e.visible) && !n.appearance.items.iter().any(vectorcraft_render::effects::draws)
 }
 
 /// Why 3D effects in Rendered mode draw their shaded faces and not their image in the art of `doc` over
@@ -1204,35 +1210,141 @@ pub(super) fn shaded_faces_warnings(doc: &Document, areas: Option<&[craft_geom::
         return vec![];
     }
     let mut shown = shown_art_in(&doc.without_template_layers(), regions, held.hidden, held.masks);
-    if !held.non_printing {
-        empty_non_printing_layers(&mut shown);
+    let in_images = if held.non_printing { None } else { empty_non_printing_layers(&mut shown, held) };
+    let mut warnings = shaded_faces_warnings_in(&shown, held);
+    if let Some(art) = in_images {
+        add_each(&mut warnings, shaded_faces_warnings_in(&art, held));
     }
-    shaded_faces_warnings_in(&shown, held)
+    warnings
 }
 
-/// Hide and empty the layers of `doc` that do not print, also those in symbols and pattern tiles. The image of a
-/// raster effect shows all the layers of the symbols and tiles in it, so when an object has such an effect, the
-/// layers in symbols and tiles keep their art.
-fn empty_non_printing_layers(doc: &mut Document) {
-    use crate::cmd::fonts::EffectImages;
-
-    let emptied = |art: &[Arc<Node>]| super::pdf::without_left_out(art, false);
-    if let Some(layers) = emptied(&doc.layers) {
+/// Hide and empty the layers of `doc` that do not print, also those in the symbols, pattern tiles and opacity masks
+/// that a file with `held` draws. The image of a raster effect shows all the layers in the symbols and tiles that its
+/// object draws with. When such layers hold art, this gives a document of the objects in images that draw with them,
+/// which has the whole symbols and tiles.
+fn empty_non_printing_layers(doc: &mut Document, held: HeldArt) -> Option<Document> {
+    if let Some(layers) = super::pdf::without_left_out(&doc.layers, false) {
         doc.layers = layers;
     }
-    let art = &*doc;
-    if art.any_node(|n| EffectImages::RasterEffects.sample(art, n)) {
-        return;
+    if !doc.any_node(holds_unprinted_art) {
+        return None;
     }
+    // The changes of an instance name the objects in the art of its symbol by their places, and they can hide the art on
+    // a layer that does not print.
+    let drawn = with_art_of_instances(&doc.with_open_fills_hidden(), renders);
+    *doc = drawn;
+    let mut source = doc.clone();
+    // Each tree of art as it prints, with the objects in it that the file draws into images.
+    let tree = || PrintedTree { doc: &source, held, roots: HashMap::new(), images: vec![] };
+    let printed = |art: &[Arc<Node>]| {
+        let mut tree = tree();
+        let art: Vec<Arc<Node>> = art.iter().map(|n| tree.printed(n, true)).collect();
+        (art, tree.images)
+    };
+    let (layers, mut images) = printed(&source.layers);
+    doc.layers = layers;
+    let mut in_definitions = vec![];
     for symbol in &mut doc.symbols {
-        if let Some(art) = emptied(std::slice::from_ref(&symbol.art)).and_then(|mut art| art.pop()) {
-            symbol.art = art;
-        }
+        let mut tree = tree();
+        symbol.art = tree.printed_root(&symbol.art, true);
+        in_definitions.push(((false, symbol.name.clone()), tree.images));
     }
     for pattern in &mut doc.patterns {
-        if let Some(art) = emptied(&pattern.art) {
-            pattern.art = art;
+        let (art, images) = printed(&pattern.art);
+        pattern.art = art;
+        in_definitions.push(((true, pattern.name.clone()), images));
+    }
+    let drawn = resources_in_file(doc, held).names;
+    images.extend(in_definitions.into_iter().filter(|(name, _)| drawn.contains(name)).flat_map(|(_, images)| images));
+    let users = ArtUsers::of(&source, |art| {
+        let mut found = false;
+        vectorcraft_doc::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| found = found || holds_unprinted_art(n));
+        found
+    });
+    images.retain(|n| users.includes(n));
+    if images.is_empty() {
+        return None;
+    }
+    source.layers.clear();
+    // Objects of different trees can have the same id.
+    Some(with_art_as_symbols(source, images))
+}
+
+/// The part of `n`, an object with raster effects, that their image shows. The file draws its opacity mask as art
+/// around the image. When a path with several fills and strokes has raster effects only on some of them, the others
+/// stay outside the image, and so do the effects of the path.
+fn art_in_image(n: &Node) -> Node {
+    use vectorcraft_render::effects::{addons::halftone::has_halftone, draws, raster_effects};
+
+    let mut art = n.clone().with_mask(None);
+    if crate::cmd::rasterfx::splits_items(n) && raster_effects(&n.appearance.effects).is_empty() && !has_halftone(n) {
+        art.appearance.effects.clear();
+        art.appearance.items.retain(|i| draws(i) && !raster_effects(i.effects()).is_empty());
+    }
+    art
+}
+
+/// Whether `n` is a layer with art that does not print.
+fn holds_unprinted_art(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Layer { children, template, printable, .. } if !children.is_empty() && (*template || !*printable))
+}
+
+/// One tree of the art of `doc` while the layers in it that do not print are emptied.
+struct PrintedTree<'a> {
+    doc: &'a Document,
+    held: HeldArt,
+    /// The art of each mask, and whether it is drawn, with that art as it prints. Objects can share a mask.
+    roots: HashMap<(*const Node, bool), Arc<Node>>,
+    /// What the file draws into images ([`art_in_image`]).
+    images: Vec<Arc<Node>>,
+}
+
+impl PrintedTree<'_> {
+    /// `n` with the layers that do not print hidden and emptied, also those in opacity masks. An object that the file
+    /// draws into an image keeps its members and their masks. `drawn` is whether the file draws what holds `n`.
+    fn printed(&mut self, n: &Arc<Node>, drawn: bool) -> Arc<Node> {
+        use crate::cmd::fonts::EffectImages;
+
+        if holds_unprinted_art(n) {
+            let emptied = super::pdf::without_left_out(std::slice::from_ref(n), false);
+            return emptied.and_then(|mut art| art.pop()).unwrap_or_else(|| n.clone());
         }
+        let drawn = drawn && n.opacity > 0.0 && (n.visible || self.held.hidden != HiddenArtwork::Omitted);
+        let in_image = EffectImages::RasterEffects.sample(self.doc, n);
+        if in_image && drawn {
+            self.images.push(Arc::new(art_in_image(n)));
+        }
+        let mut printed = n.clone();
+        if let Some(children) = n.children().filter(|_| !in_image) {
+            let kept: Vec<Arc<Node>> = children.iter().map(|c| self.printed(c, drawn)).collect();
+            if kept.iter().zip(children).any(|(a, b)| !Arc::ptr_eq(a, b))
+                && let Some(all) = Arc::make_mut(&mut printed).children_mut()
+            {
+                *all = kept;
+            }
+        }
+        if let Some(mask) = n.extras().mask.as_deref().filter(|_| self.held.masks) {
+            let art = self.printed_root(&mask.art, drawn && !mask.disabled);
+            if !Arc::ptr_eq(&art, &mask.art)
+                && let Some(mask) = Arc::make_mut(&mut printed).extras_mut().mask.as_mut()
+            {
+                mask.art = art;
+            }
+        }
+        printed
+    }
+
+    /// [`Self::printed`] of the art of a symbol or an opacity mask, which is drawn whether or not its root is visible.
+    fn printed_root(&mut self, art: &Arc<Node>, drawn: bool) -> Arc<Node> {
+        let key = (Arc::as_ptr(art), drawn);
+        if let Some(printed) = self.roots.get(&key) {
+            return printed.clone();
+        }
+        let shown = vectorcraft_doc::symbol_overrides::root_shown(art);
+        let printed = self.printed(&shown, drawn);
+        let printed = if Arc::ptr_eq(&printed, &shown) { art.clone() } else { printed };
+        self.roots.insert(key, printed.clone());
+        printed
     }
 }
 
@@ -1278,12 +1390,12 @@ pub(super) fn holds_rendered_effects(doc: &Document) -> bool {
     doc.any_node(renders) || doc.unknown.contains_key(vectorcraft_brush::DOC_KEY) && in_brushes()
 }
 
-/// `doc` with the art of each of `brushes` as a symbol, and with an instance of each symbol in one group in front.
-fn with_brushes_as_symbols(mut doc: Document, brushes: Vec<Arc<Node>>) -> Document {
+/// `doc` with each tree of `art` as a symbol, and with an instance of each symbol in one group in front.
+fn with_art_as_symbols(mut doc: Document, art: Vec<Arc<Node>>) -> Document {
     let existing: HashSet<String> = doc.symbols.iter().map(|s| s.name.clone()).collect();
     let mut instances = vec![];
-    for (i, art) in brushes.into_iter().enumerate() {
-        let mut name = format!("\0brush {i}");
+    for (i, art) in art.into_iter().enumerate() {
+        let mut name = format!("\0art {i}");
         while existing.contains(&name) {
             name.insert(0, '\0');
         }
@@ -1306,7 +1418,7 @@ fn shaded_faces_warnings_in(shown: &Document, held: HeldArt) -> Vec<String> {
     if drawn.unknown.contains_key(vectorcraft_brush::DOC_KEY) {
         let brushes = resources_in_file(&drawn, held).brushes;
         if !brushes.is_empty() {
-            drawn = faces_in(&with_brushes_as_symbols(shown.clone(), brushes));
+            drawn = faces_in(&with_art_as_symbols(shown.clone(), brushes));
         }
     }
     let shown = with_drawn_definitions(drawn, held);
@@ -1432,7 +1544,7 @@ fn brush_art_bakes_incomplete(doc: &Document, held: HeldArt) -> bool {
         return false;
     }
     let brushes = resources_in_file(doc, held).brushes;
-    !brushes.is_empty() && bakes_incomplete(&with_brushes_as_symbols(doc.clone(), brushes), held.written_layers())
+    !brushes.is_empty() && bakes_incomplete(&with_art_as_symbols(doc.clone(), brushes), held.written_layers())
 }
 
 /// Whether baking the `written` art of `doc` leaves an effect incomplete. The counts of strokes that a
@@ -2378,7 +2490,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         let plain_layer = matches!(n.kind, NodeKind::Layer { clip: false, .. });
         let plain_group = matches!(n.kind, NodeKind::Group { clip: false, .. });
         let clip = matches!(crop, ArtboardCrop::Shown { .. }).then(|| n.clipping_path_index()).flatten();
-        if (plain_layer || plain_group || clip.is_some()) && n.appearance.items.is_empty() && n.appearance.effects.is_empty() {
+        if (plain_layer || plain_group || clip.is_some()) && has_plain_look(n) {
             if clip.is_some() && !reaches(n, symbols, regions, renderer, crop) {
                 return None;
             }

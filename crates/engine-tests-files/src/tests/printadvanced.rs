@@ -269,6 +269,7 @@ fn an_export_warns_once_of_an_effect_left_incomplete_in_the_art_it_holds() {
             ("document.export", json!({"format": "psd", "artboard": 0})),
             ("document.export", json!({"format": "gif", "artboard": 0})),
             ("document.export", json!({"format": "webp", "artboard": 0})),
+            ("document.export", json!({"format": "jxl", "artboard": 0})),
             ("document.export", json!({"format": "bmp", "artboard": 0})),
             ("document.export", json!({"format": "tga", "artboard": 0})),
             ("document.exportForWeb", json!({"format": "png24"})),
@@ -292,6 +293,57 @@ fn an_export_warns_once_of_an_effect_left_incomplete_in_the_art_it_holds() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An incomplete effect of an object off the artboard gives no warning in an image of the artboard when the object is in a
+/// group or a layer with an object on the artboard. An effect of the group that is turned off, and a fill without a
+/// paint, change nothing. The same effect on the object on the artboard gives the warning.
+#[test]
+fn an_image_does_not_warn_of_an_incomplete_effect_off_the_artboard_in_a_group() {
+    use vectorcraft_doc::{Effect, LayerColor};
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+
+    let absent = |visible| Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible };
+    for around in ["a group", "a layer"] {
+        for look in ["no look", "an effect that is turned off", "a fill without a paint"] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+            let squares = [10.0, 400.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
+            s.edit("Set Up", |d, _| {
+                let members = squares.iter().map(|id| d.remove(*id).unwrap()).collect();
+                let id = d.alloc_id();
+                let mut group = if around == "a layer" { Node::layer(id, "Squares", LayerColor::Preset(1)) } else { Node::group(id, vec![]) };
+                *group.children_mut().unwrap() = members;
+                match look {
+                    "an effect that is turned off" => group.appearance.effects = vec![absent(false)],
+                    "a fill without a paint" => group.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into(),
+                    _ => {}
+                }
+                d.insert(Some(d.layers[0].id), 0, group).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            for (place, want) in [(1, 0), (0, 1)] {
+                s.edit("Set Up", |d, _| {
+                    for (i, id) in squares.iter().enumerate() {
+                        d.node_mut(*id).unwrap().appearance.effects = if i == place { vec![absent(true)] } else { vec![] };
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                for (command, params) in [
+                    ("document.export", json!({"format": "png", "artboard": 0})),
+                    ("document.export", json!({"format": "jpg", "artboard": 0})),
+                    ("document.exportForWeb", json!({"format": "png24"})),
+                ] {
+                    let out = s.execute(command, &params).unwrap();
+                    let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+                    let got = warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count();
+                    assert_eq!(got, want, "{around}, {look}, square {place}, {command} {params}");
+                }
+            }
+        }
+    }
 }
 
 /// An image tells of an incomplete effect in the symbol, pattern tile, opacity mask or brush that its art draws

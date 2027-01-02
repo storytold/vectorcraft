@@ -1928,23 +1928,114 @@ fn a_pdf_page_thumbnail_shows_unprinted_layers_only_in_the_images_of_raster_effe
 
     let opts = super::pdf::options("document.export", &doc, &json!({})).unwrap();
     let page = super::pdf::thumbnails(&doc, &opts).unwrap().remove(0);
-    // The color of the thumbnail at a point of the page.
-    let color = |x: f64, y: f64| {
-        let scale = f64::from(page.width) / 200.0;
-        let at = ((y * scale) as usize * page.width as usize + (x * scale) as usize) * 3;
-        let [r, g, b] = [page.rgb[at], page.rgb[at + 1], page.rgb[at + 2]];
-        if r > 200 && g > 200 && b > 200 {
-            "white"
-        } else if b > r.max(g) {
-            "blue"
-        } else if g > r.max(b) {
-            "green"
-        } else {
-            "another color"
-        }
-    };
-    let squares = [(20.0, 20.0), (70.0, 50.0), (120.0, 20.0), (170.0, 50.0)].map(|(x, y)| color(x, y));
+    let squares = [(20.0, 20.0), (70.0, 50.0), (120.0, 20.0), (170.0, 50.0)].map(|at| thumbnail_color(&page, 200.0, at));
     assert_eq!(squares, ["green", "white", "green", "blue"]);
+}
+
+/// The color of `page`, the thumbnail of a page that is `width` pt wide, at the point `(x, y)` of the page.
+fn thumbnail_color(page: &vectorcraft_pdf::Thumbnail, width: f64, (x, y): (f64, f64)) -> &'static str {
+    let scale = f64::from(page.width) / width;
+    let at = ((y * scale) as usize * page.width as usize + (x * scale) as usize) * 3;
+    let [r, g, b] = [page.rgb[at], page.rgb[at + 1], page.rgb[at + 2]];
+    if r > 200 && g > 200 && b > 200 {
+        "white"
+    } else if b > r.max(g) {
+        "blue"
+    } else if g > r.max(b) {
+        "green"
+    } else {
+        "another color"
+    }
+}
+
+/// The colors that the page thumbnail of `doc`, a page that is 100 pt wide, has at `points`: in a PDF without the layers
+/// that do not print, in one that includes them and in one with PDF layers.
+fn thumbnail_colors(doc: &vectorcraft_doc::Document, points: [(f64, f64); 2]) -> [[&'static str; 2]; 3] {
+    [json!({}), json!({"includeNonPrinting": true}), json!({"createLayers": true})].map(|params| {
+        let opts = super::pdf::options("document.export", doc, &params).unwrap();
+        let page = super::pdf::thumbnails(doc, &opts).unwrap().remove(0);
+        points.map(|at| thumbnail_color(&page, 100.0, at))
+    })
+}
+
+/// The thumbnail of a PDF page leaves out a layer that does not print in a placed file, also in the art of a symbol, a
+/// pattern tile and an opacity mask of that file, as the page does. It shows the layer when the page has it.
+#[test]
+fn pdf_page_thumbnails_leave_out_the_layers_that_do_not_print_in_a_placed_file() {
+    use craft_geom::{Affine, Rect};
+    use vectorcraft_doc::{Document, ImageBlob, LinkInfo, Node, NodeId, PlacedDocument};
+
+    let plain = |mut doc: Document| {
+        // The art has no fill of its own, so the square on the sublayer is blue.
+        for art in doc.layers.iter_mut().chain(doc.symbols.iter_mut().map(|s| &mut s.art)) {
+            std::sync::Arc::make_mut(art).appearance = Default::default();
+        }
+        doc
+    };
+    // A black page that shows in the two squares of its opacity mask.
+    let mut masked = masked_page("fill", Sublayer::Template);
+    let page = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut masked.layers[0]).children_mut().unwrap()[0]);
+    let mask = page.extras_mut().mask.as_mut().unwrap();
+    std::sync::Arc::make_mut(&mut mask.art).appearance.set_fill(vectorcraft_color::Paint::solid(vectorcraft_color::Color::WHITE));
+    // In each file, a point on a square that prints and one on the square that does not.
+    let squares = [(20.0, 20.0), (70.0, 50.0)];
+    for (i, (place, file, points, want)) in [
+        ("a layer", plain(dressed_layer("fill", Sublayer::Template).0), squares, ["green", "blue"]),
+        ("a symbol", plain(dressed_instance("fill", Sublayer::Template).0), squares, ["green", "blue"]),
+        ("a pattern tile", patterned_doc(Sublayer::Template), [(42.0, 42.0), (50.0, 50.0)], ["green", "blue"]),
+        ("an opacity mask", masked, squares, ["another color", "another color"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let file = with_print_off(file);
+        let frame = Rect::new(0.0, 0.0, 100.0, 80.0);
+        let p = PlacedDocument {
+            link: LinkInfo::new("unprinted.vectorcraft"),
+            key: format!("engine-thumbnail-unprinted-{i}"),
+            bounding: false,
+            page_box: Default::default(),
+            width: frame.width(),
+            height: frame.height(),
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", format!("unprinted {i}").into_bytes());
+        let art = Node::group(NodeId(90), file.layers.clone());
+        vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (file, art, frame));
+        let mut doc = Document::new(100.0, 80.0);
+        doc.images.insert(p.key.clone(), blob);
+        let placed = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, placed).unwrap();
+        assert_eq!(thumbnail_colors(&doc, points), [[want[0], "white"], want, want], "{place}");
+    }
+}
+
+/// The thumbnail of a PDF page leaves out a layer that does not print in the art of a brush, as the page does. It shows
+/// the layer when the page has it.
+#[test]
+fn pdf_page_thumbnails_leave_out_the_layers_that_do_not_print_in_brush_art() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node};
+
+    // A tile of 20 by 20 pt with a blue square in the middle and green ones in two corners.
+    let tile = with_print_off(patterned_doc(Sublayer::Template));
+    let art = Node::clone(&tile.patterns[0].art[0]);
+    let mut doc = vectorcraft_doc::Document::new(100.0, 80.0);
+    let kind = BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() });
+    vectorcraft_brush::store(&mut doc, &[Brush { name: "Noted".into(), kind }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Noted".into());
+    // The brush stretches the tile to the length of the line: 4 pt along the line for each pt of the tile.
+    let [from, to] = [10.0, 90.0].map(|x| craft_geom::Point::new(x, 40.0));
+    let line = Node::path(doc.alloc_id(), craft_geom::shapes::line(from, to), look);
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, line).unwrap();
+    // The green square is at 0 to 5 pt of the tile, on one side of the line, and the blue one at 8 to 13 pt.
+    let colors = thumbnail_colors(&doc, [(20.0, 32.5), (52.0, 40.5)]);
+    assert_eq!(colors, [["green", "white"], ["green", "blue"], ["green", "blue"]]);
 }
 
 /// The document an EPS carries for editing keeps the art of its template sublayers.

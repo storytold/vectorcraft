@@ -87,17 +87,23 @@ pub fn rendered_warnings(doc: &vectorcraft_doc::Document, n: &Node) -> Vec<Strin
 }
 
 /// Why the effects of a group or layer around `n` in `doc` have its 3D effects in rendered mode draw shaded
-/// faces: [`PATHS_ONLY`]. A hidden object, or one in a hidden group or layer, draws none for them.
+/// faces: [`PATHS_ONLY`]. An object that does not show ([`is_shown`]) draws none for them.
 fn reshaped_by_groups(doc: &Document, n: &Node) -> Option<String> {
-    (renders(n) && doc.is_visible(n.id) && crate::group::has_paths_only_effects_around(doc, n)).then(|| PATHS_ONLY.into())
+    (renders(n) && is_shown(doc, n) && crate::group::has_paths_only_effects_around(doc, n)).then(|| PATHS_ONLY.into())
+}
+
+/// Are `n` and every group and layer around it in `doc` visible and above 0% opacity?
+fn is_shown(doc: &Document, n: &Node) -> bool {
+    doc.ancestry(n.id).is_some_and(|ids| ids.iter().all(|id| doc.node(*id).is_some_and(|n| n.visible && n.opacity > 0.0)))
 }
 
 /// Why a member of `n`, a group or layer in `doc`, with a visible 3D effect in rendered mode draws shaded
 /// faces for the effects of `n` or of the groups and layers around it ([`rendered_warning`]). `None` when
 /// none does. A member that is hidden or at 0% opacity, and one in such a group or layer, draws nothing and
-/// does not count. An object in a symbol instance counts when a path-only effect reshapes the placed art. An
-/// object in the linked opacity mask of a member counts for every geometry effect around the member. So does one
-/// in the mask of `n` itself for the groups and layers around `n`.
+/// does not count. None counts when `n` itself or a group or layer around it is hidden or at 0% opacity. An object
+/// in a symbol instance counts when a path-only effect reshapes the placed art. An object in the linked opacity
+/// mask of a member counts for every geometry effect around the member. So does one in the mask of `n` itself for
+/// the groups and layers around `n`.
 pub fn members_rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<String> {
     members_rendered_warning_in(doc, n, true)
 }
@@ -119,7 +125,7 @@ pub fn members_rendered_warning_in(doc: &Document, n: &Node, masks: bool) -> Opt
             || crate::group::instance_shows_faces(doc, n, renders, masks)
             || holds_members && draws_faces(doc, n, masks)
     };
-    (doc.is_visible(n.id) && faces()).then(|| PATHS_ONLY.into())
+    (is_shown(doc, n) && faces()).then(|| PATHS_ONLY.into())
 }
 
 /// Can an effect of a group or layer around `n`, a symbol instance or an object with a linked opacity mask, have
@@ -259,15 +265,32 @@ pub fn unread_surface_texture(doc: &Document, surface: &SurfaceMaterial) -> Opti
     material_textures::unread(Some(doc), surface)
 }
 
-/// The first unread texture of the Rendered effects that draw `n`.
+/// The first unread texture of the Rendered effects that draw faces for `n` ([`draws_solid`]).
 fn unread_texture(doc: &Document, n: &Node) -> Option<String> {
     let revolves = super::builds_revolve(n);
     let own = &n.appearance.effects;
     let unread = |fx: &Effect| super::material::unread_texture(doc, fx);
     if let Some(at) = built_effect(own, revolves) {
-        return crate::renders_image(&own[at]).then(|| unread(&own[at])).flatten();
+        let told = crate::renders_image(&own[at]).then(|| unread(&own[at])).flatten();
+        return told.filter(|_| draws_solid(doc, n));
     }
-    rendered_rows(n, revolves).find_map(|(_, fx, _)| unread(fx))
+    rendered_rows(n, revolves).find_map(|(row, fx, _)| {
+        unread(fx).filter(|_| {
+            let mut one = n.clone();
+            one.appearance.items = vec![row.clone()];
+            draws_solid(doc, &one)
+        })
+    })
+}
+
+/// Does a 3D effect of `n` draw shaded faces when its image can't be made? It draws none for art without a
+/// painted path, such as a group that holds only an image.
+fn draws_solid(doc: &Document, n: &Node) -> bool {
+    let mut paints = false;
+    if let Some(art) = three_d_art(Some(doc), n, super::Build::Vector) {
+        art.walk(&mut |piece| paints = paints || piece.appearance.items.iter().any(crate::paints));
+    }
+    paints
 }
 
 /// The reason the check build gives, without decoding textures.
