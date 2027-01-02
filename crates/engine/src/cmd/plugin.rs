@@ -1547,7 +1547,7 @@ fn run_plugin_command(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
 }
 
 /// Total decoded gray pixels for one output, including repeat decodes after cache eviction.
-const MAX_TEXTURE_PIXELS: usize = 512 << 20;
+const MAX_TEXTURE_PIXELS: usize = vectorcraft_plugins::painted::MAX_DECODED_TEXTURE_PIXELS;
 
 /// The texture decoding allowance shared by every object in one plug-in output.
 pub(crate) struct TextureBudget {

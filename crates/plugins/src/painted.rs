@@ -46,15 +46,18 @@ const EFFECT_KEYS: [&str; 3] = ["id", "params", "visible"];
 pub const MAX_LOOK_EFFECTS: usize = 16;
 /// Most effect records one result may carry, over all its pieces, fills and strokes.
 pub const MAX_RESULT_EFFECTS: usize = 4_096;
+/// Decoded texture pixels shared across one plugin output, including repeat decodes after eviction.
+pub const MAX_DECODED_TEXTURE_PIXELS: usize = 512 << 20;
 
 /// How the host checks an effect record a piece (`false`) or one of its fills or strokes (`true`)
 /// carries: `Err` with the reason when the record names no built-in effect that may be there or has
-/// parameters that effect does not take. The plug-in crate checks the record's form; which effects
+/// parameters that effect does not take. All checks in a result share the remaining decoded texture
+/// pixels. The plug-in crate checks the record's form; which effects
 /// exist and what they take is the host's to say.
-pub type CheckEffect = fn(&Effect, bool) -> std::result::Result<(), String>;
+pub type CheckEffect = fn(&Effect, bool, &std::cell::Cell<usize>) -> std::result::Result<(), String>;
 
 /// The [`CheckEffect`] of a host that lets no effect record in.
-pub fn no_effects(_: &Effect, _: bool) -> std::result::Result<(), String> {
+pub fn no_effects(_: &Effect, _: bool, _: &std::cell::Cell<usize>) -> std::result::Result<(), String> {
     Err("this host takes no effects here".into())
 }
 
@@ -154,7 +157,14 @@ pub(crate) fn decode_with(bytes: &[u8], scope: Scope, rule: FillRule, looks: Opt
     if objects.len() > MAX_OBJECTS {
         return Err(out_err("objects", format!("{} objects (limit {MAX_OBJECTS})", objects.len())));
     }
-    let mut counts = Counts { anchors: 0, effects: 0, looks, row_effects: scope == Scope::Object, given };
+    let mut counts = Counts {
+        anchors: 0,
+        effects: 0,
+        texture_pixels: std::cell::Cell::new(MAX_DECODED_TEXTURE_PIXELS),
+        looks,
+        row_effects: scope == Scope::Object,
+        given,
+    };
     objects.iter().enumerate().map(|(i, o)| piece(o, &format!("objects[{i}]"), scope, rule, &mut counts)).collect()
 }
 
@@ -166,6 +176,7 @@ pub(crate) fn decode_with(bytes: &[u8], scope: Scope, rule: FillRule, looks: Opt
 struct Counts<'a> {
     anchors: usize,
     effects: usize,
+    texture_pixels: std::cell::Cell<usize>,
     looks: Option<CheckEffect>,
     row_effects: bool,
     given: &'a GivenGradients,
@@ -303,7 +314,7 @@ fn look(o: &Map<String, Value>, at: &str, row: bool, counts: &mut Counts) -> Res
         }
         only_keys(r, &at, &EFFECT_KEYS)?;
         let e = crate::objects::decode_effect(r, &at)?;
-        check(&e, row).map_err(|why| out_err(&at, why))?;
+        check(&e, row, &counts.texture_pixels).map_err(|why| out_err(&at, why))?;
         effects.push(e);
     }
     Ok(Look { opacity, blend, effects })

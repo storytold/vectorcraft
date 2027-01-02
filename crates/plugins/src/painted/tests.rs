@@ -563,7 +563,7 @@ fn stops_in_their_swatchs_color_take_the_source_of_its_tints() {
 }
 
 /// A host check for these tests: Drop Shadow anywhere, Roughen on a piece only, nothing else.
-fn shadows_only(e: &Effect, row: bool) -> std::result::Result<(), String> {
+fn shadows_only(e: &Effect, row: bool, _: &std::cell::Cell<usize>) -> std::result::Result<(), String> {
     match e.id.as_str() {
         "stylize.dropShadow" => Ok(()),
         "distort.roughen" if !row => Ok(()),
@@ -578,6 +578,23 @@ fn with_looks(pieces: Value) -> Result<Vec<Piece>> {
 /// [`decode_with`] for an effect whose given gradients are all in range.
 fn decode_looks(bytes: &[u8], scope: Scope, looks: Option<CheckEffect>) -> Result<Vec<Piece>> {
     decode_with(bytes, scope, FillRule::NonZero, looks, &GivenGradients::default())
+}
+
+#[test]
+fn effect_texture_allowance_is_shared_by_pieces_fills_and_strokes() {
+    fn charge(_: &Effect, _: bool, pixels: &std::cell::Cell<usize>) -> std::result::Result<(), String> {
+        pixels.set(pixels.get().checked_sub(MAX_DECODED_TEXTURE_PIXELS / 2 + 1).ok_or("texture limit")?);
+        Ok(())
+    }
+    let effect = json!({"id": "distort.glass"});
+    let piece = json!({"path": square(), "effects": [effect]});
+    let fill = json!({"path": square(), "fills": [{"paint": red(), "effects": [effect]}]});
+    let stroke = json!({"path": square(), "strokes": [{"paint": red(), "effects": [effect]}]});
+    for item in [&piece, &fill, &stroke] {
+        decode_looks(&out(json!([item])), Scope::Object, Some(charge)).unwrap();
+        let error = decode_looks(&out(json!([piece, item])), Scope::Object, Some(charge)).unwrap_err();
+        assert!(error.to_string().contains("texture limit"));
+    }
 }
 
 /// Without `appearanceOutput`, a piece, a fill and a stroke still have no opacity, blending mode

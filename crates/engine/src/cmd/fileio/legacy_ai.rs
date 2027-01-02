@@ -1084,11 +1084,23 @@ impl FlattenBudget {
 /// every image, but charge expanded art only to prefixes that include it. A retained clipping
 /// path can be above the image, so its whole subtree enters with its enclosing group.
 fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Option<usize> {
+    #[derive(Clone, Copy, Default)]
+    struct Cost {
+        own: usize,
+        expanded: usize,
+    }
+
+    impl Cost {
+        fn total(self) -> Option<usize> {
+            self.own.checked_add(self.expanded)
+        }
+    }
+
     struct Count<'a> {
         symbols: HashMap<&'a str, &'a Node>,
         boxes: vectorcraft_doc::SymbolBoxes<'a>,
         // A pending entry is a cycle, which must not recurse indefinitely.
-        memo: HashMap<*const Node, Option<usize>>,
+        memo: HashMap<*const Node, Option<Cost>>,
         limit: usize,
     }
 
@@ -1097,7 +1109,7 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
             a.checked_add(b).filter(|&total| total <= self.limit)
         }
 
-        fn node(&mut self, n: &'a Node, depth: usize) -> Option<usize> {
+        fn node(&mut self, n: &'a Node, depth: usize) -> Option<Cost> {
             if depth > vectorcraft_doc::depth::MAX_DRAWN_DEPTH || self.limit == 0 {
                 return None;
             }
@@ -1107,17 +1119,19 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
             }
             self.memo.insert(key, None);
             let mut total = self.extra(n, depth, true)?;
-            total = self.add(total, 1)?;
+            total.own = self.add(total.own, 1)?;
             for child in n.children().into_iter().flatten() {
                 let cost = self.node(child, depth + 1)?;
-                total = self.add(total, cost)?;
+                total.own = self.add(total.own, cost.own)?;
+                total.expanded = self.add(total.expanded, cost.expanded)?;
             }
+            total.total().filter(|&cost| cost <= self.limit)?;
             self.memo.insert(key, Some(total));
             Some(total)
         }
 
-        fn extra(&mut self, n: &'a Node, depth: usize, nested: bool) -> Option<usize> {
-            let mut total = 0;
+        fn extra(&mut self, n: &'a Node, depth: usize, nested: bool) -> Option<Cost> {
+            let mut total = Cost::default();
             if let Some(mask) = n.extras().mask.as_ref() {
                 total = self.node(&mask.art, depth + 1)?;
             }
@@ -1125,27 +1139,52 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
                 NodeKind::SymbolInstance { symbol, xf } => {
                     if let Some(art) = self.symbols.get(symbol.as_str()).copied() {
                         let mut cost = self.node(art, depth + 1)?;
-                        // A nested instance's placement may be changed by its outer symbol.
-                        // Charge the published maximum slice growth, including repeated
-                        // nested references, without placing art or walking it for every map.
+                        // Nested placement can be changed by the outer symbol. Bound the
+                        // pieces of this symbol's own art, but not its already charged
+                        // nested symbol art: the 9-slice map places objects drawing symbol
+                        // art once, not once in each of the cells.
                         let sliced = if nested {
                             self.boxes.document().symbol_nine_slice(symbol).is_some()
                         } else {
                             self.boxes.slice_map(symbol, *xf).is_some()
                         };
                         if sliced {
-                            cost = cost.checked_mul(vectorcraft_doc::MAX_SLICE_GROWTH as usize)?;
+                            cost.own = cost.own.checked_mul(vectorcraft_doc::MAX_SLICE_GROWTH as usize)?;
                         }
-                        total = self.add(total, cost)?;
+                        total.expanded = self.add(total.expanded, cost.total()?)?;
                     }
                 }
                 NodeKind::Text(t) => {
                     for inline in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
                         if let Some(art) = self.symbols.get(inline.symbol.as_str()).copied() {
-                            let cost = self.node(art, depth + 1)?;
-                            total = self.add(total, cost)?;
+                            let cost = self.node(art, depth + 1)?.total()?;
+                            total.expanded = self.add(total.expanded, cost)?;
                         }
                     }
+                }
+                NodeKind::Blend { children, spec } => {
+                    // One intermediate step can contain art from both of its keys.
+                    // Count their expanded costs as well; the keys themselves are
+                    // already counted by the ordinary tree walk.
+                    for (pair, steps) in children.windows(2).zip(vectorcraft_doc::blend::blend_steps(children, spec)) {
+                        let a = self.node(&pair[0], depth + 1)?;
+                        let b = self.node(&pair[1], depth + 1)?;
+                        total.own = self.add(total.own, self.add(a.own, b.own)?.checked_mul(steps)?)?;
+                        total.expanded = self.add(total.expanded, self.add(a.expanded, b.expanded)?.checked_mul(steps)?)?;
+                    }
+                }
+                NodeKind::Repeat(r) => {
+                    // Count the source and nested live art for every retained copy.
+                    // The source's tree visits are accounted separately.
+                    let mut source = Cost { own: 1, expanded: 0 };
+                    for child in r.repeated() {
+                        let cost = self.node(child, depth + 1)?;
+                        source.own = self.add(source.own, cost.own)?;
+                        source.expanded = self.add(source.expanded, cost.expanded)?;
+                    }
+                    let copies = r.instances(Some(self.boxes.document()));
+                    total.own = self.add(total.own, source.own.checked_mul(copies)?)?;
+                    total.expanded = self.add(total.expanded, source.expanded.checked_mul(copies)?)?;
                 }
                 _ => {}
             }
@@ -1169,7 +1208,7 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
             *total = self.add(*total, images.len())?;
             let remaining = images.len() - images.partition_point(|&(index, _)| index < first);
             if remaining != 0 {
-                let extras = self.extra(n, depth, false)?;
+                let extras = self.extra(n, depth, false)?.total()?;
                 *total = self.add(*total, extras.checked_mul(remaining)?)?;
             }
             let clip = n.clipping_path_index();
@@ -1596,6 +1635,84 @@ mod flatten_budget_tests {
         let map = d.symbol_slice_map("sliced", xf).unwrap();
         assert!(map.most_placed(&d.symbols[0].art, &d) > 1);
         assert!(run(&mut d).unwrap_err().to_string().contains("object work"));
+    }
+
+    #[test]
+    fn legacy_ai_flattening_does_not_compound_slice_growth_for_nested_symbols() {
+        use craft_geom::shapes;
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::{Appearance, SymbolNineSlice};
+
+        let mut d = Document::new(50., 50.);
+        let layer = d.layers[0].id;
+        let xf = Affine::scale_non_uniform(2., 1.5);
+        for level in 0..4 {
+            let path = Node::path(
+                d.alloc_id(),
+                shapes::rectangle(Rect::new(0., 0., 20., 20.)),
+                Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.),
+            );
+            let mut art = vec![Arc::new(path)];
+            if level > 0 {
+                art.push(Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: format!("S{}", level - 1), xf })));
+            }
+            let group = Node::group(d.alloc_id(), art);
+            let name = format!("S{level}");
+            symbol(&mut d, &name, group);
+            d.set_symbol_nine_slice(&name, Some(SymbolNineSlice::default()));
+        }
+        let placed = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S3".into(), xf });
+        d.insert(Some(layer), 0, placed).unwrap();
+        let image = partial_image(&mut d, 10.);
+        d.insert(Some(layer), 1, image).unwrap();
+        assert!(d.symbol_slice_map("S3", xf).is_some());
+        let images = see_through_images(&d, SeeThrough::Flatten);
+        assert_eq!(images.len(), 1);
+        // 11 own objects across the four symbols, charged at most 28 each,
+        // plus the three structural visits. Growth is additive, not 28^4.
+        flatten_images("document.save", &mut d, &images, None, &mut FlattenBudget::new(311, 10_000)).unwrap();
+    }
+
+    #[test]
+    fn legacy_ai_flattening_counts_live_blend_and_repeat_copies() {
+        use craft_geom::shapes;
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, RepeatSpec};
+
+        for blend in [false, true] {
+            let mut d = Document::new(50., 50.);
+            let layer = d.layers[0].id;
+            let mut key = |x| {
+                Arc::new(Node::path(
+                    d.alloc_id(),
+                    shapes::rectangle(Rect::new(x, 10., x + 5., 15.)),
+                    Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.),
+                ))
+            };
+            let first = key(10.);
+            let kind = if blend {
+                NodeKind::Blend {
+                    children: vec![first, key(20.)],
+                    spec: Box::new(BlendSpec { spacing: BlendSpacing::Steps(10), ..Default::default() }),
+                }
+            } else {
+                NodeKind::Repeat(RepeatSpec::radial(vec![first], 10, Some(10.)))
+            };
+            let live = Node::new(d.alloc_id(), kind);
+            let image = partial_image(&mut d, 10.);
+            d.insert(Some(layer), 0, live).unwrap();
+            d.insert(Some(layer), 1, image).unwrap();
+            let images = see_through_images(&d, SeeThrough::Flatten);
+            assert_eq!(images.len(), 1);
+            // Both fit at five structural visits, but not after generated copies.
+            assert!(
+                flatten_images("document.save", &mut d.clone(), &images, None, &mut FlattenBudget::new(5, 10_000))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("object work")
+            );
+            flatten_images("document.save", &mut d, &images, None, &mut FlattenBudget::new(30, 10_000)).unwrap();
+        }
     }
 
     #[test]
