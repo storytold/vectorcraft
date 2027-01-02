@@ -50,7 +50,7 @@ impl Document {
     /// [`Document::retained_bytes`] both ways in one walk: what this document keeps that `other`
     /// doesn't share, and what `other` keeps that this one doesn't.
     pub fn retained_bytes_each(&self, other: &Document) -> (usize, usize) {
-        let compared = self.compare_bytes(other);
+        let compared = self.compare_bytes(other, false);
         (compared.old, compared.new)
     }
 
@@ -62,12 +62,13 @@ impl Document {
     /// the edits of a long run then gives what the run added, whatever the number of objects beside
     /// the ones it changed.
     pub fn added_bytes(&self, newer: &Document) -> usize {
-        let compared = self.compare_bytes(newer);
+        let compared = self.compare_bytes(newer, true);
         compared.new.saturating_sub(compared.copied)
     }
 
     /// What this document and `other` each keep that the other doesn't share, in one walk.
-    fn compare_bytes(&self, other: &Document) -> Compared {
+    /// [`Compared::copied`] is measured only with `growth`, since it compares names and values.
+    fn compare_bytes(&self, other: &Document, growth: bool) -> Compared {
         if std::ptr::eq(self, other) {
             return Compared::default();
         }
@@ -118,14 +119,16 @@ impl Document {
                 }
             }
         }
-        let mut copied = own + w.copied_lists + w.unplaced_copies();
+        let mut copied = if growth { own + w.copied_lists + w.unplaced_copies() } else { 0 };
         let ([mut old, mut new], [in_old, in_new], [rest_old, rest_new]) = (w.bytes, w.counted, w.unentered);
         old += in_old.bytes_besides(&in_new, rest_new.into_iter().flatten().map(Arc::as_ref));
         new += in_new.bytes_besides(&in_old, rest_old.into_iter().flatten().map(Arc::as_ref));
-        for (a, b) in self.collections(other).into_iter().zip(other.collections(self)) {
+        for (a, b) in self.collections(other, false).into_iter().zip(other.collections(self, growth)) {
             old += a.list + a.values;
             new += b.list + b.values;
-            copied += a.list.min(b.list) + if b.same_values { b.values } else { 0 };
+            if growth {
+                copied += b.list.saturating_sub(b.used.saturating_sub(a.used)) + if b.same_values { b.values } else { 0 };
+            }
         }
         Compared { old, new, copied }
     }
@@ -133,68 +136,85 @@ impl Document {
     /// The document-wide lists and settings, each collection on its own and in the same order for every
     /// document: a copy of the document copies those that aren't [`Shared`]; the shared ones count only
     /// when `newer` has its own, which an edit of them makes. The art of symbols, designs, patterns and
-    /// mounts is counted as nodes.
-    fn collections(&self, newer: &Document) -> Vec<Collection> {
-        fn names<T>(list: &Vec<T>, newer: &[T], name: impl Fn(&T) -> &String) -> Collection {
-            Collection {
-                list: vec_bytes(list),
-                values: list.iter().map(|t| name(t).capacity()).sum(),
-                same_values: list.iter().map(&name).eq(newer.iter().map(&name)),
-            }
+    /// mounts is counted as nodes. Names and values are compared with those of `newer` only with
+    /// `compare`.
+    fn collections(&self, newer: &Document, compare: bool) -> Vec<Collection> {
+        // A list whose places own `values` bytes.
+        fn list<T>(list: &Vec<T>, values: usize, same_values: bool) -> Collection {
+            Collection { list: vec_bytes(list), used: size_of_val(list.as_slice()), values, same_values }
         }
-        fn list<T>(list: &Vec<T>) -> Collection {
-            Collection { list: vec_bytes(list), values: 0, same_values: true }
+        fn setting(values: usize, same_values: bool) -> Collection {
+            Collection { list: 0, used: 0, values, same_values }
         }
-        fn values(values: usize, same_values: bool) -> Collection {
-            Collection { list: 0, values, same_values }
-        }
-        // `f` gives the bytes of the list itself and those of its values.
-        fn shared<T>(a: &Shared<T>, b: &Shared<T>, f: impl FnOnce(&T) -> (usize, usize)) -> Collection {
+        // `f` gives a list that is not shared.
+        fn shared<T>(a: &Shared<T>, b: &Shared<T>, f: impl FnOnce(&T) -> Collection) -> Collection {
             if Shared::ptr_eq(a, b) {
-                return values(0, true);
+                return setting(0, true);
             }
-            let (list, values) = f(a);
-            Collection { list: ALLOC + ARC + list, values, same_values: false }
+            let own = f(a);
+            Collection { list: ALLOC + ARC + own.list, ..own }
         }
+        let image_bytes = self.images.values().map(|b| 4 * size_of::<usize>() + size_of_val(b)).sum();
         let mut each = vec![
-            names(&self.symbols, &newer.symbols, |s| &s.name),
-            names(&self.graph_designs, &newer.graph_designs, |g| &g.name),
-            names(&self.patterns, &newer.patterns, |p| &p.name),
+            list(
+                &self.symbols,
+                self.symbols.iter().map(|s| s.name.capacity()).sum(),
+                compare && self.symbols.iter().map(|s| &s.name).eq(newer.symbols.iter().map(|s| &s.name)),
+            ),
+            list(
+                &self.graph_designs,
+                self.graph_designs.iter().map(|g| g.name.capacity()).sum(),
+                compare && self.graph_designs.iter().map(|g| &g.name).eq(newer.graph_designs.iter().map(|g| &g.name)),
+            ),
+            list(
+                &self.patterns,
+                self.patterns.iter().map(|p| p.name.capacity()).sum(),
+                compare && self.patterns.iter().map(|p| &p.name).eq(newer.patterns.iter().map(|p| &p.name)),
+            ),
+            list(
+                &self.mounted_art,
+                self.mounted_art.iter().map(|(_, owner)| json_bytes(owner)).sum(),
+                compare && self.mounted_art.iter().map(|(_, owner)| owner).eq(newer.mounted_art.iter().map(|(_, owner)| owner)),
+            ),
+            list(
+                &self.artboards,
+                self.artboards.iter().map(|a| a.name.capacity()).sum(),
+                compare && self.artboards.iter().map(|a| &a.name).eq(newer.artboards.iter().map(|a| &a.name)),
+            ),
+            list(&self.saved_guides, 0, true),
+            list(
+                &self.views,
+                self.views.iter().map(|v| v.name.capacity()).sum(),
+                compare && self.views.iter().map(|v| &v.name).eq(newer.views.iter().map(|v| &v.name)),
+            ),
+            list(&self.slices, self.slices.iter().map(slice_bytes).sum(), compare && self.slices == newer.slices),
+            list(
+                &self.assets,
+                self.assets.iter().map(|a| a.name.capacity() + vec_bytes(&a.nodes) + a.format_3d.as_ref().map_or(0, String::capacity)).sum(),
+                compare && self.assets == newer.assets,
+            ),
+            list(&self.text_threads, self.text_threads.iter().map(vec_bytes).sum(), compare && self.text_threads == newer.text_threads),
             Collection {
-                list: vec_bytes(&self.mounted_art),
-                values: self.mounted_art.iter().map(|(_, owner)| json_bytes(owner)).sum(),
-                same_values: self.mounted_art.iter().map(|(_, owner)| owner).eq(newer.mounted_art.iter().map(|(_, owner)| owner)),
-            },
-            names(&self.artboards, &newer.artboards, |a| &a.name),
-            list(&self.saved_guides),
-            list(&self.views),
-            list(&self.slices),
-            list(&self.assets),
-            Collection {
-                list: vec_bytes(&self.text_threads),
-                values: self.text_threads.iter().map(vec_bytes).sum(),
-                same_values: self.text_threads == newer.text_threads,
-            },
-            Collection {
-                list: self.images.values().map(|b| 4 * size_of::<usize>() + size_of_val(b)).sum(),
+                list: image_bytes,
+                used: image_bytes,
                 values: self.images.iter().map(|(k, b)| k.capacity() + b.mime.capacity()).sum(),
-                same_values: self.images.iter().map(|(k, b)| (k, &b.mime)).eq(newer.images.iter().map(|(k, b)| (k, &b.mime))),
+                same_values: compare && self.images.iter().map(|(k, b)| (k, &b.mime)).eq(newer.images.iter().map(|(k, b)| (k, &b.mime))),
             },
-            values(map_bytes(&self.export_settings), self.export_settings == newer.export_settings),
-            values(map_bytes(&self.extra), self.extra == newer.extra),
-            values(self.print_setup.as_ref().map_or(0, json_bytes), self.print_setup == newer.print_setup),
-            values(self.title.capacity(), self.title == newer.title),
+            setting(map_bytes(&self.export_settings), compare && self.export_settings == newer.export_settings),
+            setting(map_bytes(&self.extra), compare && self.extra == newer.extra),
+            setting(self.print_setup.as_ref().map_or(0, json_bytes), compare && self.print_setup == newer.print_setup),
+            setting(self.title.capacity(), compare && self.title == newer.title),
         ];
-        each.push(shared(&self.swatches, &newer.swatches, |s| (0, swatches_bytes(s))));
+        each.push(shared(&self.swatches, &newer.swatches, |s| setting(swatches_bytes(s), false)));
         each.push(shared(&self.swatch_groups, &newer.swatch_groups, |g| {
-            (vec_bytes(g), g.iter().map(|g: &SwatchGroup| g.name.capacity() + swatches_bytes(&g.swatches)).sum())
+            list(g, g.iter().map(|g: &SwatchGroup| g.name.capacity() + swatches_bytes(&g.swatches)).sum(), false)
         }));
         each.push(shared(&self.graphic_styles, &newer.graphic_styles, |g| {
-            (vec_bytes(g), g.iter().map(|g: &GraphicStyle| g.name.capacity() + appearance_heap_bytes(&g.appearance)).sum())
+            list(g, g.iter().map(|g: &GraphicStyle| g.name.capacity() + appearance_heap_bytes(&g.appearance)).sum(), false)
         }));
-        each.push(shared(&self.materials, &newer.materials, |m| (vec_bytes(m), m.iter().map(crate::MaterialPreset::heap_bytes).sum())));
+        each.push(shared(&self.materials, &newer.materials, |m| list(m, m.iter().map(crate::MaterialPreset::heap_bytes).sum(), false)));
         let styles =
-            |s: &Vec<TextStyleDef>| (vec_bytes(s), s.iter().map(|s| s.name.capacity() + map_bytes(&s.attrs) + map_bytes(&s.char_attrs)).sum());
+            |s: &Vec<TextStyleDef>| list(s, s.iter().map(|s| s.name.capacity() + map_bytes(&s.attrs) + map_bytes(&s.char_attrs)).sum(), false);
         each.push(shared(&self.char_styles, &newer.char_styles, styles));
         each.push(shared(&self.para_styles, &newer.para_styles, styles));
         each.push(shared(&self.composite_fonts, &newer.composite_fonts, |c| {
@@ -206,7 +226,7 @@ impl Document {
                 .iter()
                 .map(|f| f.name.capacity() + crate::CharClass::ALL.into_iter().map(|k| part(f.parts.get(k))).sum::<usize>() + custom(f))
                 .sum();
-            (vec_bytes(c), values)
+            list(c, values, false)
         }));
         each.push(shared(&self.kinsoku_sets, &newer.kinsoku_sets, |k| {
             let values = k
@@ -220,11 +240,11 @@ impl Document {
                         + s.inseparable.iter().map(String::capacity).sum::<usize>()
                 })
                 .sum();
-            (vec_bytes(k), values)
+            list(k, values, false)
         }));
-        each.push(shared(&self.mojikumi_sets, &newer.mojikumi_sets, |sets| (vec_bytes(sets), sets.iter().map(crate::MojikumiSet::heap_bytes).sum())));
+        each.push(shared(&self.mojikumi_sets, &newer.mojikumi_sets, |sets| list(sets, sets.iter().map(crate::MojikumiSet::heap_bytes).sum(), false)));
         each.push(shared(&self.saved_selections, &newer.saved_selections, |s| {
-            (vec_bytes(s), s.iter().map(|s: &SavedSelection| s.name.capacity() + vec_bytes(&s.objects)).sum())
+            list(s, s.iter().map(|s: &SavedSelection| s.name.capacity() + vec_bytes(&s.objects)).sum(), false)
         }));
         each.push(shared(&self.variables, &newer.variables, |v| {
             // Map entries: the key and value plus a share of the tree's nodes.
@@ -232,11 +252,12 @@ impl Document {
             let values = v.variables.iter().map(|v| v.name.capacity()).sum::<usize>()
                 + v.datasets.iter().map(|d| d.name.capacity() + d.values.keys().map(|k| entry + k.capacity() + 32).sum::<usize>()).sum::<usize>()
                 + v.bindings.values().map(|b| entry + 8 + b.iter().map(|s| entry + s.capacity()).sum::<usize>()).sum::<usize>();
-            (vec_bytes(&v.variables) + vec_bytes(&v.datasets), values)
+            let (variables, datasets) = (list(&v.variables, values, false), list(&v.datasets, 0, false));
+            Collection { list: variables.list + datasets.list, used: variables.used + datasets.used, ..variables }
         }));
-        each.push(shared(&self.unknown, &newer.unknown, |m| (0, map_bytes(m))));
+        each.push(shared(&self.unknown, &newer.unknown, |m| setting(map_bytes(m), false)));
         each.push(shared(&self.svg_source_ids, &newer.svg_source_ids, |ids| {
-            (vec_bytes(ids), ids.iter().map(|entry| entry.base.capacity() + entry.id.capacity()).sum())
+            list(ids, ids.iter().map(|entry| entry.base.capacity() + entry.id.capacity()).sum(), false)
         }));
         each
     }
@@ -244,11 +265,13 @@ impl Document {
 
 /// What one of the document's lists or settings keeps ([`Document::collections`]).
 struct Collection {
-    /// The bytes of the list's places.
+    /// The bytes of the list's places, with those it has to spare.
     list: usize,
+    /// The bytes of the places in use.
+    used: usize,
     /// The bytes of the names and values that the places own.
     values: usize,
-    /// Whether the other document has the same names and values.
+    /// Whether the other document was found to have the same names and values.
     same_values: bool,
 }
 
@@ -770,6 +793,12 @@ fn attrs_bytes(a: &crate::ObjectAttributes) -> usize {
         + a.tags.iter().map(|t| t.name.capacity() + t.value.capacity()).sum::<usize>()
 }
 
+/// The heap a slice's options own: their texts.
+fn slice_bytes(s: &crate::Slice) -> usize {
+    let o = &s.options;
+    [&o.name, &o.url, &o.target, &o.message, &o.alt, &o.text, &o.background].into_iter().map(String::capacity).sum()
+}
+
 /// A vector's buffer (not what its elements own).
 fn vec_bytes<T>(v: &Vec<T>) -> usize {
     if v.capacity() == 0 { 0 } else { ALLOC + v.capacity() * size_of::<T>() }
@@ -905,7 +934,7 @@ mod tests {
         let d = doc_with_rects(10);
         let copy = d.clone();
         // Only the document itself and its own lists: no node, no shared resource.
-        let own = size_of::<Document>() + ALLOC + ARC + d.collections(&d).iter().map(|c| c.list + c.values).sum::<usize>();
+        let own = size_of::<Document>() + ALLOC + ARC + d.collections(&d, false).iter().map(|c| c.list + c.values).sum::<usize>();
         assert_eq!(d.retained_bytes(&copy), own);
         assert_eq!(d.retained_bytes(&d), 0);
     }
@@ -1231,6 +1260,26 @@ mod tests {
         after.artboards[0].name = String::new();
         after.artboards[1].name = "y".repeat(10_000);
         assert_eq!(before.added_bytes(&after), 10_000);
+    }
+
+    /// An export asset counts with its name and the objects it lists, also when the list had a place to
+    /// spare for it, and a new name for it counts too.
+    #[test]
+    fn an_asset_in_a_spare_place_counts() {
+        let base = doc_with_rects(1).clone();
+        let with_places = |nodes: usize, name: &str| {
+            let mut d = base.clone();
+            d.assets = Vec::with_capacity(4);
+            if nodes > 0 {
+                d.assets.push(crate::ExportAsset { id: 1, name: name.into(), nodes: vec![NodeId(1); nodes], format_3d: None });
+            }
+            d
+        };
+        let (none, one, renamed) = (with_places(0, ""), with_places(1_000, "a"), with_places(1_000, "b"));
+        let values = 1 + ALLOC + 1_000 * size_of::<NodeId>();
+        assert_eq!(none.added_bytes(&one), size_of::<crate::ExportAsset>() + values);
+        assert_eq!(one.added_bytes(&renamed), values);
+        assert_eq!(one.added_bytes(&with_places(1_000, "a")), 0);
     }
 
     /// What an edit takes out of one list or setting hides nothing that it adds to another.
