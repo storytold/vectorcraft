@@ -1057,8 +1057,9 @@ fn plates_param(v: &Value) -> Option<[f32; 4]> {
 }
 
 /// Parse a gradient paint object (the `gradient` param of `paint.setFill`). Lossless for everything
-/// `vectorcraft_tools::params::gradient_params` writes.
-pub(crate) fn parse_gradient(g: &Value) -> Parsed<GradientPaint> {
+/// `vectorcraft_tools::params::gradient_params` writes, except an aspect past [`GradientGeom::ASPECT_RANGE`], which is
+/// held to that range. With `fits` (`fitGradient`) the gradient keeps such an aspect, as a gradient swatch does.
+pub(crate) fn parse_gradient(g: &Value, fits: bool) -> Parsed<GradientPaint> {
     if !g.is_object() {
         return Err("`gradient` must be an object".into());
     }
@@ -1078,7 +1079,8 @@ pub(crate) fn parse_gradient(g: &Value) -> Parsed<GradientPaint> {
     gp.angle = f64_or(g, "angle", 0.0);
     gp.swatch = swatch_name(g)?.map(str::to_string);
     let geom = GeomEdit::parse(g)?;
-    let aspect = geom.aspect.map(|a| aspect_for(kind, a)).transpose()?;
+    let given = g.get("aspect").and_then(Value::as_f64).map(|a| a / 100.0).filter(|a| fits && *a != 0.0);
+    let aspect = geom.aspect.map(|a| aspect_for(kind, given.unwrap_or(a))).transpose()?;
     if matches!(kind, GradientKind::Conic | GradientKind::Diamond) {
         no_focal(&geom)?;
     }
@@ -2728,6 +2730,27 @@ mod tests {
         let placed = place_paint(&Paint::Gradient(Box::new(paint)), &json!({"swatch": "Thin"}), Some(Rect::new(0.0, 0.0, 100.0, 100.0)));
         let Paint::Gradient(g) = placed else { panic!("a gradient") };
         assert_eq!(g.geom.expect("a placed gradient").aspect, 1000.0);
+    }
+
+    /// A gradient given to fit objects keeps an aspect ratio past the range of the aspect edits, as a swatch does.
+    #[test]
+    fn a_gradient_that_fits_objects_keeps_an_aspect_past_the_edit_range() {
+        let (least, most) = GradientGeom::ASPECT_RANGE.into_inner();
+        let vector = json!({"kind": "radial", "start": [0, 0], "end": [1, 0]});
+        for (gradient, percent, fitted, edited) in [
+            (json!({"kind": "radial"}), 100_000.0, 1000.0, most),
+            (vector.clone(), 100_000.0, 1000.0, most),
+            (vector.clone(), 0.1, 0.001, least),
+            (vector, 0.0, least, least),
+        ] {
+            let mut g = gradient;
+            g["aspect"] = json!(percent);
+            for (fits, want) in [(true, fitted), (false, edited)] {
+                let paint = parse_gradient(&g, fits).unwrap();
+                let aspect = paint.geom.or(paint.shape).expect("an ellipse").aspect;
+                assert!((aspect - want).abs() < 1e-9, "{g}, fits: {fits}: {aspect}, not {want}");
+            }
+        }
     }
 
     /// A gradient of `kind` with the vector `start` to `end` and `focal` in an ellipse that a file gives

@@ -711,14 +711,10 @@ mod tests {
         s.doc().unwrap().doc.node(id).and_then(|n| n.extras().connector)
     }
 
-    fn made(s: &mut Session, command: &str, p: Value) -> NodeId {
-        NodeId(s.execute(command, &p).unwrap()["id"].as_u64().unwrap())
-    }
-
     /// A curved connector from the right port of `left` to the left port of `right`.
     fn curve_between(s: &mut Session, left: NodeId, right: NodeId) -> NodeId {
         let ends = json!({"start": {"object": left.0, "port": "right"}, "end": {"object": right.0, "port": "left"}, "route": "curved"});
-        made(s, CREATE, ends)
+        NodeId(s.execute(CREATE, &ends).unwrap()["id"].as_u64().unwrap())
     }
 
     /// Replace with Top Object stretches a connector's curve with the boxes it joins, and keeps the stretched curve
@@ -727,9 +723,10 @@ mod tests {
     fn a_replacement_that_snaps_to_pixels_keeps_the_stretched_curve() {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 1000, "height": 1000})).unwrap();
-        let replaced = made(&mut s, "shape.rectangle", json!({"x": 500.3, "y": 500.4, "width": 400.6, "height": 300.7}));
+        let id_of = |reply: &Value| NodeId(reply["id"].as_u64().unwrap());
+        let replaced = id_of(&s.execute("shape.rectangle", &json!({"x": 500.3, "y": 500.4, "width": 400.6, "height": 300.7})).unwrap());
         let [left, right] = [(50, 50), (250, 350)].map(|(x, y)| {
-            let id = made(&mut s, "shape.rectangle", json!({"x": x, "y": y, "width": 60, "height": 60}));
+            let id = id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 60, "height": 60})).unwrap());
             Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().extras_mut().pixel_aligned = true;
             id
         });
@@ -739,7 +736,7 @@ mod tests {
             [anchors[0].h_out - anchors[0].p, anchors[1].h_in - anchors[1].p]
         };
         let before = handles(&s, wire);
-        let group = made(&mut s, "object.group", json!({"ids": [left.0, right.0, wire.0]}));
+        let group = id_of(&s.execute("object.group", &json!({"ids": [left.0, right.0, wire.0]})).unwrap());
         s.execute("select.set", &json!({"ids": [replaced.0, group.0]})).unwrap();
         let copy = ids_of(&s.execute("addon.arrange.replace", &json!({"fit": "bounds"})).unwrap()["ids"])[0];
 
@@ -760,11 +757,13 @@ mod tests {
     fn a_connector_pasted_into_a_compound_path_keeps_its_curve_without_the_compound_path_it_joined() {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 1000, "height": 1000})).unwrap();
-        let square = |s: &mut Session, x: u32, y: u32| made(s, "shape.rectangle", json!({"x": x, "y": y, "width": 60, "height": 60}));
+        let id_of = |reply: &Value| NodeId(reply["id"].as_u64().unwrap());
+        let square =
+            |s: &mut Session, x: u32, y: u32| id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 60, "height": 60})).unwrap());
         let compound = |s: &mut Session, x: u32, y: u32| {
             let squares = [square(s, x, y), square(s, x + 80, y)];
             s.execute("select.set", &json!({"ids": squares.map(|id| id.0)})).unwrap();
-            made(s, "object.compoundPath.make", json!({}))
+            id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap())
         };
         let (left, right) = (square(&mut s, 50, 50), compound(&mut s, 250, 350));
         let wire = curve_between(&mut s, left, right);

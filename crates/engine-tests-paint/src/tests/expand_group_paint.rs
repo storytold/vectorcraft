@@ -585,6 +585,18 @@ fn expand_outlines_type_in_a_compound_shape_that_3d_faces_read() {
     }
 }
 
+/// A 3D effect builds from the members of a compound shape without paint in their own paint, so Expand keeps type in
+/// two colors in one.
+#[test]
+fn expand_keeps_type_in_a_compound_shape_without_paint_under_a_3d_effect() {
+    let text = type_of_two_runs(101, Color::rgb8(0, 0, 255));
+    let mut shape = Node::group(NodeId(100), vec![Arc::new(text), square(102, 75.0, 75.0)]);
+    shape.extras_mut().compound_shape = true;
+    let mut s = in_3d_group(shape, "threeD.rotate");
+    s.select(|_, sel| sel.set([NodeId(101)])).unwrap();
+    stays_for_the_faces(&mut s, "object.expand", json!({}), "a compound shape without paint");
+}
+
 /// Under Rotate, Expand keeps type whose uneven scaling puts its stroke on a separate outline.
 /// Evenly scaled type keeps its stroke on the glyph path and expands.
 #[test]
@@ -1050,7 +1062,10 @@ fn expand_info_leaves_out_the_strokes_of_symbol_art_that_3d_faces_keep() {
 fn expand_info_counts_the_strokes_of_symbol_art_in_a_compound_shape_with_3d_faces() {
     for (compound, stroke) in [(false, false), (true, true)] {
         let mut shape = Node::group(NodeId(150), vec![dot(100, 60.0, 60.0), square(151, 80.0, 60.0)]);
-        shape.extras_mut().compound_shape = compound;
+        if compound {
+            shape.extras_mut().compound_shape = true;
+            shape.appearance = red_fill().into();
+        }
         let mut s = in_3d_group(shape, "threeD.extrude");
         s.select(|_, sel| sel.set([NodeId(100)])).unwrap();
         put_stroked_art(&mut s, true, true);

@@ -1459,11 +1459,30 @@ mod tests {
         .unwrap();
         s.execute("select.set", &json!({"ids": ids})).unwrap();
         s.execute("edit.copy", &json!({})).unwrap();
-        let mut d = (*s.doc().unwrap().doc).clone();
-        d.symbols.clear();
-        assert!(s.clipboard.check_added_masks(&d, true).is_ok());
-        d.patterns.clear();
-        assert!(s.clipboard.check_added_masks(&d, true).is_err());
+        let mut st = crate::DocState::new((*s.doc().unwrap().doc).clone(), None);
+        st.uid = s.doc().unwrap().uid;
+        Arc::make_mut(&mut st.doc).symbols.clear();
+        // For no copies of the objects, only the definitions count.
+        s.clipboard.check_paste_masks(&st, 0).unwrap();
+        Arc::make_mut(&mut st.doc).patterns.clear();
+        assert!(s.clipboard.check_paste_masks(&st, 0).is_err());
+    }
+
+    /// Another document gets only the definitions that the pasted objects use there, so the masks shared in the
+    /// others do not count. A paste that converts the colors copies the art of them all.
+    #[test]
+    fn a_paste_does_not_count_the_masks_of_definitions_it_leaves_behind() {
+        let (mut s, ..) = masked_compound(1, 1000);
+        let ids = add_definitions_with_the_first_mask(&mut s, 252);
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
+        let other = crate::DocState::new(Document::new(200.0, 100.0), None);
+        assert!(s.clipboard.check_paste_masks(&other, 1).is_err(), "the objects use the pattern and the symbol");
+        let mut unused = s.clipboard.clone();
+        unused.nodes.clear();
+        unused.check_paste_masks(&other, 1).expect("no object uses them");
+        unused.source_profiles = Some([vectorcraft_color::cms::DISPLAY_P3.into(), vectorcraft_color::cms::FOGRA51_CMYK.into()]);
+        assert!(unused.check_paste_masks(&other, 1).is_err(), "the paste converts the colors");
     }
 
     /// A paste that puts a pattern back in its document counts the mask that a pasted object and the
@@ -1476,10 +1495,11 @@ mod tests {
         s.execute("select.set", &json!({"ids": [painted, path]})).unwrap();
         s.execute("edit.copy", &json!({})).unwrap();
         assert_eq!((s.clipboard.shared_mask_objects, s.clipboard.shared_definition_masks), (0, MAX_COPIED_MASK_OBJECTS + 1));
-        let mut d = (*s.doc().unwrap().doc).clone();
-        assert!(s.clipboard.check_added_masks(&d, true).is_ok());
-        d.patterns.clear();
-        assert!(s.clipboard.check_added_masks(&d, true).is_err());
+        let mut st = crate::DocState::new((*s.doc().unwrap().doc).clone(), None);
+        st.uid = s.doc().unwrap().uid;
+        s.clipboard.check_paste_masks(&st, 1).unwrap();
+        Arc::make_mut(&mut st.doc).patterns.clear();
+        assert!(s.clipboard.check_paste_masks(&st, 1).is_err());
     }
 
     /// A copy read back from another app's clipboard gives each object a mask of its own, and still counts

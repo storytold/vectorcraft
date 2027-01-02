@@ -44,8 +44,8 @@ use vectorcraft_doc::source::{Source, SourceError};
 use vectorcraft_doc::source_icc::{InkSource, watch_inks_within};
 use vectorcraft_doc::swatches::{colorizes_transparency_with, is_process_black};
 use vectorcraft_doc::{
-    Appearance, ChangedMasks, ColorMode, DataValue, Document, GraySource, ImageBlob, ImageObject, LinkInfo, LinkedPixels, Node, NodeId, NodeKind,
-    PageBox, PlacedDocument, PlacementOptions, Selection, StoredPlace, StoredRoot,
+    Appearance, ChangedMasks, ColorMode, ColorProfiles, DataValue, Document, GraySource, ImageBlob, ImageObject, LinkInfo, LinkedPixels, Node,
+    NodeId, NodeKind, PageBox, PlacedDocument, PlacementOptions, Selection, StoredPlace, StoredRoot,
 };
 pub use vectorcraft_flatten::plates::with_brush_art;
 pub(super) use vectorcraft_flatten::plates::{document_plate_usage, mapped_plate_names, rename_image_plates, visit_plate_images};
@@ -2617,6 +2617,25 @@ pub(crate) fn with_previews_apart(d: &Document) -> Cow<'_, Document> {
         Cow::Owned(apart) => Some(apart),
     };
     Cow::Owned(apart.unwrap_or(current))
+}
+
+/// [`with_previews_apart`] of `d`, a library document with art from a document that draws through `profiles`
+/// ([`super::colormgmt::effective_profiles`]): the previews have the colors that the art has there. `d` keeps its
+/// own profiles.
+pub(crate) fn with_source_previews_apart<'a>(d: &'a Document, profiles: &[String; 2]) -> Cow<'a, Document> {
+    if super::colormgmt::effective_profiles(d) == *profiles {
+        return with_previews_apart(d);
+    }
+    let [rgb, cmyk] = profiles.clone().map(Some);
+    let mut source = d.clone();
+    source.color_profiles = ColorProfiles { rgb, cmyk };
+    match with_previews_apart(&source) {
+        Cow::Borrowed(_) => Cow::Borrowed(d),
+        Cow::Owned(mut apart) => {
+            apart.color_profiles = d.color_profiles.clone();
+            Cow::Owned(apart)
+        }
+    }
 }
 
 /// The two previews that [`previews_through_both`] made of an image.
@@ -9716,6 +9735,14 @@ mod tests {
         assert_eq!((first.len(), count), (2, 1), "one preview through each profile");
         assert_ne!(first[0], first[1], "the profiles show the ink in different colors");
         assert_eq!(made(&d), (first.clone(), 0), "the next copy");
+
+        // A library document has none of the profiles, and its previews the colors of the document its art is from.
+        let source = crate::cmd::colormgmt::effective_profiles(&d);
+        let mut library = d.clone();
+        library.color_profiles = ColorProfiles::default();
+        let stored = with_source_previews_apart(&library, &source);
+        assert_eq!(stored.images.values().map(|b| b.proxy.clone().expect("a preview")).collect::<Vec<_>>(), first);
+        assert_eq!(stored.color_profiles, ColorProfiles::default());
 
         d.color_profiles.cmyk = Some(cms::DEVICE_CMYK.into());
         let (other, count) = made(&d);

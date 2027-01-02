@@ -6,7 +6,6 @@ use std::collections::{BTreeSet, HashSet};
 use craft_geom::{Rect, shapes};
 use serde_json::Value;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_flatten::expand::only_shapes;
 use vectorcraft_render::effects;
 
 use super::effectcmd::{FacesAround, held_by_faces};
@@ -18,6 +17,17 @@ use super::{EngineError, Result};
 /// when they left them all.
 const FACES_STAY: &str = "Some objects were left as they are because replacing them would change what a 3D effect around them draws \
      (expand the appearance of the object with that effect first)";
+
+/// Does a 3D effect build from the area of the members of `n`, in the paint of `n`? It does for a compound path and
+/// for a compound shape that paints. A compound shape without paint gives it the members in their own paint.
+fn joins_members(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Compound { .. }) || n.is_compound_shape() && n.appearance.items.iter().any(effects::paints)
+}
+
+/// Does object `l` of `d` only give a 3D effect around it a shape, in an object that [`joins_members`]?
+fn only_shapes(d: &Document, l: &Node) -> bool {
+    d.ancestry(l.id).unwrap_or_default().into_iter().filter(|id| *id != l.id).any(|id| d.node(id).is_some_and(joins_members))
+}
 
 /// The paths and type found so far that stay as they are to keep the faces of the 3D effects around them.
 #[derive(Default)]
@@ -181,7 +191,7 @@ impl Unexpanded {
                 if n.is_compound_shape() {
                     self.add_path(d, n, place, faces);
                     // `d` does not hold the art, so [`only_shapes`] can't tell that its members only give shapes.
-                    if at.is_some() {
+                    if at.is_some() && joins_members(n) {
                         return;
                     }
                 }
