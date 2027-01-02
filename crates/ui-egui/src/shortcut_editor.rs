@@ -2545,8 +2545,8 @@ fn ask_text_file(
         if let Some(again) = crate::io::save::portal_ask_again(app, &answer, &path) {
             return Ok(ask_text_file(app, Some(picked), again, km, set, page));
         }
-        let there = std::path::Path::new(&path).exists();
-        crate::io::save::replaces_found(app, &answer, &path, there, move |app, path| {
+        let there = || std::path::Path::new(&path).exists();
+        crate::io::save::replaces_found(app, &answer, &path, true, there, move |app, path| {
             let write = move |app: &mut VectorcraftApp, path: &str| write_text_file(app, &km, &set, picked, page, Some(path.to_string()));
             crate::io::save::write_asking(app, path, write, |_, _, saved| Ok(saved))
         })

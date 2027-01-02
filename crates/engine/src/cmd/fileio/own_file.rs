@@ -260,6 +260,16 @@ struct Written {
     file: Option<OwnFile>,
 }
 
+impl Written {
+    /// Makes `file` the newest version → its place.
+    fn set(&mut self, file: OwnFile) -> u64 {
+        self.newest += 1;
+        self.at = self.newest;
+        self.file = Some(file);
+        self.at
+    }
+}
+
 impl OwnFileCell {
     /// The version it holds: the one read or the one written, whichever came later.
     pub fn get(&self) -> Option<OwnFile> {
@@ -267,12 +277,22 @@ impl OwnFileCell {
         if written.at > self.read.0 { written.file.clone() } else { self.read.1.clone() }
     }
 
-    /// Records the version that was written, for the document and for each copy and write that shares it.
-    pub fn set(&self, file: OwnFile) {
+    /// The place of the newest version, read or written, in the order of the versions.
+    pub fn newest(&self) -> u64 {
+        self.written.lock().unwrap_or_else(PoisonError::into_inner).newest
+    }
+
+    /// Records the version that was written, for the document and for each copy and write that shares it → its place in the
+    /// order of the versions.
+    pub fn set(&self, file: OwnFile) -> u64 {
+        self.written.lock().unwrap_or_else(PoisonError::into_inner).set(file)
+    }
+
+    /// [`Self::set`] while the version at `place` is the newest one. `None` when another one was read or written since,
+    /// which stays the newest.
+    pub fn set_after(&self, place: u64, file: OwnFile) -> Option<u64> {
         let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
-        written.newest += 1;
-        written.at = written.newest;
-        written.file = Some(file);
+        (written.newest == place).then(|| written.set(file))
     }
 
     /// Records the version that the document's art was read from, for this document alone.
@@ -402,30 +422,60 @@ pub fn comparing_own_file<T>(file: Option<OwnFile>, path: &str, write: impl FnOn
 /// The writer keeps both versions on disk, beside the destination when possible, and names them in the error.
 /// This also applies to the apps' own writers. The writer leaves a read-only file as it is
 /// ([`super::refuse_read_only`]). Under [`comparing_own_file`] it keeps a version that another program wrote.
+/// It writes nothing while a background job given up on can still replace the file ([`super::WriteJob::give_up`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let name = path.to_string_lossy();
-    if may_replace(&name).map_err(std::io::Error::other)? {
-        return super::write_file_with(&name, &mut |w| w.write_all(bytes)).map_err(std::io::Error::other);
+    // A document's own file has a name that is UTF-8.
+    if let Some(name) = path.to_str()
+        && may_replace(name).map_err(std::io::Error::other)?
+    {
+        return super::write_file_with(name, &mut |w| w.write_all(bytes)).map_err(std::io::Error::other);
     }
-    let writable = || super::access::refuse_read_only_file(&name, path).map_err(std::io::Error::other);
+    let begun = super::unended::begin(path)?;
+    let writable = || super::access::refuse_read_only_file(&path.to_string_lossy(), path).map_err(std::io::Error::other);
     writable()?;
-    vectorcraft_format::write_atomic_with_check(path, |f| std::io::Write::write_all(f, bytes), writable)
+    let copied = std::cell::Cell::new(None);
+    let before_replace = BeforeReplace::new(writable, false, &copied, &begun);
+    vectorcraft_format::write_atomic_with_check(path, |f| std::io::Write::write_all(f, bytes), before_replace)
 }
 
 /// The last `check` of a write, whose path leads or led to the document's own file when `own`
-/// ([`may_replace`]), and the metadata of that file once the content is `copied` into it.
+/// ([`may_replace`]), and the metadata of that file once the content is `copied` into it. After that check,
+/// `begun` notes the file that the writer replaces ([`super::unended::BegunWrite::goes_to`]), and the open file that it
+/// copies the content into ([`super::unended::BegunWrite::writes_into`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct BeforeReplace<'a, C> {
-    pub(super) check: C,
-    pub(super) own: bool,
-    pub(super) copied: &'a std::cell::Cell<Option<std::fs::Metadata>>,
+    check: C,
+    own: bool,
+    copied: &'a std::cell::Cell<Option<std::fs::Metadata>>,
+    begun: &'a super::unended::BegunWrite,
+    target: RefCell<std::path::PathBuf>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a, C> BeforeReplace<'a, C> {
+    pub(super) fn new(check: C, own: bool, copied: &'a std::cell::Cell<Option<std::fs::Metadata>>, begun: &'a super::unended::BegunWrite) -> Self {
+        Self { check, own, copied, begun, target: RefCell::default() }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<C: Fn() -> std::io::Result<()>> vectorcraft_format::Replacing for BeforeReplace<'_, C> {
+    fn resolved(&self, target: &std::path::Path) {
+        self.target.replace(target.to_path_buf());
+    }
+
     fn check(&self) -> std::io::Result<()> {
-        (self.check)()
+        (self.check)()?;
+        self.begun.goes_to(&self.target.borrow())
+    }
+
+    fn writes_into(&self, destination: &std::fs::File) -> std::io::Result<()> {
+        self.begun.writes_into(destination)
+    }
+
+    fn created(&self, destination: &std::fs::File) {
+        self.begun.created(destination);
     }
 
     fn copied(&self, destination: &std::fs::File) {
@@ -482,10 +532,13 @@ pub(crate) fn will_write_beside<'a>(paths: impl IntoIterator<Item = &'a str>) {
 pub(crate) fn will_write_beside<'a>(_: impl IntoIterator<Item = &'a str>) {}
 
 /// Refuses to write the files at `paths`, before the first of them is written, when one of them is read-only
-/// ([`super::refuse_read_only`]), or leads to the file of [`over_own_file_at`] and another program changed it
-/// ([`may_replace`]).
+/// ([`super::refuse_read_only`]), leads to the file of [`over_own_file_at`] and another program changed it, or
+/// leads to a file that a background job given up on can still replace ([`may_replace`]).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn check_replaceable<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+pub fn check_replaceable<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    let paths: Vec<&str> = paths.into_iter().collect();
+    // All of them before the first one is looked up.
+    paths.iter().try_for_each(|path| super::unended::refuse_named(path))?;
     paths.into_iter().try_for_each(|path| {
         super::refuse_read_only(path)?;
         may_replace(path).map(drop)
@@ -494,7 +547,7 @@ pub(crate) fn check_replaceable<'a>(paths: impl IntoIterator<Item = &'a str>) ->
 
 /// The web replaces no files.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn check_replaceable<'a>(_: impl IntoIterator<Item = &'a str>) -> Result<()> {
+pub fn check_replaceable<'a>(_: impl IntoIterator<Item = &'a str>) -> Result<()> {
     Ok(())
 }
 
@@ -514,9 +567,11 @@ fn over_own_file(s: &mut Session, write: impl FnOnce(&mut Session) -> Result<Val
 }
 
 /// Whether `path` leads to the file of [`over_own_file_at`], or did earlier in the command; an error when
-/// another program changed the file at `path`.
+/// another program changed the file at `path`, and while a background job given up on can still replace it
+/// ([`super::unended::refuse_unended`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn may_replace(path: &str) -> Result<bool> {
+    super::unended::refuse_unended(path)?;
     let file = WRITING.with_borrow_mut(|writing| writing.as_mut().and_then(|writing| writing.replaceable(path)));
     let Some(file) = file else { return Ok(false) };
     file.check_at(path)?;
@@ -1093,7 +1148,8 @@ mod tests {
         let (_, placed) = comparing_own_file(OwnFile::now(&path), &path, || {
             let copied = std::cell::Cell::new(None);
             std::fs::write(&path, b"theirs").unwrap();
-            BeforeReplace { check: || Ok(()), own: true, copied: &copied }.copied(&std::fs::File::open(&path).unwrap());
+            let begun = super::super::unended::begin(std::path::Path::new(&path)).unwrap();
+            BeforeReplace::new(|| Ok(()), true, &copied, &begun).copied(&std::fs::File::open(&path).unwrap());
             replaced(&path, &copied.take().unwrap(), <sha2::Sha256 as sha2::Digest>::digest(b"ours..").into());
         });
         assert!(placed.unwrap().changed());

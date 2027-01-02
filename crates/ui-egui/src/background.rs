@@ -10,17 +10,23 @@
 //! ([`answers_client`]), and while an action records the work is done before the command returns, so its step keeps
 //! its place.
 //!
+//! Recovery copies, the formats of the clipboard and prints run here too, each kind on a lane of its own ([`Track`]): no
+//! save or export waits for them. A save or an export that was canceled and whose write does not end is given up on after
+//! [`CANCEL_WAIT`] seconds. The work behind it goes on then, but nothing else writes the file that it can still replace
+//! ([`WriteJob::give_up`]).
+//!
 //! It needs a thread-safe writer from the host ([`crate::Services::write_shared`], desktop);
 //! without one (the web, which downloads) the work runs at once, as with the preference off.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_engine::DocState;
-use vectorcraft_engine::cmd::fileio::{self, progress::Progress};
+use vectorcraft_engine::cmd::fileio::{self, WriteJob, progress::Progress};
 use vectorcraft_engine::file_access::ScopeHandle;
 #[cfg(not(target_arch = "wasm32"))]
 use vectorcraft_engine::font_install::Cancel;
@@ -45,8 +51,81 @@ type Work = Box<dyn FnOnce(Writer) -> Result<Value, String> + Send>;
 /// Applies a result on the UI thread (document state, status, recent files) → the command result.
 type Then = Box<dyn FnOnce(&mut VectorcraftApp, Result<Value, String>) -> Result<Value, String>>;
 
+/// Takes in, on the UI thread, the result of a save that the app had given up on ([`give_up`]).
+type Late = Box<dyn FnOnce(&mut VectorcraftApp, &Result<Value, String>)>;
+
 /// A job's id and the work's result, back from the worker.
 type Done = (u64, Result<Value, String>);
+
+/// Where the results of the jobs arrive.
+struct Results {
+    sender: Sender<Done>,
+    receiver: Receiver<Done>,
+    /// Those taken from the receiver that were not applied yet, before the ones still in it.
+    taken: VecDeque<Done>,
+}
+
+impl Default for Results {
+    fn default() -> Self {
+        let (sender, receiver) = channel();
+        Self { sender, receiver, taken: VecDeque::new() }
+    }
+}
+
+impl Results {
+    /// Takes the next result that arrived.
+    fn take_next(&mut self) -> Option<Done> {
+        self.taken.pop_front().or_else(|| self.receiver.try_recv().ok())
+    }
+
+    /// [`Self::take_next`], waiting for it for at most `limit` seconds, or until it arrives.
+    fn wait_next(&mut self, limit: Option<f64>) -> Option<Done> {
+        if let Some(done) = self.take_next() {
+            return Some(done);
+        }
+        if limit.is_some_and(|left| left <= 0.0) {
+            return None;
+        }
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(waiting) = ON_WAIT.with_borrow_mut(Option::take) {
+            waiting();
+        }
+        match limit {
+            // A clock that stands still does not turn this into a busy loop.
+            Some(left) => self.receiver.recv_timeout(Duration::from_secs_f64(left.clamp(0.001, CANCEL_WAIT))).ok(),
+            None => self.receiver.recv().ok(),
+        }
+    }
+
+    /// Whether the result of job `id` arrived.
+    fn has(&mut self, id: u64) -> bool {
+        self.taken.extend(self.receiver.try_iter());
+        self.taken.iter().any(|(done, _)| *done == id)
+    }
+}
+
+/// Sends the result of job `id`. A job that is dropped without one has failed.
+struct Report {
+    id: u64,
+    results: Option<Sender<Done>>,
+}
+
+impl Report {
+    fn send(mut self, r: Result<Value, String>) {
+        if let Some(results) = self.results.take() {
+            // The app may have quit meanwhile: nothing to hand it to.
+            let _ = results.send((self.id, r));
+        }
+    }
+}
+
+impl Drop for Report {
+    fn drop(&mut self) {
+        if let Some(results) = self.results.take() {
+            let _ = results.send((self.id, Err(WORKER_STOPPED.into())));
+        }
+    }
+}
 
 /// Work waiting on a [`Lane`].
 type Task = Box<dyn FnOnce(&Lane) + Send>;
@@ -103,14 +182,21 @@ impl Lane {
         }
     }
 
+    /// Takes the tasks that wait if `take` allows it. The lane starts no task while this checks.
+    fn take_waiting(&self, take: impl FnOnce() -> bool) -> Option<VecDeque<Task>> {
+        let mut state = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        take().then(|| std::mem::take(&mut state.queue))
+    }
+
     /// Rechecks waiters' predicates after a task publishes a result.
     pub(crate) fn notify(&self) {
         let _state = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
         self.shared.changed.notify_all();
     }
 
-    /// Checks for a result until one arrives or the drainer stops. A task that publishes a result
+    /// Tests: checks for a result until one arrives or the drainer stops. A task that publishes a result
     /// calls [`Self::notify`] after publication.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn wait_for<T>(&self, mut result: impl FnMut() -> Option<T>) -> Option<T> {
         let shared = &self.shared;
         let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -121,7 +207,6 @@ impl Lane {
             if !state.running {
                 return None;
             }
-            #[cfg(any(test, feature = "testing"))]
             if let Some(waiting) = ON_WAIT.with_borrow_mut(Option::take) {
                 waiting();
             }
@@ -131,8 +216,8 @@ impl Lane {
 }
 
 /// The job that drains a [`Lane`]. When the host drops the job without running it (a thread that could not
-/// be started), the lane is drained where the job is dropped. When a task panics, the lane is marked idle, so
-/// the next push starts a new drain.
+/// be started), the lane is drained where the job is dropped. When a task panics, the tasks behind it are
+/// dropped and the lane is marked idle, so the next push starts a new drain.
 struct Drainer {
     /// The lane, until the job runs.
     lane: Option<Lane>,
@@ -154,14 +239,14 @@ impl Drop for Drainer {
     }
 }
 
-/// [`drain`], marking the lane idle when a task panics.
+/// [`drain`], stopping the lane when a task panics.
 fn drain_guarded(lane: &Lane) {
     let mut idle = Idle { shared: &lane.shared, armed: true };
     drain(lane);
     idle.armed = false;
 }
 
-/// Marks the lane idle when a task panics out of [`drain`].
+/// Marks the lane idle when a task panics out of [`drain`], and drops the tasks behind it.
 struct Idle<'a> {
     shared: &'a SharedLane,
     armed: bool,
@@ -172,7 +257,11 @@ impl Drop for Idle<'_> {
         if self.armed {
             let mut state = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.running = false;
+            let waiting = std::mem::take(&mut state.queue);
             self.shared.changed.notify_all();
+            drop(state);
+            // A task that is dropped can report that it failed: the lane is free by then.
+            drop(waiting);
         }
     }
 }
@@ -196,6 +285,32 @@ fn drain(lane: &Lane) {
     }
 }
 
+/// What the jobs of one lane do. They run one at a time, in the order they were started, and wait for no job of another
+/// track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Track {
+    /// A save, an export or a package: it writes the files the user asked for.
+    Files,
+    /// A copy for Data Recovery.
+    Recovery,
+    /// The formats of a copy for the clipboard.
+    Clipboard,
+    /// A print.
+    Print,
+}
+
+impl Track {
+    /// The name of the host's job that runs the lane.
+    fn job_name(self) -> &'static str {
+        match self {
+            Self::Files => "vectorcraft-save",
+            Self::Recovery => "vectorcraft-recovery",
+            Self::Clipboard => "vectorcraft-clipboard",
+            Self::Print => "vectorcraft-print",
+        }
+    }
+}
+
 /// What a job that shows in the progress window does: its Cancel and Continue in Background act on
 /// the jobs of its kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,6 +324,9 @@ pub enum Kind {
 /// A job in progress.
 pub struct Job {
     id: u64,
+    track: Track,
+    /// The files that its work writes, as the engine's writers know them.
+    writes: WriteJob,
     /// What the job does, for the progress window and its commands.
     pub kind: Kind,
     /// What the status bar and `ui.inspect` show ("Saving Poster.vectorcraft"); empty for work they
@@ -241,6 +359,26 @@ pub struct Job {
     /// The document whose own file it writes without being a save to it ([`Background::writes_own_file`]).
     over_own: Option<u64>,
     then: Then,
+    /// Takes its result in when that comes after the app gave up on it ([`Background::note_late`]).
+    late: Option<Late>,
+}
+
+/// A canceled save or export that the app gave up on ([`give_up`]), until its work ends.
+struct GivenUp {
+    id: u64,
+    /// [`export_progress::now`] when it started.
+    started: f64,
+    late: Option<Late>,
+}
+
+/// The canceled job that writes files now.
+#[derive(Clone, Copy)]
+struct Ending {
+    id: u64,
+    /// How many files it had begun to write ([`WriteJob::begun`]).
+    begun: u64,
+    /// [`export_progress::now`] when that was seen first.
+    since: f64,
 }
 
 impl Job {
@@ -254,12 +392,12 @@ impl Job {
     }
 }
 
-/// The jobs a queued save or export has to follow.
+/// The saves and exports a queued one has to follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Waits {
-    /// The jobs that read its own document.
+    /// Those that read its own document.
     Document,
-    /// Every job.
+    /// Every one.
     All,
 }
 
@@ -301,7 +439,7 @@ struct Queued {
     start: Start,
 }
 
-/// The lane the work runs on and the jobs it has not finished.
+/// The lanes the work runs on and the jobs it has not finished.
 #[derive(Default)]
 pub struct Background {
     /// The saves and exports that wait for jobs in progress, in the order they were asked for.
@@ -312,12 +450,22 @@ pub struct Background {
     /// The queued work that is starting was asked for before the action that records now: the files it
     /// writes are not steps of it.
     pub(crate) unrecorded: bool,
-    /// The results' channel, made with the first job.
-    results: Option<(Sender<Done>, Receiver<Done>)>,
+    results: Results,
+    /// Runs the saves, exports and packages ([`Track::Files`]).
     lane: Lane,
-    /// Jobs in the order they were started (the lane runs them in that order).
+    /// Runs the copies for Data Recovery.
+    recovery_lane: Lane,
+    /// Makes the formats for the clipboard.
+    clipboard_lane: Lane,
+    /// Sends pages to printers.
+    print_lane: Lane,
+    /// Jobs in the order they were started (each lane runs its own in that order).
     pub jobs: Vec<Job>,
     next_id: u64,
+    /// The first of the jobs that write files, while it is canceled and has not ended.
+    ending: Option<Ending>,
+    /// The canceled saves and exports given up on whose work has not ended.
+    given_up: Vec<GivenUp>,
     /// The [`Queued::id`] of the work asked for last that waits or waited in the queue.
     #[cfg(not(target_arch = "wasm32"))]
     last_queued: u64,
@@ -371,19 +519,55 @@ pub(crate) type Lookup = Box<dyn FnOnce(&mut VectorcraftApp) + Send>;
 pub(crate) type Lost = Box<dyn FnOnce(&mut VectorcraftApp)>;
 
 impl Background {
-    /// Is a job reading document `uid` still running, or a save or an export of it queued?
+    /// The lane that runs the jobs of `track`.
+    fn lane_of(&self, track: Track) -> &Lane {
+        match track {
+            Track::Files => &self.lane,
+            Track::Recovery => &self.recovery_lane,
+            Track::Clipboard => &self.clipboard_lane,
+            Track::Print => &self.print_lane,
+        }
+    }
+
+    /// The saves, exports and packages in progress, in the order they were started.
+    fn file_jobs(&self) -> impl Iterator<Item = &Job> {
+        self.jobs.iter().filter(|j| j.track == Track::Files)
+    }
+
+    /// Is a save, an export or a package in progress?
+    fn writes_files(&self) -> bool {
+        self.file_jobs().next().is_some()
+    }
+
+    /// Is a save, an export or a package in progress or queued?
+    pub(crate) fn files_pending(&self) -> bool {
+        self.writes_files() || !self.queue.is_empty()
+    }
+
+    /// Is a save of document `uid` still running, or a save or an export of it queued?
     pub fn busy_with(&self, uid: u64) -> bool {
         self.running_for(uid) || self.queue.iter().any(|q| q.doc == uid)
     }
 
     /// Is a file of document `uid`, an export's or a package's too, still being written or queued?
     pub(crate) fn writes_for(&self, uid: u64) -> bool {
-        self.busy_with(uid) || self.jobs.iter().any(|j| j.owner == Some(uid))
+        self.busy_with(uid) || self.file_jobs().any(|j| j.owner == Some(uid))
     }
 
-    /// Is a job reading document `uid` still running?
+    /// Is a job that writes files and reads document `uid` still running?
     pub(crate) fn running_for(&self, uid: u64) -> bool {
-        self.jobs.iter().any(|j| j.doc == Some(uid))
+        self.file_jobs().any(|j| j.doc == Some(uid))
+    }
+
+    /// Is a job started for document `uid`, a recovery copy, a print or the clipboard's formats too, still running, or a
+    /// save or an export of it queued? The document does not close meanwhile.
+    pub(crate) fn holds_close_of(&self, uid: u64) -> bool {
+        self.writes_for(uid) || self.jobs.iter().any(|j| j.owner == Some(uid))
+    }
+
+    /// Is a save or a recovery copy of document `uid` still running? No other copy of it is started meanwhile.
+    pub(crate) fn holds_copies_of(&self, uid: u64) -> bool {
+        self.jobs.iter().any(|j| j.doc == Some(uid) && matches!(j.track, Track::Files | Track::Recovery))
     }
 
     /// Is the write of document `uid`'s save flow running?
@@ -406,6 +590,15 @@ impl Background {
     pub(crate) fn note_over_own(&mut self, uid: u64) {
         if let Some(job) = self.jobs.last_mut() {
             job.over_own = Some(uid);
+        }
+    }
+
+    /// Has `late` take in the result of the last job started when that comes after the app gave up on the job. Its [`Then`]
+    /// has run by then, for a canceled job.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn note_late(&mut self, late: impl FnOnce(&mut VectorcraftApp, &Result<Value, String>) + 'static) {
+        if let Some(job) = self.jobs.last_mut() {
+            job.late = Some(Box::new(late));
         }
     }
 
@@ -515,20 +708,29 @@ impl Background {
         }
     }
 
-    /// When the oldest job in progress started ([`export_progress::now`]). With no job and nothing queued, when the
-    /// oldest work that Quit also waits for ([`look_up_to_the_end`]) did.
+    /// When the oldest save, export or package in progress started ([`export_progress::now`]). With none of them in
+    /// progress or queued, when the oldest of the other work that Quit waits for did: the other jobs, the saves and
+    /// exports given up on, and what [`look_up_to_the_end`] started.
     pub(crate) fn oldest(&self) -> Option<f64> {
-        let oldest = self.jobs.iter().map(|j| j.started).reduce(f64::min);
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.queue.is_empty() {
-            return oldest.or_else(|| self.awaited.iter().map(|lookup| lookup.started).reduce(f64::min));
+        let files = self.file_jobs().map(|j| j.started).reduce(f64::min);
+        if files.is_some() || !self.queue.is_empty() {
+            return files;
         }
-        oldest
+        let others = self.jobs.iter().map(|j| j.started).chain(self.given_up.iter().map(|g| g.started));
+        #[cfg(not(target_arch = "wasm32"))]
+        let others = others.chain(self.awaited.iter().map(|lookup| lookup.started));
+        others.reduce(f64::min)
     }
 
-    /// Is no job running, nothing queued and no work started with [`look_up_to_the_end`] running?
+    /// Is no job running, nothing queued, no save or export given up on still writing and no work started with
+    /// [`look_up_to_the_end`] running?
     pub(crate) fn idle(&self) -> bool {
-        self.jobs.is_empty() && self.queue.is_empty() && !self.awaits()
+        self.writes_nothing() && !self.awaits()
+    }
+
+    /// Is no job running, nothing queued and no save or export given up on still writing?
+    fn writes_nothing(&self) -> bool {
+        self.jobs.is_empty() && self.queue.is_empty() && self.given_up.is_empty()
     }
 
     /// Is work started with [`look_up_to_the_end`] running?
@@ -545,7 +747,7 @@ impl Background {
 
     /// Is work started with [`look_up_to_the_end`] all that Quit still waits for?
     pub(crate) fn only_awaits(&self) -> bool {
-        self.jobs.is_empty() && self.queue.is_empty() && self.awaits()
+        self.writes_nothing() && self.awaits()
     }
 
     /// The labels of the saves and exports that wait in the queue.
@@ -597,6 +799,20 @@ impl Background {
         self.jobs.iter().any(|j| j.kind == kind && j.progress.is_some() && !j.cancelled()) || self.queue.iter().any(|q| q.kind == kind)
     }
 
+    /// The job that writes files now when it is canceled, and how many seconds are left until the app gives up on it. Its
+    /// [`CANCEL_WAIT`] starts when it is seen here first (`now`, [`export_progress::now`]), and again with each file that it
+    /// begins to write: the files of an export that belong together are all written once the first is.
+    fn canceled(&mut self, now: f64) -> Option<(Ending, f64)> {
+        let job = self.file_jobs().next().filter(|j| j.cancelled()).map(|j| (j.id, j.writes.begun()));
+        let Some((id, begun)) = job else {
+            self.ending = None;
+            return None;
+        };
+        let ending = self.ending.filter(|e| (e.id, e.begun) == (id, begun)).unwrap_or(Ending { id, begun, since: now });
+        self.ending = Some(ending);
+        Some((ending, CANCEL_WAIT - (now - ending.since)))
+    }
+
     fn cancel(&mut self, kind: Kind) -> usize {
         let mut n = 0;
         for p in self.jobs.iter().filter(|j| j.kind == kind && !j.cancelled()).filter_map(|j| j.progress.as_ref()) {
@@ -628,7 +844,20 @@ pub fn run(
     work: impl FnOnce(Writer) -> Result<Value, String> + Send + 'static,
     then: impl FnOnce(&mut VectorcraftApp, Result<Value, String>) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
-    run_with_progress(app, enabled, label, doc, None, work, then)
+    run_on(app, Track::Files, enabled, label, doc, work, then)
+}
+
+/// [`run`] on the lane of `track`.
+pub(crate) fn run_on(
+    app: &mut VectorcraftApp,
+    track: Track,
+    enabled: bool,
+    label: String,
+    doc: Option<u64>,
+    work: impl FnOnce(Writer) -> Result<Value, String> + Send + 'static,
+    then: impl FnOnce(&mut VectorcraftApp, Result<Value, String>) -> Result<Value, String> + 'static,
+) -> Result<Value, String> {
+    start(app, enabled, NewJob { track, kind: Kind::Export, label, doc, progress: None }, work, then)
 }
 
 /// [`run`] for work that reports to `progress` (an export): the progress dialog shows it while it
@@ -642,7 +871,7 @@ pub fn run_with_progress(
     work: impl FnOnce(Writer) -> Result<Value, String> + Send + 'static,
     then: impl FnOnce(&mut VectorcraftApp, Result<Value, String>) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
-    start(app, enabled, label, doc, progress, Kind::Export, work, then)
+    start(app, enabled, NewJob { track: Track::Files, kind: Kind::Export, label, doc, progress }, work, then)
 }
 
 /// [`run_with_progress`] for a save of document `doc`: the progress window shows it as a save, and
@@ -656,7 +885,7 @@ pub fn run_saving(
     work: impl FnOnce(Writer) -> Result<Value, String> + Send + 'static,
     then: impl FnOnce(&mut VectorcraftApp, Result<Value, String>) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
-    start(app, enabled, label, Some(doc), Some(progress), Kind::Save, work, then)
+    start(app, enabled, NewJob { track: Track::Files, kind: Kind::Save, label, doc: Some(doc), progress: Some(progress) }, work, then)
 }
 
 /// Whether an enabled job goes to the worker now: false on the web, in tests without a shared
@@ -665,20 +894,26 @@ pub(crate) fn has_worker(app: &VectorcraftApp) -> bool {
     app.services.write_shared.is_some() && !app.background.foreground && app.services.download.is_none()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn start(
-    app: &mut VectorcraftApp,
-    enabled: bool,
+/// A job that [`start`] starts.
+struct NewJob {
+    track: Track,
+    kind: Kind,
     label: String,
     doc: Option<u64>,
     progress: Option<Arc<Progress>>,
-    kind: Kind,
+}
+
+fn start(
+    app: &mut VectorcraftApp,
+    enabled: bool,
+    new: NewJob,
     work: impl FnOnce(Writer) -> Result<Value, String> + Send + 'static,
     then: impl FnOnce(&mut VectorcraftApp, Result<Value, String>) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
     let work: Work = Box::new(work);
     let shared = app.services.write_shared.clone().filter(|_| enabled && has_worker(app));
     if let Some(write) = shared {
+        let NewJob { track, kind, label, doc, progress } = new;
         let id = app.background.next_id;
         let jobs = app.jobs();
         let (sets, status) = (app.ui.status_sets, if label.is_empty() { String::new() } else { format!("{label}…") });
@@ -686,26 +921,28 @@ fn start(
         let owner = doc.or_else(|| app.session.active().map(|st| st.uid));
         let bg = &mut app.background;
         bg.next_id += 1;
-        let tx = bg.results.get_or_insert_with(channel).0.clone();
+        let report = Report { id, results: Some(bg.results.sender.clone()) };
+        let writes = WriteJob::unique();
+        let running = writes.clone();
         // The automation roots in force here are in force there.
         let scope = ScopeHandle::capture();
-        bg.lane.push(
+        bg.lane_of(track).push(
             &*jobs,
-            "vectorcraft-save",
-            Box::new(move |lane| {
+            track.job_name(),
+            Box::new(move |_| {
                 let mut write = |p: &str, b: &[u8]| write(p, b).inspect(|()| fileio::settle_new(p));
                 let work = || fileio::NewNames::default().run(|| work(&mut write));
-                let r = scope
-                    .run(|| vectorcraft_engine::guard::catch_panic(work))
+                let r = running
+                    .run(|| scope.run(|| vectorcraft_engine::guard::catch_panic(work)))
                     .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
-                // The app may have quit meanwhile: nothing to hand it to.
-                let _ = tx.send((id, r));
-                lane.notify();
+                report.send(r);
             }),
         );
         let line = status.clone();
         bg.jobs.push(Job {
             id,
+            track,
+            writes,
             kind,
             label: label.clone(),
             doc,
@@ -721,12 +958,17 @@ fn start(
             flow: false,
             over_own: None,
             then: Box::new(then),
+            late: None,
         });
         if label.is_empty() {
             return Ok(json!({ "background": true }));
         }
         app.status(status.clone());
         return Ok(json!({ "background": true, "status": status }));
+    }
+    if new.track == Track::Print {
+        // The prints are sent in the order they were asked for.
+        wait_until(app, |app| app.background.jobs.iter().all(|j| j.track != Track::Print));
     }
     let services = &mut app.services;
     let r = fileio::NewNames::default().run(|| work(&mut |p: &str, b: &[u8]| crate::io::write_to(services, p, b)));
@@ -765,8 +1007,8 @@ pub(crate) fn answers_client(app: &VectorcraftApp) -> bool {
     app.background.foreground || (app.automation_asked() && !app.dialog_work.after_reply())
 }
 
-/// Whether a save or an export of the document in front has to be queued ([`queue`]) behind the jobs
-/// `waits` names. For a control client, and while an action records, the jobs finish first, and only
+/// Whether a save or an export of the document in front has to be queued ([`queue`]) behind those that
+/// `waits` names. For a control client, and while an action records, they finish first, and only
 /// work queued before it that can't start yet makes it wait its turn.
 pub(crate) fn queues(app: &mut VectorcraftApp, waits: Waits) -> bool {
     let Some(doc) = app.session.active().map(|st| st.uid) else { return false };
@@ -774,7 +1016,7 @@ pub(crate) fn queues(app: &mut VectorcraftApp, waits: Waits) -> bool {
     let busy = match waits {
         Waits::Document if bg.from_queue.is_some() => bg.running_for(doc),
         Waits::Document => bg.busy_with(doc),
-        Waits::All => !bg.jobs.is_empty() || (bg.from_queue.is_none() && !bg.queue.is_empty()),
+        Waits::All => bg.writes_files() || (bg.from_queue.is_none() && !bg.queue.is_empty()),
     };
     // The file of a recorded step is written before the command returns, as `write_plan` does without earlier jobs.
     if busy && (answers_client(app) || app.ui.recording.is_some()) {
@@ -925,12 +1167,17 @@ fn start_queued(app: &mut VectorcraftApp) -> bool {
     started
 }
 
+/// Whether [`start_queued`] would start any work now.
+fn can_start_queued(app: &VectorcraftApp) -> bool {
+    (0..app.background.queue.len()).any(|i| ready(app, i))
+}
+
 /// Whether the queued work at `i` can start now.
 fn ready(app: &VectorcraftApp, i: usize) -> bool {
     let bg = &app.background;
     let (Some(queued), Some(before)) = (bg.queue.get(i), bg.queue.get(..i)) else { return false };
     let busy = match queued.waits {
-        Waits::All => !bg.jobs.is_empty() || !before.is_empty(),
+        Waits::All => bg.writes_files() || !before.is_empty(),
         Waits::Document => bg.running_for(queued.doc) || before.iter().any(|q| q.doc == queued.doc),
     };
     // A save that starts a flow, or a copy, follows the save that still compares its file or asks about it, and one
@@ -1058,11 +1305,13 @@ fn arrived(pending: &mut Vec<Pending>, ended: &mut Vec<Lost>) {
     }
 }
 
-/// Apply the results that arrived, then start the queued work that no longer has to wait (each frame).
+/// Apply the results that arrived, give up on a canceled job that does not end ([`give_up`]), then start the queued work
+/// that no longer has to wait (each frame).
 pub fn poll(app: &mut VectorcraftApp) {
-    while let Some(done) = app.background.results.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) {
+    while let Some(done) = app.background.results.take_next() {
         finish(app, done);
     }
+    give_up_overdue(app);
     start_queued(app);
     let mut ended: Vec<Lost> = vec![];
     arrived(&mut app.background.lookups, &mut ended);
@@ -1083,35 +1332,69 @@ pub(crate) fn wait_lookups(app: &mut VectorcraftApp) {
     }
 }
 
-/// Wait for every job and apply its result, the queued work that can start included (before a
-/// control client's request that has to follow them). This blocks the interface.
+/// Takes in the late result of every save and export given up on, waiting for those whose work still runs.
+#[cfg(test)]
+pub(crate) fn wait_given_up(app: &mut VectorcraftApp) {
+    while !app.background.given_up.is_empty() {
+        let Some(done) = app.background.results.wait_next(None) else { return };
+        finish(app, done);
+    }
+}
+
+/// Wait for every job and apply its result, the queued work that can start included. This blocks the interface.
+/// A canceled save or export that the app gives up on can still write after this returns.
 pub fn wait_all(app: &mut VectorcraftApp) {
     loop {
-        wait_until(app, |_| false);
+        // Queued work can start while a job of another track, such as a recovery copy, still runs.
+        wait_until(app, can_start_queued);
         if !start_queued(app) {
             return;
         }
     }
 }
 
-/// [`wait_all`] that ends once no file of document `uid` is being written or queued: jobs started later
-/// may still run. A queued file waits for the running jobs and the queued work that can start, those of
-/// other documents too. Without a file of `uid` it does nothing.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn wait_for_files_of(app: &mut VectorcraftApp, uid: u64) {
-    while app.background.writes_for(uid) {
-        wait_until(app, |app| !app.background.writes_for(uid));
-        if app.background.writes_for(uid) && !start_queued(app) {
+/// [`wait_all`] for the saves, exports and packages alone (before a control client's request that has to follow them).
+/// A recovery copy, the clipboard's formats or a print may still be under way.
+pub(crate) fn wait_for_files(app: &mut VectorcraftApp) {
+    loop {
+        wait_until(app, |app| !app.background.writes_files());
+        if !start_queued(app) {
             return;
         }
     }
 }
 
-/// [`wait_all`] for work of the document in front, which is in front again afterwards, also when the
+/// [`wait_for_files`] that ends once no file of document `uid` is being written or queued: jobs started later
+/// may still run. A queued file waits for the running jobs and the queued work that can start, those of
+/// other documents too. Without a file of `uid` it does nothing.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn wait_for_files_of(app: &mut VectorcraftApp, uid: u64) {
+    wait_while(app, |bg| bg.writes_for(uid));
+}
+
+/// [`wait_for_files_of`] that also waits for the other jobs started for document `uid`, which a close of the document
+/// follows ([`Background::holds_close_of`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn wait_to_close(app: &mut VectorcraftApp, uid: u64) {
+    wait_while(app, |bg| bg.holds_close_of(uid));
+}
+
+/// Waits while `busy` holds, and starts the queued work that can start, until none of it can.
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_while(app: &mut VectorcraftApp, busy: impl Fn(&Background) -> bool) {
+    while busy(&app.background) {
+        wait_until(app, |app| !busy(&app.background) || can_start_queued(app));
+        if busy(&app.background) && !start_queued(app) {
+            return;
+        }
+    }
+}
+
+/// [`wait_for_files`] for work of the document in front, which is in front again afterwards, also when the
 /// queued work of another document asks something → that document, which had come to the front.
 pub(crate) fn wait_all_behind(app: &mut VectorcraftApp) -> Option<u64> {
     let front = app.session.active().map(|d| d.uid);
-    wait_all(app);
+    wait_for_files(app);
     let asks = app.session.active().map(|d| d.uid).filter(|asks| Some(*asks) != front);
     if let Some(front) = front {
         bring_to_front(app, front);
@@ -1128,7 +1411,8 @@ pub(crate) fn bring_to_front(app: &mut VectorcraftApp, uid: u64) {
     }
 }
 
-/// [`wait_all`], and for the work started with [`look_up_to_the_end`] too (before a control client's Quit).
+/// [`wait_all`], and for the work started with [`look_up_to_the_end`] too (before a control client's Quit). A save or an
+/// export given up on may still be writing afterwards.
 pub(crate) fn wait_before_quit(app: &mut VectorcraftApp) {
     wait_all(app);
     #[cfg(not(target_arch = "wasm32"))]
@@ -1185,7 +1469,7 @@ fn wait_awaited(app: &mut VectorcraftApp) {
 
 #[cfg(any(test, feature = "testing"))]
 thread_local! {
-    /// Runs once with the lane locked, immediately before [`Lane::wait_for`] first blocks, or before
+    /// Runs once immediately before [`wait_until`] or [`Lane::wait_for`] first blocks, or before
     /// [`wait_awaited_within`] waits for work that writes already.
     /// The hook can signal a held job to proceed.
     pub static ON_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
@@ -1194,23 +1478,60 @@ thread_local! {
 /// Why a job failed whose worker ended without a result.
 pub(crate) const WORKER_STOPPED: &str = "the background worker stopped";
 
-/// Apply the jobs' results as they arrive (in the order the jobs were started) until `ready` holds
-/// or no job is left. If the drainer stops, fail jobs that gave no result.
+/// Apply the jobs' results as they arrive (those of one track in the order the jobs were started) until `ready` holds
+/// or no job is left. A job whose worker stops fails, and a canceled one that does not end is given up on ([`give_up`]).
 pub fn wait_until(app: &mut VectorcraftApp, ready: impl Fn(&VectorcraftApp) -> bool) {
     while !ready(app) && !app.background.jobs.is_empty() {
-        let done = app.background.results.as_ref().and_then(|(_, rx)| app.background.lane.wait_for(|| rx.try_recv().ok()));
-        let Some(done) = done else {
-            // No result can arrive: the jobs can't finish. Their tasks still queued on the stopped
-            // lane are dropped with it, so a later push does not run work already reported failed.
-            app.background.lane = Lane::default();
-            app.background.results = None;
-            for job in std::mem::take(&mut app.background.jobs) {
-                apply(app, job, Err(WORKER_STOPPED.into()));
-            }
-            return;
-        };
-        finish(app, done);
+        let now = export_progress::now(app);
+        let left = app.background.canceled(now).map(|(_, left)| left);
+        match app.background.results.wait_next(left) {
+            Some(done) => finish(app, done),
+            None => give_up_overdue(app),
+        }
     }
+}
+
+/// How many seconds a canceled save or export gets to end, from its cancel or from the last file that it began to write.
+pub(crate) const CANCEL_WAIT: f64 = 10.0;
+
+/// The result that a canceled export ends with once the app gives up on it ([`gave_up`]).
+const GIVEN_UP: &str = "the canceled export has not ended";
+
+/// Whether `r` is the result of an export that the app gave up on. Its work still runs, and holds what it locked.
+pub(crate) fn gave_up(r: &Result<Value, String>) -> bool {
+    r.as_ref().is_err_and(|e| e == GIVEN_UP)
+}
+
+/// Gives up on the canceled job whose [`CANCEL_WAIT`] is over, if any.
+fn give_up_overdue(app: &mut VectorcraftApp) {
+    let now = export_progress::now(app);
+    if let Some((ending, left)) = app.background.canceled(now)
+        && left <= 0.0
+    {
+        give_up(app, ending.id, ending.begun);
+    }
+}
+
+/// Gives up on job `id`, the canceled one that writes files now: it ends as canceled, and the jobs behind it run on a new
+/// lane. Its work still runs: it begins no other file, and nothing else writes the one that it can still replace
+/// ([`WriteJob::give_up`]). Its result is ignored, but for what [`Background::note_late`] takes in.
+fn give_up(app: &mut VectorcraftApp, id: u64, begun: u64) {
+    let jobs = app.jobs();
+    let bg = &mut app.background;
+    let Some(at) = bg.jobs.iter().position(|job| job.id == id) else { return };
+    let Some(waiting) = bg.lane.take_waiting(|| !bg.results.has(id) && bg.jobs[at].writes.give_up(begun)) else { return };
+    let mut job = bg.jobs.remove(at);
+    bg.lane = Lane::default();
+    for task in waiting {
+        bg.lane.push(&*jobs, Track::Files.job_name(), task);
+    }
+    bg.given_up.push(GivenUp { id, started: job.started, late: job.late.take() });
+    log::warn!("vectorcraft: gave up on a canceled job that does not end: {}", job.label);
+    let r = match job.kind {
+        Kind::Save => Ok(json!({ "cancelled": true })),
+        Kind::Export => Err(GIVEN_UP.into()),
+    };
+    apply(app, job, r);
 }
 
 /// Sends the job's result. Dropping the reply releases the sender and then wakes the interface if there is a UI context.
@@ -1245,7 +1566,14 @@ impl<T> Drop for JobReply<T> {
     }
 }
 
+/// Applies the result of job `id`, or ends one that was given up on.
 fn finish(app: &mut VectorcraftApp, (id, r): Done) {
+    if let Some(i) = app.background.given_up.iter().position(|job| job.id == id) {
+        if let Some(late) = app.background.given_up.remove(i).late {
+            late(app, &r);
+        }
+        return;
+    }
     let Some(i) = app.background.jobs.iter().position(|j| j.id == id) else { return };
     let job = app.background.jobs.remove(i);
     apply(app, job, r);

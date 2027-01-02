@@ -708,7 +708,7 @@ impl Studio {
                 app,
                 request,
                 Owner::Document,
-                ("fea".to_string(), |_| false),
+                crate::io::save::PickedName::with_extension("fea", true),
                 |path| path.to_str().map(str::to_owned).ok_or_else(|| "Choose a Unicode file name.".into()),
                 Some(|app: &mut VectorcraftApp, error: &str| show_in_panel(app, COMMAND, export_name("fea"), error)),
                 move |app, path| {
@@ -728,6 +728,9 @@ impl Studio {
                     };
                     // A file in the UFO folder that an open drawing was imported from can hold rules that the import left out.
                     if let Some(source) = imports_replaced(app, &path, &params) {
+                        if fileio::is_unended(&path) {
+                            return Err(fileio::UNENDED_WRITE.into());
+                        }
                         let mut params = params.clone();
                         params["acknowledgeLoss"] = true.into();
                         let (mut write, target) = (writing(params), path.clone());
@@ -1255,7 +1258,7 @@ impl Studio {
                 app,
                 request,
                 Owner::Document,
-                (if ext == "web" { "zip" } else { ext }.to_string(), |_| false),
+                crate::io::save::PickedName::with_extension(if ext == "web" { "zip" } else { ext }, true),
                 |path| path.to_str().map(str::to_owned).ok_or_else(|| "Choose a Unicode file name.".into()),
                 Some(move |app: &mut VectorcraftApp, error: &str| show_in_panel(app, command, label, error)),
                 move |app, path| {
@@ -1362,7 +1365,8 @@ impl Studio {
                 show_in_panel(app, command, export, error);
                 return Err(error.into());
             };
-            crate::io::save::replaces_unasked(app, &path, &path, move |app, path| {
+            crate::io::save::refuse_unended(app, true, &path).inspect_err(|error| show_in_panel(app, command, export, error))?;
+            crate::io::save::replaces_unasked(app, &path, &path, true, move |app, path| {
                 let write = move |app: &mut VectorcraftApp, path: &str| {
                     if app.session.tool_editing() {
                         return Err("Finish the current tool edit before working with the font.".into());
@@ -2959,7 +2963,9 @@ mod tests {
         Ok(())
     }
 
-    /// A feature file inside the UFO folder that the drawing came from is replaced only after its own question.
+    /// A feature file inside the UFO folder that the drawing came from is replaced only after its own question. It is refused
+    /// without one while a save or export given up on can still replace it.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_feature_file_of_the_imported_folder_is_replaced_after_a_question() -> Result<(), String> {
         use crate::tests::picks;
@@ -2977,6 +2983,12 @@ mod tests {
             let picker = picks::scripted(&mut app);
             let mut studio = Studio { open: true, uid: Some(uid), sequence: "AV".into(), pairs: "AV -20".into(), ..Default::default() };
             app.ui.font_studio = Some(Studio { open: true, uid: Some(uid), ..Default::default() });
+            studio.perform_action(&mut app, "fea-export");
+            picker.answer_saved(&path, None);
+            crate::testing::background::with_unended_write(&path, || file_asks::poll(&mut app));
+            assert!(!crate::dialogs::confirm::asking(&app));
+            let error = app.ui.font_import_error.clone().ok_or("No error")?;
+            assert!(error.contains(vectorcraft_engine::cmd::fileio::UNENDED_WRITE), "{error}");
             studio.perform_action(&mut app, "fea-export");
             // A save of the drawing that is being written meanwhile goes on.
             let saving = (!proceed).then(|| {
@@ -3550,6 +3562,38 @@ mod tests {
                 let error = changed.then_some("The drawings changed. Export the family collection again.");
                 assert_eq!(app.ui.font_import_error.as_deref(), error, "{ext}");
             }
+        }
+        Ok(())
+    }
+
+    /// An export to the file that a canceled write still holds tells so in the panel too.
+    #[test]
+    fn the_picked_file_of_a_write_given_up_on_shows_in_the_panel() -> Result<(), String> {
+        use vectorcraft_engine::cmd::fileio::{self, UNENDED_WRITE, WriteJob};
+
+        for ext in ["ttf", "ttc"] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            family_drawing(&mut app, "bold")?;
+            let mut studio = family_drawing(&mut app, "regular")?;
+            let picker = crate::tests::picks::scripted(&mut app);
+            app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+            let folder = crate::tests_folder::Folder::new("font-export-unended");
+            let path = folder.join(format!("Poster.{ext}"));
+            let name = path.to_str().ok_or("Missing Unicode path")?;
+            studio.perform_action(&mut app, ext);
+            assert!(studio.error.is_empty(), "{ext}: {}", studio.error);
+            picker.answer_saved(name, None);
+            let job = WriteJob::unique();
+            let written = job.run(|| {
+                fileio::write_file_with(name, &mut |_| {
+                    assert!(job.give_up(job.begun()));
+                    file_asks::poll(&mut app);
+                    Ok(())
+                })
+            });
+            assert!(written.is_err(), "{ext}");
+            assert_eq!(app.ui.font_import_error.as_deref(), Some(UNENDED_WRITE), "{ext}");
+            assert!(!path.exists(), "{ext}");
         }
         Ok(())
     }

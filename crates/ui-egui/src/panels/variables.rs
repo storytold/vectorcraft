@@ -717,14 +717,15 @@ fn ask_open(app: &mut VectorcraftApp, filters: &[(&str, &[&str])], command: &'st
 
 /// Desktop saves run the path command after the picker, and a question asks before a file that another
 /// program put at the picked name meanwhile is replaced ([`save::write_asking_for_source`]); browser saves serialize through the
-/// command and give the bytes to the file service for a save or download.
-fn ask_save(app: &mut VectorcraftApp, name: &str, filters: &[(&str, &[&str])], command: &'static str, field: &str) -> Value {
+/// command and give the bytes to the file service for a save or download. With `export`, the refusal of the picked file
+/// says that the file can't be exported, and otherwise that it can't be saved.
+fn ask_save(app: &mut VectorcraftApp, name: &str, filters: &[(&str, &[&str])], export: bool, command: &'static str, field: &str) -> Value {
     let request = filters.iter().fold(PickRequest::save("variables").file_name(name), |r, (name, exts)| r.filter(*name, exts));
     if !app.files_host().files().browser_saves() {
         return file_asks::ask(app, request, Owner::Document, move |app, picked| {
             let Some(path) = picked.first_path() else { return Ok(Value::Null) };
             let path = path.to_string_lossy().into_owned();
-            save::replaces_unasked(app, &path, &path, move |app, path| {
+            save::replaces_unasked(app, &path, &path, export, move |app, path| {
                 let drawing = app.session.active().map(|st| (st.uid, st.reverts));
                 let source = app.session.active().and_then(|st| lossy_source(st, &Value::Null));
                 let write = move |app: &mut VectorcraftApp, path: &str| {
@@ -765,7 +766,7 @@ fn import_datasets(app: &mut VectorcraftApp) -> Value {
 
 /// Export Data Sets…: save or download the CSV from `dataset.export`.
 fn export_datasets(app: &mut VectorcraftApp) -> Value {
-    ask_save(app, "datasets.csv", &[("CSV", &["csv"])], "dataset.export", "csv")
+    ask_save(app, "datasets.csv", &[("CSV", &["csv"])], true, "dataset.export", "csv")
 }
 
 /// Load Variable Library…: an XML file, and `variable.loadLibrary` on it.
@@ -775,7 +776,7 @@ fn load_library(app: &mut VectorcraftApp) -> Value {
 
 /// Save Variable Library…: save or download the XML from `variable.saveLibrary`.
 fn save_library(app: &mut VectorcraftApp) -> Value {
-    ask_save(app, "variables.xml", &[XML], "variable.saveLibrary", "xml")
+    ask_save(app, "variables.xml", &[XML], false, "variable.saveLibrary", "xml")
 }
 
 #[cfg(test)]

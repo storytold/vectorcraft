@@ -215,7 +215,7 @@ fn save_and_package(app: &mut VectorcraftApp, job: PackageJob, task: Option<Arc<
         let outcome: Rc<RefCell<Option<Result<Value, String>>>> = Rc::default();
         let applied = outcome.clone();
         background::after(app, id, move |_, r| *applied.borrow_mut() = Some(r.clone()));
-        background::wait_all(app);
+        background::wait_for_files(app);
         if let Some(r) = outcome.take().filter(|r| !saved(r)) {
             let r = r?;
             if r.get("pending").is_some() {

@@ -2310,8 +2310,8 @@ impl Session {
         for b in start.iter().filter(|b| job.start_uids.contains(&b.uid) && !open.contains(&b.uid)) {
             cmd::recovery::forget_closed(self, b);
         }
-        // A document the script saved has nothing left to recover.
-        cmd::recovery::forget_clean(self);
+        // The copies from before the script saved a document have nothing left to recover.
+        cmd::recovery::forget_after_run(self);
         let run = std::mem::replace(&mut self.journal, std::mem::take(&mut job.world.journal));
         self.journal.append_run(run);
         self.script_stop.clear();

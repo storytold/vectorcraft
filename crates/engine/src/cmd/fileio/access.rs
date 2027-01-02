@@ -917,6 +917,7 @@ fn write_bytes(
 ) -> std::result::Result<(), WriteFailed> {
     // Work that stops early for a cancel can leave a truncated result: none of it is written.
     vectorcraft_doc::cancel::check().map_err(EngineError::from)?;
+    super::unended::refuse_named(path)?;
     may_write(path)?;
     writable()?;
     let own = super::own_file::may_replace(path)?;
@@ -1041,7 +1042,8 @@ pub(crate) fn write_export_file(
 /// have moved since. A folder that moved to a path that is not UTF-8 text gets no file. While writes
 /// are not checked `replaceable` is asked for `path` only. `own` says that `path` leads or led to the
 /// document's own file ([`super::own_file::may_replace`]). `copied` gets the metadata of the file when the
-/// content was copied into it.
+/// content was copied into it. Nothing is written for a background job given up on, or while the write of one
+/// can still replace the file ([`super::unended::begin`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn write_checked(
     path: &str,
@@ -1059,6 +1061,7 @@ fn write_checked(
         });
     }
     let (named, path) = (path, std::path::Path::new(path));
+    let begun = super::unended::begin(path)?;
     let committed = std::cell::RefCell::new(None::<std::path::PathBuf>);
     let check = || {
         // The folder can be back at `path` after a move, which `committed` does not tell.
@@ -1073,7 +1076,7 @@ fn write_checked(
         });
         asked.map_err(std::io::Error::other)
     };
-    let before_replace = super::own_file::BeforeReplace { check, own, copied };
+    let before_replace = super::own_file::BeforeReplace::new(check, own, copied, &begun);
     let written = if !crate::file_access::writes_checked() {
         vectorcraft_format::write_atomic_with_check(path, fill, before_replace)
     } else {
@@ -1188,6 +1191,7 @@ pub(super) fn naming_kept_copies(path: Option<&str>, error: EngineError) -> Engi
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
     vectorcraft_doc::cancel::check()?;
+    super::unended::refuse_named(path)?;
     may_write(path)?;
     check_writable(path, path)?;
     let own = super::own_file::may_replace(path)?;
@@ -1200,18 +1204,21 @@ pub fn write_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write)
         |f| {
             if own {
                 fill(&mut super::save::Hashed { inner: f, hash: &mut hash })?;
-                metadata = f.metadata().ok();
-                Ok(())
             } else {
-                fill(f)
+                fill(f)?;
             }
+            metadata = f.metadata().ok();
+            Ok(())
         },
     );
     if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true)
         && let Some(metadata) = copied.take().or(metadata)
-        && own
     {
-        super::own_file::replaced(path, &metadata_of_written(metadata, path), sha2::Digest::finalize(hash).into());
+        let metadata = metadata_of_written(metadata, path);
+        super::unended::note_placed(path, &metadata);
+        if own {
+            super::own_file::replaced(path, &metadata, sha2::Digest::finalize(hash).into());
+        }
     }
     written.map_err(|e| write_error(path, e))
 }
@@ -1283,6 +1290,7 @@ pub(super) fn write_save_file_noted(
     metadata: &mut Option<std::fs::Metadata>,
 ) -> Result<()> {
     vectorcraft_doc::cancel::check()?;
+    super::unended::refuse_named(path)?;
     may_write(path)?;
     check_writable(path, path)?;
     let own = super::own_file::may_replace(path)?;
@@ -1299,6 +1307,9 @@ pub(super) fn write_save_file_noted(
     );
     if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true) {
         *metadata = copied.take().or(staged).map(|w| metadata_of_written(w, path));
+        if let Some(metadata) = metadata {
+            super::unended::note_placed(path, metadata);
+        }
     }
     written.map_err(|e| save_write_error(path, e))?;
     let writable = |file: &std::path::Path| file.to_str().is_some_and(|file| crate::file_access::check_write_unrecorded(file).is_ok());
@@ -1372,30 +1383,59 @@ pub(crate) fn write_new_file(path: &str, bytes: &[u8]) -> Result<()> {
 /// Create a complete new file without replacing an existing destination. Uses the same
 /// open-directory confinement checks as the replacing writer and preserves `AlreadyExists`. A
 /// file put in place is given to the thread's write record ([`crate::file_access::with_write_record`]).
+/// A file that a background job given up on still writes is refused before it is looked up ([`super::is_unended`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_new_file_with(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    if super::is_unended(path) {
+        return Err(std::io::Error::other(super::UNENDED_WRITE));
+    }
     crate::file_access::check_write(path).map_err(std::io::Error::other)?;
     create_checked(path, fill)
 }
 
+/// The last check of a new file for `path`, which is created at `committed` once its folder is opened. `begun` notes the
+/// file there ([`super::unended::BegunWrite::goes_to`]), and the new file that the content is copied into
+/// ([`super::unended::BegunWrite::created`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct BeforeCreate<'a> {
+    pub(super) path: &'a std::path::Path,
+    pub(super) committed: &'a std::cell::RefCell<Option<std::path::PathBuf>>,
+    pub(super) begun: &'a super::unended::BegunWrite,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl vectorcraft_format::Replacing for BeforeCreate<'_> {
+    fn check(&self) -> std::io::Result<()> {
+        self.begun.goes_to(self.committed.borrow().as_deref().unwrap_or(self.path))
+    }
+
+    fn created(&self, destination: &std::fs::File) {
+        self.begun.created(destination);
+    }
+}
+
 /// [`write_new_file_with`] for `path`, which [`may_write`] allowed. A file put in place settles its
-/// name ([`super::settle_new`]).
+/// name ([`super::settle_new`]). Nothing is written for a background job given up on, or while the write of one
+/// can still create the file ([`super::unended::begin`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn create_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     let name = path;
     let path = std::path::Path::new(path);
-    let committed = std::cell::RefCell::new(None);
+    let begun = super::unended::begin(path)?;
+    let committed = std::cell::RefCell::new(None::<std::path::PathBuf>);
+    let before_create = BeforeCreate { path, committed: &committed, begun: &begun };
     let written = if !crate::file_access::writes_checked() {
-        vectorcraft_format::write_new_with(path, fill)
+        vectorcraft_format::write_new_with_check(path, fill, before_create)
     } else {
-        vectorcraft_format::write_new_checked(path, fill, |opened| {
+        let allowed = |opened: &std::path::Path| {
             *committed.borrow_mut() = Some(opened.to_path_buf());
             #[cfg(unix)]
             let checked = crate::file_access::check_write_real(opened);
             #[cfg(not(unix))]
             let checked = crate::file_access::check_write_unrecorded(&opened.to_string_lossy());
             checked.map_err(std::io::Error::other)
-        })
+        };
+        vectorcraft_format::write_new_checked_with(path, fill, allowed, before_create)
     };
     note_in_place(committed.into_inner().as_deref().unwrap_or(path), &written);
     if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true) {
@@ -1752,6 +1792,27 @@ pub(crate) fn write_new_file(path: &str, _: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::file_access::{AutomationRoots, confine};
+
+    #[test]
+    fn a_job_given_up_on_during_the_final_check_leaves_the_file_as_it_was() {
+        let dir = vectorcraft_testkit::TempDir::new("access-given-up");
+        let path = dir.join("doc.vectorcraft");
+        std::fs::write(&path, b"old").unwrap();
+        let job = crate::cmd::fileio::WriteJob::unique();
+        let result = job.run(|| {
+            write_checked(
+                path.to_str().unwrap(),
+                (false, &std::cell::Cell::new(None)),
+                |_| {
+                    assert!(job.give_up(job.begun()));
+                    Ok(())
+                },
+                |file| std::io::Write::write_all(file, b"new"),
+            )
+        });
+        assert!(result.unwrap_err().get_ref().is_some_and(|e| e.is::<vectorcraft_doc::cancel::Cancelled>()));
+        assert_eq!(std::fs::read(path).unwrap(), b"old");
+    }
 
     #[test]
     fn only_a_reference_that_is_not_there_or_may_not_be_read_counts_as_not_found() {

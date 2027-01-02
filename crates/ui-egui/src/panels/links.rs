@@ -711,7 +711,7 @@ fn ask_unembed(app: &mut VectorcraftApp, id: u64, request: PickRequest) -> Resul
         let asked_in = document(app);
         let source = app.session.active().and_then(|st| vectorcraft_engine::cmd::fileio::lossy_source(st, &Value::Null));
         // The command gets the name as typed and adds the extension of the stored format itself.
-        let r = crate::io::save::replaces_unasked(app, &path.clone(), &written, move |app, confirmed| {
+        let r = crate::io::save::replaces_unasked(app, &path.clone(), &written, false, move |app, confirmed| {
             let write = move |app: &mut VectorcraftApp, confirmed: &str| {
                 if let Some((uid, reverts, _)) = asked_in {
                     file_asks::return_to(app, (uid, reverts)).map_err(|why| tl!(&why).to_owned())?;

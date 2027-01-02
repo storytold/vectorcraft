@@ -19,6 +19,7 @@ use vectorcraft_engine::script::printing::{PreparedPrint, Printers};
 use vectorcraft_pdf::Media;
 use vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES;
 
+use crate::background::Track;
 use crate::{VectorcraftApp, io};
 
 /// What [`PrintService::setup`] answers: the size of the paper chosen, in micrometers, and the orientation chosen;
@@ -742,8 +743,9 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
     let count = jobs.len();
     if let Some(submit) = service.shared_print() {
         let failed_before = app.ui.script_print_failures;
-        return crate::background::run(
+        return crate::background::run_on(
             app,
+            Track::Print,
             true,
             "Printing from a script".into(),
             None,
@@ -1269,8 +1271,9 @@ pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Opt
         let pending_printer = printer.clone();
         let label = format!("Printing {title}");
         let failed = format!("{label} failed");
-        let mut pending = crate::background::run(
+        let mut pending = crate::background::run_on(
             app,
+            Track::Print,
             true,
             label,
             None,

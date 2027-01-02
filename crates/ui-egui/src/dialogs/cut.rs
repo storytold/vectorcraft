@@ -880,6 +880,7 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
                     r
                 })
             };
+            io::save::refuse_unended(app, true, &picked)?;
             let (later, path) = ((bytes.clone(), reply.clone(), recorded.clone()), picked.clone());
             let then: crate::dialogs::confirm::Then = Box::new(move |app| write(app, path, later, None));
             if let Some(asked) = io::save::ask_before_losing_then(app, source.as_ref(), &picked, then) {

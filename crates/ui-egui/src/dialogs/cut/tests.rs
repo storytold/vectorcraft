@@ -593,6 +593,30 @@ fn ok_asks_about_a_file_that_only_its_writer_finds() {
     }
 }
 
+/// A picked file that a save or export given up on can still replace is refused without the question about what is lost.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_picked_file_of_a_write_given_up_on_is_refused_without_a_question() {
+    use super::super::tests_export::{answer_saves, save_panel};
+
+    for refused in [true, false] {
+        let mut app = opened();
+        let dir = vectorcraft_testkit::TempDir::new("cut-dialog-unended");
+        let path = lossy_source(&mut app, &dir).0.to_string_lossy().into_owned();
+        let picked = path.clone();
+        save_panel(&mut app, move |_| Some(picked.clone()));
+        confirm(&mut app);
+        if refused {
+            crate::testing::background::with_unended_write(&path, || answer_saves(&mut app));
+        } else {
+            answer_saves(&mut app);
+        }
+        let shown = (crate::dialogs::confirm::asking(&app), app.ui.status.contains(fileio::UNENDED_WRITE));
+        assert_eq!(shown, (!refused, refused), "{}", app.ui.status);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    }
+}
+
 #[test]
 fn the_replace_question_checks_the_document_the_program_was_made_from() {
     let mut app = opened();

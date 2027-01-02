@@ -1154,7 +1154,7 @@ fn proof_asking(tag: &str) -> (VectorcraftApp, PathBuf, Written) {
             app,
             craft::host::PickRequest::save("font specimen").file_name("proof.pdf"),
             Owner::Document,
-            ("pdf".into(), |_| false),
+            io::save::PickedName::with_extension("pdf", true),
             |path| Ok(path.to_string_lossy().into_owned()),
             Some(move |_: &mut VectorcraftApp, error: &str| t.borrow_mut().push(error.to_string())),
             |_, _| panic!("nothing is exported"),

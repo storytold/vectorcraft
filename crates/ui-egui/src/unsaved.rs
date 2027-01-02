@@ -214,40 +214,41 @@ pub(crate) fn finish_tool_edit(app: &mut VectorcraftApp) {
     crate::canvas::apply_requests(app, r);
 }
 
-/// Waits for the files being written in the background, then [`finish_tool_edit`]: for a caller that
+/// Waits for the saves, exports and packages in the background, then [`finish_tool_edit`]: for a caller that
 /// has to answer at once ([`crate::apple_events`]). A queued save that opens a question brings its
 /// document to the front; otherwise the front document stays in front.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn finish_pending(app: &mut VectorcraftApp) {
-    background::wait_all(app);
+    background::wait_for_files(app);
     finish_tool_edit(app);
 }
 
 /// [`finish_pending`] before document `uid` closes, which waits only when a file of that document is being
-/// written or queued ([`background::wait_for_files_of`]).
+/// written or queued ([`background::wait_to_close`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn finish_pending_of(app: &mut VectorcraftApp, uid: u64) {
-    background::wait_for_files_of(app, uid);
+    background::wait_to_close(app, uid);
     finish_tool_edit(app);
 }
 
 /// Whether the files a close follows are still being written: those of its document, of every open
-/// document for Close All, and every one for Quit, which also follows a font being installed or removed. Quit
+/// document for Close All, and every one for Quit, which also follows a font being installed or removed. A canceled
+/// save or export that the app gave up on holds only a Quit, which would cut its write short. Quit
 /// Without Waiting follows none.
 fn writing(app: &VectorcraftApp, subject: Subject) -> bool {
     let bg = &app.background;
     match subject {
-        (_, Some(uid)) => bg.writes_for(uid),
+        (_, Some(uid)) => bg.holds_close_of(uid),
         (Then::QuitNow, None) => false,
         (Then::Quit, None) => !bg.idle(),
-        (_, None) => app.session.documents().iter().any(|d| bg.writes_for(d.uid)),
+        (_, None) => app.session.documents().iter().any(|d| bg.holds_close_of(d.uid)),
     }
 }
 
 /// The document whose Save answer the close in progress waits for while its file is being compared, asked about or written.
 fn answer_writing(app: &VectorcraftApp) -> Option<u64> {
     let saving = app.closing.as_ref().and_then(|c| c.saving);
-    saving.filter(|uid| app.background.writes_for(*uid) || io::save::checking(app, *uid) || io::save::asks(app, *uid))
+    saving.filter(|uid| app.background.holds_close_of(*uid) || io::save::checking(app, *uid) || io::save::asks(app, *uid))
 }
 
 /// Whether the prompt's close waits: its files are being written, or its Save answer's file is being compared.
@@ -486,7 +487,7 @@ fn show_prompt(app: &mut VectorcraftApp, ctx: &egui::Context) {
 
 /// The prompt of the waiting close `about`, naming the first document it waits for, or a font when that is all.
 fn wait_prompt(app: &VectorcraftApp, about: Subject) -> StandardPrompt {
-    let waits = |d: &&DocState| about.1.map_or_else(|| app.background.writes_for(d.uid), |uid| uid == d.uid);
+    let waits = |d: &&DocState| about.1.map_or_else(|| app.background.holds_close_of(d.uid), |uid| uid == d.uid);
     let font = app.background.only_awaits();
     let message = match app.session.documents().iter().find(waits) {
         Some(doc) => crate::i18n::fmt(tl!("“{name}” is still being saved or exported."), &[("name", &doc.title())]),
@@ -625,7 +626,7 @@ pub(crate) fn close_discarding(app: &mut VectorcraftApp, i: usize) -> Result<Val
     refuse_while_picking(app)?;
     let uid = app.session.documents().get(i).ok_or("no such document")?.uid;
     finish_pending_of(app, uid);
-    if app.background.writes_for(uid) {
+    if app.background.holds_close_of(uid) {
         return Err("Not closed: a file of the document waits to be written.".into());
     }
     let i = position(app, uid).ok_or("no such document")?;
@@ -867,7 +868,7 @@ fn ask_again(app: &mut VectorcraftApp, uid: u64, closing: &Closing) {
 /// is asked about again; given up (its Save As cancelled) the document stays open and the operation
 /// stops.
 fn finish_save(app: &mut VectorcraftApp, uid: u64) {
-    if app.background.writes_for(uid) || interrupted(app) {
+    if app.background.holds_close_of(uid) || interrupted(app) {
         return;
     }
     finish_tool_edit(app);

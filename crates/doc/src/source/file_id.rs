@@ -35,11 +35,18 @@ pub fn file_id(path: &Path) -> Option<FileId> {
     open_file_id(&File::options().access_mode(0).open(path).ok()?)
 }
 
-/// [`file_id`] of an open file. A volume without indexes gives 0 or the invalid index (all ones).
+/// [`file_id`] of an open file, or of a folder that is open.
 #[cfg(windows)]
 pub fn open_file_id(file: &File) -> Option<FileId> {
     let info = winapi_util::file::information(file).ok()?;
-    (!matches!(info.file_index(), 0 | u64::MAX)).then(|| (info.volume_serial_number(), info.file_index()))
+    indexed(info.volume_serial_number(), info.file_index())
+}
+
+/// The identity of the file with the index `index` on the volume with the serial number `volume`. A volume without
+/// indexes gives 0 or the invalid index (all ones).
+#[cfg(any(windows, all(test, unix)))]
+fn indexed(volume: u64, index: u64) -> Option<FileId> {
+    (!matches!(index, 0 | u64::MAX)).then_some((volume, index))
 }
 
 /// No identity: the browser has no files on disk.
@@ -57,6 +64,12 @@ pub fn open_file_id(_: &File) -> Option<FileId> {
 #[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_volume_without_file_indexes_gives_no_identity() {
+        let ids = [0, 1, u64::MAX - 1, u64::MAX].map(|index| indexed(7, index));
+        assert_eq!(ids, [None, Some((7, 1)), Some((7, u64::MAX - 1)), None]);
+    }
 
     #[test]
     fn a_file_keeps_its_identity_under_another_name_and_shares_it_with_no_other() {

@@ -86,6 +86,8 @@ mod screens_last;
 mod svg;
 mod text;
 mod tiffread;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code, reason = "the web replaces no files"))]
+mod unended;
 pub use vectorcraft_zip as zip;
 
 use serde_json::{Value, json};
@@ -171,8 +173,8 @@ pub(crate) use native::small_preview_png;
 pub use native::{BEYOND_CANVAS, with_compression_pref};
 #[cfg(not(target_arch = "wasm32"))]
 pub use own_file::write_atomic;
-pub use own_file::{OwnFile, OwnFileCell, comparing_own_file, one_file};
-pub(crate) use own_file::{check_replaceable, over_own_file_at, will_write_beside};
+pub use own_file::{OwnFile, OwnFileCell, check_replaceable, comparing_own_file, one_file};
+pub(crate) use own_file::{over_own_file_at, will_write_beside};
 pub(crate) use pdfimport::opened_page_document;
 pub use pdfimport::{LoadOptions, any_page_holds_art, carries_copy, page_document, pages_can_link, pages_hold_art, shared_page_document};
 pub(crate) use psdcomps::chosen as psd_chosen_comp;
@@ -212,6 +214,7 @@ pub(crate) use screens_last::first_folders as first_screen_folders;
 pub(crate) use svg::{
     art_page_bounds as svg_art_page_bounds, lost_artboards_warning as svg_lost_artboards_warning, preserves_editing as svg_preserves_editing,
 };
+pub use unended::{UNENDED_WRITE, WriteJob, is_given_up, is_unended, placed, with_given_up};
 pub use vectorcraft_import::psdsource::PsdSource;
 
 /// Does a save in `format` (a format id) with options `p` write a legacy version 7 `.ai` file,

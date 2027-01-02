@@ -838,6 +838,9 @@ struct CopySlot {
     /// The document needs the copy no more ([`kept::retire`]). Its jobs then write nothing more, and a newer
     /// job writes a copy with another name.
     retired: AtomicBool,
+    /// The document was saved, reverted or closed since its jobs were made ([`forget`]). The copy holds none of the
+    /// changes since then, which a newer job writes to a copy with another name.
+    outdated: AtomicBool,
 }
 
 impl Recovery {
@@ -1588,8 +1591,10 @@ impl RecoveryJob {
 
     /// Encode the snapshot and store it with its details and the images the area doesn't have
     /// yet, in the store the job was made for → `{file, title, bytes (the document's), imageBytes
-    /// (images written now)}`. When a job made later has stored the copy already, or the document was
-    /// saved or closed since, the copy stays as it is → `{file, title, superseded: true}`.
+    /// (images written now)}`. When a job made later has stored the copy already, or the document has
+    /// given the copy up since, the copy stays as it is → `{file, title, superseded: true}`. A copy that
+    /// the document does not know yet is written also when the document was saved or closed since, and
+    /// [`Self::finish`] takes it away.
     pub fn write(&self) -> std::result::Result<Value, String> {
         self.write_in(|| Ok(WRITES.lock().unwrap_or_else(PoisonError::into_inner)))
     }
@@ -1667,10 +1672,10 @@ impl RecoveryJob {
 
     /// Once stored: the document (if still open) remembers the copy, so it isn't written again
     /// while unchanged and goes when the document is saved or closed. A document saved or closed
-    /// meanwhile has nothing left to recover: its copy goes at once, or is kept for a save whose folder
-    /// is not known to be flushed ([`kept::retire`]). So does a copy written in an
-    /// area the session left meanwhile (`keep_hold`), and its document gets a new one. The copy of a job
-    /// made later stays as that job left it.
+    /// meanwhile has nothing left to recover from it, also when it was changed again since: the copy goes
+    /// at once, or is kept for a save whose folder is not known to be flushed ([`kept::retire`]). So does
+    /// a copy written in an area the session left meanwhile (`keep_hold`), and its document gets a new
+    /// one. The copy of a job made later stays as that job left it.
     pub fn finish(self, s: &mut Session) {
         if self.slot.retired.load(Ordering::SeqCst) {
             let stored = self.slot.stored.load(Ordering::SeqCst) == self.order;
@@ -1682,6 +1687,13 @@ impl RecoveryJob {
             return;
         }
         if self.superseded() {
+            return;
+        }
+        if self.slot.outdated.load(Ordering::SeqCst) {
+            // Best effort, as in `retire_own`.
+            if let Err(e) = kept::retire(s, self.uid, &self.store, &self.file) {
+                log::warn!("Could not clean up recovery copy {}: {e}", self.file);
+            }
             return;
         }
         // If a valid write finished just before the folder changed, don't delete that old-root
@@ -1880,6 +1892,7 @@ fn jobs_skipping(
                 let usable = |slot: &&Arc<CopySlot>| {
                     slot.uid == st.uid
                         && !slot.retired.load(Ordering::SeqCst)
+                        && !slot.outdated.load(Ordering::SeqCst)
                         && (owns_copy(store.as_ref(), &slot.file) || store.available(&slot.file))
                 };
                 match slots.iter().rev().find(usable) {
@@ -1893,8 +1906,8 @@ fn jobs_skipping(
             }
         };
         let slot = slots.iter().find(|slot| slot.uid == st.uid && slot.file == file).cloned().unwrap_or_else(|| {
-            let (made, stored, retired) = Default::default();
-            Arc::new(CopySlot { uid: st.uid, file: file.clone(), location: location.clone(), made, stored, retired })
+            let (made, stored, retired, outdated) = Default::default();
+            Arc::new(CopySlot { uid: st.uid, file: file.clone(), location: location.clone(), made, stored, retired, outdated })
         });
         let order = slot.made.fetch_add(1, Ordering::SeqCst) + 1;
         // Written as a save writes it, links relative to the document's own file.
@@ -2002,15 +2015,32 @@ pub fn save_within(s: &mut Session, wait: Duration) -> std::result::Result<(), S
 }
 
 /// Document `uid` was saved, reverted or closed: its recovery copy goes, or is kept for a save whose
-/// folder is not known to be flushed ([`kept::retire`]). While a script runs the run's commit settles
-/// that.
+/// folder is not known to be flushed ([`kept::retire`]), and so does one that a job is still writing once
+/// that is done ([`RecoveryJob::finish`]). While a script runs this is only noted, for the run's commit
+/// ([`forget_after_run`]).
 pub fn forget(s: &mut Session, uid: u64) {
     if s.script_in_run {
+        if let Some(st) = s.document_mut(uid) {
+            st.recovery_outdated = true;
+        }
         return;
+    }
+    for slot in s.recovery.slots.iter().filter_map(Weak::upgrade).filter(|slot| slot.uid == uid) {
+        slot.outdated.store(true, Ordering::SeqCst);
     }
     // So does a copy of it left in an area this session left.
     drop_left(s, uid);
     retire_own(s, uid);
+}
+
+/// The documents of a script's run are the session's now: [`forget`] for those that the script saved or reverted,
+/// also when it changed them again after that, and [`forget_clean`].
+pub(crate) fn forget_after_run(s: &mut Session) {
+    let uids: Vec<u64> = s.docs.iter_mut().filter_map(|st| std::mem::take(&mut st.recovery_outdated).then_some(st.uid)).collect();
+    for uid in uids {
+        forget(s, uid);
+    }
+    forget_clean(s);
 }
 
 /// Quitting with nothing unsaved: the copies of every open document go, with this session's area
@@ -2197,6 +2227,15 @@ fn tidy_after_removal(s: &mut Session, store: &dyn RecoveryStore, file: &str) {
     {
         log::warn!("Could not clean up recovery data: {e}");
     }
+}
+
+/// The names in area `area` of `store` that no other copy may get, also when their files are gone: a flush removes the
+/// copies kept for saves by their names, and the jobs that are not done yet write theirs.
+fn held_names(s: &Session, store: &dyn RecoveryStore, area: &str) -> Vec<String> {
+    let location = store.location();
+    let slots = s.recovery.slots.iter().filter_map(Weak::upgrade);
+    let here = slots.filter(|slot| slot.location == location && slot.file.split_once('/').is_some_and(|(a, _)| a == area));
+    kept::kept_in(s, store, area).into_iter().chain(here.map(|slot| slot.file.clone())).collect()
 }
 
 /// The copies of documents open now in this session.
@@ -2460,6 +2499,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     let area = claim(s, store)?;
     let mut taken: Vec<String> = copies_in(&store.list_area(&area).map_err(EngineError::Other)?).into_iter().map(|(_, f)| f).collect();
     taken.extend(open_copies(s));
+    taken.extend(held_names(s, store.as_ref(), &area));
     let stem = file.rsplit('/').next().unwrap_or(file);
     name_restored(&mut doc, &mut meta, stem);
     let preferred = format!("{area}/{stem}");

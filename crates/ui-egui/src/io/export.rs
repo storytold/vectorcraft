@@ -15,9 +15,9 @@ use super::own_file::{
 };
 use super::save::{
     FreeNames, Losing, ReplaceAsk, ReplaceRules, WriteContext, ask_before_losing_with, check_source_overwrite, checks_replaced, claim_names,
-    digesting_fill, export_path, is_web, loss_allowed, made_file_path, note_picked, notes_of, remember_active_artboard, replacement_window,
-    report_saved, report_write_error, run_with_names, saved_status, show_with_notes, target_path, target_path_keeping, view_file, with_path,
-    write_asking_for_source, write_named_for, write_reporting, writer_error,
+    digesting_fill, export_path, is_web, loss_allowed, made_file_path, note_picked, notes_of, refuse_unended, refuse_unended_files,
+    remember_active_artboard, replacement_window, report_saved, report_write_error, run_with_names, saved_status, show_with_notes, target_path,
+    target_path_keeping, view_file, with_path, write_asking_for_source, write_named_for, write_reporting, writer_error,
 };
 use super::{EngineError, Progress, Value, VectorcraftApp, Writer, background, cancel, fileio, json, progress};
 use crate::background::{SharedStreamFn, Waits};
@@ -225,9 +225,12 @@ fn names_artboard_files(doc: &vectorcraft_doc::Document, params: &Value) -> bool
 }
 
 /// The own file of document `uid` for an export to `path`. An error when `path` is that file and must not be
-/// replaced, unless the export writes `several` files: those are named once they are encoded, and
-/// checked then. Also whether the export can write that file.
+/// replaced, and when a save or export given up on can still replace the file at `path` ([`refuse_unended`]),
+/// unless the export writes `several` files: those are named once they are encoded, and checked then. Also
+/// whether the export can write the own file.
 fn own_file_of(app: &mut VectorcraftApp, uid: u64, path: &str, several: bool) -> Result<(OwnTarget, bool), String> {
+    let refuse = |app: &mut VectorcraftApp| if several { Ok(()) } else { refuse_unended(app, true, path) };
+    refuse(app)?;
     // A Background Export is written behind the saves before it.
     if app.session.prefs.background_export && app.ui.recording.is_none() && background::has_worker(app) {
         wait_for_save_to(app, uid, path, several);
@@ -235,6 +238,8 @@ fn own_file_of(app: &mut VectorcraftApp, uid: u64, path: &str, several: bool) ->
     } else {
         before_write_at_once(app, uid, path, several);
     }
+    // The app can have given up on a write that this waited for.
+    refuse(app)?;
     let own_file = if several { OwnTarget::capture(app, uid) } else { OwnTarget::of(app, uid, path)? };
     Ok((own_file, export_may_replace(app, uid, path, several)))
 }
@@ -436,7 +441,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             fileio::portal_grants_only(&path, named.iter().map(|(p, _)| p.as_str())).map_err(|e| e.to_string())?;
             let output_format = |at| (at < enc.files.len()).then_some(f.id);
             named.iter().enumerate().try_for_each(|(at, (p, _))| asks.check_drawing(p, output_format(at)))?;
-            refuse_read_only_among(named.iter().map(|(p, _)| p))?;
+            check_replaceable(named.iter().map(|(p, _)| p))?;
             let replaced: Vec<&String> = named.iter().map(|(p, _)| p).filter(|p| asks.asks(exists.as_ref(), &path, &allowed, p)).collect();
             // The names are known only now. One that leads to the document's file is compared as that file until
             // it is written.
@@ -536,7 +541,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             app.status("");
         }
         if !replaces.is_empty()
-            && let Err(e) = replacement_window(app)
+            && let Err(e) = refuse_unended_files(app, true, &replaces).and_then(|()| replacement_window(app))
         {
             note_picked(app, &names);
             return Err(e);
@@ -957,7 +962,8 @@ pub(crate) fn written_format(id: &str, reply: &Value) -> Option<&'static str> {
 /// Runs `id` with `params` and writes its bytes to `path`, else to a picked or suggested file.
 /// With [`crate::Services::stream_shared`], desktop Export Selection encodes native output straight
 /// into the file at `path`, or into a temporary file before asking for a path.
-/// [`check_source_overwrite`] checks for lossy overwrites.
+/// [`check_source_overwrite`] checks for lossy overwrites, and [`refuse_unended`] refuses a file that a save or
+/// export given up on can still replace.
 pub(crate) fn write_output(
     app: &mut VectorcraftApp,
     id: &str,
@@ -974,7 +980,7 @@ pub(crate) fn write_output(
         params
     };
     let uid = app.session.active().map(|st| st.uid);
-    let reached = before_export(app, uid, path.as_deref());
+    let reached = before_export(app, uid, path.as_deref())?;
     // Of the document the bytes are made from: the replace question can answer after that one has closed.
     let source = app.session.active().and_then(|st| fileio::lossy_source(st, &params));
     let at = app.session.journal.len();
@@ -1068,15 +1074,16 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     let retry = app.saves.export_retry.take();
     check_loss_answer(app, &params, "file.export.pdf", true)?;
     let before = retry.unwrap_or_else(|| WriteSnapshot::capture(app));
-    if let Some(path) = params.get("path").and_then(Value::as_str)
+    let asked_in = app.session.active().map(|st| (st.uid, st.reverts));
+    let given = params.get("path").and_then(Value::as_str);
+    let reached = before_export(app, asked_in.map(|(uid, _)| uid), given)?;
+    if let Some(path) = given
         && let Some(r) = ask_export_before_losing(app, path, "file.export.pdf", &params, before)
     {
         return Ok(r);
     }
     let view = params.get("viewAfterSaving").and_then(Value::as_bool).unwrap_or(false);
     let given = params.as_object_mut().and_then(|o| o.remove("path")).and_then(|p| p.as_str().map(str::to_string));
-    let asked_in = app.session.active().map(|st| (st.uid, st.reverts));
-    let reached = before_export(app, asked_in.map(|(uid, _)| uid), given.as_deref());
     let source = app.session.active().and_then(|st| fileio::lossy_source(st, &params)).map(|source| source.writing(Some("pdf")));
     let at = app.session.journal.len();
     // The command gets no path, so it needs no answer about the file, and takes no list of files.
@@ -1129,6 +1136,7 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     match given {
         Some(p) => finish(app, p),
         None => target_path(app, None, "pdf", move |app, picked| {
+            refuse_unended(app, true, &picked)?;
             if let Some(r) = crate::dialogs::export_as::scoped(app, export_as_scope, |app| {
                 ask_export_before_losing(app, &picked, "file.export.pdf", &params, made_at)
             }) {
@@ -1422,11 +1430,11 @@ impl Prepared {
     }
 }
 
-/// Refuses the files at `paths`, which are written together, when one of them is read-only
-/// ([`fileio::refuse_read_only`]): before the first of them is written, and before the question that asks to
-/// replace those that are there.
-fn refuse_read_only_among<'a>(paths: impl IntoIterator<Item = &'a String>) -> Result<(), String> {
-    paths.into_iter().try_for_each(|path| fileio::refuse_read_only(path)).map_err(|e| e.to_string())
+/// Refuses the files at `paths`, which are written together, when one of them is read-only, or when a canceled save
+/// or export that the app gave up on can still replace one ([`fileio::check_replaceable`]): before the first of them
+/// is written, and before the question that asks to replace those that are there.
+fn check_replaceable<'a>(paths: impl IntoIterator<Item = &'a String>) -> Result<(), String> {
+    fileio::check_replaceable(paths.into_iter().map(String::as_str)).map_err(|e| e.to_string())
 }
 
 /// Makes the folder that staged mesh files go into.
@@ -1638,7 +1646,7 @@ fn write_prepared(
             // Encoding can create parents or outlive a change to directory aliases.
             let paths: Vec<String> = prepared.files.entries.iter().map(|(path, _, _)| path.clone()).collect();
             validate_destinations(&paths, tl!("Export outputs would write the same file: {path}. Choose a different destination."))?;
-            refuse_read_only_among(&paths[prepared.written..])?;
+            check_replaceable(&paths[prepared.written..])?;
             // Check all encoded outputs before committing the first one.
             let replaced = fileio::replaced(rules.check(), prepared.files.entries[prepared.written..].iter().map(|(p, _, _)| p.as_str()));
             if !replaced.is_empty() {
@@ -1686,6 +1694,11 @@ fn write_prepared(
     // The status bar's count before the export's own "Exporting…" line.
     let sets = app.ui.status_sets;
     background::run_with_progress(app, enabled, label, None, Some(progress), work, move |app, r| {
+        // Its work still holds the export.
+        if background::gave_up(&r) {
+            show_cancelled(app, sets, &started, vec![]);
+            return Ok(json!({ "cancelled": true }));
+        }
         let replaces = r.as_ref().map(ReplaceAsk::replaces).unwrap_or_default();
         // Files written before the Cancel arrived stay in the folder. An export whose files belong
         // together goes on once it has written one, so it still asks and reports what failed.
@@ -1872,8 +1885,8 @@ impl JointAssets {
         if self.between_meshes() { Ok(()) } else { cancel::check().map_err(|e| e.to_string()) }
     }
 
-    /// Refuse two outputs at one path, and a read-only file at a path still to write: the files made so far, and
-    /// the pictures still to encode.
+    /// Refuse two outputs at one path, and a path still to write whose file may not be replaced
+    /// ([`check_replaceable`]): the files made so far, and the pictures still to encode.
     fn validate_destinations(&self) -> Result<(), String> {
         let all = Some(Arc::new(|_: &str| true) as fileio::ReplaceCheck);
         let mut paths: Vec<String> = self.files.entries.iter().map(|(p, _, _)| p.clone()).collect();
@@ -1881,7 +1894,7 @@ impl JointAssets {
             paths.extend(export.replaced(all.as_ref()));
         }
         validate_destinations(&paths, tl!("Asset exports would write the same file: {path}. Rename an asset or use subfolders."))?;
-        refuse_read_only_among(&paths[self.written..])
+        check_replaceable(&paths[self.written..])
     }
 
     /// Make, encode and write the files, on the background thread when exports run there. Before the
@@ -1902,7 +1915,7 @@ impl JointAssets {
             }
         }
         // The files of the exports and saves started before are there by then.
-        if !enabled && !app.background.idle() {
+        if !enabled && app.background.files_pending() {
             if background::queues(app, Waits::All) {
                 let label = export_label(&self.folder);
                 let start = move |app: &mut VectorcraftApp| self.after_waiting(app).write(app, asking).map(|()| Value::Null);
@@ -1924,6 +1937,9 @@ impl JointAssets {
         let (failing, sets) = (label.clone(), app.ui.status_sets);
         let state = Arc::new(Mutex::new(Some(self)));
         let prepared = state.clone();
+        // The notes on the mesh files that are there, for an export that the app gives up on: its work holds the batch.
+        let mesh_notes = Arc::new(Mutex::new(vec![]));
+        let noted = mesh_notes.clone();
         background::run_with_progress(
             app,
             enabled,
@@ -1970,6 +1986,7 @@ impl JointAssets {
                     }
                     batch.files.entries[batch.written..].iter().try_for_each(|(path, _, _)| rules.check_drawing(path, None))?;
                     while batch.written < batch.files.entries.len() {
+                        *noted.lock().unwrap_or_else(PoisonError::into_inner) = batch.written_mesh_notes();
                         let bytes = batch.files.read(batch.written)?;
                         let path = &batch.files.entries[batch.written].0;
                         vectorcraft_engine::file_access::check_write(path)?;
@@ -1994,6 +2011,11 @@ impl JointAssets {
                 })
             },
             move |app, result| {
+                if background::gave_up(&result) {
+                    let notes = std::mem::take(&mut *mesh_notes.lock().unwrap_or_else(PoisonError::into_inner));
+                    show_cancelled(app, sets, &format!("{failing}…"), notes);
+                    return Ok(json!({"cancelled": true}));
+                }
                 let mut batch = state.lock().unwrap_or_else(PoisonError::into_inner).take().ok_or("nothing to export")?;
                 let replaces = result.as_ref().map(ReplaceAsk::replaces).unwrap_or_default();
                 if (result.is_err() || !replaces.is_empty()) && asked.cancelled() && !batch.between_meshes() {
@@ -2246,7 +2268,7 @@ impl OutputBatch {
         let paths: Vec<String> = self.files.entries.iter().map(|(p, _, _)| p.clone()).collect();
         validate_destinations(&paths, tl!("Export outputs would write the same file: {path}. Choose a different destination."))?;
         paths[self.written..].iter().zip(&self.formats[self.written..]).try_for_each(|(path, &format)| rules.check_drawing(path, format))?;
-        refuse_read_only_among(&paths[self.written..])?;
+        check_replaceable(&paths[self.written..])?;
         let replaces = fileio::replaced(rules.check(), paths[self.written..].iter().map(String::as_str));
         if !replaces.is_empty() {
             return Ok(json!({"replaces": replaces}));

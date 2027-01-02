@@ -726,6 +726,30 @@ mod tests {
         assert_eq!(copies(&recovery), newer);
     }
 
+    /// A restored document does not get the name of such a kept copy either, so its copy stays when the folder has been
+    /// flushed.
+    #[test]
+    fn a_restored_document_does_not_get_the_name_of_a_kept_copy() {
+        let (recovery, files, crashed) = (TempDir::new("kept-restored"), TempDir::new("kept-restored-files"), TempDir::new("kept-restored-crashed"));
+        drop(app_with_change(&recovery, &crashed, "doc.vectorcraft"));
+        let left = copies(&recovery).remove(0);
+        let (mut s, _) = app_with_change(&recovery, &files, "doc.vectorcraft");
+        let folder = HeldFolder::new(&files).unwrap();
+        run(&mut s, "document.save", json!({}));
+        let kept = copies(&recovery).into_iter().find(|copy| *copy != left).unwrap();
+        let stem = |copy: &str| copy.split_once('/').unwrap().1.to_string();
+        assert_eq!(stem(&left), stem(&kept));
+        for half in [DOC_EXT, META_EXT] {
+            std::fs::remove_file(recovery.join(format!("{kept}{half}"))).unwrap();
+        }
+        run(&mut s, "file.recovery.restore", json!({"file": left}));
+        let restored = s.doc().unwrap().recovery.as_ref().unwrap().file.clone();
+        assert!(copies(&recovery).contains(&restored));
+        folder.answer(true);
+        heartbeat(&mut s);
+        assert!(copies(&recovery).contains(&restored), "{restored}");
+    }
+
     /// A copy whose job is done only after the document was saved is kept as well: one that the job writes before
     /// or during the save, and the document's first copy, which the job writes after the save. The next launch does
     /// not offer it while the saved file is on disk.
@@ -760,6 +784,62 @@ mod tests {
             heartbeat(&mut next);
             assert_eq!(copies(&recovery), Vec::<String>::new(), "written {written} the save");
         }
+    }
+
+    /// A first copy whose job is done only after its document was saved and then changed again, by one script or not, is
+    /// not taken for a copy of those changes. It goes, or is kept for a save whose folder has not answered, and the
+    /// changes get a copy of their own, which alone is offered after a crash.
+    #[test]
+    fn a_copy_from_before_the_save_is_not_one_of_later_changes() {
+        let script = "vc.run('document.save', {}); vc.run('shape.rectangle', {x: 1, y: 1, width: 5, height: 5});";
+        for (held, by_script) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("the folder is held: {held}, by a script: {by_script}");
+            let (recovery, files) = (TempDir::new("kept-older"), TempDir::new("kept-older-files"));
+            let (mut s, _) = app_with_change(&recovery, &files, "doc.vectorcraft");
+            let uid = s.doc().unwrap().uid;
+            recovery::forget(&mut s, uid);
+            draw(&mut s);
+            let late = job(&mut s);
+            let older = late.file.clone();
+            let folder = held.then(|| HeldFolder::new(&files).unwrap());
+            if by_script {
+                run(&mut s, "script.run", json!({"source": script, "name": "save.js"}));
+            } else {
+                run(&mut s, "document.save", json!({}));
+                draw(&mut s);
+            }
+            let newer = job(&mut s);
+            let file = newer.file.clone();
+            assert_ne!(file, older, "{case}");
+            late.write().unwrap();
+            late.finish(&mut s);
+            assert!(s.doc().unwrap().recovery.is_none(), "{case}");
+            assert_eq!(copies(&recovery), if held { vec![older] } else { vec![] }, "{case}");
+            newer.write().unwrap();
+            newer.finish(&mut s);
+            assert_eq!(s.doc().unwrap().recovery.as_ref().unwrap().file, file, "{case}");
+            drop(s);
+            assert_eq!(listed(&mut app(&recovery)), [file], "{case}");
+            drop(folder);
+        }
+    }
+
+    /// Such a copy also goes when the recovery folder changes before its job is done.
+    #[test]
+    fn a_copy_from_before_the_save_goes_when_the_recovery_folder_changes() {
+        let (recovery, files, next) =
+            (TempDir::new("kept-older-moved"), TempDir::new("kept-older-moved-files"), TempDir::new("kept-older-moved-next"));
+        let (mut s, _) = app_with_change(&recovery, &files, "doc.vectorcraft");
+        let uid = s.doc().unwrap().uid;
+        recovery::forget(&mut s, uid);
+        draw(&mut s);
+        let late = job(&mut s);
+        run(&mut s, "document.save", json!({}));
+        late.write().unwrap();
+        assert_eq!(copies(&recovery), std::slice::from_ref(&late.file));
+        s.prefs.recovery_folder = next.to_str().unwrap().to_string();
+        late.finish(&mut s);
+        assert_eq!(copies(&recovery), [""; 0]);
     }
 
     /// A copy that its job still writes while a save removes it goes once the job is done.

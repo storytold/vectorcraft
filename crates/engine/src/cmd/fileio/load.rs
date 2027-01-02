@@ -5069,7 +5069,9 @@ impl<'a> ResolvedFile<'a> {
         if real == folder {
             return false;
         }
-        real.starts_with(&folder) || file_identity(real).is_some_and(|(id, names)| names > 1 && folder_has_file(&folder, id) != Some(false))
+        // A file without an identity can't be compared with the files there.
+        let may_be_there = |id: Option<(u64, u64)>| id.is_none_or(|id| folder_has_file(&folder, id) != Some(false));
+        real.starts_with(&folder) || file_identity(real).is_some_and(|(id, names)| names > 1 && may_be_there(id))
     }
 
     /// Is `other` still a canonical name for this file?
@@ -5136,7 +5138,7 @@ impl KnownFiles {
         if path.ancestors().any(|at| self.paths.contains(at)) {
             return true;
         }
-        let Some((id, names)) = file_identity(&path) else { return false };
+        let Some((Some(id), names)) = file_identity(&path) else { return false };
         // Only a file with several names can be one of them by another name.
         self.ids.contains(&id) || (names > 1 && self.paths.iter().any(|p| file_id(p) == Some(id) || folder_has_file(p, id) == Some(true)))
     }
@@ -5186,27 +5188,28 @@ fn folder_has_file(folder: &std::path::Path, id: (u64, u64)) -> Option<bool> {
 
 /// What the names of the file at `path` (hard links) have in common: its device and inode on Unix,
 /// its volume serial number and file index on Windows, where it is opened for them with no read or
-/// write access. None where the system gives none.
-fn file_id(path: &std::path::Path) -> Option<(u64, u64)> {
-    file_identity(path).map(|(id, _)| id)
+/// write access. None where the system gives none, as on a volume that does not number its files.
+pub(super) fn file_id(path: &std::path::Path) -> Option<(u64, u64)> {
+    file_identity(path).and_then(|(id, _)| id)
 }
 
-/// The [`file_id`] of the file at `path` and how many names it has.
-pub(super) fn file_identity(path: &std::path::Path) -> Option<((u64, u64), u64)> {
+/// The [`file_id`] of the file at `path` and how many names it has. None when there is no file.
+pub(super) fn file_identity(path: &std::path::Path) -> Option<(Option<(u64, u64)>, u64)> {
     identity(path, true)
 }
 
 /// The identity of the entry at `path`, without following a symbolic link there.
 pub(super) fn entry_identity(path: &std::path::Path) -> Option<(u64, u64)> {
-    identity(path, false).map(|(id, _)| id)
+    identity(path, false).and_then(|(id, _)| id)
 }
 
-fn identity(path: &std::path::Path, follow_links: bool) -> Option<((u64, u64), u64)> {
+/// What [`file_identity`] and [`entry_identity`] give for `path`.
+fn identity(path: &std::path::Path, follow_links: bool) -> Option<(Option<(u64, u64)>, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let meta = if follow_links { std::fs::metadata(path) } else { std::fs::symlink_metadata(path) }.ok()?;
-        Some(((meta.dev(), meta.ino()), meta.nlink()))
+        Some((Some((meta.dev(), meta.ino())), meta.nlink()))
     }
     #[cfg(windows)]
     {
@@ -5220,7 +5223,7 @@ fn identity(path: &std::path::Path, follow_links: bool) -> Option<((u64, u64), u
         }
         let file = options.open(path).ok()?;
         let info = winapi_util::file::information(&file).ok()?;
-        Some(((info.volume_serial_number(), info.file_index()), info.number_of_links()))
+        Some((vectorcraft_doc::source::open_file_id(&file), info.number_of_links()))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -5239,7 +5242,7 @@ fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
 /// can't be listed. Automation may write to a folder that it may not read, so the names are only for the comparison
 /// of the files that a command writes there: they do not go into a reply.
 pub(super) fn links_in(folder: &str, file: &str) -> Vec<String> {
-    let Some((id, names)) = file_identity(file.as_ref()) else { return Vec::new() };
+    let Some((Some(id), names)) = file_identity(file.as_ref()) else { return Vec::new() };
     let Ok(entries) = std::fs::read_dir(if folder.is_empty() { "." } else { folder }) else { return Vec::new() };
     let leads_to_it = |entry: &std::fs::DirEntry| {
         // Only a file with several names has one here that is no symbolic link.

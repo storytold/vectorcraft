@@ -382,6 +382,8 @@ pub struct DocState {
     recovered_title: Option<String>,
     /// The document's Data Recovery copy, once one was written ([`cmd::recovery`]).
     pub recovery: Option<cmd::recovery::RecoveryCopy>,
+    /// The running script saved or reverted the document: a copy from before that holds none of the changes since.
+    pub(crate) recovery_outdated: bool,
     /// View → Show Print Tiling, per document (view state: not saved, not undoable).
     pub print_tiling: bool,
     /// The rows open in the Layers panel (view state: not undoable; native files keep it).
@@ -1048,6 +1050,7 @@ impl DocState {
             recovered: false,
             recovered_title: None,
             recovery: None,
+            recovery_outdated: false,
             print_tiling: false,
             layers_open,
             imported_from: None,

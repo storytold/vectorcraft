@@ -2,7 +2,10 @@
 //! or an export that automation wants leaves a version that another program wrote as it is, and a save that
 //! compared the file before it was to write compares a later version again ([`OwnTarget::for_compared`]).
 
+use std::cell::Cell;
+
 use super::fileio::{OwnFile, OwnFileCell, SaveMode, one_file};
+use super::save::refuse_unended;
 use super::{VectorcraftApp, fileio};
 
 /// A document's own file, for a write that may replace it.
@@ -20,6 +23,9 @@ pub(super) struct OwnTarget {
     /// The version there at the OK of the question about replacing the file ([`note_approved`]), or the one
     /// that the save compared. That one may be replaced, a later one not.
     approved: Option<OwnFile>,
+    /// The place of the newest version in `file` when the write began, or of the one that the write noted
+    /// ([`Self::note`]).
+    newest: Cell<u64>,
 }
 
 /// A path that led to a document's own file, and the version the document knows of that file.
@@ -114,7 +120,7 @@ impl OwnTarget {
     /// that led to the file.
     pub(super) fn for_file(&self, path: &str) -> Self {
         let reached = self.compared_at(path).map(|file| (path.to_string(), file)).into_iter().collect();
-        Self { file: self.file.clone(), reached, approved: self.approved.clone(), ..*self }
+        Self { file: self.file.clone(), reached, approved: self.approved.clone(), newest: Cell::default(), ..*self }
     }
 
     fn file_at(&self, path: &str) -> Option<OwnFile> {
@@ -184,11 +190,27 @@ impl OwnTarget {
     /// writer replaces the file: the bytes are flushed to the disk before that, which takes a while too.
     /// Notes the version that the writer put in place, also when it failed after that.
     pub(super) fn replacing<T>(&self, path: &str, write: impl FnOnce() -> T) -> T {
+        self.newest.set(self.file.newest());
         let (out, placed) = fileio::comparing_own_file(self.compared_at(path), path, write);
         if let Some(placed) = placed {
-            self.file.set(placed);
+            self.note(placed);
         }
         out
+    }
+
+    /// Notes the version `file` that a write put in place. The write of a job that the app gave up on can end after a later
+    /// one: it notes nothing when the app has read or written another version since it began.
+    fn note(&self, file: OwnFile) {
+        let place = fileio::with_given_up(|given_up| if given_up { self.file.set_after(self.newest.get(), file) } else { Some(self.file.set(file)) });
+        if let Some(place) = place {
+            self.newest.set(place);
+        }
+    }
+
+    /// The place of the version this write noted.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn newest(&self) -> u64 {
+        self.newest.get()
     }
 
     /// Notes that a person just agreed to replace the file at `path`: the version there now may be replaced, a
@@ -219,7 +241,7 @@ impl OwnTarget {
             && let Some(digest) = digest()
             && let Some(written) = OwnFile::just_written(file.path(), digest)
         {
-            self.file.set(written);
+            self.note(written);
         }
     }
 
@@ -248,9 +270,12 @@ fn holds(_: &str, _: [u8; 32]) -> bool {
 
 /// What [`for_export`] needs to know before the export of document `uid` to a given `path` is encoded. When
 /// `path` leads to the document's file, waits for the document's writes in the background, one of which
-/// may write there.
-pub(super) fn before_export(app: &mut VectorcraftApp, uid: Option<u64>, path: Option<&str>) -> Option<Reached> {
-    let (uid, path) = uid.zip(path)?;
+/// may write there. An error when a save or export given up on, before or during this wait, can still replace the
+/// file at `path` ([`refuse_unended`]).
+pub(super) fn before_export(app: &mut VectorcraftApp, uid: Option<u64>, path: Option<&str>) -> Result<Option<Reached>, String> {
+    let Some(path) = path else { return Ok(None) };
+    refuse_unended(app, true, path)?;
+    let Some(uid) = uid else { return Ok(None) };
     wait_for_save_to(app, uid, path, false);
     #[cfg(not(target_arch = "wasm32"))]
     if app.automation_asked()
@@ -259,7 +284,8 @@ pub(super) fn before_export(app: &mut VectorcraftApp, uid: Option<u64>, path: Op
     {
         keeping_front(app, |app| super::background::wait_for_files_of(app, uid));
     }
-    OwnTarget::unchecked(app, uid, path).reached.pop()
+    refuse_unended(app, true, path)?;
+    Ok(OwnTarget::unchecked(app, uid, path).reached.pop())
 }
 
 /// The active document's own file, before an export is encoded that writes at once into the folders of `paths`
@@ -277,10 +303,14 @@ pub(super) fn before_files(app: &mut VectorcraftApp, paths: &[String]) -> OwnTar
 }
 
 /// [`OwnTarget::of`] for an export of document `uid` to `path` that is written at once. `reached` comes
-/// from [`before_export`]: a file that another program put at `path` during the encoding is not replaced.
+/// from [`before_export`]: a file that another program put at `path` during the encoding is not replaced, nor is one
+/// that a save or export given up on can still replace ([`refuse_unended`]).
 pub(super) fn for_export(app: &mut VectorcraftApp, uid: Option<u64>, path: &str, reached: Option<&Reached>) -> Result<OwnTarget, String> {
+    refuse_unended(app, true, path)?;
     let Some(uid) = uid else { return Ok(OwnTarget::default()) };
     before_write_at_once(app, uid, path, false);
+    // The app can have given up on a write that this waited for.
+    refuse_unended(app, true, path)?;
     let mut target = OwnTarget::unchecked(app, uid, path);
     if target.reached.is_empty() {
         target.reached.extend(reached.cloned());
@@ -400,7 +430,7 @@ mod tests {
             let _ = std::fs::remove_file(&link);
             std::fs::hard_link(&own, &link).unwrap();
             let target = crate::file_asks::as_automated(&mut app, automated, |app| {
-                let reached = before_export(app, uid, Some(&path));
+                let reached = before_export(app, uid, Some(&path))?;
                 std::fs::remove_file(&link).unwrap();
                 std::fs::write(&link, "another program's version").unwrap();
                 for_export(app, uid, &path, reached.as_ref()).map(drop)
@@ -503,7 +533,7 @@ mod tests {
             app.run("file.exportAs", json!({"path": path})).unwrap();
             let uid = app.session.active().unwrap().uid;
             assert!(app.background.writes_for(uid), "the first export is in the background");
-            let reached = before_export(app, Some(uid), Some(&path));
+            let reached = before_export(app, Some(uid), Some(&path)).unwrap();
             assert!(!app.background.writes_for(uid), "the document has no background writes");
             assert!(app.session.active().unwrap().own_file_at(&path).is_none(), "the first export replaced the hard link");
             for_export(app, Some(uid), &path, reached.as_ref()).expect("the second export is allowed");

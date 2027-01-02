@@ -589,8 +589,8 @@ fn save_template(app: &mut VectorcraftApp, picked: PathBuf, fields: Info) -> Res
     }
     // The save pick does not ask about the completed name.
     app.session.execute("file.info.templates", &json!({ "create": true })).map_err(|e| e.to_string())?;
-    let there = std::path::Path::new(&path).exists();
-    crate::io::save::replaces_found(app, &picked, &path, there, move |app, path| {
+    let there = || std::path::Path::new(&path).exists();
+    crate::io::save::replaces_found(app, &picked, &path, false, there, move |app, path| {
         let asked_in = app.session.active().map(|st| (st.uid, st.reverts));
         let source = app.session.active().and_then(|st| vectorcraft_engine::cmd::fileio::lossy_source(st, &Value::Null));
         let write = move |app: &mut VectorcraftApp, path: &str| {

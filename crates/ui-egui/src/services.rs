@@ -148,6 +148,9 @@ pub struct Services {
     pub reveal: Option<RevealFn>,
     /// Write a file from any thread (desktop): lets Background Save and Export write off the UI
     /// thread ([`background`]). Without it they run at once.
+    /// It has to write with one of the engine's writers, such as [`vectorcraft_engine::cmd::fileio::write_atomic`], and so
+    /// do `write_new`, `stream_shared`, `save_write` and `save_stream`. They refuse a file that a canceled save or export,
+    /// which the app gave up on, can still replace.
     pub write_shared: Option<background::SharedWriteFn>,
     /// Exclusive creation for exports: never replace a destination without consent.
     pub write_new: Option<WriteNewFn>,

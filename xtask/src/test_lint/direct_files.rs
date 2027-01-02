@@ -88,7 +88,9 @@ const FORMAT_WRITES: &[&str] = &[
     "write_atomic_with",
     "write_atomic_with_check",
     "write_new_checked",
+    "write_new_checked_with",
     "write_new_with",
+    "write_new_with_check",
 ];
 
 /// The functions of `File` and `OpenOptions` that lead to an open file.
@@ -107,7 +109,7 @@ type Direct<'a> = (&'a str, &'a [(&'a str, usize)], &'a str);
 const DIRECT_WRITES: &[Direct<'_>] = &[
     (
         "crates/engine/src/cmd/fileio/access.rs",
-        &[("create_checked", 2), ("write_checked", 1)],
+        &[("create_checked", 1), ("write_checked", 1)],
         "the callers check the path, and the open folder is checked again",
     ),
     ("crates/engine/src/cmd/fileio/own_file.rs", &[("write_atomic", 1)], "the apps' own writers, which check the path first"),
@@ -150,7 +152,11 @@ const DIRECT: &[Direct<'_>] = &[
         "compares files so that a batch replaces none of its sources",
     ),
     ("crates/engine/src/cmd/fileio/dxfimport.rs", &[("existing_file_identity", 2)], "compares the files of external references"),
-    ("crates/engine/src/cmd/fileio/export_names.rs", &[("dangling_target", 3)], "compares destinations; each write checks its path"),
+    (
+        "crates/engine/src/cmd/fileio/export_names.rs",
+        &[("dangling_target", 2), ("real_path", 3)],
+        "compares destinations; each write checks its path",
+    ),
     (
         "crates/engine/src/cmd/fileio/load.rs",
         &[("identity", 3), ("links_in", 1), ("real_file", 3)],

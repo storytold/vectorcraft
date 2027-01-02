@@ -168,7 +168,7 @@ fn a_round_that_fails_names_the_folder_in_use_and_what_to_do() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Hold the serial worker while the next copy is planned, then temporarily hide the marker.
+/// Hold the lane of the recovery copies while the next copy is planned, then temporarily hide the marker.
 /// The write itself must fail, not the planning step. Restore the marker and check that the
 /// previous good draft and its details survived the failure.
 fn fail_next_copy(app: &mut VectorcraftApp, folder: &std::path::Path, during: impl FnOnce(&mut VectorcraftApp)) {
@@ -180,13 +180,12 @@ fn fail_next_copy(app: &mut VectorcraftApp, folder: &std::path::Path, during: im
     let parked = marker.with_extension("parked");
     app.run("shape.ellipse", json!({"x": 100, "y": 10, "width": 20, "height": 20})).unwrap();
     super::background::threaded(app);
-    let (release, wait) = std::sync::mpsc::channel();
-    let queued = background::run(app, true, String::new(), None, move |_| wait.recv().map_err(|e| e.to_string()), |_, r| r).unwrap();
-    assert_eq!(queued["background"], true);
+    let hold = crate::testing::clipboard::hold_recovery(app, "");
+    assert_eq!(app.background.jobs.len(), 1, "the lane is held");
     assert_eq!(recovery::tick(app, 240.0), 1);
     std::fs::rename(&marker, &parked).unwrap();
     during(app);
-    release.send(json!(null)).unwrap();
+    drop(hold);
     background::wait_all(app);
     std::fs::rename(&parked, &marker).unwrap();
     assert_eq!((std::fs::read(copy).unwrap(), std::fs::read(details).unwrap()), before);
