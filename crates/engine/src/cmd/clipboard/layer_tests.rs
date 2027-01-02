@@ -551,10 +551,47 @@ fn a_paste_keeps_a_painted_clipping_path_whose_art_is_drawn_too_deep() {
     }
 }
 
-/// The paste is refused if it would supply a missing symbol and make an existing instance draw too
-/// deep. The instance stays in its group at either depth.
+/// The paste is refused if it would bring a deleted symbol back into its own document and make an
+/// existing instance draw too deep. The instance stays in its group at either depth. Without that
+/// instance, the same paste brings the symbol back.
 #[test]
 fn a_paste_that_draws_other_art_too_deep_is_refused() {
+    let defines_it = |t: &Session| t.doc().unwrap().doc.symbols.iter().any(|s| s.name == "s0");
+    for (name, use_parent) in [("innermost group (children 32 deep)", false), ("parent group (children 31 deep)", true)] {
+        let mut t = session();
+        *doc_mut(&mut t) = deep_symbols_document();
+        let d = doc_mut(&mut t);
+        let (layer, top) = (d.layers[0].id, instance(d, 0));
+        let top = d.insert(Some(layer), usize::MAX, top).unwrap();
+        t.execute("select.set", &json!({"ids": [top.0]})).unwrap();
+        t.execute("edit.copy", &json!({})).unwrap();
+        let innermost = deepest_isolated_group(&mut t);
+        // The paste goes into the layer, where the pasted instance can be drawn.
+        t.execute("object.exitIsolation", &json!({"all": true})).unwrap();
+        let held = doc_mut(&mut t);
+        held.symbols.retain(|s| s.name != "s0");
+        let group = if use_parent { held.parent_of(innermost).unwrap() } else { innermost };
+
+        let pasted = t.execute("edit.pasteInPlace", &json!({})).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((&pasted["renamed"], defines_it(&t)), (&json!([]), true), "{name}: {pasted}");
+        t.execute("edit.undo", &json!({})).unwrap();
+        assert!(!defines_it(&t), "{name}");
+
+        let held = doc_mut(&mut t);
+        let missing = instance(held, 0);
+        let missing = held.insert(Some(group), usize::MAX, missing).unwrap();
+        let refused = t.execute("edit.pasteInPlace", &json!({})).expect_err(name);
+        assert_eq!(refused.to_string(), crate::TOO_DEEP, "{name}");
+        let ids: Vec<NodeId> = node(&t, group).children().unwrap().iter().map(|c| c.id).collect();
+        assert_eq!((ids.len(), ids.last(), defines_it(&t)), (2, Some(&missing), false), "{name}");
+    }
+}
+
+/// Art from a file brings its symbol in under another name when an instance here names a missing
+/// symbol of that name. The paste then does not draw that instance, which would be too deep, and
+/// leaves out only its own instance.
+#[test]
+fn a_symbol_from_a_file_does_not_draw_a_deep_instance_of_a_missing_one() {
     let mut d = deep_symbols_document();
     let layer = d.layers[0].id;
     let (square, top) = (centered_square(&mut d, 0.0, "#ff0000"), instance(&mut d, 0));
@@ -575,10 +612,18 @@ fn a_paste_that_draws_other_art_too_deep_is_refused() {
         let held = doc_mut(&mut t);
         let missing = instance(held, 0);
         let missing = held.insert(Some(group), usize::MAX, missing).unwrap();
-        let refused = t.execute("edit.pasteInPlace", &json!({})).expect_err(name);
-        assert_eq!(refused.to_string(), crate::TOO_DEEP, "{name}");
-        let ids: Vec<NodeId> = node(&t, group).children().unwrap().iter().map(|c| c.id).collect();
-        assert_eq!((ids.len(), ids.last()), (2, Some(&missing)), "{name}");
+        let pasted = t.execute("edit.pasteInPlace", &json!({})).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(pasted["renamed"], json!([{"kind": "symbol", "from": "s0", "to": "s0 2"}]), "{name}");
+        assert_eq!(pasted["warnings"], json!([vectorcraft_doc::depth::symbols_note()]), "{name}");
+        let mut symbols: Vec<String> = t.doc().unwrap().doc.symbols.iter().map(|s| s.name.clone()).collect();
+        symbols.sort();
+        assert_eq!(symbols, ["s0 2", "s1", "s2", "s3"], "{name}");
+        let into = node(&t, group);
+        let [_, kept, square] = into.children().unwrap() else { panic!("{name}: the group holds three objects") };
+        assert_eq!(kept.id, missing, "{name}");
+        assert!(matches!(&kept.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "s0"), "{name}");
+        assert!(matches!(square.kind, NodeKind::Path { .. }), "{name}");
+        assert_eq!(pasted["ids"], json!([square.id.0]), "{name}");
     }
 }
 
