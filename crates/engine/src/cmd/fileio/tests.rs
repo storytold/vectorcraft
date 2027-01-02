@@ -1802,7 +1802,7 @@ fn with_print_off(mut doc: vectorcraft_doc::Document) -> vectorcraft_doc::Docume
 
 /// The thumbnail of a PDF page leaves out a layer that does not print, also in the art of a symbol, a
 /// pattern tile and an opacity mask, as the page does. It shows the layer when the page has it, with
-/// Include Non-Printing Layers or Create Acrobat Layers on.
+/// the option to include non-printing layers or to create PDF layers on.
 #[test]
 fn pdf_page_thumbnails_leave_out_the_layers_that_do_not_print_in_art_the_page_uses() {
     type Made = fn(&str, Sublayer) -> vectorcraft_doc::Document;

@@ -1377,9 +1377,9 @@ fn held_art_over(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) ->
 /// Add [`INCOMPLETE_EFFECTS`](vectorcraft_render::effects::INCOMPLETE_EFFECTS) to `warnings`, once, when an
 /// effect in the art over `areas` that `held` lets a picture of `doc` hold could not be applied in full. The
 /// renderer applies effects as it draws and does not count those it leaves incomplete, so this bakes the art
-/// to find them. The art over the areas is looked at only when the whole document has such an effect. Members of
-/// a clip group outside its clipping path do not count. The art of a brush counts for the strokes that draw
-/// with it. An empty list shows no art.
+/// over the areas to find them, with the symbols, pattern tiles and placed files it uses. Members of a clip group
+/// outside its clipping path do not count. The art of a brush counts for the strokes that draw with it. An empty
+/// list shows no art.
 pub(crate) fn note_incomplete_effects(doc: &Document, areas: &[craft_geom::Rect], held: HeldArt, warnings: &mut Vec<String>) {
     use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
 
@@ -1388,13 +1388,8 @@ pub(crate) fn note_incomplete_effects(doc: &Document, areas: &[craft_geom::Rect]
     }
     let shows = || {
         let doc = &*doc.without_template_sublayers();
-        let scoped = &*vectorcraft_brush::with_placed_brushes(doc);
-        let written = held.written_layers();
-        if !bakes_incomplete(scoped, written) && !brush_art_bakes_incomplete(scoped, held) {
-            return false;
-        }
-        let shown = held_art_over(scoped, areas, held);
-        loses_effect_in(scoped, &shown, held) || brush_art_bakes_incomplete(&shown, held)
+        let shown = held_art_over(&vectorcraft_brush::with_placed_brushes(doc), areas, held);
+        bakes_incomplete(&shown, held.written_layers()) || brush_art_bakes_incomplete(&shown, held)
     };
     if vectorcraft_brush::without_counting_cuts(shows) {
         warnings.push(INCOMPLETE_EFFECTS.to_owned());
