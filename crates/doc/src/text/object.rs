@@ -631,14 +631,24 @@ impl TextObject {
     }
     /// How far, in document space, the letters of type on a path that is not laid out yet can stand from
     /// the path: twice the largest character size with its baseline shift, and all that their strokes
-    /// and fills can paint ([`Self::char_paint_reach`]). 0 for other type, for type that
-    /// [`Self::letters_box`] measures, and without letters.
+    /// and fills can paint ([`Self::char_paint_reach`]). An inline graphic adds half its height and width and
+    /// its own shift to that of its run; one without [`crate::InlineArt::bounds`] counts as a square. 0 for
+    /// other type, for type that [`Self::letters_box`] measures, and without letters.
     pub(crate) fn unmeasured_letters_reach(&self) -> f64 {
         let waits = matches!(self.kind, TextKind::OnPath { .. }) && self.cached_bounds.is_none();
         if !waits || self.runs.iter().all(|r| r.text.is_empty()) {
             return 0.0;
         }
-        let scaled = |r: &TextRun| 2.0 * r.style.size.abs() * (r.style.h_scale.max(r.style.v_scale) / 100.0).max(1.0) + r.style.baseline_shift.abs();
+        let graphic = |r: &TextRun| {
+            r.inline.as_ref().map_or(0.0, |art| {
+                let height = art.safe_scale() * r.style.size.abs();
+                let sized = art.bounds.filter(|b| b.height() > 1e-9 && b.width().is_finite() && b.height().is_finite());
+                let width = sized.map_or(height, |b| b.width() * (height / b.height()));
+                (height + width) / 2.0 + art.safe_shift().abs()
+            })
+        };
+        let letters = |r: &TextRun| 2.0 * r.style.size.abs() * (r.style.h_scale.max(r.style.v_scale) / 100.0).max(1.0) + r.style.baseline_shift.abs();
+        let scaled = |r: &TextRun| letters(r) + graphic(r);
         let local = self.runs.iter().map(scaled).filter(|reach| reach.is_finite()).fold(0.0, f64::max);
         local * crate::image_quad::max_stretch(self.xf) + self.char_paint_reach()
     }

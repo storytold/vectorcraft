@@ -1861,6 +1861,39 @@ mod tests {
         }
     }
 
+    /// A Grid Repeat that is flipped lays its copies out to the right again, past the flipped box of the
+    /// Grid. An image in such a copy shows, and one past a Grid that only moves does not.
+    #[test]
+    fn an_image_shows_in_the_copies_that_a_flipped_repeat_lays_out_again() {
+        // Copies at 0..2, 22..24 and 44..46.
+        let mut row = crate::RepeatSpec::grid(vec![Arc::new(picture(40))], 20.0, 20.0);
+        let crate::RepeatKind::Grid { rows, cols, .. } = &mut row.kind else { panic!("expected a grid") };
+        (*rows, *cols) = (1, 3);
+        let row = Node::new(NodeId(41), NodeKind::Repeat(row));
+        // The flipped copies are at 198..200, 220..222 and 242..244, and the flipped box ends at 200.
+        let flip = Affine::new([-1.0, 0.0, 0.0, 1.0, 200.0, 0.0]);
+        let mirror = crate::RepeatSpec {
+            kind: crate::RepeatKind::Mirror { angle: 90.0, center: Point::new(100.0, 0.0) },
+            source: vec![Arc::new(row.clone())],
+        };
+        let mirror = Node::new(NodeId(42), NodeKind::Repeat(mirror));
+        assert!(mirror.geometric_bounds().is_some_and(|b| b.x1 < 201.0), "{:?}", mirror.geometric_bounds());
+        let mut moving = crate::RepeatSpec::grid(vec![Arc::new(row.clone())], 20.0, 20.0);
+        let crate::RepeatKind::Grid { rows, cols, .. } = &mut moving.kind else { panic!("expected a grid") };
+        (*rows, *cols) = (1, 2);
+        let moving = Node::new(NodeId(42), NodeKind::Repeat(moving));
+        let d = with_symbols(Document::new(300.0, 300.0), vec![("Row", row)]);
+        for (what, art, x, shows) in [
+            ("a flipped copy", mirror.clone(), 241.0, true),
+            ("past a copy that moves", moving, 241.0, false),
+            ("a flipped instance", instance(42, "Row", flip), 241.0, true),
+            ("past an instance that moves", instance(42, "Row", Affine::translate((100.0, 0.0))), 241.0, false),
+        ] {
+            assert_eq!(clipped(50, x, art).shows_image_in(Some(&d)).shows, shows, "{what}");
+        }
+        assert!(clipped(50, 241.0, mirror).shows_image_in(None).shows, "a flipped copy, without a document");
+    }
+
     /// The search for an image counts the objects of a clipping path toward its limit at each place: art
     /// without an image passes it with 300 instances of a clipping path of 500 paths, and not with 100.
     #[test]

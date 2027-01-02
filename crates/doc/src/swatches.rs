@@ -586,11 +586,14 @@ pub fn node_paints(n: &Node) -> impl Iterator<Item = &Paint> {
     node_paints_of_rows(n, false)
 }
 
-/// [`node_paints`], without those of the hidden fills and strokes of the object and its type path for
-/// `visible_only`.
+/// [`node_paints`], without those of the hidden fills and strokes of the object and its type path, and
+/// without the type path paint that point type stores and does not draw, for `visible_only`.
 pub(crate) fn node_paints_of_rows(n: &Node, visible_only: bool) -> impl Iterator<Item = &Paint> {
     let (runs, type_path) = match &n.kind {
-        NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice())),
+        NodeKind::Text(t) => {
+            let drawn = !visible_only || !matches!(t.kind, crate::TextKind::Point);
+            (t.runs.as_slice(), t.type_path_paint.as_deref().filter(|_| drawn).map_or(&[][..], |a| a.items.as_slice()))
+        }
         _ => (&[][..], &[][..]),
     };
     let shown = move |it: &&AppearanceItem| !visible_only || it.visible();

@@ -1045,13 +1045,17 @@ mod tests {
         assert!(strokes >= moved + 202, "the art is copied to scale its strokes and again to place it: {strokes}");
         assert_eq!(spent(&doc, &["Scaled", "Scaled"]), scaled);
         assert_eq!(spent(&doc, &["Moved", "Moved again"]), moved, "the art that both show is counted once");
-        let mut kept = doc.clone();
-        kept.keep_inline_sizes_of(&doc);
-        assert_eq!(spent(&kept, &["Moved", "Moved again"]), moved, "also for the sizes that a copy keeps");
+        // A kept size stays measured, so each check takes a copy that has measured none.
+        let keeping = || {
+            let mut kept = doc.clone();
+            kept.keep_inline_sizes_of(&doc);
+            kept
+        };
+        assert_eq!(spent(&keeping(), &["Moved", "Moved again"]), moved, "also for the sizes that a copy keeps");
         // A graphic that needs more than the room leaves the art measured before it to the next ones, and its
         // own art is measured again.
         assert!(moved > 0, "the art of an instance that moves it is read");
-        for (what, d) in [("the document", &doc), ("a copy that keeps the sizes", &kept)] {
+        for (what, d) in [("the document", &doc), ("a copy that keeps the sizes", &keeping())] {
             let bounds = d.inline_bounds();
             assert_eq!(bounds.measure_within(&showing(&["Moved"]), 100_000), Some(moved), "{what}");
             assert_eq!(bounds.measure_within(&showing(&["Scaled"]), 1), None, "{what}");

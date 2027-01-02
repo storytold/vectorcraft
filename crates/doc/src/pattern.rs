@@ -2875,7 +2875,7 @@ pub(crate) fn keeps_axes(a: Affine) -> bool {
 }
 
 /// Whether `node` is a Repeat or holds one, symbols aside.
-fn holds_repeat(node: &Node) -> bool {
+pub(crate) fn holds_repeat(node: &Node) -> bool {
     matches!(node.kind, NodeKind::Repeat(_)) || node.children().into_iter().flatten().any(|child| holds_repeat(child))
 }
 

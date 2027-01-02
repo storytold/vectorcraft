@@ -10,7 +10,7 @@
 - An inline graphic that is too large to measure no longer makes the next ones measure the art again that was measured before it.
 - The box of an envelope's type leaves out how far a contour fill of a clipping path reaches past the clip, and takes a group that clips to where its members overlap by that overlap, also beside type.
 - An image in a clipped Repeat, blend or envelope counts as shown where the object draws it.
-- A click hits clipped art through the letters of type on a path that is not laid out yet, as a marquee does.
+- A click hits clipped art through the letters and inline graphics of type on a path that is not laid out yet, as a marquee does.
 - An envelope of a symbol instance no longer changes the measured box of the objects beside it, in a group, layer or blend. A slice of a Repeat in a compound path covers all its copies.
 - A pattern that only a hidden fill or stroke uses does not count as overprinting.
 - A pattern or gradient fill far from the page's origin keeps its thin side when it is cut for a file.

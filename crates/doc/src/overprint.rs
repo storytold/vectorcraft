@@ -1063,7 +1063,8 @@ mod tests {
         assert!(!is_black_ink(&Color::rgb(0.0, 0.0, 0.0), 1.0, true), "RGB black is not ink");
     }
 
-    /// A pattern that only a hidden fill uses, of an object or of a type path, prints nothing.
+    /// A pattern that only a hidden fill uses, of an object or of a type path, prints nothing. Neither does
+    /// one in the type path paint that point type stores, which has no type path.
     #[test]
     fn the_pattern_of_a_hidden_fill_marks_no_overprint() {
         let tile = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
@@ -1073,16 +1074,21 @@ mod tests {
         for visible in [true, false] {
             let mut look = Appearance::basic(Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY }, Paint::None, 0.0);
             look.fill_mut().unwrap().visible = visible;
-            let mut type_on_path = TextObject::point(Point::ZERO, "Type", CharStyle::default());
-            type_on_path.type_path_paint = Some(Box::new(look.clone()));
-            for (what, art) in
-                [("a path", Node::path(NodeId(0), tile.clone(), look)), ("a type path", Node::new(NodeId(0), NodeKind::Text(Box::new(type_on_path))))]
-            {
+            let mut point_type = TextObject::point(Point::ZERO, "Type", CharStyle::default());
+            point_type.type_path_paint = Some(Box::new(look.clone()));
+            let area_type = TextObject { kind: crate::TextKind::Area { frame: tile.clone() }, ..point_type.clone() };
+            assert_eq!([&area_type, &point_type].map(|t| t.type_path_appearance().is_some()), [true, false], "only area type draws a type path");
+            let typed = |t: TextObject| Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
+            for (what, art, marked) in [
+                ("a path", Node::path(NodeId(0), tile.clone(), look), visible),
+                ("a type path", typed(area_type), visible),
+                ("point type", typed(point_type), false),
+            ] {
                 let mut d = Document::new(100.0, 100.0);
                 d.patterns.push(pattern.clone());
                 let n = Node { id: d.alloc_id(), ..art };
                 d.insert(d.default_layer(), 0, n).unwrap();
-                assert_eq!(d.has_marked_overprint(|_, _, _| vec![]), visible, "{what}, visible {visible}");
+                assert_eq!(d.has_marked_overprint(|_, _, _| vec![]), marked, "{what}, visible {visible}");
             }
         }
     }

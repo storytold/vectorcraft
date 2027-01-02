@@ -1374,8 +1374,8 @@ fn only_drawn_row(ap: &Appearance) -> Option<usize> {
 /// brush, dashes, or width profile. A stroke gradient laid along or across the path is refused. Keys
 /// whose visible color adjustments differ are refused, because a step has those of one key only.
 fn ring_fill_side(a: &Appearance, b: &Appearance) -> Option<Side> {
-    fn adjustments(ap: &Appearance) -> impl Iterator<Item = (&String, &serde_json::Value)> {
-        ap.effects.iter().filter(|e| e.visible).map(|e| (&e.id, &e.params))
+    fn adjustments(ap: &Appearance) -> impl Iterator<Item = &crate::Effect> {
+        ap.effects.iter().filter(|e| e.visible)
     }
     if has_shape_effects(a) || has_shape_effects(b) || !adjustments(a).eq(adjustments(b)) {
         return None;
@@ -15252,18 +15252,24 @@ mod tests {
     }
 
     /// A color adjustment of a key reads neither its fill nor its stroke, so the steps are the rings, and
-    /// have the stroke edges, that they have without it.
+    /// have the stroke edges, that they have without it. So they are when one key stores a number of the
+    /// adjustment as an integer and the other as a float.
     #[test]
     fn a_color_adjustment_keeps_rings_and_stroke_edges() {
-        let adjusted = |mut n: Node| {
-            n.appearance.effects.push(crate::Effect { id: "adjust.levels".into(), params: serde_json::Value::Null, visible: true });
+        let with_params = |mut n: Node, params: serde_json::Value| {
+            n.appearance.effects.push(crate::Effect { id: "adjust.levels".into(), params, visible: true });
             n
         };
+        let adjusted = |n: Node| with_params(n, serde_json::Value::Null);
         let filled = smooth_key((0.0, 0.0), (40.0, 40.0), Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 1.0);
         let stroked = smooth_key((200.0, 0.0), (40.0, 40.0), Paint::None, Paint::solid(Color::BLACK), 4.0);
-        let ring = Lerp::new(&adjusted(filled), &adjusted(stroked), (None, None)).with_rings(true).at(0.5);
-        assert!(ring.appearance.fill_paint().is_none(), "{:?}", ring.appearance);
-        assert_eq!(ring.appearance.stroke().map(|s| s.align), Some(StrokeAlign::Inside));
+        let (integer, float) = (serde_json::json!({ "gamma": 2 }), serde_json::json!({ "gamma": 2.0 }));
+        for (x, y) in [(serde_json::Value::Null, serde_json::Value::Null), (integer.clone(), float.clone()), (float, integer)] {
+            let case = format!("{x} and {y}");
+            let ring = Lerp::new(&with_params(filled.clone(), x), &with_params(stroked.clone(), y), (None, None)).with_rings(true).at(0.5);
+            assert!(ring.appearance.fill_paint().is_none(), "{case}: {:?}", ring.appearance);
+            assert_eq!(ring.appearance.stroke().map(|s| s.align), Some(StrokeAlign::Inside), "{case}");
+        }
 
         let (inside, outside) = (aligned_key(0.0, 4.0, StrokeAlign::Inside), aligned_key(200.0, 8.0, StrokeAlign::Outside));
         let step = Lerp::new(&adjusted(inside), &adjusted(outside), (None, None)).with_stroke_edges(true).at(0.25);

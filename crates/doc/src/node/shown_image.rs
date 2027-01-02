@@ -153,6 +153,17 @@ pub(super) fn has_visible_effects(n: &Node) -> bool {
     n.appearance.effects.iter().any(|e| e.visible)
 }
 
+/// Can a Repeat that the live object `n` draws at `place` lay its copies out again, past the box of `n`? One
+/// does when a copy in `n` or `place` turns, flips or stretches it. Without `place`, any Repeat among the
+/// objects that `n` holds counts.
+fn lays_out_copies_again(n: &Node, place: Option<Place<'_>>) -> bool {
+    let Some(place) = place else {
+        return n.children().into_iter().flatten().any(|c| crate::pattern::holds_repeat(c));
+    };
+    let boxes = place.symbols.symbol_boxes();
+    boxes.turns_repeats(n, false) || boxes.lays_out_repeats_again(n, place.xf)
+}
+
 /// The box that the clipping path of `n` shows, moved by `xf`. `None` without a clipping path, for one of
 /// type, with a symbol instance or with effects, whose region is not its own box, and once `objects`
 /// passes [`MAX_OBJECTS`]. Each object of the path adds to `objects` twice: for this look and for its box.
@@ -193,7 +204,7 @@ impl Search {
                 let past = |b: Rect| xf.transform_rect_bbox(b).intersect(clip).area() <= 0.0;
                 // The steps of a blend can lie past its keys and its spine.
                 let drawn = || if matches!(n.kind, NodeKind::Blend { .. }) { n.reach_bounds() } else { n.geometric_bounds() };
-                (!crate::inline::holds_instances(n) && drawn().is_some_and(past)).then_some(Rect::ZERO)
+                (!crate::inline::holds_instances(n) && drawn().is_some_and(past) && !lays_out_copies_again(n, place)).then_some(Rect::ZERO)
             }
             (shown, _) => shown,
         };
