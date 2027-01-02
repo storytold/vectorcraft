@@ -177,20 +177,21 @@ pub fn assert_opacity_slides(panel: &mut Panel, name: &str, opacity: impl Fn(&Pa
 }
 
 /// Drags from the arrow of the Opacity field named `name`, whose slider is closed, past the end of its range and keeps
-/// the button down. `opacity` grows with each move, also between two hundredths of a percent, and is 1 at the end.
+/// the button down. `opacity` follows each move in whole percents, also where the pointer is half a point further, and
+/// is 1 at the end.
 pub fn assert_opacity_follows_its_arrow(panel: &mut Panel, name: &str, opacity: impl Fn(&Panel) -> f32) {
     let arrow = panel.part_rect_role(name, Role::SPIN_BUTTON, PartKey::new("slider")).expect("the field shows its arrow").center();
-    let mut last = opacity(panel);
+    let mut last = opacity(panel) * 100.0;
     panel.drag_hold_between(arrow, arrow + vec2(4.0, 0.0));
-    for x in [7.377, 14.913, 22.131, 9000.0] {
+    for x in [7.5, 9.5, 14.913, 22.131, 9000.0] {
         panel.frame_with(vec![moved(arrow + vec2(x, 0.0))]);
         // An edit reaches the document after the frame that made it.
         panel.frame();
-        let now = opacity(panel);
-        assert!(now > last, "{name}: {now} after {last}, {x} points from the arrow");
-        last = now;
+        let percent = opacity(panel) * 100.0;
+        assert!(percent > last && (percent - percent.round()).abs() < 1e-3, "{name}: {percent}% after {last}%, {x} points from the arrow");
+        last = percent;
     }
-    assert_eq!(last, 1.0, "{name}: past the end of the range");
+    assert_eq!(last, 100.0, "{name}: past the end of the range");
 }
 
 /// The room every panel is drawn in: narrow like a docked panel, tall enough for its last section.
