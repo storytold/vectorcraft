@@ -1067,13 +1067,14 @@ pub(super) struct DrawnBoxes(HashMap<NodeId, Vec<craft_geom::Rect>>);
 
 impl DrawnBoxes {
     /// [`Self::of`] `doc` with the files of its placed documents, looked for from `base`, as the files written
-    /// of it show them. A document that is not read has only the box that it is placed by.
+    /// of it show them: with their own symbols and brushes. A document that is not read has only the box that it
+    /// is placed by.
     pub(super) fn of_full(doc: &Document, base: LinkBase<'_>) -> Self {
         use crate::cmd::place::document::{placed_links, with_placed_files};
 
         let full = with_placed_files(doc, doc, &placed_links(doc), base);
         let _reads = full.use_prepared_placed_reads();
-        Self::of(&full)
+        Self::of(&vectorcraft_brush::with_placed_brushes(&full).with_placed_art())
     }
 
     pub(super) fn of(doc: &Document) -> Self {
@@ -1190,15 +1191,31 @@ fn shows_file(n: &Node, with_files: &HashSet<&str>) -> bool {
 fn symbols_with_files(doc: &Document) -> HashSet<&str> {
     use std::ops::ControlFlow::{Break, Continue};
 
-    let mut found = HashSet::new();
-    loop {
-        let shows = |n: &Node| n.try_walk(&mut |n| if shows_file(n, &found) { Break(()) } else { Continue(()) }).is_break();
-        let more: Vec<&str> = doc.symbols.iter().filter(|s| !found.contains(s.name.as_str()) && shows(&s.art)).map(|s| s.name.as_str()).collect();
-        if more.is_empty() {
-            return found;
+    use vectorcraft_doc::NodeKind;
+
+    // The symbols whose art has an instance of each symbol, and those found whose own are still to be looked at.
+    let mut users: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut next = vec![];
+    for s in &doc.symbols {
+        let holds = s.art.try_walk(&mut |n| {
+            match &n.kind {
+                NodeKind::PlacedDocument(_) => return Break(()),
+                NodeKind::SymbolInstance { symbol, .. } => users.entry(symbol).or_default().push(&s.name),
+                _ => {}
+            }
+            Continue(())
+        });
+        if holds.is_break() {
+            next.push(s.name.as_str());
         }
-        found.extend(more);
     }
+    let mut found = HashSet::new();
+    while let Some(name) = next.pop() {
+        if found.insert(name) {
+            next.extend(users.remove(name).into_iter().flatten());
+        }
+    }
+    found
 }
 
 /// `doc` with empty layers: the pages of a `.ai` file saved without PDF content.

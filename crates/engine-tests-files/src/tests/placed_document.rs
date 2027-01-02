@@ -2705,10 +2705,15 @@ fn vector_exports_draw_a_reshaped_placed_file_with_its_own_brushes() {
     }
 }
 
-/// A file with a 20 pt square that an effect of its layer moves 100 pt right.
-fn moved_square() -> Vec<u8> {
+/// A file with a 20 pt square that an effect of its layer moves 100 pt right. With `in_symbol`, the square
+/// is a symbol of the file.
+fn moved_square(in_symbol: bool) -> Vec<u8> {
     let mut d = Document::new(100.0, 100.0);
-    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(40.0, 40.0, 60.0, 60.0)), look([0; 3]));
+    let mut square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(40.0, 40.0, 60.0, 60.0)), look([0; 3]));
+    if in_symbol {
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art: std::sync::Arc::new(square) });
+        square = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: craft_geom::Affine::IDENTITY });
+    }
     d.insert(Some(d.layers[0].id), 0, square).unwrap();
     let moved = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 100}), visible: true };
     std::sync::Arc::make_mut(&mut d.layers[0]).appearance.effects.push(moved);
@@ -2720,9 +2725,9 @@ fn moved_square() -> Vec<u8> {
 #[test]
 fn artboard_files_hold_art_moved_out_of_a_placed_file_that_was_not_read() {
     let dir = Folder::new("placed-moved-unread");
-    let (src, saved, out) = (dir.file("moved.vectorcraft"), dir.file("parent.vectorcraft"), dir.file("out.vectorcraft"));
-    let bytes = moved_square();
-    for format in ["vectorcraft", "ai"] {
+    let (src, saved) = (dir.file("moved.vectorcraft"), dir.file("parent.vectorcraft"));
+    for (format, in_symbol) in [("vectorcraft", false), ("vectorcraft", true), ("ai", false), ("ai", true)] {
+        let bytes = moved_square(in_symbol);
         write(&src, &bytes);
         let mut s = session();
         let r = s.execute("file.place", &json!({"path": src, "at": [-50, 150], "crop": "bounding"})).unwrap();
@@ -2737,20 +2742,23 @@ fn artboard_files_hold_art_moved_out_of_a_placed_file_that_was_not_read() {
 
         if format == "ai" {
             let ink = exported_ink(&mut s, "ai", json!({"aiVersion": "7"}));
-            assert!((ink.width() / ink.height() - 1.0).abs() < 0.2, "the square: {ink:?}");
+            assert!((ink.width() / ink.height() - 1.0).abs() < 0.2, "in a symbol {in_symbol}: {ink:?}");
             continue;
         }
+        let name = format!("out-{in_symbol}");
+        let out = dir.file(&format!("{name}.vectorcraft"));
         let params = json!({"path": out, "separateArtboards": true, "preview": false, "pdfCompatible": false});
         s.execute("file.saveCopy", &params).unwrap();
         let mut files = std::fs::read_dir(std::path::Path::new(&out).parent().unwrap()).unwrap().map(|entry| entry.unwrap().path());
-        let board = files.find(|path| path.file_name().unwrap().to_string_lossy().starts_with("out-")).expect("a file of the artboard");
+        let of_board = |path: &std::path::PathBuf| path.file_name().unwrap().to_string_lossy().starts_with(&format!("{name}-"));
+        let board = files.find(of_board).expect("a file of the artboard");
         let mut opened = session();
         open(&mut opened, &board.to_string_lossy());
         let mut found = false;
         for layer in &opened.doc().unwrap().doc.layers {
             layer.walk(&mut |n| found |= matches!(n.kind, NodeKind::PlacedDocument(_)));
         }
-        assert!(found, "the artboard's file has the placed file");
+        assert!(found, "in a symbol {in_symbol}: the artboard's file has the placed file");
     }
 }
 
@@ -2761,7 +2769,7 @@ fn artboard_files_hold_art_moved_out_of_a_placed_file_that_was_not_read() {
 fn vector_exports_draw_what_an_effect_moves_out_of_a_placed_file() {
     let dir = Folder::new("placed-moved-exports");
     let src = dir.file("moved.vectorcraft");
-    write(&src, &moved_square());
+    write(&src, &moved_square(false));
 
     let mut wrong = vec![];
     for in_symbol in [false, true] {
