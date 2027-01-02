@@ -187,6 +187,8 @@ impl CopyWorkDone {
                 }
                 (Ok(()), Work::Remove) => s.recovery.apart.going.retain(|copy| !copy.is(store.as_ref(), &file)),
                 (Ok(()), Work::Name { files, .. }) => kept::named(s, store.as_ref(), &file, &files),
+                // A later save changed the files, and the work for that save names them.
+                (Err(_), Work::Name { generation, taken, .. }) if generation.load(Ordering::SeqCst) != taken => {}
                 (Err(e), _) => log::warn!("Could not clean up recovery copy {file}: {e}"),
             }
         }
@@ -472,6 +474,9 @@ pub(super) mod tests {
         run(&mut s, "file.recovery.save", json!({}));
         let new = s.doc().unwrap().recovery.as_ref().unwrap().file.clone();
         assert_ne!(old[0], new);
+        // The heartbeat makes the removal due again.
+        heartbeat(&mut s);
+        assert!(s.recovery.apart.going[0].due);
         assert!(copy_work(&mut s).is_empty(), "the store has not answered");
 
         go.send(()).unwrap();

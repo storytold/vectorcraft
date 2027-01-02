@@ -6,7 +6,7 @@
 //! default answer, and asks nothing. Once the session ends, the process can be stopped as soon as the
 //! window has returned from `WM_ENDSESSION`. The window procedure here therefore runs a frame of the
 //! app before it returns, and that frame writes the recovery copies
-//! ([`VectorcraftApp::session_ends`]). When the sign-out is canceled, the message says so and the app
+//! ([`vectorcraft_ui_egui::VectorcraftApp::session_ends`]). When the sign-out is canceled, the message says so and the app
 //! goes on.
 //!
 //! Windows calls the window procedure directly for these messages. They are never in the thread's

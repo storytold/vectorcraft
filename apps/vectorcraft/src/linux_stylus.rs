@@ -5,8 +5,10 @@
 //! the run and doesn't return it. [`End`] notices that the run ended that way.
 
 use std::cell::{Cell, RefCell};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use eframe::AppCreator;
 use winit::application::ApplicationHandler;
@@ -18,7 +20,7 @@ use winit::window::{Window, WindowId};
 
 use eframe::UserEvent;
 
-use super::unix_session_end::{display_gone, watch_display};
+use super::unix_session_end::{ask_display_gone, display_gone, watch_display};
 
 /// `BTN_STYLUS` and neighbours (`linux/input-event-codes.h`): pen barrel buttons Wayland passes
 /// through the pointer protocol as non-standard mouse buttons.
@@ -106,7 +108,11 @@ pub fn run_native(app_name: &str, mut native_options: eframe::NativeOptions, app
         hook(&mut builder);
     }
     let event_loop = builder.build().map_err(eframe::Error::WinitEventLoop)?;
-    watch_display(&event_loop);
+    let proxy = event_loop.create_proxy();
+    watch_display(&event_loop, move || {
+        // Any event will do: an idle loop calls [`Forwarder::forward`] only for one. Without a loop there is nothing to wake.
+        let _ = proxy.send_event(UserEvent::RequestRepaint { viewport_id: egui::ViewportId::ROOT, when: Instant::now(), cumulative_pass_nr: 0 });
+    });
     event_loop.set_control_flow(ControlFlow::Poll);
     let end = End::default();
     let inner = eframe::create_native(app_name, native_options, end.watch(app_creator), &event_loop);
@@ -117,6 +123,17 @@ pub fn run_native(app_name: &str, mut native_options: eframe::NativeOptions, app
         return Err(eframe::Error::WinitEventLoop(EventLoopError::ExitFailure(1)));
     }
     app.end.result()
+}
+
+/// Runs `handle` → whether it panicked while the X server is gone, as `gone` tells: winit panics when some of its
+/// requests for a window can't be sent. Any other panic goes on.
+fn fails_without_display(handle: impl FnOnce(), gone: impl FnOnce() -> bool) -> bool {
+    let Err(panic) = catch_unwind(AssertUnwindSafe(handle)) else { return false };
+    if !gone() {
+        resume_unwind(panic);
+    }
+    log::warn!("the X server went away: {}", vectorcraft_engine::guard::panic_message(panic.as_ref()));
+    true
 }
 
 struct Forwarder<'a> {
@@ -132,7 +149,11 @@ impl<'a> Forwarder<'a> {
             event_loop.exit();
             return;
         }
-        handle(&mut self.inner);
+        let inner = &mut self.inner;
+        if fails_without_display(|| handle(inner), || ask_display_gone(event_loop)) {
+            event_loop.exit();
+            return;
+        }
         self.handled(event_loop);
     }
 
@@ -252,6 +273,14 @@ mod tests {
         if let Err(e) = closed.result() {
             panic!("a normal quit is an error: {e}");
         }
+    }
+
+    #[test]
+    fn a_panic_ends_the_loop_only_when_the_x_server_is_gone() {
+        assert!(!fails_without_display(|| {}, || panic!("asked after an event that was handled")));
+        assert!(fails_without_display(|| panic!("no window"), || true));
+        let other = catch_unwind(|| fails_without_display(|| panic!("a fault of the app"), || false)).unwrap_err();
+        assert_eq!(vectorcraft_engine::guard::panic_message(other.as_ref()), "a fault of the app");
     }
 
     #[test]

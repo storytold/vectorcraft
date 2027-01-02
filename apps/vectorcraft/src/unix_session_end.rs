@@ -15,7 +15,7 @@
 //! app starts treat them as usual.
 //!
 //! Xlib ends the process when the connection to the X server breaks, unless the display has a handler for
-//! that (`XSetIOErrorExitHandler(3)`). With the handlers here the event loop ends instead
+//! that (`XSetIOErrorExitHandler(3)`). The handlers here wake the event loop, which then ends
 //! (`linux_stylus`), and eframe closes the app, which writes the recovery copies.
 //!
 //! Signal handlers and Xlib have no safe API in the app's dependencies, hence the `unsafe_code` allowance.
@@ -24,6 +24,13 @@
 use std::io::Read;
 use std::os::fd::IntoRawFd as _;
 use std::sync::atomic::{AtomicI32, Ordering};
+
+#[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+use libc::__errno as errno;
+#[cfg(any(target_os = "linux", target_os = "dragonfly"))]
+use libc::__errno_location as errno;
+#[cfg(target_os = "freebsd")]
+use libc::__error as errno;
 
 use super::session_end::{Ends, Note};
 
@@ -85,12 +92,8 @@ fn handle(signal: libc::c_int) -> std::io::Result<()> {
 /// The handler. It runs on any thread, in the middle of anything.
 extern "C" fn received(signal: libc::c_int) {
     match SEEN.fetch_or(bit(signal), Ordering::SeqCst) {
-        0 => {
-            let byte = 0_u8;
-            // SAFETY: one byte of this stack, to a pipe that nothing closes. Only the first signal writes,
-            // so the pipe has room and the call does not wait.
-            unsafe { libc::write(PIPE.load(Ordering::SeqCst), std::ptr::from_ref(&byte).cast(), 1) };
-        }
+        // Only the first signal writes, so the pipe has room and the call does not wait.
+        0 => write_byte(PIPE.load(Ordering::SeqCst)),
         before if ends_at_once(before, signal) => {
             // SAFETY: both calls are allowed in a handler. The raised signal waits until the handler
             // returns and then ends the process.
@@ -100,6 +103,19 @@ extern "C" fn received(signal: libc::c_int) {
             }
         }
         _ => {}
+    }
+}
+
+/// Writes one byte to `pipe`. The code that the handler interrupts finds its `errno` as it was.
+fn write_byte(pipe: libc::c_int) {
+    let byte = 0_u8;
+    // SAFETY: `errno` is the calling thread's own and stays valid as long as the thread runs. The byte is on
+    // this stack.
+    unsafe {
+        let errno = errno();
+        let before = *errno;
+        libc::write(pipe, std::ptr::from_ref(&byte).cast(), 1);
+        *errno = before;
     }
 }
 
@@ -114,12 +130,13 @@ fn ends_at_once(before: i32, signal: libc::c_int) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use display::{gone as display_gone, watch as watch_display};
+pub(crate) use display::{ask_gone as ask_display_gone, gone as display_gone, watch as watch_display};
 
 #[cfg(target_os = "linux")]
 mod display {
     use std::ffi::{CStr, c_int, c_void};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, PoisonError};
 
     use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 
@@ -129,48 +146,96 @@ mod display {
     type SetOnError = unsafe extern "C" fn(Option<OnError>) -> Option<OnError>;
     /// `XSetIOErrorExitHandler`.
     type SetOnExit = unsafe extern "C" fn(*mut c_void, Option<OnExit>, *mut c_void);
+    /// `XGetXCBConnection`.
+    type Connection = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+    /// `xcb_connection_has_error`.
+    type HasError = unsafe extern "C" fn(*mut c_void) -> c_int;
 
     /// Whether the connection to the X server broke.
     static GONE: AtomicBool = AtomicBool::new(false);
+    /// Wakes the event loop, until it has done so.
+    static WAKE: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
     /// Did the connection to the X server break? Its windows can't be drawn or answered any more.
     pub(crate) fn gone() -> bool {
         GONE.load(Ordering::SeqCst)
     }
 
-    unsafe extern "C" fn on_error(_: *mut c_void) -> c_int {
+    /// [`gone`], also when only XCB has noticed it: a request that winit sends through XCB can fail before Xlib has
+    /// called the handlers. This does not wait for the server.
+    pub(crate) fn ask_gone(event_loop: &impl HasDisplayHandle) -> bool {
+        if !gone()
+            && let Some(display) = xlib_display(event_loop)
+            && let Some(connection) = find(c"libX11-xcb.so.1", c"XGetXCBConnection")
+            && let Some(has_error) = find(c"libxcb.so.1", c"xcb_connection_has_error")
+        {
+            // SAFETY: the two functions have these signatures (`X11/Xlib-xcb.h`, `xcb/xcb.h`), and `display` is the
+            // open display of the event loop, whose connection stays open as long as the display.
+            let broken = unsafe {
+                let connection = std::mem::transmute::<*mut c_void, Connection>(connection)(display);
+                std::mem::transmute::<*mut c_void, HasError>(has_error)(connection) != 0
+            };
+            if broken {
+                broke();
+            }
+        }
+        gone()
+    }
+
+    /// Notes that the connection broke and wakes the event loop, which has no event of its own for that.
+    fn broke() {
         GONE.store(true, Ordering::SeqCst);
+        let wake = WAKE.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    unsafe extern "C" fn on_error(_: *mut c_void) -> c_int {
+        broke();
         0
     }
 
     /// Returns, so Xlib does not end the process.
     unsafe extern "C" fn on_exit(_: *mut c_void, _: *mut c_void) {
-        GONE.store(true, Ordering::SeqCst);
+        broke();
     }
 
-    /// Notes when the connection of an X11 event loop breaks ([`gone`]). Other event loops report it themselves.
-    pub(crate) fn watch(event_loop: &impl HasDisplayHandle) {
-        let Ok(RawDisplayHandle::Xlib(handle)) = event_loop.display_handle().map(|h| h.as_raw()) else { return };
-        let Some(display) = handle.display else { return };
-        if !set_handlers(display.as_ptr()) {
+    /// The display of an X11 event loop.
+    fn xlib_display(event_loop: &impl HasDisplayHandle) -> Option<*mut c_void> {
+        let RawDisplayHandle::Xlib(handle) = event_loop.display_handle().ok()?.as_raw() else { return None };
+        handle.display.map(|display| display.as_ptr())
+    }
+
+    /// Notes when the connection of an X11 event loop breaks ([`gone`]) and then calls `wake`, once. Other event loops
+    /// report it themselves.
+    pub(crate) fn watch(event_loop: &impl HasDisplayHandle, wake: impl FnOnce() + Send + 'static) {
+        let Some(display) = xlib_display(event_loop) else { return };
+        *WAKE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(wake));
+        if !set_handlers(display) {
             log::warn!("the end of the X server is not watched: unsaved changes keep their last periodic recovery copies then");
         }
+    }
+
+    /// The function `name` of `library`, if there is one.
+    fn find(library: &CStr, name: &CStr) -> Option<*mut c_void> {
+        // SAFETY: the name is a C string. winit has loaded the library, which stays loaded.
+        let library = unsafe { libc::dlopen(library.as_ptr(), libc::RTLD_NOW) };
+        if library.is_null() {
+            return None;
+        }
+        // SAFETY: an open library and a C string.
+        let function = unsafe { libc::dlsym(library, name.as_ptr()) };
+        (!function.is_null()).then_some(function)
     }
 
     /// Sets both handlers → whether this Xlib has them. Xlib calls the first for the broken connection and
     /// then the second, in whose place it ends the process.
     fn set_handlers(display: *mut c_void) -> bool {
-        // SAFETY: the name is a C string. winit has loaded the library, which stays loaded.
-        let xlib = unsafe { libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_NOW) };
-        if xlib.is_null() {
+        let xlib = c"libX11.so.6";
+        let (Some(set_on_error), Some(set_on_exit)) = (find(xlib, c"XSetIOErrorHandler"), find(xlib, c"XSetIOErrorExitHandler")) else {
             return false;
-        }
-        // SAFETY: an open library and a C string.
-        let find = |name: &CStr| unsafe { libc::dlsym(xlib, name.as_ptr()) };
-        let (set_on_error, set_on_exit) = (find(c"XSetIOErrorHandler"), find(c"XSetIOErrorExitHandler"));
-        if set_on_error.is_null() || set_on_exit.is_null() {
-            return false;
-        }
+        };
         // SAFETY: the two functions have these signatures (`XSetErrorHandler(3)`), and `display` is the
         // open display of the event loop. The handlers are functions of this program.
         unsafe {
@@ -178,6 +243,29 @@ mod display {
             std::mem::transmute::<*mut c_void, SetOnExit>(set_on_exit)(display, Some(on_exit), std::ptr::null_mut());
         }
         true
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::ptr::null_mut;
+        use std::sync::Arc;
+
+        use super::*;
+
+        /// Xlib calls both handlers for one broken connection. The loop that wakes finds that the server is gone.
+        #[test]
+        fn a_broken_connection_wakes_the_event_loop_once() {
+            let wakes = Arc::new(Mutex::new(vec![]));
+            let woken = wakes.clone();
+            *WAKE.lock().unwrap() = Some(Box::new(move || woken.lock().unwrap().push(gone())));
+            assert!(!gone());
+            // SAFETY: the handlers do not use the display.
+            unsafe {
+                on_error(null_mut());
+                on_exit(null_mut(), null_mut());
+            }
+            assert_eq!(*wakes.lock().unwrap(), [true]);
+        }
     }
 }
 
@@ -227,6 +315,15 @@ mod tests {
         }
     }
 
+    /// The write fails here, and the thread's `errno` is still the one from before.
+    #[test]
+    fn the_handler_leaves_errno_as_it_was() {
+        // SAFETY: the calling thread's own `errno`.
+        unsafe { *errno() = libc::EAGAIN };
+        write_byte(-1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EAGAIN));
+    }
+
     /// Set in the copy of the test program that [`start_copy`] starts: what that copy does.
     const COPY: &str = "VECTORCRAFT_TEST_SIGNALS";
     /// The recovery folder of the copy.
@@ -271,9 +368,18 @@ mod tests {
         assert_eq!(unsafe { libc::kill(libc::pid_t::try_from(copy.id()).unwrap(), signal) }, 0);
     }
 
+    /// Gives the signals their default action, also when the test program was started to ignore them.
+    fn reset_signals() {
+        for signal in SIGNALS {
+            // SAFETY: the process has one test and no handler for the signal.
+            unsafe { libc::signal(signal, libc::SIG_DFL) };
+        }
+    }
+
     /// What the copy does in [`a_signal_keeps_a_copy_and_ends_the_app_normally`]: the app with an unsaved drawing,
     /// whose next frame runs when the thread asks for it.
     fn run_app(folder: &str) {
+        reset_signals();
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.session.recovery.set_store(std::sync::Arc::new(FolderStore::new(folder)));
         app.session.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
@@ -309,6 +415,7 @@ mod tests {
     /// What the copy does in [`a_second_signal_ends_an_app_that_does_not_answer`]: nothing after the first signal, until
     /// its input closes.
     fn hang(ignores: Option<libc::c_int>) {
+        reset_signals();
         if let Some(signal) = ignores {
             // SAFETY: the process has one test and no handler for the signal.
             unsafe { libc::signal(signal, libc::SIG_IGN) };
