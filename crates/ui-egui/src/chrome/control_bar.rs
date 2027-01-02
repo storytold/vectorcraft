@@ -798,22 +798,39 @@ pub fn control_bar_placement(ui: &crate::state::UiState) -> &'static str {
     CONTROL_BAR_EDGES[if ui.control_bar_floating { 2 } else { usize::from(ui.control_bar_bottom) }]
 }
 
-/// Where the Control bar sits, as the shell's options slot takes it.
-pub(crate) fn control_bar_place(ui: &crate::state::UiState) -> OptionsBarPlace {
-    OptionsBarPlace::new(ui.control_bar_bottom, ui.control_bar_floating, ui.control_bar_float_pos)
+/// The top-left corner of a floating Control bar that was never moved, in window points: below the document tabs.
+const FIRST_FLOAT: [f32; 2] = [60.0, 80.0];
+
+/// Where the Control bar sits, as the shell's options slot takes it. The slot counts a floating bar's corner from the
+/// window's body, which starts at `body_start` in the window ([`crate::application_frame::body_start`]). A bar that was
+/// never moved floats at [`FIRST_FLOAT`].
+pub(crate) fn control_bar_place(ui: &crate::state::UiState, body_start: egui::Vec2) -> OptionsBarPlace {
+    let first = || [FIRST_FLOAT[0] - body_start.x, FIRST_FLOAT[1] - body_start.y];
+    let at = ui.control_bar_float_pos.or_else(|| ui.control_bar_floating.then(first));
+    OptionsBarPlace::new(ui.control_bar_bottom, ui.control_bar_floating, at)
 }
 
 /// Keeps the place the shell moved the Control bar to in the pass it drew at `drawn`; `place` equal to `drawn` is no move,
 /// and leaves a place that a command set during the pass (`window.control.dock`, a workspace) as it is. Floating keeps
 /// the edge and docking keeps the floating corner, as `window.control.dock` does; a corner that is not finite counts as
-/// unset. A bar that moved during the pass shows at its new place in the next one, which this asks for.
-pub(crate) fn keep_control_bar_place(ui: &mut crate::state::UiState, ctx: &egui::Context, drawn: OptionsBarPlace, place: OptionsBarPlace) {
+/// unset, and one that a drag did not change stays unset if it was. `body_start` is where the window's body starts after
+/// the pass. A bar that moved during the pass, or whose first place changed with the body's start, shows at its new place
+/// in the next one, which this asks for.
+pub(crate) fn keep_control_bar_place(
+    ui: &mut crate::state::UiState,
+    ctx: &egui::Context,
+    body_start: egui::Vec2,
+    drawn: OptionsBarPlace,
+    place: OptionsBarPlace,
+) {
     if place != drawn {
         ui.control_bar_bottom = place.bottom;
         ui.control_bar_floating = place.floating;
-        ui.control_bar_float_pos = place.at.filter(|at| at.iter().all(|v| v.is_finite()));
+        if place.at != drawn.at {
+            ui.control_bar_float_pos = place.at.filter(|at| at.iter().all(|v| v.is_finite()));
+        }
     }
-    if control_bar_place(ui) != drawn {
+    if control_bar_place(ui, body_start) != drawn {
         ctx.request_repaint();
     }
 }
@@ -1227,7 +1244,7 @@ pub fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     } else {
         app.ui.bar_popovers.ran = true;
     }
-    let floating = control_bar_place(&app.ui).floating;
+    let floating = app.ui.control_bar_floating;
     if app.ui.bar_popovers.floating != floating {
         // The bar left the window's edge or docked: the popovers opened from it before close, as when it is hidden.
         let popovers = &mut app.ui.bar_popovers;

@@ -328,9 +328,10 @@ impl App {
         if let Err(e) = carried {
             let message = format!("Couldn't change the icons File Explorer shows: {e}");
             log::warn!("{message}");
-            // File › Exit's "quit" stays: the status carries it to the window.
+            // File › Exit's "quit" stays: the status carries it to the window. The first frame can set this message, and
+            // the start's notices stay before it.
             if self.app.ui.status != "quit" {
-                self.app.status(message);
+                vectorcraft_ui_egui::start_notices::beside(&mut self.app, |app| app.status(message));
             }
         }
     }

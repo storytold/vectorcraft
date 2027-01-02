@@ -3069,7 +3069,11 @@ impl Session {
     }
 
     /// Cancel a dialog's live preview on a press or before a tool begins an edit, even if the preview failed.
-    /// Keep the shown selection restricted to the confirmed document ([`shown_base_selection`]).
+    /// The shown selection stays when it names the same art in the confirmed document. When the preview selected art it
+    /// made, or points of a path it recut ([`shown_base_selection`] leaves those out), or took art or points out of the
+    /// selection ([`left_of_selection`]), the selection the dialog began with is back, as after Cancel. What a command
+    /// selected or deselected during the preview stays ([`Interaction::preview_selection_changed`]), without the art and
+    /// points that only the preview has.
     /// Return whether a preview was canceled so the dialog can wait for the gesture and edit to end.
     pub(crate) fn leave_dialog_preview(&mut self) -> Result<bool> {
         if self.previewing || !self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog_preview) {
@@ -3079,19 +3083,23 @@ impl Session {
         Ok(true)
     }
 
-    /// Take the preview off, journal the restored selection, and load its paints before the tool acts.
+    /// Take the preview off, journal the shown selection where it stays ([`Self::leave_dialog_preview`]), and load its
+    /// paints before the tool acts.
     pub(crate) fn cancel_dialog_preview_for_tool(&mut self) -> Result<()> {
         let st = self.doc()?;
-        let (shown, mut selection) = (st.doc.clone(), st.selection.clone());
+        let (shown, selection) = (st.doc.clone(), st.selection.clone());
+        let chosen = st.interaction.as_ref().is_some_and(|it| it.preview_selection_changed);
         self.discard_dialog_preview()?;
         let st = self.doc_mut()?;
-        shown_base_selection(&mut selection, &shown, &st.doc);
-        if st.selection == selection {
+        let mut kept = selection.clone();
+        shown_base_selection(&mut kept, &shown, &st.doc);
+        let of_the_preview = || kept != selection || left_of_selection(&selection, &st.selection, &shown, &st.doc);
+        if st.selection == kept || !chosen && of_the_preview() {
             return Ok(());
         }
-        let steps = selection_steps(&selection, &st.selection, &st.doc, st.active_layer, &st.highlighted_rows());
+        let steps = selection_steps(&kept, &st.selection, &st.doc, st.active_layer, &st.highlighted_rows());
         let loads = selection_steps_load_paints(&steps);
-        st.selection = selection;
+        st.selection = kept;
         st.selections = st.selections.wrapping_add(1);
         let uid = st.uid;
         let (from, grouped) = (self.journal.len(), self.undo_group_docs());
@@ -3686,7 +3694,19 @@ fn preview_file_output((id, params): &(String, Value), screen_export_written: bo
 /// move (Set Corners recut it), since those numbers can name other points in `base`.
 fn shown_base_selection(selection: &mut Selection, shown: &Document, base: &Document) {
     selection.prune(base);
-    let recut: Vec<_> = selection
+    for id in recut_paths(selection, shown, base) {
+        selection.direction_handles = false;
+        selection.objects.retain(|o| *o != id);
+        selection.anchors.remove(&id);
+        selection.segments.remove(&id);
+    }
+    selection.prune(base);
+}
+
+/// The paths with anchors or segments in `selection` whose shape a dialog's preview `shown` changed in more than a move
+/// from the one in the base document `base`.
+fn recut_paths(selection: &Selection, shown: &Document, base: &Document) -> Vec<NodeId> {
+    selection
         .anchors
         .keys()
         .chain(selection.segments.keys())
@@ -3698,14 +3718,26 @@ fn shown_base_selection(selection: &mut Selection, shown: &Document, base: &Docu
                 (now, was) => now.is_some() != was.is_some(),
             }
         })
-        .collect();
-    for id in recut {
-        selection.direction_handles = false;
-        selection.objects.retain(|o| *o != id);
-        selection.anchors.remove(&id);
-        selection.segments.remove(&id);
+        .collect()
+}
+
+/// Whether what is selected in a dialog's preview `shown` of the base document `base` is what the preview left of `first`,
+/// the selection before it: without the art it removed, hid or locked, and without the anchors and segments of the paths it
+/// recut.
+fn left_of_selection(selection: &Selection, first: &Selection, shown: &Document, base: &Document) -> bool {
+    let mut left = drag_selection(first, shown);
+    for id in recut_paths(&left, shown, base) {
+        left.anchors.remove(&id);
+        left.segments.remove(&id);
     }
-    selection.prune(base);
+    let same = |other: &Selection| {
+        left.objects == other.objects
+            && left.anchors == other.anchors
+            && left.segments == other.segments
+            && left.guides == other.guides
+            && left.slices == other.slices
+    };
+    !same(first) && same(selection)
 }
 
 /// Keeps the drag selection without objects or guides that are gone, hidden, or locked.

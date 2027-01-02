@@ -141,8 +141,10 @@ impl VectorcraftApp {
         let supplied = crate::session_fonts::changes();
         let supplied_changed = std::mem::replace(&mut self.session_fonts_seen, supplied) != supplied;
         if self.fonts_changed.swap(false, Ordering::AcqRel) || supplied_changed {
-            // A failure shows in the status bar, as the menu item's does.
-            let _ = self.run_for_download("text.rescanFonts", json!({}));
+            // A warning or a failure shows in the status bar, as the menu item's does, after the start's notices.
+            crate::start_notices::beside(self, |app| {
+                let _ = app.run_for_download("text.rescanFonts", json!({}));
+            });
         }
     }
 
@@ -179,14 +181,15 @@ impl VectorcraftApp {
     /// Shows the font folder warnings this window has not shown yet in the status bar, once each
     /// ([`Self::show_background_warnings`]). `warnings` is the whole list,
     /// [`vectorcraft_text::font_folder_warnings`], whose earlier entries were shown before. The notes
-    /// of a save, an export or a startup script that the status bar shows stay after them.
+    /// of a save, an export or a startup script that the status bar shows stay after them, and the
+    /// start's notices before them ([`crate::start_notices::beside`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn report_font_folder_warnings(&mut self, mut warnings: Vec<String>) {
         let count = warnings.len();
         if count > self.font_folder_warnings_shown {
             let earlier: Vec<String> = warnings.drain(..self.font_folder_warnings_shown).collect();
             let others = self.ui.status_notes.as_ref().is_some_and(|(_, notes)| notes.iter().any(|note| !earlier.contains(note)));
-            self.show_background_warnings(warnings, others);
+            crate::start_notices::beside(self, |app| app.show_background_warnings(warnings, others));
             self.font_folder_warnings_shown = count;
         }
     }
@@ -479,6 +482,32 @@ mod tests {
         app.report_font_folder_warnings(warnings);
         assert_eq!(app.ui.status, later);
         assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), vec![later.to_owned()])));
+    }
+
+    /// The font folder warnings of the first frame go after the notices of a start that set no other message, and the
+    /// hover lists each of them once. The next message replaces the notices and the warnings.
+    #[test]
+    fn font_folder_warnings_go_after_the_notices_of_the_start() {
+        use crate::chrome::status_bar::status_hover;
+        use crate::chrome::status_message;
+        use crate::start_notices::{files_asked, keep, poll};
+
+        let all = ["First font folder warning", "Second font folder warning"].map(str::to_owned);
+        for (count, shown, hover) in [
+            (1, "Start notice; First font folder warning", None),
+            (2, "Start notice; First font folder warning (+1)", Some("• Start notice\n• First font folder warning\n• Second font folder warning")),
+        ] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.status_first("Start notice");
+            keep(&mut app);
+            files_asked(&mut app);
+            poll(&mut app);
+            app.report_font_folder_warnings(all[..count].to_vec());
+            assert_eq!(status_message(&app), shown);
+            assert_eq!(status_hover(&app).as_deref(), hover);
+            app.status("Later");
+            assert_eq!(status_message(&app), "Later");
+        }
     }
 
     /// The warnings of a save shown when a font folder warning arrives stay in the hover after it, and a print failure

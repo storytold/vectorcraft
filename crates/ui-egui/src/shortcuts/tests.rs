@@ -216,6 +216,42 @@ fn cmd_enter_bound_to_an_effect_runs_the_effect_not_the_tool() {
     assert_eq!(open_effect(&app).as_deref(), Some("distort.transform"), "the effect's, not Move: {:?}", dialog_kind(&app));
 }
 
+/// In a floating panel's window an Enter that no control took opens the Selection tool's Move dialog, but not under a
+/// popup in which nothing has the focus.
+#[test]
+fn enter_in_a_floating_panels_window_opens_no_tool_dialog_under_a_popup() {
+    use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
+    use craft::ui::display::Text;
+    use craft::ui::popover::Popover;
+
+    for popup in [false, true] {
+        let mut app = app_with_a_selected_rectangle();
+        app.select_tool("selection");
+        let ctx = ready(&mut app);
+        let pass = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+            crate::testing::part_frame(app, &ctx, egui::RawInput { events, ..Default::default() }, |app, ui| {
+                if popup {
+                    Popover::new("Options", Bind::given(true)).at_point(egui::pos2(300.0, 200.0)).show(ui, |ui, _| {
+                        Text::new("Elsewhere").show(ui);
+                    });
+                }
+                crate::shortcuts::palette_window_keys(app, ui.ctx());
+            });
+        };
+        for _ in 0..3 {
+            pass(&mut app, vec![]);
+        }
+        ctx.memory_mut(|memory| {
+            if let Some(focused) = memory.focused() {
+                memory.surrender_focus(focused);
+            }
+        });
+        assert_eq!(app.dialog_has_keys(), popup, "the popup is open");
+        pass(&mut app, tap(Key::Enter, Modifiers::NONE));
+        assert_eq!(dialog_kind(&app).as_deref(), (!popup).then_some("object.move"), "a popup is open: {popup}");
+    }
+}
+
 /// Every shortcut the command specs and the UI commands name is a default of the catalogue.
 #[test]
 fn all_registered_shortcuts_parse() {

@@ -240,7 +240,9 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
     if busy(app) {
         if agents_can_act(app) && !app.autosave.waited_for_agent {
             app.autosave.waited_for_agent = true;
-            app.status("Saving changes to the file automatically waits until the agent's request ends.");
+            crate::start_notices::beside(app, |app| {
+                app.status("Saving changes to the file automatically waits until the agent's request ends.");
+            });
         }
         return Some(RETRY);
     }
@@ -351,7 +353,7 @@ pub(crate) fn save_front(app: &mut VectorcraftApp) -> bool {
             app.autosave.saving.retain(|u| *u != uid);
             let line = crate::i18n::fmt("Couldn't save {title} automatically: {error}", &[("title", &title), ("error", &e)]);
             log::warn!("vectorcraft: {line}");
-            app.status(line);
+            crate::start_notices::beside(app, |app| app.status(line));
             false
         }
     }
