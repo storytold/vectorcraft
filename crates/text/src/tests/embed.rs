@@ -71,6 +71,24 @@ fn licensed_font(family: &str, fs_type: u16) -> Vec<u8> {
     data
 }
 
+/// A face lacks all of some characters when it maps none of them to a glyph of its own. A character
+/// mapped to the glyph for missing characters (0) is one it lacks.
+#[test]
+fn a_face_lacks_characters_it_maps_to_no_glyph_of_its_own() {
+    let source = licensed_font("Lacking Sans3", 0);
+    let map = embed::cmap(&[(u32::from('a'), 0), (u32::from('b'), source_sans_gid('b').unwrap())]);
+    let db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(db.add_font(with_tables(&source, &[(b"cmap", map)])), 1);
+    let face = db.face("Lacking Sans3", "Regular").unwrap();
+    let rows: [(&[char], bool); 6] =
+        [(&[], true), (&['a'], true), (&['c', 'c', '\u{10fffd}'], true), (&['b'], false), (&['a', 'c', 'b'], false), (&['b', 'c', 'b'], false)];
+    for (chars, lacks) in rows {
+        assert_eq!(face.lacks_all(chars), lacks, "{chars:?}");
+        // A subset can be made for just the others.
+        assert_eq!(face.embed_subset(chars).is_some_and(|font| font.subset), !lacks, "{chars:?}");
+    }
+}
+
 /// A font file goes with a document (File → Package) only when exports may embed it: not when
 /// its license is restricted or allows bitmaps only.
 #[test]

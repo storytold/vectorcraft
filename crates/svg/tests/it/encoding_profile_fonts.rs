@@ -347,6 +347,126 @@ fn a_composed_letter_does_not_take_a_character_from_another_face() {
     assert_eq!(ranges, ["U+E9", "U+65,U+301,U+304"], "{:?}", o.warnings);
 }
 
+/// The warnings of an export about fonts without any of their characters.
+fn lacking_warnings(o: &vectorcraft_svg::Output) -> Vec<&str> {
+    o.warnings.iter().map(String::as_str).filter(|w| w.contains("none of the characters")).collect()
+}
+
+/// A font that has none of the characters it is used for is left out of the file, whatever its license
+/// allows, and a warning says so once. One that has some of them is embedded.
+#[test]
+fn a_font_with_none_of_its_characters_is_left_out_of_the_file() {
+    use vectorcraft_text::test_fonts::{VARIABLE_FAMILY, limited_font, variable_font, with_fs_type};
+    const SUBSET: &str = "Lacking Subset Test";
+    const WHOLE: &str = "Lacking Whole Test";
+    let db = vectorcraft_text::FontDb::global();
+    assert_eq!(db.add_font(limited_font(SUBSET, "LackingSubsetTest-Regular", "x").unwrap()), 1);
+    assert_eq!(db.add_font(with_fs_type(limited_font(WHOLE, "LackingWholeTest-Regular", "x").unwrap(), 0x0100).unwrap()), 1);
+    db.add_font(variable_font().unwrap());
+    let embed = ExportOptions { embed_fonts: true, ..Default::default() };
+    for (family, font_style, typed, fonts, warned) in [
+        (SUBSET, "Regular", "\u{10fffd}", 0, true),
+        (WHOLE, "Regular", "\u{10fffd}", 0, true),
+        (VARIABLE_FAMILY, "Bold", "\u{10fffd}", 0, true),
+        (SUBSET, "Regular", "x\u{10fffd}", 1, false),
+        (WHOLE, "Regular", "x\u{10fffd}", 1, false),
+        // No font draws a tab or a soft return.
+        (SUBSET, "Regular", "\t", 0, false),
+        (SUBSET, "Regular", "\u{2028}", 0, false),
+    ] {
+        let mut d = Document::new(300.0, 200.0);
+        for y in [60.0, 120.0] {
+            add(&mut d, text(Point::new(20.0, y), &[(typed, style(family, font_style))]));
+        }
+        let o = export_full(&d, &embed, None);
+        let case = format!("{family} {typed:?}: {:?} {:?}", o.warnings, o.setting_notes);
+        assert!(matches!(typed, "\t" | "\u{2028}") || o.svg.contains("<text"), "{case}");
+        assert_eq!(embedded(&o.svg).len(), fonts, "{case}");
+        let warning = format!("the font {family} {font_style} has none of the characters it is used for: viewers show its type in their own fonts");
+        assert_eq!(lacking_warnings(&o), if warned { vec![warning.as_str()] } else { vec![] }, "{case}");
+        // Only a font that is in the file can be embedded whole.
+        assert_eq!(o.setting_notes.iter().any(|n| n.contains("is embedded whole")), family == WHOLE && fonts == 1, "{case}");
+    }
+}
+
+/// Set right to left, `(` is drawn with the font's glyph for `)`. A font that has only `)` stays in the
+/// file when it is embedded whole. A subset has no mirrored forms, so the type is outlined for it.
+#[test]
+fn a_font_with_only_the_mirrored_bracket_is_embedded_for_right_to_left_type() {
+    use vectorcraft_text::test_fonts::{limited_font, with_fs_type};
+    for (family, postscript, fs_type, whole) in
+        [("Mirror Whole Test", "MirrorWholeTest-Regular", 0x0100, true), ("Mirror Subset Test", "MirrorSubsetTest-Regular", 0, false)]
+    {
+        let font = with_fs_type(limited_font(family, postscript, ")").unwrap(), fs_type).unwrap();
+        assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+        let mut t = TextObject::point(Point::new(60.0, 60.0), "(", style(family, "Regular"));
+        t.para.direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+        t.para.composer = vectorcraft_doc::Composer::EveryLine;
+        let mut d = Document::new(300.0, 200.0);
+        add(&mut d, Node::new(vectorcraft_doc::NodeId(0), NodeKind::Text(Box::new(t))));
+        let export = |d: &Document| export_full(d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+        let o = export(&d);
+        assert_eq!(o.svg.contains("<text"), whole, "{family}: {:?}: {}", o.warnings, o.svg);
+        assert_eq!(embedded(&o.svg).len(), usize::from(whole), "{family}: {:?}", o.warnings);
+        assert!(lacking_warnings(&o).is_empty(), "{family}: {:?}", o.warnings);
+        // Beside a font that draws other characters of the family, the range has the bracket with the glyph.
+        add(&mut d, text(Point::new(20.0, 120.0), &[("é", style(family, "Regular"))]));
+        let o = export(&d);
+        assert_eq!(o.svg.contains("unicode-range:U+28-29}"), whole, "{family}: {:?}", o.warnings);
+        if whole {
+            // The accent sends the left-to-right bracket to a fallback face that also claims `)`.
+            let mut t = TextObject::point(Point::new(20.0, 160.0), ")\u{301}", style(family, "Regular"));
+            t.para.direction = Some(vectorcraft_doc::ParaDirection::LeftToRight);
+            add(&mut d, Node::new(vectorcraft_doc::NodeId(0), NodeKind::Text(Box::new(t))));
+            let o = export(&d);
+            assert!(o.svg.contains("unicode-range:U+28-29}"), "{family}: {:?}", o.warnings);
+            assert!(o.warnings.iter().any(|w| w.contains("share characters")), "{family}: {:?}", o.warnings);
+        }
+    }
+}
+
+/// An inline graphic is no character of its font, also where the font has a glyph for U+FFFC: the font
+/// is left out of the file without a warning, and with one when it lacks the other characters.
+#[test]
+fn a_font_of_an_inline_graphic_alone_is_left_out_of_the_file() {
+    const FAMILY: &str = "Inline Graphic Test";
+    let mapping = [('x', 'x'), (vectorcraft_doc::text::INLINE_CHAR, 'o')];
+    let font = vectorcraft_text::test_fonts::remapped_source_sans(FAMILY, "InlineGraphicTest-Regular", &mapping).unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    for (typed, fonts, warnings) in [("", 0, 0), ("x", 1, 0), ("\u{10fffd}", 0, 1)] {
+        let mut d = Document::new(300.0, 200.0);
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let art = Node::path(vectorcraft_doc::NodeId(1), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+        let mut t = TextObject::point(Point::new(20.0, 80.0), typed, style(FAMILY, "Regular"));
+        let inline = Some(vectorcraft_doc::InlineArt::new("Square"));
+        t.runs.push(TextRun { text: vectorcraft_doc::text::INLINE_CHAR.to_string(), style: style(FAMILY, "Regular"), inline });
+        add(&mut d, Node::new(vectorcraft_doc::NodeId(0), NodeKind::Text(Box::new(t))));
+        let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+        assert_eq!(embedded(&o.svg).len(), fonts, "{typed:?}: {:?}", o.warnings);
+        assert_eq!(lacking_warnings(&o).len(), warnings, "{typed:?}: {:?}", o.warnings);
+    }
+}
+
+/// Where a font has none of its characters, the one that draws the others is the only one of its name
+/// in the file, and its rule is not limited to a range.
+#[test]
+fn a_font_left_out_for_its_characters_takes_no_range_from_another() {
+    const FAMILY: &str = "Lacking Range Test";
+    let font = vectorcraft_text::test_fonts::limited_font(FAMILY, "LackingRangeTest-Regular", "x").unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    for (typed, ranges) in [("é\u{10fffd}", vec![]), ("éx", vec!["U+E9", "U+78"])] {
+        let mut d = Document::new(300.0, 200.0);
+        add(&mut d, text(Point::new(20.0, 60.0), &[(typed, style(FAMILY, "Regular"))]));
+        let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+        let names: Vec<String> = embedded(&o.svg).into_iter().map(|f| f.0).collect();
+        assert_eq!(names, vec![format!("\"{FAMILY}\""); ranges.len().max(1)], "{typed:?}: {:?}", o.warnings);
+        let written: Vec<&str> = o.svg.split("unicode-range:").skip(1).filter_map(|rule| rule.split('}').next()).collect();
+        assert_eq!(written, ranges, "{typed:?}: {:?}", o.warnings);
+        assert_eq!(lacking_warnings(&o).len(), usize::from(ranges.is_empty()), "{typed:?}: {:?}", o.warnings);
+    }
+}
+
 /// A named instance of a variable font embeds as a static font of that instance: the variable
 /// file would show its default instance in browsers (#296).
 #[test]

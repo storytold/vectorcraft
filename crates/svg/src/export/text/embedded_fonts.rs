@@ -2,16 +2,17 @@
 //! layout features for them.
 
 use super::{Arc, BTreeMap, BTreeSet, FontDb, FontFace, HashMap, TextObject, drawn_hyphen, own_paint, shown_repeat, standard_paragraphs};
-use vectorcraft_doc::Document;
+use vectorcraft_doc::{Document, TextRun};
 use vectorcraft_text::embed::Embedding;
 use vectorcraft_text::{PositionedGlyph, TextLayout};
 
 /// The characters type uses from one font.
 #[derive(Default)]
 pub(super) struct FontChars {
-    /// The characters written in the font.
+    /// The characters written in the font, including those whose glyphs it draws for their mirror images
+    /// in right-to-left type, as the one of `)` for `(`.
     pub(super) written: BTreeSet<char>,
-    /// The characters the font composes those from ([`FontFace::composed_in_cluster`]).
+    /// The characters the font uses during composition ([`FontFace::composed_in_cluster`]).
     pub(super) composed: BTreeSet<char>,
     /// Both, in the type that may use the font's layout features: all but `unshaped`.
     shaped: BTreeSet<char>,
@@ -24,18 +25,27 @@ pub(super) struct FontChars {
 }
 
 impl FontChars {
-    /// Adds `shown`, the characters written for one glyph of `face`, the font. `standard` says that a
-    /// Standard composer sets its paragraph, and `rtl` that it is drawn from right to left.
-    fn add(&mut self, face: &FontFace, shown: &str, standard: bool, rtl: bool) {
+    /// Adds `shown`, the characters written for glyph `g` of `face`, the font. `standard` says that a
+    /// Standard composer sets its paragraph.
+    fn add(&mut self, face: &FontFace, shown: &str, standard: bool, g: &PositionedGlyph) {
         // Keep the parts of decomposed characters and each letter formed during composition.
         let parts = face.composed_in_cluster(shown);
+        let mirrored = shown
+            .chars()
+            .filter(|c| g.rtl && face.glyph_for(*c) != g.gid)
+            .filter_map(vectorcraft_text::mirrored_char)
+            .filter(|c| face.glyph_for(*c) != 0);
         let unshaped = |c: char| standard && own_paint::is_complex(c);
-        for c in shown.chars().chain(parts.iter().copied()) {
+        let mut track_shape = |c| {
             let set = if unshaped(c) { &mut self.unshaped } else { &mut self.shaped };
             set.insert(c);
+        };
+        for c in shown.chars().chain(mirrored) {
+            self.written.insert(c);
+            track_shape(c);
         }
-        self.parts_apart |= !rtl && !self.parts_apart && !shown.chars().any(unshaped) && face.needs_layout_for_cluster(shown);
-        self.written.extend(shown.chars());
+        parts.iter().copied().for_each(track_shape);
+        self.parts_apart |= !g.rtl && !self.parts_apart && !shown.chars().any(unshaped) && face.needs_layout_for_cluster(shown);
         self.composed.extend(parts);
     }
 
@@ -46,6 +56,16 @@ impl FontChars {
         self.shaped.append(&mut more.shaped);
         self.unshaped.append(&mut more.unshaped);
         self.parts_apart |= more.parts_apart;
+    }
+
+    /// Whether the characters show nothing in any font, as a tab does.
+    pub(super) fn show_nothing(&self) -> bool {
+        vectorcraft_text::shows_nothing(&self.all().into_iter().collect::<String>())
+    }
+
+    /// The characters that a copy of the font in the file is for, sorted.
+    pub(super) fn all(&self) -> Vec<char> {
+        self.written.union(&self.composed).copied().collect()
     }
 
     /// Whether `face`, the font, sets some of the characters by its layout features, which a subset
@@ -79,7 +99,7 @@ fn first_runs(t: &TextObject) -> Vec<usize> {
 
 /// The fonts that draw type `t`, laid out as `lay`, in the order in which it uses them, each with the
 /// characters it draws. Color glyphs are left out: a subset holds no bitmaps or COLR layers, and viewers
-/// show emoji in their own fonts.
+/// show emoji in their own fonts. Inline graphics are left out too, since no font draws them.
 pub(super) fn used_fonts(t: &TextObject, lay: &TextLayout) -> Vec<UsedFont> {
     let db = FontDb::global();
     let plain = t.plain_text();
@@ -88,7 +108,11 @@ pub(super) fn used_fonts(t: &TextObject, lay: &TextLayout) -> Vec<UsedFont> {
     let mut used: Vec<UsedFont> = vec![];
     let mut places: HashMap<(u32, usize), Option<usize>> = HashMap::new();
     for (i, g) in lay.glyphs.iter().enumerate().filter(|(_, g)| g.image.is_none() && g.colour.is_none()) {
-        let (Some(st), Some(&run)) = (t.runs.get(g.run).map(|r| &r.style), first.get(g.run)) else { continue };
+        let (Some(TextRun { style: st, inline, .. }), Some(&run)) = (t.runs.get(g.run), first.get(g.run)) else { continue };
+        // A list marker before an inline graphic is of the graphic's run.
+        if inline.is_some() && lay.marker_text(i).is_none() {
+            continue;
+        }
         let place = *places.entry((g.font_id, run)).or_insert_with(|| {
             used.push(UsedFont { face: db.face_by_id(g.font_id)?, run, chars: FontChars::default() });
             Some(used.len() - 1)
@@ -106,7 +130,7 @@ pub(super) fn used_fonts(t: &TextObject, lay: &TextLayout) -> Vec<UsedFont> {
         let src: String = src.chars().filter(|c| !c.is_control() && *c != '\u{ad}').collect();
         let paragraph = standard_paragraphs.get(standard_paragraphs.partition_point(|p| p.end <= g.byte));
         let standard = paragraph.is_some_and(|p| p.contains(&g.byte));
-        chars.add(face, &vectorcraft_text::cased_text(&src, st.digits, st.all_caps), standard, g.rtl);
+        chars.add(face, &vectorcraft_text::cased_text(&src, st.digits, st.all_caps), standard, g);
     }
     used
 }

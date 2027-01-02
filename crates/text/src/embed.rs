@@ -176,6 +176,12 @@ impl FontFace {
         self.leaves_parts_apart(cluster) && self.has_layout_features()
     }
 
+    /// Whether the face has a glyph for none of `chars`, so that a copy of it embedded for them draws
+    /// nothing. That holds for no characters at all, and not for a face that can't be read.
+    pub fn lacks_all(&self, chars: &[char]) -> bool {
+        self.character_map().is_some_and(|map| !chars.iter().any(|c| mapped_glyph(&map, *c).is_some()))
+    }
+
     /// Whether the face has layout features that an embedded copy can keep.
     fn has_layout_features(&self) -> bool {
         !self.partial && self.skrifa().is_some_and(|font| LAYOUT_FEATURES.iter().any(|t| font.table_data(*t).is_some()))
@@ -472,6 +478,11 @@ fn whole_tables<'a>(font: &skrifa::FontRef<'a>) -> Vec<([u8; 4], Cow<'a, [u8]>)>
     out
 }
 
+/// The glyph that `map` has for `c`, other than the font's glyph for missing characters.
+fn mapped_glyph(map: &CharacterMap<'_>, c: char) -> Option<u16> {
+    u16::try_from(map.map(c)?.to_u32()).ok().filter(|gid| *gid != 0)
+}
+
 /// `face` reduced to the glyphs of `chars` (every glyph, keeping their ids, when `all`), with a
 /// `cmap` mapping them and the `OS/2` ([`instance_os2_table`]) and `post` ([`add_post`]) tables that browsers
 /// require; a named instance instanced. Returns the font and whether its outlines are CFF ones.
@@ -486,7 +497,7 @@ fn subset(face: &FontFace, font: &skrifa::FontRef<'_>, chars: &[char], all: bool
     let mut map: Vec<(u32, u16)> = chars
         .iter()
         .filter_map(|c| {
-            let gid = u16::try_from(charmap.map(*c)?.to_u32()).ok().filter(|g| *g != 0)?;
+            let gid = mapped_glyph(&charmap, *c)?;
             Some((*c as u32, remapper.remap(gid)))
         })
         .collect();

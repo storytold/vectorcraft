@@ -1,0 +1,3 @@
+SVG export with `embedFonts` leaves a font out of the file when the font has none of the characters it is used for, such as a private use character that no installed font has. A warning names the font and says that viewers show its type in their own fonts. A font that is used only for inline graphics, or that lacks only characters that show nothing, such as tabs, is left out without a warning. A font that draws a right-to-left bracket with the glyph of its mirror image is embedded. A font that has some of its characters is embedded with those.
+
+Tests: `crates/svg/tests/it/encoding_profile_fonts.rs`, `crates/text/src/tests/embed.rs`.

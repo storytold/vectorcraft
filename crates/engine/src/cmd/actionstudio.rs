@@ -83,7 +83,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Action Studio Entry",
             [],
             None,
-            "{id: an entry's or a group's id, parent?: a group's id (omitted: the top level), index: the place among that level's entries} move the item in the Action Studio list. Locked items do not move, and nothing moves into a locked group from outside; a group left with fewer than two entries is disbanded, unless it is locked; a group cannot go inside a group. An unknown id is an error → {moved: whether the item moved}",
+            "{id: an entry's or a group's id, parent?: a group's id (omitted: the top level), index: the place among that level's other items} move the item in the Action Studio list. An index past the last item puts it at the end. At the top level, a group that the move removes by taking its only entry still counts in `index`. Locked items do not move, and nothing moves into a locked group from outside; a group left with fewer than two entries is disbanded, unless it is locked; a group cannot go inside a group. An unknown id is an error → {moved: whether the item moved}",
             has_doc,
             move_item
         ),
@@ -266,7 +266,9 @@ fn move_item(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_u64().ok_or_else(|| bad(C, "`parent` must be a group id"))?),
     };
-    let index = p.get("index").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad(C, "`index` must be a count"))?;
+    // A count that `usize` can't hold is past the last item too.
+    let index = p.get("index").and_then(Value::as_u64).map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+    let index = index.ok_or_else(|| bad(C, "`index` must be a count"))?;
     let live = live(s, C)?;
     if live.find_entry(id).is_none() && live.find_group(id).is_none() {
         return Err(bad(C, format!("no Action Studio item {id}")));

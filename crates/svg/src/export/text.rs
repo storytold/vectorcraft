@@ -1150,14 +1150,30 @@ impl Writer<'_> {
         }
     }
 
-    /// The `@font-face` rules of the faces type uses ([`ExportOptions::embed_fonts`]): each face
-    /// subset to its characters, whole or left out ([`Self::embedded_font`]). Faces
-    /// sharing a description, as a face and those drawn for the characters it lacks do, cover their
-    /// own characters (`unicode-range`); where two of them share characters as well, a warning says
-    /// that browsers draw those in one of the faces.
-    pub(super) fn font_faces(&mut self) -> Vec<String> {
-        let uses = std::mem::take(&mut self.fonts);
+    /// The faces type uses ([`Self::fonts`], which is left empty) that have a glyph for some of their
+    /// characters. A warning names each of the others, except one whose characters show nothing in any
+    /// font, such as tabs.
+    fn take_fonts_with_glyphs(&mut self) -> Vec<FontUse> {
+        let mut uses = std::mem::take(&mut self.fonts);
         self.font_places.clear();
+        uses.retain(|u| {
+            let lacking = u.face.lacks_all(&u.chars.all());
+            if lacking && !u.chars.show_nothing() {
+                let why = format!("the font {} {} has none of the characters it is used for", u.face.family, u.face.style);
+                self.warn(&format!("{why}: viewers show its type in their own fonts"));
+            }
+            !lacking
+        });
+        uses
+    }
+
+    /// The `@font-face` rules of the faces type uses ([`ExportOptions::embed_fonts`]): each face
+    /// subset to its characters, whole or left out ([`Self::take_fonts_with_glyphs`],
+    /// [`Self::embedded_font`]). Faces sharing a description, as a face and those drawn for the
+    /// characters it lacks do, cover their own characters (`unicode-range`); where two of them share
+    /// characters as well, a warning says that browsers draw those in one of the faces.
+    pub(super) fn font_faces(&mut self) -> Vec<String> {
+        let uses = self.take_fonts_with_glyphs();
         let mut rules = Vec::new();
         fn described_alike(a: &FontUse, b: &FontUse) -> bool {
             (a.weight, a.italic, a.stretch) == (b.weight, b.italic, b.stretch) && css::same_family(&a.family, &b.family)
@@ -1179,7 +1195,7 @@ impl Writer<'_> {
             ));
         }
         for u in &uses {
-            let chars: Vec<char> = u.chars.written.union(&u.chars.composed).copied().collect();
+            let chars = u.chars.all();
             let Some(font) = self.embedded_font(u, &chars) else { continue };
             let alike: Vec<&FontUse> = uses.iter().filter(|o| described_alike(o, u)).collect();
             let range = if alike.len() > 1 {

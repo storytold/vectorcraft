@@ -39,7 +39,7 @@ pub(crate) fn hides(c: char, has: impl Fn(char) -> bool) -> bool {
 }
 
 /// Is `cluster` made only of characters that show nothing and need no glyph?
-pub(crate) fn shows_nothing(cluster: &str) -> bool {
+pub fn shows_nothing(cluster: &str) -> bool {
     !cluster.chars().any(needs_glyph)
 }
 
