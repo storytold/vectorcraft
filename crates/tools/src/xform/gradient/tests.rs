@@ -1,5 +1,6 @@
 use super::*;
 use crate::testutil::*;
+use vectorcraft_color::gradient::MIDPOINT_RANGE;
 use vectorcraft_color::{GradientPaint, Paint};
 use vectorcraft_doc::{Document, Selection};
 
@@ -225,15 +226,20 @@ fn point(v: &Value) -> Point {
     Point::new(v[0].as_f64().unwrap(), v[1].as_f64().unwrap())
 }
 
-/// Stop offsets in percent (rounded: offsets travel as f32).
-fn offsets(v: &Value) -> Vec<f64> {
-    v["stops"].as_array().unwrap().iter().map(|s| (s["offset"].as_f64().unwrap() * 100.0).round()).collect()
-}
-
 /// The stop that a `paint.editGradient` call edits alone, and the `field` it sets there.
 fn one_stop(v: &Value, field: &str) -> (Option<u64>, f64) {
     assert_eq!(v.get("stops"), None, "the other stops stay out of the call: {v}");
+    assert_eq!(v["stop"]["matching"], json!(true), "each gradient edits the stop that goes with this one: {v}");
     (v["stop"]["index"].as_u64(), v["stop"][field].as_f64().unwrap())
+}
+
+/// What a `paint.editGradient` call does besides changing a stop: the action, the stop and the offset in percent (rounded:
+/// offsets travel as f32).
+fn stop_action(v: &Value) -> (&str, Option<u64>, Option<f64>) {
+    assert_eq!(v.get("stops"), None, "the other stops stay out of the call: {v}");
+    let stop = &v["stop"];
+    assert_eq!(stop["matching"], json!(true), "each gradient edits the stop that goes with this one: {v}");
+    (stop["action"].as_str().unwrap(), stop["index"].as_u64(), stop["offset"].as_f64().map(|t| (t * 100.0).round()))
 }
 
 #[test]
@@ -388,43 +394,10 @@ fn a_bar_click_adds_a_stop_and_selects_it() {
     assert!(t.pointer(&cx, &ev(PointerKind::Down, Point::new(130.0, 150.0))).is_empty());
     let a = t.pointer(&cx, &ev(PointerKind::Up, Point::new(130.0, 150.0)));
     let (c, v) = exec(&a[0]);
-    assert_eq!((c, offsets(v)), ("paint.editGradient", vec![0.0, 30.0, 100.0]));
-    assert_eq!(v["keepModel"], json!(true), "the sampled color keeps its model");
+    assert_eq!((c, stop_action(v)), ("paint.editGradient", ("add", None, Some(30.0))));
+    assert_eq!(v["stop"].get("color"), None, "each gradient takes the color it has there");
+    assert_eq!(v["keepModel"], json!(true), "that color keeps its model");
     assert_eq!(a[1], GradientTool::select_stop(1));
-}
-
-#[test]
-fn a_bar_click_samples_two_overlapping_spot_inks() {
-    use vectorcraft_color::{Color, Swatch};
-    use vectorcraft_doc::ColorMode;
-
-    let a = Color::cmyk(1.0, 0.2, 0.0, 0.0);
-    let b = Color::cmyk(1.0, 0.0, 0.5, 0.0);
-    let (mut d, s) = graded(vec![
-        GradientStop { swatch: Some("A".into()), opacity: 0.2, ..GradientStop::new(0.0, a) },
-        GradientStop { swatch: Some("B".into()), opacity: 0.8, ..GradientStop::new(1.0, b) },
-    ]);
-    d.color_mode = ColorMode::Cmyk;
-    for (name, color) in [("A", a), ("B", b)] {
-        d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
-    }
-    let p = paint();
-    let cx = cx(&d, &s, &p);
-    let mut tool = GradientTool::default();
-    let pos = Point::new(130.0, 150.0);
-    tool.pointer(&cx, &ev(PointerKind::Down, pos));
-    let actions = tool.pointer(&cx, &ev(PointerKind::Up, pos));
-    let (cmd, params) = exec(&actions[0]);
-    let added = &params["stops"][1];
-
-    assert_eq!(cmd, "paint.editGradient");
-    // 70% of A under 30% of B: the cyan of both prints over each other.
-    for (ink, want) in [("c", 1.0 - 0.3 * 0.7), ("m", 0.2 * 0.7), ("y", 0.5 * 0.3), ("k", 0.0)] {
-        let got = added["color"][ink].as_f64().unwrap();
-        assert!((got - want).abs() < 0.005, "{ink}: {got} against {want}");
-    }
-    let opacity = added["opacity"].as_f64().unwrap();
-    assert!((opacity - (0.2 + 0.6 * 0.3)).abs() < 0.005, "{opacity}");
 }
 
 #[test]
@@ -441,14 +414,16 @@ fn stops_drag_along_the_bar_off_it_to_delete_and_alt_copies() {
     assert_eq!((index, (offset * 100.0).round()), (Some(0), 40.0));
     assert_eq!(t.cursor(&cx, chip, Mods::default()), Cursor::Move);
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, Point::new(140.0, chip.y))), vec![Action::Commit, GradientTool::select_stop(0)]);
-    // Two stops never lose one: dragged off the bar, the stop stays.
+    // Two stops never lose one: off the bar, the stop moves as it does on it.
     t.pointer(&cx, &ev(PointerKind::Down, chip));
-    let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(100.0, 260.0)))).clone();
-    assert_eq!(one_stop(&v, "offset"), (Some(0), 0.0));
-    t.pointer(&cx, &ev(PointerKind::Up, Point::new(100.0, 260.0)));
+    let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(120.0, 260.0)))).clone();
+    let (index, offset) = one_stop(&v, "offset");
+    assert_eq!((index, (offset * 100.0).round()), (Some(0), 20.0));
+    t.pointer(&cx, &ev(PointerKind::Up, Point::new(120.0, 260.0)));
     // Alt-drag leaves the original and drags a copy.
     t.pointer(&cx, &with(ALT, ev(PointerKind::Down, chip)));
-    assert_eq!(offsets(preview(&t.pointer(&cx, &with(ALT, ev(PointerKind::Drag, Point::new(150.0, chip.y)))))), vec![0.0, 50.0, 100.0]);
+    let v = preview(&t.pointer(&cx, &with(ALT, ev(PointerKind::Drag, Point::new(150.0, chip.y))))).clone();
+    assert_eq!(stop_action(&v), ("copy", Some(0), Some(50.0)));
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, Point::new(150.0, chip.y))), vec![Action::Commit, GradientTool::select_stop(1)]);
 
     // With three stops, dragging the middle one off the bar deletes it.
@@ -456,7 +431,8 @@ fn stops_drag_along_the_bar_off_it_to_delete_and_alt_copies() {
     let cx = crate::testutil::cx(&d, &s, &p);
     let chip = Annotator::of(&cx).unwrap().stop_point(&cx, 1).unwrap();
     t.pointer(&cx, &ev(PointerKind::Down, chip));
-    assert_eq!(offsets(preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(150.0, 200.0))))), vec![0.0, 100.0]);
+    let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(150.0, 200.0)))).clone();
+    assert_eq!(stop_action(&v), ("remove", Some(1), None));
     assert_eq!(t.cursor(&cx, Point::new(150.0, 200.0), Mods::default()), Cursor::RemoveStop);
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, Point::new(150.0, 200.0))), vec![Action::Commit, GradientTool::select_stop(1)]);
 }
@@ -495,8 +471,98 @@ fn delete_and_arrows_act_on_the_selected_stop() {
     let mut cx = crate::testutil::cx(&d, &s, &p);
     cx.gradient_stop = Some(1);
     let a = t.key(&cx, ToolKey::Backspace, Mods::default());
-    assert_eq!(offsets(exec(&a[0]).1), vec![0.0, 100.0]);
+    assert_eq!(stop_action(exec(&a[0]).1), ("remove", Some(1), None));
     assert_eq!(a[1], GradientTool::select_stop(1));
+}
+
+/// An edit that puts a stop where it already is would move the matching stop of another gradient there.
+#[test]
+fn an_arrow_key_toward_the_end_of_the_bar_that_a_stop_is_at_edits_no_gradient() {
+    let (d, s) = graded(three());
+    let p = paint();
+    let mut cx = cx(&d, &s, &p);
+    let mut t = GradientTool::default();
+    for (stop, outward, inward) in [(0, ToolKey::Left, ToolKey::Right), (2, ToolKey::Right, ToolKey::Left)] {
+        cx.gradient_stop = Some(stop);
+        for mods in [Mods::default(), SHIFT] {
+            assert!(t.claims_key(&cx, outward), "the key does nothing else: stop {stop}, {mods:?}");
+            assert_eq!(t.key(&cx, outward, mods), vec![], "stop {stop}, {mods:?}");
+            let a = t.key(&cx, inward, mods);
+            assert_eq!(one_stop(exec(&a[0]).1, "offset").0, Some(stop as u64), "the other arrow moves the stop: {mods:?}");
+        }
+    }
+}
+
+/// An edit that puts a stop or a midpoint where it already is would move the matching one of another gradient there.
+#[test]
+fn a_drag_that_leaves_a_stop_or_a_diamond_at_its_place_edits_no_gradient() {
+    let mut stops = two();
+    stops[0].midpoint = *MIDPOINT_RANGE.start();
+    let (d, s) = graded(stops);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let a = Annotator::of(&cx).unwrap();
+    let (first, last, diamond) = (a.stop_point(&cx, 0).unwrap(), a.stop_point(&cx, 1).unwrap(), a.mid_point(&cx, 0).unwrap());
+    let no_edit = Action::Preview("command.batch".into(), json!({"commands": []}));
+    for (part, grabbed, outward, field, selected) in [
+        ("the first stop", first, Point::new(85.0, first.y), "offset", Some(0)),
+        ("the last stop", last, Point::new(200.0, last.y + 10.0), "offset", Some(1)),
+        ("a diamond at its limit", diamond, Point::new(105.0, diamond.y), "midpoint", None),
+    ] {
+        let mut t = GradientTool::default();
+        t.pointer(&cx, &ev(PointerKind::Down, grabbed));
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Drag, outward)), [Action::Begin("Gradient".into()), no_edit.clone()], "{part}");
+        let inward = t.pointer(&cx, &ev(PointerKind::Drag, Point::new(150.0, grabbed.y)));
+        assert!((one_stop(preview(&inward), field).1 - 0.5).abs() < 1e-6, "{part} moves away from its place: {inward:?}");
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Drag, outward)), std::slice::from_ref(&no_edit), "{part}: back at its place");
+        let end: Vec<Action> = [Action::Cancel].into_iter().chain(selected.map(GradientTool::select_stop)).collect();
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, outward)), end, "{part}");
+    }
+}
+
+/// The same for a drag back to where the button went down. That can be beside the middle of the stop or of the
+/// diamond, and the place of a diamond between two stops is rounded.
+#[test]
+fn a_drag_back_to_its_start_edits_no_gradient() {
+    let mut stops = two();
+    (stops[0].offset, stops[0].midpoint, stops[1].offset) = (0.4, 0.3, 0.6);
+    let (d, s) = graded(stops);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let a = Annotator::of(&cx).unwrap();
+    let (stop, diamond) = (a.stop_point(&cx, 0).unwrap(), a.mid_point(&cx, 0).unwrap());
+    let no_edit = Action::Preview("command.batch".into(), json!({"commands": []}));
+    for (part, middle, field, away, selected) in [("the stop", stop, "offset", 0.55, Some(0)), ("the diamond", diamond, "midpoint", 0.75, None)] {
+        for beside in [0.0, 1.0] {
+            let pressed = middle + Vec2::new(beside, 0.0);
+            let mut t = GradientTool::default();
+            t.pointer(&cx, &ev(PointerKind::Down, pressed));
+            let moved = t.pointer(&cx, &ev(PointerKind::Drag, Point::new(155.0, pressed.y)));
+            assert!((one_stop(preview(&moved), field).1 - away).abs() < 1e-6, "{part} follows the pointer: {moved:?}");
+            assert_eq!(t.pointer(&cx, &ev(PointerKind::Drag, pressed)), std::slice::from_ref(&no_edit), "{part}, pressed {beside} beside its middle");
+            let end: Vec<Action> = [Action::Cancel].into_iter().chain(selected.map(GradientTool::select_stop)).collect();
+            assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, pressed)), end, "{part}, pressed {beside} beside its middle");
+        }
+    }
+}
+
+/// Of two stops that lie close together, the upper one is pressed on the far side of the other one. The drag back to
+/// that place leaves the pressed stop selected.
+#[test]
+fn a_drag_back_to_its_start_leaves_the_pressed_stop_selected() {
+    let mut stops = three();
+    (stops[0].offset, stops[1].offset) = (0.4, 0.405);
+    let (d, s) = graded(stops);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let row = Annotator::of(&cx).unwrap().stop_point(&cx, 0).unwrap().y;
+    let (pressed, away) = (Point::new(139.0, row), Point::new(155.0, row));
+    let mut t = GradientTool::default();
+    t.pointer(&cx, &ev(PointerKind::Down, pressed));
+    let moved = t.pointer(&cx, &ev(PointerKind::Drag, away));
+    assert_eq!(one_stop(preview(&moved), "offset").0, Some(1), "the pressed stop moves: {moved:?}");
+    t.pointer(&cx, &ev(PointerKind::Drag, pressed));
+    assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, pressed)), [Action::Cancel, GradientTool::select_stop(1)]);
 }
 
 #[test]

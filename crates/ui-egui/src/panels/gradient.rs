@@ -54,7 +54,7 @@ use craft::ui::runtime::env::UnitKind;
 use craft::ui::text::{NumberField, NumberPick};
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_color::gradient::{MAX_REPEATS, MIDPOINT_RANGE, MIN_STOPS, insert_stop, move_stop, remove_stop};
+use vectorcraft_color::gradient::{MAX_REPEATS, MIDPOINT_RANGE, MIN_STOPS, add_stop, insert_stop, move_stop, remove_stop};
 use vectorcraft_color::{
     Color, ContourCorners, ContourDirection, ContourGradient, Freeform, FreeformMode, Gradient, GradientKind, GradientMethod, GradientPaint,
     GradientSpread, GradientStop, MidpointCurve, Paint,
@@ -76,6 +76,8 @@ use crate::edits::{EditPath, apply_edits, apply_event, apply_number};
 use crate::paint_preview::{paint_face, printable_rect_face};
 // PLAN: assumed widgets-w13's `panel_drag::PanelDrag` with `Paint { params, .. }` and `color(&self) -> Option<Color>` (wg.S7).
 use crate::panel_drag::PanelDrag;
+
+mod ramp_edits;
 
 /// The Angle field's preset menu, degrees.
 const ANGLE_PRESETS: [f64; 9] = [-180.0, -135.0, -90.0, -45.0, 0.0, 45.0, 90.0, 135.0, 180.0];
@@ -809,15 +811,6 @@ fn midpoint_selectable(app: &VectorcraftApp) -> bool {
     !symbol_part && current(app).is_none_or(|g| g.gradient.kind != GradientKind::Freeform)
 }
 
-/// A colour dropped on the ramp beside its stops: adds an opaque stop of that colour at `offset`, linked to `link` (a
-/// global swatch and tint) when given. Returns the stops and the added stop's index.
-fn drop_color(g: &Gradient, offset: f32, c: Color, link: Option<(String, f32)>) -> (Vec<GradientStop>, usize) {
-    let (mut v, i) = insert_stop(g, offset, None, false);
-    v[i].set_color(c, link);
-    v[i].opacity = 1.0;
-    (v, i)
-}
-
 /// The swatch link a dropped paint's params give a stop: `{swatch, tint?}` of a global or spot
 /// colour or a tint swatch (a proxy's tint carries its percentage); none for other colours.
 pub(crate) fn dropped_link(app: &VectorcraftApp, params: &Value) -> Option<(String, f32)> {
@@ -853,22 +846,33 @@ pub(crate) fn recolor_selected(app: &mut VectorcraftApp, c: Color, params: &Valu
     recolor_stop(app, i, c, link).map(|()| true)
 }
 
+/// The fields of a `stop` edit that give a stop the dropped color `c` at full opacity, linked to `link` (a global swatch
+/// and tint) when given.
+fn dropped_fields(c: Color, link: Option<(String, f32)>) -> Value {
+    let mut fields = json!({ "color": super::color_json(&c), "opacity": 1.0 });
+    if let Some((name, tint)) = link {
+        fields["swatch"] = json!(name);
+        fields["tint"] = json!(f64::from(tint) * 100.0);
+    }
+    fields
+}
+
 /// Recolor stop `i` of each targeted gradient with `c` at full opacity, linked to `link`, and select it; an edit that
 /// fails returns its error.
 fn recolor_stop(app: &mut VectorcraftApp, i: usize, c: Color, link: Option<(String, f32)>) -> Result<(), String> {
-    let mut patch = json!({ "color": super::color_json(&c), "opacity": 1.0 });
-    if let Some((name, tint)) = link {
-        patch["swatch"] = json!(name);
-        patch["tint"] = json!(f64::from(tint) * 100.0);
-    }
+    let patch = dropped_fields(c, link);
     beside_committed_preview(app, |app| edit_stop(app, i, patch, true, Some(i), Live::Released))
 }
 
-/// Write `stops`, which hold a dropped color at stop `i`, with their color models kept, and select that stop; an edit
-/// that fails returns its error.
-fn write_dropped(app: &mut VectorcraftApp, stops: &[GradientStop], i: usize) -> Result<(), String> {
-    beside_committed_preview(app, |app| try_set_stops(app, stops, true, Live::Released))?;
-    select_written_stop(app, Some(i), Live::Released);
+/// Add a stop of the dropped color `c` at `offset` to each targeted gradient, as [`recolor_stop`] colors one, and select
+/// it; `stops` are those of the gradient shown. An edit that fails returns its error.
+fn add_dropped(app: &mut VectorcraftApp, stops: &[GradientStop], offset: f32, c: Color, link: Option<(String, f32)>) -> Result<(), String> {
+    let mut stop = dropped_fields(c, link);
+    stop["action"] = json!("add");
+    stop["offset"] = json!(offset);
+    let steps = preview_steps(joined_preview(app));
+    beside_committed_preview(app, |app| run_stop_edits(app, steps, vec![stop], Live::Released))?;
+    select_written_stop(app, Some(add_stop(stops, GradientStop::new(offset, c)).1), Live::Released);
     Ok(())
 }
 
@@ -1098,17 +1102,6 @@ pub(crate) fn set_stops_keeping_models(app: &mut VectorcraftApp, stops: &[Gradie
     write_stops(app, json!({ "stops": stops_json(stops), "keepModel": true }), select, phase);
 }
 
-/// Write `stops` to the gradient behind the active proxy (live while dragging), as [`set_stops`] does without a stop to
-/// select, and return the edit's error. With `keep_model`, the stops keep the color models given, as
-/// [`set_stops_keeping_models`] does.
-pub(crate) fn try_set_stops(app: &mut VectorcraftApp, stops: &[GradientStop], keep_model: bool, phase: Live) -> Result<(), String> {
-    let mut params = json!({ "stops": stops_json(stops), "stroke": !app.session.fill_active });
-    if keep_model {
-        params["keepModel"] = json!(true);
-    }
-    super::try_live_run(app, "Gradient", "paint.editGradient", params, phase)
-}
-
 /// An open preview's command and params.
 type PreviewCommand = (String, Value);
 
@@ -1150,9 +1143,12 @@ pub(crate) fn edit_stop(
         None
     });
     let moves = patch.get("offset").is_some();
+    // Each of these edits starts from the color that the one before it gave.
+    let recolors = patch.get("recolor").is_some();
     // The last stop takes no midpoint, so a midpoint edit runs on the stops as the move leaves them.
     let moved = previous.as_ref().filter(|_| !moves && patch.get("midpoint").is_none()).and_then(|preview| open_move(app, preview));
     patch["index"] = json!(moved.map_or(index, |moved| moved.index_before(index)));
+    patch["matching"] = json!(true);
     patch["skipFreeform"] = json!(true);
     let params = json!({"stop": patch, "keepModel": keep_model, "stroke": stroke});
     if previous.is_some() {
@@ -1160,6 +1156,10 @@ pub(crate) fn edit_stop(
         let last_move = moved.and_then(|_| steps.pop());
         let fields = |params: &Value| {
             let mut fields = params.clone();
+            // The engine adds it to a previewed step.
+            if let Some(object) = fields.as_object_mut() {
+                object.remove("countIn");
+            }
             if let Some(stop) = fields.get_mut("stop").and_then(Value::as_object_mut) {
                 for (key, value) in stop {
                     if key != "index" {
@@ -1170,6 +1170,7 @@ pub(crate) fn edit_stop(
             fields
         };
         if !moves
+            && !recolors
             && steps.last().is_some_and(|last| {
                 last["command"] == "paint.editGradient" && last["params"].get("stop").is_some() && fields(&last["params"]) == fields(&params)
             })
@@ -1239,8 +1240,8 @@ fn keep_move(app: &mut VectorcraftApp, moved: Option<MovedStop>) {
     app.ui.gradient_panel.moved = moved.zip(preview);
 }
 
-/// Move the stop shown at `index` of `stops`, the gradient's stops now, to `offset`. Each targeted paint moves its own
-/// stop with that index and keeps its other stops. In a preview whose last step moved the same stop, the move takes that
+/// Move the stop shown at `index` of `stops`, the gradient's stops now, to `offset`. Each targeted paint moves the stop of
+/// its own that goes with it and keeps its other stops. In a preview whose last step moved the same stop, the move takes that
 /// step's place. Returns the stop's new index in the gradient shown.
 fn move_shown_stop(app: &mut VectorcraftApp, stops: &[GradientStop], index: usize, offset: f32, phase: Live) -> usize {
     let previous = joined_preview(app);
@@ -1255,26 +1256,50 @@ fn move_shown_stop(app: &mut VectorcraftApp, stops: &[GradientStop], index: usiz
     }
 }
 
-/// Run the move of stop `index` of `before` to `offset` after the steps `joined` ([`preview_steps`]), which show
-/// `before`, and keep it as the preview's [`MovedStop`]. An error goes to the status line. Returns the stop's new index.
-fn run_move(app: &mut VectorcraftApp, joined: (Value, Vec<Value>), before: &[GradientStop], index: usize, offset: f32, phase: Live) -> usize {
+/// Run the `stop` edits `edits` of the active proxy's paint after the steps `joined` ([`preview_steps`]). Each targeted
+/// gradient changes the stop of its own that goes with the one named (`matching`), and freeform art stays as it is. With
+/// no step to run, the preview of a drag shows the document as it was, and the release ends it without an undo step.
+fn run_stop_edits(app: &mut VectorcraftApp, joined: (Value, Vec<Value>), edits: Vec<Value>, phase: Live) -> Result<(), String> {
     let stroke = !app.session.fill_active;
-    let offset = offset.clamp(0.0, 1.0);
-    let params = json!({"stop": {"index": index, "offset": offset, "skipFreeform": true}, "keepModel": true, "stroke": stroke});
     let (mut batch, mut steps) = joined;
-    let result = if steps.is_empty() && batch == json!({}) {
-        super::try_live_run(app, "Gradient", "paint.editGradient", params, phase)
-    } else {
-        steps.push(json!({"command": "paint.editGradient", "params": params}));
-        batch["commands"] = json!(steps);
-        super::try_live_run(app, "Gradient", "command.batch", batch, phase)
-    };
-    if let Err(error) = result
+    steps.extend(edits.into_iter().map(|mut stop| {
+        stop["matching"] = json!(true);
+        stop["skipFreeform"] = json!(true);
+        json!({"command": "paint.editGradient", "params": {"stop": stop, "keepModel": true, "stroke": stroke}})
+    }));
+    if steps.is_empty() && phase == Live::Released {
+        // A canvas press in the same pass can have ended the preview already (`committed_preview`).
+        if !std::mem::take(&mut app.canvas.committed_preview) {
+            crate::edits::end_preview(app, CancelReason::Unchanged);
+        }
+        return Ok(());
+    }
+    if let [step] = steps.as_mut_slice()
+        && batch == json!({})
+        && let Some(command) = step["command"].as_str().map(str::to_owned)
+    {
+        return super::try_live_run(app, "Gradient", &command, step["params"].take(), phase);
+    }
+    batch["commands"] = json!(steps);
+    super::try_live_run(app, "Gradient", "command.batch", batch, phase)
+}
+
+/// [`run_stop_edits`] with its error on the status line.
+fn run_or_report_stop_edits(app: &mut VectorcraftApp, joined: (Value, Vec<Value>), edits: Vec<Value>, phase: Live) {
+    if let Err(error) = run_stop_edits(app, joined, edits, phase)
         && (phase == Live::Released || app.session.active().is_some())
         && app.ui.status != error
     {
         app.status(error);
     }
+}
+
+/// Run the move of stop `index` of `before` to `offset` after the steps `joined` ([`preview_steps`]), which show
+/// `before`, and keep it as the preview's [`MovedStop`]. An error goes to the status line. Returns the stop's new index.
+fn run_move(app: &mut VectorcraftApp, joined: (Value, Vec<Value>), before: &[GradientStop], index: usize, offset: f32, phase: Live) -> usize {
+    let stroke = !app.session.fill_active;
+    let offset = offset.clamp(0.0, 1.0);
+    run_or_report_stop_edits(app, joined, vec![json!({"index": index, "offset": offset})], phase);
     let at = move_stop(before, index, offset).1;
     let moved = open_interaction(app).zip(before.get(index)).map(|(interaction, stop)| MovedStop {
         interaction,
@@ -1866,10 +1891,12 @@ pub(crate) fn point_edit_params(app: &VectorcraftApp, mut params: Value) -> Valu
 }
 
 /// Edit a freeform point with the `paint.freeform.setPoint` params `params` (live while dragging) and return the edit's
-/// error. The edit joins the open preview of the same point, where it replaces the last edit if that set the same
-/// fields.
+/// error. Selected art without the point stays as it is. The edit joins the open preview of the same point, where it
+/// replaces the last edit if that set the same fields. A recolor starts from the point's current color, so it adds a
+/// step to the preview.
 pub(crate) fn try_edit_point(app: &mut VectorcraftApp, label: &str, params: Value, phase: Live) -> Result<(), String> {
-    let params = point_edit_params(app, params);
+    let mut params = point_edit_params(app, params);
+    params["skipMissing"] = json!(true);
     let previous = app.session.active().and_then(|state| state.interaction.as_ref()).and_then(|interaction| interaction.preview.clone());
     let previous = previous.filter(|(command, previous)| {
         let stroke = !app.session.fill_active;
@@ -1885,9 +1912,11 @@ pub(crate) fn try_edit_point(app: &mut VectorcraftApp, label: &str, params: Valu
         } else {
             vec![json!({"command": command, "params": previous})]
         };
-        if commands.last().is_some_and(|last| {
-            last["params"].as_object().zip(params.as_object()).is_some_and(|(previous, current)| previous.keys().eq(current.keys()))
-        }) {
+        if params.get("recolor").is_none()
+            && commands.last().is_some_and(|last| {
+                last["params"].as_object().zip(params.as_object()).is_some_and(|(previous, current)| previous.keys().eq(current.keys()))
+            })
+        {
             commands.pop();
         }
         commands.push(json!({"command": "paint.freeform.setPoint", "params": params}));
@@ -2124,7 +2153,9 @@ fn stop_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: boo
                 && let Some(v) = remove_stop(stops, i)
             {
                 let next = i.min(v.len().saturating_sub(1));
-                set_stops(app, &v, Some(next), Live::Released);
+                let steps = preview_steps(joined_preview(app));
+                run_or_report_stop_edits(app, steps, vec![json!({"action": "remove", "index": i})], Live::Released);
+                select_written_stop(app, Some(next), Live::Released);
             }
         });
     });
@@ -2522,9 +2553,12 @@ fn midpoint_edit(before: &GradientStops, after: &GradientStops, selected: Option
 }
 
 /// The stop of `before` that `after` moves, by its index in `before`, and its new location, when `after` moves only
-/// `selected`, a stop of `after`. Its tag names it, since the move can change its index. A stop dragged back to its
-/// place counts as moved there. An added, copied, removed or swapped stop gives `None`.
+/// `selected`, a stop of `after`. Its tag names it, since the move can change its index. An added, copied, removed or
+/// swapped stop gives `None`, and so does an `after` that is the same as `before`.
 fn location_edit(before: &GradientStops, after: &GradientStops, selected: Option<StopRef>) -> Option<(usize, f32)> {
+    if after == before {
+        return None;
+    }
     let Some(StopRef::Color(at)) = selected else { return None };
     let moved = *after.color.get(at)?;
     let index = usize::try_from(moved.tag).ok()?.checked_sub(1)?;
@@ -2538,8 +2572,18 @@ fn location_edit(before: &GradientStops, after: &GradientStops, selected: Option
     (put_back == before.color[index] && others(after, at) == others(before, index)).then_some((index, moved.location))
 }
 
-/// Write the slider's stops `s`, tagged against `base`, whose selected marker is `selected`. A move of one stop moves
-/// that stop on each targeted paint; any other change writes the whole ramp to each of them.
+/// The steps that the slider's edits run after. A drag's edits count from the stops it began with, so each pass runs
+/// after the preview that was open then. The drag's start can commit that preview, whose stops are then the document's.
+fn steps_before_ramp(app: &VectorcraftApp) -> (Value, Vec<Value>) {
+    preview_steps(match &app.ui.gradient_panel.ramp {
+        Some(ramp) => ramp.joined.clone().filter(|(interaction, _)| open_interaction(app) == Some(*interaction)).map(|(_, preview)| preview),
+        None => joined_preview(app),
+    })
+}
+
+/// Write the slider's stops `s`, tagged against `base`, whose selected marker is `selected`. Each targeted paint moves,
+/// adds, copies or removes the same stop, or exchanges the colors of the same two, and keeps its other stops. A change
+/// that edits of single stops do not make writes the whole ramp to each of them.
 fn write_ramp(
     app: &mut VectorcraftApp,
     g: &Gradient,
@@ -2549,14 +2593,12 @@ fn write_ramp(
     selected: Option<StopRef>,
     phase: Live,
 ) {
-    if let Some((index, location)) = location_edit(&editor_stops(&shown_stops(app, base)), s, selected) {
-        // A drag's moves count from the stops it began with, so each runs after the preview that was open then. The
-        // drag's start can commit that preview, whose stops are then the document's.
-        let joined = match &app.ui.gradient_panel.ramp {
-            Some(ramp) => ramp.joined.clone().filter(|(interaction, _)| open_interaction(app) == Some(*interaction)).map(|(_, preview)| preview),
-            None => joined_preview(app),
-        };
-        run_move(app, preview_steps(joined), base, index, location, phase);
+    let before = editor_stops(&shown_stops(app, base));
+    if let Some((index, location)) = location_edit(&before, s, selected) {
+        run_move(app, steps_before_ramp(app), base, index, location, phase);
+    } else if let Some(edits) = ramp_edits::stop_edits(base, &before, s) {
+        run_or_report_stop_edits(app, steps_before_ramp(app), edits, phase);
+        keep_move(app, None);
     } else {
         set_stops_keeping_models(app, &app_stops(g, base, s, spots), None, phase);
     }
@@ -2641,11 +2683,12 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
             && crate::edits::removed_preview_may_commit(app, ramp.id)
     });
     apply_edits(app, &out.edit, EditPath::Preview, |app, s: &GradientStops, phase| {
-        if let Some((index, midpoint)) = midpoint_edit(&given, s, out.selected) {
-            edit_midpoint(app, index, midpoint, phase);
-        } else {
-            let base = app.ui.gradient_panel.begun.clone().unwrap_or_else(|| stops.clone());
-            write_ramp(app, &g.gradient, &base, s, spots.as_ref(), out.selected, phase);
+        let base = app.ui.gradient_panel.begun.clone().unwrap_or_else(|| stops.clone());
+        // A diamond back at its place leaves the midpoint of every gradient as it was.
+        let back = *s == editor_stops(&shown_stops(app, &base));
+        match midpoint_edit(&given, s, out.selected) {
+            Some((index, midpoint)) if !back => edit_midpoint(app, index, midpoint, phase),
+            _ => write_ramp(app, &g.gradient, &base, s, spots.as_ref(), out.selected, phase),
         }
         app.ui.gradient_panel.previewed = (phase == Live::Dragging).then(|| s.clone());
     });
@@ -2707,10 +2750,7 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         let link = drag_link(app, drag);
         let written = match *place {
             StopDrop::OnStop(i) => recolor_stop(app, i, c, link),
-            StopDrop::At(at) => {
-                let (v, i) = drop_color(&g.gradient, at, c, link);
-                write_dropped(app, &v, i)
-            }
+            StopDrop::At(at) => add_dropped(app, stops, at, c, link),
             _ => Ok(()),
         };
         if let Err(e) = written {
