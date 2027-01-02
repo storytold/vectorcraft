@@ -1140,10 +1140,13 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
     let key = params.get("key").and_then(Value::as_str);
     let value = params.get("value").and_then(Value::as_str);
     Some(match command {
-        "show" => {
-            app.ui.paragraph_hide_options = !app.ui.paragraph_hide_options;
-            Ok(Value::Null)
-        }
+        "show" => match params.get("option").filter(|option| !option.is_null()) {
+            Some(option) if option != "options" => Err(format!("unknown paragraph option {option}")),
+            _ => {
+                app.ui.paragraph_hide_options = !app.ui.paragraph_hide_options;
+                Ok(Value::Null)
+            }
+        },
         "reset" => text_style(app).ok_or_else(|| "select some type first".to_string()).and_then(|_| reset_panel(app)).map(|()| Value::Null),
         "toggle" => toggle_row(app, key),
         "set" => text_style(app).ok_or_else(|| "select some type first".to_string()).and_then(|_| set_row(app, key, value)),

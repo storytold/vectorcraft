@@ -17,7 +17,7 @@ use vectorcraft_engine::file_access::{ANY_FILE_METHOD, ANY_FILE_OFF, ANY_FILE_TU
 
 use super::{TempFolder, WAIT, wait_while_usable};
 use crate::agents::{
-    ANY_FILE_NOTE, AnyFileSession, FOLDERS_METHOD, LiveBackend, LiveConfig, ReadAgents, SIGN_IN_CANCELED, WINDOW_FOLDERS_NOTE, Window,
+    ANY_FILE_NOTE, AnyFileSession, CANCEL_POLL, FOLDERS_METHOD, LiveBackend, LiveConfig, ReadAgents, SIGN_IN_CANCELED, WINDOW_FOLDERS_NOTE, Window,
 };
 use crate::{Backend, Headless, Remote, Server};
 
@@ -136,6 +136,15 @@ impl AppEnd {
     fn answer(&mut self, request: &Value, after: &str) {
         let reply = json!({"id": request["id"], "ok": true, "result": request["params"]});
         self.out().write_all(format!("{reply}\n{after}").as_bytes()).unwrap();
+    }
+
+    /// Whether the client goes on waiting for a reply although its call was canceled: it does not close the connection
+    /// while it could look several times whether the call was.
+    fn still_waited_for(&mut self) -> bool {
+        self.out().set_read_timeout(Some(CANCEL_POLL * 5)).unwrap();
+        let waits = self.reader.fill_buf().is_err_and(|e| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut));
+        self.out().set_read_timeout(Some(WAIT)).unwrap();
+        waits
     }
 
     /// The bytes the client still sends before it closes the connection (or resets it, when it left
@@ -432,6 +441,46 @@ fn a_canceled_atomic_batch_still_closes_its_undo_group() {
     assert!(listener.accept().is_err_and(|e| e.kind() == ErrorKind::WouldBlock), "a canceled call connected");
 }
 
+// The cancel comes while the app opens the undo group of an atomic batch, so the client can't tell whether the group is
+// open. The batch signs in again, ends the group by its owner and runs no step. It waits for the answer to that end, so
+// its error does not say that the group may still be open.
+#[test]
+fn an_atomic_batch_canceled_while_its_undo_group_opens_ends_that_group() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut window = Window::new(port, TOKEN.into());
+    let (waiting, asked) = mpsc::channel();
+    let app = std::thread::spawn(move || {
+        let mut end = AppEnd::accept(&listener);
+        let begin = end.request();
+        waiting.send(()).unwrap();
+        // Until the canceled begin closed the connection.
+        let after_begin = end.rest();
+        let mut end = AppEnd::accept(&listener);
+        let close = end.request();
+        let waited_for = end.still_waited_for();
+        if waited_for {
+            end.answer(&close, "");
+        }
+        (begin, after_begin, close, waited_for)
+    });
+    window.connect().unwrap();
+    window.set_sign_in_timeout(Duration::ZERO);
+    let steps = json!({"atomic": true, "steps": [{"id": "shape.rectangle", "params": {"width": 1}}]});
+    let r = cancel::scope(&canceled_after(asked), None, || crate::tools::call_tool(&mut window, "command_batch", &steps));
+    assert!(r.is_error, "{:?}", r.content);
+    // A batch that did not sign in again leaves the app waiting for a client.
+    drop(TcpStream::connect(("127.0.0.1", port)));
+    let (begin, after_begin, close, waited_for) = app.join().unwrap();
+    assert!(waited_for, "the batch left before the app answered the end");
+    let error = r.content[0]["text"].as_str().unwrap();
+    assert!(error.contains("`engine.execute` cancelled") && !error.contains("may still be open"), "{error}");
+    assert_eq!((&begin["params"]["command"], after_begin.as_str()), (&json!("edit.undoGroup.begin"), ""));
+    let owner = &begin["params"]["params"]["owner"];
+    assert!(owner.is_string(), "{begin}");
+    assert_eq!(close["params"], json!({"command": "edit.undoGroup.end", "params": {"owner": owner}}));
+}
+
 // The same through plain `mcp`, which connects to a window to find it, and signs in to one it has not
 // used yet.
 #[test]
@@ -449,10 +498,8 @@ fn a_canceled_call_looks_for_the_window_only_to_close_an_undo_group() {
     assert!(listener.accept().is_err_and(|e| e.kind() == ErrorKind::WouldBlock), "a canceled call connected");
 
     publish(&dir, fake_window(TOKEN).0);
-    // Sent, whether or not the reply comes before the call stops waiting for it.
-    if let Err(e) = canceled_call(json!({"command": "edit.undoGroup.end", "params": {}})) {
-        assert!(e.contains("the app may still finish"), "{e}");
-    }
+    let closed = canceled_call(json!({"command": "edit.undoGroup.end", "params": {}}));
+    assert_eq!(closed, Ok(json!({"window": true, "method": "engine.execute"})));
 }
 
 // A cancel while plain `mcp` signs in to a window it has not used yet: the call says nothing was sent.

@@ -573,6 +573,7 @@ pub(crate) fn shell_words(app: &crate::VectorcraftApp) -> Option<craft::ui::runt
         .reduce(|rows, more| more.iter().fold(rows, |rows, (word, text)| rows.row(word, text)))
 }
 pub use png_options::open as open_raster_options;
+pub(crate) use png_options::{open_with as open_raster_options_with_selection, scale_ppi};
 pub use save_pdf::{open as open_save_pdf, open_preset as open_pdf_preset};
 pub use tools::open_tool_dialog;
 

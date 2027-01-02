@@ -51,6 +51,7 @@ fn an_unknown_key_is_named_with_the_nearest_accepted_one() {
     assert_eq!(refusal("file.new", json!({"widht": 300})), "unknown parameter `widht`; did you mean `width`?");
     assert_eq!(refusal("file.new", json!({"Width": 300})), "unknown parameter `Width`; did you mean `width`?");
     assert_eq!(refusal("select.none", json!({"zzz": 1})), "unknown parameter `zzz`; the command takes no parameters");
+    assert_eq!(refusal("file.place", json!({"pth": "a.svg"})), "unknown parameter `pth`; did you mean `path`?");
     assert_eq!(
         refusal("shape.line", json!({"x1": 0, "y1": 0, "x2": 5, "y2": 5, "colour": "red"})),
         "unknown parameter `colour`; the command takes: x1, y1, x2, y2, fill, join, joinStart, joinEnd, select"
@@ -62,6 +63,8 @@ fn an_unknown_key_is_named_with_the_nearest_accepted_one() {
         // Keys listed by reference, and any key where the description says so.
         ("file.newPresets.save", json!({"name": "a", "width": 300})),
         ("document.export", json!({"format": "png", "styling": "style"})),
+        // The options of an imported PDF that Place reads too.
+        ("file.place", json!({"cropTo": "media", "editingData": false, "embeddedFonts": false})),
         // Not a command: running it says so.
         ("no.such", json!({"x": 1})),
     ] {

@@ -173,7 +173,7 @@ fn selection_properties_focus_tracks_anchor_and_segment_identity() {
 fn standalone_quick_actions_follows_document_selection_and_artboard_tool() {
     assert!(crate::state::all_panels().any(|(id, label)| id == QUICK_ACTIONS_ID && label == "Quick Actions"));
     let mut app = new_app();
-    app.run("window.panel", json!({"panel": QUICK_ACTIONS_ID, "open": true})).unwrap();
+    app.run("window.panel", json!({"panel": QUICK_ACTIONS_ID})).unwrap();
     let mut panel = Panel::new(app, show_quick_actions);
     assert!(panel.shows("Document Setup") && panel.shows("Preferences"));
     let a = rect(&mut panel.app(), 20.0, 20.0, 40.0, 30.0);
@@ -2275,7 +2275,7 @@ fn text_in_the_canvas_press_frame_commits_the_final_value() {
     for (tool, field, key, expected) in [("scallop", "Intensity", "intensity", 0.73), ("objectsOnPath", "Rotate", "rotate", 73.0)] {
         let mut app = new_app();
         app.select_tool(tool);
-        app.run("window.panel", json!({"panel": "properties", "open": true})).unwrap();
+        app.run("window.panel", json!({"panel": "properties"})).unwrap();
         let before = app.session.tool_options_of(tool)[key].clone();
         let mut panel = Panel::new(app, |app, ui| {
             app.tick(ui.ctx());

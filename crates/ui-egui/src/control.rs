@@ -1599,11 +1599,11 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             let params = p.get("params").cloned().unwrap_or(json!({}));
             let params = if params.is_null() { json!({}) } else { params };
             // A key the command's description doesn't name is an error, not a default (#1442).
-            if let Err(e) = crate::menus::check_params(&app.session, id, &params) {
+            if let Err(e) = crate::menus::check_request_params(&app.session, id, &params) {
                 return err(e);
             }
-            // The app's own commands are not in that check: params that aren't an object would run them
-            // with their defaults.
+            // A command that no list describes is not in that check: params that aren't an object would
+            // run it with its defaults.
             if let Err(e) = vectorcraft_engine::cmd::params::check_object(id, &params) {
                 return err(e.to_string());
             }
@@ -1612,7 +1612,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             {
                 return reply;
             }
-            wrap(app.run(id, params))
+            wrap(app.run_for_client(id, params))
         }
         "engine.commands" => ok(vectorcraft_engine::cmd::filter_command_catalog(all_commands(app), p)),
         "document.inspect" => wrap(app.run("document.inspect", p.clone())),

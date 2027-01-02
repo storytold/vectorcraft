@@ -85,10 +85,7 @@ pub(crate) fn of_tool(tool: &str) -> impl Iterator<Item = &'static ToolSwitch> {
 }
 
 /// Runs the command of `switch`: turns it the other way and returns whether it is on.
-pub(super) fn run(app: &mut VectorcraftApp, switch: &ToolSwitch, params: &Value) -> Result<Value, String> {
-    if !params.is_null() && params.as_object().is_none_or(|p| !p.is_empty()) {
-        return Err(format!("{} takes no parameters", switch.id));
-    }
+pub(super) fn run(app: &mut VectorcraftApp, switch: &ToolSwitch) -> Result<Value, String> {
     let on = !switch.is_on(&app.session.prefs);
     crate::prefs_dialog::save_switch(app, switch.key, on != switch.inverted)?;
     Ok(json!(on))

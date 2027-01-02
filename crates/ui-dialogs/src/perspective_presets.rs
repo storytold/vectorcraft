@@ -34,6 +34,7 @@ use super::perspective_grid::word;
 use super::preset_manager::{MANAGER_COLUMNS, no_preset};
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
+use crate::menus::run::slot_number;
 use crate::menus::{Node, c, cp};
 use crate::panels::label_or_name;
 
@@ -361,7 +362,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, act: Action, current: &str) -> Resul
 /// The saved preset a slot id (`ui.perspectiveUserPreset2.1`) stands for.
 pub fn slot_preset(app: &VectorcraftApp, id: &str) -> Option<String> {
     let (kind, n) = id.strip_prefix(SLOT)?.split_once('.')?;
-    let (kind, n): (u8, usize) = (kind.parse().ok()?, n.parse().ok()?);
+    let (kind, n) = (u8::try_from(slot_number(kind)?).ok()?, slot_number(n)?);
     app.session().prefs.perspective_presets.iter().filter(|p| p.kind == kind).nth(n.checked_sub(1)?).map(|p| p.name.clone())
 }
 

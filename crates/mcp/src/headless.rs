@@ -1,5 +1,6 @@
 //! An in-process engine session that answers the control-channel methods itself.
 
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -14,6 +15,9 @@ use vectorcraft_render::Renderer;
 use vectorcraft_tools::{Mods, PointerEvent, TOOL_GROUPS, ToolKey};
 
 use crate::backend::Backend;
+
+/// The scales, in pixels per point, that `ui.render` takes.
+pub(crate) const SCALES: RangeInclusive<f64> = 0.01..=16.0;
 
 /// Headless backend: a [`Session`] plus a CPU [`Renderer`] for screenshots and PNG export.
 pub struct Headless {
@@ -396,7 +400,10 @@ impl Headless {
 
     fn render(&mut self, p: &Value) -> Result<Value, String> {
         let idx = opt(p, "artboard", |v| v.as_u64().and_then(|i| usize::try_from(i).ok()), "a whole number of 0 or more")?.unwrap_or(0);
-        let scale = opt(p, "scale", Value::as_f64, "a number")?.unwrap_or(1.0).clamp(0.01, 16.0);
+        let scale = opt(p, "scale", Value::as_f64, "a number")?.unwrap_or(1.0);
+        if !SCALES.contains(&scale) {
+            return Err(format!("`scale` must be a number from {} to {}, not {scale}", SCALES.start(), SCALES.end()));
+        }
         let trace_views = opt_bool(p, "traceViews")? == Some(true);
         let data = opt_bool(p, "data")? == Some(true);
         let path = opt_text(p, "path")?;

@@ -228,6 +228,21 @@ fn frames_that_fetch_nothing_reuse_the_cached_rows() {
     assert!(!shown(&h, "linked.png") && shown(&h, "embedded.png"));
 }
 
+/// Go To Link without an id selects the picked link and centers it in the view.
+#[test]
+fn go_to_link_without_an_id_centers_the_selected_link() {
+    let dir = Folder::new("go-to-selected-link");
+    let (app, linked, _) = app(&dir);
+    let mut h = rig(app);
+    h.state_mut().run("select.set", json!({"ids": [linked]})).unwrap();
+    h.step();
+    let app = h.state_mut();
+    app.view_mut().unwrap().center = craft_geom::Point::new(200.0, 150.0);
+    app.run("ui.links.goTo", json!({})).unwrap();
+    assert_eq!(app.view().unwrap().center, craft_geom::Point::new(100.0, 100.0));
+    assert_eq!(selected(app), [linked]);
+}
+
 /// Copy Info copies the file names of the selected links, or of `ids` in the order given, one per
 /// line; it is off with nothing selected, and a bad `ids` leaves the clipboard as it was.
 #[test]
@@ -305,11 +320,13 @@ fn a_link_inside_a_symbol_is_listed_and_picked_in_the_panel() {
     assert!(!h.label_has_value("Dimensions", "30 × 20 px") && !h.label_has_value("Dimensions", "20 × 20 px"), "nothing is picked");
     // Go To clears the selection and says the link has no place on the canvas.
     h.app().run("select.set", json!({"ids": [layer]})).unwrap();
-    super::links::go_to(&mut h.app(), row["id"].as_u64().unwrap());
+    let id = row["id"].as_u64().unwrap();
+    let center = h.app().view().unwrap().center;
+    h.app().run("ui.links.goTo", json!({"id": id})).unwrap();
+    assert_eq!(h.app().view().unwrap().center, center);
     assert_eq!(h.app().ui.status, "The link is inside a symbol, graph design, pattern or opacity mask and has no place on the canvas");
     assert!(selected(&h.app()).is_empty(), "the image in the layers is no longer selected");
 
-    let id = row["id"].as_u64().unwrap();
     h.app().run("links.embed", json!({"ids": [id]})).unwrap();
     h.frame();
     h.click_with("inside.png", egui::Modifiers::NONE);

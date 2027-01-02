@@ -175,15 +175,22 @@ pub(crate) fn add_3d(app: &mut VectorcraftApp, ids: Option<&[u64]>) -> Result<()
     Ok(())
 }
 
-/// Collect objects `ids` (else the selection) as assets (one of them all with `single`), and select
-/// them in the panel.
-pub(crate) fn collect(app: &mut VectorcraftApp, ids: Option<&[u64]>, single: bool) {
+/// Collects the given objects or the current selection as assets and selects the assets in the panel.
+/// With `single`, the objects form one asset. Returns any error from `assets.add`.
+pub(crate) fn collect(app: &mut VectorcraftApp, ids: Option<&[u64]>, single: bool) -> Result<(), String> {
     let mut p = json!({ "multiple": !single });
     if let Some(ids) = ids {
         p["ids"] = json!(ids);
     }
-    if let Some(r) = run_command(app, "assets.add", p) {
-        select(app, assets_of(&r));
+    let r = app.run("assets.add", p)?;
+    select(app, assets_of(&r));
+    Ok(())
+}
+
+/// Collects assets from the panel and shows any error in the status bar.
+fn collect_from_panel(app: &mut VectorcraftApp, ids: Option<&[u64]>, single: bool) {
+    if let Err(error) = collect(app, ids, single) {
+        app.status(error);
     }
 }
 
@@ -625,7 +632,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         run_command(app, "assets.rename", json!({ "asset": id, "name": name }));
     }
     if let Some((ids, single)) = seen.dropped {
-        collect(app, Some(&ids), single);
+        collect_from_panel(app, Some(&ids), single);
     }
     match seen.change {
         Some(Settings::Set(p)) => {
@@ -642,7 +649,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     match footer_pick {
         Some((0, _)) => remove_selected(app, &remove_targets),
-        Some((_, alt)) => collect(app, None, alt),
+        Some((_, alt)) => collect_from_panel(app, None, alt),
         None => {}
     }
     if screens {
@@ -658,7 +665,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Some(TileAct::SelectArtwork(ids)) => {
             run_command(app, "select.set", json!({ "ids": ids }));
         }
-        Some(TileAct::Collect(single)) => collect(app, None, single),
+        Some(TileAct::Collect(single)) => collect_from_panel(app, None, single),
         None => {}
     }
 }
@@ -949,10 +956,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
     let Some(f) = Facts::of(app) else { return Some(Err(tl!("No document").to_string())) };
     let uid = f.uid;
     let done: Result<(), String> = match name {
-        "add" => {
-            collect(app, None, !params["multiple"].as_bool().unwrap_or(false));
-            Ok(())
-        }
+        "add" => crate::menus::opt_bool(params, "multiple").and_then(|multiple| collect(app, None, multiple != Some(true))),
         "add3D" => add_3d(app, None),
         "selectAll" => {
             let all = all_assets(app);

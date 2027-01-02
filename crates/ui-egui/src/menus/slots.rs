@@ -1,4 +1,25 @@
-use super::{VectorcraftApp, io};
+use super::{VectorcraftApp, io, slot_number};
+
+/// What the ids of the commands for the user libraries and the saved perspective grid presets start with. The app runs higher
+/// numbers of them than [`super::UI_COMMANDS`] lists.
+const NUMBERED_PREFIXES: [&str; 5] = [
+    crate::panels::swatches::USER_SLOT,
+    crate::panels::graphic_styles::USER_SLOT,
+    crate::panels::symbols::USER_SLOT,
+    crate::panels::brushes::USER_SLOT,
+    crate::dialogs::perspective_presets::SLOT,
+];
+
+/// The first command of the user libraries or the saved perspective grid presets that `id` is one of, such as
+/// `window.userBrushLibrary1` for `window.userBrushLibrary11`; none for another command and for an id that does not end in a
+/// [`slot_number`].
+pub(super) fn first_slot(id: &str) -> Option<String> {
+    if !NUMBERED_PREFIXES.iter().any(|&prefix| id.starts_with(prefix)) {
+        return None;
+    }
+    let name = id.trim_end_matches(|c: char| c.is_ascii_digit());
+    slot_number(&id[name.len()..]).map(|_| format!("{name}1"))
+}
 
 /// The active document's perspective grid (View → Perspective Grid toggles).
 pub(super) fn perspective_grid(app: &VectorcraftApp) -> Option<vectorcraft_tools::distort::perspective::PerspectiveGrid> {
@@ -47,7 +68,7 @@ pub(super) fn saved_selection_name(app: &VectorcraftApp, id: &str) -> Option<Str
 
 /// The recent file a `file.openRecentN` slot names (none past the preference's count).
 pub(super) fn recent_slot<'a>(app: &'a VectorcraftApp, id: &str) -> Option<&'a String> {
-    let n: usize = id.strip_prefix("file.openRecent")?.parse().ok()?;
+    let n = slot_number(id.strip_prefix("file.openRecent")?)?;
     io::recent_files(app).get(n.checked_sub(1)?)
 }
 
@@ -144,7 +165,7 @@ pub(super) const SAVED_VIEW_IDS: [&str; vectorcraft_engine::doc::SavedView::MAX]
 
 /// The 1-based slot a `view.gotoN` id stands for.
 pub(super) fn saved_view_slot(id: &str) -> Option<usize> {
-    id.strip_prefix("view.goto")?.parse().ok()
+    slot_number(id.strip_prefix("view.goto")?)
 }
 
 /// The saved view a `view.gotoN` slot names (none past the document's last).
@@ -154,7 +175,7 @@ pub(super) fn saved_view<'a>(app: &'a VectorcraftApp, id: &str) -> Option<&'a ve
 
 /// The 1-based slot a `select.recallN` id stands for.
 pub(super) fn saved_selection_slot(id: &str) -> Option<usize> {
-    id.strip_prefix("select.recall")?.parse().ok()
+    slot_number(id.strip_prefix("select.recall")?)
 }
 
 /// Type → Recent Fonts slots (Preferences › Type › Number of Recent Fonts shows up to 15).
@@ -181,6 +202,6 @@ pub(crate) const NO_RECENT_FONTS: &str = "No Recent Fonts";
 
 /// The recent font a `type.recentFontN` slot names (none past Preferences › Type › Number of Recent Fonts).
 pub(super) fn recent_font_slot<'a>(app: &'a VectorcraftApp, id: &str) -> Option<&'a String> {
-    let n: usize = id.strip_prefix("type.recentFont")?.parse().ok()?;
+    let n = slot_number(id.strip_prefix("type.recentFont")?)?;
     app.recent_fonts().get(n.checked_sub(1)?)
 }

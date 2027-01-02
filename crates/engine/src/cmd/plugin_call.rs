@@ -759,7 +759,7 @@ pub(crate) struct Saved {
     clipboard_copied: bool,
     copies: u64,
     untitled_counter: u32,
-    explicit_undo_group: Option<Option<String>>,
+    explicit_undo_group: Option<crate::interaction::ExplicitUndoGroup>,
     prefs: super::prefscmds::SavedPrefs,
     menu: super::menucmds::MenuState,
     gradient_stop: Option<(usize, super::gradient::StopOwner)>,
