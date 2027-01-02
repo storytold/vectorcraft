@@ -1271,10 +1271,20 @@ fn jpeg_metadata_between_progressive_scans_shares_the_budget() {
     assert_eq!(TEST_RECODE_CONSTRUCTS.get(), before);
     let fits = export_with_image_limits(&d, settings.clone(), 256, 512 << 10);
     assert_eq!(image_sizes(&fits.bytes), [(16, 16)]);
-    // A truncated later segment cannot produce an image or retain a reservation.
+    // A file that ends in the segment between the scans has the picture of its first scan: the
+    // brightness, 0.299 × 60 + 0.587 × 120 + 0.114 × 200 = 111, without the color differences.
     jpeg.truncate(second_scan + 8);
-    let broken = export_with_image_limits(&image_doc(jpeg, "image/jpeg", (16, 16)), settings, 64, 512 << 10);
+    let partial = export_with_image_limits(&image_doc(jpeg.clone(), "image/jpeg", (16, 16)), settings.clone(), 256, 512 << 10);
+    assert_eq!(image_sizes(&partial.bytes), [(16, 16)], "{:?}", partial.warnings);
+    let samples = image_samples(&partial.bytes);
+    assert_eq!(samples.iter().map(Vec::len).collect::<Vec<_>>(), [16 * 16], "one gray picture");
+    assert!(samples[0].iter().all(|v| v.abs_diff(111) <= 2), "{:?}", samples[0]);
+    // A file that ends in the header of its first scan has no picture, and the budget is not why.
+    let first_scan = jpeg.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+    jpeg.truncate(first_scan + 5);
+    let broken = export_with_image_limits(&image_doc(jpeg, "image/jpeg", (16, 16)), settings, 256, 512 << 10);
     assert!(image_sizes(&broken.bytes).is_empty());
+    assert!(!has_budget_warning(&broken, "16 × 16"), "{:?}", broken.warnings);
 }
 
 #[test]

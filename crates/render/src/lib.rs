@@ -691,6 +691,13 @@ pub struct Renderer {
     /// piece's outline in the document: all that shows of the image. It stays until the piece is
     /// done, because a knockout group draws the image twice.
     piece_clip: Option<BezPath>,
+    /// The clipping path, in the document, of the clip group whose members are being drawn. Nothing
+    /// inside a member sees it ([`Self::member_clip`]).
+    members_clip: Option<Arc<(BezPath, FillRule)>>,
+    /// The address of the member of a clip group being drawn, and the group's clipping path. Only the
+    /// member itself goes by it: a copy of it that an effect draws has another address, and what the
+    /// effect makes of paint outside the path can show inside it.
+    member_clip: Option<(usize, Arc<(BezPath, FillRule)>)>,
     /// The kept tiles that the tiny pieces of the bent images in this frame share, one for each level
     /// of an image: neighboring pieces can draw from different levels.
     kept_tiles: Vec<renderer::KeptTiles>,
