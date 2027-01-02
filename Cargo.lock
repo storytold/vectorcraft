@@ -310,7 +310,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -1701,7 +1701,7 @@ dependencies = [
  "craft-font-os-windows",
  "craft-owner-only",
  "encoding_rs",
- "fontique",
+ "fontique 0.11.1",
  "harfrust 0.13.3",
  "icu_normalizer",
  "icu_properties",
@@ -3281,7 +3281,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -3686,7 +3686,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3938,6 +3938,20 @@ dependencies = [
  "windows",
  "windows-core",
  "yeslogic-fontconfig-sys",
+]
+
+[[package]]
+name = "fontique"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb17c03da08e75b2a84346a7548f34c038fa24d9d5cb12b1ed18c1ea8dbe86d8"
+dependencies = [
+ "hashbrown 0.17.1",
+ "linebender_resource_handle",
+ "memmap2",
+ "parlance",
+ "read-fonts 0.46.0",
+ "smallvec",
 ]
 
 [[package]]
@@ -4346,6 +4360,19 @@ dependencies = [
  "once_cell",
  "read-fonts 0.43.3",
  "smallvec",
+]
+
+[[package]]
+name = "harfrust"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d29463af2039b1bd7ccf60cb9f11fafbfe14b18ab6fb1790dab57aba456e155f"
+dependencies = [
+ "bitflags 2.13.2",
+ "bytemuck",
+ "read-fonts 0.47.0",
+ "smallvec",
+ "yoke",
 ]
 
 [[package]]
@@ -6725,7 +6752,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7410,6 +7437,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "read-fonts"
+version = "0.47.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a39d2f8f681030a7bcbbcf3e8568775ac2393afd51401a2e2133ee89e3953897"
+dependencies = [
+ "bytemuck",
+ "foldhash 0.2.0",
+ "font-types 0.12.7",
+ "once_cell",
+ "smallvec",
+ "yoke",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7609,7 +7650,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7676,7 +7717,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8417,10 +8458,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9258,7 +9299,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "getrandom 0.4.3",
- "harfrust 0.13.3",
+ "harfrust 0.16.2",
  "hayro-ccitt",
  "hmac 0.13.0",
  "image",
@@ -9320,7 +9361,7 @@ dependencies = [
  "web-time",
  "winapi-util",
  "windows-native-keyring-store",
- "write-fonts 0.48.1",
+ "write-fonts 0.55.0",
  "zbus-secret-service-keyring-store",
 ]
 
@@ -9607,7 +9648,7 @@ dependencies = [
  "image",
  "kurbo",
  "memchr",
- "read-fonts 0.46.0",
+ "read-fonts 0.47.0",
  "ruzstd",
  "serde_json",
  "skrifa 0.47.0",
@@ -9665,7 +9706,7 @@ dependencies = [
  "craft-xml",
  "encoding_rs",
  "flate2",
- "harfrust 0.13.3",
+ "harfrust 0.16.2",
  "kurbo",
  "serde",
  "serde_json",
@@ -9682,7 +9723,7 @@ dependencies = [
  "vectorcraft-text",
  "vectorcraft-zip",
  "web-time",
- "write-fonts 0.48.1",
+ "write-fonts 0.55.0",
 ]
 
 [[package]]
@@ -10081,8 +10122,8 @@ dependencies = [
  "craft-i18n",
  "craft-proof",
  "flate2",
- "fontique",
- "harfrust 0.13.3",
+ "fontique 0.13.0",
+ "harfrust 0.16.2",
  "icu_normalizer",
  "icu_properties",
  "icu_segmenter",
@@ -10102,7 +10143,7 @@ dependencies = [
  "unicode-segmentation",
  "vectorcraft-doc",
  "vello_cpu",
- "write-fonts 0.48.1",
+ "write-fonts 0.55.0",
 ]
 
 [[package]]
@@ -11064,7 +11105,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -11405,7 +11446,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
