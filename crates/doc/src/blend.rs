@@ -10574,6 +10574,12 @@ pub(crate) fn moves_keys(spec: &BlendSpec) -> bool {
     stored_spine(spec).is_some() || spec.orientation == BlendOrientation::AlignToPath
 }
 
+/// Can the steps between two neighboring `keys` of a blend reach past the boxes of the keys, because images or
+/// other placed art in them turn on the way or differ in size ([`holds_outgrown_art`])?
+pub(crate) fn steps_outgrow_keys(keys: &[Arc<Node>]) -> bool {
+    keys.windows(2).any(|pair| matches!(pair, [a, b] if holds_outgrown_art(a, b)))
+}
+
 /// The spine `spec` stores, unless the blend was made without one.
 fn stored_spine(spec: &BlendSpec) -> Option<&PathData> {
     spec.spine.as_ref().filter(|_| !spec.no_spine)
