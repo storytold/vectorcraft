@@ -306,6 +306,8 @@ pub struct Running {
     pub label: String,
     /// The filter's name, quoted.
     who: String,
+    /// What the message of its failure starts with ([`failure_start`]).
+    failed: String,
     /// The plug-in's id, which the lines it logs in a worker carry.
     plugin: String,
     /// The command that applies its output (`plugin.run` or a plug-in command), and its params: the
@@ -342,21 +344,22 @@ impl Running {
     fn stopped(&self, why: Option<String>) -> String {
         match why {
             _ if self.progress.cancelled() => EngineError::Cancelled.to_string(),
-            Some(e) => failure(&self.command, &self.who, &e),
+            Some(e) => failure(&self.failed, &e),
             None => document_or_plugin_changed(&self.who),
         }
     }
 }
 
-/// The message for a run of `command` that failed with `why`: for a plug-in command as the engine words it
-/// ([`plugin::command_failed`]), and for `plugin.run` with the plug-in's quoted name `who`. A `why` that the engine has
-/// worded already stays as it is.
-fn failure(command: &str, who: &str, why: &str) -> String {
-    let Some((plugin, command)) = plugin::command_of(command) else {
-        return format!("{who} failed: {why}");
-    };
-    let named = plugin::command_failed(&plugin, &command, "");
-    if why.starts_with(&named) { why.to_string() } else { named + why }
+/// What the message of `run`'s failure starts with: for a plug-in command as the engine words it
+/// ([`FilterRun::command_failure`]), and for `plugin.run` with the plug-in's quoted name `who`.
+fn failure_start(run: &FilterRun, who: &str) -> String {
+    run.command_failure("").unwrap_or_else(|| format!("{who} failed: "))
+}
+
+/// The message for a run that failed with `why`, which starts with `start` ([`failure_start`]). A `why` that the
+/// engine has worded already stays as it is.
+fn failure(start: &str, why: &str) -> String {
+    if why.starts_with(start) { why.to_string() } else { format!("{start}{why}") }
 }
 
 /// The message for a run whose document or plug-in changed.
@@ -469,6 +472,7 @@ pub fn start_command(app: &mut VectorcraftApp, c: &str, p: Value) -> Result<Valu
     }
     let ready = waiting.prepare(&mut app.session).map_err(|e| e.to_string())?;
     let (who, params) = named(c, waiting.run(), p);
+    let failed = failure_start(waiting.run(), &who);
     let plugin = waiting.run().plugin().id().to_string();
     let progress = Progress::new();
     let backend = match ready {
@@ -476,7 +480,7 @@ pub fn start_command(app: &mut VectorcraftApp, c: &str, p: Value) -> Result<Valu
         Ready::NotYet => Backend::Waiting(Box::new(waiting)),
         Ready::Never => return Err(document_or_plugin_changed(&who)),
     };
-    Ok(push(app, Started { who, plugin, command: c.to_string(), params, progress, backend }))
+    Ok(push(app, Started { who, failed, plugin, command: c.to_string(), params, progress, backend }))
 }
 
 /// Starts `waiting`, whose document is laid out in the installed fonts, on a thread of its own, which reports to
@@ -565,10 +569,11 @@ fn named(command: &str, run: &FilterRun, p: Value) -> (String, Value) {
     (who, params)
 }
 
-/// A run being added ([`push`]): the quoted name and the id of its plug-in, the command and params
-/// that apply its output, its progress and where it runs.
+/// A run being added ([`push`]): the quoted name of its plug-in, what the message of its failure starts
+/// with, the plug-in's id, the command and params that apply its output, its progress and where it runs.
 struct Started {
     who: String,
+    failed: String,
     plugin: String,
     command: String,
     params: Value,
@@ -578,11 +583,11 @@ struct Started {
 
 /// Adds the run, says so in the status bar → `start`'s result.
 fn push(app: &mut VectorcraftApp, s: Started) -> Value {
-    let Started { who, plugin, command, params, progress, backend } = s;
+    let Started { who, failed, plugin, command, params, progress, backend } = s;
     let label = format!("Running {who}…");
     let started = export_progress::now(app);
     let runs = &mut app.plugin_runs;
-    runs.running.push(Running { label: label.clone(), who, plugin, command, params, progress, hidden: false, started, backend });
+    runs.running.push(Running { label: label.clone(), who, failed, plugin, command, params, progress, hidden: false, started, backend });
     app.status(label.clone());
     json!({ "background": true, "status": label })
 }
@@ -621,6 +626,7 @@ fn start_in_worker(app: &mut VectorcraftApp, c: &str, p: Value) -> Result<Value,
     if ready == Ready::Never {
         return Err(document_or_plugin_changed(&who));
     }
+    let failed = failure_start(waiting.run(), &who);
     let run = waiting.into_run();
     let calls = run.calls();
     let (job, run) = match calls {
@@ -649,7 +655,7 @@ fn start_in_worker(app: &mut VectorcraftApp, c: &str, p: Value) -> Result<Value,
     };
     let plugin = job.plugin.id().to_string();
     let backend = Backend::Worker(Box::new(worker), run.map(Box::new));
-    Ok(push(app, Started { who, plugin, command: c.to_string(), params, progress: Progress::new(), backend }))
+    Ok(push(app, Started { who, failed, plugin, command: c.to_string(), params, progress: Progress::new(), backend }))
 }
 
 /// On the web, checks the module that `ui.installPlugin`'s params `module` give (`dataBase64`) in a
@@ -1016,7 +1022,7 @@ fn finish_worker(app: &mut VectorcraftApp, r: Running, out: Option<Result<Vec<u8
         if holds {
             app.session.end_plugin_calls();
         }
-        app.status(failure(&r.command, &r.who, &e));
+        app.status(failure(&r.failed, &e));
     }
 }
 
@@ -1111,11 +1117,11 @@ fn finish(app: &mut VectorcraftApp, r: Running, done: Option<Done>) {
     let (run, output) = match done {
         Some((run, Ok(output))) => (run, output),
         Some((_, Err(e))) => {
-            app.status(failure(&r.command, &r.who, &e));
+            app.status(failure(&r.failed, &e));
             return;
         }
         None => {
-            app.status(failure(&r.command, &r.who, THREAD_STOPPED));
+            app.status(failure(&r.failed, THREAD_STOPPED));
             return;
         }
     };
@@ -1130,7 +1136,7 @@ fn finish(app: &mut VectorcraftApp, r: Running, done: Option<Done>) {
     if let Err(e) = applied {
         // The command finds what `still_applies` does not see, such as another active artboard.
         let stale = e.ends_with(plugin::CHANGED_MEANWHILE);
-        app.status(if stale { changed } else { failure(&r.command, &r.who, &e) });
+        app.status(if stale { changed } else { failure(&r.failed, &e) });
     }
 }
 

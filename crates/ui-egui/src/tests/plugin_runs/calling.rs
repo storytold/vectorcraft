@@ -425,33 +425,40 @@ fn releasing_the_documents_requests_a_frame() {
     assert!(ctx.has_requested_repaint());
 }
 
+/// Installs filter `id` (named "Test `id`"), which runs `first` and returns `output`, with the command Route → that
+/// command's id. With `calls` the filter may call commands.
+fn install_route(app: &mut VectorcraftApp, id: &str, calls: bool, first: &str, output: &str) -> String {
+    let mut grant = vec!["doc.read", "doc.write"];
+    let mut manifest = json!({
+        "id": id, "name": format!("Test {id}"), "kind": "filter", "api": 2,
+        "commands": [{"id": "route", "label": "Route"}],
+    });
+    if calls {
+        grant.push("commands");
+        manifest["commandAllowlist"] = json!(["select.all"]);
+    }
+    manifest["permissions"] = json!(grant);
+    let wasm = wat::parse_str(tpl::with_imports(&manifest.to_string(), "", first, output)).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant})).unwrap();
+    format!("plugin.{id}.route")
+}
+
 /// Runs a plug-in command that fails on a thread of its own, without and with command calls: the status bar says what
 /// running the command at once says, and the plug-in's name is in it once. The plug-in runs `first` and returns
-/// `output`, and `case` is a part of its id.
-fn assert_named_command_failure(case: &str, first: &str, output: &str) {
+/// `output`, and `case` is a part of its id. `meanwhile` is given that id between the start of the run and its thread's.
+fn assert_named_command_failure(case: &str, first: &str, output: &str, meanwhile: fn(&str)) {
     for calls in [false, true] {
         let mut app = app();
         let jobs = hold_jobs(&mut app);
         let id = format!("test.ui.command.{case}.{calls}");
         let name = format!("Test {id}");
-        let mut grant = vec!["doc.read", "doc.write"];
-        let mut manifest = json!({
-            "id": id, "name": name, "kind": "filter", "api": 2,
-            "commands": [{"id": "route", "label": "Route"}],
-        });
-        if calls {
-            grant.push("commands");
-            manifest["commandAllowlist"] = json!(["select.all"]);
-        }
-        manifest["permissions"] = json!(grant);
-        let wasm = wat::parse_str(tpl::with_imports(&manifest.to_string(), "", first, output)).unwrap();
-        app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant})).unwrap();
-        let command = format!("plugin.{id}.route");
+        let command = install_route(&mut app, &id, calls, first, output);
         let expected = app.run(&command, json!({})).unwrap_err();
         let prefix = format!("“{name}” › Route: ");
         assert!(expected.starts_with(&prefix), "{expected}");
 
         assert_eq!(plugin_runs::start_command(&mut app, &command, json!({})).unwrap()["background"], true);
+        meanwhile(&id);
         assert!(jobs.run_next());
         plugin_runs::poll(&mut app);
         assert!(app.plugin_runs.running.is_empty());
@@ -463,13 +470,43 @@ fn assert_named_command_failure(case: &str, first: &str, output: &str) {
 /// The status bar names the plug-in and its command when the plug-in stops with an error.
 #[test]
 fn a_background_trap_names_the_plugin_command() {
-    assert_named_command_failure("trap", "unreachable", r#"{"objects":[]}"#);
+    assert_named_command_failure("trap", "unreachable", r#"{"objects":[]}"#, |_| {});
+}
+
+/// The status bar names the plug-in and its command also when the plug-in was removed before its run failed.
+#[test]
+fn a_background_trap_names_the_command_of_a_removed_plugin() {
+    let remove = |id: &str| assert!(registry::remove(id), "{id} was installed");
+    assert_named_command_failure("removed", "unreachable", r#"{"objects":[]}"#, remove);
+}
+
+/// A run in a worker that fails says the same in the status bar whether its plug-in is still installed or not.
+#[test]
+fn on_the_web_a_trap_names_the_command_of_a_removed_plugin() {
+    let (mut app, fake) = web_app();
+    let id = "test.ui.command.web.removed";
+    let command = install_route(&mut app, id, true, "unreachable", r#"{"objects":[]}"#);
+    let statuses = [false, true].map(|removed| {
+        let run = usize::from(removed);
+        assert_eq!(plugin_runs::start_command(&mut app, &command, json!({})).unwrap()["background"], true);
+        fake.ready(run);
+        plugin_runs::poll(&mut app);
+        if removed {
+            assert!(registry::remove(id), "the plug-in was installed");
+        }
+        fake.serve(run);
+        plugin_runs::poll(&mut app);
+        assert!(app.plugin_runs.running.is_empty() && !app.session.plugin_calls_open(), "removed: {removed}");
+        app.ui.status.clone()
+    });
+    assert!(statuses[0].starts_with(&format!("“Test {id}” › Route: ")), "{}", statuses[0]);
+    assert_eq!(statuses[1], statuses[0]);
 }
 
 /// The status bar names the plug-in and its command once when the app refuses the output.
 #[test]
 fn a_refused_background_output_names_the_plugin_command_once() {
-    assert_named_command_failure("output", "", r#"{"objects":5}"#);
+    assert_named_command_failure("output", "", r#"{"objects":5}"#, |_| {});
 }
 
 /// A Quit that waits for a save shows its question once no run holds the documents: an open question would hide the run's

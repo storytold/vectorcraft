@@ -548,6 +548,12 @@ impl FilterRun {
         &self.plugin
     }
 
+    /// What its plug-in command reports when it fails with the reason `e` ([`command_failed`]), also once the
+    /// plug-in is no longer installed; `None` for a run of `plugin.run`.
+    pub fn command_failure(&self, e: &str) -> Option<String> {
+        self.command.as_ref().map(|command| command_failed(&self.plugin, command, e))
+    }
+
     /// The objects it gives the plug-in: `plugin.run`'s `ids` that make this same run again.
     pub fn inputs(&self) -> &[NodeId] {
         &self.inputs

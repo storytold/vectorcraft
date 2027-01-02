@@ -40,8 +40,9 @@ fn held(id: &str, command: &str) -> (VectorcraftApp, Ends) {
     let params = json!({"id": id, "ids": []});
     FilterRun::begin_calls(&mut app.session, "plugin.run", &params).unwrap();
     let (thread, ends) = calling(f64::INFINITY);
+    let (who, failed) = ("“Held”".to_string(), "“Held” failed: ".to_string());
     let (command, progress) = ("plugin.run".to_string(), Progress::new());
-    push(&mut app, Started { who: "“Held”".to_string(), plugin: id.to_string(), command, params, progress, backend: Backend::Calling(thread) });
+    push(&mut app, Started { who, failed, plugin: id.to_string(), command, params, progress, backend: Backend::Calling(thread) });
     (app, ends)
 }
 
