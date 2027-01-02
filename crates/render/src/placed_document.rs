@@ -266,6 +266,7 @@ impl Expansions {
         self.admitted
     }
 
+    #[cfg(test)]
     pub(crate) fn replay(&mut self) {
         FRAME_EXPANSIONS.with_borrow_mut(|frame| {
             for (_, seen) in Arc::make_mut(&mut frame.as_mut().unwrap_or(self).visits).values_mut() {

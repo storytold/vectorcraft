@@ -5960,3 +5960,51 @@ fn nested_placement_refusal_marks_the_canvas_frame_as_view_sized() {
     r.render(&d, 100, 100, Affine::IDENTITY, &opts);
     assert_eq!(r.stats.placement_refusals, 0, "a later frame with enough allowance resets the count");
 }
+
+/// A colour halftone's cold CMY/K sample is nested in the same admission
+/// frame as ordinary placed art. It must not return earlier siblings' spent
+/// visits, even when the next sibling has the same placement identity.
+#[test]
+fn colour_halftone_sampling_preserves_enclosing_placement_visits() {
+    let _serial = serial();
+    let mut d = doc_with("placement-budget-colour-halftone", b"wide 2");
+    let art = d.remove(NodeId(50)).unwrap();
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nested".into(), art });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nested".into(), xf: Affine::IDENTITY });
+    d.insert(Some(d.layers[0].id), 0, instance).unwrap();
+
+    let mut dots = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(1.0, 1.0, 23.0, 19.0)),
+        Appearance::basic(Paint::solid(Color::rgb(0.2, 0.4, 0.8)), Paint::None, 0.0),
+    );
+    dots.appearance.effects.push(vectorcraft_doc::Effect {
+        id: vectorcraft_effects::addons::halftone::HALFTONE.into(),
+        params: serde_json::json!({"frequency": 6, "mode": "cmyk", "clip": false}),
+        visible: true,
+    });
+    let d = d.with_placed_art();
+    let _frame = placed_document::ExpansionFrame::begin();
+    let limit = placed_document::PLACEMENT_LIMIT.replace(3);
+    let before = placed_document::refused_placed_expansions();
+    placed_document::EXPANDED.set(0);
+    let budget = placed_document::Expansions::default();
+
+    // Draw the instance, sample the intervening live effect, then draw an
+    // identical instance. Keeping the enclosing frame open makes the nested
+    // sample share the actual admission table, just as it does on the page.
+    let _ = render(&d, false);
+    assert_eq!(budget.snapshot().admitted(), 2);
+    assert_eq!(placed_document::EXPANDED.get(), 2);
+    let sampled = crate::addons::halftone::SAMPLED.get();
+    assert!(crate::addons::halftone::art(&d, &dots).is_some());
+    assert!(crate::addons::halftone::SAMPLED.get() > sampled, "the colour sample was cold");
+    assert_eq!(budget.snapshot().admitted(), 2);
+    assert_eq!(placed_document::refused_placed_expansions(), before);
+
+    let _ = render(&d, false);
+    placed_document::PLACEMENT_LIMIT.set(limit);
+    assert_eq!(budget.snapshot().admitted(), 3, "the later sibling must pay for its own visit");
+    assert_eq!(placed_document::EXPANDED.get(), 3, "only three actual nested placements are admitted");
+    assert_eq!(placed_document::refused_placed_expansions(), before + 1);
+}

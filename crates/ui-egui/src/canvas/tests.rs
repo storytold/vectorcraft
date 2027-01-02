@@ -5136,6 +5136,63 @@ fn the_canvas_reports_nested_placement_refusal_once_until_it_clears() {
     });
 }
 
+/// The worker's first view can have several losses while the canvas also
+/// finishes the document's first-view plug-in deferrals. They must all reach
+/// the next pass's status bar, not replace one another within picture().
+#[test]
+fn the_first_worker_picture_reports_placement_and_deferred_effect_notices_together() {
+    keeping_color_settings(|| {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        app.canvas.worker_started = true;
+        let (worker, jobs, completed) = crate::render_worker::Worker::test_channel();
+        app.canvas.worker = Some(worker);
+        let ctx = crate::testing::ui_context();
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+        ctx.run_ui(raw.clone(), |ui| show(&mut app, ui)).textures_delta.clear();
+        let job = jobs.try_recv().expect("the first view");
+        assert!(job.effects.opening());
+        // A real missing effect produces a deferred stage in this document's
+        // first-view budget. The worker-frame landing calls first_view_done.
+        job.effects.view(|| {
+            let result = vectorcraft_plugins::effect::apply(
+                "test.canvas.notice.missing-effect",
+                &json!({}),
+                &craft_geom::PathData::default(),
+                craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0),
+                craft_geom::FillRule::NonZero,
+                vectorcraft_plugins::effect::Paints::default(),
+                None,
+            );
+            assert!(result.is_none());
+        });
+        assert_eq!(job.effects.list().len(), 1);
+        let mut done = finished(&job);
+        done.placement_refusal = true;
+        done.view_sized = true;
+        done.contour_fallback = true;
+        done.no_inks = true;
+        completed.send(done).unwrap();
+
+        app.ui.status.clear();
+        ctx.run_ui(raw, |ui| show(&mut app, ui)).textures_delta.clear();
+        let parts = app.status_parts();
+        assert!(app.canvas.placement_refusal, "the refused frame is shown");
+        assert!(!job.effects.opening(), "the worker's first view is finished");
+        let deferred = crate::i18n::msg_n(
+            1,
+            "Opened with {n} plug-in effect deferred. Effect › Refresh Deferred Effects runs it.",
+            "Opened with {n} plug-in effects deferred. Effect › Refresh Deferred Effects runs them.",
+            &[],
+        );
+        assert!(parts.iter().any(|part| part.contains("drawing limit for nested placed documents")), "{parts:?}");
+        assert!(parts.contains(&deferred), "{parts:?}");
+        assert!(parts.iter().any(|part| part.contains("contour gradient")), "{parts:?}");
+        assert!(parts.iter().any(|part| part.contains("memory for the inks")), "{parts:?}");
+        assert!(job.effects.take_report().is_none(), "the deferred report was delivered once");
+    });
+}
+
 /// The whole frames and the layers of moved objects [`render_job`] renders for `job`, a frame of a
 /// drag of `ids`, whether the frame counts as copied, and how far its pixels are from a fresh
 /// render of the job, at most: first those the moved objects leave clear or cover with opaque art,

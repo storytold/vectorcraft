@@ -1227,6 +1227,7 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     let made = vectorcraft_render::placed_document::generation();
     let placed = placed_key(&mut app.canvas.placed_keys, &app.session, st);
     let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), &view, (w, h, ppp), (pixel, smooth_images, followed, placed));
+    begin_canvas_notices(app, key.doc);
     poll_worker(app, ui, key.doc);
     // A frame kept from before isolation mode of another document than the one shown is dropped,
     // with its texture and document, also when the worker's frame for this document is shown
@@ -1278,12 +1279,15 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     // decode, once per image in the process.
     let undecoded = vectorcraft_render::newly_undecodable(doc.images.values());
     if undecoded > 0 {
-        app.status(crate::i18n::msg_n(
-            undecoded as u64,
-            "{n} image couldn't be decoded and shows as a crossed box",
-            "{n} images couldn't be decoded and show as crossed boxes",
-            &[],
-        ));
+        canvas_notice(
+            app,
+            crate::i18n::msg_n(
+                undecoded as u64,
+                "{n} image couldn't be decoded and shows as a crossed box",
+                "{n} images couldn't be decoded and show as crossed boxes",
+                &[],
+            ),
+        );
     }
     if app.canvas.key.as_ref() == Some(&key) {
         // Another view that failed is asked for again when the canvas goes to it.
@@ -1298,6 +1302,7 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     if app.canvas.worker.as_mut().is_some_and(|w| w.take_gave_up(&key)) {
         app.status(RENDER_FAILED);
     }
+    finish_canvas_notices(app);
     // The pages carry the transparency grid, so the display draws no checkerboard of its own.
     // PLAN: assumed the display's document space is the frame's pixels (Pixel Preview's region
     // size, else the canvas's frame size), as `RasterDisplay::painted` takes a `PixelSize`.
@@ -1527,16 +1532,58 @@ pub(super) fn placed_changes(
     Some(vectorcraft_render::placed_area(doc, &made(placed_since(entry, shown, key), key)?))
 }
 
+/// Gather the notices of one canvas pass before publishing them as one
+/// status. The status bar draws earlier in the UI pass, so replacing one
+/// notice with another here would otherwise lose the first.
+fn begin_canvas_notices(app: &mut VectorcraftApp, doc: usize) {
+    if app.canvas.notices.as_ref().is_none_or(|(pending_doc, _)| *pending_doc != doc) {
+        app.canvas.notices = Some((doc, Vec::new()));
+    }
+    app.canvas.collecting_notices = true;
+}
+
+fn canvas_notice(app: &mut VectorcraftApp, notice: impl Into<String>) {
+    let notice = notice.into();
+    if app.canvas.collecting_notices
+        && let Some((_, notices)) = &mut app.canvas.notices
+    {
+        if !notices.contains(&notice) {
+            notices.push(notice);
+        }
+    } else {
+        // The individual frame reporters also run without picture() in tests.
+        app.status(notice);
+    }
+}
+
+fn finish_canvas_notices(app: &mut VectorcraftApp) {
+    app.canvas.collecting_notices = false;
+    // A failed view keeps its existing, higher-priority message. Retain
+    // the other notices until a frame can show them; do not lose them just
+    // because its shown-frame warning flags have already been updated.
+    if app.ui.status == RENDER_FAILED {
+        return;
+    }
+    if let Some((_, notices)) = app.canvas.notices.take()
+        && !notices.is_empty()
+    {
+        app.status_with_command_warnings(&notices.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+}
+
 /// Once the first view of a document has been drawn, the status bar says how many plug-in effect
 /// stages it left deferred, if any.
 fn report_deferred(app: &mut VectorcraftApp, effects: &vectorcraft_plugins::deferred::Deferrals) {
     if let Some(n) = effects.take_report().filter(|n| *n > 0) {
-        app.status(crate::i18n::msg_n(
-            n as u64,
-            "Opened with {n} plug-in effect deferred. Effect › Refresh Deferred Effects runs it.",
-            "Opened with {n} plug-in effects deferred. Effect › Refresh Deferred Effects runs them.",
-            &[],
-        ));
+        canvas_notice(
+            app,
+            crate::i18n::msg_n(
+                n as u64,
+                "Opened with {n} plug-in effect deferred. Effect › Refresh Deferred Effects runs it.",
+                "Opened with {n} plug-in effects deferred. Effect › Refresh Deferred Effects runs them.",
+                &[],
+            ),
+        );
     }
 }
 
@@ -1631,7 +1678,7 @@ pub(super) fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, d
 fn report_placement_refusal(app: &mut VectorcraftApp, key: &CacheKey, refused: bool) {
     let same_doc = app.canvas.key.as_ref().is_some_and(|shown| shown.doc == key.doc);
     if refused && !(same_doc && app.canvas.placement_refusal) {
-        app.status("The canvas reached its drawing limit for nested placed documents. Some show previews or are missing.");
+        canvas_notice(app, "The canvas reached its drawing limit for nested placed documents. Some show previews or are missing.");
     }
     app.canvas.placement_refusal = refused;
 }
@@ -1646,12 +1693,13 @@ fn report_contours(app: &mut VectorcraftApp, key: &CacheKey, (fallback, reduced)
     // after it tells, without saying again what the one before it said.
     let reduced = reduced || key.interacting && had_reduced;
     match (fallback && !had_fallback, reduced && !had_reduced) {
-        (true, true) => app.status(
+        (true, true) => canvas_notice(
+            app,
             "A contour gradient could not be rasterized, and the canvas displays its first color stop. \
              Another is drawn at a lower resolution, and thin parts of it may be missing.",
         ),
-        (true, false) => app.status("A contour gradient could not be rasterized. The canvas displays its first color stop."),
-        (false, true) => app.status("A contour gradient is drawn at a lower resolution, and thin parts of it may be missing."),
+        (true, false) => canvas_notice(app, "A contour gradient could not be rasterized. The canvas displays its first color stop."),
+        (false, true) => canvas_notice(app, "A contour gradient is drawn at a lower resolution, and thin parts of it may be missing."),
         (false, false) => {}
     }
     app.canvas.contour_fallback = fallback;
@@ -1664,7 +1712,7 @@ fn report_contours(app: &mut VectorcraftApp, key: &CacheKey, (fallback, reduced)
 fn report_no_inks(app: &mut VectorcraftApp, ctx: &egui::Context, doc: usize, lacks: bool) {
     let same_doc = app.canvas.key.as_ref().is_some_and(|key| key.doc == doc);
     if lacks && (app.canvas.no_inks.is_none() || !same_doc) {
-        app.status("There isn't enough memory for the inks of a CMYK image, so it isn't shown.");
+        canvas_notice(app, "There isn't enough memory for the inks of a CMYK image, so it isn't shown.");
     }
     app.canvas.no_inks = lacks.then(|| frame::clock(ctx));
 }
