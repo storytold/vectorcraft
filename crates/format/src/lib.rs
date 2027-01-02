@@ -2865,6 +2865,43 @@ mod tests {
         }
     }
 
+    /// Masks that objects share, in one another, can make more objects in the file than any memory holds. Every
+    /// save refuses such a document before it writes, and a smaller one is saved with a mask for each object.
+    #[test]
+    fn a_document_whose_shared_masks_make_too_many_objects_is_refused_before_it_is_written() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::shared_mask_art::{nested, rows};
+        use vectorcraft_doc::{Appearance, Node, NodeId};
+
+        let square = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let options = SaveOptions { compress: false, ..SaveOptions::default() };
+        for row in rows(&mut Document::new(100.0, 100.0), &square) {
+            let mut doc = Document::new(100.0, 100.0);
+            doc.layers = vec![Arc::new(row.art)];
+            let mut bytes = vec![];
+            let mut capped = vec![];
+            let saves = [
+                check_size(&doc),
+                save_to(&doc, &options, &mut bytes).map(|_| ()),
+                save_to_capped(&doc, &options, MAX_JSON, &mut capped).map(|_| ()),
+            ];
+            let refused = saves.map(|save| matches!(save, Err(FormatError::TooMuchArt)));
+            assert_eq!(refused, [row.shared > 0; 3], "{}", row.name);
+            assert_eq!([bytes.is_empty(), capped.is_empty()], [row.shared > 0; 2], "{}", row.name);
+        }
+
+        let mut doc = Document::new(100.0, 100.0);
+        let art = nested(&mut doc, square, 3);
+        doc.insert(doc.default_layer(), 0, art).unwrap();
+        check_size(&doc).unwrap();
+        let mut bytes = vec![];
+        save_to(&doc, &options, &mut bytes).unwrap();
+        // The layer, and for each level three objects of its own and the art of its mask twice.
+        let objects = 1 + 3 + 2 * (3 + 2 * (3 + 2));
+        assert!(load_file_within(&bytes, objects, vectorcraft_doc::node::MAX_BUFFERED_VALUES).is_ok());
+        assert!(load_file_within(&bytes, objects - 1, vectorcraft_doc::node::MAX_BUFFERED_VALUES).is_err());
+    }
+
     /// A document of `n` ellipses on one layer.
     #[cfg(not(target_family = "wasm"))]
     fn many_ellipses(n: usize) -> Document {

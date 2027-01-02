@@ -7,6 +7,25 @@ use super::*;
 
 include!("../../tests/support/cmd/fileio/tests.rs");
 
+/// A document that no program can open again, because its shared masks make too many objects, is refused with the
+/// reason before its preview and its PDF copy are made, and nothing is written.
+#[test]
+fn a_native_file_with_too_many_objects_in_shared_masks_is_refused_before_its_preview_is_made() {
+    let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let square = vectorcraft_doc::Node::path(doc.alloc_id(), square, vectorcraft_doc::Appearance::default_art());
+    let levels = vectorcraft_doc::shared_mask_art::LEVELS;
+    doc.layers = vec![vectorcraft_doc::shared_mask_art::nested(&mut doc, square, levels).into()];
+    let why = vectorcraft_format::FormatError::TooMuchArt.to_string();
+    for id in ["vectorcraft", "template"] {
+        let mut out = Vec::new();
+        let params = json!({"preview": true, "pdfCompatible": true});
+        let err = encode_native_into(&mut out, &doc, format(id).unwrap(), &params, crate::cmd::links::LinkBase::default()).err().unwrap();
+        assert!(err.to_string().contains(&why), "{id}: {err}");
+        assert!(out.is_empty(), "{id}");
+    }
+}
+
 /// A path outside a confined request's read roots shows as its file name, after the last `/` or `\`
 /// on every platform; one that ends in no name shows as nothing. Without roots it shows whole.
 #[test]
