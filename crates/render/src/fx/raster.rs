@@ -9,6 +9,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::frame::turned_by;
+
 pub(super) use vectorcraft_doc::appearance::MAX_RASTERIZE;
 
 pub(super) fn shadow_filter(dx: f64, dy: f64, blur: f64, color: peniko::Color) -> Filter {
@@ -1364,12 +1366,13 @@ pub(super) fn split_window(
     }
 }
 
-/// The pixels of the longer side of the content that `taken_from` gives for a whole tile of `side`
-/// pixels, each `px` document units wide, in a frame that is turned by `turned` ([`Frame::turned`]).
-pub(super) fn whole_tile_side(side: u32, px: f64, turned: f64, taken_from: impl Fn(Rect) -> Rect) -> u32 {
-    let side = f64::from(side) * px * turned;
+/// Bounds the longer side in pixels of the content that `taken_from` gives for a whole tile of
+/// `side` pixels, with `px` document units per pixel before accounting for the view's shape.
+/// The inverse view sizes the document window, and the forward view bounds the result in pixels.
+pub(super) fn whole_tile_side(side: u32, px: f64, view: Affine, taken_from: impl Fn(Rect) -> Rect) -> u32 {
+    let side = f64::from(side) * px * turned_by(view);
     let window = taken_from(Rect::new(0.0, 0.0, side, side));
-    (turned * window.width().max(window.height()) / px).ceil() as u32
+    (turned_by(view.inverse()) * window.width().max(window.height()) / px).ceil() as u32
 }
 
 /// The content of an object with Photoshop-style effects as filtered pixels, drawn at

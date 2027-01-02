@@ -2342,7 +2342,7 @@ impl Renderer {
         };
         let window = taken_from(f.visible);
         // A tile at the picture's edge can be smaller than the others.
-        let tile_side = self.tile_side.map(|side| whole_tile_side(side, grid.px, turned, taken_from));
+        let tile_side = self.tile_side.map(|side| whole_tile_side(side, grid.px, f.view, taken_from));
         // A pass takes the cache slot of its first effect, and past these the slots are others'.
         let crowded = content.part.start + rfx.len() > ITEM_SLOTS;
         let part = StackPart { splits: content.part.splits + 1, cropped: content.part.cropped || crowded, ..content.part };
@@ -2476,7 +2476,7 @@ impl Renderer {
                 let window = taken_from(f.visible);
                 let frame = last_over.then_some((f.view, f.px, f.coarser));
                 // A tile at the picture's edge can be smaller than the others.
-                let tile_side = self.tile_side.map(|side| whole_tile_side(side, raster.px, turned, taken_from));
+                let tile_side = self.tile_side.map(|side| whole_tile_side(side, raster.px, f.view, taken_from));
                 // One of several placements of a path's Rasterize image ([`Self::draw_staged`])
                 // starts from the image on its own grid that the placements share.
                 let placements = content.kept.filter(|k| k.shared);

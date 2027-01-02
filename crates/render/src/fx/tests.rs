@@ -11308,6 +11308,28 @@ fn a_turned_view_keeps_the_content_that_the_effects_after_it_look_at() {
     assert_eq!(turned_by(Affine::scale(0.0)), 1.0, "a view that shows nothing");
 }
 
+#[test]
+fn a_whole_tile_side_covers_the_window_in_device_pixels() {
+    use super::raster::whole_tile_side;
+
+    let turned = Affine::rotate(std::f64::consts::FRAC_PI_6);
+    let sheared = Affine::new([4.0, 0.0, 3.0, 1.0, 0.0, 0.0]);
+    for view in [Affine::scale(2.0), turned, Affine::FLIP_Y * turned, sheared] {
+        let px = view.determinant().abs().sqrt().recip();
+        let device_side = std::cell::Cell::new(0.0);
+        let side = whole_tile_side(32, px, view, |rect| {
+            let device = view.transform_rect_bbox(rect);
+            device_side.set(device.width().max(device.height()));
+            rect
+        });
+        assert!(f64::from(side) >= device_side.get(), "{view:?}: {side} pixels for a {} pixel window", device_side.get());
+    }
+
+    // The inverse bounds a 32-pixel tile by a 32-unit square. The forward view makes it 4 * 32 + 3 * 32 = 224 pixels wide.
+    assert_eq!(whole_tile_side(32, 0.5, sheared, |rect| rect), 224);
+    assert_eq!(whole_tile_side(32, 1.0, Affine::scale(0.0), |rect| rect), 32);
+}
+
 /// Zoomed out to an eighth, Crosshatch's hatching reaches as many pixels as at full size, so a view
 /// of part of an object too large to draw whole is drawn from more of it than the strokes are long.
 /// The step in tone lies 6 pixels right of the last one in view.

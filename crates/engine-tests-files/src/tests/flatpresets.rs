@@ -185,6 +185,16 @@ fn an_import_names_a_bounded_number_of_unknown_options() {
 }
 
 #[test]
+fn an_import_skips_an_unknown_number_outside_float_range() {
+    let mut s = Session::new();
+    let data = r#"{"format":"vcflattener","presets":[{"name":"Press","options":{"futureNumber":1e400,"balance":40}}]}"#;
+    let r = run(&mut s, "flattener.presets.import", json!({"data": data}));
+    assert_eq!(r["imported"], json!(["Press"]));
+    assert_eq!(r["warnings"], json!(["Flattener preset `Press` was imported without its unknown options: `futureNumber`"]));
+    assert_eq!(s.flattener_preset("Press").unwrap().options, FlattenOptions { balance: 40.0, ..FlattenOptions::default() });
+}
+
+#[test]
 fn preset_imports_reject_a_non_boolean_replace_without_changing_preferences() {
     for (commands, mut settings) in [
         ("flattener.presets", json!({})),

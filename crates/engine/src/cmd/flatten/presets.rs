@@ -6,34 +6,29 @@ use super::{
     Deserialize, FlattenOptions, FlattenerPreset, PRESET_FORMAT, Result, Serialize, Session, Value, bad, json, str_param, switch_or, unique_name_from,
 };
 
-/// What `flattener.presets.export` writes.
-#[derive(Serialize)]
+/// The file shared by `flattener.presets.export` and `flattener.presets.import`.
+#[derive(Serialize, Deserialize)]
 struct PresetFile {
     format: String,
+    #[serde(default)]
     presets: Vec<FlattenerPreset>,
 }
 
-/// What `flattener.presets.import` reads: a [`PresetFile`], with the options that no preset has.
+/// A second read of the file collects option names and skips their values.
 #[derive(Deserialize)]
-struct ImportedFile {
-    format: String,
+struct PresetOptionNamesFile {
+    #[serde(rename = "format")]
+    _format: IgnoredAny,
     #[serde(default)]
-    presets: Vec<ImportedPreset>,
+    presets: Vec<PresetOptionNames>,
 }
 
 #[derive(Deserialize)]
-struct ImportedPreset {
-    name: String,
+struct PresetOptionNames {
+    #[serde(rename = "name")]
+    _name: IgnoredAny,
     #[serde(default)]
-    options: ImportedOptions,
-}
-
-#[derive(Default, Deserialize)]
-struct ImportedOptions {
-    #[serde(flatten)]
-    options: FlattenOptions,
-    #[serde(flatten)]
-    unknown: BTreeMap<String, IgnoredAny>,
+    options: BTreeMap<String, IgnoredAny>,
 }
 
 /// The most presets whose unknown options an import names, and the most options that it names of one.
@@ -204,15 +199,18 @@ pub(super) fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None, Some(b64)) => vectorcraft_format::base64_decode(b64).ok_or_else(|| bad(C, "bad dataBase64"))?,
         _ => return Err(bad(C, "give `path`, `data` or `dataBase64`")),
     };
-    let file: ImportedFile = serde_json::from_slice(&bytes).map_err(|e| bad(C, format!("not a flattener presets file: {e}")))?;
+    let bad_file = |e: serde_json::Error| bad(C, format!("not a flattener presets file: {e}"));
+    let file: PresetFile = serde_json::from_slice(&bytes).map_err(bad_file)?;
+    let option_names: PresetOptionNamesFile = serde_json::from_slice(&bytes).map_err(bad_file)?;
     if file.format != PRESET_FORMAT {
         return Err(bad(C, format!("not a flattener presets file (format `{}`)", file.format)));
     }
     // Values a hand-edited file may carry are rejected as the commands reject them.
     for q in &file.presets {
-        FlattenOptions::from_params(&json!({ "options": q.options.options })).map_err(|m| bad(C, format!("`{}`: {m}", q.name)))?;
+        FlattenOptions::from_params(&json!({ "options": q.options })).map_err(|m| bad(C, format!("`{}`: {m}", q.name)))?;
     }
     let replace = switch_or(p, "replace", false, C)?;
+    let known_options = serde_json::to_value(FlattenOptions::default()).map_err(|e| bad(C, e.to_string()))?;
     // Where each saved preset is, by its name, and the number that the next of a repeated name gets.
     let mut places: HashMap<String, usize> = HashMap::new();
     for (i, q) in s.prefs.flattener_presets.iter().enumerate() {
@@ -223,8 +221,7 @@ pub(super) fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
     let mut with_unknown = vec![];
     // Compared one preset at a time: a file can name a preset twice and leave it as it was.
     let mut changed = false;
-    for ImportedPreset { name, options: ImportedOptions { options, unknown } } in file.presets {
-        let mut preset = FlattenerPreset { name, options };
+    for (mut preset, names) in file.presets.into_iter().zip(option_names.presets) {
         let base = Some(preset.name.trim()).filter(|n| !n.is_empty()).unwrap_or("Flattener Preset").to_string();
         let saved_as = match places.get(&base.to_ascii_lowercase()).copied() {
             Some(i) if replace => {
@@ -244,6 +241,8 @@ pub(super) fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
                 name
             }
         };
+        let mut unknown = names.options;
+        unknown.retain(|name, _| known_options.get(name.as_str()).is_none());
         if !unknown.is_empty() {
             with_unknown.push((saved_as.clone(), unknown));
         }

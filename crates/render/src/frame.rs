@@ -543,8 +543,9 @@ std::thread_local! {
     static SOURCE_NODES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// How many times as wide as a square that is upright in device pixels its bounds along the
-/// document's axes are in the view `view`: 1 in an upright view, and up to √2 in a turned one.
+/// The longest side of a device square's document bounds, relative to the side of a document
+/// square of the same area. This is 1 for an upright, uniformly scaled view and can exceed √2
+/// with shear or uneven scaling. A singular view uses 1.
 pub(crate) fn turned_by(view: Affine) -> f64 {
     let [a, b, c, d, _, _] = view.as_coeffs();
     let wide = (c.abs() + d.abs()).max(a.abs() + b.abs()) / view.determinant().abs().sqrt();
@@ -631,8 +632,7 @@ impl Frame<'_> {
         self.px * self.coarser
     }
 
-    /// How many times as wide as a square that is upright in this frame's pixels its bounds along the
-    /// document's axes are ([`turned_by`]).
+    /// The factor that expands a square in this frame's pixels to cover its document bounds ([`turned_by`]).
     pub(crate) fn turned(&self) -> f64 {
         turned_by(self.view)
     }

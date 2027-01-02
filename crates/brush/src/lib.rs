@@ -3267,11 +3267,11 @@ pub fn drawn_tile(doc: &Document, art: &Node) -> Option<Node> {
     nodes.pop()
 }
 
-/// This function returns pieces for every brushed stroke of `n`, a path or compound path, in appearance order.
-/// A stroke's pieces share a group when its opacity is below 100 percent or it uses a blend mode other than Normal.
-/// The group is isolated unless [`keep_overprint`] marks its pieces to overprint and no blending inside the group reaches the art below it.
-/// A non-isolated group lets its pieces overprint the art below it.
-/// This function returns `None` if nothing is brushed.
+/// Returns pieces for every brushed stroke of `n`, a path or compound path, in appearance order.
+/// A stroke's pieces share a group when its opacity is below 1 or it uses a blend mode other than Normal.
+/// The group is isolated unless [`keep_overprint`] marks its pieces to overprint and none of them
+/// would blend with the art below the group. Without isolation, the pieces overprint that art.
+/// Returns `None` if nothing is brushed.
 pub fn node_pieces(doc: &Document, n: &Node) -> Option<Vec<Node>> {
     node_pieces_made(&BrushLookup::default(), doc, n, None)
 }
@@ -3321,10 +3321,10 @@ fn should_mark_overprint(doc: &Document, st: &StrokeLayer) -> bool {
     st.overprint && st.blend == BlendMode::Normal && !st.darkened && doc.brush_plate.is_none()
 }
 
-/// The pieces share a group when the stroke's opacity is below 100 percent or it uses a blend mode other than Normal.
-/// The group is isolated unless the pieces are marked to overprint and no blending inside the group reaches the art below it.
-/// When the pieces are marked, `overprint_doc` supplies the document for checking their blending.
-/// A non-isolated group lets its pieces overprint the art below it.
+/// Groups the pieces when the stroke's opacity is below 1 or it uses a blend mode other than Normal.
+/// `overprint_doc` is the document of the pieces when they are marked to overprint, and `None` otherwise.
+/// The group is isolated unless the pieces are marked and none of them would blend with the art below
+/// the group. Without isolation, the pieces overprint that art.
 fn composited(pieces: Vec<Node>, st: &StrokeLayer, overprint_doc: Option<&Document>) -> Vec<Node> {
     if st.opacity >= 1.0 && st.blend == BlendMode::Normal {
         return pieces;
