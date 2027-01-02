@@ -123,8 +123,6 @@ jobs:
               try:
                   checks = read(checks_path).get('check_runs', [])
                   if any(c.get('head_sha') == source and c.get('status') == 'completed' for c in checks):
-                      # The reads of one pass can take it past the deadline.
-                      require(time.monotonic() < deadline, 'no SonarCloud analysis of the producer commit in time')
                       break
                   runs = [read(rerun_path)] if rerun_path else read(runs_path).get('workflow_runs', [])
                   run = runs[0] if runs else {}

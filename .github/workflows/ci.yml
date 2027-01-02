@@ -1149,8 +1149,7 @@ jobs:
       # run's. Of the runs with the same lockfile and toolchain that restored the same entry,
       # only the first saves. The next run with the same Cargo profile restores the newest entry,
       # whatever its lockfile or toolchain. A `rest` job that failed may have saved nothing, so its entry is not looked for.
-      # No other job needs this one. The start of a job is given in whole seconds and the creation time of an
-      # entry with fractions, so an entry counts from the whole second in which the job started.
+      # No other job needs this one.
       - name: The branch has a new rolling entry
         if: needs.rest.result == 'success'
         shell: bash
@@ -1169,7 +1168,7 @@ jobs:
             if since=$(gh api --paginate "repos/$REPO/actions/runs/$RUN/jobs?filter=all&per_page=100" --jq '.jobs[]' \
               | jq -ers --arg job "$job" '[.[] | select(.name == $job and .conclusion == "success") | .started_at] | max // empty') \
               && entry=$(gh api --method GET "repos/$REPO/actions/caches" -f key=v2-rust- -f ref="$REF" -f sort=created_at -f direction=desc -F per_page=100 \
-                | jq -r --arg since "$since" --arg family "$family" '[.actions_caches[] | select((.key | test($family)) and ((.created_at // "") | sub("\\.[0-9]+Z$"; "Z")) >= $since) | .key] | first // ""'); then
+                | jq -r --arg since "$since" --arg family "$family" '[.actions_caches[] | select((.key | test($family)) and .created_at >= $since) | .key] | first // ""'); then
               if [ -n "$entry" ]; then
                 echo "The next runs restore $entry"
                 exit 0
