@@ -113,6 +113,8 @@ pub(crate) struct PreparedNotes {
     /// ([`super::rasterfx::contour_counts`]), on the printed sheets and off them. `losses` has the
     /// notes for those that print.
     pub(crate) flattened_contours: (usize, usize),
+    /// Placement refusal during Print as Bitmap that affects the sheets actually selected.
+    pub(crate) bitmap_placement_refusal: bool,
 }
 
 /// [`prepare`], with the note on an image Print as Bitmap prints below `advanced.bitmapResolution`
@@ -143,7 +145,8 @@ pub(crate) fn prepare_noting(
     if bitmap {
         effects::count_effects_left_incomplete(&printed);
         let failed = vectorcraft_render::decode_failures();
-        let (out, resolutions) = bitmap_document(cmd, &printed, set, rich_black)?;
+        let (out, resolutions, refused) = bitmap_document(cmd, &printed, set, rich_black)?;
+        output.bitmap_placement_refusal = refused;
         let lowest = lowest_printed_resolution(&printed, &out, set, resolutions);
         if vectorcraft_render::decode_failures() > failed {
             // The areas come from the bitmap document that prints.
@@ -1850,7 +1853,7 @@ fn bitmap_draws_undecoded(cmd: &str, doc: &Document, set: &PrintSettings, rich_b
 /// `doc` (as it prints) with its art replaced by one image of each printed region (an artboard
 /// with its bleed, or all the art), at [`bitmap_ppi`] within [`bitmap_scale`]'s limits; regions
 /// where nothing is drawn get none. Also the region and resolution of each image (ppi).
-fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: bool) -> Result<(Document, Vec<(Rect, f64)>)> {
+fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: bool) -> Result<(Document, Vec<(Rect, f64)>, bool)> {
     let regions = vectorcraft_pdf::print_regions(doc, set).map_err(|e| pdf_error(cmd, e))?;
     let bleed = vectorcraft_pdf::page_bleed(&set.bleed, doc);
     let ppi = bitmap_ppi(doc, set);
@@ -1861,6 +1864,12 @@ fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: b
     let mut renderer = vectorcraft_render::Renderer::new();
     let mut images = vec![];
     let mut resolutions = vec![];
+    // Tile selection normally depends on the artboard, not its pixels. Use
+    // the selected source layout to observe the full bitmap draw; if the
+    // actual bitmap layout changes (e.g. Skip Blank), keep the safe warning.
+    let selected = vectorcraft_pdf::preview(doc, set).ok().map(|pv| super::print::areas(&pv));
+    let before = vectorcraft_render::refused_placed_expansions();
+    let mut printed_refusal = false;
     for (_, r) in regions {
         let area = outset(r, bleed);
         let placed = placed_scale(doc, set, r);
@@ -1872,7 +1881,11 @@ fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: b
         let width = whole_pixels(area.width() * scale.0) as u32;
         let height = whole_pixels(area.height() * scale.1) as u32;
         let view = Affine::scale_non_uniform(scale.0, scale.1) * Affine::translate((-area.x0, -area.y0));
-        let img = renderer.render(&art, width, height, view, &opts);
+        let pages =
+            selected.as_ref().map_or_else(|| vec![area], |pages| pages.iter().map(|p| p.intersect(area)).filter(|p| p.area() > 0.0).collect());
+        let pixels = pages.into_iter().map(|p| view.transform_rect_bbox(p)).collect();
+        let (img, refused) = vectorcraft_render::placed_document::with_refusal_areas(pixels, || renderer.render(&art, width, height, view, &opts));
+        printed_refusal |= refused;
         if img.pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
             continue;
         }
@@ -1889,7 +1902,11 @@ fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: b
         *children = images;
     }
     out.layers = vec![Arc::new(layer)];
-    Ok((out, resolutions))
+    if vectorcraft_render::refused_placed_expansions() != before {
+        let actual = vectorcraft_pdf::preview(&out, set).ok().map(|pv| super::print::areas(&pv));
+        printed_refusal |= selected.is_none() || actual != selected;
+    }
+    Ok((out, resolutions, printed_refusal))
 }
 
 #[cfg(test)]

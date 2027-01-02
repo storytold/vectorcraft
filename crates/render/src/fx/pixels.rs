@@ -1985,6 +1985,12 @@ impl Renderer {
             let (image, band_lobe_fallback) =
                 without_lobe_fallback(|| with_lobe_fallback(|| self.drawing_again(made, |s| s.rasterize_image(f, r, *part, Some(rect), paint))));
             lobe_fallback |= band_lobe_fallback;
+            // Cropped effects may admit different placements before the whole content
+            // draws in each band. A refusal could therefore splice two versions of
+            // the same placed art. Discard the bands and use the single frame draw.
+            if crate::placed_document::refused_placed_expansions() != refused {
+                self.rasterize_band = Some(WorkDenied);
+            }
             largest_repeat_charge = largest_repeat_charge.max(self.repeat_charge);
             let placement_charge = self.placed_expanded.snapshot();
             if placement_charge.admitted() >= largest_placement_work.admitted() {

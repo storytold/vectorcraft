@@ -1195,6 +1195,8 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         Some(preset) => super::printadvanced::separation_source(doc, &set, preset, &mut prepared_notes),
         None => super::printadvanced::prepare_noting(PRINT, doc, &set, &flattener_presets, rich_black, job_format, &mut prepared_notes)?,
     };
+    let refused_prepared = vectorcraft_render::refused_placed_expansions();
+    let bitmap_placement_refusal = prepared_notes.bitmap_placement_refusal;
     // Plates made from a picture that lacks an image would lack its inks, so the job is refused as it is
     // for an image that the writer reads ([`vectorcraft_pdf::PdfError::NoPlateMemory`]). `losses` are
     // those of the flattener, which has also run on the plates of PostScript separations by the time
@@ -1246,7 +1248,13 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
             }
         }
         warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w) && !color_notes.contains(w)));
-        warnings.extend(printed_placement_warning(warning_art, &printed_areas, refused_placements, refused_flattened, bitmap, &options.settings));
+        warnings.extend(printed_placement_warning(
+            warning_art,
+            &printed_areas,
+            (refused_placements, refused_flattened, refused_prepared),
+            bitmap.then_some(bitmap_placement_refusal),
+            &options.settings,
+        ));
         warnings.extend(printed_strokes_warning(warning_art, &printed_areas, uncut_before));
         warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened, bitmap));
         warnings.extend(printed_image_warnings(doc, &printed_areas, &lost, bitmap));
@@ -1334,6 +1342,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         live_text,
         live_strokes,
         flattened_contours,
+        ..
     } = prepared_notes;
     let contours = PrintedContours { before: contours[0], prepared: contours[1], flattened: flattened_contours };
     prepared_losses.extend(live_instance_warning(live_text, live_strokes));
@@ -1345,7 +1354,13 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     prepared_losses.extend(lost.unturned_from(&found.objects));
     let ArtWarnings { fallbacks: mut warnings, typed, objects, .. } = found;
     warnings.extend(transparency_flattened.then(|| TRANSPARENCY_FLATTENED.to_owned()));
-    warnings.extend(printed_placement_warning(warning_art, &areas, refused_placements, refused_flattened, bitmap, &options.settings));
+    warnings.extend(printed_placement_warning(
+        warning_art,
+        &areas,
+        (refused_placements, refused_flattened, refused_prepared),
+        bitmap.then_some(bitmap_placement_refusal),
+        &options.settings,
+    ));
     warnings.extend(printed_strokes_warning(warning_art, &areas, uncut_before));
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
     warnings.extend(printed_image_warnings(doc, &areas, &lost, bitmap));
@@ -1451,13 +1466,22 @@ fn printed_resolution_warnings(
 
 /// A nested placement refused while preparing raster effects of the entire document counts
 /// only when such a refusal occurs in preparing the source art that reaches the printed sheets.
-/// Later drawing refusals (including Print as Bitmap) already come from printing those sheets.
-fn printed_placement_warning(art: &Document, areas: &[Rect], before: u64, flattened: u64, bitmap: bool, set: &PrintSettings) -> Option<String> {
+/// Bitmap preparation draws a whole artboard, so its scoped observation is supplied
+/// separately; later writer refusals come from the sheets themselves.
+fn printed_placement_warning(
+    art: &Document,
+    areas: &[Rect],
+    (before, flattened, prepared): (u64, u64, u64),
+    bitmap_refusal: Option<bool>,
+    set: &PrintSettings,
+) -> Option<String> {
     if areas.is_empty() {
         return None;
     }
-    let printed = vectorcraft_render::refused_placed_expansions() != flattened
-        || flattened != before && super::fileio::nested_placement_refusal_over(art, &shown_areas(areas, bitmap), set);
+    let drawing_start = if bitmap_refusal.is_some() { prepared } else { flattened };
+    let printed = vectorcraft_render::refused_placed_expansions() != drawing_start
+        || bitmap_refusal.unwrap_or(false)
+        || flattened != before && super::fileio::nested_placement_refusal_over(art, &shown_areas(areas, bitmap_refusal.is_some()), set);
     super::rasterfx::nested_placement_warning(before).filter(|_| printed).map(str::to_owned)
 }
 

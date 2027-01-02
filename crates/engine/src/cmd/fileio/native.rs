@@ -274,6 +274,7 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: 
     // Include Linked Files keeps placed documents' files; older versions get their art. Without it a
     // linked image is saved as a link with its preview whether or not its file is found.
     let includes_files = so.include_linked && so.version >= vectorcraft_format::PLACED_SINCE;
+    let refused_editing = vectorcraft_render::refused_placed_expansions();
     let (full, mut warnings) = if so.version < vectorcraft_format::PLACED_SINCE {
         crate::cmd::place::document::editable_documents(doc, base, so.include_linked)
     } else if includes_files {
@@ -281,6 +282,7 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: 
     } else {
         (Cow::Borrowed(doc), Vec::new())
     };
+    warnings.extend(crate::cmd::rasterfx::nested_placement_warning(refused_editing).map(str::to_owned));
     let _reads = full.use_prepared_placed_reads();
     // With a precision, the preview and PDF show the rounded art the file holds.
     let drawn = match so.precision {
@@ -297,6 +299,9 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: 
         so.pdf = Some(super::pdf::encode_at(cmd, &drawn, &json!({ "range": "all", "preserveEditing": false }), base, at)?.0);
     }
     drop(drawn);
+    // A refusal drawing the optional thumbnail or PDF copy does not mean the
+    // editable native document omitted any placed art.
+    let refused_editing = vectorcraft_render::refused_placed_expansions();
     let native = match full {
         Cow::Owned(full) if includes_files => {
             // Include available bytes without replacing missing, relinkable placed objects.
@@ -312,6 +317,11 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: 
     so.pretty = so.pretty_fits(&native);
     let limited = vectorcraft_format::save_to(&native, &so, w).map_err(|e| bad(cmd, e.to_string()))?;
     warnings.extend(limited_warnings(limited).into_iter().map(str::to_owned));
+    if let Some(w) = crate::cmd::rasterfx::nested_placement_warning(refused_editing)
+        && !warnings.iter().any(|note| note == w)
+    {
+        warnings.push(w.into());
+    }
     Ok(warnings)
 }
 

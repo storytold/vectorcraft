@@ -530,7 +530,7 @@ impl Renderer {
     /// one of them wide, and thin shapes stay as they are ([`Self::shows_thin`]).
     pub(crate) fn on_own_pixels<T>(&mut self, draw: impl FnOnce(&mut Self) -> T) -> T {
         let hairline = std::mem::replace(&mut self.hairline, 1.0);
-        let result = draw(self);
+        let result = crate::placed_document::refusal::with_uncertain_reach(|| draw(self));
         self.hairline = hairline;
         result
     }

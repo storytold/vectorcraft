@@ -2993,6 +2993,17 @@ fn rendering_more_than_a_frames_nested_placements_reports_the_drawing_limit() {
             d.insert(Some(d.layers[0].id), i, copy).unwrap();
         }
     }
+    // The optional PNG preview can hit the frame's drawing limit, but
+    // the editable native document must retain all 410 placed cards.
+    let before = vectorcraft_render::refused_placed_expansions();
+    let saved = host.execute("file.saveCopy", &json!({"format": "vectorcraft", "preview": true, "pdfCompatible": false})).unwrap();
+    assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "the embedded preview reached the drawing limit");
+    assert!(!saved["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(warning)));
+    let bytes = decode(&saved);
+    assert!(vectorcraft_format::preview(&bytes).is_some());
+    let restored = vectorcraft_format::load(&bytes).unwrap();
+    assert_eq!(restored.layers[0].children().unwrap().len(), 410);
+    assert!(restored.layers[0].children().unwrap().iter().all(|n| matches!(n.kind, NodeKind::PlacedDocument(_))));
     // Rasterize changes the document, so exercise its image-making command last.
     let cases = [
         ("document.export", json!({"format": "png"}), "warnings"),
@@ -3014,13 +3025,11 @@ fn rendering_more_than_a_frames_nested_placements_reports_the_drawing_limit() {
     }
 }
 
-#[test]
-fn print_warns_of_placement_refusals_only_on_the_selected_artboard() {
+fn nested_placements_on_second_artboard(dir: &Folder) -> Session {
     use craft_geom::Affine;
     use std::sync::Arc;
     use vectorcraft_doc::{Artboard, Effect};
 
-    let dir = Folder::new("nested-placement-print-scope");
     let leaf = dir.file("leaf.vectorcraft");
     let card = dir.file("card.vectorcraft");
     source(&leaf, 40.0, 20.0, BLUE, 0);
@@ -3066,6 +3075,13 @@ fn print_warns_of_placement_refusals_only_on_the_selected_artboard() {
         d.insert(Some(layer), 0, rect).unwrap();
         d.insert(Some(layer), 1, group).unwrap();
     }
+    host
+}
+
+#[test]
+fn print_warns_of_placement_refusals_only_on_the_selected_artboard() {
+    let dir = Folder::new("nested-placement-print-scope");
+    let mut host = nested_placements_on_second_artboard(&dir);
     let warning = crate::cmd::rasterfx::NESTED_PLACEMENT_LIMIT;
     for (range, expected) in [("1", 0), ("2", 1)] {
         let before = vectorcraft_render::refused_placed_expansions();
@@ -3075,5 +3091,49 @@ fn print_warns_of_placement_refusals_only_on_the_selected_artboard() {
         assert!(!result["dataBase64"].as_str().unwrap().is_empty(), "the selected page prints");
         let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
         assert_eq!(count, expected, "only artboard 2 prints an affected raster: {}", result["warnings"]);
+    }
+}
+
+#[test]
+fn vector_exports_warn_of_placement_refusals_only_on_the_selected_artboard() {
+    let dir = Folder::new("nested-placement-vector-scope");
+    let mut host = nested_placements_on_second_artboard(&dir);
+    let warning = crate::cmd::rasterfx::NESTED_PLACEMENT_LIMIT;
+    // The native file's optional PDF copy pre-renders the effect, but
+    // the editable document retains all the group's placements.
+    let before = vectorcraft_render::refused_placed_expansions();
+    let saved = host.execute("file.saveCopy", &json!({"format": "vectorcraft", "preview": false, "pdfCompatible": true})).unwrap();
+    assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "the PDF copy reached the drawing limit");
+    assert!(!saved["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(warning)));
+    let bytes = decode(&saved);
+    assert!(vectorcraft_format::pdf_content(&bytes).is_some());
+    let restored = vectorcraft_format::load(&bytes).unwrap();
+    let group = &restored.layers[0].children().unwrap()[1];
+    assert_eq!(group.children().unwrap().len(), 410);
+
+    for (range, expected) in [("1", 0), ("2", 1)] {
+        let before = vectorcraft_render::refused_placed_expansions();
+        let result =
+            host.execute("document.export", &json!({"format": "eps", "range": range, "previewFormat": "none", "thumbnails": false})).unwrap();
+        assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "whole-document EPS preparation reached the drawing limit");
+        assert!(!decode(&result).is_empty());
+        let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+        assert_eq!(count, expected, "only artboard 2 exports an affected raster: {}", result["warnings"]);
+    }
+
+    // A drop shadow may be kept as a filter in SVG; an explicitly pixel
+    // effect on the group necessarily requires raster preparation.
+    {
+        let d = std::sync::Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+        let id = d.layers[0].children().unwrap()[1].id;
+        d.node_mut(id).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "sketch.tornEdges".into(), params: json!({}), visible: true });
+    }
+    for (range, expected) in [("1", 0), ("2", 1)] {
+        let before = vectorcraft_render::refused_placed_expansions();
+        let result = host.execute("document.export", &json!({"format": "svg", "range": range})).unwrap();
+        assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "whole-document SVG preparation reached the drawing limit");
+        assert!(!decode(&result).is_empty());
+        let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+        assert_eq!(count, expected, "only artboard 2 exports an affected raster: {}", result["warnings"]);
     }
 }

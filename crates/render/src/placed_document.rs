@@ -122,6 +122,9 @@ impl Drop for ExpansionFrame {
     }
 }
 
+pub(crate) mod refusal;
+pub use refusal::with_refusal_areas;
+
 /// The number of nested placement visits, including replays and refusals, on this drawing thread.
 /// A raster that visits nested placements cannot be replayed without recording their admission work.
 pub(crate) fn placement_expansion_visits() -> u64 {
@@ -141,6 +144,7 @@ pub fn refused_placed_expansions() -> u64 {
 
 pub(crate) fn restore_refused_expansions(before: u64) {
     REFUSED_EXPANSIONS.set(before);
+    refusal::rollback(before);
 }
 
 #[cfg(test)]
@@ -1464,7 +1468,7 @@ pub(crate) fn wait_with_bitmap(host: &str) {
 /// effect, and wait for the read: how many files placed in it were read.
 #[cfg(test)]
 pub(crate) fn files_read_from_depth(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> usize {
-    let inside: Vec<Inside> = (0..depth).map(|_| Inside::of(&p.key)).collect();
+    let inside: Vec<Inside> = (0..depth).map(|_| Inside::of(&p.key, 0)).collect();
     let reads = CanvasReads::set(true);
     leave_reshaped_file(p, blob);
     drop(reads);
@@ -3404,6 +3408,20 @@ impl Renderer {
         let identity = placement_identity(n, p);
         let spent = expands && !self.placed_expanded.admit(identity);
         self.stats.view_sized += usize::from(spent);
+        if spent {
+            // Ordinary placements map through the final output transform. A
+            // pattern tile or a raster effect may repeat or spread its ink
+            // beyond that rectangle; in that case the reach is conservative.
+            refusal::record(
+                || {
+                    let uncertain =
+                        crate::pattern::tile_depth() > 0 || self.fx_casting || self.filter_effect_owner.is_some() || self.rasterize_band.is_some();
+                    let bounds = f.output.transform_rect_bbox(p.bounds()).inflate(1.0, 1.0);
+                    (!uncertain && bounds.is_finite()).then_some(bounds)
+                },
+                refused_placed_expansions(),
+            );
+        }
         #[cfg(test)]
         if expands {
             EXPANDED.with(|n| n.set(n.get() + u64::from(!spent)));
@@ -3514,7 +3532,7 @@ impl Renderer {
             ..*f
         };
         if mounted.is_none() {
-            let _inside = Inside::of(&p.key);
+            let _inside = Inside::of(&p.key, identity);
             read_reshaped_files(&symbols, art);
         }
         // The host keeps the read document alive while it is placed. The prepared proof document

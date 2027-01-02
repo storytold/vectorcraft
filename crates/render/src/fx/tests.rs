@@ -12962,7 +12962,8 @@ fn placement_work_in_a_child_raster_is_not_skipped_in_the_next_band() {
                     assert!(r.placed_expanded.admit(1));
                 }
             });
-            sibling_counts.push((0..4).filter(|_| r.placed_expanded.admit(2)).count());
+            sibling_counts.push((0..2).filter(|_| r.placed_expanded.admit(2)).count());
+            assert_eq!(r.placed_expanded.snapshot().admitted(), 8);
         });
         RASTERIZE_BUDGET.set(budget);
         PLACEMENT_LIMIT.set(limit);
@@ -13121,12 +13122,109 @@ fn pattern_tiles_charge_nested_placements_in_each_rasterize_band() {
         let composed = r.rasterize_bands(&f, &effect, rect, &bands, (&mut data, 12, &space), &mut |r, ctx, f| {
             assert!(crate::pattern::set_pattern_paint(ctx, "Band charge", Affine::IDENTITY, f, r));
             assert_eq!(r.placed_expanded.snapshot().admitted(), 3, "the tile charges all of its work");
-            sibling_counts.push((0..3).filter(|_| r.placed_expanded.admit(0)).count());
+            sibling_counts.push((0..2).filter(|_| r.placed_expanded.admit(0)).count());
+            assert_eq!(r.placed_expanded.snapshot().admitted(), 5);
         });
         RASTERIZE_BUDGET.set(budget);
         PLACEMENT_LIMIT.set(limit);
         assert!(composed);
         assert_eq!(crate::pattern::tiles_drawn() - drawn, 1, "the second band uses the cached tile");
         assert_eq!(sibling_counts, [2, 2]);
+    });
+}
+
+/// A band-local shadow can visit a different subset of the whole content. If
+/// the shared allowance runs out, no mixed version of the high-resolution
+/// image may be written; the entire image is retried at frame resolution.
+#[test]
+fn a_band_with_a_cropped_shadow_and_refused_placements_is_discarded() {
+    use super::entries::Content;
+    use super::raster::{RASTERIZE_BUDGET, image_bands};
+    use super::renderer::SHADOW_PIXEL_BUDGET;
+    use crate::placed_document::{ExpansionFrame, PLACEMENT_LIMIT, refused_placed_expansions};
+    use crate::tests::placed_document::{doc_with as placed_doc, serial};
+    use vectorcraft_doc::{NodeId, NodeKind, color::BlendMode};
+    use vectorcraft_effects::{PixelSpace, pixel::Channels};
+
+    let _serial = serial();
+    let mut doc = placed_doc("banded-shadow-placement-refusal", b"wide 2");
+    let mut top = Arc::unwrap_or_clone(doc.remove(NodeId(50)).unwrap());
+    let mut bottom = top.clone();
+    bottom.id = doc.alloc_id();
+    for (node, y) in [(&mut top, 10.0), (&mut bottom, 65.0)] {
+        let NodeKind::PlacedDocument(p) = &mut node.kind else { panic!("a placed file") };
+        p.xf = Affine::translate((10.0, y)) * Affine::scale(1.5);
+    }
+    let id = doc.alloc_id();
+    let group = Node::group(id, vec![Arc::new(top), Arc::new(bottom)]);
+    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+    let doc = doc.with_placed_art();
+    let group = doc.layers[0].children().unwrap()[0].clone();
+
+    with_small_banded_rasterize(|f, effect| {
+        let _frame = ExpansionFrame::begin();
+        let symbols = doc.symbol_boxes().quick();
+        let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let f = crate::Frame { doc: &doc, symbols: &symbols, visible: rect, ..*f };
+        let reach = Rect::new(10.0, 10.0, 70.0, 95.0);
+        let content = Content {
+            node: &group,
+            owner: Some(&group),
+            instance: None,
+            cache: Some(0),
+            reach,
+            object: reach,
+            painted: &|| None,
+            outline: None,
+            letters: None,
+            loose: false,
+            bounds: None,
+            kept: None,
+            split: None,
+            blend: Default::default(),
+            part: Default::default(),
+        };
+        let shadow =
+            [super::RasterFx::DropShadow { mode: BlendMode::Normal, opacity: 1.0, dx: 0.0, dy: 0.0, blur: 0.2, color: Color::BLACK, darkness: None }];
+        let space = PixelSpace {
+            to_doc: Affine::IDENTITY,
+            px: 1.0,
+            center: rect.center(),
+            size: rect.size().to_vec2(),
+            painted: None,
+            channels: Channels::Rgb,
+            line: 1.0,
+            extent: 0.0,
+        };
+        let bands = image_bands(rect, 1.0, space.to_doc, (100, 100), 5_000.0).unwrap();
+        assert_eq!(bands.len(), 2);
+        let mut data = vec![0; 100 * 100 * 4];
+        let mut r = Renderer::new();
+        let limit = PLACEMENT_LIMIT.replace(3);
+        let raster_budget = RASTERIZE_BUDGET.replace(5_000.0);
+        let shadow_budget = SHADOW_PIXEL_BUDGET.replace(4_000.0);
+        let refused = refused_placed_expansions();
+        let silhouettes = super::renderer::silhouettes();
+        let mut saw_refusal = false;
+        let mut saw_crop = false;
+        let composed = r.rasterize_bands(&f, &effect, rect, &bands, (&mut data, 100, &space), &mut |r, ctx, f| {
+            r.raster_fx(ctx, f, &content, &shadow, false, &mut |r, ctx, f| {
+                for child in group.children().unwrap() {
+                    r.draw_arc(ctx, f, child);
+                }
+            });
+            saw_refusal |= refused_placed_expansions() != refused;
+            saw_crop |= r.shadows.values().any(|entry| entry.view.is_some());
+        });
+        SHADOW_PIXEL_BUDGET.set(shadow_budget);
+        RASTERIZE_BUDGET.set(raster_budget);
+        PLACEMENT_LIMIT.set(limit);
+        assert!(super::renderer::silhouettes() > silhouettes, "a shadow silhouette draws");
+        assert!(saw_crop, "the band crops the shadow rather than making its whole image");
+        assert!(saw_refusal, "the spatially separated content reaches the lowered cap");
+        assert!(!composed, "a refusal must discard every band rather than splice different admissions");
+        assert_eq!(r.placed_expanded.snapshot().admitted(), 0, "the retry starts with the original budget");
+        assert_eq!(refused_placed_expansions(), refused, "discarded bands do not report a final refusal");
+        assert!(data.iter().all(|&byte| byte == 0));
     });
 }

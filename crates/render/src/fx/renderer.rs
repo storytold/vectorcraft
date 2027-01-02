@@ -2400,7 +2400,9 @@ impl Renderer {
                 return;
             }
             let earlier = Content { cache: None, reach, outline: None, letters: None, loose: false, bounds, kept: Some(image), part, ..*content };
-            r.pixel_content(c, &frame, &earlier, &[], &mut |r, c, fr| r.raster_fx(c, fr, &held, before, false, paint));
+            crate::placed_document::refusal::with_uncertain_reach(|| {
+                r.pixel_content(c, &frame, &earlier, &[], &mut |r, c, fr| r.raster_fx(c, fr, &held, before, false, paint))
+            });
         });
         true
     }
@@ -2710,10 +2712,14 @@ impl Renderer {
             if blended {
                 ctx.set_transform(Affine::IDENTITY);
                 ctx.push_layer(None, Some(blend_mode(content.blend)), None, None, None);
-                self.drawing_again_from(made_start, &placement_start, |r| r.inside_layer(|r| r.pixel_content(ctx, f, content, rfx, paint)));
+                self.drawing_again_from(made_start, &placement_start, |r| {
+                    crate::placed_document::refusal::with_uncertain_reach(|| r.inside_layer(|r| r.pixel_content(ctx, f, content, rfx, paint)))
+                });
                 ctx.pop_layer();
             } else {
-                self.drawing_again_from(made_start, &placement_start, |r| r.pixel_content(ctx, f, content, rfx, paint));
+                self.drawing_again_from(made_start, &placement_start, |r| {
+                    crate::placed_document::refusal::with_uncertain_reach(|| r.pixel_content(ctx, f, content, rfx, paint))
+                });
             }
         } else {
             self.drawing_again_from(made_start, &placement_start, |r| paint(r, ctx, f));

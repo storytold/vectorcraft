@@ -1198,6 +1198,31 @@ pub(crate) fn nested_placement_refusal_over(doc: &Document, regions: &[craft_geo
     drew_refusal
 }
 
+/// A preparation warning is relevant to a vector export only when preparing the
+/// source art over the written regions reproduces the refusal. Keep groups with
+/// effects and their used resources whole, including their raster padding.
+/// An empty region list means the whole document. Diagnostic draws do not add counts.
+pub(super) fn nested_placement_warning_over(
+    before: u64,
+    doc: &Document,
+    regions: &[craft_geom::Rect],
+    hidden: HiddenArtwork,
+    prepare: impl FnOnce(&Document),
+) -> Option<&'static str> {
+    let warning = crate::cmd::rasterfx::nested_placement_warning(before)?;
+    let carried = vectorcraft_render::carry::carried();
+    let cut = vectorcraft_brush::strokes_cut();
+    let artwork = raster_art_over_any(doc, regions);
+    let used = without_unused_resources(&artwork, hidden);
+    let artwork = used.as_ref().unwrap_or(&artwork);
+    let refused = vectorcraft_render::refused_placed_expansions();
+    vectorcraft_render::without_rasterize_band_fallbacks(|| without_lobe_fallback(|| prepare(artwork)));
+    let drew_refusal = vectorcraft_render::refused_placed_expansions() != refused;
+    carried.set();
+    vectorcraft_brush::restore_strokes_cut(cut);
+    drew_refusal.then_some(warning)
+}
+
 /// Whether preparing the raster effects of the artwork that reaches any of `regions`, with only
 /// the symbols and patterns that artwork uses, makes an image over `regions` that holds a
 /// Rasterize image drawn at the resolution of the drawing around it ([`band_fallback_over`]). An
