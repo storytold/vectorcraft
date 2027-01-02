@@ -1388,14 +1388,14 @@ fn printed_strokes_warning(art: &Document, areas: &[Rect], before: u64) -> Optio
 
 /// `before`, the count that a print job compares with, without the steps of blends that baking all of
 /// `art` left out when no such blend reaches the printed `areas`, and without the effects it left
-/// incomplete when none of those reaches them. The areas are extended by 1 pt on each side for vector
-/// printing only.
+/// incomplete and the losses of adjusted images when none of those reaches them. The areas are extended
+/// by 1 pt on each side for vector printing only.
 fn printed_left_out(art: &Document, areas: &[Rect], before: super::rasterfx::LeftOut, bitmap: bool) -> super::rasterfx::LeftOut {
     // Vector pages write objects within 1 pt of their area.
     let shown: Cow<'_, [Rect]> = if bitmap { Cow::Borrowed(areas) } else { Cow::Owned(areas.iter().map(|r| r.inflate(1.0, 1.0)).collect()) };
     let hidden = super::fileio::HiddenArtwork::Omitted;
     let held = super::fileio::HeldArt::with_hidden(hidden);
-    before.incomplete_effects_over(art, Some(&shown), held).blend_steps_over(art, &shown, hidden)
+    before.incomplete_effects_over(art, Some(&shown), held).blend_steps_over(art, &shown, hidden).adjusted_images_over(art, &shown, held)
 }
 
 /// Add the undecoded image note to `losses` when an image prints whose pixels the document doesn't

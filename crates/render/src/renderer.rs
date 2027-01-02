@@ -295,6 +295,7 @@ impl Renderer {
             stroke_slices: PtrMap::default(),
             moved_slices: PtrMap::default(),
             adjusts: HashMap::new(),
+            adjusts_limit: Some(0),
             dim_images: None,
             template_dim: None,
             host_outline_images: None,
@@ -759,6 +760,7 @@ impl Renderer {
             self.clear_drawn_pixels();
         }
         self.stamp += 1;
+        self.trim_adjusted_names();
         self.frame_placed_composite_proofs.clear();
         self.measuring = false;
         self.inline_depth = 0;

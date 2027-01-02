@@ -1717,7 +1717,7 @@ enum AppearanceExpansion {
     /// The step left the selection unchanged and reported why.
     Skipped {
         error: EngineError,
-        warning: &'static str,
+        warning: Cow<'static, str>,
     },
 }
 
@@ -1738,18 +1738,23 @@ impl AppearanceExpansion {
                 Ok(Self::Warning { warning, details })
             }
             Err(error) if matches!(&error, EngineError::Other(message) if message == STROKE_TOO_COMPLEX) => {
-                Ok(Self::Skipped { error, warning: STROKES_LEFT })
+                Ok(Self::Skipped { error, warning: STROKES_LEFT.into() })
             }
             Err(error) if matches!(&error, EngineError::Other(message) if message == PATTERN_NESTING_LIMIT) => {
-                Ok(Self::Skipped { error, warning: PATTERNS_LEFT })
+                Ok(Self::Skipped { error, warning: PATTERNS_LEFT.into() })
             }
             Err(error) if matches!(&error, EngineError::Other(message) if message == EFFECT_INCOMPLETE) => {
-                Ok(Self::Skipped { error, warning: EFFECTS_LEFT })
+                Ok(Self::Skipped { error, warning: EFFECTS_LEFT.into() })
             }
             Err(error) if matches!(&error, EngineError::Other(message) if message == RASTER_EFFECTS_LEFT) => {
-                Ok(Self::Skipped { error, warning: RASTER_EFFECTS_LEFT })
+                Ok(Self::Skipped { error, warning: RASTER_EFFECTS_LEFT.into() })
             }
-            Err(error) if matches!(&error, EngineError::Other(message) if message == FACES_LEFT) => Ok(Self::Skipped { error, warning: FACES_LEFT }),
+            Err(error) if matches!(&error, EngineError::Other(message) if message == FACES_LEFT) => {
+                Ok(Self::Skipped { error, warning: FACES_LEFT.into() })
+            }
+            Err(EngineError::Other(message)) if message.starts_with(super::effectcmd::LINKS_LEFT) => {
+                Ok(Self::Skipped { warning: message.clone().into(), error: EngineError::Other(message) })
+            }
             // Expand still refuses to leave a process color on a grayscale image with transparency.
             Err(e) if super::paint::is_colorize_refusal(&e) => Err(e),
             Err(e) => {
@@ -1826,8 +1831,8 @@ impl FillEffects {
         Self { objects: EffectObjects::new(), left: false, faces: KeptFaces::default(), patterns: PatternsKept::default() }
     }
 
-    /// Does path `l` keep its fills because Expand Appearance left it to keep 3D faces, because it is in a
-    /// compound shape ([`only_shapes`]), or because the art of its fill would change the faces
+    /// Does path `l` keep its fills because Expand Appearance left it ([`EffectObjects::held`]), because it
+    /// is in a compound shape ([`only_shapes`]), or because the art of its fill would change the faces
     /// ([`KeptFaces::keeps_fills`])? `own_fill` tells whether it has a fill to expand.
     fn stays(&mut self, d: &Document, l: &Node, own_fill: bool) -> bool {
         self.objects.held.contains(&l.id)
@@ -1835,15 +1840,15 @@ impl FillEffects {
             || (own_fill && self.faces.keeps_fills(d, l, l.id))
     }
 
-    /// Does type `n` stay type? It does in an object that Expand Appearance left to keep 3D faces, and where
-    /// its outlines would change them ([`KeptFaces::keeps_type`]).
+    /// Does type `n` stay type? It does in an object that Expand Appearance left ([`EffectObjects::held`]), and
+    /// where its outlines would change the faces ([`KeptFaces::keeps_type`]).
     fn keep_type(&mut self, d: &Document, n: &Node) -> bool {
         self.objects.held.contains(&n.id) || self.faces.keeps_type(d, n, n.id)
     }
 
     /// Does any art stay as it is to keep the faces of a 3D effect?
     fn keeps_faces(&self) -> bool {
-        !self.faces.is_empty() || !self.objects.held.is_empty()
+        !self.faces.is_empty() || !self.objects.held.is_subset(&self.objects.unloaded)
     }
 
     /// Expand's error when no step changed anything.

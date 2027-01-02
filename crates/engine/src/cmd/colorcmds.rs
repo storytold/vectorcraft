@@ -573,6 +573,8 @@ impl<'a> Recolor<'a> {
     fn subtree(&mut self, d: &Document, n: &Node) -> Option<Node> {
         let Scope { fill, stroke, images, .. } = self.scope;
         let mut m = n.clone();
+        // A linked image's pixels are its file's: an edit can't recolor them without embedding them
+        // (Effect > Color Adjustments recolors them live).
         let changed = recolor_node(&mut m, Reach { fill, stroke, images }, &mut Visit { pass: self, d });
         self.changed += changed;
         (changed > 0).then_some(m)

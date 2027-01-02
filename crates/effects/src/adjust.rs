@@ -2,15 +2,15 @@
 //! Hue/Saturation, Shift to Color and Temperature/Tint.
 //!
 //! They recolour what an object paints with, non-destructively: its fills and strokes (solid
-//! colours and gradient stops), type, gradient meshes, embedded images and, on a group or layer,
+//! colours and gradient stops), type, gradient meshes, images (linked ones too) and, on a group or layer,
 //! every member — through the colour visitor the Edit Colors commands use
 //! ([`vectorcraft_doc::recolor`]). Each colour keeps its colour model. An effect on one fill or
 //! stroke recolours that paint only. [`adjust`] evaluates them, innermost first and each list in
-//! stack order; the renderer draws the result (caching recoloured copies of embedded images) and
+//! stack order; the renderer draws the result (caching recoloured copies of images) and
 //! [`crate::bake_document`] writes it for export, recoloured images as new embedded images.
 //! Pattern tiles, and the shadows and glows of raster effects, keep their colours.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -116,6 +116,12 @@ impl ColorMap {
         ColorMap(self.0.iter().chain(&next.0).cloned().collect())
     }
 
+    /// Is each adjustment at the values that leave every color as it is? An add-on's counts as one that
+    /// changes some.
+    pub fn changes_nothing(&self) -> bool {
+        self.0.iter().all(Adjust::changes_nothing)
+    }
+
     /// Adjust display (sRGB) components 0..1.
     pub fn apply_rgb(&self, rgb: [f32; 3]) -> [f32; 3] {
         apply_rgb(&self.0, rgb)
@@ -191,6 +197,20 @@ fn level(p: &Value, key: &str, default: f64) -> f32 {
 }
 
 impl Adjust {
+    /// [`ColorMap::changes_nothing`] for one adjustment.
+    fn changes_nothing(&self) -> bool {
+        match self {
+            Adjust::BrightnessContrast { brightness, contrast } => *brightness == 0.0 && *contrast == 0.0,
+            Adjust::Tone { lut, .. } => lut.iter().enumerate().all(|(i, v)| (v - i as f32 / (LUT - 1) as f32).abs() < 1e-6),
+            Adjust::HueSaturation { hue, saturation, lightness, colorize } => {
+                !colorize && hue.rem_euclid(360.0) == 0.0 && *saturation == 0.0 && *lightness == 0.0
+            }
+            Adjust::ShiftToColor { amount, .. } => *amount == 0.0,
+            Adjust::TemperatureTint { temperature, tint } => *temperature == 0.0 && *tint == 0.0,
+            Adjust::Addon(_) => false,
+        }
+    }
+
     fn parse(id: &str, p: &Value) -> Option<Self> {
         Some(match id {
             "adjust.brightnessContrast" => Adjust::BrightnessContrast { brightness: amount(p, "brightness"), contrast: amount(p, "contrast") },
@@ -419,11 +439,14 @@ fn from_hsl([h, s, l]: [f32; 3]) -> [f32; 3] {
 pub type ImageHook<'a> = dyn FnMut(&str, &ColorMap, bool) -> Option<String> + 'a;
 
 /// The live visitor: every colour through `map` (paints with their swatch links, the document's
-/// swatches being `swatches`), embedded images through the hook.
+/// swatches being `swatches`), images through the hook. With `embed`, a linked image that is recolored
+/// loses its link: the new pixels are not its file's. `has_image` is as for [`adjust`].
 struct Live<'a, 'b> {
     map: &'a ColorMap,
     swatches: &'a SwatchKinds<'b>,
     images: &'a mut ImageHook<'b>,
+    has_image: &'a dyn Fn(&str) -> bool,
+    embed: bool,
 }
 
 /// `p`'s colours through `map` with their swatch links ([`ColorMap::apply_link`]).
@@ -446,9 +469,33 @@ impl ColorVisitor for Live<'_, '_> {
     fn type_paths(&self) -> bool {
         true
     }
-    // No mask is left on the images it recolors: `show_color_masks` made the masked pixels their own.
     fn image(&mut self, key: &str, embedded_profile: bool, _masked: bool) -> Option<String> {
         (self.images)(key, self.map, embedded_profile)
+    }
+    fn linked_image(&mut self, im: &mut vectorcraft_doc::ImageObject, embedded_profile: bool) -> Option<String> {
+        let key = (self.images)(&im.key, self.map, embedded_profile)?;
+        if self.embed {
+            im.link = None;
+        }
+        Some(key)
+    }
+    /// The masked pixels, recolored, become the image's own, without the mask, so the colors the mask hides stay
+    /// hidden. They link to no file, as [`Document::shown_image`] draws them. An image whose mask hides nothing
+    /// or whose masked pixels the document does not hold is drawn from its own pixels, and recolored from those.
+    /// One that keeps its colors keeps its key, its link and its mask.
+    fn masked_image(&mut self, n: &mut Node) -> Option<bool> {
+        let NodeKind::Image(im) = &n.kind else { return None };
+        let masked = Document::color_mask_of(n).map(|m| &m.key).filter(|masked| **masked != im.key && (self.has_image)(masked));
+        let Some(key) = (self.images)(masked.unwrap_or(&im.key), self.map, n.extras().embedded_profile) else { return Some(false) };
+        let unlink = masked.is_some() || self.embed;
+        if let NodeKind::Image(im) = &mut n.kind {
+            im.key = key;
+            if unlink {
+                im.link = None;
+            }
+        }
+        n.extras_mut().color_mask = None;
+        Some(true)
     }
 }
 
@@ -456,7 +503,7 @@ impl ColorVisitor for Live<'_, '_> {
 /// then those of its fills and strokes on their paints, then its own followed by `outer` (the
 /// adjustments of an object `n` is the art of) on everything it paints, the crop marks that copies
 /// in it carry excepted ([`crate::marks::keeping_marks`]). The adjustment effects are gone from the
-/// result; embedded images take the keys `images` gives. `swatches` tells the document's global and
+/// result; images take the keys `images` gives, and linked ones keep their links. `swatches` tells the document's global and
 /// spot swatches apart ([`crate::addons::duotone::swatch_kind`]).
 /// `has_image` tells whether the document holds an image: an image whose color mask's pixels are
 /// missing is recoloured from its own pixels, as it is drawn without the adjustment.
@@ -466,30 +513,46 @@ impl ColorVisitor for Live<'_, '_> {
 /// of a blend that holds instances keep all their adjustments and get the outer ones in the same way, so
 /// that each step mixes the paints of its keys before they are adjusted.
 pub fn adjust(n: &Node, outer: &[Effect], swatches: &SwatchKinds, images: &mut ImageHook<'_>, has_image: &dyn Fn(&str) -> bool) -> Option<Node> {
-    adjust_keeping_places(n, outer, swatches, images, has_image, false)
+    adjust_keeping_places(n, outer, swatches, images, has_image, Keep::default())
 }
 
-/// [`adjust`] that with `hide` keeps the adjustments it applies in their lists, hidden, so that the effects
-/// after them keep their places there.
+/// What [`adjust_keeping_places`] does besides recoloring.
+#[derive(Clone, Copy, Default)]
+struct Keep {
+    /// Keep the adjustments it applies in their lists, hidden, so that the effects after them keep their
+    /// places there.
+    hide: bool,
+    /// Take the link off each linked image it recolors ([`Live::embed`]).
+    embed: bool,
+    /// The object is a member of a blend, whose steps can show hidden ones.
+    in_blend: bool,
+    /// The running export leaves the object out.
+    left_out: bool,
+}
+
+/// [`adjust`] with the options `keep`.
 fn adjust_keeping_places(
     n: &Node,
     outer: &[Effect],
     swatches: &SwatchKinds,
     images: &mut ImageHook<'_>,
     has_image: &dyn Fn(&str) -> bool,
-    hide: bool,
+    keep: Keep,
 ) -> Option<Node> {
+    let Keep { hide, embed, in_blend, left_out } = keep;
     let mut m: Option<Node> = None;
     let keeps_keys = matches!(n.kind, NodeKind::Blend { .. }) && holds_instance(n);
     if !keeps_keys && let Some(ch) = n.children() {
+        let in_blend = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
         for (i, c) in ch.iter().enumerate() {
+            let keep = Keep { in_blend, left_out: left_out || !in_blend && crate::bake::leaves_out_member(c), ..keep };
             let new = if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
                 // The adjustments of its top fill change the paint that stains it.
                 let mut new = None;
                 adjust_rows(c, &mut new, swatches, hide);
                 new
             } else {
-                adjust_keeping_places(c, &[], swatches, images, has_image, hide)
+                adjust_keeping_places(c, &[], swatches, images, has_image, keep)
             };
             if let Some(new) = new
                 && let Some(slot) = m.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i))
@@ -504,13 +567,16 @@ fn adjust_keeping_places(
     if let Some(map) = color_map(&adjustments) {
         let mm = m.get_or_insert_with(|| n.clone());
         take_off(&mut mm.appearance.effects, hide);
-        show_color_masks(mm, has_image);
+        if crate::bake::baking_for_export() {
+            WRITTEN.set(Some(if left_out { HashSet::new() } else { written_images(mm, in_blend) }));
+        }
         crate::marks::keeping_marks(mm, |mm| {
-            recolor_around_instances(mm, &adjustments, &mut Live { map: &map, swatches, images });
+            recolor_around_instances(mm, &adjustments, &mut Live { map: &map, swatches, images, has_image, embed });
             recolor_gradient_art_in(mm, &mut |whole| {
-                recolor_node(whole, Reach::ALL, &mut Live { map: &map, swatches, images });
+                recolor_node(whole, Reach::ALL, &mut Live { map: &map, swatches, images, has_image, embed });
             });
         });
+        WRITTEN.set(None);
     }
     m
 }
@@ -576,9 +642,9 @@ pub(crate) fn solid_source_recolored(doc: Option<&Document>, n: &Node, own: bool
     if let Some(map) = own {
         let images = &mut |_: &str, _: &ColorMap, _: bool| None;
         let changed = m.get_or_insert_with(|| n.clone());
-        recolor_node(changed, Reach::ALL, &mut Live { map: &map, swatches: &swatches, images });
+        recolor_node(changed, Reach::ALL, &mut Live { map: &map, swatches: &swatches, images, has_image: &|_| false, embed: false });
         recolor_gradient_art_in(changed, &mut |whole| {
-            recolor_node(whole, Reach::ALL, &mut Live { map: &map, swatches: &swatches, images });
+            recolor_node(whole, Reach::ALL, &mut Live { map: &map, swatches: &swatches, images, has_image: &|_| false, embed: false });
         });
     }
     m
@@ -598,7 +664,7 @@ fn take_off(effects: &mut Vec<Effect>, hide: bool) {
 /// when it has none. Swatches are those of `doc`.
 pub(crate) fn member_recolored(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let swatches = |name: &str| doc.and_then(|d| crate::addons::duotone::swatch_kind(d, name));
-    adjust_keeping_places(n, &[], &swatches, &mut |_, _, _| None, &|_| false, true)
+    adjust_keeping_places(n, &[], &swatches, &mut |_, _, _| None, &|_| false, Keep { hide: true, ..Keep::default() })
 }
 
 /// `n` with the color adjustments of its fills and strokes applied, or `None` when they have none.
@@ -905,43 +971,6 @@ pub fn adjust_evaluated_art(d: &mut Document, n: &Node, art: Node) -> Node {
     sharing_recolored_images(|| adjust_in_document(d, &art, None)).unwrap_or(art)
 }
 
-/// Whether `n` is an image that [`recolor_node`] recolours (embedded, not colorized, without
-/// pixels of its own) with a color mask made from its pixels.
-fn recoloured_with_mask(n: &Node) -> bool {
-    match (&n.kind, Document::color_mask_of(n)) {
-        (NodeKind::Image(im), Some(m)) => im.link.is_none() && n.extras().colorize.is_none() && m.made_for(im),
-        _ => false,
-    }
-}
-
-/// Whether `n` is or holds an image [`recoloured_with_mask`] counts.
-fn holds_recoloured_with_mask(n: &Node) -> bool {
-    recoloured_with_mask(n) || n.children().is_some_and(|ch| ch.iter().any(|c| holds_recoloured_with_mask(c)))
-}
-
-/// Give each image in `n` that [`recoloured_with_mask`] counts its masked pixels as its own,
-/// without the mask, so [`recolor_node`] recolours the pixels it shows and the colors the mask
-/// hides stay hidden. An image whose masked pixels the document does not hold (`has_image`) is
-/// drawn from its own pixels ([`Document::shown_image`]): it keeps its key and loses the mask, so
-/// the recoloured copy is drawn the same way.
-fn show_color_masks(n: &mut Node, has_image: &dyn Fn(&str) -> bool) {
-    if recoloured_with_mask(n)
-        && let Some(masked) = Document::color_mask_of(n).map(|m| m.key.clone())
-    {
-        if let NodeKind::Image(im) = &mut n.kind
-            && has_image(&masked)
-        {
-            im.key = masked;
-        }
-        n.extras_mut().color_mask = None;
-    }
-    for c in n.children_mut().into_iter().flatten() {
-        if holds_recoloured_with_mask(c) {
-            show_color_masks(Arc::make_mut(c), has_image);
-        }
-    }
-}
-
 /// The keys of the masked pixels of the color masks in `n` and its members.
 fn color_mask_keys<'a>(n: &'a Node, out: &mut Vec<&'a str>) {
     out.extend(Document::color_mask_of(n).map(|m| m.key.as_str()));
@@ -950,8 +979,10 @@ fn color_mask_keys<'a>(n: &'a Node, out: &mut Vec<&'a str>) {
     }
 }
 
-/// [`adjust`] for export and Expand Appearance: recoloured embedded images become new images in
-/// `d` (named by their content), and a symbol instance stands for its symbol's art: `symbol_art`
+/// [`adjust`] for export and Expand Appearance: recoloured images become new embedded images in
+/// `d` (named by their content). A linked image keeps its link in the document and gives its copy here
+/// none. One of which only the preview is loaded keeps its colors, so that no preview takes its file's
+/// place. A symbol instance stands for its symbol's art: `symbol_art`
 /// when given, otherwise the symbol's art with the instance's own appearance changes, stained by
 /// the instance's fill ([`vectorcraft_doc::symbol_overrides::instance_art`]).
 pub fn adjust_in_document(d: &mut Document, n: &Node, symbol_art: Option<Node>) -> Option<Node> {
@@ -971,6 +1002,67 @@ fn recolored_blob(source: &ImageBlob, map: &ColorMap, embedded: bool) -> Option<
         let out = map.apply_rgb8(shown);
         if out == shown { ink } else { Color::from_display_rgb(out.map(|v| f32::from(v) / 255.0)) }
     })
+}
+
+/// The warning when a color adjustment was left out of a linked image output as its preview
+/// ([`adjustments_left_out`]).
+pub const ADJUSTMENTS_LEFT_OUT: &str =
+    "color adjustments are missing from linked images output as their previews: their files aren't loaded (relink or update them)";
+/// The warning when recoloring an image dropped its spot channels ([`spot_plates_recolored`]).
+pub const SPOT_PLATES_RECOLORED: &str = "images with spot channels lost them to a color adjustment: their spot inks were recolored as process colors";
+
+thread_local! {
+    static ADJUSTMENTS_LOST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The images that count as written while an object is adjusted for an export ([`written_images`]). `None`
+    /// otherwise: each counts.
+    static WRITTEN: std::cell::RefCell<Option<HashSet<String>>> = const { std::cell::RefCell::new(None) };
+    static SPOT_PLATES_LOST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The counts of [`adjustments_left_out`] and [`spot_plates_recolored`].
+pub fn adjusted_image_counts() -> (u64, u64) {
+    (ADJUSTMENTS_LOST.get(), SPOT_PLATES_LOST.get())
+}
+
+/// Put back counts that [`adjusted_image_counts`] gave, when the art made since then is discarded.
+pub fn restore_adjusted_image_counts((left_out, recolored): (u64, u64)) {
+    ADJUSTMENTS_LOST.set(left_out);
+    SPOT_PLATES_LOST.set(recolored);
+}
+
+/// The keys of the images in `n`, and of their masked pixels, without the images that the running export
+/// leaves out ([`crate::bake::leaves_out_member`]). `n` itself counts. `in_blend` is as in [`Keep`].
+fn written_images(n: &Node, in_blend: bool) -> HashSet<String> {
+    fn add(n: &Node, in_blend: bool, out: &mut HashSet<String>) {
+        if let NodeKind::Image(im) = &n.kind {
+            out.insert(im.key.clone());
+            out.extend(Document::color_mask_of(n).map(|m| m.key.clone()));
+        }
+        // The steps of a blend can show its hidden members.
+        let in_blend = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
+        for c in n.children().into_iter().flatten().filter(|c| in_blend || !crate::bake::leaves_out_member(c)) {
+            add(c, in_blend, out);
+        }
+    }
+    let mut out = HashSet::new();
+    add(n, in_blend, &mut out);
+    out
+}
+
+/// How many times [`adjust_in_document`] has left an image of which only the preview is loaded in the
+/// colors of that preview on this thread, though an adjustment changes them. The missing-file
+/// placeholders, which no adjustment changes, are not counted, and neither are images that an export leaves
+/// out. An output compares the count before and
+/// after it bakes ([`ADJUSTMENTS_LEFT_OUT`]).
+pub fn adjustments_left_out() -> u64 {
+    ADJUSTMENTS_LOST.get()
+}
+
+/// How many times [`adjust_in_document`] has given an image with spot channels a recolored copy on this
+/// thread, without the images that an export leaves out. The copies have no spot channels
+/// ([`SPOT_PLATES_RECOLORED`]).
+pub fn spot_plates_recolored() -> u64 {
+    SPOT_PLATES_LOST.get()
 }
 
 /// [`adjust_in_document`] that calls `added` with the key of each image it adds to `d`: not with that
@@ -1001,12 +1093,28 @@ pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Optio
     masked.retain(|k| d.images.contains_key(*k));
     let color_mode = d.color_mode;
     let recolored = RECOLORED.get();
+    // An image that several objects show counts for those that are adjusted now and written.
+    let counts = |key: &str| crate::bake::counts_losses() && WRITTEN.with_borrow(|w| w.as_ref().is_none_or(|w| w.contains(key)));
     let mut hook = |key: &str, map: &ColorMap, embedded: bool| -> Option<String> {
         let source = d.images.get(key)?;
+        if source.is_proxy() {
+            if !source.is_missing_placeholder() && counts(key) && changes_preview(source, key, map) {
+                ADJUSTMENTS_LOST.set(ADJUSTMENTS_LOST.get().wrapping_add(1));
+            }
+            return None;
+        }
         let from = source.bytes.clone();
+        let note_plates = |source: &ImageBlob| {
+            if !source.spot_plates().is_empty() && counts(key) {
+                SPOT_PLATES_LOST.set(SPOT_PLATES_LOST.get().wrapping_add(1));
+            }
+        };
         // CMYK images use the embedded profile when requested in a non-CMYK document.
         let own_profile = embedded && color_mode != ColorMode::Cmyk && source.is_cmyk();
         if let Some((_, _, copy)) = shared_copy(&from, map, own_profile).filter(|(_, _, k)| k.as_ref().is_none_or(|k| d.images.contains_key(k))) {
+            if copy.is_some() {
+                note_plates(source);
+            }
             return copy;
         }
         // Only an image that is made takes from the allowance.
@@ -1017,6 +1125,9 @@ pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Optio
             }
         }
         let blob = recolored_blob(source, map, own_profile);
+        if blob.is_some() {
+            note_plates(source);
+        }
         let k = blob.as_ref().map(|b| b.content_key());
         share_copy(&from, map, own_profile, k.as_ref());
         let (blob, k) = blob.zip(k)?;
@@ -1034,10 +1145,11 @@ pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Optio
         Some(k)
     };
     // Placements with the same adjustments and profile choice can share a recolored copy.
-    sharing_recolored_images(|| adjust(src, &[], &|name| kinds.get(name).copied(), &mut hook, &|key| masked.contains(&key)))
+    let keep = Keep { hide: false, embed: true, in_blend: crate::bake::in_blend(), left_out: false };
+    sharing_recolored_images(|| adjust_keeping_places(src, &[], &|name| kinds.get(name).copied(), &mut hook, &|key| masked.contains(&key), keep))
 }
 
-/// Maximum number of recent copies cached per embedded image.
+/// Maximum number of recent copies cached per image.
 const MAX_SHARED_COPIES_PER_IMAGE: usize = 64;
 
 /// The adjustments, whether the embedded profile is used, and the copy's name if one was made.
@@ -1073,6 +1185,18 @@ fn shared_copy(bytes: &Arc<Vec<u8>>, map: &ColorMap, own_profile: bool) -> Optio
     SHARED.with_borrow(|shared| {
         shared.as_ref()?.get(&Arc::as_ptr(bytes))?.1.iter().rev().find(|(with, profile, _)| with == map && *profile == own_profile).cloned()
     })
+}
+
+/// Whether `map` changes `preview`, the preview that stands for the pixels of linked image `key`. The places of
+/// an image share the answer as they share its copies, `key` itself standing for a change: a preview is a PNG
+/// without a CMYK profile, so no copy is made from those bytes with that choice.
+fn changes_preview(preview: &ImageBlob, key: &str, map: &ColorMap) -> bool {
+    if let Some((_, _, changed)) = shared_copy(&preview.bytes, map, true) {
+        return changed.is_some();
+    }
+    let changed = preview.map_rgb(|rgb| map.apply_rgb8(rgb)).is_some();
+    share_copy(&preview.bytes, map, true, changed.then(|| key.to_owned()).as_ref());
+    changed
 }
 
 /// Drops the cached copies of the image in `bytes`, which releases its bytes.
@@ -1527,6 +1651,48 @@ mod tests {
         assert_eq!(keys.len(), 3);
         for key in &keys {
             assert!(key != "pic" && d.images.contains_key(key), "{key}");
+        }
+    }
+
+    /// The places of one linked image that shows its preview share one check of whether the adjustment
+    /// changes the preview, and each place counts as left out.
+    #[test]
+    fn a_preview_in_several_places_is_checked_once() {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
+        use vectorcraft_doc::{ImageBlob, ImageObject};
+
+        let red = [255, 0, 0, 255].repeat(1024 * 4);
+        let pixels = Image::from_raw(1024, 4, ChannelLayout::Rgba, SampleType::U8, red).unwrap();
+        let png = craft_image_codecs::encode(&pixels, Format::Png, &EncodeOptions::default()).unwrap();
+        let mut blob = ImageBlob::new("image/png", png).with_proxy();
+        blob.bytes = blob.proxy.clone().unwrap();
+        assert!(blob.is_proxy());
+        let bytes = blob.bytes.clone();
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert("pic".into(), blob);
+        let place = |id| {
+            let image = ImageObject {
+                key: "pic".into(),
+                width: 1024,
+                height: 4,
+                xf: kurbo::Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            Arc::new(Node::new(NodeId(id), NodeKind::Image(Box::new(image))))
+        };
+        let mut g = Node::group(NodeId(1), vec![place(2), place(3), place(4)]);
+        for (hue, left_out) in [(120, 3), (0, 0)] {
+            g.appearance.effects = vec![Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": hue}), visible: true }];
+            let before = adjustments_left_out();
+            sharing_recolored_images(|| {
+                adjust_in_document(&mut d, &g, None);
+                let checks = SHARED.with_borrow(|shared| shared.as_ref().unwrap().get(&Arc::as_ptr(&bytes)).map_or(0, |(_, checks)| checks.len()));
+                assert_eq!(checks, 1, "hue {hue}");
+            });
+            assert_eq!(adjustments_left_out() - before, left_out, "hue {hue}");
+            assert_eq!(d.images.len(), 1, "no copy is made");
         }
     }
 

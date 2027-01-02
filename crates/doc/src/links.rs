@@ -329,6 +329,14 @@ impl ImageBlob {
         self.proxy.as_ref().is_some_and(|p| Arc::ptr_eq(p, &self.bytes))
     }
 
+    /// Are the bytes the preview, and that preview [`missing_placeholder`] or
+    /// [`see_through_placeholder`] (an importer had no pixels for the linked file)?
+    pub fn is_missing_placeholder(&self) -> bool {
+        static PLACEHOLDERS: std::sync::LazyLock<[Option<Vec<u8>>; 2]> =
+            std::sync::LazyLock::new(|| [missing_placeholder(), see_through_placeholder()]);
+        self.is_proxy() && PLACEHOLDERS.iter().flatten().any(|p| p == self.bytes.as_slice())
+    }
+
     /// Does a colorize paint ([`crate::NodeExtras::colorize`]) show on these bytes? Not while
     /// they are a preview whose pixels aren't grayscale, such as [`missing_placeholder`]: until
     /// the file is relinked the image shows the preview as it is, and keeps the paint.

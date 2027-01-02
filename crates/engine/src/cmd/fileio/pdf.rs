@@ -1376,6 +1376,7 @@ fn encode_carrying_at(
     }
     let uncut_in_copy = vectorcraft_render::addons::halftone::uncut_strokes() != before_copy;
     let blend_steps_in_copy = left_out_before_copy.lost_blend_steps();
+    let adjusted_in_copy = left_out_before_copy.lost_adjusted_images();
     let set = opts.settings.clone();
     if set.pdf13() {
         vectorcraft_doc::cancel::progress(0, 0, "Flattening transparency");
@@ -1471,6 +1472,7 @@ fn encode_carrying_at(
     // The editing copy tells of its own effects left incomplete.
     let left_out = left_out.incomplete_effects_over(&art, Some(&shown), held_art(&set, hidden));
     let left_out = if blend_steps_in_copy { left_out } else { left_out.blend_steps_over(&art, &shown, hidden) };
+    let left_out = if adjusted_in_copy { left_out } else { left_out.adjusted_images_over(&art, &shown, held_art(&set, hidden)) };
     let lost = super::super::rasterfx::left_out_warnings(left_out, notes.iter().map(|n| n.text.as_str()));
     notes.extend(lost.into_iter().map(Note::loss));
     let uncut = if uncut_in_copy {

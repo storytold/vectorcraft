@@ -2070,9 +2070,25 @@ fn count_left_out_instance() {
 /// Count the object being baked for the export's warning ([`art_left_out`]) when it shows and the export
 /// writes it.
 pub(crate) fn count_left_out_art() {
-    if SHOWS.get() != Shows::Hidden && !UNWRITTEN.get() {
+    if counts_losses() {
         ART_LOST.set(ART_LOST.get() + 1);
     }
+}
+
+/// Does the object being baked show, and does the export write it? Always outside a bake.
+pub(crate) fn counts_losses() -> bool {
+    SHOWS.get() != Shows::Hidden && !UNWRITTEN.get()
+}
+
+/// Whether the objects looked at are members of a blend ([`IN_BLEND`]).
+pub(crate) fn in_blend() -> bool {
+    IN_BLEND.get()
+}
+
+/// Does the running export leave out `n`, a member of the object being baked that is in no blend? Never outside
+/// an export.
+pub(crate) fn leaves_out_member(n: &Node) -> bool {
+    left_out(n).unwrap_or(baking_for_export() && !n.visible)
 }
 
 /// Checks whether `baked` at [`LEVEL`] fits within [`MAX_DRAWN_DEPTH`], including the art its
@@ -6358,6 +6374,18 @@ pub fn count_effects_left_incomplete(doc: &Document) {
     }
 }
 
+/// Whether baking the written art of `doc` leaves a color adjustment out of an image shown as its preview, and
+/// whether it recolors an image with spot channels ([`crate::adjusted_image_counts`]). The art and loss counts
+/// are discarded.
+pub fn adjusted_image_losses(doc: &Document, written: WrittenLayers) -> (bool, bool) {
+    discarding_losses(|| {
+        let before = crate::adjust::adjusted_image_counts();
+        drop(crate::stroke::without_lobe_fallback(|| bake_document_placing_symbols(doc, true, written)));
+        let now = crate::adjust::adjusted_image_counts();
+        (now.0 != before.0, now.1 != before.1)
+    })
+}
+
 /// Whether baking the written art leaves an effect incomplete. The art and loss counts are discarded.
 pub fn leaves_effect_incomplete(doc: &Document, written: WrittenLayers) -> bool {
     discarding_losses(|| {
@@ -6429,6 +6457,7 @@ fn discarding_losses<T>(bake: impl FnOnce() -> T) -> T {
     let kept = GROUP_EFFECTS_KEPT.get();
     let files = crate::live::files_shown_unbaked();
     let incomplete = crate::geometry::incomplete_bake_counts();
+    let adjusted = crate::adjust::adjusted_image_counts();
     let _blends = BlendLosses::start();
     let out = bake();
     GROUP_EFFECTS_LOST.set(group_effects);
@@ -6437,6 +6466,7 @@ fn discarding_losses<T>(bake: impl FnOnce() -> T) -> T {
     LEFT_OUT.set(refusals);
     crate::live::set_files_shown_unbaked(files);
     crate::geometry::restore_incomplete_bake_counts(incomplete);
+    crate::adjust::restore_adjusted_image_counts(adjusted);
     out
 }
 
