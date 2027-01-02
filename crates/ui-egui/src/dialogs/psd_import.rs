@@ -177,8 +177,7 @@ fn offer_read(
     place: Option<&Value>,
 ) -> bool {
     let Some(question) = question(FileSource::Borrowed(file.bytes())) else { return false };
-    // Without the memory to hold the file, the loader says why it can't be read.
-    let Ok(bytes) = file.try_shared(name) else { return false };
+    let Some(bytes) = super::import_opens::held_bytes(name, file) else { return false };
     let target = match place {
         Some(params) => Target::Place(params.clone(), Held::Bytes(bytes), origin),
         None => Target::Open(bytes),

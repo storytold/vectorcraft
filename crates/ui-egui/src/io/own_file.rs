@@ -196,19 +196,22 @@ impl OwnTarget {
     /// put at `path` meanwhile is not agreed to.
     pub(super) fn approve(&mut self, path: &str) {
         let own = self.file_at(path);
-        let reached = self.reached_at(path);
-        if own.is_none() && reached.is_none() {
+        if own.is_none() && self.reached_at(path).is_none() {
             return;
         }
-        let now = OwnFile::now_with_contents(own.as_ref().map_or(path, OwnFile::path));
+        self.approve_version(path, OwnFile::now_with_contents(own.as_ref().map_or(path, OwnFile::path)));
+    }
+
+    /// [`Self::approve`] of `version`, the one that was at `path` when the person agreed.
+    pub(super) fn approve_version(&mut self, path: &str, version: Option<OwnFile>) {
         // When no file is there any more, one that comes later is still compared with the version from before.
-        if let Some(at) = reached
-            && let Some(now) = &now
+        if let Some(at) = self.reached_at(path)
+            && let Some(version) = &version
         {
-            self.reached[at] = (path.to_string(), now.clone());
+            self.reached[at] = (path.to_string(), version.clone());
         }
-        if own.is_some() {
-            self.approved = now;
+        if self.file_at(path).is_some() {
+            self.approved = version;
         }
     }
 
@@ -287,6 +290,12 @@ pub(super) fn for_export(app: &mut VectorcraftApp, uid: Option<u64>, path: &str,
     }
     target.check(path).map_err(|e| e.to_string())?;
     Ok(target)
+}
+
+/// The version that is at `path` now, when `path` leads to the own file of an open document.
+pub(crate) fn own_version_at(app: &VectorcraftApp, path: &str) -> Option<OwnFile> {
+    let own = app.session.documents().iter().filter_map(|st| st.own_file()).find(|own| own.is_at(path))?;
+    OwnFile::now_with_contents(own.path())
 }
 
 /// Notes the versions at `files`, which the person just agreed to replace, of those that are the own file of an
@@ -682,10 +691,16 @@ mod tests {
             batch.check_own_file(std::iter::once(own.as_str())).is_err_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK))
         };
         assert!(refused(&mut batch), "nobody agreed");
-        batch.approve_picked(&own);
+        let other = folder.join("other.svg").to_string_lossy().into_owned();
+        std::fs::write(&other, "no document's file").unwrap();
+        assert!(own_version_at(&app, &other).is_none(), "another file");
+        let picked = own_version_at(&app, &own).expect("the document's file");
+        batch.approve_picked(&own, picked.clone());
         assert!(!refused(&mut batch), "the approved version");
         std::fs::write(&own, "a later version").unwrap();
         assert!(refused(&mut batch), "a version after the answer");
+        batch.approve_picked(&own, picked);
+        assert!(refused(&mut batch), "a version written between the answer and the batch");
     }
 
     /// A save that compared the document's file replaces the version it compared and the one that the app wrote last, and

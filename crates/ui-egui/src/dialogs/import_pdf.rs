@@ -1010,8 +1010,7 @@ fn offer_with(
     password_only: bool,
 ) -> bool {
     let Some(question) = question(name, file, place.is_some()) else { return false };
-    // Without the memory to hold the file, the loader says why it can't be read.
-    let Ok(bytes) = file.try_shared(name) else { return false };
+    let Some(bytes) = super::import_opens::held_bytes(name, file) else { return false };
     ask(app, name, question, Held::Bytes(bytes), from, place, password_only)
 }
 

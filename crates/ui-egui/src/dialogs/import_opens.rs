@@ -135,17 +135,33 @@ pub(crate) fn offer<'a>(app: &mut VectorcraftApp, name: &str, file: impl Into<Fi
 fn offer_with_limit(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, path: Option<&str>, p: &Value, limit: usize) -> Result<bool, String> {
     let bytes = file.bytes();
     let text = text_import::asks(app, name, bytes, p);
-    if app.import_opens.is_empty() && !asking(app) && !(text && app.dialog_has_keys()) {
+    let at_once = app.import_opens.is_empty() && !asking(app) && !(text && app.dialog_has_keys());
+    if at_once && matches!(file, FileBytes::Shared(_)) {
         return Ok(ask(app, name, file, path, p));
     }
     let asks = text
         || import_pdf::asks_to_open(name, file)
         || dxf_import::asks(name, bytes)
         || (!gives_layers(p) && psd_import::asks(Source::Borrowed(bytes)));
+    if asks && at_once {
+        // Copied here, where a file without the memory for its copy is refused and does not open without its options.
+        let shared = file.try_shared(name).map_err(|e| e.to_string())?;
+        return Ok(ask(app, name, (&shared).into(), path, p));
+    }
     if asks {
         wait_for_bytes(app, name, file, path, p, limit)?;
     }
     Ok(asks)
+}
+
+/// The bytes of the file `name` for a dialog to hold, as [`FileBytes::try_shared`] gives them. A shared file without the
+/// memory for a smaller copy is held as it is; `None` for a borrowed one.
+pub(super) fn held_bytes(name: &str, file: FileBytes<'_>) -> Option<Arc<Vec<u8>>> {
+    match (file.try_shared(name), file) {
+        (Ok(bytes), _) => Some(bytes),
+        (Err(_), FileBytes::Shared(bytes)) => Some(Arc::clone(bytes)),
+        (Err(_), FileBytes::Borrowed(_)) => None,
+    }
 }
 
 /// Check the waiting budget before copying or retaining another full-file buffer. A file whose copy has no
