@@ -3,7 +3,7 @@
 use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use vectorcraft_doc::live::{GradientMesh, MeshAppearance, with_max_generated};
+use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
 use vectorcraft_doc::pattern::RepeatKind;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, OpacityMask};
 use vectorcraft_engine::Session;
@@ -381,17 +381,24 @@ fn refused_without_a_change(s: &mut Session, message: &str) {
 }
 
 /// Each copy of a nested Repeater has its own copy of the shape's opacity mask in the symbol. The copies after the first
-/// hold at most 250,000 objects, over all the shapes that share the mask.
+/// hold at most 250,000 objects, over all the shapes that share the mask, also when each Repeater is in an envelope.
 #[test]
 fn the_mask_copies_of_nested_repeaters_count_together() {
-    for shapes in [1, 2] {
+    for (shapes, enveloped) in [(1, false), (2, false), (2, true)] {
         for over in [0, 1] {
             let mut s = session();
             let inner: Vec<NodeId> = (0..shapes).map(|_| inner_repeater(&mut s, (60.0, 20.0), (10.0, 8.0), &json!({"clipped": false}))).collect();
             let copies: usize = inner.iter().map(|id| placed_copies(&s, *id)).sum();
             assert!(copies > 2 * shapes, "{copies} copies in {shapes} Repeaters");
-            let outer = repeater_of(&mut s, &inner, (100.0, 100.0));
             let masked: Vec<NodeId> = inner.iter().map(|id| node(&s, *id).children().unwrap()[0].id).collect();
+            let mut sources = inner;
+            if enveloped {
+                for id in &mut sources {
+                    let warp = json!({"ids": [id.0], "style": "arc", "bend": 50});
+                    *id = id_of(&s.execute("object.envelope.makeWithWarp", &warp).unwrap());
+                }
+            }
+            let outer = repeater_of(&mut s, &sources, (100.0, 100.0));
             s.edit("Shared Mask", |d, _| {
                 let mask = mask_of(d, 250_000 / (copies - 1) + over);
                 for id in &masked {
@@ -412,7 +419,6 @@ fn the_mask_copies_of_nested_repeaters_count_together() {
 }
 
 /// The opacity masks of a nested Repeater that draws no copies are not in the symbol, so they do not count for its limit.
-/// The command goes through them, so they are within the limit on the objects that one Expand makes.
 #[test]
 fn the_masks_of_a_nested_repeater_without_copies_do_not_count() {
     let mut s = session();
@@ -433,7 +439,6 @@ fn the_masks_of_a_nested_repeater_without_copies_do_not_count() {
     .unwrap();
     assert_eq!(placed_copies(&s, inner), 0);
     s.execute("select.set", &json!({"ids": [outer.0]})).unwrap();
-    with_max_generated(200_000, || refused_without_a_change(&mut s, "exceeds the expansion limit"));
     convert(&mut s);
     let [symbol] = &s.doc().unwrap().doc.symbols[..] else { panic!("one symbol") };
     assert_eq!(symbol.art.count_with_masks(), symbol.art.count(), "no mask is in the symbol");

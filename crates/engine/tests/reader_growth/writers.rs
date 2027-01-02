@@ -23,8 +23,8 @@ use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSp
 use vectorcraft_doc::live::{MAX_GENERATED, max_generated, with_max_generated};
 use vectorcraft_doc::repeater::BoundaryDistortion;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, BlendSpacing, BlendSpec, Document, Effect, FillLayer, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PatternDef,
-    PlacedDocument, PlacementOptions, RepeatKind, RepeatSpec, StrokeLayer, Symbol,
+    Appearance, AppearanceItem, BlendSpacing, BlendSpec, Document, Effect, FillLayer, ImageBlob, LinkInfo, Node, NodeId, NodeKind, OpacityMask,
+    PageBox, PatternDef, PlacedDocument, PlacementOptions, RepeatKind, RepeatSpec, StrokeLayer, Symbol,
 };
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::expand::FILLS_INCOMPLETE;
@@ -262,6 +262,37 @@ fn expand_appearance_leaves_raster_placements_that_exceed_the_object_limit() {
     let mut images = 0;
     s.doc().unwrap().doc.walk(|n| images += usize::from(matches!(n.kind, NodeKind::Image(_))));
     assert_eq!(images, 13);
+}
+
+/// Convert to Symbol Set goes through a shared opacity mask once for each object that has it. 20 tiles that share a mask
+/// of 20 objects repeat 380 of them.
+#[test]
+fn convert_to_symbol_set_refuses_masks_that_repeat_more_objects_than_the_limit() {
+    let _one = measuring();
+    set_up();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 30, "height": 30})).unwrap();
+    let [boundary, tile] = [30, 10].map(|size| {
+        let made = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": size, "height": size})).unwrap();
+        made["id"].as_u64().unwrap()
+    });
+    s.execute("object.repeater.make", &json!({"ids": [boundary, tile], "boundary": boundary, "clipped": false})).unwrap();
+    s.edit("Shared Mask", |d, _| {
+        let id = NodeId(tile);
+        let members = (1..20).map(|_| Arc::new(Node::group(d.alloc_id(), vec![]))).collect();
+        let mask = OpacityMask::new(Node::group(d.alloc_id(), members), true);
+        let tile = d.node(id).unwrap().clone().with_mask(Some(Box::new(mask)));
+        let tiles = (0..20).map(|_| Arc::new(Node { id: d.alloc_id(), ..tile.clone() })).collect();
+        *d.node_mut(id).unwrap() = Node::group(id, tiles);
+        Ok(())
+    })
+    .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let err = with_max_generated(379, || s.execute("object.repeater.toSymbolSet", &json!({}))).unwrap_err();
+    assert!(err.to_string().contains("exceeds the expansion limit"), "{err}");
+    assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &before));
+    s.execute("object.repeater.toSymbolSet", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.symbols.len(), 1);
 }
 
 /// The repeats in the symbol of an instance in perspective take from one limit, those evaluated before the

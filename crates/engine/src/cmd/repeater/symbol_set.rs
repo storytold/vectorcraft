@@ -1,7 +1,7 @@
 //! Convert to Symbol Set: a Repeater as a symbol set, a group of symbol instances that the
 //! symbolism tools change.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::Affine;
@@ -257,6 +257,9 @@ struct MaskCopies {
     first: HashMap<*const Node, Arc<Node>>,
     /// How many objects the copies of each mask after the first hold, for all the masks.
     objects: usize,
+    /// The objects of the largest mask in `objects` that is of no shape, as the masks of a placed document in
+    /// an envelope are. Its first copy does not count.
+    largest_other: usize,
 }
 
 impl MaskCopies {
@@ -265,7 +268,7 @@ impl MaskCopies {
     fn add(&mut self, source: &Node, art: &Node, work: &RepeatExpansion) -> Result<()> {
         // The copies of a Repeat have masks of their own, which are found in `source` by the id of their root.
         let expanded = holds_repeat(source, |_| true);
-        let mut sources: HashMap<NodeId, &Arc<Node>> = HashMap::new();
+        let mut sources: BTreeMap<NodeId, &Arc<Node>> = BTreeMap::new();
         if expanded {
             walk_with_masks_once(source, &mut HashSet::new(), &mut |n| {
                 if let Some(mask) = n.extras().mask.as_deref() {
@@ -274,13 +277,13 @@ impl MaskCopies {
             });
         }
         let mut first = 0usize;
-        // A Repeat in an envelope leaves no ids to find its masks by, so the largest of them counts as the first.
-        let mut largest = 0usize;
+        // The sizes of the masks whose id is not in `source`. The copies of a Repeat in an envelope have no ids.
+        let mut unnamed = vec![];
         walk_with_masks_once(art, &mut HashSet::new(), &mut |n| {
             let Some(mask) = n.extras().mask.as_deref() else { return };
             let found = if expanded { sources.get(&work.mask_source(mask.art.id)).copied() } else { Some(&mask.art) };
             let Some(found) = found else {
-                largest = largest.max(mask.art.count());
+                unnamed.push(mask.art.count());
                 return;
             };
             self.first.entry(Arc::as_ptr(found)).or_insert_with(|| {
@@ -288,9 +291,37 @@ impl MaskCopies {
                 found.clone()
             });
         });
+        if !unnamed.is_empty() {
+            first = first.saturating_add(self.add_by_size(&sources, unnamed));
+        }
         let all = art.count_with_masks().saturating_sub(art.count());
-        self.objects = self.objects.saturating_add(all.saturating_sub(first).saturating_sub(largest));
-        check_mask_objects(self.objects)
+        self.objects = self.objects.saturating_add(all.saturating_sub(first));
+        check_mask_objects(self.objects.saturating_sub(self.largest_other))
+    }
+
+    /// Adds masks of the sizes `unnamed`, each as a copy of a mask in `sources` of the same size, and gives how
+    /// many objects those hold that are the first copy of their mask.
+    fn add_by_size(&mut self, sources: &BTreeMap<NodeId, &Arc<Node>>, unnamed: Vec<usize>) -> usize {
+        // The masks of each size that no symbol has yet.
+        let mut left: HashMap<usize, Vec<&Arc<Node>>> = HashMap::new();
+        for source in sources.values().copied() {
+            let same_size = left.entry(source.count()).or_default();
+            if !self.first.contains_key(&Arc::as_ptr(source)) {
+                same_size.push(source);
+            }
+        }
+        let mut first = 0usize;
+        for size in unnamed {
+            let Some(same_size) = left.get_mut(&size) else {
+                self.largest_other = self.largest_other.max(size);
+                continue;
+            };
+            if let Some(source) = same_size.pop() {
+                first = first.saturating_add(size);
+                self.first.insert(Arc::as_ptr(source), Arc::clone(source));
+            }
+        }
+        first
     }
 }
 
