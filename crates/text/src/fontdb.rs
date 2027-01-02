@@ -59,7 +59,7 @@ pub use build::{css_style_name, style_weight};
 use cache::GlyphCache;
 use cache::{CanonicalNames, GlyphColours, GlyphImages};
 pub use candidates::PostscriptCandidates;
-pub use composite::{CompositeCoverage, LentCompositeFonts, with_deep_stack};
+pub use composite::{CompositeCoverage, LentCompositeFonts, try_with_deep_stack, with_deep_stack};
 use craft::font_catalog::Catalog;
 #[cfg(test)]
 use craft::font_catalog::LocalizedName;
