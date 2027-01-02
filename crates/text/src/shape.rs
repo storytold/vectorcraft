@@ -1931,10 +1931,11 @@ fn small_capital(cluster: &str, st: &CharStyle) -> bool {
 /// of a glyph that no character stands for, and the character map of a Symbol font can lack a sign that
 /// the font has a glyph for ([`FontFace::symbol_sign`]). Any other character that `face` has no glyph for
 /// is drawn in a font that has one, which a choice of `face` does not fit. A choice is not drawn in All
-/// Caps.
+/// Caps, nor for a lowercase letter in synthesized Small Caps, as `µ` is.
 fn drawn_by_choice(runs: &[(Range<usize>, &CharStyle)], at: usize, cluster: &str, face: &FontFace) -> bool {
     let Some((run, st)) = runs.get(runs.partition_point(|(r, _)| r.start < at)) else { return false };
-    let Some(choice) = st.glyph_alternate.as_ref().filter(|_| run.start == at && !st.all_caps) else { return false };
+    let typed = run.start == at && !st.all_caps && !small_capital(cluster, st);
+    let Some(choice) = st.glyph_alternate.as_ref().filter(|_| typed) else { return false };
     let c = choice.ch;
     let sign = || crate::symbol_sign_of(c) == Some(c) && crate::is_symbol_font_name(&choice.font);
     cluster.strip_prefix(c) == Some("") && (c == char::REPLACEMENT_CHARACTER || sign()) && face.draws(choice, c)

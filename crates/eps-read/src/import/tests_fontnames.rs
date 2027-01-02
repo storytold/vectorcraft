@@ -137,6 +137,17 @@ fn signs_of_symbol_have_the_glyphs_of_their_codes() {
         (text, gids)
     };
     let gids = |letters: &str| letters.chars().map(|c| u32::from(source_sans_gid(c).unwrap())).collect::<Vec<_>>();
+    // The current font with an encoding that has glyph names `names` at the codes of `A` and the letters after it, and at
+    // the codes that the font's own encoding gives the signs, in turn.
+    let encoded = |names: [&str; 6]| {
+        let at = |first: [u8; 6]| first.into_iter().zip(names).map(|(code, name)| format!("dup {code} /{name} put ")).collect::<String>();
+        let encoding = at([0x41, 0x42, 0x43, 0x44, 0x45, 0x46]) + &at([0xD2, 0xE2, 0xD3, 0xE3, 0xD4, 0xE4]);
+        format!(
+            "currentfont dup length dict begin {{ 1 index /FID ne {{ def }} {{ pop pop }} ifelse }} forall \
+             /Encoding 256 array {encoding} def currentdict end /Encoded exch definefont setfont"
+        )
+    };
+    let swapped = encoded(["registersans", "registerserif", "copyrightsans", "copyrightserif", "trademarksans", "trademarkserif"]);
     for (show, text, letters) in [
         ("(5\\264m\\264\\264\\270) show", "5×µ××÷", "5XMXXD"),
         ("(\\330\\322\\323\\260\\261) show", "¬®©°±", "NRCoz"),
@@ -148,6 +159,11 @@ fn signs_of_symbol_have_the_glyphs_of_their_codes() {
         ("3 0 8#264 (1\\264\\264m) widthshow", "1××µ", "1XXM"),
         ("{pop pop 1 0 rmoveto} (\\264\\264m) kshow", "××µ", "XXM"),
         ("(\\264m1\\264) [14 15 9 16] xshow", "×µ1×", "XM1X"),
+        // The glyph name tells the form of a sign, also of one shown by its name, and not the code.
+        (&*format!("{swapped} (ABCDEF) show"), "®®©©™™", "SRGCWT"),
+        (&*format!("{swapped} (\\322\\342\\323\\343\\324\\344) show"), "®®©©™™", "SRGCWT"),
+        (&*format!("{} (A\\322) show", encoded(["registered", "a", "b", "c", "d", "e"])), "®®", "RR"),
+        ("/registersans glyphshow /registerserif glyphshow /trademarksans glyphshow /mu glyphshow", "®®™µ", "SRWM"),
     ] {
         assert_eq!(drawn_in("Symbol,Signs", show), (text.to_string(), gids(letters)), "{show}");
     }
@@ -156,6 +172,8 @@ fn signs_of_symbol_have_the_glyphs_of_their_codes() {
     let forms = [('®', 'r'), ('\u{F6DA}', 'R'), ('\u{F8E8}', 'S'), ('™', 't'), ('\u{F6DB}', 'T'), ('©', 'c'), ('µ', 'M')];
     assert_eq!(db.add_font(remapped_source_sans("Symbol Forms", "Symbol,Forms", &forms).unwrap()), 1);
     assert_eq!(drawn_in("Symbol,Forms", "(\\322\\342\\324\\343m) show"), ("®®™©µ".to_string(), gids("RSTcM")));
+    // A form that this font lacks is drawn with its glyph for the sign.
+    assert_eq!(drawn_in("Symbol,Forms", &format!("{swapped} (\\322\\342\\323\\343\\324\\344) show")), ("®®©©™™".to_string(), gids("SRcctT")));
 
     // The current point moves by the advance of the glyph shown.
     let style = vectorcraft_doc::CharStyle { font_family: "Source Sans 3".into(), size: 20.0, ..Default::default() };

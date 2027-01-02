@@ -112,6 +112,17 @@ fn a_symbol_font_has_the_glyph_of_a_sign_at_its_own_code() {
             assert_eq!(face.symbol_sign(c), None, "{family} {c}");
         }
     }
+    // Small Caps draws µ as the capital Greek letter, which this font has no glyph for, so that it comes from another font.
+    let face = db.face("Symbol One", "Regular").expect("the font is there");
+    let mut text = TextObject::point(Point::ZERO, "µ", style("Symbol One", &[]));
+    text.runs[0].style.glyph_alternate = face.symbol_sign('µ');
+    let drawn = |text: &TextObject| layout(&db, text).glyphs.iter().map(|g| (g.font_id, g.gid)).collect::<Vec<_>>();
+    assert_eq!(drawn(&text), [(face.id(), g('M'))]);
+    text.runs[0].style.small_caps = Some(70.0);
+    let capital = drawn(&text);
+    assert_eq!(capital.len(), 1);
+    assert_ne!(capital[0].0, face.id());
+    assert_ne!(capital[0].1, 0, "a missing glyph");
     // Another font with such a map, a font with a Unicode map, and a font without the sign.
     for family in ["Coded Pi", "Symbol Unicode", "Symbol Few"] {
         let face = db.face(family, "Regular").expect("the font is there");

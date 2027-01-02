@@ -4052,14 +4052,30 @@ fn to_logical(t: &mut TextObject, authored: &[bool], slots: Option<&mut Vec<Opti
         order = reorder_file_glyphs(slots, order, &mut chars, &mut unpaired, file_glyph_text);
     }
     crate::import::type_unpaired(&mut chars, &order, &unpaired, direction);
-    let mut runs: Vec<(usize, String)> = Vec::with_capacity(t.runs.len());
-    for &(c, i) in order.iter().filter_map(|&k| chars.get(k)) {
+    // A chosen glyph is that of the first character of its run, which starts a run here too.
+    let mut signs = vec![];
+    let mut start = 0;
+    for run in &t.runs {
+        if run.style.glyph_alternate.is_some() {
+            signs.push(start);
+        }
+        start += run.text.chars().count();
+    }
+    let mut runs: Vec<(usize, bool, String)> = Vec::with_capacity(t.runs.len());
+    for &k in &order {
+        let Some(&(c, i)) = chars.get(k) else { continue };
+        let sign = signs.binary_search(&k).is_ok();
         match runs.last_mut() {
-            Some((run, text)) if *run == i => text.push(c),
-            _ => runs.push((i, c.to_string())),
+            Some((run, _, text)) if *run == i && !sign => text.push(c),
+            _ => runs.push((i, sign, c.to_string())),
         }
     }
-    let runs = runs.into_iter().filter_map(|(i, text)| Some(TextRun { text, style: t.runs.get(i)?.style.clone(), inline: None })).collect();
+    let styled = |(i, sign, text): (usize, bool, String)| {
+        let mut style = t.runs.get(i)?.style.clone();
+        style.glyph_alternate.take_if(|_| !sign);
+        Some(TextRun { text, style, inline: None })
+    };
+    let runs = runs.into_iter().filter_map(styled).collect();
     t.runs = runs;
     t.para.direction = Some(direction);
 }
@@ -4141,6 +4157,33 @@ mod tests {
         assert_eq!(read(&[("12", true), (" ", false), ("ב", true), ("א", false)]), ("אב 12".into(), right_to_left));
         assert_eq!(read(&[("PDF ", false), ("שלום עולם", true)]), ("שלום עולם PDF".into(), right_to_left), "all its letters count");
         assert_eq!(read(&[("ab א", true), (" c", false)]), ("ab א c".into(), Some(ParaDirection::LeftToRight)));
+    }
+
+    /// A sign with a chosen glyph keeps it in a line that is read from the right, where the space drawn after the sign
+    /// is typed before it. The choice is that of the first character of its run.
+    #[test]
+    fn a_chosen_glyph_stays_with_its_sign_in_right_to_left_type() {
+        let sign = |ch: char, gid: u32| Some(GlyphChoice { ch, gid, font: "Symbol".into(), version: String::new() });
+        for (drawn, typed) in [
+            (vec![("× ", sign('×', 7)), ("א", None)], vec![("א", None), (" ", None), ("×", sign('×', 7))]),
+            (
+                vec![("× ", sign('×', 7)), ("×", sign('×', 7)), ("÷ ", sign('÷', 8)), ("אב", None)],
+                vec![("בא", None), (" ", None), ("÷", sign('÷', 8)), ("×", sign('×', 7)), (" ", None), ("×", sign('×', 7))],
+            ),
+            (vec![("ab ", None), ("× ", sign('×', 7)), ("א", None)], vec![("ab ", None), ("× ", sign('×', 7)), ("א", None)]),
+        ] {
+            let mut text = TextObject::point(Point::ORIGIN, "", CharStyle::default());
+            let run = |(run, glyph_alternate): (&str, Option<GlyphChoice>)| TextRun {
+                text: run.into(),
+                style: CharStyle { glyph_alternate, ..CharStyle::default() },
+                inline: None,
+            };
+            text.runs = drawn.into_iter().map(run).collect();
+            let authored = vec![false; text.plain_text().chars().count()];
+            to_logical(&mut text, &authored, None, &HashMap::new());
+            let read: Vec<(&str, Option<GlyphChoice>)> = text.runs.iter().map(|r| (r.text.as_str(), r.style.glyph_alternate.clone())).collect();
+            assert_eq!(read, typed);
+        }
     }
 
     /// `visual` as a line of type is read, its characters at `authored` from an ActualText.

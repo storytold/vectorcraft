@@ -578,8 +578,9 @@ impl Interp<'_> {
             return Ok(());
         }
         let said = any_text(0, &name);
+        self.glyph_shown = Some(name.clone());
         // A named CID font shows these characters without mapping them through the CMap.
-        self.holding_codes(&[0], |it| {
+        let shown = self.holding_codes(&[0], |it| {
             it.holding_glyph_chars(said.as_deref(), |it| {
                 let Some(mut named) = it.named_cid_font()? else { return it.show_glyph(&name, said.as_deref()) };
                 if said.is_none() && &*name != ".notdef" {
@@ -590,7 +591,9 @@ impl Interp<'_> {
                 named.codes.push(0, shown_chars(said.as_deref()));
                 it.show_named_cid(&named, &Spacing::Plain, Draw::Fill)
             })
-        })
+        });
+        self.glyph_shown = None;
+        shown
     }
 
     /// `f` run with what the show operators hold of string `s` in the current font counted against
@@ -1185,26 +1188,17 @@ impl Interp<'_> {
     /// Gives each character of `t` for which its font has another sign in its place the glyph of its own
     /// sign ([`FontFace::symbol_sign`](vectorcraft_text::FontFace::symbol_sign)), in a run of its own. The
     /// copies of the paint that the new runs have count while they are made. What keeps the runs then counts
-    /// them ([`Self::keep`]). `typed` is the text of `t`, whose codes tell the serif registered, copyright
-    /// and trademark signs of the font from the sans serif ones.
+    /// them ([`Self::keep`]). `typed` is the text of `t`, whose codes tell the form of a sign
+    /// ([`Self::sign_form`]).
     fn choose_signs(&mut self, typed: &Typed, t: &mut TextObject) -> Res {
         let codes: &[(u32, usize)] = if typed.is_turned() { &[] } else { typed.codes };
-        let codes = codes.iter().flat_map(|&(code, n)| std::iter::repeat_n(code, n)).chain(std::iter::repeat(0));
-        let form = |c: char, code: u32| match (c, code) {
-            ('®', 0xD2) => '\u{F6DA}',
-            ('©', 0xD3) => '\u{F6D9}',
-            ('™', 0xD4) => '\u{F6DB}',
-            ('®', 0xE2) => '\u{F8E8}',
-            ('©', 0xE3) => '\u{F8E9}',
-            ('™', 0xE4) => '\u{F8EA}',
-            _ => c,
-        };
+        let codes = codes.iter().flat_map(|&(code, n)| std::iter::repeat_n(Some(code), n)).chain(std::iter::repeat(None));
         let signs: Vec<(Range<usize>, char)> = typed
             .text
             .char_indices()
             .zip(codes)
-            .map(|((at, c), code)| (at..at + c.len_utf8(), form(c, code)))
-            .filter(|&(_, c)| vectorcraft_text::symbol_sign_of(c).is_some())
+            .filter(|&((_, c), _)| vectorcraft_text::symbol_sign_of(c).is_some())
+            .map(|((at, c), code)| (at..at + c.len_utf8(), self.sign_form(c, code).unwrap_or(c)))
             .collect();
         if signs.is_empty() {
             return Ok(());
@@ -1221,6 +1215,27 @@ impl Interp<'_> {
         self.unalloc(held);
         t.runs = runs?;
         Ok(())
+    }
+
+    /// The form, serif or sans serif, in which the glyph of `code` in the current font, or the one that
+    /// `glyphshow` shows, has registered, copyright or trademark sign `c`, as the character for private use
+    /// that the Adobe Glyph List gives the glyph's name. `None` when the name tells no form of `c`.
+    fn sign_form(&self, c: char, code: Option<u32>) -> Option<char> {
+        let name = match (&self.glyph_shown, &self.g.font) {
+            (Some(name), _) => name.clone(),
+            (None, Some(font)) => glyph_name(&font.borrow(), u8::try_from(code?).ok()?),
+            (None, None) => return None,
+        };
+        let form = match &*name {
+            "registerserif" => '\u{F6DA}',
+            "copyrightserif" => '\u{F6D9}',
+            "trademarkserif" => '\u{F6DB}',
+            "registersans" => '\u{F8E8}',
+            "copyrightsans" => '\u{F8E9}',
+            "trademarksans" => '\u{F8EA}',
+            _ => return None,
+        };
+        (vectorcraft_text::symbol_sign_of(form) == Some(c)).then_some(form)
     }
 
     /// The layout of point type `t` with each character as wide as its font says: a font program's
