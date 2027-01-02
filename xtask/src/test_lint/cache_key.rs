@@ -446,7 +446,7 @@ fn keeps(m: &[u8], from: usize, (start, call): Span, to: usize) -> bool {
 }
 
 /// The expression without the calls at its end that keep its text.
-fn without_conversions(m: &[u8], (from, to): Span) -> Span {
+pub(super) fn without_conversions(m: &[u8], (from, to): Span) -> Span {
     let mut end = from + m[from..to].trim_ascii_end().len();
     while let Some(call) = SAME_TEXT.iter().find(|call| m[from..end].ends_with(call)) {
         end -= call.len();

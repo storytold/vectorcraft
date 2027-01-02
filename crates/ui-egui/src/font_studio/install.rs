@@ -2268,6 +2268,9 @@ mod tests {
     /// call the other font up to date while it compares the two, and a scan that finds the same font changes nothing.
     #[test]
     fn a_font_replaced_by_another_app_is_compared_again() {
+        if !crate::testing::in_own_process("font_studio::install::tests::a_font_replaced_by_another_app_is_compared_again") {
+            return;
+        }
         let (mut panel, fonts, dir) = window();
         click(&mut panel, "Install");
         assert!(panel.shows(UP_TO_DATE));
@@ -2291,6 +2294,9 @@ mod tests {
     /// Another app removes the font, and the fonts are scanned as the watch of the font folders asks.
     #[test]
     fn a_font_removed_by_another_app_leaves_the_controls() {
+        if !crate::testing::in_own_process("font_studio::install::tests::a_font_removed_by_another_app_leaves_the_controls") {
+            return;
+        }
         let (mut panel, _fonts, dir) = window();
         click(&mut panel, "Install");
         assert_eq!(offered(&panel), ["Remove"]);

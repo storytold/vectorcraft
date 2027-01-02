@@ -168,10 +168,11 @@
 //! - `export-date`: a comparison of two whole PDF, EPS or AI exports that hold the clock's
 //!   date ([`export_date`]).
 //! - `font-scan`: a test that counts the app's builds without a wait for the scan of the installed
-//!   fonts, whose end adds one ([`font_scan`]).
+//!   fonts, whose end adds one, or that moves the pointer and asks for the object under it without
+//!   that wait ([`font_scan`]).
 //! - `shared-state`: a test that changes a setting of the whole process, other than the color
 //!   settings, without a lock or a process of its own, or the fonts or Language packs in an engine
-//!   crate without a process of its own ([`shared_state`]).
+//!   crate or the interface without a process of its own ([`shared_state`]).
 //! - `render-origin`: a part of a view drawn from an origin of its own, compared exactly with the
 //!   whole view ([`render_origin`]).
 //! - `value-skip`: a return with only a comment to explain it, when a value the test computed does
@@ -272,6 +273,8 @@
 //!   turn on `vectorcraft-plugins/test-steady`, so a loaded machine can end them ([`plugin_time`]). A
 //!   change to the crate's manifest that takes the feature away counts for every hit in the crate.
 //!   A change to a parent module declaration counts if the file had no hit at the base.
+//! - `plugin-api`: a plug-in manifest in a test names a key, a permission or a kind that is newer than its
+//!   `api`, so the app refuses the plug-in ([`plugin_api`]).
 //!
 //! - `unwalked-chunk`: a test looks for shapes in a frame and passes over the ones in a `Shape::PaintChunk`
 //!   ([`unwalked_chunk`]).
@@ -305,7 +308,7 @@
 //!   result ([`paired_search`]).
 //!
 //! `joined-values` reads code that ships for a message that stays in English: its text has two values side
-//! by side, and no row of a catalog can match it ([`joined_values`]).
+//! by side, or nothing besides a value, and no row of a catalog can match it ([`joined_values`]).
 //!
 //! `brush-reach` also reads code that ships: a box that grows by the room of brush art without the live
 //! effects in that art, so what only those effects bring into a region is left out ([`brush_reach`]).
@@ -545,6 +548,7 @@ mod empty_clip_box;
 mod empty_maximum;
 mod english_label;
 mod exact_rounding;
+mod expected_error;
 mod export_date;
 mod fill_presence;
 mod fitted_bounds;
@@ -574,6 +578,7 @@ mod last_by_name;
 mod letter_paper;
 mod link_on_ui;
 mod link_time;
+mod listed_messages;
 mod loaded;
 mod local_tag_length;
 mod loops;
@@ -598,6 +603,7 @@ mod param_in_edit;
 mod path_slash;
 mod path_word;
 mod plain_appearance;
+mod plugin_api;
 mod plugin_time;
 mod private_guides;
 mod random_source;
@@ -782,6 +788,7 @@ pub enum Rule {
     SilentCut,
     SharedTest,
     PluginTime,
+    PluginApi,
     NameScanInLoop,
     RepeatScanInLoop,
     PairedSearch,
@@ -939,6 +946,7 @@ impl Rule {
         Rule::SilentCut,
         Rule::SharedTest,
         Rule::PluginTime,
+        Rule::PluginApi,
         Rule::NameScanInLoop,
         Rule::RepeatScanInLoop,
         Rule::PairedSearch,
@@ -1096,6 +1104,7 @@ impl Rule {
             Rule::SilentCut => "silent-cut",
             Rule::SharedTest => "shared-test",
             Rule::PluginTime => "plugin-time",
+            Rule::PluginApi => "plugin-api",
             Rule::NameScanInLoop => "name-scan-in-loop",
             Rule::RepeatScanInLoop => "repeat-scan-in-loop",
             Rule::PairedSearch => "paired-search",
@@ -1233,7 +1242,7 @@ impl Rule {
                 "compare what the test is about (the page content, the objects read back), or write both PDF files with `PdfOptions { created: Some(0), .. }`: page information and Preserve Editing still hold the time of writing"
             }
             Rule::FontScan => {
-                "call `vectorcraft_text::FontDb::global().family_list()` before the app draws its first frame, or before frames without input in front of the first count: it waits until the installed fonts are read"
+                "call `vectorcraft_text::FontDb::global().family_list()` before the app draws its first frame, or before frames without input in front of the first count: it waits until the installed fonts are read. A test that moves the pointer and asks what is under it calls `wait_for_installed()` before the move"
             }
             Rule::SharedState => {
                 "start the test with `if !in_own_process(\"path::of::the_test\") { return; }`, or hold a lock that every test reading the setting takes and restore the setting before it is released: `cargo test` runs the tests of a binary side by side in one process. No lock holds back the tests that compare document revisions, so a change of the fonts or Language packs in an engine crate needs the process of its own"
@@ -1372,6 +1381,9 @@ impl Rule {
             Rule::PluginTime => {
                 "add `vectorcraft-plugins = { workspace = true, features = [\"test-steady\"] }` to `[dev-dependencies]` in the Cargo.toml of the crate: 200 ms can pass while the machine compiles or runs other tests"
             }
+            Rule::PluginApi => {
+                "give `api` the level that the message names, or leave out what needs it: the app refuses the manifest, so the plug-in can't be installed. If the test is about the refusal, check the error with `unwrap_err`, or say so in an allow comment"
+            }
             Rule::NameScanInLoop => {
                 "keep the names in a `HashSet` next to the list, or their places in a `HashMap`, filled before the loop: a file with many names makes the loop take the square of their number. If the list stays short, say what limits it in an allow comment"
             }
@@ -1424,7 +1436,7 @@ impl Rule {
                 "use `try_boolean` (`try_boolean_n`) and `try_area`, and decide what their error means: a command that changes art stops with it, and a check that must not lose art takes the shapes to overlap"
             }
             Rule::JoinedValues => {
-                "write one whole sentence for each case, or put words between the values: a catalog row can't have two placeholders side by side"
+                "write one whole sentence for each case, or put words between the values: a catalog row can't have two placeholders side by side, and needs words of its own. Pass on the message of another call as it is, with `e.to_string()`"
             }
             Rule::DefaultExtras => {
                 "use `NodeExtras::only_ports()` or copy the object's `port_frame` and `port_segment_delta` into the compared value. Transforms can set these fields, which draw nothing"
@@ -1646,6 +1658,10 @@ pub struct Ctx {
     pub short_crates: HashSet<String>,
     pub manifests: undeclared_read::Manifests,
     pub limits: short_limit::Limits,
+    /// Where the interface's tests look for the messages that are translated.
+    pub places: joined_values::Places,
+    /// The plug-in API levels that brought what a manifest can name.
+    pub levels: plugin_api::Levels,
     lints_off: loaded::LintsOff,
 }
 
@@ -1822,8 +1838,23 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let alternate_modules = alternate_modules(&overrides, sources.iter().map(|(p, s)| (p.as_str(), s.as_str())));
         let (helpers, limits) = (asserting_helpers(&sources), short_limit::limits(&sources));
         let manifests = undeclared_read::Manifests::of(&files, &read_work);
-        let ctx =
-            Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, manifests, limits, lints_off };
+        let (places, levels) = (joined_values::Places::read(root)?, plugin_api::Levels::read(root)?);
+        let ctx = Ctx {
+            helpers,
+            ci_env,
+            module_cfgs,
+            alternate_modules,
+            sections,
+            params,
+            threads,
+            messages,
+            short_crates,
+            manifests,
+            limits,
+            places,
+            levels,
+            lints_off,
+        };
         let mut hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         hits.extend(test_only_fn::all(&sources, &ctx.module_cfgs, &ctx.lints_off));
         hits.extend(dev_dependency::all(&sources, &ctx.module_cfgs, &read_work));
@@ -1947,8 +1978,23 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let (helpers, lints_off) = (asserting_helpers(&beside), lints_off.clone());
     let manifests = undeclared_read::Manifests::of(files, &read_work);
     let limits = short_limit::limits(&beside);
-    let ctx =
-        Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, manifests, limits, lints_off };
+    let (places, levels) = (joined_values::Places::read(root)?, plugin_api::Levels::read(root)?);
+    let ctx = Ctx {
+        helpers,
+        ci_env,
+        module_cfgs,
+        alternate_modules,
+        sections,
+        params,
+        threads,
+        messages,
+        short_crates,
+        manifests,
+        limits,
+        places,
+        levels,
+        lints_off,
+    };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off, moves from report-only to failing, or gains a `plugin-time` hit.
     // The files that code moved out of can be gone from the work tree.
@@ -1962,8 +2008,10 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         module_cfgs: base_cfgs,
         alternate_modules: discover_alternate_modules(root, Some(base), &read_base, &base_overrides)?,
         short_crates: plugin_time::short_crates(&base_crates, &read_base),
-        // As they are now, so a read that moved is not a new one.
+        // As they are now, so a read or a message that moved is not a new one.
         manifests: ctx.manifests.clone(),
+        places: ctx.places.clone(),
+        levels: ctx.levels.clone(),
         lints_off: ctx.lints_off.clone(),
         ..Ctx::default()
     };
@@ -4534,6 +4582,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(silent_cut::hits(&file, inherited_cfgs));
     hits.extend(shared_test::hits(&file));
     hits.extend(plugin_time::hits(&file, inherited_cfgs, &ctx.short_crates));
+    hits.extend(plugin_api::hits(&file, inherited_cfgs, &ctx.levels));
     hits.extend(name_scan::hits(&file, inherited_cfgs));
     hits.extend(paired_search::hits(&file, inherited_cfgs));
     hits.extend(repeat_scan::hits(&file, inherited_cfgs));
@@ -4543,7 +4592,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(brush_reach::hits(&file, inherited_cfgs));
     hits.extend(letter_paper::hits(&file, inherited_cfgs));
     hits.extend(bare_decoder::hits(&file, inherited_cfgs));
-    hits.extend(joined_values::hits(&file, inherited_cfgs));
+    hits.extend(joined_values::hits(&file, inherited_cfgs, &ctx.places));
     hits.extend(default_extras::hits(&file, inherited_cfgs));
     hits.extend(replaced_window::hits(&file));
     hits.extend(unmade_folder::hits(&file));
@@ -6346,7 +6395,8 @@ fn runs_with_assertion_uncached(b: &[u8], from: usize, to: usize, start: usize, 
 
 /// Finds the last non-whitespace byte of the closure body after the parameters opened at `pipe`.
 fn closure_body_end(b: &[u8], pipe: usize, to: usize) -> Option<usize> {
-    let body = skip_ws(b, closure_params_end(b, pipe, to)? + 1);
+    // A comma in the type after `->`, as in `Cow<'static, str>`, does not end the closure.
+    let body = closure_body_start(b, closure_params_end(b, pipe, to)?, to);
     let mut after = body;
     while after < to && !matches!(b[after], b',' | b';' | b')' | b']' | b'}') {
         let next = skip_turbofish(b, after);
