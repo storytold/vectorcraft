@@ -576,27 +576,49 @@ pub(crate) fn ids_with_masks(doc: &Document) -> HashSet<NodeId> {
 pub(crate) fn drawn_ids(doc: &Document) -> HashSet<NodeId> {
     let (mut ids, mut masks) = (HashSet::new(), HashSet::new());
     for layer in &doc.layers {
-        walk_drawn(layer, (false, false), &mut masks, &mut |n, _| {
+        walk_drawn(layer, (false, Around::default()), &mut masks, &mut |n, _| {
             ids.insert(n.id);
         });
     }
     ids
 }
 
+/// What the objects around an object can change in how it is drawn ([`walk_drawn`]).
+#[derive(Clone, Copy, Default)]
+pub(super) struct Around {
+    /// It is in a blend with steps, or is one. The steps can show a member that is hidden or at 0% opacity.
+    pub(super) blend: bool,
+    /// It can be drawn with another path or at another size than its own.
+    pub(super) resized: bool,
+}
+
+/// Whether `n` can draw its members with other paths or at another size than their own: a blend with steps, an envelope,
+/// a Repeater, and every object with geometry effects.
+fn resizes_members(n: &Node) -> bool {
+    let live = match &n.kind {
+        NodeKind::Blend { children, .. } => children.len() > 1,
+        NodeKind::Envelope { .. } => true,
+        NodeKind::Repeat(repeat) => matches!(repeat.kind, vectorcraft_doc::RepeatKind::Repeater(_)),
+        _ => false,
+    };
+    live || vectorcraft_render::effects::has_geometry(&n.appearance.effects)
+}
+
 /// Visit objects that can draw, including blend members and the roots of enabled masks. `root` is whether `n` is the
-/// root of a mask or a symbol. The art of a mask that objects share is visited once: `masks` holds those visited, by
-/// address, for one walk over trees that all stay in memory.
-fn walk_drawn(n: &Node, (root, in_blend): (bool, bool), masks: &mut HashSet<*const Node>, visit: &mut impl FnMut(&Node, bool)) {
-    if n.is_ruler_guide() || (!root && !in_blend && n.opacity <= 0.0) {
+/// root of a mask or a symbol, and `around` is what the objects around `n` can change. The art of a mask that objects
+/// share is visited once: `masks` holds those visited, by address, for one walk over trees that all stay in memory.
+fn walk_drawn(n: &Node, (root, around): (bool, Around), masks: &mut HashSet<*const Node>, visit: &mut impl FnMut(&Node, Around)) {
+    if n.is_ruler_guide() || (!root && !around.blend && n.opacity <= 0.0) {
         return;
     }
-    let members = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
-    visit(n, in_blend || members);
+    let blend = vectorcraft_doc::live::shows_hidden_members(n, around.blend);
+    visit(n, Around { blend: around.blend || blend, resized: around.resized || blend });
     if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled)
         && masks.insert(Arc::as_ptr(&mask.art))
     {
-        walk_drawn(&mask.art, (true, false), masks, visit);
+        walk_drawn(&mask.art, (true, Around { blend: false, ..around }), masks, visit);
     }
+    let members = Around { blend, resized: around.resized || resizes_members(n) };
     for child in n.children().into_iter().flatten() {
         walk_drawn(child, (false, members), masks, visit);
     }
@@ -796,7 +818,7 @@ fn drawn_resources(art: &Document, with_brushes: bool, sizes: Option<BrushSizes<
     while !look.is_empty() {
         let (mut held, mut masks): (Vec<Arc<Node>>, _) = (vec![], HashSet::new());
         for (part, root) in &look {
-            walk_drawn(part, (*root, false), &mut masks, &mut |n, in_blend| {
+            walk_drawn(part, (*root, Around::default()), &mut masks, &mut |n, around| {
                 held.extend(mapped_symbols(n).into_iter().map(instance));
                 if let NodeKind::PlacedDocument(p) = &n.kind
                     && files.insert(p.key.clone())
@@ -807,9 +829,9 @@ fn drawn_resources(art: &Document, with_brushes: bool, sizes: Option<BrushSizes<
                 for item in n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)) {
                     if with_brushes
                         && let AppearanceItem::Stroke(stroke) = item
-                        && (in_blend || (stroke.visible && !stroke.paint.is_none() && (stroke.opacity > 0.0 || stroke.opacity.is_nan())))
+                        && (around.blend || (stroke.visible && !stroke.paint.is_none() && (stroke.opacity > 0.0 || stroke.opacity.is_nan())))
                     {
-                        held.extend(tiles.drawn_by(n, stroke, in_blend, in_layers));
+                        held.extend(tiles.drawn_by(n, item, around, in_layers));
                     }
                 }
             });
@@ -1150,6 +1172,11 @@ impl HeldArt {
         Self { weightless_brushes: false, ..self }
     }
 
+    /// Whether this is what a picture shows ([`Self::in_picture`]).
+    fn is_picture(self) -> bool {
+        !self.weightless_brushes
+    }
+
     /// What the editing copy for other apps holds.
     pub(super) fn editing_copy() -> Self {
         Self { replaced: true, ..Self::with_hidden(HiddenArtwork::Included) }
@@ -1172,9 +1199,12 @@ impl HeldArt {
 /// of the file, or the preview stored for one that cannot be read. Strokes name the brushes of their own file
 /// ([`vectorcraft_brush::with_placed_brushes`]). Hidden objects in the layers that `hidden` leaves out are taken out first,
 /// so that the files placed in them are not read. Where `hidden` lets a file hold hidden objects, this leaves out those
-/// of the placed files, which no file holds. When the groups would hold more than [`PlacedCounts::MOST`] objects, the
-/// placed documents stay, with their files read, and [`stored_art`] gives the art of each.
-pub(super) fn with_placed_as_groups(doc: &Document, hidden: HiddenArtwork) -> Cow<'_, Document> {
+/// of the placed files, which no file holds. A picture draws the files placed in others past the limit at which a vector
+/// file has their previews, so for one the art of those counts too ([`Document::with_bitmap_placed_art`]). When the
+/// groups would hold more than [`PlacedCounts::MOST`] objects, the placed documents stay, with their files read, and
+/// [`stored_art`] gives the art of each.
+pub(super) fn with_placed_as_groups(doc: &Document, held: HeldArt) -> Cow<'_, Document> {
+    let hidden = held.hidden;
     let scoped = if hidden != HiddenArtwork::Included && doc.has_placed() {
         let (mut shown, mut masks) = (doc.clone(), ChangedMasks::default());
         shown.layers = doc.layers.iter().filter_map(|n| shown_node_with_masks(n, hidden, &mut masks)).collect();
@@ -1182,7 +1212,8 @@ pub(super) fn with_placed_as_groups(doc: &Document, hidden: HiddenArtwork) -> Co
     } else {
         vectorcraft_brush::with_placed_brushes(doc)
     };
-    let read = match scoped.with_placed_art() {
+    let mounted = if held.is_picture() { scoped.with_bitmap_placed_art().0 } else { scoped.with_placed_art() };
+    let read = match mounted {
         Cow::Borrowed(_) => None,
         Cow::Owned(read) => Some(read),
     };
@@ -1446,8 +1477,8 @@ pub(super) fn shaded_faces_warnings(doc: &Document, areas: Option<&[craft_geom::
     if areas.is_some() && regions.is_empty() {
         return vec![];
     }
-    let placed = with_placed_as_groups(doc, held.hidden);
-    let doc = &*if held.weightless_brushes { placed } else { without_weightless_brushes(placed) };
+    let placed = with_placed_as_groups(doc, held);
+    let doc = &*if held.is_picture() { without_weightless_brushes(placed) } else { placed };
     // Finding the art over the regions measures every object, so a document without such an effect skips it.
     if !holds_rendered_effects(doc) {
         return vec![];
@@ -1759,7 +1790,7 @@ pub(crate) fn note_shaded_faces(doc: &Document, areas: Option<&[craft_geom::Rect
 /// [`note_shaded_faces`] for a file that holds `held` of all the art of `doc`, also of its template layers, as an
 /// editing copy for other apps does ([`HeldArt::editing_copy`]).
 pub(super) fn note_all_shaded_faces(doc: &Document, held: HeldArt, warnings: &mut Vec<String>) {
-    let doc = &*with_placed_as_groups(doc, held.hidden);
+    let doc = &*with_placed_as_groups(doc, held);
     if holds_rendered_effects(doc) {
         add_each(warnings, shaded_faces_warnings_in(&shown_art(&with_rendered_instances(doc), &[], held.hidden), held));
     }
@@ -1825,8 +1856,8 @@ pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom
         let doc = &*doc.without_template_sublayers();
         let doc = &*doc.with_open_fills_hidden();
         let doc = &*if held.weightless_brushes { without_own_brush_art(doc) } else { Cow::Borrowed(doc) };
-        let placed = with_placed_as_groups(doc, held.hidden);
-        let mut scoped = if held.weightless_brushes { placed } else { without_weightless_brushes(placed) };
+        let placed = with_placed_as_groups(doc, held);
+        let mut scoped = if held.is_picture() { without_weightless_brushes(placed) } else { placed };
         if !held.clear {
             scoped = with_clear_art_of_instances(scoped);
         }
@@ -3574,7 +3605,7 @@ fn walks_over_drawn_art_look_at_a_shared_mask_once() {
     }
 
     let mut visited = vec![];
-    walk_drawn(&art, (false, false), &mut HashSet::new(), &mut |n, _| visited.push(n.id));
+    walk_drawn(&art, (false, Around::default()), &mut HashSet::new(), &mut |n, _| visited.push(n.id));
     // Each level has a group and its two members, and the innermost mask has the instance.
     assert_eq!(visited.len(), 3 * levels + 1);
     assert_eq!(visited.iter().collect::<HashSet<_>>().len(), visited.len());

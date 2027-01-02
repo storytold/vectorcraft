@@ -285,6 +285,53 @@ fn image_checks_skip_decoding_and_warnings_reuse_decode_results() {
     }
 }
 
+/// In [`rendered::leaving_textures_unread`], a warning decodes no texture, and the images of those that nothing has
+/// decoded are returned for [`rendered::texture_readable`].
+#[test]
+fn warnings_leave_unknown_textures_for_a_later_check() {
+    let doc = document_with_a_cut_image();
+    let reads = || material_textures::TEXTURES_READ.with(std::cell::Cell::get);
+    for (key, good) in [("Red", true), ("Cut", false)] {
+        let solid = object(EXTRUDE, false, None, 1.0, &mapped_texture("normal", key, &json!([])));
+        let warned = || crate::rendered_warning(&doc, &solid).is_some();
+        let before = reads();
+        let (told, left) = rendered::leaving_textures_unread(|| [warned(), warned()]);
+        assert_eq!((told, left.len(), reads()), ([false; 2], 1, before), "{key}: one texture, which is not decoded");
+        assert_eq!(rendered::texture_known_readable(&left[0]), None, "{key}");
+        assert_eq!(rendered::texture_readable(&left[0]), good, "{key}");
+        assert_eq!(rendered::texture_known_readable(&left[0]), Some(good), "{key}");
+        let (told, left) = rendered::leaving_textures_unread(warned);
+        assert_eq!((told, left.len()), (!good, 0), "{key}: the result is known");
+        assert_eq!((warned(), reads()), (!good, before + 1), "{key}: outside, with the same result");
+    }
+}
+
+/// An image is drawn with the Normal map of a material in place of its Height map. A Height map that can't be read then
+/// keeps nothing from being drawn and gives no warning.
+#[test]
+fn a_height_map_that_cannot_be_read_counts_only_without_a_normal_map() {
+    let doc = document_with_a_cut_image();
+    let mark = json!([{"symbol": "Mark"}]);
+    for (height, readable) in [("Red", true), ("Cut", false), ("Missing", false)] {
+        for (normal, drawn_with_height) in [(None, true), (Some("Red"), false)] {
+            let params = |graphics: &Value| {
+                let mut params = mapped_texture("height", height, graphics);
+                if let Some(key) = normal {
+                    params["material"]["maps"]["normal"] = json!({"key": key, "linear": true});
+                }
+                params
+            };
+            let what = format!("height {height}, normal {normal:?}");
+            let told = (drawn_with_height && !readable).then_some(material_textures::INVALID);
+            let [plain, mapped] = [&json!([]), &mark].map(|graphics| object(EXTRUDE, false, None, 1.0, &params(graphics)));
+            assert_eq!(crate::rendered_warning(&doc, &plain).as_deref(), told, "{what}");
+            assert_eq!(rendered::makes_image(Some(&doc), &plain), told.is_none(), "{what}");
+            assert_eq!(drawn(&doc, &plain) == faces_of(&doc, &plain), told.is_some(), "{what}: drawn with its faces");
+            assert_eq!(crate::rendered_warning(&doc, &mapped).as_deref(), told.or(Some(rendered::OPAQUE_ONLY)), "{what}, with a graphic");
+        }
+    }
+}
+
 /// A gradient that Don't Fill Open Paths leaves out of the drawing is no reason for shaded faces: the object is drawn
 /// as the image of its stroke.
 #[test]

@@ -8,7 +8,7 @@ use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, Effect, SurfaceMaterial};
 use vectorcraft_three_d::Material;
 
-use super::material_textures::{Averages, averages, unread};
+use super::material_textures::{Averages, averages, unread_when_drawn};
 use super::{EXTRUDE, INFLATE, Profile, ROTATE};
 
 /// The parameter that holds a 3D effect's material: an object of `roughness` and `metallic`,
@@ -77,9 +77,10 @@ pub(crate) fn of(id: &str, p: &Value) -> Material {
     if TAKES_MATERIAL.contains(&id) { read(p) } else { Material::DEFAULT }
 }
 
-/// The message for a texture of `fx`'s library surface that can't be read from the images of `doc`.
+/// The message for a texture that an image of `fx`'s library surface is drawn with and that can't be read from the images
+/// of `doc`.
 pub(super) fn unread_texture(doc: &Document, fx: &Effect) -> Option<String> {
-    unread(Some(doc), &surface(&fx.id, &fx.params)?)
+    unread_when_drawn(Some(doc), &surface(&fx.id, &fx.params)?)
 }
 
 /// What the shaded faces of a 3D effect are built from: the effect and its shapes as they are, or as

@@ -394,7 +394,8 @@ fn note_written_effects(source: &Document, hidden: HiddenObjects, absent: &[Node
     for id in absent {
         let _ = d.remove(*id); // An image of a placed file is not an object of `d`.
     }
-    let d = super::export::with_placed_as_groups(&d, super::export::HiddenArtwork::Included).into_owned();
+    let all = super::export::HeldArt::with_hidden(super::export::HiddenArtwork::Included);
+    let d = super::export::with_placed_as_groups(&d, all).into_owned();
     let (places, renders) = (super::encode::places_files(source), super::export::holds_rendered_effects(&d));
     // Taking out what the file does not hold copies the art, so a document that needs neither check skips it.
     if !places && !renders {

@@ -10,12 +10,13 @@ use std::sync::Arc;
 
 use craft_geom::BezPath;
 use vectorcraft_brush::{Brush, BrushLookup};
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer};
+use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, StrokeLayer};
 use vectorcraft_render::effects::rendered::can_render;
+use vectorcraft_render::effects::{Carry, GeomContext, apply_geometry_bez_carrying, has_geometry};
 
 use super::super::clipboard::resources::ArtUsers;
 use super::super::object::can_draw_brush_art;
-use super::export::{HiddenArtwork, piece_art, shown_node};
+use super::export::{Around, HiddenArtwork, piece_art, shown_node};
 
 /// A tile of a brush: the address of the brush and the number of the tile ([`Brush::numbered_art`]).
 type Tile = (*const Brush, usize);
@@ -77,6 +78,21 @@ fn tile_name(tile: usize) -> String {
 
 const TILE_MARK: &str = "\0tile ";
 
+/// The path along which `item`, a stroke of the path or compound path `n`, draws its brush: that of the object after the
+/// geometry effects of the object and then those of the stroke. `None` for other objects.
+fn drawn_path(doc: &Document, n: &Node, item: &AppearanceItem) -> Option<BezPath> {
+    let reshaped = |effects: &[Effect], path: BezPath, context: &GeomContext| {
+        if !has_geometry(effects) || path.elements().is_empty() {
+            return (path, Carry::default());
+        }
+        let bounds = craft_geom::path::anchored_curve_bounds(&path).unwrap_or_default();
+        apply_geometry_bez_carrying(effects, &path, bounds, context)
+    };
+    let context = GeomContext { doc: Some(doc), ..GeomContext::of(n) };
+    let (path, carry) = reshaped(&n.appearance.effects, n.stroke_path()?, &context);
+    Some(reshaped(item.effects(), path, &context.after(&carry).item(item)).0)
+}
+
 /// The tile that `piece` is made of. The art of a tile can be in a clip group that cuts it.
 fn tile_of(piece: &Node) -> Option<usize> {
     let marked = piece.try_walk(&mut |n| {
@@ -110,12 +126,13 @@ impl<'a> BrushSizes<'a> {
     }
 
     /// Looks at the copies that `stroke` draws of the art of `brush` along `path`. Returns the tiles that it found a copy
-    /// of: none for a brush without a 3D effect in Rendered mode, or when the limits are used up.
-    fn add(&mut self, brush: &Arc<Brush>, stroke: &StrokeLayer, path: &BezPath) -> HashSet<usize> {
+    /// of: none for a brush without a 3D effect in Rendered mode, without a path, or when the limits are used up.
+    fn add(&mut self, brush: &Arc<Brush>, stroke: &StrokeLayer, path: impl FnOnce() -> Option<BezPath>) -> HashSet<usize> {
         let mut found = HashSet::new();
         if self.left == 0 || !self.rendered.can_render(brush) {
             return found;
         }
+        let Some(path) = path() else { return found };
         let key = Arc::as_ptr(brush);
         let marked = self.marked.entry(key).or_insert_with(|| {
             // Each copy of the art has its own copies of the opacity masks that its objects share.
@@ -134,7 +151,7 @@ impl<'a> BrushSizes<'a> {
         let given = self.left.min(Self::MOST_IN_STROKE);
         let mut room = given;
         let doc = self.rendered.doc;
-        let pieces = vectorcraft_brush::without_counting_cuts(|| vectorcraft_brush::stroke_pieces_within(doc, copy, path, stroke, &mut room));
+        let pieces = vectorcraft_brush::without_counting_cuts(|| vectorcraft_brush::stroke_pieces_within(doc, copy, &path, stroke, &mut room));
         self.left -= given - room;
         for piece in pieces {
             let Some(tile) = tile_of(&piece) else { continue };
@@ -177,10 +194,11 @@ impl<'a> BrushTiles<'a> {
         Self { doc, lookup: BrushLookup::default(), sizes, drawn: HashSet::new(), stored: HashSet::new(), art: vec![] }
     }
 
-    /// Adds the art of the tiles that `stroke` of `n` draws with. Returns that of the tiles that no stroke before it
-    /// draws with, as it is stored. `in_blend` is whether `n` is in a blend, whose steps draw the stroke at other sizes,
-    /// and `in_layers` whether it is in the layers of the document.
-    pub(super) fn drawn_by(&mut self, n: &Node, stroke: &StrokeLayer, in_blend: bool, in_layers: bool) -> Vec<Arc<Node>> {
+    /// Adds the art of the tiles that `item`, a stroke of `n`, draws with. Returns that of the tiles that no stroke
+    /// before it draws with, as it is stored. `around` is what the objects around `n` can change in how it is drawn, and
+    /// `in_layers` whether it is in the layers of the document.
+    pub(super) fn drawn_by(&mut self, n: &Node, item: &AppearanceItem, around: Around, in_layers: bool) -> Vec<Arc<Node>> {
+        let AppearanceItem::Stroke(stroke) = item else { return vec![] };
         let Some((brush, stroke)) = self.lookup.resolved_stroke(self.doc, stroke) else { return vec![] };
         let key = |tile| (Arc::as_ptr(&brush), tile);
         // Another stroke that draws with the brush makes the art count, unless each stroke counts at its own size.
@@ -189,10 +207,10 @@ impl<'a> BrushTiles<'a> {
             return vec![];
         }
         let sized = match &mut self.sizes {
-            Some(sizes) if !in_blend => n.stroke_path().map(|path| sizes.add(&brush, &stroke, &path)).unwrap_or_default(),
+            Some(sizes) if !around.resized => sizes.add(&brush, &stroke, || drawn_path(self.doc, n, item)),
             _ => HashSet::new(),
         };
-        let path = || (!in_blend && matches!(n.kind, NodeKind::Path { .. })).then(|| n.stroke_path()).flatten();
+        let path = || (!around.resized && matches!(n.kind, NodeKind::Path { .. })).then(|| n.stroke_path()).flatten();
         let mut first_drawn = vec![];
         for (tile, art) in brush.drawn_art(n, &stroke, path) {
             let first = self.drawn.insert(key(tile));

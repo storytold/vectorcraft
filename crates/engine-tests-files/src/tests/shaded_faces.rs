@@ -305,6 +305,39 @@ fn a_kept_print_preview_tells_of_the_shaded_faces_on_the_artboards_it_prints() {
     }
 }
 
+/// A kept print preview decodes no texture of a library material. Its background check does, and the next preview then
+/// tells of one that can't be read, as a print job does at once.
+#[test]
+fn a_kept_print_preview_tells_of_an_unread_texture_after_its_background_check() {
+    for (cut, want) in [(0, 0), (20, 1)] {
+        let (mut s, [first, ..]) = squares();
+        s.edit("Set Up", |d, _| {
+            let mut look = image();
+            look[0].params["material"] = json!({"maps": {"normal": {"key": "Texture", "linear": true}}});
+            d.node_mut(first).unwrap().appearance.effects = look;
+            Ok(())
+        })
+        .unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let reason = effects::rendered_warning(doc, doc.node(first).unwrap()).unwrap();
+        s.edit("Set Up", |d, _| {
+            let mut file = crate::tests_links::png(8, 8, crate::tests_links::RED);
+            file.truncate(file.len() - cut);
+            d.images.insert("Texture".into(), vectorcraft_doc::ImageBlob::png(file));
+            Ok(())
+        })
+        .unwrap();
+        let mut cache = PreviewArtCache::default();
+        let previewed = |cache: &mut PreviewArtCache| told(&preview_with_art(&s, &json!({}), cache).unwrap().0, &reason);
+        assert_eq!(previewed(&mut cache), 0, "{cut} bytes cut off: nothing has decoded the texture");
+        cache.start_image_check(0.0).unwrap()();
+        assert_eq!(cache.found_undecodable(), want == 1, "{cut} bytes cut off");
+        assert_eq!(previewed(&mut cache), want, "{cut} bytes cut off: the preview after the check");
+        assert!(!cache.found_undecodable() && !cache.needs_image_check(), "{cut} bytes cut off: the preview has the answer");
+        assert_eq!(told(&s.execute("file.print", &json!({"format": "pdf"})).unwrap(), &reason), want, "{cut} bytes cut off: the job");
+    }
+}
+
 /// A fill and a stroke with a 3D effect of their own each give their reason, and the Offset Path of the group around
 /// their object gives one more.
 #[test]
@@ -593,6 +626,44 @@ fn an_export_checks_the_size_at_which_strokes_draw_the_art_of_a_brush() {
         for (side, widths, want) in sizes {
             assert_eq!(too_large_in_brush(kind, side, widths), want, "{case} brush of {side} pt, strokes of {widths:?} pt");
         }
+    }
+}
+
+/// A Transform effect of a stroke or of its object makes the line of 60 pt longer before the brush draws along it, and
+/// the art counts at that length. In a group with such an effect, it counts at the size that the brush stores.
+#[test]
+fn an_export_checks_the_size_of_brush_art_along_the_path_that_effects_reshape() {
+    for (place, side, width, want) in [
+        ("nothing", 20.0, 1.0, 0),
+        ("the stroke", 20.0, 1.0, 1),
+        ("the object", 20.0, 1.0, 1),
+        ("the group", 20.0, 1.0, 0),
+        ("the group", 500.0, 0.04, 1),
+    ] {
+        let (mut s, _) = squares();
+        let id = super::rect(&mut s, 0.0, 0.0, side, side);
+        let line = s.execute("shape.line", &json!({"x1": 20, "y1": 30, "x2": 80, "y2": 30})).unwrap();
+        let line = NodeId(line["id"].as_u64().unwrap());
+        s.edit("Set Up", |d, _| {
+            store_raised(d, id, |art| vectorcraft_brush::BrushKind::Art(vectorcraft_brush::ArtBrush { art, ..Default::default() }));
+            let n = d.node_mut(line).unwrap();
+            n.appearance = raised_stroke(width).into();
+            let effect = |scale: i32| vec![effects::new_effect("distort.transform", &json!({"scaleH": scale})).unwrap()];
+            match place {
+                "the stroke" => n.appearance.items.iter_mut().for_each(|item| *item.effects_mut() = effect(300)),
+                "the object" => n.appearance.effects = effect(300),
+                "the group" => {
+                    let mut group = Node::group(d.alloc_id(), vec![d.remove(line).unwrap()]);
+                    group.appearance.effects = effect(110);
+                    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .unwrap();
+        let reply = s.execute("document.export", &json!({"format": "svg"})).unwrap();
+        assert_eq!(told(&reply, TOO_LARGE), want, "an effect of {place}, a brush of {side} pt at {width} pt");
     }
 }
 
@@ -1040,6 +1111,51 @@ fn an_export_tells_of_the_shaded_faces_in_a_placed_document() {
             ("file.print", json!({"format": "pdf"})),
         ] {
             assert_eq!(reasons(&s.execute(command, &params).unwrap()), want, "{case}, {command} {params}");
+        }
+    }
+}
+
+/// A picture draws the files placed in a placed document past the number of them that a vector file holds, so it tells of
+/// a 3D object in one of those too.
+#[test]
+fn a_picture_tells_of_the_shaded_faces_in_a_nested_file_that_a_vector_file_leaves_out() {
+    use super::placed_document::{hold_placed, leaf_file, whole_file};
+    use vectorcraft_doc::placed_document::MAX_PLACED_READS;
+
+    let leaf = leaf_file(&crate::tests_links::Folder::new("shaded-faces-many-placed"));
+    let mut solid = Session::new();
+    solid.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+    let id = super::rect(&mut solid, 5.0, 5.0, 10.0, 10.0);
+    solid.execute("threeD.addGraphic", &json!({"name": "Mark", "ids": [id.0]})).unwrap();
+    solid
+        .edit("Set Up", |d, _| {
+            d.node_mut(id).unwrap().appearance.effects = with_graphic();
+            Ok(())
+        })
+        .unwrap();
+    let solid = whole_file(&solid.doc().unwrap().doc);
+    for (others, in_vector_file) in [(MAX_PLACED_READS - 1, [1, 0]), (MAX_PLACED_READS, [0, 0])] {
+        let mut outer = Document::new(20.0, 20.0);
+        // The files of the objects in front are read first.
+        hold_placed(&mut outer, "solid".into(), &solid);
+        for i in 0..others {
+            hold_placed(&mut outer, format!("leaf-{i}"), &leaf);
+        }
+        let outer = whole_file(&outer);
+        let (mut s, _) = squares();
+        s.edit("Set Up", |d, _| {
+            hold_placed(d, "outer".into(), &outer);
+            Ok(())
+        })
+        .unwrap();
+        for (command, params, want) in [
+            ("document.export", json!({"format": "svg", "artboard": 0}), in_vector_file),
+            ("file.print", json!({"format": "pdf"}), in_vector_file),
+            ("document.export", json!({"format": "png", "artboard": 0}), [1, 0]),
+            ("document.exportForWeb", json!({"format": "png24"}), [1, 0]),
+            ("file.print", json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true}}}), [1, 0]),
+        ] {
+            assert_eq!(reasons(&s.execute(command, &params).unwrap()), want, "behind {others} other files, {command} {params}");
         }
     }
 }

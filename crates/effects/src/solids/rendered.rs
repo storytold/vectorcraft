@@ -17,6 +17,7 @@ use vectorcraft_three_d::{Light, MeshProjection};
 
 use super::SolidMesh;
 use super::material_textures::{self, Textures};
+pub use super::material_textures::{leaving_textures_unread, texture_known_readable, texture_readable};
 use super::wireframe::RenderSettings;
 
 /// The message a rendered image that can't be made is reported with; the effect then draws its

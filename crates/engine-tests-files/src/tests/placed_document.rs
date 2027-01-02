@@ -1670,7 +1670,7 @@ fn a_native_save_counts_the_previews_inside_all_placed_files_in_one_warning() {
 }
 
 /// Places a file of `bytes`, stored whole under `key`, at the top of the first layer of `d`.
-fn hold_placed(d: &mut Document, key: String, bytes: &[u8]) {
+pub(super) fn hold_placed(d: &mut Document, key: String, bytes: &[u8]) {
     use vectorcraft_doc::{ImageBlob, LinkInfo};
 
     d.images.insert(key.clone(), ImageBlob::new("application/json", bytes.to_vec()));
@@ -1690,13 +1690,13 @@ fn hold_placed(d: &mut Document, key: String, bytes: &[u8]) {
 }
 
 /// `d` as a file that holds the files placed in it whole, which leaves out their previews.
-fn whole_file(d: &Document) -> Vec<u8> {
+pub(super) fn whole_file(d: &Document) -> Vec<u8> {
     let options = vectorcraft_format::SaveOptions { include_linked: true, ..Default::default() };
     vectorcraft_format::save_with(d, &options).unwrap()
 }
 
 /// The bytes of a document of one blue square, whose file is gone.
-fn leaf_file(dir: &Folder) -> Vec<u8> {
+pub(super) fn leaf_file(dir: &Folder) -> Vec<u8> {
     let leaf = dir.file("leaf.vectorcraft");
     source(&leaf, 20.0, 20.0, BLUE, 0);
     let bytes = std::fs::read(&leaf).unwrap();

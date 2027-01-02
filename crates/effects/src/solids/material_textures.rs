@@ -1,9 +1,10 @@
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, Weak};
 
 use craft_raster3d::{Material, TexInfo, Vertex};
 use craft_texture::{Image, Kind, Limits};
-use vectorcraft_doc::{Document, MaterialAlpha, MaterialMapPixels, MaterialMapRole as Role, MaterialWrap, SurfaceMaterial};
+use vectorcraft_doc::{Document, ImageBlob, MaterialAlpha, MaterialMap, MaterialMapPixels, MaterialMapRole as Role, MaterialWrap, SurfaceMaterial};
 
 use super::SolidMesh;
 
@@ -293,31 +294,78 @@ fn averages_in(kept: &Mutex<KeptAverages>, doc: Option<&Document>, surface: &Sur
     with_alpha(found)
 }
 
-/// Checks each texture's header and any remembered decode result. With `read`, also decodes images
-/// whose result is unknown.
-fn check_maps(doc: Option<&Document>, surface: &SurfaceMaterial, read: bool) -> Result<(), String> {
-    surface.maps.values().try_for_each(|map| {
-        let bytes = &doc.and_then(|d| d.images.get(&map.key)).ok_or(INVALID)?.bytes;
-        let (w, h) = vectorcraft_doc::header_size(bytes).ok_or(INVALID)?;
+/// Whether the image `blob` of a texture decodes, when something has tried that already.
+pub fn texture_known_readable(blob: &ImageBlob) -> Option<bool> {
+    DECODES.lock().ok().and_then(|mut list| remembered(&mut list, &Arc::downgrade(&blob.bytes)))
+}
+
+/// Decodes the image `blob` of a texture and remembers whether that worked ([`texture_known_readable`]).
+pub fn texture_readable(blob: &ImageBlob) -> bool {
+    let good = decode(&blob.bytes).is_ok();
+    if let Ok(mut list) = DECODES.lock() {
+        remember(&mut list, Arc::downgrade(&blob.bytes), good);
+    }
+    good
+}
+
+thread_local! {
+    /// The images that [`leaving_textures_unread`] has not decoded, while it runs.
+    static LEFT_UNREAD: RefCell<Option<Vec<ImageBlob>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f`, in which the warnings of 3D effects in Rendered mode decode no texture. One that nothing has decoded yet
+/// counts as readable there. Returns the images of those textures too, each once, for [`texture_readable`].
+pub fn leaving_textures_unread<T>(f: impl FnOnce() -> T) -> (T, Vec<ImageBlob>) {
+    struct Outer(Option<Vec<ImageBlob>>);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            LEFT_UNREAD.set(self.0.take());
+        }
+    }
+    let _outer = Outer(LEFT_UNREAD.replace(Some(vec![])));
+    let made = f();
+    (made, LEFT_UNREAD.take().unwrap_or_default())
+}
+
+/// In [`leaving_textures_unread`], notes the image `blob` and returns true.
+fn leaves_unread(blob: &ImageBlob) -> bool {
+    LEFT_UNREAD.with_borrow_mut(|left| {
+        let Some(left) = left else { return false };
+        if !left.iter().any(|noted| Arc::ptr_eq(&noted.bytes, &blob.bytes)) {
+            left.push(blob.clone());
+        }
+        true
+    })
+}
+
+/// The textures that an image of `surface` is drawn with. A Normal map takes the place of a Height map.
+fn drawn_maps(surface: &SurfaceMaterial) -> impl Iterator<Item = &MaterialMap> {
+    let normal = surface.maps.contains_key(&Role::Normal);
+    surface.maps.iter().filter(move |(role, _)| !(normal && **role == Role::Height)).map(|(_, map)| map)
+}
+
+/// Checks the header of each of the textures `maps` and any remembered decode result. With `read`, also decodes images
+/// whose result is unknown, except in [`leaving_textures_unread`].
+fn check_maps<'a>(doc: Option<&Document>, maps: impl IntoIterator<Item = &'a MaterialMap>, read: bool) -> Result<(), String> {
+    maps.into_iter().try_for_each(|map| {
+        let blob = doc.and_then(|d| d.images.get(&map.key)).ok_or(INVALID)?;
+        let (w, h) = vectorcraft_doc::header_size(&blob.bytes).ok_or(INVALID)?;
         if (u64::from(w) * u64::from(h)).saturating_mul(4) > MAX_MAP_BYTES {
             return Err(INVALID.into());
         }
-        let source = Arc::downgrade(bytes);
-        let known = DECODES.lock().ok().and_then(|mut list| remembered(&mut list, &source));
-        let good = known.unwrap_or_else(|| {
-            let good = !read || decode(bytes).is_ok();
-            if read && let Ok(mut list) = DECODES.lock() {
-                remember(&mut list, source, good);
-            }
-            good
-        });
+        let good = texture_known_readable(blob).unwrap_or_else(|| !read || leaves_unread(blob) || texture_readable(blob));
         if good { Ok(()) } else { Err(INVALID.into()) }
     })
 }
 
 /// The message for any texture of `surface` that can't be read from the images of `doc`.
 pub(super) fn unread(doc: Option<&Document>, surface: &SurfaceMaterial) -> Option<String> {
-    check_maps(doc, surface, true).err()
+    check_maps(doc, surface.maps.values(), true).err()
+}
+
+/// [`unread`] for the textures that an image of `surface` is drawn with ([`drawn_maps`]).
+pub(super) fn unread_when_drawn(doc: Option<&Document>, surface: &SurfaceMaterial) -> Option<String> {
+    check_maps(doc, drawn_maps(surface), true).err()
 }
 
 impl Textures {
@@ -337,7 +385,7 @@ impl Textures {
                     if known.len() == vectorcraft_doc::MaterialPreset::MAX {
                         return Err(INVALID.into());
                     }
-                    check_maps(doc, surface, false)?;
+                    check_maps(doc, drawn_maps(surface), false)?;
                     let slots = if decode {
                         out.add_surface(doc, surface)?
                     } else {
@@ -500,7 +548,6 @@ pub(super) fn source_handles(doc: Option<&Document>, meshes: &[SolidMesh]) -> Ve
 mod tests {
     use super::*;
     use craft_raster3d::srgb_to_linear;
-    use vectorcraft_doc::{ImageBlob, MaterialMap};
 
     fn map(doc: &mut Document, surface: &mut SurfaceMaterial, role: Role, image: impl Into<image::DynamicImage>) {
         let mut bytes = std::io::Cursor::new(Vec::new());
@@ -792,7 +839,7 @@ mod tests {
                 let left = bytes[..bytes.len().saturating_sub(lost)].to_vec();
                 doc.images.insert(key, ImageBlob::png(left));
             }
-            assert_eq!(check_maps(Some(&doc), &surface, false).is_ok(), lost != usize::MAX, "{broken:?}");
+            assert_eq!(check_maps(Some(&doc), surface.maps.values(), false).is_ok(), lost != usize::MAX, "{broken:?}");
             assert_eq!(unread(Some(&doc), &surface).is_some(), broken.is_some(), "{broken:?}");
             let found = averages(Some(&doc), &surface);
             let base = if broken == Some(Role::BaseColor) { [1.0; 3] } else { [1.0, 0.0, 0.0] };

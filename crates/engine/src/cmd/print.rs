@@ -5,7 +5,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use craft_geom::{Affine, Rect, Vec2};
@@ -22,6 +22,7 @@ use vectorcraft_pdf::{
     PrintSettings,
 };
 use vectorcraft_render::DecodeFailures;
+use vectorcraft_render::effects::rendered::{leaving_textures_unread, texture_known_readable, texture_readable};
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 use vectorcraft_text::FontDb;
 
@@ -296,7 +297,7 @@ pub struct PreviewArtCache {
     prepared: Option<CachedPreviewArt>,
     link_check: Option<std::sync::mpsc::Receiver<bool>>,
     /// The images of the last preview that nothing had tried to decode when it was made.
-    untried: Arc<Vec<ImageBlob>>,
+    untried: Arc<Vec<Untried>>,
     /// When their last check started, in seconds.
     image_check_started: Option<f64>,
 }
@@ -323,6 +324,35 @@ struct FaceWarnings {
     areas: Vec<Rect>,
     bitmap: bool,
     warnings: Vec<String>,
+    /// The textures of these objects that nothing had tried to decode when the warnings were made.
+    textures: Vec<Untried>,
+}
+
+/// An image of a preview that [`PreviewArtCache::start_image_check`] has to decode.
+#[derive(Clone)]
+enum Untried {
+    /// An image that prints.
+    Printed(ImageBlob),
+    /// A texture of a 3D object that prints as an image, and whether it decodes, once [`Self::decodable`] has told.
+    Texture(ImageBlob, Arc<OnceLock<bool>>),
+}
+
+impl Untried {
+    /// Whether the image decodes, when something has tried that.
+    fn known_decodable(&self) -> Option<bool> {
+        match self {
+            Self::Printed(image) => vectorcraft_render::image_known_decodable(image),
+            Self::Texture(image, readable) => readable.get().copied().or_else(|| texture_known_readable(image)),
+        }
+    }
+
+    /// Whether the image decodes. This decodes it when nothing has tried that.
+    fn decodable(&self) -> bool {
+        match self {
+            Self::Printed(image) => vectorcraft_render::image_decodable(image),
+            Self::Texture(image, readable) => *readable.get_or_init(|| texture_known_readable(image).unwrap_or_else(|| texture_readable(image))),
+        }
+    }
 }
 
 impl CachedPreviewArt {
@@ -371,31 +401,38 @@ impl PreviewArtCache {
 
     /// Whether one of the `images` that print is known not to decode. The ones nothing has tried to
     /// decode are kept for [`Self::start_image_check`], so that a preview made on the UI thread
-    /// decodes none.
+    /// decodes none. So are the textures that its [`Self::face_warnings`] leave untried.
     fn note_images(&mut self, images: impl Iterator<Item = ImageBlob>) -> bool {
         self.forget_images();
-        let mut untried = vec![];
-        for image in images {
+        let (mut untried, mut undecodable) = (vec![], false);
+        for image in images.map(Untried::Printed) {
             // Asked once an image: another thread may be decoding it.
-            match vectorcraft_render::image_known_decodable(&image) {
+            match image.known_decodable() {
                 Some(true) => {}
-                Some(false) => return true,
+                Some(false) => {
+                    undecodable = true;
+                    untried.clear();
+                    break;
+                }
                 None => untried.push(image),
             }
         }
+        let faces = self.prepared.as_ref().and_then(|art| art.face_warnings.as_ref());
+        let textures = faces.into_iter().flat_map(|made| &made.textures);
+        untried.extend(textures.filter(|texture| texture.known_decodable().is_none()).cloned());
         self.untried = Arc::new(untried);
-        false
+        undecodable
     }
 
-    /// Whether an image that prints was found not to decode after the last preview was made: that
-    /// preview's warnings leave it out.
+    /// Whether an image that prints, or a texture, was found not to decode after the last preview was
+    /// made: that preview's warnings leave it out.
     pub fn found_undecodable(&self) -> bool {
-        self.untried.iter().any(|image| vectorcraft_render::image_known_decodable(image) == Some(false))
+        self.untried.iter().any(|image| image.known_decodable() == Some(false))
     }
 
     /// Whether any image is still unknown and no check is running.
     pub fn needs_image_check(&self) -> bool {
-        Arc::weak_count(&self.untried) == 0 && self.untried.iter().any(|image| vectorcraft_render::image_known_decodable(image).is_none())
+        Arc::weak_count(&self.untried) == 0 && self.untried.iter().any(|image| image.known_decodable().is_none())
     }
 
     /// The decoding of the images that the last preview left untried, to run off the UI thread.
@@ -411,7 +448,7 @@ impl PreviewArtCache {
         Some(move || {
             for i in 0..count {
                 let Some(image) = images.upgrade().and_then(|images| images.get(i).cloned()) else { return };
-                if !vectorcraft_render::image_decodable(&image) {
+                if !image.decodable() {
                     return;
                 }
             }
@@ -485,14 +522,17 @@ impl PreviewArtCache {
     }
 
     /// The [`printed_face_warnings`] of the prepared artwork over `areas`. They are made again only for other
-    /// artwork or areas, or when `bitmap` changes: most settings of the Print dialog change none of these.
+    /// artwork or areas, when `bitmap` changes, or when one of their textures was found not to decode: most settings
+    /// of the Print dialog change none of these. They decode no texture ([`Self::note_images`]).
     fn face_warnings(&mut self, areas: &[Rect], bitmap: bool) -> Vec<String> {
         let Some(cached) = &mut self.prepared else { return vec![] };
-        if let Some(made) = cached.face_warnings.as_ref().filter(|made| made.areas == areas && made.bitmap == bitmap) {
+        let readable = |made: &FaceWarnings| !made.textures.iter().any(|texture| texture.known_decodable() == Some(false));
+        if let Some(made) = cached.face_warnings.as_ref().filter(|made| made.areas == areas && made.bitmap == bitmap && readable(made)) {
             return made.warnings.clone();
         }
-        let warnings = printed_face_warnings(&cached.art.doc, areas, bitmap);
-        cached.face_warnings = Some(FaceWarnings { areas: areas.to_vec(), bitmap, warnings: warnings.clone() });
+        let (warnings, textures) = leaving_textures_unread(|| printed_face_warnings(&cached.art.doc, areas, bitmap));
+        let textures = textures.into_iter().map(|image| Untried::Texture(image, Arc::default())).collect();
+        cached.face_warnings = Some(FaceWarnings { areas: areas.to_vec(), bitmap, warnings: warnings.clone(), textures });
         warnings
     }
 }
@@ -602,7 +642,7 @@ fn preview_job(s: &Session, p: &Value, mut cache: Option<&mut PreviewArtCache>) 
     let oversized = live && images.iter().any(|image| image.colorized && image.blob.exceeds_decode_limit());
     let undecoded = match cache {
         Some(cache) if oversized => {
-            cache.forget_images();
+            cache.note_images(std::iter::empty());
             true
         }
         Some(cache) => cache.note_images(images.into_iter().map(|image| image.blob)),
