@@ -43,7 +43,7 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 use super::fill_presence::repeats;
-use super::flow::{Callable, Span, binding, callables, destructured, locals, path_start, place_end, plain_let, unborrowed};
+use super::flow::{Callable, Span, binding, callables, destructured, in_async_block, locals, path_start, place_end, plain_let, unborrowed};
 use super::message_borrow::{COMPARING, GUARDS, Guard, guard_end, guards, shared_app};
 use super::name_scopes::binders;
 use super::{
@@ -524,12 +524,7 @@ fn runs_later(m: &[u8], from: usize, at: usize) -> bool {
     }
     let closure = |next: usize| m[next] == b'|' && !has_left(m, next) && closure_body_end(m, next, m.len()).is_some_and(|last| at <= last);
     let function = |next: usize| item_at(m, next).is_some_and(|(_, _, open, close)| open < at && at < close);
-    let block = |next: usize| {
-        let after = skip_ws(m, next + "async".len());
-        let open = if is_word(m, after, "move") { skip_ws(m, after + "move".len()) } else { after };
-        m.get(open) == Some(&b'{') && matching(m, open).is_some_and(|close| open < at && at < close)
-    };
-    (from..at).any(closure) || words(m, b"fn", from, at).into_iter().any(function) || words(m, b"async", from, at).into_iter().any(block)
+    (from..at).any(closure) || words(m, b"fn", from, at).into_iter().any(function) || in_async_block(m, from, at)
 }
 
 /// Whether the two guards are taken from the same value: the keys in it (`cells["left"]`) are equal, and

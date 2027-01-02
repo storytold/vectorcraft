@@ -115,10 +115,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 
 fn require_package_document(app: &VectorcraftApp, (document, reverts): (u64, u64)) -> Result<(), String> {
     let Some(active) = app.session.active().filter(|st| st.uid == document) else {
-        return Err(tl!("Package can only save and collect the document where it was opened.").to_owned());
+        return Err(tl_later!("Package can only save and collect the document where it was opened.").to_owned());
     };
     if active.reverts != reverts {
-        return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+        return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned());
     }
     Ok(())
 }

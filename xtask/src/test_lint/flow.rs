@@ -412,6 +412,15 @@ pub(super) fn unnamed(m: &[u8], all: &[Callable], at: usize) -> Option<Span> {
     })
 }
 
+/// Whether the code at `at` is in an `async` block that starts after `from`. A `return` in the block ends only the block.
+pub(super) fn in_async_block(m: &[u8], from: usize, at: usize) -> bool {
+    words(m, b"async", from, at).into_iter().any(|block| {
+        let next = skip_ws(m, block + "async".len());
+        let open = if is_word(m, next, b"move") { skip_ws(m, next + "move".len()) } else { next };
+        m.get(open) == Some(&b'{') && matching(m, open).is_some_and(|close| open < at && at < close)
+    })
+}
+
 /// Whether the code at `at` is in a closure without a name that nothing runs: `Some(|| put());`.
 pub(super) fn never_runs(file: &File, all: &[Callable], at: usize) -> bool {
     unnamed(&file.m, all, at).is_some_and(|own| value_runs(file, all, own, 0).into_iter().all(|run| never_runs(file, all, run)))
@@ -693,11 +702,16 @@ pub(super) fn receiver(m: &[u8], at: usize) -> Span {
     (from, end)
 }
 
-/// The value that the function or closure gives, when its body is one expression.
-pub(super) fn value_of(m: &[u8], callable: &Callable) -> Option<Span> {
+/// The code that the function or closure runs, without the braces around it.
+pub(super) fn code_of(m: &[u8], callable: &Callable) -> Span {
     let (open, close) = callable.body;
     let from = if callable.scope.is_some() { closure_body_start(m, open, close + 1) } else { open };
-    let (from, to) = if m[from] == b'{' && matching(m, from) == Some(close) { (from + 1, close) } else { (from, close + 1) };
+    if m[from] == b'{' && matching(m, from) == Some(close) { (from + 1, close) } else { (from, close + 1) }
+}
+
+/// The value that the function or closure gives, when its body is one expression.
+pub(super) fn value_of(m: &[u8], callable: &Callable) -> Option<Span> {
+    let (from, to) = code_of(m, callable);
     (!m[from..to].contains(&b';')).then_some((from, to))
 }
 

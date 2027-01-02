@@ -394,9 +394,11 @@ fn an_unedited_color_picker_keeps_an_effect_s_color_under_a_new_rgb_profile() {
 
 /// OK in the Color Picker of an effect's swatch edits that effect, of the object or of a fill, and not one that took its
 /// place. `ui.dialog.confirm` says why and keeps the picker open. The OK button closes it with the reason in the status
-/// bar and no undo step.
+/// bar and no undo step. Both give the reason in English, whatever language the interface has.
 #[test]
 fn the_color_picker_of_an_effect_refuses_effects_that_changed() {
+    use crate::i18n::{Lang, in_language};
+
     for (item, rows) in [(None, vec![RowKey::Effect(0)]), (Some(0), vec![RowKey::Item(0), RowKey::ItemEffect(0, 0)])] {
         let mut app = app_with_a_selected_rectangle();
         for (effect, color) in [("stylize.outerGlow", "#ff8040"), ("stylize.innerGlow", "#2a7b9d")] {
@@ -411,10 +413,11 @@ fn the_color_picker_of_an_effect_refuses_effects_that_changed() {
         let undo = undo_steps(&panel.app());
         let dialogs = panel.app().dialogs().unwrap();
         let params = json!({"dialog": picker.value().to_string()});
-        let refused = dialogs.with(|host| crate::dialogs::color_picker::check_confirm(&panel.app(), host, &params));
-        let reason = refused.expect_err("the effect is gone");
+        let refused = || dialogs.with(|host| crate::dialogs::color_picker::check_confirm(&panel.app(), host, &params));
+        let reason = refused().expect_err("the effect is gone");
+        assert_eq!(in_language(Lang::PSEUDO, refused), Err(reason.clone()), "{item:?}");
         assert_eq!(panel.app().picker_ids(), [picker], "{item:?}");
-        answer_color(&mut panel, picker, "#336699");
+        in_language(Lang::PSEUDO, || answer_color(&mut panel, picker, "#336699"));
         let app = panel.app();
         assert_eq!((app.ui.status.as_str(), undo_steps(&app)), (reason.as_str(), undo), "{item:?}");
         let left = node(&app).appearance.effects_at(item).unwrap()[0].params["color"].clone();

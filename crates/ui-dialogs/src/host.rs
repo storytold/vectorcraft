@@ -35,6 +35,10 @@ pub trait HeldHost {
 
     /// Cancels the held dialogs opened in another egui context than the app's current one.
     fn retire_other_contexts(&mut self);
+
+    /// What dialog `id` shows when the app refuses its OK: the reason `why`, which is in English, in the interface
+    /// language. A control request that waits for this OK is answered with `why` itself.
+    fn refusal(&mut self, id: DialogId, why: String) -> String;
 }
 
 /// An app that keeps a [`Record`] for each held dialog, whose callbacks take the app as `Self`.
@@ -66,7 +70,8 @@ impl<A: ?Sized> Default for HeldOptions<A> {
 /// Rolls back what a held dialog did, when it is cancelled.
 pub type Cancel<A = VectorcraftApp> = Box<dyn FnOnce(&mut A)>;
 
-/// What a held dialog's OK runs with its answer; an `Err` keeps the dialog open with the reason under its rows.
+/// What a held dialog's OK runs with its answer; an `Err` keeps the dialog open with the reason under its rows
+/// ([`HeldHost::refusal`]).
 pub type HeldOk<T, A = VectorcraftApp> = Box<dyn FnMut(&mut A, &T) -> Result<(), String>>;
 
 /// Runs one held dialog's pass; `Some(cancelled)` once the dialog is gone.
@@ -99,11 +104,12 @@ fn drain<A: Holds + ?Sized + 'static, D: HoldsOk>(
         }
         if let Some(answer) = host.with(|h| h.get_mut_by_id::<D>(id).and_then(D::take_ok)) {
             // The host's lock is released while `ok` runs: it may open dialogs.
-            let verdict = ok(app, &answer).map_err(Into::into);
+            let verdict = ok(app, &answer);
             // A callback can reopen the same key. Its old verdict cannot answer that opening.
             if app.reopened(id) {
                 return Some(false);
             }
+            let verdict = verdict.map_err(|why| app.refusal(id, why).into());
             host.with(|h| {
                 if h.open_serial(id) == Some(serial)
                     && let Some(d) = h.get_mut_by_id::<D>(id)

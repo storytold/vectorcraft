@@ -446,10 +446,24 @@ fn a_send_failure_warns_only_after_a_program_write_was_attempted() {
         assert!(result.is_err());
         assert_eq!(port.delivered > 0, !cancel_during_open);
         assert_eq!(control.progress().0, 0);
-        let (tell, done) = mpsc::channel();
-        let sending = Sending { control, done, thread: None, warnings: Vec::new(), file: None };
-        let closing = closed_while_sending(&sending);
-        assert_eq!(closing.contains("The cutter may still cut what it received."), !cancel_during_open, "{closing}");
+        let total = control.progress().1;
+        let sending_to = |control: &Arc<Control>| {
+            let (tell, done) = mpsc::channel();
+            (tell, Sending { control: Arc::clone(control), done, thread: None, warnings: Vec::new(), file: None })
+        };
+        // A send whose thread ended without an answer.
+        let (_, unanswered) = sending_to(&control);
+        let (tell, sending) = sending_to(&control);
+        // The status bar keeps the line in English, whatever language the interface has.
+        let closing = |sending: &Sending| crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || closed_while_sending(sending));
+        let may_cut = if cancel_during_open { String::new() } else { format!(" {MAY_STILL_CUT}") };
+        assert_eq!(closing(&unanswered), format!("Sending stopped with 0 of {total} bytes confirmed.{may_cut}"));
+        assert_eq!(closing(&sending), format!("Closing Cut asked the send to stop when 0 of {total} bytes had been confirmed.{may_cut}"));
+        tell.send(result.clone()).unwrap();
+        let error = result.clone().unwrap_err();
+        assert_eq!(closing(&sending), if cancel_during_open { error } else { format!("{error}.{may_cut}") });
+        tell.send(Ok(total)).unwrap();
+        assert_eq!(closing(&sending), format!("Sent {total} bytes."));
         tell.send(result).unwrap();
         app.cut_dialog.as_mut().unwrap().sending = Some(sending);
         show_sending(&mut app);

@@ -407,11 +407,10 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
         if let Err(e) = saved
             && e != "cancelled"
         {
-            let message = crate::i18n::message(crate::i18n::current(), &e);
             if unannounced {
-                announce(ctx, &message, Politeness::Polite);
+                announce(ctx, crate::i18n::msg(&e), Politeness::Polite);
             }
-            app.status(message);
+            app.status(e);
         }
     }
     if let Some(answer) = filed.ok {
@@ -424,7 +423,7 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
         };
         // A write that asks first (the save panel, or whether to replace the file the document was opened from) closes
         // the dialog as a written one does; the question stays open, as in production.
-        let answer = reply.map(|_| ()).map_err(|e| Label::from(crate::i18n::message(crate::i18n::current(), &e)));
+        let answer = reply.map(|_| ()).map_err(|e| Label::from(app.refusal(id, e)));
         dialogs.with(|host| {
             if let Some(d) = host.get_mut_by_id::<HostedPdfExport>(id) {
                 d.answer_ok(answer);

@@ -25333,9 +25333,12 @@ The UI commands `links.editOriginal` and
 Links panel found it, for example by name in the document's folder, and return its place as `path`; a stored path that
 is not followed is never opened. Edit Original is unavailable for missing links.
 Relink the file to make the action available. Both run only from the app's window, except Edit Original of
-a placed document, which opens in a tab. The same goes for `file.reveal`, which shows the document's own file in its folder. With the preference `editOriginalSystemDefaults` (Preferences ›
+a placed document, which opens in a tab. The same goes for `file.reveal`, which shows the document's own file in its folder.
+When the system reports within 10 seconds that it could not open or show the file, for example because no app opens the
+file type, the status bar says so (macOS and Linux). With the preference `editOriginalSystemDefaults` (Preferences ›
 File Handling › Use System Defaults for Edit Original, on by default) off, Edit Original opens a raster image in the app
-that made it, PhotoCraft, where it is installed, and anything else in the system's default app (#5236).
+that made it, PhotoCraft, where it is installed, and anything else in the system's default app (#5236). The status bar
+says nothing about an error that PhotoCraft or the chosen editor ends with later.
 The UI command `links.copyInfo {ids?}` (the panel menu's Copy Info) copies the file names of images and placed
 documents `ids` to the clipboard, one per line in the order given, and returns `{text, names}`. Without `ids` (or with
 `ids: null`, as for the other `ids` commands) it copies the selected ones, and the rows outside the layer tree picked in

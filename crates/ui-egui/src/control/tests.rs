@@ -1020,6 +1020,31 @@ fn a_held_confirm_replies_with_the_apps_answer() {
     assert!(app.held_confirms.is_empty(), "no confirm waits");
 }
 
+/// The reply to a refused confirm gives the reason in English, and the dialog shows it in the interface language.
+#[test]
+fn a_held_confirm_gives_the_reason_of_a_refusal_in_english() {
+    use crate::i18n::{Lang, in_language, message};
+    use craft::ui::dialog::{HeldOk, dialog_id};
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.session.add_document(vectorcraft_doc::Document::new(100.0, 100.0), Some("/drawings/card.vectorcraft".into()));
+    app.run("ui.packageDialog", json!({})).unwrap();
+    let id = dialog_id("package");
+    app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, id, "folder", json!(""))).unwrap();
+    let reason = "choose a location for the package";
+    for (method, params) in [("ui.dialog.confirm", json!({})), ("ui.dialog.set", json!({"fields": [], "action": "confirm"}))] {
+        let (req, reply) = ControlRequest::new(method, params);
+        tx.send(req).unwrap();
+        in_language(Lang::PSEUDO, || crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default()));
+        assert_eq!(reply.try_recv().ok(), Some(json!({"ok": false, "error": reason})), "{method}");
+        let Some(HeldOk::Refused(shown)) = app.dialogs().unwrap().with(|h| h.held_state(id)) else { panic!("{method}: the dialog keeps its OK") };
+        assert_eq!(shown.as_str(), message(Lang::PSEUDO, reason), "{method}");
+        assert_ne!(shown.as_str(), reason, "{method}");
+    }
+}
+
 /// A held confirm whose dialog closes before the app answers its OK replies with an error, and a second confirm
 /// sent while the first waits is refused without answering the first.
 #[test]

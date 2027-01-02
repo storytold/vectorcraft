@@ -1630,6 +1630,37 @@ fn a_package_waiting_for_its_save_checks_the_artwork_at_ok() {
     assert!(doc.svg_scripts.is_empty());
 }
 
+/// A package that resumes after a revert stores its refusal in English.
+#[test]
+fn a_package_waiting_for_its_save_reports_a_revert_in_english() {
+    let dir = Folder::new("waiting-reverted");
+    let mut app = saved(&dir);
+    let source = dir.path("card.vectorcraft");
+    let (finish, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    let saving = source.clone();
+    app.services.write_shared = Some(Arc::new(move |p: &str, bytes: &[u8]| {
+        if p == saving {
+            wait.lock().unwrap().recv().map_err(|e| e.to_string())?;
+        }
+        std::fs::write(p, bytes).map_err(|e| e.to_string())
+    }));
+    let on_disk = vectorcraft_format::save(&vectorcraft_doc::Document::new(100.0, 100.0), false);
+    std::fs::write(&source, on_disk).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    package_dialog(&mut app, &dir.path("out"));
+    assert!(press_ok(&mut app));
+    crate::io::save::wait_for_checks(&mut app);
+    answer_changed_file(&mut app, Some("proceed"));
+    assert!(!app.background.jobs.is_empty(), "the save is in progress");
+
+    app.session.execute("file.revert", &json!({"confirmed": true})).unwrap();
+    finish.send(()).unwrap();
+    crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || background::wait_all(&mut app));
+    assert_eq!(app.ui.status, "The document was reverted. Reopen this dialog to continue.");
+    assert!(!std::path::Path::new(&dir.path("out/card Folder")).exists());
+}
+
 /// A long list of fonts left out is cut short in the desktop's status line, so the status bar can
 /// still translate the line. The dialog names every font.
 #[test]

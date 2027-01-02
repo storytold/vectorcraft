@@ -127,6 +127,7 @@ impl Target {
         self.document_problem(app).is_none()
     }
 
+    /// Why the picked color can't be used in the active document, in English. `None` in the document that opened the picker.
     fn document_problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
         let (document, reverts) = match self {
             Self::Fill { document, reverts }
@@ -143,8 +144,8 @@ impl Target {
         match (app.session.active(), document) {
             (None, None) => None,
             (Some(st), Some(document)) if st.uid == document && st.reverts == reverts => None,
-            (Some(st), Some(document)) if st.uid == document => Some(tl!("The document was reverted. Reopen this dialog to continue.")),
-            _ => Some(tl!("The active document changed while the Color Picker was open")),
+            (Some(st), Some(document)) if st.uid == document => Some(tl_later!("The document was reverted. Reopen this dialog to continue.")),
+            _ => Some(tl_later!("The active document changed while the Color Picker was open")),
         }
     }
 
@@ -155,10 +156,12 @@ impl Target {
     /// range supplies a solid color or None while the object and row stay the same, or for one opened on
     /// selected characters when others are selected. It also goes for a stop or freeform point
     /// when another one took its index ([`stop_replaced`], [`point_replaced`]).
-    /// An artboard's picker has nothing to color once its artboard is gone.
+    /// An artboard's picker has nothing to color once its artboard is gone. The reason is in English.
     fn paint_row_problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
         let (stroke, owner, type_paths, characters, defaults_only) = match self {
-            Self::Artboard { artboard, .. } => return artboard_index(app, *artboard).is_none().then(|| tl!("This artboard was removed.")),
+            Self::Artboard { artboard, .. } => {
+                return artboard_index(app, *artboard).is_none().then_some(tl_later!("This artboard was removed."));
+            }
             Self::GradientStop { stroke, owner, type_paths, characters, defaults_only, .. } => {
                 (*stroke, *owner, type_paths, *characters, *defaults_only)
             }
@@ -191,7 +194,7 @@ impl Target {
             current_owner != owner || defaults_only != gradient_defaults_only(app, stroke, current_owner)
         };
         (character_color || moved || replaced || lost_added_point || type_paths.as_slice() != selected_type_paths(app))
-            .then(|| tl!("The gradient changed while the Color Picker was open. Reopen this dialog to continue."))
+            .then_some(tl_later!("The gradient changed while the Color Picker was open. Reopen this dialog to continue."))
     }
 }
 
@@ -1276,13 +1279,13 @@ pub(crate) fn check_confirm(app: &VectorcraftApp, host: &craft::ui::dialog::Dial
     if let Target::Answer { parent, key } = &open.target
         && let Some(reason) = answer_problem(host, *parent, key, open.row.as_ref())
     {
-        return Err(reason);
+        return Err(reason.to_owned());
     }
     if let Target::Answer { parent, key } = &open.target
         && super::revolve::LIGHT_PICKS.contains(&key.as_str())
         && (open.lights.is_none() || super::revolve::picked_lights(host, *parent, key) != open.lights)
     {
-        return Err(light_answer_refusal(open.lights.as_ref()));
+        return Err(light_answer_refusal(open.lights.as_ref()).to_owned());
     }
     if let Target::Panel { row, .. } = &open.target
         && let Some(problem) = open.target.document_problem(app).or_else(|| row.problem(app))
@@ -1292,28 +1295,26 @@ pub(crate) fn check_confirm(app: &VectorcraftApp, host: &craft::ui::dialog::Dial
     Ok(())
 }
 
-/// Why the dialog `parent` no longer takes a picked color for `key`: its Recolor Artwork row is not `row` any more, or
-/// the Effect Gallery layer that asked was deleted, replaced with the stack or took another filter. `None` while it
-/// takes the color.
-fn answer_problem(host: &craft::ui::dialog::DialogHost, parent: DialogId, key: &str, row: Option<&Value>) -> Option<String> {
+/// Why the dialog `parent` no longer takes a picked color for `key`, in English: its Recolor Artwork row is not `row` any
+/// more, or the Effect Gallery layer that asked was deleted, replaced with the stack or took another filter. `None` while
+/// it takes the color.
+fn answer_problem(host: &craft::ui::dialog::DialogHost, parent: DialogId, key: &str, row: Option<&Value>) -> Option<&'static str> {
     if row.is_some() && super::recolor::row_identity_in(host, parent, key).as_ref() != row {
-        return Some(rows_changed());
+        return Some(ROWS_CHANGED);
     }
     let gallery = host.get_by_id::<super::effect_gallery::EffectGalleryDialog>(parent)?;
-    (!gallery.takes_color()).then(|| tl!("The effect layer changed while the Color Picker was open").to_string())
+    (!gallery.takes_color()).then_some(tl_later!("The effect layer changed while the Color Picker was open"))
 }
 
-/// Why a picker's OK answers nothing over Recolor Artwork.
-pub(super) fn rows_changed() -> String {
-    tl!("The Recolor Artwork rows changed while the Color Picker was open").to_string()
-}
+/// Why a picker's OK answers nothing over Recolor Artwork, in English.
+pub(super) const ROWS_CHANGED: &str = tl_later!("The Recolor Artwork rows changed while the Color Picker was open");
 
-/// Why a picker's OK answers nothing over a 3D dialog.
-fn light_answer_refusal(opened: Option<&Value>) -> String {
+/// Why a picker's OK answers nothing over a 3D dialog, in English.
+fn light_answer_refusal(opened: Option<&Value>) -> &'static str {
     if opened.is_none() {
-        tl!("This light can't take a color.").to_string()
+        tl_later!("This light can't take a color.")
     } else {
-        tl!("The lights changed while the Color Picker was open. Open it again to continue.").to_string()
+        tl_later!("The lights changed while the Color Picker was open. Open it again to continue.")
     }
 }
 

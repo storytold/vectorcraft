@@ -1,15 +1,18 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-#[cfg(any(windows, test))]
+use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::time::{Duration, Instant};
 
 use craft::dialogs::ShowHook;
 use craft::dialogs::service::{ExtensionPolicy, FilePanels, FileService};
 use craft::host::Wake;
 use craft::platform::clipboard::ClipboardBackend;
 use craft::ui::runtime::pen::PenSource;
-use vectorcraft_ui_egui::OpenedFile;
 use vectorcraft_ui_egui::hang_beacon::{Activity, BEACON, Beacon};
+use vectorcraft_ui_egui::{LaunchEnd, Launches, OpenedFile};
 
 #[cfg(target_os = "macos")]
 use super::mac_tablet;
@@ -706,7 +709,6 @@ pub(crate) fn start_pen(window: &Parent) -> (Option<PenSource>, Option<WaylandPe
 #[test]
 fn a_dialog_that_is_slow_to_open_is_a_stall_on_macos_and_a_wait_for_the_user_elsewhere() {
     use super::hang_watch::{Event, STALL, Watch};
-    use std::time::Duration;
     use vectorcraft_ui_egui::hang_beacon::Stage;
 
     // What the watch finds during a show on `os` that lasts STALL, and the activity it reads then.
@@ -737,34 +739,195 @@ fn a_dialog_that_is_slow_to_open_is_a_stall_on_macos_and_a_wait_for_the_user_els
 }
 
 /// File → Show in Folder: select `path` in Finder / Explorer, or open its folder elsewhere.
-fn reveal(path: &str) -> Result<(), String> {
+fn reveal(path: &str, opener: &SystemOpener) -> Result<(), String> {
     explorer_safe(path)?;
-    spawn_detached(&mut reveal_command(path)).map(drop).map_err(|e| format!("can't show {path}: {e}"))
+    opener.hand_over(opener.number(), &mut reveal_command(path), path, |path, e| Err(format!("can't show {path}: {e}")))
+}
+
+/// Hands files and links to the system, and tells the app what becomes of them ([`Services::launches`]).
+#[derive(Clone)]
+pub(crate) struct SystemOpener {
+    count: Arc<AtomicU64>,
+    ended: Sender<LaunchEnd>,
+    wake: Wake,
+    /// An opener that still runs after this long has not failed.
+    most: Duration,
+}
+
+impl SystemOpener {
+    /// `wake` asks the window for the frame that shows an error → (the opener, what it tells the app).
+    pub(crate) fn new(wake: Wake) -> (Self, Launches) {
+        let (ended, taken) = channel();
+        let count = Arc::new(AtomicU64::new(0));
+        (Self { count: count.clone(), ended, wake, most: Duration::from_secs(10) }, Launches { count, ended: taken })
+    }
+
+    /// Counts one more file or link and returns its number.
+    fn number(&self) -> u64 {
+        self.count.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Tells the app that the system is done with the file or the link `launch`, and the error when it could not open or
+    /// show it.
+    fn end(&self, launch: u64, error: Option<String>) {
+        let failed = error.is_some();
+        // Nobody takes it once the app is closing.
+        let _ = self.ended.send(LaunchEnd { launch, error });
+        if failed {
+            self.wake.wake();
+        }
+    }
+
+    /// Starts `c`, which hands `path` to the system. `failed` makes the error out of the path and the reason. The error
+    /// of a `c` that does not start is returned, and the error that `c` ends with is told to the app ([`start_opener`]).
+    fn hand_over(&self, launch: u64, c: &mut Command, path: &str, failed: fn(&str, &str) -> Result<(), String>) -> Result<(), String> {
+        let (opener, late) = (self.clone(), path.to_owned());
+        let started = start_opener(c, self.most, move |end| {
+            opener.end(launch, end.or_else(|why| failed(&late, &why)).err());
+        });
+        started.or_else(|e| failed(path, &e.to_string()))
+    }
+}
+
+/// Starts `c`, a program that hands a file or a link to the system, without the caller waiting for it. Once `c` has
+/// ended, `ended` gets the reason of its failure ([`opened`]) on the thread that waited for it. xdg-open can run the app
+/// itself until the app is closed, so an error after `most` says nothing about the opening and counts as none. Explorer
+/// ends with an error status also when it opened the file, so on Windows `ended` runs at once, without an error.
+fn start_opener(c: &mut Command, most: Duration, ended: impl FnOnce(Result<(), String>) + Send + 'static) -> std::io::Result<()> {
+    if cfg!(windows) {
+        spawn_detached(c)?;
+        ended(Ok(()));
+        return Ok(());
+    }
+    // An app that xdg-open runs would keep writing to the pipe.
+    if cfg!(target_os = "macos") {
+        c.stderr(std::process::Stdio::piped());
+    }
+    let started = Instant::now();
+    let reaper = spawn_waited(c, move |child| {
+        let end = child.wait_with_output();
+        ended(match &end {
+            Ok(end) if started.elapsed() < most => opened(end),
+            Ok(_) => Ok(()),
+            Err(error) => {
+                log::warn!("could not wait for the system opener: {error}");
+                Ok(())
+            }
+        });
+        end.map(|end| end.status)
+    });
+    reaper.map(drop)
+}
+
+/// Whether the opener that ended with `end` opened its file, else the reason: what an exit code of xdg-open stands for,
+/// and for any other opener or code what it wrote to stderr or its exit status.
+fn opened(end: &std::process::Output) -> Result<(), String> {
+    let why = match end.status.code() {
+        Some(0) => return Ok(()),
+        Some(2) if XDG_OPEN => "it was not found",
+        Some(3) if XDG_OPEN => "no program that opens it was found",
+        Some(4) if XDG_OPEN => "the system could not open it",
+        _ => return Err(failure(end)),
+    };
+    Err(why.to_owned())
+}
+
+/// Whether files and links are opened by xdg-open.
+const XDG_OPEN: bool = cfg!(not(any(target_os = "macos", windows)));
+
+/// Why a process that ended with `end` failed: what it wrote to stderr, else its exit status.
+fn failure(end: &std::process::Output) -> String {
+    let why = String::from_utf8_lossy(&end.stderr);
+    let why = why.trim();
+    if why.is_empty() { end.status.to_string() } else { why.to_owned() }
+}
+
+/// An opener that starts and then ends with an error is reported with its path and the reason, and the window is asked
+/// for a frame. One that succeeds, or that ends once the wait is over, has no error.
+#[cfg(all(test, unix))]
+#[test]
+fn an_opener_that_ends_with_an_error_is_reported() {
+    let path = "/tmp/Poster.pdf";
+    // The error that the app gets once an opener that runs `script` and may take `most` has ended.
+    let heard = |script: &str, most: Duration| {
+        let (woken, wakes) = channel();
+        let (opener, launches) = SystemOpener::new(Wake::new(move || woken.send(()).unwrap()));
+        let opener = SystemOpener { most, ..opener };
+        opener.hand_over(opener.number(), Command::new("sh").args(["-c", script]), path, |path, e| Err(format!("can't open {path}: {e}"))).unwrap();
+        // The thread that waits for the program holds the last sender of a wake.
+        drop(opener);
+        let end = launches.ended.recv().expect("the app hears the end of every file");
+        assert_eq!(end.launch, launches.count.load(Ordering::Relaxed));
+        assert_eq!(wakes.recv().is_ok(), end.error.is_some(), "an error asks for a frame");
+        end.error
+    };
+    let said = |script: &str| heard(script, Duration::MAX);
+    let error = |why: &str| Some(format!("can't open {path}: {why}"));
+    assert_eq!(said("exit 0"), None);
+    assert_eq!(said("exit 1"), error("exit status: 1"));
+    for (code, why) in [(2, "it was not found"), (3, "no program that opens it was found"), (4, "the system could not open it")] {
+        let status = format!("exit status: {code}");
+        assert_eq!(said(&format!("exit {code}")), error(if XDG_OPEN { why } else { &status }));
+    }
+    let written = if XDG_OPEN { "exit status: 1" } else { "No application knows how to open it." };
+    assert_eq!(said("echo 'No application knows how to open it.' >&2; exit 1"), error(written));
+    assert_eq!(heard("exit 4", Duration::ZERO), None, "an app that xdg-open ran was closed later");
+}
+
+/// The error that an opener ends with is not reported on Windows, where Explorer ends with one also when it opened the
+/// file.
+#[cfg(all(test, windows))]
+#[test]
+fn an_opener_that_ends_with_an_error_is_not_reported_on_windows() {
+    let (opener, launches) = SystemOpener::new(Wake::none());
+    let mut c = Command::new("cmd");
+    opener.hand_over(opener.number(), c.args(["/C", "exit 1"]), "C:\\Poster.pdf", |path, e| Err(format!("can't open {path}: {e}"))).unwrap();
+    assert_eq!(launches.ended.recv(), Ok(LaunchEnd { launch: 1, error: None }));
+}
+
+/// An opener that does not start is an error at once, and the app gets no report of it as well. The next file has a number
+/// of its own.
+#[cfg(test)]
+#[test]
+fn an_opener_that_does_not_start_fails_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let why = Command::new(&missing).spawn().unwrap_err();
+    let (opener, launches) = SystemOpener::new(Wake::none());
+    for launch in [1, 2] {
+        let error = opener.hand_over(opener.number(), &mut Command::new(&missing), "/tmp/a.pdf", |path, e| Err(format!("can't open {path}: {e}")));
+        assert_eq!(error, Err(format!("can't open /tmp/a.pdf: {why}")));
+        assert_eq!(launches.count.load(Ordering::Relaxed), launch);
+    }
+    drop(opener);
+    assert_eq!(launches.ended.recv().ok(), None);
 }
 
 /// The thread that waits for a process [`spawn_detached`] started; it returns the exit status.
 pub(crate) type Reaper = std::thread::JoinHandle<std::io::Result<std::process::ExitStatus>>;
 
 /// Starts `c` without the caller waiting for it. On Windows dropping the `Child` closes its handle,
-/// so there is no reaper. Elsewhere a thread waits for the process, so it is reaped when it ends
-/// instead of staying a zombie until the app exits. The thread starts first, so a process is never
-/// started without a waiter.
-pub(crate) fn spawn_detached(c: &mut std::process::Command) -> std::io::Result<Option<Reaper>> {
-    #[cfg(windows)]
-    let started = c.spawn().map(|_| None);
-    #[cfg(not(windows))]
-    let started = {
-        let (send, receive) = std::sync::mpsc::channel::<std::process::Child>();
-        let reaper = std::thread::Builder::new().name("process reaper".into()).spawn(move || match receive.recv() {
-            Ok(mut child) => child.wait(),
-            Err(_) => Err(std::io::Error::other("the process did not start")),
-        })?;
-        let child = c.spawn()?;
-        // The reaper holds the receiver until it gets the child, so this send always arrives.
-        let _ = send.send(child);
-        Ok(Some(reaper))
-    };
-    started
+/// so there is no reaper. Elsewhere a thread waits for the process ([`spawn_waited`]).
+pub(crate) fn spawn_detached(c: &mut Command) -> std::io::Result<Option<Reaper>> {
+    if cfg!(windows) { c.spawn().map(|_| None) } else { spawn_waited(c, |mut child| child.wait()).map(Some) }
+}
+
+/// Starts `c` and gives it to `wait` on a thread of its own, so it is reaped when it ends instead of
+/// staying a zombie until the app exits. The thread starts first, so a process is never started
+/// without a waiter.
+fn spawn_waited(
+    c: &mut Command,
+    wait: impl FnOnce(std::process::Child) -> std::io::Result<std::process::ExitStatus> + Send + 'static,
+) -> std::io::Result<Reaper> {
+    let (send, receive) = channel::<std::process::Child>();
+    let reaper = std::thread::Builder::new().name("process reaper".into()).spawn(move || match receive.recv() {
+        Ok(child) => wait(child),
+        Err(_) => Err(std::io::Error::other("the process did not start")),
+    })?;
+    let child = c.spawn()?;
+    // The reaper holds the receiver until it gets the child, so this send always arrives.
+    let _ = send.send(child);
+    Ok(reaper)
 }
 
 /// Linux keeps `/proc/<pid>` in state `Z` for a process that ended until its parent waits for it.
@@ -821,41 +984,69 @@ fn open_file_url(url: &str) -> Result<(), String> {
 }
 
 /// Opens a link with the system's handler, without the caller waiting for it:
-/// `craft::platform::open::open_external` on macOS and Windows, xdg-open elsewhere ([`link_command`]).
-pub(crate) fn open_link(url: &str) -> Result<(), String> {
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        let mut c = link_command(url)?;
+/// `craft::platform::open::open_external` on Windows, the program of [`link_command`] elsewhere.
+/// `opener` tells the app the error that is returned, and the one that the program ends with.
+pub(crate) fn open_link(url: &str, opener: &SystemOpener) -> Result<(), String> {
+    let launch = opener.number();
+    #[cfg(not(windows))]
+    let handed = link_command(std::env::consts::OS, url).and_then(|mut c| {
         c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        spawn_detached(&mut c).map(drop).map_err(|e| format!("can't open {url}: {e}"))
-    }
-    #[cfg(any(target_os = "macos", windows))]
-    {
-        craft::platform::open::open_external(url)
+        opener.hand_over(launch, &mut c, url, |url, e| Err(format!("can't open {url}: {e}")))
+    });
+    #[cfg(windows)]
+    let handed = craft::platform::open::open_external(url).map_err(|e| format!("can't open {url}: {e}")).inspect(|()| opener.end(launch, None));
+    handed.inspect_err(|error| opener.end(launch, Some(error.clone())))
+}
+
+/// A link that is refused has one number, and the app gets its error once and is asked for one frame. No program starts for
+/// the links here: no system takes a NUL in an argument, and xdg-open gets no link that starts with `-`.
+#[cfg(test)]
+#[test]
+fn a_refused_link_has_one_launch_number_and_one_end() {
+    for url in XDG_OPEN.then_some("--help").into_iter().chain(["https://example.invalid/\0"]) {
+        let (woken, wakes) = channel();
+        let (opener, launches) = SystemOpener::new(Wake::new(move || woken.send(()).unwrap()));
+        let error = open_link(url, &opener).unwrap_err();
+        drop(opener);
+        assert_eq!(launches.count.load(Ordering::Relaxed), 1, "{url:?}");
+        assert_eq!(launches.ended.iter().collect::<Vec<_>>(), [LaunchEnd { launch: 1, error: Some(error) }], "{url:?}");
+        assert_eq!(wakes.iter().count(), 1, "{url:?}");
     }
 }
 
-/// xdg-open with `url` as its only argument, as `craft::platform::open::open_external` runs it.
-/// xdg-open stops with "unexpected option" at any argument that starts with `-`, so a URL that
-/// starts with `-` is refused. [`open_link`] starts it with [`spawn_detached`], which reaps the
-/// process when it ends; `open_external` does not wait for the process it starts.
-#[cfg(not(any(target_os = "macos", windows)))]
-fn link_command(url: &str) -> Result<std::process::Command, String> {
+/// The program that opens `url` on `os`, as `craft::platform::open::open_external` runs it: `open` on macOS, xdg-open
+/// elsewhere. xdg-open stops with "unexpected option" at any argument that starts with `-`, so a URL that starts with
+/// `-` is refused there, and `url` is its only argument.
+#[cfg(not(windows))]
+fn link_command(os: &str, url: &str) -> Result<Command, String> {
+    if os == "macos" {
+        let mut c = Command::new("open");
+        c.args(["--", url]);
+        return Ok(c);
+    }
     if url.starts_with('-') {
         return Err(format!("can't open {url}: it starts with '-'"));
     }
-    let mut c = std::process::Command::new("xdg-open");
+    let mut c = Command::new("xdg-open");
     c.arg(url);
     Ok(c)
 }
 
-#[cfg(all(test, not(any(target_os = "macos", windows))))]
+#[cfg(all(test, not(windows)))]
 #[test]
 fn xdg_open_gets_the_link_alone_and_never_an_option() {
-    let c = link_command("https://discord.gg/artcraft").unwrap();
+    let c = link_command("linux", "https://discord.gg/artcraft").unwrap();
     assert_eq!(c.get_program(), "xdg-open");
     assert_eq!(c.get_args().collect::<Vec<_>>(), ["https://discord.gg/artcraft"], "xdg-open refuses a `--` before the URL");
-    assert!(link_command("--help").is_err(), "xdg-open would read it as an option");
+    assert!(link_command("linux", "--help").is_err(), "xdg-open would read it as an option");
+}
+
+#[cfg(all(test, not(windows)))]
+#[test]
+fn open_gets_the_link_after_its_options_on_macos() {
+    let c = link_command("macos", "--help").unwrap();
+    assert_eq!(c.get_program(), "open");
+    assert_eq!(c.get_args().collect::<Vec<_>>(), ["--", "--help"]);
 }
 
 /// Read a whole file. A device or pipe may never end: only a regular file is read.
@@ -927,9 +1118,10 @@ fn write_new_file(path: &str, bytes: &[u8]) -> Result<bool, String> {
 }
 
 /// The host's services. File dialogs, the clipboard, URLs, the pen and the screen color picker are
-/// the framework's.
-pub(crate) fn services(window: Parent) -> Services {
+/// the framework's. `opener` hands files to the system, and the app takes what becomes of them from `launches`.
+pub(crate) fn services(window: Parent, opener: SystemOpener, launches: Launches) -> Services {
     let probe_window = window.clone();
+    let file_opener = opener.clone();
     let print = printing::SystemPrint::new(&window);
     #[cfg(unix)]
     let clipboard_offer = Some(clipboard::offer_capture(window.clone()));
@@ -972,11 +1164,12 @@ pub(crate) fn services(window: Parent) -> Services {
         stream_shared: Some(std::sync::Arc::new(|p: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
             fileio::write_file_with(p, fill).map_err(|e| e.to_string())
         })),
-        reveal: Some(Box::new(reveal)),
+        reveal: Some(Box::new(move |path| reveal(path, &opener))),
         // Edit Original, Show Package and View PDF after Saving use the file's system handler.
-        open_file: Some(Box::new(open_file)),
+        open_file: Some(Box::new(move |path| open_file(path, &file_opener))),
         // Show in Browser opens the file it wrote in the browser.
         open_file_url: Some(Box::new(open_file_url)),
+        launches: Some(launches),
         // Edit Original of a raster image with Use System Defaults for Edit Original off (#5236).
         open_in_photocraft: Some(Box::new(open_in_photocraft)),
         check_application: Some(Box::new(|p| check_app(std::path::Path::new(p)))),
@@ -1001,22 +1194,22 @@ fn explorer_safe(path: &str) -> Result<(), String> {
 }
 
 /// Edit Original, Show Package, View PDF after Saving: open `path` in the system's default app for it.
-fn open_file(path: &str) -> Result<(), String> {
+fn open_file(path: &str, opener: &SystemOpener) -> Result<(), String> {
     explorer_safe(path)?;
     #[cfg(windows)]
     let mut c = {
         use std::os::windows::process::CommandExt as _;
-        let mut c = std::process::Command::new("explorer");
+        let mut c = Command::new("explorer");
         c.raw_arg(format!("\"{}\"", path.replace('/', "\\")));
         c
     };
     #[cfg(target_os = "macos")]
-    let mut c = std::process::Command::new("open");
+    let mut c = Command::new("open");
     #[cfg(not(any(target_os = "macos", windows)))]
-    let mut c = std::process::Command::new("xdg-open");
+    let mut c = Command::new("xdg-open");
     #[cfg(not(windows))]
     c.arg(path);
-    spawn_detached(&mut c).map(drop).map_err(|e| format!("can't open {path}: {e}"))
+    opener.hand_over(opener.number(), &mut c, path, |path, e| Err(format!("can't open {path}: {e}")))
 }
 
 /// Edit Original with Preferences › File Handling › Use System Defaults for Edit Original off
@@ -1077,7 +1270,7 @@ fn launch_application(app: &std::path::Path, path: &str) -> Result<bool, String>
 /// that thread before `c` starts: when the system does not start it, `c` is not started either.
 #[cfg(any(target_os = "macos", all(test, unix)))]
 fn launch_within(c: &mut std::process::Command, most: std::time::Duration, reaper: std::thread::Builder) -> Result<(), String> {
-    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::sync::mpsc::RecvTimeoutError;
     let (send, receive) = channel::<std::process::Child>();
     let (tell, ended) = channel();
     reaper
@@ -1093,11 +1286,7 @@ fn launch_within(c: &mut std::process::Command, most: std::time::Duration, reape
     let _ = send.send(child);
     match ended.recv_timeout(most) {
         Ok(Ok(end)) if end.status.success() => Ok(()),
-        Ok(Ok(end)) => {
-            let why = String::from_utf8_lossy(&end.stderr);
-            let why = why.trim();
-            Err(if why.is_empty() { end.status.to_string() } else { why.to_string() })
-        }
+        Ok(Ok(end)) => Err(failure(&end)),
         Ok(Err(e)) => Err(e.to_string()),
         Err(RecvTimeoutError::Timeout) => Ok(()),
         Err(e @ RecvTimeoutError::Disconnected) => Err(e.to_string()),

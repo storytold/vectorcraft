@@ -1427,7 +1427,8 @@ fn a_picker_answer_skips_a_row_that_changed_while_it_was_open() {
     let mut swapped = field(&r, "rows");
     swapped.as_array_mut().unwrap().swap(0, 1);
     put(&mut r, "rows", swapped.clone());
-    let refused = check(&r).expect_err("ui.dialog.confirm refuses the stale answer");
+    // The reason is in English, whatever language the interface has.
+    let refused = crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || check(&r)).expect_err("ui.dialog.confirm refuses the stale answer");
     assert!(refused.contains("rows changed"), "{refused}");
     r.host(|host, ctx| host.confirm_by_id(ctx, id));
     r.settled();

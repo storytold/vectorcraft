@@ -729,7 +729,7 @@ fn ask_save(app: &mut VectorcraftApp, name: &str, filters: &[(&str, &[&str])], c
                 let source = app.session.active().and_then(|st| lossy_source(st, &Value::Null));
                 let write = move |app: &mut VectorcraftApp, path: &str| {
                     if let Some(drawing) = drawing {
-                        file_asks::return_to(app, drawing).map_err(|why| tl!(&why).to_owned())?;
+                        file_asks::return_to(app, drawing)?;
                     }
                     app.run(command, json!({"path": path}))
                 };
@@ -874,7 +874,8 @@ mod tests {
     }
 
     /// A file that only the writer finds at the picked name is kept until the replace question's OK, which saves from
-    /// the drawing the command was chosen in and refuses once that drawing closed.
+    /// the drawing the command was chosen in and refuses once that drawing closed. The status bar keeps the reason in
+    /// English whatever language the interface has.
     #[test]
     fn a_variables_save_asks_about_a_file_that_only_its_writer_finds() {
         use crate::tests::picks::{answer_replace, replace_asked, scripted};
@@ -898,7 +899,7 @@ mod tests {
                 }
                 // The drawing in front now has no variables, so the command would refuse it.
                 app.session.add_document(Document::new(80., 80.), None);
-                answer_replace(&mut app, proceed);
+                crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || answer_replace(&mut app, proceed));
                 let text = String::from_utf8(std::fs::read(&path).unwrap()).unwrap();
                 if proceed && !close {
                     assert!(text.contains("Alice"), "{name}: {}", app.ui.status);
