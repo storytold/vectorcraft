@@ -576,7 +576,7 @@ impl UndrawnInDefinitions {
         }
         held.retain(|id| !drawn.contains(id));
         let shows_more = |n: &Node| n.knockout == vectorcraft_doc::Knockout::On || !n.extras().symbol_overrides.is_empty();
-        if !held.is_empty() && (art.page_knockout || art.any_node(shows_more)) {
+        if !held.is_empty() && (art.layers.iter().any(|layer| art.in_knockout_page(layer.id)) || art.any_node(shows_more)) {
             held.clear();
         }
         held
