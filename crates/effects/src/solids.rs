@@ -39,11 +39,11 @@ pub use graphics::map_art::{
 use graphics::map_art::{MapArt, MapBudget, MapSource, MeshMaps, SolidEnds, SolidLayout};
 pub use graphics::{
     GRAPHICS, GraphicFrame, MAX_GRAPHICS, MappedGraphic, MeshGraphics, SymbolArt, graphic_symbols, mapped_graphics, mesh_graphics_art,
-    mesh_graphics_read, missing_symbol, takes_graphics, with_graphic, with_symbol_renamed,
+    mesh_graphics_read, missing_symbol, takes_graphics, with_graphic, with_symbol_renamed, with_symbols_renamed,
 };
 pub use graphics::{
     MAX_OFFSET as GRAPHIC_MAX_OFFSET, NOT_TAKEN as GRAPHICS_NOT_TAKEN, SCALE_RANGE as GRAPHIC_SCALE_RANGE, appearance_graphic_symbols,
-    fitting as graphic_fitting_scale, graphics_work, rename_appearance_graphic_symbol,
+    fitting as graphic_fitting_scale, graphics_work, rename_appearance_graphic_symbols,
 };
 pub use vectorcraft_three_d::SurfaceKind;
 

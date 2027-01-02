@@ -3,17 +3,20 @@
 //! document holding its patterns, drawn here from plain shapes ([`PATTERN_LIBRARIES`]).
 //! `swatch.library.add` copies a pattern into the document with its swatch.
 
-use std::collections::BTreeMap;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
 use craft_geom::{PathData, Point, Rect, SubPath, shapes};
+use vectorcraft_brush::Brush;
 use vectorcraft_color::{Color, Paint, Swatch, SwatchLibrary};
 use vectorcraft_doc::pattern::pattern_paint;
-use vectorcraft_doc::{Appearance, Document, Node, NodeId, PatternDef, TileType};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, PatternDef, Shared, TileType};
 
 use super::Result;
 use super::clipboard::Clipboard;
-use super::clipboard::resources::{Imported, SwatchChoices, same_definition};
+use super::clipboard::resources::{Gatherer, ImportCache, Imported, SwatchChoices, same_definition};
 use super::graph::tile_fits_art;
 use super::swatchlib::LibraryInfo;
 use super::textwrap::AddedWrap;
@@ -96,6 +99,44 @@ pub fn swatch_source(w: &Swatch) -> Option<Arc<Document>> {
 /// Swatches as (the swatch's name in a library, its name in a document).
 pub(crate) type SwatchNames = Vec<(String, String)>;
 
+/// Holds the library document that one command takes patterns from. All gathers share the resource indexes read
+/// from the document. The pattern copied last is kept with the resources its art uses.
+pub(crate) struct PatternSource<'a> {
+    lib: Gatherer<'a>,
+    /// The name of the pattern copied last, and its copy.
+    last: RefCell<Option<(String, Rc<Clipboard>)>>,
+}
+
+impl<'a> PatternSource<'a> {
+    /// For library document `lib`, whose brush library goes into `brushes` when a brush is used.
+    pub(crate) fn of(lib: &'a Document, brushes: &'a OnceCell<Vec<Brush>>) -> Self {
+        Self { lib: Gatherer::of(lib, brushes), last: RefCell::default() }
+    }
+
+    /// [`gather`] for pattern `name` of the library.
+    fn gathered(&self, name: &str) -> Rc<Clipboard> {
+        if let Some((last, gathered)) = &*self.last.borrow()
+            && last == name
+        {
+            return Rc::clone(gathered);
+        }
+        let gathered = Rc::new(self.lib.gather(vec![painted_with(name)]));
+        *self.last.borrow_mut() = Some((name.to_string(), Rc::clone(&gathered)));
+        gathered
+    }
+
+    /// The names in the library of the swatches that pattern `name` brings with its art.
+    pub(crate) fn brought_names(&self, name: &str) -> HashSet<String> {
+        self.gathered(name).swatches.iter().map(|w| w.name.clone()).collect()
+    }
+
+    /// The names in the library of the swatches and patterns that pattern `name` brings, itself included.
+    pub(crate) fn brought_resource_names(&self, name: &str) -> HashSet<String> {
+        let gathered = self.gathered(name);
+        gathered.swatches.iter().map(|w| &w.name).chain(gathered.patterns.iter().map(|p| &p.name)).cloned().collect()
+    }
+}
+
 /// Add pattern `name` of library `lib` to `d` with the resources its art uses, as pasting art
 /// painted with it does: the same pattern there already is used, and a name another pattern or
 /// swatch has gets a number → the pattern's name in `d`, and the swatches the import added for
@@ -105,18 +146,20 @@ pub(crate) type SwatchNames = Vec<(String, String)>;
 /// to Swatches adds such a color, so that the pattern keeps the library's colors. Those colors
 /// merge instead when that reuses a pattern of `d` that keeping them would add again
 /// ([`probe_import`]). A swatch that comes in under a numbered name skips the names in
-/// `reserved`. The import's warnings go to `warnings`, and `wrap` is shared by the imports of one
-/// command.
+/// `reserved`. The import's warnings go to `warnings`, and `known` and `wrap` are shared by the imports of
+/// one command into `d`.
 pub(crate) fn import(
     d: &mut Document,
-    lib: &Document,
+    lib: &PatternSource<'_>,
     name: &str,
     reserved: &Reserved,
+    known: &mut ImportCache,
     wrap: &mut AddedWrap,
     warnings: &mut Vec<String>,
 ) -> Result<(String, SwatchNames, SwatchNames)> {
-    let (mut imported, added, reused) = try_import(d, lib, name, reserved)?;
+    let (mut imported, added, reused) = try_import(d, lib, name, reserved, known)?;
     imported.lay_out_added(d, wrap);
+    known.laid_out(&imported);
     for warning in std::mem::take(&mut imported.warnings) {
         if !warnings.contains(&warning) {
             warnings.push(warning);
@@ -128,56 +171,60 @@ pub(crate) fn import(
 /// [`import`] for a copy of a document that shows what it would do, whose added art keeps its type
 /// without a layout ([`Clipboard::try_import_into`]) → what the import did, and the swatches as
 /// [`import`] lists them.
-pub(crate) fn try_import(d: &mut Document, lib: &Document, name: &str, reserved: &Reserved) -> Result<(Imported, SwatchNames, SwatchNames)> {
-    let gathered = gather(lib, name);
-    let had: std::collections::HashSet<String> = d.swatches_iter().map(|w| w.name.clone()).collect();
+pub(crate) fn try_import(
+    d: &mut Document,
+    lib: &PatternSource<'_>,
+    name: &str,
+    reserved: &Reserved,
+    known: &mut ImportCache,
+) -> Result<(Imported, SwatchNames, SwatchNames)> {
+    let gathered = lib.gathered(name);
+    let had = d.swatches.len();
     // Without a color to merge or a pattern to reuse, the document is not copied.
-    let imported = if !gathered.swatches.is_empty() && has_candidate(d, lib, name) {
-        let (_, probed, imported) = probe_import(d, lib, name, &gathered, reserved)?;
-        *d = probed;
-        imported
+    let def = lib.lib.pattern(name).filter(|def| !gathered.swatches.is_empty() && has_candidate(d, def, known));
+    let imported = if let Some(def) = def {
+        let probe = probe_import(d, def, &gathered, reserved, known)?;
+        *d = probe.doc;
+        if let Some(of_copy) = probe.known {
+            *known = of_copy;
+        }
+        probe.imported
     } else {
-        gathered.try_import_into(d, &SwatchChoices::add_all().reserving(reserved), false)?
+        gathered.try_import_with(d, &SwatchChoices::add_all().reserving(reserved), false, known)?
     };
     // The library's name of each swatch that has another name in the document.
-    let mut renamed: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    let mut renamed: HashMap<&str, &str> = HashMap::new();
     for r in imported.renamed.iter().filter(|r| r["kind"] == "swatch") {
         if let (Some(from), Some(to)) = (r["from"].as_str(), r["to"].as_str()) {
             renamed.entry(to).or_insert(from);
         }
     }
     let from = |to: &str| renamed.get(to).copied().unwrap_or(to).to_string();
-    let added = d
-        .swatches_iter()
-        .filter(|w| !had.contains(&w.name) && !matches!(w.paint, Paint::Pattern { .. }))
-        .map(|w| (from(&w.name), w.name.clone()))
-        .collect();
-    let reused = imported
-        .renamed
-        .iter()
-        .filter(|r| r["kind"] == "swatch")
-        .filter_map(|r| Some((r["from"].as_str()?.to_string(), r["to"].as_str()?.to_string())))
-        .filter(|(_, to)| had.contains(to))
-        .collect();
+    // The swatches an import adds go after the ungrouped ones, under names that no other swatch has.
+    let came = d.swatches.get(had..).unwrap_or_default();
+    let added = came.iter().filter(|w| !matches!(w.paint, Paint::Pattern { .. })).map(|w| (from(&w.name), w.name.clone())).collect();
+    let came: HashSet<&str> = came.iter().map(|w| w.name.as_str()).collect();
+    let mut reused = held_under_other_names(d, &imported, known);
+    reused.retain(|(_, to)| !came.contains(to.as_str()));
     Ok((imported, added, reused))
+}
+
+/// The swatches of `d` that `imported` lists under another name than they had: (the name they had, the name in `d`).
+/// `known` is of `d`.
+fn held_under_other_names(d: &Document, imported: &Imported, known: &mut ImportCache) -> SwatchNames {
+    let renamed = imported.renamed.iter().filter(|r| r["kind"] == "swatch");
+    let named = renamed.filter_map(|r| Some((r["from"].as_str()?, r["to"].as_str()?)));
+    named.filter(|(_, to)| known.swatch(d, to).is_some()).map(|(from, to)| (from.to_string(), to.to_string())).collect()
+}
+
+/// An object painted with pattern `name`.
+fn painted_with(name: &str) -> Node {
+    Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::basic(pattern_paint(name), Paint::None, 0.0))
 }
 
 /// Pattern `name` of `lib` with the resources its art uses, as an object painted with it is copied.
 pub(crate) fn gather(lib: &Document, name: &str) -> Clipboard {
-    let user = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::basic(pattern_paint(name), Paint::None, 0.0));
-    Clipboard::gather(lib, vec![user])
-}
-
-/// The names in `lib` of the swatches that pattern `name` of `lib` brings with its art.
-pub(crate) fn brought_names(lib: &Document, name: &str) -> std::collections::HashSet<String> {
-    gather(lib, name).swatches.into_iter().map(|w| w.name).collect()
-}
-
-/// The names in `lib` of the swatches and patterns that pattern `name` of `lib` brings, itself
-/// included.
-pub(crate) fn brought_resource_names(lib: &Document, name: &str) -> std::collections::HashSet<String> {
-    let gathered = gather(lib, name);
-    gathered.swatches.into_iter().map(|w| w.name).chain(gathered.patterns.into_iter().map(|p| p.name)).collect()
+    Clipboard::gather(lib, vec![painted_with(name)])
 }
 
 /// The name pattern `name` has in the document `imported` went into.
@@ -192,9 +239,15 @@ pub(crate) fn imported_name(imported: &Imported, name: &str) -> String {
 /// whose graphs draw with no design, is compared as [`existing_pattern`] does. One whose art uses
 /// other resources, such as a pattern it is painted with, is imported into a copy of `d` as
 /// [`probe_import`] does, so that those resources are compared too, with numbered names skipping
-/// `reserved`.
-pub(crate) fn present_pattern(d: &Document, lib: &Document, name: &str, reserved: &Reserved) -> Option<(String, SwatchNames)> {
-    let gathered = gather(lib, name);
+/// `reserved`. `known` is of `d`, for all the patterns looked for there.
+pub(crate) fn present_pattern(
+    d: &Document,
+    lib: &PatternSource<'_>,
+    name: &str,
+    reserved: &Reserved,
+    known: &mut ImportCache,
+) -> Option<(String, SwatchNames)> {
+    let (gathered, def) = (lib.gathered(name), lib.lib.pattern(name)?);
     let only_pattern = gathered.patterns.len() == 1
         && gathered.symbols.is_empty()
         && gathered.swatches.is_empty()
@@ -206,23 +259,17 @@ pub(crate) fn present_pattern(d: &Document, lib: &Document, name: &str, reserved
         && gathered.graph_designs.is_empty()
         && gathered.patterns.iter().flat_map(|p| &p.art).all(|a| super::graph::drawn_designs(a).is_empty());
     if only_pattern {
-        return existing_pattern(d, lib, name).map(|target| (target, vec![]));
+        return existing_pattern(d, lib.lib.source(), def, known).map(|target| (target, vec![]));
     }
     // Without a pattern to reuse, the document is not copied.
-    if !has_candidate(d, lib, name) {
+    if !has_candidate(d, def, known) {
         return None;
     }
-    let (_, _, imported) = probe_import(d, lib, name, &gathered, reserved).ok()?;
+    let Probe { imported, .. } = probe_import(d, def, &gathered, reserved, known).ok()?;
     if imported.added != 0 {
         return None;
     }
-    let took = imported
-        .renamed
-        .iter()
-        .filter(|r| r["kind"] == "swatch")
-        .filter_map(|r| Some((r["from"].as_str()?.to_string(), r["to"].as_str()?.to_string())))
-        .filter(|(_, to)| d.swatches_iter().any(|w| w.name == *to))
-        .collect();
+    let took = held_under_other_names(d, &imported, known);
     Some((imported_name(&imported, name), took))
 }
 
@@ -251,7 +298,7 @@ pub(crate) fn reuse_as(d: &Document, lib: &Document, name: &str, held: &str) -> 
     }
     let mut lib = lib.clone();
     rename_pattern(&mut lib, name, held);
-    let (_, _, imported) = probe_import(d, &lib, held, &gather(&lib, held), &Reserved::default()).ok()?;
+    let Probe { imported, .. } = probe_import(d, lib.pattern(held)?, &gather(&lib, held), &Reserved::default(), &mut ImportCache::default()).ok()?;
     (imported_name(&imported, held) == held).then_some(imported)
 }
 
@@ -269,42 +316,54 @@ pub(crate) fn is_name_or_copy(n: &str, name: &str) -> bool {
     n == name || n.strip_prefix(name).and_then(|r| r.strip_prefix(' ')).is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Whether `d` has a pattern that importing pattern `name` of `lib` can reuse: one under that name
+/// Whether `d` has a pattern that importing library pattern `def` can reuse: the first one under its name
 /// or a numbered copy of it with the same tile options, or a tile fitted to its art here ([`fits_here`]),
-/// and as many art objects.
-pub(crate) fn has_candidate(d: &Document, lib: &Document, name: &str) -> bool {
-    let Some(def) = lib.pattern(name) else { return false };
+/// and as many art objects. `known` is of `d`.
+pub(crate) fn has_candidate(d: &Document, def: &PatternDef, known: &mut ImportCache) -> bool {
     let same = |p: &PatternDef| same_options(p, def) || fits_here(d, p, def);
-    d.patterns.iter().any(|p| is_name_or_copy(&p.name, name) && p.art.len() == def.art.len() && same(p))
+    known.patterns_like(d, &def.name).into_iter().any(|p| p.art.len() == def.art.len() && same(p))
 }
 
-/// Import `gathered`, which paints with pattern `name` of `lib`, into a copy of `d` → the swatch
-/// choices used, the copy and what the import did. A global or spot color whose name `d` gives
-/// another color comes in under a free name (Add). Those colors merge instead when Add would add
-/// the pattern again while merging reuses a pattern of `d`: such a pattern has its art linked to
+/// The import of a library pattern into a copy of a document.
+pub(crate) struct Probe {
+    /// The swatch choices used.
+    pub(crate) choices: SwatchChoices,
+    /// The copy, with what the import added.
+    pub(crate) doc: Document,
+    /// What the import did.
+    pub(crate) imported: Imported,
+    /// Whether the library's pattern is one that the document has.
+    pub(crate) reused: bool,
+    /// What is known of [`Self::doc`]. `None` when the import left the copy's lists as they were, since what is
+    /// known of the document itself holds for the copy then.
+    known: Option<ImportCache>,
+}
+
+impl Probe {
+    /// Whether the library's pattern is one that the document has in its own colors.
+    fn merged(&self) -> bool {
+        self.reused && self.imported.merged != 0
+    }
+}
+
+/// Import `gathered`, which paints with library pattern `def`, into a copy of `d`. A global or spot color
+/// whose name `d` gives another color comes in under a free name (Add). Those colors merge instead when Add
+/// would add the pattern again while merging reuses a pattern of `d`: such a pattern has its art linked to
 /// the document's own colors of those names, as pasting with Merge, or adding it from a library
 /// before, leaves it. A swatch or pattern that comes in under a numbered name skips the names in
 /// `reserved` ([`SwatchChoices::reserving`]). When that changed a name and the pattern would come
 /// in again, or would be reused only by merging colors, an import that does not skip them is used
 /// if it reuses a pattern of `d` (one pasted there), without merging in the second case, and uses
 /// none of those names that `d` does not use, other than for the swatch a name is reserved for. The
-/// type of the art added to the copy is not laid out ([`Clipboard::try_import_into`]).
-pub(crate) fn probe_import(
-    d: &Document,
-    lib: &Document,
-    name: &str,
-    gathered: &Clipboard,
-    reserved: &Reserved,
-) -> Result<(SwatchChoices, Document, Imported)> {
-    let reused = |i: &Imported| d.pattern(&imported_name(i, name)).is_some();
-    let found = probe_skipping(d, lib, name, gathered, reserved)?;
+/// type of the art added to the copy is not laid out ([`Clipboard::try_import_into`]). `known` is of `d`.
+pub(crate) fn probe_import(d: &Document, def: &PatternDef, gathered: &Clipboard, reserved: &Reserved, known: &mut ImportCache) -> Result<Probe> {
+    let found = probe_skipping(d, def, gathered, reserved, known)?;
     // A reuse that merges colors gives the pattern the document's colors, so one that keeps the
     // library's is tried too.
-    let merged = |i: &Imported| reused(i) && i.merged != 0;
-    if found.2.reserved_named && (!reused(&found.2) || merged(&found.2)) && has_candidate(d, lib, name) {
-        let pasted = probe_skipping(d, lib, name, gathered, &Reserved::default())?;
-        let better = !reused(&found.2) || !merged(&pasted.2);
-        if reused(&pasted.2) && better && !takes_reserved(d, &pasted.1, &pasted.2, gathered, reserved) {
+    if found.imported.reserved_named && (!found.reused || found.merged()) && has_candidate(d, def, known) {
+        let pasted = probe_skipping(d, def, gathered, &Reserved::default(), known)?;
+        let better = !found.reused || !pasted.merged();
+        if pasted.reused && better && !takes_reserved(d, &pasted.doc, &pasted.imported, gathered, reserved) {
             return Ok(pasted);
         }
     }
@@ -328,52 +387,54 @@ fn takes_reserved(d: &Document, probed: &Document, imported: &Imported, gathered
     swatch || probed.patterns.iter().any(|p| !patterns.contains(p.name.as_str()) && reserved.contains_key(&p.name))
 }
 
-/// [`probe_import`] with numbered names skipping `reserved`.
-fn probe_skipping(
-    d: &Document,
-    lib: &Document,
-    name: &str,
-    gathered: &Clipboard,
-    reserved: &Reserved,
-) -> Result<(SwatchChoices, Document, Imported)> {
-    let reused = |i: &Imported| d.pattern(&imported_name(i, name)).is_some();
-    let (add, merge) = (SwatchChoices::add_all().reserving(reserved), SwatchChoices::default().reserving(reserved));
-    let mut with_add = d.clone();
-    let mut added = gathered.try_import_into(&mut with_add, &add, false)?;
-    if !reused(&added) && added.renamed.iter().any(|r| r["kind"] == "swatch") && has_candidate(d, lib, name) {
-        let mut merged = d.clone();
-        let mut found = gathered.try_import_into(&mut merged, &merge, false)?;
-        // Whether a reservation changed a name counts for either import.
-        found.reserved_named |= added.reserved_named;
-        if reused(&found) {
-            return Ok((merge, merged, found));
-        }
-        added.reserved_named |= found.reserved_named;
-    }
-    Ok((add, with_add, added))
+/// Import `gathered`, which paints with library pattern `def`, into a copy of `d` with `choices`. `known` is of
+/// `d`, and is empty after an import that failed or changed a list of the copy.
+fn into_copy(d: &Document, def: &PatternDef, gathered: &Clipboard, choices: SwatchChoices, known: &mut ImportCache) -> Result<Probe> {
+    let (mut doc, mut of_copy) = (d.clone(), std::mem::take(known));
+    let imported = gathered.try_import_with(&mut doc, &choices, false, &mut of_copy)?;
+    // The patterns that an import adds come after the document's own.
+    let place = of_copy.pattern_place(&doc, &imported_name(&imported, &def.name));
+    let reused = place.is_some_and(|place| place < d.patterns.len());
+    // An import that adds nothing can still give a graphic style of the copy the id that it lacks.
+    let same_lists = imported.added == 0 && Shared::ptr_eq(&doc.graphic_styles, &d.graphic_styles);
+    let of_copy = if same_lists {
+        *known = of_copy;
+        None
+    } else {
+        Some(of_copy)
+    };
+    Ok(Probe { choices, doc, imported, reused, known: of_copy })
 }
 
-/// The pattern of `d` that is pattern `name` of library `lib`: the same tile options and art
+/// [`probe_import`] with numbered names skipping `reserved`.
+fn probe_skipping(d: &Document, def: &PatternDef, gathered: &Clipboard, reserved: &Reserved, known: &mut ImportCache) -> Result<Probe> {
+    let mut added = into_copy(d, def, gathered, SwatchChoices::add_all().reserving(reserved), known)?;
+    if !added.reused && added.imported.renamed.iter().any(|r| r["kind"] == "swatch") && has_candidate(d, def, known) {
+        let mut merged = into_copy(d, def, gathered, SwatchChoices::default().reserving(reserved), known)?;
+        // Whether a reservation changed a name counts for either import.
+        merged.imported.reserved_named |= added.imported.reserved_named;
+        if merged.reused {
+            return Ok(merged);
+        }
+        added.imported.reserved_named |= merged.imported.reserved_named;
+    }
+    Ok(added)
+}
+
+/// The pattern of `d` that is pattern `def` of library `lib`: the same tile options and art
 /// (whatever ids the objects of each have), with symbol sets of the same densities, under that name or a
 /// numbered copy of it ("Polka Dots 2"), the name itself first.
 /// Of several patterns with one name the first counts, which is the one that name paints with. One whose tile
-/// is another because the document fitted it to its art ([`fits_here`]) comes last.
-pub(crate) fn existing_pattern(d: &Document, lib: &Document, name: &str) -> Option<String> {
-    let def = lib.pattern(name)?;
-    let copy = |n: &str| {
-        n == name || n.strip_prefix(name).and_then(|r| r.strip_prefix(' ')).is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
-    };
-    let mut named = std::collections::HashSet::new();
-    let firsts = d.patterns.iter().filter(|p| copy(&p.name) && named.insert(p.name.as_str()));
+/// is another because the document fitted it to its art ([`fits_here`]) comes last. `known` is of `d`.
+pub(crate) fn existing_pattern(d: &Document, lib: &Document, def: &PatternDef, known: &mut ImportCache) -> Option<String> {
     let densities = lib.set_densities_in(def.art.iter().map(|art| &**art));
     let same_sets = |p: &PatternDef| d.has_set_densities(p.art.iter().zip(&def.art).map(|(a, b)| (&**a, &**b)), &densities);
     let same = |p: &PatternDef| {
         let options = same_options(p, def);
         (options || may_fit_here(d, p, def)) && same_definition(&p.art, &def.art) && same_sets(p) && (options || tile_fits_art(d, p))
     };
-    let mut found: Vec<&PatternDef> = firsts.filter(|p| same(p)).collect();
-    found.sort_by_key(|p| (p.tile != def.tile, p.name != name));
-    found.first().map(|p| p.name.clone())
+    let found = known.patterns_like(d, &def.name).into_iter().filter(|p| same(p));
+    found.min_by_key(|p| p.tile != def.tile).map(|p| p.name.clone())
 }
 
 /// A pattern of `shapes` filled with black on the tile `w` × `h` from the origin (`tile_type`:
@@ -678,6 +739,70 @@ fn optical_effects(d: &mut Document) {
 mod tests {
     use super::*;
 
+    /// The name of the pattern of `d` that is pattern "Dots" of `lib`.
+    fn existing_dots(d: &Document, lib: &Document) -> Option<String> {
+        existing_pattern(d, lib, lib.pattern("Dots").unwrap(), &mut ImportCache::default())
+    }
+
+    /// An import tried on a copy of a document that has a graphic style without an id, as older files hold
+    /// them, gives the style of the copy an id. The next import into the document gives the style the same one.
+    #[test]
+    fn an_import_that_is_tried_takes_no_id_from_the_document() {
+        use vectorcraft_doc::GraphicStyle;
+        let look = Appearance::basic(Paint::solid(Color::gray(0.5)), Paint::None, 0.0);
+        let with_dots = |id: u32| {
+            let mut square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), look.clone());
+            square.extras_mut().graphic_style = (id != 0).then_some(id);
+            let mut d = Document::new(100.0, 100.0);
+            d.patterns.push(PatternDef::new("Dots", vec![Arc::new(square)]));
+            d.graphic_styles = vec![GraphicStyle { id, ..GraphicStyle::new("Gray", look.clone()) }].into();
+            d
+        };
+        let (mut d, lib) = (with_dots(0), with_dots(7));
+        let (def, gathered) = (lib.pattern("Dots").unwrap(), gather(&lib, "Dots"));
+        let mut known = ImportCache::default();
+        let probe = into_copy(&d, def, &gathered, SwatchChoices::add_all(), &mut known).unwrap();
+        assert_eq!((probe.imported.added, probe.reused, probe.doc.graphic_styles[0].id), (0, true, 1));
+        assert_eq!(d.graphic_styles[0].id, 0);
+        gathered.try_import_with(&mut d, &SwatchChoices::add_all(), false, &mut known).unwrap();
+        assert_eq!(d.graphic_styles[0].id, 1);
+    }
+
+    #[test]
+    fn a_rejected_probe_leaves_the_document_ready_for_the_next_import() {
+        use vectorcraft_doc::OpacityMask;
+        let mut d = Document::new(100.0, 100.0);
+        d.patterns.push(PatternDef::new("Dots", vec![]));
+        let before = d.clone();
+        let mut lib = Document::new(100.0, 100.0);
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art());
+        let mask_art = Node::group(NodeId(1), (2..501).map(|id| Arc::new(square(id))).collect());
+        let mask = Some(Box::new(OpacityMask::new(mask_art, true)));
+        let masked = (501..1003).map(|id| Arc::new(square(id).with_mask(mask.clone()))).collect();
+        lib.patterns.push(PatternDef::new("Over", masked));
+        lib.patterns.push(PatternDef::new("Dots", vec![Arc::new(square(1003))]));
+        let mut known = ImportCache::default();
+        assert_eq!(known.pattern_place(&d, "Dots"), Some(0));
+        let choices = SwatchChoices::add_all();
+        let Err(error) = into_copy(&d, lib.pattern("Over").unwrap(), &gather(&lib, "Over"), choices.clone(), &mut known) else {
+            panic!("the probe accepted too many copies of the mask");
+        };
+        assert!(error.to_string().contains("would hold too many objects"));
+        assert_eq!(d, before);
+
+        let dots = gather(&lib, "Dots");
+        let mut fresh = before;
+        for added in [true, false] {
+            let imported = dots.try_import_with(&mut d, &choices, false, &mut known).unwrap();
+            let expected = dots.try_import_into(&mut fresh, &choices, false).unwrap();
+            assert_eq!(imported_name(&imported, "Dots"), "Dots 2");
+            assert_eq!(imported_name(&imported, "Dots"), imported_name(&expected, "Dots"));
+            assert_eq!(imported.added, expected.added);
+            assert_eq!(imported.added != 0, added);
+            assert_eq!(d, fresh);
+        }
+    }
+
     #[test]
     fn plus_signed_suffix_is_not_a_copy_number() {
         let mut lib = Document::new(100.0, 100.0);
@@ -685,7 +810,7 @@ mod tests {
         for (other, expected) in [("Dots +2", None), ("Dots -2", None), ("Dots 2a", None), ("Dots ", None), ("Dots 2", Some("Dots 2"))] {
             let mut d = Document::new(100.0, 100.0);
             d.patterns.push(PatternDef::new(other, vec![]));
-            assert_eq!(existing_pattern(&d, &lib, "Dots").as_deref(), expected, "{other}");
+            assert_eq!(existing_dots(&d, &lib).as_deref(), expected, "{other}");
         }
     }
 
@@ -698,14 +823,14 @@ mod tests {
             d
         };
         let lib = with_square(3, 5.0);
-        assert_eq!(existing_pattern(&with_square(8, 5.0), &lib, "Dots").as_deref(), Some("Dots"));
-        assert_eq!(existing_pattern(&with_square(8, 6.0), &lib, "Dots"), None, "another square");
+        assert_eq!(existing_dots(&with_square(8, 5.0), &lib).as_deref(), Some("Dots"));
+        assert_eq!(existing_dots(&with_square(8, 6.0), &lib), None, "another square");
         // The name paints with the first pattern it has.
         let mut two = with_square(8, 6.0);
         two.patterns.extend(lib.patterns.iter().cloned());
-        assert_eq!(existing_pattern(&two, &lib, "Dots"), None, "the second of the name");
+        assert_eq!(existing_dots(&two, &lib), None, "the second of the name");
         two.patterns.reverse();
-        assert_eq!(existing_pattern(&two, &lib, "Dots").as_deref(), Some("Dots"), "the first of the name");
+        assert_eq!(existing_dots(&two, &lib).as_deref(), Some("Dots"), "the first of the name");
     }
 
     fn grit_doc() -> Document {

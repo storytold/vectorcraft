@@ -1344,7 +1344,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let (info, lib) = library_param(s, p, C)?;
     let mut names = recorded_names(p, C)?;
     names.extend(super::recorded_text(p, "name", C)?.map(str::to_string));
-    if let Some(n) = names.iter().find(|n| lib.brush(n).is_none()) {
+    let held: HashSet<&str> = lib.brushes.iter().map(|b| b.name.as_str()).collect();
+    if let Some(n) = names.iter().find(|n| !held.contains(n.as_str())) {
         return Err(bad(C, format!("no brush `{n}` in `{}`", lib.name)));
     }
     let mut picked: Vec<String> = if names.is_empty() { lib.brushes.iter().map(|b| b.name.clone()).collect() } else { names };
@@ -1364,17 +1365,14 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let st = s.doc()?;
     let before: HashSet<String> = brush::library(&st.doc).into_iter().map(|b| b.name).collect();
-    // A library brush's name in the document: its own, or the one the import gave it.
-    let target = |renamed: &[Value], n: &str| -> String {
-        let to = renamed.iter().find(|r| r["kind"] == "brush" && r["from"] == n).and_then(|r| r["to"].as_str());
-        to.unwrap_or(n).to_string()
-    };
     // Where the brushes land, worked out on a copy that the edit then installs: nothing to add and
     // nothing to apply is no edit, and a click that only applies brushes the document has is
     // named for that.
     let mut probe = (*st.doc).clone();
     let imported = clip.import_into(&mut probe, &choices, false)?;
-    let doc_names: Vec<String> = picked.iter().map(|n| target(&imported.renamed, n)).collect();
+    // A library brush's name in the document: its own, or the one the import gave it.
+    let renamed = imported.names_of("brush");
+    let doc_names: Vec<String> = picked.iter().map(|n| renamed.get(n.as_str()).map_or_else(|| n.clone(), |to| to.to_string())).collect();
     let paths = if apply { brush_targets(&st.doc, &roots(s, p)?) } else { vec![] };
     let look = brush_stroke(s);
     if imported.added > 0 || !paths.is_empty() {

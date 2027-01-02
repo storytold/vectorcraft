@@ -587,7 +587,7 @@ impl<'a> Writer<'a> {
     /// Warn when the live guides cut reshaped art whose effects are applied before placement.
     fn warn_sliced_effects(&mut self, symbol: &str, art: &Node, map: Option<NineSliceMap>, live: &Document) {
         let Some(map) = map else { return };
-        let Some(source) = self.live.symbols.iter().find(|s| s.name == symbol) else { return };
+        let Some(source) = self.live_lookup.symbol(self.live, symbol) else { return };
         let mut kept = HashMap::new();
         note_kept_shapes(&source.art, false, &mut kept);
         if kept.values().any(|k| !k) && cut_by_guides(art, map, live, &kept) {
@@ -610,8 +610,7 @@ impl<'a> Writer<'a> {
         if !self.symbols_live {
             return None;
         }
-        let doc = self.live;
-        let live = &doc.symbols.iter().find(|s| s.name == symbol)?.art;
+        let live = &self.live_lookup.symbol(self.live, symbol)?.art;
         if !(sliced && bakes_more_than_type(live)) && symbols::names_same_parts(live, art, &n.extras().symbol_overrides) {
             return None;
         }
@@ -633,8 +632,7 @@ impl<'a> Writer<'a> {
             self.warn(SYMBOL_SIZE_EFFECTS);
             return None;
         }
-        let doc = self.live;
-        doc.symbols.iter().find(|s| s.name == symbol).map(|s| &s.art)
+        self.live_lookup.symbol(self.live, symbol).map(|s| &s.art)
     }
 
     /// Warn when `xf` does more than move the art of `symbol`, whose effects can't be applied there.

@@ -2216,7 +2216,9 @@ fn a_pasted_template_repeaters_source_keeps_its_own_name() {
             s.execute("symbol.options", &json!({"name": "Card", "newName": "Badge"})).unwrap();
             let NodeKind::Repeat(spec) = node(&s, pasted).kind else { panic!("a Repeater") };
             let doc = &s.doc().unwrap().doc;
-            let name = |n: &std::sync::Arc<Node>| vectorcraft_doc::repeater_template::template_name_in(n, Some(doc)) == Some(own.unwrap_or("Badge"));
+            let name = |n: &std::sync::Arc<Node>| {
+                vectorcraft_doc::repeater_template::template_name_in(n, |symbol| doc.base_symbol(symbol)) == Some(own.unwrap_or("Badge"))
+            };
             assert!(spec.source.iter().any(name), "{what}");
             // The area takes the new name with the source that fills it by its symbol's.
             assert_eq!(spec.transforms(Some(doc)).len(), copies, "{what}");

@@ -5700,6 +5700,39 @@ fn a_template_repeater_keeps_copies_of_an_unnamed_symbol_instance() {
     }
 }
 
+/// Many unnamed sources of a Template Repeater that each draw a variant of one symbol take its name, with one
+/// read of the document's symbols.
+#[test]
+fn many_template_sources_are_named_with_one_read_of_the_symbols() {
+    use vectorcraft_doc::repeater::RepeaterGeometry;
+    use vectorcraft_doc::{SymbolVariant, symbols_read};
+
+    const COUNT: usize = 100;
+    let mut doc = Document::new(100.0, 100.0);
+    let art = Arc::new(Node::group(doc.alloc_id(), vec![]));
+    let mut sources = vec![];
+    for i in 0..COUNT {
+        let name = format!("Card {i}");
+        doc.symbols.push(Symbol { name: name.clone(), art: art.clone(), dynamic: true });
+        doc.set_symbol_variant(&name, Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+        sources.push(Arc::new(Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY })));
+    }
+    // The base symbol is the last one, so that a search for it passes all the others.
+    doc.symbols.push(Symbol { name: "Card".into(), art, dynamic: true });
+    let boundary = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0)), Paint::None, Paint::None);
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(sources, Arc::new(boundary));
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.geometry = RepeaterGeometry::Template;
+    let mut repeater = Arc::new(Node::new(doc.alloc_id(), NodeKind::Repeat(spec)));
+    let before = symbols_read();
+    name_template_sources_in(&mut repeater, &doc.symbol_boxes());
+    let (read, held) = (symbols_read() - before, doc.symbols.len());
+    assert!(read <= held, "{read} symbols read, {held} in the document");
+    let NodeKind::Repeat(spec) = &repeater.kind else { panic!("a Repeater") };
+    let names: Vec<Option<&str>> = spec.repeated().iter().map(|source| source.name.as_deref()).collect();
+    assert_eq!(names, vec![Some("Card"); COUNT]);
+}
+
 /// The smallest allowance that `fits`, up to that of a few Repeaters.
 fn least_room(fits: impl Fn(usize) -> bool) -> usize {
     let (mut short, mut room) = (0, 1 << 15);

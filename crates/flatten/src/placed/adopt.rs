@@ -427,20 +427,21 @@ fn clear_layout_caches(art: &mut Node) {
 }
 
 /// The art `ours` of a definition of `dst`, with the names that art to place has already got for the sources
-/// of its Template Repeaters that draw a variant ([`crate::placed::symbols::fit`]).
-fn named(dst: &Document, ours: &[Arc<Node>]) -> Vec<Arc<Node>> {
+/// of its Template Repeaters that draw a variant ([`crate::placed::symbols::fit`]). `variants` are those of
+/// `dst`.
+fn named(dst: &Document, variants: &VariantLookup, ours: &[Arc<Node>]) -> Vec<Arc<Node>> {
     let mut ours = ours.to_vec();
     let mut masks = ChangedMasks::default();
     for n in &mut ours {
-        name_template_sources_in_with(n, &|name| dst.variant_base(name), &mut masks);
+        name_template_sources_in_with(n, &|name| variants.base(dst, name), &mut masks);
     }
     ours
 }
 
 /// Is the definition art `ours` of `dst` the art `theirs` to place, whatever ids they have
-/// ([`canon_linked`]), with the names that [`named`] gives `ours`? Both are compared as [`settled`]
-/// with `limit` gives them, and with the densities of their symbol sets ([`same_densities`]).
-fn same_art(dst: &Document, docs: [&Document; 2], ours: &[Arc<Node>], theirs: &[Arc<Node>], limit: usize) -> bool {
+/// ([`canon_linked`]), with the names that [`named`] gives `ours` by `variants`? Both are compared as
+/// [`settled`] with `limit` gives them, and with the densities of their symbol sets ([`same_densities`]).
+fn same_art(dst: &Document, variants: &VariantLookup, docs: [&Document; 2], ours: &[Arc<Node>], theirs: &[Arc<Node>], limit: usize) -> bool {
     if ours.len() != theirs.len() {
         return false;
     }
@@ -449,7 +450,7 @@ fn same_art(dst: &Document, docs: [&Document; 2], ours: &[Arc<Node>], theirs: &[
         settled(parts, &mut remaining)
     };
     let (ours, theirs) = (settle(ours), settle(theirs));
-    canon_linked(dst, &named(dst, &ours)).same(&canon_linked(dst, &theirs)) && same_densities(docs, &ours, &theirs)
+    canon_linked(dst, &named(dst, variants, &ours)).same(&canon_linked(dst, &theirs)) && same_densities(docs, &ours, &theirs)
 }
 
 /// Do the symbol sets of `ours`, art of the first of `docs`, have the Symbol Set Densities that the second
@@ -476,11 +477,12 @@ fn symbol_limit(dynamic: bool) -> usize {
 /// Do symbol `ours` of `dst` and symbol `theirs` to place draw the same, with their connectors
 /// attached to the same objects of the art, whatever ids it has ([`same_art`])? `ours` can also be what
 /// `theirs` became when it joined `dst` before, with its moves in the values of its effects
-/// ([`plain_transforms`]). `docs` are the documents that hold `ours` and `theirs`.
-fn same_symbol(dst: &Document, docs: [&Document; 2], ours: &Symbol, theirs: &Symbol) -> bool {
+/// ([`plain_transforms`]). `variants` are those of `dst`, and `docs` are the documents that hold `ours` and
+/// `theirs`.
+fn same_symbol(dst: &Document, variants: &VariantLookup, docs: [&Document; 2], ours: &Symbol, theirs: &Symbol) -> bool {
     let Symbol { name, art, dynamic } = ours;
     let limit = symbol_limit(*dynamic);
-    let same = |theirs: &Arc<Node>| same_art(dst, docs, std::slice::from_ref(art), std::slice::from_ref(theirs), limit);
+    let same = |theirs: &Arc<Node>| same_art(dst, variants, docs, std::slice::from_ref(art), std::slice::from_ref(theirs), limit);
     let same_when_joined = || {
         let mut remaining = limit;
         let mut joined = settled_one(&theirs.art, &mut remaining);
@@ -512,20 +514,21 @@ fn adopted_variant(doc: &Document, variants: &VariantLookup, symbol: &Symbol) ->
 }
 
 /// Do pattern `ours` of `dst` and pattern `theirs` to place draw the same, with their connectors
-/// attached to the same objects of the art, whatever ids it has ([`same_art`])? `docs` are the documents
-/// that hold `ours` and `theirs`.
-fn same_pattern(dst: &Document, docs: [&Document; 2], ours: &PatternDef, theirs: &PatternDef) -> bool {
+/// attached to the same objects of the art, whatever ids it has ([`same_art`])? `variants` are those of
+/// `dst`, and `docs` are the documents that hold `ours` and `theirs`.
+fn same_pattern(dst: &Document, variants: &VariantLookup, docs: [&Document; 2], ours: &PatternDef, theirs: &PatternDef) -> bool {
     let bare = |p: &PatternDef| PatternDef { art: vec![], ..p.clone() };
-    bare(ours) == bare(theirs) && same_art(dst, docs, &ours.art, &theirs.art, vectorcraft_doc::live::max_generated())
+    bare(ours) == bare(theirs) && same_art(dst, variants, docs, &ours.art, &theirs.art, vectorcraft_doc::live::max_generated())
 }
 
 /// Is brush `ours` of `dst` brush `theirs` to place, once its art has the names that `theirs` has
 /// got ([`named`]), whatever ids the art has ([`same_brush_art`]), with symbol sets of the same densities
-/// ([`same_densities`])? `docs` are the documents that hold `ours` and `theirs`.
-fn same_brush(dst: &Document, docs: [&Document; 2], ours: &Brush, theirs: &Brush) -> bool {
+/// ([`same_densities`])? `variants` are those of `dst`, and `docs` are the documents that hold `ours` and
+/// `theirs`.
+fn same_brush(dst: &Document, variants: &VariantLookup, docs: [&Document; 2], ours: &Brush, theirs: &Brush) -> bool {
     let ((ours, our_art), (theirs, their_art)) = (ours.apart(), theirs.apart());
     ours == theirs
-        && (same_art_exactly(&named(dst, &our_art), &their_art) || same_brush_art(dst, &our_art, &their_art))
+        && (same_art_exactly(&named(dst, variants, &our_art), &their_art) || same_brush_art(dst, variants, &our_art, &their_art))
         && same_densities(docs, &our_art, &their_art)
 }
 
@@ -538,8 +541,8 @@ fn same_brush_seed(a: &Document, a_name: &str, b: &Document, b_name: &str, brush
 /// Is `ours`, the pieces of art of a brush of `dst`, the art `theirs` of a brush to place, whatever ids they
 /// have ([`canon`])? A brush of `dst` keeps the file's ids but those of its symbol sets, and random Transform
 /// effects draw by the ids, so both are compared with the values they give ([`settled_to_compare`]).
-fn same_brush_art(dst: &Document, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
-    ours.len() == theirs.len() && canon_own_brush_art(dst, ours).same(&canon_brush_art(dst, theirs))
+fn same_brush_art(dst: &Document, variants: &VariantLookup, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
+    ours.len() == theirs.len() && canon_own_brush_art(dst, variants, ours).same(&canon_brush_art(dst, theirs))
 }
 
 /// The pieces of art of a brush to place, to compare in [`same_brush_art`].
@@ -547,9 +550,9 @@ fn canon_brush_art(dst: &Document, theirs: &[Arc<Node>]) -> ArtTrees {
     canon(dst, &settled_to_compare(theirs, &|_| false))
 }
 
-/// The pieces of art of a brush of `dst`, to compare in [`same_brush_art`].
-fn canon_own_brush_art(dst: &Document, ours: &[Arc<Node>]) -> ArtTrees {
-    canon(dst, &named(dst, &settled_to_compare(ours, &|_| false)))
+/// The pieces of art of a brush of `dst`, whose variants are `variants`, to compare in [`same_brush_art`].
+fn canon_own_brush_art(dst: &Document, variants: &VariantLookup, ours: &[Arc<Node>]) -> ArtTrees {
+    canon(dst, &named(dst, variants, &settled_to_compare(ours, &|_| false)))
 }
 
 /// Do graph designs `a` and `b` draw the same, with their connectors attached to the same objects of
@@ -1096,7 +1099,7 @@ fn reusable_name(
                 let mut normalized = candidate.clone();
                 normalized.name = incoming.name.clone();
                 adopted_variant(dst, &held.variants, candidate).as_deref() == variant.as_ref()
-                    && same_symbol(dst, [dst, src], &normalized, &incoming)
+                    && same_symbol(dst, &held.variants, [dst, src], &normalized, &incoming)
                     && SymbolOptions::of(dst, &candidate.name) == SymbolOptions::of(src, &source.name)
             })
         }
@@ -1108,7 +1111,7 @@ fn reusable_name(
             held.patterns.matching(&key.1, &key.1, only, |candidate| {
                 let mut normalized = candidate.clone();
                 normalized.name = incoming.name.clone();
-                same_pattern(dst, [dst, src], &normalized, &incoming)
+                same_pattern(dst, &held.variants, [dst, src], &normalized, &incoming)
             })
         }
         ResourceKind::Brush => {
@@ -1125,7 +1128,7 @@ fn reusable_name(
                 normalized == incoming
                     && same_brush_seed(dst, &candidate.name, src, &key.1, &incoming)
                     && own.len() == art.len()
-                    && canon_own_brush_art(dst, &own).same(theirs.get_or_init(|| canon_brush_art(dst, &art)))
+                    && canon_own_brush_art(dst, &held.variants, &own).same(theirs.get_or_init(|| canon_brush_art(dst, &art)))
                     && same_densities([dst, src], &own, &art)
             })
         }
@@ -2218,7 +2221,7 @@ pub fn adopt_among(
         |name| unmet().symbols.contains(name),
         |a, b| {
             adopted_variant(dst, &destination_variants, a).as_deref() == used.variants.get(&b.name).map(Arc::as_ref)
-                && same_symbol(dst, [dst, src], a, b)
+                && same_symbol(dst, &destination_variants, [dst, src], a, b)
                 && SymbolOptions::of(dst, &a.name) == SymbolOptions::of(src, &b.name)
         },
     );
@@ -2228,7 +2231,7 @@ pub fn adopt_among(
         &src_patterns,
         &dst_patterns,
         |name| unmet().patterns.contains(name),
-        |a, b| same_pattern(dst, [dst, src], a, b),
+        |a, b| same_pattern(dst, &destination_variants, [dst, src], a, b),
     );
     // A brush whose art uses a resource that moves to another name isn't the document's brush of
     // that name, whatever it looks like.
@@ -2256,7 +2259,7 @@ pub fn adopt_among(
         &src_named_brushes,
         &dst_named_brushes,
         |name| unmet().brushes.contains(name),
-        |a, b| same_brush_seed(dst, &a.name, src, &b.name, b) && same_brush(dst, [dst, src], a, b) && !moves_art(b),
+        |a, b| same_brush_seed(dst, &a.name, src, &b.name, b) && same_brush(dst, &destination_variants, [dst, src], a, b) && !moves_art(b),
     );
     // The document's graph designs are shared here, and the loop below copies those that draw
     // otherwise. A graph that names a design its file lacks draws without one: it lets go of the
@@ -2516,15 +2519,15 @@ pub fn take_file_names(dst: &Document, src: &mut Document, nodes: &mut [Node]) {
     // An image under a key made from its bytes is the one that a file lacking it names by that key.
     let holds_image = |k: &str| src.images.get(k).is_some_and(|blob| k.starts_with(RESOURCE_PREFIX) || blob.content_key() != k);
     let images = file_names(&used.images, |k| of_file(k, dst.images.contains_key(k)), holds_image, |a, b| src.images.get(a) == src.images.get(b));
-    let symbol = |name: &str| src.symbols.iter().find(|s| s.name == name);
+    let (own, placed) = (VariantLookup::default(), VariantLookup::default());
     let symbols = file_names(
         &used.symbols,
-        |k| of_file(k, dst.symbols.iter().any(|s| s.name == k)),
-        |k| symbol(k).is_some(),
+        |k| of_file(k, own.place(dst, k).is_some()),
+        |k| placed.place(src, k).is_some(),
         |a, b| {
-            symbol(a).zip(symbol(b)).is_some_and(|(x, y)| {
+            placed.symbol(src, a).zip(placed.symbol(src, b)).is_some_and(|(x, y)| {
                 let named = Symbol { name: y.name.clone(), ..x.clone() };
-                same_symbol(dst, [src, src], &named, y) && SymbolOptions::of(src, a) == SymbolOptions::of(src, b)
+                same_symbol(dst, &own, [src, src], &named, y) && SymbolOptions::of(src, a) == SymbolOptions::of(src, b)
             })
         },
     );
@@ -2534,7 +2537,7 @@ pub fn take_file_names(dst: &Document, src: &mut Document, nodes: &mut [Node]) {
         |k| src.pattern(k).is_some(),
         |a, b| {
             let named = |x: &PatternDef, y: &PatternDef| PatternDef { name: y.name.clone(), ..x.clone() };
-            src.pattern(a).zip(src.pattern(b)).is_some_and(|(x, y)| same_pattern(dst, [src, src], &named(x, y), y))
+            src.pattern(a).zip(src.pattern(b)).is_some_and(|(x, y)| same_pattern(dst, &own, [src, src], &named(x, y), y))
         },
     );
     let brush = |name: &str| library.iter().find(|b| b.name == name);
@@ -2544,7 +2547,7 @@ pub fn take_file_names(dst: &Document, src: &mut Document, nodes: &mut [Node]) {
         |k| brush(k).is_some(),
         |a, b| {
             brush(a).zip(brush(b)).is_some_and(|(x, y)| {
-                same_brush_seed(src, a, src, b, x) && same_brush(dst, [src, src], &Brush { name: y.name.clone(), ..x.clone() }, y)
+                same_brush_seed(src, a, src, b, x) && same_brush(dst, &own, [src, src], &Brush { name: y.name.clone(), ..x.clone() }, y)
             })
         },
     );
@@ -2569,7 +2572,7 @@ pub fn take_file_names(dst: &Document, src: &mut Document, nodes: &mut [Node]) {
     }
     let (mut new_symbols, mut new_options) = (vec![], vec![]);
     for (old, new) in copies(&symbols) {
-        let Some(mut def) = symbol(old).cloned() else { continue };
+        let Some(mut def) = placed.symbol(src, old).cloned() else { continue };
         def.name = new.to_owned();
         refs(Arc::make_mut(&mut def.art), &mut masks, &mut rename);
         new_symbols.push(def);
@@ -4954,6 +4957,41 @@ mod naming_tests {
                 }
             }
         }
+    }
+
+    /// The unnamed sources of many Template Repeaters that each draw a variant of one symbol take its name, to be
+    /// compared, with one read of the document's symbols.
+    #[test]
+    fn many_repeaters_of_variants_are_named_with_one_read_of_the_symbols() {
+        use vectorcraft_doc::repeater::RepeaterGeometry;
+        use vectorcraft_doc::{RepeatKind, RepeatSpec, SymbolVariant, symbols_read};
+
+        let boundary = Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default()));
+        let art = Arc::new(Node::group(NodeId(1), vec![]));
+        let mut d = Document::new(10.0, 10.0);
+        let mut repeaters = vec![];
+        for i in 0..COUNT {
+            let name = format!("Card {i}");
+            d.symbols.push(Symbol { name: name.clone(), art: art.clone(), dynamic: true });
+            d.set_symbol_variant(&name, Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+            let mut spec = RepeatSpec::repeater(vec![Arc::new(instance(&name))], boundary.clone());
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+            grid.geometry = RepeaterGeometry::Template;
+            repeaters.push(Arc::new(Node::new(NodeId(3), NodeKind::Repeat(spec))));
+        }
+        // The base symbol is the last one, so that a search for it passes all the others.
+        d.symbols.push(Symbol { name: "Card".into(), art, dynamic: true });
+        let variants = VariantLookup::default();
+        let before = symbols_read();
+        let mut names = vec![];
+        for repeater in &repeaters {
+            let art = named(&d, &variants, std::slice::from_ref(repeater));
+            let NodeKind::Repeat(spec) = &art[0].kind else { panic!("a Repeater") };
+            names.push(spec.source[0].name.clone());
+        }
+        let (read, held) = (symbols_read() - before, d.symbols.len());
+        assert!(read <= held, "{read} symbols read, {held} in the document");
+        assert_eq!(names, vec![Some("Card".to_string()); COUNT]);
     }
 
     /// Art that uses the document's own symbol and pattern still uses them after it takes the names of

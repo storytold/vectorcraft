@@ -25,7 +25,7 @@ use crate::symbol_nine_slice::{
 };
 use crate::{
     AppearanceItem, Document, MAX_SYMBOL_NODES, NineSliceMap, Node, NodeKind, PlacedDocument, RepeatKind, RepeatSpec, SYMBOL_HALF, SYMBOL_SIZES,
-    Symbol,
+    Symbol, VariantLookup,
     brush_room::{self, Reshaping},
 };
 
@@ -385,10 +385,9 @@ struct SlicedPaints {
 /// symbols change.
 pub struct SymbolBoxes<'a> {
     doc: &'a Document,
-    /// Each symbol name of the document → the index of the first symbol of that name (the one a
-    /// name finds), made the first time a name is looked up ([`Self::symbol_art`]) or given by
-    /// [`Self::with_names`].
-    names: OnceCell<Arc<SymbolNames>>,
+    /// The document's symbols and variants by name. Its index of the symbols' names is made the first
+    /// time a name is looked up ([`Self::symbol_art`]) or given by [`Self::with_names`].
+    variants: VariantLookup,
     /// The art boxes measured so far, by symbol name (`None` for a symbol whose instances are
     /// measured by [`SYMBOL_SQUARE`]).
     measured: RefCell<HashMap<String, Option<ArtBox>>>,
@@ -1034,7 +1033,7 @@ impl Drop for KeptBoxes<'_> {
         let inline_drawn = b.inline_drawn.take();
         let mut apart_repeats = b.apart_repeats.take();
         apart_repeats.settle();
-        let mut kept = Kept { key, names: b.names.get().cloned(), measured, depths, outlined_layers, inline_drawn, apart_repeats };
+        let mut kept = Kept { key, names: b.variants.places.get().cloned(), measured, depths, outlined_layers, inline_drawn, apart_repeats };
         // Nothing is kept while the thread ends or the list is in use.
         let _ = KEPT.try_with(|k| {
             if let Ok(mut k) = k.try_borrow_mut() {
@@ -1079,7 +1078,7 @@ impl Document {
     pub fn symbol_boxes(&self) -> SymbolBoxes<'_> {
         SymbolBoxes {
             doc: self,
-            names: OnceCell::new(),
+            variants: VariantLookup::default(),
             measured: RefCell::default(),
             unshared: RefCell::default(),
             depths: RefCell::default(),
@@ -1237,7 +1236,7 @@ impl Document {
             Some(e) => {
                 if let Some(names) = e.names {
                     // The boxes were just made, so no index is set yet.
-                    let _ = boxes.names.set(names);
+                    let _ = boxes.variants.places.set(names);
                 }
                 *boxes.measured.get_mut() = e.measured;
                 *boxes.depths.get_mut() = e.depths;
@@ -1348,19 +1347,18 @@ impl<'a> SymbolBoxes<'a> {
     /// [`Document::symbol_boxes`] do, without reading the symbol list again.
     pub fn unmeasured(&self) -> SymbolBoxes<'a> {
         let doc: &'a Document = self.doc;
-        let names = self.names.get_or_init(|| Arc::new(doc.symbol_names()));
-        SymbolBoxes { kept: Rc::clone(&self.kept), ..doc.symbol_boxes().with_names(names) }
+        SymbolBoxes { kept: Rc::clone(&self.kept), ..self.variants.symbol_boxes(doc) }
     }
 
     /// The index that these boxes find symbols by, for [`Document::symbol_boxes_by`].
     pub fn index(&self) -> SymbolIndex {
-        SymbolIndex(Arc::clone(self.names.get_or_init(|| Arc::new(self.doc.symbol_names()))))
+        SymbolIndex(Arc::clone(self.variants.places(self.doc)))
     }
 
     /// [`Self::unmeasured`], without making the symbol index when these boxes have not made it.
     pub(crate) fn unmeasured_without_index(&self) -> SymbolBoxes<'a> {
         let boxes = self.document().symbol_boxes();
-        match self.names.get() {
+        match self.variants.places.get() {
             Some(names) => boxes.with_names(names),
             None => boxes,
         }
@@ -1476,7 +1474,7 @@ impl<'a> SymbolBoxes<'a> {
     /// Makes these boxes find symbols by `names` ([`Document::symbol_names`]), made from the
     /// document's symbols while they had the names and order they have now.
     pub(crate) fn with_names(self, names: &Arc<SymbolNames>) -> Self {
-        let _ = self.names.set(names.clone());
+        let _ = self.variants.places.set(names.clone());
         self
     }
 
@@ -1505,13 +1503,21 @@ impl<'a> SymbolBoxes<'a> {
     pub fn symbol(&self, name: &str) -> Option<&'a Symbol> {
         self.note(Reads::Symbols);
         let doc: &'a Document = self.doc;
-        let names = self.names.get_or_init(|| Arc::new(doc.symbol_names()));
-        let i = *names.get(name)?;
-        match doc.symbols.get(i) {
+        match doc.symbols.get(self.variants.place(doc, name)?) {
             Some(s) if s.name == name => Some(s),
             // Names that no longer match the symbols: the first symbol of that name.
             _ => doc.symbols.iter().find(|s| s.name == name),
         }
+    }
+
+    /// The symbol that symbol `name` of the document is listed as: its base symbol when it is a variant,
+    /// else `name` itself ([`VariantLookup::base_symbol`]).
+    pub fn base_symbol<'n>(&self, name: &'n str) -> &'n str
+    where
+        'a: 'n,
+    {
+        self.note(Reads::Symbols);
+        self.variants.base_symbol(self.doc, name)
     }
 
     /// The art of the first symbol of the document named `name` ([`Self::symbol`]).

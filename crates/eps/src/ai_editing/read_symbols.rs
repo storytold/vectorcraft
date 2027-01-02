@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use vectorcraft_doc::repeater_template::template_name_in;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, VariantLookup};
 
 /// Show the symbols of the document again in place of their copies in `doc`, which is baked, and take
 /// out the copies that nothing shows then. A copy whose baked art draws otherwise than its symbol's
@@ -161,6 +161,7 @@ impl Names<'_> {
 /// The sources of the repeats of `doc`, by the art they are in.
 fn repeat_sources(doc: &Document) -> HashMap<Tree<'_>, Sources> {
     let mut found: HashMap<Tree, Sources> = HashMap::new();
+    let variants = VariantLookup::default();
     for (root, tree) in doc.art_roots().zip(trees(doc)) {
         let sources = found.entry(tree).or_default();
         walk_with_masks(root, &mut |n| {
@@ -168,7 +169,7 @@ fn repeat_sources(doc: &Document) -> HashMap<Tree<'_>, Sources> {
                 return;
             }
             for c in n.children().into_iter().flatten() {
-                let Some(name) = template_name_in(c, Some(doc)) else { continue };
+                let Some(name) = template_name_in(c, |symbol| variants.base_symbol(doc, symbol)) else { continue };
                 let given = c.name.as_deref().is_none_or(str::is_empty);
                 // Of two sources with the same id and name, one that has the name of its own keeps it.
                 sources.entry((c.id, name.to_owned())).and_modify(|both| *both &= given).or_insert(given);

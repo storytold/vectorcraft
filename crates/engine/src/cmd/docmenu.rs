@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use craft_geom::Vec2;
 use serde_json::{Value, json};
-use vectorcraft_doc::{CharStyle, Guide, Node, NodeId, NodeKind, SavedSelection, Selection, TextKind};
+use vectorcraft_doc::{CharStyle, Guide, Node, NodeId, NodeKind, SavedSelection, Selection, TextKind, VariantLookup};
 
 use super::edit::selected_roots;
 use super::panelcmds::artboard_at;
@@ -348,16 +348,17 @@ fn finish_same(s: &mut Session, cmd: &str, ids: Vec<NodeId>) -> Result<Value> {
 /// nested symbol replaced among them.
 fn same_symbol_instance(s: &mut Session, _: &Value) -> Result<Value> {
     const C: &str = "select.same.symbolInstance";
-    fn symbol_of<'a>(d: &'a vectorcraft_doc::Document, n: &'a Node) -> Option<&'a str> {
+    fn symbol_of<'a>(d: &'a vectorcraft_doc::Document, variants: &VariantLookup, n: &'a Node) -> Option<&'a str> {
         match &n.kind {
-            NodeKind::SymbolInstance { symbol, .. } => Some(d.base_symbol(symbol)),
+            NodeKind::SymbolInstance { symbol, .. } => Some(variants.base_symbol(d, symbol)),
             _ => None,
         }
     }
     let st = s.doc()?;
     let picked = first_selectable(st).ok_or_else(|| bad(C, "nothing selected"))?;
-    let ids = match symbol_of(&st.doc, picked) {
-        Some(symbol) => candidates(s, |n| symbol_of(&st.doc, n) == Some(symbol))?,
+    let variants = VariantLookup::default();
+    let ids = match symbol_of(&st.doc, &variants, picked) {
+        Some(symbol) => candidates(s, |n| symbol_of(&st.doc, &variants, n) == Some(symbol))?,
         None => vec![],
     };
     finish_same(s, C, ids)

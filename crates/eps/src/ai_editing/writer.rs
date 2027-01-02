@@ -14,7 +14,7 @@ use vectorcraft_color::swatch::{REGISTRATION, Swatch};
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, FillLayer, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, PatternDef, StandIn, StrokeLayer,
-    Symbol, TextWrap,
+    Symbol, TextWrap, VariantLookup,
 };
 /// Given when an effect could not be applied in full in art baked for the editing data, in the words that
 /// the pages of the same file give it in. Copies left out at the anchor limit give [`OBJECT_LIMIT`]
@@ -756,8 +756,12 @@ pub(super) struct Writer<'a> {
     /// The document symbols and patterns are defined from: on a large canvas, the document at its own
     /// size (their art is in its own space, which the canvas's scale doesn't change).
     pub(super) symbol_doc: &'a Document,
+    /// Finds the symbols of [`Self::symbol_doc`] by name, and which of them are variants.
+    symbol_lookup: VariantLookup,
     /// The document before baking, whose symbols' art the canvas places ([`Self::placing_doc`]).
     pub(super) live: &'a Document,
+    /// Finds the symbols of [`Self::live`] by name.
+    live_lookup: VariantLookup,
     /// The art of a symbol of the document holds type ([`Self::define_mask_symbols`]).
     typed_symbols: bool,
     /// What the art of each symbol that is an inline graphic places ([`Self::define_placed_symbols`]).
@@ -1188,7 +1192,9 @@ impl<'a> Writer<'a> {
             symbol_nodes: 0,
             symbols_live: true,
             symbol_doc: doc,
+            symbol_lookup: VariantLookup::default(),
             live: doc,
+            live_lookup: VariantLookup::default(),
             typed_symbols: doc.symbols.iter().any(|s| holds_text(&s.art)),
             inline_symbols: HashMap::new(),
             resource_symbols: None,
@@ -2227,7 +2233,7 @@ impl<'a> Writer<'a> {
     /// The document that tells how the canvas places the art of symbol `symbol`: the one before baking
     /// ([`Self::live`]), or the one being written for a symbol that it doesn't have.
     fn placing_doc(&self, symbol: &str) -> &'a Document {
-        if self.live.symbols.iter().any(|s| s.name == symbol) {
+        if self.live_lookup.place(self.live, symbol).is_some() {
             self.live
         } else if self.places_at_full_size(symbol) {
             self.symbol_doc
@@ -3091,7 +3097,7 @@ impl<'a> Writer<'a> {
     fn define_placed_symbols(&mut self, art: &Node) {
         let resources = self.resource_symbols();
         let mut inline = std::mem::take(&mut self.inline_symbols);
-        let asked = symbols::asked_symbols(self.symbol_doc, art, &resources, &mut inline);
+        let asked = symbols::asked_symbols(self.symbol_doc, &self.symbol_lookup, art, &resources, &mut inline);
         self.inline_symbols = inline;
         for symbol in asked {
             self.define_symbol(symbol);

@@ -1950,10 +1950,12 @@ pub fn appearance_graphic_symbols(appearance: &Appearance) -> Vec<String> {
         .collect()
 }
 
-/// Makes the graphics of the 3D effects in `appearance` that name symbol `from` name `to` instead.
-/// Returns whether any changed.
-pub fn rename_appearance_graphic_symbol(appearance: &mut Appearance, from: &str, to: &str) -> bool {
-    if !appearance_graphic_symbols(appearance).iter().any(|s| s == from) {
+/// Makes the graphics of the 3D effects in `appearance` that name a symbol with a new name use that
+/// name. `new_name` gives it, and `None` or the same name for a symbol that keeps its name. Returns
+/// whether any changed.
+pub fn rename_appearance_graphic_symbols<'t>(appearance: &mut Appearance, new_name: &dyn Fn(&str) -> Option<&'t str>) -> bool {
+    let renamed = |symbol: &str| new_name(symbol).filter(|to| *to != symbol);
+    if !appearance_graphic_symbols(appearance).iter().any(|s| renamed(s).is_some()) {
         return false;
     }
     let mut lists: Vec<&mut Vec<vectorcraft_doc::Effect>> = vec![];
@@ -1970,7 +1972,7 @@ pub fn rename_appearance_graphic_symbol(appearance: &mut Appearance, from: &str,
         };
         if let Some(Value::Array(list)) = e.params.get_mut(key) {
             for g in list.iter_mut() {
-                if g.get("symbol").and_then(Value::as_str) == Some(from) {
+                if let Some(to) = g.get("symbol").and_then(Value::as_str).and_then(renamed) {
                     g["symbol"] = json!(to);
                 }
             }
@@ -1979,61 +1981,98 @@ pub fn rename_appearance_graphic_symbol(appearance: &mut Appearance, from: &str,
     true
 }
 
-/// Does renaming symbol `from` to `to` change `n` itself, not the objects in it: does it name `from`
-/// as an instance, in an inline graphic of its type or in a graphic of its 3D effects or its type
-/// path's, or do the areas of its Repeater template take their art by that name (with `bases`)?
-fn names_symbol(n: &Node, from: &str, to: &str, bases: Option<&VariantBases>) -> bool {
-    let graphics = |appearance: &Appearance| appearance_graphic_symbols(appearance).iter().any(|s| s == from);
-    graphics(&n.appearance)
-        || match &n.kind {
-            NodeKind::SymbolInstance { symbol, .. } => symbol == from,
-            NodeKind::Text(t) => {
-                t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|inline| inline.symbol == from)
-                    || t.type_path_paint.as_deref().is_some_and(graphics)
-            }
-            NodeKind::Repeat(spec) => bases.is_some_and(|bases| spec.symbol_rename_moves_template_art(from, to, bases)),
-            _ => false,
-        }
+/// The new names that a walk gives the symbols that art shows.
+struct SymbolRenames<'a> {
+    /// The new name of the symbol of a name, `None` or the same name for a symbol that keeps its name.
+    new_name: &'a dyn Fn(&str) -> Option<&'a str>,
+    /// The old and the new name of a symbol whose instances fill the areas of Repeater templates by its
+    /// name, with the base symbols of the document's variants. With `None` the templates stay as they are.
+    template: Option<(&'a str, &'a str, &'a VariantBases)>,
 }
 
-/// Makes `n` itself name symbol `to` wherever it names `from` ([`names_symbol`]). The areas
-/// of a Repeater template keep their art ([`vectorcraft_doc::RepeatSpec::keep_template_art`]).
-fn rename_symbol(n: &mut Node, from: &str, to: &str, bases: Option<&VariantBases>) {
-    // Checked first, so an appearance that names another symbol is not copied.
-    if graphic_symbols(n).iter().any(|s| s == from) {
-        rename_appearance_graphic_symbol(&mut n.appearance, from, to);
+impl SymbolRenames<'_> {
+    /// The new name of symbol `name`, `None` for a symbol that keeps its name.
+    fn renamed(&self, name: &str) -> Option<&str> {
+        (self.new_name)(name).filter(|to| *to != name)
     }
-    match &mut n.kind {
-        NodeKind::SymbolInstance { symbol, .. } if *symbol == from => *symbol = to.to_string(),
-        NodeKind::Text(t) => {
-            for inline in t.runs.iter_mut().filter_map(|r| r.inline.as_mut()).filter(|inline| inline.symbol == from) {
-                inline.symbol = to.to_string();
+
+    /// Do the new names change `n` itself, not the objects in it: does it show a symbol with a new name
+    /// as an instance, in an inline graphic of its type or in a graphic of its 3D effects or its type
+    /// path's, or do the areas of its Repeater template take their art by the old name?
+    fn change(&self, n: &Node) -> bool {
+        let renamed = |symbol: &str| self.renamed(symbol).is_some();
+        let graphics = |appearance: &Appearance| appearance_graphic_symbols(appearance).iter().any(|s| renamed(s));
+        graphics(&n.appearance)
+            || match &n.kind {
+                NodeKind::SymbolInstance { symbol, .. } => renamed(symbol),
+                NodeKind::Text(t) => {
+                    t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|inline| renamed(&inline.symbol))
+                        || t.type_path_paint.as_deref().is_some_and(graphics)
+                }
+                NodeKind::Repeat(spec) => self.template.is_some_and(|(from, to, bases)| spec.symbol_rename_moves_template_art(from, to, bases)),
+                _ => false,
             }
-            if let Some(appearance) = t.type_path_paint.as_deref_mut() {
-                rename_appearance_graphic_symbol(appearance, from, to);
-            }
+    }
+
+    /// Gives `n` itself the new names of the symbols it shows ([`Self::change`]). The areas of a Repeater
+    /// template keep their art ([`vectorcraft_doc::RepeatSpec::keep_template_art`]).
+    fn rename(&self, n: &mut Node) {
+        // Checked first, so an appearance that names no renamed symbol is not copied.
+        if graphic_symbols(n).iter().any(|s| self.renamed(s).is_some()) {
+            rename_appearance_graphic_symbols(&mut n.appearance, self.new_name);
         }
-        NodeKind::Repeat(spec) => {
-            if let Some(bases) = bases.filter(|bases| spec.symbol_rename_moves_template_art(from, to, bases)) {
-                spec.keep_template_art(from, to, bases);
+        match &mut n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => {
+                if let Some(to) = self.renamed(symbol) {
+                    *symbol = to.to_string();
+                }
             }
+            NodeKind::Text(t) => {
+                for inline in t.runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
+                    if let Some(to) = self.renamed(&inline.symbol) {
+                        inline.symbol = to.to_string();
+                    }
+                }
+                if let Some(appearance) = t.type_path_paint.as_deref_mut() {
+                    rename_appearance_graphic_symbols(appearance, self.new_name);
+                }
+            }
+            NodeKind::Repeat(spec) => {
+                if let Some((from, to, bases)) = self.template
+                    && spec.symbol_rename_moves_template_art(from, to, bases)
+                {
+                    spec.keep_template_art(from, to, bases);
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 
 /// `n` with symbol `to` named wherever it or an object in it, at any depth and in opacity masks,
-/// names symbol `from` ([`names_symbol`]). `None` when nothing in it does. Only the objects on the
-/// way to a changed name are copied. `bases` gives the base symbols of the document's variants, whose
+/// names symbol `from` ([`SymbolRenames::change`]). `None` when nothing in it does. Only the objects on
+/// the way to a changed name are copied. `bases` gives the base symbols of the document's variants, whose
 /// instances fill the areas of a Repeater template by the base's name; with `None`, for a variant
 /// whose base keeps its name, the templates stay as they are.
 pub fn with_symbol_renamed(n: &Node, from: &str, to: &str, bases: Option<&VariantBases>) -> Option<Node> {
-    let mut out = names_symbol(n, from, to, bases).then(|| {
+    renamed_in(n, &SymbolRenames { new_name: &|name| (name == from).then_some(to), template: bases.map(|bases| (from, to, bases)) })
+}
+
+/// [`with_symbol_renamed`] in one walk for every symbol that `names` gives a new name, by its old one. A
+/// new name can be the old name of another symbol. The Repeater templates stay as they are, for variants
+/// whose base symbols keep their names.
+pub fn with_symbols_renamed(n: &Node, names: &HashMap<String, String>) -> Option<Node> {
+    renamed_in(n, &SymbolRenames { new_name: &|name| names.get(name).map(String::as_str), template: None })
+}
+
+/// `n` with the new names of `renames` in it and in the objects in it. `None` when they change nothing.
+fn renamed_in(n: &Node, renames: &SymbolRenames) -> Option<Node> {
+    let mut out = renames.change(n).then(|| {
         let mut renamed = n.clone();
-        rename_symbol(&mut renamed, from, to, bases);
+        renames.rename(&mut renamed);
         renamed
     });
-    if let Some(art) = n.extras().mask.as_deref().and_then(|mask| with_symbol_renamed(&mask.art, from, to, bases))
+    if let Some(art) = n.extras().mask.as_deref().and_then(|mask| renamed_in(&mask.art, renames))
         && let Some(mask) = out.get_or_insert_with(|| n.clone()).extras_if_any().and_then(|x| x.mask.as_deref_mut())
     {
         mask.art = Arc::new(art);
@@ -2041,7 +2080,7 @@ pub fn with_symbol_renamed(n: &Node, from: &str, to: &str, bases: Option<&Varian
     for i in 0..n.children().map_or(0, Vec::len) {
         // From the copy when there is one: a Repeater can have named the instances in it.
         let child = out.as_ref().unwrap_or(n).children().and_then(|children| children.get(i));
-        if let Some(child) = child.and_then(|child| with_symbol_renamed(child, from, to, bases))
+        if let Some(child) = child.and_then(|child| renamed_in(child, renames))
             && let Some(slot) = out.get_or_insert_with(|| n.clone()).children_mut().and_then(|children| children.get_mut(i))
         {
             *slot = Arc::new(child);

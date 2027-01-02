@@ -29,7 +29,7 @@ use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::sections::{DropAction, FooterAction, FooterBar, FooterOutput, Panel};
 use egui::{Rect, Ui};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, NodeId, NodeKind};
+use vectorcraft_doc::{Document, NodeId, NodeKind, VariantLookup};
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::swatchlib::LibraryInfo;
 use vectorcraft_engine::cmd::symbollib::{self, SymbolLibrary};
@@ -74,10 +74,11 @@ fn walk_instances(st: &DocState) -> SymbolInstances {
     #[cfg(test)]
     INSTANCE_SCANS.with(|n| n.set(n.get() + 1));
     let mut found = SymbolInstances::default();
+    let variants = VariantLookup::default();
     for n in st.selection.objects.iter().filter_map(|id| st.doc.node(*id)) {
         n.walk(&mut |c| {
             if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
-                found.changed = found.changed || vectorcraft_engine::cmd::instance_changed(&st.doc, c);
+                found.changed = found.changed || vectorcraft_engine::cmd::instance_changed(&st.doc, &variants, c);
                 found.ids.push(c.id);
             }
         });
@@ -110,7 +111,8 @@ fn has_instances_selected(app: &mut VectorcraftApp) -> bool {
 /// Whether one of the instances `ids` of `doc` has a scale, rotation or shear that Reset
 /// Transformation would change.
 fn transformed(doc: &Document, ids: &[NodeId]) -> bool {
-    ids.iter().filter_map(|id| doc.node(*id)).any(|n| vectorcraft_engine::cmd::reset_transformation_changes(doc, n))
+    let boxes = doc.symbol_boxes();
+    ids.iter().filter_map(|id| doc.node(*id)).any(|n| vectorcraft_engine::cmd::reset_transformation_changes(&boxes, n))
 }
 
 /// What the selected symbol instances allow, for the panel menu's states.
@@ -146,10 +148,11 @@ fn instance_flags(app: &VectorcraftApp) -> InstanceFlags {
 
 /// The names of the symbols the instances `ids` of `doc` are instances of, each once and sorted.
 fn symbol_names(doc: &Document, ids: &[NodeId]) -> Vec<String> {
+    let variants = VariantLookup::default();
     let names: std::collections::BTreeSet<&str> = ids
         .iter()
         .filter_map(|id| match doc.node(*id).map(|n| &n.kind) {
-            Some(NodeKind::SymbolInstance { symbol, .. }) => Some(doc.base_symbol(symbol)),
+            Some(NodeKind::SymbolInstance { symbol, .. }) => Some(variants.base_symbol(doc, symbol)),
             _ => None,
         })
         .collect();
@@ -168,11 +171,12 @@ fn linked_symbols(app: &mut VectorcraftApp) -> Vec<String> {
 /// Collect the IDs of selected instances of symbol `name` (including inside groups).
 fn selected_symbol_instances(app: &VectorcraftApp, name: &str) -> Vec<u64> {
     let mut ids = vec![];
+    let variants = VariantLookup::default();
     if let Some(st) = app.session.active() {
         for id in &st.selection.objects {
             if let Some(n) = st.doc.node(*id) {
                 n.walk(&mut |c| {
-                    if matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if st.doc.base_symbol(symbol) == name) {
+                    if matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if variants.base_symbol(&st.doc, symbol) == name) {
                         ids.push(c.id.0);
                     }
                 });
@@ -261,9 +265,10 @@ fn transformed_instances_selected(app: &mut VectorcraftApp) -> bool {
 /// instance.
 fn shared_symbol(st: &DocState) -> Option<String> {
     let mut shared: Option<&str> = None;
+    let variants = VariantLookup::default();
     for id in &st.selection.objects {
         let Some(NodeKind::SymbolInstance { symbol, .. }) = st.doc.node(*id).map(|n| &n.kind) else { return None };
-        let symbol = st.doc.base_symbol(symbol);
+        let symbol = variants.base_symbol(&st.doc, symbol);
         if shared.is_some_and(|s| s != symbol) {
             shared = Some("");
         } else if shared.is_none() {

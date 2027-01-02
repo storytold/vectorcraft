@@ -98,7 +98,7 @@ use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint,
 use vectorcraft_doc::{
     Appearance, AppearanceItem, AreaOptions, CharAlign, CharPosition, CharStyle, ColorMode, CompositeFont, Document, FillLayer, GlyphForm, ImageBlob,
     LeadingModel, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, StrokeLayer, Symbol, SymbolBoxes, SymbolIndex, TextKind,
-    TextObject, TextRun,
+    TextObject, TextRun, VariantLookup,
 };
 use vectorcraft_effects::stroke;
 
@@ -464,7 +464,8 @@ fn bake_written(doc: &Document, hidden: HiddenObjects) -> Prepared {
             }
         }
     }
-    out.raster_lost.iter_mut().for_each(|n| show_symbols(n, &copies, doc));
+    let own = doc.symbol_boxes();
+    out.raster_lost.iter_mut().for_each(|n| show_symbols(n, &copies, &own));
     let named = prepared.clone();
     let boxes = named.symbol_boxes();
     let (mut symbols, mut layers) = (std::mem::take(&mut prepared.symbols), std::mem::take(&mut prepared.layers));
@@ -510,7 +511,7 @@ fn bake_written(doc: &Document, hidden: HiddenObjects) -> Prepared {
     };
     let tiles = prepared.patterns.iter_mut().flat_map(|p| &mut p.art);
     for art in prepared.layers.iter_mut().chain(prepared.symbols.iter_mut().map(|s| &mut s.art)).chain(tiles) {
-        name_template_sources_in(art, &named);
+        name_template_sources_in(art, &boxes);
     }
     let baked = vectorcraft_effects::bake_document_placing_symbols_by_layer(&prepared, true, &written);
     let Some(mut baked) = baked.or_else(|| out.appearance_lost.then(|| prepared.clone())) else { return out };
@@ -518,12 +519,12 @@ fn bake_written(doc: &Document, hidden: HiddenObjects) -> Prepared {
     for (i, symbol) in baked.symbols.iter_mut().enumerate() {
         match doc.symbols.get(i) {
             Some(was) => symbol.art = was.art.clone(),
-            None => show_symbols(&mut symbol.art, &copies, doc),
+            None => show_symbols(&mut symbol.art, &copies, &own),
         }
     }
     baked.symbols.retain(|s| !copies.contains_key(&s.name));
     for (layer, was) in baked.layers.iter_mut().zip(&doc.layers) {
-        show_symbols(layer, &copies, doc);
+        show_symbols(layer, &copies, &own);
         // Some effects of a layer (Crop Marks) make a group of it, which stays in the layer.
         if was.is_layer() && !layer.is_layer() {
             let mut holder = Node::clone(was);
@@ -608,23 +609,26 @@ fn split_symbols(doc: &Document, prepared: &mut Document) -> (HashSet<String>, H
     let mut in_hidden = symbols_shown(doc, doc.layers.iter().filter(|l| !l.visible).collect(), None);
     let in_visible = symbols_shown(doc, doc.layers.iter().filter(|l| l.visible).collect(), None);
     let mut copies = HashMap::new();
+    let mut names = VariantLookup::default();
     for symbol in &doc.symbols {
         let name = &symbol.name;
         if !in_visible.contains(name) || !in_hidden.remove(name) {
             continue;
         }
-        let copy = prepared.unique_symbol_name(&format!("{name} in hidden layers"));
+        let copy = names.unique_name(prepared, &format!("{name} in hidden layers"));
         prepared.set_symbol_nine_slice(&copy, doc.symbol_nine_slice(name));
         prepared.copy_symbol_natural_size(doc, name, &copy);
         prepared.symbols.push(Symbol { name: copy.clone(), ..symbol.clone() });
+        names.added(prepared);
         copies.insert(name.clone(), copy);
     }
     in_hidden.extend(copies.values().cloned());
+    let own = doc.symbol_boxes();
     for layer in prepared.layers.iter_mut().filter(|l| !l.visible) {
-        show_symbols(layer, &copies, doc);
+        show_symbols(layer, &copies, &own);
     }
     for symbol in prepared.symbols.iter_mut().filter(|s| in_hidden.contains(&s.name)) {
-        show_symbols(&mut symbol.art, &copies, doc);
+        show_symbols(&mut symbol.art, &copies, &own);
     }
     (in_hidden, copies.into_iter().map(|(name, copy)| (copy, name)).collect())
 }
@@ -878,8 +882,9 @@ fn tiles_of<'a>(doc: &'a Document, names: &HashSet<String>) -> impl Iterator<Ite
 }
 
 /// Make the instances in `n` of the symbols that `names` has show the symbols it gives for them. The
-/// sources of a Template Repeater keep the names by which they find their areas in `doc`.
-fn show_symbols(n: &mut Arc<Node>, names: &HashMap<String, String>, doc: &Document) {
+/// sources of a Template Repeater keep the names by which they find their areas in the document of
+/// `symbols`.
+fn show_symbols(n: &mut Arc<Node>, names: &HashMap<String, String>, symbols: &SymbolBoxes) {
     let mut found = false;
     n.walk(&mut |c| found |= matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if names.contains_key(symbol)));
     if !found {
@@ -891,20 +896,20 @@ fn show_symbols(n: &mut Arc<Node>, names: &HashMap<String, String>, doc: &Docume
     {
         symbol.clone_from(name);
     }
-    name_template_sources(n, doc);
+    name_template_sources(n, symbols);
     for c in n.children_mut().into_iter().flatten() {
-        show_symbols(c, names, doc);
+        show_symbols(c, names, symbols);
     }
 }
 
-/// Give a Template Repeater's unnamed sources the names they match in `doc`.
-fn name_template_sources(n: &mut Node, doc: &Document) {
+/// Give a Template Repeater's unnamed sources the names they match in the document of `symbols`.
+fn name_template_sources(n: &mut Node, symbols: &SymbolBoxes) {
     if let NodeKind::Repeat(r) = &mut n.kind
         && r.template_layout()
     {
         let count = r.repeated().len();
         for source in r.source.iter_mut().take(count) {
-            if let Some(name) = vectorcraft_doc::repeater_template::template_name_in(source, Some(doc))
+            if let Some(name) = vectorcraft_doc::repeater_template::template_name_in(source, |symbol| symbols.base_symbol(symbol))
                 && source.name.as_deref() != Some(name)
             {
                 let name = name.to_owned();
@@ -915,16 +920,16 @@ fn name_template_sources(n: &mut Node, doc: &Document) {
 }
 
 /// Name Template Repeater sources in this tree, keeping branches without Template Repeaters shared.
-fn name_template_sources_in(n: &mut Arc<Node>, doc: &Document) {
+fn name_template_sources_in(n: &mut Arc<Node>, symbols: &SymbolBoxes) {
     let mut found = false;
     n.walk(&mut |c| found |= matches!(&c.kind, NodeKind::Repeat(r) if r.template_layout()));
     if !found {
         return;
     }
     let n = Arc::make_mut(n);
-    name_template_sources(n, doc);
+    name_template_sources(n, symbols);
     for c in n.children_mut().into_iter().flatten() {
-        name_template_sources_in(c, doc);
+        name_template_sources_in(c, symbols);
     }
 }
 

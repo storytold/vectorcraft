@@ -2057,6 +2057,18 @@ pub fn append(doc: &mut Document, added: &[Brush]) {
     }
 }
 
+/// The last `count` brushes that `doc` stores, as [`library`] reads them when their names do not repeat.
+/// `None` when it stores no list of brushes or a shorter one, when one of them can't be read, or when their
+/// art holds images or placed documents: [`append`] can give the art of other brushes new ids with such art.
+pub fn last_stored(doc: &Document, count: usize) -> Option<Vec<Brush>> {
+    let stored = doc.unknown.get(DOC_KEY)?.as_array()?;
+    let last = stored.get(stored.len().checked_sub(count)?..)?;
+    let read = |raw: &serde_json::Value| Brush::from_json(raw.clone()).ok().map(|brush| as_drawn(doc, brush));
+    let brushes: Vec<Brush> = last.iter().map(read).collect::<Option<_>>()?;
+    let holds_files = brushes.iter().any(|b| b.art().into_iter().any(stored_art::holds_files));
+    (!holds_files).then_some(brushes)
+}
+
 /// [`Document::reid_drawn`] for `art` that the brushes of `doc` can have drawn. A symbol set in it takes the
 /// Symbol Set Density recorded for the set in the art of its brush while its instances are as far apart as
 /// there ([`Document::reid`]).

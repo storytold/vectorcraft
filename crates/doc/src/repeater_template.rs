@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::repeater::MAX_REPEATER_CELLS;
 use crate::repeater_path::STEP_SLACK;
-use crate::{Document, Node, NodeKind, RepeatKind, RepeatSpec, VariantBases};
+use crate::{Node, NodeKind, RepeatKind, RepeatSpec, VariantBases};
 
 /// A named object overrides the name of its symbol definition.
 pub fn template_name(node: &Node) -> Option<&str> {
@@ -19,13 +19,15 @@ pub fn template_name(node: &Node) -> Option<&str> {
     })
 }
 
-/// [`template_name`] in `doc`: an unnamed instance of a symbol's variant has the symbol's name, also once
-/// print has replaced the instance with its art ([`crate::NodeExtras::laid_out_as`]).
-pub fn template_name_in<'a>(node: &'a Node, doc: Option<&'a Document>) -> Option<&'a str> {
+/// [`template_name`] in a document: an unnamed instance of a symbol's variant has the symbol's name, also
+/// once print has replaced the instance with its art ([`crate::NodeExtras::laid_out_as`]). `base_symbol`
+/// gives the symbol that a symbol of the document is listed as ([`crate::VariantLookup::base_symbol`],
+/// [`crate::SymbolBoxes::base_symbol`]).
+pub fn template_name_in<'a>(node: &'a Node, base_symbol: impl FnOnce(&'a str) -> &'a str) -> Option<&'a str> {
     let node = node.extras().laid_out_as.as_deref().unwrap_or(node);
     let name = template_name(node)?;
     let own = node.name.as_deref().is_some_and(|own| !own.is_empty());
-    Some(doc.filter(|_| !own).map_or(name, |d| d.base_symbol(name)))
+    Some(if own { name } else { base_symbol(name) })
 }
 
 /// The named areas from the template group, snapshotted in its own centered frame.
@@ -121,7 +123,7 @@ fn unnamed_instance_of(node: &Node, symbol: &str, bases: &VariantBases) -> bool 
         && name_with_bases(node, bases) == Some(symbol)
 }
 
-/// [`template_name_in`] the document that `bases` is of.
+/// The name of `node` for the areas of a template, with the base symbols that `bases` gives.
 fn name_with_bases<'a>(node: &'a Node, bases: &'a VariantBases) -> Option<&'a str> {
     let name = template_name(node)?;
     let own = node.name.as_deref().is_some_and(|own| !own.is_empty());

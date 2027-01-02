@@ -28,7 +28,7 @@ use crate::repeater::{RepeatInstance, RepeaterGeometry, RepeaterGrid};
 use crate::repeater_sources::SourceSelection;
 use crate::repeater_template::{NamedTile, positive, template_name_in};
 use crate::symbols::Reads;
-use crate::{Document, SymbolBoxes, swatches};
+use crate::{Document, Symbol, SymbolBoxes, VariantLookup, swatches};
 
 /// The most pattern tiles drawn one inside another, on the canvas and in every file format. A
 /// pattern inside that many tiles is drawn in one paint ([`PatternDef::stand_in_paint`]).
@@ -1845,6 +1845,10 @@ impl Cost {
     }
 }
 
+/// How many symbols a [`NestedCount`] searches the document for, one after another, before it reads the names of all
+/// symbols for the rest.
+const SEARCHED_SYMBOLS: usize = 8;
+
 /// Counts the instances Repeats make, and the nodes they copy, in all, following symbol instances into their symbol's art
 /// in `doc`: each symbol's art is counted once, and a missing symbol, or an instance of a symbol
 /// inside its own art, counts as none.
@@ -1856,6 +1860,9 @@ impl Cost {
 /// which of them came first. A symbol whose art reaches no such loop always counts the same.
 struct NestedCount<'a> {
     doc: Option<&'a Document>,
+    /// The symbol variants of `doc`, for the names of Template sources without `template_symbols`, and its
+    /// symbols by name for a walk that comes to many of them ([`Self::find_symbol`]).
+    variants: VariantLookup,
     /// The counts made so far, by symbol name (`None` while that symbol's art is being counted).
     symbols: RefCell<HashMap<String, Option<usize>>>,
     /// Costs already measured in this immutable budget walk, by borrowed specification address.
@@ -1897,6 +1904,7 @@ impl<'a> NestedCount<'a> {
         let geometry_counts = doc.map(|_| Box::new(Self::with_charge(None, charge_layout)));
         Self {
             doc,
+            variants: VariantLookup::default(),
             symbols: RefCell::default(),
             repeat_costs: RefCell::default(),
             geometry_counts,
@@ -1968,7 +1976,11 @@ impl<'a> NestedCount<'a> {
 
     /// The name that matches Template source `node` to an area.
     fn template_name<'n>(&'n self, node: &'n Node) -> Option<&'n str> {
-        template_name_in(node, self.template_symbols.map(SymbolBoxes::document).or(self.doc))
+        template_name_in(node, |symbol| match (self.template_symbols, self.doc) {
+            (Some(symbols), _) => symbols.base_symbol(symbol),
+            (None, Some(doc)) => self.variants.base_symbol(doc, symbol),
+            (None, None) => symbol,
+        })
     }
 
     fn charge(&self, work: u64) -> Option<()> {
@@ -2048,14 +2060,21 @@ impl<'a> NestedCount<'a> {
         bounds
     }
 
+    /// Symbol `name` of `doc`, the first one of several with that name. The first symbols that a walk comes to
+    /// are searched for, and the names of all symbols are read once for the others.
+    fn find_symbol(&self, doc: &'a Document, name: &str) -> Option<&'a Symbol> {
+        if self.symbols.borrow().len() < SEARCHED_SYMBOLS { doc.symbol(name) } else { self.variants.symbol(doc, name) }
+    }
+
     /// Instances the Repeats in the art of symbol `name` make in all.
     fn symbol(&self, name: &str) -> usize {
         if let Some(known) = self.symbols.borrow().get(name) {
             return known.unwrap_or(0);
         }
-        let Some(sym) = self.doc.and_then(|d| d.symbols.iter().find(|s| s.name == name)) else { return 0 };
+        let Some(doc) = self.doc else { return 0 };
+        let found = self.find_symbol(doc, name);
         self.symbols.borrow_mut().insert(name.to_owned(), None);
-        let n = self.nodes(std::slice::from_ref(&sym.art)).instances;
+        let n = found.map_or(0, |sym| self.nodes(std::slice::from_ref(&sym.art)).instances);
         self.symbols.borrow_mut().insert(name.to_owned(), Some(n));
         n
     }
@@ -3929,7 +3948,7 @@ impl RepeatSpec {
 
     /// The work of fitting the sources that an area of a Template names, which measures them in the
     /// Template's axes ([`Self::template_sources`]). 0 for the other layouts.
-    fn template_fitting_cost(&self, doc: &Document) -> u64 {
+    fn template_fitting_cost(&self, symbols: &SymbolBoxes<'_>) -> u64 {
         let RepeatKind::Repeater(grid) = &self.kind else { return 0 };
         if !self.template_layout() {
             return 0;
@@ -3937,7 +3956,7 @@ impl RepeatSpec {
         let names: HashSet<_> = grid.template.as_deref().map(|t| t.areas().iter().map(|area| area.name.as_str()).collect()).unwrap_or_default();
         self.repeated()
             .iter()
-            .filter(|node| template_name_in(node, Some(doc)).is_some_and(|name| names.contains(name)))
+            .filter(|node| template_name_in(node, |symbol| symbols.base_symbol(symbol)).is_some_and(|name| names.contains(name)))
             .fold(0_u64, |work, node| work.saturating_add(crate::symbols::geometric_measurement_cost(node, true)))
     }
 
@@ -4344,7 +4363,7 @@ impl RepeatSpec {
         let charge = |work| symbols.charge_repeat_measurement(work);
         let count =
             NestedCount::with_charge(Some(symbols.document()), Some(&charge)).with_template_symbols(Some(&*layout)).taking_work_from(Some(symbols));
-        if symbols.charge_repeat_measurement(self.template_fitting_cost(symbols.document())).is_none() {
+        if symbols.charge_repeat_measurement(self.template_fitting_cost(symbols)).is_none() {
             return self.interrupted_repeater_bounds(to_frame, pad, &count);
         }
         let Some((sources, instances)) = self.template_copies_in(&count) else {
@@ -4628,7 +4647,7 @@ impl RepeatSpec {
             // A Template measures its named sources itself, so the shared source bounds do not apply.
             let (source, interrupted) = if self.template_layout() { (None, false) } else { self.budget_source_bounds(count.geometry()) };
             if let Some(charge) = charge {
-                charge(self.template_fitting_cost(symbols.document()))?;
+                charge(self.template_fitting_cost(symbols))?;
             }
             let kept = self.kept(&count, count.nodes(self.repeated()));
             let placements = self.placed_in(source, interrupted, count.geometry(), kept)?;
@@ -10033,6 +10052,57 @@ mod tests {
         assert!(repeat.instances(None) > 0);
         let empty = RepeatSpec::repeater(vec![sq(0.0, 0.0, 0.0)], sq(0.0, 0.0, 30.0));
         assert!(!empty.repeater_fit_valid(), "a Grid still refuses a source with no size");
+    }
+
+    /// Counting the Repeats in the art of many symbols reads the names of the document's symbols once for all
+    /// but the first few ([`SEARCHED_SYMBOLS`]), which are searched for. A missing symbol counts as none.
+    #[test]
+    fn the_repeats_in_many_symbols_are_counted_with_one_index_of_the_symbols() {
+        const COUNT: usize = 100;
+        let mirror = RepeatSpec::mirror(vec![sq(0.0, 0.0, 10.0)], 90.0, 5.0);
+        let art = Arc::new(Node::new(NodeId(2), NodeKind::Repeat(mirror)));
+        let mut doc = Document::new(100.0, 100.0);
+        let names: Vec<String> = (0..COUNT).map(|i| format!("Tile {i}")).collect();
+        doc.symbols = names.iter().map(|name| Symbol { name: name.clone(), art: art.clone(), dynamic: false }).collect();
+        let count = NestedCount::new(Some(&doc));
+        let each = count.nodes(std::slice::from_ref(&art)).instances;
+        assert!(each > 1, "{each}");
+        let before = crate::symbols_read();
+        let made: Vec<usize> = names.iter().map(|name| count.symbol(name)).collect();
+        assert_eq!(crate::symbols_read() - before, COUNT);
+        assert_eq!(made, vec![each; COUNT]);
+        assert_eq!(count.symbol("Gone"), 0);
+    }
+
+    /// Laying out a Template whose many sources are instances of symbol variants reads the names of the
+    /// document's symbols a few times, not once for each source.
+    #[test]
+    fn template_finds_many_changed_sources_with_a_few_reads_of_the_symbols() {
+        use crate::SymbolVariant;
+        use crate::repeater_template::{RepeaterTemplate, TemplateArea};
+        const COUNT: usize = 100;
+        let mut doc = Document::new(100.0, 100.0);
+        // The base symbol is the last one, so that a search for it passes all the others.
+        for i in 0..COUNT {
+            let name = format!("Tile {i}");
+            doc.symbols.push(crate::Symbol { name: name.clone(), art: sq(0.0, 0.0, 10.0), dynamic: true });
+            doc.set_symbol_variant(&name, Some(&SymbolVariant { of: "Tile".into(), swaps: vec![] }));
+        }
+        doc.symbols.push(crate::Symbol { name: "Tile".into(), art: sq(0.0, 0.0, 10.0), dynamic: true });
+        let source = |i: usize| {
+            let kind = NodeKind::SymbolInstance { symbol: format!("Tile {i}"), xf: Affine::IDENTITY };
+            Arc::new(Node::new(NodeId(100 + i as u64), kind))
+        };
+        let mut repeat = RepeatSpec::repeater((0..COUNT).map(source).collect(), sq(0.0, 0.0, 30.0));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
+        grid.geometry = RepeaterGeometry::Template;
+        grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 10.0, 10.0) }]).map(Box::new);
+
+        let before = crate::symbols_read();
+        let (fitted, placed) = (repeat.repeater_fit_count_with_doc(&doc), repeat.transforms(Some(&doc)).len());
+        let read = crate::symbols_read() - before;
+        assert!(placed > 1 && fitted.is_some_and(|fitted| fitted >= placed), "{fitted:?} {placed}");
+        assert!(read <= 8 * (COUNT + 1), "{read} symbols read");
     }
 
     #[test]

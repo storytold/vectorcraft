@@ -14,7 +14,7 @@ mod tests;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Node, NodeId, NodeKind, SymbolRegistration};
+use vectorcraft_doc::{Node, NodeId, NodeKind, SymbolRegistration, VariantLookup};
 
 use super::super::brushsym::{instance_in_place, normalize, place_xf, store_symbol};
 use super::super::fileio::{self, SaveMode};
@@ -283,9 +283,11 @@ fn symbols_from_layers(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (names, ids) = s.edit("New Symbols from Layers", |d, sel| {
         let (mut names, mut ids) = (vec![], vec![]);
+        let mut symbols = VariantLookup::default();
         for (name, roots, (art, size, center)) in &made {
-            let name = d.unique_symbol_name(name);
+            let name = symbols.unique_name(d, name);
             store_symbol(d, art, &name, *size);
+            symbols.added(d);
             if replace {
                 ids.push(instance_in_place(d, roots, &name, place_xf(*center, *size, SymbolRegistration::CENTER))?);
             }

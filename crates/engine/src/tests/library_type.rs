@@ -1242,6 +1242,11 @@ fn a_tile_fitted_to_a_symbol_with_a_redrawn_graph_is_reused() {
     }
 }
 
+/// The name of the document's pattern that is the chart tile of library `source`.
+fn library_chart_tile(s: &Session, source: &Document) -> Option<String> {
+    cmd::patternlib::existing_pattern(doc(s), source, source.pattern("Chart tile").unwrap(), &mut Default::default())
+}
+
 /// Type can have another size in the fonts another document was measured in, so a tile of the same type that fits it
 /// here is used for one with another rectangle. The same path with another rectangle, drawn by the tile or by a symbol
 /// it shows, is another tile.
@@ -1261,9 +1266,9 @@ fn a_fitted_tile_of_type_is_reused_for_one_with_another_rectangle() {
         lay_out_again(&mut s);
         let art = source.patterns[0].art[0].clone();
         size_first_tile_to(&mut source, art, 5.0);
-        let known = cmd::patternlib::existing_pattern(doc(&s), &source, "Chart tile");
-        assert_eq!(known.is_some(), tiles == 1, "as a library pattern, {tiles}");
-        assert_eq!(cmd::patternlib::has_candidate(doc(&s), &source, "Chart tile"), tiles == 1, "{tiles}");
+        assert_eq!(library_chart_tile(&s, &source).is_some(), tiles == 1, "as a library pattern, {tiles}");
+        let tile = source.pattern("Chart tile").unwrap();
+        assert_eq!(cmd::patternlib::has_candidate(doc(&s), tile, &mut Default::default()), tiles == 1, "{tiles}");
         bring_chart_tile(&mut s, &source, "paste");
         assert_eq!(doc(&s).patterns.len(), tiles);
         assert_eq!(doc(&s).symbols.len(), 1);
@@ -1281,8 +1286,7 @@ fn a_tile_with_the_copied_rectangle_is_reused_before_a_fitted_one() {
     let mut s = session();
     Arc::make_mut(&mut s.doc_mut().unwrap().doc).patterns = vec![fitted, copied];
     lay_out_again(&mut s);
-    let known = cmd::patternlib::existing_pattern(doc(&s), &source, "Chart tile");
-    assert_eq!(known.as_deref(), Some("Chart tile 2"), "as a library pattern");
+    assert_eq!(library_chart_tile(&s, &source).as_deref(), Some("Chart tile 2"), "as a library pattern");
     bring_chart_tile(&mut s, &source, "paste");
     assert_eq!(doc(&s).patterns.len(), 2);
     assert_eq!(patterns_painted(&s), ["Chart tile 2"]);

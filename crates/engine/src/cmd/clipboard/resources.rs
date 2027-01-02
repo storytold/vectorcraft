@@ -45,7 +45,6 @@ use super::super::compositefonts::{CompositeImport, node_families, plan_import};
 use super::super::inline::symbols_sized;
 use super::super::place::document::PastedFolders;
 use super::super::repeater::WrappedMasks;
-use super::super::swatchlib::taken_names;
 use super::super::textstyles::{PlainType, same_def};
 use super::super::textwrap::{AddedWrap, WrapRefreshBudget};
 use super::super::typecmd::{inline_sizes, refresh_bounds, refresh_bounds_but_inline, refresh_bounds_in_with, same_once_fitted, without_fit};
@@ -381,27 +380,69 @@ type NameIndex = HashMap<String, Vec<usize>>;
 #[derive(Default)]
 struct DefIndex {
     swatches: OnceCell<NameIndex>,
+    /// The swatches that are tints, by the name of the swatch each is a tint of.
+    tints: OnceCell<NameIndex>,
     symbols: OnceCell<NameIndex>,
+    variants: VariantLookup,
     patterns: OnceCell<NameIndex>,
     styles: OnceCell<HashMap<u32, Vec<usize>>>,
     char_styles: OnceCell<NameIndex>,
     para_styles: OnceCell<NameIndex>,
     brushes: OnceCell<NameIndex>,
     graph_designs: OnceCell<NameIndex>,
+    /// The Normal styles of a document and what they use ([`Defs::normal`]).
+    normal: OnceCell<(super::NormalType, Used)>,
 }
 
-/// The items of `list` named `name`, in order, `index` holding their positions (built from
-/// `list` the first time).
-fn named<'l, T>(index: &OnceCell<NameIndex>, list: &'l [T], name_of: impl Fn(&T) -> &str, name: &str) -> impl Iterator<Item = &'l T> {
-    let index = index.get_or_init(|| {
+/// The positions in `list` of the items of each name, which `index` holds (built from `list` the first
+/// time).
+fn index_of<'i, T>(index: &'i OnceCell<NameIndex>, list: &[T], name_of: impl Fn(&T) -> &str) -> &'i NameIndex {
+    index.get_or_init(|| {
         let mut by: NameIndex = HashMap::new();
         for (i, item) in list.iter().enumerate() {
+            #[cfg(test)]
+            counts::read_name();
             by.entry(name_of(item).to_string()).or_default().push(i);
         }
         by
-    });
-    let at: &[usize] = index.get(name).map_or(&[], Vec::as_slice);
+    })
+}
+
+/// The items of `list` named `name`, in order, with their positions in `index` ([`index_of`]).
+fn named<'l, T>(index: &OnceCell<NameIndex>, list: &'l [T], name_of: impl Fn(&T) -> &str, name: &str) -> impl Iterator<Item = &'l T> {
+    let at: &[usize] = index_of(index, list, name_of).get(name).map_or(&[], Vec::as_slice);
     at.iter().filter_map(move |&i| list.get(i))
+}
+
+/// Copies of the items of `list` with one of `names`, in the order of `list`, with their positions in
+/// `index` ([`index_of`]). Without names `list` is not read.
+fn picked<T: Clone>(index: &OnceCell<NameIndex>, list: &[T], name_of: impl Fn(&T) -> &str, names: Option<&BTreeSet<String>>) -> Vec<T> {
+    let Some(names) = names.filter(|names| !names.is_empty()) else { return vec![] };
+    let index = index_of(index, list, name_of);
+    let mut at: Vec<usize> = names.iter().filter_map(|name| index.get(name)).flatten().copied().collect();
+    at.sort_unstable();
+    at.into_iter().filter_map(|i| list.get(i)).cloned().collect()
+}
+
+/// How many names of the lists of documents have been read, for the tests.
+#[cfg(test)]
+pub(crate) mod counts {
+    use std::cell::Cell;
+
+    thread_local! {
+        static NAMES_READ: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Counts one name that goes into an index.
+    pub(super) fn read_name() {
+        NAMES_READ.with(|n| n.set(n.get() + 1));
+    }
+
+    /// The names that [`super::DefIndex`], [`super::NameList`] and [`super::SwatchIndex`] have read on
+    /// this thread.
+    pub(crate) fn names_read() -> usize {
+        NAMES_READ.with(Cell::get)
+    }
 }
 
 /// The brushes references lead to: a document's library, read the first time a brush is used,
@@ -469,6 +510,41 @@ impl<'a> Defs<'a> {
             out.extend(all(Res::GraphDesign, &g.name, [Source::Node(&g.art)]));
         }
         out
+    }
+
+    /// The positions of the swatches that are tints, by the name of the swatch each is a tint of.
+    fn tints(&self) -> &NameIndex {
+        self.index.tints.get_or_init(|| {
+            let mut by: NameIndex = HashMap::new();
+            for (i, w) in self.swatches.iter().enumerate() {
+                if let Some((base, _)) = w.tint_of() {
+                    by.entry(base.to_string()).or_default().push(i);
+                }
+            }
+            by
+        })
+    }
+
+    /// The positions of the graphic styles with each id.
+    fn style_ids(&self) -> &HashMap<u32, Vec<usize>> {
+        self.index.styles.get_or_init(|| {
+            let mut by: HashMap<u32, Vec<usize>> = HashMap::new();
+            for (i, g) in self.styles.iter().enumerate() {
+                by.entry(g.id).or_default().push(i);
+            }
+            by
+        })
+    }
+
+    /// The Normal styles of `src`, the document of these definitions, and what they use.
+    fn normal(&self, src: &Document) -> &(super::NormalType, Used) {
+        self.index.normal.get_or_init(|| {
+            let normal = super::NormalType::of(src);
+            let mut used = Used::default();
+            let styles = [&normal.char_style, &normal.para_style].into_iter().flatten();
+            used.follow(self, styles.flat_map(|s| [Source::Attrs(&s.attrs), Source::Attrs(&s.char_attrs)]).collect());
+            (normal, used)
+        })
     }
 }
 
@@ -568,14 +644,7 @@ impl Used {
         let (res, name) = match r {
             Ref::Style(id) => {
                 if self.styles.insert(id) && id != 0 {
-                    let index = defs.index.styles.get_or_init(|| {
-                        let mut by: HashMap<u32, Vec<usize>> = HashMap::new();
-                        for (i, g) in defs.styles.iter().enumerate() {
-                            by.entry(g.id).or_default().push(i);
-                        }
-                        by
-                    });
-                    let at = index.get(&id).map_or(&[][..], Vec::as_slice);
+                    let at = defs.style_ids().get(&id).map_or(&[][..], Vec::as_slice);
                     todo.extend(at.iter().filter_map(|&i| defs.styles.get(i)).map(|g| Source::Appearance(&g.appearance)));
                 }
                 return;
@@ -701,6 +770,24 @@ impl Used {
     fn carries(&self, w: &Swatch) -> bool {
         let named = is_base(w) || matches!(w.paint, Paint::Gradient(_));
         !w.is_reserved() && (named && self.has(Res::Swatch, &w.name) || w.tint_of().is_some_and(|(b, t)| self.has_tint(b, t)))
+    }
+
+    /// The swatches of `defs` that the clipboard carries ([`Self::carries`]), in their order.
+    fn swatches<'a>(&self, defs: &Defs<'a>) -> Vec<&'a Swatch> {
+        let Some(names) = self.names.get(&Res::Swatch) else { return vec![] };
+        let (by_name, tints) = (index_of(&defs.index.swatches, &defs.swatches, |w| &w.name), defs.tints());
+        let named = names.iter().filter_map(|name| by_name.get(name));
+        let tinted = self.tints.keys().filter_map(|base| tints.get(base));
+        let at: BTreeSet<usize> = named.chain(tinted).flatten().copied().collect();
+        at.into_iter().filter_map(|i| defs.swatches.get(i).copied()).filter(|w| self.carries(w)).collect()
+    }
+
+    /// Copies of the graphic styles of `defs` it uses, in their order.
+    fn graphic_styles(&self, defs: &Defs<'_>) -> Vec<GraphicStyle> {
+        let ids = self.styles.iter().filter(|id| **id != 0);
+        let mut at: Vec<usize> = ids.filter_map(|id| defs.style_ids().get(id)).flatten().copied().collect();
+        at.sort_unstable();
+        at.into_iter().filter_map(|i| defs.styles.get(i)).cloned().collect()
     }
 }
 
@@ -1054,6 +1141,8 @@ impl NameList {
     /// Note the entry added after the others, named `name`.
     fn push(&mut self, name: &str) {
         self.count();
+        #[cfg(test)]
+        counts::read_name();
         let i = self.len;
         self.len += 1;
         // A copy is found by the first entry of its name only.
@@ -1142,6 +1231,87 @@ impl HeldNames {
             ..NameList::of(library.iter().map(|b| b.name.as_str()))
         });
         (library, names)
+    }
+
+    /// Hold the last `count` brushes of `d`, which an import has added and then relinked under their names, as the
+    /// document stores them. The next import reads the library again when storing them can have changed the other
+    /// brushes too ([`vectorcraft_brush::last_stored`]).
+    fn relinked_brushes(&mut self, d: &Document, count: usize) {
+        if let Some(library) = &mut self.library
+            && let Some(others) = library.len().checked_sub(count)
+            && let Some(stored) = vectorcraft_brush::last_stored(d, count)
+        {
+            library.truncate(others);
+            library.extend(stored);
+        } else {
+            (self.brushes, self.library) = (None, None);
+        }
+    }
+}
+
+/// This cache holds the destination document's resource lookups for successive imports. Each import notes what it
+/// adds. The next import that needs the brush library reads it again if any brush added by the previous import holds
+/// images or placed documents or cannot be read back. A command that changes a cached list between imports notes
+/// the change here or starts a new cache.
+#[derive(Debug, Default)]
+pub(crate) struct ImportCache {
+    held: HeldNames,
+    styles: Option<StyleIndex>,
+    /// The swatches, once an import or [`Self::swatch`] has needed them.
+    pub(in crate::cmd) swatches: Option<SwatchIndex>,
+    variants: VariantLookup,
+}
+
+impl ImportCache {
+    /// Note that the art that `imported` added has been laid out ([`Imported::lay_out_added`]). Where that drew the
+    /// graphs in a symbol again, the changes of its instances followed in the stored brushes and the variants, so the
+    /// next import reads both again.
+    pub(in crate::cmd) fn laid_out(&mut self, imported: &Imported) {
+        if !imported.redrawn_symbols.is_empty() {
+            (self.held.brushes, self.held.library) = (None, None);
+            self.variants = VariantLookup::default();
+        }
+    }
+
+    /// Swatch `name` of `d` as [`Document::swatch`] finds it.
+    pub(in crate::cmd) fn swatch<'d>(&mut self, d: &'d Document, name: &str) -> Option<&'d Swatch> {
+        self.swatches.get_or_insert_with(|| SwatchIndex::of(d)).get(d, name)
+    }
+
+    /// The patterns of `d` that an import compares a pattern named `name` with: the first of that name, then the first
+    /// of each numbered copy of it ("Dots 2"), in their order.
+    pub(in crate::cmd) fn patterns_like<'d>(&mut self, d: &'d Document, name: &str) -> Vec<&'d PatternDef> {
+        self.held.list(d, Res::Pattern).candidates(name).filter_map(|i| d.patterns.get(i)).collect()
+    }
+
+    /// The place of pattern `name` in the patterns of `d`, the first one of several with that name.
+    pub(in crate::cmd) fn pattern_place(&mut self, d: &Document, name: &str) -> Option<usize> {
+        self.held.list(d, Res::Pattern).first(name)
+    }
+
+    /// The name for a pattern added to `d` with its swatch: `base`, or the first of "`base` 2", "`base` 3" and so on
+    /// that no pattern, swatch or color group of `d` has.
+    pub(in crate::cmd) fn free_pattern_name(&mut self, d: &Document, base: &str) -> String {
+        let swatches = self.swatches.get_or_insert_with(|| SwatchIndex::of(d));
+        self.held.list(d, Res::Pattern).free_name(base, |n| swatches.taken(n))
+    }
+
+    /// Add pattern `def`, whose name is free ([`Self::free_pattern_name`]), to `d` with its swatch.
+    pub(in crate::cmd) fn add_pattern(&mut self, d: &mut Document, def: PatternDef) {
+        self.held.list(d, Res::Pattern).push(&def.name);
+        self.swatches.get_or_insert_with(|| SwatchIndex::of(d)).note(&def.name, (0, d.swatches.len()));
+        add_pattern(d, def);
+    }
+
+    /// Add graphic style `g` to `d` under a free name and id → that name.
+    pub(in crate::cmd) fn add_graphic_style(&mut self, d: &mut Document, mut g: GraphicStyle) -> String {
+        let index = self.styles.get_or_insert_with(|| StyleIndex::of(&d.graphic_styles));
+        g.name = index.names.free_name(&g.name, |_| false);
+        g.id = index.next_id(d);
+        index.push(&g.name, g.id);
+        let name = g.name.clone();
+        d.graphic_styles.push(g);
+        name
     }
 }
 
@@ -1526,28 +1696,28 @@ fn same_relinked(r: &Relink, ours: &[Arc<Node>], theirs: &[Arc<Node>], same: Sam
 }
 
 /// Art `art` of a definition of `d` with the names a paste into another document gives the sources of
-/// its Template Repeaters ([`name_template_sources_in`]), to compare with copied art.
-fn as_copied(d: &Document, art: &Arc<Node>) -> Arc<Node> {
+/// its Template Repeaters ([`name_template_sources_in`]), to compare with copied art. `variants` is for `d`.
+fn as_copied(d: &Document, variants: &VariantLookup, art: &Arc<Node>) -> Arc<Node> {
     let mut art = art.clone();
-    name_template_sources_in(&mut art, &|name| d.variant_base(name));
+    name_template_sources_in(&mut art, &|name| variants.base(d, name));
     art
 }
 
 /// [`as_copied`] of each object of `art`.
-fn all_as_copied(d: &Document, art: &[Arc<Node>]) -> Vec<Arc<Node>> {
+fn all_as_copied(d: &Document, variants: &VariantLookup, art: &[Arc<Node>]) -> Vec<Arc<Node>> {
     let mut art = art.to_vec();
     let mut masks = ChangedMasks::default();
     for a in &mut art {
-        name_template_sources_in_with(a, &|name| d.variant_base(name), &mut masks);
+        name_template_sources_in_with(a, &|name| variants.base(d, name), &mut masks);
     }
     art
 }
 
 /// Brush `b` of `d` with its art [`as_copied`].
-fn brush_as_copied(d: &Document, b: &Brush) -> Brush {
+fn brush_as_copied(d: &Document, variants: &VariantLookup, b: &Brush) -> Brush {
     let mut b = b.clone();
     let mut masks = ChangedMasks::default();
-    b.art_mut().into_iter().for_each(|a| name_template_sources_with(a, &|name| d.variant_base(name), &mut masks));
+    b.art_mut().into_iter().for_each(|a| name_template_sources_with(a, &|name| variants.base(d, name), &mut masks));
     b
 }
 
@@ -1686,13 +1856,15 @@ fn same_brush(r: &Relink, ours: &Brush, theirs: &Brush) -> bool {
         && (same_art_exactly(&our_art, &their_art) || comparable(&our_art).same(&comparable(&their_art)))
 }
 
-/// Relinks the art of the stored brushes `added` of `d` by `r`. The other entries stay as they were read.
+/// Relinks the art of the brushes `added` of `d`, the last ones that it stores, by `r`. The other entries stay as
+/// they were read.
 fn relink_brushes(d: &mut Document, added: &HashSet<String>, r: &Relink, masks: &mut RelinkedMasks) {
     if added.is_empty() {
         return;
     }
     let Some(stored) = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(Value::as_array_mut) else { return };
-    for raw in stored.iter_mut().filter(|raw| raw.get("name").and_then(Value::as_str).is_some_and(|name| added.contains(name))) {
+    let last = stored.iter_mut().rev().take(added.len());
+    for raw in last.filter(|raw| raw.get("name").and_then(Value::as_str).is_some_and(|name| added.contains(name))) {
         let Ok(mut b) = Brush::from_json(raw.clone()) else { continue };
         b.art_mut().into_iter().for_each(|a| r.node(a, masks));
         if let Ok(v) = serde_json::to_value(&b) {
@@ -1773,7 +1945,7 @@ impl<'c> Def<'c> {
             }
             Def::Symbol(s, options) => d.symbols.get(at).is_some_and(|x| {
                 options.is_none_or(|o| SymbolOptions::of(d, name) == *o) && clipboard.same_densities(d, [&*x.art], [&*s.art]) && {
-                    let ours = as_copied(d, &x.art);
+                    let ours = as_copied(d, &out.variants, &x.art);
                     let redrawn = clipboard.redrawn_art(d, &s.art, false, out, false);
                     same_symbol_art(r, &ours, &s.art, redrawn.as_ref())
                         || clipboard.redrawn_art(d, &s.art, false, out, true).is_some_and(|art| same_symbol_art(r, &ours, &s.art, Some(&art)))
@@ -1782,7 +1954,8 @@ impl<'c> Def<'c> {
             Def::Pattern(p) => d.patterns.get(at).is_some_and(|x| clipboard.same_pattern(d, x, p, false, out)),
             Def::Brush(b) => {
                 let (library, _) = held.brush_library(d);
-                library.get(at).is_some_and(|x| same_brush(r, &brush_as_copied(d, x), b) && clipboard.same_densities(d, x.art(), b.art()))
+                let same = |x: &Brush| same_brush(r, &brush_as_copied(d, &out.variants, x), b) && clipboard.same_densities(d, x.art(), b.art());
+                library.get(at).is_some_and(same)
             }
         }
     }
@@ -2004,6 +2177,8 @@ pub(crate) struct Imported {
     /// Whether a name [`SwatchChoices::reserving`] reserves changed the name a swatch or pattern
     /// came in under.
     pub reserved_named: bool,
+    /// The document's symbols and variants while the import runs, told of each one it adds.
+    variants: VariantLookup,
 }
 
 /// Whether type in `art`, opacity masks included, shows a symbol inline.
@@ -2105,6 +2280,18 @@ pub(in crate::cmd) fn symbols_shown<'a>(d: &'a Document, roots: impl Iterator<It
 }
 
 impl Imported {
+    /// The names in the document of the resources of `kind` ("symbol") that it has under another name
+    /// than their own, by their own. Of several resources with one name the first counts.
+    pub(crate) fn names_of(&self, kind: &str) -> HashMap<&str, &str> {
+        let mut names = HashMap::new();
+        for r in self.renamed.iter().filter(|r| r["kind"] == kind) {
+            if let (Some(from), Some(to)) = (r["from"].as_str(), r["to"].as_str()) {
+                names.entry(from).or_insert(to);
+            }
+        }
+        names
+    }
+
     fn placed(&mut self, r: Res, from: &str, p: &Placed) {
         self.listed(r, from, p);
         if let Placed::Reused(to) | Placed::Renamed(to) = p {
@@ -2326,6 +2513,38 @@ pub(super) fn shared_definition_masks(nodes: &[Node], symbols: &[Symbol], patter
     all.saturating_sub(crate::cmd::object::shared_mask_objects(nodes))
 }
 
+/// Copies objects painted with the resources of one document, with what each uses ([`Clipboard::gather`]).
+/// All gathers share the resource indexes read from the document.
+pub(crate) struct Gatherer<'a> {
+    src: &'a Document,
+    defs: Defs<'a>,
+}
+
+impl<'a> Gatherer<'a> {
+    /// For document `src`, whose brush library goes into `brushes` when a brush is used.
+    pub(crate) fn of(src: &'a Document, brushes: &'a OnceCell<Vec<Brush>>) -> Self {
+        Self { src, defs: Defs::of(src, brushes) }
+    }
+
+    /// The document.
+    pub(crate) fn source(&self) -> &'a Document {
+        self.src
+    }
+
+    /// Pattern `name` of the document, as [`Document::pattern`] finds it.
+    pub(crate) fn pattern(&self, name: &str) -> Option<&'a PatternDef> {
+        named(&self.defs.index.patterns, self.defs.patterns, |p| &p.name, name).next()
+    }
+
+    /// [`Clipboard::gather`] for `nodes` of the document.
+    pub(crate) fn gather(&self, nodes: Vec<Node>) -> Clipboard {
+        let shared_mask_objects = crate::cmd::object::shared_mask_objects(&nodes);
+        let used = Used::of(&self.defs, &nodes);
+        let clip = Clipboard { shared_mask_objects, ..Clipboard::with_used(self.src, &used, &self.defs, nodes) };
+        if clip.check_document_masks().is_err() { clip } else { Session::resolve_clipboard_fonts(self.src, clip) }
+    }
+}
+
 impl Clipboard {
     /// `nodes` (from `src`) and the resources of `src` they use. The type in them that still has a
     /// font name as the file of `src` gave it gets its font here ([`Session::resolve_clipboard_fonts`]);
@@ -2333,16 +2552,16 @@ impl Clipboard {
     /// objects do, keep the stored names too ([`Self::check_document_masks`]): finding the fonts copies the
     /// mask of each object.
     pub(crate) fn gather(src: &Document, nodes: Vec<Node>) -> Self {
-        let shared_mask_objects = crate::cmd::object::shared_mask_objects(&nodes);
-        let clip = Self { shared_mask_objects, ..Self::gather_resources(src, nodes) };
-        if clip.check_document_masks().is_err() { clip } else { Session::resolve_clipboard_fonts(src, clip) }
+        let library = OnceCell::new();
+        let gatherer = Gatherer::of(src, &library);
+        gatherer.gather(nodes)
     }
 
     /// `nodes` and the resources they use, with their font names as stored in `src`.
     pub(super) fn gather_resources(src: &Document, nodes: Vec<Node>) -> Self {
         let library = OnceCell::new();
-        let used = Used::of(&Defs::of(src, &library), &nodes);
-        Self::with_used(src, &used, &library, nodes)
+        let defs = Defs::of(src, &library);
+        Self::with_used(src, &Used::of(&defs, &nodes), &defs, nodes)
     }
 
     /// [`Self::gather`] for `src` with its placed files mounted and their brushes named
@@ -2355,18 +2574,17 @@ impl Clipboard {
         let defs = Defs { placed: Some(PlacedArt { doc: src, written }), ..Defs::of(src, &library) };
         let mut used = Used::of(&defs, &nodes);
         let art = std::mem::take(&mut used.placed_art);
-        (Self::with_used(src, &used, &library, nodes), art)
+        (Self::with_used(src, &used, &Defs { placed: None, ..defs }, nodes), art)
     }
 
-    /// `nodes` and the resources of `src` that `used` names (`library`: the brush library of `src`,
-    /// read when a brush was used).
-    fn with_used(src: &Document, used: &Used, library: &OnceCell<Vec<Brush>>, nodes: Vec<Node>) -> Self {
-        let pick = |r: Res, list: &[TextStyleDef]| list.iter().filter(|s| used.has(r, &s.name)).cloned().collect::<Vec<_>>();
-        // Read when a brush was used.
-        let brushes: Vec<Brush> = match (used.names.get(&Res::Brush), library.get()) {
-            (Some(names), Some(library)) => library.iter().filter(|b| names.contains(&b.name)).cloned().collect(),
-            _ => vec![],
-        };
+    /// `nodes` and the resources of `src` that `used` names. `defs`: the definitions of `src`
+    /// ([`Defs::of`]).
+    fn with_used(src: &Document, used: &Used, defs: &Defs<'_>, nodes: Vec<Node>) -> Self {
+        let ix = &defs.index;
+        let names = |r: Res| used.names.get(&r);
+        // The brush library is read only when a brush is used.
+        let library: &[Brush] = if names(Res::Brush).is_some() { defs.brushes.get() } else { &[] };
+        let brushes: Vec<Brush> = picked(&ix.brushes, library, |b| &b.name, names(Res::Brush));
         let mut frames = std::collections::HashSet::new();
         if !src.text_threads.is_empty() {
             for node in &nodes {
@@ -2378,40 +2596,28 @@ impl Clipboard {
             }
         }
         // The swatches of the Normal styles stay apart from those a paste brings.
-        let mut normal_type = super::NormalType::of(src);
-        let normal: Vec<_> = [&normal_type.char_style, &normal_type.para_style]
-            .into_iter()
-            .flatten()
-            .flat_map(|s| [Source::Attrs(&s.attrs), Source::Attrs(&s.char_attrs)])
-            .collect();
-        if !normal.is_empty() {
-            let mut under = Used::default();
-            under.follow(&Defs::of(src, library), normal);
-            normal_type.swatches = src.swatches_iter().filter(|w| under.carries(w) && !used.carries(w)).cloned().collect();
-        }
-        let symbols: Vec<Symbol> = src.symbols.iter().filter(|s| used.has(Res::Symbol, &s.name)).cloned().collect();
-        let patterns: Vec<PatternDef> = src.patterns.iter().filter(|p| used.has(Res::Pattern, &p.name)).cloned().collect();
-        let graph_designs: Vec<GraphDesign> = src.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)).cloned().collect();
+        let (normal, under) = defs.normal(src);
+        let swatches = under.swatches(defs).into_iter().filter(|w| !used.carries(w)).cloned().collect();
+        let normal_type = super::NormalType { swatches, ..normal.clone() };
+        let symbols: Vec<Symbol> = picked(&ix.symbols, defs.symbols, |s| &s.name, names(Res::Symbol));
+        let variant = |s: &Symbol| Some((s.name.clone(), (*ix.variants.variant(src, &s.name)?).clone()));
+        let patterns: Vec<PatternDef> = picked(&ix.patterns, defs.patterns, |p| &p.name, names(Res::Pattern));
+        let graph_designs: Vec<GraphDesign> = picked(&ix.graph_designs, defs.graph_designs, |g| &g.name, names(Res::GraphDesign));
         let stored = symbols.iter().map(|s| &s.art).chain(patterns.iter().flat_map(|p| &p.art)).chain(graph_designs.iter().map(|g| &g.art));
         let stored_set_densities = src.set_densities_in(stored.map(|art| &**art).chain(brushes.iter().flat_map(Brush::art)));
         Self {
             shared_definition_masks: shared_definition_masks(&nodes, &symbols, &patterns, &graph_designs),
             composite_fonts: used.composite_fonts_from(src),
-            images: src.images.iter().filter(|(k, _)| used.has(Res::Image, k)).map(|(k, b)| (k.clone(), b.clone())).collect(),
+            images: names(Res::Image).into_iter().flatten().filter_map(|k| Some((k.clone(), src.images.get(k)?.clone()))).collect(),
+            symbol_options: symbols.iter().map(|s| (s.name.clone(), SymbolOptions::of(src, &s.name))).collect(),
+            symbol_variants: symbols.iter().filter_map(variant).collect(),
             symbols,
-            symbol_options: src
-                .symbols
-                .iter()
-                .filter(|s| used.has(Res::Symbol, &s.name))
-                .map(|s| (s.name.clone(), SymbolOptions::of(src, &s.name)))
-                .collect(),
-            symbol_variants: src.symbol_variants().into_iter().filter(|(name, _)| used.has(Res::Symbol, name)).collect(),
             patterns,
-            swatches: src.swatches_iter().filter(|w| used.carries(w)).cloned().collect(),
-            tint_sources: src.tint_sources.iter().filter(|(name, _)| used.has(Res::Swatch, name)).map(|(name, s)| (name.clone(), *s)).collect(),
-            graphic_styles: src.graphic_styles.iter().filter(|g| g.id != 0 && used.styles.contains(&g.id)).cloned().collect(),
-            char_styles: pick(Res::CharStyle, &src.char_styles),
-            para_styles: pick(Res::ParaStyle, &src.para_styles),
+            swatches: used.swatches(defs).into_iter().cloned().collect(),
+            tint_sources: names(Res::Swatch).into_iter().flatten().filter_map(|n| Some((n.clone(), *src.tint_sources.get(n)?))).collect(),
+            graphic_styles: used.graphic_styles(defs),
+            char_styles: picked(&ix.char_styles, defs.char_styles, |s| &s.name, names(Res::CharStyle)),
+            para_styles: picked(&ix.para_styles, defs.para_styles, |s| &s.name, names(Res::ParaStyle)),
             normal_type,
             brushes,
             graph_designs,
@@ -2530,8 +2736,14 @@ impl Clipboard {
     /// [`Self::import_into`] for a copy that shows what the import would do: the type in the art
     /// added is not laid out. A copy that is kept has [`Imported::lay_out_added`] called on it.
     pub(crate) fn try_import_into(&self, d: &mut Document, choices: &SwatchChoices, same_doc: bool) -> Result<Imported> {
+        self.try_import_with(d, choices, same_doc, &mut ImportCache::default())
+    }
+
+    /// [`Self::try_import_into`] for one of several imports into `d`, with the `cache` they share. After an
+    /// error neither `d` nor `cache` can be used.
+    pub(crate) fn try_import_with(&self, d: &mut Document, choices: &SwatchChoices, same_doc: bool, cache: &mut ImportCache) -> Result<Imported> {
         let used = self.used(d);
-        self.import_used_with_images(d, &used, choices, same_doc && !self.colors_converted, same_doc)
+        self.import_used_with_images(d, &used, choices, same_doc && !self.colors_converted, same_doc, cache)
     }
 
     /// Give the objects' colors linked to a global or spot swatch whose conflict with `d`
@@ -2570,7 +2782,7 @@ impl Clipboard {
     /// other is matched on its own ([`loop_groups`]). Pasted back into its own document
     /// (`same_doc`), each definition of a loop is the document's of its name.
     fn import_used(&self, d: &mut Document, used: &Used, choices: &SwatchChoices, same_doc: bool) -> Result<Imported> {
-        let mut out = self.import_used_with_images(d, used, choices, same_doc, same_doc)?;
+        let mut out = self.import_used_with_images(d, used, choices, same_doc, same_doc, &mut ImportCache::default())?;
         out.lay_out_added(d, &mut AddedWrap::new());
         Ok(out)
     }
@@ -2607,8 +2819,7 @@ impl Clipboard {
         (def, options): (&Symbol, Option<&SymbolOptions>),
         name: &str,
         same_doc: bool,
-        relink: &Relink,
-        variants: &mut VariantLookup,
+        Imported { relink, variants, .. }: &mut Imported,
     ) {
         if let Some(o) = options {
             o.give(d, name);
@@ -2638,7 +2849,7 @@ impl Clipboard {
     }
 
     /// [`Self::import_used`], with the image blobs matched as those of the document they came
-    /// from when `same_doc_images`.
+    /// from when `same_doc_images`, and with what other imports into `d` have read of it.
     fn import_used_with_images(
         &self,
         d: &mut Document,
@@ -2646,9 +2857,12 @@ impl Clipboard {
         choices: &SwatchChoices,
         same_doc: bool,
         same_doc_images: bool,
+        cache: &mut ImportCache,
     ) -> Result<Imported> {
         self.check_added_masks(d, same_doc)?;
-        let mut out = Imported { unformatted: self.unformatted.clone(), ..Imported::default() };
+        let mut out = Imported { unformatted: self.unformatted.clone(), variants: std::mem::take(&mut cache.variants), ..Imported::default() };
+        // The symbols and patterns added go after these.
+        let (had_symbols, had_patterns) = (d.symbols.len(), d.patterns.len());
         out.relink.color_mode = d.color_mode;
         out.relink.filters = self.filter_links(d, same_doc)?;
         out.relink.template_names = self.symbol_variants.iter().map(|(name, v)| (name.clone(), v.of.clone())).collect();
@@ -2661,7 +2875,7 @@ impl Clipboard {
         }
         // Art that is measured or drawn again below is set in the composite fonts `d` has now.
         let _fonts = (!d.composite_fonts.is_empty()).then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
-        self.import_swatches(d, used, choices, same_doc, &mut out);
+        self.import_swatches(d, used, choices, same_doc, &mut out, &mut cache.swatches);
         self.import_images(d, used, same_doc_images, &mut out)?;
         self.import_kinsoku_sets(d, used, same_doc, &mut out);
         let mut defs: Vec<Def<'_>> = vec![];
@@ -2695,13 +2909,6 @@ impl Clipboard {
         let mut fresh = false;
         // The names in the document of the loop being placed, when it has them all at once.
         let mut matched: BTreeMap<(Res, String), String> = BTreeMap::new();
-        // The names the document has, each kind read the first time one of it is placed, and those its
-        // swatches and color groups have, read the first time a pattern is added. Nothing else in the
-        // loop adds to them.
-        let mut names_held = HeldNames::default();
-        let mut swatch_names: Option<HashSet<String>> = None;
-        // The document's variants, told of each symbol and variant the loop adds.
-        let mut variants = VariantLookup::default();
         // The names placed so far.
         let mut placed = BTreeSet::new();
         for (def, looped, starts) in steps {
@@ -2714,7 +2921,7 @@ impl Clipboard {
             // document's of its name, as outside a loop.
             if let Some(group) = starts.filter(|_| !same_doc) {
                 matched.clear();
-                match names_of_loop(d, group, self, &mut out, &resources, &mut names_held) {
+                match names_of_loop(d, group, self, &mut out, &resources, &mut cache.held) {
                     Some(names) => {
                         for (def, name) in group.iter().zip(names) {
                             let (res, own) = def.key();
@@ -2740,7 +2947,7 @@ impl Clipboard {
                 Def::Style(r, def) => {
                     let mut s = def.clone();
                     out.relink.style(&mut s);
-                    let names = names_held.list(d, r);
+                    let names = cache.held.list(d, r);
                     let theirs = if r == Res::CharStyle { &mut d.char_styles } else { &mut d.para_styles };
                     let p = place(theirs, names, &s, same_doc, |a, b| !fresh && same_def(r == Res::ParaStyle, a, b));
                     if let Some(name) = p.new_name(&def.name) {
@@ -2749,17 +2956,17 @@ impl Clipboard {
                     p
                 }
                 Def::Symbol(def, options) => {
-                    let names = names_held.list(d, Res::Symbol);
+                    let names = cache.held.list(d, Res::Symbol);
                     let matched = if fresh { None } else { self.held_symbol(d, names, (def, options), same_doc, &out) };
                     let p = matched.unwrap_or_else(|| place(&mut d.symbols, names, def, same_doc, |_, _| false));
                     if let Some(name) = p.new_name(&def.name) {
-                        self.finish_symbol(d, (def, options), &name, same_doc, &out.relink, &mut variants);
+                        self.finish_symbol(d, (def, options), &name, same_doc, &mut out);
                         added_symbols.insert(name);
                     }
                     p
                 }
                 Def::Pattern(def) => {
-                    let names = names_held.list(d, Res::Pattern);
+                    let names = cache.held.list(d, Res::Pattern);
                     let found = {
                         let matches = self.pattern_matcher(d, def, same_doc, &out);
                         // One with the incoming rectangle comes before one that the document fitted to its art.
@@ -2771,19 +2978,23 @@ impl Clipboard {
                     };
                     let found = found.and_then(|i| d.patterns.get(i)).map(|x| Placed::found(&def.name, &x.name));
                     let p = found.unwrap_or_else(|| {
-                        let swatch_names = swatch_names.get_or_insert_with(|| taken_names(d));
+                        let swatches = cache.swatches.get_or_insert_with(|| SwatchIndex::of(d));
                         // Its swatch comes along under the same name, which skips the reserved swatch
                         // names too, except its own name when that is reserved for a swatch of it. A
                         // later pattern of the name is not the one the swatch paints with.
                         let skipped = Cell::new(false);
                         let ours = |w: &Swatch| matches!(&w.paint, Paint::Pattern { pattern, .. } if *pattern == def.name);
                         let name = names.free_name(&def.name, |n| {
-                            let used = swatch_names.contains(n);
+                            let used = swatches.taken(n);
                             let held = !used && choices.reserved.get(n).is_some_and(|w| !first || n != def.name || !ours(w));
                             skipped.set(skipped.get() || held);
                             used || held
                         });
                         out.reserved_named |= skipped.get();
+                        if skipped.get() {
+                            // A number left for a swatch is free for an import that does not reserve it.
+                            names.next.remove(&def.name);
+                        }
                         names.push(&name);
                         let mut own = PatternDef { name: name.clone(), ..def.clone() };
                         // The objects of the tile get their ids together: a connector can be attached to a set
@@ -2796,7 +3007,7 @@ impl Clipboard {
                         // otherwise; the swatch the pattern comes with gets another.
                         let placed = choices.reserved.get(&name).is_some_and(|w| ours(w) && w.paint != pattern_paint(&def.name));
                         if placed && d.swatches.last().is_some_and(|w| w.name == name) {
-                            let other = unique_name(&name, |n| n == name || swatch_names.contains(n) || choices.reserved.contains_key(n));
+                            let other = unique_name(&name, |n| n == name || swatches.taken(n) || choices.reserved.contains_key(n));
                             if let Some(w) = d.swatches.last_mut() {
                                 w.name = other;
                             }
@@ -2806,7 +3017,7 @@ impl Clipboard {
                         // when no swatch or color group uses it.
                         let own = first
                             && name != def.name
-                            && !swatch_names.contains(&def.name)
+                            && !swatches.taken(&def.name)
                             && choices.reserved.get(&def.name).is_some_and(|w| w.paint == pattern_paint(&def.name));
                         if own && d.swatches.last().is_some_and(|w| w.name == name) {
                             if let Some(w) = d.swatches.last_mut() {
@@ -2815,17 +3026,19 @@ impl Clipboard {
                             out.reserved_named = true;
                         }
                         // The pattern's swatch, under the name it has now.
-                        swatch_names.extend(d.swatches.last().map(|w| w.name.clone()));
+                        if let Some(w) = d.swatches.last() {
+                            swatches.note(&w.name, (0, d.swatches.len() - 1));
+                        }
                         Placed::added(&def.name, name)
                     });
                     added_patterns.extend(p.new_name(&def.name));
                     p
                 }
                 Def::Brush(b) => {
-                    let (lib, names) = names_held.brush_library(d);
+                    let (lib, names) = cache.held.brush_library(d);
                     let r = &out.relink;
                     let p = place(lib, names, b, same_doc, |ours, theirs| {
-                        !fresh && same_brush(r, &brush_as_copied(d, ours), theirs) && self.same_densities(d, ours.art(), theirs.art())
+                        !fresh && same_brush(r, &brush_as_copied(d, &out.variants, ours), theirs) && self.same_densities(d, ours.art(), theirs.art())
                     });
                     if let Some(name) = p.new_name(&b.name) {
                         // `place` put the brush at the end of `lib`.
@@ -2852,12 +3065,12 @@ impl Clipboard {
         // A source that draws a variant the document has linked to its symbol stays unnamed, so that
         // it follows the symbol's name.
         let mut names = std::mem::take(&mut out.relink.template_names);
-        names.retain(|name, of| variants.base(d, &out.relink.renamed(Res::Symbol, name)) != Some(of.as_str()));
+        names.retain(|name, of| out.variants.base(d, &out.relink.renamed(Res::Symbol, name)) != Some(of.as_str()));
         out.relink.template_names = names;
-        self.import_graphic_styles(d, used, same_doc, &mut out);
+        self.import_graphic_styles(d, used, same_doc, &mut out, &mut cache.styles);
         self.import_graph_designs(d, used, same_doc, &mut out)?;
         for (r, name, def) in added_styles {
-            let at = names_held.list(d, r).first(&name);
+            let at = cache.held.list(d, r).first(&name);
             let theirs = if r == Res::CharStyle { &mut d.char_styles } else { &mut d.para_styles };
             if let Some(s) = at.and_then(|i| theirs.get_mut(i)) {
                 *s = TextStyleDef { name, ..def.clone() };
@@ -2865,17 +3078,21 @@ impl Clipboard {
             }
         }
         let mut masks = RelinkedMasks::default();
-        for s in d.symbols.iter_mut().filter(|s| added_symbols.contains(&s.name)) {
+        for s in d.symbols.iter_mut().skip(had_symbols) {
             out.relink.node(Arc::make_mut(&mut s.art), &mut masks);
         }
         out.added_symbols = added_symbols.into_iter().collect();
-        for p in d.patterns.iter_mut().filter(|p| added_patterns.contains(&p.name)) {
+        for p in d.patterns.iter_mut().skip(had_patterns) {
             for a in &mut p.art {
                 out.relink.node(Arc::make_mut(a), &mut masks);
             }
         }
         out.added_patterns = added_patterns.into_iter().collect();
         relink_brushes(d, &added_brushes, &out.relink, &mut masks);
+        if !added_brushes.is_empty() {
+            cache.held.relinked_brushes(d, added_brushes.len());
+        }
+        cache.variants = std::mem::take(&mut out.variants);
         out.relinks = !(out.relink.renames.is_empty()
             && out.relink.filters.is_empty()
             && out.relink.styles.is_empty()
@@ -3073,6 +3290,9 @@ impl Clipboard {
         for g in &self.graphic_styles {
             appearance_filters(&g.appearance, &mut found);
         }
+        if found.is_empty() {
+            return Ok(BTreeMap::new());
+        }
         let mut taken: BTreeSet<String> = d.svg_filters.iter().map(|f| f.name.clone()).chain(found.iter().map(|(n, _)| n.clone())).collect();
         // The document's first filter of each name.
         let mut filters = HashMap::new();
@@ -3233,12 +3453,21 @@ impl Clipboard {
 
     /// Global and spot colours (a name conflict merges or adds as `choices` say), then the tint
     /// swatches of the tints used and the gradient swatches.
-    fn import_swatches(&self, d: &mut Document, used: &Used, choices: &SwatchChoices, same_doc: bool, out: &mut Imported) {
+    /// `index`: the swatches of `d`, read here when they have not been.
+    fn import_swatches(
+        &self,
+        d: &mut Document,
+        used: &Used,
+        choices: &SwatchChoices,
+        same_doc: bool,
+        out: &mut Imported,
+        index: &mut Option<SwatchIndex>,
+    ) {
         let bases = self.used_bases(used);
         if bases.is_empty() && !self.swatches.iter().any(|w| used.carries(w)) {
             return;
         }
-        let mut index = SwatchIndex::of(d);
+        let index = index.get_or_insert_with(|| SwatchIndex::of(d));
         // Plate-only names still occupy the incoming raster's namespace.
         let plate_names: BTreeSet<String> = self
             .images
@@ -3260,8 +3489,9 @@ impl Clipboard {
         }
         let tints = bases.iter().filter_map(|w| Some((w.name.clone(), self.tint_source_of(w)?))).collect();
         let namespace = SwatchNames { plates: plate_names, occupied, orphaned, reserved: &choices.reserved, tints };
-        let conflicts: BTreeSet<String> =
-            if same_doc { BTreeSet::new() } else { self.conflicts(d, used).into_iter().map(|(w, _)| w.name.clone()).collect() };
+        // As [`Self::conflicts`] finds them.
+        let conflict = |w: &Swatch| !same_doc && index.get(d, &w.name).is_some_and(|t| self.conflict(d, w, t));
+        let conflicts: BTreeSet<String> = bases.iter().filter(|w| conflict(w)).map(|w| w.name.clone()).collect();
         // What links to a name that several swatches have follows the first of them. The others come in
         // without taking the name from it.
         let mut firsts: HashMap<&str, &Swatch> = HashMap::new();
@@ -3284,7 +3514,7 @@ impl Clipboard {
                 }
                 Placed::Existing
             } else {
-                let (p, reserved_named) = add_swatch(d, &mut index, w, w, same_doc, &out.relink, &namespace);
+                let (p, reserved_named) = add_swatch(d, index, w, w, same_doc, &out.relink, &namespace);
                 out.reserved_named |= reserved_named;
                 p
             };
@@ -3314,15 +3544,15 @@ impl Clipboard {
         for def in self.swatches.iter().filter(|w| !is_base(w) && used.carries(w)) {
             let mut w = def.clone();
             out.relink.paint(&mut w.paint);
-            let (p, reserved_named) = add_swatch(d, &mut index, &w, def, same_doc, &out.relink, &namespace);
+            let (p, reserved_named) = add_swatch(d, index, &w, def, same_doc, &out.relink, &namespace);
             out.reserved_named |= reserved_named;
             place(out, def, &p);
         }
     }
 
-    /// Graphic styles: in the source document by id, elsewhere by name and look.
-    fn import_graphic_styles(&self, d: &mut Document, used: &Used, same_doc: bool, out: &mut Imported) {
-        let mut index: Option<StyleIndex> = None;
+    /// Graphic styles: in the source document by id, elsewhere by name and look. `index`: those of `d`,
+    /// read here when they have not been.
+    fn import_graphic_styles(&self, d: &mut Document, used: &Used, same_doc: bool, out: &mut Imported, index: &mut Option<StyleIndex>) {
         for g in self.graphic_styles.iter().filter(|g| used.styles.contains(&g.id)) {
             let index = index.get_or_insert_with(|| StyleIndex::of(&d.graphic_styles));
             let mut new = g.clone();
@@ -3372,7 +3602,7 @@ impl Clipboard {
     /// With `as_drawn`, compare the saved wrap shapes. For reuse, compare the designs
     /// with their wrap shapes resolved in the current fonts.
     fn design_differs(&self, d: &Document, ours: &GraphDesign, same_doc: bool, out: &Imported, as_drawn: bool) -> bool {
-        let copied = as_copied(d, &ours.art);
+        let copied = as_copied(d, &out.variants, &ours.art);
         self.graph_designs.iter().find(|g| g.name == ours.name).is_none_or(|g| {
             if as_drawn && self.rewrapped_designs.contains(&g.name) {
                 return true;
@@ -3405,7 +3635,7 @@ impl Clipboard {
         };
         let compares = !held.is_empty() && !(same_doc && names.first(&def.name).is_some());
         let redrawn = compares.then(|| self.redrawn_art(d, &def.art, same_doc, out, false)).flatten();
-        let ours: HashMap<&str, Arc<Node>> = held.iter().map(|s| (s.name.as_str(), as_copied(d, &s.art))).collect();
+        let ours: HashMap<&str, Arc<Node>> = held.iter().map(|s| (s.name.as_str(), as_copied(d, &out.variants, &s.art))).collect();
         let find = |redrawn: Option<&Redrawn>| {
             names.find(&def.name, same_doc, |i| {
                 d.symbols.get(i).is_some_and(|s| {
@@ -3435,9 +3665,9 @@ impl Clipboard {
             let ours = d.graph_designs.iter().find(|g| g.name == *name);
             ours.is_none_or(|ours| {
                 let theirs = || self.graph_designs.iter().find(|g| g.name == *name);
+                let copied = || [as_copied(d, &out.variants, &ours.art)];
                 !self.design_differs(d, ours, same_doc, out, false)
-                    || theirs()
-                        .is_some_and(|theirs| same_relinked(&out.relink, &[as_copied(d, &ours.art)], std::slice::from_ref(&theirs.art), same_design))
+                    || theirs().is_some_and(|theirs| same_relinked(&out.relink, &copied(), std::slice::from_ref(&theirs.art), same_design))
             })
         })
     }
@@ -3469,7 +3699,7 @@ impl Clipboard {
             }
             let def = ours;
             let same_tile = def.tile == theirs.tile;
-            let ours = all_as_copied(d, &def.art);
+            let ours = all_as_copied(d, &out.variants, &def.art);
             let resizes = || def.size_tile_to_art && crate::cmd::tile_fit::shows_measured_art(d, def);
             if (same_tile || resizes())
                 && same_art(&out.relink, &ours, &theirs.art)
@@ -3618,8 +3848,9 @@ pub(crate) struct LoadedStyle {
 /// styles first, and the warnings of the import. An error, as [`Clipboard::import_into`] gives.
 pub(crate) fn import_text_styles(src: &Document, d: &mut Document, chars: bool, paras: bool) -> Result<(Vec<LoadedStyle>, Vec<String>)> {
     let library = OnceCell::new();
-    let used = Used::of_text_styles(&Defs::of(src, &library), chars, paras);
-    let clip = Clipboard::with_used(src, &used, &library, vec![]);
+    let defs = Defs::of(src, &library);
+    let used = Used::of_text_styles(&defs, chars, paras);
+    let clip = Clipboard::with_used(src, &used, &defs, vec![]);
     let before = [&d.char_styles, &d.para_styles].map(|l| l.iter().map(|s| s.name.clone()).collect::<BTreeSet<_>>());
     let mut out = clip.import_used(d, &used, &SwatchChoices::default(), false)?;
     let mut placed: Vec<LoadedStyle> = vec![];
@@ -3668,7 +3899,7 @@ fn import_looks_with(
     // The look goes on an empty path, so that its SVG filters are renamed where `d` gives their
     // names other filters, as a pasted object's are.
     let carrier = Node::path(vectorcraft_doc::NodeId(0), craft_geom::PathData::default(), look.clone());
-    let clip = Clipboard::with_used(src, &used, &library, vec![carrier]);
+    let clip = Clipboard::with_used(src, &used, &defs, vec![carrier]);
     let out = clip.import_used(d, &used, choices, false)?;
     let (mut look, mut attrs) = (look.clone(), attrs.clone());
     out.relink.appearance(&mut look);
@@ -3698,9 +3929,10 @@ pub(crate) fn import_patterns(src: &Document, d: &mut Document, attrs: &mut Map<
 pub(crate) fn pattern_resources(src: &Document, attrs: &Map<String, Value>) -> Result<Option<Document>> {
     let paints = pattern_paints(attrs);
     let library = OnceCell::new();
+    let defs = Defs::of(src, &library);
     let mut used = Used::default();
-    used.follow(&Defs::of(src, &library), vec![Source::Attrs(&paints)]);
-    let clip = Clipboard::with_used(src, &used, &library, vec![]);
+    used.follow(&defs, vec![Source::Attrs(&paints)]);
+    let clip = Clipboard::with_used(src, &used, &defs, vec![]);
     if clip.patterns.is_empty() {
         return Ok(None);
     }
@@ -3730,8 +3962,9 @@ pub(crate) fn graph_design_library(src: &Document) -> Result<Option<Document>> {
     }
     let names: Vec<String> = src.graph_designs.iter().map(|g| g.name.clone()).collect();
     let library = OnceCell::new();
-    let used = designs_used(&Defs::of(src, &library), &names);
-    let clip = Clipboard::with_used(src, &used, &library, vec![]);
+    let defs = Defs::of(src, &library);
+    let used = designs_used(&defs, &names);
+    let clip = Clipboard::with_used(src, &used, &defs, vec![]);
     clip.check_document_masks()?;
     let mut d = clip.to_document();
     // A new document's default swatches and graphic styles give way to the source's of the same
@@ -3773,7 +4006,7 @@ pub(crate) fn import_graph_designs(src: &Document, d: &mut Document, names: &[St
     let held = |n: &str| d.graph_designs.iter().any(|x| x.name == n);
     let followed: Vec<GraphDesign> = src.graph_designs.iter().filter(|g| names.contains(&g.name) || !held(&g.name)).cloned().collect();
     let used = designs_used(&Defs { graph_designs: &followed, ..Defs::of(src, &library) }, names);
-    let clip = Clipboard::with_used(src, &used, &library, vec![]);
+    let clip = Clipboard::with_used(src, &used, &Defs::of(src, &library), vec![]);
     clip.import_used(d, &used, &SwatchChoices::default(), false)
 }
 
@@ -3825,8 +4058,15 @@ impl SwatchIndex {
         index
     }
 
+    /// Note the color group named `name` added after the others.
+    pub(in crate::cmd) fn note_group(&mut self, name: &str) {
+        self.groups.insert(name.to_string());
+    }
+
     /// Note the swatch at `place`, named `name`, after those before it.
     pub(in crate::cmd) fn note(&mut self, name: &str, place: SwatchPlace) {
+        #[cfg(test)]
+        counts::read_name();
         // Only the first swatch of a name is found by it.
         if self.at.contains_key(name) {
             return;
@@ -3851,6 +4091,21 @@ impl SwatchIndex {
             copies.remove(&place);
         }
         Some(place.1)
+    }
+
+    /// Note that the ungrouped swatch at `from`, named `name`, is at `to` now, closer to the first one. Several swatches
+    /// that move up are noted in their order: the one that was at `to` has left the index or moved up before.
+    pub(in crate::cmd) fn moved(&mut self, name: &str, from: usize, to: usize) {
+        let (from, to) = ((0, from), (0, to));
+        // A later swatch of a name is not in the index.
+        let Some(place) = self.at.get_mut(name).filter(|place| **place == from) else { return };
+        *place = to;
+        if let Some((base, _)) = name.rsplit_once(' ')
+            && let Some(copies) = self.copies.get_mut(base)
+            && copies.remove(&from)
+        {
+            copies.insert(to);
+        }
     }
 
     /// The swatch of `d` at `place`.
@@ -4396,6 +4651,219 @@ mod tests {
         Symbol { name: name.into(), art: Arc::new(Node::group(NodeId(1), vec![Arc::new(instance)])), dynamic: true }
     }
 
+    /// The objects of one document that are copied one after another each bring the resources they use, in the
+    /// order of the document's lists, and the names in the lists are read once for all of them.
+    #[test]
+    fn objects_copied_one_after_another_each_bring_what_they_use() {
+        use vectorcraft_doc::NodeId;
+        let ink = |name: &str, tint: f32| Paint::Solid { color: Color::gray(0.5), swatch: Some(name.into()), tint };
+        let painted = |paint: Paint| {
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            Node::path(NodeId(1), square, Appearance::basic(paint, Paint::None, 0.0))
+        };
+        let tile = |name: &str, paint: Paint| PatternDef::new(name, vec![Arc::new(painted(paint))]);
+        let mut d = Document::new(100.0, 100.0);
+        let half = Swatch { name: "Half ink".into(), paint: ink("Ink", 0.5), global: false, spot: false };
+        d.swatches = vec![gray("Sky", 0.2), half, gray("Ink", 0.1), gray("Alone", 0.4), gray("Ink", 0.9)].into();
+        d.swatch_groups = vec![vectorcraft_color::SwatchGroup { name: "Sea".into(), swatches: vec![gray("Deep", 0.6)] }].into();
+        // The stripes are painted with the dots, and two patterns have that name.
+        d.patterns = vec![tile("Stripes", pattern_paint("Dots")), tile("Dots", ink("Ink", 1.0)), tile("Dots", ink("Sky", 1.0))];
+        let dot = Symbol { name: "Dot".into(), art: Arc::new(painted(ink("Sky", 1.0))), dynamic: false };
+        d.symbols = vec![dot, holding("Card", "Dot")];
+        let deep = GraphicStyle { appearance: Appearance::basic(ink("Deep", 1.0), Paint::None, 0.0), ..style("Diver", 2, 1.0) };
+        d.graphic_styles = vec![style("Glow", 1, 0.5), deep].into();
+        let card = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Card".into(), xf: craft_geom::Affine::IDENTITY });
+        let mut styled = painted(Paint::None);
+        styled.extras_mut().graphic_style = Some(2);
+
+        // Each object with the names of its swatches, patterns, symbols and graphic styles.
+        let objects: [(Node, [&[&str]; 4]); _] = [
+            (painted(ink("Ink", 0.5)), [&["Half ink", "Ink", "Ink"], &[], &[], &[]]),
+            (painted(pattern_paint("Stripes")), [&["Sky", "Ink", "Ink"], &["Stripes", "Dots", "Dots"], &[], &[]]),
+            (painted(ink("Deep", 1.0)), [&["Deep"], &[], &[], &[]]),
+            (card, [&["Sky"], &[], &["Dot", "Card"], &[]]),
+            (painted(Paint::solid(Color::BLACK)), [&[], &[], &[], &[]]),
+            (styled, [&["Deep"], &[], &[], &["Diver"]]),
+            (painted(ink("Ink", 0.25)), [&["Ink", "Ink"], &[], &[], &[]]),
+        ];
+        let library = OnceCell::new();
+        let gatherer = Gatherer::of(&d, &library);
+        let before = counts::names_read();
+        for (i, (object, brought)) in objects.into_iter().enumerate() {
+            let clip = gatherer.gather(vec![object.clone()]);
+            assert_eq!(clip.nodes, [object], "object {i}");
+            let swatches: Vec<&str> = clip.swatches.iter().map(|w| w.name.as_str()).collect();
+            let patterns: Vec<&str> = clip.patterns.iter().map(|p| p.name.as_str()).collect();
+            let symbols: Vec<&str> = clip.symbols.iter().map(|s| s.name.as_str()).collect();
+            let styles: Vec<&str> = clip.graphic_styles.iter().map(|g| g.name.as_str()).collect();
+            assert_eq!([swatches, patterns, symbols, styles], brought.map(<[&str]>::to_vec), "object {i}");
+        }
+        let (read, held) = (counts::names_read() - before, d.swatches_iter().count() + d.patterns.len() + d.symbols.len());
+        assert!(read <= held, "{read} names read, {held} in the document");
+
+        // An object that is copied with the art of placed files finds and takes its resources in one read too.
+        let before = counts::names_read();
+        let (clip, art) = Clipboard::gather_with_placed(&d, vec![painted(pattern_paint("Stripes"))], &|_| None);
+        let (read, held) = (counts::names_read() - before, d.swatches_iter().count() + d.patterns.len());
+        assert!(read <= held, "{read} names read with placed files, {held} in the document");
+        assert_eq!((clip.patterns.len(), clip.swatches.len(), art.len()), (3, 3, 0));
+    }
+
+    /// A square of 10 pt with the look `look`.
+    fn square(look: Appearance) -> Node {
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        Node::path(vectorcraft_doc::NodeId(1), path, look)
+    }
+
+    /// An art brush that draws a square filled with `fill`.
+    fn square_brush(name: &str, fill: Paint) -> Brush {
+        let art = square(Appearance::basic(fill, Paint::None, 0.0));
+        Brush { name: name.into(), kind: vectorcraft_brush::BrushKind::Art(vectorcraft_brush::ArtBrush { art, ..Default::default() }) }
+    }
+
+    /// A pattern of a square that is stroked with brush `brush`, in a tile of the size `size`.
+    fn brushed_pattern(name: &str, size: f64, brush: &str) -> PatternDef {
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some(brush.into());
+        PatternDef { art: vec![Arc::new(square(look))], ..pattern(name, size) }
+    }
+
+    /// Brings all patterns of `src` into `d` one after another, with the lookups that they share.
+    fn import_patterns_in_turn(src: &Document, d: &mut Document) {
+        let library = OnceCell::new();
+        let gatherer = Gatherer::of(src, &library);
+        let mut cache = ImportCache::default();
+        for p in &src.patterns {
+            let clip = gatherer.gather(vec![square(Appearance::basic(pattern_paint(&p.name), Paint::None, 0.0))]);
+            clip.try_import_with(d, &SwatchChoices::add_all(), false, &mut cache).unwrap();
+        }
+    }
+
+    /// A number that one import leaves for a reserved swatch is free for the next import, which reserves no name.
+    #[test]
+    fn a_number_left_for_a_reserved_swatch_is_free_for_the_next_import() {
+        let (mut d, mut cache) = (Document::new(100.0, 100.0), ImportCache::default());
+        d.patterns.push(pattern("Tile", 10.0));
+        let kept = Swatch { name: "Tile 2".into(), paint: Paint::solid(Color::BLACK), global: false, spot: false };
+        let reserving = SwatchChoices::add_all().reserving(&Arc::new(BTreeMap::from([(kept.name.clone(), kept)])));
+        for (size, choices) in [(20.0, reserving), (30.0, SwatchChoices::add_all())] {
+            let mut src = Document::new(100.0, 100.0);
+            src.patterns.push(pattern("Tile", size));
+            let clip = Clipboard::gather(&src, vec![square(Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0))]);
+            clip.try_import_with(&mut d, &choices, false, &mut cache).unwrap();
+        }
+        let held: Vec<(&str, f64)> = d.patterns.iter().map(|p| (p.name.as_str(), p.width())).collect();
+        assert_eq!(held, [("Tile", 10.0), ("Tile 3", 20.0), ("Tile 2", 30.0)]);
+    }
+
+    /// Patterns that are imported one after another, each with a brush of its own, read the names of the
+    /// document's brushes a few times, not once for each pattern.
+    #[test]
+    fn patterns_that_each_bring_a_brush_read_the_names_of_the_brushes_a_few_times() {
+        const HELD: usize = 200;
+        const BROUGHT: usize = 20;
+        let brushes = |name: &str, count: usize| -> Vec<Brush> {
+            (0..count).map(|i| square_brush(&format!("{name}{i}"), Paint::solid(Color::gray(i as f32 / 1000.0)))).collect()
+        };
+        let (mut src, mut d) = (Document::new(100.0, 100.0), Document::new(100.0, 100.0));
+        vectorcraft_brush::store(&mut src, &brushes("Nib", BROUGHT));
+        src.patterns = (0..BROUGHT).map(|i| brushed_pattern(&format!("Tile{i}"), 20.0 + i as f64, &format!("Nib{i}"))).collect();
+        vectorcraft_brush::store(&mut d, &brushes("Own", HELD));
+        let before = counts::names_read();
+        import_patterns_in_turn(&src, &mut d);
+        let read = counts::names_read() - before;
+        assert!(read <= 3 * (HELD + 4 * BROUGHT), "{read} names read, {HELD} brushes in the document");
+        let names = |name: &str| (0..BROUGHT).map(|i| format!("{name}{i}")).collect::<Vec<_>>();
+        let library = vectorcraft_brush::library(&d);
+        assert_eq!(library.iter().skip(HELD).map(|b| b.name.clone()).collect::<Vec<_>>(), names("Nib"));
+        assert_eq!(d.patterns.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), names("Tile"));
+    }
+
+    /// A brush that one import brings is found again by the next import that shares its lookups, in the art that
+    /// the document stores: the color of that art has another name there.
+    #[test]
+    fn the_next_import_finds_the_brush_that_the_one_before_it_brought() {
+        let mut src = Document::new(100.0, 100.0);
+        src.swatches = vec![gray("Ink", 0.2)].into();
+        let ink = Paint::Solid { color: Color::gray(0.2), swatch: Some("Ink".into()), tint: 1.0 };
+        vectorcraft_brush::store(&mut src, &[square_brush("Nib", ink)]);
+        src.patterns = vec![brushed_pattern("One", 20.0, "Nib"), brushed_pattern("Two", 30.0, "Nib")];
+        // The document has another color under the name of the brush's.
+        let mut d = Document::new(100.0, 100.0);
+        d.swatches = vec![gray("Ink", 0.9)].into();
+        import_patterns_in_turn(&src, &mut d);
+        let linked = |n: &Node| match n.appearance.fill_paint() {
+            Paint::Solid { swatch, .. } => swatch,
+            _ => None,
+        };
+        let brought = vectorcraft_brush::library(&d).into_iter().filter(|b| b.name.starts_with("Nib"));
+        let brought: Vec<(String, Vec<Option<String>>)> = brought.map(|b| (b.name.clone(), b.art().into_iter().map(linked).collect())).collect();
+        assert_eq!(brought, [("Nib".to_string(), vec![Some("Ink 2".to_string())])]);
+        assert_eq!(d.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["One", "Two"]);
+    }
+
+    /// A brush with an image in its art is found again by the next import too, in the library as the document
+    /// stores it then.
+    #[test]
+    fn the_next_import_reuses_a_brush_that_holds_an_image() {
+        use vectorcraft_doc::NodeId;
+
+        let (mut src, mut d) = (Document::new(100.0, 100.0), Document::new(100.0, 100.0));
+        src.swatches = vec![gray("Ink", 0.2)].into();
+        d.swatches = vec![gray("Ink", 0.9)].into();
+        let ink = Paint::Solid { color: Color::gray(0.2), swatch: Some("Ink".into()), tint: 1.0 };
+        let image = Node::new(
+            NodeId(2),
+            NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+                key: "Photo".into(),
+                width: 4,
+                height: 4,
+                xf: craft_geom::Affine::IDENTITY,
+                link: Some(vectorcraft_doc::LinkInfo::new("/art/photo.png")),
+                placement: Default::default(),
+                pixels: None,
+            })),
+        );
+        let colored = square(Appearance::basic(ink, Paint::None, 0.0));
+        let art = Node::group(NodeId(3), vec![Arc::new(colored), Arc::new(image)]);
+        let brush =
+            Brush { name: "Photo Nib".into(), kind: vectorcraft_brush::BrushKind::Art(vectorcraft_brush::ArtBrush { art, ..Default::default() }) };
+        vectorcraft_brush::store(&mut src, &[brush]);
+        vectorcraft_brush::store(&mut d, &[]);
+        src.patterns = vec![brushed_pattern("One", 20.0, "Photo Nib"), brushed_pattern("Two", 30.0, "Photo Nib")];
+        import_patterns_in_turn(&src, &mut d);
+        let library = vectorcraft_brush::library(&d);
+        assert_eq!(library.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Photo Nib"]);
+        let strokes: Vec<_> = d.patterns.iter().map(|p| p.art[0].appearance.stroke().unwrap().brush.as_deref()).collect();
+        assert_eq!(strokes, [Some("Photo Nib"), Some("Photo Nib")]);
+    }
+
+    /// Laying out an import that drew a symbol's graphs again can change the stored brushes. The next import compares
+    /// its brush with the one that the document stores then, and adds its own where they differ.
+    #[test]
+    fn the_next_import_compares_the_brushes_as_laying_out_left_them() {
+        for (redrawn, strokes) in [(false, ["Nib", "Nib"]), (true, ["Nib", "Nib 2"])] {
+            let (mut src, mut d) = (Document::new(100.0, 100.0), Document::new(100.0, 100.0));
+            vectorcraft_brush::store(&mut src, &[square_brush("Nib", Paint::solid(Color::gray(0.2)))]);
+            src.patterns = vec![brushed_pattern("One", 20.0, "Nib"), brushed_pattern("Two", 30.0, "Nib")];
+            let library = OnceCell::new();
+            let gatherer = Gatherer::of(&src, &library);
+            let mut cache = ImportCache::default();
+            for p in &src.patterns {
+                let clip = gatherer.gather(vec![square(Appearance::basic(pattern_paint(&p.name), Paint::None, 0.0))]);
+                let mut imported = clip.try_import_with(&mut d, &SwatchChoices::add_all(), false, &mut cache).unwrap();
+                if redrawn && p.name == "One" {
+                    vectorcraft_brush::store(&mut d, &[square_brush("Nib", Paint::solid(Color::gray(0.5)))]);
+                    let old = square(Appearance::basic(Paint::None, Paint::None, 0.0));
+                    imported.redrawn_symbols.insert("Chart".into(), Arc::new(old));
+                }
+                cache.laid_out(&imported);
+            }
+            let drawn: Vec<_> = d.patterns.iter().map(|p| p.art[0].appearance.stroke().unwrap().brush.as_deref()).collect();
+            assert_eq!(drawn, strokes.map(Some), "redrawn: {redrawn}");
+        }
+    }
+
     /// The names of a loop are tried in the paste's own renames, which are as they were afterwards,
     /// whether the document has the loop or not.
     #[test]
@@ -4456,7 +4924,7 @@ mod tests {
         used.names.entry(Res::Swatch).or_default().extend(swatches.iter().map(|w| w.name.clone()));
         let clip = Clipboard { swatches, ..Clipboard::default() };
         let mut out = Imported::default();
-        clip.import_swatches(d, &used, choices, same_doc, &mut out);
+        clip.import_swatches(d, &used, choices, same_doc, &mut out, &mut None);
         out
     }
 
@@ -4498,12 +4966,10 @@ mod tests {
         d.swatches = (0..N).map(|i| gray(&format!("Ink{i}"), 0.1)).collect::<Vec<_>>().into();
         // Half merge with the document's, half come in.
         let pasted: Vec<Swatch> = (0..N).map(|i| gray(&format!("Ink{}", i + N / 2), 0.9)).collect();
-        // Those in color groups included.
-        let held = d.swatches_iter().count();
         let before = vectorcraft_doc::swatches::swatch_scans();
         paste_swatches(&mut d, pasted, &SwatchChoices::default(), false);
-        // One pass finds the conflicts.
-        assert_eq!(vectorcraft_doc::swatches::swatch_scans() - before, held);
+        // The index finds them: no name is compared with those of the document's swatches in turn.
+        assert_eq!(vectorcraft_doc::swatches::swatch_scans() - before, 0);
         assert_eq!(d.swatches.len(), N + N / 2);
     }
 
@@ -4612,6 +5078,32 @@ mod tests {
         assert!(index.taken("Sky") && index.taken(REGISTRATION) && !index.taken("Ink 2"));
     }
 
+    /// An index that is told of the swatches that left and of those that moved up is the one that the
+    /// document gives when its swatches are read again.
+    #[test]
+    fn a_swatch_index_follows_the_swatches_that_move_up() {
+        let names = ["Ink", "Sky", "Ink 2", "Ink 10", "Ink", "Ink 3"];
+        let mut d = Document::new(100.0, 100.0);
+        d.swatches = names.map(|name| gray(name, 0.1)).to_vec().into();
+        d.swatch_groups = vec![vectorcraft_color::SwatchGroup { name: "Sea".into(), swatches: vec![gray("Ink 4", 0.3)] }].into();
+        let mut index = SwatchIndex::of(&d);
+        // Sky and the first numbered copy leave, and the swatches behind them move up by two.
+        assert_eq!((index.forget_ungrouped("Sky"), index.forget_ungrouped("Ink 2")), (Some(1), Some(2)));
+        d.swatches.drain(1..3);
+        for (from, name) in names.iter().enumerate().skip(3) {
+            index.moved(name, from, from - 2);
+        }
+        let read_again = SwatchIndex::of(&d);
+        let copies = |index: &SwatchIndex| {
+            let held = index.copies.iter().filter(|(_, places)| !places.is_empty());
+            held.map(|(base, places)| (base.clone(), places.clone())).collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(index.at, read_again.at);
+        assert_eq!(copies(&index), copies(&read_again));
+        assert_eq!(index.at.get("Ink 3"), Some(&(0, 3)));
+        assert_eq!(index.near(&d, "Ink", false), ["Ink", "Ink 10", "Ink 3", "Ink 4"]);
+    }
+
     /// Graphic style `name` whose look is its opacity.
     fn style(name: &str, id: u32, opacity: f32) -> GraphicStyle {
         GraphicStyle {
@@ -4632,7 +5124,7 @@ mod tests {
         let used = Used { styles: ids.iter().copied().collect(), ..Used::default() };
         let clip = Clipboard { graphic_styles: styles, ..Clipboard::default() };
         let mut out = Imported::default();
-        clip.import_graphic_styles(d, &used, same_doc, &mut out);
+        clip.import_graphic_styles(d, &used, same_doc, &mut out, &mut None);
         ids.iter().map(|id| out.relink.styles.get(id).copied()).collect()
     }
 
@@ -4754,7 +5246,7 @@ mod separated_tests {
     /// Paste the clipboard's resources with Add selected for every swatch conflict.
     fn paste_inks(clip: &Clipboard, used: &Used, d: &mut Document) -> Imported {
         let mut out = Imported::default();
-        clip.import_swatches(d, used, &SwatchChoices::add_all(), false, &mut out);
+        clip.import_swatches(d, used, &SwatchChoices::add_all(), false, &mut out, &mut None);
         clip.import_images(d, used, false, &mut out).unwrap();
         out
     }
@@ -4909,7 +5401,7 @@ mod separated_tests {
                     d.swatches.push(Swatch { paint: Paint::solid(Color::BLACK), ..swatch });
                 }
                 let mut out = Imported::default();
-                clip.import_swatches(&mut d, &used, &SwatchChoices::add_all(), false, &mut out);
+                clip.import_swatches(&mut d, &used, &SwatchChoices::add_all(), false, &mut out, &mut None);
                 clip.import_images(&mut d, &used, false, &mut out).unwrap();
                 let pasted = d.images[&out.relink.renamed(Res::Image, "ink")].separated().unwrap();
                 let ink = &pasted.plates[0];
@@ -4932,7 +5424,7 @@ mod separated_tests {
                 // A repeated paste reuses the same shortened swatch and rewritten image.
                 let (swatches, images) = (d.swatches.len(), d.images.len());
                 let mut repeated = Imported::default();
-                clip.import_swatches(&mut d, &used, &SwatchChoices::add_all(), false, &mut repeated);
+                clip.import_swatches(&mut d, &used, &SwatchChoices::add_all(), false, &mut repeated, &mut None);
                 clip.import_images(&mut d, &used, false, &mut repeated).unwrap();
                 assert_eq!(repeated.relink.renamed(Res::Swatch, &name), ink.name);
                 assert_eq!(d.swatches.len(), swatches);
