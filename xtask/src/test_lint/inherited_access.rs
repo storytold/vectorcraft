@@ -10,9 +10,10 @@
 //! returns, also through locals, when neither the test nor that function has protected a file before it read the
 //! list: with one of [`PROTECTS`], or with a function of the file that has one. A protection counts when it runs:
 //! one under a condition counts when each branch that goes on has one, one in a loop counts when the loop goes over
-//! items that are written out, and one in a named closure counts where the closure is called. Code that a `cfg` or an `if cfg!(…)` leaves out on Windows does not count, and neither does
-//! a comparison of a part of the list ([`PARTS`]). The rule does not check that the protected file is the one that
-//! is compared, and does not find a list that the test reads without a function of its own.
+//! items that are written out, and one in a named closure counts where the closure is called. Code that a `cfg` or
+//! an `if cfg!(…)` leaves out on Windows does not count, and neither does a comparison of a part of the list
+//! ([`PARTS`]). The rule does not check that the protected file is the one that is compared, and does not find a
+//! list that the test reads without a function of its own.
 
 use std::collections::BTreeSet;
 
