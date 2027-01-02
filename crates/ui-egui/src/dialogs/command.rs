@@ -1730,7 +1730,7 @@ mod tests {
             let limit = most_rows(command, key).expect("a limit");
             for value in [json!(2), json!(2.0)] {
                 let kind = row(command, key, &value, Setting::of(&app)).expect("a row").kind;
-                let whole = matches!(kind, ParamKind::Int { min: Some(1), max, default: 2 } if max == Some(limit));
+                let whole = matches!(kind, ParamKind::Int { min: Some(1), max, default: 2, .. } if max == Some(limit));
                 assert!(whole, "{command} {key} {value}: {kind:?}");
             }
             let part = row(command, key, &json!(2.5), Setting::of(&app)).expect("a row").kind;

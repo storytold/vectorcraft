@@ -320,8 +320,9 @@ fn a_cmyk_tiff_kept_as_it_is_shares_its_files_buffer() {
 fn to_shared_copies_borrowed_bytes_and_buffers_with_excess_capacity() {
     use std::sync::Arc;
 
+    type Hold = fn(FileBytes<'_>) -> Arc<Vec<u8>>;
     let bytes = b"abc";
-    let held: [fn(FileBytes<'_>) -> Arc<Vec<u8>>; 2] = [|file| file.to_shared(), |file| file.try_shared("a.pdf").unwrap()];
+    let held: [Hold; 2] = [|file| file.to_shared(), |file| file.try_shared("a.pdf").unwrap()];
     for hold in held {
         let shared = Arc::new(bytes.to_vec());
         assert!(Arc::ptr_eq(&hold(FileBytes::Shared(&shared)), &shared));
