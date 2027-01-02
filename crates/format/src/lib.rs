@@ -76,7 +76,7 @@ use vectorcraft_doc::geom::path::MAX_READ_ANCHORS;
 use vectorcraft_doc::lost::Lost;
 use vectorcraft_doc::node::{MAX_BUFFERED_VALUES, MAX_READ_NODES, with_node_budget_in_chunks};
 use vectorcraft_doc::source::{Chunks, SPARE_MEMORY, Source, SourceError, free_memory};
-use vectorcraft_doc::{Document, ImageBlob};
+use vectorcraft_doc::{Document, ImageBlob, NodeKind};
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "test-access"))]
 pub use atomic::refuse_next_rename;
@@ -344,7 +344,7 @@ impl SaveOptions {
             return false;
         }
         let objects: usize = doc.layers.iter().map(|l| l.count()).sum();
-        objects <= PRETTY_MAX_OBJECTS && body(doc, self).is_ok_and(|b| pretty_size_at_most(&b, PRETTY_MAX_BYTES))
+        objects <= PRETTY_MAX_OBJECTS && body(doc, self, save_budget()).is_ok_and(|b| pretty_size_at_most(&b, PRETTY_MAX_BYTES))
     }
 }
 
@@ -405,8 +405,9 @@ pub struct Limited {
 /// images taken out. An infinite canvas is refused for a version older than
 /// [`INFINITE_CANVAS_SINCE`]: apps of those versions would remove its far art. A document whose
 /// artboards all reach beyond its canvas is refused too, since reading refuses it, unless
-/// `o.artboards_beyond_canvas` is set.
-fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
+/// `o.artboards_beyond_canvas` is set. So is one with more objects or anchors than `budget` takes, when the
+/// reader takes every file as one chunk.
+fn body(doc: &Document, o: &SaveOptions, budget: Budget) -> Result<Body, FormatError> {
     let version = o.version;
     if doc.canvas.is_infinite() && version < INFINITE_CANVAS_SINCE {
         return Err(FormatError::InfiniteCanvasTooOld(version));
@@ -468,12 +469,18 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
         d.live_stars_to_paths();
     }
     d.prune_svg_source_ids();
+    // The reader takes more of a longer file, so what doesn't fit the first chunk is only checked once
+    // it is written, unless the reader takes every file as one chunk. Before the version 1 form is made,
+    // which takes memory for each object.
+    if cfg!(target_family = "wasm") || budget.chunk == u64::MAX {
+        budget.check_saved(d.native_read_size(), Chunks::default())?;
+    }
     let v1 = if version == 1 { Some(v1_form(&d)?) } else { None };
     Ok(Body { d, v1, blobs, linked, limited })
 }
 
-/// Bytes of memory for an object in the version 1 form of a document, less than any object takes: its JSON map
-/// alone takes more.
+/// Bytes of memory for an object, a run of type or a mesh point in the version 1 form of a document, less than
+/// any of them takes: its JSON map alone takes more.
 const V1_OBJECT: u64 = 256;
 
 /// Bytes of memory for an anchor in that form, less than any anchor takes: it has four JSON maps, one for itself
@@ -481,17 +488,38 @@ const V1_OBJECT: u64 = 256;
 const V1_ANCHOR: u64 = 512;
 
 /// The version 1 form of `d`. It is made in memory, with the art of an opacity mask for each object that has the
-/// mask, so a document whose objects and anchors do not fit in the free memory is the error
+/// mask, so a document whose objects, anchors and type do not fit in the free memory is the error
 /// [`FormatError::TooMuchArt`].
 fn v1_form(d: &Document) -> Result<serde_json::Value, FormatError> {
     let (objects, anchors) = d.native_read_size();
-    let needed = (objects as u64).saturating_mul(V1_OBJECT).saturating_add((anchors as u64).saturating_mul(V1_ANCHOR));
+    let (parts, text) = v1_parts(d);
+    let maps = (objects as u64).saturating_add(parts).saturating_mul(V1_OBJECT);
+    let needed = maps.saturating_add((anchors as u64).saturating_mul(V1_ANCHOR)).saturating_add(text);
     if free_memory().is_some_and(|free| needed > free) {
         return Err(FormatError::TooMuchArt);
     }
     let mut v = serde_json::to_value(d).map_err(encode_err)?;
     legacy::anchors_to_v1(&mut v);
     Ok(v)
+}
+
+/// How many runs of type and mesh points the art of `d` has, and the bytes of the text in the runs, the art of an
+/// opacity mask counted for each object that has the mask.
+fn v1_parts(d: &Document) -> (u64, u64) {
+    let (mut parts, mut text) = (0u64, 0u64);
+    let symbols = d.symbols.iter().map(|s| &s.art);
+    let designs = d.graph_designs.iter().map(|g| &g.art);
+    let roots = d.layers.iter().chain(symbols).chain(designs).chain(d.patterns.iter().flat_map(|p| &p.art));
+    vectorcraft_doc::swatches::walk_with_mask_uses(roots.map(|root| &**root), &mut |n, uses| {
+        let (held, bytes): (usize, usize) = match &n.kind {
+            NodeKind::Text(t) => (t.runs.len(), t.runs.iter().map(|run| run.text.len()).sum()),
+            NodeKind::Mesh(mesh) => (mesh.points.len(), 0),
+            _ => return,
+        };
+        parts = parts.saturating_add((held as u64).saturating_mul(uses as u64));
+        text = text.saturating_add((bytes as u64).saturating_mul(uses as u64));
+    });
+    (parts, text)
 }
 
 /// The bytes that one program can address at most: 47 bits on a 64-bit processor.
@@ -759,13 +787,8 @@ pub fn with_save_node_budget<T>(max: usize, f: impl FnOnce() -> T) -> T {
 fn save_to_within(doc: &Document, o: &SaveOptions, limits: Limits, budget: Budget, w: impl Write) -> Result<Limited, FormatError> {
     o.check()?;
     let pretty = o.pretty && !o.compress;
-    let Body { d, v1, blobs, linked, limited } = body(doc, o)?;
+    let Body { d, v1, blobs, linked, limited } = body(doc, o, budget)?;
     let art = d.native_read_size();
-    // The reader takes more of a longer file, so what doesn't fit the first chunk is only checked once
-    // it is written, unless the reader takes every file as one chunk.
-    if cfg!(target_family = "wasm") || budget.chunk == u64::MAX {
-        budget.check_saved(art, Chunks::default())?;
-    }
     let written = std::cell::Cell::new(0);
     let w = Counted { w, written: &written };
     let entries = Entries { blobs: &blobs, linked: &linked, include_linked: o.include_linked };
@@ -2380,7 +2403,7 @@ mod tests {
             for members in [&full, &SaveOptions::default()] {
                 for pretty in [false, true] {
                     let o = SaveOptions { version, pretty, ..members.clone() };
-                    let b = body(&d, &o).unwrap();
+                    let b = body(&d, &o, save_budget()).unwrap();
                     let mut file = craft_vectorcraft_format::File::new(Written(&b));
                     file.format = if version < 3 { LEGACY_EXTENSION } else { EXTENSION }.into();
                     file.version = version;
@@ -2919,30 +2942,58 @@ mod tests {
         assert!(load_file_within(&bytes, objects - 1, vectorcraft_doc::node::MAX_BUFFERED_VALUES).is_err());
     }
 
-    /// A version 1 save makes the whole document in memory, so it refuses one whose objects and anchors, those of
-    /// shared masks counted for each object that has the mask, do not fit in the free memory. Other versions are
-    /// written without that, and where the free memory isn't known every version is saved.
+    /// A version 1 save makes the whole document in memory, so it refuses one whose art, that of shared masks
+    /// counted for each object that has the mask, does not fit in the free memory. Other versions are written
+    /// without that, and where the free memory isn't known every version is saved.
     #[test]
     fn a_version_1_save_needs_free_memory_for_the_art_of_shared_masks() {
-        use craft_geom::{Rect, shapes};
+        use craft_geom::{Point, Rect, Vec2, shapes};
+        use vectorcraft_doc::color::Color;
         use vectorcraft_doc::shared_mask_art::nested;
         use vectorcraft_doc::source::with_free;
-        use vectorcraft_doc::{Appearance, Node, NodeId};
+        use vectorcraft_doc::{Appearance, CharStyle, GradientMesh, MeshPoint, Node, NodeId, TextObject};
+
+        let square = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), Appearance::default());
+        let text = TextObject::point(Point::ZERO, &"n".repeat(1000), CharStyle::default());
+        let points = (0..4).map(|i| MeshPoint::new(Point::new(f64::from(i % 2), f64::from(i / 2)), Color::BLACK, 1.0, [Vec2::ZERO; 4])).collect();
+        let kinds = [NodeKind::Text(Box::new(text)), NodeKind::Mesh(GradientMesh { rows: 1, cols: 1, points })];
+        let [text, mesh] = kinds.map(|kind| Node::new(NodeId(900), kind));
+        // The bytes that each object needs beside those for an object.
+        for (object, own) in [(square, 4 * V1_ANCHOR), (text, V1_OBJECT + 1000), (mesh, 4 * V1_OBJECT)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let art = nested(&mut doc, object, 3);
+            doc.insert(doc.default_layer(), 0, art).unwrap();
+            let (objects, _) = doc.native_read_size();
+            // Three levels of shared masks give eight ways to the object.
+            let enough = objects as u64 * V1_OBJECT + 8 * own;
+            for (version, free, saved) in [(1, Some(enough), true), (1, Some(enough - 1), false), (1, None, true), (2, Some(0), true)] {
+                let options = SaveOptions { version, ..SaveOptions::default() };
+                let mut bytes = vec![];
+                let out = with_free(free, None, || save_to(&doc, &options, &mut bytes));
+                let what = format!("version {version}, {free:?} bytes free, {own} bytes for the object");
+                assert_eq!(out.is_ok(), saved, "{what}");
+                assert_eq!(matches!(out, Err(FormatError::TooMuchArt)), bytes.is_empty(), "{what}");
+            }
+        }
+    }
+
+    /// A save for a reader that takes the file as one chunk refuses a document with more objects than that reader
+    /// takes before it makes the version 1 form in memory, also where the free memory isn't known.
+    #[test]
+    fn a_capped_version_1_save_is_refused_before_its_document_is_made_in_memory() {
+        use vectorcraft_doc::shared_mask_art::nested;
+        use vectorcraft_doc::source::with_free;
+        use vectorcraft_doc::{Node, NodeId};
 
         let mut doc = Document::new(100.0, 100.0);
-        let square = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), Appearance::default());
-        let art = nested(&mut doc, square, 3);
+        let art = nested(&mut doc, Node::group(NodeId(900), vec![]), 30);
         doc.insert(doc.default_layer(), 0, art).unwrap();
-        let (objects, anchors) = doc.native_read_size();
-        assert_eq!(anchors, 4 * 8, "the square counts for each of the 8 ways to it");
-        let enough = objects as u64 * V1_OBJECT + anchors as u64 * V1_ANCHOR;
-        for (version, free, saved) in [(1, Some(enough), true), (1, Some(enough - 1), false), (1, None, true), (2, Some(0), true)] {
-            let options = SaveOptions { version, ..SaveOptions::default() };
-            let mut bytes = vec![];
-            let out = with_free(free, None, || save_to(&doc, &options, &mut bytes));
-            assert_eq!(out.is_ok(), saved, "version {version}, {free:?} bytes free");
-            assert_eq!(matches!(out, Err(FormatError::TooMuchArt)), bytes.is_empty(), "version {version}, {free:?} bytes free");
-        }
+        check_size(&doc).expect("few enough objects for a file");
+        let options = SaveOptions { version: 1, ..SaveOptions::default() };
+        let mut bytes = vec![];
+        let out = with_free(None, None, || save_to_capped(&doc, &options, MAX_JSON, &mut bytes));
+        assert!(matches!(out, Err(FormatError::TooMuchArt)));
+        assert!(bytes.is_empty());
     }
 
     /// A document of `n` ellipses on one layer.
