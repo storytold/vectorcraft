@@ -39,7 +39,8 @@ pub(super) fn to_objects(w: &mut Writer<'_>, n: &Node, t: &TextObject, mode: Mod
     w.payload.stories.push(story);
     let mut text = co::Text::new(id, frame(t, own));
     if matches!(t.kind, TextKind::Area { .. }) {
-        area(&mut text, &t.area, own);
+        let followed = || w.clip.text_threads.iter().any(|thread| thread.iter().position(|id| *id == n.id).is_some_and(|i| i + 1 < thread.len()));
+        area(&mut text, t, followed, own);
     }
     Some(CoKind::Text(text))
 }
@@ -273,7 +274,45 @@ fn started_at(sp: &craft_geom::SubPath, at: f64) -> craft_geom::SubPath {
     craft_geom::SubPath::new(anchors, true)
 }
 
-fn area(text: &mut co::Text, a: &AreaOptions, own: &mut Vec<&'static str>) {
+/// The Area Type Options that set the lines of type `t` where they are, for type whose lines go lower
+/// or higher than its own put them ([`AreaOptions::lines_lower`]): with a fixed first baseline, which
+/// is measured from the top for centered type and type at the bottom too. `None` when a line would be
+/// elsewhere with them, or when a frame that is `followed` by another could take a line from it.
+/// Type too large for its frame, without a line to keep in place, has its own options.
+fn fixed_lines(t: &TextObject, followed: impl Fn() -> bool) -> Option<AreaOptions> {
+    let lay_out = |t: &TextObject| vectorcraft_text::layout(FontDb::global(), t).lines;
+    let mut fixed = t.clone();
+    fixed.area.line_shift = None;
+    let lines = lay_out(t);
+    let Some(first) = lines.first() else { return Some(fixed.area) };
+    let mut offset = first.first_baseline;
+    if t.area.vertical_align != VerticalAlign::Top {
+        if matches!(t.area.vertical_align, VerticalAlign::Center | VerticalAlign::Bottom) {
+            fixed.area.vertical_align = VerticalAlign::Top;
+        }
+        let lower = first.baseline - lay_out(&fixed).first()?.baseline;
+        // The frame holds as many lines as fit below its top, and more once they start higher.
+        if lower < -1e-6 && followed() {
+            return None;
+        }
+        offset += lower;
+    }
+    (fixed.area.first_baseline, fixed.area.first_baseline_min) = (FirstBaseline::Fixed, offset);
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    let placed = lay_out(&fixed);
+    let alike = placed.len() == lines.len() && placed.iter().zip(&lines).all(|(a, b)| near(a.baseline, b.baseline) && near(a.x0, b.x0));
+    alike.then_some(fixed.area)
+}
+
+/// Writes the Area Type Options of `t` to `text`. The predicate `followed` says whether another
+/// frame comes after this one in the thread.
+fn area(text: &mut co::Text, t: &TextObject, followed: impl Fn() -> bool, own: &mut Vec<&'static str>) {
+    let moved = t.area.lines_lower() != (0.0, 0.0);
+    let fixed = if moved { fixed_lines(t, followed) } else { None };
+    if moved && fixed.is_none() {
+        own.push(needs::TEXT_LAYOUT);
+    }
+    let a = fixed.as_ref().unwrap_or(&t.area);
     text.columns = NonZeroU32::new(u32::try_from(a.columns).unwrap_or(1)).unwrap_or(NonZeroU32::MIN);
     text.gutter = a.gutter;
     text.insets = co::Insets { top: a.inset, right: a.inset, bottom: a.inset, left: a.inset };

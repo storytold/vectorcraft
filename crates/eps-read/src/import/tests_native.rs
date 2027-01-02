@@ -10797,6 +10797,84 @@ fn area_type_keeps_its_area_type_options() {
     assert_eq!(texts[2].area, vectorcraft_doc::AreaOptions::default());
 }
 
+/// The file has the lines of a thread's first frame only. The first line goes where it is there, and a
+/// later frame sets its lines as much higher when it has the same First Baseline and vertical
+/// alignment. Area frames with another First Baseline or alignment stay as their own options say, and
+/// type on a path has no line shift. A frame whose line shift the file saved keeps it.
+#[test]
+fn a_later_frame_of_a_thread_sets_its_lines_as_the_first_one_does() {
+    let frame = |(x0, y0, x1, y1): (f64, f64, f64, f64), options: &str| {
+        format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 {options} >> >> >>", canvas_rect(x0, y0, x1, y1))
+    };
+    let (a, b, c) = (canvas(10.0, 9.0), canvas(80.0, 9.0), canvas(90.0, 5.0));
+    let path = format!(
+        "<< /0 << /0 [ 0 0 ] /1 << /0 [ {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} ] >> /2 << /0 2 /6 [ 0.0 2.0 ] >> >> >>",
+        a.0, a.1, a.0, a.1, b.0, b.1, b.0, b.1, b.0, b.1, b.0, b.1, b.0, b.1, c.0, c.1
+    );
+    let frames = [
+        frame((30.0, 70.0, 80.0, 90.0), ""),
+        frame((30.0, 40.0, 80.0, 60.0), ""),
+        frame((30.0, 10.0, 80.0, 30.0), "/13 1"),
+        path,
+        frame((10.0, 10.0, 25.0, 30.0), "/10 << /0 2 /1 0 >>"),
+    ];
+    let whole = document_of(&frames, &[story("one two three four five six seven eight\r", &[0, 1, 2, 3, 4], "/0 0", "/1 8.0")]);
+    // The first frame's one line, 5 pt below its top at 90.
+    let doc = first_laid_out_in_a_line(&whole, &[0, 1, 2, 3, 4], canvas(30.0, 85.0), 8);
+    let objects: String = (0..5).map(|k| frame_object(0, k)).collect();
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &objects)), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = text_of(&r.document.layers[1]);
+    let [first, second, centered, on_path, cap_height] = texts.as_slice() else { panic!("five frames: {:?}", r.warnings) };
+    let vectorcraft_doc::TextKind::Area { frame } = &first.kind else { panic!("area type: {:?}", first.kind) };
+    let line = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), first).lines.remove(0);
+    let below = line.baseline - frame.bounds().unwrap().y0;
+    assert!((below - 5.0).abs() < 1e-6, "{below} below the top");
+    let shift = first.area.line_shift.expect("the line is higher than its ascent puts it");
+    assert!(shift.first < 0.0 && shift.last == 0.0, "{shift:?}");
+    assert_eq!(second.area.line_shift, Some(shift));
+    assert_eq!((centered.area.vertical_align, centered.area.line_shift), (vectorcraft_doc::VerticalAlign::Center, None));
+    assert!(matches!(on_path.kind, vectorcraft_doc::TextKind::OnPath { .. }));
+    assert_eq!(on_path.area.line_shift, None);
+    assert_eq!(cap_height.area.vertical_align, vectorcraft_doc::VerticalAlign::Top);
+    assert_eq!(cap_height.area.first_baseline, vectorcraft_doc::FirstBaseline::CapHeight);
+    assert_eq!(cap_height.area.line_shift, None);
+
+    let mark = crate::ai_editing::LINE_SHIFT;
+    let saved = format!("%{mark} {{\"first\":0.25}} 0\n%{mark} {{\"first\":-0.25}} 1\n%AI5_NumLayers:");
+    let art = art.replacen("%AI5_NumLayers:", &saved, 1);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = text_of(&r.document.layers[1]);
+    let [first, second, ..] = texts.as_slice() else { panic!("threaded frames: {:?}", r.warnings) };
+    for (t, first) in [(first, 0.25), (second, -0.25)] {
+        assert_eq!(t.area.line_shift, Some(vectorcraft_doc::LineShift { first, ..Default::default() }));
+    }
+}
+
+/// A later frame of a thread with room for a line where its options put it. The file has the first
+/// frame's line lower than that frame's options put it, and as much lower the later frame has no room
+/// for its own: it is made taller.
+#[test]
+fn a_later_frame_is_made_taller_for_a_first_line_that_goes_lower() {
+    let frame = |y0: f64, y1: f64| format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(30.0, y0, 80.0, y1));
+    let whole = document_of(&[frame(70.0, 90.0), frame(48.0, 60.0)], &[story("one two three four five six\r", &[0, 1], "/0 0", "/1 8.0")]);
+    // The first frame's one line, 12 pt below its top at 90.
+    let doc = first_laid_out_in_a_line(&whole, &[0, 1], canvas(30.0, 78.0), 8);
+    let objects = frame_object(0, 0) + &frame_object(0, 1);
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &objects)), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = text_of(&r.document.layers[1]);
+    let [first, second] = texts.as_slice() else { panic!("two frames: {:?}", r.warnings) };
+    let line = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), first).lines.remove(0);
+    assert!(line.ascent + line.descent < 12.0, "a frame of 12 pt has room for a line where its options put it: {line:?}");
+    let shift = first.area.line_shift.expect("the line is lower than its ascent puts it");
+    assert!(shift.first > 0.0, "{shift:?}");
+    assert_eq!(second.area.line_shift, Some(shift));
+    let [a, b] = [first, second].map(|t| t.area_frame().unwrap().bounds().unwrap());
+    assert!((b.y0 - a.y0 - 30.0).abs() < 1e-6, "its top stays: {b:?}");
+    assert!(b.height() >= line.baseline - a.y0 + line.descent, "{b:?} has no room for {line:?}");
+}
+
 /// Area type threaded through two frames takes the page's type in both: the story is made whole in
 /// its first frame's text object, and the second frame, empty until the thread is added, shows the
 /// rest of it, so the page's type there has its story's words. Nothing is noted as left out.
@@ -12902,6 +12980,26 @@ fn a_copied_area_type_object_is_framed_where_its_own_art_path_is() {
     assert!((b.x0 - 30.0).abs() < 1e-6 && (b.y0 - 30.0).abs() < 1e-6 && (b.x1 - 80.0).abs() < 1e-6 && (b.y1 - 50.0).abs() < 1e-6, "{b:?}");
 }
 
+/// The file has the line of a copied object in its original's frame, here at the center of it. The
+/// copy is centered in its own frame, which is taller, with its line at the center there.
+#[test]
+fn a_copied_centered_area_type_object_uses_its_own_frame_center() {
+    let area = format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 /13 1 >> >> >>", canvas_rect(10.0, 20.0, 60.0, 40.0));
+    let doc = document_of(&[area], &[story("Copied\r", &[0], "/0 0", "/1 8.0")]);
+    let doc = laid_out_in_a_line(&doc, 0, canvas(10.0, 30.0), 7);
+    let copy = framed_object(0, 0, [30.0, 50.0, 80.0, 90.0], "", "N");
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &copy)), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = text_of(&r.document.layers[1]);
+    let [t] = texts.as_slice() else { panic!("one area frame: {:?}", r.warnings) };
+    assert_eq!(t.area.vertical_align, vectorcraft_doc::VerticalAlign::Center);
+    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let baselines = lay.baselines();
+    let [(start, _)] = baselines.as_slice() else { panic!("one baseline: {baselines:?}") };
+    let y = (t.xf * *start).y;
+    assert!((y - 30.0).abs() < 1e-6, "baseline at {y}, frame center at 30");
+}
+
 /// The lines a file laid area type out in stay in use whatever frame the import gives it: its own
 /// art path, a little off the text document's or of another shape, and one made taller for its type.
 #[test]
@@ -12944,9 +13042,15 @@ fn area_document(text: &str, [x0, y0, x1, y1]: [f64; 4]) -> String {
 
 /// The text document `doc` with the story of frame `frame` laid out in one line of `n` characters,
 /// which starts at `(x, y)` on the canvas.
-fn laid_out_in_a_line(doc: &str, frame: usize, (x, y): (f64, f64), n: usize) -> String {
-    let story = format!("/1 << /0 [ << /0 {frame} >> ]");
-    assert_eq!(doc.matches(&story).count(), 1, "one story of frame {frame}");
+fn laid_out_in_a_line(doc: &str, frame: usize, at: (f64, f64), n: usize) -> String {
+    first_laid_out_in_a_line(doc, &[frame], at, n)
+}
+
+/// [`laid_out_in_a_line`] for the story threaded through `frames`: its first frame has the line.
+fn first_laid_out_in_a_line(doc: &str, frames: &[usize], (x, y): (f64, f64), n: usize) -> String {
+    let named: Vec<String> = frames.iter().map(|frame| format!("<< /0 {frame} >>")).collect();
+    let story = format!("/1 << /0 [ {} ]", named.join(" "));
+    assert_eq!(doc.matches(&story).count(), 1, "one story of the frames {frames:?}");
     let line = format!(
         "/2 [ << /99 /PC /6 [ << /99 /F /0 << /0 [ {x} {y} ] >> /6 [ << /99 /R /6 [ << /99 /R /6 [ << /99 /L /6 [ \
          << /99 /S /0 << /0 [ 0.0 0.0 ] >> /15 << /0 {n} >> >> ] >> ] >> ] >> ] >> ] >> ]"

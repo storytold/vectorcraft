@@ -1,3 +1,4 @@
+use super::breaking::lowered;
 use super::flow::flow;
 use super::region::Region;
 use super::{Affine, Ctx, Mojikumi, Punct, Range, Rect, SGlyph, Tcy, TextLayout, TextObject, VerticalAlign, continues_cluster, is_cjk, punct};
@@ -523,6 +524,146 @@ fn cell_space(out: &TextLayout, regions: &[Region]) -> Vec<Option<(f64, f64, usi
         .collect()
 }
 
+/// For each line, which of its cell's baselines it is on, counted from the cell's first.
+fn baseline_steps(out: &TextLayout, cells: usize) -> Vec<usize> {
+    // Each cell's baselines and the lowest of them.
+    let mut seen: Vec<(Vec<f64>, f64)> = vec![(vec![], f64::NEG_INFINITY); cells];
+    out.lines
+        .iter()
+        .map(|l| {
+            let Some((baselines, lowest)) = seen.get_mut(l.region) else { return 0 };
+            // A line below all the others of its cell is on a baseline of its own.
+            if l.baseline < *lowest + 1e-6
+                && let Some(k) = baselines.iter().rposition(|b| (b - l.baseline).abs() < 1e-6)
+            {
+                return k;
+            }
+            *lowest = lowest.max(l.baseline);
+            baselines.push(l.baseline);
+            baselines.len() - 1
+        })
+        .collect()
+}
+
+/// Move each line down by its distance in `by`, with its glyphs and their inline graphics.
+fn move_lines(out: &mut TextLayout, by: &[f64]) {
+    for (l, d) in out.lines.iter_mut().zip(by) {
+        l.baseline += d;
+    }
+    for g in &mut out.glyphs {
+        let d = by.get(g.line).copied().unwrap_or(0.0);
+        if d != 0.0 {
+            let m = Affine::translate((0.0, d));
+            g.outline.apply_affine(m);
+            g.xf = m * g.xf;
+            g.origin.y += d;
+        }
+    }
+    // Inline art moves with its glyph's line.
+    for i in &mut out.inlines {
+        let d = out.glyphs.get(i.glyph).and_then(|g| by.get(g.line)).copied().unwrap_or(0.0);
+        if d != 0.0 {
+            let m = Affine::translate((0.0, d));
+            i.xf = m * i.xf;
+            i.bounds = m.transform_rect_bbox(i.bounds);
+        }
+    }
+}
+
+/// Are all cells upright boxes without text wrap, whose lines are as wide at every height?
+fn plain(regions: &[Region]) -> bool {
+    regions.iter().all(|r| (r.rect || r.polys.is_empty()) && r.wraps.is_empty())
+}
+
+/// Flow the text again in the cells `regions` as they are now. When they hold less of it than the
+/// layout there is, that one stays. Whether there is a new one.
+fn flow_again(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, regions: &[Region]) -> bool {
+    let laid_out = |out: &TextLayout| out.lines.last().map_or(0, |l| l.end);
+    let before = laid_out(&cx.out);
+    let prev = (
+        std::mem::take(&mut cx.out.glyphs),
+        std::mem::take(&mut cx.out.lines),
+        std::mem::take(&mut cx.out.inlines),
+        std::mem::take(&mut cx.out.markers),
+        std::mem::take(&mut cx.out.repeat_marks),
+        std::mem::replace(&mut cx.out.overflow, false),
+    );
+    flow(cx, paras, t, Some(regions));
+    let holds = laid_out(&cx.out) >= before;
+    if !holds {
+        (cx.out.glyphs, cx.out.lines, cx.out.inlines, cx.out.markers, cx.out.repeat_marks, cx.out.overflow) = prev;
+    }
+    holds
+}
+
+/// Move the lines of cells that are aligned other than to the top by what
+/// [`lines_lower`](super::LayoutOptions::lines_lower) says. Center and Bottom move all lines of a cell
+/// by the first line's share. Justify moves the first and the last line each by its own share, and the
+/// lines between them by their part of both, and keeps the lines at least their leading apart. A cell
+/// holds the lines that fit where they are aligned, so the last one can pass its bottom by as much as
+/// it goes lower.
+///
+/// In cells whose lines are not as wide at every height, the text flows again with its lines there. It
+/// stays where it is aligned when it doesn't fit.
+pub(super) fn lower_lines(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, regions: &mut [Region]) {
+    let (first, last) = cx.opts.lines_lower;
+    if (first, last) == (0.0, 0.0) {
+        return;
+    }
+    let min = cx.opts.first_baseline_min.max(0.0);
+    let justify = cx.opts.vertical_align == VerticalAlign::Justify;
+    let steps = if justify { baseline_steps(&cx.out, regions.len()) } else { vec![] };
+    let step = |line: usize| steps.get(line).copied().unwrap_or(0);
+    // How far each cell's first and last lines go, and how many baselines the last is below the first:
+    // 0 when all lines go as far.
+    let mut ends: Vec<Option<(f64, f64, usize)>> = vec![None; regions.len()];
+    for (i, l) in cx.out.lines.iter().enumerate() {
+        let Some(cell) = ends.get_mut(l.region) else { continue };
+        let (_, _, count) = cell.get_or_insert_with(|| {
+            let by = first * l.ascent;
+            // A justified first line hangs from the top.
+            let top = if justify { lowered(l.first_baseline, by, min) - l.first_baseline } else { by };
+            (top, last * l.ascent, 0)
+        });
+        *count = step(i).max(*count);
+    }
+    for (r, cell) in regions.iter().zip(&mut ends) {
+        if let Some((top, bottom, count)) = cell
+            && *count > 0
+        {
+            // `gap` is what the alignment added to the leading.
+            *bottom = bottom.max(*top - r.gap * *count as f64);
+        }
+    }
+    if !plain(regions) {
+        for (r, ends) in regions.iter_mut().zip(ends) {
+            let Some((top, bottom, count)) = ends else { continue };
+            r.shift += top;
+            // The cell's bottom goes with its last line, so the cell has room for as many lines.
+            if count > 0 {
+                r.gap += (bottom - top) / count as f64;
+                r.cell.y1 += bottom;
+            } else {
+                r.cell.y1 += top;
+            }
+        }
+        flow_again(cx, paras, t, regions);
+        return;
+    }
+    let by: Vec<f64> = cx
+        .out
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| match ends.get(l.region).copied().flatten() {
+            Some((top, bottom, count)) if count > 0 => top + (bottom - top) * step(i) as f64 / count as f64,
+            Some((top, ..)) => top,
+            None => 0.0,
+        })
+        .collect();
+    move_lines(&mut cx.out, &by);
+}
+
 /// Area Type Options "Align" other than Top: move each cell's lines down. Rectangular cells
 /// without text wrap shift their lines (centre: half the space left below the last line;
 /// bottom: all of it; justify: the first line stays, each further line gets an equal share of it).
@@ -531,56 +672,42 @@ fn cell_space(out: &TextLayout, regions: &[Region]) -> Vec<Option<(f64, f64, usi
 /// pass that would push text out of the frame is undone and retried with half the step.
 pub(super) fn align_vertically(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, regions: &mut [Region]) {
     let align = cx.opts.vertical_align;
-    let plain = regions.iter().all(|r| (r.rect || r.polys.is_empty()) && r.wraps.is_empty());
-    if plain {
+    if plain(regions) {
         let space = cell_space(&cx.out, regions);
-        // Each distinct baseline's index within its cell, for justify.
-        let mut seen: Vec<Vec<f64>> = vec![vec![]; regions.len()];
+        let steps = if align == VerticalAlign::Justify { baseline_steps(&cx.out, regions.len()) } else { vec![] };
         let offs: Vec<f64> = cx
             .out
             .lines
             .iter()
-            .map(|l| {
+            .enumerate()
+            .map(|(i, l)| {
                 let Some(Some((_, below, n))) = space.get(l.region).copied() else { return 0.0 };
                 match align {
                     VerticalAlign::Top => 0.0,
                     VerticalAlign::Center => below * 0.5,
                     VerticalAlign::Bottom => below,
-                    VerticalAlign::Justify => {
-                        let Some(s) = seen.get_mut(l.region) else { return 0.0 };
-                        let k = s.iter().position(|b| (b - l.baseline).abs() < 1e-6).unwrap_or_else(|| {
-                            s.push(l.baseline);
-                            s.len() - 1
-                        });
-                        if n > 1 { below * k as f64 / (n - 1) as f64 } else { 0.0 }
-                    }
+                    VerticalAlign::Justify if n > 1 => below * steps.get(i).copied().unwrap_or(0) as f64 / (n - 1) as f64,
+                    VerticalAlign::Justify => 0.0,
                 }
             })
             .collect();
-        for (l, d) in cx.out.lines.iter_mut().zip(&offs) {
-            l.baseline += d;
-        }
-        for g in &mut cx.out.glyphs {
-            let d = offs.get(g.line).copied().unwrap_or(0.0);
-            if d != 0.0 {
-                let m = Affine::translate((0.0, d));
-                g.outline.apply_affine(m);
-                g.xf = m * g.xf;
-                g.origin.y += d;
-            }
-        }
-        // Inline art moves with its glyph's line.
-        for i in &mut cx.out.inlines {
-            let d = cx.out.glyphs.get(i.glyph).and_then(|g| offs.get(g.line)).copied().unwrap_or(0.0);
-            if d != 0.0 {
-                let m = Affine::translate((0.0, d));
-                i.xf = m * i.xf;
-                i.bounds = m.transform_rect_bbox(i.bounds);
+        move_lines(&mut cx.out, &offs);
+        // What justified lines are farther apart than their leading, for `lower_lines`.
+        for (r, space) in regions.iter_mut().zip(space) {
+            if let Some((_, below, n)) = space
+                && n > 1
+                && align == VerticalAlign::Justify
+            {
+                r.gap = below / (n - 1) as f64;
             }
         }
         return;
     }
-    let laid_out = |out: &TextLayout| out.lines.last().map_or(0, |l| l.end);
+    let restore = |regions: &mut [Region], saved: Vec<(f64, f64)>| {
+        for (r, place) in regions.iter_mut().zip(saved) {
+            (r.shift, r.gap) = place;
+        }
+    };
     // How much of the measured space a pass takes up: halved after a pass that lost text.
     let mut step = 1.0;
     for _ in 0..8 {
@@ -604,26 +731,14 @@ pub(super) fn align_vertically(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &Tex
             r.gap = gap;
         }
         if !moved {
+            // The cells stay as the text was laid out in them.
+            restore(regions, saved);
             return;
         }
-        let before = laid_out(&cx.out);
-        let prev = (
-            std::mem::take(&mut cx.out.glyphs),
-            std::mem::take(&mut cx.out.lines),
-            std::mem::take(&mut cx.out.inlines),
-            std::mem::take(&mut cx.out.markers),
-            std::mem::take(&mut cx.out.repeat_marks),
-            std::mem::replace(&mut cx.out.overflow, false),
-        );
-        flow(cx, paras, t, Some(regions));
-        if laid_out(&cx.out) < before {
+        if !flow_again(cx, paras, t, regions) {
             // Text no longer fits (lines got narrower, or flow around a wrap object): undo the
             // pass and try a smaller step.
-            (cx.out.glyphs, cx.out.lines, cx.out.inlines, cx.out.markers, cx.out.repeat_marks, cx.out.overflow) = prev;
-            for (r, (shift, gap)) in regions.iter_mut().zip(saved) {
-                r.shift = shift;
-                r.gap = gap;
-            }
+            restore(regions, saved);
             step *= 0.5;
             if step < 0.1 {
                 return;

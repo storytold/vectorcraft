@@ -16189,6 +16189,52 @@ fn every_first_baseline_kind_comes_back_with_its_minimum() {
     }
 }
 
+/// Area type's vertical alignment comes back, and with it its line shift, also one measured with
+/// another alignment and one from a large canvas, without a warning. The frame has key 13 for an
+/// alignment other than Top, 1 for Center, and the header names the frame that has the shift. The type
+/// below it comes back without one.
+#[test]
+fn area_type_s_vertical_alignment_and_line_shift_come_back() {
+    use vectorcraft_doc::{FirstBaseline, LineShift, TextKind, TextObject, VerticalAlign};
+    for (vertical_align, key) in
+        [(VerticalAlign::Top, None), (VerticalAlign::Center, Some(1)), (VerticalAlign::Bottom, Some(2)), (VerticalAlign::Justify, Some(3))]
+    {
+        let shifts = [(None, 300.0), (Some((vertical_align, -0.25, 0.0)), 300.0), (Some((VerticalAlign::Justify, 0.125, -0.5)), 20_000.0)];
+        for (shift, width) in shifts {
+            let what = format!("{vertical_align:?}, {shift:?}, {width} pt wide");
+            let line_shift =
+                shift.map(|(measured, first, last)| LineShift { first_baseline: FirstBaseline::Ascent, vertical_align: measured, first, last });
+            let mut d = Document::new(width, 200.0);
+            let layer = d.layers[0].id;
+            let mut below = TextObject::point(craft_geom::Point::ZERO, "Area", style(12.0, Color::BLACK));
+            below.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 140.0, 160.0)) };
+            below.xf = Affine::IDENTITY;
+            let mut area = below.clone();
+            (area.area.vertical_align, area.area.line_shift) = (vertical_align, line_shift);
+            // A large canvas is written at a tenth of its size.
+            let gutter = area.area.gutter / if width > 10_000.0 { 10.0 } else { 1.0 };
+            for t in [below, area] {
+                let n = text_node(&mut d, t);
+                d.insert(Some(layer), usize::MAX, n).unwrap();
+            }
+            let warnings = export_ai_editing(&d, &opts()).unwrap().warnings;
+            assert!(warnings.is_empty(), "{what}: {warnings:?}");
+            let program = program(&d);
+            assert_eq!(program.contains("%%VectorCraftLineShift: "), shift.is_some(), "{what}");
+            let decoded = text_document(&program);
+            let after_gutter = format!("/8 {gutter:?} /13 ");
+            let written = decoded.split_once(&after_gutter).and_then(|(_, rest)| rest.split(' ').next()?.parse::<i32>().ok());
+            assert_eq!(written, key, "{what}: {decoded}");
+            let back = read_back(&d);
+            let read = back.layers[0].children().unwrap().iter().map(|n| {
+                let NodeKind::Text(t) = &n.kind else { panic!("type") };
+                (t.area.vertical_align, t.area.line_shift)
+            });
+            assert_eq!(read.collect::<Vec<_>>(), [(VerticalAlign::Top, None), (vertical_align, line_shift)], "{what}");
+        }
+    }
+}
+
 /// Area type's inset spacing comes back, also from type drawn larger and from a large canvas,
 /// without a warning. One longer than the reader takes is left out and reported, and the type stays.
 #[test]

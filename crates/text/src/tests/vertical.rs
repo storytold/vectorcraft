@@ -225,6 +225,46 @@ fn fit_first_line_makes_room_for_the_inset() {
     assert_eq!(layout(FontDb::global(), &t).lines.len(), 1);
 }
 
+/// A frame made taller for its first line, or for its source's lines, keeps the edge that its lines
+/// are aligned to, or its middle when they are centered, in horizontal and in vertical type.
+#[test]
+fn a_frame_made_taller_keeps_the_edge_its_lines_are_aligned_to() {
+    use vectorcraft_doc::VerticalAlign::{Bottom, Center, Justify as Spread, Top};
+    let bounds = |t: &TextObject| {
+        let TextKind::Area { frame } = &t.kind else { panic!("area") };
+        frame.bounds().unwrap()
+    };
+    for (align, kept) in [(Top, 0.0), (Center, 0.5), (Bottom, 1.0), (Spread, 0.0)] {
+        for (upright, lines) in [(false, 1), (true, 1), (false, 3)] {
+            let what = format!("{align:?}, vertical {upright}, {lines} lines");
+            let mut t = vertical(if lines == 1 { "§§" } else { "§\n§\n§" });
+            (t.vertical, t.area.vertical_align) = (upright, align);
+            // Too short for one line, or for the third one.
+            let pitch = if lines == 1 { 5.0 } else { line_pitch_of(&t) * 2.2 };
+            let frame = if upright { Rect::new(100.0 - pitch, 0.0, 100.0, 200.0) } else { Rect::new(0.0, 100.0 - pitch, 200.0, 100.0) };
+            t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
+            let grown = if lines == 1 { fit_first_line(FontDb::global(), &mut t) } else { fit_lines(FontDb::global(), &mut t, lines) };
+            assert!(grown, "{what}");
+            assert_eq!(layout(FontDb::global(), &t).lines.len(), lines, "{what}");
+            // The frame down its lines, from where they start.
+            let down = |b: Rect| if upright { (b.x1, b.x0) } else { (b.y0, b.y1) };
+            let at = |(top, bottom): (f64, f64)| top + (bottom - top) * kept;
+            let (before, after) = (down(frame), down(bounds(&t)));
+            assert!((after.1 - after.0).abs() > (before.1 - before.0).abs() + 1.0, "{what}: {before:?} {after:?}");
+            assert!((at(after) - at(before)).abs() < 1e-6, "{what}: {before:?} {after:?}");
+        }
+    }
+}
+
+/// The distance between two lines of `t`'s type in a frame with room for them.
+fn line_pitch_of(t: &TextObject) -> f64 {
+    let mut t = t.clone();
+    t.area.vertical_align = Default::default();
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 500.0, 500.0).to_path(0.1)) };
+    let laid = layout(FontDb::global(), &t);
+    laid.lines[1].baseline - laid.lines[0].baseline
+}
+
 /// A frame whose inset leaves no room along the line, or less than a letter takes, stays as it is.
 #[test]
 fn fit_first_line_leaves_a_frame_with_no_room_along_the_line() {
