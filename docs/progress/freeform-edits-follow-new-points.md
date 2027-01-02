@@ -1,0 +1,1 @@
+Adding a point to several freeform gradients with different numbers of points selects the new point in each gradient. Edits to that selection leave earlier points alone. Undo restores the selected points.

@@ -303,7 +303,8 @@ impl Parser<'_> {
         let value = self.parse_assignment(false)?;
         self.semicolon()?;
         let target = Binding::Name(Name { name: DEFAULT_BINDING.into(), span: start });
-        let stmt = self.ast.push_stmt(Stmt::Lexical(LexKind::Const, vec![VarDecl { target, init: Some(value) }]), self.span_from(start));
+        let stmt =
+            self.ast.push_stmt(Stmt::Lexical(LexKind::Const, vec![VarDecl { target, init: Some(value), constant: false }]), self.span_from(start));
         info.exports.push(ExportEntry::Local { export_name: "default".into(), local: DEFAULT_BINDING.into(), span });
         Ok(stmt)
     }

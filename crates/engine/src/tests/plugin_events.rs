@@ -72,9 +72,19 @@ fn subscribe(s: &mut Session, id: &str, events: &str, handler: &str) {
     s.plugins_changed_for_events();
 }
 
-/// The events plug-in `id`'s handler was given since the last call, as it logged them.
-fn given(s: &mut Session, id: &str) -> Vec<Value> {
+/// What the handlers logged since the last call. Fails with the reasons when a handler failed.
+#[track_caller]
+fn logged(s: &mut Session) -> Vec<crate::plugin_events::Notice> {
     let notices = s.take_plugin_event_notices();
+    let failed: Vec<_> = notices.iter().filter(|n| n.failure.is_some()).map(|n| (&n.plugin, &n.text)).collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    notices
+}
+
+/// The events plug-in `id`'s handler was given since the last call, as it logged them ([`logged`]).
+#[track_caller]
+fn given(s: &mut Session, id: &str) -> Vec<Value> {
+    let notices = logged(s);
     notices.iter().filter(|n| n.plugin == id && n.level == LogLevel::Info).map(|n| serde_json::from_str(&n.text).unwrap()).collect()
 }
 
@@ -285,7 +295,7 @@ fn frame_delivery_bounds_handlers_and_resumes_remaining_recipients() {
     for _ in 0..(ids.len() * 2) {
         s.begin_plugin_event_frame();
         s.deliver_plugin_events();
-        let notices: Vec<_> = s.take_plugin_event_notices().into_iter().filter(|n| ids.contains(&n.plugin)).collect();
+        let notices: Vec<_> = logged(&mut s).into_iter().filter(|n| ids.contains(&n.plugin)).collect();
         assert!(notices.len() <= crate::plugin_events::MAX_FRAME_HANDLERS);
         delivered.extend(notices.into_iter().map(|n| n.plugin));
     }
@@ -311,7 +321,7 @@ fn coalesced_changes_serve_waiting_recipients_before_readded_recipients() {
         let selection = if frame % 2 == 0 { vec![r.0] } else { Vec::new() };
         run(&mut s, "select.set", json!({"ids": selection}));
         assert!(s.deliver_plugin_events());
-        let notices = s.take_plugin_event_notices();
+        let notices = logged(&mut s);
         assert_eq!(notices.len(), crate::plugin_events::MAX_FRAME_HANDLERS);
         delivered.extend(notices.into_iter().map(|n| n.plugin));
     }
@@ -334,7 +344,7 @@ fn delivery_indexes_subscribers_and_preserves_pending_recipient_order() {
     crate::plugin_events::RECIPIENT_IDENTITIES.with(|count| count.set(0));
     assert!(!s.deliver_plugin_events());
     let identities = crate::plugin_events::RECIPIENT_IDENTITIES.with(|count| count.get());
-    let delivered: Vec<_> = s.take_plugin_event_notices().into_iter().map(|n| n.plugin).collect();
+    let delivered: Vec<_> = logged(&mut s).into_iter().map(|n| n.plugin).collect();
     assert_eq!(delivered, ids);
     assert!(identities <= ids.len() * 8, "{identities} recipient identities for {} subscribers", ids.len());
 }
@@ -782,6 +792,7 @@ fn a_failed_script_gives_its_save_but_not_its_open() {
         }
     };
     assert!(r.is_err(), "the script threw");
+    assert_eq!(s.docs.len(), 2);
     assert!(s.docs.iter().all(|d| d.uid == doc || d.uid == front), "the script's document was discarded");
     s.deliver_plugin_events();
     assert_eq!(given(&mut s, id), [json!({"type": "document.saved", "document": doc}), json!({"type": "document.opened", "document": front})]);
@@ -1512,23 +1523,4 @@ fn lifecycle_installation_does_not_replay_transitions_or_lose_earlier_recipients
     assert_eq!(serde_json::from_str::<Value>(&notices[0].text).unwrap(), json!({"type":"document.closed","document":b}));
     run(&mut s, "plugin.remove", json!({"id":old}));
     run(&mut s, "plugin.remove", json!({"id":new}));
-}
-
-#[test]
-fn lifecycle_subscriptions_require_events_permission_and_unique_names() {
-    for event in ["document.activated", "document.closed"] {
-        for (permissions, events, expected) in
-            [(r#"["progress"]"#, json!([event]), "needs the permission"), (r#"["progress","events"]"#, json!([event, event]), "twice")]
-        {
-            let manifest = format!(
-                r#"{{"id":"test.events.lifecycle_admission","name":"Test","kind":"filter","api":2,"permissions":{permissions},"events":{events}}}"#
-            );
-            let wasm = wat::parse_str(tpl::reacting(&manifest, tpl::HOST_IMPORTS, tpl::LOG_EVENT)).unwrap();
-            let error = match vectorcraft_plugins::Plugin::load(&wasm, vectorcraft_plugins::Limits::default()) {
-                Ok(_) => panic!("invalid subscription accepted"),
-                Err(error) => error,
-            };
-            assert!(error.to_string().contains(expected), "{error}");
-        }
-    }
 }

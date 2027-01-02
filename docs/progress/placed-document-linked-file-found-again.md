@@ -1,0 +1,1 @@
+When a file that a placed document links to can be read again, the canvas draws the placed document again in every open document, also where a raster effect draws it and where other color settings were active. Its stored preview stays as it was made.

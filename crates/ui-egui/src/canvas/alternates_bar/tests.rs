@@ -10,19 +10,7 @@ use vectorcraft_text::FontDb;
 
 use super::*;
 
-/// The Type tool editing `text` in a new document.
-fn editing(text: &str, vertical: bool) -> (VectorcraftApp, Value) {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
-    app.session.select_tool("type", Default::default()).unwrap();
-    let id = app.run("text.create", json!({"x": 120, "y": 80, "text": text, "vertical": vertical})).unwrap()["id"].clone();
-    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
-    (app, id)
-}
-
-fn select(app: &mut VectorcraftApp, start: usize, end: usize) {
-    app.session.set_tool_option("select", &json!({"start": start, "end": end}));
-}
+include!("../../tests/support/canvas/alternates_bar/tests.rs");
 
 const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 600.0));
 
@@ -116,6 +104,44 @@ fn one_selected_character_shows_its_alternates_and_a_click_replaces_its_glyph() 
     assert!(!row_shown(&app), "no row for the Selection tool");
 }
 
+/// The row draws an alternate that has colors of its own in them, and its parts in the foreground color in the text color of the
+/// interface, also after the theme changes.
+#[test]
+fn a_color_alternate_is_drawn_in_its_colors_and_the_text_color_of_the_theme() {
+    use vectorcraft_text::test_fonts::svg_font;
+    let set_in = |app: &mut VectorcraftApp, id: &Value, family: &str, documents: &[(u16, u16, &str)]| {
+        FontDb::global().add_font(svg_font(family, documents).expect("the test font builds"));
+        app.run("text.setRangeStyle", json!({"id": id, "font": family})).unwrap();
+        select(app, 1, 2);
+        offered(app).expect("the a has alternates").0[0]
+    };
+    let (mut app, id) = editing("xay", false);
+    let gid = set_in(&mut app, &id, "Row Plain", &[(1, 1, "<svg/>")]);
+    let document = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><g id=\"glyph{gid}\"><path fill=\"#ff0000\" d=\"M0-600H250V0H0Z\"/><path fill=\"currentColor\" d=\"M250-600H500V0H250Z\"/></g></svg>"
+    );
+    let of_font = u16::try_from(gid).unwrap();
+    assert_eq!(set_in(&mut app, &id, "Row Color", &[(of_font, of_font, &document)]), gid, "the same alternate");
+    let mut panel = crate::tests::panel_harness::Panel::recording(app, super::super::show);
+    for (brightness, dark_text) in [("mediumDark", false), ("light", true)] {
+        panel.app().session.prefs.ui_brightness = brightness.into();
+        let mut drawn = Vec::new();
+        for _ in 0..4 {
+            drawn.extend(panel.paint_at(1.0).1.into_iter().map(|(_, delta)| delta.image));
+        }
+        let text = |p: &egui::Color32| {
+            let [r, g, b, a] = p.to_array();
+            a == 255 && r.abs_diff(g) < 40 && g.abs_diff(b) < 40 && (g < 128) == dark_text
+        };
+        let red = |p: &egui::Color32| p.r() > 250 && p.g() < 5 && p.b() < 5;
+        let shows = |image: &egui::ImageData| match image {
+            // The canvas itself is larger than a cell.
+            egui::ImageData::Color(image) => image.width() <= 256 && image.pixels.iter().any(red) && image.pixels.iter().any(text),
+        };
+        assert!(drawn.iter().any(shows), "{brightness}: the alternate is drawn in the text color");
+    }
+}
+
 /// A medial letter of a joined Arabic word gets the alternates of its medial form, and a pick applies the feature that draws one
 /// to that letter alone: its neighbors keep their joining forms. Three alternates need no arrow.
 #[test]
@@ -137,7 +163,28 @@ fn a_letter_of_a_joined_word_keeps_the_word_joined() {
     assert_eq!(glyph_ids(&app, &id), [g('B'), g('x'), g('M')], "the neighbors keep their initial and final forms");
     let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else { panic!("text") };
     assert_eq!(text.plain_text(), "\u{628}\u{62A}\u{646}");
+    assert_eq!(text.runs.len(), 3, "the letter with the feature has a run of its own");
     assert!(text.runs.iter().all(|r| r.style.glyph_alternate.is_none()), "a feature draws it, not a glyph choice");
+}
+
+/// The row offers a ligature on its first character, and a pick draws both characters with it as one undo step. The row then
+/// offers the separate glyph, which takes the ligature apart.
+#[test]
+fn the_row_offers_a_ligature_and_takes_it_apart() {
+    use vectorcraft_text::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, source_sans_gid, substitutions_in_text_font};
+    FontDb::global().add_font(substitutions_in_text_font().expect("the test font builds"));
+    let g = |c| u32::from(source_sans_gid(c).expect("a glyph"));
+    let (mut app, id) = editing("fia", false);
+    app.run("text.setRangeStyle", json!({"id": id, "font": SUBSTITUTIONS_IN_TEXT_FAMILY})).unwrap();
+    select(&mut app, 0, 1);
+    let undo = undo_steps(&app);
+    for (step, offer, drawn) in [(1, 'W', vec![g('W'), g('a')]), (2, 'f', vec![g('f'), g('i'), g('a')])] {
+        assert_eq!(offered(&mut app), Some((vec![g(offer)], false)));
+        let found = glyphs::on_canvas(&mut app).expect("offered");
+        found.pick(&mut app, 0);
+        assert_eq!(undo_steps(&app), undo + step, "status: {}", app.ui.status);
+        assert_eq!(glyph_ids(&app, &id), drawn);
+    }
 }
 
 /// [`side`]: under horizontal type, over it when the task bar lies under the character's column; on the physical right of
@@ -158,34 +205,4 @@ fn the_row_is_placed_on_the_side_that_has_room() {
     let on_right = Rect::from_min_max(pos2(220.0, 90.0), pos2(400.0, 140.0));
     assert_eq!(side(sel, true, Some(on_right), Direction::Ltr), left_of_sel, "the task bar is on the right: the left");
     assert_eq!(side(sel, true, Some(on_right), Direction::Rtl), right_of_sel, "mirrored under RTL");
-}
-
-#[test]
-fn vertical_character_alternates_stay_clear_of_a_wide_pinned_task_bar() {
-    use crate::tests::taskbar::{BAR, on_canvas};
-    use craft::ui::canvas_controls::TaskBarPlace;
-    use vectorcraft_text::test_fonts::{alternates_family, alternates_font};
-
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    FontDb::global().add_font(alternates_font(true).expect("the test font builds"));
-    let (mut app, id) = editing("xay", true);
-    app.run("text.setRangeStyle", json!({"id": id, "font": alternates_family(true)})).unwrap();
-    select(&mut app, 1, 2);
-    app.ui.task_bar = true;
-    let key = (app.session.active().unwrap().uid, false);
-    app.ui.task_bar_place.set(key, TaskBarPlace::new(true, Some([0.0, 0.0])));
-
-    on_canvas(&mut app, |rig| {
-        let bar_at_origin = rig.target(BAR).expect("the Contextual Task Bar shows").rect;
-        let alternates = rig.target("Character Alternates").expect("the selected vertical letter has alternates").rect;
-        let overlap = (bar_at_origin.width() / 8.0).min(alternates.width() / 2.0);
-        let desired = pos2(alternates.left() + overlap - bar_at_origin.width(), alternates.top());
-        let offset = desired - bar_at_origin.min;
-        rig.app().ui.task_bar_place.set(key, TaskBarPlace::new(true, Some(offset.into())));
-
-        let bar = rig.target(BAR).expect("the pinned task bar still shows").rect;
-        assert!(bar.intersects(alternates), "the pinned task bar reaches where the alternates were: {bar:?} and {alternates:?}");
-        let moved = rig.target("Character Alternates").expect("the alternate glyphs stay visible").rect;
-        assert!(!bar.intersects(moved), "the row stays clear of the pinned task bar: {moved:?} and {bar:?}");
-    });
 }

@@ -111,7 +111,7 @@ fn shown_quick_pen_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpac
             run = Some(("tool.setOption", json!({"key": "action", "value": action.name()})));
         }
         let flip_arc = ToggleButton::new(tl!("Flip Arc"), Bind::given(flipped.unwrap_or_default()))
-            .icon(IconSpec::svg(IconId::new("flip-horizontal-2")))
+            .icon(IconSpec::svg(IconId::new("dc-quick-pen-flip-arc")))
             .icon_only()
             .tooltip(flip_tip)
             .enabled(flipped.is_some())
@@ -132,7 +132,7 @@ fn shown_quick_pen_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpac
     if let Some((cmd, params)) = run
         && let Err(e) = app.run(cmd, params)
     {
-        app.ui.status = e;
+        app.status(e);
     }
     shown.output.rect.is_positive().then_some(shown.output.rect)
 }

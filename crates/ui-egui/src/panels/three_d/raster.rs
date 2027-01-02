@@ -14,7 +14,7 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDia
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Node;
 
-use super::{find, rendered_warning_of, rendered_warnings, selected_renders, send_to, shared_render, takes_render};
+use super::{find, rendered_warning_of, rendered_warnings, selected_renders, send_to, shared_render, subject_ids, subjects, takes_render};
 use crate::VectorcraftApp;
 use crate::dialogs::host::open_held;
 
@@ -62,21 +62,8 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<(), String> {
     }
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, |fields| dialog().values(Bind::bound(fields)));
-    let (doc, targets) = app
-        .session
-        .active()
-        .map(|st| {
-            let targets = st
-                .selection
-                .objects
-                .iter()
-                .filter_map(|id| st.doc.node(*id))
-                .filter(|n| find(n).is_some_and(|t| takes_render(&t.effect)))
-                .cloned()
-                .collect();
-            (Some((st.uid, st.reverts, st.history_restores)), targets)
-        })
-        .unwrap_or_default();
+    let doc = app.session.active().map(|st| (st.uid, st.reverts, st.history_restores));
+    let targets = subjects(app).filter(|n| find(n).is_some_and(|t| takes_render(&t.effect))).cloned().collect();
     let opened = Opened { document, resolution: opening, background, color_model, doc, targets };
     open_held(app, dialog, move |app, answer| ok(app, answer, &opened)).ok_or("no window")?;
     Ok(())
@@ -199,7 +186,7 @@ fn ok(app: &mut VectorcraftApp, answer: &ParamResult, opened: &Opened) -> Result
         // a selected object that still gives it keeps it, and otherwise the selection's first
         // warning, if any, takes its place.
         None if shown.is_some_and(|w| w == app.ui.status) => {
-            let selection: Vec<u64> = app.session.active().map(|st| st.selection.objects.iter().map(|id| id.0).collect()).unwrap_or_default();
+            let selection = subject_ids(app);
             let mut first = None;
             let kept = rendered_warnings(app, &selection).any(|w| {
                 let same = w == app.ui.status;

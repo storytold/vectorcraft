@@ -15,6 +15,12 @@ pub(crate) const UNCLOSED_BRACKET: &str = "unclosedBracket";
 pub(crate) const UNEXPECTED_BRACKET: &str = "unexpectedBracket";
 pub(crate) const NEWER_SYNTAX: &str = "newerSyntax";
 pub(crate) const UNKNOWN_DIRECTIVE: &str = "unknownDirective";
+/// A directive with a value that a run does not take.
+pub(crate) const REFUSED_DIRECTIVE: &str = "refusedDirective";
+/// A `#targetengine` or `#engine` line in an included file, or after code or an `#include` line.
+pub(crate) const MISPLACED_ENGINE: &str = "misplacedEngine";
+/// A `#targetengine` or `#engine` line after another line of either kind.
+pub(crate) const REPEATED_ENGINE: &str = "repeatedEngine";
 pub(crate) const NOT_UTF8: &str = "notUtf8";
 pub(crate) const MIXED_LINE_ENDINGS: &str = "mixedLineEndings";
 pub(crate) const TOO_DEEP: &str = "tooDeep";
@@ -30,6 +36,9 @@ pub const PROBLEMS: &[&str] = &[
     UNEXPECTED_BRACKET,
     NEWER_SYNTAX,
     UNKNOWN_DIRECTIVE,
+    REFUSED_DIRECTIVE,
+    MISPLACED_ENGINE,
+    REPEATED_ENGINE,
     NOT_UTF8,
     MIXED_LINE_ENDINGS,
     TOO_DEEP,
@@ -54,7 +63,8 @@ macro_rules! outside {
 
         /// Every id in [`Report::outside`], in the order the report lists them: files written, moved or
         /// deleted; files opened in other apps; network connections; native code; messages to other apps;
-        /// environment variables; code the checker can't read; the reference app's preferences changed.
+        /// environment variables; code the checker can't read; the reference app's preferences changed, which
+        /// hold its saved perspective grid presets.
         pub const OUTSIDE: &[&str] = &[$($id),*];
     };
 }
@@ -104,6 +114,13 @@ pub struct Report {
     /// A list of the report, or a table of names the check keeps, reached [`Limits::entries`], and
     /// entries were left out.
     pub truncated: bool,
+    /// How many `#include` lines weren't followed, or had the search for their file end early,
+    /// because a limit was reached. Such a line counts also when [`Report::includes`] was too full to
+    /// list it, and when it is [`IncludeStatus::NotFollowed`]. Past a file's first 1,000 `#include`
+    /// lines ([`Limits::entries`]), a line counts if its name is nonempty, not absolute, names no
+    /// environment variable and is at most 4,096 bytes. The folder it leads to isn't checked, so
+    /// `../outside.jsxinc` counts. 0 when the check was asked to leave included files unread.
+    pub includes_limited: usize,
     /// The steps the check took: the tests check that they grow linearly with the input.
     pub(crate) steps: usize,
 }
@@ -138,6 +155,7 @@ pub enum IncludeStatus {
     /// Read and checked (or checked already, for a file included twice).
     Checked,
     /// No such file in the script's folder, or in the folders `#includepath` names inside it.
+    /// An `#include` line without a file name also has this status.
     Missing,
     /// Not followed: an absolute name, a name longer than 4,096 bytes, a name that leads out of the
     /// script's folder, or a file the caller may not read.
@@ -146,7 +164,9 @@ pub enum IncludeStatus {
     Cycle,
     /// Includes weren't read (no loader).
     NotRead,
-    /// Not read: a limit was reached (files, depth, size, paths looked up).
+    /// Not read: a limit was reached (files, depth, size, paths looked up, the 64 MiB of names and
+    /// folders worked through to find the included files, or the folders of an `#includepath` line,
+    /// when none of the folders looked in has the file).
     Limit,
     /// A compiled file, or not text.
     Unreadable,
@@ -228,8 +248,8 @@ pub struct Problem {
     pub code: &'static str,
     pub line: Option<usize>,
     pub file: Option<String>,
-    /// The text concerned, as written (an unknown directive, a construct of later syntax, a
-    /// bracket).
+    /// The text concerned, as written (an unknown directive, a whole preprocessor line that a run
+    /// ends at, a construct of later syntax, a bracket).
     pub detail: Option<String>,
 }
 
@@ -270,6 +290,8 @@ pub(crate) struct Acc<'l> {
     includes: Vec<Include>,
     problems: Vec<Problem>,
     truncated: bool,
+    /// [`Report::includes_limited`].
+    pub includes_limited: usize,
 }
 
 impl<'l> Acc<'l> {
@@ -289,6 +311,7 @@ impl<'l> Acc<'l> {
             includes: vec![],
             problems: vec![],
             truncated: false,
+            includes_limited: 0,
         }
     }
 
@@ -440,6 +463,7 @@ impl<'l> Acc<'l> {
             outside,
             problems: self.problems,
             truncated: self.truncated,
+            includes_limited: self.includes_limited,
             steps: self.steps,
         }
     }

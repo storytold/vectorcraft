@@ -1,5 +1,5 @@
 use super::*;
-use crate::testutil::{cx, paint};
+use crate::testutil::{cx, drawn_smart_guides, paint};
 use craft_geom::{PathData, SubPath};
 use vectorcraft_doc::{Appearance, Document, Node, Selection};
 
@@ -41,6 +41,24 @@ fn smart_pen_labels_a_visible_direction_handle() {
     assert!(!label(&t, &ToolContext { handles_multiple: false, ..cx(&d, &s, &p) }));
     t.hover_ended(&c);
     assert!(!label(&t, &c));
+}
+
+/// With Snap to Pixel on, Smart Guides label the anchor that a press takes, not what the whole pixel
+/// beside it lines up with.
+#[test]
+fn a_hover_on_an_anchor_labels_it_with_snap_to_pixel() {
+    let (d, _, s) = doc(line());
+    let p = paint();
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    let mut t = SmartPenTool::default();
+    for kind in [PointerKind::Move, PointerKind::Down] {
+        t.pointer(&c, &ev(kind, 201.6, 100.1, NO));
+        let guides = drawn_smart_guides(&t, &c);
+        assert!(
+            matches!(&guides[..], [Overlay::Label { p, text, .. }] if *p == Point::new(200.0, 100.0) && text == "anchor"),
+            "{kind:?}: {guides:?}"
+        );
+    }
 }
 
 fn ev(kind: PointerKind, x: f64, y: f64, m: Mods) -> PointerEvent {
@@ -137,6 +155,61 @@ fn a_drag_makes_a_smooth_point_and_alt_breaks_the_outgoing_handle() {
     let (_, params) = preview(&acts);
     assert_eq!((params["x"].as_f64(), params["y"].as_f64()), (Some(310.0), Some(210.0)));
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 350.0, 215.0, NO)), vec![Action::Commit]);
+}
+
+/// Cmd/Ctrl pressed during the drag keeps the incoming handle, and only the length of the outgoing
+/// one follows the pointer, down to none on the incoming side.
+#[test]
+fn cmd_pressed_mid_drag_changes_the_length_of_the_outgoing_handle_alone() {
+    let (d, _, s) = doc(line());
+    let p = paint();
+    let cx = plain(&d, &s, &p);
+    let mut t = drawing(&cx, Point::new(200.0, 100.0));
+    let cmd = Mods { cmd: true, ..NO };
+    t.pointer(&cx, &ev(PointerKind::Down, 300.0, 200.0, NO));
+    let mut handles = |x: f64, y: f64, m: Mods| {
+        let (_, params) = preview(&t.pointer(&cx, &ev(PointerKind::Drag, x, y, m)));
+        (params["in"].clone(), params["out"].clone())
+    };
+    assert_eq!(handles(340.0, 200.0, NO), (json!([260.0, 200.0]), json!([340.0, 200.0])));
+    assert_eq!(handles(380.0, 230.0, cmd), (json!([260.0, 200.0]), json!([380.0, 200.0])));
+    assert_eq!(handles(280.0, 230.0, cmd), (json!([260.0, 200.0]), json!([300.0, 200.0])));
+    assert_eq!(handles(300.0, 230.0, NO), (json!([300.0, 170.0]), json!([300.0, 230.0])));
+}
+
+/// Cmd/Ctrl let go and pressed again with no drag in between keeps the handles shaped by then.
+#[test]
+fn cmd_pressed_again_between_two_drags_keeps_the_incoming_handle() {
+    let (d, _, s) = doc(line());
+    let p = paint();
+    let cx = plain(&d, &s, &p);
+    let mut t = drawing(&cx, Point::new(200.0, 100.0));
+    let cmd = Mods { cmd: true, ..NO };
+    t.pointer(&cx, &ev(PointerKind::Down, 300.0, 200.0, NO));
+    let (_, params) = preview(&t.pointer(&cx, &ev(PointerKind::Drag, 320.0, 200.0, cmd)));
+    assert_eq!(params["in"], json!([280.0, 200.0]), "no handle was out: mirrored");
+    t.pointer_cmd_released();
+    let (_, params) = preview(&t.pointer(&cx, &ev(PointerKind::Drag, 360.0, 200.0, cmd)));
+    assert_eq!((params["in"].clone(), params["out"].clone()), (json!([280.0, 200.0]), json!([360.0, 200.0])));
+}
+
+/// Alt pressed and let go while Cmd/Ctrl stays down is no new press of Cmd/Ctrl: the handles that
+/// mirrored each other because none was out go on doing so.
+#[test]
+fn alt_let_go_while_cmd_stays_down_keeps_the_handles_mirrored() {
+    let (d, _, s) = doc(line());
+    let p = paint();
+    let cx = plain(&d, &s, &p);
+    let mut t = drawing(&cx, Point::new(200.0, 100.0));
+    let cmd = Mods { cmd: true, ..NO };
+    t.pointer(&cx, &ev(PointerKind::Down, 300.0, 200.0, NO));
+    let mut handles = |x: f64, y: f64, m: Mods| {
+        let (_, params) = preview(&t.pointer(&cx, &ev(PointerKind::Drag, x, y, m)));
+        (params["in"].clone(), params["out"].clone())
+    };
+    assert_eq!(handles(320.0, 200.0, cmd), (json!([280.0, 200.0]), json!([320.0, 200.0])));
+    assert_eq!(handles(300.0, 240.0, Mods { alt: true, ..cmd }), (json!([280.0, 200.0]), json!([300.0, 240.0])));
+    assert_eq!(handles(300.0, 260.0, cmd), (json!([300.0, 140.0]), json!([300.0, 260.0])), "still mirrored");
 }
 
 #[test]
@@ -311,7 +384,7 @@ fn ends_of_other_open_paths_continue_or_join() {
     assert_eq!(t.cursor(&cx, Point::new(100.0, 300.0), NO), Cursor::PenJoin);
     assert_eq!(
         t.pointer(&cx, &ev(PointerKind::Down, 100.0, 300.0, NO)),
-        vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0]}))]
+        vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0], "drawing": true}))]
     );
     assert!(!t.drawing);
 }
@@ -364,6 +437,23 @@ fn rubber_band_matches_the_last_segment_of_the_extended_path() {
     }
 }
 
+/// The next segment's label stays right of and below the pointer in a view turned with Rotate View,
+/// also where the grid moves the segment's end away from the pointer.
+#[test]
+fn the_measurement_label_stays_beside_the_pointer_in_a_turned_view() {
+    let (d, _, s) = doc(line());
+    let p = paint();
+    let to = Point::new(300.0, 160.0);
+    for snap_to_grid in [false, true] {
+        let c = ToolContext { snap_to_grid, ..plain(&d, &s, &p) };
+        crate::testutil::check_label_beside_point("smartPen", &c, |c| {
+            let mut t = drawing(&plain(&d, &s, &p), Point::new(200.0, 100.0));
+            t.pointer(c, &ev(PointerKind::Move, to.x, to.y, NO));
+            (Box::new(t), to)
+        });
+    }
+}
+
 /// With Enable Rubber Band for the Pen off, the preview segment is hidden but Measurement Labels
 /// still shows the readout from the last anchor to the pointer.
 #[test]
@@ -391,6 +481,52 @@ fn the_measurement_label_shows_with_the_rubber_band_off() {
     // Hovering exactly on the last anchor measures no segment.
     t.pointer(&off, &ev(PointerKind::Move, from.x, from.y, NO));
     assert!(measure(&t.overlays(&off)).is_empty());
+}
+
+/// The path that the hover outline names with the pointer at `at` and `m` held.
+fn named(t: &mut SmartPenTool, c: &ToolContext, at: Point, m: Mods) -> Option<NodeId> {
+    assert_eq!(t.pointer(c, &ev(PointerKind::Move, at.x, at.y, m)), []);
+    t.hover_object(c, at, m).map(|h| h.id)
+}
+
+/// An Alt-press beside a path starts a marquee, so nothing is outlined there. While a path is drawn, it
+/// places a point that snaps to the other path.
+#[test]
+fn alt_outlines_a_snapped_path_only_while_drawing() {
+    let corners = [(300.0, 300.0), (400.0, 300.0), (400.0, 400.0), (300.0, 400.0)].map(Point::from);
+    let (mut d, square, _) = doc(SubPath::polyline(&corners, true));
+    let (layer, drawn) = (d.layers[0].id, d.alloc_id());
+    d.insert(Some(layer), 0, Node::path(drawn, PathData::single(line()), Appearance::default_art())).unwrap();
+    let (none, mut s, p) = (Selection::default(), Selection::default(), paint());
+    s.set([drawn]);
+    // Out of reach of a click on the edge, within reach of the snap.
+    let beside = Point::new(330.0, 296.5);
+    let c = cx(&d, &none, &p);
+    let mut t = SmartPenTool::default();
+    assert_eq!(t.hit(&c, beside), Hit::Nothing);
+    assert_eq!(named(&mut t, &c, beside, NO), Some(square));
+    assert_eq!(named(&mut t, &c, beside, ALT), None);
+    let c = cx(&d, &s, &p);
+    let mut t = drawing(&c, Point::new(200.0, 100.0));
+    assert_eq!(named(&mut t, &c, beside, ALT), Some(square));
+}
+
+/// A plain click on an end of the selected open path draws on from it, so the path is outlined there. Alt
+/// removes the point and Shift selects it, and a middle point or the end being drawn from continues nothing.
+#[test]
+fn a_selected_open_end_that_a_click_continues_is_outlined() {
+    let points = [(100.0, 100.0), (150.0, 140.0), (200.0, 100.0)].map(Point::from);
+    let (d, id, s) = doc(SubPath::polyline(&points, false));
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let mut t = SmartPenTool::default();
+    for (at, m, want) in
+        [(points[0], NO, Some(id)), (points[2], NO, Some(id)), (points[2], ALT, None), (points[2], SHIFT, None), (points[1], NO, None)]
+    {
+        assert_eq!(named(&mut t, &c, at, m), want, "at {at:?} with {m:?}");
+    }
+    let mut t = drawing(&c, points[2]);
+    assert_eq!(named(&mut t, &c, points[2], NO), None, "the end drawn from");
 }
 
 #[test]

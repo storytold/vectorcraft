@@ -13,7 +13,7 @@
 //!   the run's transaction and its one undo step for each changed document, it is counted as a host
 //!   call, it reads and writes files only where the script may, and a step that fails is put back
 //!   and throws an error that names the step and the action, while the steps before it stay done.
-//! - A step a script may not run ([`super::refused_to_scripts`]), a step whose command the engine
+//! - A step a script may not run ([`super::refused_call`]), a step whose command the engine
 //!   does not have (a View menu step, or one that plays an action), and a stop throw before any step
 //!   runs, as does such a command among those an `action.batch` step plays. An action cannot play
 //!   another action, so it cannot play itself.
@@ -22,197 +22,12 @@
 
 use std::rc::Rc;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use vectorcraft_js::{Data, HostError, HostMember};
+pub use vectorcraft_script::actions::*;
 
-use super::{Host, Link, command_value, current, refused_to_scripts};
-use crate::cmd::fileio::{KEEP_NEW_ART_PAINTS, RESTORED_SELECTION, save_without_file};
-
-/// The most actions a run's request may carry.
-pub const MAX_ACTIONS: usize = 4096;
-/// The most steps one action may have, after a `command.batch` step gives its own steps.
-pub const MAX_ACTION_STEPS: usize = 10_000;
-/// The most steps the actions of one request may have in all.
-pub const MAX_ALL_STEPS: usize = 100_000;
-/// The most bytes of the request's actions, as JSON.
-pub const MAX_ACTIONS_BYTES: usize = 16 << 20;
-/// The longest name of an action or a set, in bytes.
-pub const MAX_NAME_BYTES: usize = 1024;
-/// The longest command id of a step, in bytes.
-const MAX_ID_BYTES: usize = 256;
-/// The command id of a stop, which waits for the person in the Actions panel.
-pub const STOP_STEP: &str = "action.stop";
-
-/// An action a run can play: its set's name, its name and the steps playback runs.
-#[derive(Clone, Debug)]
-pub struct Playable {
-    set: String,
-    name: String,
-    steps: Vec<Step>,
-}
-
-/// A step of a [`Playable`]: its place in the action as errors give it (1 for the first; a step of a
-/// `command.batch` step has the batch's place and its own, as in `3.2`), its command, its params and
-/// their size as JSON, and for a step of a `command.batch` step the `artboard` that batch names.
-#[derive(Clone, Debug)]
-struct Step {
-    place: String,
-    id: String,
-    params: Value,
-    bytes: u64,
-    artboard: Option<u64>,
-    /// The recorded batch or step forbids file access.
-    no_files: bool,
-}
-
-/// `script.run`'s `actions`: `[{set, name, steps: [{command, params?, step?}]}]`, where `step` is the
-/// step's place in the action (1 for the first; default its place in the list), within the limits
-/// above. A `command.batch` step gives its own steps, each at the batch's place and its own.
-pub fn parse(v: Option<&Value>) -> Result<Vec<Playable>, String> {
-    let Some(v) = v else { return Ok(Vec::new()) };
-    let Value::Array(list) = v else { return Err("`actions` must be a list".into()) };
-    if list.len() > MAX_ACTIONS {
-        return Err(format!("`actions` holds more than {MAX_ACTIONS} actions"));
-    }
-    if let Some(place) = super::too_deep(v) {
-        return Err(format!("`actions{place}` is nested more than 64 levels deep"));
-    }
-    if serde_json::to_vec(v).map_or(true, |b| b.len() > MAX_ACTIONS_BYTES) {
-        return Err("`actions` is larger than 16 MiB".into());
-    }
-    let mut all = 0usize;
-    let mut out = Vec::with_capacity(list.len());
-    for (i, a) in list.iter().enumerate() {
-        let at = format!("`actions[{i}]`");
-        let Value::Object(a) = a else { return Err(format!("{at} must be an object")) };
-        only_keys(a, &["set", "name", "steps"], &at)?;
-        let set = name_of(a, "set", &at)?;
-        let name = name_of(a, "name", &at)?;
-        let Some(Value::Array(given)) = a.get("steps") else { return Err(format!("{at}.steps must be a list")) };
-        let mut steps = Vec::new();
-        for (j, s) in given.iter().enumerate() {
-            let at = format!("{at}.steps[{j}]");
-            let Value::Object(s) = s else { return Err(format!("{at} must be an object")) };
-            only_keys(s, &["command", "params", "step"], &at)?;
-            let place = match s.get("step") {
-                None => (j + 1).to_string(),
-                Some(n) => match n.as_u64().filter(|n| (1..=1_000_000).contains(n)) {
-                    Some(n) => n.to_string(),
-                    None => return Err(format!("{at}.step must be a whole number from 1 to 1000000")),
-                },
-            };
-            let (id, params) = command_of(s, &at)?;
-            match params.get("commands") {
-                Some(Value::Array(inner)) if id == "command.batch" => {
-                    // The batch's `artboard`, for its steps that act on the active artboard, as
-                    // `command.batch` reads it.
-                    let artboard = params.get("artboard").and_then(Value::as_u64);
-                    let batch_no_files = no_files(params.get("fileAccess"), params.get("requireSavePath"), params.get("standalonePaints"), &at)?;
-                    for (k, c) in inner.iter().enumerate() {
-                        let at = format!("{at}.params.commands[{k}]");
-                        let Value::Object(c) = c else { return Err(format!("{at} must be an object")) };
-                        let (id, mut params) = command_of(c, &at)?;
-                        if id == "command.batch" {
-                            return Err(format!("{at} is a command.batch inside a command.batch"));
-                        }
-                        // The script runs each recorded batch step as its own command.
-                        for key in [RESTORED_SELECTION, KEEP_NEW_ART_PAINTS] {
-                            if c.get(key) == Some(&Value::Bool(true)) {
-                                params[key] = Value::Bool(true);
-                            }
-                        }
-                        let mut held = step(format!("{place}.{}", k + 1), id, params, artboard);
-                        let step_no_files = no_files(c.get("fileAccess"), c.get("requireSavePath"), c.get("standalonePaints"), &at)?;
-                        held.no_files = batch_no_files || step_no_files;
-                        steps.push(held);
-                    }
-                }
-                _ if id == "command.batch" => return Err(format!("{at}.params.commands must be a list")),
-                _ => steps.push(step(place, id, params, None)),
-            }
-            if steps.len() > MAX_ACTION_STEPS {
-                return Err(format!("{at}: the action has more than {MAX_ACTION_STEPS} steps"));
-            }
-        }
-        all += steps.len();
-        if all > MAX_ALL_STEPS {
-            return Err(format!("`actions` has more than {MAX_ALL_STEPS} steps in all"));
-        }
-        out.push(Playable { set, name, steps });
-    }
-    Ok(out)
-}
-
-impl Playable {
-    /// The steps the action runs.
-    pub fn len(&self) -> usize {
-        self.steps.len()
-    }
-
-    /// Whether the action runs no step.
-    pub fn is_empty(&self) -> bool {
-        self.steps.is_empty()
-    }
-}
-
-fn only_keys(o: &Map<String, Value>, keys: &[&str], at: &str) -> Result<(), String> {
-    match o.keys().find(|k| !keys.contains(&k.as_str())) {
-        Some(k) => Err(format!("{at} has the unknown key `{}`", shown(k))),
-        None => Ok(()),
-    }
-}
-
-fn name_of(o: &Map<String, Value>, key: &str, at: &str) -> Result<String, String> {
-    match o.get(key) {
-        Some(Value::String(s)) if s.len() <= MAX_NAME_BYTES => Ok(s.clone()),
-        Some(Value::String(_)) => Err(format!("{at}.{key} is longer than {MAX_NAME_BYTES} bytes")),
-        _ => Err(format!("{at}.{key} must be a string")),
-    }
-}
-
-/// A step's `command` and `params` (default `{}`).
-fn command_of(o: &Map<String, Value>, at: &str) -> Result<(String, Value), String> {
-    let id = match o.get("command") {
-        Some(Value::String(id)) if !id.is_empty() && id.len() <= MAX_ID_BYTES => id.clone(),
-        _ => return Err(format!("{at}.command must be a command id")),
-    };
-    let params = match o.get("params") {
-        None => json!({}),
-        Some(p @ Value::Object(_)) => p.clone(),
-        Some(_) => return Err(format!("{at}.params must be an object")),
-    };
-    Ok((id, params))
-}
-
-/// A recorded batch's file restriction also applies when a script plays its steps.
-fn no_files(value: Option<&Value>, save_path: Option<&Value>, standalone_paints: Option<&Value>, at: &str) -> Result<bool, String> {
-    for (key, value) in [("requireSavePath", save_path), ("standalonePaints", standalone_paints)] {
-        if value.is_some_and(|v| !v.is_boolean()) {
-            return Err(format!("{at}.{key} must be true or false"));
-        }
-    }
-    match value {
-        None | Some(Value::Null | Value::Bool(true)) => Ok(false),
-        Some(Value::Bool(false)) => Ok(true),
-        Some(_) => Err(format!("{at}.fileAccess must be true or false")),
-    }
-}
-
-fn step(place: String, id: String, params: Value, artboard: Option<u64>) -> Step {
-    let bytes = serde_json::to_vec(&params).map_or(0, |b| b.len() as u64);
-    Step { place, id, params, bytes, artboard, no_files: false }
-}
-
-/// `text` as an error shows it: at most 80 characters, with … after a cut, and control characters
-/// as U+FFFD.
-fn shown(text: &str) -> String {
-    const MAX: usize = 80;
-    let mut out: String = text.chars().take(MAX).map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect();
-    if text.chars().nth(MAX).is_some() {
-        out.push('…');
-    }
-    out
-}
+use super::{Host, Link, command_value, current, refused_call};
+use crate::cmd::fileio::save_without_file;
 
 /// The members of `app` this module adds.
 pub(super) fn app_members(link: &Link) -> Vec<super::dom::Described> {
@@ -276,6 +91,7 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
             }));
         }
     }
+    let mut art = crate::action_art::ActionArt::default();
     for s in &p.steps {
         // A run asked to stop runs no further step; the realm ends it at its next instruction and
         // puts the documents back.
@@ -283,6 +99,8 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
             break;
         }
         h.charge_call(16 + s.id.len() as u64 + s.bytes)?;
+        super::dom::flush(h)?;
+        super::dom::settle_text_selection(h)?;
         // Saved steps run as they run in the Actions panel: keys their commands no longer read are
         // passed over.
         // A document whose active artboard the script chose, or whose artboards the script added or
@@ -298,15 +116,21 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
         };
         let picks = h.artboard_picks.as_ref().filter(|(uid, _)| !chosen.as_ref().is_some_and(|(c, _)| c == uid));
         let start = Start { active, picks, batch: s.artboard };
-        let params = on_active_artboard(&h.session.borrow(), &start, &s.id, &s.params);
+        let mut params = on_active_artboard(&h.session.borrow(), &start, &s.id, &s.params);
+        // Each step of a recorded Batch run remembers its paint, as when the panel plays the action.
+        if s.id == "action.batch"
+            && let Some(params) = params.as_object_mut()
+        {
+            params.insert(crate::cmd::fileio::REMEMBERS_EACH_PAINT.into(), Value::Bool(true));
+        }
         let outer = h.session.borrow_mut().set_replaying(true);
         // A save step that writes no file fails, as when the panel plays the action.
         let roots = s.no_files.then(crate::file_access::AutomationRoots::none);
-        let r = crate::file_access::confine(roots.as_ref(), || command_value(h, &s.id, &params)).and_then(|(_, reply)| {
-            match save_without_file(&s.id, &reply) {
-                Some(reason) => Err(HostError::Error(reason.to_string())),
-                None => Ok(()),
-            }
+        let step_art = art.prepare(&h.session.borrow(), &s.id, &mut params);
+        let r = step_art.map_err(HostError::Error).and_then(|step_art| {
+            let (_, reply) = crate::file_access::confine(roots.as_ref(), || command_value(h, &s.id, &params))?;
+            art.ran(&h.session.borrow(), &s.id, &step_art);
+            save_without_file(&s.id, &reply).map_or(Ok(()), |reason| Err(HostError::Error(reason.to_string())))
         });
         h.session.borrow_mut().set_replaying(outer);
         super::dom::forget_removed(h)?;
@@ -326,8 +150,8 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
 /// batch's place and its own, as in `3.2`). A stop, a command a script may not run and a command the
 /// engine does not have are refused.
 fn refused_step(s: &Step) -> Option<(String, String)> {
-    let refused = |id: &str| id == STOP_STEP || refused_to_scripts(id) || crate::find_command(id).is_none();
-    if refused(&s.id) {
+    let refused = |id: &str, params: &Value| id == STOP_STEP || refused_call(id, params) || crate::find_command(id).is_none();
+    if refused(&s.id, &s.params) {
         return Some((s.place.clone(), s.id.clone()));
     }
     if s.id != "action.batch" {
@@ -336,7 +160,7 @@ fn refused_step(s: &Step) -> Option<(String, String)> {
     let commands = s.params.get("commands").and_then(Value::as_array)?;
     commands.iter().enumerate().find_map(|(k, c)| {
         let id = c.get("command").and_then(Value::as_str).unwrap_or("");
-        refused(id).then(|| (format!("{}.{}", s.place, k + 1), id.to_owned()))
+        refused(id, c.get("params").unwrap_or(&Value::Null)).then(|| (format!("{}.{}", s.place, k + 1), id.to_owned()))
     })
 }
 

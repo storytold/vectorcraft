@@ -1,12 +1,12 @@
 //! Appearance panel: the full stack as in the reference app, as one list. The object row (its
 //! thumbnail drags the appearance onto art), each stroke/fill row (eye, disclosure, link label,
 //! swatch, weight, brush/dash/profile notes) with its Opacity and effect rows, fx rows (the name
-//! opens the effect's dialog; the disclosure an inline editor), the object's Opacity row and the
-//! footer. Groups and layers show a Contents row and type a Characters row where their members
-//! (characters) paint among the object's own fills and strokes: double-clicking Contents targets
-//! the members, double-clicking Characters edits the characters' paint and its name opens the
-//! Character panel. The panels a row's link opens (Color, Stroke, Transparency, Character) are
-//! popovers beside the panel, level with the row.
+//! opens the effect's dialog; the disclosure an inline editor, whose color swatches open the Color
+//! Picker), the object's Opacity row and the footer. Groups and layers show a Contents row and type
+//! a Characters row where their members (characters) paint among the object's own fills and strokes:
+//! double-clicking Contents targets the members, double-clicking Characters edits the characters'
+//! paint and its name opens the Character panel. The panels a row's link opens (Color, Stroke,
+//! Transparency, Character) are popovers beside the panel, level with the row.
 //!
 //! Rows drag: a fill/stroke row reorders the stack (across the Contents row too), the Contents row
 //! moves between the fills and strokes, an effect row reorders its list or moves into another item
@@ -35,7 +35,7 @@ use craft::ui::form::Field;
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{List, ListRow, RowDragSpot, RowEvent, RowInk, ThumbAspect, ThumbSize, ThumbTarget, ToggleCell, TreeLeaves};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
-use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamRows};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamRows};
 use craft::ui::patterns::presets::{
     PresetBrowser, PresetEvent, PresetFns, PresetRow, PresetRowMenu, PresetSource, PresetState, PresetTiles, PresetView,
 };
@@ -43,20 +43,24 @@ use craft::ui::popover::Popover;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::Label;
+use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::sections::{FooterAction, FooterBar};
 use craft::ui::text::{NumberField, NumberOutput};
 use egui::{Rect, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_doc::appearance::ON_ART;
+use vectorcraft_doc::inks::shown_paint;
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, Node, NodeId};
 
 use super::color::{indicator_paint, printable_paint};
 use super::stroke::{self, WeightTarget};
+use super::three_d::ColorRow;
 // PLAN: hub-w2 declares `mod effect_params` private to `dialogs`; Appearance's inline editor (ef.C3: "built one way for the dialog, the gallery catalog and Appearance A3") needs `pub(crate) mod effect_params`.
-use crate::dialogs::effect::{params_of_rows, take_warp_style};
-use crate::dialogs::effect_params::{EffectCx, effect_params, stored_params};
-use crate::dialogs::form::fields_of;
+use crate::dialogs::effect::{AppliedEffect, fields_of_params, keep_chosen_stack_order, params_of_rows, stored_stack_order, take_warp_style};
+use crate::dialogs::effect_params::{EffectCx, effect_params, on_art_row, stored_params};
 use crate::dialogs::raster_effects;
+use crate::dialogs::row_color::same_color;
 use crate::panel_drag::PanelDrag;
 use crate::{VectorcraftApp, paint_preview};
 
@@ -815,9 +819,53 @@ fn apply_parts(app: &mut VectorcraftApp, node: Option<&Node>, acts: Vec<Act>) {
                 }
             }
             Act::Dialog(item, k, effect) => {
-                app.run("effect.dialog", aligned(app, json!({"effect": effect, "index": k, "item": item}))).ok();
+                super::run_or_report(app, "effect.dialog", aligned(app, json!({"effect": effect, "index": k, "item": item})));
             }
+            Act::PickColor(item, k, request) => pick_color(app, item, k, request),
         }
+    }
+}
+
+/// Opens the Color Picker for the color row that filed `request` in the inline editor of effect `k` of list `item`, as
+/// the edits of this pass left the effect.
+fn pick_color(app: &mut VectorcraftApp, item: Option<usize>, k: usize, request: ColorRequest) {
+    let target = aligned(app, json!({"item": item}));
+    let Some(effect) = AppliedEffect::of(app, &target, k) else { return };
+    let row = ColorRow::Effect(Box::new(EffectColor { effect, key: request.key.clone(), opened: request.color }));
+    crate::dialogs::color_picker::open_for_panel(app, request, row);
+}
+
+/// A color row in the inline editor of an effect, as it was when a Color Picker opened for it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct EffectColor {
+    effect: AppliedEffect,
+    /// The row's parameter.
+    key: String,
+    /// The color that the row showed; `None` when the effect's value is not a color.
+    opened: Option<Srgba>,
+}
+
+impl EffectColor {
+    /// Why the picker's OK would not change the effect it opened for.
+    pub(crate) fn problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
+        self.effect.problem(app)
+    }
+
+    /// Gives the effect `color`, the picker's answer, as the editor sends an edit of the row ([`editor_edit`]), in one
+    /// undo step. The color that the picker opened with changes nothing, also when the document has another RGB profile
+    /// by now and the row shows another color, and neither does the color that the row shows.
+    pub(crate) fn answer(&self, app: &mut VectorcraftApp, color: Srgba) -> Result<(), String> {
+        if self.opened.is_some_and(|opened| same_color(opened.to_rgb_array(), color.to_rgb_array())) {
+            return Ok(());
+        }
+        let Some(e) = self.effect.effect() else { return Ok(()) };
+        let values = editor_params(e);
+        let rows = editor_rows(app, e, &values);
+        let shown = fields_of_params(&e.id, &rows, &values);
+        let mut picked = shown.clone();
+        picked.set(self.key.as_str(), FieldValue::Color(color.to_rgb_array()));
+        let (changed, _) = editor_edit(&e.id, &rows, &shown, &picked, None);
+        if changed.is_empty() { Ok(()) } else { self.effect.set(app, changed) }
     }
 }
 
@@ -837,6 +885,8 @@ enum Act {
     OtherResolution(RowKey, bool),
     /// The inline editor of effect `k` of list `item` asks for the effect's dialog.
     Dialog(Option<usize>, usize, String),
+    /// The swatch of a color row was clicked in the inline editor of effect `k` of list `item`.
+    PickColor(Option<usize>, usize, ColorRequest),
 }
 
 /// What the rows' parts did in one pass.
@@ -919,7 +969,7 @@ fn object_row<'r>(cx: &'r RowCx<'_>) -> ListRow<'r> {
     }
     let fill = match cx.node {
         Some(n) => indicator_paint(cx.app, &n.appearance.fill_paint()),
-        None => indicator_paint(cx.app, &cx.app.session.paint.fill),
+        None => indicator_paint(cx.app, &cx.app.session.paint.shown(true)),
     };
     let row = row.thumb(ThumbSize::Small, move |painter, rect| paint_preview::paint_rect(painter, rect, &fill));
     match cx.node.filter(|_| cx.mix.is_none()).zip(cx.app.session.active()) {
@@ -1143,15 +1193,37 @@ fn effect_row<'r>(cx: &'r RowCx<'_>, key: RowKey, item: &mut ItemCx<'_, 'r, RowK
         .trailing_icon(fx_icon(), Label::Empty)
         .tooltip(tl!("Double-click to edit"));
     if cx.open.contains(&key) {
-        item.detail(effect_editor(cx.app, cx.pass, key, list, k, e));
+        item.detail(effect_editor(cx.app, cx.pass, key, list, k, e, row_values(cx.app, cx.mix, list, k, e)));
     }
     row
 }
 
+/// The values the row of effect `e`, number `k` of list `item`, edits ([`editor_params`]). An effect
+/// that takes `onArt` lists it, off when it stores none, except when a selected object doesn't take it
+/// there or when the objects that share the row in selection `mix` differ in it.
+fn row_values(app: &VectorcraftApp, mix: Option<&Mixed>, item: Option<usize>, k: usize, e: &Effect) -> serde_json::Map<String, Value> {
+    let mut values = editor_params(e);
+    if vectorcraft_effects::takes_on_art(&e.id) {
+        let on_art = |e: &Effect| vectorcraft_effects::flag(&e.params, ON_ART, false);
+        let same = |i: usize, n: &Node| {
+            mix.is_none_or(|mix| {
+                let other = mix.shared.effect_in(k, i).and_then(|at| n.appearance.effects.get(at));
+                other.is_some_and(|other| on_art(other) == on_art(e))
+            })
+        };
+        if app.session.appearance_selection().enumerate().all(|(i, n)| app.session.accepts_on_art(n, item) && same(i, n)) {
+            values.insert(ON_ART.into(), on_art(e).into());
+        } else {
+            values.remove(ON_ART);
+        }
+    }
+    values
+}
+
 /// The inline editor of effect `k` of list `item`, in row `key`: the rows of the effect's dialog
-/// over its current values ([`editor_params`]), or "No options". Each edit sends the parameters it
-/// changed ([`editor_edit`]) through `effect.setParams`; Free Distort's Edit… opens its dialog,
-/// where its corners are dragged.
+/// over its current `values` ([`row_values`]), or "No options". Each edit sends the parameters it
+/// changed ([`editor_edit`]) through `effect.setParams`; a color's swatch opens the Color Picker, and
+/// Free Distort's Edit… its dialog, where its corners are dragged.
 fn effect_editor<'r>(
     app: &VectorcraftApp,
     pass: &'r RefCell<Pass>,
@@ -1159,8 +1231,8 @@ fn effect_editor<'r>(
     item: Option<usize>,
     k: usize,
     e: &Effect,
+    mut values: serde_json::Map<String, Value>,
 ) -> impl FnOnce(&mut Ui) + 'r {
-    let mut values = editor_params(e);
     let rasterize = e.id == vectorcraft_effects::RASTERIZE;
     // Other stays picked for the effect it was picked for.
     if rasterize && app.ui.appearance_panel.other_resolution.as_ref().is_some_and(|other| other_resolution(app, key).as_ref() == Some(other)) {
@@ -1168,12 +1240,14 @@ fn effect_editor<'r>(
     }
     let free_distort = e.id == crate::dialogs::free_distort::FREE_DISTORT;
     let params = editor_rows(app, e, &values);
-    let fields = fields_of(&params, &values);
+    let fields = fields_of_params(&e.id, &params, &values);
     // An effect's colors print: over a CMYK document its color rows draw the nearest printable color.
     let cmyk = crate::panels::color::cmyk_document(app);
     // A plug-in effect's editor is named as its row is, by the plug-in's name in the UI language.
     let name = crate::dialogs::plugin::effect_name(&e.id).unwrap_or_else(|| effect_label(&e.id));
     let id = e.id.clone();
+    let stored_stack_order =
+        if id == "distort.transform" { stored_stack_order(app, &aligned(app, json!({"item": item, "index": k})), k) } else { None };
     move |ui| {
         if free_distort {
             // The button keeps its own name: the label says what it edits.
@@ -1193,13 +1267,16 @@ fn effect_editor<'r>(
         let out = crate::panels::color::printed_rows(ParamRows::new(name, &params, Bind::given(fields.clone())), cmyk).show(ui);
         for event in out.events.iter() {
             let (EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) = event else { continue };
-            let (changed, style) = editor_edit(&id, &params, &fields, after);
+            let (changed, style) = editor_edit(&id, &params, &fields, after, stored_stack_order.as_deref());
             if !changed.is_empty() || style.is_some() {
                 pass.borrow_mut().acts.push(Act::Params(item, k, changed, style));
             }
             if rasterize {
                 pass.borrow_mut().acts.push(Act::OtherResolution(key, raster_effects::is_other(after)));
             }
+        }
+        if let Some(request) = out.pick_color {
+            pass.borrow_mut().acts.push(Act::PickColor(item, k, request));
         }
     }
 }
@@ -1213,14 +1290,24 @@ fn editor_rows(app: &VectorcraftApp, e: &Effect, values: &serde_json::Map<String
     // The rows a plug-in shows depend on its values: the first list reads them, the second
     // shows them.
     let effect = EffectCx::new(app, &e.id, true);
-    let opening = fields_of(&effect_params(&effect, &DialogFields::new()), values);
+    let opening = fields_of_params(&e.id, &effect_params(&effect, &DialogFields::new()), values);
     let mut rows = effect_params(&effect, &opening);
     // Load Texture… loads its file in the effect's dialog: the editor shows the parameters.
     if crate::dialogs::effect_params::loads_texture(&e.id) {
         rows.retain(|row| row.key != "texturePath");
     }
     // An effect with no rows of its own (a plug-in since removed) shows its values as they are.
-    if rows.is_empty() { stored_params(&effect, values) } else { rows }
+    if rows.is_empty() {
+        rows = stored_params(&effect, values);
+    }
+    // `effect` has no `on_art`, so that an effect with only that row still shows its stored values.
+    if vectorcraft_effects::takes_on_art(&e.id)
+        && let Some(on) = values.get(ON_ART).and_then(Value::as_bool)
+    {
+        rows.retain(|row| row.key != ON_ART);
+        rows.push(on_art_row(on));
+    }
+    rows
 }
 
 /// What the inline editor of effect `id` sends for `rows` edited from `before` to `after`: the
@@ -1229,13 +1316,20 @@ fn editor_rows(app: &VectorcraftApp, e: &Effect, values: &serde_json::Map<String
 /// Rasterize's resolution preset as its resolution ([`params_of_rows`]), where a preset and the
 /// Resolution field write one resolution as different numbers, which is no change; a Warp's Style as
 /// `warpStyle` ([`take_warp_style`]).
-fn editor_edit(id: &str, rows: &[Param], before: &DialogFields, after: &DialogFields) -> (serde_json::Map<String, Value>, Option<String>) {
+fn editor_edit(
+    id: &str,
+    rows: &[Param],
+    before: &DialogFields,
+    after: &DialogFields,
+    stored_stack_order: Option<&str>,
+) -> (serde_json::Map<String, Value>, Option<String>) {
     let rasterize = id == vectorcraft_effects::RASTERIZE;
     let same = |a: &Value, b: &Value| a == b || (rasterize && a.as_f64().zip(b.as_f64()).is_some_and(|(x, y)| x == y));
     let held = params_of_rows(id, rows, before);
     let mut changed: serde_json::Map<String, Value> =
         params_of_rows(id, rows, after).into_iter().filter(|(key, v)| !held.get(key).is_some_and(|h| same(h, v))).collect();
     let style = take_warp_style(id, after, &mut changed);
+    keep_chosen_stack_order(id, after, &mut changed, stored_stack_order);
     (changed, style)
 }
 
@@ -1400,7 +1494,7 @@ impl ItemSource<RowKey> for StackRows {
 }
 
 /// The first subject's appearance owner, as the `Arc` the document holds.
-fn first_subject(app: &VectorcraftApp) -> Option<std::sync::Arc<Node>> {
+pub(crate) fn first_subject(app: &VectorcraftApp) -> Option<std::sync::Arc<Node>> {
     let st = app.session.active()?;
     // A selected type path lists as a path with its own fill and stroke.
     if st.selection.is_type_paths() {
@@ -1421,14 +1515,25 @@ fn type_path_node(n: &Node) -> Option<Node> {
 /// The selection as the Control bar and the object row name it: "No Selection", the kind ("Path",
 /// "Type", "Layer"…) of the object, or targeted layer, the panel lists, or of every selected
 /// object when they are all of one kind, else "Mixed Objects".
+#[cfg(test)]
 pub(crate) fn object_label(app: &VectorcraftApp) -> &'static str {
+    object_label_and_count(app).0
+}
+
+fn object_label_and_count(app: &VectorcraftApp) -> (&'static str, usize) {
     // A selected type path reads as a path.
     if type_paths_selected(app) {
-        return "Path";
+        return ("Path", app.session.appearance_selection().count());
     }
     let mut kinds = app.session.appearance_selection().map(Node::kind_label);
-    let Some(first) = kinds.next() else { return "No Selection" };
-    if kinds.all(|k| k == first) { first } else { "Mixed Objects" }
+    let Some(first) = kinds.next() else { return ("No Selection", 0) };
+    let mut count = 1;
+    let mut all_same = true;
+    for kind in kinds {
+        count += 1;
+        all_same &= kind == first;
+    }
+    (if all_same { first } else { "Mixed Objects" }, count)
 }
 
 /// The selected objects the panel lists (several, at least one differing from the first in
@@ -1448,7 +1553,7 @@ fn mixed(app: &VectorcraftApp) -> Option<Mixed> {
     }
     let aps: Vec<&vectorcraft_doc::Appearance> = nodes.iter().map(|n| &*n.appearance).collect();
     let fills_differ = rest.iter().any(|n| n.appearance.fill_paint() != first.appearance.fill_paint());
-    let object_effects_match = rest.iter().all(|n| n.appearance.effects == first.appearance.effects);
+    let object_effects_match = rest.iter().all(|n| n.appearance.same_effect_rows(&first.appearance));
     Some(Mixed {
         shared: vectorcraft_doc::appearance::SharedStack::of(&aps),
         transparency,
@@ -1475,6 +1580,54 @@ struct Mixed {
     effect_targets_match: bool,
 }
 
+/// Path geometry counts across the outermost selected objects, cached on [`Summary`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PathCounts {
+    pub anchors: usize,
+    pub closed_paths: usize,
+    pub open_paths: usize,
+}
+
+fn count_path_geometry(n: &Node, counts: &mut PathCounts, seen: &mut HashSet<NodeId>) {
+    if !seen.insert(n.id) {
+        return;
+    }
+    if let vectorcraft_doc::NodeKind::Path { path, guide: false, .. } = &n.kind {
+        for sp in &path.subpaths {
+            if sp.anchors.is_empty() {
+                continue;
+            }
+            counts.anchors += sp.anchors.len();
+            if sp.closed {
+                counts.closed_paths += 1;
+            } else {
+                counts.open_paths += 1;
+            }
+        }
+    } else if let Some(children) = n.children() {
+        for c in children {
+            count_path_geometry(c, counts, seen);
+        }
+    }
+}
+
+fn path_counts(app: &VectorcraftApp) -> PathCounts {
+    let mut counts = PathCounts::default();
+    let mut seen = HashSet::new();
+    if type_paths_selected(app) {
+        for n in app.session.appearance_selection() {
+            if let Some(tp) = type_path_node(n) {
+                count_path_geometry(&tp, &mut counts, &mut seen);
+            }
+        }
+        return counts;
+    }
+    for n in app.session.appearance_selection() {
+        count_path_geometry(n, &mut counts, &mut seen);
+    }
+    counts
+}
+
 /// The selection's [`object_label`] and [`mixed`] summary for the active document as of one
 /// revision and one list of appearance subjects ([`vectorcraft_doc::Selection::subjects`]), shared by
 /// the Control bar and the Appearance panel ([`summary`]).
@@ -1488,14 +1641,24 @@ pub(crate) struct Summary {
     type_paths: bool,
     /// [`object_label`] of these subjects.
     pub(crate) label: &'static str,
+    /// Number of appearance subjects represented by [`Self::label`] (outermost selected objects,
+    /// with a group counting as one).
+    pub(crate) count: usize,
     /// [`mixed`] of these subjects, worked out the first time the Appearance panel asks for it.
     mixed: OnceLock<Option<Mixed>>,
+    /// [`PathCounts`] of these subjects, worked out lazily when the Control bar tooltip asks for it.
+    path_counts: OnceLock<PathCounts>,
 }
 
 impl Summary {
     /// [`mixed`] of the subjects this summary was made for.
     fn mixed<'a>(&'a self, app: &VectorcraftApp) -> Option<&'a Mixed> {
         self.mixed.get_or_init(|| mixed(app)).as_ref()
+    }
+
+    /// Anchor point, closed path, and open path counts across these subjects.
+    pub(crate) fn path_counts(&self, app: &VectorcraftApp) -> PathCounts {
+        *self.path_counts.get_or_init(|| path_counts(app))
     }
 }
 
@@ -1515,14 +1678,17 @@ pub(crate) fn summary(app: &mut VectorcraftApp) -> Option<Arc<Summary>> {
     {
         return Some(s.clone());
     }
+    let (label, count) = object_label_and_count(app);
     let s = Arc::new(Summary {
         uid: st.uid,
         revision: st.revision,
         subjects: subjects.to_vec(),
         target: st.selection.target,
         type_paths,
-        label: object_label(app),
+        label,
+        count,
         mixed: OnceLock::new(),
+        path_counts: OnceLock::new(),
     });
     app.canvas.appearance_summary = Some(s.clone());
     Some(s)
@@ -1586,7 +1752,7 @@ fn edit_effect(app: &mut VectorcraftApp, n: &Node, key: RowKey) {
     let Some(id) = n.appearance.effects_at(item).and_then(|fx| fx.get(k)).map(|e| e.id.clone()) else { return };
     select_row(app, key.sel());
     if has_options(&id) {
-        app.run("effect.dialog", aligned(app, json!({"effect": id, "index": k, "item": item}))).ok();
+        super::run_or_report(app, "effect.dialog", aligned(app, json!({"effect": id, "index": k, "item": item})));
     } else {
         let open = &mut app.ui.appearance_panel.open;
         if !open.remove(&key) {
@@ -1713,7 +1879,8 @@ fn show_row_popup(app: &mut VectorcraftApp, ui: &mut Ui, links: &[(RowKey, egui:
 }
 
 /// The swatches a row's swatch shows (`swatches`: the swatches shown, with what they paint and the swatch their paint
-/// comes from), with that swatch chosen; a pick or a press outside puts them away, as does the row leaving the view.
+/// comes from), with that swatch chosen, under an eyedropper that samples a color from the art into the same paint
+/// ([`sampled_paint`]); a pick, the eyedropper or a press outside puts them away, as does the row leaving the view.
 fn show_swatch_popup(app: &mut VectorcraftApp, ui: &mut Ui, swatches: &[(RowKey, Painted, Option<String>, egui::Response)]) {
     let panel = &mut app.ui.appearance_panel;
     let Some(row) = panel.swatches_for else { return };
@@ -1725,13 +1892,58 @@ fn show_swatch_popup(app: &mut VectorcraftApp, ui: &mut Ui, swatches: &[(RowKey,
     };
     let reveal = std::mem::take(&mut panel.reveal_swatch);
     let mut open = true;
+    let mut sampled = false;
     let picked = Popover::new(tl!("Swatches"), Bind::bound(&mut open))
         .opened_by(opener)
-        .show(ui, |ui, _| swatch_picker(app, ui, *target, current.as_deref(), reveal))
+        .show(ui, |ui, _| {
+            sampled = sampled_paint(app, *target).is_some_and(|fill| super::dropper_button(app, ui, super::paint_dropper_tip(fill)));
+            swatch_picker(app, ui, *target, current.as_deref(), reveal)
+        })
         .inner;
-    if !open || picked == Some(true) {
+    if !open || sampled || picked == Some(true) {
         app.ui.appearance_panel.swatches_for = None;
     }
+    if sampled {
+        sample_into(app, *target);
+    }
+}
+
+/// Returns `Some(true)` for a fill eyedropper, `Some(false)` for a stroke eyedropper, or `None` if hidden.
+/// Highlighted characters take precedence over object fill and stroke rows when sampling.
+/// Fill and stroke rows also hide the eyedropper when selected objects have different stacks,
+/// because the pick cannot skip objects without a matching row as `appearance.setItem {aligned}` does.
+/// Type path rows hide it because sampling can fall back to the topmost row of the same kind.
+/// The Characters row offers an eyedropper for type selected alone with no fill row of its own.
+/// On selected art, the eyedropper is hidden when the active tool uses the color for its own paint.
+fn sampled_paint(app: &VectorcraftApp, target: Painted) -> Option<bool> {
+    let on_art = |fill: &bool| !app.session.tool_paints(!*fill);
+    match target {
+        Painted::Item(_) if type_paths_selected(app) || app.session.proxy_text_selection().is_some() || stacks_differ(app) => None,
+        Painted::Item(index) => first_subject(app)?.appearance.items.get(index).map(AppearanceItem::is_fill).filter(on_art),
+        Painted::NewArt { fill } => Some(fill),
+        Painted::CharactersFill { node, .. } => {
+            let st = app.session.active()?;
+            let own_fill = st.doc.node(node)?.appearance.items.iter().any(AppearanceItem::is_fill);
+            (!own_fill && st.selection.subjects() == [node]).then_some(true).filter(on_art)
+        }
+    }
+}
+
+/// Arms the Eyedropper for one pick into `target`, whose row becomes the active one.
+fn sample_into(app: &mut VectorcraftApp, target: Painted) {
+    let (cmd, params) = match target {
+        Painted::Item(index) => {
+            select_row(app, Sel::Item(index));
+            // An active row stays active when the other proxy comes to the front: this brings the row's own forward.
+            ("appearance.setActiveItem", json!({ "index": index }))
+        }
+        Painted::NewArt { fill } => ("paint.toggleActive", json!({ "fill": fill })),
+        Painted::CharactersFill { .. } => {
+            select_row(app, Sel::Contents);
+            ("paint.toggleActive", json!({ "fill": true }))
+        }
+    };
+    super::gradient::arm_eyedropper(app, "paint", Some((cmd, params)));
 }
 
 /// Does the effect have a dialog (any parameters, or a Pathfinder effect's Pathfinder Options)?
@@ -1740,11 +1952,12 @@ fn has_options(id: &str) -> bool {
         || vectorcraft_effects::default_params(id).is_some_and(|d| d.as_object().is_some_and(|o| !o.is_empty()))
 }
 
-/// The values the inline editor lists: the effect's own values over its defaults, with earlier keys
-/// in their current form (Scribble's one `variation` as its Path Overlap and Spacing variations)
-/// and, as its dialog shows it, Rasterize's resolution as its preset.
+/// The values the inline editor lists: the effect's own values over its defaults, as the numbers and
+/// switches that it draws with, with earlier keys in their current form (Scribble's one `variation` as
+/// its Path Overlap and Spacing variations) and, as its dialog shows it, Rasterize's resolution as its
+/// preset.
 fn editor_params(e: &Effect) -> serde_json::Map<String, Value> {
-    let mut values = match vectorcraft_effects::merged_params(&e.id, &e.params) {
+    let mut values = match vectorcraft_effects::drawn_params(&e.id, &e.params) {
         Value::Object(m) => m,
         _ => serde_json::Map::new(),
     };
@@ -1752,6 +1965,8 @@ fn editor_params(e: &Effect) -> serde_json::Map<String, Value> {
         crate::dialogs::halftone::canonical_choices(&mut values);
     } else if e.id == vectorcraft_effects::RASTERIZE {
         raster_effects::preset_of(&mut values);
+    } else if e.id == "distort.transform" {
+        values.entry("stackOrder").or_insert_with(|| json!("below"));
     }
     values
 }
@@ -1783,7 +1998,7 @@ fn doc_swatches(doc: &Document) -> impl Iterator<Item = (&String, &Paint)> {
 
 /// The document's swatches (its own, then its groups') as chips, with `current` (the swatch the target's paint comes
 /// from) chosen and revealed when `reveal` requests it; a pick paints `target`. Each chip shows its paint as
-/// [`printable_paint`] gives it. Whether a swatch was picked.
+/// [`shown_paint`] and [`printable_paint`] give it. Whether a swatch was picked.
 fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted, current: Option<&str>, reveal: bool) -> bool {
     // The source borrows the document until it drops, before the pick runs its command.
     let (name, none) = {
@@ -1792,11 +2007,12 @@ fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted, current
             let cmyk = s.doc.color_mode == ColorMode::Cmyk;
             doc_swatches(s.doc)
                 .map(|(name, paint)| {
-                    let face = paint_preview::rect_face(&printable_paint(cmyk, paint));
+                    let face = paint_preview::rect_face(&printable_paint(cmyk, &shown_paint(s.doc, paint)));
                     PresetRow::item(name.clone(), name.clone(), 0).preview_face(ThumbAspect::SQUARE, face)
                 })
                 .collect()
-        });
+        })
+        .can_rename(|_, _| false);
         let source = PresetSource::new(DocSwatches { uid: st.uid, revision: st.revision, doc: &st.doc }, fns);
         let chosen = current.map(str::to_owned).map_or_else(Selection::default, Selection::single);
         let mut browser = PresetBrowser::new(tl!("Swatches"), Bind::given(PresetState::default()), &source)
@@ -2260,7 +2476,7 @@ pub(crate) fn fx_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
         Menu::submenu_row(ui, tl!(&g).replace('&', "&&"), |ui, _| {
             for (id, label) in &items {
                 if MenuItem::new(format!("{}…", label.replace('&', "&&"))).show(ui).ran {
-                    app.run("effect.dialog", json!({ "effect": id })).ok();
+                    super::run_or_report(app, "effect.dialog", json!({ "effect": id }));
                 }
             }
         });

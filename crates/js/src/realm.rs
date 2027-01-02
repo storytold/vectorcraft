@@ -186,16 +186,16 @@ impl From<SyntaxError> for RunError {
 
 /// A global environment with the built-ins, in which scripts run one after another.
 pub struct Realm {
-    interp: Interp,
-    unbroken_fuel: u64,
+    pub(crate) interp: Interp,
+    pub(crate) unbroken_fuel: u64,
     /// The source tag of the script the last [`Realm::run`] or [`Realm::start`] compiled. Each
     /// script gets a new one, and the sources an evaluator gives during its run get the ones after
     /// it, so code that an earlier script defined keeps a tag of its own. [`UNKNOWN_SOURCE`]
     /// before the first script, for a script the realm did not compile, and once the tags are used
-    /// up.
-    script_tag: u32,
+    /// up. A run [`Realm::start_call`] began has a tag that no source has.
+    pub(crate) script_tag: u32,
     /// The unhandled rejections of the last run that ended successfully, and how many there were.
-    rejections: (Vec<Rejection>, usize),
+    pub(crate) rejections: (Vec<Rejection>, usize),
 }
 
 impl Default for Realm {
@@ -397,17 +397,21 @@ impl Realm {
     }
 
     /// Readies the realm for a run: its state from the last run cleared and its fuel filled.
-    fn reset_run(&mut self) -> Result<(), RunError> {
+    pub(crate) fn reset_run(&mut self) -> Result<(), RunError> {
         self.script_tag = UNKNOWN_SOURCE;
         self.rejections = (Vec::new(), 0);
         let interp = &mut self.interp;
-        interp.end_jobs(false);
+        // The calls of one run share these ([`Realm::join_run`]).
+        let called = interp.called;
+        interp.end_jobs(called);
+        if !called {
+            interp.source_units = 0;
+        }
         if let Some(message) = &interp.install_error {
             return Err(RunError { kind: RunErrorKind::Internal, message: message.clone(), line: 0, column: 0, authored: false });
         }
         interp.fuel = interp.limits.fuel;
         interp.flattened_fuel.set(0);
-        interp.source_units = 0;
         interp.throw_site = None;
         interp.last_thrown = Value::Undefined;
         interp.last_error = Value::Null;
@@ -416,8 +420,7 @@ impl Realm {
         interp.waiting_hosted = false;
         interp.answer_throws = false;
         interp.constructing = false;
-        interp.resuming = None;
-        interp.again = None;
+        interp.resuming.clear();
         crate::scriptui::end_run(interp);
         interp.error_tag = UNKNOWN_SOURCE;
         interp.thrown_mark = None;
@@ -457,12 +460,21 @@ impl Realm {
     }
 
     /// The end of a run: its completion value or error, with the interpreter's stacks emptied.
-    fn outcome(&mut self, result: Result<Value, Abrupt>) -> Result<JsValue, RunError> {
+    pub(crate) fn outcome(&mut self, result: Result<Value, Abrupt>) -> Result<JsValue, RunError> {
         let interp = &mut self.interp;
+        let called = std::mem::take(&mut interp.called);
+        if called {
+            interp.reentry = 0;
+            interp.returned = result.as_ref().ok().and_then(crate::engines::primitive);
+        }
         let site = interp.throw_site.take();
         interp.error_tag = site.as_ref().map_or(UNKNOWN_SOURCE, |(code, _)| code.source.tag);
         let (line, column) = site.map_or((0, 0), |(code, pc)| code.line_column(pc));
-        interp.error_mark = interp.thrown_mark.take().filter(|_| matches!(result, Err(Abrupt::Throw(_) | Abrupt::Limit(LimitKind::Host))));
+        interp.error_mark = interp.thrown_mark.take().filter(|_| match &result {
+            Err(Abrupt::Throw(_)) => true,
+            Err(Abrupt::Limit(kind)) => *kind != LimitKind::Interrupted,
+            _ => false,
+        });
         interp.finally_marks.clear();
         interp.finally_sites.clear();
         interp.stack.clear();
@@ -476,11 +488,9 @@ impl Realm {
         interp.waiting_hosted = false;
         interp.answer_throws = false;
         interp.constructing = false;
-        interp.resuming = None;
-        interp.again = None;
         crate::scriptui::end_run(interp);
         interp.passing = Value::Undefined;
-        interp.end_jobs(result.is_ok());
+        interp.end_jobs(called || result.is_ok());
         if let Some(es2015) = interp.next_es2015.take() {
             interp.set_es2015(es2015);
         }
@@ -623,19 +633,9 @@ impl Realm {
     /// result past the heap limit ends the run with that limit, and with no call waiting this gives
     /// an internal error.
     pub fn answer(&mut self, d: crate::Data) -> Result<(), RunError> {
-        let interp = &mut self.interp;
-        if !interp.waiting {
-            return Err(RunError {
-                kind: RunErrorKind::Internal,
-                message: "no host function waits for a result".into(),
-                line: 0,
-                column: 0,
-                authored: false,
-            });
-        }
-        interp.waiting = false;
         // A member of a host class gets its answer as it gets an immediate result.
-        let hosted = std::mem::take(&mut interp.waiting_hosted);
+        let hosted = self.take_wait()?;
+        let interp = &mut self.interp;
         // The value on top of the stack stood in for the result.
         let written = if hosted { interp.write_hosted(d) } else { interp.write_data(d, 0, false) };
         let r = match written {
@@ -644,17 +644,7 @@ impl Realm {
             // that waited with the call does not get it: it fails as when its host call throws. A
             // stop its failure gives (an Abort from the host) ends the run before the error is
             // thrown.
-            Err(Abrupt::Throw(thrown)) => {
-                interp.stack.pop();
-                let stop = match interp.resuming.take() {
-                    Some(r) => r.fail(interp, &thrown),
-                    None => Ok(()),
-                };
-                stop.and_then(|()| {
-                    interp.answer_throws = true;
-                    interp.push(thrown)
-                })
-            }
+            Err(Abrupt::Throw(thrown)) => interp.fail_wait(thrown),
             written => written.and_then(|v| {
                 interp.stack.pop();
                 interp.push(v)
@@ -664,6 +654,15 @@ impl Realm {
             Ok(()) => Ok(()),
             Err(e) => self.outcome(Err(e)).map(drop),
         }
+    }
+
+    /// Ends the wait of the call that waits for its result, or gives an internal error when none
+    /// does. → whether the call is a member of a host class.
+    pub(crate) fn take_wait(&mut self) -> Result<bool, RunError> {
+        if !std::mem::take(&mut self.interp.waiting) {
+            return Err(internal_error("no host function waits for a result"));
+        }
+        Ok(std::mem::take(&mut self.interp.waiting_hosted))
     }
 
     /// Has this realm stop when `interrupt` is set, in place of its own flag.
@@ -819,12 +818,12 @@ impl Realm {
     }
 
     /// Adds the global `ExternalObject`. `new ExternalObject("lib:AdobeXMPScript")` defines the
-    /// globals `XMPMeta`, `XMPFile` and `XMPConst`; any other library name throws. `XMPFile` reads
-    /// and writes files through the host functions `xmpOpen` and `xmpWrite` of
-    /// [`Realm::define_file_classes`], which the host adds first; without `File` and `Folder`,
-    /// `XMPFile` throws. An `XMPFile` is open only in the run that opened it: each
-    /// [`Realm::reset_folder_current`] begins a new run for it, and [`Realm::run`] and
-    /// [`Realm::start`] do not. A successful close or a new file run releases its packet buffers.
+    /// globals `XMPMeta`, `XMPFile`, `XMPUtils`, `XMPDateTime` and `XMPConst`; any other library name
+    /// throws. `XMPDateTime` takes local time from [`Realm::set_time_zone`]. `XMPFile` reads and writes files
+    /// through the host functions `xmpOpen` and `xmpWrite` of [`Realm::define_file_classes`], which the
+    /// host adds first; without `File` and `Folder`, `XMPFile` throws. An `XMPFile` is open
+    /// only in the run that opened it: each [`Realm::reset_folder_current`] begins a new run for it,
+    /// and [`Realm::run`] and [`Realm::start`] do not. A successful close or a new file run releases its packet buffers.
     /// Registered namespace storage counts toward the realm's heap limit.
     /// After a successful installation, another call fails with an internal
     /// error and preserves `ExternalObject` and registered namespaces. A failed installation can be retried.
@@ -934,10 +933,12 @@ impl Realm {
 
     /// Sets the time zone `Date` uses for local time: `offset` gives local time's offset from UTC
     /// in milliseconds at a time value (milliseconds since 1970-01-01 UTC), so it can follow
-    /// daylight saving time. An offset that is not finite or is a day or more counts as 0. By
-    /// default local time is UTC.
+    /// daylight saving time. An offset that is not finite or is a day or more counts as 0. Each
+    /// call of `offset` takes 128 units of [`Limits::fuel`]. By default local time is UTC.
+    /// A local time that a change repeats or skips is read with the offset before the change when
+    /// the offset changes at most once within two days, as in the zones of the IANA database.
     pub fn set_time_zone(&mut self, offset: impl Fn(f64) -> f64 + 'static) {
-        self.interp.date_host.offset = std::rc::Rc::new(offset);
+        self.interp.date_host.offset = Some(std::rc::Rc::new(offset));
     }
 
     /// Calls `observe` with the text of each source the realm's scripts evaluate at run time, before

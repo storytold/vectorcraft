@@ -3,13 +3,13 @@
 //! In a gate leg that saves the dependency cache, craft-common-actions' `rust-cache` action names a
 //! file in `CRAFT_CACHE_UNITS`, and its `cache-trim` action deletes every build unit of the target
 //! directory that the file does not name before the entry is saved. Cargo prints a JSON message for
-//! every unit a build compiled or found fresh. The builds of `cargo xtask ci archive` append those
+//! every unit a build compiled or found fresh. The build of `cargo xtask ci group` appends those
 //! messages to the file, so the saved entry holds this build and no older builds of updated
-//! dependencies. Without `CRAFT_CACHE_UNITS` the commands run as they always have.
+//! dependencies. Without `CRAFT_CACHE_UNITS` the command runs as it always has.
 //!
 //! The trim keeps an unrecorded unit that was built during the job, and names it in a warning.
-//! `ci archive`'s build records every unit except the integration test executables
-//! ([`run_split`]), and deletes those with [`drop_units`] once the archives are written.
+//! The build records every unit except the integration test executables ([`run_split`]).
+//! `ci group <group> clean` deletes those with [`drop_kept_units`] once the group's tests have run.
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
@@ -122,13 +122,50 @@ fn unit_of(path: &Path) -> Option<&Path> {
     })
 }
 
-/// Deletes `units` ([`run_unrecorded`]) from the target directory before the cache is saved, except
-/// those the record names. Nothing later in the build job runs the integration tests' executables:
-/// the shards run them from their archives. A unit that cannot be deleted is named in a warning and
-/// stays in the entry.
-pub fn drop_units(units: &[PathBuf]) {
+/// Deletes `units` ([`run_split`]) from the target directory before the cache is saved, except
+/// those the record names. Nothing later in the job runs the integration tests' executables. A unit
+/// that cannot be deleted is named in a warning and stays in the entry.
+fn drop_units(units: &[PathBuf]) {
     if let Some(record) = file().filter(|_| !units.is_empty()) {
         drop_units_in(units, &record);
+    }
+}
+
+/// The file beside `record` that lists the units a later command of the job deletes, one on a line.
+fn later_file(record: &Path) -> PathBuf {
+    record.with_extension("later")
+}
+
+/// Lists `units` for [`drop_kept_units`], for a job that runs the integration tests in a command
+/// after the one that builds them.
+pub fn keep_units(units: &[PathBuf]) -> Result<(), String> {
+    file().map_or(Ok(()), |record| keep_units_in(units, &record))
+}
+
+/// [`keep_units`] with the record in `record`.
+fn keep_units_in(units: &[PathBuf], record: &Path) -> Result<(), String> {
+    let list = later_file(record);
+    let lines: String = units.iter().map(|u| format!("{}\n", u.display())).collect();
+    std::fs::write(&list, lines).map_err(|e| format!("{}: {e}", list.display()))
+}
+
+/// [`drop_units`] for the units that [`keep_units`] listed in this job.
+pub fn drop_kept_units() {
+    if let Some(record) = file() {
+        drop_units(&kept_units(&record));
+    }
+}
+
+/// The units [`keep_units_in`] listed beside `record`. A list that cannot be read is named in a
+/// warning, and its units stay in the entry.
+fn kept_units(record: &Path) -> Vec<PathBuf> {
+    let list = later_file(record);
+    match std::fs::read_to_string(&list) {
+        Ok(text) => text.lines().map(PathBuf::from).collect(),
+        Err(e) => {
+            println!("::warning::cache units: {}: {e}; the integration test executables stay in the cache entry", list.display());
+            Vec::new()
+        }
     }
 }
 
@@ -137,7 +174,7 @@ fn drop_units_in(units: &[PathBuf], record: &Path) -> usize {
     let recorded = match std::fs::read_to_string(record) {
         Ok(text) => recorded_units(&text),
         Err(e) => {
-            println!("::warning::ci archive: {}: {e}; the integration test executables stay in the cache entry", record.display());
+            println!("::warning::cache units: {}: {e}; the integration test executables stay in the cache entry", record.display());
             return 0;
         }
     };
@@ -147,10 +184,10 @@ fn drop_units_in(units: &[PathBuf], record: &Path) -> usize {
         match removed {
             Ok(()) => dropped += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => println!("::warning::ci archive: could not delete {}: {e}; it stays in the cache entry", unit.display()),
+            Err(e) => println!("::warning::cache units: could not delete {}: {e}; it stays in the cache entry", unit.display()),
         }
     }
-    eprintln!("ci archive: deleted {dropped} integration test units, which the cache entry does not keep");
+    eprintln!("cache units: deleted {dropped} integration test units, which the cache entry does not keep");
     dropped
 }
 
@@ -294,6 +331,22 @@ mod tests {
             integration_units(messages.as_bytes()),
             [PathBuf::from("/t/debug/build/fixture/0123456789abcdef"), PathBuf::from("/t/debug/deps/other-2222222222222222")]
         );
+    }
+
+    #[test]
+    fn the_units_a_build_step_lists_are_the_ones_a_later_step_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("units.jsonl");
+        // Without a build in the job there is no list.
+        assert!(kept_units(&record).is_empty());
+        let units = [PathBuf::from("/w/target/debug/build/a b/0123456789abcdef"), PathBuf::from("/w/target/debug/deps/it-1")];
+        keep_units_in(&units, &record).unwrap();
+        assert_eq!(kept_units(&record), units);
+        // A second build replaces the list, and the record itself is not touched.
+        keep_units_in(&units[1..], &record).unwrap();
+        assert_eq!(kept_units(&record), units[1..]);
+        assert!(!record.exists());
+        assert!(keep_units_in(&units, &dir.path().join("absent/units.jsonl")).unwrap_err().contains("absent"));
     }
 
     #[test]

@@ -11,11 +11,12 @@ use craft_geom::Affine;
 use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_doc::color::Color;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_effects::dataurl::{is_data_url, is_raster_data_url};
 
 use crate::ImportOptions;
 
-/// The most bytes a glyph's document may have, unpacked.
-const MAX_SVG_GLYPH_BYTES: u64 = 1 << 20;
+/// The most bytes a glyph's document may have, unpacked. [`glyph_art`] reads no larger one.
+pub const MAX_SVG_GLYPH_BYTES: u64 = 1 << 20;
 
 /// Elements left out of a glyph, as the `SVG ` table rules them out: text (type inside type),
 /// embedded content and scripts (and images of SVG documents, in [`glyph`]).
@@ -31,7 +32,8 @@ const XLINK: &str = "http://www.w3.org/1999/xlink";
 /// ([`own_art`]). With the art, whether it uses the text's colours. `None` when the document doesn't read, is too large or has
 /// no such element.
 pub fn glyph_art(document: &[u8], gid: u32, upem: f64, fill: Color, stroke: Option<Color>) -> Option<(Node, bool)> {
-    glyph_art_with(document, gid, upem, fill, stroke, true)
+    // A glyph is one chunk, also in the text of a drawing of several that is being imported.
+    crate::chunks::reading("", || glyph_art_with(document, gid, upem, fill, stroke, true))
 }
 
 /// [`glyph_art`], the importer reading only what the glyph refers to when `reduce` ([`glyph`]).
@@ -48,9 +50,16 @@ fn glyph_art_with(document: &[u8], gid: u32, upem: f64, fill: Color, stroke: Opt
         format!("#{r:02x}{g:02x}{b:02x}")
     };
     let Glyph { svg, whole, frame } = glyph(&text, &id, &hex(fill), reduce)?;
-    let coloured = ["currentColor", "currentcolor", "context-fill", "context-stroke"].iter().any(|k| svg.contains(k));
+    // The importer reads the keyword in any case.
+    let lower = svg.to_ascii_lowercase();
+    // A character reference (`current&#67;olor`) hides it in the text.
+    let hidden = |words: &[&str]| svg.contains("&#") && parse(&svg).is_some_and(|xml| crate::import::has_word(&xml, words));
+    let has = |words: &[&str]| words.iter().any(|k| lower.contains(k)) || hidden(words);
+    let in_context = has(&["context-fill", "context-stroke"]);
+    let coloured = in_context || has(&["currentcolor"]);
     // usvg resolves `context-fill` and `context-stroke` only for markers.
-    let svg = svg.replace("context-fill", &hex(fill)).replace("context-stroke", &stroke.map_or_else(|| "none".into(), hex));
+    let paints = [("context-fill", hex(fill)), ("context-stroke", stroke.map_or_else(|| "none".into(), hex))];
+    let svg = if in_context { with_paints(&svg, &paints)? } else { svg };
     let (doc, _) = crate::import::import(&svg, &ImportOptions::default(), crate::MAX_NODES).ok()?;
     // A layer's art, its ruler guides left out.
     let art_of = |l: &Node| l.children().into_iter().flatten().filter(|c| !c.is_ruler_guide()).cloned().collect::<Vec<_>>();
@@ -82,6 +91,141 @@ fn glyph_art_with(document: &[u8], gid: u32, upem: f64, fill: Color, stroke: Opt
     Some((own_art(&art, &doc)?, coloured))
 }
 
+/// The XML of `svg`. `None` when it doesn't read.
+fn parse(svg: &str) -> Option<roxmltree::Document<'_>> {
+    roxmltree::Document::parse_with_options(svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).ok()
+}
+
+/// Does attribute `name` hold a color or declarations, where [`with_paints`] replaces a keyword?
+fn is_painted(name: &str) -> bool {
+    name == "style" || crate::import::is_color(name)
+}
+
+/// `svg` with what each keyword of `paints` (in lowercase) stands for in its place, where it is a
+/// value ([`replace_keyword`]): in the attributes that hold a color, `style` and the style sheets
+/// ([`painted_sheet`]). `None` when it doesn't read.
+fn with_paints(svg: &str, paints: &[(&str, String)]) -> Option<String> {
+    let xml = parse(svg)?;
+    let painted = |v: &str| paints.iter().fold(v.to_string(), |v, (keyword, new)| replace_keyword(&v, keyword, new));
+    let mut edits: Vec<(Range<usize>, String)> = vec![];
+    for n in xml.descendants().filter(|n| n.is_element()) {
+        let own = |a: &roxmltree::Attribute| a.namespace().is_none_or(|ns| ns == crate::import::SVG_NS);
+        for a in n.attributes().filter(|a| own(a) && is_painted(a.name())) {
+            let new = painted(a.value());
+            if new != a.value() {
+                edits.push((a.range_value(), crate::xml_escape(&new)));
+            }
+        }
+        if n.tag_name().name() != "style" {
+            continue;
+        }
+        let sheet = crate::import::sheet_edits(svg, n, |css| Some(painted_sheet(css, painted)).filter(|new| new != css));
+        edits.extend(sheet.into_iter().map(|(range, css)| (range, crate::xml_escape(&css))));
+    }
+    edits.sort_by_key(|(r, _)| (r.start, r.end));
+    edited(svg, 0..svg.len(), &edits)
+}
+
+/// The characters of `css` outside strings, comments and links without quotes (`url(#it's)`), each with
+/// where it is, save the escaped ones.
+fn plain_chars(css: &str) -> impl Iterator<Item = (usize, char)> {
+    let mut chars = css.char_indices().peekable();
+    let mut quote = None;
+    let is_link = |at: usize| {
+        let name = at.checked_sub(3).and_then(|start| css.get(start..at));
+        let link = css.get(at + 1..).unwrap_or_default().trim_start();
+        name.is_some_and(|name| name.eq_ignore_ascii_case("url")) && !link.starts_with(['"', '\''])
+    };
+    std::iter::from_fn(move || {
+        loop {
+            let (at, c) = chars.next()?;
+            match (quote, c) {
+                (_, '\\') => {
+                    chars.next();
+                }
+                // A string ends with its line.
+                (Some(q), _) if c == q || c == '\n' => quote = None,
+                (Some(_), _) => {}
+                (None, '"' | '\'') => quote = Some(c),
+                (None, '(') if is_link(at) => {
+                    chars.find(|(_, c)| *c == ')');
+                }
+                (None, '/') if chars.next_if(|(_, c)| *c == '*').is_some() => {
+                    let mut star = false;
+                    for (_, c) in chars.by_ref() {
+                        if star && c == '/' {
+                            break;
+                        }
+                        star = c == '*';
+                    }
+                }
+                _ => return Some((at, c)),
+            }
+        }
+    })
+}
+
+/// The text of a style sheet with its values as `painted` gives them. An attribute selector stays as it
+/// is written, save the value of an attribute that is painted too ([`painted_selector`]): it selects
+/// what it did.
+fn painted_sheet(css: &str, painted: impl Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(css.len());
+    let (mut last, mut open) = (0, None);
+    for (at, c) in plain_chars(css) {
+        match (c, open) {
+            ('[', _) => open = Some(at),
+            (']', Some(start)) => {
+                out.push_str(&painted(css.get(last..start).unwrap_or_default()));
+                out.push_str(&painted_selector(css.get(start..=at).unwrap_or_default(), &painted));
+                (last, open) = (at + 1, None);
+            }
+            ('{' | '}' | ';', _) => open = None,
+            _ => {}
+        }
+    }
+    out.push_str(&painted(css.get(last..).unwrap_or_default()));
+    out
+}
+
+/// The attribute selector `selector` (`[fill="context-fill"]`) with its value as `painted` gives it
+/// where [`with_paints`] writes the attribute that way.
+fn painted_selector(selector: &str, painted: impl Fn(&str) -> String) -> String {
+    let parts = || {
+        let (name, value) = selector.strip_suffix(']')?.split_once('=')?;
+        if !is_painted(name.trim_start_matches('[').trim_end_matches(['~', '|']).trim()) {
+            return None;
+        }
+        let value = value.trim();
+        let quoted = ['"', '\''].into_iter().find_map(|q| value.strip_prefix(q)?.strip_suffix(q));
+        let value = quoted.unwrap_or(value);
+        let new = painted(value);
+        (new != value).then(|| selector.replacen(value, &new, 1))
+    };
+    parts().unwrap_or_else(|| selector.to_string())
+}
+
+/// `text` (a color, or CSS without attribute selectors) with `new` in place of the value `keyword` (in
+/// lowercase), in any case: not in a longer name (`x-context-fill`), a string or a comment, nor as a
+/// class, an id or the name of a property.
+fn replace_keyword(text: &str, keyword: &str, new: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '#');
+    let lower = text.to_ascii_lowercase();
+    let is_value = |at: usize| {
+        let before = text.get(..at).unwrap_or_default();
+        let Some(after) = lower.get(at..).and_then(|rest| rest.strip_prefix(keyword)) else { return false };
+        !before.ends_with(in_name) && !after.starts_with(in_name) && !after.trim_start().starts_with(':')
+    };
+    for (at, _) in plain_chars(text).filter(|(at, _)| is_value(*at)) {
+        out.push_str(text.get(last..at).unwrap_or_default());
+        out.push_str(new);
+        last = at + keyword.len();
+    }
+    out.push_str(text.get(last..).unwrap_or_default());
+    out
+}
+
 /// A glyph's document made ready for the importer.
 struct Glyph {
     svg: String,
@@ -102,7 +246,7 @@ fn glyph(svg: &str, id: &str, color: &str, reduce: bool) -> Option<Glyph> {
     if crate::import::xml_too_deep(svg) || crate::entities::expansion_too_large(svg) {
         return None;
     }
-    let xml = roxmltree::Document::parse_with_options(svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).ok()?;
+    let xml = parse(svg)?;
     let root = xml.root_element();
     let whole = root.attribute("id") == Some(id);
     let target = if whole { root } else { xml.descendants().find(|n| n.is_element() && n.attribute("id") == Some(id))? };
@@ -113,15 +257,8 @@ fn glyph(svg: &str, id: &str, color: &str, reduce: bool) -> Option<Glyph> {
     // documents inside it). Their link is `href`, else `xlink:href`, as the importer reads it. Any
     // data URL not typed as a raster goes too: the importer reads an untyped one (`text/plain`) as
     // SVG, SVGZ as well, when its bytes aren't a raster.
-    let svg_image = |n: &roxmltree::Node| {
-        let data = link(*n).map(|h| h.value()).map(|h| h.trim_start()).filter(|h| h.get(..5).is_some_and(|v| v.eq_ignore_ascii_case("data:")));
-        let raster = |h: &str| {
-            ["data:image/png", "data:image/jpeg", "data:image/jpg", "data:image/gif", "data:image/webp"]
-                .iter()
-                .any(|t| h.get(..t.len()).is_some_and(|v| v.eq_ignore_ascii_case(t)) && h[t.len()..].starts_with([';', ',']))
-        };
-        n.tag_name().name() == "image" && data.is_some_and(|h| !raster(h))
-    };
+    let svg_image =
+        |n: &roxmltree::Node| n.tag_name().name() == "image" && link(*n).is_some_and(|h| is_data_url(h.value()) && !is_raster_data_url(h.value()));
     let cut = |n: &roxmltree::Node| n.is_element() && (LEFT_OUT.contains(&n.tag_name().name()) || svg_image(n));
     for n in root.descendants().filter(cut) {
         edits.push((n.range(), String::new()));
@@ -345,7 +482,7 @@ fn refer<'a>(n: roxmltree::Node, a: roxmltree::Attribute<'a, '_>, refs: &mut Vec
     let v = a.value().trim_matches(|c: char| c.is_ascii_whitespace());
     match v.strip_prefix('#') {
         Some(id) => refs.push(plain_id(id)?),
-        None if v.is_empty() || starts_with_ignoring_case(v, "data:") || matches!(n.tag_name().name(), "image" | "a") => {}
+        None if v.is_empty() || is_data_url(v) || matches!(n.tag_name().name(), "image" | "a") => {}
         None => return None,
     }
     Some(())
@@ -374,7 +511,7 @@ fn urls<'a>(v: &'a str, refs: &mut Vec<&'a str>) -> Option<()> {
             Some(q @ ('"' | '\'')) => (Some(q), rest.get(1..)?),
             _ => (None, rest),
         };
-        if starts_with_ignoring_case(rest, "data:") {
+        if is_data_url(rest) {
             continue;
         }
         let id = rest.strip_prefix('#')?;
@@ -395,10 +532,6 @@ fn urls<'a>(v: &'a str, refs: &mut Vec<&'a str>) -> Option<()> {
 /// escape or a space.
 fn plain_id(id: &str) -> Option<&str> {
     (!id.is_empty() && !id.contains(|c: char| matches!(c, '\\' | '%') || c.is_whitespace())).then_some(id)
-}
-
-fn starts_with_ignoring_case(s: &str, prefix: &str) -> bool {
-    s.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
 }
 
 /// Whether the rules of style sheet `css` are matched by each element and its ancestors alone, so
@@ -496,6 +629,36 @@ mod tests {
         format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000"><defs><linearGradient id="shade"><stop offset="0" stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient></defs>{glyphs}</svg>"##
         )
+    }
+
+    #[test]
+    fn a_style_sheet_takes_the_texts_paint_only_in_its_values() {
+        let painted = |css: &str| painted_sheet(css, |v| replace_keyword(v, "context-fill", "#00f"));
+        assert_eq!(painted("a{fill:Context-Fill}b{fill:url(#x) context-fill}"), "a{fill:#00f}b{fill:url(#x) #00f}");
+        assert_eq!(painted("a{fill:URL( #it's ) context-fill}"), "a{fill:URL( #it's ) #00f}");
+        assert_eq!(painted("a{fill:url('#)/*') context-fill}"), "a{fill:url('#)/*') #00f}");
+        // Selectors of the attributes that change change with them.
+        assert_eq!(painted("[ fill = 'context-fill' ],[style=\"fill:context-fill\"]{}"), "[ fill = '#00f' ],[style=\"fill:#00f\"]{}");
+        assert_eq!(painted("[fill=context-fill][context-fill]{fill:context-fill}"), "[fill=#00f][context-fill]{fill:#00f}");
+        for kept in [
+            "[class=\"x context-fill\"]{}",
+            "[data-k='] fill=context-fill']{}",
+            "[style=\"font-family:'context-fill'\"]{}",
+            ".context-fill,#context-fill,a-context-fill{}",
+            "a{font-family:'x context-fill';context-fill:0}",
+            "/* [ ' context-fill */a{}",
+        ] {
+            assert_eq!(painted(kept), kept);
+        }
+        // An unclosed selector ends with its rule.
+        assert_eq!(painted("[class=x{fill:context-fill}"), "[class=x{fill:#00f}");
+    }
+
+    #[test]
+    fn a_style_sheet_an_entity_supplies_takes_the_texts_paint() {
+        let svg = r#"<!DOCTYPE svg [<!ENTITY sheet "path{fill:context-fill}">]><svg xmlns="http://www.w3.org/2000/svg"><style>&sheet;</style><path d="M0 0h9v9z"/></svg>"#;
+        let text = with_paints(svg, &[("context-fill", "#0000ff".to_string())]).unwrap();
+        assert!(text.contains("<style>path{fill:#0000ff}</style>"), "{text}");
     }
 
     fn rewrite(svg: &str, gid: u32, reduce: bool) -> String {
@@ -614,6 +777,68 @@ mod tests {
         }
     }
 
+    /// Only an image whose data URL is typed as a raster stays, however the URL is spelled: tabs,
+    /// line breaks and letter case in its scheme and type don't matter.
+    #[test]
+    fn an_image_of_a_glyph_is_told_by_its_data_urls_type() {
+        let has_image = |href: &str| {
+            let doc = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><g id="glyph1"><image width="9" height="9" href="{href}"/></g></svg>"#);
+            rewrite(&doc, 1, true).contains("<image")
+        };
+        for kept in ["data:image/png;base64,AAAA", "da&#9;ta:image/png;base64,AAAA", "D&#10;ATA:IMAGE/JPEG,x", "data:ima&#13;ge/we&#9;bp,x"] {
+            assert!(has_image(kept), "{kept}");
+        }
+        for cut in [
+            "data:image/svg+xml,&lt;svg/>",
+            "da&#9;ta:image/svg+xml,&lt;svg/>",
+            "DA&#10;TA:image/svg&#9;+xml;base64,PHN2Zy8+",
+            "da&#13;ta:,&lt;svg/>",
+            "da&#9;ta:image/tiff,x",
+            "da&#9;ta:image/png",
+        ] {
+            assert!(!has_image(cut), "{cut}");
+        }
+    }
+
+    /// Raster data URLs are told as the parser that usvg and the importer decode them with tells them.
+    #[test]
+    fn a_raster_data_url_is_the_one_the_importer_decodes_as_a_raster() {
+        for (href, raster) in [
+            ("da\tta: ima\nge/PNG ;base64,AAAA", true),
+            ("data:image/jpg;x=\",\",x", true),
+            ("data:image/svg+xml,x", false),
+            ("data:image/png\u{a0},x", false),
+            ("data:image/png/x,x", false),
+            ("data:image/png?,x", false),
+            ("data:image%2Fpng,x", false),
+            ("data:,image/png", false),
+            ("data:image/png#,", false),
+            ("data:image/png", false),
+        ] {
+            let types = ["png", "jpeg", "jpg", "gif", "webp"];
+            let decoded = data_url::DataUrl::process(href).is_ok_and(|url| types.iter().any(|t| url.mime_type().matches("image", t)));
+            assert_eq!((is_raster_data_url(href), decoded), (raster, raster), "{href:?}");
+        }
+    }
+
+    /// A data URL refers to nothing else in the document, also with a tab in its scheme: it doesn't
+    /// keep the rest of the document. A link of another scheme does.
+    #[test]
+    fn a_data_url_with_a_tab_in_its_scheme_refers_to_nothing_in_the_document() {
+        let doc = |art: &str| {
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg"><g id="glyph1">{art}<path d="M0 0h5v-5z"/></g><g id="glyph2"><path fill="#123456" d="M0 0h9v-9z"/></g></svg>"##
+            )
+        };
+        let keeps_the_rest = |art: &str| rewrite(&doc(art), 1, true).contains("#123456");
+        for data in [r#"<use href="da&#9;ta:image/png,x"/>"#, r#"<path fill="url('da&#9;ta:image/png,x')" d="M0 0h5v-5z"/>"#] {
+            assert!(!keeps_the_rest(data), "{data}");
+        }
+        for other in [r#"<use href="fi&#9;le:x.svg"/>"#, r#"<path fill="url('ht&#9;tp:x.svg')" d="M0 0h5v-5z"/>"#] {
+            assert!(keeps_the_rest(other), "{other}");
+        }
+    }
+
     #[test]
     fn edits_apply_inside_the_range_asked_for() {
         let edits = vec![(0..1, "A".to_string()), (2..2, "B".into()), (3..5, String::new()), (4..6, "C".into())];
@@ -720,6 +945,7 @@ mod tests {
     /// The importer's time for 50 distinct glyphs of shared documents, read whole and reduced, the
     /// two alternating in one process: `cargo test -p vectorcraft-svg --lib glyph::tests::timing --
     /// --ignored --nocapture`.
+    // test-lint: allow only-weak a timing report run by hand; its numbers are read, not asserted
     #[test]
     #[ignore = "timing, run by hand"]
     fn timing() {

@@ -147,6 +147,7 @@ fn fills(paths: &[TracedPath], size: (u32, u32)) -> Option<SeamFills> {
                     color: p.color,
                     pixels: 0,
                     stroke: Some(SEAM_WIDTH),
+                    widths: vec![],
                     shape: None,
                     gradient: p.gradient.clone(),
                     square_caps: false,
@@ -177,7 +178,8 @@ mod tests {
 
     fn polygon(rings: &[&[(f64, f64)]], color: u8) -> TracedPath {
         let subpaths = rings.iter().map(|r| SubPath::polyline(&r.iter().map(|&(x, y)| Point::new(x, y)).collect::<Vec<_>>(), true)).collect();
-        TracedPath { path: PathData::new(subpaths), color: [color; 3], pixels: 1, stroke: None, shape: None, gradient: None, square_caps: false }
+        let path = PathData::new(subpaths);
+        TracedPath { path, color: [color; 3], pixels: 1, stroke: None, widths: vec![], shape: None, gradient: None, square_caps: false }
     }
 
     /// The strokes of [`fills`] for `paths` in a box that no test path reaches the border of.

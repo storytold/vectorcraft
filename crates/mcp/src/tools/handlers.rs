@@ -10,10 +10,20 @@ pub(super) fn req_str<'a>(a: &'a Args, k: &str) -> Result<&'a str, String> {
     a.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| format!("missing string argument `{k}`"))
 }
 
+/// A file tool's optional `path`, made absolute ([`absolute_path`]): none when it is omitted or null, and an error for
+/// any other value that is not a string.
+pub(super) fn opt_path(b: &dyn Backend, a: &Args) -> Result<Option<String>, String> {
+    match a.get("path") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => absolute_path(b, v.as_str().ok_or("`path` must be a string")?).map(Some),
+    }
+}
+
 /// A file tool's path made absolute against this process's working directory when it goes to the app
-/// (the open window). Headless, and for an empty path, it is returned as given.
+/// (the open window). Headless, and for an empty path, it is returned as given. A window that could
+/// not be reached is an error: the call might reach it and use the path from another folder.
 pub(super) fn absolute_path(b: &dyn Backend, p: &str) -> Result<String, String> {
-    if p.is_empty() || !b.has_ui() {
+    if p.is_empty() || !b.ui()? {
         return Ok(p.to_owned());
     }
     let abs = std::path::absolute(p).map_err(|e| format!("{p}: {e}"))?;
@@ -35,7 +45,9 @@ fn paint_params(v: &Value) -> Result<Value, String> {
         Value::Null => json!({"none": true}),
         Value::String(s) if s.eq_ignore_ascii_case("none") => json!({"none": true}),
         Value::String(_) | Value::Array(_) => json!({"color": v}),
-        Value::Object(o) if ["color", "none", "swatch", "gradient"].iter().any(|k| o.contains_key(*k)) => v.clone(),
+        Value::Object(o) if ["color", "none", "swatch", "pattern", "gradient"].iter().any(|k| o.contains_key(*k)) => v.clone(),
+        // A color object would leave the matrix out without a word.
+        Value::Object(o) if o.contains_key("patternMatrix") => return Err("`patternMatrix` goes with a `pattern`".into()),
         Value::Object(_) => json!({"color": v}),
         other => return Err(format!("unsupported paint value {other}")),
     })
@@ -75,18 +87,44 @@ fn paint_steps(a: &Args) -> Result<(Vec<Step<'static>>, Map<String, Value>), Str
     Ok((steps, applied))
 }
 
-/// Sets the paint `a` gives on `ids` (default: the selection) and as the default for new art.
+/// Runs `steps` as one `command.batch`, one undo step named `label` → the result of each step. A step
+/// the engine refuses rolls the whole batch back. The engine names the failed step of its batch; the
+/// caller sent no batch, so the error is the step's own. With `standalone`, each step updates the paints
+/// for new art and the recent colors as a command run on its own does.
+fn exec_batch(b: &mut dyn Backend, label: &str, steps: Vec<Step<'_>>, standalone: bool) -> Result<Vec<Value>, String> {
+    let mut commands: Vec<Value> = steps.into_iter().map(|(cmd, p)| json!({"command": cmd, "params": p})).collect();
+    if standalone {
+        for step in &mut commands {
+            step["standalonePaints"] = json!(true);
+        }
+    }
+    let r = exec(b, "command.batch", json!({"label": label, "commands": commands})).map_err(|e| match e.split_once(" failed: ") {
+        Some((step, error)) if step.starts_with("batch step ") => error.to_string(),
+        _ => e,
+    })?;
+    r.get("results").and_then(Value::as_array).cloned().ok_or_else(|| "command.batch returned no results".into())
+}
+
+/// Sets the paint `a` gives on `ids` (default: the selection) and as the default for new art, as one
+/// undo step: when the engine refuses one of the edits, none of them is kept.
 /// Returns the paint applied, the most objects one of its edits painted (the `objects` of the
 /// `paint.setFill`, `paint.setStroke` and `stroke.set` replies) and the commands among them that
 /// painted no object.
 pub(super) fn apply_paint(b: &mut dyn Backend, a: &Args, ids: Option<Value>) -> Result<(Value, u64, Vec<&'static str>), String> {
-    let (steps, applied) = paint_steps(a)?;
-    let (mut objects, mut unpainted) = (0, vec![]);
-    for (cmd, mut p) in steps {
-        if let Some(ids) = &ids {
+    let (mut steps, applied) = paint_steps(a)?;
+    if let Some(ids) = &ids {
+        for (_, p) in &mut steps {
             p["ids"] = ids.clone();
         }
-        let r = exec(b, cmd, p)?;
+    }
+    let commands: Vec<&'static str> = steps.iter().map(|(cmd, _)| *cmd).collect();
+    let results = if steps.len() > 1 {
+        exec_batch(b, "Set Paint", steps, true)?
+    } else {
+        steps.into_iter().map(|(cmd, p)| exec(b, cmd, p)).collect::<Result<_, _>>()?
+    };
+    let (mut objects, mut unpainted) = (0, vec![]);
+    for (cmd, r) in commands.into_iter().zip(&results) {
         let n = r.get("objects").and_then(Value::as_u64).unwrap_or(0);
         if n == 0 {
             unpainted.push(cmd);
@@ -170,22 +208,12 @@ fn draw(b: &mut dyn Backend, a: &Args, label: &str, create: Step<'_>, mut made: 
     for e in effects {
         steps.push(("effect.apply", json!({"effect": e.get("effect"), "params": e.get("params").cloned().unwrap_or(json!({}))})));
     }
-    let commands: Vec<Value> = steps
-        .into_iter()
-        .map(|(cmd, mut p)| {
-            if matches!(cmd, "paint.setFill" | "paint.setStroke" | "stroke.set" | "effect.apply") {
-                p["item"] = Value::Null;
-            }
-            json!({"command": cmd, "params": p})
-        })
-        .collect();
-    // The engine names the failed step of its batch; the caller sent no batch, so the reply gives
-    // the step's own error.
-    let r = exec(b, "command.batch", json!({"label": label, "commands": commands})).map_err(|e| match e.split_once(" failed: ") {
-        Some((step, error)) if step.starts_with("batch step ") => error.to_string(),
-        _ => e,
-    })?;
-    let results = r.get("results").and_then(Value::as_array).ok_or("command.batch returned no results")?;
+    for (cmd, p) in &mut steps {
+        if matches!(*cmd, "paint.setFill" | "paint.setStroke" | "stroke.set" | "effect.apply") {
+            p["item"] = Value::Null;
+        }
+    }
+    let results = exec_batch(b, label, steps, false)?;
     made["id"] = results.first().and_then(|r| r.get("id")).cloned().unwrap_or(Value::Null);
     made["paint"] = Value::Object(applied);
     if !effects.is_empty() {
@@ -301,6 +329,133 @@ pub(super) fn add_text(b: &mut dyn Backend, a: &Args) -> Result<Value, String> {
     Ok(made)
 }
 
+/// Runs `object.scale` or `object.reflect` along the page axes. Without an explicit `origin`, it
+/// requests the page center. Older apps refuse unsupported keys before editing. Apps from before
+/// `basis` already use the page axes. If an app refuses `pivot`, use a fixed center if available
+/// and warn when the step uses a fixed origin or an unknown center. A canceled call sends no
+/// further request: the app has run none of those it refused.
+fn exec_about_page_center(b: &mut dyn Backend, cmd: &str, mut p: Value) -> Result<(Value, Option<String>), String> {
+    if p.get("origin").is_none() {
+        p["pivot"] = json!("page");
+    }
+    let mut warning = None;
+    loop {
+        // An open window whose probe was canceled reconnects and would run the next request.
+        vectorcraft_engine::cancel::check().map_err(|e| format!("`{cmd}` {e} before it ran"))?;
+        match exec(b, cmd, p.clone()) {
+            Err(e) if e.contains("unknown parameter `basis`") && p.as_object_mut().is_some_and(|p| p.remove("basis").is_some()) => {}
+            Err(e) if e.contains("unknown parameter `pivot`") && p.as_object_mut().is_some_and(|p| p.remove("pivot").is_some()) => {
+                // A failed probe leaves the center unknown. The transform itself still reports a lost
+                // connection, and the check above a cancellation.
+                warning = match page_center(b).unwrap_or(PageCenter::Unknown) {
+                    PageCenter::Own => None,
+                    PageCenter::SelectionChanged => {
+                        return Err(format!(
+                            "`{cmd}` changed nothing because the selection changed while its center was read. Inspect the selection and run it again."
+                        ));
+                    }
+                    PageCenter::At(center) => {
+                        p["origin"] = json!(center);
+                        Some(format!(
+                            "the connected app is an older version: `{cmd}` was sent with a fixed `origin`, the center the selection had just before, so an action that records this step replays it about that point"
+                        ))
+                    }
+                    PageCenter::Unknown => Some(format!(
+                        "the connected app is an older version: `{cmd}` acted about that app's own center, which may not be the center of the bounds square to the page; pass `origin` to name the point"
+                    )),
+                };
+            }
+            answer => return answer.map(|result| (result, warning)),
+        }
+    }
+}
+
+/// Where the center of the selection's bounds square to the page is in a connected app from before
+/// `pivot` ([`page_center`]).
+#[derive(PartialEq)]
+enum PageCenter {
+    /// Other objects were selected during the probes, so a transform would change those.
+    SelectionChanged,
+    /// The bounding box is not turned, so the app acts about that center without an `origin`.
+    Own,
+    At([f64; 2]),
+    /// The app could not confirm the bounds a transform acts about.
+    Unknown,
+}
+
+/// Whether selected objects may be nested. A transform acts on the outer object alone. Its box
+/// may be turned even when the selection as a whole reports no rotation.
+fn may_nest(b: &mut dyn Backend, selection: &Value) -> Result<bool, String> {
+    /// The most ids `document.inspect` takes.
+    const MAX_IDS: usize = 10_000;
+    let Some(ids) = selection.as_array().filter(|ids| ids.len() <= MAX_IDS) else { return Ok(true) };
+    if ids.len() < 2 {
+        return Ok(false);
+    }
+    let listed = b.call("document.inspect", json!({"ids": ids, "depth": 0}))?;
+    Ok(listed["nodes"].as_array().is_none_or(|nodes| nodes.iter().any(|n| n["childCount"].as_u64().is_some_and(|count| count > 0))))
+}
+
+/// Finds the [`PageCenter`] of the selection. The person or another connection can select or move
+/// something between the requests, so the center holds only when the app gives the same answers twice.
+/// The last request reads what is selected and where; a change after it goes unnoticed.
+fn page_center(b: &mut dyn Backend) -> Result<PageCenter, String> {
+    let doc = b.call("document.inspect", json!({"depth": 0}))?;
+    let center = center_of(b, &doc).unwrap_or(PageCenter::Unknown);
+    vectorcraft_engine::cancel::check().map_err(|e| e.to_string())?;
+    let again = if center == PageCenter::Unknown { PageCenter::Unknown } else { center_of(b, &doc).unwrap_or(PageCenter::Unknown) };
+    let now = b.call("document.inspect", json!({"depth": 0}))?;
+    if now["uid"] != doc["uid"] || now["selection"] != doc["selection"] {
+        return Ok(PageCenter::SelectionChanged);
+    }
+    let same = again == center && ["selectionBounds", "selectionRotation"].iter().all(|k| now[k] == doc[k]);
+    Ok(if same { center } else { PageCenter::Unknown })
+}
+
+/// The [`PageCenter`] of the selection that `doc`, a reply of `document.inspect`, reports. A drag or
+/// dialog can preview an upright box. Check both before trusting the reported rotation. Apps through
+/// v0.24 lack `info.readout`. For a turned box, use its geometric bounds only if the app confirms
+/// they match the transform bounds. Selected guides, anchors or blends and the preview and glyph
+/// bounds preferences can affect that match.
+fn center_of(b: &mut dyn Backend, doc: &Value) -> Result<PageCenter, String> {
+    let shown = exec(b, "info.readout", json!({}))?;
+    // Between drags only the Paintbrush has a readout. A Free Transform drag has none, and neither has
+    // a resize or a rotation at the bounding box, which no reply of an older app tells of.
+    let dragging = shown["tool"] == "freeTransform" || shown.get("readout").is_some_and(|r| r["kind"] != "brush");
+    if dragging || shown["boundsApproximate"] == true {
+        return Ok(PageCenter::Unknown);
+    }
+    if b.has_ui() && !b.call("ui.inspect", json!({}))?["dialogs"].as_array().is_some_and(Vec::is_empty) {
+        return Ok(PageCenter::Unknown);
+    }
+    if doc["selectionRotation"].as_f64() == Some(0.0) && !may_nest(b, &doc["selection"])? {
+        return Ok(PageCenter::Own);
+    }
+    // A blend can draw its key objects away from where they are stored, which `selectionBounds` measures.
+    let blends = b.call("document.inspect", json!({"ids": doc["selection"], "kind": "Blend", "limit": 1, "depth": 0}))?;
+    if !blends["nodes"].as_array().is_some_and(Vec::is_empty) {
+        return Ok(PageCenter::Unknown);
+    }
+    let guides = exec(b, "guide.list", json!({}))?;
+    let Some(guides) = guides.as_array() else { return Ok(PageCenter::Unknown) };
+    let guided = guides.iter().any(|g| g["selected"] == true && g["editable"] != false);
+    let prefs = exec(b, "prefs.get", json!({}))?;
+    let geometric = ["usePreviewBounds", "typeGlyphBounds"].iter().all(|k| prefs["prefs"][k] == false);
+    if guided || !geometric {
+        return Ok(PageCenter::Unknown);
+    }
+    let side = |v: &Value, k: &str| v[k].as_f64();
+    let bounds = &doc["selectionBounds"];
+    let (Some(x), Some(y), Some(w), Some(h)) = (side(bounds, "x"), side(bounds, "y"), side(bounds, "width"), side(bounds, "height")) else {
+        return Ok(PageCenter::Unknown);
+    };
+    let same = |a: f64, b: Option<f64>| b.is_some_and(|b| (a - b).abs() <= 1e-6 * a.abs().max(1.0));
+    if !same(w, side(&shown, "width")) || !same(h, side(&shown, "height")) {
+        return Ok(PageCenter::Unknown);
+    }
+    Ok(PageCenter::At([x + w / 2.0, y + h / 2.0]))
+}
+
 pub(super) fn transform(b: &mut dyn Backend, a: &Args) -> Result<Value, String> {
     // Each operation is its own command: check the params the later ones refuse before the first
     // runs, so a refused request changes nothing. The `transform` arm of `dispatch` has already
@@ -330,47 +485,73 @@ pub(super) fn transform(b: &mut dyn Backend, a: &Args) -> Result<Value, String> 
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or_else(|| format!("`copy` must be true or false, not {v}"))?,
     };
-    if let Some(o) = a.get("origin").filter(|o| !o.is_null())
+    let origin = a.get("origin").filter(|o| !o.is_null());
+    if let Some(o) = origin
         && !o.as_array().is_some_and(|xy| xy.len() == 2 && xy.iter().all(Value::is_number))
     {
         return Err(format!("`origin` must be [x, y], not {o}"));
     }
+    let moving = a.contains_key("dx") || a.contains_key("dy");
+    let rotate = a.get("rotate").and_then(Value::as_f64);
+    let scaling = sx.is_some() || sy.is_some();
+    if !copy && !moving && rotate.is_none() && !scaling && reflect.is_none() && shear.is_none() {
+        return Err("give at least one of dx/dy, rotate, scale/scaleX/scaleY, reflect, shear".into());
+    }
     select_ids(b, a)?;
-    // With `copy`, the first operation duplicates and the rest transform the copy (the new selection).
-    let copy = std::cell::Cell::new(copy);
-    let with = |mut p: Value| {
-        if let Some(o) = a.get("origin") {
+    // The first operation selects its copies and returns their IDs. Later operations use that selection.
+    let mut copy = copy;
+    let mut copied = None;
+    let mut warnings = vec![];
+    let mut run = |cmd: &str, mut p: Value| -> Result<(), String> {
+        if cmd != "object.move"
+            && let Some(o) = origin
+        {
             p["origin"] = o.clone();
         }
-        p["copy"] = json!(copy.replace(false));
-        p
+        let copying = std::mem::take(&mut copy);
+        p["copy"] = json!(copying);
+        let (mut result, warning) =
+            if matches!(cmd, "object.scale" | "object.reflect") { exec_about_page_center(b, cmd, p)? } else { (exec(b, cmd, p)?, None) };
+        warnings.extend(warning);
+        if copying {
+            copied = Some(result["ids"].take());
+        }
+        Ok(())
     };
     let mut done = vec![];
-    if a.contains_key("dx") || a.contains_key("dy") {
+    if moving {
         let num = |k: &str| a.get(k).and_then(Value::as_f64).unwrap_or(0.0);
-        exec(b, "object.move", json!({"dx": num("dx"), "dy": num("dy"), "copy": copy.replace(false)}))?;
+        run("object.move", json!({"dx": num("dx"), "dy": num("dy")}))?;
         done.push("move");
     }
-    if let Some(r) = a.get("rotate").and_then(Value::as_f64) {
-        exec(b, "object.rotate", with(json!({"angle": r})))?;
+    if let Some(r) = rotate {
+        run("object.rotate", json!({"angle": r}))?;
         done.push("rotate");
     }
-    if sx.is_some() || sy.is_some() {
-        exec(b, "object.scale", with(json!({"sx": sx.unwrap_or(100.0), "sy": sy.unwrap_or(100.0)})))?;
+    // An app of another version may have another default `basis` and center, so both name the page's.
+    if scaling {
+        run("object.scale", json!({"sx": sx.unwrap_or(100.0), "sy": sy.unwrap_or(100.0), "basis": "page"}))?;
         done.push("scale");
     }
     if let Some(axis) = reflect {
-        exec(b, "object.reflect", with(json!({"axis": axis})))?;
+        run("object.reflect", json!({"axis": axis, "basis": "page"}))?;
         done.push("reflect");
     }
     if let Some(sh) = shear {
-        exec(b, "object.shear", with(json!({"angle": sh})))?;
+        run("object.shear", json!({"angle": sh}))?;
         done.push("shear");
     }
     if done.is_empty() {
-        return Err("give at least one of dx/dy, rotate, scale/scaleX/scaleY, reflect, shear".into());
+        run("object.move", json!({"dx": 0, "dy": 0}))?;
     }
-    Ok(json!({"applied": done}))
+    let mut made = json!({"applied": done});
+    if let Some(ids) = copied {
+        made["ids"] = ids;
+    }
+    if !warnings.is_empty() {
+        made["warnings"] = json!(warnings);
+    }
+    Ok(made)
 }
 
 /// Most fields one `answer_dialog` call may set.
@@ -423,7 +604,12 @@ pub(super) fn answer_dialog(b: &mut dyn Backend, a: &Args) -> Result<Value, Stri
         None => Ok(json!({"dialog": reply, "result": Value::Null})),
         // The app answered the dialog in the same request.
         Some(_) if reply.get("dialog").is_some() => Ok(reply),
-        // An app that predates `action` replied with the dialog alone and did not answer it.
+        // Releases 0.25.0 to 0.25.2 answered it too, but replied with the answer's own result, null here.
+        Some(_) if reply.is_null() => Ok(json!({"dialog": Value::Null, "result": Value::Null})),
+        // Releases 0.25.3 to 0.27.0 pressed the button in Find and Replace, then replied with the dialog as
+        // the button left it, `{id, key, fields, …}`.
+        Some(_) if reply.get("id").is_some() => Ok(json!({"dialog": Value::Null, "result": reply})),
+        // An app older than 0.24.0 replied with the dialog alone, `{kind, fields}`, and did not answer it.
         Some(method) => {
             let result = b.call(method, json!({}))?;
             Ok(json!({"dialog": reply, "result": result}))
@@ -432,7 +618,7 @@ pub(super) fn answer_dialog(b: &mut dyn Backend, a: &Args) -> Result<Value, Stri
 }
 
 pub(super) fn screenshot(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
-    let path = a.get("path").and_then(Value::as_str).map(|p| absolute_path(b, p)).transpose()?;
+    let path = opt_path(b, a)?;
     let path = path.as_deref();
     let window = a.get("window").and_then(Value::as_bool) == Some(true);
     let max = max_side(a)?;

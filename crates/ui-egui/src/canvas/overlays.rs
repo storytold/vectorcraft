@@ -13,14 +13,16 @@ use craft::ui::canvas_controls::{Marquee, MarqueeLook, Measure, SelectionOutline
 use craft::ui::contract::{
     Animate as _, Common, Component, Cx, Input, MeasureCx, PaintUi, PartsCx, Politeness, Remember as _, Role, Show as _, announce,
 };
-use craft::ui::primitives::{Dashes, DataWidth, Draw, PaintShape, StrokeWidth, TextRun};
+use craft::ui::primitives::{Dashes, DataWidth, Draw, PaintShape, PaintSlot, StrokeWidth, TextRun};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, Metrics, RuleLook, RuleWidth, StyleColor, StyleCx, TypeRole, UiTokens};
 use craft_geom::BezPath;
 use egui::{Color32, CornerRadius, Pos2, Rect as ScreenRect, Response, Vec2};
 use vectorcraft_tools::Overlay;
+use vectorcraft_tools::addons::tangent_circle::{OUTSIDE_ISOLATION, PATH_LOCKED};
 
 use super::artboards::names_an_artboard;
+use super::text_highlight::{Region, SelectedText, tint};
 use super::{VectorcraftApp, tool_adapter};
 
 /// The part key of a hover tip's disc.
@@ -34,8 +36,9 @@ const CHIP_RING: f32 = 8.0;
 pub(super) const BADGE_OFFSET: Vec2 = Vec2::new(14.0, 14.0);
 
 /// Shows `overlays` (the session's list, read after the tool host ran) over `extra` (the thread and gap overlays),
-/// on the canvas of `space`. The extras lie under the tool's own marks.
-pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, overlays: &[Overlay], extra: &[Overlay]) {
+/// on the canvas of `space`. Inverted text is painted in `text_inversion`, below both; tinted text is painted with the
+/// tool's marks, in the order of `overlays`.
+pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, overlays: &[Overlay], extra: &[Overlay], text_inversion: PaintSlot) {
     let rect = space.view.rect;
     let options = super::selection::path_options(&app.session.prefs, app.session.tool_id());
     let in_gesture = tool_adapter::in_gesture(app, ui.ctx());
@@ -44,7 +47,18 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     let extra = visible_grid_marks(extra, app.session.prefs.alignment_guides);
     let (overlays, extra) = (overlays.as_ref(), extra.as_ref());
     announce_grid_snap(ui, overlays, in_gesture);
+    announce_rotate_box_only(app, ui);
     let lists = [extra, overlays];
+    let mut marks = std::borrow::Cow::Borrowed(overlays);
+    if app.session.prefs.invert_text_selection
+        && let Some(invert) = &app.services.invert_triangles
+        && let Some(region) = Region::to_invert(overlays, &space.view)
+    {
+        super::paint_into(ui, text_inversion, |ui| {
+            ui.push_id("selected-text", |ui| SelectedText::new(&region, invert).show_at(ui, rect));
+        });
+        marks = overlays.iter().filter(|o| !matches!(o, Overlay::TextSelection { .. })).cloned().collect();
+    }
     let edit = app.session.active().map(|d| (d.uid, d.revision));
     let typing = app.canvas.type_editor.is_some_and(|editor| craft::ui::runtime::focus::has(ui.ctx(), editor));
     ui.push_id("tool-lines", |ui| {
@@ -54,7 +68,7 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     for (i, o) in extra.iter().chain(overlays).enumerate().filter(|(_, o)| is_control(o)) {
         ui.push_id(("tool-control", i), |ui| show_control(ui, rect, o));
     }
-    for (i, list) in lists.into_iter().enumerate() {
+    for (i, list) in [extra, marks.as_ref()].into_iter().enumerate() {
         ui.push_id(("tool-marks", i), |ui| {
             ToolMarks { common: Common::new(), overlays: list, options, edit, typing }.show_at(ui, rect);
         });
@@ -63,6 +77,14 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     super::value_box::show(ui, rect, overlays);
     ui.push_id("tool-tips", |ui| {
         HoverTips { common: Common::new(), lists, quiet }.show_at(ui, rect);
+    });
+}
+
+/// Shows the text caret from `a` to `b` (document points), steady, where the text a drag holds over type goes.
+pub(super) fn show_drop_caret(ui: &mut egui::Ui, rect: ScreenRect, (a, b): (craft_geom::Point, craft_geom::Point), at: usize) {
+    let caret = [Overlay::TextCaret { a, b, dashed: false, at }];
+    ui.push_id("drop-caret", |ui| {
+        ToolMarks { common: Common::new(), overlays: &caret, options: PathOptionsSettings::default(), edit: None, typing: false }.show_at(ui, rect);
     });
 }
 
@@ -105,8 +127,26 @@ fn announce_grid_snap(ui: &egui::Ui, overlays: &[Overlay], in_gesture: bool) {
     }
 }
 
-/// Whether `o` is shown as a framework control of its own ([`show_control`]) rather than painted by [`ToolMarks`] or
-/// [`KeptLines`].
+/// Announces what a Rotate drag turns, the art or only its bounding box, when B changes it.
+fn announce_rotate_box_only(app: &VectorcraftApp, ui: &egui::Ui) {
+    let state = app.session.tool_rotating_box_only();
+    let id = ui.scope_id().with("rotate-box-only-feedback");
+    let previous = ui.ctx().data_mut(|data| {
+        let previous = data.get_temp::<Option<bool>>(id).flatten();
+        if state != previous {
+            data.insert_temp(id, state);
+        }
+        previous
+    });
+    match (previous, state) {
+        (Some(false) | None, Some(true)) => announce(ui.ctx(), tl!("Turning only the bounding box"), Politeness::Polite),
+        (Some(true), Some(false)) => announce(ui.ctx(), tl!("Turning the artwork"), Politeness::Polite),
+        _ => {}
+    }
+}
+
+/// Whether `o` is shown as a framework control of its own ([`show_control`]) rather than painted by [`ToolMarks`],
+/// [`KeptLines`] or, for inverted text, [`SelectedText`].
 fn is_control(o: &Overlay) -> bool {
     match o {
         Overlay::Marquee(_)
@@ -126,6 +166,7 @@ fn is_control(o: &Overlay) -> bool {
         | Overlay::Measure { .. }
         | Overlay::ValueBox { .. }
         | Overlay::Highlight { .. }
+        | Overlay::TextSelection { .. }
         | Overlay::Swatch { .. }
         | Overlay::GridLine { .. }
         | Overlay::GridSnapGuide { .. }
@@ -208,7 +249,7 @@ fn data(c: [u8; 3]) -> DataColor {
     DataColor::new(Color32::from_rgb(c[0], c[1], c[2]))
 }
 
-fn data_rgba(c: [u8; 4]) -> DataColor {
+pub(super) fn data_rgba(c: [u8; 4]) -> DataColor {
     DataColor::new(Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]))
 }
 
@@ -354,7 +395,7 @@ fn paint<'a>(
                 }
             }
             Overlay::Line { a, b, color, dashed: false } => {
-                stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, false, StrokeWidth::Thin, data(*color));
+                thin_line(draw, view, *a, *b, data(*color));
             }
             Overlay::TextCaret { a, b, dashed, .. } => {
                 if *dashed {
@@ -372,7 +413,7 @@ fn paint<'a>(
                 }
             }
             Overlay::GridLine { a, b, color } => {
-                stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, false, StrokeWidth::Thin, data_rgba(*color));
+                thin_line(draw, view, *a, *b, data_rgba(*color));
             }
             Overlay::GridSnapGuide { a, b, color } => {
                 // One-pixel line dashes can disappear when a view puts them between physical pixels.
@@ -393,7 +434,11 @@ fn paint<'a>(
             // The pasteboard names an artboard, so its label is not drawn twice.
             Overlay::Label { text, .. } if names_an_artboard(text) => {}
             Overlay::Label { p, text, color } => {
-                let run = TextRun::new(crate::panels::label_or_name(text, true).to_string()).role(TypeRole::Caption).data_color(data(*color));
+                let text = match text.as_str() {
+                    OUTSIDE_ISOLATION | PATH_LOCKED => crate::i18n::msg(text),
+                    _ => crate::panels::label_or_name(text, true).to_string(),
+                };
+                let run = TextRun::new(text).role(TypeRole::Caption).data_color(data(*color));
                 let layout = draw.layout(&run, f32::INFINITY);
                 draw.galley(view.to_screen(*p) + Vec2::new(8.0, -14.0), &layout);
             }
@@ -416,6 +461,7 @@ fn paint<'a>(
                     draw.stroke(&PaintShape::Circle(c, CHIP_RING), StrokeWidth::Medium, style.accent);
                 }
             }
+            Overlay::TextSelection { quad } => tint(draw, view, quad),
             // Controls of their own, a kept line, or a tip: nothing to paint here.
             Overlay::Marquee(_)
             | Overlay::SelectionMarquee { .. }
@@ -650,10 +696,22 @@ fn stroke_run(
     }
 }
 
+/// Strokes the solid thin line from document point `a` to `b`. A line that leaves the canvas is clipped to it
+/// ([`visible_run`]): an end far off it, as the center of curvature of a nearly straight curve is, has no exact `f32`
+/// position.
+pub(super) fn thin_line(draw: &Draw<'_>, view: &CanvasView, a: craft_geom::Point, b: craft_geom::Point, color: DataColor) {
+    let clip = view.rect.expand(draw.width(StrokeWidth::Thin));
+    let ends = [view.to_screen(a), view.to_screen(b)];
+    let run = if ends.iter().all(|end| clip.contains(*end)) { Some(ends) } else { visible_run(view, a, b, clip).map(|(run, _)| run) };
+    if let Some(run) = run {
+        stroke_run(draw, run.to_vec(), false, false, StrokeWidth::Thin, color);
+    }
+}
+
 /// The part inside `clip` of the screen line that `view` draws from document point `a` to `b`, with how far along the
 /// whole line that part starts, in points. The line is clipped in `f64`, so a line millions of points long keeps its
 /// part on the canvas. None when no part of it is inside `clip`, or when an end does not map to a finite point.
-fn visible_run(view: &CanvasView, a: craft_geom::Point, b: craft_geom::Point, clip: ScreenRect) -> Option<([Pos2; 2], f64)> {
+pub(super) fn visible_run(view: &CanvasView, a: craft_geom::Point, b: craft_geom::Point, clip: ScreenRect) -> Option<([Pos2; 2], f64)> {
     let affine = view.affine();
     let (a, b) = (affine * a, affine * b);
     if !(a.is_finite() && b.is_finite()) {
@@ -791,7 +849,7 @@ impl Component for HoverTips<'_> {
             cx.part(TIP.at(i as u64), shape)
                 .sense(Sense::HOVER)
                 .priority(HitPriority::new(HitLevel::Background, 1))
-                .tooltip(Label::from(crate::i18n::t(text).to_string()))
+                .tooltip(Label::from(crate::i18n::note(crate::i18n::current(), text)))
                 .pointer_only("a hint for the pointer; the tool's own marks carry the same facts");
         }
     }

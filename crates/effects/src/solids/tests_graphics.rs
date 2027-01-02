@@ -1,9 +1,12 @@
 use craft_geom::shapes;
 use serde_json::json;
 use vectorcraft_doc::color::Color;
-use vectorcraft_doc::{StrokeLayer, Symbol};
+use vectorcraft_doc::{CharStyle, InlineArt, OpacityMask, StrokeLayer, Symbol, TextKind, TextObject, TextRun};
 
-use super::super::{EXTRUDE, INFLATE, ROTATE, graphic_frame, solid_art_in, three_d_params_as, validate_three_d_in, validate_three_d_params};
+use super::super::{
+    EXTRUDE, INFLATE, Profile, ROTATE, facet_copies, facets, graphic_frame, profile, solid_art_in, solid_paints, surfaces_with, three_d_params_as,
+    validate_three_d_in, validate_three_d_params,
+};
 use super::*;
 
 fn red() -> Color {
@@ -13,7 +16,7 @@ fn red() -> Color {
 /// [`pieces_in`] for `symbol` with boxes of its own, charging `work`.
 fn pieces_of(d: &Document, symbol: &Symbol, work: &mut usize) -> Result<Vec<Piece>, String> {
     let boxes = d.symbol_boxes().quick();
-    pieces_in(d, symbol, &mut Reading { work, boxes: &boxes, measured: &mut HashSet::new() })
+    pieces_in(d, symbol, &mut Reading::new(work, &boxes, &d.inline_bounds(), &mut HashSet::new()))
 }
 
 fn square(id: u64, r: Rect, paint: Paint) -> Node {
@@ -90,6 +93,159 @@ fn a_graphic_is_drawn_on_the_front_cap_at_its_offset_size_and_turn() {
     let n = object(EXTRUDE, json!({"graphics": [{"symbol": "Mark", "rotation": 45.0}]}));
     let b = bounds_of(&graphics_in(&solid_art_in(Some(&d), &n).unwrap())[0]);
     assert!((b.width() - 10.0 * 2f64.sqrt()).abs() < 1e-6);
+}
+
+/// A graphic drawn on a second opacity group costs another placement, even when both groups
+/// refer to the same symbol on the same face.
+#[test]
+fn cap_only_graphics_count_each_opacity_group_in_validation() {
+    let d = document();
+    for id in [EXTRUDE, ROTATE] {
+        let mut front = object(id, json!({"graphics": [{"symbol": "Mark"}]}));
+        let effect = front.appearance.effects.pop().unwrap();
+        let mut unpainted = front.clone();
+        unpainted.appearance.items.clear();
+        assert!(validate_three_d_in(Some(&d), &unpainted, id, &effect.params).is_ok(), "{id}: an unpainted profile needs no cap graphics");
+        let mut back = front.clone();
+        back.id = NodeId(8);
+        let validate = |opacity| {
+            let mut back = back.clone();
+            back.opacity = opacity;
+            let mut group = Node::group(NodeId(9), vec![Arc::new(front.clone()), Arc::new(back)]);
+            group.appearance.effects.push(effect.clone());
+            let before = graphics_work();
+            validate_three_d_in(Some(&d), &group, id, &effect.params).unwrap();
+            (graphics_work() - before, graphics_in(&solid_art_in(Some(&d), &group).unwrap()).len())
+        };
+        let (shared, shared_placements) = validate(1.0);
+        let (split, split_placements) = validate(0.5);
+        assert_eq!((shared_placements, split_placements), (1, 2), "{id}");
+        assert!(split > shared, "{id}: one placement took {shared}, two took {split}");
+    }
+}
+
+/// An oval of the size of [`object`]'s square with effect `id` and symbol "Mark" on its front.
+fn marked_oval(id: &str) -> Node {
+    let appearance = object(id, json!({"graphics": [{"symbol": "Mark"}]})).appearance.into_inner();
+    Node::path(NodeId(7), shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0)), appearance)
+}
+
+/// The shape of `n`, as [`surfaces_with`] takes it.
+fn profiles_of(n: &Node) -> Vec<Profile> {
+    let (path, rule) = profile(n).unwrap();
+    vec![Profile::new(path, rule, solid_paints(n))]
+}
+
+/// Whether the 3D effect of `n` builds surfaces from `shapes`, and whether it reports graphics
+/// that are not drawn.
+fn cap_build(n: &Node, shapes: &[Profile]) -> (bool, bool) {
+    let d = document();
+    let mut dropped = false;
+    let built = surfaces_with(&mut SymbolArt::new(Some(&d)), n, &n.appearance.effects[0], shapes, false, false, &mut dropped);
+    (built.is_some(), dropped)
+}
+
+/// A fill whose copies on the surfaces of `n` pass the allowance for paint copies: its color is
+/// linked to a swatch with a very long name.
+fn fill_past_the_allowance(n: &Node) -> AppearanceItem {
+    let effect = &n.appearance.effects[0];
+    let (path, rule) = profile(n).unwrap();
+    let faces = facets(&effect.id, &path, rule, path.bounds().unwrap(), &crate::merged_params(&effect.id, &effect.params)).unwrap();
+    let color = Color::rgb(0.5, 0.5, 0.5);
+    let copies = facet_copies(&faces, &Paint::solid(color), false);
+    let name = "s".repeat(crate::revolve::MAX_PAINT_COPIES / copies);
+    AppearanceItem::Fill(FillLayer::new(Paint::Solid { color, swatch: Some(name), tint: 1.0 }))
+}
+
+/// Surfaces whose paint copies pass the allowance draw the source path, so the graphics on their
+/// caps are reported as left out. A shape with nothing painted has no graphics to report.
+#[test]
+fn cap_graphics_are_reported_when_the_paint_copies_pass_the_allowance() {
+    for id in [EXTRUDE, ROTATE] {
+        let n = marked_oval(id);
+        let mut shapes = profiles_of(&n);
+        assert_eq!(cap_build(&n, &shapes), (true, false), "{id}: a plain fill");
+        shapes[0].items = vec![fill_past_the_allowance(&n)];
+        assert_eq!(cap_build(&n, &shapes), (false, true), "{id}: past the allowance");
+        // With nothing painted, Extrude & Bevel has no solid, and Rotate draws an empty group.
+        shapes[0].items.clear();
+        assert_eq!(cap_build(&n, &shapes), (id == ROTATE, false), "{id}: nothing painted");
+    }
+}
+
+/// Commands refuse graphics on a cap whose surface can't be drawn, and accept the same object
+/// without graphics or without paint.
+#[test]
+fn validation_refuses_cap_graphics_when_the_paint_copies_pass_the_allowance() {
+    let d = document();
+    let mut n = marked_oval(EXTRUDE);
+    let marked = n.appearance.effects[0].params.clone();
+    let mut plain = marked.clone();
+    plain["graphics"] = json!([]);
+    let check = |n: &Node, p: &Value| validate_three_d_in(Some(&d), n, EXTRUDE, p);
+    assert_eq!(check(&n, &marked), Ok(()));
+    n.appearance.items = vec![fill_past_the_allowance(&n)];
+    assert_eq!(check(&n, &plain), Ok(()), "no graphics to lose");
+    assert_eq!(check(&n, &marked).unwrap_err(), vectorcraft_three_d::TOO_COMPLEX_SOLID);
+    n.appearance.items.clear();
+    assert_eq!(check(&n, &marked), Ok(()), "nothing painted");
+}
+
+/// Graphics are also reported as left out when the surface under them can't be built, or takes
+/// more work than is left.
+#[test]
+fn cap_graphics_are_reported_when_their_surface_cannot_be_built() {
+    for id in [EXTRUDE, ROTATE] {
+        let n = marked_oval(id);
+        // Past the 100 million points that 3D effects take.
+        let far = square(7, Rect::new(0.0, 0.0, 3e8, 3e8), Paint::solid(red()));
+        assert_eq!(cap_build(&n, &profiles_of(&far)), (false, true), "{id}");
+    }
+    let n = marked_oval(EXTRUDE);
+    // The outline of a stroke around 40,000 corners takes more points than a solid takes, and there
+    // is no fill whose solid still draws.
+    let points: Vec<Point> = (0..40_000)
+        .map(|k| {
+            let (s, c) = (k as f64 * std::f64::consts::TAU / 40_000.0).sin_cos();
+            let r = if k % 2 == 0 { 10_000.0 } else { 9_999.0 };
+            Point::new(20_000.0 + r * c, 20_000.0 + r * s)
+        })
+        .collect();
+    let star = PathData::single(SubPath::polyline(&points, true));
+    let stroked = Node::path(NodeId(7), star, Appearance::basic(Paint::None, Paint::solid(red()), 2.0));
+    assert_eq!(cap_build(&n, &profiles_of(&stroked)), (false, true), "a stroke past the limits");
+    let shapes = profiles_of(&n);
+    let before = vectorcraft_three_d::geometry_work();
+    let effect = &n.appearance.effects[0];
+    let p = crate::merged_params(EXTRUDE, &effect.params);
+    let faces = facets(EXTRUDE, &shapes[0].path, shapes[0].rule, shapes[0].path.bounds().unwrap(), &p).unwrap();
+    assert!(!faces.is_empty());
+    let steps = vectorcraft_three_d::geometry_work() - before;
+    // The solid fits the steps, and drawing its faces does not.
+    let limited = vectorcraft_three_d::within_geometry_work(steps, || cap_build(&n, &shapes));
+    assert_eq!(limited, (false, true));
+}
+
+/// Invert Colors on the object also inverts the red graphic on its meshes, on a cap and on Revolve's side.
+#[test]
+fn the_graphics_on_a_mesh_take_the_adjustments_of_the_object() {
+    let d = document();
+    let colors = |n: &Node| {
+        let parts = super::super::three_d_meshes_in(Some(&d), n).unwrap();
+        let mut out = vec![];
+        for g in parts.iter().filter_map(|p| p.graphics.as_ref()) {
+            let art = mesh_graphics_art(&mut SymbolArt::new(Some(&d)), NodeId(9), g).unwrap().expect("the graphic is drawn");
+            art.walk(&mut |c| out.extend(c.appearance.items.iter().filter_map(|i| i.paint().color()).map(|c| c.to_hex())));
+        }
+        out.dedup();
+        out
+    };
+    for id in [EXTRUDE, crate::REVOLVE] {
+        let plain = object(id, json!({"graphics": [{"symbol": "Mark"}]}));
+        let mut inverted = plain.clone();
+        inverted.appearance.effects.push(crate::new_effect(crate::addons::color::INVERT, &json!({})).unwrap());
+        assert_eq!([colors(&plain), colors(&inverted)], [["#ff0000"], ["#00ffff"]], "{id}");
+    }
 }
 
 #[test]
@@ -208,20 +364,75 @@ fn a_perspective_foreshortens_the_graphic_with_its_face() {
     }
 }
 
+/// How far below or above the center of the front of an object with `view` a point of the front's plane
+/// is at or behind the eye.
+fn offset_behind_the_eye(d: &Document, view: &Value) -> f64 {
+    let frame = graphic_frame(Some(d), &object(EXTRUDE, view.clone()), None).unwrap();
+    let map = frame.map(PlanarFace::Front).unwrap();
+    let c = frame.bounds.center();
+    [1.0, -1.0]
+        .into_iter()
+        .flat_map(|s| (1..60).map(move |k| s * 10f64.powf(f64::from(k) / 10.0)))
+        .find(|y| map.local_affine(Point::new(c.x, c.y + y)).is_none())
+        .expect("an offset behind the eye")
+}
+
+/// 1,100 bars across and 1,100 down over a 550 pt square: 4,840,000 pairs of their edges cross, more
+/// than the path operations combine.
+fn crossing_bars() -> PathData {
+    let bars = (0..1100).flat_map(|i| {
+        let at = f64::from(i) * 0.5;
+        [Rect::new(0.0, at, 550.0, at + 0.25), Rect::new(at, 0.0, at + 0.25, 550.0)]
+    });
+    PathData::new(bars.flat_map(|r| shapes::rectangle(r).subpaths).collect())
+}
+
+/// Each contour of art is cut to a window wound either way.
+#[test]
+fn contours_that_cross_are_cut_to_a_window_one_by_one() {
+    let bars = crossing_bars();
+    let mut window = vec![Point::new(-10.0, -10.0), Point::new(274.9, -10.0), Point::new(274.9, 560.0), Point::new(-10.0, 560.0)];
+    for turned in ["one way", "the other way"] {
+        let cut = cut_straight(&bars, window.clone()).unwrap();
+        // Every bar across is cut at 274.9, and the first 550 bars down are whole.
+        assert_eq!(cut.subpaths.len(), 1100 + 550, "{turned}");
+        let covered: f64 = cut.subpaths.iter().map(|s| lap::turn(&s.anchors.iter().map(|a| a.p).collect::<Vec<_>>()).abs() / 2.0).sum();
+        assert!((covered - 0.25 * (1100.0 * 274.9 + 550.0 * 550.0)).abs() < 1e-3, "{turned}: {covered}");
+        window.reverse();
+    }
+}
+
+/// A graphic that reaches behind the eye and crosses itself too often to combine draws the part in
+/// front, with its own fill rule. An edit that requires whole effects stops, and a path with no room for
+/// its straight pieces is left out alone.
+#[test]
+fn a_graphic_too_complex_to_combine_draws_its_part_in_front_of_the_eye() {
+    let mut d = document();
+    let bars = Node::path(NodeId(0), crossing_bars(), Appearance::basic(Paint::solid(red()), Paint::None, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Bars".into(), art: Arc::new(bars) });
+    let mut params = json!({"rotationX": -60.0, "rotationY": 0.0, "perspectiveAngle": 160.0});
+    let y = offset_behind_the_eye(&d, &params);
+    let frame = graphic_frame(Some(&d), &object(EXTRUDE, params.clone()), None).unwrap();
+    let map = frame.map(PlanarFace::Front).unwrap();
+    let place = Affine::translate(frame.bounds.center().to_vec2() + Vec2::new(-275.0, y - 275.0));
+    let (path, room) = (crossing_bars().transformed(place), MAX_ELEMENTS);
+    let (cut, rule) = map_front(&path, FillRule::EvenOdd, map, None, room).unwrap();
+    assert!(!cut.elements().is_empty() && rule == FillRule::EvenOdd, "{rule:?}");
+    assert_eq!(crate::try_whole_effects(|| map_front(&path, rule, map, None, room).is_ok()), Err(crate::IncompleteEffect));
+    assert_eq!(map_front(&path, rule, map, None, 100), Err(NotMapped::Behind));
+
+    params["graphics"] = json!([{"symbol": "Bars", "y": y, "scale": (0.4 * (y.abs() + 50.0)).clamp(1.0, 10_000.0)}]);
+    let found = graphics_in(&solid_art_in(Some(&d), &object(EXTRUDE, params)).unwrap());
+    let [paths] = found.as_slice() else { panic!("one graphic: {}", found.len()) };
+    let [(path, _)] = paths.as_slice() else { panic!("one path: {}", paths.len()) };
+    assert!(!path.is_empty(), "the part in front is drawn (offset {y})");
+}
+
 #[test]
 fn a_graphic_behind_the_eye_leaves_the_others_drawn() {
     let d = document();
     let view = json!({"rotationX": -60.0, "rotationY": 0.0, "perspectiveAngle": 160.0});
-    let n = object(EXTRUDE, view.clone());
-    let frame = graphic_frame(Some(&d), &n, None).unwrap();
-    let map = frame.map(PlanarFace::Front).unwrap();
-    let c = frame.bounds.center();
-    // An offset whose point of the front's plane is at or behind the eye.
-    let y = [1.0, -1.0]
-        .into_iter()
-        .flat_map(|s| (1..60).map(move |k| s * 10f64.powf(f64::from(k) / 10.0)))
-        .find(|y| map.local_affine(Point::new(c.x, c.y + y)).is_none())
-        .expect("an offset behind the eye");
+    let y = offset_behind_the_eye(&d, &view);
     let mut params = view;
     params["graphics"] = json!([{"symbol": "Mark"}, {"symbol": "Mark", "y": y}]);
     let found = graphics_in(&solid_art_in(Some(&d), &object(EXTRUDE, params)).unwrap());
@@ -558,6 +769,24 @@ fn a_stroked_graphic_draws_its_stroke_as_an_outline() {
 }
 
 #[test]
+fn a_mapped_graphic_keeps_the_fill_contours_of_overlapping_type() {
+    let style = vectorcraft_doc::CharStyle {
+        size: 100.0,
+        fill: Paint::solid(Color::BLACK),
+        stroke: Paint::solid(red()),
+        stroke_width: 4.0,
+        stroke_join: vectorcraft_doc::LineJoin::Round,
+        ..Default::default()
+    };
+    let t = vectorcraft_text::test_fonts::crossed_type(Point::ZERO, false, style).unwrap();
+    let mut d = document();
+    d.symbols[0].art = Arc::new(Node::new(NodeId(7), NodeKind::Text(Box::new(t))));
+    let pieces = pieces_of(&d, &d.symbols[0], &mut 0).unwrap();
+    let fill = pieces.iter().find(|p| p.paint == Paint::solid(Color::BLACK)).unwrap();
+    assert_eq!(fill.path.subpaths.len(), 4);
+}
+
+#[test]
 fn graphics_are_checked() {
     let n = object(EXTRUDE, json!({}));
     let check = |id: &str, graphics: Value| validate_three_d_in(None, &n, id, &json!({"graphics": graphics}));
@@ -618,6 +847,16 @@ fn a_change_to_a_plane_drops_the_back_caps_graphics() {
     assert!(validate_three_d_params(INFLATE, &inflated).is_ok());
     // Back to Extrude & Bevel, the front's graphic stays.
     assert_eq!(three_d_params_as(ROTATE, &plane, EXTRUDE)["graphics"], plane["graphics"]);
+}
+
+/// A Revolve's rotation past 180° is wrapped for the other 3D effects, also when a file stores it as text.
+#[test]
+fn a_change_from_revolve_wraps_a_rotation_stored_as_text() {
+    let turned = [json!(200.0), json!("200"), json!("200 deg")].map(|angle| {
+        let plane = three_d_params_as(crate::REVOLVE, &json!({ "rotationX": angle }), ROTATE);
+        plane["rotationX"].as_f64()
+    });
+    assert_eq!(turned, [Some(-160.0); 3]);
 }
 
 #[test]
@@ -764,11 +1003,30 @@ fn copying_symbol_art_charges_for_ruler_guides() {
         art: Arc::new(Node::new(NodeId(12), NodeKind::SymbolInstance { symbol: "Guides".into(), xf: Affine::IDENTITY })),
     };
 
-    // The walk visits the instance and the hidden root. The copy count also visits the root
-    // and its guide, even though the drawing walk skips the hidden root's children.
-    assert!(pieces_of(&d, &instance, &mut (MAX_WORK - 4)).unwrap().is_empty());
-    let Err(e) = pieces_of(&d, &instance, &mut (MAX_WORK - 3)) else { panic!("the guide was not charged") };
+    // The walk visits the instance, the art's root, which draws though it is hidden, and its
+    // guide. The copy count also visits the root and the guide.
+    assert!(pieces_of(&d, &instance, &mut (MAX_WORK - 5)).unwrap().is_empty());
+    let Err(e) = pieces_of(&d, &instance, &mut (MAX_WORK - 4)) else { panic!("the guide was not charged") };
     assert!(e.contains("too many objects"), "{e}");
+}
+
+/// A mapped symbol whose art's root is hidden draws, directly and through an instance in another
+/// symbol, and the hidden objects inside its art stay out.
+#[test]
+fn a_mapped_symbol_whose_root_is_hidden_draws() {
+    let mut d = document();
+    let mut inside = square(11, Rect::new(20.0, 0.0, 30.0, 10.0), Paint::solid(red()));
+    inside.visible = false;
+    let shown = square(12, Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(red()));
+    let mut root = Node::group(NodeId(13), vec![Arc::new(inside), Arc::new(shown)]);
+    root.visible = false;
+    let hidden = Symbol { dynamic: false, name: "Hidden".into(), art: Arc::new(root) };
+    d.symbols.push(hidden.clone());
+    let instance = Node::new(NodeId(14), NodeKind::SymbolInstance { symbol: "Hidden".into(), xf: Affine::IDENTITY });
+    let holder = Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(Node::group(NodeId(15), vec![Arc::new(instance)])) };
+    for symbol in [&hidden, &holder] {
+        assert_eq!(pieces_of(&d, symbol, &mut 0).map(|p| p.len()), Ok(1), "{}", symbol.name);
+    }
 }
 
 #[test]
@@ -1216,6 +1474,277 @@ fn successful_symbol_reads_charge_the_same_work_in_either_order() {
     }
 }
 
+#[test]
+fn a_graphic_leaves_out_the_original_shapes_of_a_shaper_group_in_its_symbol() {
+    let mut d = document();
+    let shown = Rect::new(500.0, 500.0, 510.0, 510.0);
+    let mut sources = Node::group(NodeId(10), vec![Arc::new(square(11, Rect::new(480.0, 480.0, 560.0, 560.0), Paint::solid(Color::BLACK)))]);
+    sources.name = Some(vectorcraft_doc::shaper::SOURCES.into());
+    sources.opacity = 0.0;
+    let mut art = Node::group(NodeId(12), vec![Arc::new(sources), Arc::new(square(13, shown, Paint::solid(red())))]);
+    d.symbols.push(Symbol { dynamic: false, name: "Unmarked".into(), art: Arc::new(art.clone()) });
+    art.extras_mut().shaper = Some(Box::default());
+    d.symbols.push(Symbol { dynamic: false, name: "Shaped".into(), art: Arc::new(art) });
+    let mut symbols = SymbolArt::new(Some(&d));
+    let pieces = symbols.pieces("Shaped").unwrap().unwrap();
+    assert_eq!(pieces.iter().map(|p| p.paint.clone()).collect::<Vec<_>>(), [Paint::solid(red())]);
+    // The graphic is centered on and sized by the shapes the group shows.
+    let natural = d.symbol_natural_xf("Shaped").transform_rect_bbox(shown);
+    assert!(close(art_bounds(&d, "Shaped").unwrap(), natural), "{:?} {natural:?}", art_bounds(&d, "Shaped"));
+    // The first member of a group that is no Shaper group is drawn.
+    assert_eq!(symbols.pieces("Unmarked").unwrap().map(|p| p.len()), Ok(2));
+}
+
+/// Black type "H", 24 pt, at (20, 40), followed by an inline graphic of `symbol`.
+fn type_showing(symbol: &str) -> Node {
+    let style = CharStyle { size: 24.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+    let mut text = TextObject::point(Point::new(20.0, 40.0), "H", style.clone());
+    text.runs.push(TextRun::inline(InlineArt::new(symbol), style));
+    Node::new(NodeId(30), NodeKind::Text(Box::new(text)))
+}
+
+/// The bounds of the pieces of symbol `name` that `paint` fills.
+fn painted(d: &Document, name: &str, paint: &Paint) -> Vec<Rect> {
+    let symbol = d.symbols.iter().find(|s| s.name == name).unwrap();
+    pieces_of(d, symbol, &mut 0).unwrap().iter().filter(|p| p.paint == *paint).filter_map(|p| p.path.bounds()).collect()
+}
+
+/// Type in a mapped symbol draws its inline graphics after its letters, at the size the type gives
+/// them, directly and through an instance in another symbol.
+#[test]
+fn type_in_a_mapped_symbol_draws_its_inline_graphics() {
+    let mut d = document();
+    d.symbols.push(Symbol { dynamic: false, name: "Label".into(), art: Arc::new(type_showing("Mark")) });
+    let instance = Node::new(NodeId(31), NodeKind::SymbolInstance { symbol: "Label".into(), xf: Affine::IDENTITY });
+    d.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(instance) });
+    for name in ["Label", "Holder"] {
+        let (letters, marks) = (painted(&d, name, &Paint::solid(Color::BLACK)), painted(&d, name, &Paint::solid(red())));
+        let ([letter], [mark]) = (&letters[..], &marks[..]) else { panic!("{name}: {letters:?} {marks:?}") };
+        assert!(mark.x0 >= letter.x1, "{name}: {mark:?} after {letter:?}");
+        assert!((mark.height() - 24.0).abs() < 1e-3 && (mark.width() - 24.0).abs() < 1e-3, "{name}: {mark:?}");
+    }
+    let n = object(EXTRUDE, json!({"graphics": [{"symbol": "Label"}]}));
+    let found = graphics_in(&solid_art_in(Some(&d), &n).unwrap());
+    assert_eq!(found.iter().map(Vec::len).collect::<Vec<_>>(), [2], "the letter and its graphic are on the cap");
+}
+
+/// The strokes of type's characters and of its inline graphics scale with the symbol, as they do in
+/// type of that size.
+#[test]
+fn the_strokes_of_type_in_a_mapped_symbol_scale_with_it() {
+    let mut d = document();
+    let mut ring = square(0, Rect::new(0.0, 0.0, 10.0, 10.0), Paint::None);
+    ring.appearance = Appearance { items: vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 2.0))], ..Default::default() }.into();
+    d.symbols.push(Symbol { dynamic: false, name: "Ring".into(), art: Arc::new(ring) });
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let mut small = type_showing("Ring");
+    let NodeKind::Text(text) = &mut small.kind else { panic!("type") };
+    (text.runs[0].style.stroke, text.runs[0].style.stroke_width) = (blue.clone(), 1.0);
+    let mut large = small.clone();
+    large.transform(Affine::scale(5.0), false);
+    d.symbols.push(Symbol { dynamic: false, name: "Sized".into(), art: Arc::new(small) });
+    d.symbols.push(Symbol { dynamic: false, name: "Large".into(), art: Arc::new(large) });
+    // The art of "Sized" is kept in a 20 × 20 square and drawn five times as large.
+    d.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), json!({"Sized": [100.0, 100.0]}));
+    for paint in [blue, Paint::solid(red())] {
+        let (sized, large) = (painted(&d, "Sized", &paint), painted(&d, "Large", &paint));
+        let ([sized], [large]) = (&sized[..], &large[..]) else { panic!("one stroke each: {sized:?} {large:?}") };
+        assert!(close(*sized, *large), "{sized:?} {large:?}");
+    }
+}
+
+/// The pattern in an inline graphic's art is placed with the art.
+#[test]
+fn the_pattern_of_an_inline_graphic_in_a_mapped_symbol_is_placed_with_it() {
+    let mut d = document();
+    let tiles = |xf| Paint::Pattern { pattern: "Dots".into(), xf };
+    let square_at_origin = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let art = square(0, square_at_origin, tiles(Affine::IDENTITY));
+    d.symbols.push(Symbol { dynamic: false, name: "Tiled".into(), art: Arc::new(art) });
+    let label = Symbol { dynamic: false, name: "Label".into(), art: Arc::new(type_showing("Tiled")) };
+    d.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), json!({"Label": [100.0, 100.0]}));
+    let pieces = pieces_of(&d, &label, &mut 0).unwrap();
+    let tiled: Vec<_> =
+        pieces.iter().filter_map(|p| if let Paint::Pattern { xf, .. } = &p.paint { Some((*xf, p.path.bounds()?)) } else { None }).collect();
+    let [(xf, drawn)] = tiled[..] else { panic!("{tiled:?}") };
+    assert!((drawn.width() - 120.0).abs() < 1e-3, "{drawn:?}");
+    assert!(close(xf.transform_rect_bbox(square_at_origin), drawn), "{xf:?} {drawn:?}");
+}
+
+/// The inline graphics of a clipping path of type are drawn only when the type has a fill or stroke,
+/// whether the type or a group of it clips and whether or not its frame is painted.
+#[test]
+fn type_that_only_clips_in_a_mapped_symbol_leaves_its_inline_graphics_out() {
+    let mut d = document();
+    let clip_group = |clip: Node| {
+        let blue = square(50, Rect::new(0.0, 0.0, 80.0, 80.0), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        Node::new(NodeId(51), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(blue)], clip: true })
+    };
+    let painted_type = type_showing("Mark");
+    let mut bare = painted_type.clone();
+    let NodeKind::Text(text) = &mut bare.kind else { panic!("type") };
+    text.runs.iter_mut().for_each(|r| r.style.fill = Paint::None);
+    // The same type in a frame filled green.
+    let mut framed = bare.clone();
+    let NodeKind::Text(text) = &mut framed.kind else { panic!("type") };
+    text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)) };
+    text.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0)));
+    let grouped = Node::group(NodeId(52), vec![Arc::new(bare.clone())]);
+    // Each type draws its graphic when it is not a clipping path. The square is a piece of each clip group.
+    let cases = [
+        ("Bare", bare.clone(), 1, 1),
+        ("Bare clipping", clip_group(bare), 1, 0),
+        ("Grouped clipping", clip_group(grouped), 1, 0),
+        ("Framed", framed.clone(), 2, 1),
+        ("Framed clipping", clip_group(framed), 2, 0),
+        ("Painted clipping", clip_group(painted_type), 3, 1),
+    ];
+    for (name, art, pieces, marks) in cases {
+        let symbol = Symbol { dynamic: false, name: name.into(), art: Arc::new(art) };
+        assert_eq!(pieces_of(&d, &symbol, &mut 0).map(|p| p.len()), Ok(pieces), "{name}");
+        d.symbols.push(symbol);
+        assert_eq!(painted(&d, name, &Paint::solid(red())).len(), marks, "{name}");
+    }
+}
+
+/// Inline graphics nested in one another are drawn as deep as type draws them, and type that shows
+/// its own symbol draws only its letters.
+#[test]
+fn nested_and_cyclic_inline_graphics_in_a_mapped_symbol() {
+    let mut d = document();
+    let most = vectorcraft_doc::MAX_INLINE_DEPTH;
+    // The type of "T1" shows "Mark", and that of each "T{k}" shows "T{k-1}".
+    for k in 1..=most + 1 {
+        let shown = if k == 1 { "Mark".to_owned() } else { format!("T{}", k - 1) };
+        d.symbols.push(Symbol { dynamic: false, name: format!("T{k}"), art: Arc::new(type_showing(&shown)) });
+    }
+    for (k, marks) in [(most, 1), (most + 1, 0)] {
+        let name = format!("T{k}");
+        let (letters, drawn) = (painted(&d, &name, &Paint::solid(Color::BLACK)), painted(&d, &name, &Paint::solid(red())));
+        assert_eq!((letters.len(), drawn.len()), (k as usize, marks), "{name}");
+        // The same type on the canvas draws as many paths.
+        let mut paths = 0;
+        let outlined = crate::outline_text_with_graphics(&d, &type_showing(&format!("T{}", k - 1))).unwrap();
+        outlined.walk(&mut |n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+        assert_eq!(paths, letters.len() + drawn.len(), "{name}");
+    }
+    d.symbols.push(Symbol { dynamic: false, name: "Loop".into(), art: Arc::new(type_showing("Loop")) });
+    assert_eq!(painted(&d, "Loop", &Paint::solid(Color::BLACK)).len(), 1);
+    assert_eq!(painted(&d, "T1", &Paint::solid(red())).len(), 1, "a cycle leaves the other symbols as they are");
+}
+
+/// The hidden objects in the art of an inline graphic count, as those of a symbol instance do, in
+/// the art itself and in a symbol it places. The art of a graphic whose symbol holds the type does
+/// not count: the type neither measures nor draws it.
+#[test]
+fn copying_the_art_of_an_inline_graphic_charges_for_all_of_it() {
+    let hidden = 100;
+    let mut d = document();
+    let blank = Arc::new(square(40, Rect::new(0.0, 0.0, 1.0, 1.0), Paint::None));
+    let mut bulk = Node::group(NodeId(41), vec![blank; hidden]);
+    bulk.visible = false;
+    let shown = square(42, Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(red()));
+    let bulk = Arc::new(bulk);
+    let bulky = Node::group(NodeId(43), vec![bulk.clone(), Arc::new(shown)]);
+    d.symbols.push(Symbol { dynamic: false, name: "Bulky".into(), art: Arc::new(bulky) });
+    let placed = Node::new(NodeId(44), NodeKind::SymbolInstance { symbol: "Bulky".into(), xf: Affine::IDENTITY });
+    d.symbols.push(Symbol { dynamic: false, name: "Placing".into(), art: Arc::new(placed) });
+    for shown in ["Bulky", "Placing"] {
+        let label = Symbol { dynamic: false, name: "Label".into(), art: Arc::new(type_showing(shown)) };
+        assert_eq!(pieces_of(&d, &label, &mut 0).map(|p| p.len()), Ok(2), "{shown}");
+        let mut work = MAX_WORK - hidden;
+        let Err(e) = pieces_of(&d, &label, &mut work) else { panic!("the hidden objects of {shown} were not charged") };
+        assert_eq!((e.as_str(), work), (TOO_MANY_OBJECTS, MAX_WORK), "{shown}");
+    }
+    // Type leaves out a graphic of the symbol that holds the type.
+    let own = Node::group(NodeId(45), vec![bulk, Arc::new(type_showing("Own"))]);
+    d.symbols.push(Symbol { dynamic: false, name: "Own".into(), art: Arc::new(own) });
+    let own = d.symbols.iter().find(|s| s.name == "Own").unwrap();
+    assert_eq!(pieces_of(&d, own, &mut (MAX_WORK - hidden)).map(|p| p.len()), Ok(1));
+}
+
+/// Placing the art of an inline graphic copies its anchors, those of hidden objects and linked
+/// opacity masks included, and each copy counts in the work that the checks of a plug-in's 3D effects
+/// share. The art of an unlinked mask stays where it is and is not copied.
+#[test]
+fn placing_an_inline_graphic_counts_the_anchors_it_copies() {
+    let work = |anchors: usize, mask: Option<bool>| {
+        let mut d = document();
+        let points: Vec<Point> = (0..anchors).map(|i| Point::new(i as f64, 0.0)).collect();
+        let mut line = Node::path(NodeId(40), PathData::single(SubPath::polyline(&points, false)), Appearance::default());
+        line.visible = false;
+        let mut shown = square(41, Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(red()));
+        let mut members = vec![];
+        match mask {
+            Some(linked) => shown.extras_mut().mask = Some(Box::new(OpacityMask { linked, ..OpacityMask::new(line, true) })),
+            None => members.push(Arc::new(line)),
+        }
+        members.push(Arc::new(shown));
+        let art = Node::group(NodeId(42), members);
+        d.symbols.push(Symbol { dynamic: false, name: "Dense".into(), art: Arc::new(art) });
+        let mut label = type_showing("Dense");
+        let NodeKind::Text(text) = &mut label.kind else { panic!("type") };
+        let graphic = text.runs[1].clone();
+        text.runs.push(graphic);
+        let label = Symbol { dynamic: false, name: "Label".into(), art: Arc::new(label) };
+        let before = graphics_work();
+        assert_eq!(pieces_of(&d, &label, &mut 0).map(|p| p.len()), Ok(3), "the letter and two graphics");
+        graphics_work() - before
+    };
+    let more = 2 * 1000 * ANCHOR_WORK as u64;
+    assert_eq!(work(1010, None), work(10, None) + more, "1000 more hidden anchors, copied for each of the two graphics");
+    assert_eq!(work(1010, Some(true)), work(10, Some(true)) + more, "1000 more anchors in a linked mask");
+    assert_eq!(work(1010, Some(false)), work(10, Some(false)), "1000 more anchors in an unlinked mask");
+}
+
+/// Symbol `name`, whose art is a blue square clipped by unpainted type with `graphics` inline
+/// graphics of `shown`. The type measures the graphics and draws none of them.
+fn clipped_by_type(name: &str, shown: &str, graphics: usize) -> Symbol {
+    let mut clip = type_showing(shown);
+    let NodeKind::Text(text) = &mut clip.kind else { panic!("type") };
+    let graphic = text.runs[1].clone();
+    text.runs.resize(1 + graphics, graphic);
+    text.runs.iter_mut().for_each(|r| r.style.fill = Paint::None);
+    let blue = square(50, Rect::new(0.0, 0.0, 80.0, 80.0), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    let art = Node::new(NodeId(51), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(blue)], clip: true });
+    Symbol { dynamic: false, name: name.into(), art: Arc::new(art) }
+}
+
+/// An inline graphic that is not drawn still charges for the art that measuring it copies, once for
+/// all the type and reads that show it.
+#[test]
+fn measuring_an_inline_graphic_charges_for_the_art_it_copies() {
+    let hidden = 100;
+    let mut d = document();
+    let blank = Arc::new(square(40, Rect::new(0.0, 0.0, 1.0, 1.0), Paint::None));
+    let mut bulk = Node::group(NodeId(41), vec![blank; hidden]);
+    bulk.visible = false;
+    let shown = square(42, Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(red()));
+    let bulky = Node::group(NodeId(43), vec![Arc::new(bulk), Arc::new(shown)]);
+    let copies = 3 * bulky.count();
+    let instance = Arc::new(Node::new(NodeId(44), NodeKind::SymbolInstance { symbol: "Bulky".into(), xf: Affine::scale(2.0) }));
+    let placing = Node::group(NodeId(45), vec![instance; 3]);
+    d.symbols.push(Symbol { dynamic: false, name: "Bulky".into(), art: Arc::new(bulky) });
+    d.symbols.push(Symbol { dynamic: false, name: "Placing".into(), art: Arc::new(placing) });
+    d.symbols.extend([clipped_by_type("One", "Placing", 1), clipped_by_type("Two", "Placing", 2)]);
+    let work_for = |names: &[&str]| {
+        let mut symbols = SymbolArt::new(Some(&d));
+        for name in names {
+            assert_eq!(symbols.pieces(name).unwrap().map(|p| p.len()), Ok(1), "{name}");
+        }
+        symbols.work
+    };
+    let one = work_for(&["One"]);
+    assert_eq!(work_for(&["Two"]), one, "a second graphic of the same symbol is not measured again");
+    // The second read charges only what it draws.
+    let measured = 2 * one - work_for(&["One", "Two"]);
+    assert!(measured >= copies, "{measured} charged for {copies} copied objects");
+    let mut symbols = SymbolArt::new(Some(&d));
+    symbols.work = MAX_WORK - (measured - 1);
+    let Err(error) = symbols.pieces("One").unwrap() else { panic!("the measured art was not charged") };
+    assert_eq!((error.as_str(), symbols.work), (TOO_MANY_OBJECTS, MAX_WORK));
+}
+
 /// A document whose symbol "Frame", with 9-slice guides, holds a hidden instance of "Bulk"
 /// (`bulk` unpainted squares) beside a red square, and whose symbol "Frames" places `copies`
 /// instances of "Frame" three times as wide.
@@ -1347,7 +1876,7 @@ fn a_line_that_reaches_farther_than_any_surface_is_not_cut() {
 }
 
 #[test]
-fn only_an_opaque_part_on_revolve_takes_a_seam_stroke() {
+fn only_an_opaque_part_reaches_over_the_faces_beside_its_own() {
     let piece = |paint: Paint, opacity: f32, blend: BlendMode| Unrolled {
         polygons: vec![],
         boxes: vec![],
@@ -1358,11 +1887,11 @@ fn only_an_opaque_part_on_revolve_takes_a_seam_stroke() {
         blend,
         place: Affine::IDENTITY,
     };
-    assert!(takes_seam(&piece(Paint::solid(red()), 1.0, BlendMode::Normal)));
-    assert!(!takes_seam(&piece(Paint::solid(red()), 0.5, BlendMode::Normal)));
-    assert!(!takes_seam(&piece(Paint::solid(red()), 1.0, BlendMode::Multiply)));
+    assert!(takes_lap(&piece(Paint::solid(red()), 1.0, BlendMode::Normal)));
+    assert!(!takes_lap(&piece(Paint::solid(red()), 0.5, BlendMode::Normal)));
+    assert!(!takes_lap(&piece(Paint::solid(red()), 1.0, BlendMode::Multiply)));
     // A pattern's tile may hold transparent art, which the overlap would show.
-    assert!(!takes_seam(&piece(Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY }, 1.0, BlendMode::Normal)));
+    assert!(!takes_lap(&piece(Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY }, 1.0, BlendMode::Normal)));
 }
 
 /// The paths in `art` filled in a shade of red: the parts of the "Mark" graphic.

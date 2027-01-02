@@ -15,6 +15,7 @@ use craft::ui::style::DataColor;
 use craft::ui::value_drag::TrackFace;
 use vectorcraft_color::harmony::{GuideOptions, variation};
 
+use super::set_rules::{set_count_in, set_number_in};
 use super::swatch_options::{field_label, hosted};
 use crate::VectorcraftApp;
 use crate::panels::color_guide::base_color;
@@ -38,7 +39,11 @@ pub fn open(app: &mut VectorcraftApp) {
             slider(ui, fields, "amount", tl!("Variation:"), 0.0..=100.0, Some(ends));
         })
     })
-    .companions(["amount"]);
+    .companions(["amount"])
+    .on_set(|fields, key, value| match key {
+        "steps" => set_count_in(fields, key, &value, (1, i64::from(GuideOptions::MAX_STEPS))),
+        _ => set_number_in(fields, key, &value, (0.0, 100.0)),
+    });
     let variations = Param::custom("variations", field_label(tl!("Variations:")), move |ui, fields, _| {
         let o = options(current, fields);
         let n = o.steps as i32;
