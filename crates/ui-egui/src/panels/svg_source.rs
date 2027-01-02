@@ -267,8 +267,7 @@ mod tests {
         const SOURCE: &str = "SVG Source";
         const INPUT: Role = Role::MULTILINE_TEXT_INPUT;
         const NOTE: &str = "symbols nested too deep in one another are left out";
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        let mut app = crate::tests_labels::app();
         let made = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
         let mut nested = vectorcraft_doc::Document::clone(&app.session.active().unwrap().doc);
         let square = vectorcraft_doc::NodeId(made["id"].as_u64().unwrap());
@@ -302,8 +301,8 @@ mod tests {
         panel.advance(0.4);
         panel.frame();
         panel.frame();
-        assert!(panel.app().ui.svg_source_editor.current.error.is_some());
-        assert!(!noted(&panel), "the error takes the place of the notes");
+        let error = panel.app().ui.svg_source_editor.current.error.clone().unwrap();
+        assert_eq!((panel.painted(&error).len(), noted(&panel)), (1, false), "the error takes the place of the notes: {error}");
         panel.click("Refresh");
         panel.frame();
         assert!(noted(&panel), "the refreshed source names the loss");

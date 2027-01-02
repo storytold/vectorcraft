@@ -212,7 +212,7 @@ fn links_to_cmyk_images_are_reported() {
     assert!(linked.warnings.iter().any(|w| w.contains("links to CMYK")), "{:?}", linked.warnings);
     let shown = vectorcraft_svg::source::project(&d);
     assert!(shown.source.contains("href=\"photo.jpg\""), "{}", shown.source);
-    assert!(!shown.warnings.iter().any(|w| w.contains("links to CMYK")), "{:?}", shown.warnings);
+    assert_eq!(shown.warnings.iter().filter(|w| w.contains("links to CMYK")).count(), 0, "{:?}", shown.warnings);
 }
 
 /// RGB and gray files are written byte for byte, a profile in them included.

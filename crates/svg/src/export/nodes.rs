@@ -5360,7 +5360,7 @@ mod path_format_tests {
         assert!(crate::import_with_report(&svg).is_err(), "the file opens");
         // SVG Source is not opened as a file.
         let shown = vectorcraft_doc::depth::with_deep_stack(|| crate::source::project(&doc)).warnings;
-        assert!(!shown.iter().any(|w| w == UNREADABLE_SYMBOLS), "{shown:?}");
+        assert!(shown.is_empty(), "{shown:?}");
     }
 
     /// A symbol whose art is cut off in the innermost of too many nested symbols is written whole for an
