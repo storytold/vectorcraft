@@ -2004,6 +2004,59 @@ fn a_begin_with_an_owner_adds_an_earlier_document_to_the_open_undo_group() {
     }
 }
 
+/// A begin that puts the first document in a group begun beside a step plays back as the begin of that group, with the
+/// owner and the name that the group has, and not with those of the client that added the document. The end of the group's
+/// owner then closes it in playback too, and a later edit is an undo step of its own. In a batch that opened a document in
+/// the group before, playback opens the group in that document too.
+#[test]
+fn playback_keeps_the_owner_and_name_of_a_group_that_another_begin_adds_the_first_document_to() {
+    let owner_and_name = [(json!({"owner": "a", "label": "Mine"}), "Mine"), (json!({"owner": "a"}), "Rectangle")];
+    for (first, name) in owner_and_name {
+        for opens in [false, true] {
+            let case = format!("{first}, the batch opens a document: {opens}");
+            let mut s = Session::new();
+            for _ in 0..2 {
+                s.execute("file.new", &json!({"created": null})).unwrap();
+            }
+            let scope = s.begin_undo_scope().unwrap();
+            let number = s.execute("edit.undoGroup.begin", &first).unwrap()["number"].clone();
+            let activate = json!({"command": "document.activate", "params": {"index": 0}});
+            let second = json!({"owner": "b", "label": "Theirs"});
+            let reply = if opens {
+                let new = json!({"command": "file.new", "params": {"created": null}});
+                let begin = json!({"command": "edit.undoGroup.begin", "params": second});
+                s.execute("command.batch", &json!({"commands": [new, activate, begin]})).unwrap()["results"][2].clone()
+            } else {
+                s.execute("document.activate", &activate["params"]).unwrap();
+                s.execute("edit.undoGroup.begin", &second).unwrap()
+            };
+            assert_eq!(reply, json!({"began": false, "joined": number, "added": true}), "{case}");
+            let held: &[usize] = if opens { &[2, 0] } else { &[0] };
+            for &index in held {
+                s.execute("document.activate", &json!({ "index": index })).unwrap();
+                for x in [10, 30] {
+                    s.execute("shape.rectangle", &rect_step(x)["params"]).unwrap();
+                }
+            }
+            assert_eq!(s.execute("edit.undoGroup.end", &json!({"owner": "b"})).unwrap(), json!({"ended": false}), "{case}");
+            assert_eq!(s.execute("edit.undoGroup.end", &json!({"owner": "a"})).unwrap()["ended"], true, "{case}");
+            s.execute("shape.rectangle", &rect_step(50)["params"]).unwrap();
+            s.end_undo_scope(scope, false);
+
+            let r = replayed(&s);
+            for (s, which) in [(&s, "live"), (&r, "playback")] {
+                let labels = |n: usize| s.documents()[n].history.undo.iter().map(|step| step.label.clone()).collect::<Vec<_>>();
+                assert_eq!(s.undo_group_owner(), None, "{which}: {case}");
+                assert_eq!(labels(0), [name, "Rectangle"], "{which}: {case}");
+                if opens {
+                    assert_eq!(labels(2), [name], "{which}: {case}");
+                }
+            }
+            assert_eq!(documents(&r), documents(&s), "{case}");
+        }
+    }
+}
+
 /// An end without an owner gives the numbers of all that it closed: the group that a begin opened, once for all its
 /// documents, and a step that the user makes in another document. With nothing open it gives none.
 #[test]

@@ -1642,6 +1642,37 @@ fn a_locked_place_keeps_its_file_when_the_path_set_is_refused() {
     assert_eq!((field(&app, "__locked"), field(&app, "pageCount")), (json!(false), json!(2)));
 }
 
+/// A locked place with `editingData: false` whose `path` was set to a `.ai` saved without PDF compatibility places the file
+/// linked, because a linked page is read with the editing data. An embedded place of it is refused and stays locked.
+#[test]
+fn a_locked_place_without_editing_data_takes_an_ai_without_pdf_compatibility_only_linked() {
+    for link in [true, false] {
+        let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-editing-data");
+        let [read, other] = ["read.pdf", "other.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
+        std::fs::write(&read, two_pages(false, Some("first"))).unwrap();
+        let mut app = app_with_files();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        let saved = app.run("document.save", json!({"format": "ai", "pdfCompatible": false})).unwrap();
+        std::fs::write(&other, vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap()).unwrap();
+        crate::place::run_for_user(&mut app, &json!({"path": read, "link": link, "editingData": false})).unwrap();
+        assert_eq!(field(&app, "__locked"), json!(true), "link: {link}");
+        set(&mut app, "path", json!(other));
+        set(&mut app, "password", json!("first"));
+        let answer = confirm(&mut app);
+        if link {
+            answer.unwrap();
+            assert!(!is_open(&app));
+            let st = app.session.active().unwrap();
+            let placed = st.doc.node(st.selection.objects[0]).unwrap();
+            assert!(matches!(placed.kind, NodeKind::PlacedDocument(_)), "linked: {:?}", placed.kind);
+        } else {
+            let refusal = answer.unwrap_err();
+            assert!(refusal.contains("only a placeholder page"), "{refusal}");
+            assert_eq!(field(&app, "__locked"), json!(true));
+        }
+    }
+}
+
 /// One page with art is enough for a `.ai` a locked place's `path` was set to: the page beside a notice can be
 /// picked, although no page states a box for its art.
 #[test]

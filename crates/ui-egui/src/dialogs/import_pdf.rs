@@ -262,12 +262,22 @@ struct State {
 }
 
 impl State {
-    /// Whether the preview draws type in the fonts that the file embeds. A linked page always shows them, also one placed
-    /// with Editable given as its text.
+    /// Whether OK links the page that the preview shows, also one placed with Editable given as its text. A linked page is
+    /// read with the file's own fonts and editing data, whatever the place gives for an embedded one.
+    fn previews_linked(&self) -> bool {
+        if self.place.is_some() { self.places_linked() || (self.can_place_linked() && self.text_as == TextAs::Text) } else { self.links_on() }
+    }
+
+    /// The options that the place gives for reading the page it embeds ([`place_options`]). A linked page and a file to open
+    /// are read with the default ones.
+    fn given_options(&self) -> Result<fileio::LoadOptions, String> {
+        let embedding = self.place.as_ref().filter(|_| !self.previews_linked());
+        embedding.map_or_else(|| Ok(fileio::LoadOptions::default()), |p| place_options(p).map_err(|e| e.to_string()))
+    }
+
+    /// Whether the preview draws type in the fonts that the file embeds. A linked page always shows them.
     fn previews_file_fonts(&self) -> bool {
-        let linked =
-            if self.place.is_some() { self.places_linked() || (self.can_place_linked() && self.text_as == TextAs::Text) } else { self.links_on() };
-        linked || !self.without_file_fonts
+        self.previews_linked() || !self.without_file_fonts
     }
 
     /// The page shown (1-based, within the file).
@@ -500,11 +510,11 @@ impl State {
         self.ai_preference && self.place.is_some() && self.chosen_text_as().is_none()
     }
 
-    /// The revision of the preview of what is shown: the page, its crop and text, the password it is read with, and
-    /// what pictures show besides the document ([`crate::panels::picture_key`]).
+    /// The revision of the preview of what is shown: the page, its crop and text, whether it is linked, the password it is
+    /// read with, and what pictures show besides the document ([`crate::panels::picture_key`]).
     fn preview_revision(&self) -> Revision {
         let text = (self.preview_text_as().id(), self.preview_uses_default(), self.previews_file_fonts());
-        let read = (self.page(), self.crop.id(), text, &self.password);
+        let read = (self.page(), self.crop.id(), text, self.previews_linked(), &self.password);
         Revision::of(&(read, crate::panels::picture_key()))
     }
 
@@ -1314,8 +1324,8 @@ fn unlock_other(app: &mut VectorcraftApp, s: &mut State, place: &Value, path: St
     if let Some(opened) = &opened
         && !fileio::any_page_holds_art(&bytes, opened)
     {
-        let given = s.place.as_ref().map(place_options).transpose().map_err(|e| e.to_string())?.unwrap_or_default();
-        let options = fileio::LoadOptions { password: Some(password.clone()).filter(|p| !p.is_empty()), ..given };
+        let asked = State { password: password.clone(), ..s.clone() };
+        let options = fileio::LoadOptions { password: asked.password(), ..asked.given_options()? };
         fileio::check_opens_placeholder(&path, &bytes, opened, &options).map_err(|e| e.to_string())?;
     }
     s.replace_file(app, path, Held::Bytes(bytes), origin);
@@ -1509,7 +1519,7 @@ fn preview_image(
 ) -> PagePreview {
     let use_default = s.preview_uses_default();
     let text_as = s.preview_text_as();
-    let given = s.place.as_ref().map(place_options).transpose().map_err(|e| e.to_string())?.unwrap_or_default();
+    let given = s.given_options()?;
     let opts = fileio::LoadOptions {
         crop: s.crop,
         password: s.password(),
@@ -2090,7 +2100,9 @@ pub(super) mod tests {
     }
 
     /// The preview of a place reads the editing data of a file only when the place does: with `editingData: false`, a file
-    /// whose pages are placeholders shows why there is no picture.
+    /// whose pages are placeholders shows why there is no picture. A linked place reads the editing data whatever
+    /// `editingData` says, and a place with its text given as outlines embeds the page. Changing between the two draws the
+    /// preview again.
     #[test]
     fn a_place_preview_leaves_out_the_editing_data_that_the_place_leaves_out() {
         let mut session = Session::new();
@@ -2099,19 +2111,32 @@ pub(super) mod tests {
         let doc = &session.active().unwrap().doc;
         let bytes = Arc::new(fileio::encode_all(doc, "ai", &json!({"pdfCompatible": false})).unwrap().files.remove(0).1);
         let mut renderer = vectorcraft_render::Renderer::new();
-        for (editing_data, shown) in [(Value::Null, true), (json!(true), true), (json!("always"), true), (json!(false), false)] {
-            let state = State {
-                place: Some(json!({"link": false, "editingData": editing_data})),
-                name: "drawing.ai".into(),
-                file: DialogFile::new(Held::Bytes(bytes.clone()), ReadOrigin::default()),
-                page_count: 1,
-                crop: CropTo::Crop,
-                ..Default::default()
-            };
-            let error = preview_image(&mut renderer, 1.0, &page_look(), &state).err();
+        let place = |link: bool, editing_data: &Value, outlines: bool| State {
+            place: Some(json!({"link": link, "editingData": editing_data})),
+            name: "drawing.ai".into(),
+            path: Some("drawing.ai".into()),
+            file: DialogFile::new(Held::Bytes(bytes.clone()), ReadOrigin::default()),
+            page_count: 1,
+            crop: CropTo::Crop,
+            text_as: if outlines { TextAs::Outlines } else { TextAs::Text },
+            text_as_given: outlines,
+            ..Default::default()
+        };
+        for (link, editing_data, outlines, shown) in [
+            (false, Value::Null, false, true),
+            (false, json!(true), false, true),
+            (false, json!("always"), false, true),
+            (false, json!(false), false, false),
+            (true, json!(false), false, true),
+            (true, json!(false), true, false),
+        ] {
+            let case = format!("link: {link}, editingData: {editing_data}, outlines: {outlines}");
+            let error = preview_image(&mut renderer, 1.0, &page_look(), &place(link, &editing_data, outlines)).err();
             let placeholder = error.as_ref().is_some_and(|error| error.contains(&PdfError::PlaceholderOnly.to_string()));
-            assert_eq!((error.is_none(), placeholder), (shown, !shown), "{editing_data}: {error:?}");
+            assert_eq!((error.is_none(), placeholder), (shown, !shown), "{case}: {error:?}");
         }
+        let revision = |link: bool| place(link, &json!(false), false).preview_revision();
+        assert!(revision(true) != revision(false), "the linked page has a preview of its own");
     }
 
     #[test]

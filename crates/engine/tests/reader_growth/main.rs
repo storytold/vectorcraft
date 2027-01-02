@@ -536,6 +536,7 @@ fn the_check_of_passed_export_options_copies_no_values() {
         assert_eq!(check(&json!({key: "a"})).is_err(), refused, "{key}");
         let params = json!({key: "a".repeat(SIZE)});
         let checked = measure(SIZE, || check(&params));
+        assert_eq!(checked.output.is_err(), refused, "{key}: {:?}", checked.output);
         let error = checked.output.err().unwrap_or_default();
         assert_eq!(error.contains("unknown parameter `dataBase64`"), refused, "{key}: {error}");
         assert!(checked.total < SIZE / 2, "{key}: {} bytes asked for", checked.total);

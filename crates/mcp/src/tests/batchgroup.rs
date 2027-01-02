@@ -77,20 +77,36 @@ fn a_batch_whose_begin_and_end_are_lost_says_that_its_undo_step_may_be_open() {
 }
 
 /// The reply of an atomic batch lists the steps whose work goes on in the background, because their edits can come after the
-/// batch's undo step ended. A batch without such a step has no list, and neither has one that is not atomic.
+/// batch's undo step ended. So does the handler of a script palette's event that waits in the app, also as a step of a
+/// `command.batch`. A batch without such a step has no list, and neither has one that is not atomic.
 #[test]
 fn an_atomic_batch_lists_the_steps_that_go_on_in_the_background() {
-    for (atomic, background, listed) in [(true, true, json!([1])), (true, false, Value::Null), (false, true, Value::Null)] {
-        let answer = |command: &str, _: &Value| match command {
+    let event = json!({"palette": 1, "event": "click", "control": 1});
+    let waiting = json!({"waiting": true, "merged": false, "waitingEvents": 1});
+    let nested = json!({"commands": [{"command": "edit.copy"}, {"command": "script.palette.event", "params": event}]});
+    for (atomic, command, params, result, listed) in [
+        (true, "ui.links.update", json!({}), json!({"background": true, "status": "Updating"}), json!([1])),
+        (true, "ui.links.update", json!({}), json!({"updated": 1}), Value::Null),
+        (false, "ui.links.update", json!({}), json!({"background": true, "status": "Updating"}), Value::Null),
+        (true, "script.palette.event", event.clone(), waiting.clone(), json!([1])),
+        (true, "script.palette.event", event.clone(), json!({"name": "Tools"}), Value::Null),
+        (false, "script.palette.event", event, waiting.clone(), Value::Null),
+        (true, "command.batch", nested.clone(), json!({"results": [{}, waiting]}), json!([1])),
+        (true, "command.batch", nested, json!({"results": [{}, {"name": "Tools"}]}), Value::Null),
+        // The number of events that wait, as the list of the palettes has it.
+        (true, "script.palettes", json!({}), json!({"palettes": [], "waiting": 1}), Value::Null),
+    ] {
+        let case = format!("atomic: {atomic}, {command}: {result}");
+        let answer = |asked: &str, _: &Value| match asked {
             BEGIN => Ok(json!({"began": true})),
-            "ui.links.update" => Ok(if background { json!({"background": true, "status": "Updating"}) } else { json!({"updated": 1}) }),
+            _ if asked == command => Ok(result.clone()),
             _ => Ok(json!({"ended": true})),
         };
         let mut app = App { answer, asked: Vec::new() };
-        let steps = json!([{"id": "edit.copy"}, {"id": "ui.links.update"}, {"id": "edit.copy"}]);
+        let steps = json!([{"id": "edit.copy"}, {"id": command, "params": params}, {"id": "edit.copy"}]);
         let reply = call_tool(&mut app, "command_batch", &json!({"atomic": atomic, "steps": steps}));
         let kept: Value = serde_json::from_str(text(&reply)).unwrap();
-        assert_eq!((&kept["background"], reply.is_error), (&listed, false), "atomic: {atomic}, background: {background}: {kept}");
+        assert_eq!((&kept["background"], reply.is_error), (&listed, false), "{case}: {kept}");
     }
 }
 

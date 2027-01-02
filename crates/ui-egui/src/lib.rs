@@ -285,6 +285,9 @@ pub struct VectorcraftApp {
     /// When a control request last ran or waited while an undo group with an owner was open; `None` after a pass that
     /// leaves none open ([`VectorcraftApp::end_idle_undo_group`]).
     undo_group_heard: Option<craft::ui::runtime::motion::Instant>,
+    /// What [`Self::undo_group_heard`] was when the control request in [`Self::deferred_control`] began to wait; `None`
+    /// while none waits and no waited one runs.
+    undo_group_heard_before_wait: Option<craft::ui::runtime::motion::Instant>,
     /// When the control request that runs now arrived; `None` while none runs.
     request_arrived: Option<craft::ui::runtime::motion::Instant>,
     /// The egui context the UI's textures were uploaded to (0: none yet; see

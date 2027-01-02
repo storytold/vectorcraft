@@ -357,6 +357,8 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
     let mut kept_bytes = 0usize;
     // The objects the drawing steps made (#2113).
     let mut created: Vec<Value> = vec![];
+    // The steps whose work goes on after their reply: it can edit after the group ended.
+    let mut background: Vec<usize> = vec![];
     for step in steps {
         let result = vectorcraft_engine::guard::catch_panic(|| {
             let args = step.as_object().ok_or("each step must be an object")?;
@@ -392,6 +394,9 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
         .unwrap_or_else(|e| Err(format!("internal error: {e}")));
         match result {
             Ok(v) => {
+                if atomic && goes_on(&step["id"], &step["params"], &v) {
+                    background.push(results.len());
+                }
                 let entry = json!({"ok": true, "result": v});
                 let size = entry.to_string().len();
                 if kept_bytes.saturating_add(size) > MAX_COMMAND_BATCH_BYTES {
@@ -420,8 +425,6 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
     }
     // The steps that ran stay, as one undo step.
     let group_error = group.and_then(|group| group.end(b).err());
-    // Work that a step left running can edit after the group ended.
-    let background: Vec<usize> = (0..results.len()).filter(|&step| atomic && results[step]["result"]["background"] == true).collect();
     let mut reply = json!({"completed":completed,"failed":failed,"results":results,"created":created});
     if !background.is_empty() {
         reply["background"] = json!(background);
@@ -432,6 +435,22 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
     let mut r = ToolResult::json(&reply);
     r.is_error = failed > 0 || group_error.is_some();
     Ok(r)
+}
+
+/// Whether the work of `command`, run with `params`, goes on after its `reply`: in the background, or as the handler of a
+/// script palette's event, which the app runs once no undo group is open. A `command.batch` goes on when one of its steps
+/// does.
+fn goes_on(command: &Value, params: &Value, reply: &Value) -> bool {
+    let waits = match command.as_str() {
+        Some("script.palette.event") => reply["waiting"] == true,
+        Some("command.batch") => {
+            let steps = params["commands"].as_array().into_iter().flatten();
+            let replies = reply["results"].as_array().into_iter().flatten();
+            steps.zip(replies).any(|(step, reply)| goes_on(&step["command"], &step["params"], reply))
+        }
+        _ => false,
+    };
+    waits || reply["background"] == true
 }
 
 fn render_preview(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {

@@ -2841,6 +2841,45 @@ fn a_request_that_waited_in_the_queue_counts_from_its_arrival() {
     }
 }
 
+/// A request that waits for a frame counts as idle time what passed before it arrived. The wait itself neither hides that
+/// time nor adds to it, and the next request that waits counts from the one that ran before it.
+#[test]
+fn a_request_that_waits_for_a_frame_counts_the_idle_time_before_it() {
+    let begin = ("edit.undoGroup.begin", json!({"owner": "b"}));
+    let draw = ("shape.rectangle", square(40));
+    // The group of `a` is last used at 0 seconds. Each request arrives and waits at its first time and runs at its second.
+    for (requests, owner) in [
+        (vec![(20.0, 25.0, &begin)], Some("b")),
+        (vec![(10.0, 11.0, &begin)], Some("b")),
+        (vec![(9.0, 24.0, &begin)], Some("a")),
+        (vec![(60.0, 65.0, &draw)], None),
+        (vec![(59.0, 70.0, &draw)], Some("a")),
+        (vec![(9.0, 15.0, &draw), (24.0, 30.0, &begin)], Some("a")),
+        (vec![(9.0, 15.0, &draw), (25.0, 30.0, &begin)], Some("b")),
+    ] {
+        let (mut app, tx) = controlled();
+        let ctx = app.ui_ctx().clone().expect("the app's window");
+        app.now_override = Some(0.0);
+        execute(&mut app, &tx, "edit.undoGroup.begin", json!({"owner": "a"}));
+        for (arrived, run, (command, params)) in &requests {
+            app.now_override = Some(*arrived);
+            let (mut req, reply) = ControlRequest::new("engine.execute", json!({"command": command, "params": params}));
+            req.deadline = Some(app.instant() + craft::automation::control::REPLY_DEADLINE);
+            tx.send(req).unwrap();
+            app.menus.set_behind(true);
+            app.run_control(&ctx);
+            assert!(reply.try_recv().is_err(), "{requests:?}: the request waits for a frame");
+            assert_eq!(app.session.undo_group_owner(), Some("a"), "{requests:?}: the group stays open during the wait");
+            app.menus.set_behind(false);
+            app.now_override = Some(*run);
+            app.run_control(&ctx);
+            let r = reply.try_recv().expect("the request has its reply");
+            assert_eq!(r["ok"], true, "{requests:?}: {r}");
+        }
+        assert_eq!(app.session.undo_group_owner(), owner, "{requests:?}");
+    }
+}
+
 /// While the user drags a value in the undo group of a control client, neither a minute without a request nor a request that
 /// ran past its deadline ends the group, so a cancel of the drag still takes its edits back. The group ends a minute later.
 #[test]

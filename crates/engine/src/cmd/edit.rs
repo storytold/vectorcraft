@@ -822,9 +822,19 @@ fn join_open_step(s: &mut Session, joined: u64, label: Option<String>, owner: Op
         // The open group may have begun in another document, and this one was open then.
         Some(begun) if outside && begun.id == joined => {
             begun.beside = None;
-            // This begin is journaled itself.
-            begun.recorded = true;
+            // The journal has no begin of the group yet: the entry of this one begins it in playback.
+            let first_begin = (!std::mem::replace(&mut begun.recorded, true)).then(|| (begun.label.clone(), begun.owner.clone()));
             s.open_explicit_undo_group();
+            if let Some((first_label, first_owner)) = first_begin {
+                s.note_journal("owner", json!(first_owner));
+                if first_label.is_some() || label.is_some() {
+                    s.note_journal("label", json!(first_label));
+                }
+                let documents = s.begun_undo_group_documents();
+                if documents.len() > 1 {
+                    s.note_journal("documents", json!(documents));
+                }
+            }
             reply["added"] = json!(true);
         }
         Some(_) => {}

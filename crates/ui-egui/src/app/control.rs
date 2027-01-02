@@ -416,10 +416,13 @@ impl VectorcraftApp {
     fn end_idle_undo_group(&mut self, ctx: &egui::Context, ran: bool) {
         if self.session.undo_group_owner().is_none() {
             self.undo_group_heard = None;
+            self.undo_group_heard_before_wait = None;
             return;
         }
         let busy = ran || self.undo_group_busy(ctx);
         let now = self.instant();
+        self.undo_group_heard_before_wait =
+            self.deferred_control.as_ref().and_then(|_| self.undo_group_heard_before_wait.or(self.undo_group_heard).or(Some(now)));
         let heard = self.undo_group_heard.filter(|_| !busy).unwrap_or(now);
         let left = REPLY_DEADLINE.saturating_sub(now.saturating_duration_since(heard));
         // A group that could not be ended now waits as long again.
@@ -442,10 +445,16 @@ impl VectorcraftApp {
     /// Ends the undo group of a control client before a request runs that arrived at `arrived`, [`REPLY_DEADLINE`] or more
     /// after the last one. A request that arrived earlier and is read later still runs in the group.
     fn end_undo_group_idle_at(&mut self, ctx: &egui::Context, arrived: Instant) {
-        let idle = self.undo_group_heard.is_some_and(|heard| arrived.saturating_duration_since(heard) >= REPLY_DEADLINE);
-        if idle && !self.undo_group_busy(ctx) {
+        if self.undo_group_idle_before(arrived).is_some_and(|idle| idle >= REPLY_DEADLINE) && !self.undo_group_busy(ctx) {
             self.end_owned_undo_group();
         }
+    }
+
+    /// How long no control request had run or waited when the request that runs now arrived, at `arrived`. The time that
+    /// this request itself waited for a pass that could run it is no activity before it. `None` when nothing was heard yet.
+    fn undo_group_idle_before(&self, arrived: Instant) -> Option<std::time::Duration> {
+        let heard = self.undo_group_heard_before_wait.or(self.undo_group_heard)?;
+        Some(arrived.saturating_duration_since(heard))
     }
 
     /// When `req` arrived, which its deadline is [`REPLY_DEADLINE`] after. A request without a deadline arrives as it is
@@ -471,7 +480,7 @@ impl VectorcraftApp {
         }
         let arrived = self.request_arrived.unwrap_or_else(|| self.instant());
         let busy = self.ui_ctx.clone().is_some_and(|ctx| self.undo_group_busy(&ctx));
-        if busy || self.undo_group_heard.is_none_or(|heard| arrived.saturating_duration_since(heard) < OWNER_GONE) {
+        if busy || self.undo_group_idle_before(arrived).is_none_or(|idle| idle < OWNER_GONE) {
             return Ok(begun);
         }
         self.end_owned_undo_group();
@@ -495,6 +504,7 @@ impl VectorcraftApp {
         if let Some(waited) = self.deferred_control.take() {
             return Some(waited);
         }
+        self.undo_group_heard_before_wait = None;
         let mut req = self.channel.as_mut().and_then(ControlChannel::next_request)?;
         self.outside.asked = control::take_any_file(&mut req);
         Some(req)
