@@ -1329,15 +1329,26 @@ fn tiles_color_at(s: &mut Sampler, levels: &mut [Option<Document>], def: &vector
     let bounds: Vec<Option<Rect>> = def.art.iter().filter(|a| a.visible).map(|a| measure(a)).collect();
     let reaches = |m: Affine| bounds.iter().any(|b| b.is_none_or(|b| m.transform_rect_bbox(b).inflate(1e-6, 1e-6).contains(q)));
     let scaling = vectorcraft_doc::Scaling { patterns: true, ..Default::default() };
-    // The tiles are listed as the canvas lists the ones it draws: by the art's own bounds, and by the
-    // box of what it paints with its symbols and geometry effects. Listing them looks at every tile
-    // position near the point widened by those bounds (at most 250,000, past which the painted box
-    // adds none): a hundred positions count as one unit, counted first. The canvas decides for a whole
-    // period whether the painted box fits, which is looked up where that box can add tiles.
     let own = def.art_bounds();
-    let held = |b: &Rect| def.tile.contains_rect(*b) || own.is_some_and(|own| own.contains_rect(*b));
-    let painted = bounds.iter().flatten().copied().filter(Rect::is_finite).reduce(|a, b| a.union(b)).filter(|b| !held(b));
-    let listed = [own, painted].into_iter().flatten().fold(def.tile, |all, b| all.union(b));
+    // The canvas lists its tiles by the boxes of all that the art paints, raster effects included.
+    // The same boxes here give the same tiles. Outline mode leaves the effects out.
+    let outside = |b: &Rect| !def.tile.contains_rect(*b) && own.is_none_or(|own| !own.contains_rect(*b));
+    let painted: Vec<Rect> = if s.opts.outline {
+        bounds.iter().flatten().copied().filter(Rect::is_finite).reduce(|a, b| a.union(b)).filter(outside).into_iter().collect()
+    } else {
+        use vectorcraft_effects::preview::{Measure, bounds_in_with};
+        let measure = Measure { preview: true, glyphs: false };
+        def.art
+            .iter()
+            .filter(|a| a.visible)
+            .filter_map(|a| bounds_in_with(&symbols, a, Affine::IDENTITY, measure))
+            .filter(Rect::is_finite)
+            .filter(outside)
+            .collect()
+    };
+    // Charge one unit per hundred candidate positions. Painted bounds outside the tile and the
+    // art's own box can add repeats, so they also require a whole-period check.
+    let listed = own.into_iter().chain(painted.iter().copied()).fold(def.tile, |all, b| all.union(b));
     let (w, h) = (def.width(), def.height());
     let (sx, sy) = def.tile_type.steps(w, h);
     let positions = |(width, height): (f64, f64)| {
@@ -1345,11 +1356,10 @@ fn tiles_color_at(s: &mut Sampler, levels: &mut [Option<Document>], def: &vector
         if n.is_finite() && n > 0.0 { n.min(250_000.0) as usize / 100 } else { 0 }
     };
     s.spend(positions((near.width(), near.height())))?;
-    if painted.is_some() {
+    if !painted.is_empty() {
         s.spend(positions(def.period()))?;
     }
-    let painted = painted.filter(|b| def.period_takes_painted(*b));
-    let offsets = def.offsets_reaching(near, painted);
+    let offsets = def.offsets_reaching(near, &painted);
     // Each tile position is checked against each piece of art: a hundred checks count as one unit.
     s.spend(offsets.len().saturating_mul(bounds.len().max(1)) / 100)?;
     let inks = doc_inks(doc);

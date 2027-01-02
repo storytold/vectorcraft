@@ -281,10 +281,10 @@ fn a_rasterize_image_inside_its_tile_takes_its_band_pixels_once() {
     assert_eq!(shown.pixel(5, 5), [0; 4], "the tile applies the Bitmap cutoff on its own grid");
 }
 
-/// The box of what a tile's art paints takes in an object that an effect moves out of the tile, and
-/// leaves it out while it is hidden, on its own and in a group.
+/// The painted bounds include an object that an effect moves out of the tile while it is visible.
+/// A hidden object contributes no paint, including inside a group.
 #[test]
-fn the_painted_box_of_a_tile_leaves_out_hidden_art() {
+fn the_painted_boxes_of_a_tile_leave_out_hidden_art() {
     let d = doc_with_pattern(TileType::Grid);
     let square = |id: u64| {
         let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
@@ -298,14 +298,15 @@ fn the_painted_box_of_a_tile_leaves_out_hidden_art() {
         let art = vec![Arc::new(square(900)), Arc::new(moved)];
         let mut def = d.patterns[0].clone();
         def.art = if grouped { vec![Arc::new(Node::group(NodeId(902), art))] } else { art };
-        let painted = painted_box(&mut Renderer::new(), &d.symbol_boxes(), &def).expect("the square in the tile paints");
+        let painted = painted_boxes(&mut Renderer::new(), &d.symbol_boxes(), &def);
+        assert!(!painted.is_empty(), "the square in the tile paints");
         (painted, def.tile)
     };
     for grouped in [false, true] {
         let (painted, _) = measured(true, grouped);
-        assert!(painted.x1 > 104.0, "grouped {grouped}, shown: {painted:?}");
+        assert!(painted.iter().any(|b| b.x1 > 104.0), "grouped {grouped}, shown: {painted:?}");
         let (painted, tile) = measured(false, grouped);
-        assert!(tile.contains_rect(painted), "grouped {grouped}, hidden: {painted:?}");
+        assert!(painted.iter().all(|&b| tile.contains_rect(b)), "grouped {grouped}, hidden: {painted:?}");
     }
 }
 
@@ -766,6 +767,23 @@ fn a_tile_shows_art_that_lands_in_another_tile() {
             }
         }
     }
+}
+
+/// A tile shows both its mark at the origin and a symbol whose art lies far away.
+#[test]
+fn a_tile_shows_a_mark_and_a_diagonally_distant_symbol() {
+    let mut d = doc_with_pattern(TileType::Grid);
+    let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+    let art = Node::path(NodeId(901), shapes::rectangle(Rect::new(12010.0, 12010.0, 12020.0, 12020.0)), blue);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Far".into(), art: Arc::new(art) });
+    let instance = Node::new(NodeId(902), NodeKind::SymbolInstance { symbol: "Far".into(), xf: Affine::IDENTITY });
+    d.patterns[0].art.push(Arc::new(instance));
+
+    let page = render(&d, 1.0);
+    assert!(is_red(page.pixel(5, 5)));
+    let [r, g, b, _] = page.pixel(15, 15);
+    assert!(r < 60 && g < 60 && b > 200, "the symbol paints blue at (15, 15)");
+    assert!(is_white(page.pixel(5, 15)));
 }
 
 #[test]
