@@ -11756,7 +11756,6 @@ font-script	Japanese	일본어
 @msg	{why} (the {_1} role's swatch; addon.packaging.setRoleSwatch picks another)	{why}({_1} 역할의 견본입니다. 다른 견본은 addon.packaging.setRoleSwatch로 고르세요)
 @msg	{w} × {h} pixels take {rgba} bytes as RGBA	{w} × {h}픽셀은 RGBA로 {rgba}바이트를 차지합니다
 	Layout	레이아웃
-	OpenType	OpenType
 	Painting	페인팅
 	Web	웹
 	Pixel	픽셀
