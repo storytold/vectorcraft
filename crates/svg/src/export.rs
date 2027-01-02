@@ -42,9 +42,9 @@ mod variables;
 pub(crate) use glow::GLOW_OVER_ART;
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
+use nodes::{ArtNesting, MAX_SYMBOL_NEST, SHALLOW_SYMBOL_NEST, UNREADABLE_SYMBOLS};
 use nodes::{BlendSearch, BlendsInside, ClipRegions, DrawnRuns, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
-use nodes::{MAX_SYMBOL_NEST, SHALLOW_SYMBOL_NEST, UNREADABLE_SYMBOLS};
 pub(crate) use outlined::{FEATHER, GLOW, OUTLINED};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
@@ -602,7 +602,7 @@ fn write(
     out.push_str(nl);
     w.warn_converted_colors();
     let output = Output { svg: out, linked: w.linked, warnings: w.warnings, setting_notes: w.setting_notes, written_type: w.written_type, encoding };
-    (output, w.names, End { stopped: w.stopped, deep_symbols: w.symbol_reach > SHALLOW_SYMBOL_NEST })
+    (output, w.names, End { stopped: w.stopped, deep_symbols: w.symbol_reach > SHALLOW_SYMBOL_NEST + 1 })
 }
 
 /// A colorized image's pixels as written: the image's key and size, the color when it is in the
@@ -708,6 +708,8 @@ struct WrittenPattern {
     /// How deep its content nests: one whose patterns were cut at the depth limit serves only the
     /// depth it was written at.
     nesting: PatternNesting,
+    /// How deep the symbols and inline graphics in the tile nest.
+    art: ArtNesting,
     /// The [`Writer::around_stretch`] its clips outside strokes were written for: infinite when it has
     /// none ([`Writer::fine_clips`]).
     fine_for: f64,
@@ -1056,13 +1058,14 @@ struct Writer<'a> {
     symbol_nest: u32,
     /// The most that `symbol_nest` may be for an instance to be written ([`Limits::symbols`]).
     max_symbol_nest: u32,
-    /// The most symbols that an instance written so far is in, those in the definitions it shares
-    /// included. Within a symbol definition being written, the most in it.
+    /// The most instances in one another that were written so far, those in the definitions they share
+    /// included. Within a symbol or pattern definition being written, the most with one in it, or 0 where
+    /// it has none.
     symbol_reach: u32,
-    /// Whether art in the symbol definition being written was left out because symbols or inline graphics
-    /// were nested too deep there.
+    /// Whether art in the symbol or pattern definition being written was left out because symbols or inline
+    /// graphics were nested too deep there.
     art_cut: bool,
-    /// How many symbol definitions were written without such art.
+    /// How many symbol and pattern definitions were written without such art.
     cut_symbols: u32,
     /// The objects in the placed art of the 9-slice instances written so far (see
     /// [`vectorcraft_doc::charge_symbol_art`]).
@@ -1079,8 +1082,7 @@ struct Writer<'a> {
     /// Inline graphics being written in the type of one another's art, at most
     /// [`nodes::MAX_INLINE_NEST`].
     inline_nest: u32,
-    /// The most inline graphics that one written so far is in, itself included, as [`Self::symbol_reach`]
-    /// counts symbols.
+    /// The most inline graphics in one another, counted as [`Self::symbol_reach`] counts instances.
     inline_reach: u32,
     /// The characters type uses from each face ([`ExportOptions::embed_fonts`]).
     fonts: Vec<FontUse>,

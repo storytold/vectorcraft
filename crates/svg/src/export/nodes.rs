@@ -69,28 +69,101 @@ struct WrittenSymbol {
     copies: usize,
     /// The masks written with the def ([`MaskLog`]).
     masks: Vec<Arc<WrittenMasks>>,
-    /// Where the def lacks art that was nested too deep ([`Writer::art_cut`]): how many symbols and
+    /// How deep the symbols and inline graphics in the def nest.
+    art: ArtNesting,
+}
+
+/// How deep the symbols and inline graphics in a `<symbol>` or `<pattern>` definition nest.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ArtNesting {
+    /// Where the definition lacks art that was nested too deep ([`Writer::art_cut`]): how many symbols and
     /// inline graphics it was written in.
     cut_at: Option<(u32, u32)>,
-    /// How many levels of instances are in the def, in one another and through the defs they share.
-    symbol_levels: u32,
-    /// How many levels of inline graphics are in the def, counted in the same way.
-    inline_levels: u32,
+    /// How many instances are in one another there, also through the definitions it shares, counted from
+    /// the object that uses the definition, which can be one itself. 0 where the definition has no instance.
+    symbols: u32,
+    /// How many levels of inline graphics are in the definition, counted in the same way.
+    inlines: u32,
+}
+
+/// Where a `<symbol>` or `<pattern>` definition is used.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ArtPosition {
+    /// The symbols and inline graphics around it.
+    symbols: u32,
+    inlines: u32,
+    /// How many symbols may be around an instance ([`Writer::max_symbol_nest`]).
+    most_symbols: u32,
+    /// Whether a definition that lacks art is used here too, as the file takes no more definitions.
+    any_art: bool,
+}
+
+impl ArtNesting {
+    /// Whether the art in the definition stays within the limits for nesting `at` a position.
+    fn fits(&self, at: ArtPosition) -> bool {
+        let symbols_fit = self.symbols == 0 || at.symbols + self.symbols <= at.most_symbols + 1;
+        symbols_fit && (self.inlines == 0 || at.inlines + self.inlines <= MAX_INLINE_NEST)
+    }
+
+    /// Whether the definition is used `at` a position: it fits there, and another one written there would
+    /// not hold more art.
+    pub(super) fn serves(&self, at: ArtPosition) -> bool {
+        self.fits(at) && (at.any_art || self.cut_at.is_none_or(|(s, i)| at.symbols >= s && at.inlines >= i))
+    }
+
+    /// Whether the file takes no more definitions and each of those in `written` nests too deep `at` a
+    /// position.
+    pub(super) fn none_fits<'n>(written: impl Iterator<Item = &'n Self>, at: ArtPosition) -> bool {
+        let mut written = written.peekable();
+        at.any_art && written.peek().is_some() && written.all(|n| !n.fits(at))
+    }
+}
+
+/// What [`Writer::symbol_reach`], [`Writer::inline_reach`] and [`Writer::art_cut`] are around a definition.
+pub(super) struct EnclosingArt(u32, u32, bool);
+
+impl Writer<'_> {
+    /// Where a definition for the object being written is used. `room` tells whether the file has room for
+    /// more text.
+    pub(super) fn art_position(&self, room: bool) -> ArtPosition {
+        let any_art = self.cut_symbols >= MAX_CUT_SYMBOLS || !room;
+        ArtPosition { symbols: self.symbol_nest, inlines: self.inline_nest, most_symbols: self.max_symbol_nest, any_art }
+    }
+
+    /// Starts to measure the art of a definition.
+    pub(super) fn start_art_nesting(&mut self) -> EnclosingArt {
+        EnclosingArt(std::mem::take(&mut self.symbol_reach), std::mem::take(&mut self.inline_reach), std::mem::take(&mut self.art_cut))
+    }
+
+    /// How deep the art written since [`Self::start_art_nesting`] gave `around` nests, in a definition used
+    /// `at` a position.
+    pub(super) fn end_art_nesting(&mut self, around: EnclosingArt, at: ArtPosition) -> ArtNesting {
+        let nesting = ArtNesting {
+            cut_at: self.art_cut.then_some((at.symbols, at.inlines)),
+            symbols: self.symbol_reach.saturating_sub(at.symbols),
+            inlines: self.inline_reach.saturating_sub(at.inlines),
+        };
+        self.cut_symbols += u32::from(self.art_cut);
+        let EnclosingArt(symbols, inlines, cut) = around;
+        self.symbol_reach = self.symbol_reach.max(symbols);
+        self.inline_reach = self.inline_reach.max(inlines);
+        self.art_cut |= cut;
+        nesting
+    }
+
+    /// Counts the art of a written definition, used again `at` a position, as art written there.
+    pub(super) fn note_art_nesting(&mut self, nesting: ArtNesting, at: ArtPosition) {
+        self.art_cut |= nesting.cut_at.is_some();
+        if nesting.symbols > 0 {
+            self.symbol_reach = self.symbol_reach.max(at.symbols + nesting.symbols);
+        }
+        if nesting.inlines > 0 {
+            self.inline_reach = self.inline_reach.max(at.inlines + nesting.inlines);
+        }
+    }
 }
 
 impl WrittenSymbol {
-    /// Whether an instance in `symbols` symbols and `inlines` inline graphics could not show more of the
-    /// symbol's art than the definition holds.
-    fn holds_art(&self, symbols: u32, inlines: u32) -> bool {
-        self.cut_at.is_none_or(|(s, i)| symbols >= s && inlines >= i)
-    }
-
-    /// Whether the art in the definition stays within the limits for nesting in an instance that is in
-    /// `symbols` symbols and `inlines` inline graphics, where at most `most` symbols may be in one another.
-    fn fits(&self, symbols: u32, inlines: u32, most: u32) -> bool {
-        symbols + self.symbol_levels <= most && inlines + self.inline_levels <= MAX_INLINE_NEST
-    }
-
     /// Returns whether the definition serves the instance's pattern nesting, link context, and mask context.
     fn serves(&self, nest: u32, in_link: bool, in_mask: bool) -> bool {
         self.nesting.serves(nest) && (self.links.is_none() || self.in_link == in_link) && self.in_mask.is_none_or(|m| m == in_mask)
@@ -351,7 +424,7 @@ pub(super) const MAX_SYMBOL_NEST: u32 = if cfg!(target_arch = "wasm32") { SHALLO
 pub(super) const SHALLOW_SYMBOL_NEST: u32 = 8;
 
 /// What an export leaves out past [`MAX_SYMBOL_NEST`].
-const NESTED_SYMBOLS: &str = "symbols nested too deep in one another are left out";
+pub(super) const NESTED_SYMBOLS: &str = "symbols nested too deep in one another are left out";
 
 /// What an export says of a file that import refuses with [`SHALLOW_SYMBOL_NEST`] too.
 pub(super) const UNREADABLE_SYMBOLS: &str = "the symbols nested in one another are too many or too deep for VectorCraft to open this file";
@@ -364,8 +437,8 @@ pub(super) const MAX_INLINE_NEST: u32 = 8;
 /// bent image ([`holds_warp_pieces`]). Further sizes and turns use the symbol's regular def.
 const MAX_PLACED_SYMBOLS: u32 = 256;
 
-/// How many symbol defs without their most deeply nested art an export writes before instances at any
-/// depth share them ([`WrittenSymbol::holds_art`]).
+/// How many symbol and pattern defs without their most deeply nested art an export writes before objects at
+/// any depth share them ([`ArtNesting::serves`]).
 const MAX_CUT_SYMBOLS: u32 = 512;
 
 /// How much text (in bytes) copies of symbol art add to one file before no more are started, as
@@ -4376,7 +4449,7 @@ impl Writer<'_> {
                     self.art_cut = true;
                     return;
                 }
-                self.symbol_reach = self.symbol_reach.max(self.symbol_nest);
+                self.symbol_reach = self.symbol_reach.max(self.symbol_nest + 1);
                 // Whether the symbol's art has nothing below it.
                 let isolated = isolated || n.isolate || self.over_nothing();
                 'instance_art: {
@@ -4634,23 +4707,18 @@ impl Writer<'_> {
         let place = self.symbol_place(placed, def_xf, scales, least_page_scale);
         let sizes = ImageSizes::of(place.drawn * place.page * def_xf, place.page * def_xf);
         let text_left = self.symbol_text_left();
+        let at = self.art_position(text_left);
         let defs = self.symbols.get_mut(&key)?.written.entry(placement).or_default();
         let active = self.filter_context.active;
         let variant = usize::from(active);
         let nest = self.pattern_nest;
         let in_link = self.links.open.is_some();
         let in_mask = self.canvas_space.in_mask;
-        let (symbols, inlines) = (self.symbol_nest, self.inline_nest);
-        let most = self.max_symbol_nest;
-        let any_art = self.cut_symbols >= MAX_CUT_SYMBOLS || !text_left;
         let in_context = |w: &WrittenSymbol| w.serves(nest, in_link, in_mask);
-        let serves = |w: &WrittenSymbol| in_context(w) && w.fits(symbols, inlines, most) && (any_art || w.holds_art(symbols, inlines));
+        let serves = |w: &WrittenSymbol| in_context(w) && w.art.serves(at);
         // A `<use>` that would take the placed 9-slice art past `MAX_SYMBOL_NODES` gives way to
         // the instance's own art, which leaves out the instances that don't fit.
         if let Some(written) = written_symbol(defs, variant, &sizes, text_left, serves) {
-            self.art_cut |= written.cut_at.is_some();
-            self.symbol_reach = self.symbol_reach.max(symbols + written.symbol_levels);
-            self.inline_reach = self.inline_reach.max(inlines + written.inline_levels);
             self.canvas_space.images.count(&written.sampled);
             let other_size = !written.sampled.serves(&sizes);
             let nodes = written.nodes;
@@ -4664,7 +4732,8 @@ impl Writer<'_> {
             self.canvas_space.mask_images += usize::from(written.in_mask.is_some());
             self.links.find_all(written.links.as_ref());
             let drops = written.links.as_ref().zip(self.links.open.as_deref()).is_some_and(|(links, open)| links.differ_from(open));
-            let id = written.id.clone();
+            let (id, art) = (written.id.clone(), written.art);
+            self.note_art_nesting(art, at);
             if drops {
                 self.warn(NESTED_LINKS);
             }
@@ -4676,8 +4745,7 @@ impl Writer<'_> {
         }
         // With no more definitions to write for other depths, an instance for which all of them nest too
         // deep has its own art, which counts toward `MAX_SYMBOL_TEXT`.
-        let mut usable = defs.iter().flatten().filter(|w| in_context(w)).peekable();
-        if any_art && usable.peek().is_some() && usable.all(|w| !w.fits(symbols, inlines, most)) {
+        if ArtNesting::none_fits(defs.iter().flatten().filter(|w| in_context(w)).map(|w| &w.art), at) {
             return None;
         }
         // A knockout shape shares its element's definitions, so they are no copies it repeats. Where
@@ -4735,16 +4803,9 @@ impl Writer<'_> {
         let base = vectorcraft_doc::symbol_overrides::root_shown(&sym.art);
         let reach = std::mem::replace(&mut self.pattern_reach, self.pattern_nest);
         let enclosing_links = self.links.found.take();
-        let enclosing_cut = std::mem::take(&mut self.art_cut);
-        let enclosing_reach = (self.symbol_reach, self.inline_reach);
-        (self.symbol_reach, self.inline_reach) = (symbols, inlines);
+        let around = self.start_art_nesting();
         let art = self.shared_art(&id, isolated, |w| w.detached(3, |w| w.node(painted.as_ref().unwrap_or(&base))));
-        let cut_at = self.art_cut.then_some((symbols, inlines));
-        self.cut_symbols += u32::from(self.art_cut);
-        self.art_cut |= enclosing_cut;
-        let (symbol_levels, inline_levels) = (self.symbol_reach - symbols, self.inline_reach - inlines);
-        self.symbol_reach = self.symbol_reach.max(enclosing_reach.0);
-        self.inline_reach = self.inline_reach.max(enclosing_reach.1);
+        let art_nesting = self.end_art_nesting(around, at);
         let nesting = PatternNesting { at: self.pattern_nest, levels: self.pattern_reach - self.pattern_nest };
         self.pattern_reach = self.pattern_reach.max(reach);
         let links = std::mem::replace(&mut self.links.found, enclosing_links);
@@ -4794,9 +4855,7 @@ impl Writer<'_> {
                 in_mask,
                 copies,
                 masks,
-                cut_at,
-                symbol_levels,
-                inline_levels,
+                art: art_nesting,
             });
         }
         Some((id, own_placement))
@@ -5226,6 +5285,37 @@ mod path_format_tests {
             }
             let (svg, warnings) = vectorcraft_doc::depth::with_deep_stack(|| crate::export_with_report(&doc, &crate::ExportOptions::default()));
             assert_eq!(svg.contains("#12ab34"), on_page, "{svg}");
+            assert_eq!(warnings, [NESTED_SYMBOLS]);
+        }
+    }
+
+    /// A pattern tile without the symbol that is nested too deep in it is written whole for an object that
+    /// stands on the page.
+    #[test]
+    fn a_pattern_cut_off_in_nested_symbols_is_whole_on_the_page() {
+        for on_page in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let square = || shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            let dot = Node::path(doc.alloc_id(), square(), Appearance::basic(Paint::solid(Color::rgb8(18, 171, 52)), Paint::None, 0.0));
+            doc.symbols.push(vectorcraft_doc::Symbol { name: "Dot".into(), art: std::sync::Arc::new(dot), dynamic: false });
+            let tile = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+            doc.patterns.push(vectorcraft_doc::PatternDef::new("Dots", vec![std::sync::Arc::new(tile)]));
+            let look = Appearance::basic(Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY }, Paint::None, 0.0);
+            let mut art = Node::path(doc.alloc_id(), square(), look.clone());
+            for level in 0..=MAX_SYMBOL_NEST {
+                let symbol = format!("Level {level}");
+                doc.symbols.push(vectorcraft_doc::Symbol { name: symbol.clone(), art: std::sync::Arc::new(art), dynamic: false });
+                art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol, xf: Affine::IDENTITY });
+            }
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), usize::MAX, art).unwrap();
+            if on_page {
+                let filled = Node::path(doc.alloc_id(), square(), look);
+                doc.insert(Some(layer), usize::MAX, filled).unwrap();
+            }
+            let (svg, warnings) = vectorcraft_doc::depth::with_deep_stack(|| crate::export_with_report(&doc, &crate::ExportOptions::default()));
+            let tiles = svg.matches("<pattern ").count();
+            assert_eq!((svg.contains("#12ab34"), tiles), (on_page, 1 + usize::from(on_page)), "{svg}");
             assert_eq!(warnings, [NESTED_SYMBOLS]);
         }
     }
@@ -6575,7 +6665,8 @@ mod placed_art_tests {
     #[test]
     fn a_placed_file_whose_baked_art_does_not_fit_is_written_as_the_file_has_it() {
         let written = |d: &Document, room| {
-            let write = || super::super::write(d, d, &Default::default(), None, "", (None, None), None).0;
+            let limits = || super::super::Limits { bytes: None, symbols: super::MAX_SYMBOL_NEST };
+            let write = || super::super::write(d, d, &Default::default(), None, "", (None, None), limits()).0;
             let out = vectorcraft_doc::live::with_generation_budget(room, write);
             let warned = out.warnings.iter().any(|w| w == REPEATER_UNDISTORTED);
             (out.svg, warned)

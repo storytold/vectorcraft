@@ -2,7 +2,8 @@ use super::drawn::{DrawnPlace, DrawnSearch};
 use super::filter_box::{instance_brush_box, raster_paint_box, type_brush_box, with_live_brush_art, without_template_layers};
 use super::glow::inner_glow_filter;
 use super::nodes::{
-    MASK, MAX_INLINE_NEST, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, node_appearances, paints_nothing, preserves_stroke_width,
+    ArtNesting, ArtPosition, MASK, MAX_INLINE_NEST, NESTED_SYMBOLS, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, node_appearances,
+    paints_nothing, preserves_stroke_width,
 };
 use super::outlined::{EffectGroup, ListedFx};
 use super::output::sanitize_id;
@@ -78,9 +79,17 @@ impl PeriodRoom {
 
 /// Which of the defs `written` for one placement of a pattern serves art in `nest` pattern tiles, in an
 /// opacity mask when `in_mask`, with clips as fine as `stretch` ([`Writer::clip_stretch`]) and images of
-/// `sizes`. `None` when another one is written for it.
-fn serving_pattern<'w>(written: &'w [WrittenPattern], nest: u32, in_mask: bool, stretch: f64, sizes: &ImageSizes) -> Option<&'w WrittenPattern> {
-    let serving = || written.iter().filter(|w| w.nesting.serves(nest) && w.in_mask.is_none_or(|m| m == in_mask));
+/// `sizes`. `at` is where the art is among symbols and inline graphics. `None` when another one is written
+/// for it.
+fn serving_pattern<'w>(
+    written: &'w [WrittenPattern],
+    nest: u32,
+    at: ArtPosition,
+    in_mask: bool,
+    stretch: f64,
+    sizes: &ImageSizes,
+) -> Option<&'w WrittenPattern> {
+    let serving = || written.iter().filter(|w| w.nesting.serves(nest) && w.art.serves(at) && w.in_mask.is_none_or(|m| m == in_mask));
     // Past the limit, a definition for another tile size can serve in the same mask context.
     let best = serving().max_by(|a, b| {
         let fine = |w: &WrittenPattern| w.fine_for.min(stretch);
@@ -831,7 +840,8 @@ impl<'a> Writer<'a> {
         let (in_mask, stretch) = (masked || self.canvas_space.in_mask, self.clip_stretch());
         let (_, sizes) = self.pattern_sizes(def, m);
         let written = [key, own].map(|key| self.patterns.get(&key).map_or(&[][..], Vec::as_slice));
-        written.iter().any(|written| serving_pattern(written, self.pattern_nest, in_mask, stretch, &sizes).is_some())
+        let at = self.art_position(true);
+        written.iter().any(|written| serving_pattern(written, self.pattern_nest, at, in_mask, stretch, &sizes).is_some())
     }
 
     /// How much the patterns around the art being written enlarge Tiny's clips outside strokes, which are
@@ -911,9 +921,10 @@ impl<'a> Writer<'a> {
         let (drawn, sizes) = self.pattern_sizes(def, m);
         let in_mask = self.canvas_space.in_mask;
         let written = self.patterns.get(&key).map_or(&[][..], Vec::as_slice);
-        if let Some(written) = serving_pattern(written, nest, in_mask, stretch, &sizes) {
+        let at = self.art_position(true);
+        if let Some(written) = serving_pattern(written, nest, at, in_mask, stretch, &sizes) {
             self.pattern_reach = self.pattern_reach.max(nest + written.nesting.levels);
-            let (id, finest) = (written.id.clone(), written.fine_for);
+            let (id, finest, art) = (written.id.clone(), written.fine_for, written.art);
             self.fine_clips += usize::from(finest.is_finite());
             self.canvas_space.images.count(&written.sampled);
             self.canvas_space.mask_images += usize::from(written.in_mask.is_some());
@@ -923,11 +934,17 @@ impl<'a> Writer<'a> {
             if finest < stretch {
                 self.warn(stroke::OUTSIDE_CLIP_INEXACT);
             }
+            self.note_art_nesting(art, at);
             self.warn_shared_blends(&id, true);
             return Ok(Some(id));
         }
         // Only a pattern that paints nothing gets here this deep.
         if nest >= MAX_TILE_DEPTH {
+            return Ok(None);
+        }
+        if ArtNesting::none_fits(written.iter().map(|w| &w.art), at) {
+            self.warn(NESTED_SYMBOLS);
+            self.art_cut = true;
             return Ok(None);
         }
         if let Some(warning) = self.period_refusal(def, m) {
@@ -971,6 +988,7 @@ impl<'a> Writer<'a> {
         // The tile is its own picture: no knockout mask is around its art.
         let saved_levels = std::mem::take(&mut self.knockout_levels);
         let links = std::mem::take(&mut self.links);
+        let enclosing_art = self.start_art_nesting();
         self.shared_art(&id, true, |w| {
             let offsets = def.offsets_covering(Rect::new(0.0, 0.0, pw, ph));
             // Another object or copy in the tile can be below the art.
@@ -982,6 +1000,7 @@ impl<'a> Writer<'a> {
                 }
             }
         });
+        let art = self.end_art_nesting(enclosing_art, at);
         self.links = links;
         self.knockout_levels = saved_levels;
         self.pattern_nest -= 1;
@@ -990,7 +1009,7 @@ impl<'a> Writer<'a> {
         let fine_for = if self.fine_clips > clips { stretch } else { f64::INFINITY };
         let sampled = self.canvas_space.images.sampled_since(images, &sizes);
         let in_mask = (self.canvas_space.mask_images > mask_images).then_some(in_mask);
-        self.patterns.entry(key).or_default().push(WrittenPattern { id: id.clone(), nesting, fine_for, sampled, in_mask });
+        self.patterns.entry(key).or_default().push(WrittenPattern { id: id.clone(), nesting, art, fine_for, sampled, in_mask });
         self.masks = masks;
         self.shared_masks = shared_masks;
         self.filter_context = enclosing_filter;
@@ -2790,11 +2809,13 @@ mod period_room_tests {
         let written = |in_mask: Option<bool>, fine_for: f64| WrittenPattern {
             id: "pattern".into(),
             nesting: PatternNesting { at: 0, levels: 1 },
+            art: ArtNesting::default(),
             fine_for,
             sampled: crate::export::SampledFor { canvas: None, page: None },
             in_mask,
         };
-        let serves = |defs: &[WrittenPattern]| [false, true].map(|in_mask| serving_pattern(defs, 0, in_mask, 2.0, &sizes).is_some());
+        let at = ArtPosition::default();
+        let serves = |defs: &[WrittenPattern]| [false, true].map(|in_mask| serving_pattern(defs, 0, at, in_mask, 2.0, &sizes).is_some());
         assert_eq!(serves(&[written(None, f64::INFINITY)]), [true, true]);
         assert_eq!(serves(&[written(Some(false), f64::INFINITY)]), [true, false]);
         assert_eq!(serves(&[written(Some(true), 2.0)]), [false, true]);
