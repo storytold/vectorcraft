@@ -597,7 +597,8 @@ fn an_export_tells_when_a_group_inside_resource_art_reshapes_faces() {
 /// faces of an object in it. A stroke that is hidden or that uses no brush gives no reason. Neither does a stroke in the
 /// art of a brush, which draws without a brush of its own, nor a start tile, which a closed path does not draw. A hidden
 /// object counts for a file with an editing copy and for a version 7 `.ai` file, which holds it in a hidden layer. An
-/// object off the artboard counts only for a file with an editing copy.
+/// object off the artboard counts only for a file with an editing copy, which a PDF with such an object has by default.
+/// The objects in the art of a brush can all have the same id, as they have here.
 #[test]
 fn an_export_tells_of_the_shaded_faces_in_the_art_of_the_brushes_it_draws_with() {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, PatternBrush, Scatter};
@@ -655,12 +656,13 @@ fn an_export_tells_of_the_shaded_faces_in_the_art_of_the_brushes_it_draws_with()
             Ok(())
         })
         .unwrap();
+        let off = place == "off";
         for (params, want) in [
-            (json!({"format": "svg"}), shown),
+            (json!({"format": "svg", "artboard": 0}), shown),
             (json!({"format": "png", "artboard": 0}), shown),
-            (json!({"format": "pdf", "artboard": 0}), shown),
+            (json!({"format": "pdf", "artboard": 0}), if off { all } else { shown }),
             (json!({"format": "ai"}), all),
-            (json!({"format": "ai", "aiVersion": "7"}), if place == "off" { shown } else { all }),
+            (json!({"format": "ai", "aiVersion": "7"}), if off { shown } else { all }),
         ] {
             let reply = s.execute("document.export", &params).unwrap();
             let got = reasons(&reply);
@@ -1136,12 +1138,14 @@ fn a_pdf_tells_of_an_unprinted_layer_only_for_the_blurred_art_that_shows_it() {
 }
 
 /// An instance names the objects that it changes by their places in the art of its symbol, hidden objects included. Only
-/// the change of the 3D object takes its reason away.
+/// the change of the 3D object takes its reason away. Nothing is off the artboard, so the PDF has no editing copy, which
+/// would hold that object too.
 #[test]
 fn an_export_finds_the_object_that_an_instance_changes_above_a_hidden_one() {
     for (changed, want) in [(0, 1), (1, 0)] {
-        let (mut s, [first, second, _]) = squares();
+        let (mut s, [first, second, third]) = squares();
         s.edit("Set Up", |d, _| {
+            d.remove(third).unwrap();
             let mut hidden = d.remove(first).unwrap();
             Arc::make_mut(&mut hidden).visible = false;
             let mut raised = d.remove(second).unwrap();
