@@ -27,8 +27,8 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, Nod
 use vectorcraft_three_d::{Extrude, FaceMap, Facet, MapCell, MeshFace, PlanarFace, Revolve, SolidSurface, SurfaceKind, View};
 
 use super::{
-    MAX_ELEMENTS, MAX_SURFACE_CUTS, MAX_SURFACE_POINTS, NotMapped, SURFACE_TOLERANCE, SymbolArt, Unrolled, anchors, counterclockwise, lap, map_front,
-    straight_pieces, takes_lap, triangle_map,
+    MAX_ELEMENTS, MAX_SURFACE_CUTS, MAX_SURFACE_POINTS, NotMapped, SURFACE_TOLERANCE, SymbolArt, Unrolled, anchors, counterclockwise, lap, levels,
+    map_front, straight_pieces, takes_lap, triangle_map,
 };
 
 /// The effect parameter that holds the maps.
@@ -285,6 +285,21 @@ pub(crate) struct MapBudget {
     points: usize,
     cuts: usize,
     clear_work: usize,
+    patches: lap::PatchWork,
+}
+
+impl MapBudget {
+    /// Count `points` points drawn. `None` past the limit.
+    fn draw(&mut self, points: usize) -> Option<()> {
+        self.points = self.points.saturating_add(points);
+        (self.points <= MAX_SURFACE_POINTS).then_some(())
+    }
+
+    /// Does any of `pieces` take a patch over `strips` ([`lap::Strips::take`])? Each of them counts as one
+    /// point cut, and past the limits of the patches none does.
+    fn takes_patch(&mut self, strips: &lap::Strips, pieces: &[Unrolled]) -> bool {
+        !self.patches.spent() && self.patches.cut(pieces.len()).is_some() && pieces.iter().any(|piece| strips.take(piece, &mut self.patches))
+    }
 }
 
 struct EndArt {
@@ -342,7 +357,7 @@ impl<'a> MapArt<'a> {
         let mut flat: HashMap<usize, Vec<Unrolled>> = HashMap::new();
         let mut edges = None;
         let mut ends = HashMap::new();
-        for (f, parts) in facets.iter().zip(out.iter_mut()) {
+        for (index, (f, parts)) in facets.iter().zip(out.iter_mut()).enumerate() {
             if f.away {
                 continue;
             }
@@ -375,28 +390,25 @@ impl<'a> MapArt<'a> {
                     e.insert(self.unrolled(m, surface, budget)?);
                 }
                 let Some(pieces) = flat.get(&cell.surface).filter(|pieces| !pieces.is_empty()) else { continue };
-                let edges = edges.get_or_insert_with(|| {
-                    let mut edges = lap::Edges::default();
-                    for f in facets.iter().filter(|f| !f.away && f.end.is_none()) {
-                        if let Some(cell) = f.cell.as_deref() {
-                            let outline = own_outline(f, cell);
-                            edges.add(lap::Face {
-                                surface: cell.surface,
-                                uv: &cell.uv,
-                                page: &cell.page,
-                                outline: outline.as_ref(),
-                                highlighted: false,
-                            });
-                        }
-                    }
-                    edges
-                });
+                let (edges, ids) = edges.get_or_insert_with(|| cell_edges(facets));
                 let outline = own_outline(f, cell);
                 // Without the facets drawn, no seam of theirs covers the art.
                 let seam = if self.invisible { 0.0 } else { crate::solids::seam_width(f) };
                 let highlighted = !self.invisible && crate::lighting::shows_highlight(f.highlight);
                 let own = lap::Face { surface: cell.surface, uv: &cell.uv, page: &cell.page, outline: outline.as_ref(), highlighted };
-                let reaching = edges.reach(own, seam);
+                let mut reaching = edges.reach(own, seam);
+                let laps = lap::Laps::of(seam, highlighted, &reaching);
+                let at = ids.get(index).copied().flatten().filter(|_| !budget.patches.spent());
+                let strips = at.and_then(|at| edges.strips(at, laps[0]));
+                let patched = at.filter(|_| strips.is_some_and(|strips| budget.takes_patch(&strips, pieces)));
+                let patches = patched.and_then(|at| {
+                    let clear = !pieces.iter().all(takes_lap);
+                    let laps = [Some(laps[0]), clear.then_some(laps[1])];
+                    edges.patches(at, None, laps, &mut budget.patches)
+                });
+                for (reach, patch) in reaching.iter_mut().zip(patches.into_iter().flatten()) {
+                    reach.patch = patch;
+                }
                 parts.extend(cell_art(id, pieces, (cell, &reaching), f, &recolor, budget, copies)?);
             }
         }
@@ -631,25 +643,24 @@ pub fn flat_center(surface: &SolidSurface) -> Point {
     }
 }
 
-fn box_of(points: &[Point]) -> Option<Rect> {
+/// The box around the points, or `None` without any.
+pub(super) fn box_of(points: &[Point]) -> Option<Rect> {
     points.iter().map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b))
 }
 
 /// A map from a region of a flat surface onto the page.
 #[derive(Clone)]
-enum Mapper {
+pub(super) enum Mapper {
+    /// The affine map from the unrolled surface to the page.
     Affine(Affine),
     /// The projective map that takes the rectangle with corner `origin` and size `size` onto a
     /// quadrilateral: `rows` are its coefficients on the unit square.
-    Quad {
-        origin: Point,
-        size: (f64, f64),
-        rows: [f64; 8],
-    },
+    Quad { origin: Point, size: (f64, f64), rows: [f64; 8] },
 }
 
 impl Mapper {
-    fn at(&self, p: Point) -> Point {
+    /// Where this map takes the point `p` of the flat surface on the page.
+    pub(super) fn at(&self, p: Point) -> Point {
         match self {
             Mapper::Affine(a) => *a * p,
             Mapper::Quad { origin, size, rows: [a, b, c, d, e, f, g, h] } => {
@@ -661,7 +672,7 @@ impl Mapper {
     }
 
     /// The point of the flat surface this map takes to `p` on the page. `None` where there is none.
-    fn back(&self, p: Point) -> Option<Point> {
+    pub(super) fn back(&self, p: Point) -> Option<Point> {
         let q = match self {
             Mapper::Affine(a) => a.inverse() * p,
             Mapper::Quad { origin, size, rows: [a, b, c, d, e, f, g, h] } => {
@@ -678,7 +689,7 @@ impl Mapper {
 
     /// Does this map take the point `p` of the flat surface onto the page, in front of the line a
     /// projective map takes away to infinity?
-    fn holds(&self, p: Point) -> bool {
+    pub(super) fn holds(&self, p: Point) -> bool {
         match self {
             Mapper::Affine(_) => true,
             Mapper::Quad { origin, size, rows } => {
@@ -688,11 +699,13 @@ impl Mapper {
         }
     }
 
-    /// The affine map nearest this one around `p`, for gradients and patterns.
-    fn local(&self, p: Point, step: f64) -> Affine {
+    /// The affine map nearest this one at the middle of `area`, for gradients, patterns and its scale
+    /// there.
+    pub(super) fn local(&self, area: Rect) -> Affine {
         match self {
             Mapper::Affine(a) => *a,
             Mapper::Quad { .. } => {
+                let (p, step) = (area.center(), (area.width().max(area.height()) * 1e-3).max(1e-6));
                 let (o, x, y) = (self.at(p), self.at(Point::new(p.x + step, p.y)), self.at(Point::new(p.x, p.y + step)));
                 let (dx, dy) = ((x - o) / step, (y - o) / step);
                 Affine::new([dx.x, dx.y, dy.x, dy.y, o.x - dx.x * p.x - dy.x * p.y, o.y - dx.y * p.x - dy.y * p.y])
@@ -746,6 +759,29 @@ fn regions(cell: &MapCell) -> Vec<(Vec<Point>, Mapper)> {
             Some((counterclockwise(&uv)?.to_vec(), Mapper::Affine(triangle_map(&uv, &page)?)))
         })
         .collect()
+}
+
+/// The map that places the gradients and patterns of the art on `cell`, which has `regions`: the cell's
+/// map as it is at the cell's middle.
+fn paint_map(cell: &MapCell, regions: &[(Vec<Point>, Mapper)]) -> Affine {
+    regions.first().zip(box_of(&cell.uv)).map_or(Affine::IDENTITY, |((_, mapper), area)| mapper.local(area))
+}
+
+/// The edges of the cells of `facets` that are turned toward the viewer, with the maps of their
+/// regions, and the index there of each facet that has a cell.
+fn cell_edges(facets: &[Facet]) -> (lap::Edges, Vec<Option<usize>>) {
+    let mut edges = lap::Edges::default();
+    let add = |f: &Facet| {
+        let cell = f.cell.as_deref().filter(|_| !f.away && f.end.is_none())?;
+        let outline = own_outline(f, cell);
+        let face = lap::Face { surface: cell.surface, uv: &cell.uv, page: &cell.page, outline: outline.as_ref(), highlighted: false };
+        let regions = regions(cell);
+        let paint = paint_map(cell, &regions);
+        let part = |(number, (uv, map))| lap::Part { number, uv, place: lap::Place { map, paint } };
+        Some(edges.add_mapped(face, regions.into_iter().enumerate().map(part).collect(), &f.cuts))
+    };
+    let ids = facets.iter().map(add).collect();
+    (edges, ids)
 }
 
 /// The part of `polygon` inside the convex `window` (one step of Sutherland and Hodgman's clip for
@@ -915,6 +951,66 @@ fn lapped_window(window: &[Point], mapper: &Mapper, past: &[lap::Past], cell: &M
     back
 }
 
+/// What the art on one cell is cut to.
+struct CellCuts<'a> {
+    /// The regions of the cell, each reaching as far as the facet does.
+    regions: &'a [(Vec<Point>, Mapper)],
+    /// The windows that an opaque part is cut to, and those of one that lies under clear art. Empty
+    /// where neither reaches past the cell.
+    lapped: [Vec<Vec<Point>>; 2],
+    /// A box of the flat surface that holds all of those.
+    within: Rect,
+    /// The facet's own outline, when it is not that of its cell ([`is_whole`]), and the outlines that
+    /// opaque parts are cut to.
+    outline: Option<PathData>,
+    lapped_outlines: [Option<PathData>; 2],
+}
+
+impl CellCuts<'_> {
+    /// The part of `piece` on the cell, drawn on the page, and the rule to fill it under. `level` says
+    /// which of the lapped windows an opaque piece takes. An empty path where nothing of the piece
+    /// falls on the cell, and `None` past the limits.
+    fn part(&self, piece: &Unrolled, level: Option<usize>, budget: &mut MapBudget) -> Option<(PathData, FillRule)> {
+        // Each contour's bounds test counts as one point cut, whether or not the contour reaches the
+        // cell.
+        budget.cuts = budget.cuts.saturating_add(piece.boxes.len());
+        if budget.cuts > MAX_SURFACE_CUTS {
+            return None;
+        }
+        let near: Vec<&Vec<Point>> = piece.polygons.iter().zip(&piece.boxes).filter(|(_, b)| b.overlaps(self.within)).map(|(p, _)| p).collect();
+        let windows = level.and_then(|l| self.lapped.get(l));
+        let mut points = 0usize;
+        let mut cuts = Vec::with_capacity(self.regions.len());
+        for (k, (own, _)) in self.regions.iter().enumerate() {
+            let window = windows.and_then(|w| w.get(k)).unwrap_or(own);
+            let mut contours = Vec::with_capacity(near.len());
+            for polygon in &near {
+                budget.cuts = budget.cuts.saturating_add(polygon.len());
+                if budget.cuts > MAX_SURFACE_CUTS {
+                    return None;
+                }
+                let cut = clip_convex(polygon, window);
+                if cut.is_empty() {
+                    continue;
+                }
+                points = points.saturating_add(cut.len());
+                contours.push(cut);
+            }
+            cuts.push(lap::Cuts { contours, window, own });
+        }
+        budget.draw(points)?;
+        let rim = level.and_then(|l| self.lapped_outlines.get(l)).unwrap_or(&self.outline).as_ref();
+        let at = |k: usize, q: Point| self.regions.get(k).map_or(q, |(_, mapper)| mapper.at(q));
+        let (path, rule) = lap::part(cuts, &at, piece.rule, (rim, self.outline.as_ref()), (&mut budget.cuts, &mut budget.clear_work))?;
+        if !path.elements().iter().all(el_is_finite) {
+            return Some((PathData::default(), rule));
+        }
+        let path = PathData::from_bezpath(&path);
+        budget.draw(anchors(&path).saturating_sub(points))?;
+        Some((path, rule))
+    }
+}
+
 /// The parts of `pieces`, a map's art on its flat surface, that fall on `cell`, the cell of facet
 /// `f`, drawn on the page. An opaque part reaches past the edges of the cell as the first of
 /// `reaching` says ([`lap::Edges::reach`]), and as the second under art that is not opaque. `None`
@@ -956,65 +1052,34 @@ fn cell_art(
             })
             .collect::<Vec<_>>()
     });
-    let within = regions.iter().map(|(w, _)| w).chain(lapped.iter().flatten()).filter_map(|w| box_of(w)).fold(reach, |a, b| a.union(b));
-    let apart = |b: &Rect| b.x1 < within.x0 || b.x0 > within.x1 || b.y1 < within.y0 || b.y0 > within.y1;
+    let patches = reaching.each_ref().map(|reach| reach.patch.as_ref());
+    let windows = regions.iter().map(|(w, _)| w).chain(lapped.iter().flatten()).filter_map(|w| box_of(w));
+    let within = windows.chain(patches.iter().flatten().map(|patch| patch.bounds())).fold(reach, |a, b| a.union(b));
     // The outlines the parts are cut to, for one that ends at the facet's own and for the others.
     let outline = own_outline(f, cell);
     let lapped_outlines = reaching.each_ref().map(|reach| lap::with_strips(outline.as_ref(), &cell.page, reach));
-    // The pieces before the last one that is not opaque lie under clear art.
-    let clear = pieces.iter().rposition(|p| !apart(&p.bounds) && !takes_lap(p));
+    let cuts = CellCuts { regions, lapped, within, outline, lapped_outlines };
+    let near: Vec<&Unrolled> = pieces.iter().filter(|p| p.bounds.overlaps(within)).collect();
+    let near = levels(near);
+    let mut on_patch = lap::patched(patches, near.iter().copied(), &mut budget.patches).unwrap_or_default().into_iter();
     let mut out = vec![];
-    for (place, piece) in pieces.iter().enumerate().filter(|(_, p)| !apart(&p.bounds)) {
-        // Each contour's bounds test counts as one point cut, whether or not the contour reaches
-        // the cell.
-        budget.cuts = budget.cuts.saturating_add(piece.boxes.len());
-        if budget.cuts > MAX_SURFACE_CUTS {
-            return None;
-        }
-        let near: Vec<&Vec<Point>> = piece.polygons.iter().zip(&piece.boxes).filter(|(_, b)| !apart(b)).map(|(p, _)| p).collect();
-        let level = takes_lap(piece).then(|| usize::from(clear.is_some_and(|c| place < c)));
-        let windows = level.and_then(|l| lapped.get(l));
-        let mut points = 0usize;
-        let mut cuts = Vec::with_capacity(regions.len());
-        for (k, (own, _)) in regions.iter().enumerate() {
-            let window = windows.and_then(|w| w.get(k)).unwrap_or(own);
-            let mut contours = Vec::with_capacity(near.len());
-            for polygon in &near {
-                budget.cuts = budget.cuts.saturating_add(polygon.len());
-                if budget.cuts > MAX_SURFACE_CUTS {
-                    return None;
-                }
-                let cut = clip_convex(polygon, window);
-                if cut.is_empty() {
-                    continue;
-                }
-                budget.points = budget.points.saturating_add(cut.len());
-                points = points.saturating_add(cut.len());
-                contours.push(cut);
-            }
-            cuts.push(lap::Cuts { contours, window, own });
-        }
-        if budget.points > MAX_SURFACE_POINTS {
-            return None;
-        }
-        let rim = level.and_then(|l| lapped_outlines.get(l)).unwrap_or(&outline).as_ref();
-        let at = |k: usize, q: Point| regions.get(k).map_or(q, |(_, mapper)| mapper.at(q));
-        let (path, rule) = lap::part(cuts, &at, piece.rule, (rim, outline.as_ref()), (&mut budget.cuts, &mut budget.clear_work))?;
-        if path.elements().is_empty() || !path.elements().iter().all(el_is_finite) {
+    let local = paint_map(cell, regions);
+    for (piece, level) in near {
+        let shown = match on_patch.next().flatten() {
+            Some(shown) => shown,
+            None => lap::Shown::from(cuts.part(piece, level, budget)?),
+        };
+        budget.draw(shown.own)?;
+        if shown.is_empty() {
             continue;
-        }
-        let path = PathData::from_bezpath(&path);
-        budget.points = budget.points.saturating_add(anchors(&path).saturating_sub(points));
-        if budget.points > MAX_SURFACE_POINTS {
-            return None;
         }
         if !crate::revolve::paint_copies_add(copies, 1, &piece.paint) {
             return None;
         }
-        // Gradients and patterns follow the cell's map as it is at the cell's middle.
-        let middle = reach.center();
-        let local = regions.first().map_or(Affine::IDENTITY, |(_, m)| m.local(middle, (reach.width().max(reach.height()) * 1e-3).max(1e-6)));
-        out.push(Arc::new(piece_node(id, piece.paint.clone(), (piece.opacity, piece.blend), (path, rule), local * piece.place, recolor)));
+        let node = |(path, rule, map): (PathData, FillRule, Affine)| {
+            Arc::new(piece_node(id, piece.paint.clone(), (piece.opacity, piece.blend), (path, rule), map * piece.place, recolor))
+        };
+        out.extend(shown.parts(local).map(node));
     }
     Some(out)
 }
