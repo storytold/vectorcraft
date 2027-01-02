@@ -628,7 +628,7 @@ mod tests {
             check_placed(&set);
             sharing(&alike, &set)
         });
-        assert_eq!(shared, without(&["an RGB image", "a see-through RGB image"]));
+        assert_eq!(shared, without(&["an RGB image", "a see-through RGB image", "a see-through 16-bit RGB image"]));
     }
 
     /// A CMYK image that has to be converted and doesn't decode leaves each plate by itself.
@@ -686,7 +686,8 @@ mod tests {
         });
         assert_eq!(found.collect::<Vec<_>>(), amounts.map(|amount| (vec![255 - amount], flat.peek_next_id())));
 
-        let changes: [(&str, fn(&mut Document)); _] = [
+        type Change = fn(&mut Document);
+        let changes: [(&str, Change); _] = [
             ("an image in screen colors", |d| {
                 d.images.insert("screen".into(), rgb_pixel(255));
             }),

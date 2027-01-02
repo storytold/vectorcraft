@@ -597,10 +597,11 @@ fn effect_mode(e: &Effect) -> Option<BlendMode> {
 /// Saturation, Color or Luminosity, which mix the inks of a color with each other: as an object, in a visible
 /// fill or stroke, or in a visible shadow or glow. Effects that create pixels can draw for a fill or stroke at
 /// 0% opacity or for a stroke without weight. The resulting image uses the row's mode, and shadows and glows
-/// can draw with their own modes. A symbol instance passes the effects of its topmost fill and topmost stroke
-/// to its art when the row is visible and has positive opacity.
+/// can draw with their own modes. A fill or stroke of an image draws only with an effect that gives it a shape
+/// ([`Effect::gives_image_shape`]). Those of a symbol instance do not draw: the topmost fill and the topmost stroke
+/// pass their effects to its art when they are visible and have positive opacity.
 pub fn blends_inks_together(n: &Node) -> bool {
-    let is_instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
+    let is_image = matches!(n.kind, NodeKind::Image(_));
     let mixes = |mode: BlendMode| !mode.is_separable();
     let effects = |list: &[Effect]| {
         list.iter().any(|e| {
@@ -614,19 +615,17 @@ pub fn blends_inks_together(n: &Node) -> bool {
         _ => i.visible() && !i.paint().is_none(),
     };
     let item = |i: &AppearanceItem| {
-        let draws = if i.opacity() > 0.0 { paints(i) } else { !is_instance && i.paints_without_input() };
-        draws && (mixes(i.blend()) || effects(i.effects()))
+        let draws = if i.opacity() > 0.0 { paints(i) } else { i.paints_without_input() };
+        let has_shape = !is_image || i.effects().iter().any(Effect::gives_image_shape);
+        draws && has_shape && (mixes(i.blend()) || effects(i.effects()))
     };
-    let appearance = |ap: &Appearance| effects(&ap.effects) || ap.items.iter().any(item);
-    let instance_effects = || {
-        let ap = &n.appearance;
+    let passed = |ap: &Appearance| {
         ap.fill().is_some_and(|f| f.visible && f.opacity > 0.0 && effects(&f.effects))
             || ap.stroke().is_some_and(|s| s.visible && s.opacity > 0.0 && effects(&s.effects))
     };
-    mixes(n.blend)
-        || appearance(&n.appearance)
-        || n.type_path_shape().is_some_and(|frame| appearance(&frame.appearance))
-        || is_instance && instance_effects()
+    let rows = |ap: &Appearance| if matches!(n.kind, NodeKind::SymbolInstance { .. }) { passed(ap) } else { ap.items.iter().any(item) };
+    let appearance = |ap: &Appearance| effects(&ap.effects) || rows(ap);
+    mixes(n.blend) || appearance(&n.appearance) || n.type_path_shape().is_some_and(|frame| appearance(&frame.appearance))
 }
 
 /// Apply `f` to every colour in the document's art and symbol definitions.
@@ -908,6 +907,24 @@ mod tests {
             }));
         }
 
+        /// Makes `n` an image with a fill that blends with Hue.
+        fn image_with_fill(n: &mut Node) -> &mut crate::FillLayer {
+            let image = crate::ImageObject {
+                key: "photo".into(),
+                width: 1,
+                height: 1,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            *n = Node::new(n.id, NodeKind::Image(Box::new(image)));
+            n.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.blend = BlendMode::Hue;
+            fill
+        }
+
         fn text_with_frame_shadow(n: &mut Node, kind: crate::TextKind) {
             let mut text = crate::TextObject::point(craft_geom::Point::ZERO, "Ink", crate::CharStyle::default());
             text.kind = kind;
@@ -965,6 +982,17 @@ mod tests {
                 let mut stroke = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
                 stroke.effects.push(shadow("luminosity"));
                 n.appearance.items.push(AppearanceItem::Stroke(stroke));
+            }),
+            ("the mode of an instance fill and the shadow of a lower one", false, |n| {
+                instance_with_shadow(n, true);
+                let black = Paint::solid(Color::BLACK);
+                n.appearance.fill_mut().unwrap().paint = black.clone();
+                n.appearance.items.push(AppearanceItem::Fill(crate::FillLayer { blend: BlendMode::Hue, ..crate::FillLayer::new(black) }));
+            }),
+            ("the fill of an image without a shape of its own", false, |n| image_with_fill(n).effects.push(shadow("hue"))),
+            ("the fill of an image in a rectangle", true, |n| {
+                let shape = Effect { id: "convertToShape.rectangle".into(), params: serde_json::json!({}), visible: true };
+                image_with_fill(n).effects.push(shape);
             }),
             ("the mask", false, |n| {
                 let mut art = differing_square(2);
