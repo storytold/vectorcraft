@@ -41,9 +41,13 @@ fn a_flattener_preset_flattens_transparency_before_printing() {
 }
 
 /// The document that PostScript separations flatten holds the art of a placed file with its effects applied:
-/// the Pathfinder effect of a placed document in that file combines the faces of its 3D effect.
+/// the Pathfinder effect of a placed document in that file combines the faces of its 3D effect, and the
+/// combined art covers the area that the faces cover together.
 #[test]
 fn separations_combine_the_3d_faces_of_a_document_in_a_placed_file() {
+    use craft_geom::{FillRule, PathData};
+    use craft_pathops::{BoolOp, DEFAULT_PRECISION, try_area, try_boolean, try_unite_all};
+
     use crate::cmd::printadvanced::{PreparedNotes, separation_source};
     use crate::tests_links::{Folder, place, save, session};
 
@@ -55,7 +59,7 @@ fn separations_combine_the_3d_faces_of_a_document_in_a_placed_file() {
     s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
     save(&mut s, &inner);
     let cases: [&[&str]; 3] = [&[EXTRUDE], &[EXTRUDE, ADD], &[ADD]];
-    // How many objects without members the art of the placed file has with each list of effects.
+    // The paths that the art of the placed file has with each list of effects.
     let [faces, combined, flat] = cases.map(|effects| {
         let mut s = session();
         let id = place(&mut s, &inner);
@@ -72,16 +76,33 @@ fn separations_combine_the_3d_faces_of_a_document_in_a_placed_file() {
         let set = settings(json!({"output": {"mode": "separations"}}));
         let source = separation_source(doc(&s), &set, &crate::cmd::flatten::FlattenOptions::default(), &mut PreparedNotes::default()).unwrap();
         assert!(!source.has_placed(), "{effects:?}");
-        let (mut live, mut objects): (Vec<String>, usize) = (vec![], 0);
+        let (mut live, mut paths): (Vec<String>, Vec<(PathData, FillRule)>) = (vec![], vec![]);
         source.walk(|n| {
             live.extend(n.appearance.effects.iter().map(|e| e.id.clone()));
-            objects += usize::from(n.children().is_none());
+            match &n.kind {
+                NodeKind::Path { path, rule, .. } => paths.push((path.clone(), *rule)),
+                _ => assert!(n.children().is_some(), "{effects:?}: an object that is not a path"),
+            }
         });
         assert_eq!(live, [""; 0], "{effects:?}");
-        objects
+        paths
     });
-    assert_eq!(flat, 1, "the rectangle without a 3D effect");
-    assert!((1..faces).contains(&combined), "{combined} objects, combined from {faces} faces");
+    assert_eq!(flat.len(), 1, "the rectangle without a 3D effect");
+    assert!((1..faces.len()).contains(&combined.len()), "{} objects, combined from {} faces", combined.len(), faces.len());
+
+    let united = |paths: &[(PathData, FillRule)]| try_unite_all(&paths.iter().map(|(path, rule)| (path, *rule)).collect::<Vec<_>>()).unwrap();
+    let solid = united(&faces);
+    // The area that only one of the solid and the union of `paths` covers.
+    let apart = |paths: &[(PathData, FillRule)]| {
+        let rule = FillRule::NonZero;
+        let differing = try_boolean(&solid, rule, &united(paths), rule, BoolOp::Xor, DEFAULT_PRECISION).unwrap();
+        try_area(&differing, rule).unwrap()
+    };
+    // The faces may differ along their edges by the narrow strokes that close the seams between them.
+    let allowed = try_area(&solid, FillRule::NonZero).unwrap() / 50.0;
+    let (flat, combined) = (apart(&flat), apart(&combined));
+    assert!(flat > 5.0 * allowed, "the solid covers another area than the flat rectangle: {flat} pt² apart");
+    assert!(combined < allowed, "the combined faces cover the area of the solid: {combined} pt² apart");
 }
 
 /// With a preset that doesn't preserve overprints, the art that stands in for a tile of images overprints nothing in the
