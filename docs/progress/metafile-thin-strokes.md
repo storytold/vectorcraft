@@ -1,0 +1,1 @@
+EMF, WMF and PICT export write very thin strokes without gaps. A stroke that the file holds as a filled outline is at least 1.4 device units wide: in EMF and WMF a stroke that is aligned inside or outside or has a width profile, and in PICT every stroke. A plain PICT stroke along level and upright lines is at least one unit wide.

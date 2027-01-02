@@ -26236,6 +26236,12 @@ mode, clipping, shadows or blurs. The art of a brush draws under such a gradient
 a paint is left out in the same way, with its brush art. An SVG filter or a Rasterize with a white background, which
 paint without art, still give a warning.
 
+Both formats write a stroke that no pen draws as its filled outline, for example one that is aligned inside or outside or
+has a width profile. The points of a path are rounded to whole device units (0.01 mm in an EMF, 1/1440 inch or more in a
+WMF), so the outline is made at least 1.4 device units wide: a thinner one could have gaps. A stroke still narrows to
+nothing where its width profile does, its arrowheads keep their size, and a stroke in a pattern tile that is stretched or
+slanted keeps its own width.
+
 Blending modes are left out with a warning, except for opaque white paths and type in Difference or Exclusion, such as
 an inverted shape of an opened PICT. Both formats write such art as an inversion of the colors below it (the mix mode
 `R2_NOT`), without a warning, when each path of the art lies wholly over one opaque fill in its transparency group. That
@@ -26244,8 +26250,8 @@ as a filled path over it, with at most 4,000 points once its curves are flattene
 fill with a gradient or a pattern, partial opacity, an opacity mask or a raster effect does not count, and neither does an
 image or art in a knockout group. Each repeat of a pattern's tile counts as a transparency group of its own, in which only
 art of a single filled path is inverted. All other white art is written white, as it shows over nothing, with the warning.
-An inverted stroke is at least 1.4 device units wide where it is widest. In a tile that is stretched or slanted, a
-thinner one is written white too. A CMYK document inverts each ink, which gives other colors than the
+An inverted stroke is at least 1.4 device units wide, also where its width profile is narrower. In a tile that is
+stretched or slanted, a thinner one is written white too. A CMYK document inverts each ink, which gives other colors than the
 picture's inversion, so a warning comes with it. WMF leaves out an inversion of more than 65,535 points in one outline or
 2,000,000 in all, with a warning. `document.open` reads the inverted shapes of an EMF or WMF as white ones.
 
@@ -26415,8 +26421,11 @@ the frame within 16-bit coordinates. The writer follows the opcodes and data lay
   written as several polygons, without a warning: an area in two of them is inverted twice, which leaves it as it was, so
   holes stay open. A figure of more than 8,187 points keeps that many points, and a non-zero fill too complex to resolve
   is filled even-odd, each with its warning.
-- Strokes are their filled outlines, with their caps, joins, miter limit and dashes. A painted stroke thinner than a
-  device unit is written one unit wide. An inverted stroke is written at least 1.4 device units wide.
+- Strokes are their filled outlines, with their caps, joins, miter limit and dashes. A stroke is written at least 1.4
+  device units wide, so that it has no gaps at any angle, with the exceptions that an EMF has for filled outlines. A
+  painted stroke along level and upright lines is written at least one unit wide, unless it is aligned inside or
+  outside or has a width profile, arrowheads, dashes fitted to corners or dots (dashes of zero length with a round or
+  square cap).
 - Images are `DirectBitsRect` pixel maps of 24-bit color in tiles of at most 1,024 pixels on a side, each row packed
   with PackBits. Mirrored images and images turned by quarter turns keep their placement; other turns and skews are
   written upright, filling their bounds, with a warning. PICT has no transparency: images are written over white, with

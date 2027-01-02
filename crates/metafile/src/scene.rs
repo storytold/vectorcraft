@@ -22,7 +22,7 @@ use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::inks::{freeform_pixels, ink_ramp, shown_gradient, shown_rgb8, shown_solid};
 use vectorcraft_doc::{
     AppearanceItem, ColorMode, Dash, Document, ImageBlob, ImageObject, Knockout, LineCap, LineJoin, MAX_INLINE_DEPTH, Node, NodeId, NodeKind,
-    PatternDef, StrokeLayer, SymbolBoxes, WidthProfile,
+    PatternDef, StrokeAlign, StrokeLayer, SymbolBoxes, WidthProfile,
 };
 use vectorcraft_effects::preview::encloses_area;
 use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter, stroke};
@@ -81,9 +81,20 @@ pub(crate) const SYMBOLS_LEFT_OUT: &str =
     "symbol instances are left out where the art of all the symbol instances written would pass 16,000,000 objects";
 /// Most images compared with one another for [`OVERLAPPING_IMAGES`]; more count as overlapping.
 pub(crate) const MAX_COMPARED_IMAGES: usize = 1_000;
-/// The least width of an inverted stroke in device units: a little over √2. The sides of an outline so wide
-/// never round to the same units, whichever way the stroke runs.
-const LEAST_INVERTED: f64 = std::f64::consts::SQRT_2 * (1.0 + 1e-6);
+/// The least width in device units of a stroke that is written as its outline: a little over √2. The sides of an
+/// outline so wide never round to the same units, whichever way the stroke runs.
+pub(crate) const LEAST_WIDTH: f64 = std::f64::consts::SQRT_2 * (1.0 + 1e-6);
+/// The parts that a span of a width profile is divided into where the stroke is too thin between its points.
+const SPAN_PARTS: u32 = 16;
+/// A span of a width profile shorter than this part of the path is not divided. Its points would be as close together
+/// as the two points of a step.
+const SHORTEST_SPAN: f64 = 2e-5;
+/// How much wider than the least width the points of a divided span are. The curve between them can be a little
+/// narrower than they are.
+const BETWEEN_POINTS: f64 = 1.05;
+/// How often a width profile is looked through for places that are too thin ([`divided`]). New points in one span change
+/// the curve in the spans beside it.
+const MOST_ROUNDS: u32 = 32;
 /// A stroke whose outline could not be filled was drawn with the original pen settings.
 const STROKE_PEN: &str = "a stroke whose outline could not be filled was written with a plain pen";
 /// How far (points) art may lie past a convex clip, or a pattern's art past its tile, and still
@@ -127,14 +138,13 @@ impl Pen {
         st.dash = self.dash.clone();
         st
     }
-}
 
-/// The outline to invert in place of a stroke that is too thin to show as an inversion ([`Scene::widened`]).
-#[derive(Clone, Debug)]
-pub(crate) struct Wide {
-    path: BezPath,
-    /// Whether the outline keeps lobes that are normally cut away ([`stroke::with_lobe_fallback`]).
-    lobes: bool,
+    /// The outline of the line that this pen draws along `path`, to fill with the non-zero rule: at least `least`
+    /// device units of `unit` points wide, with its curves flattened to within a quarter of a unit.
+    pub fn outline(&self, path: &BezPath, least: f64, unit: f64) -> BezPath {
+        let width = self.width.max(least * unit);
+        stroke::line_outline(path, &self.layer(width), width, unit / 4.0)
+    }
 }
 
 /// One drawing operation, in document space.
@@ -146,7 +156,6 @@ pub(crate) enum Op {
         rgb: [u8; 3],
         /// The solid paint `rgb` comes from (`None`: a gradient's or pattern's one colour).
         paint: Option<Paint>,
-        wide: Option<Wide>,
     },
     Stroke {
         path: BezPath,
@@ -194,13 +203,7 @@ impl Op {
     /// Place this operation, drawn in the space of a pattern's tile, by the tile's placement `m`.
     fn place(&mut self, m: Affine) {
         match self {
-            Op::Fill { path, wide, .. } => {
-                path.apply_affine(m);
-                if let Some(wide) = wide {
-                    wide.path.apply_affine(m);
-                }
-            }
-            Op::Invert { path, .. } | Op::Clip { path, .. } | Op::Unpainted { path } => path.apply_affine(m),
+            Op::Fill { path, .. } | Op::Invert { path, .. } | Op::Clip { path, .. } | Op::Unpainted { path } => path.apply_affine(m),
             Op::Stroke { path, pen } => {
                 path.apply_affine(m);
                 let k = m.determinant().abs().sqrt();
@@ -226,33 +229,135 @@ fn white_inverts(mode: BlendMode) -> bool {
     matches!(mode, BlendMode::Difference | BlendMode::Exclusion)
 }
 
-/// The area that `op` paints white, and its fill rule. A stroke is at least [`LEAST_INVERTED`] device units of
-/// `unit` points wide. Lobes that the area keeps are noted ([`stroke::note_lobe_fallback`]). `None` for an operation
-/// that paints another color or no area.
+/// The area that `op` paints white, and its fill rule. A stroke is at least [`LEAST_WIDTH`] device units of
+/// `unit` points wide. Lobes that the area of a stroke keeps are noted ([`stroke::note_lobe_fallback`]). `None` for
+/// an operation that paints another color or no area.
 fn white_area(op: &Op, unit: f64) -> Option<(BezPath, FillRule)> {
     match op {
-        Op::Fill { rule, rgb: WHITE, wide: Some(wide), .. } => {
-            if wide.lobes {
-                stroke::note_lobe_fallback();
-            }
-            Some((wide.path.clone(), *rule))
-        }
-        Op::Fill { path, rule, rgb: WHITE, wide: None, .. } => Some((path.clone(), *rule)),
+        Op::Fill { path, rule, rgb: WHITE, .. } => Some((path.clone(), *rule)),
         Op::Stroke { path, pen } if pen.rgb == WHITE && pen.width > 0.0 => {
-            let width = pen.width.max(LEAST_INVERTED * unit);
-            // As fine as the outline of a stroke that a PICT paints.
-            let area = stroke::line_outline(path, &pen.layer(width), width, unit / 4.0);
+            let area = pen.outline(path, LEAST_WIDTH, unit);
             (!area.is_empty()).then_some((area, FillRule::NonZero))
         }
         _ => None,
     }
 }
 
-/// The widest that a stroke with profile `p` is at one of the points of the profile, as a multiple of its weight.
-/// [`WidthProfile::widest`] can be more than the stroke reaches, as it counts the widest of each side.
-fn widest_point(p: &WidthProfile) -> f64 {
-    let at_points = p.points.iter().map(|&(_, left, right)| (left.max(0.0) + right.max(0.0)) / 2.0);
-    at_points.reduce(f64::max).unwrap_or(1.0)
+/// `st` at least `least` points wide, with arrowheads of the same size as before. With a width profile, the profile is
+/// widened ([`profile_at_least`]). `closed` tells whether the path of the stroke is closed, so that its alignment cuts
+/// one side away. `None` for a stroke that is so wide already, and for one without a width.
+fn at_least(st: &StrokeLayer, least: f64, closed: bool) -> Option<StrokeLayer> {
+    if !(st.width > 0.0 && st.width.is_finite()) {
+        return None;
+    }
+    let width = st.width.max(least);
+    let profile = match st.profile.as_ref().filter(|p| !p.points.is_empty()) {
+        Some(profile) => Some(profile_at_least(profile, st.width / width, least / width, closed && st.align != StrokeAlign::Center)?),
+        None if st.width < least => st.profile.clone(),
+        None => return None,
+    };
+    let head = |end: bool| 100.0 * st.arrow_weight(end) / width;
+    Some(StrokeLayer { width, profile, arrow_scale: (head(false), head(true)), ..st.clone() })
+}
+
+/// Profile `p`, its widths multiplied by `scale`, with a width of at least `need` wherever the stroke has a width: where
+/// a point of the profile has none, the stroke still narrows to nothing. The two sides keep their proportion.
+/// Of a stroke that is cut to one side of its path (`one_side`), each side that has a width is that wide by itself.
+/// `None` for a profile that is so wide already.
+fn profile_at_least(p: &WidthProfile, scale: f64, need: f64, one_side: bool) -> Option<WidthProfile> {
+    let side = |width: f64| if width > 0.0 { width.max(need) } else { width };
+    let wide_enough = |&(t, left, right): &(f64, f64, f64)| if one_side { (t, side(left), side(right)) } else { widened((t, left, right), need) };
+    let smooth = p.smooth_seam();
+    let rejoined = |mut points: Vec<(f64, f64, f64)>| {
+        if smooth {
+            WidthProfile::snap_seam(&mut points);
+        }
+        WidthProfile { points }
+    };
+    let scaled: Vec<(f64, f64, f64)> = p.points.iter().map(|&(t, left, right)| (t, left * scale, right * scale)).collect();
+    let mut changed = scaled.iter().any(|q| wide_enough(q) != *q);
+    let mut profile = if changed { rejoined(scaled.iter().map(wide_enough).collect()) } else { WidthProfile { points: scaled } };
+    if one_side {
+        return changed.then_some(profile);
+    }
+    let mut best = None;
+    let mut best_thin = Vec::new();
+    for round in 0..=MOST_ROUNDS {
+        let (points, thin) = divided(&profile, need);
+        let done = points.len() == profile.points.len() || round == MOST_ROUNDS;
+        if thin > best_thin {
+            best_thin = thin;
+            best = changed.then_some(profile);
+        }
+        if done {
+            break;
+        }
+        profile = rejoined(points);
+        changed = true;
+    }
+    best
+}
+
+/// The width of a stroke at a place where its profile has the widths `left` and `right`.
+fn full_width(left: f64, right: f64) -> f64 {
+    (left.max(0.0) + right.max(0.0)) / 2.0
+}
+
+/// A point of a width profile, widened to `need` where the stroke has a smaller width. Its two sides keep their
+/// proportion.
+fn widened((t, left, right): (f64, f64, f64), need: f64) -> (f64, f64, f64) {
+    let now = full_width(left, right);
+    if now > 0.0 && now < need { (t, left / now * need, right / now * need) } else { (t, left, right) }
+}
+
+/// The points of `p`, with new ones in each span that is narrower than `need` between its points, and the least widths of
+/// those spans in `p`: the smallest first, also those of spans too short to divide, and infinity at the end. Of two
+/// profiles, the one with the greater list is wider where they first differ.
+fn divided(p: &WidthProfile, need: f64) -> (Vec<(f64, f64, f64)>, Vec<f64>) {
+    let mut points = Vec::with_capacity(p.points.len());
+    let mut thin = vec![f64::INFINITY];
+    points.extend(p.points.first());
+    for (&from, &to) in p.points.iter().zip(p.points.iter().skip(1)) {
+        let crossing = (to.1 - from.1) * (to.2 - from.2) < 0.0 && full_width(from.1, from.2) > 0.0 && full_width(to.1, to.2) > 0.0;
+        let span = to.0 - from.0;
+        if crossing && span > 0.0 {
+            let width = narrowest(p, from, to);
+            if width < need * (1.0 - 1e-6) {
+                thin.push(width);
+                if span >= SHORTEST_SPAN {
+                    points.extend((1..SPAN_PARTS).map(|k| {
+                        let t = from.0 + span * f64::from(k) / f64::from(SPAN_PARTS);
+                        let (left, right) = p.at(t);
+                        widened((t, left, right), need * BETWEEN_POINTS)
+                    }));
+                }
+            }
+        }
+        points.push(to);
+    }
+    thin.sort_unstable_by(f64::total_cmp);
+    (points, thin)
+}
+
+/// The least width in a span, checking where the clamped sum turns or a side crosses zero.
+fn narrowest(p: &WidthProfile, from: (f64, f64, f64), to: (f64, f64, f64)) -> f64 {
+    let at = |part: f64| p.at(from.0 + (to.0 - from.0) * part);
+    let b = at(1.0 / 3.0);
+    let c = at(2.0 / 3.0);
+    let cubic = |a: f64, b: f64, c: f64, d: f64| {
+        let f1 = (-11.0 * a + 18.0 * b - 9.0 * c + 2.0 * d) / 2.0;
+        let f2 = (18.0 * a - 45.0 * b + 36.0 * c - 9.0 * d) / 2.0;
+        let f3 = (-9.0 * a + 27.0 * b - 27.0 * c + 9.0 * d) / 2.0;
+        [a, f1, f2, f3]
+    };
+    let left = cubic(from.1, b.0, c.0, to.1);
+    let right = cubic(from.2, b.1, c.1, to.2);
+    let sum: [f64; 4] = std::array::from_fn(|i| left[i] + right[i]);
+    let turns = [sum, left, right].into_iter().flat_map(|[_, b, c, d]| kurbo::common::solve_quadratic(b, 2.0 * c, 3.0 * d));
+    let zeros = [left, right].into_iter().flat_map(|[a, b, c, d]| kurbo::common::solve_cubic(a, b, c, d));
+    let value = |[a, b, c, d]: [f64; 4], u: f64| a + u * (b + u * (c + u * d));
+    let ends = full_width(from.1, from.2).min(full_width(to.1, to.2));
+    turns.chain(zeros).filter(|&u| 0.0 < u && u < 1.0).map(|u| full_width(value(left, u), value(right, u))).fold(ends, f64::min)
 }
 
 /// The area that `parts` cover together, and its fill rule. `None` for no parts, and for parts too
@@ -373,6 +478,8 @@ pub(crate) struct Scene<'a> {
     clips: bool,
     /// The writer outlines plain strokes at a minimum device width (PICT).
     outline_pen: bool,
+    /// The size in points of the device units that the writer rounds the points of a path to, if it rounds them.
+    unit: Option<f64>,
     /// For a writer that can invert what is below a path ([`Op::Invert`]): its device units, which the document
     /// is mapped to.
     inverts: Option<Device>,
@@ -390,6 +497,8 @@ pub(crate) struct Scene<'a> {
     /// to invert ([`Self::widened`]). It counts repeated warnings and excludes clipping warnings. Clip operations
     /// record the clipping.
     changes: usize,
+    /// How many strokes were written wider than they are ([`Self::widened`]).
+    widened_strokes: usize,
     /// Decoded images by key, the color they are written in ([`ImageColor::key`]), if a fill gives
     /// them one, and whether they show through the CMYK profile they embed (`None`: can't be
     /// decoded, left out).
@@ -450,6 +559,7 @@ impl<'a> Scene<'a> {
             drawn_space: Affine::IDENTITY,
             clips,
             outline_pen: false,
+            unit: None,
             inverts: None,
             ops: vec![],
             backdrop: Backdrop::default(),
@@ -457,6 +567,7 @@ impl<'a> Scene<'a> {
             inverting: false,
             warnings: vec![],
             changes: 0,
+            widened_strokes: 0,
             images: HashMap::new(),
             brushes: Default::default(),
             brush_effects: if clips { Default::default() } else { vectorcraft_effects::BrushArtBaker::with_unclipped_slices() },
@@ -496,14 +607,21 @@ impl<'a> Scene<'a> {
         self
     }
 
+    /// The scene for a writer that rounds the points of a path to device units, `units` a point. A stroke that is
+    /// written as its filled outline is at least [`LEAST_WIDTH`] of them wide ([`Self::widened`]).
+    pub fn with_units(mut self, units: f64) -> Self {
+        self.unit = Some(1.0 / units);
+        self
+    }
+
     /// The scene for a writer that can invert what is below a path ([`Op::Invert`]) and rounds the points of a
-    /// path to device units, `units` a point, counted from the top left corner of the region. The writer limits
-    /// each coordinate to `most` units on either side of that corner. The scene has the clips of the art
+    /// path to device units ([`Self::with_units`]), counted from the top left corner of the region. The writer
+    /// limits each coordinate to `most` units on either side of that corner. The scene has the clips of the art
     /// ([`Op::Clip`]) for a writer that doesn't clip too.
     pub fn with_inversions(mut self, units: f64, most: f64) -> Self {
         let to_dev = Affine::scale(units) * Affine::translate(-self.region.origin().to_vec2());
         self.inverts = Some(Device { unit: 1.0 / units, to_dev, most });
-        self
+        self.with_units(units)
     }
 
     /// The scene with `px` pixels of gradient images to write in place of [`MAX_GRADIENT_PIXELS`].
@@ -1150,7 +1268,7 @@ impl<'a> Scene<'a> {
             self.warn(BLENDING);
         }
         self.check_opacity(opacity * found.opacity);
-        self.paint(Op::Fill { path: bp.clone(), rule, rgb, paint: Some(found.paint), wide: None });
+        self.paint(Op::Fill { path: bp.clone(), rule, rgb, paint: Some(found.paint) });
     }
 
     /// Whether the file has room for `count` tiles of `def`, placed by `paint_xf`
@@ -1199,6 +1317,7 @@ impl<'a> Scene<'a> {
         let (first, whole, left, work, gradient_px, warned, painted) =
             (self.ops.len(), self.whole_tiles, self.tiles_left, self.tile_work.left(), self.gradient_px_left, self.warnings.len(), self.painted);
         let (symbol_nodes, symbols_left_out, changes) = (self.symbol_nodes, self.symbols_left_out, self.changes);
+        let widened = self.widened_strokes;
         self.whole_tiles = true;
         let mut chunks = Vec::new();
         let (_, fallback) = stroke::without_lobe_fallback(|| {
@@ -1210,7 +1329,8 @@ impl<'a> Scene<'a> {
             })
         });
         self.whole_tiles = whole;
-        if self.symbols_left_out == symbols_left_out && merge_tiles(&mut self.ops, &chunks) {
+        let apart = self.widened_strokes == widened || !self.overlaps_next_tile(def, tiles, &chunks);
+        if apart && self.symbols_left_out == symbols_left_out && merge_tiles(&mut self.ops, &chunks) {
             if fallback {
                 stroke::note_lobe_fallback();
             }
@@ -1226,6 +1346,18 @@ impl<'a> Scene<'a> {
         self.painted = painted;
         tiles.iter().for_each(|m| self.tile(def, *m));
         false
+    }
+
+    /// Does a fill of the tiles of `def`, placed by `tiles` and written from each start in `chunks`, reach past its tile
+    /// where the order of the tiles shows? It does not show in tiles that hold one fill each.
+    fn overlaps_next_tile(&self, def: &PatternDef, tiles: &[Affine], chunks: &[usize]) -> bool {
+        let tile = def.tile.inflate(INSIDE_TOL, INSIDE_TOL);
+        let ends = chunks.iter().skip(1).copied().chain([self.ops.len()]);
+        tiles.iter().zip(chunks.iter().copied().zip(ends)).any(|(m, (start, end))| {
+            let back = m.inverse();
+            let past = |op: &Op| matches!(op, Op::Fill { path, .. } if !tile.contains_rect((back * path).bounding_box()));
+            end - start > 1 && self.ops.get(start..end).is_some_and(|ops| ops.iter().any(past))
+        })
     }
 
     /// Write one tile of the pattern `def`. Its art is drawn in the space it is stored in and what that
@@ -1248,7 +1380,7 @@ impl<'a> Scene<'a> {
     fn flat_fill(&mut self, bp: &BezPath, rule: FillRule, paint: &Paint, opacity: f32) {
         let Some(rgb) = self.flat(paint) else { return };
         self.check_opacity(opacity);
-        self.paint(Op::Fill { path: bp.clone(), rule, rgb, paint: solid(paint), wide: None });
+        self.paint(Op::Fill { path: bp.clone(), rule, rgb, paint: solid(paint) });
     }
 
     /// One colour for a paint: a solid colour or the average of a gradient's stops. `None` for no
@@ -1345,24 +1477,25 @@ impl<'a> Scene<'a> {
         true
     }
 
-    /// Stroke `st` as it is inverted, when its outline is filled and too thin to show so: a white stroke that may be
-    /// inverted is at least [`LEAST_INVERTED`] device units wide at its widest point. In a tile that is stretched or
-    /// slanted, a thinner one has no one width on the page. It counts as a change, so it is not inverted.
-    fn widened(&mut self, st: &StrokeLayer) -> Option<StrokeLayer> {
-        let device = self.inverts.filter(|_| self.inverting && matches!(st.paint, Paint::Solid { .. }))?;
-        let least = LEAST_INVERTED * device.unit;
-        let widest = st.profile.as_ref().map_or(1.0, widest_point);
+    /// Stroke `st` as its filled outline is written, when it is too thin for that: the outline is at least
+    /// [`LEAST_WIDTH`] device units wide ([`at_least`]), because the writer could round both sides of a thinner one
+    /// to the same points. In a tile that is stretched or slanted, a stroke has no one width on the page. One that is
+    /// too thin there keeps its width, and a white one that may be inverted counts as a change, so it is not inverted.
+    /// `closed` is as in [`at_least`].
+    fn widened(&mut self, st: &StrokeLayer, closed: bool) -> Option<StrokeLayer> {
+        let least = LEAST_WIDTH * self.unit?;
+        if let Some(scale) = stroke::placed_width_scale(self.placed) {
+            let wide = at_least(st, least / scale, closed);
+            self.widened_strokes += usize::from(wide.is_some());
+            return wide;
+        }
         // The least that the tile widens a stroke in any direction.
         let scale = self.placed.determinant().abs() / max_stretch(self.placed);
-        let too_thin = widest > 0.0 && st.width * widest * scale < least;
-        if !too_thin || self.flat(&st.paint) != Some(WHITE) {
-            return None;
-        }
-        let Some(scale) = stroke::placed_width_scale(self.placed) else {
+        let may_invert = self.inverts.is_some() && self.inverting && matches!(st.paint, Paint::Solid { .. });
+        if may_invert && at_least(st, least / scale, closed).is_some() && self.flat(&st.paint) == Some(WHITE) {
             self.changes += 1;
-            return None;
-        };
-        Some(StrokeLayer { width: least / (widest * scale), ..st.clone() })
+        }
+        None
     }
 
     fn stroke(&mut self, bp: &BezPath, rule: FillRule, st: &StrokeLayer, bounds: Rect) {
@@ -1378,18 +1511,11 @@ impl<'a> Scene<'a> {
         let round = stroke::placed_width_scale(self.placed).is_some();
         let plain = round && if self.outline_pen { stroke::is_plain(st) } else { stroke::is_plain_along_placed(bp, st, self.placed) };
         if !plain || !flat_paint {
-            let placed = self.placed;
-            let outline = |st: &StrokeLayer| stroke::outline_region_placed(&PathData::from_bezpath(bp), rule, st, placed).to_bezpath();
-            let region = outline(st);
+            let widened = self.widened(st, stroke::is_closed(bp));
+            let outlined = widened.as_ref().unwrap_or(st);
+            let region = stroke::outline_region_placed(&PathData::from_bezpath(bp), rule, outlined, self.placed).to_bezpath();
             if !region.elements().is_empty() || !stroke::is_plain(st) || !flat_paint {
-                let at = self.ops.len();
                 self.fill(&region, FillRule::NonZero, &st.paint, st.opacity, st.paint_bounds(bounds));
-                if let Some(widened) = self.widened(st)
-                    && let Some(Op::Fill { wide, .. }) = self.ops.get_mut(at)
-                {
-                    let (path, lobes) = stroke::without_lobe_fallback(|| stroke::with_lobe_fallback(|| outline(&widened)));
-                    *wide = Some(Wide { path, lobes });
-                }
                 return;
             }
             self.warn(STROKE_PEN);
@@ -1605,9 +1731,7 @@ fn painted_bounds(n: &Node) -> Option<Rect> {
 /// end) with fewer shapes, when every tile drew the same plain fills: each tile's clip is left out
 /// where what it clips lies inside it already, then the n-th fill of every tile becomes one path.
 /// The tiles don't overlap ([`tiles_apart`]), so the picture is the same. The outline of each tile is
-/// dropped once it is in its merged path. The outlines to invert ([`Wide`]) are merged the same way, and
-/// one can reach past the clip by about a device unit. → whether they merged; `ops` is unchanged when they
-/// did not.
+/// dropped once it is in its merged path. → whether they merged; `ops` is unchanged when they did not.
 fn merge_tiles(ops: &mut Vec<Op>, starts: &[usize]) -> bool {
     let Some(&first) = starts.first() else { return false };
     let ends = starts.iter().skip(1).copied().chain([ops.len()]);
@@ -1620,7 +1744,7 @@ fn merge_tiles(ops: &mut Vec<Op>, starts: &[usize]) -> bool {
         }
     }
     let look = |at: usize| match ops.get(at) {
-        Some(Op::Fill { rule, rgb, wide, .. }) => Some((*rule, *rgb, wide.is_some())),
+        Some(Op::Fill { rule, rgb, .. }) => Some((*rule, *rgb)),
         _ => None,
     };
     let Some((shape, rest)) = tiles.split_first() else { return false };
@@ -1631,17 +1755,11 @@ fn merge_tiles(ops: &mut Vec<Op>, starts: &[usize]) -> bool {
     let mut merged: Vec<Op> = Vec::with_capacity(shape.len());
     for tile in tiles {
         for (k, op) in ops.get_mut(tile).into_iter().flatten().enumerate() {
-            let Op::Fill { path, rule, rgb, wide, .. } = op else { continue };
-            let (path, wide) = (std::mem::take(path), wide.take());
+            let Op::Fill { path, rule, rgb, .. } = op else { continue };
+            let path = std::mem::take(path);
             match merged.get_mut(k) {
-                Some(Op::Fill { path: all, wide: all_wide, .. }) => {
-                    all.extend(path);
-                    if let (Some(all), Some(wide)) = (all_wide, wide) {
-                        all.path.extend(wide.path);
-                        all.lobes |= wide.lobes;
-                    }
-                }
-                _ => merged.push(Op::Fill { path, rule: *rule, rgb: *rgb, paint: None, wide }),
+                Some(Op::Fill { path: all, .. }) => all.extend(path),
+                _ => merged.push(Op::Fill { path, rule: *rule, rgb: *rgb, paint: None }),
             }
         }
     }
@@ -1826,21 +1944,11 @@ mod merge_tests {
     #[test]
     fn a_clip_that_cuts_its_fill_is_kept() {
         let clip = Op::Clip { path: poly(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]), rule: FillRule::NonZero };
-        let past = Op::Fill {
-            path: poly(&[(0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (0.0, 10.0)]),
-            rule: FillRule::NonZero,
-            rgb: [255, 0, 0],
-            paint: None,
-            wide: None,
-        };
+        let past =
+            Op::Fill { path: poly(&[(0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (0.0, 10.0)]), rule: FillRule::NonZero, rgb: [255, 0, 0], paint: None };
         assert!(plain_fills(&[clip.clone(), past, Op::Unclip]).is_none());
-        let within = Op::Fill {
-            path: poly(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]),
-            rule: FillRule::NonZero,
-            rgb: [255, 0, 0],
-            paint: None,
-            wide: None,
-        };
+        let within =
+            Op::Fill { path: poly(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]), rule: FillRule::NonZero, rgb: [255, 0, 0], paint: None };
         assert_eq!(plain_fills(&[clip, within, Op::Unclip]), Some(1..2));
     }
 
@@ -1849,7 +1957,7 @@ mod merge_tests {
     #[test]
     fn tiles_merge_without_a_copy_of_their_outlines() {
         let square = |x: f64| poly(&[(x, 0.0), (x + 10.0, 0.0), (x + 10.0, 10.0), (x, 10.0)]);
-        let fill = |x: f64, red: u8| Op::Fill { path: square(x), rule: FillRule::NonZero, rgb: [red, 0, 0], paint: None, wide: None };
+        let fill = |x: f64, red: u8| Op::Fill { path: square(x), rule: FillRule::NonZero, rgb: [red, 0, 0], paint: None };
         let clip = |x: f64| Op::Clip { path: square(x), rule: FillRule::NonZero };
         let paths = |ops: &[Op]| -> Vec<BezPath> {
             let path = |op: &Op| if let Op::Fill { path, .. } = op { Some(path.clone()) } else { None };
@@ -1869,7 +1977,7 @@ mod merge_tests {
         assert_eq!(outline(&one), before, "the outline is the same memory");
 
         // Another color, another fill rule and another number of fills.
-        let even_odd = Op::Fill { path: square(20.0), rule: FillRule::EvenOdd, rgb: [1, 0, 0], paint: None, wide: None };
+        let even_odd = Op::Fill { path: square(20.0), rule: FillRule::EvenOdd, rgb: [1, 0, 0], paint: None };
         for second in [vec![fill(20.0, 2)], vec![even_odd], vec![fill(20.0, 1), fill(40.0, 1)]] {
             let mut mixed = vec![fill(0.0, 1)];
             mixed.extend(second);
@@ -1878,44 +1986,171 @@ mod merge_tests {
             assert_eq!(paths(&mixed), before);
         }
     }
+}
 
-    /// The outlines to invert of tiles that merge are merged too, and one that kept its lobes counts for all.
-    /// A tile with such an outline and one without do not merge.
+#[cfg(test)]
+mod least_width_tests {
+    use super::*;
+
+    /// A stroke gets the least width, with a profile at each point that has a width. Its sides keep their
+    /// proportion, and a point without a width stays without one. Any other stroke is left as it is.
     #[test]
-    fn tiles_merge_with_their_outlines_to_invert() {
-        let square = |x: f64, side: f64| poly(&[(x, 0.0), (x + side, 0.0), (x + side, side), (x, side)]);
-        let thin = |x: f64, lobes: Option<bool>| {
-            let wide = lobes.map(|lobes| Wide { path: square(x, 2.0), lobes });
-            Op::Fill { path: square(x, 1.0), rule: FillRule::NonZero, rgb: WHITE, paint: None, wide }
-        };
-        for lobes in [[false, false], [false, true], [true, false]] {
-            let mut ops = vec![thin(0.0, Some(lobes[0])), thin(20.0, Some(lobes[1]))];
-            assert!(merge_tiles(&mut ops, &[0, 1]));
-            let [Op::Fill { path, wide: Some(wide), .. }] = ops.as_slice() else { panic!("{ops:?}") };
-            let both = |side: f64| -> BezPath { square(0.0, side).into_iter().chain(square(20.0, side)).collect() };
-            assert_eq!((path, &wide.path, wide.lobes), (&both(1.0), &both(2.0), lobes.contains(&true)));
+    fn a_stroke_is_widened_where_it_is_too_thin() {
+        // The positions and the widths left and right of the path, in points, before and after.
+        type Widths = &'static [(f64, f64, f64)];
+        let rows: [(f64, Widths, Option<Widths>); _] = [
+            (1e-310, &[(0.0, 0.0, 0.0), (1.0, 1.0, 1.0)], Some(&[(0.0, 0.0, 0.0), (1.0, 1.0, 1.0)])),
+            (0.5, &[], Some(&[])),
+            (2.0, &[], None),
+            (3.0, &[], None),
+            (0.0, &[], None),
+            (0.5, &[(0.0, 1.0, 1.0), (1.0, 0.5, 0.5)], Some(&[(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)])),
+            (0.5, &[(0.0, 1.0, 0.0), (1.0, 0.25, 0.75)], Some(&[(0.0, 2.0, 0.0), (1.0, 0.5, 1.5)])),
+            (10.0, &[(0.0, 1.0, 1.0), (1.0, 0.1, 0.0)], Some(&[(0.0, 5.0, 5.0), (1.0, 2.0, 0.0)])),
+            (10.0, &[(0.0, 0.0, 0.0), (0.5, 0.05, 0.05), (1.0, 1.0, 1.0)], Some(&[(0.0, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 5.0, 5.0)])),
+            (10.0, &[(0.0, 0.0, 0.0), (1.0, 1.0, 1.0)], None),
+        ];
+        for (width, profile, want) in rows {
+            let mut st = StrokeLayer::new(Paint::None, width);
+            st.profile = (!profile.is_empty()).then(|| WidthProfile { points: profile.to_vec() });
+            let got = at_least(&st, 2.0, false);
+            assert_eq!(got.is_some(), want.is_some(), "{width}, {profile:?}: {got:?}");
+            let (Some(got), Some(want)) = (got, want) else { continue };
+            let half = got.width / 2.0;
+            let sides: Vec<_> = got.profile.iter().flat_map(|p| &p.points).map(|&(t, left, right)| (t, left * half, right * half)).collect();
+            let near = |a: &(f64, f64, f64), b: &(f64, f64, f64)| a.0 == b.0 && (a.1 - b.1).abs() < 1e-9 && (a.2 - b.2).abs() < 1e-9;
+            assert!(
+                got.width >= 2.0 && sides.len() == want.len() && sides.iter().zip(want).all(|(a, b)| near(a, b)),
+                "{width}, {profile:?}: {got:?}"
+            );
         }
-        let mut mixed = vec![thin(0.0, Some(false)), thin(20.0, None)];
-        assert!(!merge_tiles(&mut mixed, &[0, 1]) && mixed.len() == 2, "{mixed:?}");
     }
 
-    /// An inversion by an outline that kept its lobes reports them. A stroke that stays white is not drawn by that
-    /// outline.
+    fn profiled(width: f64, points: &[(f64, f64, f64)]) -> StrokeLayer {
+        let profile = Some(WidthProfile { points: points.to_vec() });
+        StrokeLayer { profile, ..StrokeLayer::new(Paint::None, width) }
+    }
+
+    /// Alignment cuts one side of a stroke along a closed path away, so each side with a width gets the least width.
+    /// Along an open path both sides are drawn.
     #[test]
-    fn the_lobes_of_an_outline_to_invert_are_reported_with_its_inversion() {
-        let doc = Document::new_with_mode(100.0, 100.0, ColorMode::Rgb);
-        let square = |from: f64, side: f64| poly(&[(from, from), (from + side, from), (from + side, from + side), (from, from + side)]);
-        for (below, lobes) in [(true, true), (true, false), (false, true)] {
-            let mut scene = Scene::new(&doc, doc.artboards[0].rect, true).with_inversions(16.0, f64::INFINITY);
-            if below {
-                scene.ops.push(Op::Fill { path: square(0.0, 100.0), rule: FillRule::NonZero, rgb: [255, 0, 0], paint: None, wide: None });
-            }
-            let first = scene.ops.len();
-            let wide = Some(Wide { path: square(40.0, 2.0), lobes });
-            scene.ops.push(Op::Fill { path: square(40.0, 1.0), rule: FillRule::NonZero, rgb: WHITE, paint: None, wide });
-            let ((), reported) = stroke::with_lobe_fallback(|| scene.blend(BlendMode::Difference, first, 0));
-            let inverted = matches!(scene.ops.last(), Some(Op::Invert { path, .. }) if *path == square(40.0, 2.0));
-            assert_eq!((inverted, reported), (below, below && lobes), "{below}, {lobes}: {:?}", scene.ops);
+    fn each_side_of_an_aligned_stroke_is_wide_enough() {
+        for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+            let st = StrokeLayer { align, ..profiled(2.0, &[(0.0, 3.0, 0.1), (1.0, 0.0, 3.0)]) };
+            let got = at_least(&st, 2.0, true).and_then(|st| st.profile).expect("a wider profile");
+            assert_eq!(got.points, [(0.0, 3.0, 1.0), (1.0, 0.0, 3.0)], "{align:?}");
+            assert_eq!(at_least(&st, 2.0, false), None, "{align:?}");
+        }
+    }
+
+    /// One side narrows before the other one widens, so the stroke is thinner between two points than at both.
+    #[test]
+    fn a_stroke_is_wide_enough_between_the_points_of_its_profile() {
+        let profiles: [&[(f64, f64, f64)]; 4] = [
+            &[(0.0, 5.0, 0.1), (0.33, 1.9, 0.1), (0.67, 0.1, 1.9), (1.0, 0.1, 5.0)],
+            // New points in the second span make the third one too thin.
+            &[(0.0, 4.0, 5.0), (1.0 / 3.0, 0.25, 0.5), (2.0 / 3.0, 0.75, 0.125), (1.0, 0.25, 1.0)],
+            // Too thin in a short part of the first span.
+            &[(0.0, 10.0, 1.0), (0.5, 0.25, 1.5), (1.0, 10.0, 6.0)],
+            &[(0.0, 4.625, 4.25), (0.5, -3.125, 3.25), (1.0, 4.75, -0.75)],
+        ];
+        // The part of the path that the points are on.
+        for (points, part) in profiles.into_iter().flat_map(|points| [(points, 1.0), (points, 1e-4)]) {
+            let at = |t: f64| 0.5 + (t - 0.5) * part;
+            let st = profiled(2.0, &points.iter().map(|&(t, left, right)| (at(t), left, right)).collect::<Vec<_>>());
+            let thinnest = |st: &StrokeLayer| {
+                let profile = st.profile.as_ref().unwrap();
+                let widths =
+                    (0..=2000).map(|i| profile.at(at(f64::from(i) / 2000.0))).map(|(left, right)| (left.max(0.0) + right.max(0.0)) / 2.0 * st.width);
+                widths.fold(f64::INFINITY, f64::min)
+            };
+            assert!(thinnest(&st) < 1.8, "{part}, {points:?}: {}", thinnest(&st));
+            let got = at_least(&st, 2.0, false).expect("a wider stroke");
+            assert!((1.9999..2.2).contains(&thinnest(&got)), "{part}, {points:?}: {}", thinnest(&got));
+        }
+    }
+
+    #[test]
+    fn subdividing_a_width_profile_does_not_deepen_its_thinnest_pinch() {
+        let profile = WidthProfile {
+            points: vec![
+                (0.500002, 0.85, 0.44),
+                (0.500020, 0.02, 1.33),
+                (0.500044, 0.89, 1.12),
+                (0.500071, 0.74, 1.06),
+                (0.500122, 0.44, 1.44),
+                (0.500134, 0.07, 0.31),
+            ],
+        };
+        let need = 1.0;
+        let before = WidthProfile { points: profile.points.iter().map(|&point| widened(point, need)).collect() };
+        let after = profile_at_least(&profile, 1.0, need, false).expect("a wider profile");
+        let thinnest = |p: &WidthProfile| {
+            profile
+                .points
+                .windows(2)
+                .flat_map(|span| {
+                    let (lo, hi) = (span[0].0, span[1].0);
+                    (0..=2000).map(move |i| p.at(lo + (hi - lo) * f64::from(i) / 2000.0))
+                })
+                .map(|(left, right)| full_width(left, right))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let (before, after) = (thinnest(&before), thinnest(&after));
+        assert!(after >= before - 1e-6, "{before} before subdivision, {after} after");
+    }
+
+    /// A thin place in a span that is too short to divide stays. The thin place in a long span beside it is widened.
+    #[test]
+    fn a_pinch_too_short_to_widen_leaves_the_others_widened() {
+        let points = vec![(0.0, 2.0, 0.0), (0.00001, 0.0, 2.0), (0.00002, 2.0, 8.0), (0.00002, 2.0, 0.0), (0.5, 0.0, 2.0), (1.0, 2.0, 3.0)];
+        let given = WidthProfile { points };
+        let thinnest = |p: &WidthProfile| {
+            let widths = (0..=2000).map(|i| p.at(0.00002 + (0.5 - 0.00002) * f64::from(i) / 2000.0)).map(|(left, right)| full_width(left, right));
+            widths.fold(f64::INFINITY, f64::min)
+        };
+        assert!(thinnest(&given) < 0.95, "{}", thinnest(&given));
+        let got = profile_at_least(&given, 1.0, 1.0, false).expect("a wider profile");
+        assert!(thinnest(&got) > 0.9999, "{}", thinnest(&got));
+    }
+
+    /// A round that widens one span and makes the one beside it thinner than that was is not taken.
+    #[test]
+    fn a_span_is_not_widened_when_that_makes_the_next_one_thinner() {
+        let points = [
+            (0.0, 2.0, 0.0),
+            (1.0, 0.0, 2.0),
+            (2.0, 2.0, 8.0),
+            (2.0, 0.0, 2.0),
+            (3.0, 0.0, 2.0),
+            (4.0, 1.75, 0.25),
+            (7.0, 2.0, 0.0),
+            (11.0, 3.0, 0.0),
+        ];
+        let given = WidthProfile { points: points.iter().map(|&(t, left, right)| (t * 1e-5, left, right)).collect() };
+        let thin = |p: &WidthProfile| divided(p, 1.0).1;
+        let got = profile_at_least(&given, 1.0, 1.0, false).unwrap_or_else(|| given.clone());
+        assert!(thin(&got) >= thin(&given), "{:?} before, {:?} after", thin(&given), thin(&got));
+    }
+
+    /// A closed profile that runs on across its seam still does once one of its points is widened.
+    #[test]
+    fn a_widened_profile_keeps_its_smooth_seam() {
+        let mut points = vec![(0.0, 1.0, 1.0), (0.25, 3.0, 3.0), (0.75, 0.2, 0.2), (1.0, 1.0, 1.0)];
+        WidthProfile::snap_seam(&mut points);
+        let st = profiled(2.0, &points);
+        assert!(st.profile.as_ref().unwrap().smooth_seam());
+        let got = at_least(&st, 2.0, true).and_then(|st| st.profile).expect("a wider profile");
+        assert!(got.smooth_seam() && got.points[2] == (0.75, 1.0, 1.0), "{got:?}");
+    }
+
+    /// The arrowheads of a stroke that is widened keep their size, also one at the least weight of a head.
+    #[test]
+    fn a_widened_stroke_keeps_its_arrowheads() {
+        let st = StrokeLayer { arrow_scale: (1000.0, 100.0), ..StrokeLayer::new(Paint::None, 0.03) };
+        let got = at_least(&st, 0.5, false).expect("a wider stroke");
+        for (end, weight) in [(false, 0.3), (true, StrokeLayer::LEAST_ARROW_WEIGHT)] {
+            assert!((got.arrow_weight(end) - weight).abs() < 1e-9, "{end}: {}", got.arrow_weight(end));
         }
     }
 }
