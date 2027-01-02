@@ -298,6 +298,52 @@ fn the_end_of_the_session_takes_back_what_a_run_did_before_it_writes_the_copies(
     }
 }
 
+/// An app whose document has a path and an SVG Source draft that moves the path's end, with a run that holds the document
+/// and has drawn in it → also the document's node count before the run.
+fn drawing_over_a_draft(id: &str) -> (VectorcraftApp, Arc<ManualJobs>, usize) {
+    let mut app = app();
+    let jobs = hold_jobs(&mut app);
+    app.run("path.create", json!({"d": "M10 10 L50 10"})).unwrap();
+    crate::panels::svg_source::stage_draft_for_test(&mut app, |source| source.replace("L50 10", "L70 10"));
+    let nodes = app.session.doc().unwrap().doc.node_count();
+    install_calling(&mut app, id, "shape.rectangle", "{}", TRIANGLE);
+    plugin_runs::start(&mut app, json!({"id": id})).unwrap();
+    assert!(plugin_runs::holds_documents(&app));
+    app.session.plugin_call("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+    assert_eq!(app.session.doc().unwrap().doc.node_count(), nodes + 1, "the run drew");
+    (app, jobs, nodes)
+}
+
+/// The recovery copy of the document that a run changed holds the document's SVG Source draft, without what the run drew.
+#[test]
+fn the_end_of_the_session_keeps_the_draft_of_the_document_that_a_run_changed() {
+    use vectorcraft_engine::cmd::recovery::{MemoryStore, RecoveryStore as _};
+    for closes in [true, false] {
+        let (mut app, _jobs, nodes) = drawing_over_a_draft("test.ui.calling.sessiondraft");
+        let store = Arc::new(MemoryStore::default());
+        app.session.recovery.set_store(store.clone());
+
+        app.session_ends(closes);
+        assert_eq!(app.quits(), closes);
+        let names = store.list().unwrap();
+        let copies = names.iter().filter(|n| n.ends_with(".vectorcraft")).map(|n| vectorcraft_format::load(&store.read(n).unwrap()).unwrap());
+        let copies: Vec<_> = copies.map(|doc| (vectorcraft_svg::source::project(&doc).source.contains("L70 10"), doc.node_count())).collect();
+        assert_eq!(copies, [(true, nodes)], "closes: {closes}");
+    }
+}
+
+/// An SVG Source draft typed before a run still applies to its document after the run is canceled.
+#[test]
+fn a_canceled_run_leaves_the_draft_of_its_document() {
+    let (mut app, _jobs, nodes) = drawing_over_a_draft("test.ui.calling.canceldraft");
+    app.run("plugin.cancelRuns", json!({})).unwrap();
+    plugin_runs::poll(&mut app);
+    assert!(!plugin_runs::holds_documents(&app));
+    assert_eq!(crate::panels::svg_source::prepare_for_save(&mut app, |_| Ok(())).unwrap(), None);
+    let doc = &app.session.doc().unwrap().doc;
+    assert_eq!((vectorcraft_svg::source::project(doc).source.contains("L70 10"), doc.node_count()), (true, nodes));
+}
+
 /// Only the run that holds the documents ends when they are released. The output of another run still applies.
 #[test]
 fn releasing_the_documents_leaves_the_other_runs() {

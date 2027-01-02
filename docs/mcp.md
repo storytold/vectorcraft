@@ -24485,7 +24485,7 @@ numbers of the others. Some cells keep their text although the file marks them a
 cell, those of a row that has more or fewer cells than definitions (`\cellx`) or that the file doesn't end, a row's
 cells past the first 1,024, and those of tables nested more than 64 deep. The two limits are VectorCraft's own. A
 deleted cell in a row with more or fewer cells than definitions keeps its text too, with a warning when the row places
-any text, note or cell.
+any text, note or cell. A note, header or footer without text is left out, and its rows give no such warning.
 The file's 8-bit text (its bytes and `\'hh` escapes) is read in the code page of the font it is set in, which
 the font table names with `\cpg` or `\fcharset`, or else in the document's (`\ansicpg`, or the page of `\ansi`, `\mac`,
 `\pc` or `\pca`). The code pages read are 874 and 1250 to 1258 (Windows), 437, 737, 850, 852, 857 and 866 (DOS), 10000

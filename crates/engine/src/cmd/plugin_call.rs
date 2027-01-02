@@ -689,6 +689,11 @@ impl Transaction {
         Ok(Transaction { own, saved, start, active, trace })
     }
 
+    /// The open documents as they were when it began.
+    pub(crate) fn start(&self) -> &[crate::DocState] {
+        &self.start
+    }
+
     /// Ends it with `r`, what was done in it: kept as one undo step when it succeeded, else every
     /// document and the session state go back to how they were when it began → `r`.
     pub(crate) fn end(self, s: &mut Session, r: Result<Value>) -> Result<Value> {

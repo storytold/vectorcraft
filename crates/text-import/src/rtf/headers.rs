@@ -199,7 +199,6 @@ impl Reader {
             self.nested_notes |= r.nested_notes;
             self.nested_headers |= r.nested_headers;
             self.revisions |= r.revisions;
-            self.cells.kept_deleted |= r.cells.kept_deleted;
             self.unstored |= r.unstored;
             self.fields_left_out |= r.fields_left_out;
             if r.full {
@@ -209,8 +208,11 @@ impl Reader {
                 self.lists.end_header(&lists);
                 return out;
             }
-            let numbered = r.counts != NO_NOTES.0;
-            add_once(&mut placed, r.content(&same), || {
+            let (numbered, kept_deleted) = (r.counts != NO_NOTES.0, r.cells.kept_deleted);
+            let content = r.content(&same);
+            // A blank one is left out, and its deleted cells with it.
+            self.cells.kept_deleted |= kept_deleted && !content.is_empty();
+            add_once(&mut placed, content, || {
                 numbered.then(|| {
                     let r = self.header(bytes, &h, (self.counts, self.numbers));
                     (self.counts, self.numbers) = (r.counts, r.numbers);

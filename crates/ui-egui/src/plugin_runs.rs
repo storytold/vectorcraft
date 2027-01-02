@@ -60,6 +60,7 @@ use vectorcraft_plugins::{TIME_BUDGET, permissions, registry};
 use crate::VectorcraftApp;
 use crate::dialogs::missing_fonts;
 use crate::export_progress;
+use crate::panels::svg_source;
 
 /// What a run's thread hands back: the run, and its output or why it has none.
 type Done = (FilterRun, Result<Vec<u8>, String>);
@@ -973,10 +974,18 @@ fn poll_worker(app: &mut VectorcraftApp, i: usize) -> Option<Ended> {
     }
 }
 
+/// Ends run `r` as [`end_worker`] does. The SVG Source drafts of the documents that it puts back as they were can still
+/// be applied.
+fn finish_worker(app: &mut VectorcraftApp, r: Running, out: Option<Result<Vec<u8>, String>>) {
+    let drafts = svg_source::drafts_before_run(app);
+    end_worker(app, r, out);
+    svg_source::keep_drafts(app, drafts);
+}
+
 /// Applies the output of run `r`, which ran in a worker or held the documents on a thread, as [`finish`]
 /// does any other thread's: through its command, in the undo step the session holds for a filter that
 /// calls commands. `None`: it stopped because its document or its plug-in changed.
-fn finish_worker(app: &mut VectorcraftApp, r: Running, out: Option<Result<Vec<u8>, String>>) {
+fn end_worker(app: &mut VectorcraftApp, r: Running, out: Option<Result<Vec<u8>, String>>) {
     let (output, why) = match out.transpose() {
         Ok(output) => (output, None),
         Err(e) => (None, Some(e)),
