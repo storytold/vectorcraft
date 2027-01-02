@@ -402,7 +402,7 @@ pub(crate) fn points_for(word: &str, opts: &HyphenationOptions, language: Langua
 
 /// An apostrophe, a single closing quotation mark, the modifier letter apostrophe (U+02BC) or a
 /// Greek psili by itself (U+1FBF), which the bundled Greek patterns name as an elision mark.
-fn is_apostrophe(c: char) -> bool {
+pub(crate) fn is_apostrophe(c: char) -> bool {
     matches!(c, '\'' | '’' | 'ʼ' | '\u{1fbf}')
 }
 

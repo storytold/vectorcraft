@@ -287,11 +287,15 @@ impl Key {
     }
     fn same(&self, o: &Key) -> bool {
         let ptrs = |a: &[Arc<Node>], b: &[Arc<Node>]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y));
-        let puppet = match (&self.puppet, &o.puppet) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (a, b) => a.is_none() && b.is_none(),
-        };
-        self.ids == o.ids && ptrs(&self.nodes, &o.nodes) && puppet && self.expand == o.expand
+        self.ids == o.ids && ptrs(&self.nodes, &o.nodes) && same_list(&self.puppet, &o.puppet) && self.expand == o.expand
+    }
+}
+
+/// Whether `a` and `b` are the same stored pins, or neither holds any.
+fn same_list(a: &Option<Arc<PuppetPins>>, b: &Option<Arc<PuppetPins>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (a, b) => a.is_none() && b.is_none(),
     }
 }
 
@@ -314,6 +318,10 @@ pub struct PuppetWarpTool {
     ids: Vec<NodeId>,
     /// The stored pins and the indices kept when some pins are left out.
     short: Option<(Arc<PuppetPins>, Vec<usize>)>,
+    /// The stored pins that `selected` counts (`None`: the automatic ones).
+    stored: Option<Arc<PuppetPins>>,
+    /// Where each of the pins that `selected` counts is on the rest shape.
+    rests: Vec<Point>,
     /// Selected pins (indices into the pins).
     selected: Vec<usize>,
     drag: Option<Gesture>,
@@ -339,6 +347,8 @@ impl Default for PuppetWarpTool {
         Self {
             ids: vec![],
             short: None,
+            stored: None,
+            rests: vec![],
             selected: vec![],
             drag: None,
             before_drag: vec![],
@@ -390,14 +400,25 @@ impl PuppetWarpTool {
             self.ids = ids.to_vec();
         }
         self.short = pins.and_then(Cached::short).map(|(p, kept)| (p.clone(), kept.to_vec()));
+        self.stored = pins.and_then(|c| c.key.puppet.clone());
+        self.rests = pins.map_or_else(Vec::new, |c| c.set.pins.iter().map(|q| q.rest).collect());
+    }
+    /// Whether `pins` begins with the pins that `selected` counts, or has just the first ones of them.
+    fn continues(&self, pins: &Cached) -> bool {
+        self.rests.iter().zip(&pins.set.pins).all(|(rest, q)| *rest == q.rest)
     }
     fn selection_matches(&self, pins: &Cached) -> bool {
         self.ids == pins.key.ids
             && match (&self.short, pins.short()) {
                 (Some((a, n)), Some((b, m))) => Arc::ptr_eq(a, b) && n.as_slice() == m,
                 // The pins that were left out are back, or a warp has removed them for good.
-                (Some((a, _)), None) => !pins.key.puppet.as_ref().is_some_and(|b| Arc::ptr_eq(a, b)),
-                (None, short) => short.is_none(),
+                (Some((a, _)), None) => !pins.key.puppet.as_ref().is_some_and(|b| Arc::ptr_eq(a, b)) && self.continues(pins),
+                // The same list has the same pins, also when an edit of the art has started them again elsewhere.
+                (None, None) => {
+                    let same = same_list(&self.stored, &pins.key.puppet) && self.rests.len() == pins.set.pins.len();
+                    same || self.continues(pins)
+                }
+                (None, Some(_)) => false,
             }
     }
     fn select_all(&mut self, pins: Option<&Cached>, value: &Value) {
@@ -554,11 +575,15 @@ impl Tool for PuppetWarpTool {
         }
     }
     /// Delete/Backspace remove the selected pins; with none selected they are the shortcut's
-    /// (Clear deletes the selected objects).
+    /// (Clear deletes the selected objects). When another list has replaced the one with the selected
+    /// pins, the key only deselects them: it deletes neither a pin nor the objects.
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
         matches!(key, ToolKey::Delete | ToolKey::Backspace)
             && self.drag.is_none()
-            && self.pins(cx).is_some_and(|c| self.selection_matches(&c) && self.selected.iter().any(|i| *i < c.set.pins.len()))
+            && self.pins(cx).is_some_and(|c| {
+                let replaced = self.ids == c.key.ids && c.short().is_none() && !self.selection_matches(&c);
+                replaced && !self.selected.is_empty() || self.selection_matches(&c) && self.selected.iter().any(|i| *i < c.set.pins.len())
+            })
     }
     /// Escape during a pin drag or a turn cancels it: the art and its pins go back to the start of
     /// the drag, and the pins selected before the press are selected again.
@@ -1011,6 +1036,103 @@ mod tests {
         r.tool.set_option_on("selectAllPins", &json!(true), Some((&r.doc, &r.sel)));
         assert_eq!(r.tool.selected, vec![0, 1]);
         assert_eq!(r.overlays().iter().filter(|o| matches!(o, Overlay::Anchor { filled: true, .. })).count(), 2);
+    }
+
+    /// Undo of a deleted pin moves the others to other numbers: the pin selected since is not selected any more,
+    /// and Delete takes neither the one that has its number nor the artwork.
+    #[test]
+    fn undo_of_a_deleted_pin_does_not_select_another_one() {
+        let mut r = Rig::new();
+        let ids = r.sel.objects.clone();
+        let pins = [(120.0, 120.0), (180.0, 180.0)].map(Point::from).map(|p| PuppetPin { rest: p, at: p, angle: None });
+        warp_from_rest(&mut r.doc, &ids, pins.to_vec(), 3.0).unwrap();
+        r.click(120.0, 120.0, Mods::default());
+        let before = r.doc.clone();
+        r.key(ToolKey::Delete);
+        assert_eq!(r.pins(), pins[1..]);
+        r.click(180.0, 180.0, Mods::default());
+        assert!(r.claims(ToolKey::Delete));
+        r.doc = before;
+        assert!(!r.overlays().iter().any(|o| matches!(o, Overlay::Anchor { filled: true, .. })));
+        // The tool takes the key, so that Clear does not delete the artwork.
+        assert!(r.claims(ToolKey::Delete));
+        assert!(r.key(ToolKey::Delete).is_empty());
+        assert_eq!(r.pins(), pins);
+        assert!(!r.claims(ToolKey::Delete), "nothing is selected: Delete is Clear's");
+    }
+
+    /// Another list with as many pins does not take over the selection: after Undo of a deleted and an added
+    /// pin, and after a command that sets other pins.
+    #[test]
+    fn a_list_with_as_many_other_pins_does_not_keep_the_selection() {
+        let pin = |x: f64, y: f64| PuppetPin { rest: Point::new(x, y), at: Point::new(x, y), angle: None };
+        let pins = [pin(120.0, 120.0), pin(150.0, 150.0), pin(180.0, 180.0)];
+        let replaced = [pin(150.0, 150.0), pin(180.0, 180.0), pin(170.0, 130.0)];
+        for (undone, list) in [(true, pins), (false, replaced)] {
+            let mut r = Rig::new();
+            let ids = r.sel.objects.clone();
+            warp_from_rest(&mut r.doc, &ids, pins.to_vec(), 3.0).unwrap();
+            let before = r.doc.clone();
+            r.click(120.0, 120.0, Mods::default());
+            r.key(ToolKey::Delete);
+            r.click(130.0, 170.0, Mods::default());
+            let added = r.doc.clone();
+            r.drag((130.0, 170.0), (134.0, 170.0), Mods::default());
+            assert_eq!((r.pins().len(), r.tool.selected.as_slice()), (3, &[2][..]));
+            // Undo of the drag alone leaves the same pins.
+            r.doc = added;
+            assert!(r.overlays().iter().any(|o| matches!(o, Overlay::Anchor { p, filled: true, .. } if *p == Point::new(130.0, 170.0))));
+            if undone {
+                r.doc = before;
+            } else {
+                warp_from_rest(&mut r.doc, &ids, list.to_vec(), 3.0).unwrap();
+            }
+            assert!(!r.overlays().iter().any(|o| matches!(o, Overlay::Anchor { filled: true, .. })), "undone: {undone}");
+            assert!(r.key(ToolKey::Delete).is_empty(), "undone: {undone}");
+            assert_eq!(r.pins(), list, "undone: {undone}");
+        }
+    }
+
+    /// An edit of the art starts the pins of the same list again where they are, and the selected one stays selected.
+    #[test]
+    fn an_edit_of_the_art_keeps_the_selected_pin() {
+        let mut r = Rig::new();
+        let ids = r.sel.objects.clone();
+        let pins = [(120.0, 120.0), (180.0, 180.0)].map(Point::from).map(|p| PuppetPin { rest: p, at: p, angle: None });
+        warp_from_rest(&mut r.doc, &ids, pins.to_vec(), 3.0).unwrap();
+        r.drag((120.0, 120.0), (126.0, 120.0), Mods::default());
+        assert_eq!(r.pins()[0], PuppetPin { at: Point::new(126.0, 120.0), ..pins[0] });
+        r.doc.node_mut(ids[0]).unwrap().transform(Affine::translate((1.0, 0.0)), false);
+        let again = PuppetPin { rest: Point::new(126.0, 120.0), at: Point::new(126.0, 120.0), angle: None };
+        assert_eq!(rest_and_pins(&r.doc, &ids).unwrap().1, Some(vec![again, pins[1]]));
+        assert!(r.overlays().iter().any(|o| matches!(o, Overlay::Anchor { p, filled: true, .. } if *p == Point::new(126.0, 120.0))));
+        r.key(ToolKey::Delete);
+        assert_eq!(r.pins(), pins[1..]);
+    }
+
+    /// A list that replaces one with a pin left out keeps the selection only when its first pins are those that
+    /// were shown.
+    #[test]
+    fn a_replaced_pin_list_keeps_the_selection_of_the_same_pins_only() {
+        let mut r = Rig::new();
+        let id = add_symbol_instance(&mut r.doc, Rect::new(300.0, 300.0, 500.0, 340.0));
+        r.sel.objects = vec![id];
+        let pins = [450.0, 350.0].map(|x| Point::new(x, 320.0)).map(|p| PuppetPin { rest: p, at: p, angle: None });
+        warp_from_rest(&mut r.doc, &[id], pins.to_vec(), 3.0).unwrap();
+        let wide = r.doc.symbols[0].art.clone();
+        let narrow = craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 340.0));
+        r.doc.symbols[0].art = Arc::new(Node::path(r.doc.alloc_id(), narrow, vectorcraft_doc::Appearance::default_art()));
+        r.click(350.0, 320.0, Mods::default());
+        assert_eq!(r.tool.selected, vec![0]);
+        let short = r.doc.clone();
+        warp_from_rest(&mut r.doc, &[id], pins[1..].to_vec(), 3.0).unwrap();
+        assert!(r.claims(ToolKey::Delete), "the pin that was shown");
+        r.doc = short;
+        r.doc.symbols[0].art = wide;
+        warp_from_rest(&mut r.doc, &[id], pins.to_vec(), 3.0).unwrap();
+        assert!(r.key(ToolKey::Delete).is_empty(), "another pin has its number");
+        assert_eq!(r.pins(), pins);
+        assert!(r.tool.selected.is_empty());
     }
 
     /// Changing the bounds of an instance's art restarts its pins. Editing another symbol keeps them.

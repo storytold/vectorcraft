@@ -925,6 +925,7 @@ fn angled_guide_cursor_rounds_the_combined_guide_and_view_turn() {
 /// it shows other art.
 #[test]
 fn the_dragged_origin_gathers_its_targets_again_when_the_window_changes() {
+    let _held = hold_outside_inputs();
     let (d, _) = doc_with_rect();
     let (s, p) = (Selection::default(), paint());
     // A window at 100 % whose left edge is at `x`: at 300 the rect, right of 100 and left of 200, is out of it.

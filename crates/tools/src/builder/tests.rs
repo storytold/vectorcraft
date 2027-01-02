@@ -595,6 +595,27 @@ fn outside_inputs_change_plain_art_only_with_a_locked_artboard() {
     assert_eq!([same(false, 2), same(true, 1), same(true, 2)], [true, true, false]);
 }
 
+/// With a locked artboard, a small path in a large group is read on another thread, as the whole group is
+/// measured to find out whether the path is on that artboard.
+#[test]
+fn a_path_in_a_large_group_is_heavy_only_with_a_locked_artboard() {
+    let _held = hold_outside_inputs();
+    let p = paint();
+    let heavy = |members: usize, locked: bool| {
+        let (mut d, mut s) = (Document::new(500.0, 500.0), Selection::default());
+        d.artboards[0].locked = locked;
+        let squares: Vec<_> = (0..members)
+            .map(|k| Rect::new(k as f64, 600.0, k as f64 + 20.0, 620.0))
+            .map(|r| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default_art())))
+            .collect();
+        s.set([squares[0].id]);
+        let (layer, group) = (d.layers[0].id, Node::group(d.alloc_id(), squares));
+        d.insert(Some(layer), 0, group).unwrap();
+        ArtSource::new(&cx(&d, &s, &p), false, true).heavy
+    };
+    assert_eq!([heavy(40, true), heavy(40, false), heavy(2, true)], [true, false, false]);
+}
+
 /// Another thread reads the art with the composite fonts of its document, whatever the session has.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -4420,6 +4441,13 @@ fn live_paint_selection_triple_click_selects_every_part_of_the_same_paint() {
     };
     assert!(same_lp_paint(&fitted(0.5), &paint(oval(0.5, 5.0))));
     assert!(!same_lp_paint(&fitted(0.5), &fitted(0.25)));
+    // A focal point outside the ellipse is drawn just inside it.
+    let focus = |x: f64| {
+        let shape = vectorcraft_color::GradientGeom { start: Point::ORIGIN, end: Point::new(1.0, 0.0), aspect: 1.0, focal: Some(Point::new(x, 0.0)) };
+        paint(vectorcraft_color::GradientPaint { geom: None, shape: Some(shape), ..oval(1.0, 0.0) })
+    };
+    assert!(same_lp_paint(&focus(2.0), &focus(0.99)));
+    assert!(!same_lp_paint(&focus(2.0), &focus(0.5)));
     let conic = |aspect| {
         let mut g = glow(Rect::new(0.0, 0.0, 50.0, 50.0), aspect);
         g.gradient.kind = vectorcraft_color::GradientKind::Conic;

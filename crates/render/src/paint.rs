@@ -56,7 +56,7 @@ pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Fr
             }
             let grad = match g.gradient.kind {
                 GradientKind::Radial => {
-                    let r = geom.length().max(1e-6) as f32;
+                    let r = geom.drawn_radius() as f32;
                     // The aspect ratio squashes the circle across the gradient vector.
                     let squash = geom.radial_squash();
                     ctx.set_paint_transform(squash);

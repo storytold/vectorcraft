@@ -19,7 +19,7 @@ use vectorcraft_doc::{Node, StrokeLayer, WidthProfile};
 
 use crate::track::{Rng, Track, corner_cos, normal, tracks};
 use crate::warp::{active_profile, anchors_left, anchors_of, profile_marks, profile_sides, within_limit};
-use crate::{Bristle, BristleShape, Calligraphic, PenAt, Variation, filled, tolerance};
+use crate::{Bristle, BristleShape, BrushKind, Calligraphic, PenAt, Variation, filled, tolerance};
 
 /// The most pieces a varying nib cuts one segment of a subpath into, and about how many samples
 /// it takes along a whole subpath.
@@ -35,14 +35,17 @@ pub(crate) struct Nib {
 }
 
 impl Nib {
+    /// The shortest semi-axis of a nib.
+    const LEAST: f64 = 1e-4;
+
     /// `angle` in degrees counter-clockwise on the page (y-down document space), `size` the
     /// major diameter, `roundness` the minor/major ratio (0..1].
     pub fn new(angle_deg: f64, roundness: f64, size: f64) -> Self {
         let t = angle_deg.to_radians();
         let u = Vec2::new(t.cos(), -t.sin());
         let v = Vec2::new(-u.y, u.x);
-        let a = (size / 2.0).max(1e-4);
-        Nib { u, v, a, b: (a * roundness.clamp(0.01, 1.0)).max(1e-4) }
+        let a = (size / 2.0).max(Self::LEAST);
+        Nib { u, v, a, b: (a * roundness.clamp(0.01, 1.0)).max(Self::LEAST) }
     }
     pub fn support(&self, d: Vec2) -> Vec2 {
         let (du, dv) = (self.u.dot(d), self.v.dot(d));
@@ -234,7 +237,8 @@ pub(crate) fn random_reach(c: &Calligraphic, weight: f64, stroke: &StrokeLayer) 
     // The profile makes the nib as large as the mean of its sides and moves it by half their difference.
     let side = active_profile(stroke).filter(|p| !p.points.is_empty());
     let side = side.map_or(1.0, |p| p.points.iter().map(|(_, left, right)| left.max(*right)).fold(0.0, f64::max));
-    modes.contains(&Variation::Random).then_some(size.max(Calligraphic::MIN_NIB_SIZE) * weight / 2.0 * side)
+    let half = (size.max(Calligraphic::MIN_NIB_SIZE) * weight / 2.0).max(Nib::LEAST);
+    modes.contains(&Variation::Random).then_some(half * side)
 }
 
 /// The nib's angle, roundness and size where the pen recorded `pen`: each value on a mode that
@@ -382,19 +386,44 @@ pub(crate) fn calligraphic(
     anchors: &mut usize,
 ) -> Vec<Node> {
     let base = randomized(c, &mut Rng::new(seed));
-    let stored = flattened_to(c, base, weight, active_profile(stroke));
-    let precise = (scale > 1.0).then(|| {
-        let along = crate::track::tracks_with_limit(bp, stored / scale, MAX_REFINED_ANCHORS / 2)?;
-        let most = MAX_REFINED_ANCHORS.min(anchors_left(*anchors));
-        let subs = calligraphic_outline(c, base, &along, weight, stroke, (Sampling::refined(scale), Fit::Whole(most)))?;
+    let refined = (scale > 1.0).then(|| refined_calligraphic(c, base, bp, weight, stroke, scale, *anchors)).flatten();
+    let subs = if let Some(subs) = refined {
         *anchors += subs.iter().map(|s| s.anchors.len()).sum::<usize>();
-        Some(subs)
-    });
-    let subs = precise.flatten().unwrap_or_else(|| {
-        let along = tracks(bp, stored);
+        subs
+    } else {
+        let along = tracks(bp, flattened_to(c, base, weight, active_profile(stroke)));
         calligraphic_outline(c, base, &along, weight, stroke, (Sampling::STORED, Fit::Parts(anchors))).unwrap_or_default()
-    });
+    };
     if subs.is_empty() { vec![] } else { vec![filled(PathData::new(subs), &stroke.paint)] }
+}
+
+/// The outline of a calligraphic stroke along `bp`, refined for `scale`, of a stroke whose art holds
+/// `anchors` so far. `None` when it does not fit whole.
+fn refined_calligraphic(
+    c: &Calligraphic,
+    base: [f64; 3],
+    bp: &BezPath,
+    weight: f64,
+    stroke: &StrokeLayer,
+    scale: f64,
+    anchors: usize,
+) -> Option<Vec<SubPath>> {
+    let fine = flattened_to(c, base, weight, active_profile(stroke)) / scale;
+    let along = crate::track::tracks_with_limit(bp, fine, MAX_REFINED_ANCHORS / 2)?;
+    let most = MAX_REFINED_ANCHORS.min(anchors_left(anchors));
+    calligraphic_outline(c, base, &along, weight, stroke, (Sampling::refined(scale), Fit::Whole(most)))
+}
+
+/// Whether the outlines that a Calligraphic or Bristle brush draws along the whole of `bp` from the
+/// random values of `seed` fit refined for `scale`, in a stroke whose art holds `anchors` so far. The
+/// other brushes have no refined outlines, and everything fits them.
+pub(crate) fn fits_refined(kind: &BrushKind, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64, scale: f64, anchors: usize) -> bool {
+    let mut rng = Rng::new(seed);
+    match kind {
+        BrushKind::Calligraphic(c) => refined_calligraphic(c, randomized(c, &mut rng), bp, weight, stroke, scale, anchors).is_some(),
+        BrushKind::Bristle(b) => refined_bristle(b, bp, weight, stroke, &mut rng, scale, anchors).is_some(),
+        BrushKind::Art(_) | BrushKind::Scatter(_) | BrushKind::Pattern(_) => true,
+    }
 }
 
 /// Offset a track sideways by `d` (a polyline following it).
@@ -510,19 +539,24 @@ pub(crate) fn strands(b: &Bristle) -> usize {
 /// The strands of a bristle stroke along `bp`. `anchors`: those of the stroke's art so far, to which
 /// the strands add theirs.
 pub(crate) fn bristle(b: &Bristle, bp: &BezPath, weight: f64, stroke: &StrokeLayer, rng: &mut Rng, scale: f64, anchors: &mut usize) -> Vec<Node> {
-    let stored = tolerance(b.size.max(0.1) * weight);
     if scale > 1.0 {
         let mut trial = rng.clone();
-        let most = MAX_REFINED_ANCHORS.min(anchors_left(*anchors));
-        if let Some(along) = crate::track::tracks_with_limit(bp, stored / scale, MAX_REFINED_ANCHORS / 2)
-            && let Some(art) = bristle_outline(b, along, weight, stroke, &mut trial, (Sampling::refined(scale), Fit::Whole(most)))
-        {
+        if let Some(art) = refined_bristle(b, bp, weight, stroke, &mut trial, scale, *anchors) {
             *rng = trial;
             *anchors += art.iter().map(anchors_of).sum::<usize>();
             return art;
         }
     }
-    bristle_outline(b, tracks(bp, stored), weight, stroke, rng, (Sampling::STORED, Fit::Parts(anchors))).unwrap_or_default()
+    let along = tracks(bp, tolerance(b.size.max(0.1) * weight));
+    bristle_outline(b, along, weight, stroke, rng, (Sampling::STORED, Fit::Parts(anchors))).unwrap_or_default()
+}
+
+/// The strands of a bristle stroke along `bp`, refined for `scale`, of a stroke whose art holds
+/// `anchors` so far. `None` when they do not fit whole.
+fn refined_bristle(b: &Bristle, bp: &BezPath, weight: f64, stroke: &StrokeLayer, rng: &mut Rng, scale: f64, anchors: usize) -> Option<Vec<Node>> {
+    let along = crate::track::tracks_with_limit(bp, tolerance(b.size.max(0.1) * weight) / scale, MAX_REFINED_ANCHORS / 2)?;
+    let most = MAX_REFINED_ANCHORS.min(anchors_left(anchors));
+    bristle_outline(b, along, weight, stroke, rng, (Sampling::refined(scale), Fit::Whole(most)))
 }
 
 fn bristle_outline(

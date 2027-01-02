@@ -1595,6 +1595,25 @@ fn doc_indents_and_additions_to_them_hold_in_their_order() {
     assert_eq!(indents, [(20.0, 0.0), (20.0, 0.0), (20.0, 0.0), (30.0, 0.0), (10.0, 0.0), (51.0, 20.0), (41.0, 0.0)]);
 }
 
+/// `sprmPNest` holds instead of `sprmPNest80` in a right-to-left paragraph too, also when the right indent,
+/// its start one, is set after both.
+#[test]
+fn doc_additions_to_a_right_to_left_start_indent_that_is_set_later_add_nothing_on_the_left() {
+    let of = |props: &[(u16, i16)]| props.iter().flat_map(|(sprm, twips)| prls(&[(*sprm, &twips.to_le_bytes())])).collect::<Vec<u8>>();
+    let (nest80, nest, right) = (0x4610, 0x465F, 0x840E);
+    let rtl = prls(&[(0x2441, &[1])]);
+    let paras = [of(&[(nest80, 200), (nest, 100), (right, 400)]), of(&[(nest80, 200), (right, 400)]), of(&[(nest80, 200), (nest, 100)])];
+    let doc = Word97 {
+        pieces: ["a\r", "b\r", "c\r"].map(|text| (text, true)).to_vec(),
+        papx: (0..).step_by(2).zip(&paras).map(|(at, grpprl)| (at + 1, 0, [rtl.clone(), grpprl.clone()].concat())).collect(),
+        fonts: vec!["Arial"],
+        ..Word97::default()
+    };
+    let (t, _) = doc_pictures::place(&mut session(), &doc);
+    let indents: Vec<_> = t.paragraph_styles().iter().map(|p| (p.left_indent, p.right_indent)).collect();
+    assert_eq!(indents, [(0.0, 20.0), (10.0, 20.0), (0.0, 5.0)]);
+}
+
 #[test]
 fn doc_pieces_of_word_97_give_their_text_sizes_and_positions() {
     let bold = prls(&[(0x0835, &[1])]);

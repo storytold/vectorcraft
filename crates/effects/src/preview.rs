@@ -133,7 +133,8 @@ struct MadeBrushArt {
     pieces: Vec<Node>,
     /// For a brush with random values, the farthest it paints past the path wherever the path lies,
     /// instead of the pieces. Those change with the place of the path, and an object keeps the size of
-    /// its box when it moves.
+    /// its box when it moves. `None` for a brush that turns its copies by different angles when how far
+    /// the effects in its art reach can depend on the angle: its pieces are measured.
     reach: Option<f64>,
     /// The objects and anchors of the path and the pieces.
     size: usize,
@@ -189,7 +190,16 @@ impl BrushBoxes {
     /// What the brush of `st` draws along `path` in `doc`. The objects and anchors count when they are
     /// made, once in a measurement. `None` for a stroke that paints nothing, without a brush and when
     /// what is left does not cover the path. `art_box` measures the art of a brush on the page.
-    fn drawn(&self, doc: &Document, path: &BezPath, st: &StrokeLayer, art_box: impl FnOnce(&Node) -> Option<Rect>) -> Option<Rc<MadeBrushArt>> {
+    /// `reach_turns` says whether how far the effects in that art reach can depend on its angle: the pieces
+    /// are then made when the brush turns them by different angles, as no reach holds them at all of these.
+    fn drawn(
+        &self,
+        doc: &Document,
+        path: &BezPath,
+        st: &StrokeLayer,
+        art_box: impl Fn(&Node) -> Option<Rect>,
+        reach_turns: impl FnOnce(&Node) -> bool,
+    ) -> Option<Rc<MadeBrushArt>> {
         use std::hash::{DefaultHasher, Hash, Hasher};
 
         if st.opacity <= 0.0 || st.width <= 0.0 {
@@ -210,7 +220,8 @@ impl BrushBoxes {
         if left == 0 {
             return None;
         }
-        let reach = self.lookup.random_reach_along(doc, path, st, &mut left, art_box);
+        let by_pieces = self.lookup.turns_art(doc, st, reach_turns);
+        let reach = if by_pieces { None } else { self.lookup.random_reach_along(doc, path, st, &mut left, art_box) };
         let pieces = if reach.is_some() { vec![] } else { self.lookup.drawn_along(doc, path, st, &mut left)? };
         self.left.set(left);
         let made = Rc::new(MadeBrushArt { path: path.clone(), stroke: st.clone(), pieces, reach, size: before - left, boxes: RefCell::default() });
@@ -971,13 +982,27 @@ fn shown_members(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
 /// ([`type_path_with_effects`]), whose reach can depend on the size of the art it runs on: a geometry
 /// effect, a Radial Blur or an SVG filter.
 fn has_proportional_effect(n: &Node) -> bool {
-    let proportional = |fx: &[vectorcraft_doc::Effect]| {
-        let by_size = |e: &RasterFx| matches!(e, RasterFx::Pixel(PixelFx::RadialBlur { .. } | PixelFx::Svg(_)));
-        has_geometry(fx) || raster_effects(fx).iter().any(by_size)
-    };
+    let proportional = |fx: &[vectorcraft_doc::Effect]| has_geometry(fx) || has_proportional_raster(fx);
     proportional(&n.appearance.effects)
         || n.appearance.items.iter().any(|i| proportional(i.effects()))
         || type_path_with_effects(n).is_some_and(|path| has_proportional_effect(&path))
+}
+
+/// Whether `fx` holds a visible Radial Blur or SVG filter, whose reach can depend on the size of the art.
+fn has_proportional_raster(fx: &[vectorcraft_doc::Effect]) -> bool {
+    raster_effects(fx).iter().any(|e| matches!(e, RasterFx::Pixel(PixelFx::RadialBlur { .. } | PixelFx::Svg(_))))
+}
+
+/// Whether `n` has a visible effect, its own, on a fill or stroke that it draws or on its type path, that can
+/// reach farther past the art at one angle of the art than at another: a geometry effect other than a
+/// Transform that only moves the art, a 3D effect, a Radial Blur or an SVG filter.
+fn has_angle_dependent_effect(n: &Node) -> bool {
+    let reshapes = |e: &vectorcraft_doc::Effect| crate::is_geometry(&e.id) && crate::transform_translation(e).is_none();
+    let by_angle =
+        |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible && (reshapes(e) || crate::is_three_d(&e.id))) || has_proportional_raster(fx);
+    by_angle(&n.appearance.effects)
+        || n.appearance.items.iter().any(|i| crate::draws_effects(n, i) && by_angle(i.effects()))
+        || type_path_with_effects(n).is_some_and(|path| has_angle_dependent_effect(&path))
 }
 
 /// Most copies of one container whose solids [`Drawn`] keeps while it measures an object.
@@ -1536,6 +1561,9 @@ enum SymbolCheck {
     /// Whether an object in the art, or a fill or stroke of one, has an effect whose reach can
     /// follow the size of the art ([`has_proportional_effect`]).
     ProportionalEffects,
+    /// Whether an object in the art, or a fill or stroke of one, has an effect whose reach can follow the
+    /// angle of the art ([`has_angle_dependent_effect`]).
+    AngleDependentEffects,
     /// Whether type in the art has a painted type path that its own effects reshape.
     ReshapedTypePath,
     /// Whether an object that the art shows has a visible 3D effect.
@@ -1668,7 +1696,7 @@ impl PlacedNode {
 struct Drawn<'s, 'd> {
     symbols: &'s SymbolBoxes<'d>,
     /// Results indexed by `SymbolCheck` for each symbol name.
-    symbol_checks: RefCell<HashMap<String, [Option<bool>; 14]>>,
+    symbol_checks: RefCell<HashMap<String, [Option<bool>; 15]>>,
     /// The brushes of the document, read for [`Self::brush_extent`].
     brushes: vectorcraft_brush::BrushLookup,
     /// The brushes for boxes that take in brush art ([`Self::shown_brush_box`]).
@@ -3744,7 +3772,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let doc = self.symbols.document();
         let mut brush = |path: &BezPath, st: &StrokeLayer, _: &mut usize| {
-            let made = shown.drawn(doc, path, st, |art| self.shown_piece_box(art, Affine::IDENTITY))?;
+            let reach_turns = |art: &Node| self.art_holds(art, SymbolCheck::AngleDependentEffects, has_angle_dependent_effect);
+            let made = shown.drawn(doc, path, st, |art| self.shown_piece_box(art, Affine::IDENTITY), reach_turns)?;
             shown.box_of(&made, a, |piece| self.shown_piece_box(piece, a))
         };
         let places_image = |n: &Node| {

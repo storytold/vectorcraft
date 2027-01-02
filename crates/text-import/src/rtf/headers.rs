@@ -199,6 +199,7 @@ impl Reader {
             self.nested_notes |= r.nested_notes;
             self.nested_headers |= r.nested_headers;
             self.revisions |= r.revisions;
+            self.cells.kept_deleted |= r.cells.kept_deleted;
             self.unstored |= r.unstored;
             self.fields_left_out |= r.fields_left_out;
             if r.full {

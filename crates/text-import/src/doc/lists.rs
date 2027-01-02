@@ -537,6 +537,7 @@ impl Reader<'_> {
             if start.is_some() {
                 self.items.lists.tell(m.changed);
                 self.items.picture_bullets |= picture;
+                self.seen.unread_sizes |= self.items.mark.with(&chars).unread_size;
             }
             // A paragraph with a marker is left to right unless it says otherwise, whatever script its text
             // starts in, so that its marker is on that side.

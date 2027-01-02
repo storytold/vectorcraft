@@ -1336,7 +1336,9 @@ fn word_hyphen_breaks(text: &str, g: &[SGlyph], ws: usize, we: usize, opts: &Hyp
             starts.entry(g[k].byte).or_insert(k);
         }
     }
-    points_for(word, opts, g[a].hyphen_language).into_iter().filter_map(|ci| starts.get(offs.get(ci)?).copied()).collect()
+    // An apostrophe before the first letter can be in the run of another language.
+    let first = g[a..b].iter().find(|g| !crate::hyphen::is_apostrophe(g.ch)).unwrap_or(&g[a]);
+    points_for(word, opts, first.hyphen_language).into_iter().filter_map(|ci| starts.get(offs.get(ci)?).copied()).collect()
 }
 
 /// Whether the hyphen has an advance or visible content in the style it is drawn in

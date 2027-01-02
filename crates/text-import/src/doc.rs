@@ -1636,7 +1636,9 @@ impl Para {
         let own = |indent: Indent| i32::from(indent.set.unwrap_or_default());
         // An indent that was added to is 0 or more.
         let (left, right) = match (start.nested, rtl) {
-            (None, _) => (left.nested80.unwrap_or(own(left)), own(right)),
+            // In right-to-left text `sprmPNest` was added to the start indent, which was set again later, and
+            // `sprmPNest80` still doesn't hold.
+            (None, _) => (left.nested80.filter(|_| left.nested.is_none()).unwrap_or(own(left)), own(right)),
             (Some(by), false) => (own(left).saturating_add(by).max(0), own(right)),
             (Some(by), true) => (own(left), own(right).saturating_add(by).max(0)),
         };

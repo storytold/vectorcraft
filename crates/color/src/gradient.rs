@@ -20,6 +20,7 @@ mod premultiplied;
 pub use premultiplied::{ExpandedStop, PremultipliedStops, premultiplied_stops};
 mod spot;
 pub use spot::SpotMix;
+pub(crate) use spot::prints_plates;
 mod spread;
 pub use spread::{MAX_SPREAD_LEVEL, MAX_SPREAD_RUNS, MAX_SPREAD_STOPS, Padded, RunColors};
 
@@ -1836,7 +1837,27 @@ impl GradientGeom {
     pub fn length(&self) -> f64 {
         (self.end - self.start).hypot()
     }
+
+    /// The radius a radial gradient is drawn with: the length of its vector, or [`MIN_RADIUS`] for a
+    /// shorter one.
+    pub fn drawn_radius(&self) -> f64 {
+        self.length().max(MIN_RADIUS)
+    }
+
+    /// This radial placement with a vector as long as [`Self::drawn_radius`]. One without a length
+    /// points to the right.
+    fn with_drawn_radius(self) -> Self {
+        let length = self.length();
+        if length >= MIN_RADIUS {
+            return self;
+        }
+        let along = if length > 0.0 { (self.end - self.start) / length } else { Vec2::new(1.0, 0.0) };
+        Self { end: self.start + along * MIN_RADIUS, ..self }
+    }
 }
+
+/// The smallest radius a radial gradient is drawn with.
+const MIN_RADIUS: f64 = 1e-6;
 
 /// Arc points of [`fan`] are at most this much of a turn apart.
 const FAN_ARC: f64 = 1.0 / 32.0;
@@ -1975,8 +1996,13 @@ impl GradientPaint {
             return None;
         }
         let g = &self.gradient;
-        let geom = self.resolve(bounds);
-        if !geom.length().is_finite() || geom.length() < 1e-9 {
+        let mut geom = self.resolve(bounds);
+        if !geom.length().is_finite() {
+            return None;
+        }
+        if g.kind == GradientKind::Radial {
+            geom = geom.with_drawn_radius();
+        } else if geom.length() < 1e-9 {
             return None;
         }
         let (first, last) = (g.stops.first()?, g.stops.last()?);
