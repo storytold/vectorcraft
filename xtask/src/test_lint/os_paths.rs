@@ -688,7 +688,7 @@ impl Source<'_> {
     fn in_json(&self, open: usize) -> bool {
         let m = &self.m;
         std::iter::successors(Some(open), |&at| enclosing_open(m, at))
-            .take_while(|&at| m[at] != b'{' || m[..at].trim_ascii_end().ends_with(b"("))
+            .take_while(|&at| m[at] != b'{' || matches!(m[..at].trim_ascii_end().last(), Some(b'(' | b'[' | b',' | b':')))
             .any(|at| m[..at].ends_with(b"json!"))
     }
 
@@ -2397,6 +2397,7 @@ use nested::STEM;
             "(portable_path(&p), reply[\"name\"].as_str().unwrap())",
             "(portable_path(&p), q.to_string_lossy().into_owned())",
             "json!([portable_path(&p), reply[\"name\"]])",
+            "json!([{\"row\": {\"cells\": [portable_path(&p), reply[\"name\"]]}}])",
             "if web { portable_path(&p) } else { portable_path(&q) }",
             "if cfg!(windows) { portable_path(&p) } else { q.to_string_lossy().into_owned() }",
         ] {

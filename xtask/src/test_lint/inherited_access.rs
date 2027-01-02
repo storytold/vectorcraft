@@ -198,7 +198,7 @@ fn list_uses<'a>(m: &'a [u8], List { name, since, .. }: List<'a>, (from, to): (u
     // For an assignment, the binding is already in scope at the source of the value.
     let binding = words(m, b"let", since, since + 3).first().copied().or_else(|| bound(since));
     let named = move |from: usize| words(m, name.as_bytes(), from, to).into_iter().filter(move |&at| bound(at) == binding);
-    let replaces = |&(start, eq, end): &(usize, usize, usize)| start < eq && words(m, name.as_bytes(), eq, end).is_empty();
+    let replaces = |&(_, eq, end): &(usize, usize, usize)| words(m, name.as_bytes(), eq, end).is_empty();
     let writes: Vec<_> = named(since + 1).filter_map(|at| assignment(m, at)).filter(replaces).map(|(start, _, end)| (start, end)).collect();
     let is_replaced = move |at: usize| writes.iter().any(|&(start, end)| end <= at && assignment_reaches(m, start, at, &[]));
     named(from.max(since + 1)).filter(move |&at| is_whole(m, at) && !is_replaced(at))
