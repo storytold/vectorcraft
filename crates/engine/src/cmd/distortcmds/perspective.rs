@@ -1186,10 +1186,10 @@ pub(super) fn edit_text(s: &mut Session, p: &Value) -> Result<Value> {
 /// in every undo state (the flat view is never an undo step of its own, and never saved: a saved
 /// state stays saved, [`crate::DocState::change_unsaved`]).
 pub(crate) fn finish_edit_text(st: &mut crate::DocState, id: NodeId) {
+    // Undo steps keep no lookup cache: look without building one.
+    let editing = |doc: &Document| doc.node_uncached(id).and_then(|n| n.extras().perspective.as_deref()).is_some_and(|p| p.editing);
     let clear = |doc: &mut Arc<Document>| {
-        // Undo steps keep no lookup cache: look without building one, and drop the one an edit
-        // builds (the document now keeps its own).
-        if doc.node_uncached(id).and_then(|n| n.extras().perspective.as_deref()).is_some_and(|p| p.editing)
+        if editing(doc)
             && let Some(p) = Arc::make_mut(doc).node_mut(id).and_then(|n| n.extras_if_any().and_then(|e| e.perspective.as_deref_mut()))
         {
             p.editing = false;
@@ -1198,16 +1198,24 @@ pub(crate) fn finish_edit_text(st: &mut crate::DocState, id: NodeId) {
     st.change_unsaved(clear);
     st.history.rewrites += 1;
     let mut replaced = vec![];
-    for e in st.history.undo.iter_mut().chain(st.history.redo.iter_mut()) {
-        let saved = Arc::ptr_eq(&e.doc, &st.saved_doc);
-        let before = Arc::as_ptr(&e.doc);
-        clear(&mut e.doc);
-        e.doc.drop_lookup_cache();
-        if saved {
-            st.saved_doc = e.doc.clone();
-        }
-        if !std::ptr::eq(before, Arc::as_ptr(&e.doc)) {
-            replaced.push((before, e.doc.clone()));
+    for steps in [&mut st.history.undo, &mut st.history.redo] {
+        steps.change_where(
+            |e| editing(&e.doc),
+            |e| {
+                let saved = Arc::ptr_eq(&e.doc, &st.saved_doc);
+                let before = Arc::as_ptr(&e.doc);
+                clear(&mut e.doc);
+                if saved {
+                    st.saved_doc = e.doc.clone();
+                }
+                if !std::ptr::eq(before, Arc::as_ptr(&e.doc)) {
+                    replaced.push((before, e.doc.clone()));
+                }
+            },
+        );
+        // Drop the lookup caches that a change above or a search built in a step.
+        for e in steps.iter() {
+            e.doc.drop_lookup_cache();
         }
     }
     // A bookmark on one of those states stays on it.

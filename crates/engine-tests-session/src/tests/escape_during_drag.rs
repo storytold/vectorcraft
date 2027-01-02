@@ -25,7 +25,7 @@ type State = (Vec<String>, Vec<String>, Vec<std::sync::Arc<vectorcraft_doc::Node
 
 fn state(s: &Session) -> State {
     let st = s.doc().unwrap();
-    let labels = |steps: &[HistoryEntry]| steps.iter().map(|e| e.label.clone()).collect();
+    let labels = |steps: &HistorySteps| steps.iter().map(|e| e.label.clone()).collect();
     (labels(&st.history.undo), labels(&st.history.redo), st.doc.layers.clone())
 }
 

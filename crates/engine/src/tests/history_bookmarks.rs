@@ -88,7 +88,7 @@ fn trimming_symbol_edit_entry_counts_the_saved_redo_bookmark_toward_the_shared_b
 
     let h = &s.doc().unwrap().history;
     assert!(h.bookmark(id).is_some());
-    let kept = &h.undo[first_kept..];
+    let kept: Vec<_> = h.undo.iter().skip(first_kept).collect();
     assert_eq!(kept.len(), History::MIN_STEPS + 1);
     let first_kept_doc = kept[0].doc.clone();
     s.history_budget = kept.iter().map(|e| e.bytes).sum();

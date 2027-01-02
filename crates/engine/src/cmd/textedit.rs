@@ -3149,7 +3149,7 @@ fn discard_empty(s: &mut Session, p: &Value) -> Result<Value> {
         && !joins_run
         && let Some(k) = st.history.undo.iter().rposition(|e| e.doc.node_uncached(id).is_none())
         && let Some(created) = st.history.undo.get(k)
-        && st.history.undo[k..].iter().all(|e| e.swatch_edits.is_empty())
+        && st.history.undo.iter().skip(k).all(|e| e.swatch_edits.is_empty())
     {
         let mut now = (*st.doc).clone();
         let mut before = (*created.doc).clone();

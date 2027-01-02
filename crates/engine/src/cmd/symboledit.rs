@@ -415,7 +415,7 @@ fn replace_return(st: &mut crate::DocState, back: Return) -> Return {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Return {
     /// The redo steps displaced by entering symbol editing.
-    pub(crate) redo: Arc<Vec<crate::HistoryEntry>>,
+    pub(crate) redo: Arc<crate::HistorySteps>,
     /// The state that the entering step started from.
     pub(crate) before: Option<Arc<Document>>,
     /// The original serial of the entering step, once recorded.
