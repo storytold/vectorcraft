@@ -458,12 +458,12 @@ fn mask_items(info: &TransparencyInfo, can_make: bool) -> [(&'static str, &'stat
 
 /// The values of the selected objects or, while a mask is edited (the selection then is its art), of the masked
 /// object, whether the object controls apply, and whether Make is possible outside mask editing. Make's check decides
-/// that, and it does not run for a single object that has a mask, which Make always refuses.
+/// that when an object is selected.
 fn menu_context(app: &VectorcraftApp) -> (TransparencyInfo, bool, bool) {
     let editing = app.session.active().is_some_and(|d| d.doc.mask_edit.is_some());
     let info = app.session.transparency_info();
-    let may_make = info.unmasked || selection_len(app) > 1;
-    let can_make = may_make && !editing && crate::menus::enabled(app, "transparency.makeOpacityMask");
+    let may_make = !editing && (info.unmasked || info.has_mask);
+    let can_make = may_make && crate::menus::enabled(app, "transparency.makeOpacityMask");
     (info, object_controls(app, editing), can_make)
 }
 
@@ -573,8 +573,9 @@ mod tests {
         assert_eq!(mask_items(&menu_context(&app).0, false).map(|(_, _, on)| on), [false, true, true, true], "the member's mask");
     }
 
-    /// The menu dims Make Opacity Mask for one masked object without running its check. For any other selection the
-    /// check decides: of two objects the lower one must have no mask, and three can all have one.
+    /// The check of Make Opacity Mask decides whether the menu enables it: one masked object gets no second mask, of two
+    /// objects the lower one must have no mask, and three can all have one. A masked path of a compound path stands for
+    /// the compound path, which can get a mask of its own.
     #[test]
     fn the_menu_enables_make_when_its_check_passes() {
         let mut app = new_app();
@@ -592,14 +593,27 @@ mod tests {
             let make = crate::menus::WHY_OFF_ASKED.take().iter().filter(|a| *a == "transparency.makeOpacityMask").count();
             (make, states.get(&CommandRef::new("transparency.makeOpacityMask")).is_some_and(CommandState::is_enabled))
         };
+        run_cmd(&mut app, "select.set", json!({"ids": []}));
+        assert_eq!(asked(&app), (0, false), "nothing selected: Make is dimmed without its check");
         run_cmd(&mut app, "select.set", json!({"ids": [masked]}));
-        assert_eq!(asked(&app), (0, false), "a masked object: Make is dimmed without its check");
+        assert_eq!(asked(&app), (1, false), "a masked object: Make is dimmed by its check");
         run_cmd(&mut app, "select.set", json!({"ids": [plain]}));
         assert_eq!(asked(&app), (1, true), "an object without a mask: Make's check runs once");
         run_cmd(&mut app, "select.set", json!({"ids": [masked, below]}));
         assert_eq!(asked(&app), (1, true), "a masked object selected first: it becomes the mask of the one below it");
         run_cmd(&mut app, "select.set", json!({"ids": [plain, masked]}));
         assert_eq!(asked(&app), (1, false), "the object below has a mask: Make is dimmed by its check");
+
+        let member = rectangle(&mut app, 120)["id"].clone();
+        let other = rectangle(&mut app, 130)["id"].clone();
+        run_cmd(&mut app, "select.set", json!({"ids": [member, other]}));
+        run_cmd(&mut app, "object.compoundPath.make", json!({}));
+        run_cmd(&mut app, "transparency.makeOpacityMask", json!({"ids": [member]}));
+        run_cmd(&mut app, "transparency.stopEditingOpacityMask", json!({}));
+        run_cmd(&mut app, "select.set", json!({"ids": [member]}));
+        let info = app.session.transparency_info();
+        assert_eq!((info.has_mask, info.unmasked), (true, false));
+        assert_eq!(asked(&app), (1, true), "a masked path of a compound path that has no mask");
 
         for (object, x) in [(&below, 82), (&plain, 52)] {
             let art = rectangle(&mut app, x)["id"].clone();

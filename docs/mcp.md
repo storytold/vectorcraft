@@ -33126,9 +33126,8 @@ the options, `editing`), or with no envelope selected the options new envelopes 
 `object.envelope.resetWithWarp` and `object.envelope.resetWithMesh` (`rows`, `cols`, `maintainShape`: true keeps
 the current shape, and a mesh that has these counts already stays as it is) switch its kind and keep its content.
 `object.envelope.options` sets `fidelity` and the options (`antiAlias`, `preserveShape`: clippingMask or transparency,
-`distortAppearance`, `distortLinearGradients`,
-`distortPatternFills`; the last two need `distortAppearance`); with no envelope selected it sets them for new
-envelopes. Each of these three commands changes only the envelopes that have other values, and records no undo step when
+`distortAppearance`, `distortLinearGradients`, `distortPatternFills`; the last two need `distortAppearance`); with no
+envelope selected it sets them for new envelopes. Each of these three commands changes only the envelopes that have other values, and records no undo step when
 none changes. In their dialogs, a field in which the selected envelopes differ opens without a value, and each envelope
 keeps its own value until one is set. With `antiAlias` false, the envelope's distorted images are drawn without smoothing, SVG export writes
 them with `image-rendering: pixelated` and PDF export writes them without `/Interpolate`. With `preserveShape`
