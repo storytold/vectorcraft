@@ -3733,6 +3733,36 @@ pub(crate) fn graph_design_library(src: &Document) -> Result<Option<Document>> {
     let used = designs_used(&Defs::of(src, &library), &names);
     let clip = Clipboard::with_used(src, &used, &library, vec![]);
     clip.check_document_masks()?;
+    Ok(Some(definitions_document(src, &clip)))
+}
+
+/// A document holding patterns `patterns` of `src`, with `designs` also its graph designs, and the
+/// swatches, patterns, symbols, styles, brushes and images their art uses: what the file of a swatch
+/// library keeps for its pattern swatches. It has the color settings of `src`; the ICC files of the
+/// profiles that the file of `src` carried come beside it, by name. An error when the document would copy
+/// the opacity masks shared in that art into too many objects ([`Clipboard::check_document_masks`]).
+pub(crate) fn swatch_library_document(src: &Document, patterns: &[&str], designs: bool) -> Result<(Document, BTreeMap<String, Vec<u8>>)> {
+    let library = OnceCell::new();
+    let defs = Defs::of(src, &library);
+    let (mut used, mut todo) = (Used::default(), vec![]);
+    for name in patterns {
+        used.note(&defs, Ref::Name(Res::Pattern, name), &mut todo);
+    }
+    for design in src.graph_designs.iter().filter(|_| designs) {
+        used.note(&defs, Ref::Name(Res::GraphDesign, &design.name), &mut todo);
+    }
+    used.follow(&defs, todo);
+    let clip = Clipboard::with_used(src, &used, &library, vec![]);
+    clip.check_document_masks()?;
+    let clip = Session::resolve_clipboard_fonts(src, clip);
+    let mut d = definitions_document(src, &clip);
+    clip.source_settings.give(&mut d);
+    Ok((d, clip.source_settings.carried_profiles()))
+}
+
+/// The document of `clip`, which holds resources of `src` and no objects, with the swatches, graphic
+/// styles and Symbol Options of `src`.
+fn definitions_document(src: &Document, clip: &Clipboard) -> Document {
     let mut d = clip.to_document();
     // A new document's default swatches and graphic styles give way to the source's of the same
     // name or id, so a design draws with the source's.
@@ -3757,7 +3787,7 @@ pub(crate) fn graph_design_library(src: &Document) -> Result<Option<Document>> {
         options.give(&mut d, name);
     }
     d.title = src.title.clone();
-    Ok(Some(d))
+    d
 }
 
 /// Add graph designs `names` of `src` to `d`, with the swatches, patterns, symbols, styles,

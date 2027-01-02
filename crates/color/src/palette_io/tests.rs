@@ -119,6 +119,47 @@ fn native_round_trip_keeps_cmyk_spot_and_groups() {
     assert!(read("{\"format\": \"other\", \"version\": 1, \"name\": \"x\"}", "x").is_err());
 }
 
+/// Pattern swatches at the start, side by side, at the end and alone in a group come back in their
+/// places, and [`read`] leaves them out.
+#[test]
+fn native_files_keep_pattern_swatches_in_their_places() {
+    let tiles = |name: &str, pattern: &str| Swatch {
+        name: name.into(),
+        paint: Paint::Pattern { pattern: pattern.into(), xf: Default::default() },
+        global: false,
+        spot: false,
+    };
+    let mut lib = sample();
+    lib.swatches.splice(0..0, [tiles("A", "Dots"), tiles("B", "Lines")]);
+    lib.groups[0].swatches.insert(1, tiles("C", "Lines"));
+    lib.groups.push(SwatchGroup { name: "Patterns".into(), swatches: vec![tiles("D", "Dots")] });
+    let mut plain = lib.clone();
+    plain.swatches.retain(|w| !matches!(w.paint, Paint::Pattern { .. }));
+    plain.groups.iter_mut().for_each(|g| g.swatches.retain(|w| !matches!(w.paint, Paint::Pattern { .. })));
+
+    let bytes = write_native(&lib, Some("text"));
+    assert_eq!(read_bytes(&bytes, "x").unwrap(), plain);
+    let parts = || read_parts(&bytes, "x").unwrap();
+    assert_eq!((parts().document.as_deref(), parts().damaged), (Some("text"), false));
+    assert_eq!(parts().into_library(|_| true), (lib.clone(), false));
+    let (dots, missing) = parts().into_library(|pattern| pattern == "Dots");
+    assert_eq!(dots.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["A", "Ink", "Fade", "Tiles", "R=255 G=0 B=0", "Mist", "D"]);
+    assert!(missing);
+    // The swatches after a missing one keep their order, also when the file holds only its place.
+    let want = ["B", "Ink", "Fade", "R=255 G=0 B=0", "C", "Mist"];
+    let mut file: Value = serde_json::from_slice(&bytes).unwrap();
+    let first = file["patterns"][0].clone();
+    for record in [first, serde_json::json!({"at": 0, "swatch": null}), serde_json::json!({"at": 0})] {
+        file["patterns"][0] = record;
+        let parts = read_parts(file.to_string().as_bytes(), "x").unwrap();
+        let (lines, missing) = parts.into_library(|pattern| pattern != "Dots");
+        assert_eq!((lines.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), missing), (want.to_vec(), true));
+    }
+
+    // Without the document that holds the patterns, the file is the one of a library without them.
+    assert_eq!(write_native(&lib, None), write(&plain, PaletteFormat::Native).unwrap());
+}
+
 #[test]
 fn gpl_writes_rgb_with_group_headers_and_reads_comments_and_headers() {
     let text = written(&sample(), PaletteFormat::Gpl);

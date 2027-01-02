@@ -1080,15 +1080,18 @@ fn a_pattern_from_a_ai_library_keeps_a_color_the_library_lacks() {
     let art = &doc.pattern("Dots").unwrap().art;
     let fill = art.first().and_then(|n| n.appearance.fill()).map(|f| f.paint.color());
     assert_eq!(fill, Some(Some(vectorcraft_color::Color::cmyk(0.0, 0.5, 1.0, 0.0))), "{art:?}");
-    // Copy to User Defined would write a .vcswatches file, which can't hold the pattern swatch: it is
-    // refused, writes nothing and leaves the library loaded.
-    let dir = std::env::temp_dir().join(format!("vc-pattern-copy-{}", std::process::id()));
+    // The library copied to User Defined has the same swatches and brings the pattern in the same color.
+    let dir = vectorcraft_testkit::TempDir::new("ai-library-pattern-copy");
     s.swatch_libraries.set_user_dir(Some(dir.to_string_lossy().to_string()));
-    let e = s.execute("swatch.library.copyToUser", &json!({"library": id})).unwrap_err().to_string();
-    assert!(e.contains("`textures` has pattern swatches"), "{e}");
-    assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none(), "nothing written");
-    assert!(s.execute("swatch.library.get", &json!({"library": id})).is_ok());
-    std::fs::remove_dir_all(&dir).ok();
+    let copy = s.execute("swatch.library.copyToUser", &json!({"library": id})).unwrap();
+    assert_eq!((&copy["library"], &copy["copied"]), (&json!("user/textures.vcswatches"), &json!(true)), "{copy}");
+    let copied = s.execute("swatch.library.get", &json!({"library": copy["library"]})).unwrap();
+    assert_eq!((&copied["swatches"], &copied["groups"]), (&lib["swatches"], &lib["groups"]));
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("swatch.library.add", &json!({"library": copy["library"], "names": ["Tiles"]})).unwrap();
+    let art = &s.doc().unwrap().doc.pattern("Dots").unwrap().art;
+    let fill = art.first().and_then(|n| n.appearance.fill()).map(|f| f.paint.color());
+    assert_eq!(fill, Some(Some(vectorcraft_color::Color::cmyk(0.0, 0.5, 1.0, 0.0))), "{art:?}");
 }
 
 /// A `.ai` file without a palette of its own, and a document with no swatches, are refused as

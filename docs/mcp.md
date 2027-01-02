@@ -14628,8 +14628,11 @@ swatches selected in the Swatches panel (#4919). → `{id, count}`
 {"name":"run_command","arguments":{"command":"addon.color.swatchLegend","params":{"columns":6,"values":["hex","cmyk"]}}}
 ```
 `swatch.library.save {path?, format?: "vcswatches"|"gpl"|"ase"|"css", names?, name?, user?}` writes the document's
-swatches as a library. `.vcswatches` keeps color models, global and spot swatches, gradients, and color
-groups. `.gpl` is 8-bit RGB. A swatch exchange `.ase` file keeps solid colors in their own model
+swatches as a library. `.vcswatches` keeps color models, global and spot swatches, gradients, color
+groups, and pattern swatches with their patterns and the nested patterns, symbols, images and colors the tiles use.
+A linked image in a tile stays linked: the file keeps its link and a preview of at most 256 pixels on a side. An ICC
+profile that the document's own file carried is kept with the patterns.
+Earlier versions of VectorCraft open such a file without its pattern swatches. `.gpl` is 8-bit RGB. A swatch exchange `.ase` file keeps solid colors in their own model
 (RGB, CMYK, Lab or Gray) as global, spot or process colors and keeps color groups. It writes a tint swatch
 as the color it shows and leaves gradients out. CSS writes custom properties and adds stops where
 neighboring stops of a Classic gradient use two spot inks, showing them printed over each other. It also adds stops
@@ -14642,7 +14645,8 @@ folder of the desktop app. VectorCraft lists `.vcswatches`, `.gpl` and `.ase` fi
 `user`). CSS files are written to the folder and do not appear under User Defined. The reply's `count` is the number
 of swatches written. `.gpl` and `.ase` hold solid colors only, and CSS leaves freeform and contour gradients out. When CSS leaves
 out stops from gradients that need more than 16,384, the warning names the first 20 affected swatches and counts
-the rest. The app shows the warning in the status bar. `swatch.library.load {path? | data? |
+the rest. `.gpl`, `.ase` and CSS leave pattern swatches out, and a warning names them in the same way. The app shows the
+warnings in the status bar. `swatch.library.load {path? | data? |
 dataBase64?, name?}` loads a `.vcswatches`, `.gpl`, swatch exchange (`.ase`) or color book (`.acb`) file, or another
 document's swatches, as a library to add from. From an `.ase` file it reads RGB, CMYK, Lab and Gray colors as global,
 spot or process swatches and keeps their color groups. A color book (such as a Pantone book you own) gives its RGB,
@@ -14650,6 +14654,9 @@ CMYK or Lab colors named with the book's prefix and suffix ("PANTONE 185 C"), as
 them as process colors; `.acb` files are read, never written. A file in the user library folder, or a file with the
 same extension and bytes as one there, loads as that User Defined library (category `user`). A file larger than 256 MB
 is refused before it is read when the free memory has no room for it, and always in the web app.
+When the pattern swatches or graph designs in a `.vcswatches` file are damaged, the rest of the library loads and
+`warnings` says so. For a User Defined library, `swatch.library.add`, `graph.column`, `graph.marker` and
+`graph.design {library, add}` repeat that in `warning`.
 From a document, such as a `.ai` or `.eps` swatch library, it reads the colors, tints, gradients and pattern swatches
 in the document's order and color groups; `swatch.library.add` brings a pattern swatch's pattern, with its tile and
 art, into the document as a pattern swatch under the library swatch's name. The swatch goes into its color group when
@@ -14692,24 +14699,26 @@ no swatches, and a `.ai`, `.eps` or PostScript file whose swatches are only the 
 "`<file>` has no swatches of its own", unless the document has graph designs: it then loads with no swatches. The
 Swatch Libraries filter of Other Library… lists `.ai`, `.ait` and `.eps` (`.epsf`) files as well as the library files.
 A document's graph designs come with it: the reply's `graphDesigns` counts them, and
-`graph.column`, `graph.marker` and `graph.design` take the library's id as `library` until the app quits (a User
-Defined copy made with `swatch.library.copyToUser` holds the swatches alone, so the designs stay under the loaded id).
+`graph.column`, `graph.marker` and `graph.design` take the library's id as `library` until the app quits. A User
+Defined copy made with `swatch.library.copyToUser` keeps the designs, which are then listed under the copy's id every
+time the app starts.
 `graph.column {design, library}` and `graph.marker {design, library}` copy a design the document lacks into it, with the
 swatches, patterns, symbols, styles, brushes and images its art uses, in the same undo step as the graph change.
 `graph.design {new: name | true, ids?|id?}` makes a design of the selection or of the objects given, in their stacking
 order whatever order `ids` lists them in; an id that names no object is an error.
 `graph.design {library, add: name | [names]}` copies designs without applying them and returns `{added, existing}`, and
 `graph.design {library}` lists the library's designs. A design the document already has under the same name stays as it
-is. `graph.column` and `graph.marker` with no `design`, and `graph.design {}`, list the loaded libraries that hold
-designs as `libraries: [{library, name, designs}]`. Copying a graph and pasting it into another document brings the designs its series
+is. `graph.column` and `graph.marker` with no `design`, and `graph.design {}`, list the loaded and User Defined
+libraries that hold designs as `libraries: [{library, name, designs}]`. Copying a graph and pasting it into another document brings the designs its series
 draw with in the same way; a pasted graph is drawn again with the document's design of that name when that design
 would draw it otherwise. The graphs already in the document that draw with a design the copy or paste adds, one a copied
 design's art uses included, are drawn again with it.
 `swatch.library.copyToUser {library}` copies a loaded library into the user library folder of the desktop
 app (a library file as it is; a document's swatches or a library loaded from `data` or `dataBase64`
-as `.vcswatches`; a library with pattern swatches is refused) under a name no file there has, and lists it as User
+as `.vcswatches`, with its pattern swatches and the document's graph designs) under a name no file there has, and lists it as User
 Defined from then on; until the app quits, commands given its loaded id use the copy → `{library, name, count, path, copied}` (`copied: false`
-when the folder already held the same file). Without a user library folder the command is disabled.
+when the folder already held the same file). `warning` names the pattern swatches it leaves out because the document
+lacks their pattern. Without a user library folder the command is disabled.
 These commands refuse a parameter of the wrong form with an error that names it: `library`, `apply`, `path`, `data`,
 `dataBase64`, `format` and `name` must be strings, `names` must be a list of names, and `focus`, `replace` and `user`
 must be true or false. `graphicStyle.saveLibrary` checks `path`, `name`, `names` and `user` the same way,

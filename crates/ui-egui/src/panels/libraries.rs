@@ -1422,6 +1422,7 @@ fn apply(app: &mut VectorcraftApp, library: &str, act: Act) {
             }
             match cmd {
                 "library.copyItems" | "library.moveItems" => transfer(app, cmd, p),
+                "library.add" if p["ids"].is_array() => add_art(app, p),
                 _ => run_and_report(app, cmd, p),
             }
         }
@@ -1429,6 +1430,34 @@ fn apply(app: &mut VectorcraftApp, library: &str, act: Act) {
         Act::RenameGroup(g) => ask_group_name(app, library, Some(&g), Value::Null),
         Act::RenameItem(kind, item) => ask_item_name(app, library, kind, &item),
         Act::Pick(pick) => pick.apply(&mut app.ui.library_picks.1),
+    }
+}
+
+/// Add art dropped from the canvas with `library.add` and params `p`, saying in the status bar the name
+/// it has in the library and the heading it is under, whether the library had it already, and whether the
+/// search hides it. A warning of the command stays instead.
+fn add_art(app: &mut VectorcraftApp, p: Value) {
+    let text = p["kind"] == "text";
+    match app.run("library.add", p) {
+        Ok(added) if added["warning"].is_null() => {
+            let name = added["name"].as_str().unwrap_or_default();
+            let library = added["library"].as_str().and_then(|id| app.session.libraries.get(id)).map(|l| l.name.clone()).unwrap_or_default();
+            let query = app.ui.library_search.trim().to_lowercase();
+            let hidden = !name.to_lowercase().contains(&query);
+            let said = match (added["existing"] == true, text, hidden) {
+                (false, false, false) => "Added {name} to {library} under Graphics",
+                (false, false, true) => "Added {name} to {library} under Graphics. Clear the search to see it",
+                (false, true, false) => "Added {name} to {library} under Text",
+                (false, true, true) => "Added {name} to {library} under Text. Clear the search to see it",
+                (true, false, false) => "{library} already has {name} under Graphics",
+                (true, false, true) => "{library} already has {name} under Graphics. Clear the search to see it",
+                (true, true, false) => "{library} already has {name} under Text",
+                (true, true, true) => "{library} already has {name} under Text. Clear the search to see it",
+            };
+            app.status(crate::i18n::fmt(said, &[("name", name), ("library", &library)]));
+        }
+        Ok(_) => {}
+        Err(e) => report::<()>(app, Err(e)),
     }
 }
 

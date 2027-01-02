@@ -13,18 +13,16 @@ use vectorcraft_graph::{
 use crate::cmd::clipboard::resources::{Imported, import_graph_designs};
 use crate::cmd::inline::symbols_sized;
 use crate::cmd::repeater::refresh_stored_inline_wrap;
-use crate::cmd::swatchlib::{concealed_library_id, shown_library_id};
+use crate::cmd::swatchlib::{DesignLibrary, design_libraries, design_library, shown_library_id};
 use crate::cmd::textwrap::{KEPT_SHAPES, WrapRefreshBudget};
 use crate::cmd::tile_fit::original_tile;
 use crate::cmd::typecmd::{refresh_bounds, refresh_bounds_for_first_frame};
 use crate::cmd::{bad, ok, str_param};
 use crate::{NodeId, Result, Session};
 
-/// The library param `library` names: a document Other Library… loaded (`swatch.library.load`)
-/// that holds graph designs, by its id, the id a reply showed for it, or its name (in any case, as
-/// swatch library names are matched). `None` without
-/// `library`.
-fn library_param(s: &Session, p: &Value, cmd: &str) -> Result<Option<Arc<Document>>> {
+/// The library param `library` names: a loaded or User Defined swatch library that holds graph
+/// designs ([`design_library`]). `None` without `library`.
+fn library_param(s: &Session, p: &Value, cmd: &str) -> Result<Option<DesignLibrary>> {
     let key = match p.get("library") {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::String(k)) => k.as_str(),
@@ -33,36 +31,27 @@ fn library_param(s: &Session, p: &Value, cmd: &str) -> Result<Option<Arc<Documen
             return Err(bad(cmd, format!("`library` is a library id or name (see {list})")));
         }
     };
-    let libs = &s.graph_design_libraries;
-    let own = concealed_library_id(s, key);
-    libs.get(key)
-        .or_else(|| own.as_deref().and_then(|id| libs.get(id)))
-        .or_else(|| libs.iter().find(|l| l.name.eq_ignore_ascii_case(key)))
-        .map(|l| Some(l.doc.clone()))
-        .ok_or_else(|| bad(cmd, format!("no library `{key}`")))
+    design_library(s, key).map(Some).ok_or_else(|| bad(cmd, format!("no library `{key}`")))
 }
 
-/// The loaded libraries' designs, as lists show them: `[{library, name, designs}]`; `None` when no
-/// loaded library holds graph designs.
+/// The designs of the loaded and User Defined libraries, as lists show them: `[{library, name,
+/// designs}]`; `None` when no such library holds graph designs.
 pub(super) fn libraries_json(s: &Session) -> Option<Value> {
-    let libs: Vec<Value> = s
-        .graph_design_libraries
-        .iter()
-        .map(|l| json!({ "library": shown_library_id(s, &l.id), "name": l.name, "designs": design_names(&l.doc) }))
-        .collect();
+    let libs: Vec<Value> =
+        design_libraries(s).map(|l| json!({ "library": shown_library_id(s, &l.id), "name": l.name, "designs": design_names(&l.doc) })).collect();
     (!libs.is_empty()).then(|| json!(libs))
 }
 
 /// The library design `p`'s `design` names, with the library to bring it in from, when `p` gives a
 /// `library` and the document has no design of that name: the document's own design of a name is
 /// the one a graph draws with.
-pub(super) fn from_library(s: &Session, p: &Value, cmd: &str) -> Result<Option<(Arc<Document>, String)>> {
+pub(super) fn from_library(s: &Session, p: &Value, cmd: &str) -> Result<Option<(DesignLibrary, String)>> {
     let Some(lib) = library_param(s, p, cmd)? else { return Ok(None) };
     let Some(Value::String(n)) = p.get("design") else { return Ok(None) };
     if s.doc()?.doc.graph_designs.iter().any(|x| x.name == *n) {
         return Ok(None);
     }
-    if !lib.graph_designs.iter().any(|x| x.name == *n) {
+    if !lib.doc.graph_designs.iter().any(|x| x.name == *n) {
         return Err(bad(cmd, format!("no design named `{n}`")));
     }
     Ok(Some((lib, n.clone())))
@@ -71,18 +60,19 @@ pub(super) fn from_library(s: &Session, p: &Value, cmd: &str) -> Result<Option<(
 /// Add designs `names` of library `lib` to `d` with the resources their art uses, and redraw the
 /// graphs that already name a design the document lacked: one of `names`, or one their art uses.
 /// The graphs in the art of the symbols that came in are drawn with the designs the document kept.
-pub(super) fn bring_in(d: &mut Document, lib: &Document, names: &[String]) -> Result<Vec<String>> {
-    let imported = import_graph_designs(lib, d, names)?;
+/// → what the library's file lost while it was read, and the warnings of the import.
+pub(super) fn bring_in(d: &mut Document, lib: &DesignLibrary, names: &[String]) -> Result<Vec<String>> {
+    let imported = import_graph_designs(&lib.doc, d, names)?;
     if !imported.added_designs.is_empty() {
         refresh_graphs(d, &imported.added_designs, &[], &BTreeSet::new(), &imported.added_patterns)?;
     }
-    Ok(imported.warnings)
+    Ok(lib.notes.iter().cloned().chain(imported.warnings).collect())
 }
 
 /// [`bring_in`] library design `name` for graph `id`, whose new spec is `spec`: when that redraws
 /// the graph, `spec` takes the rectangle the redraw gave it, so a graph moved or resized since it
 /// was last drawn stays where it is.
-pub(super) fn bring_in_for(d: &mut Document, lib: &Document, name: &str, id: NodeId, spec: &mut GraphSpec) -> Result<Vec<String>> {
+pub(super) fn bring_in_for(d: &mut Document, lib: &DesignLibrary, name: &str, id: NodeId, spec: &mut GraphSpec) -> Result<Vec<String>> {
     let warnings = bring_in(d, lib, &[name.to_string()])?;
     if let Some(g) = d.node(id).and_then(|n| n.extras().graph.as_deref()) {
         spec.rect = g.rect;
@@ -448,7 +438,7 @@ pub(super) fn design(s: &mut Session, p: &Value) -> Result<Value> {
     // as they are.
     if let Some(mut wanted) = names_param(p, "add", C)? {
         let lib = library_param(s, p, C)?.ok_or_else(|| bad(C, "missing `library`"))?;
-        if let Some(n) = wanted.iter().find(|n| !lib.graph_designs.iter().any(|x| x.name == **n)) {
+        if let Some(n) = wanted.iter().find(|n| !lib.doc.graph_designs.iter().any(|x| x.name == **n)) {
             return Err(bad(C, format!("no design named `{n}`")));
         }
         let mut seen = std::collections::HashSet::new();
@@ -460,7 +450,7 @@ pub(super) fn design(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(out);
     }
     if let Some(lib) = library_param(s, p, C)? {
-        return Ok(json!({ "designs": design_names(&lib) }));
+        return Ok(json!({ "designs": design_names(&lib.doc) }));
     }
     // The list, with the designs no graph draws with (Select Unused picks those).
     let d = &s.doc()?.doc;

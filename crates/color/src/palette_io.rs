@@ -1,5 +1,5 @@
 //! Swatch library files: the native `.vcswatches` JSON (colour models, global, spot, gradients
-//! and colour groups exactly), `.gpl` palettes (8-bit RGB; colour groups as `# Group:` comment
+//! and colour groups exactly, and pattern swatches with the document that holds their patterns),`.gpl` palettes (8-bit RGB; colour groups as `# Group:` comment
 //! headers), swatch exchange `.ase` files (binary: solid colors in their own model, global, spot
 //! and process colors, color groups), color books `.acb` (read only: the books a user owns, such
 //! as a Pantone book) and CSS custom properties (written only).
@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 pub use craft_cms::palette::css_property;
 use craft_cms::palette::{self as cms_palette, Palette, PaletteColor, PaletteError, PaletteGroup, PaletteSwatch};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::gradient::{ExpandedStop, MAX_SPREAD_STOPS, premultiplied_stops};
 use crate::{Color, Gradient, GradientKind, Paint, Swatch, SwatchGroup, SwatchLibrary};
@@ -60,8 +61,8 @@ impl PaletteFormat {
     pub fn binary(self) -> bool {
         self == PaletteFormat::Ase
     }
-    /// Does [`write`] keep a swatch with `paint` in a file of this format? None and patterns are
-    /// never written; `.gpl` and `.ase` hold solid colors only, and CSS holds no freeform gradients.
+    /// Does [`write`] keep a swatch with `paint` in a file of this format? It writes neither None nor
+    /// patterns, which only [`write_native`] writes, with their document; `.gpl` and `.ase` hold solid colors only, and CSS holds no freeform gradients.
     pub fn holds(self, paint: &Paint) -> bool {
         match paint {
             Paint::Solid { .. } => true,
@@ -75,13 +76,99 @@ impl PaletteFormat {
     }
 }
 
-/// The native file: a header around the library.
-#[derive(Serialize, Deserialize)]
-struct NativeFile {
-    format: String,
+/// The native file as it is written: a header around the library, which is without its pattern
+/// swatches, then the pattern swatches with their places and the document that holds their patterns.
+/// A reader that doesn't know the last two reads the rest.
+#[derive(Serialize)]
+struct NativeOut<'a> {
+    format: &'a str,
     version: u32,
     #[serde(flatten)]
     library: SwatchLibrary,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    patterns: Vec<PlacedSwatch<Swatch>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    document: Option<&'a str>,
+}
+
+/// The native file as it is read. What is wrong in `patterns` and `document` leaves the library
+/// readable.
+#[derive(Deserialize)]
+struct NativeFile {
+    format: String,
+    #[serde(rename = "version")]
+    _version: u32,
+    #[serde(flatten)]
+    library: SwatchLibrary,
+    #[serde(default)]
+    patterns: Value,
+    #[serde(default)]
+    document: Value,
+}
+
+/// A pattern swatch of a native file and its place in the library.
+#[derive(Serialize, Deserialize)]
+struct PlacedSwatch<S> {
+    /// Its position in the list it belongs to, pattern swatches counted.
+    at: usize,
+    /// The position of its color group. `None`: it is ungrouped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group: Option<usize>,
+    swatch: S,
+}
+
+/// What a library file holds ([`read_parts`]): the library without its pattern swatches, and the parts
+/// of a `.vcswatches` file with those.
+pub struct LibraryParts {
+    library: SwatchLibrary,
+    /// The pattern swatches. `None` is one that can't be read, whose place is known.
+    patterns: Vec<PlacedSwatch<Option<Swatch>>>,
+    /// The document that holds the patterns and graph designs, a native file in Base64.
+    pub document: Option<String>,
+    /// Whether some of the pattern swatches or the document can't be read.
+    pub damaged: bool,
+}
+
+impl LibraryParts {
+    /// The library, with the pattern swatches whose pattern `holds` has in their places. → the library,
+    /// and whether pattern swatches are missing from it.
+    pub fn into_library(self, holds: impl Fn(&str) -> bool) -> (SwatchLibrary, bool) {
+        let (mut library, mut missing) = (self.library, false);
+        let mut lists: Vec<Vec<(usize, Option<Swatch>)>> = Vec::new();
+        lists.resize_with(library.groups.len() + 1, Vec::new);
+        for PlacedSwatch { at, group, swatch } in self.patterns {
+            let swatch = swatch.filter(|w| matches!(&w.paint, Paint::Pattern { pattern, .. } if holds(pattern)));
+            missing |= swatch.is_none();
+            match group.map_or(Some(0), |g| g.checked_add(1)).and_then(|i| lists.get_mut(i)) {
+                Some(list) => list.push((at, swatch)),
+                None => missing = true,
+            }
+        }
+        let own = std::iter::once(&mut library.swatches).chain(library.groups.iter_mut().map(|g| &mut g.swatches));
+        for (list, added) in own.zip(lists) {
+            put_in_places(list, added);
+        }
+        (library, missing)
+    }
+}
+
+/// Put each of `added` into `list` at its position in the result, or at the end when that is past it.
+/// `None` is a swatch that is missing: the positions after it count it, and the result closes the gap.
+fn put_in_places(list: &mut Vec<Swatch>, mut added: Vec<(usize, Option<Swatch>)>) {
+    if added.is_empty() {
+        return;
+    }
+    added.sort_by_key(|(at, _)| *at);
+    let mut rest = std::mem::take(list).into_iter();
+    let mut gaps = 0;
+    for (at, swatch) in added {
+        list.extend(rest.by_ref().take(at.saturating_sub(list.len() + gaps)));
+        match swatch {
+            Some(swatch) => list.push(swatch),
+            None => gaps += 1,
+        }
+    }
+    list.extend(rest);
 }
 
 const NATIVE_FORMAT: &str = "vcswatches";
@@ -175,8 +262,8 @@ fn palette_error(err: PaletteError) -> String {
     }
 }
 
-/// Write `lib` in `format` → the file's bytes. Pattern swatches (their tiles live in a document)
-/// and None are left out; `.gpl` keeps solid colours only, as 8-bit RGB, and `.ase` keeps solid
+/// Write `lib` in `format` → the file's bytes. Pattern swatches (their tiles live in a document, see
+/// [`write_native`]) and None are left out; `.gpl` keeps solid colours only, as 8-bit RGB, and `.ase` keeps solid
 /// colors in their own model. Writing `.ase` fails for a library with more colors and groups than
 /// [`read_bytes`] reads from one file.
 pub fn write(lib: &SwatchLibrary, format: PaletteFormat) -> Result<Vec<u8>, String> {
@@ -205,16 +292,7 @@ pub fn write_noting(lib: &SwatchLibrary, format: PaletteFormat) -> Result<Writte
 fn write_bytes(lib: &SwatchLibrary, format: PaletteFormat, limited: &mut Vec<usize>) -> Result<Vec<u8>, String> {
     let keep = |w: &&Swatch| format.holds(&w.paint);
     let text = match format {
-        PaletteFormat::Native => {
-            let strip = |list: &[Swatch]| list.iter().filter(keep).cloned().collect::<Vec<_>>();
-            let library = SwatchLibrary {
-                name: lib.name.clone(),
-                swatches: strip(&lib.swatches),
-                groups: lib.groups.iter().map(|g| SwatchGroup { name: g.name.clone(), swatches: strip(&g.swatches) }).collect(),
-            };
-            let file = NativeFile { format: NATIVE_FORMAT.into(), version: 1, library };
-            serde_json::to_string_pretty(&file).unwrap_or_default()
-        }
+        PaletteFormat::Native => return Ok(write_native(lib, None)),
         PaletteFormat::Gpl => {
             return cms_palette::write_palette_typed(&to_cms_palette(lib, true), cms_palette::PaletteFormat::Gpl).map_err(palette_error);
         }
@@ -224,6 +302,29 @@ fn write_bytes(lib: &SwatchLibrary, format: PaletteFormat, limited: &mut Vec<usi
         PaletteFormat::Css => write_css(lib, keep, limited),
     };
     Ok(text.into_bytes())
+}
+
+/// Write `lib` as a `.vcswatches` file. `document` is the document that holds the patterns of its
+/// pattern swatches, a native file in Base64; without it the pattern swatches are left out. None is
+/// always left out.
+pub fn write_native(lib: &SwatchLibrary, document: Option<&str>) -> Vec<u8> {
+    let mut patterns = vec![];
+    let mut split = |list: &[Swatch], group: Option<usize>| {
+        let mut kept = vec![];
+        for (at, w) in list.iter().filter(|w| !matches!(w.paint, Paint::None)).enumerate() {
+            if !matches!(w.paint, Paint::Pattern { .. }) {
+                kept.push(w.clone());
+            } else if document.is_some() {
+                patterns.push(PlacedSwatch { at, group, swatch: w.clone() });
+            }
+        }
+        kept
+    };
+    let swatches = split(&lib.swatches, None);
+    let groups = lib.groups.iter().enumerate().map(|(i, g)| SwatchGroup { name: g.name.clone(), swatches: split(&g.swatches, Some(i)) }).collect();
+    let library = SwatchLibrary { name: lib.name.clone(), swatches, groups };
+    let file = NativeOut { format: NATIVE_FORMAT, version: 1, library, patterns, document };
+    serde_json::to_vec_pretty(&file).unwrap_or_default()
 }
 
 /// One line of text: no line breaks or tabs.
@@ -358,12 +459,17 @@ pub fn is_gpl(text: &str) -> bool {
     content(text).starts_with(GPL_HEADER)
 }
 
-/// Read a `.vcswatches` or `.gpl` library (detected from its content). `name` names it when the
-/// file doesn't.
+/// Read a `.vcswatches` or `.gpl` library (detected from its content), without pattern swatches.
+/// `name` names it when the file doesn't.
 pub fn read(text: &str, name: &str) -> Result<SwatchLibrary, String> {
+    read_text_parts(text, name).map(|parts| parts.library)
+}
+
+/// [`read`], with the pattern swatches and the document of a `.vcswatches` file.
+fn read_text_parts(text: &str, name: &str) -> Result<LibraryParts, String> {
     let text = content(text);
     if text.starts_with(GPL_HEADER) {
-        return cms_palette::read_palette_typed(text.as_bytes(), name).map(from_cms_palette).map_err(palette_error);
+        return cms_palette::read_palette_typed(text.as_bytes(), name).map(|p| alone(from_cms_palette(p))).map_err(palette_error);
     }
     if text.starts_with('{') {
         let f: NativeFile = serde_json::from_str(text).map_err(|e| format!("not a swatch library: {e}"))?;
@@ -374,9 +480,38 @@ pub fn read(text: &str, name: &str) -> Result<SwatchLibrary, String> {
         if lib.name.trim().is_empty() {
             lib.name = name.into();
         }
-        return Ok(lib);
+        let mut damaged = false;
+        let list = match f.patterns {
+            Value::Null => vec![],
+            Value::Array(list) => list,
+            _ => {
+                damaged = true;
+                vec![]
+            }
+        };
+        let listed = list.len();
+        let placed = list.into_iter().filter_map(|v| serde_json::from_value::<PlacedSwatch<Option<Value>>>(v).ok());
+        let patterns: Vec<PlacedSwatch<Option<Swatch>>> = placed
+            .map(|p| PlacedSwatch { at: p.at, group: p.group, swatch: p.swatch.and_then(|swatch| serde_json::from_value(swatch).ok()) })
+            .collect();
+        damaged |= patterns.iter().any(|p| p.swatch.is_none());
+        damaged |= patterns.len() < listed;
+        let document = match f.document {
+            Value::Null => None,
+            Value::String(document) => Some(document),
+            _ => {
+                damaged = true;
+                None
+            }
+        };
+        return Ok(LibraryParts { library: lib, patterns, document, damaged });
     }
     Err("not a swatch library (.vcswatches or .gpl)".into())
+}
+
+/// The parts of a file that holds `library` and nothing else.
+fn alone(library: SwatchLibrary) -> LibraryParts {
+    LibraryParts { library, patterns: vec![], document: None, damaged: false }
 }
 
 /// Is `text` a library [`read`] understands?
@@ -386,12 +521,17 @@ pub fn sniff(text: &str) -> bool {
 }
 
 /// Read the bytes of a library file: a swatch exchange `.ase` file, else a `.vcswatches` or
-/// `.gpl` library ([`read`]). `name` names it when the file doesn't.
+/// `.gpl` library ([`read`]), without pattern swatches. `name` names it when the file doesn't.
 pub fn read_bytes(bytes: &[u8], name: &str) -> Result<SwatchLibrary, String> {
+    read_parts(bytes, name).map(|parts| parts.library)
+}
+
+/// [`read_bytes`], with the pattern swatches and the document of a `.vcswatches` file.
+pub fn read_parts(bytes: &[u8], name: &str) -> Result<LibraryParts, String> {
     if bytes.starts_with(ASE_SIGNATURE) || bytes.starts_with(ACB_SIGNATURE) {
-        return cms_palette::read_palette_typed(bytes, name).map(from_cms_palette).map_err(palette_error);
+        return cms_palette::read_palette_typed(bytes, name).map(|p| alone(from_cms_palette(p))).map_err(palette_error);
     }
-    read(&String::from_utf8_lossy(bytes), name)
+    read_text_parts(&String::from_utf8_lossy(bytes), name)
 }
 
 /// Are `bytes` a library [`read_bytes`] understands? Text that isn't valid UTF-8 is checked as

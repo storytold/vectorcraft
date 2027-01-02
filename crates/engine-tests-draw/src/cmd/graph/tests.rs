@@ -7285,20 +7285,44 @@ fn canceling_pattern_editing_brings_back_a_tile_with_the_renamed_design() {
     assert_eq!(s.execute("graph.design", &json!({})).unwrap()["unused"], json!([]));
 }
 
+/// The User Defined copy of a library offers the graph designs, also in a later session. The loaded id
+/// finds them in the copy until the library is deleted.
 #[test]
-fn a_library_copied_to_user_defined_keeps_its_graph_designs_under_the_loaded_id() {
+fn a_library_copied_to_user_defined_keeps_its_graph_designs() {
     let dir = vectorcraft_testkit::TempDir::new("graph-design-library-user");
     let mut s = Session::new();
     s.swatch_libraries.set_user_dir(Some(dir.to_string_lossy().to_string()));
     let loaded = load_coin_library(&mut s);
-    // The User Defined copy is a swatch file: it holds the swatches alone.
     let copy = s.execute("swatch.library.copyToUser", &json!({"library": loaded})).unwrap()["library"].as_str().unwrap().to_string();
     assert_ne!(copy, loaded);
-    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
-    let libraries = s.execute("graph.design", &json!({})).unwrap()["libraries"].clone();
-    assert_eq!(libraries, json!([{"library": loaded, "name": libraries[0]["name"], "designs": ["Coin"]}]));
+    let mut later = Session::new();
+    later.swatch_libraries.set_user_dir(Some(dir.to_string_lossy().to_string()));
+    for s in [&mut s, &mut later] {
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let libraries = s.execute("graph.design", &json!({})).unwrap()["libraries"].clone();
+        assert_eq!(libraries, json!([{"library": copy, "name": "Coins", "designs": ["Coin"]}]));
+        assert_eq!(s.execute("graph.design", &json!({"library": copy})).unwrap(), json!({"designs": ["Coin"]}));
+    }
     assert_eq!(s.execute("graph.design", &json!({"library": loaded})).unwrap(), json!({"designs": ["Coin"]}));
-    assert!(s.execute("graph.design", &json!({"library": copy})).is_err());
+    let added = later.execute("graph.design", &json!({"library": copy, "add": "Coin"})).unwrap();
+    assert_eq!(added["added"], json!(["Coin"]));
+    let gold = later.doc().unwrap().doc.swatch("Gold").map(|w| (w.global, w.paint.color()));
+    assert_eq!(gold, Some((true, vectorcraft_color::Color::from_hex("#d4a017"))), "the color of the design's art comes with it");
+    assert!(added["warning"].is_null(), "{added}");
+    let file = dir.join("Coins.vcswatches");
+    let mut library: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    s.execute("swatch.library.delete", &json!({"library": copy})).unwrap();
+    assert!(s.execute("graph.design", &json!({})).unwrap()["libraries"].is_null());
+    assert!(s.execute("graph.design", &json!({"library": loaded})).is_err());
+
+    // What a damaged file lost is a warning of the command that uses a design of it.
+    library["patterns"] = json!([{"at": 0}]);
+    std::fs::write(&file, library.to_string()).unwrap();
+    let mut last = Session::new();
+    last.swatch_libraries.set_user_dir(Some(dir.to_string_lossy().to_string()));
+    last.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let added = last.execute("graph.design", &json!({"library": copy, "add": "Coin"})).unwrap();
+    assert_eq!((&added["added"], &added["warning"]), (&json!(["Coin"]), &json!(crate::cmd::swatchlib::UNREAD_PATTERNS)));
 }
 
 /// A library over 256 MB needs free memory for it, which isn't known here.

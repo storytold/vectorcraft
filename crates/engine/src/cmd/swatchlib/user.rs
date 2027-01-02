@@ -227,8 +227,8 @@ impl<L: LibraryFile> Libraries<L> {
         if let Some(why) = self.user_dir().and_then(unreadable_folder) {
             return Err(bad(cmd, format!("the user library folder can't be read: {why}")));
         }
-        let listed = self.user_entry(&info.id).and_then(|e| Some((e.path.clone()?, e.file_hash?, e.lib.clone(), e.notes.clone())));
-        let (path, hash, lib, notes) = listed.ok_or_else(|| bad(cmd, format!("`{}` isn't a User Defined library", info.name)))?;
+        let listed = self.user_entry(&info.id).and_then(|e| Some((e.path.clone()?, e.file_hash?, e.lib.clone(), e.notes.clone(), e.doc.clone())));
+        let (path, hash, lib, notes, doc) = listed.ok_or_else(|| bad(cmd, format!("`{}` isn't a User Defined library", info.name)))?;
         let skipped = self.rescan_files();
         log_skipped(&skipped);
         if let Some(now) = self.user_entry(&info.id) {
@@ -241,7 +241,7 @@ impl<L: LibraryFile> Libraries<L> {
         }
         let after = |e: &Extra<L>| e.info.category == "user" && e.path.as_ref().is_some_and(|p| p.to_lowercase() > path.to_lowercase());
         let place = self.extra.iter().position(after).unwrap_or(self.extra.len());
-        self.extra.insert(place, Extra { info: info.clone(), path: Some(path), file_hash: Some(hash), lib, notes });
+        self.extra.insert(place, Extra { info: info.clone(), path: Some(path), file_hash: Some(hash), lib, notes, doc });
         Err(bad(cmd, format!("`{file}` can't be read: {why}")))
     }
 
@@ -263,7 +263,6 @@ impl<L: LibraryFile> Libraries<L> {
         let copies = self.copied.extract_if(.., |(_, user)| user == id);
         self.deleted.extend(copies.map(|(loaded, _)| loaded));
         self.saved_as.remove(&id.to_lowercase());
-        self.pattern_docs.remove(id);
         self.extra.retain(|e| e.info.id != id);
         self.deleted.insert(id.to_string());
         self.changes += 1;
@@ -342,9 +341,6 @@ impl<L: LibraryFile> Libraries<L> {
         self.renamed.push((old.to_string(), new.to_string()));
         self.deleted.remove(new);
         self.changes += 1;
-        if let Some(doc) = self.pattern_docs.remove(old) {
-            self.pattern_docs.insert(new.to_string(), doc);
-        }
     }
 }
 
