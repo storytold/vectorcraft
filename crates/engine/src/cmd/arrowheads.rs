@@ -328,7 +328,7 @@ fn clip_paint(clip: &Node) -> Vec<Node> {
     [paint.background, paint.fill, paint.stroke].into_iter().flatten().collect()
 }
 
-/// The areas the shown paths and gradient meshes in `n` (an outlined stroke) fill, clipped by its
+/// The areas the shown paths, compound paths and gradient meshes in `n` (an outlined stroke) fill, clipped by its
 /// clip groups, whose clipping paths' own fills paint unclipped. A stroke with a gradient along or
 /// across it is outlined as gradient meshes clipped to the stroke's outline.
 fn fills_in(n: &Node, out: &mut Shapes) {
@@ -346,10 +346,9 @@ fn fills_in(n: &Node, out: &mut Shapes) {
             inside.anchors -= out.anchors;
             out.push_clipped(inside, &outline, rule);
         }
-        _ => match n.children() {
-            Some(children) => children.iter().for_each(|c| fills_in(c, out)),
-            None => fills(n, out),
-        },
+        // An outline with a hole is a compound path, which has the fill that its contours lack.
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => fills(n, out),
+        _ => n.children().into_iter().flatten().for_each(|c| fills_in(c, out)),
     }
 }
 
