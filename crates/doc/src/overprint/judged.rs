@@ -7,6 +7,7 @@ use std::sync::Arc;
 use vectorcraft_color::{BlendMode, Color, Paint};
 
 use super::{DiscardWhite, any_overprints};
+use crate::symbol_overrides::recolors_art;
 use crate::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLayer};
 
 /// On an object whose art Separations Preview makes in the object's own colors and separates afterward: what
@@ -173,27 +174,69 @@ pub(crate) fn judge_again(art: &mut Node) {
 /// The names of the symbols whose art holds anything set to overprint ([`any_overprints`]), in it or in
 /// the symbols that the instances in it show. The first symbol of a name counts.
 pub fn overprinting_symbols(doc: &Document) -> BTreeSet<String> {
-    let mut seen = HashSet::new();
-    let mut shown_in: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut next = vec![];
-    for s in doc.symbols.iter().filter(|s| seen.insert(s.name.as_str())) {
-        // Preparing the art for plates can take the overprint off a character.
-        if any_overprints(&s.art) || s.art.extras().overprint_judge.is_some() {
-            next.push(s.name.as_str());
-        }
-        s.art.walk(&mut |n| {
-            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
-                shown_in.entry(symbol).or_default().push(&s.name);
+    RecoloredOverprints::of(doc.symbols.iter().map(|s| (s.name.as_str(), &*s.art))).overprinting
+}
+
+/// The symbols that overprint, and those whose art shows them in other colors.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecoloredOverprints {
+    /// The symbols of [`overprinting_symbols`].
+    overprinting: BTreeSet<String>,
+    /// The symbols whose art has an instance that changes the colors of one of `overprinting`
+    /// ([`recolors_art`]), in it or in the symbols that the instances in it show.
+    holders: BTreeSet<String>,
+}
+
+impl RecoloredOverprints {
+    /// Those among `symbols`, each given by its name and its art. The first symbol of a name counts.
+    pub fn of<'a>(symbols: impl IntoIterator<Item = (&'a str, &'a Node)>) -> Self {
+        let mut seen = HashSet::new();
+        let mut shown_in: HashMap<&str, Vec<&str>> = HashMap::new();
+        let (mut overprinting, mut recolored) = (vec![], vec![]);
+        for (name, art) in symbols.into_iter().filter(|(name, _)| seen.insert(*name)) {
+            // Preparing the art for plates can take the overprint off a character.
+            if any_overprints(art) || art.extras().overprint_judge.is_some() {
+                overprinting.push(name);
             }
-        });
-    }
-    let mut found = BTreeSet::new();
-    while let Some(name) = next.pop() {
-        if found.insert(name.to_owned()) {
-            next.extend(shown_in.get(name).into_iter().flatten());
+            art.walk(&mut |n| {
+                if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                    shown_in.entry(symbol).or_default().push(name);
+                    if recolors_art(n) {
+                        recolored.push((symbol.as_str(), name));
+                    }
+                }
+            });
         }
+        let with_those_around = |mut next: Vec<&'a str>| {
+            let mut found = BTreeSet::new();
+            while let Some(name) = next.pop() {
+                if found.insert(name.to_owned()) {
+                    next.extend(shown_in.get(name).into_iter().flatten().copied());
+                }
+            }
+            found
+        };
+        let overprinting = with_those_around(overprinting);
+        let holders = recolored.into_iter().filter(|(symbol, _)| overprinting.contains(*symbol)).map(|(_, holder)| holder).collect();
+        Self { holders: with_those_around(holders), overprinting }
     }
-    found
+
+    /// Whether the art of the symbol named `name` overprints, in it or in the symbols it shows.
+    pub fn overprints(&self, name: &str) -> bool {
+        self.overprinting.contains(name)
+    }
+
+    /// Whether the art of the symbol named `name` shows overprinting art that an instance in it, or in the
+    /// symbols it shows, recolors.
+    pub fn held_by(&self, name: &str) -> bool {
+        self.holders.contains(name)
+    }
+
+    /// Whether `n` is an instance that recolors overprinting art, or one of a symbol that shows such an
+    /// instance ([`Self::held_by`]).
+    pub fn drawn_by(&self, n: &Node) -> bool {
+        matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.held_by(symbol) || (self.overprints(symbol) && recolors_art(n)))
+    }
 }
 
 #[cfg(test)]
@@ -354,5 +397,37 @@ mod tests {
         }
         let found = overprinting_symbols(&d);
         assert_eq!(found.iter().map(String::as_str).collect::<Vec<_>>(), ["Around", "Around both", "Ink", "Loop", "Loop back", "Type"]);
+    }
+
+    /// An instance that recolors a symbol counts when that symbol overprints, and so does each symbol around it.
+    #[test]
+    fn symbols_that_show_recolored_overprinting_art_are_found() {
+        let recolored = |symbol: &str| {
+            let mut n = instance(symbol);
+            n.appearance.set_fill(Paint::solid(MAGENTA));
+            n
+        };
+        let plain = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let arts = [
+            ("Ink", square(&Paint::solid(WHITE), None)),
+            ("Plain", plain),
+            ("Shows", instance("Ink")),
+            ("Recolors", recolored("Ink")),
+            ("Around", instance("Recolors")),
+            ("Recolors plain", recolored("Plain")),
+        ]
+        .map(|(name, art)| (name, Node::group(NodeId(5), vec![Arc::new(art)])));
+        let found = RecoloredOverprints::of(arts.iter().map(|(name, art)| (*name, art)));
+        assert_eq!(found.holders.iter().map(String::as_str).collect::<Vec<_>>(), ["Around", "Recolors"]);
+        for (n, drawn) in [
+            (instance("Ink"), false),
+            (recolored("Ink"), true),
+            (recolored("Shows"), true),
+            (recolored("Plain"), false),
+            (instance("Around"), true),
+            (instance("Missing"), false),
+        ] {
+            assert_eq!(found.drawn_by(&n), drawn, "{:?}", n.kind);
+        }
     }
 }

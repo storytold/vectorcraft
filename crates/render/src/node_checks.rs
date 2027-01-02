@@ -533,8 +533,8 @@ pub(crate) struct ThreeDDefinitions {
     patterns: BTreeSet<String>,
     /// The symbols that paint with one of `patterns`, in their art or in the symbols it shows.
     painting: BTreeSet<String>,
-    /// The symbols whose art overprints ([`vectorcraft_doc::overprint::overprinting_symbols`]).
-    overprinting: BTreeSet<String>,
+    /// The symbols whose art overprints, and those that show it in other colors.
+    recolored: vectorcraft_doc::overprint::RecoloredOverprints,
 }
 
 impl ThreeDDefinitions {
@@ -560,7 +560,8 @@ impl ThreeDDefinitions {
                 }
             }
         }
-        let mut found = Self { overprinting: vectorcraft_doc::overprint::overprinting_symbols(doc), ..Self::default() };
+        let recolored = vectorcraft_doc::overprint::RecoloredOverprints::of(doc.symbols.iter().map(|s| (s.name.as_str(), &*s.art)));
+        let mut found = Self { recolored, ..Self::default() };
         // Art found to hold a 3D effect or, when the flag is set, to paint with a pattern that holds
         // one. What shows or paints with it is found next.
         let holds = |held: &HeldThreeD| held.effect || found.recolors_overprints(held);
@@ -591,7 +592,13 @@ impl ThreeDDefinitions {
 
     /// Whether the art of the symbol named `name` overprints, in it or in the symbols it shows.
     pub(crate) fn overprints(&self, name: &str) -> bool {
-        self.overprinting.contains(name)
+        self.recolored.overprints(name)
+    }
+
+    /// Whether an object that holds `held` shows overprinting art that an instance recolors, in it or in the
+    /// symbols it shows.
+    pub(crate) fn shows_recolored_overprints(&self, held: &HeldThreeD) -> bool {
+        self.recolors_overprints(held) || held.symbols.iter().any(|s| self.recolored.held_by(s))
     }
 
     /// Whether an instance in the art that `held` is of changes the colors of overprinting art.

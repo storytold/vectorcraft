@@ -1389,7 +1389,9 @@ static NO_SYMBOLS: BTreeMap<String, Around> = BTreeMap::new();
 
 /// What is around the symbols that `doc`'s layers draw in a blend mode or an isolated group, when a symbol has
 /// overprints. Every instance of a symbol shares the art prepared for it, so one in an isolated group, where that
-/// art covers what is below it, counts for all, and so does one that repaints the art.
+/// art covers what is below it, counts for all, and so does one that repaints the art or is in a knockout group.
+/// A recolored instance in the art of a symbol with a use in a knockout group therefore keeps the paints without
+/// ink in every use of that symbol.
 /// A symbol in type counts as isolated, whatever is around the type.
 /// What a frame drawn with `opts` leaves out ([`crate::node_checks::left_out`]) doesn't, but for the hidden keys that
 /// the steps of a blend show.
@@ -1578,9 +1580,21 @@ impl How<'_> {
     fn separates_art(&self, n: &Node) -> bool {
         let held = || {
             let held = HeldThreeD::of(n);
-            held.alone().unwrap_or_else(|| self.three_d.get_or_init(|| Cow::Owned(ThreeDDefinitions::of(self.doc))).held_by(&held))
+            held.alone().unwrap_or_else(|| self.definitions().held_by(&held))
         };
         self.plates.is_some() && (has_three_d(n) || (drawn_through_art(n) && held()))
+    }
+
+    /// What the symbols and patterns of the document hold, found when first needed.
+    fn definitions(&self) -> &ThreeDDefinitions {
+        self.three_d.get_or_init(|| Cow::Owned(ThreeDDefinitions::of(self.doc)))
+    }
+
+    /// Whether the art made from `n`, which keeps its colors ([`Self::keeps_colors`]), has overprinting art that an
+    /// instance recolors: `n` is such an instance, or a Repeat, an envelope or another object that shows one. An
+    /// object with a 3D effect has shading of its own and does not count.
+    fn makes_recolored_overprints(&self, n: &Node) -> bool {
+        crate::node_checks::repaints_symbol(n) || (!has_three_d(n) && self.definitions().shows_recolored_overprints(&HeldThreeD::of(n)))
     }
 
     /// Whether Separations Preview draws `n` and the objects in it in their own colors and separates
@@ -2217,7 +2231,7 @@ fn prepare_node(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &
         how.blend_on_spot_plates(&mut source);
         how.darken(&mut source, None);
         let around = how.around.get().with_made(n);
-        let inkless = if around.knocks_out && crate::node_checks::repaints_symbol(n) {
+        let inkless = if around.knocks_out && how.makes_recolored_overprints(n) {
             Some(InklessOverprints::KnockOut)
         } else if around.leaves_out() && !around.knocks_out {
             Some(InklessOverprints::LeftOut { follows_strokes: around.follows_strokes })

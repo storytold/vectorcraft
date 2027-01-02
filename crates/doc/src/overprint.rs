@@ -14,7 +14,7 @@ use vectorcraft_color::{BlendMode, Color, GradientKind, GradientStop, Paint};
 use crate::{AppearanceItem, Document, ImageBlob, Node, NodeId, NodeKind, StrokeLayer};
 
 pub(crate) use judged::judge_again;
-pub use judged::{InklessOverprints, OverprintJudge, PaintJudge, overprinting_symbols};
+pub use judged::{InklessOverprints, OverprintJudge, PaintJudge, RecoloredOverprints, overprinting_symbols};
 
 /// `Document.unknown` key of files from before per-fill/stroke overprint: the ids of objects
 /// marked Overprint Black ([`Document::migrate_overprint_black`]).

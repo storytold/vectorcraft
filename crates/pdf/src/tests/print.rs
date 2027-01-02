@@ -2605,32 +2605,79 @@ fn overprints_follow_the_colors_that_instances_give_symbol_art() {
     }
 }
 
+/// A page of cyan below a stroke whose Scatter brush places one copy of its art over the page: an instance of
+/// "Mark", a page-sized overprinting rectangle filled with `own`, or, with `held`, of a symbol whose art is that
+/// instance. The instance gives the rectangle the fill `given`, as a stain with `stains`.
+fn stamped_over_cyan(own: Paint, given: Option<Paint>, (held, stains): (bool, bool)) -> Document {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    use vectorcraft_doc::{NodeId, Symbol, SymbolOverride};
+    let page = |fill| Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Appearance::basic(fill, Paint::None, 0.0));
+    let instance = |symbol: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Default::default() });
+    let mut art = page(own);
+    art.appearance.fill_mut().unwrap().overprint = true;
+    let mut recolored = instance("Mark");
+    match given {
+        Some(fill) if stains => recolored.appearance.set_fill(fill),
+        fill => recolored.extras_mut().symbol_overrides = vec![SymbolOverride { fill, ..Default::default() }],
+    }
+    let shown = if held { instance("Holder") } else { recolored.clone() };
+    // The unpainted rectangle gives the copy its size.
+    let tile = Node::group(NodeId(0), vec![Arc::new(page(Paint::None)), Arc::new(shown)]);
+    let line = shapes::line(craft_geom::Point::new(0.0, 50.0), craft_geom::Point::new(200.0, 50.0));
+    let mut line = Node::path(NodeId(0), line, Appearance::basic(Paint::None, Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), 1.0));
+    line.appearance.stroke_mut().unwrap().brush = Some("Stamp".into());
+    let mut d = over_cyan(vec![line]);
+    for (name, art) in [("Mark", art), ("Holder", Node::group(NodeId(0), vec![Arc::new(recolored)]))] {
+        d.symbols.push(Symbol { dynamic: true, name: name.into(), art: Arc::new(art) });
+    }
+    let scatter =
+        Scatter { art: tile, size: (100.0, 100.0), spacing: (100.0, 100.0), scatter: (0.0, 0.0), rotation: (0.0, 0.0), ..Default::default() };
+    let kind = BrushKind::Scatter(Scatter { colorization: Colorization::None, ..scatter });
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Stamp".into(), kind }]);
+    d
+}
+
 /// With simulated overprints, an instance in the art of a brush overprints or knocks out by the color that it
 /// gives its symbol, as an instance on the page does.
 #[test]
 fn simulated_overprints_follow_the_colors_of_instances_in_brush_art() {
-    use vectorcraft_brush::{Brush, BrushKind, Scatter};
-    use vectorcraft_doc::{NodeId, SymbolOverride};
     let paint = |m: f32| Paint::solid(Color::cmyk(0.0, m, 0.0, 0.0));
     let simulate = settings(json!({"advanced": {"overprints": "simulate"}}));
     for (own, given, leaves_cyan) in [(0.0, 1.0, true), (1.0, 0.0, false)] {
-        // The copies of a Scatter brush, 20 pt apart, keep the instance. An Art brush bends its art and leaves it out.
-        let stamp = shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0));
-        let mut art = Node::path(NodeId(0), stamp, Appearance::basic(paint(own), Paint::None, 0.0));
-        art.appearance.fill_mut().unwrap().overprint = true;
-        let mut tile = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Default::default() });
-        tile.extras_mut().symbol_overrides = vec![SymbolOverride { fill: Some(paint(given)), ..Default::default() }];
-        let line = shapes::line(craft_geom::Point::new(0.0, 50.0), craft_geom::Point::new(200.0, 50.0));
-        let mut line = Node::path(NodeId(0), line, Appearance::basic(Paint::None, paint(1.0), 1.0));
-        line.appearance.stroke_mut().unwrap().brush = Some("Bar".into());
-        let mut d = over_cyan(vec![line]);
-        d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Mark".into(), art: Arc::new(art) });
-        let kind = BrushKind::Scatter(Scatter { art: tile, ..Default::default() });
-        vectorcraft_brush::store(&mut d, &[Brush { name: "Bar".into(), kind }]);
+        let d = stamped_over_cyan(paint(own), Some(paint(given)), (false, false));
         let printed = printed_document(&d, &simulate);
-        // Magenta over the cyan is dark in red and green, white over it in neither, and the cyan alone only in red.
-        let [red, green, _] = render_region(&printed, Rect::new(0.0, 0.0, 200.0, 100.0), 1.0).over_white(50, 50);
-        assert_eq!([red < 128, green < 128], [leaves_cyan; 2], "magenta {own} given {given}: red {red}, green {green}");
+        let [red, green, ..] = render_region(&printed, Rect::new(0.0, 0.0, 200.0, 100.0), 1.0).over_white(20, 25);
+        assert_eq!(red < 128, leaves_cyan, "magenta {own} given {given}: red {red}");
+        // Only the magenta of the brush takes the green away.
+        assert_eq!(green < 100, given > 0.0, "magenta {own} given {given}: green {green}");
+    }
+}
+
+/// On the plates of PDF and PostScript separations, an instance in the art of a brush overprints or knocks out by
+/// the color that it gives its symbol with a change or a stain, also inside another symbol. An instance that
+/// gives none prints as the symbol's art does. With Discard White Overprint off, white leaves the cyan.
+#[test]
+fn separations_follow_the_colors_of_instances_in_brush_art() {
+    let paint = |m: f32| Paint::solid(Color::cmyk(0.0, m, 0.0, 0.0));
+    let (white, magenta) = (paint(0.0), paint(1.0));
+    let separate = settings(json!({"output": {"mode": "separations"}}));
+    for (own, given, discards, leaves_cyan, inks) in [
+        (&white, None, true, false, false),
+        (&magenta, None, true, true, true),
+        (&white, Some(&magenta), true, true, true),
+        (&magenta, Some(&white), true, false, false),
+        (&white, Some(&magenta), false, true, true),
+        (&magenta, Some(&white), false, true, false),
+    ] {
+        for how in [(false, false), (false, true), (true, false)] {
+            let mut d = stamped_over_cyan(own.clone(), given.cloned(), how);
+            d.setup.discard_white_overprint = discards;
+            let what = format!("{own:?} given {given:?}, discards {discards}, (in another symbol, stains) {how:?}");
+            assert_eq!([has_ink(&d, "Cyan", 20), has_ink(&d, "Magenta", 20)], [leaves_cyan, inks], "{what}: PDF plates");
+            let postscript = plan(&d, &PrintOptions { settings: separate.clone(), postscript: true, ..Default::default() }).unwrap();
+            let red = render_region(&postscript.plates[0], Rect::new(0.0, 0.0, 200.0, 100.0), 1.0).over_white(20, 25)[0];
+            assert_eq!(red < 128, leaves_cyan, "{what}: PostScript Cyan plate");
+        }
     }
 }
 

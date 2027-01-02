@@ -4,7 +4,9 @@
 use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Calligraphic, Colorization};
 use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
-use vectorcraft_doc::{Appearance, ColorMode, Document, Effect, Knockout, Node, NodeId, NodeKind, Symbol, SymbolOverride};
+use vectorcraft_doc::{
+    Appearance, ColorMode, Document, Effect, EnvelopeKind, Knockout, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, Symbol, SymbolOverride, TileType,
+};
 
 use crate::{Arc, RenderOptions, Renderer, proof};
 
@@ -146,10 +148,28 @@ fn a_recolored_instance_in_a_blending_group_leaves_the_inks_below_it() {
 }
 
 /// On the Cyan plate, a square of a symbol with a blend mode of its own hides the cyan member below it in a
-/// knockout group over white, when its instance paints it magenta or gray.
+/// knockout group over white, when its instance paints it magenta or gray. So does an instance in a Repeat or an
+/// envelope, and one in a symbol that these show.
 #[test]
 fn recolored_art_that_blends_knocks_out_in_a_knockout_group() {
     let gray = Paint::solid(Color::Gray { k: 0.5 });
+    let live = |kind| Node::new(NodeId(906), kind);
+    let in_repeat = |n: Node| {
+        let kind =
+            RepeatKind::Grid { h_spacing: 0.0, v_spacing: 0.0, rows: 1, cols: 1, grid_type: TileType::Grid, flip_rows: false, flip_cols: false };
+        live(NodeKind::Repeat(RepeatSpec { kind, source: vec![Arc::new(n)] }))
+    };
+    // The unpainted page gives the envelope its size.
+    let in_envelope = |n: Node| {
+        live(NodeKind::Envelope {
+            content: vec![Arc::new(Node::group(NodeId(907), vec![Arc::new(sheet(Paint::None)), Arc::new(n)]))],
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(Affine::IDENTITY),
+        })
+    };
     for (what, given) in [("object", magenta()), ("fill", gray.clone()), ("object", gray)] {
         let mut mark = overprinting(sheet(white()));
         if what == "object" {
@@ -157,13 +177,21 @@ fn recolored_art_that_blends_knocks_out_in_a_knockout_group() {
         } else {
             mark.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
         }
-        let member = recolored(instance("Mark"), SymbolOverride { fill: Some(given.clone()), ..Default::default() });
-        let mut group = Node::group(NodeId(904), vec![Arc::new(sheet(cmyk(1.0, 0.0, 0.0))), Arc::new(member)]);
-        group.knockout = Knockout::On;
-        let mut d = over_cyan(mark, instance("Mark"), group);
-        let under = d.layers[0].children().unwrap()[0].id;
-        d.node_mut(under).unwrap().appearance.set_fill(white());
-        assert!(shown(&d).0[0] <= 1.0, "{what} given {given:?}");
+        let direct = || recolored(instance("Mark"), SymbolOverride { fill: Some(given.clone()), ..Default::default() });
+        for (place, member) in [
+            ("by itself", direct()),
+            ("in a Repeat", in_repeat(direct())),
+            ("in a symbol in a Repeat", in_repeat(instance("Holder"))),
+            ("in an envelope", in_envelope(direct())),
+            ("in a symbol in an envelope", in_envelope(instance("Holder"))),
+        ] {
+            let mut group = Node::group(NodeId(904), vec![Arc::new(sheet(cmyk(1.0, 0.0, 0.0))), Arc::new(member)]);
+            group.knockout = Knockout::On;
+            let mut d = over_cyan(mark.clone(), direct(), group);
+            let under = d.layers[0].children().unwrap()[0].id;
+            d.node_mut(under).unwrap().appearance.set_fill(white());
+            assert!(shown(&d).0[0] <= 1.0, "{what} {place} given {given:?}");
+        }
     }
 }
 

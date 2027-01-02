@@ -18,7 +18,7 @@ use vectorcraft_doc::inks::{Link, StopPlates, inks_with, plates, spot_color, sto
 use vectorcraft_doc::overprint::{
     DiscardWhite, OverprintBlack, any_overprints, clear_overprints, colorized_shown_key, darken_overprints_except, image_overprints_whole,
     image_row_draws, is_black_ink, is_colorized_image, knockout_shape_of, knocks_out_as_painted, mode_overprints, only_knocks_out,
-    over_knockout_shape, refuses_colorize,
+    over_knockout_shape, overprinting_symbols, refuses_colorize,
 };
 use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
 use vectorcraft_doc::repeater_template::template_name_in;
@@ -1127,6 +1127,7 @@ impl<'a> Separator<'a> {
             )
             .with_overprinting_files(self.overprinting_tiles.stamps.clone())
         } else {
+            let (policy, own_colors, own_swatches, ink) = (discard_white.clone(), colors.clone(), swatches.clone(), plate.clone());
             vectorcraft_doc::BrushPlate::with_source_symbols(
                 move |piece| {
                     colors.node(&swatches, &plate, piece);
@@ -1135,6 +1136,13 @@ impl<'a> Separator<'a> {
                 Some(discard_white),
                 symbols,
             )
+            .with_overprints(move |piece| {
+                let separator = Separator::with_colors(&own_swatches, own_colors.clone(), false);
+                separator.clear_inkless_overprints(&ink, piece, &policy, &|_| false, false, false);
+                let mut art = Arc::new(piece.clone());
+                darken_overprints_except(&mut art, &policy, &own_swatches.images, &|_| false);
+                *piece = Arc::unwrap_or_clone(art);
+            })
         };
         made.on_spot_ink(spot)
     }
@@ -1559,7 +1567,8 @@ impl<'a> Separator<'a> {
         let brushes = BrushLookup::default();
         let defer_stroke = |st: &StrokeLayer| brushes.stroke(source, st).is_some();
         let effects = mask_brushes.stamps_with_effects(source);
-        let keep_stamp_symbols = effects || (mask_brushes.uses_symbols() && (self.postscript || source.setup.discard_white_overprint));
+        let judges_stamps = || self.postscript || source.setup.discard_white_overprint || !overprinting_symbols(source).is_empty();
+        let keep_stamp_symbols = effects || (mask_brushes.uses_symbols() && judges_stamps());
         let mut brush_symbols = BTreeMap::new();
         let spot_ink = spot_plate(plate);
         if spot_ink {
