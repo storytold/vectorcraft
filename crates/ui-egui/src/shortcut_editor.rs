@@ -6,6 +6,7 @@
 //! stage as `VectorcraftApp::shortcut_overrides`, from which the runtime builds the window's keymap.
 
 use std::borrow::Cow;
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -2004,25 +2005,27 @@ fn keep(app: &mut VectorcraftApp, keymap: &Keymap) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether `command` competes with the app's commands `defs` for a shortcut: only at application scope, or as a
+/// Whether `command` competes with the app's commands for a shortcut: only at application scope, or as a
 /// dynamic menu row (a script, a workspace, a proof setup) that carries params or a plug-in's command, installed or
-/// not. A panel, context or dialog command (Keyboard Shortcuts' Rename) does not.
-fn competes(command: &CommandRef, defs: &[CommandDef]) -> bool {
+/// not. A panel, context or dialog command (Keyboard Shortcuts' Rename) does not. `defs` gives the app's commands and
+/// is called only for a command whose scope has to be looked up in them.
+fn competes<'a>(command: &CommandRef, defs: impl FnOnce() -> &'a [CommandDef]) -> bool {
     if matches!(command.id.split('.').next(), Some("typeEditor" | "canvasView" | "shortcutSets")) {
         return false;
     }
     command.key() != command.id
         || vectorcraft_engine::cmd::plugin::is_command_id(&command.id)
-        || defs.iter().find(|d| d.command.key() == command.key()).is_some_and(|d| d.scope.is_app())
+        || defs().iter().find(|d| d.command.key() == command.key()).is_some_and(|d| d.scope.is_app())
 }
 
 /// Pins Zoom In and the Shared Points tool in `overrides` where the set gives their newer default shortcut to another
 /// command, with the app's command scopes ([`competes`]). Returns whether it added an entry, and what to say when the
-/// set was too full for one.
+/// set was too full for one. The app's commands are listed only when the set gives one of those shortcuts to another
+/// command whose scope has to be looked up.
 fn pin_new_defaults(overrides: &mut Overrides, snapshot: &Snapshot) -> (bool, Option<&'static str>) {
     let p = crate::keymap::platform();
-    let defs = crate::keymap::catalog_defs(p, snapshot);
-    let is_app = |key: &str| CommandRef::parse_key(key).is_some_and(|command| competes(&command, &defs));
+    let defs = LazyCell::new(|| crate::keymap::catalog_defs(p, snapshot));
+    let is_app = |key: &str| CommandRef::parse_key(key).is_some_and(|command| competes(&command, || &defs));
     let zoom = stored::pin_zoom_primary(overrides, p, &is_app);
     let shared_points = stored::pin_shared_points(overrides, p, &is_app);
     let full = if zoom == stored::DefaultPin::Full {
@@ -2041,8 +2044,8 @@ fn pin_new_defaults(overrides: &mut Overrides, snapshot: &Snapshot) -> (bool, Op
 /// [`pin_new_defaults`] does not take it for a set saved before those defaults. `None` when it needs none.
 fn keep_new_defaults(before: &Overrides, edited: &Overrides, snapshot: &Snapshot) -> Option<Overrides> {
     let p = crate::keymap::platform();
-    let defs = crate::keymap::catalog_defs(p, snapshot);
-    let is_app = |key: &str| CommandRef::parse_key(key).is_some_and(|command| competes(&command, &defs));
+    let defs = LazyCell::new(|| crate::keymap::catalog_defs(p, snapshot));
+    let is_app = |key: &str| CommandRef::parse_key(key).is_some_and(|command| competes(&command, || &defs));
     let mut kept = edited.clone();
     stored::keep_shared_defaults(before, &mut kept, p, &is_app).then_some(kept)
 }
@@ -2107,7 +2110,7 @@ fn restore_defaults(overrides: &mut Overrides, emptied: &[String], p: craft::key
     let mut given: HashSet<Trigger> = HashSet::new();
     for (command, texts) in read_entries(overrides) {
         let key = command.key();
-        if competes(&command, &defs) {
+        if competes(&command, || &defs) {
             let own = defaults.get(&key).copied().unwrap_or_default();
             let app_wide = texts.iter().filter_map(|t| Binding::parse(t).ok()).filter(|b| b.scope.as_ref().is_none_or(|s| s.is_app()));
             let triggers = app_wide.map(|b| b.trigger.effective(p));
@@ -2162,7 +2165,7 @@ pub(crate) fn move_type_copies(overrides: &mut Overrides, p: craft::keymap::Plat
     }
     // The shortcuts the set gives to other commands, a plug-in or a script that is not loaded yet among them.
     let app_wide = |b: &Binding| b.scope.as_ref().is_none_or(|scope| scope.is_app());
-    let others = read_entries(overrides).filter(|(command, _)| competes(command, &defs)).flat_map(|(_, texts)| usable_bindings(texts, p));
+    let others = read_entries(overrides).filter(|(command, _)| competes(command, || &defs)).flat_map(|(_, texts)| usable_bindings(texts, p));
     let mut taken: HashSet<Trigger> = others.filter(app_wide).map(|b| b.trigger.effective(p)).collect();
     // A command keeps its defaults without an entry, and with one whose shortcuts the keymap drops.
     let replaced: HashSet<String> = read_entries(overrides)
@@ -3431,6 +3434,41 @@ mod tests {
             assert_eq!(keymap.holder(&parse_chord("Shift+A").unwrap()), Some(command_of("tool:pen")), "{own:?}");
             let saved = app.ui.shortcut_sets.active_overrides(&BUILTINS).get("tool:sharedPoints").map(<[String]>::to_vec);
             assert_eq!(saved, Some(own.map(str::to_string).into_iter().collect()), "{own:?}: the dialog's set");
+        }
+    }
+
+    /// Putting a set in use, and keeping an edit of one, lists the app's commands only where the set gives a newer
+    /// default of Zoom In or the Shared Points tool to another command, once for both, and pins the two there. A command
+    /// with params is pinned against without the list.
+    #[test]
+    fn a_set_is_used_without_listing_the_commands_unless_it_shares_a_newer_default() {
+        // The set, how often the commands are listed, which of the two have an entry then, and whether an edit adds one.
+        let cases = [
+            (json!({}), 0, [false, false], false),
+            (json!({"view.grid": "F8"}), 0, [false, false], false),
+            (json!({"tool:pen": "Shift+A"}), 1, [false, true], true),
+            (json!({"view.fitAll": "Cmd+Shift+="}), 1, [true, false], true),
+            (json!({"tool:pen": "Shift+A", "view.fitAll": "Cmd+Shift+="}), 1, [true, true], true),
+            (json!({r#"window.workspace {"name":"Essentials"}"#: "Shift+A"}), 0, [false, true], true),
+            // A command with an entry of its own is not pinned.
+            (json!({"tool:pen": "Shift+A", "tool:sharedPoints": "Shift+9"}), 0, [false, true], false),
+        ];
+        let builds = || crate::keymap::DEFS_BUILDS.get();
+        for (entries, want, pinned, adds) in cases {
+            let (mut app, _ctx) = app();
+            let set = overrides(entries.clone());
+            app.ui.shortcut_sets.save_as("Mine", set.clone(), &BUILTINS).unwrap();
+            let before = builds();
+            assert_eq!(use_active_set(&mut app), None, "{entries}");
+            assert_eq!(builds() - before, want, "{entries}: lists of the commands");
+            let has = ["view.zoomIn", "tool:sharedPoints"].map(|key| app.shortcut_overrides.get(key).is_some());
+            assert_eq!(has, pinned, "{entries}: the entries of Zoom In and the Shared Points tool");
+
+            let snapshot = snapshot();
+            let before = builds();
+            let kept = keep_new_defaults(&Overrides::new(), &set, &snapshot);
+            assert_eq!(builds() - before, want, "{entries}: lists of the commands for an edit");
+            assert_eq!(kept.is_some(), adds, "{entries}: an edit gets an entry where it shares a default");
         }
     }
 
