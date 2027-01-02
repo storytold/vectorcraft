@@ -12,13 +12,16 @@
 //! there is more than one.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 
 use super::command_params::{Params, after, literal, parameter};
 use super::command_specs::{Code, Spec, declares};
 use super::flow::{Callable, arguments, callables};
+use super::shared_process::enclosing_brace;
+use super::types::name_len;
 use super::{
     calls_at, closure_body_start, contains, enclosing_block, enclosing_open, is_ident, mask, matching, norm, parallel, skip_ws, statement_end,
-    use_leaves, words,
+    use_leaves, without_leading_attributes, words,
 };
 
 const ENGINE_SRC: &str = "crates/engine/src";
@@ -34,9 +37,10 @@ pub(super) fn needed(files: &[(String, String)], codes: &[Code], specs: &[Spec])
             functions.entry(name).or_default().push((path.as_str(), keys));
         }
     }
-    let imports = parallel::map(codes, |code| imports(&code.m));
+    let imports = parallel::map(codes, |code| scoped_imports(&code.m));
     let keys = |(spec, run): &(&Spec, String)| {
-        let keys = of_run(&functions, &codes[spec.code].path, run, &imports[spec.code])?;
+        let visible: Vec<&str> = imports[spec.code].iter().filter(|(scope, _)| scope.contains(&spec.run.0)).map(|(_, path)| path.as_str()).collect();
+        let keys = of_run(&functions, &codes[spec.code].path, run, &visible)?;
         (!keys.is_empty()).then(|| (spec.id.clone(), keys.clone()))
     };
     runs.iter().filter_map(keys).collect()
@@ -50,9 +54,14 @@ fn name_of(run: &str) -> Option<&str> {
     run.bytes().all(|c| is_ident(c) || c == b':').then(|| run.rsplit("::").next()).flatten()
 }
 
-/// The paths that the `use`s of a file name.
-fn imports(m: &[u8]) -> Vec<String> {
-    imports_at(m).map(|(_, path)| path).collect()
+/// The paths that the `use`s of a file name, each with its [`import_scope`].
+fn scoped_imports(m: &[u8]) -> Vec<(Range<usize>, String)> {
+    imports_at(m).filter_map(|(at, path)| Some((import_scope(m, at)?, path))).collect()
+}
+
+/// The block or the file in which the name that the `use` or the `type` at `at` declares can be used.
+pub(super) fn import_scope(m: &[u8], at: usize) -> Option<Range<usize>> {
+    enclosing_brace(m, at).map_or(Some(0..m.len()), |open| matching(m, open).map(|close| open + 1..close))
 }
 
 /// The offset and path of each leaf in the file's imports.
@@ -61,16 +70,18 @@ pub(super) fn imports_at(m: &[u8]) -> impl Iterator<Item = (usize, String)> + '_
     words(m, b"use", 0, m.len()).into_iter().flat_map(move |at| use_leaves(&tree(at)).into_iter().map(move |path| (at, path)))
 }
 
-/// The keys of what runs a command, which the file `path` names `run`.
-fn of_run<'f>(functions: &'f Functions, path: &str, run: &str, imports: &[String]) -> Option<&'f BTreeSet<String>> {
+/// The keys of what runs a command, which the file `path` names `run` where it can use `imports`. `None` when the
+/// name comes from two imports, as under a `cfg`.
+fn of_run<'f>(functions: &'f Functions, path: &str, run: &str, imports: &[&str]) -> Option<&'f BTreeSet<String>> {
     let name = name_of(run)?;
     let named = functions.get(name)?;
     let own: Vec<_> = named.iter().filter(|(file, _)| *file == path).collect();
     if !run.contains("::") && !own.is_empty() {
         return only(&own);
     }
-    let mut paths = std::iter::once(run).chain(imports.iter().map(String::as_str));
-    let way = paths.find(|path| path.strip_suffix(name).is_some_and(|module| module.ends_with("::")))?;
+    let leads = |path: &str| path.strip_suffix(name).is_some_and(|module| module.ends_with("::"));
+    let ways: BTreeSet<&str> = if leads(run) { [run].into() } else { imports.iter().copied().filter(|path| leads(path)).collect() };
+    let way = ways.first().filter(|_| ways.len() == 1).copied()?;
     let in_module = |module: &str| {
         let files = [format!("{module}.rs"), format!("{module}/mod.rs")];
         let is_module = |file: &str| {
@@ -118,19 +129,21 @@ fn only<'f>(found: &[&'f (&str, BTreeSet<String>)]) -> Option<&'f BTreeSet<Strin
     if let [one] = found { Some(&one.1) } else { None }
 }
 
-/// The functions of `src` among `wanted`, each with the keys that it needs.
+/// The functions of `src` among `wanted`, each with the keys that it needs. One inside a module, an `impl` or another
+/// function is not what the file's own name or an import leads to, so it is left out.
 fn asking(src: &str, wanted: &HashSet<&str>) -> Vec<(String, BTreeSet<String>)> {
-    let names = src.match_indices("fn ").map(|(at, _)| src[at + "fn ".len()..].trim_start());
-    let mut declared = names.map(|rest| &rest[..rest.bytes().take_while(|&c| is_ident(c)).count()]).filter(|name| wanted.contains(name)).peekable();
-    if declared.peek().is_none() {
+    // Masking each file takes long. After a comment, the name is known only in the masked text.
+    let can_be_wanted = |(at, word): (usize, &str)| {
+        let rest = src[at + word.len()..].trim_start();
+        rest.starts_with('/') || wanted.contains(&rest[..rest.bytes().take_while(|&c| is_ident(c)).count()])
+    };
+    if !src.match_indices("fn").any(can_be_wanted) {
         return vec![];
-    }
-    if !src.contains("_req(") {
-        return declared.map(|name| (name.to_owned(), BTreeSet::new())).collect();
     }
     let m = mask(src);
     let all = callables(&m);
-    let own = all.iter().enumerate().filter(|(_, c)| c.scope.is_none() && wanted.contains(c.name.as_str()));
+    let is_own = |c: &Callable| c.scope.is_none() && wanted.contains(c.name.as_str()) && enclosing_brace(&m, c.span.0).is_none();
+    let own = all.iter().enumerate().filter(|(_, c)| is_own(c));
     own.map(|(index, c)| (c.name.clone(), keys(src, &m, &all, index))).collect()
 }
 
@@ -185,6 +198,27 @@ pub(super) fn always_runs(m: &[u8], c: &Callable, at: usize, allows_error_return
         && words(m, b"return", body, at).into_iter().all(|ret| allows_error_return && m[skip_ws(m, ret + "return".len())..].starts_with(b"Err"))
 }
 
+/// Whether the code at `at`, directly in the block that opens at `open`, can be left out of its statement:
+/// `exact.then(|| check(v))`, `exact && check(v)`.
+pub(super) fn can_skip(m: &[u8], open: usize, at: usize) -> bool {
+    is_conditional(&m[statement_start(&m[..at], open + 1)..at])
+}
+
+/// The words that a statement or an item starts with that ends with its block.
+const BLOCKS: &[&[u8]] = &[
+    b"const", b"else", b"enum", b"extern", b"fn", b"for", b"if", b"impl", b"loop", b"match", b"mod", b"pub", b"struct", b"trait", b"unsafe", b"while",
+];
+
+/// Whether the block from `open` to `close` ends the statement that starts at `from`. The block of `ready && { true }`
+/// and of `let size = if wide { 2 } else { 1 };` does not, nor does a block in the head of an `if` or a `match`.
+fn ends_statement(m: &[u8], from: usize, open: usize, close: usize) -> bool {
+    let head = without_leading_attributes(&m[from..open]).trim_ascii();
+    let is_macro = head.strip_suffix(b"!").is_some_and(|path| path.iter().all(|&c| is_ident(c) || matches!(c, b':' | b' ')));
+    let is_label = head.starts_with(b"'");
+    let goes_on = m.get(skip_ws(m, close + 1)).is_some_and(|next| b".?=!<>&|+/%^{".contains(next));
+    !goes_on && (head.is_empty() || is_macro || is_label || BLOCKS.contains(&&head[..name_len(head, 0)]))
+}
+
 /// The start of the last statement, outside nested brackets.
 fn statement_start(before: &[u8], mut at: usize) -> usize {
     let mut start = at;
@@ -192,10 +226,10 @@ fn statement_start(before: &[u8], mut at: usize) -> usize {
         match c {
             b'(' | b'[' | b'{' => {
                 let Some(close) = matching(before, at) else { break };
-                at = close;
-                if c == b'{' {
-                    start = at + 1;
+                if c == b'{' && ends_statement(before, start, at, close) {
+                    start = close + 1;
                 }
+                at = close;
             }
             b';' => start = at + 1,
             _ => {}
@@ -206,20 +240,22 @@ fn statement_start(before: &[u8], mut at: usize) -> usize {
 }
 
 /// Whether the code after `before`, the start of a statement, can be left out: it is in a closure, an arm or a
-/// condition, or under an attribute.
+/// condition, or under an attribute. The head of an `if`, a `match`, a `for` or a `while` runs each time the
+/// statement starts.
 fn is_conditional(before: &[u8]) -> bool {
     before.contains(&b'|')
         || [&b"&&"[..], b"=>", b"#["].iter().any(|text| contains(before, text))
-        || [&b"if"[..], b"match", b"else", b"while", b"for", b"loop", b"async"].iter().any(|word| !words(before, word, 0, before.len()).is_empty())
+        || [&b"else"[..], b"loop", b"async"].iter().any(|word| !words(before, word, 0, before.len()).is_empty())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, HashMap};
 
     use super::super::command_params::Known;
+    use super::super::command_specs::specs;
     use super::super::{Ctx, Hit, finish, lint_file, touches};
-    use super::{Functions, asking, imports, mask, of_run};
+    use super::{Functions, asking, mask, needed, of_run, scoped_imports};
 
     const CHART: &str = r#"
 use edit::{create, set_type as set_kind};
@@ -320,8 +356,11 @@ pub fn create(s: &mut Session, params: &Value) -> Result<Value> {
             assert_eq!(of_run(&functions, path, run, &[]), Some(&x), "{run}");
         }
         for source in ["use nested::edit::create;", "use self::nested::edit::create;"] {
-            assert_eq!(of_run(&functions, path, "create", &imports(&mask(source))), Some(&x), "{source}");
+            let imports = scoped_imports(&mask(source));
+            let imports: Vec<&str> = imports.iter().map(|(_, path)| path.as_str()).collect();
+            assert_eq!(of_run(&functions, path, "create", &imports), Some(&x), "{source}");
         }
+        assert_eq!(of_run(&functions, path, "create", &["nested::edit::create", "other::create"]), None, "one of two imports");
         functions.get_mut("create").unwrap().retain(|(file, _)| *file == sibling);
         assert_eq!(of_run(&functions, path, "nested::edit::create", &[]), Some(&y));
         assert_eq!(of_run(&functions, path, "other::edit::create", &[]), None);
@@ -340,6 +379,66 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
 }
 "#;
         assert_eq!(asking(src, &["create"].into()), [("create".to_owned(), BTreeSet::from(["y".to_owned()]))]);
+    }
+
+    #[test]
+    fn an_import_counts_only_in_its_own_module() {
+        let src = "mod unrelated {\n    use super::a::create;\n}\nuse super::b::create;\n\
+                   pub fn specs() -> Vec<CommandSpec> {\n    vec![cmd!(\"b.make\", \"Make\", [], None, \"{x?, y?}\", ok, create)]\n}\n";
+        let handler = |key: &str| format!("pub fn create(s: &mut Session, p: &Value) -> Result<Value> {{\n    s.make(f64_req(p, {key:?}, C)?)\n}}\n");
+        let files = [("chart", src.to_owned()), ("a", handler("x")), ("b", handler("y"))];
+        let files = files.map(|(name, src)| (format!("crates/engine/src/cmd/{name}.rs"), src));
+        let (codes, specs) = specs(&files);
+        let found = needed(&files, &codes, &specs);
+        assert_eq!(found, HashMap::from([("b.make".to_owned(), BTreeSet::from(["y".to_owned()]))]));
+    }
+
+    /// The keys that the function `create` needs, or `None` when `src` has no such function of its own.
+    fn asked(src: &str) -> Option<Vec<String>> {
+        match &asking(src, &["create"].into())[..] {
+            [] => None,
+            [(name, keys)] if name == "create" => Some(keys.iter().cloned().collect()),
+            more => panic!("{more:?}"),
+        }
+    }
+
+    #[test]
+    fn a_handler_is_found_with_any_space_and_only_at_the_top_of_its_file() {
+        for head in ["fn create", "fn\ncreate", "fn  create", "fn /* makes it */ create", "fn // makes it\ncreate"] {
+            let src = format!("pub {head}(s: &mut Session, p: &Value) -> Result<Value> {{\n    s.make(f64_req /* width */ (p, \"x\", C)?)\n}}\n");
+            assert_eq!(asked(&src), Some(vec!["x".to_owned()]), "{head}");
+            for around in ["mod unrelated", "impl Maker", "fn outer()"] {
+                assert_eq!(asked(&format!("use edit::create;\n{around} {{\n{src}}}\n")), None, "{around}: {head}");
+            }
+        }
+        assert_eq!(asked("fn create(s: &mut Session, p: &Value) {}\n"), Some(vec![]));
+        assert_eq!(asked("// fn create(p: &Value) {}\nfn created() {}\n"), None);
+    }
+
+    #[test]
+    fn a_read_counts_when_its_statement_cannot_leave_it_out() {
+        for (body, is_needed) in [
+            ("if has_x { s.update(); }\n    let x = f64_req(p, \"x\", C)?;", true),
+            ("if has_x { s.update(); } else { s.clear(); }\n    f64_req(p, \"x\", C)?;", true),
+            ("log! { s }\n    f64_req(p, \"x\", C)?;", true),
+            // A block that is an operand.
+            ("let _ = ready && { true } == bool_req(p, \"x\", C)?;", false),
+            ("if ready && { true } == bool_req(p, \"x\", C)? { s.update(); }", false),
+            ("let _ = { true } == bool_req(p, \"x\", C)?;", true),
+            // The head of a statement with a block runs, and its block can be left out.
+            ("match str_req(p, \"x\", C)? { \"a\" => s.a(), _ => s.b() }", true),
+            ("if bool_req(p, \"x\", C)? { s.update(); }", true),
+            ("for v in list_req(p, \"x\", C)? { s.add(v); }", true),
+            ("while bool_req(p, \"x\", C)? { s.update(); }", true),
+            ("match kind { Kind::A => s.a(f64_req(p, \"x\", C)?), Kind::B => s.b() }", false),
+            ("if ready { s.a() } else if bool_req(p, \"x\", C)? { s.b() }", false),
+            ("if ready && bool_req(p, \"x\", C)? { s.b() }", false),
+            ("let _ = ready.then(|| f64_req(p, \"x\", C)).transpose()?;", false),
+        ] {
+            let src = format!("fn create(s: &mut Session, p: &Value) -> Result<Value> {{\n    {body}\n    Ok(json!(1))\n}}\n");
+            let expected = if is_needed { vec!["x".to_owned()] } else { vec![] };
+            assert_eq!(asked(&src), Some(expected), "{body}");
+        }
     }
 
     #[test]
@@ -379,6 +478,16 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
             hits("fn run(s: &mut Session, mut p: Value) {\n    p[\"y\"] = json!(2);\n    s.execute(\"graph.create\", &p).unwrap();\n}\n"),
             [0; 0]
         );
+        // Through a `&mut`, the function can write to the object.
+        for (kind, lines) in [("&'a Value", vec![6]), ("&'a mut Value", vec![]), ("&'_ mut Value", vec![]), ("& mut Value", vec![])] {
+            let src = format!(
+                "fn run<'a>(s: &mut Session, p: {kind}) {{\n    s.execute(\"graph.create\", p).unwrap();\n}}\n\
+                 #[test]\nfn t() {{\n    run(s, &mut json!({{\"x\": 1}}));\n}}\n"
+            );
+            assert_eq!(hits_in(&src).iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{kind}");
+        }
+        let matched = "fn run(s: &mut Session, p: Value) {\n    match s.execute(\"graph.create\", &p) {\n        Ok(v) => v,\n        Err(e) => panic!(\"{e}\"),\n    };\n}\n";
+        assert_eq!(hits(matched), [9], "the head of a `match` always runs");
         let either = "fn run(s: &mut Session, p: Value) {\n    match s.kind() {\n        0 => s.execute(\"graph.create\", &p).unwrap(),\n        _ => s.execute(\"graph.name\", &p).unwrap(),\n    };\n}\n";
         assert_eq!(hits(either), [0; 0], "only one of the two commands runs");
     }

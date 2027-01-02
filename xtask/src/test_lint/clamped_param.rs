@@ -8,8 +8,8 @@
 //! that comes from a reader of [`READERS`] or from `get`, called with the params (`p` or `params`) and a
 //! literal key. It follows the methods of [`KEEPS_VALUE`], a `?`, arithmetic inside parentheses
 //! (`(number_or(…)? / 100.0).clamp(0.0, 1.0)`), and a closure that limits its own parameter
-//! (`.map(|v| v.max(0.0))`), unless the closure gave the parameter another number or checked it with a
-//! function of [`CHECKS`] before. A param that is read for the value of a call, as in
+//! (`.map(|v| v.max(0.0))`), unless the closure always gave the parameter another number or checked it with
+//! a function of [`CHECKS`] before. A param that is read for the value of a call, as in
 //! `unwrap_or(number_or(…)?)` or `unwrap_or_else(|| { number_or(…) })`, is followed into the methods after
 //! that call. After a closure that gives a number of its own (`.map(|_| 0.5)`) or makes another value from
 //! its parameter (`.map(|list| list.len())`), the rule stops.
@@ -17,8 +17,11 @@
 //! It does not follow a value into a local or another function, or out of a branch of an `if` or a
 //! `match`, and it does not report a limited number that is only compared.
 
+use std::collections::HashMap;
+
 use super::flow::{Span, arguments, locals, plain_let, receiver, unborrowed};
 use super::loops::shipped;
+use super::missing_param::can_skip;
 use super::name_scopes::binders;
 use super::{
     File, Hit, Rule, calls_at, closure_body_start, closure_params_end, contains, enclosing_open, is_assignment, is_ident, let_pattern_end, matching,
@@ -300,11 +303,12 @@ fn closure(m: &[u8], argument: Span) -> Option<(&[u8], Span)> {
 /// another method makes from the parameter (`|list| list.len().min(9)`).
 fn clamped_in_closure(m: &[u8], name: &[u8], body: Span) -> Option<usize> {
     let limits = calls_at(m, body.0, body.1).into_iter().filter(|(_, called, method)| *method && LIMITS.contains(&called.as_str()));
+    let mut settled = Settled::new();
     let own = limits.filter_map(|(at, called, _)| {
         let open = skip_ws(m, at + called.len());
         let close = matching(m, open).filter(|&close| skip_ws(m, open + 1) < close)?;
         let number = receiver(m, at);
-        (carries(m, name, body, number) && !compared(m, (number.0, close + 1))).then_some(close)
+        (carries(m, name, body, number, &mut settled) && !compared(m, (number.0, close + 1))).then_some(close)
     });
     own.max()
 }
@@ -318,26 +322,31 @@ fn gives_parameter(m: &[u8], name: &[u8], body: Span) -> bool {
         end == code.len() || words(code, b"return", body.0, at).last().is_some_and(|&leaves| statement_end(code, leaves) == end)
     };
     let made = |at: usize| makes_another(m, at + name.len(), body.1) || computed_from(m, body.0, at);
-    raw_uses(m, name, body, body).into_iter().any(|at| is_value(at) && !made(at) && !decides(m, (at, at + name.len())))
+    raw_uses(m, name, body, body, &mut Settled::new()).into_iter().any(|at| is_value(at) && !made(at) && !decides(m, (at, at + name.len())))
 }
 
 /// Whether the expression `span` gives the parameter `name` of the closure `body`, or a number made from
 /// it, as the closure got it.
-fn carries(m: &[u8], name: &[u8], body: Span, span: Span) -> bool {
-    raw_uses(m, name, body, span).into_iter().any(|at| !makes_another(m, at + name.len(), span.1) && !computed_from(m, span.0, at))
+fn carries(m: &[u8], name: &[u8], body: Span, span: Span, settled: &mut Settled) -> bool {
+    raw_uses(m, name, body, span, settled).into_iter().any(|at| !makes_another(m, at + name.len(), span.1) && !computed_from(m, span.0, at))
 }
 
+/// Whether each assignment to the parameter of a closure gives it a number that is not made from its own unchecked
+/// one, by the place of the `=`. An assignment can read what each earlier one gave, so each is worked out once.
+type Settled = HashMap<usize, bool>;
+
 /// Where `span` reads the parameter `name` of the closure `body` before the closure gave it another
-/// number or checked it.
-fn raw_uses(m: &[u8], name: &[u8], body: Span, span: Span) -> Vec<usize> {
+/// number or checked it. A check around the whole `span`, as in `in_range(v.clamp(0.0, 1.0), …)`, gets
+/// what `span` gives and not the parameter.
+fn raw_uses(m: &[u8], name: &[u8], body: Span, span: Span, settled: &mut Settled) -> Vec<usize> {
     let is_use = |at: usize| {
         // `'v: { break 'v }`
         let is_label = m[..at].ends_with(b"'");
         !is_label && !binders(&m[body.0..body.1]).let_declares(name, at - body.0)
     };
     let names = locals(m, span).into_iter().filter(|(_, local)| name != b"_" && local.as_bytes() == name);
-    let uses = names.map(|(at, _)| at).filter(|&at| is_use(at) && !checked(m, body.0, at));
-    uses.filter(|&at| !replaced(m, name, body, at) && !shadowed(m, name, body, at)).collect()
+    let uses = names.map(|(at, _)| at).filter(|&at| is_use(at) && !checked(m, span.0, at));
+    uses.filter(|&at| !replaced(m, name, body, at, settled) && !shadowed(m, name, body, at, settled)).collect()
 }
 
 /// Whether the parameter that ends at `end` gets a method or a field that gives another value, such as
@@ -384,16 +393,17 @@ fn checked(m: &[u8], from: usize, at: usize) -> bool {
 /// Whether a statement of the closure `body` settles the number of the local `name` on every way to
 /// `at`: it gives the local a number that is not made from its own unchecked one (`v = defaults.width;`
 /// or `let v = in_range(v, …)?;`), or it leaves with the error of a check (`in_range(v, …)?;`).
-/// A statement in a block that ends before `at` may not run, so it does not count.
-fn replaced(m: &[u8], name: &[u8], body: Span, at: usize) -> bool {
+/// A statement in a block that ends before `at` may not run, so it does not count. Neither does a check that
+/// its statement can leave out, as in `exact.then(|| in_range(v, …)).transpose()?;`.
+fn replaced(m: &[u8], name: &[u8], body: Span, at: usize, settled: &mut Settled) -> bool {
     let from = body.0;
     words(m, name, from, at).into_iter().any(|used| {
-        let block = enclosing_open_block(m, used).filter(|&open| open >= from).and_then(|open| matching(m, open));
-        if block.is_none_or(|close| close <= at) {
+        let Some(block) = enclosing_open_block(m, used).filter(|&open| open >= from) else { return false };
+        if matching(m, block).is_none_or(|close| close <= at) {
             return false;
         }
         let ends = statement_end(m, used);
-        if ends <= at && m[..ends].trim_ascii_end().ends_with(b"?") && checked(m, from, used) {
+        if ends <= at && m[..ends].trim_ascii_end().ends_with(b"?") && checked(m, from, used) && !can_skip(m, block, used) {
             return true;
         }
         let before = m[..used].trim_ascii_end();
@@ -409,7 +419,15 @@ fn replaced(m: &[u8], name: &[u8], body: Span, at: usize) -> bool {
             return false;
         }
         let end = statement_end(m, eq);
-        end <= at && raw_uses(m, name, body, (eq + 1, end)).is_empty()
+        if end > at {
+            return false;
+        }
+        if let Some(&known) = settled.get(&eq) {
+            return known;
+        }
+        let gives_another = raw_uses(m, name, body, (eq + 1, end), settled).is_empty();
+        settled.insert(eq, gives_another);
+        gives_another
     })
 }
 
@@ -421,7 +439,7 @@ fn enclosing_open_block(m: &[u8], at: usize) -> Option<usize> {
 /// Whether the name at `at` is not the parameter of the closure `body` but one of the same name that an
 /// inner closure, a pattern or a loop binds to another value. In `v.as_f64().map(|v| v.max(0.0))` the
 /// inner `v` is the same number. [`replaced`] reads a plain `let v = …;`.
-fn shadowed(m: &[u8], name: &[u8], body: Span, at: usize) -> bool {
+fn shadowed(m: &[u8], name: &[u8], body: Span, at: usize, settled: &mut Settled) -> bool {
     let (from, to) = body;
     let (found, pos) = (binders(&m[from..to]), at - from);
     let (closure, arm) = (found.closure_at(name, pos), found.arm_at(name, pos));
@@ -443,7 +461,7 @@ fn shadowed(m: &[u8], name: &[u8], body: Span, at: usize) -> bool {
     } else {
         None
     };
-    !value.is_some_and(|value| carries(m, name, body, value))
+    !value.is_some_and(|value| carries(m, name, body, value, settled))
 }
 
 /// The value that the `let` at `at` takes apart: `v.as_f64()` in `if let Some(v) = v.as_f64() {`.
@@ -562,6 +580,11 @@ mod tests {
             "    let k = number_given(p, \"k\", C)?.map(|mut v| { match unit { Unit::Em => v = 1.0, _ => { v += v.clamp(0.0, 1.0); } } v });",
             "    let k = number_given(p, \"k\", C)?.and_then(|v| { let v = 'v: { in_range(if raw { break 'v v } else { v }, \"k\", UNIT, C).ok()? }; Some(v.clamp(0.0, 1.0)) });",
             "    let k = number_given(p, \"k\", C)?.map(|v| v * 2.0).map(|v| v.clamp(0.0, 1.0));",
+            // A check that gets the limited number, and checks that may not run.
+            "    let k = number_given(p, \"k\", C)?.map(|v| in_range(v.clamp(0.0, 1.0), \"k\", (0.0, 1.0), C)).transpose()?;",
+            "    let k = number_given(p, \"k\", C)?.map(|v| { let v = in_range(v.max(0.0), \"k\", UNIT, C)?; Ok(v) }).transpose()?;",
+            "    let k = number_given(p, \"k\", C)?.map(|v| -> Result<f64> { exact.then(|| in_range(v, \"k\", UNIT, C)).transpose()?; Ok(v.clamp(0.0, 1.0)) }).transpose()?;",
+            "    let k = number_given(p, \"k\", C)?.map(|v| -> Result<f64> { let _ = exact && in_range(v, \"k\", UNIT, C).map(|_| true)?; Ok(v.clamp(0.0, 1.0)) }).transpose()?;",
             "    let k = p.get(\"k\").map(|_| f64_req(p, \"k\", C)).transpose()?.unwrap_or(0.0).clamp(0.0, 1.0);",
             "    let k = number_given(p, \"k\", C)?.map_or(f64_req(p, \"other\", C), |v| in_range(v, \"k\", UNIT, C))?.clamp(0.0, 1.0);",
             "    let k = f64_req(p, \"k\", C).unwrap_or_else(|_| 1.0).clamp(0.0, 1.0);",
@@ -623,6 +646,8 @@ mod tests {
             "    let k = number_given(p, \"k\", C)?.map(|v| { let mut v: f64 = defaults.v; if wide { v += 1.0; } v.clamp(0.0, 1.0) });",
             "    let k = number_given(p, \"k\", C)?.and_then(|mut v| { v = in_range(v, \"k\", (0.0, 1.0), C).ok()?; Some(v.clamp(0.05, 0.95)) });",
             "    let k = number_given(p, \"k\", C)?.and_then(|v| Some(super::in_range(v / 100.0, \"k\", (0.0, 1.0), C).ok()?.clamp(0.05, 0.95)));",
+            "    let k = number_given(p, \"k\", C)?.map(|v| -> Result<f64> { in_range(v, \"k\", UNIT, C)?; Ok(v.clamp(0.05, 0.95)) }).transpose()?;",
+            "    let k = number_given(p, \"k\", C)?.map(|v| -> Result<f64> { if on { draw(); } in_range(v, \"k\", UNIT, C)?; Ok(v.clamp(0.05, 0.95)) }).transpose()?;",
             "    let k = number_given(p, \"k\", C)?.map(|v| in_range(v, \"k\", UNIT, C)).transpose()?.map(|v| v.clamp(0.05, 0.95));",
             "    let k = number_given(p, \"k\", C)?.map(|v| in_range(v, \"k\", UNIT, C)).transpose()?.unwrap_or(0.5).clamp(0.05, 0.95);",
             "    let k = number_given(p, \"k\", C)?.map(|v| in_range(v, \"k\", UNIT, C)).transpose()?.unwrap_or(number_in(p, \"other\", 0.5, UNIT, C)?).clamp(0.05, 0.95);",
@@ -646,6 +671,16 @@ mod tests {
         ] {
             assert_eq!(in_command(body), 0, "{body}");
         }
+    }
+
+    /// Each assignment reads what the ones before it gave. With each of them worked out again for each read, this test
+    /// does not end.
+    #[test]
+    fn a_closure_with_many_assignments_is_read() {
+        let halved = "v = v / 2.0; ".repeat(60);
+        let command = |first: &str| format!("    let k = number_given(p, \"k\", C)?.map(|mut v| {{ {first}{halved}v.clamp(0.0, 1.0) }});");
+        assert_eq!(in_command(&command("")), 1);
+        assert_eq!(in_command(&command("v = 0.5; ")), 0, "the first one gives another number");
     }
 
     #[test]

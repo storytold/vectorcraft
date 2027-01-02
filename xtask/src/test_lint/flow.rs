@@ -9,7 +9,7 @@ use super::thread_spawn::ends_with_word;
 use super::{
     File, angle_end, annotation_start, arm_binding, block_close, block_like_close, calls_at, closure_binding, closure_body_end, closure_body_start,
     closure_param_patterns, closure_params_end, enclosing_open, for_binding, is_assignment, is_ident, item_at, let_binding, let_pattern_end,
-    matching, name_at, name_byte, norm, pattern_names, skip_turbofish, skip_ws, split_args, statement_end, statement_start, words,
+    matching, name_at, name_byte, norm, pattern_names, skip_turbofish, skip_ws, split_args, statement_end, statement_start, turbofish_head, words,
 };
 
 pub(super) type Span = (usize, usize);
@@ -329,6 +329,26 @@ pub(super) fn path_start(m: &[u8], at: usize) -> usize {
             _ => return from,
         };
     }
+}
+
+/// Where the path that ends with the name at `at` starts, and the names before that one, each with its `::` and without
+/// its generic arguments: `a::Kind::` for the `Sized` of `a::Kind::<u8>::Sized`.
+pub(super) fn path_before(m: &[u8], at: usize) -> (usize, String) {
+    let (mut start, mut names) = (at, vec![]);
+    while let Some(head) = m[..start].trim_ascii_end().strip_suffix(b"::") {
+        let named = turbofish_head(head.trim_ascii_end());
+        let from = named.iter().rposition(|&c| !name_byte(c)).map_or(0, |i| i + 1);
+        let name = String::from_utf8_lossy(&named[from..]).into_owned();
+        // `return ::a::name` and `<T as Kit>::name`.
+        if name.is_empty() || KEYWORDS.contains(&name.as_str()) {
+            start = head.len();
+            names.push(String::new());
+            break;
+        }
+        start = from;
+        names.push(name);
+    }
+    (start, names.iter().rev().map(|name| format!("{name}::")).collect())
 }
 
 /// The arguments of each call of the function or closure `callee` of `all`, with the offset of the name.
@@ -893,7 +913,9 @@ pub(super) fn locals(m: &[u8], (from, to): Span) -> Vec<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::super::{File, mask};
-    use super::{Source, arguments, callables, called, calls_of, holder, locals, receiver, source, type_name, type_path, value_of, whole_call};
+    use super::{
+        Source, arguments, callables, called, calls_of, holder, locals, path_before, receiver, source, type_name, type_path, value_of, whole_call,
+    };
 
     const SRC: &str = "fn helper(first: u8, key: &str) {\n    use_it(key);\n}\n\
          fn test() {\n    let own = \"a\";\n    let make = move |key: &str| place(key);\n    make(own);\n    \
@@ -1223,6 +1245,21 @@ mod tests {
             let m = format!("{head}{{}}").into_bytes();
             let span = (0, head.len());
             assert_eq!((type_path(&m, span).as_str(), type_name(&m, span).as_str()), (path, name), "{head}");
+        }
+    }
+
+    #[test]
+    fn the_path_before_a_name_has_no_generic_arguments() {
+        for (src, start, names) in [
+            ("f(NAME", 2, ""),
+            ("f(a::Kind::NAME", 2, "a::Kind::"),
+            ("f(a::Kind::<u8>::NAME", 2, "a::Kind::"),
+            ("f(a :: Kind ::<Vec<u8>, { 1 > 0 }> :: NAME", 2, "a::Kind::"),
+            ("return ::a::NAME", 7, "::a::"),
+            ("<T as Kit>::NAME", 10, "::"),
+            ("match Kind::NAME", 6, "Kind::"),
+        ] {
+            assert_eq!(path_before(src.as_bytes(), src.find("NAME").unwrap()), (start, names.to_owned()), "{src}");
         }
     }
 

@@ -6,7 +6,7 @@
 //! type and the parts of a tuple are one level deeper than the type. The parameters of `Fn(A) -> B` are a
 //! tuple. `impl Trait` counts nothing here: Clippy counts the parameter it stands for as one named type.
 
-use super::{angle_end, enclosing_open, is_ident, matching, skip_ws, without_leading_attributes, words};
+use super::{angle_end, body_open, enclosing_open, is_ident, matching, name_byte, skip_ws, without_leading_attributes, words};
 
 /// The deepest type that is read.
 const MAX_DEPTH: u64 = 64;
@@ -39,14 +39,32 @@ pub(super) fn type_at(m: &[u8], from: usize) -> Option<Type> {
     Some(Type { at, end, score: reader.score })
 }
 
-/// The length of the name at `at`. Letters outside ASCII are no part of it, and a type with one is not read.
+/// The length of the name at `at`. It is 1 for the `r` of a raw name ([`plain_name`]).
 pub(super) fn name_len(m: &[u8], at: usize) -> usize {
-    m[at.min(m.len())..].iter().take_while(|&&c| is_ident(c)).count()
+    m[at.min(m.len())..].iter().take_while(|&&c| name_byte(c)).count()
+}
+
+/// Where the name at `at` starts and ends, without the `r#` of a raw one (`r#type`).
+pub(super) fn plain_name(m: &[u8], at: usize) -> (usize, usize) {
+    let from = if m[at.min(m.len())..].starts_with(b"r#") { at + "r#".len() } else { at };
+    (from, from + name_len(m, from))
 }
 
 /// Where the item, the field or the parameter at `from` starts after its attributes, within `to`.
 pub(super) fn after_attributes(m: &[u8], from: usize, to: usize) -> usize {
     skip_ws(m, to - without_leading_attributes(&m[from..to]).len()).min(to)
+}
+
+/// Where the item or the field at `at` goes on after its `pub` or `pub(crate)`.
+fn after_visibility(m: &[u8], at: usize) -> usize {
+    if &m[at..at + name_len(m, at)] != b"pub" {
+        return at;
+    }
+    let after = skip_ws(m, at + "pub".len());
+    // `pub(crate)`, and not the tuple of `pub (u8, u8)`.
+    let inside = skip_ws(m, after + 1);
+    let is_limited = m.get(after) == Some(&b'(') && [&b"crate"[..], b"super", b"self", b"in"].contains(&&m[inside..inside + name_len(m, inside)]);
+    matching(m, after).filter(|_| is_limited).map_or(after, |close| skip_ws(m, close + 1))
 }
 
 /// The fields between the bracket at `open` and the one that closes it. `None` when one cannot be read.
@@ -60,18 +78,11 @@ pub(super) fn fields(m: &[u8], open: usize) -> Option<Vec<Field>> {
             return Some(found);
         }
         let gated = [&b"cfg"[..], b"cfg_attr"].iter().any(|word| !words(m, word, from, at).is_empty());
-        if &m[at..at + name_len(m, at)] == b"pub" {
-            at = skip_ws(m, at + "pub".len());
-            // `pub(crate)`, and not the tuple of `pub (u8, u8)`.
-            let inside = skip_ws(m, at + 1);
-            if m.get(at) == Some(&b'(') && [&b"crate"[..], b"super", b"self", b"in"].contains(&&m[inside..inside + name_len(m, inside)]) {
-                at = skip_ws(m, matching(m, at)? + 1);
-            }
-        }
+        at = after_visibility(m, at);
         let mut name = String::new();
         if m[open] == b'{' {
-            let end = at + name_len(m, at);
-            name = String::from_utf8_lossy(&m[at..end]).into_owned();
+            let (start, end) = plain_name(m, at);
+            name = String::from_utf8_lossy(&m[start..end]).into_owned();
             let colon = skip_ws(m, end);
             if name.is_empty() || m.get(colon) != Some(&b':') {
                 return None;
@@ -95,15 +106,15 @@ pub(super) fn declared(m: &[u8]) -> Vec<(String, usize)> {
     let mut found = vec![];
     for (keyword, is_enum) in [(b"struct".as_slice(), false), (b"enum".as_slice(), true)] {
         for at in words(m, keyword, 0, m.len()) {
-            let from = skip_ws(m, at + keyword.len());
-            let end = from + name_len(m, from);
+            let (from, end) = plain_name(m, skip_ws(m, at + keyword.len()));
             let name = String::from_utf8_lossy(&m[from..end]).into_owned();
             let mut open = skip_ws(m, end);
             if m.get(open) == Some(&b'<') {
                 open = skip_ws(m, angle_end(m, open));
             }
             if &m[open..open + name_len(m, open)] == b"where" {
-                open += m[open..].iter().take_while(|&&c| c != b'{' && c != b';').count();
+                let Some(body) = body_open(m, open) else { continue };
+                open = body;
             }
             if name.is_empty() || !matches!(m.get(open), Some(b'{' | b'(')) {
                 continue;
@@ -125,13 +136,13 @@ fn variants(m: &[u8], open: usize) -> Vec<(String, usize)> {
     let mut at = open + 1;
     loop {
         at = after_attributes(m, at, close);
-        let end = at + name_len(m, at);
-        if at >= close || end == at {
+        let (from, end) = plain_name(m, at);
+        if at >= close || end == from {
             return found;
         }
         let bracket = skip_ws(m, end);
         if matches!(m[bracket], b'{' | b'(') {
-            found.push((String::from_utf8_lossy(&m[at..end]).into_owned(), bracket));
+            found.push((String::from_utf8_lossy(&m[from..end]).into_owned(), bracket));
         }
         at = end;
         while at < close && m[at] != b',' {
@@ -215,19 +226,38 @@ fn level(m: &[u8], names: &[&str], at: usize) -> Option<Level> {
     named.filter_map(set).max_by_key(|&(place, _)| place).map(|(_, level)| level)
 }
 
-/// The end of the item that starts at `from`, with its attributes: its `;` or the end of its block.
+/// The words that an item or a `let` starts with. Commas can come before its end, as in its `where`.
+const ITEMS: &[&[u8]] =
+    &[b"async", b"const", b"enum", b"extern", b"fn", b"impl", b"let", b"mod", b"static", b"struct", b"trait", b"type", b"unsafe", b"use"];
+
+/// The end of what starts at `from`, with its attributes: the `;` or the end of the block of an item, and the `,`
+/// of a field, a variant, a parameter or an arm. The last one of a list ends at the bracket that closes the list.
 fn item_end(m: &[u8], from: usize) -> usize {
-    let mut at = from;
+    let mut at = after_visibility(m, after_attributes(m, from, m.len()));
+    let is_item = ITEMS.contains(&&m[at..at + name_len(m, at)]);
     while let Some(&c) = m.get(at) {
         match c {
-            b';' => return at,
+            b';' | b')' | b']' | b'}' => return at,
+            b',' if !is_item => return at,
             b'{' => return matching(m, at).unwrap_or(m.len()),
             b'(' | b'[' => at = matching(m, at).unwrap_or(m.len()),
+            b'<' if opens_arguments(&m[from..at]) => {
+                at = angle_end(m, at);
+                continue;
+            }
             _ => {}
         }
         at += 1;
     }
     m.len()
+}
+
+/// Whether a `<` after `before` opens generic arguments (`Row<{ 4 }>`, `: <T as Kit>::Row`) and is no comparison
+/// (`a < b`) and no part of a shift.
+fn opens_arguments(before: &[u8]) -> bool {
+    let code = before.trim_ascii_end();
+    let after_operand = code.last().is_some_and(|&c| name_byte(c) || matches!(c, b')' | b']' | b'?' | b'"' | b'\''));
+    !code.ends_with(b"<") && (code.len() == before.len() || !after_operand)
 }
 
 /// Reads one type from left to right.
@@ -248,7 +278,7 @@ impl Reader<'_> {
     fn eat(&mut self, text: &str) -> bool {
         self.peek();
         let end = self.at + text.len();
-        let is_longer = text.bytes().all(is_ident) && self.m.get(end).copied().is_some_and(is_ident);
+        let is_longer = text.bytes().all(is_ident) && self.m.get(end).copied().is_some_and(name_byte);
         let is_next = self.m[self.at..].starts_with(text.as_bytes()) && !is_longer;
         if is_next {
             self.at = end;
@@ -365,14 +395,18 @@ impl Reader<'_> {
             self.binder()?;
         }
         let is_unsafe = self.eat("unsafe");
-        let foreign = self.eat("extern");
-        if foreign && self.peek() == Some(b'"') {
-            self.at += 2 + self.m[self.at + 1..].iter().position(|&c| c == b'"')?;
+        let is_extern = self.eat("extern");
+        let mut foreign = is_extern;
+        if is_extern && self.peek() == Some(b'"') {
+            // The masked text keeps the length of the name. `Rust` is the only ABI of four letters.
+            let abi = self.m[self.at + 1..].iter().position(|&c| c == b'"')?;
+            foreign = abi != "Rust".len();
+            self.at += 2 + abi;
         }
         if self.eat("fn") {
             return self.function(depth, foreign);
         }
-        if binds || is_unsafe || foreign {
+        if binds || is_unsafe || is_extern {
             return None;
         }
         self.score += 10 * depth;
@@ -398,7 +432,7 @@ impl Reader<'_> {
         while !self.eat(")") {
             // A parameter can have a name.
             self.peek();
-            let colon = skip_ws(self.m, self.at + name_len(self.m, self.at));
+            let colon = skip_ws(self.m, plain_name(self.m, self.at).1);
             if colon > self.at && self.m.get(colon) == Some(&b':') && self.m.get(colon + 1) != Some(&b':') {
                 self.at = colon + 1;
             }
@@ -612,6 +646,10 @@ mod tests {
             ("<T as Iterator>::Item", 30),
             ("fn(u8, name: u8) -> u8", 50 + 3 * 20),
             ("extern \"C\" fn(u8)", 10),
+            ("extern fn(u8)", 10),
+            ("extern \"C-unwind\" fn(u8)", 10),
+            ("extern \"Rust\" fn(u8)", 50 + 20),
+            ("unsafe extern \"Rust\" fn(r#type: u8) -> u8", 50 + 2 * 20),
             ("Box<dyn Any + Send>", 10 + 40),
             // The unit after `Fn()`, and the tuple of its parameters.
             ("Box<dyn Fn()>", 10 + 40 + 20 + 20),
@@ -660,6 +698,9 @@ mod tests {
                 ("Kind::Held".to_owned(), vec![field("", false, 30)]),
             ]
         );
+        let raw = mask("struct Raw {\n    pub r#type: u8,\n    b: u8,\n}\n");
+        let names = fields(&raw, declared(&raw)[0].1).unwrap().into_iter().map(|field| field.name);
+        assert_eq!(names.collect::<Vec<_>>(), ["type", "b"]);
         let made = mask("struct $name {\n    $field: u8,\n}\nstruct Made {\n    $field: u8,\n}\n");
         assert_eq!(declared(&made).len(), 1);
         assert!(fields(&made, declared(&made)[0].1).is_none());
@@ -676,6 +717,27 @@ mod tests {
         assert!(turned_off(&whole, DEAD_CODE, whole.len() - 1));
         for src in ["fn dead_code() {}\nfn second() {}\n", "#[deny(dead_code)]\nfn second() {}\n", "#![warn(dead_code)]\nfn second() {}\n"] {
             assert!(!turned_off(&mask(src), DEAD_CODE, src.find("fn second").unwrap()), "{src}");
+        }
+    }
+
+    #[test]
+    fn an_attribute_covers_only_what_it_is_on() {
+        for (src, is_off) in [
+            ("struct Kept {\n    #[allow(dead_code)]\n    a: u8,\n}\nfn HERE() {}\n", false),
+            ("struct Kept {\n    #[allow(dead_code)]\n    a: u8\n}\nfn HERE() {}\n", false),
+            ("struct Kept {\n    #[allow(dead_code)]\n    a: Vec<(u8, u8)>,\n    HERE: u8,\n}\n", false),
+            ("struct Kept {\n    #[allow(dead_code)]\n    pub(crate) a: Row<{ 4 }, <T as Kit<A, B>>::Row>, HERE: u8,\n}\n", false),
+            ("struct Kept {\n    #[allow(dead_code)]\n    a: <T as Kit<A, B>>::HERE,\n}\n", true),
+            ("struct Kept(#[allow(dead_code)] u8, HERE);\n", false),
+            ("enum Kept {\n    #[allow(dead_code)]\n    A = 1 << 2,\n    HERE,\n}\n", false),
+            ("enum Kept {\n    #[allow(dead_code)]\n    A { b: u8, HERE: u8 },\n}\n", true),
+            ("fn kept(#[allow(dead_code)] a: u8, b: HERE) {}\n", false),
+            ("#[allow(dead_code)]\nfn kept<A, B>(a: A, b: B) where A: Copy, B: Row<{ 4 }> {\n    HERE();\n}\n", true),
+            ("#[allow(dead_code)]\npub(crate) const A: [u8; 2] = [1, 2];\nfn HERE() {}\n", false),
+            ("fn kept() {\n    #[allow(dead_code)]\n    let a = b < c;\n    HERE();\n}\n", false),
+        ] {
+            let at = src.find("HERE").unwrap();
+            assert_eq!(turned_off(&mask(src), DEAD_CODE, at), is_off, "{src}");
         }
     }
 
