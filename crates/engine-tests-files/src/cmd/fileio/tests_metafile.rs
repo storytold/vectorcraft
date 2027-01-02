@@ -196,16 +196,16 @@ fn fills_that_mix_have_the_colors_of_the_canvas_in_a_metafile() {
         ("whole group", &multiply, shadow, &usual, [14, 30, 29]),
     ] {
         let mut s = mixed("rgb", kind, settings, (effect, params));
-        check_mixed_color(&mut s, want, &format!("{kind} {settings} {effect} {params}"));
+        check_mixed_color(&mut s, &["wmf", "emf", "pict"], want, &format!("{kind} {settings} {effect} {params}"));
     }
 }
 
-/// The canvas of `s` shows `want`, and its WMF, EMF and PICT files show it in the same places.
-fn check_mixed_color(s: &mut Session, want: [u8; 3], case: &str) {
+/// The canvas of `s` shows `want`, and its files in `formats` show it on about as many pixels.
+fn check_mixed_color(s: &mut Session, formats: &[&str], want: [u8; 3], case: &str) {
     let near = |p: [u8; 4]| want.iter().zip(p).all(|(w, c)| c.abs_diff(*w) <= 8);
     let canvas = render_artboard(&s.doc().unwrap().doc).count(near);
     assert!(canvas > 400, "{case}: {canvas}");
-    for format in ["wmf", "emf", "pict"] {
+    for format in formats {
         // The pixels at the edges of an image mix.
         let file = render_artboard(&opened_again(s, format)).count(near);
         assert!(file * 4 > canvas * 3, "{case} {format}: {file} of {canvas} pixels");
@@ -249,7 +249,9 @@ fn framed_type_with_a_geometry_effect_has_the_colors_of_the_canvas_in_a_metafile
             }
             _ => {}
         }
-        check_mixed_color(&mut s, [14, 30, 29], &format!("{kind} {effect} {place}"));
+        // A WMF or PICT holds no pattern tiles: it has one color for the pattern.
+        let formats: &[&str] = if place == "pattern" { &["emf"] } else { &["wmf", "emf", "pict"] };
+        check_mixed_color(&mut s, formats, [14, 30, 29], &format!("{kind} {effect} {place}"));
     }
 }
 
