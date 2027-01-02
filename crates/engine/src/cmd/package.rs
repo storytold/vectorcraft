@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 use crate::EngineError;
 
 use super::fileio::{
-    ReplaceCheck, check_replaceable, create_dir, document_path, replaced, replaces_reply, share_file, shown_link, shown_path, write_file,
+    ReplaceCheck, check_replaceable, create_dir, document_path, name_characters, replaced, replaces_reply, share_file, shown_link, shown_path,
+    write_file,
 };
 use super::links::{LinkBase, LinkPlace, LinkedBytes, LinkedFile, ShownLink, link_place, linked_files};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param, unique_name};
@@ -63,12 +64,13 @@ fn font_ext(bytes: &[u8]) -> &'static str {
 
 /// The name a font's file gets in the package's `Fonts` folder: the name of the file at `path`,
 /// with the extension the font's `data` calls for ([`font_ext`]) when that name has no font
-/// extension; without a file, `family-style` with that extension.
+/// extension; without a file, `family-style` with that extension, without the characters that
+/// [`name_characters`] does not keep.
 fn packaged_name(path: Option<&Path>, family: &str, style: &str, data: &[u8]) -> String {
     match path.and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()) {
         Some(name) if vectorcraft_text::is_font_file(Path::new(&name)) => name,
         Some(name) => format!("{name}.{}", font_ext(data)),
-        None => format!("{family}-{style}.{}", font_ext(data)).replace(|c: char| !(c.is_alphanumeric() || "-_.".contains(c)), ""),
+        None => name_characters(&format!("{family}-{style}.{}", font_ext(data)), "-_.", ""),
     }
 }
 
@@ -1042,6 +1044,8 @@ mod tests {
         assert_eq!(name(Some("/fonts/Kept.TTF"), otf), "Kept.TTF");
         assert_eq!(name(Some("/fonts/Kept.otc"), ttc), "Kept.otc");
         assert_eq!(name(None, ttf), "SomeFamily-Bold.ttf");
+        // The marks of a family's letters stay.
+        assert_eq!(packaged_name(None, "हिन्दी / e\u{301}te", "Bold", otf), "हिन्दीe\u{301}te-Bold.otf");
     }
 
     /// The pages of a file are those placed by the links that lead to it, not those placed by other

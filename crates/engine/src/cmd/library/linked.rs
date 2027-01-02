@@ -53,7 +53,9 @@ fn new_file_name(name: &str) -> Result<String> {
     let start: String = file_stem_for(name).chars().take(NAME_PART).collect();
     let mut mark = [0; 16];
     getrandom::fill(&mut mark).map_err(|e| EngineError::Other(format!("the linked file can't be named: no random numbers ({e})")))?;
-    Ok(format!("{}-{:032x}{SUFFIX}", start.trim_end(), u128::from_be_bytes(mark)))
+    // A joiner that the cut left without its next letter is no part of a file name ([`file_stem_for`]).
+    let start = start.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '\u{200C}' | '\u{200D}'));
+    Ok(format!("{start}-{:032x}{SUFFIX}", u128::from_be_bytes(mark)))
 }
 
 /// How a library file names a linked file, including copies that have no claim.

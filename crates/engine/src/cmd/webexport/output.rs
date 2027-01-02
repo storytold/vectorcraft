@@ -13,7 +13,7 @@ use vectorcraft_doc::{CellAlign, CellVAlign, Document, NodeKind, SliceKind};
 use super::markup::{self, RAW_ELEMENTS};
 use super::{Cell, WebSettings, hex};
 use crate::cmd::fileio::imagemap::attr;
-use crate::cmd::fileio::{self, FileNameParts, fold, render_file_name, safe_file_name};
+use crate::cmd::fileio::{self, FileNameParts, fold, name_characters, render_file_name, safe_file_name};
 use crate::cmd::unique_name_from;
 use crate::cmd::variablecmds::percent_decoded;
 
@@ -655,8 +655,7 @@ impl<'a> Names<'a> {
             name = self.pattern(&self.o.file_name, &name, number);
         }
         let name = if dots(&name) { default } else { name };
-        let base: String = name.chars().map(|ch| if ch.is_alphanumeric() || "-_.".contains(ch) { ch } else { '-' }).collect();
-        self.unique(&base, self.ext)
+        self.unique(&name_characters(&name, "-_.", "-"), self.ext)
     }
 
     /// The copy of the background file `name`.

@@ -1400,9 +1400,7 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkB
 /// The file that a write to `path`, which is not there, creates, compared without the case and the Unicode normalization of
 /// its name: a file system such as APFS takes `é` and `e` with a combining accent for one name.
 fn created_file_key(path: &str) -> std::path::PathBuf {
-    use unicode_normalization::UnicodeNormalization as _;
-    // Decomposed before the case is folded: a composed letter can lack an upper case that its base letter has.
-    super::export_names::destination_key_by(path, |name| super::screens::fold(&name.nfd().collect::<String>()))
+    super::export_destination_key(path)
 }
 
 /// Refuse `plan`, a save of the active document, when it would give the document a file that is another open document's own

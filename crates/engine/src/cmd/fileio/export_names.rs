@@ -4,6 +4,27 @@ use std::ops::Range;
 use super::access::write_file;
 use super::{Encoded, EngineError, Result, Session, Value, json};
 
+/// `name` with each character that a file name does not take from a name in the drawing as `instead`. It
+/// keeps letters, digits and the characters in `others`. It keeps a combining mark (an accent, a vowel sign
+/// or a virama) that follows a letter, a digit or another kept mark, and a zero-width joiner or non-joiner
+/// with a letter or mark on each side. What it returns stays the same when it is given to it again.
+pub(crate) fn name_characters(name: &str, others: &str, instead: &str) -> String {
+    use unicode_normalization::char::is_combining_mark;
+    let mut kept = String::with_capacity(name.len());
+    let mut in_word = false;
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        let joins = matches!(c, '\u{200C}' | '\u{200D}') && chars.peek().is_some_and(|&next| next.is_alphanumeric() || is_combining_mark(next));
+        in_word = c.is_alphanumeric() || (in_word && (joins || is_combining_mark(c)));
+        if in_word || others.contains(c) {
+            kept.push(c);
+        } else {
+            kept.push_str(instead);
+        }
+    }
+    kept
+}
+
 /// File-name parts for artboards `boards` of `doc`: the artboard's name with unsafe characters as
 /// `-`, `Artboard-N` when unnamed, and `-2`, `-3`… after a name already used (compared without
 /// case: `Icon` and `icon` are one file on most desktop file systems).
@@ -27,7 +48,7 @@ fn artboard_names<'a>(doc: &'a vectorcraft_doc::Document, boards: &'a [usize]) -
 /// (compared without case).
 fn unique_file_names<'a>(names: impl IntoIterator<Item = (&'a str, String)>) -> Vec<String> {
     distinct_names(names.into_iter().map(|(name, fallback)| {
-        let base: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
+        let base = name_characters(name, "-_", "-");
         if base.is_empty() { fallback } else { base }
     }))
 }
@@ -38,7 +59,7 @@ fn unique_file_names<'a>(names: impl IntoIterator<Item = (&'a str, String)>) -> 
 /// each stem through `safe_file_name`, which drops trailing periods and guards Windows device names.
 pub(crate) fn unique_file_names_keeping_dots<'a>(names: impl IntoIterator<Item = (&'a str, String)>) -> Vec<String> {
     distinct_names(names.into_iter().map(|(name, fallback)| {
-        let base: String = name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' }).collect();
+        let base = name_characters(name, "-_.", "-");
         if base.trim_matches('.').is_empty() {
             return fallback;
         }
@@ -271,7 +292,7 @@ pub(super) fn write_image_again<T>(_: &str, _: &[u8], f: impl FnOnce() -> T) -> 
 /// An error when two of `paths` are the same file. A link that leads nowhere is compared by the file
 /// its write creates; another path whose real path cannot be found (a folder that may not be read)
 /// is compared as written, and its write then reports its own error. Two names in one folder that
-/// differ only in letter case are treated as the same file on every volume.
+/// differ only in letter case or in their Unicode normalization are treated as the same file on every volume.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn distinct_write_targets<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
     let mut targets = std::collections::HashSet::new();
@@ -446,6 +467,45 @@ pub(crate) fn write_kept_or_return(path: Option<&str>, bytes: &[u8], extra: Valu
 mod tests {
     use super::*;
 
+    /// Names with combining marks and joiners, and what they are in a file name.
+    const WORDS: &[(&str, &str)] = &[
+        ("हिन्दी", "हिन्दी"),
+        ("தமிழ்", "தமிழ்"),
+        ("ไทยที่นี่", "ไทยที่นี่"),
+        ("e\u{301}te\u{301}", "e\u{301}te\u{301}"),
+        // A keycap is a digit with a variation selector and an enclosing mark.
+        ("1\u{FE0F}\u{20E3}", "1\u{FE0F}\u{20E3}"),
+        // A non-joiner and a joiner between letters, the latter after a virama.
+        ("می\u{200C}خواهم", "می\u{200C}خواهم"),
+        ("क्\u{200D}ष", "क्\u{200D}ष"),
+        // At an end, doubled or beside another character they join nothing.
+        ("\u{200D}a\u{200C}", "-a-"),
+        ("a\u{200D}\u{200D}b", "a--b"),
+        ("a\u{200C} b\u{200D}/c", "a--b--c"),
+        // A mark without a letter before it.
+        ("\u{301}a/\u{301}b", "-a--b"),
+        ("🖤\u{FE0F}\u{200D}🔥", "----"),
+        ("a\\b:c\u{0}d\u{7F}e\u{202E}f", "a-b-c-d-e-f"),
+    ];
+
+    #[test]
+    fn a_file_name_keeps_the_marks_and_joiners_of_its_letters() {
+        for &(name, file) in WORDS {
+            assert_eq!(name_characters(name, "-_", "-"), file, "{name:?}");
+            assert_eq!(name_characters(file, "-_", "-"), file, "{name:?} again");
+            assert_eq!(unique_file_names([(name, String::new())]), [file], "{name:?}");
+            assert_eq!(unique_file_names_keeping_dots([(name, String::new())]), [file], "{name:?}");
+        }
+        assert_eq!(name_characters("a b\u{301}.c", ".", ""), "ab\u{301}.c");
+    }
+
+    /// The composed and the decomposed spelling of a name are one name to some file systems.
+    #[test]
+    fn two_spellings_of_one_name_are_numbered() {
+        let names = ["\u{e9}", "e\u{301}", "E\u{301}", "e"].map(|name| (name, String::new()));
+        assert_eq!(unique_file_names(names), ["\u{e9}", "e\u{301}-2", "E\u{301}-3", "e"]);
+    }
+
     #[test]
     fn a_linked_image_skipped_in_preflight_stays_out_of_the_writes() {
         let dir = vectorcraft_testkit::TempDir::new("export-linked-write-list");
@@ -577,13 +637,8 @@ mod tests {
 }
 
 /// A destination compared by its resolved parent, including parents not yet created.
-/// File names follow export case folding; resolved parent identities keep their case.
+/// File names follow export folding ([`super::screens::fold`]); resolved parent identities keep their case.
 pub fn export_destination_key(path: &str) -> std::path::PathBuf {
-    destination_key_by(path, super::screens::fold)
-}
-
-/// The destination `path` with its parent resolved as [`export_destination_key`] resolves it, and `key` of its file name.
-pub(super) fn destination_key_by(path: &str, key: impl FnOnce(&str) -> String) -> std::path::PathBuf {
     #[cfg(not(target_arch = "wasm32"))]
     let path = crate::file_access::resolve(path)
         .ok()
@@ -593,7 +648,7 @@ pub(super) fn destination_key_by(path: &str, key: impl FnOnce(&str) -> String) -
     #[cfg(target_arch = "wasm32")]
     let path = std::path::PathBuf::from(path);
     match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
-        (Some(dir), Some(name)) => dir.join(key(name)),
+        (Some(dir), Some(name)) => dir.join(super::screens::fold(name)),
         _ => path,
     }
 }

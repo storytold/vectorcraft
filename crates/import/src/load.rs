@@ -275,6 +275,7 @@ pub fn is_loss(note: &str) -> bool {
         cut_short::PNG,
         cut_short::JPEG,
         cut_short::GIF,
+        cut_short::WEBP,
         psdread::MERGED_CUT_SHORT,
         super::large_tiff::CUT_SHORT,
         super::large_tiff::LAYERS_LEFT_OUT,
