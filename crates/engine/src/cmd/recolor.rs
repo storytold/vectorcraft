@@ -166,6 +166,9 @@ struct Theme<'a> {
     /// What the clip groups being read show, in document space: the union of these regions
     /// (none: nothing shows); `None` outside clip groups. Subpaths are closed as clipping fills them.
     clip: Option<Vec<Region>>,
+    /// The box that the clipping regions around the art being read have in common when they cannot be
+    /// combined. `clip` is empty then, and art that meets this box may be left out wrongly.
+    refused: Option<Rect>,
     /// The colours of the patterns read so far (with the depth their tiles were read at when
     /// [`MAX_THEME_DEPTH`] cut them short), and the patterns whose tiles are being read.
     pattern_colors: HashMap<String, PatternRead<'a>>,
@@ -203,6 +206,12 @@ fn closed_regions(mut regions: Vec<Region>) -> Vec<Region> {
     regions
 }
 
+/// The box around `regions`, or `None` when there are none.
+fn region_bounds(regions: &[Region]) -> Option<Rect> {
+    use craft_geom::kurbo::Shape;
+    regions.iter().map(|(bp, _)| bp.bounding_box()).reduce(|a, b| a.union(b))
+}
+
 /// The region both `a` and `b` (each a union of regions) cover, filled non-zero. `None` when their
 /// outlines cross too often to combine.
 fn intersect_regions(a: &[Region], b: &[Region]) -> Option<Vec<Region>> {
@@ -225,6 +234,7 @@ impl<'a> Theme<'a> {
             images: vec![],
             blobs: std::collections::HashSet::new(),
             clip: None,
+            refused: None,
             pattern_colors: HashMap::new(),
             cut: false,
             pattern_stack: vec![],
@@ -402,15 +412,23 @@ impl<'a> Theme<'a> {
     /// not inverted) shows the object only where its mask art is lighter than black
     /// ([`mask_regions`]), as a clip group would.
     fn read(&mut self, n: &Node, area: Option<Rect>, depth: usize) {
+        // Hidden and fully transparent objects and guides show nothing, whatever masks them.
+        if !n.visible || n.opacity <= 0.0 || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
+            return;
+        }
+        // A blend, envelope or repeat still holds its template layers, whose boxes place its art.
+        if self.hide_templates && n.is_template() {
+            return;
+        }
         let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled && m.clip && !m.invert) else {
             return self.read_unmasked(n, area, depth);
         };
         let art = self.without_templates(&mask.art);
         let regions = closed_regions(mask_regions(&art, &mut self.mask_budget));
-        let outer = self.clip.clone();
-        self.clip = Some(self.clip_within(regions));
+        let outer = (self.clip.clone(), self.refused);
+        self.clip_to(regions);
         self.read_unmasked(n, area, depth);
-        self.clip = outer;
+        (self.clip, self.refused) = outer;
     }
 
     /// `n` as the view draws it: without the template layers in it while the view hides them
@@ -424,14 +442,6 @@ impl<'a> Theme<'a> {
     fn read_unmasked(&mut self, n: &Node, area: Option<Rect>, depth: usize) {
         if depth > MAX_THEME_DEPTH {
             self.cut = true;
-            return;
-        }
-        // Hidden and fully transparent objects show nothing.
-        if !n.visible || n.opacity <= 0.0 || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
-            return;
-        }
-        // A blend, envelope or repeat still holds its template layers, whose boxes place its art.
-        if self.hide_templates && n.is_template() {
             return;
         }
         // The object to measure, where its own box counts: a live object, or a layer or group that paints.
@@ -459,6 +469,7 @@ impl<'a> Theme<'a> {
                     self.own(&plain, true, depth)
                 };
                 let colorize = if colorized {
+                    self.note_refused(n, area);
                     Some(own)
                 } else {
                     if self.shows(n, area) {
@@ -556,10 +567,9 @@ impl<'a> Theme<'a> {
         }
         // Use the same glyph outlines, fill rules and evaluated effects as rendering. The
         // marquee stays unchanged; `shows` intersects it with this precise clipping region.
-        let outer = self.clip.clone();
+        let outer = (self.clip.clone(), self.refused);
         if let Some(first) = clip_child {
-            let regions = closed_regions(vectorcraft_render::effects::clip_outline(first).into_iter().collect());
-            self.clip = Some(self.clip_within(regions));
+            self.clip_to(closed_regions(vectorcraft_render::effects::clip_outline(first).into_iter().collect()));
         }
         // A Shaper Group's original shapes, which the group keeps but does not show, are left out.
         for (i, c) in n.children().into_iter().flatten().enumerate().filter(|&(i, _)| clip_at != Some(i)) {
@@ -567,17 +577,39 @@ impl<'a> Theme<'a> {
                 self.read(c, area, depth + 1);
             }
         }
-        self.clip = outer;
+        (self.clip, self.refused) = outer;
     }
 
-    /// `regions` within the clipping region around them. Regions that cannot be combined clip everything
-    /// away, and the reply says that art was left out.
-    fn clip_within(&self, regions: Vec<Region>) -> Vec<Region> {
-        let Some(outer) = &self.clip else { return regions };
-        intersect_regions(outer, &regions).unwrap_or_else(|| {
+    /// Clips to `regions` within the clipping region around them. Regions that cannot be combined clip
+    /// everything away, and [`Self::note_refused`] reports the art that this leaves out.
+    fn clip_to(&mut self, regions: Vec<Region>) {
+        let Some(outer) = &self.clip else {
+            self.clip = Some(regions);
+            return;
+        };
+        let both = intersect_regions(outer, &regions);
+        let around = if both.is_none() { region_bounds(outer) } else { self.refused };
+        self.refused = around.zip(region_bounds(&regions)).filter(|(a, b)| a.overlaps(*b)).map(|(a, b)| a.intersect(b));
+        self.clip = Some(both.unwrap_or_default());
+    }
+
+    /// Notes that the palette is incomplete when `n` paints, in `area` when given, where the clipping
+    /// regions around it may show it but cannot be combined.
+    fn note_refused(&self, n: &Node, area: Option<Rect>) {
+        let Some(refused) = self.refused else { return };
+        let paints = match &n.kind {
+            NodeKind::Image(_)
+            | NodeKind::Mesh(_)
+            | NodeKind::SymbolInstance { .. }
+            | NodeKind::Blend { .. }
+            | NodeKind::Envelope { .. }
+            | NodeKind::Repeat(_) => true,
+            _ => shown_paints(n).any(|p| !matches!(p, Paint::None)),
+        };
+        let meets = |b: Rect| b.overlaps(refused) && area.is_none_or(|r| r.overlaps(b.intersect(refused)));
+        if paints && n.visual_bounds_with(&self.boxes).is_some_and(meets) {
             self.clip_work_limited.set(true);
-            vec![]
-        })
+        }
     }
 
     /// Reserve clipping work before scanning geometry. Unchecked artwork contributes no colors.
@@ -603,6 +635,7 @@ impl<'a> Theme<'a> {
             return false;
         }
         if regions.is_empty() {
+            self.note_refused(n, area);
             return false;
         }
         // Reserve the region scan itself, including bounding boxes, before inspecting geometry.
@@ -2331,7 +2364,7 @@ mod tests {
     }
 
     /// Clipping regions too complex to combine leave their art out and are reported, unlike regions that lie
-    /// apart.
+    /// apart. Art that the regions would hide anyway, or that paints nothing, is not reported.
     #[test]
     fn clipping_regions_that_cannot_be_combined_are_reported() {
         // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
@@ -2340,7 +2373,10 @@ mod tests {
             .flat_map(|at| [Rect::new(0.0, at, 550.0, at + 0.25), Rect::new(at, 0.0, at + 0.25, 550.0)])
             .flat_map(|r| shapes::rectangle(r).subpaths)
             .collect();
-        let d = Document::new(600.0, 600.0);
+        let mut d = Document::new(600.0, 600.0);
+        let red = square(&mut d, 20.0, Paint::solid(RED));
+        let outside = square(&mut d, 200.0, Paint::solid(RED));
+        let unpainted = square(&mut d, 20.0, Paint::None);
         let square = |x: f64| (Rect::new(x, 0.0, x + 100.0, 100.0).to_path(0.1), FillRule::NonZero);
         let bars = (craft_geom::PathData::new(bars).to_bezpath(), FillRule::NonZero);
         for (outer, inner, limited) in [
@@ -2351,8 +2387,38 @@ mod tests {
         ] {
             let mut t = Theme::new(&d);
             t.clip = Some(outer);
-            assert!(t.clip_within(vec![inner]).is_empty(), "limited: {limited}");
-            assert_eq!(t.clip_work_limited.get(), limited);
+            t.clip_to(vec![inner]);
+            assert_eq!(t.clip, Some(vec![]), "limited: {limited}");
+            for hidden in [&outside, &unpainted] {
+                t.read(hidden, None, 0);
+            }
+            assert!(!t.clip_work_limited.get(), "no art was left out yet");
+            t.read(&red, None, 0);
+            assert_eq!((t.clip_work_limited.get(), t.objects), (limited, 0));
+        }
+    }
+
+    /// An opacity mask that cannot be combined with the clipping path around it is reported for a
+    /// visible object only.
+    #[test]
+    fn a_mask_that_cannot_be_combined_is_reported_for_visible_art_only() {
+        // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+        let bars = (0..1100)
+            .map(|i| f64::from(i) * 0.5)
+            .flat_map(|at| [Rect::new(0.0, at, 550.0, at + 0.25), Rect::new(at, 0.0, at + 0.25, 550.0)])
+            .flat_map(|r| shapes::rectangle(r).subpaths)
+            .collect();
+        let mut d = Document::new(600.0, 600.0);
+        let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+        let mask = Node::path(d.alloc_id(), craft_geom::PathData::new(bars), white);
+        let mut masked = Node::clone(&square(&mut d, 20.0, Paint::solid(RED)));
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+        for (visible, opacity, limited) in [(true, 1.0, true), (false, 1.0, false), (true, 0.0, false)] {
+            (masked.visible, masked.opacity) = (visible, opacity);
+            let mut t = Theme::new(&d);
+            t.clip = Some(vec![(Rect::new(0.0, 0.0, 100.0, 100.0).to_path(0.1), FillRule::NonZero)]);
+            t.read(&masked, None, 0);
+            assert_eq!(t.clip_work_limited.get(), limited, "visible: {visible}, opacity: {opacity}");
         }
     }
 
