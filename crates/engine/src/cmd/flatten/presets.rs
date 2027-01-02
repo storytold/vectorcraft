@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
-use serde::de::IgnoredAny;
+use serde::Deserializer;
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use super::{
     Deserialize, FlattenOptions, FlattenerPreset, PRESET_FORMAT, Result, Serialize, Session, Value, bad, json, str_param, switch_or, unique_name_from,
@@ -27,8 +28,35 @@ struct PresetOptionNamesFile {
 struct PresetOptionNames {
     #[serde(rename = "name")]
     _name: IgnoredAny,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "option_names")]
     options: BTreeMap<String, IgnoredAny>,
+}
+
+/// The names of a preset's options. Options written as a list of values have no names, and
+/// [`FlattenOptions`] reads them by their places.
+fn option_names<'de, D: Deserializer<'de>>(options: D) -> std::result::Result<BTreeMap<String, IgnoredAny>, D::Error> {
+    struct Names;
+    impl<'de> Visitor<'de> for Names {
+        type Value = BTreeMap<String, IgnoredAny>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("the options of a flattener preset")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+            let mut names = BTreeMap::new();
+            while let Some((name, skipped)) = map.next_entry()? {
+                names.insert(name, skipped);
+            }
+            Ok(names)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut values: A) -> std::result::Result<Self::Value, A::Error> {
+            while values.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(BTreeMap::new())
+        }
+    }
+    options.deserialize_any(Names)
 }
 
 /// The most presets whose unknown options an import names, and the most options that it names of one.

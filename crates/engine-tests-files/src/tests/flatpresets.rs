@@ -194,6 +194,23 @@ fn an_import_skips_an_unknown_number_outside_float_range() {
     assert_eq!(s.flattener_preset("Press").unwrap().options, FlattenOptions { balance: 40.0, ..FlattenOptions::default() });
 }
 
+/// A file can write a preset's options as a list of values, which has no names to warn about.
+#[test]
+fn an_import_reads_options_written_as_a_list() {
+    let mut s = Session::new();
+    let data = json!({"format": "vcflattener", "presets": [
+        {"name": "Empty", "options": []},
+        {"name": "Press", "options": [40, 600]},
+        {"name": "Web", "options": {"futureNumber": 1}},
+    ]});
+    let r = run(&mut s, "flattener.presets.import", json!({"data": data.to_string()}));
+    assert_eq!(r["imported"], json!(["Empty", "Press", "Web"]));
+    assert_eq!(r["warnings"], json!(["Flattener preset `Web` was imported without its unknown options: `futureNumber`"]));
+    assert_eq!(s.flattener_preset("Empty").unwrap().options, FlattenOptions::default());
+    let listed = FlattenOptions { balance: 40.0, line_art_ppi: 600.0, ..FlattenOptions::default() };
+    assert_eq!(s.flattener_preset("Press").unwrap().options, listed);
+}
+
 #[test]
 fn preset_imports_reject_a_non_boolean_replace_without_changing_preferences() {
     for (commands, mut settings) in [
