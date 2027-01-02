@@ -23,9 +23,10 @@ use super::flow::{Span, arguments, receiver};
 use super::loops::{checked_open, is_word};
 use super::name_scan::{GROWS, Scan, compares_name, scans, searched, text};
 use super::os_paths::is_group;
+use super::thread_spawn::ends_with_word;
 use super::{
-    File, Hit, Rule, closure_body_start, closure_params_end, enclosing_open, is_ident, matching, name_at, skip_turbofish, skip_ws, statement_start,
-    words,
+    File, Hit, Rule, closure_body_start, closure_params_end, enclosing_open, is_assignment, is_ident, matching, name_at, skip_turbofish, skip_ws,
+    statement_start, words,
 };
 
 /// The ends of the names of lists of messages.
@@ -81,24 +82,74 @@ pub(super) fn is_negated(m: &[u8], mut from: usize, end: usize) -> Option<(bool,
             head = before.trim_ascii_end();
         }
         let next = skip_ws(m, last + 1);
-        let differs = |equal: bool, value: &[u8]| match value {
-            b"true" => Some(!equal),
-            b"false" => Some(equal),
-            _ => None,
-        };
         if m[next..].starts_with(b"==") || m[next..].starts_with(b"!=") {
-            let (start, end) = name_at(m, next + 2);
-            negated ^= differs(m[next] == b'=', &m[start..end])?;
+            negated ^= bool_after(m, next + 2).filter(|_| starts_operand(head))? != (m[next] == b'=');
         } else if head.ends_with(b"==") || head.ends_with(b"!=") {
-            let value = head[..head.len() - 2].trim_ascii_end();
-            let word = value.len() - value.iter().rev().take_while(|&&c| is_ident(c)).count();
-            negated ^= differs(head.ends_with(b"=="), &value[word..])?;
+            negated ^= bool_before(&head[..head.len() - 2]).filter(|_| ends_operand(m, next))? != head.ends_with(b"==");
         }
         let Some(group) = enclosing_open(m, from).filter(|&open| is_group(m, open)) else {
             return Some((negated, ands.into_iter().any(|inside| inside != negated)));
         };
         (inner, from, last) = (from, group, matching(m, group)?);
     }
+}
+
+/// The value of the operand from `at`, when all of it is `true` or `false`, also after a `!`.
+fn bool_after(m: &[u8], at: usize) -> Option<bool> {
+    let (mut at, mut kept) = (skip_ws(m, at), true);
+    while m.get(at) == Some(&b'!') {
+        (at, kept) = (skip_ws(m, at + 1), !kept);
+    }
+    let (start, end) = name_at(m, at);
+    bool_literal(&m[start..end]).filter(|_| ends_operand(m, end)).map(|value| value == kept)
+}
+
+/// The value of the operand that `head` ends with, when all of it is `true` or `false`, also after a `!`.
+fn bool_before(head: &[u8]) -> Option<bool> {
+    let head = head.trim_ascii_end();
+    let (head, word) = head.split_at(head.iter().rposition(|&c| !is_ident(c)).map_or(0, |i| i + 1));
+    let (mut head, mut kept) = (head.trim_ascii_end(), true);
+    while let Some(before) = head.strip_suffix(b"!") {
+        (head, kept) = (before.trim_ascii_end(), !kept);
+    }
+    bool_literal(word).filter(|_| starts_operand(head)).map(|value| value == kept)
+}
+
+fn bool_literal(word: &[u8]) -> Option<bool> {
+    match word {
+        b"true" => Some(true),
+        b"false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether an operand of a comparison can end before `at`: a method call or an operator that binds tighter goes on with it.
+fn ends_operand(m: &[u8], at: usize) -> bool {
+    let rest = &m[skip_ws(m, at)..];
+    matches!(rest.first(), None | Some(b')' | b']' | b'}' | b'{' | b',' | b';'))
+        || [&b"&&"[..], b"||", b"=>"].iter().any(|next| rest.starts_with(next))
+}
+
+/// Whether an operand of a comparison can start after `head`: at the start of an expression or after an operator that
+/// binds looser, and not after one that binds tighter, as in `a | false == b`.
+fn starts_operand(head: &[u8]) -> bool {
+    let head = head.trim_ascii_end();
+    let after_keyword = || ["break", "else", "if", "in", "match", "return", "while"].iter().any(|word| ends_with_word(head, word));
+    match head.last() {
+        None | Some(b'(' | b'[' | b'{' | b'}' | b',' | b';') => true,
+        Some(b'=') => is_assignment(head, head.len() - 1),
+        Some(b'|') => head.ends_with(b"||") || ends_closure_params(head),
+        _ => head.ends_with(b"&&") || head.ends_with(b"=>") || after_keyword(),
+    }
+}
+
+/// Whether the `|` that `head` ends with closes the params of a closure: `|item|`.
+fn ends_closure_params(head: &[u8]) -> bool {
+    let last = head.len() - 1;
+    let Some(pipe) = head[..last].iter().rposition(|&c| c == b'|') else { return false };
+    let before = head[..pipe].trim_ascii_end();
+    let is_value = before.last().is_some_and(|&c| is_ident(c) || matches!(c, b')' | b']')) && !ends_with_word(before, "move");
+    !is_value && closure_params_end(head, pipe, head.len()) == Some(last)
 }
 
 /// Whether the part at `inner` of the group `m[open..close]` is an operand of an `&&`. An `||` ends the operands of one.
@@ -275,6 +326,21 @@ mod tests {
             // The answer depends on another value.
             ("!(ids.contains(&i.id) == keep)", 0),
             ("keep != ids.contains(&i.id)", 0),
+            // A `!` before the other value turns it.
+            ("!false == ids.contains(&i.id)", 0),
+            ("!true == ids.contains(&i.id)", 1),
+            ("!!false == ids.contains(&i.id)", 1),
+            ("ids.contains(&i.id) == !false", 0),
+            ("ids.contains(&i.id) == ! true", 1),
+            ("i.shown && false == ids.contains(&i.id)", 1),
+            ("ids.contains(&i.id) == false && i.shown", 1),
+            // The word is only a part of the operand, or the search is.
+            ("ids.contains(&i.id) == false.then_some(()).is_none()", 0),
+            ("ids.contains(&i.id) == false | i.hidden", 0),
+            ("i.hidden | false == ids.contains(&i.id)", 0),
+            ("i.hidden | i.shown | false == ids.contains(&i.id)", 0),
+            ("false == ids.contains(&i.id).not()", 0),
+            ("i.hidden ^ ids.contains(&i.id) == false", 0),
         ] {
             let body = PLAIN.replace("!ids.contains(&i.id)", condition);
             assert_eq!(lines_of(&body).len(), count, "{condition}");

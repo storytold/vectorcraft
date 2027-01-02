@@ -48,14 +48,15 @@ pub(super) fn needed(files: &[(String, String)], codes: &[Code], specs: &[Spec])
         let start = modules.last().map_or(0, |(open, _)| open + 1);
         let can_use = |scope: &Range<usize>| scope.start >= start && scope.contains(&at);
         let (imports, locals) = &imports[spec.code];
-        // A function in the block of the command comes before the ones that `placed` has.
-        if locals.iter().any(|(scope, name)| name == run && can_use(scope)) {
-            return None;
-        }
+        let local = locals.iter().filter(|(scope, name)| name == run && can_use(scope)).map(|(scope, _)| scope.start).max();
         let name = name_of(run)?;
         let named = || imports.iter().filter(|(scope, path)| can_use(scope) && gives_name(path, name));
         // An import in the block of a function hides the ones around it, and a function of the module.
         let nearest = named().map(|(scope, _)| scope.start).max();
+        // A function in a block around the command comes before the ones that `placed` has, unless an import is nearer.
+        if local.is_some() && local >= nearest {
+            return None;
+        }
         let visible: Vec<&str> = named().filter(|(scope, _)| Some(scope.start) == nearest).map(|(_, path)| path.as_str()).collect();
         let run = match visible[..] {
             _ if nearest <= Some(start) || name != run => run,
@@ -502,9 +503,14 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
             ("use super::a::create;\n", "use super::b::make as create;", None),
             ("", "#[cfg(unix)] use super::a::create; #[cfg(windows)] use super::b::create;", None),
             (handler("z").as_str(), "#[cfg(unix)] use super::a::create; #[cfg(windows)] use super::b::create;", None),
+            // The nearest of a function in a block and an import counts.
+            ("", format!("{} {{ use super::b::create;", handler("z")).as_str(), Some("y")),
+            ("", format!("use super::b::create; {{ {}", handler("z")).as_str(), None),
+            ("use super::b::create;\n", handler("z").as_str(), None),
         ] {
+            let close = "}".repeat(inner.matches('{').count() - inner.matches('}').count());
             let src = format!(
-                "{outer}pub fn specs() -> Vec<CommandSpec> {{\n    {inner}\n    vec![cmd!(\"b.make\", \"Make\", [], None, \"{{x?, y?, z?}}\", ok, create)]\n}}\n"
+                "{outer}pub fn specs() -> Vec<CommandSpec> {{\n    {inner}\n    vec![cmd!(\"b.make\", \"Make\", [], None, \"{{x?, y?, z?}}\", ok, create)]\n{close}}}\n"
             );
             let files = [("chart", src.clone()), ("a", handler("x")), ("b", handler("y"))];
             let files = files.map(|(name, src)| (format!("crates/engine/src/cmd/{name}.rs"), src));

@@ -199,6 +199,8 @@ mod tests {
             // Two negations expect the error again.
             "assert!(!matches!(read(&bytes), Err(Error::TooNew(3))) == false);",
             "assert!(!(!matches!(read(&bytes), Err(Error::TooNew(3)))), \"version 3 opened\");",
+            "assert!(!false == matches!(read(&bytes), Err(Error::TooNew(3))));",
+            "assert!(matches!(read(&bytes), Err(Error::TooNew(3))) == false.then_some(()).is_none());",
             "let bad = [(json!({\"version\": 2 /* previously \"version\": 99 */}), \"newer\")];",
             "let bad = [(json!({\"version\": 2 /* the next one */, \"presets\": []}), \"newer\")];",
             "assert_eq!(read(r#\"{\"version\": 3}\"#).unwrap_err(), \"the action set file needs a later version of VectorCraft\");",
@@ -219,6 +221,7 @@ mod tests {
             "assert!(!matches!(load(&array(3)), Err(FormatError::TooNew(3))));",
             "debug_assert!( ! matches!(load(&array(3)), Err(FormatError::TooNew(3))), \"an old file\");",
             "assert!(matches!(load(&array(3)), Err(FormatError::TooNew(3))) == false);",
+            "assert!(!true == matches!(load(&array(3)), Err(FormatError::TooNew(3))), \"an old file\");",
             "assert!(!(matches!(load(&array(3)), Err(FormatError::TooNew(3)))));",
             // The test makes the error.
             "assert!(matches!(FormatError::from(craft::Error::TooNew(9)), FormatError::TooNew(9)));",

@@ -281,19 +281,23 @@ fn is_given_away(m: &[u8], imports: &[(usize, String)], (name, scopes): (&str, &
 }
 
 /// Whether the code at `at` gets `name` from the block or the module `scope` around it. A module gets the names of the
-/// one around it only with an import from there, as `use super::*;`. An import of the name itself in a block or a module
-/// between the two comes first.
+/// one around it only with an import from there, as `use super::*;`. An import or a `type` of the name itself in a block
+/// or a module between the two comes first.
 fn reaches(m: &[u8], imports: &[(usize, String)], (name, scope): (&str, &Range<usize>), at: usize) -> bool {
     let start = module_start(m, at);
     let in_sight = |place: usize| {
         let block = import_scope(m, place).filter(|block| module_start(m, place) == start && block.contains(&at));
         block.map(|block| block.start)
     };
-    let nearer = imports.iter().filter(|(place, _)| in_sight(*place).is_some_and(|block| block > scope.start));
-    let named = nearer.filter_map(|(place, import)| Some((in_sight(*place)?, import.strip_suffix(name)?.strip_suffix("::")?)));
+    let module_of = |path: &str| Some(path.strip_suffix(name)?.strip_suffix("::")?.to_owned());
+    let imported = imports.iter().filter_map(|(place, import)| Some((*place, Some(module_of(import)?))));
+    let aliased = type_aliases(m).into_iter().filter(|(_, alias, _)| alias == name).map(|(place, _, path)| (place, module_of(&path)));
+    let named = imported.chain(aliased).filter_map(|(place, path)| Some((in_sight(place).filter(|&block| block > scope.start)?, path)));
     if let Some((block, path)) = named.max_by_key(|&(block, _)| block) {
-        // `use self::Shape;` in a function and `use super::Shape;` give what the name is there.
-        return module_around(m, path, at).is_some_and(|place| place < block && reaches(m, imports, (name, scope), place));
+        // `use self::Shape;` in a function and `use super::Shape;` give what the name is there, and so does a `type` with
+        // such a path. Another `type` has nothing to do with `scope`.
+        let place = path.and_then(|path| module_around(m, &path, at));
+        return place.is_some_and(|place| place < block && reaches(m, imports, (name, scope), place));
     }
     let brings_all = |(place, import): &(usize, String)| {
         let around = import.strip_suffix("::*").filter(|_| in_sight(*place).is_some()).and_then(|path| module_around(m, path, at));
@@ -614,6 +618,11 @@ mod tests {
             "type Shape = Other; mod a { use crate::real::*; fn f() { Shape { w, h } } }",
             "mod parent { type Shape = Other; mod a { use crate::parent::*; fn f() { Shape { w, h } } } }",
             "fn f() { type Shape = Other; { use self::Shape; Shape { w, h } } }",
+            // A nearer `type` comes before the outer one and before an outer import.
+            "type Shape = Other; fn f() { type Shape = crate::shape::Shape; Shape { w, h } }",
+            "use other::Shape; fn f() { type Shape = crate::shape::Shape<u8>; Shape { w, h } }",
+            "type Shape = Other; mod a { use super::*; type Shape = crate::shape::Shape; fn f() { Shape { w, h } } }",
+            "fn f() { type Shape = Other; { type Shape = self::Shape; Shape { w, h } } }",
             "impl CopyShape for crate::shape::Shape { fn copy(&self) -> Self { Self { w, h } } }",
             "mod r#other; use r#other::Shape; let a = Shape { w, h };",
         ] {
@@ -642,6 +651,10 @@ mod tests {
             "type Shape = Other; mod a { mod b { use super::super::*; fn f() { Shape { w, h } } } }",
             "type Shape = Other; fn f() { use self::Shape; Shape { w, h } }",
             "type Shape = Other; mod a { use super::Shape; fn f() { Shape { w, h } } }",
+            "type Shape = Other; fn f() { type Shape = self::Shape; Shape { w, h } }",
+            "type Shape = Other; mod a { type Shape = super::Shape; fn f() { Shape { w, h } } }",
+            "type Shape = Other; fn f() { type Shape = Size; Shape { w, h } }",
+            "type Shape = Other; fn f() { { type Shape = crate::shape::Shape; } Shape { w, h } }",
             "type Shape = Other; mod a { use crate::tests::*; fn f() { Shape { w, h } } }",
             "mod parent { type Shape = Other; mod a { use crate::tests::parent::*; fn f() { Shape { w, h } } } }",
             "use foreign::Shape; impl CopyShape for foreign::Shape { fn copy(&self) -> Self { Self { w, h } } }",

@@ -3721,11 +3721,14 @@ fn without_leading_attributes(mut text: &[u8]) -> &[u8] {
 }
 
 /// Whether a `<` after `before` opens generic arguments: a turbofish (`f::<A, B>`) or a qualified
-/// path at the start of an operand (`<T as Trait<A, B>>::VALUE`). A `<` after an operand is a
-/// comparison, and one after another `<` is a shift.
+/// path at the start of an operand (`<T as Trait<A, B>>::VALUE`), also after a keyword such as
+/// `match`. A `<` after an operand is a comparison, and one after another `<` is a shift.
 fn opens_angle(before: &[u8]) -> bool {
     let before = before.trim_ascii_end();
-    before.ends_with(b"::") || matches!(before.last(), None | Some(b'(' | b'[' | b'{' | b',' | b'&' | b'*' | b'!' | b'=' | b';'))
+    let (head, word) = before.split_at(before.iter().rposition(|&c| !name_byte(c)).map_or(0, |i| i + 1));
+    // `r#match` is the name of a value.
+    let keyword = !head.ends_with(b"r#") && matches!(word, b"as" | b"break" | b"if" | b"in" | b"match" | b"return" | b"while");
+    keyword || before.ends_with(b"::") || matches!(before.last(), None | Some(b'(' | b'[' | b'{' | b',' | b'&' | b'*' | b'!' | b'=' | b';'))
 }
 
 /// `b` without whitespace.
@@ -19214,6 +19217,14 @@ mod tests {
             let m = mask(&comparison);
             let args: Vec<&str> = split_args(&m, 0, m.len()).into_iter().map(|(from, to)| comparison[from..to].trim()).collect();
             assert_eq!(args, ["a < b", &format!("{operand} > c"), "message"], "comparisons around {operand}");
+        }
+        for keyword in ["as", "break", "if", "in", "match", "return", "while"] {
+            let m = mask(&format!("{keyword} <P as Trait<A, B>>::get() {{ 1 }}, message"));
+            assert_eq!(split_args(&m, 0, m.len()).len(), 2, "a path after `{keyword}`");
+        }
+        for comparison in ["r#match < b, c", "rematch < b, c"] {
+            let m = mask(comparison);
+            assert_eq!(split_args(&m, 0, m.len()).len(), 2, "a comparison of a name: {comparison}");
         }
         let shift = "a << b, c";
         let m = mask(shift);

@@ -20,7 +20,7 @@
 
 use std::cell::OnceCell;
 
-use super::flow::{Callable, Source, Span, arguments, binding, callables, path_start, plain_let, receiver, unborrowed, writes};
+use super::flow::{Callable, Source, Span, always_runs, arguments, binding, callables, lent, path_start, plain_let, receiver, unborrowed, writes};
 use super::loops::constant;
 use super::{
     File, Hit, Rule, TestFn, block_close, calls_at, contains, is_assignment, is_ident, literals_in, norm, skip_ws, statement_end, unescape, words,
@@ -130,7 +130,7 @@ fn fresh_folders(file: &File, all: &OnceCell<Vec<Callable>>, t: &TestFn) -> Vec<
 }
 
 /// What tells the tag `m[from..to]` from one with another value: the text of a literal, also one that a local holds, the
-/// name of a constant, or a local with the last place that gives it a value or changes it. Another expression stands for
+/// name of a constant, or a local with the last place that gives it a value or can change it. Another expression stands for
 /// itself as it is written. `None` for a name that nothing in the test binds.
 fn tag_of(file: &File, all: &OnceCell<Vec<Callable>>, (from, to): Span) -> Option<String> {
     let m = &file.exec;
@@ -146,14 +146,17 @@ fn tag_of(file: &File, all: &OnceCell<Vec<Callable>>, (from, to): Span) -> Optio
     }
     let all = all.get_or_init(|| callables(m));
     let (bound, source) = binding(m, all, &name, start)?;
-    let (at, value) = match (writes(m, all, &name, (bound, start)).last(), source) {
-        // `tag += "b"` and `(tag, n) = …` give a text that the code does not show.
+    // `retag(&mut tag)` can give it a text that the code here does not show.
+    let lent = lent(m, all, &name, (bound, start)).last();
+    let write = writes(m, all, &name, (bound, start)).last().filter(|&(at, _)| lent.is_none_or(|lent| lent < at));
+    let (at, value) = match (write, source) {
+        // Neither do `tag += "b"`, `(tag, n) = …` and `if first { tag = "b"; }`.
         (Some((at, equals)), _) => {
             let is_plain = equals == skip_ws(m, at + name.len()) && is_assignment(m, equals);
-            (at, is_plain.then(|| (equals + 1, statement_end(m, equals))))
+            (at, (is_plain && always_runs(m, all, at, start)).then(|| (equals + 1, statement_end(m, equals))))
         }
-        (None, Some(Source::Let(value))) => (bound, Some(value)),
-        _ => (bound, None),
+        (None, Some(Source::Let(value))) if lent.is_none() => (bound, Some(value)),
+        _ => (lent.unwrap_or(bound), None),
     };
     value.and_then(of_text).or_else(|| Some(format!("{name}@{at}")))
 }
@@ -357,6 +360,26 @@ mod tests {
             ("let tag = name();", "tag", "let tag = name();", "tag", 1),
             ("let mut tag = \"a\";", "tag", "tag = \"b\";", "tag", 1),
             ("let one = \"a\"; let two = \"b\";", "one", "", "two", 1),
+            // A write that the code can leave out does not tell the value.
+            ("let mut tag = \"a\";", "\"b\"", "if other { tag = \"b\"; }", "tag", 1),
+            ("let mut tag = \"a\";", "\"b\"", "if other { note(); } else { tag = \"b\"; }", "tag", 1),
+            ("let mut tag = \"a\";", "\"b\"", "match other { 1 => tag = \"b\", _ => {} }", "tag", 1),
+            ("let mut tag = \"a\";", "\"b\"", "for _ in rows { tag = \"b\"; }", "tag", 1),
+            ("let mut tag = \"a\";", "\"b\"", "while other() { tag = \"b\"; }", "tag", 1),
+            ("let mut tag = \"a\";", "\"b\"", "'set: { if other { break 'set; } tag = \"b\"; }", "tag", 1),
+            ("let mut tag = \"a\";", "\"b\"", "rows.iter().for_each(|_| tag = \"b\");", "tag", 1),
+            ("let mut tag = \"a\"; if other { tag = \"b\"; }", "tag", "", "tag", 0),
+            ("let mut tag = \"a\";", "\"b\"", "if other { tag = \"c\"; } tag = \"b\";", "tag", 0),
+            ("let mut tag = \"a\";", "\"b\"", "{ tag = \"b\"; }", "tag", 0),
+            ("let mut tag = \"a\";", "\"b\"", "for _ in [1, 2] { tag = \"b\"; }", "tag", 0),
+            // What gets a `&mut` can change the value.
+            ("let mut tag = \"a\";", "tag", "retag(&mut tag);", "tag", 1),
+            ("let mut tag = \"a\";", "\"a\"", "retag(&mut tag);", "tag", 1),
+            ("let mut tag = \"a\"; tag = \"b\";", "\"b\"", "retag(& mut (tag));", "tag", 1),
+            ("let mut tag = \"a\";", "\"a\"", "let held = &mut tag; *held = \"b\";", "tag", 1),
+            ("let mut tag = \"a\"; retag(&mut tag);", "tag", "", "tag", 0),
+            ("let mut tag = \"a\"; retag(&mut tag);", "\"b\"", "tag = \"b\";", "tag", 0),
+            ("let mut tag = \"a\";", "\"a\"", "read(&tag); { let mut tag = \"x\"; retag(&mut tag); }", "tag", 0),
         ] {
             let body = format!(
                 "{before}\nlet dir = temp_dir({first});\nstd::fs::create_dir(dir.join(\"doc\")).unwrap();\n{between}\nlet dir = temp_dir({second});\n\

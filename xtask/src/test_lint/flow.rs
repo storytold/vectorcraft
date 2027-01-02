@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use super::loops::is_word;
-use super::shared_process::{Scope, type_head};
+use super::shared_process::{Scope, enclosing_brace, type_head};
 use super::thread_spawn::ends_with_word;
 use super::{
     File, angle_end, annotation_start, arm_binding, before_name, block_close, block_like_close, calls_at, closure_binding, closure_body_end,
@@ -756,6 +756,56 @@ pub(super) fn writes<'a>(m: &'a [u8], all: &'a [Callable], name: &'a str, (from,
         let is_own = binder(m, all, name, at).is_some_and(|(own, _)| own == from) && changes(m, all, at, pos);
         is_own.then_some((at, equals))
     })
+}
+
+/// The places before `pos` that borrow the local `name`, which is bound at `from`, with `&mut`. What gets the borrow can
+/// change the value.
+pub(super) fn lent<'a>(m: &'a [u8], all: &'a [Callable], name: &'a str, (from, pos): Span) -> impl Iterator<Item = usize> + 'a {
+    words(m, name.as_bytes(), from, pos).into_iter().filter(move |&at| {
+        let mut head = m[..at].trim_ascii_end();
+        while let Some(before) = head.strip_suffix(b"(") {
+            head = before.trim_ascii_end();
+        }
+        let borrowed = head.strip_suffix(b"mut").map(<[u8]>::trim_ascii_end);
+        let borrowed = borrowed.map(|head| head.strip_suffix(b"raw").map_or(head, <[u8]>::trim_ascii_end));
+        borrowed.is_some_and(|head| head.ends_with(b"&"))
+            && !binds(m, at)
+            && binder(m, all, name, at).is_some_and(|(own, _)| own == from)
+            && changes(m, all, at, pos)
+    })
+}
+
+/// The `{` of each block around `at` that does not hold `pos`, the inner one first.
+fn blocks_without(m: &[u8], at: usize, pos: usize) -> impl Iterator<Item = usize> + '_ {
+    let holds = move |open: usize| open < pos && matching(m, open).is_none_or(|close| pos < close);
+    std::iter::successors(enclosing_brace(m, at), move |&open| enclosing_brace(m, open)).take_while(move |&open| !holds(open))
+}
+
+/// The conditions, the `match`es and the loops around `at` that do not hold `pos`, so that the code at `at` can be left
+/// out on the way to `pos`. Each goes from its keyword to the `{` of the block, and the one of an `else` from its `if`. A
+/// `for` over a list that is written there (`for key in ["size"]`) runs its block.
+pub(super) fn conditions(m: &[u8], at: usize, pos: usize) -> impl Iterator<Item = Span> + '_ {
+    blocks_without(m, at, pos).filter_map(move |open| {
+        let from = block_expression(m, open).map_or(open, |(from, _)| from);
+        let is_written = || {
+            let list = words(m, b"in", from, open).first().map(|&at| skip_ws(m, at + "in".len()));
+            list.is_some_and(|at| m[at..open].strip_prefix(b"&").unwrap_or(&m[at..open]).trim_ascii_start().starts_with(b"["))
+        };
+        let can_skip = [&b"if"[..], b"match", b"while"].iter().any(|word| is_word(m, from, word))
+            || is_word(m, from, b"for") && !is_written()
+            // `let Some(a) = b else { … }`
+            || ends_with_word(m[..open].trim_ascii_end(), "else");
+        can_skip.then_some((from, open))
+    })
+}
+
+/// Whether the code at `at` runs each time that the code goes on to `pos` after it: no condition, closure or jump leaves
+/// it out.
+pub(super) fn always_runs(m: &[u8], all: &[Callable], at: usize, pos: usize) -> bool {
+    let jumps = |open: usize| [&b"break"[..], b"continue"].iter().any(|word| !words(m, word, open, at).is_empty());
+    closure_around(m, all, at).is_none_or(|(span, _)| span.0 <= pos && pos <= span.1)
+        && conditions(m, at, pos).next().is_none()
+        && !blocks_without(m, at, pos).last().is_some_and(jumps)
 }
 
 /// The innermost closure around `at`: its text, and its index in `all` when a `let` names it.
