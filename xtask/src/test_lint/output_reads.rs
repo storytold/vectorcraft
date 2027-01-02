@@ -53,7 +53,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
     let all = callables(&m);
-    let code = Code { file, m: &m, guards: guards(&m, &all), renames: renames(&m), all };
+    let code = Code { file, m: &m, guards: guards(&m, &all), threads: threads(&m), renames: renames(&m), all };
     let calls = code.calls();
     let mut known = vec![None; code.all.len()];
     for _ in 0..STEPS {
@@ -171,12 +171,22 @@ fn exporter(name: &str) -> Option<Step> {
     ENCODES.contains(&name).then_some(Step::Encodes { goes_on: false })
 }
 
+/// The arguments of each call of a `spawn`. They run on a thread of their own.
+fn threads(m: &[u8]) -> Vec<Span> {
+    let given = |(at, ..): (usize, String, bool)| {
+        let arguments = arguments(m, at);
+        Some((arguments.first()?.0, arguments.last()?.1))
+    };
+    calls_at(m, 0, m.len()).into_iter().filter(|(_, name, _)| name == "spawn").filter_map(given).collect()
+}
+
 /// The code that ships, with what the rule looks up in it.
 struct Code<'a> {
     file: &'a File<'a>,
     m: &'a [u8],
     all: Vec<Callable>,
     guards: Vec<Guard>,
+    threads: Vec<Span>,
     renames: Vec<(String, Step)>,
 }
 
@@ -286,10 +296,11 @@ impl Code<'_> {
         (measures == 0).then(|| Step::Encodes { goes_on: goes_on() })
     }
 
-    /// The locals alive at `at`.
+    /// The locals alive at `at`, on the thread that runs it. An `OutputReads` is for one thread.
     fn alive(&self, at: usize) -> impl Iterator<Item = &Guard> {
         let function = function(&self.all, at);
-        self.guards.iter().filter(move |guard| guard.alive.0 < at && at < guard.alive.1 && guard.function == function)
+        let elsewhere = move |guard: &Guard| self.threads.iter().any(|&(from, to)| guard.alive.0 < from && from <= at && at < to);
+        self.guards.iter().filter(move |guard| guard.alive.0 < at && at < guard.alive.1 && guard.function == function && !elsewhere(guard))
     }
 
     /// Whether the code at `at` keeps the files that were read before.
@@ -299,7 +310,7 @@ impl Code<'_> {
 
     /// Whether one local is alive at both places.
     fn shared(&self, one: usize, other: usize) -> bool {
-        self.alive(one).any(|guard| guard.alive.0 < other && other < guard.alive.1)
+        self.alive(one).any(|guard| self.alive(other).any(|later| std::ptr::eq(guard, later)))
     }
 }
 
@@ -373,6 +384,14 @@ mod tests {
         let work = "    let work = move || {\n        let _output = OutputReads::go_on(&read);\n        fileio::encode_all(&doc, \"tiff\", &p)\n    };\n    run(work)";
         assert_eq!(in_function(&format!("{measured}{work}")), 0);
         assert_eq!(in_function(&format!("{measured}{}", work.replace("        let _output = OutputReads::go_on(&read);\n", ""))), 1);
+        // An `OutputReads` is for the thread that it starts on.
+        let write = "|| fileio::encode_all(&doc, \"tiff\", &p)";
+        for (run, found) in [("thread::spawn(write)", 1), ("jobs.spawn(\"write\", Box::new(write))", 1), ("run(write)", 0)] {
+            assert_eq!(steps(begin, &format!("    let write = {write};\n    {run};\n")), found, "{run}");
+            assert_eq!(steps(begin, &format!("    {};\n", run.replace("write)", &format!("{write})")))), found, "{run}");
+        }
+        let kept = "    thread::spawn(move || {\n        let _output = OutputReads::go_on(&read);\n        fileio::encode_all(&doc, \"tiff\", &p)\n    });\n";
+        assert_eq!(steps(begin, kept), 0);
     }
 
     #[test]

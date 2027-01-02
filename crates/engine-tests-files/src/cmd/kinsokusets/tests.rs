@@ -163,6 +163,34 @@ fn a_styles_custom_set_given_beside_none_or_soft_fails_the_call() {
     assert_eq!(other.attrs["kinsoku_set"], tight_set(&s));
 }
 
+/// While a pattern is edited, a paragraph of its tile counts in the stored tile and in the copy that is edited.
+/// The tile that Cancel puts back counts too once it differs from the stored one.
+#[test]
+fn a_paragraph_of_an_edited_pattern_counts_once_in_each_different_tile() {
+    let mut s = session();
+    s.execute("type.kinsokuSets.set", &json!({"sets": [tight()]})).unwrap();
+    let id = type_object(&mut s);
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("text.setFormat", &json!({"kinsoku": "Tight", "start": 0, "end": 0})).unwrap();
+    s.execute("object.pattern.make", &json!({"edit": false})).unwrap();
+    s.edit("Keep only the pattern", |d, _| {
+        d.remove(NodeId(id)).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let paragraphs = |s: &mut Session| s.execute("type.kinsokuSets.list", &json!({})).unwrap()["sets"][0]["paragraphs"].clone();
+    assert_eq!(paragraphs(&mut s), 1);
+    let name = s.doc().unwrap().doc.patterns.last().unwrap().name.clone();
+    s.execute("object.pattern.edit", &json!({"name": name})).unwrap();
+    assert_eq!(paragraphs(&mut s), 2);
+    s.edit("Change the stored tile", |d, _| {
+        d.patterns.last_mut().unwrap().art.clear();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(paragraphs(&mut s), 2);
+}
+
 /// Editing a set gives every paragraph and paragraph style using it the new characters, renaming it
 /// (`from`) the new name too, and deleting it sets them to Hard: each in one undo step, which undo
 /// takes back with the set. Paragraphs using no set, or another set, stay as they are.

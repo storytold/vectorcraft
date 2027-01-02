@@ -928,6 +928,16 @@ fn unused_styles_are_those_no_text_uses_wherever_the_text_is() {
     for name in ["Symbol", "Mask", "Design", "Pattern", "Brush", "Original"] {
         assert_eq!(uses(name), Some(1), "{name}");
     }
+    // The tile that canceling puts back counts once while it is the stored one.
+    s.edit("Store the tile", |d, _| {
+        let original = d.pattern_edit.as_ref().and_then(|edit| edit.original.clone()).unwrap();
+        d.patterns.push(original);
+        Ok(())
+    })
+    .unwrap();
+    let list = s.execute("charStyle.list", &json!({})).unwrap();
+    let original = list["styles"].as_array().unwrap().iter().find(|style| style["name"] == "Original").unwrap();
+    assert_eq!(original["uses"], 1);
 }
 
 /// `charStyle.delete` and `paraStyle.delete` take `names` and delete them in one undo step; text

@@ -404,8 +404,9 @@ pub fn comparing_own_file<T>(file: Option<OwnFile>, path: &str, write: impl FnOn
 /// ([`super::refuse_read_only`]). Under [`comparing_own_file`] it keeps a version that another program wrote.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    // A document's own file has a path that is Unicode text, so another path does not name it.
-    if let Some(name) = path.to_str()
+    // The path of a document's own file is Unicode text. A path that is not can be a symbolic link to that file.
+    let followed = if path.to_str().is_none() { path.canonicalize().ok() } else { None };
+    if let Some(name) = followed.as_deref().unwrap_or(path).to_str()
         && may_replace(name).map_err(std::io::Error::other)?
     {
         return super::write_file_with(name, &mut |w| w.write_all(bytes)).map_err(std::io::Error::other);
@@ -1060,6 +1061,30 @@ mod tests {
         assert!(placed.is_none(), "the document's file was not written");
         assert_eq!(std::fs::read(&other).unwrap(), b"ours");
         assert_eq!(std::fs::read(&own).unwrap(), before);
+    }
+
+    /// A symbolic link whose name is not Unicode leads to the document's file: a version that another program
+    /// wrote stays, and the app's own is replaced and noted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_that_is_not_unicode_leads_to_the_documents_file() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let folder = vectorcraft_testkit::TempDir::new("own-file-not-unicode-link");
+        let (s, path) = saved(&folder).unwrap();
+        let link = folder.join(std::ffi::OsStr::from_bytes(b"link\xff.svg"));
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let write = || write_atomic(&link, b"ours").map_err(|e| e.to_string());
+        let (written, placed) = comparing_own_file(s.active().unwrap().own_file(), &path, write);
+        assert_eq!(written, Ok(()));
+        assert_eq!(placed.unwrap().digest, file_sha256(&path));
+        assert_eq!(std::fs::read(&path).unwrap(), b"ours");
+        let file = OwnFile::now(&path);
+        std::fs::write(&path, "another program's version").unwrap();
+        let (refused, placed) = comparing_own_file(file, &path, write);
+        assert_eq!(refused, Err(EngineError::ChangedOnDisk.to_string()));
+        assert!(placed.is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "another program's version");
     }
 
     /// An app's own write through a hard link to the file leaves the file that another program puts in the

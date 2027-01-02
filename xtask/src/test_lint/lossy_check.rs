@@ -53,7 +53,11 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let mut hits = vec![];
     for (at, name, method) in calls_at(&m, 0, m.len()) {
         let check = CHECKS.contains(&name.as_str()) || name == "resolve" && m[..at].ends_with(b"file_access::");
-        let paths = if check { usize::MAX } else { opened_paths(&m, at, &name, method) };
+        let paths = match check {
+            true => usize::MAX,
+            false if method => usize::from(name == "open" && code.is_options(receiver(&m, at))),
+            false => opened_paths(&m, at, &name),
+        };
         // Most calls take no path.
         let given = if paths == 0 { vec![] } else { arguments(&m, at) };
         let lossy = given.iter().take(paths).find_map(|&argument| code.text_behind(argument, STEPS));
@@ -72,14 +76,9 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     hits
 }
 
-/// How many of the first arguments of the call of `name` at `at` are paths that `std` opens, changes, looks up or
-/// makes a path of. A type or a module of the file with the name of the one in `std` is another one.
-fn opened_paths(m: &[u8], at: usize, name: &str, method: bool) -> usize {
-    if method {
-        let (from, to) = receiver(m, at);
-        let options = || ["OpenOptions", "options"].iter().any(|word| !words(m, word.as_bytes(), from, to).is_empty());
-        return usize::from(name == "open" && options());
-    }
+/// How many of the first arguments of the call of the function `name` at `at` are paths that `std` opens, changes,
+/// looks up or makes a path of. A type or a module of the file with the name of the one in `std` is another one.
+fn opened_paths(m: &[u8], at: usize, name: &str) -> usize {
     let path = &m[path_start(m, at)..at];
     let Some(head) = path.strip_suffix(b"::") else { return 0 };
     let Some(owner) = name_before(head).and_then(|from| std::str::from_utf8(&head[from..]).ok()) else { return 0 };
@@ -100,6 +99,14 @@ struct Code<'a> {
 }
 
 impl Code<'_> {
+    /// Whether the expression is an `OpenOptions`: by a name in it, or by the value of the local that it starts with.
+    fn is_options(&self, span: Span) -> bool {
+        let m = self.m;
+        let named = |(from, to): Span| ["OpenOptions", "options"].iter().any(|word| !words(m, word.as_bytes(), from, to).is_empty());
+        let (from, to) = name_at(m, span.0);
+        named(span) || from < to && self.local(&m[from..to], from).is_some_and(named)
+    }
+
     /// The expressions that lead from the one at `span` to the text of a path. `None` when it gives something else.
     fn text_behind(&self, span: Span, steps: usize) -> Option<Vec<Span>> {
         let m = self.m;
@@ -282,6 +289,7 @@ mod tests {
             ("    fs::rename(text, dir.display().to_string())", 1),
             ("    let file = dir.to_string_lossy().into_owned();\n    std::fs::File::open(&file)", 1),
             ("    OpenOptions::new().write(true).open(dir.display().to_string())", 1),
+            ("    let mut how = std::fs::OpenOptions::new();\n    how.read(true);\n    how.open(dir.display().to_string())", 1),
             ("    std::path::absolute(&*dir.to_string_lossy())", 1),
             ("    PathBuf::from(String::from(dir.to_string_lossy()))", 1),
             ("    let name: String = dir.to_string_lossy().into();\n    Path::new(&name).is_dir()", 1),
@@ -294,6 +302,7 @@ mod tests {
             ("    PathBuf::from(dir.to_string_lossy().to_lowercase())", 0),
             // Functions of the same names that open no file.
             ("    dialog.open(dir.display().to_string())", 0),
+            ("    let dialog = Dialog::new();\n    dialog.open(dir.display().to_string())", 0),
             ("    read(&dir.display().to_string())", 0),
             ("    Label::new(dir.display().to_string())", 0),
         ] {

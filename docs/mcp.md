@@ -29942,9 +29942,11 @@ take Hard. An unknown key, a null value, a name used twice, a `from` the documen
 character fail the call and change nothing. The built-in None, Hard and Soft are not stored and can't be changed. → `{sets}`.
 
 `type.kinsokuSets.list` returns the sets with how many paragraphs (`paragraphs`), paragraph styles (`styles`) and graphs
-(`graphs`, in the paragraph attributes a graph keeps for its labels) use each. `type.kinsokuSets.base {base: "hard"|"soft"|"none"|name, name?}` returns the categories a new set based on a
-built-in or custom set starts with: Hard and Soft list the characters they keep off a line's start and end, the East
-Asian comma and full stop as hanging punctuation and the Bunri-Kinshi pairs; None lists nothing.
+(`graphs`, in the paragraph attributes a graph keeps for its labels) use each. The tile that pattern editing's Cancel
+puts back counts when it differs from the stored one. `type.kinsokuSets.base {base: "hard"|"soft"|"none"|name, name?}`
+returns the categories a new set based on a built-in or custom set starts with: Hard and Soft list the characters they
+keep off a line's start and end, the East Asian comma and full stop as hanging punctuation and the Bunri-Kinshi pairs;
+None lists nothing.
 
 Type › Kinsoku Shori Settings… opens a dialog on the document's sets: Kinsoku Set picks one, New adds a set based on
 the choice in Based on (Hard, Soft, None or a set of the dialog), Delete takes the one picked out, the four fields edit
@@ -31708,8 +31710,8 @@ text already has succeeds and returns its `ids`, but records no edit and no undo
 
 `text.tabs.get {start?}` and `paraStyle.new` / `paraStyle.redefine {id, start?}` read the
 paragraph at `start`; `paraStyle.list` counts paragraphs as uses, and `charStyle.list` counts runs; both count the type in
-the layers, opacity masks, symbols, graph designs, pattern tiles (with the tile that pattern editing's Cancel puts back)
-and the art of brushes. `charStyle.unused` and
+the layers, opacity masks, symbols, graph designs, pattern tiles (with the tile that pattern editing's Cancel puts back,
+when it differs from the stored one) and the art of brushes. `charStyle.unused` and
 `paraStyle.unused` (Select All Unused in the Character Styles and Paragraph Styles panel menus) list the styles with no
 uses, in panel order and never the Normal style, and the panel highlights them; `charStyle.delete` and
 `paraStyle.delete` take `{names}` to delete several styles in one undo step. `charStyle.load` and `paraStyle.load`

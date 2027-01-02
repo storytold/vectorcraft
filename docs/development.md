@@ -995,7 +995,7 @@ The rule follows the text through the locals of a function, through a function, 
 
 ### Linked files read twice by an export
 
-`output-reads` reads the code of the commands and of the desktop interface that ships. An export first measures the art for the size of its page, and then encodes it. Both steps read the linked files. When a file changes between them, its picture is drawn on a page that does not fit it. Keep `let _output = OutputReads::begin();` over both steps, and the second one uses the file as it was first read. An encoding that runs later or on another thread takes `ReadForOutput::so_far()` from the first step and keeps `OutputReads::go_on(&read)`.
+`output-reads` reads the code of the commands and of the desktop interface that ships. An export first measures the art for the size of its page, and then encodes it. Both steps read the linked files. When a file changes between them, its picture is drawn on a page that does not fit it. Keep `let _output = OutputReads::begin();` over both steps, and the second one uses the file as it was first read. An encoding that runs later or on another thread takes `ReadForOutput::so_far()` from the first step and keeps `OutputReads::go_on(&read)`. An `OutputReads` is for the thread that it starts on, so the rule does not count one from outside the arguments of a `spawn` for the code in them.
 
 The rule reports a function or a closure that measures and then encodes without that. `export_doc`, `export_source` and `selection_doc` measure, and so does a parameter that is a function from a document to a document and a `Rect`. `encode_all`, `encode_native_into`, `automatic_pens` and the `encode_with_…` functions encode. The rule follows the calls through the functions, methods and named closures of the file.
 
@@ -1003,7 +1003,7 @@ The rule does not see an `OutputReads` that the caller keeps, or that a measurin
 
 ### Walks over all the art of a document
 
-`art-walk` reads the code that ships. A document keeps art in its layers, symbols, graph designs and patterns. While a pattern is edited, it also keeps the pattern as it was before, which Cancel puts back and a save writes. `Document::art_roots` and `art_roots_mut` give the roots of all of these trees. A walk that lists them by hand easily leaves one out.
+`art-walk` reads the code that ships. A document keeps art in its layers, symbols, graph designs and patterns. While a pattern is edited, it also keeps the pattern as it was before, which Cancel puts back and a save writes. `Document::art_roots` and `art_roots_mut` give the roots of all of these trees, and `counted_art_roots` gives them for a count, without the earlier pattern while the stored one has the same art. A walk that lists them by hand easily leaves one out.
 
 The rule reports a chain of methods that starts at `layers` and takes both `symbols` and `graph_designs` in `chain(…)`, directly or through a local of the function. When a part of the art is left out on purpose, or a tree needs to be told apart from the others, write `// test-lint: allow art-walk <reason>` above the statement. The rule does not find a loop over each list, a chain that starts at a local, or a chain without `symbols` or `graph_designs`.
 

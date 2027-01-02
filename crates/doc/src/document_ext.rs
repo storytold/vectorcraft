@@ -578,6 +578,16 @@ impl Document {
             .chain(self.mounted_art.iter().map(|(n, _)| n))
     }
 
+    /// [`Self::art_roots`] to count what the art uses: the original of the pattern being edited is left
+    /// out while the stored pattern has the same art.
+    pub fn counted_art_roots(&self) -> impl Iterator<Item = &Arc<Node>> {
+        let edit = self.pattern_edit.as_ref();
+        let stored = edit.and_then(|edit| self.pattern(&edit.pattern));
+        let original = edit.and_then(|edit| edit.original.as_ref()).filter(|original| stored.is_some_and(|stored| stored.art == original.art));
+        let left_out = original.map(|original| original.art.as_ptr_range());
+        self.art_roots().filter(move |root| !left_out.as_ref().is_some_and(|art| art.contains(&std::ptr::from_ref::<Arc<Node>>(root))))
+    }
+
     /// [`Self::art_roots`], to change.
     pub fn art_roots_mut(&mut self) -> impl Iterator<Item = &mut Arc<Node>> {
         self.layers
