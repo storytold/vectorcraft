@@ -3190,8 +3190,9 @@ fn copies_carrying_raster(
     let mut within = if !live && holds_solids(d, n) { solids_document(d, n) } else { None };
     let joins = raster.files_joined;
     let objects = raster.room().objects;
+    let in_blend = adjusted_in_blend(d, n);
     let art = if copies && container {
-        let evaluate = |d: &Document| effects::drawing_three_d_members(false, || effects::evaluate_to_adjust(Some(d), n));
+        let evaluate = |d: &Document| effects::drawing_three_d_members(false, || effects::evaluate_to_adjust(Some(d), n, in_blend));
         art_with_file_resources(d, n, within.take(), raster, &evaluate)?
     } else if live {
         live_copies_art(d, n)
@@ -3224,7 +3225,7 @@ fn copies_carrying_raster(
         raster.files_joined += 1;
     }
     let joined = (raster.files_joined != joins).then(|| vectorcraft_brush::library(d));
-    let recolors = effects::adjusts_evaluated_art(Some(d), n);
+    let recolors = effects::adjusts_evaluated_art_in(Some(d), n, in_blend);
     let mut m = recolored_art(d, n, m, raster, recolors)?;
     let brushes = joined.as_deref().unwrap_or(brushes);
     let mut seen = std::collections::HashSet::from([n.id]);
@@ -4033,6 +4034,11 @@ fn expanded_art(
     art
 }
 
+/// Does `n` have color adjustments, and can the steps of a blend around it in `d` show its hidden members?
+fn adjusted_in_blend(d: &Document, n: &Node) -> bool {
+    effects::has_adjustment(n) && vectorcraft_doc::live::is_in_blend(d, n.id)
+}
+
 /// [`expanded_art`] of `n` whatever symbols it is in the art of.
 fn expanded_effects(
     d: &mut Document,
@@ -4047,7 +4053,8 @@ fn expanded_effects(
     // What `out` held before `n`: an object left as it is lists nothing.
     let listed_before = out.len();
     // Color adjustments apply to the object or to the art its other effects make.
-    let mut recolors = effects::adjusts_evaluated_art(Some(d), &n);
+    let in_blend = adjusted_in_blend(d, &n);
+    let mut recolors = effects::adjusts_evaluated_art_in(Some(d), &n, in_blend);
     let mut changed = false;
     // Is `n` in `out` yet?
     let mut listed_n = false;
@@ -4262,7 +4269,7 @@ fn expanded_effects(
                     } else if container {
                         // A group's or layer's own fills and strokes become art among its members.
                         let joins = raster.files_joined;
-                        let evaluate = |d: &Document| effects::drawing_three_d_members(false, || effects::evaluate_to_adjust(Some(d), &v));
+                        let evaluate = |d: &Document| effects::drawing_three_d_members(false, || effects::evaluate_to_adjust(Some(d), &v, in_blend));
                         art_with_file_resources(d, &v, within.take(), raster, &evaluate)?
                             .map(|m| {
                                 if raster.files_joined != joins {

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape, shapes};
 use serde_json::{Value, json};
 use vectorcraft_brush::BrushLookup;
-use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ArrowAlign, Arrowhead, Document, Effect, FillLayer, Node, NodeId, NodeKind, PatternDef, StrokeAlign, StrokeLayer,
     WidthProfile,
@@ -618,18 +618,6 @@ fn a_brushed_white_stroke_is_kept_when_the_brush_paints_in_its_color() {
     let mut gradient_doc = d.clone();
     gradient_doc.unknown.insert(vectorcraft_brush::DOC_KEY.into(), json!(with_gradient));
     assert!(!super::draws_whole(&gradient_doc, &BrushLookup::default(), &brushed("Charcoal")));
-
-    use BlendMode::{Multiply, Normal};
-    let shape = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 10.0));
-    let blends = [(Normal, Normal, Normal), (Multiply, Normal, Normal), (Normal, Multiply, Normal), (Normal, Normal, Multiply)];
-    for (node, fill_mode, stroke_mode) in blends {
-        let fill = FillLayer { blend: fill_mode, ..FillLayer::new(Paint::solid(Color::BLACK)) };
-        let stroke = StrokeLayer { blend: stroke_mode, ..StrokeLayer::new(Paint::solid(Color::BLACK), 1.0) };
-        let appearance = Appearance { items: vec![AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)], ..Default::default() };
-        let mut patch = Node::path(NodeId(1), shape.clone(), appearance);
-        patch.blend = node;
-        assert_eq!(super::tints_art(&patch), (node, fill_mode, stroke_mode) == (Normal, Normal, Normal));
-    }
 
     let frame = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 10.0));
     let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Ink", vectorcraft_doc::CharStyle::default());

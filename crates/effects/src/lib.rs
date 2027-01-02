@@ -94,8 +94,8 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind, Stroke
 
 pub use adjust::{
     ADJUSTMENTS, CHANNELS, CURVE_POINT_LIMIT, ColorMap, ImageHook, RecoloredImage, adjust, adjust_evaluated_art, adjust_in_document,
-    adjusts_evaluated_art, color_map, curve_at, curve_points, evaluate_to_adjust, has_adjustment, hide_adjustments, holds_adjustment, is_adjustment,
-    is_channel, normalized_curve_points, with_recolored_images,
+    adjusts_evaluated_art, adjusts_evaluated_art_in, color_map, curve_at, curve_points, evaluate_to_adjust, has_adjustment, hide_adjustments,
+    holds_adjustment, is_adjustment, is_channel, normalized_curve_points, with_recolored_images,
 };
 pub use bake::UNMEASURED_REACH;
 #[doc(hidden)]

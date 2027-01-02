@@ -8,7 +8,7 @@
 //! (shadows, glows, blur) stay on the objects for the exporter to translate (e.g. SVG filters).
 //! Colour adjustments recolour the objects ([`crate::adjust_in_document`]; recoloured embedded images
 //! become images of their own), and those of a group or layer the art that its geometry and Pathfinder
-//! effects make ([`adjusts_evaluated_art`]). A blend with a key that baking changes is evaluated into its steps
+//! effects make ([`adjusts_evaluated_art_in`]). A blend with a key that baking changes is evaluated into its steps
 //! before the keys are baked, since the canvas applies the effects to each step ([`bake_blend_steps`]).
 //!
 //! Type that Transform effects on it, or on its group or layer, only move and copy stays type in
@@ -46,13 +46,13 @@ use std::sync::{Arc, Weak};
 use craft_geom::{Affine, FillRule, PathData, Rect, Vec2};
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::depth::{DrawnHeights, MAX_DEPTH, MAX_DRAWN_DEPTH};
-use vectorcraft_doc::live::{MAX_HOOK_DEPTH, hidden_member_states, shows_hidden_members};
+use vectorcraft_doc::live::{MAX_HOOK_DEPTH, is_in_blend, shows_hidden_members};
 use vectorcraft_doc::marks::MarkedFramesLeftOut;
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::symbol_overrides;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, PlacedDocument, StrokeLayer};
 
-use crate::adjust::{adjusts_evaluated_art, has_inline_graphics, moves_placed_instances, with_adjustments_of};
+use crate::adjust::{adjusts_evaluated_art_in, has_inline_graphics, moves_placed_instances, with_adjustments_of};
 use crate::distort::{transform_move, transform_offsets};
 use crate::group::{has_own_paint, makes_piece, paints, paints_when_shown};
 use crate::member_images::{placing_images, without_places};
@@ -3458,8 +3458,7 @@ pub fn in_faces(doc: &Document, id: NodeId) -> bool {
 /// with it. Clipping paths are left out, as are hidden objects unless the steps of a blend can show
 /// them. Returns whether `n` is or holds a listed object.
 pub fn list_face_readers(doc: &Document, n: &Node, solids: bool, out: &mut HashSet<NodeId>) -> bool {
-    let chain = doc.ancestry(n.id).into_iter().flatten().filter_map(|id| doc.node(id));
-    let in_blend = hidden_member_states(chain).last().unwrap_or(false);
+    let in_blend = is_in_blend(doc, n.id);
     let only_shapes = doc.appearance_owner(n).id != n.id;
     (n.visible || in_blend) && list_face_readers_in(doc, n, (solids, MadeArt::Alone, in_blend, only_shapes), out)
 }
@@ -3633,10 +3632,11 @@ pub fn paints_type_in_more_than_one_look(n: &Node) -> bool {
 
 /// Has `n` a visible effect, with which Expand Appearance makes art of the symbol or the file `n`
 /// places, and does an object in that art [`shows_more_than_faces`]? Placed documents count as having one.
-/// `solids` and `only_shapes` are as for [`shows_more_than_faces`].
+/// A Pathfinder effect does not count: Expand Appearance takes it off and keeps the link. `solids` and
+/// `only_shapes` are as for [`shows_more_than_faces`].
 fn places_more_than_faces(doc: &Document, n: &Node, solids: bool, only_shapes: bool) -> bool {
     matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
-        && n.appearance.effects.iter().any(|e| e.visible)
+        && n.appearance.effects.iter().any(|e| e.visible && !is_pathfinder(&e.id))
         && draws_with(
             doc,
             n,
@@ -3938,7 +3938,7 @@ fn bake_shown_or_hidden(d: &mut Document, n: &Node) -> Option<Node> {
     // Whether the color adjustments of `n` recolor the art its effects make, rather than `n` itself.
     // Shaded faces that take the place of a rendered image take them as shaded faces do.
     let forced_faces = faces && own_three_d && has_adjustment(n) && !crate::addons::halftone::has_halftone(n);
-    let recolors = forced_faces || adjusts_evaluated_art(Some(d), n);
+    let recolors = forced_faces || adjusts_evaluated_art_in(Some(d), n, place.0 == Place::InBlend);
     if let ControlFlow::Break(baked) = bake_generated_art(d, n, place.0, (faces, own_three_d), blend_steps_refused, recolors) {
         return baked;
     }
@@ -4023,7 +4023,7 @@ fn bake_made(d: &mut Document, n: &Node, make: impl FnOnce(&Document) -> Option<
 /// [`bake_object`] for `n` with color adjustments that recolor it before its other effects
 /// ([`bake_adjustment`]), or with Crop Marks, a Vector Bevel, a Vector Halftone or a 3D effect, whose art takes
 /// its place. When `recolors` is set, the adjustments recolor the shaded paths of a Vector Bevel or 3D effect
-/// ([`adjusts_evaluated_art`]), or `n` itself when that effect makes none. `place`, `faces` and `steps_refused`
+/// ([`adjusts_evaluated_art_in`]), or `n` itself when that effect makes none. `place`, `faces` and `steps_refused`
 /// are as in [`bake_evaluated`], and `own_three_d` tells whether `n` has a 3D effect of its own. Breaks with
 /// what `n` becomes.
 #[inline(never)]
@@ -4064,7 +4064,7 @@ fn bake_generated_art(
 }
 
 /// `m`, the art that the effects of `n` make of it, recolored by the color adjustments in it and then by
-/// those of `n` ([`adjusts_evaluated_art`]).
+/// those of `n` ([`adjusts_evaluated_art_in`]).
 fn recolored_art(d: &mut Document, n: &Node, m: Node) -> Node {
     let m = with_adjustments_of(n, m);
     crate::adjust::sharing_recolored_images(|| copies::adjusted(d, &m, None)).unwrap_or(m)
@@ -4073,14 +4073,14 @@ fn recolored_art(d: &mut Document, n: &Node, m: Node) -> Node {
 /// [`bake_object`] for the objects left once the others have their art. Groups and layers: Pathfinder,
 /// geometry effects and their own fills and strokes (type that Transform effects only move stays type). The
 /// new pieces (results, outlines, copies, the fills' and strokes' art) get ids of their own. When `recolors`
-/// is set, their color adjustments recolor those pieces, as on the canvas ([`adjusts_evaluated_art`]), and the
+/// is set, their color adjustments recolor those pieces, as on the canvas ([`adjusts_evaluated_art_in`]), and the
 /// members where that art is refused. The instances that the canvas keeps as instances then are baked after
 /// that ([`moves_placed_instances`]). `place` and `faces` are those of `n`, and `steps_refused` as in
 /// [`bake_adjustment`].
 fn bake_evaluated(d: &mut Document, n: &Node, place: Place, faces: bool, steps_refused: bool, recolors: bool) -> Option<Node> {
     // What only some objects have comes in a box: this frame is on the stack for every object around `n`.
     let mut repeaters_refused = false;
-    if let Some(m) = bake_own_art(d, n, recolors, &mut repeaters_refused) {
+    if let Some(m) = bake_own_art(d, n, place, recolors, &mut repeaters_refused) {
         return Some(*m);
     }
     if recolors && let Some(m) = bake_recolored(d, n, |d, m| bake_unevaluated(d, m, place, (faces, steps_refused), repeaters_refused)) {
@@ -4091,8 +4091,8 @@ fn bake_evaluated(d: &mut Document, n: &Node, place: Place, faces: bool, steps_r
 
 /// The art of its own that `n` has ([`evaluated_art`]), with its pieces baked.
 #[inline(never)]
-fn bake_own_art(d: &mut Document, n: &Node, recolors: bool, refused: &mut bool) -> Option<Box<Node>> {
-    let m = evaluated_art(d, n, recolors, refused)?;
+fn bake_own_art(d: &mut Document, n: &Node, place: Place, recolors: bool, refused: &mut bool) -> Option<Box<Node>> {
+    let m = evaluated_art(d, n, place, recolors, refused)?;
     Some(Box::new(bake_pieces(d, m)))
 }
 
@@ -4106,10 +4106,10 @@ fn bake_recolored(d: &mut Document, n: &Node, bake: impl FnOnce(&mut Document, &
 /// The art of its own that `n` has in [`bake_evaluated`], if any, before its pieces are baked. Sets `refused` when
 /// the distorted Repeaters in `n` do not fit in that art.
 #[inline(never)]
-fn evaluated_art(d: &mut Document, n: &Node, recolors: bool, refused: &mut bool) -> Option<Node> {
+fn evaluated_art(d: &mut Document, n: &Node, place: Place, recolors: bool, refused: &mut bool) -> Option<Node> {
     let recolored_type = if recolors { with_moved_type_recolored(d, n) } else { None };
     let source = recolored_type.as_ref().unwrap_or(n);
-    let placing = recolors && moves_placed_instances(Some(d), n);
+    let placing = recolors && moves_placed_instances(Some(d), n, place == Place::InBlend);
     let mut repeaters_refused = false;
     let evaluated = made::made(d, n, || {
         evaluated_container(d, source, placing).unwrap_or_else(|RepeaterRefused| {
@@ -4407,7 +4407,7 @@ fn bake_adjustment(
 }
 
 /// Reshapes an object through its outlines and bakes the resulting art, recolored by the color adjustments
-/// of `n` when `recolors` is set ([`adjusts_evaluated_art`]).
+/// of `n` when `recolors` is set ([`adjusts_evaluated_art_in`]).
 fn bake_through_outlines(d: &mut Document, n: &Node, place: Place, recolors: bool) -> Option<Node> {
     let symbol = symbol_art_for_bake(d, n);
     // Instances baked inside the art of others stop at the depth limit, or once their art
@@ -5796,7 +5796,7 @@ fn bake_leaf(d: &mut Document, n: &Node) -> Option<Node> {
 }
 
 /// `art`, the solids that the 3D effects of `n` draw, baked. With `recolors`, the color adjustments of `n`
-/// recolor them ([`adjusts_evaluated_art`]).
+/// recolor them ([`adjusts_evaluated_art_in`]).
 fn bake_solids(d: &mut Document, n: &Node, art: Node, recolors: bool) -> Node {
     let art = evaluate_container(Some(d), &art).unwrap_or(art);
     let art = if recolors { recolored_art(d, n, art) } else { art };
