@@ -1129,7 +1129,6 @@ fn action_studio_links_a_batch_by_what_picks_of_anchors_and_segments_leave_selec
         // The sibling, or nothing, is selected before the batch.
         (&[Set(&[Sibling])], &[Add(Stroke)], true, false),
         (&[NoAnchors(Seed)], &[Add(Stroke)], true, true),
-        (&[NoAnchors(Seed)], &[Add(Stroke), Add(Sibling)], true, false),
         // Anchors picked before the batch.
         (&[Parts(ANCHORS, "set", Sibling, false)], &[Add(Stroke), Parts(ANCHORS, "toggle", Sibling, false)], true, true),
         (&[Parts(ANCHORS, "set", Sibling, true)], &[Add(Stroke), Parts(ANCHORS, "toggle", Sibling, false)], true, false),
@@ -1294,10 +1293,23 @@ fn action_studio_does_not_link_a_merge_with_other_objects_a_batch_picks() {
     type Steps<'a> = &'a dyn Fn(&[u64]) -> Vec<serde_json::Value>;
     let recall = |_: &[u64]| vec![json!({"command": "select.recall", "params": {"name": "Kept"}})];
     let set = |ids: &[u64]| vec![json!({"command": "select.set", "params": {"ids": ids}})];
-    // The objects are added to the stroke selected before the batch, which playback selects again.
+    // The objects are added to the stroke selected before the batch, or to nothing. Playback starts with the stroke
+    // selected and adds them again.
     let add = |ids: &[u64]| vec![json!({"command": "select.add", "params": {"ids": ids}})];
-    let picks: [(&str, Steps<'_>, bool); _] = [("select.recall", &recall, false), ("select.set", &set, false), ("select.add", &add, true)];
-    for (what, steps, links_with_others) in picks {
+    // A step before that draws another blob, which is not selected.
+    let draw_and_add = |ids: &[u64]| {
+        let blob = json!({"points": [[120, 600], [220, 610]], "size": 10, "merge": false, "keepSelected": false});
+        vec![json!({"command": "path.blob", "params": blob}), json!({"command": "select.add", "params": {"ids": ids}})]
+    };
+    // The steps, whether the stroke is selected before them, and whether they link when they pick another object too.
+    let picks: [(&str, Steps<'_>, bool, bool); _] = [
+        ("select.recall", &recall, true, false),
+        ("select.set", &set, true, false),
+        ("select.add", &add, true, true),
+        ("select.add to nothing", &add, false, true),
+        ("a blob, then select.add to nothing", &draw_and_add, false, true),
+    ];
+    for (what, steps, on_stroke, links_with_others) in picks {
         for with_others in [false, true] {
             let (mut s, _) = seeded(true);
             s.execute("actionStudio.setRecording", &json!({"paused": true})).unwrap();
@@ -1311,7 +1323,10 @@ fn action_studio_does_not_link_a_merge_with_other_objects_a_batch_picks() {
             s.execute("actionStudio.setRecording", &json!({"paused": true})).unwrap();
             s.execute("select.set", &json!({"ids": kept})).unwrap();
             s.execute("select.save", &json!({"name": "Kept"})).unwrap();
-            s.execute("select.set", &json!({"ids": [stroke.0]})).unwrap();
+            s.execute("select.none", &json!({})).unwrap();
+            if on_stroke {
+                s.execute("select.set", &json!({"ids": [stroke.0]})).unwrap();
+            }
             s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
             let mut steps = steps(&kept);
             steps.push(json!({"command": "path.blob", "params": {"points": [[120, 300], [220, 310]], "size": 10, "mergeOnlySelection": true}}));

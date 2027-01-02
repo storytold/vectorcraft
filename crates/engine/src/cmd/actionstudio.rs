@@ -430,8 +430,8 @@ pub(crate) struct StrokeSelectionSnapshot {
 /// What the steps of a batch so far left selected, and saved, of the stroke.
 struct StrokePick {
     selection: StrokeSelection,
-    /// Whether the batch started with the stroke selected and no step replaced that selection. Playback selects the
-    /// stroke again, but no other object that was selected when the batch started.
+    /// Whether the batch started with the stroke or nothing selected and no step replaced that selection. Playback
+    /// starts with the stroke selected, without any other object that was selected when the batch started.
     carried: bool,
     /// Whether a step other than a selection command ran, which may have changed what is in the stroke's groups.
     edited: bool,
@@ -497,7 +497,7 @@ impl StrokeSelectionSnapshot {
     fn targeted_by(&self, command: &str, params: &Value) -> bool {
         if command == "command.batch" {
             let (selection, saved) = (self.selection.clone(), self.saved.clone());
-            let carried = self.is_held(&selection);
+            let carried = selection.objects.is_empty() || self.is_held(&selection);
             let mut pick = StrokePick { selection, carried, edited: false, unfollowed: false, saved };
             self.batch_runs_on(params, &mut pick)
         } else {
