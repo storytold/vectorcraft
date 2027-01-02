@@ -1414,7 +1414,8 @@ fn tint_color(base: egui::Color32, tint: egui::Color32, amount: f32) -> egui::Co
 }
 
 /// Paints the optional tinted fill and tone border for a `Mark` pill dropdown, plus an inner
-/// keyboard-focus ring in `tokens.color.line.focus` (`SelectLook::Mark` does not draw one itself).
+/// keyboard-focus ring in `tokens.color.line.focus` adjusted to at least 3:1 contrast against the
+/// pill fill (`surface.panel` when untinted; `SelectLook::Mark` does not draw one itself).
 fn paint_pill_chrome(
     ui: &Ui,
     background: egui::layers::ShapeIdx,
@@ -1424,16 +1425,22 @@ fn paint_pill_chrome(
 ) {
     let rect = response.rect;
     let radius = tokens.shape.radius.control;
-    if let Some((tint, border, amount)) = styled {
-        let panel = token_color(tokens.color.surface.panel);
-        ui.painter().set(background, egui::Shape::rect_filled(rect, radius, tint_color(panel, tint, amount)));
-        ui.painter().rect_stroke(rect, radius, Stroke::new(tokens.stroke.medium, border), egui::StrokeKind::Inside);
-    }
+    let panel = token_color(tokens.color.surface.panel);
+    let fill = match styled {
+        Some((tint, border, amount)) => {
+            let tinted = tint_color(panel, tint, amount);
+            ui.painter().set(background, egui::Shape::rect_filled(rect, radius, tinted));
+            ui.painter().rect_stroke(rect, radius, Stroke::new(tokens.stroke.medium, border), egui::StrokeKind::Inside);
+            craft::theme::Rgba::rgb(tinted.r(), tinted.g(), tinted.b())
+        }
+        None => tokens.color.surface.panel,
+    };
     if response.has_focus() {
+        let ring = token_color(craft::theme::ensure_contrast(tokens.color.line.focus, fill, 3.0));
         ui.painter().rect_stroke(
             rect.shrink(tokens.stroke.medium),
             (radius - tokens.stroke.medium).max(0.0),
-            Stroke::new(tokens.stroke.focus, token_color(tokens.color.line.focus)),
+            Stroke::new(tokens.stroke.focus, ring),
             egui::StrokeKind::Inside,
         );
     }
@@ -2384,10 +2391,13 @@ mod tests {
     #[test]
     fn focused_logic_and_operator_pills_paint_an_inner_focus_ring() {
         use crate::tests::panel_harness::Panel;
+        use craft::theme::{Rgba, contrast_ratio};
 
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
         let mut app = VectorcraftApp::new(s, Default::default());
+        app.session.prefs.ui_color_scheme = "classic".into();
+        app.session.prefs.ui_brightness = "mediumDark".into();
         {
             let state = &mut app.ui.search_replace_panel;
             state.add_condition();
@@ -2395,35 +2405,50 @@ mod tests {
             state.conditions[0].op = ConditionOp::Contains;
             state.joiners = vec![LogicOp::And];
         }
-        let focus_color = std::sync::Arc::new(std::sync::Mutex::new(egui::Color32::TRANSPARENT));
-        let focus_slot = focus_color.clone();
+        let panel_bg = std::sync::Arc::new(std::sync::Mutex::new(Rgba::BLACK));
+        let panel_bg_slot = panel_bg.clone();
         let mut panel = Panel::showing(app, move |app, ui| {
-            *focus_slot.lock().unwrap() = token_color(Env::of(ui).tokens.tokens().color.line.focus);
+            let env = Env::of(ui);
+            *panel_bg_slot.lock().unwrap() = env.tokens.tokens().color.surface.panel;
             show(app, ui);
         });
         panel.room(egui::vec2(700.0, 900.0));
         panel.frame();
         panel.frame();
 
-        let expected = *focus_color.lock().unwrap();
-        let logic_rect = panel.rects("Logic")[0];
-        let op_rect = panel.rects("Operator").into_iter().min_by(|a, b| a.center().y.total_cmp(&b.center().y)).unwrap();
-
-        for (name, target) in [("Logic", logic_rect), ("Operator", op_rect)] {
+        let surface = *panel_bg.lock().unwrap();
+        let cases = [("and", "Logic", Some(LogicOp::And)), ("or", "Logic", Some(LogicOp::Or)), ("Operator", "Operator", None)];
+        for (label, name, joiner) in cases {
+            if let Some(op) = joiner {
+                panel.app().ui.search_replace_panel.joiners = vec![op];
+                panel.frame();
+                panel.frame();
+            }
+            let target = panel.rects(name).into_iter().min_by(|a, b| a.center().y.total_cmp(&b.center().y)).unwrap();
             panel.focus(name);
             panel.frame();
             let (shapes, _) = panel.paint_at(1.0);
-            let has_inner = shapes.iter().any(|shape| {
-                matches!(
-                    shape,
-                    egui::Shape::Rect(r)
-                        if r.stroke.color == expected
-                            && r.stroke.width > 0.0
-                            && target.contains(r.rect.center())
-                            && r.rect.width() < target.width()
-                )
-            });
-            assert!(has_inner, "{name} pill must paint an inner focus ring in {expected:?} when focused");
+            let fill = shapes
+                .iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Rect(r) if r.fill.a() > 0 && r.rect == target => Some(Rgba::rgb(r.fill.r(), r.fill.g(), r.fill.b())),
+                    _ => None,
+                })
+                .unwrap_or(surface);
+            if joiner.is_some() {
+                assert_ne!(fill, surface, "{label} pill should paint a tinted fill behind its focus ring");
+            }
+            let ring = shapes
+                .iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Rect(r) if r.stroke.width > 0.0 && target.contains(r.rect.center()) && r.rect.width() < target.width() => {
+                        Some(Rgba::rgb(r.stroke.color.r(), r.stroke.color.g(), r.stroke.color.b()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{label} pill must paint an inner focus ring when focused"));
+            let ratio = contrast_ratio(ring, fill);
+            assert!(ratio >= 3.0, "{label} focus ring ({ring:?}) has only {ratio:.2}:1 contrast on fill ({fill:?})");
         }
     }
 
