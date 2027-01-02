@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
@@ -360,10 +360,10 @@ pub(crate) struct FlatPlates<'a> {
 enum ProcessPlates {
     /// The printed process plates have yet to be checked for transparency.
     Unmade,
-    /// The process plates show no transparency. Each takes the outline options by itself.
-    NoTransparency,
-    /// Each process plate composites transparency by itself.
-    Each,
+    /// The process plates show no transparency. Keep the scanned options for outlining.
+    NoTransparency(BTreeMap<usize, FlattenOptions>),
+    /// Each process plate composites transparency by itself, using the options already scanned when available.
+    Each(BTreeMap<usize, FlattenOptions>),
     /// This holds the page before flattening and the flattened document if it changed.
     Page(Box<(ProcessPage, Option<Document>)>),
 }
@@ -385,14 +385,21 @@ impl<'a> FlatPlates<'a> {
         let Some(plate) = plan.plates.get(index) else { return Ok(None) };
         let pages = super::print::sheet_areas(plan.sheets.iter().filter(|other| other.plate == sheet.plate));
         let Some(ink) = sheet.ink.as_ref().filter(|ink| !ink.spot) else {
-            return flatten_plate(plate, self.preset, self.level, &pages, output);
+            return flatten_plate(plate, &plate_options(plate, self.preset, self.level)?, &pages, output);
         };
         if matches!(self.process, ProcessPlates::Unmade) {
             self.process = self.process_page(index, &pages, output)?;
-            output.process_plates_apart |= matches!(self.process, ProcessPlates::Each);
+            output.process_plates_apart |= matches!(self.process, ProcessPlates::Each(_));
         }
         self.left = self.left.saturating_sub(1);
-        let ProcessPlates::Page(page) = &self.process else { return flatten_plate(plate, self.preset, self.level, &pages, output) };
+        if let ProcessPlates::NoTransparency(options) | ProcessPlates::Each(options) = &mut self.process {
+            let options = match options.remove(&index) {
+                Some(options) => options,
+                None => plate_options(plate, self.preset, self.level)?,
+            };
+            return flatten_plate(plate, &options, &pages, output);
+        }
+        let ProcessPlates::Page(page) = &self.process else { return Ok(None) };
         let (page, flat) = &**page;
         let made = flat.as_ref().map(|flat| page.plate(flat, plate, &ink.name)).transpose().map_err(|e| pdf_error(super::print::PRINT, e));
         if self.left == 0 {
@@ -408,9 +415,12 @@ impl<'a> FlatPlates<'a> {
     fn process_page(&self, first: usize, pages: &[Rect], output: &mut PreparedNotes) -> Result<ProcessPlates> {
         let plan = self.plan;
         let process = plan.sheets.iter().filter(|sheet| sheet.ink.as_ref().is_some_and(|ink| !ink.spot)).filter_map(|sheet| sheet.plate);
-        let mut seen = BTreeSet::new();
+        let mut options = BTreeMap::new();
         let mut transparent = false;
-        for index in std::iter::once(first).chain(process).filter(|&index| seen.insert(index)) {
+        for index in std::iter::once(first).chain(process) {
+            if options.contains_key(&index) {
+                continue;
+            }
             let Some(plate) = plan.plates.get(index) else { continue };
             let o = plate_options(plate, self.preset, self.level)?;
             let areas = if index == first {
@@ -418,28 +428,29 @@ impl<'a> FlatPlates<'a> {
             } else {
                 Cow::Owned(super::print::sheet_areas(plan.sheets.iter().filter(|sheet| sheet.plate == Some(index))))
             };
-            if document_shows_transparency(plate, &o, &areas) {
-                transparent = true;
+            transparent = document_shows_transparency(plate, &o, &areas);
+            options.insert(index, o);
+            if transparent {
                 break;
             }
         }
         if !transparent {
-            return Ok(ProcessPlates::NoTransparency);
+            return Ok(ProcessPlates::NoTransparency(options));
         }
         // The images of a CMYK page that are made for art with alpha are in screen colors.
         if self.preset.preserve_alpha {
-            return Ok(ProcessPlates::Each);
+            return Ok(ProcessPlates::Each(options));
         }
         let page = ProcessPage::of(&self.plan.doc, self.set).map_err(|e| pdf_error(super::print::PRINT, e))?;
-        let Some(page) = page else { return Ok(ProcessPlates::Each) };
+        let Some(page) = page else { return Ok(ProcessPlates::Each(options)) };
         let mut notes = PreparedNotes::default();
-        let flatten = || flatten_plate(page.art(), self.preset, self.level, pages, &mut notes);
+        let flatten = || flatten_plate(page.art(), &plate_options(page.art(), self.preset, self.level)?, pages, &mut notes);
         let flat = vectorcraft_pdf::in_separation_spaces(&self.plan.doc, self.set, flatten)?;
         if flat.as_ref().is_some_and(|flat| !page.gives_plates(flat)) {
             // The page doesn't print, so the job reports only what the plates note. The counts are of all the
             // contour gradients that were drawn.
             output.add_plate(PreparedNotes { flattened_contours: notes.flattened_contours, ..Default::default() });
-            return Ok(ProcessPlates::Each);
+            return Ok(ProcessPlates::Each(options));
         }
         output.add_plate(notes);
         Ok(ProcessPlates::Page(Box::new((page, flat))))
@@ -447,14 +458,14 @@ impl<'a> FlatPlates<'a> {
 }
 
 /// `plate`, the grays of one ink or the CMYK page of the process inks, with its transparency flattened with
-/// `preset` for PostScript of `level`, or `None` when it has none to flatten. `pages`: the parts of the document
-/// that the sheets of the plate print. `output` takes what the plate reports, once for all the plates of a job.
-fn flatten_plate(plate: &Document, preset: &FlattenOptions, level: Level, pages: &[Rect], output: &mut PreparedNotes) -> Result<Option<Document>> {
-    let o = plate_options(plate, preset, level)?;
+/// `o`, or `None` when it has none to flatten. The sheets of the plate print the parts in `pages`.
+/// `output` takes what the plate reports, once for all the plates of a job.
+fn flatten_plate(plate: &Document, o: &FlattenOptions, pages: &[Rect], output: &mut PreparedNotes) -> Result<Option<Document>> {
+    cancel::check()?;
     let contours = contour_counts();
-    let (flat, notes) = flatten_document_noting_undecoded(plate, &o, Some(pages), None)?;
+    let (flat, notes) = flatten_document_noting_undecoded(plate, o, Some(pages), None)?;
     output.transparency_flattened |= notes.flattened_on_pages;
-    note_flattened_contours(plate, &o, Some(pages), contours, output);
+    note_flattened_contours(plate, o, Some(pages), contours, output);
     output.live_text |= notes.live_text;
     output.live_strokes |= notes.live_strokes;
     if notes.undecoded && !output.losses.iter().any(|loss| loss == super::rasterfx::UNDECODED) {
@@ -2079,6 +2090,45 @@ fn process_plates_flatten_apart_when_only_a_later_plate_shows_transparency() {
     let mut notes = PreparedNotes::default();
     let _ = plates.of_sheet(job.order[0], &mut notes).unwrap();
     assert!(notes.process_plates_apart);
+}
+
+#[cfg(test)]
+#[test]
+fn a_process_plate_reuses_the_image_checks_from_the_transparency_scan() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::decode::decodes;
+    use vectorcraft_doc::{Appearance, ColorMode};
+    use vectorcraft_pdf::{PrintOptions, plan};
+
+    let mut set = PrintSettings::default();
+    set.output.mode = OutputMode::Separations;
+    let opts = PrintOptions { settings: set, postscript: true, ..Default::default() };
+    let preset = FlattenOptions::default();
+    let mut doc = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let square = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0));
+    let node = Node::path(doc.alloc_id(), square, Appearance::basic(cyan, Paint::None, 0.0));
+    doc.insert(doc.default_layer(), 0, node).unwrap();
+    let mut job = plan(&doc, &opts).unwrap();
+    let sheet = job.order[0];
+    let plate = &mut job.plates[job.sheets[sheet].plate.unwrap()];
+
+    // Two different stored images make each scan miss the cache, and neither is drawn.
+    for shade in [80_u8, 180] {
+        let pixels = image::RgbaImage::from_pixel(1, 1, image::Rgba([shade, 0, 0, 255]));
+        let mut png = Vec::new();
+        pixels.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        plate.images.insert(shade.to_string(), ImageBlob::png(png));
+    }
+    let before = decodes();
+    let _ = plate_options(plate, &preset, Level::Three).unwrap();
+    let one_scan = decodes() - before;
+    assert!(one_scan > 0);
+
+    let mut plates = FlatPlates::new(&job, &opts.settings, &preset, Level::Three);
+    let before = decodes();
+    let _ = plates.of_sheet(sheet, &mut PreparedNotes::default()).unwrap();
+    assert_eq!(decodes() - before, one_scan);
 }
 
 #[cfg(test)]

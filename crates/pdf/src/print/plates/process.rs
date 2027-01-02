@@ -118,10 +118,8 @@ impl ProcessPage {
                 pattern.art = made.art.iter().map(|n| self.gray(n, i)).collect();
             }
         }
-        for (key, blob) in flat.images.iter().filter(|(key, _)| !self.art.images.contains_key(*key)) {
-            let image = blob.cmyk().and_then(|inks| plate_image(ink, &inks)).ok_or(PdfError::NoPlateMemory)?;
-            d.images.insert(key.clone(), image);
-        }
+        let made = flat.images.iter().filter(|(key, _)| !self.art.images.contains_key(*key));
+        add_plate_images(&mut d, ink, made)?;
         d.raise_next_id(flat.peek_next_id());
         Ok(d)
     }
@@ -142,6 +140,16 @@ impl ProcessPage {
         });
         art
     }
+}
+
+/// Convert the images made during flattening to the gray of this plate.
+fn add_plate_images<'a>(plate: &mut Document, ink: &str, images: impl Iterator<Item = (&'a String, &'a ImageBlob)>) -> Result<(), PdfError> {
+    for (key, blob) in images {
+        cancel::check().map_err(|_| PdfError::Cancelled)?;
+        let image = blob.cmyk().and_then(|inks| plate_image(ink, &inks)).ok_or(PdfError::NoPlateMemory)?;
+        plate.images.insert(key.clone(), image);
+    }
+    Ok(())
 }
 
 /// Whether two documents have the same symbols, patterns and graph designs in the same order, and the same
@@ -178,6 +186,7 @@ fn share_flattening(separator: &Separator<'_>, brushes: &MaskBrushes, placed: &[
     if printer != *cms::active().settings() && roots.iter().any(|n| holds_mask(n)) {
         return false;
     }
+    // The RGB conversion reads pixels in the same color space that separates them.
     let separates_rgb = colors.cms.rgb_is_srgb() && !colors.cms.cmyk_is_device();
     let alike =
         |blob: &ImageBlob| !blob.is_separated() && !blob.is_psd_separated() && !has_cmyk_alpha(&blob.bytes) && (blob.is_cmyk() || separates_rgb);
@@ -217,7 +226,7 @@ fn take_amounts(separator: &Separator<'_>, key: &str, blob: &mut ImageBlob) -> b
             let [c, m, y, k] = separator.colors.process_inks(&c);
             Color::cmyk(c, m, y, k)
         };
-        match blob.convert_to_cmyk(false, inks) {
+        match cms::with_active(separator.colors.cms.clone(), || blob.convert_to_cmyk(false, inks)) {
             Ok(printed) => printed,
             Err(NotCmyk) => {
                 let partly_clear = |(_, _, pixels): (u32, u32, Vec<u8>)| !bilevel_coverage(pixels.into_iter().skip(3).step_by(4));
@@ -444,7 +453,7 @@ mod tests {
         d.symbols.push(Symbol { name: "Mark".into(), art, dynamic: false });
         let tile = pair(&mut d);
         d.patterns.push(PatternDef::new("Tile", tile));
-        let paints = [
+        let paints: [Paint; _] = [
             Paint::solid(Color::cmyk(0.2, 0.4, 0.6, 0.1)),
             Paint::solid(Color::rgb(0.8, 0.3, 0.1)),
             Paint::solid(Color::gray(0.3)),
@@ -622,6 +631,24 @@ mod tests {
         assert_eq!(made, [true, false]);
     }
 
+    #[test]
+    fn rgb_images_separate_the_same_under_different_active_profiles() {
+        let mut d = document();
+        d.color_profiles.rgb = Some(cms::SRGB.into());
+        let n = pixel(&mut d, "screen", rgb_pixel(255));
+        add(&mut d, n);
+        let mut set = separations();
+        set.color.profile = cms::FOGRA51_CMYK.into();
+        let make = |rgb: &str| {
+            let settings = ColorSettings { rgb: rgb.into(), ..Default::default() };
+            cms::with_active(Arc::new(Cms::new(&settings).unwrap()), || {
+                let page = ProcessPage::of(&d, &set).unwrap().unwrap();
+                page.art().images["screen"].cmyk().unwrap().data
+            })
+        };
+        assert_eq!(make(cms::DISPLAY_P3), make(cms::SRGB));
+    }
+
     /// An image that flattening makes for the page gives each plate the amounts of its ink. A page with art that
     /// the plates can't show gives none.
     #[test]
@@ -691,5 +718,22 @@ mod tests {
         token.cancel();
         let stopped = cancel::scope(&token, None, || [ProcessPage::of(&job.doc, &set).err(), page.plate(page.art(), plate, ink).err()]);
         assert_eq!(stopped, [Some(PdfError::Cancelled), Some(PdfError::Cancelled)]);
+    }
+
+    #[test]
+    fn a_plate_stops_converting_images_when_the_job_is_cancelled() {
+        let image = ImageBlob::cmyk_tiff(&inks([10, 70, 140, 250])).unwrap();
+        let images = [("first".to_owned(), image.clone()), ("second".to_owned(), image)];
+        let token = cancel::CancelToken::new();
+        let incoming = images.iter().map(|(key, blob)| (key, blob)).inspect(|(key, _)| {
+            if key.as_str() == "second" {
+                token.cancel();
+            }
+        });
+        let mut plate = document();
+        let stopped = cancel::scope(&token, None, || add_plate_images(&mut plate, "Cyan", incoming));
+        assert_eq!(stopped, Err(PdfError::Cancelled));
+        assert!(plate.images.contains_key("first"));
+        assert!(!plate.images.contains_key("second"));
     }
 }

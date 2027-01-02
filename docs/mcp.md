@@ -26009,7 +26009,7 @@ that paints:
   Classic, an image with plates of its own, a CMYK image with transparency, a brush with live effects in its art, or a
   mesh with live effects that mixes a spot ink with another color. Symbols, patterns and brushes that no art uses count.
 - The document holds an opacity mask, and the job converts colors with another profile or intent than the document.
-- The document holds an RGB or grayscale image, and the working RGB space is not sRGB or the CMYK space of the job is
+- The document holds an RGB or grayscale image, and the document's RGB space is not sRGB or the CMYK space of the job is
   Device CMYK.
 - The document holds an RGB or grayscale image with fully clear pixels and no partly transparent ones.
 - The preset preserves alpha, or flattening makes an image that can't be stored in ink amounts.
