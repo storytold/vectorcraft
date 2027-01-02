@@ -2308,7 +2308,7 @@ mod tests {
             path.subpaths.extend(shapes::rectangle(Rect::new(x, 0.0, x + 1.0, 1.0)).subpaths);
         }
         let outline = Outline::new(&path, MAX_LINES).unwrap();
-        assert!(outline.cells.is_some());
+        assert!(outline.cells.as_ref().is_some_and(|cells| cells.size > 2.0 * STEP));
         let (a, b) = (Point::new(2.0, 5.0), Point::new(8.0, 5.0));
         let given = 10_000;
         let mut work = given;
@@ -2344,7 +2344,7 @@ mod tests {
                 path.subpaths.extend(slot.subpaths);
             }
             let outline = Outline::new(&path, MAX_LINES).unwrap();
-            assert!(outline.cells.is_some());
+            assert!(outline.cells.as_ref().is_some_and(|cells| cells.size > 2.0 * STEP));
             let part = outline.clear(Point::new(1.0, 5.0), Point::new(39.0, 5.0), 10_000, &mut 10_000);
             assert_eq!(part == 1.0, clear, "{part} of the way is clear with slots {gap} pt from it");
         }
