@@ -1405,13 +1405,16 @@ fn caret_stop(layout: &TextLayout, glyphs: &[PositionedGlyph], byte: usize) -> (
 }
 
 /// Whether the caret for byte `a` stands to the right of the one for byte `b`, in the order in which
-/// [`caret_horizontal`] goes right through them. On a path, that is further along the path.
+/// [`caret_horizontal`] goes right through them. On a path, that is further along the path. Of two lines, the later
+/// one is to the right where the lines run left to right, and the earlier one where they run right to left.
 pub fn caret_right_of(layout: &TextLayout, a: usize, b: usize) -> bool {
-    let stop = |byte| {
-        let line = layout.lines.get(layout.line_of(byte));
-        caret_stop(layout, line.and_then(|l| layout.glyphs.get(l.glyph_start..l.glyph_end)).unwrap_or_default(), byte)
-    };
-    let ((xa, place_a), (xb, place_b)) = (stop(a), stop(b));
+    let (line_a, line_b) = (layout.line_of(a), layout.line_of(b));
+    let Some(line) = layout.lines.get(line_a.min(line_b)) else { return false };
+    if line_a != line_b {
+        return (line_a > line_b) != line.rtl;
+    }
+    let glyphs = layout.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default();
+    let ((xa, place_a), (xb, place_b)) = (caret_stop(layout, glyphs, a), caret_stop(layout, glyphs, b));
     if (xa - xb).abs() <= 1e-6 { place_a > place_b } else { xa > xb }
 }
 

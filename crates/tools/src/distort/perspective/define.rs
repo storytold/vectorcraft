@@ -319,13 +319,14 @@ impl PerspectiveGrid {
         let has = |k: &str| patch.get(k).is_some();
         let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(b.abs());
         let st = old.station();
-        let turned = has("angle") && (self.angle.is_none() || self.angle != old.angle);
-        let camera = turned || has("distance") && self.kind != 1 && !same(self.distance, st.distance);
+        // A grid without an angle is drawn with the stored distance ([`Self::foreshortening`]).
+        let drawn_with = if old.angle.is_some() { st.distance } else { old.distance };
+        let camera = self.angle != old.angle || has("distance") && self.kind != 1 && !same(self.distance, drawn_with);
         if !(has("vpLeft") || has("vpRight")) && (camera || self.kind != old.kind) {
             let st = Station { distance: if has("distance") { self.distance } else { st.distance }, ..st };
             self.set_station(st, self.viewing_angle());
         }
-        if self.kind != 1 && self.angle.is_some() && self.vp_right > self.vp_left {
+        if self.kind != 1 && self.angle.is_some() && self.vp_right > self.vp_left && *self != *old {
             let distance = self.station().distance;
             if !same(self.distance, distance) {
                 self.distance = distance;
@@ -465,11 +466,16 @@ mod tests {
     }
 
     /// A stored distance that is not the one from the vanishing points is replaced at the next change. Asked for, it
-    /// moves the vanishing points.
+    /// moves the vanishing points. A grid without an angle is drawn with it, so asking for it changes nothing there.
     #[test]
     fn a_stored_distance_that_is_out_of_date_is_replaced_or_applied() {
         let g = PerspectiveGrid::normal(2, AB);
         let old = PerspectiveGrid { distance: 0.75 * g.distance, ..g.clone() };
+        assert_eq!(old.merged(&json!({})).unwrap(), old);
+        assert_eq!(old.merged(&json!({"angle": old.angle, "locked": old.locked})).unwrap(), old);
+        let legacy = PerspectiveGrid { angle: None, ..old.clone() };
+        assert_eq!(legacy.merged(&json!({"angle": null, "distance": legacy.distance})).unwrap(), legacy);
+        assert!(legacy.merged(&json!({"distance": 2.0 * legacy.distance})).unwrap().angle.is_some());
         let locked = old.merged(&json!({"locked": true})).unwrap();
         assert!((locked.distance - g.distance).abs() < 1e-9 && locked.vp_left == g.vp_left, "{locked:?}");
         let asked = old.merged(&json!({"distance": old.distance})).unwrap();

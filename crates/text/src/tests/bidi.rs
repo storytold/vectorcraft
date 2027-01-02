@@ -297,6 +297,21 @@ fn carets_at_one_place_are_in_the_order_of_the_arrows() {
     }
 }
 
+/// Of two carets on different lines, the one that the Right arrow comes to later is further right, wherever the
+/// two stand on their lines.
+#[test]
+fn carets_on_two_lines_are_in_the_order_of_the_arrows() {
+    let (ltr, rtl) = (
+        lines_of_clusters(&[&[(0, 1, 10.0), (1, 1, 10.0)], &[(2, 1, 10.0), (3, 1, 10.0)]], false),
+        lines_of_clusters(&[&[(1, 1, 10.0), (0, 1, 10.0)], &[(3, 1, 10.0), (2, 1, 10.0)]], true),
+    );
+    assert_eq!((arrow_steps(&ltr, 0, true, 4), arrow_steps(&rtl, 0, false, 4)), (vec![1, 2, 3, 4], vec![1, 2, 3, 4]));
+    for (first, second) in [(0, 2), (0, 3), (1, 2), (1, 3), (1, 4)] {
+        assert!(caret_right_of(&ltr, second, first) && !caret_right_of(&ltr, first, second), "left to right, {first} and {second}");
+        assert!(caret_right_of(&rtl, first, second) && !caret_right_of(&rtl, second, first), "right to left, {first} and {second}");
+    }
+}
+
 #[test]
 fn arrows_keep_to_their_line_where_a_wrapped_line_starts_at_the_same_x() {
     // A soft wrap at byte 2: the end of the first line is the start of the second, at the same x
