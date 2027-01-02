@@ -344,14 +344,15 @@ fn measuring_an_export_reads_no_image_linked_in_a_placed_file() {
 
     let dir = vectorcraft_testkit::TempDir::new("measures-nested-image");
     let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
-    let square = |s: &mut Session| {
-        s.execute("file.new", &json!({"width": 60, "height": 60})).unwrap();
+    let square = |s: &mut Session, page: u32| {
+        s.execute("file.new", &json!({"width": page, "height": page})).unwrap();
         s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
     };
     let (mut picture, mut inner, mut outer) = (Session::new(), Session::new(), Session::new());
-    square(&mut picture);
+    // A saved file keeps only a preview of a linked image that is larger than a preview.
+    square(&mut picture, 2 * vectorcraft_doc::links::PROXY_SIZE);
     picture.execute("document.export", &json!({"path": at("picture.png"), "format": "png"})).unwrap();
-    square(&mut inner);
+    square(&mut inner, 60);
     inner.execute("file.place", &json!({"path": at("picture.png"), "at": [30, 30]})).unwrap();
     inner.execute("document.save", &json!({"path": at("inner.vectorcraft")})).unwrap();
     outer.execute("file.new", &json!({"width": 60, "height": 60})).unwrap();
