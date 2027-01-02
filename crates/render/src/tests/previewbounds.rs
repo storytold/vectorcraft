@@ -1510,15 +1510,17 @@ fn an_offset_fill_and_brush_art_that_a_transform_scales_are_in_the_drawn_bounds(
 }
 
 /// A Transform effect after a Drop Shadow scales about the center of the square with its shadow, also in the
-/// drawn bounds, which leave the shadow itself out.
+/// drawn bounds, which have room for the scaled shadow on every side.
 #[test]
 fn a_shadow_before_a_transform_that_scales_strokes_moves_the_drawn_bounds() {
     let mut d = doc();
     let n = path(&mut d, shapes::rectangle(Rect::new(190.0, 190.0, 210.0, 210.0)), Appearance::basic(black(), Paint::None, 0.0));
     let n = with(n, &[shadow(10.0, 0.0), effect("distort.transform", json!({"scaleH": 400, "scaleV": 400, "strokes": true}))]);
     let measured = crate::drawn_bounds(&d, &n).unwrap();
-    // The square and its shadow are 30 pt wide, so the center is at 205 pt.
-    assert!(near(measured, Rect::new(145.0, 160.0, 225.0, 240.0), 1e-6), "{measured:?}");
+    // The square and its shadow are 30 pt wide, so the center is at 205 pt and the scaled square starts at
+    // 145 pt. The shadow is 40 pt away from it.
+    let square = Rect::new(145.0, 160.0, 225.0, 240.0);
+    assert!(near(measured, square.inflate(40.0, 40.0), 1e-6), "{measured:?}");
     insert(&mut d, n);
     let drawn = painted(&d).unwrap();
     assert!((drawn.x0 - 145.0).abs() < 1.0 && drawn.x1 > 226.0, "the square is painted there, with its shadow: {drawn:?}");
