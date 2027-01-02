@@ -2723,10 +2723,15 @@ fn convert_to_text_takes_the_whole_story_that_select_all_selected() {
     }
 }
 
+/// For each paragraph of type `id`, whether it is in a list.
+fn in_lists(s: &Session, id: NodeId) -> Vec<bool> {
+    let t = obj(s, id);
+    (0..t.paragraph_count()).map(|k| t.para_at(k).list.is_some()).collect()
+}
+
 /// Whether no paragraph of type `id` is a list.
 fn no_list(s: &Session, id: NodeId) -> bool {
-    let t = obj(s, id);
-    (0..t.paragraph_count()).all(|k| t.para_at(k).list.is_none())
+    !in_lists(s, id).contains(&true)
 }
 
 /// The bullets held as characters in the frames `ids`.
@@ -2763,7 +2768,12 @@ fn convert_to_text_of_the_whole_story_converts_locked_and_hidden_frames() {
                 let r = s.execute("text.convertListToText", &p).unwrap();
                 assert_eq!(undo_labels(&s).len(), steps + 1, "{case}: one undo step");
                 assert!(r["ids"].as_array().unwrap().contains(&json!(held.0)), "{case}: the held frame is changed");
-                assert!(no_list(&s, held), "{case}: the held frame leaves its list");
+                // The next frame starts the empty last paragraph of the first one, so it stays in the list when only
+                // the first frame is named.
+                let shown = in_lists(&s, held);
+                let mut want = vec![false; shown.len()];
+                want[shown.len() - 1] = held_first && call == "held";
+                assert_eq!(shown, want, "{case}: the other paragraphs of the held frame leave their list");
                 assert_eq!(obj(&s, unrelated), unrelated_before, "{case}: other type is as it was");
                 if call == "held" {
                     // The other frame's paragraphs whose text starts there keep their list.

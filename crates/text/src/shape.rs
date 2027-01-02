@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use unicode_bidi::Level;
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use unicode_script::{Script, UnicodeScript};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -118,6 +118,9 @@ pub(crate) struct SGlyph {
     /// Bunri-Kinshi (Paragraph panel menu): the glyph's cluster ends with the first character of
     /// an inseparable pair, so a line may not break after it ([`keep_inseparable_pairs`]).
     pub keeps_next: bool,
+    /// A word joiner, a no-break space or a non-breaking hyphen keeps the glyph's cluster on one line
+    /// with what comes next, so a line may not break after it ([`mark_joined_ends`]).
+    pub joins_next: bool,
     /// No Break (Character panel menu): keep this glyph on the same line as the neighbouring
     /// glyphs that have it.
     pub no_break: bool,
@@ -568,6 +571,59 @@ pub(crate) fn mark_word_ends(text: &str, start: usize, sg: &mut [SGlyph]) {
     for g in sg.iter_mut().filter(|g| g.inline.is_none() && is_unspaced_script(g.ch)) {
         g.word_end = breaks.binary_search(&(g.byte + g.len)).is_ok();
     }
+}
+
+/// Mark the glyphs of `sg` (shaped from `text`, which starts at byte `start` of the text the glyphs
+/// index) whose cluster ends where a character of `text` joins what is before it to what comes next
+/// ([`joined_ends`]) as [`SGlyph::joins_next`].
+pub(crate) fn mark_joined_ends(text: &str, start: usize, sg: &mut [SGlyph]) {
+    let ends = joined_ends(text);
+    if ends.is_empty() {
+        return;
+    }
+    for g in sg {
+        g.joins_next = (g.byte + g.len).checked_sub(start).is_some_and(|end| ends.binary_search(&end).is_ok());
+    }
+}
+
+/// The byte offsets of `text`, in order, where a character next to them keeps a line from breaking:
+/// - before and after a word joiner (U+2060, and U+FEFF, which has the same class), also where spaces
+///   come before it (rule LB11 of <https://www.unicode.org/reports/tr14/#LB11>). A line that may end
+///   after a character ends after the spaces behind it too, so the place before those spaces counts
+///   as well. After a forced line break, and after a zero width space and the spaces behind it, a
+///   line still breaks before a word joiner (LB4, LB8).
+/// - before a no-break space or a non-breaking hyphen that follows neither a space nor a hyphen
+///   (LB12a, in which an en dash is not a hyphen). The combining marks on that character do not count
+///   (LB9).
+fn joined_ends(text: &str) -> Vec<usize> {
+    let mut ends = Vec::new();
+    for (at, c) in text.char_indices() {
+        let before = || text.get(..at).unwrap_or_default();
+        match c {
+            '\u{2060}' | '\u{FEFF}' => {
+                if !before().trim_end_matches(' ').ends_with('\u{200B}') {
+                    let mut end = at;
+                    for b in before().chars().rev().take_while(|b| !matches!(b, '\u{200B}' | '\u{2028}')) {
+                        ends.push(end);
+                        if !crate::is_line_space(b) {
+                            break;
+                        }
+                        end -= b.len_utf8();
+                    }
+                }
+                ends.push(at + c.len_utf8());
+            }
+            '\u{A0}' | '\u{202F}' | '\u{2011}' => {
+                let lets_break = |b: char| crate::is_line_space(b) || matches!(b, '-' | '\u{2010}' | SOFT_HYPHEN | '\u{2028}');
+                if before().chars().rev().find(|&b| !is_combining_mark(b)).is_some_and(|b| !lets_break(b)) {
+                    ends.push(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    ends.sort_unstable();
+    ends
 }
 
 /// Korean Line Break Anywhere off: mark the letters of each Korean word of `sg` (a paragraph's
@@ -2166,6 +2222,7 @@ fn inline_glyph(
         word_end: false,
         keeps_word: false,
         keeps_next: false,
+        joins_next: false,
         no_break: st.no_break,
         vertical_roman: false,
         upright: false,
@@ -2793,6 +2850,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             word_end: false,
             keeps_word: false,
             keeps_next: false,
+            joins_next: false,
             no_break: gst.no_break,
             vertical_roman: gst.standard_vertical_roman,
             upright: false,

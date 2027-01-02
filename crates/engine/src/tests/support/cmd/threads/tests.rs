@@ -52,6 +52,12 @@ fn counts_of(s: &Session, id: u64) -> (u32, Vec<u32>) {
     }
 }
 
+/// The text of each list marker that type object `id`, area or point type, shows.
+fn marker_texts(s: &Session, id: u64) -> Vec<String> {
+    let Some(NodeKind::Text(t)) = s.doc().unwrap().doc.node(NodeId(id)).map(|n| &n.kind) else { panic!("{id} is not type") };
+    vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).markers.iter().map(|m| m.text.clone()).collect()
+}
+
 /// The text of each frame in symbol `name`'s art, sorted.
 fn symbol_texts(s: &Session, name: &str) -> Vec<String> {
     let doc = &s.doc().unwrap().doc;
