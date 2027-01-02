@@ -1909,6 +1909,41 @@ mod tests {
         }
     }
 
+    /// An image in a symbol does not show in two clips that do not meet, wherever its instance places it: in a
+    /// live object, by 9-slice guides or in perspective. An instance with effects and a missing symbol count
+    /// there too, because the 3D effects refuse both. In one clip over the image all of them count.
+    #[test]
+    fn an_image_in_a_symbol_does_not_show_in_clips_that_do_not_meet() {
+        let photo = || instance(40, "Photo", Affine::IDENTITY);
+        let repeat = |art: Node| Node::new(NodeId(42), NodeKind::Repeat(crate::RepeatSpec::grid(vec![Arc::new(art)], 20.0, 20.0)));
+        let blend = NodeKind::Blend { children: vec![Arc::new(photo()), Arc::new(photo())], spec: Default::default() };
+        let mut bent = envelope();
+        let NodeKind::Envelope { content, .. } = &mut bent else { panic!("expected an envelope") };
+        *content = vec![Arc::new(photo())];
+        let mut projected = photo();
+        let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
+        projected.extras_mut().perspective = Some(Box::new(crate::PerspectiveAttachment { projection, ..Default::default() }));
+        assert!(projected.projection().is_some());
+        let mut with_effect = photo();
+        with_effect.appearance.effects.push(effect("distort.transform"));
+        let mut d = with_symbols(Document::new(100.0, 100.0), vec![("Photo", picture(30)), ("Sliced", picture(31))]);
+        d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+        assert!(d.symbol_nine_slice("Sliced").is_some());
+        for (what, art, shows) in [
+            ("a Repeat of an instance", repeat(photo()), false),
+            ("a blend of instances", Node::new(NodeId(42), blend), false),
+            ("an envelope of an instance", Node::new(NodeId(42), bent), false),
+            ("an instance with 9-slice guides", instance(40, "Sliced", Affine::IDENTITY), false),
+            ("an instance in perspective", projected, false),
+            ("an instance with an effect", with_effect, true),
+            ("a Repeat of a missing symbol", repeat(instance(40, "Gone", Affine::IDENTITY)), true),
+        ] {
+            let inner = clipped(50, 0.0, art);
+            assert!(inner.shows_image_in(Some(&d)).shows, "{what} in one clip");
+            assert_eq!(clipped(60, 20.0, inner).shows_image_in(Some(&d)).shows, shows, "{what} in two clips that do not meet");
+        }
+    }
+
     /// The search for an image counts the objects of a clipping path toward its limit at each place: art
     /// without an image passes it with 300 instances of a clipping path of 500 paths, and not with 100.
     #[test]

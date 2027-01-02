@@ -156,15 +156,12 @@ pub(super) fn has_visible_effects(n: &Node) -> bool {
 /// Can a Repeat that the live object `n` draws at `place` lay its copies out again into `clip`, past the box
 /// of `n`? One lays them out again when a copy in `n` or `place` turns, flips or stretches it, and `n` is
 /// then measured as it is placed. An envelope around such a Repeat can draw it past its own shape, so it
-/// counts wherever `clip` is, unless `clip` is empty. So does such a Repeat without `place`. `n` holds no
-/// symbol instances.
+/// counts wherever `clip` is. So does such a Repeat without `place`. `n` holds no symbol instances, and `clip`
+/// has an area.
 fn lays_out_copies_into(n: &Node, place: Option<Place<'_>>, clip: Rect) -> bool {
     fn bends_repeat(n: &Node) -> bool {
         let bends = matches!(n.kind, NodeKind::Envelope { .. }) && crate::pattern::holds_repeat(n);
         bends || n.children().into_iter().flatten().any(|c| bends_repeat(c))
-    }
-    if clip.area() <= 0.0 {
-        return false;
     }
     let turned = crate::pattern::turns_repeats(n, false);
     let Some(place) = place else { return turned };
@@ -178,6 +175,11 @@ fn lays_out_copies_into(n: &Node, place: Option<Place<'_>>, clip: Rect) -> bool 
     let mut placed = n.clone();
     placed.transform(place.xf, true);
     placed.reach_bounds_with(&boxes).is_none_or(|b| b.intersect(clip).area() > 0.0)
+}
+
+/// Does `clip`, the box that the clipping paths around an object show together, show nothing?
+fn is_empty(clip: Rect) -> bool {
+    clip.area() <= 0.0
 }
 
 /// The box that the clipping path of `n` shows, moved by `xf`. `None` without a clipping path, for one of
@@ -210,12 +212,14 @@ impl Search {
         if self.objects > MAX_OBJECTS || depth > MAX_DRAWN_DEPTH {
             return true;
         }
-        // Effects and perspective can move the art into the clip.
-        let shown = shown.filter(|_| !has_visible_effects(n) && n.projection().is_none());
+        // Perspective can move the art into a clip that shows something. The 3D effects refuse an image in an
+        // object with effects wherever the clip is.
+        let shown = shown.filter(|clip| !has_visible_effects(n) && (is_empty(*clip) || n.projection().is_none()));
         let xf = place.map_or(Affine::IDENTITY, |place| place.xf);
         // A live object draws its art elsewhere than the art is stored. Where all that it draws lies past
-        // the clip, none of its images show.
+        // the clip, none of its images show. The place of symbol instances in it is not measured here.
         let shown = match (shown, &n.kind) {
+            (Some(clip), _) if is_empty(clip) => shown,
             (Some(clip), NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. }) => {
                 let past = |b: Rect| xf.transform_rect_bbox(b).intersect(clip).area() <= 0.0;
                 // The steps of a blend can lie past its keys and its spine.
@@ -329,8 +333,8 @@ impl Search {
     /// has them counts toward the limit.
     fn symbol_shows(&mut self, n: &Node, (name, xf): (&str, Affine), place: Place<'_>, shown: Option<Rect>, depth: usize) -> bool {
         let Some(def) = self.symbol(name, place) else { return true };
-        // 9-slice guides place the parts of the art apart.
-        let shown = shown.filter(|_| place.symbols.symbol_nine_slice(name).is_none());
+        // 9-slice guides place the parts of the art apart, where a clip that shows something can show them.
+        let shown = shown.filter(|clip| is_empty(*clip) || place.symbols.symbol_nine_slice(name).is_none());
         let own = if crate::symbol_overrides::repaints(n) {
             self.objects = self.objects.saturating_add(def.art.count());
             if self.objects > MAX_OBJECTS {
