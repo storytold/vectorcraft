@@ -2152,10 +2152,13 @@ impl<'p> Builder<'p> {
     /// Adds the type `n`, whose strokes replace the fills below them within `reach`
     /// ([`Self::replaced_fills`]), in one knockout group with the art of its text object there. Warns when
     /// some of the fills may show through it, and adds it on its own when it can't go in such a group or the
-    /// line right before it takes its stroke ([`crate::import_lines::takes_stroke`]).
+    /// line right before it takes its stroke ([`crate::import_lines::takes_stroke`]). Only a line of the same
+    /// layer does, as the lines of each layer are matched apart.
     fn push_replacing_line(&mut self, n: Node, reach: Rect) {
         self.write_glyphs();
-        let last = self.stack.last().and_then(|f| f.children.last()).filter(|_| self.blend == BlendMode::Normal && self.mask.is_none());
+        let plain = self.blend == BlendMode::Normal && self.mask.is_none();
+        let one_layer = self.drawn_groups().last() == Some(&self.current_group());
+        let last = self.stack.last().and_then(|f| f.children.last()).filter(|_| plain && one_layer);
         if last.is_some_and(|below| crate::import_lines::takes_stroke(below, &n, &self.lines)) {
             self.push_node(n);
             return;
@@ -2251,12 +2254,17 @@ impl<'p> Builder<'p> {
         (elements, first)
     }
 
+    /// The optional content group that each object of the open frame was drawn in (`None`: in none).
+    fn drawn_groups(&self) -> &[Option<usize>] {
+        if self.stack.len() == 1 { &self.root_groups } else { self.stack.last().map_or(&[], |frame| &frame.child_groups) }
+    }
+
     /// Returns the lowest index from which all objects can join the knockout group, and whether the
     /// search was complete. A match must include type or a first drawing of a glyph. The search is
     /// incomplete if it hits its limit or stops at overlapping art that may contain a replaced glyph.
     fn replaced_from(&mut self, object: usize, reach: Rect) -> (Option<usize>, bool) {
         let Some(frame) = self.stack.last().filter(|_| self.mask.is_none()) else { return (None, false) };
-        let groups = if self.stack.len() == 1 { &self.root_groups } else { &frame.child_groups };
+        let groups = self.drawn_groups();
         let group = self.current_group();
         let mut looks_left = self.replaced_looks_left;
         let mut from = None;
@@ -3311,6 +3319,8 @@ impl<'p> Builder<'p> {
         let line_file_font = line.file_font;
         let line_conflict = line.file_conflict;
         let line_type3 = line.has_type3;
+        // Invisible Type 3 glyphs tell the text object only of a line without painted ones.
+        let type3_object = line.type3_object.filter(|_| line.type3_painted || glyphs.is_empty());
         let measured = line.outlines_draw_text();
         let over_fill = line.over_fill;
         let textless = line.textless;
@@ -3353,8 +3363,8 @@ impl<'p> Builder<'p> {
                 self.outline_line(glyphs, note);
             } else {
                 // Told by its glyphs: other operators may have begun since then.
+                facts.knockout_object = one_object(glyphs.iter().map(|g| g.text.object).chain(type3_object));
                 if let (Some(first), Some(last)) = (glyphs.first(), glyphs.last()) {
-                    facts.knockout_object = first.text.object.filter(|&object| glyphs.iter().all(|g| g.text.object == Some(object)));
                     facts.apart = apart_line(&glyphs, !strokes.is_empty());
                     facts.fill_stroke = glyphs.iter().all(|g| g.text.fill_stroke).then_some((first.text.operator, last.text.operator));
                     let mut strokes = glyphs.iter().filter(|g| g.stroke.is_some()).peekable();
@@ -4706,12 +4716,12 @@ impl<'p> Builder<'p> {
             fill: if stroke.is_none() { paint } else { None },
             stroke,
         };
-        let over = drawn_in.filter(|_| self.reads_type3_ink()).map(|paint| {
+        let over = drawn_in.filter(|_| self.reads_type3_ink(&text, &look)).map(|paint| {
             self.type3_sizes.read_ink(t3, paint);
             ctm * glyph_transform
         });
         if authored {
-            let mut letter = ActualLetter { own: text, key: t3_key, art: vec![], reach: None, over, see_through: false, objects: 0 };
+            let mut letter = ActualLetter { own: text, key: t3_key, art: vec![], reach: None, over, see_through: false, again: false, objects: 0 };
             if let Some(paint) = drawn_in
                 && !self.read_letter_again(&mut letter, t3, &at, transforms, paint, (&look, opacity))
             {
@@ -4744,7 +4754,7 @@ impl<'p> Builder<'p> {
             self.text = Some(line);
         }
         if let Some(line) = &mut self.text {
-            line.has_type3 = true;
+            line.note_type3(shown.object, drawn_in.is_some());
         }
         true
     }
@@ -5014,6 +5024,12 @@ impl<'p> Builder<'p> {
             && self.font_names.get(&key).is_none_or(|info| info.face.is_none())
             && !vectorcraft_text::FontDb::global().overrides_file_font(&look.family, &look.style)
     }
+}
+
+/// The text object that the glyphs of a line are all of, from that of each.
+fn one_object(mut objects: impl Iterator<Item = Option<usize>>) -> Option<usize> {
+    let first = objects.next()?;
+    first.filter(|_| objects.all(|object| object == first))
 }
 
 /// The line of type with these `glyphs` as [`LineFacts::apart`]. `split`: some of its strokes come off it.

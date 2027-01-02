@@ -247,6 +247,23 @@ fn empty_sublayers_open_in_the_order_the_page_marks_them() {
     assert_eq!(opened(&withheld, any, &content, NESTED), (in_copy.to_vec(), false));
 }
 
+/// Empty layers are in the order the page marks their groups, each below the groups marked after it, also
+/// where the layers of those groups stack in another order than they are first marked in, because their art
+/// overlaps. So are the empty sublayers of a layer.
+#[test]
+fn empty_layers_keep_their_order_among_layers_drawn_in_another_order() {
+    let over_blue = "1 0 0 rg 60 60 20 20 re f";
+    let content = format!("/OC /G1 BDC EMC /OC /G2 BDC EMC /OC /G3 BDC EMC /OC /G4 BDC {BLUE} EMC /OC /G2 BDC {over_blue} EMC");
+    let groups = [("Parent", ""), ("One", ""), ("Later", ""), ("Two", ""), ("Earlier", "")];
+    for (order, expected) in [
+        ("", vec!["0 One", "0 Two", "0 Earlier", "1 blue", "0 Later", "1 red"]),
+        ("/Order [{0} [{1} {2} {3} {4}]]", vec!["0 Parent", "1 One", "1 Two", "1 Earlier", "2 blue", "1 Later", "2 red"]),
+    ] {
+        let expected: Vec<String> = expected.into_iter().map(String::from).collect();
+        assert_eq!(open(&file(&groups, "", &content, order)), (expected, false), "{order}");
+    }
+}
+
 #[test]
 fn an_empty_sublayer_precedes_art_moved_out_of_a_skipped_ancestor() {
     let groups = [("Parent", ""), ("Empty", ""), ("Hidden", ""), ("Low", ""), ("Other", "")];
