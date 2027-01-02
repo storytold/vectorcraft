@@ -30996,7 +30996,9 @@ one line as long as each one starts after the one before it. Negative tracking i
 uses the Normal blend mode, has a solid fill or none and has no stroke; other tightly spaced lines split into one object
 per glyph. Some fonts draw two signs alike and set them in different places, as Inter does with the hyphen (U+2010) and
 the hyphen-minus. Where type stops drawing a line in place, Retype tries the other signs that the shape there or the one
-before it fits, and keeps one that puts the glyph after it in place too. Up to 16 such signs in a row change together. A whole-number tracking that draws the line as
+before it fits, and keeps one that puts the glyph after it in place too. Up to 16 such signs in a row change together. Only
+a line of three or more glyphs tries other signs, since the one gap of a two-glyph line can also be letter spacing or a
+kerned pair: such a line splits where its type stops drawing it in place. A whole-number tracking that draws the line as
 well comes first. A line splits where its type still stops drawing the outlines in place, and the glyphs after the split take the
 tracking their own gaps give. These rules are VectorCraft's own. Each entry of the result's `fonts` list has
 `tracking`.

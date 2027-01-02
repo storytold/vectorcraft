@@ -736,6 +736,55 @@ fn a_letter_of_a_word_that_starts_a_line_by_its_size_and_turn_is_beside_the_othe
 }
 
 #[test]
+fn a_bar_beside_a_letter_stays_beside_it_when_another_bar_lies_below() {
+    let bold = sans("Bold");
+    let at = |x: f64, row: f64| Point::new(x * SIZE, row * SIZE);
+    // A bar that is an upright I, `larger` times as large and turned by `turn` degrees, and a hyphen on a line that runs
+    // downward.
+    let bar = |x: f64, row: f64, larger: f64, turn: f64| {
+        let upright = near(&bold, 'I', at(x, row), turn);
+        vec![GlyphMatch { scale: upright.scale * larger, ..upright }, near(&bold, '-', at(x, row), 90.0)]
+    };
+    let below = |x: f64| bar(x, 1.0, 1.0, 0.0);
+    let letter = |x: f64| vec![near(&bold, 'T', at(x, 1.0), 0.0)];
+    // How far from the T the first bar stands in ems, whether an unmatched shape lies between them, and the shapes after
+    // that bar. Then the lines, whether the bar stands beside the T, and how many lines become type.
+    let rows = [
+        (0.6, false, vec![], "T Bold, I Bold", true, 2),
+        (0.6, false, vec![below(0.6)], "T Bold, I Bold, I Bold", true, 2),
+        // The letter beside the lower bar takes the line that runs downward apart before the shapes end.
+        (0.6, false, vec![below(0.6), letter(1.0)], "T Bold, I Bold, IT Bold", true, 3),
+        (0.6, true, vec![below(0.6)], "T Bold, I Bold, I Bold", false, 0),
+        (2.0, false, vec![below(2.0)], "T Bold, I Bold, I Bold", false, 0),
+    ];
+    let (votes, scripts) = (Votes::new(&[(bold.id(), 2, 0.02)]), Scripts::default());
+    let choice = Choice { votes: &votes, scripts: &scripts };
+    for (x, apart, after, text, beside, left) in rows {
+        let row = format!("{x} em, apart {apart}, {} shapes after the bar", after.len());
+        let shapes = [vec![vec![near(&bold, 'T', at(0.0, 0.0), 0.0)], bar(x, 0.0, 1.025, 1.4)], after].concat();
+        let pieces: Vec<Piece> = (0..).zip(&shapes).map(|(n, _)| Piece { image: None, ..piece(n, BezPath::new()) }).collect();
+        let mut reading = Reading::default();
+        for (k, (pc, matches)) in pieces.iter().zip(&shapes).enumerate() {
+            if apart && k == 1 {
+                reading.leave(NodeId(9));
+            }
+            reading.add(Part::new(pc, matches, &[], TOLERANCE, TOLERANCE, choice));
+        }
+        reading.end_line();
+        let expected = if beside { vec![1] } else { vec![] };
+        assert_eq!((glyphs(&reading.lines).as_str(), &reading.beside), (text, &expected), "{row}");
+
+        let mut lone = super::super::lone_pieces(&reading.lines, &HashSet::new(), TOLERANCE);
+        super::super::add_neighbors(&mut lone, &reading.lines, &reading.beside);
+        let glyphs_of = pieces.iter().map(|pc| (pc.id, 1)).collect();
+        let mut kept = reading.lines.clone();
+        super::super::drop_incomplete_lines(&mut kept, &pieces, &glyphs_of, &lone, &mut vec![]);
+        let ids = |lines: &[Line]| lines.iter().map(|l| l.pieces.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&kept), ids(&reading.lines[..left]), "{row}");
+    }
+}
+
+#[test]
 fn a_lone_letter_depends_on_the_letter_next_to_it() {
     let bold = sans("Bold");
     let t = |x: f64, larger: f64, turn: f64| {

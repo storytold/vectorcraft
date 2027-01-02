@@ -437,7 +437,7 @@ impl<'a> Reading<'a> {
             kept_off = kept_off.and_then(|next| self.join(next, false));
         }
         if let Some(first) = kept_off {
-            self.start(first);
+            self.start(first, self.open);
         }
         if self.held.parts.len() > MAX_HELD {
             self.turn_back();
@@ -489,14 +489,15 @@ impl<'a> Reading<'a> {
 
     /// Starts a line with shape `first`. No line starts with a combining mark, so a shape that matches
     /// nothing else stays an outline (a shape of several glyphs then is not whole type, see
-    /// [`super::partial_lines`]), and the shape after it starts the next line.
-    fn start(&mut self, first: Compared<'a>) {
+    /// [`super::partial_lines`]), and the shape after it starts the next line. `follows` says that `first` comes
+    /// right after the shapes of the last line.
+    fn start(&mut self, first: Compared<'a>, follows: bool) {
         self.complete();
         let part = first.part;
         let line = self.held.start(first);
         self.truncated |= part.starts_cut_short(line.as_ref());
         // The tolerance does not hold between two exact matches ([`Track::holds`]).
-        let before = self.lines.last().filter(|_| self.open).zip(line.as_ref());
+        let before = self.lines.last().filter(|_| follows).zip(line.as_ref());
         self.follows = before.is_some_and(|(last, next)| !(last.fit.exact && next.fit.exact));
         // The first glyph can stand beside a shape that the line then goes on past.
         if self.follows && before.is_some_and(|(last, next)| last.beside(next, part.slack)) {
@@ -526,7 +527,8 @@ impl<'a> Reading<'a> {
 
     /// Takes the last line apart when it is turned and holds only solid shapes, the first of which started it
     /// upright: two bars on two rows fit the letters of a line that runs downward too. Each shape then
-    /// continues the line before it at the turn of that line, or starts a line. Whether it did.
+    /// continues the line before it at the turn of that line, or starts a line. The first of them starts a line
+    /// again, which follows the line before it as the line taken apart did. Whether it did.
     fn turn_back(&mut self) -> bool {
         if !self.lines.last().is_some_and(|l| self.held.is_turned(l)) {
             return false;
@@ -534,12 +536,13 @@ impl<'a> Reading<'a> {
         self.lines.pop();
         self.parts.pop();
         self.beside.retain(|k| *k < self.lines.len());
-        self.follows = false;
+        let mut follows = std::mem::take(&mut self.follows);
         self.open = false;
         for next in std::mem::take(&mut self.held.parts) {
             if let Some(first) = self.join(next, true) {
-                self.start(first);
+                self.start(first, follows || self.open);
             }
+            follows = false;
         }
         true
     }

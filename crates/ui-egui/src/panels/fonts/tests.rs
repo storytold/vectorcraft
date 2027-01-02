@@ -304,7 +304,7 @@ fn a_font_list_read_again_in_font_sources_is_taken_up_once() {
     assert!(lists(&panel, "Google Fonts"), "{:?}", panel.texts());
     tick(&mut panel.app());
     let read = panel.app().font_downloads.list_version();
-    assert_ne!(read, version);
+    assert_eq!(read, version + 1);
     tick(&mut panel.app());
     assert_eq!(panel.app().font_downloads.list_version(), read, "one read is one change");
 }
@@ -350,7 +350,7 @@ fn read_ends_in_the_fonts_panel(button: &str, installing: bool) {
     panel.frame();
     assert_eq!(panel.app().fonts_panel.is_busy(), installing, "{button}: the panel shows the list that was read");
     let read = panel.app().font_downloads.list_version();
-    assert_ne!(read, version, "{button}");
+    assert_eq!(read, version + 1, "{button}");
     tick(&mut panel.app());
     assert_eq!(panel.app().font_downloads.list_version(), read, "{button}: one read is one change");
 
