@@ -6,7 +6,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, Symbol};
+use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, Symbol, SymbolOverride};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;
@@ -1470,6 +1470,365 @@ fn the_w_field_fits_a_hidden_nested_group_by_its_editing_bounds() {
     run(&mut s, "object.setBounds", json!({"width": 240, "reference": 0, "proportional": false}));
     let v = s.transform_bounds(&[g]).unwrap();
     assert!((v.width() - 240.0).abs() < 1e-6 && (v.x0 - 100.0).abs() < 1e-6, "{v:?}");
+}
+
+/// Sets the width of the object `id` to `width` from the top left corner of its box, with strokes kept,
+/// and says what differs from that: the width, the height or the corner.
+fn width_misses(s: &mut Session, id: NodeId, width: f64) -> Option<String> {
+    let corner = |b: vectorcraft_doc::OrientedBox| b.to_doc() * b.rect.origin();
+    let before = s.transform_box(&[id]).unwrap();
+    run(s, "object.setBounds", json!({"width": width, "reference": 0, "proportional": false, "strokes": false}));
+    let after = s.transform_box(&[id]).unwrap();
+    let met = (after.rect.width() - width).abs() < 1e-6
+        && (after.rect.height() - before.rect.height()).abs() < 1e-6
+        && corner(after).distance(corner(before)) < 1e-6;
+    (!met).then(|| format!("{width} wide from {before:?}: {after:?}"))
+}
+
+#[test]
+fn the_w_field_fits_a_hidden_group_with_effects_or_a_mask_by_all_its_members() {
+    // A group holds only a hidden group of a shown and a hidden rectangle. The box of the outer group
+    // takes in both. The far pair is 120 pt wide, and the shown rectangle alone is 10 pt wide. In the
+    // thick pair the shown rectangle's 40 pt stroke sets both edges, from 80 to 130, and the hidden
+    // one, 20 pt wide, sets the right edge once the group is wider.
+    let mut wrong = vec![];
+    for (pair, hidden_x, weight, width) in [("far", 200.0, 0.0, 120.0), ("thick", 100.0, 40.0, 50.0)] {
+        for (shadowed, masked) in [(true, false), (false, true), (true, true)] {
+            for angle in [0.0, 30.0] {
+                let mut s = session();
+                let a = rect(&mut s, 100.0, 10.0, weight);
+                let b = rect(&mut s, hidden_x, 20.0, 0.0);
+                run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+                let inner = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+                if shadowed {
+                    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(7.0, 7.0, 5.0), "ids": [inner.0]}));
+                }
+                if masked {
+                    let mask = rect(&mut s, 90.0, 150.0, 0.0);
+                    run(&mut s, "transparency.makeOpacityMask", json!({"ids": [inner.0, mask.0]}));
+                }
+                run(&mut s, "object.hide", json!({"ids": [b.0]}));
+                run(&mut s, "object.hide", json!({"ids": [inner.0]}));
+                run(&mut s, "select.set", json!({"ids": [inner.0]}));
+                let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+                run(&mut s, "select.set", json!({"ids": [g.0]}));
+                if angle != 0.0 {
+                    run(&mut s, "object.rotate", json!({"angle": angle}));
+                }
+                preview(&mut s, true);
+                let node = |id: NodeId| s.doc().unwrap().doc.node(id).unwrap();
+                assert_eq!([g, inner, a, b].map(|id| node(id).visible), [true, false, true, false]);
+                assert_eq!((node(inner).appearance.effects.len(), node(inner).extras().mask.is_some()), (usize::from(shadowed), masked));
+                let start = s.transform_box(&[g]).unwrap();
+                assert!((start.rect.width() - width).abs() < 1e-6 && (start.angle != 0.0) == (angle != 0.0), "{pair}: {start:?}");
+                if let Some(miss) = width_misses(&mut s, g, 4.0 * width) {
+                    wrong.push(format!("{pair}, shadow {shadowed}, mask {masked}, turned {angle}: {miss}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn the_w_field_fits_a_turned_group_by_its_own_contour_fill() {
+    // The group's contour fill paints 14 pt past its 100 pt square on every side, also in a turned box.
+    for angle in [0.0, 30.0] {
+        let mut s = session();
+        run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+        run(&mut s, "appearance.addFill", json!({"ids": [g.0]}));
+        let gradient = json!({"kind": "contour", "contour": {"direction": "outward", "distance": 14.0}});
+        run(&mut s, "paint.setFill", json!({"ids": [g.0], "item": 0, "gradient": gradient}));
+        run(&mut s, "select.set", json!({"ids": [g.0]}));
+        if angle != 0.0 {
+            run(&mut s, "object.rotate", json!({"angle": angle}));
+        }
+        preview(&mut s, true);
+        let start = s.transform_box(&[g]).unwrap();
+        assert!((start.rect.width() - 128.0).abs() < 1e-6 && (start.angle != 0.0) == (angle != 0.0), "{start:?}");
+        assert_eq!(width_misses(&mut s, g, 228.0), None, "turned {angle}");
+    }
+}
+
+#[test]
+fn the_w_and_h_fields_fit_a_contour_fill_whose_margin_does_not_follow_the_scale() {
+    // The 100 pt square's contour reaches 14 pt past it at every size, also when strokes scale, so the
+    // 120 pt square around it sets the edges once both are larger. The sharp tip of the triangle gets
+    // blunter as the triangle gets higher, and its contour then reaches less far past the tip.
+    let mut wrong = vec![];
+    for (art, strokes, size) in [("squares", true, [240.0, 240.0]), ("triangle", false, [240.0, 500.0])] {
+        for angle in [0.0, 30.0] {
+            let mut s = session();
+            let ids = if art == "squares" {
+                let outer = run(&mut s, "shape.rectangle", json!({"x": 90, "y": 90, "width": 120, "height": 120}))["id"].clone();
+                run(&mut s, "paint.setStroke", json!({"none": true}));
+                let inner = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100}))["id"].clone();
+                run(&mut s, "paint.setStroke", json!({"none": true}));
+                let gradient = json!({"kind": "contour", "contour": {"direction": "outward", "distance": 14.0}});
+                run(&mut s, "paint.setFill", json!({"ids": [inner], "gradient": gradient}));
+                json!([outer, inner])
+            } else {
+                let triangle = run(&mut s, "path.create", json!({"d": "M100 100 L200 150 L100 200 Z"}))["id"].clone();
+                run(&mut s, "select.set", json!({"ids": [triangle]}));
+                run(&mut s, "paint.setStroke", json!({"none": true}));
+                json!([triangle])
+            };
+            run(&mut s, "select.set", json!({"ids": ids}));
+            let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+            if art == "triangle" {
+                run(&mut s, "appearance.addFill", json!({"ids": [g.0]}));
+                let contour = json!({"direction": "outward", "distance": 14.0, "corners": "sharp"});
+                run(&mut s, "paint.setFill", json!({"ids": [g.0], "item": 0, "gradient": {"kind": "contour", "contour": contour}}));
+            }
+            run(&mut s, "select.set", json!({"ids": [g.0]}));
+            if angle != 0.0 {
+                run(&mut s, "object.rotate", json!({"angle": angle}));
+            }
+            preview(&mut s, true);
+            let start = s.transform_box(&[g]).unwrap();
+            assert!(start.rect.width() > 125.0 && (start.angle != 0.0) == (angle != 0.0), "{art}: {start:?}");
+            let [width, height] = size;
+            run(&mut s, "object.setBounds", json!({"width": width, "height": height, "proportional": false, "strokes": strokes}));
+            let b = s.transform_box(&[g]).unwrap().rect;
+            if (b.width() - width).abs() > 1e-3 || (b.height() - height).abs() > 1e-3 {
+                wrong.push(format!("{art}, turned {angle}: {b:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn the_w_field_fits_the_sibling_of_a_hidden_group_with_too_many_members_to_measure() {
+    // At most 4,096 objects are measured one by one. A hidden group with a shadow holds that many
+    // rectangles 20 pt wide, or one more. Beside it is a hidden 10 pt rectangle with the same left
+    // edge and a 40 pt stroke.
+    for count in [4096, 4097] {
+        let mut d = Document::new(400.0, 400.0);
+        let mut path = |w: f64, weight: f64| {
+            let stroke = if weight > 0.0 { Paint::solid(Color::BLACK) } else { Paint::None };
+            let look = Appearance::basic(Paint::solid(Color::BLACK), stroke, weight);
+            Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 100.0, 100.0 + w, 150.0)), look)
+        };
+        let members = (0..count).map(|_| Arc::new(path(20.0, 0.0))).collect();
+        let mut thick = path(10.0, 40.0);
+        thick.visible = false;
+        let mut many = Node::group(d.alloc_id(), members);
+        many.visible = false;
+        many.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: shadow(7.0, 7.0, 5.0), visible: true });
+        let outer = Node::group(d.alloc_id(), vec![Arc::new(many), Arc::new(thick)]);
+        let (layer, id) = (d.layers[0].id, outer.id);
+        d.insert(Some(layer), 0, outer).unwrap();
+        let mut s = Session::new();
+        s.add_document(d, None);
+        preview(&mut s, true);
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        assert!((s.transform_box(&[id]).unwrap().rect.width() - 50.0).abs() < 1e-6);
+        assert_eq!(width_misses(&mut s, id, 200.0), None, "{count} members");
+    }
+}
+
+#[test]
+fn the_w_and_h_fields_fit_a_sharp_contour_fill_in_a_symbol() {
+    // The tip of the triangle gets blunter as the instance gets higher, and the contour then reaches
+    // less far past it.
+    for symbol_type in ["static", "dynamic"] {
+        let mut s = session();
+        let triangle = run(&mut s, "path.create", json!({"d": "M100 100 L200 150 L100 200 Z"}))["id"].clone();
+        run(&mut s, "select.set", json!({"ids": [triangle]}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        let gradient = json!({"kind": "contour", "contour": {"direction": "outward", "distance": 14.0, "corners": "sharp"}});
+        if symbol_type == "static" {
+            run(&mut s, "paint.setFill", json!({"ids": [triangle], "gradient": gradient}));
+        } else {
+            run(&mut s, "paint.setFill", json!({"ids": [triangle], "color": "#000000"}));
+        }
+        let id = NodeId(run(&mut s, "symbol.new", json!({"name": "Triangle", "type": symbol_type}))["id"].as_u64().unwrap());
+        if symbol_type == "dynamic" {
+            run(&mut s, "symbol.instance.setAppearance", json!({"id": id.0, "path": [], "fill": {"gradient": gradient}}));
+        }
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        preview(&mut s, true);
+        assert!(s.transform_box(&[id]).unwrap().rect.width() > 125.0, "{symbol_type}");
+        run(&mut s, "object.setBounds", json!({"width": 240, "height": 500, "proportional": false, "strokes": false}));
+        let b = s.transform_box(&[id]).unwrap().rect;
+        assert!((b.width() - 240.0).abs() < 1e-3 && (b.height() - 500.0).abs() < 1e-3, "{symbol_type}: {b:?}");
+    }
+}
+
+#[test]
+fn the_w_field_fits_a_stroke_that_an_instance_paints_on_the_art_of_its_symbol() {
+    // The symbol holds a 100 pt wide rectangle and, in its middle, a 20 pt one whose 120 pt stroke has no
+    // paint. The instance paints that stroke, so its box is 140 pt wide. The stroke sets the edges at
+    // 145 pt, and the wide rectangle does at 400 pt.
+    let mut wrong = vec![];
+    for hidden in [false, true] {
+        for width in [145.0, 400.0] {
+            let mut d = Document::new(600.0, 400.0);
+            let mut path = |x: f64, w: f64, weight: f64| {
+                let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, weight);
+                Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 100.0, x + w, 150.0)), look))
+            };
+            let members = vec![path(100.0, 100.0, 0.0), path(140.0, 20.0, 120.0)];
+            let art = Node::group(d.alloc_id(), members);
+            d.symbols.push(Symbol { dynamic: true, name: "Bars".into(), art: Arc::new(art) });
+            let mut top = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Bars".into(), xf: Affine::IDENTITY });
+            let stroke = Some(Paint::solid(Color::BLACK));
+            top.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![1], stroke, ..Default::default() });
+            if hidden {
+                let mut inner = Node::group(d.alloc_id(), vec![Arc::new(top)]);
+                inner.visible = false;
+                inner.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: shadow(7.0, 7.0, 5.0), visible: true });
+                top = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
+            }
+            let (layer, id) = (d.layers[0].id, top.id);
+            d.insert(Some(layer), 0, top).unwrap();
+            let mut s = Session::new();
+            s.add_document(d, None);
+            preview(&mut s, true);
+            run(&mut s, "select.set", json!({"ids": [id.0]}));
+            let start = s.transform_box(&[id]).unwrap().rect;
+            assert!((start.width() - 140.0).abs() < 1e-6, "hidden {hidden}: {start:?}");
+            if let Some(miss) = width_misses(&mut s, id, width) {
+                wrong.push(format!("hidden {hidden}: {miss}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_contour_that_an_instance_gives_to_type_scales_as_one_on_the_characters_does() {
+    // The distance of a contour on type grows with the type. With the strokes in symbol art scaled too,
+    // no part of the box stays, so a negative width adds nothing to its magnitude.
+    let gradient = json!({"kind": "contour", "contour": {"direction": "outward", "distance": 14.0}});
+    let [(start, on_characters), (instance_start, on_instance)] = [false, true].map(|by_instance| {
+        let mut s = session();
+        let text = run(&mut s, "text.create", json!({"x": 100, "y": 200, "text": "HHH", "size": 48}))["id"].clone();
+        if !by_instance {
+            run(&mut s, "paint.setFill", json!({"ids": [text], "gradient": gradient}));
+        }
+        run(&mut s, "select.set", json!({"ids": [text]}));
+        let id = NodeId(run(&mut s, "symbol.new", json!({"name": "Type", "type": "dynamic"}))["id"].as_u64().unwrap());
+        if by_instance {
+            run(&mut s, "symbol.instance.setAppearance", json!({"id": id.0, "path": [], "fill": {"gradient": gradient}}));
+        }
+        let NodeKind::Text(art) = &s.doc().unwrap().doc.symbols[0].art.kind else { panic!("the art is type") };
+        assert_eq!(art.runs[0].style.fill.contour().is_some(), !by_instance);
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        preview(&mut s, true);
+        let start = s.transform_box(&[id]).unwrap().rect;
+        run(&mut s, "object.setBounds", json!({"width": -300, "proportional": false, "strokes": true, "symbolArtStrokes": true}));
+        (start, s.transform_box(&[id]).unwrap().rect)
+    });
+    assert!(near(start, instance_start, 1e-6), "{start:?}, {instance_start:?}");
+    assert!((on_characters.width() - 300.0).abs() < 1e-3, "{start:?}: {on_characters:?}");
+    assert!(near(on_characters, on_instance, 1e-3), "{on_characters:?}, {on_instance:?}");
+}
+
+#[test]
+fn a_contour_on_type_in_perspective_keeps_its_distance() {
+    // In perspective the 14 pt of the contour don't grow with the type, as on a path. So a negative
+    // width adds twice the 28 pt that stay to its magnitude.
+    let gradient = json!({"kind": "contour", "contour": {"direction": "outward", "distance": 14.0}});
+    let mut wrong = vec![];
+    for contour_on in ["the characters", "the characters in symbol art", "the instance"] {
+        let mut s = session();
+        run(&mut s, "perspective.grid.show", json!({"visible": true}));
+        let text = run(&mut s, "text.create", json!({"x": 220, "y": 200, "text": "HHH", "size": 48}))["id"].clone();
+        run(&mut s, "perspective.attach", json!({"ids": [text], "plane": "right"}));
+        if contour_on != "the instance" {
+            run(&mut s, "paint.setFill", json!({"ids": [text], "gradient": gradient}));
+        }
+        run(&mut s, "select.set", json!({"ids": [text]}));
+        let mut id = NodeId(text.as_u64().unwrap());
+        if contour_on != "the characters" {
+            id = NodeId(run(&mut s, "symbol.new", json!({"name": "Type", "type": "dynamic"}))["id"].as_u64().unwrap());
+            assert!(s.doc().unwrap().doc.symbols[0].art.projection().is_some(), "the art stays in perspective");
+        }
+        if contour_on == "the instance" {
+            run(&mut s, "symbol.instance.setAppearance", json!({"id": id.0, "path": [], "fill": {"gradient": gradient}}));
+        }
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        preview(&mut s, true);
+        let start = s.transform_box(&[id]).unwrap().rect;
+        run(&mut s, "object.setBounds", json!({"width": -300, "proportional": false, "strokes": true, "symbolArtStrokes": true}));
+        let b = s.transform_box(&[id]).unwrap().rect;
+        if (b.width() - 356.0).abs() > 1e-3 || (b.height() - start.height()).abs() > 1e-3 {
+            wrong.push(format!("{contour_on}: {start:?} became {b:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_contour_on_type_in_an_instance_in_perspective_keeps_its_distance() {
+    use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint};
+
+    // The art of the symbols is flat, and the instance alone is in perspective. What the contour adds to
+    // the box stays, so a negative width adds twice that to its magnitude.
+    let mut paint = GradientPaint::new(Gradient { kind: GradientKind::Contour, ..Gradient::default() });
+    paint.contour = Some(ContourGradient { direction: ContourDirection::Outward, distance: 14.0, ..ContourGradient::default() });
+    let contour = Paint::Gradient(Box::new(paint));
+    let mut wrong = vec![];
+    for (symbols, contour_on) in [(1, "the characters"), (2, "the characters"), (1, "the instance")] {
+        let mut s = session();
+        run(&mut s, "perspective.grid.show", json!({"visible": true}));
+        let mut id = NodeId(run(&mut s, "text.create", json!({"x": 220, "y": 200, "text": "HHH", "size": 48}))["id"].as_u64().unwrap());
+        for name in ["Type", "Outer"].into_iter().take(symbols) {
+            run(&mut s, "select.set", json!({"ids": [id.0]}));
+            id = NodeId(run(&mut s, "symbol.new", json!({"name": name, "type": "dynamic"}))["id"].as_u64().unwrap());
+        }
+        run(&mut s, "perspective.attach", json!({"ids": [id.0], "plane": "right"}));
+        let attached = Document::clone(&s.doc().unwrap().doc);
+        assert!(attached.node(id).unwrap().projection().is_some());
+        let in_perspective: Vec<bool> = attached.symbols.iter().map(|symbol| symbol.art.projection().is_some()).collect();
+        assert_eq!(in_perspective, vec![false; symbols], "the art stays flat");
+        let [(plain_start, plain), (start, end)] = [false, true].map(|with_contour| {
+            let mut d = attached.clone();
+            if with_contour && contour_on == "the instance" {
+                let fill = Some(contour.clone());
+                d.node_mut(id).unwrap().extras_mut().symbol_overrides.push(SymbolOverride { path: vec![], fill, ..Default::default() });
+            } else if with_contour {
+                let symbol = d.symbols.iter_mut().find(|symbol| symbol.name == "Type").unwrap();
+                let NodeKind::Text(text) = &mut Arc::make_mut(&mut symbol.art).kind else { panic!("the art is type") };
+                text.runs.iter_mut().for_each(|run| run.style.fill = contour.clone());
+            }
+            let mut s = Session::new();
+            s.add_document(d, None);
+            preview(&mut s, true);
+            run(&mut s, "select.set", json!({"ids": [id.0]}));
+            let start = s.transform_box(&[id]).unwrap().rect.width();
+            run(&mut s, "object.setBounds", json!({"width": -300, "proportional": false, "strokes": true, "symbolArtStrokes": true}));
+            (start, s.transform_box(&[id]).unwrap().rect.width())
+        });
+        let stays = start - plain_start;
+        assert!(stays > 1.0, "{symbols} symbols, {contour_on}: the contour widens {plain_start} to {start}");
+        assert!((plain - 300.0).abs() < 1e-3, "{symbols} symbols: nothing stays without a contour, {plain}");
+        if (end - (300.0 + 2.0 * stays)).abs() > 1e-3 {
+            wrong.push(format!("{symbols} symbols, {contour_on}: {start} became {end}, and {stays} stay"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_negative_width_adds_twice_the_contour_distance_that_stays() {
+    // The contour reaches 14 pt past each side of the 100 pt square. A negative width adds twice the
+    // 28 pt that stay to its magnitude, whether strokes scale or not.
+    for strokes in [true, false] {
+        let mut s = session();
+        let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100}))["id"].as_u64().unwrap());
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        let gradient = json!({"kind": "contour", "contour": {"direction": "outward", "distance": 14.0}});
+        run(&mut s, "paint.setFill", json!({"ids": [id.0], "gradient": gradient}));
+        preview(&mut s, true);
+        run(&mut s, "object.setBounds", json!({"width": -100, "proportional": false, "strokes": strokes}));
+        let b = s.transform_box(&[id]).unwrap().rect;
+        assert!((b.width() - 156.0).abs() < 1e-3 && (b.height() - 128.0).abs() < 1e-3, "strokes scale {strokes}: {b:?}");
+    }
 }
 
 #[test]

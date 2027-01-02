@@ -6088,7 +6088,8 @@ rule.
 The Transform box for a selected group uses its visible members, including when it holds elements
 placed from SVG with `display:none`. Hidden members stay editable and move and scale with the group.
 An unclipped group with all art hidden can still be sized when selected through Layers, and so can a clip group whose
-art is all hidden. A clip group inside a selected group adds its frame if the clip shows art or a
+art is all hidden. The box of such an unclipped group takes in its hidden members, also those of a group in it with
+effects or an opacity mask, and `object.setBounds` fits that box to the given size. A clip group inside a selected group adds its frame if the clip shows art or a
 containing group's own fill or stroke paints the frame. A fill or stroke at 0% opacity paints no frame. With Use
 Preview Bounds, when a member's effect makes the group draw its fills and strokes as art, the box measures that art,
 which can include the frame.
@@ -21001,6 +21002,10 @@ in force when it plays.
 With Use Preview Bounds off, these commands measure the paths. The three Align commands also take
 `bounds: "preview"|"geometric"` for one call. `object.setBounds` then sets the visual box: with Scale Strokes &
 Effects off a 100 pt wide rectangle with a 10 pt stroke set to `width: 220` gets a 210 pt path.
+With Use Preview Bounds on, the given size includes the distance of an outward contour fill, which stays the same at
+every size, also with Scale Strokes & Effects on. The distance of a contour on the characters of type grows with the
+type, except in perspective, where it stays too, also when only a symbol instance around the type is in perspective.
+A contour on a fill that the type object has in the Appearance panel keeps its distance.
 Fit to Artwork Bounds and the crop of Export Selection and exported assets measure the full swept stroke, including
 inner lobes, so a crop can have empty space where a lobe was left out. Fit to Artwork Bounds and the crop of an export
 also hold the brush art of a brushed stroke, except in HP-GL, and in DXF and DWG outside blends, envelopes, repeats and

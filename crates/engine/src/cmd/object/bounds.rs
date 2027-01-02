@@ -904,9 +904,12 @@ fn fitted_size(
         by_glyphs
             || preview_rebuilds_symbol
             || scales_art_strokes()
+            || holds_contour(&symbols, roots(), |c| c.is_sharp() || options.strokes && c.outset() > 0.0).0
             || roots().any(|n| {
                 effects::preview::draws_geometry_for_resize(&symbols, n)
                     || symbols.draws_sliced_symbols(n)
+                    // Spans hold the objects of the symbol as it paints them.
+                    || symbols.overrides_paint_past_art(n)
                     || n.has_slanted_stroke_corners(&symbols, to_local)
                     || page && has_lone_anchors(n)
             })
@@ -1311,6 +1314,149 @@ pub(super) fn area_text(node: &vectorcraft_doc::Node) -> Option<&vectorcraft_doc
         return None;
     }
     crate::cmd::typecmd::area_text(Some(node)).filter(|text| text.can_reshape_path())
+}
+
+/// The symbols that the selected art references, each by its name and whether it is shown in
+/// perspective: by type or an instance that is in perspective, or within such an instance. A symbol
+/// shown both ways is listed twice.
+type SymbolUses<'a> = HashSet<(&'a str, bool)>;
+
+/// Walk the selected art and each symbol definition it references, including nested symbols and the
+/// inline graphics of type. `visit` gets each object and whether it is drawn in perspective, its own
+/// or that of an instance around it. Art shown both ways is visited once for each.
+fn walk_contour_art<'a>(symbols: &SymbolBoxes<'a>, roots: impl Iterator<Item = &'a Node>, mut visit: impl FnMut(&Node, bool)) -> SymbolUses<'a> {
+    let mut seen = HashSet::new();
+    let mut pending = Vec::new();
+    let mut walk = |n: &'a Node, around: bool, pending: &mut Vec<(&'a Node, bool)>| {
+        n.walk(&mut |part| {
+            let in_perspective = around || part.projection().is_some();
+            visit(part, in_perspective);
+            let placed = if let NodeKind::SymbolInstance { symbol, .. } = &part.kind { Some(symbol.as_str()) } else { None };
+            for symbol in placed.into_iter().chain(effects::inline_symbols(part)) {
+                if seen.insert((symbol, in_perspective))
+                    && let Some(definition) = symbols.symbol(symbol)
+                {
+                    pending.push((&definition.art, in_perspective));
+                }
+            }
+        });
+    };
+    for root in roots {
+        walk(root, false, &mut pending);
+    }
+    while let Some((art, in_perspective)) = pending.pop() {
+        walk(art, in_perspective, &mut pending);
+    }
+    seen
+}
+
+/// Whether any fill or stroke in the selected art has a contour accepted by `test`, and the symbols
+/// that the selection references. A contour on characters counts only in perspective, where its
+/// distance does not grow with the type.
+fn holds_contour<'a>(
+    symbols: &SymbolBoxes<'a>,
+    roots: impl Iterator<Item = &'a Node>,
+    test: impl Fn(vectorcraft_color::ContourGradient) -> bool,
+) -> (bool, SymbolUses<'a>) {
+    let accepts = |paint: &vectorcraft_color::Paint| paint.contour().is_some_and(&test);
+    let mut found = false;
+    let uses = walk_contour_art(symbols, roots, |part, in_perspective| {
+        let runs = match &part.kind {
+            NodeKind::Text(text) if in_perspective => text.runs.as_slice(),
+            _ => &[],
+        };
+        found = found
+            || part.appearance.items.iter().any(|item| accepts(item.paint()))
+            || runs.iter().any(|run| accepts(&run.style.fill) || accepts(&run.style.stroke))
+            || part.extras().symbol_overrides.iter().filter(|o| o.tint.is_none()).flat_map(|o| [&o.fill, &o.stroke]).flatten().any(accepts);
+    });
+    (found, uses)
+}
+
+/// Replace the outward contours of `ids` and the symbols in `uses` with plain color so their boxes
+/// leave out the contour distances. Type keeps the contours on its characters, also one that a symbol
+/// instance gives them, because their distances grow with the type. They don't in perspective, so
+/// type loses them there. What is in perspective shows copies of its symbols, so that the same
+/// symbols keep these contours elsewhere.
+fn without_contours(d: &Document, ids: &[NodeId], uses: &SymbolUses<'_>) -> Document {
+    /// `copies` has the name of the copy that stands for each symbol in perspective.
+    fn flatten(n: &mut Node, around: bool, symbols: &SymbolBoxes<'_>, copies: &HashMap<&str, String>) {
+        let plain = |paint: &mut vectorcraft_color::Paint| {
+            if paint.contour_outset() > 0.0 {
+                *paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            }
+        };
+        for item in &mut n.appearance.items {
+            plain(item.paint_mut());
+        }
+        let in_perspective = around || n.projection().is_some();
+        let show_copy = |symbol: &mut String| {
+            if let Some(copy) = copies.get(symbol.as_str()) {
+                symbol.clone_from(copy);
+            }
+        };
+        if let NodeKind::Text(text) = &mut n.kind
+            && in_perspective
+        {
+            for run in &mut text.runs {
+                plain(&mut run.style.fill);
+                plain(&mut run.style.stroke);
+                if let Some(graphic) = &mut run.inline {
+                    show_copy(&mut graphic.symbol);
+                }
+            }
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && !n.extras().symbol_overrides.is_empty()
+        {
+            let art = symbols.symbol(symbol).map(|symbol| &*symbol.art);
+            let grows_with_type = |path: &[u32]| {
+                !in_perspective
+                    && art
+                        .and_then(|art| vectorcraft_doc::symbol_overrides::part(art, path))
+                        .is_some_and(|part| matches!(part.kind, NodeKind::Text(_)) && part.projection().is_none())
+            };
+            for o in n.extras_mut().symbol_overrides.iter_mut().filter(|o| o.tint.is_none() && !grows_with_type(&o.path)) {
+                [&mut o.fill, &mut o.stroke].into_iter().flatten().for_each(plain);
+            }
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind
+            && in_perspective
+        {
+            show_copy(symbol);
+        }
+        for child in n.children_mut().into_iter().flatten() {
+            flatten(Arc::make_mut(child), in_perspective, symbols, copies);
+        }
+    }
+    let symbols = d.symbol_boxes();
+    let mut flat = d.clone();
+    let mut copies = HashMap::new();
+    for symbol in d.symbols.iter().filter(|symbol| uses.contains(&(symbol.name.as_str(), true))) {
+        // An instance shows the first symbol of its name.
+        if let std::collections::hash_map::Entry::Vacant(entry) = copies.entry(symbol.name.as_str()) {
+            let mut name = flat.unique_symbol_name(&symbol.name);
+            // An instance of a missing symbol keeps its placeholder, so no copy takes the name it refers to.
+            while [false, true].iter().any(|in_perspective| uses.contains(&(name.as_str(), *in_perspective))) {
+                name = flat.unique_symbol_name(&format!("{name} copy"));
+            }
+            flat.copy_symbol_placement(d, &symbol.name, &name);
+            flat.symbols.push(vectorcraft_doc::Symbol { name: name.clone(), ..symbol.clone() });
+            entry.insert(name);
+        }
+    }
+    for id in ids {
+        if let Some(n) = flat.node_mut(*id) {
+            flatten(n, false, &symbols, &copies);
+        }
+    }
+    for (i, symbol) in flat.symbols.iter_mut().enumerate() {
+        let is_copy = i >= d.symbols.len();
+        if is_copy || uses.contains(&(symbol.name.as_str(), false)) {
+            flatten(Arc::make_mut(&mut symbol.art), is_copy, &symbols, &copies);
+        }
+    }
+    flat
 }
 
 /// A lone anchor can extend the geometric box without drawing anything. That difference follows
@@ -1916,8 +2062,10 @@ fn reference_index(p: &Value) -> Result<usize> {
 /// The visual box of `ids` square to `frame`, as [`Document::oriented_bounds`] measures it: the
 /// part of it that scales with the strokes. Symbol instances are measured without the strokes in
 /// their art ([`vectorcraft_doc::SymbolBoxes::without_art_strokes`]) unless `art_strokes`, when
-/// the scale scales those strokes too.
+/// the scale scales those strokes too. Contour gradients add nothing, because their distances stay.
 fn scaling_box(d: &Document, ids: &[NodeId], frame: &OrientedBox, art_strokes: bool) -> Result<Option<Rect>> {
+    let (contours, uses) = holds_contour(&d.symbol_boxes(), ids.iter().filter_map(|id| d.node(*id)), |c| c.outset() > 0.0);
+    let d = if contours { Cow::Owned(without_contours(d, ids, &uses)) } else { Cow::Borrowed(d) };
     let symbols = d.symbol_boxes().with_exact_geometry();
     let symbols = if art_strokes { symbols } else { symbols.without_art_strokes() };
     let to_local = frame.to_doc().inverse();
@@ -1940,6 +2088,116 @@ mod tests {
         BoundsMeasure, DRAWN_SIZE_SAMPLES, OversizedSide, Point, Rect, RefusedTrials, RepeaterExtent, Session, drawn_size, fit_drawn_size,
         fit_uniform, holds_extent_grid, json, larger_scale_on_plateau, nearer_sample, nearest_drawn_step, refit_drawn, refit_uniform,
     };
+
+    #[test]
+    fn contour_fitting_checks_only_referenced_symbols_and_visits_each_once() {
+        use std::cell::Cell;
+        use std::sync::Arc;
+
+        use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, Paint};
+        use vectorcraft_doc::{Appearance, CharStyle, Document, InlineArt, Node, NodeId, NodeKind, Symbol, TextObject};
+
+        let mut d = Document::new(100.0, 100.0);
+        let instance = |id, name: &str| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: name.into(), xf: super::Affine::IDENTITY });
+        let square = |id| {
+            let gradient = Gradient { kind: GradientKind::Contour, ..Gradient::default() };
+            let mut paint = GradientPaint::new(gradient);
+            paint.contour = Some(ContourGradient { direction: ContourDirection::Outward, ..ContourGradient::default() });
+            let look = Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0);
+            Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look)
+        };
+        let unused = Arc::new(square(2));
+        let outer = Node::group(NodeId(3), vec![Arc::new(instance(4, "Inner")), Arc::new(instance(5, "Outer"))]);
+        let inline = Arc::new(square(9));
+        for (name, art) in [("Unused", unused.clone()), ("Outer", Arc::new(outer)), ("Inner", Arc::new(square(6))), ("Inline", inline)] {
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art });
+        }
+        let mut text = TextObject::point(Point::ZERO, "A", CharStyle::default());
+        text.runs[0].inline = Some(InlineArt::new("Inline"));
+        let roots = [instance(7, "Outer"), instance(8, "Outer"), Node::new(NodeId(10), NodeKind::Text(Box::new(text)))];
+        let visits = Cell::new(0);
+        let (matched, names) = super::holds_contour(&d.symbol_boxes(), roots.iter(), |_| {
+            visits.set(visits.get() + 1);
+            false
+        });
+        assert!(!matched);
+        assert_eq!(visits.get(), 2, "the art of Inner and Inline, once each");
+        let flat = super::without_contours(&d, &[], &names);
+        for name in ["Inner", "Inline"] {
+            assert!(flat.symbol(name).unwrap().art.appearance.fill_paint().contour().is_none(), "{name}");
+        }
+        assert!(Arc::ptr_eq(&flat.symbol("Unused").unwrap().art, &unused));
+    }
+
+    #[test]
+    fn symbols_shown_flat_and_in_perspective_lose_the_contours_of_type_only_in_perspective() {
+        use std::sync::Arc;
+
+        use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, Paint};
+        use vectorcraft_doc::{CharStyle, Document, InlineArt, Node, NodeKind, PerspectiveAttachment, Symbol, SymbolNineSlice, TextObject};
+
+        let mut d = Document::new(100.0, 100.0);
+        let mut paint = GradientPaint::new(Gradient { kind: GradientKind::Contour, ..Gradient::default() });
+        paint.contour = Some(ContourGradient { direction: ContourDirection::Outward, ..ContourGradient::default() });
+        let style = CharStyle { fill: Paint::Gradient(Box::new(paint)), ..CharStyle::default() };
+        let letter = NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "A", style.clone())));
+        let shows = |symbol: &str| NodeKind::SymbolInstance { symbol: symbol.into(), xf: super::Affine::IDENTITY };
+        // "Type 2" has the first name that a copy of "Type" would take, and "Outer" also holds itself.
+        let members = [shows("Type"), shows("Outer")].map(|kind| Arc::new(Node::new(d.alloc_id(), kind)));
+        let arts = [Node::new(d.alloc_id(), letter.clone()), Node::new(d.alloc_id(), letter), Node::group(d.alloc_id(), members.to_vec())];
+        for (name, art) in ["Type", "Type 2", "Outer"].into_iter().zip(arts) {
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        d.set_symbol_nine_slice("Type", Some(SymbolNineSlice::default()));
+        let mut text = TextObject::point(Point::ZERO, "A", style);
+        text.runs[0].inline = Some(InlineArt::new("Type"));
+        let kinds = [shows("Type"), shows("Outer"), NodeKind::Text(Box::new(text))];
+        let layer = d.layers[0].id;
+        let mut ids = vec![];
+        for (kind, in_perspective) in kinds.iter().flat_map(|kind| [(kind, false), (kind, true)]) {
+            let mut n = Node::new(d.alloc_id(), kind.clone());
+            if in_perspective {
+                let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
+                n.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection, ..PerspectiveAttachment::new("right", 0.0) }));
+            }
+            assert_eq!(n.projection().is_some(), in_perspective);
+            ids.push((n.id, in_perspective));
+            d.insert(Some(layer), 0, n).unwrap();
+        }
+        // No symbol has the next name that a copy of "Type" would take, but an instance refers to it.
+        let missing = Node::new(d.alloc_id(), shows("Type 3"));
+        let selected: Vec<_> = ids.iter().map(|(id, _)| *id).chain([missing.id]).collect();
+        d.insert(Some(layer), 0, missing).unwrap();
+        let (found, uses) = super::holds_contour(&d.symbol_boxes(), selected.iter().filter_map(|id| d.node(*id)), |c| c.outset() > 0.0);
+        assert!(found, "the type in perspective has contours that count");
+        let flat = super::without_contours(&d, &selected, &uses);
+        assert!(flat.symbol("Type 3").is_none(), "the missing symbol stays missing");
+
+        let has_contour = |n: &Node| matches!(&n.kind, NodeKind::Text(text) if text.runs[0].style.fill.contour().is_some());
+        for (id, in_perspective) in ids {
+            let root = flat.node(id).unwrap();
+            let name = match &root.kind {
+                NodeKind::Text(text) => {
+                    assert_eq!(has_contour(root), !in_perspective, "type, in perspective {in_perspective}");
+                    text.runs[0].inline.as_ref().unwrap().symbol.clone()
+                }
+                NodeKind::SymbolInstance { symbol, .. } => symbol.clone(),
+                _ => panic!("type or an instance"),
+            };
+            let mut name = name;
+            if let Some(members) = flat.symbol(&name).unwrap().art.children() {
+                let [inner, own] = [0, 1].map(|at| match &members[at].kind {
+                    NodeKind::SymbolInstance { symbol, .. } => symbol.clone(),
+                    _ => panic!("the members are instances"),
+                });
+                assert_eq!(own, name, "the symbol still holds itself");
+                name = inner;
+            }
+            assert_eq!(has_contour(&flat.symbol(&name).unwrap().art), !in_perspective, "{name}, in perspective {in_perspective}");
+            assert_eq!(flat.symbol_nine_slice(&name), d.symbol_nine_slice("Type"), "{name} has the guides of its symbol");
+        }
+        assert!(Arc::ptr_eq(&flat.symbol("Type 2").unwrap().art, &d.symbol("Type 2").unwrap().art), "the selection does not show it");
+    }
 
     #[test]
     fn retry_step_finds_the_edge_of_a_drawing_interval() {
