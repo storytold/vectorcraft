@@ -192,7 +192,10 @@ pub(crate) fn prepare_noting(
     let mut art = (postscript && follows_art).then(FlattenedArt::default);
     let contours = contour_counts();
     let refused = vectorcraft_render::refused_placed_expansions();
-    let (mut flat, mut notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref(), art.as_mut())?;
+    let (flattened, mut placement_refusal) =
+        observe_flattened_placements(pages.as_deref(), || flatten_document_noting_undecoded(&printed, &o, pages.as_deref(), art.as_mut()));
+    let (mut flat, mut notes) = flattened?;
+    let refused_anywhere = vectorcraft_render::refused_placed_expansions() != refused;
     if let Some(flat) = &mut flat {
         vectorcraft_pdf::separate_flattened_images(flat, &printed, set).map_err(|e| super::fileio::pdf::pdf_error(cmd, e))?;
     }
@@ -201,9 +204,13 @@ pub(crate) fn prepare_noting(
         let after = vectorcraft_pdf::preview(flat.as_ref().unwrap_or(&printed), set).ok().map(|pv| super::print::areas(&pv));
         output.losses.extend(notes.lost_inks_warning(after.as_deref()).map(str::to_owned));
         if sheets_changed(pages.as_deref(), after.as_deref()) {
-            if notes.undecoded_anywhere || notes.live_anywhere || notes.nested_anywhere || notes.stroke_inks_anywhere {
-                // Recheck all the losses in one flattening using the new sheet areas.
-                notes = flatten_document_noting_undecoded(&printed, &o, after.as_deref(), None)?.1;
+            if notes.undecoded_anywhere || notes.live_anywhere || notes.nested_anywhere || notes.stroke_inks_anywhere || refused_anywhere {
+                // Recheck all the losses on the new sheets, retaining the original
+                // entire shared raster and its allowance.
+                let (rechecked, refused) =
+                    observe_flattened_placements(after.as_deref(), || flatten_document_noting_undecoded(&printed, &o, after.as_deref(), None));
+                notes = rechecked?.1;
+                placement_refusal = refused_anywhere && refused;
             }
             if let Some(art) = art {
                 notes.flattened_on_pages = art.shows_on(after.as_deref());
@@ -216,7 +223,7 @@ pub(crate) fn prepare_noting(
     // See-through images over bare paper are not flattened, and neither is a pattern fill that
     // PostScript writes in one paint when nothing else is flattened.
     output.transparency_flattened = postscript && notes.flattened_on_pages;
-    note_flattened_placements(&printed, &o, pages.as_deref(), refused, output);
+    output.placement_refusal |= placement_refusal;
     note_flattened_contours(&printed, &o, pages.as_deref(), contours, output);
     if notes.undecoded {
         output.losses.push(super::rasterfx::UNDECODED.to_owned());
@@ -234,25 +241,17 @@ pub(crate) fn prepare_noting(
     Ok(Some(flat.unwrap_or_else(|| printed.into_owned())))
 }
 
-/// Scope whole-document Advanced flattener refusals to the selected sheets,
-/// using the same flattener options on the artwork feeding those sheets.
-fn note_flattened_placements(doc: &Document, o: &FlattenOptions, pages: Option<&[Rect]>, before: u64, output: &mut PreparedNotes) {
-    if super::rasterfx::nested_placement_warning(before).is_none() {
-        return;
-    }
-    let Some(pages) = pages else {
+/// Scope actual flattener drawing refusals to the selected sheets without
+/// cropping shared artwork or giving any part of it a new allowance.
+fn observe_flattened_placements<T>(pages: Option<&[Rect]>, draw: impl FnOnce() -> T) -> (T, bool) {
+    if let Some(pages) = pages {
+        vectorcraft_render::placed_document::with_refusal_regions(super::print::shown_areas(pages, false).into_owned(), draw)
+    } else {
         // If layout failed, preserve the warning rather than silently lose art.
-        output.placement_refusal = true;
-        return;
-    };
-    if pages.is_empty() {
-        return;
+        let before = vectorcraft_render::refused_placed_expansions();
+        let result = draw();
+        (result, vectorcraft_render::refused_placed_expansions() != before)
     }
-    let areas = super::print::shown_areas(pages, false);
-    output.placement_refusal |= super::fileio::nested_placement_warning_over(before, doc, &areas, super::fileio::HiddenArtwork::Omitted, |art| {
-        let _ = flatten_document_noting_undecoded(art, o, Some(pages), None);
-    })
-    .is_some();
 }
 
 /// Count in `output` the contour gradients drawn with their first stop or at a lower resolution since
@@ -363,9 +362,10 @@ pub(crate) fn flatten_plate(
     let mut o = FlattenOptions { preserve_overprints: true, plate: true, ..preset.clone() };
     o.over_white = Some(OverWhite::of(plate, level == Level::Three)?);
     let contours = contour_counts();
-    let refused = vectorcraft_render::refused_placed_expansions();
-    let (flat, notes) = flatten_document_noting_undecoded(plate, &o, Some(pages), None)?;
-    note_flattened_placements(plate, &o, Some(pages), refused, output);
+    let (flattened, placement_refusal) =
+        observe_flattened_placements(Some(pages), || flatten_document_noting_undecoded(plate, &o, Some(pages), None));
+    let (flat, notes) = flattened?;
+    output.placement_refusal |= placement_refusal;
     output.transparency_flattened |= notes.flattened_on_pages;
     note_flattened_contours(plate, &o, Some(pages), contours, output);
     output.live_text |= notes.live_text;

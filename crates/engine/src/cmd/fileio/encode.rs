@@ -2268,10 +2268,10 @@ fn with_drawing_notes(doc: &Document, f: &Format, base: LinkBase<'_>, encode: im
     let cut_before = vectorcraft_brush::strokes_cut();
     let ((encoded, fallback), opened_clips) = crate::cmd::rasterfx::with_opened_clip_warning(|| with_lobe_fallback(encode));
     let mut enc = encoded?;
-    // Native output warns only for editable data, and EPS/SVG scope their raster
-    // preparation to the artwork they write.
+    // Native output warns only for editable data. Vector writers with their own
+    // preparation warning scope report only the artwork they write.
     if !writes_native(f)
-        && !matches!(f.id, "eps" | "svg" | "svgz")
+        && !matches!(f.id, "eps" | "svg" | "svgz" | "pdf" | "emf" | "wmf" | "pict")
         && let Some(w) = crate::cmd::rasterfx::nested_placement_warning(refused_placements)
         && !enc.warnings.iter().any(|note| note == w)
     {

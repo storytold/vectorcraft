@@ -16,6 +16,7 @@ pub struct Carried {
     band_work_fallbacks: u64,
     rasterize_band_fallbacks: u64,
     refused_placements: u64,
+    observed_placements: Option<crate::placed_document::refusal::Observed>,
     band_fallback_images: Option<crate::fx::BandFallbackImages>,
 }
 
@@ -30,6 +31,7 @@ pub fn carried() -> Carried {
         band_work_fallbacks: crate::fx::band_work_fallbacks(),
         rasterize_band_fallbacks: crate::fx::rasterize_band_fallbacks(),
         refused_placements: crate::placed_document::refused_placed_expansions(),
+        observed_placements: crate::placed_document::refusal::snapshot(),
         band_fallback_images: crate::fx::band_fallback_images(),
     }
 }
@@ -45,6 +47,7 @@ impl Carried {
         crate::fx::restore_band_work_fallbacks(self.band_work_fallbacks);
         crate::fx::restore_rasterize_band_fallbacks(self.rasterize_band_fallbacks);
         crate::placed_document::restore_refused_expansions(self.refused_placements);
+        crate::placed_document::refusal::restore(self.observed_placements.clone());
         crate::fx::set_band_fallback_images(self.band_fallback_images.clone());
     }
 }

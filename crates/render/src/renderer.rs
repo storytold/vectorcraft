@@ -1175,7 +1175,10 @@ impl Renderer {
         let view = Affine::translate((-f64::from(part.x), -f64::from(part.y))) * view;
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         let _frame = vectorcraft_text::KeptLayoutsFrame::begin();
-        self.render_as(doc, part.width, part.height, view, opts, output, true, 1, None)
+        let pixels = Rect::new(0.0, 0.0, f64::from(part.width), f64::from(part.height));
+        crate::placed_document::refusal::with_region_view(view, pixels, || {
+            self.render_as(doc, part.width, part.height, view, opts, output, true, 1, None)
+        })
     }
 
     /// `region` of `doc` as ink amounts in the working CMYK space, 4 bytes a pixel (0 = no ink):

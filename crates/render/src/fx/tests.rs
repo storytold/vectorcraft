@@ -13225,6 +13225,6 @@ fn a_band_with_a_cropped_shadow_and_refused_placements_is_discarded() {
         assert!(!composed, "a refusal must discard every band rather than splice different admissions");
         assert_eq!(r.placed_expanded.snapshot().admitted(), 0, "the retry starts with the original budget");
         assert_eq!(refused_placed_expansions(), refused, "discarded bands do not report a final refusal");
-        assert!(data.iter().all(|&byte| byte == 0));
+        assert_eq!(data, vec![0; 100 * 100 * 4]);
     });
 }

@@ -4378,13 +4378,33 @@ fn export_pdf_noting_here(
     // The effects of all of the art are prepared. A brush stroke cut in them counts only when it is on the
     // pages, which write the objects within 1 pt of their area. The writer counts what it cuts itself.
     let shown: Vec<_> = vectorcraft_pdf::page_art_areas(doc, opts)?.into_iter().map(|area| area.inflate(1.0, 1.0)).collect();
+    let mut placement_refusal = false;
     let again = |art: &Document| flatten_with_mask_definitions(art, &mut new_report(art));
-    let prepare = || super::fileio::counting_cuts_over(doc, &shown, hidden, || flatten_with_mask_definitions(doc, &mut report), again);
+    let prepare = || {
+        super::fileio::counting_cuts_over(
+            doc,
+            &shown,
+            hidden,
+            || {
+                let (prepared, refused) =
+                    vectorcraft_render::placed_document::with_refusal_regions(shown.clone(), || flatten_with_mask_definitions(doc, &mut report));
+                placement_refusal = refused;
+                prepared
+            },
+            again,
+        )
+    };
     let ((flat, lost), fallback) = effects::stroke::with_lobe_fallback(prepare);
     // Flattening stops early when cancelled, leaving a half-flattened copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| vectorcraft_pdf::PdfError::Cancelled)?;
     let written = flat.as_ref().unwrap_or(doc);
+    let refused_before_write = vectorcraft_render::refused_placed_expansions();
     let mut exported = vectorcraft_pdf::export_with_report(written, opts)?;
+    if (placement_refusal || nested_placement_warning(refused_before_write).is_some())
+        && !exported.warnings.iter().any(|w| w == NESTED_PLACEMENT_LIMIT)
+    {
+        exported.warnings.push(NESTED_PLACEMENT_LIMIT.into());
+    }
     keep_written_losses(&mut report, doc, written, opts)?;
     exported.warnings.extend(report.warnings());
     let warning = effects::stroke::STROKE_OUTLINE_LOBES;

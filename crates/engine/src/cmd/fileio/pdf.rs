@@ -1514,7 +1514,21 @@ fn write_pages(
     };
     // The pages write the objects within 1 pt of their area.
     let shown: Vec<_> = regions.iter().map(|r| r.inflate(1.0, 1.0)).collect();
-    let ((moved, flat), fallback) = with_lobe_fallback(|| super::export::counting_cuts_over(doc, &shown, hidden, || flatten(doc), flatten));
+    let mut placement_refusal = false;
+    let ((moved, flat), fallback) = with_lobe_fallback(|| {
+        super::export::counting_cuts_over(
+            doc,
+            &shown,
+            hidden,
+            || {
+                // Observe the actual shared raster work before any diagnostic replays.
+                let (prepared, refused) = vectorcraft_render::placed_document::with_refusal_regions(shown.clone(), || flatten(doc));
+                placement_refusal = refused;
+                prepared
+            },
+            flatten,
+        )
+    });
     let (flat, flattened, flat_notes) = flat?;
     vectorcraft_doc::cancel::check()?;
     let unflattened = moved.as_ref().map_or(doc, |m| &m.doc);
@@ -1524,6 +1538,11 @@ fn write_pages(
         opts.links_from = Some(super::export::trim_raster_export_source(doc, regions).into_owned());
     }
     let (mut r, lost) = super::super::rasterfx::export_pdf_noting(&artwork, &opts).map_err(|e| pdf_error(cmd, e))?;
+    // Both transparency preparation and the page writer can reach the limit.
+    let placement_warning = super::super::rasterfx::NESTED_PLACEMENT_LIMIT;
+    if placement_refusal && !r.warnings.iter().any(|w| w == placement_warning) {
+        r.warnings.push(placement_warning.into());
+    }
     // The PDF writer finds only the finished pixels of raster effects.
     lost.note_over(&artwork, Some(regions), hidden, false, &mut r.warnings);
     // The objects that `moved` left with too many turned images are left again here, and it tells of them.

@@ -3138,6 +3138,48 @@ fn advanced_print_flattener_warns_only_on_the_artboard_with_refused_placements()
 }
 
 #[test]
+fn advanced_print_observes_refusals_in_a_shared_raster_across_artboards() {
+    let dir = Folder::new("nested-placement-shared-raster-print");
+    let mut host = nested_placements_on_second_artboard(&dir);
+    {
+        let d = std::sync::Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+        let id = d.layers[0].children().unwrap()[1].id;
+        let group = d.node_mut(id).unwrap();
+        group.appearance.effects.clear();
+        group.opacity = 0.5;
+        // The first 409 cards consume 4090 admissions on artboard two.
+        // The last card, in the same translucent raster, is on artboard one.
+        let card = std::sync::Arc::make_mut(group.children_mut().unwrap().last_mut().unwrap());
+        let NodeKind::PlacedDocument(p) = &mut card.kind else { panic!("a placed card") };
+        p.xf = craft_geom::Affine::translate((-1000.0, 0.0)) * p.xf;
+    }
+    host.execute(
+        "flattener.presets.save",
+        &json!({
+            "name": "Shared placement raster", "preset": "low", "balance": 0, "lineArtPpi": 72, "gradientPpi": 72
+        }),
+    )
+    .unwrap();
+    let warning = crate::cmd::rasterfx::NESTED_PLACEMENT_LIMIT;
+    for (range, expected) in [("1", 1), ("2", 0)] {
+        let before = vectorcraft_render::refused_placed_expansions();
+        let result = host
+            .execute(
+                "file.print",
+                &json!({
+                    "format": "pdf", "settings": {"artboards": "range", "range": range, "advanced": {"flattenerPreset": "Shared placement raster"}}
+                }),
+            )
+            .unwrap();
+        assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "both sheets use the same full raster admission allowance");
+        assert_eq!(result["pages"], 1);
+        assert!(!decode(&result).is_empty());
+        let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+        assert_eq!(count, expected, "only the last card on sheet one is refused: {}", result["warnings"]);
+    }
+}
+
+#[test]
 fn vector_exports_warn_of_placement_refusals_only_on_the_selected_artboard() {
     let dir = Folder::new("nested-placement-vector-scope");
     let mut host = nested_placements_on_second_artboard(&dir);
@@ -3164,6 +3206,21 @@ fn vector_exports_warn_of_placement_refusals_only_on_the_selected_artboard() {
         assert_eq!(count, expected, "only artboard 2 exports an affected raster: {}", result["warnings"]);
     }
 
+    for (range, expected) in [("1", 0), ("2", 1)] {
+        let before = vectorcraft_render::refused_placed_expansions();
+        let emf = host.execute("document.export", &json!({"format": "emf", "range": range})).unwrap();
+        assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "whole-document EMF preparation reached the drawing limit");
+        assert!(!decode(&emf).is_empty());
+        assert_eq!(emf["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count(), expected);
+        let before = vectorcraft_render::refused_placed_expansions();
+        let pdf = host.execute("document.exportPdf", &json!({"range": range, "preserveEditing": false})).unwrap();
+        if expected == 1 {
+            assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "the written PDF effect reaches the drawing limit");
+        }
+        assert!(!decode(&pdf).is_empty());
+        assert_eq!(pdf["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count(), expected);
+    }
+
     // A drop shadow may be kept as a filter in SVG; an explicitly pixel
     // effect on the group necessarily requires raster preparation.
     {
@@ -3178,5 +3235,37 @@ fn vector_exports_warn_of_placement_refusals_only_on_the_selected_artboard() {
         assert!(!decode(&result).is_empty());
         let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
         assert_eq!(count, expected, "only artboard 2 exports an affected raster: {}", result["warnings"]);
+    }
+}
+
+#[test]
+fn pdf13_placement_refusal_warning_follows_the_written_artboards() {
+    let dir = Folder::new("nested-placement-pdf13-scope");
+    let mut host = nested_placements_on_second_artboard(&dir);
+    {
+        let d = std::sync::Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+        let id = d.layers[0].children().unwrap()[1].id;
+        let group = d.node_mut(id).unwrap();
+        group.appearance.effects.clear();
+        group.opacity = 0.5;
+        let backdrop = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(1000.0, 0.0, 1400.0, 300.0)), look(BLUE));
+        d.insert(Some(d.layers[0].id), 1, backdrop).unwrap();
+    }
+    let warning = crate::cmd::rasterfx::NESTED_PLACEMENT_LIMIT;
+    for (range, expected) in [("1", 0), ("2", 1)] {
+        let before = vectorcraft_render::refused_placed_expansions();
+        let result = host
+            .execute(
+                "document.export",
+                &json!({
+                    "format": "pdf", "compatibility": "1.3", "range": range, "preserveEditing": false,
+                    "flattener": {"balance": 0, "lineArtPpi": 72, "gradientPpi": 72}
+                }),
+            )
+            .unwrap();
+        assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "PDF 1.3 flattens the whole artwork");
+        assert!(!decode(&result).is_empty());
+        let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+        assert_eq!(count, expected, "only written affected art must warn: {}", result["warnings"]);
     }
 }

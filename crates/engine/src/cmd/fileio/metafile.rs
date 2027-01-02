@@ -75,12 +75,29 @@ pub(super) fn encode_flattening(
     let write = || {
         // Raster effects are prepared for the whole document; the warnings cover the art over the
         // chosen artboards.
-        let prepare = || super::export::counting_cuts_over(doc, &rects, hidden, || flatten(doc), flattener(kind));
+        let mut placement_refusal = false;
+        let prepare = || {
+            super::export::counting_cuts_over(
+                doc,
+                &rects,
+                hidden,
+                || {
+                    let shown = rects.iter().map(|r| r.abs()).collect();
+                    let (prepared, refused) = vectorcraft_render::placed_document::with_refusal_regions(shown, || flatten(doc));
+                    placement_refusal = refused;
+                    prepared
+                },
+                flattener(kind),
+            )
+        };
         let ((flat, missed), warnings) = super::export::with_band_warning_over(doc, doc, &rects, hidden, prepare, |_| None, |d| flattener(kind)(d).0);
         (prepared, lost) = (warnings, missed);
+        prepared.extend(placement_refusal.then_some(super::super::rasterfx::NESTED_PLACEMENT_LIMIT));
         let art = flat.as_ref().unwrap_or(doc);
         blends_lost = writes_blend_loss(art, &rects, kind, &lost);
+        let refused = vectorcraft_render::refused_placed_expansions();
         let out = vectorcraft_metafile::export_regions(art, &rects, kind);
+        prepared.extend(super::super::rasterfx::nested_placement_warning(refused));
         flattened = flat;
         out
     };
