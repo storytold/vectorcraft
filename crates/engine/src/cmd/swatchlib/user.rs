@@ -114,7 +114,7 @@ pub(crate) struct Commands<L: 'static> {
 impl<L: LibraryFile + 'static> Commands<L> {
     /// The library that `p`'s `library` names. A name that several libraries have is an error, which
     /// lists their ids.
-    fn library(&self, s: &Session, p: &Value, cmd: &str) -> Result<(LibraryInfo, Arc<L>)> {
+    pub(super) fn library(&self, s: &Session, p: &Value, cmd: &str) -> Result<(LibraryInfo, Arc<L>)> {
         let key = text_param(p, "library", cmd)?.ok_or_else(|| bad(cmd, format!("missing `library` (see {})", self.list)))?;
         let all = (self.all)(s);
         if !all.iter().any(|l| l.id == key) {
