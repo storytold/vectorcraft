@@ -10095,7 +10095,24 @@ fn image_trace_auto_grouping_outside_the_mask_being_edited() {
     let r = s.execute("imageTrace.make", &json!({"id": outside.0, "params": target_params("abutting", true)})).unwrap();
     assert_eq!(r["warnings"], json!([]));
     let tracing = node(&s, NodeId(r["id"].as_u64().unwrap()));
-    assert_eq!(levels(&tracing), 1 + 20, "each ring is a level deeper than the ring around it");
+    // The ring around the innermost one is beside it. It is a compound path, whose contours are the last level.
+    assert_eq!(levels(&tracing), 1 + 20 + 1, "each ring is a level deeper than the ring around it");
+}
+
+/// Make and Expand by color puts the paths of each color in a group. For an image 30 deep these paths are
+/// on the last level, and the rings with a hole are traced there too.
+#[test]
+fn image_trace_by_color_fits_the_levels_left_under_a_nested_image() {
+    let mut s = session();
+    let img = add_image(&mut s, &target(6, 2), Affine::IDENTITY);
+    for _ in 2..vectorcraft_doc::MAX_DEPTH - 2 {
+        s.execute("object.group", &json!({})).unwrap();
+    }
+    let params = json!({"id": img.0, "params": target_params("abutting", false), "byColor": true});
+    let r = s.execute("imageTrace.makeAndExpand", &params).unwrap();
+    assert_eq!((&r["paths"], &r["warnings"]), (&json!(7), &json!([])), "the rings and the white around them");
+    let tracing = node(&s, NodeId(r["id"].as_u64().unwrap()));
+    assert_eq!(levels(&tracing), 3, "the tracing, a group for each color and the paths");
 }
 
 /// Global Edit gives the tracing of an image in a group to the matching groups: Auto Grouping fits the
@@ -10142,7 +10159,8 @@ fn image_trace_auto_grouping_fits_the_copies_that_global_edit_makes() {
         let tracing = node(&s, NodeId(r["id"].as_u64().unwrap()));
         if locked || hidden {
             assert_eq!(r["warnings"], json!([]));
-            assert_eq!(levels(&tracing), 1 + 20, "each ring is a level deeper than the ring around it");
+            // The contours of the ring around the innermost one, a compound path, are the last level.
+            assert_eq!(levels(&tracing), 1 + 20 + 1, "each ring is a level deeper than the ring around it");
             assert!(matches!(node(&s, deep).kind, NodeKind::Image(_)), "the locked or hidden image is not traced");
         } else {
             assert_eq!(r["warnings"], json!([vectorcraft_doc::depth::merged_note()]));

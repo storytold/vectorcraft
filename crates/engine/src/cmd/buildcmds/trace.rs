@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use vectorcraft_color::Swatch;
 use vectorcraft_color::cms::{Cms, CmykLut, IccProfile, Intent, Model, lab};
 use vectorcraft_doc::cmyk::{Inks, TooLarge};
+use vectorcraft_doc::depth::compound_as_path;
 use vectorcraft_doc::text::{MAX_TAKEN_WRAP, wrap_outline_units};
 use vectorcraft_doc::{ImageBlob, ImageObject, WidthProfile, source_icc};
 pub(crate) use vectorcraft_flatten::art::is_trace_group;
@@ -673,11 +674,19 @@ fn traced_color(to: Option<&crate::cmd::paint::StoreIn>, display: Option<&Cms>, 
 /// parent, returns each node in an `Arc` in its original order and `false`.
 ///
 /// The groups go at most `levels` levels deep, their paths included: a path on the last level gets
-/// no group of its own, and the paths inside it join the group around it. Also returns whether any
-/// path joins the group around it because of the depth limit.
+/// no group of its own, and the paths inside it join the group around it. The contours of a compound
+/// path are a level deeper than it, so one on the last level becomes one path with the same contours
+/// ([`compound_as_path`]). Also returns whether any path joins the group around it because of the
+/// depth limit.
 fn grouped(d: &mut Document, nodes: Vec<Node>, parents: &[Option<usize>], levels: usize) -> (Vec<Arc<Node>>, bool) {
+    let on_level = |mut node: Node, level: usize| {
+        if level >= levels {
+            compound_as_path(&mut node);
+        }
+        Arc::new(node)
+    };
     if !parents.iter().any(Option::is_some) {
-        return (nodes.into_iter().map(Arc::new).collect(), false);
+        return (nodes.into_iter().map(|node| on_level(node, 1)).collect(), false);
     }
     let n = nodes.len();
     let mut inside: Vec<Vec<usize>> = vec![vec![]; n];
@@ -710,18 +719,18 @@ fn grouped(d: &mut Document, nodes: Vec<Node>, parents: &[Option<usize>], levels
     roots.sort_unstable();
     let mut nodes: Vec<Option<Node>> = nodes.into_iter().map(Some).collect();
     let mut built: Vec<Option<Arc<Node>>> = vec![None; n];
-    for &(i, ..) in order.iter().rev() {
+    for &(i, level, _) in order.iter().rev() {
         let Some(node) = nodes.get_mut(i).and_then(Option::take) else { continue };
         let mut within: Vec<(usize, Arc<Node>)> = inside.get(i).into_iter().flatten().filter_map(|&c| Some((c, built.get_mut(c)?.take()?))).collect();
         let made = if within.is_empty() {
-            node
+            on_level(node, level)
         } else {
-            within.push((i, Arc::new(node)));
+            within.push((i, on_level(node, level + 1)));
             within.sort_by_key(|m| m.0);
-            Node::group(d.alloc_id(), within.into_iter().map(|m| m.1).collect())
+            Arc::new(Node::group(d.alloc_id(), within.into_iter().map(|m| m.1).collect()))
         };
         if let Some(slot) = built.get_mut(i) {
-            *slot = Some(Arc::new(made));
+            *slot = Some(made);
         }
     }
     // (Paths that are inside each other in a ring are reached from no root: the tracer makes none,
@@ -2011,6 +2020,12 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         // Abutting: the seam fills, in a clip group of their own under every path, clipped to the
         // image's box within the traced paths' box: strokes, or on an image stretched more one
         // way, their outlines filled.
+        let seam_member = |mut n: Node| {
+            if levels == 2 {
+                compound_as_path(&mut n);
+            }
+            Arc::new(n)
+        };
         let strokes: Vec<Arc<Node>> = seam_fills
             .into_iter()
             .flat_map(|f| &f.strokes)
@@ -2027,7 +2042,7 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
                             ..Default::default()
                         }
                         .into();
-                        return Some(Arc::new(n));
+                        return Some(seam_member(n));
                     }
                     // The trace leaves strokes only for an image scaled alike in every direction,
                     // with these same inputs; a stroke is left out here rather than outlined
@@ -2040,7 +2055,7 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
                 }
                 let mut n = shape_node(d, outline.transformed(xf), None);
                 n.appearance = fill_only(paint_of(tp)).into();
-                Some(Arc::new(n))
+                Some(seam_member(n))
             })
             .collect();
         let mut traced = Vec::with_capacity(res.paths.len());
@@ -2088,7 +2103,8 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
                 children.push(Arc::new(g));
             }
         }
-        let (traced, merged) = grouped(d, traced, &res.parents, levels);
+        // The groups of Expand by color go around the paths.
+        let (traced, merged) = grouped(d, traced, &res.parents, levels.saturating_sub(usize::from(group_by_color)));
         children.extend(traced);
         if merged {
             notes.push(vectorcraft_doc::depth::merged_note());
@@ -2420,6 +2436,36 @@ mod auto_group_tests {
         ];
         for (parents, levels, made, merged) in cases {
             assert_eq!(nesting(parents, levels), (made.to_string(), merged), "{parents:?} on {levels} levels");
+        }
+    }
+
+    /// A path with a hole is a compound path, and its contours are a level deeper than it. On the last
+    /// level it is one path with both contours, so nothing goes below that level.
+    #[test]
+    fn a_path_with_a_hole_on_the_last_level_is_one_path() {
+        fn deepest(items: &[Arc<Node>]) -> usize {
+            items.iter().map(|n| 1 + n.children().map_or(0, |members| deepest(members))).max().unwrap_or(0)
+        }
+        let square = |from: f64, to: f64| {
+            craft_geom::SubPath::polyline(&[Point::new(from, from), Point::new(to, from), Point::new(to, to), Point::new(from, to)], true)
+        };
+        // Three paths, each inside the one before, and two beside each other.
+        let (chain, apart) = ([None, Some(0), Some(1)], [None, None]);
+        let cases: [(&[Option<usize>], usize, usize, usize); _] =
+            [(&chain, 4, 3, 4), (&chain, 3, 1, 3), (&chain, 2, 0, 2), (&chain, 1, 0, 1), (&apart, 2, 2, 2), (&apart, 1, 0, 1)];
+        for (parents, levels, compounds, deep) in cases {
+            let mut d = Document::new(100.0, 100.0);
+            let nodes =
+                parents.iter().map(|_| shape_node(&mut d, craft_geom::PathData::new(vec![square(0.0, 9.0), square(3.0, 6.0)]), None)).collect();
+            let (items, _) = grouped(&mut d, nodes, parents, levels);
+            let (mut found, mut contours) = (0, 0);
+            for item in &items {
+                item.walk(&mut |n| {
+                    found += usize::from(matches!(n.kind, NodeKind::Compound { .. }));
+                    contours += n.path_data().map_or(0, |path| path.subpaths.len());
+                });
+            }
+            assert_eq!((found, deepest(&items), contours), (compounds, deep, 2 * parents.len()), "{parents:?} on {levels} levels");
         }
     }
 }
