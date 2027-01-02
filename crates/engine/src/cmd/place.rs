@@ -3223,6 +3223,14 @@ fn read_queue(doc: u64, p: Value, queued: Vec<Value>, limit: f64) -> Result<Queu
             Ok(l) => {
                 let (w, h) = (l.natural.width(), l.natural.height());
                 let mut f = json!({ "name": l.name, "format": l.format.id, "width": w, "height": h });
+                // The click that places the file is a new command, which refuses a parameter that the importer does
+                // not declare. A saved step may give one.
+                if super::is_reading_saved_step()
+                    && let Some(params) = q.get_mut("params")
+                    && let Some(importer) = vectorcraft_plugins::import::by_format(l.format.id)
+                {
+                    super::params::drop_undeclared_params(&importer, params);
+                }
                 entries.push(json!({ "params": q, "name": l.name, "width": w, "height": h, "format": l.format.id }));
                 if let Some(px) = thumbnail {
                     let mut warnings = vec![];

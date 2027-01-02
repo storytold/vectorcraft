@@ -1149,7 +1149,14 @@ fn drop_unread_options(row: &mut serde_json::Map<String, Value>, exporter: Optio
             retain_tree(v, schema);
         }
     }
-    if let (Some(plugin), Some(Value::Object(params))) = (exporter, row.get_mut("params")) {
+    if let (Some(plugin), Some(params)) = (exporter, row.get_mut("params")) {
+        drop_undeclared_params(plugin, params);
+    }
+}
+
+/// `params`, the values saved for `plugin`, without those that its manifest does not declare.
+pub(crate) fn drop_undeclared_params(plugin: &vectorcraft_plugins::Plugin, params: &mut Value) {
+    if let Value::Object(params) = params {
         let declared = &plugin.manifest().params;
         params.retain(|name, _| declared.iter().any(|(declared, _)| declared == name));
     }
@@ -1419,10 +1426,12 @@ pub(crate) fn check_saved_effect_value_words(id: &str, params: &Value) -> Result
 }
 
 /// Checks the switches of a command that applies an effect, the values it gives the effect and the word
-/// beside its amount.
-fn check_applied_effect(id: &str, params: &Value) -> Result<()> {
+/// beside its amount. The values of a plug-in's effect are checked only as the command runs if `plugins_change`.
+fn check_applied_effect(id: &str, params: &Value, plugins_change: bool) -> Result<()> {
     super::check_switches(params, &[super::effectcmd::DEFAULT_ON_ART], id)?;
-    if let (Some(effect), Some(given)) = (super::effectcmd::requested_effect(params), params.get("params")) {
+    if let (Some(effect), Some(given)) = (super::effectcmd::requested_effect(params), params.get("params"))
+        && !(plugins_change && effect.starts_with(vectorcraft_plugins::effect::PREFIX))
+    {
         check_effect_params(id, effect, given)?;
     }
     check_applied_amount_word(id, params)
@@ -1439,7 +1448,7 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool, plugins_change: &mu
     // Before the checks below read a key.
     check_object(id, params)?;
     if matches!(id, "effect.apply" | "appearance.addEffect") {
-        check_applied_effect(id, params)?;
+        check_applied_effect(id, params, *plugins_change)?;
     } else if id == "effect.setParams" {
         check_effect_value_words(id, params)?;
     }
@@ -1573,12 +1582,17 @@ impl crate::Session {
         check_params_in(id, documented.as_ref().unwrap_or(params), false, &mut self.plugins_loading())?;
         if let ("effect.setParams", Some(given)) = (id, params.get("params")) {
             let edited = super::effectcmd::set_params_edited(self, params);
-            let mut checked: Vec<&str> = Vec::new();
-            for (effect, _) in &edited {
-                if !checked.contains(&effect.as_str()) {
-                    checked.push(effect);
-                    let stored: Vec<&Value> = edited.iter().filter(|(other, _)| other == effect).map(|(_, stored)| *stored).collect();
-                    check_edited_effect_params(id, effect, given, &stored)?;
+            // Values that a new effect takes are right for every edited effect of its kind. Others are compared with
+            // what each edited effect has.
+            let mut taken: Vec<&str> = Vec::new();
+            for (effect, stored) in &edited {
+                if taken.contains(&effect.as_str()) {
+                    continue;
+                }
+                if check_effect_params(id, effect, given).is_ok() {
+                    taken.push(effect);
+                } else {
+                    check_edited_effect_params(id, effect, given, &[*stored])?;
                 }
             }
         }

@@ -10,8 +10,9 @@
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::cmd::fileio;
-use vectorcraft_engine::{EngineError, Session};
+use vectorcraft_engine::{EngineError, Session, ViewInfo};
 use vectorcraft_plugins::wat::{self as tpl, Given};
+use vectorcraft_tools::{PointerEvent, PointerKind};
 
 /// An importer's output: a red rectangle "A" from (10, 20) to (110, 70) under a line "B" from
 /// (10, 20) to (60, 20), and a warning.
@@ -346,7 +347,7 @@ fn the_importer_is_told_it_places() {
 /// A parameter that the importer doesn't declare is refused with the nearest one it declares when a
 /// file is placed, described or queued, and the document stays as it is. `file.place.queue` keeps
 /// the files that another reader takes and names the error for this one. A replayed `file.place`
-/// places the file without that parameter.
+/// places the file without that parameter, and a file that a replayed `file.place.queue` loaded is placed by a click.
 #[test]
 fn a_parameter_the_importer_does_not_declare_places_nothing() {
     let mut s = with_document();
@@ -373,6 +374,12 @@ fn a_parameter_the_importer_does_not_declare_places_nothing() {
     let r = s.replay("file.place", &call).unwrap();
     assert_eq!(r["format"], "plugin.test.place.undeclared");
     assert_eq!(state(&mut s).0, before.0 + 1);
+
+    s.replay("file.place.queue", &json!({"files": [shapes], "params": {"density": 2, "densty": 3}})).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 100.0, 100.0), ViewInfo::default()).unwrap();
+    }
+    assert_eq!(state(&mut s).0, before.0 + 2);
 }
 
 /// Built-in formats keep their files: an importer that lists `svg` places an `.svg` only when

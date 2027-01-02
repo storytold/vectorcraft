@@ -99,6 +99,27 @@ fn a_stored_effect_number_outside_its_range_is_kept() {
     assert_eq!(stored(&s.doc().unwrap().doc)["offset"], json!(1e308));
 }
 
+/// An edit of two objects may give back a number outside the range only when the effect of each of them has it.
+#[test]
+fn a_stored_effect_number_outside_its_range_is_not_given_to_another_object() {
+    let (mut s, first) = square();
+    let second = s.execute("path.create", &json!({"d": "M200 0 L300 0 L300 100 Z"})).unwrap()["id"].as_u64().unwrap();
+    for (id, limit) in [(first, 0.5), (second, 4.0)] {
+        let call = json!({"ids": [id], "item": null, "effect": "path.offsetPath", "params": {"miterLimit": limit}});
+        s.replay("effect.apply", &call).unwrap();
+    }
+    let edit = |ids: &[u64], params: Value| json!({"ids": ids, "item": null, "index": 0, "params": params});
+    for ids in [[first, second], [second, first]] {
+        let before = state(&s);
+        let e = s.execute("effect.setParams", &edit(&ids, json!({"miterLimit": 0.5}))).unwrap_err().to_string();
+        assert!(e.contains("`miterLimit` must be from 1 to 500"), "{ids:?}: {e}");
+        assert_eq!(state(&s), before, "{ids:?}");
+    }
+    s.replay("effect.setParams", &edit(&[second], json!({"miterLimit": 0.5}))).unwrap();
+    s.execute("effect.setParams", &edit(&[first, second], json!({"miterLimit": 0.5, "offset": 5}))).unwrap();
+    assert_eq!(stored(&s.doc().unwrap().doc)["offset"].as_f64(), Some(5.0));
+}
+
 /// A tile size that scaling the object took past the range passes, and a larger one is refused.
 #[test]
 fn a_scaled_tile_size_is_taken_up_to_the_size_it_reached() {
@@ -148,6 +169,36 @@ fn a_parameter_the_effect_plugin_does_not_declare_is_refused() {
     assert_eq!((kept["amount"].as_f64(), kept["old"].as_f64()), (Some(5.0), Some(2.0)));
     for (command, call) in effect_calls(&effect, &json!({"amout": 4})) {
         s.replay(command, &call).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    s.execute("plugin.remove", &json!({"id": id})).unwrap();
+}
+
+/// A batch step that applies the effect of a plug-in which an earlier step replaces takes the parameters of the new
+/// version, and is refused with one that only the version before it took.
+#[test]
+fn a_batch_checks_an_effect_against_the_version_an_earlier_step_installs() {
+    let id = "test.engine.params.replaced";
+    let effect = vectorcraft_plugins::effect::effect_id(id);
+    let (mut s, _) = square();
+    let install = |name: &str| {
+        let params = json!({name: {"type": "number", "min": 0, "max": 10, "default": 3}}).to_string();
+        let wasm = wat::parse_str(tpl::returning(&tpl::manifest(id, "effect", &params), r#"{"objects":[]}"#)).unwrap();
+        json!({"command": "plugin.install", "params": {"dataBase64": vectorcraft_format::base64_encode(&wasm), "replace": true}})
+    };
+    for command in ["effect.apply", "appearance.addEffect"] {
+        let batch = |name: &str| {
+            let apply = json!({"command": command, "params": {"effect": effect, "params": {name: 1}}});
+            json!({"commands": [install("after"), apply]})
+        };
+        s.execute("command.batch", &json!({"commands": [install("before")]})).unwrap();
+        let before = state(&s);
+        let e = s.execute("command.batch", &batch("before")).unwrap_err().to_string();
+        assert!(e.contains("batch step 1") && e.contains("unknown parameter `params.before`"), "{command}: {e}");
+        assert_eq!(state(&s), before, "{command}");
+        s.execute("command.batch", &json!({"commands": [install("before")]})).unwrap();
+        s.execute("command.batch", &batch("after")).unwrap_or_else(|e| panic!("{command}: {e}"));
+        assert_eq!(stored(&s.doc().unwrap().doc)["after"].as_f64(), Some(1.0), "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
     }
     s.execute("plugin.remove", &json!({"id": id})).unwrap();
 }

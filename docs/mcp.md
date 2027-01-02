@@ -5712,14 +5712,16 @@ A number outside the range that the effect's `params` text gives is refused too,
 → invalid parameters for `effect.apply`: `miterLimit` must be from 1 to 500
 ```
 
-`effect.setParams` takes a number outside the range when the effect it edits has that number already, so all the values
-that `effect.list` gives can be given back. Mosaic Tiles and Patchwork take the sizes that scaling the object gave them.
-The `scaling` and `relief` of a texture surface have no such check, and the 3D effects check their values themselves. A
-saved step or a document with a number outside the range keeps it, and the effect draws the nearer end of the range.
+`effect.setParams` takes a number outside the range when each effect it edits has that number already, so all the values
+that `effect.list` gives for an object can be given back to it. Mosaic Tiles and Patchwork take the sizes that scaling
+the object gave them. The `scaling` and `relief` of a texture surface have no such check, and the 3D effects check their
+values themselves. A saved step or a document with a number outside the range keeps it, and the effect draws the nearer
+end of the range.
 
 A plug-in effect takes the parameters that its manifest declares. Another name is an error that gives the nearest one
-(`` unknown parameter `params.amout`; did you mean `params.amount`? ``), except in `effect.setParams` when the effect it
-edits has that parameter already. A number outside the range of the manifest becomes the nearer end.
+(`` unknown parameter `params.amout`; did you mean `params.amount`? ``), except in `effect.setParams` when each plug-in
+effect it edits has that parameter already. In a `command.batch` that installs or removes a plug-in, the names are
+checked when the step runs. A number outside the range of the manifest becomes the nearer end.
 
 `effect.setParams` as a step of `command.batch` is checked when the step runs, against the effects the steps before it
 added, and the batch then fails with no change. A description with a `…` entry takes more keys than it lists: those of the commands it names after
