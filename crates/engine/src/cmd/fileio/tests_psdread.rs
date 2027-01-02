@@ -1029,6 +1029,66 @@ fn reembedding_a_preview_reports_spots_left_out_of_the_changed_psd() {
     assert!(result["warnings"][0].as_str().is_some_and(|w| w.contains("spots.psd") && w.contains("PSD spot channels were left out")), "{result}");
 }
 
+/// Embed reads the files of two images that show their preview, and writes the plates of the second one with the
+/// name that its link gives one of them. A cancel at any plate, read or written, leaves both images linked.
+#[test]
+fn canceling_an_embed_at_any_plate_leaves_every_image_linked() {
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+
+    let dir = vectorcraft_testkit::TempDir::new("psd-cancel-embed");
+    let files = [("one.psd", [127, 255]), ("two.psd", [0, 255])].map(|(name, blue)| {
+        let bytes = wide_spot_psd(blue);
+        (write_file(&dir, name, &bytes), bytes)
+    });
+    let linked = |renamed: bool| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 40})).unwrap();
+        let ids = files.each_ref().map(|(path, bytes)| with_an_older_preview(path, bytes, &mut s));
+        s.edit("Stored plate name", |d, _| {
+            let NodeKind::Image(im) = &mut d.node_mut(ids[1]).unwrap().kind else { panic!("a linked image") };
+            if renamed {
+                im.link.as_mut().unwrap().plate_names.insert("TestBlue".into(), "Renamed".into());
+            }
+            Ok(())
+        })
+        .unwrap();
+        (s, ids.map(|id| id.0))
+    };
+    // Embeds both images, with a cancel at plate `at` → the reply and how many plates were read and written.
+    let embed = |s: &mut Session, ids: [u64; 2], at: Option<usize>| {
+        let token = CancelToken::new();
+        let plates = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (stop, seen) = (token.clone(), plates.clone());
+        let sink: ProgressSink = std::rc::Rc::new(move |_, _, what| {
+            if what == "Reading image plates" {
+                seen.set(seen.get() + 1);
+                if Some(seen.get()) == at {
+                    stop.cancel();
+                }
+            }
+        });
+        let reply = scope(&token, Some(sink), || s.execute("links.embed", &json!({"ids": ids})));
+        (reply, plates.get())
+    };
+    let all_plates = |renamed: bool| {
+        let (mut s, ids) = linked(renamed);
+        let (reply, plates) = embed(&mut s, ids, None);
+        let reply = reply.unwrap();
+        assert_eq!((&reply["embedded"], &reply["missing"]), (&json!(ids), &json!([])), "{reply}");
+        plates
+    };
+    let plates = all_plates(true);
+    assert!(plates > all_plates(false), "the plates are written again with the new name");
+
+    let (mut s, ids) = linked(true);
+    let before = s.doc().unwrap().doc.clone();
+    for at in 1..=plates {
+        let (reply, _) = embed(&mut s, ids, Some(at));
+        assert!(matches!(reply, Err(crate::EngineError::Cancelled)), "plate {at} of {plates}: {reply:?}");
+        assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc), "plate {at} of {plates}: the document changed");
+    }
+}
+
 #[test]
 fn automatic_psd_link_updates_and_embed_report_conflicting_swatches() {
     let dir = vectorcraft_testkit::TempDir::new("psd-auto-update-conflict");

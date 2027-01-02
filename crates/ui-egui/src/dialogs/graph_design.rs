@@ -958,6 +958,8 @@ mod tests {
         use crate::tests::panel_harness::Panel;
         use vectorcraft_doc::cmyk::with_image_room;
 
+        // A plug-in that another test installs or removes would make the preview again.
+        let _steady = vectorcraft_plugins::steady::steady_plugins();
         let (mut app, _) = app_with_design();
         let st = app.session.active_mut().unwrap();
         let doc = Arc::make_mut(&mut st.doc);

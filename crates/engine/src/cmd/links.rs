@@ -7547,12 +7547,15 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
                 done.extend(&g.ids);
                 reads.push((g.ids, read));
             }
+            // A cancel embeds nothing, also when it comes after the last file was read.
+            Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
             Err(e) => {
                 warnings.push(e.to_string());
                 missing.extend(g.ids);
             }
         }
     }
+    vectorcraft_doc::cancel::check()?;
     warnings.extend(spot_swatch_notes(&st.doc, reads.iter().map(|(_, read)| read)));
     warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
     warnings.extend(refused_color_notes(&doc, reads.iter().map(|(ids, read)| (ids.as_slice(), read))));

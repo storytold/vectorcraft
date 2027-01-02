@@ -649,7 +649,8 @@ impl ImagePolicies {
     /// notes, each once. Which profile their inks show through is left to [`Self::show_profiles`].
     /// Those of opacity masks hold amounts of coverage, so they are not given a profile that was
     /// assigned. With `untagged_rgb`, the RGB pixels without a profile, except those of opacity masks,
-    /// are read in the document's RGB space ([`RasterImage::untagged`]).
+    /// are read in the document's RGB space ([`RasterImage::untagged`]). Neither changes an image that
+    /// names sRGB as its space, whose colors the reader of a file without a profile converted.
     pub(crate) fn images_of<'a, N: Borrow<Node> + 'a>(
         &self,
         nodes: impl IntoIterator<Item = &'a N>,
@@ -670,6 +671,9 @@ impl ImagePolicies {
         let (mut made, mut notes) = (BTreeMap::new(), vec![]);
         for im in images {
             let Some(blob) = blobs.get(&im.key).filter(|_| !made.contains_key(&im.key)) else { continue };
+            if assigns && named_rgb_space(&blob.bytes) == Some(NamedSpace::Srgb) {
+                continue;
+            }
             let (key, blob, ppi) = (im.key.clone(), blob.clone(), super::ppi::resolution(&blob.bytes));
             let clip = image_clip(&blob).map(|path| (path, FillRule::EvenOdd));
             let untagged = untagged_rgb && rgb_icc(&blob.bytes).is_some_and(|icc| icc.is_empty());

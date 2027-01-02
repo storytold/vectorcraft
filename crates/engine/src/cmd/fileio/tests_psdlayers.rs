@@ -3779,6 +3779,81 @@ fn placing_untagged_psd_layers_keeps_rgb_numbers_in_the_documents_profile() {
     }
 }
 
+/// The Lab and Grayscale colors of fill layers are not numbers of an RGB file. Without a profile in the file, they stay
+/// the same colors in a document with another RGB space, placed or opened with that profile assigned: the image of
+/// such a fill names sRGB as its space, also beside a layer with the same pixels, and a shape has the color converted
+/// into the document's space. So does a merge with such a fill, unless its mask hides it. An RGB fill and the pixels of
+/// a layer have the file's numbers in the document's space.
+#[test]
+fn fills_in_other_colors_than_rgb_keep_them_in_a_file_without_a_profile() {
+    use super::tests_psdread::{near, tagged_png};
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::named_space::{NamedSpace, named_rgb_space};
+
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdlayers::fills_in_other_colors_than_rgb_keep_them_in_a_file_without_a_profile") {
+        return;
+    }
+    let fill = |title, values: &[(&[u8], f64)]| L { blocks: vec![(*b"SoCo", descriptor(values))], ..layer(title, [0; 4], [0; 4]) };
+    let gray: [(&[u8], f64); 1] = [(b"Gry ", 50.0)];
+    // L 87.8, a −79.3, b 81.0 is sRGB's green.
+    let lab: [(&[u8], f64); 3] = [(b"Lmnc", 87.8), (b"A   ", -79.3), (b"B   ", 81.0)];
+    let low = || layer("Low", [0, 0, 16, 16], [10, 20, 30, 255]);
+    let dodge = || L { blend: b"lddg", ..fill("Dodge", &gray) };
+    let hidden = L { mask: Some(([0, 0, 16, 16], 0, 0, vec![0; 256])), ..dodge() };
+    let apart = [
+        layer("Pixels", [0, 0, 16, 16], [128, 128, 128, 255]),
+        fill("Gray", &gray),
+        fill("Lab", &lab),
+        fill("Rgb", &CRIMSON),
+        shape_of("Lab shape", &lab),
+        shape_of("Rgb shape", &CRIMSON),
+    ];
+    let settings = cms::ColorSettings { rgb: cms::WIDE_GAMUT_RGB.into(), ..Default::default() };
+    let [r, g, b] = cms::Cms::new(&settings).unwrap().srgb_to_rgb([0.0, 1.0, 0.0]).map(|v| (v * 255.0).round() as u8);
+    let wide_green = [r, g, b, 255];
+    assert!(!near(wide_green, [0, 255, 0, 255], 20), "the space has other numbers for the color: {wide_green:?}");
+    // The numbers of each object, by how much they may differ, and whether an image has the document's profile.
+    let files = [
+        (
+            file(16, 16, &apart, 8, false, false),
+            vec![
+                ([128, 128, 128, 255], 0, Some(true)),
+                ([128, 128, 128, 255], 0, Some(false)),
+                ([0, 255, 0, 255], 8, Some(false)),
+                ([200, 40, 90, 255], 0, Some(true)),
+                (wide_green, 8, None),
+                ([200, 40, 90, 255], 1, None),
+            ],
+        ),
+        (file(16, 16, &[low(), dodge()], 8, false, false), vec![([138, 148, 158, 255], 1, Some(false))]),
+        (file(16, 16, &[low(), hidden], 8, false, false), vec![([10, 20, 30, 255], 0, Some(true))]),
+    ];
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    for (f, wanted) in &files {
+        let check = |how: &str, d: &vectorcraft_doc::Document, objects: &[std::sync::Arc<Node>]| {
+            assert_eq!(objects.len(), wanted.len(), "{how}");
+            for (n, (numbers, by, tagged)) in objects.iter().zip(wanted) {
+                let got = numbers_of(d, n);
+                assert!(near(got, *numbers, *by), "{how}, {}: {got:?}, not {numbers:?}", name(n));
+                let Some(tagged) = *tagged else { continue };
+                let blob = cmyk_blob(d, n);
+                assert!(tagged_png(blob).0.as_deref() == tagged.then_some(&*icc), "{how}, {}: the profile", name(n));
+                assert_eq!(named_rgb_space(&blob.bytes), (!tagged).then_some(NamedSpace::Srgb), "{how}, {}", name(n));
+            }
+        };
+        for rgb_policy in [cms::Policy::Off, cms::Policy::PreserveEmbedded, cms::Policy::Convert] {
+            cms::set_active(&cms::ColorSettings { rgb_policy, ..settings.clone() }).unwrap();
+            let (s, r) = place(f, json!({"layers": true}));
+            check(&format!("placed, {rgb_policy:?}"), &s.doc().unwrap().doc, placed(&s, &r.unwrap()).children().unwrap());
+        }
+        cms::set_active(&cms::ColorSettings::default()).unwrap();
+        let (s, _) = open(f, json!({"profileChoice": "assign", "assignProfile": cms::WIDE_GAMUT_RGB}));
+        let d = &s.doc().unwrap().doc;
+        let opened: Vec<_> = d.layers.iter().map(|l| l.children().unwrap()[0].clone()).collect();
+        check("opened", d, &opened);
+    }
+}
+
 /// A color outside sRGB in a file with another RGB profile can be inside a larger RGB space of the document.
 /// A solid color shape has it there under Preserve Embedded Profiles too: the numbers that Convert to
 /// Working Space gives the pixels of a layer with the same color.

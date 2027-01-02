@@ -1850,6 +1850,32 @@ fn lines_that_just_fit_are_all_there_when_they_go_lower() {
     }
 }
 
+/// The empty line after a forced line break just fits above the tip of a frame that narrows to a point. It stays when
+/// the lines are aligned (`VerticalAlign`) or go lower (`LayoutOptions::lines_lower`), which would take it past the tip,
+/// also when more text that does not fit follows it.
+#[test]
+fn an_empty_line_after_a_forced_break_stays_in_a_frame_that_narrows() {
+    let led = CharStyle { leading: Some(30.0), ..style(12.0) };
+    for (text, overflow) in [("One\u{2028}", false), ("One\u{2028}\nTwo", true)] {
+        let free = layout(db(), &area(text, led.clone(), Rect::new(0.0, 0.0, 300.0, 300.0), Justify::Left)).lines;
+        let bottom = free[1].baseline + free[1].descent;
+        assert_eq!(free[1].start, free[1].end, "{text:?}: the second line is empty");
+        let mut frame = kurbo::BezPath::new();
+        frame.move_to((0.0, 0.0));
+        for corner in [(300.0, 0.0), (300.0, bottom - 6.0), (150.0, bottom + 4.0), (0.0, bottom - 6.0)] {
+            frame.line_to(corner);
+        }
+        frame.close_path();
+        let mut t = area(text, led.clone(), Rect::new(0.0, 0.0, 300.0, 300.0), Justify::Left);
+        t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame) };
+        for (align, lower) in [(VerticalAlign::Top, 0.0), (VerticalAlign::Center, 1.0), (VerticalAlign::Bottom, 0.0), (VerticalAlign::Bottom, 1.0)] {
+            let l = layout_with(db(), &t, &LayoutOptions { lines_lower: (lower, 0.0), ..valign(align) });
+            let lines: Vec<_> = l.lines.iter().map(|li| (li.start, li.end)).collect();
+            assert_eq!((lines, l.overflow), (vec![(0, 6), (6, 6)], overflow), "{text:?}, {align:?}, {lower} lower");
+        }
+    }
+}
+
 /// Justified lines whose shares would take more space than a shortened frame has between them stay at
 /// least their leading apart, beside an object that text wraps around too.
 #[test]

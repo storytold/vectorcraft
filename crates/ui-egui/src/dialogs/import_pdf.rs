@@ -1783,6 +1783,8 @@ pub(super) mod tests {
     fn a_page_without_an_image_is_made_again() {
         use vectorcraft_doc::cmyk::with_image_room;
 
+        // A plug-in that another test installs or removes would make the picture again.
+        let _steady = vectorcraft_plugins::steady::steady_plugins();
         // The picture the dialog has at this hour.
         let shown = |app: &mut VectorcraftApp, jobs: bool, hour: u32| {
             let ctx = app.ui_ctx.clone().unwrap();

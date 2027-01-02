@@ -485,6 +485,20 @@ pub fn as_png(img: impl Into<image::DynamicImage>, icc: Option<Vec<u8>>, ppi: Op
     png_at_once(&img, icc, ppi)
 }
 
+/// [`as_png`] of sRGB colors `img` without an ICC profile, in a PNG that names sRGB as their space with an `sRGB` chunk
+/// ([`vectorcraft_doc::named_space::named_rgb_space`]).
+pub(crate) fn as_srgb_png(img: impl Into<image::DynamicImage>, ppi: Option<(f64, f64)>) -> Result<RasterImage> {
+    /// The signature and the `IHDR` chunk that every PNG starts with take this many bytes.
+    const HEADER_LEN: usize = 33;
+    /// The length of the chunk's data, its type, the perceptual rendering intent and the CRC.
+    const SRGB_CHUNK: [u8; 13] = *b"\0\0\0\x01sRGB\0\xAE\xCE\x1C\xE9";
+
+    let RasterImage { blob, width, height, .. } = as_png(img, None, ppi)?;
+    let mut png = std::sync::Arc::unwrap_or_clone(blob.bytes);
+    drop(png.splice(HEADER_LEN..HEADER_LEN, SRGB_CHUNK));
+    stored(png, "image/png", (width, height), ppi)
+}
+
 /// [`as_png`] with the pixels written in one piece, whatever the size of `img`.
 fn png_at_once(img: &image::DynamicImage, icc: Option<Vec<u8>>, ppi: Option<(f64, f64)>) -> Result<RasterImage> {
     use image::ImageEncoder as _;

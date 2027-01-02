@@ -46,7 +46,9 @@
 //! gray one has none ([`samples_profile`]). Merges, blend modes and adjustments work on the file's
 //! color numbers, whatever its profile, except where a fill whose color can't be converted into the
 //! profile is merged: what it is merged with is converted to sRGB first, and the image of the merge
-//! carries no profile.
+//! carries no profile. In an 8- or 16-bit RGB file without a profile, a fill's CMYK, Lab or Grayscale
+//! color keeps its sRGB numbers, and its image, and that of a merge with it, names sRGB as its space: a
+//! document that the file is placed in reads only the numbers of the other images in its own RGB space.
 //!
 //! Layers clipped to the layer below them are merged into it as one image (named after them all,
 //! joined with " + "), shown where the layer below has pixels. Layers clipped to an adjustment
@@ -129,7 +131,7 @@ use vectorcraft_doc::source::{Chunks, SPARE_MEMORY, SourceError, free_memory, ne
 use vectorcraft_doc::source_icc::{Scratch, neutral_srgb, rgba_in_srgb};
 use vectorcraft_doc::{Appearance, Document, ImageObject, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind, OpacityMask};
 
-use super::load::{RasterImage, as_png, stored};
+use super::load::{RasterImage, as_png, as_srgb_png, stored};
 use super::psdcomps::{LayerComp, UNREAD_SETTINGS, layer_settings};
 use super::psdread::{
     Header, Mode, Reader, Sample, TRUNCATED, Tagged, blank_sample, byte, cmyk_profile, end_sample, gray_image, ink_converter, ink_profile_note,
@@ -1161,8 +1163,8 @@ struct Canvas {
     width: usize,
     height: usize,
     px: Vec<[f32; 4]>,
-    /// Its colors are sRGB in a file whose other colors are numbers of its profile: a fill that
-    /// can't be converted into the profile ([`Builder::srgb_fill`]), or a merge with one.
+    /// Its colors are sRGB in a file whose other colors are numbers of its profile, or RGB numbers without
+    /// one: a fill that can't be converted into them ([`Builder::srgb_fill`]), or a merge with one.
     srgb: bool,
     /// The place of the canvas (its left, top, right and bottom) around its colors that are inks
     /// converted to RGB ([`Builder::drawn_from_inks`]), if it has any.
@@ -1784,13 +1786,24 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         if profile.kind == ProfileKind::Gray { [neutral_srgb(&shown); 3] } else { shown }
     }
 
-    /// A fill's color `paint` in the numbers of the file's profile, and `false`; its sRGB numbers,
-    /// and `true`, when it can't be converted into the profile. Without a profile, its sRGB numbers
-    /// and `false`.
+    /// Whether the file's pixels are RGB numbers that nothing says the colors of: it has no profile for
+    /// them. A document that the file is placed in reads them in its own RGB space
+    /// ([`super::psdread::untagged_rgb`]).
+    fn untagged_rgb(&self) -> bool {
+        self.profile.is_none() && matches!(self.h.mode, Mode::Rgb | Mode::Indexed) && self.h.depth != 32
+    }
+
+    /// A fill's color `paint` in the numbers of the file's pixels, and `false`; its sRGB numbers, and
+    /// `true`, when it can't be converted into them: into a profile that only converts out of its space,
+    /// or into RGB numbers without a profile ([`Self::untagged_rgb`]). The pixels of any other file
+    /// without a profile are sRGB.
     fn file_rgb(&self, paint: Paint) -> ([f32; 3], bool) {
         let (rgb, own) = self.numbers(paint);
-        if own || self.profile.is_none() {
+        if own {
             return (rgb, false);
+        }
+        if self.profile.is_none() {
+            return (rgb, self.untagged_rgb());
         }
         self.in_profile(rgb).map_or((rgb, true), |converted| (converted, false))
     }
@@ -3698,7 +3711,9 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
     /// (applying it, or making the opacity mask from it, says so).
     fn veil(&self, i: usize, bodies: &[&Body<'_>]) -> Result<Option<Gray>, String> {
         // An RGB profile converts every color from sRGB or none, a gray one only grays.
-        if self.profile.is_none() || (!self.gray_profile() && self.in_profile([1.0; 3]).is_some()) {
+        let takes_every_color =
+            if self.profile.is_none() { !self.untagged_rgb() } else { !self.gray_profile() && self.in_profile([1.0; 3]).is_some() };
+        if takes_every_color {
             return Ok(None);
         }
         let mut found = false;
@@ -3797,6 +3812,18 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         Ok(self.raster_node(name, left, top, raster))
     }
 
+    /// sRGB colors `img` ([`Self::srgb_fill`]) at `left`, `top` on the canvas as an image of the document
+    /// named `name`, without a profile. In a file of RGB numbers without a profile, the image names sRGB as
+    /// its space, which tells it from the images of those numbers.
+    fn srgb_node(&mut self, name: &str, left: i64, top: i64, img: RgbaImage) -> Result<Node, String> {
+        if !self.untagged_rgb() {
+            return self.png_node(name, left, top, img, None);
+        }
+        self.check_buffer((img.as_raw().len() as u64).saturating_mul(2))?;
+        let raster = as_srgb_png(img, self.ppi).map_err(|e| e.to_string())?;
+        Ok(self.raster_node(name, left, top, raster))
+    }
+
     /// Inks `img` at `left`, `top` on the canvas as a CMYK image of the document named `name`,
     /// carrying the file's CMYK ICC profile and resolution.
     fn ink_node(&mut self, name: &str, left: i64, top: i64, mut img: craft_image_codecs::Image) -> Result<Node, String> {
@@ -3872,11 +3899,8 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                             // Only final nodes count: merge trials draw through `image`, not `node`.
                             self.notes.rgb_inks += usize::from(limited);
                             self.notes.converted |= self.drawn_from_inks(*i)?;
-                            let image = if self.srgb_fill(*i)? {
-                                self.png_node(&u.name, left, top, img, None)
-                            } else {
-                                self.image_node(&u.name, left, top, img)
-                            };
+                            let image =
+                                if self.srgb_fill(*i)? { self.srgb_node(&u.name, left, top, img) } else { self.image_node(&u.name, left, top, img) };
                             vec![Arc::new(image?)]
                         }
                         None => return Ok(None),
@@ -3886,7 +3910,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             Body::Merged(c) => match c.to_image(|held| self.check_buffer(held))? {
                 Some((left, top, img)) => {
                     self.notes.converted |= c.inks.is_some();
-                    let image = if c.srgb { self.png_node(&u.name, left, top, img, None) } else { self.image_node(&u.name, left, top, img) };
+                    let image = if c.srgb { self.srgb_node(&u.name, left, top, img) } else { self.image_node(&u.name, left, top, img) };
                     vec![Arc::new(image?)]
                 }
                 None => return Ok(None),
@@ -3930,8 +3954,8 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             Content::Solid(Some(paint)) => {
                 let srgb = self.shown_rgb(paint);
                 let (numbers, foreign) = self.file_rgb(paint);
-                let own = matches!(self.h.mode, Mode::Rgb | Mode::Indexed) && !foreign;
-                (Color::from_display_rgb(srgb), own.then_some(ShapeColor::Rgb { numbers, srgb }))
+                let own = matches!(self.h.mode, Mode::Rgb | Mode::Indexed) && (!foreign || self.untagged_rgb());
+                (Color::from_display_rgb(srgb), own.then_some(ShapeColor::Rgb { numbers: (!foreign).then_some(numbers), srgb }))
             }
             _ => return Ok(None),
         };
@@ -4283,8 +4307,9 @@ pub struct ShapeColors {
 pub enum ShapeColor {
     /// A color of an RGB file.
     Rgb {
-        /// The numbers that an image of the color has in the file's profile, 0..1.
-        numbers: [f32; 3],
+        /// The numbers that an image of the color has in the file's profile, 0..1. In a file without a
+        /// profile, `None` for a color that isn't RGB, which has no numbers of the file's.
+        numbers: Option<[f32; 3]>,
         /// The color in sRGB, 0..1, for a path that the numbers can't be converted for.
         srgb: [f32; 3],
     },

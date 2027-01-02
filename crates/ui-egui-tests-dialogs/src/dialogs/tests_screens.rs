@@ -182,6 +182,8 @@ fn an_artboards_picture_without_an_image_is_made_again() {
     use crate::tests::panel_harness::Panel;
     use vectorcraft_doc::cmyk::with_image_room;
 
+    // A plug-in that another test installs or removes would make the picture again.
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let (mut app, _) = app(1, false);
     crate::testing::add_cmyk_photo(&mut app, [0, 211, 41, 83]);
     let mut panel = Panel::new(app, crate::testing::picks::dialogs);
