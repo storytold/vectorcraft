@@ -8991,6 +8991,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
  "pollster 1.0.1",
+ "proc-macro2",
  "raw-window-handle",
  "serde_json",
  "tempfile",

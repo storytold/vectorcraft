@@ -187,6 +187,8 @@ craft-svg = { workspace = true, features = ["tree-text"] }
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
 getrandom = { version = "0.4", features = ["std", "sys_rng"] }
 krilla = { workspace = true, features = ["simple-text"] }
+# xtask's craft-design-lint turns on `span-locations`.
+proc-macro2 = { version = "1", features = ["span-locations"] }
 toml = "1"
 vectorcraft-addons = { workspace = true, features = ["test-access"] }
 vectorcraft-affinity = { workspace = true, features = ["synth"] }
