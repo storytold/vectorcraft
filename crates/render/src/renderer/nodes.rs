@@ -11,6 +11,7 @@ use super::{
     blend_mode, brush_fx, effects, fill_rule, fx, group, holds_instance, holds_plugin_effect, images, kurbo, lru, mask_value, painted_items,
     plain_image, polygon_length, rects_overlap, shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
 };
+use crate::blobs::image_clip_area;
 use crate::changed::{SymbolReach, grown_by_widened, is_long_reach, members, widened_box};
 use crate::frame::{ArtInTypeGrid, FoundGrids, InlineSizes, MemberGrids, PlacedType, art_in_type_grid, art_in_view, text_snap};
 use crate::kept_paths::{self, KeptPath};
@@ -1920,11 +1921,15 @@ impl Renderer {
                         && !crate::node_checks::left_out(f.opts, f.doc, image)
                         && !self.is_around_isolated(f, image)
                         && !image.is_distorted_image()
-                        && plain_image(image, im, (!self.in_warp_run).then_some(&region.0))
+                        && let Some(area) = match (self.in_warp_run, n.extras().warp_piece) {
+                            (true, _) => plain_image(image, im, None).then(|| Cow::Borrowed(&*region)),
+                            (false, true) => plain_image(image, im, Some(&region.0)).then(|| Cow::Borrowed(&*region)),
+                            (false, false) => image_clip_area(image, im, &region, f.view),
+                        }
                     {
                         let im = f.doc.shown_image(image, im);
                         self.stacked = self.stack_of(f, image);
-                        self.draw_image_in(ctx, f, &im, Some(&region), images::frame_image_tint(f, image), image.extras());
+                        self.draw_image_in(ctx, f, &im, Some(&*area), images::frame_image_tint(f, image), image.extras());
                         self.in_warp_piece = outer_piece;
                         self.stats.drawn += 1;
                         return;

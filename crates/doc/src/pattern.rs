@@ -430,7 +430,15 @@ impl PatternDef {
     /// Offsets (pattern space) of every instance whose art touches `region` (pattern space), in
     /// paint order: the instances "in front" per [`Overlap`] come last.
     pub fn offsets_covering(&self, region: Rect) -> Vec<Vec2> {
-        let Some((boxes, ranges)) = self.covering_ranges(region) else {
+        self.offsets_reaching(region, None)
+    }
+    /// [`Self::offsets_covering`] with every instance whose `painted` box touches `region` too: the
+    /// box of all the art paints, in the art's coordinates, where effects can move or add to it. A
+    /// box that is not finite, or that would need more positions than the limit allows, adds none.
+    pub fn offsets_reaching(&self, region: Rect, painted: Option<Rect>) -> Vec<Vec2> {
+        let painted = painted.filter(Rect::is_finite);
+        let with_painted = painted.and_then(|b| self.ranges_reaching(region, Some(b)));
+        let Some((boxes, ranges)) = with_painted.or_else(|| self.covering_ranges(region)) else {
             return vec![];
         };
         let hits = |o: Vec2| {
@@ -467,6 +475,11 @@ impl PatternDef {
     /// tests against `region`, with the index ranges `(i0, i1, j0, j1)` it walks for each, or
     /// `None` where it places nothing.
     fn covering_ranges(&self, region: Rect) -> Option<(Vec<Rect>, Vec<IndexRange>)> {
+        self.ranges_reaching(region, None)
+    }
+    /// [`Self::covering_ranges`] with the `painted` box of [`Self::offsets_reaching`], where it is
+    /// not inside another box already.
+    fn ranges_reaching(&self, region: Rect, painted: Option<Rect>) -> Option<(Vec<Rect>, Vec<IndexRange>)> {
         let (w, h) = (self.width(), self.height());
         let origin = self.tile.origin().to_vec2();
         // An instance is counted where the box round its art and its tile reaches the region: the
@@ -476,18 +489,20 @@ impl PatternDef {
         // files come in thousands of points away) is counted where its own box or the tile
         // reaches the region, each apart: the box round both would count every position in
         // between, thousands of instances whose art lies far outside the region. There, what
-        // paints outside both boxes isn't counted.
+        // paints outside both boxes is counted by the `painted` box only.
         let tile = self.tile - origin;
-        let boxes = match self.art_bounds().map(|b| b - origin) {
+        let mut boxes = match self.art_bounds().map(|b| b - origin) {
             Some(art) if near(art, tile.inflate(w, h)) => vec![art.union(tile)],
             Some(art) => vec![art, tile],
             None => vec![tile],
         };
+        let painted = painted.map(|b| b - origin).filter(|b| !boxes.iter().any(|held| held.contains_rect(*b)));
+        boxes.extend(painted);
         let (sx, sy) = self.tile_type.steps(w, h);
         // Shifts of brick/hex rows or columns are < one tile.
         // A region whose tile indices do not fit in integers (or are not finite) gives none, as does
         // one with no positions, or whose walk would visit more than 250,000 positions for any box
-        // or for all boxes together (positions both boxes' ranges hold count once). Ranges are
+        // or for all boxes together (positions that several ranges hold count once). Ranges are
         // inclusive: `i0..=i1` is `i1 - i0 + 1` columns.
         let index = |v: f64| (v.abs() < 9.0e18).then_some(v as i64);
         let mut ranges: Vec<IndexRange> = Vec::with_capacity(boxes.len());
@@ -508,7 +523,12 @@ impl PatternDef {
             if i1 <= i0 || j1 <= j0 || ni.saturating_mul(nj) > 250_000 {
                 return None;
             }
-            let shared: i64 = ranges.iter().map(|r| span(i0.max(r.0), i1.min(r.1)).saturating_mul(span(j0.max(r.2), j1.min(r.3)))).sum();
+            let shared_with = |r: IndexRange| span(i0.max(r.0), i1.min(r.1)).saturating_mul(span(j0.max(r.2), j1.min(r.3)));
+            let shared = match ranges.as_slice() {
+                [a, b] => shared_with(*a) + shared_with(*b) - shared_with((a.0.max(b.0), a.1.min(b.1), a.2.max(b.2), a.3.min(b.3))),
+                [a] => shared_with(*a),
+                _ => 0,
+            };
             total = total.saturating_add(ni.saturating_mul(nj)).saturating_sub(shared);
             ranges.push((i0, i1, j0, j1));
         }
@@ -8188,6 +8208,44 @@ mod tests {
         let far = PatternDef { tile: near.tile, ..PatternDef::new("far", vec![sq(-1000.0, -1000.0, 10.0)]) };
         // 160,801 positions for each box, 231,001 for both together.
         assert_eq!(far.offsets_covering(Rect::new(0.0, 0.0, 3950.0, 3950.0)).len(), 225_025);
+    }
+
+    /// The box of what the art paints adds the instances that it touches the region from, in paint
+    /// order. One that is not finite, or too large to walk the positions of, adds none.
+    #[test]
+    fn the_painted_box_adds_the_instances_that_reach_the_region() {
+        let base = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        let region = Rect::new(1.0, 1.0, 9.0, 9.0);
+        let own = [Vec2::ZERO];
+        assert_eq!(base.offsets_covering(region), own);
+        let painted = Rect::new(20.0, 0.0, 30.0, 10.0);
+        let left = Vec2::new(-20.0, 0.0);
+        for (right_in_front, expected) in [(true, [left, Vec2::ZERO]), (false, [Vec2::ZERO, left])] {
+            let def = PatternDef { overlap: Overlap { right_in_front, bottom_in_front: true }, ..base.clone() };
+            assert_eq!(def.offsets_reaching(region, Some(painted)), expected, "right in front: {right_in_front}");
+        }
+        // The box is in the coordinates of the art, whose tile can start anywhere.
+        let shift = Vec2::new(300.0, -70.0);
+        let far = PatternDef { tile: base.tile + shift, ..PatternDef::new("p", vec![sq(300.0, -70.0, 10.0)]) };
+        let found = far.offsets_reaching(region, Some(painted + shift));
+        assert!(found.len() == 2 && found.contains(&left) && found.contains(&Vec2::ZERO), "{found:?}");
+        for refused in [Rect::new(-1e6, -1e6, 1e6, 1e6), Rect::new(0.0, 0.0, f64::INFINITY, 10.0), Rect::new(f64::NAN, 0.0, 10.0, 10.0)] {
+            assert_eq!(base.offsets_reaching(region, Some(refused)), own, "{refused:?}");
+        }
+    }
+
+    /// The positions that the ranges of three boxes share count once in the budget. A painted box
+    /// that takes the three past it adds no instances, and one that fits adds its own.
+    #[test]
+    fn positions_three_boxes_reach_count_once_in_the_budget() {
+        let near = PatternDef::new("near", vec![sq(0.0, 0.0, 10.0)]);
+        let far = PatternDef { tile: near.tile, ..PatternDef::new("far", vec![sq(-1000.0, -1000.0, 10.0)]) };
+        let region = Rect::new(0.0, 0.0, 3950.0, 3950.0);
+        let count = |x: f64, y: f64| far.offsets_reaching(region, Some(Rect::new(x, y, x + 10.0, y + 10.0))).len();
+        // 231,001 positions for the art and the tile, 256,051 with this box.
+        assert_eq!(count(500.0, -500.0), far.offsets_covering(region).len());
+        // 241,001 with this one.
+        assert!(count(-1000.0, 0.0) > far.offsets_covering(region).len());
     }
 
     /// The cap bounds the positions the walk visits, both ends of each range included: a region

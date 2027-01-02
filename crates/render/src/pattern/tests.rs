@@ -689,6 +689,46 @@ fn pattern_fill_is_periodic() {
     }
 }
 
+/// A tile shows the art that an effect moves into another tile, and the art of a symbol that lies
+/// there, as it shows the same art drawn there: on the page and in the swatch, for every tile type.
+#[test]
+fn a_tile_shows_art_that_lands_in_another_tile() {
+    let square = |x: f64| {
+        let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        Node::path(NodeId(900), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), red)
+    };
+    let half = 0.5;
+    let types =
+        [TileType::Grid, TileType::BrickByRow { offset: half }, TileType::BrickByColumn { offset: half }, TileType::HexByColumn, TileType::HexByRow];
+    for tile_type in types {
+        // One and a half tiles to the right, and farther than the tiles beside it.
+        for by in [30.0, 90.0] {
+            let doc = |art: Node| {
+                let mut d = doc_with_pattern(tile_type);
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Far".into(), art: Arc::new(square(by)) });
+                d.patterns[0].art = vec![Arc::new(art)];
+                d
+            };
+            let mut moved = square(0.0);
+            let params = serde_json::json!({"moveH": by});
+            moved.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            let instance = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Far".into(), xf: Affine::IDENTITY });
+            let drawn = doc(square(by));
+            let page = render(&drawn, 1.0);
+            let swatch = render_pattern_swatch(&drawn, "Checks", 20).unwrap();
+            let reds = |r: &Rendered| (0..r.height).flat_map(|y| (0..r.width).map(move |x| (x, y))).filter(|&(x, y)| is_red(r.pixel(x, y))).count();
+            assert!(reds(&page) > 1000 && reds(&swatch) > 20, "{tile_type:?}, {by} pt: the art drawn there shows");
+            for (name, art) in [("moved by an effect", moved), ("in a symbol", instance)] {
+                let d = doc(art);
+                let same =
+                    |a: &Rendered, b: &Rendered| a.pixels.len() == b.pixels.len() && a.pixels.iter().zip(&b.pixels).all(|(a, b)| a.abs_diff(*b) <= 3);
+                assert!(same(&render(&d, 1.0), &page), "{tile_type:?}, {by} pt, {name}: the page");
+                assert!(same(&render_pattern_swatch(&d, "Checks", 20).unwrap(), &swatch), "{tile_type:?}, {by} pt, {name}: the swatch");
+            }
+        }
+    }
+}
+
 #[test]
 fn pattern_fill_is_clipped_to_shape() {
     let mut d = doc_with_pattern(TileType::Grid);

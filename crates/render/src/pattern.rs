@@ -750,7 +750,10 @@ fn rasterize_as<T>(
     // Tile instances keep their source IDs. Reuse one lookup across all offsets of the tile.
     let source = tile.unseparated.and_then(|symbols| symbols.document().pattern(&def.name)).map(|p| crate::frame::SourceArt::members(&p.art));
     let ((), band_pixels) = r.record_band_pixels(|r| {
-        for o in def.offsets_covering(region) {
+        // What the art paints, with its effects, the art of its symbols and its placed files. It can
+        // lie in another tile than the art's own box.
+        let painted = def.art.iter().filter_map(|a| r.bounds_of(&symbols, a)).filter(Rect::is_finite).reduce(|a, b| a.union(b));
+        for o in def.offsets_reaching(region, painted) {
             let v = view * def.instance_xf(o);
             let frame = Frame {
                 mt: false,

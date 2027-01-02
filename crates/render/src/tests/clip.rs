@@ -42,6 +42,99 @@ fn with_effect(mut n: Node, id: &str, params: serde_json::Value) -> Node {
     n
 }
 
+/// A red image of `side` x `side` pixels, 60 pt wide and high with its top left corner at (60, 20),
+/// in a clip group for each of `clips`, the innermost first, all of it placed by `place`.
+fn clipped_image(side: u32, clips: &[Rect], place: Affine) -> Document {
+    let mut d = Document::new(180.0, 120.0);
+    let png = super::encoded(image::RgbImage::from_pixel(side, side, image::Rgb([255, 0, 0])).into(), image::ImageFormat::Png);
+    d.images.insert("red".into(), vectorcraft_doc::ImageBlob::new("image/png", png));
+    let im = vectorcraft_doc::ImageObject {
+        key: "red".into(),
+        width: side,
+        height: side,
+        xf: Affine::translate((60.0, 20.0)) * Affine::scale(60.0 / f64::from(side)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut art = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    for &clip in clips {
+        let children = vec![path(&mut d, rect(clip), FillRule::NonZero), Arc::new(art)];
+        art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+    }
+    art.transform(place, false);
+    d.insert(Some(d.layers[0].id), 0, art).unwrap();
+    d
+}
+
+fn over_white(d: &Document, anti_alias: AntiAlias) -> Rendered {
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), anti_alias, ..Default::default() };
+    Renderer::new().render(d, 180, 120, Affine::IDENTITY, &opts)
+}
+
+/// Upright, turned and slanted about the center of the image of [`clipped_image`].
+fn placements() -> [(&'static str, Affine); 3] {
+    let about = |a: Affine| Affine::translate((90.0, 50.0)) * a * Affine::translate((-90.0, -50.0));
+    [("upright", Affine::IDENTITY), ("turned", about(craft_geom::rotate_deg(30.0))), ("slanted", about(Affine::new([1.0, 0.0, 0.3, 1.0, 0.0, 0.0])))]
+}
+
+/// An image of few pixels, each many points wide, ends at its own edge where its clip reaches past
+/// it, alone in the clip group and in a clip group inside another.
+#[test]
+fn an_image_ends_at_its_edge_in_a_clip_that_reaches_past_it() {
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    // Past the image's left, top and bottom edges, and inside its right edge.
+    let clip = Rect::new(50.0, 10.0, 96.0, 90.0);
+    let around = Rect::new(45.0, 5.0, 130.0, 95.0);
+    let points = [
+        ((55.0, 50.0), WHITE, "left of the image"),
+        ((78.0, 15.0), WHITE, "above the image"),
+        ((78.0, 85.0), WHITE, "below the image"),
+        ((101.0, 50.0), WHITE, "right of the clip"),
+        ((65.0, 50.0), RED, "inside the left edge"),
+        ((91.0, 50.0), RED, "inside the clip's right edge"),
+        ((78.0, 25.0), RED, "inside the top edge"),
+        ((78.0, 75.0), RED, "inside the bottom edge"),
+    ];
+    for side in [1, 4] {
+        for (placed, place) in placements() {
+            for clips in [&[clip][..], &[clip, around][..]] {
+                let d = clipped_image(side, clips, place);
+                for anti_alias in [AntiAlias::Art, AntiAlias::None] {
+                    let img = over_white(&d, anti_alias);
+                    for ((x, y), color, at) in points {
+                        let p = place * Point::new(x, y);
+                        let case = format!("{side} px, {placed}, {} clips, {anti_alias:?}: {at}", clips.len());
+                        assert_eq!(img.pixel(p.x as u32, p.y as u32), color, "{case}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A clip that ends at the image's edge, or a little or far past it, leaves the image as it is
+/// without a clip: its edge gets no lighter.
+#[test]
+fn an_image_in_a_clip_that_holds_it_keeps_its_edge() {
+    for side in [1, 4] {
+        for (placed, place) in placements() {
+            // The edges lie between the pixels of the output.
+            let place = Affine::translate((0.3, 0.4)) * place;
+            let free = over_white(&clipped_image(side, &[], place), AntiAlias::Art);
+            assert_eq!(free.pixel(90, 50), [255, 0, 0, 255], "{side} px, {placed}: the image is drawn");
+            // How far the clip goes past the left and top edges, and past the right and bottom ones.
+            for (before, after) in [(0.0, 0.0), (2.0, 2.0), (12.0, 12.0), (0.0, 12.0), (12.0, 0.0)] {
+                let clip = Rect::new(60.0 - before, 20.0 - before, 120.0 + after, 80.0 + after);
+                let clipped = over_white(&clipped_image(side, &[clip], place), AntiAlias::Art);
+                let most = free.pixels.iter().zip(&clipped.pixels).map(|(a, b)| a.abs_diff(*b)).max();
+                assert!(most.is_some_and(|d| d <= 8), "{side} px, {placed}, {before} and {after} pt past the edges: {most:?}");
+            }
+        }
+    }
+}
+
 /// A clip group or clipping layer that draws nothing adds no space to an export, at any depth and beside
 /// art in a group with a shadow. An artboard over its frame alone has no art to fit.
 #[test]
