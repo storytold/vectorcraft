@@ -152,23 +152,15 @@ pub(crate) fn locate_tool(app: &mut VectorcraftApp, p: &Value) -> Result<Value, 
         Ok(found) => found,
         Err(reason) => return Ok(unavailable(tool, reason)),
     };
-    let tools_showed = panel_docking::visible(app, crate::toolbar::TOOLS);
     if found.target == Target::Tools {
         crate::toolbar::set_shown(app, true);
     }
     if let Some(panel) = &found.panel {
-        if found.location != "strip" && !panel_docking::panels_shown(app) {
+        if found.location == "strip" || panel_docking::panels_shown(app) || panel_docking::visible(app, panel) {
+            panel_docking::reveal_panel(app, panel)?;
+        } else {
             // Shift+Tab leaves the toolbar on the screen. Revealing it as a panel would bring back the hidden panels.
             panel_docking::expand_group(app, panel)?;
-        } else {
-            panel_docking::reveal_tool_panel(app, panel)?;
-        }
-    } else if found.target == Target::Tools {
-        if tools_showed {
-            panel_docking::reveal_tool_panel(app, crate::toolbar::TOOLS)?;
-        } else {
-            // `set_shown` is opening the panel. During a pass it opens at the end, and a second request would undo that.
-            panel_docking::expand_group(app, crate::toolbar::TOOLS)?;
         }
     }
     match found.target {

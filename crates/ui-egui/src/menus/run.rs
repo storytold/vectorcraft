@@ -1008,7 +1008,7 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "window.panels" => match app.ui_ctx.clone() {
             // Shift+Tab: hide or show the panels, leaving the toolbars and the Control bar.
             Some(ctx) => {
-                let hidden = craft::ui::shell::chrome_state(&ctx, egui::ViewportId::ROOT).panels_hidden;
+                let hidden = crate::panel_docking::chrome(app).panels_hidden;
                 request_chrome_toggle(&ctx, egui::ViewportId::ROOT, if hidden { ChromeToggle::ShowPanels } else { ChromeToggle::PanelsKeepTools });
                 crate::panel_docking::invalidate_visibility(app);
                 if !hidden {

@@ -49,11 +49,13 @@ pub(super) fn drag_owner(app: &VectorcraftApp) -> Owner {
 }
 
 /// The handles of the graphics mapped onto the first selected object, while the Materials page is
-/// open: each graphic's index, its face and where its center lands on the page, for the graphics
-/// whose face the viewer sees, and none while a geometry effect follows a selected object's 3D
-/// effect. The frame is built once for each revision of the document ([`super::Model::frames`]).
+/// open, also while Tab or Shift+Tab hides the panels: each graphic's index, its face and where its
+/// center lands on the page, for the graphics whose face the viewer sees, and none while a geometry
+/// effect follows a selected object's 3D effect. Shift+Tab closes the panel when it is in a flyout,
+/// and then no handles show. The frame is built once for each revision of the document
+/// ([`super::Model::frames`]).
 pub(super) fn graphic_handles(app: &mut VectorcraftApp) -> Option<Handles> {
-    if app.three_d.page != "materials" || !crate::panel_docking::visible(app, super::ID) {
+    if app.three_d.page != "materials" || app.ui.screen_mode >= 3 || !crate::panel_docking::showing(&app.ui, super::ID) {
         return None;
     }
     let st = app.session.active()?;
