@@ -1862,6 +1862,8 @@ struct SheetDriver {
     sheet: Cell<Option<DriverSheet>>,
     /// Whether Card's driver has listed its papers.
     listed: Cell<bool>,
+    /// How often Setup… was opened.
+    setups: Cell<usize>,
 }
 
 /// One printer, Card, whose driver lists US Letter, A4 and a CR80 card.
@@ -1891,6 +1893,7 @@ impl PrintService for SheetPrint {
     }
 
     fn setup(&mut self, _printer: Option<&str>) -> Result<DriverSheet, String> {
+        self.0.setups.set(self.0.setups.get() + 1);
         self.0.sheet.get().ok_or_else(|| "the driver did not answer".to_string())
     }
 }
@@ -1905,7 +1908,7 @@ fn driver_sheet(size: Option<(u32, u32)>, landscape: Option<bool>) -> DriverShee
 
 /// The Print dialog of [`SheetPrint`] on Letter, with its drivers; `listed` as [`SheetDriver::listed`].
 fn sheet_app(listed: bool) -> (VectorcraftApp, Rc<SheetDriver>) {
-    let driver = Rc::new(SheetDriver { sheet: Cell::new(Some(DriverSheet::default())), listed: Cell::new(listed) });
+    let driver = Rc::new(SheetDriver { sheet: Cell::new(Some(DriverSheet::default())), listed: Cell::new(listed), setups: Cell::new(0) });
     let services = Services { print: Some(Box::new(SheetPrint(driver.clone()))), ..Default::default() };
     let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
     app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
@@ -1937,6 +1940,54 @@ fn a_paper_chosen_in_setup_while_the_sizes_are_looked_up_is_kept() {
     pump(&mut app);
     pump(&mut app);
     assert_eq!(fields(&app)["media"], "letter");
+}
+
+/// Presses Setup… and runs the frames up to the one in which the driver's settings closed: the rows show what changed
+/// there in the next frame.
+fn press_setup(app: &mut VectorcraftApp, driver: &SheetDriver) {
+    let ctx = ctx(app);
+    crate::testing::app_frame(app, &ctx, Default::default());
+    let before = driver.setups.get();
+    let (click, _reply) = craft::automation::ControlRequest::new("ui.click", json!({"control": {"name": "Setup…"}}));
+    if let craft::automation::Reply::Done(r) = crate::control::handle(app, &ctx, &click) {
+        assert_eq!(r["ok"], true, "ui.click Setup…: {r}");
+    }
+    for _ in 0..4 {
+        if driver.setups.get() == before {
+            crate::testing::app_frame(app, &ctx, Default::default());
+        }
+    }
+    assert_eq!(driver.setups.get(), before + 1, "Setup… was opened");
+}
+
+/// A size or an orientation chosen in the rows after Setup… closed stays, and the rest of Setup…'s answer is shown.
+#[test]
+fn a_size_or_orientation_chosen_after_setup_stays() {
+    for (chosen, media, orientation) in [
+        (vec![], "a4", "landscape"),
+        (vec![("media", json!("printer:CR80"))], "printer:CR80", "landscape"),
+        (vec![("media", json!("custom")), ("width", json!(300.0)), ("height", json!(200.0))], "custom", "landscape"),
+        (vec![("orientation", json!("landscapeFlipped"))], "a4", "landscapeFlipped"),
+        (vec![("autoRotate", json!(true))], "a4", "portrait"),
+    ] {
+        let (mut app, driver) = sheet_app(true);
+        set(&mut app, "autoRotate", json!(false));
+        set(&mut app, "orientation", json!("portrait"));
+        driver.sheet.set(Some(driver_sheet(Some((210_000, 297_000)), Some(true))));
+        press_setup(&mut app, &driver);
+        assert_eq!(fields(&app)["media"], "letter", "the rows do not show the answer yet");
+        for (key, value) in &chosen {
+            set(&mut app, key, value.clone());
+        }
+        pump(&mut app);
+        pump(&mut app);
+        let shown = fields(&app);
+        assert_eq!((&shown["media"], &shown["orientation"]), (&json!(media), &json!(orientation)), "{chosen:?}");
+        if media == "custom" {
+            assert_eq!((shown["width"].as_f64(), shown["height"].as_f64()), (Some(300.0), Some(200.0)));
+        }
+        assert_eq!(shown["autoRotate"], chosen.iter().any(|(key, _)| *key == "autoRotate"), "{chosen:?}");
+    }
 }
 
 #[test]

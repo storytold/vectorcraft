@@ -263,8 +263,8 @@ pub fn fields_in(colors: ColorForm, params: &[Param], json: &Map<String, Value>)
     fields
 }
 
-/// The non-null values that [`fields_of`] leaves out, text matching a flag radio option that [`json_of`] would
-/// write as a boolean, and arrays on choice, radio, check box or integer rows.
+/// The non-null values that [`fields_of`] leaves out, any value but a boolean on a check box row, text matching a flag
+/// radio option that [`json_of`] would write as a boolean, and arrays on choice, radio or integer rows.
 pub(crate) fn unread_of(params: &[Param], json: &Map<String, Value>) -> Map<String, Value> {
     let read = fields_of(params, json);
     let is_unread = |key: &str, value: &Value| {
@@ -272,11 +272,11 @@ pub(crate) fn unread_of(params: &[Param], json: &Map<String, Value>) -> Map<Stri
         match value {
             Value::Null => false,
             _ if !read.contains(key) => true,
+            _ if matches!(row().map(|p| &p.kind), Some(ParamKind::Bool { .. })) => !value.is_boolean(),
             Value::String(id) => is_flag_id(row(), id),
-            Value::Array(_) => matches!(
-                row().map(|p| &p.kind),
-                Some(ParamKind::Choice { .. } | ParamKind::Radio { .. } | ParamKind::Bool { .. } | ParamKind::Int { .. })
-            ),
+            Value::Array(_) => {
+                matches!(row().map(|p| &p.kind), Some(ParamKind::Choice { .. } | ParamKind::Radio { .. } | ParamKind::Int { .. }))
+            }
             _ => false,
         }
     };
@@ -730,6 +730,25 @@ mod plugin_field_tests {
         json.insert("preserve".into(), json!(false));
         assert_eq!(Value::Object(unread_of(&params, &json)), json!({"size": "bad", "lossless": "false", "relative": [1, 0, 0]}));
         assert_eq!(fields_of(&params, &json).get("preserve"), Some(&FieldValue::Bool(false)));
+    }
+
+    /// A check box reads a bool. Text, a number, a list and an object are left as they were given.
+    #[test]
+    fn a_check_box_reads_no_value_but_a_bool() {
+        let params = [Param::new("box", "Box", ParamKind::bool(true))];
+        for (value, unread) in [
+            (json!(true), false),
+            (json!(false), false),
+            (Value::Null, false),
+            (json!("false"), true),
+            (json!(0), true),
+            (json!([true]), true),
+            (json!({"on": true}), true),
+        ] {
+            let json = Map::from_iter([("box".to_owned(), value.clone())]);
+            let left = if unread { json.clone() } else { Map::new() };
+            assert_eq!(unread_of(&params, &json), left, "{value}");
+        }
     }
 
     #[test]

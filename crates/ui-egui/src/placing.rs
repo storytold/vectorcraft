@@ -420,6 +420,12 @@ impl Placing {
         self.reads().filter(|p| !p.quiet)
     }
 
+    /// Whether files that answer the questions about an opened document's linked files are being read
+    /// ([`relink`] with something to do on Cancel). The next question is asked once they are in place.
+    pub(crate) fn answers_link_questions(&self) -> bool {
+        self.pending.iter().any(|p| p.relink && p.on_cancel.is_some())
+    }
+
     /// Is nothing being read?
     pub(crate) fn idle(&self) -> bool {
         self.pending.is_empty() && self.updates.is_empty()

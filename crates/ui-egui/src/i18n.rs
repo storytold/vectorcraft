@@ -946,7 +946,8 @@ fn lists_unread_kinds(english: &str) -> bool {
 /// Translates a list of [`UNREAD_KINDS`] and operators in backticks, whose entries are separated by `, ` and, before the
 /// last one, ` and `. A kind is shown by its `unread-kind` row, operators and the names of unknown parts stay as written; the entries are joined with
 /// the `variable-list-*` rows. `shortened` says that a count of further kinds follows the list, so all its entries join as
-/// those in the middle of a list do. `None` for a list with any other entry.
+/// those in the middle of a list do. A list with a kind that has no row in `lang` stays as written, so it does not mix two
+/// languages. `None` for a list with any other entry.
 fn unread_kinds(catalog: &I18n, lang: Lang, list: &str, shortened: bool) -> Option<String> {
     let mut entries = Vec::new();
     let mut end = "{0}, {1}";
@@ -963,6 +964,7 @@ fn unread_kinds(catalog: &I18n, lang: Lang, list: &str, shortened: bool) -> Opti
             after.strip_prefix(", ")?
         };
     }
+    let Some(entries) = entries.into_iter().collect::<Option<Vec<String>>>() else { return Some(list.to_string()) };
     if shortened {
         let row = catalog.get(lang, "variable-list-middle", "{0}, {1}").unwrap_or("{0}, {1}");
         return entries.into_iter().reduce(|list, entry| fmt_plain(row, &[("0", &list), ("1", &entry)]));
@@ -970,23 +972,24 @@ fn unread_kinds(catalog: &I18n, lang: Lang, list: &str, shortened: bool) -> Opti
     localized_list(catalog, lang, &entries, end)
 }
 
-/// The entry at the start of `list` in `lang`, and the text after it ([`unread_kinds`]).
-fn unread_kind<'a>(catalog: &I18n, lang: Lang, list: &'a str) -> Option<(String, &'a str)> {
-    let row = |name: &'static str| catalog.get(lang, UNREAD_KIND_CONTEXT, name).unwrap_or(name);
+/// The entry at the start of `list` in `lang`, `None` for a kind without a row, and the text after it ([`unread_kinds`]).
+fn unread_kind<'a>(catalog: &I18n, lang: Lang, list: &'a str) -> Option<(Option<String>, &'a str)> {
+    let row = |name: &'static str| catalog.get(lang, UNREAD_KIND_CONTEXT, name);
     if let Some(operator) = list.strip_prefix('`') {
         let (entry, after) = list.split_at(unread_kind_end(operator, "`")? + 1);
-        return Some((entry.to_string(), after));
+        return Some((Some(entry.to_string()), after));
     }
     for (entry, name) in [(UNKNOWN_OPERATORS, "ops"), (UNKNOWN_PART, "type")] {
         let (before, close) = entry.split_once(&format!("{{{name}}}"))?;
         if let Some(value) = list.strip_prefix(before) {
             let end = unread_kind_end(value, "`)")?;
-            return Some((fmt_plain(row(entry), &[(name, &value[..end - close.len()])]), &value[end..]));
+            let shown = row(entry).map(|row| fmt_plain(row, &[(name, &value[..end - close.len()])]));
+            return Some((shown, &value[end..]));
         }
     }
     UNREAD_KINDS.iter().find_map(|kind| {
         let after = list.strip_prefix(kind)?;
-        unread_kind_boundary(after).then(|| (row(kind).to_string(), after))
+        unread_kind_boundary(after).then(|| (row(kind).map(str::to_string), after))
     })
 }
 

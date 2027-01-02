@@ -136,7 +136,8 @@ pub(super) fn offer_open(app: &mut VectorcraftApp, name: &str, file: FileBytes<'
     if !asks(app, name, file.bytes(), p) {
         return false;
     }
-    let (name, bytes) = (name.to_string(), file.to_shared());
+    let Some(bytes) = super::import_opens::held_bytes(name, file) else { return false };
+    let name = name.to_string();
     ask_to_open(app, p, move |app, p| {
         crate::io::open_document_then(app, &name, (&bytes).into(), path.clone(), &p, Some(remembering(&p)))?;
         Ok(())

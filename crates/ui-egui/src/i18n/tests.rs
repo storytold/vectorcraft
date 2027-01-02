@@ -622,6 +622,10 @@ fn unread_art_messages_translate_the_kinds() {
     for (english, shown) in [
         ("it has placed files, which VectorCraft doesn't read from it yet", "Enthält Platzierte Dateien."),
         ("it has symbols, which VectorCraft doesn't read from it yet", "Enthält symbols."),
+        // The list stays in English when one of its kinds has no row, wherever that kind stands.
+        ("it has opacity masks and symbols, which VectorCraft doesn't read from it yet", "Enthält opacity masks and symbols."),
+        ("it has symbols, `Xx` and placed files, which VectorCraft doesn't read from it yet", "Enthält symbols, `Xx` and placed files."),
+        ("art VectorCraft can't read from the file yet is left out (opacity masks, symbols, 2 more)", "Ausgelassen: opacity masks, symbols + 2"),
         (
             "it has opacity masks without readable art and placed files, which VectorCraft doesn't read from it yet",
             "Enthält Masken ohne Grafik und Platzierte Dateien.",
@@ -1571,7 +1575,7 @@ fn undo_scan() -> UndoScan {
     UndoScan { labels: out, templates, formatted }
 }
 
-/// The sources of a crate's `src` directory, test modules and files and comments aside.
+/// The sources of a crate's `src` directory, without test modules and files, test functions and comments.
 fn undo_sources(dir: &std::path::Path) -> Vec<String> {
     let mut out = vec![];
     let mut stack = vec![dir.to_path_buf()];
@@ -1585,11 +1589,16 @@ fn undo_sources(dir: &std::path::Path) -> Vec<String> {
                 }
             } else if name.ends_with(".rs") && !name.starts_with("tests") && !name.ends_with("_tests.rs") {
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
-                out.push(without_comments(&without_test_modules(&text)));
+                out.push(production_code(&text));
             }
         }
     }
     out
+}
+
+/// `text`, the source of a file, without its test modules, its test functions and its comments.
+fn production_code(text: &str) -> String {
+    warnings::without_test_fns(&without_comments(&without_test_modules(text)))
 }
 
 /// `text` with each comment removed: a `//` comment, and a `/* … */` comment (nested ones
@@ -1752,6 +1761,23 @@ fn arguments(s: &str) -> Vec<&str> {
     out
 }
 
+/// `code` after the `<…>` it starts with, if any; empty when nothing closes it.
+fn after_generics(code: &str) -> &str {
+    if !code.starts_with('<') {
+        return code;
+    }
+    let mut depth = 0;
+    let close = code.char_indices().find(|&(n, c)| {
+        depth += match c {
+            '<' => 1,
+            '>' if !code[..n].ends_with('-') => -1,
+            _ => 0,
+        };
+        depth == 0
+    });
+    close.map_or("", |(n, _)| &code[n + 1..])
+}
+
 /// The functions defined in a source file, with their bodies.
 fn source_fns(file: usize, text: &str) -> Vec<SourceFn<'_>> {
     let mut out = vec![];
@@ -1761,23 +1787,8 @@ fn source_fns(file: usize, text: &str) -> Vec<SourceFn<'_>> {
         }
         let after = &text[at + 3..];
         let name_len = after.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(after.len());
-        let (name, mut rest) = after.split_at(name_len);
-        if rest.starts_with('<') {
-            let mut depth = 0;
-            let close = rest
-                .char_indices()
-                .find(|&(n, c)| {
-                    depth += match c {
-                        '<' => 1,
-                        '>' if !rest[..n].ends_with('-') => -1,
-                        _ => 0,
-                    };
-                    depth == 0
-                })
-                .map(|(n, _)| n);
-            rest = close.map_or("", |n| &rest[n + 1..]);
-        }
-        let Some(params) = rest.strip_prefix('(') else { continue };
+        let (name, rest) = after.split_at(name_len);
+        let Some(params) = after_generics(rest).strip_prefix('(') else { continue };
         let taken = arguments(params);
         let names: Vec<&str> = taken.iter().map(|p| p.split(':').next().unwrap_or("").trim().trim_start_matches("mut ").trim()).collect();
         let after_params = &params[top_level(params).1..];
@@ -1808,16 +1819,17 @@ fn marker_args(text: &str) -> Vec<&str> {
 
 /// The argument at `g`'s `label` position at each call of `g` in `text`.
 fn call_args<'a>(text: &'a str, g: &SourceFn) -> Vec<&'a str> {
-    g.label.map(|k| arguments_at(text, g, k)).unwrap_or_default()
+    g.label.map(|k| arguments_at(text, g, k).into_iter().map(|(_, argument)| argument).collect()).unwrap_or_default()
 }
 
-/// The argument at position `k` of each call of `g` in `text`.
-fn arguments_at<'a>(text: &'a str, g: &SourceFn, k: usize) -> Vec<&'a str> {
+/// The argument at position `k` of each call of `g` in `text`, with where the call starts. A call written in a literal
+/// counts too.
+fn arguments_at<'a>(text: &'a str, g: &SourceFn, k: usize) -> Vec<(usize, &'a str)> {
     let call = format!("{}(", g.name);
     text.match_indices(&call)
         .filter(|(at, _)| !text[..*at].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') && !text[..*at].ends_with("fn "))
         .filter(|(at, _)| text[..*at].ends_with('.') == g.method)
-        .filter_map(|(at, _)| arguments(&text[at + call.len()..]).get(k).copied())
+        .filter_map(|(at, _)| Some((at, *arguments(&text[at + call.len()..]).get(k)?)))
         .collect()
 }
 
@@ -2988,6 +3000,42 @@ fn run() -> Result<()> {
     assert_eq!(found, ["real error"]);
 }
 
+/// An error given as an `if` or a `match` has a message in each branch. The patterns of the `match`, and a status given the
+/// same way, are not errors.
+#[test]
+fn message_scan_reads_each_branch_of_an_error() {
+    let code = r#"
+fn send() -> Result<(), String> {
+    path().ok_or(if given { "the path is not a file" } else { "give a path" })?;
+    port().ok_or_else(|| match kind { Kind::Lpr => "the queue has no port".to_string(), _ => format!("no port for {kind}") })?;
+    other().map_err(|_| Error::Other(if wide { "the page is too wide".into() } else { "the page is too long".into() }))?;
+    Err(match last {
+        Some(e) => {
+            let level = "a level of the log";
+            log(level);
+            format!("cannot connect to {host}: {e}")
+        }
+        None if given => NO_ADDRESS.into(),
+        None => match name { "a host name" | "another name" => "the name is not known".into(), "the last name" => String::new(), _ => e.text() },
+    })
+}
+"#;
+    let consts = [("NO_ADDRESS".to_string(), vec!["the host has no addresses".to_string()])].into();
+    let found: std::collections::BTreeSet<String> = source_messages(code, &[], &consts).into_iter().collect();
+    let expected = [
+        "cannot connect to {host}: {e}",
+        "give a path",
+        "no port for {kind}",
+        "the host has no addresses",
+        "the name is not known",
+        "the page is too long",
+        "the page is too wide",
+        "the path is not a file",
+        "the queue has no port",
+    ];
+    assert_eq!(found.iter().collect::<Vec<_>>(), expected);
+}
+
 /// A bracket in a character literal among a `format!`'s arguments does not end them: the scan
 /// removes the arguments up to the `format!`'s own closing parenthesis.
 #[test]
@@ -3419,6 +3467,14 @@ fn message_scan_skips_test_modules_with_any_test_cfg() {
         assert_eq!(without_test_modules(&format!("{code}{test}fn d() {{}}\n{test}")), format!("{code}\nfn d() {{}}\n\n"), "{module}");
     }
     assert_eq!(without_test_modules(code), code);
+
+    // A module written in a raw string or a comment is text, also where it starts its line, and a real one after it goes.
+    let module = "#[cfg(test)]\nmod tests { fn c() {} }\n";
+    for (start, end) in [("const SAMPLE: &str = r#\"", "\"#;"), ("/*", "*/"), ("const SAMPLE: &str = \"", "\";")] {
+        let text = format!("{start}\n{module}{end}\n");
+        assert_eq!(without_test_modules(&text), text, "{start}");
+        assert_eq!(without_test_modules(&format!("{text}{module}fn d() {{}}\n")), format!("{text}\nfn d() {{}}\n"), "{text}");
+    }
 }
 
 /// The scan reads the refusals `script.run`'s `param(msg)` gives, and not the arguments of a type's
@@ -3609,6 +3665,9 @@ const MESSAGE_MARKERS: &[&str] = &[
     "#[error(",
     "Toast::own(",
 ];
+
+/// The [`MESSAGE_MARKERS`] before an error, whose message each branch of an `if` or a `match` can give ([`branch_values`]).
+const ERROR_VALUE_MARKERS: &[&str] = &["Error::other(", "Err(", "ok_or(", "ok_or_else(|| "];
 
 /// The calls whose first argument is a message with `{name}` places: `format!` and [`fmt`], by each path to it.
 const TEMPLATE_CALLS: [&str; 4] = ["format!(", "crate::i18n::fmt(", "i18n::fmt(", "fmt("];
@@ -3846,6 +3905,21 @@ fn source_messages(code: &str, helpers: &[(&str, usize)], consts: &std::collecti
     marked_source_messages(code, MESSAGE_MARKERS, helpers, consts)
 }
 
+/// The places where the text of the error `value` can start: in each branch when it is an `if` or a `match`, whose patterns
+/// are no values, else at `value` itself.
+fn branch_values(value: &str) -> Vec<&str> {
+    let value = value.trim_start();
+    if !["if ", "match "].iter().any(|branch| value.starts_with(branch)) {
+        return vec![value];
+    }
+    let is_pattern = |start: &str| {
+        let start = start.trim_start();
+        let literal = start.find('"').and_then(|quote| literal_at(start, quote)).filter(|&(at, ..)| at == 0);
+        literal.is_some_and(|(_, end, _)| ["=>", "|", "if "].iter().any(|next| start[end..].trim_start().starts_with(next)))
+    };
+    closure_returns(value).into_iter().filter(|start| !is_pattern(start)).collect()
+}
+
 /// [`source_messages`] with `markers` in place of [`MESSAGE_MARKERS`]. Without `Err(` among them,
 /// the messages of error variants and of `.map_err` are left out as well.
 fn marked_source_messages(
@@ -3862,7 +3936,14 @@ fn marked_source_messages(
         k > 0 && at < spans[k - 1].1
     };
     let code_matches = move |pat: &'static str| code.match_indices(pat).filter(move |&(at, _)| !in_literal(at));
-    let after_markers = markers.iter().flat_map(|marker| code_matches(marker).map(|(at, _)| (&code[at + marker.len()..], *marker == "#[error(")));
+    let after_markers = markers.iter().flat_map(|marker| {
+        let values = |(at, _): (usize, &str)| {
+            let rest = &code[at + marker.len()..];
+            if ERROR_VALUE_MARKERS.contains(marker) { branch_values(rest) } else { vec![rest] }
+        };
+        let values: Vec<_> = code_matches(marker).flat_map(values).collect();
+        values.into_iter().map(move |rest| (rest, *marker == "#[error("))
+    });
     let in_variants = ["Error::", "Fail::"].into_iter().flat_map(code_matches).filter_map(|(at, m)| {
         let rest = &code[at + m.len()..];
         let (variant, args) = rest.split_at(rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len()));
@@ -3901,6 +3982,7 @@ fn marked_source_messages(
     let mut out = vec![];
     let in_map_err = in_map_err.map(|rest| (rest, false));
     let in_handlers = in_handlers.map(|rest| (rest, false));
+    let in_variants = in_variants.flat_map(|(rest, format)| branch_values(rest).into_iter().map(move |rest| (rest, format)));
     let in_errors = in_variants.chain(in_map_err).chain(in_handlers).filter(|_| markers.contains(&"Err("));
     for (rest, takes_format) in after_markers.chain(in_errors).chain(in_status_locals).chain(in_helpers) {
         let rest = rest.trim_start();
@@ -4174,8 +4256,16 @@ fn without_test_modules(text: &str) -> String {
 
 /// Where the first inline test module in `text` starts, and where its `{` is.
 fn inline_test_module(text: &str) -> Option<(usize, usize)> {
+    // How far the literals and comments of `text` are skipped.
+    let mut code = 0;
     for (at, m) in text.match_indices("#[cfg(") {
+        while let Some(c) = text[code..].chars().next().filter(|_| code < at) {
+            code = text_end(text, code).unwrap_or(code + c.len_utf8());
+        }
         // Only an attribute at the start of its line counts, not one in a comment or a literal.
+        if code > at {
+            continue;
+        }
         let line = &text[text[..at].rfind('\n').map_or(0, |n| n + 1)..at];
         if !line.trim_start().is_empty() {
             continue;
@@ -4211,16 +4301,8 @@ fn after_attributes(item: &str) -> &str {
 fn block_end(text: &str, open: usize) -> usize {
     let (mut depth, mut i) = (0usize, open);
     while let Some(c) = text[i..].chars().next() {
-        if let Some(end) = (c == '"' || c == '\'').then(|| quoted_end(text, i)).flatten() {
+        if let Some(end) = text_end(text, i) {
             i = end;
-            continue;
-        }
-        if text[i..].starts_with("//") {
-            i = text[i..].find('\n').map_or(text.len(), |n| i + n);
-            continue;
-        }
-        if text[i..].starts_with("/*") {
-            i = block_comment_end(text, i);
             continue;
         }
         i += c.len_utf8();
@@ -4232,6 +4314,20 @@ fn block_end(text: &str, open: usize) -> usize {
         }
     }
     text.len()
+}
+
+/// Where the literal or the comment that starts at `text[at]` ends; `None` when none starts there.
+fn text_end(text: &str, at: usize) -> Option<usize> {
+    let rest = &text[at..];
+    if rest.starts_with(['"', '\'']) {
+        quoted_end(text, at)
+    } else if rest.starts_with("//") {
+        Some(rest.find('\n').map_or(text.len(), |n| at + n))
+    } else if rest.starts_with("/*") {
+        Some(block_comment_end(text, at))
+    } else {
+        None
+    }
 }
 
 /// The text of a string literal whose opening quote was just read, escapes resolved as Rust resolves

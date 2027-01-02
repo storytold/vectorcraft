@@ -1009,7 +1009,9 @@ fn offer_with(
     place: Option<&Value>,
     password_only: bool,
 ) -> bool {
-    question(name, file, place.is_some()).is_some_and(|question| ask(app, name, question, Held::Bytes(file.to_shared()), from, place, password_only))
+    let Some(question) = question(name, file, place.is_some()) else { return false };
+    let Some(bytes) = super::import_opens::held_bytes(name, file) else { return false };
+    ask(app, name, question, Held::Bytes(bytes), from, place, password_only)
 }
 
 /// Opens the dialog with `question` about the file `name` (`held`), as [`offer_with`] does.
