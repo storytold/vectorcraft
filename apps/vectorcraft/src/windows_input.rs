@@ -3,8 +3,8 @@
 //!
 //! winit's message hook gets every message of the UI thread, whichever window it is for, and each
 //! viewport's input is prepared on its own. [`InputWindows`] records which native window a viewport
-//! has, and keeps the Alt + keypad digits (`windows_alt_codes`) and the symbol-font characters
-//! (`windows_symbol_chars`) of each window apart, so a frame takes only what was typed in its own
+//! has, and keeps the Alt + keypad digits (`windows_alt_codes`) and the characters egui does not
+//! report (`windows_symbol_chars`) of each window apart, so a frame takes only what was typed in its own
 //! window. `windows_clipboard::Hooks` keeps the record as eframe creates and drops windows, and
 //! hands each frame its input.
 
@@ -20,7 +20,7 @@ use super::windows_symbol_chars::SymbolChars;
 pub(crate) struct Keyboard {
     /// The keypad digits typed with Alt held, which leave the frame.
     pub(crate) alt_codes: AltCodes,
-    /// The symbol-font characters, which go into the frame among its text and key presses.
+    /// The symbol-font characters and the emoji that come in two halves, which go into the frame among its text and key presses.
     pub(crate) symbols: SymbolChars,
 }
 
@@ -133,6 +133,26 @@ mod tests {
         assert_eq!(frame(&mut windows, ViewportId::ROOT, vec![digit.clone()]), std::slice::from_ref(&digit));
         assert_eq!(frame(&mut windows, floating, vec![digit, backspace.clone()]), [Event::Text("\u{F0E3}".into()), backspace]);
         assert!(frame(&mut windows, floating, vec![]).is_empty(), "nothing carries over to a later frame");
+    }
+
+    /// An emoji's halves join only within one window, and the second half asks for a frame of it.
+    #[test]
+    fn an_emojis_halves_join_in_their_own_window() {
+        const VK_PACKET: usize = 0xE7;
+        let floating = ViewportId::from_hash_of("floating");
+        let ctx = Context::default();
+        let mut windows = InputWindows::default();
+        windows.created(ViewportId::ROOT, 1);
+        windows.created(floating, 2);
+        assert!(windows.keyboard(floating, &ctx).is_some());
+        for (handle, unit) in [(2, 0xD83D), (1, 0xDE00), (2, 0xDE00)] {
+            assert!(!ctx.has_requested_repaint_for(&floating), "no character is whole yet");
+            windows.message(handle, WM_KEYDOWN, VK_PACKET, 0);
+            windows.message(handle, WM_CHAR, unit, 0);
+        }
+        assert!(ctx.has_requested_repaint_for(&floating));
+        assert!(frame(&mut windows, ViewportId::ROOT, vec![]).is_empty(), "the other window got a lone half");
+        assert_eq!(frame(&mut windows, floating, vec![]), [Event::Text("\u{1F600}".into())]);
     }
 
     /// A symbol posted before the window has had a frame, when there is no context to ask for one,

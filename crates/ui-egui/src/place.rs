@@ -1210,16 +1210,25 @@ impl WindowDropTarget<OsFiles> for UnderAlerts {
     }
 }
 
+/// Whether the OS holds files over the window of this input, or has dropped some on it.
+fn has_os_files(input: &egui::InputState) -> bool {
+    !input.raw.hovered_files.is_empty() || !input.raw.dropped_files.is_empty()
+}
+
 /// Records which viewport last saw OS hovered or dropped files and reports whether the running
 /// viewport should register its `OsFiles` target this pass. A viewport with raw OS files always
 /// claims ownership immediately (so real drops on `ROOT` are never skipped), while a viewport
-/// without raw OS files yields when another viewport owns the active OS drop.
+/// without raw OS files yields when another viewport owns the active OS drop. A floating panel's OS
+/// window takes its files itself and asks nothing here, so it is looked up: the pointer over it lies
+/// inside the main window's rect too, and a canvas below would take the file.
 pub(crate) fn os_drop_for_viewport(app: &mut VectorcraftApp, ctx: &egui::Context) -> bool {
     let vp = ctx.viewport_id();
-    let has_raw = ctx.input(|i| !i.raw.hovered_files.is_empty() || !i.raw.dropped_files.is_empty());
-    if has_raw {
+    if ctx.input(has_os_files) {
         app.canvas.windows.os_drop_viewport = Some(vp);
         return true;
+    }
+    if let Some(floating) = crate::panel_docking::os_window_with(app, ctx, has_os_files) {
+        app.canvas.windows.os_drop_viewport = Some(floating);
     }
     app.canvas.windows.os_drop_viewport.is_none_or(|owner| owner == vp)
 }

@@ -2498,6 +2498,12 @@ pub(crate) fn os_window_at(app: &VectorcraftApp, ctx: &egui::Context, pos: egui:
     WindowHost::of(ctx).covered_at(ctx.viewport_id(), pos)
 }
 
+/// The OS window of a floating window, other than the running one and the main one, whose input `is_match` accepts.
+pub(crate) fn os_window_with(app: &VectorcraftApp, ctx: &egui::Context, is_match: fn(&egui::InputState) -> bool) -> Option<egui::ViewportId> {
+    let others = [egui::ViewportId::ROOT, ctx.viewport_id()];
+    app.dock_rt.windows.iter().map(|(_, viewport)| *viewport).find(|viewport| !others.contains(viewport) && ctx.input_for(*viewport, is_match))
+}
+
 /// The floating window holding `panel` takes over the held primary press on the next pass, with the
 /// pointer at `grab` inside it: a panel floated out of a tool rail mid-drag follows the pointer and
 /// docks where the release lands.
@@ -2680,6 +2686,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
         let shift = ctx.input(|i| i.modifiers.shift);
         // The panel each drop landed on is not a target here: every dropped file opens, as before.
         let files = output.window_files.into_iter().flat_map(|drop| drop.files).collect();
+        app.canvas.windows.os_drop_viewport = None;
         crate::place::os_drop(app, files, crate::place::DropSpot::Unknown, shift);
     }
     if output.float_space.is_some() {
