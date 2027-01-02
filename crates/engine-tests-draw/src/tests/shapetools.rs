@@ -994,8 +994,8 @@ fn action_studio_links_a_batch_by_what_a_removal_leaves_selected() {
     }
 }
 
-/// A batch follows the objects that `select.remove` leaves when it opens a group, and a Blob Brush step that merges
-/// only with the selection links to the stroke when the stroke alone is left.
+/// A batch follows the objects that `select.remove` or a toggle of anchors leaves when it opens a group, and a Blob
+/// Brush step that merges only with the selection links to the stroke when the stroke alone is left.
 #[test]
 fn action_studio_links_a_batch_by_what_an_opened_group_leaves_selected() {
     #[derive(Clone, Copy)]
@@ -1016,6 +1016,8 @@ fn action_studio_links_a_batch_by_what_an_opened_group_leaves_selected() {
         (&[("select.set", &[Group]), ("select.remove", &[Sibling]), ("select.remove", &[Group])], true, true),
         (&[("select.set", &[Group]), ("select.remove", &[Sibling, Group])], true, true),
         (&[("select.set", &[Group]), ("select.remove", &[Stroke]), ("select.remove", &[Group])], false, false),
+        // A toggle of the sibling's anchors opens the group too, and leaves the sibling partly selected.
+        (&[("select.set", &[Group]), ("select.anchors", &[Sibling]), ("select.remove", &[Group])], true, false),
         (&[("select.set", &[Group, Seed]), ("select.remove", &[Sibling]), ("select.toggle", &[Stroke])], false, false),
         (&[("select.set", &[Stroke, Seed]), ("select.remove", &[Seed])], true, true),
         (&[("select.set", &[Stroke, Seed]), ("select.toggle", &[Seed])], true, true),
@@ -1063,6 +1065,7 @@ fn action_studio_links_a_batch_by_what_an_opened_group_leaves_selected() {
                     let params = match command {
                         "select.all" => json!({}),
                         "object.move" => json!({"ids": ids, "dx": 0, "dy": 50, "copy": true}),
+                        "select.anchors" => json!({"id": ids[0], "anchors": [[0, 0]], "mode": "toggle"}),
                         _ => json!({"ids": ids}),
                     };
                     json!({"command": command, "params": params})

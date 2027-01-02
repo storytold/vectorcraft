@@ -2201,6 +2201,19 @@ pub fn check_paste(id: &str, p: &Value) -> Result<()> {
     super::clipboard::check_paste_answers(p, id)
 }
 
+/// Detaches the connectors among the pasted `ids` from the compound paths of `gone`, whose paths went into
+/// another compound path.
+fn detach_pasted_connectors(d: &mut Document, ids: &[NodeId], gone: &std::collections::HashSet<NodeId>) {
+    if gone.is_empty() {
+        return;
+    }
+    for id in ids {
+        if let Some(n) = d.node_mut(*id) {
+            n.detach_connectors_from(gone);
+        }
+    }
+}
+
 /// Insert clipboard resources atomically in the active editable context using the requested placement mode.
 fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, choices: &SwatchChoices) -> Result<Value> {
     let off = s.prefs.paste_offset;
@@ -2333,6 +2346,8 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         // Objects pasted into each parent so far (keeps their order in front and back pastes).
         let mut placed: BTreeMap<Option<NodeId>, usize> = BTreeMap::new();
         let mut new_ids = vec![];
+        // The pasted compound paths whose paths went into another compound path without them.
+        let mut dissolved = std::collections::HashSet::new();
         let parts: Vec<Arc<Node>> = clip.nodes.iter().cloned().map(Arc::new).collect();
         for xf in placements {
             let mut frames = HashMap::new();
@@ -2379,6 +2394,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                     // A compound path draws its hidden members too, so hidden art goes beside it and stays hidden.
                     match c.kind {
                         NodeKind::Compound { children, .. } if c.visible => {
+                            dissolved.insert(c.id);
                             *placed.entry(par).or_default() += children.len();
                             for (offset, child) in children.into_iter().enumerate() {
                                 let mut child_node = Arc::unwrap_or_clone(child);
@@ -2430,6 +2446,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
             }
             d.text_threads.extend(copied_threads(&clip.text_threads, &frames));
         }
+        detach_pasted_connectors(d, &new_ids, &dissolved);
         limit_pasted(d, clip, placed.keys().copied().flatten(), &mut new_ids, &mut imported.warnings)?;
         super::intertwine::check_placed(d, &new_ids, mode.label())?;
         let mut masks = TransformedMasks::default();
@@ -2908,8 +2925,21 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let roots = selected_roots(s)?;
     let dx = number_or(p, "dx", 0.0, "edit.duplicate")?;
     let dy = number_or(p, "dy", 0.0, "edit.duplicate")?;
+    check_copies(&s.doc()?.doc, &roots)?;
     let ids = s.edit("Duplicate", |d, sel| duplicate_in(d, sel, &roots, Affine::translate((dx, dy))))?;
     Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }))
+}
+
+/// An error when copies of `roots` would copy the opacity masks they share into too many objects
+/// ([`super::object::check_shared_masks`]). [`copy_beside`] checks this too, but a command checks it before its
+/// edit, which ends typing in progress even when it then fails.
+pub(crate) fn check_copies(d: &Document, roots: &[NodeId]) -> Result<()> {
+    check_copies_at(d, roots, &d.index_paths(roots.iter().copied()))
+}
+
+/// [`check_copies`] with the `paths` of `roots` ([`Document::index_paths`]).
+fn check_copies_at(d: &Document, roots: &[NodeId], paths: &IdMap<Vec<usize>>) -> Result<()> {
+    super::object::check_shared_masks(roots.iter().filter_map(|id| paths.get(id)).filter_map(|p| d.node_at(p)))
 }
 
 /// Duplicate `roots` directly above each original, transform the copies, select them
@@ -2954,7 +2984,7 @@ pub(crate) fn copy_beside(
     mut change: impl FnMut(&mut Document, &Node, &mut Node),
 ) -> Result<Vec<NodeId>> {
     let paths = d.index_paths(roots.iter().copied());
-    super::object::check_shared_masks(roots.iter().filter_map(|id| paths.get(id)).filter_map(|p| d.node_at(p)))?;
+    check_copies_at(d, roots, &paths)?;
     let mut found: Vec<_> = roots.iter().filter_map(|id| paths.get(id)).collect();
     found.sort_unstable();
     let twice = found.windows(2).any(|w| w[1] == w[0]);

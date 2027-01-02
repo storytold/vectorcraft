@@ -1064,7 +1064,7 @@ fn run_steps(
             && let Some(live) = live.as_deref_mut()
         {
             if links_steps {
-                live.made.extend(s.step_made_type(&step_art, live.commands.len()));
+                s.note_step_type(&mut live.made, (&id, &c["params"]), &step_art, live.commands.len());
             }
             live.commands.push(recorded_batch_step(&c, origin));
         }

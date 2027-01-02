@@ -11,7 +11,7 @@ use vectorcraft_doc::connector::Route;
 use vectorcraft_doc::pattern::{add_pattern, pattern_paint};
 use vectorcraft_doc::{Appearance, Effect, Node, NodeId, NodeKind, OpacityMask, PatternDef, Symbol};
 
-use super::placed_connectors::{anchors, attached, close, connect, connectors, linked_nodes, square};
+use super::placed_connectors::{anchors, attached, close, connect, connectors, linked_nodes, moved_right, square};
 use super::stored_connectors::{add_joints, assert_follows, assert_joined, assert_slanted, linked_objects};
 use crate::Session;
 use crate::tests_links::session;
@@ -176,22 +176,59 @@ fn replacement_scaled_to_bounds_keeps_the_curved_connector_handles() {
     }
 }
 
-/// The squares are pixel-aligned and the connector is not. The move of the copy is no whole number of
-/// points, so the squares snap, and the connector follows them.
+/// Puts a copy of two squares and their connector in the place of `target` → the copy. The squares are pixel-aligned
+/// and the connector is not. The move of the copy is no whole number of points, so the squares snap.
+fn replaced_on_the_pixel_grid(s: &mut Session, target: NodeId, [a, b, wire]: [NodeId; 3]) -> NodeId {
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [a, b, wire]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [target, group]})).unwrap();
+    let replaced = ids_of(&s.execute("addon.arrange.replace", &json!({})).unwrap());
+    assert_eq!(replaced.len(), 1);
+    replaced[0]
+}
+
+/// A connector whose stroke has a fitted gradient swatch follows squares that snap to the pixel grid, and its
+/// gradient fits it there and after a square moves.
+#[test]
+fn a_replacement_that_snaps_to_the_pixel_grid_keeps_the_gradient_of_its_connector_fitted() {
+    let mut s = session();
+    let target = square(&mut s, 440.4, 310.4);
+    let linked = linked_objects(&mut s);
+    let glow = json!({"kind": "radial", "start": [0, 0], "end": [50, 0], "aspect": 50,
+        "stops": [{"offset": 0, "color": "#3080ff"}, {"offset": 1, "color": "#ffffff"}]});
+    s.execute("swatch.new", &json!({"name": "Glow", "gradient": glow})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [linked[2]], "swatch": "Glow"})).unwrap();
+    let copy = replaced_on_the_pixel_grid(&mut s, target, linked);
+    let (wire, [start, _]) = attached(&s, copy);
+
+    // The distances of the gradient's center and radius from those that fit the stroke, and the middle of the path.
+    let off = |s: &Session| {
+        let n = s.doc().unwrap().doc.node(wire).unwrap();
+        let bounds = n.geometric_bounds().unwrap();
+        let Paint::Gradient(g) = n.appearance.stroke_paint() else { panic!("a gradient stroke") };
+        assert_eq!(g.swatch.as_deref(), Some("Glow"));
+        let geom = g.geom.expect("a placed gradient");
+        let radius = (bounds.width().max(bounds.height()) + n.appearance.stroke_width()) / 2.0;
+        (geom.start.distance(bounds.center()), (geom.length() - radius).abs(), bounds.center())
+    };
+    let (center, radius, before) = off(&s);
+    assert!(center < 1e-6 && radius < 1e-6, "after the snap: {center} and {radius}");
+    moved_right(&mut s, start, 5.0);
+    let (center, radius, after) = off(&s);
+    assert!((after.x - before.x - 2.5).abs() < 1e-6, "the connector follows the square: {before:?}, {after:?}");
+    assert!(center < 1e-6 && radius < 1e-6, "after the move: {center} and {radius}");
+}
+
 #[test]
 fn a_replacement_that_snaps_to_the_pixel_grid_keeps_its_connector_attached() {
     let mut s = session();
     let target = square(&mut s, 440.4, 310.4);
     let [a, b, wire] = linked_objects(&mut s);
-    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
-    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
-    s.execute("select.set", &json!({"ids": [a, b, wire]})).unwrap();
-    let group = s.execute("object.group", &json!({})).unwrap()["id"].clone();
-    s.execute("select.set", &json!({"ids": [target, group]})).unwrap();
-    let replaced = ids_of(&s.execute("addon.arrange.replace", &json!({})).unwrap());
-    assert_eq!(replaced.len(), 1);
+    let copy = replaced_on_the_pixel_grid(&mut s, target, [a, b, wire]);
 
-    let found = attachments(&s, replaced[0]);
+    let found = attachments(&s, copy);
     let [[Some(start), Some(end)]] = found[..] else { panic!("one connector with both ends attached: {found:?}") };
     let doc = &s.doc().unwrap().doc;
     for (copy, original) in [(start, a), (end, b)] {

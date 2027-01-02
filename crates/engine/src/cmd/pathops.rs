@@ -2530,10 +2530,6 @@ fn trap_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
     let all_isolated = |st: &crate::DocState, ids: &[NodeId]| ids.iter().all(|id| vectorcraft_tools::in_isolation(&st.doc, st.isolation, *id));
     let inside_isolation = all_isolated(s.doc()?, &roots);
     let ids = s.edit(TRAP_LABEL, |d, sel| {
-        // The regions of the clip groups that cut the shapes are checked in [`trap::TrapArt::scopes`].
-        if roots.iter().any(|id| d.node(*id).is_some_and(|n| holds_uncombined(d, n, false))) {
-            return Err(too_complex(TRAP_LABEL));
-        }
         let art = trap::TrapArt::of(d, &roots)?;
         let scopes = art.scopes(d)?;
         if scopes.iter().all(|s| s.sources.is_empty()) && roots.iter().any(|id| d.node(*id).is_some_and(|n| effect_leaves_nothing(d, n))) {
@@ -3195,7 +3191,8 @@ pub(super) fn is_no_stroked_paths(e: &EngineError) -> bool {
 pub(crate) type StaysStroked<'a> = &'a mut dyn FnMut(&Document, &Node) -> bool;
 
 /// Outline the strokes of every path under `root` in place: → (the id now standing for `root`,
-/// how many paths changed). A path that `stays` picks keeps its strokes. A compound shape with a stroke
+/// how many paths changed). `keeps` tells for some paths whether they keep their strokes. Of the others, one that
+/// `stays` picks keeps them. A compound shape with a stroke
 /// counts as the path of its area, which takes its place; its members paint nothing themselves, so
 /// their strokes stay as they are.
 /// Fails when a stroke is too complex to outline or a stroked path's geometry effect could not be
@@ -3205,6 +3202,7 @@ pub(crate) fn outline_strokes_under(
     d: &mut Document,
     brushes: &[vectorcraft_brush::Brush],
     root: NodeId,
+    keeps: &HashMap<NodeId, bool>,
     stays: StaysStroked,
 ) -> Result<(NodeId, usize)> {
     let mut objects = vec![];
@@ -3216,6 +3214,11 @@ pub(crate) fn outline_strokes_under(
         if matches!(l.kind, NodeKind::Text(_)) || (l.is_compound_shape() && !stroked()) {
             return Ok(None);
         }
+        // The area of a compound shape that keeps its strokes can be too complex to make.
+        let known = keeps.get(&l.id).copied();
+        if known == Some(true) {
+            return Ok(None);
+        }
         let incomplete = |_| EngineError::Other(OUTLINE_EFFECT_INCOMPLETE.into());
         // The members' effects shape the area.
         let area = if l.is_compound_shape() {
@@ -3223,7 +3226,7 @@ pub(crate) fn outline_strokes_under(
         } else {
             None
         };
-        if stays(d, area.as_ref().unwrap_or(l)) {
+        if known.is_none() && stays(d, area.as_ref().unwrap_or(l)) {
             return Ok(None);
         }
         vectorcraft_render::effects::try_whole_effects(|| match &area {
@@ -3345,7 +3348,7 @@ fn outline_roots(s: &mut Session, roots: &[NodeId], stays: StaysStroked, left: &
         let mut new_sel = vec![];
         let mut changed = 0;
         for root in roots {
-            let (id, n) = outline_strokes_under(d, &brushes, *root, &mut |d, l| keeps.get(&l.id).copied().unwrap_or_else(|| stays(d, l)))?;
+            let (id, n) = outline_strokes_under(d, &brushes, *root, &keeps, stays)?;
             new_sel.push(id);
             changed += n;
         }
@@ -4176,6 +4179,46 @@ mod unite_tests {
                 assert!(Arc::ptr_eq(&before, &s.doc().unwrap().doc), "{command} {ids:?}");
             }
         }
+    }
+
+    /// Outline Stroke does not make the area of a compound shape that is known to keep its strokes, so one too complex
+    /// to combine does not stop it.
+    #[test]
+    fn a_compound_shape_that_keeps_its_strokes_is_not_combined() {
+        let (mut s, [_, shape, _]) = session_with_bars_too_complex_to_combine();
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(shape).unwrap().appearance = Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 2.0).into();
+        let before = doc.node(shape).unwrap().clone();
+        let mut outline = |keeps: HashMap<NodeId, bool>| outline_strokes_under(doc, &[], shape, &keeps, &mut |_, _| false).ok();
+        assert_eq!(outline(HashMap::new()), None, "the area cannot be made");
+        assert_eq!(outline(HashMap::from([(shape, true)])), Some((shape, 0)));
+        assert_eq!(doc.node(shape), Some(&before));
+    }
+
+    /// The source shapes of a Shaper Group are not drawn, so Trap works on the shapes selected with them also when
+    /// those sources are too complex to combine.
+    #[test]
+    fn trap_leaves_out_the_source_shapes_of_a_shaper_group_that_are_too_complex_to_combine() {
+        use vectorcraft_color::Color;
+
+        let (mut s, [_, shape, black]) = session_with_bars_too_complex_to_combine();
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let (source, face) = (doc.alloc_id(), doc.alloc_id());
+        let selected = json!({"ids": [source, face, black]});
+        let yellow = Appearance::basic(Paint::solid(Color::Cmyk { c: 0.0, m: 0.0, y: 1.0, k: 0.0 }), Paint::None, 0.0);
+        let face = Node::path(face, craft_geom::shapes::rectangle(Rect::new(60.0, 0.0, 80.0, 20.0)), yellow);
+        let shaper = doc.node_mut(shape).unwrap();
+        let mut source = Node::group(source, std::mem::take(shaper.children_mut().unwrap()));
+        source.extras_mut().compound_shape = true;
+        *shaper.children_mut().unwrap() = vec![Arc::new(source), Arc::new(face)];
+        shaper.extras_mut().compound_shape = false;
+        s.execute("select.set", &selected).unwrap();
+        let error = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).unwrap_err();
+        assert_eq!(error.to_string(), format!("Trap: {}", po::PathOpsError::TooComplex), "a plain group");
+
+        Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(shape).unwrap().extras_mut().shaper = Some(Box::default());
+        let made = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).unwrap();
+        assert!(s.doc().unwrap().doc.node(NodeId(made["ids"][0].as_u64().unwrap())).is_some());
     }
 
     /// Traps between the objects of one clip group go inside it, where its clipping path clips them,

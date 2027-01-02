@@ -142,6 +142,29 @@ fn an_older_envelope_in_a_turned_key_gets_no_axes_from_a_move_or_a_stretch() {
     assert_eq!((corners, axes), (None, None));
 }
 
+/// Set Bounds with Use Preview Bounds gives an older envelope in a slanted key the drawn width it asks for. The
+/// stretch brings the sides of the box so near the page's axes that corners found along the page would change places.
+#[test]
+fn set_bounds_measures_an_older_envelope_with_the_corners_that_the_edit_keeps() {
+    let mut s = session();
+    let start = rect(&mut s, (50.0, 50.0), (20.0, 20.0));
+    // Three corners of its box, so the drawn width depends on which corners the contents go to.
+    let art = id_of(&s.execute("path.create", &json!({"d": "M220 240 L280 240 C260 245 240 255 220 260 Z"})).unwrap());
+    let top = rect(&mut s, (250.0, 250.0), (60.0, 20.0));
+    s.execute("select.set", &json!({"ids": [art.0, top.0]})).unwrap();
+    let e = id_of(&s.execute("object.envelope.makeWithTopObject", &json!({})).unwrap());
+    make_older(&mut s, e);
+    blend_round(&mut s, (start, Point::new(50.0, 50.0)), (e, Point::new(250.0, 250.0)), &[Point::new(200.0, 50.0)]);
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [e.0]})).unwrap();
+    let width = 6.0 * s.selection_page_bounds().unwrap().width();
+    let p = json!({"width": width, "reference": 4, "basis": "page", "drawn": true});
+    s.execute("object.setBounds", &p).unwrap();
+    assert!(has_corner_axes(&stored(&s, e)));
+    let got = s.selection_page_bounds().unwrap().width();
+    assert!((got - width).abs() < 0.01, "{got}, not {width}");
+}
+
 /// Whether the top object envelope has corner axes.
 fn has_corner_axes(n: &Node) -> bool {
     let NodeKind::Envelope { kind, .. } = &n.kind else { panic!("expected an envelope") };

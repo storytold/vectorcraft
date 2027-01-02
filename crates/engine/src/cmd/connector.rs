@@ -711,6 +711,78 @@ mod tests {
         s.doc().unwrap().doc.node(id).and_then(|n| n.extras().connector)
     }
 
+    /// A curved connector from the right port of `left` to the left port of `right`.
+    fn curve_between(s: &mut Session, left: NodeId, right: NodeId) -> NodeId {
+        let ends = json!({"start": {"object": left.0, "port": "right"}, "end": {"object": right.0, "port": "left"}, "route": "curved"});
+        NodeId(s.execute(CREATE, &ends).unwrap()["id"].as_u64().unwrap())
+    }
+
+    /// Replace with Top Object stretches a connector's curve with the boxes it joins, and keeps the stretched curve
+    /// when the boxes are pixel-aligned and snap after that.
+    #[test]
+    fn a_replacement_that_snaps_to_pixels_keeps_the_stretched_curve() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 1000, "height": 1000})).unwrap();
+        let id_of = |reply: &Value| NodeId(reply["id"].as_u64().unwrap());
+        let replaced = id_of(&s.execute("shape.rectangle", &json!({"x": 500.3, "y": 500.4, "width": 400.6, "height": 300.7})).unwrap());
+        let [left, right] = [(50, 50), (250, 350)].map(|(x, y)| {
+            let id = id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 60, "height": 60})).unwrap());
+            Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().extras_mut().pixel_aligned = true;
+            id
+        });
+        let wire = curve_between(&mut s, left, right);
+        let handles = |s: &Session, id: NodeId| {
+            let anchors = s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors.clone();
+            [anchors[0].h_out - anchors[0].p, anchors[1].h_in - anchors[1].p]
+        };
+        let before = handles(&s, wire);
+        let group = id_of(&s.execute("object.group", &json!({"ids": [left.0, right.0, wire.0]})).unwrap());
+        s.execute("select.set", &json!({"ids": [replaced.0, group.0]})).unwrap();
+        let copy = ids_of(&s.execute("addon.arrange.replace", &json!({"fit": "bounds"})).unwrap()["ids"])[0];
+
+        let kids: Vec<NodeId> = s.doc().unwrap().doc.node(copy).unwrap().children().unwrap().iter().map(|k| k.id).collect();
+        let wire = kids.iter().copied().find(|k| connector_of(&s, *k).is_some()).expect("the copy holds a connector");
+        let c = connector_of(&s, wire).unwrap();
+        assert!(c.start.is_some() && c.end.is_some() && c.keep_copied_route, "{c:?}");
+        // The boxes span 260 by 360 pt, and the copy has the size of the rectangle that it replaces.
+        let (sx, sy) = (400.6 / 260.0, 300.7 / 360.0);
+        for (now, was) in handles(&s, wire).into_iter().zip(before) {
+            assert!((now - Vec2::new(was.x * sx, was.y * sy)).hypot() < 1e-6, "{now:?}, from {was:?}");
+        }
+    }
+
+    /// Paste into an isolated compound path puts in the paths of a copied compound path without that path. The
+    /// connector pasted with it lets go of that end and keeps its curve.
+    #[test]
+    fn a_connector_pasted_into_a_compound_path_keeps_its_curve_without_the_compound_path_it_joined() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 1000, "height": 1000})).unwrap();
+        let id_of = |reply: &Value| NodeId(reply["id"].as_u64().unwrap());
+        let square =
+            |s: &mut Session, x: u32, y: u32| id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 60, "height": 60})).unwrap());
+        let compound = |s: &mut Session, x: u32, y: u32| {
+            let squares = [square(s, x, y), square(s, x + 80, y)];
+            s.execute("select.set", &json!({"ids": squares.map(|id| id.0)})).unwrap();
+            id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap())
+        };
+        let (left, right) = (square(&mut s, 50, 50), compound(&mut s, 250, 350));
+        let wire = curve_between(&mut s, left, right);
+        let curve = s.doc().unwrap().doc.node(wire).unwrap().path_data().unwrap().clone();
+        let host = compound(&mut s, 600, 600);
+        s.execute("select.set", &json!({"ids": [left.0, right.0, wire.0]})).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.execute("object.isolate", &json!({"id": host.0})).unwrap();
+        s.execute("edit.pasteInPlace", &json!({})).unwrap();
+
+        let members = s.doc().unwrap().doc.node(host).unwrap().children().unwrap().to_vec();
+        assert_eq!(members.len(), 6, "two squares, the pasted one, the two of the compound path and the connector");
+        let pasted = members.iter().find(|n| n.extras().connector.is_some()).expect("the connector is pasted");
+        let c = pasted.extras().connector.unwrap();
+        assert!(c.start.is_some_and(|b| members.iter().any(|n| n.id == b.object)), "{c:?}");
+        assert_eq!((c.end, c.keep_copied_route), (None, true));
+        assert_eq!(pasted.path_data(), Some(&curve));
+    }
+
     /// Edit › Duplicate of a group of two boxes and their connector: the copied connector is
     /// bound to the copied boxes and follows them. Undo takes the copies away.
     #[test]

@@ -55,6 +55,29 @@ fn an_edge_of_a_quarter_turned_key_moves_as_far_as_the_drag() {
     assert_eq!(path.path_data().unwrap().bounds().unwrap(), craft_geom::Rect::new(220.0, 240.0, 310.0, 260.0));
 }
 
+/// A segment of a turned key that takes the curve of another path's shared segment ends where that curve does, and
+/// the other anchors of the key stay where they are drawn.
+#[test]
+fn a_segment_of_a_turned_key_takes_a_shared_curve_where_it_is_drawn() {
+    let mut s = session();
+    let bar = quarter_turned_bar(&mut s);
+    let at = drawn(&s, bar);
+    // The top edge of this square is the drawn bottom edge of the bar, and runs the other way.
+    let square = rect(&mut s, (250.0, 290.0), (20.0, 20.0));
+    assert_at(&drawn(&s, square)[..2], &[at[2], at[1]], "the shared edge");
+    for (anchor, which, x) in [(0, "out", 240), (1, "in", 260)] {
+        s.execute("path.setHandle", &json!({"id": square.0, "anchor": anchor, "which": which, "x": x, "y": 320})).unwrap();
+    }
+    let steps = undo_steps(&s);
+    let listed = json!([{"id": bar.0, "segment": 1, "reversed": true, "matchCurve": true}]);
+    s.execute("path.insertAnchor", &json!({"id": square.0, "segment": 0, "t": 0.5, "with": listed})).unwrap();
+    // The middle of a curve whose handles are 40 pt below its ends is 30 pt below them.
+    let middle = Point::new(250.0, 310.0);
+    assert_at(&drawn(&s, square)[1..2], &[middle], "the new anchor of the square");
+    assert_at(&drawn(&s, bar), &[at[0], at[1], middle, at[2], at[3]], "the bar");
+    assert_eq!(undo_steps(&s), steps + 1);
+}
+
 /// A key turned half a turn: its edges move with the drag too.
 #[test]
 fn an_edge_of_a_half_turned_key_moves_as_far_as_the_drag() {

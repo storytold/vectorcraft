@@ -392,6 +392,7 @@ fn duplicate_reverse_slice(s: &mut Session, p: &Value) -> Result<Value> {
     let found = reversed_slices(s, p, C)?;
     let roots: Vec<NodeId> = found.iter().map(|(id, ..)| *id).collect();
     let mut shapes: std::collections::HashMap<_, _> = found.into_iter().map(|(id, shape, path)| (id, (shape, path))).collect();
+    super::super::super::edit::check_copies(&s.doc()?.doc, &roots)?;
     let copies = s.edit(DUPLICATE_REVERSE, |d, sel| {
         let copies = copy_above(d, &roots, |_, n, c| {
             if let Some((shape, path)) = shapes.remove(&n.id) {

@@ -504,6 +504,9 @@ fn persp_edit(
     let attaches = fallback.filter(|_| ids.iter().any(|id| g.attachment_of(d, *id).is_none()));
     let kept = if copy && !stores_attachments(&s.doc()?.doc) { crate::cmd::object::preview_copies(s, ids, false, false)? } else { None };
     let before = s.doc()?.doc.clone();
+    if copy && kept.is_none() {
+        crate::cmd::edit::check_copies(&before, ids)?;
+    }
     let edited = s.edit(label, |d, sel| {
         let boxes = before.node_boxes();
         g.adopt_stored_attachments(d);
@@ -854,6 +857,9 @@ pub(super) fn plane_move(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
     let before = s.doc()?.doc.clone();
+    if objects == "copy" && kept.is_none() {
+        crate::cmd::edit::check_copies(&before, &on_plane(&before))?;
+    }
     let ids = s.edit(label, |d, sel| {
         let boxes = before.node_boxes();
         old.adopt_stored_attachments(d);

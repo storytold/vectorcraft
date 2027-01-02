@@ -477,11 +477,11 @@ impl StrokeSelectionSnapshot {
         !super::paint::asks_defaults_only(params) && named_ids(params).map_or(selected, |ids| self.holders.iter().any(|id| names(ids, *id)))
     }
 
-    /// Takes `id` out of the selection of `pick` as `select.remove` does: a selected group around it gives way to the
-    /// objects in it ([`Selection::expand_to`]), unless some of its anchors or segments are selected. Only the groups
-    /// around the stroke are known here, as they were before the batch. An object in another group, or one after an
-    /// edit, may open a group too, so the selection may then have objects that are not listed.
-    fn remove(&self, pick: &mut StrokePick, id: NodeId) {
+    /// Opens the selected groups around `id` in the selection of `pick`: they give way to the objects in them
+    /// ([`Selection::expand_to`]), unless some of the anchors or segments of the outermost one are selected. Only the
+    /// groups around the stroke are known here, as they were before the batch. Returns the place in
+    /// [`Self::holders`] of the one that holds `id`, or `None` for an object in another group or after an edit.
+    fn open_around(&self, pick: &mut StrokePick, id: NodeId) -> Option<usize> {
         let selection = &mut pick.selection;
         let around = if pick.edited { None } else { self.inside.iter().position(|inside| inside.contains(&id)) };
         let outermost = around.and_then(|at| self.holders[..=at].iter().position(|holder| selection.objects.contains(holder)));
@@ -495,6 +495,15 @@ impl StrokeSelectionSnapshot {
                 selection.objects.extend(inside);
             }
         }
+        around
+    }
+
+    /// Takes `id` out of the selection of `pick` as `select.remove` does, after the groups around it opened
+    /// ([`Self::open_around`]). An object in a group that is not known here may open that group too, so the selection
+    /// may then have objects that are not listed.
+    fn remove(&self, pick: &mut StrokePick, id: NodeId) {
+        let around = self.open_around(pick, id);
+        let selection = &mut pick.selection;
         selection.take(id);
         if let Some(at) = self.holders.iter().position(|holder| *holder == id) {
             // A group that can't open, as around a locked stroke, does not count as the stroke's.
@@ -565,6 +574,12 @@ impl StrokeSelectionSnapshot {
                 let named = StrokeSelection::of(ids).objects;
                 if !matches!(params["mode"].as_str(), Some("add" | "toggle")) {
                     pick.replace(StrokeSelection::default());
+                }
+                // A toggle of the anchors of an object in a selected group opens the group.
+                if command == "select.anchors" && params["mode"] == "toggle" {
+                    for id in &named {
+                        self.open_around(pick, *id);
+                    }
                 }
                 pick.selection.partial.extend(&named);
                 pick.selection.objects.extend(named);

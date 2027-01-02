@@ -702,7 +702,8 @@ fn an_instance_without_ids_for_its_art_is_reported() {
 }
 
 /// Expand Appearance of a symbol instance with a color adjustment expands the symbols nested in its art in
-/// the adjusted color. An instance of a symbol inside that symbol's own art stays an instance.
+/// the adjusted color. An instance of a symbol inside that symbol's own art draws nothing and leaves nothing that
+/// draws, so the art looks the same.
 #[test]
 fn a_color_adjustment_expands_nested_symbols_and_ends_at_a_cycle() {
     use craft_geom::{Affine, Rect, shapes};
@@ -710,12 +711,13 @@ fn a_color_adjustment_expands_nested_symbols_and_ends_at_a_cycle() {
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, Document, Effect, Node, Symbol};
 
-    for (nested, left) in [("leaf", vec![]), ("top", vec!["top"])] {
+    let render = |d: &Document| vectorcraft_render::Renderer::new().render(d, 100, 100, Affine::IDENTITY, &Default::default()).pixels;
+    for (nested, squares) in [("leaf", 2), ("top", 1)] {
         let mut d = Document::new(100.0, 100.0);
         let red = || Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
         let leaf = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red());
         let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 0.0, 30.0, 10.0)), red());
-        let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: nested.into(), xf: Affine::IDENTITY });
+        let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: nested.into(), xf: Affine::translate((0.0, 40.0)) });
         let art = Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(inner)]);
         for (name, art) in [("leaf", leaf), ("top", art)] {
             d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
@@ -725,17 +727,19 @@ fn a_color_adjustment_expands_nested_symbols_and_ends_at_a_cycle() {
         instance.appearance.effects = vec![Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true }];
         let layer = d.default_layer().unwrap();
         d.insert(Some(layer), 0, instance).unwrap();
+        let before = render(&d);
 
         super::expand_node(&mut d, id, &[], &mut vec![], &mut super::RasterBudget::new());
 
+        assert!(render(&d) == before, "{nested}: the art looks the same");
         let (mut fills, mut instances) = (vec![], vec![]);
         d.node(id).unwrap().walk(&mut |n| match &n.kind {
             NodeKind::Path { .. } => fills.push(n.appearance.fill_paint().color().unwrap().to_hex()),
             NodeKind::SymbolInstance { symbol, .. } => instances.push(symbol.clone()),
             _ => {}
         });
-        assert_eq!(fills, vec!["#00ff00"; 2 - left.len()], "{nested}");
-        assert_eq!(instances, left, "{nested}");
+        assert_eq!(fills, vec!["#00ff00"; squares], "{nested}");
+        assert_eq!(instances, Vec::<String>::new(), "{nested}");
     }
 }
 
@@ -892,6 +896,42 @@ fn facets_dots_marks_and_faces_past_the_objects_left_leave_the_object() {
         assert_eq!((effects_left, raster_left, stays), (0, 0, [false, false]), "{effect}");
         let (_, effects_left, raster_left, stays) = expand(effect, &params, both - 1);
         assert_eq!((effects_left, raster_left, stays), (1, 0, [false, true]), "{effect}");
+    }
+}
+
+/// An instance whose fill has an effect expands into one element of the knockout group around it, and so does one
+/// that is a key of a blend whose steps knock each other out.
+#[test]
+fn an_instance_expands_into_one_element_of_a_knockout_group_or_blend() {
+    use std::sync::Arc;
+
+    use craft_geom::{Affine, Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Knockout, Node, Symbol};
+
+    for blend in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let red = || Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let squares = [0.0, 20.0].map(|x| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 30.0, 30.0)), red())));
+        let art = Arc::new(Node::group(d.alloc_id(), Vec::from(squares)));
+        d.symbols.push(Symbol { name: "Squares".into(), art, dynamic: false });
+        let keys = [0.0, 50.0].map(|y| {
+            let mut key = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Squares".into(), xf: Affine::translate((0.0, y)) });
+            key.appearance = red().into();
+            key.appearance.fill_mut().unwrap().effects.push(effects::new_effect("path.offsetPath", &json!({"offset": 4})).unwrap());
+            Arc::new(key)
+        });
+        let children = Vec::from(keys);
+        let kind = if blend { NodeKind::Blend { children, spec: Box::default() } } else { NodeKind::Group { children, clip: false } };
+        let mut around = Node::new(d.alloc_id(), kind);
+        around.knockout = Knockout::On;
+
+        super::expand_nested_instances(&mut d, &mut around, 0, &mut 1_000, &mut false, &mut super::RasterBudget::new());
+
+        for key in around.children().unwrap() {
+            assert!(matches!(key.kind, NodeKind::Group { .. }), "blend {blend}: {}", key.kind_label());
+            assert_eq!(key.knockout, Knockout::Off, "blend {blend}");
+        }
     }
 }
 

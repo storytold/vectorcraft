@@ -2048,7 +2048,7 @@ fn check_envelope_outlines(d: &Document, n: &Node, parent_knockout: bool) {
         effects::expand_live_deep_for_drawing(Some(d), n);
         return;
     }
-    let knockout = n.knocks_out(parent_knockout);
+    let knockout = n.members_knock_out(parent_knockout);
     for c in n.children().into_iter().flatten() {
         check_envelope_outlines(d, c, knockout);
     }
@@ -2570,7 +2570,7 @@ fn expand_raster_pieces(
 ) -> Node {
     let source = vectorcraft_doc::live::envelope_source(&m);
     let enclosing = raster.knocked_out;
-    raster.knocked_out = m.knocks_out(enclosing);
+    raster.knocked_out = m.members_knock_out(enclosing);
     for c in m.children_mut().into_iter().flatten() {
         expand_raster_piece(d, c, brushes, skip, raster);
     }
@@ -2613,7 +2613,7 @@ fn expand_raster_piece(
 fn expand_nested_instances(d: &mut Document, m: &mut Node, depth: usize, budget: &mut u64, splits: &mut bool, raster: &mut RasterBudget) {
     let source = vectorcraft_doc::live::envelope_source(m);
     let enclosing = raster.knocked_out;
-    raster.knocked_out = m.knocks_out(enclosing);
+    raster.knocked_out = m.members_knock_out(enclosing);
     for c in m.children_mut().into_iter().flatten() {
         if !matches!(c.kind, NodeKind::SymbolInstance { .. }) {
             if c.children().is_some() {
@@ -4006,8 +4006,9 @@ fn recolored_art(d: &mut Document, n: &Node, art: Node, raster: &mut RasterBudge
 
 /// Expand an ordinary node after separating any expandable type-path appearance. The art of a symbol
 /// instance with a color adjustment holds instances with that adjustment too, which expand in turn. One
-/// inside the art of its own symbol, where the canvas draws nothing, stays an instance. So does one
-/// [`vectorcraft_doc::depth::MAX_DEPTH`] such instances deep, which counts as an effect left.
+/// inside the art of its own symbol, where the canvas draws nothing, becomes an empty group: as an instance
+/// it would draw once the instance around it is a group. One [`vectorcraft_doc::depth::MAX_DEPTH`] such
+/// instances deep stays an instance, which counts as an effect left.
 fn expanded_art(
     d: &mut Document,
     n: Node,
@@ -4021,7 +4022,10 @@ fn expanded_art(
         _ => return expanded_effects(d, n, brushes, skip, out, raster),
     };
     if skip.adjusted_symbols.contains(&symbol) {
-        return None;
+        let mut nothing = Node::group(n.id, vec![]);
+        nothing.visible = n.visible;
+        nothing.set_clipping_path(n.is_clipping_path());
+        return Some(nothing);
     }
     if skip.adjusted_symbols.len() >= vectorcraft_doc::depth::MAX_DEPTH {
         raster.effects_left += 1;
