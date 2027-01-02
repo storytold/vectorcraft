@@ -52,9 +52,9 @@ commands:
   cursors         warn about Cursor values with no entry in crates/tools/src/cursors.toml (never fails)
   grant-sites     check that only the listed shipped code makes a plug-in grant token or records a grant
   design-lint [--list | --write]
-                  the suite's design lint over the interface's sources (design-lint.toml): fail when a file has
-                  more literal sizes, named colours or style changes than design-lint.baseline.toml records;
-                  --list prints the findings, --write records lower counts
+                  the suite's design lint over the interface's sources (xtask/design-lint.toml): fail when a
+                  file has more literal sizes, named colours or style changes than xtask/design-lint.baseline.toml
+                  records; --list prints the findings, --write records lower counts and refuses a rule's rise
   test-lint [--base <rev>] [--all]
                   weak tests in the lines changed since the base: fail on self-compares, reasonless
                   #[ignore], sleeps, reads of Rust source and tests no CI target runs; list only

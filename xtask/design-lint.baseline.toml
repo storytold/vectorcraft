@@ -1,6 +1,6 @@
 # The design-lint findings of the interface's sources, per file and rule (`cargo xtask design-lint`).
 # A count may fall and never rise. `cargo xtask design-lint --list` prints the findings, and `--write` records
-# lower counts: use it after removing findings, never to admit one.
+# lower counts: it refuses when a rule has more findings than this file records.
 ["crates/ui-dialogs/src/duotone.rs"]
 "raw-colour/const" = 1
 
@@ -106,9 +106,6 @@
 
 ["crates/ui-egui/src/dialogs/graph_type.rs"]
 "literal-size/stroke" = 3
-
-["crates/ui-egui/src/dialogs/recolor/fixture.rs"]
-"literal-size/vec2" = 2
 
 ["crates/ui-egui/src/dialogs/shapes.rs"]
 "literal-size/vec2" = 1
