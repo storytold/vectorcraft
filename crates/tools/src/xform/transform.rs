@@ -321,6 +321,8 @@ pub struct TransformTool {
     /// With anchors selected with Direct Selection, the levels of the whole objects, which an Alt
     /// drag copies and turns.
     copy_level: Option<LevelSnap>,
+    /// Selected object IDs whose bounding box stays shown after a `B`-toggle Rotate drag commits.
+    shown_box: Option<Vec<NodeId>>,
 }
 
 /// The options a dragged reference point's targets are gathered with
@@ -469,6 +471,7 @@ impl TransformTool {
             point_snap: None,
             level: None,
             copy_level: None,
+            shown_box: None,
         }
     }
 
@@ -943,8 +946,14 @@ impl TransformTool {
             actions
         } else if d.began && d.box_only {
             // Alt makes no copy of a bounding box, and a box that did not turn records no undo step.
-            if d.turned.abs() > NO_TURN { vec![preview_box(cx, d.turned), Action::Commit] } else { vec![Action::Cancel] }
+            if d.turned.abs() > NO_TURN {
+                self.shown_box = Some(box_ids(cx));
+                vec![preview_box(cx, d.turned), Action::Commit]
+            } else {
+                vec![Action::Cancel]
+            }
         } else if d.began {
+            self.shown_box = None;
             // The Alt and backquote states at release decide whether the result is a copy
             // or moves only pattern tiles, and with anchors selected, whether Shear acts
             // along the box or the page and which levels pull Rotate's turn. A backquote
@@ -1274,11 +1283,20 @@ impl Tool for TransformTool {
             Some(d) => Some(d.origin()),
             None => self.reference_point(cx),
         };
-        // A drag that turns only the bounding box shows the turned box in place of the reference point.
+        // A drag that turns only the bounding box shows the turned box in place of the reference point;
+        // once it commits, keep drawing the live bounding box until the selection changes, a normal
+        // artwork drag commits, or the tool deactivates.
         if let Some(d) = self.drag.filter(|d| d.transforming() && d.box_only) {
             o.extend(turned_box(cx, d.turned).map(box_overlays).unwrap_or_default());
-        } else if let Some(r) = reference {
-            o.extend(target_overlays(r, cx.tol(8.0)));
+        } else {
+            if let Some(r) = reference {
+                o.extend(target_overlays(r, cx.tol(8.0)));
+            }
+            if !self.drag.is_some_and(|d| d.transforming())
+                && self.shown_box.as_deref().is_some_and(|ids| !ids.is_empty() && ids == box_ids(cx).as_slice())
+            {
+                o.extend(turned_box(cx, 0.0).map(box_overlays).unwrap_or_default());
+            }
         }
         o.extend(self.hover.iter().cloned());
         // Show the ring while the last drag event let the angle ticks pull the turn: Smart Guides
@@ -1358,6 +1376,7 @@ impl Tool for TransformTool {
 
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.drop_axis();
+        self.shown_box = None;
         if self.end_drag().is_some_and(|d| d.transforming()) { vec![Action::Cancel] } else { vec![] }
     }
 }
@@ -4187,5 +4206,47 @@ mod tests {
         assert!((expected.angle - turned).abs() < 1e-6, "the box of the art was square to the page");
         assert_eq!(first, craft_geom::PathEl::MoveTo(expected.corners()[0]));
         assert_eq!(shown.iter().filter(|o| matches!(o, Overlay::Anchor { filled: false, .. })).count(), 8, "a handle at each corner and side");
+    }
+
+    /// After releasing a `B`-toggle Rotate drag that turned the box, the Rotate tool keeps showing
+    /// the committed bounding box until the selection changes or the tool deactivates.
+    #[test]
+    fn a_box_only_drag_keeps_showing_the_turned_box_after_release() {
+        let (mut d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        let turned = {
+            let cx = cx(&d, &s, &p);
+            t.pointer(&cx, &ev(PointerKind::Down, 250.0, 150.0));
+            t.pointer(&cx, &ev(PointerKind::Drag, 200.0, 200.0));
+            let turned = box_turn(&t.key(&cx, B, Mods::default()));
+            let up = t.pointer(&cx, &ev(PointerKind::Up, 200.0, 200.0));
+            assert!(matches!(up.last(), Some(Action::Commit)), "{up:?}");
+            turned
+        };
+        d.node_mut(id).unwrap().bbox_angle = craft_geom::normalize_deg(turned);
+
+        let after_cx = cx(&d, &s, &p);
+        let shown = t.overlays(&after_cx);
+        let outline = shown
+            .iter()
+            .find_map(|o| match o {
+                Overlay::Path { path, dashed: true, .. } => Some(path),
+                _ => None,
+            })
+            .expect("the turned bounding box stays visible after release");
+        let expected = turned_box(&after_cx, 0.0).unwrap();
+        assert!((expected.angle - craft_geom::normalize_deg(turned)).abs() < 1e-6);
+        assert_eq!(outline.elements()[0], craft_geom::PathEl::MoveTo(expected.corners()[0]));
+        assert_eq!(shown.iter().filter(|o| matches!(o, Overlay::Anchor { filled: false, .. })).count(), 8);
+
+        let empty = Selection::default();
+        let other_cx = cx(&d, &empty, &p);
+        assert!(t.overlays(&other_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "clearing selection hides the box");
+
+        t.deactivate(&after_cx);
+        assert!(t.overlays(&after_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "deactivate hides the box");
     }
 }
