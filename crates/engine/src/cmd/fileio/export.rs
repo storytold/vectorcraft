@@ -4389,7 +4389,7 @@ pub(crate) fn png_dimensions(bytes: &[u8]) -> (u32, u32) {
 
 #[cfg(test)]
 mod placement_tests {
-    use super::{PlacedCounts, PlacedInstances, placement_count, with_art_of_instances, with_effects_off, with_stored_as_symbols};
+    use super::{EffectsOffSymbols, PlacedCounts, PlacedInstances, placement_count, with_art_of_instances, with_effects_off, with_stored_as_symbols};
     use craft_geom::{Affine, FillRule, Rect, shapes};
     use std::sync::Arc;
     use vectorcraft_doc::repeater::BoundaryDistortion;
@@ -4406,7 +4406,7 @@ mod placement_tests {
             let mut spec = RepeatSpec::repeater(vec![square(1, 5.0)], square(2, 40.0));
             let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
             (grid.distorted, grid.boundary_distortion) = (distorted, stored.clone());
-            let off = with_effects_off(&Node::new(NodeId(3), NodeKind::Repeat(spec)));
+            let off = with_effects_off(&Node::new(NodeId(3), NodeKind::Repeat(spec)), &EffectsOffSymbols::default());
             let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(grid), .. }) = &off.kind else { panic!("a Repeater") };
             assert_eq!(&grid.boundary_distortion, want, "distorted {distorted}");
         }
