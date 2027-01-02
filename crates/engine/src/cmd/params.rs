@@ -94,8 +94,8 @@ fn resolve(doc: &'static str, depth: usize, parse: &mut dyn FnMut(&'static str) 
     Some(keys)
 }
 
-/// What the params description of a built-in command says about its keys, read once per process
-/// ([`known`]).
+/// What the params description of a built-in command says about its keys, read when it is first
+/// asked for and kept for the process ([`known`]).
 #[derive(Debug)]
 struct Known {
     /// The keys it names itself; none when it doesn't parse.
@@ -119,38 +119,55 @@ fn text_key(doc: &str) -> (usize, usize) {
     (doc.as_ptr().addr(), doc.len())
 }
 
-/// [`Known`] of each description in `docs`, each one and each one its `…` entries name parsed once.
-/// A description is left out when one it reaches has a `…` entry naming a plug-in command, whose
-/// keys change as plug-ins are installed and removed.
-fn read_descriptions(docs: impl IntoIterator<Item = &'static str>) -> HashMap<(usize, usize), Known> {
+/// The params description of a built-in command, with what was read from it so far.
+struct Description {
+    doc: &'static str,
+    /// [`parse_description`] of it.
+    parsed: OnceLock<(Option<ParamKeys<'static>>, bool)>,
+    /// [`read_description`] of it.
+    known: OnceLock<Option<Known>>,
+}
+
+/// The description of each built-in command by its [`text_key`]. None is parsed before something
+/// asks for it: most processes need a few of them.
+fn descriptions() -> &'static HashMap<(usize, usize), Description> {
+    static TABLE: OnceLock<HashMap<(usize, usize), Description>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let unread = |doc| Description { doc, parsed: OnceLock::new(), known: OnceLock::new() };
+        command_specs().iter().map(|c| (text_key(c.params), unread(c.params))).collect()
+    })
+}
+
+/// [`doc_keys`] of `doc`, and whether a `…` entry of it names a plug-in command.
+fn parse_description(doc: &'static str) -> (Option<ParamKeys<'static>>, bool) {
     let names_plugin =
         |more: &str| more.split_whitespace().any(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric()).starts_with(vectorcraft_plugins::PREFIX));
-    let mut parsed: HashMap<(usize, usize), (Option<ParamKeys<'static>>, bool)> = HashMap::new();
-    let mut table = HashMap::new();
-    for doc in docs {
-        if table.contains_key(&text_key(doc)) {
-            continue;
-        }
-        let mut live = false;
-        let mut parse = |doc: &'static str| {
-            let (keys, plugin) = parsed.entry(text_key(doc)).or_insert_with(|| {
-                let keys = doc_keys(doc).ok();
-                let plugin = keys.as_ref().is_some_and(|k| k.more.iter().any(|m| names_plugin(m)));
-                (keys, plugin)
-            });
-            live |= *plugin;
-            keys.clone()
+    let keys = doc_keys(doc).ok();
+    let plugin = keys.as_ref().is_some_and(|k| k.more.iter().any(|m| names_plugin(m)));
+    (keys, plugin)
+}
+
+/// [`Known`] of `doc`; each built-in description it reaches is parsed once per process. `None` when
+/// one it reaches has a `…` entry naming a plug-in command, whose keys change as plug-ins are
+/// installed and removed.
+fn read_description(doc: &'static str) -> Option<Known> {
+    let mut live = false;
+    let mut parse = |doc: &'static str| {
+        let (keys, plugin) = match descriptions().get(&text_key(doc)) {
+            Some(description) => description.parsed.get_or_init(|| parse_description(doc)).clone(),
+            None => parse_description(doc),
         };
-        let own = parse(doc).map(|p| p.keys).unwrap_or_default();
-        let accepted = resolve(doc, 0, &mut parse);
-        if live {
-            continue;
-        }
-        let mut known = Known { own, accepted, id_stands_for_ids: false };
-        known.id_stands_for_ids = known.takes("ids") && known.takes("id") && no_required_id_beside_ids(doc);
-        table.insert(text_key(doc), known);
+        live |= plugin;
+        keys
+    };
+    let own = parse(doc).map(|p| p.keys).unwrap_or_default();
+    let accepted = resolve(doc, 0, &mut parse);
+    if live {
+        return None;
     }
-    table
+    let mut known = Known { own, accepted, id_stands_for_ids: false };
+    known.id_stands_for_ids = known.takes("ids") && known.takes("id") && no_required_id_beside_ids(doc);
+    Some(known)
 }
 
 /// [`Known`] of `doc` when it is the params description of a built-in command.
@@ -159,8 +176,8 @@ fn known(doc: &str) -> Option<&'static Known> {
     if UNCACHED.get() {
         return None;
     }
-    static TABLE: OnceLock<HashMap<(usize, usize), Known>> = OnceLock::new();
-    TABLE.get_or_init(|| read_descriptions(command_specs().iter().map(|c| c.params))).get(&text_key(doc))
+    let description = descriptions().get(&text_key(doc))?;
+    description.known.get_or_init(|| read_description(description.doc)).as_ref()
 }
 
 #[cfg(test)]
@@ -173,10 +190,10 @@ thread_local! {
     pub(crate) static DISTANCE_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Whether [`read_descriptions`] keeps what `doc` says.
+/// Whether what `doc` says can be kept ([`read_description`]).
 #[cfg(test)]
 pub(crate) fn read_once(doc: &'static str) -> bool {
-    read_descriptions([doc]).contains_key(&text_key(doc))
+    read_description(doc).is_some()
 }
 
 /// `f`'s result with every description parsed again where it is used, as without [`known`].
