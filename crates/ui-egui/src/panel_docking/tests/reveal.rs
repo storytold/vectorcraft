@@ -198,7 +198,8 @@ fn a_flyout_over_another_group_of_the_column_stays_open() {
 }
 
 /// The room of a group is the part of its column from its own header to the next group's, whichever of its tabs names it.
-/// The last group reaches the bottom of the column, and a group scrolled out of the column has no room.
+/// The last group reaches the bottom of the column, and a group scrolled out of the column has no room. The divider above a
+/// group whose tabs are hidden stands in for its header.
 #[test]
 fn a_group_takes_its_part_of_the_column() {
     let names = |panels: &[&str]| panels.iter().map(|panel| (*panel).to_owned()).collect::<Vec<_>>();
@@ -227,6 +228,15 @@ fn a_group_takes_its_part_of_the_column() {
     assert_eq!(room("d"), part(450.0, 650.0), "the next header is under the column");
     assert_eq!(room("e").map(|rect| rect.is_positive()), Some(false), "scrolled out of the column");
     assert_eq!(room("x"), None, "not in the layout");
+
+    let hidden_tabs = [
+        source(SourceKind::Tab("a".to_owned()), 54.0),
+        source(SourceKind::Divider(DividerKind::Groups("a".to_owned())), 240.0),
+        source(SourceKind::Tab("d".to_owned()), 450.0),
+    ];
+    let room = |panel: &str| group_rect_in(&layout, &columns, &hidden_tabs, panel);
+    assert_eq!(room("a"), part(54.0, 250.0), "above a group with hidden tabs");
+    assert_eq!(room("c"), part(250.0, 450.0), "with hidden tabs");
 }
 
 /// A reset of the workspace opens the flyout that the workspace was saved with. The flyout stays open also when a command

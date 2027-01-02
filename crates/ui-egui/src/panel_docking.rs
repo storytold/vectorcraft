@@ -25,9 +25,9 @@ use craft::color_ui::ui::ColorPanel;
 use craft::ui::buttons::IconButton;
 use craft::ui::contract::{Bind, BodyCx, Pad, PlainData, Props as _, Revision, Show as _, SizeLimits, Tracked};
 use craft::ui::docking::{
-    DockCommands, DockConfig, DockEvent, DockGrid, DockHeights, DockPanels, DockScene, DockSizes, DockSource, DockTo, DragUnit, FloatSpace, GroupAt,
-    GroupDrag, HeaderPlace, HidePanels, PanelDrag, PanelKey, PanelSpec, PanelSpecs, SourceKind, actions as command_actions, move_actions,
-    request_actions,
+    DividerKind, DockCommands, DockConfig, DockEvent, DockGrid, DockHeights, DockPanels, DockScene, DockSizes, DockSource, DockTo, DragUnit,
+    FloatSpace, GroupAt, GroupDrag, HeaderPlace, HidePanels, PanelDrag, PanelKey, PanelSpec, PanelSpecs, SourceKind, actions as command_actions,
+    move_actions, request_actions,
 };
 use craft::ui::menu::PanelRow;
 use craft::ui::patterns::dock::DockArea;
@@ -766,9 +766,9 @@ fn column_rect_in(layout: &Layout<String>, columns: &[(String, egui::Rect)], pan
 }
 
 /// The part of the docked column of `layout` holding `panel` that the group of `panel` takes: from the group's header down
-/// to the header of the next group, inside the column. `columns` and `sources` are the dock columns, and the tabs and group
-/// bars, as a pass drew them. A group that drew no header counts from the top of the column. The result is not positive
-/// for a group scrolled out of the column.
+/// to the header of the next group, inside the column. `columns` and `sources` are the dock columns, and the tabs, group
+/// bars and dividers, as a pass drew them. A group whose tabs are hidden draws no header and is bounded by the divider above
+/// it. The result is not positive for a group scrolled out of the column.
 fn group_rect_in(layout: &Layout<String>, columns: &[(String, egui::Rect)], sources: &[DockSource<String>], panel: &str) -> Option<egui::Rect> {
     let rect = column_rect_in(layout, columns, panel)?;
     let (_, column) = column_of(layout, panel)?;
@@ -779,9 +779,19 @@ fn group_rect_in(layout: &Layout<String>, columns: &[(String, egui::Rect)], sour
         });
         tops.reduce(f32::min)
     };
-    let mut groups = column.groups.iter().skip_while(|group| !group.panels.iter().any(|p| p == panel));
-    let top = groups.next().and_then(header_top).map_or(rect.top(), |top| top.max(rect.top()));
-    let bottom = groups.find_map(header_top).map_or(rect.bottom(), |bottom| bottom.min(rect.bottom()));
+    let divider_under = |group: &Group<String>| {
+        sources.iter().find_map(|source| match &source.kind {
+            SourceKind::Divider(DividerKind::Groups(first)) if group.panels.first() == Some(first) => Some(source.rect.center().y),
+            _ => None,
+        })
+    };
+    let at = column.groups.iter().position(|group| group.panels.iter().any(|p| p == panel))?;
+    let (above, below) = (&column.groups[..at], &column.groups[at + 1..]);
+    let group = &column.groups[at];
+    let top = header_top(group).or_else(|| above.iter().rev().find_map(divider_under));
+    let next = below.first().and_then(header_top).or_else(|| divider_under(group)).or_else(|| below.iter().find_map(header_top));
+    let top = top.map_or(rect.top(), |top| top.max(rect.top()));
+    let bottom = next.map_or(rect.bottom(), |next| next.min(rect.bottom()));
     Some(egui::Rect::from_min_max(egui::pos2(rect.left(), top), egui::pos2(rect.right(), bottom)))
 }
 
