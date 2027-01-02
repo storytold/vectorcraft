@@ -3326,8 +3326,9 @@ impl Nested<'_> {
                     NodeKind::Path { path, rule, .. } => Some((path, *rule)),
                     _ => None,
                 });
-                let (new, clip) = (self.make)(c, held, frame.as_ref().filter(|_| art));
-                let clip = if art { clip.within(frame.as_ref(), rects[1]) } else { clip };
+                let within = frame.as_ref().filter(|_| art);
+                let (new, clip) = (self.make)(c, held, within);
+                let clip = clip.within(within, rects[1].filter(|_| art));
                 let leaves = self.lets_go && art && (loose || outer) && clip_off(&new);
                 let mut new = Arc::new(new);
                 let _ = self.update(&mut new, true);
