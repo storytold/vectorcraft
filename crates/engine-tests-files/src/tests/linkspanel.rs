@@ -833,6 +833,100 @@ fn placement_options_on_a_rotated_image() {
     assert!(close(box_angle(&s, id), 30.0), "the selection box stays turned with it: {}", box_angle(&s, id));
 }
 
+/// File Dimensions puts a rotated image upright, and its selection box with it, also when the box had been reset: with
+/// Placement Options, a relink and an update, with the clip group of the file's clipping path, and in a symbol. Fit
+/// keeps the rotation, and a box that was reset stays so.
+#[test]
+fn file_dimensions_puts_a_selection_box_that_was_reset_upright() {
+    let reset = |s: &mut Session| {
+        run(s, "object.rotate", json!({"angle": 30}));
+        run(s, "object.resetBoundingBox", json!({}));
+    };
+    for (how, preserve) in [("options", "fileDimensions"), ("relink", "fileDimensions"), ("options", "fit"), ("relink", "fit")] {
+        let (mut s, id, d) = squeezed("reset-box");
+        reset(&mut s);
+        assert!(close(box_angle(&s, id), 0.0));
+        write(&d.file("other.png"), &png(300, 300, BLUE));
+        if how == "relink" {
+            relink(&mut s, id, &d.file("other.png"), Some(preserve));
+        } else {
+            apply(&mut s, id, json!({"preserve": preserve}));
+        }
+        let turned = run(&mut s, "links.info", json!({"id": id.0}))["rotation"].as_f64().unwrap();
+        assert!(close(turned, if preserve == "fit" { 30.0 } else { 0.0 }), "{how}, {preserve}: {turned}");
+        assert!(close(box_angle(&s, id), 0.0), "{how}, {preserve}: {}", box_angle(&s, id));
+    }
+
+    let dir = Folder::new("reset-box-dcs");
+    write(&dir.file("pic.eps"), &dcs_file());
+    for how in ["options", "relink"] {
+        let mut s = session();
+        let placed = run(&mut s, "file.place", json!({"path": dir.file("pic.eps"), "at": [200, 150]}))["ids"][0].clone();
+        let id = placed_image(&s, &placed);
+        let group = clip_group_of(&s, id);
+        run(&mut s, "select.set", json!({"ids": [group.0]}));
+        reset(&mut s);
+        if how == "relink" {
+            relink(&mut s, id, &dir.file("pic.eps"), Some("fileDimensions"));
+        } else {
+            apply(&mut s, id, json!({"preserve": "fileDimensions"}));
+        }
+        let path = s.doc().unwrap().doc.node(group).unwrap().clipping_path().unwrap().id;
+        let boxes = [id, group, path].map(|n| box_angle(&s, n));
+        assert!(boxes.iter().all(|b| close(*b, 0.0)), "{how}: {boxes:?}");
+    }
+
+    let (mut s, _, d) = squeezed("reset-box-symbol");
+    reset(&mut s);
+    write(&d.file("other.png"), &png(300, 300, BLUE));
+    run(&mut s, "symbol.new", json!({"name": "Turned"}));
+    let inner = linked_in_symbol(&s);
+    relink(&mut s, inner, &d.file("other.png"), Some("fileDimensions"));
+    let doc = &s.doc().unwrap().doc;
+    let mut angle = None;
+    doc.symbols.iter().for_each(|sym| sym.art.walk(&mut |n| angle = if n.id == inner { Some(n.bbox_angle) } else { angle }));
+    assert!(close(angle.unwrap(), 0.0), "{angle:?}");
+}
+
+/// Transforms keeps a sheared image's axes, and so its slanted clip: each larger file it is relinked to is clipped by
+/// the one clip group, in the layers and in a symbol, also after a file with a clipping path of its own.
+#[test]
+fn relinks_of_a_sheared_image_keep_one_clip_group() {
+    for nested in [false, true] {
+        for files in [&["larger.png", "largest.png"][..], &["larger.png", "pic.eps", "largest.png"]] {
+            let case = format!("nested {nested}, {files:?}");
+            let (mut s, mut id, d) = squeezed("sheared-relinks");
+            write(&d.file("larger.png"), &png(900, 450, BLUE));
+            write(&d.file("largest.png"), &png(1200, 600, RED));
+            write(&d.file("pic.eps"), &dcs_file());
+            run(&mut s, "object.shear", json!({"angle": 20}));
+            apply(&mut s, id, json!({"preserve": "transforms", "clip": true}));
+            if nested {
+                run(&mut s, "select.set", json!({"ids": [id.0]}));
+                run(&mut s, "symbol.new", json!({"name": "Sheared"}));
+                id = linked_in_symbol(&s);
+            }
+            // The clipping paths of Clip to Bounding Box's clip groups around the image.
+            let clips = |s: &Session| -> Vec<craft_geom::PathData> {
+                if nested {
+                    return symbol_clips(s, "Sheared", id).into_iter().filter(|(_, ours)| *ours).map(|(path, _)| path).collect();
+                }
+                let doc = &s.doc().unwrap().doc;
+                let groups = std::iter::successors(doc.parent_of(id), |g| doc.parent_of(*g)).map(|g| doc.node(g).unwrap());
+                groups.filter(|g| g.extras().placement_clip).map(|g| g.clipping_path().unwrap().path_data().unwrap().clone()).collect()
+            };
+            let mut first = None;
+            for file in files {
+                relink(&mut s, id, &d.file(file), None);
+                let now = clips(&s);
+                assert_eq!(now.len(), 1, "{case}: {file}");
+                let first = first.get_or_insert_with(|| now[0].clone());
+                assert_eq!(&now[0], first, "{case}: {file} leaves the clip where it is");
+            }
+        }
+    }
+}
+
 /// The angle of the selection box of object `id` of `s`.
 fn box_angle(s: &Session, id: NodeId) -> f64 {
     s.doc().unwrap().doc.node(id).unwrap().bbox_angle

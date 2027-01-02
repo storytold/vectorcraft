@@ -3140,7 +3140,7 @@ struct Nested<'a> {
     make: &'a mut Remake<'a>,
     /// The next node id for a clip group (taken from the document after the walk).
     next: u64,
-    /// The rectangle of the Clip to Bounding Box clip group holding just the node being updated.
+    /// The rectangle, slanted or not, of the Clip to Bounding Box clip group holding just the node being updated.
     frame: Option<PathData>,
     /// Whether an object remade with Clip to Bounding Box off leaves that clip group, as [`reclip`] has it in the
     /// layers (a forced Preserve keeps the clip as it is).
@@ -3161,9 +3161,9 @@ fn clip_off(n: &Node) -> bool {
     }
 }
 
-/// The path of `n` when it is a rectangle ([`rect_frame`]).
-fn rectangle_of(n: &Node) -> Option<PathData> {
-    n.path_data().filter(|path| rect_frame(path, Affine::IDENTITY).is_some()).cloned()
+/// Whether the sides of path `path`, a rectangle, are square to each other ([`rect_frame`]).
+fn is_square(path: &PathData) -> bool {
+    rect_frame(path, Affine::IDENTITY).is_some()
 }
 
 /// Whether `n` is a clip group of Clip to Bounding Box's own, its rectangle slanted or not.
@@ -3271,13 +3271,15 @@ impl Nested<'_> {
             // Clip to Bounding Box's rectangle: this clip group's own, else, for the object alone in it, the
             // one around it (a file's clip group inside Clip to Bounding Box's). A path the user reshaped is
             // the user's, as [`own_placement_clip`] has it in the layers.
-            let own = clip_path.filter(|_| n.extras().placement_clip).and_then(|(_, p)| rectangle_of(p));
-            let ours = own.is_some();
+            let own = clip_path.filter(|_| n.extras().placement_clip).and_then(|(_, p)| p.path_data()).filter(|p| slanted_rectangle(p)).cloned();
+            // One that is slanted takes no other shape ([`placement_clip_for`]).
+            let ours = |placement: &PathData| own.as_ref().is_some_and(|own| is_square(own) || same_rectangle(own, placement));
             // That clip group, also once it was sheared: what lets the art go with Clip off.
             let loose = is_placement_clip(n);
             // Whether the clip group around `n` lets go what `n` holds.
             let outer = held_n && (plain || clip_path.is_some());
-            let frame = own.clone().or_else(|| around_n.filter(|_| plain || clip_path.is_some()));
+            let rects = [own.as_ref(), around_n.as_ref().filter(|_| plain || clip_path.is_some())];
+            let frame = rects.into_iter().flatten().find(|p| is_square(p)).or(rects[0]).or(rects[1]).cloned();
             for (i, c) in children.iter().enumerate() {
                 let art = clip_path.is_none_or(|(k, _)| i != k);
                 if !(nested && (self.pick)(c)) {
@@ -3294,7 +3296,7 @@ impl Nested<'_> {
                     match (around, clip_path) {
                         (None, _) if Arc::ptr_eq(&new, c) => {}
                         (None, _) => slots.push((i, new)),
-                        (Some(placement), Some((k, _))) if i != k => match self.clip_held(new, placement, ours) {
+                        (Some(placement), Some((k, _))) if i != k => match self.clip_held(new, ours(&placement), placement) {
                             (object, Some(placement)) => {
                                 clip_geometry = Some((k, placement, None));
                                 slots.push((i, object));
@@ -3320,7 +3322,7 @@ impl Nested<'_> {
                     // Clip to Bounding Box's own clip group takes the rectangle; a clip group the
                     // user made is never reshaped ([`Nested::clip_held`], as [`reclip`] in the layers).
                     (ClipTo::Path(clip), Some((k, _))) if i != k => {
-                        let (object, geometry) = self.clip_held(new, clip, ours);
+                        let (object, geometry) = self.clip_held(new, ours(&clip), clip);
                         clip_geometry = geometry.map(|placement| (k, placement, None)).or(clip_geometry);
                         slots.push((i, object));
                     }
@@ -3355,7 +3357,7 @@ impl Nested<'_> {
                     }
                     (ClipTo::BothInside { file, placement }, Some((k, _))) if i != k => {
                         let group = Arc::new(self.clip_group(new, file, false));
-                        let (object, geometry) = self.clip_held(group, placement, ours);
+                        let (object, geometry) = self.clip_held(group, ours(&placement), placement);
                         clip_geometry = geometry.map(|placement| (k, placement, None)).or(clip_geometry);
                         slots.push((i, object));
                     }
@@ -3427,7 +3429,7 @@ impl Nested<'_> {
     /// `placement`, and the geometry its clipping path takes, if it changes: Clip to Bounding Box's own
     /// clip group (`ours`) takes `placement`; a clip group the user made is never reshaped, and `object`
     /// gets a clip group of its own inside it, as [`clip_image_to`] does in the layers.
-    fn clip_held(&mut self, object: Arc<Node>, placement: PathData, ours: bool) -> (Arc<Node>, Option<PathData>) {
+    fn clip_held(&mut self, object: Arc<Node>, ours: bool, placement: PathData) -> (Arc<Node>, Option<PathData>) {
         if ours { (object, Some(placement)) } else { (Arc::new(self.clip_group(object, (placement, FillRule::NonZero), true)), None) }
     }
 
@@ -3492,11 +3494,11 @@ fn install_document(
             let mut n = n.clone();
             let mut clip = ClipTo::Keep;
             if let NodeKind::PlacedDocument(p) = &mut n.kind {
-                let was = p.xf;
-                let (xf, c) = placed(p, frame.and_then(|f| turned_as(f, p.xf)));
+                let (was, preserve) = (p.xf, placing.preserve.unwrap_or(p.placement.preserve));
+                let (xf, c) = placed(p, frame.and_then(|f| clip_within(f, p.xf, preserve)));
                 (p.key, p.width, p.height, p.xf, p.link) = (key.clone(), w, h, xf, link.clone());
                 clip = c.map_or(ClipTo::Keep, |c| ClipTo::Path(clip_shape(c)));
-                turn_box(&mut n, was, xf);
+                turn_box(&mut n, was, xf, preserve);
             }
             (n, clip)
         };
@@ -3505,13 +3507,13 @@ fn install_document(
     for id in ids {
         let Some(NodeKind::PlacedDocument(p)) = d.node(*id).map(|n| &n.kind) else { continue };
         let o = PlacementOptions { preserve: placing.preserve.unwrap_or(p.placement.preserve), ..p.placement };
-        let (was, (xf, clip)) = (p.xf, placed(p, clip_frame(d, *id)));
+        let (was, (xf, clip)) = (p.xf, placed(p, clip_frame(d, *id, o.preserve)));
         if let Some(n) = d.node_mut(*id)
             && let NodeKind::PlacedDocument(p) = &mut n.kind
         {
             let p: &mut PlacedDocument = p;
             (p.key, p.width, p.height, p.xf, p.link) = (key.clone(), w, h, xf, link.clone());
-            turn_box(n, was, xf);
+            turn_box(n, was, xf, o.preserve);
         }
         clips.push((*id, clip, o.clip || placing.keeps_clip));
     }
@@ -3585,19 +3587,23 @@ fn overflows(xf: Affine, size: (f64, f64), (frame, room): Clip) -> bool {
 
 /// The selection box of `n`, an image or placed document that was placed with `old` and now is with `new`, or of
 /// the clip group that moved with it, turns with the art. Only the turn counts ([`upright`]): a file of another
-/// size is also scaled, which doesn't turn the art.
-fn turn_box(n: &mut Node, old: Affine, new: Affine) {
-    if let (Some(old), Some(new)) = (upright(old), upright(new)) {
+/// size is also scaled, which doesn't turn the art. File Dimensions puts the art upright, and the box with it, also
+/// one that was reset while the art was turned.
+fn turn_box(n: &mut Node, old: Affine, new: Affine, preserve: Preserve) {
+    let [_, b, c, ..] = new.as_coeffs();
+    if preserve == Preserve::FileDimensions && b == 0.0 && c == 0.0 {
+        n.bbox_angle = 0.0;
+    } else if let (Some(old), Some(new)) = (upright(old), upright(new)) {
         n.bbox_angle = vectorcraft_doc::orient::transformed_angle(n.bbox_angle, new * old.inverse());
     }
 }
 
 /// [`turn_box`] for clip group `group` of `d` and its clipping path.
-fn turn_group(d: &mut Document, group: NodeId, old: Affine, new: Affine) {
+fn turn_group(d: &mut Document, group: NodeId, old: Affine, new: Affine, preserve: Preserve) {
     let Some(g) = d.node_mut(group) else { return };
-    turn_box(g, old, new);
+    turn_box(g, old, new, preserve);
     for c in g.children_mut().into_iter().flatten().filter(|c| c.is_clipping_path()) {
-        turn_box(Arc::make_mut(c), old, new);
+        turn_box(Arc::make_mut(c), old, new, preserve);
     }
 }
 
@@ -3798,6 +3804,12 @@ fn own_placement_clip(d: &Document, id: NodeId) -> Option<(NodeId, NodeId, NodeI
     placement_clip_shaped(d, id, |path| rect_frame(path, Affine::IDENTITY).is_some())
 }
 
+/// The clip group of Clip to Bounding Box's own around `id` that can take `rect`: [`own_placement_clip`], or a
+/// slanted one that has that very shape.
+fn placement_clip_for(d: &Document, id: NodeId, rect: &PathData) -> Option<(NodeId, NodeId, NodeId)> {
+    placement_clip_shaped(d, id, |path| same_rectangle(path, rect)).or_else(|| own_placement_clip(d, id))
+}
+
 /// [`own_placement_clip`] with a clipping path that `shape` holds for.
 fn placement_clip_shaped(d: &Document, id: NodeId, shape: impl Fn(&PathData) -> bool) -> Option<(NodeId, NodeId, NodeId)> {
     let ours = |art: NodeId| -> Option<(NodeId, NodeId)> {
@@ -3818,16 +3830,36 @@ fn placement_clip_shaped(d: &Document, id: NodeId, shape: impl Fn(&PathData) -> 
 
 /// The rectangle Clip to Bounding Box keeps image (or placed document) `id` of `d` in (see
 /// [`own_placement_clip`]), in a frame turned like the art's. Fit, Fill and File Dimensions place
-/// the art in it rather than in the art's own bounds, which a Fill has made bigger.
-fn clip_frame(d: &Document, id: NodeId) -> Option<Clip> {
+/// the art in it rather than in the art's own bounds, which a Fill has made bigger. For Transforms it can also be
+/// slanted as the art is ([`clip_within`]).
+fn clip_frame(d: &Document, id: NodeId, preserve: Preserve) -> Option<Clip> {
     let xf = match &d.node(id)?.kind {
         NodeKind::Image(im) => im.xf,
         NodeKind::PlacedDocument(p) => p.xf,
         _ => return None,
     };
-    let (_, c, _) = own_placement_clip(d, id)?;
-    let NodeKind::Path { path, .. } = &d.node(c)?.kind else { return None };
-    turned_as(path, xf)
+    let (_, c, _) = own_placement_clip(d, id).or_else(|| placement_clip_shaped(d, id, slanted_rectangle))?;
+    clip_within(d.node(c)?.path_data()?, xf, preserve)
+}
+
+/// Clip to Bounding Box's rectangle `path` as the clip of art placed with `xf` under `preserve`: a rectangle turned
+/// like the art ([`turned_as`]), or for Transforms, which keeps a shear, one slanted as the art is.
+fn clip_within(path: &PathData, xf: Affine, preserve: Preserve) -> Option<Clip> {
+    turned_as(path, xf).or_else(|| if preserve == Preserve::Transforms { slanted_as(path, xf) } else { None })
+}
+
+/// Path `path` as a rectangle in the axes of art placed with `xf`, shear and all. `None` when its sides don't run
+/// along them.
+fn slanted_as(path: &PathData, xf: Affine) -> Option<Clip> {
+    let (su, sv) = scales(xf);
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    let axes = Affine::new([a / su, b / su, c / sv, d / sv, 0.0, 0.0]);
+    if !(axes.determinant().abs() > 1e-9 && axes.as_coeffs().iter().all(|v| v.is_finite())) {
+        return None;
+    }
+    let local = path.transformed(axes.inverse());
+    let r = local.bounds()?;
+    same_rectangle(&local, &shapes::rectangle(r)).then(|| (axes * Affine::translate(r.origin().to_vec2()), (r.width(), r.height())))
 }
 
 /// Whether clipping path `path` is Clip to Bounding Box's rectangle, also slanted (the clipped art was sheared): four
@@ -3892,14 +3924,14 @@ fn reclip(d: &mut Document, id: NodeId, to: Option<Clip>, clip: bool) -> Result<
 
 /// Clip art `id` of `d` (an object, or the clip group a DCS file's clipping path draws one
 /// through) to `rect`, Placement Options' clip → whether its clip changed: the clip group Clip to
-/// Bounding Box made around it ([`own_placement_clip`]) takes `rect`; a clip group the user made is
+/// Bounding Box made around it ([`placement_clip_for`]) takes `rect`; a clip group the user made is
 /// never reshaped: the art gets a clip group of its own inside it ([`wrap_in_clip`]).
 fn clip_image_to(d: &mut Document, id: NodeId, rect: PathData) -> Result<bool> {
     let path_of = |d: &Document, c: NodeId| match d.node(c).map(|n| &n.kind) {
         Some(NodeKind::Path { path, .. }) => Some(path.clone()),
         _ => None,
     };
-    if let Some((_, c, _)) = own_placement_clip(d, id) {
+    if let Some((_, c, _)) = placement_clip_for(d, id, &rect) {
         if path_of(d, c).is_some_and(|p| same_rectangle(&p, &rect)) {
             return Ok(false);
         }
@@ -4418,12 +4450,12 @@ fn install_with(
                     None => (super::place::pt_per_px(None), None),
                 };
                 let old_pt = point_sizes.get(&n.id).copied().unwrap_or(old_pt);
-                let within = frame.and_then(|f| turned_as(f, im.xf));
+                let within = frame.and_then(|f| clip_within(f, im.xf, o.preserve));
                 let (xf, c) = placed_xf(im.xf, size(im.width, im.height), old_pt, size(img.width, img.height), new_pt, o, within);
                 clip = keep(clip_to(im.xf, old_clip, c, &img, xf, held), held.is_some());
                 let was = std::mem::replace(&mut im.xf, xf);
                 (im.key, im.width, im.height, im.link) = (img.key.clone(), img.width, img.height, link.cloned());
-                turn_box(&mut n, was, xf);
+                turn_box(&mut n, was, xf, o.preserve);
                 show_as_read(&mut n, &img);
                 loss = loss.or(colors.settle(&mut n, awaited));
             }
@@ -4451,7 +4483,7 @@ fn install_with(
         let o = PlacementOptions { preserve: placing.preserve.unwrap_or(im.placement.preserve), ..im.placement };
         let size = |w: u32, h: u32| (w as f64, h as f64);
         let old_pt = point_sizes.get(id).copied().unwrap_or_else(|| file_pt(d, &im.key));
-        let (xf, clip) = placed_xf(im.xf, size(im.width, im.height), old_pt, size(img.width, img.height), new_pt, o, clip_frame(d, *id));
+        let (xf, clip) = placed_xf(im.xf, size(im.width, im.height), old_pt, size(img.width, img.height), new_pt, o, clip_frame(d, *id, o.preserve));
         // Placement Options' clip (ClipTo::Path, which Clip to Bounding Box's own clip group takes:
         // see [`reclip`]), else the clipping path of a DCS file (read again with its plates) or of
         // a PSD or PSB file.
@@ -4461,13 +4493,13 @@ fn install_with(
         let was = im.xf;
         // The clip group of the old file's clipping path turns with the image.
         if let Some(group) = file_clip_group(d, *id) {
-            turn_group(d, group, was, xf);
+            turn_group(d, group, was, xf, o.preserve);
         }
         if let Some(n) = d.node_mut(*id)
             && let NodeKind::Image(im) = &mut n.kind
         {
             (im.key, im.width, im.height, im.xf, im.link) = (img.key.clone(), img.width, img.height, xf, link.cloned());
-            turn_box(n, was, xf);
+            turn_box(n, was, xf, o.preserve);
             show_as_read(n, &img);
             loss = loss.or(colors.settle(n, awaited));
         }
@@ -4500,7 +4532,7 @@ fn install_with(
                 // The old file's clip group, with no clip group of Clip to Bounding Box's around it,
                 // becomes that one: it takes the rectangle rather than staying a plain group inside
                 // a new one.
-                None if own_placement_clip(d, id).is_none() => {
+                None if placement_clip_for(d, id, &placement).is_none() => {
                     set_clip_path(d, id, placement, Some(FillRule::NonZero));
                     if let Some(g) = d.parent_of(id).and_then(|g| d.node_mut(g)) {
                         g.extras_mut().placement_clip = true;
@@ -8664,7 +8696,7 @@ fn placement_options(s: &mut Session, p: &Value) -> Result<Value> {
         let clips = selected_clips(d, sel);
         let (changed, applied, previewing) = editing_brush_art(d, |d| -> Result<_> {
             // Where Clip to Bounding Box already keeps the art.
-            let within: Vec<Option<Clip>> = ids.iter().map(|id| clip_frame(d, *id)).collect();
+            let within: Vec<Option<Clip>> = ids.iter().map(|id| clip_frame(d, *id, Preserve::Bounds)).collect();
             let mut changed = false;
             for id in &ids {
                 if let Some(o) = d.stored_node_mut(*id).and_then(placement_mut) {
@@ -8782,9 +8814,9 @@ fn apply_placement(d: &mut Document, ids: &[NodeId], within: &[Option<Clip>]) ->
                 NodeKind::PlacedDocument(p) => p.xf = placed,
                 _ => {}
             }
-            turn_box(n, xf, placed);
+            turn_box(n, xf, placed, o.preserve);
             if let Some(group) = file_group {
-                turn_group(d, group, xf, placed);
+                turn_group(d, group, xf, placed, o.preserve);
             }
         }
         if reclip(d, file_group.unwrap_or(*id), to, o.clip)? || moved {

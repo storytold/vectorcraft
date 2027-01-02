@@ -25110,7 +25110,8 @@ their place and clip until they are relinked (also with `preserve`, which sets o
 their corners then too. Art
 the clip group already holds is placed in its rectangle (`transforms` keeps it where it is), and with `clip: false` it leaves the group, which goes (the art is selected in its place), or stays as a plain group when
 it has more than the clip (an opacity, a name…) or an export asset, saved selection or variable names it; a clip group the user made is
-never reshaped or taken away: the art gets its own inside it, also when the two have the same rectangle. Options set as they were, with nothing to move, change nothing (no undo step). It returns
+never reshaped or taken away: the art gets its own inside it, also when the two have the same rectangle. So is one that `clip` made in a document
+saved by an earlier version, which didn't mark its clip groups: `clip: false` leaves the art cropped by it, and Release Clipping Mask takes it away. Options set as they were, with nothing to move, change nothing (no undo step). It returns
 `{ids, placement, applied, embedded?, previewing?, waiting?, distorted?}`: `applied` holds the ids that moved, changed size, or were clipped or
 let out of their clip, and `previewing` the linked images `fileDimensions` left in place because only their preview is
 loaded, which doesn't keep the file's resolution. `waiting` holds the linked objects outside the layers, and
