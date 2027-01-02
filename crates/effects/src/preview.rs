@@ -1397,14 +1397,15 @@ impl RasterBounds {
 
     /// These boxes grown by what `fx` paints past them. A Rasterize makes its image on the document's
     /// grid at `ppi`: on white over the whole [`Self::extent`], else over the paint. With Create
-    /// Clipping Mask it paints only inside `clip`. An image that is not on white is clear around the
-    /// paint, so in a turned frame it paints no farther than the paint there and the pixels at its edge.
+    /// Clipping Mask it paints only inside `clip`; [`BlurReach::Room`] takes the whole image all the
+    /// same. An image that is not on white is clear around the paint, so in a turned frame it paints no
+    /// farther than the paint there and the pixels at its edge.
     /// Empty paint stays empty through an effect that paints only where its input has pixels.
     fn spread(self, fx: &RasterFx, clip: Option<Self>, a: Affine, ppi: f64, blurs: BlurReach) -> Self {
         let empty = self.empty && needs_paint(fx);
         let extent = self.grown_extent(fx, ppi);
         if let RasterFx::Rasterize(z) = fx {
-            let clip = clip.filter(|_| z.clipping_mask);
+            let clip = clip.filter(|_| z.clipping_mask && !matches!(blurs, BlurReach::Room));
             if let Some(clip) = clip
                 && !z.white
             {
@@ -4691,7 +4692,7 @@ mod tests {
     }
 
     /// Of the two boxes measured together, a Transform effect moves both, and only the painted one takes
-    /// in the room of a drop shadow and a blur, which is the same on all sides.
+    /// in the room of a drop shadow, a blur and a rasterized image, which is the same on all sides.
     #[test]
     fn the_painted_box_takes_in_the_room_of_raster_effects() {
         let doc = Document::new(400.0, 300.0);
@@ -4699,11 +4700,15 @@ mod tests {
         let moved = ("distort.transform", serde_json::json!({"moveH": 90}));
         let shadow = ("stylize.dropShadow", serde_json::json!({"x": 30, "y": 0, "blur": 0}));
         let blur = ("blur.gaussian", serde_json::json!({"radius": 20}));
+        // At 72 pixels per inch the image ends on whole points.
+        let image = serde_json::json!({"useDocumentResolution": false, "resolution": 72, "clippingMask": true, "addAround": 30});
+        let clipped = ("rasterize", image);
         for (effects, art_x, room) in [
             (vec![], 0.0, 0.0),
             (vec![moved.clone()], 90.0, 0.0),
             (vec![shadow.clone()], 0.0, 30.0),
             (vec![blur], 0.0, 30.0),
+            (vec![clipped], 0.0, 30.0),
             (vec![moved, shadow], 90.0, 30.0),
         ] {
             let black = Appearance::basic(Paint::solid(vectorcraft_doc::color::Color::BLACK), Paint::None, 0.0);

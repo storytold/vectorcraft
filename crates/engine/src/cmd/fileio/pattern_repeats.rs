@@ -13,7 +13,8 @@ use crate::cmd::fonts::{SharedArt, exported_art};
 pub(crate) const PATTERN_REPEATS_LEFT_OUT: &str = "a pattern fill is drawn without some repeats of its art: effects, symbols or brushes draw that art so far outside the small tile that all of its repeats would exceed the limit; move the art closer to the tile or make the tile larger";
 
 /// [`PATTERN_REPEATS_LEFT_OUT`] when the art of `doc` that shows in `areas` (document space; `None`:
-/// all of it) has such a fill. Nothing is drawn to tell.
+/// all of it) has such a fill. A symbol instance in an area counts with all of its art. Nothing is drawn
+/// to tell.
 pub(crate) fn repeats_left_out_warning(doc: &Document, areas: Option<&[Rect]>) -> Option<&'static str> {
     if doc.patterns.is_empty() && !doc.has_placed() {
         return None;
@@ -23,17 +24,20 @@ pub(crate) fn repeats_left_out_warning(doc: &Document, areas: Option<&[Rect]>) -
     let _reads = doc.nest_placed_reads();
     let brushed = vectorcraft_brush::with_placed_brushes(&doc);
     let (mounted, _) = brushed.with_bitmap_placed_art();
+    let paints_outside = |def: &&PatternDef| def.art.iter().any(|a| a.visible && !paints_in_its_box(a));
+    let suspects: Vec<&PatternDef> = mounted.patterns.iter().filter(paints_outside).collect();
+    if suspects.is_empty() {
+        return None;
+    }
+    // Only the patterns that show are measured.
+    let unshown = exported_art(&mounted, areas, HiddenArtwork::Omitted, false, false, &|_| false).objects.unshown;
     let symbols = mounted.symbol_boxes();
     let leaves_out = |def: &&PatternDef| {
         let shown: Vec<&Node> = def.art.iter().map(|a| &**a).filter(|a| a.visible).collect();
-        !shown.iter().all(|a| paints_in_its_box(a)) && def.leaves_out_painted(&vectorcraft_render::painted_art_boxes(&symbols, &shown))
+        def.leaves_out_painted(&vectorcraft_render::painted_art_boxes(&symbols, &shown))
     };
-    let incomplete: Vec<&PatternDef> = mounted.patterns.iter().filter(leaves_out).collect();
-    if incomplete.is_empty() {
-        return None;
-    }
-    let unshown = exported_art(&mounted, areas, HiddenArtwork::Omitted, false, false, &|_| false).objects.unshown;
-    incomplete.iter().any(|def| !unshown.contains(&SharedArt::Pattern(def.name.clone()))).then_some(PATTERN_REPEATS_LEFT_OUT)
+    let mut shown = suspects.iter().copied().filter(|def| !unshown.contains(&SharedArt::Pattern(def.name.clone())));
+    shown.find(leaves_out).map(|_| PATTERN_REPEATS_LEFT_OUT)
 }
 
 /// Whether `n` is made of paths alone, without an effect or a brush, so that it paints nothing outside
