@@ -36,7 +36,17 @@ fn rect(s: &mut Session) -> NodeId {
 
 /// A calligraphic brush `name` with a flat nib `size` pt wide.
 fn nib(s: &mut Session, name: &str, size: f64) {
-    run(s, "brush.new", json!({"type": "calligraphic", "name": name, "params": {"angle": 30, "roundness": 20, "size": size}}));
+    varied_nib(s, name, size, 0.0);
+}
+
+/// A [`nib`] whose size varies at random by half of `size`.
+fn random_nib(s: &mut Session, name: &str, size: f64) {
+    varied_nib(s, name, size, size / 2.0);
+}
+
+fn varied_nib(s: &mut Session, name: &str, size: f64, by: f64) {
+    let params = json!({"angle": 30, "roundness": 20, "size": size, "variation": [0.0, 0.0, by]});
+    run(s, "brush.new", json!({"type": "calligraphic", "name": name, "params": params}));
 }
 
 /// Graphic style `style`, made from a rectangle stroked with `brush`.
@@ -195,12 +205,12 @@ fn a_library_brush_whose_name_is_taken_gets_a_number() {
 #[test]
 fn a_renamed_library_brush_keeps_its_random_variation() {
     let mut source = session();
-    nib(&mut source, "Nib", 28.0);
+    random_nib(&mut source, "Nib", 28.0);
     brushed_style(&mut source, "Inked", "Nib");
     let data = saved(&mut source, &["Inked"]);
 
     let mut target = session();
-    nib(&mut target, "Nib", 4.0);
+    random_nib(&mut target, "Nib", 4.0);
     let library = loaded(&mut target, &data);
     run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
     assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Nib 2"));
@@ -217,7 +227,7 @@ fn a_renamed_library_brush_keeps_its_random_variation() {
 #[test]
 fn a_library_style_prefers_a_matching_brush_with_the_same_random_variation() {
     let mut source = session();
-    nib(&mut source, "Nib", 28.0);
+    random_nib(&mut source, "Nib", 28.0);
     brushed_style(&mut source, "Inked", "Nib");
     let data = saved(&mut source, &["Inked"]);
 
@@ -225,7 +235,7 @@ fn a_library_style_prefers_a_matching_brush_with_the_same_random_variation() {
     for first in ["Pen", "Nib"] {
         let mut target = session();
         for name in [first, "Quill", "Marker"] {
-            nib(&mut target, name, 28.0);
+            random_nib(&mut target, name, 28.0);
         }
         let target_doc = Arc::make_mut(&mut target.doc_mut().unwrap().doc);
         vectorcraft_brush::set_seed_name(target_doc, first, "Pen");
@@ -239,19 +249,22 @@ fn a_library_style_prefers_a_matching_brush_with_the_same_random_variation() {
 }
 
 /// A style or a pattern tile of the document whose brush has another random variation than the library's is another one
-/// while the document has a brush with the same variation. Without such a brush it is used again.
+/// while the document has a brush with the same variation. Without such a brush, and with brushes whose values are fixed,
+/// it is used again.
 #[test]
 fn a_library_style_is_not_an_own_style_with_another_random_variation() {
-    let mut source = session();
-    nib(&mut source, "Nib", 28.0);
-    brushed_style(&mut source, "Inked", "Nib");
-    tiled_style(&mut source, "Hatched", "Hatch", "Nib");
-    let data = saved(&mut source, &["Inked", "Hatched"]);
+    for (varies, quill_seed, is_new) in [(true, "Nib", true), (true, "Other", false), (false, "Nib", false)] {
+        let new_nib = if varies { random_nib } else { nib };
+        let mut source = session();
+        new_nib(&mut source, "Nib", 28.0);
+        brushed_style(&mut source, "Inked", "Nib");
+        tiled_style(&mut source, "Hatched", "Hatch", "Nib");
+        let data = saved(&mut source, &["Inked", "Hatched"]);
+        let (existing, added) = if is_new { (json!([]), json!(["Inked 2", "Hatched 2"])) } else { (json!(["Inked", "Hatched"]), json!([])) };
 
-    for (quill_seed, existing, added) in [("Nib", json!([]), json!(["Inked 2", "Hatched 2"])), ("Other", json!(["Inked", "Hatched"]), json!([]))] {
         let mut target = session();
-        nib(&mut target, "Nib", 28.0);
-        nib(&mut target, "Quill", 28.0);
+        new_nib(&mut target, "Nib", 28.0);
+        new_nib(&mut target, "Quill", 28.0);
         brushed_style(&mut target, "Inked", "Nib");
         tiled_style(&mut target, "Hatched", "Hatch", "Nib");
         let d = Arc::make_mut(&mut target.doc_mut().unwrap().doc);
@@ -260,11 +273,11 @@ fn a_library_style_is_not_an_own_style_with_another_random_variation() {
         let brushes = vectorcraft_brush::library(doc(&target));
         let library = loaded(&mut target, &data);
         let r = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
-        assert_eq!((&r["existing"], &r["added"]), (&existing, &added), "Quill varies from {quill_seed}");
+        assert_eq!((&r["existing"], &r["added"]), (&existing, &added), "random: {varies}, Quill varies from {quill_seed}");
         assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Nib"));
         assert_eq!(tile_brush(&target, "Hatched"), ("Hatch".to_string(), Some("Nib".to_string())));
         assert_eq!(vectorcraft_brush::library(doc(&target)), brushes);
-        if quill_seed == "Nib" {
+        if is_new {
             assert_eq!(style_brush(&target, "Inked 2").as_deref(), Some("Quill"));
             assert_eq!(tile_brush(&target, "Hatched 2"), ("Hatch 2".to_string(), Some("Quill".to_string())));
             let steps = undo_len(&target);
@@ -281,7 +294,7 @@ fn a_library_style_is_not_an_own_style_with_another_random_variation() {
 #[test]
 fn a_style_library_file_keeps_only_the_seed_names_of_its_brushes() {
     let mut source = session();
-    nib(&mut source, "Nib 2", 28.0);
+    random_nib(&mut source, "Nib 2", 28.0);
     brushed_style(&mut source, "Inked", "Nib 2");
     let seed_key = vectorcraft_brush::SEED_NAMES;
     let plain: Value = serde_json::from_str(&saved(&mut source, &["Inked"])).unwrap();
@@ -309,8 +322,8 @@ fn a_style_library_file_keeps_only_the_seed_names_of_its_brushes() {
     assert_eq!(vectorcraft_brush::library(doc(&target)), brushes);
 
     let mut target = session();
-    nib(&mut target, "Nib 2", 28.0);
-    nib(&mut target, "Quill", 28.0);
+    random_nib(&mut target, "Nib 2", 28.0);
+    random_nib(&mut target, "Quill", 28.0);
     let d = Arc::make_mut(&mut target.doc_mut().unwrap().doc);
     vectorcraft_brush::set_seed_name(d, "Nib 2", "Other");
     vectorcraft_brush::set_seed_name(d, "Quill", "Nib");

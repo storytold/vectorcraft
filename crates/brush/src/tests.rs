@@ -45,6 +45,36 @@ fn all_points(n: &Node, out: &mut Vec<Point>) {
     });
 }
 
+/// A brush varies by its name when a value is drawn at random for its strokes. Values that are fixed, that follow the
+/// pen or that have no range to vary in do not count.
+#[test]
+fn only_brushes_with_random_values_vary_by_name() {
+    let random = Some([Variation::Random; 3]);
+    let nib = |variation, modes| BrushKind::Calligraphic(Calligraphic { variation, modes, ..Default::default() });
+    let scatter = |edit: fn(&mut Scatter)| {
+        let mut s = Scatter::default();
+        edit(&mut s);
+        BrushKind::Scatter(s)
+    };
+    for (what, kind, varies) in [
+        ("a fixed nib", nib([0.0; 3], None), false),
+        ("a nib that varies by nothing", nib([0.0; 3], random), false),
+        ("a nib that follows the pen", nib([0.0, 0.0, 2.0], Some([Variation::Pressure; 3])), false),
+        ("a nib saved before there were modes", nib([0.0, 0.0, 2.0], None), true),
+        ("a random nib", nib([10.0, 0.0, 0.0], random), true),
+        ("a fixed scatter brush", scatter(|_| {}), false),
+        ("a scatter brush that follows the pen", scatter(|s| (s.size, s.modes) = ((50.0, 90.0), Some([Variation::Pressure; 4]))), false),
+        ("a random scatter brush", scatter(|s| s.rotation = (0.0, 90.0)), true),
+        ("a hue jitter", scatter(|s| s.hue_jitter = 20.0), true),
+        ("a saturation jitter", scatter(|s| s.saturation_jitter = 20.0), true),
+        ("a brightness jitter", scatter(|s| s.brightness_jitter = 20.0), true),
+        ("a bristle brush", BrushKind::Bristle(Bristle::default()), true),
+        ("an art brush", BrushKind::Art(ArtBrush::default()), false),
+    ] {
+        assert_eq!(Brush { name: "Nib".into(), kind }.varies_by_name(), varies, "{what}");
+    }
+}
+
 #[test]
 fn mounted_brush_gradients_follow_the_output_origin_once() {
     use vectorcraft_color::{Gradient, GradientKind, GradientPaint};

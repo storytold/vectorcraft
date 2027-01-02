@@ -4114,7 +4114,8 @@ mod reference_tests {
     /// Two files whose brushes differ only in the name their random variation starts from bring in two.
     #[test]
     fn brushes_with_different_seed_names_stay_separate_when_placed_again() {
-        let mut first = holding(Color::BLACK, 1, 2);
+        let mut first = holding(Color::BLACK, 7, 2);
+        assert!(vectorcraft_brush::find(&first, "Nib").unwrap().varies_by_name());
         let mut second = first.clone();
         vectorcraft_brush::set_seed_name(&mut first, "Nib", "Pen");
         vectorcraft_brush::set_seed_name(&mut second, "Nib", "Quill");
@@ -4136,24 +4137,27 @@ mod reference_tests {
         }
     }
 
-    /// Art brushes have no random variation, so that name does not keep them apart.
+    /// Art brushes and calligraphic brushes with fixed values have no random variation, so that name does not keep
+    /// them apart.
     #[test]
     fn art_brushes_with_different_seed_names_share_a_definition_when_placed_again() {
-        let mut first = holding(Color::BLACK, 3, 2);
-        let mut second = first.clone();
-        vectorcraft_brush::set_seed_name(&mut first, "Nib", "Pen");
-        vectorcraft_brush::set_seed_name(&mut second, "Nib", "Quill");
-        let mut target = Document::new(10.0, 10.0);
-        vectorcraft_brush::store(&mut target, &[]);
+        for brush in [3, 1] {
+            let mut first = holding(Color::BLACK, brush, 2);
+            let mut second = first.clone();
+            vectorcraft_brush::set_seed_name(&mut first, "Nib", "Pen");
+            vectorcraft_brush::set_seed_name(&mut second, "Nib", "Quill");
+            let mut target = Document::new(10.0, 10.0);
+            vectorcraft_brush::store(&mut target, &[]);
 
-        for _ in 0..2 {
-            for source in [&first, &second] {
-                let mut placed = art();
-                adopt(&mut target, source, &mut placed, "file.place").unwrap();
-                assert_eq!(names_in(&placed)[2], "Nib");
+            for _ in 0..2 {
+                for source in [&first, &second] {
+                    let mut placed = art();
+                    adopt(&mut target, source, &mut placed, "file.place").unwrap();
+                    assert_eq!(names_in(&placed)[2], "Nib", "default brush {brush}");
+                }
+                let names: Vec<_> = vectorcraft_brush::library(&target).into_iter().map(|brush| brush.name).collect();
+                assert_eq!(names, ["Nib"], "default brush {brush}");
             }
-            let names: Vec<_> = vectorcraft_brush::library(&target).into_iter().map(|brush| brush.name).collect();
-            assert_eq!(names, ["Nib"]);
         }
     }
 

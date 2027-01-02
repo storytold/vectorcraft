@@ -14740,7 +14740,8 @@ supplies under that name, the style is reused and the brush is restored in the s
 document already has under any name is used as it is, with the random placement it has in the document. When the document
 has the brush more than once, the style uses the one with the random placement of the library's brush, or the one of the
 same name when none has it. A style or pattern of the document that uses another of these brushes is then a different
-one, so the library's comes in beside it. An incoming brush gets a number when its name belongs to a different brush or is referenced
+one, so the library's comes in beside it. A brush whose values are all fixed has no random placement to compare. An
+incoming brush gets a number when its name belongs to a different brush or is referenced
 by a document stroke whose brush is missing.
 That reservation includes type paths, opacity masks, Shaper edits, graphic styles and the art of every stored brush, even
 unused ones. A scatter, calligraphic or bristle brush that gets a number keeps the random placement it has in the library.
@@ -23248,8 +23249,8 @@ swatch or a style of the document uses its name for one that the document does n
 resource it uses, does so for one that was missing where it was copied, so it does not show in that art. One pasted
 back into the document it was copied from comes back under its own name, and an image whose key is made from its bytes
 keeps the key. A calligraphic, scatter or bristle brush that is added renamed keeps the random variation of its strokes,
-which starts from its first name. When the document's brush of the same name and definition varies from another name, the
-pasted one is another brush and is added renamed. Linked colours show the document's swatch at their tint (a Lab
+which starts from its first name. When the document's brush of the same name and definition varies at random from another
+name, the pasted one is another brush and is added renamed. Linked colours show the document's swatch at their tint (a Lab
 spot colour as its Spot Colors option says). The composite fonts that the objects' type, graph labels, dimension labels
 and text styles name come too, by the rules for placed art (see `file.place`): one named like an installed font, or like a different composite font of
 the document, joins under a free name such as "Name 2". One the document already has with the same name and definition is

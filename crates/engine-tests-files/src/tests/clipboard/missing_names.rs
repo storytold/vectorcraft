@@ -306,14 +306,17 @@ fn a_renamed_brush_keeps_its_random_variation() {
     assert!(render(&s) == before, "the stroke of the brush copied on differs");
 }
 
-/// A brush here that is equal to the pasted one but varies from another name is another brush. An art brush has no
-/// random variation, so it is the same brush.
+/// A brush here that is equal to the pasted one but varies from another name is another brush. An art brush and a
+/// calligraphic brush with fixed values have no random variation, so each is the same brush.
 #[test]
 fn a_brush_that_varies_from_another_name_is_another_brush() {
-    for (kind, names) in [("calligraphic", vec!["Nib", "Nib 2"]), ("art", vec!["Nib"])] {
+    let random = json!({"variation": [0.0, 0.0, 2.0]});
+    for (kind, params, names) in
+        [("calligraphic", random, vec!["Nib", "Nib 2"]), ("calligraphic", json!({}), vec!["Nib"]), ("art", json!({}), vec!["Nib"])]
+    {
         let mut s = session();
         let art = rect(&mut s, 200.0, 200.0, 20.0, 10.0);
-        s.execute("brush.new", &json!({"type": kind, "name": "Nib", "ids": [art.0]})).unwrap();
+        s.execute("brush.new", &json!({"type": kind, "name": "Nib", "ids": [art.0], "params": params})).unwrap();
         let stroked = brushed(&mut s);
         copy(&mut s, &[stroked]);
         new_doc(&mut s);
