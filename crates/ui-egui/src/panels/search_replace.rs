@@ -675,15 +675,34 @@ impl SearchReplaceUi {
             self.next_id += 1;
             ConditionRow::new(id, field)
         };
-        let paints_of = |node: &Node| {
-            if supports_paint(node) { crate::color_fields::paints(node) } else { (Paint::None, Paint::None) }
-        };
         fn primary_run(node: &Node) -> Option<(&vectorcraft_doc::TextObject, &vectorcraft_doc::TextRun)> {
             match &node.kind {
                 NodeKind::Text(t) => t.runs.iter().find(|r| !r.text.is_empty()).or_else(|| t.runs.first()).map(|r| (t.as_ref(), r)),
                 _ => None,
             }
         }
+        let paints_of = |node: &Node| {
+            if let Some((_, run)) = primary_run(node) {
+                (run.style.fill.clone(), run.style.stroke.clone())
+            } else if supports_paint(node) {
+                crate::color_fields::paints(node)
+            } else {
+                (Paint::None, Paint::None)
+            }
+        };
+        let stroke_w_of = |node: &Node| {
+            if let Some((t, run)) = primary_run(node) {
+                if run.style.stroke.is_none() {
+                    0.0
+                } else {
+                    let mean = || vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12);
+                    let k = t.stroke_scale().filter(|k| k.is_finite() && *k > 0.0).or_else(mean).unwrap_or(1.0);
+                    run.style.stroke_width * k
+                }
+            } else {
+                stroke_width_shown(node)
+            }
+        };
 
         // 1. Common traits across all selected objects (`AND`, capped at `MAX_CONDITIONS`).
         if let Some(kind) = ObjectKind::from_node(first)
@@ -695,7 +714,7 @@ impl SearchReplaceUi {
         }
 
         let (first_fill, first_stroke) = paints_of(first);
-        let first_stroke_w = stroke_width_shown(first);
+        let first_stroke_w = stroke_w_of(first);
         if rows.len() < MAX_CONDITIONS
             && supports_paint(first)
             && let Some(c) = first_fill.color()
@@ -720,7 +739,7 @@ impl SearchReplaceUi {
             && supports_paint(first)
             && !first_stroke.is_none()
             && first_stroke_w > 0.0
-            && nodes[1..].iter().all(|n| supports_paint(n) && !paints_of(n).1.is_none() && (stroke_width_shown(n) - first_stroke_w).abs() <= NUM_EPS)
+            && nodes[1..].iter().all(|n| supports_paint(n) && !paints_of(n).1.is_none() && (stroke_w_of(n) - first_stroke_w).abs() <= NUM_EPS)
         {
             let mut r = alloc(ConditionField::StrokeWeight);
             r.number = Some(first_stroke_w);
@@ -758,7 +777,7 @@ impl SearchReplaceUi {
         {
             let mut r = alloc(ConditionField::Name);
             r.op = ConditionOp::Equals;
-            r.text = first_name.to_string();
+            r.name = first_name.to_string();
             rows.push(r);
         }
 
@@ -783,52 +802,67 @@ impl SearchReplaceUi {
                 let candidate = if let Some(kind) = ObjectKind::from_node(node) {
                     let mut r = alloc(ConditionField::Type);
                     r.object_type = kind;
-                    r
+                    Some(r)
                 } else {
                     let (fill, stroke) = paints_of(node);
-                    let stroke_w = stroke_width_shown(node);
+                    let stroke_w = stroke_w_of(node);
                     if let Some(c) = fill.color() {
                         let mut r = alloc(ConditionField::FillColor);
                         r.color = Some(c);
-                        r
+                        Some(r)
                     } else if let Some((_, run)) = primary_run(node)
                         && !run.style.font_family.trim().is_empty()
                     {
                         let mut r = alloc(ConditionField::Font);
                         r.font = run.style.font_family.clone();
-                        r
+                        Some(r)
                     } else if let Some(sc) = stroke.color() {
                         let mut r = alloc(ConditionField::StrokeColor);
                         r.color = Some(sc);
-                        r
+                        Some(r)
                     } else if !stroke.is_none() && stroke_w > 0.0 {
                         let mut r = alloc(ConditionField::StrokeWeight);
                         r.number = Some(stroke_w);
-                        r
+                        Some(r)
+                    } else if let Some(name) = node.name.as_deref().filter(|s| !s.is_empty()) {
+                        let mut r = alloc(ConditionField::Name);
+                        r.op = ConditionOp::Equals;
+                        r.name = name.to_string();
+                        Some(r)
                     } else {
-                        let mut r = alloc(ConditionField::Opacity);
-                        r.number = Some(f64::from(node.opacity) * 100.0);
-                        r
+                        let op = f64::from(node.opacity) * 100.0;
+                        ((op - 100.0).abs() > OPACITY_EPS).then(|| {
+                            let mut r = alloc(ConditionField::Opacity);
+                            r.number = Some(op);
+                            r
+                        })
                     }
                 };
-                let dup = rows.iter().any(|existing| {
-                    existing.field == candidate.field
-                        && existing.op == candidate.op
-                        && match candidate.field {
-                            ConditionField::Type => existing.object_type == candidate.object_type,
-                            ConditionField::FillColor | ConditionField::StrokeColor => existing.color == candidate.color,
-                            ConditionField::Font => existing.font.eq_ignore_ascii_case(&candidate.font),
-                            ConditionField::StrokeWeight | ConditionField::FontSize => {
-                                existing.number.zip(candidate.number).is_some_and(|(a, b)| (a - b).abs() <= NUM_EPS)
+                if let Some(candidate) = candidate {
+                    let dup = rows.iter().any(|existing| {
+                        existing.field == candidate.field
+                            && existing.op == candidate.op
+                            && match candidate.field {
+                                ConditionField::Type => existing.object_type == candidate.object_type,
+                                ConditionField::FillColor | ConditionField::StrokeColor => existing.color == candidate.color,
+                                ConditionField::Font => existing.font.eq_ignore_ascii_case(&candidate.font),
+                                ConditionField::StrokeWeight | ConditionField::FontSize => {
+                                    existing.number.zip(candidate.number).is_some_and(|(a, b)| (a - b).abs() <= NUM_EPS)
+                                }
+                                ConditionField::Opacity => existing.number.zip(candidate.number).is_some_and(|(a, b)| (a - b).abs() <= OPACITY_EPS),
+                                ConditionField::Name => existing.name.to_lowercase() == candidate.name.to_lowercase(),
+                                ConditionField::Text => existing.text == candidate.text,
                             }
-                            ConditionField::Opacity => existing.number.zip(candidate.number).is_some_and(|(a, b)| (a - b).abs() <= OPACITY_EPS),
-                            ConditionField::Name => existing.text.to_lowercase() == candidate.text.to_lowercase(),
-                            ConditionField::Text => existing.text == candidate.text,
-                        }
-                });
-                if !dup {
-                    rows.push(candidate);
+                    });
+                    if !dup {
+                        rows.push(candidate);
+                    }
                 }
+            }
+            if rows.is_empty() {
+                let mut r = alloc(ConditionField::Opacity);
+                r.number = Some(f64::from(first.opacity) * 100.0);
+                rows.push(r);
             }
             LogicOp::Or
         };
@@ -2886,5 +2920,111 @@ mod tests {
         assert!(ui.conditions.iter().any(|r| r.field == ConditionField::FontSize && r.number.is_some_and(|v| (v - 12.0).abs() < 1e-6)));
         let matched_text = evaluate_query(&s, &ui.build_query(0, tol).unwrap()).unwrap();
         assert!(matched_text.contains(&t1) && matched_text.contains(&t2));
+    }
+
+    #[test]
+    fn from_selection_shared_name_matches_selected_objects() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let make_named_rect = |s: &mut Session, x: f64, fill: &str, name: &str| {
+            let id = NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 40, "height": 30})).unwrap()["id"].as_u64().unwrap());
+            s.execute("paint.setFill", &json!({"ids": [id.0], "color": fill})).unwrap();
+            s.execute("object.setProps", &json!({"ids": [id.0], "name": name})).unwrap();
+            id
+        };
+        let r1 = make_named_rect(&mut s, 10.0, "#e53935", "Badge");
+        let r2 = make_named_rect(&mut s, 70.0, "#1e88e5", "badge");
+        let r_other = make_named_rect(&mut s, 130.0, "#43a047", "Other");
+        let tol = color_tolerance_max(s.doc().unwrap().doc.color_mode);
+
+        let n1 = s.doc().unwrap().doc.node(r1).unwrap().clone();
+        let n2 = s.doc().unwrap().doc.node(r2).unwrap().clone();
+        let mut ui = SearchReplaceUi::default();
+        ui.populate_from_nodes(&[&n1, &n2]);
+        let name_row = ui.conditions.iter().find(|r| r.field == ConditionField::Name).expect("expected shared Name condition");
+        assert_eq!(name_row.name, "Badge");
+        assert_eq!(ui.joiners, vec![LogicOp::And; ui.conditions.len() - 1]);
+
+        let matched = evaluate_query(&s, &ui.build_query(0, tol).unwrap()).unwrap();
+        assert_eq!(matched, vec![r1, r2]);
+        assert!(!matched.contains(&r_other));
+    }
+
+    #[test]
+    fn from_selection_or_fallback_omits_default_opacity() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let path_id = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap()["id"].as_u64().unwrap());
+        let src = NodeId(s.execute("shape.rectangle", &json!({"x": 70, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+        let sym_id = NodeId(s.execute("symbol.new", &json!({"ids": [src.0]})).unwrap()["id"].as_u64().unwrap());
+        let other_text = NodeId(s.execute("text.create", &json!({"x": 10, "y": 90, "text": "Unrelated"})).unwrap()["id"].as_u64().unwrap());
+        let tol = color_tolerance_max(s.doc().unwrap().doc.color_mode);
+
+        let n_path = s.doc().unwrap().doc.node(path_id).unwrap().clone();
+        let mut n_sym = s.doc().unwrap().doc.node(sym_id).unwrap().clone();
+        n_sym.name = None;
+        let mut ui = SearchReplaceUi::default();
+        ui.populate_from_nodes(&[&n_path, &n_sym]);
+        assert!(!ui.conditions.iter().any(|r| r.field == ConditionField::Opacity), "default opacity must not enter OR fallback: {:?}", ui.conditions);
+        let matched = evaluate_query(&s, &ui.build_query(0, tol).unwrap()).unwrap();
+        assert!(matched.contains(&path_id));
+        assert!(!matched.contains(&other_text));
+
+        // Named symbol instance without shared traits uses its name rather than default opacity.
+        n_sym.name = Some("LogoMark".into());
+        ui.populate_from_nodes(&[&n_path, &n_sym]);
+        assert!(ui.conditions.iter().any(|r| r.field == ConditionField::Name && r.name == "LogoMark"));
+        assert!(!ui.conditions.iter().any(|r| r.field == ConditionField::Opacity));
+        assert_eq!(ui.joiners, vec![LogicOp::Or]);
+    }
+
+    #[test]
+    fn from_selection_reads_text_paint_and_font_from_primary_run() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let t1 = NodeId(s.execute("text.create", &json!({"x": 10, "y": 40, "text": "A", "size": 12.0})).unwrap()["id"].as_u64().unwrap());
+        let t2 = NodeId(s.execute("text.create", &json!({"x": 10, "y": 90, "text": "A", "size": 12.0})).unwrap()["id"].as_u64().unwrap());
+        let tol = color_tolerance_max(s.doc().unwrap().doc.color_mode);
+        let red = Color::from_hex("#e53935").unwrap();
+        let blue = Color::from_hex("#1e88e5").unwrap();
+        let green = Color::from_hex("#43a047").unwrap();
+
+        for id in [t1, t2] {
+            let NodeKind::Text(t) = &mut Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().kind else { panic!("expected text") };
+            let mut empty = t.runs[0].clone();
+            empty.text.clear();
+            empty.style.fill = Paint::solid(red);
+            empty.style.stroke = Paint::solid(green);
+            empty.style.stroke_width = 4.0;
+            empty.style.size = 12.0;
+
+            let mut run_a = t.runs[0].clone();
+            run_a.text = "A".into();
+            run_a.style.fill = Paint::solid(blue);
+            run_a.style.stroke = Paint::solid(red);
+            run_a.style.stroke_width = 2.0;
+            run_a.style.size = 12.0;
+
+            let mut run_b = t.runs[0].clone();
+            run_b.text = "B".into();
+            run_b.style.fill = Paint::solid(red);
+            run_b.style.stroke = Paint::None;
+            run_b.style.stroke_width = 0.0;
+            run_b.style.size = 24.0;
+
+            t.runs = vec![empty, run_a, run_b];
+        }
+
+        let n1 = s.doc().unwrap().doc.node(t1).unwrap().clone();
+        let n2 = s.doc().unwrap().doc.node(t2).unwrap().clone();
+        let mut ui = SearchReplaceUi::default();
+        ui.populate_from_nodes(&[&n1, &n2]);
+        let fill_row = ui.conditions.iter().find(|r| r.field == ConditionField::FillColor).expect("expected FillColor");
+        assert_eq!(fill_row.color, Some(blue));
+        let stroke_row = ui.conditions.iter().find(|r| r.field == ConditionField::StrokeColor).expect("expected StrokeColor");
+        assert_eq!(stroke_row.color, Some(red));
+        let weight_row = ui.conditions.iter().find(|r| r.field == ConditionField::StrokeWeight).expect("expected StrokeWeight");
+        assert!(weight_row.number.is_some_and(|w| (w - 2.0).abs() < 1e-6));
+        assert_eq!(evaluate_query(&s, &ui.build_query(0, tol).unwrap()).unwrap(), vec![t1, t2]);
     }
 }
