@@ -11601,6 +11601,8 @@ already walks Image Trace. Short agent entry points:
 - When the canvas outlines unevenly stretched type in a symbol instance, the instance's fill and stroke
   effects follow the corresponding character fills and strokes. This applies with or without a geometry
   effect on the instance itself, and to an instance that takes part in a Pathfinder operation or effect.
+  The fills, strokes and frame that type used as a clipping path paints take neither effect, in Pathfinder too. The art
+  that this type clips still takes them.
 - Reset Transformation (the Symbols panel menu, and Reset on the Control bar while symbol instances are selected):
   `symbol.instance.resetTransform {ids?}` gives the selected symbol instances, in groups too, their symbol's own
   scale again, without rotation, shear or reflection, as one undo step. VectorCraft's own rules: each instance keeps
@@ -13101,8 +13103,9 @@ already walks Image Trace. Short agent entry points:
   The Bucket and the Live Paint Selection tool treat what the clipping masks around a Live Paint group hide as empty
   canvas: a click there takes no face and can reach a Live Paint group below. The frontmost group with a shown face
   under the pointer takes precedence over groups that only have a nearby edge. An edge counts by its nearest part that
-  shows, also across the edge of a mask, a drag paints only where it shows, and a marquee takes the faces and edges that
-  show in it. `livePaint.fill` and `livePaint.strokeEdge` do the same with `point` and `points`, and a `point` where the
+  shows, also across the edge of a mask, a drag reaches faces and edges only where they show, and a marquee takes the faces
+  and edges that show in it. Each face or edge that is reached is painted in full, its hidden part included, so the new
+  paint shows there when the mask is removed. `livePaint.fill` and `livePaint.strokeEdge` do the same with `point` and `points`, and a `point` where the
   masks hide the face, or every edge within `tolerance`, is an error. A `scope` of `connected` or `samePaint` still
   reaches faces and edges of the group that the masks hide. Type in a mask shows what its letters cover, not what is in
   their holes or between them. Where the Bucket or `livePaint.fill {ids}` makes or merges a group from paths, the masks
@@ -13429,8 +13432,8 @@ on OK. Cancel restores the original artwork.
 
 Each fill and stroke (and each character's fill and stroke) can overprint: its inks print over the inks below instead
 of knocking them out. `object.setOverprint {fill?, stroke?, item?, aligned?, ids?}` sets it (groups set their contents, type its
-characters too; while only type paths are selected, or with `typePaths: true` and `ids`, the rows of the type paths change
-instead; `item` aims at one appearance item, and with `aligned: true` at the equal item of each other object;
+characters too; while only type paths are selected and neither `ids` nor `id` is given, or with `typePaths: true` and
+`ids` or `id`, the rows of the type paths change instead; `item` aims at one appearance item, and with `aligned: true` at the equal item of each other object;
 without `item`, `fill` on a grayscale or 1-bit image colorized by
 `paint.setFill` sets whether its color overprints) and `attributes.info {ids?}` reads it back (`null` where the
 objects differ). Overprint Preview (`view.overprintPreview`) and Separations Preview show it; rendering approximates
@@ -13449,7 +13452,8 @@ for a symbol that is also drawn in type, in an isolated group or by an instance 
 symbol whose blend mode comes from the overrides of an instance. Several plates together and Overprint Preview show it
 for Multiply and Color Burn on paths, type and groups of them without effects or brushes, but with several plates not in a symbol that is also drawn in an isolated group. In a
 see-through group, or in type or a symbol instance with an opacity below 100%, overprinting fills, strokes and
-characters leave the ink below the group as solid as it is, unless the group isolates its blending. On an
+characters leave the ink below the group as solid as it is, unless the group isolates its blending. Characters do so only
+in type whose own blend mode is Normal, and not in the art of an opacity mask. On an
 overprinting stroke with a brush, each fill and stroke of the brush's art overprints by itself, over the brush's own art
 too, and a paper white in it knocks out while `discardWhiteOverprint` is on. The art decides so on a stroke that is
 itself paper white too, in both previews, in PDF files and in composite print with Overprints set to Simulate. Art that
@@ -13478,8 +13482,9 @@ there when the graph is drawn again; this rule is VectorCraft's own. With `item`
 topmost visible one of its kind, the graph stores nothing, and neither does it for a row without paint, such as the fill
 of a line. `edit.colors.overprintBlack` and `addon.color.printFixes` store the overprint they change on a mark's,
 line's or label's fill or stroke, and only when that fill or stroke shows the paint the graph stores for it or draws by
-default, whatever the other one shows. A gradient with the stored stops counts as the stored paint, whatever its vector,
-aspect ratio and focal point. The legend labels a pie paints white on its dark wedges (`pieLegend: "wedges"`)
+default, whatever the other one shows. A gradient counts as the stored paint when its type, stops, angle and other
+settings are those of the stored one, whatever its length, position, aspect ratio and focal point. A gradient with another
+angle overprints on the art, and the graph does not store that. The legend labels a pie paints white on its dark wedges (`pieLegend: "wedges"`)
 have a fill that knocks out.
 PDF export writes them with `advanced.overprint: "preserve"` (the default): each overprinting fill and stroke sets a
 graphics state with `/OP true /op true /OPM 1` (`/OPM 0` in PDF/A). With `discardWhiteOverprint` (`document.setup`, on by
@@ -13524,8 +13529,9 @@ every process plate beside their spot inks, with a warning, or are written in pr
 can't hold those inks and in a PDF/A file. Where the covered art prints spot inks, every one there also sets the
 plates of those inks, at 0%, and its RGB and Lab colors are written in CMYK. The spot inks below still print, with a
 warning, through a contour gradient, an image in RGB colors, and any gradient or mesh in a PDF/A file. The same applies
-to RGB colors along or across a stroke and in a composite print job, and to the covered inks past the most that one
-color space (8 inks up to PDF 1.4, with the four process inks) or image holds.
+to colors written in RGB or Lab along or across a stroke and in a composite print job, and to the covered inks past the
+most that one color space holds (8 inks up to PDF 1.4, with the four process inks). When a gradient is written as an image
+that would be too large with the covered inks, the image has none of them, and all of them print through it.
 After conversion to a CMYK destination, PDF export uses DeviceCMYK when colors are written without profile tags or
 when PDF/X carries the destination's CMYK profile as its output intent.
 A gradient with a spot color along or across a stroke is written in its spot and process inks over the whole stroke.
@@ -13539,8 +13545,12 @@ colors use all four process inks. In other files, solid colors that are written 
 and CMYK colors and grays that are written with a color profile (`output.profiles: "all"`) knock out the process inks
 below them, with a warning unless a CMYK color uses all four process inks. An object, group or layer below 100% opacity,
 or with a blend mode, lets the overprinting paint in it keep the inks below the object. With Isolate Blending
-(`isolate`) it does not, and the paint overprints only inside it. Brush art below 100% opacity on an overprinting stroke
-keeps the inks below too, or knocks out with a warning when the art isolates blending. Where opaque pieces of the brush
+(`isolate`) it does not, and the paint overprints only inside it. An object in brush art that is below 100% opacity on an
+overprinting stroke keeps the inks below too, or knocks out with a warning when it isolates blending. When the
+overprinting stroke itself is below 100% opacity, it keeps the inks below unless its brush art has a blend mode that
+reaches the art below the stroke: then it knocks out with a warning. Art that isolates its blending keeps the inks there.
+All of these keep the inks through a mask over the page. Where the art is placed so that this mask is past PDF's number
+limits, the paint knocks out with a warning. Where opaque pieces of the brush
 art of one overprinting stroke overlap, each keeps the inks of the ones below it, so their inks add up. Fills and strokes
 at 0% opacity do not overprint. These are VectorCraft's own rules.
 In a PDF/A file every image colored with a spot color or [Registration] is written in process
@@ -13844,6 +13854,7 @@ Every object's 3D effect must be Extrude & Bevel (front only at a depth of 0; `f
 `side`, its walls and bevels, does not), Rotate (the Plane type, front only), Revolve (front only: its swept
 side) or Inflate (`front` or `back`, and `back` only with Both sides and Cap on), and `symbol` must name a document symbol; otherwise the command is refused and nothing changes. It returns `{ids, graphic}`.
 A graphic is also refused when its art or the painted 3D surfaces under it are past the limits in [three-d.md](three-d.md#graphics).
+In wireframe mode, which draws no graphics, these limits are not checked.
 On Revolve and on Extrude & Bevel's side, `x` and `y` are measured on the side unrolled flat from its middle (on
 Extrude & Bevel, `x` along the outline, clockwise from its top, and `y` from the front toward the back), and a
 graphic that does not fit starts scaled to fit the part of Extrude & Bevel's side unrolled about `x` = 0 that does
@@ -13879,9 +13890,11 @@ visibility, lock, opacity, blending mode, knockout, opacity mask, attributes, sl
 are selected.
 A layer in `ids` stays a layer: its members are replaced by the edges, which are selected, and its ruler guides and
 paths made into guides stay.
-A selected member of a compound shape that has a visible 3D effect stands for the compound shape, unless
-the member is targeted by its circle in the Layers panel.
-Paths of a compound path always stand for the compound path. Objects without a visible 3D effect do not change.
+Without `ids`, a selected member of a compound shape stands for the compound shape when a visible 3D effect is on the
+shape itself, unless the member is targeted by its circle in the Layers panel. An effect on a fill or stroke of the shape
+does not count. Paths of a compound path stand for the compound path, which can stand for a compound shape around it in
+the same way. With `ids`, a path of a compound path stands for the compound path, and every other id is taken as given.
+Objects without a visible 3D effect do not change.
 It is one undo step and returns `{ids}`, the groups. It is an error, and nothing changes, when nothing is selected or given, when no object
 has a visible 3D effect, when an object's solid can't be built or the canvas draws its source art in its place, or when one object's wireframe has more than
 1,000,000 edges.
@@ -14366,8 +14379,8 @@ model. Colors that no row holds, such as preserved White and Black, and excluded
 
 `recolor.pickTheme {picks, colors?, hideTemplates?}` is the dialog's Color Theme Picker: it returns the color palette of the art picked
 as `colors` (keys, the most used first), `objects` (how many objects it read), and `clipWorkLimited` (whether
-artwork was left out because the clipping visibility checks reached their limit or because clipping paths cross too often
-to combine), and changes nothing. Each pick is
+artwork was left out because the clipping visibility checks reached their limit or because nested clipping paths cross
+too often to combine), and changes nothing. Each pick is
 `{at: [x, y]}`, a click that reads the object a Selection tool click there takes with everything inside it, or
 `{rect: [x0, y0, x1, y1]}`, a marquee that reads every painted object it touches and the part of each image inside it
 (document points; 1 to 256 picks, which add up). It reads visible fills and strokes, gradient stops, text, mesh points,
@@ -14379,7 +14392,9 @@ clips, it reads only what shows inside the clipping path or the mask art, and a 
 marquee touches is read whole. The symbol instances read place at most 16,000,000 objects in all, as on the canvas,
 and an instance whose art would pass that is left out. Clipping visibility checks share a limit of 4,000,000 path
 elements, including bounding-box rejection and filled geometry. Artwork whose visibility cannot be checked within
-that limit, or whose clipping paths cross too often to combine, is left out; `clipWorkLimited` is true and the dialog reports that the theme is incomplete.
+that limit, or that is inside nested clipping paths that cross too often to combine, is left out; `clipWorkLimited` is true and the dialog reports that the theme is incomplete.
+When the members of one clipping path cross each other too often, the art is read through the members that can be
+combined, and `clipWorkLimited` does not report that.
 The pixels read inside clip groups are tested against at most
 4,000,000 clipping-path elements in all; the picks of an image inside clip groups that would pass that are left out. Hidden or fully transparent objects and fill or stroke items are left out, and locked
 objects are read. Template layers are read unless `hideTemplates` is true (default false), which leaves them out, in
@@ -14686,7 +14701,8 @@ for that library swatch otherwise. When the document's tint or gradient links to
 (deleted without unlinking), that color comes back under its own name. A pattern is found again when it was pasted
 with Add or Merge for all of its colors; one pasted with Merge for some colors and Add for others is added again as a
 copy. A tint, a gradient and a pattern's art linked to a Lab spot color come in with the color the document shows for
-it: its Lab values, or its CMYK equivalent when `swatch.spotOptions` has `useLab: false`.
+it: its Lab values, or its CMYK equivalent when `swatch.spotOptions` has `useLab: false`. A gradient stop that prints
+process plates beside the ink keeps the mixed color that the library stores for it.
 `added` lists the colors the pattern's art, a tint or a gradient brings too. A document with
 no swatches, and a `.ai`, `.eps` or PostScript file whose swatches are only the default ones, are refused with
 "`<file>` has no swatches of its own", unless the document has graph designs: it then loads with no swatches. The
@@ -15467,7 +15483,8 @@ not pass art that it overlaps and that is not a target, nor the fill, stroke or 
 overlaps, and it does not leave or enter a clip group, a clipping layer, or a layer or group with opacity, a blend mode,
 an opacity mask, effects, a fill or a stroke, except that flat art of clipped objects can go outside their clipping path.
 There is one more exception: when the topmost object of another group of objects that flatten together lies between two
-objects of this group in paint order and the two groups touch, this group stays whole in the place of its topmost object.
+objects of this group in paint order and the two groups touch, this group is not split for its place. It goes where all of
+its objects look the same when there is such a place, and otherwise to the place of its topmost object.
 The same goes for a knockout layer or group, and for one with Knockout Group off in a knockout group or page.
 Objects of a knockout page or group that flatten together knock each other out in the flat art as they do on the page.
 A plain group among the targets that is in a knockout layer or group, or on a knockout page with `preserveAlpha`, stands for
@@ -15476,10 +15493,12 @@ flat art, unless that takes the place of an object outside it and leaves the gro
 that holds hidden or locked objects, flattens as one object, and so does every such group with `balance` 0.
 The art of an opacity mask or a pattern that is being edited is drawn apart from the page, so Page Knockout Group does not
 count for it, here, in `object.rasterize` and in `object.vectorHalftone`. It also flattens apart from targets on the page.
+Those two commands make one piece of art of all their objects. When these include objects of the page, the edited
+objects next to each other in paint order knock out the page objects below them as one group, and not each other.
 Those two commands also draw objects of a knockout layer or group with its knockout when the group itself is not a target.
-An object on a knockout page or in a knockout group that is at 0% opacity, or a group that holds one, stays as it is when its bounds overlap those of art
+An object on a knockout page or in a knockout group that is at 0% opacity, or a group that holds one, stays as it is when the bounds of the object at 0% opacity overlap those of art
 that it knocks out and that is not a target, of a clipping path's paint there, or of a target there that is flattened
-apart from it. An object with `knockoutShape: true` does not count. In the flat art too, art that blends in an isolated
+apart from it. Only `textToOutlines`, `strokesToOutlines` and `preserveOverprints: false` still change what stays. An object with `knockoutShape: true` does not count. In the flat art too, art that blends in an isolated
 layer or group blends only with the art in that layer or group.
 The place is also in a layer that prints, shows and is a template as that of the topmost object does. An object that
 blends with the art below it stays with that art in an isolated layer or group, and so does an object under art there that
@@ -15493,7 +15512,8 @@ below the fill. Flat art over a stroke or type frame of a clipping path, or over
 not have in it keeps its opacity, unless one of its objects blends or knocks out art below it regardless of its own
 opacity. Where only those fills or objects that
 are flattened apart from it show, the flat art covers nothing, but an image in it that is not clipped covers its whole
-rectangle, which is no larger than the bounds of its objects.
+rectangle, or with `preserveAlpha` only the part of it that is not transparent. The rectangle is at most the bounds of its
+objects with one pixel more on each side, and is then rounded up to whole pixels at the right and the bottom.
 A layer among the targets that is not flattened as one object stands for the objects in it and in its sublayers. In such
 a layer, the clipping path of a clipping layer stays
 as it is, except when it paints a fill, stroke or type frame with transparency, or an opaque one that the flat art of a
@@ -16435,10 +16455,11 @@ and strokes and the opacity and blend mode of the type. An operation stops with 
 when a limit leaves out some of that art. Trap takes the letters alone, except in a compound shape or a group with a
 Pathfinder effect, whose area has the graphics too.
 Members of an expanded Intertwine that are raised over others in some areas stay in front there in Divide, Trim, Merge
-and Crop. When the raised objects are too complex to compare, or the shapes and those areas are too complex
-for one planar map, the operation reports an error that ends in "select fewer objects". Divide with open paths keeps the
-stacking order where cutting its pieces by those areas is too complex, and the reply then includes a `warning` that the
-raised objects may not be in front.
+and Crop. When the raised objects are too complex to compare, the operation reports an error that ends in "select fewer
+objects". So do Trim, Merge, Crop and Divide of closed paths when the shapes and those areas are too complex for one planar
+map. Divide with open paths reports an error that ends in "select fewer paths" when cutting by the open paths is too
+complex. Otherwise, when its result is the same as without the raised areas although these change which shape is in front,
+or that can't be told, the reply includes a `warning` that the raised objects may not be in front.
 The panel turns on its Shape Modes, Trap and Repeat by the number of shapes that take part: hidden objects among several
 selected ones, objects that hold only hidden art, and a path, compound path or type that clips a group do not count. The
 clipping path of a clipping layer with a live Pathfinder effect counts, as the effect takes it. A path that a group's
@@ -16488,11 +16509,13 @@ blend mode or that a raster effect changes, but the command looks only at the se
 taken into account: an object that overprints in a group with it counts as showing the art below that group, so a trap on it can be left out. The live effect doesn't tell apart what a group with opacity or a blend mode
 holds: an object in it counts as see-through to the others in it as well, so a trap on it can be left out where the object hides more of that ink. In PDF/A-2
 files, which are written without overprint mode 1, a trap still replaces the process inks it doesn't have.
-A trap of or into a gradient is made only where it adds an ink along the edge. An ink that one stop of an overprinting gradient has
+A trap of or into a gradient is made only when it adds an ink at one of the points compared, which are spread around the
+trap and at its corners. It then follows the whole edge, also where it adds nothing. An ink that one stop of an overprinting gradient has
 replaces the same ink below all along the gradient. Between a gradient and a solid color, a trap that has less of an ink than the color
 or a stop of the gradient that it lies on is therefore a gradient too, also when a solid color spreads: its stops have the most of
 each ink that either has. Between two gradients, and where the ink amounts below are not known or the art below shows through, the trap
-leaves out an ink that it would lower at a point along the edge, and it always leaves out such a spot ink. A gradient that has RGB or
+leaves out an ink that it would lower at one of these points, and it always leaves out such a spot ink. In a narrow strip
+between two of the points, such a trap can still lower an ink below it. A gradient that has RGB or
 Lab stops without a spot swatch, or that is Perceptual or mixed around the hue wheel, spreads with its own colors. These traps do not keep clear of
 objects below the one they lie on. When the command finds no
 other edge, it fails with "no edges of different colours meet".
@@ -17338,7 +17361,9 @@ When the swatch takes another color, or the stop another ink on pasting or anoth
 its swatch is no longer a spot color, the stop loses its process plates and shows a tint of the swatch.
 A spot stop separates on its plate. A linear or radial gradient whose stops are all tints of one spot ink (or
 paper white, 0 %) exports to PDF as a Separation shading, and one that mixes spot inks with each other or with other
-colors exports as a DeviceN shading of the spot and process inks. A spot swatch named exactly `Cyan`, `Magenta`,
+colors exports as a DeviceN shading of the spot and process inks. In the art of an overprinting brush stroke or in
+overprinting pattern tiles, a gradient of one spot ink that covers other art is a DeviceN shading too, and a PDF/A export
+writes it in process colors, with a warning. A spot swatch named exactly `Cyan`, `Magenta`,
 `Yellow` or `Black` (the case counts) prints in its gradients on the process plate of that name: its tint is layered
 over the amount a stop has there already, and a gradient of that swatch alone is a DeviceN shading of the process ink,
 so it shows in the plate's color. Other spot inks beside it keep their plates. When that swatch has no solid color, it is
@@ -27252,9 +27277,10 @@ that carries Extrude & Bevel, Revolve, Inflate or Rotate as a 3D asset, named af
 collected as a 3D asset keeps it. An object in `ids` without such an effect is refused. Without `ids`, the selected
 objects without one are left out, and so are a group or layer whose 3D effect is on a fill or stroke (it draws nothing
 to export) and a selected object inside another selected 3D object.
-Without `ids`, a selected member of a compound shape with a 3D effect that can be exported stands for the compound
-shape, unless the member is targeted by its circle in the Layers panel. A selected path inside a compound path
-stands for the compound path. With `ids`, each id is taken as given, including the id of a path inside a compound
+Without `ids`, a selected member of a compound shape stands for the compound shape when a visible 3D effect is on the
+shape itself, unless the member is targeted by its circle in the Layers panel. An effect on a fill or stroke of the shape
+does not count. A selected path inside a compound path stands for the compound path, which can stand for a compound shape
+around it in the same way. With `ids`, each id is taken as given, including the id of a path inside a compound
 path. The command is refused when no selected object is left.
 A 3D asset's Format is `usda`, `usdz`, `gltf` or `obj`. New assets default to `usda`, or `gltf`
 when the object uses a library surface. The panel shows a Format row for the 3D assets it would export, and
@@ -28583,7 +28609,8 @@ to `object.expand`, to `effect.expandAppearance`, to `object.expandBrush`, to `b
 `object.path.outlineStroke`, to `type.createOutlines`, to `symbol.breakLink`, to `symbol.delete` when it expands the instances,
 and to `object.flattenTransparency` when it replaces a Repeat with its copies. The Expand commands and
 those named after them here also take a negative offset or an inverted wrap off the art they make, and off a group around it, when the pieces of that art or group have
-more than 800 anchors and subpaths together, too many to join. One piece alone needs no joining and keeps them. A gradient mesh counts as its
+more than 800 anchors and subpaths together, too many to join. One piece alone needs no joining and keeps them. Outside
+`object.expandBrush`, a clipping path that clips to where its members overlap also keeps them when that overlap is one piece or has at most 800 anchors and subpaths. A gradient mesh counts as its
 bounds, and the group that `object.mesh.expand` or `object.expand` makes of it by the outlines of its pieces, so the same limits apply
 there. While its pieces wrap type they meet, and without the options they overlap, as those of a mesh without a text wrap do.
 The same limits apply to the other Global Edit members that get the art of an expanded object. When the outline of a group with a text wrap counts such an object, the group loses its options first. A
