@@ -67,6 +67,8 @@ fn skips_repeats(m: &[u8], at: usize, name: &str, scan: &Scan) -> bool {
 fn is_negated(m: &[u8], mut from: usize, end: usize) -> Option<(bool, bool)> {
     let mut last = matching(m, skip_turbofish(m, skip_ws(m, end)))?;
     let (mut negated, mut loose) = (false, false);
+    // The part of the group from `from` that has the search.
+    let mut inner = from;
     loop {
         let before = negated;
         let mut head = m[..from].trim_ascii_end();
@@ -88,11 +90,18 @@ fn is_negated(m: &[u8], mut from: usize, end: usize) -> Option<(bool, bool)> {
             let word = value.len() - value.iter().rev().take_while(|&&c| is_ident(c)).count();
             negated ^= differs(head.ends_with(b"=="), &value[word..])?;
         }
-        let with_more = || (from..last).any(|at| m[at..].starts_with(b"&&") && enclosing_open(m, at) == Some(from));
-        loose |= negated != before && m[from] == b'(' && with_more();
+        loose |= negated != before && inner > from && is_in_and(m, (from, last), inner);
         let Some(group) = enclosing_open(m, from).filter(|&open| is_group(m, open)) else { return Some((negated, loose)) };
-        (from, last) = (group, matching(m, group)?);
+        (inner, from, last) = (from, group, matching(m, group)?);
     }
+}
+
+/// Whether the part at `inner` of the group `m[open..close]` is an operand of an `&&`. An `||` ends the operands of one.
+fn is_in_and(m: &[u8], (open, close): Span, inner: usize) -> bool {
+    let of_group = |at: &usize, operator: &[u8]| m[*at..].starts_with(operator) && enclosing_open(m, *at) == Some(open);
+    let from = (open..inner).rfind(|at| of_group(at, b"||")).unwrap_or(open);
+    let to = (inner..close).find(|at| of_group(at, b"||")).unwrap_or(close);
+    (from..to).any(|at| of_group(&at, b"&&"))
 }
 
 /// The block of the `if` whose condition has the search in `from..to`, when it ends with `continue`.
@@ -231,7 +240,10 @@ mod tests {
             // They add an item that the list has when the other value is false.
             ("(ids.contains(&i.id) && i.shown) == false", 0),
             ("!(ids.contains(&i.id) && i.shown)", 0),
+            ("!(force || i.shown && ids.contains(&i.id))", 0),
             ("!(ids.contains(&i.id) || i.hidden(a && b))", 1),
+            ("!(force && full || ids.contains(&i.id))", 1),
+            ("!(ids.contains(&i.id) || force && full)", 1),
             // The answer depends on another value.
             ("!(ids.contains(&i.id) == keep)", 0),
             ("keep != ids.contains(&i.id)", 0),

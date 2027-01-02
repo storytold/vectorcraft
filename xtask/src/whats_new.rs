@@ -100,6 +100,7 @@ fn has_picture(bytes: &[u8]) -> bool {
                 has_header = true;
             }
             _ if !has_header => return false,
+            b"IHDR" => return false,
             b"IDAT" => has_data |= !data.is_empty(),
             b"IEND" => return has_data && data.is_empty() && after.is_empty(),
             _ => {}
@@ -521,6 +522,7 @@ const DRAWING: &[Feature] = &[
         for (name, chunks) in [
             ("no image data", [PNG_START, header, end].concat()),
             ("no header", [PNG_START, data, end].concat()),
+            ("two headers", [PNG_START, header, header, data, end].concat()),
             ("no end", [PNG_START, header, data].concat()),
             ("data after the end", [DOT, b"\0"].concat()),
             ("data in the end", [PNG_START, header, data, b"\0\0\0\x01IEND\0", &crc32(b"IEND\0").to_be_bytes()].concat()),

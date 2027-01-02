@@ -22,7 +22,9 @@ use std::cell::OnceCell;
 
 use super::flow::{Callable, Source, Span, arguments, binding, callables, path_start, plain_let, receiver, unborrowed};
 use super::loops::constant;
-use super::{File, Hit, Rule, TestFn, block_close, calls_at, contains, is_assignment, is_ident, literals_in, norm, skip_ws, unescape, words};
+use super::{
+    File, Hit, Rule, TestFn, block_close, calls_at, contains, is_assignment, is_ident, literals_in, norm, skip_ws, statement_end, unescape, words,
+};
 
 /// The commands that write the document to their `path`.
 const SAVES: &[&str] = &["document.save", "file.save", "file.saveAs", "file.saveAsTemplate", "file.saveCopy"];
@@ -148,7 +150,8 @@ fn tag_of(file: &File, all: &OnceCell<Vec<Callable>>, (from, to): Span) -> Optio
         None if plain_let(m, at).is_some() => {
             let (_, value) = plain_let(m, at)?;
             let given = words(m, name.as_bytes(), value.1, start).into_iter().rfind(|&at| is_assignment(m, skip_ws(m, at + name.len())))?;
-            Some(format!("{name}@{given}"))
+            let equals = skip_ws(m, given + name.len());
+            of_text((equals + 1, statement_end(m, equals))).or_else(|| Some(format!("{name}@{given}")))
         }
         _ => Some(format!("{name}@{at}")),
     }
@@ -341,6 +344,8 @@ mod tests {
             ("let one = \"a\"; let two = \"a\";", "one", "", "two", 0),
             ("", "&name(1)", "", "&name(1)", 0),
             ("let mut tag = \"a\"; tag = \"b\";", "tag", "", "tag", 0),
+            ("let mut tag = name(); tag = other();", "tag", "", "tag", 0),
+            ("let mut tag = \"a\";", "tag", "tag = \"a\";", "tag", 0),
             ("let mut tag = \"a\"; tag = \"b\";", "tag", "tag = \"c\";", "tag", 1),
             ("let tag = \"a\";", "tag", "let tag = \"b\";", "tag", 1),
             ("let tag = name();", "tag", "let tag = name();", "tag", 1),

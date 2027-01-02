@@ -72,8 +72,9 @@ fn to_slashes(file: &File, args: &[Span]) -> bool {
 }
 
 /// The part of the value of a local that `rest`, the code after the name of the local, reads: the element of a
-/// tuple for `.1`, or what a struct gives its field for `.text`. It is the whole value for a method call, and
-/// for an element of a value that is not written as a tuple. `None` is a field that the value does not show.
+/// tuple for `.1`, or what a struct gives its field for `.text`. It is the whole value for a method call, for
+/// an element of a value that is not written as a tuple, and for a field of a value without braces, as
+/// `Link::new(text)`. `None` is a field that the value does not show.
 fn part_of(m: &[u8], mut value: Span, mut rest: Span) -> Option<Span> {
     loop {
         let dot = skip_ws(m, rest.0);
@@ -91,7 +92,7 @@ fn part_of(m: &[u8], mut value: Span, mut rest: Span) -> Option<Span> {
         } else if m.get(skip_turbofish(m, skip_ws(m, end))) == Some(&b'(') {
             return Some(value);
         } else {
-            let open = from + m[from..to].iter().position(|&c| c == b'{')?;
+            let Some(open) = m[from..to].iter().position(|&c| c == b'{').map(|open| from + open) else { return Some(value) };
             if matching(m, open)? + 1 != to {
                 // The struct is in a branch, as in `if a { Link { text: … } } else { … }`.
                 let given = |at: usize| {
@@ -233,6 +234,7 @@ mod tests {
             r#"    let pair = ("a", (dir.to_string_lossy(), 1)); pair.1.0.replace('\\', "/")"#,
             r#"    let link = Link { id: 1, text: dir.to_string_lossy() }; link.text.replace('\\', "/")"#,
             r#"    let link = if own { Link { text: name() } } else { Link { text: dir.to_string_lossy() } }; link.text.replace('\\', "/")"#,
+            r#"    let link = Link::new(dir.to_string_lossy()); link.text.replace('\\', "/")"#,
             r#"    let parts = split(dir.to_string_lossy()); parts.1.replace('\\', "/")"#,
             r#"    let text = if let Some(text) = dir.to_str() { text } else { "" }; text.trim().replace('\\', "/")"#,
             // The block of another system, and of a condition that also holds there.
