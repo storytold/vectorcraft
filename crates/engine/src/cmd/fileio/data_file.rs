@@ -33,7 +33,8 @@ impl OwnFiles {
     /// Runs `write`, which writes the file at `path`. When `path` leads to the own file of an open document, the
     /// writers of this module compare that file just before they replace it, and refuse when another
     /// program changed it since the app read or wrote it ([`comparing_own_file`]). Every document whose own file
-    /// `path` leads to after the write then knows the version written, so its next save replaces it. A document
+    /// `path` leads to after the write then knows the version written, so its next save replaces it, and
+    /// [`Session::take_data_files`] lists that version for a frontend that watches the file. A document
     /// whose file was another hard link to the replaced one keeps the version it knows: the write leaves that
     /// file as it is.
     pub(crate) fn replacing<T>(&self, path: &str, write: impl FnOnce() -> T) -> T {
@@ -45,7 +46,7 @@ impl OwnFiles {
         let (out, written) = comparing_own_file(Some(file.named(path)), path, write);
         if let Some(written) = written {
             for (cell, file) in own.iter().filter(|(_, file)| file.is_at(path)) {
-                cell.set(written.named(file.path()));
+                cell.set_data_file(written.named(file.path()));
             }
         }
         out

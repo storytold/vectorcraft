@@ -1072,12 +1072,33 @@ pub(crate) fn engine_saves(app: &mut VectorcraftApp) {
         // A script's save is taken in after the slice that made it, outside the roots the script ran in.
         let automated = app.automation_asked() || saved.scope.is_confined();
         saved.scope.run(|| crate::unsaved::save_goes_on(app, saved.uid, automated));
-        let (key, path, stamp) = (save_key(saved.uid), Path::new(&saved.path), Some(FileStamp::of(&saved.metadata)));
-        if may_read(ScopeHandle::capture(), path) {
-            app.saves.watch.known_as_digest(key, path, stamp, saved.digest);
-        } else {
-            app.saves.watch.known_stamp_only_as(key, path, stamp);
+        note_engine_write(app, saved.uid, &saved.path, &saved.metadata, saved.digest);
+    }
+    // A data file that is listed was written after the save of the same document.
+    data_files(app);
+}
+
+/// Takes in the files that hold something else than the drawing, such as a library or a preset, and that were
+/// written over the own files of open documents. The next save of each document compares its file with the
+/// version written. The document counts as changed as before, and its automatic save stays as it is.
+#[cfg(not(target_arch = "wasm32"))]
+fn data_files(app: &mut VectorcraftApp) {
+    for (uid, file) in app.session.take_data_files() {
+        if let (Some(metadata), Some(digest)) = (file.metadata(), file.digest()) {
+            note_engine_write(app, uid, file.path(), metadata, digest);
         }
+    }
+}
+
+/// Records the version with `metadata` and the SHA-256 `digest`, which a writer of the engine left at `path`, as
+/// the one of document `uid`'s file. A file that may not be read is known by its stamp alone.
+#[cfg(not(target_arch = "wasm32"))]
+fn note_engine_write(app: &mut VectorcraftApp, uid: u64, path: &str, metadata: &std::fs::Metadata, digest: [u8; 32]) {
+    let (key, path, stamp) = (save_key(uid), Path::new(path), Some(FileStamp::of(metadata)));
+    if may_read(ScopeHandle::capture(), path) {
+        app.saves.watch.known_as_digest(key, path, stamp, digest);
+    } else {
+        app.saves.watch.known_stamp_only_as(key, path, stamp);
     }
 }
 
@@ -1834,6 +1855,8 @@ fn compare_for(path: Option<&str>) -> Compare {
 /// Starts a save of the active document, or of the one in [`Start::later`], on its flow: the picker, or the
 /// changed-on-disk check of its own file, then the write.
 fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Result<Value, String> {
+    // The window can write a data file without a command.
+    data_files(app);
     let st = s.later.map_or_else(|| app.session.active(), |uid| app.session.documents().iter().find(|d| d.uid == uid)).ok_or("no document")?;
     let (uid, reverts) = (st.uid, st.reverts);
     let template = s.mode == SaveMode::Template;

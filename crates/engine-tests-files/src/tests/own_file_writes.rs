@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use vectorcraft_testkit::TempDir;
 use vectorcraft_testkit::fixtures::{Fixture, exec};
 
@@ -103,6 +104,10 @@ fn a_data_file_keeps_another_programs_version_of_an_open_document() {
             exec(&mut s, id, params);
             assert_ne!(std::fs::read(&own).unwrap(), saved, "{id}, document {owner}");
             assert!(!is_changed(&s, owner), "{id}, document {owner}");
+            let listed = s.take_data_files().into_iter().map(|(uid, file)| (uid, file.path().to_owned(), file.digest())).collect::<Vec<_>>();
+            let digest: [u8; 32] = Sha256::digest(std::fs::read(&own).unwrap()).into();
+            let version = (s.documents()[owner].uid, own.to_string_lossy().into_owned(), Some(digest));
+            assert_eq!(listed, [version], "{id}, document {owner}: a frontend learns of the version written");
             if id == "links.unembed" {
                 // The image is linked to the file now.
                 exec(&mut s, "edit.undo", json!({}));
@@ -215,4 +220,36 @@ fn a_data_file_replaces_the_version_that_one_document_of_the_file_knows() {
     let refused = s.execute("prefs.export", &json!({"path": own}));
     assert!(matches!(refused, Err(EngineError::ChangedOnDisk)), "{refused:?}");
     assert_eq!(std::fs::read(&own).unwrap(), THEIRS);
+
+    // The one written before the refusal is listed once, for each of the documents.
+    let uids = [0, 1].map(|owner| s.documents()[owner].uid);
+    assert_eq!(listed(&s), uids);
+    assert!(listed(&s).is_empty());
+}
+
+/// The uids of the documents that [`Session::take_data_files`] lists.
+fn listed(s: &Session) -> Vec<u64> {
+    s.take_data_files().into_iter().map(|(uid, _)| uid).collect()
+}
+
+/// A save or a revert after a data file leaves another version of the document's file, so that the data file is no
+/// longer listed.
+#[test]
+fn a_data_file_is_listed_until_the_document_knows_a_later_version() {
+    let dir = TempDir::new("own-file-later-version");
+    let own = dir.join("drawing.vectorcraft");
+    let mut s = Fixture::Single.session();
+    save_as(&mut s, 0, &own);
+    let saved = std::fs::read(&own).unwrap();
+    let uid = s.documents()[0].uid;
+    for later in ["document.save", "file.revert"] {
+        exec(&mut s, "prefs.export", json!({"path": own}));
+        assert_eq!(listed(&s), [uid], "{later}");
+        exec(&mut s, "prefs.export", json!({"path": own}));
+        if later == "file.revert" {
+            std::fs::write(&own, &saved).unwrap();
+        }
+        exec(&mut s, later, json!({}));
+        assert!(listed(&s).is_empty(), "{later}");
+    }
 }
