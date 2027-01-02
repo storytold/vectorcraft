@@ -429,9 +429,8 @@ fn paper_points(um: u32) -> f64 {
 
 /// The paper sizes a Windows printer's driver lists (`craft::print::windows_paper_sizes`), each as wide and high as the
 /// driver gives it, so that a job on it asks for a size the driver has. The same limits as [`ppd_papers`] apply. The
-/// list tells sizes apart in hundredths of an inch ([`paper_hundredths`]). A name
-/// listed again with another size stays in the list, keyed by its name and size, and every size of that name
-/// shows its size in inches after the name; one listed again with the same size is left out.
+/// list tells sizes apart in hundredths of an inch ([`paper_hundredths`]). A name listed again with another size stays in
+/// the list, and every paper of that name is keyed by its name and size. One listed again with the same size is left out.
 pub fn windows_papers(sizes: &[craft::print::WindowsPaperSize]) -> Vec<Paper> {
     let mut papers: Vec<Paper> = Vec::new();
     for size in sizes {
@@ -443,31 +442,12 @@ pub fn windows_papers(sizes: &[craft::print::WindowsPaperSize]) -> Vec<Paper> {
             push_paper(&mut papers, Paper { key, label: label.into(), width, height, hundredths: Some((w, h)), saved: false });
         }
     }
-    // Sizes that share a name show their size in inches after it.
-    // A shown name that is still another paper's gets a number after it.
+    // A name that is listed with one size only is the whole key of its paper.
     let names: Vec<String> = papers.iter().map(|p| p.key.split('\t').next().unwrap_or_default().to_string()).collect();
-    let inches = |hundredths: u32| f64::from(hundredths) / 100.0;
-    for i in 0..papers.len() {
-        if names.iter().filter(|n| **n == names[i]).count() < 2 {
-            papers[i].key = names[i].clone();
-            continue;
+    for (paper, name) in papers.iter_mut().zip(&names) {
+        if names.iter().filter(|n| *n == name).count() < 2 {
+            paper.key.clone_from(name);
         }
-        let Some((w, h)) = papers[i].hundredths else { continue };
-        let suffix = format!(" ({} x {} {})", inches(w), inches(h), tl!("in"));
-        let with_suffix = |suffix: &str| {
-            let name: String = names[i].chars().take(MAX_PAPER_LABEL.saturating_sub(suffix.chars().count())).collect();
-            format!("{name}{suffix}")
-        };
-        let shown = |label: &str| {
-            papers.iter().enumerate().any(|(j, q)| j != i && q.label.chars().take(MAX_PAPER_LABEL).eq(label.chars().take(MAX_PAPER_LABEL)))
-        };
-        let mut label = with_suffix(&suffix);
-        let mut n = 2;
-        while shown(&label) && n < MAX_PAPERS + 2 {
-            label = with_suffix(&format!("{suffix} {n}"));
-            n += 1;
-        }
-        papers[i].label = label.chars().take(MAX_PAPER_LABEL).collect();
     }
     papers
 }
