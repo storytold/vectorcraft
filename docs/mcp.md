@@ -20986,8 +20986,9 @@ groups or symbol instances. A brushed stroke is measured by its width together w
 with the shadows and other effects in that art, also in groups, symbol instances, blends, envelopes and repeats.
 The random values of a brush change when its path moves, so a bristle brush and a brush with Random values count as
 far as they can paint past the path, and the box keeps its size when the object moves. A scatter brush that turns
-its copies by random or pen-driven angles or with the path is measured by the copies that it draws when its art has an
-effect that changes shapes (such as Transform), a Radial Blur or an SVG filter, so its box can change size.
+its copies by random or pen-driven angles or with the path is measured by the copies that it draws, so that its box can
+change size, when its art has a 3D effect, a Radial Blur, an SVG filter or an effect that changes shapes, other than a
+Transform that only moves them.
 One measurement makes at most 100,000 objects and anchors of brush art, counts them again for each other angle or
 scale it measures them at, and looks at up to 400,000 objects for them. The brushed strokes past that, and those in
 an object with a 3D effect or Vector Halftone or in type measured by its glyphs, are measured by their width. Past

@@ -2574,7 +2574,9 @@ fn random_reach_measured(
     art_box: impl Fn(&Node) -> Option<Rect>,
 ) -> Option<f64> {
     let Some((stroke, placed)) = file_stroke(stroke) else {
-        return own_random_reach(brush, bp, stroke, doc, left, |copy, outlines| Some(reach_past(outlines, art_box(copy)?)));
+        return own_random_reach(brush, bp, stroke, doc, left, |copy, outlines, to_copy| {
+            Some(reach_past(to_copy.transform_rect_bbox(outlines), art_box(copy)?))
+        });
     };
     let stretch = vectorcraft_doc::image_quad::max_stretch(placed);
     let even = Affine::scale(stretch);
@@ -2583,11 +2585,12 @@ fn random_reach_measured(
     let is_even = drawn.as_coeffs().iter().zip(even.as_coeffs()).all(|(a, b)| (a - b).abs() <= 1e-9 * stretch);
     // Effects use the placed size: some keep their distances there, and others grow with the art. An effect
     // can also take an unevenly stretched or a turned copy farther than an evenly enlarged one.
-    let effects_in_file = |copy: &Node, outlines: Rect| {
+    let effects_in_file = |copy: &Node, outlines: Rect, to_copy: Affine| {
         let past = |placed: Affine| {
             let mut shown = copy.clone();
             vectorcraft_doc::placed_document::place_file_art(&mut shown, placed);
-            Some(reach_past(placed.transform_rect_bbox(outlines), art_box(&shown)?) / stretch)
+            // The box of a box that is turned twice is larger than the outlines, so both maps apply at once.
+            Some(reach_past((placed * to_copy).transform_rect_bbox(outlines), art_box(&shown)?) / stretch)
         };
         // `art_box` can have a limit on its work, and the even copy is measured first within it.
         let enlarged = past(even);
@@ -2605,14 +2608,15 @@ fn reach_past(outlines: Rect, shown: Rect) -> f64 {
 }
 
 /// [`random_reach`] of a stroke whose art is made in the coordinates of `bp`. `effects_past` gives how far the
-/// effects of a scatter brush's copy reach past the box of its outlines.
+/// effects of a scatter brush's copy reach past the box of its outlines, from the copy, the box of the
+/// outlines of the brush's art and the map from the art to the copy.
 fn own_random_reach(
     brush: &Brush,
     bp: &BezPath,
     stroke: &StrokeLayer,
     doc: Option<&Document>,
     left: Option<&mut usize>,
-    effects_past: impl Fn(&Node, Rect) -> Option<f64>,
+    effects_past: impl Fn(&Node, Rect, Affine) -> Option<f64>,
 ) -> Option<f64> {
     let brush = with_stroke_settings(brush, stroke);
     let w = stroke_weight(stroke);

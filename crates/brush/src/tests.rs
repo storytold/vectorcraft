@@ -5854,6 +5854,16 @@ fn random_reach_holds_the_effects_of_copies_at_the_angle_the_brush_turns_them_by
         assert!(near(got, diagonal / 2.0 + height + 20.0, 1e-6), "{rotation:?}, {mode:?}: {got}");
     }
 
+    // A placed file turned by an eighth turn stands copies upright that its brush turns by another eighth.
+    let mut brush = scatter_brush(100.0);
+    let BrushKind::Scatter(s) = &mut brush.kind else { panic!("scatter brush") };
+    s.rotation = (-45.0, -45.0);
+    s.modes = Some([Variation::Fixed, Variation::Random, Variation::Fixed, Variation::Fixed]);
+    let eighth = craft_geom::rotate_deg(45.0);
+    let placed = StrokeLayer { brush_placement: Some("a file".into()), brush_space: Some(Box::new(eighth)), ..stroke(1.0) };
+    let got = random_reach(&brush, &(eighth * line(0.0, 0.0, 100.0, 0.0)), &placed, reflected).unwrap();
+    assert!(near(got, 5.0_f64.hypot(2.0) + 10.0 + 20.0, 1e-6), "{got}");
+
     // The measured copy of art without symmetry has the box of the copies that the brush draws.
     let mut brush = scatter_brush(100.0);
     let BrushKind::Scatter(s) = &mut brush.kind else { panic!("scatter brush") };

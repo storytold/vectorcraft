@@ -982,13 +982,27 @@ fn shown_members(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
 /// ([`type_path_with_effects`]), whose reach can depend on the size of the art it runs on: a geometry
 /// effect, a Radial Blur or an SVG filter.
 fn has_proportional_effect(n: &Node) -> bool {
-    let proportional = |fx: &[vectorcraft_doc::Effect]| {
-        let by_size = |e: &RasterFx| matches!(e, RasterFx::Pixel(PixelFx::RadialBlur { .. } | PixelFx::Svg(_)));
-        has_geometry(fx) || raster_effects(fx).iter().any(by_size)
-    };
+    let proportional = |fx: &[vectorcraft_doc::Effect]| has_geometry(fx) || has_proportional_raster(fx);
     proportional(&n.appearance.effects)
         || n.appearance.items.iter().any(|i| proportional(i.effects()))
         || type_path_with_effects(n).is_some_and(|path| has_proportional_effect(&path))
+}
+
+/// Whether `fx` holds a visible Radial Blur or SVG filter, whose reach can depend on the size of the art.
+fn has_proportional_raster(fx: &[vectorcraft_doc::Effect]) -> bool {
+    raster_effects(fx).iter().any(|e| matches!(e, RasterFx::Pixel(PixelFx::RadialBlur { .. } | PixelFx::Svg(_))))
+}
+
+/// Whether `n` has a visible effect, its own, on a fill or stroke of its own or on its type path, that can
+/// reach farther past the art at one angle of the art than at another: a geometry effect other than a
+/// Transform that only moves the art, a 3D effect, a Radial Blur or an SVG filter.
+fn has_angle_dependent_effect(n: &Node) -> bool {
+    let reshapes = |e: &vectorcraft_doc::Effect| crate::is_geometry(&e.id) && crate::transform_translation(e).is_none();
+    let by_angle =
+        |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible && (reshapes(e) || crate::is_three_d(&e.id))) || has_proportional_raster(fx);
+    by_angle(&n.appearance.effects)
+        || n.appearance.items.iter().any(|i| by_angle(i.effects()))
+        || type_path_with_effects(n).is_some_and(|path| has_angle_dependent_effect(&path))
 }
 
 /// Most copies of one container whose solids [`Drawn`] keeps while it measures an object.
@@ -1547,6 +1561,9 @@ enum SymbolCheck {
     /// Whether an object in the art, or a fill or stroke of one, has an effect whose reach can
     /// follow the size of the art ([`has_proportional_effect`]).
     ProportionalEffects,
+    /// Whether an object in the art, or a fill or stroke of one, has an effect whose reach can follow the
+    /// angle of the art ([`has_angle_dependent_effect`]).
+    AngleDependentEffects,
     /// Whether type in the art has a painted type path that its own effects reshape.
     ReshapedTypePath,
     /// Whether an object that the art shows has a visible 3D effect.
@@ -1679,7 +1696,7 @@ impl PlacedNode {
 struct Drawn<'s, 'd> {
     symbols: &'s SymbolBoxes<'d>,
     /// Results indexed by `SymbolCheck` for each symbol name.
-    symbol_checks: RefCell<HashMap<String, [Option<bool>; 14]>>,
+    symbol_checks: RefCell<HashMap<String, [Option<bool>; 15]>>,
     /// The brushes of the document, read for [`Self::brush_extent`].
     brushes: vectorcraft_brush::BrushLookup,
     /// The brushes for boxes that take in brush art ([`Self::shown_brush_box`]).
@@ -3755,7 +3772,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let doc = self.symbols.document();
         let mut brush = |path: &BezPath, st: &StrokeLayer, _: &mut usize| {
-            let reach_turns = |art: &Node| self.art_holds(art, SymbolCheck::ProportionalEffects, has_proportional_effect);
+            let reach_turns = |art: &Node| self.art_holds(art, SymbolCheck::AngleDependentEffects, has_angle_dependent_effect);
             let made = shown.drawn(doc, path, st, |art| self.shown_piece_box(art, Affine::IDENTITY), reach_turns)?;
             shown.box_of(&made, a, |piece| self.shown_piece_box(piece, a))
         };

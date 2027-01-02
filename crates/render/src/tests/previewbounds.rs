@@ -1152,9 +1152,9 @@ fn a_stroke_with_random_brush_art_keeps_the_size_of_its_box_as_it_moves() {
 }
 
 /// The box of a scatter brush with random spacing holds its copies at each angle, when an effect in the art
-/// reflects them at their lower edge and moves them 20 pt down. Copies with one angle and copies with a shadow
-/// have a box that keeps its size as the path moves. Copies with different angles are measured as they are
-/// painted when the distance of the effect depends on the angle.
+/// reflects them at their lower edge and moves them 20 pt down. Copies with one angle, and copies with a shadow
+/// or an effect that only moves them, have a box that keeps its size as the path moves. Copies with different
+/// angles are measured as they are painted when the distance of the effect depends on the angle.
 #[test]
 fn a_scatter_brush_measures_the_effects_of_its_copies_at_each_angle() {
     use vectorcraft_brush::{Brush, BrushKind, Scatter, Variation};
@@ -1181,11 +1181,14 @@ fn a_scatter_brush_measures_the_effects_of_its_copies_at_each_angle() {
         (d, line)
     };
     let reflected = effect("distort.transform", json!({"reflectY": true, "moveV": 20, "reference": 7}));
-    let fallen = shadow(0.0, 20.0);
+    let (fallen, moved) = (shadow(0.0, 20.0), effect("distort.transform", json!({"moveV": 20})));
+    let any = (-180.0, 180.0);
 
-    for (what, fx, rotation, reach) in
-        [("one angle", &reflected, (angle, angle), 1.5 * diagonal + 20.0), ("shadows at any angle", &fallen, (-180.0, 180.0), 0.5 * diagonal + 20.0)]
-    {
+    for (what, fx, rotation, reach) in [
+        ("one angle", &reflected, (angle, angle), 1.5 * diagonal + 20.0),
+        ("shadows at any angle", &fallen, any, 0.5 * diagonal + 20.0),
+        ("moved copies at any angle", &moved, any, 0.5 * diagonal + 20.0),
+    ] {
         let [here, there] = [100.0, 137.3].map(|x| {
             let (mut d, line) = brushed(fx, rotation, false, Point::new(x, 200.0), Point::new(x + 100.0, 200.0));
             let id = insert(&mut d, line);

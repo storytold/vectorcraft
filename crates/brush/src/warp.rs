@@ -2359,12 +2359,13 @@ pub(crate) fn one_rotation(sc: &Scatter) -> Option<f64> {
 
 /// The farthest a copy of scatter brush `sc` can paint past `bp` with any random values: how far the
 /// outlines of the largest copy reach, turned any way, at the largest offset, and how far its effects
-/// reach past them. `effects_past` gives that distance for a copy of the brush's artwork and the box of the
-/// copy's outlines. It gets the smallest and the largest copy, as a distance that changes evenly with the
-/// size is the longest at one of them. Both are turned as the brush draws them when it turns every copy
-/// alike. When the copies can have different angles ([`one_rotation`]), it gets both upright and a quarter
-/// turn around, and an effect whose distance depends on the angle can reach farther at another one. `None`
-/// when no value is random, when no copy can be placed and when no copy has a distance.
+/// reach past them. `effects_past` gives that distance for a copy of the brush's artwork, the box of the
+/// artwork's outlines and the map from the artwork to the copy. It gets the smallest and the largest copy, as
+/// a distance that changes evenly with the size is the longest at one of them. Both are turned as the brush
+/// draws them when it turns every copy alike. When the copies can have different angles ([`one_rotation`]),
+/// it gets both upright and a quarter turn around, and an effect whose distance depends on the angle can
+/// reach farther at another one. `None` when no value is random, when no copy can be placed and when no copy
+/// has a distance.
 pub(crate) fn random_reach(
     sc: &Scatter,
     bp: &BezPath,
@@ -2372,7 +2373,7 @@ pub(crate) fn random_reach(
     stroke: &StrokeLayer,
     doc: Option<&Document>,
     mut left: Option<&mut usize>,
-    effects_past: impl Fn(&Node, Rect) -> Option<f64>,
+    effects_past: impl Fn(&Node, Rect, Affine) -> Option<f64>,
 ) -> Option<f64> {
     let modes = sc.modes();
     if !modes.contains(&Variation::Random) {
@@ -2409,7 +2410,7 @@ pub(crate) fn random_reach(
     let effects_at = |placed: Affine| {
         let mut copy = Node::clone(&art);
         copy.transform(placed, true);
-        effects_past(&copy, placed.transform_rect_bbox(stroked))
+        effects_past(&copy, stroked, placed)
     };
     // Page rotation is counter-clockwise, as in `scatter`.
     let turns = match one_rotation(sc) {

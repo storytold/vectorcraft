@@ -135,7 +135,7 @@ pub fn with_laid_out_type<'a>(doc: &Document, brush: Cow<'a, Brush>) -> Cow<'a, 
 
 #[cfg(test)]
 mod tests {
-    use craft_geom::{Point, shapes};
+    use craft_geom::{Affine, Point, shapes};
     use vectorcraft_color::Paint;
     use vectorcraft_doc::text::{InlineArt, TextRun};
     use vectorcraft_doc::{Appearance, CharStyle, NodeId, StrokeLayer, Symbol};
@@ -250,7 +250,7 @@ mod tests {
         let st = stroke();
         let mut left = 4;
         let before = LAYOUTS.with(std::cell::Cell::get);
-        let skip = |_: &Node, _: Rect| panic!("effects measured without a possible copy");
+        let skip = |_: &Node, _: Rect, _: Affine| panic!("effects measured without a possible copy");
         assert_eq!(crate::warp::random_reach(&scatter, &line(400.0), 1.0, &st, Some(&doc), Some(&mut left), skip), None);
         assert_eq!(left, 0);
         assert_eq!(LAYOUTS.with(std::cell::Cell::get), before);
@@ -258,7 +258,7 @@ mod tests {
         left = 100;
         assert_eq!(crate::warp::random_reach(&scatter, &line(1.0), 1.0, &st, Some(&doc), Some(&mut left), skip), None);
         assert!(left > 0);
-        assert!(crate::warp::random_reach(&scatter, &line(400.0), 1.0, &st, Some(&doc), Some(&mut left), |_, _| Some(0.0)).is_some());
+        assert!(crate::warp::random_reach(&scatter, &line(400.0), 1.0, &st, Some(&doc), Some(&mut left), |_, _, _| Some(0.0)).is_some());
     }
 
     #[test]
