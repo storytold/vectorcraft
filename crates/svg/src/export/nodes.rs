@@ -6849,7 +6849,7 @@ mod clip_region_tests {
             let regions = ClipRegions::default();
             assert_eq!(sole_member(&group, &regions), sole, "second square from {second}");
             let clip = group.clipping_path().unwrap();
-            assert_eq!(regions.0.borrow().len(), 1, "second square from {second}: the check keeps its result");
+            assert_eq!(regions.outlines.borrow().len(), 1, "second square from {second}: the check keeps its result");
             regions.note(clip, second > 40.0);
             assert_eq!(sole_member(&group, &regions).is_some(), second < 40.0, "second square from {second}: the kept result is used");
         }
