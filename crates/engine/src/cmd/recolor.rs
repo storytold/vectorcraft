@@ -600,15 +600,52 @@ impl<'a> Theme<'a> {
     }
 
     /// Notes that the palette is incomplete when `n` paints, in `area` when given, where the clipping
-    /// regions around it may show it but cannot be combined. `n` is measured where its effects draw it, and
-    /// a group or layer whose effects move its members counts with them.
+    /// regions around it may show it but cannot be combined. `n` is measured where its effects draw it. A
+    /// group or layer whose effects move its members counts with them, each measured on its own
+    /// ([`Self::member_paints_in`]), or all as one when its effects make too many copies to measure.
     fn note_refused(&self, n: &Node, area: Option<Rect>) {
+        use vectorcraft_render::{effects, measured_within_limit, painted_bounds_within_limit};
+
         let Some(refused) = self.refused.filter(|_| !self.clip_work_limited.get()) else { return };
-        let paints = if moves_members(n) { holds_paint(n) } else { paints_itself(n) };
-        let meets = |b: Rect| b.overlaps(refused) && area.is_none_or(|r| r.overlaps(b.intersect(refused)));
-        if paints && vectorcraft_render::painted_bounds_within_limit(&self.boxes, n).is_some_and(meets) {
+        let Some(region) = area.map_or(Some(refused), |r| r.overlaps(refused).then(|| r.intersect(refused))) else { return };
+        let whole = || painted_bounds_within_limit(&self.boxes, n).is_some_and(|b| b.overlaps(region));
+        let left_out = if moves_members(n) {
+            measured_within_limit(&self.boxes, n, |boxes, n| {
+                let art = effects::measuring_three_d_members(|| effects::drawn_container(Some(boxes.document()), n));
+                self.member_paints_in(boxes, art.as_ref().unwrap_or(n), region)
+            })
+            .unwrap_or_else(|| holds_paint(n) && whole())
+        } else {
+            paints_itself(n) && whole()
+        };
+        if left_out {
             self.clip_work_limited.set(true);
         }
+    }
+
+    /// Does `n`, or a visible object in it, paint in `region`? The members of a group or layer are measured
+    /// one by one, those of a clip group inside its clipping path. A group or layer with paints, or with
+    /// effects that move its members, is measured as one object.
+    fn member_paints_in(&self, boxes: &vectorcraft_doc::SymbolBoxes, n: &Node, region: Rect) -> bool {
+        let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        if !container || paints_itself(n) || moves_members(n) {
+            return holds_paint(n) && vectorcraft_render::painted_bounds_with(boxes, n).is_some_and(|b| b.overlaps(region));
+        }
+        if !n.visible || n.opacity <= 0.0 {
+            return false;
+        }
+        let clip_at = n.clipping_path_index();
+        let clipped = match n.clipping_path() {
+            Some(clip) => vectorcraft_render::effects::clip_outline(clip)
+                .and_then(|outline| region_bounds(&[outline]))
+                .filter(|b| b.overlaps(region))
+                .map(|b| b.intersect(region)),
+            None => Some(region),
+        };
+        n.children().into_iter().flatten().enumerate().filter(|&(i, _)| !vectorcraft_doc::hit::shaper_hides(n, i, self.scope)).any(|(i, c)| {
+            let shown = if clip_at == Some(i) { Some(region) } else { clipped };
+            shown.is_some_and(|r| self.member_paints_in(boxes, c, r))
+        })
     }
 
     /// Reserve clipping work before scanning geometry. Unchecked artwork contributes no colors.
@@ -2404,18 +2441,43 @@ mod tests {
         let red = square(&mut d, 20.0, Paint::solid(RED));
         let outside = square(&mut d, 200.0, Paint::solid(RED));
         let unpainted = square(&mut d, 20.0, Paint::None);
-        let moved = |n: &Node, by: f64| {
+        let unpainted_left = square(&mut d, -200.0, Paint::None);
+        let unpainted_right = square(&mut d, 200.0, Paint::None);
+        let transformed = |n: &Node, params: Value| {
             let mut n = n.clone();
-            n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": by}), visible: true });
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
             n
         };
-        let mut group = |n: &Arc<Node>| Node::group(d.alloc_id(), vec![n.clone()]);
-        let (inside_group, outside_group) = (group(&red), group(&outside));
+        let moved = |n: &Node, by: f64| transformed(n, json!({"moveH": by}));
+        let mut group = |members: &[&Arc<Node>]| Node::group(d.alloc_id(), members.iter().copied().cloned().collect());
+        let (inside_group, outside_group) = (group(&[&red]), group(&[&outside]));
         // The unpainted member places the group in the region, where its red member is hidden.
-        let mut hidden_group = group(&unpainted);
-        hidden_group.children_mut().unwrap().push(Arc::new(Node { visible: false, ..Node::clone(&red) }));
-        let moved_out = [moved(&red, 180.0), moved(&inside_group, 180.0), moved(&hidden_group, 1.0)];
-        let moved_in = [moved(&outside, -180.0), moved(&outside_group, -180.0)];
+        let hidden_group = group(&[&unpainted, &Arc::new(Node { visible: false, ..Node::clone(&red) })]);
+        // Only the unpainted member lies in the region.
+        let mixed_group = group(&[&unpainted, &outside]);
+        // The first member clips the red one away.
+        let mut clipped = |clip: &Arc<Node>, art: &Arc<Node>| {
+            let mut n = group(&[clip, art]);
+            if let NodeKind::Group { clip, .. } = &mut n.kind {
+                *clip = true;
+            }
+            Arc::new(n)
+        };
+        let (clip_inside, clip_outside) = (clipped(&unpainted, &outside), clipped(&unpainted_right, &red));
+        let (holds_clip_inside, holds_clip_outside) = (group(&[&clip_inside]), group(&[&clip_outside]));
+        // Scaled about the middle of both members, the red one lands in the region.
+        let wide_group = group(&[&unpainted_left, &outside]);
+        let moved_out = [
+            moved(&red, 180.0),
+            moved(&inside_group, 180.0),
+            moved(&hidden_group, 1.0),
+            moved(&mixed_group, 1.0),
+            moved(&clip_inside, 1.0),
+            moved(&holds_clip_inside, 1.0),
+            moved(&holds_clip_outside, 1.0),
+        ];
+        let moved_in =
+            [moved(&outside, -180.0), moved(&outside_group, -180.0), moved(&mixed_group, -180.0), transformed(&wide_group, json!({"scaleH": 10.0}))];
         let square = |x: f64| (Rect::new(x, 0.0, x + 100.0, 100.0).to_path(0.1), FillRule::NonZero);
         let bars = (craft_geom::PathData::new(bars).to_bezpath(), FillRule::NonZero);
         for (outer, inner, limited) in [
@@ -2436,6 +2498,12 @@ mod tests {
                 t.clip_work_limited.set(false);
                 t.read(shown, None, 0);
                 assert_eq!((t.clip_work_limited.get(), t.objects), (limited, 0), "{:?}", shown.id);
+            }
+            // In a marquee, only the art that it takes counts: the red member is drawn from 20 to 30.
+            for (x, taken) in [(22.0, true), (40.0, false), (205.0, false)] {
+                t.clip_work_limited.set(false);
+                t.note_refused(&moved_in[2], Some(Rect::new(x, 0.0, x + 5.0, 5.0)));
+                assert_eq!(t.clip_work_limited.get(), limited && taken, "marquee at {x}");
             }
         }
     }
