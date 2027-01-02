@@ -1,4 +1,4 @@
-use craft::font_catalog::LocalizedName;
+use craft::font_catalog::{FaceData, LocalizedName, ShapePlanCache};
 use craft_font_cmap::CharacterMap;
 
 use super::build::base_values;
@@ -128,9 +128,6 @@ pub(super) const MAX_AXES: usize = 64;
 
 pub(super) const MAX_INSTANCES: usize = 512;
 
-/// The most shaping plans a face keeps ([`FontFace::shape_plan`]); past it the oldest is dropped.
-const MAX_PLANS: usize = 32;
-
 /// One axis of a variable font's design space, as its `fvar` table lists it: the tag (`wght`), its
 /// name in the font's name table (`Weight`; the tag when it has none) and its range and default,
 /// in the axis's own units.
@@ -201,23 +198,28 @@ pub(super) fn stamp_current(path: Option<&std::path::Path>, stamp: Option<FileSt
 
 #[derive(Clone)]
 pub(super) enum FontBytes {
-    Static(StaticFont),
-    Owned(Arc<Vec<u8>>),
-    Shared(Arc<[u8]>),
+    Static(StaticFont, u32),
+    Catalog(FaceData),
 }
 
 impl FontBytes {
+    pub(super) fn index(&self) -> u32 {
+        match self {
+            Self::Static(_, index) => *index,
+            Self::Catalog(face) => face.index(),
+        }
+    }
+
     /// The file's bytes. A packed font is unpacked now if it has not been, and gives no bytes when its
     /// stored data is damaged.
     pub(super) fn as_slice(&self) -> &[u8] {
         match self {
-            Self::Static(font) => font.bytes().unwrap_or_else(|error| {
+            Self::Static(font, _) => font.bytes().unwrap_or_else(|error| {
                 static LOGGED: std::sync::Once = std::sync::Once::new();
                 LOGGED.call_once(|| log::error!("a built-in font is unavailable: {error}"));
                 &[]
             }),
-            Self::Owned(v) => v.as_slice(),
-            Self::Shared(b) => b,
+            Self::Catalog(face) => face.bytes(),
         }
     }
 
@@ -225,14 +227,14 @@ impl FontBytes {
     /// ([`StaticFont::metadata`]).
     pub(super) fn metadata(&self) -> &[u8] {
         match self {
-            Self::Static(font) => font.metadata(),
-            Self::Owned(_) | Self::Shared(_) => self.as_slice(),
+            Self::Static(font, _) => font.metadata(),
+            Self::Catalog(face) => face.bytes(),
         }
     }
 
     /// Whether the font is stored deflated.
     pub(super) fn is_packed(&self) -> bool {
-        matches!(self, Self::Static(StaticFont::Packed(_)))
+        matches!(self, Self::Static(StaticFont::Packed(_), _))
     }
 }
 
@@ -325,7 +327,7 @@ pub struct FontFace {
     /// [`Self::variations`] in the font's normalized design space (outlines and metrics).
     pub(super) location: Location,
     /// The shaping plans made for this face, newest last ([`Self::shape_plan`]).
-    pub(super) plans: std::sync::Mutex<Vec<Arc<harfrust::ShapePlan>>>,
+    pub(super) plans: ShapePlanCache,
     /// [`Self::ideographic_centre`], read once: layout asks for it per glyph.
     pub(super) ideographic_centre: std::sync::OnceLock<f64>,
     /// [`Self::icf_margins`], read once.
@@ -455,7 +457,7 @@ impl FontFace {
     }
     /// The shaping plan for a buffer of `direction`, `script` and `language` shaped with
     /// `features` by `shaper` (made from this face's [`Self::shaping`]): the plan made earlier for
-    /// the same properties, else a new one, which the face keeps for later (at most [`MAX_PLANS`]).
+    /// the same properties, else a new one, which the face keeps for later (at most [`ShapePlanCache::CAPACITY`]).
     /// A plan depends on these properties alone, so text shaped with it comes out as with a plan
     /// made for it.
     pub(crate) fn shape_plan(
@@ -471,27 +473,12 @@ impl FontFace {
             return Arc::new(harfrust::ShapePlan::new(shaper, direction, script, language, features));
         }
         let instance = self.shaping().and_then(|shaping| shaping.instance.as_ref());
-        let key = harfrust::ShapePlanKey::new(script, direction).language(language).instance(instance).features(features);
-        let kept = |plans: &[Arc<harfrust::ShapePlan>]| plans.iter().rev().find(|p| key.matches(p)).cloned();
-        if let Some(plan) = kept(&self.plans.lock().unwrap_or_else(|e| e.into_inner())) {
-            return plan;
-        }
-        // Made without the lock held: other threads keep shaping with this face meanwhile.
-        let plan = Arc::new(harfrust::ShapePlan::new(shaper, direction, script, language, features));
-        let mut plans = self.plans.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(made) = kept(&plans) {
-            return made;
-        }
-        if plans.len() >= MAX_PLANS {
-            plans.remove(0);
-        }
-        plans.push(plan.clone());
-        plan
+        self.plans.get_or_create(shaper, instance, direction, script, language, features)
     }
     /// Tests: how many shaping plans the face holds.
     #[cfg(test)]
     pub(crate) fn plans_kept(&self) -> usize {
-        self.plans.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.plans.len()
     }
     /// The face's index in its font file (collections hold several).
     pub(crate) fn index(&self) -> u32 {

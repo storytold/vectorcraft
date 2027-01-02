@@ -2,7 +2,7 @@
 //! database (Retype's matching, `vectorcraft_text::retype`).
 
 #[cfg(not(target_arch = "wasm32"))]
-use craft::font_catalog::Catalog;
+use craft::font_catalog::{Catalog, FaceData};
 use craft::font_catalog::FaceInfo;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -263,7 +263,7 @@ pub(super) fn unloaded((files, bytes, too_long): FilesRead, path: &Path, real: O
     for data in files {
         let data = Arc::new(data);
         for (i, spec) in enumerate_faces(&data) {
-            if let Some(mut f) = make_face(FontBytes::Owned(data.clone()), i, spec, Some(path.to_path_buf())) {
+            if let Some(mut f) = make_face(FontBytes::Catalog(FaceData::from_owned(data.clone(), i)), spec, Some(path.to_path_buf())) {
                 f.file_stamp = stamp;
                 f.real_path = real.map(Path::to_path_buf);
                 faces.push(Arc::new(f));

@@ -1,4 +1,4 @@
-use craft::font_catalog::{FaceInfo, Match, Source};
+use craft::font_catalog::{FaceData, FaceInfo, Match, Source};
 use craft::font_instructions::FaceOutlines;
 #[cfg(not(target_arch = "wasm32"))]
 use unicode_script::{Script, UnicodeScript};
@@ -1230,7 +1230,7 @@ impl FontDb {
             return None;
         }
         let (i, spec) = super::scan::enumerate_faces(&blob.bytes).into_iter().next()?;
-        let mut face = super::build::make_face(super::face::FontBytes::Owned(blob.bytes.clone()), i, spec, None)?;
+        let mut face = super::build::make_face(super::face::FontBytes::Catalog(FaceData::from_owned(blob.bytes.clone(), i)), spec, None)?;
         face.programs = craft::font_instructions::FontPrograms::default().into();
         face.partial = true;
         let face = Arc::new(face);

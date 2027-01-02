@@ -1,4 +1,4 @@
-use craft::font_catalog::{Catalog, FontEnv, FontFileError, Os, Source};
+use craft::font_catalog::{Catalog, FaceData, FontEnv, FontFileError, Os, Source};
 
 use super::build::make_face;
 use super::cache::{CanonicalNames, GlyphCache};
@@ -231,7 +231,7 @@ impl FontDb {
     ) {
         let (styles, mut unreadable) = enumerate_faces_with_status(font.metadata());
         for (i, spec) in styles {
-            if let Some(f) = make_face(FontBytes::Static(font), i, spec, None) {
+            if let Some(f) = make_face(FontBytes::Static(font, i), spec, None) {
                 faces.push(Arc::new(f));
             } else {
                 unreadable = true;
@@ -516,7 +516,7 @@ impl FontDb {
         let before = faces.len();
         for (index, spec) in candidates {
             if entries.iter().any(|entry| entry.index == index)
-                && let Some(face) = make_face(FontBytes::Shared(data.bytes.clone()), index, spec, None)
+                && let Some(face) = make_face(FontBytes::Catalog(FaceData::from_shared(data.bytes.clone(), index)), spec, None)
                 && !faces
                     .iter()
                     .any(|f| f.family.eq_ignore_ascii_case(&face.family) && f.style.eq_ignore_ascii_case(&face.style) && f.version == face.version)
@@ -570,7 +570,7 @@ impl FontDb {
                 if self.read_faces().iter().any(|f| present(f)) || made.iter().any(present) {
                     continue;
                 }
-                if let Some(mut f) = make_face(FontBytes::Owned(data.clone()), i, spec, path.clone()) {
+                if let Some(mut f) = make_face(FontBytes::Catalog(FaceData::from_owned(data.clone(), i)), spec, path.clone()) {
                     f.file_stamp = stamp.filter(|_| path.is_some());
                     made.push(f);
                 }

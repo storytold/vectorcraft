@@ -1,3 +1,5 @@
+use craft::font_catalog::ShapePlanCache;
+
 use super::face::{FontBytes, FontFace, Shaping, Variation};
 use super::names::{name, norm};
 use super::traits::FaceStyle;
@@ -17,7 +19,7 @@ pub(super) fn instanced(face: &FontFace, variations: Vec<Variation>, id: u32) ->
         italic: face.italic,
         traits: face.traits,
     };
-    let mut f = make_face(face.bytes.clone(), face.index, spec, face.path.clone())?;
+    let mut f = make_face(face.bytes.clone(), spec, face.path.clone())?;
     f.id = id;
     f.file_stamp = face.file_stamp;
     f.real_path.clone_from(&face.real_path);
@@ -30,7 +32,8 @@ pub(super) fn instanced(face: &FontFace, variations: Vec<Variation>, id: u32) ->
 /// The face `index` of the font `bytes`, styled as `spec`, read from the file `path` when known. Its
 /// [`FontFace::file_stamp`] is `None`: a caller that read the bytes from `path` sets the stamp it
 /// took before reading them.
-pub(super) fn make_face(bytes: FontBytes, index: u32, spec: FaceStyle, path: Option<std::path::PathBuf>) -> Option<FontFace> {
+pub(super) fn make_face(bytes: FontBytes, spec: FaceStyle, path: Option<std::path::PathBuf>) -> Option<FontFace> {
+    let index = bytes.index();
     let f = skrifa::FontRef::from_index(bytes.metadata(), index).ok()?;
     let FaceStyle { family, family_names, style, keys, variations, weight, italic, traits } = spec;
     let version = name(&f, &[StringId::VERSION_STRING]).unwrap_or_default();
@@ -77,7 +80,7 @@ pub(super) fn make_face(bytes: FontBytes, index: u32, spec: FaceStyle, path: Opt
         real_path: None,
         programs: std::sync::OnceLock::new(),
         partial: false,
-        plans: std::sync::Mutex::new(Vec::new()),
+        plans: ShapePlanCache::default(),
         ideographic_centre: std::sync::OnceLock::new(),
         icf_margins: std::sync::OnceLock::new(),
         path_align: std::sync::OnceLock::new(),
