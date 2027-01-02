@@ -131,7 +131,7 @@ const ASCII_NAMES: [&str; 3] = ["ascii", "us-ascii", "ansi_x3.4-1968"];
 
 /// The names of ISO 8859-1. The Encoding Standard gives windows-1252 for most of them, which has other characters
 /// at 0x80 to 0x9F.
-const LATIN1_NAMES: [&str; 12] = [
+const LATIN1_NAMES: &[&str] = &[
     "iso-8859-1",
     "iso8859-1",
     "iso_8859-1",
@@ -152,7 +152,7 @@ fn named(bytes: &[u8]) -> Named {
     if is_one_of(&ASCII_NAMES) {
         return Named::Shared;
     }
-    if is_one_of(&LATIN1_NAMES) {
+    if is_one_of(LATIN1_NAMES) {
         return Named::Latin1;
     }
     match Encoding::for_label_no_replacement(name.as_bytes()) {
