@@ -903,14 +903,14 @@ fn a_send_still_running_when_cut_closes_tells_how_it_ended() {
     assert_eq!(fields(&app).text(EARLIER), None);
 }
 
-#[test]
-fn an_open_failure_that_arrives_after_cut_closes_is_reported() {
+/// A send of the open dialog to 192.0.2.1 that opens its connection. The opening fails once the
+/// returned sender is dropped.
+fn opening_send(app: &mut VectorcraftApp) -> mpsc::Sender<()> {
     use std::io;
     use vectorcraft_cut::send::{Control, Port, send};
 
-    let mut app = opened();
     let catalog = Arc::clone(&app.cut_dialog.as_ref().unwrap().catalog);
-    let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &params(&catalog, &fields(&app))).unwrap();
+    let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &params(&catalog, &fields(app))).unwrap();
     let control = Arc::new(Control::default());
     let shared = Arc::clone(&control);
     let ((opening, is_opening), (release, hold), (tell, done)) = (mpsc::channel(), mpsc::channel::<()>(), mpsc::channel());
@@ -930,15 +930,40 @@ fn an_open_failure_that_arrives_after_cut_closes_is_reported() {
     app.cut_dialog.as_mut().unwrap().sending =
         Some(Sending { control, done, thread: Some(worker), warnings: Vec::new(), file: None, to: Some("192.0.2.1".into()) });
     is_opening.recv().unwrap();
+    release
+}
+
+#[test]
+fn an_opening_that_fails_after_cut_closes_ends_as_canceled() {
+    let mut app = opened();
+    let release = opening_send(&mut app);
     let ctx = app.ui_ctx.clone().unwrap();
     with(&app, |h| h.cancel_by_id(&ctx, dialog_id(KIND)));
     frame(&mut app);
     assert!(!is_open(&app));
     assert!(left_running(&app));
+    let closed = app.ui.status.clone();
+    assert!(closed.starts_with("Closing Cut stopped the send after 0 of "), "{closed}");
     drop(release);
     wait_for_left(&app);
     frame(&mut app);
-    assert!(app.ui.status.contains("could not open the connection: the plotter did not answer"), "{}", app.ui.status);
+    assert_eq!(app.ui.status, closed, "closing Cut canceled the send, so its opening did not fail");
+    assert!(app.left_cut_send.is_none(), "the send is no longer followed");
+    assert_eq!(require_canceled_worker_finished(&mut app), Ok(()), "another send can start");
+}
+
+#[test]
+fn an_opening_that_failed_before_cut_closes_is_reported() {
+    let mut app = opened();
+    drop(opening_send(&mut app));
+    wait_for_send(&mut app);
+    // Cut closes before a frame has shown the failure.
+    let ctx = app.ui_ctx.clone().unwrap();
+    with(&app, |h| h.cancel_by_id(&ctx, dialog_id(KIND)));
+    frame(&mut app);
+    assert!(!is_open(&app));
+    assert_eq!(app.ui.status, "Sending to 192.0.2.1 stopped: could not open the connection: the plotter did not answer");
+    assert!(app.left_cut_send.is_none());
 }
 
 /// Cut opened over a saved document with a square, and the gate that holds the files written next.

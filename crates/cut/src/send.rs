@@ -508,12 +508,9 @@ pub(crate) fn write_out<P: Port>(
             return Err(Stopped::Canceled);
         }
         let piece = rest.get(..CHUNK_BYTES).unwrap_or(rest);
-        // A canceled job waits for the piece that the port holds, and hands over nothing more.
-        let taken_now = if cancel == Cancel::InProgram && control.canceled() && port.holds() {
-            port.settle().map(Option::unwrap_or_default)
-        } else {
-            port.write(piece)
-        };
+        // After a cancel, what became of the piece that the port holds is settled before any bytes are
+        // offered: the port may have taken nothing of it, and the cancel can then stop the writes.
+        let taken_now = if control.canceled() && port.holds() { port.settle().map(Option::unwrap_or_default) } else { port.write(piece) };
         let n = taken_now.map_err(Stopped::WriteFailed)?.min(piece.len());
         idle = if n == 0 { idle.saturating_add(1) } else { 0 };
         control.waited(idle);

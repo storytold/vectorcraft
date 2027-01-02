@@ -646,14 +646,17 @@ fn a_cancel_loses_no_byte_of_a_piece_the_port_holds() {
 
 #[test]
 fn a_canceled_job_does_not_offer_a_piece_again_that_the_port_gave_back() {
-    let control = std::sync::Arc::new(Control::default());
-    let asking = Mock::asking(&control, &[(When::Idle(1), Control::cancel)]);
-    let mut port = Mock { idle: 1, holding: true, drops_piece: true, ..asking };
-    let sent = send(|| Ok(&mut port), Language::Hpgl, &hpgl(400), &control);
-    assert!(matches!(sent, Err(SendError::Canceled)), "{sent:?}");
-    assert_eq!(port.idled, 1, "the piece was offered once");
-    assert_eq!(port.wrote(), b"", "no byte goes out after the cancel");
-    assert_eq!((control.end(), control.program_write_attempted()), (JobEnd::NotNeeded, false));
+    // The first piece is a part of the program, or the initialization that goes out before it.
+    for (language, program) in [(Language::Hpgl, hpgl(400)), (Language::Silhouette(Generation::Cameo4), marked(None))] {
+        let control = std::sync::Arc::new(Control::default());
+        let asking = Mock::asking(&control, &[(When::Idle(1), Control::cancel)]);
+        let mut port = Mock { idle: 1, holding: true, drops_piece: true, ..asking };
+        let sent = send(|| Ok(&mut port), language, &program, &control);
+        assert!(matches!(sent, Err(SendError::Canceled)), "{language:?}: {sent:?}");
+        assert_eq!(port.idled, 1, "{language:?}: the piece was offered once");
+        assert_eq!(port.wrote(), b"", "{language:?}: no byte goes out after the cancel");
+        assert_eq!((control.end(), control.program_write_attempted()), (JobEnd::NotNeeded, false), "{language:?}");
+    }
 }
 
 #[test]

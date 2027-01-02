@@ -26838,9 +26838,11 @@ connection open to is refused until that connection closes.
 Send becomes Cancel Send while a job goes out. The send checks for a cancel once the port opens, before each piece of at
 most 1,000 bytes, about ten times a second while the plotter takes nothing, and before each
 status query and each read of a reply, and sends no more of the job after the first check that finds the cancel. When a
-part of the job has gone out, it then sends the rest of the command that was begun and the commands that lift the head,
-so the blade lifts once the plotter has cut what it received. While the plotter takes this end, or the end of a whole
-job, the button is Stop Waiting: it closes the connection, and the dialog then says that the blade may still be down.
+part of the job has gone out, it then tries to send the rest of the command that was begun and the commands that lift
+the head. When the connection takes them, the blade lifts once the plotter has cut what it received. When the connection
+fails first, they may not reach the plotter, and the dialog says that the blade may still be down. While the plotter
+takes this end, or the end of a whole job, the button is Stop Waiting: it closes the connection, and the dialog then
+says that the blade may still be down.
 Write Panel Settings finishes the settings it has begun, and has a Stop Waiting button too. It also ends by itself when
 the plotter takes nothing for about 30 seconds: the dialog then says that the plotter may have received part of the
 settings, or, when none went out, that it takes no data. The dialog shows the address, serial port or chosen USB cutter the job goes to, and reports the bytes sent (for a `file`, the bytes written to it) or why the send
