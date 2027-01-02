@@ -1479,8 +1479,9 @@ in the code:
 | `std::env::args()` (`disallowed-methods` in `clippy.toml`) | `std::env::args_os()`: `args` panics on an argument that is not Unicode |
 | `TcpStream::try_clone()` (`disallowed-methods` in `clippy.toml`) | read and write through one handle: `&TcpStream` implements `Read` and `Write`, and `BufReader::get_ref` returns the stream it reads. On Windows, child processes inherit the copy and hold the connection open after it is closed |
 | egui image loaders, image constructors, image widgets and buttons, and `include_image!` (`disallowed-methods` and `disallowed-macros` in `clippy.toml`) | the icons of `craft_ui`, or `egui::Image::from_texture`. egui's loaders remake an image drawn at more than one size when windows with different pass counts are open |
+| stock egui widgets, tooltips and text: `ui.checkbox`, `ui.heading`, `egui::Slider`, `egui::RichText`, `egui::Grid`, `on_hover_ui` and the others listed in `clippy.toml` (`disallowed-methods` and `disallowed-types`), and the raw colour constructors `egui::Color32::from_hex`, `from_white_alpha`, `from_rgb_additive`, `egui::Rgba::from_rgb` and `from_rgba_unmultiplied` (`disallowed-methods`) | the component of `craft_ui` that the entry's reason names. They take the theme's tokens and are named in the accessibility tree. Colours come from the theme's tokens: `StyleCx::of_env(ui.ctx(), &env).color(env.tokens.color.<group>.<name>).egui()` with `let env = Env::of(ui);` |
 
-The last four also apply to tests and examples.
+The last five also apply to tests and examples.
 
 `clippy.toml` allows `unwrap`, `expect` and `panic` inside `#[test]` and `#[cfg(test)]` code.
 Integration tests (`tests/it/main.rs` and the test files that are binaries of their own), examples
