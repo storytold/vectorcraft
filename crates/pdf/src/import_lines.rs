@@ -36,7 +36,7 @@ use vectorcraft_text::{PositionedGlyph, TextLayout};
 
 use self::knockout::{FilledStrokes, knock_out_text_objects, lines_that_knock_out};
 use crate::import::OutlinedLines;
-use crate::import_text::{LineFacts, OutlineArea, median, outlines_glyph, same_opacity};
+use crate::import_text::{LineFacts, OutlineArea, joins_run, median, outlines_glyph, same_opacity};
 
 mod knockout;
 
@@ -1148,7 +1148,7 @@ fn set_leading(texts: &[(&TextObject, &LineFacts)], size: f64, step: f64) -> Opt
 /// Append `text` set in `style` to `runs`, in the last run when it has that style.
 fn push_run(runs: &mut Vec<TextRun>, text: &str, style: CharStyle) {
     match runs.last_mut() {
-        Some(last) if last.style == style => last.text.push_str(text),
+        Some(last) if text.chars().next().is_none_or(|first| joins_run(last, &style, first)) => last.text.push_str(text),
         _ => runs.push(TextRun { text: text.to_string(), style, inline: None }),
     }
 }

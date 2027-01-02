@@ -2,7 +2,8 @@ use super::actual_text::{ActualGlyph, ActualLetter};
 use super::art_size::{ArtSize, Placed};
 use super::brackets::{as_drawn, turned_brackets};
 use super::cid::{
-    CidText, FaceMatch, FontInfo, MAX_UNSURE_GLYPHS, comparable, font_chars, identify_glyph, matching_face, nearer_face, replacement, unify_radical,
+    CidText, FaceMatch, FontInfo, MAX_UNSURE_GLYPHS, comparable, drawn_sign, font_chars, identify_glyph, matching_face, nearer_face, replacement,
+    unify_radical,
 };
 use super::entry::{
     AI_VIEW, ALPHA_KEY, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_BLENDS_APART, GROUP_SHOWS_BELOW, GROUP_TAKEN_APART,
@@ -4699,6 +4700,7 @@ impl<'p> Builder<'p> {
             family: info.family,
             style: info.style,
             version: None,
+            sign: None,
             size: at.size,
             h_scale: at.h_scale,
             overprint_fill: stroke.is_none() && overprint,
@@ -4818,6 +4820,8 @@ impl<'p> Builder<'p> {
         // A font the file doesn't carry is drawn with a stand-in: its glyphs can't tell which
         // style of the installed family it is, so the name decides.
         let embedded = self.fonts.get(&key).map_or_else(|| o.font_data().is_none_or(|d| d.embedded), |f| f.embedded);
+        let font = || self.fonts.get(&key).map(|f| f.name.clone()).or_else(|| o.font_data()?.postscript_name);
+        let (text, sign) = if embedded { (text, None) } else { drawn_sign(&info, font, text) };
         if let Some(face) = &info.face
             && embedded
         {
@@ -4869,6 +4873,7 @@ impl<'p> Builder<'p> {
             family: info.family,
             style: info.style,
             version,
+            sign,
             size: at.size,
             h_scale: at.h_scale,
             overprint_fill: stroke.is_none() && overprint,

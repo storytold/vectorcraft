@@ -213,8 +213,12 @@ pub(crate) fn keep_file_fonts(nodes: &mut [Arc<Node>], kept: &HashMap<(String, S
 }
 
 /// Mark type `t` as shown in a font the file carries, so that [`keep_file_fonts`] gives it the font
-/// kept for its family and style (the key is filled in then).
+/// kept for its family and style (the key is filled in then). Glyphs chosen in the installed font of that
+/// name are dropped, since the file's font can have other glyphs under their numbers.
 pub(crate) fn mark(t: &mut vectorcraft_doc::TextObject) {
+    for run in &mut t.runs {
+        run.style.glyph_alternate = None;
+    }
     let fonts = t.runs.first().map(|r| FileFont { family: r.style.font_family.clone(), style: r.style.font_style.clone(), key: String::new() });
     t.file_fonts = Some(Box::new(FileFonts::new(fonts.into_iter().collect(), &t.plain_text())));
 }

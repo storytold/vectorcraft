@@ -6,7 +6,9 @@
 use kurbo::Point;
 use vectorcraft_doc::{CharStyle, TextRun};
 
-use crate::test_fonts::{JOINING_ALTERNATES_FAMILY, JOINING_LETTERS, joining_alternates_font, source_sans_gid};
+use crate::test_fonts::{
+    JOINING_ALTERNATES_FAMILY, JOINING_LETTERS, SYMBOL_CODES, joining_alternates_font, remapped_source_sans, source_sans_gid, symbol_map_font,
+};
 use crate::*;
 
 const BEH: &str = "\u{0628}";
@@ -57,6 +59,84 @@ fn gaps(glyphs: &[PositionedGlyph]) -> Vec<f64> {
 /// Beh, teh, noon: initial, medial and final in one word, teh drawn with `features`.
 fn word(db: &FontDb, teh_features: &[&str]) -> Vec<PositionedGlyph> {
     joined(db, &[(BEH, &[]), (TEH, teh_features), (NOON, &[])])
+}
+
+/// The Symbol font for Windows draws U+00B5 with the glyph of code B5, which is another sign. The glyph
+/// of the sign itself has the code of the font's own encoding.
+#[test]
+fn a_symbol_font_has_the_glyph_of_a_sign_at_its_own_code() {
+    let db = FontDb::with_font_dirs(vec![]);
+    for (family, postscript) in [("Symbol One", "SymbolMT"), ("Symbol Two", "Symbol,Two"), ("Coded Pi", "CodedPi-Regular")] {
+        let font = symbol_map_font(family, postscript, SYMBOL_CODES).expect("the test font builds");
+        assert_eq!(db.add_font(font), 1, "{family}");
+    }
+    let few = symbol_map_font("Symbol Few", "Symbol,Few", &[(0xB5, 'p'), (0x31, '1'), (0xD2, 'R'), (0xE3, 'G')]).expect("the test font builds");
+    assert_eq!(db.add_font(few), 1);
+    let characters = [('µ', 'µ'), ('m', 'm'), ('®', 'R'), ('\u{F8E8}', 'S')];
+    let unicode = remapped_source_sans("Symbol Unicode", "Symbol,Unicode", &characters).expect("the test font builds");
+    assert_eq!(db.add_font(unicode), 1);
+
+    let signs = [('¬', 's', 'N'), ('®', 't', 'R'), ('©', 'u', 'C'), ('µ', 'p', 'M'), ('×', 'q', 'X'), ('÷', 'r', 'D')];
+    for family in ["Symbol One", "Symbol Two"] {
+        let face = db.face(family, "Regular").expect("the font is there");
+        for (c, mapped, own) in signs {
+            assert_eq!(symbol_sign_of(c), Some(c));
+            let choice = face.symbol_sign(c);
+            assert_eq!(choice.as_ref().map(|choice| (choice.ch, choice.gid)), Some((c, g(own))), "{family} {c}");
+            // Typed text has the glyph of the character map, and text with the choice that of the sign.
+            let mut text = TextObject::point(Point::ZERO, &c.to_string(), style(family, &[]));
+            assert_eq!(gids(&layout(&db, &text).glyphs), [g(mapped)], "{family} {c}");
+            text.runs[0].style.glyph_alternate = choice;
+            assert_eq!(gids(&layout(&db, &text).glyphs), [g(own)], "{family} {c}");
+        }
+        // The serif and sans serif forms of a sign have glyphs of their own.
+        for (form, sign, own) in [
+            ('™', '™', 'T'),
+            ('\u{F6DA}', '®', 'R'),
+            ('\u{F6D9}', '©', 'C'),
+            ('\u{F6DB}', '™', 'T'),
+            ('\u{F8E8}', '®', 'S'),
+            ('\u{F8E9}', '©', 'G'),
+            ('\u{F8EA}', '™', 'W'),
+        ] {
+            assert_eq!(symbol_sign_of(form), Some(sign));
+            let choice = face.symbol_sign(form);
+            assert_eq!(choice.as_ref().map(|choice| (choice.ch, choice.gid)), Some((sign, g(own))), "{family} {sign} {own}");
+            let mut text = TextObject::point(Point::ZERO, &sign.to_string(), style(family, &[]));
+            text.runs[0].style.glyph_alternate = choice;
+            assert_eq!(gids(&layout(&db, &text).glyphs), [g(own)], "{family} {sign} {own}");
+        }
+        // These have the same code in both encodings, or no code in Latin 1.
+        for c in ['°', '±', '1', 'm', 'α', '\u{F0B5}'] {
+            assert_eq!(symbol_sign_of(c), None, "{c}");
+            assert_eq!(face.symbol_sign(c), None, "{family} {c}");
+        }
+    }
+    // Small Caps draws µ as the capital Greek letter, which this font has no glyph for, so that it comes from another font.
+    let face = db.face("Symbol One", "Regular").expect("the font is there");
+    let mut text = TextObject::point(Point::ZERO, "µ", style("Symbol One", &[]));
+    text.runs[0].style.glyph_alternate = face.symbol_sign('µ');
+    let drawn = |text: &TextObject| layout(&db, text).glyphs.iter().map(|g| (g.font_id, g.gid)).collect::<Vec<_>>();
+    assert_eq!(drawn(&text), [(face.id(), g('M'))]);
+    text.runs[0].style.small_caps = Some(70.0);
+    let capital = drawn(&text);
+    assert_eq!(capital.len(), 1);
+    assert_ne!(capital[0].0, face.id());
+    assert_ne!(capital[0].1, 0, "a missing glyph");
+    // Another font with such a map, a font with a Unicode map, and a font without the sign.
+    for family in ["Coded Pi", "Symbol Unicode", "Symbol Few"] {
+        let face = db.face(family, "Regular").expect("the font is there");
+        assert_ne!(face.glyph_for('µ'), 0, "{family}");
+        assert_eq!(face.symbol_sign('µ'), None, "{family}");
+    }
+    // A Unicode map can have a form of a sign as well. A font without the form has the glyph of another one.
+    let choices = |family| {
+        let face = db.face(family, "Regular").expect("the font is there");
+        ['®', '\u{F8E8}', '©', '\u{F6D9}', '™'].map(|c| face.symbol_sign(c).map(|choice| (choice.ch, choice.gid)))
+    };
+    assert_eq!(choices("Symbol Unicode"), [None, Some(('®', g('S'))), None, None, None]);
+    let (registered, copyright) = (Some(('®', g('R'))), Some(('©', g('G'))));
+    assert_eq!(choices("Symbol Few"), [registered, registered, copyright, copyright, None]);
 }
 
 /// Without a feature the word is beh initial, teh medial, noon final.

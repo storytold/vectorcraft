@@ -19,6 +19,40 @@ pub struct GlyphAlternate {
     pub feature: [u8; 4],
 }
 
+/// The Latin 1 characters that the Symbol font's own encoding has at another code than Latin 1 does, the
+/// trademark sign, and the characters for private use that the Adobe Glyph List gives the serif and then the sans serif
+/// registered, copyright and trademark signs of that font. Each has the sign it is and its code
+/// (PostScript Language Reference, 3rd edition, appendix E.12 "Symbol Encoding Vector"). The degree and
+/// plus-minus signs have the same code in both encodings.
+/// <https://github.com/adobe-type-tools/agl-aglfn/blob/master/glyphlist.txt>
+const SYMBOL_SIGNS: &[(char, char, u32)] = &[
+    ('¬', '¬', 0xD8),
+    ('®', '®', 0xD2),
+    ('©', '©', 0xD3),
+    ('™', '™', 0xD4),
+    ('µ', 'µ', 0x6D),
+    ('×', '×', 0xB4),
+    ('÷', '÷', 0xB8),
+    ('\u{F6DA}', '®', 0xD2),
+    ('\u{F6D9}', '©', 0xD3),
+    ('\u{F6DB}', '™', 0xD4),
+    ('\u{F8E8}', '®', 0xE2),
+    ('\u{F8E9}', '©', 0xE3),
+    ('\u{F8EA}', '™', 0xE4),
+];
+
+/// The sign that `c` is in type in the Symbol font, where the installed font can need a glyph chosen for
+/// it ([`FontFace::symbol_sign`]): `c` itself, or the sign that a character for private use is a form of.
+pub fn symbol_sign_of(c: char) -> Option<char> {
+    SYMBOL_SIGNS.iter().find(|&&(given, ..)| given == c).map(|&(_, sign, _)| sign)
+}
+
+/// Is `name` the PostScript name of a Symbol font, alone or followed by a style?
+pub fn is_symbol_font_name(name: &str) -> bool {
+    let base = name.split([',', '-']).next().unwrap_or_default();
+    base.eq_ignore_ascii_case("Symbol") || base.eq_ignore_ascii_case("SymbolMT")
+}
+
 /// The most glyphs [`FontFace::alternates`] lists.
 const MAX_ALTERNATES: usize = 1024;
 
@@ -115,5 +149,25 @@ impl FontFace {
     /// [`CharStyle::glyph_alternate`]: vectorcraft_doc::CharStyle::glyph_alternate
     pub fn choice(&self, c: char, gid: u32) -> GlyphChoice {
         GlyphChoice { ch: c, gid, font: self.postscript_name(), version: self.version.clone() }
+    }
+
+    /// The glyph of `c` in a Symbol font whose character map is by the font's own codes and draws another
+    /// sign for `c`, or none. Such a map (platform 3, encoding 0) has the code `n` at U+F000 plus `n`, and
+    /// a character up to U+00FF selects the glyph of the code with its number: `µ` (U+00B5) the glyph of
+    /// code B5, which is the proportional sign, while the font's own micro sign has the code 6D. For a
+    /// serif or sans serif form of a sign, the choice is that form's glyph for the sign
+    /// ([`symbol_sign_of`]), also in a Symbol font with a Unicode map that has the form. In a font without
+    /// the glyph, it is that of another form of the sign. `None` for every other font, for a character that
+    /// shows its own sign already, and for a sign the font has no glyph for.
+    pub fn symbol_sign(&self, c: char) -> Option<GlyphChoice> {
+        let asked = SYMBOL_SIGNS.iter().find(|&&(given, ..)| given == c)?;
+        if !is_symbol_font_name(&self.postscript_name()) {
+            return None;
+        }
+        let map = self.character_map()?;
+        let &(_, sign, _) = asked;
+        let forms = SYMBOL_SIGNS.iter().filter(|&&(_, of, _)| of == sign);
+        let gid = std::iter::once(asked).chain(forms).find_map(|&(given, _, code)| if map.is_symbol() { map.map(code) } else { map.map(given) })?;
+        (map.map(sign) != Some(gid)).then(|| self.choice(sign, gid.to_u32()))
     }
 }
