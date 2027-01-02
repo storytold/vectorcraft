@@ -373,7 +373,7 @@ fn a_cancel_keeps_the_color_applied_before_the_group() {
     let leave = batch(&[fill(red), begin(), fill(blue), leave, cancel()]);
     let isolated = [step("object.isolate", json!({"id": made.0})), select_first(), leave];
     let none = step("select.none", json!({}));
-    let new_art = [fill(green), none.clone(), begin(), fill(red), activate(1), fill(blue), cancel()];
+    let new_art = [fill(green), none.clone(), begin(), fill(red), activate(1), begin(), fill(blue), cancel()];
     let last = step("paint.lastColor", json!({}));
     let undone = batch(&[fill(red), begin(), fill(blue), activate(1), fill(green), undo(), last, cancel()]);
     let mut remembered = fill(blue);
@@ -400,8 +400,8 @@ fn a_cancel_keeps_the_color_applied_before_the_group() {
         ("a color that is not remembered in another document", [&two[..], &[object_only]].concat(), red, blue),
         ("a color undone and applied again in another document", [&two[..], &[undone]].concat(), green, blue),
         ("a color in another document after the begin", [&two[..], &[colored]].concat(), red, blue),
-        ("only the paint for new art in one of two documents", [&two[..], &new_art].concat(), red, blue),
-        ("only the paint for new art in one of two documents, in a batch", [&two[..], &[batch(&new_art)]].concat(), red, blue),
+        ("only the paint for new art in one of two groups", [&two[..], &new_art].concat(), red, blue),
+        ("only the paint for new art in one of two groups, in a batch", [&two[..], &[batch(&new_art)]].concat(), red, blue),
     ];
     for (name, commands, newest, absent) in rows {
         let s = played(&commands);
