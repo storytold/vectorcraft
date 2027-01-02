@@ -241,6 +241,14 @@ pub fn stored_params(cx: &EffectCx, values: &Map<String, Value>) -> Vec<Param> {
     values.iter().filter_map(|(key, value)| generic_row(cx, key, value, relative, &stored)).collect()
 }
 
+/// `row` with its number field limited to `range`, or open on both sides when there is no range.
+fn with_number_bounds(row: Param, range: Option<RangeInclusive<f64>>) -> Param {
+    match range {
+        Some(range) => row.bounds(Some(*range.start()), Some(*range.end())),
+        None => row,
+    }
+}
+
 /// The row of parameter `key` whose default is `default`, in the dialog of an effect with parameters `values`; none for
 /// a value no control edits.
 fn generic_row(cx: &EffectCx, key: &str, default: &Value, relative: bool, values: &Value) -> Option<Param> {
@@ -303,14 +311,6 @@ fn generic_row(cx: &EffectCx, key: &str, default: &Value, relative: bool, values
         Value::Object(_) => Param::new(key, label, ParamKind::color(color_numbers(default))),
         _ => return None,
     })
-}
-
-/// `row` with its number field limited to `range`, or open on both sides when there is no range.
-fn with_number_bounds(row: Param, range: Option<RangeInclusive<f64>>) -> Param {
-    match range {
-        Some(range) => row.bounds(Some(*range.start()), Some(*range.end())),
-        None => row,
-    }
 }
 
 /// Gaussian Blur's Radius row, in points: a slider over [`GAUSSIAN_BLUR_TRACK`] on a logarithmic scale, whose low end
