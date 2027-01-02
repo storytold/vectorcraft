@@ -1951,14 +1951,15 @@ fn leave_out_clear_art(doc: &mut Document) {
         vectorcraft_doc::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| found = found || n.opacity <= 0.0);
         found
     };
-    let knocks_out = whole.page_knockout || whole.any_node(|n| n.knocks_out(false));
+    let in_knockout_page = whole.layers_in_knockout_page();
+    let knocks_out = whole.layers.iter().any(|layer| in_knockout_page(layer.id)) || whole.any_node(|n| n.knocks_out(false));
     let in_masks = !knocks_out && {
         let looked = RefCell::new(HashSet::new());
         whole.any_node(|n| n.extras().mask.as_ref().is_some_and(|m| looked.borrow_mut().insert(Arc::as_ptr(&m.art)) && holds_clear(&m.art)))
     };
     let all = ClearArt { doc: &whole, off: EffectsOffSymbols::of(&whole), in_masks };
     let mut masks = ChangedMasks::default();
-    leave_out(&all, &mut doc.layers, None, &whole.layers_in_knockout_page(), false, &mut masks);
+    leave_out(&all, &mut doc.layers, None, &in_knockout_page, false, &mut masks);
     if knocks_out || !whole.symbols.iter().map(|s| &s.art).chain(whole.patterns.iter().flat_map(|p| &p.art)).any(|art| holds_clear(art)) {
         return;
     }
