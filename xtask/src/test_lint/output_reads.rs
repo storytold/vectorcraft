@@ -345,9 +345,10 @@ impl Code<'_> {
         self.guards.iter().filter(move |guard| guard.alive.0 < at && at < guard.alive.1 && guard.function == function && !elsewhere(guard))
     }
 
-    /// Whether the code at `at` keeps the files that were read before.
+    /// Whether the code at `at` uses the files that were read before. The guard that starts first decides: a later
+    /// one has no effect while it is alive.
     fn goes_on(&self, at: usize) -> bool {
-        self.alive(at).any(|guard| guard.goes_on)
+        self.alive(at).min_by_key(|guard| guard.alive.0).is_some_and(|guard| guard.goes_on)
     }
 
     /// Whether one local is alive at both places.
@@ -438,10 +439,13 @@ mod tests {
             in_function(&format!("{before}    let (doc, _) = crop(st, \"a\", \"tiff\")?;\n{between}    fileio::encode_all(&doc, \"tiff\", &p)"))
         };
         let begin = "    let _output = OutputReads::begin();\n";
+        let resume = "    let _resume = OutputReads::go_on(read);\n";
         assert_eq!(steps("", ""), 1);
         assert_eq!(steps(begin, ""), 0);
         assert_eq!(steps("    let _output = vectorcraft_doc::placed_document::OutputReads::begin();\n", ""), 0);
-        assert_eq!(steps("", "    let _output = OutputReads::go_on(read);\n"), 0);
+        assert_eq!(steps("", resume), 0);
+        assert_eq!(steps("", &format!("{begin}{resume}")), 1);
+        assert_eq!(steps("", &format!("{resume}{begin}")), 0);
         // It starts late, is dropped at once or early, or is no value of its own.
         assert_eq!(steps("", begin), 1);
         assert_eq!(steps("    let _ = OutputReads::begin();\n", ""), 1);

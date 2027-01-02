@@ -162,10 +162,16 @@ impl Code<'_> {
         import.paths
     }
 
-    /// Whether the expression is an `OpenOptions`: by a name in it, or by the value of the local that it starts with.
+    /// Looks for `OpenOptions` or `File::options` in the expression or in the value of the local it starts with.
     fn is_options(&self, span: Span) -> bool {
         let m = self.m;
-        let named = |(from, to): Span| ["OpenOptions", "options"].iter().any(|word| !words(m, word.as_bytes(), from, to).is_empty());
+        let named = |(from, to): Span| {
+            !words(m, b"OpenOptions", from, to).is_empty()
+                || words(m, b"options", from, to).into_iter().any(|at| {
+                    let prefix = m[from..at].trim_ascii_end().strip_suffix(b"::");
+                    prefix.is_some_and(|owner| ends_with_word(owner.trim_ascii_end(), "File"))
+                })
+        };
         let (from, to) = name_at(m, span.0);
         named(span) || from < to && self.local(&m[from..to], from).is_some_and(named)
     }
@@ -353,6 +359,8 @@ mod tests {
             ("    let file = dir.to_string_lossy().into_owned();\n    std::fs::File::open(&file)", 1),
             ("    OpenOptions::new().write(true).open(dir.display().to_string())", 1),
             ("    let mut how = std::fs::OpenOptions::new();\n    how.read(true);\n    how.open(dir.display().to_string())", 1),
+            ("    File::options().read(true).open(dir.display().to_string())", 1),
+            ("    let mut options = File::options();\n    options.read(true);\n    options.open(dir.display().to_string())", 1),
             ("    std::path::absolute(&*dir.to_string_lossy())", 1),
             ("    PathBuf::from(String::from(dir.to_string_lossy()))", 1),
             ("    let name: String = dir.to_string_lossy().into();\n    Path::new(&name).is_dir()", 1),
@@ -366,6 +374,7 @@ mod tests {
             // Functions of the same names that open no file.
             ("    dialog.open(dir.display().to_string())", 0),
             ("    let dialog = Dialog::new();\n    dialog.open(dir.display().to_string())", 0),
+            ("    let options = Dialog::new();\n    options.open(dir.display().to_string())", 0),
             ("    read(&dir.display().to_string())", 0),
             ("    Label::new(dir.display().to_string())", 0),
         ] {
