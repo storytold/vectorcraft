@@ -679,6 +679,40 @@ fn own_view_can_change<'a>(art: &'a [Arc<Node>], show: &mut dyn FnMut((ArtKind, 
     false
 }
 
+/// Measures each visible object with its effects, symbols, and placed files.
+fn painted_boxes(r: &mut Renderer, symbols: &SymbolBoxes, def: &PatternDef) -> Vec<Rect> {
+    let mut boxes = Vec::new();
+    let mut exact: Vec<&Node> = Vec::new();
+    for a in def.art.iter().filter(|a| a.visible) {
+        // Cached bounds leave room on all sides. Use them when they fit inside the tile.
+        if let Some(b) = r.bounds_of(symbols, a).filter(|b| b.is_finite() && def.tile.contains_rect(*b)) {
+            boxes.push(b);
+        } else {
+            exact.push(a);
+        }
+    }
+    boxes.extend(exact_art_boxes(symbols, &exact));
+    boxes
+}
+
+/// The box of what each object of `art` paints with its effects, symbols, placed files and brush art,
+/// for [`PatternDef::offsets_as_drawn`]. The files that effects and live objects in `art` make art of are
+/// read first, as before a tile is drawn. A box that is not finite is left out.
+pub fn painted_art_boxes(symbols: &SymbolBoxes, art: &[&Node]) -> Vec<Rect> {
+    for a in art {
+        crate::placed_document::read_reshaped_files(symbols, a);
+    }
+    exact_art_boxes(symbols, art)
+}
+
+/// [`painted_art_boxes`] with the files as they are read already.
+fn exact_art_boxes(symbols: &SymbolBoxes, art: &[&Node]) -> Vec<Rect> {
+    if art.is_empty() {
+        return Vec::new();
+    }
+    crate::drawn_bounds_with_brush_art_each(symbols, |measure| art.iter().filter_map(|a| measure(a)).filter(Rect::is_finite).collect())
+}
+
 /// How a tile's images are drawn: (marked when undecoded, smoothed ([`RenderOptions::image_smoothing`]),
 /// image masks kept hard, Low-quality 3D).
 type TileImages = (bool, (bool, bool), bool, bool);
@@ -750,7 +784,7 @@ fn rasterize_as<T>(
     // Tile instances keep their source IDs. Reuse one lookup across all offsets of the tile.
     let source = tile.unseparated.and_then(|symbols| symbols.document().pattern(&def.name)).map(|p| crate::frame::SourceArt::members(&p.art));
     let ((), band_pixels) = r.record_band_pixels(|r| {
-        for o in def.offsets_covering(region) {
+        for o in def.offsets_reaching(region, &painted_boxes(r, &symbols, def)) {
             let v = view * def.instance_xf(o);
             let frame = Frame {
                 mt: false,

@@ -533,8 +533,33 @@ fn glyph_box_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> 
 /// blend in it count where the blend draws them.
 fn art_box_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> {
     let art = if m.preview { drawn.drawn_art(n) } else { None };
-    let shown = art.as_ref().unwrap_or(n);
+    shown_box_in(drawn, art.as_ref().unwrap_or(n), a, m)
+}
+
+/// [`art_box_in`] of the art `shown` that is drawn for an object.
+fn shown_box_in(drawn: &Drawn, shown: &Node, a: Affine, m: Measure) -> Option<Rect> {
     placed_within(shown).as_ref().unwrap_or(shown).transform_bounds_in(drawn.symbols, a, m.preview)
+}
+
+/// Two boxes of an object in the document, from one evaluation of its geometry effects
+/// ([`art_and_painted_bounds`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArtAndPainted {
+    /// The box of its art without what raster effects paint past it, as [`visual_bounds`] gives.
+    pub art: Option<Rect>,
+    /// The box with what they paint, as [`bounds_in_with`] gives for Use Preview Bounds.
+    pub painted: Option<Rect>,
+}
+
+/// The [`ArtAndPainted`] boxes of `n`.
+pub fn art_and_painted_bounds(symbols: &SymbolBoxes, n: &Node) -> ArtAndPainted {
+    let (drawn, a) = (Drawn::new(symbols), Affine::IDENTITY);
+    let m = Measure { preview: true, glyphs: false };
+    let art = drawn.next().drawn_art(n);
+    let shown = art.as_ref().unwrap_or(n);
+    let own = shown_box_in(&drawn, shown, a, m);
+    let painted = drawn.with_raster_reach(n, a, own, &|c| drawn_box_in(&drawn, c, a, m));
+    ArtAndPainted { art: shown.visual_bounds_with(symbols), painted }
 }
 
 /// The box of the ink of type `t`'s glyphs with its text space mapped by `a * t.xf`: the cached
@@ -4645,6 +4670,31 @@ mod tests {
             let boxes: Vec<_> = individual_box_bounds_with(&doc, &ids, measure, square).collect();
             let separate = ids.map(|id| (id, box_bounds_with(&doc, &[id], measure, square).unwrap()));
             assert_eq!(boxes, separate);
+        }
+    }
+
+    /// The two boxes measured together are those that each measurement gives alone: a Transform effect
+    /// moves both, and only the painted one takes in a drop shadow.
+    #[test]
+    fn the_art_and_painted_boxes_match_separate_measurements() {
+        let doc = Document::new(400.0, 300.0);
+        let symbols = doc.symbol_boxes();
+        let moved = ("distort.transform", serde_json::json!({"moveH": 90}));
+        let shadow = ("stylize.dropShadow", serde_json::json!({"x": 30, "y": 0, "blur": 0}));
+        for (effects, art_right, painted_right) in
+            [(vec![], 10.0, 10.0), (vec![moved.clone()], 100.0, 100.0), (vec![shadow.clone()], 10.0, 40.0), (vec![moved, shadow], 100.0, 130.0)]
+        {
+            let black = Appearance::basic(Paint::solid(vectorcraft_doc::color::Color::BLACK), Paint::None, 0.0);
+            let mut n = Node::path(NodeId(900), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), black);
+            n.appearance.effects = effects.into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+            for n in [n.clone(), Node::group(NodeId(901), vec![Arc::new(n)])] {
+                let boxes = art_and_painted_bounds(&symbols, &n);
+                assert_eq!(boxes.art, visual_bounds(&symbols, &n));
+                assert_eq!(boxes.painted, bounds_in_with(&symbols, &n, Affine::IDENTITY, Measure { preview: true, glyphs: false }));
+                let right = |b: Option<Rect>| b.unwrap().x1;
+                assert!((right(boxes.art) - art_right).abs() < 1e-6, "{boxes:?}");
+                assert!((right(boxes.painted) - painted_right).abs() < 1.0, "{boxes:?}");
+            }
         }
     }
 

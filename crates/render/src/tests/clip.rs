@@ -42,6 +42,169 @@ fn with_effect(mut n: Node, id: &str, params: serde_json::Value) -> Node {
     n
 }
 
+/// A red image of `side` x `side` pixels, 60 pt wide and high with its top left corner at (60, 20),
+/// in a clip group for each of `clips`, the innermost first, all of it placed by `place`.
+fn clipped_image(side: u32, clips: &[Rect], place: Affine) -> Document {
+    image_in_clips(side, clips.iter().copied().map(rect), place)
+}
+
+/// [`clipped_image`] with clips of any shape.
+fn image_in_clips(side: u32, clips: impl IntoIterator<Item = PathData>, place: Affine) -> Document {
+    let mut d = Document::new(180.0, 120.0);
+    let png = super::encoded(image::RgbImage::from_pixel(side, side, image::Rgb([255, 0, 0])).into(), image::ImageFormat::Png);
+    d.images.insert("red".into(), vectorcraft_doc::ImageBlob::new("image/png", png));
+    let im = vectorcraft_doc::ImageObject {
+        key: "red".into(),
+        width: side,
+        height: side,
+        xf: Affine::translate((60.0, 20.0)) * Affine::scale(60.0 / f64::from(side)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut art = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    for clip in clips {
+        let children = vec![path(&mut d, clip, FillRule::NonZero), Arc::new(art)];
+        art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+    }
+    art.transform(place, false);
+    d.insert(Some(d.layers[0].id), 0, art).unwrap();
+    d
+}
+
+fn over_white(d: &Document, anti_alias: AntiAlias) -> Rendered {
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), anti_alias, ..Default::default() };
+    Renderer::new().render(d, 180, 120, Affine::IDENTITY, &opts)
+}
+
+/// Upright, turned and slanted about the center of the image of [`clipped_image`].
+fn placements() -> [(&'static str, Affine); 3] {
+    let about = |a: Affine| Affine::translate((90.0, 50.0)) * a * Affine::translate((-90.0, -50.0));
+    [("upright", Affine::IDENTITY), ("turned", about(craft_geom::rotate_deg(30.0))), ("slanted", about(Affine::new([1.0, 0.0, 0.3, 1.0, 0.0, 0.0])))]
+}
+
+/// An image of few pixels, each many points wide, ends at its own edge where its clip reaches past
+/// it, alone in the clip group and in a clip group inside another.
+#[test]
+fn an_image_ends_at_its_edge_in_a_clip_that_reaches_past_it() {
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    // Past the image's left, top and bottom edges, and inside its right edge.
+    let clip = Rect::new(50.0, 10.0, 96.0, 90.0);
+    let around = Rect::new(45.0, 5.0, 130.0, 95.0);
+    let points = [
+        ((55.0, 50.0), WHITE, "left of the image"),
+        ((78.0, 15.0), WHITE, "above the image"),
+        ((78.0, 85.0), WHITE, "below the image"),
+        ((101.0, 50.0), WHITE, "right of the clip"),
+        ((65.0, 50.0), RED, "inside the left edge"),
+        ((91.0, 50.0), RED, "inside the clip's right edge"),
+        ((78.0, 25.0), RED, "inside the top edge"),
+        ((78.0, 75.0), RED, "inside the bottom edge"),
+    ];
+    for side in [1, 4] {
+        for (placed, place) in placements() {
+            for clips in [&[clip][..], &[clip, around][..]] {
+                let d = clipped_image(side, clips, place);
+                for anti_alias in [AntiAlias::Art, AntiAlias::None] {
+                    let img = over_white(&d, anti_alias);
+                    for ((x, y), color, at) in points {
+                        let p = place * Point::new(x, y);
+                        let case = format!("{side} px, {placed}, {} clips, {anti_alias:?}: {at}", clips.len());
+                        assert_eq!(img.pixel(p.x as u32, p.y as u32), color, "{case}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An image of few pixels ends at its own edge and at the curve of its clip, when the clip is an ellipse that
+/// reaches past the image on three sides.
+#[test]
+fn an_image_ends_at_its_edge_in_a_round_clip_that_reaches_past_it() {
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    let points = [
+        ((50.0, 50.0), WHITE, "left of the image"),
+        ((72.0, 15.0), WHITE, "above the image"),
+        ((72.0, 85.0), WHITE, "below the image"),
+        ((107.0, 50.0), WHITE, "right of the ellipse"),
+        ((65.0, 50.0), RED, "inside the left edge"),
+        ((95.0, 50.0), RED, "inside the ellipse's right side"),
+        ((72.0, 25.0), RED, "inside the top edge"),
+        ((72.0, 75.0), RED, "inside the bottom edge"),
+    ];
+    for side in [1, 4] {
+        for (placed, place) in placements() {
+            let d = image_in_clips(side, [shapes::ellipse(Rect::new(38.0, 10.0, 102.0, 90.0))], place);
+            for anti_alias in [AntiAlias::Art, AntiAlias::None] {
+                let img = over_white(&d, anti_alias);
+                for ((x, y), color, at) in points {
+                    let p = place * Point::new(x, y);
+                    assert_eq!(img.pixel(p.x as u32, p.y as u32), color, "{side} px, {placed}, {anti_alias:?}: {at}");
+                }
+            }
+        }
+    }
+}
+
+/// A clip that ends at the image's edge, or a little or far past it, leaves the image as it is
+/// without a clip: its edge gets no lighter.
+#[test]
+fn an_image_in_a_clip_that_holds_it_keeps_its_edge() {
+    for side in [1, 4] {
+        for (placed, place) in placements() {
+            // The edges lie between the pixels of the output.
+            let place = Affine::translate((0.3, 0.4)) * place;
+            let free = over_white(&clipped_image(side, &[], place), AntiAlias::Art);
+            assert_eq!(free.pixel(90, 50), [255, 0, 0, 255], "{side} px, {placed}: the image is drawn");
+            // How far the clip goes past the left and top edges, and past the right and bottom ones.
+            for (before, after) in [(0.0, 0.0), (2.0, 2.0), (12.0, 12.0), (0.0, 12.0), (12.0, 0.0)] {
+                let clip = Rect::new(60.0 - before, 20.0 - before, 120.0 + after, 80.0 + after);
+                let clipped = over_white(&clipped_image(side, &[clip], place), AntiAlias::Art);
+                let most = free.pixels.iter().zip(&clipped.pixels).map(|(a, b)| a.abs_diff(*b)).max();
+                assert!(most.is_some_and(|d| d <= 8), "{side} px, {placed}, {before} and {after} pt past the edges: {most:?}");
+            }
+        }
+    }
+}
+
+/// A clip whose path goes on after a closed part, without a new start, keeps both parts when it is cut
+/// to the image's edge.
+#[test]
+fn a_clip_that_goes_on_after_a_closed_part_is_cut_part_by_part() {
+    let im = vectorcraft_doc::ImageObject {
+        key: "red".into(),
+        width: 1,
+        height: 1,
+        xf: Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let n = Node::new(vectorcraft_doc::NodeId(1), NodeKind::Image(Box::new(im.clone())));
+    let mut clip = craft_geom::BezPath::new();
+    clip.move_to((0.2, 0.2));
+    clip.line_to((0.8, 0.2));
+    clip.line_to((0.8, 0.8));
+    clip.close_path();
+    // The second triangle starts at (0.2, 0.2) and goes past the bottom of the image.
+    clip.line_to((0.2, 1.5));
+    clip.line_to((0.6, 1.5));
+    clip.close_path();
+    let region = (clip, FillRule::NonZero);
+    let area = crate::blobs::image_clip_area(&n, &im, &region, Affine::IDENTITY).expect("the image is painted into the clip");
+    for ((x, y), inside, at) in [
+        ((0.7, 0.3), true, "in the first triangle"),
+        ((0.25, 0.7), true, "in the second triangle"),
+        ((0.5, 0.7), false, "between the two"),
+        ((0.25, 1.2), false, "in the second triangle, below the image"),
+    ] {
+        assert_eq!(craft_geom::Shape::contains(&area.0, Point::new(x, y)), inside, "{at}");
+    }
+}
+
 /// A clip group or clipping layer that draws nothing adds no space to an export, at any depth and beside
 /// art in a group with a shadow. An artboard over its frame alone has no art to fit.
 #[test]

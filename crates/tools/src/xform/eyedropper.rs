@@ -1324,20 +1324,39 @@ fn tiles_color_at(s: &mut Sampler, levels: &mut [Option<Document>], def: &vector
     // Symbol instances in the art are measured by their symbols' art.
     s.spend(1 + art_nodes + if instances { s.symbol_nodes } else { 0 })?;
     let symbols = doc.symbol_boxes();
-    let bounds: Vec<Option<Rect>> = def.art.iter().map(|a| a.visual_bounds_with(&symbols)).collect();
+    // Geometry effects can move the art, except in Outline mode, which samples it without them.
+    let measure = |a: &Node| {
+        if s.opts.outline {
+            return (a.visual_bounds_with(&symbols), None);
+        }
+        let boxes = vectorcraft_effects::preview::art_and_painted_bounds(&symbols, a);
+        (boxes.art, boxes.painted)
+    };
+    let (bounds, painted): (Vec<Option<Rect>>, Vec<Option<Rect>>) = def.art.iter().filter(|a| a.visible).map(|a| measure(a)).unzip();
     let reaches = |m: Affine| bounds.iter().any(|b| b.is_none_or(|b| m.transform_rect_bbox(b).inflate(1e-6, 1e-6).contains(q)));
     let scaling = vectorcraft_doc::Scaling { patterns: true, ..Default::default() };
-    // The tiles are listed as the canvas lists the ones it draws: by the art's bounds without its
-    // symbols. Listing them looks at every tile position near the point widened by those bounds (at
-    // most 250,000, past which it lists none): a hundred positions count as one unit, counted first.
-    let listed = def.art_bounds().unwrap_or(def.tile).union(def.tile);
+    let own = def.art_bounds();
+    // The canvas lists its tiles by the boxes of all that the art paints, raster effects included.
+    // The boxes here include those effects too, with less room for a blur. Outline mode leaves the
+    // effects out.
+    let outside = |b: &Rect| !def.tile.contains_rect(*b) && own.is_none_or(|own| !own.contains_rect(*b));
+    let painted: Vec<Rect> = if s.opts.outline {
+        bounds.iter().flatten().copied().filter(Rect::is_finite).reduce(|a, b| a.union(b)).filter(outside).into_iter().collect()
+    } else {
+        painted.into_iter().flatten().filter(Rect::is_finite).filter(outside).collect()
+    };
+    // Listing the tiles looks at every tile position near the point widened by the box around the
+    // tile and its art, at most 250,000. A hundred positions count as one unit, counted first. So do
+    // the positions of the painted boxes, near the point and in a whole period.
+    let listed = own.map_or(def.tile, |b| def.tile.union(b));
     let (w, h) = (def.width(), def.height());
     let (sx, sy) = def.tile_type.steps(w, h);
-    let positions = ((near.width() + listed.width() + 2.0 * w) / sx + 3.0) * ((near.height() + listed.height() + 2.0 * h) / sy + 3.0);
-    if positions.is_finite() && positions > 0.0 {
-        s.spend(positions.min(250_000.0) as usize / 100)?;
+    let n = ((near.width() + listed.width() + 2.0 * w) / sx + 3.0) * ((near.height() + listed.height() + 2.0 * h) / sy + 3.0);
+    s.spend(if n.is_finite() && n > 0.0 { n.min(250_000.0) as usize / 100 } else { 0 })?;
+    if !painted.is_empty() {
+        s.spend(def.painted_positions(near, &painted) / 100)?;
     }
-    let offsets = def.offsets_covering(near);
+    let offsets = def.offsets_reaching(near, &painted);
     // Each tile position is checked against each piece of art: a hundred checks count as one unit.
     s.spend(offsets.len().saturating_mul(bounds.len().max(1)) / 100)?;
     let inks = doc_inks(doc);
@@ -4531,8 +4550,29 @@ mod tests {
         assert_eq!(sample_color_at(&cx(&d, &s, &p), Point::new(150.5, 150.5)).map(|c| c.to_hex()), None);
     }
 
-    /// Symbol art in a tile is sampled only in the tiles the canvas draws, which it lists by the
-    /// art's bounds without its symbols.
+    /// Art that an effect moves into another tile is sampled where the canvas draws it, and gives no
+    /// color in its own place.
+    #[test]
+    fn art_moved_into_another_tile_samples_as_the_canvas_draws_it() {
+        use craft_geom::Rect;
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        for by in [30, 110] {
+            let (mut d, id) = doc_with_rect();
+            // The square fills the left half of its 20 pt tile. The effect moves it over the right half
+            // of another tile.
+            let mut moved = (*filled_rect(Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(Color::rgb(0.0, 1.0, 0.0)))).clone();
+            moved.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": by}), visible: true });
+            let mut def = vectorcraft_doc::PatternDef::new("Moved", vec![Arc::new(moved)]);
+            def.tile = Rect::new(0.0, 0.0, 20.0, 10.0);
+            d.patterns.push(def);
+            d.node_mut(id).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Moved"));
+            let (s, p) = (Selection::default(), paint());
+            let at = |x: f64| sample_color_at(&cx(&d, &s, &p), Point::new(x, 155.0)).map(|c| c.to_hex());
+            assert_eq!((at(165.0), at(175.0)), (None, Some("#00ff00".into())), "moved by {by} pt");
+        }
+    }
+
+    /// Symbol art that lies in another tile is sampled where the canvas draws it.
     #[test]
     fn symbol_art_far_outside_its_tile_samples_as_the_canvas_draws_it() {
         use craft_geom::{Affine, Rect};
@@ -4540,8 +4580,7 @@ mod tests {
         use vectorcraft_doc::NodeId;
         let (mut d, id) = doc_with_rect();
         // A 20 pt tile holding an instance of a 10 pt green square that sits 100 pt right of it.
-        // The canvas lists only the tile over a point, whose square lies 100 pt away, so it draws
-        // no green at x 165, where the square of the tile at x 60 would lie, or at x 175.
+        // The square of the tile at x 60 covers x 165. No square covers x 175.
         let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
         d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Away".into(), art: filled_rect(Rect::new(100.0, 0.0, 110.0, 10.0), green) });
         let away = Arc::new(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Away".into(), xf: Affine::IDENTITY }));
@@ -4551,7 +4590,7 @@ mod tests {
         d.node_mut(id).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Away"));
         let (s, p) = (Selection::default(), paint());
         let at = |x: f64| sample_color_at(&cx(&d, &s, &p), Point::new(x, 155.0)).map(|c| c.to_hex());
-        assert_eq!((at(165.0), at(175.0)), (None, None));
+        assert_eq!((at(165.0), at(175.0)), (Some("#00ff00".into()), None));
     }
 
     /// Patterns whose tile art is painted with the next one, on tiles far smaller than their art,

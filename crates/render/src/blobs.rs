@@ -1,4 +1,7 @@
-use super::{Affine, Arc, BezPath, Ink, Node, Pixmap, Shape, images, ink, paint};
+use std::borrow::Cow;
+
+use super::{Affine, Arc, BezPath, FillRule, Ink, Node, Pixmap, Shape, images, ink, paint};
+use craft_geom::{PathEl, Point, Vec2};
 use vectorcraft_doc::{AppearanceItem, NodeKind};
 
 /// `key`'s pixels in the shared image store; `touch` marks them used.
@@ -163,24 +166,112 @@ pub(crate) fn image_mip(key: images::ImageKey, pm: Arc<Pixmap>, m: Affine) -> (i
 
 /// Can image node `n` (`im`) clipped by `region` be painted straight into the region: visible,
 /// with no transparency, effects or paint of its own, and the region inside the image's frame
-/// (within a pixel), so no paint past the image's edge shows? Without a `region`, whether the image
+/// (within one of its own pixels), as for a piece of a mesh-warped image, whose triangle ends close to
+/// the frame? A clip of any size is for [`image_clip_area`]. Without a `region`, whether the image
 /// can be painted into one that something else keeps from showing past the frame.
 pub(crate) fn plain_image(n: &Node, im: &vectorcraft_doc::ImageObject, region: Option<&BezPath>) -> bool {
     if !(n.visible && n.has_default_transparency() && n.appearance.items.is_empty() && n.appearance.effects.is_empty()) {
         return false;
     }
-    region.is_none_or(|r| inside_frame(im, r, 1.0))
+    region.is_none_or(|r| inside_frame(im, r, Vec2::new(1.0, 1.0)))
 }
 
-/// Is `region` inside image `im`'s frame (within `slack` pixels)?
-fn inside_frame(im: &vectorcraft_doc::ImageObject, region: &BezPath, slack: f64) -> bool {
+/// The area that image node `n` (`im`), clipped by `region` and drawn with `view`, can be painted
+/// straight into, when it is a [`plain_image`]: the region itself where the frame holds it, or the
+/// region cut to the frame ([`cut_to_frame`]). A region with curves that can't be cut may end up to
+/// half a pixel of the output past the frame. The paint repeats the image's edge
+/// pixels past the frame, and an image pixel can cover any length of the page. `None` where a clip
+/// layer draws it.
+pub(crate) fn image_clip_area<'a>(
+    n: &Node,
+    im: &vectorcraft_doc::ImageObject,
+    region: &'a (BezPath, FillRule),
+    view: Affine,
+) -> Option<Cow<'a, (BezPath, FillRule)>> {
+    if !plain_image(n, im, Some(&region.0)) {
+        return None;
+    }
+    if inside_frame(im, &region.0, Vec2::new(1e-6, 1e-6)) {
+        return Some(Cow::Borrowed(region));
+    }
+    if let Some(area) = cut_to_frame(im, &region.0) {
+        return Some(Cow::Owned((area, region.1)));
+    }
+    inside_frame(im, &region.0, output_slack(view * im.xf)).then_some(Cow::Borrowed(region))
+}
+
+/// `region` without what lies outside image `im`'s frame, for a region with straight sides only.
+/// Both fill rules fill the result as they fill the region inside the frame. `None` for a region with
+/// curves, and for one that lies outside the frame.
+fn cut_to_frame(im: &vectorcraft_doc::ImageObject, region: &BezPath) -> Option<BezPath> {
+    let mut rings: Vec<Vec<Point>> = vec![];
+    let mut closed = false;
+    for el in (im.xf.inverse() * region).elements() {
+        match *el {
+            PathEl::MoveTo(p) => rings.push(vec![p]),
+            // A line after a closed ring starts a new one at the first point of that ring.
+            PathEl::LineTo(p) if closed => {
+                let start = *rings.last()?.first()?;
+                rings.push(vec![start, p]);
+            }
+            PathEl::LineTo(p) => rings.last_mut()?.push(p),
+            PathEl::ClosePath => {}
+            PathEl::QuadTo(..) | PathEl::CurveTo(..) => return None,
+        }
+        closed = matches!(el, PathEl::ClosePath);
+    }
+    let (w, h) = (f64::from(im.width), f64::from(im.height));
+    let mut area = BezPath::new();
+    for mut ring in rings {
+        ring = cut_ring(&ring, |p| p.x);
+        ring = cut_ring(&ring, |p| w - p.x);
+        ring = cut_ring(&ring, |p| p.y);
+        ring = cut_ring(&ring, |p| h - p.y);
+        for (i, p) in ring.iter().enumerate() {
+            if i == 0 { area.move_to(*p) } else { area.line_to(*p) }
+        }
+        if !ring.is_empty() {
+            area.close_path();
+        }
+    }
+    (!area.elements().is_empty()).then(|| im.xf * area)
+}
+
+/// The closed polygon `ring` without its part where `depth`, a distance from a line, is negative.
+fn cut_ring(ring: &[Point], depth: impl Fn(Point) -> f64) -> Vec<Point> {
+    let mut kept = Vec::with_capacity(ring.len() + 2);
+    let Some(mut from) = ring.last().copied() else { return kept };
+    for &to in ring {
+        let (a, b) = (depth(from), depth(to));
+        if (a < 0.0) != (b < 0.0) {
+            kept.push(from.lerp(to, a / (a - b)));
+        }
+        if b >= 0.0 {
+            kept.push(to);
+        }
+        from = to;
+    }
+    kept
+}
+
+/// Half a pixel of the output, measured square to the sides of an image drawn with `m`, in the
+/// image's own pixels, and at most one of those: across its left and right sides (`x`), and across
+/// its top and bottom (`y`).
+fn output_slack(m: Affine) -> Vec2 {
+    let [a, b, c, d, _, _] = m.as_coeffs();
+    let det = (a * d - b * c).abs();
+    Vec2::new((0.5 * c.hypot(d) / det).min(1.0), (0.5 * a.hypot(b) / det).min(1.0))
+}
+
+/// Is `region` inside image `im`'s frame (within `slack` pixels of the image on each axis)?
+fn inside_frame(im: &vectorcraft_doc::ImageObject, region: &BezPath, slack: Vec2) -> bool {
     let det = im.xf.determinant();
     if !(det.abs() > 1e-12 && det.is_finite()) {
         return false;
     }
     // The bounds in the image's own pixels: those on the page hold more than a sheared image's region.
     let b = (im.xf.inverse() * region).bounding_box();
-    b.x0 >= -slack && b.y0 >= -slack && b.x1 <= im.width as f64 + slack && b.y1 <= im.height as f64 + slack
+    b.x0 >= -slack.x && b.y0 >= -slack.y && b.x1 <= im.width as f64 + slack.x && b.y1 <= im.height as f64 + slack.y
 }
 
 /// Can image node `n` (`im`), whose opacity mask is one plain white path with Clip on (see
@@ -197,7 +288,7 @@ pub(crate) fn shape_masked_image(n: &Node, im: &vectorcraft_doc::ImageObject, re
         && !n.knockout_shape
         && n.appearance.items.is_empty()
         && n.appearance.effects.is_empty()
-        && region.is_none_or(|r| inside_frame(im, r, 1e-6))
+        && region.is_none_or(|r| inside_frame(im, r, Vec2::new(1e-6, 1e-6)))
 }
 
 /// Is opacity mask `m` one path filled with opaque white and nothing else, with Clip on and
