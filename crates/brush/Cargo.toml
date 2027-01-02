@@ -19,4 +19,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+# Art with opacity masks that objects share.
+vectorcraft-doc = { workspace = true, features = ["image-room"] }
 vectorcraft-text = { workspace = true, features = ["bundled-fonts", "test-fonts"] }

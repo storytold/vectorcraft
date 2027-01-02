@@ -134,6 +134,9 @@ pub mod separated;
 pub mod setup;
 pub mod shape_data;
 pub mod shaper;
+#[cfg(any(test, feature = "image-room"))]
+#[doc(hidden)]
+pub mod shared_mask_art;
 mod shown_search;
 pub use shown_search::search_shown;
 pub mod slices;

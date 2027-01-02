@@ -4,7 +4,6 @@
 //!
 //! - [`fixtures`]: documents in known states, and a [`fixtures::DocBuilder`] for building documents
 //!   directly (render tests).
-//! - [`shared_masks`]: art with opacity masks that objects share, in one another.
 //! - [`strategies`]: proptest strategies for geometry.
 //! - [`invariants`]: structural checks for documents, and round-trip checks (`.vectorcraft`, SVG).
 //! - [`raster`]: rendering helpers and image comparison with a perceptual tolerance.
@@ -35,7 +34,6 @@ pub mod invariants;
 pub mod pdf;
 pub mod postscript;
 pub mod raster;
-pub mod shared_masks;
 pub mod strategies;
 pub mod tiff;
 pub mod type1;

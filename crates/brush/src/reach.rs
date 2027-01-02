@@ -338,7 +338,7 @@ impl Measured {
 
 /// Can brush art `art` draw live effects? True for a visible effect on it, on an object in it, on their
 /// fills and strokes or in their masks, and for any object that can show other art or draws live.
-fn can_draw_effects(art: &Node) -> bool {
+pub(crate) fn can_draw_effects(art: &Node) -> bool {
     let mut found = false;
     vectorcraft_doc::swatches::walk_with_masks_once(art, &mut std::collections::HashSet::new(), &mut |n| {
         let mut effects = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects()));

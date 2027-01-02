@@ -75,7 +75,7 @@ pub(crate) fn holds_files(n: &Node) -> bool {
 }
 
 /// Whether `n` or its subtree, opacity-mask art included, holds a graph.
-fn holds_graph(n: &Node) -> bool {
+pub(crate) fn holds_graph(n: &Node) -> bool {
     let mut found = false;
     walk_with_masks_once(n, &mut HashSet::new(), &mut |c| found |= c.extras().graph.is_some());
     found

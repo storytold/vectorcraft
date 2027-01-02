@@ -6,7 +6,7 @@ use vectorcraft_doc::shaper::{EdgeEdit, ShaperSpec};
 use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument};
 
 /// The round Calligraphic brush `name`, `size` points across.
-fn nib(name: &str, size: f64) -> Brush {
+pub(super) fn nib(name: &str, size: f64) -> Brush {
     Brush { name: name.into(), ..calli(0.0, 100.0, size) }
 }
 
@@ -19,14 +19,14 @@ fn size(doc: &Document, name: &str) -> Option<f64> {
 }
 
 /// A path with the brush `name` and no fill.
-fn brushed(doc: &mut Document, name: &str) -> Node {
+pub(super) fn brushed(doc: &mut Document, name: &str) -> Node {
     let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     look.stroke_mut().unwrap().brush = Some(name.into());
     Node::path(doc.alloc_id(), shapes::line((10.0, 10.0).into(), (90.0, 10.0).into()), look)
 }
 
 /// Place a file with the brushes `brushes` in `doc`, its art one path for each of the names `used`.
-fn place(doc: &mut Document, key: &str, brushes: &[Brush], used: &[&str]) {
+pub(super) fn place(doc: &mut Document, key: &str, brushes: &[Brush], used: &[&str]) {
     let mut source = Document::new(100.0, 20.0);
     store(&mut source, brushes);
     let art = used.iter().map(|name| Arc::new(brushed(&mut source, name))).collect();

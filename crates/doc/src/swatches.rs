@@ -980,7 +980,7 @@ mod tests {
     /// Shared masks in one another through `levels` levels, with an empty group in the innermost mask.
     fn nested_shared_masks(doc: &mut Document, levels: usize) -> Node {
         let innermost = Node::group(doc.alloc_id(), vec![]);
-        crate::tests::shared_masks::nested(doc, innermost, levels)
+        crate::shared_mask_art::nested(doc, innermost, levels)
     }
 
     /// An edit of a document changes each object of a shared mask once, and the objects that share the mask share
