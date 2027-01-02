@@ -5271,7 +5271,7 @@ fn the_control_bar_transform_each_switch_shows_with_a_key_object() {
     app.run("select.set", json!({"ids": [key, other]})).unwrap();
     app.select_tool("selection");
     let mut bar = control_shown(app);
-    bar.room(egui::vec2(2400.0, 300.0));
+    bar.room(egui::vec2(1280.0, 300.0));
     assert!(bar.settle().find(SWITCH).is_none(), "no key object");
     bar.app().run("select.key", json!({"id": key})).unwrap();
     let on = |bar: &mut Shown| {
@@ -5306,6 +5306,35 @@ fn the_control_bar_transform_each_switch_shows_with_a_key_object() {
     assert_eq!(drag(&bar).1, 40.0);
     bar.app().run("select.key", json!({})).unwrap();
     assert!(bar.settle().find(SWITCH).is_none(), "the key object is let go");
+}
+
+/// The Control bar of an ordinary window has the Transform Each switch for every kind of selected art, and so has the
+/// bar of a window 1026 pixels wide at 125% UI scaling: the groups beside it leave first.
+#[test]
+fn the_transform_each_switch_shows_in_an_ordinary_window() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let path = half_png("control-bar-transform-each");
+    let shape = ("shape.rectangle", json!({"x": 100, "y": 100, "width": 40, "height": 40}));
+    let words = ("text.create", json!({"x": 300, "y": 100, "text": "Hi"}));
+    let image = ("file.place", json!({"path": path, "link": false}));
+    for (case, art) in
+        [("shapes", [&shape, &shape]), ("type", [&words, &words]), ("a shape and type", [&shape, &words]), ("images", [&image, &image])]
+    {
+        let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 800, "height": 400})).unwrap();
+        for (command, params) in art {
+            app.run(command, params.clone()).unwrap();
+        }
+        app.run("select.all", json!({})).unwrap();
+        app.select_tool("selection");
+        let key = app.session.active().unwrap().selection.objects[0];
+        app.run("select.key", json!({"id": key.0})).unwrap();
+        let mut bar = control_shown(app);
+        for width in [1280.0, 1026.0 / 1.25] {
+            bar.room(egui::vec2(width, 300.0)).settle();
+            assert!(bar.find("Transform Each").is_some(), "{case}, a bar of {width} points: {:?}", bar.names());
+        }
+    }
 }
 
 /// The Control bar has the Keep Bounding Box Square to the Page button with the Selection and Free Transform tools. A
