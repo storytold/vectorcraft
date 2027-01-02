@@ -182,6 +182,52 @@ fn steps_that_name_new_art_in_their_own_params_play_on_the_art_of_the_run() {
     assert_eq!(bounds(&play, new).x0, bounds(&s, newest(&s)).x0);
 }
 
+/// A step on the whole of the selected type plays on the type that the action made, also when other type is selected
+/// then. When the action made none, it plays on the selected type.
+#[test]
+fn a_style_for_selected_new_type_plays_on_the_type_of_the_run() {
+    let create = |s: &mut Session, text: &str| {
+        let made = s.execute("text.create", &json!({"x": 20, "y": 200, "text": text, "size": 12})).unwrap();
+        NodeId(made["id"].as_u64().unwrap())
+    };
+    // The selection is set directly, as no step records how the type came to be selected.
+    let pick = |s: &mut Session, id: NodeId| s.doc_mut().unwrap().selection.objects = vec![id];
+    let size = |s: &Session, id: NodeId| match &s.doc().unwrap().doc.node(id).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.runs[0].style.size,
+        _ => panic!("not type"),
+    };
+    let style = |s: &mut Session| s.execute("text.setRangeStyle", &json!({"typeSelection": true, "size": 30})).map(drop).unwrap();
+
+    let (mut s, _) = seeded();
+    let old = create(&mut s, "Before");
+    let on_old = recorded(&mut s, |s| {
+        pick(s, old);
+        style(s);
+    });
+    let mut made = None;
+    let on_new = recorded(&mut s, |s| {
+        let new = create(s, "Title");
+        pick(s, new);
+        style(s);
+        made = Some(new);
+    });
+    assert_eq!(on_old, [("text.setRangeStyle".to_string(), json!({"typeSelection": true, "size": 30}))]);
+    let step = &on_new[picking(&on_new)].1;
+    assert_eq!(step["selectedText"], json!({"ids": [made.unwrap().0]}), "{step}");
+
+    let (mut play, _) = other_document();
+    let other = create(&mut play, "Other");
+    let mut steps = on_new.clone();
+    steps.insert(picking(&on_new), ("select.set".into(), json!({"ids": [other.0]})));
+    play.replay("command.batch", &batch(&steps)).unwrap();
+    let new = newest(&play);
+    assert_ne!(new, other);
+    assert_eq!((size(&play, new), size(&play, other)), (30.0, 12.0), "the new type changes");
+    pick(&mut play, other);
+    play.replay("command.batch", &batch(&on_old)).unwrap();
+    assert_eq!(size(&play, other), 30.0, "the selected type changes");
+}
+
 /// The path whose edge a neighbor lies on is the one of the run too, so the neighbor follows the curve that bends.
 #[test]
 fn a_neighbor_on_the_edge_of_new_art_follows_the_edge_of_the_run() {

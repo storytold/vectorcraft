@@ -16,7 +16,7 @@ pub use vectorcraft_script::actions::{MADE_ART, MAX_ART_MARK_BYTES, MAX_ART_MARK
 use vectorcraft_script::actions::{add_mark, valid_marks};
 
 use crate::cmd::fileio::can_switch_document;
-use crate::cmd::type_selection::TYPE_SELECTION;
+use crate::cmd::type_selection::{SELECTED_TEXT, TYPE_SELECTION};
 use crate::journal::Journal;
 use crate::{DocState, Session};
 
@@ -387,7 +387,12 @@ fn id_places(command: &str, params: &Value) -> Vec<(String, u64)> {
         let items = params.get(key).and_then(Value::as_array).into_iter().flatten().enumerate();
         items.filter_map(|(i, item)| Some((format!("/{key}/{i}/id"), item.get("id")?.as_u64()?))).collect::<Vec<_>>()
     };
-    let single = ID_KEYS.into_iter().filter_map(|key| single_id(params, key));
+    // The type that a step on the Type tool's selection changed, in the commands that name it in an object of its own.
+    let selected = params.get(SELECTED_TEXT).filter(|_| params[TYPE_SELECTION] == true);
+    let frames = selected.and_then(|text| text.get("ids")).and_then(Value::as_array).into_iter().flatten().enumerate();
+    let frames = frames.filter_map(|(i, id)| Some((format!("/{SELECTED_TEXT}/ids/{i}"), id.as_u64()?)));
+    let frame = selected.and_then(|text| Some((format!("/{SELECTED_TEXT}/id"), text.get("id")?.as_u64()?)));
+    let single = ID_KEYS.into_iter().filter_map(|key| single_id(params, key)).chain(frame).chain(frames);
     single.chain(ID_LIST_KEYS.into_iter().flat_map(list)).chain(ITEM_LIST_KEYS.into_iter().flat_map(items)).collect()
 }
 
