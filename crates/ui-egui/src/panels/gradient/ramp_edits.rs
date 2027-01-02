@@ -1,7 +1,5 @@
 //! The edits of single stops that give a gradient the stops its slider shows.
 
-use craft::color_ui::gradient::stops as slider;
-use craft::color_ui::ui::gradient::{Sampler, StopRow, StopRows, StopRules};
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::{add_stop, duplicate_stop, move_stop, remove_stop};
 use vectorcraft_color::{Color, GradientStop};
@@ -52,51 +50,26 @@ impl Ramp {
     }
 }
 
-/// How the slider inserts stops in one pass.
-#[derive(Clone, Copy)]
-pub(super) struct Inserter<'a> {
-    /// The color and opacity that the slider shows at a place.
-    pub sampler: &'a Sampler,
-    /// A pointer button was released in the pass. A click adds a stop at its own place.
-    pub clicked: bool,
-    /// The selected stop. The Insert key adds a stop halfway from it to the next one and selects the new stop.
-    pub after: Option<usize>,
-}
-
-impl Inserter<'_> {
-    /// Add `stop`, a stop that the slider inserted, to `shown`, the slider's stops without it. Returns the place where the
-    /// slider inserted it, which has the color and opacity of `stop`. That place differs from the stop's location when an
-    /// arrow key moved the stop in the same pass.
-    fn add(&mut self, shown: &mut GradientStops, stop: &ColorStop) -> f32 {
-        let inserted_at = |at: f32| (self.sampler)(shown, at) == stop.color;
-        let distance = |at: f32| (at - stop.location).abs();
-        let key = slider::halfway(shown, StopRow::Color, self.after);
-        let from = if !self.clicked && inserted_at(key) {
-            key
-        } else if inserted_at(stop.location) {
-            stop.location
-        } else {
-            (0..shown.color.len())
-                .map(|i| slider::halfway(shown, StopRow::Color, Some(i)))
-                .filter(|at| inserted_at(*at))
-                .min_by(|a, b| distance(*a).total_cmp(&distance(*b)))
-                .unwrap_or(stop.location)
-        };
-        let rules = StopRules::new(StopRows::Combined);
-        if let Some((added, i)) = slider::add(shown, StopRow::Color, from, self.sampler, &rules) {
-            let (moved, i) = slider::move_to(&added, StopRow::Color, i, stop.location, &rules).unwrap_or((added, i));
-            *shown = moved;
-            self.after = Some(i);
+/// The place where the slider inserted each of its new stops, and the location that the stop has now, in the order of the
+/// insertions. `locations` are those of the new stops, and `sampled` starts with the places where the slider inserted a
+/// stop. An arrow key moves the last one only. Without such places, each stop is where it was inserted.
+fn insertions(locations: &[f32], sampled: &[f32]) -> Vec<(f32, f32)> {
+    let moved = || {
+        let (&last, others) = sampled.get(..locations.len())?.split_last()?;
+        let mut left = locations.to_vec();
+        for at in others {
+            left.remove(left.iter().position(|location| location == at)?);
         }
-        from
-    }
+        Some(others.iter().map(|at| (*at, *at)).chain([(last, *left.first()?)]).collect())
+    };
+    moved().unwrap_or_else(|| locations.iter().map(|at| (*at, *at)).collect())
 }
 
 /// The `stop` edits of `paint.editGradient` that turn `before`, the slider's stops of a gradient with the stops `base`,
-/// into `after`. `inserter` tells where the slider inserted a new stop. Each edit counts the stops as the edits ahead of it
-/// leave them. Stops that stay as they are take no edit. `None` when such edits do not give those stops.
-pub(super) fn stop_edits(base: &[GradientStop], before: &GradientStops, after: &GradientStops, mut inserter: Inserter<'_>) -> Option<Vec<Value>> {
-    let mut shown = before.clone();
+/// into `after`. `sampled` are the places whose color the slider asked for, in order: first those where it inserted a stop.
+/// Each edit counts the stops as the edits ahead of it leave them. Stops that stay as they are take no edit. `None` when
+/// such edits do not give those stops.
+pub(super) fn stop_edits(base: &[GradientStop], before: &GradientStops, after: &GradientStops, sampled: &[f32]) -> Option<Vec<Value>> {
     let (before, after) = (&before.color, &after.color);
     if let Some((i, j)) = swapped(before, after) {
         return Some(vec![json!({ "action": "swapColors", "index": i, "with": j })]);
@@ -111,16 +84,16 @@ pub(super) fn stop_edits(base: &[GradientStop], before: &GradientStops, after: &
     for i in (0..before.len()).rev().filter(|i| uses[*i] == 0) {
         ramp.remove(i)?;
     }
+    let new: Vec<f32> = after.iter().filter(|stop| source(stop).is_none()).map(|stop| stop.location).collect();
+    for (from, to) in insertions(&new, sampled) {
+        let at = ramp.add(from);
+        if from != to {
+            ramp.move_to(at, to);
+        }
+    }
     let mut in_place = vec![false; before.len()];
     for stop in after {
-        let Some(i) = source(stop) else {
-            let from = inserter.add(&mut shown, stop);
-            let at = ramp.add(from);
-            if from != stop.location {
-                ramp.move_to(at, stop.location);
-            }
-            continue;
-        };
+        let Some(i) = source(stop) else { continue };
         if stop.color.a != before[i].color.a {
             return None;
         }
@@ -163,7 +136,8 @@ fn swapped(before: &[ColorStop], after: &[ColorStop]) -> Option<(usize, usize)> 
 
 #[cfg(test)]
 mod tests {
-    use craft::color_ui::ui::gradient::default_sampler;
+    use craft::color_ui::gradient::stops as slider;
+    use craft::color_ui::ui::gradient::{StopRow, StopRows, StopRules, default_sampler};
 
     use super::*;
     use crate::panels::gradient::editor_stops;
@@ -178,40 +152,45 @@ mod tests {
         let before = editor_stops(&base);
         let mut after = before.clone();
         change(&mut after.color);
-        stop_edits(&base, &before, &after, Inserter { sampler: &default_sampler(StopRows::Combined), clicked: true, after: Some(0) })
+        stop_edits(&base, &before, &after, &[])
     }
 
     /// The Insert key adds a stop halfway to the next one, and an arrow key in the same pass moves it. The edits add the
-    /// stop where the key inserted it, so each gradient gives it the color and opacity of that place. The place is the same
-    /// when the slider shows one color everywhere.
+    /// stop where the key inserted it, so each gradient gives it the color and opacity of that place. The slider shows one
+    /// color everywhere, so the color of the stop does not tell the place.
     #[test]
     fn a_stop_that_is_moved_in_the_pass_that_inserts_it_is_added_where_it_was_inserted() {
         let sampler = default_sampler(StopRows::Combined);
         let rules = StopRules::new(StopRows::Combined);
         let add = |stops: &GradientStops, at: f32| slider::add(stops, StopRow::Color, at, &sampler, &rules).unwrap();
         let nudge = |stops: &GradientStops, i: usize, to: f32| slider::move_to(stops, StopRow::Color, i, to, &rules).unwrap().0;
-        let fade = GradientStop { opacity: 0.0, ..GradientStop::new(1.0, Color::BLACK) };
-        for (ramp, last) in [("a fade", fade), ("one color", GradientStop::new(1.0, Color::WHITE))] {
-            let base = [GradientStop::new(0.0, Color::WHITE), last];
-            let before = editor_stops(&base);
-            let (one, i) = add(&before, 0.5);
-            let (two, j) = add(&one, 0.75);
-            let cases = [
-                ("a click", true, add(&before, 0.3).0, json!([{ "action": "add", "offset": 0.3_f32 }])),
-                ("one key", false, one.clone(), json!([{ "action": "add", "offset": 0.5 }])),
-                ("a move to the right", false, nudge(&one, i, 0.625), json!([{ "action": "add", "offset": 0.5 }, { "index": 1, "offset": 0.625 }])),
-                ("a move to the left", false, nudge(&one, i, 0.375), json!([{ "action": "add", "offset": 0.5 }, { "index": 1, "offset": 0.375 }])),
-                (
-                    "a move of the second of two",
-                    false,
-                    nudge(&two, j, 0.875),
-                    json!([{ "action": "add", "offset": 0.5 }, { "action": "add", "offset": 0.75 }, { "index": 2, "offset": 0.875 }]),
-                ),
-            ];
-            for (what, clicked, after, want) in cases {
-                let inserter = Inserter { sampler: &sampler, clicked, after: Some(0) };
-                assert_eq!(stop_edits(&base, &before, &after, inserter).map(Value::from), Some(want), "{ramp}: {what}");
-            }
+        let base = [GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::WHITE)];
+        let before = editor_stops(&base);
+        let (one, i) = add(&before, 0.5);
+        let (two, j) = add(&one, 0.75);
+        // The slider asks for the colors that it paints after those of its insertions.
+        let once = [0.5_f32, 0.0, 0.25, 1.0];
+        let twice = [0.5, 0.75, 0.0, 1.0];
+        let cases = [
+            ("a click", add(&before, 0.3).0, [0.3, 0.0, 0.5, 1.0], json!([{ "action": "add", "offset": 0.3_f32 }])),
+            ("one key", one.clone(), once, json!([{ "action": "add", "offset": 0.5 }])),
+            ("a move to the right", nudge(&one, i, 0.625), once, json!([{ "action": "add", "offset": 0.5 }, { "index": 1, "offset": 0.625 }])),
+            ("a move to the left", nudge(&one, i, 0.375), once, json!([{ "action": "add", "offset": 0.5 }, { "index": 1, "offset": 0.375 }])),
+            (
+                "a move of the second of two",
+                nudge(&two, j, 0.875),
+                twice,
+                json!([{ "action": "add", "offset": 0.5 }, { "action": "add", "offset": 0.75 }, { "index": 2, "offset": 0.875 }]),
+            ),
+            (
+                "a move of the second past the first",
+                nudge(&two, j, 0.375),
+                twice,
+                json!([{ "action": "add", "offset": 0.5 }, { "action": "add", "offset": 0.75 }, { "index": 2, "offset": 0.375 }]),
+            ),
+        ];
+        for (what, after, sampled, want) in cases {
+            assert_eq!(stop_edits(&base, &before, &after, &sampled).map(Value::from), Some(want), "{what}");
         }
     }
 
