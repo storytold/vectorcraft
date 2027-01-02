@@ -10176,9 +10176,10 @@ a plain group with masks, so that its elements blend with the art below it, when
 - the masks stay within the limits above on elements, shapes and nesting, and none has to go around several elements of
   which one blends.
 
-A knockout group without its mark is written this way too inside the filter of a raster effect, such as a drop shadow, or
-inside an opacity mask. When the file is opened, its elements then blend with the group's shadow, also with Isolate
-Blending on, or with the art below the masked group when Isolate Blending is off. SVG viewers isolate such a group, and
+A knockout group without its mark is written this way too inside the filter of a raster effect, such as a drop shadow,
+inside an opacity mask, or when it is a clipping group. When the file is opened, its elements then blend with the group's
+shadow, also with Isolate Blending on, or with the art below the masked or clipping group when Isolate Blending is off.
+A clipping group whose clipping path has a visible fill has no such mark. SVG viewers isolate all of these groups, and
 the export reports the blend modes that they lose.
 
 An object with an opacity mask has its blend mode written on the mask's group. When that is Normal and the object isn't

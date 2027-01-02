@@ -71,9 +71,9 @@ fn encode(st: &crate::DocState, cmd: &str) -> Result<Projection> {
 }
 
 /// The SVG Source of `doc`. A deeply nested document gets the room that its recursion needs
-/// ([`super::rasterfx::on_deep_stack`]).
+/// ([`super::rasterfx::on_deep_stack_for_svg`]).
 fn checked_projection(doc: &Document, cmd: &str) -> Result<Projection> {
-    super::rasterfx::on_deep_stack(doc, || project_within(doc, MAX_BYTES)).map_err(|_| bad(cmd, "SVG Source is limited to 1 MiB"))
+    super::rasterfx::on_deep_stack_for_svg(doc, || project_within(doc, MAX_BYTES)).map_err(|_| bad(cmd, "SVG Source is limited to 1 MiB"))
 }
 
 fn query(s: &mut Session, _: &Value) -> Result<Value> {
@@ -2326,25 +2326,30 @@ mod tests {
     }
 
     /// Symbols nested 49 deep, as many as the SVG writer puts in one another, are in the SVG Source that a
-    /// thread with a 640 KB stack asks for.
+    /// thread with a 640 KB stack asks for, and so are 30 that draw no deeper than one is sized for.
     #[test]
     fn deeply_nested_symbols_are_in_the_source_on_a_small_stack() {
         use vectorcraft_color::{Color, Paint};
         use vectorcraft_doc::{Appearance, Symbol};
-        let mut doc = Document::new(100.0, 100.0);
-        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0));
-        let mut art = Node::path(doc.alloc_id(), square, Appearance::basic(Paint::solid(Color::rgb8(0, 255, 0)), Paint::None, 0.0));
-        for level in 0..49 {
-            let symbol = format!("s{level}");
-            let group = Node::group(doc.alloc_id(), vec![Arc::new(art)]);
-            doc.symbols.push(Symbol { dynamic: false, name: symbol.clone(), art: Arc::new(group) });
-            art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::IDENTITY });
+        for (levels, grouped) in [(49, true), (30, false)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0));
+            let mut art = Node::path(doc.alloc_id(), square, Appearance::basic(Paint::solid(Color::rgb8(0, 255, 0)), Paint::None, 0.0));
+            for level in 0..levels {
+                let symbol = format!("s{level}");
+                if grouped {
+                    art = Node::group(doc.alloc_id(), vec![Arc::new(art)]);
+                }
+                doc.symbols.push(Symbol { dynamic: false, name: symbol.clone(), art: Arc::new(art) });
+                art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::IDENTITY });
+            }
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), usize::MAX, art).unwrap();
+            assert_eq!(vectorcraft_doc::depth::draws_past_max_depth(&doc), grouped, "{levels} levels");
+            let source = move || checked_projection(&doc, QUERY).map(|projection| projection.source).map_err(|e| e.to_string());
+            let source = std::thread::Builder::new().stack_size(640 << 10).spawn(source).unwrap().join().unwrap().unwrap();
+            assert!(source.contains("#00ff00"), "the art of the innermost of {levels} symbols is written: {source}");
         }
-        let layer = doc.layers[0].id;
-        doc.insert(Some(layer), usize::MAX, art).unwrap();
-        let source = move || checked_projection(&doc, QUERY).map(|projection| projection.source).map_err(|e| e.to_string());
-        let source = std::thread::Builder::new().stack_size(640 << 10).spawn(source).unwrap().join().unwrap().unwrap();
-        assert!(source.contains("#00ff00"), "the art of the innermost symbol is written: {source}");
     }
 
     #[test]

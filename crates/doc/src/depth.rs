@@ -11,7 +11,7 @@
 //! the art of the layers, the symbols, the patterns, the graph designs and the pattern that pattern
 //! editing's Cancel puts back.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData};
@@ -120,6 +120,29 @@ pub fn draws_past_max_depth(doc: &Document) -> bool {
         stack.extend(held(n).map(|c| (c, d + 1)));
     }
     false
+}
+
+/// Do symbols and patterns of `doc` use one another in a chain of more than `levels`, the symbols that type
+/// draws in its lines included? One that uses itself makes a chain without an end.
+pub fn nests_art_past(doc: &Document, levels: usize) -> bool {
+    let mut uses_of: HashMap<Def, HashSet<Def>> = HashMap::new();
+    for (def, art) in definitions(&doc.symbols, &doc.patterns) {
+        let mut used = HashSet::new();
+        // Without recursion, as in [`draws_past_max_depth`].
+        let mut stack: Vec<&Node> = art.iter().map(|n| &**n).collect();
+        while let Some(n) = stack.pop() {
+            used.extend(uses_with_lines(n));
+            stack.extend(held(n));
+        }
+        // (The first of two of one name is the one drawn.)
+        uses_of.entry(def).or_insert(used);
+    }
+    // Those that start a chain of one, then of two, and so on.
+    let mut starts: HashSet<Def> = uses_of.keys().copied().collect();
+    for _ in 0..levels {
+        starts = uses_of.iter().filter(|(_, used)| !used.is_disjoint(&starts)).map(|(def, _)| *def).collect();
+    }
+    !starts.is_empty()
 }
 
 /// Run `f` where recursion has room: on a thread of its own with a 16 MB stack (the main thread
@@ -495,6 +518,12 @@ fn held(n: &Node) -> impl Iterator<Item = &Node> {
     n.children().into_iter().flatten().chain(n.extras().mask.as_ref().map(|m| &m.art)).map(|c| &**c)
 }
 
+/// Each of a document's `symbols` and `patterns` with its art.
+fn definitions<'a>(symbols: &'a [Symbol], patterns: &'a [PatternDef]) -> impl Iterator<Item = (Def<'a>, &'a [Arc<Node>])> {
+    (symbols.iter().map(|s| ((false, s.name.as_str()), std::slice::from_ref(&s.art))))
+        .chain(patterns.iter().map(|p| ((true, p.name.as_str()), &p.art[..])))
+}
+
 /// [`Heights`] of a document's `symbols` and `patterns`, with what an object [`uses`].
 fn heights<'a>(symbols: &'a [Symbol], patterns: &'a [PatternDef]) -> Heights<'a> {
     heights_by(symbols, patterns, uses)
@@ -506,10 +535,8 @@ fn heights<'a>(symbols: &'a [Symbol], patterns: &'a [PatternDef]) -> Heights<'a>
 fn heights_by<'a, U: Iterator<Item = Def<'a>>>(symbols: &'a [Symbol], patterns: &'a [PatternDef], uses: impl Fn(&'a Node) -> U) -> Heights<'a> {
     // Each one's own depth, and what its art uses with the deepest use of each.
     type Own<'a> = (usize, Vec<(Def<'a>, usize)>);
-    let arts = (symbols.iter().map(|s| ((false, s.name.as_str()), std::slice::from_ref(&s.art))))
-        .chain(patterns.iter().map(|p| ((true, p.name.as_str()), &p.art[..])));
     let mut own: HashMap<Def, Own> = HashMap::new();
-    for (def, art) in arts {
+    for (def, art) in definitions(symbols, patterns) {
         let (mut deepest, mut used) = (0, HashMap::<Def, usize>::new());
         let mut stack: Vec<(&Node, usize)> = art.iter().map(|n| (&**n, 1)).collect();
         while let Some((n, d)) = stack.pop() {
@@ -867,6 +894,36 @@ mod tests {
     fn only_a_document_drawing_past_max_depth_is_deep() {
         assert!(!draws_past_max_depth(&doc(nested(MAX_DEPTH - 2))));
         assert!(draws_past_max_depth(&doc(nested(MAX_DEPTH))));
+    }
+
+    /// A chain of symbols is as long as the symbols in it, whether an instance or a line of type draws the
+    /// next one and however many groups are around it. One that draws itself has no end.
+    #[test]
+    fn a_chain_of_symbols_is_measured_in_symbols() {
+        let typed = |id: u64, name: &str| {
+            let mut t = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
+            t.runs.push(TextRun::inline(InlineArt::new(name), CharStyle::default()));
+            Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
+        };
+        for (what, groups, in_type) in [("instances", 0, false), ("instances in groups", 3, false), ("type", 0, true)] {
+            for (count, past) in [(9, false), (10, true)] {
+                let mut d = Document::new(100.0, 100.0);
+                for i in 0..count {
+                    let next = format!("s{}", i + 1);
+                    let art = match i + 1 == count {
+                        true => nested(0),
+                        false if in_type => typed(1, &next),
+                        false => instance(1, &next),
+                    };
+                    let art = (0..groups).fold(art, |inner, _| Arc::new(Node::group(NodeId(2), vec![inner])));
+                    d.symbols.push(Symbol { dynamic: false, name: format!("s{i}"), art });
+                }
+                assert_eq!(nests_art_past(&d, 9), past, "{count} symbols, {what}");
+            }
+        }
+        let mut d = Document::new(100.0, 100.0);
+        d.symbols.push(Symbol { dynamic: false, name: "a".into(), art: instance(1, "a") });
+        assert!(nests_art_past(&d, 9), "a symbol that draws itself");
     }
 
     /// A symbol in a line of type is drawn under the type, and so is one in the type of that symbol.

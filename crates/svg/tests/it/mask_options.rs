@@ -613,52 +613,124 @@ fn a_masked_or_shadowed_knockout_group_keeps_its_isolation_setting() {
     }
 }
 
+/// What an opaque Multiply element in cyan shows over the yellow backdrop of [`page`].
+const CYAN_OVER_BACKDROP: [u8; 3] = [0, 157, 39];
+
+/// A knockout group whose upper element blends and has an outside stroke, which keeps import from making
+/// the knockout group again from its marks.
+fn unmarked_blending_group(d: &mut Document) -> Node {
+    let mut children = blending_pair(d);
+    let look = Appearance::basic(Paint::solid(Color::rgb8(0, 200, 200)), Paint::solid(Color::BLACK), 4.0);
+    children[1].appearance = look.into();
+    children[1].appearance.stroke_mut().unwrap().align = StrokeAlign::Outside;
+    knockout_group(d, children)
+}
+
+/// Makes `group` a clipping group, with a clipping path as large as the page that has `fill`.
+fn clip_to_page(d: &mut Document, group: &mut Node, fill: Paint) {
+    let area = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let clip = Node::path(d.alloc_id(), area, Appearance::basic(fill, Paint::None, 0.0));
+    group.children_mut().unwrap().insert(0, clip.into());
+    group.set_clips(true);
+}
+
+/// `group` as the kind of object that `what` names.
+fn held_as(d: &mut Document, mut group: Node, what: &str) -> Node {
+    match what {
+        "group" => {}
+        "clipping group" => clip_to_page(d, &mut group, Paint::None),
+        "clipping group with a fill" => clip_to_page(d, &mut group, Paint::solid(Color::rgb8(0, 0, 200))),
+        "group around it" => group = Node::group(d.alloc_id(), vec![group.into()]),
+        "clipping group around it" => {
+            group = Node::group(d.alloc_id(), vec![group.into()]);
+            clip_to_page(d, &mut group, Paint::None);
+        }
+        "symbol" | "enlarged symbol" => {
+            let scale = if what == "symbol" { 1.0 } else { 2.0 };
+            group.transform(Affine::scale(1.0 / scale), false);
+            d.symbols.push(Symbol { dynamic: false, name: "Pair".into(), art: group.into() });
+            group = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::scale(scale) });
+        }
+        _ => panic!("{what}"),
+    }
+    group
+}
+
+fn mask_with_white(d: &mut Document, n: &mut Node) {
+    let mut art = glass(d, 0.0, [255; 3]);
+    art.opacity = 1.0;
+    n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+}
+
+/// Checks the color in the middle of the page.
+fn assert_middle(d: &Document, want: [u8; 3], what: &str) {
+    let got = render_artboard(d).over_white(50, 50);
+    let near = got.iter().zip(want).filter(|(got, want)| got.abs_diff(*want) <= 3).count();
+    assert_eq!(near, 3, "{what}: {got:?}, want {want:?}");
+}
+
 /// The elements of a knockout group blend with the group's shadow, also in a group set to isolate
-/// blending, and those of a masked one with the art below the group. They still do when the file is opened
-/// again and an outside stroke keeps import from making the knockout group again from its marks.
+/// blending, and those of a masked or clipping one with the art below the group. They still do when the
+/// file is opened again and import can't make the knockout group again from its marks.
 #[test]
 fn a_knockout_group_that_stays_in_masks_blends_with_its_shadow_as_on_the_canvas() {
-    let over_backdrop = [0, 157, 39];
-    for (case, isolate, overlap) in [
-        ("shadow", false, [0; 3]),
-        ("shadow", true, [0; 3]),
-        ("shadow of the group around it", false, [0; 3]),
-        ("shadow of the clipping group around it", false, [0; 3]),
-        ("mask", false, over_backdrop),
-        ("mask", true, [0, 200, 200]),
+    let alone = [0, 200, 200];
+    for (effect, what, isolate, overlap) in [
+        ("shadow", "group", false, [0; 3]),
+        ("shadow", "group", true, [0; 3]),
+        ("shadow", "group around it", false, [0; 3]),
+        ("shadow", "clipping group around it", false, [0; 3]),
+        ("shadow", "clipping group", false, [0; 3]),
+        ("shadow", "clipping group", true, [0; 3]),
+        ("shadow", "clipping group with a fill", false, [0; 3]),
+        ("shadow", "symbol", false, [0; 3]),
+        ("shadow", "enlarged symbol", false, [0; 3]),
+        ("mask", "group", false, CYAN_OVER_BACKDROP),
+        ("mask", "group", true, alone),
+        ("mask", "clipping group", false, CYAN_OVER_BACKDROP),
+        ("mask", "clipping group", true, alone),
+        ("none", "clipping group", false, CYAN_OVER_BACKDROP),
+        ("none", "clipping group", true, alone),
+        ("none", "clipping group with a fill", false, CYAN_OVER_BACKDROP),
     ] {
         let mut d = Document::new(100.0, 100.0);
-        let mut children = blending_pair(&mut d);
-        let look = Appearance::basic(Paint::solid(Color::rgb8(0, 200, 200)), Paint::solid(Color::BLACK), 4.0);
-        children[1].appearance = look.into();
-        children[1].appearance.stroke_mut().unwrap().align = StrokeAlign::Outside;
-        let mut group = knockout_group(&mut d, children);
+        let mut group = unmarked_blending_group(&mut d);
         group.isolate = isolate;
-        if case == "mask" {
-            let mut art = glass(&mut d, 0.0, [255; 3]);
-            art.opacity = 1.0;
-            group.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
-        } else {
-            if case != "shadow" {
-                group = Node::group(d.alloc_id(), vec![group.into()]);
+        let mut group = held_as(&mut d, group, what);
+        match effect {
+            "shadow" => {
+                let params = serde_json::json!({"x": 15, "y": 15, "blur": 0, "opacity": 100});
+                group.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params, visible: true });
             }
-            if case == "shadow of the clipping group around it" {
-                let area = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
-                let clip = Node::path(d.alloc_id(), area, Appearance::basic(Paint::None, Paint::None, 0.0));
-                group.children_mut().unwrap().insert(0, clip.into());
-                group.set_clips(true);
-            }
-            let params = serde_json::json!({"x": 15, "y": 15, "blur": 0, "opacity": 100});
-            group.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params, visible: true });
+            "mask" => mask_with_white(&mut d, &mut group),
+            _ => {}
         }
         let d = page(d, group);
-        let canvas = render_artboard(&d).over_white(50, 50);
-        let near = canvas.iter().zip(overlap).filter(|(c, want)| c.abs_diff(*want) <= 3).count();
-        assert_eq!(near, 3, "{case}, isolate {isolate}: the canvas shows {canvas:?}");
+        assert_middle(&d, overlap, &format!("{effect}, {what}, isolate {isolate}"));
         let svg = export(&d, &ExportOptions::default());
         let (back, _) = import_with_report(&svg).unwrap();
         assert_same_picture(&d, &back, &svg);
     }
+}
+
+/// A pixel effect, which SVG leaves out, changes nothing about how the elements of a masked knockout group
+/// blend when the file is opened again.
+#[test]
+fn a_masked_knockout_group_without_its_pixel_effect_blends_with_the_art_below() {
+    let reopened = |crystallized: bool| {
+        let mut d = Document::new(100.0, 100.0);
+        let mut group = unmarked_blending_group(&mut d);
+        mask_with_white(&mut d, &mut group);
+        if crystallized {
+            let params = serde_json::json!({"cellSize": 10});
+            group.appearance.effects.push(Effect { id: "pixelate.crystallize".into(), params, visible: true });
+        }
+        let svg = export(&page(d, group), &ExportOptions::default());
+        (import_with_report(&svg).unwrap().0, svg)
+    };
+    let ((plain, _), (left_out, svg)) = (reopened(false), reopened(true));
+    assert_middle(&plain, CYAN_OVER_BACKDROP, "without the effect");
+    assert_same_picture(&plain, &left_out, &svg);
 }
 
 /// A path that paints nothing keeps its blend mode in the file, where import looks for blend modes: a

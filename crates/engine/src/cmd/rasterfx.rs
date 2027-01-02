@@ -4019,6 +4019,17 @@ pub(super) fn on_deep_stack<T: Send>(doc: &Document, work: impl Fn() -> T + Sync
     on_deep_stack_if(deep, work)
 }
 
+/// How many symbols and patterns nested in one another the SVG writer has room for on a small stack.
+const SMALL_STACK_ART_LEVELS: usize = 9;
+
+/// [`on_deep_stack`] for work that writes `doc` as SVG. The writer takes more of the stack for each symbol or
+/// pattern it enters than for a group, so a long chain of them gets a thread of its own too, however few
+/// objects deep each one is ([`vectorcraft_doc::depth::nests_art_past`]).
+pub(super) fn on_deep_stack_for_svg<T: Send>(doc: &Document, work: impl Fn() -> T + Sync) -> T {
+    let deep = !ON_DEEP_STACK.get() && vectorcraft_doc::depth::nests_art_past(doc, SMALL_STACK_ART_LEVELS);
+    if deep { on_deep_stack_if(deep, work) } else { on_deep_stack(doc, work) }
+}
+
 /// [`on_deep_stack`] for work that is deep when `deep` is set, and that does not run on a deep stack already.
 /// The counts and scopes of this thread that the work reads or notes (the engine's, those of the crates below
 /// it, the document's own and the text crate's) are put on that thread, and what the work leaves on it is put
@@ -4423,6 +4434,28 @@ mod tests {
         let deep = nested_document(vectorcraft_doc::depth::MAX_DEPTH);
         let here = std::thread::current().id();
         assert_ne!(super::on_deep_stack(&deep, || std::thread::current().id()), here);
+    }
+
+    /// A document with more than nine symbols in one another is written as SVG on a thread of its own, also
+    /// when it draws no deeper than a small stack is sized for.
+    #[test]
+    fn an_svg_of_many_nested_symbols_is_written_on_a_thread_of_its_own() {
+        use vectorcraft_doc::{Appearance, Document, Node, NodeKind, Symbol};
+
+        for (levels, moves) in [(9, false), (10, true)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut art = Node::path(doc.alloc_id(), Default::default(), Appearance::default());
+            for level in 0..levels {
+                let symbol = format!("s{level}");
+                doc.symbols.push(Symbol { dynamic: false, name: symbol.clone(), art: std::sync::Arc::new(art) });
+                art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::IDENTITY });
+            }
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, art).unwrap();
+            assert!(!vectorcraft_doc::depth::draws_past_max_depth(&doc), "{levels} levels");
+            let here = std::thread::current().id();
+            assert_eq!(super::on_deep_stack_for_svg(&doc, || std::thread::current().id()) != here, moves, "{levels} levels");
+        }
     }
 
     /// Blends between spot colors stay live in a separation that is made on a deep stack, as they do on the

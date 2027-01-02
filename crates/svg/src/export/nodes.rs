@@ -1214,6 +1214,12 @@ fn svg_isolates(n: &Node) -> bool {
     clips || n.opacity < 1.0 || n.blend != BlendMode::Normal || has_raster(&n.appearance.effects)
 }
 
+/// Whether clipping group or layer `n` has a clipping path with a visible fill. It paints first in the
+/// clipped group, where import would take it for one more element of a knockout group.
+fn fills_its_clip(n: &Node) -> bool {
+    n.clips() && n.clipping_path().and_then(|clip| clip.clip_paint().fill).is_some_and(|fill| fill.visible)
+}
+
 /// Whether `n` paints nothing in the file whatever is around it: it is hidden, a guide or a template
 /// layer, or a path or compound path without a visible effect whose fills and strokes paint nothing,
 /// such as a stroke of zero width.
@@ -3061,29 +3067,29 @@ impl Writer<'_> {
         art
     }
 
-    /// Props of a group (or layer): a knockout group is isolated, a hidden one not displayed.
-    fn group_props(&self, n: &Node) -> Props {
+    /// Props of a group (or layer): a knockout group is isolated, a hidden one not displayed. Isolation
+    /// would keep the elements of a knockout group written as [`BlendingKnockout`] says (`blending`)
+    /// from blending with the art below the group.
+    fn group_props(&self, n: &Node, blending: bool) -> Props {
         let mut p = css::transparency(n);
-        if !n.isolate && n.knocks_out(self.knockout) {
+        if !blending && !n.isolate && n.knocks_out(self.knockout) {
             p.push(("isolation", "isolate".into()));
         }
         p
     }
 
-    /// The children of group `n`, as the elements of a knockout group when it is one: as `blending`
-    /// says when they blend with the art below it, else over `fill` ([`Self::children_over`]).
+    /// The children of group `n` over `fill`, as the elements of a knockout group when it is one: as
+    /// `blending` says when they blend with the art below it ([`Self::blending_children`]), else as
+    /// [`Self::children_over`] writes them.
     fn group_children(&mut self, n: &Node, children: &[Arc<Node>], blending: Option<&BlendingKnockout>, fill: Option<ClipFill>) {
         let knockout = n.knocks_out(self.knockout);
-        // A filled clipping path paints first in the clipped group, where import would take its
-        // fill for one more element. A hidden fill is no element.
-        let restores = !matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })
-            || n.clipping_path().is_none_or(|clip| clip.clip_paint().fill.is_none_or(|fill| !fill.visible));
+        let restores = !fills_its_clip(n);
         let unrestored = n.knockout == Knockout::Neutral && !self.knockout_restores;
         let enclosing = (self.knockout, self.knockout_restores, self.knockout_unrestored, self.knockout_isolates);
         (self.knockout, self.knockout_restores, self.knockout_unrestored, self.knockout_isolates) = (knockout, restores, unrestored, n.isolate);
         let through = std::mem::replace(&mut self.knockout_through, blending.is_some());
         match blending {
-            Some(plan) => self.blending_children(children, plan),
+            Some(plan) => self.blending_children(children, plan, fill),
             None => self.children_over(children, fill),
         }
         self.knockout_through = through;
@@ -3130,6 +3136,15 @@ impl Writer<'_> {
         self.knockout_opacities(&elements).iter().any(Option::is_some) || self.holds_blend(&elements)
     }
 
+    /// [`Self::blending_knockout`] for clip group `n` with the clipped art `rest` and the `fill` of its
+    /// clipping path. SVG isolates `n` for its clipping path. Import lets the blend modes in it through to
+    /// what `n` has below it ([`MIXES`]), so its elements blend again once the file is imported.
+    fn clip_blending(&mut self, n: &Node, rest: &[Arc<Node>], fill: Option<&Arc<Node>>, isolated: bool, on_import: bool) -> Option<BlendingKnockout> {
+        let on_import = on_import || !(isolated || n.isolate || self.over_nothing());
+        let fill = fill.filter(|fill| self.knocks_out_fill(n, fill, rest));
+        self.blending_knockout(n, rest, fill, isolated, on_import)
+    }
+
     /// How the `children` of group `n` are written when it is a knockout group that isn't isolated
     /// and something in it blends: the blend modes of its elements then reach the art below the group
     /// (<https://www.w3.org/TR/compositing-1/#mixblendmode>), and masks hide the elements under each
@@ -3143,13 +3158,22 @@ impl Writer<'_> {
     /// them from ([`Writer::blends_on_import`]). The group then only needs this where import can't make it
     /// again from the marks on its elements ([`Self::marks_restore`]): import keeps the isolation of an
     /// unmarked group.
-    fn blending_knockout(&mut self, n: &Node, children: &[Arc<Node>], wrapped: bool, on_import: bool) -> Option<BlendingKnockout> {
+    ///
+    /// `fill`: the fill of the clipping path when it is the lowest element ([`Self::clip_fill`]).
+    fn blending_knockout(
+        &mut self,
+        n: &Node,
+        children: &[Arc<Node>],
+        fill: Option<&Arc<Node>>,
+        wrapped: bool,
+        on_import: bool,
+    ) -> Option<BlendingKnockout> {
         let isolated = !on_import && (wrapped || n.isolate || self.over_nothing());
         let isolated = isolated || n.opacity < 1.0 || n.blend != BlendMode::Normal;
         if isolated || !n.knocks_out(self.knockout) || self.tiny() || !self.blends_in(n).written {
             return None;
         }
-        let elements = Node::knockout_elements(children);
+        let elements: Vec<&Arc<Node>> = fill.into_iter().chain(Node::knockout_elements(children)).collect();
         if elements.iter().any(|c| c.knockout_outline().is_some()) {
             return None;
         }
@@ -3190,7 +3214,7 @@ impl Writer<'_> {
     /// only because an unmarked group around it does has no marks unless an element over another blends.
     fn marks_restore(&self, n: &Node, all: &[&Node]) -> bool {
         let unmarked = n.knockout == Knockout::Neutral && !self.knockout_restores && !all.get(1..).is_some_and(|above| self.holds_blend(above));
-        !unmarked && self.restores_elements(all)
+        !unmarked && !fills_its_clip(n) && self.restores_elements(all)
     }
 
     /// Writes `n` when it is a mesh-warped image whose pieces all blend in one way
@@ -3252,23 +3276,24 @@ impl Writer<'_> {
         children.iter().map(plain).collect()
     }
 
-    /// The `children` of the knockout group being written, as `plan` says.
-    fn blending_children(&mut self, children: &[Arc<Node>], plan: &BlendingKnockout) {
+    /// The `children` of the knockout group being written, over `fill` as its lowest element, as `plan`
+    /// says.
+    fn blending_children(&mut self, children: &[Arc<Node>], plan: &BlendingKnockout, fill: Option<ClipFill>) {
         let elements = Node::knockout_elements(children);
         let hidden = self.kept_hidden(children);
         let around = self.flattened(children, &hidden);
         if plan.lifted.iter().flatten().any(|l| l.lost) {
             self.warn_blends(KNOCKOUT_BLENDS);
         }
-        let all: Vec<&Node> = elements.iter().map(|c| &***c).collect();
+        let all: Vec<&Node> = fill.iter().map(|f| f.node).chain(elements.iter().map(|c| &***c)).collect();
         let masked = !plan.plan.below.is_empty() || plan.plan.own.iter().any(Option::is_some);
-        self.knockout_restores = self.restores_elements(&all);
+        self.knockout_restores = self.knockout_restores && self.restores_elements(&all);
         self.knockout_restores &= masked || !self.knockout_unrestored || all.get(1..).is_some_and(|above| self.holds_blend(above));
         self.mark_knockout();
         if masked || plan.lifted.iter().any(Option::is_some) {
-            self.masked_elements(&all, (&around, hidden), &plan.plan, &plan.lifted, false, None);
+            self.masked_elements(&all, (&around, hidden), &plan.plan, &plan.lifted, false, fill);
         } else {
-            self.plain_elements(&elements, &around, hidden, false, None);
+            self.plain_elements(&elements, &around, hidden, false, fill);
         }
     }
 
@@ -3410,7 +3435,7 @@ impl Writer<'_> {
             let shapes = usize::from(shaped.contains(&i) && self.masks.copies_again.is_none());
             self.masks.shapes += shapes;
             let body = self.detached(depth, |w| match fill.take() {
-                Some(fill) => w.clip_part(fill.node, fill.shared),
+                Some(fill) => w.clip_part(c, fill.shared),
                 None => w.with_flattened(around, |w| w.knockout_element(c, i > 0 && own.is_none() && blends)),
             });
             self.masks.shapes -= shapes;
@@ -4212,14 +4237,12 @@ impl Writer<'_> {
     /// ([`Writer::wrapped`]). `on_import`: what it blends with is back once the file is imported
     /// ([`Writer::blends_on_import`]).
     fn unclipped_group(&mut self, n: &Node, children: &[Arc<Node>], isolated: bool, on_import: bool) {
-        let blending = self.blending_knockout(n, children, isolated, on_import);
+        let blending = self.blending_knockout(n, children, None, isolated, on_import);
         if blending.is_none() {
             self.warn_lost_blends(n, isolated);
         }
         let id = self.id_attr(n);
-        // Isolation would keep its elements from blending with the art below the group.
-        let props = if blending.is_some() { css::transparency(n) } else { self.group_props(n) };
-        let a = self.attrs(&props);
+        let a = self.attrs(&self.group_props(n, blending.is_some()));
         self.line(&format!("<g{id}{a}>"));
         self.depth += 1;
         self.wrapped = blending.is_none() && member_over_nothing(n, isolated, &self.clip_regions);
@@ -4343,7 +4366,7 @@ impl Writer<'_> {
             return self.masked(n, m, isolated, on_import);
         }
         if has_raster(&n.appearance.effects) {
-            return self.filtered(n, isolated);
+            return self.filtered(n, isolated, on_import);
         }
         let lifted = self.with_sole_blend(n, isolated);
         let n = lifted.as_ref().unwrap_or(n);
@@ -4365,14 +4388,15 @@ impl Writer<'_> {
                 let rest: Vec<std::sync::Arc<Node>> = rest.cloned().collect();
                 let (cid, has_region) = self.clip_path_def(clip);
                 let id = self.id_attr(n);
-                let a = self.attrs(&self.group_props(n));
-                self.warn_lost_blends(n, isolated);
-                self.lowest &= sole_member(n, &self.clip_regions).is_some();
                 // The clipping path's fill paints behind the clipped art and its stroke over it,
                 // outside the clip (the group then wraps both).
                 let paint = clip.clip_paint_kept(self.opts.hidden_layers);
                 let stroke = clip.strokes_over_clip(paint.stroke, || has_region);
                 let (background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), stroke.map(Arc::new));
+                let blending = self.clip_blending(n, &rest, fill.as_ref(), isolated, on_import);
+                let a = self.attrs(&self.group_props(n, blending.is_some()));
+                self.warn_lost_blends(n, isolated);
+                self.lowest &= sole_member(n, &self.clip_regions).is_some();
                 let grouped = matches!(clip.kind, NodeKind::Group { .. }) && clip.clips_as_type();
                 let (filled, drawn) = (self.identified_with(grouped, &[&fill]), self.identified_with(grouped, &[&fill, &stroke]));
                 let mut shared = self.shared_masks_of([&background, &fill, &stroke].into_iter().flatten());
@@ -4408,14 +4432,16 @@ impl Writer<'_> {
                     let mixes = if self.blends_in(n).written && !self.tiny() { MIXES_ATTR } else { "" };
                     self.line(&format!("<g clip-path=\"url(#{cid})\"{mixes}>"));
                 } else {
-                    self.line(&format!("<g{id} clip-path=\"url(#{cid})\"{a}>"));
+                    // A knockout group has no such mark from its id ([`Self::mixes`]).
+                    let mixes = blending.as_ref().map_or("", |_| self.wrapper_mixes(n));
+                    self.line(&format!("<g{id} clip-path=\"url(#{cid})\"{mixes}{a}>"));
                 }
                 self.depth += 1;
                 let (element, hidden_fill) = self.clip_fill(n, fill.as_deref(), &rest, &mut shared);
                 let start = self.body.trim_end().len().saturating_sub(1);
-                self.wrapped = member_over_nothing(n, isolated, &self.clip_regions);
+                self.wrapped = blending.is_none() && member_over_nothing(n, isolated, &self.clip_regions);
                 self.blends_on_import = self.wrapped && on_import && !n.knocks_out(self.knockout);
-                self.group_children(n, &rest, None, element);
+                self.group_children(n, &rest, blending.as_ref(), element);
                 self.insert_after_tag(start, &hidden_fill);
                 (self.wrapped, self.blends_on_import) = (false, false);
                 // The wrapper carries the isolation of the knockout group: mark that it is export's.

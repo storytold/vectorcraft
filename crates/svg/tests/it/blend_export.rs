@@ -3582,8 +3582,8 @@ fn members_of_a_knockout_clip_group_knock_out_the_fill_of_the_clipping_path() {
         ("nested", [115, 100, 125], [200, 0, 0], 1),
         // The whole group at half opacity.
         ("faded", [191, 191, 241], [228, 128, 128], 1),
-        // Multiply with the white page, in an isolated group instead of a mask.
-        ("blending", [0, 0, 200], [200, 0, 0], 0),
+        // Multiply with the white page.
+        ("blending", [0, 0, 200], [200, 0, 0], 1),
     ] {
         let mut d = Document::new(40.0, 40.0);
         let mut blue = blue_member(&mut d, if case == "blending" { 1.0 } else { 0.5 });

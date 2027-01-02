@@ -1721,8 +1721,9 @@ impl<'a> Writer<'a> {
     /// filters have no SVG equivalent: they are left out with a warning (exports from the app turn
     /// such objects into images first). An SVG filter (Effect › SVG Filters) that is the last
     /// effect is written as its own `<filter>` element; elsewhere in the stack it is left out
-    /// like them. `isolated`: `n` has nothing below it ([`Writer::wrapped`]).
-    pub(super) fn filtered(&mut self, n: &Node, isolated: bool) {
+    /// like them. `isolated`: `n` has nothing below it ([`Writer::wrapped`]), and `on_import`: it does
+    /// once the file is imported ([`Writer::blends_on_import`]).
+    pub(super) fn filtered(&mut self, n: &Node, isolated: bool, on_import: bool) {
         let mut inner = n.clone();
         // The Transform effects left keep the reference points they have with the raster effects.
         vectorcraft_effects::pin_transforms(&mut inner);
@@ -1768,7 +1769,7 @@ impl<'a> Writer<'a> {
         }
         let enclosing_filter = live_filter_written
             .then(|| std::mem::replace(&mut self.filter_context, super::FilterContext { active: true, symbol_depends_on_filter: None }));
-        (self.wrapped, self.blends_on_import) = (isolated || isolates, isolates);
+        (self.wrapped, self.blends_on_import) = (isolated || isolates, isolates || on_import);
         self.node_body(&inner);
         if let Some(context) = enclosing_filter {
             self.filter_context = context;
