@@ -1481,7 +1481,8 @@ struct SpacePlace {
 /// has a space, and where that is. `glyphs`, by run, are in the order of their characters. A space goes
 /// where a line or paragraph break or a tab sets two words apart and neither has a space of its own there,
 /// after the last word when such a character follows it, and after a list marker. The space is on the
-/// baseline before text less than three ems (of the larger type of the two) away. At the end of a line, and
+/// baseline before text less than three ems (of that text or of the first glyph of the line, whichever is
+/// larger) away: an import keeps type so far apart on one line. At the end of a line, and
 /// before text further away, it is above the line: readers that go by position take a space at the end of a
 /// line's baseline for one where the line wraps.
 fn word_spaces(layout: &TextLayout, glyphs: &RunGlyphs, runs: usize, text: &str) -> HashMap<usize, SpacePlace> {
@@ -1499,10 +1500,16 @@ fn word_spaces(layout: &TextLayout, glyphs: &RunGlyphs, runs: usize, text: &str)
     let own = |g: &PositionedGlyph| text.get(g.byte..g.byte + g.len).unwrap_or_default();
     let written = |g: &PositionedGlyph| g.len > 0 && g.gid != 0 && !g.off_path && !draws_nothing(g, own(g));
     let shown: Vec<(usize, &PositionedGlyph)> = (0..runs).flat_map(|i| glyphs.of(i)).filter(|(_, g)| written(g)).collect();
+    let mut first_of_line: HashMap<usize, &PositionedGlyph> = HashMap::new();
+    for &(_, g) in &shown {
+        first_of_line.entry(g.line).or_insert(g);
+    }
     let mut spaces = HashMap::new();
     let mut add = |gi: usize, g: &PositionedGlyph, next: Option<&PositionedGlyph>| {
         let on_line = next.filter(|next| next.line == g.line);
-        let near = on_line.map(|next| ((next.origin - g.origin).hypot() - g.advance, size(g).max(size(next)) * 3.0));
+        // A list marker stands before the first character of its line.
+        let first = first_of_line.get(&g.line).copied().filter(|_| g.len > 0).unwrap_or(g);
+        let near = on_line.map(|next| ((next.origin - g.origin).hypot() - g.advance, size(first).max(size(next)) * 3.0));
         let place = match near.filter(|(gap, limit)| gap < limit) {
             Some((gap, _)) => SpacePlace { raise: 0.0, gap: gap.max(0.0) },
             None => SpacePlace { raise: largest.get(&g.line).copied().unwrap_or_default(), gap: f64::INFINITY },
@@ -1522,10 +1529,6 @@ fn word_spaces(layout: &TextLayout, glyphs: &RunGlyphs, runs: usize, text: &str)
         if apart && !own(g).ends_with(char::is_whitespace) {
             add(gi, g, next);
         }
-    }
-    let mut first_of_line: HashMap<usize, &PositionedGlyph> = HashMap::new();
-    for &(_, g) in &shown {
-        first_of_line.entry(g.line).or_insert(g);
     }
     for m in &layout.markers {
         let mut drawn = m.glyphs.clone().zip(marker_chars(layout, m)).filter_map(|(gi, range)| {

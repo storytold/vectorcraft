@@ -1387,12 +1387,14 @@ fn a_file_without_tags_has_no_added_spaces() {
 }
 
 /// A tab between words of two sizes opens as the same type objects with and without tags: one wider than
-/// three ems of the smaller type, and one narrower than the space of the larger type.
+/// three ems of the smaller type, one narrower than the space of the larger type, and one that is wider than three
+/// ems of the type beside it in a line that starts with a large letter.
 #[test]
 fn a_tab_between_two_sizes_keeps_the_line_whole() {
     let sized = |size: f64| CharStyle { size, ..style() };
-    for (before, after, limits) in [(10.0, 20.0, 30.0..60.0), (80.0, 10.0, 0.0..10.0)] {
-        let mut t = TextObject::point(Point::new(20.0, 90.0), "One\t\t", sized(before));
+    for (first, before, after, limits) in [(10.0, 10.0, 20.0, 30.0..60.0), (80.0, 80.0, 10.0, 0.0..10.0), (40.0, 10.0, 10.0, 30.0..120.0)] {
+        let mut t = TextObject::point(Point::new(20.0, 90.0), "O", sized(first));
+        t.runs.push(TextRun::new("ne\t\t", sized(before)));
         t.runs.push(TextRun::new("Two", sized(after)));
         let gap_of = |t: &TextObject| {
             let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
@@ -1406,12 +1408,12 @@ fn a_tab_between_two_sizes_keeps_the_line_whole() {
             t.para.tabs = [2.0, 4.0].map(|past| TabStop { position: end + past, align: TabAlign::Left, leader: String::new(), align_on: '.' }).into();
         }
         let gap = gap_of(&t).1;
-        assert!(limits.contains(&gap), "{before} and {after} points: {gap}");
+        assert!(limits.contains(&gap), "{first}, {before} and {after} points: {gap}");
         let d = type_object(t);
         let words = |pdf: &[u8]| imported(pdf).iter().map(|t| t.split_whitespace().map(str::to_string).collect()).collect::<Vec<Vec<String>>>();
         let pdf = tagged(&d, json!({}));
-        assert_eq!(in_content_order(&pdf), "One Two", "{before} and {after} points");
-        assert_eq!(words(&pdf).len(), words(&untagged(&d)).len(), "{before} and {after} points");
+        assert_eq!(in_content_order(&pdf), "One Two", "{first}, {before} and {after} points");
+        assert_eq!(words(&pdf), words(&untagged(&d)), "{first}, {before} and {after} points");
     }
 }
 
