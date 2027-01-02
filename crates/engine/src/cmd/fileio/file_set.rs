@@ -223,8 +223,9 @@ fn takes_new_file(_: &str) -> Result<()> {
 
 /// The error of a new file in the folder of the file at `path`, when that folder takes none. The folder stays as it is.
 pub(super) fn takes_file_beside(path: &str) -> Result<()> {
-    let free = (0u32..).map(|n| Path::new(path).with_file_name(format!("new-{n}.png"))).find(|beside| beside.symlink_metadata().is_err());
-    free.as_deref().and_then(Path::to_str).map_or(Ok(()), takes_new_file)
+    let beside = |n: u32| Path::new(path).with_file_name(format!("new-{n}.png")).to_str().map(str::to_string);
+    let free = (0..).filter_map(beside).find(|name| stamp(name).is_none());
+    free.map_or(Ok(()), |name| takes_new_file(&name))
 }
 
 /// The files that a command has ready, each with its path, its bytes and what else the command needs to write it. They
