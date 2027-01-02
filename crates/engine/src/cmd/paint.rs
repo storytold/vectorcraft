@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use serde_json::{Value, json};
+use vectorcraft_brush::stored_art::StoredArt;
 use vectorcraft_color::{BlendMode, Color, GradientPaint, Paint};
 use vectorcraft_doc::appearance::{FillLayer, StrokeLayer};
 use vectorcraft_doc::swatches::colorizes_transparency;
@@ -2255,32 +2256,63 @@ pub(crate) fn colorized_images(d: &Document, ids: &[NodeId], paint: &Paint) -> s
 pub(super) const PROCESS_ON_TRANSPARENCY: &str =
     "a process color can't colorize a grayscale image with transparency: use a spot color, black or white";
 
-/// An error when an image with an alpha channel in `d` (its art, opacity masks, symbols, graph
-/// designs and pattern tiles) is colorized with a color that [`colorizes_transparency`] refuses,
-/// as a swatch edit that turns a spot color into a process color or recolors a process swatch
-/// can leave one.
-pub(super) fn check_colorized(d: &Document) -> std::result::Result<(), String> {
-    let mut refused = false;
-    let mut visit = |n: &Node| {
-        vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
-            if !refused && gray_colorized_with_process(d, m).is_some_and(|g| g.alpha) {
-                refused = true;
-            }
-        })
-    };
-    d.layers
-        .iter()
-        .chain(d.symbols.iter().map(|s| &s.art))
-        .chain(d.graph_designs.iter().map(|g| &g.art))
-        .chain(d.patterns.iter().flat_map(|p| &p.art))
-        .for_each(|n| visit(n));
-    if refused { Err(PROCESS_ON_TRANSPARENCY.into()) } else { Ok(()) }
+/// Where a document has an image with an alpha channel that is colorized with a color that
+/// [`colorizes_transparency`] refuses, as a swatch edit that turns a spot color into a process color
+/// or recolors a process swatch can leave one.
+#[derive(Debug, Default)]
+pub(super) struct RefusedColorizing {
+    /// Whether each image of its layers, symbols, graph designs and pattern tiles, those in opacity masks
+    /// included, is one. The key is the kind of place, the name of the symbol, design or pattern, and the id
+    /// of the image, as art in two places can share an id.
+    art: std::collections::HashMap<(&'static str, String, NodeId), bool>,
+    /// Those in the art of its brushes, each by the name of the brush, the number of the tile and the
+    /// number of the object in a walk of the tile.
+    brushes: std::collections::HashSet<(String, usize, usize)>,
 }
 
-/// [`check_colorized`] after an edit, when the document passed it before the edit (`was_ok`), so
-/// an edit doesn't fail over an image it didn't change.
-pub(super) fn check_colorized_kept(was_ok: bool, d: &Document) -> std::result::Result<(), String> {
-    if was_ok { check_colorized(d) } else { Ok(()) }
+impl RefusedColorizing {
+    /// Where `d` has such images now, to compare with after an edit ([`Self::check`]).
+    pub(super) fn of(d: &Document) -> Self {
+        let refused = |n: &Node| gray_colorized_with_process(d, n).is_some_and(|g| g.alpha);
+        let roots = d
+            .layers
+            .iter()
+            .map(|n| ("layer", "", n))
+            .chain(d.symbols.iter().map(|s| ("symbol", s.name.as_str(), &s.art)))
+            .chain(d.graph_designs.iter().map(|g| ("design", g.name.as_str(), &g.art)))
+            .chain(d.patterns.iter().flat_map(|p| p.art.iter().map(move |n| ("pattern", p.name.as_str(), n))));
+        let mut art = std::collections::HashMap::new();
+        for (place, name, root) in roots {
+            vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+                if matches!(n.kind, NodeKind::Image(_)) {
+                    *art.entry((place, name.to_owned(), n.id)).or_insert(false) |= refused(n);
+                }
+            });
+        }
+        let stored = StoredArt::read_holding(d, "colorize", |n| n.extras().colorize.is_some());
+        let mut brushes = std::collections::HashSet::new();
+        for (name, tile, root) in stored.roots() {
+            let mut position = 0;
+            vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+                if refused(n) {
+                    brushes.insert((name.to_owned(), tile, position));
+                }
+                position += 1;
+            });
+        }
+        Self { art, brushes }
+    }
+
+    /// An error when `d`, the document that `self` was read from after an edit, has such an image that was not
+    /// one before. So an edit doesn't fail over an image it didn't change. Outside brushes, an image that the
+    /// edit made, as Expand Appearance makes copies under new ids, is an error only when that art had no such
+    /// image.
+    pub(super) fn check(&self, d: &Document) -> std::result::Result<(), String> {
+        let now = Self::of(d);
+        let had = self.art.values().any(|refused| *refused);
+        let introduced = now.art.iter().any(|(image, refused)| *refused && !self.art.get(image).copied().unwrap_or(had));
+        if introduced || !now.brushes.is_subset(&self.brushes) { Err(PROCESS_ON_TRANSPARENCY.into()) } else { Ok(()) }
+    }
 }
 
 /// Is `n` an image colorized with a color that [`colorizes_transparency`] refuses? When its pixels
@@ -2296,7 +2328,7 @@ pub(super) fn gray_colorized_with_process(d: &Document, n: &Node) -> Option<Gray
     if colorized_with_process(d, n) { d.image_blob(&d.shown_image(n, im)).and_then(|b| b.gray_source()) } else { None }
 }
 
-/// Is `e` the refusal of [`check_colorized`]?
+/// Is `e` the refusal of [`RefusedColorizing::check`]?
 pub(super) fn is_colorize_refusal(e: &EngineError) -> bool {
     e.to_string().contains(PROCESS_ON_TRANSPARENCY)
 }

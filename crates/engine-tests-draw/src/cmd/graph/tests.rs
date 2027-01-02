@@ -6029,6 +6029,19 @@ fn a_design_brought_in_from_a_library_redraws_the_graphs_in_symbols_that_name_it
 }
 
 #[test]
+fn a_design_brought_in_from_a_library_redraws_the_graphs_in_brushes_that_name_it() {
+    let mut s = Session::new();
+    let lib = load_coin_library(&mut s);
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_design(&mut s, "Coin");
+    make_chart_brush(&mut s, "Chart stamp");
+    s.execute("graph.design", &json!({"delete": "Coin"})).unwrap();
+    assert!(!paints_with_swatch(series(&brush_graph(&s, "Chart stamp"), 0), "Gold"));
+    s.execute("graph.design", &json!({"library": lib, "add": "Coin"})).unwrap();
+    assert!(paints_with_swatch(series(&brush_graph(&s, "Chart stamp"), 0), "Gold"));
+}
+
+#[test]
 fn a_design_brought_in_from_a_library_leaves_a_scatter_graph_that_names_it_for_a_slot_it_does_not_plot() {
     let mut s = Session::new();
     let lib = load_coin_library(&mut s);
@@ -7283,6 +7296,460 @@ fn canceling_pattern_editing_brings_back_a_tile_with_the_renamed_design() {
     s.execute("object.pattern.cancel", &json!({})).unwrap();
     assert_eq!(column_designs(&tile_graph(&s)), ["Medal", "Medal"]);
     assert_eq!(s.execute("graph.design", &json!({})).unwrap()["unused"], json!([]));
+}
+
+/// The brushes of [`chart_brushes`] with a graph in their art.
+const CHART_BRUSHES: [&str; 2] = ["Chart stamp", "Chart corner"];
+
+/// A new document with the design "Coin" and the [`CHART_BRUSHES`]: a Scatter brush made of a column graph drawn with the
+/// design, and a Pattern brush that has that graph in its outer corner alone. Its library also has [`unread_brush`].
+fn chart_brushes() -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_design(&mut s, "Coin");
+    make_chart_brush(&mut s, "Chart stamp");
+    let corner = vectorcraft_brush::PatternBrush { outer_corner: Some(brush_graph(&s, "Chart stamp")), ..Default::default() };
+    let corner = vectorcraft_brush::Brush { name: "Chart corner".into(), kind: vectorcraft_brush::BrushKind::Pattern(corner) };
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    vectorcraft_brush::append(d, &[corner]);
+    d.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap().as_array_mut().unwrap().push(unread_brush());
+    s
+}
+
+/// The Scatter brush `name`, made of a column graph drawn with the design "Coin" that the document has. The graph in the
+/// layers is deleted.
+fn make_chart_brush(s: &mut Session, name: &str) {
+    let id = graph(s, "column");
+    s.execute("graph.column", &json!({"id": id.0, "design": "Coin"})).unwrap();
+    s.execute("brush.new", &json!({"type": "scatter", "name": name, "ids": [id.0]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [id.0]})).unwrap();
+}
+
+/// An entry of a brush library that does not read as a brush.
+fn unread_brush() -> serde_json::Value {
+    json!({"name": "Later", "type": "watercolor", "wetness": 3})
+}
+
+/// The graph in the art of brush `name`.
+fn brush_graph(s: &Session, name: &str) -> vectorcraft_doc::Node {
+    let brush = vectorcraft_brush::find(&s.doc().unwrap().doc, name).unwrap();
+    let mut graphs: Vec<_> = brush.art().into_iter().flat_map(graphs_in).collect();
+    assert_eq!(graphs.len(), 1, "{name}");
+    graphs.remove(0)
+}
+
+/// Whether the first column of the graph in the art of brush `name` is a copy of a design, which is a group. A default
+/// column is a path.
+fn brush_draws_design(s: &Session, name: &str) -> bool {
+    matches!(series(&brush_graph(s, name), 0).children().unwrap()[0].kind, NodeKind::Group { .. })
+}
+
+/// A design that only graphs in brush art draw with isn't listed as unused, and renaming it renames it in those graphs,
+/// whose art stays as it is.
+#[test]
+fn a_design_is_used_and_renamed_in_the_graphs_of_brush_art() {
+    let mut s = chart_brushes();
+    let graphs = |s: &Session| CHART_BRUSHES.map(|name| brush_graph(s, name));
+    assert_eq!(s.execute("graph.design", &json!({})).unwrap()["unused"], json!([]));
+    let before = graphs(&s);
+    s.execute("graph.design", &json!({"rename": "Coin", "to": "Medal"})).unwrap();
+    for ((name, was), now) in CHART_BRUSHES.iter().zip(&before).zip(&graphs(&s)) {
+        assert_eq!(column_designs(now), ["Medal", "Medal"], "{name}");
+        assert_eq!(now.children(), was.children(), "{name}");
+    }
+    assert_eq!(s.execute("graph.design", &json!({})).unwrap()["unused"], json!([]));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(graphs(&s), before);
+}
+
+/// A graph in brush art is drawn again when its design is deleted, and when a design of that name is added. The other
+/// entries of the library stay as they are, and undo brings the brushes back.
+#[test]
+fn deleting_and_adding_a_design_redraws_the_graphs_of_brush_art() {
+    let drawn_with_design = |s: &Session| CHART_BRUSHES.map(|name| brush_draws_design(s, name));
+    let stored = |s: &Session| s.doc().unwrap().doc.unknown.get(vectorcraft_brush::DOC_KEY).unwrap().as_array().unwrap().clone();
+    let others = |stored: &[serde_json::Value]| {
+        let other = |entry: &&serde_json::Value| !CHART_BRUSHES.iter().any(|name| entry["name"] == *name);
+        stored.iter().filter(other).cloned().collect::<Vec<_>>()
+    };
+    let mut s = chart_brushes();
+    let coins = stored(&s);
+    assert!(others(&coins).contains(&unread_brush()));
+    assert_eq!(drawn_with_design(&s), [true, true]);
+    s.execute("graph.design", &json!({"delete": "Coin"})).unwrap();
+    let plain = stored(&s);
+    assert_eq!(drawn_with_design(&s), [false, false]);
+    assert_eq!(others(&plain), others(&coins));
+    // The graphs keep the name "Coin", and draw their columns with the new design of that name.
+    save_design(&mut s, "Coin");
+    assert_eq!(drawn_with_design(&s), [true, true]);
+    assert_eq!(others(&stored(&s)), others(&coins));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(stored(&s), plain, "undoing New Design");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(stored(&s), coins, "undoing Delete Design");
+}
+
+/// A design that only a graph in an opacity mask of brush art draws with isn't listed as unused. Renaming it renames it in
+/// that graph, and deleting it gives the graph its default columns.
+#[test]
+fn a_design_is_used_renamed_and_deleted_in_an_opacity_mask_of_brush_art() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_design(&mut s, "Coin");
+    let square = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 200})).unwrap()["id"].clone();
+    let id = graph(&mut s, "column");
+    s.execute("graph.column", &json!({"id": id.0, "design": "Coin"})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [square, id.0]})).unwrap();
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Masked chart", "ids": [square]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [square]})).unwrap();
+
+    let brush = vectorcraft_brush::find(&s.doc().unwrap().doc, "Masked chart").unwrap();
+    let mask = brush.art()[0].extras().mask.as_deref().unwrap();
+    assert_eq!(graphs_in(&mask.art).len(), 1, "CONTROL: the graph is in the mask");
+    assert!(brush_draws_design(&s, "Masked chart"));
+    assert_eq!(s.execute("graph.design", &json!({})).unwrap()["unused"], json!([]));
+    s.execute("graph.design", &json!({"rename": "Coin", "to": "Medal"})).unwrap();
+    assert_eq!(column_designs(&brush_graph(&s, "Masked chart")), ["Medal", "Medal"]);
+    assert!(brush_draws_design(&s, "Masked chart"));
+    s.execute("graph.design", &json!({"delete": "Medal"})).unwrap();
+    assert!(!brush_draws_design(&s, "Masked chart"));
+}
+
+/// A pasted design draws the graph in the document's own brush that names it. A brush that is pasted with the design keeps
+/// its art as it was copied: its graph is drawn with that design already.
+#[test]
+fn a_pasted_design_redraws_the_graphs_of_the_documents_own_brushes() {
+    let mut s = chart_brushes();
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    // A name on the stored column tells the copied art from a redraw, which makes the columns again.
+    let Ok(()) = vectorcraft_brush::stored_art::StoredArt::read_all(d).edit(d, |name, _, art| {
+        if name == "Chart stamp" {
+            let parts = std::sync::Arc::make_mut(art).children_mut().unwrap();
+            let columns = parts.iter_mut().find(|c| c.extras().series_index == Some(0)).unwrap();
+            std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(columns).children_mut().unwrap()[0]).name = Some("Saved column".into());
+        }
+        Ok::<(), std::convert::Infallible>(())
+    });
+    copy_brushed_line(&mut s, "Chart stamp");
+
+    own_chart_without_its_design(&mut s);
+    s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.graph_designs.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Coin"]);
+    assert!(brush_draws_design(&s, "Own chart"));
+    let pasted = brush_graph(&s, "Chart stamp");
+    assert_eq!(series(&pasted, 0).children().unwrap()[0].name.as_deref(), Some("Saved column"));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!brush_draws_design(&s, "Own chart"), "undoing Paste");
+}
+
+/// Copy a new line that is stroked with brush `name`.
+fn copy_brushed_line(s: &mut Session, name: &str) {
+    let line = s.execute("shape.line", &json!({"x1": 50, "y1": 700, "x2": 250, "y2": 700})).unwrap()["id"].as_u64().unwrap();
+    s.execute("brush.apply", &json!({"name": name, "ids": [line]})).unwrap();
+    s.execute("select.set", &json!({"ids": [line]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+}
+
+/// A new document with the Scatter brush "Own chart", whose graph names the design "Coin" that was deleted.
+fn own_chart_without_its_design(s: &mut Session) {
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_design(s, "Coin");
+    make_chart_brush(s, "Own chart");
+    s.execute("graph.design", &json!({"delete": "Coin"})).unwrap();
+    assert!(!brush_draws_design(s, "Own chart"));
+}
+
+/// A design that comes with pasted characters, through the art of a symbol set inline in them, draws the graph in the
+/// document's own brush that names it.
+#[test]
+fn a_design_pasted_with_characters_redraws_the_graphs_of_the_documents_own_brushes() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_design(&mut s, "Coin");
+    let id = graph(&mut s, "column");
+    s.execute("graph.column", &json!({"id": id.0, "design": "Coin"})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0]})).unwrap();
+    let text = s.execute("text.create", &json!({"x": 20, "y": 700, "text": "Hi"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.insertInline", &json!({"id": text, "at": 1, "symbol": "Chart"})).unwrap();
+    s.clipboard = crate::cmd::clipboard::Clipboard::of_type(s.doc().unwrap(), NodeId(text), Some(0..usize::MAX)).unwrap();
+
+    own_chart_without_its_design(&mut s);
+    let into = s.execute("text.create", &json!({"x": 20, "y": 700, "text": "x"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.paste", &json!({"id": into, "start": 0, "end": 1})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.graph_designs.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Coin"]);
+    assert!(brush_draws_design(&s, "Own chart"));
+}
+
+/// Make brush `name` and the new pattern "Tile" use each other: the art of the brush gets a square filled with the pattern,
+/// and the tile is a line stroked with the brush.
+fn loop_brush_with_a_pattern(s: &mut Session, name: &str) {
+    use craft_geom::{Rect, shapes};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Node, PatternDef, pattern::pattern_paint};
+
+    let line = s.execute("shape.line", &json!({"x1": 0, "y1": 10, "x2": 40, "y2": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("brush.apply", &json!({"name": name, "ids": [line]})).unwrap();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let line = Arc::new(d.node(NodeId(line)).unwrap().clone());
+    d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 40.0, 20.0), ..PatternDef::new("Tile", vec![line]) });
+    let look = Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0);
+    let square = Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look));
+    let group = d.alloc_id();
+    let Ok(()) = vectorcraft_brush::stored_art::StoredArt::read_all(d).edit(d, |brush, _, art| {
+        if brush == name {
+            *art = Arc::new(Node::group(group, vec![Arc::clone(&square), Arc::clone(art)]));
+        }
+        Ok::<(), std::convert::Infallible>(())
+    });
+}
+
+/// Make a Scatter brush `name` of a graph that draws its columns with design "Coin", whose legend shows a wide symbol
+/// inline. The graph keeps only the bounds of all its art, which that symbol reaches.
+fn make_chart_brush_with_an_inline_symbol(s: &mut Session, name: &str) {
+    let art = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 10})).unwrap()["id"].clone();
+    s.execute("symbol.new", &json!({"name": "Banner", "ids": [art]})).unwrap();
+    let id = graph(s, "column");
+    s.execute("graph.column", &json!({"id": id.0, "design": "Coin"})).unwrap();
+    let whole = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+    let narrow = whole(s).width();
+    let label = group(s.doc().unwrap().doc.node(id).unwrap(), "Legend").children().unwrap()[0].id;
+    s.execute("text.insertInline", &json!({"id": label.0, "at": 4, "symbol": "Banner", "scale": 4})).unwrap();
+    let wide = whole(s);
+    assert!(wide.width() > narrow + 100.0, "CONTROL: the symbol widens the graph");
+    let mut kept = spec(s, id);
+    (kept.placed, kept.placed_art) = (Some(wide), None);
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().extras_mut().graph = Some(Box::new(kept));
+    s.execute("brush.new", &json!({"type": "scatter", "name": name, "ids": [id.0]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [id.0]})).unwrap();
+}
+
+/// Make an Art brush `name` of area type and, above it, a graph that draws its columns with design "Coin".
+fn make_chart_brush_above_area_type(s: &mut Session, name: &str) {
+    let area = json!({"x": 100, "y": 100, "text": "word ".repeat(40), "size": 12, "area": {"width": 300, "height": 200}});
+    let text = s.execute("text.create", &area).unwrap()["id"].clone();
+    let id = graph(s, "column");
+    s.execute("graph.column", &json!({"id": id.0, "design": "Coin"})).unwrap();
+    s.execute("brush.new", &json!({"type": "art", "name": name, "ids": [text, id.0]})).unwrap();
+}
+
+/// Save a rectangle and an ellipse that type wraps around as the graph design "Coin".
+fn save_coin_that_type_wraps_around(s: &mut Session) {
+    let square = s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 10, "height": 10})).unwrap()["id"].clone();
+    let round = s.execute("shape.ellipse", &json!({"x": 595, "y": 600, "width": 20, "height": 10})).unwrap()["id"].clone();
+    s.execute("object.textWrap.make", &json!({"ids": [round]})).unwrap();
+    s.execute("graph.design", &json!({"new": "Coin", "ids": [square, round]})).unwrap();
+}
+
+/// A graph in the art of a pasted brush is drawn with the document's design of its name, and the brush that the first paste
+/// adds is the one that the next paste uses. So it is when the brush and a pattern use each other, when the design is a
+/// clip group or has an object that type wraps around, and when a label of the graph shows a symbol inline.
+#[test]
+fn a_brush_pasted_with_a_graph_draws_it_with_the_documents_design_of_that_name() {
+    // The paths of each column of the first series and of its swatch in the legend.
+    let paths = |s: &Session| -> Vec<usize> {
+        let count = |n: &vectorcraft_doc::Node| {
+            let mut count = 0;
+            n.walk(&mut |m| count += usize::from(matches!(m.kind, NodeKind::Path { .. })));
+            count
+        };
+        series(&brush_graph(s, "Chart stamp"), 0).children().unwrap().iter().map(|n| count(n)).collect()
+    };
+    for case in ["plain", "loop", "clip group", "text wrap", "inline symbol"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        save_coin_design(&mut s);
+        match case {
+            "text wrap" => make_chart_brush_above_area_type(&mut s, "Chart stamp"),
+            "inline symbol" => make_chart_brush_with_an_inline_symbol(&mut s, "Chart stamp"),
+            _ => make_chart_brush(&mut s, "Chart stamp"),
+        }
+        if case == "loop" {
+            loop_brush_with_a_pattern(&mut s, "Chart stamp");
+        }
+        assert_eq!(paths(&s), [1, 1, 1, 1], "CONTROL: the copied design is one rectangle");
+        copy_brushed_line(&mut s, "Chart stamp");
+        // A document whose "Coin" has two objects, a rectangle and an ellipse.
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        match case {
+            "clip group" => save_clipped_coin(&mut s),
+            "text wrap" => save_coin_that_type_wraps_around(&mut s),
+            _ => save_design(&mut s, "Coin"),
+        }
+        for pastes in [1, 2] {
+            s.execute("edit.paste", &json!({})).unwrap();
+            assert_eq!(paths(&s), [2, 2, 2, 2], "{case}, {pastes}");
+            let d = &s.doc().unwrap().doc;
+            let library = vectorcraft_brush::library(d);
+            let brushes: Vec<&str> = library.iter().map(|b| b.name.as_str()).filter(|name| name.starts_with("Chart")).collect();
+            assert_eq!(brushes, ["Chart stamp"], "{case}, {pastes}");
+            let tiles = d.patterns.iter().filter(|p| p.name.starts_with("Tile")).count();
+            assert_eq!(tiles, usize::from(case == "loop"), "{case}, {pastes}");
+        }
+    }
+}
+
+/// Saves a rectangle clipped by an ellipse as the graph design "Coin".
+fn save_clipped_coin(s: &mut Session) {
+    let art = s.execute("shape.rectangle", &json!({"x": 595, "y": 595, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let mask = s.execute("shape.ellipse", &json!({"x": 600, "y": 600, "width": 10, "height": 10})).unwrap()["id"].clone();
+    let clip = s.execute("object.clippingMask.make", &json!({"ids": [art, mask]})).unwrap()["id"].clone();
+    let clip_id = NodeId(clip.as_u64().unwrap());
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(d.node(clip_id).unwrap().clipping_path().unwrap().id.0, mask.as_u64().unwrap());
+    assert_eq!(d.node(clip_id).unwrap().clipping_path_index(), Some(1));
+    s.execute("graph.design", &json!({"new": "Coin", "ids": [clip]})).unwrap();
+}
+
+/// A graph in brush art that a new design draws, a clip group, has the clipping paths that the same graph has in a layer.
+#[test]
+fn a_clipped_design_keeps_its_clipping_path_in_layer_and_brush_graphs() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_design(&mut s, "Coin");
+    let id = graph(&mut s, "column");
+    s.execute("graph.column", &json!({"id": id.0, "design": "Coin"})).unwrap();
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Chart stamp", "ids": [id.0]})).unwrap();
+    s.execute("graph.design", &json!({"delete": "Coin"})).unwrap();
+    save_clipped_coin(&mut s);
+    let clipping_paths = |g: &vectorcraft_doc::Node| {
+        let mut paths = vec![];
+        series(g, 0).walk(&mut |n| {
+            if let Some(path) = n.clipping_path() {
+                paths.push(path.path_data().unwrap().anchors().map(|(_, _, a)| a.p).collect::<Vec<_>>());
+            }
+        });
+        paths
+    };
+    let layer = clipping_paths(s.doc().unwrap().doc.node(id).unwrap());
+    assert_eq!(layer.len(), 4);
+    let brush = clipping_paths(&brush_graph(&s, "Chart stamp"));
+    assert_eq!(brush.len(), layer.len());
+    for (stored, live) in brush.iter().zip(&layer) {
+        assert_eq!(stored.len(), live.len());
+        assert!(stored.iter().zip(live).all(|(a, b)| (*a - *b).hypot() < 1e-6), "{stored:?} and {live:?}");
+    }
+}
+
+/// Take the bounds of its art without type from graph `id`, which then keeps only those of all its art.
+fn keep_only_whole_bounds(s: &mut Session, id: NodeId) {
+    let mut kept = spec(s, id);
+    assert!(kept.placed.is_some() && kept.placed_art.take().is_some());
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().extras_mut().graph = Some(Box::new(kept));
+}
+
+/// A graph in brush art that keeps only the bounds of all its art, type included, stays at its place when it is drawn
+/// again. A brush is stored without the measured bounds of its type.
+#[test]
+fn a_graph_in_brush_art_saved_with_only_its_whole_bounds_keeps_its_plot() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_design(&mut s, "Coin");
+    let id = graph(&mut s, "column");
+    s.execute("graph.column", &json!({"id": id.0, "design": "Coin"})).unwrap();
+    keep_only_whole_bounds(&mut s, id);
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Chart", "ids": [id.0]})).unwrap();
+    let plot = |s: &Session| brush_graph(s, "Chart").extras().graph.as_deref().unwrap().rect;
+    let before = plot(&s);
+    s.execute("graph.design", &json!({"delete": "Coin"})).unwrap();
+    assert!(!brush_draws_design(&s, "Chart"));
+    let after = plot(&s);
+    let off = [after.x0 - before.x0, after.y0 - before.y0, after.x1 - before.x1, after.y1 - before.y1];
+    assert!(off.iter().all(|by| by.abs() < 1e-6), "{before:?} became {after:?}");
+}
+
+/// The transforms of the type in a graph's design copies.
+fn brush_mark_text(graph: &vectorcraft_doc::Node) -> Vec<craft_geom::Affine> {
+    let mut found = vec![];
+    graph.walk(&mut |copy| {
+        if copy.extras().graph_design_art {
+            copy.walk(&mut |n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    found.push(t.xf);
+                }
+            });
+        }
+    });
+    found
+}
+
+/// The columns, markers and legend swatches of a graph in brush art fit a design whose type is measured in other fonts as
+/// those of the same graph in the layers do, also when the graph keeps only the bounds of all its art.
+#[test]
+fn marks_in_brush_art_fit_a_design_whose_type_is_measured_in_other_fonts() {
+    use craft_geom::Affine;
+
+    let most_apart = |a: &[Affine], b: &[Affine]| -> f64 {
+        let apart = a.iter().zip(b).flat_map(|(a, b)| a.as_coeffs().into_iter().zip(b.as_coeffs()).map(|(a, b)| (a - b).abs()));
+        apart.fold(0.0, f64::max)
+    };
+    for (ty, whole_only) in [("column", false), ("column", true), ("line", false), ("line", true)] {
+        let (mut s, id) = graph_of_narrow_tags(ty);
+        if whole_only {
+            keep_only_whole_bounds(&mut s, id);
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let graph = d.node_mut(id).unwrap();
+            let legend = graph.children_mut().unwrap().iter_mut().find(|n| n.name.as_deref() == Some("Legend")).unwrap();
+            let label = &mut std::sync::Arc::make_mut(legend).children_mut().unwrap()[0];
+            let NodeKind::Text(text) = &mut std::sync::Arc::make_mut(label).kind else { panic!("the legend has a label") };
+            text.cached_bounds.as_mut().unwrap().x1 += 1000.0;
+            let old = graph.extras().graph.as_deref().unwrap().placed.unwrap();
+            let wide = graph.geometric_bounds().unwrap();
+            assert!(wide.width() > old.width());
+            graph.extras_mut().graph.as_deref_mut().unwrap().placed = Some(wide);
+        }
+        s.execute("brush.new", &json!({"type": "scatter", "name": "Chart", "ids": [id.0]})).unwrap();
+        let both = |s: &Session| (brush_mark_text(s.doc().unwrap().doc.node(id).unwrap()), brush_mark_text(&brush_graph(s, "Chart")));
+        let (was, was_in_brush) = both(&s);
+        assert!(!was.is_empty(), "{ty}, {whole_only}");
+        assert_eq!(was, was_in_brush, "CONTROL: the brush has the marks of the {ty} graph, {whole_only}");
+        measure_in_fonts_now(&mut s);
+        let (now, in_brush) = both(&s);
+        assert!(most_apart(&was, &now) > 0.01, "CONTROL: the marks of the {ty} graph fit the wider design, {whole_only}");
+        assert_eq!(in_brush.len(), now.len(), "{ty}, {whole_only}");
+        assert!(most_apart(&in_brush, &now) < 1e-6, "{ty}, {whole_only}: {in_brush:?} in the brush, {now:?} in the layer");
+    }
+}
+
+/// Measuring type in other fonts fits the marks of a graph in brush art to their design again and, in the same art, drops
+/// an appearance change of an instance that names no object of its symbol. Both changes are in the stored brush.
+#[test]
+fn a_brush_keeps_its_graph_refit_when_a_symbol_override_also_changes() {
+    use std::sync::Arc;
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+
+    let (mut s, id) = graph_of_narrow_tags("column");
+    let in_symbol = graph(&mut s, "column");
+    s.execute("graph.column", &json!({"id": in_symbol.0, "design": "Tag"})).unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Chart symbol", "ids": [in_symbol.0], "type": "dynamic"})).unwrap()["id"].clone();
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Chart", "ids": [id.0, instance]})).unwrap();
+    let kept = SymbolOverride { path: vec![], opacity: Some(0.5), ..Default::default() };
+    let stale = SymbolOverride { path: vec![999], opacity: Some(0.25), ..Default::default() };
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Ok(()) = vectorcraft_brush::stored_art::StoredArt::read_all(d).edit(d, |name, _, art| {
+        if name == "Chart" {
+            let children = Arc::make_mut(art).children_mut().unwrap();
+            let instance = children.iter_mut().find(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).unwrap();
+            Arc::make_mut(instance).extras_mut().symbol_overrides = vec![kept.clone(), stale.clone()];
+        }
+        Ok::<(), std::convert::Infallible>(())
+    });
+    let overrides = |s: &Session| {
+        let brush = vectorcraft_brush::find(&s.doc().unwrap().doc, "Chart").unwrap();
+        let instance = brush.art()[0].children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).unwrap();
+        instance.extras().symbol_overrides.clone()
+    };
+    let was = brush_mark_text(&brush_graph(&s, "Chart"));
+    assert_eq!(overrides(&s), [kept.clone(), stale]);
+    measure_in_fonts_now(&mut s);
+    let layer = brush_mark_text(s.doc().unwrap().doc.node(id).unwrap());
+    let brush = brush_mark_text(&brush_graph(&s, "Chart"));
+    assert_ne!(layer, was);
+    assert_eq!(brush.len(), layer.len());
+    assert!(brush.iter().zip(&layer).all(|(a, b)| a.as_coeffs().iter().zip(b.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6)));
+    assert_eq!(overrides(&s), [kept]);
 }
 
 #[test]

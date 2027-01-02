@@ -31,9 +31,9 @@ use vectorcraft_doc::random_transform::settled_to_compare;
 use vectorcraft_doc::swatches::walk_with_masks_once;
 use vectorcraft_doc::text::{KINSOKU_NAME_MAX, KINSOKU_SETS_MAX};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ArtTrees, ChangedMasks, ColorMode, CompositeFont, Document, Effect, GraphDesign, GraphSpec, GraphicStyle, ImageBlob,
-    Kinsoku, KinsokuSet, Node, NodeKind, PatternDef, Symbol, TextObject, TextStyleDef, VariantLookup, name_template_sources_in,
-    name_template_sources_in_with, name_template_sources_with, same_art_exactly, with_settled_symbol_sets,
+    Appearance, AppearanceItem, ArtTrees, ChangedMasks, ClippingPathAt, ColorMode, CompositeFont, Document, Effect, GraphDesign, GraphSpec,
+    GraphicStyle, ImageBlob, Kinsoku, KinsokuSet, Node, NodeKind, PatternDef, Symbol, TextObject, TextStyleDef, VariantLookup,
+    name_template_sources_in, name_template_sources_in_with, name_template_sources_with, same_art_exactly, with_settled_symbol_sets,
 };
 use vectorcraft_flatten::loops::components;
 pub use vectorcraft_flatten::names::SymbolOptions;
@@ -1561,6 +1561,12 @@ fn same_symbol_art(r: &Relink, ours: &Arc<Node>, theirs: &Arc<Node>, redrawn: Op
     }
 }
 
+/// Measure the type in `art` that shows no symbol inline, as a paste does before it draws the graphs in an added symbol
+/// or pattern again ([`Imported::lay_out_added`]).
+fn measure_without_inline(d: &mut Document, art: &mut Arc<Node>) {
+    refresh_bounds_but_inline(d, |_, lay| lay(art));
+}
+
 /// `art` without its graphic style links, which are relinked last.
 fn unstyled(art: &Node) -> Arc<Node> {
     let mut n = art.clone();
@@ -1774,15 +1780,17 @@ impl<'c> Def<'c> {
             Def::Symbol(s, options) => d.symbols.get(at).is_some_and(|x| {
                 options.is_none_or(|o| SymbolOptions::of(d, name) == *o) && clipboard.same_densities(d, [&*x.art], [&*s.art]) && {
                     let ours = as_copied(d, &x.art);
-                    let redrawn = clipboard.redrawn_art(d, &s.art, false, out, false);
+                    let redrawn = clipboard.redrawn_art(d, &s.art, false, out, false, measure_without_inline);
                     same_symbol_art(r, &ours, &s.art, redrawn.as_ref())
-                        || clipboard.redrawn_art(d, &s.art, false, out, true).is_some_and(|art| same_symbol_art(r, &ours, &s.art, Some(&art)))
+                        || clipboard
+                            .redrawn_art(d, &s.art, false, out, true, measure_without_inline)
+                            .is_some_and(|art| same_symbol_art(r, &ours, &s.art, Some(&art)))
                 }
             }),
             Def::Pattern(p) => d.patterns.get(at).is_some_and(|x| clipboard.same_pattern(d, x, p, false, out)),
             Def::Brush(b) => {
                 let (library, _) = held.brush_library(d);
-                library.get(at).is_some_and(|x| same_brush(r, &brush_as_copied(d, x), b) && clipboard.same_densities(d, x.art(), b.art()))
+                library.get(at).is_some_and(clipboard.brush_matcher(d, b, false, out))
             }
         }
     }
@@ -1997,6 +2005,9 @@ pub(crate) struct Imported {
     pub redrawn_symbols: BTreeMap<String, Arc<Node>>,
     /// The names of the patterns added to the document.
     pub added_patterns: BTreeSet<String>,
+    /// The names of the brushes added to the document, whose art may hold graphs that draw with
+    /// [`Self::kept_designs`].
+    pub added_brushes: BTreeSet<String>,
     /// The names of the graph designs added to the document.
     pub added_designs: BTreeSet<String>,
     /// The global and spot colors that took the document's color (merged).
@@ -2136,9 +2147,12 @@ impl Imported {
     /// graphs draw with an added design, which is done twice only for a symbol that such a design
     /// shows. When some of that is past the limit, the inline graphics in the added art are sized here
     /// ([`size_inline_in`]), and each added design that shows one and fits in the work left for that is
-    /// wrapped on its own ([`wrap_measured_designs`]).
+    /// wrapped on its own ([`wrap_measured_designs`]). Last, graphs in the added brushes that use the
+    /// designs of [`Self::kept_designs`] are drawn again. The type in brush art is stored without its
+    /// layout.
     pub(crate) fn lay_out_added(&mut self, d: &mut Document, wrap: &mut AddedWrap) {
-        if self.added_symbols.is_empty() && self.added_patterns.is_empty() && self.added_designs.is_empty() {
+        let redraws_brushes = !self.added_brushes.is_empty() && !self.kept_designs.is_empty();
+        if self.added_symbols.is_empty() && self.added_patterns.is_empty() && self.added_designs.is_empty() && !redraws_brushes {
             return;
         }
         let _fonts = (!d.composite_fonts.is_empty()).then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
@@ -2193,6 +2207,7 @@ impl Imported {
         if wrap.warning.is_some() {
             size_inline_in(d, [&self.added_symbols, &self.added_designs, &self.added_patterns], &mut wrap.inline);
         }
+        self.redraw_added_brushes(d, wrap);
         if let Some(warning) = wrap.note() {
             log::warn!("{warning}");
             self.warnings.push(warning.into());
@@ -2270,6 +2285,29 @@ impl Imported {
     /// rectangles they were copied with.
     fn redraw_added_patterns(&self, d: &mut Document) {
         crate::cmd::graph::redraw_patterns_with_designs(d, &self.kept_designs, |p| self.added_patterns.contains(&p.name));
+    }
+
+    /// Draw the graphs in the art of the added brushes that use the designs of [`Self::kept_designs`] again. Area type
+    /// keeps its wrap shapes when the graphs drawn again would give it another number of them, as in added symbols.
+    fn redraw_added_brushes(&self, d: &mut Document, wrap: &mut AddedWrap) {
+        if self.added_brushes.is_empty() {
+            return;
+        }
+        crate::cmd::graph::redraw_brushes_with_designs(d, &self.kept_designs, |brush| self.added_brushes.contains(brush), &mut wrap.budget);
+    }
+
+    /// Draw the graphs of `d` that name one of [`Self::added_designs`] again with it, in the layers and in
+    /// stored art, except those in `placed`, the copies that are in the layers now, and in the added art: they
+    /// were copied as the design draws them. Each graph gets new ids for its art, so call it once the copies
+    /// have their places. A warning about area type that keeps its wrap shapes goes into [`Self::warnings`].
+    pub(crate) fn redraw_own_graphs(&mut self, d: &mut Document, placed: &[vectorcraft_doc::NodeId]) -> Result<()> {
+        let added = [&self.added_symbols, &self.added_patterns, &self.added_brushes];
+        for warning in crate::cmd::graph::refresh_graphs(d, &self.added_designs, placed, added)? {
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
+        }
+        Ok(())
     }
 
     /// Give the reply `out` of a command that adds resources from a library the warnings of the import, after its own:
@@ -2823,10 +2861,10 @@ impl Clipboard {
                 }
                 Def::Brush(b) => {
                     let (lib, names) = names_held.brush_library(d);
-                    let r = &out.relink;
-                    let p = place(lib, names, b, same_doc, |ours, theirs| {
-                        !fresh && same_brush(r, &brush_as_copied(d, ours), theirs) && self.same_densities(d, ours.art(), theirs.art())
-                    });
+                    let p = {
+                        let same = self.brush_matcher(d, b, same_doc, &out);
+                        place(lib, names, b, same_doc, |ours, _| !fresh && same(ours))
+                    };
                     if let Some(name) = p.new_name(&b.name) {
                         // `place` put the brush at the end of `lib`.
                         if let Some(b) = lib.last_mut() {
@@ -2876,6 +2914,7 @@ impl Clipboard {
         }
         out.added_patterns = added_patterns.into_iter().collect();
         relink_brushes(d, &added_brushes, &out.relink, &mut masks);
+        out.added_brushes = added_brushes.into_iter().collect();
         out.relinks = !(out.relink.renames.is_empty()
             && out.relink.filters.is_empty()
             && out.relink.styles.is_empty()
@@ -3404,7 +3443,7 @@ impl Clipboard {
             None => HashMap::new(),
         };
         let compares = !held.is_empty() && !(same_doc && names.first(&def.name).is_some());
-        let redrawn = compares.then(|| self.redrawn_art(d, &def.art, same_doc, out, false)).flatten();
+        let redrawn = compares.then(|| self.redrawn_art(d, &def.art, same_doc, out, false, measure_without_inline)).flatten();
         let ours: HashMap<&str, Arc<Node>> = held.iter().map(|s| (s.name.as_str(), as_copied(d, &s.art))).collect();
         let find = |redrawn: Option<&Redrawn>| {
             names.find(&def.name, same_doc, |i| {
@@ -3417,7 +3456,7 @@ impl Clipboard {
         };
         // A copy whose graphs redraw for their wrap shapes can also match a held symbol.
         let found = find(redrawn.as_ref()).or_else(|| {
-            let art = compares.then(|| self.redrawn_art(d, &def.art, same_doc, out, true)).flatten()?;
+            let art = compares.then(|| self.redrawn_art(d, &def.art, same_doc, out, true, measure_without_inline)).flatten()?;
             find(Some(&art))
         });
         found.and_then(|i| d.symbols.get(i)).map(|s| Placed::found(&def.name, &s.name))
@@ -3481,10 +3520,45 @@ impl Clipboard {
             let ours = Arc::new(Node::group(vectorcraft_doc::NodeId(0), ours));
             redrawn.iter().zip([false, true]).any(|(cached, as_drawn)| {
                 cached
-                    .get_or_init(|| self.redrawn_art(d, &incoming, same_doc, out, as_drawn))
+                    .get_or_init(|| self.redrawn_art(d, &incoming, same_doc, out, as_drawn, measure_without_inline))
                     .as_ref()
                     .is_some_and(|art| same_symbol_art(&out.relink, &ours, &incoming, Some(art)))
             }) && (same_tile || crate::cmd::graph::tile_fits_art(d, def))
+        }
+    }
+
+    /// Whether a brush of `d`, under any name, is the one that a paste adds for `theirs` ([`same_brush`]). When the
+    /// paste draws graphs of `theirs` again with the document's designs, that is the brush that holds its art drawn
+    /// that way ([`Self::redrawn_art`]). Each form of the art is drawn only once.
+    fn brush_matcher<'a>(&'a self, d: &'a Document, theirs: &'a Brush, same_doc: bool, out: &'a Imported) -> impl Fn(&Brush) -> bool + 'a {
+        let (settings, art) = theirs.apart();
+        let redrawn: [OnceCell<Vec<Option<Redrawn>>>; 2] = Default::default();
+        move |ours| {
+            if !self.same_densities(d, ours.art(), theirs.art()) {
+                return false;
+            }
+            let ours = brush_as_copied(d, ours);
+            let named = |brush: &Brush| Brush { name: ours.name.clone(), ..brush.clone() };
+            let (own_settings, own_art) = ours.apart();
+            redrawn.iter().zip([false, true]).any(|(cached, as_drawn)| {
+                let drawn = cached.get_or_init(|| {
+                    art.iter()
+                        .map(|art| {
+                            let mut drawn = self.redrawn_art(d, art, same_doc, out, as_drawn, |d, art| {
+                                *art = crate::cmd::graph::measured_art(d, art);
+                            })?;
+                            Arc::make_mut(&mut drawn.art).put_clipping_paths(ClippingPathAt::First);
+                            Some(drawn)
+                        })
+                        .collect()
+                });
+                if drawn.iter().all(Option::is_none) {
+                    return !as_drawn && same_brush(&out.relink, &ours, &named(theirs));
+                }
+                // The settings have an empty group for each piece of art, so the pieces are as many.
+                own_settings == named(&settings)
+                    && own_art.iter().zip(&art).zip(drawn).all(|((ours, theirs), drawn)| same_symbol_art(&out.relink, ours, theirs, drawn.as_ref()))
+            })
         }
     }
 
@@ -3492,7 +3566,15 @@ impl Clipboard {
     /// the designs of `d` that draw them otherwise ([`Self::design_differs`]), as a paste that adds
     /// the symbol draws it, to compare ([`same_symbol_art`]). `None` when no graph of it draws with
     /// such a design.
-    fn redrawn_art(&self, d: &Document, art: &Arc<Node>, same_doc: bool, out: &Imported, as_drawn: bool) -> Option<Redrawn> {
+    fn redrawn_art(
+        &self,
+        d: &Document,
+        art: &Arc<Node>,
+        same_doc: bool,
+        out: &Imported,
+        as_drawn: bool,
+        measure: impl FnOnce(&mut Document, &mut Arc<Node>),
+    ) -> Option<Redrawn> {
         let names = crate::cmd::graph::drawn_designs(art);
         if names.is_empty() {
             return None;
@@ -3510,9 +3592,8 @@ impl Clipboard {
         out.relink.node(Arc::make_mut(&mut art), &mut RelinkedMasks::default());
         // Comparing art must not consume document ids.
         let mut d = d.clone();
-        // The paste lays out the type of the art it adds before it draws the graphs again, as
-        // [`Imported::lay_out_added`] does, and a graph's plot can be placed by its labels' boxes.
-        refresh_bounds_but_inline(&mut d, |_, lay| lay(&mut art));
+        // The plot can be placed by the bounds of the labels, so measure them as the paste does.
+        measure(&mut d, &mut art);
         crate::cmd::graph::redraw_detached(&mut d, Arc::make_mut(&mut art), &differs);
         Some(Redrawn { art: unstyled(&art), designs: differs })
     }

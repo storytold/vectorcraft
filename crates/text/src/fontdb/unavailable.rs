@@ -395,8 +395,8 @@ impl FontDb {
     }
 }
 
-/// Calls `f` with each text object in the layers, symbols, graph designs and patterns of `d`, those
-/// in opacity masks included.
+/// Calls `f` with each text object in the layers, symbols, graph designs, patterns and mounted art of `d`.
+/// Includes text in opacity masks.
 pub fn for_each_text<'a>(d: &'a Document, mut f: impl FnMut(&'a TextObject)) {
     let mut visit = |n: &'a Node| {
         if let NodeKind::Text(t) = &n.kind {
@@ -404,7 +404,7 @@ pub fn for_each_text<'a>(d: &'a Document, mut f: impl FnMut(&'a TextObject)) {
         }
     };
     let resources = d.symbols.iter().map(|s| &s.art).chain(d.graph_designs.iter().map(|g| &g.art)).chain(d.patterns.iter().flat_map(|p| &p.art));
-    for root in d.layers.iter().chain(resources) {
+    for root in d.layers.iter().chain(resources).chain(d.mounted_art.iter().map(|(art, _)| art)) {
         vectorcraft_doc::swatches::walk_with_masks(root, &mut visit);
     }
 }
@@ -837,13 +837,24 @@ mod tests {
             ("Unavtest Kept", "Regular", "By the kept name"),
             ("Unavtest Both", "Bold It", "Both formats"),
             ("Unavtest Nowhere", "Regular", "No file"),
+            ("Unavtest Mounted", "Regular", "In mounted artwork"),
         ]);
-        let NodeKind::Text(t) = &mut Arc::make_mut(&mut d.layers[1]).kind else { panic!("text") };
-        t.runs[0].style.font_postscript = Some("UnavtestOtherName".into());
-        let asked = [("Unavtest Machine", "Bold"), ("Unavtest Kept", "Regular"), ("Unavtest Both", "Bold It"), ("Unavtest Nowhere", "Regular")];
+        let mut mounted = d.layers.pop().unwrap();
+        for art in [&mut d.layers[1], &mut mounted] {
+            let NodeKind::Text(t) = &mut Arc::make_mut(art).kind else { panic!("text") };
+            t.runs[0].style.font_postscript = Some("UnavtestOtherName".into());
+        }
+        d.mounted_art.push((mounted, serde_json::Value::Null));
+        let asked = [
+            ("Unavtest Machine", "Bold"),
+            ("Unavtest Kept", "Regular"),
+            ("Unavtest Both", "Bold It"),
+            ("Unavtest Nowhere", "Regular"),
+            ("Unavtest Mounted", "Regular"),
+        ];
         let names = db.type1_names(&d, &asked);
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(names, [Some("UnavtestMachine-Bold".into()), Some("UnavtestOtherName".into()), None, None]);
+        assert_eq!(names, [Some("UnavtestMachine-Bold".into()), Some("UnavtestOtherName".into()), None, None, Some("UnavtestOtherName".into())]);
     }
 
     /// Type in one family and style that kept two PostScript names is given the font that one of them names, also when

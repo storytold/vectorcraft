@@ -318,6 +318,7 @@ pub(super) fn decode_native(file: FileSource<'_>) -> Result<(Document, vectorcra
     })?;
     let mut warnings = super::native::install_profiles(&mut f.doc, f.profiles);
     warnings.extend(f.depth_notes);
+    warnings.extend(crate::cmd::plugin_generated::changed_brush_notes(&f.changed_in_brushes));
     Ok((f.doc, f.info, warnings))
 }
 
@@ -2575,7 +2576,11 @@ fn loaded(
     }
     warnings.extend(doc.images.values().filter_map(|b| size_note(&b.bytes)));
     // Generated art that can't be drawn again keeps its art; opening runs no plug-in.
-    warnings.extend(crate::cmd::plugin_generated::open_notes(&doc));
+    for note in crate::cmd::plugin_generated::open_notes(&doc) {
+        if !warnings.contains(&note) {
+            warnings.push(note);
+        }
+    }
     warnings.extend(crate::cmd::compositefonts::installed_names_note(&doc));
     warnings.extend(vectorcraft_tools::distort::perspective::PerspectiveGrid::unreadable(&doc));
     let image_profile = image_profile(&doc, format, source, reading.stores_rgb.get())?;

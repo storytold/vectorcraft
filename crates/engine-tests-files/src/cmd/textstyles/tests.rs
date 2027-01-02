@@ -335,6 +335,23 @@ fn character_style_options_update_embedded_art() {
     }
 }
 
+/// A style edit changes the type in brush art and leaves an entry of the brush library that does not read as a
+/// brush as it is stored.
+#[test]
+fn a_style_edit_keeps_a_library_entry_that_is_not_a_brush() {
+    let mut s = embedded_style_session("char", "brush");
+    let odd = json!({"name": "Odd", "type": "unknown"});
+    s.edit("Add an entry", |d, _| {
+        d.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap().as_array_mut().unwrap().insert(0, odd.clone());
+        Ok(())
+    })
+    .unwrap();
+    s.execute("charStyle.edit", &json!({"name": "Body", "to": "Heading", "attrs": {"size": 18}})).unwrap();
+    let (style, size, _) = embedded_style(&s, "brush");
+    assert_eq!((style.as_deref(), size), (Some("Heading"), 18.0));
+    assert_eq!(s.doc().unwrap().doc.unknown[vectorcraft_brush::DOC_KEY][0], odd);
+}
+
 #[test]
 fn character_style_edit_survives_canceling_pattern_edit() {
     let mut s = embedded_style_session("char", "pattern");

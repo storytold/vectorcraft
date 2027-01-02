@@ -3369,7 +3369,11 @@ swatches and colour groups in one undo step (art using a deleted global or gradi
 with `unlink: false` it keeps its link to the deleted name too). When an
 opened file has several swatches of one name, art is linked to the first: it stays linked when a color group that is
 deleted, edited (`swatch.editGroup`) or recolored (`recolor.apply`) holds only a later one, unless a row of
-`recolor.apply` changes the art's own color or links the art to another swatch.
+`recolor.apply` changes the art's own color or links the art to another swatch. `swatch.edit`, `swatch.setSpot`, `swatch.delete`,
+`swatch.merge` and `swatch.resetDefaults` refuse changes that introduce a process color on a grayscale image with
+transparency, including images in opacity masks, symbols, graph designs, pattern tiles and brush art. Each image is
+checked by itself: one that already has a process color, as an image of an opened file can, doesn't refuse an edit and
+doesn't let another image take one.
 `swatch.new {color?, mode?, spot?, global?, group?, paint?}` saves a colour (into a colour group with `group`), gradient
 or pattern (a gradient swatch keeps the gradient's aspect, with or without `start` and `end`, and holds no link to
 the swatch its gradient came from, and a pattern swatch holds the pattern untransformed). It takes the paint from its
@@ -14698,13 +14702,22 @@ Defined copy made with `swatch.library.copyToUser` holds the swatches alone, so 
 swatches, patterns, symbols, styles, brushes and images its art uses, in the same undo step as the graph change.
 `graph.design {new: name | true, ids?|id?}` makes a design of the selection or of the objects given, in their stacking
 order whatever order `ids` lists them in; an id that names no object is an error.
-`graph.design {library, add: name | [names]}` copies designs without applying them and returns `{added, existing}`, and
-`graph.design {library}` lists the library's designs. A design the document already has under the same name stays as it
-is. `graph.column` and `graph.marker` with no `design`, and `graph.design {}`, list the loaded libraries that hold
-designs as `libraries: [{library, name, designs}]`. Copying a graph and pasting it into another document brings the designs its series
-draw with in the same way; a pasted graph is drawn again with the document's design of that name when that design
-would draw it otherwise. The graphs already in the document that draw with a design the copy or paste adds, one a copied
-design's art uses included, are drawn again with it.
+`graph.design {library, add: name | [names]}` copies designs into the document without assigning them to the selection
+and returns `{added, existing}`. A design the document already has under the same name stays as it is.
+`graph.design {library}` lists the library's designs. `graph.column` and `graph.marker` with no `design`, and
+`graph.design {}`, list the loaded libraries that hold designs as `libraries: [{library, name, designs}]`.
+Copying a graph and pasting it into another document brings the designs its series draw with in the same way.
+A pasted graph is drawn again with the document's design of that name when that design would draw it differently.
+Library import, paste and `graph.design {new}` redraw graphs already in the document that name a design they add.
+Paste also brings in designs used by the art of a copied design. Redraws reach graphs in opacity masks, symbols,
+pattern tiles and the art of brushes as well as those in the layers. `graph.design {rename, to}` and `{delete}`
+reach graphs in those same places.
+The `unused` list leaves out any design named by such a graph. Area type wraps around the redrawn graphs.
+When that is too much work in an opacity mask, a symbol, a pattern tile or the art of a brush, the type there keeps its
+existing shapes and the reply reports this in `warning` for `graph.design` and in `warnings` for paste. When the first
+wrap of the type in the layers is too much work, the command fails with "Text Wrap: layer refresh exceeds the wrap work
+limit" and changes nothing. When only a later wrap is too much work, which the new frame size of Auto Size type in a
+group can need, the change is kept with a warning ("Text Wrap around groups").
 `swatch.library.copyToUser {library}` copies a loaded library into the user library folder of the desktop
 app (a library file as it is; a document's swatches or a library loaded from `data` or `dataBase64`
 as `.vcswatches`; a library with pattern swatches is refused) under a name no file there has, and lists it as User
@@ -25376,13 +25389,13 @@ result carries the same files as a zip (`{name: "<name>.zip", dataBase64}`, entr
 `document.info {selectionOnly?, category?, format?: "text"}` adds `sections` (`[{id, title, rows: [[label, value]]}]`:
 document, objects, graphicStyles, brushes, spotColors, patterns, gradients, symbols, fonts, fontDetails, linkedImages,
 embeddedImages, repeats), `fonts` (the fonts the document's type uses, the type in opacity masks and in the art of
-its symbols, pattern swatches and graph designs included, type in a composite font giving the fonts of the parts its
+its symbols, pattern swatches, brushes and graph designs included, type in a composite font giving the fonts of the parts its
 characters fall in, which the fonts and fontDetails categories list; with `selectionOnly`, the fonts of the selected type),
 `fontUses` (`[{font, type, uses}]`: each font of `fonts`, in order, as the fonts
 category's rows give it, such as `TrueType; 2 uses`: `type` is `truetype` or `opentype` by the outlines of the face
 the type is drawn in (`glyf`, or `CFF` or `CFF2`), `unknown` for a font not installed in the family and style it
 names; `uses` is the number of text objects set in the font, each counted once however many of its runs use it, the
-type in a mask or in a symbol's, pattern's or graph design's art once however many objects show it), `fontDetails`
+type in a mask or in a symbol's, pattern's, brush's or graph design's art once however many objects show it), `fontDetails`
 (`[{font, match, family, style, file, embedding}]`: each font of `fonts`, in order, as the fontDetails category's rows give it: `match` is `exact`, `style` (a style the family lacks, shown in
 `family` `style`), `missingWithFallback` (not installed, shown in `family` `style`) or `missing`; `file` is the face's
 file name, null for a built-in face; `embedding` is `allowed`, `editing`, `previewPrint` or `forbidden`, null when no
@@ -30275,7 +30288,10 @@ A composite font taken out of the document leaves its type naming it, and the ty
 installed font of that name. Composite fonts are saved with the document. When a document opens with a composite font
 that has the name of an installed font, it keeps the composite font and its name: type naming it is set in the composite
 font in that document, the font menus list the name once, and `warnings` of `document.open` names the font. Type in the
-installed font of that name is available again once the document's composite font is taken out. SVG and legacy `.ai` write type in one of the document's composite fonts as outlines, and
+installed font of that name is available again once the document's composite font is taken out. Until then,
+`text.replaceFont` (for the font in `to`), `text.compareFonts`, `text.keepFont`, `addon.cleanup.replaceFonts` and
+`addon.type.fontSheet` refuse the installed font also by its other names, such as its PostScript name, with
+`` `<name>` is also the name of a composite font of the document, which hides that font ``. SVG and legacy `.ai` write type in one of the document's composite fonts as outlines, and
 SVG, PDF, EPS and legacy `.ai` export draw it in the font's parts also when the document was read without an open app.
 `type.compositeFonts.list` returns the document's composite fonts.
 
@@ -30289,13 +30305,22 @@ The `warnings` field of `library.use` is a separate list
 of warnings from placing a graphic or text.
 
 `text.replaceFont` and `addon.cleanup.replaceFonts` with a composite font as the new font set the type in it by its own
-name, and the type keeps its style. `text.fonts` lists a composite font by its name. Its `status` is the worst among the parts
-that draw its base text and Ruby readings. `missingGlyphs` counts the distinct characters those parts' fonts lack.
+name. The type keeps its style unless `to` of `text.replaceFont` names a style. `text.fonts` lists a composite font by
+its name. Its `status` is the worst among the parts that draw its base text and Ruby readings. `missingGlyphs` counts the
+distinct characters those parts' fonts lack.
 In any font, All Caps type and the lowercase letters of Small Caps type count as the capitals they are drawn in.
 A letter and its marks in one run are left out when the font draws them with composed letters. So is a bracket set right
 to left when the font has the one that mirrors it.
 `text.missingFonts`, File › Package and the warnings about fonts that aren't available name the part fonts that the
 characters are drawn in. `text.glyphAlternates` lists the alternates of a character from its part's font.
+
+`select.font`, and `text.fonts` and `text.replaceFont` with `selectionOnly`, follow a brushed stroke to the art that it
+can draw of its brush. A Scatter brush draws the type in its art, and a Pattern brush draws the type in its corner
+tiles. Of an Art brush and of the other tiles of a Pattern brush, a stroke draws only the type in their patterns and
+opacity masks. A Pattern brush draws only the tiles that the path uses, and no brush draws the opacity mask of a compound
+path's member. Without `selectionOnly`,
+`text.fonts` lists all type that is stored in the brushes, and `text.replaceFont` changes it, but for hidden or locked
+type, which it counts in `skipped`.
 
 `type.compositeFonts.export {path?, names?, fonts?}` writes the document's composite fonts (all, or those `names`
 lists), or the `fonts` given, to a `.vccomposite` file; without `path` it returns the file's text as `data`. Fonts
@@ -32194,7 +32219,8 @@ doesn't match the hash its file gave). `object.expand` makes a generated art obj
 keeps each object's plug-in id, name, parameters, transforms and scales and a SHA-256 of its art (a generated art object
 inside another one's art is saved as plain art); `document.open` never runs a
 plug-in, and its `warnings` name the plug-in of each object whose plug-in is missing or of another kind or whose art
-changed, and say so once for objects with damaged fields. `plugin.run` of a generator is an error
+changed, and say so once for objects with damaged fields, those in symbols, graph designs, pattern tiles and the art of
+brushes included. `plugin.run` of a generator is an error
 that names `plugin.generate`. In the app, Object › Plug-ins lists the generators with the filters (`plugin.dialog {id}`
 opens the `pluginGenerate` dialog for one with parameters), and Object › Plug-ins › Edit Generated Art…
 (`ui.editGeneratedArt {id?}`) opens that dialog with a selected object's parameters. When another version of the
@@ -32504,7 +32530,8 @@ chosen font, so text that mixed fonts uses one family. With Enable Missing Glyph
 lacks stay in the font they had when that font has them. Ruby readings follow their base characters' font. A thread
 takes the font in all its frames. Both commands fail when the object is not a text object, when neither it nor any frame
 of its thread holds text, when it or another frame of its thread is locked or hidden, on a locked artboard (unless it is
-new art there that is still selected), or in a locked or hidden group or layer, when a font or style is unavailable, or
+new art there that is still selected), or in a locked or hidden group or layer, when a font or style is unavailable,
+when a composite font of the document has the name of the font's family, which hides that font, or
 when a composite font is given a style. The UI command `type.compareFonts {id?, fonts}` shows the copies beside the text
 on the canvas until one is clicked, or kept with Enter while it has the focus, or the comparison is canceled. Without
 parameters it opens Type › Compare Fonts….
@@ -32518,7 +32545,7 @@ parameters it opens Type › Compare Fonts….
 ```
 
 `text.missingFonts` lists the fonts that the active document's type uses, in its layers, its symbols, its pattern
-swatches and its graph designs, the type in opacity masks included, and that aren't available as named:
+swatches, its brushes and its graph designs, the type in opacity masks included, and that aren't available as named:
 `{fonts: [{family, style, status, resolved, type1?}], count, fontsNextToDocument?}`. `status` is `missing` or
 `substitute`, as in `text.fonts`. `type1` is the font's PostScript name when it is installed only as a Type 1 file
 (`.pfb`, `.pfa`, `.t1`), which VectorCraft can't read. CSS generic families such as `sans-serif`, which no font file provides, and names
@@ -34512,8 +34539,9 @@ lands where it was drawn.
   size and the centre of its text. With `scale: true` the horizontal scale goes too, the object's and each character's.
 - `addon.cleanup.replaceFonts {font?}` replaces unavailable font families and retained PostScript names that differ
   from the face the text displays in. It uses `font` (Source Sans 3 by default) in the closest available style. The
-  type in the art of the document's symbols, pattern swatches and graph designs and in opacity masks is replaced too,
-  including hidden or locked type and the type in disabled masks. Type drawn in a composite font part whose font is
+  type in the art of the document's symbols, pattern swatches, brushes and graph designs and in opacity masks is replaced
+  too, including hidden or locked type and the type in disabled masks. Type that a font embedded in the file draws keeps
+  its PostScript name when its family is available. Type drawn in a composite font part whose font is
   unavailable stays in the composite font. When a missing part family draws type, the replacement goes into every
   part where that family is unavailable, keeping the part's size, baseline and scales. When the replacement is a
   composite font, the type is set in it instead. Only a composite replacement can return warnings. They cover
@@ -36485,7 +36513,7 @@ the fonts can be compared on the artboard or printed.
 | `size` | the sample's size, pt 1…1296 (12) |
 | `sizes` | a list of 1 to 8 different point sizes from 1 to 1296. When given, it replaces `size`. Each family gets the sample in each size. |
 | `filter` | only the families whose name contains this text, in any case; empty: every family |
-| `families` | instead of `filter`: these family names, in this order; each must be available and named once. The error for an unavailable family includes any font folder problems. Giving both is an error, even with an empty `filter` |
+| `families` | instead of `filter`: these family names, in this order; each must be available and named once. The error for an unavailable family includes any font folder problems. An installed font whose family has the name of a composite font of the document is refused, because the composite font hides it. Giving both is an error, even with an empty `filter` |
 | `allStyles` | false; true: one entry for each style of each family |
 | `labels` | true; false: the sample alone |
 | `columns` | whole number 1…50 (2) |

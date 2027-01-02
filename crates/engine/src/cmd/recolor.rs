@@ -2129,7 +2129,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     // A color key rounds, so the key of a swatch's own color leaves the swatch that color.
     let new: Vec<Option<Color>> = new.into_iter().enumerate().map(|(i, c)| c.map(|c| own.get(i).map_or(c, |o| unrounded(c, *o)))).collect();
     let rename = text_param(p, "rename", C)?;
-    let colorized_ok = super::paint::check_colorized(&s.doc()?.doc).is_ok();
+    let colorizing = super::paint::RefusedColorizing::of(&s.doc()?.doc);
     let (changed, edit, added, converted, not_changed, committed) = edit_if_changed(s, label, |now, d| {
         // The rows' library swatches join the document (one it has with that name and colour is
         // used as it is).
@@ -2194,7 +2194,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         map.converted.set(false);
         let changed = keeping_series_paint(d, &ids, |d| Recolor::with_links(scope, &f, &lf).run(d, &ids))?;
         let edit = group.map(|g| super::swatch::rewrite_group(d, g, &new, true, rename, C)).transpose()?;
-        super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(C, e))?;
+        colorizing.check(d).map_err(|e| bad(C, e))?;
         // Rewriting the group's swatches can change the colors of art linked to them, left out or
         // not, and of the patterns it uses. Art that only loses its link keeps its colors and is
         // counted.

@@ -1380,7 +1380,7 @@ fn new_gray_pixels_under_a_process_color_are_not_masked() {
     let d = doc(&s);
     let (im, m) = (image_of(d, id), mask_of(d, id).unwrap());
     assert_eq!((m.from.as_str(), m.key.as_str()), (im.key.as_str(), im.key.as_str()), "the mask hides nothing");
-    assert_eq!(crate::cmd::paint::check_colorized(d), Ok(()));
+    assert_eq!(crate::cmd::paint::RefusedColorizing::default().check(d), Ok(()));
     // Pixels put in place without an edit: Apply Color Mask makes the mask again and refuses it.
     let (mut s, id) = setup();
     let blob = swapped();
@@ -1395,6 +1395,46 @@ fn new_gray_pixels_under_a_process_color_are_not_masked() {
     let e = s.execute(APPLY_COLOR_MASK, &json!({})).unwrap_err().to_string();
     assert!(e.contains(APPLY_COLOR_MASK) && e.contains(REFUSED), "{e}");
     assert_eq!((doc(&s), undo_len(&s)), (&before, steps));
+}
+
+/// The check after an edit refuses each image with transparency that the edit leaves in a process color. An image
+/// under a new id, as an expanded copy has, passes beside one that was in a process color before the edit.
+#[test]
+fn the_check_after_an_edit_tells_the_images_apart() {
+    use crate::cmd::paint::{PROCESS_ON_TRANSPARENCY, RefusedColorizing};
+
+    let blob = ImageBlob::png(png(DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_pixel(2, 2, image::LumaA([128, 100])))));
+    let with = |images: &[(u64, Color)]| {
+        let mut d = Document::new(20.0, 20.0);
+        let key = blob.content_key();
+        d.images.insert(key.clone(), blob.clone());
+        for (id, color) in images {
+            let im = ImageObject {
+                key: key.clone(),
+                width: 2,
+                height: 2,
+                xf: Default::default(),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let mut n = Node::new(NodeId(*id), NodeKind::Image(Box::new(im)));
+            n.extras_mut().colorize = Some(Box::new(Paint::solid(*color)));
+            d.insert(d.default_layer(), 0, n).unwrap();
+        }
+        d
+    };
+    let (red, black) = (Color::rgb8(255, 0, 0), Color::BLACK);
+    for (what, before, after, refused) in [
+        ("nothing changes", vec![(900, red), (901, black)], vec![(900, red), (901, black)], false),
+        ("the only image", vec![(900, black)], vec![(900, red)], true),
+        ("an image beside one in red", vec![(900, red), (901, black)], vec![(900, red), (901, red)], true),
+        ("the image in red gets a new id", vec![(900, red)], vec![(902, red)], false),
+        ("a new image in red", vec![(900, black)], vec![(902, red)], true),
+    ] {
+        let want = if refused { Err(PROCESS_ON_TRANSPARENCY.to_string()) } else { Ok(()) };
+        assert_eq!(RefusedColorizing::of(&with(&before)).check(&with(&after)), want, "{what}");
+    }
 }
 
 /// A mask that hides white, made for another document's image (only its settings are of use).

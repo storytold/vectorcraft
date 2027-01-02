@@ -1522,7 +1522,8 @@ fn an_added_symbols_type_wraps_around_its_graph_drawn_with_the_documents_design(
     }
 }
 
-/// Type in the art of the document's own symbols and pattern tiles wraps around a graph there as a new design draws it.
+/// Type in the art of the document's own symbols, pattern tiles and brushes wraps around a graph there as a new design
+/// draws it.
 #[test]
 fn stored_type_wraps_around_a_graph_that_a_new_design_draws_again() {
     let mut s = session();
@@ -1532,10 +1533,13 @@ fn stored_type_wraps_around_a_graph_that_a_new_design_draws_again() {
     let art = vectorcraft_doc::text::resolve_symbol_wrap(&art, true, |_| {}).unwrap();
     source.graph_designs.clear();
     source.patterns.push(PatternDef::new("Chart tile", art.children().unwrap().clone()));
+    let brush = vectorcraft_brush::BrushKind::Art(vectorcraft_brush::ArtBrush { art: (*art).clone(), ..Default::default() });
+    vectorcraft_brush::append(&mut source, &[vectorcraft_brush::Brush { name: "Chart".into(), kind: brush }]);
     source.symbols.push(Symbol { name: "Chart".into(), art, dynamic: false });
     *Arc::make_mut(&mut s.doc_mut().unwrap().doc) = source;
     let stored = |s: &Session| [doc(s).symbols[0].art.children().unwrap().clone(), doc(s).patterns[0].art.clone()];
-    let was = stored(&s);
+    let in_brush = |s: &Session| vectorcraft_brush::find(doc(s), "Chart").unwrap().art()[0].children().unwrap().clone();
+    let (was, was_in_brush) = (stored(&s), in_brush(&s));
 
     // The second rectangle reaches past the column to its right.
     let mut ids = vec![];
@@ -1551,6 +1555,18 @@ fn stored_type_wraps_around_a_graph_that_a_new_design_draws_again() {
         vectorcraft_doc::text::resolve_wrap(None, &mut expected);
         assert_ne!(text_of(&art[0]).wrap, text_of(&was[0]).wrap);
         assert_eq!(text_of(&art[0]).wrap, text_of(&expected.layers[0].children().unwrap()[0]).wrap);
+    }
+    // A brush does not store the measured bounds of the labels, so its shapes are compared with those in the symbol.
+    let (brush, [symbol, _]) = (in_brush(&s), stored(&s));
+    assert_eq!(column_parts(&brush[1]), 2);
+    assert_ne!(text_of(&brush[0]).wrap, text_of(&was_in_brush[0]).wrap);
+    let outlines = |art: &[Arc<Node>]| -> Vec<Rect> { text_of(&art[0]).wrap.iter().map(|shape| shape.path.bounds().unwrap()).collect() };
+    let (shown, drawn) = (outlines(&brush), outlines(&symbol));
+    assert!(!shown.is_empty());
+    assert_eq!(shown.len(), drawn.len());
+    for (a, b) in shown.iter().zip(&drawn) {
+        let apart = [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].into_iter().fold(0.0, |most: f64, by| most.max(by.abs()));
+        assert!(apart < 1e-3, "{a:?} in the brush, {b:?} in the symbol");
     }
 }
 

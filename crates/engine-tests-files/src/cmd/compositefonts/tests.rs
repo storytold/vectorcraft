@@ -369,6 +369,60 @@ fn replace_missing_fonts_changes_the_part_that_draws_only_a_tab_leader() {
     assert_eq!(text(&s, id).runs[0].style.font_family, "CF Leader");
 }
 
+/// The number of a paragraph that holds a tab alone is drawn in the tab's Roman part. Without a number, the
+/// paragraph draws nothing and no font is missing.
+#[test]
+fn replace_missing_fonts_changes_the_part_that_draws_only_a_list_marker() {
+    use vectorcraft_doc::text::{NumberStyle, ParaList};
+
+    let mut s = session();
+    let mut f = font("CF Marker");
+    f["parts"]["roman"]["font"] = json!("No Such Marker Font");
+    s.execute("type.compositeFonts.set", &json!({"fonts": [f]})).unwrap();
+    let create = json!({"x": 10, "y": 50, "text": "1", "size": 20, "font": "CF Marker"});
+    let id = s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap();
+    for numbered in [false, true] {
+        s.edit("Set a tab alone", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(NodeId(id)).unwrap().kind else { panic!("the type") };
+            t.runs[0].text = "\t".into();
+            t.para.list = numbered.then(|| ParaList::numbered(NumberStyle::Arabic));
+            Ok(())
+        })
+        .unwrap();
+        let missing = s.execute("text.missingFonts", &json!({})).unwrap();
+        assert_eq!(missing["count"], u64::from(numbered), "numbered: {numbered}: {missing}");
+    }
+    let r = s.execute("addon.cleanup.replaceFonts", &json!({})).unwrap();
+    assert_eq!(r["runs"], 1, "{r}");
+    let part = &s.doc().unwrap().doc.composite_fonts[0].parts.roman;
+    assert_eq!((part.font.as_str(), part.size), ("Source Sans 3", 50.0));
+    assert_eq!(text(&s, id).runs[0].style.font_family, "CF Marker");
+}
+
+/// Replace Missing Fonts makes selected type too wide for the canvas, so its edit is refused. The type, the
+/// composite font, the undo history and the font database stay as they were.
+#[test]
+fn a_refused_replacement_takes_back_the_changed_composite_font() {
+    const NAME: &str = "CF Refused Replacement";
+    const LOST: &str = "No Such Refused Part";
+    let mut s = session();
+    let mut f = font(NAME);
+    f["parts"]["roman"] = json!({"font": LOST, "size": 100});
+    s.execute("type.compositeFonts.set", &json!({"fonts": [f]})).unwrap();
+    // The fallback font draws this less than 300 pt wide, and the monospaced replacement wider.
+    let create = json!({"x": crate::MAX_COORD - 300.0, "y": 50, "text": "iiiiiiii", "size": 100, "font": NAME});
+    let id = s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap();
+    let (type_before, steps_before) = (text(&s, id), steps(&s));
+    let error = s.execute("addon.cleanup.replaceFonts", &json!({"font": "JetBrains Mono"})).unwrap_err().to_string();
+    assert!(error.contains("exceed the canvas"), "{error}");
+    assert_eq!(text(&s, id), type_before);
+    assert_eq!(steps(&s), steps_before);
+    assert_eq!(s.doc().unwrap().doc.composite_fonts[0].parts.roman.font, LOST);
+    assert_eq!(vectorcraft_text::FontDb::global().composite_font(NAME).unwrap().parts.roman.font, LOST);
+    let missing = s.execute("text.missingFonts", &json!({})).unwrap();
+    assert_eq!((missing["count"].as_u64(), missing["fonts"][0]["family"].as_str()), (Some(1), Some(LOST)), "{missing}");
+}
+
 /// A missing family spelling can still resolve with another style when the two form a PostScript name.
 #[test]
 fn replace_missing_fonts_keeps_a_part_whose_style_resolves_a_shared_name() {
@@ -407,6 +461,34 @@ fn replace_missing_fonts_uses_the_composite_font_of_its_own_session() {
     assert_eq!(second.doc().unwrap().doc.composite_fonts[0].parts.roman.font, "JetBrains Mono");
 }
 
+/// Replace Font to an installed font takes the closest style that this font has, also when another session has
+/// a composite font of the same name whose base font has other styles.
+#[test]
+fn replace_font_uses_the_installed_style_when_another_session_has_a_composite_font() {
+    const NAME: &str = "CF Clash Replace";
+    const BASE: &str = "CF Replace Base";
+    let db = vectorcraft_text::FontDb::global();
+    let face = vectorcraft_text::test_fonts::named_copy(true, (BASE, "Bold", "1.0", "CFReplaceBase-Bold")).unwrap();
+    assert_eq!(db.add_font(face), 1);
+    let mut first = session();
+    let mut second = session();
+    let mut f = font(NAME);
+    f["parts"]["kanji"] = json!({"font": BASE, "style": "Bold"});
+    second.execute("type.compositeFonts.set", &json!({"fonts": [f.clone()]})).unwrap();
+    install(NAME);
+    f["parts"]["roman"]["size"] = json!(75);
+    second.execute("type.compositeFonts.set", &json!({"fonts": [f]})).unwrap();
+    let create = json!({"x": 10, "y": 50, "text": "Ab", "size": 20, "font": "Inter"});
+    let id = first.execute("text.create", &create).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(db.face(NAME, "Regular").unwrap().style, "Bold");
+
+    let change = json!({"from": {"family": "Inter"}, "to": {"family": NAME}});
+    assert_eq!(first.execute("text.replaceFont", &change).unwrap()["runs"], 1);
+    let after = text(&first, id);
+    let style = &after.runs[0].style;
+    assert_eq!((style.font_family.as_str(), style.font_style.as_str()), (NAME, "Regular"));
+}
+
 /// A part can't be set in a composite font, so a composite font as the new font sets the type itself.
 /// Type already in that font can't change, and no undo step is recorded for it. The reply warns when the
 /// new font lacks a part of the type too.
@@ -441,6 +523,22 @@ fn replace_missing_fonts_with_a_composite_font_sets_the_type_of_missing_parts() 
     assert_eq!(s.doc().unwrap().doc.composite_fonts[0].parts.roman.font, "No Such Part Font");
 }
 
+/// The warning about the parts that the new composite font lacks also covers type that only a brush holds.
+#[test]
+fn replace_missing_fonts_warns_of_a_lost_part_that_draws_the_type_of_a_brush() {
+    let mut s = session();
+    let mut f = font("CF Brush Type");
+    f["parts"]["roman"]["font"] = json!("No Such Brush Part");
+    s.execute("type.compositeFonts.set", &json!({"fonts": [f]})).unwrap();
+    let create = json!({"x": 10, "y": 50, "text": "Ab", "size": 20, "font": "No Such Brush Font"});
+    let id = s.execute("text.create", &create).unwrap()["id"].clone();
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Tags", "ids": [id]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [id]})).unwrap();
+    let r = s.execute("addon.cleanup.replaceFonts", &json!({"font": "CF Brush Type"})).unwrap();
+    assert_eq!(r["runs"], 1, "{r}");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("No Such Brush Part")), "{r}");
+}
+
 /// The PostScript alias of an installed font hidden by a composite font is refused for both
 /// ordinary type and type drawn in a missing composite font part.
 #[test]
@@ -461,6 +559,44 @@ fn replace_missing_fonts_refuses_a_font_that_a_composite_font_hides() {
         assert_eq!(text(&s, id).runs[0].style.font_family, family);
         assert_eq!(s.doc().unwrap().doc.composite_fonts[0].parts.roman.font, "No Such Part Font");
         s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+/// Type that names a family is set in the document's composite font of that name. So the commands that store
+/// the family's own name refuse the PostScript name of an installed font that a composite font hides, and
+/// change nothing. Set Style keeps the name as given, and going from the composite font to the installed
+/// font is a change of font.
+#[test]
+fn a_font_that_a_composite_font_hides_is_refused_by_its_postscript_name() {
+    const NAME: &str = "CF Concealing";
+    const POSTSCRIPT: &str = "CFConcealing";
+    let mut s = session();
+    let mut own = font(NAME);
+    s.execute("type.compositeFonts.set", &json!({"fonts": [own]})).unwrap();
+    install(NAME);
+    // `install` takes the composite font out of the font database, and setting it again brings it back.
+    own["parts"]["roman"]["size"] = json!(75);
+    s.execute("type.compositeFonts.set", &json!({"fonts": [own]})).unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().composite_font(NAME).unwrap().parts.roman.size, 75.0);
+    let create = json!({"x": 10, "y": 50, "text": "Ab", "size": 20, "font": "Inter"});
+    let id = s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap();
+    let before = steps(&s);
+    for (command, params) in [
+        ("text.replaceFont", json!({"from": {"family": "Inter"}, "to": {"family": POSTSCRIPT}})),
+        ("text.compareFonts", json!({"id": id, "fonts": [{"font": "Source Sans 3"}, {"font": POSTSCRIPT}]})),
+        ("text.keepFont", json!({"id": id, "font": POSTSCRIPT})),
+        ("addon.type.fontSheet", json!({"families": [POSTSCRIPT]})),
+    ] {
+        let error = s.execute(command, &params).unwrap_err();
+        let crate::EngineError::BadParams { msg, .. } = error else { panic!("{command}: {error}") };
+        assert_eq!(msg, "`CF Concealing` is also the name of a composite font of the document, which hides that font", "{command}");
+    }
+    assert_eq!(steps(&s), before);
+    assert_eq!(text(&s, id).runs[0].style.font_family, "Inter");
+    for family in [NAME, POSTSCRIPT] {
+        let r = s.execute("text.setStyle", &json!({"ids": [id], "font": family})).unwrap();
+        assert_eq!(r["fontChanged"], true, "{family}: {r}");
+        assert_eq!(text(&s, id).runs[0].style.font_family, family);
     }
 }
 

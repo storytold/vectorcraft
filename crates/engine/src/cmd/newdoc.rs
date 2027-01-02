@@ -16,6 +16,7 @@ use std::sync::Arc;
 use craft_geom::{Point, Rect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use vectorcraft_brush::stored_art::StoredArt;
 use vectorcraft_doc::{
     Artboard, Background, CanvasKind, ColorMode, CompositeFont, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, LayerColor, Node, NodeId, Unit,
 };
@@ -1520,6 +1521,11 @@ fn convert_profile_to_mode(profile: &mut Document, mode: ColorMode) {
             {
                 update_shipped_style_art(Arc::make_mut(art), &old, &next, false);
             }
+            let in_brushes = StoredArt::read_holding(profile, "graphic_style", |n| n.extras().graphic_style == Some(old.id));
+            let Ok(()) = in_brushes.edit(profile, |_, _, art| {
+                update_shipped_style_art(Arc::make_mut(art), &old, &next, false);
+                Ok::<(), std::convert::Infallible>(())
+            });
             profile.graphic_styles[index].appearance = next;
         }
     }

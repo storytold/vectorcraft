@@ -16,6 +16,7 @@
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use vectorcraft_brush::stored_art::StoredArt;
 use vectorcraft_doc::generated::{GeneratedArt, MAX_ART_BYTES, State, art_bytes};
 use vectorcraft_doc::{Document, Node, NodeId};
 use vectorcraft_plugins::objects::{self, OutObject};
@@ -78,9 +79,15 @@ fn changed(g: &GeneratedArt) -> String {
     format!("the generated art of “{name}” ({id}) doesn't match the hash its file gave: the art stays as it is")
 }
 
-/// What opening `doc` says about its generated art objects, each note once: those whose plug-in
-/// isn't installed or is installed as a plug-in of another kind, those whose saved fields are
-/// damaged, and those whose art doesn't match its file's hash. Opening runs no plug-in.
+/// Reports changed generated art read from stored brushes when its generator is installed.
+pub(super) fn changed_brush_notes(art: &[GeneratedArt]) -> impl Iterator<Item = String> {
+    art.iter().filter(|g| generate::named(&g.plugin).is_ok()).map(changed)
+}
+
+/// What opening `doc` says about its generated art objects, those in the art of its brushes included,
+/// each note once: those whose plug-in isn't installed or is installed as a plug-in of another kind,
+/// those whose saved fields are damaged, and those whose art doesn't match its file's hash. Opening
+/// runs no plug-in.
 pub fn open_notes(doc: &Document) -> Vec<String> {
     let mut notes: Vec<String> = vec![];
     let mut visit = |n: &Node| {
@@ -98,19 +105,9 @@ pub fn open_notes(doc: &Document) -> Vec<String> {
             notes.push(note);
         }
     };
-    for layer in &doc.layers {
-        vectorcraft_doc::swatches::walk_with_masks(layer, &mut visit);
-    }
-    for symbol in &doc.symbols {
-        vectorcraft_doc::swatches::walk_with_masks(&symbol.art, &mut visit);
-    }
-    for pattern in &doc.patterns {
-        for art in &pattern.art {
-            vectorcraft_doc::swatches::walk_with_masks(art, &mut visit);
-        }
-    }
-    for design in &doc.graph_designs {
-        vectorcraft_doc::swatches::walk_with_masks(&design.art, &mut visit);
+    let brushes = StoredArt::read_holding(doc, "generated", |n| n.extras().generated.is_some());
+    for root in doc.art_roots().chain(brushes.roots().map(|(_, _, art)| art)) {
+        vectorcraft_doc::swatches::walk_with_masks(root, &mut visit);
     }
     notes
 }

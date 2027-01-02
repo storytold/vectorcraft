@@ -522,35 +522,153 @@ fn an_image_with_alpha_takes_a_spot_color_black_or_white_only() {
 }
 
 /// A swatch edit that would leave an image with alpha in a process color is refused, as
-/// `paint.setFill` refuses one.
+/// `paint.setFill` refuses one. The image is in a layer or only in the art of a brush.
 #[test]
 fn swatch_edits_keep_an_image_with_alpha_out_of_process_colors() {
-    let mut s = session();
-    s.execute("swatch.new", &json!({"name": "Other", "color": {"c": 100, "m": 0, "y": 0, "k": 0}, "global": true})).unwrap();
-    let id = image(&mut s, "alpha", gray(true));
-    s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
-    let before = colorize(&s, id);
     let message = "a process color can't colorize a grayscale image with transparency";
-    for (cmd, p) in [
-        ("swatch.edit", json!({"name": "Ink", "spot": false})),
-        ("swatch.edit", json!({"name": "Ink", "spot": false, "global": false})),
-        ("swatch.setSpot", json!({"name": "Ink", "spot": false})),
-        ("swatch.delete", json!({"names": ["Ink"]})),
-        ("swatch.merge", json!({"names": ["Other", "Ink"]})),
-        ("swatch.resetDefaults", json!({"replace": true})),
-    ] {
-        let e = s.execute(cmd, &p).unwrap_err().to_string();
-        assert!(e.contains(message), "{cmd} {p}: {e}");
-        assert_eq!(colorize(&s, id), before, "{cmd} {p} left the image as it was");
+    for place in ["layer", "brush"] {
+        let mut s = session();
+        s.execute("swatch.new", &json!({"name": "Other", "color": {"c": 100, "m": 0, "y": 0, "k": 0}, "global": true})).unwrap();
+        let id = image(&mut s, "alpha", gray(true));
+        s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+        if place == "brush" {
+            s.execute("brush.new", &json!({"type": "scatter", "name": "Stamp", "ids": [id.0]})).unwrap();
+            s.execute("edit.clear", &json!({"ids": [id.0]})).unwrap();
+        }
+        let paint = |s: &Session| {
+            if place == "layer" {
+                return colorize(s, id);
+            }
+            let brush = vectorcraft_brush::find(&s.doc().unwrap().doc, "Stamp").unwrap();
+            brush.art()[0].extras().colorize.as_deref().cloned()
+        };
+        let before = paint(&s);
+        assert!(matches!(before, Some(Paint::Solid { swatch: Some(_), .. })), "{place}: {before:?}");
+        for (cmd, p) in [
+            ("swatch.edit", json!({"name": "Ink", "spot": false})),
+            ("swatch.edit", json!({"name": "Ink", "spot": false, "global": false})),
+            ("swatch.setSpot", json!({"name": "Ink", "spot": false})),
+            ("swatch.delete", json!({"names": ["Ink"]})),
+            ("swatch.merge", json!({"names": ["Other", "Ink"]})),
+            ("swatch.resetDefaults", json!({"replace": true})),
+        ] {
+            let e = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(e.contains(message), "{place}, {cmd} {p}: {e}");
+            assert_eq!(paint(&s), before, "{place}, {cmd} {p} left the image as it was");
+        }
+        // A new color for the spot swatch keeps it a spot color.
+        s.execute("swatch.edit", &json!({"name": "Ink", "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
     }
-    // A new color for the spot swatch keeps it a spot color.
-    s.execute("swatch.edit", &json!({"name": "Ink", "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
     // An image without alpha takes a process color.
     let mut s = session();
     let id = image(&mut s, "gray", gray(false));
     s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
     s.execute("swatch.edit", &json!({"name": "Ink", "spot": false})).unwrap();
     assert!(colorize(&s, id).is_some());
+}
+
+/// A brush can hold an image with alpha in a process color already, as one of a file can. A swatch edit that would leave an
+/// image in a layer or another brush in a process color is refused. An edit that introduces no such image succeeds.
+#[test]
+fn an_image_in_a_process_color_in_brush_art_leaves_the_images_in_layers_protected() {
+    let mut s = session();
+    let id = image(&mut s, "alpha", gray(true));
+    s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Stamp", "ids": [id.0]})).unwrap();
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Ok(()) = vectorcraft_brush::stored_art::StoredArt::read_all(d).edit(d, |name, _, art| {
+        if name == "Stamp" {
+            let process = Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0));
+            std::sync::Arc::make_mut(art).extras_mut().colorize = Some(Box::new(process));
+        }
+        Ok::<(), std::convert::Infallible>(())
+    });
+    let to_process = json!({"name": "Ink", "spot": false});
+    let before = colorize(&s, id);
+    let e = s.execute("swatch.edit", &to_process).unwrap_err().to_string();
+    assert!(e.contains("a process color can't colorize a grayscale image with transparency"), "{e}");
+    assert_eq!(colorize(&s, id), before);
+    s.execute("edit.clear", &json!({"ids": [id.0]})).unwrap();
+    let id = image(&mut s, "other alpha", gray(true));
+    s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Other stamp", "ids": [id.0]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [id.0]})).unwrap();
+    let paint = |s: &Session| vectorcraft_brush::find(&s.doc().unwrap().doc, "Other stamp").unwrap().art()[0].extras().colorize.clone();
+    let before = paint(&s);
+    let e = s.execute("swatch.edit", &to_process).unwrap_err().to_string();
+    assert!(e.contains("a process color can't colorize a grayscale image with transparency"), "{e}");
+    assert_eq!(paint(&s), before);
+    s.execute("brush.delete", &json!({"names": ["Other stamp"]})).unwrap();
+    s.execute("swatch.edit", &to_process).unwrap();
+    assert!(!s.doc().unwrap().doc.swatch("Ink").unwrap().spot);
+}
+
+/// A layer can hold an image with alpha in a process color already, as one of a file can. A swatch edit that would leave
+/// another image in a process color is refused wherever that image is. An edit that introduces no such image succeeds.
+#[test]
+fn an_image_in_a_process_color_in_a_layer_leaves_the_other_images_protected() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{GraphDesign, OpacityMask, Symbol};
+
+    for place in ["layer", "mask", "symbol", "symbol with the same id", "design", "pattern"] {
+        let mut s = session();
+        let held = image(&mut s, "held", gray(true));
+        let ink = image(&mut s, "ink", gray(true));
+        s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+        let mut art = s.doc().unwrap().doc.node(ink).unwrap().clone();
+        assert!(matches!(art.extras().colorize.as_deref(), Some(Paint::Solid { swatch: Some(w), .. }) if w == "Ink"), "{place}");
+        if place == "pattern" {
+            s.execute("object.pattern.make", &json!({"name": "Tile", "ids": [ink.0], "edit": false})).unwrap();
+        }
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.node_mut(held).unwrap().extras_mut().colorize = Some(Box::new(Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0))));
+        match place {
+            "mask" => d.node_mut(held).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(art, true))),
+            "symbol" => d.symbols.push(Symbol { name: "Stamp".into(), art: Arc::new(art), dynamic: false }),
+            "symbol with the same id" => {
+                art.id = held;
+                d.symbols.push(Symbol { name: "Stamp".into(), art: Arc::new(art), dynamic: false });
+            }
+            "design" => d.graph_designs.push(GraphDesign { name: "Stamp".into(), art: Arc::new(art) }),
+            _ => {}
+        }
+        if place != "layer" {
+            s.execute("edit.clear", &json!({"ids": [ink.0]})).unwrap();
+        }
+        let before = s.doc().unwrap().doc.clone();
+        let e = s.execute("swatch.edit", &json!({"name": "Ink", "spot": false})).unwrap_err().to_string();
+        assert!(e.contains("a process color can't colorize a grayscale image with transparency"), "{place}: {e}");
+        assert_eq!(s.doc().unwrap().doc, before, "{place}: the document stays as it was");
+        // A new color for the spot swatch keeps it a spot color.
+        s.execute("swatch.edit", &json!({"name": "Ink", "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+        assert_ne!(s.doc().unwrap().doc.swatch("Ink"), before.swatch("Ink"), "{place}");
+    }
+}
+
+/// An image in the pattern Cancel snapshot does not affect colorization checks on live art.
+#[test]
+fn a_process_color_in_the_pattern_cancel_snapshot_leaves_layer_images_protected() {
+    let mut s = session();
+    let id = image(&mut s, "layer alpha", gray(true));
+    s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+    let snapshot = image(&mut s, "tile alpha", gray(true));
+    let process = Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0));
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.node_mut(snapshot).unwrap().extras_mut().colorize = Some(Box::new(process.clone()));
+    s.execute("object.pattern.make", &json!({"name": "Tile", "ids": [snapshot.0], "edit": false})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [snapshot.0]})).unwrap();
+    s.execute("object.pattern.edit", &json!({"name": "Tile"})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.pattern_mut("Tile").unwrap().art.clear();
+    let original = d.pattern_edit.as_ref().unwrap().original.as_ref().unwrap();
+    assert_eq!(original.art[0].extras().colorize.as_deref(), Some(&process));
+
+    let before = colorize(&s, id);
+    let e = s.execute("swatch.edit", &json!({"name": "Ink", "spot": false})).unwrap_err().to_string();
+    assert!(e.contains("a process color can't colorize a grayscale image with transparency"), "{e}");
+    assert_eq!(colorize(&s, id), before);
+    assert!(s.doc().unwrap().doc.swatch("Ink").unwrap().spot);
 }
 
 /// With the Appearance panel's active item on a fill of the image, the paint goes to that fill.

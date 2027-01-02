@@ -70,9 +70,7 @@ impl Clipboard {
         let mut imported = self.import_into(d, choices, same_doc)?;
         // Graph labels and inline graphics are measured in the document's composite fonts.
         let _fonts = (!d.composite_fonts.is_empty()).then(|| FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
-        if !imported.added_designs.is_empty() {
-            crate::cmd::graph::refresh_graphs(d, &imported.added_designs, &[], &imported.added_symbols, &imported.added_patterns)?;
-        }
+        imported.redraw_own_graphs(d, &[])?;
         let mut f = TypeFragment::default();
         if let Some(n) = self.nodes.first() {
             let mut n = n.clone();

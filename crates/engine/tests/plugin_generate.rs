@@ -8,8 +8,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use serde_json::{Value, json};
-use vectorcraft_doc::Node;
 use vectorcraft_doc::generated::State;
+use vectorcraft_doc::{Node, SymbolOverride};
 use vectorcraft_engine::Session;
 use vectorcraft_plugins::wat::{self as tpl, Given};
 
@@ -438,6 +438,86 @@ fn a_missing_generator_in_a_symbol_definition_is_named_on_open() {
     let warnings = reopen_bytes(&mut s, &bytes);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("test.gen.symbol.gone") && warnings[0].contains("isn't installed"), "{warnings:?}");
+}
+
+#[test]
+fn a_missing_generator_in_brush_art_is_named_on_open() {
+    let mut s = Session::new();
+    sizes(&mut s, "test.gen.brush.gone");
+    let id = generated(&mut s, "test.gen.brush.gone");
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Generated", "ids": [id]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [id]})).unwrap();
+    let bytes = vectorcraft_format::save(&s.doc().unwrap().doc, true);
+    s.execute("plugin.remove", &json!({"id": "test.gen.brush.gone"})).unwrap();
+    let warnings = reopen_bytes(&mut s, &bytes);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("test.gen.brush.gone") && warnings[0].contains("isn't installed"), "{warnings:?}");
+}
+
+/// Opening a file says of generated art that only a brush holds whether its fields are damaged or its art was changed, and
+/// keeps the art.
+#[test]
+fn damaged_and_changed_generated_art_in_a_brush_are_distinguished_on_open() {
+    let mut s = Session::new();
+    let plugin = "test.gen.brush.tampered";
+    sizes(&mut s, plugin);
+    let id = generated(&mut s, plugin);
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Generated", "ids": [id]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [id]})).unwrap();
+    let bytes = vectorcraft_format::save(&s.doc().unwrap().doc, true);
+    for (state, warning, name) in
+        [(State::Damaged, "plug-in id or parameters are damaged", "Small"), (State::Changed, "doesn't match the hash its file gave", "Edited")]
+    {
+        let file = tampered(&bytes, |n| {
+            if state == State::Damaged {
+                n["generated"]["plugin"] = json!(42);
+            } else {
+                n["kind"]["children"][0]["name"] = json!(name);
+            }
+        });
+        let warnings = reopen_bytes(&mut s, &file);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains(warning), "{warnings:?}");
+        let d = &s.doc().unwrap().doc;
+        let brush = vectorcraft_brush::find(d, "Generated").unwrap();
+        let node = brush.art()[0];
+        assert_eq!(node.extras().generated.as_ref().map(|g| g.state), Some(state));
+        let names: Vec<_> = node.children().unwrap().iter().map(|c| c.name.as_deref().unwrap()).collect();
+        assert_eq!(names, [name]);
+    }
+}
+
+#[test]
+fn changed_generated_brush_art_is_reported_when_loading_rewrites_the_brush() {
+    let mut s = Session::new();
+    let plugin = "test.gen.brush.normalized";
+    sizes(&mut s, plugin);
+    let id = generated(&mut s, plugin);
+    let art = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 30, "height": 30})).unwrap()["id"].clone();
+    let mask = s.execute("shape.rectangle", &json!({"x": 25, "y": 25, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let clip = s.execute("object.clippingMask.make", &json!({"ids": [art, mask]})).unwrap()["id"].clone();
+    let instance = s.execute("symbol.new", &json!({"name": "Clipped", "type": "dynamic", "ids": [clip]})).unwrap()["id"].as_u64().unwrap();
+    let mut child = node(&s, instance);
+    // The art path is second in the file because the clipping path is first.
+    child.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![1], opacity: Some(0.5), ..Default::default() });
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Generated", "ids": [id]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [id, instance]})).unwrap();
+    let bytes = vectorcraft_format::save(&s.doc().unwrap().doc, true);
+    let file = tampered(&bytes, |n| n["kind"]["children"][0] = serde_json::to_value(child).unwrap());
+    let stored: Value = serde_json::from_slice(&file).unwrap();
+    let warnings = reopen_bytes(&mut s, &file);
+    let d = &s.doc().unwrap().doc;
+    let key = vectorcraft_brush::DOC_KEY;
+    // The library's other entries are the brushes of a new document.
+    let entry = |brushes: &Value| brushes.as_array().unwrap().iter().find(|brush| brush["name"] == "Generated").unwrap().clone();
+    assert_ne!(entry(&d.unknown[key]), entry(&stored["document"]["unknown"][key]), "the brush entry was rewritten");
+    let brush = vectorcraft_brush::find(d, "Generated").unwrap();
+    let generated = brush.art()[0];
+    let child = &generated.children().unwrap()[0];
+    assert_eq!(child.extras().symbol_overrides[0].path, [0]);
+    assert_eq!(generated.extras().generated.as_ref().unwrap().state, State::Intact);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("doesn't match the hash its file gave"), "{warnings:?}");
 }
 
 #[test]

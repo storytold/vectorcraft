@@ -1929,6 +1929,7 @@ fn change_nodes(n: &mut Arc<Node>, masks: &mut ChangedMasks, change: &mut dyn Fn
 
 /// The trees of `doc` that hold type: its layers, symbol definitions, graph designs and pattern
 /// tiles.
+// test-lint: allow skipped-brush-art type in brush art has no stored bounds, and the readers that use this make no brushes
 pub(crate) fn text_trees(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
     let trees = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art));
     let trees = trees.chain(doc.graph_designs.iter().map(|g| &g.art));
@@ -1936,6 +1937,7 @@ pub(crate) fn text_trees(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
 }
 
 /// [`text_trees`], to change.
+// test-lint: allow skipped-brush-art type in brush art has no stored bounds, and the readers that use this make no brushes
 pub(crate) fn text_trees_mut(doc: &mut Document) -> impl Iterator<Item = &mut Arc<Node>> {
     let trees = doc.layers.iter_mut().chain(doc.symbols.iter_mut().map(|s| &mut s.art));
     let trees = trees.chain(doc.graph_designs.iter_mut().map(|g| &mut g.art));

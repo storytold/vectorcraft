@@ -473,7 +473,7 @@ fn swatch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         ramps.clear();
     }
     let ramp = |n: &str| ramps.contains(n);
-    let colorized_ok = super::paint::check_colorized(d).is_ok();
+    let colorizing = super::paint::RefusedColorizing::of(d);
     let unlinked = s.edit("Delete Swatch", |d, _| {
         let named: HashSet<&str> = names.iter().map(String::as_str).collect();
         d.swatch_groups.retain(|g| !named.contains(g.name.as_str()));
@@ -483,7 +483,7 @@ fn swatch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         if !ramps.is_empty() {
             unlinked += relink_ramps(d, &ramp, None);
         }
-        super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(C, e))?;
+        colorizing.check(d).map_err(|e| bad(C, e))?;
         Ok(unlinked)
     })?;
     s.record_swatch_replacements(removed.iter())?;
@@ -1336,7 +1336,7 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     // takes a paint of another kind.
     let ramp_moved = (!own_kind || to != name) && matches!(sw.paint, Paint::Gradient(_));
     let ramp_link = own_kind.then_some(to.as_str());
-    let colorized_ok = super::paint::check_colorized(d).is_ok();
+    let colorizing = super::paint::RefusedColorizing::of(d);
     let keep_source = spot && same_paint;
     let clear_sources = sw.spot && !keep_source;
     let relinked = s.edit_swatch_rename("Swatch Options", &name, &to, |d, _| {
@@ -1379,7 +1379,7 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // A fold line role carried by the swatch follows its new name, as the strokes do.
         super::addons::role_swatch_edited(d, &name, &to, global);
-        super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(C, e))?;
+        colorizing.check(d).map_err(|e| bad(C, e))?;
         Ok(relinked)
     })?;
     relink.defaults(s, clear_sources)?;
@@ -1555,7 +1555,7 @@ pub(super) fn delete_unused_swatches(d: &mut Document) -> Result<(usize, HashSet
         return Ok((0, HashSet::new()));
     }
     let mut global: HashSet<String> = d.swatches_iter().zip(&doomed).filter(|(w, gone)| **gone && w.global).map(|(w, _)| w.name.clone()).collect();
-    let colorized_ok = super::paint::check_colorized(d).is_ok();
+    let colorizing = super::paint::RefusedColorizing::of(d);
     // By place, not by name: a swatch in use, or a color group, may have the name of an unused one.
     let mut doomed = doomed.into_iter();
     let mut keep = |_: &Swatch| !doomed.next().unwrap_or(false);
@@ -1569,7 +1569,7 @@ pub(super) fn delete_unused_swatches(d: &mut Document) -> Result<(usize, HashSet
     });
     if !global.is_empty() {
         map_swatch_links(d, &mut |_, link, _| unlink(&global, link));
-        super::paint::check_colorized_kept(colorized_ok, d).map_err(EngineError::Other)?;
+        colorizing.check(d).map_err(EngineError::Other)?;
     }
     Ok((count, global))
 }
@@ -1800,7 +1800,7 @@ fn swatch_merge(s: &mut Session, p: &Value) -> Result<Value> {
         let mut q = p.clone();
         source_linked_stops(&mut q, keep, color).then_some(q)
     };
-    let colorized_ok = super::paint::check_colorized(d).is_ok();
+    let colorizing = super::paint::RefusedColorizing::of(d);
     let relinked = s.edit("Merge Swatches", |d, _| {
         take_swatches(d, merged, |_| true);
         drop_tint_sources(d);
@@ -1811,7 +1811,7 @@ fn swatch_merge(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // The lines of a merged role swatch link to the kept swatch, which takes that role.
         super::addons::role_swatches_merged(d, merged, keep, link.is_some());
-        super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(C, e))?;
+        colorizing.check(d).map_err(|e| bad(C, e))?;
         Ok(relinked)
     })?;
     s.record_swatch_replacements(merged)?;
@@ -2028,7 +2028,7 @@ pub(super) fn rewrite_group(
     }
     // Art linked to a name whose first swatch is elsewhere does not follow a later one here.
     let firsts = firsts_of_names(d, gi);
-    let colorized_ok = super::paint::check_colorized(d).is_ok();
+    let colorizing = super::paint::RefusedColorizing::of(d);
     let mut relinks = vec![];
     // The gradient swatches that are removed or take a color: paints given their gradient drop the name.
     let ramps: HashSet<String> = old
@@ -2109,7 +2109,7 @@ pub(super) fn rewrite_group(
     if !ramps.is_empty() {
         relinked += relink_ramps(d, &|n| ramps.contains(n), None);
     }
-    super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(cmd, e))?;
+    colorizing.check(d).map_err(|e| bad(cmd, e))?;
     Ok(GroupEdit { name, swatches: names, relinks, ramps, removed, relinked })
 }
 

@@ -21,19 +21,16 @@ const TOLERANCE: f64 = 1e-6;
 /// and 0.00001 points at the edge of an infinite one, so a change by hand is never taken for rounding.
 const ROUNDING: f64 = 1e-14;
 
-/// Fit the columns, markers and legend swatches of the graphs of `d` to their designs again. `d` is `before` with its
-/// type measured in other fonts, which gives a design another frame ([`GraphDesign::frame`]) when its backmost object, or
-/// its only one, holds type. Only a mark that is in `before` as its design draws it there is drawn again, in the layers,
-/// opacity masks, symbols and pattern tiles, the tile that canceling pattern editing brings back included. A mark that was
-/// edited, or fitted to the design in other fonts than those of `before`, stays as it is, and so do the marks of a graph
-/// that some were deleted from or added to, and all other art of a graph. A new mark keeps the ids of the old one unless
-/// its objects refer to one another. The tiles of patterns stay as they are. → the names of the symbols that changed,
-/// each with the art it had, or `None` when no mark changed.
-pub fn refit_designs(before: &Document, d: &mut Document) -> Option<Vec<(String, Arc<Node>)>> {
-    let names = reframed(before, d);
-    if names.is_empty() {
-        return None;
-    }
+/// Fit the columns, markers and legend swatches of the graphs of `d` to their designs `names` again. `d` is `before` with
+/// its type measured in other fonts, which gives a design another frame ([`GraphDesign::frame`]) when its backmost object,
+/// or its only one, holds type. `names` are the designs with another frame ([`reframed`]). Only a mark that is in `before`
+/// as its design draws it there is drawn again, in the layers, opacity masks, symbols and pattern tiles, the tile that
+/// canceling pattern editing brings back included, and in `brushes`, the art of the brushes, which is the same in `before`
+/// but for its type: it is measured as that of `d`. A mark that was edited, or fitted to the design in other fonts than
+/// those of `before`, stays as it is, and so do the marks of a graph that some were deleted from or added to, and all other
+/// art of a graph. A new mark keeps the ids of the old one unless its objects refer to one another. The tiles of patterns
+/// stay as they are. → the names of the symbols that changed, each with the art it had, or `None` when no mark changed.
+pub fn refit_designs(before: &Document, d: &mut Document, names: BTreeSet<String>, brushes: &mut [Arc<Node>]) -> Option<Vec<(String, Arc<Node>)>> {
     let mut fit = Refit { was: before.clone(), names, blank: blank() };
     let mut symbols = vec![];
     let mut changed = false;
@@ -73,12 +70,22 @@ pub fn refit_designs(before: &Document, d: &mut Document) -> Option<Vec<(String,
         slot.art = art;
         changed = true;
     }
+    for art in brushes {
+        if !holds(art, &fit.names) {
+            continue;
+        }
+        let was = fit.prepare_brush(art);
+        if let Some(now) = fit.tree(d, &was, art) {
+            *art = now;
+            changed = true;
+        }
+    }
     changed.then_some(symbols)
 }
 
 /// The designs of `d` whose frame is another one than in `before`, for markers or for columns, which leave out the
 /// guides of the design.
-fn reframed(before: &Document, d: &Document) -> BTreeSet<String> {
+pub fn reframed(before: &Document, d: &Document) -> BTreeSet<String> {
     let moved = |a: Option<Rect>, b: Option<Rect>| match (a, b) {
         (Some(a), Some(b)) => [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().any(|by| by.abs() > TOLERANCE),
         (a, b) => a.is_some() != b.is_some(),
@@ -108,6 +115,48 @@ fn blank() -> [Document; 2] {
 }
 
 impl Refit {
+    /// Brush art `art`, whose type is measured in the fonts there are now, to compare with a redraw in the
+    /// fonts of before. The type in the copies of designs has no bounds here and takes those of the redraw
+    /// ([`with_mark_bounds`]). A graph that keeps only the bounds of all its art ([`GraphSpec::placed`])
+    /// gets those of its art without type, as a draw of it at its own plot rect has them, so the width of
+    /// its labels does not count as a move or scale.
+    ///
+    /// [`GraphSpec::placed`]: vectorcraft_doc::GraphSpec::placed
+    fn prepare_brush(&mut self, art: &Arc<Node>) -> Arc<Node> {
+        fn prepare(fit: &mut Refit, n: &mut Node, in_mark: bool) {
+            let in_mark = in_mark || n.extras().graph_design_art;
+            if let NodeKind::Text(t) = &mut n.kind
+                && in_mark
+            {
+                t.cached_bounds = None;
+            }
+            if n.extras()
+                .graph
+                .as_deref()
+                .is_some_and(|g| g.placed.is_some() && g.placed_art.is_none() && fit.names.iter().any(|name| draws_with(g, name)))
+            {
+                let mut drawn = n.clone();
+                if let Some(g) = drawn.extras_mut().graph.as_deref_mut() {
+                    g.placed = None;
+                    g.placed_art = None;
+                }
+                regenerate_detached(&mut fit.was, &mut drawn);
+                if let Some(g) = n.extras_mut().graph.as_deref_mut() {
+                    g.placed_art = drawn.extras().graph.as_deref().and_then(|drawn| drawn.placed_art);
+                }
+            }
+            if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
+                prepare(fit, Arc::make_mut(&mut mask.art), in_mark);
+            }
+            for c in n.children_mut().into_iter().flatten() {
+                prepare(fit, Arc::make_mut(c), in_mark);
+            }
+        }
+        let mut art = Arc::clone(art);
+        prepare(self, Arc::make_mut(&mut art), false);
+        art
+    }
+
     /// The art `now` of a pattern tile with its graphs' marks fitted again, `None` when none changed.
     fn tile(&mut self, d: &mut Document, was: &[Arc<Node>], mut now: Vec<Arc<Node>>) -> Option<Vec<Arc<Node>>> {
         let mut changed = false;
@@ -159,6 +208,8 @@ impl Refit {
     fn marks(&mut self, d: &mut Document, was: &Node, now: &Node) -> Option<(Vec<Option<Arc<Node>>>, Rect)> {
         let mut redrawn = was.clone();
         regenerate_detached(&mut self.was, &mut redrawn);
+        let measured = with_mark_bounds(was, &redrawn);
+        let was = measured.as_ref().unwrap_or(was);
         let (stored, drawn, now) = (design_marks(was), design_marks(&redrawn), design_marks(now));
         if stored.len() != drawn.len() || stored.len() != now.len() {
             return None;
@@ -289,6 +340,33 @@ fn design_marks(n: &Node) -> Vec<Mark> {
         }
     }
     marks
+}
+
+/// Graph `n` with measured bounds for the type in its marks that has none: those of the type at the same place in the
+/// marks of `drawn`, a redraw of it. `None` when no type in the marks lacks them, or `drawn` has another number of marks.
+fn with_mark_bounds(n: &Node, drawn: &Node) -> Option<Node> {
+    fn lacks(n: &Node) -> bool {
+        matches!(&n.kind, NodeKind::Text(t) if t.cached_bounds.is_none()) || n.children().into_iter().flatten().any(|c| lacks(c))
+    }
+    fn take(n: &mut Node, from: &Node) {
+        if let (NodeKind::Text(t), NodeKind::Text(from)) = (&mut n.kind, &from.kind) {
+            t.cached_bounds = t.cached_bounds.or(from.cached_bounds);
+        }
+        for (c, from) in n.children_mut().into_iter().flatten().zip(from.children().into_iter().flatten()) {
+            take(Arc::make_mut(c), from);
+        }
+    }
+    let (stored, drawn) = (design_marks(n), design_marks(drawn));
+    if stored.len() != drawn.len() || !stored.iter().any(|mark| lacks(&mark.art)) {
+        return None;
+    }
+    let mut marks = stored.into_iter().zip(&drawn).map(|(mut mark, drawn)| {
+        take(Arc::make_mut(&mut mark.art), &drawn.art);
+        Some(mark.art)
+    });
+    let mut n = n.clone();
+    put_marks(&mut n, &mut marks);
+    Some(n)
 }
 
 /// The point the first legend label of graph `n` is set from.

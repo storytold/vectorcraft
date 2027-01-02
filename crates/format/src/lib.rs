@@ -72,6 +72,7 @@ use craft_vectorcraft_format::{Contents, Head, Image, ReadError, Tail};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserializer, Serialize};
 use vectorcraft_brush::stored_art::StoredArt;
+use vectorcraft_doc::generated::{GeneratedArt, State};
 use vectorcraft_doc::geom::path::MAX_READ_ANCHORS;
 use vectorcraft_doc::lost::Lost;
 use vectorcraft_doc::node::{MAX_BUFFERED_VALUES, MAX_READ_NODES, with_node_budget_in_chunks};
@@ -843,6 +844,8 @@ pub struct NativeFile {
     /// the canvas ([`Document::drop_beyond_canvas`]: a damaged or hand-made file), and the settings
     /// that objects lost because they could not be used ([`vectorcraft_doc::lost::Lost::notes`]).
     pub depth_notes: Vec<String>,
+    /// The generated art in stored brushes that did not match the hash in the file as read.
+    pub changed_in_brushes: Vec<GeneratedArt>,
     pub info: FileInfo,
     /// ICC files by profile name (saved with Embed ICC Profiles; undecodable ones are left out).
     pub profiles: BTreeMap<String, Vec<u8>>,
@@ -1102,6 +1105,7 @@ fn load_unpacked(file: unpack::Unpacked<'_>, budget: Budget) -> Result<NativeFil
     // guides become nodes: it goes under them).
     // The art of the stored brushes is read here, so the settings that objects in it lose count too.
     let (brush_art, lost_in_brushes) = vectorcraft_doc::lost::counting(|| StoredArt::read_all(&doc));
+    let changed_in_brushes = changed_brush_art(&brush_art);
     put_clipping_paths_with(&mut doc, brush_art, vectorcraft_doc::ClippingPathAt::Top);
     depth_notes.extend((lost.get() + lost_in_brushes).notes());
     // Plain layer art with no type, graph labels, named type styles or other stored
@@ -1160,7 +1164,24 @@ fn load_unpacked(file: unpack::Unpacked<'_>, budget: Budget) -> Result<NativeFil
             }
         })
         .collect::<Result<_, FormatError>>()?;
-    Ok(NativeFile { doc, depth_notes, info, profiles })
+    Ok(NativeFile { doc, depth_notes, changed_in_brushes, info, profiles })
+}
+
+/// Collects changed generated art before normalizing the brushes, once for each generator id and name.
+fn changed_brush_art(brushes: &StoredArt) -> Vec<GeneratedArt> {
+    let mut seen = HashSet::new();
+    let mut changed = vec![];
+    for (_, _, art) in brushes.roots() {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            if let Some(g) = n.extras().generated.as_deref()
+                && g.state == State::Changed
+                && seen.insert((g.plugin.as_str(), g.name.as_str()))
+            {
+                changed.push(g.clone());
+            }
+        });
+    }
+    changed
 }
 
 #[cfg(test)]

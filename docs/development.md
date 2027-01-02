@@ -872,6 +872,12 @@ A TIFF file can hold several images, and the first of them can be a small previe
 
 - `brush-reach` reads code that ships under `crates/`, skipping `crates/brush`. It skips `apps/`. It reports each use of the three functions through `vectorcraft_brush::`. It does not report a result compared with 0, which only asks whether there is a brush. It also does not report a function that calls `draws_live_brush_art`, `reach_past_paths`, `reach_past_paths_within`, `live_art_reach` or a method `reach` with three or more arguments, as that of `BrushArtBaker` takes. The rule does not check which object those calls get, and it does not follow an imported name. When the code draws no brush art, or its caller adds the effects, write `// test-lint: allow brush-reach <reason>` on the line above.
 
+### The art of a document's brushes
+
+`Document::art_roots` gives the art of the layers, symbols, graph designs and pattern tiles. The art of the brushes is stored as JSON in the brush library. `StoredArt` in `crates/brush/src/stored_art.rs` reads it: `StoredArt::roots` gives the art, and `StoredArt::edit` writes the brushes whose art changed and keeps the other entries as they are stored. A command that changes or checks all the art of a document needs both.
+
+- `skipped-brush-art` reads code that ships under `crates/`, skipping `crates/doc` and `crates/brush`. It reports a function that reads the fields `layers`, `symbols`, `patterns` and `graph_designs` of one value, or binds them with `let Document { … } = …`. It does not report a function that names a brush, `StoredArt` or `mounted_art`. The rule does not follow a call, so it does not find a function that gets the art from `art_roots` or from another function. When brush art cannot hold what the function looks for, or its caller goes through that art, write `// test-lint: allow skipped-brush-art <reason>` on the line above the function.
+
 ### The clipping path of a group
 
 Files keep the clipping path of a clip group or clipping layer first among its members, under the art. An open document keeps it on top and marks it, except in art that it mounts only for a time, which keeps the order of a file. Take it with `Node::clipping_path` or `Node::clipping_path_index`. For a list of members, use `clipping_path_in` or `split_clipping_path` of `vectorcraft_doc`.

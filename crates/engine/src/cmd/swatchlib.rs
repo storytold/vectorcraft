@@ -2173,7 +2173,7 @@ fn reset_defaults(s: &mut Session, p: &Value) -> Result<Value> {
     // in by the edit.
     let mut live: Vec<String> = vec![];
     let mut live_ramps: Vec<String> = vec![];
-    let colorized_ok = super::paint::check_colorized(&s.doc()?.doc).is_ok();
+    let colorizing = super::paint::RefusedColorizing::of(&s.doc()?.doc);
     let added = s.edit("Default Swatches", |d, _| {
         let mut added = vec![];
         if replace {
@@ -2184,7 +2184,7 @@ fn reset_defaults(s: &mut Session, p: &Value) -> Result<Value> {
             live_ramps.extend(d.swatches_iter().filter(|w| matches!(w.paint, Paint::Gradient(_))).map(|w| w.name.clone()));
             map_swatch_links(d, &mut |_, l, _| unlink_dead(&live, l));
             relink_ramps(d, &|n| live_ramps.iter().all(|l| l != n), None);
-            super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad("swatch.resetDefaults", e))?;
+            colorizing.check(d).map_err(|e| bad("swatch.resetDefaults", e))?;
             return Ok(added);
         }
         for (i, w) in defaults.into_iter().enumerate() {

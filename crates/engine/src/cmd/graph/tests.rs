@@ -41,6 +41,139 @@ fn marks_fit_a_design_whose_type_is_laid_out_again() {
     assert_same_copies(&was, &copies(&s), "laid out again");
 }
 
+/// Area type in brush art wraps around a graph there as a new design draws it, and around its default columns once the
+/// design is deleted. When that is too much work, the graph is drawn again all the same, the type keeps the wrap shapes it
+/// had, and the reply of the command says so.
+#[test]
+fn a_graph_in_brush_art_is_drawn_again_when_wrapping_its_type_is_too_much_work() {
+    let shapes = |art: &vectorcraft_doc::Node| {
+        let NodeKind::Text(t) = &art.children().unwrap()[0].kind else { panic!("the area type is at the back") };
+        t.wrap.clone()
+    };
+    let kept = json!(crate::cmd::textwrap::KEPT_SHAPES);
+    for (limit, follows, warning) in [(vectorcraft_doc::text::MAX_WRAP_WORK, true, json!(null)), (0, false, kept)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        save_design(&mut s, "Coin");
+        let source = graph(&mut s, "column");
+        s.execute("graph.column", &json!({"id": source.0, "design": "Coin"})).unwrap();
+        s.execute("select.set", &json!({"ids": [source.0]})).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let area = json!({"x": 100, "y": 100, "text": "word ".repeat(40), "size": 12, "area": {"width": 300, "height": 200}});
+        let text = s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap();
+        // A copy of a design of two objects is a group, and a default column is a path.
+        let square = s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 10, "height": 10})).unwrap()["id"].clone();
+        let round = s.execute("shape.ellipse", &json!({"x": 595, "y": 600, "width": 20, "height": 10})).unwrap()["id"].clone();
+        let (new, delete) = (json!({"new": "Coin", "ids": [square, round]}), json!({"delete": "Coin"}));
+        s.execute("graph.design", &new).unwrap();
+        let id = graph(&mut s, "column");
+        s.execute("graph.column", &json!({"id": id.0, "design": "Coin"})).unwrap();
+        s.execute("graph.design", &delete).unwrap();
+        s.execute("object.textWrap.make", &json!({"ids": [id.0]})).unwrap();
+        s.execute("brush.new", &json!({"type": "art", "name": "Chart", "ids": [text, id.0]})).unwrap();
+        s.execute("edit.clear", &json!({"ids": [text, id.0]})).unwrap();
+        let in_brush = |s: &Session| vectorcraft_brush::find(&s.doc().unwrap().doc, "Chart").unwrap().art()[0].clone();
+        let mut was = shapes(&in_brush(&s));
+        assert!(!was.is_empty(), "CONTROL: the type wraps around the graph");
+        for (change, copies) in [(&new, true), (&delete, false)] {
+            let reply = {
+                let _limit = crate::cmd::textwrap::FitLimit::for_edits(limit);
+                s.execute("graph.design", change).unwrap()
+            };
+            assert_eq!(reply["warning"], warning, "{limit}, {change}");
+            let art = in_brush(&s);
+            let column = &series(&art.children().unwrap()[1], 0).children().unwrap()[0];
+            assert_eq!(matches!(column.kind, NodeKind::Group { .. }), copies, "{limit}, {change}: the column is a copy of the design");
+            let now = shapes(&art);
+            assert_eq!(now != was, follows, "{limit}, {change}");
+            was = now;
+        }
+        let reply = {
+            let _limit = crate::cmd::textwrap::FitLimit::for_edits(limit);
+            s.execute("edit.paste", &json!({})).unwrap()
+        };
+        let kept = reply["warnings"].as_array().unwrap().iter().filter(|w| **w == crate::cmd::textwrap::KEPT_SHAPES).count();
+        assert_eq!(kept, usize::from(limit == 0), "{limit}: {reply}");
+        let art = in_brush(&s);
+        let chart = &art.children().unwrap()[1];
+        assert!(matches!(series(chart, 0).children().unwrap()[0].kind, NodeKind::Group { .. }), "{limit}");
+        assert_eq!(shapes(&art) != was, follows, "{limit}");
+    }
+}
+
+/// When wrapping the area type of a layer around a graph drawn again is too much work, `graph.design` is an error that
+/// changes nothing.
+#[test]
+fn a_design_is_not_deleted_when_wrapping_the_type_in_a_layer_is_too_much_work() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_design(&mut s, "Coin");
+    let area = json!({"x": 100, "y": 100, "text": "word ".repeat(40), "size": 12, "area": {"width": 300, "height": 200}});
+    s.execute("text.create", &area).unwrap();
+    let id = graph(&mut s, "column");
+    s.execute("graph.column", &json!({"id": id.0, "design": "Coin"})).unwrap();
+    s.execute("object.textWrap.make", &json!({"ids": [id.0]})).unwrap();
+    let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let delete = json!({"delete": "Coin"});
+    let e = {
+        let _limit = crate::cmd::textwrap::FitLimit::for_edits(0);
+        s.execute("graph.design", &delete).unwrap_err().to_string()
+    };
+    assert!(e.contains("Text Wrap: layer refresh exceeds the wrap work limit"), "{e}");
+    assert_eq!((&s.doc().unwrap().doc, s.doc().unwrap().history.undo.len()), (&before, steps));
+    s.execute("graph.design", &delete).unwrap();
+    assert_eq!(s.doc().unwrap().doc.graph_designs.len(), before.graph_designs.len() - 1, "CONTROL: it is deleted within the limit");
+}
+
+#[test]
+fn an_added_brush_redraws_its_graph_when_the_wrap_budget_is_spent() {
+    use crate::cmd::clipboard::resources::Imported;
+    use crate::cmd::textwrap::{AddedWrap, KEPT_SHAPES, WrapRefreshBudget};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_design(&mut s, "Coin");
+    let design = s.doc().unwrap().doc.graph_designs[0].clone();
+    let area = json!({"x": 100, "y": 100, "text": "word ".repeat(40), "size": 12, "area": {"width": 300, "height": 200}});
+    let text = s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap();
+    let id = graph(&mut s, "column");
+    s.execute("graph.column", &json!({"id": id.0, "design": "Coin"})).unwrap();
+    s.execute("graph.design", &json!({"delete": "Coin"})).unwrap();
+    s.execute("object.textWrap.make", &json!({"ids": [id.0]})).unwrap();
+    s.execute("brush.new", &json!({"type": "art", "name": "Chart", "ids": [text, id.0]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [text, id.0]})).unwrap();
+
+    let mut d = (*s.doc().unwrap().doc).clone();
+    d.graph_designs.push(design);
+    let brush_art = |d: &vectorcraft_doc::Document| vectorcraft_brush::find(d, "Chart").unwrap().art()[0].clone();
+    let shapes = |art: &vectorcraft_doc::Node| {
+        let NodeKind::Text(t) = &art.children().unwrap()[0].kind else { panic!("the area type is at the back") };
+        t.wrap.clone()
+    };
+    let draws_design =
+        |art: &vectorcraft_doc::Node| matches!(series(&art.children().unwrap()[1], 0).children().unwrap()[0].kind, NodeKind::Group { .. });
+    let before = brush_art(&d);
+    assert!(!draws_design(&before));
+    let old_shapes = shapes(&before);
+    assert!(!old_shapes.is_empty());
+    let lay_out = |mut wrap: AddedWrap| {
+        let mut d = d.clone();
+        let mut imported = Imported::default();
+        imported.added_brushes.insert("Chart".into());
+        imported.kept_designs.insert("Coin".into());
+        imported.lay_out_added(&mut d, &mut wrap);
+        let art = brush_art(&d);
+        assert!(draws_design(&art));
+        (art, imported.warnings)
+    };
+    let (art, warnings) = lay_out(AddedWrap { budget: WrapRefreshBudget::spent(), ..AddedWrap::new() });
+    assert_eq!(shapes(&art), old_shapes);
+    assert_eq!(warnings, [KEPT_SHAPES]);
+    let (_, warnings) = lay_out(AddedWrap::new());
+    assert!(warnings.is_empty());
+}
+
 #[test]
 fn tick_values_end_on_the_maximum_and_never_run_away() {
     // Counted, not accumulated: an offset range keeps its last tick.
