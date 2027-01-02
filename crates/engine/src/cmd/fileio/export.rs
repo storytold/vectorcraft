@@ -1262,16 +1262,7 @@ fn without_weightless_brushes(doc: Cow<'_, Document>) -> Cow<'_, Document> {
                 mask.art = art;
             }
         }
-        for i in 0..n.children().map_or(0, |children| children.len()) {
-            let Some(mut child) = n.children().and_then(|children| children.get(i)).cloned() else { continue };
-            let before = Arc::as_ptr(&child);
-            take_off(&mut child, masks);
-            if Arc::as_ptr(&child) != before
-                && let Some(slot) = Arc::make_mut(n).children_mut().and_then(|children| children.get_mut(i))
-            {
-                *slot = child;
-            }
-        }
+        edit_children(n, &mut |child| take_off(child, masks));
     }
 
     if !doc.any_node(has_one) {
@@ -1292,6 +1283,80 @@ fn without_weightless_brushes(doc: Cow<'_, Document>) -> Cow<'_, Document> {
     for art in out.layers.iter_mut().chain(symbols).chain(out.patterns.iter_mut().flat_map(|p| &mut p.art)) {
         take_off(art, &mut masks);
     }
+    Cow::Owned(out)
+}
+
+/// Changes each child of `n` with `edit`. `n` is copied only when a child changes.
+fn edit_children(n: &mut Arc<Node>, edit: &mut dyn FnMut(&mut Arc<Node>)) {
+    for i in 0..n.children().map_or(0, |children| children.len()) {
+        let Some(mut child) = n.children().and_then(|children| children.get(i)).cloned() else { continue };
+        let before = Arc::as_ptr(&child);
+        edit(&mut child);
+        if Arc::as_ptr(&child) != before
+            && let Some(slot) = Arc::make_mut(n).children_mut().and_then(|children| children.get_mut(i))
+        {
+            *slot = child;
+        }
+    }
+}
+
+/// `doc`, its placed documents groups already, without the scatter brushes of the paths in its layers that are too short
+/// for the first stamp ([`vectorcraft_brush::scatter_places_copy`]). A path keeps its brush when an effect of its own, of a
+/// stroke of it or of a group around it is visible, which can make it longer, and when it is in an object other than a
+/// plain group or layer, such as a symbol or a blend.
+fn without_stampless_brushes(doc: Cow<'_, Document>) -> Cow<'_, Document> {
+    type Draws<'a> = dyn FnMut(&vectorcraft_doc::StrokeLayer, &craft_geom::BezPath) -> bool + 'a;
+
+    fn take_off(n: &mut Arc<Node>, draws: &mut Draws<'_>) {
+        let mut effects = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(AppearanceItem::effects));
+        if effects.any(|e| e.visible) || n.extras().mounted_stroke_path.is_some() {
+            return;
+        }
+        if matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) {
+            edit_children(n, &mut |child| take_off(child, draws));
+            return;
+        }
+        let brushed = |item: &AppearanceItem| matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
+        if !matches!(n.kind, NodeKind::Path { .. }) || !n.appearance.items.iter().any(brushed) {
+            return;
+        }
+        let Some(path) = n.stroke_path() else { return };
+        let mut without = vec![];
+        for (i, item) in n.appearance.items.iter().enumerate() {
+            if let AppearanceItem::Stroke(stroke) = item
+                && !draws(stroke, &path)
+            {
+                without.push(i);
+            }
+        }
+        for i in without {
+            if let Some(AppearanceItem::Stroke(stroke)) = Arc::make_mut(n).appearance.items.get_mut(i) {
+                stroke.brush = None;
+            }
+        }
+    }
+
+    if !doc.unknown.contains_key(vectorcraft_brush::DOC_KEY) && doc.placed_resource_documents().next().is_none() {
+        return doc;
+    }
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    // The width of the art of each scatter brush. `brushes` keeps the addresses in use.
+    let mut widths = HashMap::new();
+    let mut draws = |stroke: &vectorcraft_doc::StrokeLayer, path: &craft_geom::BezPath| {
+        let Some((brush, stroke)) = brushes.resolved_stroke(&doc, stroke) else { return true };
+        let vectorcraft_brush::BrushKind::Scatter(scatter) = &brush.kind else { return true };
+        let width = *widths.entry(Arc::as_ptr(&brush)).or_insert_with(|| vectorcraft_brush::scatter_art_width_in(&doc, scatter));
+        width.is_some_and(|width| vectorcraft_brush::scatter_places_copy(&brush, width, path, &stroke))
+    };
+    let mut layers = doc.layers.clone();
+    for layer in &mut layers {
+        take_off(layer, &mut draws);
+    }
+    if layers.iter().zip(&doc.layers).all(|(a, b)| Arc::ptr_eq(a, b)) {
+        return doc;
+    }
+    let mut out = doc.into_owned();
+    out.layers = layers;
     Cow::Owned(out)
 }
 
@@ -1449,7 +1514,7 @@ pub(super) fn shaded_faces_warnings(doc: &Document, areas: Option<&[craft_geom::
         return vec![];
     }
     let placed = with_placed_as_groups(doc, held.hidden);
-    let doc = &*if held.weightless_brushes { placed } else { without_weightless_brushes(placed) };
+    let doc = &*if held.weightless_brushes { placed } else { without_stampless_brushes(without_weightless_brushes(placed)) };
     // Finding the art over the regions measures every object, so a document without such an effect skips it.
     if !holds_rendered_effects(doc) {
         return vec![];
@@ -1794,11 +1859,12 @@ fn held_art_over(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt, el
 /// group outside its clipping path do not count. Neither do the effects of a member that its group draws outside the
 /// area, unless an effect of the group reads the members together ([`MembersElsewhere::EffectsOff`]). Objects at 0%
 /// opacity do not count where `held` leaves them out ([`leave_out_clear_art`]). The art of a brush counts for the
-/// strokes that draw with it, which strokes at weight 0 do not in a picture ([`without_weightless_brushes`]). In a
-/// vector file the writer counts the brush art that strokes draw, so this check skips the document's own brushes except
-/// those whose art shows a placed document ([`without_own_brush_art`]). The art of a placed file counts as that of a
-/// group ([`with_placed_as_groups`]). The fill of an open path that the document setup leaves out does not count
-/// ([`Document::with_open_fills_hidden`]). `None` checks the whole document, and an empty list no art ([`Encoded::areas`]).
+/// strokes that draw with it, which strokes at weight 0 ([`without_weightless_brushes`]) and strokes too short for a stamp
+/// ([`without_stampless_brushes`]) do not in a picture. In a vector file the writer counts the brush art that strokes
+/// draw, so this check skips the document's own brushes except those whose art shows a placed document
+/// ([`without_own_brush_art`]). The art of a placed file counts as that of a group ([`with_placed_as_groups`]). The fill
+/// of an open path that the document setup leaves out does not count ([`Document::with_open_fills_hidden`]). `None`
+/// checks the whole document, and an empty list no art ([`Encoded::areas`]).
 ///
 /// [`leaves_drawn_effect_incomplete`]: vectorcraft_render::effects::leaves_drawn_effect_incomplete
 pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom::Rect]>, held: HeldArt, warnings: &mut Vec<String>) {
@@ -1812,7 +1878,7 @@ pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom
         let doc = &*doc.with_open_fills_hidden();
         let doc = &*if held.weightless_brushes { without_own_brush_art(doc) } else { Cow::Borrowed(doc) };
         let placed = with_placed_as_groups(doc, held.hidden);
-        let mut scoped = if held.weightless_brushes { placed } else { without_weightless_brushes(placed) };
+        let mut scoped = if held.weightless_brushes { placed } else { without_stampless_brushes(without_weightless_brushes(placed)) };
         if !held.clear {
             scoped = with_clear_art_of_instances(scoped);
         }

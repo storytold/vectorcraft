@@ -268,10 +268,10 @@ fn a_picture_does_not_tell_of_an_incomplete_brush_that_draws_nothing() {
     }
 }
 
-/// A scatter brush draws no stamp on a stroke of 1 pt, so an incomplete effect in its art does not count in a vector file,
-/// also when the document places another one. It counts on a longer stroke.
+/// A scatter brush draws no stamp on a stroke of 1 pt, so an incomplete effect in its art does not count, also when the
+/// document places another one. It counts on a longer stroke and in a group whose effect makes the stroke longer.
 #[test]
-fn a_vector_file_does_not_tell_of_a_brush_that_its_stroke_is_too_short_to_draw() {
+fn an_export_does_not_tell_of_a_brush_that_its_stroke_is_too_short_to_draw() {
     use craft_geom::{Rect, shapes};
     use vectorcraft_brush::{Brush, BrushKind, Scatter};
 
@@ -296,11 +296,25 @@ fn a_vector_file_does_not_tell_of_a_brush_that_its_stroke_is_too_short_to_draw()
             Ok(())
         })
         .unwrap();
-        for params in
-            [json!({"format": "svg", "artboard": 0}), json!({"format": "eps", "useArtboards": true}), json!({"format": "dxf", "useArtboards": true})]
-        {
+        for params in [
+            json!({"format": "png", "artboard": 0}),
+            json!({"format": "svg", "artboard": 0}),
+            json!({"format": "eps", "useArtboards": true}),
+            json!({"format": "dxf", "useArtboards": true}),
+        ] {
             assert_eq!(warnings_of(&mut s, "document.export", &params), want, "{length} pt, {params}");
         }
+        let printed = json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true}}});
+        assert_eq!(warnings_of(&mut s, "file.print", &printed), want, "{length} pt, printed as a bitmap");
+
+        let group = NodeId(s.execute("object.group", &json!({"ids": [line.0]})).unwrap()["id"].as_u64().unwrap());
+        s.edit("Set Up", |d, _| {
+            d.node_mut(group).unwrap().appearance.effects =
+                vec![Effect { id: "distort.transform".into(), params: json!({"scaleH": 400}), visible: true }];
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(warnings(&mut s), 1, "{length} pt, in a group that scales it");
     }
 }
 

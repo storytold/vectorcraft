@@ -35,6 +35,7 @@ use vectorcraft_color::{Color, Paint, Swatch, SwatchGroup};
 
 use crate::inline::InlineSizes;
 use crate::source_icc::{InkSource, note_inks, watch_inks};
+use crate::swatches::walk_with_masks_once;
 use crate::symbol_nine_slice::{keeps_slices, shown_symbols};
 use crate::{
     Appearance, AppearanceItem, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, PatternDef, PlacementOptions, Shared, Symbol,
@@ -600,6 +601,14 @@ fn walk_all<'a>(n: &'a Node, f: &mut impl FnMut(&'a Node)) {
     }
 }
 
+/// Whether `n` or a descendant is a placed document, opacity-mask art included. `masks` holds the masks visited, for one
+/// search over trees that all stay in memory: objects can share a mask, which is visited once.
+fn holds_placed(n: &Node, masks: &mut HashSet<*const Node>) -> bool {
+    let mut hit = false;
+    walk_with_masks_once(n, masks, &mut |c| hit |= matches!(c.kind, NodeKind::PlacedDocument(_)));
+    hit
+}
+
 /// The roots of `d`'s art: layers, symbol definitions, graph designs, pattern swatches and
 /// [`Document::mounted_art`].
 pub(crate) fn roots(d: &Document) -> impl Iterator<Item = &Arc<Node>> {
@@ -636,9 +645,8 @@ impl Document {
 
     /// Does the document hold a placed document anywhere?
     pub fn has_placed(&self) -> bool {
-        let mut any = false;
-        self.visit_placed(|_, _| any = true);
-        any
+        let mut masks = HashSet::new();
+        roots(self).any(|root| holds_placed(root, &mut masks))
     }
 
     /// Every placed document (those in the art they show too) replaced by a plain group of that
@@ -675,9 +683,7 @@ impl Document {
     /// [`Self::placed_as_groups`], or with `awaiting` [`Self::placed_as_groups_awaiting_faces`].
     fn groups_for_placed(&mut self, awaiting: bool) {
         fn holds(n: &Node) -> bool {
-            let mut hit = false;
-            walk_all(n, &mut |c| hit |= matches!(c.kind, NodeKind::PlacedDocument(_)));
-            hit
+            holds_placed(n, &mut HashSet::new())
         }
         /// Does `n`, in a clipping path or not, hold a placed document that is replaced by its art?
         fn shows(n: &Node, clipping: bool) -> bool {
@@ -5181,10 +5187,16 @@ impl Document {
     ) -> (Cow<'_, Document>, bool) {
         let mut placements = Vec::new();
         let mut seen = BTreeSet::new();
+        // Objects can share an opacity mask, whose art is searched once.
+        let mut masks = HashSet::new();
         // The layers are the first roots.
         for (i, root) in roots(self).enumerate() {
             let wanted = keys.filter(|_| i < self.layers.len());
-            walk_all(root, &mut |n| {
+            if i == self.layers.len() {
+                // `keys` leaves out placements in the masks of the layers that count in the other roots.
+                masks.clear();
+            }
+            walk_with_masks_once(root, &mut masks, &mut |n| {
                 if let NodeKind::PlacedDocument(p) = &n.kind
                     && wanted.is_none_or(|keys| keys.contains(&p.key))
                     && seen.insert(p.key.clone())
@@ -6293,6 +6305,27 @@ pub(crate) mod tests {
             height: 40.0,
             xf: Affine::translate((10.0, 10.0)),
             placement: Default::default(),
+        }
+    }
+
+    /// Each of the 64 levels has two objects that share the mask of the level below. A search that visits a mask for each
+    /// object that uses it does not end.
+    #[test]
+    fn the_search_for_placed_documents_visits_a_shared_mask_once() {
+        for holds in [false, true] {
+            let inner = if holds { Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(placed("deep")))) } else { Node::group(NodeId(0), vec![]) };
+            let mut art = inner;
+            for _ in 0..64 {
+                let mask = crate::OpacityMask::new(art, true);
+                let masked = || Arc::new(Node::group(NodeId(0), vec![]).with_mask(Some(Box::new(mask.clone()))));
+                art = Node::group(NodeId(0), vec![masked(), masked()]);
+            }
+            let mut doc = Document::new(100.0, 100.0);
+            doc.layers.push(Arc::new(art));
+            assert_eq!(doc.has_placed(), holds);
+            if !holds {
+                assert!(matches!(doc.with_placed_art(), Cow::Borrowed(_)));
+            }
         }
     }
 
