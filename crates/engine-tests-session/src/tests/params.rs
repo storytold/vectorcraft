@@ -71,6 +71,25 @@ fn an_unknown_key_is_named_with_the_nearest_accepted_one() {
     assert!(check_keys("x", "{a, …as file.new}", &json!({"b": 1})).is_err());
 }
 
+/// The commands that save print settings take the paper that the journal records with them, on their own and as a
+/// step of a batch. A misspelled key beside it is refused, and so is the paper in a command that records none.
+#[test]
+fn only_the_commands_that_record_a_paper_take_it() {
+    let paper = json!({"media": "a4", "width": 595.0, "height": 842.0});
+    for (id, key, value) in [("print.setup", "settings", json!({"copies": 3})), ("print.tiling.set", "origin", json!([10, 10]))] {
+        let step = json!({key: value, "recordedPaper": paper});
+        check_params(id, &step).unwrap_or_else(|e| panic!("{id}: {e}"));
+        let batch = json!({"commands": [{"command": id, "params": step}]});
+        check_params("command.batch", &batch).unwrap_or_else(|e| panic!("{id} in a batch: {e}"));
+        let misspelled = refusal(id, json!({key: value, "recordedPaper": paper, "recordedPapers": paper}));
+        assert!(misspelled.starts_with("unknown parameter `recordedPapers`"), "{id}: {misspelled}");
+    }
+    for id in ["print.preview", "file.print"] {
+        let refused = refusal(id, json!({"recordedPaper": paper}));
+        assert!(refused.starts_with("unknown parameter `recordedPaper`"), "{id}: {refused}");
+    }
+}
+
 /// Params that are neither an object nor null are refused with the kind of value they are, also for a command
 /// whose keys aren't checked and one whose switch is checked first.
 #[test]

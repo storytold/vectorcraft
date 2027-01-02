@@ -28089,7 +28089,7 @@ bleed, composite, separations or In-RIP Separations output, graphics and colour 
 (`media`, `width`, `height`) is also kept in the preferences: File › Print opens and the print commands start on it for a document with no print
 settings of its own, such as a new document or an opened PDF or SVG. With none kept, that document is on the
 paper of the system's region: Letter in such regions as the United States, Canada and Mexico, and A4 elsewhere. A headless server keeps the paper only until it ends. A recorded `print.setup`
-or `print.tiling.set` step that takes its paper from the preferences or the region plays back on that same paper. `print.preview
+or `print.tiling.set` step that takes its paper from the preferences or the region plays back on that same paper. Its journal entry holds that paper as `recordedPaper`. Outside a replay both commands accept the key and start on the paper of the preferences or the region. `print.preview
 {settings?, format?}` lays the job out without printing. It reports `pages` and one copy's `sheets`, each with its page size,
 scale, the `transform` from the document onto the page (pt, y down), the document `area` it prints, its `trim` box on the page
 and, with copies per sheet, each copy's artboard on the page (`copies`) and its offset from the first copy in page
