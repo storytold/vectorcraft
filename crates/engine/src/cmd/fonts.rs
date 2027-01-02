@@ -672,15 +672,20 @@ pub(super) fn exported_art(
     omit_pattern_tiles: bool,
     makes_image: &dyn Fn(&Node) -> bool,
 ) -> PrintedArt {
-    let mut walk = Printed::new(d);
-    walk.fallbacks = Some(PrintedFallbacks::default());
-    walk.images = Some(BTreeMap::new());
-    walk.hidden = hidden;
+    let mut walk = Printed::for_export(d, hidden, makes_image);
     walk.omit_masks = omit_masks;
     walk.omit_pattern_tiles = omit_pattern_tiles;
-    walk.makes_image = Some(makes_image);
     walk.children(&d.layers, areas.map(PrintAreas::Sheet).as_ref());
     walk.into_art()
+}
+
+/// The patterns that a raster export of `areas` draws as tiles.
+pub(super) fn tiled_patterns(d: &Document, areas: Option<&[Rect]>) -> HashSet<String> {
+    let makes_image = |_: &Node| false;
+    let mut walk = Printed::for_export(d, HiddenArtwork::Omitted, &makes_image);
+    walk.tile_depth = Some(0);
+    walk.children(&d.layers, areas.map(PrintAreas::Sheet).as_ref());
+    walk.patterns.into_iter().map(|(name, _)| name).collect()
 }
 
 pub(super) struct PrintedArt {
@@ -1123,9 +1128,9 @@ impl PaintArt<'_> {
 /// What the walk of a resource's art depends on besides the art: whether it paints, whether it
 /// only shapes a mask, whether it is in a raster effect, whether overprinting images are omitted,
 /// whether it only shapes a clipping region, which images draw their pixels, whether its strokes
-/// count without their brushes, whether its brushes alone count, and what becomes of the inline
-/// graphics in it.
-type WalkState = (bool, bool, bool, bool, bool, ImagePixels, bool, bool, InlineArt);
+/// count without their brushes, whether its brushes alone count, what becomes of the inline
+/// graphics in it, and the tile depth when counted.
+type WalkState = (bool, bool, bool, bool, bool, ImagePixels, bool, bool, InlineArt, Option<u32>);
 
 /// [`Printed::in_effect`] and [`Printed::skip_overprints`] around an object.
 #[derive(Clone, Copy, Default)]
@@ -1219,6 +1224,8 @@ struct Printed<'a> {
     /// The symbols and patterns whose art was walked.
     symbols: BTreeSet<(String, WalkState)>,
     patterns: BTreeSet<(String, WalkState)>,
+    /// The number of tiles around the art being walked, or `None` when tiles are not counted.
+    tile_depth: Option<u32>,
     /// The symbols walked as the instances with overrides draw them, with those overrides and the
     /// color a Repeater gives the instance.
     overridden: BTreeSet<(String, String, WalkState)>,
@@ -1563,6 +1570,15 @@ impl<'a> Printed<'a> {
         Self::for_layers(d, &d.layers)
     }
 
+    fn for_export(d: &'a Document, hidden: HiddenArtwork, makes_image: &'a dyn Fn(&Node) -> bool) -> Self {
+        let mut walk = Self::new(d);
+        walk.fallbacks = Some(PrintedFallbacks::default());
+        walk.images = Some(BTreeMap::new());
+        walk.hidden = hidden;
+        walk.makes_image = Some(makes_image);
+        walk
+    }
+
     /// A walk of `layers` using the resources of `d`.
     fn for_layers(d: &'a Document, layers: &'a [Arc<Node>]) -> Self {
         let boxes = d.symbol_boxes();
@@ -1591,6 +1607,7 @@ impl<'a> Printed<'a> {
             drawn: None,
             symbols: BTreeSet::new(),
             patterns: BTreeSet::new(),
+            tile_depth: None,
             overridden: BTreeSet::new(),
             preflight: None,
             check_ruby: false,
@@ -1671,6 +1688,7 @@ impl<'a> Printed<'a> {
             self.unbrushed,
             self.brushes_only.is_some(),
             self.inline_art,
+            self.tile_depth,
         )
     }
 
@@ -2744,14 +2762,19 @@ impl<'a> Printed<'a> {
         if pixels == ImagePixels::InPatterns {
             self.pixels = ImagePixels::All;
         }
-        let patterns = if self.omit_pattern_tiles && !self.in_effect { &[][..] } else { paint.patterns.as_slice() };
+        let tile_depth = self.tile_depth;
+        let tiles_omitted = self.omit_pattern_tiles && !self.in_effect;
+        let depth_limit = tile_depth.is_some_and(|depth| depth >= vectorcraft_doc::pattern::MAX_TILE_DEPTH);
+        let patterns = if tiles_omitted || depth_limit { &[][..] } else { paint.patterns.as_slice() };
         for &name in patterns {
             if self.patterns.insert((name.to_string(), self.state()))
                 && let Some(p) = d.pattern(name)
             {
+                self.tile_depth = tile_depth.map(|depth| depth + 1);
                 for art in &p.art {
                     self.resource_art(art, false);
                 }
+                self.tile_depth = tile_depth;
             }
         }
         // The symbols on the faces of 3D effects. The PDF writer omits none of their images.

@@ -5,10 +5,8 @@
 
 use craft_geom::Rect;
 use vectorcraft_doc::{Document, Node, NodeKind, PatternDef};
-use vectorcraft_render::effects::drawn_patterns;
 
-use super::HiddenArtwork;
-use crate::cmd::fonts::{SharedArt, exported_art};
+use crate::cmd::fonts::tiled_patterns;
 
 /// A raster export drew a pattern fill without some repeats of the art outside its tile.
 pub(crate) const PATTERN_REPEATS_LEFT_OUT: &str = "a pattern fill is drawn without some repeats of its art: effects, symbols or brushes draw that art so far outside the small tile that all of its repeats would exceed the limit; move the art closer to the tile or make the tile larger";
@@ -28,15 +26,13 @@ pub(crate) fn repeats_left_out_warning(doc: &Document, areas: Option<&[Rect]>) -
     if suspects.is_empty() {
         return None;
     }
-    // Measure patterns that show and are drawn as tiles.
-    let tiled = drawn_patterns(&mounted, true);
-    let unshown = exported_art(&mounted, areas, HiddenArtwork::Omitted, false, false, &|_| false).objects.unshown;
+    let tiled = tiled_patterns(&mounted, areas);
     let symbols = mounted.symbol_boxes();
     let leaves_out = |def: &&PatternDef| {
         let shown: Vec<&Node> = def.art.iter().map(|a| &**a).filter(|a| a.visible).collect();
         def.leaves_out_painted(&vectorcraft_render::painted_art_boxes(&symbols, &shown))
     };
-    let mut shown = suspects.iter().copied().filter(|def| tiled.contains(&def.name) && !unshown.contains(&SharedArt::Pattern(def.name.clone())));
+    let mut shown = suspects.into_iter().filter(|def| tiled.contains(&def.name));
     shown.find(leaves_out).map(|_| PATTERN_REPEATS_LEFT_OUT)
 }
 
@@ -186,6 +182,31 @@ mod tests {
         let (doc, _) = shadowed_tile_fill(FAR);
         assert_eq!(repeats_left_out_warning(&doc, Some(&[Rect::new(0.0, 0.0, 8.0, 50.0)])), None, "beside the object");
         assert_eq!(repeats_left_out_warning(&doc, Some(&[Rect::new(0.0, 0.0, 15.0, 50.0)])), Some(PATTERN_REPEATS_LEFT_OUT), "over its edge");
+
+        let (mut doc, id) = shadowed_tile_fill(FAR);
+        let mut outside = doc.node(id).unwrap().clone();
+        outside.id = doc.alloc_id();
+        outside.transform(Affine::translate((25.0, 0.0)), false);
+        doc.insert(Some(doc.layers[0].id), 1, outside).unwrap();
+        nest(&mut doc, id, MAX_TILE_DEPTH);
+        let area = Rect::new(0.0, 0.0, 30.0, 50.0);
+        assert_eq!(repeats_left_out_warning(&doc, Some(&[area])), None, "only the stand-in shows in the area");
+        assert_eq!(repeats_left_out_warning(&doc, None), Some(PATTERN_REPEATS_LEFT_OUT), "the direct fill shows in the whole document");
+    }
+
+    #[test]
+    fn a_fill_in_a_placed_document_warns() {
+        use crate::tests_links::{Folder, place, session, write};
+
+        let dir = Folder::new("placed-pattern-repeats");
+        let path = dir.file("tile.vectorcraft");
+        let (file, _) = shadowed_tile_fill(FAR);
+        write(&path, &vectorcraft_format::save_file(&file));
+        let mut s = session();
+        place(&mut s, &path);
+        let doc = &s.doc().unwrap().doc;
+        let page = Rect::new(0.0, 0.0, 400.0, 300.0);
+        assert_eq!(repeats_left_out_warning(doc, Some(&[page])), Some(PATTERN_REPEATS_LEFT_OUT));
     }
 
     /// Each raster file gives the warning once. A fill with all of its repeats, and one on a hidden

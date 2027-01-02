@@ -816,12 +816,12 @@ fn shows_member(n: &Node) -> bool {
     n.visible && n.children().is_none_or(|ch| ch.iter().any(|c| shows_member(c)))
 }
 
-/// Whether `fx` can paint past what it paints around: not Inner Glow or Feather, which paint
-/// inside it, nor a Drop Shadow or Outer Glow at 0% opacity, which paints nothing.
-fn reaches(fx: &RasterFx) -> bool {
+/// Whether `fx` extends the bounds. Inner Glow and Feather stay inside the paint. Room includes
+/// the space for a Drop Shadow or Outer Glow at 0% opacity.
+fn reaches(fx: &RasterFx, blurs: BlurReach) -> bool {
     match fx {
         RasterFx::InnerGlow { .. } | RasterFx::Feather { .. } => false,
-        RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } => *opacity > 0.0,
+        RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } => matches!(blurs, BlurReach::Room) || *opacity > 0.0,
         _ => true,
     }
 }
@@ -865,7 +865,7 @@ fn item_raster(n: &Node, item: &AppearanceItem) -> Vec<RasterFx> {
 }
 
 /// See [`OwnRaster`].
-fn own_raster(n: &Node) -> OwnRaster {
+fn own_raster(n: &Node, blurs: BlurReach) -> OwnRaster {
     let items = n
         .appearance
         .items
@@ -876,7 +876,7 @@ fn own_raster(n: &Node) -> OwnRaster {
         // A fill or stroke at 0% opacity and a stroke of no weight give shadows, glows, blurs and pixel
         // filters nothing to work on; a white Rasterize and an SVG filter can still paint.
         .filter(|(_, i, fx)| (i.opacity() > 0.0 && paints(i)) || !fx.iter().all(needs_paint))
-        .filter(|(_, _, fx)| fx.iter().any(reaches))
+        .filter(|(_, _, fx)| fx.iter().any(|fx| reaches(fx, blurs)))
         .map(|(j, _, fx)| (j, fx))
         .collect();
     OwnRaster { items, object: raster_effects_of(&n.appearance.effects, n.id.0) }
@@ -1463,7 +1463,7 @@ impl RasterBounds {
 /// clipping mask. `blurs` says how far the blurs in it reach.
 fn spread_stack(fx: &[RasterFx], r: RasterBounds, clip: Option<RasterBounds>, a: Affine, ppi: f64, blurs: BlurReach) -> RasterBounds {
     let spread = |(s, clip): (RasterBounds, Option<RasterBounds>), fx: &RasterFx| {
-        if fx.is_below() && !reaches(fx) && !matches!(blurs, BlurReach::Room) {
+        if fx.is_below() && !reaches(fx, blurs) {
             // It paints nothing, and still gives the next ones more room.
             return (RasterBounds { extent: s.grown_extent(fx, ppi), ..s }, clip);
         }
@@ -2301,7 +2301,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if leaf && let Some(placed) = self.staged_paint(n, a) {
             return Painted { bounds: placed, raster: true };
         }
-        let own = own_raster(self.ran(n).as_deref().unwrap_or(n));
+        let own = own_raster(self.ran(n).as_deref().unwrap_or(n), self.blurs);
         let content = self.paint_before_stack(n, a, own_box, measure, &own, whole || !own.object.is_empty());
         let page_box = |c: &Node| self.bounds_in(c, Affine::IDENTITY);
         let on_page = || self.paint_before_stack(n, Affine::IDENTITY, &mut || page_box(n), &page_box, &own, true).bounds;
@@ -3679,7 +3679,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => *rule,
             _ => return None,
         };
-        let raster = own_raster(n);
+        let raster = own_raster(n, self.blurs);
         let object = drawn_rasterize(&raster.object);
         // An image of separate objects, such as copies, is cut to the outline of all of them, where one
         // that overlaps another does not cancel it out.
@@ -4024,7 +4024,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return false;
         }
         // An instance's fill or stroke without paint passes its effects on too.
-        let own_reaches = |n: &Node| self.measures_dot_room(n) || own_raster(n).iter().any(reaches);
+        let own_reaches = |n: &Node| self.measures_dot_room(n) || own_raster(n, self.blurs).iter().any(|fx| reaches(fx, self.blurs));
         let own = || own_reaches(n) || has_instance_row_raster(n);
         let in_frame = || n.type_path_shape().is_some_and(|frame| own_reaches(&frame));
         let in_art = || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.art_has_raster_reach(n, symbol));
@@ -4069,7 +4069,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
 
         self.symbol_check(symbol, SymbolCheck::PagePaint, || {
             let paints_on_page = |c: &Node| {
-                own_raster(c).iter().any(|fx| match fx {
+                own_raster(c, self.blurs).iter().any(|fx| match fx {
                     RasterFx::Rasterize(_) => true,
                     RasterFx::Pixel(px) => !px.needs_paint(),
                     _ => false,
@@ -4761,8 +4761,11 @@ mod tests {
             (vec![blur, imaged, doubled.clone()], square.inflate(5.0, 5.0), 60.0),
             (vec![clipped, doubled], square.inflate(5.0, 5.0), 60.0),
         ];
+        let mut fill_shadow = with_effects(vec![]);
+        let transparent_shadow = ("stylize.dropShadow", serde_json::json!({"x": 30, "y": 0, "blur": 0, "opacity": 0}));
+        fill_shadow.appearance.fill_mut().unwrap().effects.push(make_effect(transparent_shadow));
         let paths = rows.into_iter().map(|(effects, art, room)| (with_effects(effects), art, room));
-        for (n, art, room) in paths.chain([(instance, square.inflate(5.0, 5.0), 12.0)]) {
+        for (n, art, room) in paths.chain([(fill_shadow, square, 30.0), (instance, square.inflate(5.0, 5.0), 12.0)]) {
             for n in [n.clone(), Node::group(NodeId(901), vec![Arc::new(n)])] {
                 let boxes = art_and_painted_bounds(&symbols, &brushes, &n);
                 for (found, expected) in [(boxes.art, art), (boxes.painted, art.inflate(room, room))] {
