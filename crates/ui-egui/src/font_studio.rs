@@ -79,6 +79,43 @@ struct RevealAttempt {
     settles_at: f64,
 }
 
+/// The last scroll of the Create Font body to a result, a message, a letter or a focused control.
+#[derive(Clone, Copy, Debug, Default)]
+struct BodyScroll {
+    /// The latest time at which the animation of the scroll in progress ends, by egui's clock; `None` while no scroll is
+    /// in progress.
+    ends_at: Option<f64>,
+}
+
+impl BodyScroll {
+    /// Scrolls the body `ui` to `rect`, as [`egui::Ui::scroll_to_rect`] does. Without `align`, a body that shows `rect`,
+    /// or is filled by it, stays and no scroll starts.
+    fn start(&mut self, ui: &egui::Ui, rect: egui::Rect, align: Option<egui::Align>) {
+        ui.scroll_to_rect(rect, align);
+        let view = ui.clip_rect();
+        if align.is_some() || (rect.top() < view.top()) != (rect.bottom() > view.bottom()) {
+            self.ends_at = Some(ui.input(|input| input.time) + f64::from(ui.style().scroll_animation.duration.max));
+        }
+    }
+
+    /// Whether the scroll started in this frame or can still move the body after this frame.
+    fn running(self) -> bool {
+        self.ends_at.is_some()
+    }
+
+    /// Ends the scroll once the body of `ui` is laid out in a frame after the animation's end. egui lays that frame out at
+    /// the offset before the last step, so the scroll is in progress until then, however late the frame is drawn.
+    fn end_frame(&mut self, ui: &egui::Ui) {
+        let Some(ends_at) = self.ends_at else { return };
+        let now = ui.input(|input| input.time);
+        if now > ends_at {
+            self.ends_at = None;
+        } else {
+            ui.ctx().request_repaint_after_secs((ends_at - now) as f32);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PaletteColors {
     revision: u64,
@@ -146,6 +183,9 @@ pub(crate) struct Studio {
     /// The control that took the focus, while the body scrolls it into view.
     #[serde(skip)]
     reveal: Option<FocusReveal>,
+    /// The body's last scroll, which a new message can take the place of.
+    #[serde(skip)]
+    body_scroll: BodyScroll,
     /// The last measured dialog width needed by the body's widest row.
     #[serde(skip)]
     min_dialog_width: f32,
@@ -1675,14 +1715,16 @@ fn show_error_text(ui: &mut egui::Ui, text: String) -> egui::Response {
 
 /// Scrolls the Create Font body `ui` to the control that took the focus, starting the frame after the focus moved. While
 /// a pointer button is down the scroll waits, so the control under the pointer stays there until the release.
-/// `pending` tracks the control until its full bounds are visible, including when an inner list scrolls it into view. A control on the
-/// body's layer belongs to the body when its visible bounds lie inside the body's clip or it is fully clipped. The
-/// body stops after one scroll if the control exceeds the viewport on either axis, or after an animation ends with
-/// no change in the control's full or visible bounds. Only the painted pass updates `pending` and scrolls.
-fn reveal_focused(ui: &mut egui::Ui, pending: &mut Option<FocusReveal>) {
+/// `studio.reveal` tracks the control until its full bounds are visible, including when an inner list scrolls it into
+/// view. A control on the body's layer belongs to the body when its visible bounds lie inside the body's clip or it is
+/// fully clipped. The body stops after one scroll if the control exceeds the viewport on either axis, or after an
+/// animation ends with no change in the control's full or visible bounds. Only the painted pass updates
+/// `studio.reveal` and scrolls.
+fn reveal_focused(ui: &mut egui::Ui, studio: &mut Studio) {
     if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
         return;
     }
+    let Studio { reveal: pending, body_scroll, .. } = studio;
     let ctx = ui.ctx().clone();
     let focused = ctx.memory(|memory| memory.focused()).and_then(|id| ctx.read_response(id));
     let Some(control) = focused.filter(|control| {
@@ -1724,7 +1766,7 @@ fn reveal_focused(ui: &mut egui::Ui, pending: &mut Option<FocusReveal>) {
         }
         return;
     }
-    ui.scroll_to_rect(rect, None);
+    body_scroll.start(ui, rect, None);
     if rect.width() > ui.clip_rect().width() || rect.height() > ui.clip_rect().height() {
         *pending = None;
     } else {
@@ -2325,7 +2367,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         picks_folders,
         #[cfg(not(target_arch = "wasm32"))]
         install,
-        revealed: false,
+        new_message: None,
         asked: window::Asked::default(),
     };
     // The settings scroll inside the dialog, so a control that takes the focus scrolls into view.
@@ -3820,7 +3862,7 @@ mod tests {
                 if let Some(ch) = list.show(ui, &mut studio.reveal) {
                     asked.set(Some(ch));
                 }
-                reveal_focused(ui, &mut studio.reveal);
+                reveal_focused(ui, studio);
             });
         });
         panel.room(egui::vec2(640., 600.)).frame();
@@ -5913,7 +5955,7 @@ mod tests {
                     let control = ui.interact(rect, id, egui::Sense::click());
                     control.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, LABEL));
                     ui.set_clip_rect(body_clip);
-                    reveal_focused(ui, &mut app.ui.font_studio.as_mut().unwrap().reveal);
+                    reveal_focused(ui, app.ui.font_studio.as_mut().unwrap());
                 });
             });
             panel.key(egui::Key::Tab, egui::Modifiers::NONE);
@@ -5969,7 +6011,7 @@ mod tests {
                     assert!(!ui.min_rect().intersects(row.rect), "the focused row starts beyond the body layout");
                     assert!(!row.interact_rect.is_positive(), "the inner list hides the entire row");
                 }
-                reveal_focused(ui, &mut app.ui.font_studio.as_mut().unwrap().reveal);
+                reveal_focused(ui, app.ui.font_studio.as_mut().unwrap());
             });
         });
         panel.key(egui::Key::End, egui::Modifiers::NONE);
@@ -5977,6 +6019,64 @@ mod tests {
         panel.frame();
         assert!(panel.focused(LABEL), "the last row keeps keyboard focus");
         assert!(focused_shows_whole(&panel), "the inner list and the body reveal the whole row");
+        let scroll = panel.app().ui.font_studio.as_ref().unwrap().body_scroll;
+        assert!(scroll.ends_at.is_some(), "a message that appears next knows of the body's scroll");
+    }
+
+    /// A scroll of the body runs from the frame that starts it through the first frame after its animation ends, which
+    /// egui lays out before the last step, also where the animation is off. A target without an alignment that the body
+    /// shows, or that fills it, starts no scroll.
+    #[test]
+    fn a_body_scroll_runs_until_its_animation_ends() {
+        use std::{cell::Cell, rc::Rc};
+
+        use crate::tests::panel_harness::Panel;
+
+        // The distances from the top of the view to the target's top and from the view's bottom to the target's bottom.
+        let rows = [
+            ("in the view", 10., -10., None, false),
+            ("as high as the view", 0., 0., None, false),
+            ("past both edges", -10., 10., None, false),
+            ("past the top", -10., -10., None, true),
+            ("past the bottom", 10., 10., None, true),
+            ("in the view, aligned", 10., -10., Some(egui::Align::Min), true),
+        ];
+        let app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let (start, running) = (Rc::new(Cell::new(false)), Rc::new(Cell::new([false; 6])));
+        let (asked, seen) = (Rc::clone(&start), Rc::clone(&running));
+        let mut scrolls = [BodyScroll::default(); 6];
+        let mut panel = Panel::showing(app, move |_, ui| {
+            let view = ui.clip_rect();
+            if asked.take() {
+                for (scroll, (_, top, bottom, align, _)) in scrolls.iter_mut().zip(rows) {
+                    let target = egui::Rect::from_x_y_ranges(view.x_range(), view.top() + top..=view.bottom() + bottom);
+                    scroll.start(ui, target, align);
+                }
+            }
+            seen.set(scrolls.map(BodyScroll::running));
+            for scroll in &mut scrolls {
+                scroll.end_frame(ui);
+            }
+        });
+        assert_eq!(running.get(), [false; 6], "no scroll runs before the first one starts");
+        let expected = rows.map(|(.., runs)| runs);
+        for (animation, in_progress) in [(egui::style::ScrollAnimation::duration(0.3), true), (egui::style::ScrollAnimation::none(), false)] {
+            panel.ctx().global_style_mut(|style| style.scroll_animation = animation);
+            start.set(true);
+            panel.frame();
+            assert_eq!(running.get(), expected, "the frame that starts the scrolls: {:?}", rows.map(|(name, ..)| name));
+            if in_progress {
+                panel.advance(0.1);
+                panel.frame();
+                assert_eq!(running.get(), expected, "a tenth of a second later: {:?}", rows.map(|(name, ..)| name));
+            }
+            panel.advance(1.);
+            panel.frame();
+            assert_eq!(running.get(), expected, "the first frame after the animation: {:?}", rows.map(|(name, ..)| name));
+            panel.advance(0.1);
+            panel.frame();
+            assert_eq!(running.get(), [false; 6], "the frame after that");
+        }
     }
 
     /// A sizing pass and a measuring pass leave a pending focus reveal for the painted pass, which scrolls the control
@@ -5998,21 +6098,21 @@ mod tests {
                 control.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, LABEL));
                 ui.add_space(60.);
 
-                let pending = &mut app.ui.font_studio.as_mut().unwrap().reveal;
-                if control.has_focus() && !control.gained_focus() && pending.as_ref().is_some_and(|reveal| reveal.last_attempt.is_none()) {
+                let studio = app.ui.font_studio.as_mut().unwrap();
+                if control.has_focus() && !control.gained_focus() && studio.reveal.as_ref().is_some_and(|reveal| reveal.last_attempt.is_none()) {
                     assert!(control.interact_rect.bottom() < rect.bottom(), "the viewport clips the focused control");
                     let still_pending =
-                        |pending: &Option<FocusReveal>| pending.as_ref().is_some_and(|reveal| reveal.id == id && reveal.last_attempt.is_none());
+                        |studio: &Studio| studio.reveal.as_ref().is_some_and(|reveal| reveal.id == id && reveal.last_attempt.is_none());
                     let mut sizing = ui.new_child(egui::UiBuilder::new().sizing_pass().invisible());
                     sizing.expand_to_include_rect(rect);
-                    reveal_focused(&mut sizing, pending);
-                    assert!(still_pending(pending), "egui sizing leaves the reveal pending");
+                    reveal_focused(&mut sizing, studio);
+                    assert!(still_pending(studio), "egui sizing leaves the reveal pending");
 
                     let ctx = ui.ctx().clone();
-                    measure::run(&ctx, || reveal_focused(ui, pending));
-                    assert!(still_pending(pending), "craft measuring leaves the reveal pending");
+                    measure::run(&ctx, || reveal_focused(ui, studio));
+                    assert!(still_pending(studio), "craft measuring leaves the reveal pending");
                 }
-                reveal_focused(ui, pending);
+                reveal_focused(ui, studio);
             });
         });
         panel.key(egui::Key::Tab, egui::Modifiers::NONE);
