@@ -838,8 +838,8 @@ fn only_defines(n: XNode) -> bool {
 
 /// The elements that what may be drawn links to: those with `sheet_ids`, the ids that the style sheets name, and those
 /// that an element names which is in no definition or in one that such a link leads to. An `<a>` draws nothing of its
-/// target. As usvg reads links, a `<use>` or `<tref>` finds the first element with the `id` ([`first_ids`]), and any
-/// other link the last one that usvg keeps, also by its `xml:id` ([`depth::by_id`]). The art in a
+/// target. As usvg reads links, by an `id` or an `xml:id`, a `<use>` or `<tref>` finds the first element with the id
+/// ([`first_ids`]), and any other link the last one that usvg keeps ([`depth::by_id`]). The art in a
 /// pattern, mask, clip path or marker inherits from the elements around it, so what those pass on ([`inherited_ids`])
 /// counts too, also where the art sets its own. What a `<use>` shows inherits from the `<use>`.
 fn linked_elements(xml: &roxmltree::Document, sheet_ids: &[String]) -> HashSet<roxmltree::NodeId> {
