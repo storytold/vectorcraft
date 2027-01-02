@@ -685,12 +685,18 @@ pub(super) fn screenshot(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, St
 /// fails. `viewport` names the window to capture, as `ui.screenshot` takes it.
 fn old_window_capture(b: &mut dyn Backend, max: Option<u32>, viewport: Option<&str>) -> Result<ToolResult, String> {
     let dir = new_capture_folder(&std::env::temp_dir())?;
-    let tmp = dir.join("window.png").to_string_lossy().to_string();
-    let mut p = json!({"path": tmp});
-    if let Some(viewport) = viewport {
-        p["viewport"] = json!(viewport);
-    }
-    let captured = b.call("ui.screenshot", p).and_then(|r| Ok((std::fs::read(&tmp).map_err(|e| format!("read {tmp}: {e}"))?, r)));
+    let tmp = dir.join("window.png");
+    let params = || {
+        let path = tmp.to_str().ok_or_else(|| format!("{}: the path is not Unicode text", tmp.display()))?;
+        let mut p = json!({"path": path});
+        if let Some(viewport) = viewport {
+            p["viewport"] = json!(viewport);
+        }
+        Ok::<_, String>(p)
+    };
+    let captured = params()
+        .and_then(|p| b.call("ui.screenshot", p))
+        .and_then(|r| Ok((std::fs::read(&tmp).map_err(|e| format!("read {}: {e}", tmp.display()))?, r)));
     // Best effort: a folder that can't be removed holds only this capture, and on unix only its
     // owner can open it.
     let _ = std::fs::remove_dir_all(&dir);

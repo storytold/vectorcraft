@@ -3075,8 +3075,9 @@ pub(crate) fn clear_folder_failure(path: &Path) {
 /// the id it installed with, or why it didn't.
 fn retry_folder_file(s: &mut Session, file: &str) -> std::result::Result<String, String> {
     let path = Path::new(file);
-    let folder = path.parent().map(|f| f.display().to_string()).unwrap_or_default();
-    let of_folder = |last: &str| Path::new(last) == Path::new(&folder);
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let folder = parent.display().to_string();
+    let of_folder = |last: &str| Path::new(last) == parent;
     let before = last_folder().get().1.clone().filter(|(last, ..)| of_folder(last));
     let load = start_folder_files(s, &folder, Some(path), None);
     let report = s.finish_plugin_load(PluginLoad::Folder(load));

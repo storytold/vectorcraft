@@ -383,8 +383,9 @@
 //! `path-slash` also reads code that ships: a path of the file system whose `\` becomes `/` on every
 //! system, though only Windows writes `\` between names ([`path_slash`]).
 //!
-//! `lossy-check` also reads code that ships: a check whether a path may be read or written that is given the
-//! text of the path, which names another file when the path is not valid Unicode ([`lossy_check`]).
+//! `lossy-check` also reads code that ships: a check whether a path may be read or written, or a function of
+//! `std` that opens a file or makes a path, that is given the text of a path, which names another file when the
+//! path is not valid Unicode ([`lossy_check`]).
 //!
 //! `data-link` also reads code that ships: a link in SVG that is taken for a `data:` URL only when it
 //! starts with `data:` in that spelling ([`data_link`]).
@@ -1482,7 +1483,7 @@ impl Rule {
             }
             Rule::PathSlash => "replace the `\\` only where `cfg!(windows)`: on other systems it is a character of a file's name",
             Rule::LossyCheck => {
-                "give the check the path itself, as in `check_read(&path)`: the checks take a `Path` as well as a text. Keep `to_string_lossy` and `display` for messages and for what the user is shown"
+                "give the check or the function of `std` the path itself, as in `check_read(&path)`: they take a `Path` as well as a text. Where only text can be passed on, refuse the path with `to_str().ok_or(…)?`. Keep `to_string_lossy` and `display` for messages and for what the user is shown"
             }
             Rule::DataLink => {
                 "ask `vectorcraft_effects::dataurl::is_data_url`: letter case, spaces before the scheme, tabs and line breaks don't matter in a URL. If the program wrote the URL itself, say so in an allow comment"

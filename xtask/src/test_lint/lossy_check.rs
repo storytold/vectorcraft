@@ -1,22 +1,31 @@
-//! The `lossy-check` rule: a check of a path that is given the text of the path.
+//! The `lossy-check` rule: the text of a path that is checked, opened or made into a path again.
 //!
 //! `to_string_lossy()` and `display()` write `U+FFFD` for each part of a name that is not valid Unicode, so
 //! the text names another file, most often one that is not there. A check of that text is not about the file
-//! that the path opens.
+//! that the path opens, and a path made from it opens another file.
 //!
-//! In code that ships, the rule reports a call of one of [`CHECKS`] that is given such text: in the call,
-//! through the locals that hold it, or from a function or a closure of the file whose body is one
-//! expression. It also reports a `format!` with the text of a path among its values.
+//! In code that ships, the rule reports a call of one of [`CHECKS`], of a function of `std` that opens, changes
+//! or looks up a file, or of `Path::new` or `PathBuf::from`, when it is given such text: in the call, through the
+//! locals that hold it, or from a function, a closure or a method of the file whose body is one expression. It
+//! also reports a `format!` with the text of a path among its values.
 //!
-//! It does not find text that comes from a field, a parameter, an `if`, a `match`, another file, a method
-//! that returns it (`store.location()`) or a method that is passed as a value (`map(Path::to_string_lossy)`).
-//! The checks take every `AsRef<Path>`, which the `Cow<str>` of `to_string_lossy` is not, so a call with that
-//! value does not compile. The rule is for the texts that do.
+//! `to_str()` gives no text for such a path. A check whose argument a closure or a pattern takes from it
+//! (`path.to_str().is_some_and(|text| check_read(text).is_ok())`) is not made then, and is reported too.
+//! `to_str().ok_or(…)?` refuses the path with an error and is not reported.
+//!
+//! It does not find text that comes from a field, a parameter, an `if`, a `match`, another file or a method
+//! that is passed as a value (`map(Path::to_string_lossy)`), or the text that a function of the project with a
+//! `&str` opens. The checks take every `AsRef<Path>`, which the `Cow<str>` of `to_string_lossy` is not, so a
+//! call with that value does not compile. The rule is for the texts that do.
 
-use super::flow::{Callable, KEYWORDS, Source, Span, arguments, bare, callables, called, source, value_of, whole_call};
-use super::loops::shipped;
+use super::flow::{
+    Callable, KEYWORDS, Source, Span, arguments, bare, binding, block_expression, callables, called, is_method, name_before, path_start, receiver,
+    source, value_of, whole_call,
+};
+use super::loops::{is_word, shipped};
 use super::random_source::captured;
-use super::{File, Hit, Rule, calls_at, contains, is_assignment, matching, name_at, skip_ws, split_args};
+use super::thread_spawn::ends_with_word;
+use super::{File, Hit, Rule, calls_at, contains, enclosing_open, is_assignment, let_pattern_end, matching, name_at, skip_ws, split_args, words};
 
 /// The functions that check whether a path may be read or written. `resolve`, which finds the place that a
 /// path leads to, counts as `file_access::resolve`: other code has functions of that name.
@@ -27,28 +36,60 @@ const CHECKS: [&str; 8] =
 const TEXT_OF_PATH: [&str; 2] = ["to_string_lossy", "display"];
 
 /// The methods that give the same text as another type.
-const SAME_TEXT: [&str; 6] = [".as_ref()", ".as_str()", ".clone()", ".into_owned()", ".to_owned()", ".to_string()"];
+const SAME_TEXT: [&str; 7] = [".as_ref()", ".as_str()", ".clone()", ".into()", ".into_owned()", ".to_owned()", ".to_string()"];
+
+/// The functions of `std::fs` and its modules for one system that take two paths. The others take one.
+const TWO_PATHS: [&str; 7] = ["copy", "hard_link", "rename", "soft_link", "symlink", "symlink_dir", "symlink_file"];
 
 /// How many locals and functions the text is followed through.
 const STEPS: usize = 4;
 
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
-    let names = |list: &[&str]| list.iter().any(|name| contains(&file.m, name.as_bytes()));
-    if !names(&TEXT_OF_PATH) || !(names(&CHECKS) || contains(&file.m, b"file_access::resolve")) {
+    if !TEXT_OF_PATH.iter().chain(&["to_str"]).any(|name| contains(&file.m, name.as_bytes())) {
         return vec![];
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
     let code = Code { file, all: callables(&m), m: &m };
-    let is_check = |at: usize, name: &str| CHECKS.contains(&name) || name == "resolve" && m[..at].ends_with(b"file_access::");
     let mut hits = vec![];
-    for (at, name, _) in calls_at(&m, 0, m.len()).into_iter().filter(|(at, name, _)| is_check(*at, name)) {
-        let Some(made) = arguments(&m, at).into_iter().find_map(|argument| code.text_behind(argument, STEPS)) else { continue };
-        let note = format!("`{name}` is given the text of a path, which names another file when the path is not valid Unicode");
-        let mut hit = file.hit(at, Rule::LossyCheck, "", note);
+    for (at, name, method) in calls_at(&m, 0, m.len()) {
+        let check = CHECKS.contains(&name.as_str()) || name == "resolve" && m[..at].ends_with(b"file_access::");
+        let paths = if check { usize::MAX } else { opened_paths(&m, at, &name, method) };
+        // Most calls take no path.
+        let given = if paths == 0 { vec![] } else { arguments(&m, at) };
+        let lossy = given.iter().take(paths).find_map(|&argument| code.text_behind(argument, STEPS));
+        let partial = || given.iter().filter(|_| check).find_map(|&argument| code.text_or_none(argument));
+        let (made, why) = match lossy {
+            Some(made) => (made, "is given the text of a path, which names another file when the path is not valid Unicode"),
+            None => match partial() {
+                Some(made) => (made, "is given the text of `to_str()`, so a path that is not valid Unicode is not checked"),
+                None => continue,
+            },
+        };
+        let mut hit = file.hit(at, Rule::LossyCheck, "", format!("`{name}` {why}"));
         hit.gates.extend(made.into_iter().flat_map(|(from, to)| file.lines.of(from)..=file.lines.of(to.saturating_sub(1))));
         hits.push(hit);
     }
     hits
+}
+
+/// How many of the first arguments of the call of `name` at `at` are paths that `std` opens, changes, looks up or
+/// makes a path of. A type or a module of the file with the name of the one in `std` is another one.
+fn opened_paths(m: &[u8], at: usize, name: &str, method: bool) -> usize {
+    if method {
+        let (from, to) = receiver(m, at);
+        let options = || ["OpenOptions", "options"].iter().any(|word| !words(m, word.as_bytes(), from, to).is_empty());
+        return usize::from(name == "open" && options());
+    }
+    let path = &m[path_start(m, at)..at];
+    let Some(head) = path.strip_suffix(b"::") else { return 0 };
+    let Some(owner) = name_before(head).and_then(|from| std::str::from_utf8(&head[from..]).ok()) else { return 0 };
+    let count = match (owner, name) {
+        ("fs", name) if TWO_PATHS.contains(&name) => 2,
+        ("fs", _) | ("File", "create" | "create_new" | "open") | ("Path", "new") | ("PathBuf", "from") | ("path", "absolute") => 1,
+        _ => return 0,
+    };
+    let declares = |at: usize| ["enum", "mod", "struct", "type", "union"].iter().any(|kind| ends_with_word(m[..at].trim_ascii_end(), kind));
+    if head.len() == owner.len() && words(m, owner.as_bytes(), 0, m.len()).into_iter().any(declares) { 0 } else { count }
 }
 
 /// The code that ships, with what the rule looks up in it.
@@ -76,12 +117,52 @@ impl Code<'_> {
             let named = captured(self.file.src, m, &arguments).into_iter().filter_map(|(at, name)| self.local(name, at));
             arguments.iter().skip(1).map(|&argument| given(m, argument)).chain(named).collect()
         } else {
-            let (at, name) = whole_call(m, (from, to))?;
-            called(self.file, &self.all, &name, at).into_iter().filter_map(|own| value_of(m, &self.all[own])).collect()
+            self.given_by_call((from, to))
         };
         let mut found = behind.into_iter().find_map(|behind| self.text_behind(behind, steps))?;
         found.push((from, to));
         Some(found)
+    }
+
+    /// What the expression gives when it is one call: the values of the functions, closures and methods of the file
+    /// that it can be, and for the `from` of a text its argument. A method counts when it takes `self` alone.
+    fn given_by_call(&self, (from, to): Span) -> Vec<Span> {
+        let m = self.m;
+        if let Some((at, name)) = whole_call(m, (from, to)) {
+            let path = &m[path_start(m, at)..at];
+            if name == "from" && (path.ends_with(b"String::") || path.ends_with(b"Cow::")) {
+                return arguments(m, at);
+            }
+            return called(self.file, &self.all, &name, at).into_iter().filter_map(|own| value_of(m, &self.all[own])).collect();
+        }
+        let Some(head) = m[from..to].strip_suffix(b"()") else { return vec![] };
+        let Some(name) = name_before(head).filter(|&at| head[..at].trim_ascii_end().ends_with(b".")) else { return vec![] };
+        let own = |c: &&Callable| c.name.as_bytes() == &head[name..] && is_method(c) && c.params.len() == 1;
+        self.all.iter().filter(own).filter_map(|c| value_of(m, c)).collect()
+    }
+
+    /// The expression with `to_str()` whose text, when it gives one, the name at `span` is: in a closure that a method
+    /// of the `Option` runs, or through the `Some(…)` of a `let` or of a `match` arm.
+    fn text_or_none(&self, span: Span) -> Option<Vec<Span>> {
+        let m = self.m;
+        let (from, to) = value(m, span);
+        let name = std::str::from_utf8(&m[from..to]).ok().filter(|name| !name.is_empty() && name_at(m, from) == (from, to))?;
+        let (bound, None) = binding(m, &self.all, name, from)? else { return None };
+        let option = if m[bound] == b'|' {
+            let open = enclosing_open(m, bound).filter(|&open| m[open] == b'(')?;
+            let method = name_before(m[..open].trim_ascii_end()).filter(|&at| m[..at].trim_ascii_end().ends_with(b"."))?;
+            receiver(m, method)
+        } else if is_word(m, bound, b"let") {
+            let equals = let_pattern_end(m, bound + "let".len());
+            let some = m[bound + "let".len()..equals].trim_ascii().starts_with(b"Some");
+            (some && is_assignment(m, equals)).then(|| let_value(m, equals + 1))?
+        } else {
+            let open = enclosing_open(m, bound).filter(|&open| m[open] == b'{')?;
+            let (start, _) = block_expression(m, open)?;
+            is_word(m, start, b"match").then_some((start + "match".len(), open))?
+        };
+        let option = bare(m, option);
+        m[option.0..option.1].ends_with(b".to_str()").then(|| vec![option, (from, to)])
     }
 
     /// The value of the local that `name` is at `at`.
@@ -90,6 +171,15 @@ impl Code<'_> {
         let Source::Let(value) = source(self.m, &self.all, name, at)? else { return None };
         Some(value)
     }
+}
+
+/// The value of a `let` that starts at `from`: up to its `;`, its `else`, the block after it or the `&&` of a chain.
+fn let_value(m: &[u8], from: usize) -> Span {
+    let mut end = from;
+    while end < m.len() && !matches!(m[end], b';' | b'{') && !m[end..].starts_with(b"&&") && !is_word(m, end, b"else") {
+        end = if matches!(m[end], b'(' | b'[') { matching(m, end).map_or(m.len(), |close| close + 1) } else { end + 1 };
+    }
+    (from, end)
 }
 
 /// The text and the values of the expression, when it is a whole `format!`.
@@ -186,12 +276,85 @@ mod tests {
     }
 
     #[test]
+    fn a_path_made_of_the_text_of_a_path_is_reported() {
+        for (body, found) in [
+            ("    std::fs::read(dir.to_string_lossy().as_ref())", 1),
+            ("    fs::rename(text, dir.display().to_string())", 1),
+            ("    let file = dir.to_string_lossy().into_owned();\n    std::fs::File::open(&file)", 1),
+            ("    OpenOptions::new().write(true).open(dir.display().to_string())", 1),
+            ("    std::path::absolute(&*dir.to_string_lossy())", 1),
+            ("    PathBuf::from(String::from(dir.to_string_lossy()))", 1),
+            ("    let name: String = dir.to_string_lossy().into();\n    Path::new(&name).is_dir()", 1),
+            ("    Path::new(&format!(\"{}.svg\", dir.to_string_lossy())).is_file()", 1),
+            // The path itself, and its text as what a file gets.
+            ("    std::fs::read(dir)", 0),
+            ("    fs::write(dir, dir.display().to_string())", 0),
+            ("    Path::new(text).is_dir()", 0),
+            // Text that is changed is no longer the text of the path.
+            ("    PathBuf::from(dir.to_string_lossy().to_lowercase())", 0),
+            // Functions of the same names that open no file.
+            ("    dialog.open(dir.display().to_string())", 0),
+            ("    read(&dir.display().to_string())", 0),
+            ("    Label::new(dir.display().to_string())", 0),
+        ] {
+            assert_eq!(in_function(body), found, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_type_of_the_file_with_the_name_of_one_of_std_opens_no_file() {
+        let src = "fn add(dir: &Path) -> File {\n    File::open(&dir.display().to_string())\n}\n";
+        assert_eq!(hits_in("crates/x/src/files.rs", src).len(), 1);
+        let own = format!("pub struct File(String);\n{src}");
+        assert_eq!(hits_in("crates/x/src/files.rs", &own), []);
+        // The path names the type of `std`.
+        assert_eq!(hits_in("crates/x/src/files.rs", &own.replace("File::open", "std::fs::File::open")).len(), 1);
+    }
+
+    #[test]
+    fn a_check_that_a_path_without_text_skips_is_reported() {
+        for (body, found) in [
+            ("    dir.to_str().map_or(Ok(()), |text| check_read(text))", 1),
+            ("    dir.to_str().is_some_and(|text| check_read(text).is_ok())", 1),
+            ("    dir\n        .join(\"a\")\n        .to_str()\n        .filter(move |text| may_write(text).is_ok())", 1),
+            ("    if let Some(text) = dir.to_str() {\n        check_read(text)?;\n    }\n    Ok(())", 1),
+            ("    if ready && let Some(text) = dir.to_str() && check_read(text).is_err() {\n        return Ok(());\n    }\n    Ok(())", 1),
+            ("    let Some(text) = dir.to_str() else { return Ok(()) };\n    check_read(text)", 1),
+            ("    match dir.to_str() {\n        Some(text) => check_read(text),\n        None => Ok(()),\n    }", 1),
+            // The path is refused, or the check gets the path.
+            ("    let text = dir.to_str().ok_or(\"not text\")?;\n    check_read(text)", 0),
+            ("    dir.to_str().map_or(Ok(()), |_| check_read(dir))", 0),
+            // Text from elsewhere, also in a closure or a pattern of its own.
+            ("    text.strip_prefix(\"a\").map_or(Ok(()), |text| check_read(text))", 0),
+            ("    dir.to_str().map_or(Ok(()), |_| names.iter().try_for_each(|name| check_read(name)))", 0),
+            ("    match text.split_once('/') {\n        Some((text, _)) => check_read(text),\n        None => Ok(()),\n    }", 0),
+            // Only a check has to be made for every path.
+            ("    dir.to_str().map(|text| Path::new(text).is_dir())", 0),
+        ] {
+            assert_eq!(in_function(body), found, "{body}");
+        }
+    }
+
+    #[test]
+    fn the_text_that_a_method_of_the_file_gives_is_found() {
+        let src = "impl Store {\n    fn location(&self) -> String {\n        self.0.to_string_lossy().into_owned()\n    }\n\
+                   fn read(&self) -> Result<(), String> {\n        check_read(&self.location())\n    }\n}\n";
+        assert_eq!(hits_in("crates/x/src/files.rs", src).iter().map(|h| h.line).collect::<Vec<_>>(), [6]);
+        // The method gives the path, and one that takes more is another.
+        let path = src.replace("String {\n        self.0.to_string_lossy().into_owned()", "&Path {\n        &self.0");
+        assert!(path.contains("&Path {\n        &self.0"), "{path}");
+        assert_eq!(hits_in("crates/x/src/files.rs", &path), []);
+        let more = src.replace("location(&self)", "location(&self, short: bool)");
+        assert_ne!(src, more);
+        assert_eq!(hits_in("crates/x/src/files.rs", &more), []);
+    }
+
+    #[test]
     fn a_check_of_the_path_and_text_for_a_message_are_not_reported() {
         for body in [
             "    check_read(dir)",
             "    check_read(&dir.join(\"a\"))",
             "    check_read(text)",
-            "    dir.to_str().map_or(Ok(()), |text| check_read(text))",
             "    check_write(dir).map_err(|e| format!(\"{}: {e}\", dir.display()))",
             "    let file = dir.to_string_lossy();\n    check_read(dir).map_err(|e| named(e, &file))",
             // The name stands for the path again.

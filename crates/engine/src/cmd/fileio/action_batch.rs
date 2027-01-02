@@ -523,8 +523,10 @@ impl ExistingFile {
         let template = |ext: &str| super::format(ext).is_some_and(|f| f.id == "template");
         let written = |ext: &str| super::screens::writes_at_path(ext) || template(ext) || matches!(ext, "html" | "map");
         self.names.iter().any(|name| {
-            let ext = name.extension().map(|ext| ext.to_string_lossy()).unwrap_or_default();
-            same_file(name, Path::new(&format!("{}.{ext}", path.to_string_lossy())))
+            let mut beside = path.clone().into_os_string();
+            beside.push(".");
+            beside.push(name.extension().unwrap_or_default());
+            same_file(name, Path::new(&beside))
         }) || path.parent().is_some_and(|folder| self.is_in(Some(folder), &(1..=2), &written))
             || self.is_named_after(&path)
     }

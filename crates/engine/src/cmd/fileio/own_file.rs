@@ -404,10 +404,13 @@ pub fn comparing_own_file<T>(file: Option<OwnFile>, path: &str, write: impl FnOn
 /// ([`super::refuse_read_only`]). Under [`comparing_own_file`] it keeps a version that another program wrote.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let name = path.to_string_lossy();
-    if may_replace(&name).map_err(std::io::Error::other)? {
-        return super::write_file_with(&name, &mut |w| w.write_all(bytes)).map_err(std::io::Error::other);
+    // A document's own file has a path that is Unicode text, so another path does not name it.
+    if let Some(name) = path.to_str()
+        && may_replace(name).map_err(std::io::Error::other)?
+    {
+        return super::write_file_with(name, &mut |w| w.write_all(bytes)).map_err(std::io::Error::other);
     }
+    let name = path.to_string_lossy();
     let writable = || super::access::refuse_read_only_file(&name, path).map_err(std::io::Error::other);
     writable()?;
     vectorcraft_format::write_atomic_with_check(path, |f| std::io::Write::write_all(f, bytes), writable)
@@ -1036,6 +1039,27 @@ mod tests {
         let (written, placed) = comparing_own_file(OwnFile::now(&path), &path, || write_atomic(std::path::Path::new(&path), b"later"));
         written.unwrap();
         assert_eq!(placed.unwrap().digest, file_sha256(&path));
+    }
+
+    /// The document's file can have the name that the text of another path shows for what is not Unicode.
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn a_path_that_is_not_unicode_does_not_stand_for_the_documents_file() {
+        #[cfg(windows)]
+        let name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
+        #[cfg(not(windows))]
+        let name: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]);
+        let folder = vectorcraft_testkit::TempDir::new("own-file-not-unicode");
+        let (mut s, _) = saved(&folder).unwrap();
+        let other = folder.join(&name);
+        let own = other.to_string_lossy().into_owned();
+        s.execute("document.save", &json!({"path": own})).unwrap();
+        let before = std::fs::read(&own).unwrap();
+        let (written, placed) = comparing_own_file(s.active().unwrap().own_file(), &own, || write_atomic(&other, b"ours"));
+        written.unwrap();
+        assert!(placed.is_none(), "the document's file was not written");
+        assert_eq!(std::fs::read(&other).unwrap(), b"ours");
+        assert_eq!(std::fs::read(&own).unwrap(), before);
     }
 
     /// An app's own write through a hard link to the file leaves the file that another program puts in the
