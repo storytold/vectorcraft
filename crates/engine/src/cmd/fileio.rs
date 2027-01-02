@@ -174,7 +174,7 @@ pub use native::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use own_file::write_atomic;
-pub use own_file::{OwnFile, OwnFileCell, comparing_own_file, one_file};
+pub use own_file::{FileMoment, OwnFile, OwnFileCell, comparing_own_file, one_file};
 pub(crate) use own_file::{check_replaceable, over_own_file_at, will_write_beside};
 pub(crate) use pdfimport::opened_page_document;
 pub use pdfimport::{LoadOptions, any_page_holds_art, carries_copy, page_document, pages_can_link, pages_hold_art, shared_page_document};

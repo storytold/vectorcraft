@@ -1829,6 +1829,10 @@ itself differs. The same bytes with another modification time then count as chan
 the size and the modification time is not noticed.
 The last comparison is right before the file is replaced: what another program writes between the two is written over.
 A save or an export that writes several files compares them before it writes the first one.
+When a person agrees to replace the document's file, in a save panel that the command opened or in a question, the
+command replaces the version that is there at the answer, also one of another program. A version of it written after the
+answer is left as it is when the last comparison finds it. One written between that comparison and the replacement is
+written over, as said above.
 Write to another file to keep both versions. Export for Screens, font exports, `css.export` and `cut.export` do not make
 this check. VectorCraft looks for links to the document's file beside the path before it encodes the files: a file that
 another program puts in the place of such a link while they are encoded is kept too. In a folder that it cannot list,

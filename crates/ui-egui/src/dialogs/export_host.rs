@@ -13,6 +13,7 @@ pub(crate) use vectorcraft_ui_dialogs::export_host::Export;
 use super::host::{self, HeldOptions};
 use super::{dxf_options, eps_options, export_as, hpgl_options, office_export, png_options, save_options, svg_options, text_export};
 use crate::VectorcraftApp;
+use crate::io::own_file::PickedOwn;
 use crate::io::save::{SaveQuestion, drop_asked, run_answered};
 
 /// What runs once the dialog that confirmed has closed. It has no reply to give: its failure goes to the status
@@ -31,6 +32,8 @@ pub(crate) struct Open {
     pub selection: bool,
     /// The Export As run that opened it.
     export_as_scope: Option<export_as::Scope>,
+    /// What the answer of the save panel before this dialog allows the file that OK writes to replace.
+    picked: PickedOwn,
     /// What runs once the dialog has closed after an OK; empty for a dialog that was cancelled.
     pub after: After,
 }
@@ -99,7 +102,8 @@ pub(crate) fn open(app: &mut VectorcraftApp, kind: Export, selection: bool, dial
     let id = host::open_held_with(app, dialog, answer, options)?;
     app.export_dialogs.0.retain(|o| o.id != id);
     drop_asked(app, SaveQuestion::Options(id));
-    app.export_dialogs.0.push(Open { id, document, kind, selection, export_as_scope: app.export_as_scope, after: None });
+    let picked = PickedOwn::of(app);
+    app.export_dialogs.0.push(Open { id, document, kind, selection, export_as_scope: app.export_as_scope, picked, after: None });
     Some(id)
 }
 
@@ -116,10 +120,17 @@ pub(super) fn set_fields(app: &VectorcraftApp, id: DialogId, fields: &[(&str, Va
 fn answer(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
     let open = app.export_dialogs.find(result.id).ok_or("this export dialog is no longer open")?;
     open.check_source(app)?;
-    let id = open.id;
-    let open =
-        Open { id, document: open.document, kind: open.kind.clone(), selection: open.selection, export_as_scope: open.export_as_scope, after: None };
-    let after = export_as::scoped(app, open.export_as_scope, |app| confirm(app, &open, &result.fields))?;
+    let (id, picked) = (open.id, open.picked.clone());
+    let open = Open {
+        id,
+        document: open.document,
+        kind: open.kind.clone(),
+        selection: open.selection,
+        export_as_scope: open.export_as_scope,
+        picked: PickedOwn::default(),
+        after: None,
+    };
+    let after = export_as::scoped(app, open.export_as_scope, |app| picked.run(app, |app| confirm(app, &open, &result.fields)))?;
     if let Some(record) = app.export_dialogs.0.iter_mut().find(|o| o.id == id) {
         record.after = after;
     }
@@ -199,7 +210,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
                 let mut record = app.export_dialogs.0.remove(i);
                 let question = SaveQuestion::Options(id);
                 if let Some(after) = record.after.take() {
-                    let result = run_answered(app, question, false, |app| record.check_source(app).and_then(|()| after(app)));
+                    let picked = std::mem::take(&mut record.picked);
+                    let result = run_answered(app, question, false, |app| record.check_source(app).and_then(|()| picked.run(app, after)));
                     report(app, result);
                 } else {
                     drop_asked(app, question);

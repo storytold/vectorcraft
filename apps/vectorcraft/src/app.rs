@@ -148,6 +148,8 @@ impl eframe::App for App {
             self.file_panels.set_replace_words(vectorcraft_ui_egui::i18n::replace_words());
         }
         WindowDialogs::of(ui.ctx(), &WindowKey::main()).with(|dialogs| self.file_panels.pump_with(dialogs, Some(&*frame)));
+        // An answer allows the version of a file that is there now, not one written before the next frame.
+        file_access::unconfined(|| self.app.take_file_answers(ui.ctx()));
         // The folders the picks chose are saved with the UI state; one the file can't hold (not
         // UTF-8) is left out.
         let mut folders = self.files.last_folders();

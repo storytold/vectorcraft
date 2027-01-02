@@ -22,9 +22,11 @@
 //! `fsync` works: [`sync_file`] falls back to the plain one there (#1620).
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use unicode_normalization::UnicodeNormalization as _;
 
 #[cfg(unix)]
 use crate::folder_flush::{FLUSH_WAIT, flush_folder};
@@ -391,8 +393,11 @@ fn write_checked_in(
             let marked =
                 mark_unfinished(Path::new(&tmp_name), |mark| Ok(File::from(rustix::fs::openat(&dir, mark, new_file, Mode::RUSR | Mode::WUSR)?)));
             let filled = fill(&mut f).and_then(|()| sync_file(&f)).and_then(|()| not_cancelled());
-            let filled = unmark_filled(filled, Some(marked), Path::new(&tmp_name), |file| {
-                rustix::fs::unlinkat(&dir, file, AtFlags::empty()).map_err(io::Error::from)
+            let unlink = |file: &Path| rustix::fs::unlinkat(&dir, file, AtFlags::empty()).map_err(io::Error::from);
+            // `O_NONBLOCK`: a FIFO at the name of the mark doesn't hold the save.
+            let read = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let filled = unmark_filled(filled, Some(marked), Path::new(&tmp_name), unlink, |file| {
+                Ok(File::from(rustix::fs::openat(&dir, file, read, Mode::empty())?))
             });
             // Checked before the temporary file takes the old file's wider permissions, and again
             // right before the rename.
@@ -784,7 +789,7 @@ fn write_atomic_staged(
     let marked = refused.is_none().then(|| mark_unfinished(&tmp, create_private));
     let filled = fill(&mut f).and_then(|()| sync_file(&f)).and_then(|()| not_cancelled());
     drop(f);
-    let filled = unmark_filled(filled, marked, &tmp, |file| std::fs::remove_file(file));
+    let filled = unmark_filled(filled, marked, &tmp, |file| std::fs::remove_file(file), open_mark);
     if let Err(e) = filled.and_then(|()| check()) {
         // Best effort: the temporary file is all there is to clean up.
         let _ = std::fs::remove_file(&tmp);
@@ -891,21 +896,61 @@ pub(crate) fn mark_kept(tmp: &Path, beside: impl FnOnce(&Path) -> io::Result<Fil
 pub(crate) const KEPT_MARK: &str = "keep";
 
 /// Makes a file with the name of the new file `tmp` and the extension [`UNFINISHED_MARK`]. While it is
-/// there and not empty, `tmp` is not whole, so a later save may remove it once this process has ended
-/// ([`crate::remove_unfinished`]). `beside` makes it in the folder of `tmp`, and never in place of another
-/// file. The save goes on without it: a `tmp` without a mark is never removed.
+/// there and says so ([`marks_unfinished`]), `tmp` is not whole, so a later save may remove it once this
+/// process has ended ([`crate::remove_unfinished`]). `beside` makes it in the folder of `tmp`, and never
+/// in place of another file. The save goes on without it: a `tmp` without a mark is never removed.
 pub(crate) fn mark_unfinished(tmp: &Path, beside: impl FnOnce(&Path) -> io::Result<File>) -> io::Result<File> {
     let mut mark = beside(&tmp.with_extension(UNFINISHED_MARK))?;
-    // Best effort: an empty mark says nothing, as none does.
-    let _ = mark.write_all(b"unfinished");
+    // Best effort: a mark that is empty or cut short says nothing, as none does.
+    let _ = mark.write_all(&unfinished_text(tmp));
     Ok(mark)
 }
 
+/// What the mark of `tmp` says. It names the save by the part of the name that no other save has, and not
+/// by the whole name, which a file system can give back in another form.
+fn unfinished_text(tmp: &Path) -> Vec<u8> {
+    let save = tmp.file_stem().unwrap_or_default().as_encoded_bytes();
+    let id = save.rsplit(|byte| *byte == b'.').next().unwrap_or_default();
+    [&b"unfinished "[..], id].concat()
+}
+
+/// Whether `mark`, the file at the name of the mark of `tmp`, says that `tmp` is not whole. An emptied
+/// mark does not, and neither does another file that has the name by now, or anything else than a file.
+pub(crate) fn marks_unfinished(mark: io::Result<File>, tmp: &Path) -> bool {
+    let text = unfinished_text(tmp);
+    // A byte more than a mark has tells a longer file, of which no more is read.
+    let (most, mut said) = (text.len() as u64 + 1, Vec::new());
+    let is_file = |mark: &File| mark.metadata().is_ok_and(|found| found.is_file());
+    mark.is_ok_and(|mark| is_file(&mark) && mark.take(most).read_to_end(&mut said).is_ok()) && said == text
+}
+
+/// Opens what has the name of a mark, to read it, and follows no link there.
+#[cfg(unix)]
+pub(crate) fn open_mark(mark: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags};
+
+    // `O_NONBLOCK`: a FIFO there doesn't wait for its writer.
+    let read = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    Ok(File::from(rustix::fs::open(mark, read, Mode::empty())?))
+}
+
+/// Opens what has the name of a mark, to read it, and follows no link there.
+#[cfg(not(unix))]
+pub(crate) fn open_mark(mark: &Path) -> io::Result<File> {
+    if std::fs::symlink_metadata(mark)?.is_file() { File::open(mark) } else { Err(io::ErrorKind::InvalidData.into()) }
+}
+
 /// `filled`, which says whether `tmp` has its whole content, once what [`mark_unfinished`] made is taken
-/// back: before the content is put in place and before an error can name it. An error when the mark
-/// stays. Content that is not whole is removed first, and keeps its mark when it can't be. `remove`
-/// removes a file in the folder of `tmp`.
-fn unmark_filled(filled: io::Result<()>, marked: Option<io::Result<File>>, tmp: &Path, remove: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+/// back: before the content is put in place and before an error can name it. An error when a mark of
+/// `tmp` stays. Content that is not whole is removed first, and keeps its mark when it can't be.
+/// `remove` removes a file in the folder of `tmp`, and `open` opens one there to read it.
+pub(crate) fn unmark_filled(
+    filled: io::Result<()>,
+    marked: Option<io::Result<File>>,
+    tmp: &Path,
+    remove: impl Fn(&Path) -> io::Result<()>,
+    open: impl Fn(&Path) -> io::Result<File>,
+) -> io::Result<()> {
     let remove = |file: &Path| match remove(file) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
@@ -918,8 +963,12 @@ fn unmark_filled(filled: io::Result<()>, marked: Option<io::Result<File>>, tmp: 
         return Err(e);
     }
     match marked {
-        // Through the open file: another one may have its name by now.
-        Ok(made) => remove(&mark).or_else(|_| made.set_len(0)),
+        // Emptied through the open file first: a mark that was moved can get its name back. What has the name
+        // by then can stay when it can't be removed, unless it says the same, as a copy of the mark does.
+        Ok(made) => {
+            let emptied = made.set_len(0).is_ok();
+            remove(&mark).or_else(|denied| if emptied && !marks_unfinished(open(&mark), tmp) { Ok(()) } else { Err(denied) })
+        }
         // One that an earlier process with the same id left would mark this content too.
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => remove(&mark),
         Err(_) => Ok(()),
@@ -1152,7 +1201,7 @@ fn write_new_staged(
     let marked = refused.is_none().then(|| mark_unfinished(&tmp, create_private));
     let filled = fill(&mut f).and_then(|()| sync_file(&f)).and_then(|()| not_cancelled());
     drop(f);
-    let placed = unmark_filled(filled, marked, &tmp, |file| std::fs::remove_file(file)).and_then(|()| match refused {
+    let placed = unmark_filled(filled, marked, &tmp, |file| std::fs::remove_file(file), open_mark).and_then(|()| match refused {
         Some(refused) => match create_held(path) {
             Ok(to) => copy_to_new(&tmp, path, to),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(mark_name_taken(e)),
@@ -1630,22 +1679,127 @@ fn still_leads_to(path: &Path, began: &Resolved) -> io::Result<()> {
 /// A `w` and the host hash follow the counter so cleanup can identify this computer's saves.
 pub(crate) fn temp_path(target: &Path) -> io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    if target.file_name().is_none() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a file path", target.display())));
-    }
+    let stem = temp_stem(target).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a file path", target.display())))?;
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let name = temp_stem(target).unwrap_or_else(|| SHORT_STEM.to_owned());
-    Ok(target.with_file_name(format!(".{name}.{}-{n}w{}.tmp", std::process::id(), host_hash())))
+    Ok(target.with_file_name(format!(".{stem}.{}-{n}w{}.tmp", std::process::id(), host_hash())))
 }
 
-/// What [`temp_path`] writes for the name of a file whose own name is too long.
-const SHORT_STEM: &str = "vectorcraft";
+/// The most bytes of a file's name that [`temp_stem`] takes, as the name is and [`fold`]ed. What follows them
+/// fits in the 255 bytes that file systems give a name.
+const MAX_STEM_NAME: usize = 180;
 
-/// The part of [`temp_path`]'s name that says which file it is for. `None` for a file whose name leaves
-/// no room for the process ID, counter, and host hash, and for the name that stands for all of those.
+/// The stem that earlier versions gave every file with a long name. Nothing says which file it is for.
+pub(crate) const GENERIC_STEM: &str = "vectorcraft";
+
+/// An e with a dot below, as two characters and as one.
+const DOTTED: [&str; 2] = ["e\u{323}", "\u{1eb9}"];
+
+/// What stands between the start of a name and its [`name_letters`]: a semicolon, or the Greek question mark, which
+/// is another way to store one.
+const SEPARATOR: [char; 2] = [';', '\u{37e}'];
+
+/// The part of [`temp_path`]'s name that says which file it is for: the file's name, or the start of one
+/// that is too long with [`name_letters`]. `None` for a path without a file name.
+///
+/// Two names that differ only in case, or in whether an accent is a part of its letter or a character after it,
+/// have stems that differ only in that too. So a file system that takes the names for one file takes the stems for
+/// one name. The start of a name that is too long is in lower case with each accent in its letter.
+///
+/// No file has the [`GENERIC_STEM`]: one with that name, in any case, has letters too. So has one whose name
+/// ends as a stem with letters does, which would be the stem of another file.
 pub(crate) fn temp_stem(target: &Path) -> Option<String> {
-    let name = target.file_name()?.to_string_lossy();
-    (name.len() <= 180 && name != SHORT_STEM).then(|| name.into_owned())
+    let exact = target.file_name()?;
+    let name = exact.to_string_lossy();
+    let folded = fold(&name);
+    let composed: String = folded.nfc().collect();
+    let alone = name.len().max(folded.len()) <= MAX_STEM_NAME && composed != GENERIC_STEM && !ends_in_letters(&composed);
+    Some(if alone { name.into_owned() } else { stem_with_letters(exact) })
+}
+
+/// The start of the name `exact`, in lower case with each accent in its letter, a [`SEPARATOR`] and the
+/// [`name_letters`].
+///
+/// A name can have characters beyond ASCII and none when it is folded, such as a Kelvin sign for a K. The separator of
+/// such a name is the Greek question mark, and that of every other name is the semicolon. So the stems of a name with
+/// the K and the same one with the sign differ only in how a character is stored too.
+fn stem_with_letters(exact: &std::ffi::OsStr) -> String {
+    let name = exact.to_string_lossy();
+    let folded = fold(&name);
+    let letters = name_letters(exact, &folded);
+    let composed: String = folded.nfc().collect();
+    // More than sixteen letters leave less room for the start.
+    let start = composed.floor_char_boundary(MAX_STEM_NAME + 16 - letters.len());
+    let separator = SEPARATOR[usize::from(folded.is_ascii() && !name.is_ascii())];
+    format!("{}{separator}{letters}", &composed[..start])
+}
+
+/// The stems that the files of a save of `target` can have: the one with letters, and the name alone when it is
+/// short. Earlier versions gave no short name letters, and one spelling of a name can be short while another one of
+/// the same file is too long, such as the one with a Kelvin sign for a K. A name that is the stem of another file too
+/// does not say whose the files are.
+pub(crate) fn stems_of(target: &Path) -> Vec<String> {
+    let Some(exact) = target.file_name() else { return Vec::new() };
+    let (name, folded) = (exact.to_string_lossy(), fold(&exact.to_string_lossy()));
+    let of_another = || name.rsplit_once(SEPARATOR).is_some_and(|(start, _)| fold(&stem_with_letters(start.as_ref())) == folded);
+    let alone = name.len().min(folded.len()) <= MAX_STEM_NAME && !of_another();
+    [stem_with_letters(exact)].into_iter().chain(alone.then(|| name.to_string())).collect()
+}
+
+/// `name` in lower case, with each accent as a character after its letter.
+fn fold(name: &str) -> String {
+    // Each character on its own, as a file system compares names: in a text, a Σ at the end of a word becomes ς
+    // and not σ.
+    name.nfd().flat_map(char::to_lowercase).collect()
+}
+
+/// The capital of `c`, or its small letter when the capital is several characters. The capital of ΐ is the one of an
+/// iota with two accents after it, which is another way to store the letter.
+fn capital(c: char) -> char {
+    let mut capitals = c.to_uppercase();
+    match (capitals.next(), capitals.next()) {
+        (Some(capital), None) => capital,
+        _ => c.to_lowercase().next().unwrap_or(c),
+    }
+}
+
+/// Whether `composed`, a name in lower case with each accent in its letter, ends in a semicolon and letters as
+/// [`name_letters`] gives them.
+fn ends_in_letters(composed: &str) -> bool {
+    let letters = composed.rsplit_once(SEPARATOR[0]).map(|(_, letters)| letters.trim_start_matches(DOTTED[1]));
+    letters.is_some_and(|letters| letters.len() == 16 && letters.bytes().all(|byte| byte.is_ascii_alphabetic()))
+}
+
+/// Letters that tell apart the files whose names start the same, from the name as it is (`exact`) and [`fold`]ed.
+///
+/// The last sixteen have four bits each of a hash of the folded name, and each is a capital by one bit of a hash of
+/// the name with each accent in its letter. So the letters of two names that differ only in case differ only in case
+/// too, and the file system decides whether those are one file.
+///
+/// A name that has characters beyond ASCII when it is folded has sixteen [`DOTTED`] letters before them. One bit of a
+/// hash of the characters that the name is stored as says for each whether it is one character or two. So the letters
+/// of two names that differ only in how accents are stored differ only in that too. The letters of any other name do
+/// not depend on how it is stored.
+fn name_letters(exact: &std::ffi::OsStr, folded: &str) -> String {
+    // FNV-1a.
+    let hash = |bytes: &[u8]| bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+    let capitals = match exact.to_str() {
+        Some(name) => hash(name.nfc().collect::<String>().as_bytes()),
+        None => hash(exact.as_encoded_bytes()),
+    };
+    let bits = hash(folded.as_bytes());
+    let letter = |at: u32| {
+        let letter = char::from(b'a' + ((bits >> (4 * at)) & 15) as u8);
+        if (capitals >> at) & 1 == 1 { letter.to_ascii_uppercase() } else { letter }
+    };
+    let mut letters = String::new();
+    if !folded.is_ascii() {
+        // In capitals, so that case makes no difference.
+        let stored: String = exact.to_string_lossy().chars().map(capital).collect();
+        let stored = hash(stored.as_bytes());
+        letters.extend((0..16).map(|at: u32| DOTTED[usize::from((stored >> at) & 1 == 1)]));
+    }
+    letters.extend((0..16).map(letter));
+    letters
 }
 
 /// The file that a save of `path` writes, including the name a dangling link gives it.
@@ -1762,6 +1916,31 @@ mod tests {
         {
             write_new_checked(&path, |f| f.write_all(b"checked"), |_| Ok(())).unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), b"checked");
+        }
+        // The stem is this name's own, and every version finds the copies of a save by it. With the largest
+        // numbers and the longest extension after it, the name still fits. So does the one of a name with accents.
+        let stem = temp_stem(&path).unwrap();
+        assert_eq!(stem, format!("{};LKkPaDiEaAjFJDGF", "a".repeat(180)));
+        let accents = temp_stem(Path::new(&"\u{e9}".repeat(127))).unwrap();
+        let dotted = "1001110101110101".replace('0', DOTTED[0]).replace('1', DOTTED[1]);
+        assert_eq!(accents, format!("{};{dotted}PlkGPbgbKpNJGaGP", "\u{e9}".repeat(66)));
+        for stem in [stem, accents] {
+            let longest = format!(".{stem}.{}-{}w{}.{UNFINISHED_MARK}", u32::MAX, u64::MAX, host_hash());
+            assert_eq!(longest.len(), 250, "{stem}");
+        }
+    }
+
+    /// Some file systems take the Kelvin sign for a K, which has fewer bytes. So a name can be too long for the files
+    /// of a save while the same name with the K is not. Each of the two looks for the stem of the other too, in the
+    /// same case, since such a file system can mind case.
+    #[test]
+    fn a_name_that_is_too_long_in_one_spelling_looks_for_the_stem_of_the_other() {
+        let [short, long] = ["K", "\u{212a}"].map(|sign| PathBuf::from(format!("{}{sign}.svg", "a".repeat(175))));
+        let [alone, lettered] = [&short, &long].map(|path| temp_stem(path).unwrap());
+        assert_eq!([alone.len(), lettered.len()], [180, 198]);
+        for (path, other) in [(&short, &lettered), (&long, &alone)] {
+            let stems = stems_of(path);
+            assert!(stems.iter().any(|stem| stem.nfc().eq(other.nfc())), "{other} is not one of {stems:?}");
         }
     }
 
@@ -2283,8 +2462,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
-    /// Every writer marks its temporary file as unfinished while it is filled. Neither the mark nor the
-    /// temporary file is there afterwards, also when the content can't be written.
+    /// Every writer marks its temporary file as unfinished while it is filled, with a mark that names the
+    /// save. Neither the mark nor the temporary file is there afterwards, also when the content can't be
+    /// written.
     #[test]
     fn a_temporary_file_has_an_unfinished_mark_only_while_it_is_filled() {
         let d = dir("unfinished-mark");
@@ -2293,7 +2473,9 @@ mod tests {
             for entry in std::fs::read_dir(&d)? {
                 let mark = entry?.path();
                 if mark.extension().is_some_and(|ext| ext == UNFINISHED_MARK) {
-                    seen.borrow_mut().push((mark.with_extension("tmp").exists(), std::fs::read(&mark)?));
+                    let (_, save) = mark.file_stem().unwrap().to_str().unwrap().rsplit_once('.').unwrap();
+                    let names_it = std::fs::read_to_string(&mark)? == format!("unfinished {save}");
+                    seen.borrow_mut().push((mark.with_extension("tmp").exists(), names_it));
                 }
             }
             f.write_all(b"new")
@@ -2311,15 +2493,38 @@ mod tests {
             write_atomic_checked(&checked, fail, |_| Ok(())),
         ];
         assert_eq!(failed.map(|r| r.unwrap_err().to_string()), ["no more"; 4]);
-        assert_eq!(seen.into_inner(), vec![(true, b"unfinished".to_vec()); 8]);
+        assert_eq!(seen.into_inner(), vec![(true, true); 8]);
         let mut names: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name()).collect();
         names.sort();
         assert_eq!(names, ["checked.txt", "doc.txt"]);
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// A link at the name of a mark marks nothing, whatever it leads to. Neither does a FIFO, whatever is written
+    /// into it: it is opened without waiting for a writer (without `O_NONBLOCK` this test does not return).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_or_a_fifo_at_the_name_of_a_mark_marks_nothing() {
+        use rustix::fs::Mode;
+        let dir = vectorcraft_testkit::TempDir::new("unfinished-mark-special");
+        let (tmp, moved) = (dir.join("a.tmp"), dir.join("moved"));
+        let mark = tmp.with_extension(UNFINISHED_MARK);
+        drop(mark_unfinished(&tmp, create_private).unwrap());
+        let file = marks_unfinished(open_mark(&mark), &tmp);
+        std::fs::rename(&mark, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &mark).unwrap();
+        let link = marks_unfinished(open_mark(&mark), &tmp);
+        std::fs::remove_file(&mark).unwrap();
+        rustix::fs::mknodat(rustix::fs::CWD, &mark, rustix::fs::FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+        let opened = open_mark(&mark).unwrap();
+        std::fs::write(&mark, unfinished_text(&tmp)).unwrap();
+        let fifo = marks_unfinished(Ok(opened), &tmp);
+        assert_eq!([file, link, fifo], [true, false, false]);
+    }
+
     /// A mark that can't be removed is emptied through its open file, also when its name leads to another
-    /// file by then. The mark of partial content stays while that content does.
+    /// file by then, which marks nothing. A copy of the mark at its name still marks the content, so that
+    /// may not be used. The mark of partial content stays while that content does.
     #[test]
     fn a_mark_that_cannot_be_removed_says_whether_the_content_is_whole() {
         let d = dir("unfinished-mark-emptied");
@@ -2327,23 +2532,34 @@ mod tests {
         let mark = tmp.with_extension(UNFINISHED_MARK);
         let denied = |_: &Path| -> io::Result<()> { Err(io::ErrorKind::PermissionDenied.into()) };
         let marked = mark_unfinished(&tmp, create_private);
+        assert!(marks_unfinished(open_mark(&mark), &tmp));
         std::fs::rename(&mark, &moved).unwrap();
         std::fs::write(&mark, b"another file").unwrap();
-        unmark_filled(Ok(()), Some(marked), &tmp, denied).unwrap();
+        unmark_filled(Ok(()), Some(marked), &tmp, denied, open_mark).unwrap();
         assert_eq!([&moved, &mark].map(|file| std::fs::read(file).unwrap()), [b"".to_vec(), b"another file".to_vec()]);
+        assert_eq!([&moved, &mark].map(|file| marks_unfinished(open_mark(file), &tmp)), [false, false]);
         // A mark that is not of this write is not emptied, so its content may not be used.
-        let stays = unmark_filled(Ok(()), Some(mark_unfinished(&tmp, create_private)), &tmp, denied);
+        let stays = unmark_filled(Ok(()), Some(mark_unfinished(&tmp, create_private)), &tmp, denied, open_mark);
         assert_eq!(stays.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(std::fs::read(&mark).unwrap(), b"another file");
         std::fs::remove_file(&mark).unwrap();
 
+        let marked = mark_unfinished(&tmp, create_private);
+        let copy = std::fs::read(&mark).unwrap();
+        std::fs::rename(&mark, &moved).unwrap();
+        std::fs::write(&mark, copy).unwrap();
+        let stays = unmark_filled(Ok(()), Some(marked), &tmp, denied, open_mark);
+        assert_eq!(stays.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        std::fs::remove_file(&mark).unwrap();
+
         let (marked, asked) = (mark_unfinished(&tmp, create_private), std::cell::RefCell::new(Vec::new()));
-        let failed = unmark_filled(Err(io::Error::other("no more")), Some(marked), &tmp, |file| {
+        let refused = |file: &Path| {
             asked.borrow_mut().push(file.to_path_buf());
             denied(file)
-        });
+        };
+        let failed = unmark_filled(Err(io::Error::other("no more")), Some(marked), &tmp, refused, open_mark);
         assert_eq!((failed.unwrap_err().to_string(), asked.into_inner()), ("no more".to_string(), vec![tmp]));
-        assert_eq!(std::fs::read(&mark).unwrap(), b"unfinished");
+        assert_eq!(std::fs::read(&mark).unwrap(), b"unfinished a");
         let _ = std::fs::remove_dir_all(d);
     }
 

@@ -7,8 +7,8 @@
 
 use craft::quit::{CloseAnswer, CloseScope};
 use craft::ui::dialog::{
-    Alert, DialogHost, DialogId, DialogResult, DialogStack, FieldRefusal, HostedAlert, HostedUnsavedChangesDialog, PromptChoice, StackDialog,
-    StandardPrompt, StartupStage, UnsavedChangesDialog, dialog_id,
+    Alert, DialogHost, DialogId, DialogResult, DialogStack, FieldRefusal, HostedAlert, HostedUnsavedChangesDialog, PromptAnswer, PromptChoice,
+    StackDialog, StandardPrompt, StartupStage, UnsavedChangesDialog, dialog_id,
 };
 use craft::ui::shell::WindowDialogs;
 use egui::Context;
@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use crate::VectorcraftApp;
+use crate::io::own_file::{AskedFiles, PickedOwn};
 use crate::io::save::{SaveQuestion, drop_asked, run_answered};
 
 /// The key of a confirmation, and what the reply of a command that opened one says is pending.
@@ -65,6 +66,8 @@ pub(crate) struct Asked {
     scope: ScopeHandle,
     /// Automation asked ([`VectorcraftApp::automation_asked`]): the command runs as automation.
     automated: bool,
+    /// What a save panel's answer allows the save or export that asked to replace: the command keeps it.
+    picked: PickedOwn,
 }
 
 struct DocumentOwner {
@@ -141,10 +144,73 @@ wrapped_dialog!(Message, HostedAlert, MESSAGE);
 pub(crate) struct MissingFontQuestion(StandardPrompt);
 wrapped_dialog!(MissingFontQuestion, StandardPrompt, MISSING_FONT_EDIT);
 
+/// The answer of a [`ReplacePrompt`], and what it allows the write to replace.
+pub(crate) type ReplaceAnswer = (PromptAnswer, PickedOwn);
+
+/// A question whether to replace files. Its answer carries the versions of them that are there as it is given: the app
+/// goes on with the answer later, when another program can have written the files again.
+pub(crate) struct ReplacePrompt {
+    prompt: StandardPrompt,
+    files: AskedFiles,
+}
+
+impl ReplacePrompt {
+    /// `prompt`, which asks about `files`.
+    pub(crate) fn new(prompt: StandardPrompt, files: AskedFiles) -> Self {
+        Self { prompt, files }
+    }
+
+    /// What the question shows.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn prompt(&self) -> &StandardPrompt {
+        &self.prompt
+    }
+
+    /// `answer` with what it allows now. `by_request`: a control request gives it.
+    fn answered(&self, answer: PromptAnswer, by_request: bool) -> ReplaceAnswer {
+        let allowed = if answer.choice == PromptChoice::Proceed { self.files.now(by_request) } else { PickedOwn::default() };
+        (answer, allowed)
+    }
+}
+
+impl StackDialog for ReplacePrompt {
+    type Result = ReplaceAnswer;
+
+    fn id(&self) -> DialogId {
+        StackDialog::id(&self.prompt)
+    }
+
+    fn instance(&self) -> Option<DialogId> {
+        StackDialog::instance(&self.prompt)
+    }
+
+    fn key(&self) -> Option<&str> {
+        StackDialog::key(&self.prompt)
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, stack: &DialogStack) -> Option<DialogResult<Self::Result>> {
+        let answer = StackDialog::show(&mut self.prompt, ui, stack)?.ok();
+        Some(answer.map_or(DialogResult::Cancel, |answer| DialogResult::Ok(self.answered(answer, false))))
+    }
+
+    fn confirm(&mut self, ctx: &Context) -> Option<Self::Result> {
+        let answer = StackDialog::confirm(&mut self.prompt, ctx)?;
+        Some(self.answered(answer, true))
+    }
+
+    fn json_fields(&self) -> Option<Value> {
+        StackDialog::json_fields(&self.prompt)
+    }
+
+    fn set_json_field(&mut self, ctx: &Context, field: &str, value: Value) -> Result<(), String> {
+        StackDialog::set_json_field(&mut self.prompt, ctx, field, value)
+    }
+}
+
 /// The question whether a save or export may replace files; its tag is a [`ReplaceFiles`]. Its second field is its
 /// number in [`crate::io::save::Saves::replace_unanswered`]: later questions have higher ones.
-pub(crate) struct ReplaceFilesPrompt(StandardPrompt, u64);
-wrapped_dialog!(ReplaceFilesPrompt, StandardPrompt, REPLACE_FILES, |question| ReplaceFilesPrompt::id_of(question.1));
+pub(crate) struct ReplaceFilesPrompt(ReplacePrompt, u64);
+wrapped_dialog!(ReplaceFilesPrompt, ReplacePrompt, REPLACE_FILES, |question| ReplaceFilesPrompt::id_of(question.1));
 
 impl ReplaceFilesPrompt {
     /// The question's number.
@@ -172,6 +238,8 @@ pub(crate) struct ReplaceFiles {
     pub(crate) scope: ScopeHandle,
     /// Automation asked ([`VectorcraftApp::automation_asked`]): the command runs again as automation.
     pub(crate) automated: bool,
+    /// What a save panel's answer allows the save or export to replace: the command that runs again keeps it.
+    pub(crate) picked: PickedOwn,
 }
 
 /// Ask `message` (with an optional `detail` line), both in the UI language; OK runs `command`
@@ -239,7 +307,8 @@ fn ask_with(
     if !detail.is_empty() {
         prompt = prompt.paragraph(detail.to_string());
     }
-    let asked = Asked { command, params, then, document, scope: ScopeHandle::capture(), automated: app.automation_asked() };
+    let (scope, automated, picked) = (ScopeHandle::capture(), app.automation_asked(), PickedOwn::of(app));
+    let asked = Asked { command, params, then, document, scope, automated, picked };
     let prompt = prompt.button(PromptChoice::Proceed, yes.to_string()).button(PromptChoice::Cancel, tl!("Cancel"));
     open_question_on(app, &dialogs, Question { prompt: QuestionPrompt::Ok(Box::new(prompt)), asked: Some(asked) });
 }
@@ -270,6 +339,7 @@ pub(crate) fn ask_revert(app: &mut VectorcraftApp, message: &str, detail: &str) 
         document: Some(DocumentOwner { uid, reverts: None }),
         scope: ScopeHandle::capture(),
         automated: app.automation_asked(),
+        picked: PickedOwn::default(),
     };
     open_question_on(app, &dialogs, Question { prompt: QuestionPrompt::Revert(Box::new(dialog)), asked: Some(asked) });
 }
@@ -359,7 +429,9 @@ pub(crate) fn ask_replace_files_noting(app: &mut VectorcraftApp, doc: u64, files
             then,
             scope: ScopeHandle::capture(),
             automated: app.automation_asked(),
+            picked: PickedOwn::of(app),
         });
+    let prompt = ReplacePrompt::new(prompt, AskedFiles::of(app, files));
     // Asked when a Background Save or Export ends: a dialog open then stays, and this waits its turn
     // (however many messages wait: the save or export needs the answer).
     dialogs.with(|host| open_or_wait(host, ReplaceFilesPrompt(prompt, number)));
@@ -423,7 +495,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
         return;
     };
     if let Some(DialogResult::Ok(Some(asked))) = dialogs.with(|host| host.take::<Question>()) {
-        let Asked { command, params, then, document, scope, automated } = asked;
+        let Asked { command, params, then, document, scope, automated, picked } = asked;
         let refusal = document.and_then(|owner| match app.session.active() {
             Some(st) if st.uid == owner.uid => {
                 owner.reverts.filter(|reverts| *reverts != st.reverts).map(|_| tl!("The document was reverted. Reopen this dialog to continue."))
@@ -434,11 +506,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
             app.status(reason);
         } else if let Err(e) = crate::file_asks::as_answered(app, scope, automated, |app| {
             // What follows a save that asked waits for the save that OK runs.
-            run_answered(app, SaveQuestion::Losing, false, |app| match then {
-                Some(then) => then(app),
-                // The question about modified links: their files are read off the UI thread.
-                None if command == "links.update" => crate::panels::links::update_from_menu(app, params).map(|()| Value::Null),
-                None => app.run(&command, params),
+            run_answered(app, SaveQuestion::Losing, false, |app| {
+                picked.run(app, |app| match then {
+                    Some(then) => then(app),
+                    // The question about modified links: their files are read off the UI thread.
+                    None if command == "links.update" => crate::panels::links::update_from_menu(app, params).map(|()| Value::Null),
+                    None => app.run(&command, params),
+                })
             })
         }) {
             app.status(e);
@@ -496,13 +570,13 @@ pub(crate) fn open_message(app: &VectorcraftApp) -> Option<(String, String)> {
 /// The files the question about replacing files names, while it is open.
 #[cfg(any(test, feature = "testing"))]
 pub(crate) fn open_replace_files(app: &VectorcraftApp) -> Option<Vec<String>> {
-    app.dialogs()?.with(|host| host.get::<ReplaceFilesPrompt>().and_then(|q| q.0.tag_as::<ReplaceFiles>().map(|tag| tag.files.clone())))
+    app.dialogs()?.with(|host| host.get::<ReplaceFilesPrompt>().and_then(|q| q.0.prompt.tag_as::<ReplaceFiles>().map(|tag| tag.files.clone())))
 }
 
 /// The text under the question about replacing files as shown, while it is open.
 #[cfg(any(test, feature = "testing"))]
 pub(crate) fn open_replace_note(app: &VectorcraftApp) -> Option<String> {
-    app.dialogs()?.with(|host| Some(host.get::<ReplaceFilesPrompt>()?.0.shown_paragraphs(&app.host).join("\n")))
+    app.dialogs()?.with(|host| Some(host.get::<ReplaceFilesPrompt>()?.0.prompt.shown_paragraphs(&app.host).join("\n")))
 }
 
 /// Whether the open question about replacing files runs its command confined to automation roots,
@@ -510,7 +584,7 @@ pub(crate) fn open_replace_note(app: &VectorcraftApp) -> Option<String> {
 #[cfg(test)]
 pub(crate) fn open_replace_files_access(app: &VectorcraftApp) -> Option<(bool, bool)> {
     app.dialogs()?.with(|host| {
-        let tag = host.get::<ReplaceFilesPrompt>()?.0.tag_as::<ReplaceFiles>()?;
+        let tag = host.get::<ReplaceFilesPrompt>()?.0.prompt.tag_as::<ReplaceFiles>()?;
         Some((tag.scope.clone().run(vectorcraft_engine::file_access::current).is_some(), tag.automated))
     })
 }

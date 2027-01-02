@@ -11,7 +11,7 @@ use vectorcraft_engine::cmd::rasterfx::checking_type_edges;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::own_file::{
-    OwnTarget, before_export, before_files, before_write_at_once, export_may_replace, for_export, wait_for_own_write, wait_for_save_to,
+    OwnTarget, PickedOwn, before_export, before_files, before_write_at_once, export_may_replace, for_export, wait_for_own_write, wait_for_save_to,
 };
 use super::save::{
     FreeNames, Losing, ReplaceAsk, ReplaceRules, WriteContext, ask_before_losing_with, check_source_overwrite, checks_replaced, claim_names,
@@ -329,8 +329,9 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     let doc_at = app.session.document_mut(uid).map(|st| (st.uid, st.reverts));
     let asking = ReplaceAsk::with(app, doc_at, &path, exists.clone(), allowed.clone(), losing.clone());
     let rerun = with_path(&again, &path);
-    // The question whether the export may replace files is asked under the request's scope.
-    let asked_access = (vectorcraft_engine::file_access::ScopeHandle::capture(), app.automation_asked());
+    // The question whether the export may replace files is asked under the request's scope, and its OK keeps what the
+    // save panel's answer allows.
+    let asked_access = (vectorcraft_engine::file_access::ScopeHandle::capture(), app.automation_asked(), PickedOwn::of(app));
     let native_links = links.clone();
     let encode = move |doc: &vectorcraft_doc::Document, params: &Value| {
         checking_type_edges(type_edges, || with_trim_inner_lobes(trim_inner_lobes, || fileio::encode_all_with_base(doc, f.id, params, links.base())))
@@ -543,7 +544,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         }
         // Nothing written: asked first.
         if staged.is_none() && !replaces.is_empty() {
-            let (scope, automated) = asked_access;
+            let (scope, automated, picked) = asked_access;
             scope.run(|| {
                 crate::file_asks::as_automated(app, automated, |app| {
                     let then = Box::new(move |app: &mut VectorcraftApp| {
@@ -552,7 +553,9 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                         })
                     });
                     let (note, then) = losing.asking(&replaces, then);
-                    crate::dialogs::confirm::ask_replace_files_noting(app, uid, &replaces, &allowed_before, &note, then);
+                    picked.run(app, |app| {
+                        crate::dialogs::confirm::ask_replace_files_noting(app, uid, &replaces, &allowed_before, &note, then);
+                    });
                 });
             });
             return Ok(json!({"pending": crate::dialogs::confirm::REPLACE_FILES}));
@@ -603,7 +606,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         let note = committed_note(batch.written());
         let agreed = replaces.clone();
         let resume = move |app: &mut VectorcraftApp| {
-            batch.approve(&agreed);
+            batch.approve(&agreed, &PickedOwn::of(app));
             let asking = ReplaceAsk::new(app, "");
             batch.write_numbered(app, asking, export_as_scope, then).inspect_err(|e| report_write_error(app, true, &failed, e))
         };
@@ -2232,12 +2235,13 @@ impl OutputBatch {
         Ok(())
     }
 
-    /// Notes that a person just agreed to replace the files at `agreed` ([`OwnTarget::approve`]).
-    fn approve(&mut self, agreed: &[String]) {
+    /// Notes that a person agreed to replace the files at `agreed`, in the `versions` that were there at the answer
+    /// ([`OwnTarget::approve`]).
+    fn approve(&mut self, agreed: &[String], versions: &PickedOwn) {
         let agreed: std::collections::HashSet<&String> = agreed.iter().collect();
         for ((path, _, _), own_file) in self.files.entries.iter().zip(&mut self.own_files) {
             if agreed.contains(path) {
-                own_file.approve(path);
+                own_file.approve(path, versions);
             }
         }
     }
@@ -2272,6 +2276,7 @@ impl OutputBatch {
             let bytes = self.files.read(self.written)?;
             let written = if rules.creates(path) {
                 let create = create.ok_or("the export writer cannot create files without replacing them")?;
+                own_file.starts();
                 match create(path, &bytes) {
                     Ok(false) => return Ok(json!({"replaces": [path]})),
                     written => written.map(|_| ()),
@@ -2323,7 +2328,7 @@ impl OutputBatch {
             &replaces,
             committed_note(self.written),
             Box::new(move |app| {
-                self.approve(&agreed);
+                self.approve(&agreed, &PickedOwn::of(app));
                 let asking = ReplaceAsk::new(app, "");
                 self.write_numbered(app, asking, scope, then)
             }),

@@ -45,8 +45,8 @@ type Work = Box<dyn FnOnce(Writer) -> Result<Value, String> + Send>;
 /// Applies a result on the UI thread (document state, status, recent files) → the command result.
 type Then = Box<dyn FnOnce(&mut VectorcraftApp, Result<Value, String>) -> Result<Value, String>>;
 
-/// A job's id and the work's result, back from the worker.
-type Done = (u64, Result<Value, String>);
+/// A job's id, a moment right after its work and the work's result, back from the worker.
+type Done = (u64, fileio::FileMoment, Result<Value, String>);
 
 /// Work waiting on a [`Lane`].
 type Task = Box<dyn FnOnce(&Lane) + Send>;
@@ -698,8 +698,10 @@ fn start(
                 let r = scope
                     .run(|| vectorcraft_engine::guard::catch_panic(work))
                     .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
+                // The next job can write the same file before the app takes this result.
+                let ended = fileio::FileMoment::now();
                 // The app may have quit meanwhile: nothing to hand it to.
-                let _ = tx.send((id, r));
+                let _ = tx.send((id, ended, r));
                 lane.notify();
             }),
         );
@@ -1205,7 +1207,7 @@ pub fn wait_until(app: &mut VectorcraftApp, ready: impl Fn(&VectorcraftApp) -> b
             app.background.lane = Lane::default();
             app.background.results = None;
             for job in std::mem::take(&mut app.background.jobs) {
-                apply(app, job, Err(WORKER_STOPPED.into()));
+                apply(app, job, fileio::FileMoment::now(), Err(WORKER_STOPPED.into()));
             }
             return;
         };
@@ -1245,10 +1247,10 @@ impl<T> Drop for JobReply<T> {
     }
 }
 
-fn finish(app: &mut VectorcraftApp, (id, r): Done) {
+fn finish(app: &mut VectorcraftApp, (id, ended, r): Done) {
     let Some(i) = app.background.jobs.iter().position(|j| j.id == id) else { return };
     let job = app.background.jobs.remove(i);
-    apply(app, job, r);
+    apply(app, job, ended, r);
 }
 
 /// Does the status bar still show what a job left there? No line has been set since `sets`
@@ -1287,15 +1289,15 @@ pub(crate) fn show_print_failure(app: &mut VectorcraftApp, show: impl FnOnce(&mu
 /// while the status bar still shows the job's own line ([`status_unchanged`]) and the job's
 /// callback set no line of its own. If a print refusal is still shown in place of the pending line,
 /// the callback can report a new line with the refusal in its notes. A failure without a new line
-/// goes in the refusal's notes.
-fn apply(app: &mut VectorcraftApp, job: Job, r: Result<Value, String>) {
+/// goes in the refusal's notes. The job's work was done at `ended`.
+fn apply(app: &mut VectorcraftApp, job: Job, ended: fileio::FileMoment, r: Result<Value, String>) {
     // The job is off the list: a file it was saving to is no longer kept for its document.
     if job.own_file.is_some() {
         crate::io::save::tell_saving_files(app);
     }
     // The line an export sets in place of Cancel Export's is replaced by the next export it reached.
     let cancel_line = job.kind == Kind::Export && job.cancelled() && app.background.export_cancel_line == Some(app.ui.status_sets);
-    let Job { label, sets, line, failure_note_at, then, .. } = job;
+    let Job { label, sets, line, failure_note_at, owner, then, .. } = job;
     let shown = status_unchanged(app, sets, &line);
     let before = app.ui.status_sets;
     let refusal = failure_note_at.filter(|(at, status)| *at == before && *status == app.ui.status);
@@ -1303,6 +1305,10 @@ fn apply(app: &mut VectorcraftApp, job: Job, r: Result<Value, String>) {
     let previous = std::mem::replace(&mut app.background.displaced_status, displaced);
     let result = then(app, r);
     app.background.displaced_status = previous;
+    // File › Revert can have read the file that the job wrote meanwhile.
+    if let Some(uid) = owner {
+        app.session.settle_own_file(uid, ended);
+    }
     if cancel_line {
         app.background.export_cancel_line = Some(app.ui.status_sets);
     }

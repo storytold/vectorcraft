@@ -4384,8 +4384,10 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
     let own_file = file.own_file.take();
     let mut r = open_loaded(s, file.loaded, file.links, file.path, &file.opts, file.as_template, file.policy_changed)?;
     let st = s.doc_mut()?;
-    // A file that changed during the read already has a version that records the change.
-    st.own_file.note_read(st.path.as_deref().and_then(|path| own_file.or_else(|| super::OwnFile::now(path))));
+    // No write of this document came before the read. A file that changed during the read already has a version
+    // that records the change.
+    let began = super::FileMoment::now();
+    st.own_file.note_read(st.path.as_deref().and_then(|path| own_file.or_else(|| super::OwnFile::now(path))), began);
     st.links_format = links_format;
     // A document that Save writes back to its file has that file as its own.
     if st.path.is_none() {

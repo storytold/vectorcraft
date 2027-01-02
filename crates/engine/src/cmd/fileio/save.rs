@@ -2226,14 +2226,18 @@ fn save_unless(
     stop: impl FnOnce(&[&str], Range<usize>, &[usize]) -> Option<Value>,
     before_write: &mut dyn FnMut(&str),
 ) -> Result<Value> {
-    super::over_own_file_at(s, p, |s| save_files(s, mode, p, stop, before_write))
+    // Before the moment of `over_own_file_at`, which records the version of the last file that leads to the
+    // document's own: that one counts.
+    let began = super::FileMoment::now();
+    super::over_own_file_at(s, p, |s| save_files(s, mode, p, began, stop, before_write))
 }
 
-/// [`save_unless`] while the document's own file is compared before it is replaced.
+/// [`save_unless`] while the document's own file is compared before it is replaced. The save `began` before that.
 fn save_files(
     s: &mut Session,
     mode: SaveMode,
     p: &Value,
+    began: super::FileMoment,
     stop: impl FnOnce(&[&str], Range<usize>, &[usize]) -> Option<Value>,
     before_write: &mut dyn FnMut(&str),
 ) -> Result<Value> {
@@ -2282,7 +2286,7 @@ fn save_files(
     add_save_warnings(&mut out, job.complete(s, uid));
     if let (Some(path), Some((metadata, digest))) = (target, wrote) {
         let written = OwnFile::written(&path, metadata.len(), metadata.modified().ok(), Some(digest));
-        s.note_own_file(uid, &path, written);
+        s.note_own_file(uid, &path, written, began);
         s.note_saved_file(SavedFile { uid, path, metadata, digest, scope: crate::file_access::ScopeHandle::capture_roots() });
     }
     leave_out_unreadable_save_paths(&mut out, str_param(p, "path"));
@@ -2343,7 +2347,7 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let path = st.path.clone().ok_or_else(|| bad("file.revert", "the document has never been saved"))?;
     let svg_open_sizing = st.svg_open_sizing;
     let text_as = st.opened_text_as;
-    let stamp = super::source_stamp(&path);
+    let (began, stamp) = (super::FileMoment::now(), super::source_stamp(&path));
     let input = super::reader::input(&path, &Value::Null, || read_document_file(&path)).map_err(|e| super::access::naming_in_error(e, &path))?;
     let opts = LoadOptions { svg_sizing: svg_open_sizing, text_as, path: Some(path.clone()), ..Default::default() };
     let (loaded, own_file) = input.read(|input| {
@@ -2363,7 +2367,7 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     crate::cmd::recovery::forget(s, uid);
     s.replace_document(index, doc);
     let st = s.doc_mut()?;
-    st.own_file.note_read(own_file.or_else(|| OwnFile::now(&path)));
+    st.own_file.note_read(own_file.or_else(|| OwnFile::now(&path)), began);
     st.svg_open_sizing = svg_open_sizing;
     st.svg_open_restored = matches!(format.id, "svg" | "svgz") && restored;
     st.svg_open_physical = st.svg_open_restored && svg_physical_size;
