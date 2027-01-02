@@ -5742,9 +5742,15 @@ mod tests {
                 let mut covered = false;
                 for art in &sc.doc.patterns[0].art {
                     art.walk(&mut |n| {
-                        if let NodeKind::Path { path, rule, .. } = &n.kind {
-                            let winding = path.to_bezpath().winding(Point::new(x, 20.0));
-                            covered |= if *rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 };
+                        // The members of a compound path are filled as one path.
+                        let (paths, rule) = match &n.kind {
+                            NodeKind::Path { path, rule, .. } => (vec![path], *rule),
+                            NodeKind::Compound { children, rule } => (children.iter().filter_map(|c| c.path_data()).collect(), *rule),
+                            _ => return,
+                        };
+                        if n.appearance.has_drawn_fill() {
+                            let winding: i32 = paths.iter().map(|path| path.to_bezpath().winding(Point::new(x, 20.0))).sum();
+                            covered |= if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 };
                         }
                     });
                 }
