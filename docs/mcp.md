@@ -5829,8 +5829,10 @@ Control bar stay as they are.
 The commands that open a panel to work in, such as `ui.retype`, `edit.colorSettings {}` and `window.learn {show: true}`,
 bring the panel into view and never hide it. A panel that shows already stays open: an open flyout closes when the panel
 floats or is docked between the flyout's icons and the canvas, a floating panel comes in front of the others, and a
-group minimized to its title bar opens. While Tab or Shift+Tab hides the panels, these commands show them again, also
-when a click in the Control bar or a double-click on a tool runs them. A control of a panel at a window edge, as
+group minimized to its title bar opens. In a narrow window, a flyout that reaches over the docked panel from the other
+side of the canvas closes too, once the window has drawn both; `ui.docking`'s `flyout` names it until then. A flyout
+that reaches only other groups of that dock column stays open. While Tab or Shift+Tab hides the panels, these commands
+show them again, also when a click in the Control bar or a double-click on a tool runs them. A control of a panel at a window edge, as
 described below, can leave the other panels hidden when the panel it opens is docked at that edge too.
 
 After such a command, the panel can still be out of sight:
@@ -5838,7 +5840,6 @@ After such a command, the panel can still be out of sight:
 - In Presentation Mode, which hides every panel, the panel shows when the mode ends, and `window.learn {show: true}`
   answers false. Some of the commands, such as `ui.threeDMaterials`, are refused there.
 - In Full Screen Mode, which shows the canvas alone, the panel shows once Tab shows the panels or the mode ends.
-- In a narrow window, an open flyout can cover a panel that is docked on the other side of the canvas.
 
 While Tab or Shift+Tab hides the panels, resting the pointer for 0.3 s on a 6 pt band along the left or right edge of
 the area below the bars shows the panels docked on that side of the canvas, over the canvas's edge; the canvas keeps its

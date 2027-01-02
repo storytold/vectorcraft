@@ -104,9 +104,274 @@ fn a_command_shows_its_floating_panel_over_an_open_flyout() {
     }
 }
 
+/// Where the last frame drew the open flyout, or `None` when it drew none.
+fn flyout_rect(h: &Harness) -> Option<Rect> {
+    open_flyout_rect(&h.app, &h.ctx)
+}
+
+/// Gives the window the width at which the flyout of Color reaches `over` points past the inner edge of the column that
+/// holds `panel`, across the canvas, and returns a point 5 points inside that edge at the height of the flyout. The flyout
+/// is closed then.
+fn narrow_window(h: &mut Harness, panel: &str, over: f32) -> Pos2 {
+    open_flyout(h, "color");
+    let flyout = flyout_rect(h).expect("the flyout is drawn");
+    let column = column_rect(&h.app, panel).expect("the column is drawn");
+    let gap = (flyout.left() - column.right()).max(column.left() - flyout.right());
+    assert!(gap > 100.0, "the canvas of the wide window keeps {panel} and the flyout apart");
+    h.app.ui.open_panel = None;
+    h.screen.max.x -= gap + over;
+    h.frames(3);
+    let column = column_rect(&h.app, panel).expect("the column is drawn in the narrow window");
+    let edge = if column.center().x < h.canvas().center().x { column.right() - 5.0 } else { column.left() + 5.0 };
+    pos2(edge, flyout.center().y)
+}
+
+/// Whether an open flyout is on top at `point`: the flyout reaches the point, and the layer on top there is the one that the
+/// middle of the flyout shows. The id of that egui layer is not the flyout's own id, which [`panel_layers`] holds.
+fn flyout_at(h: &Harness, point: Pos2) -> bool {
+    let top = |at: Pos2| h.ctx.layer_id_at(at).filter(|layer| layer.order != egui::Order::Background);
+    flyout_rect(h).is_some_and(|flyout| flyout.contains(point) && top(point).is_some() && top(point) == top(flyout.center()))
+}
+
+/// Draws frames without input for as long as the window asks for them, and at most 20.
+fn draw_while_asked(h: &mut Harness) {
+    for _ in 0..20 {
+        if !h.ctx.has_requested_repaint() {
+            break;
+        }
+        h.frame(vec![]);
+    }
+}
+
+/// In a window too narrow for both, a flyout that reaches over a panel docked on the other side of the canvas closes when a
+/// command shows that panel, and opens again from its icon. One that ends before the panel stays open. Both hold with the
+/// icons on either side.
+#[test]
+fn a_flyout_over_the_dock_across_a_narrow_canvas_closes() {
+    for (icons, panel, over, closes) in [
+        (DockEdge::End, "brushes", 40.0, true),
+        (DockEdge::End, "brushes", -10.0, false),
+        (DockEdge::Start, "properties", 40.0, true),
+        (DockEdge::Start, "properties", -10.0, false),
+    ] {
+        let mut h = Harness::new();
+        let at_start = if icons == DockEdge::Start { "color" } else { panel };
+        h.app.run("window.panel.dock", json!({"panel": at_start, "side": "Start"})).unwrap();
+        let ctx = h.ctx.clone();
+        apply(&mut h.app, Some(&ctx), vec![Action::set_iconic("color".to_owned(), true)]).unwrap();
+        h.frames(3);
+        let side = |panel: &str| column_of(&h.layout(), panel).and_then(|(slot, _)| slot).map(|(edge, _)| edge);
+        assert_eq!(side("color"), Some(icons), "the side of the icons");
+        assert!(side(panel).is_some_and(|edge| edge != icons), "{panel} is docked across the canvas");
+        let point = narrow_window(&mut h, panel, over);
+        open_flyout(&mut h, "color");
+        assert_eq!(flyout_at(&h, point), closes, "{panel} under the flyout at {over}");
+        reveal_panel(&mut h.app, panel).unwrap();
+        h.frames(10);
+        assert_eq!(h.app.ui.open_panel.as_deref(), (!closes).then_some("color"), "{panel} at {over}");
+        assert!(!flyout_at(&h, point), "{panel} is in view at {over}");
+        open_flyout(&mut h, "color");
+    }
+}
+
+/// Across a narrow canvas, a flyout that reaches over the upper of two groups in a column closes for a panel of that group
+/// and stays open for one of the group below it, which it leaves in view.
+#[test]
+fn a_flyout_over_another_group_of_the_column_stays_open() {
+    let mut h = Harness::new();
+    h.app.run("window.panel.dock", json!({"panel": "brushes", "side": "Start"})).unwrap();
+    h.app.run("window.panel.dock", json!({"panel": "swatches", "below": "brushes"})).unwrap();
+    let ctx = h.ctx.clone();
+    apply(&mut h.app, Some(&ctx), vec![Action::resize_group("brushes".to_owned(), Some(600.0))]).unwrap();
+    h.frames(3);
+    let point = narrow_window(&mut h, "brushes", 40.0);
+    for (panel, closes) in [("brushes", true), ("swatches", false)] {
+        open_flyout(&mut h, "color");
+        let flyout = flyout_rect(&h).expect("the flyout is drawn");
+        let [upper, lower] = ["brushes", "swatches"].map(|panel| h.tab(panel).expect("the tab is drawn").top());
+        assert!(upper < flyout.bottom() && flyout.bottom() < lower, "{flyout:?} ends between the headers at {upper} and {lower}");
+        assert!(flyout_at(&h, point), "the flyout reaches over the column");
+        reveal_panel(&mut h.app, panel).unwrap();
+        h.frames(10);
+        assert_eq!(h.app.ui.open_panel.as_deref(), (!closes).then_some("color"), "{panel}");
+    }
+}
+
+/// The room of a group is the part of its column from its own header to the next group's, whichever of its tabs names it.
+/// The last group reaches the bottom of the column, and a group scrolled out of the column has no room. The divider above a
+/// group whose tabs are hidden, or the header of a minimized group above it, stands in for its header.
+#[test]
+fn a_group_takes_its_part_of_the_column() {
+    let names = |panels: &[&str]| panels.iter().map(|panel| (*panel).to_owned()).collect::<Vec<_>>();
+    let groups = [["a", "b"].as_slice(), &["c"], &["d"], &["e"]].map(|panels| Group::new(names(panels), 0));
+    let layout_with = |groups: Vec<Group<String>>| Layout::new(Some(Node::dock(DockEdge::Start, vec![Column::new(groups)])), Vec::new());
+    let layout = layout_with(groups.to_vec());
+    let column = Rect::from_min_max(pos2(10.0, 50.0), pos2(210.0, 650.0));
+    let columns = [("a".to_owned(), column)];
+    let source = |kind: SourceKind<String>, top: f32| {
+        let rect = Rect::from_min_size(pos2(20.0, top), vec2(60.0, 20.0));
+        DockSource::new(kind, rect, egui::Id::NULL)
+    };
+    let sources = [
+        source(SourceKind::Tab("a".to_owned()), 54.0),
+        source(SourceKind::Tab("b".to_owned()), 54.0),
+        source(SourceKind::GroupBar("a".to_owned()), 50.0),
+        source(SourceKind::Tab("c".to_owned()), 250.0),
+        source(SourceKind::GroupBar("d".to_owned()), 450.0),
+        source(SourceKind::Tab("e".to_owned()), 700.0),
+    ];
+    let room = |panel: &str| group_rect_in(&layout, &columns, &sources, panel);
+    let part = |top: f32, bottom: f32| Some(Rect::from_min_max(pos2(10.0, top), pos2(210.0, bottom)));
+    assert_eq!(room("a"), part(50.0, 250.0));
+    assert_eq!(room("b"), part(50.0, 250.0), "behind another tab");
+    assert_eq!(room("c"), part(250.0, 450.0));
+    assert_eq!(room("d"), part(450.0, 650.0), "the next header is under the column");
+    assert_eq!(room("e").map(|rect| rect.is_positive()), Some(false), "scrolled out of the column");
+    assert_eq!(room("x"), None, "not in the layout");
+
+    let hidden_tabs = [
+        source(SourceKind::Tab("a".to_owned()), 54.0),
+        source(SourceKind::Divider(DividerKind::Groups("a".to_owned())), 240.0),
+        source(SourceKind::Tab("d".to_owned()), 450.0),
+    ];
+    let room = |panel: &str| group_rect_in(&layout, &columns, &hidden_tabs, panel);
+    assert_eq!(room("a"), part(54.0, 250.0), "above a group with hidden tabs");
+    assert_eq!(room("c"), part(250.0, 450.0), "with hidden tabs");
+
+    let mut folded = groups.to_vec();
+    folded[1].minimized = true;
+    let sources = [source(SourceKind::Tab("a".to_owned()), 54.0), source(SourceKind::Tab("c".to_owned()), 250.0)];
+    let room = group_rect_in(&layout_with(folded), &columns, &sources, "d");
+    assert_eq!(room, part(270.0, 650.0), "with hidden tabs, under a minimized group");
+}
+
+/// A reset of the workspace opens the flyout that the workspace was saved with. The flyout stays open also when a command
+/// showed a panel under the flyout just before the reset.
+#[test]
+fn a_reset_keeps_the_flyout_it_opens() {
+    let mut h = Harness::new();
+    h.app.run("window.panel.dock", json!({"panel": "brushes", "side": "Start"})).unwrap();
+    h.frames(3);
+    let point = narrow_window(&mut h, "brushes", 40.0);
+    open_flyout(&mut h, "color");
+    h.app.run("window.workspace.new", json!({"name": "Drawing"})).unwrap();
+    reveal_panel(&mut h.app, "brushes").unwrap();
+    assert!(h.app.dock_rt.beside_flyout.is_some(), "the flyout waits for the next frame to close");
+    h.app.run("window.workspace.reset", json!({})).unwrap();
+    h.frames(10);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("color"));
+    assert!(flyout_at(&h, point), "the flyout is drawn over Brushes, as it was saved");
+}
+
+/// A click on a tab of an open flyout shows that panel and leaves the keyboard with the field that has it. It gives the
+/// keyboard to no control of the panel that it shows: when nothing had the keyboard, or a control of the panel that goes,
+/// nothing has it after the click. The flyout stays open, also with Auto-Collapse Iconic Panels.
+#[test]
+fn a_click_on_a_tab_of_a_flyout_leaves_the_keyboard_alone() {
+    let mut h = with_selection();
+    open_flyout(&mut h, "appearance");
+    focus_properties(&mut h.app).unwrap();
+    h.frames(4);
+    assert!(rotate_focused(&h), "the Rotate field of Properties has the keyboard");
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("appearance"), "the flyout beside Properties is open");
+    let tab = h.tab("graphicStyles").expect("the Graphic Styles tab is drawn").center();
+    assert!(flyout_on_top(&h.app, &h.ctx, tab), "the tab is in the flyout");
+    assert!(!flyout_on_top(&h.app, &h.ctx, h.canvas().left_center()), "the far side of the canvas is not");
+    h.click(tab);
+    h.frames(2);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("graphicStyles"), "the click shows the panel of the tab");
+    assert!(rotate_focused(&h), "the field keeps the keyboard: {:?}", h.focused_node());
+
+    for (auto_collapse, in_flyout) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("auto-collapse {auto_collapse}, a control of the flyout focused {in_flyout}");
+        let mut h = with_selection();
+        h.app.session.prefs.auto_collapse_icon_panels = auto_collapse;
+        h.frames(2);
+        if in_flyout {
+            open_flyout(&mut h, "appearance");
+        } else {
+            h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+            h.frames(2);
+        }
+        assert_eq!(h.app.ui.open_panel.as_deref(), Some("appearance"), "{case}: the flyout is open");
+        assert_eq!(focus::has_any(&h.ctx), in_flyout, "{case}: before the click, {:?}", h.focused_node());
+        h.click(h.tab("graphicStyles").expect("the Graphic Styles tab is drawn").center());
+        h.frames(2);
+        assert_eq!(h.app.ui.open_panel.as_deref(), Some("graphicStyles"), "{case}: the click shows the panel of the tab");
+        assert!(!focus::has_any(&h.ctx), "{case}: after the click, {:?}", h.focused_node());
+    }
+
+    // A command that opens another flyout before the next frame gives the keyboard to that panel.
+    let mut h = with_selection();
+    h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+    h.frames(2);
+    let tab = h.tab("graphicStyles").expect("the Graphic Styles tab is drawn").center();
+    h.frame(vec![Event::PointerMoved(tab), button(tab, true)]);
+    h.frame(vec![button(tab, false)]);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("graphicStyles"), "the click picks the tab");
+    open_flyout(&mut h, "color");
+    assert!(focus::has_any(&h.ctx), "a control of Color has the keyboard");
+}
+
+/// The dock compares the flyout with the panel once it has drawn both, and asks for the frames that this takes: for a
+/// flyout that opened or got wider just before the command, a closed panel that comes back to its column and a panel that
+/// Tab hides. A flyout that a later command asks for stays open.
+#[test]
+fn a_flyout_across_the_canvas_closes_once_both_are_drawn() {
+    type Step = fn(&mut Harness);
+    let show_brushes: Step = |h| {
+        reveal_panel(&mut h.app, "brushes").unwrap();
+    };
+    // The Control bar takes its height in the pass that draws the change, so that pass draws the dock more than once.
+    let show_bar_and_brushes: Step = |h| {
+        h.app.ui.control_bar = !h.app.ui.control_bar;
+        reveal_panel(&mut h.app, "brushes").unwrap();
+    };
+    let show_color: Step = |h| {
+        h.app.run("window.panel.activate", json!({"panel": "color"})).unwrap();
+    };
+    let close_brushes: Step = |h| {
+        h.app.run("window.panel.close", json!({"panel": "brushes"})).unwrap();
+        h.frames(3);
+        assert!(!h.layout().contains(&"brushes".to_owned()), "Brushes is closed");
+        open_flyout(h, "color");
+    };
+    let hide_panels: Step = |h| {
+        open_flyout(h, "color");
+        h.hide_panels(ChromeToggle::Panels);
+    };
+    let widen_color: Step = |h| {
+        open_flyout(h, "color");
+        let width = flyout_rect(h).expect("the flyout is drawn").width() + 60.0;
+        let ctx = h.ctx.clone();
+        apply(&mut h.app, Some(&ctx), vec![Action::resize_flyout_width("color".to_owned(), Some(width))]).unwrap();
+    };
+    let cases: [(&str, f32, [Step; 2], Option<&str>); 6] = [
+        ("a flyout not drawn yet", 40.0, [show_color, show_brushes], None),
+        ("a flyout not drawn at its new width yet", -10.0, [widen_color, show_brushes], None),
+        ("a flyout that gets wider as the Control bar changes", -10.0, [widen_color, show_bar_and_brushes], None),
+        ("a closed panel", 40.0, [close_brushes, show_brushes], None),
+        ("hidden panels", 40.0, [hide_panels, show_brushes], None),
+        ("a flyout asked for last", 40.0, [show_brushes, show_color], Some("color")),
+    ];
+    for (case, over, steps, flyout) in cases {
+        let mut h = Harness::new();
+        h.app.run("window.panel.dock", json!({"panel": "brushes", "side": "Start"})).unwrap();
+        h.frames(3);
+        let point = narrow_window(&mut h, "brushes", over);
+        for step in steps {
+            step(&mut h);
+        }
+        draw_while_asked(&mut h);
+        assert!(panels_shown(&h.app), "{case}: the panels show");
+        assert_eq!(h.app.ui.open_panel.as_deref(), flyout, "{case}");
+        assert_eq!(flyout_at(&h, point), flyout.is_some(), "{case}: what lies over Brushes");
+    }
+}
+
 /// A flyout opens towards the canvas, over the columns on that side of its icons. It closes for a panel in such a column. It
-/// stays open for one between the icons and the window edge and for one docked on the other side of the canvas, however far
-/// in.
+/// stays open for one between the icons and the window edge. In a window with room for both, it also stays open for one
+/// docked on the other side of the canvas, however far in.
 #[test]
 fn the_flyout_closes_for_a_docked_panel_under_it() {
     let mut h = Harness::new();
@@ -436,6 +701,39 @@ fn a_focus_request_waits_for_the_panel_its_command_shows() {
     cancel_hidden_focus(&mut h.app);
     h.frames(3);
     assert!(rotate_focused(&h) && !panels_shown(&h.app), "behind a tab of the revealed edge");
+}
+
+/// Of two commands that run in one pass of the dock, the last has its panel in front, also when that panel was in front
+/// before the pass and the first command asked for another tab of its group, closed the panel or minimized the group. The
+/// field that it highlights takes the keyboard then.
+#[test]
+fn the_last_command_of_a_pass_has_its_tab_in_front() {
+    let close = || ("window.panel.close", json!({"panel": "character"}));
+    for (other, in_flyout, (first, params)) in [
+        ("layers", false, ("window.panel.activate", json!({"panel": "layers"}))),
+        ("color", true, ("window.panel.activate", json!({"panel": "color"}))),
+        ("layers", false, close()),
+        ("color", true, close()),
+        ("layers", false, ("window.panel.minimize", json!({"panel": "character", "minimized": true}))),
+    ] {
+        let mut h = Harness::new();
+        h.app.run("window.panel.dock", json!({"panel": "character", "anchor": other})).unwrap();
+        h.app.run("window.panel.activate", json!({"panel": "character"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.ui.open_panel.as_deref(), in_flyout.then_some("character"), "where {other} is");
+        assert!(visible(&h.app, "character"), "Character is in front of {other}");
+        in_dock_pass(&mut h, |app| {
+            app.run(first, params)?;
+            app.run("type.highlightFontSize", json!({}))
+        })
+        .unwrap();
+        h.frames(4);
+        let case = format!("beside {other} after {first}");
+        assert_eq!(front_of_group(&h.layout(), "character").as_deref(), Some("character"), "the tab {case}");
+        assert!(h.named("character", Role::TabPanel).is_some(), "Character is drawn {case}");
+        let focused = h.focused_node().and_then(|node| node.label()).map(str::to_lowercase);
+        assert_eq!(focused.as_deref(), Some("font size"), "the field takes the keyboard {case}");
+    }
 }
 
 /// A change that the layout refuses shows no panel: the flyout stays closed, and the field that was to take the keyboard
