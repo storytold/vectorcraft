@@ -9568,6 +9568,7 @@ dependencies = [
 name = "vectorcraft-eps"
 version = "0.28.0-dev"
 dependencies = [
+ "craft-codepage",
  "craft-eps",
  "craft-geom",
  "craft-image-codecs",

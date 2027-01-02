@@ -29,6 +29,7 @@
 //! - `scene`: the document walk that writes the page.
 //! - `print`: print jobs as PostScript files ([`print()`]), their pages drawn by `scene`.
 //! - `ppd`: PostScript Printer Description files ([`parse_ppd`]): page sizes and imageable areas.
+//! - `ppd_names`: the names in those files, read in the encoding the file states.
 //! - `legacy_ai`: legacy `.ai` files of version 7 ([`export_legacy_ai`]), with their layers and groups.
 //! - `ai_editing`: the editing copy of the art a PDF-compatible `.ai` file carries
 //!   ([`export_ai_editing`], [`ai_private_data`]).
@@ -45,6 +46,7 @@ mod legacy_ai;
 pub mod mojikumi_file;
 mod object_data;
 mod ppd;
+mod ppd_names;
 mod print;
 mod scene;
 

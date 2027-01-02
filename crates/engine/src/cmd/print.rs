@@ -75,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Read PPD",
             [],
             None,
-            "{path} read a PostScript Printer Description (.ppd, at most 4 MB) → {path, nickname, languageLevel (null: not given), resolution: [x, y] (its default, dpi; null: not given), defaultPageSize, pageSizes: [{name (the keyword print.setup's ppd.pageSize takes), label, width, height (pt), edges: [left, top, right, bottom] (pt its imageable area leaves; null: none given)}]} (sizes from 3 to 14400 pt)",
+            "{path} read a PostScript Printer Description (.ppd, at most 4 MB; its names, with their hexadecimal codes, in the encoding its *LanguageEncoding states: ISOLatin1, WindowsANSI or UTF-8; a code that can't be read stays as written) → {path, nickname, languageLevel (null: not given), resolution: [x, y] (its default, dpi; null: not given), defaultPageSize, pageSizes: [{name (the keyword print.setup's ppd.pageSize takes), label, width, height (pt), edges: [left, top, right, bottom] (pt its imageable area leaves; null: none given)}]} (sizes from 3 to 14400 pt)",
             always,
             ppd_info
         ),

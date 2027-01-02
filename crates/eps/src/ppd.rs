@@ -5,7 +5,10 @@
 //! The syntax is the one <https://www.cups.org/doc/spec-ppd.html> describes: a `*PPD-Adobe:`
 //! header, `*%` comment lines and `*Keyword Option/Translation: value` lines whose
 //! value is a bare string or a quoted string that may run over several lines (`*End` after a
-//! quoted value is skipped). Keywords this reader doesn't use are skipped.
+//! quoted value is skipped). Keywords this reader doesn't use are skipped. The printer's name and the
+//! translations of page sizes are read in the encoding that `*LanguageEncoding` states.
+
+use crate::ppd_names::{Encoding, file_text};
 
 /// The largest PPD file accepted (bytes); callers bound their reads to this limit plus one.
 pub const MAX_PPD_BYTES: usize = 4 << 20;
@@ -34,7 +37,7 @@ pub struct Ppd {
 pub struct PpdPageSize {
     /// The option keyword (`Letter`, `A4`).
     pub name: String,
-    /// Its translation string, else the keyword.
+    /// Its translation string with the hexadecimal codes in it read, else the keyword.
     pub label: String,
     /// `*PaperDimension` (pt), else the `/PageSize [w h]` of its code.
     pub width: f64,
@@ -80,20 +83,19 @@ pub fn parse_ppd(bytes: &[u8]) -> Result<Ppd, String> {
     if bytes.len() > MAX_PPD_BYTES {
         return Err(format!("the PPD file is larger than {} MB", MAX_PPD_BYTES >> 20));
     }
-    // Preserve UTF-8 when valid; otherwise decode each ISO 8859-1 byte without losing labels.
-    let text = match std::str::from_utf8(bytes) {
-        Ok(text) => std::borrow::Cow::Borrowed(text),
-        Err(_) => std::borrow::Cow::Owned(bytes.iter().map(|&byte| char::from(byte)).collect::<String>()),
-    };
+    let text = file_text(bytes);
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let header = "*PPD-Adobe:"; // brand-ok: the header keyword every PPD file starts with
     if !text.trim_start().starts_with(header) {
         return Err("not a PPD file: it doesn't start with the PPD header".into());
     }
     let mut ppd = Ppd::default();
-    let mut model = String::new();
-    // Page sizes by keyword, in the order they first appear; dimensions and areas come later.
-    let mut sizes: Vec<(String, String)> = vec![];
+    // The names as written: the line that states their encoding can come after them.
+    let (mut nickname, mut model) = (String::new(), String::new());
+    let mut encoding = None;
+    // Page sizes by keyword with their translations, in the order they first appear; dimensions and
+    // areas come later.
+    let mut sizes: Vec<(String, &str)> = vec![];
     let mut code_sizes = std::collections::HashMap::new();
     let mut dims = std::collections::HashMap::new();
     let mut areas = std::collections::HashMap::new();
@@ -130,15 +132,15 @@ pub fn parse_ppd(bytes: &[u8]) -> Result<Ppd, String> {
         }
         let value = e.value.trim();
         match e.keyword {
-            "NickName" => ppd.nickname = clean(value),
-            "ModelName" => model = clean(value),
+            "LanguageEncoding" if encoding.is_none() && !value.is_empty() => encoding = Some(Encoding::of(value)),
+            "NickName" => nickname = e.value,
+            "ModelName" => model = e.value,
             "LanguageLevel" => ppd.language_level = value.parse().ok().filter(|l| (1..=99).contains(l)),
             "DefaultResolution" => ppd.default_resolution = resolution(value),
             "DefaultPageSize" if !value.is_empty() => ppd.default_page_size = Some(value.to_string()),
             "PageSize" if !e.option.is_empty() && e.option != "Custom" => {
                 if sizes.len() < MAX_PAGE_SIZES && seen.insert(e.option.to_string()) {
-                    let label = if e.translation.trim().is_empty() { e.option } else { e.translation.trim() };
-                    sizes.push((e.option.to_string(), clean(label)));
+                    sizes.push((e.option.to_string(), e.translation));
                 }
                 if let Some(s) = code_size(value) {
                     code_sizes.insert(e.option.to_string(), s);
@@ -157,10 +159,12 @@ pub fn parse_ppd(bytes: &[u8]) -> Result<Ppd, String> {
             _ => {}
         }
     }
+    let encoding = encoding.unwrap_or_default();
+    ppd.nickname = encoding.name(&nickname);
     if ppd.nickname.is_empty() {
-        ppd.nickname = model;
+        ppd.nickname = encoding.name(&model);
     }
-    for (name, label) in sizes {
+    for (name, translation) in sizes {
         let Some((width, height)) = dims.get(&name).or_else(|| code_sizes.get(&name)).copied() else { continue };
         if !(PAPER.contains(&width) && PAPER.contains(&height)) {
             continue;
@@ -168,6 +172,7 @@ pub fn parse_ppd(bytes: &[u8]) -> Result<Ppd, String> {
         let imageable = areas.get(&name).copied().filter(|&[l, b, r, t]| {
             [l, b, r, t].iter().all(|v| v.is_finite()) && l >= 0.0 && b >= 0.0 && r <= width && t <= height && r >= l && t >= b
         });
+        let label = encoding.label(&name, translation);
         ppd.page_sizes.push(PpdPageSize { name, label, width, height, imageable });
     }
     Ok(ppd)
@@ -197,12 +202,6 @@ fn entry(head: &str) -> Option<Entry<'_>> {
         }
     };
     Some(Entry { keyword, option, translation, value: value.trim_start().to_string() })
-}
-
-/// A string value with line ends and control characters made spaces, at most 255 characters.
-fn clean(s: &str) -> String {
-    let s: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    s.trim().chars().take(255).collect()
 }
 
 /// The finite numbers in `s`, at most eight.
@@ -281,6 +280,91 @@ mod tests {
             let ppd = parse_ppd(bytes).unwrap();
             assert_eq!(ppd.nickname, expected);
             assert_eq!(ppd.page_sizes[0].label, expected);
+        }
+    }
+
+    /// A PPD file with the line `encoding`, whose printer and one page size (`Size`) have the name
+    /// `written`.
+    fn named(encoding: &str, written: &[u8]) -> Vec<u8> {
+        let head = format!("*PPD-Adobe: \"4.3\"\n{encoding}\n*NickName: \"");
+        [head.as_bytes(), written, b"\"\n*PageSize Size/", written, b": \"/PageSize[200 300]\"\n"].concat()
+    }
+
+    #[test]
+    fn ppd_names_are_read_in_the_encoding_the_file_states() {
+        let (none, latin, windows) = ("", "*LanguageEncoding: ISOLatin1", "*LanguageEncoding: WindowsANSI");
+        let (utf8, other) = ("*LanguageEncoding: UTF-8", "*LanguageEncoding: ISOLatin2");
+        let rows: [(&str, &[u8], &str); _] = [
+            (none, b"ausw<E4>hlen", "auswählen"),
+            (latin, b"<41 34> gro<DF>", "A4 groß"),
+            // ISO 8859-1 has no letter at 96, coded or not.
+            (latin, b"A4 <96> Foto", "A4 <96> Foto"),
+            (latin, b"A4 \x96 Foto", "A4 Foto"),
+            (windows, b"A4 <96> <84>Foto<93>", "A4 \u{2013} \u{201e}Foto\u{201c}"),
+            (windows, b"A4 \x96 gro\xdf", "A4 \u{2013} groß"),
+            (windows, b"Foto\x85", "Foto\u{2026}"),
+            ("*LanguageEncoding : windowsansi ", b"<80>", "\u{20ac}"),
+            // Windows code page 1252 has no letter at 81.
+            (windows, b"<4181>", "<4181>"),
+            (utf8, b"ausw<C3A4>hlen", "auswählen"),
+            ("*LanguageEncoding: utf8", b"<E3><83><AC>", "\u{30ec}"),
+            // A letter that is cut off, and a byte that starts none.
+            (utf8, b"<C3>x", "<C3>x"),
+            (utf8, b"<E4>x", "<E4>x"),
+            (other, b"<41>b<E4>", "Ab<E4>"),
+            // 83 4A is one letter in Shift JIS: 4A after another code is no ASCII letter.
+            ("*LanguageEncoding: JIS83-RKSJ", b"<41><83><4A>", "A<83><4A>"),
+            ("*LanguageEncoding: JIS83-RKSJ", b"<41>\xb6<4A>", "A\u{b6}<4A>"),
+            // No pairs of digits, no end, and a part after a loose bracket.
+            (none, b"<> <4> <4G> <E4", "<> <4> <4G> <E4"),
+            (none, b"a<b<41>", "a<bA"),
+            (none, b"A4<0D0A>Foto", "A4 Foto"),
+            (utf8, b"A4<E280A8>Foto", "A4 Foto"),
+        ];
+        for (encoding, written, expected) in rows {
+            let ppd = parse_ppd(&named(encoding, written)).unwrap();
+            let shown = String::from_utf8_lossy(written);
+            assert_eq!(ppd.nickname, expected, "printer, {encoding}, {shown}");
+            assert_eq!(ppd.page_sizes[0].label, expected, "page size, {encoding}, {shown}");
+        }
+    }
+
+    #[test]
+    fn ppd_encoding_counts_wherever_its_line_stands_and_however_lines_end() {
+        for end in ["\n", "\r\n", "\r"] {
+            let lines =
+                ["*PPD-Adobe: \"4.3\"", "*PageSize A/<96>: \"/PageSize[200 300]\"", "*LanguageEncodings: x", "*LanguageEncoding: WindowsANSI", ""];
+            let ppd = parse_ppd(lines.join(end).as_bytes()).unwrap();
+            assert_eq!(ppd.page_sizes[0].label, "\u{2013}", "{end:?}");
+        }
+        // A line inside a quoted value, and a blank value, state nothing.
+        let quoted = b"*PPD-Adobe: \"4.3\"\n*JCLOpen: \"\n*LanguageEncoding: WindowsANSI\n\"\n*End\n*LanguageEncoding:\n\
+            *LanguageEncoding: UTF-8\n*PageSize A/<C3A4>: \"/PageSize[200 300]\"\n";
+        assert_eq!(parse_ppd(quoted).unwrap().page_sizes[0].label, "ä");
+    }
+
+    #[test]
+    fn ppd_page_size_keywords_stay_as_written() {
+        let text = "*PPD-Adobe: \"4.3\"\n*DefaultPageSize: B<35>\n*PageSize A4/<20>: \"\"\n*PageSize B<35>: \"\"\n*PageSize C<35>/C<35>: \"\"\n\
+            *PageSize D<35>/D<35> quer: \"\"\n*PaperDimension A4: \"595 842\"\n*PaperDimension B<35>: \"499 709\"\n\
+            *PaperDimension C<35>: \"459 649\"\n*PaperDimension D<35>: \"649 459\"\n";
+        let ppd = parse_ppd(text.as_bytes()).unwrap();
+        let sizes: Vec<_> = ppd.page_sizes.iter().map(|p| (p.name.as_str(), p.label.as_str(), p.width)).collect();
+        // Without a translation, or with a blank one, the keyword is the label.
+        assert_eq!(sizes, [("A4", "A4", 595.0), ("B<35>", "B<35>", 499.0), ("C<35>", "C5", 459.0), ("D<35>", "D5 quer", 649.0)]);
+        assert_eq!(ppd.default_size().map(|p| p.width), Some(499.0));
+        // The stated encoding changes the label of a keyword, and the keyword stays the same.
+        let ppd = parse_ppd(b"*PPD-Adobe: \"4.3\"\n*LanguageEncoding: WindowsANSI\n*PageSize A\x96B: \"/PageSize[200 300]\"\n").unwrap();
+        assert_eq!((ppd.page_sizes[0].name.as_str(), ppd.page_sizes[0].label.as_str()), ("A\u{96}B", "A\u{2013}B"));
+    }
+
+    #[test]
+    fn ppd_names_keep_255_letters_however_they_are_written() {
+        // Four bytes in four parts are the longest way to write one letter.
+        for count in [254, 255, 256] {
+            let written = "<F0><9F><98><80>".repeat(count);
+            let ppd = parse_ppd(&named("*LanguageEncoding: UTF-8", written.as_bytes())).unwrap();
+            assert_eq!(ppd.page_sizes[0].label, "\u{1f600}".repeat(count.min(255)), "{count}");
         }
     }
 
