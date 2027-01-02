@@ -402,6 +402,26 @@ fn the_place_cursor_uses_the_replacement_importers_parameters() {
     assert_eq!(state(&mut s).0, before.0 + 1);
 }
 
+/// A click places a queued file when an importer installed since then comes first for its extension and does
+/// not declare a parameter the queue used.
+#[test]
+fn the_place_cursor_uses_the_parameters_of_the_importer_that_now_comes_first() {
+    let mut s = with_document();
+    let manifest = placing("test.place.second", r#"["tpfirst"]"#);
+    let with_density = manifest.replace(r#""place":true"#, r#""place":true,"params":{"density":{"type":"number","default":4}}"#);
+    install(&mut s, &tpl::returning(&with_density, ART));
+    let file = json!({"name": "Shapes.tpfirst", "dataBase64": vectorcraft_format::base64_encode(b"?")});
+    let q = s.execute("file.place.queue", &json!({"files": [file], "params": {"density": 2}})).unwrap();
+    assert_eq!(q["files"][0]["format"], "plugin.test.place.second");
+
+    install(&mut s, &tpl::returning(&placing("test.place.first", r#"["tpfirst"]"#), ART));
+    let before = state(&mut s);
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 100.0, 100.0), ViewInfo::default()).unwrap();
+    }
+    assert_eq!(state(&mut s).0, before.0 + 1);
+}
+
 /// Built-in formats keep their files: an importer that lists `svg` places an `.svg` only when
 /// `importer` names it. An importer whose manifest doesn't set `place` opens its files and places
 /// none: File › Place doesn't read them, and naming it is an error, as is naming it for a file of an

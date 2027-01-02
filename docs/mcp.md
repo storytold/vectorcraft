@@ -5745,8 +5745,8 @@ The `params` for an exporter plug-in (`file.exportAs` with a path, `document.exp
 `document.serialize`, and the rows and `settings` of `document.exportForScreens` and the Asset Export commands) and
 for an importer plug-in (`document.open`, `file.place`, `file.place.info` and `file.place.queue`) are checked against the plug-in that writes or
 reads the file in the same way. `file.place.queue` leaves that file out and gives the error in `skipped`; with no other
-file to place, the command fails with it. When the cursor places a queued file, it drops parameters that the installed
-importer no longer declares. Saved presets, saved steps and the settings that a document keeps still work with a name
+file to place, the command fails with it. When the cursor places a queued file, it drops the parameters that
+the importer used then does not declare. Saved presets, saved steps and the settings that a document keeps still work with a name
 that the plug-in does not declare, and leave it out.
 
 The objects inside the `params` of these commands are checked too:

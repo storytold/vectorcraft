@@ -108,7 +108,7 @@ An importer whose manifest has `"place": true` also places its files. `document.
 importers that set `place`: when no built-in format reads the file, the first such importer by id that lists its
 extension reads it, and `"importer": "plugin.<id>"` names one, which must set `place` and list the file's extension,
 also one a built-in format reads. `"params"?: {…}` holds its parameters, which take their defaults when left out. When
-the place cursor places a queued file, it drops the parameters that the installed importer no longer declares. The
+the place cursor places a queued file, it drops the parameters that the importer used then does not declare. The
 importer is given at most 128 MiB of the file and `_context.mode` `"place"`, and returns its objects as it does for
 File › Open. In the desktop app an importer that sets `readsParts` also places a file on disk of any size. Scripts keep
 the limit, and some larger files need `importer`
