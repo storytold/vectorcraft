@@ -46,13 +46,8 @@ pub(crate) fn only_grid_view_changed(now: &Document, before: &Document) -> bool 
         return false;
     }
     let (mut g, mut was) = (PerspectiveGrid::current(now), PerspectiveGrid::current(before));
-    g.visible = was.visible;
-    g.plane = was.plane;
-    g.inferred = was.inferred;
-    g.locked = was.locked;
-    g.lock_station = was.lock_station;
-    g.snap = was.snap;
-    g.rulers = was.rulers;
+    let current = g.clone();
+    take_view_changes(&mut g, &current, &was);
     g.attached.clear();
     was.attached.clear();
     if serde_json::to_value(&g).ok() != serde_json::to_value(&was).ok() {
@@ -68,17 +63,52 @@ pub(crate) fn only_grid_view_changed(now: &Document, before: &Document) -> bool 
     rest == normalized_before
 }
 
-/// Change view state of the grid without an undo step.
+/// Give `base` the view state that differs between `was` and `now`: the view options, the active plane and the point that
+/// Automatic Plane Positioning holds.
+fn take_view_changes(base: &mut PerspectiveGrid, was: &PerspectiveGrid, now: &PerspectiveGrid) {
+    fn take<T: PartialEq>(base: &mut T, was: T, now: T) {
+        if was != now {
+            *base = now;
+        }
+    }
+    take(&mut base.visible, was.visible, now.visible);
+    take(&mut base.locked, was.locked, now.locked);
+    take(&mut base.lock_station, was.lock_station, now.lock_station);
+    take(&mut base.snap, was.snap, now.snap);
+    take(&mut base.rulers, was.rulers, now.rulers);
+    take(&mut base.plane, was.plane, now.plane);
+    take(&mut base.inferred, was.inferred, now.inferred);
+    base.keep_positioning_valid();
+}
+
+/// Give `before` the grid view state from `now` for comparing batch steps.
+pub(crate) fn copy_grid_view(now: &Document, before: &mut Arc<Document>) {
+    if now.unknown.get(persp::DOC_KEY) == before.unknown.get(persp::DOC_KEY) {
+        return;
+    }
+    if let (Ok(now), Ok(was)) = (grid_of(now), grid_of(before)) {
+        let mut grid = was.clone();
+        take_view_changes(&mut grid, &was, &now);
+        if grid != was {
+            store_grid(Arc::make_mut(before), &grid);
+        }
+    }
+}
+
+/// Change view state of the grid without an undo step. Undo and Cancel of the edits under way keep that change, and take
+/// back what the edits changed of the grid.
 pub(crate) fn silent(s: &mut Session, f: impl FnOnce(&mut PerspectiveGrid)) -> Result<PerspectiveGrid> {
     let st = s.doc_mut()?;
-    let mut g = grid_of(&st.doc)?;
+    let was = grid_of(&st.doc)?;
+    let mut g = was.clone();
     f(&mut g);
     store_grid(Arc::make_mut(&mut st.doc), &g);
     if let Some(it) = &mut st.interaction {
         // The document that a cancel goes back to keeps a grid that can't be read.
-        if PerspectiveGrid::unreadable(&it.doc).is_none() {
+        if let Ok(mut base) = grid_of(&it.doc) {
+            take_view_changes(&mut base, &was, &g);
             let before = Arc::as_ptr(&it.doc);
-            store_grid(Arc::make_mut(&mut it.doc), &g);
+            store_grid(Arc::make_mut(&mut it.doc), &base);
             st.history.rebind_bookmarks(before, &it.doc);
         }
         it.revision = st.revision + 1;

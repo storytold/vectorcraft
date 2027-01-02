@@ -310,6 +310,107 @@ fn an_unfinished_line_length_or_angle_does_not_reach_another_line() {
     check_field(app, crate::panels::transform::show, &a, &b, "Line Angle", "0°", "7°");
 }
 
+/// Two ellipses, the first one a pie from 30° to 200°.
+fn pies() -> (VectorcraftApp, Value, Value) {
+    let (mut app, a, b) = ellipses();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("object.setLiveShape", json!({"pieStart": 30, "pieEnd": 200})).unwrap();
+    (app, a, b)
+}
+
+/// A number in which the selected shapes differ is blank. A number typed there is set on each of them as it is typed,
+/// clearing the field gives each its own back, and the edit is one undo step, or none when the field stays blank.
+#[test]
+fn a_number_of_different_shapes_is_blank_and_one_typed_there_is_one_undo_step() {
+    type Draw = fn(&mut VectorcraftApp, &mut Ui);
+    /// Makes an app with two shapes, when its row is tested.
+    type Make = fn() -> (VectorcraftApp, Value, Value);
+    fn polygons_of([a, b]: [(u32, u32); 2]) -> (VectorcraftApp, Value, Value) {
+        let polygon = |cx: u32, (sides, radius): (u32, u32)| json!({"cx": cx, "cy": 60, "radius": radius, "sides": sides});
+        two("shape.polygon", polygon(60, a), polygon(200, b))
+    }
+    fn stars_of([a, b]: [(u32, u32); 2]) -> (VectorcraftApp, Value, Value) {
+        let star = |cx: u32, (points, inner): (u32, u32)| json!({"cx": cx, "cy": 60, "radius1": 40, "radius2": inner, "points": points});
+        two("shape.star", star(60, a), star(200, b))
+    }
+    fn lines_of(x2: u32, y2: u32) -> (VectorcraftApp, Value, Value) {
+        two("shape.line", json!({"x1": 20, "y1": 20, "x2": 120, "y2": 20}), json!({"x1": 20, "y1": 200, "x2": x2, "y2": y2}))
+    }
+    let (transform, properties): (Draw, Draw) = (crate::panels::transform::show, crate::panels::properties::show);
+    let rows: [(Draw, &str, &str, Make); _] = [
+        (transform, "Sides", "11", || polygons_of([(5, 40), (7, 40)])),
+        (properties, "Sides", "11", || polygons_of([(5, 40), (7, 40)])),
+        (transform, "Radius", "11", || polygons_of([(5, 40), (5, 60)])),
+        (transform, "Side Length", "11", || polygons_of([(5, 40), (5, 60)])),
+        (transform, "Points", "11", || stars_of([(5, 20), (7, 20)])),
+        (transform, "Ratio", "0.7", || stars_of([(5, 20), (5, 10)])),
+        (transform, "Line Length", "11", || lines_of(80, 200)),
+        (transform, "Line Angle", "11", || lines_of(120, 260)),
+        (transform, "Pie Start Angle", "11", pies),
+        (transform, "Pie End Angle", "11", pies),
+    ];
+    for (draw, name, number, make) in rows {
+        let (mut app, a, b) = make();
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        let own = app.session.active().unwrap().doc.clone();
+        let count = app.session.active().unwrap().history.undo.len();
+        let has_own = |p: &Panel| p.app().session.active().unwrap().doc == own;
+        let mut p = Panel::new(app, draw);
+        let shown = p.value_role(name, Role::SPIN_BUTTON);
+        assert!(shown.as_ref().is_none_or(String::is_empty), "{name}: {shown:?}");
+        for (last, added) in [("", 0), (number, 1)] {
+            p.click_role(name, Role::SPIN_BUTTON);
+            p.type_text(number);
+            assert!(!has_own(&p), "{name}: {number} shows as it is typed");
+            p.key(Key::A, Modifiers::COMMAND);
+            p.key(Key::Backspace, Modifiers::NONE);
+            assert!(has_own(&p), "{name}: cleared");
+            p.type_text(last);
+            p.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(has_own(&p), added == 0, "{name}: {last:?} entered");
+            assert_eq!(p.app().session.active().unwrap().history.undo.len(), count + added, "{name}: {last:?} entered");
+        }
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert!(has_own(&p), "{name}: Undo");
+    }
+}
+
+/// Corner Radius is blank while the selected rectangles differ in it, and with a field for each corner, only the one of a
+/// corner in which they differ. A typed radius is one undo step, and a field left blank puts back each rectangle's own.
+#[test]
+fn a_corner_radius_of_different_rectangles_is_blank_and_one_typed_there_is_one_undo_step() {
+    for (single, name) in [(true, "Corner Radius"), (false, "Top Left")] {
+        let rect = |x: u32| json!({"x": x, "y": 0, "width": 40, "height": 40, "radius": 5});
+        let (mut app, a, b) = two("shape.rectangle", rect(0), rect(100));
+        app.run("object.setLiveShape", json!({"radius": 9, "items": [{"id": b, "corners": [0]}]})).unwrap();
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        app.session.prefs.single_corner_radius = single;
+        let own = app.session.active().unwrap().doc.clone();
+        let count = app.session.active().unwrap().history.undo.len();
+        let has_own = |p: &Panel| p.app().session.active().unwrap().doc == own;
+        let mut p = Panel::new(app, crate::panels::transform::show);
+        let shown = p.value_role(name, Role::SPIN_BUTTON);
+        assert!(shown.as_ref().is_none_or(String::is_empty), "{name}: {shown:?}");
+        if !single {
+            assert_eq!(p.value_role("Top Right", Role::SPIN_BUTTON), Some(pt(5.0)));
+        }
+        for (cleared, added) in [(true, 0), (false, 1)] {
+            p.click_role(name, Role::SPIN_BUTTON);
+            p.type_text("12");
+            assert!(!has_own(&p), "{name}: 12 shows as it is typed");
+            if cleared {
+                p.key(Key::A, Modifiers::COMMAND);
+                p.key(Key::Backspace, Modifiers::NONE);
+            }
+            p.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(has_own(&p), cleared, "{name}: cleared {cleared}");
+            assert_eq!(p.app().session.active().unwrap().history.undo.len(), count + added, "{name}: cleared {cleared}");
+        }
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert!(has_own(&p), "{name}: Undo");
+    }
+}
+
 /// A value typed for a rectangle and not finished is dropped when File Revert replaces the document's content or
 /// another document becomes active, even where the selection has the same ids and the same angle.
 #[test]

@@ -75,6 +75,149 @@ fn the_arrowhead_scale_keeps_every_digit_typed_in_a_panel_that_measures_itself()
     assert_eq!(stroke_of(&p.app(), a).arrow_scale, (50.0, 100.0));
 }
 
+/// How many undo steps the document has.
+fn undo_steps(app: &VectorcraftApp) -> usize {
+    app.session.active().unwrap().history.undo.len()
+}
+
+/// The number of a stroke that a field of the Stroke panel shows.
+type Read = fn(&vectorcraft_doc::StrokeLayer) -> Option<f64>;
+
+/// Number fields that the Stroke panel has for a stroke with a start arrowhead and dashes.
+const NUMBER_FIELDS: [(&str, Read); 4] = [
+    ("Scale 1", |st| Some(st.arrow_scale.0)),
+    ("Miter limit", |st| Some(st.miter_limit)),
+    ("Dash 1", |st| Some(st.dash.as_ref()?.pattern[0])),
+    ("Dash offset", |st| Some(st.dash.as_ref()?.offset)),
+];
+
+/// A number typed digit by digit shows on the line as it is typed. Escape puts the stroke back without an undo step, and
+/// Enter keeps the number as one step, which one Undo takes back.
+#[test]
+fn a_number_typed_in_a_stroke_field_is_one_undo_step() {
+    for (name, read) in NUMBER_FIELDS {
+        let (app, a, _) = two_lines();
+        let (before, count) = (stroke_of(&app, a), undo_steps(&app));
+        let mut p = Panel::new(app, stroke::show);
+        for (end, added) in [(Key::Escape, 0), (Key::Enter, 1)] {
+            p.click_role(name, Role::SPIN_BUTTON);
+            p.key(Key::A, Modifiers::COMMAND);
+            for (digit, number) in [("2", 2.0), ("5", 25.0)] {
+                p.type_text(digit);
+                assert_eq!(read(&stroke_of(&p.app(), a)), Some(number), "{name}: after typing {digit}");
+            }
+            p.key(end, Modifiers::NONE);
+            let app = p.app();
+            assert_eq!(undo_steps(&app), count + added, "{name}: {end:?}");
+            assert_eq!(stroke_of(&app, a) == before, added == 0, "{name}: {end:?}");
+        }
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(stroke_of(&p.app(), a), before, "{name}: Undo");
+    }
+}
+
+/// Escape in a number field takes the typed number back from new art's stroke. An option that a command sets on that
+/// stroke while the number is typed stays.
+#[test]
+fn escape_in_a_stroke_field_keeps_an_option_set_on_new_art_meanwhile() {
+    for (name, read) in NUMBER_FIELDS {
+        let (mut app, ..) = two_lines();
+        run(&mut app, "select.none", json!({}));
+        let head = serde_json::to_value(&vectorcraft_doc::Arrowhead::ALL[0]).unwrap();
+        run(&mut app, "stroke.set", json!({"dash": [12, 12], "startArrow": head}));
+        let before = app.session.new_art_stroke();
+        let mut p = Panel::new(app, stroke::show);
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("25");
+        assert_eq!(read(&p.app().session.new_art_stroke()), Some(25.0), "{name}: typed");
+        p.app().run("stroke.set", json!({"cap": "round"})).unwrap();
+        p.key(Key::Escape, Modifiers::NONE);
+        let after = p.app().session.new_art_stroke();
+        assert_eq!(read(&after), read(&before), "{name}: Escape");
+        assert_ne!(after.cap, before.cap, "{name}: the cap set while the number was typed");
+    }
+}
+
+/// Clearing a number field puts back the number that the line had, and leaving the field blank records no undo step.
+#[test]
+fn a_cleared_stroke_field_goes_back_to_the_number_the_line_had() {
+    for name in ["Scale 1", "Miter limit", "Dash 1", "Dash offset"] {
+        let (app, a, _) = two_lines();
+        let (before, count) = (stroke_of(&app, a), undo_steps(&app));
+        let mut p = Panel::new(app, stroke::show);
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("25");
+        assert_ne!(stroke_of(&p.app(), a), before, "{name}: typed");
+        p.key(Key::A, Modifiers::COMMAND);
+        p.key(Key::Backspace, Modifiers::NONE);
+        assert_eq!(stroke_of(&p.app(), a), before, "{name}: cleared");
+        p.key(Key::Enter, Modifiers::NONE);
+        let app = p.app();
+        assert_eq!((stroke_of(&app, a), undo_steps(&app)), (before, count), "{name}: left blank");
+    }
+}
+
+/// A Scale field is blank while the selected strokes differ in it. Its number sets that end of each of them in one undo
+/// step and leaves the other end alone, and a field left blank changes no stroke. The strokes can share the other end.
+#[test]
+fn a_scale_of_different_strokes_sets_one_end_of_each() {
+    for ends in [[120, 140], [120, 120]] {
+        let (mut app, a, b) = two_lines();
+        for (id, scales) in [(a, [50, ends[0]]), (b, [80, ends[1]])] {
+            run(&mut app, "stroke.setAdvanced", json!({"ids": [id.0], "arrowScale": scales}));
+        }
+        run(&mut app, "select.set", json!({"ids": [a.0, b.0]}));
+        let scales = |p: &Panel| [a, b].map(|id| stroke_of(&p.app(), id).arrow_scale);
+        let count = undo_steps(&app);
+        let mut p = Panel::new(app, stroke::show);
+        let own = scales(&p);
+        for (name, blank) in [("Scale 1", true), ("Scale 2", ends[0] != ends[1])] {
+            let shown = p.value_role(name, Role::SPIN_BUTTON);
+            assert_eq!(shown.as_ref().is_none_or(String::is_empty), blank, "{name} for the ends {ends:?}: {shown:?}");
+        }
+        p.click_role("Scale 1", Role::SPIN_BUTTON);
+        p.type_text("30");
+        p.key(Key::A, Modifiers::COMMAND);
+        p.key(Key::Backspace, Modifiers::NONE);
+        p.key(Key::Enter, Modifiers::NONE);
+        assert_eq!((scales(&p), undo_steps(&p.app())), (own, count), "left blank, for the ends {ends:?}");
+
+        p.click_role("Scale 1", Role::SPIN_BUTTON);
+        p.type_text("30");
+        p.key(Key::Enter, Modifiers::NONE);
+        assert_eq!((scales(&p), undo_steps(&p.app())), (ends.map(|end| (30.0, f64::from(end))), count + 1));
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(scales(&p), own, "Undo, for the ends {ends:?}");
+    }
+}
+
+/// With nothing selected, the Scale field sets the scale of new art's stroke. Escape and clearing the field both put back
+/// the stroke that new art had.
+#[test]
+fn a_scale_typed_for_new_art_goes_back_on_escape_and_when_cleared() {
+    let (mut app, a, _) = two_lines();
+    let head = stroke_of(&app, a).start_arrow;
+    run(&mut app, "select.set", json!({"ids": []}));
+    run(&mut app, "stroke.set", json!({"startArrow": head}));
+    let before = app.session.paint.clone();
+    let mut p = Panel::new(app, stroke::show);
+    for cleared in [false, true] {
+        p.click_role("Scale 1", Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("25");
+        assert_eq!(p.app().session.new_art_stroke().arrow_scale, (25.0, 100.0));
+        if cleared {
+            p.key(Key::A, Modifiers::COMMAND);
+            p.key(Key::Backspace, Modifiers::NONE);
+        } else {
+            p.key(Key::Escape, Modifiers::NONE);
+        }
+        assert!(p.app().session.paint == before, "cleared: {cleared}");
+    }
+}
+
 #[test]
 fn an_unfinished_weight_is_dropped_when_another_appearance_row_becomes_active() {
     let (mut app, a, _) = two_lines();

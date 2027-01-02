@@ -35,6 +35,35 @@ fn an_unfinished_anchor_position_does_not_reach_another_anchor() {
     assert!((x - 30.0).abs() < 1e-6, "the other anchor takes 30, not 20+30: {x}");
 }
 
+/// An X left blank after a typed number puts back each selected anchor, also the one whose X the field does not show, and
+/// records no undo step.
+#[test]
+fn an_anchor_position_left_blank_puts_each_anchor_back() {
+    use craft::ui::contract::Role;
+    use egui::Key;
+    let mut app = app();
+    let anchors = json!([{"x": 10, "y": 10}, {"x": 110, "y": 10}, {"x": 160, "y": 110}]);
+    let id = app.run("path.create", json!({"anchors": anchors, "closed": false})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.anchors", json!({"id": id, "anchors": [[0, 1], [0, 2]], "mode": "set"})).unwrap();
+    let state = |panel: &Panel| {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        let path = st.doc.node(vectorcraft_doc::NodeId(id)).unwrap().path_data().unwrap();
+        (path.subpaths[0].anchors.iter().map(|anchor| anchor.p.x).collect::<Vec<_>>(), st.history.undo.len())
+    };
+    let mut panel = Panel::new(app, super::show);
+    let before = state(&panel);
+    panel.click_role("X", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("30");
+    assert_eq!(state(&panel).0, [10.0, 30.0, 30.0], "both take the typed X");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.key(Key::Backspace, Modifiers::NONE);
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(state(&panel), before);
+    assert_eq!(before.0, [10.0, 110.0, 160.0]);
+}
+
 /// In a wide panel as in a narrow one, every button is inside the panel, and the full-width buttons end at the edge the
 /// fields above them end at. The buttons of the anchor edits are as wide as their labels.
 #[test]
