@@ -547,8 +547,8 @@ fn shown_box_in(drawn: &Drawn, shown: &Node, a: Affine, m: Measure) -> Option<Re
 pub struct ArtAndPainted {
     /// The box of its art without what raster effects paint past it, as [`visual_bounds`] gives.
     pub art: Option<Rect>,
-    /// The box with its brush art and the room that the renderer leaves for its raster effects
-    /// ([`BlurReach::Room`]), which decides which tiles of a pattern the canvas draws.
+    /// The box with its brush art, its crop marks and the room that the renderer leaves for its raster
+    /// effects ([`BlurReach::Room`]), which decides which tiles of a pattern the canvas draws.
     pub painted: Option<Rect>,
 }
 
@@ -560,7 +560,9 @@ pub fn art_and_painted_bounds(symbols: &SymbolBoxes, brushes: &BrushBoxes, n: &N
     let art = drawn.next().drawn_art(n);
     let shown = art.as_ref().unwrap_or(n);
     let own = drawn.with_shown_brushes(n, a, shown_box_in(&drawn, shown, a, m));
-    let painted = drawn.with_raster_reach(n, a, own, &|c| drawn_box_in(&drawn, c, a, m));
+    // All of the paint is measured, with the crop marks around the art.
+    let paint = drawn.apart(|| drawn.paint(n, a, &mut || own, &|c| drawn_box_in(&drawn, c, a, m), true));
+    let painted = union_opt(own, paint.and_then(|p| p.bounds));
     ArtAndPainted { art: shown.visual_bounds_with(symbols), painted }
 }
 
@@ -1414,7 +1416,7 @@ impl RasterBounds {
             let image = |r| z.at_document_ppi(ppi).image(r, 72.0 / ppi);
             let page = extent.filter(|_| z.white).or_else(|| self.page.map(image));
             let mut frame = page.map_or_else(|| image(self.frame), |p| a.transform_rect_bbox(p));
-            if let (false, Some(paint), Some(made)) = (z.white, self.page, page) {
+            if let (false, Some(paint), Some(made)) = (z.white || matches!(blurs, BlurReach::Room), self.page, page) {
                 frame = frame.intersect(grown_in(self.frame, farthest_side(made, paint), a));
             }
             let whole = Self { frame, page, extent, empty };
@@ -1494,7 +1496,7 @@ enum BlurReach {
     Drawn,
     /// As [`Self::Drawn`], with the same room on all sides of the paint for each effect
     /// ([`RasterFx::spread`]), also for a shadow that falls on one side and for one at zero opacity: the
-    /// box by which the renderer decides what it draws. For the frame of the document only.
+    /// box by which the renderer decides what it draws.
     Room,
 }
 
@@ -1515,7 +1517,11 @@ fn spread_in(fx: &RasterFx, r: Rect, a: Affine, blurs: BlurReach, line: f64) -> 
     let linear = [p, q, s, t] == [1.0, 0.0, 0.0, 1.0];
     let grow = |r: Rect, d: f64| grown_in(r, d, a);
     match fx {
-        fx if matches!(blurs, BlurReach::Room) => fx.spread(r, line),
+        fx if matches!(blurs, BlurReach::Room) => {
+            // The room is made around the box in the document, which the frame then maps.
+            let in_doc = if linear { r } else { a.inverse().transform_rect_bbox(r) };
+            grown_square_in(r, fx.outset(in_doc) + fx.silhouette_growth(line), a)
+        }
         RasterFx::DropShadow { dx, dy, blur, .. } => r.union(grow(r + Vec2::new(p * dx + s * dy, q * dx + t * dy), blurs.of(*blur))),
         RasterFx::OuterGlow { blur, .. } => {
             let silhouette = match blurs {
@@ -2310,7 +2316,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         // The clip, the box on the page and the extent are on the document's grid, the same in every frame.
         let clip = self.once(n, |p| &p.clip, || self.raster_clip(n, None, fx));
         let clipped_stroke = cuts_to_stroke(n) && has_raster_clip(fx);
-        let clipped = clip.is_some() || clipped_stroke;
+        let clipped = (clip.is_some() || clipped_stroke) && !matches!(self.blurs, BlurReach::Room);
         let on_page = || Some(self.with_letters_room(n, on_page()?));
         let page = needs_raster_page(fx, a, clipped).then(|| self.once(n, |p| &p.page, || self.apart(on_page).flatten())).flatten();
         let extent = needs_extent(fx).then(|| self.once(n, |p| &p.extent, || self.apart(|| self.image_extent(n)).flatten())).flatten();
@@ -2428,7 +2434,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
             let clip = self.once_within_limit(&alone, |p| &p.clip, clip_size, || self.raster_clip(n, Some(item), fx));
             let clipped_stroke = !item.is_fill() && has_raster_clip(fx);
             let on_page = || self.with_shown_brushes(&alone, Affine::IDENTITY, self.item_box(&alone));
-            let page = needs_raster_page(fx, a, clip.is_some() || clipped_stroke).then(on_page).flatten();
+            let clipped = (clip.is_some() || clipped_stroke) && !matches!(self.blurs, BlurReach::Room);
+            let page = needs_raster_page(fx, a, clipped).then(on_page).flatten();
             let extent = needs_extent(fx).then(|| page.or_else(on_page)).flatten();
             let frame = measure(&alone).filter(|_| item.opacity() > 0.0 && paints(item));
             let Some(base) = RasterBounds::painted(frame, page, extent, a) else { continue };
@@ -4703,26 +4710,44 @@ mod tests {
         // At 72 pixels per inch the image ends on whole points.
         let image = serde_json::json!({"useDocumentResolution": false, "resolution": 72, "clippingMask": true, "addAround": 30});
         let clipped = ("rasterize", image);
-        for (effects, art_x, room) in [
-            (vec![], 0.0, 0.0),
-            (vec![moved.clone()], 90.0, 0.0),
-            (vec![shadow.clone()], 0.0, 30.0),
-            (vec![blur], 0.0, 30.0),
-            (vec![clipped], 0.0, 30.0),
-            (vec![moved, shadow], 90.0, 30.0),
-        ] {
+        let imaged = ("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 72}));
+        let doubled = ("distort.transform", serde_json::json!({"scaleH": 200, "scaleV": 200}));
+        let square = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let beside = Rect::new(90.0, 0.0, 100.0, 10.0);
+        let with_effects = |effects: Vec<(&str, serde_json::Value)>| {
             let black = Appearance::basic(Paint::solid(vectorcraft_doc::color::Color::BLACK), Paint::None, 0.0);
-            let mut n = Node::path(NodeId(900), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), black);
+            let mut n = Node::path(NodeId(900), craft_geom::shapes::rectangle(square), black);
             n.appearance.effects = effects.into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+            n
+        };
+        for (effects, art, room) in [
+            (vec![], square, 0.0),
+            (vec![moved.clone()], beside, 0.0),
+            (vec![shadow.clone()], square, 30.0),
+            (vec![blur.clone()], square, 30.0),
+            (vec![clipped.clone()], square, 30.0),
+            (vec![moved, shadow], beside, 30.0),
+            // The Transform effect enlarges the image with the room in it.
+            (vec![blur, imaged, doubled.clone()], square.inflate(5.0, 5.0), 60.0),
+            (vec![clipped, doubled], square.inflate(5.0, 5.0), 60.0),
+        ] {
+            let n = with_effects(effects);
             for n in [n.clone(), Node::group(NodeId(901), vec![Arc::new(n)])] {
                 let boxes = art_and_painted_bounds(&symbols, &brushes, &n);
-                let art = Rect::new(art_x, 0.0, art_x + 10.0, 10.0);
                 for (found, expected) in [(boxes.art, art), (boxes.painted, art.inflate(room, room))] {
                     let found = found.unwrap();
                     let off = farthest_side(found, expected).max(farthest_side(expected, found));
                     assert!(off < 1e-6, "{found:?} for {expected:?}");
                 }
             }
+        }
+        // The painted box holds the crop marks.
+        let n = with_effects(vec![("cropMarks", serde_json::json!({}))]);
+        let marks = bounds_in(&symbols, &crop_marks_art(Some(&doc), &n).unwrap(), Affine::IDENTITY).unwrap();
+        assert!(farthest_side(marks, square) > 1.0, "{marks:?}");
+        for n in [n.clone(), Node::group(NodeId(901), vec![Arc::new(n)])] {
+            let found = art_and_painted_bounds(&symbols, &brushes, &n).painted.unwrap();
+            assert!(farthest_side(found, marks).max(farthest_side(marks, found)) < 1e-6, "{found:?} for {marks:?}");
         }
     }
 

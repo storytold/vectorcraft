@@ -16,9 +16,6 @@ pub(crate) const PATTERN_REPEATS_LEFT_OUT: &str = "a pattern fill is drawn witho
 /// all of it) has such a fill. A symbol instance in an area counts with all of its art. Nothing is drawn
 /// to tell.
 pub(crate) fn repeats_left_out_warning(doc: &Document, areas: Option<&[Rect]>) -> Option<&'static str> {
-    if doc.patterns.is_empty() && !doc.has_placed() {
-        return None;
-    }
     let doc = doc.without_edit_modes();
     let doc = doc.with_open_fills_hidden();
     let _reads = doc.nest_placed_reads();
