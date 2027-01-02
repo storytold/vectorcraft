@@ -42,9 +42,6 @@ const MAX_SPAN_FILLS: usize = 1 << 16;
 /// ([`ActualText::again`]), for bounded work on hostile input. Past it the second one is drawn too.
 const MAX_SPAN_PAIRS: usize = 1 << 22;
 
-/// The most glyphs before a space of a Type 3 font that are compared with it ([`Waiting::keeps_space_art`]).
-const MAX_SPACE_LOOKS: usize = 256;
-
 /// Only one replacement is retained: the outermost owner, even after it is consumed.
 /// Depth is counted separately so ignored deep tags still unwind to the right owner.
 #[derive(Default)]
@@ -472,6 +469,43 @@ impl ActualText {
         again
     }
 
+    /// Count the waiting glyphs of Type 3 fonts drawn again that leave something in the art in
+    /// [`Waiting::shown`], by the rule of [`Self::again`]: one that repeats the last at its place adds
+    /// nothing, and one over others there comes in only as art. Each glyph is looked at once, where a
+    /// change ends the open line: no glyph after it repeats one before it.
+    fn note_letters_again(&mut self) {
+        let mut looks = std::mem::take(&mut self.waiting.looks);
+        let from = std::mem::replace(&mut looks.glyphs, self.waiting.glyphs.len());
+        let glyphs = self.waiting.glyphs.get(from..).unwrap_or_default();
+        let mut shown = self.waiting.shown;
+        let until = if glyphs.iter().any(|g| g.letter.is_some()) { last_repeats(glyphs) } else { vec![] };
+        for ((i, g), until) in (from..).zip(glyphs).zip(until) {
+            let Some(letter) = g.letter.as_deref().filter(|_| g.look.fill.is_some()) else { continue };
+            let Some((_, reach)) = g.drawing() else { continue };
+            let place = g.place();
+            let last = looks.drawn.get(&place).copied();
+            let alike = |last: usize| self.waiting.glyphs.get(last).is_some_and(|last| last.stretch == g.stretch && repeats_letter(last, g));
+            let repeats = last.filter(|(last, _)| alike(*last)).is_some_and(|(_, index)| {
+                let since = looks.reaches.get(index.saturating_add(1)..).unwrap_or_default();
+                looks.pairs = looks.pairs.saturating_add(since.len());
+                looks.pairs <= MAX_SPAN_PAIRS && !since.iter().any(|(a, until)| *until < i && overlap(a, &reach))
+            });
+            if repeats {
+                continue;
+            }
+            let forgotten = self.drawn_bytes > MAX_SPAN_BYTES;
+            let over = last.is_some() || forgotten || self.drawn.contains_key(&place) || self.hidden_at(g.origin());
+            let shows = if over { !letter.art.is_empty() } else { !g.blank() };
+            if shows {
+                shown = shown.max(i.saturating_add(1));
+            }
+            looks.drawn.insert(place, (i, looks.reaches.len()));
+            looks.reaches.push((reach, from.saturating_add(until)));
+        }
+        self.waiting.shown = shown;
+        self.waiting.looks = looks;
+    }
+
     /// Something else is drawn next, or the blend mode or the soft mask changes: a glyph drawn just as
     /// before after it is drawn over it, or shows another way.
     pub(super) fn end_pass(&mut self) {
@@ -704,9 +738,11 @@ pub(super) struct Waiting {
     /// How many of [`Self::changes`] can end the open line ([`SpanGlyph::stretch`]).
     stretch: usize,
     /// How many of [`Self::glyphs`] are drawn up to the last one that leaves something in the art:
-    /// one that isn't [blank](SpanGlyph::blank), a [space with ink](Builder::keeps_space_ink), or a
-    /// [space with art](Self::keeps_space_art).
+    /// one that isn't [blank](SpanGlyph::blank), or a [space with ink](Builder::keeps_space_ink). Those of
+    /// Type 3 fonts [drawn again](SpanGlyph::letter_again) count once they are
+    /// [looked at](ActualText::note_letters_again).
     shown: usize,
+    looks: LetterLooks,
     /// One of [`Self::glyphs`] has a stroke.
     stroked: bool,
     /// How many of [`Self::glyphs`] the changes have added to the art.
@@ -741,23 +777,20 @@ impl Waiting {
         let shared = self.glyphs.last().is_some_and(|last| *last.look == *look);
         if shared { bytes } else { bytes.saturating_add(look_bytes(look)) }
     }
+}
 
-    /// Whether `g`, drawn next, is a filled space of a Type 3 font whose art comes in because the span drew
-    /// it at that place before ([`Again::Over`]). One that is drawn just as the one there before it adds nothing,
-    /// unless another Type 3 glyph drawn between the two reaches it. The last [`MAX_SPACE_LOOKS`] glyphs are
-    /// looked at.
-    fn keeps_space_art(&self, g: &SpanGlyph) -> bool {
-        let again = g.letter.as_ref().is_some_and(|letter| letter.again);
-        if !again || !g.space() || g.art().is_empty() || g.look.fill.is_none() {
-            return false;
-        }
-        let reach = |g: &SpanGlyph| g.letter.as_ref().and_then(|letter| letter.reach);
-        let meets = |before: &SpanGlyph| reach(before).zip(reach(g)).is_none_or(|(a, b)| overlap(&a, &b));
-        let looked_at = self.glyphs.iter().rev().take(MAX_SPACE_LOOKS).take_while(|before| before.stretch == self.stretch);
-        let mut painted = looked_at.filter(|before| before.letter.is_some() && before.paint().is_some());
-        let last = painted.find(|before| before.place() == g.place() || meets(before));
-        last.is_none_or(|before| before.place() != g.place() || !repeats_letter(before, g))
-    }
+/// What the waiting glyphs of Type 3 fonts draw, for [`ActualText::note_letters_again`].
+#[derive(Default)]
+struct LetterLooks {
+    /// How many of [`Waiting::glyphs`] were looked at.
+    glyphs: usize,
+    /// The last filled one at each place that doesn't repeat the one before it there: its index in
+    /// [`Waiting::glyphs`] and its place in [`Self::reaches`].
+    drawn: HashMap<Place, (usize, usize)>,
+    /// A box round all that each of those paints, and the index of the last glyph that repeats it.
+    reaches: Vec<(Rect, usize)>,
+    /// How many of [`Self::reaches`] were compared with glyphs drawn again ([`MAX_SPAN_PAIRS`]).
+    pairs: usize,
 }
 
 /// What [`Builder::actual_type3_glyph`] needs of a glyph of a Type 3 font in a span beyond its
@@ -873,6 +906,11 @@ impl SpanGlyph {
     /// The art read for a Type 3 glyph drawn again.
     fn art(&self) -> &[Arc<Node>] {
         self.letter.as_ref().map(|letter| letter.art.as_slice()).unwrap_or_default()
+    }
+
+    /// It is a filled Type 3 glyph that the span drew at its place before, or where invisible glyphs keep the text.
+    fn letter_again(&self) -> bool {
+        self.look.fill.is_some() && self.letter.as_ref().is_some_and(|letter| letter.again)
     }
 
     /// Its Type 3 art may show what is below it.
@@ -1573,7 +1611,7 @@ impl Builder<'_> {
             bytes = g.own.len().saturating_add(look_bytes(&g.look));
         }
         self.actual.waiting_unseen |= self.actual.gathering && g.paint().is_none();
-        let shows = !g.blank() || self.keeps_space_ink(&g) || self.actual.waiting.keeps_space_art(&g);
+        let shows = !g.letter_again() && (!g.blank() || self.keeps_space_ink(&g));
         let waiting = &mut self.actual.waiting;
         g.stretch = waiting.stretch;
         waiting.bytes = bytes;
@@ -1586,7 +1624,7 @@ impl Builder<'_> {
 
     /// Whether `g` is a space that paints ink in a font kept with the document: it comes in as an outline where
     /// it has no text. One in another font leaves nothing in the art there, but for a space of a Type 3 font
-    /// drawn again ([`Waiting::keeps_space_art`]).
+    /// drawn again ([`ActualText::note_letters_again`]).
     fn keeps_space_ink(&self, g: &SpanGlyph) -> bool {
         let Some(o) = g.outline.as_deref().filter(|_| g.space() && g.paint().is_some()) else { return false };
         if o.glyph.outline().elements().is_empty() {
@@ -1699,9 +1737,14 @@ impl Builder<'_> {
                 let empty_repeated_frame = !idle
                     && waiting.empty_pair.is_none()
                     && self.text.is_none()
-                    && self.stack.last().is_some_and(|frame| matches!(frame.kind, FrameKind::Repeated(_)) && frame.children.is_empty())
-                    && waiting.shown == 0;
-                let empty = inner.is_some_and(|before| waiting.shown <= before) || empty_repeated_frame;
+                    && self.stack.last().is_some_and(|frame| matches!(frame.kind, FrameKind::Repeated(_)) && frame.children.is_empty());
+                // How many glyphs are drawn before the clip, when it is empty if those in it show nothing.
+                let before = inner.or(empty_repeated_frame.then_some(0));
+                if before.is_some() {
+                    self.actual.note_letters_again();
+                }
+                let waiting = &mut self.actual.waiting;
+                let empty = before.is_some_and(|before| waiting.shown <= before);
                 let after_empty = waiting.empty_pair.replace(empty).unwrap_or_else(|| self.clip_pair.ended_empty());
                 waiting.last_clip = None;
                 return layerless || !idle || after_empty;

@@ -574,6 +574,16 @@ fn a_type3_space_drawn_again_in_a_repeated_page_clip_counts_if_its_art_is_kept()
         );
         assert_eq!(lines(&open_artboard_clip_span(&content)), want, "the second space after {color}");
     }
+    // A space between two alike hides what the first painted, unless it is drawn again itself after them.
+    let between = "( ) Tj 10 0 Td ( ) Tj -10 0 Td ( ) Tj";
+    for (spaces, want) in [(between.to_string(), &["A", "BC"][..]), (format!("{between} 10 0 Td ( ) Tj"), &["A", "B", "C"][..])] {
+        let content = format!(
+            "0 g /Span << /ActualText (ABC) >> BDC q {ROUND_UPPER} BT /F1 20 Tf 10 80 Td (A) Tj ET Q \
+             q {OPEN_PAGE_CLIP} q {OPEN_PAGE_CLIP} BT /T3 20 Tf 10 40 Td {spaces} ET Q \
+             BT /F1 20 Tf 15.56 40 Td (B) Tj ET Q BT /F1 20 Tf 28.9 40 Td (C) Tj ET EMC"
+        );
+        assert_eq!(lines(&open_artboard_clip_span(&content)), want, "after {spaces}");
+    }
     // An invisible glyph elsewhere has the art of the space read. It isn't kept the first time, nor when it is
     // drawn just as before with a space clear of it between the two.
     for spaces in ["( ) Tj", "( ) Tj 40 0 Td ( ) Tj -40 0 Td ( ) Tj"] {
@@ -587,6 +597,19 @@ fn a_type3_space_drawn_again_in_a_repeated_page_clip_counts_if_its_art_is_kept()
     }
 }
 
+/// A letter of a Type 3 font that paints nothing leaves nothing in the inner artboard clip when the span drew it
+/// at the same place before the clip.
+#[test]
+fn a_type3_letter_without_ink_drawn_again_leaves_a_repeated_page_clip_empty() {
+    let content = format!(
+        "/Span << /ActualText (AxBC) >> BDC q {ROUND_UPPER} BT /F1 20 Tf 10 80 Td (A) Tj /T4 20 Tf 20 0 Td (x) Tj ET Q \
+         q {OPEN_PAGE_CLIP} q {OPEN_PAGE_CLIP} BT /T4 20 Tf 30 80 Td (x) Tj ET Q \
+         BT /F1 20 Tf 15.56 40 Td (B) Tj ET Q BT /F1 20 Tf 28.9 40 Td (C) Tj ET EMC"
+    );
+    let drawn = lines(&open_artboard_clip_span(&content));
+    assert!(drawn.ends_with(&["B".to_string(), "C".to_string()]), "each on a line of its own: {drawn:?}");
+}
+
 /// An open path around the artboard.
 const OPEN_PAGE_CLIP: &str = "0 0 m 100 0 l 100 100 l 0 100 l W n";
 
@@ -595,20 +618,25 @@ const OPEN_PAGE_CLIP: &str = "0 0 m 100 0 l 100 100 l 0 100 l W n";
 const ROUND_UPPER: &str = "0 70 m 100 70 l 100 98 l 0 99 l h W n";
 
 /// Opens a 100 pt `.ai` page that draws `content`, with Helvetica as `/F1`, a Type 3 font `/T3` whose space
-/// paints a box and a blend mode `/M`. The page states its trim box, as one written from an artboard does:
-/// only text on a page without one is the notice of a file saved without its PDF part.
+/// paints a box, another, `/T4`, whose letter x paints nothing, and a blend mode `/M`. The page states its trim
+/// box, as one written from an artboard does: only text on a page without one is the notice of a file saved
+/// without its PDF part.
 fn open_artboard_clip_span(content: &str) -> ImportReport {
     use vectorcraft_testkit::pdf::{first_extra, pdf_with};
     let t3 = first_extra(1);
-    let type3 = super::textstroke::type3_font(t3, ' ', 600.0, "0 0 600 700 re f");
+    let box_font = super::textstroke::type3_font(t3, ' ', 600.0, "0 0 600 700 re f");
+    let t4 = t3 + box_font.len();
+    let bare_font = super::textstroke::type3_font(t4, 'x', 600.0, "");
+    let extras: Vec<&str> = box_font.iter().chain(&bare_font).map(String::as_str).collect();
     let page = PdfPage {
         resources: format!(
-            "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /T3 {t3} 0 R >> /ExtGState << /M << /BM /Multiply >> >>"
+            "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /T3 {t3} 0 R /T4 {t4} 0 R >> \
+             /ExtGState << /M << /BM /Multiply >> >>"
         ),
         entries: "/TrimBox [0 0 100 100] /PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>".into(),
         ..PdfPage::new(100.0, 100.0, content)
     };
-    import_with_report(&pdf_with(&[page], &type3.each_ref().map(String::as_str), None), &ImportOptions::default()).unwrap()
+    import_with_report(&pdf_with(&[page], &extras, None), &ImportOptions::default()).unwrap()
 }
 
 /// Each stroked type object gets replacement text when a matching page clip splits the second baseline.
