@@ -2472,6 +2472,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} the open Cut dialog's Dry Run: runs cut.dryRun with its fields, shows the program's lines in the dialog and remembers the settings as OK does; nothing is written or sent → cut.dryRun's reply; an error when Cut is not open or a setting is refused",
     ),
     (
+        "ui.labelPrintDialog",
+        "Print Label…",
+        "",
+        "{} open Print Label (dialog `labelPrint`) over the settings of its last Done, Dry Run or Print Label. Fields named as the keys of labelPrint.preview: language, dpi, darkness?, width, length?, stock (`printer`: as the printer is set|`gap`|`continuous`), gap, copies, artboard (`active` or an artboard index as text), size, turn (`0`|`90`|`180`|`270`), dither, threshold; source (`artboard`|`selection`); and, on the desktop, printer (`new` or a printer sent to before, `network:<address>` or `serial:<port>`: choosing it loads its settings but for the fields the same request names), connection (`network`|`serial`), address (host or host:port, port 9100 by default), serialPort, baud, flow (`software`|`hardware`|`none`). Previews the dots as the fields change; only the person at the keyboard can send a label to a printer",
+    ),
+    (
+        "ui.labelPrintDryRun",
+        "Dry Run Label",
+        "",
+        "{} the open Print Label dialog's Dry Run: runs labelPrint.dryRun with its fields, shows the job's commands in the dialog and remembers the settings; nothing is sent → labelPrint.dryRun's reply; an error when Print Label is not open",
+    ),
+    (
         "ui.packageDialog",
         "Package…",
         "Cmd+Alt+Shift+P",

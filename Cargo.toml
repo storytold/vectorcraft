@@ -145,6 +145,7 @@ vectorcraft-freehand = { path = "crates/freehand" }
 vectorcraft-script = { path = "crates/script" }
 vectorcraft-scriptcheck = { path = "crates/scriptcheck" }
 vectorcraft-js = { path = "crates/js" }
+vectorcraft-label-print = { path = "crates/label-print" }
 vectorcraft-apischema = { path = "crates/apischema" }
 # The bounded reader of a native file's embedded preview.
 vectorcraft-quicklook = { path = "crates/quicklook" }

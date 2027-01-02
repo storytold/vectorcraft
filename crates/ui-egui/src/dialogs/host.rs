@@ -118,6 +118,7 @@ pub(crate) fn sync(app: &mut VectorcraftApp) {
     super::width_point::sync(app);
     super::transform_each::sync(app);
     super::cut::sync(app);
+    super::label_print::sync(app);
     super::tool_options::sync(app);
 }
 
@@ -174,6 +175,7 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::svg_filter::pump,
         super::export_host::pump,
         super::cut::pump,
+        super::label_print::pump,
         super::export_for_screens::pump,
         super::save_for_web::pump,
         super::save_pdf::pump,

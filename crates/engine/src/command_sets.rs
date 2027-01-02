@@ -276,6 +276,8 @@ const WAITS_FOR_FONT_SCAN: &[&str] = &[
     "document.preflight",
     "document.removeInstalledFont",
     "document.serialize",
+    "labelPrint.dryRun",
+    "labelPrint.preview",
     "object.repeater.geometry.copy",
     "print.preview",
     "script.palette.event",
@@ -314,6 +316,8 @@ const WRITES_ARTWORK: &[&str] = &[
     "ui.cssProperties.copySelected",
     "ui.cutDialog",
     "ui.cutDryRun",
+    "ui.labelPrintDialog",
+    "ui.labelPrintDryRun",
     "ui.packageDialog",
     "ui.savePdfDialog",
 ];
@@ -334,6 +338,8 @@ const READS_LAYOUT: &[&str] = &[
     "document.json",
     "document.preflight",
     "document.serialize",
+    "labelPrint.dryRun",
+    "labelPrint.preview",
     "print.preview",
     "webExport.optimizeToFileSize",
 ];

@@ -305,8 +305,8 @@ fn chosen_tool<'a>(machine: &'a MachineRow, fields: &'a DialogFields) -> Option<
 }
 
 /// What a preview or a Dry Run is made from: the params, the document's identity and the selection.
-struct Made {
-    /// The params of `cut.preview` or `cut.dryRun`.
+pub(super) struct Made {
+    /// The params of the command that made it, `cut.preview` or `cut.dryRun` here.
     params: Value,
     /// The active document; held weakly so that its allocation is not reused for another document while compared.
     document: Weak<vectorcraft_doc::Document>,
@@ -321,7 +321,7 @@ impl PartialEq for Made {
 }
 
 /// What `params` are made from in the active document now.
-fn preview_key(app: &VectorcraftApp, params: &Value) -> Option<Made> {
+pub(super) fn preview_key(app: &VectorcraftApp, params: &Value) -> Option<Made> {
     let st = app.session.active()?;
     Some(Made { params: params.clone(), document: Arc::downgrade(&st.doc), selection: st.selection.clone() })
 }
