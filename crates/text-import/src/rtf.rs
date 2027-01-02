@@ -47,7 +47,8 @@
 //!   endnotes its endnotes. The order and which ones are placed are VectorCraft's own. Those that no
 //!   page shows, and those in notes or in other headers and footers, are left out with a warning.
 //! - Tracked changes: deleted text (`\deleted`) is left out with its notes, and so is a deleted table
-//!   cell (`\cldel`, [`merged`]); inserted text (`\revised`) is kept. There is a warning. The number or
+//!   cell (`\cldel`, [`merged`]); inserted text (`\revised`) is kept. There is a warning. A deleted cell in a
+//!   row with more or fewer cells than definitions is placed, with a warning of its own. The number or
 //!   bullet of a list item is left out with an item whose text and paragraph mark are hidden or deleted,
 //!   and so is that of a paragraph that goes on from one whose mark is. The headers and footers of a
 //!   section whose text is hidden or deleted are placed like those of any other.
@@ -1445,6 +1446,9 @@ impl Reader {
         let mut warnings = self.lists.warnings();
         if self.revisions {
             warnings.push("the RTF file's tracked changes were accepted: deleted text was left out and inserted text kept".to_string());
+        }
+        if self.cells.kept_deleted {
+            warnings.push("the RTF file's deleted table cells were placed in rows with more or fewer cells than their definitions".to_string());
         }
         for (kind, name) in NOTE_NAMES.iter().enumerate() {
             if self.own_numbering.get(kind) == Some(&true) && self.counts.get(kind).is_some_and(|n| *n > 0) {

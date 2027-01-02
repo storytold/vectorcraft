@@ -17,7 +17,7 @@
 //! [`clusters`] splits a path holding several glyphs (a word outlined as one compound path) into
 //! the contour groups that can each be a glyph. Glyphs fused into one contour are not split.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1483,12 +1483,21 @@ fn face_keys(db: &FontDb, face: &FontFace, script: Option<Script>) -> FaceKeys {
 
 /// The glyphs of `face` that an index matches and that may have several contours, those of the characters of
 /// `script` alone when one is given: the id and character of each. No glyph is drawn for it: the glyphs of one
-/// contour are left out when an index of the face has kept the numbers of contours.
+/// contour are left out when an index of the face has kept the numbers of contours. One without a kept
+/// number, such as a glyph past the size caps of [`shape_key`], may have several.
 pub fn glyphs_of_several_contours(db: &FontDb, face: &FontFace, script: Option<Script>) -> Vec<(u32, char)> {
+    let glyphs = matched_glyphs(face, script);
     match kept_face_keys(db, face, script) {
-        Some(keys) => keys.iter().filter(|(_, _, _, contours)| *contours > 1).map(|&(gid, ch, _, _)| (gid, ch)).collect(),
-        None => matched_glyphs(face, script),
+        Some(keys) => without_single_contours(glyphs, &keys),
+        None => glyphs,
     }
+}
+
+/// `glyphs` without those that have one contour by `keys`.
+fn without_single_contours(mut glyphs: Vec<(u32, char)>, keys: &FaceKeys) -> Vec<(u32, char)> {
+    let single: HashSet<u32> = keys.iter().filter(|(_, _, _, contours)| *contours <= 1).map(|(gid, ..)| *gid).collect();
+    glyphs.retain(|(gid, _)| !single.contains(gid));
+    glyphs
 }
 
 /// The glyphs of `face` that are matched, under the lowest character that maps to each: its
@@ -3241,6 +3250,31 @@ mod tests {
         assert!(!Script::Japanese.reads(&db, family) && Script::Roman.reads(&db, family));
         db.add_font(crate::test_fonts::ideograph_optical_font().unwrap());
         assert!(!db.installed_family_traits(family).japanese && Script::Japanese.reads(&db, family));
+    }
+
+    /// A glyph of more contours than an index keeps a key for is still one that may have several contours.
+    #[test]
+    fn a_glyph_past_the_contour_cap_counts_among_those_of_several_contours() {
+        use crate::{FileFontInfo, FileGlyph, build_file_font};
+        // `contours` bars beside each other.
+        let bars = |contours: usize| {
+            let mut outline = BezPath::new();
+            for i in 0..contours {
+                outline.extend(kurbo::Rect::new(10.0 * i as f64, 0.0, 10.0 * i as f64 + 5.0, 700.0).path_elements(0.1));
+            }
+            outline
+        };
+        let glyphs = [('a', 1), ('b', 2), ('c', MAX_CONTOURS + 1)].map(|(ch, n)| FileGlyph { ch, outline: bars(n), advance: 600.0 });
+        let info = FileFontInfo { family: "Many Contours Regression".into(), style: "Regular".into(), ..Default::default() };
+        let db = FontDb::with_font_dirs(vec![]);
+        db.add_font(build_file_font(&info, &glyphs).unwrap());
+        let face = db.face(&info.family, &info.style).unwrap();
+        let keys = face_keys(&db, &face, None);
+        assert_eq!(keys.iter().map(|key| (key.1, key.3)).collect::<Vec<_>>(), [('a', 1), ('b', 2)]);
+        let matched = matched_glyphs(&face, None);
+        assert_eq!(matched.iter().map(|glyph| glyph.1).collect::<Vec<_>>(), ['a', 'b', 'c']);
+        let several = without_single_contours(matched, &keys);
+        assert_eq!(several.iter().map(|glyph| glyph.1).collect::<Vec<_>>(), ['b', 'c']);
     }
 
     #[test]

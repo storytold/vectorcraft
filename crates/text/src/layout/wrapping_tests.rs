@@ -2568,6 +2568,29 @@ fn a_break_after_a_space_is_measured_without_the_space() {
     assert_eq!(ended.0, 1);
 }
 
+/// A word breaks by the language of its first letter, whatever the language of an apostrophe or a psili
+/// before it.
+#[test]
+fn a_word_after_an_apostrophe_breaks_in_the_language_of_its_first_letter() {
+    let opts = HyphenationOptions { words_longer_than: 0, after_first: 1, before_last: 1, ..Default::default() };
+    for (mark, word, own, other) in [('\u{1fbf}', "λέγοντες", "el", "en"), ('’', "λέγοντες", "el", "en"), ('\'', "typography", "en", "el")]
+    {
+        let text = format!("{mark}{word}");
+        let specs: Vec<_> = text.char_indices().map(|(byte, ch)| (byte, ch.len_utf8(), 1.0, ch)).collect();
+        let breaks = |of_mark: &str| {
+            let mut glyphs = synthetic_glyphs(&specs);
+            for (i, glyph) in glyphs.iter_mut().enumerate() {
+                glyph.hyphen_language = crate::hyphen::Language::from_tag(Some(if i == 0 { of_mark } else { own }));
+            }
+            let cands = candidates(&text, &glyphs, Some(&opts), Kinsoku::None);
+            cands.iter().filter(|b| b.hyphen > 0.0).map(|b| b.end).collect::<Vec<_>>()
+        };
+        let want = breaks(own);
+        assert!(want.len() > 1, "{text}: {want:?}");
+        assert_eq!(breaks(other), want, "{text}");
+    }
+}
+
 /// A word is still hyphenated when the break before it is too wide with the spacing there.
 #[test]
 fn a_word_after_a_break_that_does_not_fit_is_still_hyphenated() {

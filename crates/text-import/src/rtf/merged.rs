@@ -34,7 +34,8 @@
 //! - A nested cell whose paragraph has no `\itap` is one of a table that is two deep. When a row that is
 //!   deeper ends with too few cells after it, the cell can be one of that row, and the next row that is two
 //!   deep merges none.
-//! - A row must have as many cells as definitions, and one that hasn't merges no cells.
+//! - A row must have as many cells as definitions, and one that hasn't merges no cells. It keeps the text of
+//!   its deleted cells too, with a warning.
 //! - A row that the file doesn't end merges no cells. Neither do the cells of a row past [`MAX_CELLS`] and
 //!   of tables nested deeper than [`MAX_NESTED`]: their text is placed.
 
@@ -127,6 +128,8 @@ struct Scan {
     texts: Vec<Text>,
     /// The tables around the text being read, the outermost one first.
     tables: Vec<Table>,
+    /// A row that defines a deleted cell keeps the text of its cells ([`Table::keeps_deleted`]).
+    kept_deleted: bool,
 }
 
 impl Scan {
@@ -189,9 +192,10 @@ impl Scan {
         let next = self.texts.len() + 1;
         let covered = self.table(depth).map(|table| {
             (table.start, table.begun, table.unclear) = (next, false, false);
-            table.merge()
+            (table.keeps_deleted(), table.merge())
         });
-        let (covered, row) = covered.unwrap_or_default();
+        let (kept_deleted, (covered, row)) = covered.unwrap_or_default();
+        self.kept_deleted |= kept_deleted;
         for ((start, end), text) in covered {
             if let Some(cell) = self.texts.get_mut(start..=end) {
                 cell.fill(Text::LeftOut);
@@ -215,16 +219,28 @@ impl Scan {
 }
 
 impl Table {
+    /// Which definition each cell of the row has isn't known, as their numbers differ or some of the cells
+    /// can be those of a row nested in it.
+    fn unmatched(&self) -> bool {
+        self.unsure || self.count != self.defined
+    }
+
+    /// Does the row that ends define a deleted cell whose text stays, since which of its cells that is isn't
+    /// known?
+    fn keeps_deleted(&self) -> bool {
+        !self.ended.is_empty() && self.unmatched() && self.cells.iter().any(|cell| cell.deleted)
+    }
+
     /// Ends the row: the texts of the ones of its cells that are covered or deleted, with what the last text
     /// of each is, and what the row's end is.
     fn merge(&mut self) -> (Vec<CoveredCell>, Text) {
+        let unmatched = self.unmatched();
         let (ended, count) = (std::mem::take(&mut self.ended), std::mem::take(&mut self.count));
-        let unsure = std::mem::take(&mut self.unsure);
+        self.unsure = false;
         if ended.is_empty() {
             return Default::default();
         }
-        // With another number of cells than of definitions, which one each cell has isn't known.
-        if unsure || count != self.defined {
+        if unmatched {
             self.sets = Sets::default();
             return Default::default();
         }
@@ -264,6 +280,9 @@ pub(super) struct Cells {
     at: usize,
     /// How many cells and rows have ended.
     pub(super) ended: usize,
+    /// The text of deleted cells was placed: the first reading found a row whose cells don't match its
+    /// definitions.
+    pub(super) kept_deleted: bool,
 }
 
 impl Cells {
@@ -274,7 +293,8 @@ impl Cells {
 
     /// For the second reading, with what the first one found.
     fn second_reading(self) -> Self {
-        Self { texts: self.scan.unwrap_or_default().texts, ..Self::default() }
+        let Scan { texts, kept_deleted, .. } = self.scan.unwrap_or_default();
+        Self { texts, kept_deleted, ..Self::default() }
     }
 
     /// A note starts. Gives the tables around it; the note has none yet.
@@ -1047,6 +1067,30 @@ mod tests {
         // The text after its last cell is placed.
         assert_eq!(text(&(defs(&[(gone, 100)]) + r"\pard\intbl x\cell y\row\pard b")), "y\nb");
         assert_eq!(text(&(defs(&[(gone, 100)]) + r"\pard\intbl x\cell\row\pard b")), "b");
+    }
+
+    /// Which cell is the deleted one isn't known in a row with more or fewer cells than definitions: all of its
+    /// text stays, with a warning.
+    #[test]
+    fn a_row_that_does_not_match_its_definitions_keeps_deleted_cells_with_a_warning() {
+        let accepted = "the RTF file's tracked changes were accepted: deleted text was left out and inserted text kept";
+        let kept = "the RTF file's deleted table cells were placed in rows with more or fewer cells than their definitions";
+        let header = |table: String| format!(r"{{\header {table}}}\pard z");
+        let (gone, two) = ((r"\cldel", 100), ["x", "b"]);
+        for (body, placed, warning) in [
+            (row(&[gone, ("", 200)], &two), "b", Some(accepted)),
+            (row(&[gone, ("", 200)], &["x", "b", "c"]), "x\tb\tc", Some(kept)),
+            (row(&[gone, ("", 200), ("", 300)], &two), "x\tb", Some(kept)),
+            (row(&[("", 100), ("", 200)], &["x", "b", "c"]), "x\tb\tc", None),
+            (nested(2, &[gone], &two) + r"\pard z", "x\tb\nz", Some(kept)),
+        ] {
+            let (_, warnings) = import(format!(r"{{\rtf1\ansi {body}}}").as_bytes(), "file.place").unwrap();
+            assert_eq!(text(&body), placed, "{body}");
+            assert_eq!(warnings, Vec::from_iter(warning), "{body}");
+        }
+        let body = header(row(&[gone, ("", 200)], &["x", "b", "c"]));
+        let (_, warnings) = import(format!(r"{{\rtf1\ansi {body}}}").as_bytes(), "file.place").unwrap();
+        assert_eq!(warnings.iter().filter(|w| *w == kept).count(), 1, "in a header: {warnings:?}");
     }
 
     #[test]
