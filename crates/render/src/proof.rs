@@ -46,14 +46,16 @@ pub use vectorcraft_doc::inks::{Inks, Link, Plate, inks, map_document_colors, ma
 use vectorcraft_doc::inks::{StopPlates, map_node_inks, node_blends_on_spot_ink, stop_inks};
 use vectorcraft_doc::live::shows_hidden_members;
 use vectorcraft_doc::overprint::{
-    DiscardWhite, clear_overprints, darken_overprints, draws_from_paints, follows_strokes, knockout_shape_of, knocks_out_as_painted, leave_out_item,
-    leave_out_paint_of, over_its_knockout_shape, over_knockout_shape,
+    DiscardWhite, InklessOverprints, OverprintJudge, PaintJudge, any_overprints, clear_overprints, darken_overprints, draws_from_paints,
+    follows_strokes, knockout_shape_of, knocks_out_as_painted, leave_out_item, leave_out_paint_of, over_its_knockout_shape, over_knockout_shape,
 };
 use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 pub use vectorcraft_doc::placed_document::PlacedFiles;
 use vectorcraft_doc::placed_document::{PlacedBrushIdentity, PlacedInputs, PlacedScan, PlacedSources, reads_revision};
 use vectorcraft_doc::symbol_overrides::{art_effects, changed_parts, instance_art, keep_plate_paints};
-use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, Knockout, MAX_INLINE_DEPTH, Node, NodeId, NodeKind, Shared, SymbolNineSlice};
+use vectorcraft_doc::{
+    AppearanceItem, Document, ImageBlob, Knockout, MAX_INLINE_DEPTH, Node, NodeId, NodeKind, Shared, StrokeLayer, SymbolNineSlice,
+};
 use vello_cpu::Pixmap;
 use vello_cpu::color::PremulRgba8;
 
@@ -636,18 +638,19 @@ pub(crate) fn separate_generated(doc: &Document, opts: &RenderOptions, arts: &mu
 /// Separate `art`, made from an object in its own colors ([`How::separates_art`]). The objects in
 /// it that are drawn through 3D art of their own keep their colors until that art is made. With
 /// `made`, `art` is what the effects of an object made and is drawn as it is, so the object it
-/// stands for is not one of those.
+/// stands for is not one of those. `around` is what is around the art.
 pub(crate) fn generated_three_d(
     doc: &Document,
     discard_white: &DiscardWhite,
     opts: &RenderOptions,
     art: &Arc<Node>,
-    made: bool,
+    (made, around): (bool, Around),
     definitions: Option<&ThreeDDefinitions>,
 ) -> Arc<Node> {
     let Some((proof, visible)) = opts.proof.as_ref().and_then(|p| p.separations.as_deref().map(|s| (p, s))) else { return art.clone() };
     let c = cms::active();
     let how = How::separating(doc, discard_white, (&c, proof, visible));
+    how.around.set(around);
     if let Some(definitions) = definitions {
         let _ = how.three_d.set(Cow::Borrowed(definitions));
     }
@@ -656,8 +659,9 @@ pub(crate) fn generated_three_d(
     let evaluated = |n: &Node| vectorcraft_doc::live::is_drawn_live(n) || matches!(n.kind, NodeKind::SymbolInstance { .. });
     let own = made && !evaluated(art);
     let mut source = art.clone();
-    if !visible.iter().any(|plate| plate == "Black") {
+    if !around.knocks_out && !visible.iter().any(|plate| plate == "Black") {
         // Black shading that overprints leaves the plates under it as they are, also at its edges.
+        // In the art of an instance that recolors it in a knockout group, it stays to knock out.
         // Objects whose art is made later keep their paints for it.
         let later = |n: &Node| evaluated(n) || how.separates_art(n) || crate::fx::draws_from_whole_color(&n.appearance.effects);
         if own || !later(&source) {
@@ -1193,7 +1197,7 @@ struct Inputs {
     drawn_symbols: BTreeMap<String, Around>,
     /// With `plates`, when the page is a knockout group ([`How::keep_knockout_shapes`]): the layers that are
     /// being edited and are drawn apart from it.
-    page_knockout: Option<Vec<NodeId>>,
+    off_knockout_page: Option<Vec<NodeId>>,
     /// The 9-slice guides and the natural transform of the symbols whose art can be in a knockout shape
     /// ([`How::with_symbol_art`]).
     placements: Vec<ShapePlacement>,
@@ -1322,7 +1326,7 @@ struct How<'a> {
 
 /// What an overprint in a node meets below it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-struct Around {
+pub(crate) struct Around {
     /// The node, or a group around it, has a blend mode of its own.
     blends: bool,
     /// The node, or a group around it, is isolated: the art below that group is out of reach.
@@ -1334,6 +1338,8 @@ struct Around {
     needs_paints: bool,
     /// An effect on the node, or on a group or instance around it, follows the strokes ([`follows_strokes`]).
     follows_strokes: bool,
+    /// The node, or a group around it, is a knockout group.
+    knocks_out: bool,
 }
 
 impl Around {
@@ -1349,12 +1355,33 @@ impl Around {
             NodeKind::Repeat(spec) => spec.samples_colors(),
             _ => false,
         };
+        let made = self.with_made(n);
+        Self { needs_paints: made.needs_paints || live || crate::node_checks::repaints_symbol(n), ..made }
+    }
+
+    /// For the art made from `n`, which has the paints it is drawn in, in what is around `n`.
+    fn with_made(self, n: &Node) -> Self {
         Self {
             blends: self.blends || n.blend != BlendMode::Normal,
             isolated: self.isolated || n.isolate,
-            needs_paints: self.needs_paints || live || crate::node_checks::repaints_symbol(n) || draws_from_paints(&n.appearance.effects),
+            needs_paints: self.needs_paints || draws_from_paints(&n.appearance.effects),
             follows_strokes: self.follows_strokes || follows_strokes(&n.appearance),
+            knocks_out: self.knocks_out || n.knockout == Knockout::On,
         }
+    }
+
+    /// What is around the art made from `n`, an object of a prepared document, as far as it leaves out paints.
+    pub(crate) fn made_from(n: &Node) -> Self {
+        match n.extras().inkless_overprints {
+            Some(InklessOverprints::LeftOut { follows_strokes }) => Self { blends: true, follows_strokes, ..Self::default() },
+            Some(InklessOverprints::KnockOut) => Self { needs_paints: true, knocks_out: true, ..Self::default() },
+            None => Self::default(),
+        }
+    }
+
+    /// Whether nothing around a symbol but a knockout group matters to its paints.
+    fn is_plain(self) -> bool {
+        Self { knocks_out: false, ..self } == Self::default()
     }
 }
 
@@ -1362,7 +1389,9 @@ static NO_SYMBOLS: BTreeMap<String, Around> = BTreeMap::new();
 
 /// What is around the symbols that `doc`'s layers draw in a blend mode or an isolated group, when a symbol has
 /// overprints. Every instance of a symbol shares the art prepared for it, so one in an isolated group, where that
-/// art covers what is below it, counts for all, and so does one that repaints the art.
+/// art covers what is below it, counts for all, and so does one that repaints the art or is in a knockout group.
+/// A recolored instance in the art of a symbol with a use in a knockout group therefore keeps the paints without
+/// ink in every use of that symbol.
 /// A symbol in type counts as isolated, whatever is around the type.
 /// What a frame drawn with `opts` leaves out ([`crate::node_checks::left_out`]) doesn't, but for the hidden keys that
 /// the steps of a blend show.
@@ -1394,8 +1423,10 @@ fn drawn_symbols(doc: &Document, opts: &RenderOptions) -> BTreeMap<String, Aroun
     let left_out = |n: &Node, in_copies: bool| {
         if in_copies { crate::node_checks::copy_left_out(opts, n) } else { crate::node_checks::left_out(opts, doc, n) }
     };
+    let on_page = doc.layers_in_knockout_page();
+    let around_layer = |l: &Node| Around { knocks_out: on_page(l.id), ..Around::default() };
     let mut next: Vec<_> =
-        doc.layers.iter().rev().filter(|l| !left_out(l, false)).map(|l| (Art::Node(l), Around::default(), Place::default())).collect();
+        doc.layers.iter().rev().filter(|l| !left_out(l, false)).map(|l| (Art::Node(l), around_layer(l), Place::default())).collect();
     while let Some((art, around, place)) = next.pop() {
         let n = match art {
             Art::Node(n) => n,
@@ -1432,6 +1463,7 @@ fn drawn_symbols(doc: &Document, opts: &RenderOptions) -> BTreeMap<String, Aroun
             isolated: any(|a| a.isolated),
             needs_paints: any(|a| a.needs_paints),
             follows_strokes: any(|a| a.follows_strokes),
+            knocks_out: any(|a| a.knocks_out),
         }
     };
     let drawn = drawn.into_iter().map(|(name, (_, known))| (name.to_string(), all(&known)));
@@ -1511,6 +1543,28 @@ impl How<'_> {
         });
     }
 
+    /// Keep on the root of each of `made`, the art drawn for the symbol art `sources`, how its overprints were
+    /// prepared, for the instances that repaint it ([`OverprintJudge`]). `earlier` is the art of the earlier
+    /// frame, whose roots have theirs.
+    fn keep_judges(&self, sources: &[Arc<Node>], made: &mut [Arc<Node>], earlier: &[Arc<Node>]) {
+        for (i, (source, made)) in sources.iter().zip(made).enumerate() {
+            let reused = made.extras().overprint_judge.is_some() || earlier.get(i).is_some_and(|was| Arc::ptr_eq(was, made));
+            if reused || !any_overprints(source) {
+                continue;
+            }
+            let judge = if self.plates.is_some() {
+                OverprintJudge::Plates
+            } else {
+                let can_mark = |n: &Node, st: &StrokeLayer| {
+                    self.asked_brush_marks.set(true);
+                    self.brushes.marks_can_overprint(self.doc, n, st, &mut |p| self.discard_white.discards(p))
+                };
+                OverprintJudge::Paints(Arc::new(PaintJudge::of(source, self.discard_white.clone(), can_mark)))
+            };
+            Arc::make_mut(made).extras_mut().overprint_judge = Some(judge);
+        }
+    }
+
     /// With Separations Preview showing spot plates alone, give `n` the blending modes that spot
     /// inks blend with ([`shows_spot_plates_alone`], [`node_blends_on_spot_ink`]).
     fn blend_on_spot_plates(&self, n: &mut Arc<Node>) {
@@ -1526,9 +1580,21 @@ impl How<'_> {
     fn separates_art(&self, n: &Node) -> bool {
         let held = || {
             let held = HeldThreeD::of(n);
-            held.alone().unwrap_or_else(|| self.three_d.get_or_init(|| Cow::Owned(ThreeDDefinitions::of(self.doc))).held_by(&held))
+            held.alone().unwrap_or_else(|| self.definitions().held_by(&held))
         };
         self.plates.is_some() && (has_three_d(n) || (drawn_through_art(n) && held()))
+    }
+
+    /// What the symbols and patterns of the document hold, found when first needed.
+    fn definitions(&self) -> &ThreeDDefinitions {
+        self.three_d.get_or_init(|| Cow::Owned(ThreeDDefinitions::of(self.doc)))
+    }
+
+    /// Whether the art made from `n`, which keeps its colors ([`Self::keeps_colors`]), has overprinting art that an
+    /// instance recolors: `n` is such an instance, or a Repeat, an envelope or another object that shows one. An
+    /// object with a 3D effect has shading of its own and does not count.
+    fn makes_recolored_overprints(&self, n: &Node) -> bool {
+        crate::node_checks::repaints_symbol(n) || (!has_three_d(n) && self.definitions().shows_recolored_overprints(&HeldThreeD::of(n)))
     }
 
     /// Whether Separations Preview draws `n` and the objects in it in their own colors and separates
@@ -1680,7 +1746,7 @@ impl How<'_> {
             return true;
         }
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-            && let Some(&in_symbol) = self.drawn_symbols.get(symbol.as_str())
+            && let Some(&in_symbol) = self.drawn_symbols.get(symbol.as_str()).filter(|around| !around.is_plain())
             && seen.get(symbol.as_str()).is_none_or(|&was| depth < was)
             && let Some(def) = self.doc.symbol(symbol)
         {
@@ -1972,7 +2038,11 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
     };
     let same_layers = |k: &Prepared| k.layers.0.iter().map(Arc::as_ptr).eq(doc.layers.iter().map(Arc::as_ptr));
     let view = seps.map(|_| View::of(doc, opts));
-    let around_symbols = match kept.as_ref().filter(|k| k.inputs.plates.is_some() && k.inputs.view == view && k.holds_art_of(doc) && same_layers(k)) {
+    let on_page = doc.layers_in_knockout_page();
+    let off_knockout_page: Option<Vec<NodeId>> =
+        (seps.is_some() && doc.layers.iter().any(|l| on_page(l.id))).then(|| doc.layers.iter().map(|l| l.id).filter(|id| !on_page(*id)).collect());
+    let same_places = |k: &Prepared| k.inputs.view == view && k.inputs.off_knockout_page == off_knockout_page && same_layers(k);
+    let around_symbols = match kept.as_ref().filter(|k| k.inputs.plates.is_some() && k.holds_art_of(doc) && same_places(k)) {
         _ if seps.is_none() => BTreeMap::new(),
         Some(k) => k.inputs.drawn_symbols.clone(),
         None => drawn_symbols(doc, opts),
@@ -1981,7 +2051,6 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
     let placements: Vec<_> = in_shapes.map(|(name, _)| (doc.symbol_nine_slice(name), doc.symbol_natural_xf(name))).collect();
     // The knockout shape of an instance holds the art of its symbol.
     let shapes_hold_symbols = !placements.is_empty();
-    let on_page = doc.layers_in_knockout_page();
     let inputs = Inputs {
         discard_white: read.unwrap_or_else(|| Arc::new(DiscardWhite::of(doc))),
         brushes: doc.setup.discard_white_overprint.then(|| (doc.unknown.clone(), doc.mounted_brush_identity(), doc.hides_open_fills())),
@@ -1990,8 +2059,7 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
         three_d: three_d.clone(),
         view,
         drawn_symbols: around_symbols,
-        page_knockout: (seps.is_some() && doc.layers.iter().any(|l| on_page(l.id)))
-            .then(|| doc.layers.iter().map(|l| l.id).filter(|id| !on_page(*id)).collect()),
+        off_knockout_page,
         placements,
     };
     let same_shapes = |k: &Prepared| (!shapes_hold_symbols || k.holds_art_of(doc)) && k.holds_shapes_of(doc);
@@ -2023,14 +2091,16 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
     let (layers, art, placed) = earlier.as_ref().map_or((&none, &none, &none), |k| (&k.layers, &k.art, &k.placed));
     // Called for each layer before it is prepared.
     let enter_layer = |i: usize| {
-        how.knockout.set(on_page(doc.layers[i].id));
-        Around::default()
+        let knocks_out = on_page(doc.layers[i].id);
+        how.knockout.set(knocks_out);
+        Around { knocks_out, ..Around::default() }
     };
     let mut made_layers = prepare_list_in(&doc.layers, &layers.0, &layers.1, &how, &enter_layer);
     how.knockout.set(false);
     how.keep_knockout_shapes(&doc.layers, &mut made_layers, &layers.1, &|i| !on_page(doc.layers[i].id));
     let around_symbol = |i: usize| doc.symbols.get(i).and_then(|s| how.drawn_symbols.get(&s.name)).copied().unwrap_or_default();
-    let made_art = prepare_list_in(&symbol_art, &art.0, &art.1, &how, &around_symbol);
+    let mut made_art = prepare_list_in(&symbol_art, &art.0, &art.1, &how, &around_symbol);
+    how.keep_judges(&symbol_art, &mut made_art, &art.1);
     // The renderer prepares the art of the other placed files with their own documents.
     let (placed_keys, placed_art): (Vec<String>, Vec<Arc<Node>>) = doc.replaced_placed_art().into_iter().unzip();
     let made_placed = prepare_list(&placed_art, &placed.0, &placed.1, &how);
@@ -2160,6 +2230,17 @@ fn prepare_node(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &
         let mut source = Arc::new(Node::clone(n));
         how.blend_on_spot_plates(&mut source);
         how.darken(&mut source, None);
+        let around = how.around.get().with_made(n);
+        let inkless = if around.knocks_out && how.makes_recolored_overprints(n) {
+            Some(InklessOverprints::KnockOut)
+        } else if around.leaves_out() && !around.knocks_out {
+            Some(InklessOverprints::LeftOut { follows_strokes: around.follows_strokes })
+        } else {
+            None
+        };
+        if inkless.is_some() {
+            Arc::make_mut(&mut source).extras_mut().inkless_overprints = inkless;
+        }
         return source;
     }
     let before = how.shape_nodes_left.get();

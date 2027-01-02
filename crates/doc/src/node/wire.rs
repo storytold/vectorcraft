@@ -769,6 +769,8 @@ impl From<NodeWire> for Node {
             plate_override_fills: None,
             plate_stain: None,
             plate_repeater_color: None,
+            overprint_judge: None,
+            inkless_overprints: None,
             mounted_stroke_path: None,
             mounted_source_xf: None,
             mounted_live_source: None,

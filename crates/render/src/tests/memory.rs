@@ -2946,6 +2946,60 @@ fn overprinting_white_characters_follow_discard_white_overprint() {
     assert!(magenta(true) == magenta(false), "the characters leave the cyan plate as it is");
 }
 
+/// An instance that recolors overprinting characters or an overprinting square of its symbol, over cyan: a
+/// paper white knocks the cyan out and magenta leaves it, in Overprint Preview and on the Cyan plate,
+/// whatever the symbol's own color. A frame after the instance's color, the symbol's art or Discard White
+/// Overprint changes draws what a new renderer draws.
+#[test]
+fn recolored_instances_follow_edits_in_the_proof_previews() {
+    let _fonts = fonts_steady();
+    use craft_geom::shapes::rectangle;
+    use vectorcraft_doc::SymbolOverride;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    let [white, magenta] = [(0.0, 0.0), (0.0, 1.0)].map(|(c, m)| Paint::solid(Color::cmyk(c, m, 0.0, 0.0)));
+    let recolor = |d: &mut Document, paint: &Paint| {
+        let id = d.layers[0].children().unwrap()[1].id;
+        let change = SymbolOverride { path: vec![], fill: Some(paint.clone()), ..Default::default() };
+        d.node_mut(id).unwrap().extras_mut().symbol_overrides = vec![change];
+    };
+    let page = |typed: bool, own: &Paint, given: &Paint| {
+        let mut d = Document::new(200.0, 100.0);
+        let cyan = filled(&mut d, rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), vec![]);
+        let art = if typed {
+            let style = CharStyle { size: 50.0, fill: own.clone(), overprint_fill: true, ..Default::default() };
+            Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(10.0, 70.0), "Hamburg", style))))
+        } else {
+            let mut square = filled(&mut d, rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), own.clone(), vec![]);
+            square.appearance.fill_mut().unwrap().overprint = true;
+            square
+        };
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Mark".into(), art: Arc::new(art) });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+        let mut d = with_art(d, vec![cyan, instance]);
+        recolor(&mut d, given);
+        d
+    };
+    let background = Some([255, 255, 255, 255]);
+    let (overprint, cyan_plate) = proof_views(&["Cyan"]);
+    for opts in [RenderOptions { background, ..overprint }, RenderOptions { background, ..cyan_plate }] {
+        let knocks_out = |d: &Document| {
+            let pixels = Renderer::new().render(d, 200, 100, Affine::IDENTITY, &opts).pixels;
+            pixels.chunks(4).any(|p| p[..3].iter().all(|c| *c > 250))
+        };
+        for typed in [true, false] {
+            for (own, given, out) in [(&white, &magenta, false), (&magenta, &white, true)] {
+                let mut d = page(typed, own, given);
+                assert_eq!(knocks_out(&d), out, "type {typed}: {own:?} given {given:?}");
+                let back = own.clone();
+                draws_as_new(&mut d, &opts, &opts, |d| recolor(d, &back));
+            }
+            let mut d = page(typed, &magenta, &white);
+            draws_as_new(&mut d, &opts, &opts, |d| Arc::make_mut(&mut d.symbols[0].art).transform(Affine::translate((15.0, 5.0)), false));
+            draws_as_new(&mut d, &opts, &opts, |d| d.setup.discard_white_overprint = false);
+        }
+    }
+}
+
 /// A document for the proof previews: a cyan square, a magenta circle over it whose black stroke
 /// overprints, a white square over the cyan one that overprints, a blurred rectangle in spot color
 /// `Spot`, and an instance of symbol `S`, a group holding a yellow square.

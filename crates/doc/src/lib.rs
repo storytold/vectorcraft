@@ -289,14 +289,21 @@ pub struct BrushPlate {
     /// The keys of the copies of placed files whose art overprints, by those of the files
     /// ([`Self::with_overprinting_files`]).
     overprinting_files: Arc<BTreeMap<String, String>>,
+    /// Given by [`Self::with_overprints`].
+    overprints: Option<Arc<PieceEdit>>,
 }
 
+/// A change to a piece of brush art.
+type PieceEdit = dyn Fn(&mut Node) + Send + Sync;
+
 struct BrushPlateData {
-    convert: Box<dyn Fn(&mut Node) + Send + Sync>,
+    convert: Box<PieceEdit>,
     discard_white: Option<overprint::DiscardWhite>,
     symbols: BTreeMap<String, Arc<Node>>,
     /// The names of the symbols that [`BrushPlate::repaints_with_pattern`] looks for.
     pattern_repaints: OnceLock<BTreeSet<String>>,
+    /// What [`BrushPlate::recolors_overprints`] looks for in the symbols.
+    recolored: OnceLock<overprint::RecoloredOverprints>,
 }
 
 impl BrushPlate {
@@ -305,14 +312,32 @@ impl BrushPlate {
         Self::with_source_symbols(convert, discard_white, Default::default())
     }
 
-    /// Keep source symbol paints for classifying the instances stamped by overprinting brushes.
+    /// Keep source symbol paints for classifying the instances stamped by overprinting brushes, and those that
+    /// recolor overprinting art ([`Self::recolors_overprints`]).
     pub fn with_source_symbols(
         convert: impl Fn(&mut Node) + Send + Sync + 'static,
         discard_white: Option<overprint::DiscardWhite>,
         symbols: BTreeMap<String, Arc<Node>>,
     ) -> Self {
-        let data = BrushPlateData { convert: Box::new(convert), discard_white, symbols, pattern_repaints: OnceLock::new() };
-        Self { data: Arc::new(data), spot_ink: false, postscript: false, drawn: false, overprinting_files: Arc::default() }
+        let data =
+            BrushPlateData { convert: Box::new(convert), discard_white, symbols, pattern_repaints: OnceLock::new(), recolored: OnceLock::new() };
+        Self { data: Arc::new(data), spot_ink: false, postscript: false, drawn: false, overprinting_files: Arc::default(), overprints: None }
+    }
+
+    /// The same with `overprints`, which prepares the overprints of art in its source colors for the plate
+    /// ([`Self::prepare_overprints`]).
+    #[must_use]
+    pub fn with_overprints(self, overprints: impl Fn(&mut Node) + Send + Sync + 'static) -> Self {
+        Self { overprints: Some(Arc::new(overprints)), ..self }
+    }
+
+    /// Prepare the overprints of `piece`, which still has its source colors, as those of the document's art
+    /// are prepared: a paint without the plate's ink is left out, and one with it is drawn with Darken. Changes
+    /// nothing on a plate without [`Self::with_overprints`].
+    pub fn prepare_overprints(&self, piece: &mut Node) {
+        if let Some(overprints) = &self.overprints {
+            overprints(piece);
+        }
     }
 
     /// The same with `files`, the keys of copies of placed files whose fills, strokes and type are set to
@@ -358,14 +383,22 @@ impl BrushPlate {
             || self.data.pattern_repaints.get_or_init(|| swatches::symbols_repainted_with_patterns(symbols())).contains(symbol)
     }
 
+    /// Whether symbol instance `n`, or an instance at any depth in the art of its symbol, changes the colors of
+    /// overprinting art. Each paint of that art then overprints or knocks out by the color it is drawn in.
+    pub fn recolors_overprints(&self, n: &Node) -> bool {
+        let symbols = || self.data.symbols.iter().map(|(name, art)| (name.as_str(), art.as_ref()));
+        matches!(n.kind, NodeKind::SymbolInstance { .. })
+            && self.data.recolored.get_or_init(|| overprint::RecoloredOverprints::of(symbols())).drawn_by(n)
+    }
+
     /// Keep a converter for brush artwork drawn on PostScript plates.
     pub fn postscript(
         convert: impl Fn(&mut Node) + Send + Sync + 'static,
         discard_white: overprint::DiscardWhite,
         symbols: BTreeMap<String, Arc<Node>>,
     ) -> Self {
-        let data = BrushPlateData { convert: Box::new(convert), discard_white: Some(discard_white), symbols, pattern_repaints: OnceLock::new() };
-        Self { data: Arc::new(data), spot_ink: false, postscript: true, drawn: false, overprinting_files: Arc::default() }
+        let made = Self::with_source_symbols(convert, Some(discard_white), symbols);
+        Self { postscript: true, ..made }
     }
 
     /// Whether the plate goes to a PostScript writer, which marks overprinting art itself.

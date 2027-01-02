@@ -899,6 +899,9 @@ pub fn dynamic_art(art: &Node, inst: &Node) -> Node {
         extras.plate_override_fills.as_deref().unwrap_or_default(),
         extras.plate_override_strokes.as_deref().unwrap_or_default(),
     );
+    if extras.symbol_overrides.iter().any(|o| o.fill.is_some() || o.stroke.is_some()) {
+        crate::overprint::judge_again(&mut a);
+    }
     let k = inst.art_stroke_scale();
     if k != 1.0 {
         scale_strokes_in(&mut a, k, MaskScope::default());
@@ -1247,6 +1250,12 @@ pub fn repaints(inst: &Node) -> bool {
         && (inst.extras().symbol_overrides.iter().any(|o| o.fill.is_some() || o.stroke.is_some()) || stain(inst).is_some())
 }
 
+/// Whether `n` is an instance whose own paints ([`repaints`]), or the color a Repeater samples for it,
+/// change its symbol's art.
+pub fn recolors_art(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) && (n.extras().repeater_color.is_some() || repaints(n))
+}
+
 /// Whether `n` is an instance whose stain, or the tint of one of its changes, mixes with the paints of
 /// its symbol's art and does not cover them. The mix is made of the art's own colors
 /// ([`stained_paint`]), so a plate separates the art after it: the amounts of one ink in the two paints
@@ -1343,7 +1352,8 @@ pub fn with_kept_paints(n: &Node) -> Node {
 /// A symbol's art for instance `inst`, as the canvas draws it: with the instance's own appearance
 /// changes to it ([`dynamic_art`]), stained by the instance's fill ([`stain`], [`stained_paint`]).
 /// Generated Repeater colors then replace visible paints, including gradients, as
-/// direct copies do.
+/// direct copies do. In a document prepared for Overprint Preview, an overprinting paint of the art
+/// darkens or knocks out by the color that the instance gives it.
 pub fn instance_art(art: &Node, inst: &Node) -> Node {
     let mut a = dynamic_art(art, inst);
     if let Some((_, amount)) = stain(inst)
@@ -1356,6 +1366,9 @@ pub fn instance_art(art: &Node, inst: &Node) -> Node {
         // On a print plate, brushed strokes keep the sampled paint from before the plate separated it.
         let plate = inst.extras().plate_repeater_color.as_deref().unwrap_or(color);
         crate::pattern::color_repeat_copy_for_plate(&mut a, color, plate);
+    }
+    if stain(inst).is_some() || inst.extras().repeater_color.is_some() {
+        crate::overprint::judge_again(&mut a);
     }
     a
 }

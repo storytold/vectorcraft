@@ -1425,6 +1425,16 @@ impl BrushLookup {
         self.resolved_stroke(doc, stroke).is_some_and(|(brush, stroke)| brush.marks_overprint(doc, n, &stroke, discards_white))
     }
 
+    /// Whether the marks of the brush that `stroke` of `n` draws with can decide how it overprints
+    /// ([`Self::marks_overprint`]), also when the stroke is drawn in another size. Art that holds a blend with
+    /// Specified Distance, whose steps depend on that size, counts.
+    pub fn marks_can_overprint(&self, doc: &Document, n: &Node, stroke: &StrokeLayer, discards_white: &mut dyn FnMut(&Paint) -> bool) -> bool {
+        self.resolved_stroke(doc, stroke).is_some_and(|(brush, stroke)| {
+            let mut spaced = ink::SpacedBlends::of(doc);
+            brush.art().into_iter().any(|tile| spaced.are_in(tile)) || brush.marks_overprint(doc, n, &stroke, discards_white)
+        })
+    }
+
     /// [`Brush::art_along`] for the stroke's brush; `None` without one.
     pub fn art_along(&self, doc: &Document, path: Option<&BezPath>, stroke: &StrokeLayer, left: &mut usize) -> Option<Vec<Node>> {
         let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
@@ -2787,13 +2797,7 @@ fn pieces_along(
         n.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     }
     let overprints = stroke.overprint && stroke.blend == BlendMode::Normal;
-    if let Some(plate) = plate.filter(|plate| (overprints || plate.replaces_ink()) && plate.has_source_symbols()) {
-        vectorcraft_doc::live::with_generation_budget(vectorcraft_doc::live::MAX_GENERATED, || {
-            for piece in &mut out {
-                materialize_brush_symbols(piece, doc, plate, budget, overprints, 0);
-            }
-        });
-    }
+    let recolored = plate.is_some_and(|plate| place_brush_symbols(&mut out, doc, plate, budget, overprints));
     // Stored brush art still has source-space patterns and unlinked masks. Calligraphic and
     // bristle pieces copy the stroke paint, whose pattern has already been rebased.
     if origin != craft_geom::Vec2::ZERO && !matches!(brush.kind, BrushKind::Calligraphic(_) | BrushKind::Bristle(_)) {
@@ -2828,6 +2832,9 @@ fn pieces_along(
             } else {
                 blend = BlendMode::Darken;
             }
+        } else if recolored {
+            // The art placed for an instance overprints by the colors it has before it is separated.
+            out.iter_mut().for_each(|piece| plate.prepare_overprints(piece));
         }
         for piece in &mut out {
             plate.convert(piece);
@@ -2844,6 +2851,30 @@ fn pieces_along(
     (out, blend)
 }
 
+/// [`materialize_brush_symbols`] for the `pieces` of a stroke. Returns whether an instance in one of them recolors
+/// overprinting art.
+fn place_brush_symbols(
+    pieces: &mut [Node],
+    doc: &Document,
+    plate: &vectorcraft_doc::BrushPlate,
+    budget: &mut BrushSymbolBudget<'_>,
+    all: bool,
+) -> bool {
+    let mut recolored = false;
+    if plate.has_source_symbols() {
+        vectorcraft_doc::live::with_generation_budget(vectorcraft_doc::live::MAX_GENERATED, || {
+            for piece in pieces {
+                recolored |= materialize_brush_symbols(piece, doc, plate, budget, all, 0);
+            }
+        });
+    }
+    recolored
+}
+
+/// Replace symbol instances in `n`, art of a brush, with the art they draw in its source colors: each one with
+/// `all`, else those whose overprints depend on the colors they give that art. Returns whether one of these
+/// recolors overprinting art ([`vectorcraft_doc::BrushPlate::recolors_overprints`]). An instance that `budget`
+/// has no room for is hidden.
 fn materialize_brush_symbols(
     n: &mut Node,
     doc: &Document,
@@ -2851,13 +2882,14 @@ fn materialize_brush_symbols(
     budget: &mut BrushSymbolBudget<'_>,
     all: bool,
     depth: usize,
-) {
+) -> bool {
     if !n.visible || n.opacity <= 0.0 {
-        return;
+        return false;
     }
+    let recolors = plate.recolors_overprints(n);
     if let NodeKind::SymbolInstance { symbol, xf } = &n.kind
         // Pattern overrides inherit the overprint of the paint they replace.
-        && (all || plate.repaints_with_pattern(n))
+        && (all || recolors || (plate.replaces_ink() && plate.repaints_with_pattern(n)))
         && let Some(source) = plate.source_symbol_art(symbol)
     {
         let map = doc.symbol_slice_map(symbol, *xf);
@@ -2870,7 +2902,7 @@ fn materialize_brush_symbols(
         {
             n.visible = false;
             budget.left_out = true;
-            return;
+            return false;
         }
         if let Some(mut art) = vectorcraft_doc::charge_symbol_art(budget.used, most, || {
             let art = vectorcraft_doc::symbol_overrides::instance_art(source, n);
@@ -2890,16 +2922,24 @@ fn materialize_brush_symbols(
             art.visible = true;
             materialize_brush_symbols(&mut art, doc, plate, budget, all, depth + 1);
             n.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(n);
+            // The art has the instance's stain already.
+            n.appearance.items.clear();
+            // One element of an enclosing knockout group, as the instance is.
+            if n.knockout == vectorcraft_doc::Knockout::Neutral {
+                n.knockout = vectorcraft_doc::Knockout::Off;
+            }
             n.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
         } else {
             n.visible = false;
             budget.left_out = true;
         }
-        return;
+        return recolors;
     }
+    let mut recolored = false;
     for child in n.children_mut().into_iter().flatten() {
-        materialize_brush_symbols(Arc::make_mut(child), doc, plate, budget, all, depth);
+        recolored |= materialize_brush_symbols(Arc::make_mut(child), doc, plate, budget, all, depth);
     }
+    recolored
 }
 
 fn frame_paint_items(n: &Node) -> impl Iterator<Item = &AppearanceItem> {

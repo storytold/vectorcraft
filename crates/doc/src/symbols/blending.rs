@@ -171,6 +171,7 @@ impl SymbolBoxes<'_> {
     pub fn with_darkened_files(mut self, on: bool) -> Self {
         self.darkens_files = on;
         self.blending.get_mut().clear();
+        self.judging.get_mut().clear();
         self
     }
 
@@ -378,13 +379,49 @@ impl SymbolBoxes<'_> {
 
     /// Whether the overrides of instance `inst` of the symbol named `name` add a blend mode to its art:
     /// one of its own, or paint on a fill or stroke that has one or on overprinting characters that are
-    /// drawn with Darken ([`Self::shown_art_blends`]). They go onto the darkened art, as in
-    /// Separations Preview: paint on a fill whose own white Discard White Overprint knocks out is drawn
-    /// without Darken there, and does not count.
+    /// drawn with Darken ([`Self::shown_art_blends`]). Where overprints are drawn with Darken, any
+    /// instance that changes the colors of overprinting art counts, also by its stain: the color that
+    /// it gives a white that Discard White Overprint knocks out darkens.
     pub fn overrides_blend(&self, inst: &Node, name: &str) -> bool {
+        let Some(art) = self.symbol_art(name) else { return false };
+        if crate::symbol_overrides::recolors_art(inst) && self.judges_overprints(name, art) {
+            return true;
+        }
         let overrides = &inst.extras().symbol_overrides;
-        let Some(art) = self.symbol_art(name).filter(|_| !overrides.is_empty()) else { return false };
-        crate::symbol_overrides::adds_blend(&self.darkened(art), overrides, self.darkens_characters())
+        !overrides.is_empty() && crate::symbol_overrides::adds_blend(&self.darkened(art), overrides, self.darkens_characters())
+    }
+
+    /// Whether `art`, the art of the symbol named `name`, or that of a symbol it shows at any depth, has
+    /// overprints that are drawn with Darken, each by the paint that an instance gives it: in the boxes of a
+    /// document prepared for a preview of overprints or for output that simulates them, and in those of a file
+    /// placed in it ([`Self::with_darkened_files`]). The art of a symbol is searched once for these boxes.
+    fn judges_overprints(&self, name: &str, art: &Node) -> bool {
+        self.note(Reads::Symbols);
+        if let Some(known) = self.judging.borrow().get(name) {
+            return *known;
+        }
+        let judges = self.finds_judged_overprints(art);
+        self.judging.borrow_mut().insert(name.to_owned(), judges);
+        judges
+    }
+
+    fn finds_judged_overprints(&self, art: &Node) -> bool {
+        let file_darkens = self.file_depth > 0 && self.darkens_files;
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut next = vec![art];
+        while let Some(art) = next.pop() {
+            if art.extras().overprint_judge.is_some() || (file_darkens && art.has_overprint()) {
+                return true;
+            }
+            art.walk(&mut |n| {
+                if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                    && seen.insert(symbol)
+                {
+                    next.extend(self.symbol_art(symbol).map(Arc::as_ref));
+                }
+            });
+        }
+        false
     }
 
     /// Whether blending in the art of `shown`, or in the art of the symbols, brushes and mounted files
@@ -1131,6 +1168,8 @@ mod tests {
             ("cyan", 0.5, true, true),
             ("cyan in a symbol", 0.5, true, true),
             ("cyan from an override", 0.5, true, true),
+            ("cyan from a stain over white", 0.5, true, true),
+            ("cyan from a stain on a symbol in the symbol", 0.5, true, true),
             ("white", 0.0, false, true),
             ("discarded white", 0.0, true, false),
         ] {
@@ -1149,6 +1188,18 @@ mod tests {
             }
             if from_override {
                 art.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], fill: Some(paint), ..Default::default() }];
+            } else if what.contains("stain") {
+                let white = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
+                art.appearance.fill_mut().unwrap().paint = white;
+                symbol(&mut file, "Mark", vec![art]);
+                art = instance(&mut file, "Mark");
+                if what.contains("in the symbol") {
+                    symbol(&mut file, "Holder", vec![art]);
+                    art = instance(&mut file, "Holder");
+                    art.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], fill: Some(paint), ..Default::default() }];
+                } else {
+                    art.appearance.set_fill(paint);
+                }
             }
             let (p, n) = placed(&mut d, &format!("blending-overprint {what}"));
             read_as(&mut d, &p, file, art);

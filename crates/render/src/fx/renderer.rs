@@ -1462,7 +1462,7 @@ impl Renderer {
         let discard_white = vectorcraft_doc::overprint::DiscardWhite::of(doc);
         let inputs = (std::ptr::eq(doc, f.doc) && HeldThreeD::of(art).reads_definitions()).then(|| self.doc_inputs(doc));
         let definitions = inputs.as_ref().map(|inputs| inputs.three_d(doc));
-        crate::proof::generated_three_d(doc, &discard_white, f.opts, art, true, definitions)
+        crate::proof::generated_three_d(doc, &discard_white, f.opts, art, (true, crate::proof::Around::made_from(a)), definitions)
     }
 
     /// Draws `art`, what [`Self::draw_fx_group`] made of `a`, with the object's raster effects. With

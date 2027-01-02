@@ -1362,7 +1362,7 @@ mod tests {
 
             // Placement keeps the size of the lead graphic, so the second one stays out of the frame.
             let size = doc.inline_art_bounds("Lead");
-            assert!(!super::super::place_repainted_instances(&mut doc, false).placement_limited);
+            assert!(!super::super::place_repainted_instances(&mut doc, super::super::separating(false)).placement_limited);
             assert!(!matches!(doc.symbols[0].art.kind, NodeKind::Repeat(_)), "the lead graphic is placed");
             assert_eq!(doc.inline_art_bounds("Lead"), size);
             assert_ne!(doc.symbol_art_bounds("Lead"), size);

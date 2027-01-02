@@ -33,7 +33,7 @@ use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::fx::DocInputs;
 use crate::lru::{self, FrameCache};
 use crate::node_checks::{HeldThreeD, ThreeDDefinitions, drawn_through_art, has_three_d};
-use crate::proof::Separation;
+use crate::proof::{Around, Separation};
 use crate::{Frame, Renderer};
 
 type Expanded = Arc<Vec<Arc<Node>>>;
@@ -51,7 +51,7 @@ type Walk = (Weak<Node>, Walked, Arc<DocInputs>);
 /// Art in its own colors, that art on the visible plates, and what they depend on.
 /// The [`DocInputs`] are those whose symbols and patterns told which objects in the art are drawn
 /// through 3D art, when it shows any ([`HeldThreeD::reads_definitions`]).
-type Separated = (Arc<Node>, Arc<Node>, Arc<Separation>, Option<Arc<DocInputs>>);
+type Separated = (Arc<Node>, Arc<Node>, (Arc<Separation>, Around), Option<Arc<DocInputs>>);
 /// A piece of a mesh-warped image, a scale step, and the sides it stops at
 /// ([`Renderer::widened_piece`]).
 type WidenedKey = (usize, usize, Option<Sides>);
@@ -826,8 +826,15 @@ impl Renderer {
 
     /// `arts`, made from an object in its own colors ([`Self::separates_art`]), on the visible plates
     /// of frame `f`, with the inks of `doc` ([`crate::proof::generated_three_d`]), and whether each
-    /// was kept, with `cache`, for the next frames.
-    pub(crate) fn separated_arts(&mut self, f: &Frame, doc: &Document, arts: &[Arc<Node>], cache: bool) -> (Vec<Arc<Node>>, bool) {
+    /// was kept, with `cache`, for the next frames. `around` is what is around the art
+    /// ([`crate::proof::Around::made_from`]).
+    pub(crate) fn separated_arts(
+        &mut self,
+        f: &Frame,
+        doc: &Document,
+        arts: &[Arc<Node>],
+        (cache, around): (bool, Around),
+    ) -> (Vec<Arc<Node>>, bool) {
         let Some(separation) = self.separation(f, doc).map(Arc::new) else { return (arts.to_vec(), cache) };
         let mut all = cache;
         let mut other_definitions = None;
@@ -836,7 +843,7 @@ impl Renderer {
             .iter()
             .map(|art| {
                 let key = Arc::as_ptr(art) as usize;
-                if let Some(made) = self.kept_separated_art(f, art, &separation, cache) {
+                if let Some(made) = self.kept_separated_art(f, art, (&separation, around), cache) {
                     return made;
                 }
                 let reads_definitions = HeldThreeD::of(art).reads_definitions();
@@ -854,10 +861,10 @@ impl Renderer {
                     Some(&*other_definitions.get_or_insert_with(|| ThreeDDefinitions::of(doc)))
                 };
                 let discard_white = discard_white.get_or_insert_with(|| vectorcraft_doc::overprint::DiscardWhite::of(doc));
-                let made = crate::proof::generated_three_d(doc, discard_white, f.opts, art, false, definitions);
+                let made = crate::proof::generated_three_d(doc, discard_white, f.opts, art, (false, around), definitions);
                 if cache {
                     let bytes = lru::node_bytes(art) + lru::node_bytes(&made);
-                    all &= self.live.separated.insert(key, (art.clone(), made.clone(), separation.clone(), read), bytes, self.stamp);
+                    all &= self.live.separated.insert(key, (art.clone(), made.clone(), (separation.clone(), around), read), bytes, self.stamp);
                 }
                 made
             })
@@ -866,13 +873,13 @@ impl Renderer {
     }
 
     /// Get the separated art if its source, plates and definitions still agree.
-    fn kept_separated_art(&mut self, f: &Frame, art: &Arc<Node>, separation: &Separation, cache: bool) -> Option<Arc<Node>> {
+    fn kept_separated_art(&mut self, f: &Frame, art: &Arc<Node>, (separation, around): (&Separation, Around), cache: bool) -> Option<Arc<Node>> {
         let key = Arc::as_ptr(art) as usize;
         if !cache {
             return None;
         }
         let (source, made, by, read) = self.live.separated.get(&key, self.stamp)?;
-        if !Arc::ptr_eq(source, art) || **by != *separation {
+        if !Arc::ptr_eq(source, art) || *by.0 != *separation || by.1 != around {
             return None;
         }
         let made = made.clone();
@@ -1034,7 +1041,7 @@ impl Renderer {
         let mut kept = cache && self.live.expanded.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &items));
         if separated {
             let placed = crate::placed_document::shown_resources(symbols, a);
-            let (made, all) = self.separated_arts(f, placed.as_deref().unwrap_or(f.doc), &items, kept);
+            let (made, all) = self.separated_arts(f, placed.as_deref().unwrap_or(f.doc), &items, (kept, Around::made_from(a)));
             (items, kept) = (Arc::new(made), all);
         }
         (items, kept)

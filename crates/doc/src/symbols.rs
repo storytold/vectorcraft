@@ -405,6 +405,9 @@ pub struct SymbolBoxes<'a> {
     /// Whether blending in the art of each symbol and brush checked so far reaches the art below what
     /// shows it ([`Self::art_blends`]).
     blending: RefCell<HashMap<blending::Shown, bool>>,
+    /// Whether the art of each symbol checked so far has overprints that are judged by the paints of its
+    /// instances, by symbol name ([`Self::judges_overprints`]).
+    judging: RefCell<HashMap<String, bool>>,
     /// Checks whether an entry can be read as a brush when numbering brushes of the same name.
     is_brush: Option<fn(&serde_json::Value) -> bool>,
     /// Takes out of a brush tile what strokes do not draw of it ([`Self::with_drawn_tiles`]).
@@ -1086,6 +1089,7 @@ impl Document {
             depth_objects: Cell::new(0),
             outlined_layers: RefCell::default(),
             blending: RefCell::default(),
+            judging: RefCell::default(),
             is_brush: None,
             drawn_tile: None,
             draws_file: None,

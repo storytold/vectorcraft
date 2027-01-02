@@ -454,14 +454,15 @@ pub(crate) fn drawn_through_art(n: &Node) -> bool {
 /// Is `n` a symbol instance whose own paints, or the color a Repeater samples for it, change its
 /// symbol's art?
 pub(crate) fn repaints_symbol(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::SymbolInstance { .. }) && (n.extras().repeater_color.is_some() || vectorcraft_doc::symbol_overrides::repaints(n))
+    vectorcraft_doc::symbol_overrides::recolors_art(n)
 }
 
 /// The 3D effects that the art made from an object can hold ([`HeldThreeD::of`]). A symbol instance
 /// that mixes its paints with those of its symbol
 /// ([`vectorcraft_doc::symbol_overrides::mixes_paints`]) counts as one, and so does a blend whose
-/// steps can stain an instance in part ([`vectorcraft_doc::symbol_overrides::blends_a_stain`]): their
-/// art too is made in its own colors and separated afterward.
+/// steps can stain an instance in part ([`vectorcraft_doc::symbol_overrides::blends_a_stain`]), and an
+/// instance that changes the colors of overprinting art: their art too is made in its own colors and
+/// separated afterward.
 #[derive(Default)]
 pub(crate) struct HeldThreeD {
     /// Whether the object, an object in it, or the type path of type in it has a 3D effect, or an
@@ -469,6 +470,8 @@ pub(crate) struct HeldThreeD {
     effect: bool,
     /// The names of the symbols that instances and inline graphics in it show.
     symbols: Vec<String>,
+    /// The names of the symbols whose art instances in it change the colors of ([`repaints_symbol`]).
+    repainted: Vec<String>,
     /// The names of the patterns that the objects in it paint with.
     patterns: Vec<String>,
     /// Whether an envelope in it makes the tiles of pattern fills part of its art (Distort Pattern
@@ -483,7 +486,10 @@ impl HeldThreeD {
             use vectorcraft_doc::symbol_overrides::{blends_a_stain, mixes_paints};
             held.effect = held.effect || has_three_d(c) || type_path_has_three_d(c) || mixes_paints(c) || blends_a_stain(c);
             match &c.kind {
-                NodeKind::SymbolInstance { symbol, .. } => held.symbols.push(symbol.clone()),
+                NodeKind::SymbolInstance { symbol, .. } => {
+                    held.symbols.push(symbol.clone());
+                    held.repainted.extend(repaints_symbol(c).then(|| symbol.clone()));
+                }
                 NodeKind::Text(t) => held.symbols.extend(t.runs.iter().filter_map(|r| Some(r.inline.as_ref()?.symbol.clone()))),
                 NodeKind::Envelope { options, .. } => held.bends_tiles |= options.patterns(),
                 _ => {}
@@ -498,7 +504,7 @@ impl HeldThreeD {
 
     /// About how many bytes this takes.
     pub(crate) fn bytes(&self) -> usize {
-        size_of::<Self>() + self.symbols.iter().chain(&self.patterns).map(|s| size_of::<String>() + s.len()).sum::<usize>()
+        size_of::<Self>() + self.symbols.iter().chain(&self.repainted).chain(&self.patterns).map(|s| size_of::<String>() + s.len()).sum::<usize>()
     }
 
     /// Whether the document's symbols and patterns tell if an object in the art is drawn through 3D
@@ -527,6 +533,8 @@ pub(crate) struct ThreeDDefinitions {
     patterns: BTreeSet<String>,
     /// The symbols that paint with one of `patterns`, in their art or in the symbols it shows.
     painting: BTreeSet<String>,
+    /// The symbols whose art overprints, and those that show it in other colors.
+    recolored: vectorcraft_doc::overprint::RecoloredOverprints,
 }
 
 impl ThreeDDefinitions {
@@ -552,10 +560,12 @@ impl ThreeDDefinitions {
                 }
             }
         }
-        let mut found = Self::default();
+        let recolored = vectorcraft_doc::overprint::RecoloredOverprints::of(doc.symbols.iter().map(|s| (s.name.as_str(), &*s.art)));
+        let mut found = Self { recolored, ..Self::default() };
         // Art found to hold a 3D effect or, when the flag is set, to paint with a pattern that holds
         // one. What shows or paints with it is found next.
-        let mut next: Vec<(usize, bool)> = arts.iter().enumerate().filter(|(_, (_, _, held))| held.effect).map(|(i, _)| (i, false)).collect();
+        let holds = |held: &HeldThreeD| held.effect || found.recolors_overprints(held);
+        let mut next: Vec<(usize, bool)> = arts.iter().enumerate().filter(|(_, (_, _, held))| holds(held)).map(|(i, _)| (i, false)).collect();
         while let Some((i, paints)) = next.pop() {
             let (is_symbol, name, held) = &arts[i];
             if paints && (!is_symbol || held.bends_tiles) {
@@ -580,10 +590,30 @@ impl ThreeDDefinitions {
         self.symbols.contains(name)
     }
 
+    /// Whether the art of the symbol named `name` overprints, in it or in the symbols it shows.
+    pub(crate) fn overprints(&self, name: &str) -> bool {
+        self.recolored.overprints(name)
+    }
+
+    /// Whether an object that holds `held` shows overprinting art that an instance recolors, in it or in the
+    /// symbols it shows.
+    pub(crate) fn shows_recolored_overprints(&self, held: &HeldThreeD) -> bool {
+        self.recolors_overprints(held) || held.symbols.iter().any(|s| self.recolored.held_by(s))
+    }
+
+    /// Whether an instance in the art that `held` is of changes the colors of overprinting art.
+    fn recolors_overprints(&self, held: &HeldThreeD) -> bool {
+        held.repainted.iter().any(|s| self.overprints(s))
+    }
+
     /// Whether the art made from an object that holds `held` holds a 3D effect: one of its own, of a
-    /// symbol it shows, or of a pattern tile when an envelope in it makes tiles part of its art.
+    /// symbol it shows, or of a pattern tile when an envelope in it makes tiles part of its art. An
+    /// instance that changes the colors of overprinting art counts as one ([`HeldThreeD`]).
     pub(crate) fn held_by(&self, held: &HeldThreeD) -> bool {
-        held.effect || held.symbols.iter().any(|s| self.symbols.contains(s)) || (held.bends_tiles && self.painted_in(held))
+        held.effect
+            || self.recolors_overprints(held)
+            || held.symbols.iter().any(|s| self.symbols.contains(s))
+            || (held.bends_tiles && self.painted_in(held))
     }
 
     /// Whether `held` paints with a pattern whose tiles hold a 3D effect, in it or in the symbols it

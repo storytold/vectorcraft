@@ -13484,8 +13484,10 @@ have a fill that knocks out.
 PDF export writes them with `advanced.overprint: "preserve"` (the default): each overprinting fill and stroke sets a
 graphics state with `/OP true /op true /OPM 1` (`/OPM 0` in PDF/A). With `discardWhiteOverprint` (`document.setup`, on by
 default) paper white ones knock out instead; `"discard"` writes none. The setting of the document being shown or written
-also decides for the art of files placed in it, on the canvas and in output. Paper white is solid white that is not a spot
-white. Spot white objects keep overprinting
+also decides for the art of files placed in it, on the canvas and in output. A symbol instance that recolors its
+symbol's art, with changes of its own or a stain, overprints or knocks out by the colors it draws, in both previews, in
+printed separations and in composite print with Overprints set to Simulate. Printed
+separations warn when the recolored symbols hold more objects, or lie deeper, than they can place. Paper white is solid white that is not a spot white. Spot white objects keep overprinting
 ([white overprint](https://helpx.adobe.com/illustrator/desktop/manage-colors/apply-transparency-and-blending/white-overprint.html),
 [reference, White Overprint](https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf#page=650)).
 These are VectorCraft's own rules: a spot white is a white linked to a solid spot swatch at a tint above 0% (an opaque
