@@ -245,4 +245,22 @@ mod tests {
             assert_eq!(told, [1, 0, 0], "{format}");
         }
     }
+
+    /// An artboard of 50.6 pt gives a picture of 51 pixels at 72 ppi, and one of 50.4 pt gives 50. A fill
+    /// counts when it starts before the last pixel ends, in a file and in a picture drawn as a PNG export.
+    #[test]
+    fn a_raster_export_counts_the_fills_up_to_its_last_whole_pixel() {
+        let count_of = |warnings: &[String]| warnings.iter().filter(|w| *w == PATTERN_REPEATS_LEFT_OUT).count();
+        for (width, left, count) in [(50.6, 50.8, 1), (50.6, 51.2, 0), (50.4, 49.8, 1), (50.4, 50.2, 0)] {
+            let (mut doc, id) = shadowed_tile_fill(FAR);
+            doc.artboards[0].rect = Rect::new(0.0, 0.0, width, 50.0);
+            doc.node_mut(id).unwrap().transform(Affine::translate((left - 10.0, 0.0)), false);
+            for format in ["png", "psd"] {
+                let encoded = super::super::encode_all(&doc, format, &json!({"ppi": 72})).unwrap();
+                assert_eq!(count_of(&encoded.warnings), count, "{format}, {width} pt wide, a fill from {left} pt");
+            }
+            let (_, warnings) = crate::cmd::rasterfx::with_png_export_warnings(&doc, Default::default(), 0, 1.0, None, |_| ());
+            assert_eq!(count_of(&warnings), count, "a picture, {width} pt wide, a fill from {left} pt");
+        }
+    }
 }

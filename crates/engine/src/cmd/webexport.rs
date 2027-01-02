@@ -1587,7 +1587,7 @@ fn written_art_warnings(
             .map(|r| {
                 if *r == region {
                     // The whole image is at least one pixel wide and one pixel high.
-                    Rect::new(region.x0, region.y0, region.x0 + f64::from(width) / scale, region.y0 + f64::from(height) / scale)
+                    vectorcraft_render::pixel_area(region, scale)
                 } else {
                     Rect::new(
                         edge(r.x0, region.x0, width),

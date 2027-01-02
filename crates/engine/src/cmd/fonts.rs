@@ -5492,6 +5492,42 @@ mod tests {
         }
     }
 
+    /// The type in a pattern tile counts for a fill, a stroke, characters and the frame of area type, unless
+    /// the transform of the pattern has no inverse: no tile is drawn then.
+    #[test]
+    fn printed_fonts_leave_out_the_tiles_of_a_pattern_without_an_inverse_transform() {
+        use craft_geom::{Affine, Point, shapes};
+        use vectorcraft_doc::Appearance;
+
+        let frame = Rect::new(10.0, 10.0, 90.0, 70.0);
+        let style = |family: &str| CharStyle { font_family: family.into(), ..Default::default() };
+        let type_with = |change: &dyn Fn(&mut TextObject)| {
+            let mut text = TextObject::point(Point::ZERO, "x", style("Source Sans 3"));
+            text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(frame) };
+            change(&mut text);
+            Node::new(NodeId(900), NodeKind::Text(Box::new(text)))
+        };
+        let path = |look: Appearance| Node::path(NodeId(900), shapes::rectangle(frame), look);
+        for (xf, drawn) in [(Affine::scale_non_uniform(2.0, 0.5), true), (Affine::scale_non_uniform(0.0, 1.0), false)] {
+            let pattern = || Paint::Pattern { pattern: "Letters".into(), xf };
+            let objects = [
+                ("a fill", path(Appearance::basic(pattern(), Paint::None, 0.0))),
+                ("a stroke", path(Appearance::basic(Paint::None, pattern(), 2.0))),
+                ("characters", type_with(&|t| t.runs[0].style.fill = pattern())),
+                ("a type frame", type_with(&|t| t.type_path_paint = Some(Box::new(Appearance::basic(pattern(), Paint::None, 0.0))))),
+            ];
+            for (what, object) in objects {
+                let mut doc = Document::new(100.0, 80.0);
+                let letter = TextObject::point(Point::new(0.0, 10.0), "x", style("Tile Font"));
+                let tile = Arc::new(Node::new(NodeId(901), NodeKind::Text(Box::new(letter))));
+                doc.patterns.push(vectorcraft_doc::PatternDef::new("Letters", vec![tile]));
+                let mut walk = Printed::new(&doc);
+                walk.children(&[Arc::new(object)], None);
+                assert_eq!(walk.fonts.iter().any(|(family, ..)| family == "Tile Font"), drawn, "{what}, {xf:?}");
+            }
+        }
+    }
+
     /// An image or a placed document in a live object that shapes a region gives only its frame. Its
     /// art is not output, so nothing is reported about it.
     #[test]
