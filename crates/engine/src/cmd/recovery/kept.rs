@@ -166,6 +166,16 @@ impl Kept {
         holding(s, store, &self.file, || remove_copy_files(store, &self.file))
     }
 
+    /// [`Self::remove`] for a copy whose job is not done: an error while a copy is being written, which can be
+    /// this one.
+    fn remove_unless_writing(&self, s: &Session) -> Result<(), String> {
+        let store = self.store.as_ref();
+        holding(s, store, &self.file, || {
+            let _turn = turn_within(Duration::ZERO)?;
+            remove_copy_files(store, &self.file)
+        })
+    }
+
     /// Names the saved `files` in its details, unless they do already. Another copy that is being written
     /// gets until `deadline` to finish. What fails is tried again by the next [`settle_within`].
     fn note(&mut self, s: &Session, files: &[FileVersion], deadline: Instant) {
@@ -218,12 +228,18 @@ pub(crate) fn saved(s: &mut Session, uid: u64, path: &str, item: Option<&EditedI
 
 /// Document `uid` was saved to the file at `path`, as its item `item`, for which an earlier save may have kept a
 /// copy. Of the jobs for that copy that are not done, only the last one with the work saved now still writes it.
+/// Once the file's folder has been flushed, no job writes a copy kept for that file any more, whatever its item.
 fn choose_late_job(s: &Session, uid: u64, path: &str, item: Option<&EditedItem>) {
-    let save = s.recovery.unflushed.iter().find(|save| save.path == path && save.item.as_ref() == item);
-    let Some(copy) = save.and_then(|save| save.copy.as_ref()) else { return };
-    let Some(slot) = slot_of(s, copy.store.as_ref(), &copy.file) else { return };
     let saved = s.documents().iter().find(|st| st.uid == uid);
-    slot.saved_job.store(saved.map_or(0, |st| slot.job_with_saved_work(st)), Ordering::SeqCst);
+    for save in s.recovery.unflushed.iter().filter(|save| save.path == path) {
+        let flushed = save.flushed();
+        if !flushed && save.item.as_ref() != item {
+            continue;
+        }
+        let Some(slot) = save.copy.as_ref().and_then(|copy| slot_of(s, copy.store.as_ref(), &copy.file)) else { continue };
+        let job = saved.filter(|_| !flushed).map_or(0, |st| slot.job_with_saved_work(st));
+        slot.saved_job.store(job, Ordering::SeqCst);
+    }
 }
 
 /// Document `uid` needs its copy `file` in `store` no more. The copy goes, unless the folder of the
@@ -335,12 +351,14 @@ pub(super) fn settle_within(s: &mut Session, wait: Duration) {
     saves.retain_mut(|save| {
         if save.flushed() {
             let Some(copy) = &save.copy else { return false };
-            // A job that is not done can still write the copy, which waits for its end.
-            if slot_of(s, copy.store.as_ref(), &copy.file).is_some() {
-                return true;
-            }
+            let removed = match slot_of(s, copy.store.as_ref(), &copy.file) {
+                // The job with the saved work can still write the copy, which waits for its end.
+                Some(slot) if slot.saved_job.load(Ordering::SeqCst) != 0 => return true,
+                Some(_) => copy.remove_unless_writing(s),
+                None => copy.remove(s),
+            };
             // One that cannot be removed now is tried again.
-            if copy.remove(s).is_err() {
+            if removed.is_err() {
                 return copy.is_there();
             }
             tidy_after_removal(s, copy.store.as_ref(), &copy.file);
@@ -740,6 +758,38 @@ mod tests {
         }
     }
 
+    /// A second save that has been flushed ends the keeping of the copy of the first one, whether or not a late job has
+    /// the work saved last. The job writes nothing more, and the next launch offers nothing. While a
+    /// copy is being written, the kept one waits for the next heartbeat.
+    #[test]
+    fn a_flushed_save_ends_the_wait_for_a_late_job() {
+        // The steps before the first save and before the second one, and whether a copy is being written during that.
+        for (first, second, writing) in [(Some("edit.undo"), "edit.redo", false), (None, "edit.undo", false), (None, "edit.undo", true)] {
+            let case = format!("{second}, a copy is being written: {writing}");
+            let (recovery, files) = (TempDir::new("kept-then-flushed"), TempDir::new("kept-then-flushed-files"));
+            let (mut s, _) = app_with_change(&recovery, &files, "doc.vectorcraft");
+            draw(&mut s);
+            let late = job(&mut s);
+            let folder = HeldFolder::new(&files).unwrap();
+            if let Some(step) = first {
+                run(&mut s, step, json!({}));
+            }
+            run(&mut s, "document.save", json!({}));
+            assert_eq!(copies(&recovery), [late.file.as_str()], "{case}: the first save keeps the copy");
+            run(&mut s, second, json!({}));
+            folder.answer(true);
+            let turn = writing.then(|| recovery::WRITES.lock().unwrap());
+            run(&mut s, "document.save", json!({}));
+            drop(turn);
+            assert_eq!(copies(&recovery).len(), usize::from(writing), "{case}: after the second save");
+            assert_eq!(late.write().unwrap()["superseded"], true, "{case}");
+            heartbeat(&mut s);
+            assert_eq!(copies(&recovery), Vec::<String>::new(), "{case}");
+            drop(s);
+            assert_eq!(listed(&mut app(&recovery)), Vec::<String>::new(), "{case}");
+        }
+    }
+
     /// Work that is newer than the save gets a copy beside the kept one. A job from before the save writes only
     /// the kept copy, and the document goes on with the newer one. That one stays when the kept copy
     /// goes, and it is offered after a crash.
@@ -1038,6 +1088,28 @@ mod tests {
         forget_all(&mut s);
         drop(s);
         assert_eq!(listed(&mut app(&recovery)), copy);
+    }
+
+    /// A flushed save of another graphic writes the library's file with the graphic saved before it. The copy kept for
+    /// that one goes, and its late job writes nothing more.
+    #[test]
+    fn a_flushed_save_of_another_graphic_ends_the_wait_for_a_late_job() {
+        let (recovery, libraries) = (TempDir::new("kept-other-graphic"), TempDir::new("kept-other-graphic-files"));
+        let mut s = app_with_changed_graphic(&recovery, &libraries);
+        draw(&mut s);
+        let late = job(&mut s);
+        let folder = HeldFolder::new(&libraries).unwrap();
+        run(&mut s, "document.save", json!({}));
+        folder.answer(true);
+        run(&mut s, "file.new", json!({"width": 50, "height": 50}));
+        let shape = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 9, "height": 9}))["id"].clone();
+        let other = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [shape]}))["id"].clone();
+        run(&mut s, "library.editGraphic", json!({"item": other}));
+        draw(&mut s);
+        assert_eq!(copies(&recovery), [late.file.as_str()], "the copy waits for the job");
+        run(&mut s, "document.save", json!({}));
+        assert_eq!(copies(&recovery), Vec::<String>::new());
+        assert_eq!(late.write().unwrap()["superseded"], true);
     }
 
     /// A document saved into a library keeps its copy until the folder of the library has been flushed. A

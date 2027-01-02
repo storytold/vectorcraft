@@ -1936,6 +1936,67 @@ fn arrows_follow_a_path_that_runs_to_the_left() {
     }
 }
 
+/// Spacing closes type up round the outside of a curve, so the caret inside a ligature is drawn past the start of
+/// the next one. The Left and Right arrows visit the carets as they stand round the curve, and end a selection at
+/// its end on their side.
+#[test]
+fn arrows_follow_the_carets_of_closed_up_type_on_a_path() {
+    let _inputs = crate::testutil::changing_layout_inputs();
+    let font = vectorcraft_text::test_fonts::ligature_caret_font(Some(600)).expect("the test font builds");
+    assert_eq!(FontDb::global().add_font(font), 1, "the test font is new to this process");
+    let (mut d, id) = doc_with_text("fifi");
+    let t = text_mut(&mut d, id);
+    t.runs[0].style.font_family = vectorcraft_text::test_fonts::LIGATURE_CARET_FAMILY.into();
+    t.runs[0].style.size = 12.0;
+    t.path_spacing = 300.0;
+    let mut arc = BezPath::new();
+    arc.move_to((0.0, 0.0));
+    let half = kurbo::Arc::new(Point::new(0.0, 100.0), (100.0, 100.0), -std::f64::consts::FRAC_PI_2, std::f64::consts::PI, 0.0);
+    arc.extend(half.append_iter(0.01));
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&arc), start: 0.0, end: None };
+    let mut tool = TypeTool::new("type");
+    tool.start_editing(id, 0);
+    for (arrow, from, stops) in [(ToolKey::Right, 0, [2, 1, 3, 4]), (ToolKey::Left, 4, [3, 1, 2, 0])] {
+        (tool.anchor, tool.caret) = (from, from);
+        let visited = [(); 4].map(|()| {
+            key(&mut tool, &d, arrow, Mods::default());
+            tool.caret
+        });
+        assert_eq!(visited, stops, "{arrow:?} from {from}");
+    }
+    for (arrow, to) in [(ToolKey::Left, 2), (ToolKey::Right, 1)] {
+        for selected in [(1, 2), (2, 1)] {
+            (tool.anchor, tool.caret) = selected;
+            key(&mut tool, &d, arrow, Mods::default());
+            assert_eq!((tool.anchor, tool.caret), (to, to), "{arrow:?} ends the selection {selected:?}");
+        }
+    }
+}
+
+/// On a path, the arrows reach each character next to a paragraph break, in an empty paragraph and in the type
+/// that overflows the path, one after the other.
+#[test]
+fn arrows_reach_each_character_of_type_on_a_path() {
+    for (s, length, overflows) in [("a\nb", 400.0, false), ("a\n\nb", 400.0, false), ("abcdef", 25.0, true)] {
+        let (mut d, id) = doc_with_text(s);
+        let t = text_mut(&mut d, id);
+        let path = craft_geom::Line::new((0.0, 0.0), (length, 0.0)).to_path(0.1);
+        t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&path), start: 0.0, end: None };
+        assert_eq!(vectorcraft_text::layout(FontDb::global(), t).overflow, overflows, "{s:?}");
+        let mut tool = TypeTool::new("type");
+        tool.start_editing(id, 0);
+        (tool.anchor, tool.caret) = (0, 0);
+        for to in 1..=s.len() {
+            key(&mut tool, &d, ToolKey::Right, Mods::default());
+            assert_eq!(tool.caret, to, "{s:?}: Right");
+        }
+        for to in (0..s.len()).rev() {
+            key(&mut tool, &d, ToolKey::Left, Mods::default());
+            assert_eq!(tool.caret, to, "{s:?}: Left");
+        }
+    }
+}
+
 /// View › Snap to Glyph: new point type placed near live text snaps to its baseline.
 #[test]
 fn snap_to_glyph_lines_up_new_point_type_with_a_baseline() {

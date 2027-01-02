@@ -73,6 +73,28 @@ fn visible_vertical_caret(lay: &vectorcraft_text::TextLayout, kind: &TextKind, t
     }
 }
 
+/// Whether the Left and Right arrows take the carets for the bytes `a` and `b` in the order in which they
+/// are drawn, and not in the order of the text: in type with right-to-left letters, and on a path, where Spacing can
+/// draw a later caret before an earlier one. On a path without such letters, a byte with no caret of its own, in
+/// type that overflows or in an empty paragraph, is reached in the order of the text.
+fn in_drawn_order(lay: &vectorcraft_text::TextLayout, a: usize, b: usize) -> bool {
+    let has_caret =
+        |byte: usize| lay.glyphs.iter().any(|g| g.byte == byte || g.byte + g.len == byte || g.carets.iter().any(|&(inner, _)| inner == byte));
+    lay.glyphs.iter().any(|g| g.rtl) || (lay.on_path && has_caret(a) && has_caret(b))
+}
+
+/// Where the Left arrow, or the Right one (`right`), takes the caret from `caret`: over one whole cluster.
+fn beside(lay: &vectorcraft_text::TextLayout, text: &str, caret: usize, right: bool) -> usize {
+    let next = if right { edit::next_cluster(text, caret) } else { edit::prev_cluster(text, caret) };
+    if in_drawn_order(lay, caret, next) { vectorcraft_text::caret_horizontal_cluster(lay, text, caret, right) } else { next }
+}
+
+/// The end of the selection from `a` to `b` that the Left arrow, or the Right one (`right`), leaves the caret at.
+fn selection_end(lay: &vectorcraft_text::TextLayout, a: usize, b: usize, right: bool) -> usize {
+    let turned = in_drawn_order(lay, a, b) && vectorcraft_text::caret_right_of(lay, a, b);
+    if turned == right { a } else { b }
+}
+
 impl Tool for TypeTool {
     fn id(&self) -> &'static str {
         match (self.mode, self.vertical) {
@@ -375,29 +397,21 @@ impl Tool for TypeTool {
             }
             ToolKey::Left => {
                 let to = if a != b && !mods.shift {
-                    if lay.glyphs.iter().any(|g| g.rtl) && vectorcraft_text::caret_right_of(&lay, a, b) { b } else { a }
+                    selection_end(&lay, a, b, false)
                 } else if word {
                     edit::prev_word(&text, self.caret)
                 } else {
-                    if lay.glyphs.iter().any(|g| g.rtl) {
-                        vectorcraft_text::caret_horizontal_cluster(&lay, &text, self.caret, false)
-                    } else {
-                        edit::prev_cluster(&text, self.caret)
-                    }
+                    beside(&lay, &text, self.caret, false)
                 };
                 self.move_to(to, mods.shift)
             }
             ToolKey::Right => {
                 let to = if a != b && !mods.shift {
-                    if lay.glyphs.iter().any(|g| g.rtl) && vectorcraft_text::caret_right_of(&lay, a, b) { a } else { b }
+                    selection_end(&lay, a, b, true)
                 } else if word {
                     edit::next_word(&text, self.caret)
                 } else {
-                    if lay.glyphs.iter().any(|g| g.rtl) {
-                        vectorcraft_text::caret_horizontal_cluster(&lay, &text, self.caret, true)
-                    } else {
-                        edit::next_cluster(&text, self.caret)
-                    }
+                    beside(&lay, &text, self.caret, true)
                 };
                 self.move_to(to, mods.shift)
             }

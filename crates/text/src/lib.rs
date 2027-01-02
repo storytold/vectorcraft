@@ -1366,11 +1366,14 @@ fn front_on_path(glyphs: &[PositionedGlyph]) -> f64 {
 /// How far along the path the caret for byte `byte` stands among `glyphs`, the line of type on a path:
 /// where the glyphs are drawn ([`drawn_on_path`], [`front_on_path`]), or else, from the line's start, the
 /// advances of the glyphs before it, and its place in its own cluster
-/// ([`PositionedGlyph::caret_offset`]). A cluster drawn with several glyphs is measured whole.
+/// ([`PositionedGlyph::caret_offset`]). A cluster drawn with several glyphs is measured whole. The caret in
+/// front of a paragraph break, which has no glyph, stands at the end of the glyph before it.
 fn place_on_path(glyphs: &[PositionedGlyph], byte: usize) -> f64 {
     let covers = |g: &PositionedGlyph| g.byte <= byte && g.byte + g.len > byte;
     let (i, inside) = if let Some(i) = glyphs.iter().position(covers) {
         (i, true)
+    } else if let Some(i) = glyphs.iter().rposition(|g| g.byte + g.len == byte) {
+        (i, false)
     } else if let Some((i, _)) = glyphs.iter().enumerate().max_by_key(|(_, g)| g.byte + g.len) {
         (i, false)
     } else {
