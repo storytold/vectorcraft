@@ -16263,7 +16263,8 @@ of two or more keys can show in its steps counts as one that draws. So does one 
 also where the export leaves the graphic out, as HP-GL does in type without geometry effects and PDF does for graphics
 more than four deep in one another. The Repeaters in a pattern tile of the placed art, and those of a file that has them
 only in opacity masks, count after those in the layers of the document. An export that leaves the
-mask or tile out does not write the Repeater and gives no warning about it.
+mask or tile out does not write the Repeater and gives no warning about it. The editing data of an `.ai` file or an editable
+EPS holds a Repeater in an opacity mask of the placed art undistorted, with the warning, even when it fits.
 Exports apply the geometry effects and color adjustments in the art of a linked placed document at the size of the file,
 and then scale and turn the result with the placed document. An HP-GL plot applies them to the placed art instead, except
 those of a file with a distorted Repeater. They count toward the same limits as those of the document. When the placed

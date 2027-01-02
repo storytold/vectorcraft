@@ -103,6 +103,19 @@ impl PlacedBoxes {
         }
     }
 
+    /// How far type in `n` can paint past the box that [`Self::reach`] gives for `n`
+    /// ([`vectorcraft_effects::type_reach_within`]). Nothing past the box of a placed file that is measured
+    /// by its art, as that box holds the type in the art too.
+    pub(super) fn type_reach(&self, symbols: &SymbolBoxes, n: &Node) -> f64 {
+        match &n.kind {
+            NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. } if self.any && !vectorcraft_effects::has_pathfinder(n) => {
+                shown(n.editing_children()).map(|c| self.type_reach(symbols, c)).fold(0.0, f64::max)
+            }
+            NodeKind::PlacedDocument(p) if self.drawn_box(symbols, p).is_some() => 0.0,
+            _ => vectorcraft_effects::type_reach_within(symbols, n),
+        }
+    }
+
     /// Does `n` hold a placed file that draws past its box where [`Self::reach`] does not measure that: in
     /// a live object, under a clipping path, or in the art of another placed file that holds one so?
     pub(super) fn hides_art(&self, symbols: &SymbolBoxes, n: &Node) -> bool {
@@ -259,7 +272,7 @@ impl PlacedBoxes {
         let mut names = HashSet::new();
         art.iter().for_each(|n| self.add_symbols(symbols, n, &mut names));
         let reach = art.iter().filter_map(|n| {
-            let type_reach = vectorcraft_effects::type_reach_within(symbols, n);
+            let type_reach = self.type_reach(symbols, n);
             self.reach(symbols, n).map(|b| b.inflate(type_reach, type_reach))
         });
         let reach = reach.reduce(|a, b| a.union(b));

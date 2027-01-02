@@ -2728,6 +2728,7 @@ fn vector_exports_draw_what_an_effect_moves_out_of_a_placed_file() {
         Ok(())
     })
     .unwrap();
+    let mut wrong = vec![];
     for (format, options) in [
         ("pdf", json!({})),
         ("eps", json!({})),
@@ -2740,8 +2741,11 @@ fn vector_exports_draw_what_an_effect_moves_out_of_a_placed_file() {
     ] {
         let ink = exported_ink(&mut s, format, options);
         let share = ink.width() / ink.height();
-        assert!((share - 120.0 / 20.0).abs() < 0.5, "{format}: {ink:?}");
+        if (share - 120.0 / 20.0).abs() >= 0.5 {
+            wrong.push(format!("{format}: {ink:?}"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Exports draw the copy of a tile whose placed file reaches in from the left of the fill.
@@ -2773,11 +2777,15 @@ fn vector_exports_draw_the_copies_reached_by_placed_files_in_pattern_tiles() {
         Ok(())
     })
     .unwrap();
+    let mut wrong = vec![];
     for (format, options) in [("pdf", json!({})), ("eps", json!({})), ("svg", json!({})), ("emf", json!({})), ("ai", json!({"aiVersion": "7"}))] {
         let ink = exported_ink(&mut s, format, options);
         let share = ink.width() / ink.height();
-        assert!((share - fill.width() / frame.height()).abs() < 0.5, "{format}: {ink:?}");
+        if (share - fill.width() / frame.height()).abs() >= 0.5 {
+            wrong.push(format!("{format}: {ink:?}"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The canvas, an SVG export and Expand Appearance draw the brush art of a Repeat in a placed file alike:
