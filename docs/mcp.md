@@ -1569,8 +1569,10 @@ the suite) keep the agent to the folders you give it:
   `file.reopenClosed5`, the submenu's other rows, do. It returns `{index, title}`. The list holds the 5 documents a person
   closed last. Close All lists the front document first, and a document closed by a control request, a script, an action
   or a plug-in is not listed. While a person's Close All or Quit waits for a file to be written, a control request's
-  `file.close` or `file.closeAll` counts as the person's, so what it closes is listed. A document that a person asks to
-  close while a request's own close waits for a file is listed too.
+  `file.close`, `file.closeOthers`, `file.closeToTheRight` or `file.closeAll` counts as the person's, so what it closes
+  is listed. While a person's Close, Close Others or Close to the Right waits, a document that it closes is also listed
+  when a control request or an action closes that document first. A document that a person asks to close while a
+  request's own close waits for a file is listed too.
   A document that `library.editGraphic` or `library.editText` opened saves to its library item again if it still did when
   it was closed. When the item was
   deleted since the close, or another document has it open for editing or saved to it since, the reopened one no longer
@@ -2568,7 +2570,7 @@ cannot be captured, the press acts at once.
 | `set_paint` | `{fill?, stroke?, strokeWidth?, ids?}` | Applies to the selection (or `ids`) and becomes the default for new art, as one undo step; when one of them is refused, none is kept. Two or more run as one `command.batch`, which first keeps a drag in progress as its own undo step and drops a dialog's live preview, also when it is then refused. Returns `{applied, objects}`: `objects` is the number of objects painted, as the `objects` of the `paint.setFill`, `paint.setStroke` and `stroke.set` replies (the largest of them): a selected group counts the objects inside it. When it is 0, a `note` says that only the paint for new art changed. When some of those commands painted objects and others painted none (a fill while the Shape Builder is the active tool, say), `unpainted` lists the commands that painted none, with a `note`. |
 | `press_key` | `{key, mods?}` | Remote: a real key event. While a tool's on-canvas value box has the keys, a Paste or Paste Without Formatting shortcut types the first line of the system clipboard's text in the active value; after a Copy or Cut whose formats could not be written to the system clipboard, while the clipboard still holds the text it held then, it types that copy's text instead. A paste pressed while VectorCraft is still writing a Copy or Cut types the clipboard's text after the write, so the reply can come first; a key the box takes before then cancels the paste, and the status bar says so. While the box shows a value, Select All selects the active value's typed text, so the next character replaces it, Copy puts the active value's text as the box shows it on the system clipboard, and Cut does the same and empties a typed value; the document does not change. Headless: runs the command or tool bound to that shortcut, or sends the key to the busy tool (digits too: `5` while dragging with the Perspective Selection tool; `e` while dragging a Selection or Group Selection marquee; `c` and `f` while dragging out an arc; `f`, `v`, `x` and `c` while dragging out a rectangular or polar grid). While a tool's on-canvas value box is open (the Circle tool's Diameter and Angle), a Paste or Paste Without Formatting shortcut fails instead of pasting objects, since headless has no system clipboard; type the value instead. While that box shows a value, a Copy or Cut shortcut fails for the same reason, and a Select All shortcut selects the active value's typed text and replies `{handledBy: "tool"}`. |
 | `type_text` | `{text}` | Remote only. |
-| `answer_dialog` | `{set?: [{field, value?}], action?}` | Remote only. Sets fields of the app's open dialog in the order given with one `ui.dialog.set {fields, action?}` (a missing `value` is `null`). The app stores all of them or none, then answers that same dialog with `action` in the same request: `confirm` (OK) or `cancel`. Another connection cannot open a dialog between the two steps. An app older than 0.24.0 ignores the `action` of a `ui.dialog.set`, so `answer_dialog` then sends a separate `ui.dialog.confirm` or `ui.dialog.cancel`. That request answers whichever dialog is open when it arrives, so a dialog that another client or the user opens between the two requests is answered instead. When the app refuses the `ui.dialog.set`, for example because no dialog is open, the call is an error and the dialog is not confirmed or canceled. `set` takes the fields that `ui.dialog.set` takes ([Control protocol](control-protocol.md)): of the `__` fields, only the dialog's controls held under a `__` name (such as Transform Each's `__constrain` or the Preferences `__search`). A question that asks before a command runs, and the parameter dialog of a command, do not take the command or its fixed parameters as fields: `__command`, `__params` and any other field the dialog does not take are refused (in most dialogs "unknown field `<field>`"), so OK runs what the dialog was opened for. `action` alone is sent as `ui.dialog.confirm` or `ui.dialog.cancel`. Give `set`, `action` or both; `set` holds at most 256 fields. `inspect_ui` shows the open dialog and its fields as `ui.dialog`. Returns `{dialog, result}`: the dialog after the fields were set (or `null`; under a read root, Preferences leaves out the folder preferences outside it, as `inspect_ui` does) and the reply to `confirm` or `cancel` (or `null`). When OK in Swatch Conflict moves to the next conflict, `result` is `null` and the dialog stays open, so use `inspect_ui` to see whether another answer is needed and check the paste separately (for example, with `inspect_document`). After `invoke_menu` `app.quit`, `file.close` or `file.closeAll` replies `{"pending": "saveChanges"}`, `{action: "confirm"}` saves, `{set: [{field: "choice", value: "dontSave"}], action: "confirm"}` closes without saving, and `{action: "cancel"}` cancels the close or quit. `choice` takes `save`, `dontSave` or `cancel`; while more modified documents wait to be asked about, adding `{field: "applyToAll", value: true}` to `set` gives the same answer for each of them. |
+| `answer_dialog` | `{set?: [{field, value?}], action?}` | Remote only. Sets fields of the app's open dialog in the order given with one `ui.dialog.set {fields, action?}` (a missing `value` is `null`). The app stores all of them or none, then answers that same dialog with `action` in the same request: `confirm` (OK) or `cancel`. Another connection cannot open a dialog between the two steps. An app older than 0.24.0 ignores the `action` of a `ui.dialog.set`, so `answer_dialog` then sends a separate `ui.dialog.confirm` or `ui.dialog.cancel`. That request answers whichever dialog is open when it arrives, so a dialog that another client or the user opens between the two requests is answered instead. When the app refuses the `ui.dialog.set`, for example because no dialog is open, the call is an error and the dialog is not confirmed or canceled. `set` takes the fields that `ui.dialog.set` takes ([Control protocol](control-protocol.md)): of the `__` fields, only the dialog's controls held under a `__` name (such as Transform Each's `__constrain` or the Preferences `__search`). A question that asks before a command runs, and the parameter dialog of a command, do not take the command or its fixed parameters as fields: `__command`, `__params` and any other field the dialog does not take are refused (in most dialogs "unknown field `<field>`"), so OK runs what the dialog was opened for. `action` alone is sent as `ui.dialog.confirm` or `ui.dialog.cancel`. Give `set`, `action` or both; `set` holds at most 256 fields. `inspect_ui` shows the open dialog and its fields as `ui.dialog`. Returns `{dialog, result}`: the dialog after the fields were set (or `null`; under a read root, Preferences leaves out the folder preferences outside it, as `inspect_ui` does) and the reply to `confirm` or `cancel` (or `null`). When OK in Swatch Conflict moves to the next conflict, `result` is `null` and the dialog stays open, so use `inspect_ui` to see whether another answer is needed and check the paste separately (for example, with `inspect_document`). After `invoke_menu` `app.quit`, `file.close`, `file.closeOthers`, `file.closeToTheRight` or `file.closeAll` replies `{"pending": "saveChanges"}`, `{action: "confirm"}` saves, `{set: [{field: "choice", value: "dontSave"}], action: "confirm"}` closes without saving, and `{action: "cancel"}` cancels the close or quit. `choice` takes `save`, `dontSave` or `cancel`; while more modified documents wait to be asked about, adding `{field: "applyToAll", value: true}` to `set` gives the same answer for each of them. |
 | `invoke_menu` | `{command, params?}` | Invokes a menu item by command id. In the desktop app, while a tool's on-canvas value box has the keys, `edit.paste` and `edit.pasteWithoutFormatting` without `params`, or with `params` null or an empty object, type the first line of the clipboard's text, trimmed, in the box as the menu items do, leaving out the characters the value does not take, and reply `{handledBy: "valueBox"}`, or fail with "The clipboard holds no text to paste", "The value box took none of the pasted text" or, while another app holds the clipboard open, "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again."; with a non-empty `params` object, and through `run_command`, they paste objects. While the box also shows a value, `select.all`, `edit.copy` and `edit.cut` without `params`, or with `params` null or an empty object, act on its active value as the shortcuts do (`press_key`) and reply `{handledBy: "valueBox"}`, or fail with the tool's error when it refuses the edit; with a non-empty `params` object, and through `run_command`, they act on the document. A paste, `select.all` and `edit.cut` in the box cancel a paste shortcut whose text has not been typed yet, and the status bar says so; `edit.copy` leaves one whose clipboard read is running or done, and cancels one that still waits for an earlier Copy or Cut to be written, which it replaces. UI commands such as `view.*` and `window.*` are in `command_list` with `ui: true`; running them needs the desktop app (`--connect`). With an active document in the desktop app, a plug-in command with parameters opens its own dialog when given no `params` or only `ids`. If no document is active, `invoke_menu` runs the plug-in command directly as `engine.execute` does. The app refuses `attributes.openUrl`, `file.export.svg.browser`, `file.saveForWeb.browser` and `file.showPackage` for every control and MCP request, since each opens another app, so the headless error for them does not suggest `--connect`. |
 | `open_panel` | `{panel}` | Remote only. `panel` is a panel id (`layers`, `swatches`, `colorGuide`, …, as `window.panel` takes) or its display label (`"Color Guide"`), in any case. |
 | `screenshot` | `{path?, scale?, artboard?, window?, max_side?, viewport?, traceViews?}` | Returns MCP image content (`image/png`, base64) plus a text block. Renders the artboard with the pixels of a PNG `export` with `background: "white"` at the same scale; `traceViews:true` draws Image Trace objects in the view set with `imageTrace.setView`, as in the app's window. An artboard render draws linked images and placed documents from their files and the artboard's background color behind its art, leaves out the temporary layer of symbol or opacity mask editing, and its text block has `warnings` when a PNG `export` gives them, in its order and wording: type on the artboard that doesn't fit its frame, a stroke outline drawn with its inner lobes, an image that couldn't be decoded and is missing from the picture, a Rasterize image made at the resolution of the drawing around it, type in a font or style that isn't available, and a linked file that can't be read (its preview is drawn). `window:true` captures the app window (remote only), as `ui_screenshot` does, and `max_side` (1–4096, window captures only) scales the returned image down as described for `ui_screenshot`. `viewport` (window captures only) names the window to capture, as described for `ui_screenshot`. With `path` the backend (the headless session or the app) writes the PNG there too; a window capture written there keeps its full size with `max_side`. An app that does not send the image back writes a window capture without `path` to a file in a new folder inside the system's temporary folder (on Unix only the user can open it); the server reads the file and then removes the folder, also when the capture or the read fails. |
@@ -5788,7 +5790,8 @@ object can carry several formats' options). A command that takes its own reply b
 
 The app's own commands are not checked against their descriptions, but those listed here refuse a value of the wrong
 type and change nothing: `view.setZoom` (`zoom`, `center`), `view.screenMode` (`mode`), `window.panel` (`toggle`,
-`toggleGroup`), `file.revert` (`confirmed`), `file.close` (`index`), `ui.newSwatch` (`spot`, `global`, `group`),
+`toggleGroup`), `file.revert` (`confirmed`), `file.close` and `file.reveal` (`index`), `file.closeOthers` and
+`file.closeToTheRight` (`index`, `view`), `ui.newSwatch` (`spot`, `global`, `group`),
 `ui.newColorGroup` (`swatches`), `ui.symbolOptions` (`name`, `edit`, `keepArt`), `ui.brushOptions` and
 `ui.graphicStyleOptions` (`name`),
 `ui.printPresetDialog` and `ui.pdfPresetDialog` (`name`, `preset`), `ui.printPresetsDialog`, `ui.pdfPresetsDialog`,
@@ -5796,9 +5799,10 @@ type and change nothing: `view.setZoom` (`zoom`, `center`), `view.screenMode` (`
 `ui.batchDialog` (`set`, `action`) and `file.exportSelection` (`multiple`). So do the
 control channel's `ui.key`, `ui.move`, `ui.wheel`, `ui.click`, `ui.drag`, `ui.pointer`, `ui.resize`, `ui.screenshot`,
 `ui.render` and `ui.set` for their numbers, switches and `mods`, and the headless session's key, pointer and screenshot
-calls. Omitting a param or giving null keeps its default, with these exceptions: `ui.click`'s `count`, `ui.drag`'s
-`count` and `steps` and a pointer packet's or event's `backquote` refuse null, and a pointer event other than `leave`
-needs its `x` and `y`. A pointer event's `pressure`,
+calls. Omitting a param or giving null keeps its default, with these exceptions: `index` and `view` of
+`file.closeOthers` and `file.closeToTheRight`, `ui.click`'s `count`, `ui.drag`'s `count` and `steps` and a pointer
+packet's or event's `backquote` refuse null, and a pointer event other than `leave` needs its `x` and `y`. A pointer
+event's `pressure`,
 `holdMs`, `tiltX`, `tiltY`, `rotation` and `wheel` must be numbers and its `space` must be `doc` or `screen`. The `mods`
 of a pointer packet or event take only `shift`, `alt`, `cmd`, `ctrl` and `space`, and those of `press_key` only the first
 four; any other name is an error. Headless `ui.key` takes only `key`, `shift`, `alt`, `cmd` (or `command`) and `ctrl`.
@@ -6354,7 +6358,10 @@ wrong. A value that is not a number gets `` `dx` must be a number, not "10" ``: 
 `` `toggle` must be true or false ``: `summary` in `document.node`, `cancel` in `edit.undoGroup.end`, `vertical` in
 `guide.add`, `toggle` in `guide.select` and `object.slice.select`, `copy` in `guide.move` and `delete` in
 `select.editSaved`. `name` in `select.save` and `newName` in `select.editSaved` must be strings, and `index` in
-`file.close` must be a non-negative integer. An explicit null is refused; omit the key to keep its default.
+`file.close` and `index` and `view` in `file.closeOthers` and `file.closeToTheRight` must be non-negative integers. An
+explicit null is refused; omit the key to keep its default. In a saved step of these three commands, a null `index` or
+`view` counts as omitted, so the step still closes documents. The desktop app also reads a null `index` of `file.close`
+as omitted.
 
 A name, a text, a list of names or a word that chooses a mode is refused in the same way when a command can go without it.
 These are some of them: `axis` in `path.average` and `path.mirrorCut`, `which` in `path.setHandle`, `mode` in
@@ -11088,7 +11095,8 @@ answer with the toolbar's command buttons, and `window.toolbar.list` reports `co
 that needs params a click does not give (`toolbar.addTool`) or an `at` past the end is also an error and changes
 nothing. `toolbar.removeCommand` with a command the toolbar has no button for, a tool's id included, is not an error:
 it answers with the toolbar's command buttons unchanged. A click on a button runs what the command's menu item runs, so a
-command whose item ends in … opens its dialog, and the button is dimmed while that item is. A command that is no
+command whose item ends in … opens its dialog, and the button is dimmed while that item is. The button of
+`file.closeToTheRight` is named Close to the Left in a right-to-left interface, as its menu item is. A command that is no
 longer installed, such as an uninstalled plug-in's, keeps its button, dimmed and labeled with its id, until it is
 installed again or removed. Buttons for unavailable commands and items that are not built yet show why they are dimmed
 when they receive keyboard focus. `toolbar.reset {toolbar}` takes the buttons off with the tools. The buttons are kept
@@ -20816,7 +20824,8 @@ VectorCraft's own:
 - The files go into the document that is active when the batch starts, and it is active again afterwards. The batch
   is refused before it opens a file when no document is open, or when the layer that takes new art is locked or
   hidden. It is also refused with `source: "datasets"`, with a `destination` other than `none`, and with an
-  `edit.undoGroup.begin`, `edit.undoGroup.end`, `edit.clearHistory`, `file.revert` or `file.closeAll` step.
+  `edit.undoGroup.begin`, `edit.undoGroup.end`, `edit.clearHistory`, `file.revert`, `file.closeOthers`,
+  `file.closeToTheRight` or `file.closeAll` step.
 - Each file is opened, the steps play on it, its art is copied, and the file is closed without saving. Its own file
   changes only when a step saves it. When `destinationFolder` is given, `overrideSave` still points `document.save` and
   `file.saveAs` steps into it, and `overrideExport` points `document.export`, `document.exportSelection`,
@@ -22765,7 +22774,19 @@ having unsaved changes (`false`) without saving it and without an undo step; a s
 it. `file.close {index}` on a document other than the current one leaves the current
 document current, and its tool keeps its state; closing the current document makes the document in the next tab
 current, or the one before it when it was the last tab. In the desktop app a modified document comes to the front first,
-to ask whether to save it.
+to ask whether to save it. `file.closeOthers {index?}` closes every document but the current one, or but document
+`index`, and `file.closeToTheRight {index?}` closes the documents whose tabs come after it; a tab's context menu has
+both. They return `{closed}`, the number of documents that closed, or in the desktop app the number of tabs and floating
+windows. It is 0 when there was nothing to close. The current document stays current, or the document that stays becomes
+the current one when the current one closes. In the desktop app they ask about each modified document that closes, as
+`file.closeAll` does, and Cancel leaves the rest open. They do not ask about a document that keeps a view. When they
+ask, or wait for a file that is still being written, the reply has `pending` in place of `closed`, and no count follows.
+Use `answer_dialog` to answer the question. While an earlier close asks about unsaved changes, both commands wait for
+its answer and then go on. When the answer is Cancel, a waiting command that closes the document in question is given up,
+and a waiting command that leaves that document open goes on. The same happens when a close of several documents stops
+because one of them was not saved. To run a command that was given up, request it again. A reply with
+`pending: "replaceFiles"` means that the close did not start: request it again after you answer the question of the save
+or export.
 `window.arrange.tile` (Window › Arrange › Tile) shows every open document in its own pane, edge to edge in the document
 area, in a grid of as many columns as the square root of the number of windows, rounded up, filled column by column in
 tab order, and fits each document to its pane. Each view of a document counts as a window (see `window.newWindow` below). With fewer than two windows open it
@@ -22806,7 +22827,13 @@ after the name ("Name:2"). It opens in a floating window when the view it came f
 it fails with "no document open". The Arrange commands treat each view as a window: `floatInWindow` and
 `consolidateAllWindows` take `view` beside `index` (the document's current view without it), and Tile and Cascade
 count views. `file.close` without an `index` closes the current view, and the document's last view closes the document;
-with an `index` it closes the document and all its views. `window.nextDocument` and `window.previousDocument` step
+with an `index` it closes the document and all its views. `file.closeOthers` keeps the current view, or all the views of
+document `index`, or only its view `view` when that is given too, and closes every other view, those in floating windows
+too. `file.closeToTheRight` starts after the tab of the current view, after the last tab of document `index`, or after
+the tab of its view `view`, and closes the tabs from there on. It leaves floating windows open, also one that a tab
+moved to while the close was pending, and closes nothing when the given view is in one. In both commands a `view`
+without an `index` is a view of the current document. A recorded action gets a step for the documents that these
+commands close, and none for a view of a document that stays open. `window.nextDocument` and `window.previousDocument` step
 through the views in tab order and add `view` to their reply for a document with more than one view. `ui.inspect`
 reports `windows` (every window as `[document index, view number]`, in tab order), `currentWindow` and each pane's
 `view`. Views are not saved.
@@ -25333,7 +25360,7 @@ The UI commands `links.editOriginal` and
 Links panel found it, for example by name in the document's folder, and return its place as `path`; a stored path that
 is not followed is never opened. Edit Original is unavailable for missing links.
 Relink the file to make the action available. Both run only from the app's window, except Edit Original of
-a placed document, which opens in a tab. The same goes for `file.reveal`, which shows the document's own file in its folder. With the preference `editOriginalSystemDefaults` (Preferences ›
+a placed document, which opens in a tab. The same goes for `file.reveal {index?}`, which shows the current document's own file in its folder, or that of document `index`; it fails for an `index` that names no open document and for a document that was never saved. With the preference `editOriginalSystemDefaults` (Preferences ›
 File Handling › Use System Defaults for Edit Original, on by default) off, Edit Original opens a raster image in the app
 that made it, PhotoCraft, where it is installed, and anything else in the system's default app (#5236).
 The UI command `links.copyInfo {ids?}` (the panel menu's Copy Info) copies the file names of images and placed

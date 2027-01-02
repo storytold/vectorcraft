@@ -1468,7 +1468,8 @@ fn commands_show_and_open_the_file_found_and_only_for_a_person() {
     placed.link = Some(vectorcraft_doc::LinkInfo::new(r"\\192.0.2.1\share\linked.png"));
 
     for (command, params, service, path) in [
-        ("file.reveal", json!({}), "reveal", document),
+        ("file.reveal", json!({}), "reveal", document.clone()),
+        ("file.reveal", json!({"index": 0}), "reveal", document),
         ("links.reveal", json!({"id": image}), "reveal", found.clone()),
         ("links.editOriginal", json!({"id": image}), "open", found),
         ("file.showPackage", json!({"folder": s(package.clone())}), "open", package),

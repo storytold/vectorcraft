@@ -493,6 +493,84 @@ fn a_close_all_that_waits_takes_the_tabs_as_they_are_when_it_goes_on() {
     assert_eq!(uids(&app), [saving, first, opened]);
 }
 
+/// Close Others waits for the files of the documents it closes. It closes the documents that were open when it was asked
+/// for: one opened while it waits stays open and in front.
+#[test]
+fn close_others_goes_on_once_the_files_are_written() {
+    let gate = Gate::default();
+    let (mut app, files) = app(gate.clone());
+    let saving = start_save(&mut app, A);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let kept = app.session.active().unwrap().uid;
+    let r = at_once(&mut app, &gate, |app| {
+        let r = app.run("file.closeOthers", json!({})).unwrap();
+        frame(app);
+        r
+    });
+    assert_eq!(r, json!({"pending": "saving"}));
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let opened = app.session.active().unwrap().uid;
+    assert_eq!(uids(&app), [saving, kept, opened]);
+    release(&mut app, &gate);
+    assert_eq!(uids(&app), [kept, opened]);
+    assert_eq!(app.session.active().unwrap().uid, opened);
+    assert_eq!((written(&files), listed(&app)), (vec![A.to_owned()], vec![saving]));
+}
+
+/// Close to the Right does not wait for the file of a document it leaves open.
+#[test]
+fn close_to_the_right_closes_at_once_beside_a_document_that_is_saved() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    let saving = start_save(&mut app, A);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let r = at_once(&mut app, &gate, |app| app.run("file.closeToTheRight", json!({"index": 0})).unwrap());
+    assert_eq!(r, json!({"closed": 1}));
+    assert_eq!(uids(&app), [saving]);
+    gate.open();
+}
+
+/// A saved step's close of a document that a person's waiting Close Others closes too is theirs: the document can be
+/// reopened.
+#[test]
+fn a_saved_steps_close_counts_for_a_close_others_that_waits() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let other = app.session.active().unwrap().uid;
+    let saving = start_save(&mut app, A);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let kept = app.session.active().unwrap().uid;
+    assert_eq!(app.run("file.closeOthers", json!({})).unwrap(), json!({"pending": "saving"}));
+    app.replay("file.close", json!({"index": 0})).unwrap();
+    assert_eq!((uids(&app), listed(&app)), (vec![saving, kept], vec![other]));
+    release(&mut app, &gate);
+    assert_eq!(uids(&app), [kept]);
+    let mut closed = listed(&app);
+    closed.sort_unstable();
+    let mut both = [other, saving];
+    both.sort_unstable();
+    assert_eq!(closed, both);
+}
+
+/// Cancel in the question about one document also gives up a waiting Close Others that would ask about it again.
+#[test]
+fn cancel_gives_up_a_waiting_close_others_that_would_ask_again() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    start_save(&mut app, A);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let open = uids(&app);
+    assert_eq!(app.run("file.close", json!({"index": 1})).unwrap(), json!({"pending": "saveChanges"}));
+    assert_eq!(app.run("file.closeOthers", json!({"index": 2})).unwrap(), json!({"pending": "saveChanges"}));
+    answer(&mut app, CloseAnswer::Cancel);
+    release(&mut app, &gate);
+    assert_eq!(uids(&app), open);
+    assert!(!asks_to_save(&app));
+}
+
 /// A person's Close or Close All while the Save answer of a saved step's close is written counts too: the document can be
 /// reopened.
 #[test]

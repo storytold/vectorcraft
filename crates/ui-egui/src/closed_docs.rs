@@ -87,7 +87,7 @@ impl By {
     }
 }
 
-/// Runs `close`, a close of document `index` (of every one without it) that `by` asked for, and
+/// Runs `close`, a close of document `index` (of more than one without it) that `by` asked for, and
 /// keeps the views of the documents it puts on the list.
 pub(crate) fn closing<R>(app: &mut VectorcraftApp, by: &By, index: Option<usize>, close: impl FnOnce(&mut Session) -> R) -> R {
     let By::Person(all) = by else { return close(&mut app.session) };

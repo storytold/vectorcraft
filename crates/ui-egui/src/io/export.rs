@@ -1139,9 +1139,14 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     }
 }
 
-/// File → Show in Folder: the document's file in the system file manager. Refused when automation asked for it.
-pub fn reveal(app: &mut VectorcraftApp) -> Result<Value, String> {
-    let path = app.session.active().and_then(|d| d.path.clone()).ok_or("the document has never been saved")?;
+/// File → Show in Folder: the file of document `index`, or of the current one without it, in the system file manager.
+/// Refused when automation asked for it.
+pub fn reveal(app: &mut VectorcraftApp, index: Option<usize>) -> Result<Value, String> {
+    let doc = match index {
+        Some(i) => Some(app.session.documents().get(i).ok_or("no such document")?),
+        None => app.session.active(),
+    };
+    let path = doc.and_then(|d| d.path.clone()).ok_or("the document has never been saved")?;
     reveal_path(app, "file.reveal", &path)?;
     Ok(json!({ "path": path }))
 }

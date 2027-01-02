@@ -1,19 +1,22 @@
 use super::{Ui, VectorcraftApp, json, zoom_label};
 use crate::closed_docs;
-use crate::doc_windows::{self, GRAB, Win};
+use crate::doc_windows::{self, GRAB, TabId, Win};
 use crate::field_grid::bar_lines;
 use crate::panel_drag::PanelDrag;
+use crate::unsaved::CloseBeside;
 use craft::host::target::{Caps, Os};
 use craft::theme::ControlSize;
 use craft::ui::bars::{Bar, BarBackgroundPress, BarKind, BreadcrumbBar};
 use craft::ui::buttons::{Button, IconButton};
+use craft::ui::contract::overlay::Opener;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, SideLabel};
+use craft::ui::display::Divider;
 use craft::ui::form::Field;
 use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::Row;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::runtime::windows::{WindowAction, WindowHost, shell_of};
-use craft::ui::tabs::{DocumentTab, DocumentTabs, DocumentTabsEvent};
+use craft::ui::tabs::{DocumentTab, DocumentTabs, DocumentTabsEvent, DocumentTabsOutput};
 use craft::ui::text::NumberField;
 use craft::ui::value_drag::Slider;
 
@@ -101,43 +104,118 @@ fn tab_close(ui: &Ui) -> TabClose {
     })
 }
 
-/// A command picked from the room beside the document tabs.
+/// A command picked from the menu of a document tab or of the room beside the tabs.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TabCommand {
     Consolidate,
     Close(Win),
+    /// Close Others or Close to the Right, asked for a window.
+    CloseBeside(CloseBeside, Win),
     CloseAll,
     Reopen,
+    /// A window under the tabs moves to a floating window.
+    Float(Win),
+    /// The file manager shows the file of the document with this index.
+    Reveal(usize),
     New,
     Open,
 }
 
 impl TabCommand {
+    /// Runs the command. One that holds a window or a document acts on that one, whichever is current. When it fails, the
+    /// status line says why.
     pub(crate) fn run(self, app: &mut VectorcraftApp) {
-        let command = match self {
-            Self::Consolidate => "window.arrange.consolidateAllWindows",
+        let window = |(index, view): Win| json!({"index": index, "view": view});
+        let (command, params) = match self {
+            Self::Consolidate => ("window.arrange.consolidateAllWindows", json!({})),
             Self::Close(window) => {
                 if let Err(error) = doc_windows::close_window(app, window) {
                     app.status(error);
                 }
                 return;
             }
-            Self::CloseAll => "file.closeAll",
-            Self::Reopen => closed_docs::LAST,
-            Self::New => "file.newDialog",
-            Self::Open => "file.open",
+            Self::CloseBeside(close, w) => (close.id(), window(w)),
+            Self::CloseAll => ("file.closeAll", json!({})),
+            Self::Reopen => (closed_docs::LAST, json!({})),
+            Self::Float(w) => ("window.arrange.floatInWindow", window(w)),
+            Self::Reveal(index) => ("file.reveal", json!({"index": index})),
+            Self::New => ("file.newDialog", json!({})),
+            Self::Open => ("file.open", json!({})),
         };
-        run_reporting(app, command, json!({}));
+        run_reporting(app, command, params);
     }
 }
 
-/// Secondary clicks on the tabs themselves leave the strip's context menu closed. The place of the release decides,
-/// also when the pointer moves on or off a tab, or onto the strip, later in the same pass.
-fn empty_tab_menu(app: &VectorcraftApp, ui: &mut Ui, out: &craft::ui::tabs::DocumentTabsOutput<Win>, window: Option<Win>) -> Option<TabCommand> {
-    use craft::ui::contract::overlay::Opener;
+/// What the menu of a document tab strip is for.
+#[derive(Clone, Copy)]
+enum MenuFor {
+    /// The room beside the tabs.
+    Room,
+    /// A tab: the window it shows, or none once that has closed.
+    Tab(Option<Win>),
+}
 
+/// A menu row: its label and its command, without one while the row is dimmed.
+type MenuRow = (String, Option<TabCommand>);
+
+/// The rows of the menu of a document tab strip, in groups with a line between them. `window` is the floating window
+/// the strip is in, or none for the main window's.
+fn menu_rows(app: &VectorcraftApp, menu: MenuFor, window: Option<Win>) -> Vec<Vec<MenuRow>> {
+    let row = |label: &str, command: Option<TabCommand>| (label.to_owned(), command);
+    let can_consolidate = (app.ui.tiled || !doc_windows::floating_windows(app).is_empty())
+        && crate::application_frame::off_reason(app, "window.arrange.consolidateAllWindows").is_none();
+    let consolidate = if window.is_some() { tl!("Consolidate All into Main Window") } else { tl!("Consolidate All to Here") };
+    let consolidate = row(consolidate, can_consolidate.then_some(TabCommand::Consolidate));
+    let close = |w: Option<Win>| row(tl!("Close"), w.map(TabCommand::Close));
+    let close_all = row(tl!("Close All"), (!app.session.documents().is_empty()).then_some(TabCommand::CloseAll));
+    let new = row(tl!("New Document"), Some(TabCommand::New));
+    let open = row(tl!("Open Document"), Some(TabCommand::Open));
+    let tab = match menu {
+        MenuFor::Tab(tab) => tab,
+        MenuFor::Room => {
+            let shown = window.or_else(|| doc_windows::tab_window(app).filter(|_| !crate::menus::home_showing(app)));
+            let reopens = closed_docs::of_command(app, closed_docs::LAST).is_some();
+            let reopen = (closed_docs::tab_menu_label(app), reopens.then_some(TabCommand::Reopen));
+            return vec![vec![consolidate, close(shown), close_all, reopen, new, open]];
+        }
+    };
+    let beside = |close: CloseBeside| tab.filter(|w| close.closes_any(app, *w)).map(|w| TabCommand::CloseBeside(close, w));
+    let after = crate::menus::display_label(app, CloseBeside::ToTheRight.id(), "Close to the Right");
+    let docked = tab.filter(|w| !doc_windows::floats(app, *w));
+    let saved = tab.filter(|w| app.session.documents().get(w.0).is_some_and(|d| d.path.is_some()) && crate::io::can_reveal(app));
+    vec![
+        vec![close(tab), row(tl!("Close Others"), beside(CloseBeside::Others)), (after, beside(CloseBeside::ToTheRight)), close_all],
+        vec![row(tl!("Move to New Window"), docked.map(TabCommand::Float)), consolidate],
+        vec![row(tl!("Show in Folder"), saved.map(|w| TabCommand::Reveal(w.0)))],
+        vec![new, open],
+    ]
+}
+
+/// The tab whose menu is asked for in this pass: the one the secondary button came up on, or the focused one for the
+/// keys that open a menu and for assistive technology.
+fn tab_asked(ui: &Ui, out: &DocumentTabsOutput<Win>) -> Option<Win> {
+    let request = out.events.iter().find_map(|event| match event {
+        DocumentTabsEvent::ContextMenu(request) if request.click || request.pointer.is_none() => Some(request.key),
+        _ => None,
+    });
+    // The strip sends no request for the tab it shows a part of before the button that lists the hidden ones. The tab
+    // under the pointer is the one the button came up on when no move followed in this pass.
+    let released = || Opener::context_release_at(&out.response).filter(|at| ui.input(|i| i.pointer.latest_pos()) == Some(*at));
+    request.or_else(|| released().and(out.hovered))
+}
+
+/// The menu of the document tab strip `out`: that of a tab, or that of the room beside the tabs, by the place where the
+/// secondary button comes up. It stays closed when the button comes up on a tab and the pointer leaves that tab in the
+/// same pass. A tab's menu is for the tab's document and view, whatever becomes of the tabs around it while it is open,
+/// and its rows for that tab are dimmed once the tab has closed. `window` is the floating window the strip is in.
+fn strip_menu(app: &VectorcraftApp, ui: &mut Ui, out: &DocumentTabsOutput<Win>, window: Option<Win>) -> Option<TabCommand> {
     let anchor = &out.response;
-    if out.empty_context_release.is_none() && Opener::context_key_at(anchor).is_none() {
+    let target = anchor.id.with("vectorcraft.menuTab");
+    if let Some(id) = tab_asked(ui, out).and_then(|w| doc_windows::tab_id(app, w)) {
+        ui.data_mut(|d| d.insert_temp(target, id));
+    } else if out.empty_context_release.is_some() || Opener::context_key_at(anchor).is_some() {
+        ui.data_mut(|d| d.remove::<TabId>(target));
+    } else {
         let on_tab = Opener::context_release_at(anchor).is_some();
         // The strip asks for its menu when the pointer ends the pass over it, wherever the button came up.
         let moved_on = anchor.hovered() && ui.input(|i| i.pointer.button_released(egui::PointerButton::Secondary));
@@ -145,27 +223,24 @@ fn empty_tab_menu(app: &VectorcraftApp, ui: &mut Ui, out: &craft::ui::tabs::Docu
             return None;
         }
     }
-    let can_consolidate = (app.ui.tiled || !doc_windows::floating_windows(app).is_empty())
-        && crate::application_frame::off_reason(app, "window.arrange.consolidateAllWindows").is_none();
-    let shown = window.or_else(|| doc_windows::tab_window(app).filter(|_| !crate::menus::home_showing(app)));
-    let consolidate = if window.is_some() { tl!("Consolidate All into Main Window") } else { tl!("Consolidate All to Here") };
-    let any = !app.session.documents().is_empty();
-    let (reopens, reopen) = (closed_docs::of_command(app, closed_docs::LAST).is_some(), closed_docs::tab_menu_label(app));
-    let rows = [
-        (can_consolidate.then_some(TabCommand::Consolidate), consolidate.to_owned()),
-        (shown.map(TabCommand::Close), tl!("Close").to_owned()),
-        (any.then_some(TabCommand::CloseAll), tl!("Close All").to_owned()),
-        (reopens.then_some(TabCommand::Reopen), reopen),
-        (Some(TabCommand::New), tl!("New Document").to_owned()),
-        (Some(TabCommand::Open), tl!("Open Document").to_owned()),
-    ];
-    let menu = Menu::context(tl!("Documents"), anchor).show(ui, |ui, _| {
-        rows.iter().fold(None, |picked, (command, label)| {
-            let selected = MenuItem::new(label.clone()).enabled(command.is_some()).show(ui).ran;
-            picked.or(command.filter(|_| selected))
-        })
+    let menu = match ui.data(|d| d.get_temp::<TabId>(target)) {
+        Some(id) => MenuFor::Tab(doc_windows::find_tab(app, id)),
+        None => MenuFor::Room,
+    };
+    let shown = Menu::context(tl!("Documents"), anchor).show(ui, |ui, _| {
+        let mut picked = None;
+        for (at, group) in menu_rows(app, menu, window).into_iter().enumerate() {
+            if at > 0 {
+                Divider::horizontal().show(ui);
+            }
+            for (label, command) in group {
+                let ran = MenuItem::new(label).enabled(command.is_some()).show(ui).ran;
+                picked = picked.or(command.filter(|_| ran));
+            }
+        }
+        picked
     });
-    menu.inner.flatten()
+    shown.inner.flatten()
 }
 
 /// Document tab strip: the current window's tab shows "Name @ 66.67 % (RGB/Preview)", each other
@@ -174,7 +249,8 @@ fn empty_tab_menu(app: &VectorcraftApp, ui: &mut Ui, out: &craft::ui::tabs::Docu
 /// opened has a tab of its own; floating windows have none ([`crate::doc_windows`]). A tab dragged
 /// along the strip moves its document (`document.move`, #5663); one released over no strip floats
 /// its view in a window; one from a floating window's strip docks here. A middle click closes a tab
-/// as its × does (#6506). On the Home screen no tab is the current one.
+/// as its × does (#6506). On the Home screen no tab is the current one. A tab and the room beside
+/// the tabs each have a context menu ([`strip_menu`]).
 pub fn doc_tabs(app: &mut VectorcraftApp, ui: &mut Ui) {
     let shown = doc_windows::tab_window(app).filter(|_| !crate::menus::home_showing(app));
     let tabs: Vec<DocumentTab<Win>> = doc_windows::docked_windows(app)
@@ -207,7 +283,7 @@ pub fn doc_tabs(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     let held = !carrying && ui.input(|i| i.pointer.primary_down());
     let output = strip.show(ui);
-    if let Some(command) = empty_tab_menu(app, ui, &output, None) {
+    if let Some(command) = strip_menu(app, ui, &output, None) {
         command.run(app);
         return;
     }
@@ -259,7 +335,7 @@ pub fn doc_tabs(app: &mut VectorcraftApp, ui: &mut Ui) {
                     run_reporting(app, "window.arrange.consolidateAllWindows", json!({"index": index, "view": view}));
                 }
             }
-            // Only the room beside the tabs opens a menu. Tab activation, file drops and
+            // The strip's menu takes the requests for it above. Tab activation, file drops and
             // double clicks on the room have no separate document action here.
             _ => {}
         }
@@ -278,7 +354,7 @@ pub fn doc_tabs(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// docks there ([`doc_tabs`]); the window moves by its title bar, so a tear-off is ignored. With
 /// `in_title_bar`, the strip sits in the title bar the app draws for the window, and a drag that starts on the
 /// strip's room past the tab moves the window as the rest of the bar does. → whether the tab's × or a middle click
-/// asked to close the window or all documents, and any command chosen beside the tab.
+/// asked to close the window or all documents, and any command chosen in the strip's menu.
 pub(crate) fn window_tab(app: &VectorcraftApp, ui: &mut Ui, w: Win, in_title_bar: bool) -> (Option<TabClose>, Option<TabCommand>) {
     let tabs = [DocumentTab::new(w, document_window_title(app, w).unwrap_or_default())];
     let strip = DocumentTabs::new(tl!("Window"), &tabs).selected(w).reorderable(true).tear_off(true).large(app.session.prefs.large_tabs);
@@ -286,7 +362,7 @@ pub(crate) fn window_tab(app: &VectorcraftApp, ui: &mut Ui, w: Win, in_title_bar
     if in_title_bar {
         move_by_empty_room(ui, &out.response, out.hovered.is_some());
     }
-    let command = empty_tab_menu(app, ui, &out, Some(w));
+    let command = strip_menu(app, ui, &out, Some(w));
     let close = out.events.into_iter().any(|event| matches!(event, DocumentTabsEvent::CloseRequested(x) if x == w)).then(|| tab_close(ui));
     (close, command)
 }

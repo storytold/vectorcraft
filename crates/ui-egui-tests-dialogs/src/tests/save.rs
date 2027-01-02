@@ -189,6 +189,19 @@ fn show_in_folder_needs_a_saved_document_and_a_file_manager() {
     assert!(menus::enabled(&app, "file.reveal"));
     assert_eq!(app.run("file.reveal", json!({})).unwrap()["path"], "/art/a.vectorcraft");
     assert_eq!(*shown.borrow(), ["/art/a.vectorcraft"]);
+    // `index` names a document that is not in front. One that was never saved or is not open shows nothing.
+    app.run("file.new", json!({})).unwrap();
+    assert_eq!(app.run("file.reveal", json!({"index": 0})).unwrap()["path"], "/art/a.vectorcraft");
+    for (index, error) in [
+        (json!(null), "the document has never been saved"),
+        (json!(1), "the document has never been saved"),
+        (json!(2), "no such document"),
+        (json!("0"), "`index` must be a whole number of 0 or more"),
+    ] {
+        let said = app.run("file.reveal", json!({"index": index})).unwrap_err();
+        assert!(said.contains(error), "{index}: {said}");
+    }
+    assert_eq!(*shown.borrow(), ["/art/a.vectorcraft", "/art/a.vectorcraft"]);
 }
 
 #[test]

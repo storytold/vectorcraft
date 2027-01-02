@@ -349,6 +349,8 @@ mod tests {
             ),
             (json!({"commands": [{"command": "file.revert"}]}), "action step 1 (`file.revert`) failed: it does not work with"),
             (json!({"commands": [{"command": "file.closeAll"}]}), "action step 1 (`file.closeAll`) failed: it does not work with"),
+            (json!({"commands": [{"command": "file.closeOthers"}]}), "action step 1 (`file.closeOthers`) failed: it does not work with"),
+            (json!({"commands": [{"command": "file.closeToTheRight"}]}), "action step 1 (`file.closeToTheRight`) failed: it does not work with"),
             (json!({"commands": [{"command": "edit.clearHistory"}]}), "action step 1 (`edit.clearHistory`) failed: it does not work with"),
         ] {
             let error = place_batch(&mut s, &dir, options.clone()).unwrap_err().to_string();
@@ -4301,6 +4303,24 @@ mod tests {
                 result["processed"][0]["error"],
                 "action step 1 (`document.exportFontSpecimen`) failed: invalid parameters for `document.exportFontSpecimen`: Specify a font family."
             );
+        }
+    }
+
+    /// A wrong `index` or `view` of Close Others and Close to the Right is refused before the first step writes its file.
+    #[test]
+    fn a_wrong_tab_to_close_is_refused_before_the_batch_writes() {
+        let src = tmp("invalid-close-src");
+        write_svg(&src, "a.svg", "#f00");
+        let dest = vectorcraft_testkit::TempDir::new("invalid-close-dest");
+        let output = dest.join("art.svg");
+        for (command, params, key) in [("file.closeOthers", json!({"index": "1"}), "index"), ("file.closeToTheRight", json!({"view": 1.5}), "view")] {
+            let mut s = Session::new();
+            let export = json!({"command": "document.export", "params": {"path": output, "format": "svg"}});
+            let steps = json!([export, {"command": command, "params": params}]);
+            let error = s.execute("action.batch", &json!({"folder": src, "commands": steps})).unwrap_err().to_string();
+            assert!(error.contains(&format!("`{key}` must be a non-negative integer")), "{command} {params}: {error}");
+            assert!(!output.exists(), "{command} {params}");
+            assert!(s.documents().is_empty(), "{command} {params}");
         }
     }
 

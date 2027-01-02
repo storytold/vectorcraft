@@ -37,6 +37,24 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("file.close", "Close", ["File"], Some("Cmd+W"), "{index?}", has_doc, file_close),
         cmd!(
+            "file.closeOthers",
+            "Close Others",
+            [],
+            None,
+            "{index?: the document that stays open (default: the current one), view?: the number of the one window of it that stays (in the app, where a document can have several; default: with `index` all its windows, else the current one)} → {closed: how many documents closed, or in the app how many tabs and floating windows}: closes the other open documents, and in the app the other windows of the document that `view` names; the app first asks about each modified document that closes, as file.closeAll does",
+            has_doc,
+            |s, p| close_beside(s, p, "file.closeOthers", |i, target| i != target)
+        ),
+        cmd!(
+            "file.closeToTheRight",
+            "Close to the Right",
+            [],
+            None,
+            "{index?: the document whose tab stays with those before it (default: the current one), view?: the number of the window of it whose tab is meant (in the app, where a document can have several; default: with `index` its last tab, else the current window)} → {closed: how many documents closed, or in the app how many tabs}: closes the tabs after that one, which are on its right, or on its left in a right-to-left interface; windows that float stay open, and the app first asks about each modified document that closes, as file.closeAll does",
+            has_doc,
+            |s, p| close_beside(s, p, "file.closeToTheRight", |i, target| i > target)
+        ),
+        cmd!(
             query "document.list",
             "List Open Documents",
             [],
@@ -283,12 +301,47 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
+/// The whole number a command that closes documents is given for `key`, or `None` when it is left out. Any other value is
+/// an error, and so is an explicit null, which reads as left out only in a saved step ([`super::given`]). Params that are
+/// not an object are an error in a saved step too.
+fn close_param(p: &Value, cmd: &str, key: &str) -> Result<Option<usize>> {
+    super::params::check_object(cmd, p)?;
+    let whole = |v: &Value| v.as_u64().map(index).ok_or_else(|| bad(cmd, format!("`{key}` must be a non-negative integer")));
+    super::given(p, key).map(whole).transpose()
+}
+
 fn file_close(s: &mut Session, p: &Value) -> Result<Value> {
-    let i = opt_u64(p, "file.close", "index")?.map(index).or(s.active_index()).ok_or(EngineError::NoDocument)?;
+    let i = close_param(p, "file.close", "index")?.or(s.active_index()).ok_or(EngineError::NoDocument)?;
     if !s.close_document(i) {
         return Err(bad("file.close", "no such document"));
     }
     ok()
+}
+
+/// The `index` and the `view` that Close Others or Close to the Right (`command`) is given, each `None` when it is left out.
+pub(super) fn close_beside_params(p: &Value, command: &str) -> Result<(Option<usize>, Option<usize>)> {
+    Ok((close_param(p, command, "index")?, close_param(p, command, "view")?))
+}
+
+/// Close Others and Close to the Right (`command`): closes every document that `closes(document, target)` holds for,
+/// without asking, and returns `{closed}`. The target is document `index`, or the current one without it. It becomes the
+/// current document when the current one closes. A document has one window here, so a `view` other than 1 names none.
+fn close_beside(s: &mut Session, p: &Value, command: &'static str, closes: fn(usize, usize) -> bool) -> Result<Value> {
+    let (target, view) = close_beside_params(p, command)?;
+    let target = target.or(s.active_index()).ok_or(EngineError::NoDocument)?;
+    let open = s.documents().len();
+    if target >= open || view.is_some_and(|view| view != 1) {
+        return Err(bad(command, "no such document"));
+    }
+    let closing: Vec<usize> = (0..open).filter(|i| closes(*i, target)).collect();
+    // In front first, the target saves a switch to each of the others as they close.
+    if s.active_index().is_some_and(|active| closes(active, target)) {
+        s.set_active(target);
+    }
+    for i in closing.iter().rev() {
+        s.close_document(*i);
+    }
+    Ok(json!({ "closed": closing.len() }))
 }
 
 fn doc_list(s: &mut Session, _: &Value) -> Result<Value> {

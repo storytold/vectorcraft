@@ -265,6 +265,25 @@ fn a_control_clients_close_follows_its_answer_to_a_replace_question() {
     assert!(!uids(&app).contains(&doc), "the question has its answer");
 }
 
+/// A control client's Close Others closes nothing while a document that it closes has a replace question. A question of the
+/// document that it keeps does not hold it.
+#[test]
+fn a_control_clients_close_others_follows_the_replace_questions_of_what_it_closes() {
+    use crate::dialogs::confirm::{REPLACE_FILES, ask_replace_files};
+    for (kept, reply, left) in [(1, json!({"pending": REPLACE_FILES}), 2), (0, json!({"closed": 1}), 1)] {
+        let (mut app, _) = app(Gate::default());
+        for _ in 0..2 {
+            app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        }
+        let asked = uids(&app)[0];
+        ask_replace_files(&mut app, asked, &["/docs/Box.usda".to_string()], &[], "", "edit.undo", json!({}));
+        app.ui.answering_control = true;
+        assert_eq!(app.run("file.closeOthers", json!({"index": kept})).unwrap(), reply, "document {kept} stays");
+        app.ui.answering_control = false;
+        assert_eq!((uids(&app).len(), uids(&app)[0]), (left, asked), "document {kept} stays");
+    }
+}
+
 /// The second of two replace questions opens in the frame after the first one's OK, and both run what they allow.
 #[test]
 fn each_of_two_replace_questions_keeps_its_answer() {
@@ -333,6 +352,124 @@ fn the_prompt_of_a_waiting_close_can_cancel_it() {
     assert!(!prompt_open(&app));
     release(&mut app, &gate);
     assert_eq!((uids(&app), written(&files)), (vec![saving], vec![A.to_string()]));
+    assert!(!asks_to_save(&app));
+}
+
+/// Cancel in the prompt of a waiting Close Others keeps every tab open. Continue in Background hides the prompt, and the
+/// other tabs close once the file is written.
+#[test]
+fn the_prompt_of_a_waiting_close_others_can_cancel_it_or_hide() {
+    for choice in [PromptChoice::Cancel, PromptChoice::Proceed] {
+        let gate = Gate::default();
+        let (mut app, files) = app(gate.clone());
+        start_save(&mut app, A);
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        let kept = app.session.active().unwrap().uid;
+        let open = uids(&app);
+        assert_eq!(app.run("file.closeOthers", json!({})).unwrap(), json!({"pending": "saving"}));
+        age(&mut app);
+        frame(&mut app);
+        press(&mut app, choice);
+        frame(&mut app);
+        assert!(!prompt_open(&app), "{choice:?}");
+        assert_eq!(uids(&app), open, "{choice:?}");
+        release(&mut app, &gate);
+        frame(&mut app);
+        let expected = if choice == PromptChoice::Cancel { open } else { vec![kept] };
+        assert_eq!((uids(&app), written(&files)), (expected, vec![A.to_string()]), "{choice:?}");
+    }
+}
+
+/// Cancel gives up a Close Others, in its question and in the prompt that waits for its Save answer. A Close to the Right
+/// that waits to close other documents still closes them.
+#[test]
+fn canceling_close_others_keeps_a_waiting_close_to_the_right_of_other_documents() {
+    for in_the_prompt in [false, true] {
+        let (mut app, held, _, changed) = modified();
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        let clean = app.session.active().unwrap().uid;
+        start_save(&mut app, B);
+        assert_eq!(app.run("file.closeToTheRight", json!({"index": 1})).unwrap(), json!({"pending": "saving"}));
+        assert_eq!(app.run("file.closeOthers", json!({"index": 2})).unwrap(), json!({"pending": "saveChanges"}));
+        if in_the_prompt {
+            answer(&mut app, CloseAnswer::Save);
+            age(&mut app);
+            frame(&mut app);
+            press(&mut app, PromptChoice::Cancel);
+        } else {
+            answer(&mut app, CloseAnswer::Cancel);
+        }
+        release(&mut app, &held);
+        assert_eq!(uids(&app), [changed, clean], "canceled in the prompt: {in_the_prompt}");
+        assert!(!asks_to_save(&app), "canceled in the prompt: {in_the_prompt}");
+    }
+}
+
+/// Cancel in the prompt of a close keeps its document open, so it also gives up a Close Others that waits to close that
+/// document: for a close that waits for a save, and for one whose own Save answer is written.
+#[test]
+fn cancel_in_the_prompt_of_a_close_gives_up_a_close_others_of_its_document() {
+    for (asks, pending) in [(false, "saving"), (true, "saveChanges")] {
+        let (mut app, held, _, saving) = modified();
+        if !asks {
+            app.run("file.save", json!({})).unwrap();
+        }
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        let kept = app.session.active().unwrap().uid;
+        assert_eq!(app.run("file.close", json!({"index": 0})).unwrap(), json!({"pending": pending}));
+        if asks {
+            answer(&mut app, CloseAnswer::Save);
+        }
+        assert_eq!(app.run("file.closeOthers", json!({"index": 1})).unwrap(), json!({"pending": "saving"}), "asks: {asks}");
+        age(&mut app);
+        frame(&mut app);
+        press(&mut app, PromptChoice::Cancel);
+        release(&mut app, &held);
+        assert_eq!(uids(&app), [saving, kept], "asks: {asks}");
+    }
+}
+
+/// When the file of a Close Others' Save answer can't be written, the documents that are still open stay. A Close Others
+/// that waits to close the same document is given up.
+#[test]
+fn a_save_answer_that_fails_stops_close_others_and_one_that_waits_for_the_document() {
+    let (mut app, held, _, _) = modified();
+    let gate = held.clone();
+    app.services.write_shared = Some(Arc::new(move |_: &str, _: &[u8]| {
+        gate.wait();
+        Err("disk full".into())
+    }));
+    for _ in 0..2 {
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    }
+    let open = uids(&app);
+    assert_eq!(app.run("file.closeOthers", json!({"index": 1})).unwrap(), json!({"pending": "saveChanges"}));
+    answer(&mut app, CloseAnswer::Save);
+    assert_eq!(app.run("file.closeOthers", json!({"index": 2})).unwrap(), json!({"pending": "saving"}));
+    release(&mut app, &held);
+    // What waits goes on once the message about the failure is closed.
+    close_dialogs(&mut app);
+    frame(&mut app);
+    frame(&mut app);
+    assert_eq!(uids(&app), open);
+    assert!(app.session.documents()[0].is_dirty() && !asks_to_save(&app) && !app.close_waits.any());
+}
+
+/// A window that opens while the Save answer of a Close Others is written keeps its document open. The rest closes.
+#[test]
+fn a_window_opened_while_close_others_saves_keeps_its_document() {
+    use crate::doc_windows::views::windows;
+    let (mut app, held, _, saving) = modified();
+    for _ in 0..2 {
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    }
+    let kept = uids(&app)[1];
+    assert_eq!(app.run("file.closeOthers", json!({"index": 1})).unwrap(), json!({"pending": "saveChanges"}));
+    answer(&mut app, CloseAnswer::Save);
+    assert_eq!(app.session.active().unwrap().uid, saving);
+    app.run("window.newWindow", json!({})).unwrap();
+    release(&mut app, &held);
+    assert_eq!((uids(&app), windows(&app)), (vec![saving, kept], vec![(0, 1), (1, 1)]));
     assert!(!asks_to_save(&app));
 }
 
@@ -845,6 +982,24 @@ fn a_persons_close_all_counts_beside_a_saved_steps_close() {
     }
 }
 
+/// A Close Others that waits for a saved step becomes the person's once they ask for the same one: the document it closes
+/// is listed for reopening.
+#[test]
+fn a_persons_close_others_takes_over_the_same_one_of_a_saved_step() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    let saving = start_save(&mut app, A);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let kept = app.session.active().unwrap().uid;
+    let params = json!({"index": 1});
+    assert_eq!(app.replay("file.closeOthers", params.clone()).unwrap(), json!({"pending": "saving"}));
+    assert_eq!(app.run("file.closeOthers", params).unwrap(), json!({"pending": "saving"}));
+    assert_eq!(uids(&app), [saving, kept]);
+    release(&mut app, &gate);
+    assert_eq!(uids(&app), [kept]);
+    assert_eq!(listed(&app), [saving]);
+}
+
 /// A document that nothing holds closes at once for a saved step, and it is listed when a person's Close All that waits
 /// for another one would close it too. Once the person cancels the Close All, the step's close is the step's.
 #[test]
@@ -867,6 +1022,40 @@ fn a_saved_steps_close_at_once_counts_as_a_waiting_close_alls() {
         release(&mut app, &gate);
         let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
         assert_eq!(listed, if cancel { vec![] } else { vec![saving, free] }, "canceled: {cancel}");
+    }
+}
+
+/// Of the documents that a control request's close closes, those that a person's waiting close closes too are listed for
+/// reopening, and the others are not. The reply counts them all.
+#[test]
+fn a_requests_close_lists_what_a_persons_waiting_close_closes_too() {
+    let [all, others, right, one] = ["file.closeAll", "file.closeOthers", "file.closeToTheRight", "file.close"];
+    let at = |index: usize| json!({"index": index});
+    // The person's close, the request's, its reply, and which of the three documents are listed then. The first is being
+    // saved.
+    let rows: [(_, _, _, &[usize]); _] = [
+        ((others, at(2)), (all, json!({})), json!({"closed": 3}), &[1, 0]),
+        ((others, at(2)), (right, at(0)), json!({"closed": 2}), &[1]),
+        ((one, at(0)), (all, json!({})), json!({"closed": 3}), &[0]),
+        ((one, at(0)), (others, at(1)), json!({"closed": 2}), &[0]),
+        ((one, at(0)), (one, at(0)), Value::Null, &[0]),
+    ];
+    for (person, request, reply, expected) in rows {
+        let case = format!("{person:?}, then {request:?}");
+        let gate = Gate::default();
+        let (mut app, _) = app(gate.clone());
+        start_save(&mut app, A);
+        for _ in 0..2 {
+            app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        }
+        let open = uids(&app);
+        assert_eq!(app.run(person.0, person.1).unwrap(), json!({"pending": "saving"}), "{case}");
+        gate.open();
+        assert_eq!(crate::file_asks::as_automated(&mut app, true, |app| app.run(request.0, request.1)).unwrap(), reply, "{case}");
+        let closed = reply["closed"].as_u64().unwrap_or(1) as usize;
+        assert_eq!(uids(&app).len(), open.len() - closed, "{case}");
+        let expected: Vec<u64> = expected.iter().map(|i| open[*i]).collect();
+        assert_eq!(listed(&app), expected, "{case}");
     }
 }
 
@@ -915,4 +1104,39 @@ fn a_persons_close_counts_when_a_saved_steps_close_all_waits_again() {
     release(&mut app, &second);
     assert!(uids(&app).is_empty(), "{}", app.ui.status);
     assert_eq!(listed(&app), [other]);
+}
+
+/// A person asks for the Close Others that a saved step waits with, and then opens another window of a document it closes.
+/// That document stays open, also when the close waits for a second file.
+#[test]
+fn a_new_view_keeps_its_document_when_close_others_waits_again() {
+    let (mut app, held, files, saving) = modified();
+    let second = Gate::default();
+    let (first, other_gate) = (held.clone(), second.clone());
+    app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+        let gate = if p == B { &other_gate } else { &first };
+        gate.wait();
+        files.lock().unwrap().push((p.to_string(), b.to_vec()));
+        Ok(())
+    }));
+    for _ in 0..3 {
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    }
+    let open = uids(&app);
+    let target = json!({"index": 3});
+    assert_eq!(app.replay("file.closeOthers", target.clone()).unwrap(), json!({"pending": "saveChanges"}));
+    answer(&mut app, CloseAnswer::Save);
+    app.run("document.activate", json!({"index": 2})).unwrap();
+    rect(&mut app);
+    assert_eq!(app.run("file.save", json!({"path": B})).unwrap()["background"], true);
+    assert_eq!(app.run("file.closeOthers", target).unwrap(), json!({"pending": "saving"}));
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    app.run("window.newWindow", json!({})).unwrap();
+
+    held.open();
+    background::wait_until(&mut app, |app| !app.background.writes_for(saving));
+    frame(&mut app);
+    release(&mut app, &second);
+    release(&mut app, &second);
+    assert_eq!(uids(&app), [open[1], open[3]], "{}", app.ui.status);
 }

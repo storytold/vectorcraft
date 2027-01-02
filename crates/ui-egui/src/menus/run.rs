@@ -91,12 +91,19 @@ pub(crate) fn opt_number(p: &Value, key: &str) -> Result<Option<f64>, String> {
     }
 }
 
+/// The index `v` that a command is given for `key`, a whole number of 0 or more.
+fn index_of(v: &Value, key: &str) -> Result<usize, String> {
+    v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| format!("`{key}` must be a whole number of 0 or more"))
+}
+
 /// An optional `{key?: index}` param, a whole number of 0 or more: none when it is omitted or null.
 pub(crate) fn opt_index(p: &Value, key: &str) -> Result<Option<usize>, String> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v.as_u64().and_then(|i| usize::try_from(i).ok()).map(Some).ok_or_else(|| format!("`{key}` must be a whole number of 0 or more")),
-    }
+    p.get(key).filter(|v| !v.is_null()).map(|v| index_of(v, key)).transpose()
+}
+
+/// An optional `{key?: index}` param, as [`opt_index`] reads it, but null is an error: none only when it is omitted.
+pub(crate) fn given_index(p: &Value, key: &str) -> Result<Option<usize>, String> {
+    p.get(key).map(|v| index_of(v, key)).transpose()
 }
 
 /// An optional `{key?: [x, y]}` param: none when it is omitted or null.
@@ -350,7 +357,7 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         // Bytes sent by an agent go straight to the engine; a path or nothing opens it here.
         "file.newFromTemplate" if p.get("dataBase64").is_none() => io::new_from_template(app, s("path")),
         "file.revert" if opt_bool(p, "confirmed") != Ok(Some(true)) => opt_bool(p, "confirmed").and_then(|_| io::ask_revert(app)),
-        "file.reveal" => io::reveal(app),
+        "file.reveal" => only_params(p, &["index"]).and_then(|()| opt_index(p, "index")).and_then(|index| io::reveal(app, index)),
         "file.cancelExport" => Ok(io::cancel_exports(app)),
         "file.exportInBackground" => Ok(io::hide_exports(app)),
         "file.cancelSave" => Ok(io::cancel_saves(app)),
@@ -1161,14 +1168,21 @@ fn run_ui_part7(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         // Closing asks Save / Don't Save / Cancel for modified documents first (`unsaved`).
         // Without an `index`, the current window closes: one of several views of a document closes
         // without closing the document (Window › New Window).
-        "file.close" => match opt_index(p, "index") {
-            Err(e) => Err(e),
-            Ok(Some(i)) => crate::unsaved::close(app, i),
-            Ok(None) => {
-                app.session.active_index()?;
-                crate::doc_windows::close_current(app)
+        "file.close" => {
+            let index = vectorcraft_engine::cmd::params::check_object(id, p).map_err(|e| e.to_string()).and_then(|()| opt_index(p, "index"));
+            match index {
+                Err(e) => Err(e),
+                Ok(Some(i)) => crate::unsaved::close(app, i),
+                Ok(None) => {
+                    app.session.active_index()?;
+                    crate::doc_windows::close_current(app)
+                }
             }
-        },
+        }
+        "file.closeOthers" | "file.closeToTheRight" => {
+            app.session.active_index()?;
+            crate::unsaved::close_beside(app, crate::unsaved::CloseBeside::of(id)?, p)
+        }
         "file.closeAll" => crate::unsaved::close_all(app, "closeAll"),
         "app.quit" => crate::unsaved::close_all(app, "quit"),
         "ui.swatchOptions" => match s("name") {

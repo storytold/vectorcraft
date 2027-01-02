@@ -602,9 +602,9 @@ fn an_answer_for_a_closed_document_is_dropped() {
     assert!(!app.file_dialog_open());
 }
 
-/// While a pick's sheet is on the window (macOS) nothing quits or closes: Quit, Close and Close
-/// All say a file dialog is open and close nothing; once it answers or is cancelled they work
-/// again.
+/// While a pick's sheet is on the window (macOS) nothing quits or closes: Quit, Close, Close All,
+/// Close Others and Close to the Right say a file dialog is open and close nothing; once it answers
+/// or is cancelled they work again.
 #[test]
 fn nothing_closes_or_quits_while_a_sheet_is_open() {
     let mut app = app();
@@ -615,7 +615,16 @@ fn nothing_closes_or_quits_while_a_sheet_is_open() {
     asks(&mut app, "file.open");
     assert!(app.file_dialog_open() && app.file_sheet_open());
     let refused = |app: &mut VectorcraftApp| {
-        for (id, p) in [("app.quit", json!({})), ("file.close", json!({})), ("file.close", json!({"index": 0})), ("file.closeAll", json!({}))] {
+        for (id, p) in [
+            ("app.quit", json!({})),
+            ("file.close", json!({})),
+            ("file.close", json!({"index": 0})),
+            ("file.closeAll", json!({})),
+            ("file.closeOthers", json!({})),
+            ("file.closeToTheRight", json!({"index": 0})),
+            // There is nothing to close after the last tab.
+            ("file.closeToTheRight", json!({"index": 1})),
+        ] {
             assert_eq!(app.run(id, p.clone()), Err(file_asks::busy().to_string()), "{id} {p}");
         }
         assert_eq!(app.session.documents().len(), 2);

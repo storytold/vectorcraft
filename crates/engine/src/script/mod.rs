@@ -528,7 +528,7 @@ const CAN_FAIL_AFTER_COPYING: &[&str] = &[
 /// The commands that remove a document's undo history, or the document: a savepoint keeps a whole
 /// copy of the histories for these. Any other command that removes or changes a step under the
 /// newest undo or redo step and then fails ends the run ([`HISTORY_LOST`]).
-const DROP_HISTORY: &[&str] = &["file.close", "file.closeAll", "document.close", "file.revert"];
+const DROP_HISTORY: &[&str] = &["file.close", "file.closeAll", "file.closeOthers", "file.closeToTheRight", "document.close", "file.revert"];
 
 /// A document's state before a command: everything but its undo history, which `mark` gives back,
 /// or `whole` for the commands in [`DROP_HISTORY`].
@@ -2684,6 +2684,26 @@ mod history_tests {
         assert!(save.restore(&mut s));
         assert_eq!(s.doc().unwrap().history.bytes(), saved_bytes);
         assert_eq!(s.doc().unwrap().history.clone().take_swatch_prefix(), prefix);
+    }
+
+    /// A document that Close Others or Close to the Right closed comes back with the savepoint, and so do its undo steps.
+    #[test]
+    fn a_savepoint_keeps_the_undo_steps_of_documents_closed_beside_another() {
+        for (command, stays) in [("file.closeOthers", 1), ("file.closeToTheRight", 0)] {
+            let mut s = Session::new();
+            for _ in 0..2 {
+                s.execute("file.new", &json!({})).unwrap();
+                s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+            }
+            let steps = |s: &Session| s.documents().iter().map(|d| (d.uid, d.history.undo.len())).collect::<Vec<_>>();
+            let before = steps(&s);
+            assert_eq!(before.iter().map(|(_, undo)| *undo).collect::<Vec<_>>(), [1, 1], "{command}");
+            let save = Savepoint::take(&mut s, command);
+            s.execute(command, &json!({"index": stays})).unwrap();
+            assert_eq!(steps(&s), before[stays..=stays], "{command}");
+            assert!(save.restore(&mut s), "{command}");
+            assert_eq!(steps(&s), before, "{command}");
+        }
     }
 
     #[test]

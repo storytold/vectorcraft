@@ -6275,6 +6275,7 @@ fn edit_guide_and_slice_commands_refuse_params_of_the_wrong_type() {
         ("edit.paste", json!({"dy": [1]}), "`dy` must be a number, not [1]"),
         ("document.node", json!({"id": a.0, "summary": "yes"}), "`summary` must be true or false"),
         ("file.close", json!({"index": "0"}), "`index` must be a non-negative integer"),
+        ("file.close", json!({"index": null}), "`index` must be a non-negative integer"),
         ("guide.add", json!({"pos": 50, "vertical": "true"}), "`vertical` must be true or false"),
         ("guide.select", json!({"indexes": [0], "toggle": 1}), "`toggle` must be true or false"),
         ("select.save", json!({"name": 5}), "`name` must be a string"),
@@ -6980,13 +6981,13 @@ fn close_all_documents() {
     assert!(s.execute("file.closeAll", &json!({})).is_err());
 }
 
-/// Close and Activate refuse a document index of 2^32, and both documents stay open with the second
-/// one active. A 32-bit build read the index as 0.
+/// Close, Close Others, Close to the Right and Activate refuse a document index of 2^32, and both documents stay open
+/// with the second one active. A 32-bit build read the index as 0.
 #[test]
 fn close_and_activate_refuse_a_document_index_past_u32() {
     let mut s = session();
     s.execute("file.new", &json!({})).unwrap();
-    for cmd in ["document.activate", "file.close"] {
+    for cmd in ["document.activate", "file.close", "file.closeOthers", "file.closeToTheRight"] {
         assert!(s.execute(cmd, &json!({"index": 1u64 << 32})).is_err(), "{cmd}");
         assert_eq!((s.documents().len(), s.active_index()), (2, Some(1)), "{cmd}");
     }
