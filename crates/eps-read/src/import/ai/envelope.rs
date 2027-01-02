@@ -974,7 +974,17 @@ pub(super) fn scaled_to_grid(live: &NodeKind, grid: &NodeKind) -> ScaledWays {
     if even && !kept && (on_paths || on_type) {
         ways.push(scaled(bent, false));
     }
+    // A bend can follow the contents' width alone, so scaled unevenly the warp can have another shape.
+    ways.retain(|way| lies_on_grid(way, grid));
     ScaledWays { ways, resized }
+}
+
+/// Does warp `way` have the shape of `grid`, within [`GRID_SLACK`]?
+fn lies_on_grid(way: &NodeKind, grid: &EnvelopeKind) -> bool {
+    let (NodeKind::Envelope { content, kind, options, .. }, EnvelopeKind::Mesh { rows, cols, .. }) = (way, grid) else { return false };
+    let places = |kind: &EnvelopeKind| grid_places(content, kind, *options, (*rows, *cols));
+    let Some((own, saved)) = places(kind).zip(places(grid)) else { return false };
+    box_of(&saved).is_some_and(|b| farthest(&own, &saved, Affine::IDENTITY) <= grid_slack(b))
 }
 
 /// The ways to try a warp with its contents scaled to its saved grid ([`scaled_to_grid`]).
@@ -1007,23 +1017,11 @@ impl ScaledWays {
 /// that lies on the grid already, or a fit that changes the warp by no more than [`GRID_FIT_EPSILON`].
 fn onto_grid(content: &[Arc<Node>], kind: &EnvelopeKind, options: EnvelopeOptions, grid: &EnvelopeKind) -> Option<(Affine, bool)> {
     let EnvelopeKind::Mesh { rows, cols, .. } = grid else { return None };
-    let own = EnvelopeMap::new(content, kind, Affine::IDENTITY, options)?;
-    let saved = EnvelopeMap::new(content, grid, Affine::IDENTITY, options)?;
-    // Four places a side at least: a warp's curves are cubics.
-    let (down, across) = ((2 * rows).max(4), (2 * cols).max(4));
-    let places = |map: &EnvelopeMap| -> Vec<Point> {
-        let share = |i: u32, n: u32| f64::from(i) / f64::from(n);
-        (0..=down).flat_map(|r| (0..=across).map(move |c| (share(c, across), share(r, down)))).map(|(u, v)| map.at(u, v)).collect()
-    };
-    let (own, saved) = (places(&own), places(&saved));
+    let places = |kind: &EnvelopeKind| grid_places(content, kind, options, (*rows, *cols));
+    let (own, saved) = (places(kind)?, places(grid)?);
     let (from, to) = (box_of(&own)?, box_of(&saved)?);
-    let slack = to.width().hypot(to.height()) * GRID_SLACK;
-    let distance = |a: Affine| {
-        own.iter().zip(&saved).fold(0.0_f64, |largest, (p, q)| {
-            let d = (a * *p).distance(*q);
-            if d.is_finite() { largest.max(d) } else { f64::INFINITY }
-        })
-    };
+    let slack = grid_slack(to);
+    let distance = |a: Affine| farthest(&own, &saved, a);
     let off = distance(Affine::IDENTITY);
     let scale = [to.width() / from.width(), to.height() / from.height()];
     if off <= GRID_FIT_EPSILON || !scale.iter().all(|s| (1.0 / MAX_CONTENT_SCALE..=MAX_CONTENT_SCALE).contains(s)) {
@@ -1039,6 +1037,30 @@ fn onto_grid(content: &[Arc<Node>], kind: &EnvelopeKind, options: EnvelopeOption
     let moved = distance(Affine::translate(to.center() - from.center()));
     let resized = moved > GRID_FIT_EPSILON && (moved > slack || moved > 10.0 * fit);
     Some((to_grid, resized))
+}
+
+/// The places on an envelope of `kind` around `content` with `options` where it is compared with a saved
+/// grid of `rows` and `cols`: at the grid's lines and half way between them, row by row.
+fn grid_places(content: &[Arc<Node>], kind: &EnvelopeKind, options: EnvelopeOptions, (rows, cols): (u32, u32)) -> Option<Vec<Point>> {
+    let map = EnvelopeMap::new(content, kind, Affine::IDENTITY, options)?;
+    // Four places a side at least: a warp's curves are cubics.
+    let (down, across) = ((2 * rows).max(4), (2 * cols).max(4));
+    let share = |i: u32, n: u32| f64::from(i) / f64::from(n);
+    Some((0..=down).flat_map(|r| (0..=across).map(move |c| (share(c, across), share(r, down)))).map(|(u, v)| map.at(u, v)).collect())
+}
+
+/// The longest distance from a point of `from`, mapped by `a`, to the point of `to` with its index;
+/// infinite when one of them isn't finite.
+fn farthest(from: &[Point], to: &[Point], a: Affine) -> f64 {
+    from.iter().zip(to).fold(0.0_f64, |largest, (p, q)| {
+        let d = (a * *p).distance(*q);
+        if d.is_finite() { largest.max(d) } else { f64::INFINITY }
+    })
+}
+
+/// How far a warp may lie from a saved grid with the box `grid` and still count as having its shape.
+fn grid_slack(grid: Rect) -> f64 {
+    grid.width().hypot(grid.height()) * GRID_SLACK
 }
 
 /// The box of `points`, which are all finite; `None` otherwise.
@@ -4077,6 +4099,34 @@ mod tests {
 
         let (warp, grid) = flat_warp(content, (1.0, 1.0));
         assert!(scaled_to_grid(&warp, &grid).ways.is_empty());
+    }
+
+    /// A warp is scaled to its grid only where the warp around the scaled contents has the grid's shape.
+    /// The height of an Arc's bend follows the contents' width, so scaled unevenly an Arc has another
+    /// shape than its scaled grid. A Flag has the same shape.
+    #[test]
+    fn a_warp_is_scaled_only_to_a_shape_it_has() {
+        let mut wide = square_node(1, Some(1.0));
+        wide.transform_with(Affine::scale_non_uniform(3.0, 1.5), Scaling::default(), &mut TransformedMasks::default());
+        let content = vec![Arc::new(wide)];
+        for (style, scale, fits) in [("arc", (0.5, 0.5), true), ("arc", (0.5, 2.0), false), ("arc", (2.0, 0.5), false), ("flag", (0.5, 2.0), true)] {
+            let (mut warp, mut saved) = flat_warp(content.clone(), scale);
+            let (NodeKind::Envelope { kind, .. }, NodeKind::Envelope { kind: grid, .. }) = (&mut warp, &mut saved) else { panic!("not envelopes") };
+            let EnvelopeKind::Warp { style: s, bend, .. } = &mut **kind else { panic!("not a warp") };
+            (*s, *bend) = (style.into(), 50.0);
+            let map = EnvelopeMap::new(&content, kind, Affine::IDENTITY, EnvelopeOptions::NEW).unwrap();
+            let to_grid = Affine::scale_non_uniform(scale.0, scale.1);
+            let m = GradientMesh::from_surface(4, 4, &|u, v| to_grid * map.at(u, v), &|_, _| Color::BLACK);
+            let (points, handles) = m.points.iter().map(|q| (q.p, q.handles)).unzip();
+            **grid = EnvelopeKind::Mesh { rows: 4, cols: 4, points, handles };
+            assert!(onto_grid(&content, kind, EnvelopeOptions::NEW, grid).is_some(), "{style} {scale:?}");
+            let scaled = scaled_to_grid(&warp, &saved);
+            assert_eq!(scaled.ways.len(), usize::from(fits), "{style} {scale:?}");
+            for way in &scaled.ways {
+                let b = contents(way)[0].geometric_bounds().unwrap();
+                assert!((b.width() - 120.0 * scale.0).abs() < 0.1 && (b.height() - 60.0 * scale.1).abs() < 0.1, "{style} {scale:?}: {b:?}");
+            }
+        }
     }
 
     /// A fitted candidate accounts for a small resize combined with a move.

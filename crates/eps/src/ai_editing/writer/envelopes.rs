@@ -52,6 +52,9 @@ const BOX_SLACK: f64 = 1e-2;
 /// The most a warp's contents are scaled up or down to be written ([`sized_to_margin`]), the most the
 /// reader scales them back by.
 const MAX_CONTENT_SCALE: f64 = crate::import::MAX_CONTENT_SCALE;
+/// The most sizes of a warp's contents that are measured between two that are too large and too small
+/// ([`find_shrink`]).
+const SHRINK_STEPS: usize = 40;
 
 /// What an envelope's dictionary holds besides its contents: the entries before the contents' block,
 /// each on a line of its own, the kind (`AIDeformStyle`) and the grid that shapes it (`rows`, `cols`
@@ -201,28 +204,71 @@ fn has_margin(stroked: Rect, plain: Rect, margin: [f32; 4]) -> bool {
 /// that size. A warp that was scaled and keeps its stroke weight has them at another size, and the
 /// reader takes the scale from the grid written for the warp. `None` where no such size exists.
 fn sized_to_margin(content: &[Arc<Node>], stroked: Rect, plain: Rect, options: &EnvelopeOptions) -> Option<(Vec<Arc<Node>>, Rect)> {
-    let lengths = envelope_margin_lengths(plain)?;
-    let reach = [plain.y0 - stroked.y0, stroked.y1 - plain.y1, plain.x0 - stroked.x0, stroked.x1 - plain.x1];
-    let sides = reach.into_iter().zip(lengths).zip(options.bounds_margin);
     // The side with the largest margin gives the scale with the least rounding.
-    let ((reach, length), margin) = sides.max_by(|a, b| a.1.total_cmp(&b.1))?;
-    let scale = reach / (length * f64::from(margin));
-    if !(1.0 / MAX_CONTENT_SCALE..=MAX_CONTENT_SCALE).contains(&scale) {
-        return None;
-    }
-    let at = Affine::scale_about(scale, plain.center());
+    let margins = options.bounds_margin;
+    let side = (0..margins.len()).max_by(|a, b| margins[*a].total_cmp(&margins[*b]))?;
+    let margin_of = |stroked: Rect, plain: Rect| -> Option<f64> {
+        let reach = [plain.y0 - stroked.y0, stroked.y1 - plain.y1, plain.x0 - stroked.x0, stroked.x1 - plain.x1];
+        Some(reach[side] / envelope_margin_lengths(plain)?[side])
+    };
     let scaling = Scaling { keep_type_strokes: true, patterns: options.patterns(), ..Scaling::default() };
-    let mut masks = TransformedMasks::default();
-    let sized: Vec<Arc<Node>> = content
-        .iter()
-        .map(|c| {
-            let mut c = (**c).clone();
-            c.transform_with(at, scaling, &mut masks);
-            Arc::new(c)
-        })
-        .collect();
-    let (stroked, plain) = envelope_content_boxes(&sized, Affine::IDENTITY)?;
-    has_margin(stroked, plain, options.bounds_margin).then_some((sized, stroked))
+    let mut made = None;
+    find_shrink(margin_of(stroked, plain)?, f64::from(margins[side]), |shrink| {
+        let at = Affine::scale_about(1.0 / shrink, plain.center());
+        let mut masks = TransformedMasks::default();
+        let sized: Vec<Arc<Node>> = content
+            .iter()
+            .map(|c| {
+                let mut c = (**c).clone();
+                c.transform_with(at, scaling, &mut masks);
+                Arc::new(c)
+            })
+            .collect();
+        let (stroked, plain) = envelope_content_boxes(&sized, Affine::IDENTITY)?;
+        made = Some((sized, stroked, plain));
+        margin_of(stroked, plain)
+    })?;
+    let (sized, stroked, plain) = made?;
+    has_margin(stroked, plain, margins).then_some((sized, stroked))
+}
+
+/// Calls `margin_at` with numbers to divide the size of a warp's contents by, up to
+/// [`MAX_CONTENT_SCALE`] either way, and ends with the one where the margin that it returns is `target`,
+/// or as near to it as [`SHRINK_STEPS`] steps come. `margin` is the margin at the contents' own size.
+/// The margin grows with the number: in proportion to it for a stroke along the edge of the contents,
+/// and later and faster for a stroke inside them. `None` where the margin is not `target` at any size.
+fn find_shrink(margin: f64, target: f64, mut margin_at: impl FnMut(f64) -> Option<f64>) -> Option<()> {
+    let found = |margin: f64| (margin - target).abs() <= target * f64::from(f32::EPSILON);
+    let grows = margin < target;
+    let limits = (1.0 / MAX_CONTENT_SCALE, MAX_CONTENT_SCALE);
+    let (mut from, mut to) = ((1.0, margin), None);
+    for shrink in [(target / margin).clamp(limits.0, limits.1), if grows { limits.1 } else { limits.0 }] {
+        let tried = (shrink, margin_at(shrink)?);
+        if found(tried.1) {
+            return Some(());
+        }
+        if (tried.1 < target) != grows {
+            to = Some(tried);
+            break;
+        }
+        from = tried;
+    }
+    let mut to = to?;
+    for step in 0..SHRINK_STEPS {
+        // A straight line between the two ends hits the margin of one stroke. The middle brings the ends
+        // closer where several strokes give the margin in turn.
+        let shrink = if step % 2 == 0 { from.0 + (to.0 - from.0) * (target - from.1) / (to.1 - from.1) } else { f64::sqrt(from.0 * to.0) };
+        let tried = (shrink, margin_at(shrink)?);
+        if found(tried.1) {
+            break;
+        }
+        if (tried.1 < target) == grows {
+            from = tried;
+        } else {
+            to = tried;
+        }
+    }
+    Some(())
 }
 
 /// Are the sides of the two boxes within `slack` of each other?

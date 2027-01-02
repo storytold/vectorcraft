@@ -41406,6 +41406,56 @@ fn a_scaled_warp_that_keeps_its_stroke_weight_is_read_back() {
     }
 }
 
+/// A scaled warp is read back too when the stroke that gives its margins lies inside the other contents,
+/// where it reaches past them only at a smaller size, or reaches further past them there. Margins that
+/// the stroke gives at no size, or only at less than a thousandth of the size, are written as drawn art,
+/// with a warning.
+#[test]
+fn a_scaled_warp_with_a_stroke_inside_its_contents_is_read_back() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, WARP_NET, envelope_content_boxes};
+    let flag = EnvelopeKind::Warp { style: "flag".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
+    // The stroked path lies 10 pt inside contents of 120 × 60 pt. At a quarter of the size a stroke of
+    // 10 pt reaches 2.5 pt past them, and at half the size one of 24 pt reaches 7 pt.
+    let (quarter, half) = ([2.5 / 15.0, 2.5 / 15.0, 2.5 / 30.0, 2.5 / 30.0], [7.0 / 30.0, 7.0 / 30.0, 7.0 / 60.0, 7.0 / 60.0]);
+    let rows: [(f64, [f32; 4], bool); 5] = [
+        (10.0, quarter, true),
+        (24.0, half, true),
+        (24.0, [7.0 / 30.0, 6.0 / 30.0, 7.0 / 60.0, 7.0 / 60.0], false),
+        (24.0, [-0.1; 4], false),
+        (0.001, [0.5, 0.5, 0.25, 0.25], false),
+    ];
+    for (weight, margin, live) in rows {
+        let what = format!("{weight} pt, {margin:?}");
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let options = EnvelopeOptions { keep_stroke_weight: true, bounds_margin: margin, ..EnvelopeOptions::NEW };
+        let mut envelope = envelope_node(&mut doc, flag.clone(), 50.0, false, options);
+        let mut inner = square(&mut doc, Rect::new(50.0, 30.0, 150.0, 70.0), Color::BLACK);
+        inner.appearance = Appearance::basic(Paint::None, solid(Color::BLACK), weight).into();
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+        content.push(Arc::new(inner));
+        doc.insert(Some(layer), usize::MAX, envelope).unwrap();
+        let (program, _, warnings) = saved_as(&doc, AiVersion::Current);
+        assert_eq!(warnings.iter().any(|w| w == writer::ENVELOPES), !live, "{what}: {warnings:?}");
+        assert_eq!(program.contains("(AIDeformStyle)"), live, "{what}");
+        if !live {
+            continue;
+        }
+        let (back, _, notes) = envelope_back(&doc);
+        let NodeKind::Envelope { content, kind, options, .. } = &back.kind else { panic!("{what}: {back:#?} {notes:?}") };
+        assert!(same_envelope_kind(&flag, kind), "{what}: {kind:?}");
+        assert!(options.keep_stroke_weight, "{what}");
+        for (got, want) in options.bounds_margin.iter().zip(margin) {
+            assert!((got - want).abs() < 1e-4, "{what}: {:?}", options.bounds_margin);
+        }
+        let b = envelope_content_boxes(content, Affine::IDENTITY).unwrap().1;
+        for (got, want) in [(b.x0, 40.0), (b.y0, 20.0), (b.x1, 160.0), (b.y1, 80.0)] {
+            assert!((got - want).abs() < 1e-2, "{what}: {b:?}");
+        }
+        assert!((content[2].appearance.stroke_width() - weight).abs() < 1e-3, "{what}: {}", content[2].appearance.stroke_width());
+    }
+}
+
 /// A scaled warp that keeps its stroke weight and holds a stroke that the data holds as a filled outline,
 /// also one that a clipping group cuts, is written as its drawn art, with a warning: scaled back with the
 /// contents, the outline would have another weight.
