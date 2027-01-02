@@ -78,6 +78,36 @@ fn legacy_profile_name_resolves_in_commands_and_files() {
     cms::set_active(&before).unwrap();
 }
 
+/// A native file from before a profile name was built in carries the user's own profile under that
+/// name. The document keeps it: its colors convert through those bytes, and a save writes them.
+#[test]
+fn a_files_own_profile_is_kept_when_its_name_is_now_built_in() {
+    let _g = restored_settings();
+    // GUARDS: the built-in profile of the same name must not replace the one the file carries.
+    let own = icc_named(cms::APPLE_RGB);
+    assert_ne!(own, cms::icc_bytes(cms::APPLE_RGB).unwrap().to_vec());
+    let mut s = session();
+    let mut d = (*s.doc().unwrap().doc).clone();
+    d.color_profiles.rgb = Some(cms::APPLE_RGB.into());
+    let profiles = [(cms::APPLE_RGB.to_string(), own.clone())].into();
+    let options = vectorcraft_format::SaveOptions { profiles, ..Default::default() };
+    let dir = vectorcraft_testkit::TempDir::new("own-profile");
+    let (old, new) = (dir.join("old.vectorcraft"), dir.join("new.vectorcraft"));
+    std::fs::write(&old, vectorcraft_format::save_with(&d, &options).unwrap()).unwrap();
+
+    exec(&mut s, "document.open", json!({"path": old.to_str().unwrap()}));
+    let tag = doc_profiles(&s.doc().unwrap().doc).0.unwrap();
+    let shown = |rgb: &str| cms::Cms::new(&cms::ColorSettings { rgb: rgb.into(), ..Default::default() }).unwrap().rgb_to_srgb([0.2, 0.6, 0.3]);
+    let far = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    // The file's profile has the primaries and curve of Display P3.
+    assert!(far(shown(&tag), shown(cms::DISPLAY_P3)) < 1e-3, "{tag}");
+    assert!(far(shown(&tag), shown(cms::APPLE_RGB)) > 0.02, "{tag}");
+
+    exec(&mut s, "document.save", json!({"path": new.to_str().unwrap()}));
+    let saved = vectorcraft_format::load_file(&std::fs::read(&new).unwrap()).unwrap();
+    assert_eq!(saved.profiles.get(&tag), Some(&own), "the saved file still carries the profile");
+}
+
 /// Assigning a profile other than the working space replaces the active color settings and raises
 /// the other open documents' revisions.
 #[test]

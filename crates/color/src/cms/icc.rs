@@ -1085,9 +1085,33 @@ fn rgb_space(name: &str) -> Option<Profile> {
         super::DISPLAY_P3 => Builtin::DisplayP3,
         super::PROPHOTO_RGB => Builtin::ProPhotoCompat,
         super::SRGB => Builtin::Srgb,
+        super::APPLE_RGB => return Profile::parse(&gamma_rgb(APPLE_PRIMARIES, D65, 1.8)?.to_bytes()).ok(),
+        super::COLORMATCH_RGB => return Profile::parse(&gamma_rgb(COLORMATCH_PRIMARIES, craft_cms::math::D50, 1.8)?.to_bytes()).ok(),
         _ => return None,
     };
     Profile::parse(&space.profile().to_bytes()).ok()
+}
+
+/// The ICC D65 white (chromaticity 0.3127, 0.3290), as `craft-cms` uses for its RGB spaces.
+const D65: [f64; 3] = craft_cms::math::xy_to_xyz(craft_cms::math::D65_XY);
+
+/// Apple RGB's red, green and blue chromaticities (xy), as published in Bruce Lindbloom's RGB
+/// working space table (<http://www.brucelindbloom.com/WorkingSpaceInfo.html>). White D65, γ 1.8.
+const APPLE_PRIMARIES: [[f64; 2]; 3] = [[0.625, 0.340], [0.280, 0.595], [0.155, 0.070]];
+
+/// ColorMatch RGB's red, green and blue chromaticities (xy), from the same table. White D50, γ 1.8.
+const COLORMATCH_PRIMARIES: [[f64; 2]; 3] = [[0.630, 0.340], [0.295, 0.605], [0.150, 0.075]];
+
+/// A matrix/shaper RGB display profile with primaries `primaries` (xy), white `white` (XYZ, Y = 1)
+/// and a pure gamma tone curve, with the header of `craft-cms`'s own RGB spaces. `None` when the
+/// primaries are not independent.
+fn gamma_rgb(primaries: [[f64; 2]; 3], white: [f64; 3], gamma: f64) -> Option<Profile> {
+    let [r, g, b] = primaries;
+    let matrix = craft_cms::math::rgb_to_xyz_matrix(r, g, b, white)?;
+    let mut p = Profile::from_source_matrix(white, matrix, [Curve::Gamma(gamma), Curve::Gamma(gamma), Curve::Gamma(gamma)]).ok()?;
+    p.white_point = craft_cms::math::d50_quantized();
+    p.rendering_intent = CmsIntent::Perceptual;
+    Some(p.with_encoded_bytes())
 }
 
 /// Built-in RGB working spaces from `craft-cms`'s standard primaries. Each is the profile

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use vectorcraft_color::cms;
 use vectorcraft_doc::Document;
 use vectorcraft_format::{PREVIEW_SIDE, SaveOptions};
@@ -345,7 +346,8 @@ const MAX_PROFILES: usize = 8;
 /// a warning per profile that can't be used. A profile the document's own file carried
 /// ([`cms::register_document_icc`], named with its digest) is registered as the document's again
 /// and kept with `doc`, as is a carried profile `doc` is tagged with that another open document
-/// has.
+/// has. A profile with the name of a built-in one but other bytes was the user's own before
+/// VectorCraft had that built-in: it becomes the document's ([`keep_own_profile`]).
 pub(super) fn install_profiles(doc: &mut Document, profiles: BTreeMap<String, Vec<u8>>) -> Vec<String> {
     let cannot = |name: &str, e: cms::CmsError| format!("the colour profile “{name}” the file carries can't be used: {e}");
     // A document is tagged with an RGB and a CMYK profile at most: more is junk.
@@ -362,8 +364,9 @@ pub(super) fn install_profiles(doc: &mut Document, profiles: BTreeMap<String, Ve
                     Err(e) => Some(cannot(&name, e)),
                 };
             }
-            if cms::profile(&name).is_some() {
-                return None;
+            if let Some(known) = cms::profile(&name) {
+                let own = known.builtin && cms::icc_bytes(&name).is_ok_and(|built_in| *built_in != *icc);
+                return if own { keep_own_profile(doc, &name, &icc).err().map(|e| cannot(&name, e)) } else { None };
             }
             cms::register_icc(&icc, Some(name.clone())).err().map(|e| cannot(&name, e))
         })
@@ -374,6 +377,25 @@ pub(super) fn install_profiles(doc: &mut Document, profiles: BTreeMap<String, Ve
     let owners = super::super::colormgmt::carried_owners(tags);
     doc.profile_owners.extend(owners);
     warnings
+}
+
+/// Register `icc`, which `doc` is tagged with as `name`, as the document's own under its digest name,
+/// and tag `doc` with that: its colors keep the profile they were made in, and a save writes it
+/// again. Nothing to do when no tag of `doc` has the name.
+fn keep_own_profile(doc: &mut Document, name: &str, icc: &[u8]) -> std::result::Result<(), cms::CmsError> {
+    let tags = &mut doc.color_profiles;
+    for (tag, kind) in [(&mut tags.rgb, cms::ProfileKind::Rgb), (&mut tags.cmyk, cms::ProfileKind::Cmyk)] {
+        if tag.as_deref() != Some(name) {
+            continue;
+        }
+        let (info, owner) = cms::register_document_icc(icc, &format!("{name} (document ICC {:x})", Sha256::digest(icc)))?;
+        if info.kind != kind {
+            return Err(cms::CmsError::Unsupported("it is of another color model".into()));
+        }
+        *tag = Some(info.name);
+        doc.profile_owners.extend(owner);
+    }
+    Ok(())
 }
 
 /// Check AI options even when chosen PDF pages omit the native editing attachment.

@@ -2,8 +2,9 @@
 //! gamut checks and soft-proof transforms.
 //!
 //! * **RGB working spaces** are ICC matrix/shaper profiles via [`craft_cms`] (sRGB, Wide Gamut RGB
-//!   (1998 primaries), Display P3, ProPhoto RGB) or user `.icc` files. Display output is sRGB;
-//!   the desktop canvas converts it into the display's own profile last, in the app.
+//!   (1998 primaries), Display P3, ProPhoto RGB, Apple RGB, ColorMatch RGB) or user `.icc` files.
+//!   Display output is sRGB; the desktop canvas converts it into the display's own profile last,
+//!   in the app.
 //! * **CMYK spaces:** [`GENERIC_CMYK`] is our own documented parametric press model
 //!   ([`generic`]); [`FOGRA51_CMYK`] and [`FOGRA52_CMYK`] are the same model computed from
 //!   Fogra's published characterization data ([`measured`]); [`DEVICE_CMYK`] is the old
@@ -47,6 +48,10 @@ pub const SRGB: &str = "sRGB IEC61966-2.1";
 pub const WIDE_GAMUT_RGB: &str = "Wide Gamut RGB (1998 primaries)";
 pub const DISPLAY_P3: &str = "Display P3";
 pub const PROPHOTO_RGB: &str = "ProPhoto RGB";
+/// The RGB space with the published Apple RGB primaries (γ 1.8, D65), made in code.
+pub const APPLE_RGB: &str = "Apple RGB";
+/// The RGB space with the published ColorMatch RGB primaries (γ 1.8, D50), made in code.
+pub const COLORMATCH_RGB: &str = "ColorMatch RGB";
 /// Our parametric press model (see [`generic`]). Not an Adobe/ECI profile.
 pub const GENERIC_CMYK: &str = "VectorCraft Generic CMYK (SWOP-like)";
 /// VectorCraft's own press model computed from Fogra's FOGRA51 characterization data (offset on
@@ -61,7 +66,7 @@ pub const DEVICE_CMYK: &str = "Device CMYK (uncalibrated)";
 pub const GRAY: &str = "Gray (sRGB tone curve)";
 
 /// Built-in RGB and CMYK working spaces, in menu order.
-const BUILTIN_RGB: [&str; 4] = [SRGB, WIDE_GAMUT_RGB, DISPLAY_P3, PROPHOTO_RGB];
+const BUILTIN_RGB: [&str; 6] = [SRGB, WIDE_GAMUT_RGB, DISPLAY_P3, PROPHOTO_RGB, APPLE_RGB, COLORMATCH_RGB];
 const BUILTIN_CMYK: [&str; 4] = [GENERIC_CMYK, FOGRA51_CMYK, FOGRA52_CMYK, DEVICE_CMYK];
 
 /// Names earlier versions gave built-in profiles: (old name, current name). Settings, documents
