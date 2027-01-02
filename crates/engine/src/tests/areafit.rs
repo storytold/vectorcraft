@@ -137,18 +137,19 @@ fn auto_height_in_columns_matches_the_full_search() {
     assert_eq!((undo_len(&quick), undo_len(&full)), (start + edits, start + edits));
 }
 
-/// A line that starts with a letter smaller than the rest of it can sit higher or lower at the top
-/// of a column than `columns_hold` places it. When the columns do not hold the text at the upper
-/// height the search ends on, or do hold it at the lower one, Auto Size lays the columns out at
-/// every step, and the frame gets the height the full search gives it. In 2 columns, lines in 6 pt
-/// alternate with lines that start with a 6 pt letter and go on in 30 pt, with auto leading and
-/// with 36 pt leading, and lines in 6 pt are added at the start one at a time.
+/// Auto Size gives a frame in 2 columns the height the full search gives it. Lines in 6 pt alternate
+/// with lines that start with a 6 pt letter and go on in 30 pt, with auto leading and with 36 pt
+/// leading, and lines in 6 pt are added at the start one at a time. `columns_hold` places such lines
+/// where layout does, so the columns are laid out at the two heights the search ends on only. It lets
+/// the columns leave out the empty line after a forced line break at the end of the text, and layout
+/// does not. When the columns do not hold that line at the upper height, they are laid out at every
+/// step.
 #[test]
 fn auto_height_in_columns_matches_the_full_search_when_lines_start_small() {
     use crate::cmd::typecmd::{COLUMN_LAYOUTS, FULL_SEARCH};
     let (small, big) = ("small words in six point type\n", "b BIG\n");
-    let story = format!("{small}{big}").repeat(13);
-    for leading in [json!("auto"), json!(36)] {
+    for (leading, forced_break) in [(json!("auto"), false), (json!(36), false), (json!("auto"), true), (json!(36), true)] {
+        let story = format!("{small}{big}").repeat(13) + if forced_break { "last\u{2028}" } else { "" };
         let make = || {
             let mut s = session();
             let area = json!({"width": 300, "height": 100, "fit": "autoHeight"});
@@ -173,8 +174,8 @@ fn auto_height_in_columns_matches_the_full_search_when_lines_start_small() {
             FULL_SEARCH.with(|c| c.set(true));
             full.execute("text.editRange", &add).unwrap();
             FULL_SEARCH.with(|c| c.set(false));
-            assert_eq!(text(&quick, id), text(&full, id), "leading {leading}, after line {i}");
+            assert_eq!(text(&quick, id), text(&full, id), "leading {leading}, forced break {forced_break}, after line {i}");
         }
-        assert!(every_step > 0, "leading {leading}: the columns were never laid out at every step");
+        assert_eq!(every_step > 0, forced_break, "leading {leading}: the columns were laid out at every step {every_step} times");
     }
 }
