@@ -2176,8 +2176,9 @@ fn text_with_open_typing(threaded: bool) -> (VectorcraftApp, Vec<u64>, usize) {
 /// scrub that ends is an undo step after theirs.
 #[test]
 fn a_canceled_character_scrub_keeps_the_typing_before_it() {
+    type Change = fn(f32) -> CharacterChange;
     type Read = fn(&CharStyle) -> f64;
-    let rows: [(&str, fn(f32) -> CharacterChange, Read, [f32; 2]); _] = [
+    let rows: [(&str, Change, Read, [f32; 2]); _] = [
         ("size", CharacterChange::Size, |s| s.size, [12.0, 20.0]),
         ("tracking", CharacterChange::Tracking, |s| s.tracking, [0.0, 50.0]),
         ("baseline shift", CharacterChange::BaselineShift, |s| s.baseline_shift, [0.0, 3.0]),
