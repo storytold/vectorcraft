@@ -2528,24 +2528,74 @@ fn bars_alone_in_an_image_become_upright_letters() {
     }
 }
 
+/// Places and selects an image of `rows`, each a text and its style of Source Sans 3, one below the other.
+fn rows_in_an_image(s: &mut Session, rows: &[(&str, &str)]) {
+    let mut all = kurbo::BezPath::new();
+    let mut ids = vec![];
+    for (k, (text, style)) in rows.iter().enumerate() {
+        let y = 100.0 + 60.0 * k as f64;
+        let id = outlined(s, json!({"x": 40, "y": y, "text": text, "size": 36, "font": "Source Sans 3", "style": style}));
+        all.extend(outline_of(s, id).iter());
+        ids.push(id);
+    }
+    let (png, _) = drawn(&all, 4.0, 12.0);
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    s.execute("object.hide", &json!({})).unwrap();
+    placed_image(s, &png);
+}
+
+#[test]
+fn bars_on_separate_rows_of_an_image_are_letters_of_separate_lines() {
+    // Two bars one below the other also fit two minus signs of a line that runs downward.
+    for rows in [vec![("I", "Bold"), ("IVORY", "Bold")], vec![("I", "Bold"), ("II", "Bold"), ("III", "Bold")]] {
+        let mut s = session();
+        rows_in_an_image(&mut s, &rows);
+        let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+        let (texts, styles): (Vec<&str>, Vec<&str>) = rows.into_iter().unzip();
+        assert_eq!(r["texts"], json!(texts), "{r}");
+        let found: Vec<_> = r["fonts"].as_array().unwrap().iter().map(|f| f["style"].clone()).collect();
+        assert_eq!(found, styles, "{r}");
+    }
+}
+
+#[test]
+fn a_dash_between_digits_of_an_image_is_a_dash_of_their_font() {
+    let mut s = session();
+    lettering(&mut s, json!({"x": 40, "y": 100, "text": "10 \u{2013} 20", "size": 36, "font": "Inter", "style": "Regular"}), 4.0);
+    let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+    // Inter raises a dash between digits, so the dash is a line of its own.
+    assert_eq!(r["texts"], json!(["10", "\u{2013}", "20"]), "{r}");
+    assert_eq!([&r["fonts"][1]["family"], &r["fonts"][1]["style"]], ["Inter", "Regular"], "{r}");
+}
+
+#[test]
+fn a_letter_that_fits_only_a_look_alike_font_leaves_the_word_in_its_own_font() {
+    // Noto Sans CJK SC draws the Latin letters of Source Sans 3 at another size.
+    if !vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.family == "Noto Sans CJK SC") {
+        eprintln!("skipped: built without craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout to run it)");
+        return;
+    }
+    let mut s = session();
+    let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "Mini jig 42", "size": 36, "font": "Source Sans 3", "style": "Regular"}));
+    // At this place on the pixel grid the traced M fits only the look-alike font.
+    let (png, _) = drawn(&outline_of(&s, g), 3.0, 12.75);
+    s.execute("select.set", &json!({"ids": [g]})).unwrap();
+    s.execute("object.hide", &json!({})).unwrap();
+    placed_image(&mut s, &png);
+    let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+    let texts = r["texts"].as_array().unwrap();
+    assert!(texts.last().unwrap().as_str().unwrap().ends_with("ini jig 42"), "{r}");
+    let font = &r["fonts"][texts.len() - 1];
+    assert_eq!([&font["family"], &font["style"]], ["Source Sans 3", "Regular"], "{r}");
+}
+
 #[test]
 fn a_bold_heading_in_an_image_keeps_its_style_above_rows_of_a_lighter_one() {
     // The lighter style, which most letters fit, has bars of the heading's proportions too: a macron and a stress mark.
     for heading in ["IVORY", "HILL", "III"] {
         let mut s = session();
         let rows = [(heading, "Bold"), ("quick brown", "Regular"), ("over the dog", "Regular")];
-        let mut all = kurbo::BezPath::new();
-        let mut ids = vec![];
-        for (k, (text, style)) in rows.iter().enumerate() {
-            let y = 100.0 + 60.0 * k as f64;
-            let id = outlined(&mut s, json!({"x": 40, "y": y, "text": text, "size": 36, "font": "Source Sans 3", "style": style}));
-            all.extend(outline_of(&s, id).iter());
-            ids.push(id);
-        }
-        let (png, _) = drawn(&all, 4.0, 12.0);
-        s.execute("select.set", &json!({"ids": ids})).unwrap();
-        s.execute("object.hide", &json!({})).unwrap();
-        placed_image(&mut s, &png);
+        rows_in_an_image(&mut s, &rows);
         let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
         assert_eq!(r["texts"], json!(rows.map(|(text, _)| text)), "{r}");
         let styles: Vec<_> = r["fonts"].as_array().unwrap().iter().map(|f| f["style"].clone()).collect();
