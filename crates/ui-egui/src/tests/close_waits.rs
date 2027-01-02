@@ -498,6 +498,31 @@ fn an_installers_request_leaves_an_edit_in_progress() {
     assert!(!app.ui.svg_source_editor.dirty_for(drafted), "the draft was not applied");
 }
 
+/// All the work of one frame shares one limit for the recovery folder: after a call without an answer the folder is not
+/// asked again in that frame, and the next frame asks it.
+#[test]
+fn the_work_of_a_frame_shares_one_limit_for_the_recovery_folder() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut app = app(Gate::default()).0;
+    let (folder, (entered, _lists)) = (Gate::default(), std::sync::mpsc::channel());
+    let store = Arc::new(HeldList { memory: MemoryStore::default(), gate: folder.clone(), held: true.into(), waited: 0.into(), entered });
+    app.session.recovery.set_store(store.clone());
+    crate::recovery::set_checked(&mut app, true);
+    let names = |app: &mut VectorcraftApp| {
+        crate::recovery::in_time(app, |s| vectorcraft_engine::cmd::recovery::store(s).unwrap().list().map(|names| names.len()).ok())
+    };
+    app.recovery.store_wait = Some(std::time::Duration::from_millis(20));
+    let without_answer = names(&mut app);
+    // From here on the folder answers.
+    app.recovery.store_wait = None;
+    store.held.store(false, SeqCst);
+    folder.open();
+    let same_frame = names(&mut app);
+    crate::recovery::frame(&mut app, 0.0);
+    let next_frame = names(&mut app);
+    assert_eq!([without_answer, same_frame, next_frame], [None, None, Some(0)]);
+}
+
 /// A recovery copy that does not end holds neither the second close of a window without graphics, nor the end of the
 /// session, nor Quit Without Waiting, which asks about the document that has no copy.
 #[test]
@@ -508,7 +533,6 @@ fn a_stuck_recovery_copy_does_not_hold_the_app() {
         let (entered, stores) = std::sync::mpsc::sync_channel(1);
         let store = Arc::new(HeldStore { memory: MemoryStore::default(), gate: gate.clone(), entered, listed: false.into(), waiting: false.into() });
         app.session.recovery.set_store(store.clone());
-        app.recovery.store_wait = Some(std::time::Duration::from_millis(20));
         // A frame does not look for copies left behind, which lists the store.
         crate::recovery::set_checked(&mut app, true);
         app.now_override = Some(0.0);
@@ -517,6 +541,8 @@ fn a_stuck_recovery_copy_does_not_hold_the_app() {
         crate::recovery::tick(&mut app, 0.0);
         assert_eq!(crate::recovery::tick(&mut app, 1e6), 1);
         stores.recv().unwrap();
+        // The copy waits for the gate now. What was asked before it had the time of a busy computer.
+        app.recovery.store_wait = Some(std::time::Duration::from_millis(20));
         if quit {
             app.run("app.quit", json!({})).unwrap();
             age(&mut app);

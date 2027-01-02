@@ -1,8 +1,8 @@
 //! What an app does with a recovery store that gives no answer: at the end of the session, and in its heartbeat.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Condvar, Mutex};
 
 use serde_json::json;
 
@@ -22,6 +22,8 @@ enum Call {
     Hold,
     Names,
     Claim,
+    /// As `Claim`, with the area locked already. It goes on when another call finds the area locked.
+    Claimed,
     Write,
     Remove,
 }
@@ -41,16 +43,29 @@ struct Stuck {
     full: Mutex<Option<String>>,
     /// How often the store was asked for its names.
     names_asked: AtomicUsize,
+    /// The store is a folder, whose locks can be lost.
+    folder: AtomicBool,
+    /// No hold holds its area any more.
+    lost: AtomicBool,
+    /// The next hold is let go once this says so.
+    slow: Mutex<Option<Receiver<()>>>,
 }
 
 /// A hold that tells when it is let go.
 struct Told {
     hold: Option<Hold>,
     let_go: Sender<()>,
+    /// What letting it go waits for. The thread of the test does not wait, so that the test fails there instead of
+    /// hanging.
+    waits: Option<Mutex<Receiver<()>>>,
+    test: std::thread::ThreadId,
 }
 
 impl Drop for Told {
     fn drop(&mut self) {
+        if let Some(waits) = self.waits.take().filter(|_| std::thread::current().id() != self.test) {
+            waits.into_inner().unwrap().recv().unwrap();
+        }
         self.hold = None;
         // A test that ended does not listen.
         let _ = self.let_go.send(());
@@ -62,7 +77,8 @@ impl Stuck {
     fn new() -> (Arc<Self>, Receiver<()>, Receiver<()>) {
         let ((began, begins), (let_go, goes)) = (channel(), channel());
         let (memory, waits, goes_on, written, full, names_asked) = Default::default();
-        (Arc::new(Self { memory, waits, goes_on, began, let_go, written, full, names_asked }), begins, goes)
+        let (folder, lost, slow) = Default::default();
+        (Arc::new(Self { memory, waits, goes_on, began, let_go, written, full, names_asked, folder, lost, slow }), begins, goes)
     }
 
     /// From now on `call` waits, or nothing does.
@@ -121,14 +137,26 @@ impl RecoveryStore for Stuck {
     }
     fn lock(&self, area: &str) -> Result<Lock, String> {
         let late = self.wait(Call::Claim);
-        Ok(match self.memory.lock(area)? {
-            Lock::Held(hold) if late => Lock::Held(Arc::new(Told { hold: Some(hold), let_go: self.let_go.clone() })),
-            lock => lock,
-        })
+        let Lock::Held(hold) = self.memory.lock(area)? else {
+            if *self.waits.lock().unwrap() == Some(Call::Claimed) {
+                self.set(None);
+            }
+            return Ok(Lock::Busy);
+        };
+        self.wait(Call::Claimed);
+        let waits = self.slow.lock().unwrap().take().map(Mutex::new);
+        if !late && waits.is_none() {
+            return Ok(Lock::Held(hold));
+        }
+        let test = std::thread::current().id();
+        Ok(Lock::Held(Arc::new(Told { hold: Some(hold), let_go: self.let_go.clone(), waits, test })))
+    }
+    fn in_folder(&self) -> bool {
+        self.folder.load(Ordering::SeqCst)
     }
     fn still_held(&self, _: &str, _: &Hold) -> bool {
         self.wait(Call::Hold);
-        true
+        !self.lost.load(Ordering::SeqCst)
     }
     fn now(&self) -> Option<i64> {
         self.memory.now()
@@ -304,6 +332,67 @@ fn a_late_lock_is_let_go() {
     stuck.set(None);
     let_go.recv().unwrap();
     assert!(matches!(stuck.memory.lock("1-1"), Ok(Lock::Held(_))));
+}
+
+/// An area that the store is slow to let go does not hold the app, whether time is left or not. It is let go once the store
+/// does so.
+#[test]
+fn a_lock_that_is_slow_to_go_does_not_hold_the_app() {
+    for time in [SHORT, Duration::ZERO] {
+        let (stuck, _, let_go) = Stuck::new();
+        let s = app(&stuck);
+        let (goes, waits) = channel();
+        *stuck.slow.lock().unwrap() = Some(waits);
+        let Ok(Lock::Held(hold)) = store(&s).unwrap().lock("1-1") else { panic!("{time:?}: the area is locked") };
+        let mut left = time;
+        limited(&mut left, || drop(hold));
+        assert_eq!((left, let_go.try_recv().is_ok()), (Duration::ZERO, false), "{time:?}");
+        goes.send(()).unwrap();
+        let_go.recv().unwrap();
+        assert!(matches!(stuck.memory.lock("1-1"), Ok(Lock::Held(_))), "{time:?}");
+    }
+}
+
+/// A heartbeat on another thread locks the area again after its lock was lost. The end of the session then keeps the area
+/// with that lock, also while the heartbeat still waits for the store. When the answer takes too long, the area stays
+/// the session's too, and the next copies go there.
+#[test]
+fn the_end_of_the_session_keeps_the_area_that_a_heartbeat_locks() {
+    // (what the heartbeat waits for, the time that the end of the session has, its copies are complete)
+    for (call, mut left, complete) in [(None, LONG, true), (Some(Call::Claimed), LONG, true), (Some(Call::Hold), SHORT, false)] {
+        let (store, began, _) = Stuck::new();
+        store.folder.store(true, Ordering::SeqCst);
+        let mut s = app(&store);
+        document(&mut s, 1);
+        save_within(&mut s, &mut { LONG }).unwrap();
+        let area = s.recovery.own.as_ref().unwrap().area.clone();
+        store.lost.store(true, Ordering::SeqCst);
+        let (_, again) = heartbeat_work(&mut s).unwrap().run().finish(&mut s);
+        assert!(again && s.recovery.own.as_ref().unwrap().hold.is_none(), "{call:?}: the lock is lost");
+        store.lost.store(false, Ordering::SeqCst);
+        draw(&mut s);
+
+        store.set(call);
+        let work = heartbeat_work(&mut s).unwrap();
+        let (ends, ended) = channel();
+        let worker = std::thread::spawn(move || ends.send(work.run()).is_ok());
+        let early = if call.is_some() {
+            began.recv().unwrap();
+            None
+        } else {
+            Some(ended.recv().unwrap())
+        };
+        let result = save_within(&mut s, &mut left);
+        assert_eq!((result.is_ok(), &s.recovery.own.as_ref().unwrap().area), (complete, &area), "{call:?}: {result:?}");
+
+        store.set(None);
+        early.unwrap_or_else(|| ended.recv().unwrap()).finish(&mut s);
+        assert!(worker.join().unwrap());
+        let own = s.recovery.own.as_ref().unwrap();
+        assert_eq!((&own.area, own.hold.is_some()), (&area, true), "{call:?}: after the heartbeat");
+        save_within(&mut s, &mut { LONG }).unwrap();
+        assert_eq!((store.copies().len(), store.written().len()), (1, 2), "{call:?}");
+    }
 }
 
 /// With no time left the store is not asked. A limit ends with its work, and one inside another gives the outer one its

@@ -320,6 +320,11 @@ impl FolderStore {
         Self(folder.into())
     }
 
+    /// The open lock file of `hold`, also when it comes from a store with a limit ([`limit::Limited`]).
+    fn lock_file(hold: &Hold) -> Option<&std::fs::File> {
+        limit::given(hold).downcast_ref::<crate::store::LockedFile>().map(crate::store::LockedFile::file)
+    }
+
     /// Is `part` a plain file or folder name (no separators, not hidden)?
     fn plain(part: &str) -> bool {
         !part.starts_with('.') && std::path::Path::new(part).file_name().is_some_and(|f| f == part)
@@ -719,7 +724,7 @@ impl RecoveryStore for FolderStore {
         self.area(area).is_ok_and(|dir| Self::marked(&dir))
     }
     fn still_held(&self, area: &str, hold: &Hold) -> bool {
-        let (Some(file), Ok(dir)) = (hold.downcast_ref::<crate::store::LockedFile>().map(crate::store::LockedFile::file), self.area(area)) else {
+        let (Some(file), Ok(dir)) = (Self::lock_file(hold), self.area(area)) else {
             return false;
         };
         let path = dir.join(LOCK_FILE);
@@ -735,7 +740,7 @@ impl RecoveryStore for FolderStore {
         }
     }
     fn surely_held(&self, area: &str, hold: &Hold) -> bool {
-        let (Some(file), Ok(dir)) = (hold.downcast_ref::<crate::store::LockedFile>().map(crate::store::LockedFile::file), self.area(area)) else {
+        let (Some(file), Ok(dir)) = (Self::lock_file(hold), self.area(area)) else {
             return false;
         };
         Self::still_named(file, &dir.join(LOCK_FILE)) && ownership::lock_matches(&dir, file)
@@ -963,7 +968,8 @@ fn beating(store: &dyn RecoveryStore, area: &str, stale: i64, mine: Option<i64>)
 /// Check that this session's lock still holds its area (stores with locks). The area's lock file,
 /// or the whole area, can be removed while the app runs (by the user, a cleaner, another program),
 /// and then another app can lock the area and offer or delete this session's copies as a crash's.
-/// The area is locked again, made again first if it went (its copies are then written again).
+/// The area is locked again, made again first if it went (its copies are then written again). A lock
+/// that a heartbeat on another thread took again counts as the session's.
 /// When another app holds it now, the session takes a new area, and each copy left in the old one
 /// stays until its document has a copy in the new one. A store that does not answer within the limit
 /// ([`limited`]) leaves the session its area, and the next check locks it again. → the documents whose
@@ -979,7 +985,9 @@ fn keep_hold(s: &mut Session) -> Vec<u64> {
     // removed file this app still has open can keep a new lock file from being made).
     own.hold = None;
     s.recovery.beat.let_go();
-    if let Some(hold) = lock_again(store.as_ref(), &area) {
+    // A heartbeat on another thread may have locked it first.
+    let again = lock_again(store.as_ref(), &area).or_else(|| s.recovery.beat.locked_again(store.as_ref(), &area));
+    if let Some(hold) = again {
         own.hold = Some(hold);
         return repair(s);
     }

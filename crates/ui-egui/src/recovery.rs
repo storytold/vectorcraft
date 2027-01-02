@@ -58,6 +58,8 @@ pub struct Timer {
     discarded: usize,
     /// How long the interface waits for the recovery folder ([`store_wait`]), when a test sets it.
     pub store_wait: Option<Duration>,
+    /// What is left of [`store_wait`] until the end of the next [`frame`]; `None`: all of it.
+    store_left: Option<Duration>,
 }
 
 /// The questions about the linked files of a restored document (by uid): the missing files, then
@@ -76,6 +78,13 @@ const NAMED: usize = 8;
 /// more (`now`: app time in seconds) → in how many seconds they want the next frame (none while Data Recovery is off and
 /// no such work is left).
 pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
+    let next = steps(app, now);
+    app.recovery.store_left = None;
+    next
+}
+
+/// The steps of [`frame`].
+fn steps(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
     // A modal already open at launch (the Safe Mode choice) is answered first.
     if !app.recovery.checked && !app.dialog_has_keys() {
         app.recovery.checked = true;
@@ -125,10 +134,14 @@ pub(crate) fn store_wait(app: &VectorcraftApp) -> Duration {
     app.recovery.store_wait.unwrap_or(Duration::from_secs(if crate::under_test() { 60 } else { 2 }))
 }
 
-/// Does `work`, whose calls to the recovery folder wait for [`store_wait`] at most, all together.
-fn in_time<T>(app: &mut VectorcraftApp, work: impl FnOnce(&mut Session) -> T) -> T {
-    let mut left = store_wait(app);
-    recovery::limited(&mut left, || work(&mut app.session))
+/// Does `work`, whose calls to the recovery folder wait for [`store_wait`] at most, together with those of all the other
+/// work that the same frame does so: the results that arrived ([`background::poll`]) and the steps of [`frame`].
+pub(crate) fn in_time<T>(app: &mut VectorcraftApp, work: impl FnOnce(&mut Session) -> T) -> T {
+    let wait = store_wait(app);
+    let mut left = app.recovery.store_left.map_or(wait, |left| left.min(wait));
+    let done = recovery::limited(&mut left, || work(&mut app.session));
+    app.recovery.store_left = Some(left);
+    done
 }
 
 /// Removes this app's copies as it closes with nothing unsaved ([`recovery::forget_all`]).

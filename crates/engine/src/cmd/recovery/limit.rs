@@ -5,11 +5,12 @@
 //! own, and the caller waits for the time that is left at most. After one call without an answer no time is left, and
 //! every later one fails at once. Outside, and on any other thread, the calls go straight to the store.
 //!
-//! A call that was given up can still end later. What it got goes then, so a lock that comes too late is let go.
+//! A call that was given up can still end later. What it got goes then, so a lock that comes too late is let go. Letting
+//! a lock go counts as a call.
 
 use std::cell::Cell;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use super::kept::within;
 use super::{AfterUnlock, Hold, Lock, RecoveryStore};
@@ -51,6 +52,45 @@ fn answered<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> Opt
     let answer = within(&mut left, move || Some(scope.run(call)));
     LEFT.set(Some(if answer.is_some() { left } else { Duration::ZERO }));
     answer
+}
+
+/// How long [`wait_while`] waits at most outside [`limited`].
+const OTHER_THREAD_WAIT: Duration = Duration::from_secs(2);
+
+/// Waits for `changed` while `waits` holds for the value of `state`, for the time that is left at most, or for
+/// [`OTHER_THREAD_WAIT`] without a limit → the value then.
+pub(super) fn wait_while<'a, T>(changed: &Condvar, state: MutexGuard<'a, T>, waits: impl FnMut(&mut T) -> bool) -> MutexGuard<'a, T> {
+    let left = LEFT.get();
+    let asked = Instant::now();
+    let (state, waited) = changed.wait_timeout_while(state, left.unwrap_or(OTHER_THREAD_WAIT), waits).unwrap_or_else(PoisonError::into_inner);
+    LEFT.set(left.map(|left| if waited.timed_out() { Duration::ZERO } else { left.saturating_sub(asked.elapsed()) }));
+    state
+}
+
+/// A hold that [`Limited`] got from its store. Letting it go can wait for the store too, and keeps to the same limit.
+struct LimitedHold(Option<Hold>);
+
+impl LimitedHold {
+    fn around(hold: Hold) -> Hold {
+        Arc::new(Self(Some(hold)))
+    }
+}
+
+impl Drop for LimitedHold {
+    fn drop(&mut self) {
+        let Some(hold) = self.0.take() else { return };
+        if gave_up() {
+            // Nobody waits for it. A thread that can't start lets it go here.
+            let _ = std::thread::Builder::new().name("vectorcraft-recovery-hold".into()).spawn(move || drop(hold));
+        } else {
+            answered(move || drop(hold));
+        }
+    }
+}
+
+/// The hold that the store itself gave for `hold`.
+pub(super) fn given(hold: &Hold) -> &Hold {
+    hold.downcast_ref::<LimitedHold>().and_then(|limited| limited.0.as_ref()).unwrap_or(hold)
 }
 
 /// A store whose calls keep to the limit of [`limited`]. No answer counts as the one that changes nothing: a hold still
@@ -106,18 +146,21 @@ impl RecoveryStore for Limited {
         or_error(self.ask_of(area, |store, area| store.list_area(area)))
     }
     fn lock(&self, area: &str) -> Result<Lock, String> {
-        or_error(self.ask_of(area, |store, area| store.lock(area)))
+        Ok(match or_error(self.ask_of(area, |store, area| store.lock(area)))? {
+            Lock::Held(hold) => Lock::Held(LimitedHold::around(hold)),
+            other => other,
+        })
     }
     fn still_held(&self, area: &str, hold: &Hold) -> bool {
-        let hold = hold.clone();
+        let hold = given(hold).clone();
         self.ask_of(area, move |store, area| store.still_held(area, &hold)).unwrap_or(true)
     }
     fn surely_held(&self, area: &str, hold: &Hold) -> bool {
-        let hold = hold.clone();
+        let hold = given(hold).clone();
         self.ask_of(area, move |store, area| store.surely_held(area, &hold)).unwrap_or(false)
     }
     fn announce(&self, area: &str) -> Option<Hold> {
-        self.ask_of(area, |store, area| store.announce(area)).flatten()
+        self.ask_of(area, |store, area| store.announce(area)).flatten().map(LimitedHold::around)
     }
     fn announced(&self, area: &str) -> Option<bool> {
         self.ask_of(area, |store, area| store.announced(area)).unwrap_or(Some(true))
@@ -138,7 +181,7 @@ impl RecoveryStore for Limited {
         self.ask_of(stem, |store, stem| store.available(stem)).unwrap_or(false)
     }
     fn retire(&self, area: &str, hold: Option<&Hold>) -> Result<Option<AfterUnlock>, String> {
-        let hold = hold.cloned();
+        let hold = hold.map(given).cloned();
         let after_unlock = or_error(self.ask_of(area, move |store, area| store.retire(area, hold.as_ref())))?;
         Ok(after_unlock.map(|finish| Box::new(move || or_error(answered(finish))) as AfterUnlock))
     }

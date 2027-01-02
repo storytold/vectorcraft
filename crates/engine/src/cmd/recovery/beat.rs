@@ -3,10 +3,10 @@
 //! Only the second step waits for the store, so an app can run it on another thread.
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
-use super::{Hold, Own, RecoveryStore, WeakHold, apart, beat, drop_left_done, holds, is_listed, kept, lock_again, move_to, skip_reason, take_area};
-use super::{wanted_marks, write_marks};
+use super::{Hold, Own, RecoveryStore, WeakHold, apart, beat, drop_left_done, holds, is_listed, kept, limit, lock_again, move_to, skip_reason};
+use super::{take_area, wanted_marks, write_marks};
 use crate::Session;
 
 /// How many heartbeats follow each other at most while each says that another one is due at once
@@ -20,12 +20,87 @@ pub(super) struct Beat {
     runs: Weak<()>,
     /// A hold that holds nothing any more. Letting it go can wait for the store, so the next heartbeat does that.
     lost: Option<Hold>,
+    /// The lock that the last heartbeat takes, when the session had none.
+    relock: Option<Arc<Relock>>,
+}
+
+/// A new lock on the session's area, which a heartbeat on another thread takes. The session can need it before that
+/// heartbeat is finished ([`Beat::locked_again`]).
+struct Relock {
+    location: String,
+    area: String,
+    state: Mutex<Relocking>,
+    /// Told when `state` changes.
+    changed: Condvar,
+}
+
+enum Relocking {
+    /// The heartbeat did not ask for the lock yet, or did not get it.
+    No,
+    /// The heartbeat waits for the store's answer. The area can be locked already.
+    Asks,
+    Locked(WeakHold),
+}
+
+impl Relock {
+    fn new(own: &Own) -> Arc<Self> {
+        let (location, area) = (own.store.location(), own.area.clone());
+        Arc::new(Self { location, area, state: Mutex::new(Relocking::No), changed: Condvar::new() })
+    }
+
+    fn state(&self) -> MutexGuard<'_, Relocking> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set(&self, state: Relocking) {
+        *self.state() = state;
+        self.changed.notify_all();
+    }
+
+    /// [`lock_again`] for the heartbeat.
+    fn take(&self, store: &dyn RecoveryStore) -> Option<Hold> {
+        /// Ends the wait of the session, also when the store panics.
+        struct Ends<'a>(&'a Relock);
+        impl Drop for Ends<'_> {
+            fn drop(&mut self) {
+                if matches!(*self.0.state(), Relocking::Asks) {
+                    self.0.set(Relocking::No);
+                }
+            }
+        }
+        self.set(Relocking::Asks);
+        let _ends = Ends(self);
+        let hold = lock_again(store, &self.area)?;
+        self.set(Relocking::Locked(Arc::downgrade(&hold)));
+        Some(hold)
+    }
 }
 
 impl Beat {
     /// Lets go of the hold that is lost.
     pub(super) fn let_go(&mut self) {
         self.lost = None;
+    }
+
+    /// The lock on the session's area `area` of `store` that the heartbeat under way took. While it asks the store for
+    /// the lock, this waits for the answer for a limited time ([`limit::wait_while`]).
+    pub(super) fn locked_again(&mut self, store: &dyn RecoveryStore, area: &str) -> Option<Hold> {
+        if self.runs.strong_count() == 0 {
+            return None;
+        }
+        let relock = self.relock.take_if(|relock| relock.area == area && relock.location == store.location())?;
+        let state = limit::wait_while(&relock.changed, relock.state(), |state| matches!(state, Relocking::Asks));
+        let hold = match &*state {
+            Relocking::Locked(hold) => hold.upgrade(),
+            Relocking::No | Relocking::Asks => None,
+        };
+        let asks = matches!(*state, Relocking::Asks);
+        drop(state);
+        if asks {
+            // The next call of this can get the answer.
+            self.relock = Some(relock);
+        }
+        hold
     }
 }
 
@@ -45,6 +120,8 @@ struct At {
     store: Arc<dyn RecoveryStore>,
     area: String,
     hold: Option<WeakHold>,
+    /// For the new lock, when the session has no hold.
+    relock: Arc<Relock>,
     beats: bool,
     /// The documents' copies, by document uid.
     copies: Vec<(u64, String)>,
@@ -80,6 +157,7 @@ pub fn heartbeat_work(s: &mut Session) -> Option<Heartbeat> {
         store: own.store.clone(),
         area: own.area.clone(),
         hold: own.hold.as_ref().map(Arc::downgrade),
+        relock: Relock::new(own),
         beats: own.beats,
         copies: s.docs.iter().filter_map(|st| Some((st.uid, st.recovery.as_ref()?.file.clone()))).collect(),
         marked: s.recovery.marked.clone(),
@@ -87,6 +165,7 @@ pub fn heartbeat_work(s: &mut Session) -> Option<Heartbeat> {
     });
     let runs = Arc::new(());
     s.recovery.beat.runs = Arc::downgrade(&runs);
+    s.recovery.beat.relock = at.as_ref().filter(|at| at.hold.is_none()).map(|at| at.relock.clone());
     Some(Heartbeat { at, lost: s.recovery.beat.lost.take(), apart: s.recovery.apart.on(), runs })
 }
 
@@ -126,7 +205,7 @@ impl At {
         if hold.is_some() {
             return Found::Lost;
         }
-        match lock_again(store, &self.area) {
+        match self.relock.take(store) {
             Some(hold) => self.tend(Some(&hold), Some(hold.clone())),
             None => Found::Left(take_area(&self.store).ok()),
         }
