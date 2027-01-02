@@ -438,6 +438,8 @@ fn a_batch_checks_a_run_against_the_version_an_earlier_step_installs() {
 /// before the run, which installs the version first. One that it does not take is refused once it is installed.
 #[test]
 fn a_run_is_checked_against_the_version_that_is_still_loading() {
+    // Removing a plug-in from a store records it with the key of the process's key store.
+    vectorcraft_engine::store::grant_keys::keep_grant_keys_in_memory();
     let id = "test.engine.loading.params";
     let (folder, path) = store_with("plugin-loading-params", id);
     std::fs::write(&path, with_parameter(id, "after")).unwrap();
@@ -457,6 +459,8 @@ fn a_run_is_checked_against_the_version_that_is_still_loading() {
 /// Serialization checks the installed exporter's parameters while another plug-in loads.
 #[test]
 fn serialization_checks_the_installed_exporter_during_plugin_loads() {
+    // Removing a plug-in from a store records it with the key of the process's key store.
+    vectorcraft_engine::store::grant_keys::keep_grant_keys_in_memory();
     let loading = "test.engine.loading.serialize";
     let exporter = "test.engine.serialize.params";
     let (folder, _) = store_with("plugin-loading-serialize", loading);

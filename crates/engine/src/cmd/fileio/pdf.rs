@@ -1694,6 +1694,8 @@ fn without_non_printing_in_art<'a>(art: Cow<'a, Document>, areas: &[craft_geom::
     let mut held = Document::new(1.0, 1.0);
     held.layers = file_art;
     held.edit_nodes_where(left_out, as_template);
+    // A file's own template sublayers are emptied as it is read, before its layers are painted.
+    Document::empty_template_sublayers(&mut held.layers);
     let brushes = StoredArt::read_all(&art);
     brushes.mount_as_stored(&mut art);
     art.edit_nodes_where(left_out, as_template);

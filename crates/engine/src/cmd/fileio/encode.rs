@@ -1024,7 +1024,7 @@ fn with_open_parts(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, ent
 
 /// The shortest run of NUL characters that no symbol name of `doc` holds: a symbol's name followed
 /// by it and a suffix is a name that no symbol of `doc` has.
-fn free_separator(doc: &Document) -> String {
+pub(super) fn free_separator(doc: &Document) -> String {
     let longest = |name: &str| name.split(|c| c != '\0').map(str::len).max().unwrap_or(0);
     "\0".repeat(doc.symbols.iter().map(|s| longest(&s.name)).max().unwrap_or(0) + 1)
 }

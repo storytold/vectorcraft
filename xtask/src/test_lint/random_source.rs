@@ -216,7 +216,7 @@ fn statics(m: &[u8], functions: &[Callable]) -> Vec<Callable> {
         let from = skip_ws(m, equals + 1);
         let (_, name) = names(m, (pattern, equals)).find(|(_, name)| *name != b"mut")?;
         let name = String::from_utf8_lossy(name).into_owned();
-        (from < end && end < m.len()).then(|| Callable { name, params: vec![], span: (at, end), body: (from, end), scope: None })
+        (from < end && end < m.len()).then(|| Callable { name, params: vec![], list: (from, from), span: (at, end), body: (from, end), scope: None })
     };
     words(m, b"static", 0, m.len()).into_iter().filter(is_item).filter_map(value).collect()
 }
