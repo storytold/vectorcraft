@@ -1747,6 +1747,31 @@ fn lone_pieces(lines: &[Line], united: &std::collections::HashSet<NodeId>, slack
     lone
 }
 
+/// Adds to the shapes beside each of the `lone` glyphs those next to it on the line that it stands beside in a word, on
+/// either side. `beside` holds the places in `lines` of the lines that stand so beside the one before them
+/// ([`reading::Reading::beside`]).
+fn add_neighbors(lone: &mut std::collections::HashMap<NodeId, Vec<Vec<NodeId>>>, lines: &[Line], beside: &[usize]) {
+    for k in beside {
+        let Some((a, b)) = k.checked_sub(1).and_then(|k| lines.get(k)).zip(lines.get(*k)) else { continue };
+        // The glyphs of both lines in the order they stand in: either line can lie on both sides of the other.
+        let along = |l: &Line| l.matches.iter().zip(&l.pieces).map(|(m, id)| ((m.origin - a.origin).dot(a.dir()), *id)).collect::<Vec<_>>();
+        let of_lines = [along(a), along(b)].into_iter().enumerate();
+        let mut glyphs: Vec<(f64, usize, NodeId)> = of_lines.flat_map(|(line, of)| of.into_iter().map(move |(at, id)| (at, line, id))).collect();
+        glyphs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for pair in glyphs.windows(2) {
+            let [(_, of_left, left), (_, of_right, right)] = pair else { continue };
+            if of_left == of_right {
+                continue;
+            }
+            for (id, neighbor) in [(left, right), (right, left)] {
+                for of_glyph in lone.get_mut(id).into_iter().flatten() {
+                    of_glyph.push(*neighbor);
+                }
+            }
+        }
+    }
+}
+
 /// Takes the lines numbered in `dropped` out of `lines`, their shapes being `unmatched` then.
 fn drop_lines(lines: &mut Vec<Line>, dropped: &std::collections::HashSet<usize>, unmatched: &mut Vec<NodeId>) {
     let mut k = 0;
@@ -3303,10 +3328,10 @@ impl Matched {
         // included, it stays an outline. Selected on its own, it is what was asked for. Lone means
         // alone on its baseline as the outlines lie, before the layout check splits lines (tracking
         // and manual kerning split them glyph by glyph). A near-matched letter of a word is not alone
-        // either when its size and turn together start another line. A letter traced from an image was
-        // asked for with the image, alone on its line or not.
+        // either when its size and turn together start another line, as long as type is made of the word. A
+        // letter traced from an image was asked for with the image, alone on its line or not.
         let mut lone_pieces = lone_pieces(&lines, &united_pieces().map(|pc| pc.id).collect(), united_tolerance);
-        lone_pieces.retain(|id, _| !beside.contains(id));
+        add_neighbors(&mut lone_pieces, &lines, &beside);
         // Each line's tracking is measured with nine layouts at most: the line as read (its
         // characters), its glyphs without and with one space between them (three times its
         // glyphs) and six tracked readings of at most 64 spaces in each gap (390 times its

@@ -29088,8 +29088,10 @@ may start up to 5% of the size away from the baseline at any tolerance. A glyph 
 glyphs before it together, such as the letter after a bullet, is held against the line that it makes with them, and the
 line as it was has to lie within the same limits of it.
 
-When no glyph of that font continues the line, the shape starts a line of its own. The tolerance times one minus the
-cosine of the glyph's turn then takes the place of the differences from the line. A bar, a dot or another shape of one
+When no glyph of that font continues the line, the shape starts a line of its own. A letter of one contour that does so
+next to the line becomes type too when its size and its turn are each within the tolerance of the line, although both
+together are not, and the shape next to it on that line becomes type. To choose the glyph that starts a line, the tolerance times one minus the
+cosine of the glyph's turn takes the place of the differences from the line. A bar, a dot or another shape of one
 contour that fills at least 90% of its convex hull starts a line as an upright glyph before a turned one. Of these
 glyphs, a character without the last of the distances above comes first, then a glyph of the font most shapes match, and
 then the one with the smallest sum. The glyph that lies closest to a shape decides whether the shape is one of these.
@@ -29125,8 +29127,10 @@ and type draws as much of the line there.
 
 Many fonts draw letters of Latin, Greek and Cyrillic alike, such as a, c, e, o, p and x in Latin and Cyrillic. Such a
 letter takes the script of the other letters of its word, or else of its line, when those that only one of the three
-scripts has are all of one script. One Greek letter alone does not decide it, so ΔT keeps its Latin T. This holds for
-exact matches too. Of several characters that fit a shape equally well, Retype takes the one with the lowest code point,
+scripts has are all of one script. Within a word, the letters between two signs or digits are looked at first, so both
+sides of a slash can have a script of their own. One Greek letter alone does not decide it, so ΔT keeps its Latin T. A rare letter
+counts as the common one drawn like it: a shape that fits both a small capital B (U+0299) and the Cyrillic ve shows a
+Cyrillic word. A micro sign becomes a mu in a Greek word. These rules hold for exact matches too. Of several characters that fit a shape equally well, Retype takes the one with the lowest code point,
 and a Han character before the radical or the compatibility ideograph that is drawn like it.
 
 When outlines and letters traced from an image are matched against one index, the outlines take at most half of its
@@ -29306,7 +29310,7 @@ matched whole with `tolerance` (default 0.03 for an image's letters, while outli
 exact default), the same up to uniform scale, rotation and move, as outlines are. It takes the glyphs near matching
 finds within the tolerance (within the limits above), even when one glyph fits exactly, and the glyphs around it decide
 which it is, by the rules for near-matched shapes above. A glyph must also paint the area the letter's ink paints under the even-odd rule, checked at twice the
-letter's leftover distance from the glyph (at most the tolerance), so a glyph that would fill a white counter is not
+letter's leftover distance from the glyph in the first turn it fits, an upright one before others (at most the tolerance), so a glyph that would fill a white counter is not
 taken. Letters that the fonts compared first do not match are compared with the other loaded fonts, 96 at a time. The
 letters no loaded font matches are then looked for in the installed fonts that are not loaded yet (see Retype installed
 fonts). Families named in `fonts` can be loaded on demand and used for image letters.
@@ -30992,7 +30996,7 @@ one line as long as each one starts after the one before it. Negative tracking i
 uses the Normal blend mode, has a solid fill or none and has no stroke; other tightly spaced lines split into one object
 per glyph. Some fonts draw two signs alike and set them in different places, as Inter does with the hyphen (U+2010) and
 the hyphen-minus. Where type stops drawing a line in place, Retype tries the other signs that the shape there or the one
-before it fits, and keeps one that puts the glyph after it in place too. A whole-number tracking that draws the line as
+before it fits, and keeps one that puts the glyph after it in place too. Up to 16 such signs in a row change together. A whole-number tracking that draws the line as
 well comes first. A line splits where its type still stops drawing the outlines in place, and the glyphs after the split take the
 tracking their own gaps give. These rules are VectorCraft's own. Each entry of the result's `fonts` list has
 `tracking`.

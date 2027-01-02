@@ -33,6 +33,10 @@ const MAX_OTHER_FACES: usize = 4;
 /// come with the app a bar fits up to 26 glyphs of one font, and a dot up to 17.
 const MAX_FACE_CANDIDATES: usize = 64;
 
+/// How many ways to read the first shapes of a line are kept for the size, turn and baseline of their lines
+/// ([`Choice::ways_on`]).
+const MAX_WAYS: usize = 16;
+
 /// How much closer a letter fits a font than the first of its fonts by the votes before bars and dots are read
 /// with it in that font ([`Compared::is_read_in`]), as a share of the tolerance.
 const CLOSER_FIT: f64 = 0.075;
@@ -97,7 +101,7 @@ impl Scripts {
         let only = |matches: &Vec<GlyphMatch>| {
             let first = matches.first()?.ch.script();
             let named = !matches!(first, Script::Latin | Script::Common | Script::Inherited | Script::Unknown);
-            (named && matches.iter().all(|m| m.ch.script() == first) && !is_solid(matches)).then_some(first)
+            (named && matches.iter().all(|m| m.ch.script() == first && !is_combining_mark(m.ch)) && !is_solid(matches)).then_some(first)
         };
         Scripts(found.iter().flatten().filter_map(only).collect())
     }
@@ -128,10 +132,10 @@ pub(super) struct Choice<'a> {
 }
 
 impl Choice<'_> {
-    /// How far glyph `m` is from starting a line, as the sum of the squared distances: what its fit
-    /// leaves over, its rareness, and a turn from upright.
+    /// How far glyph `m` in its own pose is from starting a line, as the sum of the squared distances: what its
+    /// fit leaves over, its rareness, and a turn from upright.
     fn start_cost(&self, m: &GlyphMatch, slack: f64) -> f64 {
-        sum_of_squares([m.residual, self.scripts.distance(m.ch, slack), slack * (1.0 - m.angle.cos())])
+        sum_of_squares([m.pose_residual, self.scripts.distance(m.ch, slack), slack * (1.0 - m.angle.cos())])
     }
 
     /// The same for glyph `m` on `line`, which another glyph starts: its differences from the line's size,
@@ -139,7 +143,7 @@ impl Choice<'_> {
     fn next_cost(&self, line: &Track, m: &GlyphMatch) -> f64 {
         let above = (m.origin - line.origin).cross(line.dir) / line.size;
         let (size, turn) = (m.scale / line.scale - 1.0, angle_apart(m.angle, line.angle));
-        sum_of_squares([m.residual, self.scripts.distance(m.ch, line.slack), size, turn, above])
+        sum_of_squares([m.pose_residual, self.scripts.distance(m.ch, line.slack), size, turn, above])
     }
 
     /// Of `poses`, the closest one that continues `line`.
@@ -152,42 +156,57 @@ impl Choice<'_> {
     /// [`Fit`] does. The turn of its first glyph is at most `slack` from `turn` when one is given.
     fn closest_line<'m>(&self, shapes: &'m [Posed], turn: Option<f64>, slack: f64) -> Option<Vec<&'m GlyphMatch>> {
         let (first, rest) = shapes.split_first()?;
-        let mut closest: Option<Way> = None;
+        let mut closest: Option<(f64, Vec<&GlyphMatch>)> = None;
         let starts = |m: &&GlyphMatch| !is_combining_mark(m.ch) && turn.is_none_or(|turn| angle_apart(m.angle, turn) <= slack);
         for m in first.poses.iter().filter(starts) {
-            let least = closest.as_ref().map_or(f64::INFINITY, |way| way.cost);
+            let least = closest.as_ref().map_or(f64::INFINITY, |(cost, _)| *cost);
             let cost = self.start_cost(m, slack);
-            let Some(line) = (cost < least).then(|| Track::new(m, slack)) else { continue };
-            let start = Way { glyphs: vec![m], cost, line };
-            let ways = shapes.iter().zip(rest).try_fold(vec![start], |ways, (last, next)| {
-                let next = self.ways_on(&ways, last, next, least);
-                (!next.is_empty()).then_some(next)
-            });
-            closest = ways.and_then(|ways| ways.into_iter().next()).or(closest);
+            if cost >= least {
+                continue;
+            }
+            // The ways to read the shapes up to each one.
+            let mut steps = vec![vec![Way { glyph: m, before: 0, cost, line: Track::new(m, slack) }]];
+            for (last, next) in shapes.iter().zip(rest) {
+                let ways = steps.last().map(|ways| self.ways_on(ways, last, next, least)).unwrap_or_default();
+                if ways.is_empty() {
+                    break;
+                }
+                steps.push(ways);
+            }
+            if steps.len() == shapes.len()
+                && let Some(way) = steps.last().and_then(|ways| ways.first())
+            {
+                closest = Some((way.cost, cheapest_glyphs(&steps)));
+            }
         }
-        closest.map(|way| way.glyphs)
+        closest.map(|(_, glyphs)| glyphs)
     }
 
     /// The ways to go on from `ways`, which end with shape `last`, with a pose of shape `next`, which cost
-    /// less than `least`. The cheapest way comes first. A dearer one is kept only when the glyph after it can
-    /// start farther back than after every cheaper one.
+    /// less than `least`. The cheapest way comes first. A dearer one is kept when the glyph after it can
+    /// start farther back than after every cheaper one, and up to [`MAX_WAYS`] of them when their lines differ
+    /// in size, turn or baseline from those of the cheaper ones.
     fn ways_on<'m>(&self, ways: &[Way<'m>], last: &Posed, next: &'m Posed, least: f64) -> Vec<Way<'m>> {
-        let next = next.poses.iter().filter_map(|m| {
-            let goes_on = |way: &&Way| way.line.takes(m) && (is_combining_mark(m.ch) || next.is_past(last, &way.line));
-            let before = ways.iter().filter(goes_on).map(|way| (way.cost + self.next_cost(&way.line, m), way));
-            let (cost, before) = before.min_by(|a, b| a.0.total_cmp(&b.0))?;
-            (cost < least).then(|| (cost, before.line.after(m), before, m))
+        let next = next.poses.iter().flat_map(|m| {
+            let goes_on = move |way: &Way| way.line.takes(m) && (is_combining_mark(m.ch) || next.is_past(last, &way.line));
+            ways.iter().enumerate().filter_map(move |(before, way)| {
+                let cost = goes_on(way).then(|| way.cost + self.next_cost(&way.line, m)).filter(|cost| *cost < least)?;
+                Some(Way { glyph: m, before, cost, line: way.line.after(m) })
+            })
         });
-        let mut next: Vec<_> = next.collect();
-        next.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut next: Vec<Way> = next.collect();
+        next.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+        let mut kept: Vec<Way> = vec![];
         let mut back = f64::INFINITY;
-        next.retain(|(_, line, ..)| {
-            let earliest = line.earliest();
-            let farther_back = earliest < back;
-            back = back.min(earliest);
-            farther_back
-        });
-        next.into_iter().map(|(cost, line, before, m)| Way { glyphs: before.glyphs.iter().copied().chain([m]).collect(), cost, line }).collect()
+        for way in next {
+            let earliest = way.line.earliest();
+            let differs = || kept.len() < MAX_WAYS && !kept.iter().any(|k| k.line.earliest() <= earliest && k.line.lies_like(&way.line));
+            if earliest < back || differs() {
+                back = back.min(earliest);
+                kept.push(way);
+            }
+        }
+        kept
     }
 
     /// The glyph of `matches` that shape `part` is at the start of a line: none when it matches only
@@ -214,10 +233,25 @@ fn sum_of_squares<const N: usize>(distances: [f64; N]) -> f64 {
     distances.iter().map(|d| d * d).sum()
 }
 
+/// The glyph of each shape on the first way of the last of `steps`, which holds the ways up to each shape.
+fn cheapest_glyphs<'m>(steps: &[Vec<Way<'m>>]) -> Vec<&'m GlyphMatch> {
+    let mut at = 0;
+    let back = steps.iter().rev().filter_map(|ways| {
+        let way = ways.get(at)?;
+        at = way.before;
+        Some(way.glyph)
+    });
+    let mut glyphs: Vec<_> = back.collect();
+    glyphs.reverse();
+    glyphs
+}
+
 /// A way to read the first shapes of a line.
 struct Way<'m> {
-    /// The glyph of each shape.
-    glyphs: Vec<&'m GlyphMatch>,
+    /// The glyph of the last of these shapes.
+    glyph: &'m GlyphMatch,
+    /// The place of the way that it goes on from, among those up to the shape before.
+    before: usize,
     /// The sum of the costs of the glyphs ([`Choice::start_cost`], [`Choice::next_cost`]).
     cost: f64,
     /// The line of the glyphs.
@@ -381,9 +415,11 @@ pub(super) struct Reading<'a> {
     pub(super) lines: Vec<Line>,
     /// The shapes of each of `lines`, one for each glyph.
     parts: Vec<Vec<Part<'a>>>,
-    /// The shapes that stand beside each other as the letters of one word do ([`Line::beside`]), although the
-    /// second one started a line: its size, turn and place together are too far from those of the line before it.
-    pub(super) beside: HashSet<NodeId>,
+    /// The places in `lines` of those that stand beside the line before them as the letters of one word do
+    /// ([`Line::beside`]), although their first shape started a line.
+    pub(super) beside: Vec<usize>,
+    /// Did the last line start right after the line before it, and not both with an exact match?
+    follows: bool,
     /// The shapes that become no glyph of a line.
     pub(super) unmatched: Vec<NodeId>,
     /// Did a lack of comparisons keep a shape off a line, or from starting one in the font most letters fit?
@@ -421,6 +457,7 @@ impl<'a> Reading<'a> {
     pub(super) fn end_line(&mut self) {
         self.turn_back();
         self.held.settle();
+        self.complete();
         self.open = false;
     }
 
@@ -439,17 +476,31 @@ impl<'a> Reading<'a> {
         kept_off
     }
 
+    /// No shape joins the last line after this: keeps it in [`Self::beside`] when it stands so.
+    fn complete(&mut self) {
+        if std::mem::take(&mut self.follows)
+            && let [before @ .., last, next] = self.lines.as_slice()
+            && self.beside.last() != Some(&(before.len() + 1))
+            && last.beside(next, next.slack)
+        {
+            self.beside.push(before.len() + 1);
+        }
+    }
+
     /// Starts a line with shape `first`. No line starts with a combining mark, so a shape that matches
     /// nothing else stays an outline (a shape of several glyphs then is not whole type, see
     /// [`super::partial_lines`]), and the shape after it starts the next line.
     fn start(&mut self, first: Compared<'a>) {
+        self.complete();
         let part = first.part;
         let line = self.held.start(first);
         self.truncated |= part.starts_cut_short(line.as_ref());
-        if let Some((last, next)) = self.lines.last().filter(|_| self.open).zip(line.as_ref())
-            && last.beside(next, part.slack)
-        {
-            self.beside.extend(last.pieces.last().copied().into_iter().chain([part.pc.id]));
+        // The tolerance does not hold between two exact matches ([`Track::holds`]).
+        let before = self.lines.last().filter(|_| self.open).zip(line.as_ref());
+        self.follows = before.is_some_and(|(last, next)| !(last.fit.exact && next.fit.exact));
+        // The first glyph can stand beside a shape that the line then goes on past.
+        if self.follows && before.is_some_and(|(last, next)| last.beside(next, part.slack)) {
+            self.beside.push(self.lines.len());
         }
         self.open = line.is_some();
         match line {
@@ -482,6 +533,8 @@ impl<'a> Reading<'a> {
         }
         self.lines.pop();
         self.parts.pop();
+        self.beside.retain(|k| *k < self.lines.len());
+        self.follows = false;
         self.open = false;
         for next in std::mem::take(&mut self.held.parts) {
             if let Some(first) = self.join(next, true) {
@@ -879,6 +932,14 @@ impl Track {
         let turn = angle_apart(self.angle, line.angle);
         let height = (self.origin - line.origin).cross(line.dir).abs();
         line.holds(m) && height <= line.size * line.height_limit() && line.change(self.scale, turn) <= self.slack + 1e-9
+    }
+
+    /// Has the line the size, turn and baseline of `other`, which starts at the same place, but for a tenth of the
+    /// tolerance?
+    fn lies_like(&self, other: &Track) -> bool {
+        let limit = self.slack * 0.1 + 1e-9;
+        let height = (other.origin - self.origin).cross(self.dir).abs();
+        height <= self.size * limit && self.change(other.scale, angle_apart(other.angle, self.angle)) <= limit
     }
 
     /// How far off the baseline a glyph may start, in ems.

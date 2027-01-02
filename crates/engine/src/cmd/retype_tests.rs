@@ -393,6 +393,9 @@ fn a_hyphen_drawn_like_the_hyphen_minus_keeps_its_line_whole() {
         ("a\u{2010}bc", 0.0),
         ("\u{2010}bc", 0.0),
         ("well\u{2010}known, and so\u{2010}so", 0.0),
+        ("a\u{2010}\u{2010}b", 0.0),
+        ("so\u{2010}\u{2010}\u{2010}on", 0.0),
+        ("a\u{201A}\u{2010}b", 0.0),
         ("end\u{2010}", 0.0),
         ("a \u{2010} b", 0.0),
         ("one\u{2010}two", 100.0),
@@ -420,6 +423,9 @@ fn letters_drawn_alike_take_the_script_of_the_letters_beside_them() {
         "5 \u{B5}m",
         // Latin words beside a Cyrillic one, and a Greek letter that is a sign.
         "\u{416}\u{443}\u{43A} Wolf",
+        "\u{416}\u{443}\u{43A}/Wolf",
+        // The Coca has only letters that Cyrillic has too, and the word it is in is Latin.
+        "\u{42D}\u{442}\u{43E} Coca-Cola",
         "\u{394}T = 5",
         "Toxic",
     ] {

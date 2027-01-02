@@ -17,6 +17,9 @@ type Signs = HashMap<PartKey, Vec<GlyphMatch>>;
 /// The most signs tried for one shape.
 const MAX_TRIES: usize = 4;
 
+/// The most signs in a row that change together.
+const MAX_RUN: usize = 16;
+
 /// How many glyphs are laid out to try other signs on `lines`, at most.
 pub(super) fn budget(lines: &[Line]) -> usize {
     lines.iter().map(|l| l.matches.len()).sum::<usize>().saturating_mul(16).saturating_add(256)
@@ -55,27 +58,66 @@ pub(super) fn go_on(l: &mut Line, e: usize, mut miss: Option<usize>, signs: &Sig
 }
 
 /// Line `l` with another sign as glyph `k`, the first of its first `e` glyphs that type does not draw in place, or as the
-/// glyph before it, and the first of the `e` glyphs that type does not draw in place then, if any. Type has to draw the
-/// glyph after the sign in place too, and two gaps at least: one gap alone can be letter spacing or a kerned pair.
+/// glyph before it, and the first of the `e` glyphs that type does not draw in place then, if any.
 fn with_other_sign(l: &Line, e: usize, k: usize, signs: &Signs, system_layout: bool, budget: &mut usize) -> Option<(Line, Option<usize>)> {
-    let n = l.matches.len();
     [Some(k), k.checked_sub(1)].into_iter().flatten().find_map(|at| {
-        let (id, m) = (l.pieces.get(at)?, l.matches.get(at)?);
-        let others = signs.get(&part_key(*id, m))?;
-        // How many glyphs type has to draw: up to the one after the sign, and three at least.
-        let drawn = if at + 1 == n { n.max(3) } else { (at + 2).max(3) };
-        if drawn > n {
-            return None;
-        }
-        let laid_out = e.max(drawn);
-        closest_first(l, at, others).into_iter().take(MAX_TRIES).find_map(|o| {
-            *budget = budget.checked_sub(laid_out)?;
-            let line = with_sign(l, at, o);
-            let part = line.window(laid_out)?;
-            let next = part.first_mismatch(&part.probe(system_layout));
-            (next.unwrap_or(laid_out) >= drawn).then(|| (line, next.filter(|k| *k < e)))
-        })
+        let others = signs_at(l, at, signs)?;
+        closest_first(l, at, others).into_iter().take(MAX_TRIES).find_map(|o| with_signs_from(l, e, at, o, signs, system_layout, budget))
     })
+}
+
+/// The other signs that glyph `at` of `l` can be.
+fn signs_at<'s>(l: &Line, at: usize, signs: &'s Signs) -> Option<&'s Vec<GlyphMatch>> {
+    signs.get(&part_key(*l.pieces.get(at)?, l.matches.get(at)?))
+}
+
+/// Line `l` with `sign` as its glyph `at`, and the first of its first `e` glyphs that type does not draw in place then, if
+/// any. Type has to draw the glyph after the sign in place too, and two gaps at least: one gap alone can be letter
+/// spacing or a kerned pair. When it stops at the glyph after the sign, that glyph becomes another sign too, the same one
+/// first, so several signs in a row are read.
+fn with_signs_from(
+    l: &Line,
+    e: usize,
+    at: usize,
+    sign: &GlyphMatch,
+    signs: &Signs,
+    system_layout: bool,
+    budget: &mut usize,
+) -> Option<(Line, Option<usize>)> {
+    let n = l.matches.len();
+    // How many glyphs type has to draw when glyph `last` is the last sign: up to the one after it, and three at least.
+    let drawn = |last: usize| (last + 2).min(n).max(3);
+    if drawn(at) > n {
+        return None;
+    }
+    let mut miss_of = |line: &Line, last: usize| -> Option<Option<usize>> {
+        let laid_out = e.max(drawn(last));
+        *budget = budget.checked_sub(laid_out)?;
+        let part = line.window(laid_out)?;
+        Some(part.first_mismatch(&part.probe(system_layout)))
+    };
+    let (line, next) = check_sign(with_sign(l, at, sign), at, MAX_RUN, signs, &drawn, &mut miss_of)?;
+    Some((line, next.filter(|k| *k < e)))
+}
+
+/// `line`, whose glyph `last` was just set to another sign, when type draws the glyph after it in place too, and the
+/// first glyph that type does not draw in place then. When that is the glyph after the sign, each other sign that it can
+/// be is tried the same way, for a row of `room` changed signs at most.
+fn check_sign(
+    line: Line,
+    last: usize,
+    room: usize,
+    signs: &Signs,
+    drawn: &impl Fn(usize) -> usize,
+    miss_of: &mut impl FnMut(&Line, usize) -> Option<Option<usize>>,
+) -> Option<(Line, Option<usize>)> {
+    let next = miss_of(&line, last)?;
+    let Some(after) = next.filter(|k| *k < drawn(last)) else { return Some((line, next)) };
+    let room = room.checked_sub(1).filter(|room| *room > 0 && after == last + 1)?;
+    let gid = line.matches.get(last)?.gid;
+    let mut others = closest_first(&line, after, signs_at(&line, after, signs)?);
+    others.sort_by_key(|o| o.gid != gid);
+    others.into_iter().take(MAX_TRIES).find_map(|o| check_sign(with_sign(&line, after, o), after, room, signs, drawn, miss_of))
 }
 
 /// `others`, the signs that glyph `at` of `l` can be, in the order of how far they set the glyphs beside them from where

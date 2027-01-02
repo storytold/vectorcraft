@@ -5,11 +5,13 @@
 //! own.
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::ops::Range;
 use std::sync::Arc;
 
 use kurbo::{PathEl, Point};
 use unicode_script::{Script, UnicodeScript as _};
+use vectorcraft_text::retype::is_combining_mark;
 use vectorcraft_text::{FontDb, FontFace};
 
 use super::{Line, draws_as_far};
@@ -27,7 +29,7 @@ type Forms = [Option<(char, u32)>; 3];
 /// The place in [`SCRIPTS`] of the script of letter `c`.
 fn script_of(c: char) -> Option<usize> {
     let script = c.script();
-    SCRIPTS.iter().position(|s| *s == script).filter(|_| c.is_alphabetic())
+    SCRIPTS.iter().position(|s| *s == script).filter(|_| c.is_alphabetic() && !is_combining_mark(c))
 }
 
 /// Is `c` a letter of a language that most text of its script is in? Only these take the place of another letter: a font
@@ -71,7 +73,8 @@ impl Letter {
 /// The usual letters of a font, those of one outline together.
 struct Alike {
     face: Arc<FontFace>,
-    of: HashMap<Vec<u64>, Forms>,
+    /// By the [key](outline_key) of their outline.
+    of: HashMap<(usize, u64), Forms>,
 }
 
 impl Alike {
@@ -79,7 +82,7 @@ impl Alike {
         let mut alike = Alike { face: face.clone(), of: HashMap::new() };
         for &(c, gid) in face.mapped_chars().iter().filter(|(c, _)| is_usual(*c)) {
             let Some(script) = script_of(c) else { continue };
-            if let Some(form) = alike.of.entry(outline_bits(face, gid)).or_default().get_mut(script) {
+            if let Some(form) = alike.of.entry(outline_key(face, gid)).or_default().get_mut(script) {
                 form.get_or_insert((c, gid));
             }
         }
@@ -92,14 +95,16 @@ impl Alike {
         if own.is_none() && c != MICRO {
             return None;
         }
-        Some(Letter { own, forms: self.of.get(&outline_bits(&self.face, gid)).copied().unwrap_or_default() })
+        Some(Letter { own, forms: self.of.get(&outline_key(&self.face, gid)).copied().unwrap_or_default() })
     }
 }
 
-/// The elements of the outline of glyph `gid` of `face` as numbers: the same for glyphs that are drawn alike.
-fn outline_bits(face: &FontFace, gid: u32) -> Vec<u64> {
-    let mut bits = vec![];
-    for el in FontDb::global().outline_uncached(face, gid).elements() {
+/// How many elements the outline of glyph `gid` of `face` has, and a hash of them: the same for glyphs that are drawn
+/// alike.
+fn outline_key(face: &FontFace, gid: u32) -> (usize, u64) {
+    let outline = FontDb::global().outline_uncached(face, gid);
+    let mut hash = DefaultHasher::new();
+    for el in outline.elements() {
         let (kind, points): (u64, [Option<Point>; 3]) = match *el {
             PathEl::MoveTo(p) => (0, [Some(p), None, None]),
             PathEl::LineTo(p) => (1, [Some(p), None, None]),
@@ -107,11 +112,13 @@ fn outline_bits(face: &FontFace, gid: u32) -> Vec<u64> {
             PathEl::CurveTo(a, b, p) => (3, [Some(a), Some(b), Some(p)]),
             PathEl::ClosePath => (4, [None; 3]),
         };
-        bits.push(kind);
-        // Adding 0 makes one number of 0 and -0.
-        bits.extend(points.iter().flatten().flat_map(|p| [(p.x + 0.0).to_bits(), (p.y + 0.0).to_bits()]));
+        kind.hash(&mut hash);
+        for p in points.iter().flatten() {
+            // Adding 0 makes one number of 0 and -0.
+            [(p.x + 0.0).to_bits(), (p.y + 0.0).to_bits()].hash(&mut hash);
+        }
     }
-    bits
+    (outline.elements().len(), hash.finish())
 }
 
 /// The script that `letters` show: that of those that show one ([`Letter::shows`]), when these are all of one script and
@@ -139,8 +146,24 @@ fn words(text: &str) -> Vec<Range<usize>> {
     ranges.filter(|word| !word.is_empty()).collect()
 }
 
-/// Line `l` with the letters of each word in the script that the word shows, or else the whole line ([`shown`]), when that
-/// changes a letter. A letter that is not drawn alike in that script stays.
+/// The script of each of the glyphs of a word, whose characters are `chars` and whose letters are `letters`: the one that
+/// the letters between two signs or digits show ([`shown`]), as on each side of a slash, or else those between two signs
+/// that are no apostrophes, or else the whole word, or else `of_line`, that of its line. Combining marks are no signs.
+fn scripts_of_word(chars: &[char], letters: &[Option<Letter>], of_line: Option<usize>) -> Vec<Option<usize>> {
+    let of_word = shown(letters).or(of_line);
+    // What the letters of each part show, where the characters that `joins` takes do not end a part.
+    let of_parts = |joins: fn(char) -> bool| -> Vec<Option<usize>> {
+        let glyphs: Vec<(bool, Option<Letter>)> = chars.iter().zip(letters).map(|(c, letter)| (joins(*c) || letter.is_some(), *letter)).collect();
+        let script_of_part = |part: &[(bool, Option<Letter>)]| shown(&part.iter().map(|(_, letter)| *letter).collect::<Vec<_>>());
+        glyphs.chunk_by(|a, b| a.0 == b.0).flat_map(|part| std::iter::repeat_n(script_of_part(part), part.len())).collect()
+    };
+    let between_signs = of_parts(is_combining_mark);
+    let across_apostrophes = of_parts(|c| is_combining_mark(c) || matches!(c, '\'' | '\u{2019}' | '\u{2BC}'));
+    between_signs.into_iter().zip(across_apostrophes).map(|(part, longer)| part.or(longer).or(of_word)).collect()
+}
+
+/// Line `l` with each letter in the script of its place in the line ([`scripts_of_word`]), when that changes a letter. A
+/// letter that is not drawn alike in that script stays.
 fn respelled(l: &Line, alike: &Alike) -> Option<Line> {
     let letters: Vec<Option<Letter>> = l.matches.iter().map(|m| alike.letter(m.ch, m.gid)).collect();
     let of_line = shown(&letters);
@@ -148,9 +171,10 @@ fn respelled(l: &Line, alike: &Alike) -> Option<Line> {
     let mut changed = false;
     for word in words(&l.text) {
         let (Some(letters), Some(matches)) = (letters.get(word.clone()), line.matches.get_mut(word)) else { return None };
-        let Some(script) = shown(letters).or(of_line) else { continue };
-        for (m, letter) in matches.iter_mut().zip(letters) {
-            if let Some(letter) = letter
+        let chars: Vec<char> = matches.iter().map(|m| m.ch).collect();
+        let scripts = scripts_of_word(&chars, letters, of_line);
+        for ((m, letter), script) in matches.iter_mut().zip(letters).zip(scripts) {
+            if let (Some(letter), Some(script)) = (letter, script)
                 && letter.own != Some(script)
                 && let Some((ch, gid)) = letter.forms.get(script).copied().flatten()
             {
@@ -171,13 +195,10 @@ fn respelled(l: &Line, alike: &Alike) -> Option<Line> {
 /// Sets the letters of `lines` that their font draws alike in several scripts in the script of the letters beside them, on
 /// each line that type draws as much of then.
 pub(super) fn respell(lines: &mut [Line], system_layout: bool) {
-    // Lines of usual Latin letters alone stay as they are, and no font is read for them.
+    // A line of usual Latin letters alone stays as it is, and no font is read for it.
     let may_change = |c: char| script_of(c).is_some_and(|script| script > 0 || !is_usual(c));
-    if !lines.iter().flat_map(|l| &l.matches).any(|m| may_change(m.ch)) {
-        return;
-    }
     let mut faces: HashMap<u32, Alike> = HashMap::new();
-    for l in lines {
+    for l in lines.iter_mut().filter(|l| l.matches.iter().any(|m| may_change(m.ch))) {
         let alike = faces.entry(l.face.id()).or_insert_with(|| Alike::new(&l.face));
         if let Some(line) = respelled(l, alike).filter(|line| draws_as_far(line, l, system_layout)) {
             *l = line;
