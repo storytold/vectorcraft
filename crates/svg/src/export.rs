@@ -13,7 +13,8 @@ use vectorcraft_doc::{
     AppearanceItem, Document, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, SVG_EVENTS, StrokeAlign, StrokeLayer, TextKind, TextObject, Unit,
 };
 use vectorcraft_doc::{CharStyle, ImageBlob, Justify, LinkInfo};
-use vectorcraft_effects::stroke::{self, Written, WrittenShape};
+use vectorcraft_effects::stroke::{self, Written, WrittenShape, note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
+use vectorcraft_render::addons::halftone::{restore_uncut_strokes, uncut_strokes};
 
 use vectorcraft_text::{FontDb, FontFace};
 
@@ -124,23 +125,31 @@ fn export_scoped(
     // hash the result, and replace the placeholder with the computed prefix in a single pass.
     let id_prefix = if unique { UNIQUE_PLACEHOLDER } else { "" };
     let (observe, verified) = images;
-    // Each with the images in it, which are reported once the file is known to be the one to keep.
+    let uncut_before = uncut_strokes();
     let written = |symbols| {
+        restore_uncut_strokes(uncut_before);
         let seen = std::cell::RefCell::new(vec![]);
         let note = |_: &Document, key: &str, image: ImageSource<'_>| seen.borrow_mut().push(SeenImage::of(key, image));
         let noted = observe.map(|_| &note as &ImageSourceObserver<'_>);
-        let (out, ids, end) = write(doc, source, opts, native, id_prefix, (noted, verified), Limits { bytes: limit, symbols });
-        (out, ids, end, seen.take())
+        let limits = Limits { bytes: limit, symbols };
+        let ((out, ids, end), kept_lobes) =
+            without_lobe_fallback(|| with_lobe_fallback(|| write(doc, source, opts, native, id_prefix, (noted, verified), limits)));
+        Attempt { out, ids, end, seen: seen.take(), kept_lobes, uncut_strokes: uncut_strokes() }
     };
-    let (mut out, mut ids, mut end, mut seen) = written(MAX_SYMBOL_NEST);
+    let mut attempt = written(MAX_SYMBOL_NEST);
     // Many nested symbols can take a file past the depth or the number of elements that import reads, with
     // filters, masks and groups in each or several instances in each. Fewer symbols are then written inside
     // one another, if import reads that file.
-    if end.deep_symbols && !end.stopped && crate::import::refused(&out.svg) {
+    if attempt.end.deep_symbols && !attempt.end.stopped && crate::import::refused(&attempt.out.svg) {
         let shallow = written(SHALLOW_SYMBOL_NEST);
-        if !crate::import::refused(&shallow.0.svg) {
-            (out, ids, end, seen) = shallow;
+        if !crate::import::refused(&shallow.out.svg) {
+            attempt = shallow;
         }
+    }
+    let Attempt { mut out, ids, end, seen, kept_lobes, uncut_strokes } = attempt;
+    restore_uncut_strokes(uncut_strokes);
+    if kept_lobes {
+        note_lobe_fallback();
     }
     if let Some(observe) = observe {
         for image in &seen {
@@ -249,6 +258,18 @@ fn physical_num(v: f64) -> String {
     let leading_zeros = (-v.log10().floor() as i32).max(0);
     let decimals = (leading_zeros + 3).max(3);
     if decimals > 14 { format!("{v:e}") } else { fmt_num(v, decimals as u8) }
+}
+
+/// A file that [`write`] made, with what it reports. That is passed on only for the file that is kept.
+struct Attempt {
+    out: Output,
+    ids: HashMap<NodeId, String>,
+    end: End,
+    seen: Vec<SeenImage>,
+    /// Whether an outline in it kept its lobes ([`note_lobe_fallback`]).
+    kept_lobes: bool,
+    /// The count of [`uncut_strokes`] after it.
+    uncut_strokes: u64,
 }
 
 /// An image that [`write`] put in a file, for the [`ImageSourceObserver`].
@@ -397,7 +418,7 @@ fn write(
         symbol_lookup: doc.symbol_boxes().with_brush_check(vectorcraft_brush::is_brush).with_drawn_tiles(vectorcraft_brush::drawn_tile),
         symbol_nest: 0,
         max_symbol_nest: limits.symbols,
-        deep_symbols: false,
+        symbol_reach: 0,
         art_cut: false,
         cut_symbols: 0,
         symbol_nodes: 0,
@@ -573,7 +594,7 @@ fn write(
     out.push_str(nl);
     w.warn_converted_colors();
     let output = Output { svg: out, linked: w.linked, warnings: w.warnings, setting_notes: w.setting_notes, written_type: w.written_type, encoding };
-    (output, w.names, End { stopped: w.stopped, deep_symbols: w.deep_symbols })
+    (output, w.names, End { stopped: w.stopped, deep_symbols: w.symbol_reach > SHALLOW_SYMBOL_NEST })
 }
 
 /// A colorized image's pixels as written: the image's key and size, the color when it is in the
@@ -1027,8 +1048,9 @@ struct Writer<'a> {
     symbol_nest: u32,
     /// The most that `symbol_nest` may be for an instance to be written ([`Limits::symbols`]).
     max_symbol_nest: u32,
-    /// Whether an instance was written past [`SHALLOW_SYMBOL_NEST`].
-    deep_symbols: bool,
+    /// The most symbols that an instance written so far is in, those in the definitions it shares
+    /// included. Within a symbol definition being written, the most in it.
+    symbol_reach: u32,
     /// Whether art in the symbol definition being written was left out because symbols or inline graphics
     /// were nested too deep there.
     art_cut: bool,

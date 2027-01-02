@@ -72,6 +72,8 @@ struct WrittenSymbol {
     /// Where the def lacks art that was nested too deep ([`Writer::art_cut`]): how many symbols and
     /// inline graphics it was written in.
     cut_at: Option<(u32, u32)>,
+    /// How many levels of instances are in the def, in one another and through the defs they share.
+    symbol_levels: u32,
 }
 
 impl WrittenSymbol {
@@ -351,9 +353,9 @@ pub(super) const MAX_INLINE_NEST: u32 = 8;
 /// bent image ([`holds_warp_pieces`]). Further sizes and turns use the symbol's regular def.
 const MAX_PLACED_SYMBOLS: u32 = 256;
 
-/// How many symbol defs without their most deeply nested art an export writes before instances that are
-/// less deep share them ([`WrittenSymbol::holds_art`]).
-const MAX_CUT_SYMBOLS: u32 = 256;
+/// How many symbol defs without their most deeply nested art an export writes before instances at any
+/// depth share them ([`WrittenSymbol::holds_art`]).
+const MAX_CUT_SYMBOLS: u32 = 512;
 
 /// How much text (in bytes) copies of symbol art add to one file before no more are started, as
 /// much as an EPS file may hold: each instance that can't share a definition writes its symbol's
@@ -4363,7 +4365,7 @@ impl Writer<'_> {
                     self.art_cut = true;
                     return;
                 }
-                self.deep_symbols |= self.symbol_nest > SHALLOW_SYMBOL_NEST;
+                self.symbol_reach = self.symbol_reach.max(self.symbol_nest);
                 // Whether the symbol's art has nothing below it.
                 let isolated = isolated || n.isolate || self.over_nothing();
                 'instance_art: {
@@ -4628,12 +4630,15 @@ impl Writer<'_> {
         let in_link = self.links.open.is_some();
         let in_mask = self.canvas_space.in_mask;
         let (symbols, inlines) = (self.symbol_nest, self.inline_nest);
-        let any_art = self.cut_symbols >= MAX_CUT_SYMBOLS;
-        let serves = |w: &WrittenSymbol| w.serves(nest, in_link, in_mask) && (any_art || w.holds_art(symbols, inlines));
+        let most = self.max_symbol_nest;
+        let any_art = self.cut_symbols >= MAX_CUT_SYMBOLS || !text_left;
+        let holds_art = |w: &WrittenSymbol| symbols + w.symbol_levels <= most && w.holds_art(symbols, inlines);
+        let serves = |w: &WrittenSymbol| w.serves(nest, in_link, in_mask) && (any_art || holds_art(w));
         // A `<use>` that would take the placed 9-slice art past `MAX_SYMBOL_NODES` gives way to
         // the instance's own art, which leaves out the instances that don't fit.
         if let Some(written) = written_symbol(defs, variant, &sizes, text_left, serves) {
             self.art_cut |= written.cut_at.is_some();
+            self.symbol_reach = self.symbol_reach.max(symbols + written.symbol_levels);
             self.canvas_space.images.count(&written.sampled);
             let other_size = !written.sampled.serves(&sizes);
             let nodes = written.nodes;
@@ -4713,10 +4718,13 @@ impl Writer<'_> {
         let reach = std::mem::replace(&mut self.pattern_reach, self.pattern_nest);
         let enclosing_links = self.links.found.take();
         let enclosing_cut = std::mem::take(&mut self.art_cut);
+        let enclosing_reach = std::mem::replace(&mut self.symbol_reach, symbols);
         let art = self.shared_art(&id, isolated, |w| w.detached(3, |w| w.node(painted.as_ref().unwrap_or(&base))));
         let cut_at = self.art_cut.then_some((symbols, inlines));
         self.cut_symbols += u32::from(self.art_cut);
         self.art_cut |= enclosing_cut;
+        let symbol_levels = self.symbol_reach - symbols;
+        self.symbol_reach = self.symbol_reach.max(enclosing_reach);
         let nesting = PatternNesting { at: self.pattern_nest, levels: self.pattern_reach - self.pattern_nest };
         self.pattern_reach = self.pattern_reach.max(reach);
         let links = std::mem::replace(&mut self.links.found, enclosing_links);
@@ -4755,7 +4763,20 @@ impl Writer<'_> {
             let in_mask = (self.canvas_space.mask_images > mask_images).then_some(in_mask);
             let sampled = self.canvas_space.images.sampled_since(images, &sizes);
             let id = id.clone();
-            defs[variant].push(WrittenSymbol { id, filter_dependent, nodes, nesting, in_link, links, sampled, in_mask, copies, masks, cut_at });
+            defs[variant].push(WrittenSymbol {
+                id,
+                filter_dependent,
+                nodes,
+                nesting,
+                in_link,
+                links,
+                sampled,
+                in_mask,
+                copies,
+                masks,
+                cut_at,
+                symbol_levels,
+            });
         }
         Some((id, own_placement))
     }
@@ -5109,27 +5130,34 @@ mod path_format_tests {
     }
 
     /// Twenty-one nested symbols with two instances of the next one each draw over a million squares, more
-    /// than import reads. The file is then written with fewer symbols inside one another, and opens.
+    /// than import reads. The file is then written with fewer symbols inside one another, and opens, also when
+    /// an instance of each symbol stands on the page, the innermost first, whose definitions the others share.
     #[test]
     fn nested_symbols_with_too_many_objects_are_written_as_deep_as_import_reads() {
-        let mut doc = Document::new(100.0, 100.0);
-        let look = Appearance::basic(Paint::solid(Color::rgb8(18, 171, 52)), Paint::None, 0.0);
-        let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
-        for level in 0..21 {
-            let symbol = format!("Level {level}");
-            doc.symbols.push(vectorcraft_doc::Symbol { name: symbol.clone(), art: std::sync::Arc::new(art), dynamic: false });
-            let two = [0.0, 20.0].map(|x| {
-                let kind = NodeKind::SymbolInstance { symbol: symbol.clone(), xf: Affine::translate((x, 0.0)) };
-                std::sync::Arc::new(Node::new(doc.alloc_id(), kind))
-            });
-            art = Node::group(doc.alloc_id(), two.to_vec());
+        for each_on_page in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let layer = doc.layers[0].id;
+            let look = Appearance::basic(Paint::solid(Color::rgb8(18, 171, 52)), Paint::None, 0.0);
+            let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+            for level in 0..21 {
+                let symbol = format!("Level {level}");
+                doc.symbols.push(vectorcraft_doc::Symbol { name: symbol.clone(), art: std::sync::Arc::new(art), dynamic: false });
+                let mut instance = |x: f64| {
+                    let kind = NodeKind::SymbolInstance { symbol: symbol.clone(), xf: Affine::translate((x, 0.0)) };
+                    Node::new(doc.alloc_id(), kind)
+                };
+                let (two, alone) = ([instance(0.0), instance(20.0)], instance(0.0));
+                if each_on_page {
+                    doc.insert(Some(layer), usize::MAX, alone).unwrap();
+                }
+                art = Node::group(doc.alloc_id(), two.map(std::sync::Arc::new).to_vec());
+            }
+            doc.insert(Some(layer), usize::MAX, art).unwrap();
+            let (svg, warnings) = vectorcraft_doc::depth::with_deep_stack(|| crate::export_with_report(&doc, &crate::ExportOptions::default()));
+            assert_eq!(warnings, [NESTED_SYMBOLS], "each on the page: {each_on_page}");
+            let opened = crate::import_with_report(&svg).map(|_| ()).map_err(|e| e.to_string());
+            assert_eq!(opened, Ok(()), "each on the page: {each_on_page}");
         }
-        let layer = doc.layers[0].id;
-        doc.insert(Some(layer), usize::MAX, art).unwrap();
-        let (svg, warnings) = vectorcraft_doc::depth::with_deep_stack(|| crate::export_with_report(&doc, &crate::ExportOptions::default()));
-        assert_eq!(warnings, [NESTED_SYMBOLS]);
-        let opened = crate::import_with_report(&svg).map(|_| ()).map_err(|e| e.to_string());
-        assert_eq!(opened, Ok(()));
     }
 
     /// A symbol whose art is cut off in the innermost of too many nested symbols is written whole for an
