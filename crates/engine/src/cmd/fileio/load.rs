@@ -2162,10 +2162,24 @@ fn load_through(
         _ => None,
     };
     let pdf = PdfSource { original_len, opened };
-    if read.is_some() || !matches!(format.id, "pdf" | "ai" | "ait") {
-        return loaded(format, source, &reading, read, &raster_inks, fonts_generation, pdf);
+    let mut loaded = if read.is_some() || !matches!(format.id, "pdf" | "ai" | "ait") {
+        loaded(format, source, &reading, read, &raster_inks, fonts_generation, pdf)
+    } else {
+        loaded_noting_inks(format, source, &reading, &raster_inks, fonts_generation, pdf)
+    };
+    // The native reader brings a document within its own canvas.
+    if let Ok(loaded) = &mut loaded
+        && !loaded.restored
+        && !is_native(loaded.format.id)
+    {
+        loaded.warnings.extend(loaded.doc.bring_within_a_canvas());
     }
-    loaded_noting_inks(format, source, &reading, &raster_inks, fonts_generation, pdf)
+    loaded
+}
+
+/// Whether files of `format` hold a native document.
+fn is_native(format: &str) -> bool {
+    matches!(format, "vectorcraft" | "template")
 }
 
 /// The result of parsing a file as PDF.
@@ -4885,7 +4899,7 @@ fn is_loss(note: &str) -> bool {
 /// source they could not fully read, and so must those of a `.ai` file. Every warning of a `.cdr`
 /// drawing or a `.cmx` file names content the import left out or changed. SVG, CAD and metafile
 /// import tell which of their warnings do. Art of a PDF or `.ai` file nested too deep was merged or
-/// left out.
+/// left out. What was removed from a file of another format for lying beyond the canvas is still in it.
 pub(super) fn is_loss_of(format: &str, note: &str) -> bool {
     let program_cut = || {
         matches!(note, EDITING_DAMAGED | EDITING_STALE)
@@ -4894,6 +4908,7 @@ pub(super) fn is_loss_of(format: &str, note: &str) -> bool {
     };
     let too_deep = || note == vectorcraft_doc::depth::merged_note() || note == vectorcraft_doc::depth::symbols_note();
     is_loss(note)
+        || (!is_native(format) && vectorcraft_doc::BeyondCanvas::is_removal(note))
         || match format {
             "cdr" | "cdt" | "cmx" => true,
             "psd" | "psb" => super::psdlayers::is_loss(note),

@@ -3,6 +3,7 @@
 //! check those. Opening it now removes them (or resets the ruler origin) and says so.
 
 use serde_json::{Value, json};
+use vectorcraft_doc::{BeyondCanvas, CanvasKind};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::fileio::{BEYOND_CANVAS, EDITING_LEFT_OUT};
 
@@ -61,12 +62,113 @@ fn an_artboard_a_guide_or_a_ruler_origin_beyond_the_canvas_no_longer_blocks_edit
     }
 }
 
-/// An SVG file of `width` × 100 px with a square at `x`, opened.
+/// An SVG file of `width` × 100 px with a square at `x`, opened and put on the standard canvas.
 fn opened_svg(width: f64, x: f64) -> Session {
-    let svg = format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="100"><rect x="{x}" width="10" height="10"/></svg>"##);
-    let mut s = Session::new();
-    s.execute("document.open", &json!({"name": "wide.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())})).unwrap();
+    let (mut s, _) = opened_drawing(width, &format!(r#"<rect x="{x}" width="10" height="10"/>"#));
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).canvas = CanvasKind::Standard;
     s
+}
+
+/// An SVG file of `width` × 100 px that draws `art`.
+fn drawing(width: f64, art: &str) -> String {
+    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="100">{art}</svg>"#)
+}
+
+/// [`drawing`], opened, with the warnings of the reply.
+fn opened_drawing(width: f64, art: &str) -> (Session, Vec<String>) {
+    let mut s = Session::new();
+    let data = vectorcraft_format::base64_encode(drawing(width, art).as_bytes());
+    let reply = s.execute("document.open", &json!({"name": "wide.svg", "dataBase64": data})).unwrap();
+    (s, canvas_notes(&reply))
+}
+
+/// The warnings of `reply` about the canvas.
+fn canvas_notes(reply: &Value) -> Vec<String> {
+    let warnings = reply["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap());
+    warnings.filter(|w| w.contains("beyond the canvas")).map(String::from).collect()
+}
+
+/// The warning that `n` objects beyond the infinite canvas were removed.
+fn removed(objects: usize) -> Vec<String> {
+    BeyondCanvas { objects, canvas: CanvasKind::Infinite, ..BeyondCanvas::default() }.notes()
+}
+
+/// How many objects the open document has.
+fn objects(s: &Session) -> usize {
+    s.doc().unwrap().doc.layers.iter().filter_map(|layer| layer.children()).map(Vec::len).sum()
+}
+
+const NEAR: &str = r#"<rect x="5" y="5" width="10" height="10"/>"#;
+
+#[test]
+fn an_imported_file_opens_on_the_canvas_that_holds_its_art() {
+    let dir = vectorcraft_testkit::TempDir::new("imported-far");
+    let rows: [(&str, &str, CanvasKind, usize, usize); _] = [
+        ("near", "", CanvasKind::Standard, 1, 0),
+        ("far", r#"<rect x="9000000" width="10" height="10"/>"#, CanvasKind::Infinite, 2, 0),
+        ("background", r#"<rect x="-9000000" y="-9000000" width="18000000" height="18000000"/>"#, CanvasKind::Infinite, 2, 0),
+        ("farthest", r#"<rect x="3000000000" width="10" height="10"/>"#, CanvasKind::Standard, 1, 1),
+    ];
+    for (name, art, canvas, kept, gone) in rows {
+        let (mut s, notes) = opened_drawing(100.0, &format!("{art}{NEAR}"));
+        assert_eq!((objects(&s), s.doc().unwrap().doc.canvas), (kept, canvas), "{name}");
+        assert_eq!(notes, removed(gone), "{name}");
+        // The native file holds the same art.
+        let path = dir.join(format!("{name}.vectorcraft"));
+        assert_canvas_warnings(&s.execute("document.save", &json!({"path": path})).unwrap(), 0);
+        let mut s = Session::new();
+        let reply = s.execute("document.open", &json!({"path": path})).unwrap();
+        assert_eq!((objects(&s), canvas_notes(&reply)), (kept, vec![]), "{name}, saved and opened");
+    }
+}
+
+#[test]
+fn a_background_larger_than_the_standard_canvas_is_exported() {
+    let art = r##"<rect x="-9000000" y="-9000000" width="18000000" height="18000000" fill="#ff0000"/>"##;
+    let (mut s, _) = opened_drawing(100.0, art);
+    let dir = vectorcraft_testkit::TempDir::new("imported-background");
+    let native = dir.join("background.vectorcraft");
+    s.execute("document.save", &json!({"path": native})).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": native})).unwrap();
+    let png = dir.join("background.png");
+    s.execute("document.export", &json!({"path": png, "format": "png"})).unwrap();
+    let image = image::open(&png).unwrap().to_rgba8();
+    let corners = [(0, 0), (image.width() - 1, image.height() - 1)].map(|(x, y)| image.get_pixel(x, y).0);
+    assert_eq!(corners, [[255, 0, 0, 255]; 2]);
+}
+
+#[test]
+fn placed_and_pasted_files_tell_what_they_lose_beyond_the_canvas() {
+    let svg = drawing(100.0, &format!(r#"<rect x="3000000000" width="10" height="10"/>{NEAR}"#));
+    let data = vectorcraft_format::base64_encode(svg.as_bytes());
+    let page = crate::lossy_overwrite::pdf_drawing("10 10 20 20 re f 3000000000 10 1024 20 re f");
+    let calls: [(&str, Value); _] = [
+        ("file.place", json!({"name": "far.svg", "dataBase64": data})),
+        ("file.place", json!({"name": "far.pdf", "dataBase64": vectorcraft_format::base64_encode(page.as_bytes())})),
+        ("clipboard.importSvg", json!({"svg": svg})),
+    ];
+    for (command, params) in calls {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let reply = s.execute(command, &params).unwrap();
+        assert_eq!(canvas_notes(&reply), removed(1), "{command} {}", params["name"]);
+    }
+}
+
+/// The file still has the object, so saving over it asks first.
+#[test]
+fn saving_over_a_file_with_an_object_beyond_the_canvas_asks_first() {
+    let dir = vectorcraft_testkit::TempDir::new("imported-far-overwrite");
+    for (x, asks) in [("9000000", false), ("3000000000", true)] {
+        let path = dir.join(format!("{x}.svg"));
+        std::fs::write(&path, drawing(100.0, &format!(r#"<rect x="{x}" width="10" height="10"/>{NEAR}"#))).unwrap();
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"path": path})).unwrap();
+        let saved = s.execute("document.export", &json!({"path": path, "format": "svg"}));
+        assert_eq!(saved.is_err_and(|e| e.to_string().contains("acknowledgeLoss")), asks, "{x}");
+        s.execute("document.export", &json!({"path": path, "format": "svg", "acknowledgeLoss": true})).unwrap();
+    }
 }
 
 /// A native file is not written when it could not be opened again, and what is at its path stays. An

@@ -136,7 +136,12 @@ fn error_over_itself(folder: &str, name: &str, file: impl AsRef<[u8]>) -> Option
 
 /// A PDF whose page draws a square and, `with_image`, an image whose data is in another file.
 fn pdf(with_image: bool) -> String {
-    let content = if with_image { "10 10 20 20 re f /Im Do" } else { "10 10 20 20 re f" };
+    pdf_drawing(if with_image { "10 10 20 20 re f /Im Do" } else { "10 10 20 20 re f" })
+}
+
+/// A PDF whose 100 × 100 pt page has the content stream `content`, in which `/Im` is an image whose data is
+/// in another file.
+pub fn pdf_drawing(content: &str) -> String {
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),

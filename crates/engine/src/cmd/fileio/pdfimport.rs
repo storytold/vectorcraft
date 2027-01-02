@@ -360,7 +360,14 @@ fn import_error(e: PdfError) -> EngineError {
 /// layer of what it shows, with the same text choice as Open, and the import notes.
 pub fn page_document(bytes: &[u8], page: usize, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
     let _fonts = super::load::own_fonts_only();
-    vectorcraft_pdf::import_with_report(bytes, &page_options(page, o)).map(|r| (r.document, r.warnings)).map_err(import_error)
+    vectorcraft_pdf::import_with_report(bytes, &page_options(page, o)).map(on_a_canvas).map_err(import_error)
+}
+
+/// The document of an imported page, within a canvas, and its notes.
+fn on_a_canvas(read: vectorcraft_pdf::ImportReport) -> (Document, Vec<String>) {
+    let (mut document, mut warnings) = (read.document, read.warnings);
+    warnings.extend(document.bring_within_a_canvas());
+    (document, warnings)
 }
 
 /// [`page_document`] of a file the caller shares, read without a copy of the whole file.
@@ -375,7 +382,7 @@ pub fn shared_page_document(bytes: &Arc<Vec<u8>>, page: usize, o: &LoadOptions) 
 /// [`page_document`] of `opened`, the PDF `bytes` already read.
 pub(crate) fn opened_page_document(bytes: &[u8], opened: &vectorcraft_pdf::Opened, page: usize, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
     let _fonts = super::load::own_fonts_only();
-    vectorcraft_pdf::import_opened(bytes, opened, &page_options(page, o)).map(|r| (r.document, r.warnings)).map_err(import_error)
+    vectorcraft_pdf::import_opened(bytes, opened, &page_options(page, o)).map(on_a_canvas).map_err(import_error)
 }
 
 /// The import options of [`page_document`].

@@ -57,6 +57,11 @@ impl BeyondCanvas {
         removed.into_iter().chain(reset).flatten().map(|note| note.replace("{limit}", &limit)).collect()
     }
 
+    /// Whether `note` is one of [`Self::notes`] about something that was removed.
+    pub fn is_removal(note: &str) -> bool {
+        note.contains(" beyond the canvas (more than ") && [" was removed", " were removed"].iter().any(|end| note.ends_with(end))
+    }
+
     /// The templates of [`Self::notes`] (see [`crate::read_notes::templates`]).
     pub(crate) fn templates() -> Vec<String> {
         let removed = [OBJECTS, ARTBOARDS, GUIDES].map(CountedNote::template);
@@ -321,6 +326,30 @@ impl Document {
         }
         gone
     }
+
+    /// Bring a document imported from another format within a canvas. One that reaches beyond the standard
+    /// canvas gets an infinite canvas. What lies beyond that one too, or is not finite, is removed
+    /// ([`Document::drop_beyond_canvas`]), and a document that fits the canvas it had after that keeps it.
+    /// A document that loses all its artboards gets one around its art. → the warnings for what was removed or
+    /// reset. Run after [`Document::limit_depth`].
+    pub fn bring_within_a_canvas(&mut self) -> Vec<String> {
+        if !self.has_beyond_canvas(CanvasKind::Standard) {
+            return Vec::new();
+        }
+        let canvas = std::mem::replace(&mut self.canvas, CanvasKind::Infinite);
+        let first = self.artboards.first().cloned();
+        let gone = self.drop_beyond_canvas();
+        if let Some(first) = first.filter(|_| self.artboards.is_empty()) {
+            let art = self.art_bounds().filter(|r| self.canvas.contains_rect(*r) && r.width() >= 1.0 && r.height() >= 1.0);
+            let rect = art.unwrap_or(Rect::new(0.0, 0.0, 612.0, 792.0));
+            self.artboards.push(crate::Artboard { id: self.next_artboard_id(), rect, ..first });
+            self.recenter_canvas();
+        }
+        if !self.has_beyond_canvas(CanvasKind::Standard) {
+            self.canvas = canvas;
+        }
+        gone.notes()
+    }
 }
 
 #[cfg(test)]
@@ -386,6 +415,55 @@ mod tests {
         let gone = d.drop_beyond_canvas();
         assert_eq!((gone.objects, gone.artboards, gone.guides, gone.ruler_origin), (1, 1, 2, true));
         assert_eq!(ids(&d), [layer, 10]);
+    }
+
+    #[test]
+    fn an_imported_document_gets_the_canvas_that_holds_it() {
+        let removed = |n: usize| OBJECTS.fill(n).map(|note| note.replace("{limit}", &MAX_COORD_INFINITE.to_string()));
+        let rows: [(&str, Vec<f64>, CanvasKind, usize); _] = [
+            ("within the standard canvas", vec![0.0, MAX_COORD - 10.0], CanvasKind::Standard, 2),
+            ("past the standard canvas", vec![0.0, MAX_COORD], CanvasKind::Infinite, 2),
+            ("at the limit of the infinite canvas", vec![0.0, MAX_COORD_INFINITE - 10.0], CanvasKind::Infinite, 2),
+            ("past the infinite canvas", vec![0.0, MAX_COORD_INFINITE], CanvasKind::Standard, 1),
+            ("not finite", vec![f64::NAN, 0.0, f64::INFINITY], CanvasKind::Standard, 1),
+            ("past both", vec![0.0, 9e6, 1e17], CanvasKind::Infinite, 2),
+        ];
+        for (what, tops, canvas, kept) in rows {
+            let mut d = doc((10..).zip(&tops).map(|(id, y)| rect(id, *y)).collect());
+            let mut same = d.clone();
+            same.canvas = canvas;
+            let notes = d.bring_within_a_canvas();
+            assert_eq!(notes, Vec::from_iter(removed(tops.len() - kept)), "{what}");
+            assert_eq!(notes.iter().filter(|note| BeyondCanvas::is_removal(note)).count(), notes.len(), "{what}");
+            assert_eq!((ids(&d).len(), d.canvas), (kept + 1, canvas), "{what}: the layer and its objects");
+            if kept == tops.len() {
+                assert_eq!(d, same, "{what}: nothing else changes");
+            }
+            assert!(!d.has_beyond_canvas(d.canvas), "{what}");
+        }
+    }
+
+    #[test]
+    fn an_imported_document_keeps_an_artboard() {
+        let far = Rect::new(0.0, 1e17, 100.0, 1e17 + 100.0);
+        let mut d = doc(vec![rect(10, 50.0)]);
+        d.artboards[0].rect = far;
+        d.artboards[0].name = "Plan".into();
+        let removed = d.artboards[0].id;
+        assert_eq!(d.bring_within_a_canvas(), [ARTBOARDS.one.replace("{n}", "1").replace("{limit}", &MAX_COORD_INFINITE.to_string())]);
+        let [board] = d.artboards.as_slice() else { panic!("one artboard") };
+        assert!(board.rect.contains(Point::new(5.0, 55.0)) && board.rect.height() < 100.0, "around the art: {:?}", board.rect);
+        assert_eq!((board.name.as_str(), board.id == removed, d.canvas), ("Plan", false, CanvasKind::Standard));
+
+        // An artboard that an infinite canvas holds stays, and so does the one of an empty document.
+        let mut d = doc(vec![]);
+        d.artboards[0].rect = Rect::new(0.0, 0.0, 5e6, 100.0);
+        assert_eq!(d.bring_within_a_canvas(), Vec::<String>::new());
+        assert_eq!((d.artboards[0].rect.width(), d.canvas), (5e6, CanvasKind::Infinite));
+        let mut d = doc(vec![]);
+        d.artboards[0].rect = far;
+        assert_eq!(d.bring_within_a_canvas().len(), 1);
+        assert_eq!(d.artboards.iter().map(|a| a.rect).collect::<Vec<_>>(), [Rect::new(0.0, 0.0, 612.0, 792.0)]);
     }
 
     #[test]
