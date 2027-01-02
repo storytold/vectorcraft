@@ -198,7 +198,7 @@ ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 # `hayro-ccitt` are only the references tests compare craft-image-codecs' CMYK JPEG inks and
 # craft-stream-codecs' Group 3 rows with (vectorcraft-doc's and vectorcraft-engine's dev-dependencies).
 tiff = "0.11"
-zune-jpeg = "0.5"
+zune-jpeg = "0.5.19"
 # JPEG XL decoder (pure Rust, MIT OR Apache-2.0): File › Open and Place read `.jxl` images. It is
 # built without its default `rayon` feature and decodes on one thread.
 jxl-oxide = { version = "0.12.6", default-features = false }
