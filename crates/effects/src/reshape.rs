@@ -4640,7 +4640,8 @@ pub fn outline_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) 
 /// symbol instance, blend, repeat or Intertwine group that does not reshape it, type whose own effects
 /// place an image of it ([`places_own_image`]), or whose inline graphics hold an object that does, stays
 /// live when its painted fills and strokes have no visible geometry or raster effects. The Transform
-/// effects then move that image, as in a group, and color adjustments around it recolor the type. Type
+/// effects then move that image, as in a group, and color adjustments around it recolor the type. Type that is
+/// to become one image with its painted frame ([`ImageMarks::with_frame`]) stays live too. Type
 /// with inline graphics in recolored art is outlined, and so are clipping paths and the type that an
 /// envelope bends or a Repeater's boundary distorts.
 pub fn canvas_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
@@ -7570,7 +7571,7 @@ pub(crate) fn outline_nested_text_in(doc: Option<&Document>, n: &mut Node, clipp
     outline_type_in(doc, n, clipping, (KeepImages::None, frames));
 }
 
-/// The type that [`outline_type_in`] keeps live when its own effects place an image of it.
+/// The type that [`outline_type_in`] keeps live when an image shows it ([`shown_by_image`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KeepImages {
     None,
@@ -7949,10 +7950,8 @@ impl Drop for CarriedFrames {
 
 /// [`outline_nested_text_in`], with the type frames that only Crop Marks draw as
 /// [`MarkedFrames::in_members_of`] says.
-/// With `keep_images`, type whose own effects place an image of it
-/// ([`places_own_image`]), or whose inline graphics hold an object that does ([`inlines_place_images`]),
-/// stays live outside clipping paths, provided its painted fills and strokes have no visible geometry or
-/// raster effects. In art with color adjustments, type with inline graphics is outlined.
+/// With `keep_images`, type that an image shows ([`shown_by_image`]) stays live outside clipping paths. In
+/// art with color adjustments, type with inline graphics is outlined.
 fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, (keep_images, frames): (KeepImages, MarkedFrames)) {
     if !clipping {
         frames.unmark_empty_clip(n);
@@ -7970,13 +7969,7 @@ fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, (keep_i
         let kept = keep_images.under(c);
         let art = match &c.kind {
             NodeKind::Text(_) if clipping => clipping_text_outline(c),
-            NodeKind::Text(_)
-                if kept.keeps(c)
-                    && !c.appearance.items.iter().any(|i| crate::paints(i) && i.effects().iter().any(is_visible_row_effect))
-                    && (places_own_image(c) || inlines_place_images(doc, c)) =>
-            {
-                continue;
-            }
+            NodeKind::Text(_) if kept.keeps(c) && shown_by_image(doc, c) => continue,
             NodeKind::Text(_) => framed_type_art(doc, c, frames).or_else(|| as_art(doc, c, None)),
             _ => None,
         };
@@ -7994,6 +7987,15 @@ fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, (keep_i
             (extras.intertwine, extras.intertwine_tiers) = (raised, tiers);
         }
     }
+}
+
+/// Does an image show type `n` as it is drawn on its own: with its painted frame ([`ImageMarks::with_frame`]), or one
+/// that its own effects place ([`places_own_image`]), or one of an object in its inline graphics
+/// ([`inlines_place_images`])? In the last two cases, its painted fills and strokes have no visible geometry or
+/// raster effects.
+fn shown_by_image(doc: Option<&Document>, n: &Node) -> bool {
+    let row_effects = || n.appearance.items.iter().any(|i| crate::paints(i) && i.effects().iter().any(is_visible_row_effect));
+    n.extras().image_marks.as_ref().is_some_and(|marks| marks.with_frame) || (!row_effects() && (places_own_image(n) || inlines_place_images(doc, n)))
 }
 
 /// When `n` is a clip group or clipping layer whose clipping path is type that paints

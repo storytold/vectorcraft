@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId, NodeKind};
-use vectorcraft_testkit::fixtures::art_nodes;
+use vectorcraft_testkit::fixtures::{art_nodes, top_level_ids};
 use vectorcraft_testkit::raster::render_artboard;
 
 use super::*;
@@ -276,34 +276,50 @@ fn framed_type_with_a_geometry_effect_has_the_colors_of_the_canvas_in_a_metafile
     }
 }
 
-/// An instance that gives the framed type of its symbol another color shows that color under the multiplied fill of the
-/// type in a metafile, alone and in a Repeat.
+/// An instance that gives the framed type of its symbol another color, or has an effect that inverts its colors, shows
+/// these colors under the multiplied fill of the type in a metafile: alone, in a Repeat, and in a Repeat in another
+/// symbol.
 #[test]
 fn a_changed_instance_in_a_repeat_has_its_own_colors_in_a_metafile() {
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{SymbolOverride, symbol_overrides::part};
 
     let multiply = json!({"color": "#2060d0", "blend": "multiply"});
-    for (repeat, params) in
-        [(None, json!({})), (Some("object.repeat.grid"), json!({"rows": 1, "cols": 2})), (Some("object.repeat.mirror"), json!({}))]
-    {
+    let (grid, mirror) = (Some("object.repeat.grid"), Some("object.repeat.mirror"));
+    for (inverted, repeat, nested) in [
+        (false, None, false),
+        (false, grid, false),
+        (false, mirror, false),
+        (false, grid, true),
+        (true, None, false),
+        (true, grid, false),
+        (true, grid, true),
+    ] {
         let mut s = mixed("rgb", "framed", &multiply, ("stylize.feather", &json!({})));
         let id = art_nodes(&s.doc().unwrap().doc)[0].id.0;
         let made = s.execute("symbol.new", &json!({"name": "Framed", "ids": [id], "type": "dynamic"})).unwrap();
         let instance = made["id"].as_u64().unwrap();
-        let doc = std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc);
-        let art = doc.symbols.iter().find(|symbol| symbol.name == "Framed").unwrap().art.clone();
-        let path = if part(&art, &[0]).is_some() { vec![0] } else { vec![] };
-        assert!(matches!(part(&art, &path).unwrap().kind, NodeKind::Text(_)));
-        let fill = Some(Paint::solid(Color::WHITE));
-        doc.node_mut(NodeId(instance)).unwrap().extras_mut().symbol_overrides = vec![SymbolOverride { path, fill, ..Default::default() }];
+        if inverted {
+            s.execute("effect.apply", &json!({"ids": [instance], "effect": "addon.color.invert", "item": null, "params": {}})).unwrap();
+        } else {
+            let doc = std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc);
+            let art = doc.symbols.iter().find(|symbol| symbol.name == "Framed").unwrap().art.clone();
+            let path = if part(&art, &[0]).is_some() { vec![0] } else { vec![] };
+            assert!(matches!(part(&art, &path).unwrap().kind, NodeKind::Text(_)));
+            let fill = Some(Paint::solid(Color::rgb(1.0, 1.0, 0.0)));
+            doc.node_mut(NodeId(instance)).unwrap().extras_mut().symbol_overrides = vec![SymbolOverride { path, fill, ..Default::default() }];
+        }
         if let Some(command) = repeat {
-            let mut params = params;
-            params["ids"] = json!([instance]);
+            let params = if repeat == grid { json!({"ids": [instance], "rows": 1, "cols": 2}) } else { json!({"ids": [instance]}) };
             s.execute(command, &params).unwrap();
         }
-        // The blue fill multiplies with white.
-        check_mixed_color(&mut s, &["wmf", "emf", "pict"], [32, 96, 208], &format!("{repeat:?}"));
+        if nested {
+            let repeated = top_level_ids(&s.doc().unwrap().doc)[0].0;
+            s.execute("symbol.new", &json!({"name": "Around", "ids": [repeated]})).unwrap();
+        }
+        // The blue fill multiplies with yellow, or the inverted fill with the inverted brown.
+        let want = if inverted { [129, 108, 40] } else { [32, 96, 0] };
+        check_mixed_color(&mut s, &["wmf", "emf", "pict"], want, &format!("inverted {inverted}, {repeat:?}, in another symbol {nested}"));
     }
 }
 

@@ -269,16 +269,17 @@ fn copies_of_a_path_that_is_not_looked_at_as_a_whole_are_separate_objects() {
 
 /// An Offset Path after the Transform effect, in the list or on a group around the path, takes the copies as one
 /// area, so they stay on one path. One before the Transform effect leaves each copy an object of its own, and so does
-/// a later effect that changes nothing.
+/// a later effect that changes nothing. Expand Appearance offsets each copy of a plain fill by itself, which paints
+/// the same area.
 #[test]
 fn copies_that_a_later_offset_path_takes_stay_on_one_path() {
     let (copy, grow) = (fx("distort.transform", json!({"moveV": 12, "copies": 2})), fx("path.offsetPath", json!({"offset": 2})));
     let aside = fx("distort.transform", json!({"moveH": 100, "copies": 1}));
     let idle = [fx("path.offsetPath", json!({"offset": 0})), fx("distort.tweak", json!({"h": 0, "v": 0}))];
-    for (what, d, item) in [
-        ("a figure eight", EIGHT, fill()),
-        ("a stroke inside the path", SQUARE, inside(|_| {})),
-        ("a stroke outside the path", SQUARE, stroke(|s| s.align = StrokeAlign::Outside)),
+    for (what, d, item, expanded) in [
+        ("a figure eight", EIGHT, fill(), 6),
+        ("a stroke inside the path", SQUARE, inside(|_| {}), 2),
+        ("a stroke outside the path", SQUARE, stroke(|s| s.align = StrokeAlign::Outside), 2),
     ] {
         let with = |effects: &[&Effect]| {
             let mut n = painted(d, vec![item.clone()]);
@@ -292,7 +293,7 @@ fn copies_that_a_later_offset_path_takes_stay_on_one_path() {
         }
         assert!(!has_transform_art(&with(&[&copy, &grow])), "{what}: an Offset Path after the copies");
         let art = paths(&expand_outlined(None, &with(&[&copy, &grow, &aside]), None).unwrap());
-        assert_eq!(art.len(), 2, "{what}: the offset copies and the copy of them");
+        assert_eq!(art.len(), expanded, "{what}: objects with the offset copies and the copy of them");
         let _group = crate::raster::LaterGroups::enter_listed(&[&grow], 9);
         assert!(!has_transform_art(&with(&[&copy])), "{what}: an Offset Path on a group");
     }

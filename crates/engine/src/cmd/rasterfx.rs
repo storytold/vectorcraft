@@ -3322,6 +3322,7 @@ fn placed_instance(out: &mut Document, n: &Node, report: &mut FlattenReport) -> 
 /// ([`effects::instance_as_drawn`]), charged to the remaining work. `None` when it does not fit, which is
 /// recorded for the warning, and when `n` draws no art.
 fn placed_instance_art(d: &Document, source: &Node, n: &Node, report: &mut FlattenReport) -> Option<Node> {
+    let to = Target::of(d, report);
     let limit = report.live_left.min(2 * effects::MAX_IMAGE_DRAWS + 1);
     let mut left = limit;
     let placed = vectorcraft_doc::live::with_placement_work(&mut left, || {
@@ -3329,7 +3330,10 @@ fn placed_instance_art(d: &Document, source: &Node, n: &Node, report: &mut Flatt
         if !vectorcraft_doc::live::reserve_placement_work(|| source.count_with_masks() + 1) {
             return (None, 0);
         }
-        let art = effects::instance_as_drawn(Some(d), n, Some(&vectorcraft_render::instance_art(source, n)));
+        let mut shown = vectorcraft_render::instance_art(source, n);
+        // As outlines, the fills and strokes of such type would be objects beside the characters and the frame.
+        symbols::mark_framed_type(&mut shown, to);
+        let art = effects::instance_as_drawn(Some(d), n, Some(&shown));
         let used = art.as_ref().map_or(0, Node::count_with_masks);
         (art, used)
     });
@@ -7767,7 +7771,7 @@ mod tests {
         let art = group_that_mixes(&mut doc);
         doc.symbols.push(Symbol { dynamic: true, name: "S".into(), art: Arc::new(art) });
         let mut instance = instance_of(&mut doc, "S");
-        let fill = Some(Paint::solid(Color::WHITE));
+        let fill = Some(Paint::solid(Color::rgb(1.0, 1.0, 0.0)));
         instance.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], fill, ..Default::default() }];
         doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
 
@@ -7778,8 +7782,8 @@ mod tests {
         assert_eq!(images_and_effects(&out.layers[0]), (1, vec![]));
         let area = craft_geom::Rect::new(50.0, 50.0, 51.0, 51.0);
         let drawn = vectorcraft_render::Renderer::new().render_region(&out, area, 1.0, false);
-        // Blue that multiplies with white stays blue.
-        let off = [32, 96, 208, 255].iter().zip(&drawn.pixels[..4]).map(|(want, got)| got.abs_diff(*want)).max();
+        // Blue that multiplies with yellow is a dark green.
+        let off = [32, 96, 0, 255].iter().zip(&drawn.pixels[..4]).map(|(want, got)| got.abs_diff(*want)).max();
         assert!(off < Some(4), "{:?}", &drawn.pixels[..4]);
     }
 

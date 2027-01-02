@@ -776,7 +776,7 @@ fn a_mirrored_copy_keeps_its_dashes_where_the_stroke_is_outlined_before_the_grou
             .iter()
             .map(|place| {
                 let id = painted_square(&mut s, true);
-                // One dash, along a part of the first side.
+                // One dash of 25 by 4 pixels, along the first side.
                 run(&mut s, "stroke.set", json!({"ids": [id.0], "dash": [25, 200]}));
                 let item = painted_item(&s, id, true);
                 apply_effect(&mut s, id, Some(item), "path.outlineStroke", json!({}));
@@ -791,8 +791,8 @@ fn a_mirrored_copy_keeps_its_dashes_where_the_stroke_is_outlined_before_the_grou
     };
     let one = red_pixels(&shown(&[json!({"moveV": 0})]));
     let objects = shown(&[json!({"moveV": 0}), json!({"moveV": 60, "reflectX": true})]);
-    assert!(one > 100, "the dash shows in {one} red pixels");
-    assert!(red_pixels(&objects) > one + 100, "the dash of the mirrored object shows too");
+    assert_eq!(one, 100, "the red pixels of the dash");
+    assert_eq!(red_pixels(&objects), 200, "the red pixels with the dash of the mirrored object");
     let off = differing(&objects, &shown(&[json!({"moveV": 60, "reflectX": true, "copies": 1})]));
     assert!(off < 20, "{off} pixels off the objects");
 }

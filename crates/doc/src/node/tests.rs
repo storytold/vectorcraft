@@ -227,6 +227,7 @@ fn image_marks_are_not_saved_or_read() {
         items_stay: true,
         cuts_to_stroke: true,
         placed_art: true,
+        with_frame: true,
         blend,
     };
     marked.extras_mut().image_marks = Some(Box::new(marks));
@@ -235,7 +236,7 @@ fn image_marks_are_not_saved_or_read() {
     let mut file = saved;
     file["image_marks"] = serde_json::json!({
         "draws": 0, "images": 0, "symbol_images": 0, "moves_art": [0], "items_stay": true, "cuts_to_stroke": true, "placed_art": true,
-        "blend": "Multiply",
+        "with_frame": true, "blend": "Multiply",
     });
     let back: Node = serde_json::from_value(file).unwrap();
     assert!(back.extras().image_marks.is_none());
