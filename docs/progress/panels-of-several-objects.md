@@ -14,8 +14,8 @@ nothing. Before, most of the settings below showed the values of the first selec
   objects. Clip and Invert Mask are enabled while any selected object has an opacity mask and no Appearance row is active. With
   several type paths selected, Opacity and Blend Mode compare the active Appearance row of each.
 - **Stroke:** The arrowheads at both ends, their alignment and the width profile compare the selected strokes. The width profile
-  does so in the Stroke panel, the Properties panel and the Control bar. Scale and Align are enabled while any selected stroke
-  has an arrowhead. Flip Along and Flip Across are enabled while any of them has a width profile. A profile on a stroke with a
+  does so in the Stroke panel, the Properties panel and the Control bar. Scale, Align and Swap are enabled while any selected
+  stroke has an arrowhead, also when the first selected object has no stroke. Scale and Align then show no value. Flip Along and Flip Across are enabled while any of them has a width profile. A profile on a stroke with a
   scatter or bristle brush does not count, because these brushes do not use it. Add to Profiles and Delete Profile are disabled
   while the profiles differ.
 - **Blend panel:** Every option compares the selected blends. Type and Ramp are enabled while any selected blend has steps that

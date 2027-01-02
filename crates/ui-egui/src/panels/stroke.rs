@@ -220,13 +220,31 @@ const ARROW_ALIGN: [(ArrowAlign, &str, &str, &str); 2] = [
     (ArrowAlign::Tip, "tip", "dc-arrow-tip", tl_later!("Tip on the end point")),
 ];
 
-/// Which Align button is on (none while the edited strokes differ in it), and whether the Align buttons and the Scale
-/// fields are usable. Only a stroke with a head can be scaled and aligned: the shown stroke `st`, or another one where
-/// the heads at an end differ.
+/// Whether the first selected object has no stroke and another selected one has a stroke with an arrowhead. The
+/// alignment and the scales of that arrowhead then show no value.
+fn head_without_shown_stroke(st: Option<&StrokeLayer>, mixed: &StrokeMixed) -> bool {
+    st.is_none() && mixed.any_arrowhead
+}
+
+/// Which Align button is on (none while the edited strokes differ in it or [`head_without_shown_stroke`] holds), and
+/// whether the Align buttons and the Scale fields are usable. Only a stroke with a head can be scaled and aligned: the
+/// shown stroke `st`, or another edited one.
 fn arrow_align_state(st: Option<&StrokeLayer>, mixed: &StrokeMixed) -> (Mixed<ArrowAlign>, bool) {
-    let align = if mixed.arrow_align { Mixed::Mixed } else { Mixed::Same(st.map(|s| s.arrow_align).unwrap_or_default()) };
-    let has_head = mixed.start_arrow || mixed.end_arrow || st.is_some_and(|s| s.start_arrow.is_some() || s.end_arrow.is_some());
+    let align = if mixed.arrow_align || head_without_shown_stroke(st, mixed) {
+        Mixed::Mixed
+    } else {
+        Mixed::Same(st.map(|s| s.arrow_align).unwrap_or_default())
+    };
+    let has_head = mixed.any_arrowhead || st.is_some_and(|s| s.start_arrow.is_some() || s.end_arrow.is_some());
     (align, has_head)
+}
+
+/// The start and end scale that the Scale fields show, each blank while the edited strokes differ in it or
+/// [`head_without_shown_stroke`] holds.
+fn shown_arrow_scales(st: Option<&StrokeLayer>, mixed: &StrokeMixed) -> [Mixed<Option<f64>>; 2] {
+    let (scale, differs) = (st.map_or((100.0, 100.0), |s| s.arrow_scale), mixed.arrow_scale);
+    let blank = head_without_shown_stroke(st, mixed);
+    [(scale.0, differs.0), (scale.1, differs.1)].map(|(scale, differs)| if differs || blank { Mixed::Mixed } else { Mixed::Same(Some(scale)) })
 }
 
 /// The full pattern and alignment the Dashed Line section shows: the stroke's dashes, or with
@@ -1106,7 +1124,8 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, m
                 apply_control(app, key, &out.events, |app, a| set(app, json!({ key: a })));
                 updated |= out.events.iter().next().is_some();
             }
-            let swap = IconButton::new(IconId::new("arrow-left-right")).label(tl!("Swap start and end arrowheads")).enabled(st.is_some()).show(ui);
+            let can_swap = st.is_some() || mixed.any_arrowhead;
+            let swap = IconButton::new(IconId::new("arrow-left-right")).label(tl!("Swap start and end arrowheads")).enabled(can_swap).show(ui);
             if swap.clicked() {
                 super::run_or_report(app, "stroke.setAdvanced", json!({"swapArrows": true}));
                 updated = true;
@@ -1114,8 +1133,7 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, m
         });
     });
     let (arrow_align, has_head) = arrow_align_state(st, mixed);
-    let (scale, differs) = (st.map_or((100.0, 100.0), |s| s.arrow_scale), mixed.arrow_scale);
-    let shown = [(scale.0, differs.0), (scale.1, differs.1)].map(|(scale, differs)| if differs { Mixed::Mixed } else { Mixed::Same(Some(scale)) });
+    let shown = shown_arrow_scales(st, mixed);
     let linked = app.ui.stroke_panel.scale_linked;
     let out = Field::new(tl!("Scale"))
         .enabled(has_head)
