@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::live::MAX_GENERATED;
+use vectorcraft_doc::placed_document::{OutputReads, ReadForOutput};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes};
 use vectorcraft_render::effects::expanded_live_group_charged;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, without_lobe_fallback};
@@ -2843,9 +2844,10 @@ impl Session {
                 if !returns_native(p)? {
                     return crate::cmd::run_spec(s, spec, p);
                 }
+                let _output = OutputReads::begin();
                 let selected = selected(s, p, None)?;
                 let reply = json!({ "format": selected.f.id });
-                prepared = Some(NativeSelection { selected, step: None });
+                prepared = Some(NativeSelection { selected, read: ReadForOutput::so_far(), step: None });
                 Ok(reply)
             })?;
             if let Some(prepared) = &mut prepared {
@@ -2870,6 +2872,8 @@ fn returns_native(p: &Value) -> Result<bool> {
 /// A selection ready to be written in a native format ([`Session::prepare_native_selection`]).
 pub struct NativeSelection {
     selected: Selected,
+    /// The linked files as they were read to measure the selection.
+    read: ReadForOutput,
     /// The params the command was journaled with, to journal with the file once it is written
     /// ([`Session::journal_written`]); `None` when it was not journaled.
     pub step: Option<Value>,
@@ -2879,6 +2883,7 @@ impl NativeSelection {
     /// Writes the selection through `stream` into the file at `path` as it is encoded, with `check`
     /// as in [`write_native_with`] → the command's reply with the byte count and the warnings.
     pub fn write_with(&self, path: &str, stream: super::StreamWrite, check: &dyn Fn() -> Result<()>) -> Result<Value> {
+        let _output = OutputReads::go_on(&self.read);
         let Selected { f, params, doc, links, .. } = &self.selected;
         let (enc, size) = write_native_with(path, stream, doc, f, params, links.base(), check)?;
         Ok(merge(json!({ "bytes": size }), self.selected.reply(enc.notes())))

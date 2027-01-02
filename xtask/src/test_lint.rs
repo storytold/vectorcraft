@@ -383,6 +383,9 @@
 //! `path-slash` also reads code that ships: a path of the file system whose `\` becomes `/` on every
 //! system, though only Windows writes `\` between names ([`path_slash`]).
 //!
+//! `lossy-check` also reads code that ships: a check whether a path may be read or written that is given the
+//! text of the path, which names another file when the path is not valid Unicode ([`lossy_check`]).
+//!
 //! `data-link` also reads code that ships: a link in SVG that is taken for a `data:` URL only when it
 //! starts with `data:` in that spelling ([`data_link`]).
 //!
@@ -577,6 +580,7 @@ mod link_time;
 mod loaded;
 mod local_tag_length;
 mod loops;
+mod lossy_check;
 mod lost_setting;
 mod member_id;
 mod memo;
@@ -814,6 +818,7 @@ pub enum Rule {
     UncheckedRow,
     DroppedRange,
     PathSlash,
+    LossyCheck,
     DataLink,
     LostSetting,
     ParamInEdit,
@@ -971,6 +976,7 @@ impl Rule {
         Rule::UncheckedRow,
         Rule::DroppedRange,
         Rule::PathSlash,
+        Rule::LossyCheck,
         Rule::DataLink,
         Rule::LostSetting,
         Rule::ParamInEdit,
@@ -1128,6 +1134,7 @@ impl Rule {
             Rule::UncheckedRow => "unchecked-row",
             Rule::DroppedRange => "dropped-range",
             Rule::PathSlash => "path-slash",
+            Rule::LossyCheck => "lossy-check",
             Rule::DataLink => "data-link",
             Rule::LostSetting => "lost-setting",
             Rule::ParamInEdit => "param-in-edit",
@@ -1474,6 +1481,9 @@ impl Rule {
                 "return the error, or give it as a warning in the reply. If the command goes on when there is nothing to do, compare the error with that one and leave out no other. If no error of the call matters to the user, say why in an allow comment"
             }
             Rule::PathSlash => "replace the `\\` only where `cfg!(windows)`: on other systems it is a character of a file's name",
+            Rule::LossyCheck => {
+                "give the check the path itself, as in `check_read(&path)`: the checks take a `Path` as well as a text. Keep `to_string_lossy` and `display` for messages and for what the user is shown"
+            }
             Rule::DataLink => {
                 "ask `vectorcraft_effects::dataurl::is_data_url`: letter case, spaces before the scheme, tabs and line breaks don't matter in a URL. If the program wrote the URL itself, say so in an allow comment"
             }
@@ -1678,8 +1688,8 @@ fn route_gate_changed(
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
 /// `bent-closing-edge`, `uncut-outline`, `clip-by-place`, `settled-copies`, `nested-mask`, `unsettled-look`,
-/// `effect-param-read`, `unsettled-members`, `empty-clip-box`, `kept-renderer`, `random-source`, `path-slash`, `data-link`,
-/// `lost-setting`, `param-in-edit`, `dropped-edit`, `dropped-notes`, `kept-box`, `joined-warning`,
+/// `effect-param-read`, `unsettled-members`, `empty-clip-box`, `kept-renderer`, `random-source`, `path-slash`, `lossy-check`,
+/// `data-link`, `lost-setting`, `param-in-edit`, `dropped-edit`, `dropped-notes`, `kept-box`, `joined-warning`,
 /// `foreign-href`, `spliced-plural`, `english-label`, `link-on-ui`, `unmarked-clip-paint` and
 /// `lost-symbol-size`, and of `cleared-cache` when the function starts to make textures, which read the code that ships too, of
 /// `hex-alpha`, whose check or caller can be on another line, and of `unchecked-row` and `dropped-range`,
@@ -1724,6 +1734,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::UncheckedRow
             | Rule::DroppedRange
             | Rule::PathSlash
+            | Rule::LossyCheck
             | Rule::DataLink
             | Rule::LostSetting
             | Rule::ParamInEdit
@@ -4565,6 +4576,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(unchecked_row::hits(&file, inherited_cfgs));
     hits.extend(dropped_range::hits(&file, inherited_cfgs));
     hits.extend(path_slash::hits(&file, inherited_cfgs));
+    hits.extend(lossy_check::hits(&file, inherited_cfgs));
     hits.extend(data_link::hits(&file, inherited_cfgs));
     hits.extend(lost_setting::hits(&file, inherited_cfgs));
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));

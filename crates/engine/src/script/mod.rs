@@ -900,7 +900,7 @@ fn step(s: &mut Session, host: &Host, id: &str, params: &Value) -> Result<(Value
     // A file a command wrote before it failed is on disk all the same.
     let mut written = host.written.borrow_mut();
     for path in crate::file_access::finish_recording_writes(r.is_ok()) {
-        written.add(path);
+        written.add(path.to_string_lossy().into_owned());
     }
     drop(written);
     match r {

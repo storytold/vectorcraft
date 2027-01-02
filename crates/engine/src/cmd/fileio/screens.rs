@@ -14,6 +14,7 @@ use std::sync::{Arc, OnceLock};
 use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use vectorcraft_doc::placed_document::{OutputReads, ReadForOutput};
 use vectorcraft_doc::{Document, Node, NodeKind};
 use vectorcraft_metafile::Kind;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
@@ -1895,7 +1896,7 @@ fn board_document(item: &Item, grown: bool) -> Document {
 /// preset or the remembered settings were laid under it) that the files the rows write don't read
 /// ([`unused_option_notes`]).
 pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value> {
-    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _output = OutputReads::begin();
     switch_or(asked, "acknowledgeLoss", false, C)?;
     if asked.get("openLocation").is_some_and(|v| !v.is_boolean() && !v.is_null()) {
         return Err(bad(C, "`openLocation` is true or false"));
@@ -2045,6 +2046,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
         hidden: None,
         ungrown,
         link_paths,
+        read: ReadForOutput::so_far(),
         settings: None,
         document_fonts: st.document_fonts(),
         // Only the request itself allows the loss: a preset or the remembered settings can't.
@@ -2176,6 +2178,8 @@ pub struct ScreenExport {
     /// write (the items hold the artboards grown by the bleed).
     ungrown: Option<Arc<Document>>,
     link_paths: (Option<String>, Option<String>),
+    /// The linked files as they were read to measure the items, which the files draw.
+    read: ReadForOutput,
     document_fonts: Option<Arc<crate::cmd::documentfonts::DocumentFonts>>,
     /// The files the document was read from and what reading each left out, while the export may not
     /// replace them ([`lossy_source`]).
@@ -2367,7 +2371,7 @@ fn zip_name(naming: &Naming) -> String {
 
 /// [`ScreenExport::write`].
 fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
-    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _output = OutputReads::go_on(&export.read);
     let _layouts = vectorcraft_text::OutputLayouts::begin();
     let ScreenExport {
         o,

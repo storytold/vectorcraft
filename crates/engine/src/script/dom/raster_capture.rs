@@ -407,7 +407,7 @@ fn capture_target_check(p: &std::path::Path, sources: &[Placed], shown: &str) ->
 #[cfg(test)]
 thread_local! {
     /// Run once in `imageCapture` after its checks and before its export, for tests that change the
-    /// destination in between.
+    /// destination or a linked file in between.
     pub(crate) static BEFORE_CAPTURE_EXPORT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -524,6 +524,15 @@ fn ignores_case(folder: &std::path::Path) -> bool {
     true
 }
 
+/// The bounds of the visible art of `doc`. A linked file counts as the export of the capture draws it: as its
+/// saved preview when the script's own `File` objects may not read it.
+fn art_to_capture(h: &Host, doc: Doc) -> Option<Rect> {
+    let gate = h.disk.borrow().gate(Vec::new(), crate::file_access::LinkedFiles::default());
+    crate::file_access::with_script_gate(gate, || {
+        with_doc(h, doc, |_, st| crate::cmd::fileio::output_art_bounds(&st.doc, "png", crate::cmd::links::LinkBase::of(st)))
+    })
+}
+
 /// `document.imageCapture(imageFile, clipBounds?, options?)`: `document.export` of a PNG of the
 /// art inside `clipBounds`, or of all the visible art.
 fn doc_image_capture(h: &Host, a: &[Data]) -> Answer {
@@ -535,10 +544,11 @@ fn doc_image_capture(h: &Host, a: &[Data]) -> Answer {
     }
     let clip = clip_bounds(h, doc, arg(a, 2))?;
     let (ppi, background, anti_alias) = capture_settings(options(arg(a, 3), "ImageCaptureOptions")?)?;
+    // The area is measured and drawn with one read of each linked file.
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let region = match clip {
         Some(r) => r,
-        None => with_doc(h, doc, |_, st| crate::cmd::fileio::export_art_bounds(&st.doc, "png"))
-            .ok_or_else(|| HostError::Error("the document has no visible art to capture".into()))?,
+        None => art_to_capture(h, doc).ok_or_else(|| HostError::Error("the document has no visible art to capture".into()))?,
     };
     check_size(region, ppi)?;
     let real = h.disk.borrow().save_target(path).map_err(|m| HostError::Error(format!("{m}: {path}")))?;

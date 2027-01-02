@@ -387,16 +387,8 @@ fn dangling_target(path: &str) -> Option<std::path::PathBuf> {
     if !followed {
         return None;
     }
-    // Resolved as the primary destination is; a name that is not UTF-8 keeps its bytes, with its
-    // folder's links followed.
-    match at.to_str() {
-        Some(text) => crate::file_access::resolve(text).ok(),
-        None => {
-            let folder = std::fs::canonicalize(at.parent()?).ok()?;
-            Some(folder.join(at.file_name()?))
-        }
-    }
-    .or_else(|| std::path::absolute(&at).ok())
+    // Resolved as the primary destination is.
+    crate::file_access::resolve(&at).ok().or_else(|| std::path::absolute(&at).ok())
 }
 
 /// `a` with the fields of `b`.

@@ -671,9 +671,9 @@ fn later_reads(key: &str) -> Vec<std::thread::ThreadId> {
 /// reads as its key, those starting with `later-missing` cannot be read, the first read of `later-restored` fails, those
 /// starting with `later-back-` can be read while [`LATER_BACK`] is set, and `later-holds-back`
 /// places one of them. `read-drawn-files-links` is read again only at `/art/moved.vectorcraft`.
-fn read_draft_files_again(p: &PlacedDocument) -> Option<Vec<u8>> {
+fn read_draft_files_again(p: &PlacedDocument) -> Option<Arc<Vec<u8>>> {
     if p.key == "read-drawn-files-links" {
-        return (p.link.path == "/art/moved.vectorcraft").then(|| b"nib".to_vec());
+        return (p.link.path == "/art/moved.vectorcraft").then(|| Arc::new(b"nib".to_vec()));
     }
     let name = p.key.rsplit('/').next().unwrap_or(&p.key);
     if name.starts_with("later-") {
@@ -687,13 +687,13 @@ fn read_draft_files_again(p: &PlacedDocument) -> Option<Vec<u8>> {
             "later-holds-export" => "places later-back-export",
             _ => name,
         };
-        return (!missing).then(|| bytes.as_bytes().to_vec());
+        return (!missing).then(|| Arc::new(bytes.as_bytes().to_vec()));
     }
     if p.key == "draft-3d-missing" {
         MISSING_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         return None;
     }
-    matches!(p.key.as_str(), "draft-3d-cold" | "draft-3d-evicted").then(|| b"extrude-high".to_vec())
+    matches!(p.key.as_str(), "draft-3d-cold" | "draft-3d-evicted").then(|| Arc::new(b"extrude-high".to_vec()))
 }
 
 /// Options with a white background, progressive placed documents and a 3D draft as given.
@@ -4712,6 +4712,10 @@ fn on_screen_callers_that_may_read_other_files_have_bitmaps_of_their_own() {
     impl vectorcraft_doc::placed_document::ReadScope for Caller {
         fn same_here(&self) -> bool {
             self.0 == CALLER.get()
+        }
+
+        fn could_read(&self) -> bool {
+            true
         }
     }
     if !super::in_own_process("tests::placed_document::on_screen_callers_that_may_read_other_files_have_bitmaps_of_their_own") {

@@ -10,7 +10,7 @@ pub use vectorcraft_engine_base::file_access::{
     confine_process, current, unconfined, written_elsewhere,
 };
 pub(crate) use vectorcraft_engine_base::file_access::{
-    LinkedFiles, ScriptGate, app_folder_read, check_write_unguarded, check_write_unrecorded, finish_recording_writes, in_script_command,
+    CallerScope, LinkedFiles, ScriptGate, app_folder_read, check_write_unguarded, check_write_unrecorded, finish_recording_writes, in_script_command,
     is_device_name, resolve, start_recording_writes, with_script_gate, with_write_guard,
 };
 #[cfg(not(target_arch = "wasm32"))]

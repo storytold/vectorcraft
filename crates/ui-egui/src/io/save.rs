@@ -881,7 +881,7 @@ type Wrote = (FileStamp, Option<[u8; 32]>);
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn holds(path: &Path, digest: [u8; 32]) -> bool {
     let read = || {
-        vectorcraft_engine::file_access::check_read(&path.to_string_lossy()).ok()?;
+        vectorcraft_engine::file_access::check_read(path).ok()?;
         let before = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
         let mut file = std::fs::File::open(path).ok()?;
         if FileStamp::of(&file.metadata().ok()?) != FileStamp::of(&before) {
@@ -1816,7 +1816,7 @@ struct Start<'a> {
 #[cfg(not(target_arch = "wasm32"))]
 /// Whether file-access `scope` may read the file at `path`.
 fn may_read(scope: ScopeHandle, path: &Path) -> bool {
-    scope.run(|| vectorcraft_engine::file_access::check_read(&path.to_string_lossy()).is_ok())
+    scope.run(|| vectorcraft_engine::file_access::check_read(path).is_ok())
 }
 
 #[cfg(not(target_arch = "wasm32"))]

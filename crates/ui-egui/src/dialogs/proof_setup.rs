@@ -324,7 +324,7 @@ fn save(app: &mut VectorcraftApp, fields: &DialogFields) {
     let dir = app.session.proof_setup_dir().map(Path::to_path_buf);
     let made = dir
         .clone()
-        .filter(|dir| !dir.is_dir() && vectorcraft_engine::file_access::check_write(&dir.to_string_lossy()).is_ok())
+        .filter(|dir| !dir.is_dir() && vectorcraft_engine::file_access::check_write(dir).is_ok())
         .filter(|dir| std::fs::create_dir_all(dir).is_ok());
     if made.is_some() {
         saved().made = made;

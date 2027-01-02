@@ -962,7 +962,7 @@ fn collect_and_write(
             for (rel, bytes) in &entries {
                 let path = package_path(&root, rel);
                 if let Some(dir) = path.parent() {
-                    create_dir(&dir.to_string_lossy())?;
+                    create_dir(dir)?;
                 }
                 // Again right before the write: the path may lead to one of those files by now.
                 check(&path)?;
