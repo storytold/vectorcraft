@@ -177,12 +177,11 @@ fn glows_by_alpha(content: &Content) -> bool {
     content.loose || content.part.painted || paints_image(content.node)
 }
 
-/// The effects of `a` whose color adjustments its built art still takes, with `recolored_source` set
-/// when the 3D build applied them.
+/// The effects of `a` whose color adjustments its built art still takes: none when it is `made_with` them.
 /// Vector Halftone samples the object with its adjustments, and an image of a solid is rendered with
-/// them: the dots and the solid keep their colors.
-fn adjustments_of_art(a: &Node, recolored_source: bool) -> &[vectorcraft_doc::Effect] {
-    let made_with = effects::addons::halftone::has_halftone(a) || recolored_source;
+/// them: the dots and the solid keep their colors. An object that Vector Halftone made no dots of (too fine
+/// a screen) takes them as without it.
+fn adjustments_of_art(a: &Node, made_with: bool) -> &[vectorcraft_doc::Effect] {
     if made_with { &[] } else { &a.appearance.effects }
 }
 
@@ -2043,7 +2042,8 @@ impl Renderer {
         let doc = symbols.document();
         // Whether the art is a 3D effect's ([`Self::three_d_art_bounds`]).
         let mut three_d = false;
-        let mut recolored_source = false;
+        // Whether the art has the color adjustments of `a` already ([`adjustments_of_art`]).
+        let mut made_with_adjustments = false;
         let symbol = match &a.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
                 symbols.symbol(symbol).map(|s| converted_type_marked(symbols, crate::brush_fx::instance_art(&s.art, a)))
@@ -2057,12 +2057,16 @@ impl Renderer {
         let marks_around = marked.is_some();
         let art = match marked
             .or_else(|| effects::vector_bevel_art(doc, a))
-            .or_else(|| crate::addons::halftone::drafted_art(doc, a, self.three_d_draft))
+            .or_else(|| {
+                let dots = crate::addons::halftone::drafted_art(doc, a, self.three_d_draft)?;
+                made_with_adjustments = true;
+                Some(dots)
+            })
             .or_else(|| {
                 let (art, recolored) = effects::three_d_art_drawn_in(Some(doc), a, self.three_d_draft)?;
                 self.stats.three_d_built += 1;
                 three_d = true;
-                recolored_source = recolored;
+                made_with_adjustments = recolored;
                 Some(art)
             })
             .or_else(|| match rows {
@@ -2092,7 +2096,7 @@ impl Renderer {
         }
         // The object inside its crop marks keeps its colour adjustments and is recoloured when it is
         // drawn; the marks keep their paint.
-        let mut art = if marks_around { art } else { self.adjusted_art(doc, art, adjustments_of_art(a, recolored_source)) };
+        let mut art = if marks_around { art } else { self.adjusted_art(doc, art, adjustments_of_art(a, made_with_adjustments)) };
         // A path's geometry effects still apply when it is drawn, its Transform effects about the
         // reference points they have with the raster effects.
         let path = matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });

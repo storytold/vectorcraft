@@ -778,7 +778,8 @@ pub(crate) fn outlines_unrecolored(n: &Node) -> bool {
 /// ([`adjust_evaluated_art`])? They do for an object with a 3D effect or Vector Bevel of its own
 /// ([`adjusts_shaded_paths`]), and for type, placed documents and live objects that their effects or
 /// perspective make paths of, with art that [`recolor_node`] leaves as it is ([`outlines_unrecolored`]).
-/// The dots of a Vector Halftone have the colors of the recolored object.
+/// The dots of a Vector Halftone are made from the object with its adjustments, so they have its colors already;
+/// this is about the art of an object without dots, such as one whose screen is too fine to make any.
 ///
 /// The art of the geometry and Pathfinder effects of group or layer `n` holds what the effects make of the
 /// symbol instances in `n`, which [`recolor_node`] leaves as they are, and a Pathfinder effect combines the
@@ -852,7 +853,7 @@ pub fn adjusts_evaluated_art(doc: Option<&Document>, n: &Node) -> bool {
             && !(crate::marks::has_carried_crop_marks(n) && crate::bake::may_keep_moved_type(n))
             && (holds_reshaped(doc, n, Spread::ONE, &mut solids) || (solids.shaded && !solids.rendered))
     };
-    if !has_adjustment(n) || crate::addons::halftone::has_halftone(n) {
+    if !has_adjustment(n) {
         return false;
     }
     if crate::has_solid(n) || crate::has_revolve(n) || crate::has_vector_bevel(n) {

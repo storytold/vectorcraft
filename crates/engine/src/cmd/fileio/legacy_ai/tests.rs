@@ -486,6 +486,39 @@ fn instances_past_the_render_limits_stay_instances() {
     }
 }
 
+/// Shaded 3D faces with a color adjustment are sampled once for the dots of a Vector Halftone, as without the
+/// adjustment. An instance expands with exactly the images and pixels taken, and stays an instance with fewer.
+#[test]
+fn an_adjusted_object_is_sampled_once_for_its_halftone() {
+    // As a session does.
+    vectorcraft_render::effects::addons::halftone::set_art(vectorcraft_render::addons::halftone::art);
+    let run = |adjusted: bool, (images, pixels): (u32, u64)| {
+        let mut d = Document::new(200.0, 100.0);
+        let mut art = square(&mut d, 20.0, 20.0, filled(RED));
+        art.appearance.effects.push(effect("threeD.extrude", json!({"depth": 10.0, "render": {"mode": "shaded"}})));
+        art.appearance.effects.push(effect("addon.color.halftone", json!({"frequency": 36, "angle": 0})));
+        if adjusted {
+            art.appearance.effects.push(effect("adjust.hueSaturation", json!({"hue": 120})));
+        }
+        symbol(&mut d, "S", art);
+        let placed = vec![instance(&mut d, "S", Affine::IDENTITY)];
+        let l = layer(&mut d, "Art", placed);
+        d.layers = vec![Arc::new(l)];
+        let mut limits = symbols::Limits::FILE;
+        (limits.renders.images, limits.renders.pixels) = (images, pixels);
+        let (raster, _) = place_within(&mut d, limits);
+        let left = raster.renders.unwrap();
+        (images - left.images, pixels - left.pixels, count(&d, is_instance) == 0)
+    };
+    const ROOM: (u32, u64) = (1_000, 100_000_000);
+    let (plain, adjusted) = (run(false, ROOM), run(true, ROOM));
+    assert!(plain.0 > 0 && plain.2 && adjusted.2, "{plain:?} {adjusted:?}");
+    assert_eq!((adjusted.0, adjusted.1), (plain.0, plain.1), "one sample");
+    assert_eq!(run(true, (adjusted.0, adjusted.1)), adjusted);
+    assert!(!run(true, (adjusted.0 - 1, adjusted.1)).2 && !run(true, (adjusted.0, adjusted.1 - 1)).2, "one short");
+    assert_eq!(run(true, (0, 0)), (0, 0, false), "nothing is sampled past the limit");
+}
+
 /// An embedded 4 × 4 pixel image with `red` in its color.
 fn embedded_picture(d: &mut Document, red: u8) -> Node {
     let mut png = std::io::Cursor::new(vec![]);

@@ -3,6 +3,7 @@
 
 use serde_json::json;
 use vectorcraft_doc::{Node, NodeKind};
+use vectorcraft_render::effects;
 
 use crate::*;
 
@@ -195,4 +196,131 @@ fn adjustments_survive_the_native_file() {
     let e = found.expect("the effect is kept");
     assert_eq!(e.id, "adjust.curves");
     assert_eq!(e.params["points"], "0,0 64,32 255,255");
+}
+
+/// A Rendered 3D effect makes its image from the object with its color adjustments, and the SVG and PDF exports
+/// recolor none of that art again: the white background behind it stays white, as on the canvas. That holds for an
+/// object whose Vector Bevel makes no facets (an open path without a fill), also beside a halftone too fine to make
+/// dots.
+#[test]
+fn an_export_recolors_rendered_3d_art_once() {
+    let drawn = |d: &vectorcraft_doc::Document| {
+        vectorcraft_render::Renderer::new().render_region(d, craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true).pixels
+    };
+    let differ = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 8).count();
+    for halftone in [false, true] {
+        let build = |adjusted: bool| {
+            let mut s = session();
+            s.execute("path.create", &json!({"d": "M20 100 L180 100"})).unwrap();
+            s.execute("paint.setFill", &json!({"none": true})).unwrap();
+            s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
+            s.execute("stroke.set", &json!({"weight": 60})).unwrap();
+            s.edit("t", |d, sel| {
+                let n = d.node_mut(sel.objects[0]).unwrap();
+                n.appearance.stroke_mut().unwrap().opacity = 0.5;
+                let render = json!({"mode": "rendered", "quality": "low", "background": "white"});
+                for (effect, params) in [
+                    (effects::VECTOR_BEVEL, json!({})),
+                    ("threeD.extrude", json!({"depth": 30.0, "render": render})),
+                    (effects::addons::halftone::HALFTONE, json!({"frequency": 300.0})),
+                    ("adjust.curves", json!({"points": "0,255 255,0"})),
+                ] {
+                    if (halftone || effect != effects::addons::halftone::HALFTONE) && (adjusted || effect != "adjust.curves") {
+                        n.appearance.effects.push(effects::new_effect(effect, &params).unwrap());
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            s.doc().unwrap().doc.clone()
+        };
+        let doc = build(true);
+        let (canvas, plain) = (drawn(&doc), drawn(&build(false)));
+        let shown = differ(&canvas, &plain);
+        assert!(shown > 0, "halftone {halftone}: the canvas shows the adjustment");
+        // The baked group keeps the bevel and the halftone that made nothing, which writers leave out.
+        let mut baked = effects::bake_document(&doc).unwrap();
+        for art in baked.layers.iter_mut().flat_map(|l| Arc::make_mut(l).children_mut()).flatten() {
+            Arc::make_mut(art).appearance.effects.clear();
+        }
+        let n = differ(&canvas, &drawn(&baked));
+        assert!(n < shown / 10, "halftone {halftone}: {n} channels differ, and the adjustment changes {shown}");
+    }
+}
+
+/// A Vector Halftone with a screen too fine to make dots of the object leaves the object as it is, with its color
+/// adjustments: on the canvas as in the SVG and PDF exports, with and without an effect that builds faces. So does
+/// Expand Appearance, where it expands the object. Shaded faces are recolored after they are shaded, as without the
+/// halftone: an inverting curve tells the two orders apart. The facets of a Vector Bevel are drawn instead of the
+/// dots also of a screen that makes some, and are recolored alike. So are the paths that an
+/// effect makes of type with an inline graphic, which the adjustment does not reach before.
+#[test]
+fn an_adjustment_shows_beside_a_halftone_too_fine_to_draw() {
+    let drawn = |d: &vectorcraft_doc::Document| {
+        vectorcraft_render::Renderer::new().render_region(d, craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true).pixels
+    };
+    let differ = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 8).count();
+    let (hue, invert) = (("adjust.hueSaturation", json!({"hue": 120})), ("adjust.curves", json!({"points": "0,255 255,0"})));
+    let (solid, bevel) = (("threeD.extrude", json!({"depth": 30.0})), (effects::VECTOR_BEVEL, json!({})));
+    let offset = ("path.offsetPath", json!({"offset": 2}));
+    for (what, faces, (adjustment, params), frequency) in [
+        ("path", None, &hue, 300.0),
+        ("group", None, &hue, 300.0),
+        ("path", Some(&solid), &hue, 300.0),
+        ("path", Some(&solid), &invert, 300.0),
+        ("path", Some(&solid), &invert, 10.0),
+        ("path", Some(&bevel), &hue, 300.0),
+        ("path", Some(&bevel), &invert, 300.0),
+        ("path", Some(&bevel), &invert, 10.0),
+        ("type", Some(&offset), &invert, 300.0),
+    ] {
+        let case = format!("{what}, {:?}, {adjustment}, {frequency} lines", faces.map(|(id, _)| id));
+        let build = |adjusted: bool| {
+            let mut s = session();
+            red_rect(&mut s);
+            s.execute("object.setBounds", &json!({"x": 20, "y": 20, "width": 140, "height": 140})).unwrap();
+            if what == "group" {
+                s.execute("object.group", &json!({})).unwrap();
+            }
+            if what == "type" {
+                s.execute("symbol.new", &json!({"name": "Mark"})).unwrap();
+                s.execute("edit.clear", &json!({})).unwrap();
+                let id = s.execute("text.create", &json!({"x": 20, "y": 150, "text": "I", "size": 120})).unwrap()["id"].clone();
+                s.execute("text.insertInline", &json!({"id": id, "at": 1, "symbol": "Mark"})).unwrap();
+                s.execute("select.set", &json!({"ids": [id]})).unwrap();
+            }
+            let mut apply = |effect: &str, params: serde_json::Value| {
+                s.execute("effect.apply", &json!({"effect": effect, "item": null, "params": params})).unwrap();
+            };
+            if let Some((effect, params)) = faces {
+                apply(effect, params.clone());
+            }
+            apply(effects::addons::halftone::HALFTONE, json!({"frequency": frequency}));
+            if adjusted {
+                apply(adjustment, params.clone());
+            }
+            s
+        };
+        let plain = drawn(&build(false).doc().unwrap().doc);
+        let mut s = build(true);
+        let doc = s.doc().unwrap().doc.clone();
+        let canvas = drawn(&doc);
+        let shown = differ(&canvas, &plain);
+        assert!(shown > 0, "{case}: the canvas shows the adjustment");
+        // The group of a bevel's facets keeps the halftone, which writers leave out.
+        let mut baked = effects::bake_document(&doc).unwrap();
+        for art in baked.layers.iter_mut().flat_map(|l| Arc::make_mut(l).children_mut()).flatten() {
+            Arc::make_mut(art).appearance.effects.retain(|e| e.id != effects::addons::halftone::HALFTONE);
+        }
+        let n = differ(&canvas, &drawn(&baked));
+        assert!(n < shown / 10, "{case}: exported, {n} of {shown} channels differ");
+        // A screen too fine for dots leaves a beveled object as it is when expanded, and a coarser one gives
+        // dots that the canvas does not draw (#17335), so neither is compared.
+        if matches!(faces, Some((effects::VECTOR_BEVEL, _))) {
+            continue;
+        }
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        let n = differ(&canvas, &drawn(&s.doc().unwrap().doc));
+        assert!(n < shown / 10, "{case}: expanded, {n} of {shown} channels differ");
+    }
 }
