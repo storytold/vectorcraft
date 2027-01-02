@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use craft_geom::{FillRule, PathData, Shape as _};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeKind, open_fills};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, open_fills};
 use vectorcraft_flatten::gradient_inks::{MIXES_SHIFTED, SPOTS_TO_PROCESS};
 use vectorcraft_pdf::{
     APP, ActiveProfiles, Overprint, PdfError, PdfOptions, PdfPreset, PdfSettings, Standard, THUMBNAIL_SIZE, Thumbnail, default_preset_name,
@@ -1435,7 +1435,7 @@ fn encode_carrying_at(
             prepared.or(flat).or_else(|| moved.map(|m| m.doc))
         },
     );
-    let (r, flattened, flat_notes, fallback) = written?;
+    let (r, flattened, flat_notes, fallback, unmade) = written?;
     // The warning's check flattens again and stops early when cancelled.
     vectorcraft_doc::cancel::check()?;
     // An image the flattener draws into a raster on the pages is not one the PDF writer checks.
@@ -1467,7 +1467,8 @@ fn encode_carrying_at(
         notes.extend(flat_notes.clipping_text_warning().map(Note::loss));
         // The editing data of an AI file keeps the type live.
         if export {
-            let draws_image = |n: &Node| crate::cmd::rasterfx::pdf_draws_image(&art, n);
+            let draws_image =
+                |n: &Node| flat_notes.without_regions.contains(&n.id) || (!unmade.contains(&n.id) && crate::cmd::rasterfx::pdf_draws_image(&art, n));
             notes.extend(super::export::outlined_type_warning(&art, &shown, hidden, &draws_image).map(Note::loss));
         }
     }
@@ -1506,8 +1507,8 @@ fn encode_carrying_at(
 /// transparency flattened when the file needs that ([`moved_images`], [`flatten_for`]), then its raster
 /// effects drawn and the pages written, with the links of the objects as they are before flattening. →
 /// the written file, the flattener's options when it flattened, what the flattening reports ([`OutputNotes`]),
-/// and whether the flattening drew a complex stroke without trimming it. `hidden` names the hidden
-/// objects the pages hold.
+/// whether the flattening drew a complex stroke without trimming it, and the objects that the pages hold as
+/// their own art because no image could be made in its place. `hidden` names the hidden objects the pages hold.
 fn write_pages(
     cmd: &str,
     doc: &Document,
@@ -1515,7 +1516,7 @@ fn write_pages(
     p: &Value,
     regions: &[craft_geom::Rect],
     hidden: super::export::HiddenArtwork,
-) -> Result<(vectorcraft_pdf::ExportReport, Option<FlattenOptions>, OutputNotes, bool)> {
+) -> Result<(vectorcraft_pdf::ExportReport, Option<FlattenOptions>, OutputNotes, bool, HashSet<NodeId>)> {
     // The pages are drawn without template sublayers; the editing data keeps them.
     let doc = &*doc.without_template_sublayers();
     // The transparency flattener can extend an opaque image and its clip past the source art.
@@ -1547,7 +1548,7 @@ fn write_pages(
     if let Some(moved) = moved {
         r.warnings.extend(moved.pdf_warnings(doc, regions, hidden, &opts).map_err(|e| pdf_error(cmd, e))?);
     }
-    Ok((r, flattened, flat_notes, fallback))
+    Ok((r, flattened, flat_notes, fallback, lost.unmade))
 }
 
 /// `doc` with the Rasterize images that Transform effects move in their places, for a file with the

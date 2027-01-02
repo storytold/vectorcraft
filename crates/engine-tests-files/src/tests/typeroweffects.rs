@@ -198,6 +198,44 @@ fn outline_warnings(s: &mut Session, params: Value) -> Vec<String> {
     warnings.iter().filter_map(Value::as_str).filter(|w| w.contains("exported as outlines")).map(str::to_string).collect()
 }
 
+/// An instance of a symbol of plain type [`WORDS`], with `fx` on its fill, which has no paint of its own.
+fn instance_of_words(s: &mut Session, fx: Effect) {
+    let id = words(s);
+    s.edit("Make a symbol", |d, _| {
+        let member = d.alloc_id();
+        let n = d.node_mut(id).expect("the type is in the document");
+        let kind = NodeKind::SymbolInstance { symbol: "Words".into(), xf: craft_geom::Affine::IDENTITY };
+        let mut art = std::mem::replace(n, Node::new(id, kind));
+        n.appearance.items = vec![AppearanceItem::Fill(FillLayer { effects: vec![fx], ..FillLayer::new(Paint::None) })];
+        art.id = member;
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Words".into(), art: std::sync::Arc::new(art) });
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A PDF without transparency does not count reshaped type that the flattener draws into an image, and counts it where
+/// it stays vector art.
+#[test]
+fn reshaped_type_in_an_image_of_the_flattener_does_not_count() {
+    const ONE: &str = "1 type object is exported as outlines, because effects or perspective reshape its characters";
+    for (balance, opacity, grouped, want) in
+        [(0, 0.5, false, &[][..]), (0, 0.5, true, &[][..]), (0, 1.0, false, &[ONE][..]), (100, 0.5, false, &[ONE][..])]
+    {
+        let mut s = session();
+        let id = words(&mut s);
+        dress(&mut s, id, vec![], vec![], |n| n.appearance.effects.push(effect("warp.arc", json!({"bend": 30}))));
+        let mut faded = id;
+        if grouped {
+            run(&mut s, "select.set", json!({"ids": [id.0]}));
+            faded = made(&mut s, "object.group", json!({}));
+        }
+        dress(&mut s, faded, vec![], vec![], |n| n.opacity = opacity);
+        let params = json!({"format": "pdf", "compatibility": "1.3", "preserveEditing": false, "flattener": {"balance": balance}});
+        assert_eq!(outline_warnings(&mut s, params), want, "balance {balance}, opacity {opacity}, in a group: {grouped}");
+    }
+}
+
 /// PDF and SVG files tell how many type objects effects turn into outlines, and say nothing where the
 /// characters stay type, are in an image, do not show or are not on the artboard.
 #[test]
@@ -329,6 +367,8 @@ fn a_file_tells_how_much_type_its_effects_turn_into_outlines() {
             },
             [&[], &[ONE]],
         ),
+        ("a shadow on the fill of an instance of plain type", &|s| instance_of_words(s, effect("stylize.dropShadow", json!({}))), [&[ONE], &[ONE]]),
+        ("a pixel effect on the fill of an instance of plain type", &|s| instance_of_words(s, crystals()), [&[], &[]]),
     ];
     for (what, make, want) in cases {
         let mut s = session();

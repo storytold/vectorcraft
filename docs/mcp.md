@@ -14598,8 +14598,13 @@ path. On type that holds inline graphics, those effects are drawn and exported o
 or perspective of its own. A geometry or Pathfinder effect or perspective that reshapes the characters of the type, set on
 the type itself or on the group, layer or symbol instance that holds it, makes its characters paths. The `warnings` of
 an SVG or PDF export then give the number of type objects that are exported as outlines, unless `outlineText` is on.
+A raster effect on the fill or stroke of a symbol instance, such as a Drop Shadow, makes the type in the symbol paths
+too, and so does the scale of an instance when Transform effects move type with character strokes in the symbol. Type of
+blank characters counts when it draws an underline, a strikethrough or a tab leader.
 Type that the file holds only as an image does not count, and neither does such hidden type in an SVG with
-`hiddenLayers`. Where no visible character has a paint and raster effects make each fill and stroke of the type an image,
+`hiddenLayers`. That includes type that the transparency flattener of a PDF draws into an image, when no part of the art
+it flattens with that type stays vector art. Type whose image could not be made is exported as outlines and counts.
+Where no visible character has a paint and raster effects make each fill and stroke of the type an image,
 the type still counts when it has visible color glyphs made of vector art. A painted space or tab counts there only for
 its underline, strikethrough or tab leader.
 Type that Transform effects only move or copy can stay text. Its characters become paths when they have gradients,

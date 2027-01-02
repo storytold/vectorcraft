@@ -95,6 +95,9 @@ pub(super) struct FlattenReport {
     pub reductions: Vec<Reduction>,
     /// The objects with more turned images than staging makes, without lost images.
     staging_fallbacks: Vec<ObjectLoss>,
+    /// The objects that keep their own art because no image could be made in its place, each with the objects in it,
+    /// without lost images.
+    unmade_images: Vec<ObjectLoss>,
     /// The keys of the images made at the resolution of an object's own Rasterize effect.
     own_resolution: BTreeSet<String>,
     /// The images that failed to decode in the raster effects of each object that lost any.
@@ -405,6 +408,7 @@ impl FlattenReport {
             instance: None,
             reductions: vec![],
             staging_fallbacks: vec![],
+            unmade_images: vec![],
             own_resolution: Default::default(),
             lost: vec![],
             staged_images: vec![],
@@ -815,6 +819,38 @@ impl FlattenReport {
             self.staging_fallbacks.push(self.loss_of(original, DecodeFailures::default()));
             self.unstaged.insert((self.file.clone(), original.id));
         }
+    }
+
+    /// Note that `original` and the objects in it keep their own art, as no image could be made in its place.
+    pub fn record_unmade_image(&mut self, original: &Node) {
+        if !vectorcraft_doc::cancel::is_cancelled() {
+            original.walk(&mut |n| {
+                let loss = self.loss_of(n, DecodeFailures::default());
+                self.unmade_images.push(loss);
+            });
+        }
+    }
+
+    /// How many objects [`Self::record_unmade_image`] noted.
+    pub fn unmade_images(&self) -> usize {
+        self.unmade_images.len()
+    }
+
+    /// Give the pieces that [`Self::record_unmade_image`] noted after the first `noted` objects to `original`, as
+    /// [`Self::attribute_since`] does with lost images.
+    pub fn attribute_unmade_since(&mut self, noted: usize, original: &Node) {
+        if original.id.0 < self.first_new_id {
+            for object in self.unmade_images.iter_mut().skip(noted).filter(|object| object.piece) {
+                (object.id, object.piece) = (original.id, false);
+            }
+        }
+    }
+
+    /// The ids of the objects that [`Self::record_unmade_image`] noted in the layers, symbols and patterns of the
+    /// document. The objects of a placed file have ids of the file's own and are left out.
+    pub fn take_unmade_images(&mut self) -> HashSet<NodeId> {
+        let noted = std::mem::take(&mut self.unmade_images);
+        noted.into_iter().filter(|object| !matches!(object.art, Some(SharedArt::File(_)))).map(|object| object.id).collect()
     }
 
     /// Whether [`Self::record_staging_fallback`] noted object `id` of the art being looked at.
