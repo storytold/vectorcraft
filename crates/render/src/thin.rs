@@ -365,9 +365,13 @@ impl<'p> Shapes<'p> {
         Split::Some(hard, smooth)
     }
 
-    /// Could the shapes overlap and, filled by `rule`, leave parts thinner than they are? Yes as well when there
-    /// are too many subpaths to find out.
+    /// Could the shapes overlap each other or themselves and, filled by `rule`, leave parts thinner than they are?
+    /// Yes as well when there are too many subpaths to find out.
     fn may_leave_thinner(&self, rule: FillRule) -> bool {
+        // The even-odd rule leaves out what one subpath goes round twice, which its area counts twice.
+        if rule == FillRule::EvenOdd && self.rings.iter().any(|ring| may_go_round_twice(self.path, ring)) {
+            return true;
+        }
         let same_way = || self.rings.iter().all(|r| r.area >= 0.0) || self.rings.iter().all(|r| r.area <= 0.0);
         if self.shapes.len() < 2 || rule == FillRule::NonZero && same_way() {
             return false;
@@ -667,6 +671,26 @@ fn may_leave_strip(path: &BezPath, rings: &[Ring], rule: FillRule, mut left: usi
         }
     }
     false
+}
+
+/// Could `ring`, a subpath of `path`, go round some place twice? A closed curve that does turns by two full turns or
+/// more, left and right added up, and the lines between its control points turn by no less. The answer can be yes
+/// for one that only winds to and fro.
+fn may_go_round_twice(path: &BezPath, ring: &Ring) -> bool {
+    let mut points = Vec::new();
+    for el in &path.elements()[ring.elements.clone()] {
+        match *el {
+            PathEl::MoveTo(p) | PathEl::LineTo(p) => points.push(p),
+            PathEl::QuadTo(a, p) => points.extend([a, p]),
+            PathEl::CurveTo(a, b, p) => points.extend([a, b, p]),
+            PathEl::ClosePath => {}
+        }
+    }
+    let steps = points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| *b - *a);
+    let steps: Vec<Vec2> = steps.filter(|step| *step != Vec2::ZERO).collect();
+    let corners = steps.iter().zip(steps.iter().cycle().skip(1));
+    let turned: f64 = corners.map(|(a, b)| a.cross(*b).atan2(a.dot(*b)).abs()).sum();
+    turned.is_nan() || turned > 2.0 * std::f64::consts::TAU - 1e-6
 }
 
 /// The shapes that `rings`, the subpaths of `path`, outline: the ring round each, then its holes. A ring
@@ -1999,6 +2023,42 @@ mod tests {
             let lines = smooth(path, crescents);
             assert_eq!(across.map(|x| lines.winding(Point::new(x, y)) % 2 != 0), [true, false, true]);
         }
+    }
+
+    /// A dot that one subpath goes round twice, filled with the even-odd rule, is drawn with lines that stay close
+    /// to its curves, whether the two rounds cross, touch in a point or lie apart. One round has fewer lines, for
+    /// the width of the dot, and so do two with the nonzero rule.
+    #[test]
+    fn a_dot_gone_round_twice_by_one_subpath_is_followed_closely() {
+        let center = Point::new(5.0, 5.0);
+        // `second` continues the subpath of `first`.
+        let joined = |first: &BezPath, second: &BezPath| -> BezPath {
+            let open = |path: &BezPath| path.elements().iter().copied().filter(|el| *el != PathEl::ClosePath).collect::<Vec<_>>();
+            let next = open(second).into_iter().map(|el| if let PathEl::MoveTo(p) = el { PathEl::LineTo(p) } else { el });
+            let back = first.elements()[0].end_point().map(PathEl::LineTo);
+            open(first).into_iter().chain(next).chain(back).chain([PathEl::ClosePath]).collect()
+        };
+        let dot = circle(center, 0.7, 0.0);
+        let even_odd = Outline::Fill(FillRule::EvenOdd);
+        let drawn = |path: &BezPath, outline: Outline| {
+            let lines = smooth(path, outline);
+            assert_eq!((curves(&lines), rings(&lines).len()), (0, 1));
+            ((path.area() - lines.area()).abs(), lines.elements().len())
+        };
+        let (_, once) = drawn(&dot, even_odd);
+        let most = 2.0 * FINE * dot.perimeter(1e-3);
+        for (what, second) in [
+            ("turned a little and moved", circle(center + Vec2::new(0.005, 0.0), 0.7, 0.17)),
+            ("touching in a point", circle(center + Vec2::new(0.05, 0.0), 0.65, 0.0)),
+            ("inside", circle(center, 0.6, 0.0)),
+        ] {
+            let twice = joined(&dot, &second);
+            assert_eq!((split(&twice, even_odd), split(&twice, FILL)), (Split::Overlaps, Split::All), "{what}");
+            let (off, lines) = drawn(&twice, even_odd);
+            assert!(off < most && lines > 2 * once, "{what}: {off}, {lines} lines, {once} for one round");
+            assert!(drawn(&twice, FILL).1 < lines, "{what}: the nonzero rule fills all of it");
+        }
+        assert_eq!(split(&dot, even_odd), Split::All);
     }
 
     /// A curve with a control point far away gets a limited number of lines, also where others stay curves. One
