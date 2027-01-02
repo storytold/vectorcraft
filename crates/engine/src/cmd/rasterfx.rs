@@ -4024,10 +4024,57 @@ const SMALL_STACK_ART_LEVELS: usize = 9;
 
 /// [`on_deep_stack`] for work that writes `doc` as SVG. The writer takes more of the stack for each symbol or
 /// pattern it enters than for a group, so a long chain of them gets a thread of its own too, however few
-/// objects deep each one is ([`vectorcraft_doc::depth::nests_art_past`]).
+/// objects deep each one is. The art of the files that `doc` places counts, of those read already
+/// ([`vectorcraft_doc::depth::draws_deep_with_files`]).
 pub(super) fn on_deep_stack_for_svg<T: Send>(doc: &Document, work: impl Fn() -> T + Sync) -> T {
-    let deep = !ON_DEEP_STACK.get() && vectorcraft_doc::depth::nests_art_past(doc, SMALL_STACK_ART_LEVELS);
-    if deep { on_deep_stack_if(deep, work) } else { on_deep_stack(doc, work) }
+    let deep = !ON_DEEP_STACK.get() && vectorcraft_doc::depth::draws_deep_with_files(doc, SMALL_STACK_ART_LEVELS);
+    on_deep_stack_if(deep, work)
+}
+
+/// A document of its own that places a file, read under `key`, of a green square in `levels` symbols nested in
+/// one another. `key` is for one document only.
+#[cfg(test)]
+pub(super) fn placing_nested_symbols(key: &str, levels: usize) -> Document {
+    use craft_geom::{Affine, Rect};
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument};
+
+    let (file, art) = nested_symbols(levels);
+    let p = PlacedDocument {
+        link: LinkInfo::new("symbols.vectorcraft"),
+        key: key.into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 100.0,
+        height: 100.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+    vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 100.0, 100.0)));
+    let mut doc = Document::new(100.0, 100.0);
+    doc.images.insert(p.key.clone(), blob);
+    let placed = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, placed).unwrap();
+    doc
+}
+
+/// A document with a green square in `levels` symbols nested in one another, and the instance of the outermost
+/// one, which the layers do not hold.
+#[cfg(test)]
+pub(super) fn nested_symbols(levels: usize) -> (Document, Node) {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Symbol};
+
+    let mut doc = Document::new(100.0, 100.0);
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0));
+    let mut art = Node::path(doc.alloc_id(), square, Appearance::basic(Paint::solid(Color::rgb8(0, 255, 0)), Paint::None, 0.0));
+    for level in 0..levels {
+        let symbol = format!("s{level}");
+        doc.symbols.push(Symbol { dynamic: false, name: symbol.clone(), art: Arc::new(art) });
+        art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::IDENTITY });
+    }
+    (doc, art)
 }
 
 /// [`on_deep_stack`] for work that is deep when `deep` is set, and that does not run on a deep stack already.
@@ -4453,6 +4500,16 @@ mod tests {
             let layer = doc.layers[0].id;
             doc.insert(Some(layer), 0, art).unwrap();
             assert!(!vectorcraft_doc::depth::draws_past_max_depth(&doc), "{levels} levels");
+            let here = std::thread::current().id();
+            assert_eq!(super::on_deep_stack_for_svg(&doc, || std::thread::current().id()) != here, moves, "{levels} levels");
+        }
+    }
+
+    /// So is one of a document without symbols that places a file with many. The file counts as one level.
+    #[test]
+    fn an_svg_of_nested_symbols_in_a_placed_file_is_written_on_a_thread_of_its_own() {
+        for (levels, moves) in [(8, false), (9, true)] {
+            let doc = super::placing_nested_symbols(&format!("deep-stack-symbols-{levels}"), levels);
             let here = std::thread::current().id();
             assert_eq!(super::on_deep_stack_for_svg(&doc, || std::thread::current().id()) != here, moves, "{levels} levels");
         }

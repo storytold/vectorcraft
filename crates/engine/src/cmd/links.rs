@@ -1944,8 +1944,8 @@ struct SvgImageChecks {
 /// Source checks belong to the external image references the writer actually emits.
 #[derive(Default)]
 pub(super) struct SvgLinkChecks {
-    // Placed art prefixes its resource keys but shares the underlying image bytes.
-    pending: RefCell<BTreeMap<*const Vec<u8>, SvgImageChecks>>,
+    // By the address of the image bytes, which placed art shares though it prefixes its resource keys.
+    pending: RefCell<BTreeMap<usize, SvgImageChecks>>,
     warnings: RefCell<SvgLinkWarnings>,
     verified: RefCell<BTreeMap<String, String>>,
 }
@@ -1965,7 +1965,7 @@ impl SvgLinkChecks {
 
     fn record(&self, bytes: &Arc<Vec<u8>>, link: &LinkInfo, check: SvgLinkCheck) {
         let mut pending = self.pending.borrow_mut();
-        let checks = pending.entry(Arc::as_ptr(bytes)).or_insert_with(|| SvgImageChecks { _bytes: bytes.clone(), links: BTreeMap::new() });
+        let checks = pending.entry(Arc::as_ptr(bytes).addr()).or_insert_with(|| SvgImageChecks { _bytes: bytes.clone(), links: BTreeMap::new() });
         checks.links.entry(svg_source_identity(&link.path, link)).or_insert(check);
     }
 
@@ -1973,7 +1973,7 @@ impl SvgLinkChecks {
         let href = &link.path;
         let identity = svg_source_identity(href, link);
         let mut pending = self.pending.borrow_mut();
-        let Some(check) = pending.get_mut(&Arc::as_ptr(&blob.bytes)).and_then(|checks| checks.links.remove(&identity)) else {
+        let Some(check) = pending.get_mut(&Arc::as_ptr(&blob.bytes).addr()).and_then(|checks| checks.links.remove(&identity)) else {
             return;
         };
         let mut warnings = self.warnings.borrow_mut();

@@ -83,7 +83,7 @@ use usvg::roxmltree;
 use super::budget::{Cost, ELEMENT_BYTES, MAX_WALKED, Measure, Shows, XLINK_NS, is_part, link_of, rule_matches, shown_id, svg_name, tref_id};
 use super::scan::Names;
 use super::{MAX_NODES, SVG_NS, XNode};
-use crate::{MAX_ELEMENT_DEPTH, chunks};
+use crate::{MAX_ELEMENT_DEPTH, SvgError, chunks};
 use curves::Curves;
 use searches::Held;
 use values::Reads;
@@ -344,6 +344,12 @@ impl Reuse {
             listed: self.listed.within(usage),
             ..Cost::default()
         }
+    }
+
+    /// `spent`, what the elements of the document cost ([`super::budget::check`]), with what usvg makes of its
+    /// resources, when all that is within the limits of import.
+    pub(super) fn within_limits(&self, spent: Cost) -> Result<Cost, SvgError> {
+        spent.add(self.cost(spent.elements, Usage::ONCE)).conversions_within(vectorcraft_render::installed_memory())
     }
 
     /// What usvg does with the images of the SVG, itself used as `usage` tells.

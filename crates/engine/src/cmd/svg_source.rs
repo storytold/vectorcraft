@@ -2352,6 +2352,15 @@ mod tests {
         }
     }
 
+    /// So are 30 symbols nested in one another in a placed file.
+    #[test]
+    fn nested_symbols_of_a_placed_file_are_in_the_source_on_a_small_stack() {
+        let doc = super::super::rasterfx::placing_nested_symbols("svg-source-symbols-30", 30);
+        let source = move || checked_projection(&doc, QUERY).map(|projection| projection.source).map_err(|e| e.to_string());
+        let source = std::thread::Builder::new().stack_size(640 << 10).spawn(source).unwrap().join().unwrap().unwrap();
+        assert!(source.contains("#00ff00"), "the art of the innermost symbol is written: {source}");
+    }
+
     #[test]
     fn clearing_a_custom_svg_id_falls_back_to_the_name_in_normal_export() {
         let mut session = editing_session();

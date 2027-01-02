@@ -4977,9 +4977,9 @@ impl Writer<'_> {
 /// The definition among `defs`, a symbol's at one placement, that an instance drawn at `sizes` uses: one
 /// of the regular definitions or those for live filters (`variant`), else one of the others that no
 /// filter changes. `serves` tells which of them fit where the instance is. Once there are
-/// [`MAX_IMAGE_SIZES`] of these, or there is no room for more text (`text_left`), the definition with
-/// the best sampling for the requested size stands in. One that lacks nested art an instance `at` its
-/// position can have comes after all others.
+/// [`MAX_IMAGE_SIZES`] of these, there is no room for more text (`text_left`), or one sampled for the
+/// requested size lacks nested art that an instance `at` its position can have, another one can stand in:
+/// one that lacks no such art comes before one that does, and then the better sampling counts.
 fn written_symbol<'w>(
     defs: &'w [Vec<WrittenSymbol>; 2],
     variant: usize,
@@ -4991,11 +4991,11 @@ fn written_symbol<'w>(
     let fitting = || defs[variant].iter().chain(defs[1 - variant].iter().filter(|w| !w.filter_dependent)).filter(|w| serves(w));
     let sampled = || fitting().filter(|w| w.sampled.serves(sizes));
     let stand_in = || {
-        let full = !text_left || fitting().count() >= MAX_IMAGE_SIZES;
+        let full = !text_left || sampled().next().is_some() || fitting().count() >= MAX_IMAGE_SIZES;
         let rank = |w: &WrittenSymbol| (w.art.is_whole(at), w.sampled.serves(sizes));
         full.then(|| fitting().max_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.sampled.fallback_cmp(&b.sampled, sizes))))?
     };
-    sampled().find(|w| w.art.is_whole(at)).or_else(stand_in).or_else(|| sampled().next())
+    sampled().find(|w| w.art.is_whole(at)).or_else(stand_in)
 }
 
 /// How many times its own size along x and along y `a` draws a symbol at. 1 stands for a length that is
@@ -5273,6 +5273,42 @@ mod path_format_tests {
             assert_eq!(warnings, [NESTED_SYMBOLS], "each on the page: {each_on_page}");
             let opened = crate::import_with_report(&svg).map(|_| ()).map_err(|e| e.to_string());
             assert_eq!(opened, Ok(()), "each on the page: {each_on_page}");
+        }
+    }
+
+    /// Fourteen nested symbols with two instances of the next one each draw 16,384 squares painted with a
+    /// pattern. Import reads the tile again for each of them, which is too much for a tile of 16,000 objects,
+    /// although the elements that are drawn are few enough. The file is then written with fewer symbols
+    /// inside one another, and opens.
+    #[test]
+    fn nested_symbols_with_too_large_patterns_are_written_as_deep_as_import_reads() {
+        for (in_tile, cut) in [(200, false), (16_000, true)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let tile = (0..in_tile).map(|i| {
+                let (x, y) = (f64::from(i % 100), f64::from(i / 100));
+                let look = Appearance::basic(Paint::solid(Color::rgb8(18, 171, 52)), Paint::None, 0.0);
+                std::sync::Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, y, x + 0.5, y + 0.5)), look))
+            });
+            let tile = tile.collect();
+            doc.patterns.push(vectorcraft_doc::PatternDef::new("Dots", tile));
+            let look = Appearance::basic(Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY }, Paint::None, 0.0);
+            let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+            for level in 0..14 {
+                let symbol = format!("Level {level}");
+                doc.symbols.push(vectorcraft_doc::Symbol { name: symbol.clone(), art: std::sync::Arc::new(art), dynamic: false });
+                let two = [0.0, 20.0].map(|x| {
+                    let kind = NodeKind::SymbolInstance { symbol: symbol.clone(), xf: Affine::translate((x, 0.0)) };
+                    std::sync::Arc::new(Node::new(doc.alloc_id(), kind))
+                });
+                art = Node::group(doc.alloc_id(), two.to_vec());
+            }
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), usize::MAX, art).unwrap();
+            let (svg, warnings) = vectorcraft_doc::depth::with_deep_stack(|| crate::export_with_report(&doc, &crate::ExportOptions::default()));
+            let want: &[&str] = if cut { &[NESTED_SYMBOLS] } else { &[] };
+            assert_eq!(warnings, want, "{in_tile} objects in the tile");
+            let opened = crate::import_with_report(&svg).map(|_| ()).map_err(|e| e.to_string());
+            assert_eq!(opened, Ok(()), "{in_tile} objects in the tile");
         }
     }
 
@@ -5862,34 +5898,42 @@ mod symbol_copy_tests {
         (out, warned)
     }
 
-    /// When the file takes no more definitions, an instance uses one that lacks nested art only where no
-    /// other one is written.
+    /// An instance uses a definition that lacks nested art only where no other one is written, also when the
+    /// other one is sampled for another size and when the file takes more definitions.
     #[test]
     fn a_symbol_definition_without_its_nested_art_is_used_last() {
         let sizes = ImageSizes::of(Affine::IDENTITY, Affine::IDENTITY);
-        let written = |id: &str, cut_at: Option<(u32, u32)>| WrittenSymbol {
+        let written = |id: &str, cut_at: Option<(u32, u32)>, scale: f64| WrittenSymbol {
             id: id.into(),
             filter_dependent: false,
             nodes: 0,
             nesting: PatternNesting { at: 0, levels: 0 },
             in_link: false,
             links: None,
-            sampled: crate::export::SampledFor { canvas: None, page: None },
+            sampled: crate::export::SampledFor { canvas: None, page: Some(crate::export::DrawnSize::of(Affine::scale(scale))) },
             in_mask: None,
             copies: 0,
             masks: vec![],
             art: ArtNesting { cut_at, ..Default::default() },
         };
-        let used = |ids: &[(&str, Option<(u32, u32)>)], any_art: bool| {
-            let defs: [Vec<WrittenSymbol>; 2] = [ids.iter().map(|(id, cut_at)| written(id, *cut_at)).collect(), vec![]];
+        let used = |ids: &[(&str, Option<(u32, u32)>, f64)], text_left: bool, any_art: bool| {
+            let defs: [Vec<WrittenSymbol>; 2] = [ids.iter().map(|(id, cut_at, scale)| written(id, *cut_at, *scale)).collect(), vec![]];
             let at = ArtPosition { any_art, ..Default::default() };
-            written_symbol(&defs, 0, &sizes, false, at, |w| w.art.serves(at)).map(|w| w.id.clone())
+            written_symbol(&defs, 0, &sizes, text_left, at, |w| w.art.serves(at)).map(|w| w.id.clone())
         };
-        let (cut, whole) = (("cut", Some((MAX_SYMBOL_NEST, 0))), ("whole", None));
-        assert_eq!(used(&[cut, whole], true).as_deref(), Some("whole"));
-        assert_eq!(used(&[whole, cut], true).as_deref(), Some("whole"));
-        assert_eq!(used(&[cut], true).as_deref(), Some("cut"));
-        assert_eq!(used(&[cut], false), None);
+        let cut_at = Some((MAX_SYMBOL_NEST, 0));
+        let (cut, whole, whole_for_another_size) = (("cut", cut_at, 1.0), ("whole", None, 1.0), ("whole for another size", None, 4.0));
+        for text_left in [false, true] {
+            for other in [whole, whole_for_another_size] {
+                assert_eq!(used(&[cut, other], text_left, true).as_deref(), Some(other.0), "after the cut one, text left: {text_left}");
+                assert_eq!(used(&[other, cut], text_left, true).as_deref(), Some(other.0), "before the cut one, text left: {text_left}");
+            }
+            assert_eq!(used(&[cut], text_left, true).as_deref(), Some("cut"), "text left: {text_left}");
+            assert_eq!(used(&[cut], text_left, false), None, "text left: {text_left}");
+        }
+        // While the file takes more definitions, one is written for a size that none is sampled for.
+        assert_eq!(used(&[whole_for_another_size], true, true), None);
+        assert_eq!(used(&[whole_for_another_size], false, true).as_deref(), Some("whole for another size"));
     }
 
     /// At the text limit, an instance in too many others for its symbol's definition is left out.

@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -312,30 +312,65 @@ pub(super) fn encode(doc: &Document, p: &Value, compressed: bool, base: LinkBase
     crate::cmd::rasterfx::on_deep_stack_for_svg(doc, || encode(LinkBase { doc: file, relative, alternate: None }))
 }
 
-/// Encode SVG files with prepared raster effects and warnings for the artwork they contain.
+/// What an SVG export has settled and read of a document before it writes the files.
+#[derive(Default)]
+struct Preparation {
+    opts: ExportOptions,
+    /// The artboards to write, and whether the export names them ([`plan`]).
+    boards: Vec<Option<usize>>,
+    chosen: bool,
+    /// The native document that Preserve Editing embeds.
+    native: Option<super::native::SavedAttachment>,
+    /// The warnings of the linked and placed files, and the checks of the links that the files hold.
+    warnings: Vec<String>,
+    checks: super::super::links::SvgLinkChecks,
+    /// The strokes counted by [`vectorcraft_render::addons::halftone::uncut_strokes`] before the export.
+    uncut_before: u64,
+}
+
+/// Encode SVG files with prepared raster effects and warnings for the artwork they contain. The files are
+/// written where their recursion has room, which the art of the placed files that were read for them counts
+/// toward.
 fn encode_flattening(
     doc: &Document,
     p: &Value,
     compressed: bool,
     base: LinkBase<'_>,
-    flatten: impl Fn(&Document, bool) -> (Option<Document>, LostImages, crate::cmd::rasterfx::BlendLosses),
+    flatten: impl Fn(&Document, bool) -> (Option<Document>, LostImages, crate::cmd::rasterfx::BlendLosses) + Sync,
 ) -> Result<Encoded, String> {
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
-    let (mut opts, boards, chosen) = plan(doc, p)?;
+    let (opts, boards, chosen) = plan(doc, p)?;
     // Preserve editing embeds the native document (once, shared by every file).
     let native = opts.preserve_editing.then(|| native_attachment(doc));
     // Draw linked files as vectors when available, or their previews with a warning. Keep
     // that preparation out of the native attachment so missing links remain relinkable.
-    let links = opts.images == vectorcraft_svg::ImageMode::Link;
     let checks = super::super::links::SvgLinkChecks::default();
-    let (full, mut warnings) = if links {
+    let (full, warnings) = if opts.images == vectorcraft_svg::ImageMode::Link {
         crate::cmd::place::document::full_documents_for_svg_links(doc, base, &checks)
     } else {
         crate::cmd::place::document::full_documents(doc, base)
     };
+    let prepared = Mutex::new(Preparation { opts, boards, chosen, native, warnings, checks, uncut_before });
+    crate::cmd::rasterfx::on_deep_stack_for_svg(&full, || {
+        // The work runs once, so it takes what was prepared.
+        let prepared = std::mem::take(&mut *prepared.lock().unwrap_or_else(PoisonError::into_inner));
+        write_prepared(&full, prepared, p, compressed, &flatten)
+    })
+}
+
+/// The files of [`encode_flattening`] for `full`, the document with its linked and placed files read.
+fn write_prepared(
+    full: &Document,
+    prepared: Preparation,
+    p: &Value,
+    compressed: bool,
+    flatten: impl Fn(&Document, bool) -> (Option<Document>, LostImages, crate::cmd::rasterfx::BlendLosses),
+) -> Result<Encoded, String> {
+    let Preparation { mut opts, boards, chosen, native, mut warnings, checks, uncut_before } = prepared;
+    let links = opts.images == vectorcraft_svg::ImageMode::Link;
     let _reads = full.use_prepared_placed_reads();
     // The artboards' background colors, behind the art (the editing data keeps them as colors).
-    let filled = super::export::with_artboard_fills(&full, p, boards.iter().flatten().copied())?;
+    let filled = super::export::with_artboard_fills(full, p, boards.iter().flatten().copied())?;
     let art = filled.without_template_sublayers();
     // The art draws no fill in an open path when Document Setup says so; the editing data keeps it.
     let art = art.with_open_fills_hidden();
@@ -1010,8 +1045,8 @@ fn svg_reports_preparation_fallback_when_only_raster_padding_reaches_the_artboar
 fn svg_prepares_padding_sources_together_before_one_at_a_time() {
     use craft_geom::{Affine, Rect, shapes};
     use serde_json::json;
-    use std::cell::Cell;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use vectorcraft_doc::{Appearance, Effect, Node, NodeKind, Symbol, setup::Background};
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, note_lobe_fallback, with_trim_inner_lobes};
 
@@ -1035,10 +1070,10 @@ fn svg_prepares_padding_sources_together_before_one_at_a_time() {
             place(110.0);
         }
         let far: Vec<_> = (0..8).map(|i| place(700.0 + 40.0 * f64::from(i))).collect();
-        let preparations = Cell::new(0);
+        let preparations = AtomicUsize::new(0);
         // Stand in for a stroke outline that keeps its lobes while the last far instance is prepared.
         let flatten = |d: &Document, filters| {
-            preparations.set(preparations.get() + 1);
+            preparations.fetch_add(1, Ordering::Relaxed);
             if far.last().is_some_and(|id| d.node(*id).is_some()) {
                 note_lobe_fallback();
             }
@@ -1049,7 +1084,7 @@ fn svg_prepares_padding_sources_together_before_one_at_a_time() {
         assert!(!out.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES), "near={near}");
         // The document, the art over the artboard, the padding sources together, and with the
         // near instance each of the nine on its own.
-        assert_eq!(preparations.get(), if near { 12 } else { 3 }, "preparations, near={near}");
+        assert_eq!(preparations.into_inner(), if near { 12 } else { 3 }, "preparations, near={near}");
     }
 }
 
@@ -1181,14 +1216,75 @@ fn selected_svg_artboards_report_only_their_cut_brush_strokes() {
         assert_eq!(svg.warnings.iter().filter(|w| *w == STROKE_CUT).count(), count, "{params}");
     }
 
-    let preparations = std::cell::Cell::new(0);
+    let preparations = std::sync::atomic::AtomicUsize::new(0);
     let svg = encode_flattening(&doc, &json!({"artboard": 1}), false, LinkBase::default(), |_, _| {
-        preparations.set(preparations.get() + 1);
+        preparations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         (None, LostImages::default(), Default::default())
     })
     .unwrap();
     assert!(!svg.warnings.iter().any(|w| w == STROKE_CUT));
-    assert_eq!(preparations.get(), 1);
+    assert_eq!(preparations.into_inner(), 1);
+}
+
+/// 30 symbols nested in one another in a placed file are in the SVG that a thread with a 640 KB stack writes.
+#[cfg(test)]
+#[test]
+fn nested_symbols_of_a_placed_file_are_written_on_a_small_stack() {
+    let doc = crate::cmd::rasterfx::placing_nested_symbols("svg-symbols-30", 30);
+    assert!(!vectorcraft_doc::depth::nests_art_past(&doc, 0), "the document has no symbols of its own");
+    let write = move || encode(&doc, &serde_json::json!({}), false, LinkBase::default()).map(|out| out.files);
+    let files = std::thread::Builder::new().stack_size(640 << 10).spawn(write).unwrap().join().unwrap().unwrap();
+    let svg = std::str::from_utf8(&files[0].1).unwrap();
+    assert!(svg.contains("#00ff00"), "the art of the innermost symbol is written: {svg}");
+}
+
+/// A placed file that the export is the first to read counts too: the files are written on a thread of their own
+/// when more than nine levels are in one another, the placed file one of them.
+#[cfg(test)]
+#[test]
+fn nested_symbols_of_a_placed_file_count_once_the_export_has_read_it() {
+    use std::collections::HashSet;
+    use vectorcraft_doc::placed_document::key_for;
+    use vectorcraft_doc::{LinkInfo, PageBox, PlacedDocument, links::hash_bytes};
+
+    let dir = vectorcraft_testkit::TempDir::new("svg-placed-symbols");
+    // The first session sets how placed files are read.
+    let _session = crate::Session::new();
+    for (levels, moves) in [(8, false), (9, true)] {
+        let (mut file, art) = crate::cmd::rasterfx::nested_symbols(levels);
+        let layer = file.layers[0].id;
+        file.insert(Some(layer), 0, art).unwrap();
+        let bytes = vectorcraft_format::save_file(&file);
+        let path = dir.join(format!("symbols-{levels}.vectorcraft"));
+        std::fs::write(&path, &bytes).unwrap();
+        let hash = hash_bytes(&bytes);
+        let placed = PlacedDocument {
+            key: key_for(&hash, 1, false, PageBox::Crop),
+            link: LinkInfo { page: Some(1), hash: Some(hash), ..LinkInfo::new(path.to_string_lossy()) },
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: 100.0,
+            height: 100.0,
+            xf: craft_geom::Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut doc = Document::new(100.0, 100.0);
+        let placed = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, placed).unwrap();
+        assert!(!vectorcraft_doc::depth::draws_deep_with_files(&doc, 1), "{levels} levels: the file is not read yet");
+
+        let threads = Mutex::new(HashSet::new());
+        let out = encode_flattening(&doc, &serde_json::json!({}), false, LinkBase::default(), |d, filters| {
+            threads.lock().unwrap().insert(std::thread::current().id());
+            crate::cmd::rasterfx::flatten_pixel_effects_for(d, filters)
+        })
+        .unwrap();
+        let svg = std::str::from_utf8(&out.files[0].1).unwrap();
+        assert!(svg.contains("#00ff00"), "{levels} levels: {svg}");
+        let here = HashSet::from([std::thread::current().id()]);
+        assert_eq!(threads.into_inner().unwrap() != here, moves, "{levels} levels");
+    }
 }
 
 #[cfg(test)]
