@@ -579,15 +579,40 @@ pub(crate) fn close_unseen(app: &mut VectorcraftApp) {
 }
 
 fn quit_unseen(app: &mut VectorcraftApp) {
+    keep_changes(app, |app| background::wait_awaited_within(app, copy_wait()));
+    app.close_waits.quit_now = true;
+    app.status("quit");
+}
+
+/// Keeps the unsaved changes in recovery copies and then gives work on the font store its time with `wait`, or drops the
+/// copies when nothing is unsaved.
+fn keep_changes(app: &mut VectorcraftApp, wait: impl FnOnce(&mut VectorcraftApp)) {
     if !any_dirty(app) && app.background.idle() {
         // Nothing unsaved is left: no recovery copies either.
         vectorcraft_engine::cmd::recovery::forget_all(&mut app.session);
-    } else {
-        copy_changes(app);
-        background::wait_awaited_within(app, copy_wait());
+        return;
     }
-    app.close_waits.quit_now = true;
-    app.status("quit");
+    // The copies come before the drafts, which can take long to apply, and once more with the applied drafts.
+    if copy_changes(app) && apply_drafts(app) {
+        copy_changes(app);
+    }
+    wait(app);
+}
+
+/// Applies the SVG Source drafts, which a recovery copy does not hold, as a save does → whether there were any. A draft
+/// that is not valid can't be kept.
+fn apply_drafts(app: &mut VectorcraftApp) -> bool {
+    let drafts: Vec<u64> = app.session.documents().iter().map(|d| d.uid).filter(|uid| app.ui.svg_source_editor.dirty_for(*uid)).collect();
+    for uid in &drafts {
+        let Some(i) = position(app, *uid) else { continue };
+        app.session.set_active(i);
+        match crate::panels::svg_source::prepare_for_save(app, |_| Ok(())) {
+            Ok(None) => {}
+            Ok(Some(_)) => log::warn!("an SVG Source draft that is not valid was left out of the recovery copies"),
+            Err(e) => log::warn!("an SVG Source draft was left out of the recovery copies: {e}"),
+        }
+    }
+    !drafts.is_empty()
 }
 
 /// See [`VectorcraftApp::session_ends`]. An app that is only asked to close goes on with its copies, as with periodic
@@ -596,7 +621,10 @@ pub(crate) fn session_ends(app: &mut VectorcraftApp, closes: bool) {
     if closes {
         #[cfg(not(target_arch = "wasm32"))]
         app.leave_pending_update();
-        quit_unseen(app);
+        // The system gives the app about five seconds in all: a font that is not being written yet gets none of them.
+        keep_changes(app, |app| background::wait_awaited_for(app, std::time::Duration::ZERO, copy_wait()));
+        app.close_waits.quit_now = true;
+        app.status("quit");
     } else if any_dirty(app) {
         copy_changes(app);
     }
@@ -604,11 +632,13 @@ pub(crate) fn session_ends(app: &mut VectorcraftApp, closes: bool) {
 
 /// Writes recovery copies of the changes made since the last ones, before the app closes without a
 /// question about them. A copy still being written in the background may never end: they wait for it
-/// for [`copy_wait`] at most.
-fn copy_changes(app: &mut VectorcraftApp) {
-    if let Err(e) = vectorcraft_engine::cmd::recovery::save_within(&mut app.session, copy_wait()) {
+/// for [`copy_wait`] at most. → Whether each document that needs a copy has one.
+fn copy_changes(app: &mut VectorcraftApp) -> bool {
+    let saved = vectorcraft_engine::cmd::recovery::save_within(&mut app.session, copy_wait());
+    if let Err(e) = &saved {
         log::warn!("vectorcraft: no recovery copies before quitting: {e}");
     }
+    saved.is_ok()
 }
 
 /// The drawing or its SVG Source editor has edits that still need saving.

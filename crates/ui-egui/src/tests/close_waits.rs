@@ -215,6 +215,39 @@ fn the_end_of_the_session_keeps_copies_of_unsaved_changes() {
     }
 }
 
+/// The copies made when the app closes without a question hold the SVG Source draft, also of a document without other
+/// changes that is not in front. A draft that is not valid leaves the copy of the document's other changes.
+#[test]
+fn copies_made_without_a_question_hold_the_svg_source_draft() {
+    for (session, valid, edited) in [(true, true, true), (true, true, false), (true, false, true), (false, true, false)] {
+        let case = format!("the end of the session: {session}, valid: {valid}, edited: {edited}");
+        let gate = Gate::default();
+        let mut app = app(gate.clone()).0;
+        let store = recovery(&mut app);
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("path.create", json!({"d": "M10 10 L50 10"})).unwrap();
+        if !edited {
+            app.run("file.save", json!({"path": A})).unwrap();
+            release(&mut app, &gate);
+        }
+        assert_eq!(app.session.active().unwrap().is_dirty(), edited, "{case}");
+        crate::panels::svg_source::stage_draft_for_test(&mut app, |source| {
+            if valid { source.replace("L50 10", "L70 10") } else { source.replace("</svg>", "") }
+        });
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        if session {
+            app.session_ends(true);
+        } else {
+            app.close_without_questions();
+        }
+        let names = store.list().unwrap();
+        let copy = names.iter().find(|n| n.ends_with(".vectorcraft")).unwrap_or_else(|| panic!("{case}: no copy"));
+        let doc = vectorcraft_format::load(&store.read(copy).unwrap()).unwrap();
+        assert_eq!(vectorcraft_svg::source::project(&doc).source.contains("L70 10"), valid, "{case}");
+        assert!(app.quits(), "{case}");
+    }
+}
+
 /// A recovery copy that does not end holds neither the second close of a window without graphics, nor the end of the
 /// session, nor Quit Without Waiting, which asks about the document that has no copy.
 #[test]

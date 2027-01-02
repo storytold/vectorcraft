@@ -26037,8 +26037,8 @@ change. A copy also records the document's own file and the files it was read fr
 edits stay unsaved, such as a `file.saveCopy` over an opened template, the next round writes the copy again. A copy
 goes when its document is saved, reverted or closed, so copies still there after the app quits were left
 by a crash, with two exceptions. When Windows ends the session while the app runs (a sign-out, a restart or a shutdown),
-the app writes copies of the changes made since the last ones and closes without asking, and the next start offers them;
-without unsaved changes it leaves none. When an installer asks the app to close, the app writes them too and asks as
+the app writes copies of the changes made since the last ones, with a valid SVG Source draft applied, and closes without
+asking, and the next start offers them; without unsaved changes it leaves none. When an installer asks the app to close, the app writes them too and asks as
 usual when its window is closed. On macOS and Linux, when the folder of a saved file does not answer within two seconds,
 the save succeeds and the copy that the document has stays until that folder has been flushed to the disk, also after the
 document is closed or the app quits. The save does not make a copy: a document that was saved before the app started its
