@@ -185,7 +185,8 @@ struct RunNames<'a> {
 }
 
 impl RunNames<'_> {
-    /// Whether the file describes the fonts of runs `a` and `b` alike, as it does for two spellings of a style.
+    /// Whether the file names one font for runs `a` and `b`, as it does for two spellings of a style. It names
+    /// two versions of a font apart.
     fn alike(&mut self, a: usize, b: usize) -> bool {
         if a == b {
             return true;
@@ -194,7 +195,7 @@ impl RunNames<'_> {
             self.names.entry(run).or_insert_with(|| self.t.runs.get(run).map(|r| FaceNames::of(&r.style)));
         }
         let (Some(Some(a)), Some(Some(b))) = (self.names.get(&a), self.names.get(&b)) else { return false };
-        (a.weight, a.italic, a.stretch) == (b.weight, b.italic, b.stretch) && same_family(a.first(), b.first())
+        (a.weight, a.italic, a.stretch) == (b.weight, b.italic, b.stretch) && same_family(a.first(), b.first()) && !a.clashes(b, b.first())
     }
 }
 

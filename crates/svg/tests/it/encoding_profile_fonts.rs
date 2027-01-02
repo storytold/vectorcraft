@@ -764,16 +764,23 @@ fn a_variation_selector_picks_no_form_for_a_standard_composer() {
 }
 
 /// A selector after a soft hyphen picks the form in the font of the character before the hyphen, also where
-/// that font has no glyph for the selector and another one draws it. A selector in type that names another font
-/// picks none.
+/// that font has no glyph for the selector and another one draws it. A selector in type that names another font,
+/// or another version of the font, picks none.
 #[test]
 fn standard_variation_warning_skips_a_soft_hyphen() {
     use vectorcraft_doc::Composer;
-    use vectorcraft_text::test_fonts::{one_glyph_font, source_sans_gid, with_variation_sequences};
+    use vectorcraft_text::test_fonts::{name_table, one_glyph_font, source_sans_gid, with_tables, with_variation_sequences};
     const FAMILY: &str = "Soft Hyphen Variation Test";
-    let font = one_glyph_font(FAMILY, "SoftHyphenVariationTest-Regular", "क").unwrap();
+    const POSTSCRIPT: &str = "SoftHyphenVariationTest-Regular";
+    const VERSION: &str = "Version 2.000";
+    let db = vectorcraft_text::FontDb::global();
+    let font = one_glyph_font(FAMILY, POSTSCRIPT, "क").unwrap();
     let font = with_variation_sequences(&font, &[('क', '\u{fe00}', source_sans_gid('n'))]).unwrap();
-    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    let names = name_table(&[(1, FAMILY), (2, "Regular"), (5, VERSION), (6, POSTSCRIPT)]);
+    let second = with_tables(&font, &[(b"name", names)]).unwrap();
+    assert_eq!([db.add_font(font), db.add_font(second)], [1, 1]);
+    let version = |v: Option<&str>| db.face_version(FAMILY, "Regular", v).unwrap().version.clone();
+    assert_eq!([version(None), version(Some(VERSION))], ["", VERSION], "the first font is the default");
 
     let st = style(FAMILY, "Regular");
     let embed = ExportOptions { embed_fonts: true, ..Default::default() };
@@ -784,6 +791,7 @@ fn standard_variation_warning_skips_a_soft_hyphen() {
         // Another spelling of the style names the same font.
         (vec![("क", st.clone()), ("\u{ad}\u{fe00}", style(FAMILY, "regular"))], 1),
         (vec![("क", st.clone()), ("\u{ad}\u{fe00}", other)], 0),
+        (vec![("क", st.clone()), ("\u{ad}\u{fe00}", CharStyle { font_version: Some(VERSION.into()), ..st.clone() })], 0),
     ] {
         let mut d = Document::new(300.0, 200.0);
         let mut standard = text(Point::new(20.0, 60.0), &written);
@@ -799,7 +807,7 @@ fn standard_variation_warning_skips_a_soft_hyphen() {
         let characters: String = o.svg.split('<').filter_map(|part| part.split_once('>')).map(|(_, characters)| characters).collect();
         assert_eq!(characters.matches("क\u{fe00}").count(), 2, "{}", o.svg);
         let warnings = o.warnings.iter().filter(|w| w.contains(FAMILY) && w.contains("variation selectors")).count();
-        let runs: Vec<_> = written.iter().map(|(s, st)| (*s, &st.font_family, &st.font_style)).collect();
+        let runs: Vec<_> = written.iter().map(|(s, st)| (*s, &st.font_family, &st.font_style, &st.font_version)).collect();
         assert_eq!(warnings, expected, "{runs:?}: {:?}", o.warnings);
     }
 }
