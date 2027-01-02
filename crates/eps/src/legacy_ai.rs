@@ -969,15 +969,23 @@ fn written_of_empty_clip(clip: &Arc<Node>, hidden: bool) -> Option<Arc<Node>> {
 }
 
 /// `n`, a clipping path or a piece of one, when its type frame, its Crop Marks or, with `strokes`, a stroke along
-/// its outline shows. Stroked type with characters counts also when they are all blank, as it is written as type. A
-/// group keeps only the pieces that count, and is left without any when its own Crop Marks alone show. Hidden
-/// pieces count with `hidden`. `None` when nothing of it does.
+/// its outline shows, without its fills. Stroked type with characters counts also when they are all blank, as it can
+/// be written as type. A group keeps only the pieces that count, and is left without any when its own Crop Marks
+/// alone show. Hidden pieces count with `hidden`. `None` when nothing of it does.
 fn pieces_shown(n: &Arc<Node>, strokes: bool, hidden: bool) -> Option<Arc<Node>> {
     let NodeKind::Group { children, clip: false } = &n.kind else {
         let marked = || n.clip_crop_marks().is_some() && n.visual_bounds().is_some();
         let has_characters = || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| !r.text.is_empty()));
         let stroked = || strokes && n.strokes_as_clip() && (has_characters() || !hides_clipped(n));
-        return (n.clip_paint().background.is_some() || marked() || stroked()).then(|| n.clone());
+        if n.clip_paint().background.is_none() && !marked() && !stroked() {
+            return None;
+        }
+        // The fills paint inside the clip, which shows nothing. The paint of a type path does not.
+        let mut shown = n.only_strokes();
+        if let (NodeKind::Text(own), NodeKind::Text(t)) = (&n.kind, &mut shown.kind) {
+            t.type_path_paint.clone_from(&own.type_path_paint);
+        }
+        return Some(Arc::new(shown));
     };
     let shown = children.iter().filter(|c| c.visible || hidden);
     let pieces: Vec<_> = shown.filter_map(|c| pieces_shown(c, strokes, hidden)).collect();

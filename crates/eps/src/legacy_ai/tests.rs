@@ -8719,6 +8719,18 @@ fn data_of_a_clip_without_an_outline_gives_a_warning_where_its_marks_or_strokes_
         ("empty type with a stroke", |doc| noted(type_of(doc, "", red())), false, false),
         ("a space with a stroke", |doc| noted(type_of(doc, " ", red())), true, true),
         (
+            "a space with a stroke and a fill of a pattern with a note",
+            |doc| {
+                let mut n = type_of(doc, " ", red());
+                if let NodeKind::Text(t) = &mut n.kind {
+                    t.runs[0].style.fill = vectorcraft_doc::pattern::pattern_paint("Dots");
+                }
+                n
+            },
+            true,
+            false,
+        ),
+        (
             "a group with marks around empty type",
             |doc| {
                 let text = type_of(doc, "", Paint::None);
@@ -8757,7 +8769,7 @@ fn data_of_a_clip_without_an_outline_gives_a_warning_where_its_marks_or_strokes_
         ("empty type with marks that hides art with a note", |doc| marked(type_of(doc, "", Paint::None)), true, false),
     ];
     for (what, make, written, warned) in cases {
-        let mut doc = Document::new(100.0, 100.0);
+        let mut doc = noted_resources();
         let mut clip = make(&mut doc);
         clip.set_clipping_path(true);
         assert!(super::hides_clipped(&clip), "{what}");
