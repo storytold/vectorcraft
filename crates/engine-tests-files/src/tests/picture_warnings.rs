@@ -240,6 +240,54 @@ fn a_picture_does_not_tell_of_an_incomplete_brush_that_draws_nothing() {
     }
 }
 
+/// An instance that paints a stroke without paint or weight gives it a weight of 1 pt, so the art of its brush counts.
+#[test]
+fn a_picture_tells_of_an_incomplete_brush_on_a_stroke_that_an_instance_paints() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+
+    for (stroke, want) in [(None, 0), (Some(Paint::solid(Color::BLACK)), 1)] {
+        let mut s = new_document(200.0);
+        let [square, painted] = [20.0, 100.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
+        s.edit("Set Up", |d, _| {
+            let mut art = Arc::unwrap_or_clone(d.remove(square).unwrap());
+            art.appearance.effects = vec![absent()];
+            vectorcraft_brush::store(d, &[Brush { name: "Mark".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) }]);
+            let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            look.stroke_mut().unwrap().brush = Some("Mark".into());
+            let mut art = d.remove(painted).unwrap();
+            Arc::make_mut(&mut art).appearance = look.into();
+            d.symbols.push(Symbol { name: "Pair".into(), art, dynamic: true });
+            let mut n = pair(d.alloc_id(), None);
+            if stroke.is_some() {
+                n.extras_mut().symbol_overrides.push(SymbolOverride { stroke: stroke.clone(), ..Default::default() });
+            }
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(warnings(&mut s), want, "the stroke of the instance: {stroke:?}");
+    }
+}
+
+/// An effect on the fill of an open path does not count when the document setup leaves that fill out.
+#[test]
+fn a_picture_does_not_tell_of_an_incomplete_effect_on_an_open_fill_that_is_left_out() {
+    for (left_out, want) in [(false, 1), (true, 0)] {
+        let mut s = new_document(200.0);
+        s.edit("Set Up", |d, _| {
+            d.setup.dont_fill_open_paths = left_out;
+            let corner = PathData::from_bezpath(&BezPath::from_svg("M20 20 L60 20 L60 60").unwrap());
+            let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 2.0);
+            look.fill_mut().unwrap().effects = vec![absent()];
+            let n = Node::path(d.alloc_id(), corner, look);
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(warnings(&mut s), want, "open fills left out: {left_out}");
+    }
+}
+
 /// A 3D object in the base color of its library material shows none of its pattern, so the pattern does not count.
 #[test]
 fn a_picture_does_not_tell_of_an_incomplete_pattern_under_the_base_color_of_a_3d_object() {

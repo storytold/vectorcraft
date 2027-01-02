@@ -915,7 +915,7 @@ fn an_export_tells_of_the_shaded_faces_in_a_placed_document() {
 }
 
 /// A vector file writes the brush of a stroke at weight 0 as at weight 1, so the 3D object in the art of the brush gives a
-/// reason. A picture draws no such stroke.
+/// reason. A picture draws no such stroke, and neither does a page printed as a bitmap.
 #[test]
 fn an_export_tells_of_the_shaded_faces_of_a_brush_where_it_draws_the_stroke() {
     for (width, in_picture) in [(1.0, [1, 0]), (0.0, [0, 0])] {
@@ -931,9 +931,12 @@ fn an_export_tells_of_the_shaded_faces_of_a_brush_where_it_draws_the_stroke() {
             Ok(())
         })
         .unwrap();
-        for (format, want) in [("svg", [1, 0]), ("png", in_picture)] {
-            let reply = s.execute("document.export", &json!({"format": format, "artboard": 0})).unwrap();
-            assert_eq!(reasons(&reply), want, "{format}, weight {width}");
+        for (command, params, want) in [
+            ("document.export", json!({"format": "svg", "artboard": 0}), [1, 0]),
+            ("document.export", json!({"format": "png", "artboard": 0}), in_picture),
+            ("file.print", json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true}}}), in_picture),
+        ] {
+            assert_eq!(reasons(&s.execute(command, &params).unwrap()), want, "{command} {params}, weight {width}");
         }
     }
 }

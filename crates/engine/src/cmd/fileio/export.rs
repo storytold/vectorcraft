@@ -1212,17 +1212,21 @@ pub(super) fn with_placed_as_groups(doc: &Document, hidden: HiddenArtwork) -> Co
 
 /// `doc`, its placed documents groups already, without the brushes of strokes at weight 0. Strokes in a blend keep
 /// theirs, because its steps can have a weight between those of its members, and so do the strokes in symbols when a
-/// blend holds an instance of any.
+/// blend holds an instance of any. A stroke without paint keeps its brush too: an instance that paints it gives it a
+/// weight.
 fn without_weightless_brushes(doc: Cow<'_, Document>) -> Cow<'_, Document> {
+    fn weightless(stroke: &vectorcraft_doc::StrokeLayer) -> bool {
+        stroke.brush.is_some() && stroke.width <= 0.0 && !stroke.paint.is_none()
+    }
     fn has_one(n: &Node) -> bool {
-        let weightless = |item: &AppearanceItem| matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some() && s.width <= 0.0);
         let type_path = if let NodeKind::Text(t) = &n.kind { t.type_path_appearance() } else { None };
-        n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)).any(weightless)
+        let mut items = n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items));
+        items.any(|item| matches!(item, AppearanceItem::Stroke(s) if weightless(s)))
     }
     fn drop_brushes(look: &mut vectorcraft_doc::Appearance) {
         for item in &mut look.items {
             if let AppearanceItem::Stroke(stroke) = item
-                && stroke.width <= 0.0
+                && weightless(stroke)
             {
                 stroke.brush = None;
             }
@@ -1757,7 +1761,8 @@ fn held_art_over(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt, el
 /// area, unless an effect of the group reads the members together ([`MembersElsewhere::EffectsOff`]). Objects at 0%
 /// opacity do not count in a picture that leaves them out ([`leave_out_clear_art`]). The art of a brush counts for the
 /// strokes that draw with it, which strokes at weight 0 do not ([`without_weightless_brushes`]), and the art of a placed
-/// file as that of a group ([`with_placed_as_groups`]). `None` checks the whole document, and an empty list no art
+/// file as that of a group ([`with_placed_as_groups`]). The fill of an open path that the document setup leaves out does
+/// not count ([`Document::with_open_fills_hidden`]). `None` checks the whole document, and an empty list no art
 /// ([`Encoded::areas`]).
 ///
 /// [`leaves_drawn_effect_incomplete`]: vectorcraft_render::effects::leaves_drawn_effect_incomplete
@@ -1769,6 +1774,7 @@ pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom
     }
     let shows = || {
         let doc = &*doc.without_template_sublayers();
+        let doc = &*doc.with_open_fills_hidden();
         let mut scoped = without_weightless_brushes(with_placed_as_groups(doc, held.hidden));
         if !held.clear {
             scoped = with_clear_art_of_instances(scoped);

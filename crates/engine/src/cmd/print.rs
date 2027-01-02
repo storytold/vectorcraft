@@ -314,8 +314,15 @@ struct CachedPreviewArt {
     type_measured: u64,
     art: PreparedPrintArt,
     files: Arc<super::links::OutputFiles>,
-    /// The areas whose objects the last preview prints, and their [`printed_face_warnings`].
-    face_warnings: Option<(Vec<Rect>, Vec<String>)>,
+    /// The [`printed_face_warnings`] of the last preview.
+    face_warnings: Option<FaceWarnings>,
+}
+
+/// The [`printed_face_warnings`] of a preview that prints the objects in `areas`, as a bitmap or not.
+struct FaceWarnings {
+    areas: Vec<Rect>,
+    bitmap: bool,
+    warnings: Vec<String>,
 }
 
 impl CachedPreviewArt {
@@ -478,14 +485,14 @@ impl PreviewArtCache {
     }
 
     /// The [`printed_face_warnings`] of the prepared artwork over `areas`. They are made again only for other
-    /// artwork or areas: most settings of the Print dialog change neither.
-    fn face_warnings(&mut self, areas: &[Rect]) -> Vec<String> {
+    /// artwork or areas, or when `bitmap` changes: most settings of the Print dialog change none of these.
+    fn face_warnings(&mut self, areas: &[Rect], bitmap: bool) -> Vec<String> {
         let Some(cached) = &mut self.prepared else { return vec![] };
-        if let Some((_, warnings)) = cached.face_warnings.as_ref().filter(|(of, _)| of == areas) {
-            return warnings.clone();
+        if let Some(made) = cached.face_warnings.as_ref().filter(|made| made.areas == areas && made.bitmap == bitmap) {
+            return made.warnings.clone();
         }
-        let warnings = printed_face_warnings(&cached.art.doc, areas);
-        cached.face_warnings = Some((areas.to_vec(), warnings.clone()));
+        let warnings = printed_face_warnings(&cached.art.doc, areas, bitmap);
+        cached.face_warnings = Some(FaceWarnings { areas: areas.to_vec(), bitmap, warnings: warnings.clone() });
         warnings
     }
 }
@@ -583,8 +590,8 @@ fn preview_job(s: &Session, p: &Value, mut cache: Option<&mut PreviewArtCache>) 
     let ArtWarnings { fallbacks: mut warnings, typed, mut images, missing_image, .. } = art_warnings(doc, &laid, &printed, bitmap, omits, postscript);
     let printed = shown_areas(&printed, bitmap);
     let faces = match cache.as_deref_mut() {
-        Some(cache) => cache.face_warnings(&printed),
-        None => printed_face_warnings(full, &printed),
+        Some(cache) => cache.face_warnings(&printed, bitmap),
+        None => printed_face_warnings(full, &printed, bitmap),
     };
     // Which images a flattener draws is known only once it has run, so with a preset and in
     // PostScript, which is always flattened, all of them count, except those left out of every
@@ -1269,7 +1276,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         note_printed_contours(warning_art, &printed_areas, &contours, bitmap, &mut warnings);
         warnings.extend(printed_resolution_warnings(&lost, warning_art, doc, &objects, &printed_areas, bitmap));
         super::rasterfx::note_left_out(printed_left_out(warning_art, &printed_areas, left_out, bitmap), &mut warnings);
-        warnings.extend(printed_face_warnings(warning_art, &shown_areas(&printed_areas, bitmap)));
+        warnings.extend(printed_face_warnings(warning_art, &shown_areas(&printed_areas, bitmap), bitmap));
         warnings.extend(typed);
         warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
         warnings.extend(r.setting_notes);
@@ -1373,7 +1380,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         }
     }
     super::rasterfx::note_left_out(printed_left_out(warning_art, &areas, left_out, bitmap), &mut warnings);
-    warnings.extend(printed_face_warnings(warning_art, &shown_areas(&areas, bitmap)));
+    warnings.extend(printed_face_warnings(warning_art, &shown_areas(&areas, bitmap), bitmap));
     warnings.extend(typed);
     warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
     for w in plan.setting_notes.iter().chain(&out.setting_notes) {
@@ -1514,10 +1521,13 @@ pub(super) fn shown_areas(areas: &[Rect], bitmap: bool) -> Cow<'_, [Rect]> {
 }
 
 /// Why 3D objects of `art` in Rendered mode print with their shaded faces ([`super::fileio::note_shaded_faces`]).
-/// `areas` are those whose objects print ([`shown_areas`]).
-fn printed_face_warnings(art: &Document, areas: &[Rect]) -> Vec<String> {
+/// `areas` are those whose objects print ([`shown_areas`]). A page printed as a `bitmap` shows what a picture does.
+fn printed_face_warnings(art: &Document, areas: &[Rect], bitmap: bool) -> Vec<String> {
+    use super::fileio::HeldArt;
+
     let mut warnings = vec![];
-    super::fileio::note_shaded_faces(art, Some(areas), super::fileio::HeldArt::default(), &mut warnings);
+    let held = if bitmap { HeldArt::picture() } else { HeldArt::default() };
+    super::fileio::note_shaded_faces(art, Some(areas), held, &mut warnings);
     warnings
 }
 
