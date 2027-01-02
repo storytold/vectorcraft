@@ -695,12 +695,15 @@ fn commands_warn_when_a_solid_leaves_out_an_inline_graphic() {
 }
 
 /// Expanding a blurred instance makes an image of its symbol's art, in which a solid leaves out a graphic, so the
-/// command warns. An instance that stays an instance beside an object that expands gives no warning.
+/// command warns. An instance that stays an instance beside an object that expands gives no warning, and neither does
+/// hidden type in the art, which the instance does not draw.
 #[test]
 fn expanding_an_instance_warns_of_a_graphic_left_out_in_its_symbol() {
     const LEFT_OUT: &str = "An inline graphic is left out of the solid.";
-    for (symbol, blurred, warned) in [("Photo", true, true), ("Photo", false, false), ("Dot", true, false)] {
-        let what = format!("{symbol}, blurred: {blurred}");
+    for (symbol, blurred, hidden, warned) in
+        [("Photo", true, false, true), ("Photo", false, false, false), ("Dot", true, false, false), ("Photo", true, true, false)]
+    {
+        let what = format!("{symbol}, blurred: {blurred}, hidden: {hidden}");
         let mut s = session();
         circle_symbol(&mut s, "Dot", 10.0);
         let image = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
@@ -710,6 +713,16 @@ fn expanding_an_instance_warns_of_a_graphic_left_out_in_its_symbol() {
         s.execute("text.insertInline", &json!({"id": id.0, "at": 1, "symbol": symbol})).unwrap();
         s.execute("effect.apply", &json!({"ids": [id.0], "effect": "threeD.extrude", "item": null, "params": {"depth": 20}})).unwrap();
         let solid = s.execute("symbol.new", &json!({"name": "Solid", "ids": [id.0]})).unwrap()["id"].as_u64().unwrap();
+        if hidden {
+            s.edit("Hide the type beside a dot", |d, _| {
+                let mut art = Node::clone(&d.symbol("Solid").unwrap().art);
+                art.visible = false;
+                let dot = symbol_instance(d, "Dot", Affine::IDENTITY);
+                set_symbol_art(d, "Solid", vec![dot, Arc::new(art)]);
+                Ok(())
+            })
+            .unwrap();
+        }
         let other = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
         s.execute("effect.apply", &json!({"ids": [other], "effect": "path.offsetPath", "params": {"offset": 5}, "item": null})).unwrap();
         if blurred {

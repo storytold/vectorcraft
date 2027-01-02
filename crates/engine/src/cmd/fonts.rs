@@ -1306,11 +1306,11 @@ struct Printed<'a> {
     inline_art: InlineArt,
     /// For the symbol of each inline graphic found in the type of a solid, whether the solid leaves it out.
     unbuilt: HashMap<String, bool>,
-    /// The object whose 3D effect draws the object walked next, when one does.
-    solid: Option<NodeId>,
+    /// The object whose 3D effect draws the object walked next, when one does, with [`Self::paints_around`] for it.
+    solid: Option<(NodeId, bool)>,
     /// For each such object with a clipping group, the inline graphics that its solids leave out where they stand
     /// ([`vectorcraft_render::effects::graphics_left_out_at`]).
-    clipped_out: HashMap<NodeId, Rc<GraphicsOut>>,
+    clipped_out: HashMap<(NodeId, bool), Rc<GraphicsOut>>,
     trace_options: Option<&'a vectorcraft_render::RenderOptions>,
 }
 
@@ -1981,7 +1981,7 @@ impl<'a> Printed<'a> {
         self.brushes_only = reshaped_brushes;
         self.inline_art = Self::inline_art_in(n, inline_art, solid.is_some());
         if inline_art == InlineArt::Drawn && solid.is_some() {
-            self.solid = Some(n.id);
+            self.solid = Some((n.id, self.paints_around));
         }
         self.placed = placed;
         self.live_brushes(n, areas);
@@ -2216,22 +2216,36 @@ impl<'a> Printed<'a> {
 
     /// The inline graphics that the solids around the type walked leave out where they stand, when a clipping group in
     /// them cuts the type ([`InlineArt::InClippedSolid`]). Empty otherwise, and for a solid in the art of a symbol.
+    /// The solids are those of the art that [`Self::shown_solid`] builds ([`Self::measured_art_in`]).
     fn clipped_out(&mut self) -> Rc<GraphicsOut> {
         let Some(solid) = self.solid.filter(|_| self.inline_art == InlineArt::InClippedSolid) else { return Rc::default() };
-        let d = self.d;
-        let found = || d.node(solid).map(|n| vectorcraft_render::effects::graphics_left_out_at(d, n)).unwrap_or_default();
-        self.clipped_out.entry(solid).or_insert_with(|| Rc::new(found())).clone()
+        if let Some(found) = self.clipped_out.get(&solid) {
+            return found.clone();
+        }
+        let (id, painted) = solid;
+        let found = self.d.node(id).map(|n| {
+            let (changed, doc) = self.measured_art_in(painted, n);
+            vectorcraft_render::effects::graphics_left_out_at(doc, changed.as_ref().unwrap_or(n))
+        });
+        let found = Rc::new(found.unwrap_or_default());
+        self.clipped_out.insert(solid, found.clone());
+        found
     }
 
     /// Does the type walked show an inline graphic of symbol `name`? The solids of a 3D effect leave out one that
-    /// they can't be built from, such as one with an image in its art.
+    /// they can't be built from, such as one with an image in its art. That art is the one that
+    /// [`Self::measured_doc`] holds.
     fn shows_graphic(&mut self, name: &str) -> bool {
         match self.inline_art {
             InlineArt::Drawn | InlineArt::Counted | InlineArt::InClippedSolid => true,
             InlineArt::LeftOut => false,
             InlineArt::InSolid => {
-                let d = self.d;
-                !*self.unbuilt.entry(name.to_owned()).or_insert_with(|| vectorcraft_render::effects::solids_leave_out(d, name))
+                if let Some(left_out) = self.unbuilt.get(name) {
+                    return !left_out;
+                }
+                let left_out = vectorcraft_render::effects::solids_leave_out(self.measured_doc(), name);
+                self.unbuilt.insert(name.to_owned(), left_out);
+                !left_out
             }
         }
     }
@@ -3332,7 +3346,12 @@ impl<'a> Printed<'a> {
 
     /// The art and resources to evaluate after omitting over-limit clipping path copies.
     fn measured_art(&self, n: &Node) -> (Option<Node>, &Document) {
-        let changed = self.without_clip_copies().and_then(|fits| fits.clips.art(self.paints_around, n));
+        self.measured_art_in(self.paints_around, n)
+    }
+
+    /// [`Self::measured_art`] of an object that a group or layer around it paints the shape of when `painted` is set.
+    fn measured_art_in(&self, painted: bool, n: &Node) -> (Option<Node>, &Document) {
+        let changed = self.without_clip_copies().and_then(|fits| fits.clips.art(painted, n));
         (changed, self.measured_doc())
     }
 
@@ -4796,6 +4815,108 @@ mod tests {
         assert_eq!(counts(false, true, false), [false, false, true]);
         assert_eq!(counts(true, false, false), [false, true, true]);
         assert_eq!(counts(true, true, true), [false, false, false]);
+    }
+
+    /// A clip group of a rectangle from the left up to `right`, which the Transform effects `copies` copy, over a
+    /// square from 0 to 10 and an image from 40 to 50.
+    fn clipped_image(right: f64, copies: &[Value]) -> Node {
+        use craft_geom::{Affine, shapes};
+        use vectorcraft_doc::Appearance;
+
+        let mut clip = clip_up_to(right, copies);
+        clip.id = NodeId(710);
+        let square = Node::path(NodeId(711), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let image = ImageObject {
+            key: "k".into(),
+            width: 10,
+            height: 10,
+            xf: Affine::translate((40.0, 0.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let image = Node::new(NodeId(712), NodeKind::Image(Box::new(image)));
+        let mut group = Node::group(NodeId(713), vec![Arc::new(clip), Arc::new(square), Arc::new(image)]);
+        group.set_clips(true);
+        group
+    }
+
+    /// A rectangle from far left and above up to `right`, with the Transform effects `copies`.
+    fn clip_up_to(right: f64, copies: &[Value]) -> Node {
+        let shape = craft_geom::shapes::rectangle(Rect::new(-1000.0, -1000.0, right, 1000.0));
+        let mut clip = Node::path(NodeId(700), shape, vectorcraft_doc::Appearance::default());
+        let effects = copies.iter().map(|params| Effect { id: "distort.transform".into(), params: params.clone(), visible: true });
+        clip.appearance.effects = effects.collect();
+        clip
+    }
+
+    /// Type "H" at 40 pt from (20, 60), with symbol "Graphic" inline after it.
+    fn type_with_graphic() -> Node {
+        let style = CharStyle { size: 40.0, ..Default::default() };
+        let mut text = TextObject::point(craft_geom::Point::new(20.0, 60.0), "H", style.clone());
+        text.runs.push(TextRun::inline(vectorcraft_doc::InlineArt::new("Graphic"), style));
+        Node::new(NodeId(701), NodeKind::Text(Box::new(text)))
+    }
+
+    /// Does the walk of `n`, with an Extrude effect, in a document whose symbol "Graphic" has the art `graphic` reach
+    /// that symbol? `painted`: a group around `n` paints its shape. `without_copies`: the document is measured without
+    /// the copies of its clipping paths, as when they do not fit, whatever their number.
+    fn walks_graphic(mut n: Node, graphic: Node, painted: bool, without_copies: bool) -> bool {
+        let mut d = Document::new(300.0, 200.0);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Graphic".into(), art: Arc::new(graphic) });
+        n.appearance.effects.push(Effect { id: "threeD.extrude".into(), params: json!({"depth": 20}), visible: true });
+        let id = n.id;
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        d.resolve_inline_art();
+        let mut walk = Printed::new(&d);
+        if without_copies {
+            let clips = MeasuredClips::default();
+            walk.measured = Some(WithoutClipCopies::new((clips.layers(&d, &d.layers), clips))).into();
+        }
+        walk.paints_around = painted;
+        walk.node(d.node(id).unwrap(), None);
+        walk.symbols.iter().any(|(name, _)| name == "Graphic")
+    }
+
+    /// Past the limit on the copies of clipping paths, the solids of a clipping group leave out the inline graphics
+    /// that they leave out without those copies. The graphic begins right after the letter, and its image is
+    /// more than 100 points further on.
+    #[test]
+    fn a_clipped_solid_leaves_out_graphics_as_it_is_measured() {
+        let plain = || {
+            let mut art = clipped_image(1000.0, &[]);
+            art.set_clips(false);
+            art.children_mut().unwrap().remove(0);
+            art
+        };
+        let one_copy = vec![json!({"moveH": 350, "copies": 1})];
+        for (what, right, copies, painted, without_copies, shown) in [
+            ("the image is outside the clip", 150.0, vec![], false, false, true),
+            ("the image is inside the clip", 1000.0, vec![], false, false, false),
+            ("a copy of the clip that fits shows the image", 150.0, one_copy.clone(), false, false, false),
+            ("a copy that does not fit would show it", 150.0, one_copy.clone(), false, true, true),
+            ("a painted copy shows it", 150.0, one_copy, true, true, false),
+            ("the image is inside a clip with too many copies", 1000.0, vec![json!({"moveH": 1, "copies": 1000}); 3], false, false, false),
+        ] {
+            let mut group = Node::group(NodeId(702), vec![Arc::new(clip_up_to(right, &copies)), Arc::new(type_with_graphic())]);
+            group.set_clips(true);
+            assert_eq!(walks_graphic(group, plain(), painted, without_copies), shown, "{what}");
+        }
+    }
+
+    /// Past that limit, type in a solid shows an inline graphic whose own clipping path hides the image in it once its
+    /// copies are left out.
+    #[test]
+    fn a_solid_leaves_out_a_graphic_as_its_symbol_is_measured() {
+        let copy = vec![json!({"moveH": 100, "copies": 1})];
+        for (what, right, copies, without_copies, shown) in [
+            ("the image is outside the clip", 15.0, vec![], false, true),
+            ("the image is inside the clip", 1000.0, vec![], false, false),
+            ("a copy of the clip that fits shows the image", 15.0, copy.clone(), false, false),
+            ("a copy that does not fit would show it", 15.0, copy, true, true),
+        ] {
+            assert_eq!(walks_graphic(type_with_graphic(), clipped_image(right, &copies), false, without_copies), shown, "{what}");
+        }
     }
 
     /// Past the limit, a clipping path that is painted, by its own fill or by that of its group, keeps its

@@ -4901,11 +4901,13 @@ fn without_graphics(d: &Document, roots: &[NodeId]) -> Vec<(NodeId, String)> {
 }
 
 /// Why the first object in the art of symbol `name`, or of the symbols it shows, whose 3D effect leaves an inline
-/// graphic of type out of its solids does so.
+/// graphic of type out of its solids does so. An instance draws the art of its symbol also when that art itself is
+/// hidden. A hidden object in the art counts only where the steps of a blend can show it.
 fn symbol_without_graphics(d: &Document, name: &str) -> Option<String> {
     let mut seen = HashSet::from([name]);
-    let mut left: Vec<&Node> = d.symbol(name).map(|s| &*s.art).into_iter().collect();
-    while let Some(n) = left.pop() {
+    // Each object with whether the steps of a blend around it can show hidden ones.
+    let mut left: Vec<(&Node, bool)> = d.symbol(name).map(|s| (&*s.art, false)).into_iter().collect();
+    while let Some((n, in_blend)) = left.pop() {
         if (effects::has_solid(n) || effects::has_revolve(n))
             && let Some(why) = effects::drawn_left_out(d, n)
         {
@@ -4917,9 +4919,10 @@ fn symbol_without_graphics(d: &Document, name: &str) -> Option<String> {
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
             && seen.insert(symbol)
         {
-            left.extend(d.symbol(symbol).map(|s| &*s.art));
+            left.extend(d.symbol(symbol).map(|s| (&*s.art, false)));
         }
-        left.extend(n.children().into_iter().flatten().rev().map(|c| &**c));
+        let in_blend = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
+        left.extend(n.children().into_iter().flatten().rev().filter(|c| in_blend || c.visible).map(|c| (&**c, in_blend)));
     }
     None
 }
