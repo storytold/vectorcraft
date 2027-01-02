@@ -100,7 +100,7 @@ pub use expand::{
     with_placement_size, with_placement_work, with_placement_work_limiting_copies, within_placement_room, without_second_charge, work_left,
 };
 pub use expand::{
-    MAX_CORNER_REACH, PlacementCharges, RepeaterCharges, RepeatersInMask, cut_outline, grown_cell_overlap, shows_hidden_members,
+    MAX_CORNER_REACH, PlacementCharges, RepeaterCharges, RepeatersInMask, cut_outline, grown_cell, grown_cell_overlap, shows_hidden_members,
     with_distorted_repeater_work,
 };
 pub(crate) use expand::{

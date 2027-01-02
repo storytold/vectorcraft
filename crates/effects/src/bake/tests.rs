@@ -409,7 +409,7 @@ fn a_placed_image_of_an_instance_takes_the_adjustment_beside_a_reshaped_one() {
 /// makes a Rendered image, and when a 3D effect shades a member and no member makes a Rendered image. An
 /// instance that stays one, as it does when its Transform effect places at most 64 Rasterize images of it or
 /// when the boundary of a Repeater only moves its copies, does not count, and neither does a live object
-/// without instances.
+/// without instances or a hidden member.
 #[test]
 fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
     let mark = instance(52, "Mark", craft_geom::Affine::IDENTITY);
@@ -443,6 +443,15 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
         let image = with_effects(blue_square(55, 100.0), std::slice::from_ref(&rendered));
         Node::group(NodeId(51), vec![Arc::new(image), Arc::new(n)])
     };
+    let hidden = |mut n: Node| {
+        n.visible = false;
+        n
+    };
+    let reshaped_group = || with_effects(Node::group(NodeId(56), vec![Arc::new(blue_square(53, 10.0))]), std::slice::from_ref(&offset));
+    let solid_beside_hidden = |n: Node| {
+        let members = vec![Arc::new(blue_square(53, 10.0)), Arc::new(hidden(n))];
+        with_effects(Node::group(NodeId(56), members), std::slice::from_ref(&extrude))
+    };
     let cases = [
         ("a plain instance", mark.clone(), false),
         ("a Repeater of an instance with a reshaping boundary", repeater(mark.clone(), &offset), true),
@@ -461,6 +470,14 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
         ("a rendered solid beside type with an inline graphic", beside_rendered(graphic_type(52)), true),
         ("a rendered solid beside a reshaped instance", beside_rendered(with_effects(mark.clone(), std::slice::from_ref(&offset))), true),
         ("a shaded solid beside a plain path", beside_shaded(blue_square(53, 10.0)), true),
+        ("a rendered solid beside a hidden reshaped group", beside_rendered(hidden(reshaped_group())), false),
+        ("a rendered solid beside a visible reshaped group", beside_rendered(reshaped_group()), true),
+        ("a rendered solid beside a solid whose instance is hidden", beside_rendered(solid_beside_hidden(mark.clone())), false),
+        (
+            "a shaded solid beside a hidden rendered solid",
+            beside_shaded(hidden(with_effects(blue_square(53, 10.0), std::slice::from_ref(&rendered)))),
+            true,
+        ),
         ("a beveled path", with_effects(blue_square(53, 10.0), &[(crate::VECTOR_BEVEL, json!({}))]), false),
         ("type", type_node(52), false),
         ("type with an inline graphic", graphic_type(52), true),
@@ -3058,21 +3075,23 @@ fn an_effect_on_a_fill_makes_its_path_a_face_reader() {
 }
 
 /// Expanding an instance with an effect makes art of its symbol, which has a shadow the faces leave out.
-/// An instance without effects stays an instance.
+/// An instance without effects stays an instance, and so does one with a Pathfinder effect, which has nothing
+/// to combine there.
 #[test]
 fn a_shadow_in_a_symbol_makes_an_instance_with_an_effect_a_face_reader() {
-    for (shadow, moved, expected) in [(true, true, vec![802_u64]), (true, false, vec![]), (false, true, vec![])] {
+    let (moves, combines) = (Some(("distort.transform", json!({"moveH": 5.0}))), Some(("pathfinder.add", json!({}))));
+    for (shadow, effect, expected) in [(true, &moves, vec![802_u64]), (true, &None, vec![]), (false, &moves, vec![]), (true, &combines, vec![])] {
         let mut art = moved_square(800);
         if shadow {
             art.appearance.effects.push(fx("stylize.dropShadow", json!({})));
         }
         let mut placed = instance(802, "Dot", Affine::IDENTITY);
-        if moved {
-            placed.appearance.effects.push(fx("distort.transform", json!({"moveH": 5.0})));
+        if let Some((id, params)) = effect {
+            placed.appearance.effects.push(fx(id, params.clone()));
         }
         let mut d = doc_with(placed.clone());
         add_symbol(&mut d, "Dot", art);
-        assert_eq!(face_readers(&d, &placed), expected, "shadow: {shadow}, effect: {moved}");
+        assert_eq!(face_readers(&d, &placed), expected, "shadow: {shadow}, effect: {effect:?}");
     }
 }
 
@@ -12010,6 +12029,48 @@ fn nine_slice_cells_count_the_clip_copies_that_they_draw() {
     assert_eq!((small, large), (6 * 16, 9 * 16));
     for both in [[(601, 0.6), (602, 3.0)], [(601, 3.0), (602, 0.6)]] {
         assert_eq!(outer(&both), small + large);
+    }
+}
+
+/// The clipping path of a placed file is measured with the copies of its effects when a group around the file
+/// paints its shape, in the layers, in an opacity mask and in a pattern tile alike. The paint of a group that
+/// has the mask does not reach the art in it.
+#[test]
+fn clips_of_placed_files_are_measured_with_their_copies_where_a_group_paints_them() {
+    let painted = |mut n: Node| {
+        n.appearance = Appearance::default_art().into();
+        n
+    };
+    let masked = |art: Node| {
+        let mut n = Node::group(NodeId(740), vec![Arc::new(blue_square(741, 10.0))]);
+        n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, false)));
+        n
+    };
+    for (place, width) in [("group", 25.0), ("mask", 25.0), ("tile", 25.0), ("plain group", 10.0), ("painted mask holder", 10.0)] {
+        let mut d = doc_with(clipped_by_copies(15));
+        let mut art = clipped_by_copies(15);
+        Arc::make_mut(&mut art.children_mut().unwrap()[0]).appearance.items.clear();
+        let key = format!("measured-file-in-{place}");
+        let file = placed_in(&mut d, &key, 730, Affine::IDENTITY, (Document::new(100.0, 100.0), art));
+        let around = Node::group(NodeId(731), vec![Arc::new(file)]);
+        let shown = match place {
+            "group" => painted(around),
+            "mask" => masked(painted(around)),
+            "tile" => {
+                d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(painted(around))]));
+                patterned(742, "Tile")
+            }
+            "plain group" => around,
+            _ => painted(masked(around)),
+        };
+        d.insert(Some(d.layers[0].id), 1, shown).unwrap();
+        let before = made::LIMIT.replace(8);
+        let measured = measured_layers_without_clip_copies(&d, &d.layers, HiddenClips::LeftOut);
+        made::LIMIT.set(before);
+        let files = measured.unwrap().0.placed_art();
+        let (_, art) = files.iter().find(|(file, _)| *file == key).unwrap();
+        let region = clipped_region(&art.children().unwrap()[0]).width();
+        assert!((region - width).abs() < 1e-6, "{place}: {region}, not {width}");
     }
 }
 

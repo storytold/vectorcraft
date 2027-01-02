@@ -743,6 +743,21 @@ fn holds_unrecolored(n: &Node) -> bool {
     found
 }
 
+/// [`holds_unrecolored`] for what `n` draws: a hidden member of a group or layer does not count.
+fn draws_unrecolored(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
+        || has_inline_graphics(n)
+        || n.extras().mask.as_deref().is_some_and(|mask| draws_unrecolored(&mask.art))
+        || drawn_members(n).any(|c| draws_unrecolored(c))
+}
+
+/// The members of `n` that its art can come from: the visible ones and its clipping path. Every member of a
+/// live object counts, as a blend also makes its steps from hidden objects.
+fn drawn_members(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
+    let (live, clip) = (vectorcraft_doc::live::is_live(n), n.clipping_path_index());
+    n.children().into_iter().flatten().enumerate().filter(move |(i, c)| live || c.visible || clip == Some(*i)).map(|(_, c)| c)
+}
+
 /// Is `n` type with inline graphics?
 pub(crate) fn has_inline_graphics(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
@@ -792,7 +807,7 @@ pub(crate) fn outlines_unrecolored(n: &Node) -> bool {
 /// adjustment when no member at any depth makes a Rendered 3D image. A member with a Vector Bevel is
 /// recolored first: its bevel is made after the effects around it. The members are recolored all the same
 /// in a group whose copies carry Crop Marks and can keep type as type: the marks above such copies are not
-/// told apart from the art, and would take the adjustments.
+/// told apart from the art, and would take the adjustments. Hidden members of groups and layers do not count.
 ///
 /// Without a document, only a later path-only effect identifies a Rendered fallback, and an instance whose
 /// Transform effects ask for more copies than an image can have places none.
@@ -821,7 +836,7 @@ pub fn adjusts_evaluated_art(doc: Option<&Document>, n: &Node) -> bool {
                 || crate::reshape::boundary_effects(n).is_some_and(crate::group::reaches_instances)
         };
         let solid = crate::has_solid(n) || crate::has_revolve(n);
-        (solid || vectorcraft_doc::live::is_live(n) && reshapes_live()) && holds_unrecolored(n)
+        (solid || vectorcraft_doc::live::is_live(n) && reshapes_live()) && draws_unrecolored(n)
     }
     /// What the 3D effects of the members seen so far draw, until one makes a Rendered image.
     #[derive(Default)]
@@ -834,7 +849,7 @@ pub fn adjusts_evaluated_art(doc: Option<&Document>, n: &Node) -> bool {
     fn holds_reshaped(doc: Option<&Document>, n: &Node, around: Spread, solids: &mut Solids) -> bool {
         // An instance in a live object places no images.
         let around = if vectorcraft_doc::live::is_live(n) { Spread::MANY } else { around.in_group(n) };
-        n.children().into_iter().flatten().any(|c| {
+        drawn_members(n).any(|c| {
             if reshapes(c) || becomes_paths(doc, c, around) || reshapes_shown(c) {
                 return true;
             }
@@ -874,7 +889,7 @@ pub(crate) fn moves_placed_instances(doc: Option<&Document>, n: &Node) -> bool {
         }
         let around = around.in_group(n);
         let placed = |c: &Node| matches!(c.kind, NodeKind::SymbolInstance { .. }) && crate::member_images::may_place_own_images(doc, c, around);
-        n.children().into_iter().flatten().any(|c| placed(c) || holds_placed(doc, c, around))
+        drawn_members(n).any(|c| placed(c) || holds_placed(doc, c, around))
     }
     !crate::has_pathfinder(n) && !crate::group::reaches_instances(&n.appearance.effects) && holds_placed(doc, n, Spread::ONE)
 }

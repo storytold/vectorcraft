@@ -35,7 +35,7 @@ mod strokes;
 
 use outline::Boundary;
 pub use outline::{BrushPieces, art_outline, holds_area, inline_outward_contour};
-pub use strokes::{Rules, Unstroked, paint_bounds, without_white_strokes};
+pub use strokes::{Rules, Unstroked, draws_whole, paint_bounds, without_white_strokes};
 
 /// Vector Halftone, the live effect.
 pub const HALFTONE: &str = "addon.color.halftone";
@@ -1841,7 +1841,8 @@ pub fn reach(n: &Node) -> f64 {
 
 /// How far the dots of `n`'s halftone, drawn in `doc`, can reach past the art: 0 when Clip to Art has an
 /// outline to clip them to ([`art_outline`]) and when the art is nothing but white strokes, which make
-/// no dots. Brushed strokes count as plain ones.
+/// no dots. A brushed stroke counts as white only when its brush draws all of itself in the paint of the
+/// stroke ([`draws_whole`]).
 pub fn drawn_reach(doc: &Document, n: &Node) -> f64 {
     Halftone::of(n).filter(|h| leaves_dots_free(doc, n, h)).map_or(0.0, |h| h.unclipped_dot_reach())
 }
@@ -1854,22 +1855,23 @@ pub fn most_reach(n: &Node) -> f64 {
 
 /// Does `h`, the halftone of `n`, make dots that nothing clips: those without Clip to Art, and those of
 /// art that has no outline, such as a symbol instance? The white strokes, which are drawn beside the dots,
-/// do not count, except brushed ones.
+/// do not count. Brush art with live effects is not measured here and counts as reaching everything.
 fn leaves_dots_free(doc: &Document, n: &Node, h: &Halftone) -> bool {
     use vectorcraft_doc::{AppearanceItem, StrokeLayer};
 
     if holds_area(n) {
         return !h.clip;
     }
+    let brushes = vectorcraft_brush::BrushLookup::default();
     let rules = Rules {
         below: h.clip || !h.invert,
         fills_clips: h.invert,
         dot_reach: h.dot_reach(),
         shadows: !h.clip,
-        whole: &|s| s.brush.is_none(),
-        brush_reach: &|_, _| 0.0,
-        symbol_brush_reach: |_, _, _, _, _| 0.0,
-        live_brush_reach: &|_, _| 0.0,
+        whole: &|s| draws_whole(doc, &brushes, s),
+        brush_reach: &vectorcraft_brush::reach,
+        symbol_brush_reach: vectorcraft_brush::instance_reach,
+        live_brush_reach: &|symbols, n| if crate::draws_live_brush_art(symbols, &brushes, n) { vectorcraft_doc::MAX_COORD } else { 0.0 },
     };
     // Measures a brushed path as a solid stroke because pattern brushes ignore dashes.
     let solid_brush = |path: &PathData, stroke: &StrokeLayer, _: &mut usize| {
@@ -1986,6 +1988,32 @@ mod tests {
             let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look);
             n.appearance.effects.push(Effect { id: HALFTONE.into(), params: json!({"frequency": 20, "clip": false}), visible: true });
             assert!((drawn_reach(&doc, &n) - reach).abs() < 1e-9, "{color:?}");
+        }
+    }
+
+    /// A white stroke whose brush draws in the paint of the stroke makes no dots, like a plain one. Brush art
+    /// in its own colors makes dots, whatever the paint of the stroke is.
+    #[test]
+    fn a_lone_white_brushed_stroke_has_no_dots_when_its_brush_draws_in_its_paint() {
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Calligraphic, Colorization};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 8.0, 8.0)), black);
+        let pen = Brush { name: "Pen".into(), kind: BrushKind::Calligraphic(Calligraphic::default()) };
+        let marks = Brush { name: "Marks".into(), kind: BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() }) };
+        vectorcraft_brush::store(&mut doc, &[pen, marks]);
+        let rows = [("Pen", Color::WHITE, 0.0), ("Pen", Color::BLACK, 7.2), ("Marks", Color::WHITE, 7.2)];
+        for (brush, color, reach) in rows {
+            let mut look = Appearance::basic(Paint::None, Paint::solid(color), 2.0);
+            for item in &mut look.items {
+                if let vectorcraft_doc::AppearanceItem::Stroke(stroke) = item {
+                    stroke.brush = Some(brush.into());
+                }
+            }
+            look.effects.push(Effect { id: HALFTONE.into(), params: json!({"frequency": 20, "clip": false}), visible: true });
+            let n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look);
+            assert!((drawn_reach(&doc, &n) - reach).abs() < 1e-9, "{brush} {color:?}");
         }
     }
 

@@ -3633,10 +3633,11 @@ pub fn paints_type_in_more_than_one_look(n: &Node) -> bool {
 
 /// Has `n` a visible effect, with which Expand Appearance makes art of the symbol or the file `n`
 /// places, and does an object in that art [`shows_more_than_faces`]? Placed documents count as having one.
-/// `solids` and `only_shapes` are as for [`shows_more_than_faces`].
+/// A Pathfinder effect does not count: Expand Appearance takes it off and keeps the link. `solids` and
+/// `only_shapes` are as for [`shows_more_than_faces`].
 fn places_more_than_faces(doc: &Document, n: &Node, solids: bool, only_shapes: bool) -> bool {
     matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
-        && n.appearance.effects.iter().any(|e| e.visible)
+        && n.appearance.effects.iter().any(|e| e.visible && !is_pathfinder(&e.id))
         && draws_with(
             doc,
             n,
