@@ -217,9 +217,10 @@ pub struct FlattenOptions {
     /// which show the art as the canvas draws it. Not a preset option.
     #[serde(skip)]
     pub whole_effects: bool,
-    /// The document is a plate of PostScript separations: every color is the gray of one ink's
-    /// coverage. Overprinting gradients and images that flatten leave the ink under them where they
-    /// have none, and flat colors stay grays. Not a preset option.
+    /// The document is a plate of PostScript separations, in which every color is the gray of one
+    /// ink's coverage, or the CMYK page that the plates of the process inks are made from. Overprinting
+    /// gradients and images that flatten leave the ink under them where they have none, and flat colors
+    /// stay grays or CMYK amounts. Not a preset option.
     #[serde(skip)]
     pub plate: bool,
 }

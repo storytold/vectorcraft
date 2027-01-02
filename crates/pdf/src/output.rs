@@ -1173,7 +1173,7 @@ pub struct CmykImages {
     intent: Intent,
     /// Preserve CMYK Numbers is off.
     separate: bool,
-    separated: OnceLock<CmykPixels>,
+    separated: OnceLock<Arc<CmykPixels>>,
     own: ByProfile<OwnCmyk>,
 }
 
@@ -1200,20 +1200,29 @@ impl CmykImages {
             Ok(Some(_)) | Err(_) => return Ok(None),
         }
         let Some(mut inks) = blob.try_cmyk()? else { return Ok(None) };
-        let own = match crate::images::cmyk_icc(blob) {
-            Some(icc) => from_own_profile(&self.own, &self.cms, &self.cms, &icc, self.intent),
-            None if crate::images::declares_icc(blob) => Err(CMYK_PROFILE_UNUSED),
-            None => Ok(None),
-        };
-        let pixels = match &own {
-            Ok(Some(pixels)) => Some(&**pixels),
-            Ok(None) if self.separate && !blob.is_separated() => Some(self.separated.get_or_init(|| separated_again(&self.cms, self.intent))),
-            _ => None,
-        };
-        if let Some(pixels) = pixels {
+        let conversion = self.conversion(blob);
+        if let Ok(Some(pixels)) = &conversion {
             (inks.data, _) = pixels.convert(&inks.data);
         }
-        Ok(Some((inks, own.err())))
+        Ok(Some((inks, conversion.err())))
+    }
+
+    /// The conversion of the ink amounts of CMYK image `blob` for printing. `None` when they print as the
+    /// image holds them, and [`CMYK_PROFILE_UNUSED`] when it holds a profile that can't be used, which keeps
+    /// them too.
+    fn conversion(&self, blob: &vectorcraft_doc::ImageBlob) -> Result<Option<Arc<CmykPixels>>, &'static str> {
+        let own = match crate::images::cmyk_icc(blob) {
+            Some(icc) => from_own_profile(&self.own, &self.cms, &self.cms, &icc, self.intent)?,
+            None if crate::images::declares_icc(blob) => return Err(CMYK_PROFILE_UNUSED),
+            None => None,
+        };
+        let separated = || Arc::clone(self.separated.get_or_init(|| Arc::new(separated_again(&self.cms, self.intent))));
+        Ok(own.or_else(|| (self.separate && !blob.is_separated()).then(separated)))
+    }
+
+    /// Whether CMYK image `blob` prints with the ink amounts that it holds.
+    pub(crate) fn keeps_amounts(&self, blob: &vectorcraft_doc::ImageBlob) -> bool {
+        !matches!(self.conversion(blob), Ok(Some(_)))
     }
 }
 

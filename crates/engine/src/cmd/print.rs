@@ -29,7 +29,7 @@ use super::fileio::pdf::{merge, pdf_error};
 use super::fileio::{extension, write_kept_or_return};
 use super::flatten::{FlattenOptions, live_instance_warning};
 use super::fonts::{PrintedImage, PrintedObjects};
-use super::printadvanced::JobFormat;
+use super::printadvanced::{FlatPlates, JobFormat};
 use super::rasterfx::{LostImages, any_undecodable};
 use super::{
     CommandSpec, EngineError, Result, Session, always, bad, bristle_strokes, cmd, has_doc, recorded_switch_or, str_param, switch_or, text_param,
@@ -775,7 +775,7 @@ pub(super) fn fallback_warnings(fallbacks: &super::fonts::PrintedFallbacks) -> V
     warnings
 }
 
-const PRINT: &str = "file.print";
+pub(super) const PRINT: &str = "file.print";
 
 /// Whether to use PostScript. A named format takes precedence over the path's `.ps` suffix.
 pub fn to_postscript(cmd: &str, format: Option<&Value>, path: Option<&str>) -> Result<bool> {
@@ -1185,7 +1185,8 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     let mut prepared_notes = super::printadvanced::PreparedNotes::default();
     let job_format = if postscript { JobFormat::PostScript(level) } else { JobFormat::Pdf(colors) };
     let undecoded = vectorcraft_render::decode_failures();
-    // PostScript separations flatten each plate once it is made, so each ink is composited by itself.
+    // PostScript separations flatten their plates once these are made ([`FlatPlates`]), so art in a spot ink
+    // stays on the plate of its ink.
     let plate_flattener = flattener.as_ref().filter(|_| postscript && set.output.mode == vectorcraft_pdf::OutputMode::Separations);
     let prepared = match plate_flattener {
         Some(preset) => super::printadvanced::separation_source(doc, &set, preset, &mut prepared_notes),
@@ -1299,12 +1300,11 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     let separate_cmyk_images = !options.settings.color.preserve_numbers;
     let job = PrintJob { level, title: plan.title.clone(), created: plan.created, flatness, fonts, data, device_inks, separate_cmyk_images };
     // Flattened plates hold images of their own, so the writer keeps one at a time.
+    let mut flat_plates = plate_flattener.map(|preset| FlatPlates::new(&plan, &options.settings, preset, level));
     let mut flatten_error = None;
     let flatten = |sheet: usize| {
-        let (Some(preset), Some(i)) = (plate_flattener, plan.sheets.get(sheet).and_then(|sheet| sheet.plate)) else { return Ok(None) };
-        let Some(plate) = plan.plates.get(i) else { return Ok(None) };
-        let on_plate = sheet_areas(plan.sheets.iter().filter(|sheet| sheet.plate == Some(i)));
-        super::printadvanced::flatten_plate(plate, preset, level, &on_plate, &mut prepared_notes).map_err(|e| {
+        let Some(plates) = &mut flat_plates else { return Ok(None) };
+        plates.of_sheet(sheet, &mut prepared_notes).map_err(|e| {
             let message = e.to_string();
             flatten_error = Some(e);
             message
@@ -1365,7 +1365,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
 }
 
 /// The parts of the document (document space) that planned `sheets` print.
-fn sheet_areas<'a>(sheets: impl Iterator<Item = &'a vectorcraft_pdf::PlannedSheet>) -> Vec<Rect> {
+pub(super) fn sheet_areas<'a>(sheets: impl Iterator<Item = &'a vectorcraft_pdf::PlannedSheet>) -> Vec<Rect> {
     let mut areas = vec![];
     for sheet in sheets {
         let moves = if sheet.copies.is_empty() { &[Vec2::ZERO][..] } else { &sheet.copies };
