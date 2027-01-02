@@ -337,8 +337,8 @@ pub struct Spots {
     /// The job's spot plates that only Registration prints on: the art has none of these inks. Those
     /// with a name longer than [`MAX_NAME`] are left out, as no image has a plate for one.
     pub other_spots: Vec<String>,
-    /// Whether a plate is left out of [`Self::other_spots`], so that Registration does not print on it.
-    pub lacks_plate: bool,
+    /// The plates left out of [`Self::other_spots`] for their names, so that Registration does not print on them.
+    pub lacked_plates: Vec<String>,
 }
 
 impl Spots {
@@ -369,7 +369,7 @@ impl Spots {
         let mut found = Found { separate, any_mode: separates, on_process_plates, definitions, ..Default::default() };
         found.visit(d, art, true).then_some(())?;
         let others = |name: &&String| found.registration && !found.inks.contains(*name) && spot_color(d, name).is_some();
-        let (other_spots, too_long): (Vec<String>, Vec<String>) =
+        let (other_spots, lacked_plates): (Vec<String>, Vec<String>) =
             separate.into_iter().flatten().filter(others).cloned().partition(|name| name.len() <= MAX_NAME);
         let separate = separate.filter(|s| found.inks.is_subset(s));
         if found.needs_plates && separate.is_none() {
@@ -391,7 +391,7 @@ impl Spots {
             overprinting_plates,
             registration,
             other_spots,
-            lacks_plate: !too_long.is_empty(),
+            lacked_plates,
             ..Default::default()
         };
         (fits && (!spots.inks.is_empty() || spots.holds_inks())).then_some(spots)

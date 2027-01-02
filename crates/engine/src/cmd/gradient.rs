@@ -1216,7 +1216,7 @@ pub(crate) fn place_as(paint: &Paint, p: &Value, swatch: bool, bounds: Option<Re
         _ => paint,
     };
     let Paint::Gradient(g) = paint else { return paint.clone() };
-    let given = g.geom.map(|geom| geom.drawn_as(g.gradient.kind));
+    let given = g.geom.map(|geom| geom.kept_as(g.gradient.kind));
     let aspect = match given {
         Some(geom) if swatch => (geom.aspect != 1.0).then(|| json!(geom.aspect * 100.0)),
         // Freeform points given with the paint stay where they were put.
@@ -1394,7 +1394,7 @@ fn apply_gradient_edit_in_model(
         let asp = aspect_for(gp.gradient.kind, asp)?;
         // The new aspect of a kind other than conic is positive, so the focal point is measured in an ellipse with
         // a positive one too.
-        before = before.map(|g| g.drawn_as(gp.gradient.kind));
+        before = before.map(|g| g.kept_as(gp.gradient.kind));
         if gp.geom.is_none()
             && let Some(b) = bounds
         {
@@ -2494,7 +2494,7 @@ fn vector_paint(cur: &Paint, e: &GeomEdit, to_doc: Affine, bounds: Option<Rect>,
         }
         g
     };
-    let shown = gp.geom.map(|g| g.drawn_as(kind)).or_else(|| bounds.map(|b| gp.resolve(b))).map(|g| map(g, to_doc));
+    let shown = gp.geom.map(|g| g.kept_as(kind)).or_else(|| bounds.map(|b| gp.placed_on(b))).map(|g| map(g, to_doc));
     let Some((start, end)) = e.vector.or_else(|| shown.map(|g| (g.start, g.end))) else { return Ok(None) };
     let aspect = edit_aspect.or_else(|| shown.map(|g| g.aspect)).unwrap_or(1.0);
     let mut geom = GradientGeom { start, end, aspect, focal: None };
@@ -2723,12 +2723,15 @@ mod tests {
     #[test]
     fn a_swatch_keeps_a_radial_aspect_past_the_edit_range() {
         let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
-        let mut paint = GradientPaint::new(Gradient::new(GradientKind::Radial, stops));
-        paint.swatch = Some("Thin".into());
-        paint.geom = Some(GradientGeom { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0), aspect: 1000.0, focal: None });
-        let placed = place_paint(&Paint::Gradient(Box::new(paint)), &json!({"swatch": "Thin"}), Some(Rect::new(0.0, 0.0, 100.0, 100.0)));
-        let Paint::Gradient(g) = placed else { panic!("a gradient") };
-        assert_eq!(g.geom.expect("a placed gradient").aspect, 1000.0);
+        // The second ratio is past those that a radial gradient is drawn with too.
+        for aspect in [1000.0, 20_000.0] {
+            let mut paint = GradientPaint::new(Gradient::new(GradientKind::Radial, stops.clone()));
+            paint.swatch = Some("Thin".into());
+            paint.geom = Some(GradientGeom { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0), aspect, focal: None });
+            let placed = place_paint(&Paint::Gradient(Box::new(paint)), &json!({"swatch": "Thin"}), Some(Rect::new(0.0, 0.0, 100.0, 100.0)));
+            let Paint::Gradient(g) = placed else { panic!("a gradient") };
+            assert_eq!(g.geom.expect("a placed gradient").aspect, aspect);
+        }
     }
 
     /// A gradient of `kind` with the vector `start` to `end` and `focal` in an ellipse that a file gives

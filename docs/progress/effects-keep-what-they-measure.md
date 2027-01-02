@@ -27,7 +27,7 @@
   in `crates/flatten/src/apply.rs`.
 - Art in Registration keeps its spot plates in a rasterized or flattened image when the document or the print
   job has another spot color whose name is longer than 255 bytes. Only that plate goes without it, and a print
-  job reports it, with a flattener preset and without one. Tests:
+  job that makes the plate reports it, with a flattener preset and without one. Tests:
   `a_name_too_long_for_a_plate_leaves_registration_the_other_plates` and
   `flattened_registration_goes_without_a_plate_whose_name_is_too_long` in
   `crates/engine/src/cmd/rasterfx/spots_tests.rs`, and
@@ -36,10 +36,13 @@
   when the gradient is dragged onto other art or made into a swatch. The edits of a gradient hold the ratio to
   0.5% to 32,767%, and a whole gradient holds it to ratios from 1e-12 to 1e12. A radial gradient is drawn with a
   ratio held to 0.001 to 10,000 in every way to draw it, and its focal point keeps its place in the ellipse. The
-  map that places a radial gradient has finite numbers at any ratio. Tests:
-  `an_aspect_past_the_limits_of_an_edit_round_trips_through_params` in
-  `crates/engine-tests-paint/src/tests/focal.rs`, and `a_radial_is_squashed_by_finite_numbers_at_any_aspect` and
-  `a_radial_is_drawn_with_one_aspect_by_its_squash_and_by_point` in `crates/color/src/gradient/tests.rs`.
+  ratio that it has on the art or in a swatch stays. The map that places a radial gradient has finite numbers at
+  any ratio. Tests: `an_aspect_past_the_limits_of_an_edit_round_trips_through_params` and
+  `the_params_of_a_radial_have_the_aspect_and_focal_point_it_is_drawn_with` in
+  `crates/engine-tests-paint/src/tests/focal.rs`, `a_swatch_keeps_a_radial_aspect_past_the_edit_range` in
+  `crates/engine/src/cmd/gradient.rs`, and `a_radial_is_squashed_by_finite_numbers_at_any_aspect`,
+  `a_radial_is_drawn_with_one_aspect_by_its_squash_and_by_point` and
+  `a_radial_keeps_an_aspect_past_those_it_is_drawn_with` in `crates/color/src/gradient/tests.rs`.
 - Update Link for all modified links, as from a menu or a shortcut, leaves an image as it is that was linked to
   another file while the files were read, also when that file changed after the relink. An update of named
   images does the same for an image in a symbol, a pattern or an opacity mask, named or not, whose new file

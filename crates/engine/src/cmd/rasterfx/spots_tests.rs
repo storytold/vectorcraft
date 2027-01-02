@@ -678,10 +678,10 @@ fn a_name_too_long_for_a_plate_leaves_registration_the_other_plates() {
     let art = Node::group(NodeId(103), vec![Arc::new(square(Paint::registration())), Arc::new(square(ink()))]);
     let found = Spots::for_plates(&d, &art, Some(&separate)).expect("the art keeps its inks");
     assert_eq!(found.inks().collect::<Vec<_>>(), ["Ink"]);
-    assert!(found.lacks_plate);
+    assert_eq!(found.lacked_plates, [too_long.as_str()]);
     assert_eq!(plates_of_images(&mut d, &found, &art), BTreeSet::from([longest]));
     separate.remove(&too_long);
-    assert!(!Spots::for_plates(&d, &art, Some(&separate)).unwrap().lacks_plate);
+    assert!(Spots::for_plates(&d, &art, Some(&separate)).unwrap().lacked_plates.is_empty());
 }
 
 /// The same for an image of flattened art, and the plate that goes without the Registration is told.

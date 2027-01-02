@@ -1521,6 +1521,27 @@ fn a_radial_is_drawn_with_one_aspect_by_its_squash_and_by_point() {
             assert!((area / held - 1.0).abs() < 0.01, "{case}: {area} in single precision instead of {held}");
         }
     }
+    // The focal point of a flat ellipse, and of one whose area is past the largest number, is drawn on the vector.
+    for (aspect, held) in [(0.0, 1e-3), (1e306, 1e4)] {
+        let placed = GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect, focal: Some(Point::new(25.0, 0.0)) };
+        let drawn = placed.drawn_as(radial);
+        assert_eq!(drawn.aspect, held);
+        assert!(drawn.focal.is_some_and(|focal| focal.distance(Point::new(25.0, 0.0)) < 1e-9), "{aspect}: {drawn:?}");
+    }
+}
+
+/// A radial gradient with an aspect ratio past those it is drawn with keeps that ratio when it is fixed to its box,
+/// and in the shape it takes to other art.
+#[test]
+fn a_radial_keeps_an_aspect_past_those_it_is_drawn_with() {
+    let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let shape = GradientGeom { start: Point::ZERO, end: Point::new(1.0, 0.0), aspect: 20_000.0, focal: None };
+    let mut paint = GradientPaint { shape: Some(shape), ..GradientPaint::new(Gradient { kind: GradientKind::Radial, ..Gradient::default() }) };
+    assert_eq!(paint.resolve(bounds).aspect, 10_000.0);
+    paint.pin(bounds);
+    assert_eq!(paint.geom.map(|geom| geom.aspect), Some(20_000.0));
+    assert_eq!(paint.own_shape().map(|shape| shape.aspect), Some(20_000.0));
+    assert_eq!(paint.resolve(bounds).aspect, 10_000.0);
 }
 
 #[test]

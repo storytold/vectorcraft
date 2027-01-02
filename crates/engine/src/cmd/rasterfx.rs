@@ -610,15 +610,17 @@ struct SpotJob<'a> {
 struct InkNotes {
     /// The spot swatches that the job prints in process colors.
     converted: Arc<BTreeSet<String>>,
+    /// The spot inks that the job has no plate for, as they are set not to print.
+    unprinted: Arc<BTreeSet<String>>,
     /// Whether it mixes a stain by the amounts of each ink ([`spots::Spots::mixes_ink_amounts`]).
     mixed: Cell<bool>,
-    /// Whether Registration in it goes without a spot plate of the job ([`spots::Spots::lacks_plate`]).
+    /// Whether Registration in it goes without a spot plate of the job ([`spots::Spots::lacked_plates`]).
     lacks_plate: Cell<bool>,
 }
 
 impl InkNotes {
     fn of_job(report: Option<&FlattenReport>) -> Self {
-        Self { converted: report.map(|r| Arc::clone(&r.converted)).unwrap_or_default(), ..Self::default() }
+        report.map_or_else(Self::default, |r| Self { converted: Arc::clone(&r.converted), unprinted: Arc::clone(&r.unprinted), ..Self::default() })
     }
 }
 
@@ -627,7 +629,9 @@ impl SpotJob<'_> {
     /// a plate.
     fn note_inks(self, d: &Document, art: &Node, found: &spots::Spots) {
         let Some(notes) = self.notes else { return };
-        notes.lacks_plate.set(notes.lacks_plate.get() || found.lacks_plate);
+        if found.lacked_plates.iter().any(|name| !notes.unprinted.contains(name)) {
+            notes.lacks_plate.set(true);
+        }
         if !notes.mixed.get() {
             notes.mixed.set(found.mixes_ink_amounts(d, art, &notes.converted));
         }
@@ -1666,7 +1670,7 @@ pub(crate) const INKS_MIXED: &str =
     "raster effects made some partly tinted symbols into images that mix each ink on its own: spot inks can print where the mixed color has none";
 
 /// The warning for objects whose image lacks a spot plate of the print job, so that Registration in them does
-/// not print there ([`spots::Spots::lacks_plate`]).
+/// not print there ([`spots::Spots::lacked_plates`]).
 pub(crate) const PLATE_LACKED: &str =
     "raster effects made some objects into images: Registration in them doesn't print on spot plates with names longer than 255 bytes";
 const _: () = assert!(vectorcraft_doc::separated::MAX_NAME == 255, "the limit that the warning names");
@@ -3850,7 +3854,15 @@ pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vecto
 fn flatten_raster_effects_here(doc: &Document, print: Option<&vectorcraft_pdf::PrintSettings>) -> (Option<Document>, LostImages) {
     let mut report = FlattenReport::new(Which::All, doc);
     if let Some(set) = print.filter(|set| set.output.mode.separates()) {
-        let mut plates: BTreeSet<String> = vectorcraft_pdf::print_inks(doc, set).0.into_iter().filter(|ink| ink.spot).map(|ink| ink.name).collect();
+        let (mut plates, mut unprinted) = (BTreeSet::new(), BTreeSet::new());
+        for ink in vectorcraft_pdf::print_inks(doc, set).0.into_iter().filter(|ink| ink.spot) {
+            // The RIP makes the plates of In-RIP Separations, also of inks that don't print here.
+            if !ink.print && set.output.mode == vectorcraft_pdf::OutputMode::Separations {
+                unprinted.insert(ink.name.clone());
+            }
+            plates.insert(ink.name);
+        }
+        report.unprinted = Arc::new(unprinted);
         let spots = doc.spot_ink_names();
         // In a CMYK document without spot inks, the process colors of Registration are its tint already.
         if !spots.is_empty() || doc.color_mode == ColorMode::Rgb {

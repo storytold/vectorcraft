@@ -51,6 +51,8 @@ pub(super) struct FlattenReport {
     pub spot_plates: Option<BTreeSet<String>>,
     /// The spot swatches that separations print in process colors.
     pub converted: Arc<BTreeSet<String>>,
+    /// The spot inks that separations make no plate for, as they are set not to print.
+    pub unprinted: Arc<BTreeSet<String>>,
     /// The names of the symbols and patterns and the keys of the placed files that only opacity masks
     /// show ([`super::masks::own_definitions`]).
     pub mask_definitions: BTreeSet<String>,
@@ -377,6 +379,7 @@ impl FlattenReport {
             shadow_cache: None,
             spot_plates: Default::default(),
             converted: Default::default(),
+            unprinted: Default::default(),
             mask_definitions: Default::default(),
             mask_sources: HashMap::new(),
             file: None,
