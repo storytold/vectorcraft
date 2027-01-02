@@ -1729,8 +1729,10 @@ the suite) keep the agent to the folders you give it:
   no file when its pixels are gray (the file gets the colorized pixels) or missing (the file leaves it out).
   With `preserveEditing`, the document the SVG carries names every linked image and placed file, the relative
   paths kept of them and each data set's image, in every symbol, pattern, graph design and brush, used or not,
-  colorized or not, and a stored brush entry that does not read as a brush is refused too, since its links
-  cannot be checked. Otherwise the images of the art the file writes,
+  colorized or not. A stored brush of a type that this version does not know is checked by its text: the file is
+  refused when a `path` or `relative` in the brush, or any other text in it with `/`, `\` or `:`, would be a file outside
+  the read roots. Any other stored brush entry that does not read as a brush is refused, since its links cannot be
+  checked. Otherwise the images of the art the file writes,
   in opacity masks, in the art drawn for placed documents and in the symbols, patterns and brushes that art
   uses, are checked: hidden layers and objects only with `hiddenLayers` (a save keeps them unless it is
   `false`), also inside symbols, patterns and graph designs, and template layers and the layer of
@@ -1745,8 +1747,8 @@ the suite) keep the agent to the folders you give it:
   PDF files the JavaScript rule above lists, with `selectedOnly` and `document.exportSelection` the selected
   objects' document, with only the resources they use) when that document names a file outside the read roots: a linked image or placed file, the
   relative path kept of one (taken from the document's folder), or a data set's image, in every symbol,
-  pattern, graph design and brush, used or not. The output is also refused if the carried document still has a
-  stored brush entry that does not read as a brush. A file of some objects leaves out that entry.
+  pattern, graph design and brush, used or not. A stored brush of an unknown type, and a stored
+  brush entry that does not read as a brush, are checked as for `preserveEditing` above. A file of some objects leaves out that entry.
   A file that also holds the art of placed documents is refused when a linked image in that art, including
   the art of their brushes, symbols and patterns, is outside the read roots: a `.ai` or `.ait` file unless
   `editingData` is `false` or `aiVersion` is 14, 15 or 16, an EPS file with
@@ -5677,7 +5679,8 @@ Only the top level is checked, except for the export and save commands and the o
 object inside a value (`artboardLayout: {…}`) are the command's to read. An effect's `params` are checked too: `effect.apply` (and `appearance.addEffect`), `addon.color.filter` and `effect.setParams`
 check them against the effect's own entry in `effect.list`, its `defaults` and the keys its `params` text names. A key
 the effect doesn't take, or a value of another type than the effect reads (a string for a number, a number for a
-switch), is refused the same way:
+switch), is refused the same way. `effect.apply` and `appearance.addEffect` also take the effect's name as `id` when
+`effect` is left out or null, and refuse an `effect` that is not a string:
 
 ```json
 {"id": "effect.apply", "params": {"effect": "blur.gaussian", "params": {"blurr": 3}}}
@@ -5836,7 +5839,11 @@ The objects inside the `params` of these commands are checked too:
   `webExport.loadColorTable`, and the one in
   the `settings` of `webExport.presets.save`.
 - `params` of `brush.new` and `brush.options`, against the fields of the brush's type, with `colorization` and the `scale`
-  of an Art brush. The `name` and `type` that `brush.get` gives may stay in them. `brush.objectOptions` checks the keys in
+  of an Art brush. A value that is not an object is refused. The `name` and `type` that `brush.get` gives may stay in them,
+  but a `type` other than the brush's is refused, and so is another `name`: `newName` beside `params` renames the brush in
+  `brush.options`, and `name` beside `params` names the one that `brush.new` makes. `brush.options` also refuses the art,
+  frame, swatch or source of a pattern tile (`side`, `side_swatch`) beside the choice of that tile when they differ. A
+  saved step that holds such a value plays as it did and leaves the value out. `brush.objectOptions` checks the keys in
   `colorization` as well.
 
 ```json
@@ -23358,6 +23365,14 @@ object, or without the rest of its thread, flows again first, and a path that jo
 own. Pixel-aligned art stays on the pixel grid, up to half a point away. Objects that can't be centered there, for
 example because the canvas ends beside the point, are pasted where they fit, and the reply's `warnings` holds
 `The pasted objects could not be centered on the point.` Objects too large for the canvas are refused.
+A place that puts an object completely off the drawing area is refused with the error of a move,
+`Objects cannot be moved completely outside the drawing area`, and nothing changes. This holds for every paste command,
+`library.use {center}`, the `dx` and `dy` of `edit.duplicate` and `symbol.duplicateLinked`, `edit.dropSelection {at}`, the
+`x` and `y` of `symbol.place`, `symbol.placeFromDocument`, `symbol.addFromLibrary`, `brush.placeArt` and
+`pattern.placeArt`, and the `at` and `rect` of `file.place`. `artboardsAt` is refused when it would put a copied artboard
+outside the drawing area. An object or artboard that was off the drawing area of the same document when it was copied or
+duplicated can be put there again. A saved step plays as it did. The commands that draw new art from its coordinates, such
+as `shape.rectangle`, `path.create` and `text.create`, draw it where the coordinates say.
 With nothing selected, `edit.pasteInFront` / `edit.pasteInBack` put them
 on top / at the bottom of the current layer. `edit.pasteOnAllArtboards` keeps their offset to the artboard they were
 copied from. `edit.pasteInPlace`, `edit.pasteInFront` and `edit.pasteInBack` take `artboard` (one artboard) or

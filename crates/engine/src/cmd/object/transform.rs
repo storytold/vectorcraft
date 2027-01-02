@@ -772,6 +772,13 @@ pub(crate) fn ensure_placed_on_drawing_area(doc: &Document, ids: &[NodeId]) -> R
     if crate::cmd::is_reading_saved_step() { Ok(()) } else { ensure_stayed_on_drawing_area(doc, ids) }
 }
 
+/// [`ensure_placed_on_drawing_area`] for object `id`, which a command added at the `x` and `y` of its parameters `p`.
+/// Nothing is checked when `p` gives neither of them and the command took its default place.
+pub(crate) fn ensure_given_xy_on_drawing_area(doc: &Document, p: &Value, id: NodeId) -> Result<()> {
+    let given = ["x", "y"].into_iter().any(|key| crate::cmd::given(p, key).is_some());
+    if given { ensure_placed_on_drawing_area(doc, &[id]) } else { Ok(()) }
+}
+
 /// Apply `xf` to `ids` (`copy` param: duplicate first; `strokes`/`corners`: see [`scaling`];
 /// `patterns`: see [`transform_patterns`]; `objects`: see [`transforms_objects`]; `typeAreas`:
 /// see [`resize_type_area`]; `drawn`: `xf` maps what the canvas shows, where a blend can draw a key

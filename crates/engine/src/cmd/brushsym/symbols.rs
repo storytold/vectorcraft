@@ -521,10 +521,14 @@ pub(super) fn symbol_duplicate_linked(s: &mut Session, p: &Value) -> Result<Valu
         } else {
             existing.as_ref().map(|(id, _)| *id).ok_or_else(|| bad(C, "nothing selected"))?
         };
+        let was_on_area = !crate::cmd::object::on_drawing_area(d, &[original]).is_empty();
         let id = crate::cmd::edit::duplicate_in(d, sel, &[original], Affine::translate(offset))?
             .into_iter()
             .next()
             .ok_or(EngineError::NoNode(original))?;
+        if was_on_area {
+            crate::cmd::object::ensure_placed_on_drawing_area(d, &[id])?;
+        }
         Ok((original, id))
     })?;
     if flows_between_layers {
@@ -635,8 +639,6 @@ pub(super) fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
     let name = resolve_symbol(d, p, "symbol.place")?;
     let centre = d.artboards.first().map(|a| a.rect.center()).unwrap_or(Point::ZERO);
     let at = Point::new(number_or(p, "x", centre.x, "symbol.place")?, number_or(p, "y", centre.y, "symbol.place")?);
-    // A place that the caller gives is checked. The middle of the first artboard is not.
-    let placed_at = crate::cmd::given(p, "x").or_else(|| crate::cmd::given(p, "y")).map(|_| at);
     let size = natural_size(d, &name);
     let reg = d.symbol_registration(&name);
     let spot = match crate::cmd::create::art_parent(s, p, "symbol.place")? {
@@ -646,7 +648,7 @@ pub(super) fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.edit("Place Symbol Instance", |d, sel| {
         let id = d.alloc_id();
         spot.insert(d, Node::new(id, NodeKind::SymbolInstance { symbol: name.clone(), xf: place_xf(at, size, reg) }))?;
-        crate::cmd::object::ensure_placed_on_drawing_area(d, placed_at.map(|_| id).as_slice())?;
+        crate::cmd::object::ensure_given_xy_on_drawing_area(d, p, id)?;
         sel.set([id]);
         Ok(id)
     })?;
