@@ -8415,6 +8415,25 @@ fn a_search_of_boxes_stops_at_its_limit() {
     assert!(!ended && !found.is_empty() && found.len() < 100, "{} found in ten steps", found.len());
 }
 
+/// Boxes without a height, or without a width, are halved along the line they lie on. A search for one of 1024 looks at
+/// both halves of seven parts and at the eight boxes of the last one.
+#[test]
+fn boxes_on_one_line_are_halved_along_it() {
+    for across in [true, false] {
+        let place = |i: u32| {
+            let at = f64::from(i * 7 % 1024);
+            if across { Rect::new(at, 3.0, at + 0.5, 3.0) } else { Rect::new(3.0, at, 3.0, at + 0.5) }
+        };
+        let index = BoxIndex::new((0..1024).map(|i| (place(i), i)).collect()).unwrap();
+        MARQUEE_REGION_WORK.set(0);
+        let mut found = vec![];
+        index.visit(place(100), &mut |&i| found.push(i));
+        assert_eq!(found, [100]);
+        let work = MARQUEE_REGION_WORK.get();
+        assert!(work > 0 && work < 60, "boxes side by side: {across}, {work} looked at");
+    }
+}
+
 /// Offscreen and empty paths skip mask work; candidates in one query share a boundary build.
 #[test]
 fn clipped_marquee_culls_paths_before_building_shared_boundaries() {

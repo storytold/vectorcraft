@@ -31,11 +31,14 @@ impl<T> BoxIndex<T> {
             let count = entries.len() as f64;
             let (width, height) = entries.iter().fold((0.0, 0.0), |(w, h), (b, _)| (w + b.width() / count, h + b.height() / count));
             // Puts the boxes into two halves by `place`. Gives the area where the center of a box of average size is
-            // when it meets a half, for both halves together: the smaller it is, the fewer halves a search visits.
-            let mut halve = |place: fn(Rect) -> f64| -> f64 {
+            // when it meets a half, for both halves together: the smaller it is, the fewer halves a search visits. For
+            // boxes on one line each area is 0, so the width and height of the halves decide there.
+            let mut halve = |place: fn(Rect) -> f64| -> (f64, f64) {
                 entries.select_nth_unstable_by(mid, |(a, _), (b, _)| place(*a).total_cmp(&place(*b)));
                 let (first, second) = entries.split_at(mid);
-                [first, second].into_iter().filter_map(around).map(|half| (half.width() + width) * (half.height() + height)).sum()
+                [first, second].into_iter().filter_map(around).fold((0.0, 0.0), |(area, sides), half| {
+                    (area + (half.width() + width) * (half.height() + height), sides + half.width() + half.height())
+                })
             };
             if halve(|b| b.center().x) < halve(|b| b.center().y) {
                 halve(|b| b.center().x);
