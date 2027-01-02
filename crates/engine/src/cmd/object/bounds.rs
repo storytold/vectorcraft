@@ -904,6 +904,7 @@ fn fitted_size(
         by_glyphs
             || preview_rebuilds_symbol
             || scales_art_strokes()
+            || holds_contour(&symbols, roots(), |c| c.is_sharp() || options.strokes && c.outset() > 0.0).0
             || roots().any(|n| {
                 effects::preview::draws_geometry_for_resize(&symbols, n)
                     || symbols.draws_sliced_symbols(n)
@@ -1311,6 +1312,83 @@ pub(super) fn area_text(node: &vectorcraft_doc::Node) -> Option<&vectorcraft_doc
         return None;
     }
     crate::cmd::typecmd::area_text(Some(node)).filter(|text| text.can_reshape_path())
+}
+
+/// Walk the selected art and each symbol definition it references, including nested symbols and the
+/// inline graphics of type. Returns the names of those symbols.
+fn walk_contour_art<'a>(symbols: &SymbolBoxes<'a>, roots: impl Iterator<Item = &'a Node>, mut visit: impl FnMut(&Node)) -> HashSet<&'a str> {
+    let mut seen = HashSet::new();
+    let mut pending = Vec::new();
+    let mut walk = |n: &'a Node, pending: &mut Vec<&'a Node>| {
+        n.walk(&mut |part| {
+            visit(part);
+            let placed = if let NodeKind::SymbolInstance { symbol, .. } = &part.kind { Some(symbol.as_str()) } else { None };
+            for symbol in placed.into_iter().chain(effects::inline_symbols(part)) {
+                if seen.insert(symbol)
+                    && let Some(definition) = symbols.symbol(symbol)
+                {
+                    pending.push(&definition.art);
+                }
+            }
+        });
+    };
+    for root in roots {
+        walk(root, &mut pending);
+    }
+    while let Some(art) = pending.pop() {
+        walk(art, &mut pending);
+    }
+    seen
+}
+
+/// Whether any fill or stroke in the selected art has a contour accepted by `test`, and the names
+/// of the symbols referenced by the selection.
+fn holds_contour<'a>(
+    symbols: &SymbolBoxes<'a>,
+    roots: impl Iterator<Item = &'a Node>,
+    test: impl Fn(vectorcraft_color::ContourGradient) -> bool,
+) -> (bool, HashSet<&'a str>) {
+    let accepts = |paint: &vectorcraft_color::Paint| paint.contour().is_some_and(&test);
+    let mut found = false;
+    let names = walk_contour_art(symbols, roots, |part| {
+        found = found
+            || part.appearance.items.iter().any(|item| accepts(item.paint()))
+            || part.extras().symbol_overrides.iter().filter(|o| o.tint.is_none()).flat_map(|o| [&o.fill, &o.stroke]).flatten().any(accepts);
+    });
+    (found, names)
+}
+
+/// Replace the outward contours of `ids` and their referenced symbols with plain color so their
+/// boxes leave out the contour distances.
+fn without_contours(d: &Document, ids: &[NodeId], names: &HashSet<&str>) -> Document {
+    fn flatten(n: &mut Node) {
+        let plain = |paint: &mut vectorcraft_color::Paint| {
+            if paint.contour_outset() > 0.0 {
+                *paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            }
+        };
+        for item in &mut n.appearance.items {
+            plain(item.paint_mut());
+        }
+        if !n.extras().symbol_overrides.is_empty() {
+            for o in n.extras_mut().symbol_overrides.iter_mut().filter(|o| o.tint.is_none()) {
+                [&mut o.fill, &mut o.stroke].into_iter().flatten().for_each(plain);
+            }
+        }
+        for child in n.children_mut().into_iter().flatten() {
+            flatten(Arc::make_mut(child));
+        }
+    }
+    let mut flat = d.clone();
+    for id in ids {
+        if let Some(n) = flat.node_mut(*id) {
+            flatten(n);
+        }
+    }
+    for symbol in flat.symbols.iter_mut().filter(|symbol| names.contains(symbol.name.as_str())) {
+        flatten(Arc::make_mut(&mut symbol.art));
+    }
+    flat
 }
 
 /// A lone anchor can extend the geometric box without drawing anything. That difference follows
@@ -1916,8 +1994,10 @@ fn reference_index(p: &Value) -> Result<usize> {
 /// The visual box of `ids` square to `frame`, as [`Document::oriented_bounds`] measures it: the
 /// part of it that scales with the strokes. Symbol instances are measured without the strokes in
 /// their art ([`vectorcraft_doc::SymbolBoxes::without_art_strokes`]) unless `art_strokes`, when
-/// the scale scales those strokes too.
+/// the scale scales those strokes too. Contour gradients add nothing, because their distances stay.
 fn scaling_box(d: &Document, ids: &[NodeId], frame: &OrientedBox, art_strokes: bool) -> Result<Option<Rect>> {
+    let (contours, names) = holds_contour(&d.symbol_boxes(), ids.iter().filter_map(|id| d.node(*id)), |c| c.outset() > 0.0);
+    let d = if contours { Cow::Owned(without_contours(d, ids, &names)) } else { Cow::Borrowed(d) };
     let symbols = d.symbol_boxes().with_exact_geometry();
     let symbols = if art_strokes { symbols } else { symbols.without_art_strokes() };
     let to_local = frame.to_doc().inverse();
@@ -1940,6 +2020,46 @@ mod tests {
         BoundsMeasure, DRAWN_SIZE_SAMPLES, OversizedSide, Point, Rect, RefusedTrials, RepeaterExtent, Session, drawn_size, fit_drawn_size,
         fit_uniform, holds_extent_grid, json, larger_scale_on_plateau, nearer_sample, nearest_drawn_step, refit_drawn, refit_uniform,
     };
+
+    #[test]
+    fn contour_fitting_checks_only_referenced_symbols_and_visits_each_once() {
+        use std::cell::Cell;
+        use std::sync::Arc;
+
+        use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, Paint};
+        use vectorcraft_doc::{Appearance, CharStyle, Document, InlineArt, Node, NodeId, NodeKind, Symbol, TextObject};
+
+        let mut d = Document::new(100.0, 100.0);
+        let instance = |id, name: &str| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: name.into(), xf: super::Affine::IDENTITY });
+        let square = |id| {
+            let gradient = Gradient { kind: GradientKind::Contour, ..Gradient::default() };
+            let mut paint = GradientPaint::new(gradient);
+            paint.contour = Some(ContourGradient { direction: ContourDirection::Outward, ..ContourGradient::default() });
+            let look = Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0);
+            Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look)
+        };
+        let unused = Arc::new(square(2));
+        let outer = Node::group(NodeId(3), vec![Arc::new(instance(4, "Inner")), Arc::new(instance(5, "Outer"))]);
+        let inline = Arc::new(square(9));
+        for (name, art) in [("Unused", unused.clone()), ("Outer", Arc::new(outer)), ("Inner", Arc::new(square(6))), ("Inline", inline)] {
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art });
+        }
+        let mut text = TextObject::point(Point::ZERO, "A", CharStyle::default());
+        text.runs[0].inline = Some(InlineArt::new("Inline"));
+        let roots = [instance(7, "Outer"), instance(8, "Outer"), Node::new(NodeId(10), NodeKind::Text(Box::new(text)))];
+        let visits = Cell::new(0);
+        let (matched, names) = super::holds_contour(&d.symbol_boxes(), roots.iter(), |_| {
+            visits.set(visits.get() + 1);
+            false
+        });
+        assert!(!matched);
+        assert_eq!(visits.get(), 2, "the art of Inner and Inline, once each");
+        let flat = super::without_contours(&d, &[], &names);
+        for name in ["Inner", "Inline"] {
+            assert!(flat.symbol(name).unwrap().art.appearance.fill_paint().contour().is_none(), "{name}");
+        }
+        assert!(Arc::ptr_eq(&flat.symbol("Unused").unwrap().art, &unused));
+    }
 
     #[test]
     fn retry_step_finds_the_edge_of_a_drawing_interval() {

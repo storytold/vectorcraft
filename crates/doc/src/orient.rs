@@ -413,20 +413,19 @@ impl Node {
         self.container_paint_in_frame(appearance, symbols, frame, false, None)
     }
 
-    /// Measures the paint of a container's `appearance` along this member of a selection, in the
-    /// frame `frame` maps document coordinates to. The box includes the container's contour fills
-    /// when `fills` is set. Members that add no selection bounds ([`Node::adds_no_selection_bounds`])
-    /// are left out, as the Transform box leaves them out. `painted` is set when an enclosing
-    /// container paints its members' shapes.
-    pub fn container_paint_on_selection_in_frame(
+    /// Measures the strokes and contour fills of a container's `appearance` along this member, in the
+    /// frame `frame` maps document coordinates to. With `selection` (whether an enclosing container
+    /// paints its members' shapes), members that add no selection bounds
+    /// ([`Node::adds_no_selection_bounds`]) are left out, as the Transform box leaves them out.
+    /// Without it, every shown member counts, as in editing bounds ([`Node::bounds_in_frame`]).
+    pub fn container_paint_on_members_in_frame(
         &self,
         appearance: &crate::Appearance,
         symbols: &SymbolBoxes,
         frame: Affine,
-        fills: bool,
-        painted: bool,
+        selection: Option<bool>,
     ) -> Option<Rect> {
-        self.container_paint_in_frame(appearance, symbols, frame, fills, Some(painted))
+        self.container_paint_in_frame(appearance, symbols, frame, true, selection)
     }
 
     /// [`Node::container_strokes_in_frame`], also measuring the container's contour fills when
