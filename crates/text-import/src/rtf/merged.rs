@@ -1143,10 +1143,12 @@ mod tests {
             // Also when its paragraph doesn't say how deep it is.
             (row(&[("", 100), ("", 200)], &[&format!(r"a{{\*\nesttableprops{empty}\nestrow}}"), "b"]), None),
             (row(&[("", 100), ("", 200)], &[&format!(r"a{{\v\nestcell}}{{\*\nesttableprops{more}\nestrow}}"), "b"]), Some(kept)),
-            // All of its cells are hidden, after a row and a paragraph that aren't.
+            // All of its cells are hidden, and those of the row before it aren't.
             (format!(r"{hidden_row}\pard z"), None),
             (row(&[("", 100)], &["a"]) + &hidden_row + r"\pard z", None),
-            (format!(r"{empty}\pard a\par\pard\intbl\row\pard z"), None),
+            // A paragraph in a row may not say that it is in a table.
+            (format!(r"{more}\pard x\par{{\v\cell\row}}\pard z"), Some(kept)),
+            (format!(r"{empty}\pard x\par\pard\intbl\row\pard z"), Some(kept)),
             // One of its cells isn't, or the row of a table in one.
             (format!(r"{more}\pard\intbl x\cell{{\v b\cell c\cell\row}}\pard z"), Some(kept)),
             (row(&[gone, ("", 200)], &["", "", ""]), Some(kept)),

@@ -920,7 +920,6 @@ impl Reader {
             self.place_content(self.table_depth());
         } else {
             (self.flow.cell_note, self.flow.content) = (None, None);
-            self.flow.placed.pop_if(|(_, depth)| *depth == 0);
         }
     }
 
