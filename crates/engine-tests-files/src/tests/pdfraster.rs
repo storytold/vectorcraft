@@ -366,6 +366,47 @@ fn the_resolution_cap_names_objects_in_svg_metafile_and_print() {
     }
 }
 
+/// A strip at 0% opacity in a symbol or pattern draws nothing, so the exports and print do not name its coarser
+/// image. They name that of the strip beside it, also when the image is made before a Transform effect moves it.
+#[test]
+fn the_resolution_cap_names_only_strips_that_draw_in_a_symbol_or_pattern() {
+    for (in_pattern, strip_effects) in [(false, vec![rasterize()]), (false, moved_image()), (true, vec![rasterize()])] {
+        let mut d = two_wide_artboards();
+        let [shown, mut clear] = [20.0, 60.0].map(|y| {
+            let mut strip = rect(&mut d, Rect::new(20.0, y, 1220.0, y + 2.0), Color::BLACK);
+            strip.appearance.effects = strip_effects.clone();
+            strip
+        });
+        clear.opacity = 0.0;
+        let ids = [shown.id, clear.id];
+        let art = Node::group(d.alloc_id(), vec![Arc::new(shown), Arc::new(clear)]);
+        let user = if in_pattern {
+            let tile = Rect::new(0.0, 0.0, 1300.0, 100.0);
+            d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Strips", vec![Arc::new(art)]) });
+            let paint = Paint::Pattern { pattern: "Strips".into(), xf: Affine::IDENTITY };
+            Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(paint, Paint::None, 0.0))
+        } else {
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Strips".into(), art: Arc::new(art), dynamic: false });
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Strips".into(), xf: Affine::IDENTITY })
+        };
+        add(&mut d, user);
+
+        let mut told = vec![("pdf", crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap().warnings)];
+        for format in ["svg", "emf"] {
+            told.push((format, crate::cmd::fileio::encode_with_warnings(&d, format, &json!({"artboard": 0})).unwrap().1));
+        }
+        let mut s = crate::Session::new();
+        s.execute("file.new", &json!({"width": 1300, "height": 100})).unwrap();
+        s.doc_mut().unwrap().doc = Arc::new(d);
+        let reply = s.execute("file.print", &json!({"settings": {}, "format": "pdf"})).unwrap();
+        told.push(("print", serde_json::from_value(reply["warnings"].clone()).unwrap()));
+        for (output, warnings) in told {
+            let named = ids.map(|id| warnings.iter().any(|w| w.starts_with(&format!("raster effects on object {}:", id.0))));
+            assert_eq!(named, [true, false], "{output}, in a pattern: {in_pattern}, {strip_effects:?}: {warnings:?}");
+        }
+    }
+}
+
 #[test]
 fn svg_and_print_name_a_symbols_reduced_image_only_where_it_is_written() {
     for (rasterized, template) in [(false, false), (true, false), (false, true)] {

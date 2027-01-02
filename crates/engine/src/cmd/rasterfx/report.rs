@@ -1411,7 +1411,7 @@ mod tests {
             crate::cmd::fonts::PrintedObjects { in_files: HashMap::from([("File".into(), HashSet::from([source.id]))]), ..Default::default() };
         let lost = super::super::LostImages::take(&mut report, vectorcraft_render::decode_failures());
         let object = format!("object {}:", source.id.0);
-        let warnings = lost.resolution_warnings(&doc, &objects, |_, _| false);
+        let warnings = lost.resolution_warnings(&doc, &objects, |_, _, _| false);
         assert!(matches!(&warnings[..], [w] if w.contains(&object) && w.contains("achieved 36.0 ppi")), "{warnings:?}");
         let warnings = report.warnings();
         assert!(matches!(&warnings[..], [w] if w.contains(&object) && w.contains("achieved 36.0 ppi")), "{warnings:?}");

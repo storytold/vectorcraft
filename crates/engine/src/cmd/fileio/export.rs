@@ -537,6 +537,50 @@ pub(crate) fn drawn_ids(doc: &Document) -> HashSet<NodeId> {
     ids
 }
 
+/// The objects that do not draw in the art of the symbols (`false`) and patterns (`true`) of a document, by
+/// definition. Each definition is looked through once.
+#[derive(Default)]
+pub(crate) struct UndrawnInDefinitions(std::cell::RefCell<HashMap<(bool, String), HashSet<NodeId>>>);
+
+impl UndrawnInDefinitions {
+    /// Whether object `id` can draw in the art that `art` has for `definition`. One that this art does not
+    /// hold counts as drawn. So does every object of a symbol when an instance in `art` changes parts of its
+    /// symbol, which can show an object that the symbol itself does not.
+    pub(crate) fn draws(&self, art: &Document, definition: &(bool, String), id: NodeId) -> bool {
+        let mut known = self.0.borrow_mut();
+        if let Some(undrawn) = known.get(definition) {
+            return !undrawn.contains(&id);
+        }
+        let undrawn = Self::undrawn(art, definition);
+        let draws = !undrawn.contains(&id);
+        known.insert(definition.clone(), undrawn);
+        draws
+    }
+
+    /// The objects in the art that `art` has for `definition` that cannot draw.
+    fn undrawn(art: &Document, (pattern, name): &(bool, String)) -> HashSet<NodeId> {
+        let roots = if *pattern {
+            art.patterns.iter().find(|p| p.name == *name).map_or(&[][..], |p| &p.art[..])
+        } else {
+            art.symbols.iter().find(|s| s.name == *name).map_or(&[][..], |s| std::slice::from_ref(&s.art))
+        };
+        let (mut held, mut drawn) = (HashSet::new(), HashSet::new());
+        for root in roots {
+            vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+                held.insert(n.id);
+            });
+            walk_drawn(root, !pattern, false, &mut |n, _| {
+                drawn.insert(n.id);
+            });
+        }
+        held.retain(|id| !drawn.contains(id));
+        if !held.is_empty() && !pattern && art.any_node(|n| !n.extras().symbol_overrides.is_empty()) {
+            held.clear();
+        }
+        held
+    }
+}
+
 /// Visit objects that can draw, including blend members and the roots of enabled masks.
 fn walk_drawn(n: &Node, root: bool, in_blend: bool, visit: &mut impl FnMut(&Node, bool)) {
     if n.is_ruler_guide() || (!root && !in_blend && n.opacity <= 0.0) {

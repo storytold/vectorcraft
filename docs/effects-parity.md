@@ -49,8 +49,8 @@ Document Raster Effects Settings exists. When the 64 million pixel cap on an eff
 export and printing warn once per object with
 that limit and the requested and the achieved ppi of the image reduced the most. The requested ppi is
 the document's, or that of a finer Rasterize effect. Only objects that the exported or printed
-pages show are named, and an object in a symbol or pattern only when the pages use it
-(`crates/engine-tests-files/src/tests/pdfraster.rs`).
+pages show are named, and an object in a symbol or pattern only when the pages use it and the object
+draws in it (`crates/engine-tests-files/src/tests/pdfraster.rs`).
 
 ## Photoshop effects
 

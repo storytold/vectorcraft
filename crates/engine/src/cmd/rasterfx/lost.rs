@@ -15,7 +15,7 @@ use vectorcraft_render::DecodeFailures;
 
 use super::report::{FlattenReport, MembersLeft, ObjectLoss, Reduction, UNSIZED_SYMBOLS, reduction_warnings, unturned_warning};
 use super::{BlendLosses, Result, UNDECODED, Which, imaged};
-use crate::cmd::fileio::{HiddenArtwork, drawn_definitions, drawn_ids, shown_art};
+use crate::cmd::fileio::{HiddenArtwork, UndrawnInDefinitions, drawn_definitions, drawn_ids, shown_art};
 use crate::cmd::fonts::{PrintedImage, PrintedObjects, SharedArt, exported_art};
 
 /// The images left out while the raster effects of the document were rendered, those that
@@ -94,15 +94,20 @@ impl LostImages {
     /// The warnings about the images that a size limit made coarser than they were asked for, one for
     /// each of the written `objects` of `doc`. An image made for a symbol instance that has raster effects
     /// of its own counts with the instance. An object in a symbol or pattern counts when `draws` says that
-    /// the written art uses the symbol (`false`) or pattern (`true`) with that name. It is also told whether
-    /// staging made the image, which can be drawn into another image.
-    pub fn resolution_warnings(&self, doc: &Document, objects: &PrintedObjects, draws: impl Fn(bool, &(bool, String)) -> bool) -> Vec<String> {
+    /// the written art uses the symbol (`false`) or pattern (`true`) with that name and draws the object in it.
+    /// It is also told whether staging made the image, which can be drawn into another image.
+    pub fn resolution_warnings(
+        &self,
+        doc: &Document,
+        objects: &PrintedObjects,
+        draws: impl Fn(bool, &(bool, String), NodeId) -> bool,
+    ) -> Vec<String> {
         let first_new_id = doc.peek_next_id();
         let written = |r: &&Reduction| {
-            if let Some(made) = r.definition.as_ref().filter(|_| r.file.is_none()) {
-                return draws(made.staged, &made.key);
-            }
             let id = r.instance.unwrap_or(r.id);
+            if let Some(made) = r.definition.as_ref().filter(|_| r.file.is_none()) {
+                return draws(made.staged, &made.key, id);
+            }
             let listed = objects.ids.contains(&id) || id.0 >= first_new_id;
             match &r.file {
                 Some(file) => {
@@ -156,17 +161,19 @@ impl LostImages {
         };
         let after = art(&prepared.without_template_layers());
         objects.ids.extend(drawn_ids(&after));
-        let (used_before, used_after) = (OnceCell::new(), OnceCell::new());
-        let draws = |staged: bool, key: &(bool, String)| {
+        let (before, used_before, used_after) = (OnceCell::new(), OnceCell::new(), OnceCell::new());
+        let art_before = || before.get_or_init(|| art(&mounted));
+        let undrawn = UndrawnInDefinitions::default();
+        let draws = |staged: bool, key: &(bool, String), id: NodeId| {
             if self.omit_pattern_tiles && key.0 {
                 return written.raster_patterns.contains(&key.1);
             }
             let used = if staged {
-                used_before.get_or_init(|| drawn_definitions(&art(&mounted)).0)
+                used_before.get_or_init(|| drawn_definitions(art_before()).0)
             } else {
                 used_after.get_or_init(|| drawn_definitions(&after).0)
             };
-            used.contains(key)
+            used.contains(key) && undrawn.draws(art_before(), key, id)
         };
         for warning in self.resolution_warnings(doc, &objects, draws) {
             if !warnings.contains(&warning) {
