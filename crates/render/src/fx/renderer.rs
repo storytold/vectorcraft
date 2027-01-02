@@ -329,9 +329,8 @@ impl Renderer {
     /// move it), and while interacting after the object only moved ([`Self::move_shadow`]). The raster
     /// of content without a cache slot ([`Content::cache`]), or drawn from an image of what this frame
     /// needs, is for this frame alone. So is a cropped one of a symbol instance, or of placed images that
-    /// show one, while interacting. A
-    /// raster of the whole reach too large for the budget, or, while interacting, one for this frame
-    /// alone or of a symbol instance that is larger than what shows, is cropped to
+    /// show one, while interacting. A raster of the whole reach too large for the budget, or, while
+    /// interacting, one for this frame alone or of an instance that is larger than what shows, is cropped to
     /// what can show in the `screen` (device pixels): the view, and around it the blur's spread and
     /// `around` (document units: how far the shadows and glows stacked over this one look), made
     /// coarser to fit the budget where the blur hides the coarser grid. Such a raster, and one
