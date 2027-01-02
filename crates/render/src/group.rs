@@ -706,6 +706,15 @@ impl Renderer {
         ctx.pop_layer();
     }
 
+    /// Erase what the open layer holds where `draw` draws, by the alpha of what it draws.
+    pub(crate) fn erase(&mut self, ctx: &mut RenderContext, f: &Frame, draw: &mut Content) {
+        push_piece_layer(ctx, None, Compose::DestOut);
+        self.nested += 1;
+        self.layer_content(ctx, f, draw);
+        self.nested -= 1;
+        ctx.pop_layer();
+    }
+
     /// Add knockout element `c` of a non-isolated knockout group drawn over a copy of its backdrop
     /// (`backdrop`, in `ctx`'s pixels), once its `DestOut` pass has erased what the elements below
     /// it drew: `c` composited with the backdrop at a shape of 1, times its knockout shape

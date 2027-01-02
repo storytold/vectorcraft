@@ -884,17 +884,21 @@ pub fn stand_in(d: &mut Document, l: &Node, mut root: Node) -> Node {
 }
 
 /// What stands for object `l` once its appearance became `parts` (paint order): the one part (in a
-/// group when it has effects of its own, or transparency that effects of `l` apply to) or a group of
-/// them, with `l`'s transparency, name, opacity mask, attributes, slice options, mode in a compound
-/// shape, effects, and hidden, locked and knockout-shape states ([`stand_in`]). A group leaves out `l`'s visible
-/// Pathfinder effects, which do nothing on `l` and would combine the parts, unless its 3D effect
-/// builds faces for them ([`vectorcraft_render::effects::take_group_effects`]). `None` without parts.
+/// group when it has effects of its own, transparency that effects of `l` apply to, or an opacity below
+/// 100% in a knockout group) or a group of them, with `l`'s transparency, name, opacity mask, attributes,
+/// slice options, mode in a compound shape, effects, and hidden, locked and knockout-shape states
+/// ([`stand_in`]). A group leaves out `l`'s visible Pathfinder effects, which do nothing on `l` and would
+/// combine the parts, unless its 3D effect builds faces for them
+/// ([`vectorcraft_render::effects::take_group_effects`]). `None` without parts.
 pub fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Option<Node> {
     // The effects of `l` apply to what the one part paints with its own opacity and blend mode.
     let blends = |part: &Node| (part.opacity < 1.0 || part.blend != BlendMode::Normal) && l.appearance.effects.iter().any(|e| e.visible);
+    // The opacity of a part is that of a fill or stroke of `l`. A knockout group counts that in the shape of
+    // its element, but not the opacity of the element itself.
+    let shapes = |d: &Document, part: &Node| part.opacity < 1.0 && crate::envelope::in_knockout_group(d, l.id);
     let root = match parts.len() {
         0 => return None,
-        1 if parts[0].appearance.effects.is_empty() && !blends(&parts[0]) => parts.remove(0),
+        1 if parts[0].appearance.effects.is_empty() && !blends(&parts[0]) && !shapes(d, &parts[0]) => parts.remove(0),
         _ => {
             let mut group = Node::group(d.alloc_id(), parts.into_iter().map(Arc::new).collect());
             // `l` is one element of a knockout group around it: its parts never knock each other out.

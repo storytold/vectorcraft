@@ -944,6 +944,9 @@ fn expand_live_with_transparent_image_patterns(
         } else {
             effects::take_live_effects(d, &mut g, n, clipping);
         }
+        if matches!(n.kind, NodeKind::Blend { .. }) && effects::draws_without_knockout(d, n, &g) {
+            g.knockout = vectorcraft_doc::Knockout::Off;
+        }
         d.with_connectors_kept(&mut g, fresh_ids);
         d.release_moved_connector_ends(&mut g);
         *d.node_mut(*id).ok_or(EngineError::NoNode(*id))? = g;
@@ -1366,8 +1369,8 @@ fn random_brushes_baked<'a>(
 }
 
 /// Does the brush of `st` ([`stroke_brush`]), with the stroke's own brush settings, draw different
-/// art for different points: a calligraphic or scatter brush with Random variation, or a bristle
-/// brush?
+/// art for different points: a calligraphic or scatter brush with Random variation, a scatter brush with a
+/// Hue, Saturation or Brightness Jitter, or a bristle brush?
 fn draws_random_art(d: &Document, brushes: &[vectorcraft_brush::Brush], st: &StrokeLayer) -> bool {
     use vectorcraft_brush::{BrushKind, Variation};
     let Some((brush, _)) = stroke_brush(d, brushes, st) else { return false };
@@ -1375,14 +1378,16 @@ fn draws_random_art(d: &Document, brushes: &[vectorcraft_brush::Brush], st: &Str
     let b = edited.as_ref().unwrap_or(&brush);
     match &b.kind {
         BrushKind::Calligraphic(c) => c.modes().contains(&Variation::Random),
-        BrushKind::Scatter(s) => s.modes().contains(&Variation::Random),
+        BrushKind::Scatter(s) => {
+            s.modes().contains(&Variation::Random) || [s.hue_jitter, s.saturation_jitter, s.brightness_jitter].into_iter().any(|jitter| jitter > 0.0)
+        }
         BrushKind::Bristle(_) => true,
         BrushKind::Art(_) | BrushKind::Pattern(_) => false,
     }
 }
 
 /// Is `n` a path with a visible stroke whose brush varies at random ([`draws_random_art`])?
-fn random_brushed(d: &Document, brushes: &[vectorcraft_brush::Brush], n: &Node) -> bool {
+pub fn random_brushed(d: &Document, brushes: &[vectorcraft_brush::Brush], n: &Node) -> bool {
     let random = |st: &StrokeLayer| st.visible && draws_random_art(d, brushes, st);
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
         && n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if random(st)))

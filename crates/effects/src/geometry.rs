@@ -786,6 +786,16 @@ impl Places {
     }
 }
 
+/// Can a visible geometry effect in `later` make other art of the copies of a path on one path than of each
+/// copy by itself? One that reshapes each subpath alone, given the box of them all, can't, unless it goes by
+/// the place of the subpath ([`Places::counts`]).
+pub(crate) fn joins_copies<'a>(later: impl IntoIterator<Item = &'a Effect>) -> bool {
+    later.into_iter().any(|e| {
+        let id = &e.id;
+        e.visible && is_geometry(id) && (Places::counts(id) || !(open_fills::keeps_places(id) || open_fills::keeps_open(id)))
+    })
+}
+
 /// The subpaths of a path that a fill paints: the closed ones ([`open_fills::CLOSED_PARTS`]), or the
 /// open ones ([`open_fills::OPEN_PARTS`]).
 #[derive(Clone, Debug, Default)]

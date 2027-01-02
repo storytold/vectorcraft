@@ -1473,7 +1473,7 @@ impl Renderer {
         if !effects::render_allowance::take_image(u64::from(w) * u64::from(h)) {
             return None;
         }
-        let _shapes = vectorcraft_effects::TypeOnOnePath::separate();
+        let _apart = (vectorcraft_effects::TypeOnOnePath::separate(), vectorcraft_effects::JoinedCopies::separate());
         self.masks_drawn += 1;
         let mut mctx = f.offscreen_context(w, h);
         // Mask art is a picture of its own: it takes no part in a knockout group around the object,
@@ -1809,8 +1809,8 @@ impl Renderer {
         }
         let outline = f.opts.outline;
         let (opacity, blend) = self.object_composite(f, n);
-        // Whether this container's children knock each other out.
-        let knockout = !outline && n.knocks_out(self.knockout);
+        // Whether this container's children, or the steps of this blend object, knock each other out.
+        let knockout = !outline && n.members_knock_out(self.knockout) && self.can_show_knockout(f, n);
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         if !outline && (opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || n.isolate || knockout) {
             let blends = self.blends_through(f.symbols, n);
@@ -1823,6 +1823,16 @@ impl Renderer {
         }
         self.knockout = enclosing;
         self.stats.drawn += 1;
+    }
+
+    /// Whether the objects in `n`, which knock each other out, can show it. The opaque steps of a
+    /// blend object can't. The steps of a blend that is evaluated again in every frame count as
+    /// translucent here, and [`Self::draw_live_body`] looks at them once they are made.
+    fn can_show_knockout(&mut self, f: &Frame, n: &Node) -> bool {
+        match self.live_root.clone().filter(|a| std::ptr::eq(&**a, n)) {
+            Some(a) if matches!(a.kind, NodeKind::Blend { .. }) => self.steps_show_knockout(f, &a),
+            _ => true,
+        }
     }
 
     /// What `n` draws inside its transparency group (`knockout`: its children knock each other out).
