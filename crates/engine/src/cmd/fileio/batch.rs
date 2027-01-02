@@ -386,6 +386,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             (s.last_solid, s.last_gradient, s.recent_colors) = remembered;
             s.put_back_tool_settings(&replaced_prefs);
             s.repeater_last = repeater_last;
+            s.watched_effects = watched_effects;
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;
             s.active_appearance_item = appearance_item;
@@ -610,7 +611,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
     );
     let (clipboard_copied, copies, appearance_item) = (s.clipboard_copied, s.copies, s.active_appearance_item.clone());
     let prefs = SavedPrefs::of(s);
-    let repeater_last = s.repeater_last.clone();
+    let (repeater_last, watched_effects) = (s.repeater_last.clone(), s.watched_effects.clone());
     let (gradient_marks, press_point, caps_lock) = (s.gradient_marks(), s.press_point, (s.caps_lock, s.caps_lock_set));
     let (concept_jobs, swatch_renames, opens) = (s.concept_jobs_snapshot(), s.swatch_renames.clone(), s.plugin_events_mark());
     let refreshes_fonts = parsed.iter().any(|(id, _)| crate::refreshes_fonts(id))
@@ -691,6 +692,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
             (s.clipboard_copied, s.copies, s.active_appearance_item) = (clipboard_copied, copies, appearance_item);
             s.put_back_tool_settings(&replaced_prefs);
             s.repeater_last = repeater_last;
+            s.watched_effects = watched_effects;
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;
             (s.caps_lock, s.caps_lock_set) = caps_lock;

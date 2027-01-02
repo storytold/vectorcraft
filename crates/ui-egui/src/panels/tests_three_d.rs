@@ -595,7 +595,13 @@ fn a_3d_effect_replaced_for_a_while_keeps_its_remembered_settings() {
         let refused = json!({"command": "effect.remove", "params": {"index": 9, "item": null}});
         app.run("command.batch", json!({"commands": [remove, apply, refused]})).unwrap_err();
     });
-    assert_eq!([canceled, canceled_beside, failed], [70.0; 3].map(|depth| json!(depth)));
+    // Clear History ends the preview that the steps of a discarded batch run in, which fails the batch.
+    let failed_discard = depth_after(|app| {
+        let [remove, apply] = steps.clone();
+        let ends_preview = json!({"command": "edit.clearHistory"});
+        app.run("command.batch", json!({"commands": [remove, apply, ends_preview], "discard": true})).unwrap_err();
+    });
+    assert_eq!([canceled, canceled_beside, failed, failed_discard], [70.0; 4].map(|depth| json!(depth)));
     assert_eq!([committed, committed_beside], [50.0; 2].map(|depth| json!(depth)));
 }
 
