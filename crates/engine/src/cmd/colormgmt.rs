@@ -96,7 +96,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Installed Color Profiles",
             [],
             None,
-            "{kind?: \"rgb\"|\"cmyk\" (default both), rescan?: bool (default false: the folders are read again at most every 5 seconds; true: now, every file included)} the RGB and CMYK ICC profiles installed in the operating system, which the profile lists offer → {profiles: [{name, kind, path}], folders: [the folders read], warnings: [what could not be read]}; all empty in the web build and for automation that is confined to folders",
+            "{kind?: \"rgb\"|\"cmyk\" (default both), rescan?: bool (default false: the folders are read again at most every 5 seconds; true: now, every file included)} the RGB and CMYK ICC profiles installed in the operating system, which the profile lists offer → {profiles: [{name, kind, path}], folders: [the folders read], warnings: [the folders and files that could not be read, and the limits on entries and files that were reached; files that are too large or hold no usable profile are left out without a warning]}; all empty in the web build and for automation that is confined to folders",
             always,
             installed_profiles
         ),

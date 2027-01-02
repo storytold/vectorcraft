@@ -263,6 +263,7 @@ impl Session {
             queue_hand_off: None,
             place_queue_roots: None,
             place_queue_loads: 0,
+            tool_option_sets: 0,
             image_hand_off: None,
             art_hand_off: None,
             embed_hand_off: None,

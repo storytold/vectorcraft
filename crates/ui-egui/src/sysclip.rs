@@ -1320,6 +1320,9 @@ struct Unwritten {
     /// The system clipboard's change counter after the write failed, on a host that has one
     /// ([`crate::Services::clipboard_changes`]).
     changes: Option<u64>,
+    /// The formats on offer after the write failed, by name, on a host without a change counter
+    /// ([`VectorcraftApp::offered_formats`]).
+    offer: Vec<String>,
 }
 
 /// What a Copy or Cut notes of the system clipboard, to tell whether another app copied before its formats are written.
@@ -1568,9 +1571,10 @@ impl VectorcraftApp {
     /// a text field takes that copy's text (nothing when its formats have no text), until another
     /// app copies something. A copy is noticed when it moves the clipboard's change counter
     /// ([`Self::drop_replaced_copy`]). A host without one notices it only when it changes the
-    /// clipboard's text, so the copy is kept only when the clipboard held text when the write
-    /// failed. When it held only a picture, or nothing that could be read, Paste takes what the
-    /// clipboard holds. An error while another app holds the clipboard open.
+    /// clipboard's text or, after a failed write that left no text, puts other formats on offer. So
+    /// the copy is kept only when the clipboard held text when the write began. When it held only a
+    /// picture, or nothing that could be read, Paste takes what the clipboard holds. An error while
+    /// another app holds the clipboard open.
     fn holds_unwritten_copy(&mut self) -> Result<bool, String> {
         self.drop_replaced_copy();
         let holds = self.clipboard_publishing.holds_unwritten(&mut self.clipboard)?;
@@ -1579,9 +1583,24 @@ impl VectorcraftApp {
         Ok(holds && self.clipboard_publishing.unwritten.is_some())
     }
 
+    /// Drops the record of the failed write once another app copied, as far as that shows without reading the clipboard:
+    /// its change counter has moved ([`Self::drop_counted_copy`]) or, without a counter, a clipboard that the write left
+    /// with no text has other formats on offer. An empty clipboard holds no later copy.
+    pub(crate) fn drop_replaced_copy(&mut self) {
+        self.drop_counted_copy();
+        let left_textless = |unwritten: &Unwritten| unwritten.changes.is_none() && unwritten.held.is_none();
+        if !self.clipboard_publishing.unwritten.as_ref().is_some_and(left_textless) {
+            return;
+        }
+        let offer = self.offered_formats();
+        if !offer.is_empty() {
+            self.clipboard_publishing.unwritten.take_if(|unwritten| unwritten.offer != offer);
+        }
+    }
+
     /// Drops the record of the failed write once the clipboard's change counter has moved since: another app copied,
     /// also when it copied the same text.
-    pub(crate) fn drop_replaced_copy(&mut self) {
+    pub(crate) fn drop_counted_copy(&mut self) {
         let Some(then) = self.clipboard_publishing.unwritten.as_ref().and_then(|u| u.changes) else { return };
         if self.clipboard_change_count().is_some_and(|now| now != then) {
             self.clipboard_publishing.unwritten = None;
@@ -1802,9 +1821,12 @@ impl VectorcraftApp {
     /// the Copy or Cut → whether the clipboard holds what it held then or what the failed write left.
     fn note_unwritten(&mut self, print: CopyPrint, current: bool, before_write: &ClipboardMark, had_text: bool) -> bool {
         let changes = self.clipboard_change_count();
+        let offer = self.offered_formats();
         let cb = &mut self.clipboard;
         let held = held_text(cb);
         let CopyPrint { text, flavours } = print;
+        // The Linux clipboard's `has` finds text only, and the list of formats names a picture too.
+        let offers_paste = offer.iter().any(|name| PASTE_ORDER.contains(&name.as_str()) || name.starts_with("image/"));
         // A change during the write is the failed write emptying the clipboard and writing some of
         // the formats, or another app's copy: the clipboard then holds nothing to paste, this copy's
         // text, or no text and one of this copy's formats only after the former.
@@ -1813,14 +1835,14 @@ impl VectorcraftApp {
             || match cb.read(&[TEXT]).ok().flatten() {
                 Some(now) => text.as_deref().is_some_and(|ours| now.data == ours.as_bytes()),
                 None => {
-                    !cb.has(&PASTE_ORDER)
+                    !(offers_paste || cb.has(&PASTE_ORDER))
                         || flavours.iter().any(|(mime, hash)| cb.read(&[mime]).ok().flatten().is_some_and(|now| hash_of(&now.data) == *hash))
                 }
             };
-        // A clipboard with no text can't show a later copy of a picture, or tell an empty clipboard
-        // from one that couldn't be read: unless it held text the write emptied, and it reads.
+        // A clipboard with no text can't tell an empty clipboard from one that couldn't be read: unless it held text the
+        // write emptied, and it reads. The formats on offer then show a later copy of a picture.
         let trackable = held.is_some() || (had_text && cb.read(&[TEXT]).is_ok());
-        self.clipboard_publishing.unwritten = (current && left_by_write && trackable).then_some(Unwritten { held, text, changes });
+        self.clipboard_publishing.unwritten = (current && left_by_write && trackable).then_some(Unwritten { held, text, changes, offer });
         left_by_write
     }
 

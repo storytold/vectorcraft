@@ -408,7 +408,9 @@ impl PresetTarget {
         Ok(resolved)
     }
 
-    /// Lists the presets of `saved` in `dialog`, whose rows are `params`, compared with the values that it holds now.
+    /// Lists the presets of `saved` in `dialog`, whose rows are `params`, compared with the values that it holds now. The
+    /// dialog applies the first values under a name, so those are always the preset's own. The preset that is the same as
+    /// the dialog's values has these as a second entry, which only makes it the current one.
     fn show(&mut self, saved: &SavedPresets, params: &[Param], dialog: &mut HostedParamDialog) {
         (self.profiles, self.fields) = (cms::active(), dialog.fields().clone());
         // Without a parameter that is not a file, a preset would hold nothing.
@@ -424,7 +426,12 @@ impl PresetTarget {
                 Ok(resolved) => {
                     rows.push(row);
                     let preset = dialog_fields(params, &resolved);
-                    values.push((name.clone(), with_held_objects(params, preset, dialog.fields())));
+                    let held = with_held_objects(params, preset.clone(), dialog.fields());
+                    let is_held = held != preset;
+                    values.push((name.clone(), preset));
+                    if is_held {
+                        values.push((name.clone(), held));
+                    }
                 }
                 Err(error) => rows.push(row.dimmed(true).tooltip(error)),
             };
@@ -1519,8 +1526,12 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 if let Some(dialog) = host.get_mut_by_id::<HostedParamDialog>(id) {
                     open.presets.show(&app.ui.plugin_presets, &params, dialog);
                 }
-                // A saved color has 8 bits a channel, so the dialog takes the new preset's values to show its name.
-                if let Some(name) = created {
+                // A saved color has 8 bits a channel, so the dialog takes the new preset's values to show its name. One that
+                // shows the name already keeps the color objects that nobody edited.
+                if let Some(name) = created
+                    && let Some(fields) = host.get_mut_by_id::<HostedParamDialog>(id).and_then(|dialog| dialog.json_fields())
+                    && fields["preset"] != name
+                {
                     let _ = host.set_json_field(ctx, id, "preset", json!(name));
                 }
             });
@@ -1885,7 +1896,7 @@ mod parameter_presets_tests {
 
     /// A chosen preset that changes another field writes its hex code under a new profile, also when the dialog held a
     /// color object that was the same color as it opened, and also when the preset had the opening values and the other
-    /// field was edited before it was chosen.
+    /// field was edited before it was chosen, earlier or in the same request.
     #[test]
     fn an_applied_preset_keeps_its_hex_when_another_field_changes() {
         let manifest = Manifest::parse(
@@ -1899,7 +1910,7 @@ mod parameter_presets_tests {
         let opening = json!({"tint": {"model":"rgb","r":1.0,"g":0.0,"b":0.0}, "flip": false});
         let rows = form::plugin_params(&manifest, opening.as_object().unwrap());
         let ctx = egui::Context::default();
-        for edited_before in [false, true] {
+        for (edited_before, in_one_request) in [(false, false), (true, false), (true, true)] {
             let preset = json!({"tint": "#ff0000", "flip": !edited_before});
             let mut target = PresetTarget::new("test.preset.tint".into(), manifest.clone());
             let dialog = cms::with_active(in_space(cms::SRGB), || {
@@ -1911,17 +1922,27 @@ mod parameter_presets_tests {
                 let saved = SavedPresets::from([(target.key.clone(), BTreeMap::from([("Flip".into(), preset.as_object().unwrap().clone())]))]);
                 target.show(&saved, &rows, &mut dialog);
                 assert!(!target.outdated(&dialog), "listed for the values that the dialog holds");
-                if edited_before {
+                let current = |dialog: &HostedParamDialog| dialog.json_fields().unwrap()["preset"].clone();
+                assert_eq!(current(&dialog), if edited_before { json!("Flip") } else { Value::Null }, "the preset with the opening values");
+                let mut request = vec![("preset".to_owned(), json!("Flip"))];
+                if in_one_request {
+                    request.insert(0, ("flip".to_owned(), json!(true)));
+                } else if edited_before {
                     dialog.set_json_fields(&ctx, &[("flip".into(), json!(true))]).unwrap();
                     assert!(target.outdated(&dialog), "a changed value");
                     target.show(&saved, &rows, &mut dialog);
                 }
-                dialog.set_json_fields(&ctx, &[("preset".into(), json!("Flip"))]).unwrap();
+                dialog.set_json_fields(&ctx, &request).unwrap();
+                assert_eq!(current(&dialog), "Flip", "the chosen preset");
                 dialog
             });
             cms::with_active(in_space(cms::DISPLAY_P3), || {
                 assert!(target.outdated(&dialog), "other profiles");
-                assert_eq!(Value::Object(dialog_values(&rows, dialog.fields())), preset, "edited before: {edited_before}");
+                assert_eq!(
+                    Value::Object(dialog_values(&rows, dialog.fields())),
+                    preset,
+                    "edited before: {edited_before}, in one request: {in_one_request}"
+                );
             });
         }
     }

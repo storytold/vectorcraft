@@ -124,7 +124,8 @@ impl VectorcraftApp {
             let checked = raw.events.iter().filter(|event| has_text(event)).count();
             ctx.data_mut(|data| data.insert_temp(FailedCopy::id(), CheckedPastes(checked)));
         }
-        self.drop_replaced_copy();
+        // Only a copy that left text is kept for the input hooks, so this asks for no list of formats with each input.
+        self.drop_counted_copy();
         FailedCopy::publish(self, ctx);
     }
 

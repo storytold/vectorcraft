@@ -300,8 +300,9 @@ struct ShapeNumberGesture {
     tool: String,
     target: Option<(u64, u64, Vec<vectorcraft_doc::NodeId>)>,
     opening: Map<String, Value>,
-    /// The tool's options as the field last wrote them, and `None` once another change has taken them over.
-    latest: Option<Value>,
+    /// The tool's options as the field last wrote them ([`written_options`]), and `None` once another change has taken
+    /// them over.
+    latest: Option<(u64, Value)>,
 }
 
 fn shape_target(app: &VectorcraftApp) -> Option<(u64, u64, Vec<vectorcraft_doc::NodeId>)> {
@@ -320,9 +321,16 @@ fn restore_tool_options(app: &mut VectorcraftApp, snapshot: &ShapeNumberGesture,
     }
 }
 
-/// Whether the tool, its options and the selected shape are still as the gesture of `snapshot` left them.
+/// The active tool's options, with how many times `tool.setOption` has set them: a later set to the same values counts
+/// as another change too.
+fn written_options(app: &VectorcraftApp) -> (u64, Value) {
+    (app.session.tool_option_sets(), app.session.tool_options())
+}
+
+/// Whether the tool and the selected shape are still as the gesture of `snapshot` left them, and nothing else has set the
+/// tool's options since.
 fn holds_gesture(app: &VectorcraftApp, snapshot: &ShapeNumberGesture) -> bool {
-    snapshot.tool == app.session.tool_id() && snapshot.target == shape_target(app) && snapshot.latest == Some(app.session.tool_options())
+    snapshot.tool == app.session.tool_id() && snapshot.target == shape_target(app) && snapshot.latest == Some(written_options(app))
 }
 
 /// Tracks the gesture's starting shape and restores the field's complete tool option group on cancel and when the field
@@ -358,14 +366,14 @@ fn shape_number_edits(
         if fields.sets_tool
             && let EditEvent::Begin { id, .. } = event
         {
-            let latest = app.session.tool_options();
+            let (sets, latest) = written_options(app);
             held = Some(ShapeNumberGesture {
                 id: *id,
                 displayed_arc_mode: fields.values["arcMode"].as_str().map(str::to_owned),
                 tool: app.session.tool_id().to_owned(),
                 target: shape_target(app),
                 opening: keys.iter().filter_map(|key| latest.get(*key).cloned().map(|value| ((*key).to_owned(), value))).collect(),
-                latest: Some(latest),
+                latest: Some((sets, latest)),
             });
         }
         // Another edit has made the value of a settled gesture an undo step, so the tool keeps it too.
@@ -394,7 +402,7 @@ fn shape_number_edits(
         match event {
             EditEvent::Update { id, .. } => {
                 if let Some(snapshot) = held.as_mut().filter(|snapshot| snapshot.id == *id) {
-                    snapshot.latest = writes.then(|| app.session.tool_options());
+                    snapshot.latest = writes.then(|| written_options(app));
                 }
             }
             EditEvent::Commit { id, .. } if held.as_ref().is_some_and(|snapshot| snapshot.id == *id) => held = None,

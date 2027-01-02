@@ -138,10 +138,11 @@ fn a_shape_field_left_blank_puts_the_shape_back() {
 }
 
 /// A count of the Star tool set outside the field during an edit stays when the emptied field is left with Enter or
-/// Escape. It can come before the field is emptied, after it, or both, and it can equal the typed count.
+/// Escape. It can come before the field is emptied, after it, or both, and it can equal the typed count, which is then the
+/// count set outside the field.
 #[test]
 fn an_emptied_shape_field_keeps_a_count_set_outside_it() {
-    let sets = [(Some(9), None), (None, Some(7)), (Some(9), Some(7))];
+    let sets = [(Some(9), None), (Some(7), None), (None, Some(7)), (Some(9), Some(7)), (Some(7), Some(7))];
     for ((early, late), end) in sets.into_iter().flat_map(|counts| [(counts, Key::Enter), (counts, Key::Escape)]) {
         let case = format!("{early:?} before and {late:?} after the field is emptied, {end:?}");
         let (mut app, []) = drawn([]);
