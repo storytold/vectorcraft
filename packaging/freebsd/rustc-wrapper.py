@@ -1,36 +1,36 @@
 #!/usr/bin/env python3
-"""Cargo rustc wrapper for the FreeBSD CI build: the largest compiles run one at a time, alone.
+"""Cargo rustc wrapper for the FreeBSD CI build: a compile starts only while its memory is free.
 
 Usage: cargo build --config 'build.rustc-wrapper="packaging/freebsd/rustc-wrapper.py"'
 
-Cargo runs `rustc-wrapper.py <rustc> <args...>`. A compile of a crate in LARGE_CRATES (its library
-and its unit tests) takes an exclusive lock and every other compile takes a shared one, so a large
-compile starts only when no other compile is running and nothing else starts until it ends. The
-other compiles still run in parallel up to Cargo's job count. Invocations without --crate-name
-(`rustc -vV`, `--print`) run without a lock.
+Cargo runs `rustc-wrapper.py <rustc> <args...>`. Each compile reserves a share of LIMIT GiB: what
+LARGE gives for it, TEST_CRATE for the test harness of a crate that is made only of tests, and
+DEFAULT otherwise. A compile whose share is not free waits until others end. Invocations that
+compile no crate (`rustc -vV`, `--print`) reserve nothing. The Linux runner that builds for FreeBSD
+has 16 GB of memory.
 
-Peak memory of one rustc, measured on Linux at -j 4 with the CI profile (opt-level 1, no debug info):
-vectorcraft-engine's unit tests 13.8 GB, vectorcraft-ui-egui's unit tests 11.4 GB, the libraries
-5.4 GB (ui-egui) and 4.1 GB (engine), and no other compile more than 3.5 GB. The Linux runner that
-builds for FreeBSD has 16 GB.
+xtask/src/rustc_lock.rs reserves memory for the other CI builds in the same way. It has the same
+numbers and says how they were measured; rustc-wrapper-tests.py compares the two files.
 
-When CARGO_BUILD_JOBS is set, a large compile also gets its own jobserver with that many tokens, so
-its codegen units build on every job slot. Through Cargo's jobserver it would get one token: the
-other job slots are held by compiles waiting for the lock. The wrapper reads only the environment
-variable, not `-j` or `build.jobs`; without the variable, a large compile keeps Cargo's jobserver.
-A negative value counts back from the number of CPUs, as in Cargo.
+The reservation is one locked file per GiB. rustc inherits the locks, so they end with it, however
+it ends. Only the holder of the lock on the queue file takes shares, so small compiles do not pass a
+large one that waits.
 
-The wrapper uses `.rustc-wrapper.lock` in CARGO_TARGET_DIR when it is an absolute path.
-When CARGO_TARGET_DIR is unset, empty, or relative, it uses `.rustc-wrapper.lock` in the folder
-`rustc-wrapper-<uid>` inside TMPDIR when that is an absolute path to a folder the user can write
-to, and inside /tmp otherwise. The wrapper creates the folder with mode 0700 less the umask. It
-stops with an error if the path is a symbolic link, the path does not name a folder, another user
-owns the folder, or the folder has any group or other permission bits. The wrapper creates the
-lock file there with mode 0600. In CARGO_TARGET_DIR the lock file is created with mode 0666 less the umask, so
-other accounts that build in the same folder can take the lock. The wrapper opens the lock file
-with O_NOFOLLOW in both places. Builds that use different lock files do not wait for each other:
-two builds with different absolute CARGO_TARGET_DIR values, or with different TMPDIR values and no
-absolute CARGO_TARGET_DIR, can run large compiles at the same time.
+Cargo gives each compile one job token, and rustc builds codegen units on several threads only with
+further tokens. A compile that waits returns its token to Cargo's job server and takes one again
+before it starts, so the running compiles can use the job slots of the waiting ones.
+
+The lock files are `.rustc-wrapper-queue.lock` and `.rustc-wrapper-gib-<number>.lock`. They are in
+CARGO_TARGET_DIR when it is an absolute path. When CARGO_TARGET_DIR is unset, empty, or relative,
+they are in the folder `rustc-wrapper-<uid>` inside TMPDIR when that is an absolute path to a folder
+the user can write to, and inside /tmp otherwise. The wrapper creates the folder with mode 0700 less
+the umask. It stops with an error if the path is a symbolic link, the path does not name a folder,
+another user owns the folder, or the folder has any group or other permission bits. The wrapper
+creates the lock files there with mode 0600. In CARGO_TARGET_DIR they are created with mode 0666
+less the umask, so other accounts that build in the same folder can take the locks. The wrapper
+opens the lock files with O_NOFOLLOW in both places. Builds that use different lock files do not
+wait for each other: two builds with different absolute CARGO_TARGET_DIR values, or with different
+TMPDIR values and no absolute CARGO_TARGET_DIR, can together use more memory than LIMIT.
 Do not rewrite the wrapper as a /bin/sh script: dash drops environment variables
 whose names are not shell names, such as CARGO_BIN_EXE_vectorcraft-cli, and the integration tests
 that read them then fail to compile.
@@ -39,29 +39,52 @@ import errno
 import fcntl
 import os
 from pathlib import Path
+import re
 import stat
 import sys
+import threading
+import time
 
-LARGE_CRATES = frozenset({
-    "vectorcraft_engine",
-    "vectorcraft_engine_tests_draw",
-    "vectorcraft_engine_tests_paint",
-    "vectorcraft_engine_tests_files",
-    "vectorcraft_engine_tests_session",
-    "vectorcraft_ui_egui",
-    "vectorcraft_ui_egui_tests_canvas",
-    "vectorcraft_ui_egui_tests_dialogs",
-    "vectorcraft_ui_egui_tests_panels",
-})
-LOCK_NAME = ".rustc-wrapper.lock"
+# The memory in GiB that the running compiles reserve together at most.
+LIMIT = 14
+# What a compile that LARGE does not name reserves.
+DEFAULT = 3
+# What the test harness of a crate with `_tests_` in its name or `_tests` at its end reserves.
+TEST_CRATE = 4
+# The compiles that reserve more: rustc's --crate-name, "Library" or "Tests" (--test), and the GiB.
+LARGE = {
+    ("vectorcraft_doc", "Tests"): 4,
+    ("vectorcraft_engine", "Library"): 6,
+    ("vectorcraft_engine", "Tests"): 10,
+    ("vectorcraft_eps", "Tests"): 4,
+    ("vectorcraft_ui_egui", "Library"): 7,
+    ("vectorcraft_ui_egui", "Tests"): LIMIT,
+}
+# The file whose lock a compile holds while it reserves its memory.
+QUEUE_NAME = ".rustc-wrapper-queue.lock"
+# The files whose locks are the reserved memory, one per GiB.
+SHARE_NAMES = tuple(f".rustc-wrapper-gib-{number}.lock" for number in range(1, LIMIT + 1))
 
 
 def crate_name(args):
-    """The value of rustc's --crate-name, or None when the invocation compiles no crate."""
+    """The value of rustc's --crate-name, or None when the invocation compiles no crate.
+
+    Cargo asks rustc for the target's file names and settings with a crate name of its own, `___`.
+    """
     for flag, value in zip(args, args[1:]):
         if flag == "--crate-name":
-            return value
+            return None if value == "___" else value
     return None
+
+
+def weight(args):
+    """The GiB that the rustc invocation `args` reserves, or None when it compiles no crate."""
+    name = crate_name(args)
+    if name is None:
+        return None
+    unit = "Tests" if "--test" in args else "Library"
+    test_crate = unit == "Tests" and ("_tests_" in name or name.endswith("_tests"))
+    return LARGE.get((name, unit), TEST_CRATE if test_crate else DEFAULT)
 
 
 def private_folder(environ):
@@ -77,7 +100,7 @@ def private_folder(environ):
 
 
 def lock_folder(environ):
-    """The folder of the lock file, and whether it is the private folder.
+    """The folder of the lock files, and whether it is the private folder.
 
     The folder is CARGO_TARGET_DIR when that is an absolute path, and the private folder otherwise.
     """
@@ -85,11 +108,6 @@ def lock_folder(environ):
     if directory.is_absolute():
         return directory, False
     return private_folder(environ), True
-
-
-def lock_path(environ):
-    """The lock file in CARGO_TARGET_DIR when that is absolute, else in the private folder."""
-    return lock_folder(environ)[0] / LOCK_NAME
 
 
 def open_private_folder(path):
@@ -119,83 +137,158 @@ def open_private_folder(path):
     return fd
 
 
-def take_lock(environ, exclusive):
-    """Open and lock the lock file; the descriptor stays open across exec, so rustc holds the lock."""
+def open_lock_files(environ):
+    """Open the queue file and the share files, and create the missing ones."""
     folder, private = lock_folder(environ)
     flags = os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+    names = (QUEUE_NAME, *SHARE_NAMES)
     if private:
         folder_fd = open_private_folder(folder)
         try:
-            fd = os.open(LOCK_NAME, flags, 0o600, dir_fd=folder_fd)
+            queue, *shares = [os.open(name, flags, 0o600, dir_fd=folder_fd) for name in names]
         finally:
             os.close(folder_fd)
     else:
         folder.mkdir(parents=True, exist_ok=True)
-        fd = os.open(folder / LOCK_NAME, flags, 0o666)
-    fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-    os.set_inheritable(fd, True)
-    return fd
+        # By path: a folder that the user can write to but not list cannot be opened itself. All files
+        # are in the same folder, also when a symbolic link in the path changes meanwhile.
+        folder = folder.resolve()
+        queue, *shares = [os.open(folder / name, flags, 0o666) for name in names]
+    return queue, shares
 
 
-def job_count(environ):
-    """Cargo's job count from CARGO_BUILD_JOBS, or None when it is unset.
-
-    "default" is the number of CPUs, and a negative value is the number of CPUs less that many,
-    at least 1. 0 and other values are an error, as in Cargo.
-    """
-    value = environ.get("CARGO_BUILD_JOBS", "")
-    if value == "":
-        return None
-    cpus = os.cpu_count() or 1
-    if value == "default":
-        return cpus
+def try_lock(fd):
+    """Lock the open file; False when another process holds its lock."""
     try:
-        jobs = int(value)
-    except ValueError:
-        jobs = 0
-    if jobs == 0:
-        raise ValueError(f"CARGO_BUILD_JOBS must be a non-zero integer or \"default\", not {value!r}")
-    return jobs if jobs > 0 else max(1, cpus + jobs)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
 
 
-def own_jobserver(environ, jobs):
-    """The environment for a compile with its own jobserver of `jobs` tokens.
+class JobServer:
+    """Cargo's job server: a pipe with one byte for each job token that is free.
 
-    rustc holds one token without asking, so the pipe carries the other `jobs - 1`. The pipe's
-    descriptors stay open across exec, and CARGO_MAKEFLAGS names them; rustc reads it before
-    MAKEFLAGS and MFLAGS.
+    Each process that Cargo starts also has one token that it does not read from the pipe.
     """
-    read_fd, write_fd = os.pipe()
-    os.write(write_fd, b"|" * (jobs - 1))
-    os.set_inheritable(read_fd, True)
-    os.set_inheritable(write_fd, True)
-    env = {name: value for name, value in environ.items() if name not in ("CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS")}
-    env["CARGO_MAKEFLAGS"] = f"-j --jobserver-fds={read_fd},{write_fd} --jobserver-auth={read_fd},{write_fd}"
-    return env
+
+    def __init__(self, read_fd, write_fd, cargo):
+        """`cargo` is the id of the process that started this one."""
+        self.read_fd = read_fd
+        self.write_fd = write_fd
+        self.cargo = cargo
+        self.returned = False
+
+    @classmethod
+    def from_environ(cls, environ, cargo):
+        """The job server rustc finds in the environment; None when no open pipe is named there.
+
+        The last `--jobserver-auth=` names it: `fifo:<path>`, or the numbers of two descriptors that
+        this process inherited.
+        """
+        flags = next((environ[name] for name in ("CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS") if name in environ), "")
+        auth = re.findall(r"(?:^|\s)--jobserver-auth=(\S+)", flags)
+        if not auth:
+            return None
+        try:
+            if auth[-1].startswith("fifo:"):
+                # Opening a fifo only to read or only to write waits for the other side.
+                read_fd = write_fd = os.open(auth[-1].removeprefix("fifo:"), os.O_RDWR | os.O_CLOEXEC)
+            else:
+                read_fd, write_fd = (int(fd) for fd in auth[-1].split(","))
+            if not all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in (read_fd, write_fd)):
+                return None
+        except (OSError, OverflowError, ValueError):
+            return None
+        return cls(read_fd, write_fd, cargo)
+
+    def give_back(self):
+        """Return this process's token to the pipe, once."""
+        if self.returned:
+            return
+        try:
+            self.returned = os.write(self.write_fd, b"|") == 1
+        except OSError:
+            pass
+
+    def take_again(self):
+        """Wait for a token when this process returned its own.
+
+        The compile goes on without one when the pipe fails or has ended, and when Cargo has ended:
+        the tokens that it held are then lost, and this process keeps the pipe open.
+        """
+        if not self.returned:
+            return
+        self.returned = False
+        # The read has no time limit, so a thread waits in it. Starting rustc ends the thread.
+        reader = threading.Thread(target=self.read_token, daemon=True)
+        reader.start()
+        while reader.is_alive() and os.getppid() == self.cargo:
+            reader.join(0.2)
+
+    def read_token(self):
+        """Read one token from the pipe."""
+        while True:
+            try:
+                os.read(self.read_fd, 1)
+                return
+            except BlockingIOError:
+                # A process that shares the pipe has set it to non-blocking mode.
+                time.sleep(0.05)
+            except OSError:
+                return
+
+
+def reserve(environ, gib, server=None):
+    """Reserve `gib` GiB, at most LIMIT, and wait until they are free.
+
+    Return the locked descriptors. They stay open across exec, so rustc holds the locks. While this
+    process waits, its job token is back with `server`.
+    """
+    gib = min(gib, LIMIT)
+    try:
+        queue, shares = open_lock_files(environ)
+        if not try_lock(queue):
+            if server:
+                server.give_back()
+            fcntl.flock(queue, fcntl.LOCK_EX)
+        held = []
+        while True:
+            for fd in [fd for fd in shares if fd not in held]:
+                if len(held) < gib and try_lock(fd):
+                    held.append(fd)
+            if len(held) == gib:
+                break
+            if server:
+                server.give_back()
+            # No call waits for whichever of several locks is free first.
+            time.sleep(0.05)
+        for fd in held:
+            os.set_inheritable(fd, True)
+        for fd in shares:
+            if fd not in held:
+                os.close(fd)
+        os.close(queue)
+        return held
+    finally:
+        if server:
+            server.take_again()
 
 
 def main(argv, environ):
+    cargo = os.getppid()
     if len(argv) < 2:
         print("usage: rustc-wrapper.py <rustc> [args...]", file=sys.stderr)
         return 2
     command = argv[1:]
-    crate = crate_name(command[1:])
-    env = environ
-    if crate is not None:
-        large = crate in LARGE_CRATES
+    gib = weight(command[1:])
+    if gib is not None:
         try:
-            jobs = job_count(environ) if large else None
-        except ValueError as error:
-            print(f"rustc-wrapper.py: {error}", file=sys.stderr)
-            return 2
-        try:
-            take_lock(environ, large)
+            reserve(environ, gib, JobServer.from_environ(environ, cargo))
         except OSError as error:
-            print(f"rustc-wrapper.py: cannot take the lock: {error}", file=sys.stderr)
+            print(f"rustc-wrapper.py: cannot reserve memory: {error}", file=sys.stderr)
             return 2
-        if jobs is not None:
-            env = own_jobserver(environ, jobs)
-    os.execvpe(command[0], command, env)
+    os.execvpe(command[0], command, environ)
     return 1
 
 
