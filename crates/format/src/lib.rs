@@ -479,8 +479,8 @@ fn body(doc: &Document, o: &SaveOptions, budget: Budget) -> Result<Body, FormatE
     Ok(Body { d, v1, blobs, linked, limited })
 }
 
-/// Bytes of memory for an object, a run of type or a mesh point in the version 1 form of a document, less than
-/// any of them takes: its JSON map alone takes more.
+/// Bytes of memory for an object in the version 1 form of a document, less than any object takes: its JSON map
+/// alone takes more.
 const V1_OBJECT: u64 = 256;
 
 /// Bytes of memory for an anchor in that form, less than any anchor takes: it has four JSON maps, one for itself
@@ -488,14 +488,13 @@ const V1_OBJECT: u64 = 256;
 const V1_ANCHOR: u64 = 512;
 
 /// The version 1 form of `d`. It is made in memory, with the art of an opacity mask for each object that has the
-/// mask, so a document whose objects, anchors and type do not fit in the free memory is the error
-/// [`FormatError::TooMuchArt`].
+/// mask, so a document whose objects, anchors, type and meshes do not fit in the free memory is the error
+/// [`FormatError::TooMuchArt`]. Where the free memory isn't known, they have to fit in [`ADDRESS_SPACE`].
 fn v1_form(d: &Document) -> Result<serde_json::Value, FormatError> {
     let (objects, anchors) = d.native_read_size();
-    let (parts, text) = v1_parts(d);
-    let maps = (objects as u64).saturating_add(parts).saturating_mul(V1_OBJECT);
-    let needed = maps.saturating_add((anchors as u64).saturating_mul(V1_ANCHOR)).saturating_add(text);
-    if free_memory().is_some_and(|free| needed > free) {
+    let needed =
+        (objects as u64).saturating_mul(V1_OBJECT).saturating_add((anchors as u64).saturating_mul(V1_ANCHOR)).saturating_add(type_and_mesh_json(d));
+    if needed > free_memory().unwrap_or(ADDRESS_SPACE) {
         return Err(FormatError::TooMuchArt);
     }
     let mut v = serde_json::to_value(d).map_err(encode_err)?;
@@ -503,23 +502,28 @@ fn v1_form(d: &Document) -> Result<serde_json::Value, FormatError> {
     Ok(v)
 }
 
-/// How many runs of type and mesh points the art of `d` has, and the bytes of the text in the runs, the art of an
-/// opacity mask counted for each object that has the mask.
-fn v1_parts(d: &Document) -> (u64, u64) {
-    let (mut parts, mut text) = (0u64, 0u64);
+/// The bytes of JSON of the type and the gradient meshes in the art of `d`, the art of an opacity mask counted for
+/// each object that has the mask. The values of that JSON take more memory than its bytes.
+fn type_and_mesh_json(d: &Document) -> u64 {
+    fn json(value: &impl serde::Serialize) -> u64 {
+        let written = std::cell::Cell::new(0);
+        // A value that can't be written stops the save when the version 1 form is made.
+        let _ = serde_json::to_writer(Counted { w: std::io::sink(), written: &written }, value);
+        written.get()
+    }
+    let mut bytes = 0u64;
     let symbols = d.symbols.iter().map(|s| &s.art);
     let designs = d.graph_designs.iter().map(|g| &g.art);
     let roots = d.layers.iter().chain(symbols).chain(designs).chain(d.patterns.iter().flat_map(|p| &p.art));
     vectorcraft_doc::swatches::walk_with_mask_uses(roots.map(|root| &**root), &mut |n, uses| {
-        let (held, bytes): (usize, usize) = match &n.kind {
-            NodeKind::Text(t) => (t.runs.len(), t.runs.iter().map(|run| run.text.len()).sum()),
-            NodeKind::Mesh(mesh) => (mesh.points.len(), 0),
+        let held = match &n.kind {
+            NodeKind::Text(text) => json(&**text),
+            NodeKind::Mesh(mesh) => json(mesh),
             _ => return,
         };
-        parts = parts.saturating_add((held as u64).saturating_mul(uses as u64));
-        text = text.saturating_add((bytes as u64).saturating_mul(uses as u64));
+        bytes = bytes.saturating_add(held.saturating_mul(uses as u64));
     });
-    (parts, text)
+    bytes
 }
 
 /// The bytes that one program can address at most: 47 bits on a 64-bit processor.
@@ -2944,7 +2948,7 @@ mod tests {
 
     /// A version 1 save makes the whole document in memory, so it refuses one whose art, that of shared masks
     /// counted for each object that has the mask, does not fit in the free memory. Other versions are written
-    /// without that, and where the free memory isn't known every version is saved.
+    /// without that, and where the free memory isn't known a small document is saved in every version.
     #[test]
     fn a_version_1_save_needs_free_memory_for_the_art_of_shared_masks() {
         use craft_geom::{Point, Rect, Vec2, shapes};
@@ -2956,10 +2960,12 @@ mod tests {
         let square = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), Appearance::default());
         let text = TextObject::point(Point::ZERO, &"n".repeat(1000), CharStyle::default());
         let points = (0..4).map(|i| MeshPoint::new(Point::new(f64::from(i % 2), f64::from(i / 2)), Color::BLACK, 1.0, [Vec2::ZERO; 4])).collect();
-        let kinds = [NodeKind::Text(Box::new(text)), NodeKind::Mesh(GradientMesh { rows: 1, cols: 1, points })];
-        let [text, mesh] = kinds.map(|kind| Node::new(NodeId(900), kind));
+        let mesh = GradientMesh { rows: 1, cols: 1, points };
+        let [text_json, mesh_json] = [serde_json::to_vec(&text), serde_json::to_vec(&mesh)].map(|json| json.unwrap().len() as u64);
+        assert!(text_json > 1000);
+        let [text, mesh] = [NodeKind::Text(Box::new(text)), NodeKind::Mesh(mesh)].map(|kind| Node::new(NodeId(900), kind));
         // The bytes that each object needs beside those for an object.
-        for (object, own) in [(square, 4 * V1_ANCHOR), (text, V1_OBJECT + 1000), (mesh, 4 * V1_OBJECT)] {
+        for (object, own) in [(square, 4 * V1_ANCHOR), (text, text_json), (mesh, mesh_json)] {
             let mut doc = Document::new(100.0, 100.0);
             let art = nested(&mut doc, object, 3);
             doc.insert(doc.default_layer(), 0, art).unwrap();
@@ -2986,14 +2992,16 @@ mod tests {
         use vectorcraft_doc::{Node, NodeId};
 
         let mut doc = Document::new(100.0, 100.0);
-        let art = nested(&mut doc, Node::group(NodeId(900), vec![]), 30);
+        let art = nested(&mut doc, Node::group(NodeId(900), vec![]), 3);
         doc.insert(doc.default_layer(), 0, art).unwrap();
-        check_size(&doc).expect("few enough objects for a file");
+        let (objects, _) = doc.native_read_size();
         let options = SaveOptions { version: 1, ..SaveOptions::default() };
-        let mut bytes = vec![];
-        let out = with_free(None, None, || save_to_capped(&doc, &options, MAX_JSON, &mut bytes));
-        assert!(matches!(out, Err(FormatError::TooMuchArt)));
-        assert!(bytes.is_empty());
+        for (nodes, made) in [(objects, true), (objects - 1, false)] {
+            let budget = Budget { nodes, chunk: u64::MAX, ..Budget::default() };
+            let out = with_free(None, None, || body(&doc, &options, budget));
+            assert_eq!(out.as_ref().is_ok_and(|b| b.v1.is_some()), made, "{nodes} objects at most");
+            assert_eq!(matches!(out, Err(FormatError::TooMuchArt)), !made, "{nodes} objects at most");
+        }
     }
 
     /// A document of `n` ellipses on one layer.
