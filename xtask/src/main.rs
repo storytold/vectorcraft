@@ -10,6 +10,7 @@ mod bundle;
 mod cache_units;
 mod changed;
 mod cursors;
+mod design_lint;
 mod doc_tests;
 mod font_folder;
 mod gate_groups;
@@ -50,6 +51,10 @@ commands:
   brands          check that user-visible text (labels, params docs, MCP, docs, packaging) names no other vendor's products
   cursors         warn about Cursor values with no entry in crates/tools/src/cursors.toml (never fails)
   grant-sites     check that only the listed shipped code makes a plug-in grant token or records a grant
+  design-lint [--list | --write]
+                  the suite's design lint over the interface's sources (xtask/design-lint.toml): fail when a
+                  file has more literal sizes, named colours or style changes than xtask/design-lint.baseline.toml
+                  records; --list prints the findings, --write records lower counts and refuses a rule's rise
   test-lint [--base <rev>] [--all]
                   weak tests in the lines changed since the base: fail on self-compares, reasonless
                   #[ignore], sleeps, reads of Rust source and tests no CI target runs; list only
@@ -76,7 +81,7 @@ commands:
   wasm            cargo clippy --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker;
                   a lint warning in a workspace crate fails it
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
-  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, command-params, catalog-rows, icons, script-tests, ui-commands --check, layers, wasm (stops at first failure)
+  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), design-lint, test-lint, command-params, catalog-rows, icons, script-tests, ui-commands --check, layers, wasm (stops at first failure)
   ci group <group> [build | tests | clean]
                   build and run the tests and the doctests of one group of xtask/src/gate_groups.rs,
                   as ci.yml's job for it does, with the features `cargo test --workspace` gives them;
@@ -190,6 +195,7 @@ fn main() -> ExitCode {
         Some("brands") => brands::run(&root()),
         Some("cursors") => cursors::run(&root()),
         Some("grant-sites") => grant_sites::run(&root()),
+        Some("design-lint") => design_lint::run(&root(), &rest),
         Some("test-lint") => test_lint::run(&root(), &rest),
         Some("command-params") => test_lint::command_reads::run(&root()),
         Some("catalog-rows") => test_lint::catalog_rows::run(&root()),
@@ -1202,6 +1208,7 @@ fn ci_steps() -> Vec<Step> {
         ("brands", Box::new(|| brands::run(&root()))),
         ("grant-sites", Box::new(|| grant_sites::run(&root()))),
         ("cursors", Box::new(|| cursors::run(&root()))),
+        ("design-lint", Box::new(|| design_lint::run(&root(), &[]))),
         ("test-lint", Box::new(|| test_lint::run(&root(), &[]))),
         ("command-params", Box::new(|| test_lint::command_reads::run(&root()))),
         ("catalog-rows", Box::new(|| test_lint::catalog_rows::run(&root()))),

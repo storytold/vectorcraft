@@ -1,0 +1,207 @@
+# The design-lint findings of the interface's sources, per file and rule (`cargo xtask design-lint`).
+# A count may fall and never rise. `cargo xtask design-lint --list` prints the findings, and `--write` records
+# lower counts: it refuses when a rule has more findings than this file records.
+["crates/ui-dialogs/src/duotone.rs"]
+"raw-colour/const" = 1
+
+["crates/ui-dialogs/src/effect_rows.rs"]
+"literal-size/stroke" = 1
+
+["crates/ui-dialogs/src/export_for_screens.rs"]
+"raw-colour/const" = 1
+
+["crates/ui-dialogs/src/paint_preview.rs"]
+"literal-size/stroke" = 1
+
+["crates/ui-dialogs/src/panels/asset_export.rs"]
+"raw-colour/const" = 2
+
+["crates/ui-dialogs/src/panels/symbols.rs"]
+"raw-colour/const" = 1
+
+["crates/ui-dialogs/src/revolve_gizmo.rs"]
+"literal-size/corner-radius" = 3
+"literal-size/stroke" = 14
+"literal-size/vec2" = 9
+
+["crates/ui-dialogs/src/revolve_lights.rs"]
+"literal-size/stroke" = 7
+"raw-colour/const" = 1
+
+["crates/ui-dialogs/src/script_window.rs"]
+"literal-size/corner-radius" = 1
+
+["crates/ui-dialogs/src/simplify_slider.rs"]
+"literal-size/corner-radius" = 1
+"literal-size/vec2" = 2
+"tooltip/stock" = 1
+
+["crates/ui-dialogs/src/three_d_classic.rs"]
+"raw-colour/const" = 1
+
+["crates/ui-dialogs/src/track_cube.rs"]
+"literal-size/corner-radius" = 2
+"literal-size/stroke" = 4
+
+["crates/ui-dialogs/src/warp_effect.rs"]
+"literal-size/stroke" = 1
+
+["crates/ui-egui/src/app/view.rs"]
+"literal-size/vec2" = 1
+
+["crates/ui-egui/src/brand.rs"]
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/canvas.rs"]
+"literal-size/vec2" = 1
+
+["crates/ui-egui/src/canvas/artboards.rs"]
+"literal-size/stroke" = 1
+"raw-colour/const" = 4
+
+["crates/ui-egui/src/canvas/fill.rs"]
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/canvas/font_comparison.rs"]
+"raw-colour/const" = 2
+
+["crates/ui-egui/src/canvas/grid.rs"]
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/canvas/hide_grid.rs"]
+"literal-size/stroke" = 1
+
+["crates/ui-egui/src/canvas/marks.rs"]
+"literal-size/vec2" = 3
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/canvas/overlays.rs"]
+"literal-size/vec2" = 1
+"raw-colour/const" = 3
+
+["crates/ui-egui/src/canvas/panes.rs"]
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/canvas/raster.rs"]
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/canvas/selection.rs"]
+"literal-size/stroke" = 1
+"raw-colour/const" = 5
+
+["crates/ui-egui/src/canvas/selection_widgets.rs"]
+"literal-size/corner-radius" = 1
+
+["crates/ui-egui/src/dialogs/brush_art_options.rs"]
+"raw-colour/const" = 2
+
+["crates/ui-egui/src/dialogs/brush_options.rs"]
+"raw-colour/const" = 2
+
+["crates/ui-egui/src/dialogs/cut.rs"]
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/dialogs/gradient_stop.rs"]
+"literal-size/vec2" = 1
+
+["crates/ui-egui/src/dialogs/graph_type.rs"]
+"literal-size/stroke" = 3
+
+["crates/ui-egui/src/dialogs/shapes.rs"]
+"literal-size/vec2" = 1
+"raw-colour/const" = 4
+
+["crates/ui-egui/src/doc_windows.rs"]
+"literal-size/vec2" = 1
+
+["crates/ui-egui/src/font_menu.rs"]
+"literal-size/corner-radius" = 1
+"raw-colour/const" = 2
+
+["crates/ui-egui/src/font_studio.rs"]
+"literal-size/vec2" = 1
+
+["crates/ui-egui/src/font_studio/master_view.rs"]
+"literal-size/font-id" = 1
+"literal-size/stroke" = 4
+"literal-size/vec2" = 2
+
+["crates/ui-egui/src/font_studio/preview_well.rs"]
+"raw-colour/const" = 2
+
+["crates/ui-egui/src/page_glyphs.rs"]
+"literal-size/corner-radius" = 1
+"literal-size/stroke" = 2
+"literal-size/vec2" = 3
+
+["crates/ui-egui/src/panel_docking.rs"]
+"literal-size/vec2" = 10
+
+["crates/ui-egui/src/panels/action_studio.rs"]
+"literal-size/stroke" = 1
+"literal-size/vec2" = 1
+
+["crates/ui-egui/src/panels/brushes.rs"]
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/panels/character.rs"]
+"literal-size/add-space" = 2
+
+["crates/ui-egui/src/panels/color_wheel.rs"]
+"literal-size/stroke" = 2
+"raw-colour/const" = 2
+
+["crates/ui-egui/src/panels/concept_vector.rs"]
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/panels/glyphs.rs"]
+"raw-colour/const" = 5
+
+["crates/ui-egui/src/panels/graphic_styles.rs"]
+"raw-colour/const" = 2
+
+["crates/ui-egui/src/panels/learn.rs"]
+"literal-size/vec2" = 3
+
+["crates/ui-egui/src/panels/libraries.rs"]
+"raw-colour/const" = 2
+
+["crates/ui-egui/src/panels/navigator.rs"]
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/panels/paragraph.rs"]
+"literal-size/vec2" = 5
+
+["crates/ui-egui/src/panels/pathfinder.rs"]
+"literal-size/stroke" = 1
+
+["crates/ui-egui/src/panels/search_replace.rs"]
+"literal-size/stroke" = 2
+
+["crates/ui-egui/src/panels/separations.rs"]
+"literal-size/corner-radius" = 1
+
+["crates/ui-egui/src/panels/swatches.rs"]
+"literal-size/stroke" = 1
+"raw-colour/const" = 6
+
+["crates/ui-egui/src/panels/three_d/material_library.rs"]
+"literal-size/corner-radius" = 1
+
+["crates/ui-egui/src/panels/transform.rs"]
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels/transparency.rs"]
+"raw-colour/const" = 2
+
+["crates/ui-egui/src/prefs_dialog.rs"]
+"literal-size/vec2" = 1
+
+["crates/ui-egui/src/prefs_dialog/model.rs"]
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/prefs_dialog/runtime.rs"]
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/shortcut_editor.rs"]
+"literal-size/vec2" = 1

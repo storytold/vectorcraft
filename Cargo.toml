@@ -94,6 +94,8 @@ craft = { git = "https://github.com/storytold/craft-libs", rev = "96cff4a41b5dfd
 craft-color-ui = { git = "https://github.com/storytold/craft-libs", rev = "96cff4a41b5dfd3f0704814b722b4bb439c2b79e" }
 craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "96cff4a41b5dfd3f0704814b722b4bb439c2b79e" }
 craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "96cff4a41b5dfd3f0704814b722b4bb439c2b79e" }
+# The suite's design lint, which `cargo xtask design-lint` runs over the interface's sources.
+craft-design-lint = { git = "https://github.com/storytold/craft-libs", rev = "96cff4a41b5dfd3f0704814b722b4bb439c2b79e" }
 # Nightly profile isolation, launch protocol, and security fence.
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "96cff4a41b5dfd3f0704814b722b4bb439c2b79e" }
 # internal
