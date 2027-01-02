@@ -1011,7 +1011,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
 
     // Close a tap-opened ring on focus loss, modal dialog open, active document change, or outside press.
-    let focused = crate::font_library::reading::app_focused(&ctx);
+    let focused = crate::font_library::app_focused(&ctx);
     if app.shortcut_halo.open {
         let cur_doc_uid = app.session.active().map(|s| s.uid);
         let outside_press =

@@ -13,6 +13,11 @@ use craft::ui::runtime::env::Label;
 
 use crate::VectorcraftApp;
 
+/// Whether the main window or another window of the app, such as a floating panel's, is the active one.
+pub(crate) fn app_focused(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.focused || i.raw.viewports.values().any(|window| window.focused == Some(true)))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod reading;
 #[cfg(not(target_arch = "wasm32"))]
