@@ -238,7 +238,8 @@ fn a_limit_applies_to_its_own_work() {
     let (mut outer, mut inner) = (LONG, Duration::ZERO);
     let (inside, after) = limited(&mut outer, || (limited(&mut inner, || limited_store.list()).is_ok(), limited_store.list().is_ok()));
     assert_eq!((inside, after, outer.is_zero()), (false, true, false));
-    assert!(limited_store.list().is_ok());
+    let names = limited_store.list().unwrap();
+    assert!(names.is_empty(), "{names:?}");
 }
 
 /// A heartbeat that gets no answer leaves the session its area and its copies, and no second one starts meanwhile. A copy
