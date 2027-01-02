@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::live::MAX_GENERATED;
-use vectorcraft_doc::symbol_overrides::root_shown;
+use vectorcraft_doc::symbol_overrides::{self, SymbolOverride, root_shown};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes};
 use vectorcraft_render::effects::expanded_live_group_charged;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, without_lobe_fallback};
@@ -448,6 +448,21 @@ fn hidden_place(n: &Node) -> Node {
     empty
 }
 
+/// Takes the appearance off each empty hidden group of symbol art `art` that `overrides` name, such as a
+/// [`hidden_place`]. Such a group draws nothing, whatever paint a symbol instance gives it.
+fn clear_hidden_places(art: &mut Node, overrides: &[SymbolOverride]) {
+    for change in overrides {
+        let empty = |n: &Node| !n.visible && matches!(&n.kind, NodeKind::Group { children, .. } if children.is_empty());
+        if !symbol_overrides::part(art, &change.path).is_some_and(empty) {
+            continue;
+        }
+        let place = change.path.iter().try_fold(&mut *art, |n, &i| n.children_mut()?.get_mut(i as usize).map(Arc::make_mut));
+        if let Some(place) = place {
+            place.appearance = Node::group(place.id, vec![]).appearance;
+        }
+    }
+}
+
 /// `node` with an empty hidden group in place of each hidden clipping path in its ordinary groups and
 /// layers. Such a path clips and draws nothing. `None` when it holds none.
 fn without_hidden_clips(node: &Node) -> Option<Node> {
@@ -649,7 +664,9 @@ impl OverriddenArt {
         }
         let (art, count) = self.symbols.get(symbol)?;
         self.room = self.room.checked_sub(count + 1)?;
-        let art = Arc::new(vectorcraft_render::instance_art(art, n));
+        let mut art = vectorcraft_render::instance_art(art, n);
+        clear_hidden_places(&mut art, &n.extras().symbol_overrides);
+        let art = Arc::new(art);
         let mut name = format!("\0{}", self.original_names.len());
         while self.symbols.contains_key(&name) {
             name.insert(0, '\0');
@@ -2200,9 +2217,8 @@ fn draws_tile(doc: &Document) -> bool {
 #[test]
 fn a_changed_object_after_a_hidden_one_in_a_symbol_is_found() {
     use craft_geom::Affine;
-    use vectorcraft_doc::SymbolOverride;
 
-    for (nested, path) in [(false, vec![1]), (true, vec![0, 1])] {
+    for (nested, path, stroked) in [(false, vec![1], false), (true, vec![0, 1], false), (false, vec![1], true), (true, vec![0, 1], true)] {
         for hidden_changes in [false, true] {
             let mut path = path.clone();
             if hidden_changes {
@@ -2219,10 +2235,12 @@ fn a_changed_object_after_a_hidden_one_in_a_symbol_is_found() {
                 }
                 doc.symbols.push(Symbol { name: "Card".into(), art: Arc::new(art), dynamic: true });
                 let mut card = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::IDENTITY });
-                card.extras_mut().symbol_overrides = vec![SymbolOverride { path, fill: Some(fill), ..Default::default() }];
+                let (fill, stroke) = if stroked { (None, Some(fill)) } else { (Some(fill), None) };
+                card.extras_mut().symbol_overrides = vec![SymbolOverride { path, fill, stroke, ..Default::default() }];
                 card
             });
-            assert_eq!(draws_tile(&doc), !hidden_changes, "nested {nested}, the hidden object changes {hidden_changes}");
+            let what = format!("nested {nested}, a stroke {stroked}, the hidden object changes {hidden_changes}");
+            assert_eq!(draws_tile(&doc), !hidden_changes, "{what}");
         }
     }
 }
@@ -2311,7 +2329,7 @@ fn a_file_placed_in_a_clipping_path_does_not_show() {
 #[test]
 fn a_changed_instance_past_the_object_limit_keeps_its_symbol() {
     use craft_geom::{Affine, Rect, shapes};
-    use vectorcraft_doc::{Appearance, SymbolOverride};
+    use vectorcraft_doc::Appearance;
 
     let mut doc = Document::new(100.0, 100.0);
     let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());

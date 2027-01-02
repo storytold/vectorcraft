@@ -898,9 +898,10 @@ fn drawn_fallbacks(
 /// a template layer), and about the compound shapes there that are too complex to combine. For an
 /// export that writes the art past the pages and in clip groups whole (WMF, PICT, CMX): nothing it
 /// draws is cut by a page's edge or a clipping path. `held` tells whether it writes opacity masks and
-/// pattern tiles ([`Printed::for_held`]).
-pub(super) fn whole_art_warnings(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>, held: HeldArt) -> Vec<String> {
-    let mut walk = Printed { uncombined: Some(Uncombined::SHAPES), unclipped: true, ..Printed::for_held(d, layers, held) };
+/// pattern tiles, and `images` which objects it draws into images ([`Printed::for_held`]).
+pub(super) fn whole_art_warnings(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>, (held, images): (HeldArt, EffectImages)) -> Vec<String> {
+    let samples = |n: &Node| images.sample(d, n);
+    let mut walk = Printed { uncombined: Some(Uncombined::SHAPES), unclipped: true, ..Printed::for_held(d, layers, held, &samples) };
     let areas = areas.map(PrintAreas::Sheet);
     for l in layers {
         walk.node(l, areas.as_ref());
@@ -932,10 +933,11 @@ pub(super) fn export_type_warnings(d: &Document, layers: &[Arc<Node>], areas: Op
     type_warnings(Printed::for_layers(d, layers), layers, areas)
 }
 
-/// [`export_type_warnings`] of an export that writes opacity masks and pattern tiles as `held` tells
-/// ([`Printed::for_held`]).
-pub(super) fn held_type_warnings(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>, held: HeldArt) -> Vec<String> {
-    type_warnings(Printed::for_held(d, layers, held), layers, areas)
+/// [`export_type_warnings`] of an export that writes opacity masks and pattern tiles as `held` tells, and
+/// draws the objects that `images` tells of into images ([`Printed::for_held`]).
+pub(super) fn held_type_warnings(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>, (held, images): (HeldArt, EffectImages)) -> Vec<String> {
+    let samples = |n: &Node| images.sample(d, n);
+    type_warnings(Printed::for_held(d, layers, held, &samples), layers, areas)
 }
 
 /// The warning of an export with a clipping path that clips by only some of its members
@@ -1641,12 +1643,17 @@ impl<'a> Printed<'a> {
     }
 
     /// [`Self::for_layers`] for an output that writes opacity masks and pattern tiles as `held` tells.
-    /// Those it leaves out count where it draws them into images.
-    fn for_held(d: &'a Document, layers: &'a [Arc<Node>], held: HeldArt) -> Self {
-        let (omit_masks, omit_pattern_tiles) = (!held.masks, !held.tiles);
-        // The walk looks for the art of those images while it collects images.
-        let images = (omit_masks || omit_pattern_tiles).then(BTreeMap::new);
-        Self { omit_masks, omit_pattern_tiles, images, ..Self::for_layers(d, layers) }
+    /// Those it leaves out count in the objects that `samples` holds for: an image or a halftone in the
+    /// file shows them ([`EffectImages::sample`]).
+    fn for_held(d: &'a Document, layers: &'a [Arc<Node>], held: HeldArt, samples: &'a dyn Fn(&Node) -> bool) -> Self {
+        let mut walk = Self::for_layers(d, layers);
+        (walk.omit_masks, walk.omit_pattern_tiles) = (!held.masks, !held.tiles);
+        if walk.omit_masks || walk.omit_pattern_tiles {
+            // The walk looks for that art while it collects images.
+            walk.images = Some(BTreeMap::new());
+            walk.makes_image = Some(samples);
+        }
+        walk
     }
 
     /// What the walk found.
@@ -5079,10 +5086,21 @@ mod tests {
     }
 
     /// A drawing file says nothing of complex art that it leaves out: no drawing holds opacity masks, and
-    /// only EMF holds the tiles of patterns.
+    /// only EMF holds the tiles of patterns. The dots of a halftone show both in each of these files, and the
+    /// image of a raster effect shows them in those that hold such images.
     #[test]
     fn drawing_exports_leave_out_complex_art_in_masks_and_tiles() {
-        for (place, warning) in [("art", &["emf", "wmf", "pict", "cmx", "hpgl"][..]), ("mask", &[]), ("tile", &["emf"])] {
+        use vectorcraft_render::effects::addons::halftone::HALFTONE;
+
+        let all = &["emf", "wmf", "pict", "cmx", "hpgl"][..];
+        for (place, effect, warning) in [
+            ("art", None, all),
+            ("mask", None, &[]),
+            ("tile", None, &["emf"]),
+            ("mask", Some(HALFTONE), all),
+            ("tile", Some(HALFTONE), all),
+            ("tile", Some("stylize.feather"), &["emf", "wmf", "pict"]),
+        ] {
             let mut s = Session::new();
             s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
             let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
@@ -5109,11 +5127,15 @@ mod tests {
                     doc.insert(Some(layer), 0, shape).unwrap();
                 }
             }
+            if let Some(id) = effect {
+                square = Node::group(doc.alloc_id(), vec![Arc::new(square)]);
+                square.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params: json!({}), visible: true });
+            }
             doc.insert(Some(layer), 0, square).unwrap();
-            for format in ["emf", "wmf", "pict", "cmx", "hpgl"] {
+            for format in all {
                 let out = s.execute("document.export", &json!({"format": format})).unwrap();
                 let warned = out["warnings"].as_array().into_iter().flatten().any(|w| w.as_str() == Some(MEMBERS_APART));
-                assert_eq!(warned, warning.contains(&format), "{format}, complex art in the {place}");
+                assert_eq!(warned, warning.contains(format), "{format}, complex art in the {place}, {effect:?}");
             }
         }
     }

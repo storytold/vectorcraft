@@ -2760,7 +2760,7 @@ fn items(
                         Some(base) => empty_cuts(&cuts, &row_kinds, base),
                         None => empty_rows(doc, *id, &row_kinds),
                     };
-                    (empty.len() < row_kinds.len()).then(|| (cuts, empty))
+                    (empty.len() < row_kinds.len()).then_some((cuts, empty))
                 };
                 // An object without a file gives no warning about its size or its outlines.
                 let (piece, kept_lobes) = without_lobe_fallback(|| with_lobe_fallback(|| opened_sizes_of_kept(measure)));

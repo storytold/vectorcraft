@@ -243,7 +243,9 @@ pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>) -> 
     }
     let regions: Vec<craft_geom::Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
     enc.held = super::HeldArt { hidden: super::HiddenArtwork::Omitted, masks: false, tiles: false, non_printing: false };
-    enc.warnings.extend(crate::cmd::fonts::held_type_warnings(doc, &doc.layers, Some(&regions), enc.held));
+    // The file holds no images of raster effects.
+    let held = (enc.held, crate::cmd::fonts::EffectImages::Never);
+    enc.warnings.extend(crate::cmd::fonts::held_type_warnings(doc, &doc.layers, Some(&regions), held));
     enc.areas = Some(regions);
     Ok(enc)
 }
