@@ -4230,7 +4230,8 @@ checks never run at once. No such dialog open, a `path` that is missing, empty o
 settings that `document.pdfSettings` refuses are errors that write nothing. The dialog stays open and the document does
 not change.
 `thumbnails: true` embeds each page drawn small (106 px on its long side, without the layers the page leaves out, also
-those in symbols, pattern tiles, opacity masks, brush art and placed files) as its `/Thumb` image. `fastWebView: true` writes a linearised file (the linearization dictionary first, then the first
+those in symbols, pattern tiles, opacity masks, brush art and placed files) as its `/Thumb` image. A layer whose Print
+option is off still shows in the thumbnail when it is in the art of a brush stored in a placed file's own library. `fastWebView: true` writes a linearised file (the linearization dictionary first, then the first
 page with hint tables saying where every other page's objects are), which stays linearised when a password encrypts it.
 `compatibility: "1.3"` writes a PDF 1.3 file, which has no transparency: a copy of the document is flattened first
 with `flattenerPreset` (empty: High Resolution; `high`, `medium`, `low` or a saved preset, `flattener.presets.list`)

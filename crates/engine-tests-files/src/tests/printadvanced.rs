@@ -564,6 +564,42 @@ fn an_export_warns_of_a_shared_effect_limit_only_when_other_art_takes_it_first()
     assert_eq!(warned(&mut grouped, limit), 0, "the Repeater in a group with an effect is distorted last");
 }
 
+/// Each artboard of an image export and each slice of Save for Web is a picture of its own. A Repeater in one takes
+/// nothing from the limit that a Repeater in another has.
+#[test]
+fn an_image_warns_of_an_effect_limit_only_when_one_picture_passes_it() {
+    if !crate::tests::in_own_process("tests::printadvanced::an_image_warns_of_an_effect_limit_only_when_one_picture_passes_it") {
+        return;
+    }
+    // The pictures are two artboards, or two slices that are the halves of one artboard.
+    let document = |places: &[i32], sliced: bool| {
+        let mut s = distorted_repeaters(places);
+        if sliced {
+            for x in [0, 100] {
+                s.execute("object.slice.create", &json!({"x": x, "y": 0, "width": 100, "height": 100})).unwrap();
+            }
+        } else {
+            s.execute("artboard.new", &json!({"x": 300, "y": 0, "width": 200, "height": 100})).unwrap();
+        }
+        s
+    };
+    for (command, params, sliced) in [
+        ("document.export", json!({"format": "png", "useArtboards": true}), false),
+        ("document.export", json!({"format": "psd", "useArtboards": true}), false),
+        ("document.export", json!({"format": "psd", "useArtboards": true, "layers": false}), false),
+        ("document.exportForWeb", json!({"format": "png24", "slices": "all"}), true),
+    ] {
+        let export = (command, &params);
+        let other = if sliced { 110 } else { 310 };
+        let limit = limit_of_one_repeater(&mut document(&[10], sliced), export);
+        let mut apart = document(&[10, other], sliced);
+        assert_eq!(incomplete_warnings(&mut apart, export, limit), 0, "one Repeater in each picture, {command} {params}");
+        assert_eq!(incomplete_warnings(&mut apart, export, limit - 1), 1, "a Repeater past the limit, {command} {params}");
+        let mut together = document(&[10, 10], sliced);
+        assert_eq!(incomplete_warnings(&mut together, export, limit), 1, "two Repeaters in one picture, {command} {params}");
+    }
+}
+
 /// The art of a placed file is distorted before the layers also when a symbol shows it beside the artboard. The
 /// Repeater that the symbol has besides is distorted after the one on the artboard, so it takes nothing from it.
 #[test]

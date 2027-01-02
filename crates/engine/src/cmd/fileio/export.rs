@@ -1526,22 +1526,26 @@ fn held_art_over(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) ->
 }
 
 /// Add [`INCOMPLETE_EFFECTS`](vectorcraft_render::effects::INCOMPLETE_EFFECTS) to `warnings`, once, when an
-/// effect in the art over `areas` that `held` lets a picture of `doc` hold could not be applied in full. The
-/// renderer applies effects as it draws and does not count those it leaves incomplete, so this bakes the art
-/// over the areas to find them, with the symbols, pattern tiles and placed files it uses. Members of a clip group
-/// outside its clipping path do not count. The art of a brush counts for the strokes that draw with it. `None`
+/// effect in the art over one of `areas` that `held` lets a picture of `doc` hold could not be applied in full.
+/// Each area is that of a picture of its own. The renderer applies effects as it draws and does not count those it
+/// leaves incomplete, so this bakes the art over each area to find them, with the symbols, pattern tiles and placed
+/// files it uses. The art of one picture takes nothing from what the effects in another may make. Members of a clip
+/// group outside its clipping path do not count. The art of a brush counts for the strokes that draw with it. `None`
 /// checks the whole document, and an empty list no art ([`Encoded::areas`]).
 pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom::Rect]>, held: HeldArt, warnings: &mut Vec<String>) {
     use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
 
-    let regions = areas.unwrap_or_default();
-    if (areas.is_some() && regions.is_empty()) || warnings.iter().any(|w| w == INCOMPLETE_EFFECTS) {
+    if areas.is_some_and(<[_]>::is_empty) || warnings.iter().any(|w| w == INCOMPLETE_EFFECTS) {
         return;
     }
     let shows = || {
         let doc = &*doc.without_template_sublayers();
-        let shown = held_art_over(&vectorcraft_brush::with_placed_brushes(doc), regions, held);
-        bakes_incomplete(&shown, held.written_layers()) || brush_art_bakes_incomplete(&shown, held)
+        let scoped = vectorcraft_brush::with_placed_brushes(doc);
+        let shows_in = |regions: &[craft_geom::Rect]| {
+            let shown = held_art_over(&scoped, regions, held);
+            bakes_incomplete(&shown, held.written_layers()) || brush_art_bakes_incomplete(&shown, held)
+        };
+        areas.map_or_else(|| shows_in(&[]), |areas| areas.chunks(1).any(shows_in))
     };
     if vectorcraft_brush::without_counting_cuts(shows) {
         warnings.push(INCOMPLETE_EFFECTS.to_owned());
