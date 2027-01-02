@@ -4594,7 +4594,7 @@ true or false. Save then asks for a name.
 `document.open`, `file.place` and `document.pdfInfo` reject a `cropTo`, `crop`, `password` or `textAs` that is not a
 string, and so do `document.open` and `document.pdfInfo` for a `colorMode`. `file.place` takes no `colorMode` and rejects
 any value of it. `document.pdfInfo` rejects a `thumbnailSize` that is not a number. The error names the param, and
-nothing opens or is placed. Leaving a param out or giving null keeps its default.
+nothing opens or is placed. Leaving a param out keeps its default, and null for one of them is an error.
 Imported colours keep their model:
 DeviceCMYK and CMYK ICC colours stay CMYK (a file painted mostly in CMYK opens as a CMYK document), DeviceGray is Gray,
 and Separation and DeviceN inks become spot swatches the art links to at its tint (gradient stops too). A gradient from one
