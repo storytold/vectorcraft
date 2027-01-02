@@ -5094,17 +5094,19 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
         };
         if let Some(f) = &mut found
             && let Some(first) = g.ids.iter().find_map(|id| first_links.get(id))
-            && replaced_missing_file(&first.link, &f.path, base.doc, || {
+        {
+            let found_path = f.path.clone();
+            if replaced_missing_file(&first.link, &found_path, base.doc, || {
                 // Held, so that what is shown of the file is what was compared.
                 if f.bytes.is_none() {
                     f.bytes = f.read().ok();
                 }
                 !first.link.hash.as_ref().zip(f.bytes.as_deref()).is_some_and(|(hash, bytes)| *hash == f.bytes_hash(bytes))
                     || compare_plate_files(&first.plate_files, &f.path, true) != PlateComparison::Unchanged
-            })
-        {
-            out.missing.extend(row);
-            continue;
+            }) {
+                out.missing.extend(row);
+                continue;
+            }
         }
         match (status, found) {
             (Status::Missing, _) => out.missing.extend(row),
@@ -8487,6 +8489,45 @@ mod tests {
         assert_eq!((resolved.updated.len(), resolved.missing.len()), (2, 0), "resolve both pages");
         read_once("Resolve Links");
         check_pages(&reopened);
+    }
+
+    /// A hash-only comparison of an unchanged file refreshes both pages' metadata, including one
+    /// found by its name beside the document rather than at its original path.
+    #[test]
+    fn unchanged_linked_pages_refresh_both_stamps_from_one_fingerprint() {
+        let dir = Folder::new("shared-page-stamps");
+        let path = dir.file("pages.pdf");
+        let bytes = pdf(&[PdfPage::new(100.0, 50.0, "0 g 0 0 10 10 re f"), PdfPage::new(120.0, 50.0, "0 g 0 0 10 10 re f")], None);
+        write(&path, &bytes);
+        set_time(&path, 1_000_000_000, 0);
+        let mut s = session();
+        let mut place = |page| {
+            let placed = s.execute("file.place", &json!({"path": path, "link": true, "page": page})).unwrap();
+            NodeId(placed["ids"][0].as_u64().unwrap())
+        };
+        let ids = [place(1), place(2)];
+        let doc_path = dir.file("doc.vectorcraft");
+        let mut doc = Document::clone(&s.doc().unwrap().doc);
+        for (i, id) in ids.iter().enumerate() {
+            let NodeKind::PlacedDocument(p) = &mut doc.node_mut(*id).unwrap().kind else { panic!("a placed page") };
+            p.link.modified = None;
+            p.link.size = None;
+            if i == 1 {
+                p.link.path = dir.file("gone/pages.pdf");
+                p.link.relative = None;
+            }
+        }
+        let expected = found_at(path.clone()).unwrap();
+        assert!(expected.settled.is_some());
+        PROBE_READS.set(0);
+        let resolved = resolve(&mut doc, LinkBase::file(Some(&doc_path)), false, false);
+        assert!(resolved.updated.is_empty() && resolved.missing.is_empty() && resolved.modified.is_empty());
+        assert_eq!(PROBE_READS.get(), 1, "both unchanged pages take one streamed fingerprint");
+        for id in ids {
+            let (link, _, _) = linked(doc.node(id).unwrap()).unwrap();
+            assert_eq!((link.size, link.modified, link.hash.as_deref()), (Some(expected.size), expected.settled, Some(hash_bytes(&bytes).as_str())));
+            assert_eq!(link.path, expected.path);
+        }
     }
 
     #[test]

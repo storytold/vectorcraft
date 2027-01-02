@@ -119,7 +119,7 @@ fn compare_now(g: &Group, mut f: Found) -> Status {
     match f.has_contents_of(&g.link) {
         Some(true) => Status::Ok,
         Some(false) => Status::Modified,
-        None => compare_contents(g, f).0,
+        None => compare_contents(g, f, false).0,
     }
 }
 
