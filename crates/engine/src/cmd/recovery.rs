@@ -2117,16 +2117,16 @@ pub(crate) fn save_copies(s: &mut Session) -> Result<()> {
 /// Writes a copy of every document that needs one now, for an app that is about to close. It waits for the
 /// store, and for a copy that another thread is writing, for about `left` at most, and then this is an error.
 /// All its waits together take their time off `left`, so that several calls can share one limit. Encoding the
-/// documents does not count. The document in front gets its copy first, then the others, the largest last. A
-/// copy that can't be written leaves the other documents theirs, and the first such error comes back. A store
-/// that gives no answer is not asked again, and what it still does later is complete or changes nothing. The
-/// copies that wait to be removed ([`copy_work`]) go in the time that is left.
+/// documents does not count. If the document in front needs a copy, it is written first. The other copies are
+/// written from smallest to largest. A copy that can't be written leaves the other documents theirs, and the
+/// first such error comes back. A store that gives no answer is not asked again, and what it still does later
+/// is complete or changes nothing. The copies that wait to be removed ([`copy_work`]) go in the time that is left.
 pub fn save_within(s: &mut Session, left: &mut Duration) -> std::result::Result<(), String> {
     let store = store(s).ok_or("no recovery store")?;
     // Nothing is asked of a store that does not answer the other writer.
     drop(turn_from(store.as_ref(), left)?);
     limited(left, || finish_written(s));
-    // The document in front, if it needs a copy, has it before the store is asked about the others.
+    // When the document in front is already known to need a copy, it gets its own turn first.
     let front = s.active().filter(|st| skip_reason(s, st).is_none()).map(|st| st.uid);
     let turns: &[bool] = if front.is_some() { &[true, false] } else { &[false] };
     let mut result = Ok(());
@@ -2144,7 +2144,8 @@ pub fn save_within(s: &mut Session, left: &mut Duration) -> std::result::Result<
     result
 }
 
-/// Writes the copies of the documents that `skip` gives no reason to leave out, the largest last, for [`save_within`].
+/// Writes the copies of the documents that `skip` gives no reason to leave out for [`save_within`].
+/// The document in front goes first, and the others go from smallest to largest.
 fn write_turn(
     s: &mut Session,
     store: &Arc<dyn RecoveryStore>,
@@ -2152,7 +2153,8 @@ fn write_turn(
     skip: &dyn Fn(&Session, &DocState) -> Option<&'static str>,
 ) -> std::result::Result<(), String> {
     let Prepared { mut jobs, failed, .. } = limited(left, || jobs_skipping(s, store, skip)).map_err(|e| e.to_string())?;
-    jobs.sort_by_cached_key(|job| size_of_copy(job.save.doc()));
+    let front = s.active().map(|st| st.uid);
+    jobs.sort_by_cached_key(|job| (Some(job.uid) != front, size_of_copy(job.save.doc())));
     let mut result = failed.map_or(Ok(()), |e| Err(e.to_string()));
     for job in jobs {
         match job.write_within(left) {

@@ -217,6 +217,27 @@ fn the_front_document_is_copied_first_and_the_largest_last() {
     assert_eq!(store.written(), [3, 1, 2, 0].map(file));
 }
 
+/// The front document gets its missing copy replaced before a smaller changed document is copied.
+#[test]
+fn the_front_documents_missing_copy_is_replaced_first() {
+    let (store, ..) = Stuck::new();
+    let mut s = app(&store);
+    document(&mut s, 1);
+    document(&mut s, 9);
+    run(&mut s, "file.recovery.save", json!({}));
+    run(&mut s, "document.activate", json!({"index": 0}));
+    draw(&mut s);
+    run(&mut s, "document.activate", json!({"index": 1}));
+    let copy = &s.docs[1].recovery.as_ref().unwrap().file;
+    store.memory.remove(&format!("{copy}{DOC_EXT}")).unwrap();
+    let before = store.written().len();
+
+    save_within(&mut s, &mut { LONG }).unwrap();
+
+    let file = |i: usize| s.docs[i].recovery.as_ref().unwrap().file.clone();
+    assert_eq!(store.written()[before..], [1, 0].map(file));
+}
+
 /// A document that can't get a copy leaves the others theirs, whether it is in front (the last one) or not.
 #[test]
 fn a_document_without_a_copy_leaves_the_front_one_and_the_others_theirs() {
