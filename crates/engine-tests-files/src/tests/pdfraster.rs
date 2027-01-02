@@ -460,6 +460,7 @@ fn svg_and_print_name_a_symbols_reduced_image_only_where_it_is_written() {
 /// SVG Tiny has no opacity masks. A mask shows only in the image of a group around the masked object, also
 /// when the object is in a symbol. The image of the masked object itself, or of a fill of the group, leaves
 /// the mask out, and an image in a symbol that nothing shows, or in a group at 0% opacity, is not in the file.
+/// The opacity that an instance gives a part of its symbol counts in place of the one in the symbol.
 #[test]
 fn svg_tiny_names_a_symbols_reduced_image_only_in_a_mask_that_an_image_draws() {
     for (rasterized, want) in [
@@ -467,6 +468,9 @@ fn svg_tiny_names_a_symbols_reduced_image_only_in_a_mask_that_an_image_draws() {
         ("group around a symbol", 1),
         ("unused symbol around a symbol", 0),
         ("transparent group around a symbol", 0),
+        ("shown group around a symbol", 1),
+        ("shown member of an image around a symbol", 1),
+        ("cleared group around a symbol", 0),
         ("fill of the group", 0),
         ("masked object", 0),
         ("nothing", 0),
@@ -497,6 +501,12 @@ fn svg_tiny_names_a_symbols_reduced_image_only_in_a_mask_that_an_image_draws() {
             transparent.opacity = 0.0;
             add(&mut d, transparent);
         }
+        match rasterized {
+            "shown group around a symbol" => add_changed_image(&mut d, &member, false, [0.0, 1.0]),
+            "shown member of an image around a symbol" => add_changed_image(&mut d, &member, true, [0.0, 1.0]),
+            "cleared group around a symbol" => add_changed_image(&mut d, &member, false, [1.0, 0.0]),
+            _ => {}
+        }
         let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
         if rasterized == "fill of the group" {
             group.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).into();
@@ -510,6 +520,20 @@ fn svg_tiny_names_a_symbols_reduced_image_only_in_a_mask_that_an_image_draws() {
         let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&d, "svg", &json!({"artboard": 0, "profile": "tiny12"})).unwrap();
         assert_eq!(warnings.iter().filter(|w| w.starts_with(&warning)).count(), want, "Rasterize on {rasterized}: {warnings:?}");
     }
+}
+
+/// Add an instance of a new symbol to `d` whose art holds a group of `member`. The group has the first
+/// opacity in the symbol and the second in the instance. It is rasterized itself, or is in a rasterized group
+/// when `inside`.
+fn add_changed_image(d: &mut Document, member: &Node, inside: bool, [stored, given]: [f32; 2]) {
+    let mut changed = Node::group(d.alloc_id(), vec![Arc::new(member.clone())]);
+    changed.opacity = stored;
+    let (image, path) = if inside { (Node::group(d.alloc_id(), vec![Arc::new(changed)]), vec![0, 0]) } else { (changed, vec![0]) };
+    let art = Node::group(d.alloc_id(), vec![Arc::new(with(image, rasterize()))]);
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Changed".into(), art: Arc::new(art), dynamic: true });
+    let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Changed".into(), xf: Affine::IDENTITY });
+    instance.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { path, opacity: Some(given), ..Default::default() }];
+    add(d, instance);
 }
 
 #[test]

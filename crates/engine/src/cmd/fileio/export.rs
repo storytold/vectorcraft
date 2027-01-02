@@ -565,11 +565,16 @@ impl UndrawnInDefinitions {
         !held || *self.shows_clear.get_or_init(|| Self::shows_clear_art(art))
     }
 
-    /// Whether `art` has a knockout group or page, where an object at 0% opacity can cut its shape out of those
-    /// under it, or an instance that changes the opacity of a part of its symbol.
+    /// Whether `art` or a file placed in it has a knockout group or page, where an object at 0% opacity can cut
+    /// its shape out of those under it, or an instance that changes the opacity of a part of its symbol.
     fn shows_clear_art(art: &Document) -> bool {
-        art.layers.iter().any(|layer| art.in_knockout_page(layer.id))
-            || art.any_node(|n| n.knockout == vectorcraft_doc::Knockout::On || n.extras().symbol_overrides.iter().any(|o| o.opacity.is_some()))
+        let shows = |n: &Node| n.knockout == vectorcraft_doc::Knockout::On || n.extras().symbol_overrides.iter().any(|o| o.opacity.is_some());
+        let file_shows = |root: &Node| {
+            let mut any = false;
+            vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| any |= shows(n));
+            any
+        };
+        art.layers.iter().any(|layer| art.in_knockout_page(layer.id)) || art.any_node(shows) || !art.placed_files_where(file_shows).is_empty()
     }
 
     /// The objects in the art that `art` has for `definition` that are at 0% opacity or in such an object.
@@ -611,7 +616,7 @@ fn walk_drawn(n: &Node, root: bool, in_blend: bool, visit: &mut impl FnMut(&Node
 
 /// Symbols made of the art that each symbol instance with appearance changes of its own draws, for
 /// [`drawn_definitions`] to look at in place of the art of the instance's symbol.
-struct OverriddenArt {
+pub(crate) struct OverriddenArt {
     /// The art of the document's symbols by name, and how many objects it holds.
     symbols: HashMap<String, (Arc<Node>, usize)>,
     /// The symbols ready to add to the drawing.
@@ -715,7 +720,7 @@ impl OverriddenArt {
     }
 
     /// `used` with the document's symbols in place of the ones made of them.
-    fn names(&self, used: HashSet<(bool, String)>) -> HashSet<(bool, String)> {
+    pub(crate) fn names(&self, used: HashSet<(bool, String)>) -> HashSet<(bool, String)> {
         used.into_iter()
             .map(|(pattern, name)| match self.original_names.get(&name) {
                 Some(original) if !pattern => (false, original.clone()),
@@ -723,6 +728,33 @@ impl OverriddenArt {
             })
             .collect()
     }
+}
+
+/// `art`, a document with its placed files mounted, where each drawn instance that changes its symbol's art
+/// is an instance of a symbol made of the changed art. [`OverriddenArt::names`] gives the document's names of
+/// the symbols made. The symbols, patterns and placed files that `art` does not draw stay as they are.
+pub(crate) fn with_changed_instances_apart(art: &Document) -> (Document, OverriddenArt) {
+    let mut overridden = OverriddenArt::new(art);
+    let (mut found, files) = drawn_definitions(art);
+    let mut out = art.clone();
+    overridden.all_apart(&mut out.layers, false);
+    for key in files {
+        if let Some(changed) = out.placed_file_art(&key).and_then(|root| overridden.apart(&root, false, false)) {
+            out.bake_placed_art(&key, changed);
+        }
+    }
+    // The art of a symbol made can hold changed instances, which take a round each. A symbol inside its own
+    // art ends at the depth where drawing ends.
+    for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+        let made = overridden.take_made();
+        found.extend(made.iter().map(|symbol| (false, symbol.name.clone())));
+        out.symbols.extend(made);
+        if !overridden.found_apart(&mut out, &found) {
+            break;
+        }
+    }
+    out.symbols.extend(overridden.take_made());
+    (out, overridden)
 }
 
 /// The symbols (`false`) and patterns (`true`), by name, that the layers of `art` draw

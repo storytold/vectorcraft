@@ -1611,6 +1611,53 @@ mod tests {
         }
     }
 
+    /// An instance in a placed file that gives a part of its symbol another opacity shows a strip at 0% opacity
+    /// there, and a strip in an omitted mask that a rasterized group at 0% opacity there draws.
+    #[test]
+    fn a_strip_in_a_clear_part_of_a_placed_files_symbol_is_reported_where_an_instance_shows_it() {
+        use super::super::tests::placing;
+
+        let square = |id: u64| {
+            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 20.0, 60.0, 60.0));
+            Node::path(NodeId(id), shape, vectorcraft_doc::Appearance::default_art())
+        };
+        let symbol = |name: &str, art: Node| vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(art), dynamic: true };
+        let instance = |id: u64, name: &str| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        let rows = [("strip", None, 0), ("strip", Some(1.0), 1), ("image", None, 0), ("image", Some(1.0), 1)];
+        for (i, (clear_part, given, expected)) in rows.into_iter().enumerate() {
+            let mut file = Document::new(100.0, 100.0);
+            let (strip_symbol, mut part) = if clear_part == "strip" {
+                ("Changed", square(70))
+            } else {
+                file.symbols.push(symbol("Strip", square(70)));
+                file.symbols.push(symbol("Masked", square(72).with_mask(Some(Box::new(OpacityMask::new(instance(71, "Strip"), true))))));
+                let mut image = Node::group(NodeId(73), vec![Arc::new(instance(74, "Masked"))]);
+                let effect = vectorcraft_doc::Effect { id: super::super::effects::RASTERIZE.into(), params: serde_json::json!({}), visible: true };
+                image.appearance.effects.push(effect);
+                ("Strip", image)
+            };
+            part.opacity = 0.0;
+            file.symbols.push(symbol("Changed", Node::group(NodeId(75), vec![Arc::new(part)])));
+            let mut changed = instance(76, "Changed");
+            if given.is_some() {
+                changed.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { path: vec![0], opacity: given, ..Default::default() }];
+            }
+            let (mut doc, _) = placing(&format!("engine-report-clear-part-{i}"), 69, file, vec![changed]);
+            doc.raster_effects_ppi = 300.0;
+            let mounted = doc.with_placed_art();
+            let definition = mounted.symbols.iter().find(|symbol| symbol.name.ends_with(strip_symbol)).unwrap();
+            let strip = definition.art.children().map_or(&definition.art, |children| &children[0]);
+
+            let mut report = FlattenReport::new(Which::Pixel { cmyk: false, filters: false }, &doc);
+            report.staging = true;
+            report.in_definition(false, &definition.name, |report| report.record(&doc, strip, &image(36.0)));
+            let lost = super::super::LostImages::take(&mut report, vectorcraft_render::decode_failures());
+            let mut warnings = vec![];
+            lost.note_resolution_over(&doc, &doc, None, crate::cmd::fileio::HiddenArtwork::Omitted, true, &mut warnings);
+            assert_eq!(warnings.len(), expected, "clear {clear_part} given opacity {given:?}: {warnings:?}");
+        }
+    }
+
     /// A rasterized symbol of a placed file does not keep the omitted masks of a symbol of the document that
     /// has its name.
     #[test]

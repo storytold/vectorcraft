@@ -16,7 +16,7 @@ use vectorcraft_render::DecodeFailures;
 
 use super::report::{FlattenReport, MembersLeft, ObjectLoss, Reduction, UNSIZED_SYMBOLS, reduction_warnings, unturned_warning};
 use super::{BlendLosses, Result, UNDECODED, Which, imaged};
-use crate::cmd::fileio::{HiddenArtwork, UndrawnInDefinitions, drawn_definitions, drawn_ids, shown_art};
+use crate::cmd::fileio::{HiddenArtwork, UndrawnInDefinitions, drawn_definitions, drawn_ids, shown_art, with_changed_instances_apart};
 use crate::cmd::fonts::{PrintedImage, PrintedObjects, SharedArt, exported_art, image_holds_members};
 
 /// The images left out while the raster effects of the document were rendered, those that
@@ -278,11 +278,13 @@ impl Omitted {
     /// Take this art out of the vector objects of `art`, a document with its placed files mounted, and of its
     /// symbols, patterns and placed files. Those that an object drawn into an image shows keep it.
     fn take_from(self, art: &mut Document) {
+        // An instance can change what its symbol draws into images.
+        let (apart, changed) = with_changed_instances_apart(art);
         // What the file shows once this art is gone. Images in other definitions and files are not written.
-        let mut written = art.clone();
+        let mut written = apart.clone();
         self.take_except(&mut written, &Default::default());
-        let in_images = self.drawn_in_images(art, &drawn_definitions(&written));
-        self.take_except(art, &in_images);
+        let (drawn, files) = self.drawn_in_images(&apart, &drawn_definitions(&written));
+        self.take_except(art, &(changed.names(drawn), files));
     }
 
     /// [`Self::take_from`], where the symbols, patterns and placed files of `kept` keep this art.
