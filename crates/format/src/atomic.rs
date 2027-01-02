@@ -2508,8 +2508,9 @@ mod tests {
         };
         let remove = |file: &Path| std::fs::remove_file(file);
         let (tmp, (_, marked)) = at_marked_temp_path(&d.join("doc.txt"), name_in_use, create_mark, remove, create_new).unwrap();
+        marked.unwrap();
         let (mark, theirs) = (tmp.with_extension(UNFINISHED_MARK), theirs.into_inner().unwrap());
-        assert!(marked.is_ok() && mark != theirs, "{mark:?}");
+        assert_ne!(mark, theirs);
         assert_eq!([&mark, &theirs].map(|mark| std::fs::read(mark).unwrap()), [b"unfinished".to_vec(), b"theirs".to_vec()]);
         assert!(!theirs.with_extension("tmp").exists(), "no temporary file is made at their name");
     }
