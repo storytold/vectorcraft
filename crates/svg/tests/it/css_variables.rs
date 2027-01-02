@@ -237,23 +237,28 @@ fn variables_a_use_would_change_are_named() {
 #[test]
 fn a_warning_names_three_variables() {
     let properties = ["fill", "stroke", "stroke-width", "opacity"];
-    let named = |warnings: &[String], start: &str| {
+    // How many different variables of `given` a warning names, and whether it says that there are others.
+    let named = |warnings: &[String], start: &str, given: &[&str]| {
         let [warning] = warnings else { panic!("one warning: {warnings:?}") };
         let names = warning.strip_prefix(start).unwrap_or_else(|| panic!("{warning}"));
         let (names, others) = names.strip_suffix(" and others").map_or((names, false), |names| (names, true));
-        (names.split(", ").count(), others)
+        let names: Vec<&str> = names.split(", ").map(|name| name.strip_prefix("--").unwrap_or_else(|| panic!("{warning}"))).collect();
+        assert!(names.iter().all(|name| given.contains(name)), "{warning}");
+        assert_eq!(given.iter().filter(|name| names.contains(name)).count(), names.len(), "a name is there twice: {warning}");
+        (names.len(), others)
     };
     for (count, others) in [(3, false), (4, true)] {
         let given = &properties[..count];
         let unset: String = given.iter().map(|p| format!(r#" {p}="var(--{p})""#)).collect();
         let warnings = drawn("", &format!("{RECT}{unset}/>")).1;
-        assert_eq!(named(&warnings, "CSS variables without a usable value were left out: "), (3, others), "{warnings:?}");
+        assert_eq!(named(&warnings, "CSS variables without a usable value were left out: ", given), (3, others), "{warnings:?}");
 
         let used: String = given.iter().map(|p| format!(r#" {p}="var(--{p}, inherit)""#)).collect();
         let set: String = given.iter().map(|p| format!("--{p}:1;")).collect();
         let body = format!(r##"<symbol id="s">{RECT}{used}/></symbol><use href="#s" style="{set}"/>"##);
         let warnings = drawn("", &body).1;
-        assert_eq!(named(&warnings, "CSS variables set on or around a <use> don't change what it shows: "), (3, others), "{warnings:?}");
+        let named = named(&warnings, "CSS variables set on or around a <use> don't change what it shows: ", given);
+        assert_eq!(named, (3, others), "{warnings:?}");
     }
 }
 

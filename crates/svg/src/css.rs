@@ -485,9 +485,23 @@ fn period_decimals(period: f64, reach: f64, least: u8) -> u8 {
     if d.is_nan() || d == f64::INFINITY { 12 } else { d.clamp(f64::from(least), 12.0) as u8 }
 }
 
-/// Preserve distinct positions of stops added for a mix in CSS percentages.
-fn mix_decimals<I: Iterator<Item = f64>>(mixes: bool, positions: impl Fn() -> I, decimals: u8) -> u8 {
-    if mixes { crate::stop_decimals(positions, decimals, 12) } else { decimals }
+/// The decimals of the CSS percentages `positions`, at least `decimals`. Where stops were added for a mix
+/// (`mixes`) between the stops at `ends`, all positions stay distinct and in place in their fade
+/// ([`crate::fade_decimals`]).
+fn mix_decimals<I: Iterator<Item = f64>>(mixes: bool, positions: impl Fn() -> I, ends: impl Iterator<Item = f64>, decimals: u8) -> u8 {
+    if mixes { crate::stop_decimals(positions, decimals.max(crate::fade_decimals(ends)), 12) } else { decimals }
+}
+
+/// Mirrors the stops of a mirrored sweep (offset, color and opacity) about the seam where they are out of
+/// order, and tells whether it did. CSS moves a position before an earlier stop's up to it, which comes out
+/// differently the other way around, so this is done before stops are added between them.
+fn mirror_unordered(stops: &mut [(f32, Color, f32)]) -> bool {
+    let unordered = stops.windows(2).any(|w| w[1].0 < w[0].0);
+    if unordered {
+        stops.reverse();
+        stops.iter_mut().for_each(|s| s.0 = 1.0 - s.0);
+    }
+    unordered
 }
 
 /// A conic stop's percentage clockwise from the seam.
@@ -966,7 +980,9 @@ impl Rules<'_> {
         };
         // The stops at the opacity they are written with. CSS mixes colors premultiplied by it, so
         // stops are added between two that differ in color and opacity.
-        let expanded: Vec<_> = gradient.expanded().map(|(t, c, o, _)| (t, c, o * opacity)).collect();
+        let mut expanded: Vec<_> = gradient.expanded().map(|(t, c, o, _)| (t, c, o * opacity)).collect();
+        // Whether the stops are still to be mirrored, once those between them are added.
+        let mirrored = kind == GradientKind::Conic && geom.is_mirrored() && !mirror_unordered(&mut expanded);
         let PremultipliedStops { stops: placed, limited } = premultiplied_stops(&expanded, MAX_SPREAD_STOPS);
         if limited {
             self.warn("a gradient has too many stops to match the canvas where color and opacity both change");
@@ -977,7 +993,8 @@ impl Rules<'_> {
         let (mixes, least) = (mixes || added, if added { 4 } else { 2 });
         let stops = |pos: &dyn Fn(f32) -> f64, decimals: u8| {
             let percent = |t| pos(t) * 100.0;
-            let decimals = mix_decimals(mixes, || placed.iter().map(|s| percent(s.0)), decimals.max(least));
+            let ends = expanded.iter().map(|s| percent(s.0));
+            let decimals = mix_decimals(mixes, || placed.iter().map(|s| percent(s.0)), ends, decimals.max(least));
             let stops: Vec<String> = placed.iter().map(|(t, c, o)| format!("{} {}%", color_css(c, *o), fmt_num(percent(*t), decimals))).collect();
             stops.join(", ")
         };
@@ -1042,12 +1059,12 @@ impl Rules<'_> {
                     self.warn("conic gradients are written circular (an elliptical sweep is left out)");
                 }
                 let mut stops = placed.to_vec();
-                let mirrored = geom.is_mirrored();
                 if mirrored {
                     stops.reverse();
                 }
                 let percent = |t| conic_percent(t, mirrored, mixes);
-                let decimals = mix_decimals(mixes, || stops.iter().map(|s| percent(s.0)), least);
+                let ends = expanded.iter().map(|s| percent(s.0));
+                let decimals = mix_decimals(mixes, || stops.iter().map(|s| percent(s.0)), ends, least);
                 let stops: Vec<String> = stops.iter().map(|(t, c, o)| format!("{} {}%", color_css(c, *o), fmt_num(percent(*t), decimals))).collect();
                 let at = format!("at {} {}", self.len(geom.start.x - b.x0), self.len(geom.start.y - b.y0));
                 Some(format!("conic-gradient(from {}deg {at}, {})", fmt_num(from, 2), stops.join(", ")))

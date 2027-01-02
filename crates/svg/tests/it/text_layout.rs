@@ -1406,6 +1406,31 @@ fn tracked_capitals_of_one_character_are_drawn_where_the_canvas_draws_them() {
     }
 }
 
+/// In type scaled horizontally, a viewer stretches the first capital to its own width, whatever the font's
+/// kerning between the two, and draws the second one where the canvas does.
+#[test]
+fn stretched_capitals_of_one_character_keep_their_width_and_their_kerning() {
+    use vectorcraft_text::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(pair_kerning_font().unwrap());
+    let wide = CharStyle { all_caps: true, tracking: 200.0, h_scale: 150.0, font_family: PAIR_KERNING_FAMILY.into(), ..style(20.0) };
+    let face = db.style_face(&wide).unwrap();
+    let own = face.advance(face.glyph_for('S')) * 20.0 / face.units_per_em() * 1.5;
+    let d = area_doc(vec![run("\u{df}n", wide)], 280.0, Justify::Left);
+    let t = the_text(&d);
+    let lay = vectorcraft_text::layout(db, &t);
+    let [first, second] = [0, 1].map(|i| (t.xf * lay.glyphs[i].origin).x);
+    assert!(second - first < own - 1.0, "setup: the font moves the second capital nearer: {first}, {second}, {own}");
+    for fewer_tspans in [false, true] {
+        let svg = export(&d, &ExportOptions { fewer_tspans, ..Default::default() });
+        let tags = tspans(&svg);
+        let at = tags.iter().position(|tag| attr(tag, "textLength").is_some()).expect("a capital stretched to its width");
+        let (length, next) = (attr(tags[at], "textLength").unwrap(), attr(tags[at + 1], "x").expect("the second capital has a place"));
+        assert!((length - own).abs() < 0.01, "{length}, not {own}: {svg}");
+        assert!((next - second).abs() < 0.01, "{next}, not {second}: {svg}");
+    }
+}
+
 /// On a path and beside right-to-left characters, the capitals before the last of one character are
 /// written without letter spacing too.
 #[test]
@@ -1585,6 +1610,12 @@ type Drawn = (String, Point, f64);
 /// and how it draws the character's first glyph, in SVG user space and text order; spaces and
 /// tabs are left out.
 fn viewer_glyph_positions(svg: &str, faces: &[Arc<vectorcraft_text::FontFace>]) -> Vec<Drawn> {
+    let placed = viewer_glyphs(svg, faces).into_iter();
+    placed.map(|(text, m)| (text, Point::new(m.tx as f64, m.ty as f64), m.sx as f64)).collect()
+}
+
+/// The characters of [`viewer_glyph_positions`] with the map from font units to SVG user space.
+fn viewer_glyphs(svg: &str, faces: &[Arc<vectorcraft_text::FontFace>]) -> Vec<(String, usvg::Transform)> {
     let mut db = usvg::fontdb::Database::new();
     let sans = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf");
     db.load_font_data(std::fs::read(sans).unwrap());
@@ -1593,7 +1624,7 @@ fn viewer_glyph_positions(svg: &str, faces: &[Arc<vectorcraft_text::FontFace>]) 
     }
     let opt = usvg::Options { fontdb: Arc::new(db), ..Default::default() };
     let tree = usvg::Tree::from_str(svg, &opt).unwrap();
-    fn walk(g: &usvg::Group, out: &mut Vec<Drawn>) {
+    fn walk(g: &usvg::Group, out: &mut Vec<(String, usvg::Transform)>) {
         for n in g.children() {
             match n {
                 usvg::Node::Group(g) => walk(g, out),
@@ -1602,8 +1633,7 @@ fn viewer_glyph_positions(svg: &str, faces: &[Arc<vectorcraft_text::FontFace>]) 
                         if g.text.trim().is_empty() {
                             continue;
                         }
-                        let m = t.abs_transform().pre_concat(g.transform());
-                        out.push((g.text.clone(), Point::new(m.tx as f64, m.ty as f64), m.sx as f64));
+                        out.push((g.text.clone(), t.abs_transform().pre_concat(g.transform())));
                     }
                 }
                 _ => {}
@@ -1673,7 +1703,8 @@ fn assert_placed(d: &Document) -> (String, Vec<Drawn>, Vec<Drawn>) {
 /// [`assert_drawn_in_place`] for tracked type of `size` points whose characters are each written in a
 /// `<tspan>` with a `textLength`. That length holds the letter spacing after the character
 /// (<https://www.w3.org/TR/SVG2/text.html#TextElementTextLengthAttribute>). usvg divides it by the
-/// character's own width alone, so the width comes from the file and the font's advance instead.
+/// character's own width alone, so the width comes from the file and the font's advance instead. The height
+/// is the one the viewer draws.
 fn assert_tracked_in_place(d: &Document, size: f64) {
     let (svg, canvas, _) = assert_placed(d);
     let (_, faces) = canvas_glyph_positions(d);
@@ -1687,6 +1718,10 @@ fn assert_tracked_in_place(d: &Document, size: f64) {
         let advance = face.advance(face.glyph_for(s.chars().next().unwrap())) * unit + spacing;
         let stretched = attr(tag, "textLength").expect("a length to stretch to") / advance * unit;
         assert!((stretched / scale - 1.0).abs() < 0.002, "{s}: the file scales it by {stretched}, the canvas by {scale}: {svg}");
+    }
+    for (s, m) in viewer_glyphs(&svg, &faces) {
+        let height = f64::from(m.sy).abs();
+        assert!((height / unit - 1.0).abs() < 0.002, "{s}: the viewer draws it {height} high, the canvas {unit}: {svg}");
     }
 }
 

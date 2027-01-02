@@ -403,7 +403,7 @@ fn a_gradient_with_translucent_stops_looks_like_the_canvas_when_css_premultiplie
     let turned = GradientGeom { start: Point::new(50.0, 25.0), end: Point::new(100.0, 25.0), aspect: -1.0, focal: None };
     let kinds = [(GradientKind::Linear, None), (GradientKind::Radial, None), (GradientKind::Conic, None), (GradientKind::Conic, Some(turned))];
     for (kind, geom) in kinds {
-        for (fill, from, to) in [(1.0, 0.0, 1.0), (0.5, 0.0, 1.0), (1.0, 0.5, 0.5014)] {
+        for (fill, from, to) in [(1.0, 0.0, 1.0), (0.5, 0.0, 1.0), (1.0, 0.5, 0.5014), (1.0, 0.5, 0.500_02)] {
             let (red, blue) = (Color::rgb8(255, 0, 0), Color::rgb8(0, 0, 255));
             let ends = vec![GradientStop::new(from, red), GradientStop { opacity: 0.0, ..GradientStop::new(to, blue) }];
             let paint = Paint::Gradient(Box::new(GradientPaint { geom, ..GradientPaint::new(Gradient::new(kind, ends)) }));
@@ -420,6 +420,33 @@ fn a_gradient_with_translucent_stops_looks_like_the_canvas_when_css_premultiplie
             });
         }
     }
+}
+
+/// CSS moves a position before an earlier stop's up to it. The stops of a mirrored conic gradient that are out
+/// of order are written mirrored, and the opacity between them is that of the canvas on the mirrored turn.
+#[test]
+fn a_mirrored_conic_gradient_with_stops_out_of_order_keeps_its_opacity() {
+    let stop = |at: f32, color: Color, opacity: f32| GradientStop { opacity, ..GradientStop::new(at, color) };
+    let stops = vec![stop(0.0, Color::BLACK, 1.0), stop(0.6, Color::WHITE, 0.0), stop(0.2, Color::BLACK, 1.0), stop(1.0, Color::WHITE, 0.0)];
+    let geom = GradientGeom { start: Point::new(50.0, 25.0), end: Point::new(100.0, 25.0), aspect: -1.0, focal: None };
+    let gradient = Gradient::new(GradientKind::Conic, stops);
+    let drawn = f64::from(gradient.sample(0.7).1);
+    assert!((drawn - 0.375).abs() < 1e-3, "{drawn}");
+    let paint = Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..GradientPaint::new(gradient) }));
+    let mut d = doc();
+    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::basic(paint, Paint::None, 0.0));
+    let id = add(&mut d, n);
+    let r = one(&d, id, &CssOptions::default());
+    let css = prop(&r, "background-image").unwrap();
+    let mut reached = 0.0;
+    let placed = css_stops(css).into_iter().map(|(_, opacity, at)| {
+        reached = at.max(reached);
+        (reached, opacity)
+    });
+    let placed: Vec<(f64, f64)> = placed.collect();
+    let at = placed.windows(2).find(|w| w[0].0 <= 0.3 && 0.3 < w[1].0).unwrap();
+    let shown = at[0].1 + (at[1].1 - at[0].1) * (0.3 - at[0].0) / (at[1].0 - at[0].0);
+    assert!((shown - drawn).abs() < 0.01, "{shown} for {drawn}: {css}");
 }
 
 /// A reflected stroke fade matches the canvas in the first run and its mirror.
