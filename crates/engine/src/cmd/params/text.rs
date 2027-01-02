@@ -115,3 +115,15 @@ pub(crate) fn named_ids(more: &str) -> impl Iterator<Item = &str> {
         named.then(|| word.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
     })
 }
+
+/// The keys that a `…` entry leaves out of those of the commands it names: the ones after `without`, joined by
+/// `and` (`settings of document.exportForWeb without path and acknowledgeLoss`).
+pub(crate) fn left_out(more: &str) -> impl Iterator<Item = &str> {
+    let mut wanted = true;
+    let listed = more.split_whitespace().skip_while(|word| *word != "without").skip(1).take_while(move |word| {
+        let key = wanted;
+        wanted = !key && *word == "and";
+        key || wanted
+    });
+    listed.filter(|word| *word != "and").map(|word| word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
+}

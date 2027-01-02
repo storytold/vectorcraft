@@ -10,9 +10,10 @@
 //! for All, off for a range; picking the other of All and Range sets it back to `null`; `linksOn`
 //! is the effective flag, `__linkable` is false for a file `linkPages` does not take, such as one
 //! over its size limit, and on the web, which can't read a linked page's file again), `cropTo`
-//! (when opening, it starts on `trim` for a file with editing data, else `crop`; OK names the box
-//! only when it differs from the box it started on, so a file with the starting box opens as it
-//! does without the dialog), `textAs` (`text` | `outlines`; it starts
+//! (when opening, it starts on `trim` for a file with editing data, else `crop`, and OK names the
+//! box only when it differs from the box it started on, so a file with the starting box opens as it
+//! does without the dialog; when placing, it starts on the box that the `cropTo` or `crop` of
+//! `file.place` gives, else `crop`, and OK always names the box), `textAs` (`text` | `outlines`; it starts
 //! from the `pdfTextAs` preference for a PDF (`__pdf`; Editable for a `.ai` or `.ait` file and for a
 //! PDF that carries an editor's copy of its art or a VectorCraft document, known once the file is
 //! unlocked or, when it is left on disk, once a page of it has been read), or from the `textAs` a place gives (`__textAsGiven`), or, for a PDF, from the
@@ -239,8 +240,7 @@ struct State {
     pages: Vec<usize>,
     link_pages: Option<bool>,
     crop: CropTo,
-    /// The box Crop To started on ([`opening_crop`] when opening). OK names the box only when
-    /// it differs from this box.
+    /// The box Crop To starts on. When opening a file, OK names the box only when it differs from this box.
     start_crop: CropTo,
     text_as: TextAs,
     pdf: bool,
@@ -947,6 +947,20 @@ fn opening_crop(opened: Option<&vectorcraft_pdf::Opened>, editor_document: bool)
     opened.map_or_else(CropTo::default, |opened| fileio::LoadOptions::default().page_crop(opened, editor_document))
 }
 
+/// The Crop To box that the `file.place` params `p` give as `cropTo` or `crop`; an error for one that `file.place` refuses.
+fn given_crop(p: &Value) -> vectorcraft_engine::Result<Option<CropTo>> {
+    let mut params = serde_json::Map::new();
+    for key in ["cropTo", "crop"] {
+        if let Some(value) = p.get(key) {
+            params.insert(key.to_string(), value.clone());
+        }
+    }
+    if params.is_empty() {
+        return Ok(None);
+    }
+    fileio::LoadOptions::from_params("file.place", &Value::Object(params)).map(|options| Some(options.crop))
+}
+
 /// What the dialog asks about a file: its pages, or its password when it is locked.
 struct Question {
     /// The format id: `pdf`, `ai` or `ait`.
@@ -1023,7 +1037,13 @@ fn ask(
     password_only: bool,
 ) -> bool {
     let Question { format, opened, pages, locked } = question;
-    let crop = if place.is_none() { opening_crop(opened.as_ref(), format != "pdf") } else { CropTo::default() };
+    let crop = if let Some(p) = place {
+        // An invalid box goes to `file.place` for validation.
+        let Ok(crop) = given_crop(p) else { return false };
+        crop.unwrap_or_default()
+    } else {
+        opening_crop(opened.as_ref(), format != "pdf")
+    };
     let Some(dialogs) = app.dialogs() else { return false };
     let mut state = State {
         place: None,
@@ -1054,15 +1074,12 @@ fn ask(
             state.text_as = text_as_of(id);
             state.text_as_given = true;
         }
-        let taken: &[&str] = if given.is_some() { &["page", "crop", "password", "textAs"] } else { &["page", "crop", "password"] };
+        let taken: &[&str] =
+            if given.is_some() { &["page", "crop", "cropTo", "password", "textAs"] } else { &["page", "crop", "cropTo", "password"] };
         let mut rest = other_place_params(p, taken);
-        // Asked only for the password: a `page` and `crop` given are placed as given, for `file.place` to check.
-        if password_only {
-            for k in ["page", "crop"] {
-                if let Some(v) = p.get(k) {
-                    rest[k] = v.clone();
-                }
-            }
+        // A password-only dialog keeps the given page for `file.place` to check.
+        if password_only && let Some(page) = p.get("page") {
+            rest["page"] = page.clone();
         }
         state.place = Some(rest);
     }
@@ -1100,7 +1117,7 @@ fn place_on_disk(app: &VectorcraftApp, p: &Value) -> Option<PlaceOnDisk> {
 
 /// `file.place` with params `p` asks first (true) when they name a PDF (`.pdf`, `.ai`, `.ait`)
 /// with several pages or a password and no `page`. A large file stays on disk while the dialog asks.
-/// An invalid `password` goes to `file.place` for validation.
+/// An invalid `password`, `cropTo` or `crop` goes to `file.place` for validation.
 pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
     if p.get("page").is_some() || p.get("password").is_some_and(|v| !v.is_null() && !v.is_string()) {
         return false;
@@ -1121,8 +1138,8 @@ fn gives_password(p: &Value) -> bool {
 
 /// [`offer_place`] when Show Import Options is off: asks (true) only for the password of an
 /// encrypted PDF given no password (see [`gives_password`]), which nothing else opens, and places
-/// its first page (or `page`) and crop box once it is unlocked; any other PDF is placed that way
-/// without asking.
+/// its first page (or `page`) and crop box (or `cropTo`) once it is unlocked; any other PDF is placed
+/// that way without asking.
 pub fn offer_place_password(app: &mut VectorcraftApp, p: &Value) -> bool {
     // A `page` that isn't a page number is left for `file.place` to refuse.
     if gives_password(p) || p.get("page").is_some_and(|v| v.as_u64().is_none_or(|n| n == 0)) {
@@ -1371,14 +1388,12 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
     let r = if let Some(place) = &s.place {
         // A file on disk has a path.
         let mut p = with_file(place, s.path.as_deref(), &s.name, s.file.held.source().head());
-        // Asked only for the password: a `page` and `crop` given with the file stand.
-        let [page_given, crop_given] = ["page", "crop"].map(|k| s.password_only && p.get(k).is_some());
+        // A password-only dialog places the given page.
+        let page_given = s.password_only && p.get("page").is_some();
         if !page_given {
             p["page"] = json!(s.page());
         }
-        if !crop_given {
-            p["crop"] = json!(s.crop.id());
-        }
+        p["crop"] = json!(s.crop.id());
         if let Some(pw) = s.password() {
             p["password"] = json!(pw);
         }

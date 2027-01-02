@@ -333,6 +333,24 @@ fn the_shared_settings_drive_the_export_and_arent_an_undo_step() {
     assert_eq!(run(&mut s, "document.exportSettings", json!({}))["settings"]["formats"][0]["format"], "jpg");
 }
 
+/// `name`, `counterStart`, `counterPer` and `date` name the files as they do in Export for Screens.
+#[test]
+fn a_name_pattern_names_the_files_of_assets() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0, 10.0, 20.0, 20.0), rect(&mut s, 50.0, 10.0, 30.0, 20.0));
+    run(&mut s, "assets.add", json!({"ids": [a, b]}));
+    let params = json!({
+        "formats": [{"format": "png"}, {"format": "svg"}],
+        "name": "logo-###-YYYYMMDD",
+        "counterStart": 9,
+        "counterPer": "file",
+        "date": "2026-01-31"
+    });
+    let out = files(&run(&mut s, "assets.export", params));
+    let names: Vec<&str> = out.iter().map(|f| f.0.as_str()).collect();
+    assert_eq!(names, ["logo-009-20260131.png", "logo-010-20260131.svg", "logo-011-20260131.png", "logo-012-20260131.svg"]);
+}
+
 /// The shared settings are not an undo step, so undo and redo of the steps before them leave them
 /// as they are.
 #[test]

@@ -302,8 +302,37 @@ fn given_paths(p: &Value) -> Result<Option<Vec<String>>, String> {
     paths.map(Some).ok_or_else(|| "paths must be strings".into())
 }
 
+/// The `file.place` params that the engine's command does not take: the files that the Place dialog lists, and what the app
+/// keeps for the OK of an import options dialog.
+const APP_PARAMS: [&str; 4] = ["paths", ASKED, DROPPED, SET_ASIDE];
+
+/// The params `p` of `file.place` without those that only the app takes ([`APP_PARAMS`]).
+pub(crate) fn engine_params(p: &Value) -> Value {
+    let mut p = p.clone();
+    if let Some(given) = p.as_object_mut() {
+        given.retain(|key, _| !APP_PARAMS.contains(&key.as_str()));
+    }
+    p
+}
+
+/// Whether `file.place` takes `key`, in the app or in the engine.
+fn takes_key(key: &str) -> bool {
+    let doc = vectorcraft_engine::find_command("file.place").map(|spec| spec.params);
+    APP_PARAMS.contains(&key) || doc.is_none_or(|doc| vectorcraft_engine::cmd::params::takes_key(doc, key))
+}
+
+/// Refuses a key of `p` that `file.place` takes neither in the app nor in the engine, before a dialog opens. A saved step
+/// that is played is not refused. [`place_file_in`] leaves such a key out of it.
+fn check_place_keys(app: &VectorcraftApp, p: &Value) -> Result<(), String> {
+    let Some(spec) = vectorcraft_engine::find_command("file.place").filter(|_| !app.session.replaying()) else { return Ok(()) };
+    let given = p.as_object().into_iter().flat_map(|given| given.keys()).filter(|key| !APP_PARAMS.contains(&key.as_str()));
+    let keys: Value = given.map(|key| (key.clone(), Value::Null)).collect();
+    vectorcraft_engine::check_keys(spec.id, spec.params, &keys).map_err(|e| e.to_string())
+}
+
 fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Value, String> {
     crate::placing::check_given(app)?;
+    check_place_keys(app, p)?;
     let show = match p.get("showImportOptions") {
         None | Some(Value::Null) => None,
         Some(Value::Bool(b)) => Some(*b),
@@ -311,10 +340,20 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
     };
     let ask = show.unwrap_or(true);
     let paths = given_paths(p)?;
+    if paths.is_some() && ["path", "dataBase64"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null())) {
+        return Err("give one file (`path` or `dataBase64`) or `paths`, not both".into());
+    }
     let mut p = p.clone();
     let mut set_aside = None;
     if let Some(o) = p.as_object_mut() {
+        // The OK of an import options dialog places the file when the saved step that opened it has been played. Its
+        // params are then checked as those of any other run.
+        if app.session.replaying() {
+            o.retain(|key, _| takes_key(key));
+        }
         o.remove("showImportOptions");
+        // The engine's `file.place` takes one file.
+        o.remove("paths");
         set_aside = o.remove(SET_ASIDE);
     }
     // A file placed with an importer plug-in `importer` names goes to that importer, without the

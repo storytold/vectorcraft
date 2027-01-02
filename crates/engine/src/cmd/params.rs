@@ -5,10 +5,15 @@
 //! `{name} | {names: […]}`. Each entry of an object starts with a key, or with alternatives split
 //! by `|`; a `?` marks an optional one, and a `:`, `=` or `(` starts what the entry says about it. An entry that starts
 //! with `…` stands for keys listed elsewhere: those of each command it names after `as` or `of`
-//! (`…settings as file.new`), or, naming none, any key (the options of the format an export picks). Objects inside a value aren't
+//! (`…settings as file.new`), less the ones it leaves out after `without` (`…settings of
+//! document.exportForWeb without path and acknowledgeLoss`), or, naming no command, any key (the options of the
+//! format an export picks, the parameters of the filter that `plugin.run` runs). Objects inside a value aren't
 //! described key by key, so only the top level is checked, except in the options of an export, a
 //! save or Export for Screens: those are checked against the options of the formats the command
-//! can write, in `marks`, `bleed` and the other objects too ([`check_export_options`]); and in the
+//! can write, in `marks`, `bleed` and the other objects too ([`check_export_options`]); in the `params` of
+//! `plugin.run` and of a plug-in's own command, which are checked, as the keys beside them are, against the
+//! parameters the plug-in's manifest declares ([`super::plugin::check_keys`]); in the
+//! flattener's `options` and web presets' `settings` ([`check_settings_object`]); and in the
 //! objects of an array whose keys `MEMBER_KEYS` lists, such as the `items` of
 //! `object.setLiveShape` and `addon.pathtools.cornerSet`.
 //!
@@ -50,7 +55,7 @@ mod text;
 
 pub use text::ParamKeys;
 #[cfg(test)]
-pub(crate) use text::is_key;
+pub(crate) use text::{is_key, left_out, named_ids};
 pub(crate) use text::{object_body, split_top};
 
 /// The keys a params description names, or what in it doesn't read as one.
@@ -83,12 +88,9 @@ fn resolve(doc: &'static str, depth: usize, parse: &mut dyn FnMut(&'static str) 
         if named.peek().is_none() || depth > 4 {
             return None;
         }
+        let left_out: Vec<&str> = text::left_out(more).collect();
         for spec in named {
-            // A command that isn't checked yet doesn't vouch for the ones that take its keys.
-            if UNCHECKED.contains(&spec.id) {
-                return None;
-            }
-            keys.extend(resolve(spec.params, depth + 1, parse)?);
+            keys.extend(resolve(spec.params, depth + 1, parse)?.into_iter().filter(|key| !left_out.contains(key)));
         }
     }
     Some(keys)
@@ -189,8 +191,7 @@ pub(crate) fn uncached<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// Every key the description `doc` takes, those of the commands its `…` entries name included, or
-/// `None` when that isn't known: it doesn't parse, a `…` entry names no command, or one names a
-/// command in [`UNCHECKED`].
+/// `None` when that isn't known: it doesn't parse, or a `…` entry names no command.
 pub(crate) fn accepted_keys(doc: &'static str) -> Option<Vec<&'static str>> {
     match known(doc) {
         Some(known) => known.accepted.clone(),
@@ -302,12 +303,71 @@ pub fn check_keys(id: &str, doc: &'static str, params: &Value) -> Result<()> {
         }
     };
     let Some(keys) = keys else { return Ok(()) };
-    match given.keys().find(|key| {
-        let key = key.as_str();
-        !(keys.contains(&key) || id == "select.segments" && key == super::select::RECORDED_SEGMENT_ENDPOINTS)
-    }) {
+    match given.keys().find(|key| !takes_given(id, keys, key)) {
         Some(key) => Err(unknown(id, key, keys)),
         None => Ok(()),
+    }
+}
+
+/// Whether [`check_keys`] lets command `id`, whose description names `keys`, have the given `key`. The description of
+/// `select.segments` leaves out the endpoints that a saved step keeps of its segments.
+fn takes_given(id: &str, keys: &[&str], key: &str) -> bool {
+    keys.contains(&key) || id == "select.segments" && key == super::select::RECORDED_SEGMENT_ENDPOINTS
+}
+
+/// The params that run the preview of command `id` again. `params` holds the params of the preview and what it noted for a
+/// replay ([`crate::Session::note_journal`]). A noted key that the description of the command names stays, so that the
+/// preview edits the same row, fill or stroke again. A noted key that the description leaves out is removed: only a
+/// replay reads it, and [`check_keys`] refuses it. The steps of a batch and of a shape trail are handled the same way.
+pub(crate) fn params_to_run_again(id: &str, params: &Value) -> Value {
+    let mut params = params.clone();
+    remove_replay_keys(id, &mut params);
+    params
+}
+
+/// The keys that no description names and that a run outside a replay reads all the same. A batch reads the marks and
+/// references of art and the new art to select in its steps. A plug-in run that was given picked files carries a mark that
+/// makes it fail when it runs again.
+const READ_UNLISTED_KEYS: [&str; 4] =
+    [crate::action_art::MADE_ART, crate::action_art::PICKED_ART, super::select::RESTORED_NEW_ART, super::plugin::RECORDED_PICKED_FILES];
+
+/// Removes from `params` what [`params_to_run_again`] leaves out.
+fn remove_replay_keys(id: &str, params: &mut Value) {
+    let Some(given) = params.as_object_mut() else { return };
+    // The noted `item` is then the same row of every type path. With `aligned` it is a row of the first one, which stands
+    // for the row of that rank in the others.
+    if given.contains_key("recordedLiteralTypePathRow") {
+        given.remove("aligned");
+    }
+    // The noted `item` is then one fill or one stroke, which a run that sets both refuses. Without it the run takes the
+    // active row.
+    if given.contains_key(super::overprint::ROW_IS_FILL) {
+        given.remove("item");
+    }
+    // The noted `index` is then the selected freeform point of the one type path that shows it, and `item` is its row. A run
+    // without them finds the selected point again. A run with them edits that point of every selected type path.
+    let several = given.contains_key("recordedTypePathAt");
+    if several || given.contains_key("recordedSingleTypePath") {
+        given.remove("index");
+    }
+    if several {
+        given.remove("item");
+    }
+    // A run with the source works out what it records.
+    if id == "document.editSvgSource" && given.contains_key("source") {
+        given.remove("recorded");
+    }
+    if let Some(keys) = find_command(id).and_then(|spec| accepted_keys(spec.params)) {
+        given.retain(|key, _| takes_given(id, &keys, key) || READ_UNLISTED_KEYS.contains(&key.as_str()));
+    }
+    if !matches!(id, "command.batch" | "action.batch" | "shape.drawTrail") {
+        return;
+    }
+    for step in given.get_mut("commands").and_then(Value::as_array_mut).into_iter().flatten() {
+        let Some(step_id) = step.get("command").and_then(Value::as_str).map(str::to_owned) else { continue };
+        if let Some(step_params) = step.get_mut("params") {
+            remove_replay_keys(&step_id, step_params);
+        }
     }
 }
 
@@ -818,135 +878,6 @@ pub(crate) fn check_effect_center(id: &str, effect: &str, params: &Value) -> Res
     Ok(())
 }
 
-/// Commands whose params aren't checked yet (#1442): they read keys in ways the audit of the
-/// descriptions couldn't follow (a list of keys in a loop, a whole object read as settings), so
-/// their descriptions aren't proven to name every key they take. Sorted; take a command out once
-/// its description is checked against its code.
-pub const UNCHECKED: &[&str] = &[
-    "appearance.copyFrom",
-    "appearance.setItem",
-    "artboard.rearrange",
-    "assets.export",
-    "assets.settings.set",
-    "attributes.info",
-    "attributes.set",
-    "css.export",
-    "css.generate",
-    "css.selection",
-    "document.dxfInfo",
-    "document.exportDxf",
-    "document.exportEps",
-    "document.exportForScreens",
-    "document.exportForWeb",
-    "document.exportForWeb.preview",
-    "document.exportForWeb.saveColorTable",
-    "document.exportPdf",
-    "document.find",
-    "document.inspect",
-    "document.node",
-    "document.open",
-    "document.pdfInfo",
-    "document.pdfSettings",
-    "document.rasterEffectsSettings",
-    "edit.assignProfile",
-    "edit.colors.adjustBalance",
-    "edit.colors.invert",
-    "edit.colors.saturate",
-    "edit.colors.toCMY",
-    "edit.colors.toCMYK",
-    "edit.colors.toGrayscale",
-    "edit.colors.toRGB",
-    "edit.paste",
-    "edit.pasteInBack",
-    "edit.pasteInFront",
-    "edit.pasteInPlace",
-    "edit.pasteOnAllArtboards",
-    "edit.pasteWithoutFormatting",
-    "effect.apply",
-    "eyedropper.setOptions",
-    "file.info",
-    "file.newFromTemplate",
-    "file.newPresets.save",
-    "file.place",
-    "file.place.info",
-    "file.place.queue",
-    "flattener.presets.save",
-    "flattener.preview",
-    "graph.design",
-    "graph.setType",
-    "graphicStyle.loadLibrary",
-    "layer.new",
-    "layer.newSublayer",
-    "layer.releaseToLayersBuild",
-    "layer.setProps",
-    "library.add",
-    "library.deleteGroup",
-    "library.moveItem",
-    "library.removeItem",
-    "library.renameGroup",
-    "library.use",
-    "links.placementOptions",
-    "magicWand.set",
-    "object.align",
-    "object.blend.make",
-    "object.blend.options",
-    "object.distribute",
-    "object.distributeSpacing",
-    "object.expand",
-    "object.flattenTransparency",
-    "object.liquify",
-    "object.path.splitIntoGrid",
-    "object.puppetWarp",
-    "object.rasterize",
-    "object.repeat.options",
-    "object.setOverprint",
-    "object.slice.divide",
-    "object.slice.options",
-    "object.transformAgain",
-    "paint.complement",
-    "paint.editGradient",
-    "paint.freeform.addLine",
-    "paint.freeform.addPoint",
-    "paint.freeform.deletePoint",
-    "paint.freeform.setPoint",
-    "paint.freeform.splitLine",
-    "paint.invert",
-    "paint.lastColor",
-    "paint.lastGradient",
-    "paint.setFill",
-    "paint.setGradientGeom",
-    "path.appendAnchor",
-    "pattern.options",
-    "pdf.preset.save",
-    "perspective.grid.define",
-    "perspective.presets.save",
-    "print.tiling",
-    "recolor.apply",
-    "select.editSaved",
-    "shape.flare",
-    "shape.polarGrid",
-    "shape.rectangularGrid",
-    "stroke.setAdvanced",
-    "swatch.edit",
-    "swatch.library.load",
-    "text.setFormat",
-    "text.setRangeStyle",
-    "text.setStyle",
-    "text.tabs.clear",
-    "text.tabs.get",
-    "text.tabs.set",
-    "transparency.disableOpacityMask",
-    "transparency.enableOpacityMask",
-    "transparency.linkOpacityMask",
-    "transparency.setOpacityMask",
-    "transparency.unlinkOpacityMask",
-    "type.pathOptions",
-    "webExport.loadColorTable",
-    "webExport.optimizeToFileSize",
-    "webExport.presets.save",
-    "webExport.settings",
-];
-
 /// The object options of a PDF export, key by key: the Save PDF settings as a preset stores them,
 /// with the passwords it leaves out.
 fn pdf_option_tree() -> Value {
@@ -991,7 +922,14 @@ fn check_option_tree(id: &str, within: &str, given: &serde_json::Map<String, Val
 /// `formats[0].`), has only `keys`, and only their own keys in the PDF and EPS object options
 /// (`trees`). `why_not` says why a key that is not near any of `keys` is refused, and where the
 /// keys are listed.
-fn check_option_keys(id: &str, within: &str, given: &serde_json::Map<String, Value>, keys: &[&str], why_not: &str, trees: &Value) -> Result<()> {
+pub(super) fn check_option_keys(
+    id: &str,
+    within: &str,
+    given: &serde_json::Map<String, Value>,
+    keys: &[&str],
+    why_not: &str,
+    trees: &Value,
+) -> Result<()> {
     for (key, value) in given {
         if !keys.contains(&key.as_str()) {
             let near = nearest(key, keys);
@@ -1006,6 +944,34 @@ fn check_option_keys(id: &str, within: &str, given: &serde_json::Map<String, Val
         }
     }
     Ok(())
+}
+
+/// The object in which command `id` takes settings that it also takes beside it (the `options` of the
+/// flattener commands, the `settings` of a web preset) is an object with only the keys of those
+/// settings, or null.
+fn check_settings_object(id: &str, params: &Value) -> Result<()> {
+    let (key, within) = match id {
+        "object.flattenTransparency" | "flattener.preview" | "flattener.presets.save" => ("options", "options."),
+        "webExport.presets.save" => ("settings", "settings."),
+        _ => return Ok(()),
+    };
+    let given = match params.get(key) {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Object(given)) => given,
+        Some(_) => return Err(bad(id, format!("`{key}` must be an object"))),
+    };
+    let defaults = if key == "options" {
+        serde_json::to_value(super::FlattenOptions::default())
+    } else {
+        serde_json::to_value(super::webexport::WebSettings::default())
+    }
+    .map_err(|e| bad(id, format!("cannot read the default `{key}`: {e}")))?;
+    let mut keys: Vec<&str> = defaults.as_object().into_iter().flat_map(|o| o.keys().map(String::as_str)).collect();
+    if key == "settings" {
+        keys.push("preset");
+    }
+    let why = format!("`{key}` takes: {}", keys.join(", "));
+    check_option_keys(id, within, given, &keys, &why, &Value::Null)
 }
 
 /// Why an export option that no format reads is refused.
@@ -1229,7 +1195,7 @@ fn check_loss_answer(id: &str, params: &Value) -> Result<()> {
 /// [`check_export_options`] and [`check_loss_answer`] for a save or an export. A command the engine doesn't have passes: running it reports that.
 /// A batch step with a plug-in command's id gets [`check_object`] even so: an earlier step may install its plug-in.
 pub fn check_params(id: &str, params: &Value) -> Result<()> {
-    check_params_in(id, params, false)
+    check_params_in(id, params, false, &mut false)
 }
 
 /// Whether the word at `key` of an `effect.setParams` is `earlier`, which says that a value counts as
@@ -1307,12 +1273,14 @@ fn check_applied_effect(id: &str, params: &Value) -> Result<()> {
 }
 
 /// Check each step of a top-level batch, those of an `action.batch` in it included, and each basic shape in a
-/// bounded drawing trail.
-fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
-    let Some(spec) = find_command(id) else {
-        return if in_batch && super::plugin::is_command_id(id) { check_object(&shown_key(id), params) } else { Ok(()) };
+/// bounded drawing trail. `plugins_change` says whether the installed plug-ins can change before the command runs, and
+/// is set when the command can change them: the parameters that a plug-in declares are then checked only as it runs.
+fn check_params_in(id: &str, params: &Value, in_batch: bool, plugins_change: &mut bool) -> Result<()> {
+    let of_plugin = super::plugin::is_command_id(id);
+    let Some(spec) = find_command(id).filter(|_| !(of_plugin && *plugins_change)) else {
+        return if in_batch && of_plugin { check_object(&shown_key(id), params) } else { Ok(()) };
     };
-    // Before the checks below read a key, and for the commands in [`UNCHECKED`] too.
+    // Before the checks below read a key.
     check_object(id, params)?;
     if matches!(id, "effect.apply" | "appearance.addEffect") {
         check_applied_effect(id, params)?;
@@ -1340,11 +1308,11 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     if id == "object.repeat.release" {
         super::switch_or(params, "selectShapesOnly", false, id)?;
     }
-    if UNCHECKED.contains(&id) {
-        check_file_values(id, spec.params, params)?;
-        return check_member_keys(id, params);
-    }
     check_keys(id, spec.params, params)?;
+    check_settings_object(id, params)?;
+    if !*plugins_change {
+        super::plugin::check_keys(id, params)?;
+    }
     check_file_values(id, spec.params, params)?;
     check_exclusive_keys(id, params)?;
     check_member_keys(id, params)?;
@@ -1367,7 +1335,7 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         && let Some(preview) = params.get("preview")
         && let Some(preview_id) = preview.get("command").and_then(Value::as_str)
     {
-        check_params_in(preview_id, preview.get("params").unwrap_or(&Value::Null), preview_id != "command.batch")?;
+        check_params_in(preview_id, preview.get("params").unwrap_or(&Value::Null), preview_id != "command.batch", plugins_change)?;
     }
     let steps = match id {
         "shape.drawTrail" => Some(super::fileio::checked_shape_trail_steps(params)?),
@@ -1384,7 +1352,7 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
             let step_params = without_references.as_ref().unwrap_or(step_params);
             let documented = without_restored_new_art(step_id, step_params, step[super::fileio::RESTORED_SELECTION] == true)?;
             let step_params = documented.as_ref().unwrap_or(step_params);
-            let checked = check_params_in(step_id, step_params, true).and_then(|()| match step_id {
+            let checked = check_params_in(step_id, step_params, true, plugins_change).and_then(|()| match step_id {
                 "document.exportFont" | "document.exportFontFeatures" | "document.exportFontCollection" | crate::font_specimen::COMMAND
                     if id == "action.batch" =>
                 {
@@ -1399,6 +1367,7 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
             }
         }
     }
+    *plugins_change |= super::plugin::changes_installed(id);
     Ok(())
 }
 
@@ -1443,7 +1412,8 @@ impl crate::Session {
     /// once the steps before it ran). A batch step that puts the selection back may also name the new art it restores.
     pub fn check_params(&self, id: &str, params: &Value) -> Result<()> {
         let documented = without_restored_new_art(id, params, self.restoring_selection)?;
-        check_params(id, documented.as_ref().unwrap_or(params))?;
+        // A plug-in that is still loading is installed before a command of a plug-in runs, which checks the params again.
+        check_params_in(id, documented.as_ref().unwrap_or(params), false, &mut self.plugins_loading())?;
         if let ("effect.setParams", Some(given)) = (id, params.get("params")) {
             for effect in super::effectcmd::set_params_effects(self, params) {
                 check_effect_params(id, &effect, given)?;

@@ -4014,7 +4014,7 @@ impl Session {
     pub(crate) fn interaction_preview_for_commit(&self) -> Option<(String, Value)> {
         if !self.prefs.select_newly_drawn_objects
             && let Some(it) = self.active().and_then(|d| d.interaction.as_ref()).filter(|it| it.tool_joined && it.preview_commands.is_empty())
-            && let Some((cmd, mut params)) = it.preview.clone()
+            && let Some((cmd, mut params)) = it.preview_to_run()
         {
             if cmd == "command.batch" && crate::cmd::fileio::is_shape_trail(&params) {
                 return Some(("shape.drawTrail".into(), params));

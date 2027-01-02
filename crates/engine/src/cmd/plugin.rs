@@ -73,7 +73,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::process_setting::{ProcessSetting, SavedSetting};
 use vectorcraft_doc::{Document, Effect, Node, NodeKind};
 use vectorcraft_plugins::gradients::GivenGradients;
-use vectorcraft_plugins::{Budget, Command, InputScope, Kind, PanelEvent, Plugin, effect, export, objects, panel, registry, safe_mode};
+use vectorcraft_plugins::{Budget, Command, InputScope, Kind, PanelEvent, Param, Plugin, effect, export, objects, panel, registry, safe_mode};
 
 use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, cmd, has_doc, ids_param, str_param, switch_or};
 use crate::store::{PluginLoad, StoreTurn};
@@ -215,13 +215,16 @@ pub fn describe(p: &Plugin) -> Value {
     v
 }
 
+/// The command that runs a filter plug-in by its id.
+const RUN: &str = "plugin.run";
+
 /// The selection IDs of a completed background filter in the replay journal.
 pub const RESOLVED_SELECTION_IDS: &str = "_resolvedSelectionIds";
 const RECORDED_DECLARED_SCOPE: &str = "_pluginDeclaredInputScope";
 /// Marks the recorded step of a run that was given picked files ([`Session::hand_plugin_files`]).
 /// The files were for that run only, so the step fails when it runs again instead of running
 /// without them.
-const RECORDED_PICKED_FILES: &str = "_pluginPickedFiles";
+pub(super) const RECORDED_PICKED_FILES: &str = "_pluginPickedFiles";
 
 /// The plug-in's own parameters from command params: `params` if given, else the top-level keys
 /// minus the ones the command itself uses.
@@ -234,6 +237,46 @@ pub fn plugin_params(p: &Value) -> Value {
             Value::Object(m.iter().filter(|(k, _)| !matches!(k.as_str(), "id" | "ids")).map(|(k, v)| (k.clone(), v.clone())).collect())
         }
         _ => Value::Object(Map::new()),
+    }
+}
+
+/// The params `p` of `plugin.run` of an installed filter, or of a plug-in's own command `c`, have only keys the run
+/// reads ([`check_run_keys`]). Another command passes, and so does a plug-in the run can't find or is no filter: the
+/// run reports it.
+pub(crate) fn check_keys(c: &str, p: &Value) -> Result<()> {
+    if c == RUN {
+        let filter = str_param(p, "id").and_then(registry::get).filter(|plugin| plugin.manifest().kind == Kind::Filter);
+        return filter.map_or(Ok(()), |plugin| check_run_keys(c, &plugin.manifest().params, p));
+    }
+    command_of(c).map_or(Ok(()), |(_, command)| check_run_keys(c, &command.params, p))
+}
+
+/// Whether command `id` can install, replace or remove a plug-in: the commands that do, and those that can change the
+/// Additional Plug-ins Folder preference. A script can run none of them.
+pub(crate) fn changes_installed(id: &str) -> bool {
+    matches!(id, "plugin.install" | "plugin.remove" | "plugin.reload" | "plugin.retry" | "prefs.set" | "prefs.reset")
+}
+
+/// The params `p` of run command `c` have only its own keys, the parameters `declared` lists and the keys a recorded
+/// step holds, or the parameter error naming the first other one. A parameter stands in `params`, or beside it when
+/// `params` is left out ([`plugin_params`]): one that stands beside a given `params` is an error too.
+fn check_run_keys(c: &str, declared: &[(String, Param)], p: &Value) -> Result<()> {
+    let Value::Object(given) = p else { return Ok(()) };
+    let own: &[&str] = if c == RUN { &["id", "ids", "params", "useSelection"] } else { &["ids", "params"] };
+    let names: Vec<&str> = declared.iter().map(|(name, _)| name.as_str()).collect();
+    if let Some(Value::Object(params)) = given.get("params") {
+        let why = if names.is_empty() { "the plug-in takes no parameters".to_string() } else { format!("`params` takes: {}", names.join(", ")) };
+        super::params::check_option_keys(c, "params.", params, &names, &why, &Value::Null)?;
+    }
+    let recorded = [RESOLVED_SELECTION_IDS, RECORDED_DECLARED_SCOPE, RECORDED_PICKED_FILES];
+    let beside: Vec<&str> = given.keys().map(String::as_str).filter(|key| !own.contains(key) && !recorded.contains(key)).collect();
+    if let Some(key) = beside.iter().find(|key| !names.contains(key)) {
+        let keys: Vec<&str> = own.iter().copied().chain(names.iter().copied().filter(|name| !own.contains(name))).collect();
+        return Err(super::params::unknown(c, key, &keys));
+    }
+    match beside.first() {
+        Some(key) if given.contains_key("params") => Err(bad(c, format!("`{key}` is not read beside `params`: give it in `params`"))),
+        _ => Ok(()),
     }
 }
 
@@ -369,6 +412,10 @@ impl FilterRun {
         let m = plugin.manifest();
         let own = command.as_ref().map(|cmd| m.for_command(cmd));
         let own = own.as_ref().unwrap_or(m);
+        // A saved step may hold a parameter the plug-in no longer declares.
+        if !s.replaying() {
+            check_run_keys(c, &own.params, p)?;
+        }
         let mut params = Value::Object(own.resolve_params(&plugin_params(p)).map_err(|e| bad(c, e.to_string()))?);
         // The files a person picked for this run: the plug-in is given their handles.
         let files = s.handed_plugin_files(&plugin, c);
@@ -1419,7 +1466,7 @@ fn spec_of(p: &Plugin, c: &Command) -> &'static CommandSpec {
     let command = m.for_command(c);
     let scope = command.input_scope.name();
     let mut fields = format!(
-        "ids?: [object id] (left out: {scope}; null in a saved step: current selection), params?: {{…}} (its parameters; or give them as top-level keys)"
+        "ids?: [object id] (left out: {scope}; null in a saved step: current selection), params?: {{…}} (its parameters; or give them as top-level keys in its place)"
     );
     let doc = command.params_doc();
     if let Some(own) = doc.strip_prefix('{').and_then(|d| d.strip_suffix('}')).filter(|d| !d.is_empty()) {
@@ -3394,7 +3441,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Run Plug-in",
             [],
             None,
-            "{id, params?: {…} (the plug-in's parameters; or give them as top-level keys; missing ones take their defaults, see plugin.info; one of type file takes only []: a person chooses its files in the plug-in's dialog, so a run started here reads none), ids?: [object id] (left out: the command or manifest inputScope, which defaults to selection; activeLayer and document can include unselected objects), useSelection?: bool (true limits a run with params and without ids to the current selection), …the plug-in's parameters as top-level keys} run an object filter on paths and compound paths in the resolved scope (inside selected groups and layers too; hidden or locked objects, and guide and clipping paths, compound paths that clip a clip group and paths inside a group that clips one are left out; artwork on locked artboards is also excluded, except that selection runs, including explicit IDs, can include newly drawn artwork while it remains selected): it may change, delete or add objects, as one undo step (an output that changes no object and no kept data records none and leaves the document unmodified); the result is selected, except the objects it locked or made guides. A filter whose manifest lists inputs (type, image, symbolInstance; it lists doc.read in permissions, so plugin.install needs grant) is also given the in-scope objects of those kinds to read, in paint order from the bottom, with at most 16 MiB of pixels and 16 MiB of type runs per run (an object that doesn't fit what the objects before it left comes with pixelsOmitted or truncated; an image that reaches the decoder counts toward the pixels even when decoding fails); every object counts toward the input's half of the plug-in's memory cap, ids, bounds, transforms and names included, and an object whose fields besides its pixels and runs don't fit fails the run with a memory-budget error naming it and its size (a path or compound path fails it with a memory-budget error for the resolved selection, layer, or document), and more than 100,000 of these objects fail it with an object-budget error: its output returns each as {id} or exactly as given (an image may leave out opacity), or the run is refused and nothing changes. A filter at api 3 whose manifest lists some of those kinds in writes (with doc.write) may return an object of such a kind with only the fields it changes: name and transform (6 numbers within ±4,000,000 that don't flatten it), type's text.runs ({text, style, inline?} with the native character attributes; inline graphics stay as they were; at most 4,096 runs, 4,096 paragraphs and 256 KiB of text; every number of every run's style in the range charStyle.new takes, fills and strokes with only the keys their type reads, and a style of its own needs a font family) and text.paragraphs (one style per paragraph, also when given as they were next to changed runs, each number in the range paraStyle.new takes, a custom Kinsoku set only one of the document's by name), an image's opacity (0 to 1), an instance's symbolId (a symbol in the document); any other field changed, or a value out of range, refuses the run naming the object and the field, and nothing changes. An API-9 filter with doc.write may explicitly delete a typed input whose kind appears in its deleteInputs manifest list by returning {id, delete: true} with no other fields. Leaving out a typed input still refuses the output. A filter using selection gets no objects if the selection is empty. Generators add objects to the current layer. A filter with a commandAllowlist runs the commands it names while it runs (vc_call, see docs/plugins.md): its calls and its output are one undo step, and a run that fails or makes a call that fails changes nothing → {plugin, ids, notice?, pluginName?} (notice: the text the output reports in its notice key once applied, escaped and cut at 200 characters; pluginName: the plug-in's name, with it)",
+            "{id, params?: {…} (the plug-in's parameters; or give them as top-level keys in its place; a name the plug-in does not declare is an error; missing ones take their defaults, see plugin.info; one of type file takes only []: a person chooses its files in the plug-in's dialog, so a run started here reads none), ids?: [object id] (left out: the command or manifest inputScope, which defaults to selection; activeLayer and document can include unselected objects), useSelection?: bool (true limits a run with params and without ids to the current selection), …the plug-in's parameters as top-level keys} run an object filter on paths and compound paths in the resolved scope (inside selected groups and layers too; hidden or locked objects, and guide and clipping paths, compound paths that clip a clip group and paths inside a group that clips one are left out; artwork on locked artboards is also excluded, except that selection runs, including explicit IDs, can include newly drawn artwork while it remains selected): it may change, delete or add objects, as one undo step (an output that changes no object and no kept data records none and leaves the document unmodified); the result is selected, except the objects it locked or made guides. A filter whose manifest lists inputs (type, image, symbolInstance; it lists doc.read in permissions, so plugin.install needs grant) is also given the in-scope objects of those kinds to read, in paint order from the bottom, with at most 16 MiB of pixels and 16 MiB of type runs per run (an object that doesn't fit what the objects before it left comes with pixelsOmitted or truncated; an image that reaches the decoder counts toward the pixels even when decoding fails); every object counts toward the input's half of the plug-in's memory cap, ids, bounds, transforms and names included, and an object whose fields besides its pixels and runs don't fit fails the run with a memory-budget error naming it and its size (a path or compound path fails it with a memory-budget error for the resolved selection, layer, or document), and more than 100,000 of these objects fail it with an object-budget error: its output returns each as {id} or exactly as given (an image may leave out opacity), or the run is refused and nothing changes. A filter at api 3 whose manifest lists some of those kinds in writes (with doc.write) may return an object of such a kind with only the fields it changes: name and transform (6 numbers within ±4,000,000 that don't flatten it), type's text.runs ({text, style, inline?} with the native character attributes; inline graphics stay as they were; at most 4,096 runs, 4,096 paragraphs and 256 KiB of text; every number of every run's style in the range charStyle.new takes, fills and strokes with only the keys their type reads, and a style of its own needs a font family) and text.paragraphs (one style per paragraph, also when given as they were next to changed runs, each number in the range paraStyle.new takes, a custom Kinsoku set only one of the document's by name), an image's opacity (0 to 1), an instance's symbolId (a symbol in the document); any other field changed, or a value out of range, refuses the run naming the object and the field, and nothing changes. An API-9 filter with doc.write may explicitly delete a typed input whose kind appears in its deleteInputs manifest list by returning {id, delete: true} with no other fields. Leaving out a typed input still refuses the output. A filter using selection gets no objects if the selection is empty. Generators add objects to the current layer. A filter with a commandAllowlist runs the commands it names while it runs (vc_call, see docs/plugins.md): its calls and its output are one undo step, and a run that fails or makes a call that fails changes nothing → {plugin, ids, notice?, pluginName?} (notice: the text the output reports in its notice key once applied, escaped and cut at 200 characters; pluginName: the plug-in's name, with it)",
             has_doc,
             run
         ),
