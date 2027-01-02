@@ -1101,7 +1101,7 @@ fn a_compounds_member_opens_the_compounds_brush() {
         app.run("brush.apply", json!({"name": "Arrow", "ids": [compound]})).unwrap();
         app.run("brush.setCurrent", json!({"name": "Dots"})).unwrap();
         select(&mut app, &members[..1]);
-        assert_eq!(target(&app).as_deref(), Some("Arrow"), "{make}");
+        assert_eq!(options_brush(&app).as_deref(), Some("Arrow"), "{make}");
         assert!(object_available(&app), "{make}");
         app.run("ui.brushObjectOptions", json!({})).unwrap();
         set(&mut app, json!({"width": 150}));
@@ -1170,7 +1170,7 @@ fn object_options_follow_targeted_layers_selected_objects() {
             .unwrap();
         app.run("layer.target", json!({"id": layer.0})).unwrap();
         assert_eq!(object_available(&app), available, "visible={visible}, locked={locked}");
-        assert_eq!(target(&app).as_deref(), Some(if available { "Arrow" } else { "Dots" }));
+        assert_eq!(options_brush(&app).as_deref(), Some(if available { "Arrow" } else { "Dots" }));
         assert_eq!(app.run("brush.objectOptions", json!({})).is_ok(), available);
     }
 }
