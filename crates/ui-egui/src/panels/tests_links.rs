@@ -238,7 +238,8 @@ fn go_to_link_without_an_id_centers_the_selected_link() {
     h.step();
     let app = h.state_mut();
     app.view_mut().unwrap().center = craft_geom::Point::new(200.0, 150.0);
-    app.run("ui.links.goTo", json!({})).unwrap();
+    let reply = app.run("ui.links.goTo", json!({})).unwrap();
+    assert_eq!((&reply["id"], &reply["onCanvas"]), (&json!(linked), &json!(true)), "{reply}");
     assert_eq!(app.view().unwrap().center, craft_geom::Point::new(100.0, 100.0));
     assert_eq!(selected(app), [linked]);
 }
@@ -447,7 +448,8 @@ fn a_link_inside_a_symbol_is_listed_and_picked_in_the_panel() {
     h.app().run("select.set", json!({"ids": [layer]})).unwrap();
     let id = row["id"].as_u64().unwrap();
     let center = h.app().view().unwrap().center;
-    h.app().run("ui.links.goTo", json!({"id": id})).unwrap();
+    let reply = h.app().run("ui.links.goTo", json!({"id": id})).unwrap();
+    assert_eq!(reply, json!({"id": id, "onCanvas": false, "owner": row["owner"]}), "the caller learns it too");
     assert_eq!(h.app().view().unwrap().center, center);
     assert_eq!(h.app().ui.status, "The link is inside a symbol, graph design, pattern or opacity mask and has no place on the canvas");
     assert!(selected(&h.app()).is_empty(), "the image in the layers is no longer selected");

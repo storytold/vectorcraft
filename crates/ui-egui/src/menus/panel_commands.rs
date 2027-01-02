@@ -233,7 +233,7 @@ const PANEL_COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "ui.links.goTo",
-        "{id?: the id of a placed image or document (default: the selected link)} select the link and center it in the view. A link that has no place on the canvas, such as one inside a symbol, pattern, brush or opacity mask, clears the selection and leaves the view as it is. An error while the Home screen covers the document, and without `id` when no image is selected",
+        "{id?: the id of a placed image or document (default: the selected link)} select the link and center it in the view. A link that has no place on the canvas, such as one inside a symbol, pattern, brush or opacity mask, clears the selection and leaves the view as it is. An error while the Home screen covers the document, and without `id` when no image is selected → {id, bounds: [x0, y0, x1, y1], onCanvas: true}, or {id, onCanvas: false, owner} without a place on the canvas",
     ),
     ("ui.links.linkInfo", "{}"),
     (

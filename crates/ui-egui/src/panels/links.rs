@@ -703,8 +703,9 @@ pub(crate) fn relink_to_folder(app: &mut VectorcraftApp, ids: Vec<u64>) -> Resul
 }
 
 /// Select image `id` and scroll it into view; one outside the layer tree only says that it has no
-/// place on the canvas. The error for an object that is no link is in the status bar too.
-pub(crate) fn go_to(app: &mut VectorcraftApp, id: u64) -> Result<(), String> {
+/// place on the canvas. Returns the reply of `links.goTo`, whose `onCanvas` tells the two apart. The error
+/// for an object that is no link is in the status bar too.
+pub(crate) fn go_to(app: &mut VectorcraftApp, id: u64) -> Result<Value, String> {
     // The Home screen covers the document: the selection and the view it would change are not shown.
     if crate::menus::home_covers_document(app) {
         return Err(crate::toolbar::UNDER_HOME.to_string());
@@ -712,19 +713,19 @@ pub(crate) fn go_to(app: &mut VectorcraftApp, id: u64) -> Result<(), String> {
     let r = app.run("links.goTo", json!({ "id": id }))?;
     if r["onCanvas"] == false {
         app.status("The link is inside a symbol, graph design, pattern or opacity mask and has no place on the canvas");
-        return Ok(());
+        return Ok(r);
     }
     let b: Vec<f64> = r["bounds"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
     if let (&[x0, y0, x1, y1], Some(v)) = (&b[..], app.view_mut()) {
         v.center = craft_geom::Point::new((x0 + x1) / 2.0, (y0 + y1) / 2.0);
         v.fitted = true;
     }
-    Ok(())
+    Ok(r)
 }
 
-/// Goes to link `id` or, if omitted, the first selected row. An error under Home, and when both the id and a
-/// selected row are absent.
-fn go_to_row(app: &mut VectorcraftApp, id: Option<u64>) -> Result<(), String> {
+/// Goes to link `id` or, if omitted, the first selected row, and returns the reply of [`go_to`]. An error under Home,
+/// and when both the id and a selected row are absent.
+fn go_to_row(app: &mut VectorcraftApp, id: Option<u64>) -> Result<Value, String> {
     if crate::menus::home_covers_document(app) {
         return Err(crate::toolbar::UNDER_HOME.to_string());
     }
@@ -1219,7 +1220,7 @@ fn act(app: &mut VectorcraftApp, act: Act, target: Option<u64>) -> Result<Value,
             let params = find_in_folder_params(app);
             crate::menus::invoke(app, "ui.findLinksInFolder", params);
         }
-        Act::GoTo => go_to_row(app, target)?,
+        Act::GoTo => return go_to_row(app, target),
         // A row tells of a change to its file only once the file was compared, so the command compares it.
         Act::Update => return start_update(app, json!({ "ids": linked_rows(&f, &selected)?, "changedOnly": true })),
         Act::Edit => crate::menus::invoke(app, "links.editOriginal", file_arg()),
@@ -1745,7 +1746,7 @@ fn opt_id(p: &Value) -> Result<Option<u64>, String> {
 pub(crate) fn run(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let done = match id {
         "ui.links.relinkToFolder" => return Some(act(app, Act::RelinkToFolder, None)),
-        "ui.links.goTo" => opt_id(p).and_then(|id| go_to_row(app, id)),
+        "ui.links.goTo" => return Some(opt_id(p).and_then(|id| go_to_row(app, id))),
         "ui.links.update" => return Some(act(app, Act::Update, None)),
         "ui.links.embed" => return Some(act(app, Act::Embed, None)),
         "ui.links.unembed" => return Some(unembed_requested(app, p)),

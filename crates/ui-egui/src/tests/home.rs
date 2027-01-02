@@ -136,7 +136,7 @@ fn home_holds_back_edit_original_for_a_selected_link() {
     assert_eq!(app.run("ui.links.goTo", json!({})), Err(crate::panels::links::NO_IMAGE.to_string()));
     app.run("app.home", json!({})).unwrap();
     let refused = Err(crate::toolbar::UNDER_HOME.to_string());
-    assert_eq!(crate::panels::links::go_to(&mut app, id), refused);
+    assert_eq!(crate::panels::links::go_to(&mut app, id).map(drop), refused);
     assert_eq!(app.run("ui.links.goTo", json!({"id": id})).map(drop), refused, "the panel's command");
     assert_eq!(app.run("ui.links.goTo", json!({})).map(drop), refused, "the panel's command with no selected link");
     assert!(app.session.active().unwrap().selection.is_empty(), "Go To Link leaves the covered selection alone");
