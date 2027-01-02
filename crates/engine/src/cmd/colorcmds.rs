@@ -2423,8 +2423,8 @@ fn picked_opacities(n: &Node, points: &[(NodeId, Vec<usize>)]) -> Vec<f32> {
 /// that draws a selected one shows its equal row, else its topmost one of the kind. Without an active row,
 /// or when that object has no row of the kind, every painted object inside the selected one counts, or the
 /// compound a selected member is in ([`Session::proxy_source`] shows the first). The art of graph designs
-/// counts only when nothing else is selected ([`super::paint::counted_in_proxies`]), and not beside an
-/// object without paint, for which the proxy shows the default for new art.
+/// counts only when nothing else is selected ([`super::paint::counted_in_proxies`]), and not where the proxy
+/// shows the default for new art: beside an object without paint, and in the Gradient tool.
 fn shown_sources<'a>(
     s: &Session,
     st: &'a crate::DocState,
@@ -2444,11 +2444,11 @@ fn shown_sources<'a>(
         super::paint::painted(super::appearance_owner(&st.doc, n), true, stroke, &mut nodes);
         sources.extend(nodes.into_iter().map(|c| (n.id, c, None)));
     }
-    let counted = super::paint::counted_in_proxies(&st.doc, sources, |(_, source, _)| source.id);
-    if counted.first().is_some_and(|(_, source, _)| st.doc.is_graph_design_art(source.id)) && s.proxy_source(stroke).is_none() {
-        return vec![];
-    }
-    counted.into_iter().filter(|(selected, source, _)| shown(*selected) && shown(source.id)).map(|(_, source, item)| (source, item)).collect()
+    super::paint::counted_in_proxies(&st.doc, sources, s.proxy_source(stroke).is_none(), |(_, source, _)| source.id)
+        .into_iter()
+        .filter(|(selected, source, _)| shown(*selected) && shown(source.id))
+        .map(|(_, source, item)| (source, item))
+        .collect()
 }
 
 /// The active Appearance row that the proxies show ([`Session::proxy_item`]) when it is a stroke (`stroke`)

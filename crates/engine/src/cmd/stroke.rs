@@ -916,14 +916,18 @@ impl DocState {
             // The faces and edges of the selected Live Paint groups: selected as well, they count with their group's.
             let covered = self.selection_live_paint_covered(&self.selection.objects);
             let mut seen = std::collections::HashSet::new();
+            let mut counts = super::graph::SeriesCounts::default();
+            let mut lacks_stroke = false;
             for n in selected.into_iter().filter(|n| !covered.contains(&n.id)) {
                 let owner = appearance_owner(&self.doc, n);
                 if seen.insert(owner.id) {
+                    let before = nodes.len();
                     read(owner, &mut nodes);
+                    lacks_stroke |= super::paint::lacks_paint(&self.doc, owner, &nodes[before..], &mut counts);
                 }
             }
             if proxy {
-                nodes = super::paint::counted_in_proxies(&self.doc, nodes, |n| n.id);
+                nodes = super::paint::counted_in_proxies(&self.doc, nodes, lacks_stroke, |n| n.id);
             }
         }
         let mut strokes = vec![];

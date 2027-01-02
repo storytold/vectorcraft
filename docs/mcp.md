@@ -2365,7 +2365,9 @@ When a whole text object's characters supply the paint, the proxy shows the firs
 nonempty runs. Empty text shows its insertion paint. The art that a graph draws from a graph design counts only when
 nothing else is selected, because the paint commands leave it out. With other objects selected, the proxies, the paint
 and stroke weight for new art, `paint.swap` and `color.contrast` pass over that art and use the other objects, also when
-a row of that art is the Appearance panel's active item.
+a row of that art is the Appearance panel's active item. An object without paint, such as an empty group, counts as
+another object too: with only such objects beside the art, the proxies show the paint for new art and no "?". The same
+holds in the Gradient tool when only that art is selected.
 
 In the app's Color panel, RGB, HSB and Web Safe RGB values describe the active document's RGB space: its assigned
 profile when it has one, otherwise the working RGB space of Edit › Color Settings. The Color Picker's RGB values
@@ -2400,9 +2402,10 @@ until a mode is picked for it.
 Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does. With no
 document open, `ui.colorPicker` returns `no document open` and opens nothing.
 When the proxy shows a freeform gradient, the picker recolors its selected point (the first point when none is
-selected) and the point with the same index in each other selected freeform gradient. Selected art without that point
-keeps its paint. OK records one undo step for all of them. The picker changes nothing when other objects are selected
-while it is open, or when the point was deleted in one of the gradients.
+selected) and the point with the same index in each other selected freeform gradient. A point that was just added to
+several gradients at once can have a different index in each, and the picker recolors the added point in all of them.
+Selected art without that point keeps its paint. OK records one undo step for all of them. The picker changes nothing
+when other objects are selected while it is open, or when the point was deleted in one of the gradients.
 In a CMYK drawing, the picker previews out-of-gamut RGB and Lab swatch tiles through the opening drawing's CMYK profile.
 Selecting a tile takes the swatch's color in its own values (CMYK, gray, Lab or RGB), without a link to the swatch. An
 RGB color still becomes CMYK in a CMYK drawing. When the picker opens without `color` on a

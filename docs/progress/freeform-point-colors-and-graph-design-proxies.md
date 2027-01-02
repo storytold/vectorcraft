@@ -9,4 +9,6 @@ The paint commands leave out the art that a graph draws from a graph design. The
 - Swap Fill and Stroke with the Shape Builder
 - the color that `color.contrast` measures
 
-A row of the design art that is active in the Appearance panel has no effect on the proxies while another object is selected. Design art that is selected alone still shows its own paint.
+A row of the design art that is active in the Appearance panel has no effect on the proxies while another object is selected. Design art that is selected alone still shows its own paint, except in the Gradient tool.
+
+An object without paint, such as an empty group, also counts as another object. With only such objects beside the design art, or with only design art selected in the Gradient tool, the proxies show the paint for new art without the "?".
