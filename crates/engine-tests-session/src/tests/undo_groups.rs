@@ -345,8 +345,11 @@ fn a_cancel_keeps_the_color_applied_before_the_group() {
     let group = [rect_step(10), step("object.group", json!({}))];
     let made = played(&group).doc().unwrap().selection.objects[0];
     let leave = step("object.exitIsolation", json!({"all": true}));
-    let isolated = [step("object.isolate", json!({"id": made.0})), batch(&[fill(red), begin(), fill(blue), leave, cancel()])];
+    let leave = batch(&[fill(red), begin(), fill(blue), leave, cancel()]);
+    let isolated = [step("object.isolate", json!({"id": made.0})), select_first(), leave];
     let none = step("select.none", json!({}));
+    let last = step("paint.lastColor", json!({}));
+    let undone = batch(&[fill(red), begin(), fill(blue), activate(1), fill(green), undo(), last, cancel()]);
     let rows = [
         ("an object in the group", vec![rect_step(10), batch(&[fill(red), begin(), rect_step(50), cancel()])], red, blue),
         ("a color in the group", vec![rect_step(10), batch(&[fill(red), begin(), fill(blue), cancel()])], red, blue),
@@ -362,6 +365,7 @@ fn a_cancel_keeps_the_color_applied_before_the_group() {
         ),
         ("a move in another document after the begin", [&two[..], &[moved]].concat(), red, blue),
         ("a color that is not remembered in another document", [&two[..], &[object_only]].concat(), red, blue),
+        ("a color undone and applied again in another document", [&two[..], &[undone]].concat(), green, blue),
         ("a color in another document after the begin", [&two[..], &[colored]].concat(), red, blue),
     ];
     for (name, commands, newest, absent) in rows {

@@ -2870,8 +2870,10 @@ impl Session {
         {
             self.paint = paint;
         }
-        // A cancel can still take back the paint of an undo group that is open in a batch.
-        let in_group = self.batch_stash.is_some() && !self.previewing && self.docs.iter().any(|st| st.undo_group.is_some());
+        // A cancel in a batch can still take back the paint that an open undo group applied.
+        let in_group = !self.previewing
+            && self.docs.iter().any(|st| st.undo_group.is_some())
+            && self.batch_stash.as_ref().is_some_and(|stash| stash.paint_outside_groups != self.pending_paint);
         if !in_group {
             self.remember_pending_paint();
         }
