@@ -1541,25 +1541,22 @@ impl DocState {
                 paint_docs.retain(|doc| *doc != uid);
             }
             if let Some(redo) = cleared_redo {
-                self.put_back_redo_of_dropped(redo, group_step.map(|_| from));
+                self.put_back_redo_of_dropped(redo, group_step.is_some());
             }
         }
     }
 
-    /// Puts back `redo`, the redo steps that a dropped batch step cleared. With the open undo group's own step at
-    /// `group_step`, that step clears them instead: a cancel of the group brings them back, unless Undo left other steps
-    /// that the group cleared.
-    fn put_back_redo_of_dropped(&mut self, redo: Arc<Vec<HistoryEntry>>, group_step: Option<usize>) {
-        let (Some(at), Some(group)) = (group_step, &mut self.undo_group) else {
+    /// Puts back `redo`, the redo steps that a dropped batch step cleared. When the open undo group has a step of its own,
+    /// to undo (`group_step`) or to redo, that step clears them instead, and a cancel of the group brings them back. They
+    /// stay cleared when Undo left other steps.
+    fn put_back_redo_of_dropped(&mut self, redo: Arc<Vec<HistoryEntry>>, group_step: bool) {
+        let undone = self.history.redo.iter().any(|e| e.group_redo);
+        let Some(group) = self.undo_group.as_mut().filter(|_| group_step || undone) else {
             self.history.put_back_redo(redo);
             return;
         };
-        if group.saved_redo().any(|e| !e.group_redo) {
-            return;
-        }
-        group.earlier_redo.extend(redo.iter().cloned());
-        if let Some(step) = self.history.undo.get_mut(at) {
-            step.cleared_redo.get_or_insert(redo);
+        if !group.saved_redo().chain(&self.history.redo).any(|e| !e.group_redo) {
+            group.earlier_redo.extend(Arc::unwrap_or_clone(redo));
         }
     }
 
