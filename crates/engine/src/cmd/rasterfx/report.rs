@@ -963,12 +963,13 @@ impl FlattenReport {
     }
 
     /// The objects with more turned images than staging makes ([`unturned_warning`]), each once for every
-    /// symbol instance that it was staged for, for [`super::LostImages`] to warn about.
+    /// symbol instance that it was staged for, for [`super::LostImages`] to warn about. An object of the
+    /// document and one of a placed file with the same id are both listed ([`ObjectLoss::own`]).
     pub fn take_unturned(&mut self) -> Vec<ObjectLoss> {
         let fallbacks = std::mem::take(&mut self.staging_fallbacks);
         let mut objects = self.settled(fallbacks);
         let mut seen = HashSet::new();
-        objects.retain(|object| seen.insert((object.art.clone(), object.id, object.instance)));
+        objects.retain(|object| seen.insert((object.art.clone(), object.id, object.instance, object.own)));
         objects
     }
 }
@@ -1352,6 +1353,7 @@ mod tests {
     #[test]
     fn baked_file_art_with_the_id_of_another_object_is_reported_under_the_placed_file() {
         use super::super::tests::placing;
+        use crate::cmd::fonts::PrintedObjects;
 
         let (mut doc, placed) = placing("engine-report-baked-file", 65, Document::new(100.0, 100.0), vec![]);
         doc.raster_effects_ppi = 300.0;
@@ -1394,6 +1396,17 @@ mod tests {
         let of_document: Vec<_> = report.staging_fallbacks.iter().map(|loss| (loss.id, loss.own)).collect();
         let in_masks = [(in_mask.id, true), (in_mask.id, true), (in_unbaked_mask.id, true)];
         assert_eq!(of_document, [&[(own.id, true), (own.id, false), (placed.id, false)][..], &in_masks].concat());
+
+        // Each of two objects with one id has the warning about turned images where it alone prints.
+        let lost = super::super::LostImages::take(&mut report, vectorcraft_render::decode_failures());
+        let printed = |ids: &[NodeId], in_file: &[NodeId]| PrintedObjects {
+            ids: ids.iter().copied().collect(),
+            in_files: HashMap::from([("placed".to_owned(), in_file.iter().copied().collect())]),
+            ..PrintedObjects::default()
+        };
+        assert_eq!(lost.unturned_from(&printed(&[own.id], &[])), unturned_warning(1), "the object of the document");
+        assert_eq!(lost.unturned_from(&printed(&[], &[own.id])), unturned_warning(1), "the object of the placed file");
+        assert_eq!(lost.unturned_from(&printed(&[], &[in_mask.id])), None, "an id that only an object of the document has");
 
         let warnings = report.warnings();
         let expected = [(own.id, "150.0"), (placed.id, "90.0"), (in_mask.id, "40.0"), (in_unbaked_mask.id, "50.0")];
