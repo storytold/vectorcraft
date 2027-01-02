@@ -1,7 +1,7 @@
 //! Convert to Symbol Set: a Repeater as a symbol set, a group of symbol instances that the
 //! symbolism tools change.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::Affine;
@@ -219,6 +219,8 @@ fn symbol_source(
         return Ok(source.clone());
     }
     let mut art = (**source).clone();
+    let mut mask_sources = vec![];
+    mark_masks(&mut art, &mut HashMap::new(), &mut mask_sources);
     threads::keep_shown_text(d, &mut art);
     let had = d.symbols.len();
     work.expand_nested(d, &mut art, LABEL)?;
@@ -227,7 +229,8 @@ fn symbol_source(
     if art.geometric_bounds().is_none() {
         return Ok(Arc::new(Node::group(NodeId(0), vec![])));
     }
-    masks.add(source, &art, work)?;
+    masks.add(&art, &mask_sources)?;
+    unmark_masks(&mut art, &mask_sources);
     link_masks(&mut art);
     // The instance is hidden or locked in place of the art, which other instances draw too.
     let (visible, locked) = (std::mem::replace(&mut art.visible, true), std::mem::replace(&mut art.locked, false));
@@ -263,65 +266,75 @@ struct MaskCopies {
 }
 
 impl MaskCopies {
-    /// Adds the masks in `art`, which `work` made of `source` by expanding the Repeats in it. An error when the
-    /// copies counted hold too many objects ([`check_mask_objects`]).
-    fn add(&mut self, source: &Node, art: &Node, work: &RepeatExpansion) -> Result<()> {
-        // The copies of a Repeat have masks of their own, which are found in `source` by the id of their root.
-        let expanded = holds_repeat(source, |_| true);
-        let mut sources: BTreeMap<NodeId, &Arc<Node>> = BTreeMap::new();
-        if expanded {
-            walk_with_masks_once(source, &mut HashSet::new(), &mut |n| {
-                if let Some(mask) = n.extras().mask.as_deref() {
-                    sources.entry(mask.art.id).or_insert(&mask.art);
-                }
-            });
-        }
-        let mut first = 0usize;
-        // The sizes of the masks whose id is not in `source`. The copies of a Repeat in an envelope have no ids.
-        let mut unnamed = vec![];
+    /// Adds the masks in `art`, whose marks ([`mark_masks`]) are places in `sources`. An error when the copies
+    /// counted hold too many objects ([`check_mask_objects`]).
+    fn add(&mut self, art: &Node, sources: &[Arc<Node>]) -> Result<()> {
+        // The copies of masks that objects in `art` still share, and below the other masks in it.
+        let mut copies = shared_mask_objects([art]);
+        let mut seen = HashSet::new();
         walk_with_masks_once(art, &mut HashSet::new(), &mut |n| {
-            let Some(mask) = n.extras().mask.as_deref() else { return };
-            let found = if expanded { sources.get(&work.mask_source(mask.art.id)).copied() } else { Some(&mask.art) };
-            let Some(found) = found else {
-                unnamed.push(mask.art.count());
-                return;
+            let Some(mask) = n.extras().mask.as_deref().filter(|mask| seen.insert(Arc::as_ptr(&mask.art))) else { return };
+            let mut size = 0usize;
+            mask.art.walk(&mut |_| size += 1);
+            let first = match marked_source(&mask.art, sources) {
+                Some(source) => self.first.insert(Arc::as_ptr(source), Arc::clone(source)).is_none(),
+                None => {
+                    self.largest_other = self.largest_other.max(size);
+                    false
+                }
             };
-            self.first.entry(Arc::as_ptr(found)).or_insert_with(|| {
-                first = first.saturating_add(mask.art.count());
-                found.clone()
-            });
+            if !first {
+                copies = copies.saturating_add(size);
+            }
         });
-        if !unnamed.is_empty() {
-            first = first.saturating_add(self.add_by_size(&sources, unnamed));
-        }
-        let all = art.count_with_masks().saturating_sub(art.count());
-        self.objects = self.objects.saturating_add(all.saturating_sub(first));
+        self.objects = self.objects.saturating_add(copies);
         check_mask_objects(self.objects.saturating_sub(self.largest_other))
     }
+}
 
-    /// Adds masks of the sizes `unnamed`, each as a copy of a mask in `sources` of the same size, and gives how
-    /// many objects those hold that are the first copy of their mask.
-    fn add_by_size(&mut self, sources: &BTreeMap<NodeId, &Arc<Node>>, unnamed: Vec<usize>) -> usize {
-        // The masks of each size that no symbol has yet.
-        let mut left: HashMap<usize, Vec<&Arc<Node>>> = HashMap::new();
-        for source in sources.values().copied() {
-            let same_size = left.entry(source.count()).or_default();
-            if !self.first.contains_key(&Arc::as_ptr(source)) {
-                same_size.push(source);
+/// The start of the name that [`mark_masks`] gives.
+const MASK_MARK: &str = "\0mask ";
+
+/// Adds the art of each opacity mask in `n` to `sources`, and names the root of the art in `n` after its place
+/// there. The name stays on each copy that a Repeat or an envelope makes of the art, where the id changes. `marked`
+/// has the named art by the address of its source, so objects that share a mask still do.
+fn mark_masks(n: &mut Node, marked: &mut HashMap<*const Node, Arc<Node>>, sources: &mut Vec<Arc<Node>>) {
+    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+        let source = Arc::clone(&mask.art);
+        mask.art = match marked.get(&Arc::as_ptr(&source)) {
+            Some(art) => Arc::clone(art),
+            None => {
+                let mut art = Node::clone(&source);
+                art.name = Some(format!("{MASK_MARK}{}", sources.len()));
+                sources.push(Arc::clone(&source));
+                mark_masks(&mut art, marked, sources);
+                let art = Arc::new(art);
+                marked.insert(Arc::as_ptr(&source), Arc::clone(&art));
+                art
             }
-        }
-        let mut first = 0usize;
-        for size in unnamed {
-            let Some(same_size) = left.get_mut(&size) else {
-                self.largest_other = self.largest_other.max(size);
-                continue;
-            };
-            if let Some(source) = same_size.pop() {
-                first = first.saturating_add(size);
-                self.first.insert(Arc::as_ptr(source), Arc::clone(source));
-            }
-        }
-        first
+        };
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        mark_masks(Arc::make_mut(child), marked, sources);
+    }
+}
+
+/// The mask art in `sources` that [`mark_masks`] named `n` after.
+fn marked_source<'a>(n: &Node, sources: &'a [Arc<Node>]) -> Option<&'a Arc<Node>> {
+    let place = n.name.as_deref()?.strip_prefix(MASK_MARK)?;
+    sources.get(place.parse::<usize>().ok()?)
+}
+
+/// Gives the art that [`mark_masks`] named, in `n` and its opacity masks, the name it has in `sources`.
+fn unmark_masks(n: &mut Node, sources: &[Arc<Node>]) {
+    if let Some(source) = marked_source(n, sources) {
+        n.name = source.name.clone();
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+        unmark_masks(Arc::make_mut(&mut mask.art), sources);
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        unmark_masks(Arc::make_mut(child), sources);
     }
 }
 

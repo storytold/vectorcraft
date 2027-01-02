@@ -444,6 +444,34 @@ fn the_masks_of_a_nested_repeater_without_copies_do_not_count() {
     assert_eq!(symbol.art.count_with_masks(), symbol.art.count(), "no mask is in the symbol");
 }
 
+/// Ruler guides in the art of a shared opacity mask count for the limit, because each copy of the mask in the symbol has them.
+#[test]
+fn guides_in_a_shared_opacity_mask_count() {
+    for over in [0, 1] {
+        let mut s = session();
+        let tile = rect(&mut s, 0.0, 0.0, 10.0, 8.0);
+        let outer = repeater_of(&mut s, &[tile], (100.0, 100.0));
+        let shape = node(&s, outer).children().unwrap()[0].id;
+        s.edit("Shared Mask", |d, _| {
+            let guide = NodeKind::RulerGuide { vertical: true, pos: 2.0, angle: 0.0, artboard: None };
+            let guides = (0..999 + over).map(|_| Arc::new(Node::new(d.alloc_id(), guide.clone()))).collect();
+            let mask = OpacityMask::new(Node::group(d.alloc_id(), guides), true);
+            let tile = d.node(shape).unwrap().clone().with_mask(Some(Box::new(mask)));
+            let children = (0..251).map(|_| Arc::new(Node { id: d.alloc_id(), ..tile.clone() })).collect();
+            *d.node_mut(shape).unwrap() = Node::group(shape, children);
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [outer.0]})).unwrap();
+        if over == 0 {
+            convert(&mut s);
+            assert_eq!(s.doc().unwrap().doc.symbols.len(), 1);
+        } else {
+            refused_without_a_change(&mut s, "opacity mask for these objects would hold too many objects");
+        }
+    }
+}
+
 /// An unlinked opacity mask of a shape goes with each copy, as it does in the Repeater.
 #[test]
 fn unlinked_masks_go_with_the_copies() {
