@@ -623,9 +623,21 @@ fn newer_color(color: Color, name: Option<&str>, tint: f32, doc: &Document) -> O
     doc.ink_color(name?).map(|ink| ink.tinted(tint)).filter(|c| *c != color)
 }
 
-/// The colors of the gradient stops an effect was given that print a spot ink with process plates, by [`mix_key`]; `None`
-/// where stops of the same inks have different colors.
-type GivenMixes<'a> = HashMap<(&'a str, [u32; 5]), Option<Color>>;
+/// The colors of the gradient stops an effect was given that print a spot ink with process plates, by [`mix_key`] and then
+/// by [`color_key`].
+type GivenMixes<'a> = HashMap<(&'a str, [u32; 5]), HashMap<[i64; 5], Color>>;
+
+/// The color model of `color` and its components in steps of 1/10,000, since a plug-in's JSON reader may keep fewer digits.
+fn color_key(color: Color) -> [i64; 5] {
+    let (model, parts) = match color {
+        Color::Rgb { r, g, b } => (0, [r, g, b, 0.0]),
+        Color::Cmyk { c, m, y, k } => (1, [c, m, y, k]),
+        Color::Gray { k } => (2, [k, 0.0, 0.0, 0.0]),
+        Color::Lab { l, a, b } => (3, [l, a, b, 0.0]),
+    };
+    let [a, b, c, d] = parts.map(|v| (v * 10_000.0).round() as i64);
+    [model, a, b, c, d]
+}
 
 /// The ink that stop `s` prints with process plates, with its tint and the plates in steps of 1/10,000, since a plug-in's
 /// JSON reader may keep fewer digits; `None` for a stop without plates or a link.
@@ -641,10 +653,7 @@ fn given_mixes(appearance: Option<&Appearance>) -> GivenMixes<'_> {
         let Paint::Gradient(g) = p else { continue };
         for s in &g.gradient.stops {
             if let Some(key) = mix_key(s) {
-                let color = mixes.entry(key).or_insert(Some(s.color));
-                if *color != Some(s.color) {
-                    *color = None;
-                }
+                mixes.entry(key).or_default().entry(color_key(s.color)).or_insert(s.color);
             }
         }
     }
@@ -652,12 +661,14 @@ fn given_mixes(appearance: Option<&Appearance>) -> GivenMixes<'_> {
 }
 
 /// [`newer_color`] of gradient stop `s`. The color of a stop that prints a spot ink with process plates is how they look
-/// together: the one of a stop of the same inks in `given`, or else the color of its mix
-/// ([`vectorcraft_doc::inks::mixed_stop_color`]).
+/// together: the one that every stop of the same inks in `given` has, or that of the given stop whose color `s` has when
+/// they differ, or else the color of its mix ([`vectorcraft_doc::inks::mixed_stop_color`]).
 fn newer_stop_color(s: &GradientStop, doc: &Document, given: &GivenMixes) -> Option<Color> {
     let Some(plates) = s.plates else { return newer_color(s.color, s.swatch.as_deref(), s.tint, doc) };
-    let color = match given.get(&mix_key(s)?) {
-        Some(color) => *color,
+    let same_inks = given.get(&mix_key(s)?);
+    let only = same_inks.filter(|colors| colors.len() == 1).and_then(|colors| colors.values().next());
+    let color = match only.or_else(|| same_inks?.get(&color_key(s.color))) {
+        Some(color) => Some(*color),
         None => {
             let cms = vectorcraft_color::cms::active();
             vectorcraft_doc::inks::mixed_stop_color(doc, &cms, s.swatch.as_deref()?, s.tint, plates, cms.settings().intent)

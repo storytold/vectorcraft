@@ -1072,7 +1072,9 @@ geometry, fill rule, reference box and the paints the effect is given: a plug-in
 changes. Failures are cached too. The swatches and patterns a painted result names are checked against the document
 each time it is drawn, and a paint linked to a global swatch is drawn in that swatch's current color at its own tint.
 A gradient stop with process `plates` is drawn in the color of the spot ink and the plates together. When the effect was
-given a stop with the same swatch, tint and plates, the returned stop is drawn in that stop's color.
+given a stop with the same swatch, tint and plates, the returned stop is drawn in that stop's color. When it was given
+several such stops in different colors, the returned stop keeps its color if one of them has it, and is otherwise drawn
+in the color of the ink and the plates together.
 
 #### Grants file integrity
 

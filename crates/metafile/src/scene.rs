@@ -318,7 +318,8 @@ fn gradient_pixels(mode: ColorMode, g: &Gradient, shown: &Gradient, geom: Gradie
     let gray_black = |color| matches!(color, Color::Gray { k } if k >= 1.0);
     let has_gray_black = mode == ColorMode::Cmyk && g.stops.iter().any(|stop| gray_black(stop.color));
     let original = has_gray_black.then(|| g.sampler_keep_model());
-    let last = g.stops.last();
+    // The last stop shows past the offsets of all the stops before it, which can lie after its own.
+    let last = g.stops.split_last().map(|(stop, before)| (stop, before.iter().map(|s| s.offset).fold(f32::NEG_INFINITY, f32::max)));
     let (cw, ch) = (area.width() / f64::from(cols), area.height() / f64::from(rows));
     (0..usize::from(rows) * usize::from(cols))
         .flat_map(|i| {
@@ -329,7 +330,7 @@ fn gradient_pixels(mode: ColorMode, g: &Gradient, shown: &Gradient, geom: Gradie
             let (color, opacity) = sample(t);
             if original.as_ref().is_some_and(|sample| {
                 // Mixing two models can lose the last stop's Gray even at its exact offset.
-                let color = last.filter(|stop| t >= stop.offset).map_or_else(|| sample(t).0, |stop| stop.color);
+                let color = last.filter(|(stop, before)| t >= stop.offset && t > *before).map_or_else(|| sample(t).0, |(stop, _)| stop.color);
                 gray_black(color)
             }) {
                 return [0, 0, 0, q(opacity)];

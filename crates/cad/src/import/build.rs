@@ -1240,8 +1240,8 @@ impl<'d, 'a> Build<'d, 'a> {
         match &it.geom {
             Geom::Path { bp, .. } | Geom::Shaded { bp, .. } => super::curve::bounds(bp),
             Geom::Text(t) => {
-                let lines = t.text.lines().count().max(1) as f64;
-                let longest = t.text.lines().map(|l| l.chars().count()).max().unwrap_or(0) as f64;
+                let lines = t.text.split('\n').count() as f64;
+                let longest = t.text.split('\n').map(|l| l.chars().count()).max().unwrap_or(0) as f64;
                 let natural = longest * t.height * 0.9 * t.width;
                 // Fit and aligned text run their span; aligned text's height scales with it.
                 let k = t.span.and_then(|sp| sp.scale(natural)).unwrap_or(1.0);

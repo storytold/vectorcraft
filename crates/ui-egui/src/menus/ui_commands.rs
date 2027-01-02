@@ -2716,7 +2716,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "print.printerSetup",
         "Printer Setup…",
         "",
-        "{printer?} open the system's settings of the printer (the Print dialog's Setup…; desktop). Windows shows the driver's own dialog, and this session's jobs on that printer use its settings (not directPdf jobs) → {width?, height? (points; the upright paper, when one of another size was chosen there), custom? (true when that paper is a custom size), landscape? (when the orientation was changed there)}, or null when neither changed and on macOS and Linux; a paper the driver gives no size for is left out; the Print dialog's Setup… sets its Size (not while a PPD supplies the paper sizes) and Orientation to them",
+        "{printer?} open the system's settings of the printer (the Print dialog's Setup…; desktop). Windows shows the driver's own dialog, and this session's jobs on that printer use its settings (not directPdf jobs) → {width?, height? (points; the upright paper, when one of another size was chosen there), custom? (true when that paper is a custom size), landscape? (when the orientation was changed there)}, or null when neither changed and on macOS and Linux; a paper the driver gives no size for is left out; the Print dialog's Setup… sets its Size (not while a PPD supplies the paper sizes, and not to a custom size with a side under 3 or over 14,400 pt) and Orientation to them",
     ),
     (
         "ui.printPresetsDialog",

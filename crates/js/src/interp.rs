@@ -1969,6 +1969,8 @@ impl Interp {
             self.set_resolved(r, &name, v)?;
             return self.pop().map(drop);
         };
+        // Read before the setter runs, which can put a data property in the accessor's place.
+        let accessor = matches!(self.lookup_for_set(holder, &name)?, SetLookup::Found(Prop::Accessor { .. }));
         let object = self.object_mut(holder)?;
         if object.extensible
             && let Some(Prop::Data { value, flags }) = object.props.get_mut(&name)
@@ -1976,10 +1978,9 @@ impl Interp {
         {
             *value = v;
         } else {
-            let accessor = matches!(object.props.get(&name), Some(Prop::Accessor { .. }));
             self.set_resolved(r, &name, v)?;
             // Only writable own data properties become constants. An array's length is outside
-            // the property map, and an accessor keeps what its setter leaves.
+            // the property map, and an own or inherited accessor keeps what its setter leaves.
             if !accessor
                 && let Some(Prop::Data { flags, .. }) = self.object_mut(holder)?.props.get_mut(&name)
                 && *flags & WRITABLE != 0

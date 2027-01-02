@@ -91,7 +91,7 @@ fn unicode_escape(after: &str) -> Option<(char, usize)> {
 
 /// `\U+XXXX` Unicode escapes (how files before DXF 2007 hold characters outside their code page)
 /// and caret escapes: `^ ` is a caret and `^I` a tab. Multiline text keeps `^J` and decoded
-/// line feeds as paragraph breaks. Other control characters are dropped. In multiline text,
+/// line feeds, after a caret or not, as paragraph breaks. Other control characters are dropped. In multiline text,
 /// `\\` is kept so that a `U+` after it stays literal, and the `^` in a stacked fraction
 /// `\Snum^den;` is left for the caller.
 fn escapes(s: &str, mtext: bool) -> String {
@@ -127,7 +127,7 @@ fn escapes(s: &str, mtext: bool) -> String {
             match next {
                 ' ' => out.push('^'),
                 'I' => out.push('\t'),
-                'J' if mtext => out.push('\n'),
+                'J' | '\n' if mtext => out.push('\n'),
                 _ => {}
             }
             rest = after.get(next.len_utf8()..).unwrap_or("");
@@ -209,6 +209,9 @@ mod tests {
     fn multiline_text_keeps_a_predecoded_line_feed() {
         assert_eq!(mtext("First\nSecond").0, "First\nSecond");
         assert_eq!(plain("First\nSecond"), "FirstSecond");
+        // A caret before the line feed is dropped alone.
+        assert_eq!(mtext("First^\nSecond").0, "First\nSecond");
+        assert_eq!(plain("First^\nSecond"), "FirstSecond");
     }
 
     #[test]

@@ -978,7 +978,9 @@ impl Brush {
     /// kept within their ranges ([`Brush::sanitize`]). A Hue Shift colorization without a `key`
     /// takes the color the art's fills and strokes use most (the first of [`art_colors`]), or
     /// black when they use no solid color. A brush keeps each clipping path first in its clip, so
-    /// clipping marks on other members of its art come off ([`Node::tidy_clipping_marks`]).
+    /// clipping marks on other members of its art come off ([`Node::tidy_clipping_marks`]). Settings
+    /// that the art of a refused definition loses are not counted
+    /// ([`vectorcraft_doc::lost::counting_if_read`]).
     pub fn from_json(mut v: serde_json::Value) -> Result<Brush, serde_json::Error> {
         let keyless = v.get("colorization").is_some_and(|c| {
             c.get("method").and_then(serde_json::Value::as_str) == Some("hueShift") && c.get("key").is_none_or(serde_json::Value::is_null)
@@ -996,7 +998,7 @@ impl Brush {
                 c.insert("key".into(), serde_json::to_value(key)?);
             }
         }
-        let mut b = Brush::from_value(v)?;
+        let mut b = vectorcraft_doc::lost::counting_if_read(|| Brush::from_value(v))?;
         b.sanitize();
         b.art_mut().into_iter().for_each(Node::tidy_clipping_marks);
         Ok(b)
