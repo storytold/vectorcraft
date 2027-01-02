@@ -199,13 +199,13 @@ fn a_flyout_over_another_group_of_the_column_stays_open() {
 
 /// The room of a group is the part of its column from its own header to the next group's, whichever of its tabs names it.
 /// The last group reaches the bottom of the column, and a group scrolled out of the column has no room. The divider above a
-/// group whose tabs are hidden stands in for its header.
+/// group whose tabs are hidden, or the header of a minimized group above it, stands in for its header.
 #[test]
 fn a_group_takes_its_part_of_the_column() {
     let names = |panels: &[&str]| panels.iter().map(|panel| (*panel).to_owned()).collect::<Vec<_>>();
     let groups = [["a", "b"].as_slice(), &["c"], &["d"], &["e"]].map(|panels| Group::new(names(panels), 0));
-    let root = Node::dock(DockEdge::Start, vec![Column::new(groups.to_vec())]);
-    let layout = Layout::new(Some(root), Vec::new());
+    let layout_with = |groups: Vec<Group<String>>| Layout::new(Some(Node::dock(DockEdge::Start, vec![Column::new(groups)])), Vec::new());
+    let layout = layout_with(groups.to_vec());
     let column = Rect::from_min_max(pos2(10.0, 50.0), pos2(210.0, 650.0));
     let columns = [("a".to_owned(), column)];
     let source = |kind: SourceKind<String>, top: f32| {
@@ -237,6 +237,12 @@ fn a_group_takes_its_part_of_the_column() {
     let room = |panel: &str| group_rect_in(&layout, &columns, &hidden_tabs, panel);
     assert_eq!(room("a"), part(54.0, 250.0), "above a group with hidden tabs");
     assert_eq!(room("c"), part(250.0, 450.0), "with hidden tabs");
+
+    let mut folded = groups.to_vec();
+    folded[1].minimized = true;
+    let sources = [source(SourceKind::Tab("a".to_owned()), 54.0), source(SourceKind::Tab("c".to_owned()), 250.0)];
+    let room = group_rect_in(&layout_with(folded), &columns, &sources, "d");
+    assert_eq!(room, part(270.0, 650.0), "with hidden tabs, under a minimized group");
 }
 
 /// A reset of the workspace opens the flyout that the workspace was saved with. The flyout stays open also when a command
