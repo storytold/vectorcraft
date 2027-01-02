@@ -916,10 +916,11 @@ impl TransformTool {
     /// Whether the kept post-release bounding box belongs to the current selection (objects, anchors and guides).
     fn shown_box_matches(&self, cx: &ToolContext) -> bool {
         self.shown_box.as_ref().is_some_and(|shown| {
-            !box_ids(cx).is_empty()
-                && shown.objects == cx.selection.objects
+            shown.objects == cx.selection.objects
                 && shown.anchors == cx.selection.anchors
                 && shown.guides == cx.selection.guides
+                && cx.selection.symbol_part.is_none()
+                && cx.selection.objects.iter().any(|&id| cx.doc.node(id).is_some_and(|n| !n.is_layer()))
         })
     }
 
@@ -1324,7 +1325,7 @@ impl Tool for TransformTool {
                 o.extend(target_overlays(r, cx.tol(8.0)));
             }
             if !self.drag.is_some_and(|d| d.transforming()) && self.shown_box_matches(cx) {
-                o.extend(crate::select::shown_box(cx).map(box_overlays).unwrap_or_default());
+                o.extend(cx.show_bbox.then(|| crate::select::selection_box(cx)).flatten().map(box_overlays).unwrap_or_default());
             }
         }
         o.extend(self.hover.iter().cloned());
@@ -4364,5 +4365,40 @@ mod tests {
         t.shown_box = Some(ShownBox { objects: vec![id], anchors: BTreeMap::new(), guides: vec![] });
         t.deactivate(&after_cx);
         assert!(t.overlays(&after_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "deactivate hides the box");
+    }
+
+    /// A `B`-toggle Rotate drag performed while an anchor is selected keeps drawing the bounding
+    /// box after release (`select::selection_box`, since `select::shown_box` hides it for anchors).
+    #[test]
+    fn a_box_only_drag_with_an_anchor_selected_keeps_showing_the_box_after_release() {
+        let (mut d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        s.anchors.insert(id, [(0, 0)].into());
+        let p = paint();
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        let turned = {
+            let cx = cx(&d, &s, &p);
+            t.pointer(&cx, &ev(PointerKind::Down, 250.0, 150.0));
+            t.pointer(&cx, &ev(PointerKind::Drag, 200.0, 200.0));
+            let turned = box_turn(&t.key(&cx, B, Mods::default()));
+            let up = t.pointer(&cx, &ev(PointerKind::Up, 200.0, 200.0));
+            assert!(matches!(up.last(), Some(Action::Commit)), "{up:?}");
+            turned
+        };
+        d.node_mut(id).unwrap().bbox_angle = craft_geom::normalize_deg(turned);
+
+        let after_cx = cx(&d, &s, &p);
+        assert!(crate::select::shown_box(&after_cx).is_none());
+        let expected = crate::select::selection_box(&after_cx).unwrap();
+        let shown = t.overlays(&after_cx);
+        let outline = shown
+            .iter()
+            .find_map(|o| match o {
+                Overlay::Path { path, dashed: true, .. } => Some(path),
+                _ => None,
+            })
+            .expect("the turned bounding box stays visible after release with an anchor selected");
+        assert_eq!(outline.elements()[0], craft_geom::PathEl::MoveTo(expected.corners()[0]));
     }
 }
