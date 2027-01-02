@@ -9,7 +9,7 @@ use serde_json::Value;
 use vectorcraft_doc::{Document, NodeKind};
 use vectorcraft_pdf::{PreviewMarkJob, PreviewMarks, PrintImage};
 
-use super::{ART_PX, ArtKey, CopyGrid, DRect, Open, VectorcraftApp, egui_rect};
+use super::{ART_PX, CopyGrid, DRect, MadeArt, Open, VectorcraftApp, egui_rect};
 use crate::print::{PPD_RETRY, PpdInstant, PpdStamp, ppd_retry_due};
 
 pub(super) struct MarkedTexture {
@@ -278,7 +278,7 @@ pub(super) struct Picture {
     layout: Value,
     ppd: Option<PpdStamp>,
     sheet: usize,
-    art_key: Option<ArtKey>,
+    art_key: Option<MadeArt>,
     job: Option<Arc<PreviewMarkJob>>,
     result: Result<Option<MarkedTexture>, PpdInstant>,
 }
@@ -288,12 +288,15 @@ pub(super) fn failed(open: &Open) -> bool {
     open.marked.as_ref().is_some_and(|cached| cached.result.is_err())
 }
 
+/// Returns the sheet preview with print marks when it is available. The `MadeArt` key identifies
+/// the artwork and its retry generation. A key of `None` prevents reuse of the prior artwork texture
+/// when composing the sheet.
 pub(super) fn picture<'a>(
     app: &VectorcraftApp,
     open: &'a mut Open,
     layout: &Value,
     sheet: (usize, Vec2),
-    (rect, grid, art_key): (Rect, Option<&CopyGrid>, Option<&ArtKey>),
+    (rect, grid, art_key): (Rect, Option<&CopyGrid>, Option<&MadeArt>),
     clock: impl Fn() -> PpdInstant,
     art: impl FnOnce(&Document) -> ColorImage,
 ) -> Option<&'a MarkedTexture> {

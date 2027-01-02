@@ -385,7 +385,8 @@ impl Lists {
     /// The design's document, art and the revision of that document's picture of it.
     fn art(&self, key: &DesignKey) -> Option<(Arc<Document>, Arc<Node>, Revision)> {
         let (doc, revision) = match &key.library {
-            None => (&self.doc, Revision::new(self.doc_revision)),
+            // Two documents can be at one revision.
+            None => (&self.doc, Revision::of(&(self.drawing.0, self.doc_revision))),
             Some(id) => {
                 let lib = self.lib_docs.iter().find(|l| &l.id == id)?;
                 (&lib.doc, Revision::new(lib.generation))
@@ -662,17 +663,21 @@ fn column_options(ui: &mut egui::Ui, options: &mut ColumnOptions) {
     });
 }
 
-/// The design `key` drawn in the preview's square, or an empty square without one.
+/// The design `key` drawn in the preview's square, or an empty square without one. A picture without a CMYK image, for
+/// want of memory for its inks, is made again while it is shown ([`crate::ink_retry`]).
 fn preview(ui: &mut egui::Ui, lists: &Lists, key: Option<&DesignKey>) {
     let shown = key.and_then(|key| lists.art(key));
     let trim = vectorcraft_render::effects::stroke::trim_key();
     let revision = shown.as_ref().map(|(.., revision)| picture_revision(*revision, trim)).unwrap_or_default();
-    let image = || {
+    let (ctx, id) = (ui.ctx().clone(), Revision::of(&key).get());
+    let kept = crate::ink_retry::KeptPicture::new(&ctx, "graph-design", (id, revision));
+    let draw = || {
         shown
             .as_ref()
             .map_or_else(blank, |(doc, art, _)| vectorcraft_render::effects::stroke::with_trim_inner_lobes(trim & 1 != 0, || thumbnail(doc, art)))
     };
-    Picture::new("", Revision::of(&key).get(), image).revision(revision).extent(PictureSize::Sample(ThumbSize::Large)).show(ui);
+    let image = || kept.draw(draw);
+    Picture::new("", id, image).revision(kept.revision(revision)).extent(PictureSize::Sample(ThumbSize::Large)).show(ui);
 }
 
 /// The version of a design's picture now, from the revision of its document and the stroke trimming key.
@@ -942,6 +947,72 @@ mod tests {
         let image = super::thumbnail(doc, &design.art);
         assert_eq!(image.size, [super::PREVIEW_PX as usize; 2], "the preview's size");
         crate::canvas::assert_handed_over(&image, "the design's preview");
+    }
+
+    /// A design's preview that lacks a CMYK image, for want of memory for its inks, is made again while the dialog shows
+    /// it, and stays once it has the image.
+    #[test]
+    fn a_designs_preview_without_an_image_is_made_again() {
+        use std::sync::Arc;
+
+        use crate::tests::panel_harness::Panel;
+        use vectorcraft_doc::cmyk::with_image_room;
+
+        let (mut app, _) = app_with_design();
+        let st = app.session.active_mut().unwrap();
+        let doc = Arc::make_mut(&mut st.doc);
+        let id = doc.alloc_id();
+        let photo = crate::testing::cmyk_photo(doc, id, [0, 193, 47, 89]);
+        doc.graph_designs.first_mut().expect("the new design").art = Arc::new(photo);
+        st.revision += 1;
+        let mut panel = Panel::new(crate::testing::windowed(app), crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 700.0));
+        // The pictures made `waits` waits after the last ones.
+        let pictures = |panel: &mut Panel, waits: f64| {
+            panel.advance(waits * (crate::canvas::INKS_RETRY_SECS + 0.1));
+            panel.uploaded_pictures([super::PREVIEW_PX as usize; 2])
+        };
+        let without = with_image_room(1, || {
+            super::open_design(&mut panel.app()).unwrap();
+            let first = pictures(&mut panel, 0.0);
+            assert!(!first.is_empty(), "the preview is drawn");
+            assert_eq!(pictures(&mut panel, 0.0).len(), 0, "and kept");
+            assert!(!pictures(&mut panel, 1.0).is_empty(), "it is made again without the image");
+            first
+        });
+        let with = pictures(&mut panel, 1.0);
+        assert!(with.iter().any(|picture| !without.contains(picture)), "it is made again with the image");
+        assert_eq!(pictures(&mut panel, 1.0).len(), 0, "which stays");
+    }
+
+    /// Two documents at one revision can each have a design of the same name. The preview shows the active document's.
+    #[test]
+    fn each_documents_design_shows_its_own_art() {
+        use crate::tests::panel_harness::Panel;
+
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        for color in ["#ff0000", "#0000ff"] {
+            app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+            let square = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 10, "height": 10})).unwrap()["id"].clone();
+            app.run("paint.setFill", json!({"color": color, "ids": [square]})).unwrap();
+            app.run("select.set", json!({"ids": [square]})).unwrap();
+            app.run("graph.design", json!({"new": true})).unwrap();
+            app.session.active_mut().unwrap().revision = 100;
+        }
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 700.0));
+        let side = super::PREVIEW_PX as usize;
+        // Whether the middle of the preview is red, and whether it is blue.
+        let middles = [0, 1].map(|index| {
+            panel.app().run("document.activate", json!({"index": index})).unwrap();
+            super::open_design(&mut panel.app()).unwrap();
+            let pictures = panel.uploaded_pictures([side; 2]);
+            let middle = pictures.last().expect("the preview is drawn").pixels[side / 2 * side + side / 2];
+            let (dialogs, ctx) = (panel.app().dialogs().unwrap(), panel.ctx().clone());
+            dialogs.with(|host| host.cancel::<GraphDesignDialog>(&ctx));
+            (middle.r() > 150, middle.b() > 150)
+        });
+        assert_eq!(middles, [(true, false), (false, true)]);
     }
 
     /// A design's preview shows pure CMYK black as the canvas does.

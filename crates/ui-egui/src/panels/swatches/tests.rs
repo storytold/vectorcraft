@@ -2460,7 +2460,7 @@ fn the_panel_renders_a_pattern_swatch_again_after_its_gradients_spot_ink_changes
 
 /// A pattern swatch's cache key follows the swatches a gradient links to, in the pattern's own art and in a pattern or
 /// symbol the art shows, and the definitions of those. A pattern that uses none of them keeps its key, and what the art
-/// uses is worked out once for a document version.
+/// uses is worked out once for a document version, with one pass over the swatches for all its patterns.
 #[test]
 fn a_pattern_swatch_is_keyed_by_what_its_art_uses() {
     use crate::tests::panel_harness::duotone;
@@ -2509,6 +2509,9 @@ fn a_pattern_swatch_is_keyed_by_what_its_art_uses() {
     assert_eq!(changed(&resized), ["Badges"], "a symbol's natural size");
 
     let mut version = Arc::new(d);
+    let passes = vectorcraft_doc::swatches::swatch_passes();
+    let keys = ["Fade", "Nested", "Badges"].map(|name| pattern_key(&version, &cms, name, 24).expect("a key").0);
+    assert_eq!(vectorcraft_doc::swatches::swatch_passes() - passes, 1, "one pass over the swatches serves {keys:?}");
     let uses = |d: &Arc<Document>| pattern_key(d, &cms, "Fade", 24).expect("a key").1;
     let first = uses(&version);
     assert!(Arc::ptr_eq(&first, &uses(&version)), "worked out once for the version");

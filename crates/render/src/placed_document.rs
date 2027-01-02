@@ -20,7 +20,10 @@
 //! says whether any is coming, so the screen can draw again where those files show
 //! ([`crate::placed_area`]). Bitmaps drawn since a frame began are not dropped to make room for
 //! the ones it asks for, up to [`MAX_BYTES`], and a bitmap that can't be made is not asked for
-//! again. Past [`MAX_SIDE`] pixels, past [`MAX_BYTES`], and in outline, proofing and ink frames,
+//! again. When the images being painted left no room for the saved preview it is scaled from, or for
+//! an image in the file it is drawn from, it is made again once a frame finds more room, and a frame
+//! looks every [`ROOM_PAUSE`]. One without an image is also made again once a frame finds that image's
+//! pixels decoded for another draw. Past [`MAX_SIDE`] pixels, past [`MAX_BYTES`], and in outline, proofing and ink frames,
 //! it is drawn exactly. So is a file that was read and whose blend modes reach the art below it, or
 //! whose art draws past the bounds the placed document is cropped to ([`painted_past_crop`]), up to
 //! [`MOST_EXACT_OBJECTS`] objects ([`draws_past_bitmap`]): its bitmap shows until it is read. An
@@ -65,6 +68,7 @@ use crate::contour::ContourCounts;
 use crate::effects::any_placed_document;
 use crate::effects::stroke::{trim_key, trims_inner_lobes, with_trim_inner_lobes};
 use crate::ink::Ink;
+use crate::paint::{LeftOut, Undecoded};
 use crate::{Frame, RenderOptions, Renderer};
 
 /// The longest side of a cached bitmap (pixels); larger steps draw exactly.
@@ -323,8 +327,9 @@ type Images = (bool, (bool, bool), bool, bool);
 /// preview reads none of these. It records whether it stands in for a file that could not be read
 /// ([`Bitmaps::keep_drawn`]) and becomes out of date when its read pause ends. A bitmap drawn
 /// without an image for want of memory for its inks is never up to date, so the image is drawn once
-/// there is memory.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// there is memory. One without an image for want of room for its pixels is out of date once there is
+/// more room than there was, or the shared store has them.
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Inputs {
     plugins: Option<u64>,
     fonts: Option<u64>,
@@ -341,6 +346,10 @@ struct Inputs {
     /// Drawn without a CMYK image, for want of memory for its inks
     /// ([`DecodeFailures::no_memory_for_inks`](crate::DecodeFailures::no_memory_for_inks)).
     no_inks: bool,
+    /// What there was for the images it was drawn without for want of room
+    /// ([`DecodeFailures::left_out`](crate::DecodeFailures::left_out)), or for the saved preview that was to
+    /// take its place ([`Bitmaps::keep_drawn`]).
+    no_room: Option<LeftOut>,
     /// Drawn from art that holds objects that can place images ([`ReadDocument::holds_image_places`]).
     image_places: bool,
     /// The contour gradients in the pixels that were not drawn at their resolution.
@@ -351,9 +360,16 @@ struct Inputs {
 }
 
 impl Inputs {
-    /// Are the recorded inputs current, and was there memory for the inks of the images?
-    fn current(self) -> bool {
+    /// Whether the bitmap lacks an image for want of room, or of memory for its inks.
+    fn lacks_image(&self) -> bool {
+        self.no_inks || self.no_room.is_some()
+    }
+
+    /// Are the recorded inputs current, was there memory for the inks of the images, and may none of
+    /// those left out for want of room be drawn now?
+    fn current(&self) -> bool {
         !self.no_inks
+            && self.no_room.as_ref().is_none_or(|left_out| !left_out.has_more_room())
             && self.plugins.is_none_or(|r| r == crate::effects::plugin_revision())
             && self.fonts.is_none_or(|g| g == vectorcraft_text::shared_layout_inputs())
             && self.trim.is_none_or(|g| g == trim_key())
@@ -390,6 +406,9 @@ static IDLE: Condvar = Condvar::new();
 /// Bitmaps that could not be made (neither the file nor a preview could be read): not asked for
 /// again.
 static FAILED: LazyLock<Mutex<HashSet<BitmapKey>>> = LazyLock::new(Default::default);
+/// Bitmaps that nothing could be made for since there was no room for the saved preview, each with what
+/// there was for it and when it is asked for again though there is no more room ([`waits_for_room`]).
+static REFUSED: LazyLock<Mutex<HashMap<BitmapKey, (LeftOut, u64)>>> = LazyLock::new(Default::default);
 /// Bitmaps made but not kept, past [`MAX_BYTES`]: their files draw exactly at those zoom steps.
 static UNKEPT: LazyLock<Mutex<HashSet<BitmapKey>>> = LazyLock::new(Default::default);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -429,6 +448,8 @@ pub(crate) fn make_here_for(key: &str) {
 thread_local! {
     /// Called once after a bitmap's inputs are stamped and its art is drawn on this thread.
     static AFTER_DRAW: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    /// Gets the next job scheduled on this thread, which no worker takes then.
+    static TAKE_JOB: Cell<Option<std::sync::mpsc::Sender<Job>>> = const { Cell::new(None) };
 }
 
 /// Call `f` once after the next bitmap's art is drawn on this thread.
@@ -547,7 +568,7 @@ pub(crate) fn mark_draft_sensitive(key: &str) {
 /// `object`'s file (`blob`) as a bitmap of `step` device pixels per point, made here and now.
 #[cfg(test)]
 pub(crate) fn bitmap(object: &PlacedDocument, blob: &ImageBlob, step: f64, mark_undecoded_images: bool) -> Option<Pixmap> {
-    make(&mut Renderer::new(), object, blob, step, (mark_undecoded_images, (true, false), true, false)).map(|(pm, _)| pm)
+    make(&mut Renderer::new(), object, blob, step, (mark_undecoded_images, (true, false), true, false)).ok().map(|(pm, _)| pm)
 }
 
 /// The zoom step for `scale` device pixels per point: the power of two at or above it.
@@ -562,7 +583,7 @@ impl Bitmaps {
         let clock = self.clock;
         let b = self.map.get_mut(k)?;
         b.used = clock;
-        Some((b.pm.clone(), b.inputs))
+        Some((b.pm.clone(), b.inputs.clone()))
     }
 
     /// Keep a bitmap drawn from the file beside another saved preview as bitmap `k` too, when there is
@@ -580,20 +601,20 @@ impl Bitmaps {
             return;
         }
         self.clock += 1;
-        let adopted = Bitmap { pm: b.pm.clone(), step: b.step, used: self.clock, inputs: b.inputs };
+        let adopted = Bitmap { pm: b.pm.clone(), step: b.step, used: self.clock, inputs: b.inputs.clone() };
         self.bytes += size;
         self.map.insert(k.clone(), adopted);
     }
 
     /// The nearest zoom step for the same file, image options and color context. Prefer the
     /// requested trimming setting. An exact preview yields only if there is a cross-setting render,
-    /// and never to one that lacks an image for want of memory for its inks. The bitmap with its zoom
+    /// and never to one that lacks an image for want of memory. The bitmap with its zoom
     /// step and inputs, which tell whether it lacks such an image and count its contour gradients.
     fn nearest(&mut self, key: &BitmapKey, has_exact_preview: bool) -> Option<(Arc<Pixmap>, f64, Inputs)> {
         let (name, step, images, colors, trim) = key;
         let step = f64::from_bits(*step);
         let candidates = self.map.iter().filter(|((k, _, m, c, t), b)| {
-            let suits = if has_exact_preview { b.inputs.trim.is_some() && !b.inputs.no_inks } else { b.inputs.trim.is_some() || t == trim };
+            let suits = if has_exact_preview { b.inputs.trim.is_some() && !b.inputs.lacks_image() } else { b.inputs.trim.is_some() || t == trim };
             k == name && m == images && c == colors && suits
         });
         if has_exact_preview && !candidates.clone().any(|((_, _, _, _, t), _)| t != trim) {
@@ -607,13 +628,14 @@ impl Bitmaps {
         let b = self.map.get_mut(&selected)?;
         self.clock += 1;
         b.used = self.clock;
-        Some((b.pm.clone(), b.step, b.inputs))
+        Some((b.pm.clone(), b.step, b.inputs.clone()))
     }
 
     /// The bitmap to display, whether to read its file again, and the displayed bitmap's inputs. Keep
     /// the exact read result current in the cache even when an older render supplies the pixels.
     fn for_display(&mut self, key: &BitmapKey) -> Option<(Arc<Pixmap>, bool, Inputs)> {
         let (exact, inputs) = self.get(key)?;
+        let stale = !inputs.current();
         let (pm, drawn) = if inputs.unread
             && let Some((rendered, _, drawn)) = self.nearest(key, true)
         {
@@ -621,26 +643,29 @@ impl Bitmaps {
         } else {
             (exact, inputs)
         };
-        Some((pm, !inputs.current(), drawn))
+        Some((pm, stale, drawn))
     }
 
     /// Keep bitmap `k`, drawn from its file, when the file can't be read to make it again: it
     /// records the plug-in revision, layout inputs, stroke trimming key and stand-in revision read
     /// before the attempt where it recorded them before, so changes during the attempt still make
     /// it out of date. It also records the pause after the failed read. One without an image for
-    /// want of memory for its inks counts as up to date during the pause,
-    /// since the image can't be drawn without the file. Return its updated inputs, or `None` when
-    /// there is no such bitmap, or it was itself scaled from the preview, or it lacks an image and
-    /// there is a `preview` to replace it.
+    /// want of memory counts as up to date during the pause,
+    /// since the image can't be drawn without the file. `preview` is `Ok` when there is a saved
+    /// preview to show in its place, and otherwise holds what there was for one that there may be
+    /// room for later: a bitmap without an image is then out of date once there is more room. Return
+    /// its updated inputs, or `None` when there is no such bitmap, or it was itself scaled from the
+    /// preview, or it lacks an image and there is a preview to replace it.
     fn keep_drawn(
         &mut self,
         k: &BitmapKey,
         (plugins, fonts, trim, stand_ins): InputsNow,
-        preview: bool,
+        preview: Result<(), Option<LeftOut>>,
         ended_pauses: Option<u64>,
     ) -> Option<Inputs> {
-        let b = self.map.get_mut(k).filter(|b| !(b.inputs.unread || preview && b.inputs.no_inks))?;
+        let b = self.map.get_mut(k).filter(|b| !(b.inputs.unread || preview.is_ok() && b.inputs.lacks_image()))?;
         self.clock += 1;
+        b.inputs.no_room = preview.err().flatten().filter(|_| b.inputs.lacks_image());
         b.inputs.no_inks = false;
         b.inputs.plugins = b.inputs.plugins.map(|_| plugins);
         b.inputs.fonts = b.inputs.fonts.map(|_| fonts);
@@ -648,13 +673,13 @@ impl Bitmaps {
         b.inputs.stand_ins = b.inputs.stand_ins.map(|_| stand_ins);
         b.inputs.ended_pauses = ended_pauses.or_else(|| b.inputs.ended_pauses.map(|_| pauses_ended()));
         b.used = self.clock;
-        Some(b.inputs)
+        Some(b.inputs.clone())
     }
 
-    /// Whether bitmap `k` made again as `pm` with `inputs` still lacks an image for want of memory
-    /// for its inks, and shows the same pixels as before.
-    fn still_lacks_inks(&self, k: &BitmapKey, (pm, inputs): &(Pixmap, Inputs)) -> bool {
-        inputs.no_inks && self.map.get(k).is_some_and(|b| b.inputs.no_inks && b.pm.data_as_u8_slice() == pm.data_as_u8_slice())
+    /// Whether bitmap `k` made again as `pm` with `inputs` still lacks an image for want of memory,
+    /// and shows the same pixels as before.
+    fn still_lacks_image(&self, k: &BitmapKey, (pm, inputs): &(Pixmap, Inputs)) -> bool {
+        inputs.lacks_image() && self.map.get(k).is_some_and(|b| b.inputs.lacks_image() && b.pm.data_as_u8_slice() == pm.data_as_u8_slice())
     }
 
     /// Keep `pm`, drawn with `inputs`, as bitmap `k` (in place of an older one), and past `budget`
@@ -894,7 +919,8 @@ struct NestedReads {
     /// [`pauses_ended`].
     ended: u64,
     /// The files of the document drawn that show the preview of a file whose read failed, each with
-    /// when the first of the pauses after those reads ends. Up to [`MAX_NESTED_FILES`].
+    /// when the first of the pauses after those reads ends, and those that there was no room for
+    /// ([`wait_for_room`]). Up to [`MAX_NESTED_FILES`].
     waiting: HashMap<String, u64>,
 }
 
@@ -938,7 +964,7 @@ fn wait_for_file(host: String, key: &NestedKey) {
 /// made again. The pauses that end within [`PAUSES_TOGETHER`] of the first count as one. When none is
 /// left, a pause begins here: a bitmap that stays because its own file can't be parsed, or may not be
 /// read, begins none itself ([`Bitmaps::keep_drawn`]).
-fn wait_for_pauses(host: &str, inputs: Option<Inputs>) {
+fn wait_for_pauses(host: &str, inputs: Option<&Inputs>) {
     let Some(shown) = inputs.and_then(|inputs| inputs.ended_pauses) else { return };
     let mut nested = lock(&NESTED);
     let NestedReads { pauses, waiting, ended, .. } = &mut *nested;
@@ -949,6 +975,40 @@ fn wait_for_pauses(host: &str, inputs: Option<Inputs>) {
     let together = first.saturating_add(PAUSES_TOGETHER);
     let end = pauses.iter().copied().take_while(|end| *end <= together).last().unwrap_or(first);
     wait_for_pause(waiting, host.to_owned(), end);
+}
+
+/// Have `host` drawn again after [`ROOM_PAUSE`]: the images being painted left no room for its preview
+/// or for an image in its file, and a frame drawn then asks for its bitmap again if there is more.
+fn wait_for_room(host: &str) {
+    let end = crate::clock::now().saturating_add(ROOM_PAUSE);
+    wait_for_pause(&mut lock(&NESTED).waiting, host.to_owned(), end);
+}
+
+/// Note that nothing could be made for bitmap `key` since there was no room for its preview, and
+/// `left_out`, what there was. It [waits for room](waits_for_room) until [`ROOM_PAUSE`] is over.
+fn refuse(key: &BitmapKey, left_out: LeftOut) {
+    let now = crate::clock::now();
+    let mut refused = lock(&REFUSED);
+    // Those whose pause is over wait no more. In the browser none ends ([`next_pause_end`]).
+    refused.retain(|_, (_, end)| *end > now);
+    if refused.len() >= MAX_NESTED_FILES {
+        refused.clear();
+    }
+    refused.insert(key.clone(), (left_out, now.saturating_add(ROOM_PAUSE)));
+}
+
+/// Whether nothing was made for bitmap `key` for want of room for its preview ([`refuse`]), its pause
+/// isn't over, and there is no more room yet.
+fn waits_for_room(key: &BitmapKey) -> bool {
+    let refused = lock(&REFUSED).get(key).cloned();
+    refused.is_some_and(|(left_out, end)| end > crate::clock::now() && !left_out.has_more_room())
+}
+
+/// Have the bitmaps without room for their previews wait until `end`, a time of [`crate::clock::now`],
+/// or until there is more room.
+#[cfg(test)]
+pub(crate) fn wait_for_room_until(end: u64) {
+    lock(&REFUSED).values_mut().for_each(|(_, until)| *until = end);
 }
 
 /// The file of the document drawn that shows `p` where this thread draws: the outermost file it draws
@@ -964,7 +1024,8 @@ pub fn end_due_pauses() {
 }
 
 /// How long until the first pause ends that a file shown on screen waits for ([`end_due_pauses`]).
-/// `None` when none does, and in the browser, which reads no linked file again.
+/// `None` when none does, and in the browser. That reads no linked file again, and it makes bitmaps in
+/// the frame that shows them, which finds more room only when it draws other images.
 pub fn next_pause_end() -> Option<std::time::Duration> {
     if cfg!(target_arch = "wasm32") {
         return None;
@@ -1003,6 +1064,9 @@ static NESTED_IDLE: Condvar = Condvar::new();
 const MAX_NESTED_READS: u8 = 4;
 /// The pause after a failed read or the last of [`MAX_NESTED_READS`] reads, in microseconds.
 const NESTED_READS_PAUSE: u64 = 60_000_000;
+/// The pause before a frame looks again whether there is room for a bitmap, or for an image in it, that
+/// the images being painted left no room for ([`wait_for_room`]), in microseconds.
+const ROOM_PAUSE: u64 = 2_000_000;
 /// How far apart the ends of pauses can be, in microseconds, for a bitmap to be made again once for all
 /// of them ([`wait_for_pauses`]).
 const PAUSES_TOGETHER: u64 = 1_000_000;
@@ -1104,13 +1168,15 @@ pub(crate) fn end_pauses() {
     });
     nested.pauses.iter_mut().for_each(|end| *end = 0);
     nested.waiting.values_mut().for_each(|end| *end = 0);
+    drop(nested);
+    wait_for_room_until(0);
 }
 
 /// [`wait_for_pauses`] for a bitmap of `host` made now that shows a file whose read is paused.
 #[cfg(test)]
 pub(crate) fn wait_with_bitmap(host: &str) {
     let ended_pauses = Some(pauses_ended());
-    wait_for_pauses(host, Some(Inputs { ended_pauses, ..Inputs::default() }));
+    wait_for_pauses(host, Some(&Inputs { ended_pauses, ..Inputs::default() }));
 }
 
 /// Have a canvas frame that draws `depth` placed documents deep ask for `p`'s file (`blob`) for an
@@ -1325,8 +1391,9 @@ fn render_inside_marked(
 /// CMYK black of `images` ([`preview_shows_now`]), else from the file (read again when needed; the
 /// preview when it can't be). Images whose pixels can't be decoded are drawn as crossed boxes when its
 /// first flag is set, and images are smoothed when its second is. With it, what the art read from
-/// outside the file ([`Inputs`]), taken before the art is drawn.
-fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, images: Images) -> Option<(Pixmap, Inputs)> {
+/// outside the file ([`Inputs`]), taken before the art is drawn. Without one, what there was for the
+/// preview when there may be room for it later ([`scaled_preview`]).
+fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, images: Images) -> Result<(Pixmap, Inputs), Option<LeftOut>> {
     let (w, h) = (pixels(object.width * step), pixels(object.height * step));
     let preview = if blob.is_proxy() { Some(blob.bytes.clone()) } else { blob.proxy.clone() };
     let other_colors = preview.as_ref().is_some_and(|preview| !preview_shows_now(&object.key, preview, images.3));
@@ -1335,7 +1402,8 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
     let (ended, paused) = (pauses_ended(), PAUSED_READS.get());
     let Some(e) = wanted_file.then(|| read_for_bitmap(object, blob, || read_in_turn(object, blob))).flatten() else {
         let ended_pauses = (PAUSED_READS.get() != paused).then_some(ended);
-        return crate::paint::decode_pixmap_fit(&preview?, w, h).map(|pm| (pm, Inputs { unread: wanted_file, ended_pauses, ..Inputs::default() }));
+        let Some(preview) = preview else { return Err(None) };
+        return Ok((scaled_preview(&preview, w, h)?, Inputs { unread: wanted_file, ended_pauses, ..Inputs::default() }));
     };
     draft_sensitive(&object.key, &e);
     let (draws_plugins, draws_type) = reads_outside(&e);
@@ -1345,13 +1413,16 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
     let f = e.frame;
     let (sx, sy) = (w as f64 / f.width(), h as f64 / f.height());
     let view = Affine::scale_non_uniform(sx, sy) * Affine::translate((-f.x0, -f.y0));
-    let failed = crate::decode_failures();
+    let (raster, failed) = (crate::images::RasterRoom::start(), crate::decode_failures());
     // The renderer's own counts: this thread's also count each tile and raster made for the art, so
     // they would depend on which of those were kept from before.
     let before = r.stats.contours();
-    let img = render_inside_marked(r, &e.doc, &e.art, w, h, view, images)?;
+    let Some(img) = render_inside_marked(r, &e.doc, &e.art, w, h, view, images) else { return Err(None) };
     let ended_pauses = (PAUSED_READS.get() != paused).then_some(ended);
-    let no_inks = crate::DecodeFailures::since(failed).no_memory_for_inks();
+    let failed = crate::DecodeFailures::since(failed).in_raster(raster);
+    // The canvas draws a frame without the inks of an image again itself.
+    let no_inks = failed.no_memory_for_inks();
+    let no_room = if no_inks { None } else { failed.left_out() };
     let contours = r.stats.contours_since(before);
     #[cfg(test)]
     if let Some(f) = AFTER_DRAW.take() {
@@ -1361,8 +1432,19 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
     let image_places = e.holds_image_places();
     // Remembered for a frame that finds the read let go already ([`ask_for_let_go_file`]).
     past_bitmap(object, &e);
-    let inputs = Inputs { plugins, fonts, trim, stand_ins, ended_pauses, unread: false, no_inks, image_places, contours, from_file: None };
-    Some((Pixmap::from_parts(data, w, h), inputs))
+    let inputs = Inputs { plugins, fonts, trim, stand_ins, ended_pauses, unread: false, no_inks, no_room, image_places, contours, from_file: None };
+    Ok((Pixmap::from_parts(data, w, h), inputs))
+}
+
+/// The saved preview `bytes` scaled to `w` × `h` pixels. Without it, what there was for it when the
+/// images being painted left no room for it and there may be room later, and `None` when it can't be
+/// read or never fits.
+fn scaled_preview(bytes: &[u8], w: u16, h: u16) -> Result<Pixmap, Option<LeftOut>> {
+    let raster = crate::images::RasterRoom::start();
+    crate::paint::decode_pixmap_fit(bytes, w, h).map_err(|why| {
+        let left_out = LeftOut { room: raster.least(), memory_needed: raster.memory_needed(), ..LeftOut::default() };
+        (why == Undecoded::NoRoom && left_out.may_fit_later()).then_some(left_out)
+    })
 }
 
 /// Whether the art read for a file (`e`) draws a plug-in effect and whether it draws type: in its
@@ -1384,9 +1466,12 @@ fn pixels(v: f64) -> u16 {
 /// Make `job`'s bitmap and keep it (or remember that it was not kept), or remember that it can't
 /// be made. The generation changes before the job stops being pending, so a screen that sees
 /// nothing pending sees the change. It stays when a bitmap without an image, for want of memory
-/// for the image's inks, comes out the same again ([`Bitmaps::still_lacks_inks`]). When the file can't be read and the bitmap drawn from it
+/// for it, comes out the same again ([`Bitmaps::still_lacks_image`]). When the file can't be read and the bitmap drawn from it
 /// before stays ([`Bitmaps::keep_drawn`]), its inputs are updated without changing the generation,
-/// even when the saved preview is missing or cannot be decoded. The key is not marked as failed.
+/// even when the saved preview is missing or cannot be decoded. The key is not marked as failed, nor
+/// is that of a preview that there is no room for now ([`refuse`]). Such a preview, and a bitmap without
+/// an image that may fit later ([`LeftOut::may_fit_later`]), are looked at again after a pause
+/// ([`wait_for_room`]).
 /// A bitmap asked for again while it is being made, and out of date when it is done (using the
 /// kept bitmap's updated inputs when it stays), is made again before it stops being pending, up
 /// to four makes in all.
@@ -1410,20 +1495,23 @@ fn run(r: &mut Renderer, mut job: Job) {
             let inputs_before = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), trim_key(), stand_ins);
             let (ended, paused) = (pauses_ended(), PAUSED_READS.get());
             let mut bitmap = make(r, &job.object, &job.blob, job.step, job.key.2);
-            if let Some((_, inputs)) = &mut bitmap {
+            if let Ok((_, inputs)) = &mut bitmap {
                 inputs.from_file = inputs.trim.map(|_| job.from_file);
             }
+            let left_out = bitmap.as_ref().err().cloned().flatten();
             let kept = bitmap
                 .as_ref()
+                .ok()
                 .filter(|(_, inputs)| inputs.unread)
-                .and_then(|(_, inputs)| lock(&BITMAPS).keep_drawn(&job.key, inputs_before, true, inputs.ended_pauses));
+                .and_then(|(_, inputs)| lock(&BITMAPS).keep_drawn(&job.key, inputs_before, Ok(()), inputs.ended_pauses));
             let inputs = match (bitmap, kept) {
                 (_, Some(inputs)) => Some(inputs),
-                (Some(made_bitmap), None) => {
-                    let inputs = made_bitmap.1;
+                (Ok(made_bitmap), None) => {
+                    lock(&REFUSED).remove(&job.key);
+                    let inputs = made_bitmap.1.clone();
                     // Telling the screen of it would draw it again, and ask for this bitmap again,
                     // for as long as memory is short.
-                    let unchanged = lock(&BITMAPS).still_lacks_inks(&job.key, &made_bitmap);
+                    let unchanged = lock(&BITMAPS).still_lacks_image(&job.key, &made_bitmap);
                     if !lock(&BITMAPS).insert(job.key.clone(), made_bitmap, job.step, job.keep, (BUDGET, MAX_BYTES)) {
                         lock(&UNKEPT).insert(job.key.clone());
                     }
@@ -1432,16 +1520,23 @@ fn run(r: &mut Renderer, mut job: Job) {
                     }
                     Some(inputs)
                 }
-                (None, None) => {
+                (Err(_), None) => {
                     let ended_pauses = (PAUSED_READS.get() != paused).then_some(ended);
-                    let kept = lock(&BITMAPS).keep_drawn(&job.key, inputs_before, false, ended_pauses);
-                    if kept.is_none() {
-                        lock(&FAILED).insert(job.key.clone());
+                    let kept = lock(&BITMAPS).keep_drawn(&job.key, inputs_before, Err(left_out.clone()), ended_pauses);
+                    match &left_out {
+                        _ if kept.is_some() => {}
+                        Some(left_out) => refuse(&job.key, left_out.clone()),
+                        None => {
+                            lock(&FAILED).insert(job.key.clone());
+                        }
                     }
                     kept
                 }
             };
-            wait_for_pauses(&job.key.0, inputs);
+            wait_for_pauses(&job.key.0, inputs.as_ref());
+            if inputs.as_ref().map_or(left_out.is_some(), |inputs| inputs.no_room.as_ref().is_some_and(LeftOut::may_fit_later)) {
+                wait_for_room(&job.key.0);
+            }
             let mut pending = lock(&PENDING);
             if lock(&RETRY).remove(&job.key) && inputs.is_some_and(|inputs| !inputs.current()) && attempt < 3 {
                 continue;
@@ -1486,8 +1581,7 @@ mod workers {
         for i in 0..n {
             let rx = rx.clone();
             let spawned = std::thread::Builder::new().name(format!("vectorcraft-placed-{i}")).spawn(move || {
-                let mut r = crate::Renderer::new();
-                r.threads = 0;
+                let mut r = renderer();
                 loop {
                     let work = super::lock(&rx).recv();
                     let job = match work {
@@ -1498,18 +1592,32 @@ mod workers {
                         }
                         Err(_) => break,
                     };
-                    // A panic loses this bitmap, not the worker; it is not asked for again.
-                    let key = job.key.clone();
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::run(&mut r, *job))).is_err() {
-                        super::lock(&super::FAILED).insert(key.clone());
-                        super::finish(&key);
-                    }
+                    run_caught(&mut r, *job);
                 }
             });
             started += usize::from(spawned.is_ok());
         }
         (started > 0).then(|| Mutex::new(tx))
     });
+
+    /// What a worker draws with, on its own thread alone.
+    fn renderer() -> crate::Renderer {
+        let mut r = crate::Renderer::new();
+        r.threads = 0;
+        r
+    }
+
+    /// Make `job`'s bitmap with the worker's renderer `r`. A panic loses this bitmap, not the worker:
+    /// the bitmap is not asked for again, and since the panic can leave `r` in the middle of its art, the
+    /// next one is drawn with a new renderer.
+    pub(super) fn run_caught(r: &mut crate::Renderer, job: Job) {
+        let key = job.key.clone();
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::run(r, job))).is_err() {
+            super::lock(&super::FAILED).insert(key.clone());
+            super::finish(&key);
+            *r = renderer();
+        }
+    }
 
     /// Hand `work` to a worker; back when there is none.
     pub(super) fn submit(work: Work) -> Result<(), Work> {
@@ -1534,6 +1642,9 @@ fn schedule(job: Job) {
         *lock(&SCHEDULED).entry(job.key.0.clone()).or_default() += 1;
         if lock(&MADE_HERE).contains(&job.key.0) {
             return run_here(job);
+        }
+        if let Some(taker) = TAKE_JOB.take() {
+            return drop(taker.send(job));
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -3222,10 +3333,21 @@ impl Renderer {
             None => (None, false),
         };
         let shown = match found {
-            Some(shown) if !stale => Some(shown),
+            Some((pm, drawn)) if !stale => {
+                // It lacks an image, and there is no more room for it yet.
+                if drawn.no_room.as_ref().is_some_and(LeftOut::may_fit_later) {
+                    wait_for_room(&p.key);
+                }
+                Some((pm, drawn))
+            }
             // It can't be made: the one made before, another step's, or the placeholder. Another
             // step's doesn't count as lacking an image: drawing again wouldn't make it either.
             _ if lock(&FAILED).contains(&key) => found.or(nearest.map(|(pm, drawn)| (pm, Inputs { no_inks: false, ..drawn }))),
+            // There is no more room for its preview yet.
+            _ if waits_for_room(&key) => {
+                wait_for_room(&p.key);
+                found.or(nearest)
+            }
             _ => {
                 let from_file = shown_key(&cms, p, None);
                 schedule(Job { key: key.clone(), object: p.clone(), blob, step, keep, scope: Some(capture_scope()), cms, from_file });
@@ -3295,6 +3417,68 @@ mod tests {
             xf: Affine::IDENTITY,
             placement: Default::default(),
         }
+    }
+
+    /// A panic while a worker makes a bitmap can leave the worker's renderer in the middle of its art. The
+    /// next bitmap is drawn with a new renderer, and the one lost is not asked for again.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_worker_draws_with_a_new_renderer_after_a_panic() {
+        let _serial = serial();
+        let object = linked_placement("worker-panic-1", "/art/card.vectorcraft");
+        let cms = vectorcraft_color::cms::active();
+        let key: BitmapKey = (object.key.clone(), 1f64.to_bits(), (false, (true, false), true, false), 0, trims_inner_lobes());
+        lock(&PENDING).insert(key.clone());
+        let mut r = Renderer::new();
+        r.placed_frame = Some(7);
+        let scope: Scoped = Box::new(|_| panic!("the job fails"));
+        let job = Job { key: key.clone(), object, blob: white_preview(), step: 1.0, keep: 0, scope: Some(scope), cms, from_file: 0 };
+        workers::run_caught(&mut r, job);
+        assert_eq!((r.placed_frame, r.threads), (None, 0), "a new renderer that draws on the worker's thread alone");
+        let failed = lock(&FAILED).contains(&key);
+        let pending = lock(&PENDING).contains(&key);
+        assert_eq!((failed, pending), (true, false), "the bitmap is not asked for again");
+    }
+
+    /// A saved preview that a worker finds no room for, once the frame that asked for it is drawn with a
+    /// placeholder, begins a pause. The canvas is told of the file when the pause is over, and then shows
+    /// the preview.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_worker_refusing_a_preview_wakes_the_canvas_after_a_pause() {
+        let _serial = serial();
+        wait_idle();
+        end_pauses();
+        end_due_pauses();
+        let key = "worker-preview-room";
+        let mut doc = crate::tests::placed_document::doc_with(key, b"bad worker preview");
+        doc.images.get_mut(key).unwrap().proxy = white_preview().proxy;
+        let opts = RenderOptions { background: Some([0, 0, 0, 255]), progressive_placed: true, ..Default::default() };
+        let pixel = || Renderer::new().render(&doc, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30);
+        let (tx, rx) = std::sync::mpsc::channel();
+        TAKE_JOB.set(Some(tx));
+        assert_ne!(pixel(), [255; 4], "the frame shows a placeholder");
+        let job = rx.try_recv().expect("the frame scheduled a bitmap");
+        let bitmap = job.key.clone();
+        assert!(pending_for(key));
+        assert!(next_pause_end().is_none());
+
+        std::thread::spawn(move || {
+            crate::paint::with_decode_room(1, || workers::run_caught(&mut Renderer::new(), job));
+        })
+        .join()
+        .unwrap();
+        assert!(!pending_for(key));
+        assert!(lock(&REFUSED).contains_key(&bitmap), "the worker had no room for the preview");
+        let left = next_pause_end().expect("a pause");
+        assert!(left <= std::time::Duration::from_micros(ROOM_PAUSE), "{left:?}");
+
+        let from = generation();
+        end_pauses();
+        end_due_pauses();
+        assert!(made_between(from, generation()).unwrap().contains(key), "the canvas draws the file again");
+        make_here_for(key);
+        assert_eq!(pixel(), [255; 4], "the preview is visible");
     }
 
     /// A file whose read was let go before a frame found it is read again when its bitmap cannot show its
@@ -3802,20 +3986,20 @@ mod tests {
             let other = key("linked", 2.0, !exact_preview);
             let inputs = Inputs { trim: Some(trim_key()), contours: ContourCounts::FALLBACK, ..Inputs::default() };
             let limits = (800, 1600);
-            assert!(b.insert(other.clone(), (Pixmap::new(10, 10), inputs), 2.0, 0, limits));
+            assert!(b.insert(other.clone(), (Pixmap::new(10, 10), inputs.clone()), 2.0, 0, limits));
             if exact_preview {
                 let unread = Inputs { unread: true, ..Inputs::default() };
                 assert!(b.insert(current.clone(), (Pixmap::new(10, 10), unread), 1.0, 0, limits));
             } else {
                 assert!(b.for_display(&current).is_none());
-                assert!(b.insert(key("unused", 1.0, true), (Pixmap::new(10, 10), inputs), 1.0, 0, limits));
+                assert!(b.insert(key("unused", 1.0, true), (Pixmap::new(10, 10), inputs.clone()), 1.0, 0, limits));
             }
             let frame = b.clock;
             let render = b.map[&other].pm.clone();
             let displayed = if exact_preview { b.for_display(&current) } else { b.nearest(&current, false).map(|(pm, _, drawn)| (pm, false, drawn)) };
             let (pm, _, Inputs { contours, .. }) = displayed.unwrap();
             assert!(Arc::ptr_eq(&pm, &render));
-            assert!(b.insert(key("new", 1.0, true), (Pixmap::new(10, 10), inputs), 1.0, frame, limits));
+            assert!(b.insert(key("new", 1.0, true), (Pixmap::new(10, 10), inputs.clone()), 1.0, frame, limits));
             assert!(b.map.get(&other).is_some_and(|b| Arc::ptr_eq(&b.pm, &render)), "the displayed render survives eviction");
             if exact_preview {
                 assert!(b.map.get(&current).is_some_and(|b| b.inputs.unread), "the completed read attempt survives eviction");
@@ -3844,12 +4028,12 @@ mod tests {
 
         let unread = Inputs { unread: true, ..Inputs::default() };
         let off_zoom = key(2.0, false);
-        assert!(b.insert(off_zoom.clone(), (Pixmap::new(20, 20), unread), 2.0, 0, limits));
+        assert!(b.insert(off_zoom.clone(), (Pixmap::new(20, 20), unread.clone()), 2.0, 0, limits));
         let preview = b.get(&off_zoom).unwrap().0;
         assert!(Arc::ptr_eq(&preview, &b.for_display(&off_zoom).unwrap().0));
 
-        assert!(b.insert(current.clone(), (Pixmap::new(10, 10), unread), 1.0, 0, limits));
-        assert!(b.insert(key(2.0, true), (Pixmap::new(20, 20), unread), 2.0, 0, limits));
+        assert!(b.insert(current.clone(), (Pixmap::new(10, 10), unread.clone()), 1.0, 0, limits));
+        assert!(b.insert(key(2.0, true), (Pixmap::new(20, 20), unread.clone()), 2.0, 0, limits));
         assert!(Arc::ptr_eq(&other, &b.for_display(&current).unwrap().0));
         let preview_only = ("preview".into(), 1f64.to_bits(), (false, (true, false), true, false), 0, true);
         assert!(b.insert(preview_only.clone(), (Pixmap::new(10, 10), unread), 1.0, 0, limits));
@@ -3858,11 +4042,11 @@ mod tests {
 
         with_trim_inner_lobes(true, || {
             let fresh = Inputs { trim: Some(trim_key()), contours: ContourCounts::FALLBACK, ..Inputs::default() };
-            assert!(b.insert(key(4.0, true), (Pixmap::new(40, 40), fresh), 4.0, 0, limits));
+            assert!(b.insert(key(4.0, true), (Pixmap::new(40, 40), fresh.clone()), 4.0, 0, limits));
             let matching = b.get(&key(4.0, true)).unwrap().0;
             assert!(Arc::ptr_eq(&matching, &b.for_display(&current).unwrap().0));
 
-            assert!(b.insert(current.clone(), (Pixmap::new(10, 10), fresh), 1.0, 0, limits));
+            assert!(b.insert(current.clone(), (Pixmap::new(10, 10), fresh.clone()), 1.0, 0, limits));
             let (shown, stale, drawn) = b.for_display(&current).unwrap();
             assert!(!stale);
             assert_eq!(drawn.contours, fresh.contours);
@@ -3871,26 +4055,89 @@ mod tests {
         });
     }
 
-    /// A bitmap without an image, for want of memory for its inks, gives way to the saved preview when
-    /// the file can't be read to draw the image. Without a preview it stays, up to date.
+    /// A bitmap without an image, for want of memory for its inks or of room for its pixels, gives way to
+    /// the saved preview when the file can't be read to draw the image. It stays while there is no room for
+    /// the preview, until there is more, and without a preview it stays, up to date.
     #[test]
     fn an_unread_file_shows_its_preview_rather_than_a_bitmap_without_an_image() {
-        let mut b = Bitmaps::default();
-        let limits = (BUDGET, MAX_BYTES);
-        let key = |step: f64| ("a".into(), step.to_bits(), (false, (true, false), true, false), 0, false);
-        let lacking = Inputs { trim: Some(trim_key()), no_inks: true, ..Inputs::default() };
-        assert!(b.insert(key(1.0), (Pixmap::new(10, 10), lacking), 1.0, 0, limits));
-        let unread = Inputs { unread: true, ..Inputs::default() };
-        assert!(b.insert(key(2.0), (Pixmap::new(20, 20), unread), 2.0, 0, limits));
-        let (shown, stale, drawn) = b.for_display(&key(2.0)).unwrap();
-        assert_eq!((shown.width(), stale, drawn.no_inks), (20, false, false), "the preview, not the other step's bitmap");
-        assert!(b.for_display(&key(1.0)).unwrap().2.no_inks, "that one lacks an image");
-        let stand_ins = vectorcraft_doc::placed_document::stand_ins_revision();
-        let now = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), trim_key(), stand_ins);
-        assert!(b.keep_drawn(&key(1.0), now, true, None).is_none(), "the preview replaces it");
-        assert!(!b.map[&key(1.0)].inputs.current(), "nothing changed yet");
-        let kept = b.keep_drawn(&key(1.0), now, false, None).expect("there is nothing better to show");
-        assert!(kept.current() && !b.for_display(&key(1.0)).unwrap().1, "it is not made again for nothing");
+        let no_room = Some(LeftOut { room: Some(0), ..LeftOut::default() });
+        for (what, lacking) in [("inks", Inputs { no_inks: true, ..Inputs::default() }), ("room", Inputs { no_room, ..Inputs::default() })] {
+            let mut b = Bitmaps::default();
+            let limits = (BUDGET, MAX_BYTES);
+            let key = |step: f64| ("a".into(), step.to_bits(), (false, (true, false), true, false), 0, false);
+            let lacking = Inputs { trim: Some(trim_key()), ..lacking };
+            assert!(b.insert(key(1.0), (Pixmap::new(10, 10), lacking), 1.0, 0, limits));
+            let unread = Inputs { unread: true, ..Inputs::default() };
+            assert!(b.insert(key(2.0), (Pixmap::new(20, 20), unread), 2.0, 0, limits));
+            let (shown, stale, drawn) = b.for_display(&key(2.0)).unwrap();
+            assert_eq!((shown.width(), stale, drawn.lacks_image()), (20, false, false), "{what}: the preview, not the other step's bitmap");
+            assert!(b.for_display(&key(1.0)).unwrap().2.lacks_image(), "{what}: that one lacks an image");
+            let stand_ins = vectorcraft_doc::placed_document::stand_ins_revision();
+            let now = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), trim_key(), stand_ins);
+            assert!(b.keep_drawn(&key(1.0), now, Ok(()), None).is_none(), "{what}: the preview replaces it");
+            assert!(!b.map[&key(1.0)].inputs.current(), "{what}: nothing changed yet");
+            let refused = LeftOut { room: Some(10), ..LeftOut::default() };
+            let waiting = b.keep_drawn(&key(1.0), now, Err(Some(refused.clone())), None).expect("there is no room for the preview");
+            let current = [10, 11].map(|room| crate::with_decode_room(room, || waiting.current()));
+            assert_eq!(current, [true, false], "{what}: it waits for room for the preview");
+            assert!(b.keep_drawn(&key(1.0), now, Ok(()), None).is_none(), "{what}: which then replaces it");
+            let kept = b.keep_drawn(&key(1.0), now, Err(None), None).expect("there is nothing better to show");
+            assert!(kept.current() && !b.for_display(&key(1.0)).unwrap().1, "{what}: it is not made again for nothing");
+            let whole = b.keep_drawn(&key(1.0), now, Err(Some(refused)), None).expect("the bitmap stays");
+            assert_eq!(whole.no_room, None, "{what}: one that lacks nothing waits for no preview");
+        }
+    }
+
+    /// A saved preview that the images being painted leave no room for may fit later. One that can't be
+    /// read doesn't, nor does one that takes more than there is with nothing painted.
+    #[test]
+    fn a_preview_without_room_tells_whether_it_may_fit_later() {
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(9, 7, image::Rgba([31, 207, 140, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let scaled = |bytes: &[u8]| scaled_preview(bytes, 9, 7).map(|pm| (pm.width(), pm.height()));
+        let refused_with = |room| LeftOut { room: Some(room), ..LeftOut::default() };
+        assert_eq!(crate::with_decode_room(5, || scaled(&png)), Err(Some(refused_with(5))));
+        assert_eq!(scaled(&png), Ok((9, 7)));
+        assert_eq!(scaled(b"no image"), Err(None));
+        let most = vectorcraft_doc::max_raster_alloc().saturating_mul(2);
+        assert!(!refused_with(most).may_fit_later(), "nothing is painted beside it");
+    }
+
+    /// A preview decoded past the allowance records its free-memory requirement and can fit once that memory is free.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_preview_past_the_allowance_waits_for_free_memory() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(9, 7, image::Rgba([31, 207, 140, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        // The whole image and the row reader both exceed the allowance. The reduced pixmap fits the decode room.
+        let previous = crate::paint::TEST_ALLOWANCE.replace(Some(32));
+        let scaled =
+            |free| crate::with_decode_room(1024, || with_free(Some(free), None, || scaled_preview(&png, 9, 7).map(|pm| (pm.width(), pm.height()))));
+        let refused = scaled(0);
+        let Some(needed) = refused.as_ref().err().and_then(|left| left.as_ref()).and_then(|left| left.memory_needed) else {
+            crate::paint::TEST_ALLOWANCE.set(previous);
+            panic!("the preview reports the free memory it needs: {refused:?}");
+        };
+        let just_short = scaled(SPARE_MEMORY + needed - 1);
+        let enough = scaled(SPARE_MEMORY + needed);
+        crate::paint::TEST_ALLOWANCE.set(previous);
+        let left_out = LeftOut { memory_needed: Some(needed), ..LeftOut::default() };
+        assert_eq!(refused, Err(Some(left_out.clone())));
+        assert_eq!(just_short, Err(Some(left_out)));
+        assert_eq!(enough, Ok((3, 2)));
+    }
+
+    /// A bitmap without an image that there was no room for is out of date only once there is more room.
+    #[test]
+    fn a_bitmap_without_an_image_waits_for_more_room() {
+        let lacking = Inputs { no_room: Some(LeftOut { room: Some(10), ..LeftOut::default() }), ..Inputs::default() };
+        assert_eq!([10, 11].map(|room| crate::with_decode_room(room, || lacking.current())), [true, false]);
     }
 
     /// A bitmap drawn before the stroke trimming setting changed is out of date, even if the
@@ -3911,12 +4158,12 @@ mod tests {
         let mut b = Bitmaps::default();
         let limits = (BUDGET, MAX_BYTES);
         let k: BitmapKey = ("a".into(), 1f64.to_bits(), (false, (true, false), true, false), 0, false);
-        assert!(b.keep_drawn(&k, (7, 9, 3, 5), true, None).is_none(), "there is no bitmap to keep");
+        assert!(b.keep_drawn(&k, (7, 9, 3, 5), Ok(()), None).is_none(), "there is no bitmap to keep");
         let then = 8;
         let out_of_date = Inputs { fonts: Some(then), trim: Some(2), stand_ins: Some(4), ..Inputs::default() };
-        assert!(b.insert(k.clone(), (Pixmap::new(10, 10), out_of_date), 1.0, 0, limits));
+        assert!(b.insert(k.clone(), (Pixmap::new(10, 10), out_of_date.clone()), 1.0, 0, limits));
         let unread = Inputs { unread: true, ..Inputs::default() };
-        let kept = b.keep_drawn(&k, (7, 9, 3, 5), true, None).expect("the bitmap drawn from the file stays");
+        let kept = b.keep_drawn(&k, (7, 9, 3, 5), Ok(()), None).expect("the bitmap drawn from the file stays");
         assert_eq!(kept.fonts, Some(9), "the font inputs read before the attempt are stored");
         assert_eq!(kept.trim, Some(3), "and the stroke trimming key");
         assert_eq!(kept.stand_ins, Some(5), "and the revision of the art that stands in");
@@ -3929,13 +4176,13 @@ mod tests {
         b.map.clear();
         b.bytes = 0;
         assert!(b.insert(k.clone(), (Pixmap::new(4, 4), unread), 1.0, 0, limits));
-        assert!(b.keep_drawn(&k, (7, 9, 4, 5), true, None).is_none(), "the bitmap itself is unread");
+        assert!(b.keep_drawn(&k, (7, 9, 4, 5), Ok(()), None).is_none(), "the bitmap itself is unread");
         assert!(b.insert(k.clone(), (Pixmap::new(10, 10), Inputs::default()), 1.0, 0, limits));
         assert_eq!(b.get(&k).map(|(pm, _)| pm.width()), Some(10), "drawn from the file in place of the preview");
         assert_eq!(b.bytes, 400);
         assert!(b.insert(k.clone(), (Pixmap::new(10, 10), out_of_date), 1.0, 0, limits));
         let preview = Inputs { unread: false, ..Inputs::default() };
-        assert!(b.insert(k.clone(), (Pixmap::new(4, 4), preview), 1.0, 0, limits));
+        assert!(b.insert(k.clone(), (Pixmap::new(4, 4), preview.clone()), 1.0, 0, limits));
         let (pm, inputs) = b.get(&k).expect("kept");
         assert_eq!((pm.width(), inputs), (4, preview), "a preview used on purpose replaces the bitmap drawn from the file");
         assert_eq!(b.bytes, 64);

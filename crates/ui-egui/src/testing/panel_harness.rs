@@ -914,6 +914,16 @@ impl Panel {
         (shapes, uploads)
     }
 
+    /// The pictures of `size` pixels that the next frames upload.
+    pub fn uploaded_pictures(&mut self, size: [usize; 2]) -> Vec<egui::ColorImage> {
+        let uploads = (0..4).flat_map(|_| self.paint_at(1.0).1);
+        let pictures = uploads.map(|(_, delta)| {
+            let egui::ImageData::Color(image) = delta.image;
+            std::sync::Arc::unwrap_or_clone(image)
+        });
+        pictures.filter(|picture| picture.size == size).collect()
+    }
+
     /// One frame with no input; the shapes it painted, nested shapes flattened, each with the clip it paints under.
     pub fn clipped_shapes(&mut self) -> Vec<(Rect, egui::Shape)> {
         self.take_input();

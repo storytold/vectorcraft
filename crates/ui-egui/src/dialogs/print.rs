@@ -58,6 +58,7 @@ use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 use super::form;
 use crate::background::JobReply;
 use crate::file_asks::{self, Owner};
+use crate::ink_retry::KeptPicture;
 use crate::menus::opt_text;
 use crate::panels::separations::intent_label;
 use crate::print::{Paper, Papers, PrinterOption};
@@ -137,7 +138,7 @@ struct Open {
     /// The saved preset the editor edits (empty: a new one).
     editing: String,
     /// The picture of the art, with what it was made for.
-    art: Option<(ArtKey, egui::TextureHandle)>,
+    art: Option<(MadeArt, egui::TextureHandle)>,
     marked: Option<marked_preview::Picture>,
     /// The live top-left of the artwork in paper points, independent of the picture cache.
     drag_position: Option<egui::Pos2>,
@@ -231,7 +232,16 @@ struct SubmissionCheck {
 /// and the stroke trimming key.
 type ArtKey = (u64, u64, PrintLayers, [u64; 4], u32, Option<String>, bool, PixelOrder, Option<CopyGrid>, u64);
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+/// What a picture of the art was made for, and which making of it this is ([`KeptPicture::tries`]).
+type MadeArt = (ArtKey, u64);
+
+/// The picture of the art `key` names, as the preview keeps it with printer's marks (`marked`) or without them. Without a
+/// CMYK image, for want of memory for its inks, it is made again while the preview shows it.
+fn kept_art<'a>(ctx: &'a egui::Context, key: &ArtKey, marked: bool) -> KeptPicture<'a> {
+    KeptPicture::new(ctx, "print-preview-art", (key, marked))
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct PixelOrder {
     swap_axes: bool,
     reverse_x: bool,
@@ -267,7 +277,7 @@ impl PixelOrder {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Hash)]
 struct CopyGrid {
     size: [u32; 2],
     copy_size: [u32; 2],
@@ -2012,12 +2022,20 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
         what.push(ink.to_string());
     }
     let key = art_key(app.session.active()?, layers, area, plate.as_ref(), simulate, (order, grid.clone()))?;
-    let (image, texture) =
-        marked_preview::picture(app, open, &pv["layout"], (index, paper), (image, grid.as_ref(), Some(&key)), crate::print::PpdInstant::now, |doc| {
-            order.apply(art_image(doc, layers, area, plate.as_ref().map(|(set, ink)| (set, *ink)), simulate))
-        })
-        .map(|marked| marked.sheet_image())
-        .or_else(|| art_texture(app, open, area, plate, key).map(|texture| (image, texture)))?;
+    let ctx = app.ui_ctx.clone()?;
+    let kept = kept_art(&ctx, &key, true);
+    let made = (key, kept.tries());
+    let (image, texture) = marked_preview::picture(
+        app,
+        open,
+        &pv["layout"],
+        (index, paper),
+        (image, grid.as_ref(), Some(&made)),
+        crate::print::PpdInstant::now,
+        |doc| kept.draw_slow(|| order.apply(art_image(doc, layers, area, plate.as_ref().map(|(set, ink)| (set, *ink)), simulate))),
+    )
+    .map(|marked| marked.sheet_image())
+    .or_else(|| art_texture(app, open, area, plate, made.0).map(|texture| (image, texture)))?;
     let unit = open.unit;
     let scale = sheet["scale"].as_array().map(|s| s.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
     let scale = match scale.as_slice() {
@@ -2100,27 +2118,32 @@ fn printed_art<'a>(open: &'a Open, st: &'a vectorcraft_engine::DocState) -> Cow<
     prepared.map_or_else(|| st.doc.without_edit_modes(), |(_, art)| Cow::Borrowed(art.doc.as_ref()))
 }
 
-/// The art of `area` as it prints ([`art_image`]); kept until its pixel inputs change.
+/// The art of `area` as it prints ([`art_image`]); kept until its pixel inputs change, or it is made again for a CMYK
+/// image it lacks ([`kept_art`]). Without a window only the picture kept is given.
 fn art_texture(app: &VectorcraftApp, open: &mut Open, area: DRect, plate: Option<(PrintSettings, &str)>, key: ArtKey) -> Option<egui::TextureHandle> {
     let st = app.session.active()?;
-    if let Some((k, tex)) = &open.art
-        && *k == key
+    let Some(ctx) = app.ui_ctx.clone() else {
+        return open.art.as_ref().filter(|((shown, _), _)| *shown == key).map(|(_, tex)| tex.clone());
+    };
+    let kept = kept_art(&ctx, &key, false);
+    let made = (key, kept.tries());
+    if let Some((shown, tex)) = &open.art
+        && *shown == made
     {
         return Some(tex.clone());
     }
-    let (_, _, layers, _, _, _, simulate, order, copies, trim) = &key;
+    let (_, _, layers, _, _, _, simulate, order, copies, trim) = &made.0;
     let plate = plate.as_ref().map(|(set, ink)| (set, *ink));
-    let mut image = {
+    let mut image = kept.draw_slow(|| {
         let art = printed_art(open, st);
         let _reads = art.use_prepared_placed_reads();
         order.apply(with_trim_inner_lobes(trim & 1 != 0, || art_image(&art, *layers, area, plate, *simulate)))
-    };
+    });
     if let Some(copies) = copies {
         image = copies.paint(&image);
     }
-    let ctx = app.ui_ctx.clone()?;
     let tex = ctx.load_texture("print-preview-art", image, egui::TextureOptions::LINEAR);
-    open.art = Some((key, tex.clone()));
+    open.art = Some((made, tex.clone()));
     Some(tex)
 }
 
@@ -2158,7 +2181,7 @@ pub(super) fn art_image(
 /// The ink of the plate the open dialog's preview picture shows; none for composite art.
 #[cfg(test)]
 pub(super) fn shown_plate(app: &VectorcraftApp) -> Option<String> {
-    let (key, _) = app.print_dialog.open.as_ref()?.art.as_ref()?;
+    let ((key, _), _) = app.print_dialog.open.as_ref()?.art.as_ref()?;
     let separated: Value = serde_json::from_str(key.5.as_ref()?).ok()?;
     separated[0].as_str().map(str::to_string)
 }
@@ -3611,6 +3634,89 @@ mod plate_cache_tests {
         let original = draw(false);
         assert_eq!(draw(false), original);
         assert_ne!(draw(true), original);
+    }
+
+    /// An app with a CMYK photo of one `ink` in its document.
+    fn app_with_photo(ink: [u8; 4]) -> VectorcraftApp {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("file.new", json!({"width": 60, "height": 40})).unwrap();
+        crate::testing::add_cmyk_photo(&mut app, ink);
+        app
+    }
+
+    /// Returns the sheet's texture ID at this hour and its uploaded picture, if the frame uploads it.
+    fn sheet_texture(app: &mut VectorcraftApp, open: &mut Open, marks: bool, hour: u32) -> (egui::TextureId, Option<Arc<egui::ColorImage>>) {
+        use craft::print::ui::SheetContent;
+
+        let ctx = app.ui_ctx.clone().unwrap();
+        let raw = egui::RawInput { time: Some(f64::from(hour) * 3600.0), ..Default::default() };
+        let settings = json!({"media": "custom", "width": 200, "height": 200, "autoRotate": false, "marks": {"trim": marks}});
+        let mut id = None;
+        let mut out = crate::testing::part_frame_uploads(app, &ctx, raw, |app, _| {
+            let preview = dialog_preview(app, open, &settings);
+            let sheet = print_sheet(app, open, &preview, 0, &settings).expect("a sheet preview");
+            assert!(!marked_preview::failed(open), "marks: {marks}");
+            let SheetContent::Image { picture, .. } = sheet.content else { panic!("the preview shows the art") };
+            id = Some(picture.id);
+        });
+        let id = id.expect("the frame shows the sheet");
+        let uploaded = out.textures_delta.set.get(&id).and_then(|deltas| {
+            let delta = deltas.iter().rev().find(|delta| delta.is_whole())?;
+            let egui::ImageData::Color(image) = &delta.image;
+            Some(image.clone())
+        });
+        out.textures_delta.clear();
+        (id, uploaded)
+    }
+
+    /// The preview's picture of art that lacks a CMYK image, for want of memory for its inks, is made again while the
+    /// dialog shows it, and stays once it has the image.
+    #[test]
+    fn a_preview_without_an_image_is_made_again() {
+        for (marks, ink) in [(false, [0, 187, 53, 61]), (true, [0, 189, 59, 67])] {
+            let mut app = app_with_photo(ink);
+            let (mut open, without_id, without) = vectorcraft_doc::cmyk::with_image_room(1, || {
+                app.run("file.print", json!({})).unwrap();
+                let mut open = app.print_dialog.open.take().unwrap();
+                let (first_id, first) = sheet_texture(&mut app, &mut open, marks, 1);
+                let first = first.expect("the first picture is uploaded");
+                assert_eq!(sheet_texture(&mut app, &mut open, marks, 1), (first_id, None), "the picture is kept, marks: {marks}");
+                let (again_id, again) = sheet_texture(&mut app, &mut open, marks, 2);
+                assert_ne!(again_id, first_id, "it is made again, marks: {marks}");
+                let again = again.expect("the retry uploads a picture");
+                assert_eq!(again.pixels, first.pixels, "the image is still missing, marks: {marks}");
+                (open, again_id, again)
+            });
+            let (with_id, with) = sheet_texture(&mut app, &mut open, marks, 3);
+            assert_ne!(with_id, without_id, "it is made again, marks: {marks}");
+            assert_ne!(with.expect("the retry uploads a picture").pixels, without.pixels, "with the image, marks: {marks}");
+            assert_eq!(sheet_texture(&mut app, &mut open, marks, 4), (with_id, None), "which stays, marks: {marks}");
+        }
+    }
+
+    /// A picture with trim marks that has the CMYK image does not stop the one without marks, which lacks it, from being
+    /// made again once the marks are off.
+    #[test]
+    fn a_preview_with_marks_does_not_stop_the_retry_without_them() {
+        let mut app = app_with_photo([0, 181, 43, 59]);
+        let (mut open, without_id, without) = vectorcraft_doc::cmyk::with_image_room(1, || {
+            app.run("file.print", json!({})).unwrap();
+            let mut open = app.print_dialog.open.take().unwrap();
+            let (first_id, first) = sheet_texture(&mut app, &mut open, false, 1);
+            let first = first.expect("the first unmarked picture is uploaded");
+            let (again_id, again) = sheet_texture(&mut app, &mut open, false, 2);
+            assert_ne!(again_id, first_id, "the unmarked picture is made again");
+            let again = again.expect("the retry uploads an unmarked picture");
+            assert_eq!(again.pixels, first.pixels, "the unmarked picture still lacks the image");
+            (open, again_id, again)
+        });
+        let (marked_id, marked) = sheet_texture(&mut app, &mut open, true, 2);
+        assert_ne!(marked_id, without_id, "the marked picture is one of its own");
+        assert!(marked.is_some(), "the marked picture is uploaded");
+        let (with_id, with) = sheet_texture(&mut app, &mut open, false, 3);
+        assert_ne!(with_id, without_id, "the one without marks is made again");
+        assert_ne!(with.expect("the retry uploads the unmarked picture").pixels, without.pixels, "the image is visible without marks");
+        assert_eq!(sheet_texture(&mut app, &mut open, false, 4), (with_id, None), "and stays with the image");
     }
 
     #[test]

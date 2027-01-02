@@ -11,6 +11,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
@@ -36,6 +37,7 @@ use egui::load::SizedTexture;
 use super::preview_folders;
 use super::row_color::stored_text;
 use crate::file_asks::{self, Owner};
+use crate::ink_retry::KeptPicture;
 use crate::{VectorcraftApp, io};
 
 pub(super) use vectorcraft_ui_dialogs::save_for_web::color_table;
@@ -46,6 +48,8 @@ pub const KIND: &str = "saveForWeb";
 /// The warning of a browser preview, whose page is in a temporary folder.
 const BACKGROUND_BESIDE_PAGE: &str = "the preview does not show the background image: its path starts at the saved page's folder";
 const WRONG_DOCUMENT: &str = "Save for Web belongs to the document that opened the dialog.";
+/// Names the renderings among the pictures the app keeps.
+const RENDERINGS: &str = "save-for-web";
 
 /// What the open dialog's pump keeps between frames: data keyed by its inputs, never UI state.
 #[derive(Default)]
@@ -61,8 +65,11 @@ pub(crate) struct WebExport {
     answered: bool,
     /// The file access scope of an automation confirm of Output Settings, whose OK runs at a later pass.
     output_scope: Option<ScopeHandle>,
-    /// The rendering of the art before optimisation, by [`render_key`].
+    /// The rendering of the art before optimisation, with the key its panes and measurements go by: its
+    /// [`render_key`] and a number that no other rendering has.
     render: Option<(String, Result<Arc<WebRender>, String>)>,
+    /// What `render` was last made for.
+    rendered: Option<Rendered>,
     /// The preferences last used to refresh the dialog's panes.
     look: Look,
     /// The Page View the dialog's panes were last refreshed for: a page's repeated background leaves the slices out.
@@ -73,7 +80,8 @@ pub(crate) struct WebExport {
     variants: Vec<WantedVariant>,
     /// The Original pane's picture, `None` while the dialog has not been given the current rendering's.
     original: Option<SizedTexture>,
-    /// The last Optimize to File Size result with the art it measured ([`art_key`]).
+    /// The last Optimize to File Size result with the art it measured ([`art_key`]) and a
+    /// `lacksImage` flag that records whether memory ran short for a CMYK image in the measurement.
     optimized: Option<Value>,
     /// The engine's `colorTable` value: the edits the colour table's buttons made.
     table: Value,
@@ -93,6 +101,16 @@ struct ListedPreset {
     name: String,
     table: Value,
     matte: String,
+}
+
+/// What the kept rendering was last made for.
+#[derive(Clone)]
+struct Rendered {
+    /// Its [`render_key`].
+    key: String,
+    settings: WebSettings,
+    /// Which making of it was the last ([`KeptPicture::tries`]).
+    tries: u64,
 }
 
 /// What an image's pixels depend on besides the document and the export settings.
@@ -544,7 +562,8 @@ fn temp_folder() -> Result<String, String> {
 }
 
 /// What the rendering for `s` depends on: the active document, its revision, `look`, the settings that
-/// change the image's pixels and the fonts now, while the document can't be laid out in them.
+/// change the image's pixels and the fonts now, while the document can't be laid out in them. Settings
+/// without a percent are at 100%.
 fn render_key(app: &VectorcraftApp, s: &WebSettings, look: Look) -> Option<String> {
     let st = app.session.active()?;
     Some(format!(
@@ -553,7 +572,7 @@ fn render_key(app: &VectorcraftApp, s: &WebSettings, look: Look) -> Option<Strin
         st.revision,
         s.width,
         s.height,
-        s.percent,
+        s.percent.unwrap_or(100.0),
         s.anti_alias.id(),
         s.clip_to_artboard,
         s.artboard,
@@ -589,24 +608,70 @@ pub(super) fn art_key(app: &VectorcraftApp) -> String {
     })
 }
 
-/// The rendering for `s`, made again only when [`render_key`] differs from the kept one. A new
-/// rendering makes the Original pane's picture stale ([`WebExport::original`]).
+/// The rendering for `s`, made when [`render_key`] differs from the kept one's.
 fn render_for(app: &mut VectorcraftApp, s: &WebSettings) -> Result<(String, Arc<WebRender>), String> {
-    let look = Look::of(app);
-    let key = render_key(app, s, look).ok_or("no document")?;
-    if app.web_export.render.as_ref().is_none_or(|(k, _)| *k != key) {
-        let render = app.session.with_layout_now(|session| {
-            let st = session.active().ok_or("no document")?;
-            with_trim_inner_lobes(look.trim & 1 != 0, || webexport::render(&st.doc, s, look.rich_black))
-        });
-        app.web_export.render = Some((key.clone(), render.map(Arc::new)));
-        app.web_export.original = None;
+    let key = render_key(app, s, Look::of(app)).ok_or("no document")?;
+    if app.web_export.rendered.as_ref().is_none_or(|kept| kept.key != key) {
+        let (render, rendered) = render_now(app, s, key);
+        keep_rendering(app, render, rendered);
     }
     match &app.web_export.render {
-        Some((_, Ok(r))) => Ok((key, r.clone())),
+        Some((key, Ok(r))) => Ok((key.clone(), r.clone())),
         Some((_, Err(e))) => Err(e.clone()),
         None => Err("nothing to preview".into()),
     }
+}
+
+/// Renders what `s` exports of the active document, to keep by `key`, and notes whether the rendering lacks a CMYK image
+/// for want of memory for its inks ([`render_again`]).
+fn render_now(app: &mut VectorcraftApp, s: &WebSettings, key: String) -> (Result<Arc<WebRender>, String>, Rendered) {
+    let (look, ctx) = (Look::of(app), app.ui_ctx.clone());
+    let mut render = || {
+        app.session.with_layout_now(|session| {
+            let st = session.active().ok_or("no document")?;
+            with_trim_inner_lobes(look.trim & 1 != 0, || webexport::render(&st.doc, s, look.rich_black))
+        })
+    };
+    let (render, tries) = match &ctx {
+        Some(ctx) => {
+            let kept = KeptPicture::new(ctx, RENDERINGS, &key);
+            (kept.try_draw_slow(render), kept.tries())
+        }
+        None => (render(), 0),
+    };
+    (render.map(Arc::new), Rendered { key, settings: s.clone(), tries })
+}
+
+/// Keeps `render`, made as `rendered` says. The Original pane's picture is then stale ([`WebExport::original`]).
+fn keep_rendering(app: &mut VectorcraftApp, render: Result<Arc<WebRender>, String>, rendered: Rendered) {
+    static TOKEN: AtomicU64 = AtomicU64::new(0);
+    let token = TOKEN.fetch_add(1, Ordering::Relaxed);
+    app.web_export.render = Some((format!("{}:{token}", rendered.key), render));
+    app.web_export.rendered = Some(rendered);
+    app.web_export.original = None;
+}
+
+/// Retries the kept rendering when it lacks a CMYK image and is due ([`crate::ink_retry`]).
+/// Returns whether its pixels changed. The panes take changed pixels, and a size result measured
+/// without an image for want of memory is dropped. After a failed retry the kept rendering stays
+/// and is retried after another wait.
+fn render_again(app: &mut VectorcraftApp, ctx: &egui::Context, host: &craft::ui::shell::WindowDialogs) -> bool {
+    let (Some((_, Ok(shown))), Some(last)) = (&app.web_export.render, &app.web_export.rendered) else { return false };
+    if KeptPicture::new(ctx, RENDERINGS, &last.key).tries() == last.tries {
+        return false;
+    }
+    let (shown, last) = (shown.clone(), last.clone());
+    let (render, rendered) = render_now(app, &last.settings, last.key);
+    let differs = render.as_ref().is_ok_and(|render| render.rgba != shown.rgba);
+    if differs {
+        keep_rendering(app, render, rendered);
+        if app.web_export.optimized.as_ref().is_some_and(|result| result["lacksImage"].as_bool() == Some(true)) {
+            forget_optimized(app, host);
+        }
+    } else {
+        app.web_export.rendered = Some(rendered);
+    }
+    differs
 }
 
 /// The Original pane's picture of the rendering `r` made under `key`.
@@ -781,7 +846,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let wanted = on_dialog(&host, HostedSaveForWeb::wanted_variants).unwrap_or_default();
     let look = Look::of(app);
     let art_changed = art_changed(app, art);
-    let look_changed = std::mem::replace(&mut app.web_export.look, look) != look || page_changed || art_changed;
+    let look_changed = std::mem::replace(&mut app.web_export.look, look) != look || page_changed || art_changed || render_again(app, ctx, &host);
     let has_requests = !wanted.is_empty();
     if has_requests {
         answer_variants(app, ctx, &host, &wanted);
@@ -1036,8 +1101,9 @@ fn optimize_start(app: &mut VectorcraftApp, options: &SaveForWebOptions) -> Opti
     encoded(app, &s).ok().map(|o| o.bytes.len() as u64)
 }
 
-/// `webExport.optimizeToFileSize` for the dialog's request. The settings it finds replace the
-/// dialog's, and the result is kept with the art it measured.
+/// Runs `webExport.optimizeToFileSize` for the dialog's request. The settings it finds replace the
+/// dialog's. The result records the art it measured and whether memory ran short for a CMYK image
+/// in the measurement, under `lacksImage`.
 fn run_optimize(app: &mut VectorcraftApp, req: &OptimizeRequest) -> Result<OptimizeAnswer, String> {
     let start = match req.start {
         OptimizeStart::Auto => "auto",
@@ -1049,13 +1115,16 @@ fn run_optimize(app: &mut VectorcraftApp, req: &OptimizeRequest) -> Result<Optim
         _ => "allSlices",
     };
     let p = optimize_params(app, &req.options, req.desired_k, Some(start), scope);
+    let before = vectorcraft_render::decode_failures();
     let r = app.run("webExport.optimizeToFileSize", p)?;
+    let lacks_image = vectorcraft_render::DecodeFailures::since(before).no_memory_for_inks();
     let found = app.session.web_settings(&r["settings"])?;
     app.web_export.table = serde_json::to_value(&found.color_table).unwrap_or_default();
     app.web_export.matte = Some(found.matte.clone());
-    app.web_export.optimized = Some(
-        json!({ "settings": r["settings"], "bytes": r["bytes"], "targetBytes": r["targetBytes"], "achieved": r["achieved"], "art": art_key(app) }),
-    );
+    app.web_export.optimized = Some(json!({
+        "settings": r["settings"], "bytes": r["bytes"], "targetBytes": r["targetBytes"],
+        "achieved": r["achieved"], "art": art_key(app), "lacksImage": lacks_image,
+    }));
     let natural = WebSettings { width: None, height: None, percent: None, ..found.clone() };
     let natural = render_for(app, &natural).ok().map(|(_, r)| PixelSize::new(r.width, r.height));
     let notes = io::notes_of(&r);

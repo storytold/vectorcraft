@@ -19,6 +19,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
@@ -348,7 +349,7 @@ fn tints_alike(d: &Document, w: &Swatch, source: Option<Color>) -> bool {
 /// The definitions references lead to: a document's, or the clipboard's own.
 struct Defs<'a> {
     images: &'a BTreeMap<String, vectorcraft_doc::ImageBlob>,
-    swatches: Vec<&'a Swatch>,
+    swatches: Swatches<'a>,
     symbols: &'a [Symbol],
     patterns: &'a [PatternDef],
     styles: &'a [GraphicStyle],
@@ -359,8 +360,8 @@ struct Defs<'a> {
     /// The placed files references are followed into; `None` keeps to the document's own
     /// definitions, with a placed file's brush looked up in them by its name.
     placed: Option<PlacedArt<'a>>,
-    /// Where each name is defined, built the first time a kind is followed.
-    index: DefIndex,
+    /// Where each name is defined, built the first time a kind is followed. An [`ArtLookup`] shares it.
+    index: Rc<DefIndex>,
 }
 
 /// The placed files of a document that holds their resources and names the brushes of their strokes
@@ -380,7 +381,7 @@ type NameIndex = HashMap<String, Vec<usize>>;
 /// document or library of N definitions that use each other cost N² comparisons.
 #[derive(Default)]
 struct DefIndex {
-    swatches: OnceCell<NameIndex>,
+    swatches: OnceCell<SwatchesByName>,
     symbols: OnceCell<NameIndex>,
     patterns: OnceCell<NameIndex>,
     styles: OnceCell<HashMap<u32, Vec<usize>>>,
@@ -388,6 +389,75 @@ struct DefIndex {
     para_styles: OnceCell<NameIndex>,
     brushes: OnceCell<NameIndex>,
     graph_designs: OnceCell<NameIndex>,
+}
+
+impl DefIndex {
+    /// The places of `swatches` by name.
+    fn swatches(&self, swatches: Swatches<'_>) -> &SwatchesByName {
+        self.swatches.get_or_init(|| {
+            let mut by = SwatchesByName::default();
+            for (place, w) in swatches.places() {
+                by.named.entry(w.name.clone()).or_default().push(place);
+                if let Some((base, tint)) = w.tint_of() {
+                    by.tints.entry(base.to_string()).or_default().entry(tint_key(tint)).or_default().push(place);
+                }
+            }
+            by
+        })
+    }
+
+    /// The positions of `styles` by id.
+    fn styles(&self, styles: &[GraphicStyle]) -> &HashMap<u32, Vec<usize>> {
+        self.styles.get_or_init(|| {
+            let mut by: HashMap<u32, Vec<usize>> = HashMap::new();
+            for (i, g) in styles.iter().enumerate() {
+                by.entry(g.id).or_default().push(i);
+            }
+            by
+        })
+    }
+}
+
+/// The places of swatches by their own names, and those of tint swatches by the names of the swatches they are tints of
+/// and then by their tints ([`tint_key`]).
+#[derive(Default)]
+struct SwatchesByName {
+    named: HashMap<String, Vec<SwatchPlace>>,
+    tints: HashMap<String, HashMap<u32, Vec<SwatchPlace>>>,
+}
+
+impl SwatchesByName {
+    /// The places of the tint swatches of swatch `base` at each of `tints`.
+    fn tints_of<'s>(&'s self, base: &'s str, tints: &'s HashSet<u32>) -> impl Iterator<Item = &'s Vec<SwatchPlace>> {
+        let by = self.tints.get(base);
+        tints.iter().filter_map(move |tint| by?.get(tint))
+    }
+}
+
+/// The swatches references lead to: a document's, or the clipboard's own.
+#[derive(Clone, Copy)]
+enum Swatches<'a> {
+    Document(&'a Document),
+    Listed(&'a [Swatch]),
+}
+
+impl<'a> Swatches<'a> {
+    /// Each swatch with its place, in order. The clipboard has no color groups.
+    fn places(self) -> impl Iterator<Item = (SwatchPlace, &'a Swatch)> {
+        let (document, listed) = match self {
+            Swatches::Document(d) => (Some(d), &[][..]),
+            Swatches::Listed(list) => (None, list),
+        };
+        document.into_iter().flat_map(Document::swatch_places).chain(listed.iter().enumerate().map(|(i, w)| ((0, i), w)))
+    }
+
+    /// The swatch at `place`.
+    fn at(self, place: SwatchPlace) -> Option<&'a Swatch> {
+        match self {
+            Swatches::Document(d) => SwatchIndex::swatch_at(d, place),
+            Swatches::Listed(list) => list.get(place.1),
+        }
+    }
 }
 
 /// The items of `list` named `name`, in order, `index` holding their positions (built from
@@ -425,7 +495,7 @@ impl<'a> Defs<'a> {
     fn of(d: &'a Document, brushes: &'a OnceCell<Vec<Brush>>) -> Self {
         Self {
             images: &d.images,
-            swatches: d.swatches_iter().collect(),
+            swatches: Swatches::Document(d),
             symbols: &d.symbols,
             patterns: &d.patterns,
             styles: &d.graphic_styles,
@@ -434,7 +504,7 @@ impl<'a> Defs<'a> {
             brushes: Brushes::Lazy(d, brushes, vectorcraft_brush::library),
             graph_designs: &d.graph_designs,
             placed: None,
-            index: DefIndex::default(),
+            index: Rc::default(),
         }
     }
 
@@ -450,7 +520,7 @@ impl<'a> Defs<'a> {
         for p in self.patterns {
             out.extend(all(Res::Pattern, &p.name, p.art.iter().map(|art| Source::Node(art))));
         }
-        for w in &self.swatches {
+        for (_, w) in self.swatches.places() {
             out.extend(all(Res::Swatch, &w.name, [Source::Paint(&w.paint)]));
         }
         for g in self.styles {
@@ -568,14 +638,7 @@ impl Used {
         let (res, name) = match r {
             Ref::Style(id) => {
                 if self.styles.insert(id) && id != 0 {
-                    let index = defs.index.styles.get_or_init(|| {
-                        let mut by: HashMap<u32, Vec<usize>> = HashMap::new();
-                        for (i, g) in defs.styles.iter().enumerate() {
-                            by.entry(g.id).or_default().push(i);
-                        }
-                        by
-                    });
-                    let at = index.get(&id).map_or(&[][..], Vec::as_slice);
+                    let at = defs.index.styles(defs.styles).get(&id).map_or(&[][..], Vec::as_slice);
                     todo.extend(at.iter().filter_map(|&i| defs.styles.get(i)).map(|g| Source::Appearance(&g.appearance)));
                 }
                 return;
@@ -643,7 +706,7 @@ impl Used {
             }
             Ref::PaintedOutput => {
                 if self.follow_settings && !std::mem::replace(&mut self.all_paints, true) {
-                    defs.swatches.iter().for_each(|w| self.note_name(defs, Res::Swatch, &w.name, todo));
+                    defs.swatches.places().for_each(|(_, w)| self.note_name(defs, Res::Swatch, &w.name, todo));
                     defs.patterns.iter().for_each(|p| self.note_name(defs, Res::Pattern, &p.name, todo));
                 }
                 return;
@@ -669,7 +732,10 @@ impl Used {
                 }
             }
             // A tint swatch's base, a gradient swatch's linked stops.
-            Res::Swatch => todo.extend(named(&ix.swatches, &defs.swatches, |w| &w.name, name).map(|w| Source::Paint(&w.paint))),
+            Res::Swatch => {
+                let at = ix.swatches(defs.swatches).named.get(name).map_or(&[][..], Vec::as_slice);
+                todo.extend(at.iter().filter_map(|&place| defs.swatches.at(place)).map(|w| Source::Paint(&w.paint)));
+            }
             Res::Symbol => todo.extend(named(&ix.symbols, defs.symbols, |s| &s.name, name).map(|s| Source::Node(&s.art))),
             Res::Pattern => todo.extend(named(&ix.patterns, defs.patterns, |p| &p.name, name).flat_map(|p| p.art.iter().map(|a| Source::Node(a)))),
             Res::CharStyle => todo.extend(named(&ix.char_styles, defs.char_styles, |s| &s.name, name).map(|s| Source::Attrs(&s.attrs))),
@@ -701,6 +767,24 @@ impl Used {
     fn carries(&self, w: &Swatch) -> bool {
         let named = is_base(w) || matches!(w.paint, Paint::Gradient(_));
         !w.is_reserved() && (named && self.has(Res::Swatch, &w.name) || w.tint_of().is_some_and(|(b, t)| self.has_tint(b, t)))
+    }
+
+    /// The swatches of `defs` whose names are used and those it [carries](Self::carries), in order.
+    fn swatches_of<'a>(&self, defs: &Defs<'a>) -> Vec<&'a Swatch> {
+        let Some(names) = self.names.get(&Res::Swatch) else { return vec![] };
+        let by = defs.index.swatches(defs.swatches);
+        let named = names.iter().filter_map(|name| by.named.get(name));
+        let tints = self.tints.iter().flat_map(|(base, tints)| by.tints_of(base, tints));
+        let at: BTreeSet<SwatchPlace> = named.chain(tints).flatten().copied().collect();
+        let used = |w: &&Swatch| self.has(Res::Swatch, &w.name) || self.carries(w);
+        at.into_iter().filter_map(|place| defs.swatches.at(place)).filter(used).collect()
+    }
+
+    /// The graphic styles of `defs` that are used, in order.
+    fn styles_of<'a>(&self, defs: &Defs<'a>) -> Vec<&'a GraphicStyle> {
+        let ids = self.styles.iter().filter(|id| **id != 0);
+        let at: BTreeSet<usize> = ids.filter_map(|id| defs.index.styles(defs.styles).get(id)).flatten().copied().collect();
+        at.into_iter().filter_map(|i| defs.styles.get(i)).collect()
     }
 }
 
@@ -808,16 +892,37 @@ pub struct ArtResources {
 /// Paths options. Art and image bytes count
 /// by identity, the other definitions by their saved form: working the key out walks `art` and
 /// the definitions it leads to, and reads separated image directories for their spot swatch dependencies.
+/// An [`ArtLookup`] does this for several pieces of art of one document.
 pub fn art_resources<'a>(doc: &'a Document, art: impl IntoIterator<Item = &'a Node>) -> ArtResources {
-    use std::hash::{Hash, Hasher};
-    let library = OnceCell::new();
-    let defs = Defs::of(doc, &library);
-    // The art's references shortened to the brush library's life.
-    let mut nodes: Vec<&Node> = vec![];
-    for n in art {
-        nodes.push(n);
+    ArtLookup::default().resources(doc, art)
+}
+
+/// What [`art_resources`] looks up in one version of a document: where its definitions are by name, and its brush
+/// library. Each is read when a piece of art first needs it and kept for the others. Another version of the document
+/// needs a lookup of its own.
+#[derive(Default)]
+pub struct ArtLookup {
+    library: OnceCell<Vec<Brush>>,
+    index: Rc<DefIndex>,
+}
+
+impl ArtLookup {
+    /// [`art_resources`] of `art` in `doc`, the version of the document that this lookup serves.
+    pub fn resources<'a>(&self, doc: &'a Document, art: impl IntoIterator<Item = &'a Node>) -> ArtResources {
+        let defs = Defs { index: self.index.clone(), ..Defs::of(doc, &self.library) };
+        // The art's references shortened to the brush library's life.
+        let mut nodes: Vec<&Node> = vec![];
+        for n in art {
+            nodes.push(n);
+        }
+        resources_in(doc, &defs, nodes)
     }
-    let used = Used::of(&defs, nodes);
+}
+
+/// [`art_resources`] of `nodes`, found in the definitions `defs` of `doc`.
+fn resources_in<'a>(doc: &Document, defs: &Defs<'a>, nodes: Vec<&'a Node>) -> ArtResources {
+    use std::hash::{Hash, Hasher};
+    let used = Used::of(defs, nodes);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut kept = (vec![], vec![]);
     fn saved(h: &mut impl Hasher, v: &impl serde::Serialize) {
@@ -862,15 +967,15 @@ pub fn art_resources<'a>(doc: &'a Document, art: impl IntoIterator<Item = &'a No
             }
         }
     }
-    for w in doc.swatches_iter().filter(|w| used.carries(w) || used.has(Res::Swatch, &w.name)) {
+    for w in used.swatches_of(defs) {
         saved(&mut h, w);
     }
-    for g in doc.graphic_styles.iter().filter(|g| g.id != 0 && used.styles.contains(&g.id)) {
+    for g in used.styles_of(defs) {
         saved(&mut h, g);
     }
-    if used.names.contains_key(&Res::Swatch) {
+    if let Some(names) = used.names.get(&Res::Swatch) {
         doc.spot_use_lab.hash(&mut h);
-        for (name, source) in doc.tint_sources.iter().filter(|(name, _)| used.has(Res::Swatch, name)) {
+        for (name, source) in names.iter().filter_map(|name| Some((name, doc.tint_sources.get(name)?))) {
             name.hash(&mut h);
             saved(&mut h, source);
         }
@@ -2465,7 +2570,7 @@ impl Clipboard {
     fn defs<'a>(&'a self, designs: &'a [GraphDesign]) -> Defs<'a> {
         Defs {
             images: &self.images,
-            swatches: self.swatches.iter().collect(),
+            swatches: Swatches::Listed(&self.swatches),
             symbols: &self.symbols,
             patterns: &self.patterns,
             styles: &self.graphic_styles,
@@ -2474,7 +2579,7 @@ impl Clipboard {
             brushes: Brushes::Ready(&self.brushes),
             graph_designs: designs,
             placed: None,
-            index: DefIndex::default(),
+            index: Rc::default(),
         }
     }
 
@@ -3812,15 +3917,9 @@ pub(in crate::cmd) struct SwatchIndex {
 
 impl SwatchIndex {
     pub(in crate::cmd) fn of(d: &Document) -> Self {
-        let mut index = Self::default();
-        for (i, w) in d.swatches.iter().enumerate() {
-            index.note(&w.name, (0, i));
-        }
-        for (g, group) in d.swatch_groups.iter().enumerate() {
-            index.groups.insert(group.name.clone());
-            for (i, w) in group.swatches.iter().enumerate() {
-                index.note(&w.name, (g + 1, i));
-            }
+        let mut index = Self { groups: d.swatch_groups.iter().map(|g| g.name.clone()).collect(), ..Self::default() };
+        for (place, w) in d.swatch_places() {
+            index.note(&w.name, place);
         }
         index
     }
@@ -4556,6 +4655,68 @@ mod tests {
         assert_eq!(d.patterns, [pattern("Dots 2 2", 4.0), pattern("Dots 2 3", 8.0)]);
         assert!(d.swatch("Dots 2").is_none() && d.swatch("Dots 2 3").is_some());
         assert!(out.reserved_named);
+    }
+
+    /// One lookup gives several pieces of a document's art the keys that they get on their own, and reads the swatches
+    /// once for all of them. A key follows the swatches its art leads to, those in a color group and the tint swatch of a
+    /// tint the art uses included, and the graphic style the art is linked to.
+    #[test]
+    fn a_shared_lookup_gives_each_piece_of_art_its_own_key() {
+        use vectorcraft_doc::NodeId;
+        let linked = |swatch: &str, tint: f32| Paint::Solid { color: Color::BLACK, swatch: Some(swatch.into()), tint };
+        let square = |fill: Paint| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            Node::path(NodeId(1), path, Appearance::basic(fill, Paint::None, 0.0))
+        };
+        let mut d = Document::new(100.0, 100.0);
+        d.swatches = vec![gray("Ink", 0.1), gray("Other", 0.2), Swatch { paint: linked("Ink", 0.5), ..gray("Ink 50%", 0.5) }].into();
+        d.swatch_groups = vec![vectorcraft_color::SwatchGroup { name: "Greens".into(), swatches: vec![gray("Moss", 0.3)] }].into();
+        d.patterns = vec![PatternDef::new("Dots", vec![Arc::new(square(linked("Ink", 1.0)))])];
+        let look = Appearance::basic(linked("Moss", 1.0), Paint::None, 0.0);
+        d.graphic_styles = vec![GraphicStyle { id: 7, ..GraphicStyle::new("Mossy", look) }].into();
+        let mut styled = square(Paint::solid(Color::BLACK));
+        styled.extras_mut().graphic_style = Some(7);
+        let art = [square(linked("Ink", 1.0)), square(linked("Ink", 0.5)), square(pattern_paint("Dots")), styled, square(Paint::solid(Color::BLACK))];
+
+        let passes = vectorcraft_doc::swatches::swatch_passes;
+        let before = passes();
+        let lookup = ArtLookup::default();
+        let keys = art.each_ref().map(|n| lookup.resources(&d, [n]).key);
+        assert_eq!(passes() - before, 1, "the swatches are read once");
+        assert_eq!(keys, art.each_ref().map(|n| art_resources(&d, [n]).key));
+
+        let changed = |edit: fn(&mut Document)| {
+            let mut edited = d.clone();
+            edit(&mut edited);
+            let lookup = ArtLookup::default();
+            let now = art.each_ref().map(|n| lookup.resources(&edited, [n]).key);
+            [0, 1, 2, 3, 4].map(|i| now[i] != keys[i])
+        };
+        assert_eq!(changed(|d| d.swatches[0].spot = true), [true, true, true, false, false], "Ink");
+        assert_eq!(changed(|d| d.swatches[1].spot = true), [false; 5], "a swatch that no art uses");
+        assert_eq!(changed(|d| d.swatches[2].global = false), [false, true, false, false, false], "the tint swatch of Ink");
+        assert_eq!(changed(|d| d.swatch_groups[0].swatches[0].spot = true), [false, false, false, true, false], "a grouped swatch");
+        assert_eq!(changed(|d| d.graphic_styles[0].opacity = 0.5), [false, false, false, true, false], "the graphic style");
+    }
+
+    /// The tint swatches of a swatch are found by their tints, so art that uses one of them leaves the others alone.
+    #[test]
+    fn tint_swatches_are_found_by_their_tints() {
+        let tint = |base: &str, tint: f32| {
+            let paint = Paint::Solid { color: Color::BLACK, swatch: Some(base.into()), tint };
+            Swatch { paint, ..gray(&format!("{base} {tint}"), 0.5) }
+        };
+        let list = [gray("Ink", 0.1), tint("Ink", 0.5), tint("Ink", 0.25), tint("Other", 0.5), tint("Ink", 0.5)];
+        let index = DefIndex::default();
+        let by = index.swatches(Swatches::Listed(&list));
+        let places = |base: &str, tints: &[f32]| {
+            let tints: HashSet<u32> = tints.iter().map(|t| tint_key(*t)).collect();
+            let places: BTreeSet<SwatchPlace> = by.tints_of(base, &tints).flatten().copied().collect();
+            places.into_iter().map(|(_, i)| i).collect::<Vec<_>>()
+        };
+        assert_eq!(places("Ink", &[0.5]), [1, 4]);
+        assert_eq!(places("Ink", &[0.25, 0.75]), [2]);
+        assert_eq!(places("Moss", &[0.5]), [0usize; 0]);
     }
 
     /// Only the global and spot swatches the objects use are looked for among the document's, up to
