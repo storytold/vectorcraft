@@ -19,8 +19,9 @@
   `a_command_shows_the_panels_that_shift_tab_hides_in_full_screen` in the same `reveal.rs`.
 - Presentation Mode and Full Screen Mode stay on when such a command runs. Its panel shows when the mode ends, and in
   Full Screen Mode also once Tab shows the panels. Test:
-  `a_panel_shown_in_a_full_screen_mode_is_drawn_once_the_panels_are` in the same `reveal.rs`. In a narrow window, an
-  open flyout can still cover a panel that is docked on the other side of the canvas.
+  `a_panel_shown_in_a_full_screen_mode_is_drawn_once_the_panels_are` in the same `reveal.rs`.
+- When several such commands run while the dock draws, as the steps of an action can, the panel of the last one is in
+  front of its group. Test: `the_last_command_of_a_pass_has_its_tab_in_front` in the same `reveal.rs`.
 - `ui.flattenerPreview` shows Flattener Preview also when the panel is closed, and refuses an unknown setting and one of
   the wrong type. Object › Pattern › Make and Edit Pattern, and Swatch Options of a pattern swatch, show Pattern Options
   also when it is closed. Tests: `flattener_preview_and_pattern_options_open_when_they_are_closed` in the same

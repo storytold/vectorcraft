@@ -415,6 +415,13 @@ pub(crate) fn apply(app: &mut VectorcraftApp, ctx: Option<&egui::Context>, actio
     Ok(closed)
 }
 
+/// Whether a dock pass runs, which holds the changes that its commands ask for until it ends ([`apply`]). The layout does
+/// not have them yet, so a command that shows a panel asks for its tab also when the tab is in front: an earlier command of
+/// the pass can have asked for another tab of the group.
+fn dock_pass_runs(app: &VectorcraftApp) -> bool {
+    app.ui_ctx.as_ref().is_some_and(|ctx| request_actions(ctx, Vec::<Action<String>>::new()).is_ok())
+}
+
 /// Applies the changes that commands asked a dock pass for, all or none, and returns the panels they closed. `reveal`,
 /// the panel that the last of the commands showed, comes into view ([`reveal_now`]) before [`settle`], which drops a
 /// request for the keyboard focus in a panel that does not show.
@@ -1235,7 +1242,7 @@ fn place_panel(app: &mut VectorcraftApp, panel: &str) -> Result<Value, String> {
             app.ui.open_panel = None;
             return Ok(json!({"open": null}));
         }
-        if flyout_tab(layout, panel).as_deref() != Some(panel) {
+        if dock_pass_runs(app) || flyout_tab(layout, panel).as_deref() != Some(panel) {
             // The flyout binding shows the requested panel, but does not update the workspace's active tab.
             let ctx = app.ui_ctx.clone();
             apply(app, ctx.as_ref(), vec![Action::activate(id.clone())])?;
@@ -1370,7 +1377,7 @@ pub(crate) fn reveal_panel(app: &mut VectorcraftApp, panel: &str) -> Result<Valu
     // A tool rail (the Tools panel, a toolbar made with New Toolbar) comes back as a Window-menu panel does.
     let id = panel_id(panel).ok_or_else(|| format!("unknown panel `{panel}`"))?;
     let shown = if visible(app, &id) {
-        if flyout_tab(layout_of(&app.ui), &id).is_some_and(|front| front != id) {
+        if dock_pass_runs(app) || flyout_tab(layout_of(&app.ui), &id).is_some_and(|front| front != id) {
             let ctx = app.ui_ctx.clone();
             apply(app, ctx.as_ref(), vec![Action::activate(id.clone())])?;
         }

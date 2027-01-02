@@ -104,10 +104,10 @@ fn a_command_shows_its_floating_panel_over_an_open_flyout() {
     }
 }
 
-/// Where the last frame drew the open flyout.
-fn flyout_rect(h: &Harness) -> Rect {
+/// Where the last frame drew the open flyout, or `None` when it drew none.
+fn flyout_rect(h: &Harness) -> Option<Rect> {
     let popups = craft::ui::runtime::overlay::open_popups(&h.ctx);
-    popups.iter().find(|(layer, _, _)| panel_layers(&h.app).contains(layer)).expect("the flyout is drawn").2
+    popups.iter().find(|(layer, _, _)| panel_layers(&h.app).contains(layer)).map(|(_, _, rect)| *rect)
 }
 
 /// Gives the window the width at which the flyout of Color reaches `over` points past the inner edge of the column that
@@ -115,7 +115,7 @@ fn flyout_rect(h: &Harness) -> Rect {
 /// is closed then.
 fn narrow_window(h: &mut Harness, panel: &str, over: f32) -> Pos2 {
     open_flyout(h, "color");
-    let flyout = flyout_rect(h);
+    let flyout = flyout_rect(h).expect("the flyout is drawn");
     let column = column_rect(&h.app, panel).expect("the column is drawn");
     let gap = (flyout.left() - column.right()).max(column.left() - flyout.right());
     assert!(gap > 100.0, "the canvas of the wide window keeps {panel} and the flyout apart");
@@ -127,9 +127,11 @@ fn narrow_window(h: &mut Harness, panel: &str, over: f32) -> Pos2 {
     pos2(edge, flyout.center().y)
 }
 
-/// Whether an open flyout is on top at `point`.
+/// Whether an open flyout is on top at `point`: the flyout reaches the point, and the layer on top there is the one that the
+/// middle of the flyout shows. The id of that egui layer is not the flyout's own id, which [`panel_layers`] holds.
 fn flyout_at(h: &Harness, point: Pos2) -> bool {
-    h.ctx.layer_id_at(point).is_some_and(|layer| panel_layers(&h.app).contains(&layer.id))
+    let top = |at: Pos2| h.ctx.layer_id_at(at).filter(|layer| layer.order != egui::Order::Background);
+    flyout_rect(h).is_some_and(|flyout| flyout.contains(point) && top(point).is_some() && top(point) == top(flyout.center()))
 }
 
 /// Draws frames without input for as long as the window asks for them, and at most 20.
@@ -197,7 +199,7 @@ fn a_flyout_across_the_canvas_closes_once_both_are_drawn() {
     };
     let widen_color: Step = |h| {
         open_flyout(h, "color");
-        let width = flyout_rect(h).width() + 60.0;
+        let width = flyout_rect(h).expect("the flyout is drawn").width() + 60.0;
         let ctx = h.ctx.clone();
         apply(&mut h.app, Some(&ctx), vec![Action::resize_flyout_width("color".to_owned(), Some(width))]).unwrap();
     };
@@ -555,6 +557,30 @@ fn a_focus_request_waits_for_the_panel_its_command_shows() {
     cancel_hidden_focus(&mut h.app);
     h.frames(3);
     assert!(rotate_focused(&h) && !panels_shown(&h.app), "behind a tab of the revealed edge");
+}
+
+/// Of two commands that run in one pass of the dock, the last has its panel in front, also when that panel was in front
+/// before the pass and the first command asked for another tab of its group. The field that it highlights takes the
+/// keyboard then.
+#[test]
+fn the_last_command_of_a_pass_has_its_tab_in_front() {
+    for (other, in_flyout) in [("layers", false), ("color", true)] {
+        let mut h = Harness::new();
+        h.app.run("window.panel.dock", json!({"panel": "character", "anchor": other})).unwrap();
+        h.app.run("window.panel.activate", json!({"panel": "character"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.ui.open_panel.as_deref(), in_flyout.then_some("character"), "where {other} is");
+        assert!(visible(&h.app, "character"), "Character is in front of {other}");
+        in_dock_pass(&mut h, |app| {
+            app.run("window.panel.activate", json!({"panel": other}))?;
+            app.run("type.highlightFontSize", json!({}))
+        })
+        .unwrap();
+        h.frames(4);
+        assert_eq!(front_of_group(&h.layout(), "character").as_deref(), Some("character"), "the tab beside {other}");
+        assert!(h.named("character", Role::TabPanel).is_some(), "Character is drawn beside {other}");
+        assert!(h.app.character_focus.is_none(), "the field beside {other} takes the keyboard");
+    }
 }
 
 /// A change that the layout refuses shows no panel: the flyout stays closed, and the field that was to take the keyboard
