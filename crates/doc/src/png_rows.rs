@@ -61,15 +61,18 @@ impl PngParts {
     /// [`Self::into_file`] with `chunks`, whole PNG chunks, between the header and the resolution.
     pub fn into_file_with(self, chunks: &[u8], ppi: Option<(f64, f64)>) -> Result<Vec<u8>, CodecError> {
         let resolution = ppi.map(|(x, y)| crate::ppi::phys_chunk(x, y)).unwrap_or_default();
-        let mut added = [chunks, &resolution].concat();
-        let len = self.0.iter().map(Vec::len).sum::<usize>() + added.len();
+        let len = self.0.iter().map(Vec::len).sum::<usize>() + chunks.len() + resolution.len();
         let mut file = reserved(len).map_err(|_| CodecError::LimitExceeded(NO_MEMORY.into()))?;
-        for part in self.0 {
-            // The first part holds the header, which the added chunks follow.
-            let (header, rest) = part.split_at(if file.is_empty() { HEADER.min(part.len()) } else { 0 });
-            file.extend_from_slice(header);
-            file.append(&mut added);
-            file.extend_from_slice(rest);
+        let mut parts = self.0.into_iter();
+        // The first part holds the header, which the added chunks follow.
+        let first = parts.next().unwrap_or_default();
+        let (header, rest) = first.split_at(HEADER.min(first.len()));
+        for bytes in [header, chunks, &resolution, rest] {
+            file.extend_from_slice(bytes);
+        }
+        drop(first);
+        for part in parts {
+            file.extend_from_slice(&part);
         }
         Ok(file)
     }

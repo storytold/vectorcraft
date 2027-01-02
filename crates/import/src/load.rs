@@ -510,6 +510,8 @@ fn png_at_once(img: &image::DynamicImage, icc: Option<Vec<u8>>, ppi: Option<(f64
         Some(r) => super::ppi::with_png_resolution(&png, r),
         None => png,
     };
+    // The PNG can fill its memory exactly, and there can be no room for a larger one.
+    png.try_reserve_exact(chunks.len()).map_err(err)?;
     drop(png.splice(HEADER..HEADER, chunks.iter().copied()));
     stored(png, "image/png", (img.width(), img.height()), ppi)
 }
