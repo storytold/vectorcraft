@@ -1,5 +1,6 @@
 //! The `font-scan` rule: a test that counts how often the app builds its menus or runs its docked
-//! panels while the scan of the installed fonts can still end.
+//! panels, or that asks for the object under the pointer after a move, while the scan of the
+//! installed fonts can still end.
 //!
 //! The app starts that scan in the background. When it ends, the fonts' generation changes, and the
 //! menus and the docked panels, whose keys hold that generation, are built once more. A test that
@@ -8,63 +9,203 @@
 //! scan runs there too.
 //!
 //! The rule reads the tests that read `menus.rebuilds`, `menus.tree_builds` or `dock_runs()`,
-//! themselves or through a function of the test code of their file that they call. It reports one
+//! themselves or through the functions of the test code of their file that they call. It reports one
 //! when, up to the first count, neither the test nor any function or method of the file with a name
 //! that it calls, itself or through another one, waits for the scan:
-//! `FontDb::global().family_list()` or another call that lists the installed families.
+//! `FontDb::global().family_list()`, `wait_for_installed()` or another call that lists the installed
+//! families.
+//!
+//! A tool that snaps answers a question about the object under the pointer from its last snap, which
+//! counts only while the fonts stay the same. In the crates of the interface, the rule also reports a
+//! test that sends the event of a pointer move ([`MOVES`]) and then asks a tool for that object
+//! ([`ASKS`]), itself or through functions of its file, when nothing waits for the scan before the
+//! first move. A move that the test compares with something, as in `matches!(kind, PointerKind::Move)`, is none that it
+//! sends.
 //!
 //! A test that calls a function of another file with `settle` or `steady` in its name
 //! (`settled_app()`) is not reported.
 
+use std::collections::HashSet;
+
 use super::document_date::{Code, Source, Span};
+use super::double_borrow::last_word;
+use super::flow::{Callable, callables, is_declared, path_start};
+use super::name_scopes::binders;
 use super::{
-    File, Hit, Rule, calls_at, contains, enclosing_open, in_regions, in_stringify, is_ident, let_pattern_end, matching, norm, skip_ws, split_args,
-    statement_end, statement_start, words,
+    File, Hit, Rule, TestFn, calls_at, contains, enclosing_open, in_regions, in_stringify, is_ident, let_pattern_end, matching, norm, skip_ws,
+    split_args, statement_end, statement_start, words,
 };
 
 /// Calls that wait until the installed fonts are read.
-const WAITS: &[&str] = &["family_list", "families", "listed_families"];
+const WAITS: &[&str] = &["family_list", "families", "listed_families", "wait_for_installed", "wait_for_installed_or_cancel"];
+
+/// How the paths of the crates start whose tests run the app, which scans the fonts in the background.
+const INTERFACE: &str = "crates/ui-egui";
+
+/// The calls that ask a tool for the object under the pointer.
+const ASKS: &[&str] = &["hover_target", "hover_object"];
+
+/// The events of a pointer move, each with the end of the path in front of its name.
+const MOVES: &[(&str, &str)] = &[("Move", "PointerKind::"), ("PointerMoved", "Event::")];
 
 pub(super) fn hits(file: &File) -> Vec<Hit> {
-    if !COUNTS.iter().any(|(name, _)| contains(&file.m, name.as_bytes())) {
+    let holds = |name: &str| contains(&file.m, name.as_bytes());
+    let counted = COUNTS.iter().any(|(name, _)| holds(name));
+    let asked = file.path.starts_with(INTERFACE) && ASKS.iter().any(|name| holds(name));
+    if !counted && !asked {
         return vec![];
     }
     let Some(source) = Source::new(file) else { return vec![] };
     let mut hits = vec![];
+    let all = if asked { callables(source.m) } else { vec![] };
     for t in &file.tests {
-        let test = Code { params: (t.open, t.open), body: (t.open + 1, t.close) };
-        let own = counts(&source, test).map(|at| (at, at, None));
-        let called = calls_at(source.m, test.body.0, test.body.1).into_iter().filter(|(_, _, method)| !method).find_map(|(at, name, _)| {
-            let [(helper, _)] = source.functions.get(&name)?[..] else { return None };
-            in_regions(&file.regions, helper.body.0).then(|| counts(&source, helper)).flatten().map(|inner| (at, inner, Some(helper)))
-        });
-        let Some((at, inner, helper)) = own.into_iter().chain(called).min_by_key(|&(at, ..)| at) else { continue };
-        let mut first = before(&source, test, at);
-        if let Some(helper) = helper {
-            let run = before(&source, helper, inner);
-            first.extend(arguments(&source, test, at, |index| {
-                // The helper can call this argument before it counts, itself or through another function.
-                let params = split_args(source.m, helper.params.0, helper.params.1);
-                let Some(&(from, to)) = params.get(index) else { return false };
-                let param = source.m[from..to].trim_ascii_start();
-                let param = param.strip_prefix(b"mut ").unwrap_or(param).trim_ascii_start();
-                let name = &param[..param.iter().take_while(|&&c| is_ident(c)).count()];
-                !name.is_empty() && run.iter().any(|code| !words(source.m, name, code.body.0, code.body.1).is_empty())
-            }));
-            first.extend(run);
+        if counted {
+            hits.extend(unwaited(file, &source, t, counts, |_| Some(vec![]), "counts builds that the end of the installed-font scan adds to"));
         }
-        let run = reached(&source, first, inner);
-        if run.iter().any(|&code| waits(&source, code)) {
-            continue;
+        if asked {
+            let note = "asks for the object under the pointer after a move, which the end of the installed-font scan makes the tool forget";
+            hits.extend(unwaited(file, &source, t, moves, |after| asks(&source, &all, after), note));
         }
-        let note = "counts builds that the end of the installed-font scan adds to".to_owned();
-        let mut hit = file.hit(at, Rule::FontScan, &t.name, note);
-        // A change to any function that runs up to the count can take the wait out.
-        let places: Vec<usize> = run.iter().map(|code| code.body.0).chain([inner]).collect();
-        hit.gates = source.gates(file, t, places.iter());
-        hits.push(hit);
     }
     hits
+}
+
+/// The way from `code` to the first place that `find` gives in it or in the functions of the test code that it calls:
+/// `code` and each function on the way, with the place in it where the way goes on or ends. The functions in `seen`
+/// are not read again.
+fn way(
+    file: &File,
+    source: &Source,
+    code: Code,
+    find: &impl Fn(&Source, Code) -> Option<usize>,
+    seen: &mut HashSet<usize>,
+) -> Option<Vec<(Code, usize)>> {
+    let own = find(source, code).map(|at| vec![(code, at)]);
+    let mut calls = calls_at(source.m, code.body.0, code.body.1).into_iter().filter(|&(at, _, method)| !method && !is_declared(source.m, at));
+    let called = calls.find_map(|(at, name, _)| {
+        let [(helper, _)] = source.functions.get(&name)?[..] else { return None };
+        if !in_regions(&file.regions, helper.body.0) || !seen.insert(helper.body.0) {
+            return None;
+        }
+        let rest = way(file, source, helper, find, seen)?;
+        Some([(code, at)].into_iter().chain(rest).collect::<Vec<_>>())
+    });
+    own.into_iter().chain(called).min_by_key(|way| way.first().map(|&(_, at)| at))
+}
+
+/// The hit for the first place that `find` gives in the test or in the functions of the test code that it calls.
+/// `None` when something waits for the scan before it, or when `matters` gives `None` for the code that runs after it.
+/// Otherwise `matters` gives the places there for which the scan counts.
+fn unwaited(
+    file: &File,
+    source: &Source,
+    t: &TestFn,
+    find: impl Fn(&Source, Code) -> Option<usize>,
+    matters: impl Fn(Vec<Code>) -> Option<Vec<usize>>,
+    note: &str,
+) -> Option<Hit> {
+    let test = Code { params: (t.open, t.open), body: (t.open + 1, t.close) };
+    let way = way(file, source, test, &find, &mut HashSet::new())?;
+    let (at, inner) = (way.first()?.1, way.last()?.1);
+    let mut first = vec![];
+    for (step, &(code, at)) in way.iter().enumerate() {
+        first.extend(before(source, code, at));
+        let Some(&(helper, inner)) = way.get(step + 1) else { break };
+        let run = before(source, helper, inner);
+        first.extend(arguments(source, code, at, |index| {
+            // The helper can call this argument before that place, itself or through another function.
+            let params = split_args(source.m, helper.params.0, helper.params.1);
+            let Some(&(from, to)) = params.get(index) else { return false };
+            let param = source.m[from..to].trim_ascii_start();
+            let param = param.strip_prefix(b"mut ").unwrap_or(param).trim_ascii_start();
+            let name = &param[..param.iter().take_while(|&&c| is_ident(c)).count()];
+            !name.is_empty() && run.iter().any(|code| !words(source.m, name, code.body.0, code.body.1).is_empty())
+        }));
+    }
+    let run = reached(source, first, inner);
+    if run.iter().any(|&code| waits(source, code)) {
+        return None;
+    }
+    let after = way.iter().enumerate().flat_map(|(step, &(code, at))| {
+        // The values of the arguments are made before the function on the way runs.
+        let made = if step + 1 < way.len() { arguments(source, code, at, |_| false) } else { vec![] };
+        let mut from = at + source.m[at..].iter().take_while(|&&c| is_ident(c)).count();
+        let mut parts = vec![];
+        for argument in made {
+            parts.push(Code { body: (from, argument.body.0), ..code });
+            from = argument.body.1;
+        }
+        parts.push(Code { body: (from, code.body.1), ..code });
+        parts
+    });
+    let later = matters(after.collect())?;
+    let mut hit = file.hit(at, Rule::FontScan, &t.name, note.to_owned());
+    // A change to any function that runs up to that place can take the wait out, and one to a later function can make it
+    // matter.
+    let places: Vec<usize> = run.iter().map(|code| code.body.0).chain([inner]).chain(later).collect();
+    hit.gates = source.gates(file, t, places.iter());
+    Some(hit)
+}
+
+/// Where the code in `after` asks a tool for the object under the pointer: itself, through functions of the
+/// file, or through a closure of `all` that the test made earlier. The places are in each function that leads to the
+/// question. `None` when nothing asks.
+fn asks(source: &Source, all: &[Callable], mut after: Vec<Code>) -> Option<Vec<usize>> {
+    let m = source.m;
+    let called = |c: &&Callable| {
+        let Some((from, to)) = c.scope else { return false };
+        after.iter().any(|code| !words(m, c.name.as_bytes(), from.max(code.body.0), to.min(code.body.1)).is_empty())
+    };
+    let closures: Vec<Code> = all.iter().filter(called).map(|c| Code { params: (c.body.0, c.body.0), body: c.body }).collect();
+    after.extend(closures);
+    let is_question = |code: &Code| calls_at(m, code.body.0, code.body.1).iter().any(|(_, name, _)| ASKS.contains(&name.as_str()));
+    let run = reached(source, after, usize::MAX);
+    if !run.iter().any(is_question) {
+        return None;
+    }
+    let leads = run.into_iter().filter(|&code| reached(source, vec![code], usize::MAX).iter().any(is_question));
+    Some(leads.map(|code| code.body.0).collect())
+}
+
+/// Whether the code from `from` on compares something with the event at `at`, and does not send it: the event is in the
+/// pattern of a `let`, of a `match` arm or of a `matches!`, beside a `==` or a `!=`, or a value of an `assert_eq!`.
+fn is_compared(m: &[u8], from: usize, at: usize) -> bool {
+    let is_operator = |code: &[u8]| code.starts_with(b"==") || code.starts_with(b"!=");
+    let head = m[..path_start(m, at)].trim_ascii_end();
+    let name = at + m[at..].iter().take_while(|&&c| is_ident(c)).count();
+    let end = matching(m, name).filter(|_| m[name] == b'(').map_or(name, |close| close + 1);
+    if is_operator(&m[head.len().saturating_sub(2)..head.len()]) || is_operator(&m[skip_ws(m, end)..]) {
+        return true;
+    }
+    let in_let = words(m, b"let", from, at).into_iter().any(|own| at < let_pattern_end(m, own + "let".len()));
+    if in_let || binders(m).arms().iter().any(|arm| arm.start <= at && at < arm.arrow) {
+        return true;
+    }
+    let mut is_sent = false;
+    for open in std::iter::successors(enclosing_open(m, at), |&open| enclosing_open(m, open)).take_while(|&open| open >= from) {
+        let head = m[..open].trim_ascii_end();
+        let is_macro = head.ends_with(b"!");
+        let name = last_word(head.strip_suffix(b"!").unwrap_or(head));
+        let in_first = || split_args(m, open + 1, matching(m, open).unwrap_or(m.len())).first().is_some_and(|&(_, to)| at < to);
+        if is_macro && (name == b"matches" && !in_first() || !is_sent && (name.ends_with(b"assert_eq") || name.ends_with(b"assert_ne"))) {
+            return true;
+        }
+        // `Some(…)` holds the event, and a function gets it.
+        is_sent |= !is_macro && name.first().is_some_and(u8::is_ascii_lowercase);
+    }
+    false
+}
+
+/// The first place where `code` names the event of a pointer move to send it, by its path or after a `use`.
+fn moves(source: &Source, code: Code) -> Option<usize> {
+    let m = source.m;
+    let (from, to) = code.body;
+    let imports: Vec<Span> = words(m, b"use", from, to).into_iter().map(|at| (at, statement_end(m, at))).collect();
+    let named = MOVES.iter().flat_map(|(name, of)| {
+        let paths = words(m, name.as_bytes(), from, to).into_iter().map(|at| (at, &m[path_start(m, at)..at]));
+        paths.filter(|(_, path)| path.is_empty() || path.ends_with(of.as_bytes())).map(|(at, _)| at)
+    });
+    named.filter(|&at| !in_regions(&imports, at) && !in_stringify(m, from, to, at) && !is_compared(m, from, at)).min()
 }
 
 /// The counters: a field of the menus, or a function without arguments.
@@ -313,6 +454,98 @@ mod tests {
         ] {
             assert_eq!(found(&src), [], "{src}");
         }
+    }
+
+    /// Functions of a test file that send events of the pointer and ask for the box of the object under it.
+    const POINTER: &str = "fn send(app: &mut App, kinds: &[PointerKind], at: Point) {\nfor kind in kinds {\ndispatch(app, *kind, at);\n}\n}\n\
+        fn outline_box(app: &mut App, at: Point) -> Option<Rect> {\nhover_target(app, at).map(|h| h.bounds())\n}\n";
+
+    /// The lines of the hits in a test with `body` in the file at `path`, which has the functions of [`POINTER`] and `more`.
+    fn hovered(path: &str, body: &str, more: &str) -> Vec<usize> {
+        let src = format!("#[test]\nfn t() {{\nlet mut app = blank();\n{body}\n}}\n{POINTER}{more}");
+        lint_file(path, &src, &Ctx::default()).into_iter().filter(|h| h.rule.id() == "font-scan").map(|h| h.line).collect()
+    }
+
+    const CANVAS: &str = "crates/ui-egui/src/canvas/selection/tests.rs";
+
+    #[test]
+    fn a_question_after_a_move_without_a_wait_for_the_fonts_is_found() {
+        let sent = "send(&mut app, &[vectorcraft_tools::PointerKind::Move], at);\nassert!(outline_box(&mut app, at).is_some());";
+        assert_eq!(hovered(CANVAS, sent, ""), [4]);
+        for (body, line) in [
+            (
+                "let hover_box = |app: &mut App, at: Point| {\nsend(app, &[Move], at);\noutline_box(app, at)\n};\nassert!(hover_box(&mut app, at).is_some());",
+                5,
+            ),
+            ("send(&mut app, &[PointerKind::Move], at);\nFontDb::global().wait_for_installed();\nassert!(outline_box(&mut app, at).is_some());", 4),
+            ("canvas_frame(&mut app, vec![egui::Event::PointerMoved(at)]);\nassert!(app.session.hover_object(at, mods, view).is_some());", 4),
+            (
+                "let hovered = |app: &mut App| outline_box(app, at).is_some();\nsend(&mut app, &[PointerKind::Move], at);\nassert!(hovered(&mut app));",
+                5,
+            ),
+            // A move that the test sends after it compared one, or while it compares something else.
+            (
+                "assert!(matches!(kind, PointerKind::Move));\nsend(&mut app, &[PointerKind::Move], at);\nassert!(outline_box(&mut app, at).is_some());",
+                5,
+            ),
+            ("assert!(matches!(sent(&mut app, PointerKind::Move), Some(_)));\nassert!(outline_box(&mut app, at).is_some());", 4),
+            ("assert_eq!(sent(&mut app, PointerKind::Move), 1);\nassert!(outline_box(&mut app, at).is_some());", 4),
+            ("match kind {\nKind::Mouse => send(&mut app, &[PointerKind::Move], at),\n_ => {}\n}\nassert!(outline_box(&mut app, at).is_some());", 5),
+        ] {
+            assert_eq!(hovered(CANVAS, body, ""), [line], "{body}");
+        }
+        let helper = "fn after_move(app: &mut App, at: Point) -> Option<Rect> {\nsend(app, &[PointerKind::Move], at);\noutline_box(app, at)\n}\n";
+        let asked = "app.select_tool(\"rotate\");\nassert!(after_move(&mut app, at).is_some());";
+        assert_eq!(hovered(CANVAS, asked, helper), [5]);
+        let again = helper.replace("send(", "if app.is_busy() {\nafter_move(app, at);\n}\nsend(");
+        assert_eq!(hovered(CANVAS, asked, &again), [5], "a function that calls itself");
+        let sends = "fn move_to(app: &mut App, at: Point) {\nsend(app, &[PointerKind::Move], at);\n}\n";
+        let after_move = helper.replace("send(app, &[PointerKind::Move], at);", "move_to(app, at);");
+        assert_eq!(hovered(CANVAS, asked, &format!("{sends}{after_move}")), [5], "a move through two functions");
+        let late = after_move.replace("outline_box(", "FontDb::global().wait_for_installed();\noutline_box(");
+        assert_eq!(hovered(CANVAS, asked, &format!("{sends}{late}")), [5], "a wait after the move");
+        let early = after_move.replace("move_to(", "FontDb::global().wait_for_installed();\nmove_to(");
+        assert!(hovered(CANVAS, asked, &format!("{sends}{early}")).is_empty(), "a wait before the move");
+        let takes = format!("{sends}fn forward<T>(app: &mut App, at: Point, seen: T) -> T {{\nmove_to(app, at);\nseen\n}}\n");
+        assert_eq!(hovered(CANVAS, "forward(&mut app, at, |app: &mut App| outline_box(app, at));", &takes), [4], "a closure that runs later");
+        assert!(hovered(CANVAS, "forward(&mut app, at, outline_box(&mut app, at));", &takes).is_empty(), "a question before the move");
+    }
+
+    #[test]
+    fn a_change_to_a_function_that_leads_to_the_question_counts() {
+        let body = "send(&mut app, &[PointerKind::Move], at);\nother();\nassert!(shown(&mut app, at));";
+        let more = "fn shown(app: &mut App, at: Point) -> bool {\noutline_box(app, at).is_some()\n}\nfn other() {\nstep();\n}\n";
+        let src = format!("#[test]\nfn t() {{\nlet mut app = blank();\n{body}\n}}\n{POINTER}{more}");
+        let hits: Vec<_> = lint_file(CANVAS, &src, &Ctx::default()).into_iter().filter(|h| h.rule.id() == "font-scan").collect();
+        assert_eq!(hits.iter().map(|h| h.line).collect::<Vec<_>>(), [4]);
+        let counted: Vec<usize> = (13..=21).filter(|&line| touches(&hits[0], Some(&[line].into()))).collect();
+        assert_eq!(counted, [13, 14, 15, 16, 17, 18], "`outline_box` and `shown`, and not `other`");
+    }
+
+    #[test]
+    fn a_question_after_a_wait_or_without_a_move_passes() {
+        let waits = "fn after_move(app: &mut App, at: Point) -> Option<Rect> {\nvectorcraft_text::FontDb::global().wait_for_installed();\nsend(app, &[PointerKind::Move], at);\noutline_box(app, at)\n}\n";
+        assert!(hovered(CANVAS, "assert!(after_move(&mut app, at).is_some());", waits).is_empty());
+        for body in [
+            "FontDb::global().wait_for_installed();\nsend(&mut app, &[PointerKind::Move], at);\nassert!(outline_box(&mut app, at).is_some());",
+            "use vectorcraft_tools::PointerKind::{Down, Move};\nFontDb::global().wait_for_installed();\nsend(&mut app, &[Move], at);\nassert!(outline_box(&mut app, at).is_some());",
+            "assert!(outline_box(&mut app, at).is_some());",
+            "send(&mut app, &[PointerKind::Move], at);\nassert!(app.session.active().is_some());",
+            "assert!(outline_box(&mut app, at).is_none());\nsend(&mut app, &[PointerKind::Move], at);\nassert!(app.session.active().is_some());",
+            "app.run_tool(Tool::Move);\nassert!(outline_box(&mut app, at).is_some());",
+            // The test compares an event with a move, and sends none.
+            "assert!(matches!(event.kind, PointerKind::Move));\nassert!(outline_box(&mut app, at).is_some());",
+            "assert!(matches!(events.last(), Some(Event::PointerMoved(_))));\nassert!(outline_box(&mut app, at).is_some());",
+            "assert!(event.kind == PointerKind::Move);\nassert!(outline_box(&mut app, at).is_some());",
+            "assert!(PointerKind::Move != event.kind);\nassert!(outline_box(&mut app, at).is_some());",
+            "assert_eq!(kinds.last(), Some(&PointerKind::Move));\nassert!(outline_box(&mut app, at).is_some());",
+            "if let Some(Event::PointerMoved(to)) = events.last() {\nassert!(outline_box(&mut app, *to).is_some());\n}",
+            "match event.kind {\nPointerKind::Down | PointerKind::Move => {}\n_ => panic!(),\n}\nassert!(outline_box(&mut app, at).is_some());",
+        ] {
+            assert!(hovered(CANVAS, body, "").is_empty(), "{body}");
+        }
+        let sent = "send(&mut app, &[PointerKind::Move], at);\nassert!(outline_box(&mut app, at).is_some());";
+        assert!(hovered("crates/tools/src/circle/tests.rs", sent, "").is_empty(), "a tool without an app");
     }
 
     #[test]

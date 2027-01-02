@@ -169,6 +169,9 @@ fn turning_the_preference_off_cancels_a_waiting_automatic_save() {
 /// Writing the document would end the typing, to lay its type out in the changed fonts.
 #[test]
 fn fonts_that_change_during_typing_cancel_a_waiting_automatic_save() {
+    if !crate::testing::in_own_process("tests::autosave::fonts_that_change_during_typing_cancel_a_waiting_automatic_save") {
+        return;
+    }
     let (d, path, before, mut app) = held_behind("typing-fonts");
     let a = app.session.documents()[0].uid;
     app.run("document.activate", json!({"index": 0})).unwrap();
@@ -347,6 +350,9 @@ fn a_drag_in_progress_holds_a_round() {
 /// Saving would keep the typing to lay the type out in the changed fonts, and so end it.
 #[test]
 fn typing_while_the_fonts_changed_holds_a_round() {
+    if !crate::testing::in_own_process("tests::autosave::typing_while_the_fonts_changed_holds_a_round") {
+        return;
+    }
     round_waits_for(
         "typing",
         |app| {

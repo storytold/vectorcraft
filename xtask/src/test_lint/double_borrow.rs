@@ -47,8 +47,8 @@ use super::flow::{Callable, Span, binding, callables, destructured, locals, path
 use super::message_borrow::{COMPARING, GUARDS, Guard, guard_end, guards, shared_app};
 use super::name_scopes::binders;
 use super::{
-    File, Hit, Rule, calls_at, closure_body_end, closure_params_end, contains, enclosing_open, in_regions, is_assignment, is_ident, item_at,
-    let_pattern_end, matching, norm, skip_ws, split_args, statement_end, words,
+    File, Hit, Rule, calls_at, closure_body_end, closure_params_end, contains, enclosing_open, find, in_regions, is_assignment, is_ident, item_at,
+    let_pattern_end, matching, name_at, norm, skip_turbofish, skip_ws, split_args, statement_end, words,
 };
 
 /// The macros that drop the temporary values of their condition before they write the message.
@@ -84,6 +84,9 @@ const RELOCKS: &[&str] = &[
 
 /// The words that start a statement which ends with its block.
 const BLOCKS: &[&str] = &["async", "enum", "extern", "fn", "for", "if", "impl", "loop", "match", "mod", "pub", "struct", "trait", "unsafe", "while"];
+
+/// Those of them with a value or a pattern in front of the block.
+const HEADS: &[&str] = &["for", "if", "match", "while"];
 
 /// The words after which an expression starts.
 const BEFORE_VALUE: &[&str] = &["async", "break", "else", "if", "in", "match", "move", "return", "while"];
@@ -213,12 +216,12 @@ fn macro_name(head: &[u8]) -> &str {
 }
 
 /// The name that `head` ends with, or nothing.
-fn last_word(head: &[u8]) -> &[u8] {
+pub(super) fn last_word(head: &[u8]) -> &[u8] {
     &head[head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count()..]
 }
 
 /// The statement, or the arm of a `match`, that holds `at` in the block whose code starts at `from`.
-fn statement(m: &[u8], from: usize, at: usize) -> Span {
+pub(super) fn statement(m: &[u8], from: usize, at: usize) -> Span {
     let is_let = |start: usize| is_word(m, first_word(m, start), "let");
     let (mut start, mut next) = (from, from);
     while next < at {
@@ -235,12 +238,14 @@ fn statement(m: &[u8], from: usize, at: usize) -> Span {
             }
             b'(' | b'[' | b'{' => {
                 let Some(close) = matching(m, next) else { return (start, at) };
-                if ends_with_block(m, start, next, close) {
+                // Braces around `at` are in the statement.
+                if close < at && ends_with_block(m, start, next, close) {
                     start = close + 1;
                 }
                 next = close + 1;
             }
-            _ => next += 1,
+            // The `,` in `collect::<HashMap<_, _>>()` ends nothing either.
+            _ => next = skip_turbofish(m, next).max(next + 1),
         }
     }
     while next < m.len() {
@@ -256,20 +261,46 @@ fn statement(m: &[u8], from: usize, at: usize) -> Span {
                     break;
                 }
             }
-            _ => next += 1,
+            _ => next = skip_turbofish(m, next).max(next + 1),
         }
     }
-    (start, next)
+    (start, next.min(m.len()))
 }
 
 /// Whether the statement at `start` ends with the block from `open` to `close`.
 fn ends_with_block(m: &[u8], start: usize, open: usize, close: usize) -> bool {
     let first = first_word(m, start);
     let after = skip_ws(m, close + 1);
+    // `for Row { id, .. } in rows {`
+    let in_head = || HEADS.iter().any(|word| is_word(m, first, word)) && holds_fields(m, open);
     m[open] == b'{'
         && (first == open || BLOCKS.iter().any(|word| is_word(m, first, word)) || m[first..open].trim_ascii_end().ends_with(b"!"))
         && !is_word(m, after, "else")
         && !matches!(m.get(after), Some(b'.' | b'?'))
+        && !in_head()
+}
+
+/// Whether the braces at `open` hold fields, as in `json!({"id": 1})` and `Row { id, .. }`, and no code.
+pub(super) fn holds_fields(m: &[u8], open: usize) -> bool {
+    let first = skip_ws(m, open + 1);
+    let end = match m.get(first) {
+        Some(b'"') => find(m, b"\"", first + 1).map_or(first, |quote| quote + 1),
+        _ => name_at(m, first).1,
+    };
+    // `Row { id }` has a type in front of it. In `if READY { id }` that is a constant, and `-> Value { id }` is the body
+    // of a function.
+    let head = m[..open].trim_ascii_end();
+    let name = last_word(head);
+    let is_type = name.first().is_some_and(u8::is_ascii_uppercase) && name.iter().any(u8::is_ascii_lowercase);
+    let is_body = m[..path_start(m, head.len() - name.len())].trim_ascii_end().ends_with(b"->");
+    let is_field = first < end && matches!(m.get(skip_ws(m, end)), Some(b',' | b'}'));
+    first < end && is_labeled(m, end) || is_type && !is_body && (is_field || m[first..].starts_with(b".."))
+}
+
+/// Whether one `:` follows the name that ends at `end`, as it does after the name of a field, a parameter or a constant.
+pub(super) fn is_labeled(m: &[u8], end: usize) -> bool {
+    let next = skip_ws(m, end);
+    m.get(next) == Some(&b':') && m.get(next + 1) != Some(&b':')
 }
 
 /// Where the statement at `start` begins, after its attributes and its label.
@@ -592,6 +623,7 @@ mod tests {
             "cell.borrow_mut().push(cell.borrow().len());",
             "f(cell.borrow().len(), cell.borrow_mut().pop());",
             "let n = cell.borrow_mut().len() + if flag { 0 } else { cell.borrow().len() };",
+            "cell.borrow_mut().iter().map(pair).collect::<HashMap<_, _>>().insert(cell.borrow().len(), 1);",
             "if !(cell.borrow_mut().is_empty() == cell.borrow().is_empty()) {}",
             "let pair = (Some(cell.borrow_mut()), cell.borrow());",
             "assert_eq! { cell.borrow_mut().len(), cell.borrow().len() }",
@@ -714,6 +746,8 @@ mod tests {
             "match kind {\n    A => panel.app().a = 1,\n    B => panel.app().b = 1,\n}",
             "match kind {\n    A if panel.app().a => panel.app().b = 1,\n    _ => {}\n}",
             "match panel.app().a {\n    1 => {}\n    _ => {}\n}\npanel.app().run(\"b\");",
+            "for Row { id, .. } in panel.app().rows() {\n    select(id);\n}\npanel.app().run(\"b\");",
+            "if let Row { id: Some(id) } = panel.app().row {\n    select(id);\n}\npanel.app().run(\"b\");",
             "for id in ids {\n    panel.app().select(id);\n}\npanel.app().run(\"b\");",
             "let n = { panel.app().a } + panel.app().b;",
             "let text = format!(\"{}\", panel.app().a) + &panel.app().b;",
