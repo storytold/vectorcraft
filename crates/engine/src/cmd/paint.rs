@@ -252,21 +252,21 @@ impl Session {
         }
     }
 
-    /// After the undo groups of the documents `closed` closed: a cancel that took back edits (`canceled`) also takes back
-    /// the paints applied in them, and the paints of the other open groups stay. Nothing is kept once no group is open.
-    pub(crate) fn end_paints_outside_groups(&mut self, closed: &[u64], canceled: bool) {
+    /// After the undo groups of the documents `closed` closed: a cancel that took back edits in the documents `canceled`
+    /// also takes back the paints applied in their groups. The paints of the other groups stay, closed or open. Nothing is
+    /// kept once no group is open.
+    pub(crate) fn end_paints_outside_groups(&mut self, closed: &[u64], canceled: &[u64]) {
         if let Some(kept) = &mut self.paints_outside_groups {
-            if canceled {
-                let left = kept.without_groups(closed);
+            if !canceled.is_empty() {
+                let left = kept.without_groups(canceled);
                 self.last_solid = left.last_solid;
                 self.last_gradient = left.last_gradient;
                 self.recent_colors = left.recent_colors;
                 if self.batch_stash.is_some() {
                     self.pending_paint = left.pending;
                 }
-            } else {
-                kept.leave_groups(|uid| closed.contains(&uid));
             }
+            kept.leave_groups(|uid| closed.contains(&uid));
         }
         if let Some(stash) = &mut self.batch_stash {
             stash.step_group = stash.step_group.filter(|uid| !closed.contains(uid));

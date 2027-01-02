@@ -1889,7 +1889,7 @@ steps available before its edits. An internal edit scope that rolls back after a
 also restores those steps. Accepting a group with edits replaces the previous Redo history.
 When the canceled group had edits, the last color, the last gradient and the recent colors are then those
 applied before the group or outside it, such as in another document. A color applied in the undo group of
-another document stays too, unless that group is canceled as well. This is the same in a
+another document stays too, unless that group had edits and is canceled as well. This is the same in a
 `command.batch`, after it and without one. It also takes back the colors that a `standalonePaints` step or
 an `action.batch` step of the group remembered as it ended.
 In a `command.batch`, canceling a group takes back only the edits made since the group began. The edits

@@ -289,7 +289,8 @@ impl Session {
         let mut restored_item = None;
         let held = self.held_interaction.as_ref().map(|h| h.uid);
         let mut held_first = None;
-        let mut edits_dropped = false;
+        // The documents whose canceled groups had edits, which take their paints back with them.
+        let mut paints_dropped = vec![];
         let mut preview_discarded = false;
         let mut closed = vec![];
         for st in &mut self.docs {
@@ -308,7 +309,9 @@ impl Session {
                     }
                     journal.extend(g.journal);
                     steps.extend(g.steps);
-                    edits_dropped |= !g.own_step;
+                    if !g.own_step {
+                        paints_dropped.push(st.uid);
+                    }
                     if let Some(stash) = &mut self.batch_stash {
                         stash.canceled_groups.push((g.id.clone(), group_step));
                     }
@@ -402,7 +405,7 @@ impl Session {
         if preview_discarded {
             self.set_pending_paint(None);
         }
-        self.end_paints_outside_groups(&closed, edits_dropped);
+        self.end_paints_outside_groups(&closed, &paints_dropped);
         for (uid, edits) in swatches_restored {
             self.deliver_swatch_changes(uid, &edits, Delivery::Undo);
         }
