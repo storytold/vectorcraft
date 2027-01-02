@@ -168,14 +168,15 @@ pub(crate) fn images_with_other_art(st: &vectorcraft_engine::DocState, memo: &mu
         return found;
     }
     let (mut image, mut other) = (false, false);
-    let found = st.selection.objects.iter().any(|id| {
-        if st.doc.node(*id).is_some_and(|o| matches!(o.kind, NodeKind::Image(_))) {
-            image = true;
-        } else {
-            other = true;
-        }
-        image && other
-    });
+    let found = !st.selects_none(vectorcraft_engine::cmd::ObjectKinds::IMAGE)
+        && st.selection.objects.iter().any(|id| {
+            if st.doc.node(*id).is_some_and(|o| matches!(o.kind, NodeKind::Image(_))) {
+                image = true;
+            } else {
+                other = true;
+            }
+            image && other
+        });
     *memo = Some((key, found));
     found
 }

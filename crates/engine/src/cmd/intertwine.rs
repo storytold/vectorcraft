@@ -87,6 +87,9 @@ pub fn specs() -> Vec<CommandSpec> {
 /// None while an object of a dynamic symbol instance's art is selected.
 fn selected_groups(s: &Session) -> Vec<NodeId> {
     let Some(st) = s.active().filter(|st| st.selection.symbol_part.is_none()) else { return vec![] };
+    if st.touches_none(super::ObjectKinds::INTERTWINE) {
+        return vec![];
+    }
     let mut out = vec![];
     let mut seen = HashSet::new();
     for id in &st.selection.objects {

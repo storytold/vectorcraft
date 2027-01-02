@@ -6,6 +6,7 @@ use super::{Node, Value, VectorcraftApp, unbound};
 use crate::panels::{action_studio, option_rows};
 use craft::keymap::{Chord, CommandRef};
 use std::sync::Arc;
+use vectorcraft_engine::cmd::ObjectKinds;
 use vectorcraft_engine::cmd::prefscmds::PREF_CATEGORIES;
 
 /// Label for toggles whose text flips (Outline/Preview, Hide/Show …).
@@ -73,7 +74,7 @@ const SWITCHES: &[Flip] = &[
     // Edit Contents reads Edit Envelope while the contents of the first selected envelope are being edited, which the
     // command goes by.
     ("object.envelope.editContents", "Edit Envelope", "Edit Contents", |app| {
-        app.session.active().filter(|st| st.selection.symbol_part.is_none()).is_some_and(|st| {
+        app.session.active().filter(|st| st.selection.symbol_part.is_none() && !st.touches_none(ObjectKinds::ENVELOPE)).is_some_and(|st| {
             let mut find = st.doc.nearest_finder();
             let envelope = |n: &vectorcraft_doc::Node| matches!(n.kind, vectorcraft_doc::NodeKind::Envelope { .. });
             let first = st.selection.objects.iter().find_map(|id| find.nearest(*id, envelope));

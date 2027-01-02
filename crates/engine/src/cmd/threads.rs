@@ -82,8 +82,12 @@ pub fn specs() -> Vec<CommandSpec> {
 fn has_thread_selection(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     let st = s.active().ok_or("no document open")?;
-    let selected: Ids = st.selection.objects.iter().copied().collect();
-    if st.doc.text_threads.iter().flatten().any(|id| selected.contains(id)) { Ok(()) } else { Err("no threaded text selected".into()) }
+    let mut frames = st.doc.text_threads.iter().flatten().peekable();
+    let found = frames.peek().is_some() && !st.selects_none(super::ObjectKinds::TEXT) && {
+        let selected: Ids = st.selection.objects.iter().copied().collect();
+        frames.any(|id| selected.contains(id))
+    };
+    if found { Ok(()) } else { Err("no threaded text selected".into()) }
 }
 
 /// The text object `id` when it can be a frame of a thread: area type or type on a path.
@@ -1277,7 +1281,7 @@ fn has_threadable_selection(s: &Session) -> std::result::Result<(), String> {
     has_multi(s)?;
     let ids = selected_roots(s).map_err(|e| e.to_string())?;
     let st = s.active().ok_or("no document open")?;
-    if can_thread(&st.doc, &ids) { Ok(()) } else { Err(NOT_THREADABLE.into()) }
+    if !st.touches_none(super::ObjectKinds::TEXT) && can_thread(&st.doc, &ids) { Ok(()) } else { Err(NOT_THREADABLE.into()) }
 }
 
 fn create(s: &mut Session, _: &Value) -> Result<Value> {

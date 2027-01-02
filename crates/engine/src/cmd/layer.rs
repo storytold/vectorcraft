@@ -932,7 +932,13 @@ pub fn can_collect_in_new(st: &crate::DocState, ids: &[NodeId]) -> bool {
 /// [`can_collect_in_new`] for the selected objects, which `layer.collectInNew` takes when no row is
 /// highlighted.
 pub fn can_collect_selection(st: &crate::DocState) -> bool {
-    st.selection.symbol_part.is_none() && st.highlighted_rows().is_empty() && can_collect_in_new(st, &super::edit::selection_roots(st))
+    if st.selection.symbol_part.is_some() || !st.highlighted_rows().is_empty() {
+        return false;
+    }
+    let roots = super::edit::selection_roots(st);
+    // Plain layers give up any object, and take a new layer with it anywhere outside isolation mode and mask editing.
+    let in_plain_layers = st.isolation.is_none() && st.doc.mask_edit.is_none() && st.within_none(super::ObjectKinds::NOT_PLAIN_LAYER);
+    (in_plain_layers && st.draws_own_stacks() && !roots.is_empty()) || can_collect_in_new(st, &roots)
 }
 
 /// The document version, isolation and rows of the last [`can_collect_in_new`], and its answer. The

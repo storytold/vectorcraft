@@ -41,6 +41,7 @@ use vectorcraft_doc::setup::{LANGUAGES, char_language_name};
 use vectorcraft_doc::text::TypeAntiAlias;
 use vectorcraft_doc::{CharStyle, Document, NodeId, NodeKind, RubyAlign, RubyPosition, RubySpan, Selection, SymbolPart, TextKind, TextObject};
 use vectorcraft_engine::DocState;
+use vectorcraft_engine::cmd::ObjectKinds;
 use vectorcraft_engine::cmd::clipboard::Clipboard;
 use vectorcraft_engine::cmd::type_selection::{CARET_KERNING, TYPE_SELECTION};
 use vectorcraft_tools::{Mods, ToolKey};
@@ -70,7 +71,7 @@ fn text_style_in(app: &VectorcraftApp, state: &DocState, doc: &vectorcraft_doc::
     {
         return Some((vectorcraft_text::edit::insertion_style(&t.runs, a, b), t.para_at(t.paragraphs_in(a, a).start).clone()));
     }
-    let NodeKind::Text(t) = &first_selected_text_node_in(doc, &state.selection)?.kind else { return None };
+    let NodeKind::Text(t) = &selected_text_node_of(state, doc)?.kind else { return None };
     Some((t.first_style(), t.para_at(0).clone()))
 }
 
@@ -203,7 +204,13 @@ pub(crate) fn first_selected_text(app: &VectorcraftApp) -> Option<&vectorcraft_d
 /// their descendants, in selection order, then paint order within each selected object.
 fn first_selected_text_node(app: &VectorcraftApp) -> Option<&vectorcraft_doc::Node> {
     let st = app.session.active()?;
-    first_selected_text_node_in(&st.doc, &st.selection)
+    selected_text_node_of(st, &st.doc)
+}
+
+/// [`first_selected_text_node_in`] `doc`, the document of `st` or another state of it, for the selection of `st`.
+pub(crate) fn selected_text_node_of<'a>(st: &DocState, doc: &'a Document) -> Option<&'a vectorcraft_doc::Node> {
+    let no_type = std::ptr::eq(doc, st.doc.as_ref()) && st.selects_none(ObjectKinds::HOLDS_TEXT);
+    if no_type { None } else { first_selected_text_node_in(doc, &st.selection) }
 }
 
 pub(crate) fn first_selected_text_node_in<'a>(doc: &'a Document, selection: &Selection) -> Option<&'a vectorcraft_doc::Node> {
@@ -230,7 +237,7 @@ pub(crate) fn shared_text_flag(app: &VectorcraftApp, f: impl Fn(&vectorcraft_doc
             _ => None,
         });
     }
-    let st = app.session.active()?;
+    let st = app.session.active().filter(|st| !st.selects_none(ObjectKinds::HOLDS_TEXT))?;
     let mut value: Option<bool> = None;
     let mut mixed = false;
     let mut saw = false;
@@ -1360,6 +1367,9 @@ fn build_selected_stories(st: &DocState) -> Vec<NodeId> {
     #[cfg(test)]
     STORY_BUILDS.set(STORY_BUILDS.get() + 1);
     let mut frames = Vec::new();
+    if st.selects_none(ObjectKinds::HOLDS_TEXT) {
+        return frames;
+    }
     let mut taken = HashSet::new();
     for selected in st.selection.objects.iter().filter_map(|id| st.doc.node(*id)) {
         selected.walk(&mut |child| {
@@ -3110,7 +3120,7 @@ impl RubyFields {
 /// in selection order, and a selected type object itself counts ([`ruby_target`] and
 /// [`ruby_blocked`] both read the selection through this, so they agree on how many there are).
 fn ruby_nodes(app: &VectorcraftApp) -> Vec<(NodeId, TextKind)> {
-    let Some(st) = app.session.active() else { return Vec::new() };
+    let Some(st) = app.session.active().filter(|st| !st.selects_none(ObjectKinds::HOLDS_TEXT)) else { return Vec::new() };
     let mut out = Vec::new();
     for node in st.selection.objects.iter().filter_map(|id| st.doc.node(*id)) {
         node.walk(&mut |n| {

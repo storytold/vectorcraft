@@ -21,6 +21,62 @@ use crate::tests::taskbar::{click, offer, on_canvas};
 include!("../tests/support/canvas/tests.rs");
 
 #[test]
+fn canvas_stops_measuring_only_for_visible_damage_that_needs_a_whole_frame() {
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect};
+
+    let _view = crate::testing::DefaultProofView::new();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 64, "height": 64})).unwrap();
+    app.run("shape.rectangle", json!({"x": 52, "y": 30, "width": 4, "height": 4})).unwrap();
+    app.canvas.worker_started = true;
+    let ctx = crate::testing::ui_context();
+    shapes(&mut app, &ctx);
+    shapes(&mut app, &ctx);
+    let (old, opts) = app.canvas.shown.clone().unwrap();
+    let key = CacheKey { revision: app.canvas.key.as_ref().unwrap().revision + 1, ..app.canvas.key.clone().unwrap() };
+    let edited = |boxes: &[Rect]| {
+        let mut doc = (*old).clone();
+        let layer = doc.layers[0].id;
+        for (i, &b) in boxes.iter().enumerate() {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut node = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(b), look);
+            // A solid at the end lets the renderer's stats show whether measurement reached it.
+            if i > 0 && i + 1 == boxes.len() {
+                node.appearance.effects.push(Effect {
+                    id: "threeD.extrude".into(),
+                    params: json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0}),
+                    visible: true,
+                });
+            }
+            doc.insert(Some(layer), usize::MAX, node).unwrap();
+        }
+        doc
+    };
+    let damage = |app: &mut VectorcraftApp, boxes: &[Rect]| {
+        let before = app.canvas.renderer.stats.three_d_built;
+        let pixels = super::raster::changed_pixels(app, &key, &edited(boxes), &opts, Affine::IDENTITY, 64, 64);
+        (pixels, app.canvas.renderer.stats.three_d_built - before)
+    };
+
+    app.canvas.whole_frames = true;
+    app.canvas.view_sized_bounds = None;
+    let one = [Rect::new(80.0, 10.0, 90.0, 20.0)];
+    assert_eq!(damage(&mut app, &one).0, Some(None), "offscreen art changes no pixels");
+    let visible = [Rect::new(10.0, 10.0, 20.0, 20.0); 12];
+    assert_eq!(damage(&mut app, &visible), (None, 0), "visible art needs the whole frame and stops measurement");
+
+    app.canvas.whole_frames = false;
+    let mut boxes = visible;
+    boxes[0] = Rect::new(-8.0, -8.0, 31.0, 72.0);
+    assert_eq!(damage(&mut app, &boxes), (None, 0), "rounding up one more eighth exceeds half and stops measurement");
+    boxes[0] = Rect::new(-8.0, -8.0, 30.0, 72.0);
+    let (pixels, solids_built) = damage(&mut app, &boxes);
+    assert_eq!(pixels, Some(Some([0, 0, 32, 64])), "half of the frame is allowed");
+    assert!(solids_built > 0, "measurement reached the solid at the end");
+}
+
+#[test]
 fn held_canvas_modifiers_follow_the_window_platform() {
     use craft::keymap::{Mods as ShortcutMods, Platform};
 

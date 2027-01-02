@@ -1525,6 +1525,26 @@ fn review_appearance_summary_follows_the_target_circle_with_the_same_subject() {
     assert_eq!(fresh_summary(&mut app).label, ordinary.label);
 }
 
+/// Whether Reduce to Basic Appearance can change one of many selected objects is known from one walk over them, and one
+/// object with an effect among the others is found.
+#[test]
+fn reduce_to_basic_appearance_asks_about_many_objects_in_one_walk() {
+    let mut app = app_with_a_selected_rectangle();
+    let mut ids = vec![];
+    for i in 0..50 {
+        ids.push(app.run("shape.rectangle", json!({"x": i, "y": 30, "width": 10, "height": 10})).unwrap()["id"].clone());
+    }
+    app.run("select.set", json!({"ids": ids})).unwrap();
+    let asked = |app: &VectorcraftApp| {
+        let before = vectorcraft_doc::path_lookups();
+        (any_subject_needs_reduction(app), vectorcraft_doc::path_lookups() - before)
+    };
+    assert!(!asked(&app).0);
+    assert_eq!(asked(&app), (false, 0), "the objects looked up when asked again");
+    app.run("effect.apply", json!({"ids": [ids[30]], "effect": "stylize.scribble", "item": null})).unwrap();
+    assert!(asked(&app).0);
+}
+
 #[test]
 fn review_type_path_eyes_use_frame_rows_when_the_text_stacks_differ() {
     let mut app = app_with_a_selected_rectangle();

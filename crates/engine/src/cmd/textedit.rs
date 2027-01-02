@@ -3100,7 +3100,7 @@ const NO_AREA_TYPE: &str = "select area type";
 fn has_selected_area_type(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     let st = s.active().ok_or("no document open")?;
-    let found = st.selection.objects.iter().any(|id| area_text(st.doc.node(*id)).is_some());
+    let found = !st.selects_none(super::ObjectKinds::TEXT) && st.selection.objects.iter().any(|id| area_text(st.doc.node(*id)).is_some());
     if found { Ok(()) } else { Err(NO_AREA_TYPE.into()) }
 }
 

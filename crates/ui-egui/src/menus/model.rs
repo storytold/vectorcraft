@@ -13,9 +13,7 @@ use craft::menu::{Item, LayoutOptions, Menu, MenuBar, MenuRole, Node, Target, la
 use craft::tracked::Tracked;
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::Alternate;
-use craft::ui::runtime::commands::{
-    AppCatalog, ChromeCommand, CommandGate, CommandInput, CommandSet as _, CommandState, CommandStates, EditCommands,
-};
+use craft::ui::runtime::commands::{AppCatalog, CommandGate, CommandInput, CommandState, CommandStates};
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 
@@ -1185,9 +1183,9 @@ impl Checks {
     }
 }
 
-/// `defs` without the commands a linked framework set defines (Undo, Redo, Cut, Copy, Paste and Tab's panels toggles):
-/// the set's definition is the command's. With them, the keys each has beyond the set's, as the set's keys and those
-/// (Cut, Copy and Paste's F2, F3 and F4 outside macOS).
+/// `defs` without the commands a linked framework set defines (Undo, Redo, Cut, Copy, Paste, Tab's panels toggles and
+/// What's New): the set's definition is the command's. With them, the keys each has beyond the set's, as the set's keys
+/// and those (Cut, Copy and Paste's F2, F3 and F4 outside macOS).
 fn without_linked(defs: Vec<CommandDef>) -> (Vec<CommandDef>, Vec<(String, Vec<Binding>)>) {
     let mut own = Vec::with_capacity(defs.len());
     let mut keys = Vec::new();
@@ -1205,16 +1203,18 @@ fn without_linked(defs: Vec<CommandDef>) -> (Vec<CommandDef>, Vec<(String, Vec<B
     (own, keys)
 }
 
-/// The default keys of `command` when a linked framework set defines it.
+/// The default keys of every command that the linked framework sets define, by its binding key ([`CommandRef::key`]).
+static LINKED_DEFAULTS: std::sync::LazyLock<std::collections::HashMap<String, Vec<Binding>>> = std::sync::LazyLock::new(|| {
+    craft::ui::runtime::commands::sets()
+        .into_iter()
+        .flat_map(|set| (set.defs)().unwrap_or_default())
+        .map(|def| (def.command.key(), def.defaults))
+        .collect()
+});
+
+/// The default keys of `command`, with its params, when a linked framework set defines it.
 fn linked_defaults(command: &CommandRef) -> Option<Vec<Binding>> {
-    let defs = if EditCommands::from_ref(command).is_some() {
-        EditCommands::defs()
-    } else if ChromeCommand::from_ref(command).is_some() {
-        ChromeCommand::defs()
-    } else {
-        return None;
-    };
-    defs.ok()?.into_iter().find(|def| def.command.id == command.id).map(|def| def.defaults)
+    LINKED_DEFAULTS.get(&*command.key_text()).cloned()
 }
 
 /// What's New's state, for its command `id`: marked with a dot while it has unread entries, with a description that gives
@@ -2221,6 +2221,211 @@ mod tests {
         row_states(&app, &[CommandDef { command: catalog, ..template }], &HashSet::new(), &mut states, &mut Checks::default());
 
         assert_eq!(states.states.get(&tree), Some(&by_tree));
+    }
+
+    /// The catalog holds no command that a linked framework set defines. What's New is one: its row, its icon and its
+    /// state stay. A command of a set with params of its own is another command.
+    #[test]
+    fn the_catalog_leaves_the_commands_of_the_linked_sets_to_them() {
+        let linked: Vec<CommandDef> = craft::ui::runtime::commands::sets().into_iter().flat_map(|set| (set.defs)().unwrap()).collect();
+        let ids: HashSet<&str> = linked.iter().map(|def| def.command.id.as_str()).collect();
+        let (app, _ctx) = app_with_document();
+        let catalog = app.menus.catalog.as_ref().unwrap().defs();
+        assert!(catalog.iter().any(|def| def.command.id == "object.group"), "the catalog has the menus' rows");
+        let twice: Vec<&str> = catalog.iter().map(|def| def.command.id.as_str()).filter(|id| ids.contains(id)).collect();
+        assert!(twice.is_empty(), "defined by the catalog and by a linked set: {twice:?}");
+
+        let news = CommandRef::new(crate::whats_new::COMMAND);
+        let set = linked.iter().find(|def| def.command == news).unwrap();
+        assert_eq!((set.label.as_str(), set.icon.as_deref()), ("What's New…", Some("bell")));
+        assert!(app.menus.bar.items().into_iter().any(|item| item.command == news), "the Help menu has the row");
+        assert!(on(&app, &news.id), "the row can run");
+
+        let kept = |params: Value| {
+            let paste = CommandDef::new(CommandRef::with_params("edit.paste", params), "Paste", Scope::app());
+            without_linked(vec![paste]).0.len()
+        };
+        assert_eq!([kept(json!({})), kept(json!({"times": 2}))], [0, 1]);
+    }
+
+    /// A check of the selection that the menus or the panel menus read, by what it looks for.
+    type Check = (&'static str, fn(&VectorcraftApp) -> bool);
+
+    /// What the `checks` find in the selection.
+    fn found(app: &VectorcraftApp, checks: &[Check]) -> Vec<&'static str> {
+        checks.iter().filter(|(_, check)| check(app)).map(|(what, _)| *what).collect()
+    }
+
+    /// Squares side by side, by their ids.
+    fn squares(app: &mut VectorcraftApp, count: u32) -> Vec<u64> {
+        let square = |i: u32| app.run("shape.rectangle", json!({"x": 3 * i, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        (0..count).map(square).collect()
+    }
+
+    /// Puts the object that `make` gives into the document, and gives its id.
+    fn put(app: &mut VectorcraftApp, make: impl FnOnce(&mut vectorcraft_doc::Document) -> vectorcraft_doc::Node) -> u64 {
+        let edited = app.session.edit("Put", |doc, _| {
+            let node = make(doc);
+            Ok(doc.insert(doc.default_layer(), 0, node)?.0)
+        });
+        edited.unwrap()
+    }
+
+    /// An image without pixels, linked to the file `link`.
+    fn picture(link: Option<&str>) -> vectorcraft_doc::NodeKind {
+        vectorcraft_doc::NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+            key: "picture".into(),
+            width: 4,
+            height: 4,
+            xf: craft_geom::Affine::IDENTITY,
+            link: link.map(vectorcraft_doc::LinkInfo::new),
+            placement: Default::default(),
+            pixels: None,
+        }))
+    }
+
+    /// An object of each kind that the checks of the menus and the panel menus look for, by what it is.
+    fn special_objects(app: &mut VectorcraftApp) -> [(&'static str, u64); 9] {
+        use vectorcraft_doc::{LinkInfo, Node, NodeId, NodeKind, PlacedDocument};
+
+        let image = put(app, |doc| Node::new(doc.alloc_id(), picture(None)));
+        let linked = put(app, |doc| Node::new(doc.alloc_id(), picture(Some("/art/photo.png"))));
+        let placed = put(app, |doc| {
+            let file = PlacedDocument {
+                link: LinkInfo::new("/art/plan.pdf"),
+                key: "plan".into(),
+                bounding: false,
+                page_box: Default::default(),
+                width: 20.0,
+                height: 20.0,
+                xf: craft_geom::Affine::IDENTITY,
+                placement: Default::default(),
+            };
+            Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(file)))
+        });
+        let traced = put(app, |doc| {
+            let source = Node::new(doc.alloc_id(), picture(None));
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(source)]);
+            group.name = Some("Image Trace".into());
+            group
+        });
+        let mut made = |command: &str, params: Value| app.run(command, params).unwrap()["id"].as_u64().unwrap();
+        let [painted, repeated, warped] = [20, 60, 100].map(|x| made("shape.rectangle", json!({"x": x, "y": 40, "width": 30, "height": 30})));
+        let live_paint = made("livePaint.make", json!({"ids": [painted]}));
+        let repeat = made("object.repeat.grid", json!({"ids": [repeated], "rows": 2, "cols": 2}));
+        let envelope = made("object.envelope.makeWithWarp", json!({"ids": [warped], "style": "arc"}));
+        let point_type = made("text.create", json!({"x": 20, "y": 110, "text": "Type"}));
+        let area_type = made("text.create", json!({"x": 20, "y": 130, "area": {"width": 100, "height": 40}, "text": "a\tb"}));
+        app.run("text.tabs.set", json!({"id": area_type, "stops": [{"position": 36}]})).unwrap();
+        app.run("type.dynamicText", json!({"id": area_type, "on": true})).unwrap();
+        let edited = app.session.edit("Edit Contents", |doc, _| {
+            let NodeKind::Envelope { editing, .. } = &mut doc.node_mut(NodeId(envelope)).unwrap().kind else { panic!("no envelope") };
+            *editing = true;
+            Ok(())
+        });
+        edited.unwrap();
+        [
+            ("image", image),
+            ("linked image", linked),
+            ("placed document", placed),
+            ("traced image", traced),
+            ("Live Paint group", live_paint),
+            ("repeat", repeat),
+            ("edited envelope", envelope),
+            ("point type", point_type),
+            ("area type", area_type),
+        ]
+    }
+
+    /// Each check of the menus and the panel menus finds the one object it looks for among many selected squares. None of
+    /// them looks up each of the squares again while they stay selected.
+    #[test]
+    fn the_checks_of_many_objects_look_them_up_once_and_find_the_object_they_look_for() {
+        use crate::panels::{align, character, image_trace, links, tabs};
+
+        let on = |app: &VectorcraftApp, id: &str, params: Value| crate::menus::shown_state(app, id, &params).is_some_and(|(enabled, _)| enabled);
+        let checks: [Check; _] = [
+            ("key object", |app| align::can_choose(app, align::AlignTo::Key)),
+            ("image", |app| super::super::state::selected_image(app, |_| true)),
+            ("image to clip", |app| app.session.active().is_some_and(|st| crate::canvas::task_bar::images_with_other_art(st, &mut None))),
+            ("row of the Links panel", |app| !links::selected_rows_of_app(app).is_empty()),
+            ("linked object", |app| !crate::dialogs::find_links::selected_linked(app).is_empty()),
+            ("original to edit", |app| app.session.active().is_some_and(|st| crate::place::selected_original_link(st).is_some())),
+            ("traced image", image_trace::any_trace_selected),
+            ("Live Paint group", |app| crate::dialogs::live_paint_gaps::can_open(app)),
+            ("edited envelope", |app| super::super::labels::action_state(app, "object.envelope.editContents") == Some(true)),
+            ("type", |app| character::first_selected_text(app).is_some()),
+            ("horizontal type", |app| crate::menus::checked(app, "type.orientation.horizontal", &json!({})) == Some(true)),
+            ("Dynamic Text", |app| crate::menus::checked(app, "type.dynamicText", &json!({})) == Some(true)),
+            ("tab stops", |app| {
+                let mut states = CommandStates::new();
+                tabs::menu_states(app, &mut states);
+                states.get(&CommandRef::new("ui.tabs.clearAll")).is_some_and(CommandState::is_enabled)
+            }),
+        ];
+        let (mut app, _) = app_with_document();
+        let plain = squares(&mut app, 50);
+        let select = |app: &mut VectorcraftApp, more: &[u64]| {
+            let ids = [&plain[..], more].concat();
+            app.run("select.set", json!({"ids": ids})).unwrap();
+        };
+        select(&mut app, &[]);
+        assert_eq!(found(&app, &checks), ["key object"], "squares");
+        let before = vectorcraft_doc::path_lookups();
+        assert_eq!(found(&app, &checks), ["key object"], "the same squares");
+        let looked_up = vectorcraft_doc::path_lookups() - before;
+        assert!(looked_up < 50, "{looked_up} lookups for 50 squares that were asked about before");
+
+        let special = special_objects(&mut app);
+        let rows: [(&str, &[&str]); _] = [
+            ("image", &["image", "image to clip", "row of the Links panel"]),
+            ("linked image", &["image", "image to clip", "row of the Links panel", "linked object", "original to edit"]),
+            ("placed document", &["row of the Links panel", "linked object", "original to edit"]),
+            ("traced image", &["traced image"]),
+            ("Live Paint group", &["Live Paint group"]),
+            ("repeat", &[]),
+            ("edited envelope", &["edited envelope"]),
+            ("point type", &["type", "horizontal type"]),
+            ("area type", &["type", "horizontal type", "Dynamic Text", "tab stops"]),
+        ];
+        for ((what, id), (named, kinds)) in special.into_iter().zip(rows) {
+            assert_eq!(what, named);
+            select(&mut app, &[id]);
+            assert_eq!(found(&app, &checks), [&["key object"][..], kinds].concat(), "{what} among the squares");
+            let linked = matches!(what, "linked image" | "placed document");
+            assert_eq!(on(&app, "links.reveal", json!({})), linked, "Show in Folder, {what} among the squares");
+            assert_eq!(on(&app, "object.repeat.grid", json!({"nest": true})), what == "repeat", "a repeat to nest, {what} among the squares");
+        }
+    }
+
+    #[test]
+    fn placed_document_and_nested_repeat_rows_reuse_a_late_match() {
+        let (mut app, _) = app_with_document();
+        let plain = squares(&mut app, 24);
+        let special = special_objects(&mut app);
+        for (kind, command, params) in [("placed document", "links.reveal", json!({})), ("repeat", "object.repeat.grid", json!({"nest": true}))] {
+            let (_, last) = special.iter().find(|(name, _)| *name == kind).unwrap();
+            let ids = [&plain[..], &[*last]].concat();
+            app.run("select.set", json!({"ids": ids})).unwrap();
+            let offered = || crate::menus::shown_state(&app, command, &params).map(|(enabled, _)| enabled);
+            assert_eq!(offered(), Some(true), "{command} finds the last object");
+            let before = vectorcraft_doc::path_lookups();
+            assert_eq!(offered(), Some(true));
+            assert_eq!(vectorcraft_doc::path_lookups() - before, 0, "{command} makes no more lookups");
+        }
+    }
+
+    /// A rebuild of the menus looks up each of many selected objects a few times, however many commands ask about them.
+    #[test]
+    fn a_rebuild_looks_up_each_of_many_selected_objects_a_few_times() {
+        let (mut app, ctx) = app_with_document();
+        let ids = squares(&mut app, 200);
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        let before = vectorcraft_doc::path_lookups();
+        refresh(&mut app, &ctx);
+        let looked_up = vectorcraft_doc::path_lookups() - before;
+        assert_eq!(["object.group", "object.ungroup"].map(|id| on(&app, id)), [true, false], "the states of the squares");
+        assert!(looked_up < 30 * 200, "{looked_up} lookups for 200 selected squares");
     }
 
     /// A rebuild walks the selection's appearance once for Object › Expand…, for its state and its tooltip together.
