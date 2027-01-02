@@ -172,6 +172,7 @@ pub fn write_atomic_with_check(path: &Path, fill: impl FnOnce(&mut File) -> io::
     {
         // Replacing a file: its staging copy starts owner-only, so a private document is never readable
         // beside the target before `keep_permissions` has run (#1712). A new file keeps the default mode.
+        file_path(path)?;
         let resolved = resolve_link(path)?;
         let replacing = resolved.target.exists();
         let create = |tmp: &Path| if replacing { create_private(tmp) } else { create_new(tmp) };
@@ -220,12 +221,21 @@ fn write_keeping(
     check: impl Fn() -> io::Result<()>,
     before_replace: impl Replacing,
 ) -> io::Result<()> {
+    file_path(path)?;
     let resolved = resolve_link(path)?;
     let target = &resolved.target;
     writable(target)?;
     let replacing = target.exists();
     let create = |tmp: &Path| if replacing { create_like(tmp, target) } else { create_new(tmp) };
     write_atomic_staged(path, &resolved, fill, create, check, before_replace, rename_over)
+}
+
+/// The error of a path that is written as a folder's ([`crate::names_folder`]).
+fn file_path(path: &Path) -> io::Result<()> {
+    if crate::names_folder(path) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a file path", path.display())));
+    }
+    Ok(())
 }
 
 fn create_new(path: &Path) -> io::Result<File> {
@@ -281,12 +291,7 @@ fn write_checked_in(
     exclusive: bool,
 ) -> io::Result<()> {
     use rustix::fs::{AtFlags, Mode, OFlags};
-    // A path written as a folder (`draft.svg/`, `draft.svg/.`) is not a file path: `file_name`
-    // would drop the slash and save `draft.svg`.
-    let spelled = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
-    if spelled.ends_with(b"/") || spelled.ends_with(b"/.") || spelled == b"." {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a file path", path.display())));
-    }
+    file_path(path)?;
     let resolved = if exclusive { Resolved { target: path.to_path_buf(), named: None } } else { resolve_link(path)? };
     let name = resolved
         .target
@@ -1131,6 +1136,7 @@ fn write_new_staged(
     create: impl FnMut(&Path) -> io::Result<File>,
     link: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
+    file_path(path)?;
     let (tmp, mut f, refused) = staging_file(path, create)?;
     // Cleanup looks only beside `path`.
     let marked = refused.is_none().then(|| mark_unfinished(&tmp, create_private));
@@ -2828,6 +2834,26 @@ mod tests {
         assert_eq!(std::fs::read(&tmp).unwrap(), b"new");
         assert!(!old.exists());
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Every writer refuses a path written as a folder, and makes no file under the name before the slash.
+    #[test]
+    fn a_path_written_as_a_folder_is_not_written() {
+        let d = vectorcraft_testkit::TempDir::new("written-as-a-folder");
+        // A backslash is a letter of a name outside Windows.
+        let endings: &[&str] = if cfg!(windows) { &["/", "\\", "/.", "\\.", "/.."] } else { &["/", "/.", "/.."] };
+        for ending in endings {
+            let path = PathBuf::from(format!("{}{ending}", d.join("draft.svg").display()));
+            let fill = |f: &mut File| f.write_all(b"new");
+            let refused = [write_atomic_with(&path, fill), write_new_with(&path, fill), write_atomic_checked(&path, fill, |_| Ok(()))];
+            for written in refused {
+                assert_eq!(written.map_err(|e| e.kind()), Err(io::ErrorKind::InvalidInput), "{ending}");
+            }
+        }
+        assert_eq!(std::fs::read_dir(&*d).unwrap().count(), 0);
+        for name in ["draft.svg", "...", "a.", ".svg", "a/.svg"] {
+            assert!(!crate::names_folder(Path::new(name)), "{name}");
+        }
     }
 
     /// A path written as a folder is refused, and no file is made under the name before the slash.

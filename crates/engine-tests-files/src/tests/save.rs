@@ -40,6 +40,46 @@ fn objects(s: &Session) -> usize {
     s.doc().unwrap().doc.node_count()
 }
 
+/// A save and an export refuse a path written as a folder, such as `out/`, whether or not the folder is there, and
+/// the path of a folder that is there. The error names the path, and no file is written in the folder or beside it.
+#[test]
+fn a_save_and_an_export_refuse_the_path_of_a_folder() {
+    let d = vectorcraft_testkit::TempDir::new("folder-as-file");
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 300, "y": 0, "width": 50, "height": 50})).unwrap();
+    rect(&mut s);
+    std::fs::create_dir(d.join("there.svg")).unwrap();
+    let there = path(&d, "there.svg");
+    let separator = std::path::MAIN_SEPARATOR;
+    let written = [format!("{there}/"), format!("{there}{separator}"), path(&d, "missing/"), path(&d, "missing.svg/"), path(&d, "missing/.")];
+    // Whether the command writes the file at the path itself. The others add an artboard's name or an extension.
+    let commands = [
+        ("document.save", json!({}), true),
+        ("file.saveAs", json!({"format": "vectorcraft"}), true),
+        ("file.saveCopy", json!({"format": "svg"}), true),
+        ("document.export", json!({"format": "svg", "artboard": 0}), true),
+        ("document.export", json!({"format": "pdf"}), true),
+        ("document.exportForWeb", json!({"format": "png"}), true),
+        ("file.saveAsTemplate", json!({}), false),
+        ("document.export", json!({"format": "png", "range": "1-2"}), false),
+    ];
+    for (command, options, at_the_path) in &commands {
+        for target in written.iter().chain(at_the_path.then_some(&there)) {
+            let mut params = options.clone();
+            params["path"] = json!(target);
+            let error = s.execute(command, &params).unwrap_err().to_string();
+            assert_eq!(error, format!("{target}: {}", crate::cmd::fileio::NAMES_A_FOLDER), "{command} {params}");
+            let names: Vec<_> = std::fs::read_dir(&*d).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(names, ["there.svg"], "{command} {params}");
+            assert_eq!(std::fs::read_dir(&there).unwrap().count(), 0, "{command} {params}");
+        }
+    }
+    assert!(s.doc().unwrap().path.is_none() && s.doc().unwrap().is_dirty(), "the document has no file yet");
+    // A file whose name has a dot at the front is no folder.
+    s.execute("file.saveCopy", &json!({"path": path(&d, ".svg"), "format": "svg"})).unwrap();
+    assert!(d.join(".svg").is_file());
+}
+
 /// Save As and Save to the file of another open document are refused, however the path is spelled and whether or not that
 /// document has unsaved changes: the file and both documents stay as they were. Its own file, a new name and the file of a
 /// document closed since are saved to, and a copy still goes over the other document's file.

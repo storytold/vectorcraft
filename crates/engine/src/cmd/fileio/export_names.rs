@@ -160,6 +160,8 @@ pub(super) fn write_encoded(
     extra: Value,
     lossy: Option<(&super::LossySource, &str)>,
 ) -> Result<Value> {
+    // The files of several artboards are named after it.
+    path.map_or(Ok(()), super::refuse_folder_path)?;
     let files = enc.named(doc, path.unwrap_or(name));
     let (main, linked) = files.split_at(enc.files.len());
     let row = |(name, bytes): &(String, Cow<[u8]>)| match path {

@@ -105,6 +105,15 @@ use unpack::Limits;
 #[cfg(windows)]
 pub use windows_replace::put as replace_keeping_permissions;
 
+/// Whether `path` is written as the path of a folder: it ends in a separator (`drawing.svg/`), or its last
+/// name is `.` or `..`. `Path::file_name` ignores a separator and a `.` at the end, so a write to such a
+/// path would make a file with the folder's name. Nothing on the disk is looked at.
+pub fn names_folder(path: &std::path::Path) -> bool {
+    let is_separator = |byte: &u8| *byte == b'/' || (cfg!(windows) && *byte == b'\\');
+    let last = path.as_os_str().as_encoded_bytes().rsplit(is_separator).next().unwrap_or_default();
+    matches!(last, b"" | b"." | b"..")
+}
+
 /// The newest version VectorCraft writes and opens. The shared envelope crate also accepts version 7,
 /// for live hearts, arrows and gears, which this document model does not hold: such a file is
 /// refused with [`FormatError::TooNew`].

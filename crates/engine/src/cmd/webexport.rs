@@ -1461,6 +1461,7 @@ fn export_document(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let selected = super::slices::selected_slices(&st.doc, &st.selection);
     let path = str_param(p, "path").filter(|p| !p.trim().is_empty());
+    path.map_or(Ok(()), super::fileio::refuse_folder_path)?;
     let name = st.title_file_stem();
     let stem = match path {
         Some(p) => super::fileio::file_stem(p),

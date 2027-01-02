@@ -743,6 +743,7 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
     }
     let [input, output] = <[&str; 2]>::try_from(files).map_err(|_| "thumbnail needs IN and OUT")?;
     vectorcraft_engine::file_access::check_name(output)?;
+    vectorcraft_engine::cmd::fileio::refuse_folder(output).map_err(|e| e.to_string())?;
     // A DWG worker ends by then too, so the exit below leaves no conversion running.
     vectorcraft_engine::dwg::use_own_worker_for(THUMBNAIL_TIME);
     limit_thumbnail_time(std::thread::Builder::new())?;

@@ -292,6 +292,8 @@ fn read_save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     let source = st.confirmed_doc();
     let path = str_param(p, "path").map(str::to_string);
     let path_given = path.as_deref().is_some_and(|given| !given.is_empty());
+    // A template's extension would otherwise be added to it below.
+    path.as_deref().map_or(Ok(()), super::refuse_folder_path)?;
     let saved_template = mode == SaveMode::Template && crate::cmd::is_reading_saved_step();
     let asked = crate::cmd::recorded_text(p, "format", cmd)?;
     let format = match (mode, asked, path.as_deref().and_then(format_for_name)) {
