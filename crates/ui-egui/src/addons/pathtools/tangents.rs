@@ -1,10 +1,7 @@
-//! Common Tangents in the interface: one dialog for the tangent lines of two shapes and for circles joined by a smooth
-//! bridge. It picks the kind of tangent, the centerline and Connect tangents (the two tangents of each kind joined into
-//! one closed shape). With External, Straight keeps the tangent lines and Curved joins the circles along concave arcs
-//! instead (the arcs' radius as a percentage of the smaller circle's radius, or with Constant Gap that radius plus a
-//! gap; the reach, unavailable with two circles selected; Keep Originals), as `addon.pathtools.bridge` does. It
-//! previews on the canvas and runs `addon.pathtools.commonTangents` on OK. Smooth Bridge's command id opens the same
-//! dialog with External and Curved on.
+//! Common Tangents previews the tangent lines of two shapes or, with External and Curved,
+//! a smooth bridge between two convex curves or among circles. Radius and Constant Gap use
+//! the smaller radius, measured by equal area for noncircles. Smooth Bridge opens this same
+//! dialog with External and Curved on. Preview and OK both use `addon.pathtools.commonTangents`.
 
 use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamDialog, ParamKind};
@@ -23,7 +20,7 @@ pub const BRIDGE: &str = "addon.pathtools.bridge";
 const TANGENTS: &str = "all";
 /// The tangents that Curved replaces with arcs.
 const EXTERNAL: &str = "external";
-/// What joins the circles with External, and its labels; the first is the default.
+/// What joins the paths with External, and its labels; the first is the default.
 const SIDES: [(&str, &str); 2] = [("straight", "Straight"), ("curved", "Curved")];
 /// The radius the command takes (%), and its default.
 const RADII: std::ops::RangeInclusive<f64> = 1.0..=1000.0;
