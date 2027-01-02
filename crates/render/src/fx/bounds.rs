@@ -916,6 +916,7 @@ fn drawn_art_bounds(symbols: &SymbolBoxes, n: &Node, ran: Option<&Node>, piece: 
 
 /// `n` with only `item` of its fills and strokes, without that item's raster effects. Its Transform effects
 /// keep their reference points ([`effects::pin_transforms`]).
+#[inline(never)]
 fn with_plain_item_alone(n: &Node, item: &AppearanceItem) -> Node {
     let mut alone = n.clone();
     alone.appearance.items = vec![item.clone()];
@@ -1071,6 +1072,8 @@ pub(super) fn spread(symbols: &SymbolBoxes, fx: &[effects::RasterFx], b: Rect) -
 /// path in that art with the geometry effects that its fills and strokes still have, and of the brush art
 /// ([`crate::brush_fx::measures_brush_art`]). A path that paints nothing counts only when none paints.
 /// `None` for any other object.
+// Objects in objects are measured through [`art_bounds`], whose stack frame stays small without this one in it.
+#[inline(never)]
 fn transformed_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     fn pieces(symbols: &SymbolBoxes, art: &Node, unpainted: bool) -> Option<Rect> {
         if let NodeKind::Group { children, .. } = &art.kind {
