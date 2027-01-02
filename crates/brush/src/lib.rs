@@ -1468,6 +1468,16 @@ impl BrushLookup {
         scatter.values().into_iter().zip(scatter.modes()).any(|((a, b), mode)| a != b && mode == Variation::Random)
     }
 
+    /// Whether the stroke's brush is a scatter brush whose copies can have different angles on the page, and
+    /// `test` accepts its art. [`Self::random_reach_along`] does not hold the effects of such copies when how
+    /// far the effects reach depends on the angle.
+    pub fn turns_art(&self, doc: &Document, stroke: &StrokeLayer, test: impl FnOnce(&Node) -> bool) -> bool {
+        let Some((brush, stroke)) = self.resolved_stroke(doc, stroke) else { return false };
+        let brush = with_stroke_settings(&brush, &stroke);
+        let BrushKind::Scatter(scatter) = &brush.kind else { return false };
+        warp::one_rotation(scatter).is_none() && test(&scatter.art)
+    }
+
     /// Look up the brush the stroke draws with, and the stroke naming where that brush is from
     /// ([`resolve_stroke`]).
     pub fn resolved_stroke<'a>(&self, doc: &Document, stroke: &'a StrokeLayer) -> Option<(Arc<Brush>, std::borrow::Cow<'a, StrokeLayer>)> {
@@ -2540,10 +2550,12 @@ pub fn scatter_places_copy(brush: &Brush, art_width: f64, bp: &BezPath, stroke: 
 /// The farthest that `brush` can paint past `bp` with any random values: they come from where the
 /// path lies, so the same path drawn elsewhere takes others. `art_box` measures the artwork of a
 /// scatter brush with its effects, and gives `None` for artwork that paints nothing. It gets the
-/// artwork at the sizes of the smallest and the largest copy, and also a quarter turn around when the brush
-/// turns its copies. For a stroke of a placed file it gets each of them scaled evenly by the most that the
-/// placement stretches, and as the placement draws it. The stroke's own brush settings apply as in
-/// [`stroke_pieces`]. `None` for a brush without random values and when the brush draws nothing along `bp`.
+/// artwork at the sizes of the smallest and the largest copy, turned as the brush turns every copy. When the
+/// copies can have different angles, it gets the artwork upright and a quarter turn around, and an effect
+/// whose distance depends on the angle can paint farther at another one. For a stroke of a placed file it
+/// gets each of them scaled evenly by the most that the placement stretches, and as the placement draws it.
+/// The stroke's own brush settings apply as in [`stroke_pieces`]. `None` for a brush without random values
+/// and when the brush draws nothing along `bp`.
 pub fn random_reach(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, art_box: impl Fn(&Node) -> Option<Rect>) -> Option<f64> {
     random_reach_measured(brush, bp, stroke, None, None, art_box)
 }

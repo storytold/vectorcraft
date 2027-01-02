@@ -5830,6 +5830,50 @@ fn a_placed_files_scatter_copies_and_random_reach_are_those_of_its_file() {
     }
 }
 
+/// A brush that turns every copy by the same angle has the reach of its effects at that angle. An effect that
+/// reflects the copy at its lower edge and moves it 20 pt down paints the farthest past the copy that is as
+/// high as its diagonal, which neither an upright copy nor one a quarter turn around is.
+#[test]
+fn random_reach_holds_the_effects_of_copies_at_the_angle_the_brush_turns_them_by() {
+    let reflected = |art: &Node| art.visual_bounds().map(|b| Rect::new(b.x0, b.y1 + 20.0, b.x1, b.y1 + b.height() + 20.0));
+    // The copies are 20 pt wide and 8 pt high before the turn.
+    let diagonal = 20.0_f64.hypot(8.0);
+    let steepest = 20.0_f64.atan2(8.0).to_degrees();
+    for (rotation, mode, height) in [
+        ((-steepest, 0.0), Variation::Fixed, diagonal),
+        ((steepest, 90.0), Variation::Fixed, diagonal),
+        ((-steepest, -steepest), Variation::Random, diagonal),
+        ((0.0, steepest), Variation::Fixed, 8.0),
+        ((90.0, 0.0), Variation::Fixed, 20.0),
+    ] {
+        let mut brush = scatter_brush(100.0);
+        let BrushKind::Scatter(s) = &mut brush.kind else { panic!("scatter brush") };
+        (s.size, s.rotation) = ((200.0, 200.0), rotation);
+        s.modes = Some([Variation::Fixed, Variation::Random, Variation::Fixed, mode]);
+        let got = random_reach(&brush, &line(0.0, 0.0, 100.0, 0.0), &stroke(1.0), reflected).unwrap();
+        assert!(near(got, diagonal / 2.0 + height + 20.0, 1e-6), "{rotation:?}, {mode:?}: {got}");
+    }
+
+    // The measured copy of art without symmetry has the box of the copies that the brush draws.
+    let mut brush = scatter_brush(100.0);
+    let BrushKind::Scatter(s) = &mut brush.kind else { panic!("scatter brush") };
+    let corners = [(0.0, 0.0), (10.0, 0.0), (10.0, 4.0)].map(Point::from);
+    let triangle = craft_geom::PathData::single(craft_geom::SubPath::polyline(&corners, true));
+    s.art = Node::path(NodeId(0), triangle, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    s.rotation = (30.0, 30.0);
+    s.modes = Some([Variation::Fixed, Variation::Random, Variation::Fixed, Variation::Fixed]);
+    let path = line(0.0, 0.0, 100.0, 0.0);
+    let measured = std::cell::RefCell::new(vec![]);
+    let record = |art: &Node| {
+        measured.borrow_mut().push(art.visual_bounds()?.size());
+        art.visual_bounds()
+    };
+    random_reach(&brush, &path, &stroke(1.0), record).unwrap();
+    let [measured] = measured.borrow()[..] else { panic!("one copy is measured") };
+    let drawn = bounds(&stroke_pieces(&Document::new(100.0, 100.0), &brush, &path, &stroke(1.0))[..1]).size();
+    assert!(near(measured.width, drawn.width, 1e-6) && near(measured.height, drawn.height, 1e-6), "{measured:?}, drawn {drawn:?}");
+}
+
 /// A coordinate next to the middle between two steps of the random values takes the same step in the document
 /// and in a placed file, whose placement leaves the coordinate as it is.
 #[test]

@@ -1151,6 +1151,64 @@ fn a_stroke_with_random_brush_art_keeps_the_size_of_its_box_as_it_moves() {
     assert!(near(here + craft_geom::Vec2::new(37.3, 0.0), there, 1e-6), "{here:?} {there:?}");
 }
 
+/// The box of a scatter brush with random spacing holds its copies at each angle, when an effect in the art
+/// reflects them at their lower edge and moves them 20 pt down. Copies with one angle and copies with a shadow
+/// have a box that keeps its size as the path moves. Copies with different angles are measured as they are
+/// painted when the distance of the effect depends on the angle.
+#[test]
+fn a_scatter_brush_measures_the_effects_of_its_copies_at_each_angle() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, Variation};
+
+    // A copy of 20 by 8 pt is the highest, as high as its diagonal, when it is turned by this angle.
+    let steepest = 20.0_f64.atan2(8.0);
+    let (angle, diagonal) = (-steepest.to_degrees(), 20.0_f64.hypot(8.0));
+    let brushed = |fx: &Effect, rotation: (f64, f64), relative: bool, from: Point, to: Point| {
+        let mut d = doc();
+        let art = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 4.0)), Appearance::basic(black(), Paint::None, 0.0));
+        let scatter = Scatter {
+            art: with(art, std::slice::from_ref(fx)),
+            size: (200.0, 200.0),
+            spacing: (100.0, 150.0),
+            rotation,
+            rotation_relative_to_path: relative,
+            modes: Some([Variation::Fixed, Variation::Random, Variation::Fixed, Variation::Random]),
+            ..Default::default()
+        };
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Turned".into(), kind: BrushKind::Scatter(scatter) }]);
+        let mut look = Appearance::basic(Paint::None, black(), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Turned".into());
+        let line = path(&mut d, shapes::line(from, to), look);
+        (d, line)
+    };
+    let reflected = effect("distort.transform", json!({"reflectY": true, "moveV": 20, "reference": 7}));
+    let fallen = shadow(0.0, 20.0);
+
+    for (what, fx, rotation, reach) in
+        [("one angle", &reflected, (angle, angle), 1.5 * diagonal + 20.0), ("shadows at any angle", &fallen, (-180.0, 180.0), 0.5 * diagonal + 20.0)]
+    {
+        let [here, there] = [100.0, 137.3].map(|x| {
+            let (mut d, line) = brushed(fx, rotation, false, Point::new(x, 200.0), Point::new(x + 100.0, 200.0));
+            let id = insert(&mut d, line);
+            let (measured, painted) = (effects::preview::bounds_of(&d, &[id], true).unwrap(), painted(&d).unwrap());
+            assert!(measured.inflate(0.5, 0.5).contains_rect(painted), "{what} at {x}: {measured:?} {painted:?}");
+            measured
+        });
+        let expected = Rect::new(100.0, 200.0, 200.0, 200.0).inflate(reach, reach);
+        assert!(near(here, expected, 1.0), "{what}: {here:?}, not {expected:?}");
+        assert!(near(here + craft_geom::Vec2::new(37.3, 0.0), there, 1e-6), "{what}: {here:?} {there:?}");
+    }
+
+    let from = Point::new(150.0, 100.0);
+    let along = from + 100.0 * craft_geom::Vec2::from_angle(steepest);
+    for (what, rotation, relative, to) in
+        [("random angles", (angle, angle + 0.2), false, Point::new(250.0, 100.0)), ("the angle of the path", (0.0, 0.0), true, along)]
+    {
+        let (d, line) = brushed(&reflected, rotation, relative, from, to);
+        let measured = assert_measured_as_painted(d, line, 1.0, what);
+        assert!(measured.y1 > to.y + 20.0, "{what}: {measured:?}");
+    }
+}
+
 /// The limit on the brush art of one measurement is shared by its objects: past it, an object is measured
 /// by the width of its stroke, and another measurement has all of it again.
 #[test]

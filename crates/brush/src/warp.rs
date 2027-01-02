@@ -2350,12 +2350,21 @@ pub(crate) fn scatter_can_place(sc: &Scatter, art_width: f64, bp: &BezPath, weig
     tracks(bp, TRACK_TOL).iter().any(|t| step / 2.0 <= t.len() + 1e-9)
 }
 
+/// The rotation in degrees that scatter brush `sc` gives each of its copies on the page. `None` when it
+/// turns them with the path or by different values, so that they can have different angles.
+pub(crate) fn one_rotation(sc: &Scatter) -> Option<f64> {
+    let ((first, second), [.., mode]) = (sc.rotation, sc.modes());
+    (!sc.rotation_relative_to_path && (mode == Variation::Fixed || first == second)).then_some(first)
+}
+
 /// The farthest a copy of scatter brush `sc` can paint past `bp` with any random values: how far the
 /// outlines of the largest copy reach, turned any way, at the largest offset, and how far its effects
 /// reach past them. `effects_past` gives that distance for a copy of the brush's artwork and the box of the
 /// copy's outlines. It gets the smallest and the largest copy, as a distance that changes evenly with the
-/// size is the longest at one of them, and both also a quarter turn around when the brush turns its copies.
-/// `None` when no value is random, when no copy can be placed and when no copy has a distance.
+/// size is the longest at one of them. Both are turned as the brush draws them when it turns every copy
+/// alike. When the copies can have different angles ([`one_rotation`]), it gets both upright and a quarter
+/// turn around, and an effect whose distance depends on the angle can reach farther at another one. `None`
+/// when no value is random, when no copy can be placed and when no copy has a distance.
 pub(crate) fn random_reach(
     sc: &Scatter,
     bp: &BezPath,
@@ -2387,7 +2396,7 @@ pub(crate) fn random_reach(
     if !charge_before_layout && !charge() {
         return None;
     }
-    let [size_mode, _, scatter_mode, rotation_mode] = modes;
+    let [size_mode, _, scatter_mode, _] = modes;
     let ends = |(first, second): (f64, f64), mode| {
         let (first, second) = (first.abs(), if mode == Variation::Fixed { first.abs() } else { second.abs() });
         (first.min(second), first.max(second))
@@ -2402,13 +2411,13 @@ pub(crate) fn random_reach(
         copy.transform(placed, true);
         effects_past(&copy, placed.transform_rect_bbox(stroked))
     };
-    let turns = sc.rotation_relative_to_path || ends(sc.rotation, rotation_mode).1 > 0.0;
-    let quarter = turns.then_some(Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]));
+    // Page rotation is counter-clockwise, as in `scatter`.
+    let turns = match one_rotation(sc) {
+        Some(angle) => [Some(craft_geom::rotate_deg(-angle)), None],
+        None => [Some(Affine::IDENTITY), Some(Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]))],
+    };
     let sizes = [Some(size), Some(least).filter(|least| *least < size)];
-    let copies = sizes.into_iter().flatten().flat_map(|size| {
-        let upright = Affine::scale(size);
-        [Some(upright), quarter.map(|quarter| quarter * upright)].into_iter().flatten()
-    });
+    let copies = sizes.into_iter().flatten().flat_map(|size| turns.into_iter().flatten().map(move |turn| turn * Affine::scale(size)));
     let effects = copies.filter_map(effects_at).reduce(f64::max)?;
     Some(off + corner * size + effects)
 }
