@@ -652,7 +652,7 @@ fn a_sent_path_of_a_linked_file_is_taken_from_the_documents_folder() {
 
     // A request can open or close a document. A path that one of the documents before and after it reads stays.
     let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[inside.as_path()], &[]).unwrap();
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
     let mut after = super::Hiding::default();
     for path in [Some(inside.join("art.svg")), None] {
         app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
