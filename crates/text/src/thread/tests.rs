@@ -706,23 +706,38 @@ fn frames_taken_out_of_a_story_show_what_they_showed() {
 
 /// A frame alone that started inside a numbered paragraph has the text of that paragraph outside the list, at the
 /// indent of its later lines. The next numbered paragraph is given the number it shows, and the ones after it
-/// count on from there.
+/// count on from there, also past the largest number that a command gives.
 #[test]
 fn a_frame_taken_out_of_a_numbered_list_keeps_its_numbers() {
-    use vectorcraft_doc::text::{NumberStyle, ParaList};
+    use vectorcraft_doc::text::{MAX_LIST_START, NumberStyle, ParaList};
     let db = FontDb::global();
     let numbered =
         ParaStyle { left_indent: 18.0, first_line_indent: -18.0, list: Some(ParaList::numbered(NumberStyle::Arabic)), ..Default::default() };
     let text = format!("One\nTwo\n{}\nFour\nFive", "The quick brown fox jumps over the lazy dog. ".repeat(4));
     let story = [TextRun { text, style: CharStyle::default(), inline: None }];
     let (a, b) = (frame(0.0), sized(200.0, 120.0, 300.0));
-    let parts = distribute(db, &[&a, &b], &story, &vec![numbered; 5]);
+    let parts = distribute(db, &[&a, &b], &story, &vec![numbered.clone(); 5]);
     assert!(parts[1].continues);
     let own = alone(db, &threaded(&b, &parts[1])).expect("changed");
     let paras = own.paragraph_styles();
     assert_eq!(paras.iter().map(|p| p.list.map(|l| l.start)).collect::<Vec<_>>(), [None, Some(Some(4)), Some(None)]);
     assert_eq!((paras[0].left_indent, paras[0].first_line_indent), (18.0, 0.0));
-    assert_eq!(layout(db, &own).markers.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["4.", "5."]);
+    let markers = |t: &TextObject| layout(db, t).markers.iter().map(|m| m.text.clone()).collect::<Vec<_>>();
+    assert_eq!(markers(&own), ["4.", "5."]);
+
+    // Each of these frames has room for one line.
+    let story = [TextRun { text: "One\nTwo\nThree".into(), style: CharStyle::default(), inline: None }];
+    let largest = ParaStyle { list: numbered.list.map(|list| list.starting_at(Some(MAX_LIST_START))), ..numbered.clone() };
+    let frames = [0.0, 200.0, 400.0].map(|x| sized(x, 120.0, 20.0));
+    let parts = distribute(db, &frames.each_ref(), &story, &[largest, numbered.clone(), numbered]);
+    for (k, number) in [(1, "1000000000."), (2, "1000000001.")] {
+        let was = threaded(&frames[k], &parts[k]);
+        assert_eq!(markers(&was), [number]);
+        let own = alone(db, &was).expect("changed");
+        assert_same_look(db, &was, &own, number);
+        let opened: TextObject = serde_json::from_str(&serde_json::to_string(&own).unwrap()).unwrap();
+        assert_eq!(markers(&opened), [number], "a saved document");
+    }
 }
 
 /// Each frame sets its part of a list paragraph without a direction of its own by the text it holds. Neighboring
@@ -924,6 +939,32 @@ fn a_frame_taken_out_of_its_story_keeps_the_font_its_file_carried() {
     assert_eq!(glyphs.len(), 2);
     assert!(glyphs.iter().all(|g| db.is_file_font(g.font_id)));
     assert_same_look(&db, &t, &own, "a font from a file");
+}
+
+/// With the character in place of a repeat mark, the type keeps the Optical kerning that its file set it with: after that
+/// character, and after the others, whose bytes can be other ones then. This is so beside a Tsume too, where the character
+/// is moved to the place of the mark.
+#[test]
+fn a_frame_taken_out_of_its_story_keeps_the_spacing_of_its_file() {
+    use vectorcraft_doc::text::OpticalSpacing;
+    let (db, plain) = repeat_mark_type();
+    // ゝ and the combining voicing mark become one character of three bytes.
+    for (text, lead, shown) in [("々すあす", '時', "時すあす"), ("ゝ\u{3099}あすあ", 'す', "ずあすあ")] {
+        for tsume in [0.0, 50.0] {
+            let case = format!("{text} with Tsume {tsume}");
+            let mut t = after_lead(lead, frame(0.0), text, &CharStyle { optical_kerning: true, tsume, ..plain.clone() });
+            let free = layout(&db, &t);
+            let [.., mark, next, _, _] = text.char_indices().map(|(at, _)| at).collect::<Vec<_>>()[..] else { panic!("{case}") };
+            t.keep_source_spacing(Some(OpticalSpacing { spaces: vec![(mark, -40.0), (next, 300.0)], unknown: vec![] }), false);
+            let last = |lay: &TextLayout| lay.glyphs.last().expect("drawn").origin.x;
+            assert!((last(&layout(&db, &t)) - last(&free)).abs() > 1.0, "{case}: the file's spacing is its own");
+            let own = alone(&db, &t).expect("changed");
+            assert_eq!(own.plain_text(), shown, "{case}");
+            let kept = own.source_spacing_in_use().and_then(|spacing| spacing.optical.as_ref()).expect("the spacing of the file");
+            assert_eq!([0, 3].map(|at| kept.after(at)), [Some(-40.0), Some(300.0)], "{case}");
+            assert_same_look(&db, &t, &own, &case);
+        }
+    }
 }
 
 /// The shares the frames would take if each one were measured with the whole rest of the story:

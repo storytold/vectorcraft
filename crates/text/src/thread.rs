@@ -811,7 +811,8 @@ fn glyph_at(lay: &TextLayout, at: usize) -> Option<&PositionedGlyph> {
 
 /// `own`, which holds the text of `t`, with the character `drawn` in place of the repeat mark at `mark`
 /// ([`drawn_repeat`]). It is set in the font that draws the mark, also in one that the type's file carried
-/// ([`TextObject::file_fonts_in_use`]). In `t` it takes the width and the place of the mark's own glyph, so it gets
+/// ([`TextObject::file_fonts_in_use`]), and the type keeps the spacing its file set it with
+/// ([`TextObject::source_spacing_in_use`]). In `t` it takes the width and the place of the mark's own glyph, so it gets
 /// that width here ([`as_wide`]), which leaves the text after it where it is in `t`, and that place ([`in_place`]).
 fn with_repeat(db: &FontDb, t: &TextObject, mut own: TextObject, (mark, drawn): (Range<usize>, char)) -> TextObject {
     replace_text(&mut own, mark.start, mark.end, drawn.encode_utf8(&mut [0; 4]), None);
@@ -819,6 +820,12 @@ fn with_repeat(db: &FontDb, t: &TextObject, mut own: TextObject, (mark, drawn): 
         && let Some(fonts) = &mut own.file_fonts
     {
         fonts.text = text_hash(own.runs.iter().map(|r| r.text.as_str()));
+    }
+    if let Some(spacing) = t.source_spacing_in_use() {
+        let text = t.plain_text();
+        let last = text.get(mark.clone()).and_then(|mark| mark.char_indices().next_back()).map_or(0, |(at, _)| at);
+        let optical = spacing.optical.as_ref().map(|o| o.with_one_character(&mark, mark.start + last, drawn.len_utf8()));
+        own.keep_source_spacing(optical, spacing.separate);
     }
     let (Some(width), Some(place)) = (width_at(db, t, mark.start), place_at(db, t, mark.start)) else { return own };
     let at = mark.start..mark.start + drawn.len_utf8();
@@ -836,10 +843,14 @@ fn place_at(db: &FontDb, t: &TextObject, at: usize) -> Option<Vec2> {
     glyph_at(&layout(db, t), at).map(|g| g.xf.translation() - g.origin.to_vec2())
 }
 
-/// `t` with the style of its text at bytes `at` changed by `edit`.
+/// `t` with the style of its text at bytes `at` changed by `edit`. The rest keeps the spacing of its file
+/// ([`TextObject::source_spacing_in_use`]).
 fn restyled(t: &TextObject, at: &Range<usize>, edit: impl Fn(&mut CharStyle)) -> TextObject {
     let mut next = t.clone();
     style_range(&mut next.runs, at.start, at.end, edit);
+    if let Some(spacing) = t.source_spacing_in_use() {
+        next.keep_source_spacing(spacing.optical.clone(), spacing.separate);
+    }
     next
 }
 

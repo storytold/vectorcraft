@@ -4071,7 +4071,8 @@ fn a_dynamic_symbol_whose_instances_hide_its_type_stays_with_type_asked_for_as_o
 /// With type asked for as outlines, a symbol whose type has neither a fill nor a stroke keeps its type
 /// and its instances, as the page draws nothing of the type. One whose type has a stroke alone is left
 /// out where it shows. So it is for white space: spaces without a line leave the symbol in, and spaces
-/// with an underline or a tab with a leader leave it out where they have a paint.
+/// with an underline or a tab with a leader leave it out where they have a paint. A tab that goes to a
+/// stop without a leader leaves it in, also when a later stop has one.
 #[test]
 fn a_symbol_whose_type_has_no_paint_stays_with_type_asked_for_as_outlines() {
     let black = "<< /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> >>";
@@ -4083,6 +4084,7 @@ fn a_symbol_whose_type_has_no_paint_stays_with_type_asked_for_as_outlines() {
     let underlined_and_stroked = format!("/16 1 {stroked}");
     let spaces = " ".repeat(20);
     let leader = "/30 << /0 [ << /0 30 /2 (.) >> ] >>";
+    let later_leader = "/30 << /0 [ << /0 30 >> << /0 60 /2 (.) >> ] >>";
     // The characters, their paragraph and their style, and the type of the symbol that stays (`None`: it is left out).
     for (written, para, style, stays) in [
         ("Point", "", "/56 false", Some(vec!["Point"])),
@@ -4093,6 +4095,8 @@ fn a_symbol_whose_type_has_no_paint_stays_with_type_asked_for_as_outlines() {
         (spaces.as_str(), "", underlined_and_stroked.as_str(), None),
         ("\\t", leader, "", None),
         ("\\t", leader, "/56 false", Some(vec!["\t"])),
+        ("\\t", later_leader, "", Some(vec![])),
+        ("\\t\\t", later_leader, "", None),
     ] {
         let what = format!("{written:?} {para} {style}");
         let text = story(&format!("{written}\\r"), &[0], &format!("/0 0 {para}"), &format!("/1 8.0 {style}"));

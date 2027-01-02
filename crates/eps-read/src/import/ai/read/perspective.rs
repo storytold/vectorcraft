@@ -41,8 +41,6 @@ use super::{Affine, Lexer, NameEncoding, NodeId, NodeKind, Obj, Point, Reader, R
 const GRID_KEY: &str = "perspectiveGrid";
 /// What the grid's entries start with.
 const PREFIX: &str = "PerspectiveGrid_";
-/// `PerspectiveGrid` in hexadecimal digits, none of which is a letter: what such a key starts with as `<…>`.
-const PREFIX_DIGITS: &[u8] = b"506572737065637469766547726964";
 /// The plug-in object that draws type and symbols on a plane.
 pub(super) const PLUGIN: &str = "Adobe Perspective Plugin Group"; // brand-ok: the plug-in's name in the files
 /// An entry of the dictionary of that plug-in object's art.
@@ -443,7 +441,8 @@ impl GridRead {
 /// `/Document`, as deep in it as [`MAX_NESTING`]. In data that ends before the `/Document` does, it is the one
 /// that opens first of those that close. `None` without a grid.
 fn entries_alone(data: &[u8]) -> Option<HashMap<String, Vec<f64>>> {
-    memmem::find(data, b"PerspectiveGrid_Type").or_else(|| memmem::find(data, PREFIX_DIGITS))?;
+    // Names have no escapes. The keys can have some, so only the tokens tell whether there is a grid.
+    memmem::find(data, b"/Document")?;
     let data = own_data(data);
     let mut lex = Lexer::new(&data);
     let mut dictionaries = Dictionaries::default();
@@ -709,18 +708,22 @@ mod tests {
         };
         // A placed file whose document has the other grid.
         let placed = format!("%%BeginDocument: a\n{start}{other}{end}%%EndDocument\n");
-        let (mut names, mut digits) = (data.clone(), data.clone());
+        let (mut names, mut digits, mut spaced) = (data.clone(), data.clone(), data.clone());
         for (key, _) in ai::two_point_grid() {
             let (name, text) = (format!("PerspectiveGrid_{key}"), format!("(PerspectiveGrid_{key})"));
-            let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+            let hex: Vec<String> = name.bytes().map(|b| format!("{b:02x}")).collect();
             names = names.replace(&text, &format!("/{name}"));
-            digits = digits.replace(&text, &format!("<{hex}>"));
+            digits = digits.replace(&text, &format!("<{}>", hex.concat()));
+            spaced = spaced.replace(&text, &format!("<{}>", hex.join(" ")));
         }
         // The grid with its type as `entry`, after all its other entries.
         let type_last = |entry: &str| with("%_2 /Int\n%_ (PerspectiveGrid_Type) ,\n", "").replacen(end, &format!("{entry}{end}"), 1);
         let same = [
             ("keys as names", names),
             ("keys in hexadecimal digits", digits),
+            ("keys in hexadecimal digits with spaces", spaced),
+            ("keys with an escape", data.replace("(PerspectiveGrid_", "(Perspectiv\\145Grid_")),
+            ("keys that go on in the next line", data.replace("(PerspectiveGrid_", "(Perspective\\\nGrid_")),
             ("a last entry without its comma, whose key is a name", type_last("%_2 /Int /PerspectiveGrid_Type\n")),
             ("a line break before the document colon", with(start, "%_/Document\n%_:\n%_/Dictionary :\n")),
             ("two spaces before the document colon", with(start, "%_/Document  :\n%_/Dictionary :\n")),

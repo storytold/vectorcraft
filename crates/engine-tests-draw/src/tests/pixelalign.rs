@@ -2198,6 +2198,61 @@ fn a_centered_paste_past_the_largest_coordinate_keeps_pixel_aligned_art_on_the_g
     assert_eq!(undo_len(&s), steps + 1);
 }
 
+/// Pixel-aligned art and a guide that are almost as far apart as the canvas is wide fit onto it when they are pasted at a
+/// point where the grid moves the art away from the guide: the art goes to the edge again, and the guide next to the other.
+#[test]
+fn a_centered_paste_fits_pixel_aligned_art_with_a_guide_across_the_canvas() {
+    let mut s = new_doc();
+    let limit = s.doc().unwrap().doc.coord_limit();
+    let (left, right) = (-limit, 20.0 - limit);
+    path(&mut s, &format!("M{left} 20 L{right} 20 L{right} 40 L{left} 40 Z"), 2.0);
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    s.execute("guide.add", &json!({"vertical": true, "pos": limit - 0.2})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let steps = undo_len(&s);
+    let reply = s.execute("edit.paste", &json!({"center": [100.45, 150]})).unwrap();
+    assert_eq!((&reply["guides"], &reply["warnings"]), (&json!(1), &json!([crate::PASTE_NOT_CENTERED])));
+    let copy = reply["ids"][0].as_u64().unwrap();
+    assert!(aligned(&s, copy));
+    assert_eq!(points(&s, copy), [(left, 140.0), (right, 140.0), (right, 160.0), (left, 160.0)]);
+    let guides: Vec<f64> = s.doc().unwrap().doc.ruler_guides().iter().map(|guide| guide.pos).collect();
+    assert!(matches!(guides[..], [at] if at <= limit && at > limit - 0.01), "{guides:?}");
+    assert_eq!(undo_len(&s), steps + 1);
+}
+
+/// Two pixel-aligned objects on opposite edges of the canvas and a guide beside one of them fit onto it also when the grid
+/// takes that object past the limit after the first move that is tried for them.
+#[test]
+fn a_centered_paste_tries_another_move_where_the_grid_takes_art_past_the_limit() {
+    let mut s = new_doc();
+    let limit = s.doc().unwrap().doc.coord_limit();
+    let square = |left: f64| {
+        let right = left + 20.0;
+        format!("M{left} 20 L{right} 20 L{right} 40 L{left} 40 Z")
+    };
+    // The grid puts the sides of the one with the odd stroke between the whole points.
+    let (left, right) = (0.5 - limit, limit - 20.0);
+    let odd = path(&mut s, &square(left).replace(" 20 ", " 20.5 ").replace(" 40 ", " 40.5 "), 1.0);
+    let even = path(&mut s, &square(right), 2.0);
+    s.execute("select.set", &json!({"ids": [odd, even]})).unwrap();
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 0.65 - limit})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let steps = undo_len(&s);
+    // The center of the two is at 0.25, so this puts them 3.3 to the left.
+    let reply = s.execute("edit.paste", &json!({"center": [-3.05, 150]})).unwrap();
+    assert_eq!((&reply["guides"], &reply["warnings"]), (&json!(1), &json!([crate::PASTE_NOT_CENTERED])));
+    let sides: Vec<f64> = reply["ids"].as_array().unwrap().iter().map(|id| points(&s, id.as_u64().unwrap())[0].0).collect();
+    assert_eq!(sides, [left, right]);
+    let guides: Vec<f64> = s.doc().unwrap().doc.ruler_guides().iter().map(|guide| guide.pos).collect();
+    assert!(matches!(guides[..], [at] if (-limit..1.0 - limit).contains(&at)), "{guides:?}");
+    assert_eq!(undo_len(&s), steps + 1);
+}
+
 /// An instance of a pixel-aligned symbol on the editing layer of another symbol is part of that
 /// symbol's art, so turning it on leaves the instance and the other symbol's art where they are.
 #[test]
