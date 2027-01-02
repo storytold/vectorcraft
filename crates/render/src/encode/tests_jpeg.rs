@@ -160,6 +160,133 @@ fn methods_write_baseline_or_progressive_frames() {
     }
 }
 
+/// Brightness, blue difference and red difference vary from square to square.
+const RGB_SQUARES: [[u8; 3]; 8] =
+    [[208, 48, 48], [48, 160, 64], [48, 80, 208], [232, 232, 232], [24, 24, 24], [232, 200, 40], [160, 64, 176], [80, 176, 200]];
+
+/// 128 × 64 pixels: two rows of four squares, 32 pixels wide and high, in these colors.
+fn squares<const N: usize>(colors: [[u8; N]; 8]) -> Vec<u8> {
+    (0..128 * 64).flat_map(|i| colors[i / 128 / 32 * 4 + i % 128 / 32]).collect()
+}
+
+/// Checks that `file`, a picture of [`squares`] in these colors, is read with the color of each square at its center.
+fn assert_squares<const N: usize>(file: &[u8], colors: [[u8; N]; 8], what: &str) {
+    let image = craft_image_codecs::decode(file).unwrap_or_else(|e| panic!("{what}: {e}"));
+    assert_eq!((image.dimensions(), image.layout().channels()), ((128, 64), N), "{what}");
+    let pixels = image.into_data();
+    for (i, want) in colors.iter().enumerate() {
+        let center = (i / 4 * 32 + 16) * 128 + i % 4 * 32 + 16;
+        let got = &pixels[center * N..][..N];
+        for (got_one, want_one) in got.iter().zip(want) {
+            assert!(got_one.abs_diff(*want_one) <= 8, "{what}, square {i}: {got:?} for {want:?}");
+        }
+    }
+}
+
+/// A file of each color model, method and quality opens with the colors it was written with. One with optimized tables has
+/// a scan for each component, and one below quality 90 has fewer samples of some components.
+#[test]
+fn a_file_opens_with_the_colors_it_was_written_with() {
+    let inks = [
+        [200, 30, 30, 10],
+        [30, 180, 160, 0],
+        [20, 30, 200, 40],
+        [0, 0, 0, 230],
+        [0, 0, 0, 0],
+        [120, 90, 0, 60],
+        [250, 200, 0, 20],
+        [10, 120, 60, 130],
+    ];
+    let grays = [[10], [40], [80], [120], [160], [200], [230], [255]];
+    for method in [Method::Baseline, Method::Optimized, Method::Progressive] {
+        for quality in [80, 90] {
+            let encode = |px: &[u8], color_model| {
+                let o = JpegOptions { color_model, method, ..Default::default() };
+                jpeg::encode(px, 128, 64, quality, None, &o).unwrap()
+            };
+            let what = |model: &str| format!("{model}, {method:?}, quality {quality}");
+            assert_squares(&encode(&squares(RGB_SQUARES), ColorModel::Rgb), RGB_SQUARES, &what("RGB"));
+            assert_squares(&encode(&squares(inks), ColorModel::Cmyk), inks, &what("CMYK"));
+            assert_squares(&encode(&squares(grays), ColorModel::Gray), grays, &what("gray"));
+        }
+    }
+}
+
+/// The squares of [`RGB_SQUARES`] as a baseline file with one scan, whose MCUs hold `h` × `v` blocks of the brightness and
+/// one of each color difference. Each block is flat, so its first coefficient describes it.
+fn one_scan(h: usize, v: usize) -> Vec<u8> {
+    let (wide, high) = (8 * h, 8 * v);
+    let mut bits = String::new();
+    let mut last = [0; 3];
+    for (top, left) in (0..64 / high).flat_map(|row| (0..128 / wide).map(move |column| (row * high, column * wide))) {
+        let [r, g, b] = RGB_SQUARES[top / 32 * 4 + left / 32].map(f64::from);
+        let samples = [0.299 * r + 0.587 * g + 0.114 * b - 128.0, -0.1687 * r - 0.3313 * g + 0.5 * b, 0.5 * r - 0.4187 * g - 0.0813 * b];
+        for (component, blocks) in [h * v, 1, 1].into_iter().enumerate() {
+            for _ in 0..blocks {
+                let value = samples[component].round() as i32;
+                let step = value - std::mem::replace(&mut last[component], value);
+                let size = (u32::BITS - step.unsigned_abs().leading_zeros()) as usize;
+                bits += &format!("{size:04b}");
+                if size > 0 {
+                    bits += &format!("{:0size$b}", if step < 0 { step + (1 << size) - 1 } else { step });
+                }
+                // The end of the block.
+                bits.push('0');
+            }
+        }
+    }
+    bits += &"1".repeat(bits.len().next_multiple_of(8) - bits.len());
+    let huffman = |class: u8, length: usize, values: &[u8]| {
+        let mut codes = [0; 16];
+        codes[length - 1] = values.len() as u8;
+        [&[0xFF, 0xC4, 0, 19 + values.len() as u8, class << 4][..], &codes, values].concat()
+    };
+    let mut file = [&b"\xFF\xD8\xFF\xDB\0\x43\0"[..], &[8; 64]].concat();
+    file.extend([0xFF, 0xC0, 0, 17, 8, 0, 64, 0, 128, 3, 1, ((h << 4) | v) as u8, 0, 2, 0x11, 0, 3, 0x11, 0]);
+    file.extend(huffman(0, 4, &[0, 1, 2, 3, 4, 5, 6, 7, 8]));
+    file.extend(huffman(1, 1, &[0]));
+    file.extend(*b"\xFF\xDA\0\x0C\x03\x01\0\x02\0\x03\0\0\x3F\0");
+    for digits in bits.as_bytes().chunks(8) {
+        let byte = digits.iter().fold(0, |value, digit| (value << 1) | (digit - b'0'));
+        file.push(byte);
+        if byte == 0xFF {
+            file.push(0);
+        }
+    }
+    file.extend([0xFF, 0xD9]);
+    file
+}
+
+/// A file opens with its colors when it has fewer samples of the color differences in either direction, one scan or a
+/// scan for each component, and when its components are red, green and blue.
+#[test]
+fn a_file_of_each_layout_opens_with_its_colors() {
+    use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+    for (h, v) in [(1, 1), (2, 1), (1, 2), (2, 2), (4, 1)] {
+        assert_squares(&one_scan(h, v), RGB_SQUARES, &format!("{h} × {v}, one scan"));
+    }
+    let encode = |sampling, separate, ty| {
+        let mut file = Vec::new();
+        let mut encoder = Encoder::new(&mut file, 90);
+        encoder.set_sampling_factor(sampling);
+        encoder.set_optimized_huffman_tables(separate);
+        encoder.encode(&squares(RGB_SQUARES), 128, 64, ty).unwrap();
+        let scans = file.windows(2).filter(|w| w == b"\xFF\xDA").count();
+        assert_eq!(scans, if separate { 3 } else { 1 }, "the scans of {sampling:?}");
+        file
+    };
+    for sampling in [SamplingFactor::R_4_4_4, SamplingFactor::R_4_2_2, SamplingFactor::R_4_4_0, SamplingFactor::R_4_2_0, SamplingFactor::R_4_1_1] {
+        assert_squares(&encode(sampling, true, ColorType::Rgb), RGB_SQUARES, &format!("{sampling:?}, a scan for each component"));
+    }
+    for separate in [false, true] {
+        // The APP14 marker with the transform 0, in place of the JFIF segment, says that the components are the colors.
+        let mut file = encode(SamplingFactor::R_4_4_4, separate, ColorType::Ycbcr);
+        let jfif = 2..4 + usize::from(u16::from_be_bytes([file[4], file[5]]));
+        file.splice(jfif, *b"\xFF\xEE\0\x0EAdobe\0\x64\0\0\0\0\0");
+        assert_squares(&file, RGB_SQUARES, &format!("red, green and blue, a scan for each component: {separate}"));
+    }
+}
+
 #[test]
 fn colour_models_write_their_components_and_profiles() {
     for (model, comps, kind) in
