@@ -1,6 +1,7 @@
 //! What the readers of Word 97-2003 documents ([`super::doc`]) and RTF files ([`super::rtf`]) share
 //! to place the stories of a document one after another: the numbers of footnotes and endnotes, and
-//! where a story's text ends.
+//! where a story's text ends. The warning about placed notes ([`notes_placed`]) is also that of Word
+//! documents in the newer format ([`super::docx`]).
 
 use vectorcraft_doc::text::NumberStyle;
 
@@ -12,6 +13,15 @@ pub(super) const NOTE_NAMES: [&str; 2] = ["footnotes", "endnotes"];
 pub(super) fn note_number(kind: usize, nth: u32) -> String {
     let style = if kind == 0 { NumberStyle::Arabic } else { NumberStyle::LowerRoman };
     style.format(nth)
+}
+
+/// The warning that the `notes` (one of [`NOTE_NAMES`]) of a Word document were placed after its text, with
+/// the number of the `first` one when their numbers run on from it.
+pub(super) fn notes_placed(notes: &str, first: Option<&str>) -> String {
+    match first {
+        Some(first) => format!("the Word document's {notes} were placed after its text, numbered from {first}"),
+        None => format!("the Word document's {notes} were placed after its text"),
+    }
 }
 
 /// The first of the paragraph breaks after a story's last text.

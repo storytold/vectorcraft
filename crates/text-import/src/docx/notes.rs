@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use super::alternate::field_in_form;
 use super::numbers::{Numbering, Numbers};
 use super::{Archive, El, Reader, Room, attr, local, pictures, reason, relationship};
+use crate::stories::notes_placed;
 
 /// The names of footnotes or endnotes.
 struct Kind {
@@ -158,8 +159,7 @@ impl<'a> Notes<'a> {
         for (list, kind) in self.lists.iter().zip(&KINDS) {
             let notes = kind.notes;
             if list.placed {
-                let numbered = list.numbers.run_from().map(|first| format!(", numbered from {first}")).unwrap_or_default();
-                warnings.push(format!("the Word document's {notes} were placed after its text{numbered}"));
+                warnings.push(notes_placed(notes, list.numbers.run_from()));
             }
             warnings.extend(list.numbers.warnings(notes, self.numbering.unread()));
             match list.unread {

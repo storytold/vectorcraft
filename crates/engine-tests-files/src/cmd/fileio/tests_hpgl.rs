@@ -405,6 +405,16 @@ fn export_warns_about_an_empty_plot_and_about_art_it_leaves_out() {
     s.execute("object.hide", &json!({"ids": [on]})).unwrap();
     let all = "art off the artboard, hidden or non-printing art and art with no visible fill or stroke";
     assert_eq!(export(&mut s, json!({"artboard": 0})), [format!("the plot of artboard 1 is empty: it leaves out {all}")]);
+
+    // The number of the artboard is in the warning only when the document has more than one.
+    for (artboards, empty) in [(1, "the plot is empty"), (2, "the plot of artboard 1 is empty")] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100, "artboards": artboards})).unwrap();
+        assert_eq!(export(&mut s, json!({"artboard": 0})), [empty]);
+        let art = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap()["id"].clone();
+        s.execute("object.hide", &json!({"ids": [art]})).unwrap();
+        assert_eq!(export(&mut s, json!({"artboard": 0})), [format!("{empty}: it leaves out hidden or non-printing art")]);
+    }
 }
 
 /// A plot read back opens with the same squares: as wide as the art drew them, a point at most
