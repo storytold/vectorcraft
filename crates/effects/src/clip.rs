@@ -1784,26 +1784,27 @@ fn outline_overlap(piece: &Node) -> Option<ImageCell> {
     Some(ImageCell { overlap, corners: corners.map(|corner| (corner, im.xf * size * corner)) })
 }
 
-/// Do two of `cells`, those of pieces of one image in paint order, have a side in common that their images put
-/// in one place, at most `apart` points from each other? The pieces that share a side follow one another.
+/// Do two of `cells`, those of pieces of one image, have a side in common that their images put in one place,
+/// at most `apart` points from each other? Copies of a mesh have the same sides in other places.
 fn cells_meet<'a>(cells: impl Iterator<Item = &'a ImageCell>, apart: f64) -> bool {
     /// The place of a corner in the image, in millionths of its size.
     fn key(corner: craft_geom::Point) -> [i64; 2] {
         [corner.x, corner.y].map(|v| (v * 1e6).round() as i64)
     }
-    let mut sides: HashMap<[[i64; 2]; 2], [craft_geom::Point; 2]> = HashMap::new();
+    let mut sides: Vec<([[i64; 2]; 2], [craft_geom::Point; 2])> = vec![];
     for cell in cells {
         for (from, to) in [(0, 1), (1, 2), (2, 0)] {
             let mut side = [cell.corners[from], cell.corners[to]];
             side.sort_unstable_by_key(|(corner, _)| key(*corner));
-            let places = side.map(|(_, place)| place);
-            let before = sides.insert(side.map(|(corner, _)| key(corner)), places);
-            if before.is_some_and(|before| before.iter().zip(places).all(|(a, b)| a.distance(b) <= apart)) {
-                return true;
-            }
+            sides.push((side.map(|(corner, _)| key(corner)), side.map(|(_, place)| place)));
         }
     }
-    false
+    // The places of one side follow one another from left to right.
+    sides.sort_unstable_by(|(a, at), (b, bt)| a.cmp(b).then(at[0].x.total_cmp(&bt[0].x)).then(at[0].y.total_cmp(&bt[0].y)));
+    sides.iter().enumerate().any(|(i, (side, at))| {
+        let mut next = sides[i + 1..].iter().take_while(|(other, to)| other == side && to[0].x - at[0].x <= apart);
+        next.any(|(_, to)| at.iter().zip(to).all(|(a, b)| a.distance(*b) <= apart))
+    })
 }
 
 /// Whether the object has a visible effect of its own or on a fill or stroke.
@@ -2884,6 +2885,13 @@ mod warp_tests {
                 piece.transform(Affine::scale(scale), true);
             }
             assert_eq!(whole(&pieces), [true, true], "scale {scale}");
+            let beside = pieces.iter().map(|piece| {
+                let mut piece = piece.clone();
+                piece.transform(Affine::translate((10_000.0, 0.0)), true);
+                piece
+            });
+            let mixed: Vec<Node> = pieces.iter().cloned().zip(beside).flat_map(|(piece, copy)| [piece, copy]).collect();
+            assert_eq!(whole(&mixed), [true; 4], "scale {scale}, the pieces of two copies in turn");
             for piece in &mut pieces {
                 shrink_image(piece, 0.98);
             }

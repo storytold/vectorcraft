@@ -1023,12 +1023,15 @@ pub fn drop_stale_around(before: &Document, doc: &mut Document) {
 
 /// The linear parts of what the Transform effects of `n` do to its art, the one that is applied last first.
 /// Effects that together leave the art as it is, and those that make copies, are one step that changes
-/// nothing.
+/// nothing. An object with more than [`MOST_STEPS`] effects has one step for all of them.
 fn own_steps(n: &Node) -> impl Iterator<Item = Affine> {
+    /// The most effects of one object that are steps of their own, since [`first_making`] tries each row of steps.
+    const MOST_STEPS: usize = 32;
     let step = move |effects: &[Effect]| crate::raster::contents_step(effects, n.id.0);
-    let moves = step(&n.appearance.effects).is_some();
-    let each = n.appearance.effects.iter().rev().filter(move |_| moves).filter_map(move |e| step(std::slice::from_ref(e)));
-    (!moves).then_some(Affine::IDENTITY).into_iter().chain(each)
+    let whole = step(&n.appearance.effects);
+    let apart = whole.is_some() && n.appearance.effects.len() <= MOST_STEPS;
+    let each = n.appearance.effects.iter().rev().filter(move |_| apart).filter_map(move |e| step(std::slice::from_ref(e)));
+    (!apart).then_some(whole.unwrap_or(Affine::IDENTITY)).into_iter().chain(each)
 }
 
 /// The first of `steps` that starts some in a row that make the map `made`.

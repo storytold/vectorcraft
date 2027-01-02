@@ -466,6 +466,8 @@ impl Pair<'_> {
 
     /// Does another shape behind end between `p` and `at`, so that it is nearer to one of them?
     fn is_parted(&self, p: Point, at: Point) -> Result<bool, TooManyEdges> {
+        // A look at a box is a small part of a step.
+        self.work.spend(self.behind.len().div_ceil(16))?;
         let (across, around, gap) = (Line::new(p, at), Rect::from_points(p, at), p.distance(at));
         for other in self.behind.iter().filter(|other| !std::ptr::eq(**other, self.back) && overlaps(other.bounds, around)) {
             for i in other.bands.near(&other.boxes, around, self.work)? {
