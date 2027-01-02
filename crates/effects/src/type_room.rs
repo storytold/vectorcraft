@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, Rect, Shape};
 use vectorcraft_doc::depth::MAX_DEPTH;
-use vectorcraft_doc::live::{generation_refusals, shows_hidden_members, undoing_failed_work, without_second_charge};
+use vectorcraft_doc::live::{generation_refusals, undoing_failed_work, without_second_charge};
 use vectorcraft_doc::symbol_overrides::instance_art;
 use vectorcraft_doc::{Appearance, AppearanceItem, MAX_INLINE_DEPTH, MAX_SYMBOL_NODES, Node, NodeKind, SymbolBoxes, TextObject, charge_symbol_art};
 use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout};
@@ -32,16 +32,15 @@ pub fn draws_type_live(n: &Node) -> bool {
 
 /// Does a Vector Bevel effect of `n` draw the type in it as facets made from its outlines
 /// ([`crate::vector_bevel_art`])? Not in a group or layer that shows a clipping path of type, which the
-/// effect leaves as it is.
+/// effect leaves as it is. The effect makes outlines of all type in a blend or another live object.
 fn bevels_type(n: &Node) -> bool {
-    /// Is `n`, or an object in it that is visible or that the steps of a blend can show, a clip group or
-    /// clipping layer that type clips? `in_blend` is as for [`shows_hidden_members`].
-    fn clips_by_type(n: &Node, in_blend: bool) -> bool {
-        let in_blend = shows_hidden_members(n, in_blend);
-        n.clipping_path().is_some_and(|path| may_draw_type(path))
-            || n.children().is_some_and(|members| members.iter().any(|c| (c.visible || in_blend) && clips_by_type(c, in_blend)))
+    /// Is `n`, or a shown object in the groups and layers in it, a clip group or clipping layer that type clips?
+    fn clips_by_type(n: &Node) -> bool {
+        matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+            && (n.clipping_path().is_some_and(|path| may_draw_type(path))
+                || n.children().is_some_and(|members| members.iter().any(|c| c.visible && clips_by_type(c))))
     }
-    crate::has_vector_bevel(n) && !clips_by_type(n, false)
+    crate::has_vector_bevel(n) && !clips_by_type(n)
 }
 
 /// Do effects that reshape the type in `n`, or perspective, draw it as outlines?
@@ -425,10 +424,10 @@ mod tests {
         placed.get() - used
     }
 
-    /// A Vector Bevel outlines the type in a group unless a clip group that type clips shows in it. A hidden one
-    /// shows in the steps of a blend, which one with a single key does not make.
+    /// A Vector Bevel outlines the type in a group unless a clip group that type clips shows in it. It makes
+    /// outlines of the type in a blend, clipping type too, so a clip group there does not count.
     #[test]
-    fn a_bevel_leaves_type_live_when_blend_steps_show_a_hidden_type_clip() {
+    fn a_bevel_outlines_type_beside_a_hidden_type_clip_or_one_in_a_blend() {
         let clipped = |id, visible| {
             let text = TextObject::point(craft_geom::Point::new(3.0, 40.0), "H", CharStyle::default());
             let text = Node::new(NodeId(id + 1), NodeKind::Text(Box::new(text)));
@@ -444,8 +443,8 @@ mod tests {
         let cases = [
             ("a visible clip group", clipped(10, true), false),
             ("a hidden clip group", clipped(10, false), true),
-            ("a hidden clip group in a key of a blend", blend(vec![clipped(10, false), empty()]), false),
-            ("a hidden clip group in the only key of a blend", blend(vec![clipped(10, false)]), true),
+            ("a visible clip group in a key of a blend", blend(vec![clipped(10, true), empty()]), true),
+            ("a hidden clip group in a key of a blend", blend(vec![clipped(10, false), empty()]), true),
         ];
         for (what, member, outlined) in cases {
             let mut group = Node::group(NodeId(1), vec![Arc::new(member)]);

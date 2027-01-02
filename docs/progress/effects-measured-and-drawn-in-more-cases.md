@@ -15,4 +15,4 @@
 - Vector Bevel keeps the white background of an image on a group's own fill opaque when the fill is see-through. The own
   strokes of a group inside a beveled group stay strokes, and its own fills keep their effects on their facets.
 - With Type anti-aliasing, type in a beveled group with a clip group beside it is measured by its outlines, unless type
-  clips that group and the group is visible or the steps of a blend can show it. Type in a symbol gets its room in a Rasterize image also beside a repeat with too many copies.
+  clips that group and the group is not in a blend or another live object. Type in a symbol gets its room in a Rasterize image also beside a repeat with too many copies.
