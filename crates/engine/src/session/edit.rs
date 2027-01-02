@@ -577,9 +577,10 @@ pub(crate) struct Settled {
     /// The Global Edit members the edit reached besides the selection.
     spread: Propagation,
     snapped: bool,
-    /// Released clips lost text wrap options ([`cmd::fit_released_clips`]), and type kept wrap shapes that no
-    /// longer fit ([`cmd::textwrap::WrapRefreshBudget::warning`]).
-    pub(crate) wrap_warnings: Vec<&'static str>,
+    /// Released clips lost text wrap options ([`cmd::fit_released_clips`]), type kept wrap shapes that no
+    /// longer fit ([`cmd::textwrap::WrapRefreshBudget::warning`]), and images show pixels that their color
+    /// masks hid ([`cmd::MASK_NOT_MADE`]).
+    pub(crate) warnings: Vec<&'static str>,
     /// The inline graphics' cache for the settled document.
     pub inline: Option<cmd::inline::Resolved>,
 }
@@ -620,7 +621,7 @@ pub(crate) fn settle(
     let held_ids = held_keys.map(|keys| keys.hold(Arc::make_mut(doc))).unwrap_or_default();
     // Before the refresh, which deletes the editing layer once the masked object or its mask is gone.
     cmd::maskedit::check_edited_mask(before, doc)?;
-    let (inline, snapped, wrap_warnings) = refresh_after_edit(before, before_sel, doc, selection, inline, placed_backdrops)?;
+    let (inline, snapped, warnings) = refresh_after_edit(before, before_sel, doc, selection, inline, placed_backdrops)?;
     // Art made again above can leave a Template Repeater without the source the edit kept.
     doc.recheck_template_sources()?;
     // A later edit that commits a changed copy of this document is not checked for these Repeaters.
@@ -640,7 +641,7 @@ pub(crate) fn settle(
         return Err(out_of_range());
     }
     cmd::globaledit::check_members_on_drawing_area(before, doc, &spread.edited)?;
-    Ok(Settled { spread, snapped, wrap_warnings, inline })
+    Ok(Settled { spread, snapped, warnings, inline })
 }
 
 /// The error of an edit whose result reaches past the canvas or places a pattern at coordinates that are not finite.
@@ -671,7 +672,7 @@ fn refresh_after_edit(
     // Pixel-aligned objects the edit changed go back on the pixel grid.
     let mut snapped = cmd::refresh_pixel_aligned(before, current);
     // Color masks of images whose own pixels the edit replaced are made for the new ones.
-    cmd::refresh_color_masks(Some(before), current);
+    let mask_lost = cmd::refresh_color_masks(Some(before), current);
     cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
     // Objects attached to a path follow it, and dimensions follow the art they measure.
     let mut bound_art = vec![];
@@ -739,7 +740,8 @@ fn refresh_after_edit(
             break;
         }
     }
-    let warnings = wrap_dropped.then_some(vectorcraft_flatten::wraps::WRAPS_DROPPED).into_iter().chain(wrap.warning()).collect();
+    let wraps = wrap_dropped.then_some(vectorcraft_flatten::wraps::WRAPS_DROPPED).into_iter().chain(wrap.warning());
+    let warnings = wraps.chain(mask_lost.then_some(cmd::MASK_NOT_MADE)).collect();
     Ok((resolved, snapped, warnings))
 }
 
@@ -1176,7 +1178,7 @@ impl Session {
         // The Global Edit members the edit reached besides the selection.
         let mut spread = Propagation::default();
         let mut snapped = false;
-        let mut wrap_warnings = vec![];
+        let mut warnings = vec![];
         let mut commit = true;
         // Generated Repeaters whose placed samples belong to this edit.
         let mut placed_backdrops = HashSet::new();
@@ -1230,7 +1232,7 @@ impl Session {
             })?;
             if commit {
                 st.inline_resolved = settled.inline;
-                wrap_warnings = settled.wrap_warnings;
+                warnings = settled.warnings;
             }
             Ok(())
         });
@@ -1310,7 +1312,7 @@ impl Session {
                 Err(e)
             }
         };
-        wrap_warnings.into_iter().for_each(|warning| self.note_settled_warning(warning));
+        warnings.into_iter().for_each(|warning| self.note_settled_warning(warning));
         if !previewing {
             self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
         }

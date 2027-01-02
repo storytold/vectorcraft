@@ -369,6 +369,23 @@ pub(in crate::cmd) fn one_way_color_profile() -> Vec<u8> {
     table_profile(b"scnrRGB Lab ", &[([b"A2B0", b"A2B1"], to_lab)])
 }
 
+/// A scanner's RGB profile whose eight corners show as the ones of Display P3, so its most colorful
+/// numbers show colors outside sRGB. It has no table from Lab, so nothing converts into it.
+pub(in crate::cmd) fn one_way_wide_profile() -> Vec<u8> {
+    // The Lab numbers of the corners (2.55 × L, a + 128, b + 128), computed from the published
+    // primaries of Display P3. Blue changes first, then green.
+    let corners: [[u8; 3]; _] =
+        [[0, 128, 128], [79, 198, 12], [221, 21, 231], [229, 60, 110], [143, 222, 227], [159, 234, 66], [248, 111, 250], [255, 128, 128]];
+    table_profile(b"scnrRGB Lab ", &[([b"A2B0", b"A2B1"], lookup_table(3, 3, corners.concat()))])
+}
+
+/// A neutral gray profile whose lightness is 100 × the gray number. It has no table from Lab, so
+/// nothing converts into it.
+pub(in crate::cmd) fn one_way_gray_profile() -> Vec<u8> {
+    let to_lab = lookup_table(1, 3, vec![0, 128, 128, 255, 128, 128]);
+    table_profile(b"scnrGRAYLab ", &[([b"A2B0", b"A2B1"], to_lab)])
+}
+
 /// A gray profile whose lookup table gives its lighter samples a red tint.
 pub(super) fn tinted_gray_profile() -> Vec<u8> {
     let to_lab = lookup_table(1, 3, vec![0, 128, 128, 220, 188, 148]);

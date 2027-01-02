@@ -56,7 +56,7 @@ pub fn freehand_input_limit() -> usize {
 pub(crate) mod imagemap;
 mod imagepolicy;
 pub use imagepolicy::ImagePolicies;
-pub(crate) use imagepolicy::{keep_policy_note, linked_colors, note_untagged, rgb_icc, set_shown_profile, unusable_profile_note};
+pub(crate) use imagepolicy::{keep_policy_note, linked_colors, note_untagged, pixel_icc, set_shown_profile, unusable_profile_note};
 pub(crate) mod importer;
 pub use importer::MAX_HELD_DRAWING;
 mod in_order;

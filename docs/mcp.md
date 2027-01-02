@@ -2594,11 +2594,15 @@ the gradient stop options, Layer Options and the tones of Duotone cannot be a he
 A color row in the dialog of a command, an effect or a plug-in shows and takes `[r, g, b]` from 0 to 1 in display sRGB.
 The dialog gives the command, the effect or the plug-in the same color in the numbers that it takes, which for a command
 or an effect are those of the document's RGB space. The dialogs of Remove Background and Color Mask
-(`addon.image.removeBackground` and `addon.image.colorMask`) give display sRGB instead. The two commands compare it with
-the numbers of the image's own pixels, so in an image whose color profile is not sRGB, a picked color can have other
-numbers than the pixels that show it. Where a parameter holds `#rrggbb` text, it gets the nearest color that
-256 steps a channel of that space give, which can differ from the picked color by a step or two. These color fields hold
-another form:
+(`addon.image.removeBackground` and `addon.image.colorMask`) give display sRGB instead and run the command with
+`colorSpace: "srgb"`, so a picked color matches the pixels that show it in an image with any RGB or gray color profile.
+When `ui.paramDialog` opens one of these two dialogs, the `colors` in its `params` keep the `colorSpace` given in
+`params` or in `params.__params`, or none, until another color is picked. A list of several colors, as text or as an
+array, opens in a text field and keeps that space when its text is edited. Fixed `colors` in `params.__params` always
+keep it. A `colorSpace` that the command does not take is refused.
+Where a parameter holds `#rrggbb` text, it gets the nearest color that 256 steps a
+channel of that space give, which can differ from the picked color by a step or two. These color fields hold another
+form:
 
 - `background` and `matte` in the raster export options: the export command's own value, such as `"#336699"` in the
   document's RGB space.
@@ -25305,6 +25309,10 @@ clipping path that file names, and the file written keeps the path: Open, Place,
 with its clip group. A clipping mask released, edited or made in the document stays as it is, whatever format the
 image is written in. An image that has an EXIF or TIFF orientation is written with its pixels as stored, as the canvas
 draws it, and without that orientation. For a TIFF with several pages, this is the orientation of the page the canvas shows.
+The color mask of an image (see Color Mask below) stays as it is when the file holds the image as it is stored. For any
+other file the mask is made again. When it can't be made and it hid pixels before, `warnings` says that they show. Both
+forms give this warning. A file format that changes pixel values, such as JPEG, can also leave pixels that the new mask
+doesn't hide, and no warning tells of them.
 `ids` of one image works as `id` does. `links.unembed {ids?, folder}` writes each embedded image of `ids` (or of
 `id`; default: the selected embedded images) to a new
 file in `folder`, in the format it is stored in (as PNG when that format is not one of VectorCraft's raster file formats), and links each image to its file, keeping its bounds, in one undo
@@ -36269,8 +36277,18 @@ lowering the alpha of their own pixels. The work runs in the app, and no service
   is left out of the average, and when all four are clear, nothing is cleared.
 - With `background: "colors"`, the background is the colors in `colors`. `colors` lists 1 to 16 colors, as an array or
   as one string split by commas, spaces, tabs or line breaks; blank lines are ignored. Each is written as other color
-  params take a hex color (`#rrggbb` or `#rgb`, with or without the `#`) or named black, white, red, green or blue. The
-  numbers are those of the image's own pixels, in the space of its color profile.
+  params take a hex color (`#rrggbb` or `#rgb`, with or without the `#`) or named black, white, red, green or blue.
+- `colorSpace` says what the numbers in `colors` are. With `"image"` (the default), they are the numbers of the image's
+  own pixels, in the space of its color profile. With `"srgb"`, they are sRGB colors as the image shows them. Each
+  becomes the nearest numbers of 8 bits that the image has for it, so one call clears the same shown color in images
+  with different profiles. Other numbers beside these can show as the same color, above all in an image of 16-bit
+  samples: give a `tolerance` of 1 or more to clear the pixels that have them. A pixel with a color outside sRGB shows
+  as a color inside it, which has other numbers in the
+  image: give the pixel's own numbers with `"image"`, or a larger `tolerance`, to clear such a pixel. In a grayscale
+  image, each channel of the color is converted as a gray. The color that a grayscale image is colorized with is left
+  out: give the gray that the image has without it. An image without a
+  profile, or with one that the app can't use, has sRGB numbers. `tolerance` and `softness` are measured in the numbers
+  of the image in both cases.
 - With `contiguous: true` (the default), the background is cleared only where it reaches in from an edge, so the same
   color inside the subject stays. With `contiguous: false`, it is cleared wherever it is.
 - `tolerance` (0 to 100, default 10) is how near a pixel's color must be to a background color to be cleared, as a
@@ -36280,9 +36298,10 @@ lowering the alpha of their own pixels. The work runs in the app, and no service
   `background: "colors"`, a pixel of a 16-bit image that rounds to one of `colors` at 8 bits counts as that color at any
   tolerance; `contiguous` still decides whether it is cleared. `softness` (0 to 100, default 10) is the band
   past the tolerance over which pixels fade from cleared to kept. These ranges and defaults are VectorCraft's own.
-- A value outside 0 to 100, a `background` other than `edges`, `corners` or `colors`, a `match` other than `distance`
-  or `channels`, a `contiguous` that is not true or false, or a `colors` that lists no color, more than 16, or one that
-  is not a color or has an alpha part is refused, and the document stays as it was.
+- A value outside 0 to 100, a `background` other than `edges`, `corners` or `colors`, a `colorSpace` other than `image`
+  or `srgb`, a `match` other than `distance` or `channels`, a `contiguous` that is not true or false, or a `colors` that
+  lists no color, more than 16, or one that is not a color or has an alpha part is refused, and the document stays as it
+  was.
 
 The result stays an image, embedded as a PNG with an alpha channel and the source's color profile and resolution. An
 image of 16-bit samples keeps 16 bits, a grayscale image stays gray, and a linked image is embedded. All the images
@@ -36292,8 +36311,12 @@ made fully clear in the images that changed. The command refuses, and changes no
 image shows its preview (embed or relink it first), an image would need more than the decode allowance while it is
 worked on (2 GiB, or 512 MiB in the web app, counted from the file's header before it is decoded), an image is
 grayscale and colorized with a process color (the result has an alpha channel, and only a spot color, black or white
-colorizes a grayscale image with transparency, as `paint.setFill` requires), or every pixel of an image would be
-cleared. The interface disables or omits Remove Background when the selected image is CMYK, has missing pixels, or uses a linked preview.
+colorizes a grayscale image with transparency, as `paint.setFill` requires), every pixel of an image would be
+cleared, or every pixel that the color mask of an image shows would be. An image with a color mask (see Color Mask below)
+keeps its mask: what the mask shows is cleared as the image's own pixels are, and the pixels that it hides stay hidden.
+When the document has no masked pixels for the image that can be read and have its size, the mask is made again from its
+settings and can hide other pixels than before.
+The interface disables or omits Remove Background when the selected image is CMYK, has missing pixels, or uses a linked preview.
 Remove Background… opens the command's dialog with Preview off; with Preview on, the canvas shows the result
 for the values in the dialog, and Cancel puts the image back. While a dialog previews the command,
 the session keeps the decoded pixels of the images it changes (at most 128 MiB, or 32 MiB in the web app), so the next
@@ -36304,14 +36327,16 @@ a preview step does not keep them.
 ```json
 {"name":"run_command","arguments":{"command":"addon.image.removeBackground","params":{"background":"colors","colors":["#ffffff","#f0f0f0"],"tolerance":5,"softness":15}}}
 {"name":"run_command","arguments":{"command":"addon.image.removeBackground","params":{"background":"corners","contiguous":false,"match":"channels","tolerance":12.55,"softness":0}}}
+{"name":"run_command","arguments":{"command":"addon.image.removeBackground","params":{"background":"colors","colors":"#1ebe46","colorSpace":"srgb","tolerance":5}}}
 ```
 
 ### Color Mask
 
 `addon.image.colorMask` hides colors of the selected images, or of the images in `ids`, and leaves their pixels as
-they are. It takes `background`, `colors`, `contiguous`, `match`, `tolerance` and `softness` with the same values,
-defaults and refusals as `addon.image.removeBackground`, and matches colors the same way. The image keeps its own
-pixels. The mask is kept with the image object and saved with the document: its settings, and a PNG of the image's
+they are. It takes `background`, `colors`, `colorSpace`, `contiguous`, `match`, `tolerance` and `softness` with the same
+values and defaults as `addon.image.removeBackground`, refuses the values that it refuses, and matches colors in the same
+way. With `colorSpace: "srgb"`, a color that the image's mask already hides keeps the numbers that the mask has for it,
+also when other numbers of the image show as the same color. The image keeps its own pixels. The mask is kept with the image object and saved with the document: its settings, and a PNG of the image's
 pixels with the hidden colors made clear (16-bit and gray images keep their depth and channels, with the source's color
 profile and resolution). PDF's color key masking hides chosen colors of an image in a similar way
 ([ISO 32000-1 §8.9.6.4](https://opensource.adobe.com/dc-acrobat-sdk-docs/pdfstandards/PDF32000_2008.pdf)).
@@ -36333,39 +36358,51 @@ profile and resolution). PDF's color key masking hides chosen colors of an image
   mask does not change is left as it is, and when none changes the command adds no undo step and returns `changed: 0`.
   `hidden` counts the pixels made fully clear in the images that changed.
 - Crop Image cuts what the mask shows together with the image's own pixels: the pixels that were hidden stay hidden and
-  no others are hidden, also when only hidden pixels are left. The mask keeps its settings.
+  no others are hidden, also when only hidden pixels are left. The mask keeps its settings. Remove Background clears
+  what the mask shows together with the image's own pixels in the same way.
 - When the image's own pixels are replaced later (Update Link, Relink, or a linked file read again when the document
-  opens), the mask is made again for the new pixels. When either the old pixels or the
-  new ones carry an RGB profile other than sRGB and the others are in sRGB (tagged so, or without an RGB profile), the
-  mask's `colors` are converted between the two, so the mask hides the same shown color. A profile that has no
-  conversion from sRGB gives the numbers that show nearest to each color. Earlier versions read a linked JPEG 2000 or
+  opens), the mask is made again for the new pixels. Unembed keeps the mask as it is when the file holds the image as it
+  is stored. When the old pixels and the new ones carry different RGB or gray
+  color profiles (an image without one counts as sRGB), the mask's `colors` are converted from one to the other, so the
+  mask hides the same shown color. A color that was given in sRGB gets the numbers of the new pixels that show nearest
+  to it. When the document has no more than a preview of the old pixels, their profile is not known. Each color then
+  keeps its numbers if the new pixels show them as the sRGB color that it stood for, and gets the numbers that show
+  nearest to that color if they don't. A profile that has no conversion from sRGB gives the numbers that show nearest to
+  each color. Earlier versions
+  read a linked JPEG 2000 or
   HEIC image as sRGB, so a color outside sRGB was picked as the clipped one. The conversion can't bring the original
   back, and the mask can hide another color than before once the image is read again: pick the color again then.
   When the new pixels can't
   be masked (CMYK pixels, missing pixels, an image too large to change, every pixel would be hidden, or the image is
   grayscale and colorized with a process color and the mask would hide some of its pixels), the mask keeps its
-  settings and hides nothing.
+  settings and hides nothing. When it hid pixels before, a warning in the reply says that they show: in the `warnings` of
+  `document.open`, `links.update`, `links.relink`, `links.embed`, `links.unembed`, and `file.print`, `print.preview` and an
+  export that read the linked file, and in the `warning` of other commands.
 - After a recolor (Edit Colors, Recolor Artwork) the image shows its new colors, the pixels the mask hides stay hidden,
   and no others are hidden. When the recolor changes the image's pixels, each of the mask's `colors` is recolored on
   its own as well. They are used only when the
   mask is made again for new pixels or the command is run again, and can then match other pixels than before the
   recolor: choose the colors again when they do. An image with hidden pixels stays RGB when the new colors are CMYK,
   because a CMYK image can't be masked, and Convert to CMY and Convert to CMYK leave such an image as it is. A mask
-  on a CMYK image, which hides nothing, is made again when a recolor or Crop Image makes the image RGB.
+  on a CMYK image, which hides nothing, is made again when a recolor or Crop Image makes the image RGB, and one on an
+  image that is too large to mask when the new pixels are not.
 - A crop that makes new pixels, and a recolor that changes the image's pixels, make the mask again from its settings,
   which can hide other pixels, in two cases: when the saved masked pixels are missing or can't be read, and when the
   image's file has an EXIF orientation, because earlier versions turned the pixels of such a mask. A trim that removes
   nothing and a recolor that changes no pixel leave the mask as it is, and a mask that hides nothing stays that way
-  (unless the image was CMYK, as above).
+  (unless the image was CMYK or too large to mask, as above).
 - Changing a mask takes more memory than recoloring the pixels. An image that is too large for the first and not for
-  the second, such as one masked on the desktop and recolored in the web app, is recolored, and its mask then hides
-  nothing.
+  the second, such as one masked on the desktop and recolored in the web app, is not recolored when its mask hides
+  pixels: the recolor is refused, and the document stays as it was. Apply or remove the mask first.
 - The command refuses, and changes nothing, when an object in `ids` is not an image, an image is CMYK, a linked image
   shows its preview (embed or relink it first), an image would need more than the decode allowance, or the mask would
   hide every pixel of an image.
 - With none of `background`, `colors`, `contiguous`, `match`, `tolerance` and `softness` given, nothing changes, and
-  the command returns the mask settings of the first image (the defaults when it has no mask) with `masked`. Color
-  Mask… opens the command's dialog on those settings, with a Preview that works as Remove Background's does.
+  the command returns the mask settings of the first image (the defaults when it has no mask) with `masked`. Their
+  `colors` are the numbers of the image's own pixels or, with `colorSpace: "srgb"`, sRGB colors as the image shows them.
+  A color that was given in sRGB is then the one that was given. Color
+  Mask… opens the command's dialog on those settings, with the colors in sRGB and a Preview that works as Remove
+  Background's does.
 
 → `{changed, ids, hidden}`, or without settings `{background, colors, contiguous, match, tolerance, softness, masked}`
 

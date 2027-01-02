@@ -62,6 +62,25 @@ fn framed() -> image::RgbaImage {
     })
 }
 
+/// `img` as a PNG file that embeds ICC profile `icc`, or none.
+pub(super) fn tagged(img: DynamicImage, icc: Option<&[u8]>) -> Vec<u8> {
+    let img = craft_image_codecs::decode(&png(img)).unwrap().with_icc(icc.map(<[u8]>::to_vec));
+    craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap()
+}
+
+/// The built-in gray profile with a tone curve of one entry, a gamma of 1 in 8.8 fixed point: a
+/// number is the share of light that it shows.
+pub(super) fn linear_gray() -> Vec<u8> {
+    use vectorcraft_color::cms::{GRAY, icc_bytes};
+    let mut icc = icc_bytes(GRAY).unwrap().to_vec();
+    let be = |icc: &[u8], at: usize| u32::from_be_bytes(icc[at..at + 4].try_into().unwrap()) as usize;
+    let entry = (0..be(&icc, 128)).map(|i| 132 + i * 12).find(|&i| &icc[i..i + 4] == b"kTRC").unwrap();
+    let start = be(&icc, entry + 4);
+    icc[entry + 8..entry + 12].copy_from_slice(&14u32.to_be_bytes());
+    icc[start..start + 14].copy_from_slice(b"curv\0\0\0\0\0\0\0\x01\x01\0");
+    icc
+}
+
 /// A session with `bytes` opened as a document, its image selected.
 fn open(bytes: &[u8]) -> (Session, NodeId) {
     let mut s = Session::new();
@@ -497,6 +516,56 @@ fn a_linked_image_is_embedded_and_one_that_shows_its_preview_is_refused() {
     assert_eq!((image_of(&s, missing), undo_len(&s)), before);
 }
 
+/// With `colorSpace: srgb`, Remove Background and Color Mask clear the pixels that show a color, in
+/// images of different profiles at once, at 8 and 16 bits, as one undo step. Otherwise a color is
+/// the numbers of the pixels. The numbers of each image are those that the published primaries of
+/// Display P3 and the sRGB transfer function give for its background.
+#[test]
+fn a_color_in_srgb_clears_the_pixels_that_show_it() {
+    use vectorcraft_addons::image::mask::COLOR_MASK;
+    use vectorcraft_color::cms::{DISPLAY_P3, icc_bytes};
+    let p3 = icc_bytes(DISPLAY_P3).unwrap();
+    let inside = |x: u32, y: u32| (3..9).contains(&x) && (3..7).contains(&y);
+    let color = |[r, g, b]: [u8; 3]| {
+        DynamicImage::ImageRgba8(image::RgbaImage::from_fn(12, 10, |x, y| image::Rgba(if inside(x, y) { RED } else { [r, g, b, 255] })))
+    };
+    let deep = ImageBuffer::from_fn(12, 10, |x, y| {
+        let [r, g, b] = if inside(x, y) { [200u16, 0, 0] } else { [90, 187, 86] };
+        Rgb([r * 257, g * 257, b * 257])
+    });
+    let gray = ImageBuffer::from_fn(12, 10, |x, y| Luma([if inside(x, y) { 20u8 } else { 128 }]));
+    // The backgrounds show as sRGB (30, 190, 70), the last one as the gray 188.
+    let images = [
+        ("no profile", tagged(color([30, 190, 70]), None)),
+        ("Display P3", tagged(color([90, 187, 86]), Some(&p3))),
+        ("Display P3 at 16 bits", tagged(DynamicImage::ImageRgb16(deep), Some(&p3))),
+        ("linear gray", tagged(DynamicImage::ImageLuma8(gray), Some(&linear_gray()))),
+    ];
+    for (space, hit) in [(Some("srgb"), 4), (Some("image"), 1), (None, 1)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let ids = images.clone().map(|(key, png)| place_linked(&mut s, key, ImageBlob::png(png), (12, 10)));
+        let steps = undo_len(&s);
+        let mut p = json!({"ids": ids.map(|id| id.0), "background": "colors", "colors": "#1ebe46, #bcbcbc", "tolerance": 1, "softness": 0});
+        if let Some(space) = space {
+            p["colorSpace"] = json!(space);
+        }
+        let hidden = hit * (12 * 10 - 6 * 4);
+        assert_eq!(s.execute(COLOR_MASK, &p).unwrap()["hidden"], hidden, "{space:?}: Color Mask");
+        s.execute("edit.undo", &json!({})).unwrap();
+
+        let r = s.execute(C, &p).unwrap();
+        let expected: Vec<u64> = ids.iter().take(hit).map(|id| id.0).collect();
+        assert_eq!((&r["ids"], &r["cleared"]), (&json!(expected), &json!(hidden)), "{space:?}");
+        assert_eq!(undo_len(&s), steps + 1, "{space:?}: one undo step");
+        for (i, (key, _)) in images.iter().enumerate() {
+            let out = pixels(&s, ids[i]);
+            let back = if i < hit { 0 } else { 255 };
+            assert_eq!([(0, 0), (4, 4)].map(|(x, y)| alpha(&out, x, y)), [back, 255], "{space:?}: {key}");
+        }
+    }
+}
+
 /// An object whose pixels were read at another size than it records keeps its place and size.
 #[test]
 fn an_image_read_at_another_size_keeps_its_place_and_size() {
@@ -516,9 +585,11 @@ fn bad_params_are_refused_and_change_nothing() {
     let before = (image_of(&s, id), undo_len(&s));
     // With `ids`, the command is available when one of them is an image.
     let not_image = format!("object {rect} is not an image");
-    let cases: [(Value, &str); 18] = [
+    let cases: [(Value, &str); _] = [
         (json!({"background": "sky"}), "`background` must be edges, corners or colors"),
         (json!({"background": 5}), "`background` must be a string"),
+        (json!({"colorSpace": "cmyk"}), "`colorSpace` must be image or srgb"),
+        (json!({"background": "colors", "colors": "#ffffff", "colorSpace": 5}), "`colorSpace` must be a string"),
         (json!({"match": "rgb"}), "`match` must be distance or channels"),
         (json!({"match": true}), "`match` must be a string"),
         (json!({"contiguous": "yes"}), "`contiguous` must be true or false"),

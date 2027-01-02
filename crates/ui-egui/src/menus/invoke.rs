@@ -415,10 +415,14 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
         && p.as_object().is_none_or(|o| o.is_empty())
     {
         crate::dialogs::command::cancel_open_preview(app);
-        match app.session.execute(id, &json!({})) {
+        // The colors are asked for in the space that the dialog shows them in, and the dialog opens with that space.
+        let query: serde_json::Map<String, Value> =
+            crate::dialogs::command::color_space(id).into_iter().map(|(key, space)| (key.to_owned(), space.into())).collect();
+        match app.session.execute(id, &Value::Object(query.clone())) {
             Ok(mut fields) => {
                 if let Some(o) = fields.as_object_mut() {
                     o.retain(|k, _| !hidden.contains(&k.as_str()));
+                    o.extend(query);
                     // Area type whose rows have no gutter of their own: its Row Gutter follows the
                     // Gutter unless it is changed (see `dialogs::command`).
                     if id == "text.areaOptions"

@@ -38,6 +38,24 @@ fn jpeg_options_reach_the_file() {
     }
 }
 
+/// The profile of a JPEG, and whether its samples are color or gray, are read at every width that the
+/// format has, also past the 16384 pixels that the reader of its headers takes.
+#[test]
+fn the_profile_of_a_jpeg_is_read_at_any_width() {
+    use image::ExtendedColorType::{L8, Rgb8};
+    use image::ImageEncoder as _;
+    use vectorcraft_color::cms::{DISPLAY_P3, GRAY, icc_bytes};
+
+    let (gray, p3) = (icc_bytes(GRAY).unwrap().to_vec(), icc_bytes(DISPLAY_P3).unwrap().to_vec());
+    for (width, kind, icc) in [(8, L8, gray.clone()), (8, Rgb8, p3.clone()), (8, Rgb8, vec![]), (20_000, L8, gray), (20_000, Rgb8, p3)] {
+        let mut file = vec![];
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut file);
+        encoder.set_icc_profile(icc.clone()).unwrap();
+        encoder.encode(&vec![128; width as usize * usize::from(kind.channel_count())], width, 1, kind).unwrap();
+        assert_eq!(pixel_icc(&file), Some((icc, kind == Rgb8)), "{width} pixels wide, {kind:?}");
+    }
+}
+
 /// An image map links to web, mail and relative URLs, and leaves out an object with a `javascript:`,
 /// `vbscript:`, `data:` or `file:` URL, with one warning. With no other link, no map is written.
 #[test]

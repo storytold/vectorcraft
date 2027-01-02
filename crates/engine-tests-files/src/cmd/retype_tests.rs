@@ -2514,6 +2514,7 @@ fn a_color_masked_image_is_read_as_it_shows() {
             from,
             background: vectorcraft_doc::color_mask::MaskBackground::Colors,
             colors: vec![[0, 0, 0]],
+            picked: vec![],
             contiguous: false,
             measure: vectorcraft_doc::color_mask::MaskMatch::Distance,
             tolerance: 0.0,
