@@ -4,8 +4,8 @@ use vectorcraft_doc::{AnchorRef, Selection, TransformedMasks};
 use super::spans::Span;
 use super::transform::{scaling_options, transform_patterns};
 use super::{
-    Affine, BTreeSet, CornerKind, EngineError, LiveCorners, LiveShape, NodeId, NodeKind, Result, Scaling, Session, Value, bad, check_numbers,
-    check_switches, convert_radii_relative, ok, selected_roots, set_corners, targets,
+    Affine, BTreeSet, CornerKind, DrawnGradients, EngineError, LiveCorners, LiveShape, NodeId, NodeKind, Result, Scaling, Session, Value, bad,
+    check_numbers, check_switches, convert_radii_relative, ok, selected_roots, set_corners, targets,
 };
 
 /// The largest scale of 0 or more at which `spans`, with the margins that scale grown by `k`,
@@ -583,13 +583,15 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     let sc = Scaling { patterns: !carried.is_empty() && transform_patterns(s, p, &carried)?, keep_corners: true, ..base };
-    s.edit("Live Shape", |d, sel| {
+    let mut gradients = DrawnGradients::of(s);
+    let edited = s.edit("Live Shape", |d, sel| {
         let mut masks = TransformedMasks::default();
         // Each object once, however often `ids` or `items` names it.
         let placements = d.corner_placements(reshaped.keys().copied());
         for (id, (old, new)) in &reshaped {
-            let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
-            if let Some(xf) = carry(old, new) {
+            let carried = carry(old, new);
+            let n = gradients.node(d, *id, carried.unwrap_or(Affine::IDENTITY), sc, true).ok_or(EngineError::NoNode(*id))?;
+            if let Some(xf) = carried {
                 if let Some(placement) = placements.get(id) {
                     n.start_corner_axes(*placement, Some((xf, sc.repeater_extent)));
                 }
@@ -657,7 +659,9 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad("object.setLiveShape", format!("coordinate out of range (limit ±{} pt)", d.coord_limit())));
         }
         Ok(())
-    })?;
+    });
+    gradients.keep(s);
+    edited?;
     ok()
 }
 

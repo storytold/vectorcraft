@@ -6,6 +6,7 @@ use vectorcraft_doc::{Appearance, Node};
 mod adjust;
 mod alternate;
 mod arearesize;
+mod artroots;
 mod bitmapglyphs;
 mod black_on_screen;
 mod blend;

@@ -1943,6 +1943,38 @@ fn unlinked_mask_art_in_a_pixel_aligned_symbol_snaps_at_natural_size() {
     assert!(whole(&pts), "{pts:?}");
 }
 
+/// Snapping the art of a symbol whose natural size is not square leaves a gradient fitted to the art fitted.
+#[test]
+fn snapping_symbol_art_keeps_the_gradient_fit() {
+    let mut s = new_doc();
+    let r = path(&mut s, "M10.3 20.6 L40.7 20.6 L40.7 30.3 L10.3 30.3 Z", 2.0);
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    s.execute("paint.setFill", &json!({"ids": [r], "gradient": {"kind": "linear", "stops": stops}})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Px"})).unwrap();
+    let natural = s.doc().unwrap().doc.symbol_natural_xf("Px").as_coeffs();
+    assert!((natural[0] - natural[3]).abs() > 0.1, "{natural:?}");
+    {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let sym = d.symbols.iter_mut().find(|x| x.name == "Px").unwrap();
+        for item in &mut std::sync::Arc::make_mut(&mut sym.art).appearance.items {
+            if let vectorcraft_color::Paint::Gradient(g) = item.paint_mut() {
+                g.geom = None;
+            }
+        }
+    }
+    let art = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let art = &d.symbols.iter().find(|x| x.name == "Px").unwrap().art;
+        (art.geometric_bounds(), art.appearance.drawing_gradients().map(|g| g.geom).collect::<Vec<_>>())
+    };
+    let (before, places) = art(&s);
+    assert_eq!(places, [None]);
+    s.execute("symbol.options", &json!({"name": "Px", "alignToPixelGrid": true})).unwrap();
+    let (after, places) = art(&s);
+    assert_ne!(after, before, "the art snaps");
+    assert_eq!(places, [None], "after the snap");
+}
+
 /// A path in the art of an opacity mask on a path of a compound path in a pixel-aligned symbol's
 /// art snaps with the rest of the art.
 #[test]

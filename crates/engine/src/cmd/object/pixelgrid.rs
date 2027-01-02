@@ -154,8 +154,10 @@ fn framed(frame: Affine, m: Affine) -> Affine {
     if frame == Affine::IDENTITY { m } else { frame * m * frame.inverse() }
 }
 
-/// Transform `n` by `m` with `sc`, with its pattern tiles moved as [`framed`] says for `frame`.
+/// Transform `n` by `m`, the map of a snap, with `sc`, with its pattern tiles moved as [`framed`] says for
+/// `frame`. A gradient fitted to an object stays fitted.
 fn transform_framed(n: &mut Node, m: Affine, sc: Scaling, frame: Affine, masks: &mut TransformedMasks) {
+    let sc = Scaling { keep_fit: true, ..sc };
     if frame == Affine::IDENTITY || !sc.patterns {
         n.transform_with(m, sc, masks);
     } else if sc.repeater_extent != RepeaterExtent::Whole {
@@ -398,14 +400,16 @@ pub(crate) fn snap_symbol_art(doc: &mut Document, name: &str) -> (bool, bool) {
     }
     let Some(sym) = doc.symbols.iter_mut().find(|s| s.name == name) else { return (false, false) };
     // Instances draw the art's strokes at their stored width, and the art of unlinked opacity
-    // masks, which `Node::transform` leaves alone, at the natural size too.
+    // masks, which `Node::transform` leaves alone, at the natural size too. The art goes back to symbol
+    // space, so its fitted gradients stay fitted.
+    let scaling = Scaling { keep_fit: true, ..Scaling::default() };
     let mut art = (*sym.art).clone();
-    place_art(&mut art, natural, false);
+    place_art(&mut art, natural, scaling);
     let mut snapped = false;
     if !snap_art(&mut art, &mut snapped, &mut ChangedMasks::default(), &mut TransformedMasks::default()) {
         return (false, false);
     }
-    place_art(&mut art, natural.inverse(), false);
+    place_art(&mut art, natural.inverse(), scaling);
     sym.art = Arc::new(art);
     (true, snapped)
 }
@@ -709,7 +713,8 @@ fn holds_aligned(n: &Node) -> bool {
 /// below 1 point is kept, and its painted edges fall between grid lines. Its segments snap to half points when another
 /// visible, painted, centered stroke on the object has an odd weight, and to whole points otherwise.
 /// A compound path snaps each of its paths. Placed gradients and linked opacity masks of an object
-/// whose anchors moved follow it ([`follow_snap`]). Reports whether geometry or a painted stroke changed.
+/// whose anchors moved follow it ([`follow_snap`]). Fitted gradients stay fitted, those in the masks included.
+/// Reports whether geometry or a painted stroke changed.
 ///
 /// The pattern tiles move as [`keep_pixel_aligned_drawn`] moves them for `frame`. `masks` is for all the
 /// objects of the edit, which go on sharing their opacity masks.

@@ -1037,13 +1037,14 @@ pub use maskedit::STOP_EDITING_OPACITY_MASK;
 /// How far `object.nudge` moves with its params.
 pub use object::nudge_distance;
 pub(crate) use object::{
-    KEY_OBJECT_EACH, add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning,
+    DrawnGradients, KEY_OBJECT_EACH, add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option,
+    transform_with_snap_warning,
 };
 pub(crate) use object::{
     aligned_symbols, fit_released_clips, keep_aligned_in, refresh_clips, refresh_pixel_aligned, released_clips, snaps_after_edit,
 };
 #[cfg(test)]
-pub(crate) use object::{lengths_measured, transform_character_tiles};
+pub(crate) use object::{drawn_gradients_evaluated, lengths_measured, transform_character_tiles};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
 pub use object::{reflect_axis, scale_factors, shear_matrix, shear_tangent};
 pub use object::{selection_has_clipping_release_target, selection_has_ungroup_target};

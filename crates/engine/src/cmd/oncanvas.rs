@@ -9,7 +9,7 @@ use craft_geom::{Affine, PathData, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{HeldKeys, drawn_document, drawn_transform, drawn_transforms};
 use vectorcraft_doc::live::{envelope_grid, warp_grid};
-use vectorcraft_doc::{Document, EnvelopeKind, GradientMesh, Node, NodeId, NodeKind, Selection};
+use vectorcraft_doc::{Document, EnvelopeKind, GradientMesh, Node, NodeId, NodeKind, Scaling, Selection};
 
 use super::{finite_numbers, object_param, switch_or};
 use crate::{DocState, Result, Session};
@@ -233,10 +233,12 @@ pub(crate) struct CanvasArt(Affine);
 
 impl CanvasArt {
     /// Takes `n`, drawn on the canvas, to where the container stores it, so that the canvas shows it
-    /// where it was drawn.
-    pub(crate) fn store(self, n: &mut Node) {
+    /// where it was drawn. `d` is the document that it goes into.
+    pub(crate) fn store(self, d: &Document, n: &mut Node) {
         if self.0 != Affine::IDENTITY {
-            n.transform(self.0.inverse(), false);
+            let xf = self.0.inverse();
+            super::object::DrawnGradients::default().pin(d, n, xf, Scaling::default());
+            n.transform(xf, false);
         }
     }
 }

@@ -826,6 +826,8 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
         return Ok(ids_json(&roots));
     }
     let extent_check = super::object::RepeaterExtentCheck::default();
+    // A preview that copies makes new objects each time, so there is nothing to keep for the next one.
+    let mut gradients = if copy { super::object::DrawnGradients::default() } else { super::object::DrawnGradients::of(s) };
     let edit = |d: &mut vectorcraft_doc::Document, sel: &mut vectorcraft_doc::Selection, record: &mut dyn FnMut(NodeId, Affine, Scaling)| {
         let targets = if copy { duplicate_in(d, sel, &roots, Affine::IDENTITY)? } else { roots.clone() };
         // The document before the transform, copies included, for the Repeater layout check below.
@@ -889,7 +891,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
             }
             let stretch = super::object::can_resize_repeater_extent(m);
             let sc = if stretch { sc } else { sc.with_repeaters_whole() };
-            if let Some(n) = d.node_mut(*id) {
+            if let Some(n) = gradients.node(d, *id, m, sc, objects) {
                 if let Some(placement) = corners.get(id) {
                     n.start_corner_axes(*placement, Some((m, sc.repeater_extent)));
                 }
@@ -912,7 +914,9 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
         super::object::ensure_stayed_on_drawing_area(d, &on_area_before)?;
         Ok(targets)
     };
-    let ids = s.edit_with_mesh_transforms_validated(label, edit, |stage| extent_check.validate(stage, label))?;
+    let edited = s.edit_with_mesh_transforms_validated(label, edit, |stage| extent_check.validate(stage, label));
+    gradients.keep(s);
+    let ids = edited?;
     let in_batch = s.batch_stash.is_some();
     let st = s.doc_mut()?;
     if crate::history::TransformAgain::keeps_step(st, in_batch) {

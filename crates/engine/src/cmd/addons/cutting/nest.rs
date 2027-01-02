@@ -12,7 +12,9 @@ use vectorcraft_doc::{NodeId, Scaling, TransformedMasks};
 use vectorcraft_render::effects::{self, preview::BrushBoxes};
 
 use super::super::super::edit::selected_roots_to_transform;
-use super::super::super::object::{ensure_stayed_on_drawing_area, keep_compound_aligned, on_drawing_area, transform_node, transform_patterns};
+use super::super::super::object::{
+    DrawnGradients, ensure_stayed_on_drawing_area, keep_compound_aligned, on_drawing_area, transform_node, transform_patterns,
+};
 use super::super::super::pathops::length_given;
 use super::super::super::{CommandSpec, bad, check_switches, cmd, has_selection, switch_or};
 use crate::{Result, Session};
@@ -221,13 +223,13 @@ fn nest(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit_with_mesh_transforms("Nest Shapes", |d, _, record| {
         let on_area_before = on_drawing_area(d, &move_ids);
         let placements = d.corner_placements(move_ids.iter().copied());
-        let mut masks = TransformedMasks::default();
+        let (mut masks, mut gradients) = (TransformedMasks::default(), DrawnGradients::default());
         for (id, xf, dv) in &moves {
             // The turn is the one the object was measured with in the copy, and the shift after it
             // is whole points for an object on the pixel grid.
             let shift = Affine::translate(*dv);
             for step in xf.iter().copied().chain([shift]) {
-                if let Some(n) = d.node_mut(*id) {
+                if let Some(n) = gradients.node(d, *id, step, sc, true) {
                     if let Some(placement) = placements.get(id) {
                         n.start_corner_axes(*placement, Some((step, sc.repeater_extent)));
                     }

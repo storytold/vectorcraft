@@ -1438,7 +1438,7 @@ impl Node {
         // Type and symbols in perspective keep looking the same, moved by `a`.
         self.transform_projection(a);
         // Refitting an unplaced gradient only reproduces moves and uniform scales.
-        if !keeps_gradient_fit(a) && !(sc.keep_fit_when_flat && flattens(a)) {
+        if sc.pins_gradients(a) {
             self.pin_gradients();
         }
         let k = Scaling::factor(a);
@@ -2243,9 +2243,7 @@ impl crate::TextObject {
             return;
         }
         // The frame's bounds are measured only when a gradient is pinned to them.
-        let pin = !keeps_gradient_fit(a)
-            && !(sc.keep_fit_when_flat && flattens(a))
-            && self.type_path_paint.as_deref().is_some_and(|ap| ap.drawing_gradients().next().is_some());
+        let pin = sc.pins_gradients(a) && self.type_path_paint.as_deref().is_some_and(|ap| ap.drawing_gradients().next().is_some());
         let frame = if pin { self.type_path_outline().and_then(|p| p.bounds()) } else { None };
         let Some(ap) = self.type_path_paint.as_deref_mut() else { return };
         if let Some(b) = frame {

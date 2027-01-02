@@ -868,9 +868,10 @@ impl Changed {
     }
 
     /// A replayed transform already scales or moves the peer's own appearance.
-    fn exclude_transformed_appearance(&mut self, before: &Node, after: &Node, xf: Affine, scaling: Scaling) {
+    fn exclude_transformed_appearance(&mut self, ctx: &mut GiveContext<'_>, before: &Node, after: &Node, xf: Affine, scaling: Scaling) {
         if self.appearance.is_some() {
-            let mut transformed = before.clone();
+            let pinned = ctx.gradients.stored(ctx.before, before.id, xf, scaling);
+            let mut transformed = pinned.map_or_else(|| before.clone(), |n| Node::clone(&n));
             transformed.transform(xf, scaling);
             self.appearance = (transformed.appearance != after.appearance).then(|| [transformed.appearance, after.appearance.clone()]);
         }
@@ -1244,6 +1245,7 @@ struct GiveContext<'a> {
     check_outline: &'a OutlineCheck<'a>,
     /// The opacity masks that the peers of the edit share.
     masks: &'a mut TransformedMasks,
+    gradients: &'a mut super::object::DrawnGradients,
 }
 
 pub(crate) type OutlineCheck<'a> = dyn Fn(&Node, &Node) -> Result<()> + 'a;
@@ -1357,6 +1359,15 @@ impl GiveContext<'_> {
         self.placement * xf * self.placement.inverse()
     }
 
+    /// Pins the gradients of `peer` where its effects draw them, before the command's transform or distortion by `xf`.
+    fn pin_gradients(&mut self, peer: &mut Node, xf: Affine, scaling: Scaling) {
+        if matches!(self.mesh_effect, MeshEffect::Distort(_)) {
+            self.gradients.pin_for_warp(self.before, peer);
+        } else {
+            self.gradients.pin(self.before, peer, xf, scaling);
+        }
+    }
+
     fn geometry_was_edited(&self, n: &Node) -> bool {
         self.before.node(n.id).is_some_and(|before| before.kind != n.kind || before.bbox_angle != n.bbox_angle)
     }
@@ -1381,6 +1392,7 @@ impl GiveContext<'_> {
         }
         let original = peer.clone();
         let peer_xf = self.transform_in_peer_frame(xf);
+        self.pin_gradients(peer, peer_xf, scaling);
         peer.start_corner_axes(self.before.corner_placement(peer.id), Some((peer_xf, scaling.repeater_extent)));
         if matches!(self.mesh_effect, MeshEffect::Distort(_)) {
             super::xform::warp_affine_node(peer, peer_xf, &|child| !self.protect_child(child, true, true))?;
@@ -1389,7 +1401,7 @@ impl GiveContext<'_> {
             // Scaling already applies to the peer's own appearance. Pass on any
             // additional edits, such as Make Pixel Perfect rounding the stroke width.
             let mut changed = Changed::between(before, after);
-            changed.exclude_transformed_appearance(before, after, xf, scaling);
+            changed.exclude_transformed_appearance(self, before, after, xf, scaling);
             changed.apply_properties(placed, peer);
         }
         super::object::keep_pixel_aligned_with(peer, Scaling::default(), self.masks);
@@ -1458,13 +1470,14 @@ fn give_mesh(a: &Node, b: &Node, placed: &Node, n: &mut Node, ctx: &mut GiveCont
     let (NodeKind::Mesh(before), NodeKind::Mesh(after), NodeKind::Mesh(peer)) = (&a.kind, &b.kind, &mut n.kind) else { return Ok(()) };
     if let Some((xf, scaling)) = ctx.recorded_transform(a.id) {
         let peer_xf = ctx.transform_in_peer_frame(xf);
+        ctx.pin_gradients(n, peer_xf, scaling);
         n.start_corner_axes(ctx.before.corner_placement(n.id), Some((peer_xf, scaling.repeater_extent)));
         if matches!(ctx.mesh_effect, MeshEffect::Distort(_)) {
             super::xform::transform_for_distort(n, peer_xf, &|_| true)?;
         } else {
             n.transform_with(peer_xf, scaling, ctx.masks);
         }
-        changed.exclude_transformed_appearance(a, b, xf, scaling);
+        changed.exclude_transformed_appearance(ctx, a, b, xf, scaling);
         return Ok(());
     }
     if a.bbox_angle != b.bbox_angle {
@@ -1568,22 +1581,31 @@ pub(crate) fn propagate(
         } else {
             first
         };
-    let model = model.clone();
+    let model = Arc::new(model.clone());
     let back = model_xf.inverse();
-    let mut masks = TransformedMasks::default();
+    let (mut masks, mut gradients) = (TransformedMasks::default(), super::object::DrawnGradients::default());
     for (id, xf) in &ge.members {
         if *id == model_id || mesh_effect.has_direct_placement(before, *id) || !editable(d, *id) {
             continue;
         }
         let Some(mut n) = d.node(*id).cloned() else { continue };
         let placement = *xf * back;
-        let mut ctx =
-            GiveContext { before, doc: d, placement, session_id: ge.id, mesh_effect, result: &mut result, check_outline, masks: &mut masks };
+        let mut ctx = GiveContext {
+            before,
+            doc: d,
+            placement,
+            session_id: ge.id,
+            mesh_effect,
+            result: &mut result,
+            check_outline,
+            masks: &mut masks,
+            gradients: &mut gradients,
+        };
         let original = (replay_affine && n.children().is_some()).then(|| n.clone());
         let snap = if let Some(snap) = ctx.apply_mesh_effect(was, &model, &mut n)? {
             snap
         } else {
-            let mut placed = model.clone();
+            let mut placed = Node::clone(&ctx.gradients.source(ctx.doc, &model, placement, Scaling::default()));
             placed.transform_with(placement, Scaling::default(), ctx.masks);
             give(was, &model, placed, &mut n, &mut ctx, false)?
         };

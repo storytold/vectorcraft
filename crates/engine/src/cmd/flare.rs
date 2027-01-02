@@ -154,7 +154,7 @@ pub(super) fn flare(s: &mut Session, p: &Value) -> Result<Value> {
             if turn != 0.0 {
                 g.turn_boxes(turn);
             }
-            art.store(&mut g);
+            art.store(d, &mut g);
             d.insert(parent, usize::MAX, g)?;
             sel.set([gid]);
             Ok(gid)

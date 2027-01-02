@@ -60,6 +60,32 @@ fn canceling_a_group_restores_the_bookmark_on_trimmed_parked_redo() {
     assert_eq!(r["bookmarks"][0]["index"], json!(r["current"].as_u64().unwrap() + 1));
 }
 
+/// A dialog's preview leaves symbol editing, which lets the saved redo steps go until Cancel. A command that runs beside the
+/// dialog and trims the history keeps the bookmark on one of those steps.
+#[test]
+fn a_command_beside_a_preview_that_left_symbol_editing_keeps_the_saved_redo_bookmark() {
+    let (mut s, id) = enter_symbol_editing_with_a_bookmarked_redo();
+    s.begin_interaction("Preview").unwrap();
+    let interaction = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    (interaction.dialog, interaction.dialog_preview) = (true, true);
+    let moved = json!({"command": "object.move", "params": {"dx": 10, "dy": 0}});
+    s.preview("command.batch", &json!({"commands": [moved, {"command": "symbol.exitEditing", "params": {}}]})).unwrap();
+    assert!(s.doc().unwrap().doc.symbol_edit.is_none());
+
+    // A new budget makes the command trim the history.
+    s.history_budget += 1;
+    s.execute("select.none", &json!({})).unwrap();
+    let st = s.doc().unwrap();
+    assert!(st.interaction.is_some(), "the dialog's preview goes on");
+    assert!(st.history.held_preview_return.is_none(), "the preview has its return back");
+
+    s.cancel_interaction().unwrap();
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    let r = s.execute("history.bookmarks", &json!({})).unwrap();
+    assert_eq!(r["bookmarks"][0]["id"], json!(id));
+    assert_eq!(r["bookmarks"][0]["index"], json!(r["current"].as_u64().unwrap() + 1));
+}
+
 #[test]
 fn the_shared_history_budget_discards_the_saved_redo_bookmark_when_it_trims_symbol_edit_entry() {
     let (mut s, id) = enter_symbol_editing_with_a_bookmarked_redo();

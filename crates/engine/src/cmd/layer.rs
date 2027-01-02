@@ -1868,6 +1868,7 @@ fn artboard_set(s: &mut Session, p: &Value) -> Result<Value> {
     };
     s.edit_with_mesh_effect("Artboard Options", super::globaledit::MeshEffect::Transform(&transform_mesh), |d, _| {
         let mut masks = vectorcraft_doc::TransformedMasks::default();
+        let mut gradients = super::object::DrawnGradients::default();
         for e in &edits {
             let a = d.artboards.get_mut(e.index).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
             a.rect = e.now;
@@ -1901,7 +1902,7 @@ fn artboard_set(s: &mut Session, p: &Value) -> Result<Value> {
                 let sc = art_scaling(e.fit);
                 d.map_artboard_guides(id, xf);
                 for id in &e.art {
-                    if let Some(n) = d.node_mut(*id) {
+                    if let Some(n) = gradients.node(d, *id, xf, sc, true) {
                         n.transform_with(xf, sc, &mut masks);
                         super::object::keep_pixel_aligned_with(n, sc, &mut masks);
                     }

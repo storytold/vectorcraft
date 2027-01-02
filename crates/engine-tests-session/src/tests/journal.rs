@@ -1508,7 +1508,7 @@ fn canceling_undo_groups_in_two_documents_drops_the_edits_of_both_from_the_journ
 }
 
 /// Exit Symbol Editing Mode with nothing changed takes back the entering step, which puts back an older snapshot, so
-/// it advances `rollbacks`; leaving after an edit adds a step and leaves it as it is.
+/// it advances `rollbacks`. Leaving after an edit joins the step of that edit and keeps the count as it is.
 #[test]
 fn leaving_symbol_editing_advances_rollbacks_only_when_taking_back_the_entering_step() {
     let mut s = Session::new();

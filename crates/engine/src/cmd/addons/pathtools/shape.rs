@@ -106,12 +106,21 @@ fn carry(old: &ParametricShape, new: &ParametricShape) -> Option<Affine> {
 }
 
 /// Path `id` of `d`, shape `old`, becomes shape `new`: the node takes the transform between them
-/// ([`carry`]) with `sc`, and then the outline and numbers of `new` ([`shape_node`]).
-fn reshape(d: &mut Document, id: NodeId, (old, new): (&DrawnShape, &DrawnShape), sc: Scaling, cmd: &str) -> Result<()> {
+/// ([`carry`]) with `sc`, and then the outline and numbers of `new` ([`shape_node`]). `gradients` has the
+/// gradients of the command's objects.
+fn reshape(
+    d: &mut Document,
+    id: NodeId,
+    (old, new): (&DrawnShape, &DrawnShape),
+    sc: Scaling,
+    gradients: &mut object::DrawnGradients,
+    cmd: &str,
+) -> Result<()> {
     let path = outline(new, cmd)?;
     let carried = carry(&old.shape, &new.shape);
-    if carried.is_some() {
-        d.start_corner_axes([id], carried.map(|xf| (xf, sc.repeater_extent)));
+    if let Some(xf) = carried {
+        gradients.node(d, id, xf, sc, true);
+        d.start_corner_axes([id], Some((xf, sc.repeater_extent)));
     }
     let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
     if let Some(xf) = carried {
@@ -189,7 +198,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                 Node::new(id, NodeKind::Path { path: PathData::default(), rule: FillRule::NonZero, live: None, clipping: false, guide: false });
             shape_node(&mut n, &shape, path);
             look.apply(d, &mut n);
-            art.store(&mut n);
+            art.store(d, &mut n);
             d.insert(parent, usize::MAX, n)?;
             sel.set([id]);
             Ok(id)
@@ -239,15 +248,16 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         let scales = carry(&old.shape, &shape.shape).is_some_and(|xf| Scaling::factor(xf).is_some());
         let base = if scales { object::scaling(s, p) } else { Scaling::default() };
         let sc = Scaling { patterns: object::transform_patterns(s, p, &[id])?, ..base };
-        s.edit(EDIT, |d, sel| {
-            reshape(d, id, (&old, &shape), sc, C)?;
+        let mut gradients = object::DrawnGradients::of(s);
+        let edited = s.edit(EDIT, |d, sel| {
+            reshape(d, id, (&old, &shape), sc, &mut gradients, C)?;
             if let Some((i, m, was)) = keep
                 && let Some(now) = boxed(d, m).map(|(_, b)| b.reference_point(i))
                 && now != was
             {
                 let mut moved = shape;
                 moved.shape.center += was - now;
-                reshape(d, id, (&shape, &moved), sc, C)?;
+                reshape(d, id, (&shape, &moved), sc, &mut gradients, C)?;
             }
             // A shape named by `id` and not selected is not checked after the edit: one the edit
             // takes past the coordinate limit is an error here, and nothing changes.
@@ -258,7 +268,9 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
             sel.segments.remove(&id);
             sel.renumber_key_anchor(id, |r| same_anchor(&old, &shape, r));
             Ok(())
-        })?;
+        });
+        gradients.keep(s);
+        edited?;
         // The numbers the edit committed (an object attached to a path is put back on it); none
         // when snapping to the pixel grid left a plain path.
         let committed = s.doc()?.doc.node(id).and_then(read_drawn);

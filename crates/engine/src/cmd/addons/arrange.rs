@@ -35,7 +35,7 @@ use super::super::edit::selected_roots;
 use super::super::graph::{capture_series_object_opacity, series_groups_among};
 use super::super::menucmds::whole_or;
 use super::super::object::{
-    aligned_symbol_transforms, aligned_symbols, bounds_work_limit, check_replacement_copies, choice, ensure_stayed_on_drawing_area,
+    DrawnGradients, aligned_symbol_transforms, aligned_symbols, bounds_work_limit, check_replacement_copies, choice, ensure_stayed_on_drawing_area,
     in_aligned_compound, keep_aligned_in_with, keep_pixel_aligned_with, keep_symbol_instances_aligned, object_bounds_transform,
     object_bounds_transform_keeping, on_drawing_area, refit_drawn, scaling, snaps_after_edit, transform_node, transform_patterns,
 };
@@ -209,9 +209,9 @@ fn transform_each(s: &mut Session, label: &str, p: &Value, strokes: bool, corner
     s.edit_with_mesh_transforms(label, |d, _, record| {
         let on_area_before = on_drawing_area(d, &ids);
         let placements = d.corner_placements(ids.iter().copied());
-        let mut masks = TransformedMasks::default();
+        let (mut masks, mut gradients) = (TransformedMasks::default(), DrawnGradients::default());
         for (id, xf) in xfs {
-            if let Some(n) = d.node_mut(*id) {
+            if let Some(n) = gradients.node(d, *id, *xf, sc, true) {
                 if let Some(placement) = placements.get(id) {
                     n.start_corner_axes(*placement, Some((*xf, sc.repeater_extent)));
                 }
@@ -472,10 +472,12 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     let mut sc = scaling(s, &p);
     sc.patterns = transform_patterns(s, &p, &[top])?;
     let ids = s.edit_keeping_template_sources("Replace with Top Object", others, |d, sel| {
-        let Some(n) = d.node(top).cloned() else { return Ok(vec![]) };
+        let Some(n) = d.node(top).cloned().map(Arc::new) else { return Ok(vec![]) };
+        let mut gradients = DrawnGradients::default();
         let mut items = Vec::with_capacity(xfs.len());
         for (id, xf) in &xfs {
-            let mut c = d.reid_with_connectors(&n);
+            let source = gradients.source(d, &n, *xf, sc);
+            let mut c = d.reid_with_connectors(&source);
             // Pixel-aligned shapes snap after the check of the connector ends: a connector follows the snap.
             let (sc, mut masks) = (sc.for_edit(), TransformedMasks::default());
             c.transform_with(*xf, sc, &mut masks);
@@ -721,10 +723,10 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
             record(id, Affine::IDENTITY, sc);
         }
         let placements = d.corner_placements(ids.iter().copied());
-        let mut masks = TransformedMasks::default();
+        let (mut masks, mut gradients) = (TransformedMasks::default(), DrawnGradients::default());
         for &(id, xf) in &xfs {
             let mut applied = xf;
-            if let Some(n) = d.node_mut(id) {
+            if let Some(n) = gradients.node(d, id, xf, sc, true) {
                 if let Some(placement) = placements.get(&id) {
                     n.start_corner_axes(*placement, Some((xf, sc.repeater_extent)));
                 }

@@ -669,7 +669,7 @@ fn isolate_object(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(prev) = prev
         && prev != isolation
     {
-        crate::cmd::settle_interaction(s)?;
+        crate::cmd::symboledit::settle(s, true)?;
         add_drawn_live_paint(s, prev, Some(isolation))?;
         let st = s.doc_mut()?;
         crate::cmd::distortcmds::finish_edit_text(st, prev);
@@ -730,7 +730,7 @@ fn leave_isolation(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(layer) = st.doc.symbol_edit.as_ref().map(|e| e.layer)
         && let Some(inner) = st.isolation.filter(|i| *i != layer && st.doc.ancestry(*i).is_some_and(|a| a.contains(&layer)))
     {
-        crate::cmd::settle_interaction(s)?;
+        crate::cmd::symboledit::settle(s, true)?;
         let left = add_drawn_live_paint(s, inner, Some(layer))?.unwrap_or(inner);
         let st = s.doc_mut()?;
         crate::cmd::distortcmds::finish_edit_text(st, inner);
@@ -750,8 +750,9 @@ fn leave_isolation(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
     if let Some(leave_mode) = leave_mode {
+        // Leaving the mode in a batch is part of the batch's undo step.
         if let Some(i) = st.isolation {
-            crate::cmd::settle_interaction(s)?;
+            crate::cmd::symboledit::settle_to_leave(s)?;
             add_drawn_live_paint(s, i, None)?;
             crate::cmd::distortcmds::finish_edit_text(s.doc_mut()?, i);
         }
@@ -767,7 +768,7 @@ fn leave_isolation(s: &mut Session, p: &Value) -> Result<Value> {
         .and_then(|i| st.doc.parent_of(i))
         .filter(|parent| st.doc.is_editable(*parent));
     if let Some(i) = prev {
-        crate::cmd::settle_interaction(s)?;
+        crate::cmd::symboledit::settle(s, true)?;
         let left = add_drawn_live_paint(s, i, up)?.unwrap_or(i);
         let st = s.doc_mut()?;
         st.isolation = up;

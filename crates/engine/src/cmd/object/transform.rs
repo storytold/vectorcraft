@@ -1,4 +1,5 @@
 use super::align::choice;
+use super::drawn_gradients::DrawnGradients;
 use super::{
     Affine, Arc, Document, EngineError, LastTransform, Node, NodeId, NodeKind, OrientedBox, Point, Rect, Result, Scaling, Session, Value, Vec2, bad,
     bool_or, check_numbers, check_switches, duplicate_beside, effects, f64_or, f64_req, ids_param, json, matrix_param, ok, outermost, outermost_once,
@@ -1014,6 +1015,7 @@ fn apply_transform_moving_guides(
         // and the moved objects as the transform left them, for [`moved_by`] to check after the edit.
         let from = (objects && !areas && !reindex && c[..4] == [1.0, 0.0, 0.0, 1.0]).then(|| s.doc().map(|st| st.doc.clone())).transpose()?;
         let mut held: Vec<(Vec<usize>, Arc<Node>)> = vec![];
+        let mut gradients = DrawnGradients::of(s);
         // The objects a blend places, and the keys whose copies keep that placement.
         let doc = &s.doc()?.doc;
         let frames: HashMap<NodeId, Affine> =
@@ -1088,13 +1090,16 @@ fn apply_transform_moving_guides(
             };
             let mut masks = TransformedMasks::default();
             for id in &targets {
-                let Some(n) = paths.get(id).and_then(|p| d.node_mut_at(p)) else { continue };
-                if check_da && !has_symbols && !Document::node_falls_off_rect(n, da, None) {
-                    on_area_before.push(*id);
-                }
+                let Some(path) = paths.get(id) else { continue };
                 let frame = frame_for(id);
                 let xf = own.of(id);
                 let by = stored_transform_in(frame, xf);
+                // An area type frame takes a new size, or the command is refused.
+                let scales = objects && !(areas && node_arc(d, path).is_some_and(|n| super::bounds::area_text(&n).is_some()));
+                let Some(n) = gradients.node_at(d, path, by, sc, scales) else { continue };
+                if check_da && !has_symbols && !Document::node_falls_off_rect(n, da, None) {
+                    on_area_before.push(*id);
+                }
                 if !(objects && areas && resize_type_area(n, by, sc.patterns.then_some(xf))) {
                     // A frame out of reach is refused: transforming the object would scale its type.
                     if objects && areas && super::bounds::area_text(n).is_some() {
@@ -1165,6 +1170,7 @@ fn apply_transform_moving_guides(
         };
         let edited = holding(s, keeping, |s| s.edit_reporting_snap_validated(label, mesh_effect, edit, validate));
         s.suppress_step_subject = outer_suppression;
+        gradients.keep(s);
         let (targets, refreshed) = edited?;
         snapped |= refreshed;
         let st = s.doc_mut()?;
@@ -1230,7 +1236,7 @@ fn apply_transform_moving_guides(
 }
 
 /// The node at index path `path` of `d`, shared.
-fn node_arc(d: &Document, path: &[usize]) -> Option<Arc<Node>> {
+pub(super) fn node_arc(d: &Document, path: &[usize]) -> Option<Arc<Node>> {
     let (first, rest) = path.split_first()?;
     let mut cur = d.layers.get(*first)?;
     for &i in rest {
@@ -1306,6 +1312,8 @@ pub(crate) fn preview_copies(s: &mut Session, roots: &[NodeId], with_guides: boo
         selection.guides = copies.iter().map(|g| d.add_ruler_guide(g)).collect();
     }
     let k = Arc::new(crate::PreviewCopies { from: it.doc.clone(), roots: roots.to_vec(), below, doc, selection, ids });
+    // A new copy snapshot clears the cached gradients for the previous copies.
+    it.drawn_gradients = DrawnGradients::default();
     it.copies = Some(k.clone());
     Ok(Some(k))
 }

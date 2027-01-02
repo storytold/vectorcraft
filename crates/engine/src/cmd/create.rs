@@ -409,7 +409,7 @@ fn insert_finished(
         n.name = name;
         n.bbox_angle = bbox_angle;
         finish(&mut n);
-        art.store(&mut n);
+        art.store(d, &mut n);
         // A shape snaps to the pixel grid where it is stored, as the live shape it is drawn as: a
         // reversed path and a compound path's member are plain paths, whose curves do not snap.
         if reversed || member_of.is_some() {
@@ -1315,7 +1315,7 @@ fn grid_group(s: &mut Session, label: &str, (paths, bbox_angle): (Vec<PathData>,
             let gid = d.alloc_id();
             let mut g = Node::group(gid, children);
             g.bbox_angle = bbox_angle;
-            art.store(&mut g);
+            art.store(d, &mut g);
             d.insert(parent, usize::MAX, g)?;
             sel.set([gid]);
             Ok(gid)

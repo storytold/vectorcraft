@@ -1679,6 +1679,7 @@ impl Session {
         }
         let Some(mut interaction) = st.interaction.take() else { return f(self) };
         interaction.note_not_kept();
+        st.history.held_preview_return.clone_from(&interaction.symbol_return);
         let rollbacks = st.rollbacks;
         // The document and selection on show, when a preview changed them.
         let previewed = !Arc::ptr_eq(&st.doc, &interaction.doc) || st.selection != *interaction.selection;
@@ -1914,6 +1915,7 @@ impl Session {
         let baseline_item = self.active_appearance_item.clone();
         let text_place = self.active().filter(|_| active && shown.is_some() && it.dialog_preview).and_then(|st| self.stored_text_place(&it, &st.doc));
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
+        st.history.held_preview_return = None;
         if st.interaction.is_some() {
             return;
         }
@@ -2044,6 +2046,7 @@ impl Session {
         drop_lost_targets(&mut it, &began, &dragged);
         it.keep_preview_on_canvas();
         it.copies = None;
+        it.drawn_gradients = Default::default();
         it.move_box = std::sync::OnceLock::new();
         // With Real-time Drawing off a queued preview waits for the commit, as it did before the command. A field's
         // preview is applied again even when it left the document unchanged, since the command can change what it sets.
@@ -2391,6 +2394,7 @@ impl Session {
             appearance_item_baseline,
             appearance_rows_changed: false,
             symbol_entered: None,
+            symbol_return: None,
             resumed_rollbacks: 0,
             kept_rollbacks: Arc::new(Interaction::NOT_KEPT.into()),
             revision: st.revision,
@@ -2437,6 +2441,7 @@ impl Session {
             caps_lock: None,
             repeater_last: None,
             copies: None,
+            drawn_gradients: Default::default(),
             preview_copied: false,
             copy_shown: false,
             move_box: std::sync::OnceLock::new(),
@@ -2602,6 +2607,7 @@ impl Session {
             // Restore scope with the previous preview, including an edit-driven exit whose root
             // survived as a cut piece or a Shaper source.
             st.restore_isolation(isolation, &undone, isolation_changes);
+            st.restore_symbol_return();
             cmd::globaledit::follow_history(st);
             st.take_freed_svg_source_targets(undone.peek_next_id());
             (paint, restore_paint, reorders_stops, inherited, last_preview_paint, st.uid, freed_ids, discarded)

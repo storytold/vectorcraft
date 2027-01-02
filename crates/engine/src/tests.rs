@@ -27,6 +27,7 @@ pub(super) mod dcs;
 mod document_close;
 mod document_move;
 mod draw2;
+mod drawn_gradients;
 mod dynamic_symbols;
 mod dynamic_text;
 mod effect_inks;
