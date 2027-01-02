@@ -284,7 +284,7 @@ impl SharedPixels {
 
 #[cfg(test)]
 mod tests {
-    use craft_geom::{Point, SubPath, Vec2};
+    use craft_geom::{Anchor, Point, SubPath, Vec2};
 
     use super::*;
 
@@ -779,6 +779,64 @@ mod tests {
         };
         let (few, many) = (work_for(10), work_for(40));
         assert!(many < 2 * few, "{few} for each of 100, {many} for each of 1,600");
+    }
+
+    /// A gentle curve 40 points wide, and the direction across it.
+    fn arch(t: f64) -> (Point, Vec2) {
+        let (x, y) = (40.0 * t, 3.0 * t * (1.0 - t));
+        let slope = 3.0 * (1.0 - 2.0 * t) / 40.0;
+        (Point::new(x, y), Vec2::new(-slope, 1.0) / slope.hypot(1.0))
+    }
+
+    /// The area between two copies of the part `t` of [`arch`], moved up by `up.0` and `up.1`.
+    fn step(t: (f64, f64), up: (f64, f64)) -> PathData {
+        let [from, to] = [t.0, t.1].map(|t| arch(t).0);
+        let tangent = |t: f64| Vec2::new(40.0, 3.0 * (1.0 - 2.0 * t)) * ((to.x - from.x) / 120.0);
+        let (after, before) = (from + tangent(t.0), to - tangent(t.1));
+        let [low, high] = [up.0, up.1].map(|y| Vec2::new(0.0, y));
+        PathData::single(SubPath::new(
+            vec![
+                Anchor::with_handles(from + low, from + low, after + low),
+                Anchor::with_handles(to + low, before + low, to + low),
+                Anchor::with_handles(to + high, to + high, before + high),
+                Anchor::with_handles(from + high, after + high, from + high),
+            ],
+            true,
+        ))
+    }
+
+    /// The steps of a blend go a point under those after them, and less where the last one ends before
+    /// that. Beside an opaque object that touches the last step, all of them go a point.
+    #[test]
+    fn the_steps_of_a_blend_go_under_the_ones_after_them() {
+        let mut regions: Vec<_> = (0..5).map(|i| step((0.0, 1.0), (0.4 * f64::from(i), 0.4 * f64::from(i + 1)))).collect();
+        regions.push(step((0.25, 0.5), (2.0, 5.0)));
+        let mut areas = Areas::new(regions.iter().map(|path| (path, 0)), 0, INSIDE);
+        for (k, free) in [1.0, 0.95, 0.55, 0.15, 0.0].into_iter().enumerate() {
+            let wide = areas.extended(k, &regions[k], &mut { MAX_WORK }).unwrap();
+            for (t, depth) in [(0.375, 1.0), (0.12, free), (0.8, free)] {
+                let (p, out) = arch(t);
+                let at = |away: f64| p + Vec2::new(0.0, 0.4 * (k + 1) as f64) + out * away;
+                let [inside, outside] = [at(depth - 0.04), at(depth + 0.04)];
+                assert!(holds(&wide, inside.x, inside.y) && !holds(&wide, outside.x, outside.y), "step {k} at {t} goes {depth} points");
+            }
+        }
+    }
+
+    /// Each of 200 thin steps of a blend takes about as much work as each of 50 does. The last ones have too
+    /// little over them to go under it.
+    #[test]
+    fn the_steps_of_a_long_blend_take_work_in_proportion() {
+        let work_for = |n: i32| {
+            let regions: Vec<_> = (0..n).map(|i| step((0.0, 1.0), (0.1 * f64::from(i), 0.1 * f64::from(i + 1)))).collect();
+            let mut areas = Areas::new(regions.iter().map(|path| (path, 0)), 0, INSIDE);
+            let mut work = MAX_WORK;
+            let found = regions.iter().enumerate().filter(|(k, path)| areas.extended(*k, path, &mut work).is_some()).count();
+            assert!(found >= regions.len() - 4, "{found} of {n} steps go under others");
+            (MAX_WORK - work) / regions.len()
+        };
+        let (few, many) = (work_for(50), work_for(200));
+        assert!(2 * many < 3 * few, "{few} for each of 50, {many} for each of 200");
     }
 
     /// A rectangle of `size` points with the outlines `holes` cut out of it.

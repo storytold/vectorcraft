@@ -56,11 +56,11 @@ const COARSE: f64 = 0.25;
 /// Lines on the inner side of every curve leave out less than this part of the area.
 const LOSS: f64 = 0.04;
 
-/// The most lines that the curves of a path are made into with one tolerance for each shape. In a path that
-/// needs more, and more than [`CURVE_LINES`] for each curve, no curve gets more than those.
-const MAX_LINES: usize = 1 << 16;
+/// The number of lines that the curves of a path are made into before their lines are made longer. A path of
+/// many curves gets [`CURVE_LINES`] for each when that is more.
+const MAX_LINES: usize = 1 << 17;
 
-/// The lines that a curve gets in a path of very many. A quarter of a round dot needs no more at any size.
+/// The lines that a curve always gets when it needs them. A quarter of a small dot needs fewer.
 const CURVE_LINES: u32 = 8;
 
 /// The most subpaths of a path whose holes are looked for. In a path with more of them that run both
@@ -255,8 +255,8 @@ fn bend(from: Point, el: PathEl) -> f64 {
 
 /// `path`, in pixels, with its curves as lines. `tolerances` has how far those of each element can be from
 /// it, and [`FINE`] applies to elements without one. A curve that can be [`COARSE`] away stays a curve, which
-/// the drawing library makes into its own lines. `None` when all curves stay. Past [`MAX_LINES`], curves that
-/// need more than [`CURVE_LINES`] get fewer.
+/// the drawing library makes into its own lines. `None` when all curves stay. When they need more than
+/// [`MAX_LINES`], those that need more than [`CURVE_LINES`] get fewer: all of them get twice the limit at most.
 fn in_lines(path: &BezPath, tolerances: &[f64]) -> Option<BezPath> {
     let edges = || {
         let tolerances = tolerances.iter().copied().chain(std::iter::repeat(FINE));
@@ -267,11 +267,13 @@ fn in_lines(path: &BezPath, tolerances: &[f64]) -> Option<BezPath> {
         curves += 1;
         lines += (bend / tolerance).sqrt().ceil();
     }
-    let many = lines > curves.saturating_mul(CURVE_LINES as usize).max(MAX_LINES) as f64;
+    // The number of lines changes with the root of the tolerance.
+    let wider = (lines / curves.saturating_mul(CURVE_LINES as usize).max(MAX_LINES) as f64).powi(2);
     let mut fine = BezPath::new();
     let mut divided = false;
     for (el, from, bend, tolerance) in edges() {
-        let tolerance = if many { tolerance.max(bend / f64::from(CURVE_LINES * CURVE_LINES)) } else { tolerance };
+        let few = tolerance.max(bend / f64::from(CURVE_LINES * CURVE_LINES));
+        let tolerance = if wider > 1.0 { few.min(tolerance * wider) } else { tolerance };
         if bend > 0.0 && tolerance < COARSE {
             divided = true;
             craft_geom::flatten([PathEl::MoveTo(from), el], tolerance, |line| {
@@ -1888,7 +1890,7 @@ mod tests {
         assert!(few > 1 && 2 * few <= many, "{few} lines for each curve of the narrow shape, {many} of the hairline");
     }
 
-    /// A long hairline gets a bounded number of lines for each curve, and a dot in the same path all of its own.
+    /// A long hairline gets a limited number of lines for each curve, and a dot in the same path all of its own.
     #[test]
     fn a_path_of_very_many_curves_gets_few_lines_for_each() {
         let line = Outline::Stroke { half: false };
@@ -1900,9 +1902,9 @@ mod tests {
             let last = rings(&lines).pop().expect("the dot");
             (lines.elements().len() / curves(&path), last.area.abs())
         };
-        let ((short, whole), (long, kept)) = (drawn(50), drawn(2000));
+        let ((short, whole), (long, kept)) = (drawn(50), drawn(10_000));
         let most = CURVE_LINES as usize + 1;
-        assert!(short > most && long > 1 && long <= most, "{short} lines for each of 100 curves, {long} of 4,000");
+        assert!(short > most && long > 1 && long <= most, "{short} lines for each of 100 curves, {long} of 20,000");
         assert!((whole - dot(0.5).area().abs()).abs() < LOSS * whole && (kept - whole).abs() < 1e-9, "{kept} of {whole}");
     }
 
