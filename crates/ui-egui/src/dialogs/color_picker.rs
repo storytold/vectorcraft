@@ -1835,12 +1835,15 @@ fn finish(
             }
         }
         (Some(DialogResult::Ok(r)), _) => {
-            // A field of Search & Replace keeps the link to a swatch of the document and the values of a library's.
-            if let Target::SearchReplace { row_id, is_replace, .. } = open.target
-                && let Some(pick) = r.swatch.and_then(|picked| swatch_pick(app, open, picked))
-            {
-                crate::panels::search_replace::set_color(app, row_id, is_replace, pick);
-                return;
+            if let Target::SearchReplace { row_id, is_replace, .. } = open.target {
+                use crate::color_fields::{ColorField, picked_elsewhere};
+                // The field has its color with OK, also when that is the one the picker opened on.
+                picked_elsewhere(app, ColorField::SearchReplace { row: row_id, replace: is_replace });
+                // It keeps the link to a swatch of the document and the values of a library's.
+                if let Some(pick) = r.swatch.and_then(|picked| swatch_pick(app, open, picked)) {
+                    crate::panels::search_replace::set_color(app, row_id, is_replace, pick);
+                    return;
+                }
             }
             let swatch = r.swatch.and_then(|at| swatch_color(&open.view, at));
             if let Err(e) = commit(app, open, preview, &r.picked, swatch) {
