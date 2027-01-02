@@ -409,6 +409,18 @@ pub(crate) fn tiled_sizes(bytes: &[u8]) -> Option<Tiled> {
 /// work budgets, if a row cannot be read, or if the render is canceled. The inks of a CMYK image are
 /// shown through `lut`.
 pub(crate) fn rows_bilevel(file: &Arc<Vec<u8>>, recolor: &[Arc<ColorMap>], stencil: Stencil, lut: Option<&InkLut>) -> Option<bool> {
+    counted_rows_bilevel(file, recolor, stencil, lut, &mut 0)
+}
+
+/// [`rows_bilevel`], which sets `read` to how many rows it reads of the file. The inks of a CMYK image are
+/// decoded in groups of rows of any size, so all its rows count.
+pub(crate) fn counted_rows_bilevel(
+    file: &Arc<Vec<u8>>,
+    recolor: &[Arc<ColorMap>],
+    stencil: Stencil,
+    lut: Option<&InkLut>,
+    read: &mut u64,
+) -> Option<bool> {
     let r = tiled(file)?;
     let left = decode_room().checked_sub(FileRows::bytes(&r, recolor))?;
     let known = crate::images::store().use_restarts(file);
@@ -424,9 +436,13 @@ pub(crate) fn rows_bilevel(file: &Arc<Vec<u8>>, recolor: &[Arc<ColorMap>], stenc
         Stencil::Opaque => a == 255,
     };
     let two_tones = |row: &[vello_cpu::color::PremulRgba8]| row.iter().all(|px| crate::images::bilevel_pixel(*px) && alpha(px.a));
-    let Some(mut rows) = rows else { return ink_rows_bilevel(file, &r, recolor, lut?, two_tones) };
-    for _ in 0..r.size.1 {
+    let Some(mut rows) = rows else {
+        *read = u64::from(r.size.1);
+        return ink_rows_bilevel(file, &r, recolor, lut?, two_tones);
+    };
+    for y in 1..=r.size.1 {
         vectorcraft_doc::cancel::check().ok()?;
+        *read = u64::from(y);
         if !two_tones(rows.read(true)?) {
             return Some(false);
         }

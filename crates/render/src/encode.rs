@@ -360,18 +360,26 @@ pub fn opened_for_size(doc: &Document, layers: &[Arc<Node>], picked: &dyn Fn(&No
     let mut before = doc.clone();
     before.layers = layers.to_vec();
     let before = before.with_placed_art().into_owned();
+    // Each path that opens is looked up in `picked`. It is known by its id, since the art of a placed file is
+    // made again for each use.
+    let opened = RefCell::new(HashSet::new());
+    let noted = |clip: &Node| {
+        opened.borrow_mut().insert(clip.id);
+        picked(clip)
+    };
+    let sized = with_clips_opened(&before, layers, &noted, vectorcraft_doc::live::max_generated());
     let shown = layers.iter().filter(|layer| layer.visible && !layer.is_template()).cloned().collect();
-    if shows_copied_clip(&before, shown) {
+    if shows_copied_clip(&before, shown, &|clip| opened.borrow().contains(&clip.id)) {
         OPENED_SIZES.set(OPENED_SIZES.get() + 1);
     }
-    Some(with_clips_opened(&before, layers, picked, vectorcraft_doc::live::max_generated()))
+    Some(sized)
 }
 
-/// Whether a clipping path that makes copies clips something that `art` shows, in the symbols and placed
-/// files of `doc` that it shows too, those of its opacity masks aside. Hidden objects, guides and template
-/// layers count only where they are measured ([`fx::keeps_undrawn`]), and hidden objects in a blend, whose
-/// steps can show them. The original shapes that a Shaper group keeps are not measured.
-pub fn shows_copied_clip(doc: &Document, art: Vec<Arc<Node>>) -> bool {
+/// Whether a clipping path that makes copies, and that `counts`, clips something that `art` shows, in the
+/// symbols and placed files of `doc` that it shows too, those of its opacity masks aside. Hidden objects,
+/// guides and template layers count only where they are measured ([`fx::keeps_undrawn`]), and hidden objects
+/// in a blend, whose steps can show them. The original shapes that a Shaper group keeps are not measured.
+pub fn shows_copied_clip(doc: &Document, art: Vec<Arc<Node>>, counts: &dyn Fn(&Node) -> bool) -> bool {
     if art.is_empty() {
         return false;
     }
@@ -381,7 +389,7 @@ pub fn shows_copied_clip(doc: &Document, art: Vec<Arc<Node>>) -> bool {
     // Each object with whether it is in a blend.
     let mut pending: Vec<(Arc<Node>, bool)> = art.into_iter().map(|n| (n, false)).collect();
     while let Some((n, blended)) = pending.pop() {
-        if crate::effects::clips_by_copies(&n) {
+        if n.clipping_path().is_some_and(|clip| counts(clip)) && crate::effects::clips_by_copies(&n) {
             return true;
         }
         if let NodeKind::Repeat(r) = &n.kind {

@@ -2519,6 +2519,11 @@ fn brush_art_in_the_image_of_a_symbol_is_measured_in_its_place_in_a_group_that_o
     let measured = |d: &Document| crate::fx::brush_art_bounds(&d.symbol_boxes(), &first(d)).unwrap();
     // The offset takes the outline after the art is enlarged.
     let before = measured(&brushed(vec![("distort.transform", json!({"moveH": 0})), white_raster()], 0.85));
+    // The symbol draws the outline at twice its size from (10, 10), and half of an 8 × 8 pt copy of the
+    // brush art lies past the offset outline. The image adds 1 pt and the rest of a pixel at most.
+    let art = Rect::new(10.0, 10.0, 30.0, 30.0).inflate(0.85 + 4.0, 0.85 + 4.0);
+    let held = before.inflate(1e-3, 1e-3).contains_rect(art) && art.inflate(2.5, 2.5).contains_rect(before);
+    assert!(held, "{before:?} holds the brush art in {art:?}");
     let larger = ("distort.transform", json!({"scaleH": 200, "scaleV": 200, "strokes": false}));
     let b = measured(&brushed(vec![white_raster(), larger], 1.7));
     let map = Affine::translate((20.0, 20.0)) * Affine::scale(2.0) * Affine::translate((-20.0, -20.0));

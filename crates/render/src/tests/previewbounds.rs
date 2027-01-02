@@ -1460,6 +1460,22 @@ fn an_instances_fill_effects_spread_from_the_shapes_they_are_on() {
     assert!(near(measured, Rect::new(100.0, 100.0, 120.0, 170.0), 1e-6), "{measured:?}");
 }
 
+/// A Transform effect with Scale Strokes & Effects makes a 2 pt stroke 8 pt wide. The bounds of what the
+/// object draws hold the shadow of the stroke at that width.
+#[test]
+fn the_shadow_of_a_stroke_that_a_transform_widens_is_in_the_drawn_bounds() {
+    let mut d = doc();
+    let outline = shapes::rectangle(Rect::new(190.0, 190.0, 210.0, 210.0));
+    let mut n = path(&mut d, outline, Appearance::basic(Paint::None, black(), 2.0));
+    n.appearance.stroke_mut().unwrap().effects = vec![shadow(10.0, 0.0)];
+    let n = with(n, &[effect("distort.transform", json!({"scaleH": 400, "scaleV": 400, "strokes": true}))]);
+    let measured = crate::drawn_bounds(&d, &n).unwrap();
+    insert(&mut d, n);
+    let drawn = painted(&d).unwrap();
+    assert!(drawn.width() > 112.0, "the wide stroke and its shadow are painted: {drawn:?}");
+    assert!(measured.inflate(0.5, 0.5).contains_rect(drawn), "{measured:?} holds {drawn:?}");
+}
+
 /// A fill's Convert to Shape makes a 20 pt square 60 pt wide on each copy, so the shadow 40 pt to
 /// the right of each shape ends 60 pt past the square.
 #[test]

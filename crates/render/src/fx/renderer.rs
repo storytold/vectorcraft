@@ -71,7 +71,7 @@ fn first_image(n: &Node, bounds: Rect, ppi: f64) -> Option<(effects::Rasterize, 
 pub(super) fn places_by_grid(stage: &Arc<Node>, maps: &[Affine], grid_of: impl Fn(Affine) -> LettersGrid) -> Option<PlacedGrids> {
     let mut grids = PlacedGrids::new();
     let mut slots = HashMap::new();
-    for map in maps.iter().filter(|map| places(**map)) {
+    for map in maps.iter().filter(|map| effects::has_area(**map)) {
         let grid = grid_of(*map);
         // Without Type anti-aliasing the letters stay in place on any pixels.
         let slot = *slots.entry((art_in_type_grid(stage, grid.0), grid.1 == crate::AntiAlias::Type)).or_insert(grids.len());
@@ -2223,11 +2223,17 @@ impl Renderer {
         adjusted.unwrap_or(art)
     }
 
+    /// Whether frame `f` draws a Rasterize image over the limits in bands on the image's own grid
+    /// ([`draws_in_bands`]), and not inside a band of another image.
+    pub(crate) fn draws_bands(&self, f: &Frame) -> bool {
+        draws_in_bands(f.opts) && self.rasterize_band.is_none()
+    }
+
     /// The view and edge smoothing that Rasterize `r` (the effect `fx`), whose image covers `rect`,
     /// draws its art with in frame `f`: those of the image's own grid, or for an image over the
     /// limits that is not drawn in bands, the frame's ([`Self::rasterize_image`]).
     fn letters_grid(&self, f: &Frame, (fx, r): (&RasterFx, &effects::Rasterize), rect: Rect, line: f64) -> LettersGrid {
-        if image_size(r, rect, line).is_some() || (draws_in_bands(f.opts) && self.rasterize_band.is_none()) {
+        if image_size(r, rect, line).is_some() || self.draws_bands(f) {
             image_grid(r, rect, line)
         } else if hard_edged(&[fx], f.own_px()) {
             (f.view, crate::AntiAlias::None)
@@ -2255,7 +2261,7 @@ impl Renderer {
         let (stage, maps, _) = self.rasterize_stage_of(f, a, Some(a.clone()))?;
         Some(match self.placed_type(f, &stage) {
             Some((inner, within)) => (inner, effects::nested_places(&maps, &within).into()),
-            None => (stage, maps),
+            None => (stage, effects::drawn_places(&maps).into()),
         })
     }
 

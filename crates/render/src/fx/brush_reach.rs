@@ -245,8 +245,8 @@ pub enum BrushPlace {
     /// On the pieces and around them, as far as the raster effects of the stroke itself reach
     /// ([`effects::outset`]).
     Around,
-    /// Possibly elsewhere, as with a Radial Blur or an SVG filter, which can move a piece farther than
-    /// they reach around all of them.
+    /// Possibly elsewhere, as with a Radial Blur, an SVG filter or Crystallize, which can move a piece or
+    /// its colors farther than they reach around all of them.
     Anywhere,
 }
 
@@ -497,7 +497,9 @@ impl Place {
 
     /// The place of a stroke with the effects `list` of its own, on a path that no other effect changes.
     fn after_own(list: &[Effect]) -> Self {
-        let stays_around = |e: &Effect| effects::is_raster(&e.id) && e.id != "blur.radial" && e.id != effects::SVG_FILTER;
+        // A pixel filter can take the colors around a pixel from farther than it paints past the art.
+        let carries = |fx: &effects::RasterFx| matches!(fx, effects::RasterFx::Pixel(p) if p.reach(1.0).is_none_or(|reach| reach > 0.0));
+        let stays_around = |e: &Effect| effects::is_raster(&e.id) && !effects::raster_effects(std::slice::from_ref(e)).iter().any(carries);
         let mut shown = list.iter().filter(|e| e.visible).skip_while(|e| effects::is_geometry(&e.id)).peekable();
         if shown.peek().is_some() && shown.all(stays_around) { Self::Around } else { Self::after(list) }
     }
