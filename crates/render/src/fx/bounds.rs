@@ -875,6 +875,12 @@ fn drawn_art_bounds(symbols: &SymbolBoxes, n: &Node, ran: Option<&Node>, piece: 
     if let Some(b) = three_d_bounds(symbols, n) {
         return b.bounds;
     }
+    // The facets of a Vector Bevel to the outside go past the object.
+    if effects::vector_bevel::reach(n) > 0.0
+        && let Some(facets) = effects::vector_bevel::beveled_object(symbols.document(), n)
+    {
+        return drawn_art_bounds(symbols, &facets, None, piece);
+    }
     let b = art_bounds(symbols, n, piece)?;
     // A group's or layer's own fills and strokes are measured as art, with their effects, and so are
     // those of type whose effects make its outlines.
@@ -2681,14 +2687,18 @@ fn measured_cull_bounds_in(
     match &n.kind {
         // The object and its crop marks.
         _ if effects::has_outer_crop_marks(n) => effects::crop_marks_art(Some(symbols.document()), n).and_then(|art| held(&art)),
-        // Vector Bevel: the object itself plus its outward reach when `direction == "outside"`.
-        _ if effects::has_vector_bevel(n) => {
-            let reach = effects::vector_bevel::reach(n);
-            let art = effects::vector_bevel::split(n).0;
-            held(&art).map(|b| b.inflate(reach, reach))
-        }
         // The object Vector Halftone samples, and as far as its dots reach past it.
         _ if effects::addons::halftone::has_halftone(n) => halftone_cull_bounds(symbols, n, work.drawn, held),
+        // Vector Bevel: the object itself plus its outward reach when `direction == "outside"`, or the facets
+        // when effects listed after such a bevel can carry them farther.
+        _ if effects::has_vector_bevel(n) => {
+            let reach = effects::vector_bevel::reach(n);
+            let reshaped = reach > 0.0 && effects::vector_bevel::reshapes_facets(n);
+            match reshaped.then(|| effects::vector_bevel_art(symbols.document(), n)).flatten() {
+                Some(facets) => held(&effects::vector_bevel::solid_facets_for_measurement(symbols.document(), n, facets)),
+                None => held(&effects::vector_bevel::split(n).0).map(|b| b.inflate(reach, reach)),
+            }
+        }
         // A 3D effect's art, as the renderer draws it, and the raster effects' reach: the solid of
         // type or of a group's members reaches past the letters or members the arms below measure.
         _ if (effects::has_revolve(n) || effects::has_solid(n))
@@ -3341,12 +3351,20 @@ struct ThreeDBounds {
 
 /// The bounds of the art a 3D effect of `n` draws (Revolve, Extrude & Bevel, Inflate, Rotate),
 /// built now, without the raster effects drawn around that art ([`three_d_art_bounds`]): `None` when
-/// it draws no such art. The renderer measures the art it keeps instead
+/// it draws no such art, as with a Vector Bevel listed after the 3D effect. One listed before it gives the
+/// facets that the solid is made of. The renderer measures the art it keeps instead
 /// ([`crate::Renderer::bounds_of`]).
 fn three_d_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<ThreeDBounds> {
     if !effects::has_revolve(n) && !effects::has_solid(n) {
         return None;
     }
+    let doc = symbols.document();
+    let facets = effects::vector_bevel_art(doc, n);
+    if facets.as_ref().is_some_and(|facets| !effects::exports_three_d(facets)) {
+        return None;
+    }
+    let facets = facets.map(|art| effects::vector_bevel::solid_facets_for_measurement(doc, n, art));
+    let n = facets.as_ref().unwrap_or(n);
     let placed = crate::placed_document::shown_resources(symbols, n);
     let placed_symbols = placed.as_deref().map(|d| d.symbol_boxes().quick());
     let symbols = placed_symbols.as_ref().unwrap_or(symbols);

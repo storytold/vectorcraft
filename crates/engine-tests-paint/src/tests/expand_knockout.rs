@@ -65,7 +65,8 @@ fn render(s: &Session) -> Rendered {
     render_document(&s.doc().unwrap().doc)
 }
 
-fn render_document(d: &vectorcraft_doc::Document) -> Rendered {
+/// `d` drawn on white, 200 x 200.
+pub(super) fn render_document(d: &vectorcraft_doc::Document) -> Rendered {
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
     vectorcraft_render::Renderer::new().render(d, 200, 200, craft_geom::Affine::IDENTITY, &opts)
 }

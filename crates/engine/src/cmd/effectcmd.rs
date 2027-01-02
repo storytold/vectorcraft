@@ -3977,6 +3977,17 @@ fn adjust_first(d: &mut Document, n: &mut Node, out: &mut Vec<Listed>, raster: &
     Some(true)
 }
 
+/// The dots that the Vector Halftone of `n` makes: a group with the id of `n`, of paths with ids of their
+/// own. The inner option is empty when it makes none. `None` when they do not fit in the budget.
+fn expanded_dots(d: &mut Document, n: &Node, raster: &mut RasterBudget) -> Option<Option<Node>> {
+    let mut dots = raster.try_render(|| counted_art(n, || vectorcraft_render::addons::halftone::art(d, n)))?;
+    let mut seen = std::collections::HashSet::from([n.id]);
+    for c in dots.iter_mut().filter_map(Node::children_mut).flatten() {
+        effects::fresh_ids(d, Arc::make_mut(c), &mut seen);
+    }
+    Some(dots)
+}
+
 /// Give the shown objects in `n` the colors that their own color adjustments make ([`adjust_first`]), those
 /// inside an object before its own. Symbol instances keep theirs, which their art takes when it expands.
 /// `None` when the result does not fit in the budget.
@@ -4071,7 +4082,22 @@ fn expanded_effects(
         raster.leave_parent(left_before);
         raster.note_refused(id, refusals);
     };
-    if effects::has_adjustment(&n) && !recolors {
+    // Vector Halftone samples the object with its other effects and its color adjustments. Crop marks around
+    // the object go around the dots too, which are made when the object in them expands.
+    let halftoned = effects::addons::halftone::has_halftone(&n);
+    let marked = effects::has_outer_crop_marks(&n);
+    if halftoned && !marked {
+        let Some(dots) = expanded_dots(d, &n, raster) else {
+            leave(d, out, raster);
+            return None;
+        };
+        if let Some(dots) = dots {
+            out.push((id, 0));
+            return Some(dots);
+        }
+    }
+    // The object inside crop marks keeps its adjustments for the dots that are made of it.
+    if effects::has_adjustment(&n) && !recolors && !(halftoned && marked) {
         let Some(adjusted) = adjust_first(d, &mut n, out, raster) else {
             leave(d, out, raster);
             return None;
@@ -4099,7 +4125,7 @@ fn expanded_effects(
     // Vector Bevel: the object becomes its shaded bevel facet group with fresh ids of its own.
     // Wrapped in `try_complete` so unavailable preceding plug-in effects leave the object untouched.
     let bevel = raster.try_complete(|raster| {
-        let art = counted_art(&n, || effects::vector_bevel_art(d, &n));
+        let art = counted_art(&n, || effects::vector_bevel::drawn_bevel_art(d, &n));
         // The facets of a member keep its adjustment, also when the object has none.
         art.map(|m| {
             let recolors = recolors || effects::holds_adjustment(&m);
@@ -4154,21 +4180,6 @@ fn expanded_effects(
         if adjusted && !expandable(&n) {
             return Some(n);
         }
-    }
-    // Vector Halftone: the object becomes its dots, a group (with `id`) of paths with ids of their own.
-    let Some(halftone) = raster.try_render(|| counted_art(&n, || vectorcraft_render::addons::halftone::art(d, &n))) else {
-        leave(d, out, raster);
-        return None;
-    };
-    if let Some(mut m) = halftone {
-        let mut seen = std::collections::HashSet::from([id]);
-        for c in m.children_mut().into_iter().flatten() {
-            effects::fresh_ids(d, Arc::make_mut(c), &mut seen);
-        }
-        if !listed_n {
-            out.push((id, 0));
-        }
-        return Some(m);
     }
     // Members of a group or layer that `expand_pieces` or `copies_carrying_raster` expanded, by id,
     // with what their expansion lists.

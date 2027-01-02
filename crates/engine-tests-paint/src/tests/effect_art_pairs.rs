@@ -1,0 +1,297 @@
+//! Two effects on one object that each draw other art in its place: Vector Bevel, Vector Halftone, Crop
+//! Marks and the 3D effects. The canvas, the exports and Expand Appearance show the same art.
+
+use serde_json::{Value, json};
+use vectorcraft_doc::Node;
+use vectorcraft_render::effects;
+use vectorcraft_render::effects::addons::halftone::HALFTONE;
+
+use super::expand_knockout::render_document;
+use crate::*;
+
+include!("../../../engine/src/tests/support/objexpand.rs");
+
+/// The pixels of a picture of 200 x 200 that can differ where the edges of the same shapes are drawn from
+/// other paths.
+const EDGES: usize = 300;
+
+/// A selected red square without a stroke, from 30 to 170 both ways, or what `kind` says is made of it.
+fn square(kind: &str) -> (Session, u64) {
+    let mut s = session();
+    let mut id = run(&mut s, "shape.rectangle", json!({"x": 30, "y": 30, "width": 140, "height": 140}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"color": "#c02020"}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    if kind == "group" {
+        id = run(&mut s, "object.group", json!({"ids": [id]}))["id"].as_u64().unwrap();
+    }
+    if kind == "layer" {
+        id = s.doc().unwrap().doc.layers[0].id.0;
+        run(&mut s, "layer.target", json!({"id": id}));
+    }
+    (s, id)
+}
+
+fn apply(s: &mut Session, id: u64, (effect, params): &(&str, Value)) {
+    run(s, "effect.apply", json!({"effect": effect, "params": params, "ids": [id], "item": null}));
+}
+
+/// Does an effect with this `id` draw other art in place of an object?
+fn makes_art(id: &str) -> bool {
+    !(effects::is_geometry(id) || effects::is_raster(id) || effects::is_adjustment(id) || effects::is_pathfinder(id))
+}
+
+/// What `s` draws as its exports are made from it: art without an effect that an export would leave out.
+fn baked(s: &Session) -> vectorcraft_render::Rendered {
+    let doc = effects::bake_document(&s.doc().unwrap().doc).expect("effects to bake");
+    for layer in &doc.layers {
+        layer.walk(&mut |n| {
+            let live: Vec<&str> = n.appearance.effects.iter().filter(|e| e.visible && makes_art(&e.id)).map(|e| &*e.id).collect();
+            assert!(live.is_empty(), "{live:?} left in the exported art");
+        });
+    }
+    render_document(&doc)
+}
+
+/// How many pixels of `image` from `x0` to `x1` across and from 32 to 168 down are black and how many are white.
+fn black_and_white(image: &vectorcraft_render::Rendered, x0: u32, x1: u32) -> (usize, usize) {
+    let mut count = (0, 0);
+    for (x, y) in (32..168).flat_map(|y| (x0..x1).map(move |x| (x, y))) {
+        match image.pixel(x, y) {
+            [0, 0, 0, _] => count.0 += 1,
+            [255, 255, 255, _] => count.1 += 1,
+            _ => {}
+        }
+    }
+    count
+}
+
+/// A Vector Halftone beside a Vector Bevel or a 3D effect makes dots of the object with that effect, whichever
+/// of the two is listed first: on the canvas, in the exports and after Expand Appearance.
+#[test]
+fn a_halftone_makes_dots_of_a_beveled_or_solid_object_in_either_order() {
+    let halftone = (HALFTONE, json!({"frequency": 10}));
+    let bevel = (effects::VECTOR_BEVEL, json!({}));
+    let outside = (effects::VECTOR_BEVEL, json!({"direction": "outside", "join": "round", "size": 20}));
+    let extrude = ("threeD.extrude", json!({"depth": 20}));
+    for (kind, other, past) in [
+        ("path", &bevel, false),
+        ("path", &outside, true),
+        ("path", &extrude, false),
+        ("group", &bevel, false),
+        ("group", &outside, true),
+        ("layer", &bevel, false),
+    ] {
+        let mut first = None;
+        for order in [[other, &halftone], [&halftone, other]] {
+            let what = format!("{kind}: {order:?}");
+            let (mut s, id) = square(kind);
+            for effect in order {
+                apply(&mut s, id, effect);
+            }
+            let canvas = render(&s);
+            let (black, white) = black_and_white(&canvas, 32, 168);
+            assert!(black > 2000 && white > 1000, "{what}: {black} black and {white} white pixels");
+            // The bevel to the outside goes from 10 to 30.
+            let (black, _) = black_and_white(&canvas, 12, 24);
+            assert_eq!(black > 200, past, "{what}: {black} black pixels beside the square");
+            let other_order = differing(first.get_or_insert_with(|| render(&s)), &canvas, 8);
+            assert_eq!(other_order, 0, "{what}: the order of the two changes nothing");
+            let exported = differing(&canvas, &baked(&s), 24);
+            assert!(exported < EDGES, "{what}: {exported} pixels of the exported art differ");
+            run(&mut s, "effect.expandAppearance", json!({}));
+            let expanded = differing(&canvas, &render(&s), 24);
+            assert!(expanded < EDGES, "{what}: {expanded} pixels differ after Expand Appearance");
+            assert!(node(&s, NodeId(id)).appearance.effects.is_empty(), "{what}: no effects are left");
+        }
+    }
+}
+
+/// The dots of a beveled or solid object have the colors that its color adjustment gives the shaded faces, also
+/// inside crop marks. An inverting curve tells them from the faces of a recolored object.
+#[test]
+fn the_dots_of_a_beveled_or_solid_object_take_its_adjustment_everywhere() {
+    let halftone = (HALFTONE, json!({"frequency": 10, "mode": "cmyk"}));
+    let invert = ("adjust.curves", json!({"points": "0,255 255,0"}));
+    let others = [(effects::VECTOR_BEVEL, json!({})), ("threeD.extrude", json!({"depth": 20}))];
+    for (other, marks) in others.iter().flat_map(|other| [(other, false), (other, true)]) {
+        let what = format!("{other:?}, crop marks {marks}");
+        let (mut s, id) = square("path");
+        apply(&mut s, id, other);
+        apply(&mut s, id, &halftone);
+        let plain = render(&s);
+        apply(&mut s, id, &invert);
+        if marks {
+            apply(&mut s, id, &(effects::CROP_MARKS, json!({})));
+        }
+        let canvas = render(&s);
+        assert!(differing(&plain, &canvas, 24) > 2000, "{what}: the adjustment shows");
+        let exported = differing(&canvas, &baked(&s), 24);
+        assert!(exported < EDGES, "{what}: {exported} pixels of the exported art differ");
+        run(&mut s, "effect.expandAppearance", json!({"ids": [id]}));
+        let expanded = differing(&canvas, &render(&s), 24);
+        assert!(expanded < EDGES, "{what}: {expanded} pixels differ after Expand Appearance");
+    }
+}
+
+/// Clip to Art keeps the dots of a group in the facets of a member with a bevel to the outside.
+#[test]
+fn the_dots_of_a_group_cover_the_outside_bevel_of_a_member() {
+    let (mut s, id) = square("path");
+    apply(&mut s, id, &(effects::VECTOR_BEVEL, json!({"direction": "outside", "join": "round", "size": 20})));
+    let group = run(&mut s, "object.group", json!({"ids": [id]}))["id"].as_u64().unwrap();
+    apply(&mut s, group, &(HALFTONE, json!({"frequency": 10})));
+    let canvas = render(&s);
+    let (black, _) = black_and_white(&canvas, 12, 24);
+    assert!(black > 200, "{black} black pixels beside the square");
+    let exported = differing(&canvas, &baked(&s), 24);
+    assert!(exported < EDGES, "{exported} pixels of the exported art differ");
+}
+
+/// A Transform effect listed after a 3D effect scales the whole solid made of a beveled object, its depth too.
+#[test]
+fn a_transform_after_the_solid_of_a_bevel_scales_the_solid() {
+    let (mut s, id) = square("path");
+    run(&mut s, "object.setBounds", json!({"x": 80, "y": 80, "width": 40, "height": 40}));
+    apply(&mut s, id, &(effects::VECTOR_BEVEL, json!({})));
+    apply(&mut s, id, &("threeD.extrude", json!({"depth": 40})));
+    let drawn = |s: &Session| vectorcraft_render::drawn_bounds(&s.doc().unwrap().doc, &node(s, NodeId(id))).unwrap();
+    let solid = drawn(&s);
+    apply(&mut s, id, &("distort.transform", json!({"scaleH": 150, "scaleV": 150})));
+    let scaled = drawn(&s);
+    for (was, is) in [(solid.width(), scaled.width()), (solid.height(), scaled.height())] {
+        assert!((is - 1.5 * was).abs() < 1.0, "{was} becomes {is}");
+    }
+    let canvas = render(&s);
+    let exported = differing(&canvas, &baked(&s), 24);
+    assert!(exported < EDGES, "{exported} pixels of the exported art differ");
+}
+
+/// A bevel with more facets than a 3D effect takes is drawn and measured as its flat facets.
+#[test]
+fn a_bevel_with_too_many_facets_for_a_solid_stays_flat() {
+    let mut s = session();
+    let id = run(&mut s, "shape.ellipse", json!({"x": 50, "y": 50, "width": 100, "height": 100}))["id"].as_u64().unwrap();
+    let fine = json!({"direction": "outside", "join": "round", "size": 20, "profile": "ruffleFrame4", "steps": 32});
+    apply(&mut s, id, &(effects::VECTOR_BEVEL, fine));
+    let drawn = |s: &Session| vectorcraft_render::drawn_bounds(&s.doc().unwrap().doc, &node(s, NodeId(id))).unwrap();
+    let (flat, flat_bounds) = (render(&s), drawn(&s));
+    apply(&mut s, id, &("threeD.extrude", json!({"depth": 40})));
+    assert_eq!(differing(&flat, &render(&s), 8), 0, "on the canvas");
+    assert_eq!(drawn(&s), flat_bounds);
+    assert!(flat_bounds.width() > 130.0, "{flat_bounds:?} holds the bevel");
+    // A halftone too fine for dots leaves those facets with their color adjustment.
+    apply(&mut s, id, &("adjust.curves", json!({"points": "0,255 255,0"})));
+    let inverted = render(&s);
+    assert!(differing(&flat, &inverted, 24) > 2000, "the adjustment shows");
+    apply(&mut s, id, &(HALFTONE, json!({"frequency": 300})));
+    assert_eq!(differing(&inverted, &render(&s), 8), 0, "with the halftone");
+}
+
+/// A member of a knockout group with a bevel and a see-through stroke is one element in the dots: they are those
+/// of the group that holds its expanded art.
+#[test]
+fn the_dots_of_a_knockout_group_take_a_beveled_member_as_one_element() {
+    let (mut s, id) = square("path");
+    run(&mut s, "paint.setStroke", json!({"color": "#2020c0"}));
+    s.edit("Stroke", |d, _| {
+        for item in &mut d.node_mut(NodeId(id)).unwrap().appearance.items {
+            if let vectorcraft_doc::AppearanceItem::Stroke(stroke) = item {
+                (stroke.width, stroke.opacity) = (24.0, 0.4);
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    apply(&mut s, id, &(effects::VECTOR_BEVEL, json!({})));
+    let group = run(&mut s, "object.group", json!({"ids": [id]}))["id"].as_u64().unwrap();
+    apply(&mut s, group, &(HALFTONE, json!({"frequency": 10})));
+    let plain = render(&s);
+    run(&mut s, "transparency.set", json!({"ids": [group], "knockout": "on"}));
+    assert_eq!(differing(&plain, &render(&s), 8), 0, "one member has nothing to knock out");
+}
+
+/// The dots on the rim of a bevel that a Transform effect scales are drawn in a view that shows nothing else.
+#[test]
+fn a_view_of_a_scaled_outside_bevel_alone_shows_its_dots() {
+    let (mut s, id) = square("path");
+    apply(&mut s, id, &(effects::VECTOR_BEVEL, json!({"direction": "outside", "join": "round", "size": 30})));
+    apply(&mut s, id, &("distort.transform", json!({"scaleH": 200, "scaleV": 200})));
+    apply(&mut s, id, &(HALFTONE, json!({"frequency": 10})));
+    let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    // The square goes to 240 and its bevel to 300.
+    let view = Affine::translate((-284.0, 0.0));
+    let picture = vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 200, 200, view, &opts);
+    let (black, _) = black_and_white(&picture, 0, 14);
+    assert!(black > 50, "{black} black pixels in the bevel");
+}
+
+/// A screen too fine to make dots of the object leaves its bevel.
+#[test]
+fn a_halftone_too_fine_for_dots_leaves_the_bevel() {
+    let bevel = (effects::VECTOR_BEVEL, json!({}));
+    let fine = (HALFTONE, json!({"frequency": 300}));
+    let (mut s, id) = square("path");
+    apply(&mut s, id, &bevel);
+    let alone = render(&s);
+    apply(&mut s, id, &fine);
+    assert_eq!(differing(&alone, &render(&s), 0), 0, "on the canvas");
+    // The halftone that makes no dots can stay on the exported facets.
+    let exported = differing(&alone, &render_document(&effects::bake_document(&s.doc().unwrap().doc).expect("effects to bake")), 24);
+    assert!(exported < EDGES, "{exported} pixels of the exported art differ");
+}
+
+/// The box of what an object draws holds the facets of a bevel to the outside, and the dots made of them that
+/// Clip to Art does not cut.
+#[test]
+fn the_drawn_bounds_hold_an_outside_bevel_and_its_dots() {
+    let outside = (effects::VECTOR_BEVEL, json!({"direction": "outside", "join": "round", "size": 20}));
+    for halftone in [None, Some((HALFTONE, json!({"frequency": 10, "clip": false})))] {
+        let (mut s, id) = square("path");
+        apply(&mut s, id, &outside);
+        if let Some(halftone) = &halftone {
+            apply(&mut s, id, halftone);
+        }
+        let canvas = render(&s);
+        let painted = |x: u32, y: u32| canvas.pixel(x, y) != [255, 255, 255, 255];
+        let past_square = (0..200).flat_map(|y| (0..28).map(move |x| (x, y))).filter(|&(x, y)| painted(x, y)).count();
+        assert!(past_square > 200, "{halftone:?}: {past_square} pixels painted beside the square");
+        let area = vectorcraft_render::drawn_bounds(&s.doc().unwrap().doc, &node(&s, NodeId(id))).unwrap();
+        // A pixel that the edge of the art crosses can lie partly outside.
+        let held = area.inflate(1.0, 1.0);
+        let inside = |x: u32, y: u32| held.contains(craft_geom::Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5));
+        let missed = (0..200).flat_map(|y| (0..200).map(move |x| (x, y))).filter(|&(x, y)| painted(x, y) && !inside(x, y)).count();
+        assert_eq!(missed, 0, "{halftone:?}: painted pixels outside {area:?}");
+    }
+}
+
+/// Every two effects that draw other art in place of an object look the same on the canvas, in the exports and
+/// after Expand Appearance, in both orders. An effect of a new kind is in the list by itself.
+#[test]
+fn two_effects_that_make_art_expand_as_the_canvas_draws_them() {
+    let makers: Vec<&str> = effects::effect_catalog().into_iter().map(|e| e.id).filter(|id| makes_art(id)).collect();
+    for known in [effects::VECTOR_BEVEL, HALFTONE, effects::CROP_MARKS, "threeD.extrude", "threeD.revolve"] {
+        assert!(makers.contains(&known), "{known} makes art");
+    }
+    let params = |id: &str| if id == HALFTONE { json!({"frequency": 10}) } else { json!({}) };
+    let mut differ = vec![];
+    for (first, second) in makers.iter().flat_map(|a| makers.iter().map(move |b| (*a, *b))) {
+        // An object has one 3D effect at most.
+        if first == second || (effects::is_three_d(first) && effects::is_three_d(second)) {
+            continue;
+        }
+        let (mut s, id) = square("path");
+        run(&mut s, "object.setBounds", json!({"x": 70, "y": 70, "width": 60, "height": 60}));
+        let plain = render(&s);
+        apply(&mut s, id, &(first, params(first)));
+        apply(&mut s, id, &(second, params(second)));
+        let canvas = render(&s);
+        assert!(differing(&plain, &canvas, 24) > 200, "{first}, {second}: the effects show");
+        let exported = differing(&canvas, &baked(&s), 24);
+        run(&mut s, "effect.expandAppearance", json!({"ids": [id]}));
+        let expanded = differing(&canvas, &render(&s), 24);
+        if exported >= EDGES || expanded >= EDGES {
+            differ.push(format!("{first}, {second}: {exported} pixels exported, {expanded} expanded"));
+        }
+    }
+    assert!(differ.is_empty(), "other art than on the canvas:\n{}", differ.join("\n"));
+}

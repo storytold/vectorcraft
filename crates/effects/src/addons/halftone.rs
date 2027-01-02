@@ -1879,7 +1879,9 @@ fn leaves_dots_free(doc: &Document, n: &Node, h: &Halftone) -> bool {
         Some(vec![Node::path(NodeId(0), path.clone(), appearance)])
     };
     let measure = || {
-        let Unstroked { art, shape, .. } = without_white_strokes(doc, vec![split(n).0], &rules);
+        let object = split(n).0;
+        let object = crate::vector_bevel::beveled_object(doc, &object).unwrap_or(object);
+        let Unstroked { art, shape, .. } = without_white_strokes(doc, vec![object], &rules);
         !art.is_empty() && (!h.clip || art_outline(doc, shape.as_ref().unwrap_or(&art), &solid_brush).is_none())
     };
     crate::measuring_effects(|| crate::stroke::without_lobe_fallback(measure))

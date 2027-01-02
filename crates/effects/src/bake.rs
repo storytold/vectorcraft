@@ -4040,7 +4040,16 @@ fn bake_generated_art(
         Err(InstanceArtRefused) => ControlFlow::Break(None),
         Ok(None) => ControlFlow::Continue(()),
     };
-    if has_adjustment(n) && !recolors {
+    // Vector Halftone: the dots of the object with its other effects and its adjustments. Crop marks around
+    // the object go around the dots too, which are made when the object in them is baked.
+    if !crate::has_outer_crop_marks(n)
+        && let Some(dots) = made::made(d, n, || crate::addons::halftone::halftone_art(d, n))
+    {
+        return ControlFlow::Break(Some(bake_pieces(d, dots)));
+    }
+    // The object inside crop marks keeps its adjustments for the dots that are made of it.
+    let marked_dots = crate::addons::halftone::has_halftone(n) && crate::has_outer_crop_marks(n);
+    if has_adjustment(n) && !recolors && !marked_dots {
         recolored_first(d)?;
     }
     // Crop marks: the object and its marks. The effects around it leave its 3D effect as it is
@@ -4048,12 +4057,20 @@ fn bake_generated_art(
     if let Some(m) = made::made(d, n, || crop_marks_art(Some(d), n)) {
         return ControlFlow::Break(Some(bake_crop_marks(d, n, m, place)));
     }
-    // Vector Bevel or Vector Halftone: the object as generated vector art.
-    if let Some(m) = made::made(d, n, || crate::vector_bevel_art(d, n).or_else(|| crate::addons::halftone::halftone_art(d, n))) {
-        let m = if recolors { recolored_art(d, n, m) } else { m };
-        return ControlFlow::Break(Some(bake_pieces(d, m)));
+    if has_adjustment(n) && !recolors && marked_dots {
+        recolored_first(d)?;
     }
     let build = if faces { crate::solids::Build::Vector } else { crate::solids::Build::Draw };
+    // Vector Bevel: the object as its facets, or as the solid that a 3D effect listed after it builds from them.
+    if let Some(m) = made::made(d, n, || crate::vector_bevel::drawn_bevel_art(d, n)) {
+        let m = if recolors { recolored_art(d, n, m) } else { m };
+        if crate::exports_three_d(&m)
+            && let Some(solid) = made::made(d, &m, || crate::rendered::three_d_art(Some(d), &m, build))
+        {
+            return ControlFlow::Break(Some(bake_solids(d, &m, solid, false)));
+        }
+        return ControlFlow::Break(Some(bake_pieces(d, m)));
+    }
     if let Some(m) = made::made(d, n, || crate::rendered::three_d_art(Some(d), n, build)) {
         return ControlFlow::Break(Some(bake_solids(d, n, m, recolors)));
     }

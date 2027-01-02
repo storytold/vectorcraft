@@ -2056,8 +2056,24 @@ impl Renderer {
         let marked = effects::crop_marks_art(Some(doc), a);
         let marks_around = marked.is_some();
         let art = match marked
-            .or_else(|| effects::vector_bevel_art(doc, a))
+            // The dots are those of the object with its Vector Bevel or 3D effect.
             .or_else(|| crate::addons::halftone::drafted_art(doc, a, self.three_d_draft))
+            .or_else(|| {
+                let facets = effects::vector_bevel_art(doc, a)?;
+                if !effects::exports_three_d(&facets) {
+                    return Some(facets);
+                }
+                // A 3D effect listed after the bevel builds its solid from the recolored facets.
+                recolored_source = true;
+                let facets = self.adjusted_art(doc, facets, &a.appearance.effects);
+                let Some((art, _)) = effects::three_d_art_drawn_in(Some(doc), &facets, self.three_d_draft) else {
+                    let flat = effects::vector_bevel::flat_bevel_art(doc, a)?;
+                    return Some(self.adjusted_art(doc, flat, &a.appearance.effects));
+                };
+                self.stats.three_d_built += 1;
+                three_d = true;
+                Some(art)
+            })
             .or_else(|| {
                 let (art, recolored) = effects::three_d_art_drawn_in(Some(doc), a, self.three_d_draft)?;
                 self.stats.three_d_built += 1;

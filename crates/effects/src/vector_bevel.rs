@@ -12,7 +12,7 @@ use craft_geom::{BezPath, FillRule, PathData, Point, Vec2};
 use craft_pathops::{BoolOp, Join};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind};
 
 use crate::reshape::ArtOf;
 use crate::util::{num, text};
@@ -198,11 +198,102 @@ pub fn profile_points(profile: &str, steps: usize) -> Vec<(f64, f64)> {
 /// members first, and those listed after it stay on the facets. The own fills of a group or layer get
 /// facets like its members, and its own strokes stay strokes. The facets of an object that is no group
 /// or layer do not carry its Pathfinder effects, except with a 3D effect. The clipping path, the hidden
-/// members and the guides of a group or layer get no facets.
+/// members and the guides of a group or layer get no facets. A 3D effect listed after the bevel stays on the
+/// facets, with the geometry effects listed after it, which act on its solid.
 pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
     // A path without a fill gets facets too, so the fill and stroke of a letter stay on one path.
     let _shapes = crate::TypeOnOnePath::enter();
     beveled(d, n, None, ArtOf::MEMBERS)
+}
+
+/// What `n` draws with its visible Vector Bevel, as an object of its own: the facets, with the raster effects
+/// and the color adjustments of `n` around them, and without its Vector Halftone. A group or layer without a
+/// bevel that draws its members as they are, with raster effects at most, has its beveled members replaced
+/// ([`with_beveled_members`]). `None` when no bevel makes facets, when a 3D effect listed after the bevel
+/// builds a solid from them, and for an object with crop marks around it.
+pub fn beveled_object(d: &Document, n: &Node) -> Option<Node> {
+    if crate::has_outer_crop_marks(n) {
+        return None;
+    }
+    if !has_vector_bevel(n) {
+        return with_beveled_members(d, n);
+    }
+    let mut art = drawn_bevel_art(d, n).filter(|art| !crate::exports_three_d(art))?;
+    art.appearance.effects = crate::raster::on_art(&n.appearance.effects, n.id.0);
+    art.appearance.effects.retain(|e| crate::is_raster(&e.id) || crate::is_adjustment(&e.id));
+    if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+        // The facets and strokes of one object do not knock each other out.
+        art.knockout = Knockout::Off;
+    }
+    Some(art)
+}
+
+/// [`vector_bevel_art`] of `n`, with the 3D effect listed after the bevel on it only when that effect builds a
+/// solid from the facets, and else as [`flat_bevel_art`] gives it.
+pub fn drawn_bevel_art(d: &Document, n: &Node) -> Option<Node> {
+    let art = vector_bevel_art(d, n)?;
+    if crate::exports_three_d(&art) {
+        let source = solid_facets_for_measurement(d, n, art.clone());
+        if !crate::bake::builds_three_d_art(Some(d), &source) {
+            return flat_bevel_art(d, n);
+        }
+    }
+    Some(art)
+}
+
+/// `facets`, the [`vector_bevel_art`] of `n`, with the color adjustments of `n` applied when a 3D effect builds a
+/// solid from them, as the canvas builds it. For measurement only: images keep their own pixels.
+pub fn solid_facets_for_measurement(d: &Document, n: &Node, mut facets: Node) -> Node {
+    if !crate::exports_three_d(&facets) {
+        return facets;
+    }
+    facets.appearance.effects.retain(|e| !crate::is_adjustment(&e.id));
+    let swatches = |name: &str| crate::addons::duotone::swatch_kind(d, name);
+    crate::adjust::adjust(&facets, &n.appearance.effects, &swatches, &mut |_, _, _| None, &|key| d.images.contains_key(key)).unwrap_or(facets)
+}
+
+/// Group or layer `n` with the facets of its beveled members in their place ([`beveled_object`]), at any
+/// depth. A member with a Vector Halftone stays, and so do the clipping path, hidden members and guides.
+/// `None` when nothing is replaced, and when `n` combines, reshapes, recolors or paints its members.
+fn with_beveled_members(d: &Document, n: &Node) -> Option<Node> {
+    if !crate::holds_or_clips_members(n) || n.appearance.effects.iter().any(|e| e.visible && !crate::is_raster(&e.id)) {
+        return None;
+    }
+    let clip = n.clipping_path_index();
+    let mut out: Option<Node> = None;
+    for (i, c) in n.children()?.iter().enumerate() {
+        if Some(i) == clip || !c.visible || c.is_guide() || crate::addons::halftone::has_halftone(c) {
+            continue;
+        }
+        if let Some(facets) = beveled_object(d, c)
+            && let Some(slot) = out.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i))
+        {
+            *slot = Arc::new(facets);
+        }
+    }
+    out
+}
+
+/// [`vector_bevel_art`] of `n` without its 3D effects: what it draws when the 3D effect listed after the
+/// bevel builds no solid from the facets.
+pub fn flat_bevel_art(d: &Document, n: &Node) -> Option<Node> {
+    let mut flat = n.clone();
+    flat.appearance.effects.retain(|e| !crate::is_three_d(&e.id));
+    vector_bevel_art(d, &flat)
+}
+
+/// Does an effect of `n` listed after its Vector Bevel move or reshape the facets, or build a solid from them?
+pub fn reshapes_facets(n: &Node) -> bool {
+    let effects = &n.appearance.effects;
+    let Some(at) = effects.iter().rposition(|e| e.visible && e.id == VECTOR_BEVEL) else { return false };
+    effects[at + 1..].iter().any(|e| e.visible && (crate::is_geometry(&e.id) || crate::is_three_d(&e.id)))
+}
+
+/// The index in `after`, the effects listed after a Vector Bevel, of the one that builds a solid from the
+/// facets: the first visible Revolve, or else the first other visible 3D effect.
+fn solid_index(after: &[Effect]) -> Option<usize> {
+    let revolve = after.iter().position(|e| e.visible && crate::is_revolve(&e.id));
+    revolve.or_else(|| after.iter().position(|e| e.visible && crate::is_three_d(&e.id)))
 }
 
 /// The group or layer `n` as the effects listed before the bevel at `at` leave it, when Pathfinder
@@ -280,10 +371,13 @@ fn beveled(d: &Document, n: &Node, own: Option<NodeId>, made_of: ArtOf) -> Optio
     let fx = &n.appearance.effects[at];
     let opts = VectorBevel::from_params(&fx.params);
     let before_refs: Vec<&Effect> = n.appearance.effects[..at].iter().filter(|e| e.visible && crate::is_geometry(&e.id)).collect();
-    let after_refs: Vec<&Effect> = n.appearance.effects[at + 1..].iter().filter(|e| e.visible && crate::is_geometry(&e.id)).collect();
+    let after = &n.appearance.effects[at + 1..];
+    let solid = solid_index(after).unwrap_or(after.len());
+    let after_refs: Vec<&Effect> = after[..solid].iter().filter(|e| e.visible && crate::is_geometry(&e.id)).collect();
     let combines_facets = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || n.has_faces();
     let on_facets = |e: &Effect| e.visible && e.id != VECTOR_BEVEL && !crate::is_geometry(&e.id) && (combines_facets || e.goes_on_art());
-    let after_non_geom: Vec<Effect> = n.appearance.effects[at + 1..].iter().filter(|e| on_facets(e)).cloned().collect();
+    let on_solid = |i: usize, e: &Effect| i > solid && e.visible && crate::is_geometry(&e.id);
+    let after_non_geom: Vec<Effect> = after.iter().enumerate().filter(|(i, e)| on_facets(e) || on_solid(*i, e)).map(|(_, e)| e.clone()).collect();
     let mut before_raster: Vec<Effect> = n.appearance.effects[..at].iter().filter(|e| e.visible && crate::is_raster(&e.id)).cloned().collect();
     let combines_letters = n.combines_letters();
     let mut base_node = crate::adjust::rows_recolored(d, n).unwrap_or_else(|| n.clone());
