@@ -966,8 +966,10 @@ fn the_cut_of_a_wall_with_a_curved_outline_uses_its_crossings() {
             for (end, y) in down.into_iter().zip(covered) {
                 let [a, b] = cut.ends[end];
                 assert!(cut.wall[end].distance(Point::new(8.0, y)) < 1e-9, "{cut:?}");
-                // The tangent is the one at a root of a cubic, which Windows and Linux round differently, by about 1e-9.
-                assert!((a.y - y).abs() < 1e-9 && (b.y - y).abs() < 1e-7 && a.distance(b) > 0.5, "{cut:?}");
+                // Where the line crosses the outline, the tangent is the one at a root of a cubic, which Windows and Linux
+                // round differently, by about 1e-9.
+                let tangent = if [-0.4, 9.6].contains(&y) { 1e-7 } else { 1e-9 };
+                assert!((a.y - y).abs() < 1e-9 && (b.y - y).abs() < tangent && a.distance(b) > 0.5, "{cut:?}");
             }
         }
     }
