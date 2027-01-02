@@ -1004,14 +1004,13 @@ impl Areas {
         let looked = with_most(over.len() * OVER_LOOKS, work, |left| {
             for l in &outline.lines {
                 for list in cells.lists_in(Rect::from_points(l.a, l.b).inflate(far, far)) {
-                    spend(left, 1 + list.len());
+                    if !spend(left, 1 + list.len()) {
+                        return false;
+                    }
                     for i in list {
                         if let Some(there) = over.binary_search(i).ok().and_then(|at| found.get_mut(at)) {
                             *there = true;
                         }
-                    }
-                    if *left == 0 {
-                        return false;
                     }
                 }
             }

@@ -134,9 +134,9 @@ struct Parts<'p> {
 #[derive(Debug, PartialEq)]
 enum Split {
     None,
-    /// All of them, or some of a path that is not taken apart.
+    /// All of them, or some of a stroke, which is not taken apart.
     All,
-    /// Some that are left where the subpaths overlap, in a path that is not taken apart.
+    /// Some of a fill that is not taken apart. Its subpaths can overlap and leave parts thinner than they are.
     Overlaps,
     /// The path in pixels without its thin shapes, and those alone, both filled with the nonzero rule.
     Some(BezPath, BezPath),
@@ -261,8 +261,8 @@ fn bend(from: Point, el: PathEl) -> f64 {
 /// `path`, in pixels, with its curves as lines. `tolerances` has how far those of each element can be from
 /// it, and [`FINE`] applies to elements without one. A curve that can be [`COARSE`] away stays a curve, which
 /// the drawing library makes into its own lines, up to [`MAX_BEND`]. `None` when all curves stay. When they
-/// need more than [`MAX_LINES`], those that need more than [`CURVE_LINES`] get fewer: all of them get twice the
-/// limit at most.
+/// need more than [`MAX_LINES`], those that need more than [`CURVE_LINES`] get fewer: all of the lines made here
+/// are twice the limit at most. Curves that can then be [`COARSE`] away are left to the drawing library too.
 fn in_lines(path: &BezPath, tolerances: &[f64]) -> Option<BezPath> {
     const MOST: f64 = craft_geom::MAX_FLATTEN_PER_CURVE;
     let edges = || {
@@ -341,7 +341,7 @@ impl<'p> Shapes<'p> {
             return Split::None;
         }
         let Some(clean) = cleaned(self.path, &self.rings, rule) else {
-            return if count > 0 { Split::All } else { Split::None };
+            return if count > 0 { Split::Overlaps } else { Split::None };
         };
         let clean = Shapes::new(&clean, Outline::Fill(FillRule::NonZero));
         let thin: Vec<bool> = clean.thin().collect();
@@ -1222,7 +1222,7 @@ mod tests {
         let crossed = with_star(5);
         assert!(matches!(split(&crossed, FILL), Split::Some(..)) && widened(&crossed, FILL).is_some(), "5 crossings");
         let folded = with_star(101);
-        assert!(split(&folded, FILL) == Split::All && widened(&folded, FILL).is_none(), "4,949 crossings");
+        assert!(split(&folded, FILL) == Split::Overlaps && widened(&folded, FILL).is_none(), "4,949 crossings");
     }
 
     /// Thin slanted strips that lie apart are taken out of a path and widened, however many of their boxes
@@ -1949,20 +1949,27 @@ mod tests {
         assert!((whole - dot(0.5).area().abs()).abs() < LOSS * whole && (kept - whole).abs() < 1e-9, "{kept} of {whole}");
     }
 
-    /// Two discs of which only thin crescents are filled, and a disc that cuts a thin line along its edge, are
-    /// drawn with lines that stay close to their edges, however wide the discs are.
+    /// Two discs of which only thin crescents are filled, also in a path with too many crossings to take apart,
+    /// and a disc that cuts a thin line along its edge, are drawn with lines that stay close to their edges,
+    /// however wide the discs are.
     #[test]
     fn edges_that_leave_thin_parts_are_followed_closely() {
         let disc = |x: f64| craft_geom::kurbo::Circle::new((x, 30.0), 20.0).to_path(1e-3);
         let mut discs = disc(30.0);
         discs.extend(disc(30.4));
         let crescents = Outline::Fill(FillRule::EvenOdd);
-        assert_eq!(split(&discs, crescents), Split::Overlaps);
+        let mut crowded = discs.clone();
+        crowded.extend(rect(Rect::new(0.0, 60.0, 50.0, 60.4), false));
+        crowded.extend(star(101, PathEl::LineTo));
+        for path in [&discs, &crowded] {
+            assert_eq!(split(path, crescents), Split::Overlaps);
+        }
         let cut = finely(Affine::IDENTITY, Cow::Owned(disc(30.0))).into_owned();
-        for (path, lines) in [(&discs, smooth(&discs, crescents)), (&disc(30.0), cut)] {
+        let drawn = [(&discs, smooth(&discs, crescents), 2.0), (&crowded, smooth(&crowded, crescents), 2.0), (&disc(30.0), cut, 1.0)];
+        for (path, lines, discs) in drawn {
             assert_eq!(curves(&lines), 0);
             let off = (path.area() - lines.area()).abs();
-            assert!(off > 0.0 && off < FINE * path.perimeter(1e-3), "{off}");
+            assert!(off > 1e-6 && off < FINE * discs * disc(30.0).perimeter(1e-3), "{off}");
         }
     }
 
