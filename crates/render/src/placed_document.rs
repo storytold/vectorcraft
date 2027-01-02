@@ -761,6 +761,13 @@ impl Drop for Inside {
     }
 }
 
+/// Runs `f` as drawing inside placed file `key` does.
+#[cfg(test)]
+pub(crate) fn while_inside<T>(key: &str, f: impl FnOnce() -> T) -> T {
+    let _inside = Inside::of(key);
+    f()
+}
+
 /// While alive, this thread works at another depth ([`depth`]); it holds the depth put back when
 /// dropped.
 struct AtDepth(usize);
@@ -797,6 +804,58 @@ thread_local! {
     /// How many times drawing on this thread starts or encounters a paused file read or uses a
     /// pattern tile with unread files for a canvas frame.
     static PAUSED_READS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Where a thread is in the placed files it draws and measures, how it reads them, and what it counted of
+/// them, for [`crate::carry`].
+#[derive(Clone)]
+pub(crate) struct PlacedState {
+    depth: usize,
+    host: Option<String>,
+    canvas: bool,
+    canvas_frame: bool,
+    for_canvas: bool,
+    stand_ins: u64,
+    tried: (u64, HashSet<(String, String)>),
+    paused_reads: u64,
+    unread: Option<(u64, Unread)>,
+    measured: Vec<String>,
+    left_out: u64,
+    most_files: usize,
+}
+
+/// The state of this thread ([`PlacedState`]).
+pub(crate) fn placed_state() -> PlacedState {
+    PlacedState {
+        depth: depth(),
+        host: HOST.with_borrow(Clone::clone),
+        canvas: CANVAS.get(),
+        canvas_frame: CANVAS_FRAME.get(),
+        for_canvas: FOR_CANVAS.get(),
+        stand_ins: STAND_INS.get(),
+        tried: TRIED.with_borrow(Clone::clone),
+        paused_reads: PAUSED_READS.get(),
+        unread: UNREAD.with_borrow(Clone::clone),
+        measured: MEASURED.with_borrow(Clone::clone),
+        left_out: LEFT_OUT.get(),
+        most_files: MOST_FILES.get(),
+    }
+}
+
+/// Puts `state` on this thread.
+pub(crate) fn set_placed_state(state: &PlacedState) {
+    DEPTH.set(state.depth);
+    HOST.with_borrow_mut(|host| host.clone_from(&state.host));
+    CANVAS.set(state.canvas);
+    CANVAS_FRAME.set(state.canvas_frame);
+    FOR_CANVAS.set(state.for_canvas);
+    STAND_INS.set(state.stand_ins);
+    TRIED.with_borrow_mut(|tried| tried.clone_from(&state.tried));
+    PAUSED_READS.set(state.paused_reads);
+    UNREAD.with_borrow_mut(|unread| unread.clone_from(&state.unread));
+    MEASURED.with_borrow_mut(|measured| measured.clone_from(&state.measured));
+    LEFT_OUT.set(state.left_out);
+    MOST_FILES.set(state.most_files);
 }
 
 /// While alive, controls whether exact placed-file reads go to a worker ([`read_later`]).

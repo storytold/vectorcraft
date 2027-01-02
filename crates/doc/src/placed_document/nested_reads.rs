@@ -63,6 +63,11 @@ impl Drawing {
         let inside = DRAWING.get();
         (inside < MAX_NESTED_READS).then(|| DRAWING.set(inside + 1)).map(|()| Self(PhantomData))
     }
+
+    /// Whether a document is being read to be drawn.
+    pub fn is_under_way() -> bool {
+        DRAWING.get() > 0
+    }
 }
 
 impl Drop for Drawing {
