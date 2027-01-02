@@ -361,17 +361,33 @@ packages only; the 32-bit ones are built by hand with `-Arch x86`.
   tests an MSI of its own, cross-compiled on an x64 runner: it installs that MSI on a Windows 11
   ARM64 runner, checks that both installed programs are ARM64, runs `vectorcraft-cli --version`
   natively and uninstalls.
-- **Signing:** `packaging/windows/sign.ps1` signs both `.exe` files and then the `.msi` with
-  `signtool` (SHA-256, RFC 3161 timestamp), using whichever material is present:
+- **Signing:** the shared craft-common-actions script (`actions/setup-windows-signing/sign.ps1`) signs both `.exe` files and
+  `vectorcraft_thumbnail_handler.dll`, and then the `.msi`, with `signtool` (SHA-256, RFC 3161 timestamp), using whichever
+  material is present:
   1. a `.pfx` certificate (`WINDOWS_CERTIFICATE`, base64, and `WINDOWS_CERTIFICATE_PASSWORD`), or
   2. Azure Trusted Signing (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`,
      `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_CERT_PROFILE`).
 
   With both, it uses the `.pfx`. Without a `.pfx` and with none or only some of the Azure values, it warns and leaves the files unsigned, so
-  test builds still produce installers. With `CRAFT_ALLOW_UNSIGNED=1` the message is a notice.
+  test builds still produce installers. With `CRAFT_ALLOW_UNSIGNED=1` the message is a notice. The script stops with an
+  error when `CRAFT_ALLOW_UNSIGNED` has any other value.
   A `signtool` failure stops the packaging, and so does a protected `.pfx` without its password.
   It is the one place to adapt when the signing setup changes; `WINDOWS_TIMESTAMP_URL` and
   `SIGNTOOL` override the timestamp server and the `signtool.exe` path.
+
+  The release and ARM64 workflows tell `package.ps1` where the script is. To sign a package that you build by hand,
+  such as the 32-bit one, check out craft-common-actions and set these beside the certificate or the Azure values:
+
+  ```powershell
+  $env:CRAFT_SIGN_SCRIPT = 'C:\src\craft-common-actions\actions\setup-windows-signing\sign.ps1'
+  $env:CRAFT_SIGN_PRODUCT = 'VectorCraft'
+  $env:CRAFT_SIGN_URL = 'https://github.com/storytold/vectorcraft'
+  ```
+
+  `CRAFT_SIGN_PRODUCT` and `CRAFT_SIGN_URL` are the name and the address in the signature. Without `CRAFT_SIGN_SCRIPT`,
+  `package.ps1` warns and leaves the files unsigned, also when signing values are set. Azure Trusted Signing needs the
+  x64 `signtool.exe`, also for a 32-bit or ARM64 package: when `PATH` has another one, set `SIGNTOOL` to the Windows
+  SDK's `bin\<version>\x64\signtool.exe`.
 
 ### Linux
 
@@ -504,7 +520,7 @@ A run on `release` needs the macOS and Windows secrets:
   missing.
 - **Windows:** the jobs fail before they build unless `WINDOWS_CERTIFICATE` and
   `WINDOWS_CERTIFICATE_PASSWORD` are both set, or all six `AZURE_*` secrets are.
-  `sign.ps1` uses the `.pfx` whenever `WINDOWS_CERTIFICATE` is set. Remove `WINDOWS_CERTIFICATE`
+  The shared `sign.ps1` uses the `.pfx` whenever `WINDOWS_CERTIFICATE` is set. Remove `WINDOWS_CERTIFICATE`
   when switching to Azure.
 - **Linux:** without `LINUX_SIGNING_KEY` the packages and `SHA256SUMS.txt` are unsigned. The
   draft-release job shows the warning; the packaging jobs do not.
@@ -518,8 +534,10 @@ The packaging scripts accept less when you run them yourself:
 | `APPLE_CERTIFICATE_PASSWORD` | `import-cert.sh` tries an empty password and fails when the certificate has another one |
 | `KEYCHAIN_PASSWORD` | `import-cert.sh` makes a random one |
 | `APPLE_ID`, `APPLE_PASSWORD` or `APPLE_TEAM_ID` | warning; signed with the certificate, not notarized |
-| `WINDOWS_CERTIFICATE` and any `AZURE_*` value | warning, or a notice with `CRAFT_ALLOW_UNSIGNED=1`; unsigned |
-| `WINDOWS_CERTIFICATE_PASSWORD` | `sign.ps1` passes no password, and signing fails when the certificate has one |
+| `CRAFT_SIGN_SCRIPT` | `package.ps1` warns; unsigned, whichever other signing values are set |
+| `CRAFT_SIGN_PRODUCT` or `CRAFT_SIGN_URL` | the shared `sign.ps1` stops with an error |
+| `WINDOWS_CERTIFICATE` and any `AZURE_*` value | the shared `sign.ps1` warns, or prints a notice with `CRAFT_ALLOW_UNSIGNED=1`; unsigned |
+| `WINDOWS_CERTIFICATE_PASSWORD` | the shared `sign.ps1` passes no password, and signing fails when the certificate has one |
 
 The supervised nightly signer does not sign from `release`: it runs on `refs/heads/nightly-signer`,
 which only ever fast-forwards to reviewed main commits, and the `release` environment must admit

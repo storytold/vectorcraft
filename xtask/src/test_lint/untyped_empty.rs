@@ -31,7 +31,8 @@
 //! rule misses the references that `into_iter` gives for the clone of a slice.
 //!
 //! When a change of a `Cargo.toml` brings `serde_json` into the tests of a crate, the files of the crate that the change does
-//! not touch are read too, for the comparisons that are ambiguous only with `serde_json`.
+//! not touch are read too, for the comparisons that are ambiguous only with `serde_json`. In a changed file, a hit on an
+//! unchanged line counts when the base did not have it, for example after a change of an import alone.
 //!
 //! <https://doc.rust-lang.org/std/cmp/trait.PartialEq.html> and <https://doc.rust-lang.org/std/borrow/enum.Cow.html> list
 //! the impls of the standard library, and <https://docs.rs/serde_json/latest/serde_json/enum.Value.html> lists the types
@@ -411,7 +412,7 @@ fn pointee(ty: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Ctx, finish, is_scanned, lint_file, places, touches};
+    use super::super::{Ctx, finish, hits_since, is_scanned, lint_file, places, touches};
     use super::*;
 
     const PATH: &str = "crates/x/src/tests.rs";
@@ -719,6 +720,41 @@ where
         let allowed = src.replace("    assert_eq!(", "    // test-lint: allow untyped-empty the macro of this crate gives the type\n    assert_eq!(");
         assert_ne!(allowed, src);
         assert_eq!(reported(&allowed, &with("serde_json")).len(), 0);
+    }
+
+    #[test]
+    fn a_change_of_an_import_alone_counts() {
+        let repo = tempfile::Builder::new().prefix("test-lint-untyped-empty-import-").tempdir().unwrap();
+        let root = repo.path();
+        std::fs::create_dir_all(root.join(PATH).parent().unwrap()).unwrap();
+        std::fs::write(root.join("crates/x/Cargo.toml"), "[package]\nname = \"x\"\n[dependencies]\nserde_json = \"1\"\n").unwrap();
+        git(root, &["init", "--quiet"]).unwrap();
+        for (item, before, after, lines) in [
+            ("String", "use row::String;\n", "use std::string::String;\n", vec![8]),
+            // A bare name without an import is the type of the standard library.
+            ("String", "use row::String;\n", "", vec![7]),
+            ("Value", "use row::Value;\n", "use serde_json::Value;\n", vec![8]),
+            ("String", "use std::string::String;\n", "use row::String;\n", vec![]),
+            // The base had these hits, the last one on another line.
+            ("String", "use std::string::String;\n", "use alloc::string::String;\n", vec![]),
+            ("String", "", "use std::string::String;\n", vec![]),
+        ] {
+            let write = |import: &str| {
+                // The second import keeps the changed line away from the function, whose lines count too.
+                let head = format!("{import}use super::make;\nfn made() -> Vec<{item}> {{\n    make()\n}}\n");
+                let src = format!("{head}#[test]\nfn t() {{\n    assert_eq!(made(), []);\n}}\n");
+                std::fs::write(root.join(PATH), src).unwrap();
+            };
+            write(before);
+            git(root, &["add", "-A"]).unwrap();
+            let base = git(root, &["write-tree"]).unwrap();
+            write(after);
+            let files = [PATH.to_owned()];
+            let mut counted = hits_since(root, &base, &files, Default::default(), &Default::default()).unwrap().counted;
+            counted.retain(|hit| hit.rule == Rule::UntypedEmpty);
+            let found: Vec<usize> = counted.iter().map(|hit| hit.line).collect();
+            assert_eq!(found, lines, "{item}: {before:?} to {after:?}");
+        }
     }
 
     #[test]

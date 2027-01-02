@@ -1645,18 +1645,25 @@ fn a_group_fill_of_closed_paths_blends_over_what_a_nested_pathfinder_effect_clos
     assert_eq!(lost(&|b| corner(b, 10.0, true)), ["Shading"], "a closed path");
     assert!(lost(&|b| corner(b, 10.0, false)).is_empty(), "an open path that Offset Path closes");
 
-    // The width of the group's stroke decides what Outline Stroke makes for the fill. Offset Path leaves
-    // something of a 10 pt outline, and nothing of a 1 pt one.
-    let outlined = |width: f64| {
-        let look = move |group: &mut Node| {
-            group.appearance.items.extend(Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width).items);
+    // Outline Stroke on the group outlines each member at the width of the member's own stroke, and the
+    // group's stroke does not change that. Offset Path leaves something of a 10 pt outline, and nothing of
+    // a 1 pt one.
+    let stroke = |width: f64| Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width).items;
+    let outlined = |member_width: f64, group_width: f64| {
+        let member = |b: &mut DocBuilder| {
+            let mut member = corner(b, 10.0, true);
+            member.appearance.items.extend(stroke(member_width));
+            member
+        };
+        let look = |group: &mut Node| {
+            group.appearance.items.extend(stroke(group_width));
             group.appearance.effects =
                 vec![effect("path.outlineStroke", serde_json::json!({})), effect("path.offsetPath", serde_json::json!({"offset": -1}))];
         };
-        lost_with(&|b| corner(b, 10.0, true), &look)
+        lost_with(&member, &look)
     };
-    assert_eq!(outlined(10.0), ["Shading"], "the outline of a wide stroke");
-    assert!(outlined(1.0).is_empty(), "the outline of a narrow stroke");
+    assert_eq!(outlined(10.0, 1.0), ["Shading"], "the outline of a member's wide stroke");
+    assert!(outlined(1.0, 10.0).is_empty(), "the outline of a member's narrow stroke in a group with a wide one");
 }
 
 /// An inline graphic in Multiply past the end of its type's frame isn't drawn: no blending is

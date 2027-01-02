@@ -914,13 +914,15 @@ fn drawn_art_bounds(symbols: &SymbolBoxes, n: &Node, ran: Option<&Node>, piece: 
     )
 }
 
-/// `n` with only `item` of its fills and strokes, without that item's raster effects.
+/// `n` with only `item` of its fills and strokes, without that item's raster effects. Its Transform effects
+/// keep their reference points ([`effects::pin_transforms`]).
+#[inline(never)]
 fn with_plain_item_alone(n: &Node, item: &AppearanceItem) -> Node {
-    let mut item = item.clone();
-    item.effects_mut().retain(|e| !effects::is_raster(&e.id));
     let mut alone = n.clone();
-    alone.appearance.items = vec![item];
+    alone.appearance.items = vec![item.clone()];
     alone.appearance.contents_index = None;
+    effects::pin_transforms(&mut alone);
+    alone.appearance.items.iter_mut().for_each(|i| i.effects_mut().retain(|e| !effects::is_raster(&e.id)));
     alone
 }
 
@@ -1065,11 +1067,42 @@ pub(super) fn spread(symbols: &SymbolBoxes, fx: &[effects::RasterFx], b: Rect) -
     fx.iter().fold(b, |r, e| e.at_document_ppi(ppi).spread(r, 72.0 / ppi))
 }
 
+/// The bounds of the art of path or compound path `n` before any raster effects, when a Transform effect
+/// changes its fills and strokes as well as its geometry ([`effects::has_transform_options`]): those of each
+/// path in that art with the geometry effects that its fills and strokes still have, and of the brush art
+/// ([`crate::brush_fx::measures_brush_art`]). A path that paints nothing counts only when none paints.
+/// `None` for any other object.
+// Objects in objects are measured through [`art_bounds`], whose stack frame stays small without this one in it.
+#[inline(never)]
+fn transformed_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    fn pieces(symbols: &SymbolBoxes, art: &Node, unpainted: bool) -> Option<Rect> {
+        if let NodeKind::Group { children, .. } = &art.kind {
+            return children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, pieces(symbols, c, unpainted)));
+        }
+        if unpainted || art.appearance.items.iter().any(paints) { shape_bounds(symbols, art, None) } else { None }
+    }
+    if !effects::has_transform_options(n) {
+        return None;
+    }
+    let mut plain = n.clone();
+    (plain.visible, plain.opacity) = (true, 1.0);
+    effects::pin_transforms(&mut plain);
+    plain.appearance.effects.retain(|e| !effects::is_raster(&e.id));
+    plain.appearance.items.iter_mut().for_each(|i| i.effects_mut().retain(|e| !effects::is_raster(&e.id)));
+    let art = effects::reshape(Some(symbols.document()), &plain, None)?;
+    let shapes = pieces(symbols, &art, false).or_else(|| pieces(symbols, &art, true));
+    // One measure of the whole object, whose copies share its limits.
+    let brushed = if crate::brush_fx::measures_brush_art(n) { brush_art_bounds(symbols, &plain) } else { None };
+    craft_geom::union_opt(shapes, brushed)
+}
+
 /// [`drawn_bounds`] before the raster effects of `n`'s fills and strokes: its art, and the art of
 /// its brushed strokes along the path its geometry effects make (a symbol's brushed art as far as
 /// [`crate::brush_fx::edge_pad`] reaches). A path whose live-effect plug-ins paint their pieces is
-/// measured by those pieces, each with the art its brushed strokes draw along it. A live object on
-/// screen also takes in the art that the layers in it draw past a clip ([`live_art_past_clips`]).
+/// measured by those pieces, each with the art its brushed strokes draw along it, and a path whose
+/// Transform effect changes its strokes by the strokes as the effect leaves them
+/// ([`transformed_bounds`]). A live object on screen also takes in the art that the layers in it draw
+/// past a clip ([`live_art_past_clips`]).
 /// `piece` is as in [`drawn_bounds_ran`].
 fn art_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Option<Rect> {
     if let Some(art) = painted_art(symbols, n) {
@@ -1078,6 +1111,9 @@ fn art_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Option
             b = craft_geom::union_opt(b, crate::brush_fx::art_bounds(symbols, p));
         });
         return b;
+    }
+    if let Some(b) = transformed_bounds(symbols, n) {
+        return Some(b);
     }
     let type_art = piece.unwrap_or(TypeArt::Live).within(n);
     let shown = |c: &Node| {
