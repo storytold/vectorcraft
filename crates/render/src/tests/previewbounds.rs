@@ -1059,7 +1059,7 @@ fn a_mask_around_moved_type_holds_the_white_image_of_its_inline_graphic() {
         let transform = moved.then(|| effect("distort.transform", json!({"moveH": 30})));
         let effects: Vec<Effect> = transform.into_iter().chain([rasterize(true, true, 0.0)]).collect();
         let id = insert(&mut d, with(n, &effects));
-        d.resolve_inline_art();
+        d.resolve_inline_art_with(&mut |t| t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds));
         effects::preview::bounds_of(&d, &[id], true).unwrap()
     };
     let (plain, moved) = (measured(false), measured(true));

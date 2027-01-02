@@ -12083,7 +12083,10 @@ fn clips_of_placed_files_are_measured_with_their_copies_where_a_group_paints_the
     for (place, width) in [("group", 25.0), ("mask", 25.0), ("tile", 25.0), ("plain group", 10.0), ("painted mask holder", 10.0)] {
         let mut d = doc_with(clipped_by_copies(15));
         let mut art = clipped_by_copies(15);
-        Arc::make_mut(&mut art.children_mut().unwrap()[0]).appearance.items.clear();
+        // The path itself is not painted. Its copies come from an effect of the whole object.
+        let clip = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+        clip.appearance.effects = clip.appearance.items.remove(0).effects().to_vec();
+        assert_eq!((clip.appearance.items.len(), clip.appearance.effects.len()), (0, 1));
         let key = format!("measured-file-in-{place}");
         let file = placed_in(&mut d, &key, 730, Affine::IDENTITY, (Document::new(100.0, 100.0), art));
         let around = Node::group(NodeId(731), vec![Arc::new(file)]);
