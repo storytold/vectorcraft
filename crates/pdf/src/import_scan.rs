@@ -3081,7 +3081,10 @@ impl<'p> Walker<'_, 'p> {
                 return;
             }
             let mut spaces = ScopedImageSpaces::default();
-            self.scan_nested_stream(&reading.stream, &reading.resources, depth, &mut spaces, ImageState::default());
+            // The interpreter draws the mask as a form.
+            let mut state = ImageState::default();
+            self.nested_state_lost |= !state.clip.enter_form(form_matrix(reading.stream.dict()));
+            self.scan_nested_stream(&reading.stream, &reading.resources, depth, &mut spaces, state);
             self.out.note_nested_reading(NestedArt::Mask(reading.id), !spaces.cut);
             // Still discover nested masks and fonts in alpha artwork. Only a luminosity
             // mask uses the colors of its own images.

@@ -574,14 +574,17 @@ fn a_type3_space_drawn_again_in_a_repeated_page_clip_counts_if_its_art_is_kept()
         );
         assert_eq!(lines(&open_artboard_clip_span(&content)), want, "the second space after {color}");
     }
-    // An invisible glyph elsewhere has the art of the space read, and it isn't kept the first time.
-    let content = format!(
-        "/Span << /ActualText (AxBC) >> BDC q {ROUND_UPPER} BT /F1 20 Tf 10 80 Td (A) Tj 3 Tr (x) Tj 0 Tr ET Q \
-         q {OPEN_PAGE_CLIP} q {OPEN_PAGE_CLIP} BT /T3 20 Tf 10 40 Td ( ) Tj ET Q \
-         BT /F1 20 Tf 15.56 40 Td (B) Tj ET Q BT /F1 20 Tf 28.9 40 Td (C) Tj ET EMC"
-    );
-    let drawn = lines(&open_artboard_clip_span(&content));
-    assert!(drawn.ends_with(&["B".to_string(), "C".to_string()]), "each on a line of its own: {drawn:?}");
+    // An invisible glyph elsewhere has the art of the space read. It isn't kept the first time, nor when it is
+    // drawn just as before with a space clear of it between the two.
+    for spaces in ["( ) Tj", "( ) Tj 40 0 Td ( ) Tj -40 0 Td ( ) Tj"] {
+        let content = format!(
+            "/Span << /ActualText (AxBC) >> BDC q {ROUND_UPPER} BT /F1 20 Tf 10 80 Td (A) Tj 3 Tr (x) Tj 0 Tr ET Q \
+             q {OPEN_PAGE_CLIP} q {OPEN_PAGE_CLIP} BT /T3 20 Tf 10 40 Td {spaces} ET Q \
+             BT /F1 20 Tf 15.56 40 Td (B) Tj ET Q BT /F1 20 Tf 28.9 40 Td (C) Tj ET EMC"
+        );
+        let drawn = lines(&open_artboard_clip_span(&content));
+        assert!(drawn.ends_with(&["B".to_string(), "C".to_string()]), "each on a line of its own after {spaces}: {drawn:?}");
+    }
 }
 
 /// An open path around the artboard.

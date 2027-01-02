@@ -42,6 +42,9 @@ const MAX_SPAN_FILLS: usize = 1 << 16;
 /// ([`ActualText::again`]), for bounded work on hostile input. Past it the second one is drawn too.
 const MAX_SPAN_PAIRS: usize = 1 << 22;
 
+/// The most glyphs before a space of a Type 3 font that are compared with it ([`Waiting::keeps_space_art`]).
+const MAX_SPACE_LOOKS: usize = 256;
+
 /// Only one replacement is retained: the outermost owner, even after it is consumed.
 /// Depth is counted separately so ignored deep tags still unwind to the right owner.
 #[derive(Default)]
@@ -441,8 +444,7 @@ impl ActualText {
         let repeats = last.as_ref().filter(alike).is_some_and(|last| {
             let since = self.reaches.get(last.index.saturating_add(1)..).unwrap_or_default();
             self.pairs = self.pairs.saturating_add(since.len());
-            let meets = |a: &Rect| a.x0 < reach.x1 && reach.x0 < a.x1 && a.y0 < reach.y1 && reach.y0 < a.y1;
-            self.pairs <= MAX_SPAN_PAIRS && !since.iter().any(|(a, until)| *until < at && meets(a))
+            self.pairs <= MAX_SPAN_PAIRS && !since.iter().any(|(a, until)| *until < at && overlap(a, &reach))
         });
         let again = if (first && !hidden) || (g.strokes() && drawn.unstroked) {
             Again::First
@@ -741,15 +743,20 @@ impl Waiting {
     }
 
     /// Whether `g`, drawn next, is a filled space of a Type 3 font whose art comes in because the span drew
-    /// it at that place before ([`Again::Over`]). One that is drawn just as the Type 3 glyph before it adds
-    /// nothing.
+    /// it at that place before ([`Again::Over`]). One that is drawn just as the one there before it adds nothing,
+    /// unless another Type 3 glyph drawn between the two reaches it. The last [`MAX_SPACE_LOOKS`] glyphs are
+    /// looked at.
     fn keeps_space_art(&self, g: &SpanGlyph) -> bool {
         let again = g.letter.as_ref().is_some_and(|letter| letter.again);
         if !again || !g.space() || g.art().is_empty() || g.look.fill.is_none() {
             return false;
         }
-        let before = self.glyphs.iter().rev().find(|before| before.letter.is_some() && before.paint().is_some());
-        before.is_none_or(|before| before.stretch != self.stretch || !repeats_letter(before, g))
+        let reach = |g: &SpanGlyph| g.letter.as_ref().and_then(|letter| letter.reach);
+        let meets = |before: &SpanGlyph| reach(before).zip(reach(g)).is_none_or(|(a, b)| overlap(&a, &b));
+        let looked_at = self.glyphs.iter().rev().take(MAX_SPACE_LOOKS).take_while(|before| before.stretch == self.stretch);
+        let mut painted = looked_at.filter(|before| before.letter.is_some() && before.paint().is_some());
+        let last = painted.find(|before| before.place() == g.place() || meets(before));
+        last.is_none_or(|before| before.place() != g.place() || !repeats_letter(before, g))
     }
 }
 
@@ -1052,11 +1059,16 @@ fn look_bytes(look: &Look) -> usize {
     look.family.len() + look.style.len() + name(&look.version) + paint(look.fill.as_ref()) + paint(look.stroke.as_ref().map(|s| &s.paint))
 }
 
-/// Whether the Type 3 glyph `later` adds nothing over `earlier`, the painted Type 3 glyph before it in the
-/// same stretch of their span ([`ActualText::again`]).
+/// Whether the Type 3 glyph `later` adds nothing over `earlier`, the one drawn last at its place
+/// ([`ActualText::again`]).
 fn repeats_letter(earlier: &SpanGlyph, later: &SpanGlyph) -> bool {
     let drawn = earlier.drawing().zip(later.drawing());
-    earlier.place() == later.place() && !later.draws_lines() && drawn.is_some_and(|((a, _), (b, _))| adds_nothing(&a, &b, later.shows_below()))
+    !later.draws_lines() && drawn.is_some_and(|((a, _), (b, _))| adds_nothing(&a, &b, later.shows_below()))
+}
+
+/// Whether `a` and `b` share some area.
+fn overlap(a: &Rect, b: &Rect) -> bool {
+    a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
 }
 
 /// Whether `n` or art in it has a stroke, or is the outline of a line, also of one round glyphs.

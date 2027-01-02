@@ -187,7 +187,8 @@ impl Line<'_> {
             }
         }
         let Some(cluster) = self.cluster(base) else {
-            return if base > start { Err(Uncertain) } else { Ok(None) };
+            // The letter that a sign with a nukta or a medial belongs to isn't certain when none is before it.
+            return if base > start || self.glyph_is(base, compound_sign).is_some() { Err(Uncertain) } else { Ok(None) };
         };
         if cluster.dead {
             // R16: a visible virama keeps a left-side vowel sign after it.
@@ -232,6 +233,11 @@ impl Line<'_> {
 /// A glyph of a left-side vowel sign, with any marks above it.
 fn left_sign(glyph: &[char]) -> bool {
     glyph.split_first().is_some_and(|(&first, rest)| left_vowel(first) && rest.iter().all(|&c| mark(c)))
+}
+
+/// A glyph of a left-side vowel sign, with any marks, nuktas and medials of its syllable.
+fn compound_sign(glyph: &[char]) -> bool {
+    glyph.split_first().is_some_and(|(&first, rest)| left_vowel(first) && rest.iter().all(|&c| mark(c) || nukta(c) || medial(c)))
 }
 
 /// A glyph of a subjoined ra that is drawn before its consonant: Malayalam, Myanmar and Khmer.
@@ -580,6 +586,9 @@ mod tests {
         let with_nukta = ['\u{093F}', '\u{093C}', '\u{0915}', '\u{093F}', '\u{0915}'];
         assert!(!signs_follow_letters(&with_nukta, &[2, 0, 1, 1, 1]));
         assert!(signs_follow_letters(&with_nukta[2..], &[1, 1, 1]));
+        // Which letter it belongs to isn't certain, and it is no text in reading order as it stands.
+        assert!(!drawn_in_reading_order(&with_nukta[..3], &[2, 0, 1]));
+        assert!(reading_order(&with_nukta[..3], &[2, 0, 1]).is_none());
     }
 
     #[test]
