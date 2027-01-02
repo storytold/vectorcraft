@@ -3754,7 +3754,9 @@ impl<'a> Writer<'a> {
                 }
                 self.warn(PATTERNS);
                 let area = path.to_bezpath().bounding_box();
-                let offsets = folds::canvas_offsets(def, doc, xf.inverse().transform_rect_bbox(area));
+                let Some(offsets) = folds::canvas_offsets(def, doc, xf.inverse().transform_rect_bbox(area)) else {
+                    return self.one_paint_pattern(path, rule, f, def, xy, PATTERN_TILES);
+                };
                 if offsets.is_empty() && !def.art.is_empty() {
                     if def.exceeds_tile_limit(*xf, area) {
                         self.one_paint_pattern(path, rule, f, def, xy, PATTERN_TILES);

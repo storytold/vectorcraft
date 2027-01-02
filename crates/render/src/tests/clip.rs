@@ -210,11 +210,14 @@ fn an_image_keeps_its_edge_where_the_clip_around_its_own_clip_ends() {
 fn an_image_is_cut_to_its_edge_where_the_clip_around_its_own_clip_goes_on() {
     let frame = Rect::new(60.0, 20.0, 120.0, 80.0);
     let wide = frame.inflate(10.0, 10.0);
-    // The lower half of the image's left side is open.
-    let open = rects(&[frame, Rect::new(45.0, 50.0, 60.0, 80.0)]);
-    let img = over_white(&image_in_clips(1, [(rect(wide), FillRule::NonZero), (open, FillRule::NonZero)], Affine::IDENTITY), AntiAlias::Art);
-    assert_eq!(img.pixel(55, 65), [255, 255, 255, 255], "left of the image");
-    assert_eq!(img.pixel(65, 65), [255, 0, 0, 255], "in the image");
+    // The lower half of the image's left side is open, or a narrow part between its middle and a quarter.
+    for (y0, y1) in [(50.0, 80.0), (40.0, 44.0)] {
+        let open = rects(&[frame, Rect::new(45.0, y0, 60.0, y1)]);
+        let img = over_white(&image_in_clips(1, [(rect(wide), FillRule::NonZero), (open, FillRule::NonZero)], Affine::IDENTITY), AntiAlias::Art);
+        let y = (y0 + 2.0) as u32;
+        assert_eq!(img.pixel(55, y), [255, 255, 255, 255], "left of the image, open from {y0} to {y1}");
+        assert_eq!(img.pixel(65, y), [255, 0, 0, 255], "in the image, open from {y0} to {y1}");
+    }
 
     let blurred = |own: Rect| {
         let mut d = clipped_image(1, &[own], Affine::IDENTITY);
