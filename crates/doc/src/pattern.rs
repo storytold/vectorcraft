@@ -9170,10 +9170,10 @@ mod tests {
         let named = |name: &str| Node { name: Some(name.into()), ..filled_square(&blue) };
         assert_eq!(repeater(named("logo"), &template), Some(blue.clone()), "the source of a Template's area");
         assert_eq!(repeater(named("other"), &template), None, "a Template's area whose source is not in the Repeater");
-        let warp = crate::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 5.0}), visible: true };
+        let zig_zag = crate::Effect { id: "distort.zigZag".into(), params: serde_json::json!({"size": 5.0, "ridges": 4}), visible: true };
         let distorted = |grid: &mut RepeaterGrid| {
             grid.distorted = true;
-            grid.boundary_distortion = Some(Box::new(crate::repeater::BoundaryDistortion { outline: None, effects: vec![warp.clone()] }));
+            grid.boundary_distortion = Some(Box::new(crate::repeater::BoundaryDistortion { outline: None, effects: vec![zig_zag.clone()] }));
         };
         assert_eq!(repeater(line.clone(), &|_| {}), None, "a Repeater of a filled line");
         assert_eq!(repeater(line, &distorted), Some(red.clone()), "a filled line that the effects of the boundary bend");
