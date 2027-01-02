@@ -487,21 +487,23 @@ pub fn archive_of(groups: &[Group], shard: usize) -> usize {
 
 /// Checks that windows-tests.yml's `workflow` builds each archive of `groups` in one leg of its
 /// `build` job and runs each shard, from its archive, in one leg of its `test` job, and that both
-/// jobs pass the number of shards and the shard from the matrix.
+/// jobs pass the number of shards and the shard from the matrix. Its `times` job, which reports the
+/// test time of each shard, has to have the number of shards too.
 pub fn workflow(workflow: &str, groups: &[Group]) -> Result<(), String> {
     const WHERE: &str = ".github/workflows/windows-tests.yml does not match xtask/src/shards.rs › GROUPS";
     let shards = || (1..=groups.len()).map(|shard| (shard, archive_of(groups, shard)));
     let built: Vec<String> = shards().filter(|(shard, archive)| shard == archive).map(|(shard, _)| shard.to_string()).collect();
     let run: Vec<String> = shards().map(|(shard, archive)| format!("- {{ shard: {shard}, archive: {archive} }}")).collect();
-    for (id, key, expected) in [("build", "shard: [", vec![format!("shard: [{}]", built.join(", "))]), ("test", "- { shard:", run)] {
+    let count = || ("GATE_SHARDS:", vec![format!("GATE_SHARDS: {}", groups.len())]);
+    let shard = || ("GATE_SHARD:", vec!["GATE_SHARD: ${{ matrix.shard }}".to_string()]);
+    for (id, checks) in [
+        ("build", vec![("shard: [", vec![format!("shard: [{}]", built.join(", "))]), count(), shard()]),
+        ("test", vec![("- { shard:", run), count(), shard()]),
+        ("times", vec![count()]),
+    ] {
         let job = crate::gate_groups::job(workflow, id).ok_or_else(|| format!("{WHERE}: missing `{id}` job"))?;
-        let lines = |key: &str| job.iter().map(|l| l.trim()).filter(|l| l.starts_with(key)).collect::<Vec<_>>();
-        for (key, expected) in [
-            (key, expected),
-            ("GATE_SHARDS:", vec![format!("GATE_SHARDS: {}", groups.len())]),
-            ("GATE_SHARD:", vec!["GATE_SHARD: ${{ matrix.shard }}".to_string()]),
-        ] {
-            let found = lines(key);
+        for (key, expected) in checks {
+            let found = job.iter().map(|l| l.trim()).filter(|l| l.starts_with(key)).collect::<Vec<_>>();
             if found != expected {
                 return Err(format!("{WHERE}: in the `{id}` job\n  found:    {found:?}\n  expected: {expected:?}"));
             }
@@ -866,6 +868,7 @@ mod tests {
             ("test", "- { shard: 3, archive: 3 }", ""),
             ("test", "GATE_SHARDS: ", "GATE_SHARDS: 1"),
             ("test", "GATE_SHARD: ${{ matrix.shard }}", "GATE_SHARD: 1"),
+            ("times", "GATE_SHARDS: ", "GATE_SHARDS: 1"),
         ] {
             let at = lf.find(&format!("\n  {id}:\n")).unwrap();
             let changed = format!("{}{}", &lf[..at], lf[at..].replacen(from, to, 1));

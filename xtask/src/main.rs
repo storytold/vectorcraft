@@ -29,6 +29,7 @@ mod test_crates;
 mod test_lint;
 mod test_report;
 mod test_seed;
+mod test_times;
 mod time_limit;
 mod ui_commands;
 mod version;
@@ -90,7 +91,8 @@ commands:
                   says so; `list` only prints the crates
   ci shard        shard $GATE_SHARD of $GATE_SHARDS of ci's tests (xtask/src/shards.rs): from the
                   nextest archive in $NEXTEST_ARCHIVE_FILE when set, otherwise it builds them and
-                  also runs the doctests of its crates
+                  also runs the doctests of its crates. Adds the times that nextest reports for its
+                  tests, without those of the doctests, to the file $GATE_TEST_TIMES when set
   ci archive      build the tests of shard $GATE_SHARD of $GATE_SHARDS for x86_64-pc-windows-msvc and
                   write them to the nextest archive $NEXTEST_ARCHIVE_FILE, with the features
                   `cargo test --workspace` gives them. The compiler and the linker for that target
@@ -557,17 +559,26 @@ fn nextest_tests(nextest: &dyn Fn(&str) -> Command, shown: &str, part: Option<sh
     result
 }
 
-/// Runs `cmd`, a `cargo nextest run` shown as `what`, and lists the tests that ended early
-/// (xtask/src/test_report.rs).
+/// Runs `cmd`, a `cargo nextest run` shown as `what`, lists the tests that ended early
+/// (xtask/src/test_report.rs) and saves the time of each test (xtask/src/test_times.rs).
 fn nextest_run(mut cmd: Command, what: &str) -> Result<(), String> {
+    test_times::start();
     let report = test_report::File::new()?;
     let may_be_empty = cmd.get_args().any(|arg| arg == "--no-tests=pass");
     cmd.args(report.args());
     let ran = run(cmd, what);
     let told = match report.read() {
-        Ok(Some(tests)) => tests.tell_early(),
+        Ok(Some(tests)) => {
+            test_times::save(&tests);
+            tests.tell_early()
+        }
         Ok(None) if ran.is_ok() && !may_be_empty => Err(format!("{what}: nextest wrote no report")),
-        Ok(None) => Ok(()),
+        Ok(None) => {
+            if ran.is_ok() {
+                test_times::save(&test_report::Report::default());
+            }
+            Ok(())
+        }
         Err(e) => Err(e),
     };
     ran.and(told)
