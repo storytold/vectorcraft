@@ -1252,9 +1252,11 @@ fn holds_instance(n: &Node) -> bool {
 
 /// Whether `n` or any of its descendants, including mask art, is a placed document.
 fn holds_placed_document(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::PlacedDocument(_))
-        || n.extras().mask.as_ref().is_some_and(|mask| holds_placed_document(&mask.art))
-        || n.children().into_iter().flatten().any(|c| holds_placed_document(c))
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut std::collections::HashSet::new(), &mut |n| {
+        found |= matches!(n.kind, NodeKind::PlacedDocument(_));
+    });
+    found
 }
 
 /// Replace each symbol instance in `n`, and in the art of those, with a group of the art it shows

@@ -1781,9 +1781,11 @@ const SAVED_LETTERS_KEPT: &str = "The letters that a Repeater fills could not be
 /// fails and the saved letters stay.
 pub(crate) fn sample_loaded_repeaters(doc: Document) -> Result<(Document, Option<&'static str>)> {
     fn holds_text_boundary(n: &Node) -> bool {
-        matches!(&n.kind, NodeKind::Repeat(spec) if spec.boundary().is_some_and(|b| matches!(b.kind, NodeKind::Text(_))))
-            || n.extras().mask.as_ref().is_some_and(|mask| holds_text_boundary(&mask.art))
-            || n.children().is_some_and(|children| children.iter().any(|child| holds_text_boundary(child)))
+        let mut found = false;
+        vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |n| {
+            found |= matches!(&n.kind, NodeKind::Repeat(spec) if spec.boundary().is_some_and(|b| matches!(b.kind, NodeKind::Text(_))));
+        });
+        found
     }
 
     let in_brushes = || vectorcraft_brush::library(&doc).iter().any(|brush| brush.art().into_iter().any(holds_text_boundary));

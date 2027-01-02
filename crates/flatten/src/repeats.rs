@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::pattern::RepeatKind;
-use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_doc::swatches::walk_with_masks_once;
 use vectorcraft_doc::{ChangedMasks, Document, Node, NodeId, NodeKind, pattern};
 use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::{builds_faces, in_faces};
@@ -45,7 +45,7 @@ fn mark_placed_sample(node: &Node, placed: &mut HashSet<NodeId>) {
 }
 
 fn mark_materialized_samples(art: &Node, placed: &mut HashSet<NodeId>) {
-    walk_with_masks(art, &mut |node| mark_placed_sample(node, placed));
+    walk_with_masks_once(art, &mut HashSet::new(), &mut |node| mark_placed_sample(node, placed));
 }
 
 /// The error of command `label` for copies past the expansion limit.
@@ -73,7 +73,7 @@ fn nested_group(d: &mut Document, n: &Node, solid: bool, expanded: Option<(Node,
 /// Whether `n` is or holds a Repeat, the art of opacity masks included.
 pub fn holds_repeat(n: &Node) -> bool {
     let mut found = false;
-    walk_with_masks(n, &mut |n| found |= pattern::is_repeat(n));
+    walk_with_masks_once(n, &mut HashSet::new(), &mut |n| found |= pattern::is_repeat(n));
     found
 }
 
@@ -349,7 +349,7 @@ impl<'a> RepeatExpansion<'a> {
         if (depth != 0 || placed_depth != depth)
             && let Some(mask) = &art.extras().mask
         {
-            walk_with_masks(&mask.art, &mut |node| {
+            walk_with_masks_once(&mask.art, &mut HashSet::new(), &mut |node| {
                 if crate::symbols::sampled_instance_stays_linked(node) {
                     self.linked_sampled_symbols.push(node.id);
                 }
@@ -433,5 +433,25 @@ mod tests {
         let mut plain = square.clone();
         work.expand_nested(&mut doc, &mut plain, "Test").unwrap();
         assert_eq!(plain, square);
+    }
+
+    /// The searches for a Repeat and for a random Transform effect look once at each of the opacity masks that objects share
+    /// at 40 levels.
+    #[test]
+    fn repeats_and_random_effects_are_found_below_deeply_shared_masks() {
+        let repeat = Node::new(NodeId(1), NodeKind::Repeat(RepeatSpec::grid(vec![], 2.0, 2.0)));
+        let mut random = Node::group(NodeId(1), vec![]);
+        let params = serde_json::json!({"random": true});
+        random.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        let found = [Node::group(NodeId(1), vec![]), repeat, random].map(|bottom| {
+            let art = (0..40).fold(bottom, |art, level| {
+                let mask = vectorcraft_doc::OpacityMask::new(art, true);
+                let id = 2 + level * 3;
+                let children = [id + 1, id + 2].map(|id| Arc::new(Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone())))));
+                Node::group(NodeId(id), children.into())
+            });
+            (holds_repeat(&art), crate::expand::has_seeded(&art))
+        });
+        assert_eq!(found, [(false, false), (true, false), (false, true)]);
     }
 }

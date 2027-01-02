@@ -2840,7 +2840,7 @@ fn find_brushed(n: &Node, names: &[String], objects: &mut Vec<NodeId>, masked: &
     };
     if let Some(mask) = &n.extras().mask {
         let mut holds = false;
-        vectorcraft_doc::swatches::walk_with_masks(&mask.art, &mut |m| holds |= brushed(m));
+        vectorcraft_doc::swatches::walk_with_masks_once(&mask.art, &mut HashSet::new(), &mut |m| holds |= brushed(m));
         if holds {
             masked.push(n.id);
         }
@@ -3056,7 +3056,7 @@ fn settle_expanded_ids(
     }
     let made = next..d.peek_next_id();
     let mut left = false;
-    vectorcraft_doc::swatches::walk_with_masks(m, &mut |n| left |= !made.contains(&n.id.0) && !own.contains(&n.id));
+    vectorcraft_doc::swatches::walk_with_masks_once(m, &mut HashSet::new(), &mut |n| left |= !made.contains(&n.id.0) && !own.contains(&n.id));
     if left {
         return false;
     }
@@ -3663,8 +3663,8 @@ fn expanded_parts(
 /// [`has_seeded`], with the effects of the frames and paths of type, which the id of the type seeds.
 pub(crate) fn has_seeded_frame(n: &Node) -> bool {
     let mut frame = false;
-    n.walk(&mut |n| {
-        frame |= n.type_path_shape().is_some_and(|shape| has_seeded(&shape)) || n.extras().mask.as_ref().is_some_and(|m| has_seeded_frame(&m.art));
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |n| {
+        frame = frame || n.type_path_shape().is_some_and(|shape| has_seeded(&shape)) || n.extras().mask.as_ref().is_some_and(|m| has_seeded(&m.art));
     });
     has_seeded(n) || frame
 }
@@ -3754,10 +3754,10 @@ pub(super) fn draws_solids(d: &Document, n: &Node) -> bool {
 /// ([`effects::drawing_three_d_members`]).
 fn holds_solids(d: &Document, n: &Node) -> bool {
     let mut holds = false;
-    let mut seen = HashSet::new();
+    let (mut seen, mut masks) = (HashSet::new(), HashSet::new());
     let mut left = vec![n];
     while let Some(n) = left.pop() {
-        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+        vectorcraft_doc::swatches::walk_with_masks_once(n, &mut masks, &mut |c| {
             holds |= effects::has_solid(c) || effects::has_revolve(c);
             if let NodeKind::SymbolInstance { symbol, .. } = &c.kind
                 && seen.insert(symbol)

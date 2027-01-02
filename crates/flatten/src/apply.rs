@@ -5140,9 +5140,9 @@ pub fn coverage_document(doc: &Document, art: &[Node]) -> (Document, bool) {
     // coverage for the drawing but disables it for masks, keeping their actual luminance.
     // Baking the tile opaque into the document would also change its mask use.
     if !coverage_doc.patterns.is_empty() {
-        let mut has_mask = false;
+        let (mut has_mask, mut seen) = (false, HashSet::new());
         for root in &cover {
-            vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| has_mask |= masked(n));
+            vectorcraft_doc::swatches::walk_with_masks_once(root, &mut seen, &mut |n| has_mask |= masked(n));
         }
         coverage_doc.visit_stored(|n, _| has_mask |= masked(n));
         if has_mask {
@@ -6547,7 +6547,7 @@ fn keeps_images_over_paper(doc: &Document, o: &FlattenOptions, pages: &[Rect]) -
     }
     let brushed = |l: &Node| {
         let mut found = false;
-        vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| {
+        vectorcraft_doc::swatches::walk_with_masks_once(l, &mut HashSet::new(), &mut |n| {
             found |= stored_items(n).any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()));
         });
         found
