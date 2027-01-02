@@ -10018,7 +10018,8 @@ menu and the panel's Release button. The menu shows Enable once every selected m
 is unlinked. Make Opacity Mask is disabled for one selected object that has a mask, and for two selected objects when the
 lower one has a mask. With three or more, the objects below the topmost one go into a group, which takes the mask, so
 their own masks do not matter. The Transparency and Stroke panels leave out the art of a graph design in a graph series,
-as `transparency.set` and `stroke.set` do, unless nothing else is selected. Making a mask from one object gives it an
+as `transparency.set` and `stroke.set` do. When only such art is selected, the two panels show its values, but
+`stroke.set` leaves it unchanged and `transparency.set` is an error. Making a mask from one object gives it an
 empty mask and enters mask editing: art drawn then becomes the mask, and the mask commands act on the masked object
 until `transparency.stopEditingOpacityMask`. While a mask is edited, `object.exitIsolation` (Esc, the isolation bar's
 back arrow, Exit Isolation Mode) leaves mask editing the same way, in one undo step. Saves and exports never include
