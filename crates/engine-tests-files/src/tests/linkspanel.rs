@@ -2058,6 +2058,93 @@ fn a_relink_lets_a_placed_document_in_a_symbol_out_of_a_clip_turned_off() {
     }
 }
 
+/// Puts object `id`, alone, into `groups` groups, one inside the other.
+fn group_alone(s: &mut Session, id: NodeId, groups: usize) {
+    let mut art = id;
+    for _ in 0..groups {
+        run(s, "select.set", json!({"ids": [art.0]}));
+        run(s, "object.group", json!({}));
+        art = s.doc().unwrap().doc.parent_of(art).unwrap();
+    }
+}
+
+/// Clip to Bounding Box's clip group holds the picture through any number of the user's groups that hold just it:
+/// Clip off lets it out, a Fill places it in the clip's rectangle, and a relink gives it no second clip. That holds
+/// in the layers and in a symbol, also when the file has a clipping path of its own, and the groups stay.
+#[test]
+fn a_clip_is_found_through_the_groups_around_its_picture() {
+    let plain_groups = |art: &vectorcraft_doc::Node| {
+        let mut plain = 0;
+        art.walk(&mut |n: &vectorcraft_doc::Node| plain += usize::from(matches!(n.kind, NodeKind::Group { clip: false, .. })));
+        plain
+    };
+    for (groups, nested, dcs) in [1, 2, 3].into_iter().flat_map(|g| [(g, false, false), (g, true, false), (g, false, true), (g, true, true)]) {
+        let case = format!("{groups} groups, nested {nested}, a DCS file {dcs}");
+        let (mut s, id, d) = squeezed("clip-through-groups");
+        write(&d.file("wide.png"), &png(900, 300, BLUE));
+        write(&d.file("tall.png"), &png(300, 900, RED));
+        write(&d.file("pic.eps"), &dcs_file());
+        apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+        let (outer, rect) = (clip_group_of(&s, id), corners(clips_around(&s, id).0.bounds().unwrap()));
+        // The file's own clip group, inside Clip to Bounding Box's, goes into the groups with the picture.
+        let mut held = id;
+        if dcs {
+            run(&mut s, "links.relink", json!({"ids": [id.0], "path": d.file("pic.eps")}));
+            held = clip_group_of(&s, id);
+            assert_ne!(held, outer, "{case}");
+        }
+        group_alone(&mut s, held, groups);
+        let files = usize::from(dcs);
+        if nested {
+            run(&mut s, "symbol.new", json!({"name": "Grouped", "ids": [outer.0]}));
+            let inner = linked_in_symbol(&s);
+            let clips =
+                |s: &Session| symbol_clips(s, "Grouped", inner).into_iter().map(|(p, ours)| (corners(p.bounds().unwrap()), ours)).collect::<Vec<_>>();
+            let plain = |s: &Session| plain_groups(&s.doc().unwrap().doc.symbols.iter().find(|y| y.name == "Grouped").unwrap().art);
+            let (before, were) = (clips(&s), plain(&s));
+            assert_eq!(before.iter().filter(|(_, ours)| *ours).count(), 1, "{case}");
+            if !dcs {
+                for file in ["wide.png", "tall.png"] {
+                    run(&mut s, "links.relink", json!({"ids": [inner.0], "path": d.file(file)}));
+                    assert_eq!(clips(&s), before, "{case}: {file} fills the one clip");
+                }
+            }
+            run(&mut s, "links.placementOptions", json!({"ids": [inner.0], "clip": false}));
+            let again = if dcs { "pic.eps" } else { "wide.png" };
+            run(&mut s, "links.relink", json!({"ids": [inner.0], "path": d.file(again)}));
+            let left = clips(&s);
+            assert_eq!((left.len(), left.iter().any(|(_, ours)| *ours)), (files, false), "{case}: only the file's clip is left");
+            assert_eq!(plain(&s), were, "{case}: the user's groups stay");
+        } else {
+            if !dcs {
+                for file in ["wide.png", "tall.png"] {
+                    run(&mut s, "links.relink", json!({"ids": [id.0], "path": d.file(file)}));
+                    let doc = &s.doc().unwrap().doc;
+                    let clip = doc.node(outer).unwrap().clipping_path().unwrap();
+                    assert_eq!(corners(clip.path_data().unwrap().bounds().unwrap()), rect, "{case}: {file} fills the one clip");
+                    let b = bounds(&s, id);
+                    assert!(b.x0 <= rect[0] + 1e-6 && b.y0 <= rect[1] + 1e-6 && b.x1 >= rect[2] - 1e-6 && b.y1 >= rect[3] - 1e-6, "{case}: {b:?}");
+                    assert!((b.width() - (rect[2] - rect[0])).abs() < 1e-6 || (b.height() - (rect[3] - rect[1])).abs() < 1e-6, "{case}: {b:?}");
+                }
+            }
+            let (r, _) = apply(&mut s, id, json!({"clip": false}));
+            assert_eq!(r["applied"], json!([id.0]), "{case}");
+            let doc = &s.doc().unwrap().doc;
+            assert!(doc.node(outer).is_none(), "{case}: let out");
+            let (mut at, mut clips, mut plain) = (id, 0, 0);
+            while let Some(p) = doc.parent_of(at) {
+                match doc.node(p).unwrap().kind {
+                    NodeKind::Group { clip: true, .. } => clips += 1,
+                    NodeKind::Group { .. } => plain += 1,
+                    _ => {}
+                }
+                at = p;
+            }
+            assert_eq!((clips, plain), (files, groups), "{case}: the file's clip and the user's groups stay");
+        }
+    }
+}
+
 /// Options that clip a picture again once it and its clip group were sheared put a second clip group inside the
 /// slanted one. Turning Clip off lets the picture out of both, in the layers and in a symbol.
 #[test]
@@ -2067,6 +2154,8 @@ fn clip_off_lets_go_of_every_clip_around_a_sheared_picture() {
         ("fill", true, "nothing"),
         ("fill", false, "group"),
         ("fill", true, "group"),
+        ("fill", false, "two groups"),
+        ("fill", true, "two groups"),
         ("fill", false, "mask"),
         ("fill", true, "mask"),
         ("fileDimensions", false, "nothing"),
@@ -2082,11 +2171,9 @@ fn clip_off_lets_go_of_every_clip_around_a_sheared_picture() {
         run(&mut s, "object.shear", json!({"angle": 20}));
         apply(&mut s, id, json!({"preserve": preserve}));
         let stays = usize::from(between == "mask");
-        if between != "nothing" {
-            let inner = clip_group_of(&s, id);
-            run(&mut s, "select.set", json!({"ids": [inner.0]}));
-            run(&mut s, "object.group", json!({}));
-        }
+        let groups = ["nothing", "group", "two groups"].iter().position(|b| *b == between).unwrap_or(1);
+        let inner = clip_group_of(&s, id);
+        group_alone(&mut s, inner, groups);
         if between == "mask" {
             // The user's group becomes a clip group of the user's ellipse.
             let group = s.doc().unwrap().doc.parent_of(clip_group_of(&s, id)).unwrap();
@@ -2117,7 +2204,7 @@ fn clip_off_lets_go_of_every_clip_around_a_sheared_picture() {
             apply(&mut s, id, json!({"clip": false}));
             let doc = &s.doc().unwrap().doc;
             let mut around = doc.node(doc.parent_of(id).unwrap()).unwrap();
-            if between != "nothing" {
+            for _ in 0..groups {
                 let clips = matches!(around.kind, NodeKind::Group { clip: true, .. });
                 assert!(matches!(around.kind, NodeKind::Group { .. }) && clips == (between == "mask"), "{case}: the user's group stays");
                 around = doc.node(doc.parent_of(around.id).unwrap()).unwrap();

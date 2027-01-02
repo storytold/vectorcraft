@@ -3046,6 +3046,21 @@ enum ClipTo {
     Off,
 }
 
+impl ClipTo {
+    /// This for an object that Clip to Bounding Box's own clip group already keeps in `frame`, directly or through
+    /// groups that hold just the object; `around` is that of the clip groups around the group holding it. A placement
+    /// with that very shape leaves the clip where it is, as [`clip_image_to`] does in the layers.
+    fn within(self, frame: Option<&PathData>, around: Option<&PathData>) -> Self {
+        let there = |rect: Option<&PathData>, placement: &PathData| rect.is_some_and(|r| same_rectangle(r, placement));
+        match self {
+            ClipTo::Path(placement) if there(frame, &placement) => ClipTo::Keep,
+            ClipTo::Both { file, placement } if there(around, &placement) => file.map_or(ClipTo::Off, ClipTo::File),
+            ClipTo::BothInside { file, placement } if there(frame, &placement) => ClipTo::Nest(file),
+            clip => clip,
+        }
+    }
+}
+
 /// The clipping path, with its fill rule, of the clip group holding just object `id` of `d`, when
 /// one holds it.
 fn clip_path_of(d: &Document, id: NodeId) -> Option<(&PathData, FillRule)> {
@@ -3284,9 +3299,9 @@ impl Nested<'_> {
                 let art = clip_path.is_none_or(|(k, _)| i != k);
                 if !(nested && (self.pick)(c)) {
                     let mut new = Arc::clone(c);
-                    self.frame = own.clone().filter(|_| art);
-                    // Through a plain group too, to such a clip group in it, as [`placement_clip_shaped`] has it.
-                    self.held = art && (loose || outer && is_placement_clip(c));
+                    // Through each group that holds just the object, as [`placement_clip_shaped`] has it.
+                    self.frame = frame.clone().filter(|_| art);
+                    self.held = art && (loose || outer);
                     let around = self.update(&mut new, nested);
                     self.held = false;
                     let asked = std::mem::take(&mut self.let_go);
@@ -3312,6 +3327,7 @@ impl Nested<'_> {
                     _ => None,
                 });
                 let (new, clip) = (self.make)(c, held, frame.as_ref().filter(|_| art));
+                let clip = if art { clip.within(frame.as_ref(), rects[1]) } else { clip };
                 let leaves = self.lets_go && art && (loose || outer) && clip_off(&new);
                 let mut new = Arc::new(new);
                 let _ = self.update(&mut new, true);
@@ -3797,9 +3813,9 @@ fn rect_frame(path: &craft_geom::PathData, near: Affine) -> Option<Clip> {
 
 /// The clip group Clip to Bounding Box made around just image (or placed document) `id` of `d`
 /// (marked [`placement_clip`](vectorcraft_doc::NodeExtras::placement_clip)), its clipping path
-/// while that is still a rectangle, and the art it holds: the object, or the group a DCS file's
-/// clipping path draws it through inside it ([`ClipTo::Nest`], [`ClipTo::Both`]; a plain group
-/// once the file lacks that path).
+/// while that is still a rectangle, and the art it holds: the object, or the outermost of the groups
+/// around just the object inside it: the one a DCS file's clipping path draws it through
+/// ([`ClipTo::Nest`], [`ClipTo::Both`]; a plain group once the file lacks that path), and the user's.
 fn own_placement_clip(d: &Document, id: NodeId) -> Option<(NodeId, NodeId, NodeId)> {
     placement_clip_shaped(d, id, |path| rect_frame(path, Affine::IDENTITY).is_some())
 }
@@ -3817,15 +3833,22 @@ fn placement_clip_shaped(d: &Document, id: NodeId, shape: impl Fn(&PathData) -> 
         let NodeKind::Path { path, .. } = &d.node(c)?.kind else { return None };
         (d.node(group)?.extras().placement_clip && shape(path)).then_some((group, c))
     };
-    if let Some((group, c)) = ours(id) {
-        return Some((group, c, id));
+    let mut art = id;
+    loop {
+        if let Some((group, c)) = ours(art) {
+            return Some((group, c, art));
+        }
+        art = d.parent_of(art).filter(|g| d.node(*g).is_some_and(|n| holds_just(n, art)))?;
     }
-    let plain = d.parent_of(id).filter(|g| match d.node(*g).map(|n| &n.kind) {
-        Some(NodeKind::Group { children, clip: false }) => matches!(&children[..], [o] if o.id == id),
+}
+
+/// Whether group `g` holds just `art`, or `art` and the clipping path it is drawn through.
+fn holds_just(g: &Node, art: NodeId) -> bool {
+    match &g.kind {
+        NodeKind::Group { children, clip: false } => matches!(&children[..], [o] if o.id == art),
+        NodeKind::Group { children, clip: true } => lone_clip(children).is_some_and(|(_, _, o)| o.id == art),
         _ => false,
-    });
-    let inner = plain.or_else(|| own_clip(d, id).map(|(g, _)| g))?;
-    ours(inner).map(|(group, c)| (group, c, inner))
+    }
 }
 
 /// The rectangle Clip to Bounding Box keeps image (or placed document) `id` of `d` in (see

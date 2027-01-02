@@ -25108,7 +25108,7 @@ stretched or sheared image back in proportion, `fileDimensions` puts it at its f
 `transforms` move nothing. Embedded images and objects outside the layers (in symbols, patterns or opacity masks) keep
 their place and clip until they are relinked (also with `preserve`, which sets only the place) or updated, and images changed by Perspective Distort or Free Distort keep
 their corners then too. Art
-the clip group already holds is placed in its rectangle (`transforms` keeps it where it is), and with `clip: false` it leaves the group, which goes (the art is selected in its place), or stays as a plain group when
+the clip group already holds, also through groups of the user's that hold just it, is placed in its rectangle (`transforms` keeps it where it is), and with `clip: false` it leaves the group, which goes (the art is selected in its place), or stays as a plain group when
 it has more than the clip (an opacity, a name…) or an export asset, saved selection or variable names it; a clip group the user made is
 never reshaped or taken away: the art gets its own inside it, also when the two have the same rectangle. So is one that `clip` made in a document
 saved by an earlier version, which didn't mark its clip groups: `clip: false` leaves the art cropped by it, and Release Clipping Mask takes it away. Options set as they were, with nothing to move, change nothing (no undo step). It returns
