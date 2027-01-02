@@ -139,7 +139,8 @@ fn import_leaves(m: &[u8]) -> impl Iterator<Item = (usize, String)> + '_ {
     let tree = move |at: usize| {
         let (mut from, end) = (at + "use".len(), statement_end(m, at));
         let mut tree = String::new();
-        for word in words(m, b"as", from, end) {
+        // `r#as` is the name of a module or an item.
+        for word in words(m, b"as", from, end).into_iter().filter(|&word| !m[..word].ends_with(b"r#")) {
             tree += &norm(&m[from..word]);
             tree += " as ";
             from = word + "as".len();
@@ -525,10 +526,15 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     /// A rename in a list of imports belongs to its own entry.
     #[test]
     fn each_import_keeps_its_own_name() {
-        let imports = scoped_imports(&mask("use super::b::{canvascreate, make\n    as r#create, r#type::{self as kind}};"));
+        let imports = scoped_imports(&mask(
+            "use super::b::{canvascreate, make\n    as r#create, r#type::{self as kind}};\nuse super::r#as::{create, make as r#as};",
+        ));
         let mut paths: Vec<&str> = imports.iter().map(|(_, path)| path.as_str()).collect();
         paths.sort_unstable();
-        assert_eq!(paths, ["super::b::canvascreate", "super::b::make as create", "super::b::type::self as kind"]);
+        assert_eq!(
+            paths,
+            ["super::as::create", "super::as::make as as", "super::b::canvascreate", "super::b::make as create", "super::b::type::self as kind"]
+        );
     }
 
     /// A command in a module with a block uses the function of that module, and not the one of the file around it.

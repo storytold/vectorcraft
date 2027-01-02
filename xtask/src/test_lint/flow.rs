@@ -85,11 +85,12 @@ pub(super) fn callables(m: &[u8]) -> Vec<Callable> {
     functions.chain(closures).collect()
 }
 
-/// The name that the `let` at `at` gives its whole value, and the value.
+/// The name that the `let` at `at` gives its whole value, without the `r#` of a raw one, and the value.
 pub(super) fn plain_let(m: &[u8], at: usize) -> Option<(String, Span)> {
     let equals = let_pattern_end(m, at + "let".len());
     let pattern = m.get(at + "let".len()..equals).filter(|_| m.get(equals) == Some(&b'='))?.trim_ascii();
     let pattern = pattern.strip_prefix(b"mut ").unwrap_or(pattern).trim_ascii_start();
+    let pattern = pattern.strip_prefix(b"r#").unwrap_or(pattern);
     let name = pattern.iter().take_while(|&&c| name_byte(c)).count();
     let rest = pattern[name..].trim_ascii_start();
     let typed = rest.first() == Some(&b':') && rest.get(1) != Some(&b':');
@@ -744,13 +745,13 @@ pub(super) fn binding(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Opt
 pub(super) fn writes<'a>(m: &'a [u8], all: &'a [Callable], name: &'a str, (from, pos): Span) -> impl Iterator<Item = Span> + 'a {
     words(m, name.as_bytes(), from, pos).into_iter().filter_map(move |at| {
         let equals = skip_ws(m, at + name.len());
-        let head = m[..at].trim_ascii_end();
+        let head = before_name(m, at);
         // `last *= 2` too.
         let gets = is_assignment(m, equals) || COMPOUND.iter().any(|op| m[equals..].starts_with(op.as_bytes()));
         // At the start of a statement, or as the whole body of a `match` arm or a closure.
         let starts = head.ends_with(b"=>") || head.last().is_some_and(|c| matches!(c, b';' | b'{' | b'}' | b'|'));
         let plain = (gets && starts).then_some(equals);
-        let equals = plain.or_else(|| destructured(m, (at, at + name.len()))).filter(|&equals| equals < pos)?;
+        let equals = plain.or_else(|| destructured(m, (head.len(), at + name.len()))).filter(|&equals| equals < pos)?;
         // `Some(mut id) => id = "b"` gives a value to the `id` of the arm, not to the one around the `match`, and in
         // `let id = { id = "b"; "c" };` it goes to an older `id`.
         let is_own = binder(m, all, name, at).is_some_and(|(own, _)| own == from) && changes(m, all, at, pos);
@@ -762,7 +763,7 @@ pub(super) fn writes<'a>(m: &'a [u8], all: &'a [Callable], name: &'a str, (from,
 /// change the value.
 pub(super) fn lent<'a>(m: &'a [u8], all: &'a [Callable], name: &'a str, (from, pos): Span) -> impl Iterator<Item = usize> + 'a {
     words(m, name.as_bytes(), from, pos).into_iter().filter(move |&at| {
-        let mut head = m[..at].trim_ascii_end();
+        let mut head = before_name(m, at);
         while let Some(before) = head.strip_suffix(b"(") {
             head = before.trim_ascii_end();
         }

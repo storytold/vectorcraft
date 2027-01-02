@@ -22,7 +22,7 @@
 
 use super::flow::{Span, arguments, receiver};
 use super::loops::{constant, goes_on, loops, shipped};
-use super::{File, Hit, Rule, calls_at, contains, enclosing_open, find_all, is_ident, matching, norm, norm_words, statement_end, words};
+use super::{File, Hit, Rule, calls_at, contains, enclosing_open, find_all, is_ident, matching, name_byte, norm, norm_words, statement_end, words};
 
 pub(super) const SEARCHES: &[&str] = &["any", "all", "find", "find_map", "position", "rposition"];
 
@@ -136,7 +136,7 @@ fn counts_turns(m: &[u8], (mut at, mut end): Span) -> bool {
         }
         if let Some(other) = m[..open].strip_suffix(b".min") {
             // `8` of `0..8`, and not the `0` of `window.0`.
-            let from = other.len() - other.iter().rev().take_while(|&&c| is_ident(c) || matches!(c, b':' | b'.')).count();
+            let from = other.len() - other.iter().rev().take_while(|&&c| name_byte(c) || matches!(c, b':' | b'.')).count();
             let name = (from..other.len()).rfind(|&i| other[i..].starts_with(b"..")).map_or(from, |range| range + "..".len());
             if is_fixed(&other[name..]) {
                 return false;
@@ -218,6 +218,7 @@ mod tests {
             "for i in items {\n    if !sheet.rows.iter().take(1).flat_map(|_| sheet.rows.iter()).any(|r| r.name == i.name) {\n        sheet.rows.push(i.row());\n    }\n}",
             "for i in items {\n    if !out.iter().take(1).flat_map(|_| 0..out.len()).any(|j| out[j].name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(1).flat_map(|_| (0..n.min(out.len() - 1)).rev()).any(|j| out[j].name == i.name) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().take(1).flat_map(|_| 0..é8.min(out.len())).any(|j| out[j].name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(1).flat_map(|_| kept.iter().take(out.len())).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             // A name compared without its case, and a loop that empties another list.
             "let mut paper: Vec<(i64, Def)> = vec![];\nfor i in items.iter().filter(|i| i.shown) {\n    let Some(name) = i.label() else { continue };\n    if !paper.iter().any(|(_, l)| l.name.eq_ignore_ascii_case(name)) {\n        paper.push((i.at, Def { name: name.to_string() }));\n    }\n}",

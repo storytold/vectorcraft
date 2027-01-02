@@ -14,10 +14,11 @@
 use super::command_params::literal;
 use super::flow::{Callable, Source, Span, arguments, bare, callables, receiver, source, unborrowed};
 use super::loops::{checked_open, shipped};
+use super::name_scopes::binders;
 use super::types::{after_attributes, plain_name};
 use super::{
-    File, Hit, Rule, arm_end, calls_at, cfg_expr_value, cfgs_at, contains, enclosing_open, find, matching, name_byte, skip_turbofish, skip_ws,
-    split_args, statement_start, unescape, words,
+    File, Hit, Rule, arm_end, before_name, calls_at, cfg_expr_value, cfgs_at, contains, enclosing_open, find, matching, name_byte, skip_turbofish,
+    skip_ws, split_args, statement_start, turbofish_head, unescape, words,
 };
 
 /// The methods that give the text of a path.
@@ -43,9 +44,9 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         let (from, to) = receiver(m, at);
         let mut text = (from, to);
         if !of_path(m, text) {
-            let name = from + m[from..to].iter().take_while(|&&c| name_byte(c)).count();
-            let Some(Source::Let(value)) = source(m, &all, &String::from_utf8_lossy(&m[from..name]), at) else { continue };
-            let Some(part) = part_of(m, value, (name, to)) else { continue };
+            let (start, end) = plain_name(m, from);
+            let Some(Source::Let(value)) = source(m, &all, &String::from_utf8_lossy(&m[start..end]), at) else { continue };
+            let Some(part) = part_of(m, &all, value, value, (end, to)) else { continue };
             text = in_block(m, &all, value, part);
         }
         if !of_path(m, text) || on_windows(file, m, at) {
@@ -75,8 +76,9 @@ fn to_slashes(file: &File, args: &[Span]) -> bool {
 /// The part of the value of a local that `rest`, the code after the name of the local, reads: the element of a
 /// tuple for `.1`, or what a struct gives its field for `.text`, also when the tuple or the struct is the value of a
 /// block. It is the whole value for a method call, for an element of a value that is not written as a tuple, and for a
-/// field of a value without braces, as `Link::new(text)`. `None` is a field that the value does not show.
-fn part_of(m: &[u8], mut value: Span, mut rest: Span) -> Option<Span> {
+/// field of a value without braces, as `Link::new(text)`. `None` is a field that the value does not show. `whole` is the
+/// code around `value` whose locals a field can read.
+fn part_of(m: &[u8], all: &[Callable], whole: Span, mut value: Span, mut rest: Span) -> Option<Span> {
     loop {
         let dot = skip_ws(m, rest.0);
         if dot >= rest.1 || m[dot] != b'.' {
@@ -96,11 +98,8 @@ fn part_of(m: &[u8], mut value: Span, mut rest: Span) -> Option<Span> {
             let Some(open) = m[from..to].iter().position(|&c| c == b'{').map(|open| from + open) else { return Some(value) };
             if matching(m, open)? + 1 != to || !is_struct_path(&m[from..open]) {
                 // The struct is in a branch, as in `if a { Link { text: … } } else { … }`.
-                let given = |at: usize| {
-                    let colon = skip_ws(m, at + name.len());
-                    (m.get(colon) == Some(&b':') && m.get(colon + 1) != Some(&b':')).then(|| (colon + 1, arm_end(m, colon + 1)))
-                };
-                return words(m, name, from, to).into_iter().filter_map(given).find(|&field| of_path(m, field));
+                let given = |at: usize| field_at(m, (at, at + name.len()));
+                return words(m, name, from, to).into_iter().filter_map(given).find(|&field| of_path(m, in_block(m, all, whole, field)));
             }
             value = split_args(m, open + 1, to - 1).into_iter().find_map(|(from, to)| {
                 let (start, end) = plain_name(m, after_attributes(m, from, to));
@@ -114,6 +113,22 @@ fn part_of(m: &[u8], mut value: Span, mut rest: Span) -> Option<Span> {
     }
 }
 
+/// What a struct gives its field with the name at `name`: the code after the `:`, or the name itself in `Link { text }`.
+/// `None` for a name that is no field, and for one in the pattern of a `let`.
+fn field_at(m: &[u8], name: Span) -> Option<Span> {
+    let (at, end) = name;
+    let next = skip_ws(m, end);
+    if m.get(next) == Some(&b':') {
+        return (m.get(next + 1) != Some(&b':')).then(|| (next + 1, arm_end(m, next + 1)));
+    }
+    let is_entry = matches!(before_name(m, at).last(), Some(b'{' | b',' | b']')) && matches!(m.get(next), Some(b',' | b'}'));
+    let open = enclosing_open(m, at).filter(|&open| is_entry && m[open] == b'{')?;
+    // `Link { text }`, and not the block of `if own { text }`.
+    let head = turbofish_head(m[..open].trim_ascii_end());
+    let start = head.len() - head.iter().rev().take_while(|&&c| name_byte(c)).count();
+    (head.get(start).is_some_and(u8::is_ascii_uppercase) && !binders(m).let_declares(&m[at..end], at)).then_some(name)
+}
+
 /// The value that `part` of `value` has: what it reads of the local that it starts with ([`part_of`]), when a block in
 /// `value` binds that.
 fn in_block(m: &[u8], all: &[Callable], value: Span, mut part: Span) -> Span {
@@ -125,7 +140,7 @@ fn in_block(m: &[u8], all: &[Callable], value: Span, mut part: Span) -> Span {
         }
         let local = source(m, all, &String::from_utf8_lossy(&m[start..end]), start);
         let Some(Source::Let(own)) = local.filter(|own| matches!(own, Source::Let(own) if value.0 <= own.0 && own.1 <= start)) else { break };
-        let Some(read) = part_of(m, own, (end, to)) else { break };
+        let Some(read) = part_of(m, all, value, own, (end, to)) else { break };
         part = read;
     }
     part
@@ -287,6 +302,15 @@ mod tests {
             r#"    let pair = { let raw = dir.to_string_lossy(); let own = raw.trim(); (own.to_owned(), 0) }; pair.0.replace('\\', "/")"#,
             r#"    let pair = { let raw = (1, dir.to_string_lossy()); (raw.1, 0) }; pair.0.replace('\\', "/")"#,
             r#"    let link = { let text = dir.to_string_lossy(); Link { id: 1, text } }; link.text.replace('\\', "/")"#,
+            // The struct with that local is in a branch.
+            r#"    let link = { let text = dir.to_string_lossy().into_owned(); if own { Link { text } } else { Link { text: String::new() } } }; link.text.replace('\\', "/")"#,
+            r#"    let link = { let text = dir.to_string_lossy(); if own { none() } else { Link { id: 1, text: text } } }; link.text.replace('\\', "/")"#,
+            r#"    let link = if own { let text = dir.to_string_lossy(); Link { #[cfg(unix)] text, id: 1 } } else { none() }; link.text.replace('\\', "/")"#,
+            r#"    let link = { let raw = dir.to_string_lossy(); let one = match kind { 1 => Link { text: raw }, _ => none() }; (one.text, 0) }; link.0.replace('\\', "/")"#,
+            // The local has a raw name.
+            r##"    let r#type = dir.to_string_lossy(); r#type.replace('\\', "/")"##,
+            r##"    let link = { let r#type = dir.to_string_lossy(); Link { r#type } }; link.r#type.replace('\\', "/")"##,
+            r##"    let link = { let mut r#type: Text = dir.to_string_lossy(); if own { Link { r#type } } else { none() } }; link.r#type.replace('\\', "/")"##,
             r#"    let link = Link::new(dir.to_string_lossy()); link.text.replace('\\', "/")"#,
             r#"    let parts = split(dir.to_string_lossy()); parts.1.replace('\\', "/")"#,
             r#"    let text = if let Some(text) = dir.to_str() { text } else { "" }; text.trim().replace('\\', "/")"#,
@@ -325,6 +349,15 @@ mod tests {
             r#"    let pair = { let raw = (dir.to_string_lossy(), r"a\b"); (raw.1, 0) }; pair.0.replace('\\', "/")"#,
             r#"    let pair = { let raw = dir.to_string_lossy(); let own = r"a\b"; (raw, own) }; pair.1.replace('\\', "/")"#,
             r#"    let link = if own { Link { text: a, dir: dir.to_string_lossy() } } else { none() }; link.text.replace('\\', "/")"#,
+            // A branch reads the nearest local, and a pattern or a block gives the field nothing.
+            r#"    let link = { let text = dir.to_string_lossy(); if own { let text = name(); Link { text } } else { none() } }; link.text.replace('\\', "/")"#,
+            r#"    let link = { let text = dir.to_string_lossy(); if own { Link { text: name(), dir: text } } else { none() } }; link.text.replace('\\', "/")"#,
+            r#"    let link = { let text = dir.to_string_lossy(); if let Kind { text } = kind { Link { id: text } } else { none() } }; link.text.replace('\\', "/")"#,
+            r#"    let link = { let text = dir.to_string_lossy(); match kind { Kind { text } => Link { id: text }, _ => none() } }; link.text.replace('\\', "/")"#,
+            r#"    let link = { let text = dir.to_string_lossy(); if own { text } else { none() } }; link.text.replace('\\', "/")"#,
+            // A local with a raw name gets another value.
+            r##"    let mut r#type = dir.to_string_lossy(); r#type = name(); r#type.replace('\\', "/")"##,
+            r##"    let mut r#type = dir.to_string_lossy(); (r#type, id) = name(); r#type.replace('\\', "/")"##,
             r#"    let text = if dir.to_str().is_some() { r"a\b" } else { r"c\d" }; text.replace('\\', "/")"#,
             r#"    let text = match dir { d if d.to_str().is_some() => r"a\b", _ => r"c\d" }; text.replace('\\', "/")"#,
             r#"    link.href.replace('\\', "/")"#,
