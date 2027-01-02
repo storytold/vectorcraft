@@ -591,7 +591,7 @@ pub struct UndoGroup {
     /// What tells the group from a later one in the same document.
     pub(crate) id: Arc<()>,
     /// A scope ([`Session::begin_undo_scope`]) or a command opened it for its own edits. A cancel of it leaves the last
-    /// color and the recent colors of a batch as they are.
+    /// color and the recent colors as they are.
     pub(crate) own_step: bool,
     /// The new-art paints from before the group's first command.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
@@ -731,9 +731,6 @@ pub(crate) struct BatchStash {
     /// The current step started in a document with an open undo group, whose cancel takes back the paints that the step
     /// applies ([`crate::cmd::paint::groups_paints`]).
     pub(crate) step_in_group: bool,
-    /// The last color, the last gradient, the recent colors and the paint that waits for them, without the paints of the
-    /// open undo groups. A canceled group puts it back. `None` while no group is open.
-    pub(crate) paints_outside_groups: Option<crate::cmd::paint::PaintMemory>,
 }
 
 impl BatchStash {
@@ -767,7 +764,6 @@ impl BatchStash {
             self.journal = step.journal;
         }
         self.canceled_groups.extend(step.canceled_groups);
-        self.paints_outside_groups = step.paints_outside_groups;
     }
 
     /// Whether canceling the undo group `id` put back the selection from before it. `None` when no step canceled the

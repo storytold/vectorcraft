@@ -770,6 +770,7 @@ pub(crate) struct Saved {
     last_solid: vectorcraft_color::Color,
     last_gradient: vectorcraft_color::GradientPaint,
     recent_colors: Vec<vectorcraft_color::Color>,
+    paints_outside_groups: Option<super::paint::PaintMemory>,
     recent_urls: Vec<String>,
     global_edit_options: super::globaledit::Options,
     select_similar: &'static str,
@@ -801,6 +802,7 @@ impl Saved {
             last_solid: s.last_solid,
             last_gradient: s.last_gradient.clone(),
             recent_colors: s.recent_colors.clone(),
+            paints_outside_groups: s.paints_outside_groups.clone(),
             recent_urls: s.recent_urls.clone(),
             global_edit_options: s.global_edit_options.clone(),
             select_similar: s.select_similar,
@@ -837,7 +839,7 @@ impl Saved {
         s.select_similar = self.select_similar;
         s.envelope_defaults = self.envelope_defaults;
         s.repeater_last = self.repeater_last;
-        s.pending_paint = None;
+        s.put_back_waiting_paint((None, self.paints_outside_groups));
     }
 }
 

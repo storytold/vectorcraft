@@ -329,14 +329,15 @@ fn a_group_left_open_by_a_batch_keeps_the_parts_of_its_name() {
 }
 
 /// The last color and the newest recent color are those from before a canceled group, and the group's color is not among
-/// the recent ones. A group that changed only the paint for new art has nothing to take back and keeps its color. A
-/// playback of the journal gives the same ones.
+/// the recent ones, whether the color and the cancel are steps of a batch or not. A group that changed only the paint for
+/// new art has nothing to take back and keeps its color. A playback of the journal gives the same ones.
 #[test]
 fn a_cancel_keeps_the_color_applied_before_the_group() {
     let [red, blue, green] = ["#ff0000", "#0000ff", "#00ff00"];
     let activate = |index: usize| step("document.activate", json!({"index": index}));
     let new = step("file.new", json!({"width": 200, "height": 100}));
     let two = [rect_step(10), new, rect_step(20), activate(0)];
+    let opened = [rect_step(10), fill(red), begin(), two[1].clone(), rect_step(20)];
     let moved = batch(&[fill(red), begin(), fill(blue), activate(1), move_by(5), cancel()]);
     let colored = batch(&[begin(), fill(blue), activate(1), fill(red), cancel()]);
     let second = played(&two[..3]).doc().unwrap().selection.objects[0];
@@ -360,6 +361,10 @@ fn a_cancel_keeps_the_color_applied_before_the_group() {
         ("isolation ended after a color in the group", [&group[..], &isolated].concat(), red, blue),
         ("only the paint for new art in the group", vec![rect_step(10), batch(&[fill(red), none, begin(), fill(blue), cancel()])], blue, red),
         ("a group begun before the batch", vec![rect_step(10), fill(red), begin(), batch(&[fill(blue), cancel()])], red, blue),
+        ("a color in the group before the batch", vec![rect_step(10), fill(red), begin(), fill(blue), batch(&[rect_step(50), cancel()])], red, blue),
+        ("a cancel after the batch", vec![rect_step(10), batch(&[fill(red), begin(), fill(blue)]), cancel()], red, blue),
+        ("no batch", vec![rect_step(10), fill(red), begin(), fill(blue), cancel()], red, blue),
+        ("a color in a document opened while the group is open", [&opened[..], &[fill(blue), cancel()]].concat(), red, blue),
         (
             "the second of two groups",
             vec![rect_step(10), batch(&[fill(red), begin(), fill(blue), end(), begin(), fill(green), cancel()])],
@@ -378,6 +383,30 @@ fn a_cancel_keeps_the_color_applied_before_the_group() {
             assert_eq!((s.last_solid.to_hex().as_str(), recent[0].as_str()), (newest, newest), "{name}, {when}");
             assert!(!recent.iter().any(|color| color == absent), "{name}, {when}: {recent:?}");
         }
+    }
+}
+
+/// A cancel also takes back the color that an `action.batch` step of the group remembered as it ended.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_cancel_takes_back_the_color_of_an_action_batch_in_the_group() {
+    let [red, blue] = ["#ff0000", "#0000ff"];
+    let set = step("dataset.new", json!({"name": "One"}));
+    let action = step("action.batch", json!({"source": "datasets", "commands": [select_first(), fill(blue)]}));
+    for (name, commands) in [
+        ("in a batch", vec![batch(&[fill(red), begin(), action.clone(), cancel()])]),
+        ("after the batch", vec![batch(&[fill(red), begin(), action.clone()]), cancel()]),
+        ("without an outer batch", vec![fill(red), begin(), action, cancel()]),
+    ] {
+        let mut s = played(&[rect_step(10), set.clone()]);
+        let canceled = commands.len() - 1;
+        play(&mut s, &commands[..canceled]);
+        if canceled > 0 {
+            assert_eq!(s.last_solid.to_hex(), blue, "{name}: the action applied its color");
+        }
+        play(&mut s, &commands[canceled..]);
+        let recent: Vec<String> = s.recent_colors.iter().map(|color| color.to_hex()).collect();
+        assert_eq!((s.last_solid.to_hex().as_str(), recent), (red, vec![red.to_string()]), "{name}");
     }
 }
 

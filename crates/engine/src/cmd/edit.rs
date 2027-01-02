@@ -195,7 +195,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "End Undo Group",
             [],
             None,
-            "{cancel?: bool} close the undo group: its edits stay one undo step or, with `cancel`, are undone and the prior Redo steps return; a cancel in or after a command.batch keeps the batch's edits from before the group began; a preview, or a step of a command.batch that runs as a preview, cannot close one",
+            "{cancel?: bool} close the undo group: its edits stay one undo step or, with `cancel`, are undone and the prior Redo steps return, and when it had edits the last color, the last gradient and the recent colors are then those applied outside the group; a cancel in or after a command.batch keeps the batch's edits from before the group began; a preview, or a step of a command.batch that runs as a preview, cannot close one",
             always,
             undo_group_end
         ),

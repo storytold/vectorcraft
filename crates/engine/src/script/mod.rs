@@ -321,6 +321,7 @@ struct World {
     last_gradient: crate::GradientPaint,
     recent_colors: Vec<crate::Color>,
     pending_paint: Option<crate::Paint>,
+    paints_outside_groups: Option<cmd::paint::PaintMemory>,
     choices: Choices,
     journal: Journal,
     /// The Concept to Vector jobs, and the number of the first job made after the run started.
@@ -473,6 +474,7 @@ impl World {
             last_gradient: s.last_gradient.clone(),
             recent_colors: s.recent_colors.clone(),
             pending_paint: s.pending_paint.clone(),
+            paints_outside_groups: s.paints_outside_groups.clone(),
             choices: Choices::of(s),
             journal: s.journal.of_run(),
             concept_jobs: s.concept_jobs_snapshot(),
@@ -502,6 +504,7 @@ impl World {
         swap(&mut self.last_gradient, &mut s.last_gradient);
         swap(&mut self.recent_colors, &mut s.recent_colors);
         swap(&mut self.pending_paint, &mut s.pending_paint);
+        swap(&mut self.paints_outside_groups, &mut s.paints_outside_groups);
         self.choices.swap(s);
         swap(&mut self.journal, &mut s.journal);
         s.swap_concept_jobs(&mut self.concept_jobs);
@@ -555,6 +558,7 @@ pub(crate) struct Savepoint {
     last_gradient: crate::GradientPaint,
     recent_colors: Vec<crate::Color>,
     pending_paint: Option<crate::Paint>,
+    paints_outside_groups: Option<cmd::paint::PaintMemory>,
     choices: Choices,
     journal: usize,
     concept_jobs: std::collections::VecDeque<cmd::conceptvector::Job>,
@@ -595,6 +599,7 @@ impl Savepoint {
             last_gradient: s.last_gradient.clone(),
             recent_colors: s.recent_colors.clone(),
             pending_paint: s.pending_paint.clone(),
+            paints_outside_groups: s.paints_outside_groups.clone(),
             choices: Choices::of(s),
             journal: s.journal.len(),
             concept_jobs: s.concept_jobs_snapshot(),
@@ -654,7 +659,7 @@ impl Savepoint {
         s.last_solid = self.last_solid;
         s.last_gradient = self.last_gradient;
         s.recent_colors = self.recent_colors;
-        s.pending_paint = self.pending_paint;
+        s.put_back_waiting_paint((self.pending_paint, self.paints_outside_groups));
         self.choices.put(s);
         s.journal.truncate(self.journal);
         s.restore_concept_jobs(self.concept_jobs);

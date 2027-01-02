@@ -451,7 +451,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         s.explicit_undo_group.clone(),
     );
     let (clipboard_copied, copies, repeater_geometry) = (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard.clone());
-    let remembered = (s.last_solid, s.last_gradient.clone(), s.recent_colors.clone());
+    let remembered = (s.last_solid, s.last_gradient.clone(), s.recent_colors.clone(), s.paints_outside_groups.clone());
     let prefs = SavedPrefs::of(s);
     let repeater_last = s.repeater_last.clone();
     let gradient_marks = s.gradient_marks();
@@ -483,11 +483,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let remembers_each_paint = !s.previewing && (!s.replaying || p[REMEMBERS_EACH_PAINT] == true);
     // An `action.batch` step runs its own batch inside another one, whose stash comes back after it.
     let item_docs = start.iter().filter(|st| s.libraries.opened(st)).map(|st| st.uid).collect();
-    let paints_outside_groups = match &s.batch_stash {
-        Some(outer) => outer.paints_outside_groups.clone(),
-        None => (!s.previewing && start.iter().any(super::super::paint::groups_paints)).then(|| s.paint_memory()),
-    };
-    let outer_stash = s.batch_stash.replace(BatchStash { remembers_each_paint, item_docs, paints_outside_groups, ..BatchStash::of(&start) });
+    s.start_batch_paints();
+    let outer_stash = s.batch_stash.replace(BatchStash { remembers_each_paint, item_docs, ..BatchStash::of(&start) });
     let mut grouped = Vec::new();
     // Recording can be on again when a preview is committed.
     let mut live_steps = (!keep_shape_selection && (s.previewing || s.action_studio_recording())).then(LiveSteps::default);
@@ -549,7 +546,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             s.sync_front_profiles();
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard) = (clipboard_copied, copies, repeater_geometry);
-            (s.last_solid, s.last_gradient, s.recent_colors) = remembered;
+            (s.last_solid, s.last_gradient, s.recent_colors, s.paints_outside_groups) = remembered;
             s.put_back_tool_settings(&replaced_prefs);
             s.repeater_last = repeater_last;
             s.put_gradient_marks(gradient_marks);
@@ -573,11 +570,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     if !s.previewing {
         let discarded = s.replaying && p.get(DISCARDED_PREVIEW) == Some(&Value::Bool(true));
         // The live interaction dropped the preview's paint without adding it to Recent Colors.
-        if discarded {
-            s.pending_paint = None;
-        } else {
-            s.remember_pending_paint();
-        }
+        s.end_batch_paints(discarded);
         // The document whose history a discarded preview puts back: its undo tip keeps the paints it recorded.
         let restored = if discarded { active.and_then(|i| start.get(i)).map(|st| st.uid) } else { None };
         for st in &mut s.docs {
@@ -863,7 +856,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
             s.press_point = press_point;
             (s.caps_lock, s.caps_lock_set) = caps_lock;
             s.restore_concept_jobs(concept_jobs);
-            s.pending_paint = None;
+            s.set_pending_paint(None);
             // A step that ended the preview journaled it as kept.
             if s.journal.len() > journaled {
                 s.journal.truncate(journaled);

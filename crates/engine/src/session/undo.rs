@@ -100,7 +100,8 @@ impl Session {
     /// command's own edits there stay its undo step, and a canceled group keeps them, as the journal
     /// entry that made the document stays. Paints and gradient marks are captured when each group opens.
     pub(super) fn open_undo_groups_in_new_documents(&mut self, open: &[u64]) {
-        let Some(label) = &self.explicit_undo_group else { return };
+        let Some(label) = self.explicit_undo_group.clone() else { return };
+        self.keep_paints_outside_groups();
         let paint = self.paint.clone();
         let gradient_marks = self.gradient_marks();
         for st in &mut self.docs {

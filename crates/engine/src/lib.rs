@@ -316,6 +316,9 @@ pub struct Session {
     pub recent_colors: Vec<Color>,
     /// A paint applied by a live preview: remembered when the interaction commits.
     pub(crate) pending_paint: Option<Paint>,
+    /// The last color, the last gradient, the recent colors and the paint that waits for them, without the paints of the
+    /// open undo groups. A canceled group puts it back. Only used while a group is open.
+    pub(crate) paints_outside_groups: Option<cmd::paint::PaintMemory>,
     /// User Defined and loaded swatch libraries (Window → Swatch Libraries); not saved.
     pub swatch_libraries: cmd::swatchlib::Libraries,
     /// The local folder of material packages, set by the desktop app without loading their images.

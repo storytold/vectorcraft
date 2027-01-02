@@ -3027,30 +3027,6 @@ impl Session {
         Ok(())
     }
 
-    /// Remember the paint a live preview applied (as its interaction is kept).
-    pub(crate) fn remember_pending_paint(&mut self) {
-        if let Some(outside) = self.paints_outside_groups() {
-            outside.remember_pending();
-        }
-        if let Some(p) = self.pending_paint.take() {
-            self.remember_paint_now(&p);
-        }
-    }
-
-    /// The paint that waits for the recent colors, and what the paints outside the open undo groups of a batch left, for
-    /// [`Session::put_back_waiting_paint`].
-    pub(crate) fn waiting_paint(&self) -> (Option<crate::Paint>, Option<cmd::paint::PaintMemory>) {
-        (self.pending_paint.clone(), self.batch_stash.as_ref().and_then(|stash| stash.paints_outside_groups.clone()))
-    }
-
-    /// Puts back what [`Session::waiting_paint`] gave, after commands whose paints are not remembered.
-    pub(crate) fn put_back_waiting_paint(&mut self, (paint, outside_groups): (Option<crate::Paint>, Option<cmd::paint::PaintMemory>)) {
-        self.pending_paint = paint;
-        if let Some(stash) = &mut self.batch_stash {
-            stash.paints_outside_groups = outside_groups;
-        }
-    }
-
     fn restore_preview_appearance_item(&mut self) {
         let changed = self.active_mut().and_then(|st| st.interaction.as_mut()).and_then(|it| it.active_appearance_item.take());
         if let Some(changed) = changed

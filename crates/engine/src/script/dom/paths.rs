@@ -563,11 +563,11 @@ const KEEP_PATHS: &[&str] = &["paint.setFill", "paint.setStroke", "stroke.set", 
 pub(super) fn keeping_paint<T>(h: &super::Host, f: impl FnOnce() -> T) -> T {
     let kept = {
         let s = h.session.borrow();
-        (s.paint.clone(), s.fill_active, s.last_solid, s.last_gradient.clone(), s.recent_colors.clone())
+        (s.paint.clone(), s.fill_active, s.last_solid, s.last_gradient.clone(), s.recent_colors.clone(), s.paints_outside_groups.clone())
     };
     let r = f();
     let mut s = h.session.borrow_mut();
-    (s.paint, s.fill_active, s.last_solid, s.last_gradient, s.recent_colors) = kept;
+    (s.paint, s.fill_active, s.last_solid, s.last_gradient, s.recent_colors, s.paints_outside_groups) = kept;
     r
 }
 
