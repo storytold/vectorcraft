@@ -257,6 +257,12 @@ pub(super) fn paints_characters(t: &TextObject) -> bool {
     t.runs.iter().any(|r| !r.style.fill.is_none() || r.style.has_stroke())
 }
 
+/// Does type `t` of `doc` have color glyphs that are vector art? They draw in their own colors whether or not
+/// their characters have a paint. A glyph that is a bitmap does not count.
+pub(super) fn draws_color_art(doc: &Document, t: &TextObject) -> bool {
+    vectorcraft_text::laid_out(&doc.inline_resolved(t)).glyphs.iter().any(|g| g.colour.is_some())
+}
+
 fn masked(n: &Node) -> bool {
     n.extras().mask.as_ref().is_some_and(|m| !m.disabled)
 }
