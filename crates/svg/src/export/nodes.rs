@@ -957,6 +957,10 @@ const SHADOW_BLENDS: &str = "blend modes inside some objects with a shadow or gl
 pub(super) struct BlendsInside {
     /// Whether there are any ([`Node::blends_through_in`]).
     any: bool,
+    /// Whether the canvas blends some art in the object with what is below the object. Art that a raster
+    /// effect in the object makes a picture of, and a fully transparent member, don't count. Never set
+    /// without `any`.
+    on_canvas: bool,
     /// Whether the file has any, those on paths that paint nothing too: import looks for blend modes
     /// in the file, painted or not. `any` is never set without it.
     written: bool,
@@ -970,7 +974,12 @@ pub(super) struct BlendsInside {
 }
 
 /// No blend modes.
-const NO_BLENDS: BlendsInside = BlendsInside { any: false, written: false, sole: None, knockout: false, masked: false };
+const NO_BLENDS: BlendsInside = BlendsInside { any: false, on_canvas: false, written: false, sole: None, knockout: false, masked: false };
+
+/// Whether one of `effects` makes a picture of the art, in which its blend modes have nothing below them.
+fn makes_picture(effects: &[vectorcraft_doc::Effect]) -> bool {
+    vectorcraft_effects::raster_effects(effects).iter().any(vectorcraft_effects::changes_pixels)
+}
 
 /// What a [`ShownArt`] is the art of.
 #[derive(PartialEq, Eq, Hash)]
@@ -2142,7 +2151,8 @@ impl Writer<'_> {
             let (own, own_written) = (blends(item_shows), blends(item_paints));
             let shown = self.blends_shown(n);
             let sole = if own && !shown.written { self.sole_blend(n) } else { None };
-            return BlendsInside { any: own || shown.any, written: own_written || shown.written, sole, ..shown };
+            let on_canvas = own || shown.on_canvas;
+            return BlendsInside { any: own || shown.any, on_canvas, written: own_written || shown.written, sole, ..shown };
         };
         let live = !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
         let changed = self.changed_paths.get() || live || !n.appearance.effects.is_empty() || n.extras().shaper.is_some();
@@ -2161,7 +2171,7 @@ impl Writer<'_> {
         // Its place among those written.
         let clip = clip.map(|at| children.iter().take(at).filter(|c| !c.is_guide()).count());
         let written = Node::children_blend(&in_file, &mut |c| self.blends_of(c).written);
-        let mut found = BlendsInside { any: false, written, sole: None, knockout: false, masked: false };
+        let mut found = BlendsInside { written, ..NO_BLENDS };
         if !written {
             return found;
         }
@@ -2183,6 +2193,11 @@ impl Writer<'_> {
         if !found.any {
             return found;
         }
+        let opaque: Vec<Arc<Node>> = members.iter().filter(|c| live || c.opacity > 0.0).cloned().collect();
+        found.on_canvas = Node::children_blend(&opaque, &mut |c| {
+            let inner = self.blends_of(c);
+            !makes_picture(&c.appearance.effects) && if live { inner.written } else { inner.on_canvas }
+        });
         found.sole = self.sole_blend(n);
         for c in members.iter().filter(|c| c.visible && !c.isolate) {
             let masked = c.extras().mask.as_deref().is_some_and(|m| !m.disabled);
@@ -2202,6 +2217,7 @@ impl Writer<'_> {
         let mut found = NO_BLENDS;
         let mut add = |inner: BlendsInside| {
             found.any |= inner.any;
+            found.on_canvas |= inner.on_canvas;
             found.written |= inner.written;
             found.knockout |= inner.knockout;
             found.masked |= inner.masked;
@@ -2210,7 +2226,10 @@ impl Writer<'_> {
             let mut strokes = open_brushed_strokes(look).peekable();
             let path = if index > 0 && n.appearance.effects.is_empty() && strokes.peek().is_some() { n.type_path_shape() } else { None };
             let owner = path.as_ref().unwrap_or(n);
-            strokes.for_each(|s| add(self.brush_blends(owner, s)));
+            strokes.for_each(|s| {
+                let inner = self.brush_blends(owner, s);
+                add(BlendsInside { on_canvas: inner.on_canvas && !makes_picture(&s.effects), ..inner });
+            });
         }
         let by_kind = shows_symbols(n) || matches!(n.kind, NodeKind::PlacedDocument(_));
         if !by_kind || !self.symbol_lookup.shown_art_blends(n) {
@@ -2260,7 +2279,7 @@ impl Writer<'_> {
     /// them is not known.
     fn file_blends(&self, p: &vectorcraft_doc::PlacedDocument) -> BlendsInside {
         if !self.doc.prepared_placement(&p.key) {
-            return BlendsInside { any: true, written: true, ..NO_BLENDS };
+            return BlendsInside { any: true, on_canvas: true, written: true, ..NO_BLENDS };
         }
         // Another placement of the same file can have a size: the answer for this one is not kept.
         if p.width <= 0.0 || p.height <= 0.0 {
@@ -2317,7 +2336,7 @@ impl Writer<'_> {
     fn item_blends_with_own_shadow(&self, n: &Node, item: &AppearanceItem) -> bool {
         let effects = vectorcraft_effects::raster_effects(item.effects());
         (item.blend() != BlendMode::Normal && effects.iter().any(has_halo))
-            || (halo_below_art(&effects) && open_brushed_stroke_of(n, item).is_some_and(|stroke| self.brush_blends(n, stroke).any))
+            || (halo_below_art(&effects) && open_brushed_stroke_of(n, item).is_some_and(|stroke| self.brush_blends(n, stroke).on_canvas))
     }
 
     /// Warns when something in `n` blends on the canvas with a shadow or outer glow of `n` itself, whatever
@@ -2327,7 +2346,7 @@ impl Writer<'_> {
         if self.hidden || self.tiny() {
             return;
         }
-        if halo_below_art(&vectorcraft_effects::raster_effects(&n.appearance.effects)) && self.blends_in(n).any {
+        if halo_below_art(&vectorcraft_effects::raster_effects(&n.appearance.effects)) && self.blends_in(n).on_canvas {
             self.warn_blends_of(SHADOW_BLENDS, false);
         }
     }

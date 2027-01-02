@@ -2273,6 +2273,30 @@ fn a_blend_mode_in_a_group_with_a_shadow_or_glow_is_reported() {
     }
 }
 
+/// The fill of an object with a blur of its own blends inside the picture that the blur makes, and a fully
+/// transparent object shows nothing. Neither blends with the shadow of the group. The blend mode of the object
+/// itself applies to the picture.
+#[test]
+fn a_blend_mode_that_stays_in_a_member_is_not_reported_for_the_shadow_of_its_group() {
+    let blur = Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1}), visible: true };
+    for (member, blurred, opacity, on_shadow) in
+        [("Multiply fill", false, 1.0, true), ("Multiply fill", true, 1.0, false), ("Multiply", true, 1.0, true), ("Multiply", false, 0.0, false)]
+    {
+        let mut d = group_with_effects("isolated", member, &[drop_shadow()]);
+        let cyan = d.layers[0].children().unwrap().last().unwrap().children().unwrap().last().unwrap().id;
+        let cyan = d.node_mut(cyan).unwrap();
+        cyan.opacity = opacity;
+        if blurred {
+            cyan.appearance.effects.push(blur.clone());
+        }
+        let (warnings, svg) = all_lost_blends(&d, &ExportOptions::default());
+        let case = format!("{member}, blurred: {blurred}, opacity {opacity}");
+        assert_eq!(warnings.iter().filter(|w| *w == LOST_ON_SHADOW).count(), usize::from(on_shadow), "{case}: {warnings:?}\n{svg}");
+        let (canvas, file) = (render_artboard(&d).over_white(22, 22), resvg_render(&svg, 40, 40).over_white(22, 22));
+        assert_eq!(!within(canvas, file, 60), on_shadow, "{case}: canvas {canvas:?}, file {file:?}\n{svg}");
+    }
+}
+
 /// The loss is reported once for two such groups and for a symbol that holds one. It is not reported for a
 /// hidden group that the options keep in the file, or for SVG Tiny, which has no blend modes at all.
 #[test]

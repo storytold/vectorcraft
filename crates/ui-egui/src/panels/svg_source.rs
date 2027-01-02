@@ -122,6 +122,12 @@ fn apply_pending(app: &mut VectorcraftApp, editor: &mut Draft, key: (u64, u64)) 
         Ok(result) if result["changed"].as_u64() == Some(0) => {
             editor.key = Some(key);
             editor.error = None;
+            // The draft stays. A newer document can lose something else in the same source.
+            if revision != key.1
+                && let Ok(shown) = app.run("document.svgSource", json!({}))
+            {
+                editor.warnings = crate::io::notes_of(&shown);
+            }
         }
         Ok(_) => {
             if let Some(next) = app.session.active().map(|st| (st.uid, st.revision)) {
@@ -399,6 +405,34 @@ mod tests {
         assert_eq!(panel.value_role(SOURCE, INPUT).as_deref(), Some(invalid.as_str()));
         let source = panel.app().run("document.svgSource", json!({})).unwrap();
         assert_eq!(source["source"].as_str().unwrap(), other);
+    }
+
+    /// A draft that changes nothing stays in the panel when the document gets newer. The notes are about the
+    /// newer document then, also when its source has the same text.
+    #[test]
+    fn a_draft_that_changed_nothing_gets_the_notes_of_the_newer_document() {
+        const NOTE: &str = "Repeated data attribute keys were written only once in SVG";
+        let mut app = crate::tests_labels::app();
+        let made = app.run("path.create", json!({"d":"M10 10 L50 10"})).unwrap();
+        let id = vectorcraft_doc::NodeId(made["id"].as_u64().unwrap());
+        app.run("object.setPixelAligned", json!({"id": id.0, "on": true})).unwrap();
+        let add_data = |app: &mut VectorcraftApp, value: &str| {
+            let edit = app.session.edit("Add data", |doc, _| {
+                doc.node_mut(id).unwrap().edit_attrs(|attrs| attrs.data.push(("note".into(), value.into())));
+                Ok(())
+            });
+            edit.unwrap();
+        };
+        add_data(&mut app, "first");
+        // Pixel alignment puts the edited path back where it was.
+        stage_draft_for_test(&mut app, |source| source.replace("M10 10.5 L50 10.5", "M10 10.7 L50 10.7"));
+        let staged = app.ui.svg_source_editor.current.clone();
+        assert!(staged.warnings.is_empty(), "{:?}", staged.warnings);
+        add_data(&mut app, "second");
+        prepare_for_save(&mut app, |_| Ok(())).unwrap();
+        let current = &app.ui.svg_source_editor.current;
+        assert_eq!((current.error.as_deref(), &current.draft), (None, &staged.draft));
+        assert_eq!(current.warnings, [NOTE]);
     }
 
     #[test]
