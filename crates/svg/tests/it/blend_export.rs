@@ -2373,11 +2373,12 @@ fn a_member_with_clear_paint_does_not_blend_with_its_groups_shadow() {
         Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()))))
     };
     let filled = |paint: Paint| Appearance::basic(paint, Paint::None, 0.0);
-    let with_multiply_fill = |paint: Paint| {
+    let with_filtered_fill = |paint: Paint, opacity: f32, effects: Vec<Effect>| {
         let mut look = filled(Paint::solid(Color::rgb8(0, 255, 255)));
-        look.items.push(AppearanceItem::Fill(FillLayer { blend: BlendMode::Multiply, ..FillLayer::new(paint) }));
+        look.items.push(AppearanceItem::Fill(FillLayer { blend: BlendMode::Multiply, opacity, effects, ..FillLayer::new(paint) }));
         look
     };
+    let with_multiply_fill = |paint: Paint| with_filtered_fill(paint, 1.0, vec![]);
     let brushed = |paint: Paint, opacity: f32| {
         let mut look = Appearance::basic(Paint::None, paint, 1.0);
         let stroke = look.stroke_mut().unwrap();
@@ -2405,11 +2406,6 @@ fn a_member_with_clear_paint_does_not_blend_with_its_groups_shadow() {
     let filter = |xml: &str| vec![Effect { id: "svg.filter".into(), params: serde_json::json!({ "xml": xml }), visible: true }];
     let flood = || filter(r##"<filter id="Flood"><feFlood flood-color="#ff0000"/></filter>"##);
     let blur = || filter(r#"<filter id="Soft"><feGaussianBlur stdDeviation="1"/></filter>"#);
-    let with_filtered_fill = |paint: Paint, effects: Vec<Effect>| {
-        let mut look = with_multiply_fill(paint);
-        *look.items[1].effects_mut() = effects;
-        look
-    };
     let (black, plain) = (Paint::solid(Color::BLACK), Appearance::default());
     // The member's kind when it is no path, its fills and strokes, its own blend mode, and whether it blends with the shadow.
     let cases = [
@@ -2417,8 +2413,10 @@ fn a_member_with_clear_paint_does_not_blend_with_its_groups_shadow() {
         ("a clear gradient", None, filled(gradient(0.0)), BlendMode::Multiply, false),
         ("a fill with a gradient", None, with_multiply_fill(gradient(1.0)), BlendMode::Normal, true),
         ("a fill with a clear gradient", None, with_multiply_fill(gradient(0.0)), BlendMode::Normal, false),
-        ("a clear fill that a filter paints", None, with_filtered_fill(gradient(0.0), flood()), BlendMode::Normal, true),
-        ("a clear fill with a filter that blurs", None, with_filtered_fill(gradient(0.0), blur()), BlendMode::Normal, false),
+        ("a clear fill that a filter paints", None, with_filtered_fill(gradient(0.0), 1.0, flood()), BlendMode::Normal, true),
+        ("a clear fill with a filter that blurs", None, with_filtered_fill(gradient(0.0), 1.0, blur()), BlendMode::Normal, false),
+        ("a fill at 0% that a filter paints", None, with_filtered_fill(gradient(1.0), 0.0, flood()), BlendMode::Normal, true),
+        ("a fill at 0% with a filter that blurs", None, with_filtered_fill(gradient(1.0), 0.0, blur()), BlendMode::Normal, false),
         ("type with a gradient", Some(typed(gradient(1.0))), plain.clone(), BlendMode::Multiply, true),
         ("type with a clear gradient", Some(typed(gradient(0.0))), plain.clone(), BlendMode::Multiply, false),
         ("an emoji with a clear gradient", Some(emoji()), plain.clone(), BlendMode::Multiply, true),
