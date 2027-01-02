@@ -235,15 +235,16 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-FOGRA51 and FOGRA52 characterization data (crates/color/data/):
+FOGRA51, FOGRA52, FOGRA39, FOGRA27, FOGRA28 and FOGRA29 characterization data (crates/color/data/):
 Source: Fogra Forschungsgesellschaft Druck e.V., www.fogra.org,
 https://fogra.org/en/downloads/work-tools/characterisation-data. The files are distributed
 unmodified. Fogra's terms: "Free use and redistribution of the Fogra characterisation data is
 permitted, including redistribution as part of commercial and non-commercial software, provided
 that the data are distributed unmodified and Fogra is identified as the source. The designation
 FOGRAxx may be used solely to identify the respective reference data. Such use does not imply
-certification, approval or endorsement by Fogra." VectorCraft's Coated CMYK (FOGRA51) and
-Uncoated CMYK (FOGRA52) working spaces are computed from this data by VectorCraft's own code;
+certification, approval or endorsement by Fogra." VectorCraft's Coated CMYK (FOGRA51),
+Uncoated CMYK (FOGRA52), Coated CMYK (FOGRA39), Coated CMYK (FOGRA27), Web Coated CMYK (FOGRA28)
+and Uncoated CMYK (FOGRA29) working spaces are computed from this data by VectorCraft's own code;
 they are not Fogra profiles.
 
 

@@ -28262,11 +28262,13 @@ PDF/X-4 always embeds one), a TrimBox on every page (the artboard), `/Trapped` T
 document has none) and dates; type is outlined or embedded; editing data, passwords and, in PDF/X-1a and PDF/X-3, PDF
 layers are refused.
 
-The built-in CMYK working spaces `VectorCraft Coated CMYK (FOGRA51)` and `VectorCraft Uncoated CMYK (FOGRA52)` are
-VectorCraft's own press models, computed when first used from the FOGRA51 and FOGRA52 characterization data that Fogra
-publishes (<https://fogra.org/en/downloads/work-tools/characterisation-data>); the data files ship unmodified in
+The built-in CMYK working spaces `VectorCraft Coated CMYK (FOGRA51)`, `VectorCraft Uncoated CMYK (FOGRA52)`,
+`VectorCraft Coated CMYK (FOGRA39)`, `VectorCraft Coated CMYK (FOGRA27)`, `VectorCraft Web Coated CMYK (FOGRA28)` and
+`VectorCraft Uncoated CMYK (FOGRA29)` are VectorCraft's own press models, computed when first used from the
+characterization data that Fogra publishes for those conditions
+(<https://fogra.org/en/downloads/work-tools/characterisation-data>); the data files ship unmodified in
 `crates/color/data/`. An output intent with one of them, and with `output.outputConditionId` blank, has the
-`/OutputConditionIdentifier` `FOGRA51` or `FOGRA52` and, unless `output.registry` names another, the `/RegistryName`
+`/OutputConditionIdentifier` of its condition (`FOGRA51`, `FOGRA39` and so on) and, unless `output.registry` names another, the `/RegistryName`
 `http://www.color.org` (<https://registry.color.org/cmyk-registry/>), with the profile embedded. Their total ink limit
 (300%) and black generation are VectorCraft's own values.
 

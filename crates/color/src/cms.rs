@@ -5,10 +5,11 @@
 //!   (1998 primaries), Display P3, ProPhoto RGB) or user `.icc` files. Display output is sRGB;
 //!   the desktop canvas converts it into the display's own profile last, in the app.
 //! * **CMYK spaces:** [`GENERIC_CMYK`] is our own documented parametric press model
-//!   ([`generic`]); [`FOGRA51_CMYK`] and [`FOGRA52_CMYK`] are the same model computed from
-//!   Fogra's published characterization data ([`measured`]); [`DEVICE_CMYK`] is the old
-//!   profile-free formula (kept for exact legacy numbers);
-//!   any CMYK `.icc` the user loads goes through `craft-cms` (LUT-based profiles).
+//!   ([`generic`]); [`FOGRA51_CMYK`], [`FOGRA52_CMYK`], [`FOGRA39_CMYK`], [`FOGRA27_CMYK`],
+//!   [`FOGRA28_CMYK`] and [`FOGRA29_CMYK`] are the same model computed from Fogra's published
+//!   characterization data ([`measured`]); [`DEVICE_CMYK`] is the old profile-free formula (kept
+//!   for exact legacy numbers); any CMYK `.icc` the user loads goes through `craft-cms` (LUT-based
+//!   profiles).
 //! * **Installed profiles:** the RGB and CMYK profiles in the operating system's color profile
 //!   folders are listed with the others once the app names the folders ([`installed`]).
 //! * The **active settings** are process-wide: the working settings (Edit → Color Settings), with
@@ -55,6 +56,18 @@ pub const FOGRA51_CMYK: &str = "VectorCraft Coated CMYK (FOGRA51)";
 /// VectorCraft's own press model computed from Fogra's FOGRA52 characterization data (offset on
 /// wood-free uncoated paper, see [`measured`]).
 pub const FOGRA52_CMYK: &str = "VectorCraft Uncoated CMYK (FOGRA52)";
+/// VectorCraft's own press model computed from Fogra's FOGRA39 characterization data (offset on
+/// coated art paper, ISO 12647-2:2004/Amd 1, see [`measured`]).
+pub const FOGRA39_CMYK: &str = "VectorCraft Coated CMYK (FOGRA39)";
+/// VectorCraft's own press model computed from Fogra's FOGRA27 characterization data (offset on
+/// coated art paper, ISO/DIS 12647-2:2003, see [`measured`]).
+pub const FOGRA27_CMYK: &str = "VectorCraft Coated CMYK (FOGRA27)";
+/// VectorCraft's own press model computed from Fogra's FOGRA28 characterization data (web offset
+/// on low-weight coated paper, see [`measured`]).
+pub const FOGRA28_CMYK: &str = "VectorCraft Web Coated CMYK (FOGRA28)";
+/// VectorCraft's own press model computed from Fogra's FOGRA29 characterization data (offset on
+/// white uncoated paper, see [`measured`]).
+pub const FOGRA29_CMYK: &str = "VectorCraft Uncoated CMYK (FOGRA29)";
 /// Profile-free CMYK (`rgb = (1−c)(1−k)` …): uncalibrated, kept for legacy numbers.
 pub const DEVICE_CMYK: &str = "Device CMYK (uncalibrated)";
 /// The grey space greyscale exports are written in: sRGB's tone curve (a grey shows as on screen).
@@ -62,7 +75,7 @@ pub const GRAY: &str = "Gray (sRGB tone curve)";
 
 /// Built-in RGB and CMYK working spaces, in menu order.
 const BUILTIN_RGB: [&str; 4] = [SRGB, WIDE_GAMUT_RGB, DISPLAY_P3, PROPHOTO_RGB];
-const BUILTIN_CMYK: [&str; 4] = [GENERIC_CMYK, FOGRA51_CMYK, FOGRA52_CMYK, DEVICE_CMYK];
+const BUILTIN_CMYK: [&str; 8] = [GENERIC_CMYK, FOGRA51_CMYK, FOGRA52_CMYK, FOGRA39_CMYK, FOGRA27_CMYK, FOGRA28_CMYK, FOGRA29_CMYK, DEVICE_CMYK];
 
 /// Names earlier versions gave built-in profiles: (old name, current name). Settings, documents
 /// and commands that still use an old name get the current profile.

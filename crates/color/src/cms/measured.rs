@@ -2,9 +2,9 @@
 //!
 //! Fogra publishes the measured colors of its reference printing conditions
 //! (<https://fogra.org/en/downloads/work-tools/characterisation-data>) and allows the data to be
-//! redistributed unmodified, with Fogra named as the source. VectorCraft embeds the FOGRA51 and
-//! FOGRA52 files byte for byte (`crates/color/data/`) and computes each press model from them the
-//! first time it is used:
+//! redistributed unmodified, with Fogra named as the source. VectorCraft embeds the FOGRA51,
+//! FOGRA52, FOGRA39, FOGRA27, FOGRA28 and FOGRA29 files byte for byte (`crates/color/data/`) and
+//! computes each press model from them the first time it is used:
 //!
 //! * The paper is the measured blank patch. The 15 solids and overprints of the
 //!   [`super::generic`] model are the measured patches of those builds, and each ink's tone curve
@@ -38,9 +38,13 @@ pub struct Condition {
 pub const REGISTRY: &str = "http://www.color.org";
 
 /// The printing conditions VectorCraft computes working spaces for.
-pub const CONDITIONS: [Condition; 2] = [
+pub const CONDITIONS: [Condition; 6] = [
     Condition { name: super::FOGRA51_CMYK, reference: "FOGRA51", data: include_bytes!("../../data/FOGRA51.txt"), tac: 3.0 },
     Condition { name: super::FOGRA52_CMYK, reference: "FOGRA52", data: include_bytes!("../../data/FOGRA52.txt"), tac: 3.0 },
+    Condition { name: super::FOGRA39_CMYK, reference: "FOGRA39", data: include_bytes!("../../data/FOGRA39.txt"), tac: 3.0 },
+    Condition { name: super::FOGRA27_CMYK, reference: "FOGRA27", data: include_bytes!("../../data/FOGRA27L.txt"), tac: 3.0 },
+    Condition { name: super::FOGRA28_CMYK, reference: "FOGRA28", data: include_bytes!("../../data/FOGRA28L.txt"), tac: 3.0 },
+    Condition { name: super::FOGRA29_CMYK, reference: "FOGRA29", data: include_bytes!("../../data/FOGRA29L.txt"), tac: 3.0 },
 ];
 
 /// The condition a working space of [`CONDITIONS`] is computed for.
