@@ -412,7 +412,8 @@ pub(crate) fn rows_bilevel(file: &Arc<Vec<u8>>, recolor: &[Arc<ColorMap>], stenc
     counted_rows_bilevel(file, recolor, stencil, lut, &mut 0)
 }
 
-/// [`rows_bilevel`], which adds to `read` each row that it looks at.
+/// [`rows_bilevel`], which sets `read` to how many rows it reads of the file. The inks of a CMYK image are
+/// decoded in groups of rows of any size, so all its rows count.
 pub(crate) fn counted_rows_bilevel(
     file: &Arc<Vec<u8>>,
     recolor: &[Arc<ColorMap>],
@@ -435,13 +436,13 @@ pub(crate) fn counted_rows_bilevel(
         Stencil::Opaque => a == 255,
     };
     let two_tones = |row: &[vello_cpu::color::PremulRgba8]| row.iter().all(|px| crate::images::bilevel_pixel(*px) && alpha(px.a));
-    let mut two_tones = |row: &[vello_cpu::color::PremulRgba8]| {
-        *read += 1;
-        two_tones(row)
+    let Some(mut rows) = rows else {
+        *read = u64::from(r.size.1);
+        return ink_rows_bilevel(file, &r, recolor, lut?, two_tones);
     };
-    let Some(mut rows) = rows else { return ink_rows_bilevel(file, &r, recolor, lut?, two_tones) };
-    for _ in 0..r.size.1 {
+    for y in 1..=r.size.1 {
         vectorcraft_doc::cancel::check().ok()?;
+        *read = u64::from(y);
         if !two_tones(rows.read(true)?) {
             return Some(false);
         }
@@ -456,7 +457,7 @@ fn ink_rows_bilevel(
     r: &Reduction,
     recolor: &[Arc<ColorMap>],
     lut: &InkLut,
-    mut two_tones: impl FnMut(&[vello_cpu::color::PremulRgba8]) -> bool,
+    two_tones: impl Fn(&[vello_cpu::color::PremulRgba8]) -> bool,
 ) -> Option<bool> {
     let mut row = Shrink::new((r.size.0, 1), (r.size.0, 1));
     row.recolor = recolor.to_vec();

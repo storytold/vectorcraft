@@ -360,16 +360,16 @@ pub fn opened_for_size(doc: &Document, layers: &[Arc<Node>], picked: &dyn Fn(&No
     let mut before = doc.clone();
     before.layers = layers.to_vec();
     let before = before.with_placed_art().into_owned();
-    // Each path that opens is looked up in `picked`. `before` and `layers` hold the paths, so no other path
-    // takes the address of one.
+    // Each path that opens is looked up in `picked`. It is known by its id, since the art of a placed file is
+    // made again for each use.
     let opened = RefCell::new(HashSet::new());
     let noted = |clip: &Node| {
-        opened.borrow_mut().insert(std::ptr::from_ref(clip));
+        opened.borrow_mut().insert(clip.id);
         picked(clip)
     };
     let sized = with_clips_opened(&before, layers, &noted, vectorcraft_doc::live::max_generated());
     let shown = layers.iter().filter(|layer| layer.visible && !layer.is_template()).cloned().collect();
-    if shows_copied_clip(&before, shown, &|clip| opened.borrow().contains(&std::ptr::from_ref(clip))) {
+    if shows_copied_clip(&before, shown, &|clip| opened.borrow().contains(&clip.id)) {
         OPENED_SIZES.set(OPENED_SIZES.get() + 1);
     }
     Some(sized)

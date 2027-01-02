@@ -56,7 +56,7 @@ mod text_options;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1603,19 +1603,19 @@ fn open_copied_clips(n: &mut Arc<Node>, painted: bool, room: &ClipRoom, paths: &
     vectorcraft_render::effects::open_copied_clips(n, painted, room, &|painted, clip| paths.open(painted, clip))
 }
 
-/// The clipping paths that were opened, by their address. They are held so that no other path takes it.
+/// The clipping paths that were opened, by their ids: the art of a placed file is made again for each use.
 #[derive(Default)]
-struct OpenedPaths(RefCell<HashMap<*const Node, Arc<Node>>>);
+struct OpenedPaths(RefCell<HashSet<NodeId>>);
 
 impl OpenedPaths {
     /// [`opened_clip`] of `clip`, which is one of these paths from now on.
-    fn open(&self, painted: bool, clip: &Arc<Node>) -> Node {
-        self.0.borrow_mut().insert(Arc::as_ptr(clip), clip.clone());
+    fn open(&self, painted: bool, clip: &Node) -> Node {
+        self.0.borrow_mut().insert(clip.id);
         opened_clip(painted, clip)
     }
 
     fn holds(&self, clip: &Node) -> bool {
-        self.0.borrow().contains_key(&std::ptr::from_ref(clip))
+        self.0.borrow().contains(&clip.id)
     }
 }
 

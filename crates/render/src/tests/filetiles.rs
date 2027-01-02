@@ -852,6 +852,17 @@ fn ink_pattern(mark: u8) -> vectorcraft_doc::cmyk::Inks {
     vectorcraft_doc::cmyk::Inks::new(SIDE, SIDE, data.collect()).unwrap()
 }
 
+/// The rows of a CMYK image are decoded in groups, so a bilevel scan that ends at the first row counts all
+/// rows.
+#[test]
+fn a_bilevel_scan_of_inks_counts_every_row() {
+    let blob = ImageBlob::cmyk_tiff(&ink_pattern(36)).unwrap();
+    let lut = ink::display_lut().0;
+    let mut read = 0;
+    let answer = with_allowance(ALLOWANCE, || paint::counted_rows_bilevel(&blob.bytes, &[], paint::Stencil::Coverage, Some(&lut), &mut read));
+    assert_eq!((answer, read), (Some(false), u64::from(SIDE)));
+}
+
 /// Two [`document`]s of a CMYK image of `inks` in a document of colors `mode`. Their files differ, so
 /// that the store doesn't share their pixels.
 fn ink_documents(inks: &vectorcraft_doc::cmyk::Inks, mode: vectorcraft_doc::ColorMode) -> [Document; 2] {
