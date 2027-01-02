@@ -3472,7 +3472,7 @@ mod blend_tests {
         }
     }
 
-    /// Each Blend command makes one pass over the document for 200 selected objects, and the object in
+    /// Each Blend command makes one pass over the document for 201 selected objects, and the object in
     /// the middle of its order gets the color halfway between the ends.
     #[test]
     fn each_blend_command_makes_one_pass_for_many_objects() {
