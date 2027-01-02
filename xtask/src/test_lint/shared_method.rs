@@ -758,7 +758,6 @@ const REID_KEEPS: &[Keep] = &[
     Keep { file: "crates/addons/src/cleanup/release.rs", function: "Release::split", why: "it copies one path for each subpath" },
     Keep { file: "crates/engine/src/cmd/addons/cleanup/text.rs", function: "replace_with_pieces", why: "it copies one type object" },
     Keep { file: "crates/engine/src/cmd/addons/pathtools.rs", function: "put_dashes", why: "it copies one path" },
-    Keep { file: "crates/engine/src/cmd/addons/pathtools/bridge.rs", function: "bridge", why: "it copies one path" },
     Keep { file: "crates/engine/src/cmd/arrowheads.rs", function: "starter", why: "it copies a built-in arrowhead" },
     Keep { file: "crates/engine/src/cmd/bevels.rs", function: "starter", why: "it copies a built-in bevel" },
     Keep { file: "crates/engine/src/cmd/expand.rs", function: "baked_open_fill", why: "it copies the fill of one path" },
