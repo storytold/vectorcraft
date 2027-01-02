@@ -25,7 +25,8 @@ use crate::group::{cuts_members, is_pathfinder, reaches_instances, replaces_memb
 /// neither does type in a clipping path, a compound shape, a live object, an opacity mask or a pattern, nor type that a
 /// 3D, Vector Bevel or Vector Halftone effect draws as other art. Type under a raster effect counts, so a writer that
 /// makes images of such objects takes them out of `doc` first. Vector Bevel makes no facets of a symbol instance
-/// ([`crate::vector_bevel_art`]), so the type in the symbol counts as it does without the bevel.
+/// ([`crate::vector_bevel_art`]), so the type in the symbol counts as it does without the bevel, unless effects before
+/// the bevel of a group make paths of the instance first.
 ///
 /// The type in a symbol is looked at where each instance places it, as the scale of the instance can decide whether it
 /// stays type. Art that would take what is placed for this past [`crate::SYMBOL_ART_MAX_NODES`] objects is looked at as
