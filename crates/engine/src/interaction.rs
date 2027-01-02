@@ -101,7 +101,7 @@ pub struct Interaction {
     /// objects can have moved by the time the commit records them in the Action Studio list.
     pub(crate) origins: StepOrigins,
     /// The watched effects that the preview and `preview_commands` replaced, which counts once the
-    /// interaction is committed ([`crate::Session::watches_effect`]).
+    /// interaction is committed ([`crate::Session::effect_watch`]).
     pub(crate) replaced_effects: Vec<crate::EffectSlot>,
     /// Counts each replacement of the preview, which drops `preview_commands`.
     pub(crate) preview_run: u64,
@@ -630,6 +630,9 @@ pub struct UndoGroup {
     pub(crate) transform_again: crate::history::RepeatBaseline,
     /// The character settings for new type when the group began, which a cancel puts back.
     pub(crate) new_type: NewTypeStart,
+    /// The watches that a cancel puts back, at the places where one began or ended in the group. `None` leaves the
+    /// effect there unwatched: it was not watched before the group, or Undo of an older step put it there.
+    pub(crate) effect_watches: std::collections::HashMap<crate::EffectSlot, Option<crate::EffectWatch>>,
 }
 
 /// An Undo or Redo of a step outside the open undo group ([`UndoGroup::history_moves`]).
@@ -765,6 +768,8 @@ pub struct UndoScope {
     pub(crate) journal: usize,
     /// Number of identity edits already committed in a joined group.
     pub(crate) swatch_edits: usize,
+    /// Number of watched effects already replaced in a joined group ([`crate::HistoryEntry::replaced_effects`]).
+    pub(crate) replaced_effects: usize,
     /// When the document's undo group was open already: the document, its selection and the document
     /// that the group's undo step keeps, as they were when the scope began; `None` when the scope
     /// opened the group.

@@ -134,13 +134,17 @@ fn flat_sides(p: &Value, requested: [f64; 2], current: [f64; 2], scalable: [bool
     std::array::from_fn(|axis| given(p, SIDES[axis]) && !scalable[axis] && (requested[axis] - current[axis]).abs() > FLAT)
 }
 
-/// Add `warning` ([`BoundsSize::flat_warning`]) to a command's reply, after the warning it holds.
+/// Add `warning` ([`BoundsSize::flat_warning`]) to a command's reply, after the warning it holds, and to its
+/// `warningDetails` when it lists some.
 pub(crate) fn add_flat_warning(reply: &mut Value, warning: Option<&str>) {
     let Some(warning) = warning else { return };
-    reply["warning"] = match reply.get("warning").and_then(Value::as_str) {
+    reply["warning"] = match reply.get("warning").and_then(Value::as_str).filter(|first| !first.is_empty()) {
         Some(first) => json!(format!("{first} {warning}")),
         None => json!(warning),
     };
+    if let Some(details) = reply.get_mut("warningDetails").and_then(Value::as_array_mut).filter(|details| !details.is_empty()) {
+        details.push(json!(warning));
+    }
 }
 
 /// What `object.setBounds` does with its values ([`bounds_transform`]).
@@ -1937,9 +1941,27 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoundsMeasure, DRAWN_SIZE_SAMPLES, OversizedSide, Point, Rect, RefusedTrials, RepeaterExtent, Session, drawn_size, fit_drawn_size,
-        fit_uniform, holds_extent_grid, json, larger_scale_on_plateau, nearer_sample, nearest_drawn_step, refit_drawn, refit_uniform,
+        BoundsMeasure, DRAWN_SIZE_SAMPLES, OversizedSide, Point, Rect, RefusedTrials, RepeaterExtent, Session, add_flat_warning, drawn_size,
+        fit_drawn_size, fit_uniform, holds_extent_grid, json, larger_scale_on_plateau, nearer_sample, nearest_drawn_step, refit_drawn, refit_uniform,
     };
+
+    #[test]
+    fn a_warning_of_a_flat_side_joins_the_warnings_and_details_of_the_reply() {
+        let (flat, both) = ("flat", "other flat");
+        for (mut reply, warning, want) in [
+            (json!({}), None, json!({})),
+            (json!({"warning": "other"}), None, json!({"warning": "other"})),
+            (json!(null), Some(flat), json!({"warning": flat})),
+            (json!({"warning": null}), Some(flat), json!({"warning": flat})),
+            (json!({"warning": "", "warningDetails": []}), Some(flat), json!({"warning": flat, "warningDetails": []})),
+            (json!({"warning": "other"}), Some(flat), json!({"warning": both})),
+            (json!({"warning": "other", "warningDetails": ["other"]}), Some(flat), json!({"warning": both, "warningDetails": ["other", flat]})),
+        ] {
+            let given = reply.clone();
+            add_flat_warning(&mut reply, warning);
+            assert_eq!(reply, want, "{given} with {warning:?}");
+        }
+    }
 
     #[test]
     fn retry_step_finds_the_edge_of_a_drawing_interval() {

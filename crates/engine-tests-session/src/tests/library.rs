@@ -2446,31 +2446,109 @@ fn art_that_goes_together_warns_of_a_wrap_object_that_type_of_two_layers_would_f
     }
 }
 
+/// Saves to `path` a document of area type under a layer with a wrap object, and with the same type below
+/// that object when `own_type` is set → the lines of the type of the wrap object's layer, or those of the
+/// type under it when that is the only one.
+fn save_wrap_over_type(path: &std::path::Path, own_type: bool) -> Vec<(usize, usize)> {
+    let mut s = session();
+    let mut shown = square_of_type(&mut s, 0.0, 100);
+    run(&mut s, "layer.new", json!({"name": "Art"}));
+    if own_type {
+        shown = square_of_type(&mut s, 0.0, 100);
+    }
+    let plain = line_ends(&s, &shown);
+    wrap_square(&mut s);
+    std::fs::write(path, vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let lines = line_ends(&s, &shown);
+    assert_eq!(lines != plain, own_type, "setup: only type of the object's own layer flows around it");
+    lines
+}
+
 /// A linked file gives that warning when it is placed and again when its link is broken. It gives none when
-/// the wrap object loses its options because only type of the other layer would flow around it.
+/// the wrap object loses its options because only type of the other layer would flow around it. The linked
+/// file shows the type of both layers flowing around the object that keeps its options.
 #[test]
 fn a_linked_file_warns_of_a_wrap_object_that_type_of_two_layers_would_flow_around() {
-    let dir = std::env::temp_dir().join(format!("vc-linked-wrap-layers-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("linked-wrap-layers");
     for (name, own_type) in [("both.vectorcraft", true), ("one.vectorcraft", false)] {
-        let mut s = session();
-        square_of_type(&mut s, 0.0, 100);
-        run(&mut s, "layer.new", json!({"name": "Art"}));
-        if own_type {
-            square_of_type(&mut s, 0.0, 100);
-        }
-        wrap_square(&mut s);
         let path = dir.join(name);
-        std::fs::write(&path, vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+        let lines = save_wrap_over_type(&path, own_type);
+        let mut s = session();
         run(&mut s, "file.new", json!({"width": 800, "height": 600}));
         let placed = run(&mut s, "file.place", json!({"path": path, "link": true, "crop": "bounding"}));
         let st = s.doc().unwrap();
-        assert!(matches!(st.doc.node(st.selection.objects[0]).unwrap().kind, NodeKind::PlacedDocument(_)), "{name}: {placed}");
+        let NodeKind::PlacedDocument(p) = &st.doc.node(st.selection.objects[0]).unwrap().kind else { panic!("{name}: {placed}") };
+        let mut shown = vec![];
+        p.art_read(Some(&st.doc)).0.unwrap().shown_art().walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                shown.push(lines_of(t));
+            }
+        });
+        assert_eq!(shown, vec![lines; if own_type { 2 } else { 1 }], "{name}");
         assert_eq!(warns_of_another_layer(&placed), own_type, "{name}: {placed}");
         let copied = run(&mut s, "links.embed", json!({}));
         assert_eq!(warns_of_another_layer(&copied), own_type, "{name}: {copied}");
     }
-    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A file placed at its art's bounds is as high as its type is once it flows around the object of the other
+/// layer: a frame of Auto Height on the lower layer grows with the lines that the object moves down.
+#[test]
+fn a_linked_file_at_its_bounds_holds_type_that_grows_around_another_layer() {
+    let dir = vectorcraft_testkit::TempDir::new("linked-wrap-layers-bounds");
+    let path = dir.join("grows.vectorcraft");
+    let mut s = session();
+    let area = json!({"width": 200, "height": 200, "fit": "autoHeight"});
+    let lower = run(&mut s, "text.create", json!({"x": 0, "y": 0, "text": "word ".repeat(100), "size": 12, "area": area}))["id"].clone();
+    let height = |s: &Session, id: &Value| s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().geometric_bounds().unwrap().height();
+    let plain = height(&s, &lower);
+    run(&mut s, "layer.new", json!({"name": "Art"}));
+    // Lower than the other type, whose lines then make the height of the art.
+    let area = json!({"width": 200, "height": 150});
+    run(&mut s, "text.create", json!({"x": 0, "y": 0, "text": "word ".repeat(50), "size": 12, "area": area}));
+    wrap_square(&mut s);
+    assert!(plain > 150.0, "setup: {plain}");
+    assert_eq!(height(&s, &lower), plain, "setup: the lower type does not flow around the object in its own file");
+    std::fs::write(&path, vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+
+    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+    let placed = run(&mut s, "file.place", json!({"path": path, "link": true, "crop": "bounding"}));
+    assert!(warns_of_another_layer(&placed), "setup: {placed}");
+    let st = s.doc().unwrap();
+    let NodeKind::PlacedDocument(p) = &st.doc.node(st.selection.objects[0]).unwrap().kind else { panic!("{placed}") };
+    let mut grown = 0.0_f64;
+    p.art_read(Some(&st.doc)).0.unwrap().shown_art().walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Text(_)) {
+            grown = grown.max(n.geometric_bounds().unwrap().height());
+        }
+    });
+    assert!(grown > plain + 10.0, "setup: the placed type grows by a line: {plain} to {grown}");
+    assert!(p.height > plain + 10.0, "{} for type that grew from {plain} to {grown}", p.height);
+}
+
+/// Update Link and Relink give that warning of the file they read, and none of a file without such type.
+#[test]
+fn reading_a_linked_file_again_warns_of_type_that_flows_around_another_layer() {
+    let dir = vectorcraft_testkit::TempDir::new("linked-wrap-layers-read-again");
+    let [linked, both, one] = ["linked.vectorcraft", "both.vectorcraft", "one.vectorcraft"].map(|name| dir.join(name));
+    save_wrap_over_type(&both, true);
+    save_wrap_over_type(&one, false);
+    std::fs::copy(&one, &linked).unwrap();
+    let mut s = session();
+    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+    let placed = run(&mut s, "file.place", json!({"path": linked, "link": true}));
+    assert!(!warns_of_another_layer(&placed), "setup: {placed}");
+    let id = s.doc().unwrap().selection.objects[0].0;
+
+    std::fs::copy(&both, &linked).unwrap();
+    let updated = run(&mut s, "links.update", json!({}));
+    assert_eq!(updated["updated"], json!([id]), "{updated}");
+    assert!(warns_of_another_layer(&updated), "{updated}");
+    for (path, warns) in [(&one, false), (&both, true)] {
+        let relinked = run(&mut s, "links.relink", json!({"ids": [id], "path": path}));
+        assert_eq!(relinked["relinked"], json!([id]), "{relinked}");
+        assert_eq!(warns_of_another_layer(&relinked), warns, "{relinked}");
+    }
 }
 
 fn has_wrap(s: &Session, id: &Value) -> bool {

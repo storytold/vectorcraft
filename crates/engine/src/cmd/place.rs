@@ -1515,18 +1515,23 @@ fn pdf_art(
         doc = filled;
     }
     let layers = std::mem::take(&mut doc.layers);
-    let drawn = doc.without_template_sublayers();
-    let symbols = drawn.symbol_boxes();
     // The page placed is a PDF import's only one, with one layer; the editing data's art is
     // whatever lies on the artboard.
     let index = if alone { index } else { 0 };
     let board = doc.artboards.get(index).map(|a| a.rect).ok_or_else(|| no_page(cmd, page, &name, doc.artboards.len()))?;
     let pages = if alone { &layers[..] } else { layers.get(index..=index).unwrap_or_default() };
-    let (nodes, bounds, approximated) = on_artboard(&symbols, pages, board, !bounding);
+    let (nodes, mut bounds, approximated) = {
+        let drawn = doc.without_template_sublayers();
+        let symbols = drawn.symbol_boxes();
+        on_artboard(&symbols, pages, board, !bounding)
+    };
     if approximated {
         warnings.push(OPENED_CLIP_BOUNDS.into());
     }
-    let (nodes, flows_between_layers) = join_layers(&doc, pages, nodes);
+    let (mut nodes, flows_between_layers) = join_layers(&doc, pages, nodes);
+    if flows_between_layers {
+        (nodes, bounds) = document::wrapped_together(&mut doc, pages, (nodes, bounds), board, &mut warnings);
+    }
     // The ids are those in the file, not in the document that it is placed in.
     warnings.extend(super::typecmd::hidden_text_warning(&doc, &nodes, false));
     let clip = (!bounding).then_some(board);

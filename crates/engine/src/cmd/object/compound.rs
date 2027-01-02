@@ -1036,7 +1036,7 @@ mod tests {
     }
 
     /// A change of the fonts counts a clipboard over the limit as measured without copying its opacity
-    /// mask, type in the mask or not.
+    /// mask, type in the mask or not. The copied type loses its measurements, those of the fonts before.
     #[test]
     fn a_change_of_the_fonts_keeps_a_large_opacity_mask_on_the_clipboard_shared() {
         if !crate::tests::in_own_process("cmd::object::compound::tests::a_change_of_the_fonts_keeps_a_large_opacity_mask_on_the_clipboard_shared") {
@@ -1047,13 +1047,22 @@ mod tests {
             if with_type {
                 put_type_in_mask(Arc::make_mut(&mut s.doc_mut().unwrap().doc), compound);
             }
-            copy_paths(&mut s, &paths[..252]);
+            let text = s.execute("text.create", &json!({"x": 10, "y": 60, "text": "Word", "size": 12})).unwrap()["id"].as_u64().unwrap();
+            let copied: Vec<NodeId> = paths[..252].iter().copied().chain([NodeId(text)]).collect();
+            copy_paths(&mut s, &copied);
+            let bounds = |s: &Session| {
+                let texts = s.clipboard.nodes.iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t.cached_bounds) } else { None });
+                texts.collect::<Vec<_>>()
+            };
+            assert!(matches!(bounds(&s)[..], [Some(_)]), "setup: the copied type is measured");
             let measured = s.clipboard.type_measured.get();
             DOCUMENTS_MADE.set(0);
             crate::cmd::fonts::fonts_changed();
             s.poll_fonts();
             assert_eq!(DOCUMENTS_MADE.get(), 0, "type: {with_type}");
             assert_ne!(s.clipboard.type_measured.get(), measured, "type: {with_type}");
+            assert_eq!(bounds(&s), [None], "type: {with_type}");
+            s.clipboard.nodes.retain(|n| !matches!(n.kind, NodeKind::Text(_)));
             assert_shares_one_large_mask(&s);
         }
     }

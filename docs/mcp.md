@@ -24240,11 +24240,13 @@ GIF or WebP file whose pixels can't be read is not shown: `links.relink` fails w
 read", and `links.update`, or `document.open` when it reads the file, lists it as missing, its images keeping what they
 showed. When `document.open` or `links.update` reads an ordinary EPS file (PostScript other than DCS, `.ai` or `.ait`)
 for a linked image, the image becomes a placed document. The image's Placement Options determine how it is placed,
-keeping its bounds by default. An image with a color mask or one changed by Perspective Distort or Free Distort stays
+keeping its bounds by default. `document.open` keeps the bounds of an image that shows the preview of a file that did
+not change. An image with a color mask or one changed by Perspective Distort or Free Distort stays
 as it is, and its file is listed as missing. A placed document whose file is now a DCS file or another image file
 becomes a linked image in the same way. `links.relink` does the same with the
 file it is given. It refuses an ordinary EPS file with `copy` or for an image with a color mask or one changed by
-Perspective Distort or Free Distort. Without a file system (the web),
+Perspective Distort or Free Distort. `links.update` and `links.relink` warn when type of a placed VectorCraft document
+can flow around a wrap object of another layer of its file, as `file.place` does. Without a file system (the web),
 linked images show their previews. A link whose path has a colon and no `/`
 or `\` is read as a classic Mac OS path (`Disk:Folder:file.tif`), a form that older `.ai` files can hold. The link
 keeps that path and is named by its last part. `links.info` gives that part as `fileName` and the rest as `location`,

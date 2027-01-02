@@ -52,6 +52,7 @@ pub(super) use vectorcraft_flatten::plates::{document_plate_usage, mapped_plate_
 pub(crate) use vectorcraft_import::load::{kept_unread, readable, readable_and_kept};
 
 use super::fileio::{self, FileBytes, RasterImage, absolute_path, file_created, file_stamp, read_file, write_data_file};
+use super::library::layers::FLOWS_BETWEEN_LAYERS;
 use super::place::dcs::{PlateComparison, PlateFingerprints, compare_plate_files, compare_plate_files_with};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, ids_param, object_param, recorded_switch_or, recorded_text, str_param, switch_or,
@@ -1111,7 +1112,7 @@ fn as_caller<T>(st: &crate::DocState, f: impl FnOnce() -> T) -> T {
 
 /// The files the links of `d` (a document looking from `base`) lead to now: where [`locate`]
 /// finds each linked image's and placed document's file from `base` and from no document (as
-/// output reads them, [`full_linked_images`]), the plate files of their own of images placed from
+/// output reads them, [`output_linked_images`]), the plate files of their own of images placed from
 /// DCS files, and the image files its data sets name. The commands a script runs may read these
 /// for the documents open when the run began, as the person left them
 /// ([`crate::file_access::ScriptGate::linked`]).
@@ -1480,8 +1481,13 @@ fn held_file(d: &Document, g: &Group) -> Option<Arc<Vec<u8>>> {
 /// again (Preferences › Use Low Resolution Proxy for Linked EPS keeps the preview on screen only).
 /// If `sources` includes art left out of `d`, its links can supply the original pixels for a key
 /// whose included links could not be read.
+#[cfg(test)]
 pub(crate) fn full_linked_images<'a>(d: &'a Document, sources: &Document, base: LinkBase) -> (Cow<'a, Document>, Vec<String>) {
-    output_linked_images(d, sources, base, OutputArt::All)
+    let mut files = ProfileNotes::default();
+    let (out, counts) = output_linked_images(d, sources, base, OutputArt::All, &mut files);
+    let mut warnings = files.warnings();
+    warnings.extend(counts);
+    (out, warnings)
 }
 
 #[derive(Clone, Copy)]
@@ -1684,13 +1690,24 @@ fn watch_output_failure(path: &str, why: OutputFingerprint) {
     });
 }
 
-/// Supply output pixels for the document being exported.
-pub(super) fn output_linked_images<'a>(d: &'a Document, sources: &Document, base: LinkBase, art: OutputArt<'_>) -> (Cow<'a, Document>, Vec<String>) {
-    output_linked_images_with_cache(d, sources, base, false, art, OutputSearch::All, &mut OutputImageCache::for_art(art))
+/// Supply output pixels for the document being exported. `files` gets the notes of the image files read,
+/// and the warnings count the images that keep only their previews.
+pub(super) fn output_linked_images<'a>(
+    d: &'a Document,
+    sources: &Document,
+    base: LinkBase,
+    art: OutputArt<'_>,
+    files: &mut ProfileNotes,
+) -> (Cow<'a, Document>, Vec<String>) {
+    let mut images = OutputImageCache::noting(art, std::mem::take(files));
+    let output = output_linked_images_with_cache(d, sources, base, false, art, OutputSearch::All, &mut images);
+    *files = images.into_notes();
+    output
 }
 
 /// For a recovered placed document, verify the primary link against the stored image as well as
-/// any alternates.
+/// any alternates. The notes of the image files read stay in `decoded` ([`OutputImageCache::into_notes`]),
+/// and the warnings count the images that keep only their previews.
 pub(super) fn output_linked_images_with_cache<'a>(
     d: &'a Document,
     sources: &Document,
@@ -1810,10 +1827,8 @@ pub(super) fn output_linked_images_with_cache<'a>(
         });
     }
     let mut warnings = vec![];
-    if search == OutputSearch::Primary {
+    if search == OutputSearch::Primary || !matches!(art, OutputArt::Editable { image_warnings: false }) {
         decoded.primary_notes = notes;
-    } else if !matches!(art, OutputArt::Editable { image_warnings: false }) {
-        warnings = notes.warnings();
     }
     if search != OutputSearch::Primary && !keys.is_empty() {
         let limited = base.alternate.is_some_and(|alternate| alternate.limited.get());
@@ -2204,7 +2219,8 @@ type SvgPlateCheck = (OutputImageKey, SvgSourceIdentity);
 pub(super) struct OutputImageCache {
     candidates: BTreeMap<String, Option<Arc<DecodedOutputImage>>>,
     bytes_left: usize,
-    /// Warnings held until the copy pass so each file is reported once.
+    /// The notes of the image files read so far, those in placed files included, so each file is
+    /// reported once.
     primary_notes: ProfileNotes,
     /// The result of reading each main file for SVG, including files that failed to decode
     /// or were too large to keep in the decoded cache.
@@ -2231,6 +2247,21 @@ impl OutputImageCache {
 
     pub(super) fn for_art(art: OutputArt<'_>) -> Self {
         Self { svg_reads: matches!(art, OutputArt::AllWithReadableLinks(_)).then(BTreeMap::new), ..Self::new() }
+    }
+
+    /// [`Self::for_art`], with the notes `files` of the image files read before.
+    pub(super) fn noting(art: OutputArt<'_>, files: ProfileNotes) -> Self {
+        Self { primary_notes: files, ..Self::for_art(art) }
+    }
+
+    /// The notes of the image files read so far, to add to.
+    pub(super) fn notes_mut(&mut self) -> &mut ProfileNotes {
+        &mut self.primary_notes
+    }
+
+    /// The notes of the image files read.
+    pub(super) fn into_notes(self) -> ProfileNotes {
+        self.primary_notes
     }
 
     /// Drop decoded pixels while nested placements run their own recovery.
@@ -3601,17 +3632,24 @@ pub(crate) fn set_image_from_path(
         let reason = msg
             .strip_prefix(format!("`{name}`: ").as_str())
             .or_else(|| msg.strip_prefix(format!("can't open `{name}`: ").as_str()))
+            .or_else(|| msg.strip_prefix(format!("{path}: ").as_str()))
             .unwrap_or(msg.as_ref());
         refused.add(&path, reason.to_owned());
     };
+    let named_document = super::place::document::names_document(&path);
     #[cfg(not(target_arch = "wasm32"))]
     super::place::document::check_placed_file(&path, C).inspect_err(|err| {
-        // Only a size refusal confirms the file is a placed document.
-        if matches!(err, EngineError::BadParams { .. }) {
+        // A size refusal confirms the file is a placed document, whatever its name.
+        if named_document || matches!(err, EngineError::BadParams { .. }) {
             refuse_document(refused, err);
         }
     })?;
-    let bytes = fileio::share_file(read_file(&path)?);
+    let bytes = read_file(&path).inspect_err(|err| {
+        if named_document {
+            refuse_document(refused, err);
+        }
+    })?;
+    let bytes = fileio::share_file(bytes);
     if super::place::document::is_document(&path, &bytes) {
         if d.node(id).is_some_and(stays_image) {
             let reason = "an image with a color mask, or changed by Perspective Distort or Free Distort, shows image files only";
@@ -4814,13 +4852,19 @@ struct OpenReads {
 /// has never been read, and shows it.
 fn read_modified(d: &mut Document, f: &mut Found, g: &Group, out: &mut Resolved, reads: &mut OpenReads) -> Listing {
     let unread = is_unread(d, &g.link, &g.key, g.document.is_some());
-    let force = unread.then_some(Preserve::Bounds);
+    show_file(d, f, g, unread, out, reads)
+}
+
+/// Reads the file `f` and shows it in the objects of `g`. With `same_file`, they show a preview of that
+/// file, and keep their bounds whatever their Placement Options are.
+fn show_file(d: &mut Document, f: &mut Found, g: &Group, same_file: bool, out: &mut Resolved, reads: &mut OpenReads) -> Listing {
+    let force = same_file.then_some(Preserve::Bounds);
     let path = f.path.clone();
     let OpenReads { notes: read_notes, images, room } = reads;
     let read = noting_inks(&mut out.inks, &path, || read_for(d, f, g, "document.open", images));
     let installed = read.and_then(Read::with_plate_names).and_then(|read| {
         room.count(g, &f.path, read.blob());
-        let profile = if unread { None } else { refreshed_profile_note(d, g, &read) };
+        let profile = if same_file { None } else { refreshed_profile_note(d, g, &read) };
         let profile = profile.map(|(path, note)| (path.to_owned(), note));
         let mut notes = spot_swatch_notes(d, std::iter::once(&read));
         notes.extend(file_notes(std::iter::once(&read)));
@@ -4836,9 +4880,38 @@ fn read_modified(d: &mut Document, f: &mut Found, g: &Group, out: &mut Resolved,
     match installed {
         Ok(notes) => {
             out.warn_of_file(&path, notes);
-            if unread { Listing::Unlisted } else { Listing::Updated }
+            if same_file { Listing::Unlisted } else { Listing::Updated }
         }
         Err(_) => Listing::Missing,
+    }
+}
+
+/// Reads the unchanged EPS file `f` for the images of `g`, which show their saved previews. They become
+/// placed documents of it in the same bounds, except for those that stay images ([`groups_to_read`]), whose
+/// file is listed as missing. `was_read` as in [`leave_unread`].
+fn read_previewed_eps(d: &mut Document, f: &mut Found, g: Group, doc: Option<&str>, was_read: bool, out: &mut Resolved, reads: &mut OpenReads) {
+    for g in groups_to_read(f, g) {
+        let row = rows(std::iter::once(&g), doc);
+        if !reads.room.admits(&g, f) {
+            leave_unread(&g, f, was_read, false, row, out, &mut reads.room);
+            continue;
+        }
+        let listing = show_file(d, f, &g, true, out, reads);
+        out.list(listing, row);
+    }
+}
+
+/// The placed documents of `g` keep what they show of their unchanged file, and their links follow the file `f`
+/// to where it was found.
+fn follow_placed_file(d: &mut Document, mut f: Found, g: &Group, moved: &mut Vec<MovedLink>) {
+    let link = match (f.bytes.take(), f.hash.take()) {
+        (Some(bytes), _) => f.link(&bytes, &g.link),
+        (None, Some(hash)) => f.link_hashed(hash, f.size, &g.link),
+        (None, None) => f.moved(&g.link),
+    };
+    if link != g.link {
+        set_links(d, &g.ids, &link);
+        moved.push((g.showing(), true, link));
     }
 }
 
@@ -4943,19 +5016,13 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 let listing = read_lost_document(d, &mut f, &g, update, &mut out, &mut reads);
                 out.list(listing, row);
             }
-            (Status::Ok, Some(mut f)) if g.document.is_some() => {
-                let link = match (f.bytes.take(), f.hash.take()) {
-                    (Some(bytes), _) => f.link(&bytes, &g.link),
-                    (None, Some(hash)) => f.link_hashed(hash, f.size, &g.link),
-                    (None, None) => f.moved(&g.link),
-                };
-                if link != g.link {
-                    set_links(d, &g.ids, &link);
-                    moved.push((g.showing(), true, link));
-                }
-            }
+            (Status::Ok, Some(f)) if g.document.is_some() => follow_placed_file(d, f, &g, &mut moved),
             (Status::Ok, Some(mut f)) => {
                 let preview = previews.contains(&g.key);
+                if preview && !eps_preview && is_eps_document(&mut f) {
+                    read_previewed_eps(d, &mut f, g, base.doc, was_read, &mut out, &mut reads);
+                    continue;
+                }
                 // A DCS file is read in full even with the proxy: its plates print and separate on
                 // their own inks.
                 let eps_preview = eps_preview && !is_dcs_file(&mut f);
@@ -5906,21 +5973,28 @@ fn no_preview_notes(read: &Read) -> Vec<String> {
 
 /// The notes of the images in `reads` that leave part of their file out ([`RasterImage::note`], a
 /// `.pcraft` document read as its reduced preview) and of the placed documents no preview was
-/// made of, those placed in them included ([`no_preview_notes`]), each after its file's name, once
-/// per file.
+/// made of, those placed in them included ([`no_preview_notes`]), or whose type can flow around an
+/// object of another layer, each after its file's name, once per file.
 fn file_notes<'a>(reads: impl Iterator<Item = &'a Read>) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for read in reads {
         if let Read::Image((link, img)) = read {
             add_image_note(&mut out, link, img);
         }
-        for note in no_preview_notes(read) {
+        for note in no_preview_notes(read).into_iter().chain(flow_note(read)) {
             if !out.contains(&note) {
                 out.push(note);
             }
         }
     }
     out
+}
+
+/// The note, after the file's name, that type of a placed document can flow around an object that is on
+/// another layer of its file.
+fn flow_note(read: &Read) -> Option<String> {
+    let Read::Document(link, src) = read else { return None };
+    src.warnings.iter().find(|w| *w == FLOWS_BETWEEN_LAYERS).map(|w| named_note(link, w))
 }
 
 /// What of the EPS file isn't read when an image becomes a placed document, after the file's name.
@@ -7133,10 +7207,10 @@ impl EmbedJob {
         &self.name
     }
 
-    /// Whether Color Settings' policies can change the colors of the images. Otherwise the job only
-    /// reads their files.
+    /// Whether Color Settings' policies change the colors of an image that the document shows with its own
+    /// pixels. Of an image that shows its preview, only its file tells, which [`Self::read`] reads.
     pub fn converts(&self) -> bool {
-        !self.policies.keep_all()
+        self.shown.images.iter().any(|img| self.policies.rewrites(&img.blob))
     }
 
     /// Read the files and convert the images. A file that can't be read is left for the command to

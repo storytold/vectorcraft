@@ -32,7 +32,7 @@ use vectorcraft_effects::{
     BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_REVOLVE, EXTRUDE, INFLATE, THREE_D_TYPES, default_params, exports_three_d, is_three_d,
     merged_params,
 };
-use vectorcraft_engine::{EffectSlot, effect_at};
+use vectorcraft_engine::{EffectSlot, EffectWatch, effect_at};
 
 use super::{Live, live_run};
 use crate::VectorcraftApp;
@@ -73,10 +73,11 @@ const LIGHT_COLOR: &str = "lightColor";
 /// The preference Trace Strokes as Single Lines sets, beside Expand as Wireframes.
 const SINGLE_LINES: &str = "wireframesTraceStrokesAsLines";
 
-/// Remembered per-type settings for one 3D effect slot, tagged with the document's revert
+/// Remembered per-type settings for one 3D effect, with its place and the document's revert
 /// generation so closing, reverting, removing, or moving the effect invalidates it while Undo and
 /// Redo of type switches keep it.
 struct RememberedEntry {
+    slot: EffectSlot,
     reverts: u64,
     by_type: HashMap<String, Map<String, Value>>,
 }
@@ -109,12 +110,12 @@ pub(crate) struct Model {
     before: Value,
     /// [`crate::state::UiState::status_sets`] when the gesture began: a live warning shown after it is the gesture's own.
     began_sets: u64,
-    /// Each 3D type's last settings for each converted object, keyed by the effect's place
+    /// Each 3D type's last settings for each converted object, keyed by the effect's watch
     /// and then by type (`plane`, `extrude`, …): switching types drops the settings the new
     /// type doesn't take, so switching back seeds them again (#14013). Entries are invalidated
     /// whenever the document closes or reverts, or the 3D effect at the slot is removed,
     /// replaced or moved ([`prune_remembered`]).
-    remembered: HashMap<EffectSlot, RememberedEntry>,
+    remembered: HashMap<EffectWatch, RememberedEntry>,
 }
 
 /// Whether a drag of one of the panel's controls is previewing a change: the canvas then draws
@@ -211,9 +212,9 @@ pub(crate) fn set_type(app: &mut VectorcraftApp, kind: &str) -> Result<(), Strin
         let source_takes = default_params(&t.effect).and_then(|v| v.as_object().cloned()).unwrap_or_default();
         let source_bevel = source_takes.contains_key("bevel");
         let seed: Map<String, Value> = app
-            .three_d
-            .remembered
-            .get(&slot)
+            .session
+            .effect_watch(&slot)
+            .and_then(|watch| app.three_d.remembered.get(&watch))
             .and_then(|entry| entry.by_type.get(kind))
             .cloned()
             .unwrap_or_default()
@@ -263,10 +264,9 @@ pub(crate) fn set_type(app: &mut VectorcraftApp, kind: &str) -> Result<(), Strin
     };
     if result.is_ok() {
         for (slot, from, merged) in outgoing {
-            let entry = app.three_d.remembered.entry(slot).or_insert_with(|| RememberedEntry { reverts, by_type: HashMap::new() });
-            entry.reverts = reverts;
+            let watch = app.session.watch_effect(slot);
+            let entry = app.three_d.remembered.entry(watch).or_insert_with(|| RememberedEntry { slot, reverts, by_type: HashMap::new() });
             entry.by_type.insert(from, merged);
-            app.session.watch_effect(slot);
         }
     }
     prune_remembered(app);
@@ -274,20 +274,22 @@ pub(crate) fn set_type(app: &mut VectorcraftApp, kind: &str) -> Result<(), Strin
 }
 
 /// Drops remembered 3D settings whose document closed or reverted, whose effect a command replaced
-/// ([`vectorcraft_engine::Session::watches_effect`]), or whose slot no longer holds a 3D effect (removed or
+/// ([`vectorcraft_engine::Session::effect_watch`]), or whose slot no longer holds a 3D effect (removed or
 /// shifted to another slot). Undo/Redo of type switches keeps the entry because a 3D effect remains at the slot.
+/// Settings of an effect that an open undo group replaced stay until the group ends
+/// ([`vectorcraft_engine::Session::cancel_restores_effect`]).
 fn prune_remembered(app: &mut VectorcraftApp) {
     if app.three_d.remembered.is_empty() {
         return;
     }
     let (session, remembered) = (&mut app.session, &mut app.three_d.remembered);
     let docs = session.documents();
-    remembered.retain(|slot, entry| {
-        let st = docs.iter().find(|st| st.uid == slot.0 && st.reverts == entry.reverts);
-        let effect = st.and_then(|st| effect_at(&st.doc, slot));
-        session.watches_effect(slot) && effect.is_some_and(|fx| type_of(&fx.id).is_some())
+    remembered.retain(|watch, RememberedEntry { slot, reverts, .. }| {
+        let Some(st) = docs.iter().find(|st| st.uid == slot.0 && st.reverts == *reverts) else { return false };
+        let shown = || effect_at(&st.doc, slot).is_some_and(|fx| type_of(&fx.id).is_some());
+        session.cancel_restores_effect(slot, *watch) || (session.effect_watch(slot) == Some(*watch) && shown())
     });
-    session.retain_watched_effects(|slot| remembered.contains_key(slot));
+    session.retain_watched_effects(|watch| remembered.contains_key(&watch));
 }
 
 /// Commits the gesture in progress, when the panel has one.
