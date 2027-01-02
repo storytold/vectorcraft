@@ -81,8 +81,11 @@ fn tool_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let given = if out.iter().any(copies) { editable_paths(&before, st.isolation) } else { vec![] };
     let gradients = GivenGradients::of_objects(given.iter().filter_map(|id| before.node(*id)));
     let art = super::plugin::MappedArt::from_art(given.iter().filter_map(|id| before.node(*id)));
-    let admit = |d: &Document, fx: &[vectorcraft_doc::Effect], n: &vectorcraft_doc::Node| super::plugin::admit_effects(COMMAND, &art, d, fx, n);
-    let ids = objects::apply_output_given(&mut d, &changed, &gradients, out, group.or(parent), &admit).map_err(err)?;
+    let textures = super::plugin::TextureBudget::new();
+    let admit =
+        |d: &Document, fx: &[vectorcraft_doc::Effect], n: &vectorcraft_doc::Node| super::plugin::admit_effects(COMMAND, &art, d, fx, n, &textures);
+    let ids =
+        objects::apply_output_given(&mut d, &changed, &gradients, out, group.or(parent), &admit).map_err(|e| textures.admission_error(e, err))?;
     let looked: Vec<NodeId> = ids.iter().zip(&unpainted).filter(|(_, u)| **u).map(|(id, _)| *id).collect();
     take_look(&mut d, &looked, &look);
     if let Some(below) = behind {

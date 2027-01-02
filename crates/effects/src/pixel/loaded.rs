@@ -159,20 +159,36 @@ static DECODED: Mutex<Vec<(Vec<u8>, Arc<LoadedTexture>)>> = Mutex::new(Vec::new(
 /// [`KEEP`] textures decoded are kept for the next call, found by their PNG: values that differ
 /// only in how the base64 is spaced share one.
 pub fn texture(stored: &str) -> Option<Arc<LoadedTexture>> {
-    let png = base64_decode(stored)?;
+    texture_within(stored, &std::cell::Cell::new(usize::MAX)).ok()
+}
+
+/// A refused texture: either invalid/unavailable, or its decode would exceed the allowance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextureError {
+    Invalid,
+    Budget,
+}
+
+/// As [`texture`], charging each decode (including a repeat after eviction) to
+/// the caller's remaining pixel allowance. A cache hit requires no decode.
+pub fn texture_within(stored: &str, pixels: &std::cell::Cell<usize>) -> Result<Arc<LoadedTexture>, TextureError> {
+    let png = base64_decode(stored).ok_or(TextureError::Invalid)?;
     let mut decoded = DECODED.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(i) = decoded.iter().position(|(p, _)| *p == png) {
         let entry = decoded.remove(i);
         let t = entry.1.clone();
         decoded.push(entry);
-        return Some(t);
+        return Ok(t);
     }
-    let t = Arc::new(LoadedTexture::from_png(&png)?);
+    let (w, h) = LoadedTexture::png_ihdr_size(&png).ok_or(TextureError::Invalid)?;
+    let count = (w as usize).checked_mul(h as usize).ok_or(TextureError::Budget)?;
+    pixels.set(pixels.get().checked_sub(count).ok_or(TextureError::Budget)?);
+    let t = Arc::new(LoadedTexture::from_png(&png).ok_or(TextureError::Invalid)?);
     if decoded.len() >= KEEP {
         decoded.remove(0);
     }
     decoded.push((png, t.clone()));
-    Some(t)
+    Ok(t)
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -220,4 +236,16 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[test]
+fn texture_decodes_share_the_pixel_allowance() {
+    let pixels = std::cell::Cell::new((KEEP + 1) * 24);
+    for i in 0..=KEEP {
+        let png = LoadedTexture::new(6, 4, vec![31 + i as u8; 24]).to_stored().unwrap();
+        texture_within(&png, &pixels).unwrap();
+    }
+    let png = LoadedTexture::new(6, 4, vec![31; 24]).to_stored().unwrap();
+    assert_eq!(pixels.get(), 0);
+    assert_eq!(texture_within(&png, &pixels), Err(TextureError::Budget));
 }

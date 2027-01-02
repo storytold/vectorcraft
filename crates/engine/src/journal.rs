@@ -135,12 +135,13 @@ impl Journal {
         }
     }
     /// Defer trimming entries on push and take-back info ([`Journal::trim_live`]), or resume and trim
-    /// the entries now.
-    pub(crate) fn defer_trim(&mut self, defer: bool) {
-        self.trim_deferred = defer;
+    /// the entries now. Returns the previous setting so a provisional operation can respect a caller's deferral.
+    pub(crate) fn defer_trim(&mut self, defer: bool) -> bool {
+        let previous = std::mem::replace(&mut self.trim_deferred, defer);
         if !defer {
             self.trim();
         }
+        previous
     }
     /// Attach Action Studio take-back info to entry number `i`, if kept.
     pub(crate) fn set_live(&mut self, i: usize, rec: Option<LiveTakeBack>) {

@@ -5411,3 +5411,44 @@ fn an_active_layer_scope_run_is_stale_after_the_current_layer_changes_without_an
     run(&mut s, "plugin.remove", json!({"id": document_id}));
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
+
+/// A refusal after keeping typed text must leave the editor and history unchanged.
+#[test]
+fn a_refused_filter_on_the_kept_document_restores_typing() {
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let mut s = session();
+    let v = ViewInfo::default();
+    let t = NodeId(run(&mut s, "text.create", json!({"x": 100, "y": 100, "text": "A", "size": 20}))["id"].as_u64().unwrap());
+    s.select_tool("type", v).unwrap();
+    let b = s.doc().unwrap().doc.bounds_of(&[t], false).unwrap();
+    for k in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(k, b.x1 - 1.0, b.center().y), v).unwrap();
+    }
+    s.tool_text("B", v).unwrap();
+    let labels = |s: &Session| s.doc().unwrap().history.undo.iter().map(|e| e.label.clone()).collect::<Vec<_>>();
+    let before = labels(&s);
+    let tool = s.tool_options();
+    // The next journal entry would normally drive out a quarter of the old ones.
+    // Their retention must not change if the provisional typing commit is refused.
+    use crate::journal::Journal;
+    while s.journal.len() < Journal::MAX_ENTRIES + Journal::MAX_ENTRIES / 4 {
+        s.journal.push(("select.all".into(), json!({})));
+    }
+    let journal = s.journal.clone();
+    let result = crate::cmd::plugin::settle_filter_typing(&mut s, |kept| {
+        assert!(kept.journal.len() > journal.len(), "the provisional commit appended an entry");
+        assert_eq!(kept.journal.first_kept(), journal.first_kept(), "no eviction during the provisional commit");
+        Err(EngineError::Cancelled)
+    });
+    assert!(matches!(result, Err(EngineError::Cancelled)));
+    assert!(s.in_interaction());
+    let NodeKind::Text(text) = &s.doc().unwrap().doc.node(t).unwrap().kind else { panic!("type") };
+    assert_eq!(text.plain_text(), "AB");
+    assert_eq!(labels(&s), before);
+    assert_eq!(s.tool_options(), tool);
+    assert_eq!(s.journal, journal);
+    // Normal journal trimming resumes after the refused operation.
+    s.journal.push(("select.all".into(), json!({})));
+    assert!(s.journal.first_kept() > journal.first_kept());
+}

@@ -422,13 +422,16 @@ fn read(name: &str, file: FileSource<'_>, path: Option<&str>, plugin: &Plugin, p
     let mut doc = Document::new(1.0, 1.0);
     let layer = doc.layers.first().map(|l| l.id);
     let art = crate::cmd::plugin::MappedArt::default();
-    let admit = |d: &Document, fx: &[vectorcraft_doc::Effect], n: &vectorcraft_doc::Node| crate::cmd::plugin::admit_effects(cmd, &art, d, fx, n);
+    let textures = crate::cmd::plugin::TextureBudget::new();
+    let admit =
+        |d: &Document, fx: &[vectorcraft_doc::Effect], n: &vectorcraft_doc::Node| crate::cmd::plugin::admit_effects(cmd, &art, d, fx, n, &textures);
     let mut warnings = Vec::new();
     let (ids, artboards) = if imported.paths_only() {
         let paths = imported.objects.into_iter().filter_map(|o| if let ImportObject::Path(o) = o { Some(o) } else { None }).collect();
-        (objects::apply_output(&mut doc, &[], paths, layer, &admit).map_err(|e| failed(mode, name, e))?, Vec::new())
+        (objects::apply_output(&mut doc, &[], paths, layer, &admit).map_err(|e| textures.admission_error(e, |e| failed(mode, name, e)))?, Vec::new())
     } else {
-        let ids = build(&mut doc, imported.objects, imported.layers, path, &admit, &mut warnings).map_err(|e| failed(mode, name, e))?;
+        let ids = build(&mut doc, imported.objects, imported.layers, path, &admit, &mut warnings)
+            .map_err(|e| textures.admission_error(e, |e| failed(mode, name, e)))?;
         (ids, imported.artboards)
     };
     warnings.splice(0..0, imported.warnings);

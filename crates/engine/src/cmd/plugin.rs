@@ -717,14 +717,17 @@ impl FilterRun {
             )));
         }
         let data = out.document_data;
+        // Preflight and reapplication after keeping typed text share one allowance.
+        let textures = TextureBudget::new();
         // The output applied to `now`, with the checks that refuse it.
         let build = |now: &Document, mut objects: Vec<objects::OutObject>| -> Result<(Document, Vec<NodeId>)> {
             self.given_symbols.follow_renames(now, &mut objects);
             let mut d = now.clone();
             let before = (!may_write).then(|| d.layers.clone());
             let art = self.given_symbols.mapped_art();
-            let admit = |d: &Document, fx: &[Effect], n: &Node| admit_effects("plugin.run", &art, d, fx, n);
-            let ids = objects::apply_output_given(&mut d, &inputs, &self.given_gradients, objects, parent, &admit).map_err(err)?;
+            let admit = |d: &Document, fx: &[Effect], n: &Node| admit_effects("plugin.run", &art, d, fx, n, &textures);
+            let ids = objects::apply_output_given(&mut d, &inputs, &self.given_gradients, objects, parent, &admit)
+                .map_err(|e| textures.admission_error(e, err))?;
             if before.is_some_and(|b| b != d.layers) {
                 return Err(not_granted(&m.name, Permission::DocWrite));
             }
@@ -745,12 +748,14 @@ impl FilterRun {
         let mut now = s.doc()?.doc.clone();
         let (mut d, mut ids) = build(&now, out.objects)?;
         if let Some(objects) = again {
-            super::settle_interaction(s)?;
-            let kept = s.doc()?.doc.clone();
-            if !Arc::ptr_eq(&kept, &now) {
-                now = kept;
-                (d, ids) = build(&now, objects)?;
-            }
+            settle_filter_typing(s, |s| {
+                let kept = s.doc()?.doc.clone();
+                if !Arc::ptr_eq(&kept, &now) {
+                    now = kept;
+                    (d, ids) = build(&now, objects)?;
+                }
+                Ok(())
+            })?;
         }
         let selectable = |d: &Document| ids.iter().copied().filter(|&id| d.node(id).is_some_and(objects::selectable)).collect::<Vec<_>>();
         if same_art(&d.layers, &now.layers) && d.plugin_data(&m.id) == now.plugin_data(&m.id) {
@@ -785,6 +790,33 @@ impl FilterRun {
             out["pluginName"] = json!(m.name);
         }
         Ok(out)
+    }
+}
+
+/// Reapplying output to the kept document can fail. Restore interaction,
+/// journal and history if it does, before the Type tool ends typing.
+pub(crate) fn settle_filter_typing(s: &mut Session, check: impl FnOnce(&Session) -> Result<()>) -> Result<()> {
+    let saved = crate::script::Savepoint::take(s, "plugin.run");
+    // Settlement can append a journal entry. A refused build must not evict older
+    // entries or their take-back info before the savepoint truncates the new tail.
+    let previous = s.journal.defer_trim(true);
+    let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::edit::settle_interaction_checked(s, check)));
+    match checked {
+        Ok(Ok(())) => {
+            saved.keep(s);
+            s.journal.defer_trim(previous);
+            Ok(())
+        }
+        Ok(Err(error)) => {
+            saved.restore(s);
+            s.journal.defer_trim(previous);
+            Err(error)
+        }
+        Err(panic) => {
+            saved.restore(s);
+            s.journal.defer_trim(previous);
+            std::panic::resume_unwind(panic)
+        }
     }
 }
 
@@ -1514,6 +1546,31 @@ fn run_plugin_command(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
     r.finish(s, &output).map_err(failed)
 }
 
+/// Total decoded gray pixels for one output, including repeat decodes after cache eviction.
+const MAX_TEXTURE_PIXELS: usize = vectorcraft_plugins::painted::MAX_DECODED_TEXTURE_PIXELS;
+
+/// The texture decoding allowance shared by every object in one plug-in output.
+pub(crate) struct TextureBudget {
+    pixels: std::cell::Cell<usize>,
+    limit: usize,
+    cancelled: std::cell::Cell<bool>,
+}
+
+impl TextureBudget {
+    pub(crate) fn new() -> Self {
+        Self::with_pixels(MAX_TEXTURE_PIXELS)
+    }
+
+    fn with_pixels(limit: usize) -> Self {
+        Self { pixels: std::cell::Cell::new(limit), limit, cancelled: std::cell::Cell::new(false) }
+    }
+
+    /// Preserve cancellation without interpreting the text of a plug-in error.
+    pub(crate) fn admission_error<E>(&self, e: E, ordinary: impl FnOnce(E) -> EngineError) -> EngineError {
+        if self.cancelled.get() { EngineError::Cancelled } else { ordinary(e) }
+    }
+}
+
 /// Admits the effect records a filter returned for object `n` (written, its effects still its own)
 /// as `effect.apply` would apply them: each new record a known effect (one of ours, or an installed
 /// live-effect plug-in) with parameters it takes, filled in to their defaults. A record the object
@@ -1528,7 +1585,14 @@ fn run_plugin_command(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
 /// goes into: each has to be there, unless the art `art` was made from already names it
 /// ([`MappedArt::missing`]), and the art of a visible effect's symbols has to fit the limits, those
 /// of `art` over the whole output included. Bad parameters name command `cmd`.
-pub(crate) fn admit_effects(cmd: &str, art: &MappedArt, doc: &Document, fx: &[Effect], n: &Node) -> std::result::Result<Vec<Effect>, String> {
+pub(crate) fn admit_effects(
+    cmd: &str,
+    art: &MappedArt,
+    doc: &Document,
+    fx: &[Effect],
+    n: &Node,
+    budget: &TextureBudget,
+) -> std::result::Result<Vec<Effect>, String> {
     use vectorcraft_render::effects;
     let mut out = Vec::with_capacity(fx.len());
     for (j, e) in fx.iter().enumerate() {
@@ -1546,9 +1610,20 @@ pub(crate) fn admit_effects(cmd: &str, art: &MappedArt, doc: &Document, fx: &[Ef
         }
         if super::effectcmd::texture_load_effect(&e.id)
             && let Some(t) = params.get(effects::pixel::TEXTURE_IMAGE)
-            && t.as_str().is_none_or(|t| effects::pixel::texture(t).is_none())
         {
-            return Err(refuse("`textureImage` must be a texture as effect.list gives it".into()));
+            let invalid = || refuse("`textureImage` must be a texture as effect.list gives it".into());
+            let text = t.as_str().ok_or_else(invalid)?;
+            crate::cancel::check().map_err(|e| {
+                budget.cancelled.set(true);
+                e.to_string()
+            })?;
+            match effects::pixel::texture_within(text, &budget.pixels) {
+                Ok(_) => {}
+                Err(effects::pixel::TextureError::Invalid) => return Err(invalid()),
+                Err(effects::pixel::TextureError::Budget) => {
+                    return Err(refuse(format!("the output exceeds the texture decoding limit of {} pixels", budget.limit)));
+                }
+            }
         }
         let mut admitted = effects::new_effect(&e.id, &params).ok_or_else(|| refuse("no such effect".into()))?;
         if effects::is_three_d(&e.id) {
@@ -3480,4 +3555,58 @@ pub fn specs() -> Vec<CommandSpec> {
             set_enabled
         ),
     ]
+}
+
+#[cfg(test)]
+mod texture_budget_tests {
+    use super::*;
+    use craft_geom::{Anchor, PathData, Point, SubPath};
+    use vectorcraft_render::effects::pixel::LoadedTexture;
+
+    fn object(width: u32, height: u32, color: [u8; 4]) -> objects::OutObject {
+        let rgba = color.repeat((width * height) as usize);
+        let texture = LoadedTexture::from_rgba(width, height, &rgba).unwrap().to_stored().unwrap();
+        let path = PathData::new(vec![SubPath::new(
+            [(0., 0.), (10., 0.), (10., 10.), (0., 10.)].into_iter().map(|(x, y)| Anchor::corner(Point::new(x, y))).collect(),
+            true,
+        )]);
+        let mut object = objects::OutObject::default();
+        object.path = Some(path);
+        object.effects =
+            Some(vec![Effect { id: "texture.texturizer".into(), params: json!({"texture": "loaded", "textureImage": texture}), visible: true }]);
+        object
+    }
+
+    fn apply(objects: Vec<objects::OutObject>, budget: &TextureBudget) -> Result<Vec<NodeId>> {
+        let mut doc = Document::new(20., 20.);
+        let parent = doc.layers.first().map(|l| l.id);
+        let art = MappedArt::default();
+        let admit = |d: &Document, fx: &[Effect], n: &Node| admit_effects("plugin.run", &art, d, fx, n, budget);
+        objects::apply_output(&mut doc, &[], objects, parent, &admit).map_err(|e| budget.admission_error(e, err))
+    }
+
+    #[test]
+    fn texture_admission_limits_the_combined_objects_not_each_decode() {
+        let a = object(11, 17, [187, 187, 187, 255]);
+        let b = object(19, 13, [93, 93, 93, 255]);
+        let limit = 250;
+        let budget = TextureBudget::with_pixels(limit);
+        let error = apply(vec![a.clone(), b.clone()], &budget).unwrap_err();
+        assert!(error.to_string().contains("texture decoding limit of 250 pixels"), "{error}");
+        assert_eq!(budget.pixels.get(), limit - 11 * 17);
+        assert_eq!(apply(vec![a], &TextureBudget::with_pixels(limit)).unwrap().len(), 1);
+        assert_eq!(apply(vec![b], &TextureBudget::with_pixels(limit)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn texture_admission_distinguishes_cancelled_and_invalid_output() {
+        let mut object = object(5, 7, [43, 43, 43, 255]);
+        object.effects.as_mut().unwrap()[0].params["textureImage"] = json!("bad");
+        let error = apply(vec![object.clone()], &TextureBudget::new()).unwrap_err();
+        assert!(error.to_string().contains("must be a texture"), "{error}");
+        let token = vectorcraft_doc::cancel::CancelToken::new();
+        token.cancel();
+        let result = vectorcraft_doc::cancel::scope(&token, None, || apply(vec![object], &TextureBudget::new()));
+        assert!(matches!(result, Err(EngineError::Cancelled)));
+    }
 }

@@ -1005,6 +1005,53 @@ mod tests {
         registry::remove("test.effect.cancelled");
     }
 
+    #[test]
+    fn cancelled_returned_texture_check_leaves_same_input_retryable() {
+        let _lock = crate::safe_mode::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::safe_mode::set_active(None);
+        use vectorcraft_doc::cancel::{self, CancelToken};
+        thread_local! {
+            static CANCEL_CHECK: std::cell::RefCell<Option<CancelToken>> = const { std::cell::RefCell::new(None) };
+        }
+        // The host would decode this texture. Interrupt deterministically inside
+        // its check, after the WASM run has returned, not while it is executing.
+        fn texture_check(e: &vectorcraft_doc::Effect, _: bool, _: &std::cell::Cell<usize>) -> crate::Result<()> {
+            if e.params["textureImage"] != "test-cancel-returned-texture" {
+                return Err(Error::Output("this host takes no other effects here".into()));
+            }
+            CANCEL_CHECK.with(|pending| {
+                if let Some(token) = pending.borrow_mut().take() {
+                    token.cancel();
+                }
+            });
+            cancel::check().map_err(|_| Error::Cancelled)
+        }
+        painted::set_effect_check(texture_check);
+        const ID: &str = "test.effect.cancelledtexture";
+        let manifest = format!(
+            r#"{{"id":"{ID}","name":"Test","version":"1","kind":"effect","api":3,"paintOutput":true,"appearanceOutput":true,"params":{{}}}}"#
+        );
+        let square = PathData::single(SubPath::polyline(&[Point::ZERO, Point::new(9., 0.), Point::new(9., 9.)], true));
+        let output = json!({"objects": [{"path": square, "effects": [{"id": "distort.glass",
+            "params": {"textureImage": "test-cancel-returned-texture"}}]}]})
+        .to_string();
+        let src = crate::wat::with_imports(&manifest, "", "", &output);
+        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), Limits::default()).unwrap()).unwrap();
+        let doc = Document::new(100., 100.);
+        let draw = || apply_painted(ID, &json!({}), &square, Rect::new(0., 0., 9., 9.), FillRule::NonZero, Paints::default(), Some(&doc));
+        let runs = RUNS_STARTED.with(std::cell::Cell::get);
+        let token = CancelToken::new();
+        CANCEL_CHECK.with(|pending| *pending.borrow_mut() = Some(token.clone()));
+        assert!(cancel::scope(&token, None, draw).is_none());
+        assert!(token.is_cancelled(), "cancelled inside the returned effect check");
+        assert_eq!(last_error(ID), None);
+        assert_eq!(RUNS_STARTED.with(std::cell::Cell::get), runs + 1);
+        assert!(draw().is_some(), "same inputs rerun after cancellation");
+        assert_eq!(RUNS_STARTED.with(std::cell::Cell::get), runs + 2);
+        assert_eq!(last_error(ID), None);
+        registry::remove(ID);
+    }
+
     /// Two runs overlap during a plug-in's first run in this process: when the first ends while the
     /// second is still running, the launch marker keeps naming the plug-in until the second ends.
     #[test]

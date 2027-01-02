@@ -778,16 +778,23 @@ fn undo_group_end(s: &mut Session, p: &Value) -> Result<Value> {
 /// release keeps. Commands that ran on the preview, such as Copy, stay in the journal for their
 /// effects outside the document.
 pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
+    settle_interaction_checked(s, |_| Ok(()))
+}
+
+/// Check the kept document after each successful settlement, before typing ends.
+pub(super) fn settle_interaction_checked(s: &mut Session, check: impl FnOnce(&Session) -> Result<()>) -> Result<()> {
     s.put_back_interaction();
     if !s.previewing && dialog_preview_open(s) {
-        return s.discard_dialog_preview();
+        s.discard_dialog_preview()?;
+        return check(s);
     }
     if s.plugin_tool_gesture() {
         s.drop_plugin_tool_gesture();
-        return Ok(());
+        return check(s);
     }
     if s.active().is_some_and(|st| st.interaction.as_ref().is_some_and(|it| it.rejected.is_some())) {
-        return s.cancel_interaction();
+        s.cancel_interaction()?;
+        return check(s);
     }
     let typing = typing_in_progress(s);
     // The preview applied again here still draws what the tool drew.
@@ -808,6 +815,7 @@ pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
     };
     s.set_drawn_by_hand(outer);
     settled?;
+    check(s)?;
     if typing {
         s.set_tool_option("endTyping", &Value::Bool(true));
     }

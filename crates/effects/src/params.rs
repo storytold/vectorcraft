@@ -194,6 +194,29 @@ pub fn new_effect(id: &str, params: &Value) -> Option<Effect> {
 /// gives it, and an SVG filter's XML one drawable filter. A plug-in effect, the plug-in itself
 /// included, is refused, so the effects a plug-in returns never run a plug-in.
 pub fn check_returned_effect(e: &Effect, row: bool) -> Result<(), String> {
+    check_returned_effect_within(e, row, &std::cell::Cell::new(vectorcraft_plugins::painted::MAX_DECODED_TEXTURE_PIXELS)).map_err(|e| match e {
+        vectorcraft_plugins::Error::Output(why) => why,
+        other => other.to_string(),
+    })
+}
+
+fn check_returned_effect_within(e: &Effect, row: bool, pixels: &std::cell::Cell<usize>) -> vectorcraft_plugins::Result<()> {
+    use vectorcraft_plugins::Error;
+    check_returned_effect_fields(e, row).map_err(Error::Output)?;
+    if let Some(t) = e.params.get(crate::pixel::TEXTURE_IMAGE) {
+        vectorcraft_doc::cancel::check().map_err(|_| Error::Cancelled)?;
+        let invalid = || Error::Output("`textureImage` must be a texture as effect.list gives it".into());
+        let t = t.as_str().ok_or_else(invalid)?;
+        match crate::pixel::texture_within(t, pixels) {
+            Ok(_) => {}
+            Err(crate::pixel::TextureError::Invalid) => return Err(invalid()),
+            Err(crate::pixel::TextureError::Budget) => return Err(Error::Output("the output exceeds the texture decoding limit".into())),
+        }
+    }
+    Ok(())
+}
+
+fn check_returned_effect_fields(e: &Effect, row: bool) -> Result<(), String> {
     if e.id.starts_with(vectorcraft_plugins::effect::PREFIX) {
         return Err("plug-in effects are not allowed in returned effects".into());
     }
@@ -244,11 +267,6 @@ pub fn check_returned_effect(e: &Effect, row: bool) -> Result<(), String> {
         {
             return Err(format!("`{key}` must be one of \"{}\"", choices.join("\", \"")));
         }
-    }
-    if let Some(t) = given.get(crate::pixel::TEXTURE_IMAGE)
-        && t.as_str().is_none_or(|t| crate::pixel::texture(t).is_none())
-    {
-        return Err("`textureImage` must be a texture as effect.list gives it".into());
     }
     check_returned_values(&e.id, given)
 }
@@ -395,7 +413,7 @@ fn documents_key(doc: &str, key: &str) -> bool {
 /// Makes [`check_returned_effect`] how this process checks the effect records painted live-effect
 /// plug-ins return ([`vectorcraft_plugins::painted::set_effect_check`]).
 pub(crate) fn check_returned_effects() {
-    vectorcraft_plugins::painted::set_effect_check(check_returned_effect);
+    vectorcraft_plugins::painted::set_effect_check(check_returned_effect_within);
 }
 
 /// Scale the distance parameters of `e` by `s` (Scale Strokes & Effects; see
@@ -508,4 +526,31 @@ pub fn any_plugin_paints_output() -> bool {
 /// live-effect plug-in stages give results ([`vectorcraft_plugins::deferred::revision`]).
 pub fn plugin_revision() -> u64 {
     vectorcraft_plugins::registry::revision() ^ vectorcraft_plugins::deferred::revision().rotate_left(32)
+}
+
+#[cfg(test)]
+mod returned_texture_tests {
+    use super::*;
+
+    #[test]
+    fn returned_textures_fit_alone_but_not_in_one_result() {
+        let texture = |w, h, color: u8| {
+            let rgba = [color, color, color, 255].repeat(w as usize * h as usize);
+            let stored = crate::pixel::LoadedTexture::from_rgba(w, h, &rgba).unwrap().to_stored().unwrap();
+            Effect { id: "distort.glass".into(), params: serde_json::json!({"textureImage": stored}), visible: true }
+        };
+        let first = texture(19, 23, 123);
+        let second = texture(29, 17, 91);
+        let pixels = std::cell::Cell::new(500);
+        let token = vectorcraft_doc::cancel::CancelToken::new();
+        token.cancel();
+        let cancelled = vectorcraft_doc::cancel::scope(&token, None, || check_returned_effect_within(&first, false, &pixels));
+        assert_eq!(cancelled, Err(vectorcraft_plugins::Error::Cancelled));
+        assert_eq!(pixels.get(), 500);
+        check_returned_effect_within(&first, false, &pixels).unwrap();
+        assert_eq!(pixels.get(), 500 - 19 * 23);
+        assert!(check_returned_effect_within(&second, true, &pixels).unwrap_err().to_string().contains("texture decoding limit"));
+        // The rejected texture was not decoded and fits on its own.
+        check_returned_effect_within(&second, true, &std::cell::Cell::new(500)).unwrap();
+    }
 }

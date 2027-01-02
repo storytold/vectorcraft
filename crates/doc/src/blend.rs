@@ -5752,6 +5752,17 @@ fn member_pairing(a: &Node, b: &Node) -> Option<(bool, MemberPairs)> {
     }
 }
 
+/// How much a step between keys `a` and `b` of a Blend stretches a copy of each at most: a copy takes a
+/// size between those of both. Also whether it stretches both evenly.
+pub fn step_stretches(a: &Node, b: &Node) -> ([f64; 2], bool) {
+    let (Some(a), Some(b)) = (a.geometric_bounds(), b.geometric_bounds()) else { return ([1.0; 2], true) };
+    let ratio = |own: f64, other: f64| if own > 1e-9 { other / own } else { 1.0 };
+    let ratios = |own: Rect, other: Rect| [ratio(own.width(), other.width()), ratio(own.height(), other.height())];
+    let stretches = [ratios(a, b), ratios(b, a)];
+    let even = stretches.iter().all(|[across, down]| (across - down).abs() <= 1e-9 * across.max(*down));
+    (stretches.map(|[across, down]| across.max(down).max(1.0)), even)
+}
+
 /// The member pairs of two keys as nodes, or `None` when they do not pair member by member. Each
 /// step between the keys draws one member for each pair.
 pub fn member_pairs_of<'a>(a: &'a Node, b: &'a Node) -> Option<Vec<(Option<&'a Node>, Option<&'a Node>)>> {
