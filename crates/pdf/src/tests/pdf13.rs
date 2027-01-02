@@ -76,9 +76,14 @@ fn pdf_1_3_files_hold_opaque_art_of_knockout_and_isolated_groups() {
         let file = export(&d, &flat).unwrap();
         let text = String::from_utf8_lossy(&file);
         assert!(!text.contains("/Transparency") && !text.contains("/SMask"), "{place}: no group");
-        let mut paths = 0;
-        import(&file).unwrap().walk(|n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
-        assert_eq!(paths, 2, "{place}: both rectangles");
+        let mut fills = vec![];
+        import(&file).unwrap().walk(|n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                fills.push(n.appearance.fill().and_then(|f| f.paint.color()).map(|color| color.to_hex()));
+            }
+        });
+        let black_below_red = ["#000000", "#ff0000"].map(|hex| Some(Color::from_hex(hex).unwrap().to_hex()));
+        assert_eq!(fills, black_below_red, "{place}: both rectangles, bottom first");
         // A file that can hold transparency has the group.
         let live = export(&d, &options(json!({"compatibility": "1.4"}))).unwrap();
         assert!(String::from_utf8_lossy(&live).contains("/S/Transparency"), "{place}: PDF 1.4 has the group");
