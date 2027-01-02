@@ -1,7 +1,8 @@
 //! Angle ticks around an ellipse in the document. While a pie widget is dragged, or a bracket of
 //! type on a circle or an ellipse with Smart Guides › Angle Ticks for Type on a Path on, Smart
 //! Guides show a tick every 5° just outside the outline, and the drag snaps to a tick it comes near.
-//! The pie widgets ([`crate::pie`]) and the brackets ([`crate::pathtype`]) share this geometry.
+//! The pie widgets ([`crate::pie`]) and the brackets ([`crate::pathtype`]) share this geometry. A rotation drag
+//! ([`crate::guides::ticks`]) shows the same marks at a step of its own.
 
 use craft_geom::{Affine, Point, Vec2};
 
@@ -16,12 +17,13 @@ const TICK_GAP_PX: f64 = 3.0;
 const ROUND: f64 = 1e-4;
 
 /// The length (screen px) of the tick at `deg` degrees.
-fn tick_length(deg: u32) -> f64 {
-    if deg.is_multiple_of(90) {
+fn tick_length(deg: f64) -> f64 {
+    let multiple_of = |step: f64| ((deg / step).round() * step - deg).abs() < 1e-6;
+    if multiple_of(90.0) {
         18.0
-    } else if deg.is_multiple_of(45) {
+    } else if multiple_of(45.0) {
         14.0
-    } else if deg.is_multiple_of(10) {
+    } else if multiple_of(10.0) {
         10.0
     } else {
         5.0
@@ -87,11 +89,15 @@ impl Oval {
     /// outline the ticks go around (a path this ellipse was fitted to), on the ray from the center
     /// through that point.
     pub fn ticks_outside(&self, cx: &ToolContext, outline: impl Fn(f64) -> Point) -> Vec<Overlay> {
+        self.ticks_at(cx, (0..360).step_by(TICK_DEG as usize).map(f64::from), outline)
+    }
+
+    /// [`Self::ticks_outside`] with a tick at each of `angles` (degrees) in their order.
+    pub fn ticks_at(&self, cx: &ToolContext, angles: impl Iterator<Item = f64>, outline: impl Fn(f64) -> Point) -> Vec<Overlay> {
         let c = self.center;
-        (0..360)
-            .step_by(TICK_DEG as usize)
+        angles
             .filter_map(|deg| {
-                let out = outline(f64::from(deg)) - c;
+                let out = outline(deg) - c;
                 let len = out.hypot();
                 let at = |px: f64| c + out * (1.0 + cx.tol(px) / len);
                 let (a, b) = (at(TICK_GAP_PX), at(TICK_GAP_PX + tick_length(deg)));
@@ -137,10 +143,10 @@ impl Oval {
         } else {
             // The major axis, then the axis nearest the page's horizontal.
             let mut phi = 0.5 * (2.0 * b).atan2(a - d);
-            while phi > std::f64::consts::FRAC_PI_4 {
+            if phi > std::f64::consts::FRAC_PI_4 {
                 phi -= std::f64::consts::FRAC_PI_2;
             }
-            while phi <= -std::f64::consts::FRAC_PI_4 {
+            if phi <= -std::f64::consts::FRAC_PI_4 {
                 phi += std::f64::consts::FRAC_PI_2;
             }
             phi

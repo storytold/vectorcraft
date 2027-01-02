@@ -51,10 +51,34 @@ fn within(key: &str, value: f64, lo: f64, hi: f64) -> Result<(), AttrRangeError>
     if (lo..=hi).contains(&value) { Ok(()) } else { Err(out(key, format!("`{key}` must be from {lo} to {hi}"))) }
 }
 
+/// The error for an attribute that isn't a whole number within `range`.
+fn not_whole(key: &str, range: &RangeInclusive<u8>) -> AttrRangeError {
+    out(key, format!("`{key}` must be a whole number from {} to {}", range.start(), range.end()))
+}
+
 impl CharStyle {
+    /// Checks the Warichu Settings Lines and Line Breaking Options that `attrs`, a style's JSON,
+    /// gives: whole numbers within their ranges. A style reads any number as a near count, so a
+    /// command checks its JSON with this first. The first one that isn't is the error; a value that
+    /// is not a number is left to the reader. A null miter limit is an error too: the reader takes
+    /// it as the largest one.
+    pub fn check_whole_numbers(attrs: &serde_json::Map<String, serde_json::Value>) -> Result<(), AttrRangeError> {
+        let chars = super::WARICHU_BREAK_CHARS;
+        for (key, range) in [("warichuLines", super::WARICHU_LINES), ("warichuCharsBefore", chars.clone()), ("warichuCharsAfter", chars)] {
+            let within = |v: f64| v.fract() == 0.0 && (f64::from(*range.start())..=f64::from(*range.end())).contains(&v);
+            if attrs.get(key).and_then(serde_json::Value::as_f64).is_some_and(|v| !within(v)) {
+                return Err(not_whole(key, &range));
+            }
+        }
+        if attrs.get("stroke_miter_limit").is_some_and(serde_json::Value::is_null) {
+            within("stroke_miter_limit", f64::INFINITY, *CHAR_MITER_LIMIT.start(), *CHAR_MITER_LIMIT.end())?;
+        }
+        Ok(())
+    }
+
     /// Checks each numeric attribute `check` names, by its JSON key, against the range the
     /// character style commands keep it to: size, leading, scales, tracking, kerning, baseline
-    /// shift, rotation, the character stroke's weight, miter limit and dashes, Small Caps, Insert
+    /// shift, rotation, paint opacity, the character stroke's weight, miter limit and dashes, Small Caps, Insert
     /// Aki, Tsume, diacritic positions, the Tate-chu-yoko offsets, the Warichu settings and the
     /// variable font axes. The first attribute out of its range is the error.
     pub fn check_ranges(&self, check: impl Fn(&str) -> bool) -> Result<(), AttrRangeError> {
@@ -100,7 +124,13 @@ impl CharStyle {
         }
         let lines = super::WARICHU_LINES;
         if check("warichuLines") && !lines.contains(&self.warichu_lines) {
-            return Err(out("warichuLines", format!("`warichuLines` must be a whole number from {} to {}", lines.start(), lines.end())));
+            return Err(not_whole("warichuLines", &lines));
+        }
+        let chars = super::WARICHU_BREAK_CHARS;
+        for (key, value) in [("warichuCharsBefore", self.warichu_chars_before), ("warichuCharsAfter", self.warichu_chars_after)] {
+            if check(key) && !chars.contains(&value) {
+                return Err(not_whole(key, &chars));
+            }
         }
         let scale = super::WARICHU_SCALE;
         for (key, value, lo, hi) in
@@ -108,6 +138,11 @@ impl CharStyle {
         {
             if check(key) {
                 within(key, value, lo, hi)?;
+            }
+        }
+        for (key, opacity) in [("fill_opacity", self.fill_opacity), ("stroke_opacity", self.stroke_opacity)] {
+            if check(key) {
+                within(key, f64::from(opacity), 0.0, 1.0)?;
             }
         }
         if check("stroke_width") {

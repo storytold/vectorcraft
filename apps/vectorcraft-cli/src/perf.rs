@@ -125,13 +125,27 @@ fn native_io(doc: &Document) -> Result<(), String> {
     Ok(())
 }
 
+/// The text of the `/proc` file at `path`. It is None when the system has no such file, and also
+/// when the file can't be read, which a message on `log` (stderr) then says.
+#[cfg(not(windows))]
+fn read_proc(path: &str, log: &mut impl std::io::Write) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            let _ = writeln!(log, "vectorcraft-cli: can't read {path}: {e}");
+            None
+        }
+    }
+}
+
 /// 1-minute load average (macOS / Linux), if available.
 #[cfg(not(windows))]
 fn load_average() -> Option<f64> {
     let out = std::process::Command::new("sysctl").args(["-n", "vm.loadavg"]).output().ok().filter(|o| o.status.success());
     let text = match out {
         Some(o) => String::from_utf8_lossy(&o.stdout).to_string(),
-        None => std::fs::read_to_string("/proc/loadavg").ok()?,
+        None => read_proc("/proc/loadavg", &mut std::io::stderr())?,
     };
     text.split_whitespace().map(|t| t.trim_matches(|c| c == '{' || c == '}')).find_map(|t| t.parse().ok())
 }
@@ -154,7 +168,7 @@ fn busy_cores(cores: usize) -> Option<f64> {
 fn busy_share([idle0, kernel0, user0]: [u64; 3], [idle1, kernel1, user1]: [u64; 3]) -> Option<f64> {
     let total = kernel1.checked_sub(kernel0)?.checked_add(user1.checked_sub(user0)?)?;
     let busy = total.checked_sub(idle1.checked_sub(idle0)?)?;
-    (total > 0).then(|| busy as f64 / total as f64)
+    (total > 0).then_some(busy as f64 / total as f64)
 }
 
 /// Milliseconds per pointer move of a Direct Selection drag of a handle, then of a segment, of a
@@ -207,7 +221,7 @@ fn edit_drags(n: usize) -> Result<(f64, f64), String> {
 fn rss_mb() -> Option<(f64, Option<f64>)> {
     let pid = std::process::id().to_string();
     let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &pid]).output().ok().filter(|o| o.status.success())?;
-    let peak = std::fs::read_to_string("/proc/self/status").ok().and_then(|status| vm_hwm_mb(&status));
+    let peak = read_proc("/proc/self/status", &mut std::io::stderr()).and_then(|status| vm_hwm_mb(&status));
     String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().ok().map(|kb| (kb / 1024.0, peak))
 }
 
@@ -273,7 +287,7 @@ fn pointing(n: usize, rows: &mut Vec<(String, f64)>) -> Result<(), String> {
     let view_rect = Rect::new(0.0, 0.0, 1600.0, 1200.0);
     rows.push((
         format!("smart guide targets in view ({n} paths)"),
-        median_ms(5, || drop(vectorcraft_engine::tools::guides::Targets::collect(&doc, &[], Some(view_rect)))),
+        median_ms(5, || drop(vectorcraft_engine::tools::guides::Targets::collect(&*doc, &[], Some(view_rect)))),
     ));
     // Adding one more object to a selection of half the document: the command a shift-click ends
     // in, without the pointer handling and hit test before it.
@@ -437,9 +451,9 @@ fn deep(n: usize) -> Result<(), String> {
     let fnv = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3));
     let doc = synthetic(n)?;
     let svg = vectorcraft_svg::export(&doc, &vectorcraft_svg::ExportOptions::default());
-    let saved = vectorcraft_format::save_file(&doc);
+    let saved = native_bytes(&doc)?;
     let reopened = vectorcraft_format::load(&saved).map_err(|e| e.to_string())?;
-    outln!("  output hash: SVG export {:016x}, save→open→save {:016x}", fnv(svg.as_bytes()), fnv(&vectorcraft_format::save_file(&reopened)));
+    outln!("  output hash: SVG export {:016x}, save→open→save {:016x}", fnv(svg.as_bytes()), fnv(&native_bytes(&reopened)?));
     note("after the SVG export and save→open→save");
     outln!("  tracked (no budget yet)");
     for (name, ms) in &rows {
@@ -451,6 +465,11 @@ fn deep(n: usize) -> Result<(), String> {
         outln!("{}", memory_row(&format!("{memory} {what}"), *mb, *peak));
     }
     Ok(())
+}
+
+/// Serializes native document bytes using the disk save options.
+fn native_bytes(doc: &Document) -> Result<Vec<u8>, String> {
+    vectorcraft_format::save_with(doc, &vectorcraft_format::SaveOptions::for_doc(doc)).map_err(|e| format!("save .vectorcraft: {e}"))
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -542,8 +561,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }) / points.len() as f64;
     rows.push(("hit test (per click)", hits, 2.0));
 
-    let mut bytes = vec![];
-    rows.push(("save .vectorcraft", median_ms(3, || bytes = vectorcraft_format::save_file(&doc)), 300.0));
+    let mut saved = Ok(Vec::new());
+    rows.push((
+        "save .vectorcraft",
+        median_ms(3, || {
+            if saved.is_ok() {
+                saved = native_bytes(&doc);
+            }
+        }),
+        300.0,
+    ));
+    let bytes = saved?;
     let mut failed = None;
     let open = median_ms(3, || {
         if let Err(e) = vectorcraft_format::load(&bytes) {
@@ -605,7 +633,7 @@ mod tests {
 
     #[test]
     fn native_io_exercises_the_application_save_and_open_commands() {
-        native_io(&synthetic(3).unwrap()).unwrap();
+        assert_eq!(native_io(&synthetic(3).unwrap()), Ok(()));
     }
 
     #[test]
@@ -665,6 +693,32 @@ mod tests {
             panic!("rss_mb gave no memory reading");
         };
         assert!(peak.is_some_and(|peak| peak > held - 16.0), "holding 64 MB: {held:.1} MB, after freeing it: {now:.1} MB, peak {peak:?}");
+    }
+
+    /// A missing file gives no message. One that can't be read as text gives None and a message
+    /// that names it, and still None when the message can't be written.
+    #[cfg(not(windows))]
+    #[test]
+    fn an_unreadable_system_file_is_reported_and_a_missing_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loadavg");
+        let path = path.to_str().unwrap();
+        let mut log = vec![];
+        assert_eq!(read_proc(path, &mut log), None);
+        assert!(log.is_empty(), "{}", String::from_utf8_lossy(&log));
+
+        std::fs::write(path, [0xff]).unwrap();
+        assert_eq!(read_proc(path, &mut log), None);
+        let text = String::from_utf8_lossy(&log);
+        assert!(text.starts_with(&format!("vectorcraft-cli: can't read {path}: ")), "{text}");
+        // An empty slice takes no bytes: every write to it fails.
+        let mut full: &mut [u8] = &mut [];
+        assert_eq!(read_proc(path, &mut full), None);
+
+        std::fs::write(path, "0.52 0.58 0.59 1/467 12345\n").unwrap();
+        log.clear();
+        assert_eq!(read_proc(path, &mut log).as_deref(), Some("0.52 0.58 0.59 1/467 12345\n"));
+        assert!(log.is_empty(), "{}", String::from_utf8_lossy(&log));
     }
 
     /// `vm_hwm_mb` reads the peak resident set size from the `VmHWM` line of a status text that

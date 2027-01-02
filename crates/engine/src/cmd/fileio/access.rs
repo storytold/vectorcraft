@@ -1,4 +1,6 @@
 use super::{EngineError, Result, Session, Value, bad, json};
+use vectorcraft_doc::source::SourceError;
+use vectorcraft_plugins::import::{self, Mode};
 
 // ---------- the file system (none on the web, where commands take and return bytes) ----------
 //
@@ -96,6 +98,15 @@ pub(crate) fn naming_as(e: EngineError, path: &str, name: &str) -> EngineError {
     }
 }
 
+/// [`naming_in_error`] for `real`, the real path of an open file that the read check refused
+/// ([`crate::file_access::check_read_real`]): the message names it by its file name, or as
+/// [`UNNAMED`] when that is not valid text, without looking the path up again.
+#[cfg(any(unix, windows))]
+pub(crate) fn naming_refused(e: EngineError, real: &std::path::Path) -> EngineError {
+    let name = real.file_name().and_then(|n| n.to_str()).unwrap_or(UNNAMED);
+    naming_as(e, &real.display().to_string(), name)
+}
+
 /// `msg` with `path` given as `name` where it begins a path the message is about: at the start of
 /// `msg` (`<path>: <reason>`), after a `: ` (`... outside the write root <root>: <path>`) or after
 /// `cannot resolve `, followed by the end, a separator, a `:` or a space. A root the message names
@@ -184,7 +195,8 @@ pub(crate) const IMAGE_OUTSIDE: &str = "a linked image file is outside the read 
 /// one; hidden layers and objects only with `hiddenLayers`, template layers and the opacity-mask
 /// and symbol editing layers never, opacity masks not with SVG Tiny 1.2, and objects with effects
 /// SVG has no filters for as the images the file draws of them), of the art the file draws for each
-/// placed document, and of the symbols, patterns and brushes that art uses; with
+/// placed document, and of the symbols, patterns and brushes that art uses, a placed document's art
+/// with the brushes of its own file; with
 /// Preserve Editing Capabilities, the native document the file carries names every linked file, the relative paths kept of them
 /// and each data set's image. The error names no file or folder.
 pub fn check_linked_images(cmd: &str, format: &str, st: &crate::DocState, d: &vectorcraft_doc::Document, p: &Value) -> Result<()> {
@@ -225,7 +237,10 @@ pub(crate) fn check_images_in(cmd: &str, format: &str, d: &vectorcraft_doc::Docu
     // The SVG draws the objects with effects it has no filters for as images of them, as the
     // encoder and the clipboard prepare them.
     let drawing_names = || {
-        let flat = crate::cmd::rasterfx::flatten_pixel_effects_for(d, !tiny);
+        use super::export::HiddenArtwork;
+        let written = if hidden { HiddenArtwork::Included } else { HiddenArtwork::Omitted };
+        let _written = crate::cmd::rasterfx::WrittenHidden::enter(written);
+        let (flat, ..) = crate::cmd::rasterfx::flatten_pixel_effects_for(d, !tiny);
         let d = flat.as_ref().unwrap_or(d);
         names(d) && super::svg::drawn(d, p).is_none_or(|files| files.iter().any(|f| names(f)))
     };
@@ -242,7 +257,8 @@ pub(crate) fn check_images_in(cmd: &str, format: &str, d: &vectorcraft_doc::Docu
 /// [`names_linked_scripts`] counts them with `d`'s artboards) and that document names a file
 /// outside them ([`crate::cmd::links::names_hidden_file`]: a linked image or placed file, the
 /// relative path kept of one taken from `base`, a data set's image, or stored brushes that can't be
-/// read). The error names no file or folder.
+/// read), or the file also holds the art of placed documents ([`copies_art`]) and a linked image in
+/// that art lies outside them. The error names no file or folder.
 pub(crate) fn check_native_images(
     cmd: &str,
     format: &str,
@@ -252,7 +268,47 @@ pub(crate) fn check_native_images(
 ) -> Result<()> {
     let carried =
         crate::file_access::current().is_some() && !matches!(format, "svg" | "svgz") && names_linked_scripts(cmd, format, p, d.artboards.len());
-    if carried && crate::cmd::links::names_hidden_file(d, base) { Err(bad(cmd, IMAGE_OUTSIDE)) } else { Ok(()) }
+    if carried && carried_names_hidden_file(format, copies_art(cmd, format, p), d, base) { Err(bad(cmd, IMAGE_OUTSIDE)) } else { Ok(()) }
+}
+
+/// Does a file in `format` that carries the native document of `d`, and with `copied` the art of its
+/// placed documents too ([`copies_art`]), name a file outside the read roots
+/// ([`check_native_images`])?
+pub(crate) fn carried_names_hidden_file(format: &str, copied: bool, d: &vectorcraft_doc::Document, base: crate::cmd::links::LinkBase) -> bool {
+    use crate::cmd::links::{names_hidden_file, placed_art_names_hidden_image, placed_groups_name_hidden_image};
+
+    let art_names = || {
+        // The opacity-mask and symbol editing layers are never written.
+        let d = &*d.without_edit_modes();
+        match format {
+            "vectorcraft" | "template" => placed_groups_name_hidden_image(d, base),
+            // A PDF has that copy only when art lies outside its artboards.
+            "pdf" => super::pdf::has_pasteboard_art(d) && placed_art_names_hidden_image(d, base),
+            _ => placed_art_names_hidden_image(d, base),
+        }
+    };
+    names_hidden_file(d, base) || copied && art_names()
+}
+
+/// Can a file in `format` with options `p` that carries the native document
+/// ([`names_linked_scripts`]) also hold the art of placed documents with the files of the linked
+/// images in it? A native file or template does in a version without placed documents, and a copy of
+/// the art for other apps does: a `.ai` or `.ait` file has one unless its `editingData` is off or its
+/// form is an older version's, which embeds the images, an EPS file has one with `editableEps`, and a
+/// PDF can have one. Options the encoder refuses count as holding it.
+pub(crate) fn copies_art(cmd: &str, format: &str, p: &Value) -> bool {
+    match format {
+        "vectorcraft" | "template" => {
+            p.get("version").and_then(Value::as_u64).is_some_and(|version| version < u64::from(vectorcraft_format::PLACED_SINCE))
+        }
+        "ai" | "ait" => {
+            let version = super::format(format).and_then(|f| super::legacy_ai::editing_version(cmd, f, p).ok());
+            p.get("editingData").and_then(Value::as_bool) != Some(false) && version.is_none_or(|v| v.number().is_none())
+        }
+        "eps" => p.get("editableEps").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false)),
+        "pdf" => true,
+        _ => false,
+    }
 }
 
 /// `doc` as a file written for the request being served carries it: without an Export for Screens
@@ -266,6 +322,26 @@ pub(crate) fn with_readable_settings_folder(doc: &vectorcraft_doc::Document) -> 
     let mut kept = doc.clone();
     kept.export_settings = settings;
     std::borrow::Cow::Owned(kept)
+}
+
+/// `doc` as a native file holds it: [`with_readable_settings_folder`], the previews of its placed
+/// documents in its color settings ([`crate::cmd::place::document::with_current_previews`]) and, unless
+/// the file keeps its linked images whole (`include_linked`), with a preview for each way its objects
+/// show a linked image ([`crate::cmd::links::with_previews_apart`]).
+pub(super) fn for_native_file(doc: &vectorcraft_doc::Document, include_linked: bool) -> std::borrow::Cow<'_, vectorcraft_doc::Document> {
+    use std::borrow::Cow;
+    let previews: fn(&vectorcraft_doc::Document) -> Cow<'_, vectorcraft_doc::Document> =
+        if include_linked { crate::cmd::place::document::with_current_previews } else { crate::cmd::links::with_previews_apart };
+    match with_readable_settings_folder(doc) {
+        Cow::Borrowed(doc) => previews(doc),
+        Cow::Owned(kept) => {
+            let apart = match previews(&kept) {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(apart) => Some(apart),
+            };
+            Cow::Owned(apart.unwrap_or(kept))
+        }
+    }
 }
 
 /// `path` checked for writing against the automation roots in force.
@@ -309,14 +385,204 @@ pub(crate) fn with_read_limit<T>(max: usize, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// The limit [`with_read_limit`] set on the calling thread, to set on a thread that reads for it.
+pub(crate) fn read_limit() -> Option<usize> {
+    READ_LIMIT.with(std::cell::Cell::get)
+}
+
+/// Sets the limit that [`read_limit`] gives on the calling thread, for the work of an export that another
+/// thread does for it.
+pub(crate) fn set_read_limit(limit: Option<usize>) {
+    READ_LIMIT.with(|current| current.set(limit));
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 thread_local! {
     /// The paths [`read_file`] has read on this thread, in order.
     pub(crate) static FILES_READ: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Check a document prefix that already exceeds the FreeHand input limit.
+/// ZIP-based CDR needs the directory at the end of the stream. Its local header
+/// rules out a FreeHand drawing even if the name ends in .fh11 or .ft11.
+pub fn check_document_prefix(name: &str, prefix: &[u8]) -> std::io::Result<()> {
+    document_prefix_limit(name, prefix, None).map(drop)
+}
+
+/// After the FreeHand probe, an extension-only match may continue up to the
+/// eligible plug-in's limit. Templates and libraries do not use plug-ins.
+pub fn document_prefix_limit(name: &str, prefix: &[u8], mode: Option<Mode>) -> std::io::Result<Option<usize>> {
+    if prefix.starts_with(b"PK\x03\x04") || super::load::detect_prefix(name, prefix).is_none_or(|f| f.id != "freehand") {
+        return Ok(None);
+    }
+    if !vectorcraft_freehand::is_freehand(prefix) && mode.is_some_and(|mode| super::importer::handles_extension(name, mode)) {
+        return Ok(Some(import::MAX_INPUT_BYTES));
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the FreeHand file is larger than can be read"))
+}
+
+/// The input limit of importer plug-ins, when one lists the extension of `name` and the limit is
+/// below `limit`. A file that only the plug-in can read is not read past it.
+pub fn importer_probe(name: &str, limit: usize, mode: Option<Mode>) -> Option<usize> {
+    (import::MAX_INPUT_BYTES < limit && mode.is_some_and(|mode| super::importer::handles_extension(name, mode))).then_some(import::MAX_INPUT_BYTES)
+}
+
+/// The input limit of importer plug-ins, when one lists the extension of `name` and the limit is
+/// above `limit`, as it is on 32-bit builds: how far a file past `limit` that isn't a FreeHand
+/// drawing ([`document_prefix_limit`]) may be read for the plug-in.
+pub fn importer_reach(name: &str, limit: usize, mode: Option<Mode>) -> Option<usize> {
+    (import::MAX_INPUT_BYTES > limit && mode.is_some_and(|mode| super::importer::handles_extension(name, mode))).then_some(import::MAX_INPUT_BYTES)
+}
+
+/// Whether the document that starts with `prefix`, already past its importer's limit, is one that
+/// only the importer can read.
+pub fn past_importer_limit(name: &str, prefix: &[u8], mode: Option<Mode>) -> bool {
+    if prefix.len() <= import::MAX_INPUT_BYTES || !mode.is_some_and(|mode| super::importer::handles_extension(name, mode)) {
+        return false;
+    }
+    match document_prefix_limit(name, prefix, mode) {
+        Ok(Some(max)) => prefix.len() > max,
+        // What a ZIP file holds is known only at its end.
+        Ok(None) => {
+            let text = super::TEXT_DOCUMENT_EXTS.contains(&super::extension(name).as_str());
+            !text && !prefix.starts_with(b"PK\x03\x04") && super::load::detect_prefix(name, prefix).is_none()
+        }
+        Err(_) => false,
+    }
+}
+
+/// Check a command's inline document before allocating its full decoded size.
+/// Stop at the first complete base64 group that could take it over the limit.
+pub(crate) fn check_document_data(name: &str, data: &str, limit: usize) -> Result<()> {
+    check_document_data_for(name, data, limit, None)
+}
+
+/// The start of `data` up to the first complete group that takes it past `limit` bytes, when the
+/// data is that long.
+fn decode_past(data: &str, limit: usize) -> Result<Option<Vec<u8>>> {
+    let groups = limit / 3 + 1;
+    if data.len() / 4 < groups {
+        return Ok(None);
+    }
+    let mut symbols = data.bytes().enumerate().filter(|(_, b)| !b.is_ascii_whitespace());
+    let Some((last, _)) = symbols.nth(groups * 4 - 1) else { return Ok(None) };
+    let prefix = data.get(..=last).and_then(vectorcraft_format::base64_decode);
+    prefix.map(Some).ok_or_else(|| EngineError::Other("bad base64".into()))
+}
+
+pub(super) fn check_document_data_for(name: &str, data: &str, limit: usize, mode: Option<Mode>) -> Result<()> {
+    check_document_data_memory(data, WHOLE_STEP)?;
+    if let Some(max) = importer_probe(name, limit, mode)
+        && decode_past(data, max)?.is_some_and(|prefix| past_importer_limit(name, &prefix, mode))
+    {
+        return Err(EngineError::Other(import::too_large().to_string()));
+    }
+    let Some(prefix) = decode_past(data, limit)? else { return Ok(()) };
+    if prefix.len() > limit
+        && let Some(max) = document_prefix_limit(name, &prefix, mode).map_err(|e| EngineError::Other(e.to_string()))?
+        && vectorcraft_format::base64_decoded_len(data) > max as u64
+    {
+        return Err(EngineError::Other(import::too_large().to_string()));
+    }
+    Ok(())
+}
+
+/// Read from one open handle. Stop after the first excess byte for FreeHand,
+/// otherwise keep the prefix and continue on the same stream.
+pub fn read_document_stream(name: &str, stream: impl std::io::Read, limit: usize) -> std::io::Result<Vec<u8>> {
+    read_document_stream_for(name, stream, limit, None)
+}
+
+/// How much of a file can be read whole before checking free memory.
+const WHOLE_STEP: usize = 512 << 20;
+
+fn check_document_data_memory(data: &str, step: usize) -> Result<()> {
+    use vectorcraft_doc::source::{free_memory, need_memory};
+    if data.len() / 4 * 3 > step && free_memory().is_some() {
+        let decoded = vectorcraft_format::base64_decoded_len(data);
+        if decoded > step as u64 {
+            need_memory(decoded)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reads up to `step` bytes before checking memory. Then grows by an eighth of the bytes held,
+/// with a minimum of `step / 8` and one byte. Checks the full new capacity while the old one is live.
+fn read_rest(mut stream: impl std::io::Read, bytes: &mut Vec<u8>, step: usize) -> std::io::Result<()> {
+    use std::io::Read;
+    use vectorcraft_doc::source::{SourceError, free_memory, need_memory};
+    let full = |e: String| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e);
+    // Free memory that can no longer be read during the read is an error too.
+    let known = free_memory().is_some();
+    loop {
+        let read = if bytes.len() < step {
+            step - bytes.len()
+        } else {
+            // A file that ends here needs no more memory.
+            let mut next = Vec::new();
+            if stream.by_ref().take(1).read_to_end(&mut next)? == 0 {
+                return Ok(());
+            }
+            let more = (bytes.len() / 8).max(step / 8).max(1);
+            if bytes.capacity() - bytes.len() < more {
+                if known {
+                    need_memory((bytes.len() as u64).saturating_add(more as u64)).map_err(|e| full(e.to_string()))?;
+                }
+                bytes.try_reserve_exact(more).map_err(|_| full(SourceError::Memory.to_string()))?;
+            }
+            bytes.append(&mut next);
+            more - 1
+        };
+        if stream.by_ref().take(read as u64).read_to_end(bytes)? < read {
+            return Ok(());
+        }
+    }
+}
+
+/// Use the same open stream for the probe and any bounded importer continuation.
+pub fn read_document_stream_for(name: &str, mut stream: impl std::io::Read, limit: usize, mode: Option<Mode>) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    if let Some(max) = importer_probe(name, limit, mode) {
+        stream.by_ref().take(max as u64 + 1).read_to_end(&mut bytes)?;
+        if past_importer_limit(name, &bytes, mode) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, import::too_large().to_string()));
+        }
+    }
+    let left = (limit as u64).saturating_add(1).saturating_sub(bytes.len() as u64);
+    read_rest(stream.by_ref().take(left), &mut bytes, WHOLE_STEP)?;
+    if bytes.len() > limit {
+        let cap = document_prefix_limit(name, &bytes, mode)?;
+        if let Some(max) = cap.or_else(|| importer_reach(name, limit, mode)) {
+            stream.by_ref().take((max + 1).saturating_sub(bytes.len()) as u64).read_to_end(&mut bytes)?;
+            if bytes.len() <= max {
+                return Ok(bytes);
+            }
+            if cap.is_some() || past_importer_limit(name, &bytes, mode) {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, import::too_large().to_string()));
+            }
+        }
+        read_rest(stream, &mut bytes, WHOLE_STEP)?;
+    }
+    Ok(bytes)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) use read_file as read_document_file;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_document_file(path: &str) -> Result<Vec<u8>> {
+    read_file_with(path, true, None)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_file(path: &str) -> Result<Vec<u8>> {
+    read_file_with(path, false, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn read_file_with(path: &str, document: bool, mode: Option<Mode>) -> Result<Vec<u8>> {
     use std::io::Read;
     may_read(path)?;
     #[cfg(test)]
@@ -329,9 +595,10 @@ pub(crate) fn read_file(path: &str) -> Result<Vec<u8>> {
     // (`with_read_limit`) at most its own count, whichever is smaller.
     let script = crate::file_access::in_script_command().then_some(SCRIPT_OPEN_MAX_BYTES);
     let scoped = READ_LIMIT.with(std::cell::Cell::get);
-    let Some(cap) = [script, scoped].into_iter().flatten().min() else {
+    let cap = [script, scoped].into_iter().flatten().min();
+    if !document && cap.is_none() {
         return std::fs::read(path).map_err(|e| EngineError::Other(format!("{path}: {e}")));
-    };
+    }
     let too_large = |bytes: u64| {
         if script.is_some_and(|max| bytes > max as u64) {
             Some(EngineError::Other(format!("{path}: {SCRIPT_OPEN_TOO_LARGE}")))
@@ -349,12 +616,75 @@ pub(crate) fn read_file(path: &str) -> Result<Vec<u8>> {
     if let Some(e) = too_large(meta.len()) {
         return Err(e);
     }
-    let mut bytes = Vec::new();
-    file.take(cap as u64 + 1).read_to_end(&mut bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let mut stream = file.take(cap.map_or(u64::MAX, |n| (n as u64).saturating_add(1)));
+    // A read that stops before the limits of FreeHand drawings and importers needs no probe for them.
+    let limit = super::freehand_input_limit();
+    let bytes = if document && cap.is_none_or(|n| n > limit.min(import::MAX_INPUT_BYTES)) {
+        read_document_stream_for(path, stream, limit, mode).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
+    } else {
+        // One more than the file holds, so the read that finds its end doesn't grow the buffer.
+        let mut bytes = Vec::new();
+        let space = usize::try_from(meta.len()).unwrap_or(usize::MAX).saturating_add(1);
+        bytes.try_reserve_exact(space).map_err(|_| EngineError::Other(format!("{path}: {}", vectorcraft_doc::source::SourceError::Memory)))?;
+        stream.read_to_end(&mut bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+        bytes
+    };
     match too_large(bytes.len() as u64) {
         Some(e) => Err(e),
         None => Ok(bytes),
     }
+}
+
+/// The document file at `path`, opened to be read in parts. `None` when it may not be read, can't be
+/// opened or is past the command's read limit. [`read_document_file`] reports those errors.
+/// Cancellation or a change detected during the read returns an error directly.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn open_document_file(path: &str) -> Result<Option<super::reader::OpenFile>> {
+    use vectorcraft_doc::source::{OpenFile, SourceError};
+
+    // Asked before the first bytes are read, and again of the file that was opened.
+    let allowed = may_read(path).is_ok() && std::fs::metadata(path).is_ok_and(|meta| hash_read_allowed(meta.len()));
+    if !allowed {
+        return Ok(None);
+    }
+    match OpenFile::open(std::path::Path::new(path)) {
+        Ok(file) => Ok(Some(file).filter(|file| hash_read_allowed(file.len()))),
+        Err(e @ (SourceError::Cancelled | SourceError::Changed)) => Err(e.into()),
+        Err(_) => Ok(None),
+    }
+}
+
+/// No file: the browser hands the bytes of a file over.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn open_document_file(_: &str) -> Result<Option<super::reader::OpenFile>> {
+    Ok(None)
+}
+
+/// The drawing at `path` that an external reference names, opened to be read in parts. `None` when it
+/// may not be read or there is no such file. Any other failure to open it, or a change meanwhile, is an error.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn open_xref(path: &str) -> std::result::Result<Option<super::reader::OpenFile>, SourceError> {
+    if may_read(path).is_err() {
+        return Ok(None);
+    }
+    if_there(super::reader::OpenFile::open(std::path::Path::new(path)))
+}
+
+/// The file `opened`; `None` when it did not open because there is none at its path or it may not be read.
+#[cfg(not(target_arch = "wasm32"))]
+fn if_there(opened: std::result::Result<super::reader::OpenFile, SourceError>) -> std::result::Result<Option<super::reader::OpenFile>, SourceError> {
+    use std::io::ErrorKind::{InvalidInput, NotADirectory, NotFound, PermissionDenied};
+    match opened {
+        // `InvalidInput` is a folder, a device or a path that can't name a file.
+        Err(SourceError::Io(e)) if matches!(e.kind(), NotFound | PermissionDenied | InvalidInput | NotADirectory) => Ok(None),
+        opened => opened.map(Some),
+    }
+}
+
+/// No file: the browser has no folder to find a drawing in.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn open_xref(_: &str) -> std::result::Result<Option<super::reader::OpenFile>, SourceError> {
+    Ok(None)
 }
 
 /// Whether a streamed fingerprint fits the active command's read budget.
@@ -391,6 +721,11 @@ pub(crate) fn hash_file_from_metadata(path: &str, before: &std::fs::Metadata) ->
     if read != size || !same_hash_source(before, &file.metadata().ok()?) || !same_hash_source(before, &file_metadata(path)?) {
         return None;
     }
+    // The metadata names the file itself on Unix alone.
+    #[cfg(windows)]
+    if vectorcraft_doc::source::open_file_id(&file) != vectorcraft_doc::source::file_id(std::path::Path::new(path)) {
+        return None;
+    }
     Some(hash)
 }
 
@@ -416,6 +751,103 @@ pub(crate) fn hash_file(_: &str, _: u64) -> Option<String> {
     None
 }
 
+/// How many bytes [`file_sha256`] and [`same_contents`] hold of a file at a time.
+#[cfg(not(target_arch = "wasm32"))]
+const COMPARED_AT_ONCE: usize = 1 << 16;
+
+/// Whether the file at `path` can be opened, is still `size` bytes long and is within the command's read
+/// limit.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn can_read(path: &str, size: u64) -> bool {
+    hash_read_allowed(size) && read_file_head(path, 0).is_ok() && file_stamp(path).is_some_and(|(now, _)| now == size)
+}
+
+/// No file: the browser has none on disk.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn can_read(_: &str, _: u64) -> bool {
+    false
+}
+
+/// Whether the open `file` and the one at `path` are still the file whose metadata was `before`.
+#[cfg(not(target_arch = "wasm32"))]
+fn still_the_file(before: &std::fs::Metadata, file: &std::fs::File, path: &str) -> bool {
+    [file.metadata().ok(), file_metadata(path)].iter().flatten().filter(|now| same_hash_source(before, now)).count() == 2
+}
+
+/// The SHA-256 of the file at `path`, which is not held whole. `None` when it isn't a regular file, is
+/// larger than the command's read limit, changes while it is read or can't be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn file_sha256(path: &str) -> Option<[u8; 32]> {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+
+    may_read(path).ok()?;
+    let before = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
+    let size = before.len();
+    if !hash_read_allowed(size) {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?.take(size.saturating_add(1));
+    let mut part = vec![0; COMPARED_AT_ONCE];
+    let mut sha = sha2::Sha256::new();
+    let mut read = 0;
+    loop {
+        match file.read(&mut part) {
+            Ok(0) => {
+                let same = read == size && still_the_file(&before, file.get_ref(), path);
+                return same.then(|| sha.finalize().into());
+            }
+            Ok(n) => {
+                sha.update(part.get(..n)?);
+                read += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// No file: the browser has none on disk.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn file_sha256(_: &str) -> Option<[u8; 32]> {
+    None
+}
+
+/// Whether the file at `path` is a regular file with the contents of `held`. Neither is held whole for
+/// it. `false` when the file at `path` can't be read or changes meanwhile. An error when `held` can't
+/// be read or changed, once a file of its size was found at `path`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn same_contents(path: &str, held: vectorcraft_doc::source::Source<'_>) -> Result<bool> {
+    use std::io::Read as _;
+    use vectorcraft_doc::source::SourceError;
+
+    if may_read(path).is_err() {
+        return Ok(false);
+    }
+    let Some(before) = std::fs::metadata(path).ok().filter(|meta| meta.is_file() && meta.len() == held.len()) else { return Ok(false) };
+    let Ok(mut file) = std::fs::File::open(path) else { return Ok(false) };
+    let mut held_bytes = held.reader(0);
+    let (mut there, mut here) = (vec![0; COMPARED_AT_ONCE], vec![0; COMPARED_AT_ONCE]);
+    let (mut left, mut same) = (held.len(), true);
+    while same && left > 0 {
+        let n = usize::try_from(left).unwrap_or(usize::MAX).min(COMPARED_AT_ONCE);
+        there.truncate(n);
+        here.truncate(n);
+        held_bytes.read_exact(&mut here).map_err(SourceError::from)?;
+        same = file.read_exact(&mut there).is_ok() && there == here;
+        left -= n as u64;
+    }
+    // Contents compared while `held` was written to are those of neither of its versions.
+    held.finish()?;
+    Ok(same && still_the_file(&before, &file, path))
+}
+
+/// No file: the browser has none on disk.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn same_contents(_: &str, _: vectorcraft_doc::source::Source<'_>) -> Result<bool> {
+    Ok(false)
+}
+
 /// The first `max` bytes of the file at `path` (all of it when it is shorter). Anything but a
 /// regular file (a folder, a pipe, a device) is refused, also through a link.
 #[cfg(not(target_arch = "wasm32"))]
@@ -430,18 +862,144 @@ pub(crate) fn read_file_head(path: &str, max: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Writes the file at `path`, which a command's params name, unless a read-only file is there
+/// ([`check_writable`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
+    let writable = |now: &str| check_writable(path, now);
+    write_bytes(path, bytes, || writable(path), writable).map_err(|failed| failed.error)
+}
+
+/// What a write that failed left at its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) enum Left {
+    /// The file as it was, or none where there was none.
+    Unchanged,
+    /// The new content, whole: only the folder could not be flushed afterwards.
+    Written,
+    /// A part of the new content or, on Windows, no file where there was one. The error names where the
+    /// whole content is kept, and the file as it was.
+    Damaged,
+}
+
+/// A failed [`write_file_leaving`].
+pub(crate) struct WriteFailed {
+    pub(crate) left: Left,
+    pub(crate) error: EngineError,
+}
+
+impl From<EngineError> for WriteFailed {
+    fn from(error: EngineError) -> Self {
+        WriteFailed { left: Left::Unchanged, error }
+    }
+}
+
+/// Whether a write may replace the file at the path that it gets. The writer asks right before it does
+/// ([`write_checked`]), and an error leaves the file as it is.
+pub(crate) type Replaceable<'a> = &'a dyn Fn(&str) -> Result<()>;
+
+/// Writes a file of the app's own folders, with what a failed write left at `path`. It does not look whether
+/// the file there is read-only. `replaceable` is for a file that another program can change meanwhile.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_file_leaving(path: &str, bytes: &[u8], replaceable: Option<Replaceable<'_>>) -> std::result::Result<(), WriteFailed> {
+    write_bytes(path, bytes, || Ok(()), |now| replaceable.map_or(Ok(()), |replaceable| replaceable(now)))
+}
+
+/// Writes `bytes` to the file at `path`, with what a failed write left there. `writable` is asked before the
+/// write starts, and `replaceable` as [`Replaceable`] is.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_bytes(
+    path: &str,
+    bytes: &[u8],
+    writable: impl FnOnce() -> Result<()>,
+    replaceable: impl Fn(&str) -> Result<()>,
+) -> std::result::Result<(), WriteFailed> {
     // Work that stops early for a cancel can leave a truncated result: none of it is written.
-    vectorcraft_doc::cancel::check()?;
+    vectorcraft_doc::cancel::check().map_err(EngineError::from)?;
     may_write(path)?;
+    writable()?;
+    let own = super::own_file::may_replace(path)?;
+    #[cfg(test)]
+    if let Some(Some(left)) = WRITES_LEAVE.with(|w| w.borrow_mut().pop_front()) {
+        let there = match left {
+            Left::Unchanged => None,
+            Left::Written => Some(bytes),
+            Left::Damaged => bytes.get(..bytes.len() / 2),
+        };
+        if let Some(there) = there {
+            std::fs::write(path, there).map_err(|e| write_error(path, e))?;
+        }
+        return Err(WriteFailed { left, error: EngineError::Other(format!("{path}: the write left {left:?}")) });
+    }
     // Never a half-written file: see [`vectorcraft_format::write_atomic`].
-    write_checked(path, |f| std::io::Write::write_all(f, bytes)).map_err(|e| write_error(path, e))
+    let (mut metadata, copied) = (None, std::cell::Cell::new(None));
+    let written = write_checked(
+        path,
+        (own, &copied),
+        |now| own_unchanged(path, now, own).and_then(|()| replaceable(now)),
+        |f| {
+            std::io::Write::write_all(f, bytes)?;
+            if own {
+                metadata = f.metadata().ok();
+            }
+            Ok(())
+        },
+    );
+    if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true)
+        && let Some(metadata) = copied.take().or(metadata)
+        && own
+    {
+        super::own_file::replaced(path, &metadata_of_written(metadata, path), <sha2::Sha256 as sha2::Digest>::digest(bytes).into());
+    }
+    written.map_err(|e| {
+        let left = match &e {
+            e if vectorcraft_format::put_in_place(e) => Left::Written,
+            e if vectorcraft_format::overwrite_cut_short(e) => Left::Damaged,
+            _ => Left::Unchanged,
+        };
+        WriteFailed { left, error: write_error(path, e) }
+    })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// What the next writes of [`write_file_leaving`] on this thread fail with, one entry a write.
+    /// `None` writes as usual.
+    pub(crate) static WRITES_LEAVE: std::cell::RefCell<std::collections::VecDeque<Option<Left>>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    /// The folders of files written on this thread don't answer [`folder_flushed`].
+    pub(crate) static FOLDERS_SILENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Flushes the folder of the file just written at `path`. A write is not held up by a folder that
+/// does not answer in time ([`vectorcraft_format::sync_parent`]); here that is an error.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn folder_flushed(path: &str) -> Result<()> {
+    let flushed = vectorcraft_format::parent_flushed(std::path::Path::new(path)).map_err(|e| write_error(path, e))?;
+    #[cfg(test)]
+    let flushed = flushed && !FOLDERS_SILENT.get();
+    if !flushed {
+        return Err(EngineError::Other(format!("{path}: The file was written. Its folder could not be flushed: it did not answer in time")));
+    }
+    Ok(())
 }
 
 /// Commit an engine export with replacement checks. A name taken during encoding is returned
-/// to the caller for confirmation; an approved existing destination may be replaced.
-pub(crate) fn write_export_file(path: &str, bytes: &[u8], check: Option<&super::ReplaceCheck>) -> Result<bool> {
+/// to the caller for confirmation; an approved existing destination may be replaced, unless it has
+/// come to lead to a file in `lossy` (a [`super::lossy_source`] and the command) since the command
+/// checked its files.
+pub(crate) fn write_export_file(
+    path: &str,
+    bytes: &[u8],
+    check: Option<&super::ReplaceCheck>,
+    lossy: Option<(&super::LossySource, &str)>,
+) -> Result<bool> {
+    let write_file = |path: &str, bytes: &[u8]| {
+        if let Some((source, cmd)) = lossy {
+            super::check_files_not_lossy_overwrite(source, [path], cmd)?;
+        }
+        write_file(path, bytes)
+    };
     let Some(check) = check else {
         write_file(path, bytes)?;
         return Ok(true);
@@ -475,54 +1033,295 @@ pub(crate) fn write_export_file(path: &str, bytes: &[u8], check: Option<&super::
 /// are checked ([`crate::file_access::writes_checked`]), the folder that receives the file is
 /// checked again as it is opened, and the file goes into that open folder
 /// ([`vectorcraft_format::write_atomic_checked`]): a folder on the path that is replaced after the
-/// check does not redirect the write.
+/// check does not redirect the write. A file put in place is given to the thread's write record
+/// ([`crate::file_access::with_write_record`]). A name noted as free ([`super::expect_new`]) is only
+/// created: a file there by now is kept, and the write after that refusal replaces it, unless the
+/// caller asks about the file first ([`super::asking_if_taken`]). `replaceable` is asked just before
+/// the writer replaces the file, for `path` and for the file's path in the opened folder, which can
+/// have moved since. A folder that moved to a path that is not UTF-8 text gets no file. While writes
+/// are not checked `replaceable` is asked for `path` only. `own` says that `path` leads or led to the
+/// document's own file ([`super::own_file::may_replace`]). `copied` gets the metadata of the file when the
+/// content was copied into it.
 #[cfg(not(target_arch = "wasm32"))]
-fn write_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
-    let path = std::path::Path::new(path);
-    if !crate::file_access::writes_checked() {
-        return vectorcraft_format::write_atomic_with(path, fill);
+fn write_checked(
+    path: &str,
+    (own, copied): (bool, &std::cell::Cell<Option<std::fs::Metadata>>),
+    replaceable: impl Fn(&str) -> Result<()>,
+    fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if super::expects_new(path) {
+        return create_checked(path, |f| fill(f).and_then(|()| replaceable(path).map_err(std::io::Error::other))).map_err(|e| {
+            if !vectorcraft_format::name_taken(&e) {
+                return e;
+            }
+            super::new_names::refuse_taken(path);
+            std::io::Error::new(e.kind(), super::new_names::NAME_TAKEN)
+        });
     }
-    vectorcraft_format::write_atomic_checked(path, fill, |opened| {
-        // On Unix `opened` is the open folder's real path with the file's name: compared as it is,
-        // without looking the folder up again. Elsewhere it is `path` itself.
-        #[cfg(unix)]
-        let checked = crate::file_access::check_write_real(opened);
-        #[cfg(not(unix))]
-        let checked = crate::file_access::check_write_unrecorded(&opened.to_string_lossy());
-        checked.map_err(std::io::Error::other)
-    })
+    let (named, path) = (path, std::path::Path::new(path));
+    let committed = std::cell::RefCell::new(None::<std::path::PathBuf>);
+    let check = || {
+        // The folder can be back at `path` after a move, which `committed` does not tell.
+        let opened = committed.borrow().clone();
+        let asked = replaceable(named).and_then(|()| match opened.as_deref().filter(|opened| *opened != path) {
+            None => Ok(()),
+            Some(opened) => match opened.to_str() {
+                Some(opened) => replaceable(opened),
+                None if leads_to(named, opened) => Ok(()),
+                None => Err(EngineError::Other("the folder moved while the file was written".into())),
+            },
+        });
+        asked.map_err(std::io::Error::other)
+    };
+    let before_replace = super::own_file::BeforeReplace { check, own, copied };
+    let written = if !crate::file_access::writes_checked() {
+        vectorcraft_format::write_atomic_with_check(path, fill, before_replace)
+    } else {
+        let allowed = |opened: &std::path::Path| {
+            *committed.borrow_mut() = Some(opened.to_path_buf());
+            // On Unix `opened` is the open folder's real path with the file's name: compared as it is,
+            // without looking the folder up again. Elsewhere it is `path` itself.
+            #[cfg(unix)]
+            let checked = crate::file_access::check_write_real(opened);
+            #[cfg(not(unix))]
+            let checked = crate::file_access::check_write_unrecorded(&opened.to_string_lossy());
+            checked.map_err(std::io::Error::other)
+        };
+        vectorcraft_format::write_atomic_checked_with(path, fill, allowed, before_replace)
+    };
+    note_in_place(committed.into_inner().as_deref().unwrap_or(path), &written);
+    written
 }
 
-/// The error writing `path` failed with: [`EngineError::Cancelled`] for work canceled before the
-/// file was put in place ([`vectorcraft_format::write_atomic_with`]), otherwise the path and the reason.
+/// Whether `path`, with its links followed, is `real`, or would be once a file is there. A path that may
+/// not be written is not.
+#[cfg(not(target_arch = "wasm32"))]
+fn leads_to(path: &str, real: &std::path::Path) -> bool {
+    if crate::file_access::check_write_unrecorded(path).is_err() {
+        return false;
+    }
+    // A name alone has no folder to follow.
+    let Ok(path) = std::path::absolute(path) else { return false };
+    let followed = path.canonicalize().or_else(|_| {
+        let (folder, name) = path.parent().zip(path.file_name()).ok_or(std::io::ErrorKind::NotFound)?;
+        Ok::<_, std::io::Error>(folder.canonicalize()?.join(name))
+    });
+    followed.is_ok_and(|followed| followed == real)
+}
+
+/// Gives `path`, where a write put its file (the path its last check was given, when writes are
+/// checked), to the thread's write record ([`crate::file_access::with_write_record`]) when the write
+/// that ended with `written` put the file in place, also when only flushing its folder failed
+/// afterwards ([`vectorcraft_format::put_in_place`]). A write that failed while it overwrote the file
+/// ([`vectorcraft_format::overwrite_cut_short`]) is not given to the record, but the contents noted
+/// for the file are forgotten.
+#[cfg(not(target_arch = "wasm32"))]
+fn note_in_place(path: &std::path::Path, written: &std::io::Result<()>) {
+    if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true) {
+        crate::file_access::note_written(path);
+    } else if written.as_ref().is_err_and(vectorcraft_format::overwrite_cut_short) {
+        crate::file_access::forget_overwritten(path);
+    }
+}
+
+/// An own file (`own`) at `path`, which is at `now`, is compared again with the version that the write may
+/// replace ([`super::own_file::unchanged_at`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn own_unchanged(path: &str, now: &str, own: bool) -> Result<()> {
+    if own { super::own_file::unchanged_at(path, now) } else { Ok(()) }
+}
+
+/// Preserves cancellation, changed-file and read-only file errors. Other errors include the path and
+/// reason.
 #[cfg(not(target_arch = "wasm32"))]
 fn write_error(path: &str, error: std::io::Error) -> EngineError {
     if error.get_ref().is_some_and(|e| e.is::<vectorcraft_doc::cancel::Cancelled>()) {
         return EngineError::Cancelled;
     }
-    EngineError::Other(format!("{path}: {error}"))
+    match error.get_ref().and_then(|e| e.downcast_ref::<EngineError>()) {
+        Some(EngineError::ChangedOnDisk) => EngineError::ChangedOnDisk,
+        // [`refuse_read_only`]'s message has the path.
+        Some(EngineError::ReadOnlyLocation(why)) => EngineError::ReadOnlyLocation(why.clone()),
+        _ => EngineError::Other(format!("{path}: {error}")),
+    }
 }
 
-/// [`write_file`] with what `fill` writes into the file (a save streamed into it).
+/// Whether the limits in force allow `path` to be read ([`crate::file_access::check_read`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn readable(path: &std::path::Path) -> bool {
+    path.to_str().is_some_and(|path| crate::file_access::check_read(path).is_ok())
+}
+
+/// `why` the file at `path` could not be opened, with the copies that a save cut short left of a file of
+/// that name ([`vectorcraft_format::copies_left_by_a_save`]): the file itself can be cut short or
+/// missing then. Nothing is looked at when `path` may not be read, and only copies that may be read are
+/// named.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn naming_copies_left(path: &str, why: String) -> String {
+    const MOST: usize = 4;
+    let path = std::path::Path::new(path);
+    if !readable(path) {
+        return why;
+    }
+    let copies = vectorcraft_format::copies_left_by_a_save(path, readable);
+    let named: Vec<_> = copies.iter().filter_map(|copy| copy.to_str()).take(MOST).collect();
+    if named.is_empty() {
+        return why;
+    }
+    format!("{why}. A save that was cut short left these copies of a file with this name: {}", named.join(", "))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn naming_copies_left(_: &str, why: String) -> String {
+    why
+}
+
+/// [`naming_copies_left`] for `error`. A canceled open and other typed errors stay as they are.
+pub(super) fn naming_kept_copies(path: Option<&str>, error: EngineError) -> EngineError {
+    match (path, error) {
+        (Some(path), EngineError::Other(why)) => EngineError::Other(naming_copies_left(path, why)),
+        (_, error) => error,
+    }
+}
+
+/// [`write_file`] with what `fill` writes into the file (an export streamed into it).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
     vectorcraft_doc::cancel::check()?;
     may_write(path)?;
-    write_checked(path, |f| fill(f)).map_err(|e| write_error(path, e))
+    check_writable(path, path)?;
+    let own = super::own_file::may_replace(path)?;
+    let mut hash = <sha2::Sha256 as sha2::Digest>::new();
+    let (mut metadata, copied) = (None, std::cell::Cell::new(None));
+    let written = write_checked(
+        path,
+        (own, &copied),
+        |now| check_writable(path, now).and_then(|()| own_unchanged(path, now, own)),
+        |f| {
+            if own {
+                fill(&mut super::save::Hashed { inner: f, hash: &mut hash })?;
+                metadata = f.metadata().ok();
+                Ok(())
+            } else {
+                fill(f)
+            }
+        },
+    );
+    if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true)
+        && let Some(metadata) = copied.take().or(metadata)
+        && own
+    {
+        super::own_file::replaced(path, &metadata_of_written(metadata, path), sha2::Digest::finalize(hash).into());
+    }
+    written.map_err(|e| write_error(path, e))
 }
 
-/// The save commands' writer: preserves a filesystem location refusal as a typed error. Other
-/// writers keep their existing errors; an automation-root refusal is never reclassified.
+/// The save commands' writer: a location that the file system refuses is a typed error
+/// ([`EngineError::ReadOnlyLocation`]). The other writers give that error for a read-only file alone. An
+/// automation-root refusal is never reclassified.
 pub fn write_save_file(path: &str, bytes: &[u8]) -> Result<()> {
     write_save_file_with(path, &mut |w| w.write_all(bytes))
 }
 
-/// [`write_save_file`] for a streamed save.
+/// [`write_save_file`] for a streamed save. Under [`super::comparing_own_file`] it records what it wrote.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_save_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
+    if !super::own_file::may_replace(path)? {
+        return write_save_file_noted(path, fill, &mut None);
+    }
+    let (mut hash, mut metadata) = (<sha2::Sha256 as sha2::Digest>::new(), None);
+    let written = write_save_file_noted(path, &mut |w| fill(&mut super::save::Hashed { inner: w, hash: &mut hash }), &mut metadata);
+    if let Some(metadata) = metadata {
+        super::own_file::replaced(path, &metadata, sha2::Digest::finalize(hash).into());
+    }
+    written
+}
+
+/// An [`EngineError::ReadOnlyLocation`] when the file at `path` is read-only. The atomic writers put a
+/// new file at the path, which the folder allows for a read-only file too. The writers of saves and exports
+/// ask this themselves: a caller that writes several files asks it about all of them before the first one.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn refuse_read_only(path: &str) -> Result<()> {
+    refuse_read_only_at(path, path)
+}
+
+/// The web replaces no files.
+#[cfg(target_arch = "wasm32")]
+pub fn refuse_read_only(_: &str) -> Result<()> {
+    Ok(())
+}
+
+/// [`refuse_read_only`] for the file of `path` that is at `now`. The error names `path`.
+#[cfg(not(target_arch = "wasm32"))]
+fn refuse_read_only_at(path: &str, now: &str) -> Result<()> {
+    crate::file_access::check_write_unguarded(now).map_err(EngineError::Other)?;
+    refuse_read_only_file(path, std::path::Path::new(now))
+}
+
+/// [`refuse_read_only_at`] for a caller that has checked the access to `now`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn refuse_read_only_file(path: &str, now: &std::path::Path) -> Result<()> {
+    if now.metadata().is_ok_and(|m| m.is_file() && m.permissions().readonly()) {
+        return Err(save_write_error(path, std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+    }
+    Ok(())
+}
+
+/// The check of a writer that replaces the file of `path`, which is at `now`: [`refuse_read_only_at`], except for
+/// a name noted as free. One taken since it was picked keeps its own refusal ([`write_checked`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn check_writable(path: &str, now: &str) -> Result<()> {
+    if super::expects_new(path) { Ok(()) } else { refuse_read_only_at(path, now) }
+}
+
+/// Writes a save's file, unless a read-only file is at `path`. Records the metadata of the file put
+/// in place, including when flushing its folder fails.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn write_save_file_noted(
+    path: &str,
+    fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
+    metadata: &mut Option<std::fs::Metadata>,
+) -> Result<()> {
     vectorcraft_doc::cancel::check()?;
     may_write(path)?;
-    write_checked(path, |f| fill(f)).map_err(|e| save_write_error(path, e))
+    check_writable(path, path)?;
+    let own = super::own_file::may_replace(path)?;
+    let (mut staged, copied) = (None, std::cell::Cell::new(None));
+    let written = write_checked(
+        path,
+        (own, &copied),
+        |now| check_writable(path, now).and_then(|()| own_unchanged(path, now, own)),
+        |f| {
+            fill(f)?;
+            staged = f.metadata().ok();
+            Ok(())
+        },
+    );
+    if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true) {
+        *metadata = copied.take().or(staged).map(|w| metadata_of_written(w, path));
+    }
+    written.map_err(|e| save_write_error(path, e))?;
+    let writable = |file: &std::path::Path| file.to_str().is_some_and(|file| crate::file_access::check_write_unrecorded(file).is_ok());
+    vectorcraft_format::remove_unfinished(std::path::Path::new(path), readable, writable);
+    Ok(())
+}
+
+/// The metadata of the file at `path` when it is the file that had the metadata `written` before it
+/// was put in place (which changes its change time on Unix), otherwise `written`: a file another
+/// app put there since is never taken for the one written.
+#[cfg(not(target_arch = "wasm32"))]
+fn metadata_of_written(written: std::fs::Metadata, path: &str) -> std::fs::Metadata {
+    let same = |now: &std::fs::Metadata| {
+        #[cfg(unix)]
+        let same_file = {
+            use std::os::unix::fs::MetadataExt as _;
+            (now.dev(), now.ino()) == (written.dev(), written.ino())
+        };
+        #[cfg(not(unix))]
+        let same_file = now.is_file();
+        same_file && now.len() == written.len() && now.modified().ok() == written.modified().ok()
+    };
+    std::fs::metadata(path).ok().filter(same).unwrap_or(written)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -538,10 +1337,29 @@ pub fn write_save_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::W
     write_file_with(path, fill)
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(super) fn write_save_file_noted(
+    path: &str,
+    fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
+    _: &mut Option<std::fs::Metadata>,
+) -> Result<()> {
+    write_file_with(path, fill)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn create_dir(path: &str) -> Result<()> {
     may_write(path)?;
     std::fs::create_dir_all(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+}
+
+/// [`create_dir`], and whether this call made the folder itself in an existing one. `false` for a
+/// folder that was there already or whose parent folder was missing too.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn create_dir_noted(path: &str) -> Result<bool> {
+    may_write(path)?;
+    let made = std::fs::create_dir(path).is_ok();
+    create_dir(path)?;
+    Ok(made)
 }
 
 /// Write `bytes` to a new file at `path`. A file already at `path` is an error and is never
@@ -552,21 +1370,38 @@ pub(crate) fn write_new_file(path: &str, bytes: &[u8]) -> Result<()> {
 }
 
 /// Create a complete new file without replacing an existing destination. Uses the same
-/// open-directory confinement checks as the replacing writer and preserves `AlreadyExists`.
+/// open-directory confinement checks as the replacing writer and preserves `AlreadyExists`. A
+/// file put in place is given to the thread's write record ([`crate::file_access::with_write_record`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_new_file_with(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     crate::file_access::check_write(path).map_err(std::io::Error::other)?;
+    create_checked(path, fill)
+}
+
+/// [`write_new_file_with`] for `path`, which [`may_write`] allowed. A file put in place settles its
+/// name ([`super::settle_new`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn create_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    let name = path;
     let path = std::path::Path::new(path);
-    if !crate::file_access::writes_checked() {
-        return vectorcraft_format::write_new_with(path, fill);
+    let committed = std::cell::RefCell::new(None);
+    let written = if !crate::file_access::writes_checked() {
+        vectorcraft_format::write_new_with(path, fill)
+    } else {
+        vectorcraft_format::write_new_checked(path, fill, |opened| {
+            *committed.borrow_mut() = Some(opened.to_path_buf());
+            #[cfg(unix)]
+            let checked = crate::file_access::check_write_real(opened);
+            #[cfg(not(unix))]
+            let checked = crate::file_access::check_write_unrecorded(&opened.to_string_lossy());
+            checked.map_err(std::io::Error::other)
+        })
+    };
+    note_in_place(committed.into_inner().as_deref().unwrap_or(path), &written);
+    if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true) {
+        super::settle_new(name);
     }
-    vectorcraft_format::write_new_checked(path, fill, |opened| {
-        #[cfg(unix)]
-        let checked = crate::file_access::check_write_real(opened);
-        #[cfg(not(unix))]
-        let checked = crate::file_access::check_write_unrecorded(&opened.to_string_lossy());
-        checked.map_err(std::io::Error::other)
-    })
+    written
 }
 
 /// The highest number [`copy_new`] gives a copy's name (`Name 99.png`).
@@ -582,16 +1417,20 @@ pub(crate) enum Placed {
     Kept(std::path::PathBuf),
 }
 
-/// Put a copy of the file `from` into the folder `dir`, never replacing a file there. It tries
-/// `Name.ext`, then `Name 2.ext` up to `Name 99.ext`, and stops at the first name that is free,
-/// where `create` makes the copy, or that is a file holding the same contents (`same`, given that
-/// file and its metadata), which is kept. When `create` fails with `AlreadyExists` (the name was
-/// taken meanwhile), it tries the next name. `None` when no name is free or holds the same
-/// contents; a name whose metadata can't be read counts as taken.
+/// Copies the file `from` into `dir` without replacing an existing file. It tries `Name.ext`,
+/// then `Name 2.ext` through `Name 99.ext`. When `may_look` allows a lookup, it keeps a file
+/// that `same` recognizes by its path and metadata. A metadata error other than `NotFound`
+/// counts as a taken name. It calls `create` when the lookup finds no entry or `may_look` is
+/// false. On `AlreadyExists` it tries the next name, and it returns any other creation error.
+/// It returns `None` when it runs out of names.
+///
+/// Because it can be called without a lookup, `create` must check that the path may be written
+/// and fail with `AlreadyExists` when an entry is already there.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn copy_new(
     from: &std::path::Path,
     dir: &std::path::Path,
+    may_look: impl Fn(&std::path::Path) -> bool,
     create: impl Fn(&std::path::Path) -> std::io::Result<()>,
     same: impl Fn(&std::path::Path, &std::fs::Metadata) -> bool,
 ) -> std::io::Result<Option<Placed>> {
@@ -600,15 +1439,17 @@ pub(crate) fn copy_new(
     let ext = from.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     for n in 1..=MAX_COPY_NUMBER {
         let to = if n == 1 { dir.join(name) } else { dir.join(format!("{} {n}{ext}", stem.to_string_lossy())) };
-        match std::fs::symlink_metadata(&to) {
-            Err(e) if e.kind() == ErrorKind::NotFound => match create(&to) {
-                Ok(()) => return Ok(Some(Placed::Copied(to))),
-                // Taken meanwhile: the next name.
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
-            },
-            Ok(m) if m.is_file() && same(&to, &m) => return Ok(Some(Placed::Kept(to))),
-            _ => {}
+        if may_look(&to) {
+            match std::fs::symlink_metadata(&to) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Ok(m) if m.is_file() && same(&to, &m) => return Ok(Some(Placed::Kept(to))),
+                _ => continue,
+            }
+        }
+        match create(&to) {
+            Ok(()) => return Ok(Some(Placed::Copied(to))),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(None)
@@ -663,6 +1504,22 @@ pub(crate) fn file_stamp(path: &str) -> Option<(u64, Option<u64>)> {
     let m = file_metadata(path).filter(std::fs::Metadata::is_file)?;
     let modified = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
     Some((m.len(), modified))
+}
+
+/// [`file_stamp`] with the modification time as the file system gives it, for a file a document was
+/// converted from ([`crate::SourceFile::stamp_of`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn source_stamp(path: &str) -> Option<crate::SourceStamp> {
+    let m = file_metadata(path).filter(std::fs::Metadata::is_file)?;
+    let stamp = crate::SourceStamp::of(&m);
+    // As [`file_stamp`] gives it, which links keep.
+    let ms = stamp.modified.and_then(|(before, since)| (!before).then_some(since.as_millis() as u64));
+    Some(crate::SourceStamp { link_time: crate::cmd::links::settled(ms), ..stamp })
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn source_stamp(_: &str) -> Option<crate::SourceStamp> {
+    None
 }
 
 /// When the file at `path` was created (ms since the Unix epoch), when the file system keeps it
@@ -862,12 +1719,27 @@ pub(crate) fn write_file(path: &str, _: &[u8]) -> Result<()> {
 }
 
 #[cfg(target_arch = "wasm32")]
+pub(crate) fn write_file_leaving(path: &str, _: &[u8], _: Option<Replaceable<'_>>) -> std::result::Result<(), WriteFailed> {
+    Err(no_fs(path).into())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn folder_flushed(path: &str) -> Result<()> {
+    Err(no_fs(path))
+}
+
+#[cfg(target_arch = "wasm32")]
 pub fn write_file_with(path: &str, _: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
     Err(no_fs(path))
 }
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn create_dir(path: &str) -> Result<()> {
+    Err(no_fs(path))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn create_dir_noted(path: &str) -> Result<bool> {
     Err(no_fs(path))
 }
 
@@ -880,6 +1752,76 @@ pub(crate) fn write_new_file(path: &str, _: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::file_access::{AutomationRoots, confine};
+
+    #[test]
+    fn only_a_reference_that_is_not_there_or_may_not_be_read_counts_as_not_found() {
+        use std::io::{Error, ErrorKind};
+        for kind in [ErrorKind::NotFound, ErrorKind::PermissionDenied] {
+            assert!(matches!(if_there(Err(SourceError::Io(kind.into()))), Ok(None)), "{kind}");
+        }
+        assert_eq!(if_there(Err(SourceError::Io(Error::other("too many open files")))).unwrap_err().to_string(), "too many open files");
+        assert!(matches!(if_there(Err(SourceError::Changed)), Err(SourceError::Changed)));
+        let dir = vectorcraft_testkit::TempDir::new("access-no-reference");
+        assert!(matches!(open_xref(dir.to_str().unwrap()), Ok(None)), "a folder");
+        assert!(matches!(open_xref(dir.join("gone.dxf").to_str().unwrap()), Ok(None)));
+    }
+
+    #[test]
+    fn inline_data_checks_free_memory_for_its_decoded_size() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
+        let check = |free, step| with_free(Some(free), None, || check_document_data_memory("Y WJjZA==\n", step)).map_err(|e| e.to_string());
+        assert_eq!(check(SPARE_MEMORY + 4, 3), Ok(()));
+        assert_eq!(check(SPARE_MEMORY + 3, 3), Err(SourceError::Memory.to_string()));
+        assert_eq!(check(0, 4), Ok(()));
+    }
+
+    /// The first growth and subsequent growth both check the full new capacity.
+    #[test]
+    fn a_file_read_whole_stops_when_the_memory_is_full() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
+        let read = |free, step, held, capacity, rest: &[u8]| {
+            with_free(Some(free), None, || {
+                let mut bytes = Vec::with_capacity(capacity);
+                bytes.resize(held, b'x');
+                read_rest(rest, &mut bytes, step).map(|()| bytes).map_err(|e| e.to_string())
+            })
+        };
+        assert_eq!(read(SPARE_MEMORY + 18, 16, 16, 16, b"ab").as_deref(), Ok(b"xxxxxxxxxxxxxxxxab".as_slice()));
+        assert_eq!(read(SPARE_MEMORY + 17, 16, 16, 16, b"a"), Err(SourceError::Memory.to_string()));
+        assert_eq!(read(SPARE_MEMORY + 36, 16, 32, 32, b"a").map(|bytes| bytes.len()), Ok(33));
+        assert_eq!(read(SPARE_MEMORY + 35, 16, 32, 32, b"a"), Err(SourceError::Memory.to_string()));
+        assert_eq!(read(SPARE_MEMORY + 5, 4, 4, 4, b"a").as_deref(), Ok(b"xxxxa".as_slice()));
+        assert_eq!(read(0, 16, 16, 18, b"ab").as_deref(), Ok(b"xxxxxxxxxxxxxxxxab".as_slice()));
+        assert_eq!(read(0, 16, 4, 16, b"abcdefghijkl").as_deref(), Ok(b"xxxxabcdefghijkl".as_slice()));
+        assert_eq!(read(0, 16, 16, 16, b"").as_deref(), Ok(b"xxxxxxxxxxxxxxxx".as_slice()));
+    }
+
+    /// A file another app puts at the path as soon as a save is in place is not described as the
+    /// file the save wrote.
+    #[test]
+    fn a_file_put_over_a_saved_one_is_not_taken_for_it() {
+        let dir = std::env::temp_dir().join(format!("vc-access-noted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.vectorcraft");
+        let name = path.to_str().unwrap();
+        let mut noted = None;
+        write_save_file_noted(name, &mut |w| w.write_all(b"saved"), &mut noted).unwrap();
+        let noted = noted.unwrap();
+        let in_place = std::fs::metadata(&path).unwrap();
+        let other = dir.join("b");
+        std::fs::write(&other, b"another app's version").unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        let later = metadata_of_written(noted.clone(), name);
+        std::fs::remove_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let stamp = |m: &std::fs::Metadata| (m.ino(), m.len(), m.ctime(), m.ctime_nsec());
+            assert_eq!(stamp(&noted), stamp(&in_place), "the save's metadata is that of the file in place");
+        }
+        assert_eq!(noted.len(), in_place.len());
+        assert_eq!(later.len(), 5, "the other app's file is not taken for the saved one");
+    }
 
     #[test]
     fn scoped_read_limit_bounds_reads_and_restores_the_previous_limit() {
@@ -901,6 +1843,60 @@ mod tests {
         let _ = std::panic::catch_unwind(|| with_read_limit(0, || panic!("test unwind")));
         assert_eq!(read_file(path_text).unwrap(), b"123456");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn writers_report_each_file_they_put_in_place() {
+        let dir = std::env::temp_dir().join(format!("vc-access-write-record-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (same, new, checked) = (dir.join("same.bin"), dir.join("new.bin"), dir.join("checked.bin"));
+        std::fs::write(&same, b"12345").unwrap();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let record = seen.clone();
+        crate::file_access::with_write_record(std::rc::Rc::new(move |path: &std::path::Path| record.borrow_mut().push(path.to_path_buf())), || {
+            // The same bytes again: a file system with coarse times can show the file unchanged.
+            write_file(same.to_str().unwrap(), b"12345").unwrap();
+            write_new_file(new.to_str().unwrap(), b"x").unwrap();
+            assert!(write_new_file(same.to_str().unwrap(), b"x").is_err());
+            may_write(checked.to_str().unwrap()).unwrap();
+        });
+        write_file(checked.to_str().unwrap(), b"after").unwrap();
+        assert_eq!(*seen.borrow(), [same, new]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A write that fails while it overwrites the file makes a batch forget the contents noted for the
+    /// file, with and without a checked write. A write that fails before that, and a new-file write
+    /// where a file is there, leave the file and its note as they were.
+    #[test]
+    fn a_write_cut_short_forgets_the_noted_contents() {
+        use crate::file_access::{note_contents, with_written_contents, wrote_contents};
+
+        let dir = vectorcraft_testkit::TempDir::new("access-failed-write");
+        let file = dir.join("image.png");
+        let path = file.to_str().unwrap();
+        let roots = AutomationRoots::new(&[], &[dir.as_path()]).unwrap();
+        // The writer's own error for a copy into the file that failed, given here by `fill`.
+        let cut_short = || std::io::Error::other(vectorcraft_format::OverwriteError("the disk went away".into()));
+        let fails = |error: std::io::Error| {
+            let mut error = Some(error);
+            let failed = write_file_with(path, &mut |_| Err(error.take().unwrap())).unwrap_err().to_string();
+            assert!(failed.contains("the disk went away"), "{failed}");
+        };
+        let check = |checked: bool| {
+            write_file(path, b"one").unwrap();
+            note_contents(path, b"one");
+            assert!(write_new_file(path, b"two").is_err(), "checked: {checked}");
+            fails(std::io::Error::other("the disk went away"));
+            assert!(wrote_contents(path, b"one"), "the file is as it was, checked: {checked}");
+            fails(cut_short());
+            assert!(!wrote_contents(path, b"one"), "the file was being overwritten, checked: {checked}");
+        };
+        with_written_contents(|| {
+            check(false);
+            confine(roots.as_ref(), || check(true));
+        });
     }
 
     /// An error about a path the client did not give, under roots that don't let it be read: the
@@ -964,6 +1960,35 @@ mod tests {
         assert!(confine(roots.as_ref(), || crate::file_access::check_write_unrecorded(&real.to_string_lossy())).is_ok(), "looked up, it passes");
         let checked = confine(roots.as_ref(), || crate::file_access::check_write_real(&real));
         assert!(checked.is_err_and(|e| e.contains("outside the write root")));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A refused real path is named by its file name without looking it up again: also when the path,
+    /// looked up now, leads into the read root through a link put in place of a folder on it. A name
+    /// that is not valid text is named as [`UNNAMED`].
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_real_path_is_named_by_its_name_without_looking_it_up_again() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("vc-access-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, out) = (base.join("root"), base.join("out"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink(&root, out.join("x")).unwrap();
+        let roots = AutomationRoots::new(&[root.as_path()], &[]).unwrap();
+        let named = |real: &std::path::Path| {
+            confine(roots.as_ref(), || {
+                let refused = crate::file_access::check_read_real(real).unwrap_err();
+                naming_refused(EngineError::Other(refused), real).to_string()
+            })
+        };
+        let real = out.join("x").join("doc.wasm");
+        assert!(confine(roots.as_ref(), || shown(&real.to_string_lossy())), "looked up, it is inside the root");
+        let shown_root = crate::cmd::findfiles::plain(std::fs::canonicalize(&root).unwrap()).display().to_string();
+        assert_eq!(named(&real), format!("automation path rejected: outside the read root {shown_root}: doc.wasm"));
+        let lossy = out.join(std::ffi::OsStr::from_bytes(b"bad\xff.wasm"));
+        assert_eq!(named(&lossy), format!("automation path rejected: outside the read root {shown_root}: {UNNAMED}"));
         let _ = std::fs::remove_dir_all(base);
     }
 

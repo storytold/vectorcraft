@@ -35,6 +35,12 @@
 //! With Smart Guides and Snap to Tangent on, a circle drawn from its center with the Ellipse tool (Alt and Shift)
 //! takes the radius at which it touches a nearby path whenever its radius comes within the
 //! snapping tolerance of it ([`DrawSnap::circle_radius`]).
+//!
+//! With the Line Segment tool's `join` option on ([`crate::join_ends`]), a line drawn from an end of an open
+//! path continues that path, and one drawn onto an end joins or closes it. A click on an end holds it: the
+//! line follows the pointer, and the next press places its other end (Escape drops it). A line drawn from its
+//! center (Alt) joins only where the pointer ends it, one that Shift keeps at a step lands only on an end that
+//! is in its direction, and a drag with Backtick held joins nothing.
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
@@ -42,12 +48,17 @@ use vectorcraft_doc::OrientedBox;
 
 use crate::bbox::{Handle, move_delta, rotate_for_drag_ticked, scale_for_drag};
 use crate::corners::{self, CornerDrag};
+use crate::drawn::transform_on_canvas;
+use crate::guides::level::LevelSnap;
 use crate::guides::ticks::{TickSnap, rotation_ticks};
-use crate::guides::{DrawSnap, Leave, PointSnap, TangentLine, square};
+use crate::guides::{DrawSnap, Leave, PointSnap, ShownTargets, TangentLine, Targets, square};
+use crate::join_ends::{self, JoinEnds, Landing};
 use crate::pie::{self, PieDrag};
-use crate::select::{MoveSnap, handle_cursor, handle_within, hit_center, is_area_type, matrix_json, rotate_zone, screen_offset, shown_box};
+use crate::select::{
+    MoveSnap, box_size_params, handle_cursor, handle_within, hit_center, is_area_type, matrix_json, past_mark, rotate_zone, screen_offset, shown_box,
+};
 use crate::sidewidget::{self, SideDrag};
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, ContinuedEnd, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 /// The largest corner radius the Rounded Rectangle tool draws, points: the range of General ›
 /// Corner Radius, which the tool's radius is (its `prefs.list` spec), so ↑ and a Tool Options
@@ -93,22 +104,27 @@ enum SelectionDrag {
     /// down then.
     Scale { handle: Handle, bx: OrientedBox, areas: bool, snap: Box<PointSnap>, last: Option<(Point, bool)> },
     /// Moving the selection by the centre point `hold`: `start` is where the press was, and the
-    /// move has begun once the pointer left the drag threshold.
-    Move { start: Point, hold: Point, began: bool, snap: Box<MoveSnap> },
+    /// move has begun once the pointer left the drag threshold. `copies`: its last preview showed a
+    /// copy ([`ToolContext::drag_copies`]).
+    Move { start: Point, hold: Point, began: bool, copies: bool, snap: Box<MoveSnap> },
     /// Turning the selection about `center` from where the press was. `last`: where the last drag
-    /// was, and whether Alt (a copy) was down then.
-    Rotate { center: Point, start: Point, last: Option<(Point, bool)> },
+    /// was, and whether its preview showed a copy ([`ToolContext::drag_copies`]). `level`: the
+    /// levels the turn snaps to (Level Guides While Rotating).
+    Rotate { center: Point, start: Point, last: Option<(Point, bool)>, level: Option<Box<LevelSnap>> },
 }
 
 pub struct ShapeTool {
     id: &'static str,
     start: Option<Point>,
     last: Point,
+    /// Where the pointer was at the last drag event, before snapping: the size label goes by it.
+    raw: Point,
     mods: Mods,
     began: bool,
     pub sides: u32,
     pub points: u32,
-    /// The anchors an ellipse has (the Ellipse dialog opens on it); 4 is a live ellipse.
+    /// The anchors an ellipse has (the Ellipse dialog opens on it). 4 is a live ellipse; another
+    /// count is one while the `keepEllipseAnchorsLive` preference is on, which the engine reads.
     pub anchors: u32,
     pub corner_radius: f64,
     /// Star inner radius as a fraction of the outer radius.
@@ -125,8 +141,14 @@ pub struct ShapeTool {
     pub line_angle: f64,
     pub fill_line: bool,
     snap: DrawSnap,
+    /// The artwork's boxes at the press, before the new shape is previewed.
+    spacing_targets: Option<Box<ShownTargets>>,
+    /// The correction to the last pointer corner, kept while Space repositions the shape.
+    spacing_offset: Vec2,
     /// Snap to Tangent for a line from one curve to another: both ends on a common tangent.
     tangent_line: TangentLine,
+    /// The Line Segment tool's Join to Open Path Ends, and the path ends the line being drawn is on.
+    join: JoinEnds,
     /// The options a drag's keys and Ctrl/Cmd change, as they were when the drag began: Escape
     /// puts them back.
     before_drag: Option<DragOptions>,
@@ -158,7 +180,7 @@ pub struct ShapeTool {
 }
 
 /// Whether the perspective grid shows with an active plane: shapes then go on the plane.
-fn perspective_plane_shown(cx: &ToolContext) -> bool {
+pub(crate) fn perspective_plane_shown(cx: &ToolContext) -> bool {
     let g = crate::distort::perspective::PerspectiveGrid::current(cx.doc);
     g.visible && g.plane != crate::distort::perspective::Plane::None
 }
@@ -201,6 +223,7 @@ impl ShapeTool {
             id,
             start: None,
             last: Point::ZERO,
+            raw: Point::ZERO,
             mods: Mods::default(),
             began: false,
             sides: 6,
@@ -211,7 +234,10 @@ impl ShapeTool {
             inner: None,
             tangent_corner: None,
             snap: DrawSnap::default(),
+            spacing_targets: None,
+            spacing_offset: Vec2::ZERO,
             tangent_line: TangentLine::default(),
+            join: JoinEnds::default(),
             line_length: 100.0,
             line_angle: 0.0,
             fill_line: false,
@@ -354,8 +380,13 @@ impl ShapeTool {
             Some(SelectionDrag::Scale { handle, bx, areas, snap: Box::new(PointSnap::scaling_selection(cx)), last: None })
         } else {
             match hit_center(cx, ev.pos, cx.point_tol()) {
-                Some((_, hold)) => Some(SelectionDrag::Move { start: ev.pos, hold, began: false, snap: Box::new(MoveSnap::new(cx)) }),
-                None => self.over_rotate(cx, ev.pos).map(|center| SelectionDrag::Rotate { center, start: ev.pos, last: None }),
+                Some((_, hold)) => Some(SelectionDrag::Move { start: ev.pos, hold, began: false, copies: false, snap: Box::new(MoveSnap::new(cx)) }),
+                None => self.over_rotate(cx, ev.pos).map(|center| SelectionDrag::Rotate {
+                    center,
+                    start: ev.pos,
+                    last: None,
+                    level: LevelSnap::begin(cx, false).map(Box::new),
+                }),
             }
         };
         self.selection.as_ref()?;
@@ -377,42 +408,47 @@ impl ShapeTool {
     fn selection_pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Option<Vec<Action>> {
         let d = self.selection.as_mut()?;
         let out = match (ev.kind, d) {
-            (PointerKind::Drag, SelectionDrag::Move { start, hold, began, snap }) => {
+            (PointerKind::Drag, SelectionDrag::Move { start, hold, began, copies, snap }) => {
                 let mut out = vec![];
+                let copy = cx.drag_copies(ev.mods.alt, *copies);
                 if !*began {
                     if ev.pos.distance(*start) < cx.tol(3.0) {
                         return Some(out);
                     }
                     *began = true;
-                    out.push(Action::Begin(if ev.mods.alt { "Copy".into() } else { "Move".into() }));
+                    out.push(Action::Begin(if copy { "Copy".into() } else { "Move".into() }));
                 }
+                *copies = copy;
                 let shift = ev.mods.shift;
                 let unsnapped = move_delta(*start, ev.pos, shift, cx.constrain_angle);
-                let (delta, guides) =
-                    if shift { snap.snap_along(cx, *hold, unsnapped, ev.mods.alt) } else { snap.snap(cx, *hold, unsnapped, ev.mods.alt) };
+                let (delta, guides) = if shift { snap.snap_along(cx, *hold, unsnapped, copy) } else { snap.snap(cx, *hold, unsnapped, copy) };
                 // Shift has already constrained the move: any change is a snap.
                 self.snapped = (delta - unsnapped).hypot() > 1e-9;
                 self.guides = guides;
                 self.measure = cx.measurement_labels.then(|| (ev.pos, cx.offset_label(delta.x, delta.y)));
                 // An Alt-drag copy follows Draw Behind, as the Selection tool's does.
-                let mut params = json!({"matrix": matrix_json(Affine::translate(delta)), "copy": ev.mods.alt});
-                if ev.mods.alt {
+                let mut params = json!({"matrix": matrix_json(Affine::translate(delta)), "copy": copy});
+                if copy {
                     params["drawBehind"] = json!(true);
                 }
-                out.push(Action::Preview("object.transform".into(), params));
+                out.push(Action::Preview("object.transform".into(), transform_on_canvas(cx, params)));
                 out
             }
-            (PointerKind::Drag, SelectionDrag::Rotate { center, start, last }) => {
-                *last = Some((ev.pos, ev.mods.alt));
-                let (a, deg) = rotate_for_drag_ticked(*center, *start, ev.pos, ev.mods.shift, TickSnap::rotation(cx));
+            (PointerKind::Drag, SelectionDrag::Rotate { center, start, last, level }) => {
+                let copy = cx.drag_copies(ev.mods.alt, last.is_some_and(|(_, copied)| copied));
+                *last = Some((ev.pos, copy));
+                let level = level.as_deref();
+                let step = cx.shift_turn(ev.mods.shift);
+                let (a, deg) = rotate_for_drag_ticked(*center, *start, ev.pos, step, TickSnap::rotation(cx), level.and_then(|l| l.at(cx)));
                 self.measure = cx.transform_tools_guides.then(|| (ev.pos, format!("{:.1}°", -deg)));
-                self.guides = rotation_ticks(cx, *center, *start, ev.pos);
+                self.guides = rotation_ticks(cx, *center, *start, ev.pos, cx.rotation_tick_step);
+                self.guides.extend(level.map(|l| l.overlays(cx, *center, deg)).unwrap_or_default());
                 // Alt rotates a copy and leaves the original, as the Selection tool's rotation does.
-                let mut params = json!({"matrix": matrix_json(a), "copy": ev.mods.alt});
-                if ev.mods.alt {
+                let mut params = json!({"matrix": matrix_json(a), "copy": copy});
+                if copy {
                     params["drawBehind"] = json!(true);
                 }
-                vec![Action::Preview("object.transform".into(), params)]
+                vec![Action::Preview("object.transform".into(), transform_on_canvas(cx, params))]
             }
             (PointerKind::Drag, SelectionDrag::Scale { handle, bx, areas, snap, last }) => {
                 // As the Selection tool scales: in the box's own frame, the moved handle snapped,
@@ -428,7 +464,7 @@ impl ShapeTool {
                 let [sx, _, _, sy, _, _] = a.as_coeffs();
                 let (cmd, mut params) = if !ev.backquote && cx.preview_bounds && sx > 0.0 && sy > 0.0 {
                     let reference = if m.alt { 4 } else { handle.opposite().reference() };
-                    ("object.setBounds", json!({ "width": nr.width(), "height": nr.height(), "reference": reference, "copy": false }))
+                    ("object.setBounds", box_size_params(cx, nr, reference))
                 } else {
                     ("object.transform", json!({ "matrix": matrix_json(bx.conjugate(a)), "copy": false }))
                 };
@@ -439,7 +475,7 @@ impl ShapeTool {
                     params["objects"] = json!(false);
                     params["patterns"] = json!(true);
                 }
-                vec![Action::Preview(cmd.into(), params)]
+                vec![Action::Preview(cmd.into(), transform_on_canvas(cx, params))]
             }
             (PointerKind::Up, SelectionDrag::Move { began, .. }) => {
                 let began = *began;
@@ -463,9 +499,10 @@ impl ShapeTool {
                 out
             }
             (PointerKind::Up, SelectionDrag::Rotate { last, .. }) => {
-                // Alt pressed or let go after the last drag: the rotation is previewed again at
-                // that drag's position with Alt as it is at the release, as the Selection tool does.
-                let again = last.filter(|(_, alt)| *alt != ev.mods.alt).map(|(pos, _)| pos);
+                // Alt pressed or let go after the last drag, which makes the copy a turn of the
+                // selection or the other way round: the rotation is previewed again at that drag's
+                // position with Alt as it is at the release, as the Selection tool does.
+                let again = last.filter(|(_, copied)| cx.drag_copies(ev.mods.alt, *copied) != *copied).map(|(pos, _)| pos);
                 let mut out =
                     again.and_then(|pos| self.selection_pointer(cx, &PointerEvent { kind: PointerKind::Drag, pos, ..*ev })).unwrap_or_default();
                 self.selection = None;
@@ -622,6 +659,109 @@ impl ShapeTool {
             }
         }
     }
+
+    /// Whether the line being drawn can join open paths: off the perspective grid's planes, with no copies
+    /// left behind.
+    fn can_join(&self, cx: &ToolContext) -> bool {
+        self.id == "lineSegment" && self.join.on() && self.copies.is_empty() && self.copy_from.is_none() && !perspective_plane_shown(cx)
+    }
+
+    /// Where a line from `s` ends with the pointer at `raw`, which the snap puts at `snapped`: on the path
+    /// end there, if the line joins it.
+    fn land(&mut self, cx: &ToolContext, s: Point, (raw, snapped): (Point, Point), ev: &PointerEvent) -> Point {
+        self.join.leave();
+        if !self.can_join(cx) || ev.mods.space || ev.backquote {
+            return snapped;
+        }
+        let takes = |landing: &Landing| !ev.mods.shift || join_ends::in_line(s, snapped, landing.at());
+        match self.join.land(cx, (!ev.mods.alt).then_some(s), (raw, snapped), takes) {
+            Some(landing) => {
+                self.snap.clear();
+                landing.at()
+            }
+            None => snapped,
+        }
+    }
+
+    /// `params` of the line from `a` to `b`, with `join` when it is on a path end it joins.
+    fn with_join(&self, cx: &ToolContext, (a, b): (Point, Point), mut params: Value) -> Value {
+        if self.can_join(cx) {
+            let (a, b) = line_endpoints(a, b, self.mods.alt);
+            self.join.name_ends(cx, a, b, &mut params);
+        }
+        params
+    }
+
+    /// Snap to Tangent: a line pressed on one curve and ending near another moves both its ends
+    /// onto a common tangent of the two, unless Shift, Alt or Space is held, an anchor or crossing
+    /// nearer the pointer pulls it, or an end of the line is on a path end it joins.
+    fn tangent_ends(&mut self, cx: &ToolContext, raw: Point, m: Mods) -> Option<(Point, Point)> {
+        let on_end = self.join.start().is_some() || self.join.landing().is_some();
+        if self.id != "lineSegment" || m.shift || m.alt || m.space || on_end {
+            self.tangent_line.drop_line();
+            return None;
+        }
+        let rival = self.snap.point_within_reach(cx, raw);
+        self.tangent_line.snap(cx, raw, rival)
+    }
+
+    /// The path end held by a click, while the line can still join it.
+    fn held(&self, cx: &ToolContext) -> Option<Point> {
+        self.join.held().filter(|_| self.can_join(cx))
+    }
+
+    /// The pointer hovers with a path end held: the line from it to the pointer shows.
+    fn hover_from(&mut self, cx: &ToolContext, from: Point, ev: &PointerEvent) {
+        self.mods = ev.mods;
+        let snapped = self.snap.hover(cx, ev.pos, &[], self.leave(cx, from, ev.mods).as_ref());
+        let p = self.land(cx, from, (ev.pos, snapped), ev);
+        self.join.hover(p);
+    }
+
+    /// Where a press of the Line Segment tool at `ev`, which the snap puts at `p`, starts the line: on the
+    /// path end held or the one it lands on, or at `p`. True when the end was held, so the press places the
+    /// line's other end.
+    fn press_line(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point) -> (Point, bool) {
+        // The pressed spot finds the curve; a press that snapped to an anchor, center or crossing off that
+        // curve keeps the line's start there.
+        let held = self.snap.snapped_to_point(cx, ev.pos, p).then_some(p);
+        self.tangent_line.press(cx, ev.pos, held);
+        if let Some(from) = self.held(cx) {
+            return (from, true);
+        }
+        if !self.can_join(cx) {
+            self.join.clear();
+            return (p, false);
+        }
+        // With Alt the press places the line's center.
+        (self.join.press(cx, ev.pos, p, !ev.mods.alt).map_or(p, |e| e.at), false)
+    }
+
+    /// A click, a press released before it moved: a path end it took is held, and any other place opens
+    /// the size dialog.
+    fn click(&mut self, cx: &ToolContext, s: Point, m: Mods) -> Vec<Action> {
+        if self.can_join(cx) && self.join.start().is_some() && !m.alt {
+            self.join.hold();
+            return vec![];
+        }
+        self.join.clear();
+        // Alt (draw from centre) is passed on, so the size dialog can centre the shape on the click.
+        let args = if m.alt { json!({ "x": s.x, "y": s.y, "alt": true }) } else { json!({ "x": s.x, "y": s.y }) };
+        vec![Action::Dialog(self.id.into(), args)]
+    }
+
+    /// Escape drops a path end held by a click, or pressed and not yet dragged from. Whether there was one.
+    fn drop_pressed_end(&mut self) -> bool {
+        if self.began || self.join.start().is_none() {
+            return false;
+        }
+        self.start = None;
+        self.join.clear();
+        self.clear_copies();
+        self.snap.clear();
+        self.tangent_line.clear();
+        true
+    }
 }
 
 fn line_endpoints(start: Point, end: Point, from_center: bool) -> (Point, Point) {
@@ -705,10 +845,18 @@ impl Tool for ShapeTool {
     fn id(&self) -> &'static str {
         self.id
     }
-    /// A shape being drawn, a Live Shape widget dragged, or the selection moved or turned is a
-    /// gesture in progress.
+    /// A shape being drawn, a Live Shape widget dragged, the selection moved or turned, or a path end
+    /// held for the next press is a gesture in progress.
     fn busy(&self) -> bool {
-        self.start.is_some() || self.widget.is_some() || self.selection.is_some()
+        self.start.is_some() || self.widget.is_some() || self.selection.is_some() || self.join.held().is_some()
+    }
+    /// The path end the line holds or joins.
+    fn continued_end(&self, cx: &ToolContext) -> Option<ContinuedEnd> {
+        if !self.can_join(cx) {
+            return None;
+        }
+        let drawn = self.start.filter(|_| self.began).map(|start| line_endpoints(start, self.last, self.mods.alt));
+        self.join.continued(cx, drawn)
     }
     /// A widget or selection drag takes the pointer; otherwise a press draws, unless it lands on a
     /// handle of the selection's box, its centre point or the rotate zone just outside its box's
@@ -732,6 +880,8 @@ impl Tool for ShapeTool {
                     self.snap.clear();
                     // A press there drags the widget or the selection, which drops the points.
                     self.hover = None;
+                } else if let Some(from) = self.held(cx) {
+                    self.hover_from(cx, from, ev);
                 } else {
                     // The snapped point: the third Shift-click lands where the press snaps.
                     let p = self.snap.hover(cx, ev.pos, &[], None);
@@ -740,6 +890,8 @@ impl Tool for ShapeTool {
                 vec![]
             }
             PointerKind::Down => {
+                self.spacing_targets = None;
+                self.spacing_offset = Vec2::ZERO;
                 if !self.placing_point(ev.mods) {
                     if self.press_widget(cx, ev) {
                         self.snap.clear();
@@ -752,11 +904,9 @@ impl Tool for ShapeTool {
                     }
                 }
                 let p = self.snap.press(cx, ev.pos, &[], None);
-                if self.id == "lineSegment" {
-                    // The pressed spot finds the curve; a press that snapped to an anchor, center
-                    // or crossing off that curve keeps the line's start there.
-                    let held = self.snap.snapped_to_point(cx, ev.pos, p).then_some(p);
-                    self.tangent_line.press(cx, ev.pos, held);
+                let (p, from_held) = if self.id == "lineSegment" { self.press_line(cx, ev, p) } else { (p, false) };
+                if matches!(self.id, "rectangle" | "ellipse") && cx.smart_guides && cx.spacing_guides && cx.drawing_spacing_guides {
+                    self.spacing_targets = Some(Box::new(ShownTargets::new(Targets::for_drawing_spacing(cx))));
                 }
                 self.start = Some(p);
                 self.last = ev.pos;
@@ -769,12 +919,15 @@ impl Tool for ShapeTool {
                 if ev.backquote {
                     self.copy_from = Some(ev.pos);
                 }
-                vec![]
+                // The press after a click on a path end places the line's other end.
+                if from_held { self.pointer(cx, &PointerEvent { kind: PointerKind::Drag, ..*ev }) } else { vec![] }
             }
             PointerKind::Drag => {
                 let Some(mut s) = self.start else { return vec![] };
                 let raw = ev.pos;
-                let pos = self.snap.drag(cx, ev.pos, self.leave(cx, s, ev.mods).as_ref());
+                self.raw = raw;
+                let snapped = self.snap.drag(cx, ev.pos, self.leave(cx, s, ev.mods).as_ref());
+                let pos = self.land(cx, s, (raw, snapped), ev);
                 let ev = &PointerEvent { pos, ..*ev };
                 // The inner radius of the star the last drag showed, with the ratio it drew with:
                 // the canvas sends a drag only once the pointer moves, so a key pressed in between
@@ -813,24 +966,30 @@ impl Tool for ShapeTool {
                     self.before_drag = Some(self.drag_options());
                     out.push(Action::Begin(self.label().into()));
                 }
-                // Snap to Tangent: a line pressed on one curve and ending near another moves both
-                // its ends onto a common tangent of the two, unless Shift, Alt or Space is held or
-                // an anchor or crossing nearer the pointer pulls it.
-                let tangent = if self.id == "lineSegment" && !(ev.mods.shift || ev.mods.alt || ev.mods.space) {
-                    let rival = self.snap.point_within_reach(cx, raw);
-                    self.tangent_line.snap(cx, raw, rival)
-                } else {
-                    self.tangent_line.drop_line();
-                    None
-                };
-                let (a, b) = tangent.unwrap_or((s, ev.pos));
+                let tangent = self.tangent_ends(cx, raw, ev.mods);
+                if !ev.mods.space {
+                    self.spacing_offset = if !ev.mods.shift
+                        && !ev.mods.alt
+                        && !perspective_plane_shown(cx)
+                        && craft_geom::constrain_axes(cx.constrain_angle).is_none()
+                        && let Some(targets) = &self.spacing_targets
+                    {
+                        self.snap.space_corner(cx, targets.of(cx), s, ev.pos) - ev.pos
+                    } else {
+                        Vec2::ZERO
+                    };
+                }
+                let (a, b) = tangent.unwrap_or((s, ev.pos + self.spacing_offset));
                 let (c, v) = self.command_at(a, b, ev.mods, cx.constrain_angle);
                 self.leave_copy(cx, raw, ev.backquote, &c, &v);
+                let v = self.with_join(cx, (a, b), v);
                 out.push(self.preview(c, v));
                 out
             }
             PointerKind::Up => {
                 let Some(s) = self.start.take() else { return vec![] };
+                self.spacing_targets = None;
+                self.spacing_offset = Vec2::ZERO;
                 self.snap.clear();
                 self.tangent_line.clear();
                 self.inner = None;
@@ -839,6 +998,7 @@ impl Tool for ShapeTool {
                 if self.began {
                     self.began = false;
                     self.through.clear();
+                    self.join.clear();
                     vec![Action::Commit]
                 } else if self.places_point {
                     // A Shift-click places a point; the third draws the circle through the three.
@@ -852,9 +1012,7 @@ impl Tool for ShapeTool {
                     vec![Action::Exec(c, v)]
                 } else {
                     self.through.clear();
-                    // Alt (draw from centre) is passed on, so the size dialog can centre the shape on the click.
-                    let args = if ev.mods.alt { json!({ "x": s.x, "y": s.y, "alt": true }) } else { json!({ "x": s.x, "y": s.y }) };
-                    vec![Action::Dialog(self.id.into(), args)]
+                    self.click(cx, s, ev.mods)
                 }
             }
             // A double-click on a corner widget of the selected live shape shows the Transform
@@ -866,8 +1024,9 @@ impl Tool for ShapeTool {
         }
     }
     /// Switching tools during a drag of a corner, pie or side widget cancels it, as Escape does:
-    /// the shape goes back.
+    /// the shape goes back. A path end held by a click is dropped.
     fn deactivate(&mut self, cx: &ToolContext) -> Vec<Action> {
+        self.join.clear();
         if self.widget.is_some() { self.key(cx, ToolKey::Escape, Mods::default()) } else { vec![] }
     }
 
@@ -892,6 +1051,10 @@ impl Tool for ShapeTool {
                 _ => vec![],
             };
         }
+        if key == ToolKey::Escape {
+            self.spacing_targets = None;
+            self.spacing_offset = Vec2::ZERO;
+        }
         // Escape drops the points Shift-clicks placed for a circle; the document stays as it is. A
         // press that has not begun a drag is dropped too, so its release places no point.
         if key == ToolKey::Escape && !self.began && !self.through.is_empty() {
@@ -901,6 +1064,9 @@ impl Tool for ShapeTool {
                 self.places_point = false;
                 self.snap.clear();
             }
+            return vec![];
+        }
+        if key == ToolKey::Escape && self.drop_pressed_end() {
             return vec![];
         }
         let Some(s) = self.start.filter(|_| self.began) else { return vec![] };
@@ -940,8 +1106,8 @@ impl Tool for ShapeTool {
             _ => false,
         };
         if changed {
-            // A count-only key keeps the corner a tangent-snapped circle already showed.
-            let p = self.tangent_corner.map_or(self.last, |d| s + d);
+            // A count-only key keeps the snapped corner the preview already showed.
+            let p = self.tangent_corner.map_or(self.last + self.spacing_offset, |d| s + d);
             let (c, v) = self.command_at(s, p, self.mods, cx.constrain_angle);
             vec![self.preview(c, v)]
         } else if key == ToolKey::Escape {
@@ -955,6 +1121,7 @@ impl Tool for ShapeTool {
             }
             self.snap.clear();
             self.tangent_line.clear();
+            self.join.clear();
             vec![Action::Cancel]
         } else {
             vec![]
@@ -993,24 +1160,37 @@ impl Tool for ShapeTool {
         match (&self.widget, &self.selection) {
             (Some(WidgetDrag::Corner(_)), _) => matches!(key, ToolKey::Up | ToolKey::Down),
             (_, Some(_)) => key == ToolKey::Escape,
-            _ => key == ToolKey::Escape && !self.through.is_empty(),
+            _ => key == ToolKey::Escape && (!self.through.is_empty() || self.join.held().is_some()),
         }
     }
-    /// Points placed by Shift-clicks for a circle: Escape drops them.
+    /// Points placed by Shift-clicks for a circle, or a path end held by a click: Escape drops them.
     fn ends_on_escape(&self, _cx: &ToolContext) -> bool {
-        !self.through.is_empty()
+        !self.through.is_empty() || self.join.held().is_some()
     }
-    /// The pointer left the canvas: the circle's preview through it and the Smart Guide of the
-    /// hover go.
+    /// None during a press, and with a path end held: the point that ends the line can lie away from the
+    /// snapped one.
+    fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<crate::HoverTarget> {
+        if self.busy() {
+            return None;
+        }
+        let end = if self.can_join(cx) && !mods.alt { self.join.continues(cx, p, &self.snap) } else { None };
+        end.map(crate::HoverTarget::object).or_else(|| self.snap.hover_object(cx, p))
+    }
+    /// The pointer left the canvas: the circle's preview through it, the line from a held path end and
+    /// the Smart Guide of the hover go.
     fn hover_ended(&mut self, _cx: &ToolContext) {
         self.hover = None;
         self.snap.clear();
+        if self.start.is_none() {
+            self.join.leave();
+        }
     }
     /// An edit, Undo or Redo made outside the tool, or another document, drops the points placed
-    /// for a circle.
+    /// for a circle and the path ends found.
     fn history_moved(&mut self) {
         self.through.clear();
         self.hover = None;
+        self.join.clear();
     }
     /// The widget being dragged, the Smart Guides of the shape being drawn or the selection being
     /// moved, and its size, angle or offset label.
@@ -1059,6 +1239,12 @@ impl Tool for ShapeTool {
             o.extend(self.snap.parallel_edge(cx, a, b).into_iter().flatten());
         }
         o.extend(self.guides.iter().cloned());
+        if self.start.is_none() && self.held(cx).is_some() {
+            o.extend(self.join.held_overlays(|from, to| {
+                let (a, b) = line_endpoints(from, to, self.mods.alt);
+                craft_geom::shapes::line(a, b).to_bezpath()
+            }));
+        }
         // The points Shift-clicks placed, and after two of them the circle through them and the
         // pointer, dashed (solid when it is too long on screen, as the Circle tool draws it).
         for p in &self.through {
@@ -1074,7 +1260,7 @@ impl Tool for ShapeTool {
             o.push(Overlay::Measure { p: *p, text: text.clone() });
         }
         if let Some(s) = self.start.filter(|_| self.began && cx.measurement_labels) {
-            let p = self.last + Vec2::new(cx.tol(12.0), cx.tol(12.0));
+            let p = past_mark(cx, self.raw);
             let text = if self.id == "lineSegment" {
                 let (a, b) = tangent.unwrap_or_else(|| line_endpoints(s, self.last, self.mods.alt));
                 cx.segment_measure_label(a, b)
@@ -1092,8 +1278,8 @@ impl Tool for ShapeTool {
                         let (w, h) = match self.id {
                             "polygon" => ((self.last - s).x.abs(), (self.last - s).y.abs()),
                             _ => {
-                                // The corner Snap to Tangent moved a circle's to, as the preview draws it.
-                                let corner = self.tangent_corner.map_or(self.last, |d| s + d);
+                                // Measure the same snapped corner the preview uses.
+                                let corner = self.tangent_corner.map_or(self.last + self.spacing_offset, |d| s + d);
                                 let (r, _) = turned_box(s, corner, self.mods, cx.constrain_angle);
                                 (r.width(), r.height())
                             }
@@ -1108,7 +1294,7 @@ impl Tool for ShapeTool {
     }
     /// The Selection tool's pointer over a Live Shape widget, a handle of the selection's box, its
     /// centre point or the rotate zone just outside its box's corner; the crosshair everywhere
-    /// else, where a press draws.
+    /// else, where a press draws (with a small line beside it for the Line Segment tool).
     fn cursor(&self, cx: &ToolContext, p: Point, m: Mods) -> Cursor {
         // Over a widget a press would drag (or dragging one), the Selection tool's pointer for it.
         let idle = self.start.is_none();
@@ -1122,7 +1308,7 @@ impl Tool for ShapeTool {
         match &self.selection {
             Some(SelectionDrag::Rotate { center, .. }) => return Cursor::rotate_about_in_view(*center, p, cx.view_angle()),
             Some(SelectionDrag::Scale { handle, bx, .. }) => return handle_cursor(*handle, bx.angle - cx.view_angle()),
-            Some(SelectionDrag::Move { began: true, .. }) if m.alt => return Cursor::SelectionCopy,
+            Some(SelectionDrag::Move { began: true, copies, .. }) if cx.drag_copies(m.alt, *copies) => return Cursor::SelectionCopy,
             Some(SelectionDrag::Move { began: true, .. }) => return if self.snapped { Cursor::ArrowHollow } else { Cursor::Arrow },
             Some(_) => return Cursor::Arrow,
             None => {}
@@ -1147,10 +1333,17 @@ impl Tool for ShapeTool {
                 return Cursor::rotate_about_in_view(center, p, cx.view_angle());
             }
         }
-        Cursor::Crosshair
+        if self.id != "lineSegment" {
+            return Cursor::Crosshair;
+        }
+        // Over an end of an open path that the line continues, joins or closes, the Pen's cursor for it.
+        let drawing = !idle || self.held(cx).is_some();
+        let on_end = if self.can_join(cx) && (drawing || !m.alt) { self.join.cursor(cx, p, drawing) } else { None };
+        on_end.unwrap_or(Cursor::LineSegment)
     }
+    /// The options every shape tool keeps, and the Line Segment tool's `join`.
     fn options(&self) -> Value {
-        json!({
+        let mut options = json!({
             "sides": self.sides,
             "points": self.points,
             "anchors": self.anchors,
@@ -1159,7 +1352,11 @@ impl Tool for ShapeTool {
             "length": self.line_length,
             "angle": self.line_angle,
             "fillLine": self.fill_line,
-        })
+        });
+        if self.id == "lineSegment" {
+            options[join_ends::OPTION] = json!(self.join.on());
+        }
+        options
     }
     fn set_option(&mut self, key: &str, v: &Value) {
         let finite = v.as_f64().filter(|n| n.is_finite());
@@ -1172,6 +1369,7 @@ impl Tool for ShapeTool {
             "length" => self.line_length = finite.map_or(self.line_length, |n| n.abs().min(1e6)),
             "angle" => self.line_angle = finite.map_or(self.line_angle, |n| n.rem_euclid(360.0)),
             "fillLine" => self.fill_line = v.as_bool().unwrap_or(self.fill_line),
+            join_ends::OPTION if self.id == "lineSegment" => self.join.set(v.as_bool().unwrap_or(self.join.on())),
             _ => {}
         }
         // An option set while a shape is dragged out stays when Escape cancels the drag.
@@ -1198,6 +1396,7 @@ impl Tool for ShapeTool {
             "length" => c::number(key, v, 0.0, 1e6),
             "angle" => c::finite(key, v),
             "fillLine" => c::boolean(key, v),
+            join_ends::OPTION if self.id == "lineSegment" => c::boolean(key, v),
             _ => Err(c::unknown(key)),
         }
     }

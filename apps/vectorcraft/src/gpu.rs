@@ -1054,6 +1054,18 @@ fn graphics_error(e: &eframe::Error) -> bool {
     }
 }
 
+/// Why eframe's run failed, and whether the graphics did ([`graphics_error`]). On Linux eframe only
+/// logs an error of the graphics, and `linux_stylus` returns its `WindowFailed` instead.
+fn failure(e: &eframe::Error) -> (String, bool) {
+    #[cfg(target_os = "linux")]
+    if let eframe::Error::AppCreation(e) = e
+        && e.is::<crate::linux_stylus::WindowFailed>()
+    {
+        return (e.to_string(), true);
+    }
+    (e.to_string(), graphics_error(e))
+}
+
 /// The graphics APIs the window can draw with on this platform, for the error that ends the app
 /// when no adapter can show it and for the note of a start on the [`FALLBACK`] renderer.
 pub const NEEDS: &str = if cfg!(windows) {
@@ -1116,7 +1128,10 @@ pub fn finish(outcome: Result<eframe::Result, String>, startup: &Startup) -> Res
     startup.ended();
     let (why, graphics_failed) = match outcome {
         Ok(Ok(())) => (None, false),
-        Ok(Err(e)) => (Some(e.to_string()), graphics_error(&e)),
+        Ok(Err(e)) => {
+            let (why, graphics) = failure(&e);
+            (Some(why), graphics)
+        }
         Err(panic) => (Some(panic), GRAPHICS_PANIC.load(Ordering::Relaxed)),
     };
     let frames = startup.ui.get().map_or(0, egui::Context::cumulative_frame_nr);
@@ -1137,8 +1152,9 @@ pub fn finish(outcome: Result<eframe::Result, String>, startup: &Startup) -> Res
 /// its files mounted), and this returns only on failure; on Windows it starts beside this one,
 /// which then exits. On macOS a restart writes Finder and Dock requests taken during graphics
 /// startup, together with requests still queued, to a file named by `VECTORCRAFT_OPEN_HANDOFF`.
-/// The new app queues them with `take_open_handoff`. This start retains the paths if the restart
-/// fails.
+/// The new app queues them with `take_open_handoff`. When that file can't be written, the error goes
+/// to the new app in `VECTORCRAFT_OPEN_HANDOFF_ERROR`, for its window to report. This start retains
+/// the paths if the restart fails.
 fn restart(skip: &str, software: bool) -> std::io::Result<()> {
     restart_with(skip, software, crate::logging::installed(), |c| {
         #[cfg(unix)]
@@ -1171,23 +1187,7 @@ pub(crate) fn restart_with(
         c.envs(fallback_env().iter().copied());
     }
     #[cfg(target_os = "macos")]
-    let handoff = {
-        let queued = super::open_documents::restart_paths();
-        if !queued.is_empty() {
-            match write_open_handoff(&std::env::temp_dir(), &queued) {
-                Ok(path) => {
-                    c.env(OPEN_HANDOFF_ENV, &path);
-                    Some(path)
-                }
-                Err(e) => {
-                    log::warn!("the files macOS asked to open could not be passed to the new start ({e}): they won't open");
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    };
+    let handoff = hand_over_files(&mut c, &std::env::temp_dir(), &super::open_documents::restart_paths());
     let started = launch(&mut c);
     if started.is_err() {
         #[cfg(target_os = "macos")]
@@ -1204,8 +1204,39 @@ pub(crate) fn restart_with(
 
 /// Names the file in which a start that [`restart`]s hands the new app the files macOS asked it
 /// to open.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub const OPEN_HANDOFF_ENV: &str = "VECTORCRAFT_OPEN_HANDOFF";
+
+/// Why a start that [`restart`]s could not write that file. A later restart passes it on too, since
+/// no window has reported it by then.
+#[cfg(any(target_os = "macos", test))]
+const OPEN_HANDOFF_ERROR_ENV: &str = "VECTORCRAFT_OPEN_HANDOFF_ERROR";
+
+/// Writes the files macOS asked this start to open (`queued`) to a handoff file in `dir`, which it
+/// returns, and names it for the new app `c` starts, or names the error when it can't be written.
+#[cfg(any(target_os = "macos", test))]
+fn hand_over_files(c: &mut std::process::Command, dir: &Path, queued: &[String]) -> Option<std::path::PathBuf> {
+    if queued.is_empty() {
+        return None;
+    }
+    match write_open_handoff(dir, queued) {
+        Ok(path) => {
+            c.env(OPEN_HANDOFF_ENV, &path);
+            Some(path)
+        }
+        Err(e) => {
+            log::warn!("the files macOS asked to open could not be passed to the new start ({e}): they won't open");
+            c.env(OPEN_HANDOFF_ERROR_ENV, e.to_string());
+            None
+        }
+    }
+}
+
+/// Why the start that [`restart`]ed this one could not hand over the files macOS asked it to open.
+#[cfg(target_os = "macos")]
+pub fn open_handoff_error() -> Option<String> {
+    std::env::var_os(OPEN_HANDOFF_ERROR_ENV).map(|error| error.to_string_lossy().into_owned())
+}
 
 /// The paths taken during graphics startup followed by those still queued, without duplicates.
 #[cfg(any(target_os = "macos", test))]
@@ -1219,6 +1250,10 @@ pub(super) fn open_handoff_paths(taken: &[String], queued: &[String]) -> Vec<Str
     paths
 }
 
+/// How the name of a handoff file starts.
+#[cfg(any(target_os = "macos", test))]
+const OPEN_HANDOFF_PREFIX: &str = "vectorcraft-open-";
+
 /// Create a private handoff file in `dir` with each path ended by a NUL, which no path holds.
 #[cfg(any(target_os = "macos", test))]
 fn write_open_handoff(dir: &Path, paths: &[String]) -> std::io::Result<std::path::PathBuf> {
@@ -1229,7 +1264,7 @@ fn write_open_handoff(dir: &Path, paths: &[String]) -> std::io::Result<std::path
     }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     for attempt in 0..128 {
-        let path = dir.join(format!("vectorcraft-open-{}-{stamp}-{attempt}", std::process::id()));
+        let path = dir.join(format!("{OPEN_HANDOFF_PREFIX}{}-{stamp}-{attempt}", std::process::id()));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -1259,15 +1294,22 @@ fn write_open_handoff(dir: &Path, paths: &[String]) -> std::io::Result<std::path
 pub fn take_open_handoff() -> Result<Vec<String>, String> {
     let Some(f) = std::env::var_os(OPEN_HANDOFF_ENV) else { return Ok(Vec::new()) };
     let file = Path::new(&f);
-    read_open_handoff(file).map_err(|e| format!("{}: {e}", file.display()))
+    read_open_handoff(&std::env::temp_dir(), file).map_err(|e| format!("{}: {e}", file.display()))
 }
 
-/// The paths [`write_open_handoff`] wrote to `file`, which is then removed. None when `file`
-/// does not exist; any other read error is returned.
+/// The paths [`write_open_handoff`] wrote to `file` in `dir`, which is then removed. None when `file`
+/// does not exist; any other read error is returned. The name comes from the environment, so a file
+/// that function does not make, by its folder, its name or its kind, is refused and stays.
 #[cfg(any(target_os = "macos", test))]
-fn read_open_handoff(file: &Path) -> std::io::Result<Vec<String>> {
-    let bytes = match std::fs::read(file) {
-        Ok(bytes) => bytes,
+fn read_open_handoff(dir: &Path, file: &Path) -> std::io::Result<Vec<String>> {
+    let named = file.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with(OPEN_HANDOFF_PREFIX));
+    let refused = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a list of files to open");
+    if !named || file.parent() != Some(dir) {
+        return Err(refused());
+    }
+    let bytes = match std::fs::symlink_metadata(file) {
+        Ok(found) if found.is_file() => std::fs::read(file)?,
+        Ok(_) => return Err(refused()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };

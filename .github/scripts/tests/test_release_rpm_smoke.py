@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -29,17 +30,20 @@ class SmokeLifecycleTests(unittest.TestCase):
         self.stream.readline.side_effect = [
             b'{"id":0,"ok":true}\n', self.inspection(1, ["original-smoke.svg"]),
         ]
-        self.runtime = None
+        self.runtime = self.settings = None
 
         def launch(*args, **kwargs):
             self.runtime = Path(kwargs["env"]["XDG_RUNTIME_DIR"])
             self.assertTrue(self.runtime.is_dir())
+            self.settings = Path(kwargs["env"]["VECTORCRAFT_CONFIG_DIR"])
+            self.assertEqual(list(self.settings.iterdir()), [])
+            (self.settings / "config.toml").write_text("")
             return self.app
 
         self.launch = self.start_patch(smoke.subprocess, "Popen", side_effect=launch)
         self.start_patch(smoke.subprocess, "check_output", return_value="vectorcraft-cli 0.25.0\n")
         self.connect = self.start_patch(smoke.socket, "create_connection", return_value=self.channel)
-        self.start_patch(smoke.time, "sleep")
+        self.clock = self.start_patch(smoke, "time", **{"monotonic.side_effect": time.monotonic})
 
     @staticmethod
     def inspection(request_id, titles, opening=()):
@@ -55,6 +59,14 @@ class SmokeLifecycleTests(unittest.TestCase):
     def assert_cleaned_up(self):
         self.app.terminate.assert_called_once()
         self.assertFalse(self.runtime.exists())
+        self.assertFalse(self.settings.exists())
+
+    def test_the_app_starts_with_an_empty_settings_folder_of_its_own(self):
+        with patch.dict(smoke.os.environ, {"VECTORCRAFT_NO_PREFS": "1", "VECTORCRAFT_CONFIG_DIR": "/home/user/settings"}):
+            smoke.run_smoke(self.results)
+        self.assertNotIn("VECTORCRAFT_NO_PREFS", self.launch.call_args.kwargs["env"])
+        self.assertNotIn(self.settings, (self.runtime, Path("/home/user/settings")))
+        self.assert_cleaned_up()
 
     def test_success_records_inspection_and_removes_private_runtime(self):
         smoke.run_smoke(self.results)
@@ -86,7 +98,7 @@ class SmokeLifecycleTests(unittest.TestCase):
 
     def test_startup_timeout_stops_child(self):
         self.connect.side_effect = OSError("not ready")
-        self.start_patch(smoke.time, "monotonic", side_effect=[0, 91])
+        self.clock.monotonic.side_effect = [0, 91]
         with self.assertRaisesRegex(RuntimeError, "did not become ready"):
             smoke.run_smoke(self.results)
         self.assert_cleaned_up()
@@ -118,7 +130,7 @@ class SmokeLifecycleTests(unittest.TestCase):
 
     def test_fixture_that_never_opens_is_a_failure(self):
         self.stream.readline.side_effect = [b'{"id":0,"ok":true}\n', self.inspection(1, ["Untitled-1"])]
-        self.start_patch(smoke.time, "monotonic", side_effect=[0, 0, 91])
+        self.clock.monotonic.side_effect = [0, 0, 91]
         with self.assertRaisesRegex(RuntimeError, "did not open the fixture"):
             smoke.run_smoke(self.results)
         self.assert_cleaned_up()

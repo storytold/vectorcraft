@@ -1,0 +1,1 @@
+Linear gradients with two stops at the same end now keep the outer stop's color and opacity past the gradient vector on the canvas and in PDF and EPS. Radial gradients keep the last stop's color and opacity past the outer ring. The hard transitions and editable stops stay in place.

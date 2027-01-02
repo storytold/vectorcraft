@@ -1,0 +1,1 @@
+The Repeater panel can scale, rotate, and color each copy from the boundary artwork under its center. Set the smallest and largest sizes for white and black, add a rotation by tone, or color the copies from the backdrop. The settings stay editable and are saved with the document.

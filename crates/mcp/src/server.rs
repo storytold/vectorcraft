@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
+use std::thread::Builder;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -301,15 +302,29 @@ impl Server {
     ///
     /// Returns when `input` ends and everything read has been answered, or when `output` fails
     /// (the running call is then cancelled and the queue dropped; the reader thread ends with its
-    /// next line, which a client that closed our output closes as well).
-    pub fn serve<R: BufRead + Send, W: Write + Send>(&mut self, input: R, mut output: W) -> std::io::Result<()> {
+    /// next line, which a client that closed our output closes as well). When the system cannot
+    /// start one of the two threads, it returns an error that names the thread, without reading
+    /// `input`.
+    pub fn serve<R: BufRead + Send, W: Write + Send>(&mut self, input: R, output: W) -> std::io::Result<()> {
+        self.serve_on(Builder::new(), Builder::new(), input, output)
+    }
+
+    /// [`Server::serve`] with its two threads made by `writer` and `reader`.
+    pub(crate) fn serve_on<R: BufRead + Send, W: Write + Send>(
+        &mut self,
+        writer: Builder,
+        reader: Builder,
+        input: R,
+        mut output: W,
+    ) -> std::io::Result<()> {
+        let not_started = |which: &str, e: std::io::Error| std::io::Error::new(e.kind(), format!("the MCP {which} thread could not start: {e}"));
         let shared = Shared::new(self.modern.clone(), self.busy_after, self.clock.clone());
         let shared = &shared;
         let (tx, rx) = sync_channel::<String>(OUTBOX);
         let reader_tx = tx.clone();
         std::thread::scope(|scope| {
             // The only thread that writes: replies, progress and log records stay whole lines.
-            let writer = scope.spawn(move || {
+            let writer = writer.spawn_scoped(scope, move || {
                 let mut failed = None;
                 for line in rx {
                     if failed.is_none()
@@ -321,7 +336,16 @@ impl Server {
                 }
                 failed
             });
-            let reader = scope.spawn(move || read_loop(shared, &reader_tx, input));
+            let writer = writer.map_err(|e| not_started("writer", e))?;
+            let reader = match reader.spawn_scoped(scope, move || read_loop(shared, &reader_tx, input)) {
+                Ok(reader) => reader,
+                Err(e) => {
+                    // The writer ends when the last sender is dropped. The other one was dropped
+                    // with the closure that did not run.
+                    drop(tx);
+                    return Err(not_started("reader", e));
+                }
+            };
             self.work(shared, &tx);
             drop(tx);
             let read = reader.join().unwrap_or_else(|_| Err(std::io::Error::other("the MCP reader thread panicked")));
@@ -333,27 +357,32 @@ impl Server {
         })
     }
 
-    /// Run the queued jobs, one at a time, until the reader is done and the queue empty.
-    fn work(&mut self, shared: &Shared, out: &SyncSender<String>) {
+    /// Run the queued jobs, one at a time, until the reader is done and the queue empty, or until
+    /// the output fails.
+    pub(crate) fn work(&mut self, shared: &Shared, out: &SyncSender<String>) {
         while let Some(job) = shared.next() {
             match job {
                 Job::Canned(line) => {
                     let _ = out.send(line);
                 }
-                Job::Message(m) => self.run(m, out),
+                Job::Message(m) => self.run(m, shared, out),
             }
             for note in self.take_notifications() {
                 let _ = out.send(note);
             }
-            shared.finished();
         }
     }
 
-    fn run(&mut self, m: Message, out: &SyncSender<String>) {
+    /// Run one message, mark it finished and then send its reply.
+    fn run(&mut self, m: Message, shared: &Shared, out: &SyncSender<String>) {
         let Message { value, key, token, .. } = m;
         let sink = key.is_some().then(|| progress_sink(out.clone(), &value, self.clock.clone())).flatten();
         let warnings_reported = self.font_folder_warnings_reported;
         let reply = cancel::scope(&token, sink, || self.handle_parsed(value));
+        // Before the reply goes out: the client may send its next request as soon as it has the
+        // reply, and that request must not be refused because of this call. From here on
+        // `notifications/cancelled` no longer raises the token.
+        shared.finished();
         // A cancelled request gets no reply (MCP: the receiver should not answer it). A call that
         // finished before it noticed is dropped the same way: the client has stopped waiting.
         if key.is_some() && token.is_cancelled() {

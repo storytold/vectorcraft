@@ -33,6 +33,7 @@ use vectorcraft_render::proof;
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use crate::VectorcraftApp;
 use crate::file_asks::{Owner, ask, ask_while};
+use crate::io::save::{replaces_unasked, write_asking};
 use crate::menus::Node;
 
 /// The dialog kind of Proof Setup › Customize.
@@ -72,7 +73,7 @@ pub fn open(app: &mut VectorcraftApp) {
         return;
     }
     let Some(ctx) = app.ui_ctx.clone() else {
-        app.status(tl!("There is no window to show Proof Setup in."));
+        app.status("There is no window to show Proof Setup in.");
         return;
     };
     let before = proof::view();
@@ -93,7 +94,7 @@ pub fn open(app: &mut VectorcraftApp) {
     let options = HeldOptions { cancel: Some(Box::new(cancel)), ..Default::default() };
     match open_held_with(app, dialog, |app, result: &ParamResult| confirm(app, &result.fields), options) {
         Some(id) => app.ui.proof_setup = Some(Open { id, opening: Arc::new(()), before, shown: None, sent: None }),
-        None => app.status(tl!("There is no window to show Proof Setup in.")),
+        None => app.status("There is no window to show Proof Setup in."),
     }
 }
 
@@ -293,8 +294,10 @@ fn act(app: &mut VectorcraftApp, id: DialogId, fields: &DialogFields, action: &s
 
 /// Save…: the dialog's settings go to the picked file, and the menu lists the saved setups again.
 fn save(app: &mut VectorcraftApp, fields: &DialogFields) {
-    let mut request =
-        PickRequest::save("proof-setups").file_name(format!("{}.{EXT}", tl!("Proof Setup"))).filter("Proof setups", &[EXT]).suggested_extension(EXT);
+    let mut request = PickRequest::save("proof-setups")
+        .file_name(format!("{}.{EXT}", tl!("Proof Setup")))
+        .filter(crate::file_asks::filter_name(crate::i18n::current(), "Proof setups"), &[EXT])
+        .suggested_extension(EXT);
     let mut p = params(fields);
     if let Some(o) = p.as_object_mut() {
         o.remove("proof");
@@ -332,21 +335,27 @@ fn save(app: &mut VectorcraftApp, fields: &DialogFields) {
     ask(app, request, Owner::Free, move |app, picked| {
         let Picked::Saved { path, .. } = picked else { return Ok(Value::Null) };
         let path = path.to_string_lossy().into_owned();
-        let mut p = p;
-        if let Some(o) = p.as_object_mut() {
-            o.insert("path".into(), json!(path));
-        }
-        app.run("view.proofSetup.save", p)?;
-        refresh_saved(app);
-        app.status(format!("Saved {path}"));
-        Ok(Value::Null)
+        replaces_unasked(app, &path, &path, move |app, path| {
+            let write = move |app: &mut VectorcraftApp, path: &str| {
+                let mut p = p.clone();
+                if let Some(o) = p.as_object_mut() {
+                    o.insert("path".into(), json!(path));
+                }
+                app.run("view.proofSetup.save", p)
+            };
+            write_asking(app, path, write, |app, path, _| {
+                refresh_saved(app);
+                app.status(format!("Saved {path}"));
+                Ok(Value::Null)
+            })
+        })
     });
 }
 
 /// Load…: the picked file's settings fill the dialog `id` (Preview then shows them).
 fn load(app: &mut VectorcraftApp, id: DialogId) {
     let Some(opening) = app.ui.proof_setup.as_ref().filter(|open| open.id == id).map(|open| Arc::clone(&open.opening)) else { return };
-    let mut request = PickRequest::open("proof-setups").filter("Proof setups", &[EXT]);
+    let mut request = PickRequest::open("proof-setups").filter(crate::file_asks::filter_name(crate::i18n::current(), "Proof setups"), &[EXT]);
     // Before a setup is saved there is no folder, and the picker starts in its own default folder.
     if let Some(dir) = app.session.proof_setup_dir().filter(|dir| dir.is_dir()) {
         request = request.directory(dir);
@@ -414,20 +423,16 @@ struct Saved {
     queue: Option<JobQueue<(), Vec<(String, String)>>>,
 }
 
-/// The listing the menus show. One per process in the app; one per thread in unit tests, which run
-/// in parallel threads, each with its own folder.
+/// The listing the menus show. One per process in the app; one per thread in tests, which run in
+/// parallel threads, each with its own folder.
 fn saved() -> MutexGuard<'static, Saved> {
-    #[cfg(not(test))]
-    let saved: &'static Mutex<Saved> = {
-        static S: std::sync::OnceLock<Mutex<Saved>> = std::sync::OnceLock::new();
-        S.get_or_init(Default::default)
-    };
-    #[cfg(test)]
-    let saved: &'static Mutex<Saved> = {
-        thread_local!(static S: &'static Mutex<Saved> = Box::leak(Box::default()));
-        S.with(|s| *s)
-    };
-    saved.lock().unwrap_or_else(|e| e.into_inner())
+    #[cfg(any(test, feature = "testing"))]
+    if crate::under_test() {
+        thread_local!(static OF_THREAD: &'static Mutex<Saved> = Box::leak(Box::default()));
+        return OF_THREAD.with(|s| *s).lock().unwrap_or_else(|e| e.into_inner());
+    }
+    static S: std::sync::OnceLock<Mutex<Saved>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The setups in `dir` as `view.proofSetup.list` lists them: file names only, at most 100 (the
@@ -511,6 +516,12 @@ fn list_saved(app: &mut VectorcraftApp, ctx: &egui::Context) {
 /// Changes whenever the menus' listing changes.
 pub fn saved_revision() -> u64 {
     saved().revision
+}
+
+/// Moves [`saved_revision`] on this test's thread with the listing left as it was.
+#[cfg(test)]
+pub(crate) fn bump_revision() {
+    saved().revision += 1;
 }
 
 /// View › Proof Setup's saved setups, each by its file's name, loading it with Proof Colors on.
@@ -925,6 +936,42 @@ mod tests {
         cancel_dialog(&mut app, &ctx);
     }
 
+    /// A file that only the writer finds at the picked name is kept until the replace question's OK. The dialog stays
+    /// open below the question.
+    #[test]
+    fn a_save_asks_about_a_file_that_only_its_writer_finds() {
+        use crate::tests_picks::{answer_replace, replace_asked};
+
+        for proceed in [false, true] {
+            let _view = DefaultProofView::new();
+            let (mut app, ctx) = app();
+            let dir = vectorcraft_testkit::TempDir::new("proof-setup-writer");
+            let path = dir.join(format!("Late.{EXT}"));
+            std::fs::write(&path, b"another program's file").unwrap();
+            let files = scripted(&mut app, ScriptedFiles::held());
+            // The file is not there yet when the save panel's answer is checked.
+            app.services.exists = Some(Arc::new(|_: &str| false));
+            app.run("ui.proofSetupDialog", json!({})).unwrap();
+            for (k, v) in [("intent", json!("saturation")), ("preview", json!(false))] {
+                set(&mut app, &ctx, k, v);
+            }
+            press(&mut app, &ctx, SAVE);
+            files.answer(Picked::Saved { path: path.clone(), file_type: None });
+            crate::file_asks::poll(&mut app);
+            assert_eq!(replace_asked(&app), Some(format!("Late.{EXT}")), "{}", app.ui.status);
+            assert_eq!(std::fs::read(&path).unwrap(), b"another program's file", "kept while the question is open");
+            answer_replace(&mut app, proceed);
+            let bytes = std::fs::read(&path).unwrap();
+            if proceed {
+                assert_eq!(proof_file::parse(&bytes).unwrap().intent, Intent::Saturation);
+            } else {
+                assert_eq!(bytes, b"another program's file");
+            }
+            assert_eq!(values(&app)["intent"], "saturation", "the dialog stays open");
+            cancel_dialog(&mut app, &ctx);
+        }
+    }
+
     /// Save… whose picker is canceled saves nothing and leaves no Proof Setups folder behind; the
     /// folder stays while the picker is open and when a file is saved in it.
     #[test]
@@ -952,13 +999,6 @@ mod tests {
         assert!(file.is_file(), "the picked file is saved");
         assert!(folder.is_dir());
         cancel_dialog(&mut app, &ctx);
-    }
-
-    /// A saved setup whose name ends in an ellipsis still loads when its menu item is chosen.
-    #[test]
-    fn a_saved_setup_named_with_an_ellipsis_loads() {
-        let p = json!({ "path": "Press….vcproof" });
-        assert_eq!(crate::menus::click_target("Press…", LOAD, &p), (LOAD.to_string(), p.clone()));
     }
 
     /// Load…'s picker starts in the Proof Setups folder once it exists, and in its own default

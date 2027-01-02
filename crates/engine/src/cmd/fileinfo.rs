@@ -1,8 +1,9 @@
 //! File → File Info (`file.info`): the document title and its descriptive metadata (author,
 //! description, keywords, rating, copyright), with the read-only created and modified dates. The
 //! title is the one the file the document was opened from gave itself ([`DocMetadata::title`]),
-//! else the document's name. The SVG (with `metadata`), PDF and PNG writers carry it, and a PDF or
-//! `.ai` opens with the File Info it gives ([`read_pdf`]).
+//! else the document's name. The SVG (with `metadata`), PDF, PNG, JPEG, TIFF, WebP and PSD writers
+//! carry it, the last four as an XMP packet ([`xmp_packet`]), and a PDF or `.ai` opens with the File
+//! Info it gives ([`read_pdf`]).
 //!
 //! Metadata templates: `file.info.saveTemplate` writes the File Info as an XMP file
 //! ([`vectorcraft_pdf::metadata_template`]), `file.info.applyTemplate` merges one into the File
@@ -150,6 +151,21 @@ fn template_of(title: &str, m: &DocMetadata) -> vectorcraft_pdf::FileInfo {
     }
 }
 
+/// The warning for File Info whose packet does not fit in a JPEG ([`fits_jpeg`]).
+pub(super) const JPEG_PACKET_TOO_LONG: &str = "File Info is too long for the XMP packet of a JPEG: the file was written without the packet";
+
+/// The XMP packet a JPEG, TIFF, WebP or PSD export stores: the fields of the File Info `title` and
+/// `m` that [`template_of`] keeps, or `None` when it keeps none.
+pub(super) fn xmp_packet(title: &str, m: &DocMetadata) -> Option<String> {
+    let info = template_of(title, m);
+    (info != vectorcraft_pdf::FileInfo::default()).then(|| vectorcraft_pdf::metadata_template(&info))
+}
+
+/// Does `packet` fit in the one segment a JPEG has for it?
+pub(super) fn fits_jpeg(packet: &str) -> bool {
+    packet.len() <= vectorcraft_render::encode::jpeg::MAX_XMP
+}
+
 /// The path of the template `name` in the folder `dir`: `name` made a safe file name, with
 /// [`TEMPLATE_EXT`].
 fn template_path(dir: &std::path::Path, name: &str, c: &str) -> Result<String> {
@@ -190,11 +206,13 @@ pub(crate) fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let dir = dir.to_string_lossy().into_owned();
             // The app's own folder, under a name checked above: no root applies.
-            crate::file_access::unconfined(|| super::fileio::create_dir(&dir).and_then(|()| super::fileio::write_file(&path, xmp.as_bytes())))?;
+            crate::file_access::unconfined(|| {
+                super::fileio::create_dir(&dir).and_then(|()| super::fileio::write_data_file(s, &path, xmp.as_bytes(), SAVE))
+            })?;
             Ok(json!({ "name": listed, "path": super::fileio::shown_path(&path) }))
         }
         (None, Some(path)) => {
-            super::fileio::write_file(path, xmp.as_bytes())?;
+            super::fileio::write_data_file(s, path, xmp.as_bytes(), SAVE)?;
             Ok(json!({ "path": path }))
         }
         (None, None) => Ok(json!({ "data": xmp })),

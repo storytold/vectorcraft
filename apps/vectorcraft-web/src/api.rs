@@ -14,6 +14,7 @@
 //! await vectorcraft.commands()                                 // command list
 //! const {data} = await vectorcraft.screenshot()                // the canvas as PNG (base64)
 //! await vectorcraft.openFile("logo.svg", bytes)               // opened as a dropped file is
+//! vectorcraft.addFont("family.ttf", bytes)                    // document font for this session, not kept
 //! vectorcraft.captureDownloads(true)                           // saves stay in the page…
 //! vectorcraft.files(); await vectorcraft.readFile("logo.png")  // …to be read back
 //! ```
@@ -33,7 +34,7 @@ use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, future_to_promise};
 
-use crate::saved_files::SavedFiles;
+use crate::saved_files::{self, SavedFiles};
 
 use crate::web::Inbox;
 
@@ -55,7 +56,8 @@ pub fn connect(tx: Option<Sender<ControlRequest>>, inbox: Inbox, ctx: egui::Cont
     CTX.with(|c| *c.borrow_mut() = Some(ctx));
 }
 
-fn repaint() {
+/// Asks the running app for a frame, also after its graphics were restarted.
+pub(crate) fn repaint() {
     CTX.with(|c| {
         if let Some(ctx) = c.borrow().as_ref() {
             ctx.request_repaint();
@@ -63,17 +65,24 @@ fn repaint() {
     });
 }
 
-/// Keep a save instead of downloading it, when the page asked for that. True when kept.
-pub fn capture(path: &str, bytes: &[u8]) -> bool {
-    if !CAPTURE.with(Cell::get) {
-        return false;
-    }
-    SAVED.with(|s| s.borrow_mut().keep(path, bytes));
-    true
+/// Keep a save instead of downloading it, when the page asked for that (`None` when it did not). The
+/// save fails when keeping it would drop a file that the page has not read.
+pub fn capture(path: &str, bytes: &[u8]) -> Option<Result<(), String>> {
+    CAPTURE.with(Cell::get).then(|| SAVED.with(|s| s.borrow_mut().keep(path, bytes)))
 }
 
 fn to_js(v: &Value) -> JsValue {
     js_sys::JSON::parse(&v.to_string()).unwrap_or(JsValue::NULL)
+}
+
+/// `bytes` as a new `Uint8Array`, or the browser's error when it has no memory for one. The constructors of
+/// `js_sys::Uint8Array` do not catch that error.
+fn page_copy(bytes: &[u8]) -> Result<JsValue, JsValue> {
+    let constructor: js_sys::Function = js_sys::Reflect::get(&js_sys::global(), &"Uint8Array".into())?.unchecked_into();
+    let length = JsValue::from_f64(bytes.len() as f64);
+    let array: js_sys::Uint8Array = js_sys::Reflect::construct(&constructor, &js_sys::Array::of1(&length))?.unchecked_into();
+    array.copy_from(bytes);
+    Ok(array.into())
 }
 
 /// A reply as a promise outcome: the `result`, or an `Error` carrying the `error`.
@@ -171,9 +180,11 @@ pub fn install() -> Result<(), JsValue> {
         &obj,
         "openFile",
         Closure::<dyn Fn(String, js_sys::Uint8Array) -> JsValue>::new(|name: String, bytes: js_sys::Uint8Array| {
+            // Copied before the inbox is locked: a copy that fails must not leave it locked.
+            let bytes = bytes.to_vec();
             let queued = INBOX.with(|i| {
                 i.borrow().as_ref().is_some_and(|inbox| {
-                    inbox.lock().unwrap_or_else(|e| e.into_inner()).push((name, bytes.to_vec()));
+                    inbox.lock().unwrap_or_else(|e| e.into_inner()).push((name, bytes));
                     true
                 })
             });
@@ -182,12 +193,25 @@ pub fn install() -> Result<(), JsValue> {
         })
         .into_js_value(),
     )?;
+    set_fn(
+        &obj,
+        "addFont",
+        Closure::<dyn Fn(String, js_sys::Uint8Array) -> Result<JsValue, JsValue>>::new(|name: String, bytes: js_sys::Uint8Array| {
+            let error = |message: String| JsValue::from(js_sys::Error::new(&message));
+            vectorcraft_ui_egui::session_fonts::check(&name, bytes.length() as usize).map_err(error)?;
+            let added = vectorcraft_ui_egui::session_fonts::add(&name, bytes.to_vec()).map_err(error)?;
+            repaint();
+            Ok(to_js(&json!({"added": added})))
+        })
+        .into_js_value(),
+    )?;
     set_fn(&obj, "captureDownloads", Closure::<dyn Fn(bool)>::new(|on: bool| CAPTURE.with(|c| c.set(on))).into_js_value())?;
     set_fn(
         &obj,
         "files",
         Closure::<dyn Fn() -> JsValue>::new(|| {
-            SAVED.with(|s| to_js(&Value::Array(s.borrow().list().map(|(n, size)| json!({"path": n, "size": size})).collect())))
+            let list: Vec<Value> = SAVED.with(|s| s.borrow().list().map(|(n, size, read)| json!({"path": n, "size": size, "read": read})).collect());
+            to_js(&Value::Array(list))
         })
         .into_js_value(),
     )?;
@@ -195,12 +219,7 @@ pub fn install() -> Result<(), JsValue> {
         &obj,
         "readFile",
         Closure::<dyn Fn(String) -> Result<JsValue, JsValue>>::new(|name: String| {
-            SAVED.with(|s| {
-                s.borrow()
-                    .get(&name)
-                    .map(|b| js_sys::Uint8Array::from(b).into())
-                    .ok_or_else(|| js_sys::Error::new(&format!("{name}: not found")).into())
-            })
+            SAVED.with(|s| saved_files::read_file(s, &name, page_copy))?.ok_or_else(|| js_sys::Error::new(&format!("{name}: not found")).into())
         })
         .into_js_value(),
     )?;

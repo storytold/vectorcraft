@@ -25,13 +25,13 @@ use craft::ui::runtime::access::PopupKind;
 use craft::ui::runtime::env::{Env, Label};
 use egui::{Response, Ui};
 use serde_json::{Value, json};
-use vectorcraft_color::Color;
-use vectorcraft_color::harmony::{Harmony, in_model_of};
-use vectorcraft_color::recolor::ColorKey;
+use vectorcraft_color::harmony::Harmony;
+use vectorcraft_color::{Color, hsb_to_rgb};
+pub(super) use vectorcraft_ui_dialogs::recolor::edit_tab::color_name;
 
 use super::prominent::{ProminentBar, ProminentPart, weights};
 use super::{
-    COMPS, DRAG, Feed, Fields, GLOBAL, MAX_PICKS, MenuChoice, RecolorDialog, SAVE_GROUP, SHADE_COLS, SHADE_ROWS, SliderTarget, THEME_PICKER,
+    COMPS, DRAG, DRAGGED, Feed, Fields, GLOBAL, MAX_PICKS, MenuChoice, RecolorDialog, SAVE_GROUP, SHADE_COLS, SHADE_ROWS, SliderTarget, THEME_PICKER,
     THEME_PICKS, WEIGHTS, WHEEL_AXES, WHEEL_TOOL, active_rows, add_color, added_color, apply_rule, base_row, can_set_base, choose, edit_slider_row,
     from_colors, global_sliders, in_group, keeps_rows, mode_menu, move_bar, move_color, prominent_parts, remove_color, removed, set_base, shade_at,
     sliders, to_color, wheel_axes,
@@ -58,11 +58,6 @@ const BAR_ROWS: u16 = 11;
 /// The target of the wheel's right-click menu: `{marker, line, hs}` (row indexes and the hue and
 /// saturation clicked).
 const MENU_AT: &str = "__wheelMenu";
-
-/// The name of row `row` in the wheel's menus, the bars, the chips and the Prominent Colors bar: "Color N".
-pub(super) fn color_name(row: usize) -> String {
-    format!("{} {}", tl!("Color"), row + 1)
-}
 
 /// The display `display` names: the smooth wheel unless it names the segmented wheel or the bars.
 fn shown_display(d: &Fields) -> &'static str {
@@ -97,10 +92,13 @@ pub(super) fn show(ui: &mut Ui, d: &mut Fields, feed: &Feed, rows: &mut Vec<Valu
         changed |= moved;
         (None, opener)
     } else {
-        let models: Vec<Color> = active.iter().map(|&i| rows.get(i).and_then(to_color).unwrap_or_default()).collect();
-        let colors: Vec<Srgba> = models.iter().map(srgba).collect();
-        // A marker's colour as its row keeps it: in the row's model, to its key's precision.
-        let stored = |k: usize, c: Srgba| -> Srgba { models.get(k).map_or(c, |&m| srgba(&ColorKey::of(&in_model_of(m, c)).color())) };
+        let colors: Vec<Srgba> = active.iter().map(|&i| srgba(&rows.get(i).and_then(to_color).unwrap_or_default())).collect();
+        // A marker's colour as the drag's last move left its row: in the row's model, limited to the library.
+        let dragged = d.fields.get(DRAGGED).and_then(Value::as_array).cloned();
+        let stored = |k: usize, c: Srgba| -> Srgba {
+            let row = dragged.as_ref().and_then(|dragged| dragged.get(*active.get(k)?));
+            row.and_then(to_color).map_or(c, |to| srgba(&to))
+        };
         let at = |row: Option<usize>| row.and_then(|r| active.iter().position(|&i| i == r));
         let look = if segmented { DiscLook::Segmented } else { DiscLook::Smooth };
         let name = if segmented { tl!("Segmented color wheel") } else { tl!("Color wheel") };
@@ -287,15 +285,18 @@ fn tool_row(ui: &mut Ui, d: &mut Fields, display: &'static str, axes: DiscRadius
 /// Applies the wheel's edits (a marker dragged or keyed, or its second channel's row) to the rows. A gesture moves the
 /// rows as they were when it began, kept in [`DRAG`] until it commits or cancels: a new colour read back from its
 /// model (CMYK through the colour profile) isn't exactly the colour written, so building on the last pass's rows
-/// drifted the linked colours (#1733). A cancel puts the rows back. Returns whether the rows changed.
+/// drifted the linked colours (#1733). [`DRAGGED`] keeps the rows as the gesture's last move left them, which the wheel
+/// tells an outside change from. A cancel puts the rows back. Returns whether the rows changed.
 fn apply_edits(d: &mut Fields, rows: &mut Vec<Value>, active: &[usize], edits: Vec<(usize, EditEvent<[Option<f32>; 3]>)>, linked: bool) -> bool {
     let mut changed = false;
     for (k, event) in edits {
         match event {
             EditEvent::Begin { .. } => {
                 d.fields.insert(DRAG.into(), Value::Array(rows.clone()));
+                d.fields.remove(DRAGGED);
             }
             EditEvent::Cancel { .. } => {
+                d.fields.remove(DRAGGED);
                 if let Some(Value::Array(start)) = d.fields.remove(DRAG)
                     && start.len() == rows.len()
                 {
@@ -318,6 +319,9 @@ fn apply_edits(d: &mut Fields, rows: &mut Vec<Value>, active: &[usize], edits: V
                 }
                 if matches!(event, EditEvent::Commit { .. } | EditEvent::Set { .. }) {
                     d.fields.remove(DRAG);
+                    d.fields.remove(DRAGGED);
+                } else {
+                    d.fields.insert(DRAGGED.into(), Value::Array(rows.clone()));
                 }
             }
         }
@@ -430,6 +434,12 @@ fn marker_items(ui: &mut Ui, rows: &[Value], i: usize, base: Option<usize>) -> O
     choice
 }
 
+/// The display color of Select Shade's cell of hue `h`, saturation `s` and brightness `v`.
+pub(super) fn shade_color(h: f32, [s, v]: [f32; 2]) -> Srgba {
+    let [r, g, b] = hsb_to_rgb([h, s, v]);
+    Srgba::rgb(r, g, b)
+}
+
 /// Select Shade's grid of `c`'s hue, saturations across and brightnesses down, the cell nearest `c` marked. Returns
 /// the saturation and brightness of the cell picked.
 fn shade_grid(ui: &mut Ui, c: &Color) -> Option<[f32; 2]> {
@@ -442,7 +452,7 @@ fn shade_grid(ui: &mut Ui, c: &Color) -> Option<[f32; 2]> {
         .map(|at| {
             let [s, v] = shade_at(at % SHADE_COLS, at / SHADE_COLS);
             let name = format!("{} {}%, {} {}%", tl!("Saturation"), (s * 100.0).round(), tl!("Brightness"), (v * 100.0).round());
-            (Label::from(name), srgba(&Color::from_hsb(h, s, v)))
+            (Label::from(name), shade_color(h, [s, v]))
         })
         .collect();
     let out = SwatchTable::new(tl!("Select Shade"), &cells)
@@ -616,4 +626,14 @@ pub(crate) fn with_theme_pick(app: &mut VectorcraftApp, run: impl FnOnce(&mut Ve
         d.theme_tool = tool;
     });
     true
+}
+
+#[cfg(test)]
+pub(crate) fn set_theme_picker(app: &mut VectorcraftApp, on: bool) -> bool {
+    let Some(dialogs) = app.dialogs() else { return false };
+    dialogs.with(|host| {
+        let Some(d) = host.get_mut::<RecolorDialog>() else { return false };
+        d.fields.fields.insert(THEME_PICKER.into(), serde_json::json!(on));
+        true
+    })
 }

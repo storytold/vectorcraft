@@ -1,31 +1,51 @@
 //! Action set files: the Actions panel menu's Save Actions…, Load Actions… and Replace Actions….
 //!
-//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 7, "name",
-//! "actions": [{"name", "steps": [{"command", "params", "excluded"?}], "key"?, "color"?, "automaticAlignTo"?}]}`. Each step is a
+//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 15, "name",
+//! "actions": [{"name", "steps": [{"command", "params", "excluded"?, "dialog"?}], "key"?, "color"?, "automaticAlignTo"?}]}`. Each step is a
 //! command id and its params, as `command.batch` takes them, or a stop: the command `action.stop`
 //! with `{"message", "allowContinue"}`. A Select Object step is the command `select.byNote` with
 //! `{"note", "caseSensitive", "wholeWord"}`, and a Select Path step is the command `select.storedPath`
 //! with `{"id", "fingerprint"}`. `key` is the action's function key
 //! (`{"key": 1 to 15, "cmd", "shift"}`) and `color` its Button Mode color; an action without them,
-//! or with a value that is not one, has none. `excluded: true` keeps a step but skips it during
+//! or with a value that is not one, has none, and loading reports such a value. `excluded: true` keeps a step but skips it during
 //! playback. Sets with exclusions use version 2 so older builds refuse them rather than replay
 //! excluded steps, sets with stops use version 3 so older builds refuse them rather than fail at a
 //! stop, sets with Select Object steps use version 4, sets with Select Path steps use version 5 and
 //! sets with View menu steps ([`crate::menus::plays_in_app`]), whose params are an object, use
 //! version 6 so older builds refuse them rather than fail at that step. Other sets use version 1, and
-//! earlier version 1 to 6 files still work. Automatic Align playback, whether the action enables it or
+//! earlier files still work. Automatic Align playback, whether the action enables it or
 //! a stored step explicitly uses `object.align` with `to: "auto"`, requires version 7, including in
 //! excluded steps, recorded batches and recorded Batch runs, so older builds cannot silently lose that choice.
+//! An `edit.clear` step with `meshPoints`, including in those same steps and batches, uses version
+//! 9. A step with nonempty `points` uses version 8 and only removes top object envelope anchors.
+//! An `object.repeater.make` step with non-null `data` uses version 10, also in excluded steps
+//! and recorded batches. `dialog: true` keeps a step whose dialog playback shows, and a set with one
+//! uses version 11, so older builds refuse it rather than play the step without its dialog. A step
+//! that says whether a Repeater's copy count follows its size ([`names_a_resize_choice`]) uses version
+//! 12, also in excluded steps and recorded batches, since older builds would ignore the choice. So does
+//! a Window menu step ([`crate::menus::plays_from_window_menu`]), whose params are an object, null or
+//! left out. An `object.repeater.make` step with non-null `createMode` uses version 13, also in excluded
+//! steps and recorded batches, since older builds would fill another object. A step that paints or fades
+//! art and has `meshPoints` ([`names_painted_points`]) uses version 14 in the same places, since older
+//! builds don't read that list. So does a step from Action Studio with an SVG filter's origin, or with
+//! the pivot of a transform beside a line ([`names_a_four_number_origin`]), which older builds would
+//! leave out or refuse. A step that applies a Pucker & Bloat with an amount past 100% either way, or an
+//! effect edit whose angle or amount counts as it does now ([`effect_values::needs_current_values`]),
+//! uses version 15 in the same places, since older builds would play it another way.
+//! The file holds a new Scribble's angle clockwise and a new Pucker & Bloat's amount doubled, as
+//! earlier builds play them, and says how the angle and the amount of an effect edit count
+//! ([`super::effect_values`]).
 //! Load Actions… also reads the action sets another app saves as text (`.aia`, through
-//! `actionSet.read`), a Set Selection step as a Select Object step.
+//! `actionSet.read`): steps with no values by their labels, and the steps recorded with values that
+//! [`super::recorded`] describes.
 
-use craft::automation::actions::{Action, ActionColor, ActionStep, ActionsFile};
+use craft::automation::actions::{Action, ActionColor, ActionList, ActionStep, ActionsFile};
 use craft::host::{PickKind, PickRequest, Picked}; // PLAN: assumed path of the host's picker types in the app's `craft` facade
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::keys::FunctionKey;
-use super::model;
+use super::{effect_values, model};
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner}; // PLAN: assumed home of fl.A3 and fl.A6
 
@@ -44,6 +64,9 @@ pub const ACTIONS_EXT: &str = "vcactions";
 /// The largest action set file [`read_set`] reads.
 pub(super) const MAX_SET_FILE: usize = 8 << 20;
 
+/// The newest version of an action set file that [`read_set`] reads.
+pub(super) const MAX_SET_VERSION: u32 = 15;
+
 /// The most actions [`read_set`] reads from one file.
 pub(super) const MAX_SET_ACTIONS: usize = 1000;
 
@@ -51,7 +74,8 @@ pub(super) const MAX_SET_ACTIONS: usize = 1000;
 pub(super) const MAX_ACTION_STEPS: usize = 10_000;
 
 /// The most left-out steps that Load Actions… lists for an action set another app saved, and the
-/// most steps with an unknown command it lists for an action set file.
+/// most steps with an unknown command, and unknown function keys and colors, it lists for an action
+/// set file.
 const MAX_SKIPPED: usize = 1000;
 
 /// An action set file: a header, the set's name and its actions.
@@ -69,11 +93,42 @@ struct FileAction {
     name: String,
     steps: Vec<FileStep>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_key")]
-    key: Option<FunctionKey>,
+    key: Option<Saved<FunctionKey>>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_color")]
-    color: Option<String>,
+    color: Option<Saved<String>>,
     #[serde(default, rename = "automaticAlignTo", skip_serializing_if = "is_false")]
     automatic_align_to: bool,
+}
+
+/// An action's function key or color in an action set file.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Saved<T> {
+    Known(T),
+    /// A value that is not a function key or not a color name, as [`Saved::unknown`] shows it.
+    Unknown(String),
+}
+
+impl<T> Saved<T> {
+    /// An unknown `value`: a text as it is and another value as JSON, cut at 80 characters
+    /// ([`super::shown_text`]).
+    fn unknown(value: &Value) -> Self {
+        Self::Unknown(match value {
+            Value::String(text) => super::shown_text(text),
+            other => super::shown_text(&other.to_string()),
+        })
+    }
+
+    /// The known value; what [`Saved::unknown`] shows of an unknown one goes to `report`.
+    fn known(self, report: impl FnOnce(String)) -> Option<T> {
+        match self {
+            Self::Known(value) => Some(value),
+            Self::Unknown(value) => {
+                report(value);
+                None
+            }
+        }
+    }
 }
 
 /// A step of an action in an action set file: a command id and its params, as `command.batch`
@@ -85,25 +140,41 @@ struct FileStep {
     params: Value,
     #[serde(default, skip_serializing_if = "is_false")]
     excluded: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    dialog: bool,
 }
 
 pub(super) fn is_false(value: &bool) -> bool {
     !value
 }
 
-/// Serde reader for a saved function key: a value that is not a function key is none.
-fn deserialize_key<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<FunctionKey>, D::Error> {
+/// Serde reader for a saved function key: `null` is none. Function keys can be objects or positional
+/// arrays. An invalid key or an object with a field besides `key`, `cmd` and `shift` is [`Saved::Unknown`].
+fn deserialize_key<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Saved<FunctionKey>>, D::Error> {
     let v = <Value as Deserialize>::deserialize(d)?;
-    Ok(model::function_key_from(&v))
+    if v.is_null() {
+        return Ok(None);
+    }
+    // Another field, such as a modifier that function keys do not have, makes it another shortcut.
+    let fields_known = v.as_object().is_none_or(|key| key.keys().all(|k| matches!(k.as_str(), "key" | "cmd" | "shift")));
+    let key = model::function_key_from(&v).filter(|_| fields_known);
+    Ok(Some(key.map_or_else(|| Saved::unknown(&v), Saved::Known)))
 }
 
-/// Serde reader for a saved Button Mode color: a value that is not one of the color names is none.
-fn deserialize_color<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+/// Serde reader for a saved Button Mode color: `null` and an empty name are none, and another value
+/// that is not one of the color names is [`Saved::Unknown`].
+fn deserialize_color<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Saved<String>>, D::Error> {
     let v = <Value as Deserialize>::deserialize(d)?;
-    Ok(v.as_str().filter(|c| ActionColor::from_name(c) != ActionColor::None).map(str::to_string))
+    Ok(match v {
+        Value::Null => None,
+        Value::String(name) if name.is_empty() => None,
+        Value::String(name) if ActionColor::from_name(&name) != ActionColor::None => Some(Saved::Known(name)),
+        unknown => Some(Saved::unknown(&unknown)),
+    })
 }
 
-/// A step as [`write_set`] writes it when it is included: [`FileStep`] without `excluded`.
+/// A step as [`write_set`] writes it when it is included and plays without its dialog: [`FileStep`] without `excluded`
+/// and `dialog`.
 #[derive(Serialize)]
 struct IncludedStep<'a> {
     command: &'a str,
@@ -140,6 +211,7 @@ pub(super) fn step_bytes(command: &str, params: &Value) -> usize {
         }
     }
     let mut count = Count::default();
+    let params = &*effect_values::converted(command, params, effect_values::Way::Save);
     if serde_json::to_writer_pretty(&mut count, &IncludedStep { command, params }).is_err() {
         return MAX_SET_FILE + 1;
     }
@@ -177,19 +249,21 @@ fn select_paths_in<'a>(command: &str, params: &'a Value) -> Vec<&'a Value> {
     steps_in(super::SELECT_PATH_STEP, command, params)
 }
 
-/// The params of the View menu steps ([`crate::menus::plays_in_app`]) in a step, as [`stops_in`]
-/// finds stops.
-fn ui_steps_in<'a>(command: &str, params: &'a Value) -> Vec<&'a Value> {
+/// The command and params of the View and Window menu steps ([`crate::menus::plays_in_app`]) in a
+/// step, as [`stops_in`] finds stops.
+fn ui_steps_in<'a>(command: &'a str, params: &'a Value) -> Vec<(&'a str, &'a Value)> {
     if crate::menus::plays_in_app(command) {
-        return vec![params];
+        return vec![(command, params)];
     }
     if command != "command.batch" {
         return vec![];
     }
     let steps = params.get("commands").and_then(Value::as_array).into_iter().flatten();
     steps
-        .filter(|step| step.get("command").and_then(Value::as_str).is_some_and(crate::menus::plays_in_app))
-        .map(|step| step.get("params").unwrap_or(&Value::Null))
+        .filter_map(|step| {
+            let id = step.get("command").and_then(Value::as_str).filter(|id| crate::menus::plays_in_app(id))?;
+            Some((id, step.get("params").unwrap_or(&Value::Null)))
+        })
         .collect()
 }
 
@@ -217,17 +291,84 @@ fn folder_pref_in(command: &str, params: &Value) -> Option<String> {
     }
 }
 
-/// Whether the raw step stores automatic Align semantics, including in excluded recorded batches and
-/// in the steps of a recorded Batch run (`action.batch`).
-fn automatic_align_in(command: &str, params: &Value) -> bool {
+/// Whether a step holds a Repeater's Resize Changes Copy Count choice, on or off: the option itself, the value for a
+/// Repeater that has none (`repeaterExtentDefault` of the transform commands, which a `repeaterExtent` overrides, and
+/// `resizeChangesCountDefault` of the Repeater commands), or the option in the Repeater geometry in `data`. Playback in
+/// a build from before the option ignores them all.
+fn names_a_resize_choice(command: &str, params: &Value) -> bool {
+    let holds = |pointer: &str| params.pointer(pointer).is_some_and(|value| !value.is_null());
+    command.starts_with("object.")
+        && (holds("/repeaterExtentDefault") && !holds("/repeaterExtent")
+            || ["/resizeChangesCount", "/resizeChangesCountDefault", "/data/geometry/resizeChangesCount"].into_iter().any(holds))
+}
+
+/// Whether a step that paints or fades art says which gradient mesh points take it (`meshPoints`), an empty list for
+/// none included.
+fn names_painted_points(command: &str, params: &Value) -> bool {
+    vectorcraft_engine::action_art::PAINTS_MESH_POINTS.contains(&command) && params.get("meshPoints").is_some_and(|points| !points.is_null())
+}
+
+/// Whether an effect step gives an SVG filter's origin, or a transform its pivot, in the four numbers that Action Studio
+/// records. Earlier builds read two: they leave another origin out, or refuse the step.
+fn names_a_four_number_origin(params: &Value) -> bool {
+    let four = |at: &str| params.pointer(at).and_then(Value::as_array).is_some_and(|numbers| numbers.len() == 4);
+    four("/params/originRel") || four("/originRel")
+}
+
+/// The version a step requires, including steps in recorded batches and recorded Batch runs (`action.batch`).
+fn step_version(command: &str, params: &Value) -> u32 {
     match command {
-        "object.align" => params.get("to").and_then(Value::as_str) == Some("auto"),
-        "command.batch" | "action.batch" => params.get("commands").and_then(Value::as_array).is_some_and(|steps| {
-            steps.iter().any(|step| {
-                automatic_align_in(step.get("command").and_then(Value::as_str).unwrap_or_default(), step.get("params").unwrap_or(&Value::Null))
-            })
-        }),
-        _ => false,
+        _ if effect_values::needs_current_values(command, params) => 15,
+        _ if names_painted_points(command, params) || names_a_four_number_origin(params) => 14,
+        "object.repeater.make" if params.get("createMode").is_some_and(|mode| !mode.is_null()) => 13,
+        _ if names_a_resize_choice(command, params) => 12,
+        "object.align" if params.get("to").and_then(Value::as_str) == Some("auto") => 7,
+        "object.repeater.make" if params.get("data").is_some_and(|data| !data.is_null()) => 10,
+        "edit.clear" if params.get("meshPoints").is_some() => 9,
+        "edit.clear" if params.get("points").and_then(Value::as_array).is_some_and(|points| !points.is_empty()) => 8,
+        "command.batch" | "action.batch" => params
+            .get("commands")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .chain(params.get("preview"))
+            .map(|step| step_version(step.get("command").and_then(Value::as_str).unwrap_or_default(), step.get("params").unwrap_or(&Value::Null)))
+            .max()
+            .unwrap_or(1),
+        id if crate::menus::plays_from_window_menu(id) => 12,
+        _ => 1,
+    }
+}
+
+/// The most bytes that added steps give the file's version: one, when it goes from one digit to two.
+pub(super) const VERSION_GROWTH_BYTES: usize = 1;
+
+/// The bytes that the step `(command, params)` gives the version of a file whose version is `version` without it.
+pub(super) fn version_growth(version: u32, command: &str, params: &Value) -> usize {
+    if version < 10 && step_version(command, params) >= 10 { VERSION_GROWTH_BYTES } else { 0 }
+}
+
+/// The version of the action set file that holds `actions`: the lowest that every build able to play them reads.
+pub(super) fn set_version(actions: &[Action]) -> u32 {
+    let steps = || actions.iter().flat_map(|a| &a.steps);
+    let has_select_object = steps().any(|s| !select_objects_in(&s.command, &s.params).is_empty());
+    let has_select_path = steps().any(|s| !select_paths_in(&s.command, &s.params).is_empty());
+    let has_stop = steps().any(|s| !stops_in(&s.command, &s.params).is_empty());
+    let has_ui_step = steps().any(|s| !ui_steps_in(&s.command, &s.params).is_empty());
+    let step_version = steps().map(|s| step_version(&s.command, &s.params)).max().unwrap_or(1);
+    match (has_select_path, has_select_object, has_stop, actions.iter().any(|a| !a.disabled.is_empty())) {
+        _ if step_version >= 12 => step_version,
+        _ if actions.iter().any(|a| !a.dialogs.is_empty()) => 11,
+        _ if step_version == 10 => 10,
+        _ if step_version == 9 => 9,
+        _ if step_version == 8 => 8,
+        _ if step_version == 7 || actions.iter().any(model::automatic_align_to) => 7,
+        _ if has_ui_step => 6,
+        (true, ..) => 5,
+        (false, true, ..) => 4,
+        (false, false, true, _) => 3,
+        (false, false, false, true) => 2,
+        (false, false, false, false) => 1,
     }
 }
 
@@ -241,36 +382,42 @@ pub fn write_set(name: &str, actions: &[Action]) -> String {
                 .steps
                 .iter()
                 .enumerate()
-                .map(|(i, s)| FileStep { command: s.command.clone(), params: s.params.clone(), excluded: a.disabled.contains(&i) })
+                .map(|(i, s)| FileStep {
+                    command: s.command.clone(),
+                    params: effect_values::converted(&s.command, &s.params, effect_values::Way::Save).into_owned(),
+                    excluded: a.disabled.contains(&i),
+                    dialog: a.dialogs.contains(&i),
+                })
                 .collect(),
-            key: model::function_key(a),
-            color: (a.color != ActionColor::None).then(|| a.color.name().to_string()),
+            key: model::function_key(a).map(Saved::Known),
+            color: (a.color != ActionColor::None).then(|| Saved::Known(a.color.name().to_string())),
             automatic_align_to: model::automatic_align_to(a),
         })
         .collect();
-    let steps = || actions.iter().flat_map(|a| &a.steps);
-    let has_select_object = steps().any(|s| !select_objects_in(&s.command, &s.params).is_empty());
-    let has_select_path = steps().any(|s| !select_paths_in(&s.command, &s.params).is_empty());
-    let has_stop = steps().any(|s| !stops_in(&s.command, &s.params).is_empty());
-    let has_ui_step = steps().any(|s| !ui_steps_in(&s.command, &s.params).is_empty());
-    let has_automatic_align =
-        actions.iter().any(|a| model::automatic_align_to(a) || a.steps.iter().any(|s| automatic_align_in(&s.command, &s.params)));
-    let version = match (has_select_path, has_select_object, has_stop, actions.iter().any(|a| !a.disabled.is_empty())) {
-        _ if has_automatic_align => 7,
-        _ if has_ui_step => 6,
-        (true, ..) => 5,
-        (false, true, ..) => 4,
-        (false, false, true, _) => 3,
-        (false, false, false, true) => 2,
-        (false, false, false, false) => 1,
-    };
-    let file = SetFile { format: ACTIONS_EXT.into(), version, name: name.to_string(), actions: file_actions };
+    let file = SetFile { format: ACTIONS_EXT.into(), version: set_version(actions), name: name.to_string(), actions: file_actions };
     serde_json::to_string_pretty(&file).unwrap_or_default()
+}
+
+/// A function key or color in an action set file that is not one, so its action has none.
+struct UnknownOption {
+    /// The index of the action in the file.
+    action: usize,
+    /// The option's name in the file: `key` or `color`.
+    option: &'static str,
+    /// What the file holds, as [`Saved::unknown`] shows it.
+    value: String,
 }
 
 /// The set in the text of an action set file: its name (`name` when the file gives none) and its
 /// actions, which are in no set yet: the caller places them.
+/// An action with an unknown function key or color comes back without that value.
+/// [`read_set_file`] also returns the unknown values.
 pub fn read_set(text: &str, name: &str) -> Result<(String, Vec<Action>), String> {
+    read_set_file(text, name).map(|(name, actions, _)| (name, actions))
+}
+
+/// The set [`read_set`] reads, with the function keys and colors it left out, in file order.
+fn read_set_file(text: &str, name: &str) -> Result<(String, Vec<Action>, Vec<UnknownOption>), String> {
     if text.len() > MAX_SET_FILE {
         return Err("the action set file is larger than 8 MiB".into());
     }
@@ -278,7 +425,7 @@ pub fn read_set(text: &str, name: &str) -> Result<(String, Vec<Action>), String>
     if f.format != ACTIONS_EXT {
         return Err("not an action set file".into());
     }
-    if !matches!(f.version, 1..=7) {
+    if !matches!(f.version, 1..=MAX_SET_VERSION) {
         return Err("the action set file needs a later version of VectorCraft".into());
     }
     if f.actions.len() > MAX_SET_ACTIONS {
@@ -300,24 +447,35 @@ pub fn read_set(text: &str, name: &str) -> Result<(String, Vec<Action>), String>
         return Err("not an action set file".into());
     }
     let mut ui_steps = f.actions.iter().flat_map(|a| &a.steps).flat_map(|s| ui_steps_in(&s.command, &s.params));
-    if ui_steps.any(|p| !p.is_object()) {
+    // Files from before Window menu steps can hold such a command with no params, which play as `{}`.
+    if ui_steps.any(|(id, p)| !p.is_object() && !(p.is_null() && crate::menus::plays_from_window_menu(id))) {
         return Err("not an action set file".into());
     }
+    let mut unknown = vec![];
     let actions = f
         .actions
         .into_iter()
-        .map(|a| {
+        .enumerate()
+        .map(|(i, a)| {
             let disabled = a.steps.iter().enumerate().filter_map(|(i, step)| step.excluded.then_some(i)).collect();
-            let steps = a.steps.into_iter().map(|s| ActionStep::new(s.command, s.params)).collect();
-            let mut action =
-                Action { disabled, color: a.color.as_deref().map(ActionColor::from_name).unwrap_or_default(), ..Action::new(a.name, steps) };
-            model::set_function_key(&mut action, a.key);
+            let dialogs = a.steps.iter().enumerate().filter_map(|(i, step)| step.dialog.then_some(i)).collect();
+            let step = |s: FileStep| {
+                let params = effect_values::converted(&s.command, &s.params, effect_values::Way::Read).into_owned();
+                ActionStep::new(s.command, params)
+            };
+            let steps = a.steps.into_iter().map(step).collect();
+            let mut report = |option: &'static str, value: String| unknown.push(UnknownOption { action: i, option, value });
+            let key = a.key.and_then(|key| key.known(|value| report("key", value)));
+            let color = a.color.and_then(|color| color.known(|value| report("color", value)));
+            let color = color.as_deref().map(ActionColor::from_name).unwrap_or_default();
+            let mut action = Action { disabled, dialogs, color, ..Action::new(a.name, steps) };
+            model::set_function_key(&mut action, key);
             model::set_automatic_align_to(&mut action, a.automatic_align_to);
             action
         })
         .collect();
     let set_name = if f.name.trim().is_empty() { name.to_string() } else { f.name };
-    Ok((set_name, actions))
+    Ok((set_name, actions, unknown))
 }
 
 /// `name` as a file name: the characters file systems refuse become `-`, and a Windows device name
@@ -397,17 +555,31 @@ fn may_stand_for(id: &str) -> bool {
         || matches!(id, "edit.undo" | "edit.redo"))
 }
 
-/// The name of a step of `actionSet.read`'s answer, and whether the step can stand for a command. A
-/// step goes by its label. Only a step with a label and no recorded values can stand for a command;
-/// a step recorded with values, a recorded menu item included, is left out. A step with no label is
-/// listed by its name.
-fn step_name(step: &Value) -> (String, bool) {
-    let label = step.get("label").and_then(Value::as_str);
-    let params = step.get("params").and_then(Value::as_u64).unwrap_or_default();
-    match label {
-        Some(label) => (label.to_string(), params == 0),
-        None => (step.get("name").and_then(Value::as_str).unwrap_or_default().to_string(), false),
+/// The name a step of `actionSet.read`'s answer is listed by when it is left out: the label of the
+/// menu item it was recorded as ([`super::recorded::menu_item_label`]), else its label, else its
+/// internal name.
+fn step_name(step: &Value) -> String {
+    let field = |key: &str| step.get(key).and_then(Value::as_str);
+    super::recorded::menu_item_label(step).or_else(|| field("label")).or_else(|| field("name")).unwrap_or_default().to_string()
+}
+
+/// The step that `step`, a step of `actionSet.read`'s answer, stands for. A step recorded with values
+/// goes by its internal name and its values ([`super::recorded::recorded_step`]), and a menu item among
+/// them by its menu command string or its label. A Set Selection step goes by its internal name with or
+/// without values. Another step recorded without values goes by its label. A step that opens its dialog
+/// during playback ([`super::recorded::opens_dialog`]) stands for nothing: its command would run
+/// without asking. `commands` is [`step_commands`].
+fn aia_step(step: &Value, commands: &std::collections::HashMap<String, Option<&'static str>>) -> Option<ActionStep> {
+    if super::recorded::opens_dialog(step) {
+        return None;
     }
+    let command = |label: &str| commands.get(&bare_label(label)).copied().flatten();
+    let set_selection = step.get("name").and_then(Value::as_str) == Some(super::recorded::SET_SELECTION);
+    if set_selection || step.get("params").and_then(Value::as_u64) != Some(0) {
+        let may_run = |id: &str| may_stand_for(id) && vectorcraft_engine::find_command(id).is_some_and(crate::shortcut_editor::runs_with_no_values);
+        return super::recorded::recorded_step(step, command, may_run);
+    }
+    command(step.get("label").and_then(Value::as_str)?).map(|id| ActionStep::new(id, json!({})))
 }
 
 /// The commands a step of another app's action set can stand for, by label, in English and in the
@@ -433,45 +605,6 @@ fn step_commands() -> std::collections::HashMap<String, Option<&'static str>> {
     by_label
 }
 
-/// The `/internalName` of a step of another app's action set that selects objects by their note: the
-/// Set Selection step.
-const SET_SELECTION: &str = "adobe_setSelection"; // brand-ok: the step's internal name in the file format
-
-/// The `/key` of a Set Selection step's note (`text`), of its Whole Word option (`word`) and of its
-/// Case Sensitive option (`case`): four characters read as a big-endian number.
-const NOTE_KEY: i64 = 0x7465_7874;
-const WHOLE_WORD_KEY: i64 = 0x776f_7264;
-const CASE_SENSITIVE_KEY: i64 = 0x6361_7365;
-
-/// The Select Object step ([`super::SELECT_OBJECT_STEP`]) a Set Selection step of `actionSet.read`'s
-/// answer stands for. The step must have exactly three recorded values, all kept: the note, of type
-/// `ustring` and UTF-8, and Whole Word and Case Sensitive, each of type `boolean` and 0 or 1. The note
-/// is as [`super::select_object_params`] takes it (trimmed, not empty, at most 1,024 bytes). Anything
-/// else stands for nothing.
-fn select_object_step(step: &Value) -> Option<ActionStep> {
-    let values = step.get("values").and_then(Value::as_array)?;
-    if values.len() != 3 || step.get("params").and_then(Value::as_u64) != Some(3) {
-        return None;
-    }
-    let value = |key: i64, kind: &str| {
-        let mut found = values.iter().filter(|v| v.get("key").and_then(Value::as_i64) == Some(key));
-        let v = found.next().filter(|v| v.get("type").and_then(Value::as_str) == Some(kind))?;
-        if found.next().is_some() {
-            return None;
-        }
-        v.get("value")
-    };
-    let flag = |key: i64| match value(key, "boolean")?.as_i64()? {
-        0 => Some(false),
-        1 => Some(true),
-        _ => None,
-    };
-    let note = value(NOTE_KEY, "ustring")?.as_str()?;
-    let params = json!({"note": note, "caseSensitive": flag(CASE_SENSITIVE_KEY)?, "wholeWord": flag(WHOLE_WORD_KEY)?});
-    let (note, case_sensitive, whole_word) = super::select_object_params(&params).ok()?;
-    Some(ActionStep::new(super::SELECT_OBJECT_STEP, json!({"note": note, "caseSensitive": case_sensitive, "wholeWord": whole_word})))
-}
-
 /// The command a step of another app's action set stands for ([`step_commands`]).
 #[cfg(test)]
 pub(super) fn step_command(label: &str) -> Option<&'static str> {
@@ -482,16 +615,15 @@ pub(super) fn step_command(label: &str) -> Option<&'static str> {
 struct AiaLoad {
     name: String,
     actions: Vec<Action>,
-    /// The first [`MAX_SKIPPED`] steps left out: `[{action, step}]`.
-    skipped: Vec<Value>,
+    /// The first [`MAX_SKIPPED`] steps left out: the index of the action in `actions`, and the step.
+    skipped: Vec<(usize, String)>,
     /// How many steps were left out.
     left_out: usize,
 }
 
 /// The set of `read`, `actionSet.read`'s answer, named `name` when the file gives none. A step comes
-/// in as the command it stands for ([`step_name`], [`step_commands`]), with no params, or a Set
-/// Selection step as a Select Object step ([`select_object_step`]), and excluded from playback when
-/// it is off in the file. An action with no name is called `Action N`.
+/// in as the one it stands for ([`aia_step`]), and excluded from playback when it is off in the file.
+/// An action with no name is called `Action N`.
 fn aia_set(read: &Value, name: &str) -> AiaLoad {
     let (mut skipped, mut left_out) = (vec![], 0usize);
     let commands = step_commands();
@@ -507,16 +639,10 @@ fn aia_set(read: &Value, name: &str) -> AiaLoad {
             let action = Some(text(a, "name")).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| format!("Action {}", i + 1));
             let (mut steps, mut excluded_steps) = (vec![], std::collections::BTreeSet::new());
             for s in a.get("steps").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
-                let (name, can_stand) = step_name(s);
-                let step = if s.get("name").and_then(Value::as_str) == Some(SET_SELECTION) {
-                    select_object_step(s)
-                } else {
-                    commands.get(&bare_label(&name)).copied().flatten().filter(|_| can_stand).map(|id| ActionStep::new(id, json!({})))
-                };
-                let Some(step) = step else {
+                let Some(step) = aia_step(s, &commands) else {
                     left_out += 1;
                     if skipped.len() < MAX_SKIPPED {
-                        skipped.push(json!({ "action": action, "step": name }));
+                        skipped.push((i, step_name(s)));
                     }
                     continue;
                 };
@@ -532,15 +658,26 @@ fn aia_set(read: &Value, name: &str) -> AiaLoad {
     AiaLoad { name: if set.trim().is_empty() { name.to_string() } else { set }, actions, skipped, left_out }
 }
 
-/// The steps left out of an action set another app saved as text: the first [`MAX_SKIPPED`] as
-/// `[{action, step}]`, and how many there are. None for an action set file.
-type LeftOut = Option<(Vec<Value>, usize)>;
+/// What [`read_file`] left out of a file's set.
+enum LeftOut {
+    /// The steps of an action set another app saved as text: the first [`MAX_SKIPPED`], each with
+    /// the index of its action, and how many there are.
+    Steps(Vec<(usize, String)>, usize),
+    /// The function keys and colors of an action set file.
+    Options(Vec<UnknownOption>),
+}
 
-/// A set a file holds, with its left-out steps.
+/// A set a file holds, with what was left out of it.
 struct FileRead {
     name: String,
     actions: Vec<Action>,
-    aia: LeftOut,
+    left_out: LeftOut,
+}
+
+/// The set of an action set file's text ([`read_set_file`]).
+fn read_vcactions(text: &str, name: &str) -> Result<FileRead, String> {
+    let (name, actions, unknown) = read_set_file(text, name)?;
+    Ok(FileRead { name, actions, left_out: LeftOut::Options(unknown) })
 }
 
 /// The set of an action set another app saved as text, which `actionSet.read` reads with `params`,
@@ -553,7 +690,7 @@ fn read_aia(app: &mut VectorcraftApp, params: Value) -> Result<FileRead, String>
         return Err("the action set file can't be read in full".into());
     }
     let AiaLoad { name, actions, skipped, left_out } = aia_set(&read, "Actions");
-    Ok(FileRead { name, actions, aia: Some((skipped, left_out)) })
+    Ok(FileRead { name, actions, left_out: LeftOut::Steps(skipped, left_out) })
 }
 
 /// The set of the file's text `data`.
@@ -565,8 +702,7 @@ fn read_data(app: &mut VectorcraftApp, data: &str) -> Result<FileRead, String> {
     if is_aia(data.as_bytes()) {
         return read_aia(app, json!({ "data": data }));
     }
-    let (name, actions) = read_set(data, "Actions")?;
-    Ok(FileRead { name, actions, aia: None })
+    read_vcactions(data, "Actions")
 }
 
 /// The set of the file at `path`.
@@ -590,8 +726,7 @@ fn read_bytes(app: &mut VectorcraftApp, name: &str, bytes: &[u8]) -> Result<File
     }
     let stem = std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let text = std::str::from_utf8(bytes).map_err(|_| "not an action set file")?;
-    let (name, actions) = read_set(text, if stem.is_empty() { "Actions" } else { &stem })?;
-    Ok(FileRead { name, actions, aia: None })
+    read_vcactions(text, if stem.is_empty() { "Actions" } else { &stem })
 }
 
 /// Reads the set of the action set file at `p`'s `path` (else a picked one), or of the file's text
@@ -616,7 +751,7 @@ fn read_file(
         return then(app, read);
     }
     let exts = [&[ACTIONS_EXT], vectorcraft_engine::cmd::actionset::EXTS].concat();
-    let request = PickRequest::open("actions").filter("Action sets", &exts);
+    let request = PickRequest::open("actions").filter(file_asks::filter_name(crate::i18n::current(), "Action sets"), &exts);
     Ok(file_asks::ask(app, request, Owner::Free, move |app, picked| {
         let read = match picked {
             Picked::Contents(files) => {
@@ -641,25 +776,39 @@ fn file_of(name: &str, actions: Vec<Action>) -> ActionsFile {
 }
 
 /// The answer of [`load_set`] and [`replace_set`] for the set `name` with `actions`, which goes at
-/// index `at`, with its left-out steps `aia` ([`read_file`]); the status bar names what was left out
+/// index `at`, with what was left out of it ([`read_file`]); the status bar names what was left out
 /// or kept.
-fn loaded(app: &mut VectorcraftApp, name: &str, actions: &[Action], at: usize, aia: LeftOut) -> Value {
-    let count = actions.len();
-    if let Some((skipped, left_out)) = aia {
-        if left_out > 0 {
-            app.status(crate::i18n::msg_n(
-                left_out as u64,
-                "Loaded “{name}”: {n} step was left out",
-                "Loaded “{name}”: {n} steps were left out",
-                &[("name", name)],
-            ));
-        }
-        return json!({ "set": at, "name": name, "actions": count, "skipped": skipped, "leftOut": left_out });
+fn loaded(app: &mut VectorcraftApp, name: &str, actions: &[Action], at: usize, left_out: LeftOut) -> Value {
+    match left_out {
+        LeftOut::Steps(skipped, left_out) => loaded_aia(app, name, actions, at, &skipped, left_out),
+        LeftOut::Options(unknown) => loaded_vcactions(app, name, actions, at, &unknown),
     }
-    let (unknown, unknown_count, first) = unknown_commands(actions);
-    let mut answer = json!({ "set": at, "name": name, "actions": count });
-    if let Some((action, step, command)) = first {
+}
+
+/// [`loaded`] for an action set another app saved as text, of which `left_out` steps were left out,
+/// the first of them `skipped`.
+fn loaded_aia(app: &mut VectorcraftApp, name: &str, actions: &[Action], at: usize, skipped: &[(usize, String)], left_out: usize) -> Value {
+    if left_out > 0 {
         app.status(crate::i18n::msg_n(
+            left_out as u64,
+            "Loaded “{name}”: {n} step was left out",
+            "Loaded “{name}”: {n} steps were left out",
+            &[("name", name)],
+        ));
+    }
+    // Listed here, after the actions got the names they are stored under.
+    let action = |i: usize| actions.get(i).map(|action| action.name.as_str());
+    let skipped: Vec<Value> = skipped.iter().map(|(i, step)| json!({ "action": action(*i), "step": step })).collect();
+    json!({ "set": at, "name": name, "actions": actions.len(), "skipped": skipped, "leftOut": left_out })
+}
+
+/// [`loaded`] for an action set file, whose function keys and colors `options` were left out.
+fn loaded_vcactions(app: &mut VectorcraftApp, name: &str, actions: &[Action], at: usize, options: &[UnknownOption]) -> Value {
+    let (unknown, unknown_count, first) = unknown_commands(actions);
+    let mut answer = json!({ "set": at, "name": name, "actions": actions.len() });
+    let mut notes = vec![];
+    if let Some((action, step, command)) = first {
+        notes.push(crate::i18n::msg_n(
             unknown_count as u64,
             "Loaded “{name}”: {n} step has an unknown command and was kept: “{action}”, step {step}, `{command}`",
             "Loaded “{name}”: {n} steps have unknown commands and were kept; the first: “{action}”, step {step}, `{command}`",
@@ -672,6 +821,22 @@ fn loaded(app: &mut VectorcraftApp, name: &str, actions: &[Action], at: usize, a
         ));
         answer["unknownCommands"] = json!(unknown);
         answer["unknownCount"] = json!(unknown_count);
+    }
+    // The name the action is stored under.
+    let action = |option: &UnknownOption| actions.get(option.action).map(|action| action.name.as_str()).unwrap_or_default();
+    if let Some(first) = options.first() {
+        notes.push(crate::i18n::msg_n(
+            options.len() as u64,
+            "Loaded “{name}”: {n} unknown function key or color was left out: “{action}”",
+            "Loaded “{name}”: {n} unknown function keys and colors were left out; the first: “{action}”",
+            &[("name", &super::shown_text(name)), ("action", &super::shown_text(action(first)))],
+        ));
+        let entry = |o: &UnknownOption| json!({ "action": action(o), "actionIndex": o.action, "option": o.option, "value": o.value });
+        answer["unknownOptions"] = options.iter().take(MAX_SKIPPED).map(entry).collect();
+        answer["unknownOptionCount"] = json!(options.len());
+    }
+    if !notes.is_empty() {
+        app.status_with_command_warnings(&notes.iter().map(String::as_str).collect::<Vec<_>>());
     }
     answer
 }
@@ -690,21 +855,27 @@ fn loaded(app: &mut VectorcraftApp, name: &str, actions: &[Action], at: usize, a
 /// and the status bar names the first and how many there are → `{…, unknownCommands: [{action,
 /// actionIndex, step, stepIndex, batchStep?, command}] (at most 1,000), unknownCount: n}`.
 ///
+/// An action whose `key` is not a function key, or whose `color` is not a color name, comes in
+/// without it. The answer then also lists what the file holds, and the status bar names the first
+/// such action and how many keys and colors there are → `{…, unknownOptions: [{action,
+/// actionIndex, option: "key" or "color", value}] (at most 1,000), unknownOptionCount: n}`, where
+/// `value` is a text ([`Saved::unknown`]).
+///
 /// An action set another app saved as text (`.aia`, read with `actionSet.read`) comes in with its
-/// actions and the steps that stand for a VectorCraft command ([`step_name`], [`step_commands`]),
-/// with no params, and its Set Selection steps as Select Object steps ([`select_object_step`]); a
-/// step that is off in the file is excluded from playback. A set with no name is
-/// called after the file, else `Actions`. The other steps are left out and listed, and the status
-/// bar says how many → `{set, name, actions, skipped: [{action, step}] (at most 1,000), leftOut: n}`.
+/// actions and the steps that stand for a VectorCraft command ([`aia_step`]); a step that is off in
+/// the file is excluded from playback. A set with no name is called after the file, else `Actions`.
+/// The other steps are left out and listed ([`step_name`]), and the status bar says how many →
+/// `{set, name, actions, skipped: [{action, step}] (at most 1,000), leftOut: n}`.
 /// Such a file that `actionSet.read` marks `truncated` is refused, and so is one whose set Save
 /// Actions… would write larger than 8 MiB; then no set is added.
 pub fn load_set(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
-    read_file(app, p, |app, read| {
+    read_file(app, p, |app, mut read| {
         let name = model::free_set_name(&app.ui.actions, &read.name);
-        // A number added to the name can make a file at the limit larger than it, and the set of an
+        model::give_free_action_names(&app.ui.actions, &mut read.actions);
+        // A number added to a name can make a file at the limit larger than it, and the set of an
         // `.aia` file can save larger than the file read.
         model::edit_keeps_set_loadable(app, &name, &[], &read.actions)?;
-        let answer = loaded(app, &name, &read.actions, app.ui.actions.sets().len(), read.aia);
+        let answer = loaded(app, &name, &read.actions, app.ui.actions.sets().len(), read.left_out);
         app.ui.actions.merge_file(file_of(&name, read.actions), false, |_, _| {});
         Ok(answer)
     })
@@ -719,7 +890,7 @@ pub fn load_set(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 /// of another type, another key or a `path` or `data` that is not a string is an error, and so is a replace
 /// while an action records or plays (also while it waits at a stop). On any error, a canceled
 /// pick included, nothing changes. No undo step is recorded → `{changed, set: 0, name, actions}`,
-/// with what [`load_set`] reports of left-out steps and unknown commands.
+/// with what [`load_set`] reports of left-out steps, unknown commands, and unknown function keys and colors.
 pub fn replace_set(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     match p {
         Value::Null => {}
@@ -740,9 +911,10 @@ pub fn replace_set(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
     if app.ui.action_playing.is_some() {
         return Err("an action is already playing".into());
     }
-    read_file(app, p, |app, read| {
+    read_file(app, p, |app, mut read| {
+        model::give_free_action_names(&ActionList::new(), &mut read.actions);
         model::edit_keeps_set_loadable(app, &read.name, &[], &read.actions)?;
-        let mut answer = loaded(app, &read.name, &read.actions, 0, read.aia);
+        let mut answer = loaded(app, &read.name, &read.actions, 0, read.left_out);
         let before = (app.ui.actions.actions().to_vec(), app.ui.actions.sets().into_iter().map(str::to_string).collect::<Vec<_>>());
         app.ui.actions.replace_all(file_of(&read.name, read.actions), |_, _| {});
         let after = (app.ui.actions.actions().to_vec(), app.ui.actions.sets().into_iter().map(str::to_string).collect::<Vec<_>>());

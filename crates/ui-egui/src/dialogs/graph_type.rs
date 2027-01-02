@@ -266,6 +266,8 @@ impl StackDialog for GraphTypeDialog {
         Some(Value::Object(self.values.0.clone()))
     }
 
+    super::batch::sets_all_or_none!(values);
+
     /// Sets a field as its control does: a value the control can't show is refused, and so is a
     /// field whose control is dimmed or hidden.
     fn set_json_field(&mut self, _: &Context, field: &str, value: Value) -> Result<(), String> {
@@ -1136,6 +1138,17 @@ mod tests {
         app.session.active().unwrap().history.undo.len()
     }
 
+    /// A refused batch puts back Column Width, which takes input for a column graph only.
+    #[test]
+    fn a_refused_batch_keeps_the_options_of_another_graph_type() {
+        let mut app = app_with_graph("column");
+        open(&mut app).unwrap();
+        let before = with(&app, |d| d.json_fields());
+        let batch = [("columnWidth", json!(50.0)), ("type", json!("line")), ("noSuchField", json!(1))];
+        crate::dialogs::batch::refused_in::<GraphTypeDialog>(&app, &batch);
+        assert_eq!(with(&app, |d| d.json_fields()), before);
+    }
+
     /// The dialog edits a draft until OK. Escape from a field or popup must not leave its last
     /// proposal in that draft, while deliberate edits still apply together in one undo step.
     #[test]
@@ -1640,13 +1653,17 @@ mod tests {
     fn the_fields_keep_to_the_command_s_limits() {
         let mut app = app_with_graph("column");
         let long = "x".repeat(AFFIX_CHARS + 6);
-        app.run(COMMAND, json!({"tickMarks": 99, "columnWidth": 5000, "clusterWidth": 0, "prefix": long, "axisMin": 0, "axisMax": 1, "ticks": 500}))
-            .unwrap();
-        let q = query(&mut app);
-        assert_eq!(q["tickMarks"].as_f64(), Some(*TICK_MARKS.end()));
-        assert_eq!((q["columnWidth"].as_f64(), q["clusterWidth"].as_f64()), (Some(*WIDTHS.end()), Some(*WIDTHS.start())));
-        assert_eq!(q["prefix"].as_str().map(str::len), Some(AFFIX_CHARS));
-        assert_eq!(q["ticks"].as_f64(), Some(*DIVISIONS.end()));
+        app.run(COMMAND, json!({"axisMin": 0, "axisMax": 1, "prefix": long})).unwrap();
+        assert_eq!(query(&mut app)["prefix"].as_str().map(str::len), Some(AFFIX_CHARS));
+        // The command also takes 0 divisions, for the calculated count.
+        let limits = [("tickMarks", &TICK_MARKS, 0.0), ("columnWidth", &WIDTHS, 0.0), ("clusterWidth", &WIDTHS, 0.0), ("ticks", &DIVISIONS, -1.0)];
+        for (key, range, below) in limits {
+            for (end, past) in [(*range.start(), below), (*range.end(), range.end() + 1.0)] {
+                app.run(COMMAND, json!({ key: end })).unwrap();
+                assert_eq!(query(&mut app)[key].as_f64(), Some(end), "{key}");
+                assert!(app.run(COMMAND, json!({ key: past })).is_err(), "{key} {past}");
+            }
+        }
     }
 
     /// With Override Calculated Values turned off, the dimmed fields show the calculated tick

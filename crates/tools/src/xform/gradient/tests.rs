@@ -30,7 +30,7 @@ fn two() -> Vec<GradientStop> {
 }
 
 fn three() -> Vec<GradientStop> {
-    insert_stop(&Gradient::default(), 0.5).0
+    insert_stop(&Gradient::default(), 0.5, None, false).0
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn vector_stop_edits_skip_a_freeform_fill_selected_after_a_linear_fill() {
 
     let p = paint();
     let mut cx = cx(&d, &s, &p);
-    let skips = |v: &Value| v["skipFreeform"] == json!(true);
+    let skips = |v: &Value| v["skipFreeform"] == json!(true) || v["stop"]["skipFreeform"] == json!(true);
     let mut t = GradientTool::default();
     // A stop drag.
     let chip = Annotator::of(&cx).unwrap().stop_point(&cx, 0).unwrap();
@@ -150,6 +150,10 @@ fn gradient_tool_hides_handles_on_generated_graph_design_art() {
     let cx = cx(&d, &s, &p);
     let mut tool = GradientTool::default();
     assert!(tool.overlays(&cx).is_empty(), "generated art does not offer editable gradient handles");
+    let corner = Point::new(100.0, 100.0);
+    tool.pointer(&cx, &ev(PointerKind::Move, corner));
+    assert!(tool.snap.hover_object(&cx, corner).is_some());
+    assert!(tool.hover_object(&cx, corner, Mods::default()).is_none());
     tool.pointer(&cx, &ev(PointerKind::Down, Point::new(100.0, 150.0)));
     assert!(tool.pointer(&cx, &ev(PointerKind::Drag, Point::new(140.0, 150.0))).is_empty(), "generated art does not start a gradient edit");
     s.set([mark_id]);
@@ -224,6 +228,12 @@ fn point(v: &Value) -> Point {
 /// Stop offsets in percent (rounded: offsets travel as f32).
 fn offsets(v: &Value) -> Vec<f64> {
     v["stops"].as_array().unwrap().iter().map(|s| (s["offset"].as_f64().unwrap() * 100.0).round()).collect()
+}
+
+/// The stop that a `paint.editGradient` call edits alone, and the `field` it sets there.
+fn one_stop(v: &Value, field: &str) -> (Option<u64>, f64) {
+    assert_eq!(v.get("stops"), None, "the other stops stay out of the call: {v}");
+    (v["stop"]["index"].as_u64(), v["stop"][field].as_f64().unwrap())
 }
 
 #[test]
@@ -384,6 +394,40 @@ fn a_bar_click_adds_a_stop_and_selects_it() {
 }
 
 #[test]
+fn a_bar_click_samples_two_overlapping_spot_inks() {
+    use vectorcraft_color::{Color, Swatch};
+    use vectorcraft_doc::ColorMode;
+
+    let a = Color::cmyk(1.0, 0.2, 0.0, 0.0);
+    let b = Color::cmyk(1.0, 0.0, 0.5, 0.0);
+    let (mut d, s) = graded(vec![
+        GradientStop { swatch: Some("A".into()), opacity: 0.2, ..GradientStop::new(0.0, a) },
+        GradientStop { swatch: Some("B".into()), opacity: 0.8, ..GradientStop::new(1.0, b) },
+    ]);
+    d.color_mode = ColorMode::Cmyk;
+    for (name, color) in [("A", a), ("B", b)] {
+        d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+    }
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut tool = GradientTool::default();
+    let pos = Point::new(130.0, 150.0);
+    tool.pointer(&cx, &ev(PointerKind::Down, pos));
+    let actions = tool.pointer(&cx, &ev(PointerKind::Up, pos));
+    let (cmd, params) = exec(&actions[0]);
+    let added = &params["stops"][1];
+
+    assert_eq!(cmd, "paint.editGradient");
+    // 70% of A under 30% of B: the cyan of both prints over each other.
+    for (ink, want) in [("c", 1.0 - 0.3 * 0.7), ("m", 0.2 * 0.7), ("y", 0.5 * 0.3), ("k", 0.0)] {
+        let got = added["color"][ink].as_f64().unwrap();
+        assert!((got - want).abs() < 0.005, "{ink}: {got} against {want}");
+    }
+    let opacity = added["opacity"].as_f64().unwrap();
+    assert!((opacity - (0.2 + 0.6 * 0.3)).abs() < 0.005, "{opacity}");
+}
+
+#[test]
 fn stops_drag_along_the_bar_off_it_to_delete_and_alt_copies() {
     let (d, s) = graded(two());
     let p = paint();
@@ -392,12 +436,15 @@ fn stops_drag_along_the_bar_off_it_to_delete_and_alt_copies() {
     let mut t = GradientTool::default();
     // Pressing a stop selects it; dragging moves it.
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Down, chip)), vec![GradientTool::select_stop(0)]);
-    assert_eq!(offsets(preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(140.0, chip.y))))), vec![40.0, 100.0]);
+    let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(140.0, chip.y)))).clone();
+    let (index, offset) = one_stop(&v, "offset");
+    assert_eq!((index, (offset * 100.0).round()), (Some(0), 40.0));
     assert_eq!(t.cursor(&cx, chip, Mods::default()), Cursor::Move);
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, Point::new(140.0, chip.y))), vec![Action::Commit, GradientTool::select_stop(0)]);
     // Two stops never lose one: dragged off the bar, the stop stays.
     t.pointer(&cx, &ev(PointerKind::Down, chip));
-    assert_eq!(offsets(preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(100.0, 260.0))))), vec![0.0, 100.0]);
+    let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(100.0, 260.0)))).clone();
+    assert_eq!(one_stop(&v, "offset"), (Some(0), 0.0));
     t.pointer(&cx, &ev(PointerKind::Up, Point::new(100.0, 260.0)));
     // Alt-drag leaves the original and drags a copy.
     t.pointer(&cx, &with(ALT, ev(PointerKind::Down, chip)));
@@ -423,7 +470,8 @@ fn diamonds_move_midpoints() {
     let mut t = GradientTool::default();
     t.pointer(&cx, &ev(PointerKind::Down, diamond));
     let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(130.0, diamond.y)))).clone();
-    assert!((v["stops"][0]["midpoint"].as_f64().unwrap() - 0.3).abs() < 1e-6, "{v}");
+    let (index, midpoint) = one_stop(&v, "midpoint");
+    assert!(index == Some(0) && (midpoint - 0.3).abs() < 1e-6, "{v}");
 }
 
 #[test]
@@ -439,7 +487,8 @@ fn delete_and_arrows_act_on_the_selected_stop() {
     assert!(t.key(&cx, ToolKey::Delete, Mods::default()).is_empty());
     let a = t.key(&cx, ToolKey::Left, SHIFT);
     let (c, v) = exec(&a[0]);
-    assert_eq!((c, offsets(v)), ("paint.editGradient", vec![0.0, 90.0]));
+    let (index, offset) = one_stop(v, "offset");
+    assert_eq!((c, index, (offset * 100.0).round()), ("paint.editGradient", Some(1), 90.0));
     assert_eq!(a[1], GradientTool::select_stop(1));
     // With three stops Delete removes the selected one and selects its successor.
     let (d, s) = graded(three());
@@ -467,6 +516,34 @@ fn a_click_inside_the_art_applies_the_gradient_from_there() {
     // Outside the art a click does nothing.
     t.pointer(&cx, &ev(PointerKind::Down, Point::new(400.0, 400.0)));
     assert!(t.pointer(&cx, &ev(PointerKind::Up, Point::new(400.0, 400.0))).is_empty());
+}
+
+/// On a blend key drawn a quarter turn from where it is stored, a click and a drag place the
+/// gradient in the key's stored coordinates, so it starts under the pointer.
+#[test]
+fn a_click_or_a_drag_on_a_turned_blend_key_starts_the_gradient_where_it_is_drawn() {
+    let mut d = Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let bar = craft_geom::shapes::rectangle(craft_geom::Rect::new(70.0, 90.0, 130.0, 110.0));
+    let m = add_turned_blend_key(&mut d, Node::path(id, bar, vectorcraft_doc::Appearance::default_art()));
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let near = |v: &Value, q: Point| point(v).distance(q) < 1e-6;
+    let stored = Point::new(120.0, 100.0);
+    let at = m * stored;
+    let mut t = GradientTool::default();
+    t.pointer(&cx, &ev(PointerKind::Down, at));
+    let a = t.pointer(&cx, &ev(PointerKind::Up, at));
+    let (_, v) = exec(&a[0]);
+    // The default fit's 60 pt vector along the bar, as stored.
+    assert!(near(&v["start"], stored) && near(&v["end"], stored + Vec2::new(60.0, 0.0)), "{v}");
+    let to = m * Point::new(80.0, 100.0);
+    t.pointer(&cx, &ev(PointerKind::Down, at));
+    let a = t.pointer(&cx, &ev(PointerKind::Drag, to));
+    let v = preview(&a);
+    assert!(near(&v["start"], stored) && near(&v["end"], Point::new(80.0, 100.0)), "{v}");
 }
 
 /// With an object of a dynamic symbol instance selected with Direct Selection, a click on the

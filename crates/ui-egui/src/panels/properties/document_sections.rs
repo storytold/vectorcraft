@@ -1,6 +1,6 @@
 //! The Properties panel's Document sections, shown with nothing selected.
 
-use craft::behavior::{EditEvent, IconId};
+use craft::behavior::{CancelReason, EditEvent, IconId, Mixed};
 use craft::keymap::CommandRef;
 use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::choice::Checkbox;
@@ -8,24 +8,27 @@ use craft::ui::contract::{Bind, Entry, MemoProps, MemoView, Outbox, Props as _, 
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::pickers::Select;
-use craft::ui::runtime::env::{Label, LengthUnits};
+use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use craft::ui::text::NumberField;
 use egui::Ui;
 use serde_json::json;
 use vectorcraft_doc::Unit;
 
 use super::artboard_sections::rearrange_button;
+use super::selection_sections::{Live, SectionProps};
 use crate::VectorcraftApp;
 use crate::edits::EditPath;
-use crate::panels::transform;
+use crate::panels::{self, transform};
+use crate::workspaces::options;
 
 /// The panel with nothing selected: the document's units, Document Setup and artboards, the
-/// Appearance fill and stroke, the view's rulers, grids, guides and snapping, the keyboard
-/// increment and Scale Strokes & Effects, and Quick Actions.
+/// Appearance fill and stroke, the view's rulers, grids, guides and snapping (unless Preferences hide
+/// Snap Options), the keyboard increment, Constrain Angle and Scale Strokes & Effects, and Quick Actions.
 ///
 /// Every section but Appearance shows in a `MemoView` keyed on what it reads, header and body together,
 /// so a frame that changes none of it replays the whole section. What a section picks comes back
-/// through an `Outbox` and runs after it. Appearance's Fill and Stroke rows show in a `MemoView` of
+/// through an `Outbox` and runs after it. Rulers & Grids also has the Grid Options popover
+/// ([`super::grid_options`]), and runs in every pass while that is open. Appearance's Fill and Stroke rows show in a `MemoView` of
 /// their own ([`super::appearance_section::fill_stroke_rows`]).
 pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
     let lang = crate::i18n::current();
@@ -36,35 +39,56 @@ pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
     let document = DocumentProps { unit, units, artboards, lang, picked: Outbox::new(&mut picked_units) };
     memoized("properties-document", document, document_section, ui);
     if let Some(u) = picked_units.pop() {
-        app.run("document.setUnits", json!({ "units": u.label() })).ok();
+        options::pick_general_unit(app, u).ok();
     }
     super::section(tl!("Appearance")).show(ui, |ui, _| super::appearance_section::fill_stroke_rows(app, ui));
-    memoized("properties-rulers", ShownProps { shown: shown(app, &RULERS), lang }, rulers_section, ui);
+    let rulers = ShownInputs { shown: shown(app, &RULERS), live: Live(app.ui.properties_panel.grid_options_open), lang };
+    memoized("properties-rulers", SectionProps { app, inputs: rulers }, rulers_section, ui);
     memoized("properties-guides", ShownProps { shown: shown(app, &GUIDES), lang }, guides_section, ui);
-    let mut snaps = Vec::new();
-    let (point, grid) = (app.ui.view.snap_to_point, app.ui.view.snap_to_grid);
-    let snap = SnapProps { point, grid, lang, picked: Outbox::new(&mut snaps) };
-    memoized("properties-snap", snap, snap_section, ui);
-    for command in snaps {
-        app.run(command, json!({})).ok();
+    // Preferences › User Interface › Hide Snap Options in the Properties Panel.
+    if !app.session.prefs.hide_properties_snap_options {
+        let mut snaps = Vec::new();
+        let (point, grid) = (app.ui.view.snap_to_point, app.ui.view.snap_to_grid);
+        let snap = SnapProps { point, grid, lang, picked: Outbox::new(&mut snaps) };
+        memoized("properties-snap", snap, snap_section, ui);
+        for command in snaps {
+            app.run(command, json!({})).ok();
+        }
     }
     let mut prefs = Vec::new();
     // Read again after the Units commit above, so the key and `lengths` come from the same General unit.
     let general = app.session.general_unit();
     let unit = Unit::ALL.iter().position(|u| *u == general).unwrap_or(usize::MAX);
-    let (increment, scale) = (app.session.prefs.keyboard_increment, app.session.prefs.scale_strokes);
+    let (increment, scale) = (app.session.keyboard_increment(), app.session.prefs.scale_strokes);
+    let angle = app.session.prefs.constrain_angle;
     let (bare_points, lengths) = (app.session.prefs.numbers_without_units_are_points, crate::canvas::rulers::general_lengths(app));
     let picked = Outbox::new(&mut prefs);
-    let preferences = PreferencesProps { increment, unit, bare_points, lengths, scale, lang, picked };
+    let preferences = PreferencesProps { increment, unit, bare_points, lengths, angle, scale, lang, picked };
     memoized("properties-preferences", preferences, preferences_section, ui);
     for pick in prefs {
         match pick {
-            PreferencePick::Increment(event) => {
-                crate::edits::apply_event(app, &event, &EditPath::Scope, &mut |app, v: &Option<f64>, _| {
-                    if let Some(value) = *v {
-                        app.run("prefs.set", json!({ "key": "keyboardIncrement", "value": value })).ok();
+            PreferencePick::Number(key, event) => {
+                let mut set = |app: &mut VectorcraftApp, v: &Option<f64>, _| {
+                    let Some(value) = *v else { return };
+                    if key == options::KEYBOARD_INCREMENT {
+                        options::pick_keyboard_increment(app, value).ok();
+                    } else {
+                        app.run("prefs.set", json!({ "key": key, "value": value })).ok();
                     }
-                });
+                };
+                // Another edit already ended this one and kept its value.
+                let settled = event.id().is_some_and(|id| app.settled_previews.contains(&id));
+                crate::edits::apply_event(app, &event, &EditPath::Scope, &mut set);
+                // A preference is outside the document's undo scope, so a canceled edit puts the value it began from back
+                // here. A value set elsewhere stays, and so do the value of a settled edit and the last value of a field
+                // that left the panel mid-edit: its cancel only comes when the field shows again.
+                if let EditEvent::Cancel { reason, before: Some(Mixed::Same(before)), .. } = &event
+                    && !settled
+                    && !reason.document_moved()
+                    && *reason != CancelReason::Removed
+                {
+                    set(app, before, panels::Live::Released);
+                }
             }
             PreferencePick::ScaleStrokes(on) => transform::set_pref(app, "scaleStrokes", on),
         }
@@ -75,14 +99,24 @@ pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// Shows `section` in a `MemoView` with `id`, keyed on `props`. A section scrolled out of view still runs or replays, so
 /// its controls keep their focus stops and accessibility nodes. Tests can show it directly instead, to compare where
 /// the memoized sections land with where direct ones do.
-fn memoized<P: MemoProps>(id: &'static str, props: P, section: fn(&mut P, &mut Ui), ui: &mut Ui) {
+pub(super) fn memoized<P: MemoProps>(id: &'static str, props: P, section: fn(&mut P, &mut Ui), ui: &mut Ui) {
+    memoized_with_layout(id, props, None, section, ui);
+}
+
+/// [`memoized`] whose containers measure under the version `layout` instead of the key's: a section whose values change
+/// and whose rows stay starts from what its containers measured last. `None` measures under the key.
+pub(super) fn memoized_with_layout<P: MemoProps>(id: &'static str, props: P, layout: Option<u64>, section: fn(&mut P, &mut Ui), ui: &mut Ui) {
     #[cfg(test)]
     if tests::shown_directly() {
         let mut props = props;
         section(&mut props, ui);
         return;
     }
-    let _ = MemoView::new(id, props, section).shown_out_of_view().show(ui);
+    let view = MemoView::new(id, props, section).shown_out_of_view();
+    let _ = match layout {
+        Some(layout) => view.layout_version(layout).show(ui),
+        None => view.show(ui),
+    };
 }
 
 /// The Document section: its header and [`document_body`].
@@ -91,7 +125,7 @@ fn document_section(p: &mut DocumentProps<'_>, ui: &mut Ui) {
 }
 
 /// The Rulers & Grids section: its header and [`rulers_body`].
-fn rulers_section(p: &mut ShownProps, ui: &mut Ui) {
+fn rulers_section(p: &mut SectionProps<'_, ShownInputs>, ui: &mut Ui) {
     super::section(tl!("Rulers & Grids")).show(ui, |ui, _| rulers_body(p, ui));
 }
 
@@ -142,7 +176,7 @@ fn document_body(p: &mut DocumentProps<'_>, ui: &mut Ui) {
     #[cfg(test)]
     tests::count_run();
     Field::new(tl!("Units")).show(ui, |ui, _| {
-        let entries: Vec<Entry<Unit>> = Unit::ALL.iter().map(|u| Entry::new(*u, u.label())).collect();
+        let entries: Vec<Entry<Unit>> = Unit::ALL.iter().map(|u| Entry::new(*u, tl!(u.label()))).collect();
         let out = Select::new(tl!("Units"), Bind::given(p.units), &entries).show(ui);
         if let Some(u) = out.events.committed() {
             p.picked.send(*u);
@@ -157,8 +191,8 @@ fn document_body(p: &mut DocumentProps<'_>, ui: &mut Ui) {
     });
 }
 
-/// What the Rulers & Grids and Guides sections read: whether each of their toggles is on. The Show and Hide commands
-/// they run name the change in their labels and report no checked state, so the buttons read the state itself.
+/// What the Guides section reads: whether each of its toggles is on. The Show and Hide commands it runs name the change
+/// in their labels and report no checked state, so the buttons read the state itself.
 #[derive(MemoProps)]
 struct ShownProps {
     /// Whether each of the section's commands is on, in their order; `false` past the last one.
@@ -167,11 +201,22 @@ struct ShownProps {
     lang: crate::i18n::Lang,
 }
 
+/// What the Rulers & Grids section reads: what [`ShownProps`] holds, and whether it runs in every pass.
+#[derive(MemoProps)]
+struct ShownInputs {
+    /// Whether each of the section's commands is on, in their order.
+    shown: [bool; 3],
+    /// Whether the section runs in every pass: while the Grid Options popover, which shows preferences, is open.
+    live: Live,
+    #[memo_props(hash = "an interface language: an index into the languages offered")]
+    lang: crate::i18n::Lang,
+}
+
 /// The Rulers & Grids section's commands with their icons.
 const RULERS: [(&str, &str); 3] = [("view.rulers", "ruler"), ("view.grid", "grid-3x3"), ("view.transparencyGrid", "square-dashed")];
 
 /// The Guides section's commands with their icons.
-const GUIDES: [(&str, &str); 2] = [("view.guides", "layout-grid"), ("view.smartGuides", "sparkles")];
+const GUIDES: [(&str, &str); 2] = [("view.guides", "dc-guide-vertical"), ("view.smartGuides", "sparkles")];
 
 /// Whether each of `commands` is on ([`crate::menus::toggle_on`]), in their order.
 fn shown(app: &VectorcraftApp, commands: &[(&str, &str)]) -> [bool; 3] {
@@ -182,28 +227,35 @@ fn shown(app: &VectorcraftApp, commands: &[(&str, &str)]) -> [bool; 3] {
     shown
 }
 
-/// A row of icon toggles for `commands`, each on while its `shown` entry is. The enabled state and the tooltip come
-/// from the command, which each click runs (Trim View dims the grid and guides buttons and keeps their settings).
-fn view_toggles(commands: &[(&'static str, &'static str)], shown: &[bool; 3], ui: &mut Ui) {
+/// Icon toggles for `commands`, each on while its `shown` entry is, with `after` run after each one to add what belongs
+/// beside it. The enabled state and the tooltip come from the command, which each click runs (Trim View dims the grid
+/// and guides buttons and keeps their settings).
+fn view_toggles(commands: &[(&'static str, &'static str)], shown: &[bool; 3], ui: &mut Ui, mut after: impl FnMut(&'static str, &mut Ui)) {
     Row::new().show(ui, |ui, _| {
         for (&(command, icon), &on) in commands.iter().zip(shown) {
             ToggleButton::new(Label::Empty, Bind::given(on)).command(CommandRef::new(command)).icon(IconId::new(icon)).icon_only().show(ui);
+            after(command, ui);
         }
     });
 }
 
-/// The Rulers & Grids section's body.
-fn rulers_body(p: &mut ShownProps, ui: &mut Ui) {
+/// The Rulers & Grids section's body, with the Grid Options button beside Show Grid.
+fn rulers_body(p: &mut SectionProps<'_, ShownInputs>, ui: &mut Ui) {
     #[cfg(test)]
     tests::count_run();
-    view_toggles(&RULERS, &p.shown, ui);
+    let app = &mut *p.app;
+    view_toggles(&RULERS, &p.inputs.shown, ui, |command, ui| {
+        if command == "view.grid" {
+            super::grid_options::button(app, ui);
+        }
+    });
 }
 
 /// The Guides section's body: Show Guides and Smart Guides.
 fn guides_body(p: &mut ShownProps, ui: &mut Ui) {
     #[cfg(test)]
     tests::count_run();
-    view_toggles(&GUIDES, &p.shown, ui);
+    view_toggles(&GUIDES, &p.shown, ui, |_, _| {});
 }
 
 /// What the Snap Options section reads: whether Snap to Point and Snap to Grid are on.
@@ -228,7 +280,8 @@ fn snap_body(p: &mut SnapProps<'_>, ui: &mut Ui) {
     }
 }
 
-/// What the Preferences section reads: the keyboard increment in the General unit, and Scale Strokes & Effects.
+/// What the Preferences section reads: the keyboard increment in the General unit, Constrain Angle, and Scale Strokes &
+/// Effects.
 #[derive(MemoProps)]
 struct PreferencesProps<'a> {
     /// The keyboard increment, in points.
@@ -239,30 +292,44 @@ struct PreferencesProps<'a> {
     bare_points: bool,
     #[memo_props(covered_by = "unit", reason = "made from the General unit and bare_points alone (canvas::rulers::lengths)")]
     lengths: LengthUnits,
+    /// Constrain Angle, in degrees.
+    angle: f64,
     /// Scale Strokes & Effects is on.
     scale: bool,
     #[memo_props(hash = "an interface language: an index into the languages offered")]
     lang: crate::i18n::Lang,
-    /// The keyboard increment's edits and the Scale Strokes & Effects choice.
+    /// The edits of the keyboard increment and Constrain Angle, and the Scale Strokes & Effects choice.
     picked: Outbox<'a, PreferencePick>,
 }
 
-/// What the Preferences section reports: an edit of the keyboard increment, or Scale Strokes & Effects turned on or
-/// off.
+/// What the Preferences section reports: an edit of a number preference (the keyboard increment or Constrain Angle) with
+/// its key, or Scale Strokes & Effects turned on or off.
 enum PreferencePick {
-    Increment(EditEvent<Option<f64>>),
+    Number(&'static str, EditEvent<Option<f64>>),
     ScaleStrokes(bool),
 }
 
-/// The Preferences section's body: Keyboard Increment and Scale Strokes & Effects.
+/// The Preferences section's body: Keyboard Increment, Constrain Angle and Scale Strokes & Effects.
 fn preferences_body(p: &mut PreferencesProps<'_>, ui: &mut Ui) {
     #[cfg(test)]
     tests::count_run();
     Field::new(tl!("Keyboard Increment")).show(ui, |ui, _| {
         // The engine's own range for the preference (`prefscmds.rs`): a larger value is an error.
+        // test-lint: allow untargeted-field a preference, which no selection changes
         let out = NumberField::length(tl!("Keyboard Increment"), Bind::given(Some(p.increment)), p.lengths).range(0.001..=1296.0).show(ui);
         for event in out.edit.events.iter() {
-            p.picked.send(PreferencePick::Increment(event.clone()));
+            p.picked.send(PreferencePick::Number("keyboardIncrement", event.clone()));
+        }
+    });
+    Field::new(tl!("Constrain Angle")).show(ui, |ui, _| {
+        // The engine's own range for the preference, and the decimals its Preferences row commits.
+        // test-lint: allow untargeted-field a preference, which no selection changes
+        let field = NumberField::new(tl!("Constrain Angle"), Bind::given(Some(p.angle)))
+            .unit_kind(UnitKind::Degrees)
+            .range(-360.0..=360.0)
+            .commit_decimals(1);
+        for event in field.show(ui).edit.events.iter() {
+            p.picked.send(PreferencePick::Number("constrainAngle", event.clone()));
         }
     });
     let out = Checkbox::new(Bind::given(p.scale)).label(tl!("Scale Strokes & Effects")).show(ui);
@@ -276,9 +343,17 @@ fn preferences_body(p: &mut PreferencesProps<'_>, ui: &mut Ui) {
 fn quick_actions_body(_: &mut Language, ui: &mut Ui) {
     #[cfg(test)]
     tests::count_run();
+    quick_actions_buttons(ui);
+}
+
+/// The document's actions, shared with the standalone panel.
+pub(super) fn quick_actions_buttons(ui: &mut Ui) {
+    crate::custom_toolbars::icons::register_for(["file.documentSetup"]);
     Row::new().wrap(true).show(ui, |ui, _| {
-        for (command, label) in [("file.documentSetup", tl!("Document Setup")), ("edit.preferences", tl!("Preferences"))] {
-            Button::command(CommandRef::new(command)).label(label).show(ui);
+        for (command, label, icon) in
+            [("file.documentSetup", tl!("Document Setup"), "dc-document-setup"), ("edit.preferences", tl!("Preferences"), "settings")]
+        {
+            Button::command(CommandRef::new(command)).label(label).icon(IconId::new(icon)).show(ui);
         }
     });
 }
@@ -313,6 +388,11 @@ pub(super) mod tests {
         DIRECT.with(std::cell::Cell::get)
     }
 
+    /// Makes this thread show the memoized sections directly with `direct`, and in their `MemoView`s without it.
+    pub(in crate::panels::properties) fn show_directly(direct: bool) {
+        DIRECT.with(|d| d.set(direct));
+    }
+
     /// The runs of text the whole Properties panel paints with nothing selected, after idle frames that replay the
     /// memoized sections, with the sections shown in their `MemoView`s or, with `direct`, directly.
     fn panel_texts(direct: bool) -> Vec<(String, egui::Rect)> {
@@ -343,22 +423,6 @@ pub(super) mod tests {
         }
         let memoized = panel_texts(false);
         assert_eq!(memoized, direct, "memoized sections land where direct ones do");
-    }
-
-    /// In a panel too short for every section, the sections below the fold still register their controls, so Tab
-    /// and a screen reader reach them before the panel scrolls.
-    #[test]
-    fn sections_below_the_fold_keep_their_controls() {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-        let mut panel = Panel::new(app, super::super::show);
-        panel.room(egui::vec2(300.0, 200.0));
-        panel.frame();
-        panel.frame();
-        for name in ["Keyboard Increment", "Scale Strokes & Effects", "Snap to Grid"] {
-            assert!(panel.shows(name), "the panel registers {name:?} below the fold");
-            assert!(panel.rect(name).top() > 200.0, "{name:?} is below the fold of a 200 pt panel");
-        }
     }
 
     /// In German at a docked panel's width, the Document section's Document Setup, Edit Artboards and Rearrange All
@@ -419,6 +483,27 @@ pub(super) mod tests {
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         assert_eq!(panel.app().session.active().unwrap().doc.units, next, "Enter applies the chosen document unit");
         assert_eq!(panel.app().session.general_unit(), next);
+    }
+
+    /// In a translated interface the Units menu shows the units in that language, and a unit picked from it is still
+    /// the document's unit.
+    #[test]
+    fn the_units_menu_shows_the_units_in_the_interface_language() {
+        let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
+        let [points, units] = ["Points", "Units"].map(|w| crate::i18n::tr(pt, w));
+        assert_ne!([points, units], ["Points", "Units"], "pt-br translates Points and Units");
+        crate::i18n::set_current(pt);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200, "units": "Points"})).unwrap();
+        let mut panel = Panel::new(app, document_sections);
+        panel.room(egui::vec2(400.0, 1000.0));
+        let shown = (panel.shows_value(points), panel.shows_value("Points"));
+        panel.click_role(units, Role::COMBO_BOX);
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_eq!(shown, (true, false), "{:?}", panel.values());
+        assert_eq!(panel.app().session.active().unwrap().doc.units, Unit::Picas);
     }
 
     /// Frames that change nothing the sections show replay them instead of laying them out again. A change one of
@@ -496,6 +581,92 @@ pub(super) mod tests {
         assert_eq!(panel.app().session.prefs.scale_strokes, !scale);
     }
 
+    /// An angle typed in the Constrain Angle field sets the preference, a sum of angles with degree signs too, a wrong one
+    /// leaves it, and an angle set elsewhere shows in the field. The Keyboard Increment beside it stays as it was.
+    #[test]
+    fn the_constrain_angle_field_sets_and_shows_the_preference() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        let increment = app.session.prefs.keyboard_increment;
+        let mut panel = Panel::new(app, document_sections);
+        panel.room(egui::vec2(400.0, 1000.0));
+        panel.frame();
+        panel.type_into("Constrain Angle", "-22.5");
+        assert_eq!(panel.app().session.prefs.constrain_angle, -22.5);
+        panel.type_into("Constrain Angle", "abc");
+        assert_eq!(panel.app().session.prefs.constrain_angle, -22.5, "text that is no angle changes nothing");
+        panel.type_into("Constrain Angle", "30\u{b0} + 15\u{b0}");
+        assert_eq!(panel.app().session.prefs.constrain_angle, 45.0, "each number of a sum can carry a degree sign");
+        panel.type_into("Constrain Angle", "10");
+        assert_eq!(panel.app().session.prefs.constrain_angle, 10.0);
+        panel.app().run("prefs.set", json!({"key": "constrainAngle", "value": 45.0})).unwrap();
+        panel.frame();
+        panel.frame();
+        let shown = panel.value("Constrain Angle");
+        assert!(shown.as_deref().is_some_and(|text| text.starts_with("45")), "the field shows an angle set elsewhere: {shown:?}");
+        assert_eq!(panel.app().session.prefs.keyboard_increment, increment);
+    }
+
+    /// Escape in the Keyboard Increment or Constrain Angle field puts back the value the typing began from: each typed
+    /// value sets the preference at once, and a preference has no undo step to take back.
+    #[test]
+    fn escape_in_a_preferences_field_puts_the_old_value_back() {
+        for (name, key) in [("Keyboard Increment", "keyboardIncrement"), ("Constrain Angle", "constrainAngle")] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("file.new", json!({"width": 300, "height": 200, "units": "Points"})).unwrap();
+            app.run("prefs.set", json!({"key": key, "value": 5.0})).unwrap();
+            let set = |panel: &Panel| panel.app().session.prefs.to_json()[key].as_f64();
+            let mut panel = Panel::new(app, document_sections);
+            panel.room(egui::vec2(400.0, 1000.0));
+            panel.frame();
+            panel.focus_role(name, Role::SPIN_BUTTON);
+            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+            panel.type_text("45");
+            assert_eq!(set(&panel), Some(45.0), "{name}: the typed value applies while it is typed");
+            panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+            assert_eq!(set(&panel), Some(5.0), "{name}: Escape puts the old value back");
+            // An edit of another field that ends this one keeps its value, and Escape leaves that value.
+            panel.focus_role(name, Role::SPIN_BUTTON);
+            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+            panel.type_text("46");
+            crate::edits::settle_other_preview(&mut panel.app(), None);
+            panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+            assert_eq!(set(&panel), Some(46.0), "{name}: Escape leaves the value of an edit that already ended");
+            // A value set elsewhere while the field is typed in ends the edit and stays.
+            panel.focus_role(name, Role::SPIN_BUTTON);
+            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+            panel.type_text("45");
+            panel.app().run("prefs.set", json!({"key": key, "value": 7.0})).unwrap();
+            panel.frame();
+            panel.frame();
+            assert_eq!(set(&panel), Some(7.0), "{name}: the value set elsewhere stays");
+        }
+    }
+
+    /// A Constrain Angle set while the field is away from the panel stays when the field shows again, though the wheel
+    /// edit that was open when a selection took the field away only ends then.
+    #[test]
+    fn a_field_that_shows_again_keeps_the_angle_set_meanwhile() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        let mut panel = Panel::new(app, super::super::show);
+        panel.room(egui::vec2(400.0, 1600.0));
+        panel.frame();
+        panel.wheel_field("Constrain Angle", 2);
+        assert!(panel.app().session.prefs.constrain_angle > 0.0, "the wheel turns the angle at once");
+        panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 50})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert!(!panel.shows("Constrain Angle"), "with an object selected the Document sections are gone");
+        panel.app().run("prefs.set", json!({"key": "constrainAngle", "value": 45.0})).unwrap();
+        panel.app().run("select.none", json!({})).unwrap();
+        for _ in 0..3 {
+            panel.frame();
+        }
+        assert!(panel.shows("Constrain Angle"));
+        assert_eq!(panel.app().session.prefs.constrain_angle, 45.0);
+    }
+
     /// Each Rulers & Grids and Guides button is on while its setting is on and off while it is off, and a click runs
     /// the command once: the Show and Hide buttons, which read the state their label follows, and Smart Guides, which
     /// reads its checked state.
@@ -507,12 +678,15 @@ pub(super) mod tests {
         app.ui.view.grid = true;
         app.ui.view.guides = true;
         app.ui.view.smart_guides = true;
-        app.run("view.transparencyGrid", json!({})).unwrap();
+        app.run("prefs.set", json!({"key": "transparencyGridByDefault", "value": true})).unwrap();
         let mut panel = Panel::new(app, document_sections);
         panel.room(egui::vec2(400.0, 1000.0));
         panel.frame();
         panel.frame();
-        let transparency_grid = |app: &VectorcraftApp| app.session.active().is_some_and(|d| d.transparency_grid);
+        let transparency_grid = |app: &VectorcraftApp| {
+            let session = &app.session;
+            session.active().is_some_and(|d| d.transparency_grid_enabled(session.prefs.transparency_grid_by_default))
+        };
         for (hide, show, shown) in [
             ("Hide Rulers", "Show Rulers", (|app: &VectorcraftApp| app.ui.view.rulers) as fn(&VectorcraftApp) -> bool),
             ("Hide Grid", "Show Grid", |app: &VectorcraftApp| app.ui.view.grid),

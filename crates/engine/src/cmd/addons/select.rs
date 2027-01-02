@@ -191,9 +191,7 @@ fn by_link_status(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.select(|_, sel| {
         if add {
-            for id in &picked {
-                sel.add(*id);
-            }
+            sel.add_all(picked.iter().copied());
         } else {
             sel.set(picked.iter().copied());
         }
@@ -308,7 +306,9 @@ fn edit_points_only(s: &mut Session, p: &Value) -> Result<Value> {
     if objects.is_empty() {
         return Err(bad(C, "no anchor points are selected"));
     }
-    let changed = objects != sel.objects || anchors != sel.anchors || !sel.segments.is_empty() || !sel.guides.is_empty();
+    // A targeted layer or group that is not one of the paths would still take the next change.
+    let targets_other = sel.target.is_some_and(|target| !objects.contains(&target));
+    let changed = objects != sel.objects || anchors != sel.anchors || !sel.segments.is_empty() || !sel.guides.is_empty() || targets_other;
     let count = objects.len();
     if changed {
         s.select(|_, sel| {

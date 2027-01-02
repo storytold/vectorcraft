@@ -5,6 +5,8 @@ use serde_json::Value;
 
 use crate::VectorcraftApp;
 
+#[cfg(not(target_arch = "wasm32"))]
+use craft::ui::dialog::DialogHost;
 use craft::ui::dialog::{Alert, HostedAlert};
 #[cfg(not(target_arch = "wasm32"))]
 use craft::update::stack_dialogs::{CheckChoice, UpdateCheckDialog, UpdatePromptDialog};
@@ -210,24 +212,48 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let _ = (app, ctx);
 }
 
+/// How many of the update's own dialogs, the startup prompt and the check's result, are open.
+#[cfg(not(target_arch = "wasm32"))]
+fn own_dialogs(h: &DialogHost) -> usize {
+    usize::from(h.is_open::<UpdatePromptDialog>()) + usize::from(h.is_open::<UpdateCheckDialog>())
+}
+
+/// Whether the update's own dialogs are the only ones open on the dialog host. A script's palettes, which stay open
+/// beside the documents, are left out.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn alone_on_host(app: &VectorcraftApp) -> bool {
+    app.dialogs().is_some_and(|d| {
+        d.with(|h| {
+            let own = own_dialogs(h);
+            own > 0 && h.open_dialogs().iter().filter(|open| open.key.as_deref() != Some(crate::script_palettes::KIND)).count() == own
+        })
+    })
+}
+
+/// The web build has no dialogs about updates of its own.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn alone_on_host(_: &VectorcraftApp) -> bool {
+    false
+}
+
 /// Whether an update may install and close the app: no document holds unsaved work, no save,
-/// export, file opening, plug-in filter or Image Trace is running, no action is playing, no
-/// dialog (the update's own aside) or file dialog is open, and no tool is in the middle of a drag
-/// or an edit it computes on another thread.
+/// export, file opening, plug-in filter or Image Trace is running, no close waits, no action is playing, no
+/// dialog (the update's own aside) or file dialog is open, no color is being picked on the screen,
+/// and no tool is in the middle of a press, a drag or an edit it computes on another thread.
 #[cfg(not(target_arch = "wasm32"))]
 fn safe_to_close(app: &VectorcraftApp) -> bool {
     let session = &app.session;
     // The update's own dialogs would hold the install back forever.
-    let others_open = app.dialogs().is_some_and(|d| {
-        d.with(|h| h.open_dialogs().len() > usize::from(h.is_open::<UpdatePromptDialog>()) + usize::from(h.is_open::<UpdateCheckDialog>()))
-    });
+    let others_open = app.dialogs().is_some_and(|d| d.with(|h| h.open_dialogs().len() > own_dialogs(h)));
     !crate::unsaved::any_dirty(app)
-        && app.background.jobs.is_empty()
+        && app.background.idle()
+        && !app.close_waits.any()
         && !crate::opening::long_operation_busy(app)
         && app.ui.action_playing.is_none()
         && !others_open
         && !app.file_dialog_open()
-        && !session.in_interaction()
+        && !app.screen_pick.busy()
+        && !crate::canvas::edit_in_progress(app)
         && !session.tool_busy()
         && !session.tool_editing()
 }
@@ -283,6 +309,19 @@ pub(crate) fn open_prompt_for_test(app: &mut VectorcraftApp) {
     tests::offer(app);
 }
 
+/// Opens the update prompt at once, with no updater behind it, for a test in another module. It stays open until the test
+/// closes it.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn show_prompt_for_test(app: &VectorcraftApp) {
+    tests::show_prompt(app);
+}
+
+/// Opens the result dialog of a check as [`show_prompt_for_test`] opens the prompt. It shows a check that goes on.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn show_check_for_test(app: &VectorcraftApp) {
+    tests::show_check(app);
+}
+
 /// Closes the update prompt and the result dialog for a test in another module.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn close_dialogs_for_test(app: &mut VectorcraftApp) {
@@ -303,6 +342,8 @@ mod tests {
     use vectorcraft_engine::Session;
     use vectorcraft_tools::{PointerEvent, PointerKind};
 
+    include!("tests/support/updates_ui/tests.rs");
+
     /// The folder that holds `name`'s update records.
     #[cfg(not(target_arch = "wasm32"))]
     fn update_root(name: &str) -> std::path::PathBuf {
@@ -319,40 +360,25 @@ mod tests {
             .with_pins_path(root.join("pins.json"))
     }
 
+    /// Opens the prompt about a new version on the dialog host itself. No updater runs, so nothing but the test closes it,
+    /// unlike the one that [`offer`] finds.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn show_prompt(app: &VectorcraftApp) {
+        let prompt = UpdatePromptDialog::new(release_99(), env!("CARGO_PKG_VERSION"), false);
+        app.dialogs().unwrap().with(|h| h.open(prompt));
+    }
+
+    /// Opens the result dialog of a check on the dialog host itself, as [`show_prompt`] opens the prompt.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn show_check(app: &VectorcraftApp) {
+        app.dialogs().unwrap().with(|h| h.open(check_dialog()));
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn offer(app: &mut VectorcraftApp) {
         let mut updater = isolated_updater(env!("CARGO_PKG_VERSION"), "prompt");
         offer_and_wait(&mut updater, release_99());
         app.updates_rt.updater = Some(updater);
-    }
-
-    /// The release the tests offer.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn release_99() -> craft::update::Release {
-        craft::update::Release {
-            tag: "v99.0.0".into(),
-            version: craft::update::parse_version("99.0.0"),
-            name: "VectorCraft 99.0.0".into(),
-            html_url: "https://github.com/storytold/vectorcraft/releases/tag/v99.0.0".into(),
-            ..Default::default()
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn mac_updates_select_the_native_vectorcraft_installer() {
-        use craft::update::{Arch, Asset, Os, PackageKind, Platform, pick_asset};
-
-        let mut release = release_99();
-        let universal = "vectorcraft-99.0.0-macos-universal.dmg";
-        let intel = "vectorcraft-99.0.0-macos-x86_64.dmg";
-        let silicon = "vectorcraft-99.0.0-macos-aarch64.dmg";
-        release.assets = [universal, intel, silicon].map(|name| Asset { name: name.into(), ..Default::default() }).into();
-        let stems: Vec<_> = crate::UPDATE_APP.stems().collect();
-        for (arch, expected) in [(Arch::X64, intel), (Arch::Arm64, silicon)] {
-            let selected = pick_asset(&release, &stems, Platform { os: Os::MacOs, arch }, &[PackageKind::Dmg]);
-            assert_eq!(selected.map(|(asset, _)| asset.name.as_str()), Some(expected));
-        }
     }
 
     /// Offers `release` and returns once its prompt is open. The updater reads the installed
@@ -775,6 +801,27 @@ mod tests {
         app.session.pointer(&PointerEvent::new(PointerKind::Up, 15.0, 110.0), view).unwrap();
         assert!(app.session.tool_editing() && !crate::unsaved::any_dirty(&app), "the click starts a merge on another thread");
         assert!(!safe_to_close(&app), "a tool's edit");
-        crate::unsaved::finish_pending(&mut app);
+        crate::unsaved::finish_tool_edit(&mut app);
+    }
+
+    /// An Eyedropper press that the tool gets only at the release, and the screen pick that a release outside the
+    /// window starts, change no document until they end.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn an_eyedropper_press_and_its_screen_pick_hold_an_update_back() {
+        let mut panel = crate::tests::panel_harness::Panel::new(app_with_saved_object(), crate::canvas::show);
+        panel.app().select_tool("eyedropper");
+        let at = panel.app().canvas_view().unwrap().to_screen(craft_geom::Point::new(20.0, 20.0));
+        assert!(safe_to_close(&panel.app()));
+
+        panel.drag_hold_between(at, egui::pos2(-20.0, -20.0));
+        assert!(!panel.app().session.tool_busy(), "the tool gets the press at the release");
+        assert!(!safe_to_close(&panel.app()), "a press that waits for its release");
+
+        panel.release();
+        assert!(panel.app().screen_pick.busy());
+        assert!(!safe_to_close(&panel.app()), "a color being picked on the screen");
+        panel.app().screen_pick.cancel();
+        assert!(safe_to_close(&panel.app()));
     }
 }

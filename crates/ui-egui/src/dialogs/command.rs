@@ -2,17 +2,41 @@
 //! fixed ones (`__params`, not shown) added. One row per parameter the command takes, its kind from the value the
 //! dialog opens with; the tables below say which are distances, choices and in what order.
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use craft::ui::dialog::DialogId;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use serde_json::{Map, Value};
+use vectorcraft_doc::{NodeId, NodeKind, RepeatKind};
+use vectorcraft_engine::file_access::ScopeHandle;
 
-use super::form;
+use super::centerline_preview::CenterlinePreview;
+use super::form::{self, RecordedColors};
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use super::preview::LivePreview;
+use super::row_color::ColorForm;
 use crate::VectorcraftApp;
+use crate::i18n::Lang;
+
+/// A document's place in its history: its uid, its revert count and its undo step (`History::step`).
+pub(crate) type UndoStep = (u64, u64, (u64, u64));
+
+/// The make Cancel undoes: its document's place in history after the make, the journal entries the make added and
+/// the make's command id, for taking it and Cancel's Undo back out of the journal.
+struct CancelUndo {
+    step: UndoStep,
+    /// The make left the document as it was and recorded no undo step: Cancel takes only its journal entry back.
+    unchanged: bool,
+    journal: Range<usize>,
+    /// The journal's rewrite count after the make. `journal` names the make's entries only while the count is the same.
+    rewrites: u64,
+    /// The recording in progress when the repeat was made, if any.
+    recording: Option<u64>,
+    /// Stop Playing/Recording put the steps of `recording`, the make among them, in an Action.
+    in_action: bool,
+    command: String,
+}
 
 /// The open parameter dialog and what it keeps between frames.
 #[derive(Default)]
@@ -21,10 +45,21 @@ pub(crate) struct CommandDialog {
 }
 
 impl CommandDialog {
+    pub(crate) fn owner(&self) -> Option<(DialogId, u64)> {
+        let open = self.open.as_ref()?;
+        open.doc.map(|(uid, _)| (open.id, uid))
+    }
+
     /// The open dialog's heading, in English, as the menu item gave it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn label(&self) -> Option<&str> {
         self.open.as_ref().map(|o| o.label.as_str())
+    }
+
+    /// The open dialog's id.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn id(&self) -> Option<DialogId> {
+        self.open.as_ref().map(|o| o.id)
     }
 }
 
@@ -36,41 +71,62 @@ struct Open {
     label: String,
     /// The values the dialog opened with: they give each row its kind and its first value.
     opening: Map<String, Value>,
+    /// The colors in `opening`, which the preview and OK keep until their rows are edited.
+    recorded: RecordedColors,
+    /// Type on a Path Options: the spacing read from the selection when it falls outside the command's range.
+    selected_spacing: Option<f64>,
     /// The fixed parameters (`__params`) sent with the dialog's own.
     fixed: Map<String, Value>,
+    /// The file access of the caller that sent the fixed parameters, which can name a file: the command keeps to it
+    /// whoever answers the dialog. `None` without fixed parameters.
+    fixed_scope: Option<ScopeHandle>,
     /// Area Type Options: the Row Gutter as it opened on rows without a gutter of their own, while it is still that.
     linked: Option<f64>,
     previews: bool,
     preview: LivePreview,
+    /// Centerline: the trace its preview waits for.
+    centerline: CenterlinePreview,
     /// Set Role Swatch: the role the Swatch row was last filled for.
     filled_for: Option<String>,
-    /// The uid of the document whose objects the dialog edits, when its caller supplies `__doc`, and its revert count
-    /// when the dialog opened.
+    /// The uid of the document whose objects the dialog edits and its revert count when the dialog opened.
     doc: Option<(u64, u64)>,
-    /// The document checked for File > Revert, with its revert count when the dialog opened: `doc`, or the active
-    /// document for a dialog that previews.
+    /// The document that must be the active one and is checked for File > Revert, with its revert count when the
+    /// dialog opened: `doc`, or the active document for a dialog that previews.
     reverts_of: Option<(u64, u64)>,
+    /// The document's history restore count when Repeat Options or a Repeater geometry save dialog opened.
+    history_restores: Option<u64>,
+    /// The document's rollback count when a Repeater geometry save dialog opened.
+    rollbacks: Option<u64>,
+    /// The selected repeats and their kinds when Repeat Options opened.
+    repeat_targets: Option<RepeatTargets>,
+    /// The edit Cancel also undoes ([`cancel_undoes`]) and its journal information.
+    undoes: Option<CancelUndo>,
     /// Names this dialog's own open among reopenings of the same command, for its OK and Cancel.
     token: Arc<()>,
 }
 
 /// What the rows are built against: the document's colour model and its length units.
 #[derive(Clone, Copy)]
-struct Setting {
+pub(super) struct Setting {
     cmyk: bool,
     units: LengthUnits,
     /// Hairline Slivers' widths: the stroke unit (Preferences › Units › Stroke), or points when
     /// that unit's field rounds the narrowest width to 0.
     sliver_units: LengthUnits,
+    /// The Type and Stroke units (Preferences › Units), for a recorded step's rows ([`step_units`]).
+    type_units: LengthUnits,
+    stroke_units: LengthUnits,
 }
 
 impl Setting {
-    fn of(app: &VectorcraftApp) -> Self {
+    pub(super) fn of(app: &VectorcraftApp) -> Self {
         Self {
             cmyk: app.session.active().is_some_and(|s| s.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk),
             // PLAN: assumed `canvas::rulers::general_lengths(&VectorcraftApp) -> LengthUnits` (cv.B5)
             units: crate::canvas::rulers::general_lengths(app),
             sliver_units: crate::canvas::rulers::lengths(app, sliver_unit(app.session.stroke_unit())),
+            type_units: crate::canvas::rulers::type_lengths(app),
+            stroke_units: crate::canvas::rulers::stroke_lengths(app),
         }
     }
 
@@ -91,33 +147,80 @@ fn sliver_unit(stroke: vectorcraft_doc::Unit) -> vectorcraft_doc::Unit {
 
 /// Opens the parameter dialog of `command`, headed `label`, on `params` (a menu item's own values, `__params` for the
 /// fixed ones, `__rowGutterLinked` for Area Type Options' linked Row Gutter and `__doc` for the uid of the document
-/// whose objects the dialog edits).
-pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut params: Map<String, Value>) -> Result<Value, String> {
+/// whose objects the dialog edits). Repeat Options and Repeater geometry save dialogs record the document's history
+/// restore count and default to the active document. Repeater geometry save dialogs also record the document's
+/// rollback count. Repeat Options always edits the selected repeats (it refuses `__params`) and also records its
+/// targets and repeat kinds for Preview and OK.
+pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, params: Map<String, Value>) -> Result<Value, String> {
+    open_with_spacing(app, command, label, params, None)
+}
+
+/// Opens Type on a Path Options with the values queried from the selection.
+pub(crate) fn open_path_options(app: &mut VectorcraftApp, label: &str, params: Map<String, Value>) -> Result<Value, String> {
+    let spacing = params.get("spacing").and_then(Value::as_f64).filter(|v| !(-1000.0..=1000.0).contains(v));
+    open_with_spacing(app, "type.pathOptions", label, params, spacing)
+}
+
+fn open_with_spacing(
+    app: &mut VectorcraftApp,
+    command: &str,
+    label: &str,
+    mut params: Map<String, Value>,
+    selected_spacing: Option<f64>,
+) -> Result<Value, String> {
     let doc = match params.remove("__doc") {
         None => None,
         Some(value) => Some(value.as_u64().ok_or("`__doc` must be a document id")?),
     };
-    let ctx = app.ui_ctx.clone().ok_or("no window")?;
-    if let Some(old) = app.command_dialog.open.take()
-        && on_document(app, &old)
-        && !reverted(app, &old)
-    {
-        old.preview.cancel(app);
-    }
     let fixed = match params.remove("__params") {
+        Some(_) if command == "object.repeat.options" => {
+            return Err("Repeat Options edits the selected repeats and takes no `__params`".into());
+        }
         Some(Value::Object(m)) => m,
-        _ => Map::new(),
+        Some(_) => return Err("`__params` must be an object".into()),
+        None => Map::new(),
     };
+    let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let linked = params.remove("__rowGutterLinked").and_then(|v| v.as_f64());
+    if command == "object.repeat.options"
+        && let Some(uid) = doc
+        && app.session.active().is_none_or(|st| st.uid != uid)
+    {
+        return Err(tl!("Activate the target document before opening this dialog.").into());
+    }
+    let repeat_targets = match command {
+        "object.repeat.options" => Some(repeat_targets(app).ok_or_else(|| tl!("Select a repeat to open Repeat Options.").to_owned())?),
+        _ => None,
+    };
+    // Keep the current dialog in place until the new request passes validation.
+    cancel_open_preview(app);
+    app.command_dialog.open = None;
+    let guard_rollbacks = command == "object.repeater.geometry.save";
+    let guard_history = repeat_targets.is_some() || guard_rollbacks;
+    let doc = doc.or_else(|| app.session.active().filter(|_| guard_history).map(|st| st.uid));
     let doc = doc.map(|uid| {
         let reverts = app.session.documents().iter().find(|st| st.uid == uid).map_or(0, |st| st.reverts);
         (uid, reverts)
     });
+    let guarded_doc = doc.filter(|_| guard_history).and_then(|(uid, _)| app.session.documents().iter().find(|st| st.uid == uid));
+    let history_restores = guarded_doc.map(|st| st.history_restores);
+    let rollbacks = guarded_doc.filter(|_| guard_rollbacks).map(|st| st.rollbacks);
     params.retain(|k, _| !k.starts_with("__"));
-    let previews = previews(command, &params);
+    if matches!(command, "object.repeat.grid" | "object.repeat.options") {
+        for key in ["rows", "cols"] {
+            if let Some(value) = params.get_mut(key)
+                && let Some(count) = value.as_f64()
+            {
+                *value = form::typed_number(count.trunc().clamp(1.0, 500.0));
+            }
+        }
+    }
+    let previews = if repeat_targets.is_some() { first_selected_previews(app) } else { previews(command) };
     let reverts_of = doc.or_else(|| app.session.active().filter(|_| previews).map(|st| (st.uid, st.reverts)));
     let setting = Setting::of(app);
-    let fields = form::fields_of(&command_params(command, &params, setting), &params);
+    let rows = command_params(command, &params, setting);
+    let fields = form::fields_in(color_form(command), &rows, &params);
+    let recorded = RecordedColors::of(color_form(command), &rows, &params);
     let token = Arc::new(());
     let canvas = preview_canvas(app);
     let dialog = {
@@ -133,22 +236,126 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
     let ok_token = token.clone();
     let cancel_token = token.clone();
     let options = HeldOptions { cancel: Some(Box::new(move |app: &mut VectorcraftApp| cancel(app, &cancel_token))), ..Default::default() };
-    let id = open_held_with(app, dialog, move |app, answer| confirm(app, &ok_token, &answer.fields).map(|_| ()), options).ok_or("no window")?;
+    let fixed_scope = (!fixed.is_empty()).then(ScopeHandle::capture_roots);
+    let ok_scope = fixed_scope.clone();
+    let id =
+        open_held_with(app, dialog, move |app, answer| within(ok_scope.clone(), || confirm(app, &ok_token, &answer.fields).map(|_| ())), options)
+            .ok_or("no window")?;
     app.command_dialog.open = Some(Open {
         id,
         command: command.to_string(),
         label: label.to_string(),
         opening: params,
+        recorded,
+        selected_spacing,
         fixed,
+        fixed_scope,
         linked,
         previews,
         preview: LivePreview::default(),
+        centerline: CenterlinePreview::default(),
         filled_for: None,
         doc,
         reverts_of,
+        history_restores,
+        rollbacks,
+        repeat_targets,
+        undoes: None,
         token,
     });
     Ok(Value::Null)
+}
+
+/// Takes the open dialog's live preview off its document and leaves the dialog open. A make that opens Repeat Options
+/// calls it first: an edit made on that preview would go away with it when the new dialog opens.
+pub(crate) fn cancel_open_preview(app: &mut VectorcraftApp) {
+    let Some(mut open) = app.command_dialog.open.take() else { return };
+    open.centerline.stop(app);
+    if on_document(app, &open) && !reverted(app, &open) {
+        std::mem::take(&mut open.preview).cancel(app);
+    }
+    app.command_dialog.open = Some(open);
+}
+
+/// The active document's history position outside an undo group. Extending a group's existing
+/// undo step also changes its serial, so a new serial alone would not identify a standalone edit.
+pub(crate) fn standalone_undo_step(app: &VectorcraftApp) -> Option<UndoStep> {
+    app.session.active().filter(|st| st.undo_group.is_none()).map(|st| (st.uid, st.reverts, st.history.step()))
+}
+
+/// Makes Cancel in the open dialog also undo the make that opened it, when the make recorded an undo step of its own
+/// in the same document: `before` and `after` are [`standalone_undo_step`] around the make. Cancel undoes it only while
+/// that document is active and the step is still its last one. A dialog that replaces this one keeps the make. A make
+/// that left the document `unchanged` recorded no step: a step between `before` and `after` is typing that it ended,
+/// which Cancel keeps.
+pub(crate) fn cancel_undoes(
+    app: &mut VectorcraftApp,
+    before: Option<UndoStep>,
+    after: Option<UndoStep>,
+    unchanged: bool,
+    journal: Range<usize>,
+    id: &str,
+) {
+    if let (Some((uid, reverts, (previous, _))), Some(step @ (made_uid, made_reverts, (made, _)))) = (before, after)
+        && (uid, reverts) == (made_uid, made_reverts)
+        && (unchanged || (made != 0 && made != previous))
+    {
+        let (rewrites, recording) = (app.session.journal.rewrites(), crate::panels::actions::recording_id(app));
+        let Some(open) = app.command_dialog.open.as_mut() else { return };
+        open.undoes = Some(CancelUndo { step, unchanged, journal, rewrites, recording, in_action: false, command: id.to_owned() });
+    }
+}
+
+/// Whether `make` is still the journal's last command, under the numbers noted after it.
+fn make_is_last(app: &VectorcraftApp, make: &CancelUndo) -> bool {
+    let journal = &app.session.journal;
+    journal.rewrites() == make.rewrites
+        && journal.len() == make.journal.end
+        && !make.journal.is_empty()
+        && journal.get(make.journal.end - 1).is_some_and(|(id, _)| id == &make.command)
+}
+
+/// Whether a recording in progress started after `make`. Taking the make out of the journal would number the
+/// recording's steps down past its start.
+fn recorded_after(app: &VectorcraftApp, make: &CancelUndo) -> bool {
+    crate::panels::actions::recording_start(app).is_some_and(|start| start > make.journal.start)
+}
+
+/// Has the recording in progress count its steps again before the next one: taking entries back keeps the journal's
+/// rewrite count.
+fn recount_recording(app: &mut VectorcraftApp) {
+    app.ui.recording_tail = None;
+    app.ui.recording_checked = None;
+}
+
+/// Takes `make`, which changed nothing and recorded no undo step, back out of the journal, so that a recording does
+/// not play a make the user canceled. The status bar tells when a recording keeps it: one already in an Action, or
+/// one in progress that recorded another step since.
+fn forget_unchanged_make(app: &mut VectorcraftApp, make: &CancelUndo) {
+    if !make.in_action {
+        if recorded_after(app, make) {
+            return;
+        }
+        if make_is_last(app, make) && app.session.take_back_journaled(make.journal.start, &make.command).is_some() {
+            recount_recording(app);
+            return;
+        }
+        if crate::panels::actions::recording_start(app).is_none() {
+            return;
+        }
+    }
+    app.status("Cancel did not undo the repeat because an Action has recorded it.");
+}
+
+/// After Stop Playing/Recording put the steps of the last recording in an Action: Cancel in the open dialog no longer
+/// undoes a make recorded among them ([`cancel_undoes`]).
+pub(crate) fn recording_kept(app: &mut VectorcraftApp) {
+    let last = app.ui.recording_id;
+    if let Some(undoes) = app.command_dialog.open.as_mut().and_then(|open| open.undoes.as_mut())
+        && undoes.recording == Some(last)
+    {
+        undoes.in_action = true;
+    }
 }
 
 /// One pass of the open dialog, after the shell's: the rules that tie rows together, then the live preview. Never
@@ -157,25 +364,34 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let Some(mut open) = app.command_dialog.open.take() else {
         return;
     };
-    step(app, &mut open);
+    within(open.fixed_scope.clone(), || step(app, &mut open));
     // Nothing the step runs opens a dialog; a holder set meanwhile is the newer one.
     if app.command_dialog.open.is_none() {
         app.command_dialog.open = Some(open);
     }
 }
 
+/// Runs `f` with the file access of `scope` as well as the caller's own; with none, as the caller.
+fn within<T>(scope: Option<ScopeHandle>, f: impl FnOnce() -> T) -> T {
+    match scope {
+        Some(scope) => scope.within_current().run(f),
+        None => f(),
+    }
+}
+
 fn step(app: &mut VectorcraftApp, open: &mut Open) {
     if !on_document(app, open) {
+        open.centerline.stop(app);
         return;
     }
     let Some(dialogs) = app.dialogs() else { return };
     let id = open.id;
     let seen = dialogs.with(|h| h.get_by_id::<HostedParamDialog>(id).map(|d| (d.fields().clone(), d.is_previewing())));
     let Some((fields, previewing)) = seen else {
+        open.centerline.stop(app);
         return;
     };
-    let params = command_params(&open.command, &open.opening, Setting::of(app));
-    let mut json = form::json_of(&params, &fields);
+    let mut json = row_values(app, open, &fields);
     let mut sets: Vec<(&str, FieldValue)> = Vec::new();
     // Area Type Options: a Row Gutter still as it opened follows the Gutter as it is changed.
     if let Some(linked) = open.linked
@@ -203,19 +419,58 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
             }
         });
     }
-    if open.previews && !reverted(app, open) {
-        let value = call(&open.command, &open.fixed, open.linked, json);
+    if open.previews && !reverted(app, open) && !history_restored(app, open) {
+        if previewing && repeat_targets_changed(app, open) {
+            let message = repeat_targets_refusal();
+            if app.ui.status != message {
+                app.status(message);
+            }
+            return;
+        }
+        let value = call(open, json);
+        // Centerline runs only once its values are traced, off the UI thread.
+        if open.command == crate::addons::pathtools::CENTERLINE {
+            // An edit a tool computes on another thread lands before the interaction begins: the art it leaves is the
+            // art to trace.
+            if !open.preview.due(app, previewing, &open.command, &value) {
+                if open.preview.refused(app, &open.command, &value) {
+                    open.centerline.stop_on_refusal(app);
+                } else {
+                    open.centerline.stop(app);
+                }
+                return;
+            }
+            if app.session.tool_editing() {
+                open.centerline.stop(app);
+                return;
+            }
+            if !open.centerline.ready(app, &value) {
+                return;
+            }
+        }
         // The preview reports a refusal in the status bar itself.
-        let _ = open.preview.run(app, previewing, &open.label, &open.command, &value);
+        let answer = open.centerline.with_found(app, |app| open.preview.run(app, previewing, &open.label, &open.command, &value));
+        if let Some(answer) = answer {
+            open.centerline.previewed(app, answer.is_err());
+        }
+        if open.history_restores.is_some() {
+            // Repeat Options keeps edits made outside the dialog.
+            open.preview.keep_outside_edits(app);
+        }
+    } else {
+        open.centerline.stop(app);
     }
 }
 
 /// OK: runs the command on the dialog's values (keeping a preview as the one undo step) and closes the dialog; an
-/// error keeps it open with the reason under its rows. A dialog opened on one document's objects (`__doc`, its uid)
-/// closes as Cancel does and runs nothing once another document is the active one. That dialog, and a dialog that
-/// previews, stays open and runs nothing once File > Revert replaced the content of the document it opened on.
+/// error keeps it open with the reason under its rows. A dialog opened on one document's objects (`__doc`, its uid),
+/// and a dialog that previews, closes without applying its values once another document is the active one. Either
+/// stays open and runs nothing once File > Revert replaced the content of the document it opened on.
+/// Repeat Options and Repeater geometry save dialogs refuse to run after a history restore. Repeater geometry save
+/// dialogs also refuse to run after a rollback. Repeat Options also refuses to run after a change to the selected
+/// repeats or their kinds.
 fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> Result<Value, String> {
-    let open = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)).ok_or("the dialog is gone")?;
+    let mut open = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)).ok_or("the dialog is gone")?;
     if reverted(app, &open) {
         app.command_dialog.open = Some(open);
         return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
@@ -223,10 +478,21 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
     if !on_document(app, &open) {
         return Ok(Value::Null);
     }
-    let params = command_params(&open.command, &open.opening, Setting::of(app));
-    let value = call(&open.command, &open.fixed, open.linked, form::json_of(&params, fields));
+    if history_restored(app, &open) {
+        app.command_dialog.open = Some(open);
+        return Err(tl!("Reopen this dialog after Undo, Redo or a canceled edit.").into());
+    }
+    if repeat_targets_changed(app, &open) {
+        app.command_dialog.open = Some(open);
+        return Err(repeat_targets_refusal().into());
+    }
+    let value = call(&open, row_values(app, &open, fields));
     let result = if open.previews {
-        open.preview.clone().commit(app, &open.command, value)
+        // Commit refuses OK during a gesture that suspended the preview, so nothing waits for a trace then.
+        if open.command == crate::addons::pathtools::CENTERLINE && !app.session.dialog_preview_suspended() {
+            open.centerline.finish(app, &value);
+        }
+        open.centerline.with_found(app, |app| open.preview.clone().commit(app, &open.command, value))
     } else {
         // A tool's click-to-size shape (Flare) goes on the active perspective plane while the grid shows.
         let at = |x: &str, y: &str| Some(craft_geom::Point::new(value.get(x)?.as_f64()?, value.get(y)?.as_f64()?));
@@ -241,18 +507,88 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
     result
 }
 
-/// Cancel: rolls back the preview of the dialog `token` names.
+/// Cancel: rolls back the preview of the dialog `token` names, and then the edit it was opened after
+/// ([`cancel_undoes`]) while that document is active and the make is still its last edit. The status bar explains
+/// when another document is active, the history changed after the make, another edit is in progress, or a
+/// stopped recording put the make in an Action. When both the make and Undo will be taken out of the journal, Cancel
+/// needs no free recording step. A make that changed nothing has no step to undo.
 fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
-    if let Some(open) = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token))
-        && on_document(app, &open)
-        && !reverted(app, &open)
-    {
+    let Some(mut open) = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)) else { return };
+    open.centerline.stop(app);
+    if on_document(app, &open) && !reverted(app, &open) {
         open.preview.cancel(app);
+    }
+    let Some(make) = open.undoes else { return };
+    if make.unchanged {
+        forget_unchanged_make(app, &make);
+        return;
+    }
+    let (uid, reverts, step) = make.step;
+    // An edit a tool computes on another thread is applied before the history is checked: Undo would apply it
+    // first and then take it back instead of the make.
+    let requests = app.session.finish_tool_edit();
+    crate::canvas::apply_requests(app, requests);
+    let Some(st) = app.session.active().filter(|st| st.uid == uid) else {
+        app.status("Cancel did not undo the repeat because another document is active.");
+        return;
+    };
+    if st.reverts != reverts {
+        return;
+    }
+    if st.history.step() != step {
+        app.status("Cancel did not undo the repeat because the history changed after it was made.");
+        return;
+    }
+    if st.undo_group.is_some() || st.interaction.is_some() {
+        app.status("Cancel did not undo the repeat because another edit is in progress.");
+        return;
+    }
+    if make.in_action {
+        app.status("Cancel did not undo the repeat because an Action has recorded it.");
+        return;
+    }
+    let undo_at = app.session.journal.len();
+    let make_is_last = make_is_last(app, &make);
+    let discard_recorded_steps = make_is_last && crate::panels::actions::recording_start(app).is_some_and(|start| start <= make.journal.start);
+    // Neither step belongs in the recording in this case. Suspend its capacity checks during Undo
+    // so a failed Undo can leave the original journal entry in place.
+    let result = if discard_recorded_steps {
+        let recording = app.ui.recording.take();
+        let result = app.run("edit.undo", serde_json::json!({}));
+        app.ui.recording = recording;
+        result
+    } else {
+        app.run("edit.undo", serde_json::json!({}))
+    };
+    if let Err(e) = result {
+        app.status(e);
+        return;
+    }
+    // A recording that started after the make keeps both commands in the journal and records Cancel's Undo as it
+    // records Edit > Undo.
+    if recorded_after(app, &make) {
+        return;
+    }
+    // Remove both commands and the redo entry. The history check above identifies the make. Undo gives it a fresh
+    // serial, so look for a new redo tip.
+    if make_is_last
+        && app.session.journal.len() == undo_at + 1
+        && app.session.take_back_journaled(undo_at, "edit.undo").is_some()
+        && app.session.take_back_journaled(make.journal.start, &make.command).is_some()
+    {
+        recount_recording(app);
+        if let Some(st) = app.session.active_mut().filter(|st| st.uid == uid)
+            && st.history.redo.last().is_some_and(|entry| entry.serial() != step.1)
+        {
+            st.history.redo.pop();
+        }
     }
 }
 
+/// Whether the document the dialog opened on (`__doc`, or the active one for a dialog that previews) is the active
+/// one. True for a dialog of neither kind.
 fn on_document(app: &VectorcraftApp, open: &Open) -> bool {
-    open.doc.is_none_or(|(uid, _)| app.session.active().is_some_and(|st| st.uid == uid))
+    open.reverts_of.is_none_or(|(uid, _)| app.session.active().is_some_and(|st| st.uid == uid))
 }
 
 /// Whether the active document is the one the dialog opened on (`__doc`, or the active one for a dialog that
@@ -262,9 +598,49 @@ fn reverted(app: &VectorcraftApp, open: &Open) -> bool {
     open.reverts_of.is_some_and(|(uid, reverts)| app.session.active().is_some_and(|st| st.uid == uid && st.reverts != reverts))
 }
 
+/// Has an Undo, Redo or canceled edit restored history since Repeat Options or a Repeater geometry save dialog
+/// opened, or has a rollback (a canceled interaction or a failed batch, for example) put back an older document since
+/// a geometry save dialog opened? The same IDs may name different objects after either change.
+fn history_restored(app: &VectorcraftApp, open: &Open) -> bool {
+    app.session.active().is_some_and(|st| {
+        open.history_restores.is_some_and(|count| st.history_restores != count) || open.rollbacks.is_some_and(|count| st.rollbacks != count)
+    })
+}
+
+fn repeat_targets_refusal() -> &'static str {
+    tl!("The selected repeats changed. Reopen this dialog to continue.")
+}
+
+/// The repeats Repeat Options edits, each with its kind.
+type RepeatTargets = Vec<(NodeId, std::mem::Discriminant<RepeatKind>)>;
+
+/// The selected repeats and their kinds in ID order, so changing selection order keeps the same targets. `None` when no
+/// repeat is selected or one of them is a Repeater, which Repeat Options cannot edit.
+fn repeat_targets(app: &VectorcraftApp) -> Option<RepeatTargets> {
+    let doc = &app.session.active()?.doc;
+    let mut targets = Vec::new();
+    for id in vectorcraft_engine::cmd::selected_repeats(&app.session) {
+        match &doc.node(id)?.kind {
+            NodeKind::Repeat(spec) if !matches!(spec.kind, RepeatKind::Repeater(_)) => targets.push((id, std::mem::discriminant(&spec.kind))),
+            _ => return None,
+        }
+    }
+    targets.sort_unstable_by_key(|(id, _)| id.0);
+    (!targets.is_empty()).then_some(targets)
+}
+
+fn repeat_targets_changed(app: &VectorcraftApp, open: &Open) -> bool {
+    open.repeat_targets.as_ref().is_some_and(|opening| repeat_targets(app).as_ref() != Some(opening))
+}
+
 /// The rows of `command`'s dialog: one per value it opens with that the command takes, in `order(command)` first and
-/// the rest by name, Area Type Options' Text Flow last.
+/// the rest by name, Area Type Options' Text Flow last. The rows of `pairs(command)` share a line.
 fn command_params(command: &str, opening: &Map<String, Value>, setting: Setting) -> Vec<Param> {
+    form::paired(command_rows(command, opening, setting), pairs(command))
+}
+
+/// The rows of [`command_params`], one to a line.
+fn command_rows(command: &str, opening: &Map<String, Value>, setting: Setting) -> Vec<Param> {
     let order = order(command);
     let rank = |k: &str| order.iter().position(|o| *o == k).unwrap_or(order.len());
     let flow = |k: &str| command == "text.areaOptions" && k == "flow";
@@ -273,17 +649,322 @@ fn command_params(command: &str, opening: &Map<String, Value>, setting: Setting)
     keys.into_iter().filter_map(|key| row(command, key, opening.get(key)?, setting)).collect()
 }
 
+/// The rows of the dialog that playback shows for a recorded step of `command` with `params`: one for each switch,
+/// number, color, listed choice and text in them, a distance in the unit [`step_units`] gives. A param that names an
+/// object, a place in the document or the order ([`STEP_REFERENCES`]) and a word of the command's own have none, and
+/// stay as recorded.
+pub(super) fn step_rows(command: &str, params: &Map<String, Value>, setting: Setting) -> Vec<Param> {
+    let mut rows = command_rows(command, params, setting);
+    rows.retain(|row| match params.get(&row.key) {
+        Some(Value::Bool(_) | Value::Number(_)) => !STEP_REFERENCES.contains(&row.key.as_str()) || is_step_value(command, &row.key),
+        Some(Value::String(text)) => {
+            (is_step_text(command, &row.key) && !is_step_value(command, &row.key))
+                || (is_hex_rgb(text) && is_color_param(command, &row.key))
+                || choices(command, &row.key).is_some()
+                || is_text_flow(command, &row.key)
+                || rasterize_color_models(command, &row.key, setting.cmyk).is_some()
+        }
+        // A color recorded as its components.
+        Some(Value::Array(_) | Value::Object(_)) => matches!(row.kind, ParamKind::Color { .. }),
+        _ => false,
+    });
+    let units_of = |key: &str| step_units(command, key, params, setting).filter(|_| params.get(key).is_some_and(Value::is_number));
+    let in_units = |mut row: Param| {
+        // Blend Options' `value` is a count of steps, except as a distance between them.
+        let blend_steps = command == "object.blend.options" && row.key == "value" && units_of("value").is_none();
+        let counts = blend_steps || STEP_COUNTS.contains(&row.key.as_str());
+        if let Some(count) = params.get(&row.key).and_then(form::whole_number).filter(|_| counts) {
+            row.kind = ParamKind::int(None, None, count);
+            return row;
+        }
+        // A step records 45 for 45.0, and the person can type a fraction in its place.
+        if let ParamKind::Number { decimals, .. } = &mut row.kind {
+            *decimals = (*decimals).max(3);
+        }
+        match units_of(&row.key) {
+            Some(units) => row.length(units),
+            None => row,
+        }
+    };
+    form::paired(rows.into_iter().map(in_units).collect(), pairs(command))
+}
+
+/// Whether `key` of `command` holds a color. A symbol, a swatch or a style can be named `#abcdef` too, and that text is
+/// its name, as is the new name of a graph design or a width profile. The value of an object's tag is no color either.
+fn is_color_param(command: &str, key: &str) -> bool {
+    match command {
+        "graph.design" | "stroke.widthProfile.rename" if key == "to" => return false,
+        "object.tag.add" | "object.tag.set" if key == "value" => return false,
+        _ => {}
+    }
+    key == "color"
+        || key.ends_with("Color")
+        || matches!(key, "fill" | "stroke" | "hex" | "background" | "matte" | "against" | "source" | "from" | "to" | "value")
+}
+
+/// Whether `key` of `command` holds text a person writes: one of [`STEP_TEXTS`], or the word that Check Spelling's
+/// Change All puts in place of each word.
+fn is_step_text(command: &str, key: &str) -> bool {
+    STEP_TEXTS.contains(&key) || (command == "text.spelling.change" && key == "to")
+}
+
+/// The components of the display color `picked` for the param `key`, which holds the color `recorded` as its components.
+/// A `color` keeps the recorded color model. An export's background or matte becomes RGB in the working space. `None` for
+/// a color that was recorded as text.
+pub(super) fn picked_components(key: &str, recorded: &Value, picked: [f32; 3]) -> Option<Value> {
+    let recorded = Some(recorded).filter(|color| !color.is_string()).and_then(vectorcraft_engine::cmd::color_value)?;
+    let color = if key == "color" { recorded.changed_to(picked) } else { vectorcraft_color::Color::from_display_rgb(picked) };
+    Some(crate::panels::color_json(&color))
+}
+
+/// The units of distance `key` of a recorded step of `command` with `params`, for the distances that [`lengths`] does
+/// not list: no menu item opens this dialog on them. Each is in the unit that the command's own dialog or panel shows
+/// it in. The place and size of what a step draws, moves or spaces are in the General unit, a stroke's weight in the
+/// Stroke unit, and a type size, leading and baseline shift in the Type unit.
+fn step_units(command: &str, key: &str, params: &Map<String, Value>, setting: Setting) -> Option<LengthUnits> {
+    let general: &[&str] = match command {
+        "shape.rectangle" | "shape.ellipse" | "shape.rectangularGrid" | "shape.polarGrid" => &["x", "y", "width", "height", "radius"],
+        "shape.polygon" | "shape.star" | "shape.spiral" => &["cx", "cy", "radius", "radius1", "radius2", "edgeLength"],
+        "shape.line" | "shape.arc" => &["x1", "y1", "x2", "y2", "x", "y", "lengthX", "lengthY"],
+        "shape.flare" => &["cx", "cy", "x2", "y2"],
+        "shape.editFlare" => &["cx", "cy", "x2", "y2", "diameter", "pathLength"],
+        "pattern.options" => &["width", "height", "hSpacing", "vSpacing"],
+        "object.move" | "edit.duplicate" | "artboard.move" | "path.moveAnchors" | "path.moveHandles" => &["dx", "dy"],
+        "object.slice.move" | "object.slice.duplicate" | "text.touchType" | "text.reshapeArea" => &["dx", "dy"],
+        "edit.paste" | "edit.pasteWithoutFormatting" | "symbol.duplicateLinked" => &["dx", "dy"],
+        "path.reshapeSegment" | "object.mesh.movePoint" | "object.mesh.movePoints" => &["dx", "dy"],
+        "object.slice.create" | "object.slice.setRect" => &["x", "y", "width", "height"],
+        "guide.add" | "guide.move" => &["pos", "dx", "dy"],
+        "guide.grid" => &["columnWidth", "columnGutter", "rowHeight", "rowGutter", "marginTop", "marginLeft", "marginBottom", "marginRight"],
+        "object.setBounds" | "artboard.new" | "artboard.setProps" | "addon.arrange.size" => &["x", "y", "width", "height"],
+        // Absolute scales are the size each object becomes.
+        "object.transformEach" if params.get("relative").and_then(Value::as_bool) == Some(false) => &["moveH", "moveV", "scaleH", "scaleV"],
+        "object.transformEach" => &["moveH", "moveV"],
+        "object.stepAndRepeat" => &["margin", "gap", "gapX", "gapY"],
+        "addon.arrange.grid" | "addon.arrange.offset" => &["gap", "gapX", "gapY"],
+        "object.path.splitIntoGrid" => &["gutter", "rowGutter", "columnGutter", "totalWidth", "totalHeight", "width", "height"],
+        "object.slice.divide" => &["rowHeight", "columnWidth"],
+        "object.createTrimMarks" => &["offset", "length", "bleed"],
+        "object.objectsOnPath.options" => &["spacing", "start"],
+        "object.setLength" => &["length"],
+        "object.setLiveShape" => &["radius", "polygonRadius", "sideLength", "lineLength"],
+        "object.distribute"
+        | "object.distributeSpacing"
+        | "object.pushTogether"
+        | "artboard.distribute"
+        | "artboard.distributeSpacing"
+        | "artboard.rearrange" => &["spacing"],
+        "object.path.offsetPath" | "object.textWrap.make" | "addon.arrange.artboardGuides" => &["offset"],
+        "object.path.simplify" => &["tolerance"],
+        "object.rasterize" | "document.rasterEffectsSettings" => &["addAround"],
+        "text.setFormat" => &["leftIndent", "rightIndent", "firstLineIndent", "leftIndentPosition", "firstLinePosition", "spaceBefore", "spaceAfter"],
+        "object.repeat.radial" => &["radius"],
+        "object.repeat.grid" => &["hSpacing", "vSpacing"],
+        "object.repeat.mirror" => &["offset"],
+        // `value` is a count of steps with the other spacings.
+        "object.blend.options" if params.get("spacing").and_then(Value::as_str) == Some("distance") => &["distance", "value"],
+        "object.blend.make" | "object.blend.options" => &["distance"],
+        "shapeBuilder.merge" | "shapeBuilder.copyRegion" => &["gap"],
+        "path.eraseSegments" => &["width"],
+        "path.smoothRegion" => &["radius"],
+        "perspective.grid.set" => &["leftOffset", "rightOffset", "groundOffset"],
+        "text.create" => &["x", "y", "width", "height"],
+        "graph.create" | "symbol.place" | "symbol.placeFromDocument" | "object.mesh.slidePoint" | "threeD.mapArt" => &["x", "y"],
+        // With Resize Using Percentages, the size is a percentage of the image's.
+        "object.createObjectMosaic" if params.get("percentages").and_then(Value::as_bool) == Some(true) => &["spacingX", "spacingY"],
+        "object.createObjectMosaic" => &["width", "height", "spacingX", "spacingY"],
+        "object.repeater.make" | "object.repeater.options" => &["extentW", "extentH", "spaceX", "spaceY"],
+        "file.new" => &["width", "height", "spacing", "bleed"],
+        "document.setup" => &["bleed"],
+        "dimension.create" | "dimension.update" => &["offset"],
+        "perspective.plane.move" => &["offset", "by"],
+        "perspective.transform" => &["depth"],
+        "path.quickPenLength" => &["length"],
+        "shape.circleThroughPoints" => &["diameter", "radius"],
+        "type.dynamicText" => &["lineGap"],
+        "addon.arrange.markBounds" => &["length"],
+        "addon.cleanup.rejoin" => &["gap"],
+        "addon.color.screenMarks" => &["size", "inset"],
+        "addon.color.swatchLegend" => &["size", "gap", "x", "y"],
+        "addon.contour.set" => &["offset"],
+        "addon.pathtools.bridge" | "addon.pathtools.commonTangents" => &["gap", "reach"],
+        "addon.pathtools.cornerSet" | "addon.pathtools.tangentCircle" | "addon.shapes.configure" => &["radius"],
+        "addon.pathtools.divideDashes" => &["dash", "gap"],
+        "addon.pathtools.extend" => &["length"],
+        "addon.pathtools.setAnchor" => &["x", "y", "inLength", "outLength"],
+        "addon.pathtools.shape.create" | "addon.pathtools.shape.set" => &["width", "height", "radius"],
+        "addon.pen.reshape" => &["dx", "dy"],
+        "addon.shapes.rectangle" | "addon.shapes.ellipse" | "addon.shapes.box3d" => &["x", "y", "width", "height", "radius"],
+        "addon.shapes.polygon" | "addon.shapes.star" | "addon.shapes.spiral" => &["cx", "cy", "radius", "radius1", "radius2"],
+        "addon.type.fontSheet" => &["gap", "margin"],
+        _ => &[],
+    };
+    match key {
+        _ if general.contains(&key) => Some(setting.units),
+        "weight" if matches!(command, "stroke.set" | "appearance.setItem" | "object.createTrimMarks") => Some(setting.stroke_units),
+        "weight" if matches!(command, "appearance.setNewArt" | "addon.color.screenMarks") => Some(setting.stroke_units),
+        "dashOffset" if matches!(command, "stroke.set" | "appearance.setItem" | "appearance.setNewArt") => Some(setting.stroke_units),
+        "strokeWidth" if matches!(command, "text.setStyle" | "text.setRangeStyle") => Some(setting.stroke_units),
+        "left" | "right" | "outLeft" | "outRight" if command == "stroke.widthPoint.set" => Some(setting.stroke_units),
+        "width" if command == "livePaint.strokeEdge" => Some(setting.stroke_units),
+        "lineWidth" if command == "graph.setType" => Some(setting.stroke_units),
+        "weightTolerance" if command == "magicWand.set" => Some(setting.stroke_units),
+        "hyphenationZone" if command == "text.setFormat" => Some(setting.units),
+        "size" | "leading" | "baselineShift" | "warichuGap" | "tcyUpDown" | "tcyLeftRight"
+            if matches!(command, "text.create" | "text.createInPath" | "text.setStyle" | "text.setRangeStyle" | "text.setFormat") =>
+        {
+            Some(setting.type_units)
+        }
+        "textSize" if command == "addon.color.screenMarks" => Some(setting.type_units),
+        _ => None,
+    }
+}
+
+/// Whether `key` is a value of `command` though [`STEP_REFERENCES`] or [`STEP_TEXTS`] lists its name: the first, step
+/// and last number of a sequence, a place along a path, the densities of a symbol set, Expand's Object switch, and the
+/// word that says what a sequence replaces.
+fn is_step_value(command: &str, key: &str) -> bool {
+    match command {
+        "object.expand" => key == "object",
+        "symbol.setDensity" => matches!(key, "from" | "to"),
+        "addon.type.numbers" => matches!(key, "start" | "step" | "end" | "replace"),
+        "addon.type.textTweaker" => matches!(key, "from" | "to"),
+        "type.pathOptions" => matches!(key, "start" | "end"),
+        "stroke.widthProfile.setStart" | "object.objectsOnPath.options" => key == "start",
+        _ => false,
+    }
+}
+
+/// Whether `key` is Area Type Options' Text Flow, whose two choices are radio buttons.
+fn is_text_flow(command: &str, key: &str) -> bool {
+    command == "text.areaOptions" && key == "flow"
+}
+
+/// The params of a recorded step that say which object, item or place it acts on ([`step_rows`]).
+const STEP_REFERENCES: &[&str] = &[
+    "action",
+    "activeArtboard",
+    "after",
+    "aligned",
+    "anchor",
+    "artboard",
+    "asset",
+    "at",
+    "before",
+    "beside",
+    "boundary",
+    "byte",
+    "caret",
+    "child",
+    "contour",
+    "cutId",
+    "doc",
+    "effect",
+    "end",
+    "from",
+    "fromItem",
+    "gid",
+    "glyph",
+    "graphic",
+    "group",
+    "guide",
+    "id",
+    "image",
+    "imageId",
+    "index",
+    "item",
+    "job",
+    "layer",
+    "line",
+    "matchedArt",
+    "member",
+    "neighbor",
+    "node",
+    "object",
+    "onLayer",
+    "outIndex",
+    "page",
+    "palette",
+    "parent",
+    "path",
+    "revision",
+    "row",
+    "segment",
+    "set",
+    "slice",
+    "source",
+    "sourceDocument",
+    "start",
+    "step",
+    "stop",
+    "subpath",
+    "tag",
+    "target",
+    "templateId",
+    "to",
+    "toItem",
+    "typePath",
+    "typeSelection",
+    "uid",
+    "version",
+];
+
+/// The params that count things ([`step_rows`]): their fields take whole numbers only.
+const STEP_COUNTS: &[&str] = &[
+    "cols",
+    "columns",
+    "concentric",
+    "copies",
+    "count",
+    "fixedSegments",
+    "hyphenLimit",
+    "instances",
+    "points",
+    "radial",
+    "rays",
+    "repeats",
+    "rings",
+    "rows",
+    "seed",
+    "segments",
+    "sides",
+    "steps",
+    "tickMarks",
+    "ticks",
+    "warichuCharsAfter",
+    "warichuCharsBefore",
+    "warichuLines",
+];
+
+/// The params that hold text a person writes ([`step_rows`]).
+const STEP_TEXTS: &[&str] = &["find", "message", "note", "replace", "text", "title"];
+
+/// The names of the rows of `command`'s dialog opened on `opening` (a menu item's own values), in their order, for a
+/// search: each as [`row_name`] gives it.
+pub(crate) fn row_names(app: &VectorcraftApp, lang: Lang, command: &str, opening: &Map<String, Value>) -> Vec<(String, String)> {
+    command_params(command, opening, Setting::of(app)).iter().map(|row| row_name(lang, command, &row.key)).collect()
+}
+
+/// The label of the row of parameter `key` in English and in `lang`.
+pub(crate) fn row_name(lang: Lang, command: &str, key: &str) -> (String, String) {
+    let english = if command == "text.areaOptions" && key == "flow" {
+        tl_later!("Text Flow").to_string()
+    } else {
+        form::humanize(key).trim_end_matches(':').to_string()
+    };
+    let shown = crate::i18n::tr(lang, &english).to_string();
+    (english, shown)
+}
+
 /// The row of parameter `key` that opens with `value`; none for a value no row edits.
 fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Param> {
-    let label = if command == "text.areaOptions" && key == "flow" {
-        tl!("Text Flow").to_string()
-    } else {
-        let humanized = form::humanize(key);
-        tl!(humanized.trim_end_matches(':')).to_string()
-    };
+    let (_, label) = row_name(crate::i18n::current(), command, key);
     if let Some(options) = rasterize_color_models(command, key, setting.cmyk).or_else(|| choices(command, key)) {
         let options = options.iter().map(|(l, v)| ((*v).to_string(), Label::from(form::choice_label(l)))).collect();
-        return Some(Param::new(key, label, ParamKind::choice(options, value.as_str().map(str::to_string))));
+        let param = Param::new(key, label, ParamKind::choice(options, value.as_str().map(str::to_string)));
+        // Custom names the switches in use and is no preset to apply.
+        let presets = command == crate::menus::snapping_presets::COMMAND;
+        return Some(if presets { param.disabled_options([crate::menus::snapping_presets::CUSTOM.0]) } else { param });
     }
     if command == "text.areaOptions" && key == "flow" {
         let options =
@@ -293,10 +974,15 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
     Some(match value {
         Value::Bool(on) => Param::new(key, label, ParamKind::bool(*on)),
         Value::Number(n) => {
+            if let (Some(most), Some(count)) = (most_rows(command, key), n.as_i64()) {
+                return Some(Param::new(key, label, ParamKind::int(Some(1), Some(most), count)));
+            }
             let whole = n.is_i64() || n.is_u64();
             let range = number_range(command, key);
-            // A ranged number (a fold angle) is shown to every place it keeps.
+            // A ranged number (a fold angle) is shown to every place it keeps. A rotation step takes three places, as in
+            // the Preferences window.
             let decimals = match range {
+                Some(_) if crate::menus::smart_guides::step(command).is_some() => 3,
                 Some(_) => u32::try_from(crate::addons::packaging::angle_places(n.as_f64())).unwrap_or(u32::MAX),
                 None if whole => 0,
                 None => 3,
@@ -311,25 +997,31 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
                     param = param.bounds(Some(*range.start()), Some(*range.end()));
                 }
             }
+            if (command, key) == ("text.areaOptions", "fitMinPercent") {
+                param = param.bounds(Some(vectorcraft_doc::AreaFit::MIN_PERCENT), Some(100.0));
+            }
             if key == "ppi" {
                 param = param.unit(UnitKind::PixelsPerInch);
             }
             param
         }
-        Value::String(s) => match hex_rgb(s) {
-            Some(rgb) => Param::new(key, label, ParamKind::color(Some(rgb))),
-            None if s.contains('\n') => Param::new(key, label, ParamKind::text(s.clone())).multiline(4),
-            None => Param::new(key, label, ParamKind::text(s.clone())),
-        },
+        // Text that reads as a color is still text.
+        Value::String(s) if is_hex_rgb(s) && !is_step_text(command, key) => {
+            Param::new(key, label, ParamKind::color(color_form(command).shown(value)))
+        }
+        Value::String(s) if s.contains('\n') => Param::new(key, label, ParamKind::text(s.clone())).multiline(4),
+        Value::String(s) => Param::new(key, label, ParamKind::text(s.clone())),
+        // A color as its components.
+        Value::Array(_) | Value::Object(_) if matches!(key, "color" | "background" | "matte") => {
+            Param::new(key, label, ParamKind::color(Some(color_form(command).shown(value)?)))
+        }
         _ => return None,
     })
 }
 
-/// `#rrggbb` as colour components.
-fn hex_rgb(s: &str) -> Option<[f32; 3]> {
-    let hex = s.strip_prefix('#').filter(|h| h.len() == 6)?;
-    let channel = |at: usize| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok().map(|v| f32::from(v) / 255.0);
-    Some([channel(0)?, channel(2)?, channel(4)?])
+/// Whether `s` is `#rrggbb`.
+fn is_hex_rgb(s: &str) -> bool {
+    s.strip_prefix('#').is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// The dialog's heading in the UI language.
@@ -340,7 +1032,7 @@ fn heading_label(label: &str) -> String {
 /// `label` as a heading in `lang`. A menu item opens the dialog with its label less the "…", so
 /// the menu item's row (the label with "…") is looked up first, without its "…", and then the
 /// plain row, as the effect dialog's heading is (`effect.rs`, `heading_label`).
-fn heading_in(lang: crate::i18n::Lang, label: &str) -> String {
+pub(crate) fn heading_in(lang: crate::i18n::Lang, label: &str) -> String {
     use crate::i18n::{has, tr};
     let dotted = format!("{label}…");
     if has(lang, &dotted) {
@@ -349,42 +1041,77 @@ fn heading_in(lang: crate::i18n::Lang, label: &str) -> String {
     tr(lang, label).to_string()
 }
 
-/// Does this dialog show a Preview checkbox? Grid Repeat Options does: the public page for the
-/// grid options lists one, and the radial and mirror pages do not. Type on a Path Options does
-/// too (#5360), as public tutorials of the dialog show, and Type Tools › Release Type on a Path
+/// Does this dialog show a Preview checkbox? Repeat Options is decided by its target
+/// ([`first_selected_previews`]). Type on a Path Options does (#5360), as public tutorials of the
+/// dialog show, and Type Tools › Release Type on a Path
 /// works the same way (#5532), and so do Image Tools › Remove Background and Color Mask and
 /// Cutting Tools › Weed Box and Lines, Banner Hems and Grommets and Nest Shapes, and Path
 /// Precision Tools' bounding shapes (Add Bounding Rectangle… and Add Bounding Circle…). (Cancel rolls a preview back whichever dialog started it.)
-fn previews(command: &str, opening: &Map<String, Value>) -> bool {
-    match command {
-        "object.repeat.options" => opening.contains_key("gridType"),
+fn previews(command: &str) -> bool {
+    matches!(
+        command,
         "type.pathOptions"
-        | crate::addons::typetools::RELEASE
-        | crate::addons::image::REMOVE_BACKGROUND
-        | crate::addons::image::COLOR_MASK
-        | crate::addons::cutting::WEED
-        | crate::addons::cutting::BANNER
-        | crate::addons::cutting::NEST
-        | crate::addons::pathtools::BOUNDING_RECTANGLE
-        | crate::addons::pathtools::CENTERLINE
-        | crate::addons::pathtools::BOUNDING_CIRCLE => true,
-        _ => false,
+            | crate::addons::typetools::RELEASE
+            | crate::addons::image::REMOVE_BACKGROUND
+            | crate::addons::image::COLOR_MASK
+            | crate::addons::cutting::WEED
+            | crate::addons::cutting::BANNER
+            | crate::addons::cutting::NEST
+            | crate::addons::pathtools::BOUNDING_RECTANGLE
+            | crate::addons::pathtools::CENTERLINE
+            | crate::addons::pathtools::BOUNDING_CIRCLE
+    )
+}
+
+/// Does Repeat Options preview, whichever fields the dialog opened with? The first selected repeat decides, as it
+/// decides the dialog's fields ([`crate::panels::pattern_options::repeat_fields`]). A Grid, Radial or Mirror repeat
+/// does. The public page for the grid options lists a Preview checkbox; the one for radial and mirror repeats is
+/// VectorCraft's own. A Repeater does not: it has a dialog of its own (`repeater_options`).
+fn first_selected_previews(app: &VectorcraftApp) -> bool {
+    let first = vectorcraft_engine::cmd::selected_repeats(&app.session).first().copied();
+    let Some(NodeKind::Repeat(spec)) = first.and_then(|id| app.session.active()?.doc.node(id)).map(|node| &node.kind) else { return false };
+    match spec.kind {
+        RepeatKind::Grid { .. } | RepeatKind::Radial { .. } | RepeatKind::Mirror { .. } => true,
+        RepeatKind::Repeater(_) => false,
+    }
+}
+
+/// The values of the dialog's rows in `fields`, as its command takes them.
+fn row_values(app: &VectorcraftApp, open: &Open, fields: &DialogFields) -> Map<String, Value> {
+    let rows = command_params(&open.command, &open.opening, Setting::of(app));
+    let mut values = form::json_in(color_form(&open.command), &rows, fields);
+    open.recorded.restore(&mut values, fields);
+    values
+}
+
+/// The form in which `command` takes the colors of its rows, which open on `#rrggbb` text. Remove Background and Color
+/// Mask compare them with the numbers of an image's pixels, which are sRGB in an image without a profile.
+pub(super) fn color_form(command: &str) -> ColorForm {
+    match command {
+        crate::addons::image::REMOVE_BACKGROUND | crate::addons::image::COLOR_MASK => ColorForm::DisplayText,
+        _ => ColorForm::WorkingText,
     }
 }
 
 /// The parameters the command runs with: the dialog's values and the fixed ones.
-fn call(command: &str, fixed: &Map<String, Value>, linked: Option<f64>, mut params: Map<String, Value>) -> Value {
-    params.extend(fixed.clone());
+fn call(open: &Open, mut params: Map<String, Value>) -> Value {
+    // Keep each object's spacing when the field still shows an out-of-range opening value.
+    if let Some(spacing) = open.selected_spacing
+        && params.get("spacing").and_then(Value::as_f64) == Some(spacing)
+    {
+        params.remove("spacing");
+    }
+    params.extend(open.fixed.clone());
     // Area Type Options: a Row Gutter left as it opened, on rows without a gutter of their own,
     // isn't sent, so the rows take the Gutter.
-    if let Some(linked) = linked
+    if let Some(linked) = open.linked
         && params.get("rowGutter").and_then(Value::as_f64) == Some(linked)
     {
         params.remove("rowGutter");
     }
     // Weed Box and Lines: a Spacing of 0, or none, leaves the Count in use; any other Spacing is
     // sent instead of the Count, so the command refuses one below 0.
-    if command == crate::addons::cutting::WEED {
+    if open.command == crate::addons::cutting::WEED {
         let zero = |s: &Value| match s {
             Value::Null => true,
             Value::String(t) => vectorcraft_doc::Unit::Points.parse(t).or_else(|| t.trim().parse().ok()) == Some(0.0),
@@ -397,7 +1124,7 @@ fn call(command: &str, fixed: &Map<String, Value>, linked: Option<f64>, mut para
 }
 
 /// Does `command` take parameter `key` (its params description names it)?
-fn takes(command: &str, key: &str) -> bool {
+pub(crate) fn takes(command: &str, key: &str) -> bool {
     // An app command (Rotate View) is checked against its own params doc.
     let params = vectorcraft_engine::find_command(command)
         .map(|c| c.params)
@@ -428,6 +1155,15 @@ fn lengths(command: &str) -> &'static [&'static str] {
     }
 }
 
+/// The most rows or columns the count `key` of `command` takes (at least 1). `None` for any other parameter.
+fn most_rows(command: &str, key: &str) -> Option<i64> {
+    match (command, key) {
+        ("object.repeat.grid" | "object.repeat.options", "rows" | "cols") => Some(500),
+        ("text.areaOptions", "rows" | "columns") => i64::try_from(vectorcraft_doc::AreaOptions::MAX_ROWS_COLUMNS).ok(),
+        _ => None,
+    }
+}
+
 /// The range (points) of a distance parameter of the commands this dialog edits, where the
 /// command has one: the field refuses a distance typed outside it.
 pub(crate) fn length_range(command: &str, key: &str) -> Option<std::ops::RangeInclusive<f64>> {
@@ -435,10 +1171,15 @@ pub(crate) fn length_range(command: &str, key: &str) -> Option<std::ops::RangeIn
         (crate::addons::pathtools::CENTERLINE, "tolerance") => Some(0.01..=10.0),
         (crate::addons::pathtools::CENTERLINE, "minimumBranchLength") => Some(0.0..=1_000_000.0),
         ("object.textWrap.options", "offset") => Some(vectorcraft_engine::TEXT_WRAP_OFFSET_RANGE),
+        ("text.areaOptions", "width" | "height") => Some(1.0..=100_000.0),
+        ("text.areaOptions", "gutter" | "rowGutter" | "inset" | "firstBaselineMin") => Some(0.0..=10_000.0),
+        // The largest is the size of an infinite canvas. The command refuses a graph that reaches past
+        // the edge of the document's own canvas.
+        ("graph.create", "width" | "height") => Some(1.0..=2.0 * vectorcraft_doc::MAX_COORD_INFINITE),
         // The bounding shapes take an offset of 0 or more, and the command refuses one that takes
-        // the shape past the canvas edge.
+        // the shape past the edge of the document's canvas (an infinite one is the largest).
         (crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE, "offset") => {
-            Some(0.0..=vectorcraft_engine::MAX_COORD)
+            Some(0.0..=vectorcraft_doc::MAX_COORD_INFINITE)
         }
         ("object.path.cleanUp", "sliverWidth") | ("select.object.hairlineSlivers", "width") => Some(vectorcraft_engine::HAIRLINE_SLIVER_WIDTH_RANGE),
         _ => None,
@@ -450,6 +1191,7 @@ pub(crate) fn length_range(command: &str, key: &str) -> Option<std::ops::RangeIn
 fn number_range(command: &str, key: &str) -> Option<std::ops::RangeInclusive<f64>> {
     match (command, key) {
         (crate::addons::packaging::SET_FOLD_ANGLE, "angle") => Some(crate::addons::packaging::FOLD_ANGLES),
+        (command, "angle") if crate::menus::smart_guides::step(command).is_some() => Some(vectorcraft_tools::rotation_step::RANGE),
         _ => None,
     }
 }
@@ -475,6 +1217,27 @@ fn order(command: &str) -> &'static [&'static str] {
         crate::addons::packaging::SET_ROLE_SWATCH => &["role", "swatch"],
         crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE => &["offset", "each"],
         "object.path.cleanUp" => &["strayPoints", "unpaintedObjects", "emptyTextPaths", "hairlineSlivers", "sliverWidth"],
+        crate::addons::typetools::COMMAND => &["attribute", "from", "to"],
+        crate::addons::typetools::numbers::COMMAND => &["start", "step"],
+        "object.mesh.create" => &["rows", "cols", "appearance", "highlight"],
+        "edit.colors.overprintBlack" => &["remove", "percentage", "fill", "stroke", "includeCmyBlacks", "includeSpotBlacks"],
+        _ => &[],
+    }
+}
+
+/// The parameters of the commands this dialog edits that share a line ([`form::paired`]), each after the other in
+/// [`order`].
+fn pairs(command: &str) -> &'static [(&'static str, &'static str)] {
+    match command {
+        crate::addons::cutting::WEED => &[("count", "spacing"), ("gap", "weight")],
+        crate::addons::cutting::BANNER => &[("top", "right"), ("bottom", "left"), ("spacing", "grommetInset"), ("diameter", "weight")],
+        crate::addons::cutting::NEST => &[("width", "height"), ("margin", "spacing")],
+        crate::addons::cutting::BRIDGES => &[("width", "count")],
+        // The steps recorded from Text Tweaker and Make Numbers Sequence, as in the dialogs of their own.
+        crate::addons::typetools::COMMAND => &[("from", "to")],
+        crate::addons::typetools::numbers::COMMAND => &[("start", "step")],
+        "object.mesh.create" => &[("rows", "cols")],
+        "addon.color.printFixes" | "edit.colors.overprintBlack" => &[("fill", "stroke")],
         _ => &[],
     }
 }
@@ -497,6 +1260,8 @@ fn choices(command: &str, key: &str) -> Option<form::Choices> {
         ("object.rasterize", "background") => Some(RASTERIZE_BACKGROUNDS),
         ("object.mesh.create", "appearance") => Some(MESH_APPEARANCES),
         ("object.repeat.options", "gridType") => Some(REPEAT_GRID_TYPES),
+        (crate::menus::smart_guides::ANGLES, "angles") => Some(crate::menus::smart_guides::ANGLE_SETS),
+        (crate::menus::snapping_presets::COMMAND, "preset") => Some(crate::menus::snapping_presets::CHOICES),
         _ => None,
     }
 }
@@ -557,173 +1322,45 @@ const VERTICAL_ALIGN: form::Choices = &[("Top", "top"), ("Center", "center"), ("
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use vectorcraft_doc::{NodeKind, TextFlow, VerticalAlign};
+    use vectorcraft_doc::NodeKind;
     use vectorcraft_engine::Session;
 
     use super::*;
     use crate::i18n::LangExt as _;
 
-    /// An app with a window context, so a dialog can open.
-    fn windowed() -> VectorcraftApp {
-        crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()))
-    }
+    include!("../tests/support/dialogs/command/tests.rs");
 
-    fn id_of(app: &VectorcraftApp) -> DialogId {
-        app.command_dialog.open.as_ref().expect("a command dialog is open").id
-    }
-
-    /// One frame's pump, twice: the pump of this dialog and then the host's drain of its answers.
-    fn pump(app: &mut VectorcraftApp) {
-        let ctx = app.ui_ctx.clone().unwrap();
-        for _ in 0..2 {
-            crate::dialogs::host::pump(app, &ctx);
-        }
-    }
-
-    /// Sets `field` as automation does and runs a frame.
-    fn set(app: &mut VectorcraftApp, field: &str, value: Value) {
-        let (ctx, id) = (app.ui_ctx.clone().unwrap(), id_of(app));
-        app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, id, field, value)).unwrap();
-        pump(app);
-    }
-
-    fn answer_ok(app: &mut VectorcraftApp) {
-        let (ctx, id) = (app.ui_ctx.clone().unwrap(), id_of(app));
-        app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, id));
-        pump(app);
-    }
-
-    fn answer_cancel(app: &mut VectorcraftApp) {
-        let (ctx, id) = (app.ui_ctx.clone().unwrap(), id_of(app));
-        app.dialogs().unwrap().with(|h| h.cancel_by_id(&ctx, id));
-        pump(app);
-    }
-
-    /// The text area of node `$id`.
-    macro_rules! area {
-        ($app:expr, $id:expr) => {
-            match &$app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId($id)).unwrap().kind {
-                NodeKind::Text(t) => &t.area,
-                _ => panic!("text"),
-            }
-        };
-    }
-
-    /// A window app with the object `command` edits selected → the object's id.
-    fn prepared(command: &str) -> (VectorcraftApp, u64) {
-        let mut app = windowed();
-        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-        let rect = json!({"x": 10, "y": 10, "width": 20, "height": 20});
-        let id = match command {
-            "text.areaOptions" => app.run("text.create", json!({"x": 20, "y": 20, "text": "Hello", "area": {"width": 200, "height": 200}})),
-            "object.rasterize" => {
-                let id = app.run("shape.ellipse", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
-                app.run("paint.setFill", json!({"color": "#ff0000", "ids": [id]})).unwrap();
-                Ok(json!({ "id": id }))
-            }
-            "object.repeat.options" => {
-                let id = app.run("shape.rectangle", rect).unwrap()["id"].as_u64().unwrap();
-                app.run("object.repeat.grid", json!({"ids": [id], "rows": 2, "cols": 2})).unwrap();
-                Ok(json!({ "id": id }))
-            }
-            _ => app.run("shape.rectangle", rect),
-        }
-        .unwrap()["id"]
-            .as_u64()
-            .unwrap();
-        app.run("select.set", json!({"ids": [id]})).unwrap();
-        (app, id)
-    }
-
-    /// The top-left pixel of the selected raster.
-    fn corner(app: &VectorcraftApp) -> [u8; 4] {
-        pixel(app, false)
-    }
-
-    /// The top-left or the middle pixel of the selected raster.
-    fn pixel(app: &VectorcraftApp, middle: bool) -> [u8; 4] {
-        let st = app.session.active().unwrap();
-        let key = st.selection.objects.iter().find_map(|id| match st.doc.node(*id).map(|n| &n.kind) {
-            Some(NodeKind::Image(i)) => Some(i.key.clone()),
-            _ => None,
-        });
-        let decoded = craft_image_codecs::decode(&st.doc.images[&key.expect("the object became an image")].bytes).unwrap();
-        let img = image::RgbaImage::from_raw(decoded.width(), decoded.height(), decoded.to_rgba8()).unwrap();
-        let (x, y) = if middle { (img.width() / 2, img.height() / 2) } else { (0, 0) };
-        img.get_pixel(x, y).0
-    }
-
-    fn cols(app: &VectorcraftApp) -> u64 {
-        crate::panels::pattern_options::repeat_fields(app).unwrap()["cols"].as_u64().unwrap()
-    }
-
+    /// Playback's rows of a recorded step pair the fields its own dialog pairs, and a field whose partner was not
+    /// recorded pairs with no other.
     #[test]
-    fn hosted_commands_keep_actual_keyboard_edits_until_ok() {
-        use egui::accesskit::Role;
-        use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+    fn recorded_steps_pair_the_fields_their_dialogs_pair() {
+        let app = VectorcraftApp::new(Session::new(), Default::default());
+        for (command, params, paired) in [
+            ("addon.type.textTweaker", json!({"from": 12.0, "to": 36.0}), &["from"][..]),
+            ("addon.type.textTweaker", json!({"from": 12.0, "seed": 4}), &[]),
+            ("addon.type.numbers", json!({"end": 10, "start": 1, "step": 2}), &["start"]),
+            ("addon.cutting.nest", json!({"width": 100.0, "height": 50.0, "margin": 9.0, "spacing": 4.0}), &["width", "margin"]),
+            ("object.mesh.create", json!({"rows": 4, "highlight": 100}), &[]),
+        ] {
+            let Value::Object(params) = params else { panic!("an object") };
+            let rows = step_rows(command, &params, Setting::of(&app));
+            assert_eq!(rows.len(), params.len(), "{command}: a row for each of {params:?}");
+            let joined: Vec<&str> = rows.iter().filter(|row| **row == (*row).clone().beside_next()).map(|row| row.key.as_str()).collect();
+            assert_eq!(joined, paired, "{command}: {params:?}");
+        }
+    }
 
-        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0));
-        let type_and_accept = |app: &mut VectorcraftApp, command: &str, name: &str, role: Role, value: &str, preview: bool| {
-            let ctx = app.ui_ctx.clone().unwrap();
-            let time = std::cell::Cell::new(0.0);
-            let frame = |app: &mut VectorcraftApp, events: Vec<Event>| {
-                ctx.enable_accesskit();
-                time.set(time.get() + 0.1);
-                crate::testing::app_frame(app, &ctx, RawInput { events, time: Some(time.get()), screen_rect: Some(viewport), ..Default::default() })
-            };
-            let locate = |app: &mut VectorcraftApp, label: &str, role: Role| {
-                frame(app, vec![]);
-                let nodes = frame(app, vec![]).platform_output.accesskit_update.unwrap().nodes;
-                let node = nodes
-                    .iter()
-                    .map(|(_, node)| node)
-                    .find(|node| {
-                        node.role() == role
-                            && (node.label() == Some(label)
-                                || node.labelled_by().iter().any(|id| nodes.iter().any(|(key, name)| key == id && name.label() == Some(label))))
-                    })
-                    .unwrap_or_else(|| panic!("{command}: missing {role:?} {label}"));
-                let b = node.bounds().unwrap();
-                let at = pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
-                assert!(viewport.contains(at), "{command}: {label} is reachable");
-                at
-            };
-            let click = |app: &mut VectorcraftApp, at: Pos2| {
-                frame(app, vec![Event::PointerMoved(at)]);
-                for pressed in [true, false] {
-                    frame(app, vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
-                }
-                frame(app, vec![]);
-            };
-            frame(app, vec![]);
-            assert_eq!(ctx.content_rect(), viewport);
-            crate::menus::invoke(app, command, json!({}));
-            let id = id_of(app);
-            if preview {
-                let toggle = locate(app, "Preview", Role::CheckBox);
-                click(app, toggle);
-                assert!(app.session.in_interaction(), "{command}: pointer turns Preview on");
-            }
-            let at = locate(app, name, role);
-            click(app, at);
-            frame(app, vec![Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }]);
-            frame(app, vec![Event::Text(value.to_owned())]);
-            frame(app, vec![Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
-            frame(app, vec![]);
-            let live_columns = preview.then(|| cols(app));
-            let ok = locate(app, "OK", Role::Button);
-            click(app, ok);
-            frame(app, vec![]);
-            assert!(app.dialogs().unwrap().with(|h| h.get_by_id::<HostedParamDialog>(id).is_none()), "{command}: OK closes the dialog");
-            live_columns
+    /// The indents and marker positions of a recorded format step are distances, and its other numbers are not.
+    #[test]
+    fn a_recorded_formats_marker_positions_are_distances() {
+        let app = VectorcraftApp::new(Session::new(), Default::default());
+        let Value::Object(params) = json!({"leftIndent": 6.0, "leftIndentPosition": 36.0, "firstLinePosition": 48.0, "hScale": 90.0}) else {
+            panic!("an object")
         };
-
-        let (mut repeat, _) = prepared("object.repeat.options");
-        let preview = type_and_accept(&mut repeat, "object.repeat.options", "Columns", Role::SpinButton, "5", true);
-        let (mut selection, _) = prepared("select.save");
-        type_and_accept(&mut selection, "select.save", "Name", Role::TextInput, "Typed selection", false);
-        let saved = &selection.session.active().unwrap().doc.saved_selections;
-        assert_eq!((preview, cols(&repeat), saved.last().map(|s| s.name.as_str())), (Some(5), 5, Some("Typed selection")));
+        let mut distances: Vec<&String> =
+            params.keys().filter(|key| step_units("text.setFormat", key, &params, Setting::of(&app)).is_some()).collect();
+        distances.sort();
+        assert_eq!(distances, ["firstLinePosition", "leftIndent", "leftIndentPosition"]);
     }
 
     #[test]
@@ -735,82 +1372,6 @@ mod tests {
         }
         assert!(choices("text.areaOptions", "firstBaselineMin").is_none(), "a distance, not a choice");
         assert!(choices("text.areaOptions", "inset").is_none());
-    }
-
-    /// Each row of a command's dialog, set as automation sets it and confirmed, reaches the engine under its
-    /// own name.
-    #[test]
-    fn a_parameter_row_sets_its_commands_param() {
-        struct Row {
-            command: &'static str,
-            field: &'static str,
-            value: Value,
-            effect: fn(&VectorcraftApp, u64) -> bool,
-        }
-        let rows = [
-            Row {
-                command: "text.areaOptions",
-                field: "verticalAlign",
-                value: json!("center"),
-                effect: |app, id| area!(app, id).vertical_align == VerticalAlign::Center,
-            },
-            Row {
-                command: "text.areaOptions",
-                field: "firstBaseline",
-                value: json!("emBoxHeight"),
-                effect: |app, id| area!(app, id).first_baseline == vectorcraft_doc::FirstBaseline::EmBoxHeight,
-            },
-            Row { command: "text.areaOptions", field: "flow", value: json!("rows"), effect: |app, id| area!(app, id).flow == TextFlow::Rows },
-            Row { command: "object.rasterize", field: "background", value: json!("white"), effect: |app, _| corner(app) == [255, 255, 255, 255] },
-            Row {
-                command: "object.mesh.create",
-                field: "appearance",
-                value: json!("center"),
-                effect: |app, _| {
-                    let st = app.session.active().unwrap();
-                    st.selection.objects.iter().any(|id| matches!(st.doc.node(*id).map(|n| &n.kind), Some(NodeKind::Mesh(_))))
-                },
-            },
-            Row {
-                command: "object.repeat.options",
-                field: "gridType",
-                value: json!("brickByRow"),
-                effect: |app, _| crate::panels::pattern_options::repeat_fields(app).unwrap()["gridType"] == json!("brickByRow"),
-            },
-        ];
-        for row in rows {
-            let (mut app, id) = prepared(row.command);
-            // A click on the menu row: Create Gradient Mesh… carries the values its dialog opens on.
-            let item = crate::menus::menu_entries(&app).into_iter().find(|e| e.command.as_deref() == Some(row.command)).expect("a menu row");
-            let (cmd, p) = crate::menus::click_target(&item.label, row.command, &item.params);
-            crate::menus::invoke(&mut app, &cmd, p);
-            set(&mut app, row.field, row.value);
-            answer_ok(&mut app);
-            assert!((row.effect)(&app, id), "{} {}", row.command, row.field);
-            assert!(app.command_dialog.open.is_none(), "{}: OK closed the dialog", row.command);
-        }
-    }
-
-    /// Area Type Options: a Row Gutter of its own is sent as set, and one left as it opened follows the Gutter.
-    #[test]
-    fn a_row_gutter_left_as_opened_follows_the_gutter() {
-        let (mut app, id) = prepared("text.areaOptions");
-        let gutters = |app: &VectorcraftApp| (area!(app, id).gutter, area!(app, id).row_gutter);
-        crate::menus::invoke(&mut app, "text.areaOptions", json!({}));
-        set(&mut app, "rowGutter", json!(30.0));
-        answer_ok(&mut app);
-        assert_eq!(gutters(&app), (18.0, Some(30.0)));
-        // Rows with a gutter of their own keep it when only the Gutter changes.
-        crate::menus::invoke(&mut app, "text.areaOptions", json!({}));
-        set(&mut app, "gutter", json!(12.0));
-        answer_ok(&mut app);
-        assert_eq!(gutters(&app), (12.0, Some(30.0)));
-        // Without one, a changed Gutter is the rows' too.
-        app.run("text.areaOptions", json!({"gutter": 18})).unwrap();
-        crate::menus::invoke(&mut app, "text.areaOptions", json!({}));
-        set(&mut app, "gutter", json!(10.0));
-        answer_ok(&mut app);
-        assert_eq!(gutters(&app), (10.0, None));
     }
 
     /// Object › Rasterize › Color Model lists the models the command takes, the document's own first (#5660): every
@@ -838,88 +1399,241 @@ mod tests {
         assert!(p[0] == p[1] && p[1] == p[2] && p[0] < 128, "red in grayscale: {p:?}");
     }
 
-    /// #2651: with Preview on, the repeat on the canvas follows the fields while the dialog is open; Cancel puts it
-    /// back without a step of history; OK keeps what was previewed as one step.
     #[test]
-    fn grid_repeat_options_preview_on_the_canvas() {
-        let (mut app, _) = prepared("object.repeat.options");
-        let steps = app.session.doc().unwrap().history.undo.len();
-        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
-        set(&mut app, "preview", json!(true));
-        set(&mut app, "cols", json!(3));
-        assert_eq!(cols(&app), 3, "the canvas shows 3 columns while the dialog is open");
-        assert!(app.session.in_interaction());
-        set(&mut app, "cols", json!(4));
-        assert_eq!(cols(&app), 4, "and follows the next edit");
-        answer_cancel(&mut app);
-        assert_eq!(cols(&app), 2, "Cancel restores the original repeat");
-        assert_eq!(app.session.doc().unwrap().history.undo.len(), steps, "and adds no undo step");
-        assert!(!app.session.in_interaction());
-        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
-        set(&mut app, "preview", json!(true));
+    fn refused_repeat_options_open_preserves_the_grid_repeat_dialog() {
+        let command = "object.repeat.options";
+        let (mut app, id) = prepared(command);
+        crate::menus::invoke(&mut app, command, json!({}));
+        let token = app.command_dialog.open.as_ref().unwrap().token.clone();
         set(&mut app, "cols", json!(5));
+
+        app.run("select.set", json!({"ids": []})).unwrap();
+        let error = app.run("ui.paramDialog", json!({"command": command})).unwrap_err();
+        assert!(error.contains("Select a repeat to open Repeat Options."));
+        let open = app.command_dialog.open.as_ref().expect("the original dialog stays open");
+        assert_eq!(open.command, command);
+        assert!(Arc::ptr_eq(&open.token, &token));
+
+        app.run("select.set", json!({"ids": [id]})).unwrap();
         answer_ok(&mut app);
         assert_eq!(cols(&app), 5);
-        assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 1, "one undo step");
-        app.run("edit.undo", json!({})).unwrap();
-        assert_eq!(cols(&app), 2, "one Undo takes the whole change back");
+        assert!(app.command_dialog.open.is_none());
     }
 
-    /// Once File > Revert replaced the document's content, Grid Repeat Options neither previews its values on the
-    /// restored repeat nor applies them on OK, which stays open with the reason; a dialog opened after the revert
-    /// applies its values.
+    /// Repeat Options opened with only some of its fields still previews.
     #[test]
-    fn grid_repeat_options_refuse_values_from_before_file_revert() {
-        let (mut app, id) = prepared("object.repeat.options");
-        let dir = vectorcraft_testkit::TempDir::new("grid-repeat-revert");
-        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
-        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
-        app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
-        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
-        set(&mut app, "preview", json!(true));
-        set(&mut app, "cols", json!(3));
-        assert_eq!(cols(&app), 3);
-
-        app.run("file.revert", json!({"confirmed": true})).unwrap();
-        app.run("select.set", json!({"ids": [id]})).unwrap();
-        assert_eq!(cols(&app), 2, "the restored repeat");
-        set(&mut app, "cols", json!(4));
-        assert_eq!(cols(&app), 2, "no preview on the restored repeat");
-        assert!(!app.session.in_interaction());
-        let undo = app.session.active().unwrap().history.undo.len();
-        let dialog = id_of(&app);
-        answer_ok(&mut app);
-        assert_eq!(cols(&app), 2, "OK leaves the restored repeat as it was");
-        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
-        assert!(matches!(
-            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
-            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("document was reverted")
-        ));
-
-        answer_cancel(&mut app);
-        assert_eq!(cols(&app), 2, "Cancel rolls nothing back on the restored repeat");
-        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
-        set(&mut app, "preview", json!(true));
-        set(&mut app, "cols", json!(5));
-        answer_ok(&mut app);
-        assert_eq!(cols(&app), 5, "a dialog opened after the revert applies its values");
+    fn repeat_options_with_some_fields_preview() {
+        for (make, key, value) in [
+            ("object.repeat.grid", "cols", json!(4)),
+            ("object.repeat.radial", "radius", json!(40.0)),
+            ("object.repeat.mirror", "angle", json!(30.0)),
+        ] {
+            let mut app = windowed();
+            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+            let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+            app.run(make, json!({"ids": [id]})).unwrap();
+            app.run("ui.paramDialog", json!({"command": "object.repeat.options", "params": {key: value}})).unwrap();
+            assert!(app.command_dialog.open.as_ref().unwrap().previews, "{make}");
+        }
     }
 
-    /// Radial and Mirror Repeat Options have no Preview (their public pages list none): their fields apply on OK
-    /// only.
     #[test]
-    fn radial_repeat_options_have_no_preview() {
+    fn repeat_options_sends_bounded_whole_grid_counts() {
         let mut app = windowed();
         app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
-        app.run("object.repeat.radial", json!({"ids": [id], "instances": 4})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("object.repeat.grid", json!({})).unwrap();
+        app.run("ui.paramDialog", json!({"command": "object.repeat.options", "params": {"rows": 2.5, "cols": 501}})).unwrap();
+
+        answer_ok(&mut app);
+        assert!(app.command_dialog.open.is_none());
+        assert_eq!(repeat_value(&app, "rows"), Some(json!(2)));
+        assert_eq!(cols(&app), 500);
+    }
+
+    #[test]
+    fn path_options_refuses_spacing_outside_the_range_from_the_caller() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let path = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap();
+        let text = app.run("text.createInPath", json!({"path": path["id"], "mode": "onPath", "text": "Along"})).unwrap();
+        app.run("select.set", json!({"ids": [text["id"]]})).unwrap();
+        let id = vectorcraft_doc::NodeId(text["id"].as_u64().unwrap());
+        let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+        let NodeKind::Text(text) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        text.path_spacing = 1500.0;
+        let before = app.session.doc().unwrap().doc.clone();
+        app.run("ui.paramDialog", json!({"command": "type.pathOptions", "params": {"spacing": 1500, "effect": "skew"}})).unwrap();
+        let dialog = id_of(&app);
+
+        answer_ok(&mut app);
+        assert!(matches!(
+            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("`spacing` must be from -1000 to 1000, not 1500")
+        ));
+        assert_eq!(app.session.doc().unwrap().doc, before);
+    }
+
+    /// With a Radial repeat selected before an older Grid repeat, Repeat Options shows the Radial repeat's fields
+    /// and previews.
+    #[test]
+    fn repeat_options_follow_the_first_selected_repeat() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let a = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+        let grid = app.run("object.repeat.grid", json!({"ids": [a]})).unwrap()["id"].clone();
+        let b = app.run("shape.rectangle", json!({"x": 200, "y": 200, "width": 20, "height": 20})).unwrap()["id"].clone();
+        let radial = app.run("object.repeat.radial", json!({"ids": [b]})).unwrap()["id"].clone();
+        assert!(grid.as_u64() < radial.as_u64(), "the Grid repeat is the older one");
+        app.run("select.set", json!({"ids": [radial, grid]})).unwrap();
         crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
-        let (ctx, dialog) = (app.ui_ctx.clone().unwrap(), id_of(&app));
-        let refused = app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, "preview", json!(true)));
-        assert!(refused.is_err() || !app.command_dialog.open.as_ref().unwrap().previews);
+        let open = app.command_dialog.open.as_ref().unwrap();
+        assert!(open.opening.contains_key("radius") && !open.opening.contains_key("cols"), "the Radial repeat fills the fields");
+        assert!(open.previews, "the Radial repeat previews");
+    }
+
+    #[test]
+    fn post_make_repeat_options_refuse_a_different_repeat_selection() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let existing = app.run("object.repeat.grid", json!({"cols": 2})).unwrap()["id"].as_u64().unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [source]})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        let made = app.session.doc().unwrap().selection.objects[0];
+        assert_ne!(made.0, existing);
+        assert_eq!(app.command_dialog.label(), Some("Repeat Options"));
+
+        let existing = NodeId(existing);
+        let fields = crate::panels::pattern_options::repeat_fields_for;
+        let before = [fields(&app, made), fields(&app, existing)];
+        app.run("select.set", json!({"ids": [existing]})).unwrap();
+        set(&mut app, "cols", json!(5));
+        set(&mut app, "preview", json!(true));
+        assert_eq!([fields(&app, made), fields(&app, existing)], before, "Preview leaves both repeats unchanged");
+
+        assert_repeat_targets_refused(&mut app);
+        assert_eq!([fields(&app, made), fields(&app, existing)], before, "OK leaves both repeats unchanged");
+    }
+
+    #[test]
+    fn radial_repeat_options_refuse_a_different_repeat_selection() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let mut make = |x, instances| {
+            let source = app.run("shape.rectangle", json!({"x": x, "y": 100, "width": 20, "height": 20})).unwrap();
+            let repeat = app.run("object.repeat.radial", json!({"ids": [source["id"]], "instances": instances})).unwrap();
+            vectorcraft_doc::NodeId(repeat["id"].as_u64().unwrap())
+        };
+        let a = make(50, 4);
+        let b = make(200, 6);
+        let fields = crate::panels::pattern_options::repeat_fields_for;
+        let before = [fields(&app, a), fields(&app, b)];
+
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+        set(&mut app, "preview", json!(true));
         set(&mut app, "instances", json!(7));
-        assert_eq!(crate::panels::pattern_options::repeat_fields(&app).unwrap()["instances"], 4);
-        assert!(!app.session.in_interaction());
+        assert_eq!(fields(&app, a).unwrap()["instances"], json!(7), "Preview works before the selection changes");
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+        set(&mut app, "instances", json!(9));
+        assert_eq!([fields(&app, a), fields(&app, b)], before, "Preview leaves both repeats unchanged after the selection changes");
+
+        assert_repeat_targets_refused(&mut app);
+        assert_eq!([fields(&app, a), fields(&app, b)], before, "OK leaves both repeats unchanged");
+    }
+
+    #[test]
+    fn repeat_options_refuse_a_repeat_converted_in_place() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let radial = app.run("object.repeat.radial", json!({"ids": [source["id"]]})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+
+        let grid = app.run("object.repeat.grid", json!({"cols": 3})).unwrap();
+        assert_eq!(grid["id"], radial["id"], "conversion keeps the repeat ID");
+        let before = app.session.active().unwrap().doc.clone();
+        set(&mut app, "instances", json!(7));
+        set(&mut app, "preview", json!(true));
+        assert!(!app.session.in_interaction(), "Preview does not run after conversion");
+        assert_eq!(app.ui.status, repeat_targets_refusal(), "the status bar says why");
+        assert_eq!(app.session.active().unwrap().doc, before);
+
+        assert_repeat_targets_refused(&mut app);
+        assert_eq!(app.session.active().unwrap().doc, before);
+    }
+
+    fn assert_repeat_targets_refused(app: &mut VectorcraftApp) {
+        let dialog = id_of(app);
+        answer_ok(app);
+        assert_eq!(id_of(app), dialog, "OK keeps the dialog open");
+        assert!(matches!(
+            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("The selected repeats changed")
+        ));
+    }
+
+    /// Repeat Options edits the selection, so it refuses `ids` in `__params` and keeps the dialog already open.
+    #[test]
+    fn repeat_options_refuse_fixed_params_and_keep_the_open_dialog() {
+        let command = "object.repeat.options";
+        let (mut app, id) = prepared(command);
+        crate::menus::invoke(&mut app, command, json!({}));
+        let token = app.command_dialog.open.as_ref().unwrap().token.clone();
+
+        let error = app.run("ui.paramDialog", json!({"command": command, "params": {"__params": {"ids": [id]}, "cols": 4}})).unwrap_err();
+        assert!(error.contains("takes no `__params`"), "{error}");
+        assert!(Arc::ptr_eq(&app.command_dialog.open.as_ref().expect("the original dialog stays open").token, &token));
+    }
+
+    /// Options chosen again while its dialog previews opens the new dialog at the repeat's own values, not the
+    /// previewed ones: OK without an edit keeps them.
+    #[test]
+    fn repeat_options_chosen_again_during_preview_open_at_the_repeats_own_values() {
+        for (make, key, own, previewed) in [
+            ("object.repeat.radial", "instances", json!(4), json!(7)),
+            ("object.repeat.grid", "cols", json!(2), json!(5)),
+            ("object.repeat.mirror", "angle", json!(90.0), json!(30.0)),
+        ] {
+            let mut app = windowed();
+            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+            let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+            app.run(make, json!({"ids": [source["id"]], key: own})).unwrap();
+            let before = repeat_value(&app, key).unwrap();
+            crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+            set(&mut app, "preview", json!(true));
+            set(&mut app, key, previewed);
+            assert_ne!(repeat_value(&app, key).unwrap(), before, "{make}: the first dialog previews");
+
+            crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+            assert_eq!(app.command_dialog.open.as_ref().unwrap().opening[key], before, "{make}: the field opens at the repeat's value");
+            answer_ok(&mut app);
+            assert!(app.command_dialog.open.is_none(), "{make}");
+            assert_eq!(repeat_value(&app, key).unwrap(), before, "{make}: OK keeps the repeat's value");
+        }
+    }
+
+    /// Type on a Path Options chosen again while its dialog previews opens at the type's own values too.
+    #[test]
+    fn path_options_chosen_again_during_preview_open_at_the_types_own_values() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let path = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap();
+        let text = app.run("text.createInPath", json!({"path": path["id"], "mode": "onPath", "text": "Along"})).unwrap();
+        app.run("select.set", json!({"ids": [text["id"]]})).unwrap();
+        let before = app.session.doc().unwrap().doc.clone();
+        crate::menus::invoke(&mut app, "type.pathOptions", json!({}));
+        let own = app.command_dialog.open.as_ref().unwrap().opening.clone();
+        set(&mut app, "preview", json!(true));
+        set(&mut app, "spacing", json!(12));
+        assert_ne!(app.session.doc().unwrap().doc, before, "the first dialog previews");
+
+        crate::menus::invoke(&mut app, "type.pathOptions", json!({}));
+        assert_eq!(app.command_dialog.open.as_ref().unwrap().opening, own, "the fields open at the type's values");
+        assert_eq!(app.session.doc().unwrap().doc, before);
     }
 
     /// Text Wrap Options › Offset is a distance, and its range is the one `object.textWrap.options`
@@ -931,7 +1645,7 @@ mod tests {
         let range = length_range("object.textWrap.options", "offset").expect("a range");
         assert_eq!(range, vectorcraft_engine::TEXT_WRAP_OFFSET_RANGE);
         assert_eq!(length_range("object.textWrap.options", "invert"), None);
-        assert_eq!(length_range("text.areaOptions", "inset"), None);
+        assert_eq!(length_range("text.areaOptions", "lineGap"), None);
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
         s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
@@ -942,6 +1656,64 @@ mod tests {
         }
         for sent in [5000.0, -5000.0] {
             assert!(s.execute("object.textWrap.options", &json!({ "offset": sent })).is_err(), "{sent}");
+        }
+    }
+
+    #[test]
+    fn area_type_options_keep_an_oversized_width_with_normal_edit_bounds() {
+        let (mut app, id) = prepared("text.areaOptions");
+        let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+        let NodeKind::Text(t) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("area text") };
+        t.xf = craft_geom::Affine::scale_non_uniform(750.0, 1.0);
+        let width = app.run("text.areaOptions", json!({})).unwrap()["width"].as_f64().unwrap();
+        let limit = *length_range("text.areaOptions", "width").unwrap().end();
+        assert!(width > limit);
+
+        crate::menus::invoke(&mut app, "text.areaOptions", json!({}));
+        let (ctx, dialog) = (app.ui_ctx().clone().unwrap(), id_of(&app));
+        app.dialogs().unwrap().with(|host| {
+            let held = host.get_by_id::<HostedParamDialog>(dialog).unwrap();
+            assert_eq!(held.fields().number("width"), Some(width));
+            assert!(host.set_json_field(&ctx, dialog, "width", json!((width + limit) / 2.0)).is_err());
+        });
+        set(&mut app, "inset", json!(5));
+        answer_ok(&mut app);
+        assert!(app.command_dialog.open.is_none());
+        let reported = app.run("text.areaOptions", json!({})).unwrap();
+        assert_eq!(reported["width"].as_f64(), Some(width));
+        assert_eq!(reported["inset"].as_f64(), Some(5.0));
+    }
+
+    /// The ranges of Area Type Options' fields are the ones `text.areaOptions` takes, ends included.
+    #[test]
+    fn area_type_fields_keep_to_the_commands_ranges() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": "a", "area": {"width": 100, "height": 60}})).unwrap();
+        for key in ["gutter", "rowGutter", "inset", "firstBaselineMin", "width", "height"] {
+            let range = length_range("text.areaOptions", key).expect("a range");
+            for (end, past) in [(*range.end(), range.end() + 1.0), (*range.start(), range.start() - 1.0)] {
+                assert!(s.execute("text.areaOptions", &json!({ key: past })).is_err(), "{key} {past}");
+                s.execute("text.areaOptions", &json!({ key: end })).unwrap();
+            }
+        }
+        for key in ["rows", "columns"] {
+            let most = most_rows("text.areaOptions", key).expect("a limit");
+            assert!(s.execute("text.areaOptions", &json!({ key: most + 1 })).is_err(), "{key}");
+            s.execute("text.areaOptions", &json!({ key: most })).unwrap();
+        }
+    }
+
+    /// The least number the size fields of a new graph keep is the least the command takes.
+    #[test]
+    fn graph_size_is_within_the_commands_range() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        for key in ["width", "height"] {
+            assert!(lengths("graph.create").contains(&key));
+            let least = *length_range("graph.create", key).expect("a range").start();
+            assert!(s.execute("graph.create", &json!({"x": 10, "y": 10, key: least / 2.0})).is_err(), "{key}");
+            s.execute("graph.create", &json!({"x": 10, "y": 10, key: least})).unwrap();
         }
     }
 
@@ -1024,20 +1796,6 @@ mod tests {
 
     use crate::addons::packaging::{SET_FOLD_ANGLE, SET_ROLE};
 
-    /// A window app with two rectangles, `a` a crease and `b` a cut line, nothing selected → (app, a, b).
-    fn fold_lines() -> (VectorcraftApp, u64, u64) {
-        let mut app = windowed();
-        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-        let rect = |app: &mut VectorcraftApp, x: f64| {
-            app.run("shape.rectangle", json!({"x": x, "y": 20, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap()
-        };
-        let (a, b) = (rect(&mut app, 20.0), rect(&mut app, 100.0));
-        app.run(SET_ROLE, json!({"role": "crease", "ids": [a]})).unwrap();
-        app.run(SET_ROLE, json!({"role": "cut", "ids": [b]})).unwrap();
-        app.run("select.none", json!({})).unwrap();
-        (app, a, b)
-    }
-
     /// The angle the open Set Fold Angle… dialog shows.
     fn shown_angle(app: &VectorcraftApp) -> Option<f64> {
         let id = id_of(app);
@@ -1053,12 +1811,6 @@ mod tests {
         let angle = shown_angle(app);
         answer_cancel(app);
         angle
-    }
-
-    /// The angle the selection's fold lines fold at, after selecting `id`.
-    fn fold_angle(app: &mut VectorcraftApp, id: u64) -> Option<f64> {
-        app.run("select.set", json!({"ids": [id]})).unwrap();
-        vectorcraft_engine::cmd::selection_fold_angles(&app.session).angle
     }
 
     #[test]
@@ -1091,77 +1843,6 @@ mod tests {
         crate::menus::invoke(&mut app, "ui.paramDialog", json!({"command": SET_FOLD_ANGLE, "label": "Set Fold Angle", "params": {"angle": 30}}));
         pump(&mut app);
         assert_eq!(shown_angle(&app), Some(30.0));
-    }
-
-    /// Set Fold Angle…'s OK changes the lines the dialog opened on, even when the selection changes while it is open
-    /// (a remote command can change it): the other crease keeps its angle.
-    #[test]
-    fn set_fold_angle_s_ok_changes_the_lines_the_dialog_opened_on() {
-        let (mut app, a, b) = fold_lines();
-        app.run(SET_ROLE, json!({"role": "crease", "ids": [b]})).unwrap();
-        app.run("select.set", json!({"ids": [a]})).unwrap();
-        crate::menus::invoke(&mut app, SET_FOLD_ANGLE, json!({}));
-        pump(&mut app);
-        app.run("select.set", json!({"ids": [b]})).unwrap();
-        set(&mut app, "angle", json!(30.0));
-        answer_ok(&mut app);
-        assert!(app.command_dialog.open.is_none(), "OK closes the dialog");
-        assert_eq!(fold_angle(&mut app, a), Some(30.0), "the line the dialog opened on");
-        assert_eq!(fold_angle(&mut app, b), Some(90.0), "the line selected later keeps its role's angle");
-    }
-
-    /// Set Fold Angle…'s OK changes nothing once another document is the active one, even a line there with the same
-    /// id as the line the dialog opened on.
-    #[test]
-    fn set_fold_angle_s_ok_changes_nothing_in_another_document() {
-        let (mut app, a, _) = fold_lines();
-        app.run("select.set", json!({"ids": [a]})).unwrap();
-        crate::menus::invoke(&mut app, SET_FOLD_ANGLE, json!({}));
-        pump(&mut app);
-        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-        let other = app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
-        assert_eq!(other, a, "the same id in the other document");
-        app.run(SET_ROLE, json!({"role": "crease", "ids": [other]})).unwrap();
-        set(&mut app, "angle", json!(30.0));
-        answer_ok(&mut app);
-        assert!(app.command_dialog.open.is_none(), "OK closes the dialog");
-        assert_eq!(fold_angle(&mut app, other), Some(90.0), "the other document's line keeps its role's angle");
-        assert!(app.session.set_active(0));
-        assert_eq!(fold_angle(&mut app, a), Some(90.0), "the first document's line is left as it was");
-    }
-
-    /// Set Fold Angle…'s OK changes nothing once File > Revert replaced the document's content, and the dialog stays
-    /// open with the reason: the line it opened on is gone, even when the restored file has a line with its id.
-    #[test]
-    fn set_fold_angle_s_ok_refuses_the_lines_file_revert_restored() {
-        let (mut app, a, _) = fold_lines();
-        let dir = vectorcraft_testkit::TempDir::new("fold-angle-revert");
-        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
-        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
-        app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
-        app.run("select.set", json!({"ids": [a]})).unwrap();
-        crate::menus::invoke(&mut app, SET_FOLD_ANGLE, json!({}));
-        pump(&mut app);
-        set(&mut app, "angle", json!(30.0));
-
-        app.run("shape.rectangle", json!({"x": 200, "y": 120, "width": 20, "height": 20})).unwrap();
-        app.run("file.revert", json!({"confirmed": true})).unwrap();
-        let undo = app.session.active().unwrap().history.undo.len();
-        let id = id_of(&app);
-        answer_ok(&mut app);
-        assert_eq!(fold_angle(&mut app, a), Some(90.0), "the restored line keeps its role's angle");
-        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
-        assert!(matches!(
-            app.dialogs().unwrap().with(|h| h.held_state(id)),
-            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("document was reverted")
-        ));
-
-        answer_cancel(&mut app);
-        crate::menus::invoke(&mut app, SET_FOLD_ANGLE, json!({}));
-        pump(&mut app);
-        set(&mut app, "angle", json!(30.0));
-        answer_ok(&mut app);
-        assert_eq!(fold_angle(&mut app, a), Some(30.0), "a dialog opened after the revert sets the angle");
     }
 
     /// Set Fold Angle…'s Angle row takes -180° to 180°, the range the command takes, and shows every place the angle
@@ -1199,88 +1880,367 @@ mod tests {
         assert_eq!(length_range("object.path.cleanUp", "sliverWidth"), Some(vectorcraft_engine::HAIRLINE_SLIVER_WIDTH_RANGE));
     }
 
-    /// The dialogs `ui.inspect` lists, by id and key.
-    fn inspected_kinds(app: &VectorcraftApp) -> Vec<Value> {
-        let dialogs = app.dialogs().unwrap().with(|host| craft::automation::dialogs::inspect(host));
-        dialogs.as_array().unwrap().iter().map(|d| json!([d["id"], d["key"]])).collect()
+    /// An app whose previews trace off the UI thread, with the Centerline dialog open on a selected bar `width` by
+    /// `height` points.
+    fn centerline(width: f64, height: f64) -> VectorcraftApp {
+        let mut app = windowed();
+        app.trace_runs.off_the_ui_thread = true;
+        app.run("file.new", json!({"width": 1200, "height": 1200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": width, "height": height})).unwrap();
+        let params = json!({"tolerance": 0.5, "minimumBranchLength": 1.0, "keepOriginal": false, "variableWidth": false});
+        open(&mut app, crate::addons::pathtools::CENTERLINE, "Centerline", params.as_object().unwrap().clone()).unwrap();
+        app
     }
 
-    /// `ui.paramDialog` without a command it can open, or with a label or params of the wrong type, is an error that
-    /// opens no dialog and leaves the dialog already open in place.
+    fn tracing(app: &mut VectorcraftApp) -> &mut CenterlinePreview {
+        &mut app.command_dialog.open.as_mut().expect("a command dialog is open").centerline
+    }
+
+    fn art(app: &VectorcraftApp) -> Arc<vectorcraft_doc::Document> {
+        app.session.active().unwrap().doc.clone()
+    }
+
+    /// The tolerance on show, and `None` while no preview shows.
+    fn shown_tolerance(app: &VectorcraftApp) -> Option<f64> {
+        app.session.active().unwrap().interaction.as_ref()?.preview.as_ref()?.1["tolerance"].as_f64()
+    }
+
+    /// The window goes on while a preview is traced, a new value cancels the trace of the old one, and only the last
+    /// value's result shows. OK keeps it as one step.
     #[test]
-    fn param_dialog_refuses_a_missing_empty_or_unknown_command() {
-        let mut app = windowed();
-        let refused = [
-            (json!({}), "missing `command`"),
-            (json!({"command": null, "params": {}}), "missing `command`"),
-            (json!({"command": "", "params": {}}), "`command` must name a command"),
-            (json!({"command": 5, "params": {}}), "`command` must be a string"),
-            (json!({"command": "no.such", "params": {}}), "unknown command `no.such`"),
-            (json!({"command": "gradient.presets.save", "label": 7, "params": {"name": "a"}}), "`label` must be a string"),
-            (json!({"command": "gradient.presets.save", "params": ["a"]}), "`params` must be an object"),
-            (json!({"command": "edit.findReplace", "params": "a"}), "`params` must be an object"),
-        ];
-        for (params, want) in &refused {
-            let e = app.run("ui.paramDialog", params.clone()).unwrap_err();
-            assert!(e.contains(want), "{params}: {e}");
-            assert!(app.command_dialog.open.is_none(), "{params}: no dialog opens");
-            assert_eq!(inspected_kinds(&app), Vec::<Value>::new(), "{params}: ui.inspect lists no dialog");
-        }
-        app.run("ui.paramDialog", json!({"command": "gradient.presets.save", "label": "Gradient Preset", "params": {"name": "a"}})).unwrap();
+    fn centerline_preview_traces_off_the_ui_thread_and_drops_stale_values() {
+        let mut app = centerline(100.0, 16.0);
+        let (before, undo) = (art(&app), app.session.active().unwrap().history.undo.len());
+        let gate = tracing(&mut app).gate.clone();
+        let held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        let first = tracing(&mut app).token().expect("a trace is in progress");
+        assert_eq!(art(&app), before);
+        assert_eq!(app.ui.status, "Updating the centerline preview…");
         pump(&mut app);
-        let (id, kinds) = (id_of(&app), inspected_kinds(&app));
-        // Which opening of the dialog shows: the host numbers every open, so a dialog opened again has a new number.
-        let shown_serial = |app: &VectorcraftApp, id: DialogId| app.dialogs().unwrap().with(|host| host.open_serial(id));
-        let serial = shown_serial(&app, id);
-        assert_eq!(kinds.len(), 1, "{kinds:?}");
-        assert!(serial.is_some());
-        for (params, want) in &refused {
-            let e = app.run("ui.paramDialog", params.clone()).unwrap_err();
-            assert!(e.contains(want), "{params}: {e}");
-            assert_eq!(id_of(&app), id, "{params}: the open dialog stays");
-            assert_eq!(shown_serial(&app, id), serial, "{params}: the same opening of the dialog stays");
-            assert_eq!(inspected_kinds(&app), kinds, "{params}: ui.inspect lists the same dialog");
+        assert!(!first.is_cancelled(), "the same values go on");
+
+        set(&mut app, "tolerance", json!(1.0));
+        assert!(first.is_cancelled(), "the trace of the old value stops");
+        set(&mut app, "tolerance", json!(2.0));
+        assert_eq!(tracing(&mut app).started, 1, "the canceled trace ends before another starts");
+        assert_eq!(app.ui.status, "Updating the centerline preview…");
+        set(&mut app, "tolerance", json!(1.0));
+
+        drop(held);
+        tracing(&mut app).wait();
+        let held = gate.lock().unwrap();
+        pump(&mut app);
+        let second = tracing(&mut app).token().expect("the last value is traced");
+        assert!(!second.is_cancelled());
+        assert_eq!(tracing(&mut app).started, 2);
+        assert_eq!(shown_tolerance(&app), None);
+
+        drop(held);
+        tracing(&mut app).wait();
+        pump(&mut app);
+        assert_eq!(shown_tolerance(&app), Some(1.0));
+        assert_ne!(art(&app), before);
+        assert_eq!(app.ui.status, "");
+
+        // Another row that does not change the trace shows its result again.
+        let source = before.layers[0].children().unwrap()[0].id;
+        assert!(art(&app).node(source).is_none());
+        set(&mut app, "keepOriginal", json!(true));
+        assert!(art(&app).node(source).is_some());
+        assert_eq!(tracing(&mut app).started, 2);
+
+        let shown = art(&app);
+        answer_ok(&mut app);
+        assert!(app.command_dialog.open.is_none(), "OK closes the dialog");
+        let state = app.session.active().unwrap();
+        assert_eq!((state.doc.layers.clone(), state.history.undo.len()), (shown.layers.clone(), undo + 1));
+        assert!(state.interaction.is_none());
+    }
+
+    /// Preview off, an edit of the document and Cancel each stop the trace in progress.
+    #[test]
+    fn centerline_preview_stops_with_the_dialog_and_restarts_on_an_edit() {
+        let mut app = centerline(100.0, 16.0);
+        let gate = tracing(&mut app).gate.clone();
+        let held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        let token = tracing(&mut app).token().unwrap();
+        set(&mut app, "preview", json!(false));
+        assert!(token.is_cancelled() && tracing(&mut app).token().is_none());
+        assert_eq!(app.ui.status, "");
+
+        drop(held);
+        tracing(&mut app).wait();
+        let held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        let token = tracing(&mut app).token().unwrap();
+        app.run("shape.rectangle", json!({"x": 40, "y": 200, "width": 100, "height": 16})).unwrap();
+        pump(&mut app);
+        assert!(token.is_cancelled(), "the traced art is out of date");
+
+        drop(held);
+        tracing(&mut app).wait();
+        let _held = gate.lock().unwrap();
+        pump(&mut app);
+        let token = tracing(&mut app).token().expect("the new art is traced");
+        assert!(!token.is_cancelled());
+
+        let before = art(&app);
+        answer_cancel(&mut app);
+        assert!(token.is_cancelled());
+        assert_eq!((art(&app), app.ui.status.as_str()), (before, ""));
+        assert!(!app.session.in_interaction());
+    }
+
+    /// A refusal of the traced shape shows in the status bar and is not traced again until a value changes.
+    #[test]
+    fn centerline_preview_reports_a_refusal_from_its_thread_once() {
+        let mut app = centerline(1000.0, 1000.0);
+        let before = art(&app);
+        set(&mut app, "preview", json!(true));
+        if tracing(&mut app).token().is_some() {
+            tracing(&mut app).wait();
+        }
+        pump(&mut app);
+        assert!(app.ui.status.contains("sampling budget"), "{}", app.ui.status);
+        assert_eq!(art(&app), before);
+        pump(&mut app);
+        assert_eq!(tracing(&mut app).started, 1);
+        answer_ok(&mut app);
+        let dialog = id_of(&app);
+        assert!(matches!(
+            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("sampling budget")
+        ));
+        assert_eq!(tracing(&mut app).started, 1);
+        assert_eq!(art(&app), before);
+    }
+
+    /// Back on refused values while another value is traced, the status bar gives the reason again, and a message shown
+    /// in the meantime stays.
+    #[test]
+    fn centerline_preview_gives_a_refusal_again_when_its_values_return() {
+        let mut app = centerline(1000.0, 1000.0);
+        set(&mut app, "preview", json!(true));
+        if tracing(&mut app).token().is_some() {
+            tracing(&mut app).wait();
+        }
+        pump(&mut app);
+        let refusal = app.ui.status.clone();
+        assert!(refusal.contains("sampling budget"), "{refusal}");
+
+        let gate = tracing(&mut app).gate.clone();
+        let held = gate.lock().unwrap();
+        set(&mut app, "tolerance", json!(2.0));
+        let token = tracing(&mut app).token().expect("the new value is traced");
+        assert_eq!(app.ui.status, "Updating the centerline preview…");
+        set(&mut app, "tolerance", json!(0.5));
+        assert!(token.is_cancelled());
+        assert_eq!(app.ui.status, refusal);
+        assert_eq!(tracing(&mut app).started, 2, "the refused values are not traced again");
+
+        drop(held);
+        tracing(&mut app).wait();
+        let _held = gate.lock().unwrap();
+        set(&mut app, "tolerance", json!(2.0));
+        assert!(tracing(&mut app).token().is_some());
+        app.status("another message");
+        set(&mut app, "tolerance", json!(0.5));
+        assert_eq!(app.ui.status, "another message");
+    }
+
+    /// Values with a key the command does not take are refused without a trace.
+    #[test]
+    fn centerline_preview_traces_nothing_for_a_key_the_command_does_not_take() {
+        let mut app = centerline(100.0, 16.0);
+        let params = json!({"tolerance": 0.5, "__params": {"tolerence": 1}});
+        open(&mut app, crate::addons::pathtools::CENTERLINE, "Centerline", params.as_object().unwrap().clone()).unwrap();
+        set(&mut app, "preview", json!(true));
+        assert_eq!(tracing(&mut app).started, 0);
+        assert!(app.ui.status.contains("tolerence"), "{}", app.ui.status);
+        assert_eq!(shown_tolerance(&app), None);
+    }
+
+    /// OK before the trace is done waits for it and keeps its result as one step.
+    #[test]
+    fn centerline_ok_waits_for_the_trace_in_progress() {
+        let mut app = centerline(100.0, 16.0);
+        let (before, undo) = (art(&app), app.session.active().unwrap().history.undo.len());
+        let gate = tracing(&mut app).gate.clone();
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _held = gate.lock().unwrap();
+            locked.send(()).unwrap();
+            released.recv().unwrap();
+        });
+        is_locked.recv().unwrap();
+        set(&mut app, "preview", json!(true));
+        assert!(tracing(&mut app).token().is_some());
+        assert_eq!(art(&app), before);
+        release.send(()).unwrap();
+        answer_ok(&mut app);
+        holder.join().unwrap();
+        assert!(app.command_dialog.open.is_none(), "OK closes the dialog");
+        assert_ne!(art(&app), before);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        assert_eq!(app.ui.status, "");
+    }
+
+    /// The preview waits for an edit a tool computes on another thread, and traces the art that edit leaves.
+    #[test]
+    fn centerline_preview_traces_after_a_merge_on_another_thread() {
+        use vectorcraft_tools::{PointerEvent, PointerKind};
+        let mut app = centerline(20.0, 20.0);
+        for k in 0..40 {
+            app.run("shape.rectangle", json!({"x": k * 10, "y": 0, "width": 20, "height": 20})).unwrap();
+        }
+        app.run("select.all", json!({})).unwrap();
+        let view = app.view_info();
+        app.session.select_tool("shapeBuilder", view).unwrap();
+        app.session.pointer(&PointerEvent::new(PointerKind::Move, 15.0, 10.0), view).unwrap();
+        app.session.tool_poll(view, true).unwrap();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            app.session.pointer(&PointerEvent::new(kind, 15.0, 10.0), view).unwrap();
+        }
+        assert!(app.session.tool_editing());
+        let gate = tracing(&mut app).gate.clone();
+        let _held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        assert_eq!(tracing(&mut app).started, 0);
+
+        app.session.finish_tool_edit().unwrap();
+        pump(&mut app);
+        assert_eq!(tracing(&mut app).started, 1);
+        assert!(tracing(&mut app).token().is_some());
+    }
+
+    /// OK on other values than the ones being traced lets the canceled trace end and keeps the final values.
+    #[test]
+    fn centerline_ok_on_new_values_ends_the_canceled_trace_first() {
+        let mut app = centerline(100.0, 16.0);
+        let undo = app.session.active().unwrap().history.undo.len();
+        let gate = tracing(&mut app).gate.clone();
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let freed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let holder = std::thread::spawn({
+            let freed = freed.clone();
+            move || {
+                let _held = gate.lock().unwrap();
+                locked.send(()).unwrap();
+                released.recv().unwrap();
+                freed.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        is_locked.recv().unwrap();
+        set(&mut app, "preview", json!(true));
+        let token = tracing(&mut app).token().unwrap();
+        set(&mut app, "tolerance", json!(1.0));
+        assert!(token.is_cancelled());
+        release.send(()).unwrap();
+        answer_ok(&mut app);
+        assert!(freed.load(std::sync::atomic::Ordering::SeqCst), "OK waited for the canceled trace");
+        holder.join().unwrap();
+        assert!(app.command_dialog.open.is_none(), "OK closes the dialog");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+    }
+
+    /// OK during a gesture that suspended the preview is refused at once and leaves the trace in progress.
+    #[test]
+    fn centerline_ok_during_a_gesture_waits_for_no_trace() {
+        let mut app = centerline(100.0, 16.0);
+        set(&mut app, "preview", json!(true));
+        if tracing(&mut app).token().is_some() {
+            tracing(&mut app).wait();
+        }
+        pump(&mut app);
+        assert_eq!(shown_tolerance(&app), Some(0.5));
+        let gate = tracing(&mut app).gate.clone();
+        let _held = gate.lock().unwrap();
+        set(&mut app, "tolerance", json!(1.0));
+        let trace = tracing(&mut app).token().unwrap();
+        app.session.active_mut().unwrap().interaction.as_mut().unwrap().over_dialog_preview = true;
+        let (id, token) = (id_of(&app), app.command_dialog.open.as_ref().unwrap().token.clone());
+        let fields = app.dialogs().unwrap().with(|h| h.get_by_id::<HostedParamDialog>(id).unwrap().fields().clone());
+        assert!(confirm(&mut app, &token, &fields).is_err());
+        assert!(!trace.is_cancelled());
+        assert_eq!(shown_tolerance(&app), Some(0.5));
+    }
+
+    /// OK takes the result of the trace in progress: here that trace was canceled, which tracing again would not give.
+    #[test]
+    fn centerline_ok_takes_the_result_of_the_trace_in_progress() {
+        let mut app = centerline(100.0, 16.0);
+        let before = art(&app);
+        let gate = tracing(&mut app).gate.clone();
+        let held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        tracing(&mut app).token().unwrap().cancel();
+        drop(held);
+        answer_ok(&mut app);
+        let dialog = id_of(&app);
+        assert!(matches!(
+            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("cancelled")
+        ));
+        assert_eq!((art(&app), tracing(&mut app).started), (before, 1));
+    }
+
+    /// A thread that ends without a result leaves the trace to the command.
+    #[test]
+    fn centerline_preview_traces_at_once_after_a_lost_result() {
+        let mut app = centerline(100.0, 16.0);
+        let gate = tracing(&mut app).gate.clone();
+        let _held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        assert_eq!(shown_tolerance(&app), None);
+        tracing(&mut app).lose_result();
+        pump(&mut app);
+        assert_eq!(shown_tolerance(&app), Some(0.5));
+        assert_eq!((tracing(&mut app).started, app.ui.status.as_str()), (1, ""));
+    }
+
+    /// Another document in front and a dialog that takes this one's place each cancel the trace.
+    #[test]
+    fn centerline_trace_stops_with_its_document_and_its_dialog() {
+        for replaced in [false, true] {
+            let mut app = centerline(100.0, 16.0);
+            let gate = tracing(&mut app).gate.clone();
+            let _held = gate.lock().unwrap();
+            set(&mut app, "preview", json!(true));
+            let token = tracing(&mut app).token().unwrap();
+            if replaced {
+                open(&mut app, "object.path.cleanUp", "Clean Up", Map::new()).unwrap();
+                assert_eq!(app.ui.status, "");
+            } else {
+                app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+                pump(&mut app);
+                assert!(tracing(&mut app).token().is_none(), "nothing is selected in the new document");
+            }
+            assert!(token.is_cancelled(), "replaced: {replaced}");
         }
     }
 
-    /// `ui.paramDialog` on the command of a plug-in still loading in the background waits for the plug-in to install and
-    /// opens its dialog, as running the command waits for it.
+    /// The preview and OK apply the result the thread handed back, and trace nothing on the UI thread: here that
+    /// result is a cancellation, which tracing again would not give.
     #[test]
-    fn param_dialog_waits_for_a_plug_in_still_loading() {
-        use vectorcraft_plugins::wat as tpl;
-        let id = "test.ui.paramdialogloading";
-        let dir = std::env::temp_dir().join(format!("vectorcraft-ui-param-dialog-loading-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"filter","commands":[{{"id":"look","label":"Look"}}]}}"#);
-        std::fs::write(dir.join(format!("{id}.wasm")), wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap()).unwrap();
-        let mut app = windowed();
-        app.session.load_plugins_in_background(true);
-        app.session.attach_plugin_store(dir.clone());
-        let command = format!("plugin.{id}.look");
-        let loading = app.session.plugins_loading();
-        let before = vectorcraft_engine::find_command(&command).is_some();
-        let opened = app.run("ui.paramDialog", json!({"command": command, "params": {}}));
-        let (after, shown) = (vectorcraft_engine::find_command(&command).is_some(), app.command_dialog.open.is_some());
-        vectorcraft_plugins::registry::remove(id);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(loading, "the store loads in the background");
-        assert!(!before, "the plug-in's command is not registered while it loads");
-        opened.unwrap();
-        assert!(after, "the plug-in installed before the dialog opened");
-        assert!(shown, "the plug-in's dialog opens");
-    }
-
-    /// `tool.options` without a tool, or with one that is not a string, is an error that names the parameter.
-    #[test]
-    fn tool_options_refuses_a_missing_or_wrongly_typed_tool() {
-        let mut app = windowed();
-        for (params, want) in
-            [(json!({}), "missing `tool`"), (json!({"tool": null}), "missing `tool`"), (json!({"tool": 3}), "`tool` must be a string")]
-        {
-            let e = app.run("tool.options", params.clone()).unwrap_err();
-            assert!(e.contains(want), "{params}: {e}");
-            assert_eq!(inspected_kinds(&app), Vec::<Value>::new(), "{params}: ui.inspect lists no dialog");
-        }
+    fn centerline_preview_and_ok_take_the_threads_result() {
+        let mut app = centerline(100.0, 16.0);
+        let before = art(&app);
+        let canceled = vectorcraft_doc::cancel::CancelToken::new();
+        canceled.cancel();
+        let run = vectorcraft_engine::cmd::CenterlineRun::prepare(&app.session, &json!({})).unwrap();
+        tracing(&mut app).set_found(run.run(&canceled));
+        set(&mut app, "preview", json!(true));
+        assert!(app.ui.status.contains("cancelled"), "{}", app.ui.status);
+        answer_ok(&mut app);
+        let dialog = id_of(&app);
+        assert!(matches!(
+            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("cancelled")
+        ));
+        assert_eq!((art(&app), tracing(&mut app).started), (before, 0));
     }
 }

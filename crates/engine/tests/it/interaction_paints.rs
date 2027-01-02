@@ -46,7 +46,7 @@ fn new_art_during_typing_replays_in_order() {
         assert_eq!(s.journal.len(), start + 2, "both accepted default edits are journaled immediately");
         s.keep_typing().unwrap();
         let vectorcraft_doc::NodeKind::Text(typed) = &s.doc().unwrap().doc.node(text).unwrap().kind else { panic!("expected text") };
-        assert_eq!(typed.plain_text(), "Pending text", "committing applies deferred typing too");
+        assert_eq!(typed.plain_text(), "Pending text", "real time {real_time}: the typing is kept");
 
         let mut replay = Session::new();
         for (id, params) in &s.journal {
@@ -57,7 +57,7 @@ fn new_art_during_typing_replays_in_order() {
         let commands: Vec<_> = s.journal.iter().skip(start).map(|(id, _)| id.as_str()).collect();
         assert_eq!(commands, ["appearance.setNewArt", "appearance.setNewArt", preview.as_str()], "accepted defaults precede the typing commit");
 
-        // Find Objects is journaled only when it selects. It must also preserve deferred typing.
+        // Find Objects is journaled only when it selects. It must also keep the typing in progress.
         s.tool_text("More text", view).unwrap();
         let start = s.journal.len();
         let found = s.execute("document.find", &json!({"kind": "type", "select": true})).unwrap();

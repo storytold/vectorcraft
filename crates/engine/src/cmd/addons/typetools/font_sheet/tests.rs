@@ -1,9 +1,12 @@
 use serde_json::{Value, json};
+use vectorcraft_addons::testing::font_sheet::{DEFAULT_TEXT, MAX_CHARS};
 use vectorcraft_doc::{Node, NodeId, NodeKind, TextObject};
 use vectorcraft_text::FontDb;
 
-use super::{COMMAND, DEFAULT_TEXT, MAX_CHARS};
+use super::COMMAND;
 use crate::Session;
+
+include!("../../../../tests/support/cmd/addons/typetools/font_sheet/tests.rs");
 
 /// The bundled families, available on every platform.
 const BUNDLED: [&str; 3] = ["Inter", "Source Serif 4", "JetBrains Mono"];
@@ -12,10 +15,6 @@ fn session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
     s
-}
-
-fn steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn group(s: &Session, r: &Value) -> Node {
@@ -302,8 +301,8 @@ fn coverage_checks_the_capitals_all_caps_draws() {
     let e = entries(&group(&s, &r));
     assert!(e[0].1.runs[0].style.all_caps);
     assert_eq!(e[0].1.plain_text(), text, "the sample keeps its own case");
-    // Layout picks the font for the character as typed, so one the font lacks still falls back
-    // when the font has its capitals.
+    // Layout picks the font for the capitals drawn, so a font that has them draws a character it
+    // lacks as typed.
     let uncased = (0x80..0x3000u32)
         .filter_map(char::from_u32)
         .find(|&c| {
@@ -311,8 +310,16 @@ fn coverage_checks_the_capitals_all_caps_draws() {
             !face.covers(c) && up != c.to_string() && up.chars().all(|u| face.covers(u))
         })
         .unwrap_or_else(|| panic!("Inter has every character whose capitals it has"));
-    let r = s.execute(COMMAND, &json!({"families": ["Inter"], "labels": false, "text": uncased.to_string()})).unwrap();
-    assert_eq!(r["fallback"], json!(["Inter"]), "{uncased:?}: {r}");
+    let r = s.execute(COMMAND, &json!({"families": ["Inter", "CF Sheet Caps"], "labels": false, "text": uncased.to_string()})).unwrap();
+    assert_eq!((&r["fallback"], r.get("warning")), (&json!([]), None), "{uncased:?}: {r}");
+    let e = entries(&group(&s, &r));
+    let drawn = vectorcraft_text::layout(FontDb::global(), &e[0].1);
+    assert!(!drawn.glyphs.is_empty() && drawn.glyphs.iter().all(|g| g.font_id == face.id() && g.gid != 0), "{uncased:?}");
+    // Without All Caps the same sample falls back.
+    s.execute("charStyle.edit", &json!({"name": "[Normal Character Style]", "to": "[Normal Character Style]", "attrs": {"all_caps": false}}))
+        .unwrap();
+    let r = s.execute(COMMAND, &json!({"families": ["Inter", "CF Sheet Caps"], "labels": false, "text": uncased.to_string()})).unwrap();
+    assert_eq!(r["fallback"], json!(["Inter", "CF Sheet Caps"]), "{uncased:?}: {r}");
 }
 
 /// Small Caps in the normal character style draws lowercase letters as capitals too, so a font with
@@ -341,6 +348,25 @@ fn coverage_checks_the_capitals_small_caps_draws() {
     assert_eq!(e.len(), 2);
     assert!(e[0].1.runs[0].style.small_caps.is_some());
     assert_eq!(r["fallback"], families, "{lower:?}: {r}");
+    // A font that has the capitals draws a lowercase letter it lacks as typed.
+    let uncased = (0x80..0x3000u32)
+        .filter_map(char::from_u32)
+        .find(|&c| c.is_lowercase() && !face.covers(c) && c.to_uppercase().all(|u| u != c && face.covers(u)))
+        .unwrap_or_else(|| panic!("Inter has every lowercase letter whose capitals it has"));
+    let r = s.execute(COMMAND, &json!({"families": families, "labels": false, "text": uncased.to_string()})).unwrap();
+    assert_eq!((&r["fallback"], r.get("warning")), (&json!([]), None), "{uncased:?}: {r}");
+}
+
+#[test]
+fn coverage_uses_composed_letters_in_the_sample() {
+    const FAMILY: &str = "Composed Sheet Test";
+    let font = vectorcraft_text::test_fonts::limited_font(FAMILY, "ComposedSheetTest-Regular", "eé").unwrap();
+    assert_eq!(FontDb::global().add_font(font), 1);
+    let mut s = session();
+    for (text, fallback) in [("e\u{301}", json!([])), ("e\u{302}", json!([FAMILY]))] {
+        let r = s.execute(COMMAND, &json!({"families": [FAMILY], "labels": false, "text": text})).unwrap();
+        assert_eq!(r["fallback"], fallback, "{text:?}");
+    }
 }
 
 #[test]
@@ -396,6 +422,8 @@ fn fonts_left_out_are_named_in_a_warning() {
         super::skipped_warning(&names(7)).as_deref(),
         Some("7 font(s) could not be loaded and were left out: Font 1, Font 2, Font 3, Font 4, Font 5 and 2 more")
     );
+    let fallback = super::fallback_warning(&names(7)).unwrap();
+    assert!(fallback.starts_with("7 font(s) ") && fallback.ends_with(": Font 1, Font 2, Font 3, Font 4, Font 5 and 2 more"), "{fallback}");
     let mut s = session();
     let r = s.execute(COMMAND, &json!({"families": ["Inter"]})).unwrap();
     assert!(r.get("warning").is_none(), "nothing left out: no warning");
@@ -434,11 +462,49 @@ fn fonts_that_do_not_load_are_left_out_and_named() {
     assert_eq!(steps(&s), before);
 }
 
+/// A sheet that leaves a font out and keeps one without glyphs for the sample gives each warning by itself beside the
+/// two joined.
+#[test]
+fn a_sheet_lists_each_of_its_warnings() {
+    use vectorcraft_text::test_fonts::named_copy;
+    let dir = vectorcraft_testkit::temp_dir("font-sheet-warnings");
+    let file = dir.join("SheetLost-Regular.ttf");
+    std::fs::write(&file, named_copy(false, ("Sheet Lost", "Regular", "Version 1.000", "SheetLost-Regular")).unwrap()).unwrap();
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    assert!(db.menu_family_list().iter().any(|f| f == "Sheet Lost"));
+    std::fs::write(&file, b"not a font").unwrap();
+    let mut s = session();
+    let r = super::font_sheet_in(&mut s, &json!({"families": ["Sheet Lost", "Inter"], "text": "\u{5d0}\u{5d1}"}), &db).unwrap();
+    assert_eq!((&r["skipped"], &r["fallback"]), (&json!(["Sheet Lost"]), &json!(["Inter"])), "{r}");
+    let details = [super::skipped_warning(&["Sheet Lost".into()]).unwrap(), super::fallback_warning(&["Inter".into()]).unwrap()];
+    assert_eq!(r["warningDetails"], json!(details), "{r}");
+    assert_eq!(r["warning"], details.join("; "));
+}
+
 /// Where the ink of `t` starts and ends down the page.
 fn ink_rows(t: &TextObject) -> (f64, f64) {
     let (_, y) = origin(t);
     let b = vectorcraft_text::layout(FontDb::global(), t).ink_bounds().unwrap();
     (y + b.y0, y + b.y1)
+}
+
+/// The stroke that [Normal Character Style] gives new type counts as ink: it stays inside the
+/// margin, off the entry below and off the sample's own label.
+#[test]
+fn rows_leave_room_for_the_stroke_of_the_normal_character_style() {
+    let mut s = session();
+    let attrs = json!({"stroke": {"type": "solid", "color": {"model": "gray", "k": 1.0}}, "stroke_width": 40.0});
+    s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": attrs})).unwrap();
+    let p = json!({"families": ["Inter", "Source Serif 4"], "columns": 1, "size": 12, "gap": 10, "margin": 20, "text": "Hamburg"});
+    let r = s.execute(COMMAND, &p).unwrap();
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    let e = entries(&group(&s, &r));
+    let sample = &e[0].1.runs[1].style;
+    assert!((sample.stroke_outset() - 20.0).abs() < 1e-9, "the sample has the stroke: {}", sample.stroke_outset());
+    let label = e[0].1.runs[0].style.stroke_outset();
+    let ((top0, bottom0), (top1, _)) = (ink_rows(&e[0].1), ink_rows(&e[1].1));
+    assert!(top0 - label >= board.y0 + 20.0 - 1e-6, "the first entry reaches into the margin: {top0}");
+    assert!(top1 - label >= bottom0 + 20.0 - 1e-6, "the second entry overlaps the first: {top1} < {bottom0}");
 }
 
 /// A composite font whose Roman part sets the sample at four times its size gets rows as tall as
@@ -593,55 +659,6 @@ fn reused_font_sheet_ink_includes_decorations_and_handles_blank_runs() {
             }
         }
     }
-}
-
-#[test]
-fn an_artboard_deletion_guard_checks_the_document_and_artboard_ids() {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"artboards": 3})).unwrap();
-    let state = s.doc().unwrap();
-    let document = (state.uid, state.reverts);
-    let artboard = state.doc.artboards[1].id;
-    s.artboard_deletion_guard = Some(crate::ArtboardDeletionGuard { document, artboard, message: "The artboard is in use.".into() });
-    s.execute("artboard.delete", &json!({"index": 0})).unwrap();
-    let before = (s.doc().unwrap().doc.clone(), steps(&s));
-    for params in [json!({"index": 0}), json!({"indices": [1, 0]})] {
-        let error = s.execute("artboard.delete", &params).unwrap_err();
-        assert_eq!(error.to_string(), "The artboard is in use.");
-        assert_eq!(s.doc().unwrap().doc, before.0);
-        assert_eq!(steps(&s), before.1);
-    }
-    s.execute("file.new", &json!({"artboards": 2})).unwrap();
-    s.execute("artboard.delete", &json!({"index": 1})).unwrap();
-    assert_eq!(s.doc().unwrap().doc.artboards.len(), 1, "another document is not protected");
-    s.execute("document.activate", &json!({"index": 0})).unwrap();
-    s.doc_mut().unwrap().reverts += 1;
-    s.execute("artboard.delete", &json!({"index": 0})).unwrap();
-    assert_eq!(s.doc().unwrap().doc.artboards.len(), 1, "a reverted drawing is not protected");
-}
-
-/// Cut Artboard, Delete Empty Artboards and Artwork Cleanup's Empty Artboards keep the guarded artboard too.
-#[test]
-fn an_artboard_deletion_guard_covers_every_command_that_deletes_artboards() {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"artboards": 3})).unwrap();
-    let state = s.doc().unwrap();
-    let document = (state.uid, state.reverts);
-    let artboard = state.doc.artboards[1].id;
-    s.artboard_deletion_guard = Some(crate::ArtboardDeletionGuard { document, artboard, message: "The artboard is in use.".into() });
-    let before = (s.doc().unwrap().doc.clone(), steps(&s));
-    for (command, params) in [
-        ("artboard.cut", json!({"index": 1})),
-        ("artboard.deleteEmpty", json!({})),
-        ("addon.cleanup.fix", json!({"kinds": ["emptyArtboards"], "scope": "document"})),
-    ] {
-        let error = s.execute(command, &params).unwrap_err();
-        assert_eq!(error.to_string(), "The artboard is in use.", "{command}");
-        assert_eq!(s.doc().unwrap().doc, before.0, "{command}");
-        assert_eq!(steps(&s), before.1, "{command}");
-    }
-    s.execute("artboard.cut", &json!({"index": 2})).unwrap();
-    assert_eq!(s.doc().unwrap().doc.artboards.len(), 2, "another artboard is cut");
 }
 
 #[test]

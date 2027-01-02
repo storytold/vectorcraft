@@ -1,0 +1,1 @@
+The Adjustment dialog of Repeater Style edits the Grid layout's cell extent, space, row and column shift, Fixed Tile Count, Vertical First and the four flips of every other row or column, next to Content. Changes preview on the drawing, and OK applies them in one undo step.

@@ -1,11 +1,14 @@
 //! Production preflight: the existing output-aware type walk, linked-file probes and image
 //! resolution calculation, returned as findings that the interface can locate and recheck.
 
+use std::collections::BTreeSet;
+use std::collections::btree_map::Entry;
+
 use serde_json::{Value, json};
-use vectorcraft_doc::NodeId;
+use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_text::{FontDb, FontMatch};
 
-use super::links::{LinkBase, PlateChecks, check_plate_links, plate_links};
+use super::links::{LinkBase, LinkContents, PlateChecks, Scanned, check_plate_links, document_statuses, plate_links, unread_links};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, number_or, text_param};
 
 const COMMAND: &str = "document.preflight";
@@ -17,14 +20,14 @@ pub fn specs() -> Vec<CommandSpec> {
         "Production Preflight",
         [],
         None,
-        "{output?: pdf|print|screen (pdf), minPpi?: 1..9600 (300, or 96 for screen), artboards?: [index, …] (0-based whole numbers; default all)} check the selected output without writing files or editing the document; print reuses the saved print settings with these artboards, pdf and screen check visible artwork on these artboards. Reuses output-aware font and overflow checks, Links file status and image.info effective resolution. Resource findings locate their first visible canvas owner; resolution inside resource art is reported as not checked because its placed scale can differ. → {output, minPpi, artboards, checks: [{kind: fonts|text|links|resolution, status: passed|failed|notChecked, count, notChecked}], findings: [{kind, code, ids (canvas objects), name, detail?, sourceId?, effectivePpi?, threshold?}], outputWarnings (print: the print preview's warnings; pdf: in a CMYK document, the PDF export's warning about its RGB colors and images with the default settings, Output › Color conversion › No conversion, which writes RGB images in RGB; the check uses the same linked image contents as PDF export and rechecks images shown as saved previews), limitations}; a pass covers only these checks, not certification of a produced file",
+        "{output?: pdf|print|screen (pdf), minPpi?: 1..9600 (300, or 96 for screen), artboards?: [index, …] (0-based whole numbers; default all), savedPrintScope?: bool (false, print only; omit artboards when true)} check the selected output without writing files or editing the document; print reuses the saved print settings with these artboards by default. savedPrintScope uses the saved Print Artboards mode and reports the printed artboard indices (null when Ignore Artboards). pdf and screen check visible artwork on their selected artboards. Reuses output-aware font, overflow and omitted Ruby reading checks, Links file status and image.info effective resolution. Resource findings locate their first visible canvas owner; resolution inside resource art is reported as not checked because its placed scale can differ. A text finding with code `rubyOmitted` means the selected output omitted Ruby readings to keep layout bounded. → {output, minPpi, artboards, savedPrintScope? (true for the saved scope), checks: [{kind: fonts|text|links|resolution, status: passed|failed|notChecked, count, notChecked}], findings: [{kind, code, ids (canvas objects), name, detail?, sourceId?, effectivePpi?, threshold?}], outputWarnings (print: the print preview's warnings; pdf: in a CMYK document, the PDF export's warning about its RGB colors and images with the default settings, Output › Color conversion › No conversion, which writes RGB images in RGB; the check uses the same linked image contents as PDF export and rechecks images shown as saved previews), limitations}; a pass covers only these checks, not certification of a produced file",
         has_doc,
         check
     )]
 }
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
-    check_with_plates(s, p, None, None)
+    check_with_plates(s, p, None, None, None)
 }
 
 impl Session {
@@ -38,10 +41,12 @@ impl Session {
         self.preflight_print_art.poll_link_check()
     }
 
-    /// Refresh the desktop panel using its cached print artwork and the link worker's plate checks.
+    /// Refresh the desktop panel using its cached print artwork and the link worker's content checks. A
+    /// linked file that the worker has not compared yet counts as not checked.
     /// Cached print sources are checked by metadata here and by fingerprint in the panel's job.
     pub fn preflight_panel_report(&mut self, p: &Value) -> Result<Value> {
-        self.plate_scan_requested = true;
+        self.link_checks_requested = true;
+        let contents = self.link_contents();
         let checks = if let Some(checks) = self.scanned_plate_links() {
             checks.clone()
         } else {
@@ -54,17 +59,53 @@ impl Session {
         };
         if p.get("output").and_then(Value::as_str) == Some("print") {
             let mut cache = std::mem::take(&mut self.preflight_print_art);
-            let report = check_with_plates(self, p, Some(checks), Some(&mut cache));
+            let report = check_with_plates(self, p, Some(checks), Some(contents.as_ref()), Some(&mut cache));
             self.preflight_print_art = cache;
             report
         } else {
             self.preflight_print_art = Default::default();
-            check_with_plates(self, p, Some(checks), None)
+            check_with_plates(self, p, Some(checks), Some(contents.as_ref()), None)
         }
     }
 }
 
-fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, cache: Option<&mut super::print::PreviewArtCache>) -> Result<Value> {
+/// Adds the statuses of the links of `art`, prepared from the document `doc`, to `statuses`, those of `doc`.
+/// An object whose file was not compared for the art keeps its status in the document, unless its file was
+/// read only for the art: the art then shows that file. `uncompared`, the objects of `doc` whose files were
+/// not compared, gets those that only the art has and loses those whose status the art gives.
+fn add_art_statuses(
+    statuses: &mut LinkStatuses,
+    doc: &Document,
+    art: &Document,
+    base: LinkBase,
+    scanned: Scanned,
+    uncompared: &mut BTreeSet<NodeId>,
+) {
+    let mut unknown = BTreeSet::new();
+    let found = document_statuses(art, base, Some(scanned), &mut unknown);
+    let unread = if unknown.is_empty() { BTreeSet::new() } else { unread_links(doc) };
+    for (id, status) in found {
+        // The document shows its preview, and the art the file.
+        let read_for_art = !status.2 && statuses.get(&id).is_some_and(|own| own.2);
+        if !unknown.contains(&id) || unread.contains(&id) || read_for_art {
+            statuses.insert(id, status);
+            uncompared.remove(&id);
+        } else if let Entry::Vacant(new) = statuses.entry(id) {
+            new.insert(status);
+            uncompared.insert(id);
+        }
+    }
+}
+
+/// The report. `checks` and `contents` are what the link watch's worker found of plate files and of linked
+/// files. Without them the files are read now.
+fn check_with_plates(
+    s: &mut Session,
+    p: &Value,
+    checks: Option<PlateChecks>,
+    contents: Option<&LinkContents>,
+    cache: Option<&mut super::print::PreviewArtCache>,
+) -> Result<Value> {
     let output = text_param(p, "output", COMMAND)?.unwrap_or("pdf");
     if !matches!(output, "pdf" | "print" | "screen") {
         return Err(bad(COMMAND, "output must be pdf, print or screen"));
@@ -73,28 +114,45 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, ca
     if !min_ppi.is_finite() || !(1.0..=9600.0).contains(&min_ppi) {
         return Err(bad(COMMAND, "minPpi must be from 1 to 9600"));
     }
-    let indices = match p.get("artboards").filter(|v| !v.is_null()) {
-        Some(v) => super::panelcmds::listed_artboards(&s.doc()?.doc, v, "artboards", COMMAND)?,
-        None => (0..s.doc()?.doc.artboards.len()).collect(),
+    let saved_scope = match p.get("savedPrintScope") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(saved)) => *saved,
+        _ => return Err(bad(COMMAND, "savedPrintScope must be a boolean")),
+    };
+    let listed = p.get("artboards").filter(|v| !v.is_null());
+    if saved_scope && (output != "print" || listed.is_some()) {
+        return Err(bad(COMMAND, "savedPrintScope requires Print output without an artboard range"));
+    }
+    let indices = if saved_scope {
+        Vec::new()
+    } else {
+        match listed {
+            Some(v) => super::panelcmds::listed_artboards(&s.doc()?.doc, v, "artboards", COMMAND)?,
+            None => (0..s.doc()?.doc.artboards.len()).collect(),
+        }
     };
     let st = s.doc()?;
     let checks = checks.unwrap_or_else(|| check_plate_links(&plate_links(&st.doc), LinkBase::of(st), None));
-    let mut statuses = super::links::statuses_with_plates(st, Some(&checks.changed));
+    let scanned = Scanned { plates: &checks.changed, contents };
+    // The links whose plate files wait for their check are in `checks.pending`, whatever the art shows.
+    let mut uncompared = BTreeSet::new();
+    let mut statuses = document_statuses(&st.doc, LinkBase::of(st), Some(scanned), &mut uncompared);
     let context = if output == "print" {
-        let context = super::print::preflight_context(s, &indices, cache, &checks.changed)?;
+        let context = super::print::preflight_context(s, (!saved_scope).then_some(indices.as_slice()), cache, &checks.changed)?;
         // A placement reduced to its preview no longer carries a link in the prepared art.
         // Its original status still explains the fallback.
-        statuses.extend(super::links::document_statuses(&context.art, LinkBase::of(st), Some(&checks.changed)));
+        add_art_statuses(&mut statuses, &st.doc, &context.art, LinkBase::of(st), scanned, &mut uncompared);
         context
     } else {
         let pages = indices.iter().filter_map(|i| st.doc.artboards.get(*i).map(|a| (a.rect, craft_geom::Affine::IDENTITY))).collect();
         let warnings = if output == "pdf" { cmyk_document_warning(st, &indices, &statuses).into_iter().collect() } else { vec![] };
         super::print::PreflightContext {
-            art: std::borrow::Cow::Borrowed(&st.doc),
+            art: st.doc.without_edit_modes(),
             layers: vectorcraft_pdf::PrintLayers::Visible,
             bitmap: false,
             pages,
             warnings,
+            saved_artboards: None,
         }
     };
     let areas = context.pages.iter().map(|(r, _)| *r).collect::<Vec<_>>();
@@ -104,7 +162,7 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, ca
     vectorcraft_pdf::keep_layers(&mut layers, context.layers);
     let typed = super::fonts::preflight_type(&doc, &layers, &areas, output == "print");
     let mut output_warnings = super::print::fallback_warnings(&typed.fallbacks);
-    output_warnings.extend(incomplete.map(str::to_owned));
+    output_warnings.extend(incomplete.filter(|_| typed.fallbacks.uninspected).map(str::to_owned));
     output_warnings.extend(context.warnings);
     let mut findings = vec![];
     let db = FontDb::global();
@@ -121,6 +179,9 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, ca
     for id in typed.overflow {
         findings.push(finding("text", "overflow", id, &doc));
     }
+    for id in typed.ruby_omitted {
+        findings.push(finding("text", "rubyOmitted", id, &doc));
+    }
     let (mut links_unchecked, mut resolution_unchecked) = (0usize, 0usize);
     for (source, owner) in typed.images {
         if let Some((status, _, _)) = statuses.get(&source) {
@@ -131,9 +192,9 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, ca
             };
             if let Some(code) = code {
                 let mut f = finding("links", code, owner, &doc);
-                f["sourceId"] = json!(source.0);
+                f["sourceId"] = json!(doc.variant_source(source).unwrap_or(source).0);
                 findings.push(f);
-            } else if checks.pending.contains(&source) {
+            } else if uncompared.contains(&source) || checks.pending.contains(&source) {
                 links_unchecked += 1;
             }
         }
@@ -191,11 +252,16 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, ca
         };
         json!({ "kind": kind, "status": status, "count": count, "notChecked": not_checked })
     });
-    Ok(json!({
-        "output": output, "minPpi": min_ppi, "artboards": indices, "checks": checks,
+    let artboards = if saved_scope { context.saved_artboards } else { Some(indices) };
+    let mut report = json!({
+        "output": output, "minPpi": min_ppi, "artboards": artboards, "checks": checks,
         "findings": findings, "outputWarnings": output_warnings,
         "limitations": ["These checks do not certify an exported file.", "Resolution inside symbols, patterns, brushes, opacity masks and placed documents is not checked."]
-    }))
+    });
+    if saved_scope {
+        report["savedPrintScope"] = json!(true);
+    }
+    Ok(report)
 }
 
 /// The links' statuses as [`super::links::statuses`] gives them.
@@ -235,7 +301,8 @@ fn cmyk_document_warning(st: &crate::DocState, artboards: &[usize], statuses: &L
     #[cfg(test)]
     CMYK_EXPORTS.with(|n| n.set(n.get() + 1));
     let p = json!({ "preserveEditing": false, "artboards": artboards });
-    match super::fileio::pdf::encode("document.exportPdf", &st.doc.without_edit_modes(), &p) {
+    let base = super::links::LinkBase::of(st);
+    match super::fileio::pdf::encode_with_base("document.exportPdf", &st.doc.without_edit_modes(), &p, base) {
         Ok((_, notes)) => {
             let warning = notes.into_iter().map(|n| n.text).find(|t| t.starts_with(vectorcraft_pdf::CMYK_DOCUMENT));
             if let Some(key) = key {

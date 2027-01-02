@@ -1,7 +1,10 @@
 //! Composite fonts: each class of character set in its part's font.
 
+use std::collections::BTreeSet;
+
 use crate::*;
-use vectorcraft_doc::{CharStyle, CompositeFont, TextRun};
+use craft_geom::PathData;
+use vectorcraft_doc::{CharStyle, CompositeFont, TextKind, TextRun};
 
 /// Base (Kanji) Source Sans 3; Roman in JetBrains Mono at half size, raised by a tenth of the size;
 /// Numerals in Inter, scaled to 80% across; Kana scaled to 50% up from the center.
@@ -30,7 +33,9 @@ fn face_id(db: &FontDb, family: &str) -> u32 {
 #[test]
 fn composite_runs_split_by_class() {
     let db = FontDb::with_font_dirs(vec![]);
-    db.set_composite_font(&mixed("Mixed"));
+    let font = mixed("Mixed");
+    db.set_composite_font(&font);
+    let _lent = db.lend_composite_fonts(std::slice::from_ref(&font));
     let mut t = TextObject::point(Point::ZERO, "Ae\u{301}12\u{304B}\u{3099}国", style("Mixed", 20.0));
     t.runs.insert(0, TextRun::new("x", style("Inter", 12.0)));
     let (split, from) = db.composite_split(&t).expect("split");
@@ -41,6 +46,8 @@ fn composite_runs_split_by_class() {
     );
     assert_eq!(from, [0, 1, 1, 1, 1]);
     assert_eq!(split.plain_text(), t.plain_text());
+    let font = db.composite_font("Mixed").expect("composite font");
+    assert_eq!(db.composite_run_count_for_font(&font, "Ae\u{301}12か"), Some(3), "adjacent graphemes in one class share a composite run");
     let roman = &split.runs[1].style;
     assert_eq!((roman.size, roman.baseline_shift, roman.h_scale, roman.v_scale), (10.0, 2.0, 100.0, 100.0));
     let numerals = &split.runs[2].style;
@@ -179,25 +186,30 @@ fn ruby_over_composite_type_is_set_in_its_own_parts() {
 }
 
 /// Lent composite fonts are available while a guard lends them, in place of a font of the same name
-/// the database holds, which the database keeps. A font named like an installed family is not
-/// lent, and of two fonts of one name the first is.
+/// the database holds, which the database keeps. A font named like an installed family is lent, in
+/// place of the installed one, and of two fonts of one name the first is.
 #[test]
 fn lent_composite_fonts_last_as_long_as_a_guard() {
     let db = FontDb::with_font_dirs(vec![]);
     db.set_composite_font(&mixed("Held"));
     let mut held = mixed("Held");
     held.parts.roman.size = 75.0;
-    let fonts = [mixed("Lent"), held, CompositeFont::new("Inter", "Source Sans 3", "Regular")];
+    db.add_font(crate::test_fonts::named_copy(true, ("CF Installed", "Regular", "1.0", "CFInstalled")).unwrap());
+    assert!(db.has_installed_family("CF Installed"));
+    let (installed, part) = (advance(&db, "CF Installed", 20.0), advance(&db, "JetBrains Mono", 10.0));
+    assert!((installed - part).abs() > 1e-6, "the installed font draws otherwise");
+    let fonts = [mixed("Lent"), held, mixed("CF Installed")];
     let first = db.lend_composite_fonts(&fonts);
     assert!(db.composite_font("lent").is_some());
     assert_eq!(db.composite_font("Held").unwrap().parts.roman.size, 75.0);
-    assert!(db.composite_font("Inter").is_none());
+    assert!((advance(&db, "CF Installed", 20.0) - part).abs() < 1e-9, "the lent font, not the installed one");
     assert_eq!(db.composite_font_names(), ["Held"], "the database's own fonts stay");
     let second = db.lend_composite_fonts(&fonts);
     drop(first);
     assert!(db.composite_font("Lent").is_some());
     assert_eq!(db.composite_font("Held").unwrap().parts.roman.size, 75.0);
     drop(second);
+    assert!((advance(&db, "CF Installed", 20.0) - installed).abs() < 1e-9);
     assert!(db.composite_font("Lent").is_none());
     assert_eq!(db.composite_font("Held").unwrap().parts.roman.size, 50.0);
     // A font set in the database while one of that name is lent doesn't change the one in use, and
@@ -214,6 +226,50 @@ fn lent_composite_fonts_last_as_long_as_a_guard() {
     let lent = db.lend_composite_fonts(&[mixed("Lent"), other]);
     assert_eq!(db.composite_font("lent").unwrap().parts.roman.size, 50.0);
     drop(lent);
+}
+
+/// Work handed to a thread with a deep stack uses the composite fonts lent where it was handed
+/// over, the latest loan of a database last, and the caller's loans stay as they are.
+#[test]
+fn a_deep_stack_thread_has_the_callers_loans() {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.set_composite_font(&mixed("CF Front"));
+    let (outer, mut inner) = (mixed("CF Deep"), mixed("CF Deep"));
+    inner.parts.roman.size = 75.0;
+    let seen = || (db.composite_font("CF Deep").map(|f| f.parts.roman.size), db.composite_font("CF Front").is_some(), db.generation());
+    let unlent = seen();
+    assert_eq!((unlent.0, unlent.1), (None, true));
+    assert_eq!(with_deep_stack(seen), unlent);
+    let first = db.lend_composite_fonts(std::slice::from_ref(&outer));
+    let second = db.lend_composite_fonts(std::slice::from_ref(&inner));
+    let lent = seen();
+    assert_eq!((lent.0, lent.1), (Some(75.0), false));
+    assert_eq!(with_deep_stack(seen), lent);
+    assert_eq!(seen(), lent, "the caller's loans stay");
+    drop(second);
+    assert_eq!(with_deep_stack(|| seen().0), Some(50.0));
+    let none = db.lend_document_composite_fonts(&[]);
+    assert_eq!(with_deep_stack(|| (seen().0, seen().1)), (None, false), "a loan of no fonts too");
+    drop(none);
+    drop(first);
+    assert_eq!(seen(), unlent);
+}
+
+/// A composite font named like the font a part set in a composite font falls back to is looked up
+/// once: a file whose definitions name each other, or themselves, still lays out.
+#[test]
+fn a_composite_font_named_like_the_fallback_font_does_not_lead_back_to_itself() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let plain = db.face(FALLBACK_FAMILY, "Regular").unwrap().id();
+    let own = CompositeFont::new(FALLBACK_FAMILY, FALLBACK_FAMILY, "Regular");
+    let to_it = CompositeFont::new("CF To Fallback", FALLBACK_FAMILY, "Regular");
+    let _lent = db.lend_composite_fonts(&[own, to_it]);
+    for family in [FALLBACK_FAMILY, "CF To Fallback"] {
+        assert_eq!(db.face(family, "Regular").map(|f| f.id()), Some(plain), "{family}");
+        assert_eq!(db.resolve(family, "Regular").map(|(f, _)| f.id()), Some(plain), "{family}");
+        assert_eq!(db.similar_families(family, &[family.to_string()]), [family], "{family}");
+        assert!(advance(&db, family, 20.0) > 0.0, "{family}");
+    }
 }
 
 /// A composite font `name` whose Roman part is set at `size` percent.
@@ -238,7 +294,7 @@ fn nested_loans_of_one_name_use_each_documents_definition() {
     let (a, b) = (roman_at("CF Shared", 50.0), roman_at("CF Shared", 75.0));
     db.set_composite_font(&a);
     let (half, three_quarters) = (advance(&db, "JetBrains Mono", 10.0), advance(&db, "JetBrains Mono", 15.0));
-    // Lending looks the name up among the installed families, which catalogs them the first time.
+    // Looking a name up among the installed families catalogs them the first time.
     assert!(!db.has_installed_family("CF Shared"));
     let plain = db.generation();
     let outer = db.lend_composite_fonts(std::slice::from_ref(&a));
@@ -283,7 +339,7 @@ fn a_lent_document_does_not_use_another_documents_composite_font() {
     assert!((advance(&db, "CF Only B", 20.0) - half).abs() < 1e-9);
     let missing = advance(&db, "CF Nowhere", 20.0);
     assert!((missing - half).abs() > 1e-6, "the missing font draws otherwise");
-    // Lending looks the name up among the installed families, which catalogs them the first time.
+    // Looking a name up among the installed families catalogs them the first time.
     assert!(!db.has_installed_family("CF Only A"));
     let plain = db.generation();
     {
@@ -371,6 +427,8 @@ fn composite_fonts_for_text_follow_each_characters_part() {
     let pair = |family: &str| (family.to_string(), "Regular".to_string());
     assert_eq!(fonts("A1"), [pair("JetBrains Mono"), pair("Inter")]);
     assert_eq!(fonts(""), [pair("Source Sans 3")]);
+    assert_eq!(fonts("\n"), [], "a line break alone draws no glyph");
+    assert_eq!(fonts("\nA\t"), [pair("JetBrains Mono")]);
     assert!(db.composite_fonts_for("Inter", "A").is_none());
     let exact = db.composite_coverage("Parts", &["A1"]).unwrap();
     assert_eq!((exact.status, exact.lacking.len()), (FontMatch::Exact, 0));
@@ -387,6 +445,28 @@ fn composite_fonts_for_text_follow_each_characters_part() {
     assert_eq!(db.stored_family("No Such Kana Font", "Regular"), None);
 }
 
+/// Coverage in a case setting is checked on the characters drawn: the capitals in All Caps, and in
+/// place of the lowercase letters in Small Caps.
+#[test]
+fn composite_cased_coverage_checks_the_characters_drawn() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let outline = kurbo::Rect::new(50.0, 0.0, 450.0, 700.0).to_path(0.1);
+    let glyphs = ['H', 'a', 'á'].map(|ch| FileGlyph { ch, outline: outline.clone(), advance: 500.0 });
+    let info = FileFontInfo { family: "Cased Roman Test".into(), style: "Regular".into(), ..Default::default() };
+    assert_eq!(db.add_font(build_file_font(&info, &glyphs).unwrap()), 1);
+    let mut f = mixed("Cased");
+    f.parts.roman.font = "Cased Roman Test".into();
+    db.set_composite_font(&f);
+    let lacking = |st: &CharStyle| db.composite_cased_coverage("Cased", &["hHa"], st).unwrap().lacking;
+    let plain = CharStyle::default();
+    assert_eq!(lacking(&plain), ['h']);
+    assert_eq!(lacking(&CharStyle { all_caps: true, ..plain.clone() }), ['A']);
+    assert_eq!(lacking(&CharStyle { small_caps: Some(70.0), ..plain.clone() }), ['A']);
+    // The part's font has á and no glyph for its accent alone.
+    assert_eq!(db.composite_cased_coverage("Cased", &["a\u{301}"], &plain).unwrap().lacking, Vec::<char>::new());
+    assert_eq!(db.composite_coverage("Cased", &["a\u{301}H\u{301}"]).unwrap().lacking, ['\u{301}']);
+}
+
 /// A composite font resolves to its base font as an exact match, lists first in the font menus,
 /// and is gone from them once removed.
 #[test]
@@ -399,6 +479,19 @@ fn composite_fonts_resolve_to_their_base_and_list_first() {
     assert_eq!((face.family.as_str(), how), ("Source Sans 3", FontMatch::Exact));
     assert!(db.has_family("Zeta Mixed"));
     assert_eq!(db.menu_family_list().first().map(String::as_str), Some("Zeta Mixed"));
+    // While a guard lends other fonts, the menus list those instead, and an empty loan lists none.
+    let starts = |names: &[&str]| {
+        let menu = db.menu_family_list();
+        assert_eq!(menu[..names.len()], *names);
+        assert!(!menu[names.len()..].iter().any(|f| f.ends_with(" Mixed")), "{menu:?}");
+    };
+    {
+        let _lent = db.lend_document_composite_fonts(&[mixed("Omega Mixed"), mixed("Alpha Mixed")]);
+        starts(&["Alpha Mixed", "Omega Mixed"]);
+        let _none = db.lend_document_composite_fonts(&[]);
+        starts(&[]);
+    }
+    starts(&["Zeta Mixed"]);
     // Registering the same definition again changes nothing.
     let generation = db.generation();
     db.set_composite_font(&mixed("Zeta Mixed"));
@@ -412,4 +505,201 @@ fn composite_fonts_resolve_to_their_base_and_list_first() {
     assert!(!db.remove_composite_font("Zeta Mixed"));
     assert!(!db.menu_family_list().iter().any(|f| f == "Zeta Mixed"));
     assert!(!db.has_family("Zeta Mixed"));
+}
+
+/// The families that `t` draws each run in, in name order.
+fn drawn_families(db: &FontDb, t: &TextObject) -> Vec<Vec<String>> {
+    let fonts = db.drawn_fonts(t, &layout(db, t));
+    fonts.into_iter().map(|run| run.into_iter().map(|(family, _)| family).collect()).collect()
+}
+
+#[test]
+fn inline_graphic_counts_only_its_reading_fonts() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let mut font = mixed("Inline Reading");
+    font.parts.roman.font = "Missing Inline Reading Part".into();
+    db.set_composite_font(&font);
+    let mut t = TextObject::point(Point::ZERO, "漢", style("Source Sans 3", 20.0));
+    let art = vectorcraft_doc::InlineArt { bounds: Some(Rect::new(0.0, 0.0, 20.0, 10.0)), ..vectorcraft_doc::InlineArt::new("Mark") };
+    t.runs.push(TextRun::inline(art, style(&font.name, 20.0)));
+    assert!(drawn_families(&db, &t)[1].is_empty());
+
+    t.ruby.push(vectorcraft_doc::RubySpan::new(3, 6, "ab"));
+    let lay = layout(&db, &t);
+    assert_eq!(lay.ruby_readings.first().map(|r| r.run), Some(1));
+    let expected = BTreeSet::from([(font.parts.roman.font, "Regular".into())]);
+    assert_eq!(db.drawn_fonts(&t, &lay)[1], expected);
+    assert_eq!(db.composite_ruby_fonts(&t), expected);
+
+    let mut written = WrittenType::default();
+    written.note_outlined(&db, &t, &lay, &|st| st.font_family == font.name, &|_| false);
+    assert_eq!(written.outlined_fonts, expected);
+
+    let omitted = crate::layout::with_ruby_work_limit(0, || layout(&db, &t));
+    assert!(omitted.ruby_omitted && !omitted.overflow);
+    assert!(omitted.ruby_readings.is_empty());
+    assert_eq!(crate::layout::with_ruby_work_limit(0, || db.composite_ruby_fonts(&t)), expected);
+    assert!(db.drawn_fonts(&t, &omitted)[1].is_empty());
+}
+
+/// Laid out type in a composite font counts only the parts of the characters it draws: those past
+/// the frame don't count, and the readings and list markers do.
+#[test]
+fn drawn_fonts_are_those_of_the_characters_ruby_and_markers_with_glyphs() {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.set_composite_font(&mixed("Drawn"));
+    let mut t = TextObject::point(Point::ZERO, "漢字12", style("Drawn", 20.0));
+    assert_eq!(drawn_families(&db, &t), [["Inter", "Source Sans 3"]]);
+    let frame = Rect::new(0.0, 0.0, 24.0, 30.0);
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
+    t.xf = Affine::IDENTITY;
+    let lay = layout(&db, &t);
+    assert!(!lay.glyphs.is_empty() && lay.glyphs.iter().all(|g| g.byte < 6), "CONTROL: the numerals don't fit");
+    assert_eq!(drawn_families(&db, &t), [["Source Sans 3"]]);
+
+    // A run in a font of its own that doesn't fit draws nothing.
+    t.runs.push(TextRun::new("A", style("Inter", 20.0)));
+    assert_eq!(drawn_families(&db, &t), [vec!["Source Sans 3".to_string()], vec![]]);
+
+    let mut ruby = TextObject::point(Point::ZERO, "漢字", style("Drawn", 20.0));
+    ruby.runs.push(TextRun::new("1", style("Drawn", 20.0)));
+    ruby.ruby = vec![vectorcraft_doc::RubySpan::new(0, 3, "ab")];
+    assert!(db.has_composite_ruby(&ruby));
+    assert_eq!(drawn_families(&db, &ruby), [vec!["JetBrains Mono", "Source Sans 3"], vec!["Inter"]]);
+    let readings: Vec<String> = db.composite_ruby_fonts(&ruby).into_iter().map(|(family, _)| family).collect();
+    assert_eq!(readings, ["JetBrains Mono"]);
+    ruby.runs[0].style.font_family = "Inter".into();
+    assert!(db.composite_ruby_fonts(&ruby).is_empty(), "a reading over type in a plain font uses that font");
+
+    let mut listed = TextObject::point(Point::ZERO, "漢", style("Drawn", 20.0));
+    listed.para.list = Some(vectorcraft_doc::text::ParaList::numbered(vectorcraft_doc::text::NumberStyle::Arabic));
+    let lay = layout(&db, &listed);
+    let marker = lay.glyphs[lay.markers.first().expect("a list marker").glyphs.start].font_id;
+    assert_eq!(marker, face_id(&db, "Source Sans 3"), "CONTROL: the marker takes the part of the first character");
+    assert_eq!(drawn_families(&db, &listed), [["Source Sans 3"]]);
+}
+
+/// The hyphen of a line that breaks at a soft hyphen counts with the letters before it, not with the
+/// numerals after it that don't fit the frame.
+#[test]
+fn drawn_fonts_leave_out_the_character_after_a_line_end_hyphen() {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.set_composite_font(&mixed("Hyphened"));
+    // The class of the soft hyphen itself is that of the Kanji part, which is also in the first line.
+    let mut t = TextObject::point(Point::ZERO, "漢ab\u{AD}123456", style("Hyphened", 20.0));
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 60.0, 30.0).to_path(0.1)) };
+    t.xf = Affine::IDENTITY;
+    let lay = layout(&db, &t);
+    let numerals = "漢ab\u{AD}".len();
+    assert!(lay.glyphs.iter().any(|g| g.len == 0 && g.byte == numerals), "CONTROL: the line ends in a hyphen");
+    assert!(lay.glyphs.iter().all(|g| g.len == 0 || g.byte < numerals), "CONTROL: the numerals don't fit");
+    assert_eq!(drawn_families(&db, &t), [["JetBrains Mono", "Source Sans 3"]]);
+}
+
+/// Line breaks draw no glyph, so the part they fall in doesn't count, and they keep the characters
+/// around them apart.
+#[test]
+fn drawn_fonts_leave_out_line_breaks() {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.set_composite_font(&mixed("Breaks"));
+    let t = TextObject::point(Point::ZERO, "漢\n字", style("Breaks", 20.0));
+    assert_eq!(drawn_families(&db, &t), [["Source Sans 3"]]);
+    let whole = db.composite_fonts_for("Breaks", "漢\n字").unwrap();
+    assert_eq!(whole, [("Source Sans 3".to_string(), "Regular".to_string())]);
+
+    let accent = TextObject::point(Point::ZERO, "漢\n\u{301}", style("Breaks", 20.0));
+    assert!(layout(&db, &accent).glyphs.iter().any(|g| g.byte == 4), "CONTROL: the accent has a glyph");
+    assert_eq!(drawn_families(&db, &accent), [["JetBrains Mono", "Source Sans 3"]]);
+}
+
+/// A list marker and a tab leader draw glyphs at a tab, so the part that the tab falls in counts for
+/// them, in outlined and in live type. A tab without either still counts for nothing.
+#[test]
+fn fonts_of_markers_and_tab_leaders_count_in_type_of_tabs_alone() {
+    use vectorcraft_doc::text::{NumberStyle, ParaList, TabAlign, TabStop};
+
+    let db = FontDb::with_font_dirs(vec![]);
+    db.set_composite_font(&mixed("Tabs"));
+    let plain = TextObject::point(Point::ZERO, "\t", style("Tabs", 20.0));
+    let mut listed = plain.clone();
+    listed.para.list = Some(ParaList::numbered(NumberStyle::Arabic));
+    let mut led = plain.clone();
+    led.para.tabs = vec![TabStop { position: 100.0, align: TabAlign::Left, leader: ".".into(), align_on: '.' }];
+
+    let lay = layout(&db, &listed);
+    let marker = lay.glyphs[lay.markers.first().expect("a list marker").glyphs.start].font_id;
+    assert_eq!(marker, face_id(&db, "JetBrains Mono"), "CONTROL: the marker takes the part of the tab");
+    let lay = layout(&db, &led);
+    let tab = lay.glyphs.first().expect("the tab");
+    assert!(!tab.outline.elements().is_empty(), "CONTROL: the leader is drawn");
+    assert_eq!(tab.font_id, face_id(&db, "JetBrains Mono"), "CONTROL: the leader takes the part of the tab");
+
+    let roman = BTreeSet::from([("JetBrains Mono".to_string(), "Regular".to_string())]);
+    for (what, t, expected) in [("plain", &plain, BTreeSet::new()), ("listed", &listed, roman.clone()), ("led", &led, roman)] {
+        assert_eq!(db.drawn_fonts(t, &layout(&db, t)), std::slice::from_ref(&expected), "{what}");
+        let mut written = WrittenType::default();
+        written.note_live(&db, t, &|_| false);
+        assert_eq!(written.live_fonts, expected, "{what}");
+        let mut carried = WrittenType::default();
+        carried.note_live(&db, t, &|_| true);
+        assert_eq!(carried.live_fonts, BTreeSet::new(), "{what}: the document carries the font");
+    }
+}
+
+/// Type of a placed file counts the parts of that file's composite font, also when the document has
+/// another of the same name.
+#[test]
+fn drawn_fonts_of_placed_type_are_those_of_its_file() {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.set_composite_font(&mixed("Placed"));
+    let mut t = TextObject::point(Point::ZERO, "漢", style("Placed", 20.0));
+    t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 3, "a")];
+    assert_eq!(drawn_families(&db, &t), [["JetBrains Mono", "Source Sans 3"]]);
+    let mut own = mixed("Placed");
+    own.parts.kanji.font = "Inter".into();
+    own.parts.roman.font = "Source Serif 4".into();
+    t.placed_composite_fonts = Some(vectorcraft_doc::Shared::new(vec![own]));
+    assert_eq!(drawn_families(&db, &t), [["Inter", "Source Serif 4"]]);
+    let expected = BTreeSet::from([("Source Serif 4".to_string(), "Regular".to_string())]);
+    assert_eq!(db.composite_ruby_fonts(&t), expected);
+
+    // Type on a path draws no readings.
+    let line = kurbo::Line::new((0.0, 0.0), (200.0, 0.0)).to_path(0.1);
+    t.kind = TextKind::OnPath { path: PathData::from_bezpath(&line), start: 0.0, end: None };
+    assert!(db.composite_ruby_fonts(&t).is_empty());
+    assert_eq!(drawn_families(&db, &t), [["Inter"]]);
+}
+
+/// A reading over a base on two lines is split between them, and each piece is set in the font of its
+/// own line's base text.
+#[test]
+fn drawn_fonts_split_a_reading_between_the_lines_of_its_base() {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.set_composite_font(&mixed("Split"));
+    let mut t = TextObject::point(Point::ZERO, "漢", style("Split", 20.0));
+    t.runs.push(TextRun::new("字", style("Source Sans 3", 20.0)));
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 24.0, 200.0).to_path(0.1)) };
+    t.xf = Affine::IDENTITY;
+    t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 6, "a1")];
+    let lay = layout(&db, &t);
+    let parts: Vec<(usize, &str)> = lay.ruby_readings.iter().map(|r| (r.run, r.text.as_str())).collect();
+    assert_eq!(parts, [(0, "a"), (1, "1")]);
+    assert_eq!(drawn_families(&db, &t), [vec!["JetBrains Mono", "Source Sans 3"], vec!["Source Sans 3"]]);
+    let readings = |t: &TextObject| -> Vec<String> { db.composite_ruby_fonts(t).into_iter().map(|(family, _)| family).collect() };
+    assert_eq!(readings(&t), ["JetBrains Mono"]);
+    // Text after the base that doesn't fit leaves the parts of a reading that does as they are.
+    let mut longer = t.clone();
+    longer.runs.push(TextRun::new("漢".repeat(20), style("Source Sans 3", 20.0)));
+    assert!(layout(&db, &longer).overflow, "CONTROL: the text after the base doesn't fit");
+    assert_eq!(readings(&longer), ["JetBrains Mono"]);
+    // The composite font on the second line sets only the numeral.
+    t.runs[0].style.font_family = "Source Sans 3".into();
+    t.runs[1].style.font_family = "Split".into();
+    assert_eq!(readings(&t), ["Inter"]);
+    // The line of the base doesn't fit: the whole reading counts in the font of its first base character.
+    t.ruby[0].start = 3;
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 24.0, 30.0).to_path(0.1)) };
+    let lay = layout(&db, &t);
+    assert!(lay.overflow && lay.ruby_readings.is_empty(), "CONTROL: only the first line fits");
+    assert_eq!(readings(&t), ["Inter", "JetBrains Mono"]);
 }

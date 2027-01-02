@@ -1,9 +1,15 @@
 //! A connector is a path with optional bindings to ports on other objects.
 
+use std::collections::HashMap;
+
 use craft_geom::{Affine, BezPath, Homography, PathData, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::{Document, LiveShape, Node, NodeId, NodeKind, SymbolBoxes};
+
+mod stored;
+
+pub use stored::{Before, MovedRoutes, Space, Targets, ends, same_path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,6 +54,12 @@ impl Binding {
         PortFrame::new(doc, doc.node(self.object)?, symbols, true)?.resolve(self.port)
     }
 
+    /// The position and outward direction of the port on `target`, the bound object in art that is not on
+    /// the layers, in the coordinates of that art.
+    pub fn resolve_on(self, target: &Node, symbols: &SymbolBoxes) -> Option<(Point, Vec2)> {
+        PortFrame::of(target, symbols)?.resolve(self.port)
+    }
+
     /// Resolve the ports on one object, measuring its frame once.
     pub fn on_object(doc: &Document, node: &Node, symbols: &SymbolBoxes) -> impl Iterator<Item = (Self, Point, Vec2)> {
         let object = node.id;
@@ -82,22 +94,28 @@ enum PortGeometry {
 
 impl PortFrame {
     fn new(doc: &Document, node: &Node, symbols: &SymbolBoxes, existing: bool) -> Option<Self> {
-        if node.extras().connector.is_some()
-            || node.is_ruler_guide()
-            || matches!(node.kind, NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. })
-        {
-            return None;
-        }
+        let frame = Self::of(node, symbols)?;
         // Hidden envelope sources are unavailable for new links. Compound and imported
         // clipping masks may have no path-level clipping flag.
         if doc.ancestry(node.id).is_some_and(|chain| {
             chain.windows(2).any(|pair| {
                 doc.node(pair[0]).is_some_and(|parent| {
                     !existing && matches!(parent.kind, NodeKind::Envelope { editing: false, .. })
-                        || parent.clips() && parent.children().and_then(|children| children.first()).is_some_and(|mask| mask.id == pair[1])
+                        || parent.clipping_path().is_some_and(|mask| mask.id == pair[1])
                 })
             })
         }) {
+            return None;
+        }
+        Some(frame)
+    }
+
+    /// The frame of `node` by itself, wherever it is.
+    fn of(node: &Node, symbols: &SymbolBoxes) -> Option<Self> {
+        if node.extras().connector.is_some()
+            || node.is_ruler_guide()
+            || matches!(node.kind, NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. })
+        {
             return None;
         }
         let live = node.live_shape();
@@ -118,7 +136,10 @@ impl PortFrame {
                 };
                 (PortGeometry::Bounds(path.bounds()?), *xf)
             }
-            (NodeKind::SymbolInstance { symbol, xf }, _) => (PortGeometry::Bounds(symbols.art(symbol)?.geometric), *xf),
+            (NodeKind::SymbolInstance { symbol, xf }, _) => {
+                let (bounds, axes) = symbols.placed_box(node, symbol, *xf)?;
+                (PortGeometry::Bounds(bounds), axes)
+            }
             (NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }, _) => path_port_frame(node, symbols)?,
             _ => return None,
         };
@@ -161,8 +182,7 @@ impl PortFrame {
 }
 
 fn path_port_frame(node: &Node, symbols: &SymbolBoxes) -> Option<(PortGeometry, Affine)> {
-    let box_frame = || crate::orient::OrientedBox { angle: node.bbox_angle, rect: Rect::ZERO }.to_doc();
-    let xf = node.extras().port_frame.unwrap_or_else(box_frame);
+    let xf = node.extras().port_frame.unwrap_or_else(|| node.box_port_frame());
     if !xf.is_finite() {
         return None;
     }
@@ -284,9 +304,110 @@ pub struct Connector {
     pub route: Route,
     pub start: Option<Binding>,
     pub end: Option<Binding>,
-    /// A copy that lost one link keeps its placed path until a port moves or an endpoint is edited.
+    /// A copy that lost one link, or came from a placed file or a symbol instance, keeps its path
+    /// until a port moves away from its end or an endpoint is edited. An edit clears it for a copy
+    /// attached at both ends whose path is the route between its ports.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_copied_route: bool,
+}
+
+impl Node {
+    /// Sets [`Connector::keep_copied_route`] for the attached connectors in this art, a copy that is
+    /// placed by a transform: a turned elbow route keeps its slant.
+    pub fn keep_connector_routes(&mut self) {
+        if let Some(connector) = self.extras_if_any().and_then(|extras| extras.connector.as_mut()) {
+            connector.keep_copied_route = connector.start.is_some() || connector.end.is_some();
+        }
+        for child in self.children_mut().into_iter().flatten() {
+            std::sync::Arc::make_mut(child).keep_connector_routes();
+        }
+    }
+}
+
+/// The transform that places a copy rounds its ports and its path apart by less than this, in points.
+pub const PLACED_ROUNDING: f64 = 1e-6;
+
+impl Document {
+    /// Checks each connector end in `art` against its target in `art` or, if absent there, in the
+    /// document. For a group target in `art`, attaches the end to the first descendant in paint order,
+    /// clipping paths left out, whose port of the same kind is within [`PLACED_ROUNDING`]. Detaches ends
+    /// with no matching port.
+    /// The connectors keep their paths. `art` is outside the document, and this skips opacity masks.
+    pub fn release_moved_connector_ends(&self, art: &mut Node) {
+        let mut wires = vec![];
+        art.walk(&mut |n| {
+            if let Some(connector) = n.extras().connector
+                && (connector.start.is_some() || connector.end.is_some())
+            {
+                wires.push((n, connector));
+            }
+        });
+        if wires.is_empty() {
+            return;
+        }
+        let mut held: HashMap<_, _> = wires
+            .iter()
+            .flat_map(|(_, connector)| [connector.start, connector.end].into_iter().flatten())
+            .map(|binding| (binding.object, None))
+            .collect();
+        art.walk(&mut |n| {
+            if let Some(target) = held.get_mut(&n.id) {
+                *target = Some(n);
+            }
+        });
+        let boxes = self.symbol_boxes();
+        let group_ports: HashMap<_, _> = held.values().flatten().filter_map(|target| group_port_frames(target, &boxes)).collect();
+        let at = |binding: Binding, end: Option<Point>| {
+            let end = end?;
+            let matches = |frame: PortFrame| frame.resolve(binding.port).is_some_and(|(port, _)| port.distance(end) < PLACED_ROUNDING);
+            if let Some(frames) = group_ports.get(&binding.object) {
+                return frames.iter().find_map(|&(object, frame)| matches(frame).then_some(Binding { object, ..binding }));
+            }
+            let target = held.get(&binding.object).copied().flatten().or_else(|| self.node(binding.object))?;
+            matches(PortFrame::of(target, &boxes)?).then_some(binding)
+        };
+        let mut kept = HashMap::new();
+        for (n, mut connector) in wires {
+            let part = n.path_data().and_then(|path| path.subpaths.first());
+            connector.start = connector.start.and_then(|b| at(b, part.and_then(|p| p.anchors.first()).map(|a| a.p)));
+            connector.end = connector.end.and_then(|b| at(b, part.and_then(|p| p.anchors.last()).map(|a| a.p)));
+            connector.keep_copied_route = connector.start.is_some() || connector.end.is_some();
+            kept.insert(n.id, connector);
+        }
+        put_connectors(art, &kept);
+    }
+}
+
+/// Measures the port frames of a group's descendants in paint order, without those of clipping paths.
+fn group_port_frames(group: &Node, boxes: &SymbolBoxes) -> Option<(NodeId, Vec<(NodeId, PortFrame)>)> {
+    if !matches!(group.kind, NodeKind::Group { .. }) {
+        return None;
+    }
+    let mut frames = vec![];
+    add_port_frames_inside(group, boxes, &mut frames);
+    Some((group.id, frames))
+}
+
+/// Adds the port frames of the descendants of `n` to `frames`. A clipping path, with all in it, has no
+/// ports to attach to, also when it is a compound path or has no mark of its own ([`PortFrame::new`]).
+fn add_port_frames_inside(n: &Node, boxes: &SymbolBoxes, frames: &mut Vec<(NodeId, PortFrame)>) {
+    let clip = n.clipping_path_index();
+    for (i, child) in n.children().into_iter().flatten().enumerate() {
+        if Some(i) != clip {
+            frames.extend(PortFrame::of(child, boxes).map(|frame| (child.id, frame)));
+            add_port_frames_inside(child, boxes, frames);
+        }
+    }
+}
+
+/// Gives the objects of `n` the connectors that `kept` has for their ids.
+fn put_connectors(n: &mut Node, kept: &HashMap<NodeId, Connector>) {
+    if let Some(connector) = kept.get(&n.id) {
+        n.extras_mut().connector = Some(*connector);
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        put_connectors(std::sync::Arc::make_mut(child), kept);
+    }
 }
 
 #[cfg(test)]
@@ -422,6 +543,180 @@ mod tests {
         assert!(doc.connectors);
     }
 
+    #[test]
+    fn a_copy_attached_at_both_ends_keeps_its_drawn_route_only_when_the_source_does() {
+        use std::sync::Arc;
+        for kept in [false, true] {
+            let mut doc = Document::new(500.0, 500.0);
+            let shape = |x: f64| craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 20.0));
+            let a = Node::path(doc.alloc_id(), shape(0.0), Appearance::default_art());
+            let b = Node::path(doc.alloc_id(), shape(100.0), Appearance::default_art());
+            let line = Route::Straight.path(Point::new(40.0, 10.0), Point::new(100.0, 10.0), Vec2::ZERO, Vec2::ZERO);
+            let mut wire = Node::path(doc.alloc_id(), line, Appearance::default_art());
+            wire.extras_mut().connector = Some(Connector {
+                route: Route::Straight,
+                start: Some(Binding { object: a.id, port: Port::Right }),
+                end: Some(Binding { object: b.id, port: Port::Left }),
+                keep_copied_route: kept,
+            });
+            let copies = doc.reid_connector_parts(&[Arc::new(a), Arc::new(b), Arc::new(wire)]);
+            let copied = copies[2].extras().connector.unwrap();
+            assert_eq!([copied.start, copied.end].map(|end| end.map(|end| end.object)), [Some(copies[0].id), Some(copies[1].id)]);
+            assert_eq!(copied.keep_copied_route, kept);
+        }
+    }
+
+    /// Two rectangles joined by a straight connector, starting at horizontal position `x`.
+    fn joined(doc: &mut Document, x: f64) -> Vec<std::sync::Arc<Node>> {
+        let square = |x: f64| craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 20.0));
+        let a = Node::path(doc.alloc_id(), square(x), Appearance::default_art());
+        let b = Node::path(doc.alloc_id(), square(x + 100.0), Appearance::default_art());
+        let line = Route::Straight.path(Point::new(x + 40.0, 10.0), Point::new(x + 100.0, 10.0), Vec2::ZERO, Vec2::ZERO);
+        let mut wire = Node::path(doc.alloc_id(), line, Appearance::default_art());
+        wire.extras_mut().connector = Some(Connector {
+            route: Route::Straight,
+            start: Some(Binding { object: a.id, port: Port::Right }),
+            end: Some(Binding { object: b.id, port: Port::Left }),
+            keep_copied_route: false,
+        });
+        [a, b, wire].into_iter().map(std::sync::Arc::new).collect()
+    }
+
+    /// `parts` are the art of [`joined`], its connector attached to both squares.
+    fn assert_joined(parts: &[std::sync::Arc<Node>]) {
+        let connector = parts[2].extras().connector.unwrap();
+        assert_eq!([connector.start, connector.end].map(|end| end.map(|end| end.object)), [Some(parts[0].id), Some(parts[1].id)]);
+    }
+
+    /// The same art twice, in a group each and next to each other: after the second copy got IDs of its
+    /// own, and in a drawn copy of it all, each connector goes with its own squares.
+    #[test]
+    fn repeated_art_keeps_each_connector_with_its_own_copy() {
+        use std::sync::Arc;
+        for grouped in [false, true] {
+            let mut doc = Document::new(500.0, 500.0);
+            let first = joined(&mut doc, 0.0);
+            let mut second = first.clone();
+            second.iter_mut().for_each(|n| Arc::make_mut(n).transform(Affine::translate((200.0, 0.0)), false));
+            let children =
+                if grouped { [first, second].map(|art| Arc::new(Node::group(doc.alloc_id(), art))).to_vec() } else { [first, second].concat() };
+            let mut art = Node::group(doc.alloc_id(), children);
+            let copies = |art: &Node| -> Vec<Arc<Node>> {
+                let children = art.children().unwrap();
+                if grouped { children.iter().flat_map(|group| group.children().unwrap().clone()).collect() } else { children.clone() }
+            };
+
+            let drawn = copies(&doc.reid_drawn(art.clone()));
+            assert_eq!(drawn.len(), 6);
+            assert_ne!(drawn[0].id, drawn[3].id);
+            assert_ne!(drawn[1].id, drawn[4].id);
+            drawn.chunks(3).for_each(assert_joined);
+
+            doc.with_connectors_kept(&mut art, |doc, art| {
+                let children = art.children_mut().unwrap();
+                let repeated = if grouped { Arc::make_mut(&mut children[1]).children_mut().unwrap().as_mut_slice() } else { &mut children[3..] };
+                repeated.iter_mut().for_each(|n| Arc::make_mut(n).id = doc.alloc_id());
+            });
+            let kept = copies(&art);
+            assert_ne!(kept[0].id, kept[3].id);
+            kept.chunks(3).for_each(assert_joined);
+        }
+    }
+
+    /// A drawn copy keeps the end whose port is there and detaches the one whose object the art moved.
+    #[test]
+    fn a_drawn_copy_detaches_an_end_away_from_its_port() {
+        let mut doc = Document::new(500.0, 500.0);
+        let mut art = joined(&mut doc, 0.0);
+        std::sync::Arc::make_mut(&mut art[1]).transform(Affine::translate((0.0, 30.0)), false);
+        let copy = doc.reid_drawn_with_connectors(Node::group(NodeId(0), art), NodeId(777));
+        assert_eq!(copy.id, NodeId(777));
+        let copies = copy.children().unwrap();
+        let connector = copies[2].extras().connector.unwrap();
+        assert_eq!(connector.start.map(|end| end.object), Some(copies[0].id));
+        assert_eq!((connector.end, connector.keep_copied_route), (None, true));
+    }
+
+    #[test]
+    fn a_group_target_uses_the_first_matching_port_in_paint_order() {
+        use std::sync::Arc;
+
+        let mut doc = Document::new(500.0, 500.0);
+        let mut parts = joined(&mut doc, 0.0);
+        let target = parts[0].id;
+        let children = [2.0, 0.5, 0.0].map(|offset| {
+            let mut child = doc.reid(&parts[0]);
+            child.transform(Affine::translate((offset * PLACED_ROUNDING, 0.0)), false);
+            Arc::new(child)
+        });
+        let first_match = children[1].id;
+        parts[0] = Arc::new(Node::group(target, children.into()));
+        let wire = Arc::make_mut(&mut parts[2]);
+        let mut connector = wire.extras().connector.unwrap();
+        connector.end = Some(Binding { object: target, port: Port::Left });
+        wire.extras_mut().connector = Some(connector);
+        let mut art = Node::group(doc.alloc_id(), parts);
+
+        doc.release_moved_connector_ends(&mut art);
+
+        let connector = art.children().unwrap()[2].extras().connector.unwrap();
+        assert_eq!(connector.start, Some(Binding { object: first_match, port: Port::Right }));
+        assert_eq!((connector.end, connector.keep_copied_route), (None, true));
+    }
+
+    /// An end goes to the painted member of a clip group, not to the compound clipping path below it with
+    /// the same port, so the document still finds the port. The target is the clip group or a group around it.
+    #[test]
+    fn a_group_target_does_not_use_the_port_of_a_clipping_path() {
+        use std::sync::Arc;
+
+        for nested in [false, true] {
+            let mut doc = Document::new(500.0, 500.0);
+            let mut parts = joined(&mut doc, 0.0);
+            let target = parts[0].id;
+            let outline = Arc::new(doc.reid(&parts[0]));
+            let mask = Node::new(doc.alloc_id(), NodeKind::Compound { children: vec![outline], rule: Default::default() });
+            let painted = Arc::new(doc.reid(&parts[0]));
+            let member = painted.id;
+            let clip = |id| Node::new(id, NodeKind::Group { children: vec![Arc::new(mask), painted], clip: true });
+            let group = if nested { Node::group(target, vec![Arc::new(clip(doc.alloc_id()))]) } else { clip(target) };
+            parts[0] = Arc::new(group);
+            let wire = parts[2].id;
+            let mut art = Node::group(doc.alloc_id(), parts);
+
+            doc.release_moved_connector_ends(&mut art);
+
+            let layer = doc.default_layer().unwrap();
+            doc.insert(Some(layer), 0, art).unwrap();
+            let start = doc.node(wire).unwrap().extras().connector.unwrap().start;
+            assert_eq!(start, Some(Binding { object: member, port: Port::Right }), "nested: {nested}");
+            let (port, _) = start.unwrap().resolve_existing(&doc, &doc.symbol_boxes()).unwrap();
+            assert!(port.distance(Point::new(40.0, 10.0)) < PLACED_ROUNDING, "nested: {nested}, {port:?}");
+        }
+    }
+
+    /// Placed copies of art lose their IDs, and the connector in each goes with its own squares. So does
+    /// the connector of brush art that a stroke in the copy was made into.
+    #[test]
+    fn placed_copies_without_ids_keep_each_connector_with_its_own_copy() {
+        let mut doc = Document::new(500.0, 500.0);
+        let mut parts = joined(&mut doc, 0.0);
+        parts.push(std::sync::Arc::new(Node::path(doc.alloc_id(), PathData::default(), Appearance::default_art())));
+        let mut placed = vec![];
+        for x in [0.0, 200.0] {
+            placed.extend(parts[..3].iter().map(|part| crate::pattern::placed_copy(part, Affine::translate((x, 0.0)), false)));
+            let brushed = joined(&mut doc, x);
+            placed.push(Node::group(NodeId(0), brushed));
+        }
+        let copies: Vec<_> = doc.reid_placed_parts(&parts, placed).into_iter().map(std::sync::Arc::new).collect();
+        assert_eq!(copies.len(), 8);
+        assert_ne!(copies[0].id, copies[4].id);
+        for copy in copies.chunks(4) {
+            assert_joined(&copy[..3]);
+            assert_joined(copy[3].children().unwrap());
+        }
+    }
+
     fn insert_live(doc: &mut Document, shape: LiveShape) -> NodeId {
         let id = doc.alloc_id();
         let mut node = Node::path(id, shape.to_path(), Appearance::default_art());
@@ -445,6 +740,33 @@ mod tests {
         assert_eq!(Binding { object, port: Port::Center }.resolve(&doc, &symbols), Some((Point::new(100.0, 100.0), Vec2::ZERO)));
     }
 
+    /// A rounded shape that placed art stretches or shears becomes a plain path. Its ports stay on the sides that
+    /// it had, moved with the art.
+    #[test]
+    fn the_ports_of_a_stretched_live_shape_stay_on_its_sides() {
+        let place = Affine::translate((30.0, 20.0)) * Affine::rotate(0.4);
+        let (radii_relative, kinds) = (false, Default::default());
+        for (what, shape) in [
+            ("a rectangle", LiveShape::Rectangle { w: 100.0, h: 60.0, radii: [10.0; 4], kinds, radii_relative, xf: Affine::IDENTITY }),
+            ("a turned rectangle", LiveShape::Rectangle { w: 100.0, h: 60.0, radii: [10.0; 4], kinds, radii_relative, xf: place }),
+            ("a square corner", LiveShape::Rectangle { w: 100.0, h: 60.0, radii: [0.0; 4], kinds, radii_relative, xf: Affine::IDENTITY }),
+            ("a star", LiveShape::Star { r1: 40.0, r2: 20.0, points: 5, xf: place, radii: vec![3.0; 10], kinds: vec![], radii_relative }),
+        ] {
+            for a in [Affine::new([1.0, 0.0, 0.5, 1.0, 0.0, 0.0]), Affine::scale_non_uniform(3.0, 1.0), Affine::translate((5.0, 6.0))] {
+                let mut doc = Document::new(500.0, 500.0);
+                let object = insert_live(&mut doc, shape.clone());
+                let ports = |doc: &Document| {
+                    [Port::Top, Port::Right, Port::Bottom, Port::Left]
+                        .map(|port| Binding { object, port }.resolve(doc, &doc.symbol_boxes()).expect("the shape has ports").0)
+                };
+                let before = ports(&doc);
+                doc.node_mut(object).unwrap().transform(a, crate::Scaling { stretch_corners: true, ..Default::default() });
+                let off: Vec<f64> = ports(&doc).iter().zip(before).map(|(now, was)| now.distance(a * was)).collect();
+                assert!(off[0] < 1e-6 && off[1] < 1e-6 && off[2] < 1e-6 && off[3] < 1e-6, "{what} moved by {a:?}: {off:?}");
+            }
+        }
+    }
+
     #[test]
     fn star_bottom_port_follows_its_local_bounds_when_rotated() {
         let mut doc = Document::new(300.0, 300.0);
@@ -454,6 +776,52 @@ mod tests {
         let (point, _) = Binding { object, port: Port::Bottom }.resolve(&doc, &doc.symbol_boxes()).unwrap();
         let local_bottom = 40.0 * 36.0_f64.to_radians().cos();
         assert!(point.distance(xf * Point::new(0.0, local_bottom)) < 1e-9, "port follows the star's local bottom: {point:?}");
+    }
+
+    fn sliced_panel(doc: &mut Document) {
+        use std::sync::Arc;
+        let mut rect = |r| Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(r), Appearance::default_art());
+        let shown = rect(Rect::new(0.0, 0.0, 80.0, 40.0));
+        let mut frame = rect(Rect::new(0.0, 0.0, 100.0, 40.0));
+        frame.visible = false;
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(shown), Arc::new(frame)]);
+        doc.symbols.push(crate::Symbol { name: "Sliced".into(), dynamic: false, art: Arc::new(art) });
+        doc.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+    }
+
+    #[test]
+    fn symbol_side_port_lies_where_the_9_slice_guides_place_the_art() {
+        let mut doc = Document::new(500.0, 500.0);
+        sliced_panel(&mut doc);
+        let place = Affine::translate((80.0, 90.0)) * Affine::rotate(0.3);
+        let xf = place * Affine::scale_non_uniform(2.0, 1.0);
+        let node = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Sliced".into(), xf });
+        let object = doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+        // The right cell keeps its 25 pt, so the shown art ends at x 180 and not at 160.
+        let (at, _) = Binding { object, port: Port::Right }.resolve(&doc, &doc.symbol_boxes()).unwrap();
+        assert!(at.distance(place * Point::new(180.0, 20.0)) < 1e-8, "{at:?}");
+    }
+
+    #[test]
+    fn flattening_a_holder_of_sliced_art_keeps_corners_and_ports_on_the_remaining_axis() {
+        use std::sync::Arc;
+        let mut doc = Document::new(500.0, 500.0);
+        sliced_panel(&mut doc);
+        let panel = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Sliced".into(), xf: Affine::IDENTITY });
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(panel)]);
+        doc.symbols.push(crate::Symbol { name: "Holder".into(), dynamic: false, art: Arc::new(art) });
+        for xf in [Affine::scale_non_uniform(0.0, 1.0), Affine::scale_non_uniform(1.0, 0.0)] {
+            let node = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Holder".into(), xf });
+            let object = doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+            let symbols = doc.symbol_boxes();
+            let corners = doc.node(object).unwrap().drawn_corners(&symbols).unwrap();
+            let on_axis = |p: Point| p.is_finite() && xf * p == p;
+            assert!(corners.into_iter().all(on_axis) && corners[0] != corners[2], "{xf:?}: {corners:?}");
+            for port in [Port::Right, Port::Bottom] {
+                let (point, direction) = Binding { object, port }.resolve(&doc, &symbols).unwrap();
+                assert!(on_axis(point) && on_axis(Point::new(direction.x, direction.y)), "{xf:?}, {port:?}: {point:?}, {direction:?}");
+            }
+        }
     }
 
     #[test]

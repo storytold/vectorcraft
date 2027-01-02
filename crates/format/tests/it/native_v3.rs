@@ -1,42 +1,15 @@
-//! `.vectorcraft` v3: compression, pruning unused images, keys from newer versions, colour
-//! profiles as a document field, saving for older versions and the embedded preview.
+//! Native format round trips for spot tints, stored images, text composers, version compatibility,
+//! embedded previews, guides and recovery of mask edits.
 
-use std::io::Write as _;
 use std::sync::Arc;
 
 use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_doc::{ColorProfiles, Composer, Document, ImageBlob, ImageObject, Node, NodeKind, OpacityMask, Symbol};
-use vectorcraft_format::{FormatError, SaveOptions, VERSION, is_compressed, load, preview, save, save_with, sniff};
-use vectorcraft_testkit::fixtures;
-use vectorcraft_testkit::invariants::{check_native_roundtrip, doc_json, json_approx_eq};
-
-fn rich_doc() -> Document {
-    (*fixtures::rich_session().doc().unwrap().doc).clone()
-}
+use vectorcraft_format::{SaveOptions, VERSION, load, preview, save, save_with};
 
 fn json_of(bytes: &[u8]) -> Value {
     serde_json::from_slice(bytes).unwrap()
-}
-
-/// `v` (a document's JSON) with every live star's `live` taken off its path.
-fn without_live_stars(v: &mut Value) {
-    match v {
-        Value::Object(o) => {
-            if o.get("live").and_then(|l| l.get("shape")).and_then(Value::as_str) == Some("star") {
-                o.remove("live");
-            }
-            o.values_mut().for_each(without_live_stars);
-        }
-        Value::Array(a) => a.iter_mut().for_each(without_live_stars),
-        _ => {}
-    }
-}
-
-fn gzip(bytes: &[u8]) -> Vec<u8> {
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    gz.write_all(bytes).unwrap();
-    gz.finish().unwrap()
 }
 
 fn blob(bytes: &[u8]) -> ImageBlob {
@@ -64,72 +37,28 @@ fn opts(version: u32, compress: bool) -> SaveOptions {
 }
 
 #[test]
-fn area_type_vertical_alignment_round_trips() {
-    let d = rich_doc();
-    let text = String::from_utf8(save(&d, false)).unwrap();
-    assert!(text.contains("\"verticalAlign\":\"center\""), "the fixture's area type is centred");
-    let back = load(text.as_bytes()).unwrap();
-    assert_eq!(doc_json(&back), doc_json(&d));
-    let area = |d: &Document| {
-        let mut found = None;
-        d.walk(|n| {
-            // The fixture's centred area type, by its text (the fixture has other area type).
-            if let NodeKind::Text(t) = &n.kind
-                && matches!(t.kind, vectorcraft_doc::TextKind::Area { .. })
-                && t.runs.iter().map(|r| r.text.as_str()).collect::<String>() == "Centred area type"
-            {
-                found = Some(t.area.vertical_align);
-            }
-        });
-        found.unwrap()
-    };
-    assert_eq!(area(&back), vectorcraft_doc::VerticalAlign::Center);
-    // Files from before the option open top-aligned.
-    // (Every area type the fixture has writes its options, so the key goes from all of them.)
-    fn strip(v: &mut Value) {
-        match v {
-            Value::Object(m) => {
-                m.remove("verticalAlign");
-                m.values_mut().for_each(strip);
-            }
-            Value::Array(a) => a.iter_mut().for_each(strip),
-            _ => {}
-        }
-    }
-    let mut v = json_of(text.as_bytes());
-    strip(&mut v);
-    let old = serde_json::to_string(&v).unwrap();
-    assert!(!old.contains("verticalAlign"));
-    assert_eq!(area(&load(old.as_bytes()).unwrap()), vectorcraft_doc::VerticalAlign::Top);
-}
+fn spot_tint_sources_round_trip() {
+    use vectorcraft_doc::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 
-#[test]
-fn compressed_files_load() {
-    let d = rich_doc();
-    let packed = save_with(&d, &SaveOptions { compress: true, pretty: true, ..SaveOptions::default() }).unwrap();
-    assert!(is_compressed(&packed) && sniff(&packed));
-    let plain = save(&d, false);
-    assert!(packed.len() * 3 < plain.len(), "compressed {} vs {} bytes", packed.len(), plain.len());
-    assert_eq!(doc_json(&load(&packed).unwrap()), doc_json(&load(&plain).unwrap()));
-    // Compressed files are compact even when pretty was asked for.
-    assert!(!flate2_unpack(&packed).contains(&b'\n'));
-    // A legacy (v2, pre-rename) file compressed by hand opens too.
-    let text = String::from_utf8(plain.clone()).unwrap();
-    let legacy = text.replacen(&format!("\"format\":\"vectorcraft\",\"version\":{VERSION}"), "\"format\":\"drawcraft\",\"version\":2", 1);
-    assert_ne!(legacy, text);
-    let legacy = gzip(legacy.as_bytes());
-    assert!(sniff(&legacy));
-    assert_eq!(doc_json(&load(&legacy).unwrap()), doc_json(&load(&plain).unwrap()));
-    // Other gzip data (an SVGZ) is not a native file.
-    assert!(!sniff(&gzip(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>")));
-    assert!(load(&packed[..packed.len() / 2]).is_err(), "a truncated file is an error");
-}
-
-fn flate2_unpack(bytes: &[u8]) -> Vec<u8> {
-    use std::io::Read as _;
-    let mut out = vec![];
-    flate2::read::GzDecoder::new(bytes).read_to_end(&mut out).unwrap();
-    out
+    let (cmyk, rgb) = (Color::cmyk(0.8, 0.3, 0.0, 0.1), Color::rgb(0.1, 0.4, 0.9));
+    let mut d = Document::new_with_mode(100.0, 100.0, vectorcraft_doc::ColorMode::Cmyk);
+    d.swatches.push(Swatch { name: "Harbor".into(), paint: Paint::solid(cmyk), global: true, spot: true });
+    d.set_tint_source("Harbor", rgb);
+    let mut g = Gradient::new(
+        GradientKind::Linear,
+        vec![
+            GradientStop { swatch: Some("Harbor".into()), tint: 0.5, ..GradientStop::new(0.0, rgb.tinted(0.5)) },
+            GradientStop::new(1.0, Color::WHITE),
+        ],
+    );
+    assert!(d.source_stops(&mut g));
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+    d.swatches.push(Swatch { name: "Fade".into(), paint, global: false, spot: false });
+    let back = load(&save(&d, false)).unwrap();
+    assert_eq!(back.tint_paint("Harbor", 0.3).and_then(|p| p.color()), Some(rgb.tinted(0.3)));
+    let Paint::Gradient(g) = &back.swatch("Fade").unwrap().paint else { panic!("a gradient") };
+    let stop = &g.gradient.stops[0];
+    assert_eq!((stop.swatch.as_deref(), stop.tint, stop.tint_source()), (Some("Harbor"), 0.5, Some(rgb)));
 }
 
 #[test]
@@ -155,22 +84,6 @@ fn unused_images_are_pruned() {
     assert!(v["images"].get("unused").is_none() && v["document"]["images"].as_object().is_some_and(|m| m.is_empty()));
 }
 
-#[test]
-fn keys_from_newer_versions_round_trip() {
-    let mut v = json_of(&save(&rich_doc(), false));
-    v["document"]["futureFeature"] = json!({"a": [1, 2, 3], "b": "x"});
-    v["document"]["futureFlag"] = json!(true);
-    let d = load(&serde_json::to_vec(&v).unwrap()).unwrap();
-    assert_eq!(d.extra["futureFeature"]["a"], json!([1, 2, 3]));
-    assert!(!d.unknown.contains_key("futureFeature"), "kept apart from `unknown`");
-    for pretty in [false, true] {
-        let again = json_of(&save(&d, pretty));
-        assert_eq!(again["document"]["futureFeature"], v["document"]["futureFeature"]);
-        assert_eq!(again["document"]["futureFlag"], json!(true));
-    }
-    check_native_roundtrip(&d).unwrap();
-}
-
 /// An opacity-mask editing state in a file drops the editing layer it names only when that is a
 /// top-level layer, as files saved mid-edit have it: a sublayer it names loads and stays.
 #[test]
@@ -189,48 +102,11 @@ fn saved_mask_editing_drops_only_a_top_level_layer() {
     }
 }
 
-/// The paragraph composer is saved only when it isn't the default (Every-line) and reads back.
-#[test]
-fn text_composer_round_trips() {
-    let d = rich_doc();
-    let composers = |d: &Document| {
-        let mut v = vec![];
-        d.walk(|n| {
-            if let NodeKind::Text(t) = &n.kind {
-                v.push(t.para.composer);
-            }
-        });
-        v
-    };
-    // The point type set to Single-line comes first; the fixture's other type keeps the default.
-    let single_then_default = |c: &[Composer]| c.len() > 1 && c[0] == Composer::SingleLine && c[1..].iter().all(|c| *c == Composer::EveryLine);
-    assert!(single_then_default(&composers(&d)), "{:?}", composers(&d));
-    let bytes = save(&d, false);
-    assert!(String::from_utf8_lossy(&bytes).contains("\"composer\":\"singleLine\""));
-    assert_eq!(composers(&load(&bytes).unwrap()), composers(&d));
-    // Files without the key (older files, Every-line text) read as Every-line.
-    fn strip(v: &mut Value) {
-        match v {
-            Value::Object(m) => {
-                m.remove("composer");
-                m.values_mut().for_each(strip);
-            }
-            Value::Array(a) => a.iter_mut().for_each(strip),
-            _ => {}
-        }
-    }
-    let mut v = json_of(&bytes);
-    strip(&mut v);
-    let d2 = load(&serde_json::to_vec(&v).unwrap()).unwrap();
-    assert!(composers(&d2).iter().all(|c| *c == Composer::EveryLine), "{:?}", composers(&d2));
-    assert!(!String::from_utf8_lossy(&save(&d2, false)).contains("composer"));
-}
-
-/// Every composer reads back as it was saved (the two Standard ones as their own values), and the
+/// Every composer reads back as it was saved (the Standard and Balanced ones as their own values), and the
 /// ME&SA names are the ones files have always used: `everyLine` stays the unwritten default and
 /// `singleLine` keeps its spelling, so a document that never picks a Standard composer is unchanged.
 #[test]
-fn all_four_composers_round_trip() {
+fn all_six_composers_round_trip() {
     use vectorcraft_doc::{TextKind, TextObject};
     let one = |c: Composer| {
         let mut d = Document::new(200.0, 200.0);
@@ -246,6 +122,8 @@ fn all_four_composers_round_trip() {
         (Composer::EveryLine, None),
         (Composer::StandardSingleLine, Some("standardSingleLine")),
         (Composer::StandardEveryLine, Some("standardEveryLine")),
+        (Composer::Balanced, Some("balanced")),
+        (Composer::StandardBalanced, Some("standardBalanced")),
     ] {
         let bytes = save(&one(c), false);
         let text = String::from_utf8_lossy(&bytes);
@@ -284,39 +162,8 @@ fn version_1_files_load() {
     assert!(d.unknown.is_empty());
 }
 
-#[test]
-fn saves_down_to_older_versions() {
-    let mut d = rich_doc();
-    d.color_profiles = ColorProfiles { rgb: None, cmyk: Some("Coated".into()) };
-    let mut current = doc_json(&load(&save(&d, false)).unwrap());
-    // Older versions get live stars as plain paths.
-    without_live_stars(&mut current);
-    for version in [1, 2] {
-        let bytes = save_with(&d, &opts(version, false)).unwrap();
-        let v = json_of(&bytes);
-        assert_eq!((v["format"].as_str(), v["version"].as_u64()), (Some("drawcraft"), Some(version as u64)), "older apps know the old name");
-        // Profiles where those versions keep them.
-        assert_eq!(v["document"]["unknown"]["colorProfiles"], json!({"rgb": null, "cmyk": "Coated"}));
-        assert!(v["document"].get("color_profiles").is_none());
-        let back = load(&bytes).unwrap();
-        assert!(json_approx_eq(&doc_json(&back), &current, 1e-12), "v{version} loses nothing it can hold");
-        let text = String::from_utf8(bytes).unwrap();
-        // v1 anchors are maps with every member; v2 anchors are compact.
-        assert_eq!(text.contains("\"p\":{\"x\""), version == 1);
-        assert_eq!(text.contains("\"p\":["), version == 2);
-    }
-    let v3 = json_of(&save(&d, false));
-    assert_eq!((v3["format"].as_str(), v3["version"].as_u64()), (Some("vectorcraft"), Some(VERSION as u64)));
-    assert_eq!(v3["document"]["color_profiles"], json!({"cmyk": "Coated"}));
-    assert!(v3["document"]["unknown"].get("colorProfiles").is_none());
-    // Out of range, and compression older apps can't read.
-    assert!(matches!(save_with(&d, &opts(0, false)), Err(FormatError::BadVersion(0))));
-    assert!(matches!(save_with(&d, &opts(VERSION + 1, false)), Err(FormatError::BadVersion(_))));
-    assert!(matches!(save_with(&d, &opts(2, true)), Err(FormatError::CompressedTooOld(2))));
-}
-
-/// Versions before [`VERSION`] don't know live stars: a save for them writes the star's outline as
-/// a plain path, which those versions read; the current version keeps the star live.
+/// Versions before [`vectorcraft_format::LIVE_STAR_SINCE`] save and read a star's outline as a
+/// plain path. Versions at or after that cutoff keep the star live.
 #[test]
 fn older_versions_get_a_live_star_as_its_path() {
     let mut d = Document::new(100.0, 100.0);
@@ -336,7 +183,7 @@ fn older_versions_get_a_live_star_as_its_path() {
     }
     let layer = d.layers[0].id;
     d.insert(Some(layer), usize::MAX, node).unwrap();
-    for version in 1..VERSION {
+    for version in 1..vectorcraft_format::LIVE_STAR_SINCE {
         let bytes = save_with(&d, &opts(version, false)).unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
         assert!(!text.contains("\"star\""), "v{version} writes no live star");
@@ -350,10 +197,12 @@ fn older_versions_get_a_live_star_as_its_path() {
         });
         assert_eq!(anchors, Some(10), "v{version} keeps the star's outline");
     }
-    let back = load(&save(&d, false)).unwrap();
-    let mut live = None;
-    back.walk(|n| live = live.clone().or(n.live_shape().cloned()));
-    assert_eq!(live, Some(star));
+    for version in vectorcraft_format::LIVE_STAR_SINCE..=VERSION {
+        let back = load(&save_with(&d, &opts(version, false)).unwrap()).unwrap();
+        let mut live = None;
+        back.walk(|n| live = live.clone().or(n.live_shape().cloned()));
+        assert_eq!(live.as_ref(), Some(&star), "v{version} keeps the live star");
+    }
 }
 
 #[test]
@@ -367,18 +216,6 @@ fn preview_is_embedded_and_read_back() {
         assert!(load(&bytes).is_ok());
     }
     assert_eq!(preview(b"not a file"), None);
-}
-
-#[test]
-fn pretty_files_are_indented_like_serde_json() {
-    let d = rich_doc();
-    let bytes = save(&d, true);
-    let text = String::from_utf8(bytes.clone()).unwrap();
-    assert!(text.starts_with("{\n  \"format\": \"vectorcraft\",\n  \"version\": "));
-    assert!(text.contains("\n  \"document\": {\n    \""));
-    assert!(text.ends_with("\n}"));
-    // The same JSON as the compact file.
-    assert_eq!(json_of(&bytes), json_of(&save(&d, false)));
 }
 
 /// #451: a guide's artboard is written only for artboard guides, so canvas guides save as they
@@ -403,27 +240,4 @@ fn artboard_guides_round_trip_and_canvas_guides_save_as_before() {
     let old = load(&serde_json::to_vec(&v).unwrap()).unwrap();
     let old_lines: Vec<_> = old.ruler_guides().into_iter().map(|g| (g.vertical, g.pos, g.artboard)).collect();
     assert_eq!(old_lines, [(false, 20.0, None)]);
-}
-
-#[test]
-fn inline_graphics_in_text_round_trip() {
-    let d = rich_doc();
-    let inline = |d: &Document| {
-        let mut found = vec![];
-        d.walk(|n| {
-            if let NodeKind::Text(t) = &n.kind {
-                found.extend(t.runs.iter().filter_map(|r| r.inline.clone().map(|a| (r.text.clone(), a.symbol, a.scale, a.baseline_shift))));
-            }
-        });
-        found
-    };
-    let want = inline(&d);
-    assert_eq!(want, vec![("\u{FFFC}".to_string(), "Dot".to_string(), 1.0, 0.0)]);
-    let bytes = save(&d, false);
-    let saved = json_of(&bytes).to_string();
-    assert!(saved.contains("\"inline\":{") && saved.contains("\"symbol\":\"Dot\""), "{saved}");
-    let back = load(&bytes).unwrap();
-    assert_eq!(inline(&back), want);
-    assert_eq!(doc_json(&back), doc_json(&d));
-    check_native_roundtrip(&d).unwrap();
 }

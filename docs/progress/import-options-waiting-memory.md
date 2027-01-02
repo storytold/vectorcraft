@@ -1,0 +1,1 @@
+- Files waiting for import options share an in-memory limit. If that queue is full, finish one import before opening another.

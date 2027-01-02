@@ -1,13 +1,18 @@
-use super::convert::made_up;
+use super::convert::{aff, made_up};
 use super::importer::{CSS_PX_PER_IN, PT_PER_IN};
-use super::{Affine, Arc, FromStr, HashSet, Node, NodeId, NodeKind, Rect, Unit, XNode, roxmltree};
+use super::{Affine, Arc, FromStr, HashSet, Importer, LayerColor, Node, NodeId, NodeKind, Rect, Unit, XNode, roxmltree};
 use crate::ImportSizing;
 use craft_svg::tree::usvg;
 use std::collections::HashMap;
 
-/// What marks a nested `<g>` as a sublayer rather than a group: our export writes it on the layers
-/// it writes inside layers. (Inkscape's `inkscape:groupmode="layer"` counts too.)
+/// What marks a `<g>` as a layer or sublayer rather than a group: our export writes it on the layers
+/// it writes inside layers, and on top-level layers without an id or with compositing effects.
+/// (Inkscape's `inkscape:groupmode="layer"` counts too.)
 pub(crate) const SUBLAYER: &str = "data-vc-layer";
+
+/// The number of a layer that holds saved ruler guides and has no name in the file. The guides' own
+/// `layer-mark` gives the same number.
+pub(crate) const GUIDE_LAYER: &str = "data-vc-guide-layer";
 
 /// The Inkscape namespace (its layers and their labels).
 pub(super) const INKSCAPE: &str = "http://www.inkscape.org/namespaces/inkscape";
@@ -32,12 +37,11 @@ pub(super) fn root_title(root: XNode) -> Option<String> {
     (!text.is_empty()).then(|| text.join(" "))
 }
 
-/// Is element `g` a `<g>` marked as a layer ([`SUBLAYER`])? Only one with an id counts: the id (or
-/// the label beside it) is its name.
+/// Is element `g` a `<g>` marked as a layer ([`SUBLAYER`])? One with Inkscape's mark counts only with
+/// an id: the id (or the label beside it) is its name.
 pub(super) fn marked_layer(g: XNode) -> bool {
     g.tag_name().name() == "g"
-        && g.attribute("id").is_some_and(|id| !id.is_empty())
-        && (g.has_attribute(SUBLAYER) || g.attribute((INKSCAPE, "groupmode")) == Some("layer"))
+        && (g.has_attribute(SUBLAYER) || g.attribute((INKSCAPE, "groupmode")) == Some("layer") && g.attribute("id").is_some_and(|id| !id.is_empty()))
 }
 
 /// Turn the groups made of elements marked as layers (`marked`, see [`marked_layer`]) right inside
@@ -48,15 +52,120 @@ pub(super) fn promote_sublayers(l: &mut Node, marked: &HashSet<NodeId>) {
     let color = *color;
     for c in children.iter_mut().filter(|c| marked.contains(&c.id)) {
         let c = Arc::make_mut(c);
-        let NodeKind::Group { children, clip } = &mut c.kind else { continue };
-        let mut sub = Node::layer(c.id, "", color);
-        sub.set_clips(*clip);
-        if let Some(ch) = sub.children_mut() {
-            *ch = std::mem::take(children);
+        if promote(c, color) {
+            promote_sublayers(c, marked);
         }
-        c.kind = sub.kind;
-        promote_sublayers(c, marked);
     }
+}
+
+/// Turn group `n` into a layer in `color`, with what it has beside its members kept. Any other
+/// object stays as it is (`false`).
+fn promote(n: &mut Node, color: LayerColor) -> bool {
+    let NodeKind::Group { children, clip } = &mut n.kind else { return false };
+    let mut layer = Node::layer(n.id, "", color);
+    layer.set_clips(*clip);
+    if let Some(ch) = layer.children_mut() {
+        *ch = std::mem::take(children);
+    }
+    n.kind = layer.kind;
+    true
+}
+
+/// Remove top-level destinations from `names` in layer order, visiting each layer's sublayers
+/// before the next top-level layer.
+pub(super) fn retain_top_guide_layers(
+    im: &mut Importer,
+    art: &[usvg::Node],
+    names: &mut HashSet<&str>,
+    max_depth: usize,
+    is_layer: impl Fn(&Importer, &usvg::Node) -> bool,
+) {
+    let mut layer_names = layer_names(im, art, &is_layer).into_iter();
+    for c in art {
+        let usvg::Node::Group(g) = c else { continue };
+        if !is_layer(im, c) {
+            continue;
+        }
+        let Some(layer) = im.reads_as_layer(g) else { continue };
+        if let Some(name) = layer_names.next() {
+            names.remove(name.as_str());
+        }
+        im.retain_guide_layers(layer, names, 1, max_depth);
+    }
+}
+
+/// The names of the top-level layers in `art`, in order. One that the file gives no id is "Layer" and
+/// its number, or the next number that no top-level layer has for its name.
+pub(super) fn layer_names(im: &Importer, art: &[usvg::Node], is_layer: impl Fn(&Importer, &usvg::Node) -> bool) -> Vec<String> {
+    let mut ids: Vec<&str> = vec![];
+    for c in art {
+        if let usvg::Node::Group(g) = c
+            && is_layer(im, c)
+            && let Some(layer) = im.reads_as_layer(g)
+        {
+            ids.push(layer.id());
+        }
+    }
+    let unnamed = |id: &str| id.is_empty() || made_up(id);
+    let taken: HashSet<&str> = ids.iter().filter(|id| !unnamed(id)).map(|id| im.name_of(id)).collect();
+    let mut number = 0;
+    let mut names = Vec::with_capacity(ids.len());
+    for (index, id) in ids.iter().enumerate() {
+        if !unnamed(id) {
+            names.push(im.name_of(id).to_string());
+            continue;
+        }
+        number = index.max(number) + 1;
+        while taken.contains(format!("Layer {number}").as_str()) {
+            number += 1;
+        }
+        names.push(format!("Layer {number}"));
+    }
+    names
+}
+
+/// The next top-level layer of the document, called `name` and made of `c`, which is group `g`. One
+/// that does more than hold or clip its art is converted with its appearance before promotion, also
+/// when it is empty. One whose filter's region cuts what it paints is a layer clipped to that region,
+/// with the filtered layer in it. `None` past the limits of the import.
+pub(super) fn top_layer(im: &mut Importer, c: &usvg::Node, g: &usvg::Group, base: Affine, name: String) -> Option<Node> {
+    let layer = im.reads_as_layer(g)?;
+    let color = LayerColor::Preset((im.doc.layers.len() % vectorcraft_doc::LAYER_COLORS.len()) as u8);
+    if !std::ptr::eq(layer, g) || !im.only_clips(g) {
+        // Conversion drops an empty group that is not reserved.
+        im.guide_layers.insert(layer.id().to_string());
+        if let Some(mut l) = im.node(c, base)
+            && promote(&mut l, color)
+        {
+            l.name = Some(name);
+            im.note_guide_layer(layer.id(), l.id);
+            return Some(l);
+        }
+    }
+    let ts = base * aff(g.transform());
+    let mut art = im.children(g, ts);
+    // A clip path with no shape shows nothing of the layer: it stays, empty.
+    let clip = match im.clip(g) {
+        Some(cp) => {
+            art = im.clipped(cp, ts, art, &format!("layer '{name}'")).unwrap_or_default();
+            !art.is_empty()
+        }
+        None => false,
+    };
+    let mut l = Node::layer(im.alloc_id()?, &name, color);
+    l.set_clips(clip);
+    l.knockout = im.knockout_of(g);
+    l.isolate = im.is_set_to_isolate(g) || im.limits_blending(g);
+    if let Some(ch) = l.children_mut() {
+        *ch = art;
+    }
+    l.visible = !im.hidden.contains(g.id());
+    im.note_guide_layer(g.id(), l.id);
+    Importer::keep_imported_id(g.id(), im.labels.get(g.id()), &mut l);
+    im.keep_data(g.id(), &mut l);
+    im.keep_events(g.id(), &mut l);
+    im.keep_foreign(g.id(), &mut l);
+    Some(l)
 }
 
 /// SVG's initial `font-size` (`medium`) in user units.
@@ -166,6 +275,85 @@ impl RootUnits {
     }
 }
 
+/// The name of the layer that holds the root element's `background-color`.
+const BACKGROUND: &str = "Background";
+
+/// [`BACKGROUND`], numbered when one of `layers`, a sublayer in them (the groups `marked` too, which
+/// [`promote_sublayers`] makes sublayers) or the layer one of `guides` names has that name: a guide
+/// goes to the first layer of its name.
+fn background_name(layers: &[Arc<Node>], marked: &HashSet<NodeId>, guides: &[SavedGuide]) -> String {
+    fn add<'a>(layers: &'a [Arc<Node>], marked: &HashSet<NodeId>, taken: &mut HashSet<&'a str>) {
+        for l in layers.iter().filter(|l| l.is_layer() || marked.contains(&l.id)) {
+            taken.extend(l.name.as_deref());
+            add(l.children().map_or(&[], Vec::as_slice), marked, taken);
+        }
+    }
+    let mut taken: HashSet<&str> = guides.iter().filter_map(|g| g.layer.as_deref()).collect();
+    add(layers, marked, &mut taken);
+    let mut name = BACKGROUND.to_string();
+    let mut n = 2;
+    while taken.contains(name.as_str()) {
+        name = format!("{BACKGROUND} {n}");
+        n += 1;
+    }
+    name
+}
+
+/// Add a layer below those of `im`'s document for the root's `background`, under transform `ts`.
+/// The layer's id; `None` when there is no background.
+pub(super) fn add_background(im: &mut Importer, background: Option<Background>, ts: Affine, guides: &[SavedGuide]) -> Option<NodeId> {
+    let path = im.path(background?.path, ts)?;
+    let id = im.alloc_id()?;
+    let preset = (im.doc.layers.len() % vectorcraft_doc::LAYER_COLORS.len()) as u8;
+    let name = background_name(&im.doc.layers, &im.sublayer_groups, guides);
+    let mut l = Node::layer(id, &name, LayerColor::Preset(preset));
+    if let Some(ch) = l.children_mut() {
+        ch.push(Arc::new(path));
+    }
+    im.doc.layers.insert(0, Arc::new(l));
+    Some(id)
+}
+
+/// What usvg makes of the root element's `background-color`.
+#[derive(Clone, Copy)]
+pub(super) struct Background<'g> {
+    /// The path it paints the color with.
+    path: &'g usvg::Path,
+    /// The group usvg makes of the art of a root set to isolate blending, above that path. A root
+    /// isolates its background along with its art, so that art still blends with the color.
+    pub(super) root: Option<&'g usvg::Group>,
+}
+
+/// The root element's [`Background`], and the art above it: usvg puts its path first in `top`, the
+/// group of the root's art. None for a transparent color, which shows nothing. All of `top` when
+/// the root has no such color: a path of the file's own can come first too.
+pub(super) fn root_background<'g>(
+    xml: &roxmltree::Document,
+    top: &'g usvg::Group,
+) -> Result<(Option<Background<'g>>, &'g [usvg::Node]), crate::SvgError> {
+    let all = top.children();
+    let Some((usvg::Node::Path(path), art)) = all.split_first() else { return Ok((None, all)) };
+    if !path.id().is_empty() || path.stroke().is_some() {
+        return Ok((None, all));
+    }
+    // usvg resolves the cascade, and which values are colors, on a root without any art.
+    let style = super::prepass::root_style(xml, |name| matches!(name, "background-color" | "isolation"))?;
+    let color = xml.root_element().attribute("background-color").map(crate::xml_escape).unwrap_or_default();
+    if style.is_empty() && color.is_empty() {
+        return Ok((None, all));
+    }
+    let probe = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" background-color="{color}" style="{style}"/>"#);
+    let probe = usvg::Tree::from_str(&probe, &usvg::Options::default()).map_err(|e| crate::SvgError::Parse(e.to_string()))?;
+    // With a color, all is in one group, after the color's path.
+    let [usvg::Node::Group(probe)] = probe.root().children() else { return Ok((None, all)) };
+    let [usvg::Node::Path(_), root @ ..] = probe.children() else { return Ok((None, all)) };
+    let root = match (root, art) {
+        ([usvg::Node::Group(probed)], [usvg::Node::Group(root)]) if probed.isolate() => Some(&**root),
+        _ => None,
+    };
+    Ok((path.fill().is_some_and(|f| f.opacity().get() > 0.0).then_some(Background { path, root }), art))
+}
+
 /// Root user units → viewport coordinates, including the root element's own transform.
 /// A transform on a child art group belongs to the artwork, not to root metadata.
 pub(super) fn root_mapping(xml: &roxmltree::Document, tree: &usvg::Tree, sizing: ImportSizing) -> Result<Affine, crate::SvgError> {
@@ -173,7 +361,8 @@ pub(super) fn root_mapping(xml: &roxmltree::Document, tree: &usvg::Tree, sizing:
     ROOT_MAPPINGS.set(ROOT_MAPPINGS.get() + 1);
     let root = xml.root_element();
     let viewport = root_viewport(root, tree.size());
-    let style = super::prepass::root_geometry_style(xml)?;
+    // Only the declarations that place root coordinates.
+    let style = super::prepass::root_style(xml, |name| matches!(name, "transform" | "transform-origin" | "font" | "font-size"))?;
     if root.attribute("transform").is_none() && style.is_empty() {
         return Ok(viewport);
     }
@@ -345,11 +534,11 @@ pub(super) fn inkscape_pages(xml: &roxmltree::Document, user: Affine) -> Option<
     (!pages.is_empty()).then_some(pages)
 }
 
-/// The most ruler guides read from a file's settings (untrusted input).
+/// The most ruler guides read from a file's settings for each chunk of the file (untrusted input).
 const MAX_GUIDES: usize = 10_000;
 
 /// A ruler guide our export kept in `<vectorcraft:settings>`: in document points, whether it was an
-/// artboard guide, and its layer's name.
+/// artboard guide, and its layer's name or number ([`GUIDE_LAYER`]).
 pub(super) struct SavedGuide {
     vertical: bool,
     pos: f64,
@@ -357,6 +546,7 @@ pub(super) struct SavedGuide {
     angle: f64,
     artboard: bool,
     pub(super) layer: Option<String>,
+    pub(super) layer_mark: Option<String>,
     name: Option<String>,
     hidden: bool,
     locked: bool,
@@ -421,13 +611,13 @@ pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: 
         let pos = if vertical { p.x } else { p.y };
         (pos.is_finite() && pos.abs() <= vectorcraft_doc::MAX_COORD).then_some(Ok((g, vertical, pos, 0.0)))
     });
-    let mut guides = Vec::new();
+    let (mut guides, most) = (Vec::new(), crate::chunks::count(MAX_GUIDES));
     let (mut truncated, mut skipped_direction) = (false, false);
     for entry in valid {
         match entry {
             Err(()) => skipped_direction = true,
             Ok((g, vertical, pos, angle)) => {
-                if guides.len() == MAX_GUIDES {
+                if guides.len() == most {
                     truncated = true;
                 } else {
                     guides.push(SavedGuide {
@@ -436,6 +626,7 @@ pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: 
                         angle,
                         artboard: g.attribute("artboard") == Some("true"),
                         layer: g.attribute("layer").map(str::to_string),
+                        layer_mark: g.attribute("layer-mark").map(str::to_string),
                         name: g.attribute("name").map(str::to_string),
                         hidden: g.attribute("hidden") == Some("true"),
                         locked: g.attribute("locked") == Some("true"),
@@ -448,7 +639,7 @@ pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: 
         }
     }
     if truncated {
-        warnings.push(format!("Only the first {MAX_GUIDES} valid ruler guides in the SVG settings were imported; additional guides were left out."));
+        warnings.push(format!("Only the first {most} valid ruler guides in the SVG settings were imported; additional guides were left out."));
     }
     if skipped_direction {
         warnings.push("Ruler guides that the root transform makes diagonal or collapses were left out.".into());
@@ -457,10 +648,17 @@ pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: 
 }
 
 /// Give `doc` the units and guides of [`saved_settings`]: an artboard guide goes to the first
-/// artboard (the file holds one), and a guide goes on the first layer, depth first, named as its
-/// layer was, else on the default layer. The layers are walked once to index their names and once
-/// to attach the guides, however many guides there are.
-pub(super) fn apply_settings(doc: &mut vectorcraft_doc::Document, (units, guides): (Option<Unit>, Vec<SavedGuide>)) {
+/// artboard (the file holds one), and a guide goes on the layer with its number (`marked`, by
+/// [`GUIDE_LAYER`]), else on the first layer, depth first, named as its layer was, else on the
+/// default layer of the file's own: the topmost one, not `background` (the layer of
+/// [`add_background`]), when all of them are hidden. The layers are walked once to index their names
+/// and once to attach the guides, however many guides there are.
+pub(super) fn apply_settings(
+    doc: &mut vectorcraft_doc::Document,
+    (units, guides): (Option<Unit>, Vec<SavedGuide>),
+    background: Option<NodeId>,
+    marked: &HashMap<String, NodeId>,
+) {
     if let Some(u) = units {
         doc.units = u;
     }
@@ -468,12 +666,15 @@ pub(super) fn apply_settings(doc: &mut vectorcraft_doc::Document, (units, guides
         return;
     }
     let board = doc.artboards.first().map(|a| a.id);
-    let mut layers = HashMap::new();
-    index_layer_names(&doc.layers, &mut layers);
-    let home = doc.default_layer().unwrap_or_else(|| doc.add_layer(None));
+    let (mut layers, mut present) = (HashMap::new(), HashSet::new());
+    index_layer_names(&doc.layers, &mut layers, &mut present);
+    let own = doc.default_layer().filter(|id| Some(*id) != background).or_else(|| doc.layers.last().map(|l| l.id));
+    let home = own.unwrap_or_else(|| doc.add_layer(None));
     let mut by_layer: HashMap<NodeId, Vec<Arc<Node>>> = HashMap::new();
     for g in guides {
-        let layer = g.layer.as_deref().and_then(|name| layers.get(name).copied()).unwrap_or(home);
+        // A marked element that is no layer in the document takes no guide.
+        let by_mark = g.layer_mark.as_deref().and_then(|mark| marked.get(mark).copied()).filter(|id| present.contains(id));
+        let layer = by_mark.or_else(|| g.layer.as_deref().and_then(|name| layers.get(name).copied())).unwrap_or(home);
         let mut node = Node::new(
             doc.alloc_id(),
             NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, angle: g.angle, artboard: board.filter(|_| g.artboard) },
@@ -514,16 +715,18 @@ fn attach_guides(layers: &mut [Arc<Node>], by_layer: &mut HashMap<NodeId, Vec<Ar
     }
 }
 
-/// Index layers once, retaining the first depth-first match for duplicate names.
-fn index_layer_names(layers: &[Arc<Node>], ids: &mut HashMap<String, NodeId>) {
+/// Index layers once, retaining the first depth-first match for duplicate names. `present` gets the id
+/// of each.
+fn index_layer_names(layers: &[Arc<Node>], ids: &mut HashMap<String, NodeId>, present: &mut HashSet<NodeId>) {
     for layer in layers {
         let NodeKind::Layer { children, .. } = &layer.kind else { continue };
         #[cfg(test)]
         LAYER_VISITS.set(LAYER_VISITS.get() + 1);
+        present.insert(layer.id);
         if let Some(name) = &layer.name {
             ids.entry(name.clone()).or_insert(layer.id);
         }
-        index_layer_names(children, ids);
+        index_layer_names(children, ids, present);
     }
 }
 
@@ -551,7 +754,7 @@ mod tests {
     }
 
     fn guide(layer: Option<String>, pos: f64) -> SavedGuide {
-        SavedGuide { vertical: true, pos, angle: 0.0, artboard: false, layer, name: None, hidden: false, locked: false }
+        SavedGuide { vertical: true, pos, angle: 0.0, artboard: false, layer, layer_mark: None, name: None, hidden: false, locked: false }
     }
 
     /// Many guides on many layers: each guide lands on its named layer, a duplicate name means
@@ -573,7 +776,7 @@ mod tests {
         let guides: Vec<_> =
             (0..GUIDES).map(|i| guide(Some(if i % 2 == 0 { format!("L{}", i % LAYERS) } else { "Inner".into() }), i as f64)).collect();
         LAYER_VISITS.set(0);
-        apply_settings(&mut doc, (None, guides));
+        apply_settings(&mut doc, (None, guides), None, &HashMap::new());
         let visits = LAYER_VISITS.get();
         assert!(visits <= 2 * total, "{visits} layer visits for {total} layers and {GUIDES} guides");
         let all = doc.ruler_guides();

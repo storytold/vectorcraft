@@ -133,6 +133,12 @@ pub(super) struct Lines {
     hover: Option<Point>,
 }
 
+impl Lines {
+    pub(super) fn hover_ended(&mut self) {
+        self.hover = None;
+    }
+}
+
 /// What a press on a freeform annotator does.
 #[derive(Clone, Debug, PartialEq)]
 enum Grab {
@@ -157,6 +163,8 @@ pub(super) struct Gesture {
     points: usize,
     item: Option<usize>,
     frame: bool,
+    /// The dragged point was added to several gradients at once ([`ToolContext::freeform_point_added`]).
+    added: bool,
     at: Point,
     began: bool,
     /// A dragged point is out of the object (releasing removes it); `left`: it has been.
@@ -190,6 +198,23 @@ fn on_proxy(cx: &ToolContext, id: NodeId, item: Option<usize>, mut params: Value
     params
 }
 
+/// Whether an edit of the selected point goes to each gradient the point was added to: [`on_proxy`] then names neither
+/// an object nor a type path, and the edit gives no index, since the point's index can differ in each gradient.
+fn edits_each(cx: &ToolContext, id: NodeId) -> bool {
+    let named = on_proxy(cx, id, None, json!({}));
+    cx.freeform_point_added && named.get("ids").is_none() && named.get("typePath").is_none()
+}
+
+/// `params` aimed at point `index` of the paint behind the active proxy, or with `added` at the selected point of each
+/// gradient ([`edits_each`]).
+fn on_point(cx: &ToolContext, id: NodeId, item: Option<usize>, index: usize, added: bool, params: Value) -> Value {
+    let mut params = on_proxy(cx, id, item, params);
+    if !added {
+        params["index"] = json!(index);
+    }
+    params
+}
+
 fn select(i: Option<usize>) -> Action {
     Action::Exec("paint.freeform.selectPoint".into(), json!({ "index": i }))
 }
@@ -204,9 +229,10 @@ fn select_gesture(g: &Gesture, index: usize) -> Action {
 }
 
 /// Is `p` on selected art or on the object whose points the annotator shows, such as the compound
-/// path of a selected member (where a click adds a point)?
+/// path of a selected member (where a click adds a point)? The art counts as painted: points sit
+/// on the fill also in Outline view, on a layer in Outline mode and with path-only selection.
 fn on_art(cx: &ToolContext, p: Point) -> bool {
-    super::gradient::selected_paint_at(cx, p).is_some()
+    super::gradient::selected_paint_at_painted(cx, p).is_some()
 }
 
 /// A live compound shape's filled area after combining its members' shape modes.
@@ -230,11 +256,7 @@ fn on_object(cx: &ToolContext, id: NodeId, p: Point) -> bool {
     // Rendering's region preserves glyph counters and evaluates mask geometry effects.
     let inside_mask = |clip: &vectorcraft_doc::Node| vectorcraft_effects::clip_outline(clip).is_some_and(|region| contains(&[region]));
     let unmasked = || {
-        ancestry
-            .iter()
-            .filter_map(|a| cx.doc.node(*a))
-            .filter(|a| a.clips())
-            .all(|a| a.children().and_then(|c| c.first()).is_none_or(|clip| clip.id == id || inside_mask(clip)))
+        ancestry.iter().filter_map(|a| cx.doc.node(*a).and_then(vectorcraft_doc::Node::clipping_path)).all(|clip| clip.id == id || inside_mask(clip))
     };
     // An ancestor's effects can move both its mask and its art. In that case neither the
     // original path nor the mask on its own locates the painted region; use the hit test below.
@@ -296,9 +318,14 @@ pub(super) fn press(cx: &ToolContext, a: &Annotator, p: Point) -> (Vec<Action>, 
     } else {
         Grab::Clear
     };
+    let added = match grab {
+        Grab::Point(i) | Grab::Spread { index: i, .. } => cx.freeform_point == Some(i) && edits_each(cx, a.id),
+        _ => false,
+    };
     (
         out,
         Gesture {
+            added,
             grab,
             id: a.id,
             points: a.freeform.points.len(),
@@ -313,8 +340,13 @@ pub(super) fn press(cx: &ToolContext, a: &Annotator, p: Point) -> (Vec<Action>, 
 }
 
 pub(super) fn drag(cx: &ToolContext, g: &mut Gesture, p: Point) -> Vec<Action> {
-    if !matches!(g.grab, Grab::Point(_) | Grab::Spread { .. }) {
-        return vec![];
+    let (Grab::Point(index) | Grab::Spread { index, .. }) = g.grab else { return vec![] };
+    if g.added {
+        // A previewed removal clears the selection. Another selection, or none, leaves the last preview in place.
+        let still_selected = cx.freeform_point_removed || (cx.freeform_point_added && cx.freeform_point == Some(index));
+        if !still_selected {
+            return vec![];
+        }
     }
     let mut out = vec![];
     if !g.began {
@@ -324,7 +356,7 @@ pub(super) fn drag(cx: &ToolContext, g: &mut Gesture, p: Point) -> Vec<Action> {
         g.began = true;
         out.push(Action::Begin("Gradient".into()));
     }
-    let (cmd, params) = match g.grab {
+    let (cmd, index, params) = match g.grab {
         Grab::Point(index) => {
             // Out of the object the point goes (never the last one).
             g.out = g.points > 1
@@ -337,20 +369,16 @@ pub(super) fn drag(cx: &ToolContext, g: &mut Gesture, p: Point) -> Vec<Action> {
                     super::gradient::paint_node(cx, g.id).is_some_and(|n| !compound_area_contains(cx, &n, p).unwrap_or_else(|| n.contains_fn()(p)))
                 };
             g.left |= g.out;
-            if g.out {
-                ("paint.freeform.deletePoint", json!({ "index": index }))
-            } else {
-                ("paint.freeform.setPoint", json!({ "index": index, "at": [p.x, p.y] }))
-            }
+            if g.out { ("paint.freeform.deletePoint", index, json!({})) } else { ("paint.freeform.setPoint", index, json!({ "at": [p.x, p.y] })) }
         }
         Grab::Spread { index, at, r, d, scale } => {
             let spread = if scale > 0.0 { ((r + at.distance(p) - d) / scale).clamp(0.0, 1.0) } else { 0.0 };
-            ("paint.freeform.setPoint", json!({ "index": index, "spread": spread }))
+            ("paint.freeform.setPoint", index, json!({ "spread": spread }))
         }
         // Checked above.
         _ => return out,
     };
-    let params = on_proxy(cx, g.id, g.item, params);
+    let params = on_point(cx, g.id, g.item, index, g.added, params);
     out.push(Action::Preview(cmd.into(), params));
     out
 }
@@ -359,10 +387,13 @@ pub(super) fn release(cx: &ToolContext, a: Option<&Annotator>, g: Gesture, lines
     let mode = a.map_or(FreeformMode::Points, |a| a.freeform.mode);
     if g.began {
         let mut out = vec![Action::Commit];
-        // A point dragged out and back was deselected by the removal its drag previewed.
+        // A point dragged out and back is selected again, since the removal its drag previewed deselected it. A point
+        // added to several gradients is selected in each of them once that removal is undone, and an index here would
+        // select it in one.
         if let Grab::Point(i) = g.grab
             && g.left
             && !g.out
+            && !g.added
         {
             out.push(select_gesture(&g, i));
         }
@@ -398,7 +429,7 @@ pub(super) fn release(cx: &ToolContext, a: Option<&Annotator>, g: Gesture, lines
 /// came back inside the object.
 pub(super) fn cancel(g: &Gesture) -> Vec<Action> {
     match g.grab {
-        Grab::Point(i) if g.left => vec![Action::Cancel, select_gesture(g, i)],
+        Grab::Point(i) if g.left && !g.added => vec![Action::Cancel, select_gesture(g, i)],
         _ => vec![Action::Cancel],
     }
 }
@@ -441,7 +472,8 @@ pub(super) fn key(cx: &ToolContext, a: &Annotator, lines: &mut Lines, key: ToolK
         lines.open = false;
         return vec![];
     }
-    vec![Action::Exec("paint.freeform.deletePoint".into(), on_proxy(cx, a.id, a.item, json!({ "index": a.selected(cx) })))]
+    let Some(index) = a.selected(cx) else { return vec![] };
+    vec![Action::Exec("paint.freeform.deletePoint".into(), on_point(cx, a.id, a.item, index, edits_each(cx, a.id), json!({})))]
 }
 
 pub(super) fn cursor(cx: &ToolContext, a: &Annotator, g: Option<&Gesture>, p: Point) -> Cursor {
@@ -476,7 +508,8 @@ mod tests {
         let (mut d, id) = doc_with_rect();
         let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Default::default() });
         let pt = |x, y| FreeformPoint { spread: 0.2, ..FreeformPoint::new(Point::new(x, y), vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)) };
-        g.freeform = Some(Freeform { points: vec![pt(120.0, 120.0), pt(180.0, 120.0), pt(150.0, 180.0)], lines: vec![vec![0, 1]], mode });
+        let points = vec![pt(120.0, 120.0), pt(180.0, 120.0), pt(150.0, 180.0)];
+        g.freeform = Some(Freeform { points, lines: vec![vec![0, 1]], mode, ..Default::default() });
         d.node_mut(id).unwrap().appearance.set_fill(Paint::Gradient(Box::new(g)));
         let mut s = Selection::default();
         s.add(id);
@@ -517,6 +550,48 @@ mod tests {
         assert_eq!(o.iter().filter(|o| matches!(o, Overlay::Path { dashed: true, .. })).count(), 1, "the spread circle");
     }
 
+    /// Also in Outline view, on a layer with Preview off and with path-only selection, a click
+    /// inside the fill adds a point in Points mode and extends the line in Lines mode, and the
+    /// rubber band follows the pointer over the fill. A click off the painted art still clears
+    /// the selection or ends the line.
+    #[test]
+    fn clicks_inside_the_fill_add_points_in_outline_view() {
+        let no_preview = |d: &mut Document| {
+            let l = d.layers[0].id;
+            if let vectorcraft_doc::NodeKind::Layer { preview, .. } = &mut d.node_mut(l).unwrap().kind {
+                *preview = false;
+            }
+        };
+        let add = |x: f64, y: f64, line: bool| Action::Exec("paint.freeform.addPoint".into(), json!({"at": [x, y], "line": line, "stroke": false}));
+        for (outline, path_only) in [(true, false), (false, true), (false, false)] {
+            let case = format!("outline {outline}, path only {path_only}");
+            let (mut d, s) = doc(FreeformMode::Points);
+            no_preview(&mut d);
+            let p = paint();
+            let mut cx = cx(&d, &s, &p);
+            (cx.outline, cx.path_only, cx.type_path_only) = (outline, path_only, path_only);
+            let mut t = GradientTool::default();
+            cx.freeform_point = Some(2);
+            assert_eq!(click(&mut t, &cx, 140.0, 150.0), vec![add(140.0, 150.0, false)], "{case}");
+            assert_eq!(click(&mut t, &cx, 400.0, 400.0), vec![select(None)], "{case}");
+            // Lines mode: a line starts at the selected point, the rubber band follows the
+            // pointer over the fill and a click there extends the line.
+            let (mut d, s) = doc(FreeformMode::Lines);
+            no_preview(&mut d);
+            let mut cx = crate::testutil::cx(&d, &s, &p);
+            (cx.outline, cx.path_only, cx.type_path_only) = (outline, path_only, path_only);
+            cx.freeform_point = Some(2);
+            let mut t = GradientTool::default();
+            assert!(click(&mut t, &cx, 150.0, 180.0).is_empty(), "{case}");
+            t.pointer(&cx, &ev(PointerKind::Move, 140.0, 150.0));
+            let dashed = t.overlays(&cx).iter().filter(|o| matches!(o, Overlay::Path { dashed: true, .. })).count();
+            assert_eq!(dashed, 2, "the rubber band and the spread ring, {case}");
+            assert_eq!(click(&mut t, &cx, 140.0, 150.0), vec![add(140.0, 150.0, true)], "{case}");
+            assert_eq!(click(&mut t, &cx, 400.0, 400.0), vec![select(None)], "{case}");
+            assert!(!t.claims_key(&cx, ToolKey::Escape), "off the painted art the line ended, {case}");
+        }
+    }
+
     #[test]
     fn lines_mode_joins_new_points_and_drags_move_points() {
         let (d, s) = doc(FreeformMode::Lines);
@@ -542,6 +617,63 @@ mod tests {
         );
     }
 
+    /// Edits of the selected point give no index when it was added to several gradients, and a drag out and back selects
+    /// no point by its index. Another point, or an edit that names one of several objects, keeps the index.
+    #[test]
+    fn edits_of_a_point_added_to_several_gradients_give_no_index() {
+        let (d, s) = doc(FreeformMode::Points);
+        let p = paint();
+        let mut cx = cx(&d, &s, &p);
+        (cx.freeform_point, cx.freeform_point_added) = (Some(2), true);
+        let mut t = GradientTool::default();
+        assert!(t.pointer(&cx, &ev(PointerKind::Down, 150.0, 180.0)).is_empty());
+        let moved = |x: f64, y: f64| Action::Preview("paint.freeform.setPoint".into(), json!({"at": [x, y], "stroke": false}));
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Drag, 160.0, 170.0))[1..], [moved(160.0, 170.0)]);
+        let removed = Action::Preview("paint.freeform.deletePoint".into(), json!({"stroke": false}));
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Drag, 400.0, 400.0)), [removed]);
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Drag, 140.0, 150.0)), [moved(140.0, 150.0)]);
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 140.0, 150.0)), [Action::Commit]);
+        let delete = Action::Exec("paint.freeform.deletePoint".into(), json!({"stroke": false}));
+        assert_eq!(t.key(&cx, ToolKey::Delete, Default::default()), [delete]);
+
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Down, 120.0, 120.0)), [select(Some(0))]);
+        cx.freeform_point_added = false;
+        let a = t.pointer(&cx, &ev(PointerKind::Drag, 130.0, 140.0));
+        assert_eq!(a[1], Action::Preview("paint.freeform.setPoint".into(), json!({"index": 0, "at": [130.0, 140.0], "stroke": false})));
+
+        // Another point selected during a drag leaves the last preview in place for release.
+        let mut t = GradientTool::default();
+        (cx.freeform_point, cx.freeform_point_added) = (Some(2), true);
+        t.pointer(&cx, &ev(PointerKind::Down, 150.0, 180.0));
+        t.pointer(&cx, &ev(PointerKind::Drag, 160.0, 170.0));
+        (cx.freeform_point, cx.freeform_point_added) = (Some(0), false);
+        assert!(t.pointer(&cx, &ev(PointerKind::Drag, 140.0, 150.0)).is_empty());
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 140.0, 150.0)), [Action::Commit]);
+
+        // A drag goes on after its own preview removed the point, and stops once a command deselects the point.
+        for (removed, previews) in [(true, 1), (false, 0)] {
+            let mut t = GradientTool::default();
+            (cx.freeform_point, cx.freeform_point_added, cx.freeform_point_removed) = (Some(2), true, false);
+            t.pointer(&cx, &ev(PointerKind::Down, 150.0, 180.0));
+            t.pointer(&cx, &ev(PointerKind::Drag, 400.0, 400.0));
+            (cx.freeform_point, cx.freeform_point_added, cx.freeform_point_removed) = (None, false, removed);
+            assert_eq!(t.pointer(&cx, &ev(PointerKind::Drag, 140.0, 150.0)).len(), previews, "removed by the preview: {removed}");
+        }
+
+        let (mut d, mut s) = doc(FreeformMode::Points);
+        let id = s.objects[0];
+        let other = d.alloc_id();
+        let mut copy = d.node(id).unwrap().clone();
+        copy.id = other;
+        d.insert(Some(d.layers[0].id), 1, copy).unwrap();
+        s.set([id, other]);
+        let mut cx = crate::testutil::cx(&d, &s, &p);
+        (cx.freeform_point, cx.freeform_point_added) = (Some(2), true);
+        let a = GradientTool::default().key(&cx, ToolKey::Delete, Default::default());
+        let Action::Exec(_, v) = &a[0] else { panic!("{a:?}") };
+        assert_eq!((&v["index"], &v["ids"]), (&json!(2), &json!([id.0])));
+    }
+
     #[test]
     fn successive_clicks_draw_a_line_until_escape() {
         let (d, s) = doc(FreeformMode::Lines);
@@ -558,6 +690,11 @@ mod tests {
         t.pointer(&cx, &ev(PointerKind::Move, 170.0, 160.0));
         let dashed = |t: &GradientTool, cx: &ToolContext| t.overlays(cx).iter().filter(|o| matches!(o, Overlay::Path { dashed: true, .. })).count();
         assert_eq!(dashed(&t, &cx), 2, "the rubber band and the selected point's spread ring");
+        t.hover_ended(&cx);
+        assert_eq!(dashed(&t, &cx), 1, "leaving the canvas hides only the rubber band");
+        assert!(t.claims_key(&cx, ToolKey::Escape), "the unfinished line stays open");
+        t.pointer(&cx, &ev(PointerKind::Move, 170.0, 160.0));
+        assert_eq!(dashed(&t, &cx), 2, "the rubber band returns with the pointer");
         // A click inside the object extends the line.
         assert_eq!(click(&mut t, &cx, 170.0, 160.0), vec![add(170.0, 160.0, true)]);
         // Escape ends the line: the next click starts another.
@@ -652,8 +789,9 @@ mod tests {
         let l = d.layers[0].id;
         let (group, clip, id) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
         obj.id = id;
-        let mask = Node::path(clip, craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 100.0, 160.0, 200.0)), Appearance::default_art());
-        d.insert(Some(l), 0, Node::new(group, NodeKind::Group { children: vec![Arc::new(mask), Arc::new(obj)], clip: true })).unwrap();
+        let mut mask = Node::path(clip, craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 100.0, 160.0, 200.0)), Appearance::default_art());
+        mask.set_clipping_path(true);
+        d.insert(Some(l), 0, Node::new(group, NodeKind::Group { children: vec![Arc::new(obj), Arc::new(mask)], clip: true })).unwrap();
         let mut s = Selection::default();
         s.add(id);
         let p = paint();

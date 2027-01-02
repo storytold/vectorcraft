@@ -6,10 +6,11 @@
 //! The format has one artboard: each chosen artboard (default all) is a file of its own, holding
 //! the art that touches it, named `{stem}-{artboard}.ai` beside the path when there are several.
 //! Appearances the format can't hold (several fills or strokes, effects, brushes) are expanded into
-//! objects. Transparency isn't flattened: flattening merges the art that overlaps transparent
-//! objects, across layers, into one flattened result, which empties the layers under them, and
-//! editable layers are what this format is saved for. Transparent objects are written opaque (a
-//! warning says so).
+//! objects, those in the art of symbols too, and a layer stays a layer when its own effects expand
+//! (Crop Marks are above its art, outside its clipping). Transparency isn't flattened: flattening
+//! merges the art that overlaps transparent objects, across layers, into one flattened result,
+//! which empties the layers under them, and editable layers are what this format is saved for.
+//! Transparent objects and layers are written opaque (a warning says so).
 //!
 //! Images are the exception (`transparentImages`): an image with see-through pixels, an enabled
 //! opacity mask, opacity or a blending mode written opaque is a box hiding the art under it
@@ -31,33 +32,89 @@
 //! The format can't hide objects, only layers (`hiddenObjects`): with `layer` (the default) each
 //! layer's hidden objects go to a hidden layer of their own just above it, with `omit` they are
 //! left out, with `visible` they show where they are. Type is written as text the format's reader
-//! lays out again, in the fonts it names; `outlineText` writes its outlines instead (as type that
-//! 8-bit text can't hold and type with rotated characters always are).
+//! lays out again, in the fonts it names; `outlineText` writes its outlines instead. Type that
+//! text strings can't hold (characters outside Windows-1252 and the Japanese encoding, Japanese
+//! characters in a font without kana or without their glyphs, vertical type, ruby, inline graphics,
+//! gradient or pattern fills) and type with rotated characters are always outlines.
 
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Anchor, FillRule, PathData, Point, Rect, SubPath};
 use serde_json::Value;
-use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
+use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_doc::coverage::gradient_has_positive_opacity;
+use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, ImageObject, Node, NodeKind};
+use vectorcraft_eps::{AiVersion, HiddenObjects};
 
+use super::super::fonts::{UsedFont, flattened_image_fonts};
+use super::super::links::LinkBase;
 use super::super::{Affine, EngineError, NodeId, Result, bad};
 use super::{ArtboardPick, Encoded, Format};
 
-/// Does `p` ask a save in `f` for a legacy `.ai` file of version 7 (`aiVersion: "7"`)? An unknown
-/// version is an error, and so is version 7 for a `.ait` template, which is never a legacy file.
-pub(super) fn wanted(cmd: &str, f: &Format, p: &Value) -> Result<bool> {
-    let legacy = match p.get("aiVersion") {
-        None | Some(Value::Null) => false,
-        Some(Value::String(v)) if v.trim().is_empty() || v.eq_ignore_ascii_case("pdf") => false,
-        Some(Value::String(v)) if v.trim() == "7" => true,
-        Some(Value::Number(n)) if n.as_f64() == Some(7.0) => true,
-        Some(v) => return Err(bad(cmd, format!("aiVersion {v}: \"pdf\" (PDF-compatible, the default) or \"7\" (legacy .ai, version 7)"))),
-    };
-    if legacy && f.id == "ait" {
-        return Err(bad(cmd, "aiVersion 7 writes legacy .ai files, not .ait templates"));
+mod symbols;
+
+/// The versions `aiVersion` names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Version {
+    /// `"pdf"`, the default: PDF-compatible, with the newest editing data.
+    Pdf,
+    /// `"14"`, `"15"` or `"16"`: PDF-compatible, with the editing data of that version's files.
+    Older(AiVersion),
+    /// `"7"`: a legacy file.
+    V7,
+}
+
+/// Is `v`, a version as text or a number, version `number`?
+fn names(v: &Value, number: u32) -> bool {
+    match v {
+        Value::String(s) => s.trim() == number.to_string(),
+        v => v.as_f64() == Some(f64::from(number)),
     }
-    Ok(legacy)
+}
+
+/// The version `p` asks a save in `f` for. An unknown version is an error, and so is an older one
+/// for a `.ait` template.
+fn version(cmd: &str, f: &Format, p: &Value) -> Result<Version> {
+    let version = match p.get("aiVersion") {
+        None | Some(Value::Null) => Version::Pdf,
+        Some(Value::String(v)) if v.trim().is_empty() || v.eq_ignore_ascii_case("pdf") => Version::Pdf,
+        Some(v) if names(v, 7) => Version::V7,
+        Some(v) => match AiVersion::OLDER.into_iter().find(|older| older.number().is_some_and(|n| names(v, n))) {
+            Some(older) => Version::Older(older),
+            None => {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "aiVersion {v}: \"pdf\" (PDF-compatible, the default), \"16\", \"15\" or \"14\" (PDF-compatible, in the form of that version) or \"7\" (legacy .ai, version 7)"
+                    ),
+                ));
+            }
+        },
+    };
+    match version {
+        Version::V7 if f.id == "ait" => Err(bad(cmd, "aiVersion 7 writes legacy .ai files, not .ait templates")),
+        Version::Older(older) if f.id == "ait" => {
+            Err(bad(cmd, format!("aiVersion {} writes .ai files, not .ait templates", older.number().unwrap_or_default())))
+        }
+        version => Ok(version),
+    }
+}
+
+/// Does `p` ask a save in `f` for a legacy `.ai` file of version 7 (`aiVersion: "7"`)? An unknown
+/// version is an error, and so is an older one for a `.ait` template ([`version`]).
+pub(super) fn wanted(cmd: &str, f: &Format, p: &Value) -> Result<bool> {
+    Ok(version(cmd, f, p)? == Version::V7)
+}
+
+/// The form of the editing data that a PDF-compatible save in `f` with options `p` carries for
+/// other apps: that of the version `aiVersion` names (`"14"`, `"15"` or `"16"`), else the newest.
+pub(super) fn editing_version(cmd: &str, f: &Format, p: &Value) -> Result<AiVersion> {
+    Ok(match version(cmd, f, p)? {
+        Version::Older(older) => older,
+        Version::Pdf | Version::V7 => AiVersion::Current,
+    })
 }
 
 /// `f` (the `.ai` format, whose label names the PDF-compatible file) named, in its errors, as the
@@ -86,8 +143,7 @@ enum SeeThrough {
 }
 
 /// Where a legacy `.ai`'s hidden objects go (`hiddenObjects`): the format hides only layers.
-fn hidden_objects(cmd: &str, p: &Value) -> Result<vectorcraft_eps::HiddenObjects> {
-    use vectorcraft_eps::HiddenObjects;
+fn hidden_objects(cmd: &str, p: &Value) -> Result<HiddenObjects> {
     match p.get("hiddenObjects") {
         None | Some(Value::Null) => Ok(HiddenObjects::Layer),
         Some(Value::String(v)) if v.trim().is_empty() || v.trim().eq_ignore_ascii_case("layer") => Ok(HiddenObjects::Layer),
@@ -117,15 +173,21 @@ fn see_through(cmd: &str, p: &Value) -> Result<SeeThrough> {
 
 /// What the format loses against a VectorCraft document, reported with every save.
 const FIDELITY: &str = "a legacy .ai (version 7) keeps layers, groups, compound paths, clipping groups, type, colours, gradients and images, not the rest: save as VectorCraft to keep everything editable";
-const FLATTENED: &str = "transparent images (see-through pixels, an enabled opacity mask, opacity or a blending mode) are flattened with the art under them into opaque images";
+pub(super) const FLATTENED: &str = "transparent images (see-through pixels, an enabled opacity mask, opacity or a blending mode) are flattened with the art under them into opaque images";
 const OMITTED: &str = "transparent images (see-through pixels, an enabled opacity mask, opacity or a blending mode) are left out";
 const SEPARATE: &str = "legacy .ai files have one artboard: each artboard is saved to a file of its own";
+const SYMBOLS_LEFT: &str = "some symbol instances are written without effects and without all the fills and strokes of their art: \
+    expanded they would hold more than 100,000 objects in all, they are more than 8 deep in one another, \
+    a random Transform effect stays in them, they are in a blend, repeat or other live object, \
+    or expanding symbols took more than 1,000,000 objects, 4,096 images or 1,024 megapixels, with art that was made and not used";
+const SYMBOLS_UNCHECKED: &str =
+    "the symbol scan reaches its limit: symbols past the limit are not checked, so their fills, strokes and effects can be missing";
 
 pub(super) fn check_save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<()> {
     save_options(cmd, f, doc, p).map(drop)
 }
 
-fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<(SeeThrough, vectorcraft_eps::HiddenObjects, bool, Vec<usize>)> {
+fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<(SeeThrough, HiddenObjects, bool, Vec<usize>)> {
     let n = doc.artboards.len();
     if n == 0 {
         return Err(bad(cmd, "the document has no artboard"));
@@ -137,9 +199,29 @@ fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<(See
     Ok((mode, hidden, outline_text, boards))
 }
 
+/// Adds to `warnings` what expanding the appearances left as it was or lost, as `raster` counted it.
+fn note_expansion_losses(warnings: &mut Vec<String>, raster: &super::super::effectcmd::RasterBudget) {
+    use super::super::effectcmd::{EFFECTS_LEFT, PATTERNS_LEFT, RASTER_EFFECTS_LEFT, STROKES_LEFT};
+
+    let losses = [
+        (raster.left > 0, RASTER_EFFECTS_LEFT),
+        (raster.strokes_left > 0, STROKES_LEFT),
+        (raster.patterns_left > 0, PATTERNS_LEFT),
+        (raster.effects_left > 0, EFFECTS_LEFT),
+        (raster.blends_lost, super::super::rasterfx::BLENDS_LOST),
+        (raster.random_blend_refused, vectorcraft_flatten::placed::RANDOM_BLEND_REFUSED),
+    ];
+    for (_, warning) in losses.into_iter().filter(|(lost, _)| *lost) {
+        note(warnings, warning);
+    }
+}
+
 /// Encode `doc` as legacy `.ai` files of version 7: one per chosen artboard (`artboard`, `artboards` or
-/// `range`; default all).
-pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Encoded> {
+/// `range`; default all). The document's links are looked for from `base`.
+pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
+    use super::super::rasterfx::{LeftOut, contour_counts, contour_warnings, image_keys, rasterize_band_warning};
+    use vectorcraft_render::addons::halftone::uncut_strokes;
+
     let (mode, hidden, outline_text, boards) = save_options(cmd, f, doc, p)?;
     let mut enc = Encoded { warnings: vec![FIDELITY.to_string()], ..Encoded::default() };
     if boards.len() > 1 {
@@ -147,67 +229,773 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
     }
     let created = vectorcraft_doc::metadata::output_time();
     let failed = vectorcraft_render::decode_failures();
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let mut left_out = LeftOut::so_far();
+    let mut incomplete = false;
+    let mut contours = contour_counts();
+    let mut uncut = None;
+    let mut fonts = BTreeSet::new();
+    let drawn = super::save::DrawnBoxes::of(doc);
     for b in boards {
-        let one = super::save::artboard_doc(doc, b);
-        let (full, placed) = crate::cmd::place::document::full_documents(&one);
+        let uncut_before = uncut_strokes();
+        let board_left_out = LeftOut::so_far();
+        let one = super::save::artboard_doc(doc, b, &drawn);
+        // Before its appearances are expanded: an open path without a fill is written without one.
+        let one = one.with_open_fills_hidden();
+        let (full, placed) = crate::cmd::place::document::full_documents(&one, base);
         let _reads = full.use_prepared_placed_reads();
-        let mut d = full.into_owned();
-        let (raster, fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| expand_appearances(&mut d));
-        if raster.left > 0 {
-            note(&mut enc.warnings, super::super::effectcmd::RASTER_EFFECTS_LEFT);
+        let source = full.into_owned();
+        // Expanding makes art of the reshaped placed files, drawn with their own brushes and resources.
+        let mut d = vectorcraft_brush::with_placed_brushes(&source).with_placed_art().into_owned();
+        let (lost, omitted) = vectorcraft_eps::keep_hidden_members(&mut d, hidden);
+        let mut sources = HashMap::new();
+        let ((raster, symbols), fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| {
+            expand_appearances_with_sources(&mut d, hidden, (!outline_text).then_some(&mut sources))
+        });
+        if lost || symbols.hidden_lost {
+            note(&mut enc.warnings, vectorcraft_eps::HIDDEN);
         }
-        if raster.strokes_left > 0 {
-            note(&mut enc.warnings, super::super::effectcmd::STROKES_LEFT);
+        if omitted || symbols.hidden_omitted {
+            enc.add_setting_notes([vectorcraft_eps::HIDDEN.to_string()]);
         }
-        if raster.patterns_left > 0 {
-            note(&mut enc.warnings, super::super::effectcmd::PATTERNS_LEFT);
+        // The expanded art is where the effects drew it.
+        if let Some(page) = d.artboards.first().map(|a| a.rect) {
+            let drawn = super::save::DrawnBoxes::of(&d);
+            super::save::keep_art_on(&mut d, page, &drawn);
         }
+        note_expansion_losses(&mut enc.warnings, &raster);
+        symbols.warnings(&mut enc.warnings);
         if fallback {
             note(&mut enc.warnings, vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES);
         }
+        // Flattening gives the images of effects other ids than their objects have.
+        let expanded = (mode == SeeThrough::Flatten && !outline_text).then(|| d.clone());
         if mode == SeeThrough::Flatten {
             expand_image_patterns(&mut d)?;
         }
         let images = see_through_images(&d, mode);
+        let mut omitted = vec![];
         if !images.is_empty() {
             if mode == SeeThrough::Flatten {
                 note(&mut enc.warnings, FLATTENED);
-                flatten_images(&mut d, &images)?;
+                flatten_images(&mut d, &images, (!outline_text).then_some(&mut fonts))?;
             } else {
                 // A note on the options: `transparentImages: omit` leaves them out.
                 enc.add_setting_notes([OMITTED.to_string()]);
+                let left_out = images.iter().filter_map(|(_, id)| d.node(*id)).flat_map(image_keys).collect();
                 for (_, id) in images {
+                    let parent = d.position(id).and_then(|(parent, ..)| parent);
                     let _ = d.remove(id); // Inside an image left out before: gone already.
+                    omitted.push(id);
+                    // A layer or group whose effects made the image of all its art keeps its own id.
+                    omitted.extend(parent.filter(|p| d.node(*p).and_then(Node::children).is_some_and(|c| c.is_empty())));
                 }
+                // The contour gradients drawn for those images are not in the file.
+                let shown = d.layers.iter().flat_map(|l| image_keys(l)).collect();
+                let gone = raster.contours_left_out(&left_out, &shown);
+                contours = (contours.0 + gone.0, contours.1 + gone.1);
             }
         }
         let o = vectorcraft_eps::LegacyAiOptions { title: doc.info_title().to_owned(), created, hidden, outline_text };
-        let out = vectorcraft_eps::export_legacy_ai(&d, &o).map_err(|e| bad(cmd, e))?;
-        for w in placed.iter().chain(&out.warnings) {
+        let (out, opened_clips) = super::super::rasterfx::with_opened_clip_warning(|| vectorcraft_eps::export_legacy_ai(&d, &o));
+        let out = out.map_err(|e| bad(cmd, e))?;
+        enc.add_warnings(opened_clips);
+        let previews = if placed.is_empty() { vec![] } else { written_preview_warnings(&placed, source.clone(), hidden, &omitted) };
+        for w in previews.iter().chain(&out.warnings) {
             note(&mut enc.warnings, w);
+        }
+        if symbols.any {
+            note(&mut enc.warnings, vectorcraft_eps::LEGACY_AI_LIVE);
         }
         enc.add_setting_notes(out.setting_notes);
         enc.files.push((Some(b), out.bytes));
+        let art = || Cow::Owned(with_plain_templates(expanded.as_ref().unwrap_or(&d).clone()));
+        let kept = crate::cmd::fonts::KeptType { written: &out.written_type, art: &art, sources: &sources };
+        fonts.extend(written_fonts(source.clone(), hidden, &omitted, (!outline_text).then_some(&kept)));
+        // Expanding makes the brushed strokes the art of their brushes, whose effects only `d` has.
+        incomplete =
+            incomplete || board_left_out.left_incomplete() && [&source, &d].into_iter().any(|art| writes_incomplete_effect(art, hidden, &omitted));
+        uncut = written_strokes_warning(source, hidden, uncut_before).or(uncut);
+    }
+    if !incomplete {
+        left_out = left_out.without_incomplete_effects();
     }
     // Expanding raster effects and flattening images draw the art, and an image the renderer
     // couldn't decode drew nothing there.
     if let Some(w) = super::super::rasterfx::undecoded_warning(failed) {
         note(&mut enc.warnings, w);
     }
+    for w in rasterize_band_warning(band_fallbacks).into_iter().chain(contour_warnings(contours)).chain(uncut) {
+        note(&mut enc.warnings, w);
+    }
+    // The writer bakes only the art of the artboard it writes.
+    super::super::rasterfx::note_left_out(left_out, &mut enc.warnings);
+    enc.warnings.extend(crate::cmd::fonts::export_font_warnings_of(fonts));
     Ok(enc)
 }
 
-/// Expand Appearance of every layer's art whose appearance the format can't hold.
-/// The budget counts objects left as they are.
-fn expand_appearances(d: &mut Document) -> super::super::effectcmd::RasterBudget {
-    let brushes = vectorcraft_brush::library(d);
-    let layers: Vec<NodeId> = d.layers.iter().map(|l| l.id).collect();
-    let mut out = vec![];
-    let mut raster = super::super::effectcmd::RasterBudget::new();
-    for id in layers {
-        super::super::effectcmd::expand_node(d, id, &brushes, &mut out, &mut raster);
+/// The warning for white strokes left in halftone dots since the count was `before`, in the art of
+/// `d` that its file holds. Expanding appearances also makes the dots of the hidden objects that
+/// `hidden` leaves out and of the objects at opacity 0.
+fn written_strokes_warning(d: Document, hidden: HiddenObjects, before: u64) -> Option<&'static str> {
+    super::super::rasterfx::uncut_strokes_warning(before)?;
+    let d = in_one_document(written_art(d, hidden, false));
+    super::export::uncut_strokes_warning_over(&d, &[], super::export::HiddenArtwork::Included, before)
+}
+
+/// Whether an effect that expanding the appearances of `d` left incomplete is in the art that its file
+/// holds, without the objects `omitted`, whose images are left out. Expanding also applies the effects of
+/// the hidden objects that `hidden` leaves out.
+fn writes_incomplete_effect(d: &Document, hidden: HiddenObjects, omitted: &[NodeId]) -> bool {
+    let all = with_plain_templates(vectorcraft_brush::with_placed_brushes(d).into_owned());
+    let page = all.artboards.first().map(|a| [a.rect]);
+    let mut on_page = super::export::raster_art_over_any(&all, page.as_ref().map_or(&[], |page| &page[..])).into_owned();
+    for id in omitted {
+        let _ = on_page.remove(*id); // An image of a placed file is not an object of `d`.
     }
-    raster
+    let held = super::export::HeldArt::with_hidden(super::export::HiddenArtwork::Included);
+    let (written, visible) = written_art(on_page, hidden, false);
+    [Some(written), visible].iter().flatten().any(|written| super::export::loses_effect_in(&all, written, held))
+}
+
+/// The layers of both documents of [`written_art`] in the first, for the checks that count the art of
+/// a whole file once.
+fn in_one_document((mut d, visible): (Document, Option<Document>)) -> Document {
+    d.layers.extend(visible.into_iter().flat_map(|visible| visible.layers));
+    d
+}
+
+/// Those of the warnings `all` about previews of linked files that hold for the art of `d` that its
+/// file holds, without the images `omitted`. The file holds template layers too.
+fn written_preview_warnings(all: &[String], mut d: Document, hidden: HiddenObjects, omitted: &[NodeId]) -> Vec<String> {
+    for id in omitted {
+        let _ = d.remove(*id); // An image of a placed file is not an object of `d`.
+    }
+    let d = in_one_document(written_art_with_templates(d, hidden, false));
+    let held = (super::HeldArt::with_hidden(super::HiddenArtwork::Included), crate::cmd::fonts::EffectImages::RasterEffects);
+    crate::cmd::fonts::drawn_preview_warnings(all, &d, &[], None, held)
+}
+
+/// [`written_art`] with its template layers as ordinary layers, which the file holds too.
+fn written_art_with_templates(d: Document, hidden: HiddenObjects, keep_clip_type: bool) -> (Document, Option<Document>) {
+    let (d, visible) = written_art(d, hidden, keep_clip_type);
+    (with_plain_templates(d), visible.map(with_plain_templates))
+}
+
+/// `d` with its template layers, those in symbols and pattern tiles included, as ordinary layers.
+fn with_plain_templates(mut d: Document) -> Document {
+    let tiles = d.patterns.iter_mut().flat_map(|p| &mut p.art);
+    for art in d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).chain(tiles) {
+        make_templates_plain(Arc::make_mut(art));
+    }
+    d
+}
+
+/// The fonts of the type in the art of `d` that its file holds as outlines or pixels. Type that the
+/// effects of its object move off the artboard isn't in the file, and neither are the objects
+/// `omitted`, whose images are left out. `kept`: the type of a file without `outlineText`.
+fn written_fonts(
+    mut d: Document,
+    hidden: HiddenObjects,
+    omitted: &[NodeId],
+    kept: Option<&crate::cmd::fonts::KeptType<'_>>,
+) -> std::collections::BTreeSet<crate::cmd::fonts::UsedFont> {
+    for id in omitted {
+        let _ = d.remove(*id); // An image of a placed file is not an object of `d`.
+    }
+    let page = d.artboards.first().map(|a| [a.rect]);
+    let page = page.as_ref().map(|page| &page[..]);
+    let (d, visible) = written_art_with_templates(d, hidden, true);
+    [Some(d), visible].iter().flatten().flat_map(|d| crate::cmd::fonts::legacy_ai_fonts(d, &d.layers, page, kept)).collect()
+}
+
+/// Make the template layers in layer or group `n`, and `n` itself, ordinary layers.
+fn make_templates_plain(n: &mut Node) {
+    if let NodeKind::Layer { template, .. } = &mut n.kind {
+        *template = false;
+    }
+    for c in n.children_mut().into_iter().flatten().filter(|c| c.children().is_some()) {
+        make_templates_plain(Arc::make_mut(c));
+    }
+}
+
+/// `d` without the art that the writer leaves out: the hidden objects that `hidden` leaves out and
+/// the objects at opacity 0. `keep_clip_type` retains the source of clipping outlines for font checks.
+/// A hidden layer is written with the hidden objects in it and in the symbols and patterns it shows.
+/// When `hidden` leaves those objects out elsewhere, the first document has the hidden layers and the
+/// second the visible ones.
+fn written_art(mut d: Document, hidden: HiddenObjects, keep_clip_type: bool) -> (Document, Option<Document>) {
+    let omit = matches!(hidden, HiddenObjects::Omit);
+    d.layers.retain(|l| paints(l));
+    if !omit || d.layers.iter().all(|l| l.visible) {
+        return (without_unwritten(d, omit, keep_clip_type), None);
+    }
+    let mut visible = d.clone();
+    visible.layers.retain(|l| l.visible);
+    d.layers.retain(|l| !l.visible);
+    (without_unwritten(d, false, keep_clip_type), Some(without_unwritten(visible, true, keep_clip_type)))
+}
+
+/// `d` without the members of its layers, symbols and patterns that the writer leaves out: those at
+/// opacity 0, and with `omit` the hidden ones.
+fn without_unwritten(mut d: Document, omit: bool, keep_clip_type: bool) -> Document {
+    for pattern in &mut d.patterns {
+        pattern.art.retain(|n| paints(n) && (n.visible || !omit));
+    }
+    let patterns = d.patterns.iter_mut().flat_map(|p| p.art.iter_mut());
+    for art in d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).chain(patterns) {
+        drop_unwritten(Arc::make_mut(art), omit, false, keep_clip_type);
+    }
+    d
+}
+
+/// Whether `n` is not at opacity 0, where the writer leaves it out.
+fn paints(n: &Node) -> bool {
+    n.opacity > 0.0
+}
+
+/// Take the members the writer leaves out ([`paints`], and hidden ones with `omit`) out of layer or
+/// group `n`. The fills, strokes and effects of a layer or group (`n`'s own, or with `shaping` those
+/// of one around it) can take in the shapes of members at opacity 0, which stay then.
+fn drop_unwritten(n: &mut Node, omit: bool, shaping: bool, keep_clip_type: bool) {
+    let shaping = shaping || !n.appearance.items.is_empty() || !n.appearance.effects.is_empty();
+    let clip_at = n.clipping_path_index();
+    let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &mut n.kind else { return };
+    // One that paints nothing in the file still clips.
+    if !keep_clip_type && let Some(clip) = clip_at.and_then(|at| children.get_mut(at)).filter(|c| !c.visible && omit || !paints(c)) {
+        super::export::keep_clip_outline(Arc::make_mut(clip));
+    }
+    let mut at = 0;
+    children.retain(|c| {
+        // The clipping path always stays.
+        let clipping = clip_at == Some(at);
+        at += 1;
+        clipping || ((shaping || paints(c)) && (c.visible || !omit))
+    });
+    for c in children {
+        drop_unwritten(Arc::make_mut(c), omit, shaping, keep_clip_type);
+    }
+}
+
+/// Expand appearances without collecting source ids.
+#[cfg(test)]
+pub(super) fn expand_appearances(d: &mut Document, hidden: HiddenObjects) -> (super::super::effectcmd::RasterBudget, symbols::Placed) {
+    expand_appearances_with_sources(d, hidden, None)
+}
+
+/// Expand Appearance of every layer's art whose appearance the format can't hold.
+/// Art that an appearance reads from symbols, graph designs, pattern tiles and mounted brush art is
+/// read without its template sublayers ([`Document::without_template_sublayers`]).
+/// The instances of symbols whose art has such appearances then become that art ([`symbols::place`]).
+/// `hidden`: what the file does with hidden objects. The budget counts objects left as they are.
+/// `sources` collects original object IDs by fresh ID in the expanded symbol art, including
+/// the instance IDs its roots stand for. `None` collects nothing.
+pub(super) fn expand_appearances_with_sources(
+    d: &mut Document,
+    hidden: HiddenObjects,
+    sources: Option<&mut HashMap<NodeId, Vec<NodeId>>>,
+) -> (super::super::effectcmd::RasterBudget, symbols::Placed) {
+    let brushes = vectorcraft_brush::library(d);
+    // Expand the layers first so their appearances can read the symbol instances they contain.
+    let apart = match d.with_read_symbols_apart() {
+        Cow::Owned(apart) => Some(apart),
+        Cow::Borrowed(_) => None,
+    };
+    if let Some(apart) = apart {
+        *d = apart;
+    }
+    let emptied = match d.without_template_sublayers() {
+        Cow::Owned(emptied) => Some(emptied),
+        Cow::Borrowed(_) => None,
+    };
+    let held = emptied.map(|emptied| std::mem::replace(d, emptied));
+    if let Some(held) = &held {
+        d.layers.clone_from(&held.layers);
+    }
+    let layers: Vec<NodeId> = d.layers.iter().map(|l| l.id).collect();
+    let mut raster = super::super::effectcmd::RasterBudget::new();
+    expand_around_templates(d, &layers, hidden, &brushes, &mut raster);
+    if let Some(held) = &held {
+        let mut templates = HashSet::new();
+        for layer in &held.layers {
+            layer.walk(&mut |n| {
+                if n.is_template() {
+                    templates.insert(n.id);
+                }
+            });
+        }
+        for layer in &mut d.layers {
+            empty_guide_templates(layer, &templates);
+        }
+    }
+    // The art of the symbols as the writer writes it.
+    let art = held.as_ref().map_or_else(|| d.symbols.clone(), |held| held.symbols.clone());
+    let placed = symbols::place(d, &art, hidden, &brushes, &mut raster, symbols::Limits::FILE, sources);
+    if let Some(held) = held {
+        // The document keeps this art as it holds it, and the writer draws that of symbols and
+        // pattern tiles so.
+        for (symbol, was) in d.symbols.iter_mut().zip(held.symbols) {
+            symbol.art = was.art;
+        }
+        for (design, was) in d.graph_designs.iter_mut().zip(held.graph_designs) {
+            design.art = was.art;
+        }
+        for (pattern, was) in d.patterns.iter_mut().zip(held.patterns) {
+            pattern.art = was.art;
+        }
+        for ((art, _), (was, _)) in d.mounted_art.iter_mut().zip(held.mounted_art) {
+            *art = was;
+        }
+    }
+    (raster, placed)
+}
+
+/// Hide and empty the template layers in `n` that hold only guides, but for those in `held`. An
+/// expanded instance of a symbol with 9-slice guides has them: the guide path in each takes the room
+/// of the art that [`Document::without_template_sublayers`] took out of it.
+fn empty_guide_templates(n: &mut Arc<Node>, held: &HashSet<NodeId>) {
+    let only_guides =
+        |n: &Node| n.is_template() && !held.contains(&n.id) && n.children().is_some_and(|ch| !ch.is_empty() && ch.iter().all(|c| c.is_guide()));
+    let mut found = false;
+    n.walk(&mut |c| found |= only_guides(c));
+    if !found {
+        return;
+    }
+    let emptied = only_guides(n);
+    let n = Arc::make_mut(n);
+    n.visible &= !emptied;
+    let Some(children) = n.children_mut() else { return };
+    if emptied {
+        children.clear();
+    }
+    for c in children {
+        empty_guide_templates(c, held);
+    }
+}
+
+/// Expand Appearance of the layers `ids` of `d`, listed in paint order. A layer's or group's own
+/// fills, strokes and effects are expanded without the template sublayers in it
+/// ([`Document::empty_template_sublayers`]). Those are then put back ([`put_back_templates`]) and
+/// expanded by themselves in the same way. A layer stays a layer ([`keep_layer`]).
+fn expand_around_templates(
+    d: &mut Document,
+    ids: &[NodeId],
+    hidden: HiddenObjects,
+    brushes: &[vectorcraft_brush::Brush],
+    raster: &mut super::super::effectcmd::RasterBudget,
+) {
+    let mut held: Option<Document> = None;
+    let mut templates = vec![];
+    for &id in ids {
+        let Some(whole) = d.node(id).cloned().map(Arc::new) else { continue };
+        let mut layer = [whole.clone()];
+        Document::empty_template_sublayers(&mut layer);
+        let [emptied] = layer;
+        if Arc::ptr_eq(&emptied, &whole) {
+            continue;
+        }
+        held.get_or_insert_with(|| d.clone());
+        if let Some(slot) = d.node_mut(id) {
+            *slot = Arc::unwrap_or_clone(emptied);
+        }
+        // The template sublayers that were emptied. The others are the same nodes as before, or
+        // hold ones that were emptied.
+        whole.walk(&mut |n| {
+            let emptied = |e: &Node| !std::ptr::eq(e, n) && e.children().is_some_and(Vec::is_empty);
+            if n.id != id && n.is_template() && d.node(n.id).is_some_and(emptied) {
+                templates.push(n.id);
+            }
+        });
+    }
+    for &id in ids {
+        let was = d.node(id).filter(|n| n.is_layer()).cloned();
+        super::super::effectcmd::expand_node(d, id, brushes, &mut vec![], raster);
+        if let Some(was) = was {
+            keep_layer(d, was);
+        }
+    }
+    if let Some(held) = held {
+        put_back_templates(d, &held, &templates, hidden);
+        expand_around_templates(d, &templates, hidden, brushes, raster);
+    }
+}
+
+/// Make the object that expanding layer `was` put in its place a layer again, with the settings of
+/// `was` and with the name, state and transparency of that object. Crop Marks make a group of the
+/// layer and its marks: the layer then holds its own members, in a clipping group when it clips
+/// them, and the marks above. The members of another plain group, such as halftone dots or several
+/// layers, become the layer's, and any other object its one member.
+fn keep_layer(d: &mut Document, was: Node) {
+    let Some(mut now) = d.node(was.id).filter(|n| !n.is_layer()).cloned() else { return };
+    let mut layer = Node { kind: was.kind, appearance: Default::default(), ..now.clone() };
+    if layer.name.is_none() {
+        layer.name = was.name;
+    }
+    let bare = |n: &Node| n.appearance.items.is_empty() && n.appearance.effects.is_empty();
+    let plain = matches!(now.kind, NodeKind::Group { clip: false, .. }) && bare(&now);
+    let mut members = match now.children_mut().filter(|_| plain) {
+        Some(members) => std::mem::take(members),
+        None => {
+            now.id = d.alloc_id();
+            now.name = None;
+            (now.visible, now.locked) = (true, false);
+            (now.opacity, now.blend, now.isolate) = (1.0, BlendMode::Normal, false);
+            (now.knockout, now.knockout_shape) = Default::default();
+            now.extras_mut().mask = None;
+            vec![Arc::new(now)]
+        }
+    };
+    let whole = |n: &Node| n.is_layer() && n.visible && n.has_default_transparency() && bare(n);
+    if members.first().is_some_and(|n| whole(n)) && members.iter().filter(|n| n.is_layer()).count() == 1 {
+        let mut inner = Arc::unwrap_or_clone(members.remove(0));
+        let clips = inner.clips();
+        let mut art = inner.children_mut().map(std::mem::take).unwrap_or_default();
+        // Ruler guides stay above the art.
+        let guides = art.split_off(Node::guide_run_start(&art));
+        if clips {
+            let mut clipped = Node::group(inner.id, art);
+            clipped.set_clips(true);
+            art = vec![Arc::new(clipped)];
+        }
+        art.append(&mut members);
+        art.extend(guides);
+        members = art;
+    }
+    if let Some(children) = layer.children_mut() {
+        *children = members;
+    }
+    layer.set_clips(false);
+    if let Some(slot) = d.node_mut(was.id) {
+        *slot = layer;
+    }
+}
+
+/// Put the layers `templates` of `held`, listed in paint order, back into `d`: `held` with those
+/// layers emptied and its appearances expanded. Containers whose clipping regions change clip
+/// runs of expanded art around the templates, so each template can keep its place and original
+/// clipping regions. A template whose place is gone (the art around it becomes an image or copies)
+/// goes into the innermost remaining layer or group, next to the expanded art. It goes above that
+/// art when nothing is painted above the template in `held`, by other art or by the layers and
+/// groups around it, and below it otherwise. Hidden art in copies counts when `hidden` shows it. The
+/// stroke of an expanded clipping path stays above both. The template retains the visibility,
+/// locking, opacity, blending modes and opacity masks of its missing containers, in groups around it
+/// where one object can't hold them all, and the clipping regions of containers that no longer clip it.
+fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId], hidden: HiddenObjects) {
+    let mut places = HashSet::new();
+    let mut released = HashSet::new();
+    let mut releases = vec![];
+    for &id in templates {
+        let Some(up) = held.ancestry(id) else { continue };
+        let mut outer_released = false;
+        for (i, &member) in up.iter().enumerate() {
+            let Some(now) = d.ancestry(member) else { continue };
+            let Some(clips) = new_clips(d, held, &up[..=i], &now) else { continue };
+            places.insert(member);
+            for clip in clips {
+                places.insert(clip.group);
+                if clip.changed {
+                    outer_released = true;
+                    released.insert(clip.container);
+                    if released.insert(clip.group) {
+                        releases.push((d.ancestry(clip.group).map_or(0, |a| a.len()), clip.group));
+                    }
+                }
+            }
+            if member != id
+                && d.node(member).is_some_and(|n| n.clips() && n.children().is_some_and(|ch| !ch.is_empty()))
+                && (outer_released || clip_changed(d, held, member))
+            {
+                outer_released = true;
+                if released.insert(member) {
+                    releases.push((now.len(), member));
+                }
+            }
+        }
+    }
+    releases.sort_by_key(|(depth, _)| std::cmp::Reverse(*depth));
+    for (_, container) in releases {
+        separate_changed_clip(d, container, &places);
+    }
+    let mut put: HashSet<NodeId> = HashSet::new();
+    for &id in templates {
+        let (Some(up), Some(template)) = (held.ancestry(id), held.node(id)) else { continue };
+        let Some((_, around)) = up.split_last() else { continue };
+        let mut art = template.clone();
+        if places.contains(&id) && d.node(id).is_some() {
+            for container in around.iter().rev().filter(|id| released.contains(*id)) {
+                art = original_template_clip(d, held, *container, art);
+            }
+            if let Some(slot) = d.node_mut(id) {
+                *slot = art;
+            }
+            continue;
+        }
+        // The emptied layer is in a copy or a new group.
+        let _ = d.remove(id);
+        let left = |i: &usize| {
+            places.contains(&around[*i]) && d.node(around[*i]).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))
+        };
+        let Some(at) = (0..around.len()).rev().find(left) else { continue };
+        let Some(into) = d.node(around[at]) else { continue };
+        let clips = into.clips();
+        let children = into.children().map_or(&[][..], Vec::as_slice);
+        // A rasterized container can occupy its place inside a clipping group.
+        let rest = up.get(at + 1).and_then(|c| {
+            let holds = |m: &Node| m.children().is_some_and(|ch| ch.len() == 2) && m.children_over_clipping_path().nth(1).is_some_and(|n| n.id == *c);
+            children.iter().position(|m| m.id == *c || (m.clips() && holds(m)))
+        });
+        // Expanding a clipping path that paints a stroke leaves the clipped art in one clipping group
+        // below that stroke.
+        let clipped = || {
+            let mut groups = children.iter().enumerate().filter(|(_, c)| c.clips() && !put.contains(&c.id));
+            let was_clipping = !clips && held.node(around[at]).is_some_and(Node::clips);
+            groups.next().filter(|_| was_clipping && groups.next().is_none()).map(|(i, _)| i)
+        };
+        let clipped = if rest.is_none() { clipped() } else { None };
+        // An image that expanding made holds no hidden art, unless it was made of an image, but copies
+        // do. The pixels of such an image are new in the document.
+        let made = |n: &Node| {
+            matches!(&n.kind, NodeKind::Image(im) if d.images.contains_key(&im.key) && !held.images.contains_key(&im.key))
+                && !held.node(n.id).is_some_and(|was| matches!(was.kind, NodeKind::Image(_)))
+        };
+        let mut expanded = children.iter().enumerate().filter(|(i, c)| rest.is_none_or(|r| r == *i) && !put.contains(&c.id));
+        let shows_hidden = hidden == HiddenObjects::Visible && expanded.any(|(_, c)| holds_hidden(c, &made));
+        // In each container whose members became one with the art around the template.
+        let on_top = around.iter().zip(up.iter().skip(1)).enumerate().skip(at + usize::from(rest.is_some())).all(|(i, (container, inside))| {
+            let Some(n) = held.node(*container) else { return true };
+            // The stroke of the clipping path that is above the clipping group is not in that group.
+            let apart = i == at && clipped.is_some();
+            let clip = n.clipping_path();
+            let stroke = || clip.filter(|_| !apart).and_then(|c| vectorcraft_render::effects::shown_clip_paint(c).stroke);
+            // The clipping path paints its fill under the art, wherever it is among the members.
+            let above = n.children().into_iter().flatten().skip_while(|c| c.id != *inside).skip(1);
+            let mut members = above.filter(|c| clip.is_none_or(|clip| clip.id != c.id));
+            !(n.appearance.split_contents().1.iter().any(draws) && holds_shape(n))
+                && stroke().is_none_or(|s| adds_nothing(&s, false, false))
+                && members.all(|c| adds_nothing(c, false, shows_hidden))
+        });
+        let mut index = match (rest.or(clipped), on_top) {
+            (Some(i), on_top) => i + usize::from(on_top),
+            (None, true) => Node::guide_run_start(children),
+            // Over a clipping path that lies at the bottom.
+            (None, false) => usize::from(into.clipping_path_index() == Some(0)),
+        };
+        while children.get(index).is_some_and(|c| put.contains(&c.id)) {
+            index += 1;
+        }
+        for (i, container) in around.iter().enumerate().rev() {
+            let Some(n) = held.node(*container) else { continue };
+            if i > at {
+                let masked = |n: &Node| n.extras().mask.as_ref().is_some_and(|m| !m.disabled);
+                let blends = |n: &Node| n.blend != BlendMode::Normal;
+                // An object holds one blending mode and one mask: a second one goes on a group around it.
+                if (blends(n) && blends(&art)) || (masked(n) && masked(&art)) {
+                    let visible = art.visible;
+                    art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+                    art.visible = visible;
+                }
+                art.visible &= n.visible;
+                art.locked |= n.locked;
+                // Images are checked for the transparency of the containers around them, and art without
+                // opacity is not written, unlike hidden art (`hiddenObjects`).
+                art.opacity *= n.opacity;
+                if blends(n) {
+                    art.blend = n.blend;
+                }
+                if masked(n) {
+                    art.extras_mut().mask = n.extras().mask.clone();
+                }
+            }
+            if i > at || (i == at && !clips) || released.contains(container) {
+                art = original_template_clip(d, held, *container, art);
+            }
+        }
+        put.insert(art.id);
+        let _ = d.insert(Some(around[at]), index, art);
+    }
+}
+
+/// Whether `n` adds nothing to the expanded art around it: a hidden object, unless `shows_hidden`,
+/// one without opacity, a template layer, a guide, a path without paint and effects, or a layer or
+/// group of those. `painted`: a fill, stroke or effect of a group or layer around `n` can draw
+/// something for its paths.
+fn adds_nothing(n: &Node, painted: bool, shows_hidden: bool) -> bool {
+    if (!n.visible && !shows_hidden) || n.opacity <= 0.0 || n.is_template() || n.is_guide() {
+        return true;
+    }
+    let paints = n.appearance.items.iter().any(draws);
+    // The fills and strokes of a group or layer also paint the shapes of members without opacity.
+    if paints && holds_shape(n) {
+        return false;
+    }
+    let painted = painted || paints || n.appearance.effects.iter().any(|e| e.visible);
+    match &n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().all(|c| adds_nothing(c, painted, shows_hidden)),
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => !painted,
+        _ => false,
+    }
+}
+
+/// Whether the fill or stroke `item` can draw: one with paint that has a width and opacity and is not
+/// a gradient with only clear stops, or a visible effect. A brush can draw art in colors of its own
+/// over such a gradient.
+fn draws(item: &AppearanceItem) -> bool {
+    let brushed = matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
+    let clear = !brushed && matches!(item.paint(), Paint::Gradient(g) if !g.gradient.stops.is_empty() && !gradient_has_positive_opacity(g));
+    let shows = item.opacity() > 0.0 && !clear && !matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0);
+    item.visible() && !item.paint().is_none() && (shows || item.effects().iter().any(|e| e.visible))
+}
+
+/// Whether the layer or group `n` holds a shape that its own fills and strokes can paint
+/// ([`vectorcraft_render::effects::member_shapes`]), leaving out template layers.
+fn holds_shape(n: &Node) -> bool {
+    let shape = |c: &Node| match c.kind {
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => holds_shape(c),
+        NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => false,
+        _ => true,
+    };
+    n.clips() || n.children().into_iter().flatten().any(|c| c.visible && !c.is_template() && !c.is_guide() && shape(c))
+}
+
+/// Whether `n` is a hidden object or holds one, leaving out template layers, clipping paths and the
+/// images made of containers (`made`), which hold no hidden art of their own.
+fn holds_hidden(n: &Node, made: &dyn Fn(&Node) -> bool) -> bool {
+    let mut members = n.children_over_clipping_path().skip(usize::from(n.clips()));
+    !n.is_template() && ((!n.visible && !made(n)) || members.any(|c| holds_hidden(c, made)))
+}
+
+/// A clipping group that expanding a clipping path with a stroke or a background makes in the
+/// container of that path, for the art the path clips.
+struct NewClip {
+    group: NodeId,
+    container: NodeId,
+    /// Whether it clips to another region than its container does before the expansion.
+    changed: bool,
+}
+
+/// The new clipping groups among the containers `now` of a node of `d` that is in the containers
+/// `up` in `held`. Both lists end with the node. `None` when its containers changed in another way.
+fn new_clips(d: &Document, held: &Document, up: &[NodeId], now: &[NodeId]) -> Option<Vec<NewClip>> {
+    let mut was = up.iter().peekable();
+    let mut container = None;
+    let mut found = vec![];
+    for id in now {
+        if was.peek() == Some(&id) {
+            container = was.next();
+            continue;
+        }
+        let parent = *container?;
+        let clip = held.node(parent)?.clipping_path()?;
+        let group = d.node(*id)?;
+        let plain = matches!(group.kind, NodeKind::Group { clip: true, .. })
+            && group.visible
+            && group.has_default_transparency()
+            && group.appearance.items.is_empty()
+            && group.appearance.effects.is_empty();
+        // Copies of a clip group have a clipping group each.
+        let only = d.node(parent)?.children()?.iter().filter(|c| c.clips()).count() == 1;
+        if !plain || !only {
+            return None;
+        }
+        // Compared as paths, as the new group holds its region.
+        let before = vectorcraft_render::effects::clip_region_path(clip).and_then(|c| vectorcraft_render::effects::clip_outline(&c));
+        let after = group.clipping_path().and_then(|c| vectorcraft_render::effects::clip_outline(c));
+        found.push(NewClip { group: *id, container: parent, changed: before.is_none() || before != after });
+    }
+    was.next().is_none().then_some(found)
+}
+
+/// Wraps a template in the original clipping region of `container`, if it clips.
+fn original_template_clip(d: &mut Document, held: &Document, container: NodeId, mut art: Node) -> Node {
+    if let Some(n) = held.node(container).filter(|n| n.clips()) {
+        let region = n.clipping_path().and_then(|c| vectorcraft_render::effects::clip_outline(c));
+        if let Some((outline, rule)) = region.filter(|(outline, _)| !outline.elements().is_empty()) {
+            let visible = art.visible;
+            art = super::super::rasterfx::clip_group(d, PathData::from_bezpath(&outline), rule, art);
+            art.visible = visible;
+        } else if let Some(children) = art.children_mut() {
+            // An empty clipping region leaves out the art it clips, as the legacy writer does.
+            children.clear();
+        }
+    }
+    art
+}
+
+/// Whether the container's clipping region changes when its appearance expands.
+fn clip_changed(d: &Document, held: &Document, id: NodeId) -> bool {
+    let before = held.node(id).and_then(Node::clipping_path);
+    let after = d.node(id).and_then(Node::clipping_path);
+    match (before, after) {
+        (Some(before), Some(after)) => {
+            !Arc::ptr_eq(before, after) && vectorcraft_render::effects::clip_outline(before) != vectorcraft_render::effects::clip_outline(after)
+        }
+        _ => true,
+    }
+}
+
+/// Releases a clipping region, painting its background, fill and stroke once around the clipped runs.
+fn separate_changed_clip(d: &mut Document, id: NodeId, places: &HashSet<NodeId>) {
+    let Some(mut container) = d.node(id).cloned() else { return };
+    let Some(clip_at) = container.clipping_path_index() else { return };
+    let Some(children) = container.children_mut() else { return };
+    let clip = children.remove(clip_at);
+    // An empty region hides the art it clips.
+    let region = vectorcraft_render::effects::clip_region_path(&clip);
+    let mut paint = clip.clip_paint();
+    paint.stroke = clip.strokes_over_clip(paint.stroke.take(), || region.is_some());
+    let region = region.filter(|p| p.path_data().is_some_and(|p| !p.is_empty()));
+    let mut piece = |part: Node| {
+        let mut part = d.reid(&part);
+        part.set_clipping_path(false);
+        Arc::new(part)
+    };
+    let background = paint.background.map(&mut piece);
+    let stroke = paint.stroke.map(&mut piece);
+    if let Some(fill) = paint.fill.map(piece) {
+        children.insert(0, fill);
+    }
+    container.set_clips(false);
+    clip_around_templates(d, &mut container, region.as_ref(), places);
+    if let Some(children) = container.children_mut() {
+        if let Some(background) = background {
+            children.insert(0, background);
+        }
+        if let Some(stroke) = stroke {
+            children.insert(Node::guide_run_start(children), stroke);
+        }
+    }
+    if let Some(slot) = d.node_mut(id) {
+        *slot = container;
+    }
+}
+
+/// Clips consecutive members together, keeping templates, their containers and ruler guides in place.
+fn clip_around_templates(d: &mut Document, container: &mut Node, clip: Option<&Node>, places: &HashSet<NodeId>) {
+    let clip_at = container.clipping_path_index();
+    let Some(children) = container.children_mut() else { return };
+    let mut members = std::mem::take(children);
+    // A clipping path of its own goes under the runs, where a file has it.
+    children.extend(clip_at.filter(|at| *at < members.len()).map(|at| members.remove(at)));
+    let mut members = members.into_iter().peekable();
+    let boundary = |n: &Node| places.contains(&n.id) || n.is_ruler_guide();
+    while let Some(mut member) = members.next() {
+        let place = boundary(&member);
+        if place && (member.children().is_some() || member.is_ruler_guide()) {
+            clip_around_templates(d, Arc::make_mut(&mut member), clip, places);
+            children.push(member);
+        } else if let Some(clip) = clip {
+            let mut run = vec![Arc::new(d.reid(clip)), member];
+            // A rasterized container gets its own clipping group to keep the template beside it.
+            if !place {
+                while let Some(next) = members.next_if(|n| !boundary(n)) {
+                    run.push(next);
+                }
+            }
+            let mut group = Node::group(d.alloc_id(), run);
+            group.set_clips(true);
+            children.push(Arc::new(group));
+        }
+    }
 }
 
 /// Expand every layer's pattern fills that paint an image with see-through pixels, a colorize paint,
@@ -266,11 +1054,11 @@ fn transparent(d: &Document, id: NodeId) -> bool {
 /// Replace each of `images` (from [`see_through_images`]) with an opaque image of what shows
 /// where it is, clipped to where it changes that; one that changes nothing is left out. Each is
 /// rendered from `d` as it was, so images over one another flatten as they look.
-fn flatten_images(d: &mut Document, images: &[(usize, NodeId)]) -> Result<()> {
+fn flatten_images(d: &mut Document, images: &[(usize, NodeId)], mut fonts: Option<&mut BTreeSet<UsedFont>>) -> Result<()> {
     let src = d.clone();
     for &(at, id) in images {
         let Some((parent, idx, _)) = d.position(id) else { continue };
-        let flat = flattened(&src, at, id)?;
+        let flat = flattened(&src, at, id, fonts.as_deref_mut())?;
         d.remove(id)?;
         if let Some(flat) = flat {
             let png = flat.png;
@@ -310,8 +1098,9 @@ const SMOOTH: f64 = 0.35;
 
 /// The image `id` (the `at`th node in paint order of `src`) flattened: `src` drawn up to and
 /// including it, over white, cropped and clipped to the cells where drawing it changes the
-/// result. `None` when it changes nothing.
-fn flattened(src: &Document, at: usize, id: NodeId) -> Result<Option<Flat>> {
+/// result. `None` when it changes nothing. An image on a template layer is drawn with the art of the
+/// template layers, which the file holds, and none of it dimmed. Other images are drawn without it.
+fn flattened(src: &Document, at: usize, id: NodeId, fonts: Option<&mut BTreeSet<UsedFont>>) -> Result<Option<Flat>> {
     let (Some(n), Some(bounds)) = (src.node(id), src.bounds_of(&[id], true)) else { return Ok(None) };
     let NodeKind::Image(im) = &n.kind else { return Ok(None) };
     // The image's own resolution (points per pixel from its placement).
@@ -333,11 +1122,16 @@ fn flattened(src: &Document, at: usize, id: NodeId) -> Result<Option<Flat>> {
     let mut with = src.clone();
     let mut i = 0;
     with.layers = src.layers.iter().filter_map(|l| up_to(l, at, &mut i)).map(Arc::new).collect();
+    let around = src.ancestry(id).unwrap_or_default();
+    if around.iter().any(|a| src.node(*a).is_some_and(Node::is_template)) {
+        with = with_plain_templates(with);
+    }
     let mut without = with.clone();
     without.remove(id)?;
-    let mut r = vectorcraft_render::Renderer::new();
-    let shown = r.render_region(&with, region, scale, true);
-    let under = r.render_region(&without, region, scale, true);
+    let mut r = vectorcraft_render::Renderer::for_pictures();
+    let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, rasterize_bands: true, ..Default::default() };
+    let shown = r.render_region_with(&with.without_template_sublayers(), region, scale, &opts);
+    let under = r.render_region_with(&without.without_template_sublayers(), region, scale, &opts);
     let (w, h) = (shown.width as usize, shown.height as usize);
     if w == 0 || h == 0 || shown.pixels.len() != w * h * 4 || under.pixels.len() != shown.pixels.len() {
         return Ok(None);
@@ -385,20 +1179,35 @@ fn flattened(src: &Document, at: usize, id: NodeId) -> Result<Option<Flat>> {
             }
         }
     }
+    if let Some(fonts) = fonts {
+        // With the image, whose opacity mask can hold type.
+        fonts.extend(flattened_image_fonts(&with, &clip));
+    }
     let xf = Affine::translate(at(px0, py0).to_vec2()) * Affine::scale(1.0 / scale);
     Ok(Some(Flat { png, width: crop.width, height: crop.height, xf, clip }))
 }
 
 /// `n` without the nodes after the `last`th in paint order (`i` counts them, as
-/// [`Document::walk`] does); `None` when `n` itself comes after it.
+/// [`Document::walk`] does); `None` when `n` itself comes after it. A clip group or clipping layer
+/// keeps its clipping path wherever it is among its members (on top, as Make Clipping Mask leaves
+/// it): it clips what is kept, and its fill is painted under it.
 fn up_to(n: &Node, last: usize, i: &mut usize) -> Option<Node> {
     if *i > last {
         return None;
     }
     *i += 1;
     let mut n = n.clone();
+    let clip = n.clipping_path_index();
     if let Some(ch) = n.children_mut() {
-        let kept: Vec<Arc<Node>> = ch.iter().filter_map(|c| up_to(c, last, i)).map(Arc::new).collect();
+        let kept: Vec<Arc<Node>> = ch
+            .iter()
+            .enumerate()
+            .filter_map(|(k, c)| match up_to(c, last, i) {
+                Some(c) => Some(Arc::new(c)),
+                None if Some(k) == clip => Some(c.clone()),
+                None => None,
+            })
+            .collect();
         *ch = kept;
     }
     Some(n)
@@ -469,3 +1278,6 @@ fn note(warnings: &mut Vec<String>, w: &str) {
         warnings.push(w.to_string());
     }
 }
+
+#[cfg(test)]
+mod tests;

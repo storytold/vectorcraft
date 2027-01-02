@@ -1,11 +1,13 @@
 use super::definitions::{INSPECT_KEYS, SAVE_FILE_OPTIONS, tool_definitions};
 use super::handlers::{
-    Args, absolute_path, add_text, answer_dialog, apply_paint, draw_path, draw_shape, exec, image_result, max_side, need_ui, req_str, screenshot,
-    select_ids, transform,
+    Args, absolute_path, add_text, answer_dialog, apply_paint, draw_path, draw_shape, exec, image_result, max_side, need_ui, opt_path, req_str,
+    screenshot, select_ids, transform,
 };
 use super::{ARTBOARD_PARAMS, Backend, Map, ToolResult, Value, json, writable_format};
 use vectorcraft_doc::resample::{Resample, fitted};
+use vectorcraft_engine::cmd::fileio::check_acknowledge_loss;
 use vectorcraft_engine::cmd::filter_command_catalog;
+use vectorcraft_tools::{Mods, PointerEvent};
 
 /// The `menu` argument of the command listings.
 pub(super) const MENU_FILTER: &str =
@@ -86,9 +88,10 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
                 Some(v @ Value::Object(_)) => v.clone(),
                 Some(_) => return Err("`params` must be an object".into()),
             };
-            let method = if name == "invoke_menu" && b.has_ui() { "ui.menu.invoke" } else { "engine.execute" };
+            let method = if name == "invoke_menu" && b.ui()? { "ui.menu.invoke" } else { "engine.execute" };
             j(b.call(method, json!({"command": cmd, "params": params}))?)
         }
+        "list_documents" => j(exec(b, "document.list", json!({}))?),
         "doc_inspect" | "inspect_document" => {
             // Only the slicing and scope options reach the command, which validates them.
             let slice: Map<String, Value> =
@@ -103,22 +106,17 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
         "pointer_gesture" => {
             let events = a.get("events").and_then(Value::as_array).filter(|e| !e.is_empty()).ok_or("`events` must be a non-empty array")?;
             for (i, e) in events.iter().enumerate() {
-                let kind = e.get("kind").and_then(Value::as_str).unwrap_or("");
-                if crate::headless::pointer_kind(kind).is_none() {
-                    return Err(format!("event {i}: unknown kind `{kind}` (down, drag, up, move, doubleclick, tripleclick)"));
+                PointerEvent::json_step(e).map_err(|error| format!("event {i}: {error}"))?;
+                if e.get("space").and_then(Value::as_str) == Some("screen") {
+                    return Err(format!("event {i}: `pointer_gesture` requires document coordinates"));
                 }
-                if !e.get("x").is_some_and(Value::is_number) || !e.get("y").is_some_and(Value::is_number) {
-                    return Err(format!("event {i}: numeric `x` and `y` required"));
-                }
+                PointerEvent::json_mods(e).map_err(|error| format!("event {i}: {error}"))?;
                 if e.get("backquote").is_some_and(|v| !v.is_boolean()) {
                     return Err(format!("event {i}: `backquote` must be a boolean"));
                 }
             }
             if a.get("backquote").is_some_and(|v| !v.is_boolean()) {
                 return Err("`backquote` must be a boolean".into());
-            }
-            if let Some(t) = a.get("tool").and_then(Value::as_str) {
-                b.call("ui.tool.select", json!({"tool": t}))?;
             }
             let events: Vec<Value> = events
                 .iter()
@@ -134,6 +132,10 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
             }
             if let Some(backquote) = a.get("backquote") {
                 p["backquote"] = backquote.clone();
+            }
+            PointerEvent::json_mods(&p)?;
+            if let Some(t) = a.get("tool").and_then(Value::as_str) {
+                b.call("ui.tool.select", json!({"tool": t}))?;
             }
             j(b.call("ui.pointer", p)?)
         }
@@ -159,9 +161,9 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
         }
         "press_key" => {
             let mut p = json!({"key": req_str(a, "key")?});
-            if let Some(Value::Object(m)) = a.get("mods") {
-                for (k, v) in m {
-                    p[k.as_str()] = v.clone();
+            if let Some(mods) = Mods::from_json(&json!({"mods": a.get("mods")}), false)? {
+                for (name, held) in [("shift", mods.shift), ("alt", mods.alt), ("cmd", mods.cmd), ("ctrl", mods.ctrl)] {
+                    p[name] = json!(held);
                 }
             }
             j(b.call("ui.key", p)?)
@@ -191,40 +193,22 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
             j(b.call("app.open", p)?)
         }
         "save_file" => {
-            let mut p = json!({"path": a.get("path").and_then(Value::as_str).map(|p| absolute_path(b, p)).transpose()?});
+            let mut p = json!({"path": opt_path(b, a)?});
             for k in SAVE_FILE_OPTIONS {
                 if let Some(v) = a.get(k).filter(|v| !v.is_null()) {
                     p[k] = v.clone();
                 }
             }
+            // The app that answers can be an older one, which reads a wrong value as false.
+            check_acknowledge_loss(&p, "save_file", true).map_err(|e| e.to_string())?;
             // The app writes the file before it replies, even with Background Save on, so a failed
             // save is this call's error.
-            if b.has_ui() {
+            if b.ui()? {
                 p["wait"] = json!(true);
             }
             j(b.call("app.save", p)?)
         }
-        "export" => {
-            // One params object for every backend; the named arguments win over `options` (a named
-            // artboard or range replaces every artboard choice in `options`).
-            let mut params = a.get("options").and_then(Value::as_object).cloned().unwrap_or_default();
-            if ["artboard", "range"].iter().any(|k| a.get(*k).is_some_and(|v| !v.is_null())) {
-                for k in ARTBOARD_PARAMS {
-                    params.remove(k);
-                }
-            }
-            for k in named_export_params(a) {
-                if let Some(v) = a.get(*k).filter(|v| !v.is_null()) {
-                    params.insert((*k).into(), v.clone());
-                }
-            }
-            if let Some(path) = params.get("path").and_then(Value::as_str) {
-                let path = absolute_path(b, path)?;
-                params.insert("path".into(), json!(path));
-            }
-            let cmd = if a.get("selection").and_then(Value::as_bool) == Some(true) { "document.exportSelection" } else { "document.export" };
-            j(exec(b, cmd, Value::Object(params))?)
-        }
+        "export" => j(export(b, a)?),
         "add_text" => j(add_text(b, a)?),
         "apply_effect" => {
             let Some(effect) = a.get("effect").and_then(Value::as_str) else {
@@ -271,15 +255,44 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
     }
 }
 
+/// Runs the export command for either backend. Named non-null arguments override `options`.
+/// A named artboard or range replaces every artboard choice in `options`.
+fn export(b: &mut dyn Backend, a: &Args) -> Result<Value, String> {
+    let mut params = match a.get("options") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(options)) => options.clone(),
+        Some(_) => return Err("`options` must be an object".into()),
+    };
+    if ["artboard", "range"].iter().any(|k| a.get(*k).is_some_and(|v| !v.is_null())) {
+        for k in ARTBOARD_PARAMS {
+            params.remove(k);
+        }
+    }
+    for k in named_export_params(a) {
+        if let Some(v) = a.get(*k).filter(|v| !v.is_null()) {
+            params.insert((*k).into(), v.clone());
+        }
+    }
+    if let Some(path) = params.get("path").and_then(Value::as_str) {
+        let path = absolute_path(b, path)?;
+        params.insert("path".into(), json!(path));
+    }
+    let cmd = if a.get("selection").and_then(Value::as_bool) == Some(true) { "document.exportSelection" } else { "document.export" };
+    let params = Value::Object(params);
+    // The app that answers can be an older one, which reads a wrong value as false.
+    check_acknowledge_loss(&params, cmd, false).map_err(|e| e.to_string())?;
+    exec(b, cmd, params)
+}
+
 /// The named `export` arguments passed on to `document.export`. `scale` is raster pixels per
 /// point, so only a raster format gets it: DXF's own (drawing units per unit, given in `options`)
 /// would resize the drawing and leave its units unset.
 fn named_export_params(a: &Args) -> &'static [&'static str] {
     let format = writable_format(a.get("format").and_then(Value::as_str), a.get("path").and_then(Value::as_str));
     if format.is_ok_and(|f| f.raster) {
-        &["path", "format", "scale", "artboard", "range", "outlineText"]
+        &["path", "format", "scale", "artboard", "range", "outlineText", "acknowledgeLoss"]
     } else {
-        &["path", "format", "artboard", "range", "outlineText"]
+        &["path", "format", "artboard", "range", "outlineText", "acknowledgeLoss"]
     }
 }
 
@@ -450,5 +463,9 @@ fn render_preview(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
     .map_err(|e| format!("encode preview: {e}"))?;
     let out = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
         .map_err(|e| format!("encode preview: {e}"))?;
-    Ok(image_result(&out, json!({"width":img.width(),"height":img.height()})))
+    let mut info = json!({"width":img.width(),"height":img.height()});
+    if let Some(warnings) = r.get("warnings") {
+        info["warnings"] = warnings.clone();
+    }
+    Ok(image_result(&out, info))
 }

@@ -1,0 +1,1 @@
+Create Font saves a PDF specimen of the font built from the character artboards: the sample at a ladder of point sizes, the sample across each variation axis and named weight instance, and a grid of every mapped glyph with its code point, all as vector outlines on US Letter pages (`document.exportFontSpecimen`).

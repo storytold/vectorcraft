@@ -1,0 +1,1 @@
+FreeHand import: the limits on a drawing's size and on its records, path nodes, objects, blend steps, patterns and images hold for each 8 MB of its file, so a drawing has no limit of its own except in the web app. A drawing that does not fit in memory says so, and a file that is read whole is no longer checked against the FreeHand size limit. Headline numbers unchanged.

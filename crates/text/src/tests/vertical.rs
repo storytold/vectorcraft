@@ -87,6 +87,32 @@ fn check_fullwidth_punctuation(alternates: bool) {
     }
 }
 
+/// Every character that Unicode stands upright (Vertical_Orientation U) stands upright, in a cell at
+/// least one em long; format controls and the symbols Unicode turns do not.
+#[test]
+fn symbols_unicode_stands_upright_stand_upright() {
+    use crate::test_fonts::{SIDEWAYS_SYMBOLS, SYMBOLS_FAMILY, UPRIGHT_SYMBOLS, symbols_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(symbols_font().unwrap());
+    let face = db.face(SYMBOLS_FAMILY, "Regular").unwrap();
+    let style = CharStyle { font_family: SYMBOLS_FAMILY.into(), size: 20.0, ..CharStyle::default() };
+    let first = |t: &TextObject| layout(&db, t).glyphs.remove(0);
+    let checked = UPRIGHT_SYMBOLS.map(|ch| (ch, true)).into_iter().chain(SIDEWAYS_SYMBOLS.map(|ch| (ch, false)));
+    for (ch, upright) in checked {
+        let h = first(&TextObject::point(Point::ZERO, &ch.to_string(), style.clone()));
+        let v = first(&vertical_styled(&ch.to_string(), style.clone()));
+        assert_eq!((h.font_id, v.font_id), (face.id(), face.id()), "U+{:04X}: the test font", ch as u32);
+        assert_eq!(v.upright, upright, "U+{:04X}", ch as u32);
+        let expected = if upright { h.xf } else { craft_geom::rotate_deg(90.0) * h.xf };
+        for (a, b) in v.xf.as_coeffs().iter().zip(expected.as_coeffs()).take(4) {
+            assert!((a - b).abs() < 1e-9, "U+{:04X}: {:?} vs {expected:?}", ch as u32, v.xf);
+        }
+        if upright {
+            assert!(v.advance >= 20.0 - 1e-9, "U+{:04X}: a cell of one em: {}", ch as u32, v.advance);
+        }
+    }
+}
+
 #[test]
 fn caret_and_selection_turn_with_the_columns() {
     let l = layout(FontDb::global(), &vertical("§§§"));
@@ -103,6 +129,23 @@ fn caret_and_selection_turn_with_the_columns() {
     assert_eq!(hit_byte(&l, c - Vec2::new(0.0, 6.0)), "§§".len());
 }
 
+/// Columns set tight enough to overlap: past the end of a short column, a click on a mark of the next
+/// column goes to that column, and one on the blank canvas beside the mark to the short column's end.
+#[test]
+fn a_click_where_columns_overlap_goes_to_the_mark_under_it() {
+    let mut t = vertical_styled("§\n§§§", CharStyle { size: 20.0, leading: Some(10.0), ..CharStyle::default() });
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 100.0, 105.0).to_path(0.1)) };
+    let l = layout(FontDb::global(), &t);
+    let mark = l.line_xf.inverse().transform_rect_bbox(ink(&l, l.glyphs.len() - 1));
+    let (short, next) = (&l.lines[0], &l.lines[1]);
+    let (on, beside) = (Point::new(mark.center().x, mark.y0 + 0.5), Point::new(mark.center().x, mark.y0 - 0.5));
+    assert!(mark.x0 > short.x1 && on.y < short.baseline + short.descent, "setup: past the short column's end, in its band");
+    assert!(beside.y > next.baseline - next.ascent, "setup: in the next column's band too");
+    let (last, byte) = (l.glyphs.last().unwrap(), hit_byte(&l, l.physical_point(on)));
+    assert!([last.byte, last.byte + last.len].contains(&byte), "on the mark: {byte}");
+    assert_eq!(hit_byte(&l, l.physical_point(beside)), "§".len(), "beside the mark");
+}
+
 #[test]
 fn area_type_starts_at_the_right_edge_and_wraps_to_the_left() {
     let mut t = vertical(&"§".repeat(12));
@@ -114,6 +157,7 @@ fn area_type_starts_at_the_right_edge_and_wraps_to_the_left() {
     let mut distinct = cols.clone();
     distinct.dedup();
     assert!(distinct.len() >= 2 && distinct.windows(2).all(|w| w[1] < w[0]), "columns right to left: {distinct:?}");
+    assert_eq!(l.glyphs.len(), 12);
     assert!(l.glyphs.iter().all(|g| g.outline.bounding_box().y1 <= 105.0 + 1e-6), "inside the frame");
 }
 
@@ -140,6 +184,59 @@ fn fit_first_line_widens_a_vertical_frame_from_its_right_edge() {
     let TextKind::Area { frame } = &t.kind else { panic!("area") };
     assert!(frame.bounds().unwrap().x0 < 60.0, "{:?}", frame.bounds());
     assert_eq!(layout(FontDb::global(), &t).lines.len(), 1);
+}
+
+/// A frame too short for its first line grows by the line and the inset on both sides of it, in
+/// horizontal and in vertical type.
+#[test]
+fn fit_first_line_makes_room_for_the_inset() {
+    for upright in [false, true] {
+        let grown = |inset: f64| {
+            let mut t = vertical("§§");
+            t.vertical = upright;
+            // Long enough along the line, too short across it.
+            let frame = if upright { Rect::new(0.0, 0.0, 10.0, 200.0) } else { Rect::new(0.0, 0.0, 200.0, 10.0) };
+            t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
+            t.area.inset = inset;
+            assert!(fit_first_line(FontDb::global(), &mut t), "vertical {upright}, inset {inset}");
+            assert_eq!(layout(FontDb::global(), &t).lines.len(), 1, "vertical {upright}, inset {inset}");
+            let TextKind::Area { frame } = &t.kind else { panic!("area") };
+            let b = frame.bounds().unwrap();
+            if upright { b.width() } else { b.height() }
+        };
+        let (plain, inset) = (grown(0.0), grown(6.0));
+        assert!((inset - plain - 12.0).abs() < 1e-6, "vertical {upright}: {plain} and {inset}");
+    }
+    // Two rows of vertical type, side by side: the frame is wider than a column with its insets,
+    // and each row is too narrow for one.
+    let mut t = vertical("§§");
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 60.0, 200.0).to_path(0.1)) };
+    (t.area.rows, t.area.row_gutter, t.area.inset) = (2, Some(4.0), 6.0);
+    assert!(layout(FontDb::global(), &t).lines.is_empty());
+    assert!(fit_first_line(FontDb::global(), &mut t));
+    assert_eq!(layout(FontDb::global(), &t).lines.len(), 1);
+    // A first baseline at its leading is further from the edge than the line's ascent: the frame
+    // makes room for it too.
+    let mut t = vertical_styled("§§", CharStyle { size: 20.0, leading: Some(50.0), ..CharStyle::default() });
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 40.0, 200.0).to_path(0.1)) };
+    (t.area.first_baseline, t.area.inset) = (FirstBaseline::Leading, 6.0);
+    assert!(layout(FontDb::global(), &t).lines.is_empty());
+    assert!(fit_first_line(FontDb::global(), &mut t));
+    assert_eq!(layout(FontDb::global(), &t).lines.len(), 1);
+}
+
+/// A frame whose inset leaves no room along the line, or less than a letter takes, stays as it is.
+#[test]
+fn fit_first_line_leaves_a_frame_with_no_room_along_the_line() {
+    // Along the line, 200 points in two columns with a gutter of 20: 90 each.
+    for (inset, why) in [(45.0, "no room"), (44.0, "less than a letter's")] {
+        let mut t = vertical("§§");
+        t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 10.0, 200.0).to_path(0.1)) };
+        (t.area.columns, t.area.gutter, t.area.inset) = (2, 20.0, inset);
+        let before = t.kind.clone();
+        assert!(!fit_first_line(FontDb::global(), &mut t), "{why}");
+        assert_eq!(t.kind, before, "{why}");
+    }
 }
 
 /// First Baseline Em Box Height in vertical area type: the first column's em box edge touches the
@@ -279,6 +376,7 @@ fn on_a_vertical_path_letters_keep_the_horizontal_path_pose() {
             let h = layout(FontDb::global(), &vertical);
             for i in 0..3 {
                 let (a, b) = (v.glyphs[i].xf.as_coeffs(), h.glyphs[i].xf.as_coeffs());
+                // test-lint: allow all-unguarded the first 4 of the 6 coefficients of an affine transform
                 assert!(a.iter().zip(b).take(4).all(|(a, b)| (a - b).abs() < 1e-9), "{effect:?} {to:?} glyph {i}: {a:?} against {b:?}");
             }
             let tangent = Vec2::new(to.0, to.1) / Vec2::new(to.0, to.1).hypot();
@@ -357,6 +455,7 @@ fn on_a_downward_vertical_path_glyphs_sit_where_vertical_point_type_sets_them() 
             run("L", CharStyle { h_scale: 150.0, ..plain.clone() }),
             run("L", CharStyle { baseline_shift: 3.0, ..plain.clone() }),
             run("q\u{301}x", CharStyle { standard_vertical_roman: true, ..plain.clone() }),
+            run("§§", CharStyle { v_scale: 60.0, tracking: 100.0, aki_left: 50.0, ..plain.clone() }),
             run("§", plain),
         ]
     };
@@ -527,6 +626,7 @@ fn two_digits_stand_across_the_column_and_longer_numbers_lie_on_their_side() {
     let (before, after) = (ink(&l, 0), ink(&l, 3));
     assert!(after.center().y - before.center().y < 45.0, "the block takes one em (20 pt) of the column");
     let year: Vec<Rect> = (4..8).map(|i| ink(&l, i)).collect();
+    // test-lint: allow all-unguarded year holds the 4 digits 4..8
     assert!(year.windows(2).all(|w| w[1].center().y > w[0].center().y + 5.0), "2026 runs down the column on its side");
 }
 
@@ -619,6 +719,7 @@ fn numbers_keep_their_own_cells_down_the_column() {
         let after = first + digits;
         let g = &l.glyphs[first];
         assert!((g.advance - 20.0).abs() < 1e-9, "{block}: {g:?}");
+        // test-lint: allow all-unguarded each block above has 2 or 3 digits
         assert!(l.glyphs[first + 1..after].iter().all(|d| d.advance == 0.0), "{block}");
         assert!((l.glyphs[after].origin.y - (g.origin.y + 20.0)).abs() < 1e-9, "{block}: the next character follows the block's em");
         let inks = (first..after).map(|i| ink(&l, i)).reduce(|a, b| a.union(b)).unwrap();
@@ -667,8 +768,190 @@ fn tracking_spaces_upright_marks_without_moving_them_off_the_centre_line() {
     assert!((step - 24.0).abs() < 1e-6, "one em plus 200/1000 em of tracking: {step}");
 }
 
-/// Vertical type keeps its tracking in thousandths of the em itself at any Horizontal Scale
-/// (`spacing_scale`): its advances down the column don't all take the scale.
+/// The distance from each upright letter of "HHHH" in style `st` to the next, down the column.
+fn upright_steps(db: &FontDb, st: CharStyle) -> [f64; 3] {
+    let l = layout(db, &vertical_styled("HHHH", CharStyle { standard_vertical_roman: true, ..st }));
+    [0, 1, 2].map(|i| ink(&l, i + 1).center().y - ink(&l, i).center().y)
+}
+
+/// Letters standing upright in vertical type follow each other by their height: an em at the
+/// Vertical Scale and the tracking in that same em, at any Horizontal Scale. Tracking closer than
+/// the letters are wide leaves them their cells.
+#[test]
+fn upright_letters_are_spaced_by_their_vertical_scale() {
+    for (h_scale, v_scale, tracking, want) in [
+        (100.0, 100.0, 0.0, 100.0),
+        (50.0, 100.0, 0.0, 100.0),
+        (200.0, 100.0, 0.0, 100.0),
+        (100.0, 50.0, 0.0, 50.0),
+        (100.0, 250.0, 0.0, 250.0),
+        (50.0, 100.0, -50.0, 95.0),
+        (100.0, 50.0, -50.0, 47.5),
+        (100.0, 50.0, 200.0, 60.0),
+        (100.0, 100.0, -800.0, 20.0),
+        (100.0, 50.0, -800.0, 10.0),
+    ] {
+        let steps = upright_steps(FontDb::global(), CharStyle { size: 100.0, h_scale, v_scale, tracking, ..CharStyle::default() });
+        for step in steps {
+            assert!((step - want).abs() < 1e-6, "{h_scale}% wide, {v_scale}% high, tracking {tracking}: {steps:?}, not {want}");
+        }
+    }
+}
+
+/// A scaled upright letter is drawn as the plain one is, scaled about its place: across the column
+/// from the column's center line by the Horizontal Scale, and down it from its cell's top by the
+/// Vertical Scale. A superscript stays in its own shorter cell the same way.
+#[test]
+fn a_scaled_upright_letter_keeps_its_place_in_its_cell() {
+    use vectorcraft_doc::{CharPosition, ScriptMetrics};
+    let text = "Hx§Å";
+    let lay = |st: CharStyle| layout(FontDb::global(), &vertical_styled(text, CharStyle { size: 20.0, standard_vertical_roman: true, ..st }));
+    let plain = lay(CharStyle::default());
+    assert_eq!(plain.glyphs.len(), 4);
+    assert_own_cells(&plain, text, 0.5);
+    let below = |l: &TextLayout, i: usize| (ink(l, i).y0 - l.glyphs[i].origin.y, ink(l, i).y1 - l.glyphs[i].origin.y);
+    for (h_scale, v_scale) in [(50.0, 100.0), (250.0, 100.0), (100.0, 50.0), (100.0, 250.0), (60.0, 150.0)] {
+        let scaled = lay(CharStyle { h_scale, v_scale, ..CharStyle::default() });
+        let (h, v) = (h_scale / 100.0, v_scale / 100.0);
+        for i in 0..plain.glyphs.len() {
+            let (p, s) = (ink(&plain, i), ink(&scaled, i));
+            assert!((s.x0 - p.x0 * h).abs() < 1e-6 && (s.x1 - p.x1 * h).abs() < 1e-6, "{h_scale}×{v_scale}, glyph {i} across: {p:?} {s:?}");
+            let (p, s) = (below(&plain, i), below(&scaled, i));
+            assert!((s.0 - p.0 * v).abs() < 1e-6 && (s.1 - p.1 * v).abs() < 1e-6, "{h_scale}×{v_scale}, glyph {i} down: {p:?} {s:?}");
+        }
+    }
+    let metrics = ScriptMetrics { size: 50.0, ..ScriptMetrics::DEFAULT };
+    let small = lay(CharStyle { position: CharPosition::Superscript(metrics), ..CharStyle::default() });
+    for i in 0..plain.glyphs.len() {
+        let (p, s) = (below(&plain, i), below(&small, i));
+        assert!((s.0 - p.0 * 0.5).abs() < 1e-6 && (s.1 - p.1 * 0.5).abs() < 1e-6, "superscript glyph {i} down: {p:?} {s:?}");
+    }
+}
+
+/// Every space an upright letter takes along the column is in the em at its Vertical Scale: manual
+/// kerning, the space before the column's first character and Insert Aki on both sides of it. A
+/// letter lying on its side keeps its spacing in the unscaled em.
+#[test]
+fn an_upright_letters_kerning_and_aki_take_its_vertical_scale() {
+    let base = CharStyle { size: 100.0, v_scale: 50.0, ..CharStyle::default() };
+    let spaced = CharStyle { tracking: 20.0, kerning: Some(200.0), kerning_before: 300.0, aki_left: 100.0, aki_right: 40.0, ..base.clone() };
+    let unkerned = CharStyle { kerning: Some(0.0), ..base };
+    for (upright, em) in [(true, 50.0), (false, 100.0)] {
+        let lay = |st: &CharStyle| layout(FontDb::global(), &vertical_styled("HH", CharStyle { standard_vertical_roman: upright, ..st.clone() }));
+        let (plain, l) = (lay(&unkerned), lay(&spaced));
+        assert_eq!(plain.glyphs.iter().map(|g| g.upright).collect::<Vec<_>>(), [upright; 2]);
+        let more = l.glyphs[0].advance - plain.glyphs[0].advance;
+        assert!((more - 0.66 * em).abs() < 1e-6, "upright {upright}: {more}");
+        let moved = ink(&l, 0).y0 - ink(&plain, 0).y0;
+        assert!((moved - 0.4 * em).abs() < 1e-6, "upright {upright}: the space before the letter: {moved}");
+    }
+}
+
+/// The font's own pair kerning between upright letters follows their Vertical Scale too, and not
+/// their Horizontal Scale.
+#[test]
+fn upright_pair_kerning_takes_the_vertical_scale() {
+    use crate::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(pair_kerning_font().unwrap());
+    let pair = |h_scale: f64, v_scale: f64| {
+        let st = CharStyle {
+            font_family: PAIR_KERNING_FAMILY.into(),
+            size: 100.0,
+            h_scale,
+            v_scale,
+            standard_vertical_roman: true,
+            ..CharStyle::default()
+        };
+        let advance = |st: CharStyle| layout(&db, &vertical_styled("AV", st)).glyphs[0].advance;
+        advance(st.clone()) - advance(CharStyle { kerning: Some(0.0), ..st })
+    };
+    let plain = pair(100.0, 100.0);
+    assert!(plain < -1.0, "the font closes A-V up: {plain}");
+    for (h_scale, v_scale) in [(50.0, 100.0), (100.0, 50.0), (200.0, 150.0)] {
+        let scaled = pair(h_scale, v_scale);
+        assert!((scaled - plain * v_scale / 100.0).abs() < 1e-3, "{h_scale}% wide, {v_scale}% high: {scaled}, {plain} unscaled");
+    }
+}
+
+/// An upright character marked Tate-chu-yoko takes the block's one em of the column at any scale,
+/// not a cell of its own on top of it.
+#[test]
+fn an_upright_character_in_a_tate_chu_yoko_block_takes_the_blocks_em() {
+    for (h_scale, v_scale) in [(100.0, 100.0), (50.0, 100.0), (100.0, 50.0)] {
+        let st = CharStyle { size: 20.0, h_scale, v_scale, tate_chu_yoko: true, ..CharStyle::default() };
+        let l = layout(FontDb::global(), &vertical_styled("§", st));
+        assert!((l.glyphs[0].advance - 20.0).abs() < 1e-6 && !l.glyphs[0].upright, "{h_scale}×{v_scale}: {}", l.glyphs[0].advance);
+        assert!(ink(&l, 0).center().x.abs() < 1.5, "centered on the column: {:?}", ink(&l, 0));
+    }
+}
+
+/// In a font with vertical metrics, whose cells took the Vertical Scale already, the tracking takes
+/// it as well.
+#[test]
+fn tracking_takes_the_vertical_scale_with_the_fonts_vertical_metrics() {
+    use crate::test_fonts::{VERTICAL_FAMILY, vertical_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(vertical_font(true).unwrap());
+    let st = CharStyle { size: 100.0, v_scale: 50.0, tracking: 100.0, font_family: VERTICAL_FAMILY.into(), ..CharStyle::default() };
+    let steps = upright_steps(&db, st);
+    for step in steps {
+        assert!((step - 55.0).abs() < 0.01, "one em and 100/1000 of it at 50%: {steps:?}");
+    }
+}
+
+/// A hyphen drawn at a break between upright letters stands in a cell of its own like them, at the
+/// Vertical Scale and on the column's center line.
+#[test]
+fn a_hyphen_between_upright_letters_stands_in_its_own_cell() {
+    let st = CharStyle { size: 20.0, v_scale: 50.0, standard_vertical_roman: true, ..CharStyle::default() };
+    let mut t = vertical_styled("HH\u{AD}HH", st);
+    // Three 10 pt cells fit in the 35 pt column, and four don't.
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 200.0, 35.0).to_path(0.1)) };
+    let l = layout(FontDb::global(), &t);
+    assert_eq!(l.lines.len(), 2, "{:?}", l.lines);
+    let hyphen = l.glyphs.iter().position(|g| g.len == 0).expect("a hyphen at the break");
+    assert!((l.glyphs[hyphen].advance - 10.0).abs() < 1e-6 && l.glyphs[hyphen].upright, "{:?}", l.glyphs[hyphen].advance);
+    let (h, mark) = (ink(&l, 1), ink(&l, hyphen));
+    assert!((h.center().x - mark.center().x).abs() < 0.5, "on the center line: {h:?} {mark:?}");
+    assert!(mark.width() > mark.height() && mark.y0 > h.y1, "upright, below the H: {h:?} {mark:?}");
+}
+
+/// A character set as two upright letters (ß in All Caps) takes its length down the column from the
+/// Vertical Scale alone, both letters included.
+#[test]
+fn an_upright_character_of_two_letters_is_as_long_as_its_vertical_scale_makes_it() {
+    let length = |h_scale: f64, v_scale: f64| {
+        let st = CharStyle { size: 20.0, h_scale, v_scale, all_caps: true, standard_vertical_roman: true, ..CharStyle::default() };
+        let l = layout(FontDb::global(), &vertical_styled("ß", st));
+        assert_eq!(l.glyphs.len(), 2, "ß is set as SS");
+        l.glyphs.iter().map(|g| g.advance).sum::<f64>()
+    };
+    let plain = length(100.0, 100.0);
+    assert!(plain > 20.0, "a 20 pt cell and the second letter: {plain}");
+    assert!((length(50.0, 100.0) - plain).abs() < 1e-6, "{plain}");
+    assert!((length(100.0, 50.0) - plain * 0.5).abs() < 1e-6, "{plain}");
+}
+
+/// A combining mark shares its letter's cell, tracked or not: only the letter has one of its own.
+#[test]
+fn a_tracked_combining_mark_has_no_cell_of_its_own() {
+    let path = TextKind::OnPath { path: PathData::from_bezpath(&kurbo::Line::new((0.0, 0.0), (0.0, 500.0)).to_path(0.1)), start: 0.0, end: None };
+    for kind in [TextKind::Point, path] {
+        let st = CharStyle { size: 20.0, v_scale: 50.0, tracking: 200.0, standard_vertical_roman: true, ..CharStyle::default() };
+        let mut t = vertical_styled("q\u{301}x", st);
+        t.kind = kind;
+        let l = layout(FontDb::global(), &t);
+        assert_eq!(l.glyphs.iter().map(|g| g.upright).collect::<Vec<_>>(), [true, false, true]);
+        assert!(l.glyphs[1].width.abs() < 1e-6, "the mark's own width: {}", l.glyphs[1].width);
+        // The 10 pt cell and 200/1000 of its em.
+        let cluster = l.glyphs[0].advance + l.glyphs[1].advance;
+        assert!((cluster - 12.0).abs() < 1e-6, "{cluster}");
+    }
+}
+
+/// Upright characters keep their tracking at any Horizontal Scale, which draws them across the
+/// column: it is in the em at their Vertical Scale (`upright_spacing_scale`), 100% here.
 #[test]
 fn vertical_tracking_keeps_the_em_at_any_horizontal_scale() {
     let step = |h_scale: f64, tracking: f64| {
@@ -712,6 +995,7 @@ fn baseline_shift_moves_an_upright_glyph_across_the_column() {
         let unrotated = at(3, 0.0, 10.0);
         let u = unrotated.glyphs.iter().find(|g| g.byte == 3).unwrap();
         let (a, b) = ((s.xf * s.unturned).as_coeffs(), u.xf.as_coeffs());
+        // test-lint: allow all-unguarded an affine transform has 6 coefficients
         assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6), "{rotation}°: {a:?} vs {b:?}");
     }
 }
@@ -842,6 +1126,90 @@ fn manual_tate_chu_yoko_leaves_unmarked_digits_and_stays_on_one_line() {
     assert!(wrapped.lines.len() > 1, "unmarked 2026 is longer than the column");
 }
 
+#[test]
+fn tate_chu_yoko_wraps_as_a_whole_with_internal_breaks() {
+    use vectorcraft_doc::Composer;
+
+    let plain = CharStyle { size: 20.0, ..CharStyle::default() };
+    let marked = CharStyle { tate_chu_yoko: true, ..plain.clone() };
+    let mut t = vertical("");
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 100.0, 30.0).to_path(0.1)) };
+    t.runs = vec![TextRun::new("§", plain.clone()), TextRun::new("A- 0", marked), TextRun::new("§", plain)];
+
+    for composer in [Composer::SingleLine, Composer::EveryLine] {
+        t.para.composer = composer;
+        let l = layout(FontDb::global(), &t);
+        let (prefix, first, last, suffix) = (l.glyphs[0].line, l.glyphs[1].line, l.glyphs[4].line, l.glyphs[5].line);
+        assert_eq!(first, last, "{composer:?}: the marked text fits in one cell");
+        assert!(prefix < first && last < suffix, "{composer:?}: the 30 pt column holds one 20 pt cell");
+    }
+}
+
+#[test]
+fn tate_chu_yoko_keeps_its_cell_with_desired_spacing_and_full_justification() {
+    let plain = CharStyle { size: 20.0, ..CharStyle::default() };
+    let marked = CharStyle { tate_chu_yoko: true, ..plain.clone() };
+    let mut t = vertical("");
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 40.0, 200.0).to_path(0.1)) };
+    t.runs = vec![TextRun::new("§", plain.clone()), TextRun::new(" AB C", marked), TextRun::new("§", plain)];
+    let original = layout(FontDb::global(), &t);
+
+    t.para.justification.word_spacing = [100.0, 150.0, 200.0];
+    t.para.justification.letter_spacing = [0.0, 30.0, 60.0];
+    let desired = layout(FontDb::global(), &t);
+    assert!((desired.glyphs[1].advance - 20.0).abs() < 1e-6, "the leading space carries the 20 pt cell");
+    assert!(desired.glyphs[2..5].iter().all(|g| g.advance.abs() < 1e-6), "the interior glyphs share the cell");
+
+    t.para.justify = Justify::JustifyAll;
+    let justified = layout(FontDb::global(), &t);
+    let relative = |l: &TextLayout, i| ink(l, i).center() - ink(l, 2).center();
+    for i in [3, 5] {
+        assert!((relative(&justified, i) - relative(&original, i)).length() < 1e-6, "spacing inside the block is fixed");
+    }
+    assert!(ink(&justified, 6).y0 > ink(&desired, 6).y0 + 20.0, "justification spreads the column around the block");
+}
+
+#[test]
+fn tate_chu_yoko_controls_keep_letter_spacing_at_the_block_edges() {
+    let plain = CharStyle { size: 20.0, ..CharStyle::default() };
+    let marked = CharStyle { tate_chu_yoko: true, ..plain.clone() };
+    for (first, first_style, second, second_style) in
+        [("A", &plain, "\u{00AD}B", &marked), ("A\u{200B}", &marked, "B", &plain), ("A\u{00AD}", &marked, "B", &plain)]
+    {
+        let mut t = vertical("");
+        t.runs = vec![TextRun::new(first, first_style.clone()), TextRun::new(second, second_style.clone())];
+        let original = layout(FontDb::global(), &t);
+        t.para.justification.letter_spacing = [0.0, 50.0, 100.0];
+        let spaced = layout(FontDb::global(), &t);
+        let b = first.len() + second.len() - 1;
+        let y = |l: &TextLayout| l.glyphs.iter().find(|g| g.byte == b).unwrap().origin.y;
+        assert!(y(&spaced) > y(&original) + 1.0, "{first:?} {second:?}: the column gap stays outside the block");
+
+        t.para.kinsoku = vectorcraft_doc::Kinsoku::Hard;
+        t.para.kinsoku_set = Some(std::sync::Arc::new(vectorcraft_doc::KinsokuSet {
+            name: "Keep together".into(),
+            inseparable: vec![format!("{first}{second}")],
+            ..Default::default()
+        }));
+        t.para.bunri_kinshi = true;
+        let kept = layout(FontDb::global(), &t);
+        t.para.justification.letter_spacing = [0.0; 3];
+        let fixed = layout(FontDb::global(), &t);
+        assert!((y(&kept) - y(&fixed)).abs() < 1e-6, "{first:?} {second:?}: an inseparable boundary takes no gap");
+    }
+}
+
+#[test]
+fn a_tab_between_marked_characters_keeps_its_paragraph_stop() {
+    let marked = CharStyle { size: 20.0, tate_chu_yoko: true, ..CharStyle::default() };
+    let t = vertical_styled("A\tB", marked);
+    let l = layout(FontDb::global(), &t);
+    let left = l.glyphs.iter().find(|g| g.byte == 0).unwrap();
+    let right = l.glyphs.iter().find(|g| g.byte == 2).unwrap();
+    assert!((left.advance - 20.0).abs() < 1e-6 && (right.advance - 20.0).abs() < 1e-6, "each letter has a cell");
+    assert!(right.origin.y - left.origin.y > 20.0, "the tab advances to its paragraph stop");
+}
+
 /// Character panel menu › Standard Vertical Roman Alignment: marked Latin letters and digits stand
 /// upright one below the other, each in a cell of one em (the bundled font has no vertical
 /// metrics), centred on the column. A space keeps its width, two digits stay tate-chu-yoko,
@@ -876,6 +1244,23 @@ fn standard_vertical_roman_alignment_stands_half_width_characters_upright() {
     let plain_row = layout(FontDb::global(), &TextObject::point(Point::ZERO, "lA", plain));
     assert_eq!(row.glyphs.iter().map(|g| g.advance).collect::<Vec<_>>(), plain_row.glyphs.iter().map(|g| g.advance).collect::<Vec<_>>());
     assert!((ink(&row, 0).height() - hl.height()).abs() < 0.01, "horizontal type stays as it is");
+}
+
+#[test]
+fn standard_vertical_roman_alignment_gives_format_controls_no_cell() {
+    use crate::test_fonts::{SYMBOLS_FAMILY, symbols_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(db.add_font(symbols_font().unwrap()), 1);
+    let text = "∞\u{1D173}∴";
+    let style = CharStyle { font_family: SYMBOLS_FAMILY.into(), size: 20.0, tracking: 200.0, ..CharStyle::default() };
+    let plain = layout(&db, &vertical_styled(text, style.clone()));
+    let marked = layout(&db, &vertical_styled(text, CharStyle { standard_vertical_roman: true, ..style }));
+    assert_eq!((plain.glyphs.len(), marked.glyphs.len()), (3, 3));
+    let control = &marked.glyphs[1];
+    assert_eq!(control.byte, '∞'.len_utf8());
+    assert!(control.outline.elements().is_empty());
+    assert!((control.advance - plain.glyphs[1].advance).abs() < 1e-9, "the control adds no cell");
+    assert!(!control.upright);
 }
 
 /// A combining mark shaped as a glyph of its own turns upright with its letter and stays over it,
@@ -949,6 +1334,127 @@ fn upright_glyphs_follow_the_fonts_vertical_metrics() {
     assert!((l.glyphs[1].origin.y - l.glyphs[0].origin.y - 20.0).abs() < 0.01);
 }
 
+/// At a variable font's instance, an upright glyph's cell follows the instance's vertical metrics:
+/// its advance down the column and its vertical origin move by their variation deltas, from `VVAR`
+/// (with `VORG`, or with top side bearing deltas, which add to the glyph's top at the instance when
+/// its outline moves too) or from the `gvar` deltas of its top and bottom phantom points.
+#[test]
+fn upright_glyphs_take_a_variable_instances_vertical_metrics() {
+    use crate::test_fonts::{
+        VARIABLE_LIGATURE_CARET_FAMILY, VARIED_VERTICAL_GLYPH, VARIED_VERTICAL_OUTLINE_RISE, VerticalVariations, varied_vertical_metrics_font,
+    };
+    // Weight 610 is 0.7 of the way to 700, where the advance changes by −200 and the origin by +100.
+    let axes = std::collections::BTreeMap::from([("wght".to_string(), 610.0)]);
+    let kinds =
+        [VerticalVariations::VvarOrigin, VerticalVariations::VvarSideBearing, VerticalVariations::VvarSideBearingOutline, VerticalVariations::Gvar];
+    for kind in kinds {
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(varied_vertical_metrics_font(-200, 100, kind).expect("the test font builds")), 2, "Regular and Bold");
+        let regular = db.face(VARIABLE_LIGATURE_CARET_FAMILY, "Regular").expect("the test font is added");
+        let gid = regular.glyph_for(VARIED_VERTICAL_GLYPH);
+        let (advance, origin) = regular.vertical_glyph(gid).expect("the font has vertical metrics");
+        assert!((advance - 1000.0).abs() < 1e-9 && (origin - 880.0).abs() < 1.0, "{kind:?}: the default weight: {advance} {origin}");
+        let face = db.instance(&regular, &axes);
+        let rise = db.outline(&regular, gid).bounding_box().y0 - db.outline(&face, gid).bounding_box().y0;
+        let expected_rise =
+            if matches!(kind, VerticalVariations::VvarSideBearingOutline) { 0.7 * f64::from(VARIED_VERTICAL_OUTLINE_RISE) } else { 0.0 };
+        assert!((rise - expected_rise).abs() < 0.5, "{kind:?}: the outline's rise at 610: {rise}");
+        let (advance, origin) = face.vertical_glyph(gid).expect("the instance has vertical metrics");
+        assert!((advance - 860.0).abs() < 0.01, "{kind:?}: the advance down the column at 610: {advance}");
+        assert!((origin - 950.0).abs() < 1.0, "{kind:?}: the vertical origin at 610: {origin}");
+        let text: String = [VARIED_VERTICAL_GLYPH; 2].iter().collect();
+        let mut t = vertical(&text);
+        t.runs[0].style.font_family = VARIABLE_LIGATURE_CARET_FAMILY.into();
+        t.runs[0].style.standard_vertical_roman = true;
+        t.runs[0].style.font_axes = axes.clone();
+        let l = layout(&db, &t);
+        let step = l.glyphs[1].origin.y - l.glyphs[0].origin.y;
+        assert!((step - 17.2).abs() < 0.01, "{kind:?}: 0.86 em down the column at 20 pt: {step}");
+        // The glyph hangs from its vertical origin: its top is (the origin − its own top) below the
+        // top of its cell.
+        let top = db.outline(&face, gid).bounding_box().y0; // y-down: −yMax
+        let expected = l.glyphs[0].origin.y + (origin + top) / 1000.0 * 20.0;
+        assert!((ink(&l, 0).y0 - expected).abs() < 0.05, "{kind:?}: ink top {} against {expected}", ink(&l, 0).y0);
+    }
+}
+
+/// At a variable font's instance, a composite glyph whose metrics come from a component without
+/// variation data keeps its vertical origin where its phantom points leave it, though another
+/// component's outline moves up: the ink rises inside the cell instead of the cell moving with it.
+#[test]
+fn an_upright_composite_keeps_its_origin_when_only_a_components_outline_varies() {
+    use crate::test_fonts::{VARIABLE_LIGATURE_CARET_FAMILY, VerticalVariations, varied_vertical_metrics_font};
+    let axes = std::collections::BTreeMap::from([("wght".to_string(), 610.0)]);
+    let db = FontDb::with_font_dirs(vec![]);
+    let font = varied_vertical_metrics_font(0, 100, VerticalVariations::GvarComponent).expect("the test font builds");
+    assert_eq!(db.add_font(font), 2, "Regular and Bold");
+    let regular = db.face(VARIABLE_LIGATURE_CARET_FAMILY, "Regular").expect("the test font is added");
+    let gid = regular.glyph_for('i');
+    let face = db.instance(&regular, &axes);
+    let rise = db.outline(&regular, gid).bounding_box().y0 - db.outline(&face, gid).bounding_box().y0;
+    assert!((rise - 70.0).abs() < 0.5, "the dot rises 0.7 of 100 units at 610: {rise}");
+    let (advance, origin) = face.vertical_glyph(gid).expect("the instance has vertical metrics");
+    assert!((advance - 1000.0).abs() < 1e-9, "the advance down the column: {advance}");
+    assert!((origin - 880.0).abs() < 1.0, "the vertical origin stays at 0.88 em: {origin}");
+    let mut t = vertical("i");
+    t.runs[0].style.font_family = VARIABLE_LIGATURE_CARET_FAMILY.into();
+    t.runs[0].style.standard_vertical_roman = true;
+    t.runs[0].style.font_axes = axes;
+    let l = layout(&db, &t);
+    let top = db.outline(&face, gid).bounding_box().y0; // y-down: −yMax
+    let expected = l.glyphs[0].origin.y + (origin + top) / 1000.0 * 20.0;
+    assert!((ink(&l, 0).y0 - expected).abs() < 0.05, "ink top {} against {expected}", ink(&l, 0).y0);
+}
+
+/// At the instance of a variable font with `CFF2` outlines, whose upright glyphs have neither `VVAR`
+/// top side bearing deltas nor `gvar` phantom points, the vertical origin is the glyph's top at the
+/// instance plus its top side bearing, and the advance down the column takes `VVAR`'s advance delta
+/// when the font has one.
+#[test]
+fn an_upright_cff2_glyph_takes_its_origin_from_its_top_at_the_instance() {
+    use crate::test_fonts::{VARIABLE_LIGATURE_CARET_FAMILY, VARIED_VERTICAL_GLYPH, cff2_vertical_metrics_font};
+    // Weight 610 is 0.7 of the way to 700, where the advance changes by −200 and the glyph's top by +100.
+    let axes = std::collections::BTreeMap::from([("wght".to_string(), 610.0)]);
+    for vvar in [true, false] {
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(cff2_vertical_metrics_font(-200, 100, vvar).expect("the test font builds")), 2, "Regular and Bold");
+        let regular = db.face(VARIABLE_LIGATURE_CARET_FAMILY, "Regular").expect("the test font is added");
+        let gid = regular.glyph_for(VARIED_VERTICAL_GLYPH);
+        let (advance, origin) = regular.vertical_glyph(gid).expect("the font has vertical metrics");
+        assert!((advance - 1000.0).abs() < 1e-9 && (origin - 880.0).abs() < 1.0, "VVAR {vvar}: the default weight: {advance} {origin}");
+        let face = db.instance(&regular, &axes);
+        let rise = db.outline(&regular, gid).bounding_box().y0 - db.outline(&face, gid).bounding_box().y0;
+        assert!((rise - 70.0).abs() < 0.5, "VVAR {vvar}: the top rises 0.7 of 100 units at 610: {rise}");
+        let (advance, origin) = face.vertical_glyph(gid).expect("the instance has vertical metrics");
+        // Without VVAR nothing changes the advance down the column.
+        let em = if vvar { 0.86 } else { 1.0 };
+        assert!((advance - em * 1000.0).abs() < 0.01, "VVAR {vvar}: the advance down the column at 610: {advance}");
+        assert!((origin - 950.0).abs() < 1.0, "VVAR {vvar}: the vertical origin at 610: {origin}");
+        let text: String = [VARIED_VERTICAL_GLYPH; 2].iter().collect();
+        let mut t = vertical(&text);
+        t.runs[0].style.font_family = VARIABLE_LIGATURE_CARET_FAMILY.into();
+        t.runs[0].style.standard_vertical_roman = true;
+        t.runs[0].style.font_axes = axes.clone();
+        let l = layout(&db, &t);
+        let step = l.glyphs[1].origin.y - l.glyphs[0].origin.y;
+        assert!((step - em * 20.0).abs() < 0.01, "VVAR {vvar}: {em} em down the column at 20 pt: {step}");
+        // The glyph hangs from its vertical origin: its top is (the origin − its own top) below the
+        // top of its cell.
+        let top = db.outline(&face, gid).bounding_box().y0; // y-down: −yMax
+        let expected = l.glyphs[0].origin.y + (origin + top) / 1000.0 * 20.0;
+        assert!((ink(&l, 0).y0 - expected).abs() < 0.05, "VVAR {vvar}: ink top {} against {expected}", ink(&l, 0).y0);
+    }
+}
+
+/// Whether no font draws full-width Japanese, from the advance of such a character in 20-point type.
+/// The test's log says so. The Japanese faces of craft-fonts are full width.
+pub(super) fn no_full_width_japanese_fonts(advance: f64) -> bool {
+    let missing = (advance - 20.0).abs() > 2.0;
+    // Without the faces of craft-fonts, `japanese_fonts` prints the reason.
+    assert!(!missing || !super::japanese_fonts(), "a Japanese character of the craft-fonts faces is {advance} wide in 20-point type");
+    missing
+}
+
 /// Mojikumi (JLREQ 3.1): with Line-end Punctuation Half Width, a closing mark ending a line is set
 /// half width, a closing mark followed by punctuation loses the space after it, and an opening
 /// bracket after another loses the space before it; vertical type the same way down the column.
@@ -964,8 +1470,8 @@ fn mojikumi_halves_line_end_and_consecutive_punctuation() {
         layout(FontDb::global(), &t)
     };
     let solid = lay("一。", Mojikumi::None, false);
-    if (solid.glyphs[1].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width punctuation here
+    if no_full_width_japanese_fonts(solid.glyphs[1].advance) {
+        return;
     }
     for vertical_type in [false, true] {
         let adv = |text: &str, m| lay(text, m, vertical_type).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>();
@@ -1004,8 +1510,8 @@ fn mojikumi_spaces_japanese_from_latin_by_a_quarter_em() {
         t.para.mojikumi = m;
         layout(FontDb::global(), &t)
     };
-    if (lay("雅", Mojikumi::None, false).glyphs[0].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width Japanese here
+    if no_full_width_japanese_fonts(lay("雅", Mojikumi::None, false).glyphs[0].advance) {
+        return;
     }
     for vertical_type in [false, true] {
         let extra = |text: &str| -> Vec<f64> {
@@ -1144,8 +1650,8 @@ fn mojikumi_sets_an_opening_bracket_flush_at_the_start_of_a_wrapped_line() {
         t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
         layout(FontDb::global(), &t)
     };
-    if (lay("一「", Mojikumi::None, false).glyphs[1].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width punctuation here
+    if no_full_width_japanese_fonts(lay("一「", Mojikumi::None, false).glyphs[1].advance) {
+        return;
     }
     for vertical_type in [false, true] {
         let along = |r: Rect| if vertical_type { r.y0 } else { r.x0 };
@@ -1309,6 +1815,141 @@ fn mojikumi_predefined_sets_space_punctuation_by_their_rules() {
     }
 }
 
+/// `Mojikumi::full_spacing` names the space the composer leaves between two characters and at a line's
+/// ends: a custom set whose rules hold those spaces draws the line where the preset itself does, also
+/// with a Desired glyph scaling and in vertical type with a Horizontal and a Vertical Scale.
+#[test]
+fn mojikumi_full_spacing_is_the_space_the_preset_draws() {
+    use crate::test_fonts::{FULL_WIDTH_FAMILY, full_width_font};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(full_width_font().expect("test font"));
+    let class = |c: char| match c {
+        '「' => MojikumiClass::OpeningBracket,
+        '」' => MojikumiClass::ClosingBracket,
+        '。' => MojikumiClass::FullStop,
+        '、' => MojikumiClass::Comma,
+        '・' => MojikumiClass::MiddleDot,
+        'A' => MojikumiClass::WesternLetter,
+        _ => MojikumiClass::Ideographic,
+    };
+    let (long, short) = ("「「一」「二・三」、A四。", "一、「二・");
+    for (text, vertical_type, percent) in
+        [(long, false, 100.0), (short, false, 100.0), (long, false, 80.0), (short, false, 80.0), (long, true, 50.0), (short, true, 50.0)]
+    {
+        let style = CharStyle { size: 20.0, font_family: FULL_WIDTH_FAMILY.into(), font_style: "Regular".into(), ..CharStyle::default() };
+        let mut t = TextObject::point(Point::ZERO, text, style);
+        t.xf = Affine::IDENTITY;
+        t.vertical = vertical_type;
+        if vertical_type {
+            t.runs[0].style.h_scale = percent;
+            t.runs[0].style.v_scale = percent;
+        } else {
+            t.para.justification.glyph_scaling = [percent; 3];
+        }
+        let along = |l: &TextLayout, i| if vertical_type { ink(l, i).y0 } else { ink(l, i).x0 };
+        let at = format!("{text} at {percent}%, vertical {vertical_type}");
+        let mut ends = Vec::new();
+        for preset in [Mojikumi::None, Mojikumi::LineEndHalf, Mojikumi::YakumonoHankaku, Mojikumi::GyomatsuYakumonoHankaku] {
+            t.para.mojikumi = preset;
+            t.para.mojikumi_set = None;
+            let own = layout(&db, &t);
+            let classes: Vec<_> = [MojikumiClass::LineStart].into_iter().chain(text.chars().map(class)).chain([MojikumiClass::LineEnd]).collect();
+            let mut set = MojikumiSet::new("Spelled out".into(), preset);
+            for pair in classes.windows(2) {
+                set.set_spacing(pair[0], pair[1], preset.full_spacing(pair[0], pair[1]));
+            }
+            t.para.mojikumi_set = Some(Arc::new(set.clone()));
+            let spelled = layout(&db, &t);
+            let width = |l: &TextLayout| l.glyphs.iter().map(|glyph| glyph.advance).sum::<f64>();
+            assert_eq!(own.glyphs.len(), spelled.glyphs.len());
+            for i in 0..own.glyphs.len() {
+                let (own, spelled) = (along(&own, i), along(&spelled, i));
+                assert!((own - spelled).abs() < 0.01, "{preset:?} {at}, character {i}: {spelled} for {own}");
+            }
+            assert!((width(&own) - width(&spelled)).abs() < 0.01, "{preset:?} {at}: {} for {}", width(&spelled), width(&own));
+            // A rule with more space than the preset's does move the characters after it.
+            set.set_spacing(classes[1], classes[2], MojikumiSpacing::new(1000, 1000, 1000, 0).expect("an ordered range"));
+            t.para.mojikumi_set = Some(Arc::new(set));
+            assert!(along(&layout(&db, &t), 2) > along(&own, 2) + 1.0, "{preset:?} {at}");
+            ends.push(width(&own));
+        }
+        assert!(ends[2] < ends[1] && ends[1] < ends[0], "the presets space {at} differently: {ends:?}");
+    }
+}
+
+/// A custom set's gaps and its space at a line's ends are shares of the characters' size as the line
+/// sets them: at a Desired glyph scaling of 50%, and in vertical type at a Vertical Scale of 50%, the
+/// ranges a justified line spreads them over are half as wide.
+#[test]
+fn a_custom_mojikumi_sets_ranges_follow_the_glyph_scaling() {
+    use MojikumiClass::{LineEnd, LineStart, MiddleDot};
+    use vectorcraft_doc::{Justify, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing, SingleWordJustify};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let mut set = MojikumiSet::new("Dots".into(), Mojikumi::None);
+    set.set_spacing(MiddleDot, MiddleDot, MojikumiSpacing::new(500, 500, 750, 0).unwrap());
+    set.set_spacing(LineStart, MiddleDot, MojikumiSpacing::new(250, 250, 500, 1).unwrap());
+    set.set_spacing(MiddleDot, LineEnd, MojikumiSpacing::new(250, 250, 750, 1).unwrap());
+    let set = std::sync::Arc::new(set);
+    for vertical_type in [false, true] {
+        let lay = |measure| {
+            let mut t = full_width_type("・・・・", Mojikumi::None, vertical_type, measure);
+            if vertical_type {
+                t.runs[0].style.v_scale = 50.0;
+            } else {
+                t.para.justification.glyph_scaling = [50.0; 3];
+            }
+            t.para.mojikumi_set = Some(set.clone());
+            if measure.is_some() {
+                t.para.justify = Justify::JustifyAll;
+                t.para.justification.single_word = SingleWordJustify::FullJustify;
+            }
+            layout(&db, &t)
+        };
+        // The desired spaces are the dots' own quarter ems.
+        assert_eq!(rounded_advances(&lay(None)), [10.0; 4], "vertical {vertical_type}");
+        // The three gaps can grow by 2.5 pt, the line's start by 2.5 pt and its end by 5 pt.
+        let l = lay(Some(55.0));
+        assert_eq!(l.lines.len(), 1, "vertical {vertical_type}");
+        assert_eq!(rounded_advances(&l).get(1..), Some(&[12.5, 12.5, 15.0][..]), "vertical {vertical_type}");
+        let ink = [0, 1].map(|i| l.glyphs[i].outline.bounding_box()).map(|ink| if vertical_type { ink.y0 } else { ink.x0 });
+        assert!((ink[1] - ink[0] - 12.5).abs() < 0.01, "vertical {vertical_type}: {ink:?}");
+    }
+}
+
+/// A custom set's gaps beside Latin letters, on both sides of a word space and at a line's ends
+/// scale with the Desired glyph scaling.
+#[test]
+fn a_custom_mojikumi_sets_gaps_beside_latin_text_follow_the_glyph_scaling() {
+    use MojikumiClass::{Ideographic, LineEnd, LineStart, WesternLetter, WordSpace};
+    use vectorcraft_doc::{Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let quarter = MojikumiSpacing::new(250, 250, 250, 0).unwrap();
+    let mut set = MojikumiSet::new("Quarters".into(), Mojikumi::None);
+    for (before, after) in
+        [(LineStart, WesternLetter), (WesternLetter, WordSpace), (WordSpace, WesternLetter), (WesternLetter, Ideographic), (Ideographic, LineEnd)]
+    {
+        set.set_spacing(before, after, quarter);
+    }
+    let set = std::sync::Arc::new(set);
+    for (scaling, first, gap) in [(100.0, 10.0, 5.0), (50.0, 5.0, 2.5)] {
+        let mut t = full_width_type("A B一", Mojikumi::None, false, None);
+        t.para.justification.glyph_scaling = [scaling; 3];
+        let none = layout(&db, &t);
+        t.para.mojikumi_set = Some(set.clone());
+        let custom = layout(&db, &t);
+        assert_eq!((none.glyphs.len(), custom.glyphs.len()), (4, 4), "{scaling}%");
+        let added: Vec<f64> = none.glyphs.iter().zip(&custom.glyphs).map(|(none, custom)| custom.advance - none.advance).collect();
+        // The first letter has the space before it and the gap after it.
+        for (added, want) in added.into_iter().zip([first, gap, gap, gap]) {
+            assert!((added - want).abs() < 0.01, "{scaling}%: {added} for {want}");
+        }
+    }
+}
+
 /// The predefined Mojikumi sets measure a line as they set it, with both composers, horizontal
 /// and vertical: in a measure of three and a half ems, a closing bracket that fits only half width
 /// ends the line with YakumonoHankaku and GyomatsuYakumonoHankaku, and goes to the next line with
@@ -1359,6 +2000,730 @@ fn mojikumi_predefined_sets_count_when_a_line_breaks() {
                 assert!(widest(&l) <= 76.0 + 1e-9, "vertical {vertical_type} {composer:?} {m:?}: {}", widest(&l));
             }
         }
+    }
+}
+
+/// Type of `text` in the full-width test font at 20 pt with Mojikumi set `m`, in an area `measure`
+/// long when one is given: characters go to the next line whole and no mark hangs.
+fn full_width_type(text: &str, m: vectorcraft_doc::Mojikumi, vertical_type: bool, measure: Option<f64>) -> TextObject {
+    use vectorcraft_doc::{Burasagari, Kinsoku, KinsokuShoriType};
+    let style =
+        CharStyle { size: 20.0, font_family: crate::test_fonts::FULL_WIDTH_FAMILY.into(), font_style: "Regular".into(), ..CharStyle::default() };
+    let mut t = TextObject::point(Point::ZERO, text, style);
+    t.xf = Affine::IDENTITY;
+    t.vertical = vertical_type;
+    t.para.mojikumi = m;
+    t.para.burasagari = Burasagari::None;
+    t.para.kinsoku = Kinsoku::Hard;
+    t.para.kinsoku_type = KinsokuShoriType::PushOutOnly;
+    if let Some(measure) = measure {
+        let frame = if vertical_type { Rect::new(0.0, 0.0, 200.0, measure) } else { Rect::new(0.0, 0.0, measure, 200.0) };
+        t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
+    }
+    t
+}
+
+/// The advance of each glyph of `l`, to a hundredth of a point.
+fn rounded_advances(l: &TextLayout) -> Vec<f64> {
+    l.glyphs.iter().map(|g| (g.advance * 100.0).round() / 100.0).collect()
+}
+
+/// GyomatsuYakumonoZenkakuOrHankaku, TsumeGumi and BetaGumi space the characters inside a line at
+/// the values published for them, horizontal and vertical. A custom set based on one keeps its
+/// spacing where the set has no rule of its own.
+#[test]
+fn mojikumi_presets_space_the_characters_inside_a_line() {
+    use vectorcraft_doc::{Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    for vertical_type in [false, true] {
+        let adv = |text: &str, m| rounded_advances(&layout(&db, &full_width_type(text, m, vertical_type, None)));
+        let either = Mojikumi::GyomatsuYakumonoZenkakuOrHankaku;
+        for m in [either, Mojikumi::BetaGumi] {
+            assert_eq!(adv("一「二」三・四、五。", m), [20.0; 10], "vertical {vertical_type} {m:?}");
+            // Marks in a row stand next to each other, and a line's opening bracket is flush.
+            assert_eq!(adv("一」「二", m), [20.0, 10.0, 20.0, 20.0], "vertical {vertical_type} {m:?}");
+            assert_eq!(adv("一」。二", m), [20.0, 10.0, 20.0, 20.0], "vertical {vertical_type} {m:?}");
+            assert_eq!(adv("「一・", m), [10.0, 20.0, 20.0], "vertical {vertical_type} {m:?}");
+        }
+        let solid = [20.0, 10.0, 20.0, 10.0, 20.0, 10.0, 20.0, 10.0, 20.0, 10.0];
+        assert_eq!(adv("一「二」三・四、五。", Mojikumi::TsumeGumi), solid, "vertical {vertical_type}");
+        // An eighth of an em after a full stop inside a line.
+        assert_eq!(adv("一。二", Mojikumi::TsumeGumi), [20.0, 12.5, 20.0], "vertical {vertical_type}");
+        assert_eq!(adv("一。＋二", Mojikumi::TsumeGumi).get(1), Some(&12.5), "vertical {vertical_type}: before a symbol");
+
+        // Japanese and Latin text.
+        for (m, letter, digit) in [(either, 0.0, 0.0), (Mojikumi::TsumeGumi, 0.0, 0.0), (Mojikumi::BetaGumi, 2.5, 0.0)] {
+            // A unit symbol counts as Japanese text.
+            for (text, extra) in [("一A二", letter), ("一1二", digit), ("㎡A㎡", letter), ("㎡1㎡", digit), ("一١二", digit)] {
+                let (got, none) = (adv(text, m), adv(text, Mojikumi::None));
+                assert!((got[0] - none[0] - extra).abs() < 0.011, "{m:?} {text}: {got:?} {none:?}");
+                assert!((got[1] - none[1] - extra).abs() < 0.011, "{m:?} {text}: {got:?} {none:?}");
+            }
+        }
+        // The paragraph's own Before Latin Text replaces the preset's on that side, digits too.
+        let mut own = full_width_type("一1二A三", Mojikumi::BetaGumi, vertical_type, None);
+        own.para.mojikumi_before_roman = Some(100);
+        let (got, none) = (rounded_advances(&layout(&db, &own)), adv("一1二A三", Mojikumi::None));
+        let extra: Vec<f64> = got.iter().zip(&none).map(|(got, none)| ((got - none) * 10.0).round() / 10.0).collect();
+        assert_eq!(extra, [2.0, 0.0, 2.0, 2.5, 0.0], "vertical {vertical_type}");
+
+        let mut set = MojikumiSet::new("Editorial".into(), Mojikumi::TsumeGumi);
+        set.set_spacing(MojikumiClass::Comma, MojikumiClass::Ideographic, MojikumiSpacing::new(0, 250, 500, 1).unwrap());
+        let mut custom = full_width_type("一、二。三", Mojikumi::TsumeGumi, vertical_type, None);
+        custom.para.mojikumi_set = Some(std::sync::Arc::new(set));
+        assert_eq!(rounded_advances(&layout(&db, &custom)), [20.0, 15.0, 20.0, 12.5, 20.0], "vertical {vertical_type}");
+    }
+}
+
+/// The space of a mark is measured in the mark's own em, whatever the size of the character beside
+/// it and the Desired glyph scaling.
+#[test]
+fn mojikumi_presets_measure_a_marks_space_in_its_own_em() {
+    use vectorcraft_doc::{JustificationOptions, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let either = Mojikumi::GyomatsuYakumonoZenkakuOrHankaku;
+    let mut mixed = full_width_type("一", either, false, None);
+    let small = mixed.runs[0].style.clone();
+    mixed.runs[0].style.size = 40.0;
+    mixed.runs.push(TextRun::new("「二・", small));
+    mixed.runs.push(TextRun::new("三", mixed.runs[0].style.clone()));
+    assert_eq!(rounded_advances(&layout(&db, &mixed)), [40.0, 20.0, 20.0, 20.0, 40.0]);
+
+    // So is the half em a custom set's rule leaves between the 40 pt 一 and the 20 pt bracket.
+    let mut set = MojikumiSet::new("Half an em".into(), either);
+    set.set_spacing(MojikumiClass::Ideographic, MojikumiClass::OpeningBracket, MojikumiSpacing::new(500, 500, 500, 0).unwrap());
+    mixed.para.mojikumi_set = Some(std::sync::Arc::new(set));
+    assert_eq!(rounded_advances(&layout(&db, &mixed)), [40.0, 20.0, 20.0, 20.0, 40.0], "custom set");
+
+    let mut scaled = full_width_type("一、二", either, false, None);
+    scaled.para.justification = JustificationOptions { glyph_scaling: [80.0, 90.0, 100.0], ..JustificationOptions::default() };
+    assert_eq!(rounded_advances(&layout(&db, &scaled)), [18.0; 3]);
+
+    // The space next to Latin text scales with the characters too: an eighth of 18 pt.
+    let latin = |m| {
+        let mut t = full_width_type("一A二", m, false, None);
+        t.para.justification = scaled.para.justification.clone();
+        rounded_advances(&layout(&db, &t))
+    };
+    let (got, none) = (latin(Mojikumi::BetaGumi), latin(Mojikumi::None));
+    assert!((got[0] - none[0] - 2.25).abs() < 0.011 && (got[1] - none[1] - 2.25).abs() < 0.011, "{got:?} {none:?}");
+}
+
+/// In vertical type a preset measures the space of a mark that stands upright at its Vertical Scale,
+/// which sets its length down the column, and that of a bracket lying on its side (the test font has
+/// no vertical form of it) at its Horizontal Scale.
+#[test]
+fn mojikumi_presets_measure_upright_marks_at_their_vertical_scale() {
+    use vectorcraft_doc::Mojikumi;
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let either = Mojikumi::GyomatsuYakumonoZenkakuOrHankaku;
+    for (h_scale, v_scale, tsume, solid) in
+        [(100.0, 50.0, [10.0, 5.0, 10.0], [10.0, 7.5, 12.5, 10.0]), (50.0, 100.0, [20.0, 10.0, 20.0], [20.0, 15.0, 10.0, 20.0])]
+    {
+        let adv = |text: &str, m| {
+            let mut t = full_width_type(text, m, true, None);
+            t.runs[0].style.h_scale = h_scale;
+            t.runs[0].style.v_scale = v_scale;
+            rounded_advances(&layout(&db, &t))
+        };
+        let at = format!("{h_scale}% wide, {v_scale}% high");
+        assert_eq!(adv("一・二", Mojikumi::TsumeGumi), tsume, "{at}");
+        for m in [either, Mojikumi::BetaGumi] {
+            assert_eq!(adv("一・「二", m), solid, "{at}: {m:?}");
+        }
+    }
+}
+
+/// The space an opening bracket loses after another bracket or a middle dot comes off the bracket's
+/// own advance, and the bracket is drawn that much earlier: on a line that is not justified, every
+/// mark keeps its ink inside its advance, where the caret and the selection are. A bracket that
+/// starts a line is flush. A middle dot after another keeps its own advance.
+#[test]
+fn mojikumi_presets_take_the_space_before_a_bracket_off_the_bracket() {
+    use vectorcraft_doc::Mojikumi;
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    for vertical_type in [false, true] {
+        for m in [Mojikumi::GyomatsuYakumonoZenkakuOrHankaku, Mojikumi::BetaGumi] {
+            let at = format!("vertical {vertical_type} {m:?}");
+            let lay = |text: &str, m, measure| layout(&db, &full_width_type(text, m, vertical_type, measure));
+            let on = lay("「「一」」", m, None);
+            assert_eq!(rounded_advances(&on), [10.0, 10.0, 20.0, 10.0, 20.0], "{at}");
+            let off = lay("「「一」」", Mojikumi::None, None);
+            let along = |l: &TextLayout| {
+                let ink = l.glyphs[1].outline.bounding_box();
+                if vertical_type { ink.y0 } else { ink.x0 }
+            };
+            assert!((along(&off) - along(&on) - 20.0).abs() < 0.01, "{at}: the second bracket is drawn an em earlier");
+            assert_eq!(rounded_advances(&lay("一・「二", m, None)), [20.0, 15.0, 15.0, 20.0], "{at}");
+            assert_eq!(rounded_advances(&lay("一・「二", m, Some(41.0))), [20.0, 20.0, 10.0, 20.0], "{at}: on two lines");
+            // Two middle dots of different sizes keep their own quarter ems between them.
+            let mut dots = full_width_type("・", m, vertical_type, None);
+            dots.runs[0].style.size = 10.0;
+            let large = CharStyle { size: 40.0, ..dots.runs[0].style.clone() };
+            dots.runs.push(TextRun::new("・", large));
+            assert_eq!(rounded_advances(&layout(&db, &dots)), [10.0, 40.0], "{at}: middle dots");
+        }
+    }
+}
+
+/// A custom set's rule takes the space before an opening bracket or a middle dot off the mark, not
+/// off the character before it, which stays whole. A mark that the rule leaves at the start of a line
+/// has its space there again, unless the base preset sets it flush or the set has a rule for it.
+#[test]
+fn a_custom_mojikumi_rule_takes_the_space_off_the_mark_after_the_gap() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Kinsoku, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let spacing = |value| MojikumiSpacing::new(value, value, value, 0).unwrap();
+    // The mark, its advance after 一, and at the start of a line: as the base None sets it, as
+    // GyomatsuYakumonoHankaku does, and with an eighth of an em there.
+    for (mark, class, inside, starts) in
+        [("「", MojikumiClass::OpeningBracket, 10.0, [20.0, 10.0, 12.5]), ("・", MojikumiClass::MiddleDot, 15.0, [20.0, 20.0, 17.5])]
+    {
+        for vertical_type in [false, true] {
+            let lay = |text: &str, set: Option<&MojikumiSet>, measure| {
+                let mut t = full_width_type(text, set.map_or(Mojikumi::None, |set| set.base), vertical_type, measure);
+                t.para.kinsoku = Kinsoku::None;
+                t.para.mojikumi_set = set.map(|set| Arc::new(set.clone()));
+                layout(&db, &t)
+            };
+            let mut plain = MojikumiSet::new("Closed".into(), Mojikumi::None);
+            plain.set_spacing(MojikumiClass::Ideographic, class, spacing(0));
+            let mut flush = MojikumiSet::new("Flush".into(), Mojikumi::GyomatsuYakumonoHankaku);
+            flush.set_spacing(MojikumiClass::Ideographic, class, spacing(0));
+            let mut start = plain.clone();
+            start.set_spacing(MojikumiClass::LineStart, class, spacing(125));
+
+            let text = format!("一{mark}二");
+            let (on, off) = (lay(&text, Some(&plain), None), lay(&text, None, None));
+            assert_eq!(rounded_advances(&on), [20.0, inside, 20.0], "{mark} vertical {vertical_type}");
+            let along = |l: &TextLayout| {
+                let ink = l.glyphs[1].outline.bounding_box();
+                if vertical_type { ink.y0 } else { ink.x0 }
+            };
+            let moved = along(&off) - along(&on);
+            assert!((moved - (20.0 - inside)).abs() < 0.01, "{mark} vertical {vertical_type}: drawn {moved} earlier");
+
+            let text = format!("一一{mark}二");
+            for (set, first) in [&plain, &flush, &start].into_iter().zip(starts) {
+                let l = lay(&text, Some(set), Some(41.0));
+                assert_eq!(l.lines.len(), 2, "{mark} {} vertical {vertical_type}", set.name);
+                assert_eq!(rounded_advances(&l), [20.0, 20.0, first, 20.0], "{mark} {} vertical {vertical_type}", set.name);
+            }
+        }
+    }
+}
+
+/// A justified line that closes the gap between two marks closes the space after the first one, then
+/// the space before the second, each in the mark's own advance.
+#[test]
+fn a_justified_line_closes_a_gap_in_the_marks_beside_it() {
+    use vectorcraft_doc::{Composer, Justify, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let mut set = MojikumiSet::new("Loose".into(), Mojikumi::BetaGumi);
+    set.set_spacing(MojikumiClass::Comma, MojikumiClass::OpeningBracket, MojikumiSpacing::new(0, 1000, 1000, 1).unwrap());
+    let set = std::sync::Arc::new(set);
+    for vertical_type in [false, true] {
+        // The advances and where the bracket is drawn in a frame `measure` long.
+        let lay = |measure| {
+            let mut t = full_width_type("一、「二", Mojikumi::BetaGumi, vertical_type, Some(measure));
+            t.para.mojikumi_set = Some(set.clone());
+            t.para.composer = Composer::EveryLine;
+            t.para.justify = Justify::JustifyAll;
+            let l = layout(&db, &t);
+            assert_eq!(l.lines.len(), 1, "{measure} vertical {vertical_type}");
+            let ink = l.glyphs[2].outline.bounding_box();
+            (rounded_advances(&l), if vertical_type { ink.y0 } else { ink.x0 })
+        };
+        let (natural, drawn) = lay(80.0);
+        assert_eq!(natural, [20.0; 4], "vertical {vertical_type}");
+        for (measure, want) in [(75.0, [20.0, 15.0, 20.0, 20.0]), (65.0, [20.0, 10.0, 15.0, 20.0])] {
+            let (advances, closed) = lay(measure);
+            assert_eq!(advances, want, "{measure} vertical {vertical_type}");
+            assert!((drawn - closed - (80.0 - measure)).abs() < 0.01, "{measure} vertical {vertical_type}: {closed} for {drawn}");
+        }
+    }
+}
+
+/// A gap that closes before a bracket which negative tracking has narrowed takes no more off the
+/// bracket than its advance: the rest comes off the character before the gap.
+#[test]
+fn a_closing_gap_leaves_a_tracked_bracket_no_negative_advance() {
+    use vectorcraft_doc::{Composer, Justify, Mojikumi};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    // The bracket's advance is 5 pt with a tracking of -750, and its gap closes by 8 pt.
+    let mut t = full_width_type("一", Mojikumi::BetaGumi, false, Some(37.0));
+    let plain = t.runs[0].style.clone();
+    t.runs.push(TextRun::new("「", CharStyle { tracking: -750.0, ..plain.clone() }));
+    t.runs.push(TextRun::new("二", plain));
+    t.para.composer = Composer::EveryLine;
+    t.para.justify = Justify::JustifyAll;
+    let l = layout(&db, &t);
+    assert_eq!(l.lines.len(), 1);
+    assert_eq!(rounded_advances(&l), [17.0, 0.0, 20.0]);
+}
+
+/// The gap between a small character and a large bracket closes in full, in the bracket's own space:
+/// by a custom set's rule, and on a justified line.
+#[test]
+fn a_gap_before_a_large_bracket_closes_past_the_advance_of_a_small_character() {
+    use vectorcraft_doc::{Composer, Justify, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let mut closed = MojikumiSet::new("Closed".into(), Mojikumi::None);
+    closed.set_spacing(MojikumiClass::Ideographic, MojikumiClass::OpeningBracket, MojikumiSpacing::new(0, 0, 0, 0).unwrap());
+    for vertical_type in [false, true] {
+        // 一 at 8 pt, 「 at 40 pt with 20 pt of space before its ink, and 二 at 20 pt.
+        let lay = |mojikumi, set: Option<&MojikumiSet>, measure| {
+            let mut t = full_width_type("一", mojikumi, vertical_type, measure);
+            let plain = t.runs[0].style.clone();
+            t.runs[0].style.size = 8.0;
+            t.runs.push(TextRun::new("「", CharStyle { size: 40.0, ..plain.clone() }));
+            t.runs.push(TextRun::new("二", plain));
+            t.para.mojikumi_set = set.map(|set| std::sync::Arc::new(set.clone()));
+            t.para.composer = Composer::EveryLine;
+            t.para.justify = if measure.is_some() { Justify::JustifyAll } else { Justify::Left };
+            layout(&db, &t)
+        };
+        let ruled = lay(Mojikumi::None, Some(&closed), None);
+        assert_eq!(rounded_advances(&ruled), [8.0, 20.0, 20.0], "vertical {vertical_type}");
+        let justified = lay(Mojikumi::BetaGumi, None, Some(53.0));
+        assert_eq!(justified.lines.len(), 1, "vertical {vertical_type}");
+        assert_eq!(rounded_advances(&justified), [8.0, 25.0, 20.0], "vertical {vertical_type}");
+    }
+}
+
+/// A tightly tracked middle dot between two closing gaps shares its advance with both gaps.
+#[test]
+fn a_tracked_middle_dot_shares_its_advance_between_the_gaps_beside_it() {
+    use vectorcraft_doc::{Composer, Justify, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let mut set = MojikumiSet::new("Dots".into(), Mojikumi::BetaGumi);
+    set.set_spacing(MojikumiClass::Ideographic, MojikumiClass::MiddleDot, MojikumiSpacing::new(0, 250, 250, 0).unwrap());
+    set.set_spacing(MojikumiClass::MiddleDot, MojikumiClass::OpeningBracket, MojikumiSpacing::new(0, 750, 750, 1).unwrap());
+    let lay = |set: MojikumiSet, measure| {
+        let mut t = full_width_type("一", Mojikumi::BetaGumi, false, Some(measure));
+        let plain = t.runs[0].style.clone();
+        t.runs.push(TextRun::new("・", CharStyle { tracking: -600.0, ..plain.clone() }));
+        t.runs.push(TextRun::new("「二", plain));
+        t.para.mojikumi_set = Some(std::sync::Arc::new(set));
+        t.para.composer = Composer::EveryLine;
+        t.para.justify = Justify::JustifyAll;
+        layout(&db, &t)
+    };
+    // The gap before the dot closes its 5 pt, all in the 8 pt dot. The gap after it closes by 11 pt:
+    // the dot gives its other 3 pt and the bracket 8 pt.
+    let l = lay(set.clone(), 52.0);
+    assert_eq!(l.lines.len(), 1);
+    assert_eq!(rounded_advances(&l), [20.0, 0.0, 12.0, 20.0]);
+
+    // With the gap before the dot fixed, the gap after it closes by 14 pt: the dot gives the 5 pt
+    // after its ink and the bracket 9 pt.
+    set.set_spacing(MojikumiClass::Ideographic, MojikumiClass::MiddleDot, MojikumiSpacing::new(250, 250, 250, 0).unwrap());
+    let l = lay(set, 54.0);
+    assert_eq!(l.lines.len(), 1);
+    assert_eq!(rounded_advances(&l), [20.0, 3.0, 11.0, 20.0]);
+}
+
+/// The gap after a middle dot that starts a line closes only as far as the advance that the rule for
+/// the line's start leaves the dot, and the every-line composer breaks the line there.
+#[test]
+fn a_tracked_middle_dot_at_the_start_of_a_justified_line_keeps_its_advance_nonnegative() {
+    use vectorcraft_doc::{Composer, Justify, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let mut set = MojikumiSet::new("Dots".into(), Mojikumi::None);
+    set.set_spacing(MojikumiClass::LineStart, MojikumiClass::MiddleDot, MojikumiSpacing::new(0, 0, 0, 0).unwrap());
+    set.set_spacing(MojikumiClass::MiddleDot, MojikumiClass::OpeningBracket, MojikumiSpacing::new(0, 750, 750, 0).unwrap());
+    let set = std::sync::Arc::new(set);
+    let lay = |rest: &str, measure| {
+        let mut t = full_width_type("・", Mojikumi::None, false, Some(measure));
+        let plain = t.runs[0].style.clone();
+        t.runs[0].style.tracking = -600.0;
+        t.runs.push(TextRun::new(rest, plain));
+        t.para.mojikumi_set = Some(set.clone());
+        t.para.composer = Composer::EveryLine;
+        t.para.justify = Justify::JustifyAll;
+        layout(&db, &t)
+    };
+    // The 8 pt dot has 3 pt at the line's start. The gap after it closes by 13 pt: the 3 pt of the
+    // dot and the 10 pt before the bracket's ink.
+    let l = lay("「二", 30.0);
+    assert_eq!(l.lines.len(), 1);
+    assert_eq!(rounded_advances(&l), [0.0, 10.0, 20.0]);
+    // The same line with one more character is 50 pt at its narrowest.
+    assert_eq!(lay("「二三", 50.0).lines.len(), 1);
+    assert_eq!(lay("「二三", 49.0).lines.len(), 2);
+}
+
+/// A preset that sets an opening bracket flush with the line's start takes no more off the bracket
+/// than the advance that negative tracking leaves it.
+#[test]
+fn a_tracked_bracket_set_flush_at_a_lines_start_has_no_negative_advance() {
+    use vectorcraft_doc::Mojikumi;
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    for vertical_type in [false, true] {
+        for m in [Mojikumi::GyomatsuYakumonoHankaku, Mojikumi::BetaGumi] {
+            let advances = |tracking| {
+                let mut t = full_width_type("「", m, vertical_type, None);
+                let plain = t.runs[0].style.clone();
+                t.runs[0].style.tracking = tracking;
+                t.runs.push(TextRun::new("二", plain));
+                rounded_advances(&layout(&db, &t))
+            };
+            assert_eq!(advances(0.0), [10.0, 20.0], "{m:?} vertical {vertical_type}");
+            assert_eq!(advances(-750.0), [0.0, 20.0], "{m:?} vertical {vertical_type}");
+        }
+    }
+}
+
+/// The gap before a mark that ends a justified line closes only as far as the character before it
+/// and the mark, without the space the line's end takes off it, have advance left.
+#[test]
+fn a_tracked_middle_dot_at_the_end_of_a_justified_line_keeps_the_preceding_advance_nonnegative() {
+    use vectorcraft_doc::{Composer, Justify, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let mut set = MojikumiSet::new("Dots".into(), Mojikumi::None);
+    set.set_spacing(MojikumiClass::Ideographic, MojikumiClass::Ideographic, MojikumiSpacing::new(0, 150, 150, 1).unwrap());
+    set.set_spacing(MojikumiClass::Ideographic, MojikumiClass::MiddleDot, MojikumiSpacing::new(0, 250, 250, 0).unwrap());
+    set.set_spacing(MojikumiClass::MiddleDot, MojikumiClass::LineEnd, MojikumiSpacing::new(0, 0, 0, 0).unwrap());
+    // The 8 pt dot loses 5 pt at the line end. The gap before it can close by 4 pt,
+    // using the dot's remaining 3 pt and the 1 pt advance of 二. The first gap closes by 1 pt.
+    let mut t = full_width_type("一", Mojikumi::None, false, Some(22.0));
+    let plain = t.runs[0].style.clone();
+    t.runs.push(TextRun::new("二", CharStyle { tracking: -950.0, ..plain.clone() }));
+    t.runs.push(TextRun::new("・", CharStyle { tracking: -600.0, ..plain }));
+    t.para.mojikumi_set = Some(std::sync::Arc::new(set));
+    t.para.composer = Composer::EveryLine;
+    t.para.justify = Justify::JustifyAll;
+    let l = layout(&db, &t);
+    assert_eq!(l.lines.len(), 1);
+    assert_eq!(rounded_advances(&l), [22.0, 0.0, 0.0]);
+}
+
+/// A middle dot alone on a line has the space before it again, and the rule for the line's end takes
+/// the whole space after it off that advance.
+#[test]
+fn a_tracked_middle_dot_alone_on_a_line_loses_all_the_space_after_it() {
+    use vectorcraft_doc::{Composer, Kinsoku, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let mut set = MojikumiSet::new("Closed".into(), Mojikumi::None);
+    set.set_spacing(MojikumiClass::Ideographic, MojikumiClass::MiddleDot, MojikumiSpacing::new(0, 0, 0, 0).unwrap());
+    set.set_spacing(MojikumiClass::MiddleDot, MojikumiClass::LineEnd, MojikumiSpacing::new(0, 0, 0, 0).unwrap());
+    // The 25 pt frame is wider than the font's roughly 20.5 pt ascent. The scaled 一 advances
+    // 30 pt and goes on its own line. The 8 pt dot loses 5 pt at the end of the next line.
+    let mut t = full_width_type("一", Mojikumi::None, false, Some(25.0));
+    let plain = t.runs[0].style.clone();
+    t.runs[0].style.h_scale = 150.0;
+    t.runs.push(TextRun::new("・", CharStyle { tracking: -600.0, ..plain }));
+    t.para.kinsoku = Kinsoku::None;
+    t.para.mojikumi_set = Some(std::sync::Arc::new(set));
+    t.para.composer = Composer::SingleLine;
+    let l = layout(&db, &t);
+    assert_eq!(l.lines.len(), 2);
+    assert_eq!(rounded_advances(&l), [30.0, 3.0]);
+}
+
+/// A line that closes a gap and also scales its glyphs down leaves the character before the gap an
+/// advance of at least 0: the gap closes only as far as that character and the bracket have room at
+/// the Minimum glyph scaling.
+#[test]
+fn a_gap_that_closes_on_a_line_with_narrowed_glyphs_leaves_no_negative_advance() {
+    use vectorcraft_doc::{Composer, Justify, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let mut set = MojikumiSet::new("Closing".into(), Mojikumi::None);
+    set.set_spacing(MojikumiClass::Ideographic, MojikumiClass::OpeningBracket, MojikumiSpacing::new(0, 500, 500, 0).unwrap());
+    let set = std::sync::Arc::new(set);
+    // 一 has an advance of 0 pt, then of 8 pt.
+    for tracking in [-1000.0, -600.0] {
+        let lay = |measure: Option<f64>| {
+            let mut t = full_width_type("一", Mojikumi::None, false, measure);
+            let plain = t.runs[0].style.clone();
+            t.runs[0].style.tracking = tracking;
+            t.runs.push(TextRun::new("「二 三", plain));
+            t.para.mojikumi_set = Some(set.clone());
+            t.para.composer = Composer::EveryLine;
+            t.para.justification.word_spacing = [100.0; 3];
+            t.para.justification.letter_spacing = [0.0; 3];
+            t.para.justification.glyph_scaling = [50.0, 100.0, 100.0];
+            if measure.is_some() {
+                t.para.justify = Justify::JustifyAll;
+            }
+            layout(&db, &t)
+        };
+        let space = lay(None).glyphs[3].advance;
+        // 1 pt more than the line's narrowest: the word space and 25 pt.
+        let measure = space + 26.0;
+        let l = lay(Some(measure));
+        assert_eq!(l.lines.len(), 1, "{tracking}");
+        let advances: Vec<f64> = l.glyphs.iter().map(|g| g.advance).collect();
+        assert!(advances.iter().all(|&advance| advance > -1e-6), "{tracking}: {advances:?}");
+        assert!((advances.iter().sum::<f64>() - measure).abs() < 0.01, "{tracking}: {advances:?} for {measure}");
+    }
+}
+
+/// A tracked mark that a rule has taken space off, before it or at a line's start or end, narrows by no
+/// more than the advance it has left on a line that scales its glyphs down.
+#[test]
+fn a_mark_that_a_rule_narrowed_keeps_its_advance_nonnegative_on_a_line_with_narrowed_glyphs() {
+    use MojikumiClass::{Ideographic, LineEnd, LineStart, MiddleDot, OpeningBracket};
+    use vectorcraft_doc::{Composer, Justify, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    // The rule that closes a space, the text before the mark, the mark and its tracking, the text after
+    // it, and the length of the line without its word space. The last rule does not apply to the
+    // bracket inside the line: its 8 pt narrow by 4 pt, and the line's 68 pt by 34 pt.
+    for (rule, before, mark, tracking, after, length) in [
+        ((Ideographic, OpeningBracket), "一", "「", -750.0, "二 三", 38.75),
+        ((LineStart, OpeningBracket), "", "「", -750.0, "二 三", 25.0),
+        ((MiddleDot, LineEnd), "二 三", "・", -600.0, "", 23.0),
+        ((LineStart, OpeningBracket), "一", "「", -600.0, "二 三", 34.5),
+    ] {
+        let mut set = MojikumiSet::new("Closed".into(), Mojikumi::None);
+        set.set_spacing(rule.0, rule.1, MojikumiSpacing::new(0, 0, 0, 0).unwrap());
+        let set = std::sync::Arc::new(set);
+        let lay = |measure: Option<f64>| {
+            let mut t = full_width_type(before, Mojikumi::None, false, measure);
+            let plain = t.runs[0].style.clone();
+            t.runs.retain(|run| !run.text.is_empty());
+            t.runs.push(TextRun::new(mark, CharStyle { tracking, ..plain.clone() }));
+            if !after.is_empty() {
+                t.runs.push(TextRun::new(after, plain));
+            }
+            t.para.mojikumi_set = Some(set.clone());
+            t.para.composer = Composer::EveryLine;
+            t.para.justification.word_spacing = [100.0; 3];
+            t.para.justification.letter_spacing = [0.0; 3];
+            t.para.justification.glyph_scaling = [50.0, 100.0, 100.0];
+            if measure.is_some() {
+                t.para.justify = Justify::JustifyAll;
+            }
+            layout(&db, &t)
+        };
+        let text = format!("{before}{mark}{after}");
+        let at = text.chars().position(|c| c == ' ').expect("a word space");
+        let measure = lay(None).glyphs[at].advance + length;
+        let l = lay(Some(measure));
+        assert_eq!(l.lines.len(), 1, "{text}");
+        let advances: Vec<f64> = l.glyphs.iter().map(|g| g.advance).collect();
+        assert!(advances.iter().all(|&advance| advance > -1e-6), "{text}: {advances:?}");
+        assert!((advances.iter().sum::<f64>() - measure).abs() < 0.01, "{text}: {advances:?} for {measure}");
+    }
+}
+
+/// A mark that a rule or a preset has taken space off gives up no more than the advance it has left
+/// when the line also closes its letter spacing: with narrowed glyphs or without, inside a line and at
+/// its start and end, in horizontal and vertical type.
+#[test]
+fn a_mark_that_mojikumi_narrowed_keeps_its_advance_nonnegative_when_letter_spacing_closes() {
+    use MojikumiClass::{Ideographic, LineEnd, LineStart, MiddleDot, OpeningBracket};
+    use vectorcraft_doc::{Composer, Justify, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let closed = MojikumiSpacing::new(0, 0, 0, 0).unwrap();
+    let none = Mojikumi::None;
+    let half = Mojikumi::GyomatsuYakumonoHankaku;
+    // The rule (without one, the preset GyomatsuYakumonoHankaku sets the mark flush at the line's
+    // edge), whether the type is vertical, the Minimum Glyph Scaling, the text before the mark, the
+    // mark and its tracking, the text after it, and the lines and their length without a word space.
+    // Each letter gap can close by a tenth of the word space.
+    for (rule, vertical_type, glyph_min, before, mark, tracking, after, lines, length) in [
+        (Some((Ideographic, OpeningBracket, closed)), false, 50.0, "一", "「", -750.0, "二 三", 1, 38.75),
+        (Some((LineStart, OpeningBracket, closed)), false, 50.0, "", "「", -750.0, "二 三", 1, 25.0),
+        (Some((MiddleDot, LineEnd, closed)), false, 50.0, "二 三", "・", -600.0, "四 五", 2, 20.4),
+        (None, false, 50.0, "", "「", 0.0, "二 三", 1, 20.4),
+        (None, false, 50.0, "二 三", "」", -600.0, "四 五", 2, 20.4),
+        (Some((Ideographic, OpeningBracket, closed)), true, 100.0, "一", "「", -750.0, "二三 四", 1, 74.7),
+        (None, true, 100.0, "", "「", -750.0, "二三 四", 1, 59.7),
+        // The space at the line's start or end closes too.
+        (Some((LineStart, OpeningBracket, MojikumiSpacing::new(0, 500, 500, 0).unwrap())), false, 100.0, "", "「", -750.0, "二三 四", 1, 59.7),
+        (Some((MiddleDot, LineEnd, MojikumiSpacing::new(0, 250, 250, 0).unwrap())), false, 100.0, "二三 四", "・", -800.0, "五六 一", 2, 59.7),
+    ] {
+        let set = rule.map(|(from, to, spacing)| {
+            let mut set = MojikumiSet::new("Rule".into(), none);
+            set.set_spacing(from, to, spacing);
+            std::sync::Arc::new(set)
+        });
+        let lay = |measure: Option<f64>| {
+            let mut t = full_width_type(before, if set.is_some() { none } else { half }, vertical_type, measure);
+            let plain = t.runs[0].style.clone();
+            t.runs.retain(|run| !run.text.is_empty());
+            t.runs.push(TextRun::new(mark, CharStyle { tracking, ..plain.clone() }));
+            t.runs.push(TextRun::new(after, plain));
+            t.para.mojikumi_set = set.clone();
+            t.para.composer = Composer::EveryLine;
+            t.para.justification.word_spacing = [100.0; 3];
+            t.para.justification.letter_spacing = [-10.0, 0.0, 0.0];
+            t.para.justification.glyph_scaling = [glyph_min, 100.0, 100.0];
+            if measure.is_some() {
+                t.para.justify = Justify::JustifyAll;
+            }
+            layout(&db, &t)
+        };
+        let text = format!("{before}{mark}{after}");
+        let case = format!("{text} vertical {vertical_type} {length}");
+        let at = text.chars().position(|c| c == ' ').expect("a word space");
+        let measure = lay(None).glyphs[at].advance + length;
+        let l = lay(Some(measure));
+        assert_eq!(l.lines.len(), lines, "{case}");
+        let advances: Vec<f64> = l.glyphs.iter().map(|g| g.advance).collect();
+        assert!(advances.iter().all(|&advance| advance > -1e-6), "{case}: {advances:?}");
+        assert!((advances.iter().sum::<f64>() - measure * lines as f64).abs() < 0.01, "{case}: {advances:?} for {measure}");
+    }
+}
+
+/// In vertical type, a gap that closes before a middle dot moves the dot up the column, and space at
+/// the column's start moves its first character down. Neither moves a character across the column.
+#[test]
+fn a_justified_column_moves_upright_characters_only_along_it() {
+    use vectorcraft_doc::{Composer, Justify, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing, SingleWordJustify};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let lay = |text: &str, m, set: Option<&MojikumiSet>, measure| {
+        let mut t = full_width_type(text, m, true, Some(measure));
+        t.para.mojikumi_set = set.map(|set| std::sync::Arc::new(set.clone()));
+        t.para.composer = Composer::EveryLine;
+        t.para.justify = Justify::JustifyAll;
+        t.para.justification.single_word = SingleWordJustify::FullJustify;
+        let l = layout(&db, &t);
+        assert_eq!(l.lines.len(), 1, "{text} {measure}");
+        l
+    };
+    let moved = |from: &TextLayout, to: &TextLayout, glyph: usize| {
+        let [from, to] = [from, to].map(|l| l.glyphs[glyph].outline.bounding_box());
+        (to.x0 - from.x0, to.y0 - from.y0)
+    };
+    let (natural, closed) = (lay("一・二", Mojikumi::BetaGumi, None, 60.0), lay("一・二", Mojikumi::BetaGumi, None, 50.0));
+    assert_eq!(rounded_advances(&closed), [20.0, 10.0, 20.0]);
+    let (across, along) = moved(&natural, &closed, 1);
+    assert!(across.abs() < 0.01 && (along + 5.0).abs() < 0.01, "the dot moved {across} across and {along} along");
+
+    let mut set = MojikumiSet::new("Start".into(), Mojikumi::None);
+    set.set_spacing(MojikumiClass::LineStart, MojikumiClass::Ideographic, MojikumiSpacing::new(0, 0, 500, 0).unwrap());
+    let (natural, spaced) = (lay("一二", Mojikumi::None, Some(&set), 40.0), lay("一二", Mojikumi::None, Some(&set), 45.0));
+    let (across, along) = moved(&natural, &spaced, 0);
+    assert!(across.abs() < 0.01 && (along - 5.0).abs() < 0.01, "the first character moved {across} across and {along} along");
+}
+
+/// A middle dot that starts a line keeps none of its advance for the gap before it, which is not on
+/// the line: the gap after the dot closes by all the space after the dot.
+#[test]
+fn a_tracked_middle_dot_that_starts_a_line_gives_its_advance_to_the_gap_after_it() {
+    use vectorcraft_doc::{Composer, Justify, Kinsoku, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let mut set = MojikumiSet::new("Dots".into(), Mojikumi::None);
+    let quarter = MojikumiSpacing::new(0, 250, 250, 0).unwrap();
+    set.set_spacing(MojikumiClass::Ideographic, MojikumiClass::MiddleDot, quarter);
+    set.set_spacing(MojikumiClass::MiddleDot, MojikumiClass::Ideographic, quarter);
+    // The 8 pt dot and 二 are 28 pt long and stay together in a 24 pt frame: the gap between them
+    // closes by 4 pt of its 5 pt.
+    // The scaled 一 fills the first line. A larger one would have an ascent past the frame's width,
+    // which leaves no room for a line.
+    let mut t = full_width_type("一", Mojikumi::None, false, Some(24.0));
+    let plain = CharStyle { no_break: true, ..t.runs[0].style.clone() };
+    t.runs[0].style.h_scale = 120.0;
+    t.runs.push(TextRun::new("・", CharStyle { tracking: -600.0, ..plain.clone() }));
+    t.runs.push(TextRun::new("二", plain));
+    t.para.kinsoku = Kinsoku::None;
+    t.para.mojikumi_set = Some(std::sync::Arc::new(set));
+    t.para.composer = Composer::EveryLine;
+    t.para.justify = Justify::JustifyAll;
+    let l = layout(&db, &t);
+    assert_eq!(l.lines.len(), 2);
+    assert_eq!(rounded_advances(&l), [24.0, 4.0, 20.0]);
+}
+
+/// The every-line composer counts the room a line spreads over its Japanese characters: two lines a
+/// half em short each stay so, instead of a first line four ems short that lets the next one fill.
+#[test]
+fn a_mojikumi_preset_keeps_justified_lines_evenly_filled() {
+    use vectorcraft_doc::{Composer, Justify, Mojikumi};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let text = "一、一二三四五六、一二三四五六一二三四五六一、二三四";
+    let mut t = full_width_type(text, Mojikumi::TsumeGumi, false, Some(210.0));
+    t.para.composer = Composer::EveryLine;
+    t.para.justify = Justify::JustifyLeft;
+    let l = layout(&db, &t);
+    let counts: Vec<usize> = l.lines.iter().map(|line| text[line.start..line.end].chars().count()).collect();
+    assert_eq!(counts, [11, 10, 5]);
+}
+
+/// With GyomatsuYakumonoZenkakuOrHankaku and BetaGumi a closing bracket ending a line is set full
+/// width where it fits and half width where it does not, with both composers, aligned and justified.
+#[test]
+fn mojikumi_line_end_marks_are_full_width_where_they_fit() {
+    use vectorcraft_doc::{Composer, Justify, Mojikumi};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let text = "一二三」四五六";
+    for vertical_type in [false, true] {
+        for composer in [Composer::SingleLine, Composer::EveryLine] {
+            for justify in [Justify::Left, Justify::JustifyLeft] {
+                for m in [Mojikumi::GyomatsuYakumonoZenkakuOrHankaku, Mojikumi::BetaGumi] {
+                    for (measure, bracket) in [(72.0, 10.0), (82.0, 20.0)] {
+                        let at = format!("vertical {vertical_type} {composer:?} {justify:?} {m:?} {measure}");
+                        let mut t = full_width_type(text, m, vertical_type, Some(measure));
+                        t.para.composer = composer;
+                        t.para.justify = justify;
+                        let l = layout(&db, &t);
+                        assert_eq!(l.lines.first().map(|line| &text[line.start..line.end]), Some("一二三」"), "{at}");
+                        assert_eq!(rounded_advances(&l).get(3), Some(&bracket), "{at}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What a quotation mark hangs at a line's start is room for the full width of the bracket that ends
+/// the line.
+#[test]
+fn mojikumi_line_end_marks_count_what_hangs_at_the_start() {
+    use vectorcraft_doc::{Composer, Mojikumi};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let text = "\"一二」三四";
+    let quote = layout(&db, &full_width_type(text, Mojikumi::BetaGumi, false, None)).glyphs[0].advance;
+    assert!(quote > 0.0 && quote < 20.0, "{quote}");
+    for (hanging, bracket) in [(false, 10.0), (true, 20.0)] {
+        // Half the quotation mark's width short of the line at full width.
+        let mut t = full_width_type(text, Mojikumi::BetaGumi, false, Some(60.0 + quote * 0.5));
+        t.para.composer = Composer::SingleLine;
+        t.para.roman_hanging = hanging;
+        let l = layout(&db, &t);
+        assert_eq!(l.lines.first().map(|line| &text[line.start..line.end]), Some("\"一二」"), "{hanging}");
+        assert_eq!(rounded_advances(&l).get(3), Some(&bracket), "{hanging}");
+    }
+}
+
+/// A justified line closes BetaGumi's bracket gaps to fit one more character, and shares room past
+/// their ranges between them and its other gaps.
+#[test]
+fn a_justified_line_closes_and_spreads_a_mojikumi_presets_gaps() {
+    use vectorcraft_doc::{Composer, Justify, Mojikumi};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    for (measure, want) in [(90.0, [20.0, 15.0, 20.0, 15.0, 20.0]), (120.0, [25.0, 25.0, 25.0, 25.0, 20.0])] {
+        let mut t = full_width_type("一「二」三", Mojikumi::BetaGumi, false, Some(measure));
+        t.para.composer = Composer::EveryLine;
+        t.para.justify = Justify::JustifyAll;
+        let l = layout(&db, &t);
+        assert_eq!(l.lines.len(), 1, "{measure}");
+        assert_eq!(rounded_advances(&l), want, "{measure}");
     }
 }
 
@@ -1507,6 +2872,7 @@ fn mojikumi_narrows_a_lines_first_word_when_looking_for_room() {
         t.para.kinsoku_type = KinsokuShoriType::PushOutOnly;
         let frame = if wrapped {
             t.wrap = vec![WrapShape {
+                member_ends: Vec::new(),
                 path: PathData::from_bezpath(&Rect::new(top, -10.0, 210.0, 40.0).to_path(0.1)),
                 wrap: TextWrap { offset: 0.0, invert: false },
             }];
@@ -1604,8 +2970,8 @@ fn burasagari_hangs_a_comma_or_full_stop_outside_the_line() {
         t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
         layout(FontDb::global(), &t)
     };
-    if (lay("一、二", Burasagari::None, false).glyphs[1].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width punctuation here
+    if no_full_width_japanese_fonts(lay("一、二", Burasagari::None, false).glyphs[1].advance) {
+        return;
     }
     let advances = |l: &TextLayout, n: usize| l.glyphs.iter().take(n).map(|g| (g.advance * 100.0).round() / 100.0).collect::<Vec<_>>();
     for vertical_type in [false, true] {
@@ -1661,8 +3027,8 @@ fn kinsoku_set_decides_whether_a_small_kana_may_start_a_line() {
         t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
         layout(FontDb::global(), &t)
     };
-    if (lay("雅", Kinsoku::Hard, false).glyphs[0].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width Japanese here
+    if no_full_width_japanese_fonts(lay("雅", Kinsoku::Hard, false).glyphs[0].advance) {
+        return;
     }
     for vertical_type in [false, true] {
         let lines = |k| lay("あカッ", k, vertical_type).glyphs.iter().map(|g| g.line).collect::<Vec<_>>();
@@ -1694,8 +3060,8 @@ fn kinsoku_shori_type_pushes_a_closing_bracket_in_or_out() {
         t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
         layout(FontDb::global(), &t)
     };
-    if (lay(KinsokuShoriType::PushOutOnly, Justify::Left, false).glyphs[0].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width Japanese here
+    if no_full_width_japanese_fonts(lay(KinsokuShoriType::PushOutOnly, Justify::Left, false).glyphs[0].advance) {
+        return;
     }
     for vertical_type in [false, true] {
         let lines = |ty| lay(ty, Justify::Left, vertical_type).glyphs.iter().map(|g| g.line).collect::<Vec<_>>();
@@ -1781,6 +3147,7 @@ fn proportional_metrics_set_upright_glyphs_on_their_proportional_heights() {
     }
     let text = "「あ」、ッ漢。";
     let off = lay(text, "Shippori Mincho", false, Mojikumi::None);
+    assert_eq!(off.glyphs.len(), 7);
     assert!(off.glyphs.iter().all(|g| (g.advance - 20.0).abs() < 0.01), "off: an em each, as before: {:?}", adv(&off));
     let on = lay(text, "Shippori Mincho", true, Mojikumi::None);
     assert!(on.glyphs[0].advance < 12.0 && on.glyphs[4].advance < 16.0, "「 and ッ shorter: {:?}", adv(&on));
@@ -1822,7 +3189,7 @@ fn proportional_metrics_kern_the_glyphs_they_respace() {
         return;
     };
     let db = FontDb::with_font_dirs(vec![]);
-    db.add_font(noto.bytes.to_vec());
+    db.add_font(crate::craft_fonts::with_bytes(noto).bytes.to_vec());
     let lay = |pm: bool, kerning: Option<f64>| {
         let s = CharStyle { font_family: "Noto Sans CJK SC".into(), ..st(pm, kerning) };
         layout(&db, &vertical_styled("「カタカナ」とトップ、ヤッホー。", s)).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>()
@@ -1835,6 +3202,21 @@ fn proportional_metrics_kern_the_glyphs_they_respace() {
     };
     assert!(auto.iter().zip(&optical).all(|(a, b)| (a - b).abs() < 0.01), "vertical Optical uses font metrics: {auto:?} {optical:?}");
     assert!(lay(false, None).iter().all(|a| (a - 20.0).abs() < 0.01), "off: an em each, as before");
+}
+
+#[test]
+fn vertical_manual_kerning_on_the_last_two_letters_turns_off_their_pair() {
+    use crate::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(pair_kerning_font().unwrap());
+    let positions = |manual: std::ops::Range<usize>| {
+        let mut t = vertical_styled("HAV", CharStyle { font_family: PAIR_KERNING_FAMILY.into(), size: 100.0, ..CharStyle::default() });
+        edit::style_range(&mut t.runs, manual.start, manual.end, |s| s.kerning = Some(0.0));
+        layout(&db, &t).glyphs.iter().map(|g| (g.advance, g.origin, g.xf.as_coeffs()[4], g.xf.as_coeffs()[5])).collect::<Vec<_>>()
+    };
+    let unkerned = positions(0..3);
+    assert_ne!(positions(0..0), unkerned, "the font kerns A-V");
+    assert_eq!(positions(1..3), unkerned, "manual kerning after the H turns off the A-V pair");
 }
 
 #[test]
@@ -1854,4 +3236,27 @@ fn vertical_optical_to_auto_keeps_the_fonts_pair() {
     assert_eq!(expected.len(), 2);
     assert_ne!(expected, positions(&unkerned), "the font's A-V pair changes vertical positions");
     assert_eq!(positions(&mixed), expected, "vertical Optical keeps the A-V font pair across the style boundary");
+}
+
+/// #14335: Scale Text Attributes keeps the look of vertical type. An uneven stretch, which changes the
+/// height of the letters on their side and the width of the upright marks, stays on the object: it
+/// used to go into the Horizontal Scale, which stretched the letters the other way.
+#[test]
+fn scale_text_attributes_keeps_a_stretch_on_vertical_type() {
+    let on_page = |t: &TextObject| {
+        let l = layout(FontDb::global(), t);
+        assert!(l.glyphs.iter().any(|g| g.upright) && l.glyphs.iter().any(|g| !g.upright), "letters on their side and upright marks");
+        l.glyphs.iter().map(|g| (t.xf * g.outline.clone()).bounding_box()).collect::<Vec<_>>()
+    };
+    for (sx, sy, left) in [(3.0, 2.0, 1.5), (2.0, 3.0, 2.0 / 3.0), (-1.5, 1.5, 1.0)] {
+        let mut t = vertical("Wave\n§§ To");
+        t.xf = Affine::translate((40.0, 60.0)) * Affine::rotate(0.4) * Affine::scale_non_uniform(sx, sy);
+        let before = on_page(&t);
+        assert_eq!(t.try_scale_text_attributes(), Ok(true));
+        for (b, a) in before.iter().zip(on_page(&t)) {
+            assert!([b.x0 - a.x0, b.y0 - a.y0, b.x1 - a.x1, b.y1 - a.y1].iter().all(|d| d.abs() < 1e-6), "{sx} x {sy}: {b:?} became {a:?}");
+        }
+        assert!((t.runs[0].style.size - 20.0 * sy).abs() < 1e-9, "the even part goes into the size");
+        assert!((t.style_scale().unwrap().horizontal - left).abs() < 1e-9);
+    }
 }

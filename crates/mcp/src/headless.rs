@@ -1,14 +1,17 @@
 //! An in-process engine session that answers the control-channel methods itself.
 
+use std::path::Path;
 use std::sync::Arc;
 
-use craft_geom::Point;
+use craft::platform::open::same_file;
 use serde_json::{Value, json};
+use vectorcraft_engine::cmd::fileio::{SaveMode, check_data_file, gives_import_options, saves_library_graphic, write_file_with};
+use vectorcraft_engine::cmd::links::LinkBase;
+use vectorcraft_engine::cmd::rasterfx::{checking_type_edges, png_export_render_options, with_png_export_warnings};
 use vectorcraft_engine::file_access::{self, AutomationRoots};
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
 use vectorcraft_render::Renderer;
-use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
-use vectorcraft_tools::{Mods, PointerEvent, PointerKind, TOOL_GROUPS, ToolKey};
+use vectorcraft_tools::{Mods, PointerEvent, TOOL_GROUPS, ToolKey};
 
 use crate::backend::Backend;
 
@@ -31,12 +34,17 @@ impl Default for Headless {
 
 /// Desktop UI commands that the app refuses for every control and MCP request, because each one
 /// opens another app (`refuse_automation` in `vectorcraft-ui-egui`). `--connect` does not run them.
-const KEYBOARD_ONLY: &[&str] = &["attributes.openUrl", "file.export.svg.browser", "file.saveForWeb.browser", "file.showPackage"];
+const KEYBOARD_ONLY: &[&str] =
+    &["attributes.openUrl", "file.export.svg.browser", "file.reveal", "file.saveForWeb.browser", "file.showPackage", "links.reveal"];
 
 /// Commands the desktop app adds on top of the engine; the headless backend implements them too so
 /// `run_command` behaves the same in both modes.
 const HOST_COMMANDS: &[(&str, &str, &str)] = &[
-    ("file.open", "Open…", "{path} open any readable file (see document.formats) as a new document; templates open untitled"),
+    (
+        "file.open",
+        "Open…",
+        "{path} open any readable file (see document.formats) as a new document; when an open document was opened from or saved to this file, it comes to the front with its unsaved edits instead (`activated: true`) and the file is not read again (document.open reads it again); a document converted from a file Save does not write back to (a PNG or DXF, a .ai without its VectorCraft document) counts until it is saved under a name, and the file opens as a new document when it changed on disk since, or when the document was opened with import options (pages, layers, a DXF layout); templates open untitled",
+    ),
     (
         "file.save",
         "Save",
@@ -46,13 +54,17 @@ const HOST_COMMANDS: &[(&str, &str, &str)] = &[
     (
         "file.exportForScreens",
         "Export for Screens…",
-        "{folder?, zip?, artboards? | range? | fullDocument? | assets?, includeBleed?, includeArtboardFill?, subfolders?, preset?, formats?, settings?, prefix?} = document.exportForScreens (no folder → the files, or one zip, as dataBase64)",
+        "{folder?, zip?, artboards? | range? | fullDocument? | assets? | layers?, includeBleed?, includeArtboardFill?, artboardSize?, subfolders?, preset?, formats?, settings?, prefix?} = document.exportForScreens (no folder → the files, or one zip, as dataBase64)",
     ),
-    ("tool.select", "Select Tool", "{tool} e.g. selection, directSelection, pen, rectangle, ellipse, polygon, star, lineSegment"),
+    (
+        "tool.select",
+        "Select Tool",
+        "{tool} e.g. selection, directSelection, sharedPoints, pen, rectangle, ellipse, polygon, star, lineSegment, or an installed tool plug-in's `tool` in plugin.list",
+    ),
     (
         "tool.selectLastSelection",
         "Select Last Selection Tool",
-        "{} choose the selection tool chosen last (Selection, Direct Selection or Group Selection; none yet: the Selection tool) → {tool}",
+        "{} choose the selection tool chosen last (Selection, Direct Selection, Group Selection or Shared Points; none yet: the Selection tool) → {tool}",
     ),
     (
         "tool.setOption",
@@ -78,21 +90,8 @@ fn opt_bool(p: &Value, k: &str) -> Result<Option<bool>, String> {
     opt(p, k, Value::as_bool, "true or false")
 }
 
-/// A pointer packet's `mods`: none when omitted or null, else an object of booleans.
-fn packet_mods(p: &Value) -> Result<Option<Mods>, String> {
-    opt(p, "mods", |m| m.as_object().and_then(|_| serde_json::from_value(m.clone()).ok()), "an object of true or false values")
-}
-
-pub(crate) fn pointer_kind(k: &str) -> Option<PointerKind> {
-    Some(match k {
-        "down" => PointerKind::Down,
-        "drag" => PointerKind::Drag,
-        "up" => PointerKind::Up,
-        "move" => PointerKind::Move,
-        "doubleclick" | "dblclick" => PointerKind::DoubleClick,
-        "tripleclick" => PointerKind::TripleClick,
-        _ => return None,
-    })
+fn opt_text(p: &Value, k: &str) -> Result<Option<String>, String> {
+    opt(p, k, |v| v.as_str().map(str::to_owned), "a string")
 }
 
 fn tool_key(name: &str) -> Option<ToolKey> {
@@ -157,7 +156,9 @@ impl Headless {
     fn exec(&mut self, id: &str, params: &Value) -> Result<Value, String> {
         // A key the command's description doesn't name is an error, not a default (#1442).
         match HOST_COMMANDS.iter().find(|c| c.0 == id) {
-            Some((_, _, doc)) => vectorcraft_engine::check_keys(id, doc, params).map_err(|e| e.to_string())?,
+            Some(&(_, _, doc)) => vectorcraft_engine::check_keys(id, doc, params)
+                .and_then(|()| vectorcraft_engine::cmd::params::check_file_values(id, doc, params))
+                .map_err(|e| e.to_string())?,
             None if vectorcraft_engine::find_command(id).is_some() => {
                 self.session.check_params(id, params).map_err(|e| e.to_string())?;
             }
@@ -167,6 +168,9 @@ impl Headless {
                 ));
             }
             None if crate::ui_catalog::UI_COMMANDS.iter().any(|(cid, ..)| *cid == id) => {
+                if matches!(id, "type.addSessionFonts" | "type.addedFonts") {
+                    return Err(format!("`{id}` is available only in the VectorCraft web app"));
+                }
                 return Err(format!("`{id}` is a desktop UI command (`ui: true`): it {}", crate::agents::NEEDS_WINDOW));
             }
             None => self.session.check_params(id, params).map_err(|e| e.to_string())?,
@@ -239,6 +243,7 @@ impl Headless {
                 UiRequest::Dialog(k, p) => out.push(json!({"dialog": k, "params": p})),
                 UiRequest::Panel(panel) => out.push(json!({"panel": panel})),
                 UiRequest::Status(msg) => out.push(json!({"status": msg})),
+                UiRequest::Warnings(warnings) => out.push(json!({"status": warnings.join("; "), "warningDetails": warnings})),
                 // Headless has no status bar to clear.
                 UiRequest::ClearStatus(_) => {}
                 // The place cursor's file, placed at once.
@@ -254,7 +259,7 @@ impl Headless {
 
     fn pointer(&mut self, p: &Value) -> Result<Value, String> {
         let events = p.get("events").and_then(Value::as_array).ok_or("missing `events`")?;
-        let base = packet_mods(p)?.unwrap_or_default();
+        let base = PointerEvent::json_mods(p)?.unwrap_or_default();
         let default = PointerEvent::json_backquote(p, false)?;
         let held = events.iter().map(|e| PointerEvent::json_backquote(e, default)).collect::<Result<Vec<_>, _>>()?;
         // Every event is read before any is sent, so a malformed packet sends none of them.
@@ -262,21 +267,23 @@ impl Headless {
             .iter()
             .zip(held)
             .map(|(e, backquote)| {
-                let mods = packet_mods(e)?.unwrap_or(base);
-                let kind = s(e, "kind").unwrap_or("");
-                let kind = pointer_kind(kind).ok_or_else(|| format!("unknown pointer kind `{kind}` (down|drag|up|move|doubleclick|tripleclick)"))?;
-                PointerEvent::json_check(e)?;
+                let mods = PointerEvent::json_mods(e)?.unwrap_or(base);
+                let step = PointerEvent::json_step(e)?;
                 if s(e, "space") == Some("screen") {
                     return Err("screen-space pointer events need the desktop app; use document coordinates".to_string());
                 }
-                let x = e.get("x").and_then(Value::as_f64).ok_or("pointer event needs numeric `x`")?;
-                let y = e.get("y").and_then(Value::as_f64).ok_or("pointer event needs numeric `y`")?;
-                Ok((e, kind, Point::new(x, y), mods, backquote))
+                Ok((e, step, mods, backquote))
             })
             .collect::<Result<Vec<_>, String>>()?;
-        self.ensure_document();
+        if read.iter().any(|(_, step, _, _)| step.is_some()) {
+            self.ensure_document();
+        }
         let mut requests = vec![];
-        for (e, kind, pos, mods, backquote) in read {
+        for (e, step, mods, backquote) in read {
+            let Some((kind, pos)) = step else {
+                self.session.pointer_left(self.view);
+                continue;
+            };
             let ev = PointerEvent { kind, pos, mods, backquote, pressure: PointerEvent::json_pressure(e), pen: PointerEvent::json_pen(e) };
             let reqs = self.session.pointer(&ev, self.view).map_err(|e| e.to_string())?;
             self.apply_ui_requests(reqs, &mut requests)?;
@@ -298,9 +305,12 @@ impl Headless {
     }
 
     fn key(&mut self, p: &Value) -> Result<Value, String> {
-        let key = s(p, "key").ok_or("missing `key`")?;
-        let b = |n: &str| opt_bool(p, n).map(|on| on.unwrap_or(false));
-        let mods = Mods { shift: b("shift")?, alt: b("alt")?, cmd: b("cmd")?, ctrl: b("ctrl")?, ..Mods::default() };
+        let p = craft::automation::protocol::Params(p).only(None, &["key", "shift", "alt", "cmd", "command", "ctrl"])?;
+        let key = s(&p, "key").ok_or("missing `key`")?;
+        let b = |n: &str| opt_bool(&p, n).map(|on| on.unwrap_or(false));
+        let cmd = b("cmd")?;
+        let cmd = opt_bool(&p, "command")?.unwrap_or(cmd);
+        let mods = Mods { shift: b("shift")?, alt: b("alt")?, cmd, ctrl: b("ctrl")?, ..Mods::default() };
         // A character an open on-canvas value box takes (a digit, a decimal sign, a unit's letter)
         // is typed in it, ahead of what the key does otherwise. Shift uppercases letters; a digit
         // or punctuation key produces a different character when shifted and stays out.
@@ -315,19 +325,46 @@ impl Headless {
             self.apply_ui_requests(reqs, &mut out)?;
             return Ok(json!({"handledBy": "tool", "requests": out}));
         }
+        // While an on-canvas value box is open, a paste key types the clipboard's text in it in the app, and Select All,
+        // Copy and Cut keys act on the value it shows. Automation without the app has no system clipboard, so a paste
+        // key fails instead of pasting objects, and while the box shows a value a Copy or Cut key fails instead of
+        // acting on objects and Select All selects the typed value. With no value shown they act on the document.
+        if self.session.tool_value_box_open()
+            && let Some(c) = vectorcraft_engine::command_specs().iter().find(|c| c.shortcut.is_some_and(|sc| shortcut_matches(sc, key, mods)))
+        {
+            let shows = self.session.overlays(self.view).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::ValueBox { .. }));
+            match c.id {
+                "edit.paste" | "edit.pasteWithoutFormatting" => {
+                    return Err(format!("`{}` needs the system clipboard for the open value box; type the value instead", c.id));
+                }
+                "edit.copy" | "edit.cut" if shows => {
+                    return Err(format!("`{}` needs the system clipboard for the open value box", c.id));
+                }
+                "select.all" if shows => {
+                    let edit = vectorcraft_tools::value_box::ValueEdit::SelectAll;
+                    self.session.tool_value_box_edit(edit, self.view).map_err(|e| e.to_string())?;
+                    return Ok(json!({"handledBy": "tool", "requests": []}));
+                }
+                _ => {}
+            }
+        }
         // A letter reaches the tool only when the tool claims it without Cmd, Ctrl or Alt (E while
-        // a selection marquee is dragged); otherwise it is a shortcut.
+        // a selection marquee is dragged); otherwise it is a shortcut. B of a Rotate drag also
+        // comes with Alt, which turns a copy there.
         let mut tk = tool_key(key);
-        if let Some(k @ ToolKey::Letter(_)) = tk
-            && (mods.cmd || mods.ctrl || mods.alt || !self.session.tool_claims_key(k, self.view))
+        if let Some(k @ ToolKey::Letter(letter)) = tk
+            && (mods.cmd || mods.ctrl || mods.alt && letter != 'b' || !self.session.tool_claims_key(k, self.view))
         {
             tk = None;
         }
         // An active text edit keeps Backspace and Delete after the pointer has been released.
-        // A busy tool and a tool that claims a specific key also take it before commands.
+        // A busy tool and a tool that claims a specific key with these modifiers also take it before commands. A tool
+        // claims `[` and `]` without Cmd, Ctrl or Alt; with one held they are shortcuts (Cmd+] is Bring Forward), as in
+        // the desktop app.
+        let bracket_chord = matches!(tk, Some(ToolKey::BracketLeft | ToolKey::BracketRight)) && (mods.cmd || mods.ctrl || mods.alt);
         if let Some(k) = tk
             && (self.session.tool_busy()
-                || self.session.tool_claims_key(k, self.view)
+                || !bracket_chord && self.session.tool_claims_key_with(k, mods, self.view)
                 || matches!(k, ToolKey::Backspace | ToolKey::Delete) && self.session.tool_wants_text())
         {
             let mut out = vec![];
@@ -348,7 +385,7 @@ impl Headless {
             let r = self.exec("edit.clear", &json!({}))?;
             return Ok(json!({"handledBy": "command", "command": "edit.clear", "result": r}));
         }
-        if let Some(k) = tk {
+        if let Some(k) = tk.filter(|_| !bracket_chord) {
             let mut out = vec![];
             let reqs = self.session.tool_key(k, mods, self.view).map_err(|e| e.to_string())?;
             self.apply_ui_requests(reqs, &mut out)?;
@@ -362,23 +399,36 @@ impl Headless {
         let scale = opt(p, "scale", Value::as_f64, "a number")?.unwrap_or(1.0).clamp(0.01, 16.0);
         let trace_views = opt_bool(p, "traceViews")? == Some(true);
         let data = opt_bool(p, "data")? == Some(true);
+        let path = opt_text(p, "path")?;
         let st = self.session.active().ok_or("no document")?;
         let doc = st.doc.clone();
         let r = doc.artboards.get(idx).map(|a| a.rect).ok_or("no such artboard")?;
         vectorcraft_render::raster_size(r, scale)?;
         // Rendered with the options of a PNG export on white, so its pixels are the exported file's.
         // `traceViews: true` draws Image Trace objects as their View shows them, as the canvas does.
-        let mut opts = RasterExportOptions { background: Some([255; 3]), ..Default::default() }.render_options(RasterFormat::Png);
+        let mut opts = png_export_render_options(&self.session, [255; 3]);
         opts.trace_views = trace_views;
-        let img = self.renderer.render_region_with(&doc, r, scale, &opts);
+        // Linked images and placed documents are drawn from their files, the artboard's background
+        // color behind the art, and no symbol or opacity mask editing layer, as in a PNG export.
+        let base = LinkBase::of(st);
+        let renderer = &mut self.renderer;
+        let edges = self.session.prefs.warn_type_over_artboard_edge;
+        let (img, warnings) = checking_type_edges(edges, || {
+            with_png_export_warnings(&doc, base, idx, Some(&opts), |full| renderer.render_region_with(full, r, scale, &opts))
+        });
         // A cancelled render stops drawing: the picture is not whole and is not written.
         vectorcraft_engine::cancel::check().map_err(|e| e.to_string())?;
         let png = img.to_png()?;
         let mut out = json!({"width": img.width, "height": img.height});
-        match s(p, "path") {
+        // The notes a PNG export of the artboard gives, in its order.
+        if !warnings.is_empty() {
+            out["warnings"] = json!(warnings);
+        }
+        match path.as_deref() {
             Some(path) => {
                 file_access::check_write(path)?;
-                vectorcraft_format::write_atomic(std::path::Path::new(path), &png).map_err(|e| format!("write {path}: {e}"))?;
+                check_data_file(&self.session, path)?;
+                write_file_with(path, &mut |file| file.write_all(&png)).map_err(|e| e.to_string())?;
                 out["path"] = json!(path);
                 // `data: true` asks for the image as well as the file.
                 if data {
@@ -392,23 +442,53 @@ impl Headless {
 
     /// `app.open {path, importer?, params?}`: any readable file as a new active document
     /// (`document.open`, with the importer plug-in `importer` names and its parameters `params`).
+    /// An open document whose own file this is, or that was converted from it, comes to the front
+    /// with its unsaved edits instead, as in the app; `importer` (File › Open With) always reads
+    /// the file again.
     pub fn open(&mut self, p: &Value) -> Result<Value, String> {
-        let path = s(p, "path").ok_or("missing `path`")?;
+        let path = opt_text(p, "path")?.ok_or("missing `path`")?;
+        let path = path.as_str();
+        let roots = self.roots.clone();
+        if p.get("importer").is_none_or(Value::is_null)
+            && let Some(r) = file_access::confine(roots.as_ref(), || self.activate_open(path, p))?
+        {
+            return Ok(r);
+        }
         let mut params = json!({"path": path});
         for k in ["importer", "params"] {
             if let Some(v) = p.get(k).filter(|v| !v.is_null()) {
                 params[k] = v.clone();
             }
         }
-        let roots = self.roots.clone();
         file_access::confine(roots.as_ref(), || self.session.execute("document.open", &params)).map_err(|e| e.to_string())
     }
 
+    /// The open document whose own file is `path`, or that was converted from it when `p` gives no
+    /// import options ([`gives_import_options`]), made active → [`Session::activated_reply`], or
+    /// `None` when there is none.
+    fn activate_open(&mut self, path: &str, p: &Value) -> Result<Option<Value>, String> {
+        // A folder the agent may not read stays out of reach, open or not.
+        file_access::check_read(path)?;
+        let canonical = std::fs::canonicalize(path).ok();
+        let is_file = |open: &str| same_file(Path::new(open), Path::new(path), canonical.as_deref());
+        let Some(index) = self.session.index_of_file(is_file, !gives_import_options(p)) else {
+            return Ok(None);
+        };
+        let Some(r) = self.session.activated_reply(index) else {
+            return Ok(None);
+        };
+        self.session.execute("document.activate", &json!({"index": index})).map_err(|e| e.to_string())?;
+        Ok(Some(r))
+    }
+
     /// `app.save {path?, format?, options?}`: `document.save` (by default the document's own path and
-    /// format); remembers the path and clears the dirty flag.
+    /// format); remembers the path and clears the dirty flag. A document opened from a library graphic
+    /// or text item is saved to the library without a path.
     pub fn save(&mut self, p: &Value) -> Result<Value, String> {
+        let path = opt_text(p, "path")?;
         let st = self.session.active().ok_or("no document")?;
-        if s(p, "path").is_none() && st.path.is_none() {
+        let needs_path = path.is_none() && st.path.is_none();
+        if needs_path && !saves_library_graphic(&self.session, SaveMode::Save, p) {
             return Err("missing `path` (document was never saved)".into());
         }
         let roots = self.roots.clone();
@@ -456,10 +536,7 @@ impl Headless {
             "document.node" => self.exec("document.node", p),
             "document.json" => self.exec("document.json", &json!({})),
             "ui.tool.select" => self.select_tool(p),
-            "ui.tool.list" => {
-                let groups: Vec<_> = TOOL_GROUPS.iter().chain(vectorcraft_tools::addons::GROUPS).copied().collect();
-                Ok(serde_json::to_value(groups).unwrap_or_default())
-            }
+            "ui.tool.list" => Ok(serde_json::to_value(vectorcraft_tools::catalog::groups()).unwrap_or_default()),
             "ui.pointer" => self.pointer(p),
             "ui.key" => self.key(p),
             "ui.render" | "ui.screenshot" => self.render(p),
@@ -472,4 +549,14 @@ impl Headless {
             other => Err(format!("unknown method `{other}`")),
         }
     }
+}
+
+/// A gesture's several warnings are one status entry that also lists each warning by itself.
+#[cfg(test)]
+#[test]
+fn several_warnings_are_one_status_entry_that_lists_them() {
+    let mut out = Vec::new();
+    let requests = vec![UiRequest::Status("One".into()), UiRequest::Warnings(vec!["First".into(), "Second".into()])];
+    Headless::new().apply_ui_requests(requests, &mut out).unwrap();
+    assert_eq!(out, [json!({"status": "One"}), json!({"status": "First; Second", "warningDetails": ["First", "Second"]})]);
 }

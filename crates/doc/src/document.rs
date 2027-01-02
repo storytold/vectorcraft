@@ -1,11 +1,12 @@
 use super::artboard::{Artboard, LockedArtboards};
 use super::graphic_style::default_graphic_styles;
 use super::guides::{GridPrefs, RulerMode};
-use super::limits::{DocError, FORMAT_VERSION, MAX_COORD, MAX_NEXT_ID};
+use super::id_index::{IdMap, IdSet};
+use super::limits::{DocError, FORMAT_VERSION, MAX_NEXT_ID};
 use super::units::{ColorMode, Unit};
 use super::{
-    Arc, BTreeMap, ColorProfiles, DocMetadata, DocSetup, Document, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind, PatternDef, Places, Point,
-    RasterEffectsSettings, Rect, Shared, SvgSourceId, Vec2,
+    Arc, BTreeMap, CanvasKind, ColorProfiles, DocMetadata, DocSetup, Document, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind, PatternDef, Places,
+    Point, RasterEffectsSettings, Rect, Shared, SvgSourceId, Vec2,
 };
 
 pub(super) fn read_svg_source_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Shared<Vec<SvgSourceId>>, D::Error> {
@@ -20,6 +21,17 @@ fn sorted_svg_source_ids(mut ids: Vec<SvgSourceId>) -> Shared<Vec<SvgSourceId>> 
     ids.into()
 }
 
+/// The Template Repeaters that [`Document::wrap`] and [`Document::keep_template_sources`] checked.
+/// Two documents that differ only in these are equal.
+#[derive(Clone, Debug, Default)]
+pub(super) struct CheckedTemplates(Vec<NodeId>);
+
+impl PartialEq for CheckedTemplates {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// Whether `n` holds the appearance that draws its members. Compound paths and compound shapes do.
 pub fn owns_members_appearance(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Compound { .. }) || n.is_compound_shape()
@@ -28,8 +40,9 @@ pub fn owns_members_appearance(n: &Node) -> bool {
 impl Document {
     /// Is everything but the layers the same in `other`, as the next version of the document after
     /// an edit of its art? The id counter and the caches are left out, and art outside the layers
-    /// (symbols, patterns, graph designs) compares by identity, which an edit keeps for what it
-    /// doesn't change: quick for every frame of an animation.
+    /// (symbols, patterns, graph designs, the art given to placed files by [`Self::set_placed_art`])
+    /// compares by identity, which an edit keeps for what it doesn't change: quick for every frame of
+    /// an animation.
     pub fn same_outside_layers(&self, other: &Self) -> bool {
         let same_art = |a: &[Arc<Node>], b: &[Arc<Node>]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b));
         let same_pattern = |a: &PatternDef, b: &PatternDef| {
@@ -44,15 +57,21 @@ impl Document {
             rulers,
             artboard_ruler_origins,
             color_mode,
+            normal_char_default_color,
+            canvas,
+            canvas_center,
             artboards,
             layers: _,
             swatches,
             swatch_groups,
+            tint_sources,
             graphic_styles,
+            materials,
             char_styles,
             para_styles,
             composite_fonts,
             kinsoku_sets,
+            mojikumi_sets,
             text_threads,
             symbols,
             graph_designs,
@@ -69,6 +88,7 @@ impl Document {
             symbol_edit,
             next_id: _,
             unknown,
+            repeater_styles,
             page_isolate,
             page_knockout,
             spot_use_lab,
@@ -80,7 +100,9 @@ impl Document {
             transparency_grid,
             layers_open,
             color_profiles,
+            profile_owners: _,
             export_settings,
+            large_canvas,
             extra,
             slices,
             slices_clip_to_artboard,
@@ -96,20 +118,35 @@ impl Document {
             connectors,
             retired_artboard_id: _,
             type_measured: _,
+            unresolved_fonts: _,
+            plugins_evaluated: _,
             opened_artboard: _,
             units_from_file: _,
+            text_shown: _,
             index: _,
+            checked_templates: _,
             guide_cache: _,
+            open_fill_cache: _,
+            open_fills_hidden: _,
             inline_cycles: _,
+            kept_inline_sizes: _,
+            kept_slice_boxes: _,
             mounted_art: _,
+            clipping_replacements: _,
+            clipping_copies: _,
+            numbered_starts: _,
+            link_given: _,
             prepared_placed: _,
+            editable_read: _,
             placed_preview_keys: _,
             placed_preview_read_limit: _,
             image_preview_read_limit: _,
             placed_reads: _,
             brush_plate,
+            dimension_measurement,
         } = self;
-        *brush_plate == other.brush_plate
+        *dimension_measurement == other.dimension_measurement
+            && *brush_plate == other.brush_plate
             && *version == other.version
             && *title == other.title
             && *template == other.template
@@ -118,14 +155,20 @@ impl Document {
             && *rulers == other.rulers
             && *artboard_ruler_origins == other.artboard_ruler_origins
             && *color_mode == other.color_mode
+            && *normal_char_default_color == other.normal_char_default_color
+            && *canvas == other.canvas
+            && *canvas_center == other.canvas_center
             && *artboards == other.artboards
             && *swatches == other.swatches
             && *swatch_groups == other.swatch_groups
+            && *tint_sources == other.tint_sources
             && *graphic_styles == other.graphic_styles
+            && *materials == other.materials
             && *char_styles == other.char_styles
             && *para_styles == other.para_styles
             && *composite_fonts == other.composite_fonts
             && *kinsoku_sets == other.kinsoku_sets
+            && *mojikumi_sets == other.mojikumi_sets
             && *text_threads == other.text_threads
             && symbols.len() == other.symbols.len()
             && symbols.iter().zip(&other.symbols).all(|(a, b)| a.name == b.name && Arc::ptr_eq(&a.art, &b.art))
@@ -154,6 +197,7 @@ impl Document {
             && *mask_edit == other.mask_edit
             && *symbol_edit == other.symbol_edit
             && *unknown == other.unknown
+            && *repeater_styles == other.repeater_styles
             && *page_isolate == other.page_isolate
             && *page_knockout == other.page_knockout
             && *spot_use_lab == other.spot_use_lab
@@ -166,6 +210,7 @@ impl Document {
             && *layers_open == other.layers_open
             && *color_profiles == other.color_profiles
             && *export_settings == other.export_settings
+            && *large_canvas == other.large_canvas
             && *extra == other.extra
             && *slices == other.slices
             && *slices_clip_to_artboard == other.slices_clip_to_artboard
@@ -182,6 +227,19 @@ impl Document {
             && *dimensions == other.dimensions
             && *svg_size_in_points == other.svg_size_in_points
             && *connectors == other.connectors
+            && self.same_replaced_placed_art(other)
+    }
+
+    /// Is this document, which an edit made from `before`, the same as `before`? Besides what `==`
+    /// compares, an ID taken for a new object, a link given to an object again
+    /// ([`crate::links::LinksGiven::new_since`]) and art given to a placed file ([`Self::set_placed_art`])
+    /// count as changes. Objects and resources that the two versions share are not read, and the first
+    /// part that differs ends the comparison.
+    pub fn unchanged_since(&self, before: &Self) -> bool {
+        self.next_id == before.next_id
+            && self.link_given.new_since(&before.link_given).is_empty()
+            && self.same_replaced_placed_art(before)
+            && *self == *before
     }
 
     /// The retained ID for this node while its name or custom ID still yields `base`.
@@ -212,11 +270,23 @@ impl Document {
         Some(self.raster_effects_ppi).filter(|v| v.is_finite()).unwrap_or(72.0).clamp(1.0, 2400.0)
     }
 
+    /// How far from the origin this document's coordinates may lie (points): [`crate::MAX_COORD`] on a
+    /// standard canvas, [`crate::MAX_COORD_INFINITE`] on an infinite one.
+    pub fn coord_limit(&self) -> f64 {
+        self.canvas.coord_limit()
+    }
+
+    /// Is `p` finite and within [`Self::coord_limit`] of the origin on both axes?
+    pub fn within_limit(&self, p: Point) -> bool {
+        let limit = self.coord_limit();
+        p.is_finite() && p.x.abs() <= limit && p.y.abs() <= limit
+    }
+
     /// The ruler zero point, or zero on both axes when either stored coordinate is invalid.
     /// Rulers, coordinate fields and guide snapping use the same supported range.
     pub fn ruler_origin_or_zero(&self) -> Point {
         let origin = self.ruler_origin;
-        if origin.is_finite() && origin.x.abs() <= MAX_COORD && origin.y.abs() <= MAX_COORD { origin } else { Point::ZERO }
+        if self.within_limit(origin) { origin } else { Point::ZERO }
     }
 
     /// Where the rulers measure from with artboard `index` active: [`Self::ruler_origin_or_zero`]
@@ -229,14 +299,46 @@ impl Document {
         }
         let Some(ab) = self.artboards.get(index).or_else(|| self.artboards.first()) else { return self.ruler_origin_or_zero() };
         let corner = Point::new(ab.rect.x0, ab.rect.y0);
-        let offset = self.artboard_ruler_origins.get(&ab.id).copied().unwrap_or(Vec2::ZERO);
-        let origin = corner + offset;
-        if origin.is_finite() && origin.x.abs() <= MAX_COORD && origin.y.abs() <= MAX_COORD {
+        let origin = self.stored_ruler_origin_for(index);
+        if self.within_limit(origin) {
             origin
-        } else if corner.is_finite() && corner.x.abs() <= MAX_COORD && corner.y.abs() <= MAX_COORD {
+        } else if self.within_limit(corner) {
             corner
         } else {
             Point::ZERO
+        }
+    }
+
+    /// The zero point the document stores for artboard `index`, also one out of the supported range, where
+    /// [`Self::ruler_origin_for`] gives another point.
+    pub fn stored_ruler_origin_for(&self, index: usize) -> Point {
+        let artboard = if self.rulers == RulerMode::Global { None } else { self.artboards.get(index).or_else(|| self.artboards.first()) };
+        let Some(ab) = artboard else { return self.ruler_origin };
+        Point::new(ab.rect.x0, ab.rect.y0) + self.artboard_ruler_origins.get(&ab.id).copied().unwrap_or(Vec2::ZERO)
+    }
+
+    /// Center of the union of all artboards (or [`Point::ORIGIN`] when there are none).
+    pub fn artboards_center(&self) -> Point {
+        self.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b)).map_or(Point::ORIGIN, |r| r.center())
+    }
+
+    /// Sets [`Self::canvas_center`] to the center of all current artboards, and switches to Large
+    /// Canvas mode when the union of those artboards exceeds [`crate::DRAWING_AREA_SIDE`].
+    pub fn recenter_canvas(&mut self) {
+        if let Some(u) = self.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b)) {
+            self.canvas_center = Some(u.center());
+            if !self.canvas.is_infinite() && (u.width() > crate::DRAWING_AREA_SIDE || u.height() > crate::DRAWING_AREA_SIDE) {
+                self.large_canvas = true;
+            }
+        } else {
+            self.canvas_center = Some(Point::ORIGIN);
+        }
+    }
+
+    /// Ensure the document has a fixed canvas center, initializing it from the artboards if unset.
+    pub fn ensure_canvas_center(&mut self) {
+        if self.canvas_center.is_none() {
+            self.recenter_canvas();
         }
     }
 
@@ -253,10 +355,14 @@ impl Document {
             title: "Untitled-1".into(),
             template: false,
             units: Unit::Points,
+            dimension_measurement: None,
             ruler_origin: Point::ZERO,
             rulers: RulerMode::Artboard,
             artboard_ruler_origins: BTreeMap::new(),
             color_mode: mode,
+            normal_char_default_color: None,
+            canvas: CanvasKind::Standard,
+            canvas_center: Some(Point::new(width / 2.0, height / 2.0)),
             artboards: vec![Artboard {
                 id: 1,
                 name: "Artboard 1".into(),
@@ -272,11 +378,14 @@ impl Document {
             layers: vec![],
             swatches: swatches.into(),
             swatch_groups: swatch_groups.into(),
-            graphic_styles: default_graphic_styles().into(),
+            tint_sources: Default::default(),
+            graphic_styles: default_graphic_styles(mode).into(),
+            materials: Vec::new().into(),
             char_styles: Default::default(),
             para_styles: Default::default(),
             composite_fonts: Default::default(),
             kinsoku_sets: Default::default(),
+            mojikumi_sets: Default::default(),
             text_threads: vec![],
             symbols: vec![],
             graph_designs: vec![],
@@ -293,6 +402,7 @@ impl Document {
             symbol_edit: None,
             next_id: 1,
             unknown: Default::default(),
+            repeater_styles: Default::default(),
             page_isolate: false,
             page_knockout: false,
             spot_use_lab: true,
@@ -301,10 +411,12 @@ impl Document {
             metadata: DocMetadata::default(),
             raster_effects: RasterEffectsSettings::default(),
             last_view: None,
-            transparency_grid: false,
+            transparency_grid: None,
             layers_open: None,
             color_profiles: ColorProfiles::default(),
+            profile_owners: Default::default(),
             export_settings: Default::default(),
+            large_canvas: width > crate::DRAWING_AREA_SIDE || height > crate::DRAWING_AREA_SIDE,
             extra: Default::default(),
             slices: vec![],
             slices_clip_to_artboard: true,
@@ -320,13 +432,26 @@ impl Document {
             connectors: false,
             retired_artboard_id: Default::default(),
             type_measured: Default::default(),
+            unresolved_fonts: Default::default(),
+            plugins_evaluated: Default::default(),
             opened_artboard: None,
             units_from_file: false,
+            text_shown: BTreeMap::new(),
             index: Default::default(),
+            checked_templates: Default::default(),
             guide_cache: Default::default(),
+            open_fill_cache: Default::default(),
+            open_fills_hidden: false,
             inline_cycles: Default::default(),
+            kept_inline_sizes: Default::default(),
+            kept_slice_boxes: Default::default(),
             mounted_art: vec![],
+            clipping_replacements: vec![],
+            clipping_copies: vec![],
+            numbered_starts: vec![],
+            link_given: Default::default(),
             prepared_placed: Default::default(),
+            editable_read: None,
             placed_preview_keys: Default::default(),
             placed_preview_read_limit: Default::default(),
             image_preview_read_limit: Default::default(),
@@ -347,8 +472,31 @@ impl Document {
         id
     }
 
+    /// Gives `n`, a copy of an object, a fresh id, not those inside it. A copy that links to a file has
+    /// a new link ([`Self::link_given`]).
+    pub fn set_fresh_id(&mut self, n: &mut Node) {
+        n.id = self.alloc_id();
+        // Only art with the id 0 uses the flags.
+        if let Some(extras) = n.extras_if_any() {
+            (extras.clip_apart, extras.solid_art) = (false, false);
+        }
+        let linked = match &n.kind {
+            NodeKind::Image(im) => im.link.is_some(),
+            NodeKind::PlacedDocument(_) => true,
+            _ => false,
+        };
+        if linked {
+            self.link_given.set(n.id, crate::links::LinkGiven::new());
+        }
+    }
+
     pub fn peek_next_id(&self) -> u64 {
         self.next_id
+    }
+
+    /// How many ids are left to give out.
+    pub fn ids_left(&self) -> u64 {
+        MAX_NEXT_ID.saturating_sub(self.next_id)
     }
 
     /// Makes the next id at least `id`, so ids below it are not given out again.
@@ -356,9 +504,17 @@ impl Document {
         self.next_id = self.next_id.max(id);
     }
 
+    /// Makes the next id at most `id`, what [`Self::peek_next_id`] gave before art was made that is
+    /// now dropped, so the ids of that art are given out again. Art that is kept must not have them.
+    pub fn take_back_ids(&mut self, id: u64) {
+        self.next_id = self.next_id.min(id);
+    }
+
     /// Ensure `next_id` is above every id in the tree (after deserializing foreign data), then give
-    /// the objects outside the layer tree (opacity-mask art, symbols, graph designs and patterns)
-    /// whose id is missing or already taken a new one, so each stored object has an id of its own.
+    /// the objects whose id is missing or already taken a new one, so each stored object has an id
+    /// of its own. The objects in the layer tree keep theirs before the art outside it
+    /// (opacity-mask art, symbols, graph designs and patterns), and the document's own objects before
+    /// the art of placed documents that a file saved for an older version holds as groups.
     pub fn fix_next_id(&mut self) {
         // Ids from [`MAX_NEXT_ID`] up (a damaged or hand-made file: #1718) are left out, as is a
         // counter up there: new ids start under them and never reach them, where counting on from
@@ -369,12 +525,30 @@ impl Document {
                 max = max.max(id);
             }
         };
-        self.visit_stored(|n, _| see(n.id.0));
+        let mut has_art_outside_layers = false;
+        let mut layer_ids = vec![];
+        self.visit_stored(|n, place| {
+            see(n.id.0);
+            if place.in_layers() {
+                layer_ids.push(n.id.0);
+            } else {
+                has_art_outside_layers = true;
+            }
+        });
         self.slices.iter().for_each(|s| see(s.id.0));
+        self.saved_guides.iter().filter_map(|g| g.id).for_each(|id| see(id.0));
         self.assets.iter().for_each(|a| see(a.id));
         let counter = Some(self.next_id).filter(|n| *n <= MAX_NEXT_ID).unwrap_or(0);
         self.next_id = counter.max(max.saturating_add(1));
-        self.renumber_stored_duplicates();
+        // With no other stored artwork and a different ID on every layer object there is nothing to
+        // repair, so avoid visiting every object again.
+        let mut repeated = || {
+            layer_ids.sort_unstable();
+            layer_ids.first() == Some(&0) || layer_ids.windows(2).any(|ids| ids[0] == ids[1])
+        };
+        if has_art_outside_layers || repeated() {
+            self.renumber_stored_duplicates();
+        }
     }
 
     /// Find a node anywhere in the tree. With the lookup cache built, the node comes from the place the cache has for
@@ -474,9 +648,8 @@ impl Document {
     /// [`Document::index_path`] of every id in `ids` that is in the tree, in one walk of it: an
     /// edit of many objects looks them all up for the cost of one search instead of one each. Like
     /// `index_path`, an id that appears twice maps to its first place in tree order.
-    pub fn index_paths(&self, ids: impl IntoIterator<Item = NodeId>) -> std::collections::HashMap<NodeId, Vec<usize>> {
-        use std::collections::{HashMap, HashSet};
-        fn walk(nodes: &[Arc<Node>], want: &HashSet<NodeId>, path: &mut Vec<usize>, out: &mut HashMap<NodeId, Vec<usize>>) -> bool {
+    pub fn index_paths(&self, ids: impl IntoIterator<Item = NodeId>) -> IdMap<Vec<usize>> {
+        fn walk(nodes: &[Arc<Node>], want: &IdSet, path: &mut Vec<usize>, out: &mut IdMap<Vec<usize>>) -> bool {
             for (i, n) in nodes.iter().enumerate() {
                 path.push(i);
                 if want.contains(&n.id) && !out.contains_key(&n.id) {
@@ -494,8 +667,8 @@ impl Document {
             }
             false
         }
-        let mut want: HashSet<NodeId> = ids.into_iter().collect();
-        let mut out = HashMap::with_capacity(want.len());
+        let mut want: IdSet = ids.into_iter().collect();
+        let mut out = IdMap::with_capacity_and_hasher(want.len(), Default::default());
         // Cached paths that still check out ([`id_index`]); the rest take one walk. For a good
         // share of the document, one walk is quicker than checking each cached path.
         if let Some(cache) = self.index.get().filter(|c| want.len().saturating_mul(8) < c.len()) {
@@ -509,11 +682,14 @@ impl Document {
         }
         if !want.is_empty() {
             crate::id_index::note_tree_walk();
-            let mut rest = HashMap::with_capacity(want.len());
+            let mut rest = IdMap::with_capacity_and_hasher(want.len(), Default::default());
             walk(&self.layers, &want, &mut Vec::new(), &mut rest);
             // The cache keeps the paths of found ids it doesn't have, for the next lookup.
             if let Some(cache) = self.index.get().filter(|_| rest.len() <= crate::id_index::ADDED_PATHS) {
                 rest.iter().for_each(|(id, p)| cache.note_added(*id, p));
+            }
+            if out.is_empty() {
+                return rest;
             }
             out.extend(rest);
         }
@@ -537,7 +713,7 @@ impl Document {
     /// them. As for every cached lookup, a second node given an existing id after the cache was
     /// built is not found while the first one's cached path checks out (see [`id_index`]).
     pub fn nodes_in_order(&self, ids: impl IntoIterator<Item = NodeId>) -> Vec<&Node> {
-        let want: std::collections::HashSet<NodeId, std::hash::BuildHasherDefault<crate::id_index::IdHasher>> = ids.into_iter().collect();
+        let want: IdSet = ids.into_iter().collect();
         // As in `index_paths`, one walk is quicker than checking the cached paths of a good share
         // of the document.
         let cache = self.index.get().filter(|c| want.len().saturating_mul(8) < c.len());
@@ -575,8 +751,17 @@ impl Document {
 
     /// The node at index path `path` (as [`Document::index_path`] gives it).
     pub fn node_at(&self, path: &[usize]) -> Option<&Node> {
+        self.node_arc_at(path).map(Arc::as_ref)
+    }
+
+    /// The node `id` as the document holds it. Pointer identity tracks copy-on-write edits.
+    pub fn node_arc(&self, id: NodeId) -> Option<&Arc<Node>> {
+        self.node_arc_at(&self.index_path(id)?)
+    }
+
+    fn node_arc_at(&self, path: &[usize]) -> Option<&Arc<Node>> {
         let (first, rest) = path.split_first()?;
-        let mut cur: &Node = self.layers.get(*first)?;
+        let mut cur = self.layers.get(*first)?;
         for &i in rest {
             cur = cur.children()?.get(i)?;
         }
@@ -630,7 +815,13 @@ impl Document {
         up.iter().filter_map(|id| self.node(*id)).find(|p| p.id != n.id && owns_members_appearance(p)).unwrap_or(n)
     }
 
+    /// The node that holds `id`: `None` for a top-level layer and for an id that is not in the tree. The lookup cache
+    /// answers without copying the index path, as in [`Document::node`].
     pub fn parent_of(&self, id: NodeId) -> Option<NodeId> {
+        if let Some(parent) = self.index.get().and_then(|cached| cached.parent_in(&self.layers, id)) {
+            crate::id_index::note_path_lookup();
+            return parent;
+        }
         let a = self.ancestry(id)?;
         (a.len() >= 2).then(|| a[a.len() - 2])
     }
@@ -669,41 +860,44 @@ impl Document {
     /// below the layer's ruler guides and a ruler guide among them ([`Node::insert_index`]). A
     /// node that is or holds a dimension (a pasted one) sets [`Document::dimensions`].
     pub fn insert(&mut self, parent: Option<NodeId>, index: usize, node: Node) -> Result<NodeId, DocError> {
+        let id = node.id;
+        self.check_ruler_guide_place(&node, parent)?;
+        let index = if parent.and_then(|p| self.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some())) {
+            index.min(self.children(parent).map_or(0, |c| c.len().saturating_sub(1)))
+        } else {
+            index
+        };
+        let node = Arc::new(node);
+        let ch = self.children_mut(parent)?;
+        let i = Node::insert_index(ch, index, &node);
+        ch.insert(i, node.clone());
+        self.note_links(&node);
+        Ok(id)
+    }
+
+    /// Sets [`Document::dimensions`] and [`Document::connectors`] when `node`, which goes into the
+    /// document, is or holds one, so edits keep it up to date.
+    pub fn note_links(&mut self, node: &Node) {
         fn holds_dimension(n: &Node) -> bool {
             n.extras().dimension.is_some() || n.children().into_iter().flatten().any(|c| holds_dimension(c))
         }
         fn holds_connector(n: &Node) -> bool {
             n.extras().connector.is_some() || n.children().into_iter().flatten().any(|c| holds_connector(c))
         }
-        let id = node.id;
-        self.check_ruler_guide_place(&node, parent)?;
-        let dimension = !self.dimensions && holds_dimension(&node);
-        let connector = !self.connectors && holds_connector(&node);
-        let index = if parent.and_then(|p| self.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some())) {
-            index.min(self.children(parent).map_or(0, |c| c.len().saturating_sub(1)))
-        } else {
-            index
-        };
-        let ch = self.children_mut(parent)?;
-        let i = Node::insert_index(ch, index, &node);
-        ch.insert(i, Arc::new(node));
-        self.dimensions |= dimension;
-        self.connectors |= connector;
-        Ok(id)
+        self.dimensions = self.dimensions || holds_dimension(node);
+        self.connectors = self.connectors || holds_connector(node);
     }
 
     /// Remove a node and return it.
     pub fn remove(&mut self, id: NodeId) -> Result<Arc<Node>, DocError> {
         let path = self.index_path(id).ok_or(DocError::NoNode(id))?;
-        self.remove_at(id, &path)
+        self.remove_at(id, &path, false)
     }
 
     /// Remove the node at `path`, the index path [`Document::index_path`] gave for `id`, and return it.
-    fn remove_at(&mut self, id: NodeId, path: &[usize]) -> Result<Arc<Node>, DocError> {
+    fn remove_at(&mut self, id: NodeId, path: &[usize], keeps_compound_member: bool) -> Result<Arc<Node>, DocError> {
         let (&idx, up) = path.split_last().ok_or(DocError::NoNode(id))?;
-        if let Some(Node { kind: NodeKind::Repeat(r), .. }) = self.node_at(up)
-            && r.boundary().is_some_and(|b| b.id == id)
-        {
+        if self.removes_repeater_boundary(up, &[(idx, 0)], |_| keeps_compound_member) {
             return Err(DocError::Invalid("release the Repeater before removing its boundary".into()));
         }
         let ch = self.children_at(up).ok_or(DocError::NoNode(id))?;
@@ -725,7 +919,8 @@ impl Document {
         if let Some(n) = self.node_at(&path) {
             self.check_ruler_guide_place(n, parent)?;
         }
-        let n = self.remove_at(id, &path)?;
+        let same_parent = parent.is_some() && parent == path.split_last().and_then(|(_, up)| self.node_at(up)).map(|n| n.id);
+        let n = self.remove_at(id, &path, same_parent)?;
         let index = if parent.and_then(|p| self.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some())) {
             index.min(self.children(parent).map_or(0, |c| c.len().saturating_sub(1)))
         } else {
@@ -769,7 +964,7 @@ impl Document {
     /// each listed node where it is, until the nodes removed since it was built are half its
     /// entries; otherwise it is cleared.
     pub fn remove_many(&mut self, ids: &[NodeId]) -> Result<Vec<Arc<Node>>, DocError> {
-        let places = self.places(ids, true)?;
+        let places = self.places(ids, true, |_| false)?;
         // Each listed node's place in the cache's table, while the cache has it where it is.
         let gone = self.index.get().and_then(|cache| {
             let listed = places.iter().flat_map(|(up, kids)| kids.iter().map(move |&(i, k)| (up, i, k)));
@@ -801,33 +996,170 @@ impl Document {
 
     /// Remove the nodes `ids` names, as [`Document::remove_many`] does, and put the node that `make`
     /// builds from them (in the order of `ids`) in the parent of the last of them, at that node's
-    /// index less the number of listed nodes below it there. Returns the new node's id.
+    /// index less the number of listed nodes below it there. Returns the new node's id. A clipping
+    /// path wrapped alone is recorded in [`Self::clipping_replacements`] as replaced by a new node
+    /// that has a shape to clip by.
+    ///
+    /// It fails and leaves the document as it was when that takes the last source a Template
+    /// Repeater around the listed nodes can place ([`crate::RepeatSpec::has_template_source`]).
     pub fn wrap(&mut self, ids: &[NodeId], make: impl FnOnce(Vec<Arc<Node>>) -> Node) -> Result<NodeId, DocError> {
-        let places = self.places(ids, true)?;
+        let places = self.places(ids, false, |_| false)?;
         let last = ids.len().checked_sub(1);
         let found = places.iter().find_map(|(up, kids)| kids.iter().find(|(_, k)| Some(*k) == last).map(|(i, _)| (up.clone(), *i)));
         let Some((up, i)) = found else { return Err(DocError::Invalid("nothing to wrap".into())) };
+        // The replacement can keep a compound boundary valid only in its destination.
+        if places.iter().any(|(parent, kids)| self.removes_repeater_boundary(parent, kids, |k| Some(k) == last)) {
+            return Err(DocError::Invalid("release the Repeater before removing its boundary".into()));
+        }
+        let needs_path = places.get(&up).is_some_and(|kids| self.removes_repeater_boundary(&up, kids, |_| false));
         // The parent and each node it is in move down by the listed nodes before them.
         let below = |parent: &[usize], index: usize| places.get(parent).map_or(0, |kids| kids.partition_point(|(j, _)| *j < index));
         let to: Vec<usize> = up.iter().enumerate().map(|(l, &j)| j.saturating_sub(below(&up[..l], j))).collect();
         let at = i.saturating_sub(below(&up, i));
-        let node = make(self.take(places, ids.len())?);
+        let mask = self.node_at(&up).and_then(Node::clipping_path).map(|n| n.id).filter(|mask| ids == [*mask]);
+        let before = self.before_losing_sources(places.keys().map(Vec::as_slice));
+        let node = if needs_path {
+            // Build from the original nodes before mutating the tree so a refused replacement is atomic.
+            let mut inputs = vec![None; ids.len()];
+            for (parent, kids) in &places {
+                let children = if parent.is_empty() { Some(&self.layers) } else { self.node_at(parent).and_then(Node::children) };
+                let children = children.ok_or(DocError::NoNode(ids[0]))?;
+                for &(i, k) in kids {
+                    inputs[k] = children.get(i).cloned();
+                }
+            }
+            let inputs = inputs.into_iter().collect::<Option<Vec<_>>>().ok_or(DocError::NoNode(ids[0]))?;
+            let node = make(inputs);
+            if node.path_data().is_none() {
+                return Err(DocError::Invalid("release the Repeater before removing its boundary".into()));
+            }
+            self.take(places, ids.len())?;
+            node
+        } else {
+            make(self.take(places, ids.len())?)
+        };
         let id = node.id;
+        if let Some(mask) = mask.filter(|_| takes_clipping_role(&node)) {
+            self.clipping_replacements.push((mask, id));
+        }
         let children = self.children_at(&to).ok_or_else(|| DocError::Invalid("the container of the listed objects is gone".into()))?;
         let at = at.min(children.len());
         children.insert(at, Arc::new(node));
         self.index.clear();
+        self.refuse_lost_sources(before)?;
         Ok(id)
+    }
+
+    /// Run `edit`, which takes the nodes `ids` names from where they are, under the rule of
+    /// [`Document::wrap`]: when that takes the last source a Template Repeater around them can place,
+    /// it fails and the document is as it was before `edit`. An error of `edit` is returned as it is,
+    /// with what `edit` changed left in place.
+    pub fn keep_template_sources<T, E: From<DocError>>(&mut self, ids: &[NodeId], edit: impl FnOnce(&mut Self) -> Result<T, E>) -> Result<T, E> {
+        let paths = self.index_paths(ids.iter().copied());
+        let before = self.before_losing_sources(paths.values().filter_map(|path| path.split_last()).map(|(_, up)| up));
+        let made = edit(self)?;
+        self.refuse_lost_sources(before)?;
+        Ok(made)
+    }
+
+    /// The Template Repeaters at or above the index paths `parents` that have a source to place, with
+    /// a copy of the document. `None` when there are none.
+    fn before_losing_sources<'a>(&self, parents: impl Iterator<Item = &'a [usize]>) -> Option<(Vec<NodeId>, Self)> {
+        let templates = self.templates_with_source(parents);
+        (!templates.is_empty()).then(|| (templates, self.clone()))
+    }
+
+    /// Fail and restore the document of `before` ([`Self::before_losing_sources`]) when one of its
+    /// Template Repeaters has no source to place now. Otherwise note them for
+    /// [`Self::recheck_template_sources`].
+    fn refuse_lost_sources(&mut self, before: Option<(Vec<NodeId>, Self)>) -> Result<(), DocError> {
+        let Some((templates, before)) = before else { return Ok(()) };
+        if let Err(e) = self.templates_keep_source(&templates) {
+            *self = before;
+            return Err(e);
+        }
+        self.checked_templates.0.extend(templates);
+        Ok(())
+    }
+
+    /// Forget the Template Repeaters that earlier edits checked, before an edit that ends with
+    /// [`Self::recheck_template_sources`].
+    pub fn clear_checked_templates(&mut self) {
+        self.checked_templates.0.clear();
+    }
+
+    /// Fail when a Template Repeater that [`Self::wrap`] or [`Self::keep_template_sources`] checked
+    /// since [`Self::clear_checked_templates`] has no source to place now. Their own check measures
+    /// live art as it was generated before the edit. This one is for after that art is generated
+    /// again, which can empty or remove a source, as when a Shaper Group has lost its last original
+    /// shape. The document stays as it is.
+    pub fn recheck_template_sources(&self) -> Result<(), DocError> {
+        if self.checked_templates.0.is_empty() {
+            return Ok(());
+        }
+        self.templates_keep_source(&self.checked_templates.0)
+    }
+
+    /// The Template Repeaters at or above the index paths `parents` that have a source to place.
+    fn templates_with_source<'a>(&self, parents: impl Iterator<Item = &'a [usize]>) -> Vec<NodeId> {
+        let mut around = BTreeMap::new();
+        for up in parents {
+            let mut nodes = &self.layers;
+            for &i in up {
+                let Some(node) = nodes.get(i) else { break };
+                if let NodeKind::Repeat(spec) = &node.kind
+                    && spec.template_layout()
+                {
+                    around.insert(node.id, spec);
+                }
+                let Some(children) = node.children() else { break };
+                nodes = children;
+            }
+        }
+        let symbols = self.symbol_boxes();
+        around.into_iter().filter(|(_, spec)| spec.has_template_source(&symbols)).map(|(id, _)| id).collect()
+    }
+
+    /// Fail when one of `ids` is a Template Repeater with no source to place. A Repeater that is gone
+    /// or has another geometry now passes.
+    fn templates_keep_source(&self, ids: &[NodeId]) -> Result<(), DocError> {
+        let symbols = self.symbol_boxes();
+        let lost = |id: &NodeId| match self.node(*id).map(|n| &n.kind) {
+            Some(NodeKind::Repeat(spec)) => spec.template_layout() && !spec.has_template_source(&symbols),
+            _ => false,
+        };
+        if ids.iter().any(lost) {
+            return Err(DocError::Invalid("the Template Repeater around these objects needs a named source with positive width and height".into()));
+        }
+        Ok(())
     }
 
     /// Put each list of nodes in `items` directly above its anchor (`replace`: in its place), in
     /// list order, in one pass over the children of each parent. Each anchor is listed once and none
     /// lies inside another. For an anchor that is not in the tree, is listed twice or lies inside
-    /// another listed anchor, it fails with `NoNode` and leaves the document as it was.
+    /// another listed anchor, it fails with `NoNode` and leaves the document as it was. A clipping
+    /// path replaced by one node that has a shape to clip by, in a clip that keeps other members, is
+    /// recorded in [`Self::clipping_replacements`].
     pub fn insert_beside(&mut self, items: Vec<(NodeId, Vec<Node>)>, replace: bool) -> Result<(), DocError> {
         let anchors: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
-        let places = self.places(&anchors, true)?;
+        let places = self.places(&anchors, true, |k| !replace || items[k].1.iter().any(|n| n.path_data().is_some()))?;
         let mut lists: Vec<Vec<Node>> = items.into_iter().map(|(_, nodes)| nodes).collect();
+        let listed: std::collections::HashSet<NodeId> = anchors.iter().copied().collect();
+        let mut replaced = vec![];
+        for (up, kids) in places.iter().filter(|_| replace) {
+            let Some(clip) = self.node_at(up) else { continue };
+            let Some(mask) = clip.clipping_path_index() else { continue };
+            let removed = kids.iter().filter(|(_, k)| lists[*k].is_empty()).count();
+            // With all the art removed beside the path, what replaces it would clip nothing.
+            if let Some((_, k)) = kids.iter().find(|(i, _)| *i == mask)
+                && let [new] = lists[*k].as_slice()
+                && clip.children().is_some_and(|c| c.len() > removed + 1)
+                && !listed.contains(&new.id)
+                && takes_clipping_role(new)
+            {
+                replaced.push((anchors[*k], new.id));
+            }
+        }
         self.edit_children(places, |k, anchor, children| {
             if !replace {
                 children.push(anchor);
@@ -835,6 +1167,7 @@ impl Document {
             let nodes = lists.get_mut(k).map(std::mem::take).unwrap_or_default();
             children.extend(nodes.into_iter().map(Arc::new));
         })?;
+        self.clipping_replacements.append(&mut replaced);
         self.index.clear();
         Ok(())
     }
@@ -844,7 +1177,7 @@ impl Document {
     /// a Repeater boundary is allowed: insertion below keeps that boundary last.
     pub fn insert_below(&mut self, items: Vec<(NodeId, Vec<Node>)>) -> Result<(), DocError> {
         let anchors: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
-        let places = self.places(&anchors, false)?;
+        let places = self.places(&anchors, false, |_| true)?;
         let mut lists: Vec<Vec<Node>> = items.into_iter().map(|(_, nodes)| nodes).collect();
         self.edit_children(places, |k, anchor, children| {
             let nodes = lists.get_mut(k).map(std::mem::take).unwrap_or_default();
@@ -857,8 +1190,9 @@ impl Document {
 
     /// Where each of `ids` is ([`Places`]). Fails with `NoNode` for an id that is not in the tree,
     /// is listed twice or lies inside another listed node. With `protect_boundary`, also
-    /// refuse anchors whose removal or replacement would change a Repeater boundary.
-    fn places(&self, ids: &[NodeId], protect_boundary: bool) -> Result<Places, DocError> {
+    /// refuse removing the boundary or its last path unless `keeps_compound_member` says the
+    /// operation retains or replaces a compound member there.
+    fn places(&self, ids: &[NodeId], protect_boundary: bool, keeps_compound_member: impl Fn(usize) -> bool) -> Result<Places, DocError> {
         let paths = self.index_paths(ids.iter().copied());
         let mut places = Places::new();
         for (k, id) in ids.iter().enumerate() {
@@ -885,15 +1219,26 @@ impl Document {
         if let Some(id) = twice.or(inner).and_then(|k| ids.get(k)) {
             return Err(DocError::NoNode(*id));
         }
-        for id in ids {
-            if protect_boundary
-                && let Some(Node { kind: NodeKind::Repeat(r), .. }) = self.parent_of(*id).and_then(|p| self.node(p))
-                && r.boundary().is_some_and(|b| b.id == *id)
-            {
-                return Err(DocError::Invalid("release the Repeater before removing its boundary".into()));
-            }
+        if protect_boundary && places.iter().any(|(up, kids)| self.removes_repeater_boundary(up, kids, &keeps_compound_member)) {
+            return Err(DocError::Invalid("release the Repeater before removing its boundary".into()));
         }
         Ok(places)
+    }
+
+    /// Protect a boundary itself and the last usable member of a compound boundary.
+    fn removes_repeater_boundary(&self, up: &[usize], kids: &[(usize, usize)], keeps_compound_member: impl Fn(usize) -> bool) -> bool {
+        let Some(parent) = self.node_at(up) else { return false };
+        let removing = |i: &usize| kids.binary_search_by_key(i, |(j, _)| *j).is_ok();
+        if let NodeKind::Repeat(r) = &parent.kind {
+            return r.boundary().is_some() && removing(&r.source.len().saturating_sub(1));
+        }
+        let NodeKind::Compound { children, .. } = &parent.kind else { return false };
+        let boundary = up.split_last().is_some_and(
+            |(_, above)| matches!(self.node_at(above).map(|n| &n.kind), Some(NodeKind::Repeat(r)) if r.boundary().is_some_and(|b| b.id == parent.id)),
+        );
+        boundary
+            && !kids.iter().any(|&(_, k)| keeps_compound_member(k))
+            && !children.iter().enumerate().any(|(i, c)| c.path_data().is_some() && !removing(&i))
     }
 
     /// Take the nodes `places` lists out of their parents and return them in the order of the list,
@@ -973,14 +1318,91 @@ impl Document {
         self.layers.iter().map(|l| l.count()).sum()
     }
 
+    /// The object and anchor counts used when reading this document's saved form.
+    pub fn native_read_size(&self) -> (usize, usize) {
+        use crate::geom::path::PathData;
+        use crate::{Appearance, AppearanceItem, Arrowhead, EnvelopeKind, LiveShape, RepeatKind, StoredRoot, text::TextKind};
+
+        fn appearance_anchors(appearance: &Appearance) -> usize {
+            appearance
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    AppearanceItem::Stroke(stroke) => Some([&stroke.start_arrow, &stroke.end_arrow]),
+                    _ => None,
+                })
+                .flatten()
+                .map(|arrow| match arrow {
+                    Some(Arrowhead::Custom(head)) => head.path.anchor_count(),
+                    _ => 0,
+                })
+                .sum()
+        }
+
+        let mut objects = self.saved_guides.len() + self.materials.len();
+        let mut points = self.graphic_styles.iter().map(|style| appearance_anchors(&style.appearance)).sum::<usize>()
+            + self.repeater_styles.values().map(|grid| grid.boundary_outline_anchors()).sum::<usize>();
+        let mut count = |node: &Node| {
+            let extras = node.extras();
+            objects += 1
+                + extras.intertwine_tiers.len()
+                + extras.symbol_overrides.len()
+                + extras.clip_paint_bounds.as_ref().map_or(0, |bounds| bounds.paint.len());
+            points += appearance_anchors(&node.appearance)
+                + extras.intertwine.as_deref().map_or(0, PathData::anchor_count)
+                + extras.intertwine_tiers.iter().map(PathData::anchor_count).sum::<usize>()
+                + extras.shaper.iter().flat_map(|shaper| shaper.looks()).map(appearance_anchors).sum::<usize>();
+            points += match &node.kind {
+                NodeKind::Path { path, live, .. } => {
+                    let base = match live.as_deref() {
+                        Some(LiveShape::Path { base, .. }) => base.anchor_count(),
+                        _ => 0,
+                    };
+                    path.anchor_count() + base
+                }
+                NodeKind::Text(text) => {
+                    let frame = match &text.kind {
+                        TextKind::Area { frame } => frame.anchor_count(),
+                        TextKind::OnPath { path, .. } => path.anchor_count(),
+                        TextKind::Point => 0,
+                    };
+                    frame
+                        + text.wrap.iter().map(|shape| shape.path.anchor_count()).sum::<usize>()
+                        + text.type_path_paint.as_deref().map_or(0, appearance_anchors)
+                }
+                NodeKind::Blend { spec, .. } => spec.spine.as_ref().map_or(0, PathData::anchor_count),
+                NodeKind::Envelope { kind, .. } => match kind.as_ref() {
+                    EnvelopeKind::TopObject { path, .. } => path.anchor_count(),
+                    _ => 0,
+                },
+                NodeKind::Repeat(repeat) => match &repeat.kind {
+                    RepeatKind::Repeater(grid) => grid.boundary_outline_anchors(),
+                    _ => 0,
+                },
+                _ => 0,
+            };
+        };
+        self.visit_stored(|node, place| {
+            if !matches!(place.root, StoredRoot::Mounted(_)) {
+                count(node);
+            }
+        });
+        if let Some(original) = self.pattern_edit.as_ref().and_then(|edit| edit.original.as_ref()) {
+            for root in &original.art {
+                crate::swatches::walk_with_masks(root, &mut count);
+            }
+        }
+        (objects, points)
+    }
+
     /// Is the node (and every ancestor) visible and unlocked, and not on a locked artboard
     /// ([`Document::on_locked_artboard`])?
     pub fn is_editable(&self, id: NodeId) -> bool {
         self.is_editable_with(&self.locked_artboards(), id)
     }
 
-    /// [`Document::is_editable`] with the locked artboards `locks` of this document, measured
-    /// once for many ids.
+    /// Check visibility and node locks in this document, and artboard locks with `locks`, which
+    /// measures the art once for many ids.
     pub fn is_editable_with(&self, locks: &LockedArtboards, id: NodeId) -> bool {
         self.ancestry(id).is_some_and(|a| a.iter().all(|i| self.node(*i).is_some_and(|n| n.visible && !n.locked))) && !locks.holds_id(id)
     }
@@ -997,24 +1419,29 @@ impl Document {
         self.locked_artboards_except(usize::MAX)
     }
 
+    /// Measure this document's art against the locked `artboards` from another document state.
+    pub fn locked_artboards_from(&self, artboards: &[Artboard]) -> LockedArtboards<'_> {
+        self.locks_except(artboards, usize::MAX, false)
+    }
+
     /// [`Document::locked_artboards`] leaving out artboard `index`.
     pub fn locked_artboards_except(&self, index: usize) -> LockedArtboards<'_> {
-        self.locks_except(index, false)
+        self.locks_except(&self.artboards, index, false)
     }
 
     /// [`Document::locked_artboards`] starting with the symbol art boxes earlier hit tests kept
     /// ([`Document::kept_symbol_boxes`]). Kept boxes made after it keep its measurements too
     /// ([`crate::symbols::KeptBoxes::keeping`]).
     pub(crate) fn locked_artboards_kept(&self) -> LockedArtboards<'_> {
-        self.locks_except(usize::MAX, true)
+        self.locks_except(&self.artboards, usize::MAX, true)
     }
 
     /// [`Document::locked_artboards_except`], with `kept` measuring with kept art boxes.
-    fn locks_except(&self, index: usize, kept: bool) -> LockedArtboards<'_> {
+    fn locks_except(&self, artboards: &[Artboard], index: usize, kept: bool) -> LockedArtboards<'_> {
         // Art flush with an edge from outside can overlap it by a rounding error, as in
         // `art_bounds_on` (#1295).
         let rects: Vec<Rect> =
-            self.artboards.iter().enumerate().filter(|(i, a)| a.locked && *i != index).map(|(_, a)| a.rect.inflate(-1e-6, -1e-6)).collect();
+            artboards.iter().enumerate().filter(|(i, a)| a.locked && *i != index).map(|(_, a)| a.rect.inflate(-1e-6, -1e-6)).collect();
         // The objects of pattern editing mode's layer, a sublayer's objects included.
         fn objects(n: &Node, out: &mut std::collections::HashSet<NodeId>) {
             for c in n.children().into_iter().flatten() {
@@ -1096,6 +1523,12 @@ impl Document {
     }
 }
 
+/// Whether `n`, put in the place of a clipping path, clips in its place: it has a shape to clip by
+/// and is not a layer.
+fn takes_clipping_role(n: &Node) -> bool {
+    !n.is_layer() && n.has_clip_shapes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1106,6 +1539,37 @@ mod tests {
         let read = |limit| crate::node::with_node_budget(limit, || read_svg_source_ids(&mut serde_json::Deserializer::from_str(data)));
         assert_eq!(read(2).unwrap().len(), 1);
         assert!(read(1).is_err(), "duplicate metadata entries still count against the assignment limit");
+    }
+
+    /// Reading the saved form counts the anchors of a custom arrowhead on an edited Shaper edge or face.
+    #[test]
+    fn the_read_size_counts_the_arrowheads_of_shaper_edits() {
+        use crate::shaper::{EdgeEdit, FaceEdit, FaceSelector, ShaperSpec};
+        use crate::{AppearanceItem, Arrowhead, CustomArrowhead, StrokeLayer};
+        use vectorcraft_color::Paint;
+
+        let anchor = Point::new(0.5, 0.5);
+        let points = [Point::new(0.0, 0.0), Point::new(3.0, 2.0), Point::new(3.0, -1.0)];
+        let head = CustomArrowhead::new("Wedge".into(), craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true)));
+        let mut stroke = StrokeLayer::new(Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        stroke.end_arrow = Some(Arrowhead::Custom(Arc::new(head)));
+        let mut look = crate::Appearance::default_art();
+        look.items = vec![AppearanceItem::Stroke(stroke)];
+        let edge = EdgeEdit { source: 0, sides: [vec![], vec![]], anchor, erase: false, paint: Some(look.clone()) };
+        let face = FaceEdit {
+            selector: FaceSelector { sources: vec![0], anchor },
+            erase: false,
+            erase_edges: false,
+            paint_source: None,
+            merge: None,
+            paint: Some(look),
+        };
+
+        let mut doc = Document::new(100., 100.);
+        let layer = doc.layers[0].id;
+        let plain = doc.native_read_size();
+        doc.node_mut(layer).unwrap().extras_mut().shaper = Some(Box::new(ShaperSpec { faces: vec![face], edges: vec![edge] }));
+        assert_eq!(doc.native_read_size(), (plain.0, plain.1 + 2 * points.len()));
     }
 
     #[test]
