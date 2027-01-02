@@ -340,15 +340,20 @@ impl Node {
     }
 
     /// Moves the ends of the paths that `moves` lists, each with the handle beside it, by those offsets: the start
-    /// and the end. Two equal offsets move the whole path.
+    /// and the end. Two equal offsets move the whole path. Placed gradients go with the bounds of the path, and one
+    /// that is fitted to them stays fitted.
     fn move_path_ends(&mut self, moves: &HashMap<NodeId, [Vec2; 2]>) {
-        if let Some(&[start, end]) = moves.get(&self.id)
-            && let Some(part) = self.path_data_mut().and_then(|path| path.subpaths.first_mut())
-        {
-            let last = part.anchors.len().saturating_sub(1);
-            for (i, a) in part.anchors.iter_mut().enumerate() {
-                let by = if i == last { end } else { start };
-                (a.p, a.h_in, a.h_out) = (a.p + by, a.h_in + by, a.h_out + by);
+        if let Some(&[start, end]) = moves.get(&self.id) {
+            let before = self.geometric_bounds();
+            if let Some(part) = self.path_data_mut().and_then(|path| path.subpaths.first_mut()) {
+                let last = part.anchors.len().saturating_sub(1);
+                for (i, a) in part.anchors.iter_mut().enumerate() {
+                    let by = if i == last { end } else { start };
+                    (a.p, a.h_in, a.h_out) = (a.p + by, a.h_in + by, a.h_out + by);
+                }
+            }
+            if let Some((from, to)) = before.zip(self.geometric_bounds()) {
+                self.appearance.refit_gradients(from, to);
             }
         }
         for child in self.children_mut().into_iter().flatten() {
@@ -701,11 +706,18 @@ mod tests {
     }
 
     /// The curve that a copied connector keeps goes with its ports when these move a little: the whole curve when they
-    /// move alike or only one end is attached, and otherwise each end with its handle.
+    /// move alike or only one end is attached, and otherwise each end with its handle. The gradient that is fitted to
+    /// its stroke is fitted to the stroke of the moved curve.
     #[test]
     fn a_kept_route_follows_its_ports() {
         use std::sync::Arc;
+        use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 
+        const WEIGHT: f64 = 2.0;
+        let fit = |wire: &Node| {
+            let bounds = wire.geometric_bounds().unwrap().inflate(WEIGHT / 2.0, WEIGHT / 2.0);
+            GradientGeom { aspect: 0.5, ..GradientGeom::fit(GradientKind::Radial, bounds, 0.0) }
+        };
         let (left, right) = (Vec2::new(0.25, -0.5), Vec2::new(-0.25, 0.5));
         let cases = [
             ("neither port moves", [Vec2::ZERO; 2], true, [Vec2::ZERO; 2]),
@@ -720,6 +732,9 @@ mod tests {
             let anchors = &mut wire.path_data_mut().unwrap().subpaths[0].anchors;
             (anchors[0].h_out, anchors[1].h_in) = (Point::new(70.0, 40.0), Point::new(80.0, -20.0));
             let mut expected = anchors.clone();
+            let mut glow = GradientPaint::new(Gradient { kind: GradientKind::Radial, ..Gradient::default() });
+            glow.geom = Some(fit(wire));
+            wire.appearance = Appearance::basic(Paint::None, Paint::Gradient(Box::new(glow)), WEIGHT);
             for (a, by) in expected.iter_mut().zip(want) {
                 (a.p, a.h_in, a.h_out) = (a.p + by, a.h_in + by, a.h_out + by);
             }
@@ -734,10 +749,15 @@ mod tests {
             }
             let mut art = Node::group(doc.alloc_id(), parts);
             doc.move_copied_routes_to_ports(&mut art);
-            let points = art.children().unwrap()[2].path_data().unwrap().subpaths[0].anchors.clone();
+            let wire = &art.children().unwrap()[2];
+            let points = wire.path_data().unwrap().subpaths[0].anchors.clone();
             let near = |a: Point, b: Point| a.distance(b) < 1e-9;
             let alike = points.iter().zip(&expected).all(|(a, b)| near(a.p, b.p) && near(a.h_in, b.h_in) && near(a.h_out, b.h_out));
             assert!(alike && points.len() == expected.len(), "{what}: {points:?}, not {expected:?}");
+            let Paint::Gradient(glow) = wire.appearance.stroke_paint() else { panic!("{what}: a gradient stroke") };
+            let (lies, fitted) = (glow.geom.expect("a placed gradient"), fit(wire));
+            let same = near(lies.start, fitted.start) && near(lies.end, fitted.end) && (lies.aspect - fitted.aspect).abs() < 1e-9;
+            assert!(same, "{what}: {lies:?}, not {fitted:?}");
         }
     }
 
