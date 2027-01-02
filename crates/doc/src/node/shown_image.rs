@@ -153,16 +153,18 @@ pub(super) fn has_visible_effects(n: &Node) -> bool {
     n.appearance.effects.iter().any(|e| e.visible)
 }
 
+/// Is `n` an envelope around a Repeat, or does it hold one?
+fn bends_repeat(n: &Node) -> bool {
+    let bends = matches!(n.kind, NodeKind::Envelope { .. }) && crate::pattern::holds_repeat(n);
+    bends || n.children().into_iter().flatten().any(|c| bends_repeat(c))
+}
+
 /// Can a Repeat that the live object `n` draws at `place` lay its copies out again into `clip`, past the box
 /// of `n`? One lays them out again when a copy in `n` or `place` turns, flips or stretches it, and `n` is
 /// then measured as it is placed. An envelope around such a Repeat can draw it past its own shape, so it
 /// counts wherever `clip` is. So does such a Repeat without `place`. `n` holds no symbol instances, and `clip`
 /// has an area.
 fn lays_out_copies_into(n: &Node, place: Option<Place<'_>>, clip: Rect) -> bool {
-    fn bends_repeat(n: &Node) -> bool {
-        let bends = matches!(n.kind, NodeKind::Envelope { .. }) && crate::pattern::holds_repeat(n);
-        bends || n.children().into_iter().flatten().any(|c| bends_repeat(c))
-    }
     let turned = crate::pattern::turns_repeats(n, false);
     let Some(place) = place else { return turned };
     let boxes = place.symbols.symbol_boxes();
@@ -182,14 +184,16 @@ fn is_empty(clip: Rect) -> bool {
     clip.area() <= 0.0
 }
 
-/// The box that the clipping path of `n` shows, moved by `xf`. `None` without a clipping path, for one of
-/// type, with a symbol instance or with effects, whose region is not its own box, and once `objects`
-/// passes [`MAX_OBJECTS`]. Each object of the path adds to `objects` twice: for this look and for its box.
-fn clip_box(n: &Node, xf: Affine, objects: &mut usize) -> Option<Rect> {
+/// The box that the clipping path of `n` shows at `place`. `None` without a clipping path, for one of type,
+/// with a symbol instance or with effects, whose region is not its own box, and once `objects` passes
+/// [`MAX_OBJECTS`]. Also `None` for a path that can draw past its own box: one with a blend, with a Repeat that
+/// a copy or `place` lays out again, or with an envelope around a Repeat. Each object of the path adds to
+/// `objects` twice: for this look and for its box.
+fn clip_box(n: &Node, place: Option<Place<'_>>, objects: &mut usize) -> Option<Rect> {
     use std::ops::ControlFlow::{Break, Continue};
     let path = n.clipping_path()?;
     let unknown = |n: &Node| {
-        matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })
+        matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. })
             || has_visible_effects(n)
             || n.appearance.items.iter().any(|i| i.effects().iter().any(|e| e.visible))
     };
@@ -200,6 +204,11 @@ fn clip_box(n: &Node, xf: Affine, objects: &mut usize) -> Option<Rect> {
     if path.try_walk(&mut look).is_break() {
         return None;
     }
+    let laid_out_again = || place.is_some_and(|place| place.symbols.symbol_boxes().lays_out_repeats_again(path, place.xf));
+    if crate::pattern::holds_repeat(path) && (crate::pattern::turns_repeats(path, false) || bends_repeat(path) || laid_out_again()) {
+        return None;
+    }
+    let xf = place.map_or(Affine::IDENTITY, |place| place.xf);
     // An empty clipping path shows nothing.
     Some(path.geometric_bounds().map_or(Rect::ZERO, |b| xf.transform_rect_bbox(b)))
 }
@@ -378,9 +387,8 @@ impl Search {
     /// Does a visible member of `n` show an image? Its clipping path does not, but the objects in it count
     /// toward the limit.
     fn members_show(&mut self, n: &Node, place: Option<Place<'_>>, shown: Option<Rect>, depth: usize) -> bool {
-        let xf = place.map_or(Affine::IDENTITY, |place| place.xf);
         let index = n.clipping_path_index();
-        let shown = clip_box(n, xf, &mut self.objects).map(|inner| shown.map_or(inner, |outer| inner.intersect(outer))).or(shown);
+        let shown = clip_box(n, place, &mut self.objects).map(|inner| shown.map_or(inner, |outer| inner.intersect(outer))).or(shown);
         if self.objects > MAX_OBJECTS {
             return true;
         }

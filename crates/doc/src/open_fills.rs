@@ -1944,6 +1944,47 @@ mod tests {
         }
     }
 
+    /// A live clipping path can draw past its own box, as a flipped Repeat does with the copies that it lays out
+    /// again. An image that an outer clip shows there counts. Past a Repeat that draws inside its box none does.
+    #[test]
+    fn an_image_shows_where_a_live_clipping_path_draws_past_its_box() {
+        // Copies at 0..10, 30..40 and 60..70.
+        let triangle_at_0 = Node::path(NodeId(40), PathData::new(vec![triangle(0.0, true)]), filled());
+        let mut row = crate::RepeatSpec::grid(vec![Arc::new(triangle_at_0.clone())], 20.0, 20.0);
+        let crate::RepeatKind::Grid { rows, cols, .. } = &mut row.kind else { panic!("expected a grid") };
+        (*rows, *cols) = (1, 3);
+        let row = Node::new(NodeId(41), NodeKind::Repeat(row));
+        // The flipped copies are at 190..200, 220..230 and 250..260, and the flipped box ends at 200.
+        let mirror = crate::RepeatSpec {
+            kind: crate::RepeatKind::Mirror { angle: 90.0, center: Point::new(100.0, 0.0) },
+            source: vec![Arc::new(row.clone())],
+        };
+        let mirror = Node::new(NodeId(42), NodeKind::Repeat(mirror));
+        assert!(mirror.geometric_bounds().is_some_and(|b| b.x1 < 201.0), "{:?}", mirror.geometric_bounds());
+        let mut bent = envelope();
+        let NodeKind::Envelope { content, .. } = &mut bent else { panic!("expected an envelope") };
+        *content = vec![Arc::new(row.clone())];
+        let blend = NodeKind::Blend { children: vec![Arc::new(triangle_at_0.clone()), Arc::new(triangle_at_0)], spec: Default::default() };
+        // A clip group of an image at `x` under the clipping path `area`.
+        let under = |area: Node, x: f64| {
+            let mut image = picture(44);
+            image.transform(Affine::translate((x, 0.0)), true);
+            Node::new(NodeId(45), NodeKind::Group { children: vec![Arc::new(area), Arc::new(image)], clip: true })
+        };
+        // The flipped instance places the image of its symbol at 250..252.
+        let d = with_symbols(Document::new(300.0, 300.0), vec![("Row", under(row.clone(), -52.0))]);
+        let flip = Affine::new([-1.0, 0.0, 0.0, 1.0, 200.0, 0.0]);
+        for (what, art, shows) in [
+            ("a flipped Repeat", under(mirror, 250.0), true),
+            ("a Repeat in a flipped instance", instance(46, "Row", flip), true),
+            ("an envelope of a Repeat", under(Node::new(NodeId(42), bent), 250.0), true),
+            ("a blend", under(Node::new(NodeId(42), blend), 250.0), true),
+            ("a Repeat", under(row, 250.0), false),
+        ] {
+            assert_eq!(clipped(50, 250.0, art).shows_image_in(Some(&d)).shows, shows, "{what}");
+        }
+    }
+
     /// The search for an image counts the objects of a clipping path toward its limit at each place: art
     /// without an image passes it with 300 instances of a clipping path of 500 paths, and not with 100.
     #[test]
