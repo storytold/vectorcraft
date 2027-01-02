@@ -1681,21 +1681,24 @@ impl SymbolsTurnedOff {
     /// Adds the copies to `doc`. Each has the 9-slice guides and the natural size of its symbol, so an instance of it
     /// measures the same. `doc` stays as it is when no symbol draws such a thing.
     fn add_to(doc: &mut Cow<'_, Document>) -> Self {
-        let users = ArtUsers::of(doc, has_effects_to_turn_off);
-        let separator = free_separator(doc);
-        let mut symbols = Self::default();
         // The first of a name is the one drawn.
-        let mut drawn: Vec<&Symbol> = vec![];
-        for s in &doc.symbols {
-            if (has_effects_to_turn_off(&s.art) || users.includes(&s.art)) && !symbols.copies.contains_key(&s.name) {
-                symbols.copies.insert(s.name.clone(), format!("{}{separator}off", s.name));
-                drawn.push(s);
-            }
+        let mut names = HashSet::new();
+        let drawn: Vec<&Symbol> = doc.symbols.iter().filter(|s| names.insert(s.name.as_str())).collect();
+        let mut left: Vec<&str> = drawn.iter().filter(|s| has_effects_to_turn_off(&s.art)).map(|s| s.name.as_str()).collect();
+        if left.is_empty() {
+            return Self::default();
         }
-        if drawn.is_empty() {
-            return symbols;
+        // The symbols that show each one.
+        let mut users: HashMap<&str, Vec<&str>> = HashMap::new();
+        for s in &drawn {
+            s.art.walk(&mut |n| shown_symbols(n).for_each(|name| users.entry(name).or_default().push(&s.name)));
         }
-        symbols.bases = doc.variant_bases();
+        let separator = free_separator(doc);
+        let mut symbols = Self { copies: HashMap::new(), bases: doc.variant_bases() };
+        while let Some(name) = left.pop() {
+            symbols.copies.insert(name.to_owned(), format!("{name}{separator}off"));
+            left.extend(users.remove(name).into_iter().flatten().filter(|user| !symbols.copies.contains_key(*user)));
+        }
         let made: Vec<(String, Symbol)> = drawn
             .into_iter()
             .filter_map(|s| {
@@ -1711,31 +1714,54 @@ impl SymbolsTurnedOff {
         symbols
     }
 
-    /// The symbols with a copy that `n` itself shows, as an instance or in its type, each with the name of the copy.
-    fn shown_by<'a>(&'a self, n: &'a Node) -> impl Iterator<Item = (&'a String, &'a String)> {
-        let instance = if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { Some(symbol.as_str()) } else { None };
-        instance.into_iter().chain(vectorcraft_render::effects::inline_symbols(n)).filter_map(move |name| self.copies.get_key_value(name))
-    }
-
     /// Whether `n`, an object in it or a symbol that they show has something that [`Self::turned_off`] turns off.
     fn effects_to_turn_off(&self, n: &Node) -> bool {
+        let shows_one = |c: &Node| shown_symbols(c).any(|name| self.copies.contains_key(name));
         has_effects_to_turn_off(n)
             || !self.copies.is_empty()
-                && n.try_walk(&mut |c| if self.shown_by(c).next().is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
+                && n.try_walk(&mut |c| if shows_one(c) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
     }
 
     /// [`with_effects_off`] of `n`, with the copies in place of the symbols that it shows.
     fn turned_off(&self, n: &Node) -> Node {
         let mut off = with_effects_off(n);
-        let mut shown = BTreeMap::new();
-        off.walk(&mut |c| shown.extend(self.shown_by(c).map(|(from, to)| (from.clone(), to.clone()))));
-        for (from, to) in shown {
-            if let Some(renamed) = vectorcraft_render::effects::with_symbol_renamed(&off, &from, &to, Some(&self.bases)) {
-                off = renamed;
-            }
+        if !self.copies.is_empty() {
+            self.show_copies(&mut off);
         }
         off
     }
+
+    /// Puts the copies in place of the symbols that `n` and the objects in it show. An instance without a name takes the
+    /// one that a Template Repeater finds its area by.
+    fn show_copies(&self, n: &mut Node) {
+        match &mut n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => {
+                if let Some(copy) = self.copies.get(symbol.as_str()) {
+                    if n.name.as_deref().is_none_or(str::is_empty) {
+                        n.name = Some(self.bases.get(symbol.as_str()).unwrap_or(symbol).clone());
+                    }
+                    symbol.clone_from(copy);
+                }
+            }
+            NodeKind::Text(t) => {
+                for graphic in t.runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
+                    if let Some(copy) = self.copies.get(&graphic.symbol) {
+                        graphic.symbol.clone_from(copy);
+                    }
+                }
+            }
+            _ => {}
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            self.show_copies(Arc::make_mut(c));
+        }
+    }
+}
+
+/// The symbols that `n` itself shows, as an instance or in its type.
+fn shown_symbols(n: &Node) -> impl Iterator<Item = &str> {
+    let instance = if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { Some(symbol.as_str()) } else { None };
+    instance.into_iter().chain(vectorcraft_render::effects::inline_symbols(n))
 }
 
 /// Whether `n` or an object in it has something that [`with_effects_off`] turns off or takes away. The symbols that they
@@ -3947,7 +3973,8 @@ mod placement_tests {
 
     /// An instance of a symbol with an effect, and type that shows one inline, show a copy of the symbol without the effect
     /// when their effects are turned off, also where another symbol shows it. The copy has the 9-slice guides of the
-    /// symbol, and the instance keeps its bounds. A symbol without effects has no copy.
+    /// symbol, and the instance keeps its bounds. A symbol without effects has no copy, also when a later one with the same
+    /// name has effects.
     #[test]
     fn turning_effects_off_gives_symbols_copies_without_them() {
         let instance = |symbol: &str| Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::scale(2.0) });
@@ -3955,14 +3982,15 @@ mod placement_tests {
         let plain = art.clone();
         art.appearance.effects = vec![Effect { id: "stylize.feather".into(), params: serde_json::json!({}), visible: true }];
         let mut doc = Document::new(100.0, 100.0);
-        for (name, art) in [("Marked", art), ("Outer", Node::group(NodeId(901), vec![Arc::new(instance("Marked"))])), ("Plain", plain)] {
+        let outer = Node::group(NodeId(901), vec![Arc::new(instance("Marked"))]);
+        for (name, art) in [("Marked", art.clone()), ("Outer", outer), ("Plain", plain), ("Plain", art)] {
             doc.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
         }
         doc.set_symbol_nine_slice("Marked", Some(SymbolNineSlice::default()));
         let mut with_copies = Cow::Borrowed(&doc);
         let symbols = SymbolsTurnedOff::add_to(&mut with_copies);
         let [.., marked, outer] = with_copies.symbols.as_slice() else { panic!("{} symbols", with_copies.symbols.len()) };
-        assert_eq!(with_copies.symbols.len(), 5, "no copy of the symbol without effects");
+        assert_eq!(with_copies.symbols.len(), 6, "no copy of the symbol without effects");
         assert_eq!(marked.art.appearance.effects.iter().map(|fx| fx.visible).collect::<Vec<_>>(), [false]);
         assert_eq!(with_copies.symbol_nine_slice(&marked.name), Some(SymbolNineSlice::default()));
         let shown = |n: &Node| match &n.kind {
@@ -3985,6 +4013,23 @@ mod placement_tests {
             text.runs = vec![TextRun::inline(InlineArt::new(name), CharStyle::default())];
             let text = Node::new(NodeId(6), NodeKind::Text(Box::new(text)));
             assert_eq!((shown(&symbols.turned_off(&text)).as_str(), symbols.effects_to_turn_off(&text)), (want, want != name), "type with {name}");
+        }
+    }
+
+    /// An instance that shows a copy of its symbol keeps the name by which a Template Repeater finds its area: its own, or
+    /// that of its symbol, or that of the base of a variant.
+    #[test]
+    fn an_instance_of_a_symbol_copy_keeps_the_name_that_finds_its_template_area() {
+        let copies = ["Base", "Variant"].map(|name| (name.to_string(), format!("{name} off"))).into();
+        let symbols = SymbolsTurnedOff { copies, bases: [("Variant".to_string(), "Base".to_string())].into() };
+        for (symbol, own, want) in
+            [("Base", None, Some("Base")), ("Variant", None, Some("Base")), ("Variant", Some("Mine"), Some("Mine")), ("Plain", None, None)]
+        {
+            let mut n = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+            n.name = own.map(str::to_string);
+            let repeat = Node::new(NodeId(2), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(n)], 0.0, 0.0)));
+            let off = symbols.turned_off(&repeat);
+            assert_eq!(off.children().unwrap()[0].name.as_deref(), want, "{symbol}, named {own:?}");
         }
     }
 
