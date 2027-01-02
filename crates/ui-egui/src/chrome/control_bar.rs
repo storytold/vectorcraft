@@ -72,7 +72,8 @@ pub(crate) mod rank {
     pub const GROUP: u8 = 16;
     /// The object's Width, Height and aspect ratio lock.
     pub const SIZE: u8 = 17;
-    /// The Envelope mode buttons keep the way back to editing the envelope or its contents.
+    /// The Envelope mode buttons keep the way back to editing the envelope or its contents, and the Transform Each switch
+    /// keeps the way back to transforming the selection as one.
     pub const EDIT_MODE: u8 = 18;
 }
 
@@ -561,13 +562,14 @@ fn isolation_button(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// The Control bar's Transform Each switch (`object.transformEachByKey`), shown while a key object is set that the
-/// transform drags can measure by ([`VectorcraftApp::key_object_box`]). It looks pressed while it is on.
+/// transform drags can measure by ([`VectorcraftApp::key_object_box`]). It looks pressed while it is on. The Transform
+/// panel and the Properties panel have it as a check box ([`crate::panels::transform::transform_each_check`]).
 fn transform_each_switch(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.key_object_box().is_none() {
         return;
     }
     let on = app.session.prefs.transform_key_object_each;
-    group(ui, rank::GROUP, |ui| {
+    group(ui, rank::EDIT_MODE, |ui| {
         IconButton::command(IconId::new("dc-transform-each"), TRANSFORM_EACH_BY_KEY).label(tl!("Transform Each")).selected(on).show(ui);
     });
 }
