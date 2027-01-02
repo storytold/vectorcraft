@@ -4177,7 +4177,10 @@ PDF files take the Save PDF dialog's options: `preset`, `standard`, `compatibili
 documents every field). `document.exportPdf` and `export` (format `pdf`, the options in `options`) return `warnings`:
 features approximated or left out, then options accepted but not applied yet. An image whose pixel data can't be
 decoded (a PNG cut short) is left out of the pages, and `warnings` holds the note "an image couldn't be decoded and
-is missing from the picture" once, as raster exports give it; `.ai` saves and `file.print` do the same. A standard with a
+is missing from the picture" once, as raster exports give it; `.ai` saves and `file.print` do the same. Where a size limit
+makes the image of a raster effect coarser than asked for, the `warnings` of PDF, SVG and metafile exports and of `file.print`
+name the object by its id, its name in parentheses and, for an object of a placed file, the file's name in brackets, as in
+`raster effects on object 7 (Logo) [map.ai]: requested 300.0 ppi, achieved 72.0 ppi due to the 64 million pixel cap`. A standard with a
 PDF version it doesn't allow is refused (PDF/A-2b at 1.3 or 2.0, PDF/X-4 above 1.6, PDF/X-1a and PDF/X-3 above 1.4);
 choosing a standard without giving `compatibility` sets its version (PDF 1.3 for PDF/X-1a and PDF/X-3).
 A `security` password encrypts the file (RC4 40-bit at PDF 1.3, RC4 128-bit at 1.4–1.5, AES-128 at 1.6, AES-256 at

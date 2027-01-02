@@ -1430,7 +1430,8 @@ fn note_undecoded(lost: &LostImages, art: &Document, printed: &ArtWarnings, loss
 
 /// The warnings of a print job about the images of raster effects that a size limit made coarser than
 /// they were asked for ([`LostImages::resolution_warnings`]). Staged images can be drawn into other
-/// images, so they count where the source uses them. The others count where the prepared art uses them.
+/// images, so they count where the source uses them. The others count where the prepared art uses them. An
+/// object that does not draw in the symbol or pattern it is in, such as one at 0% opacity, does not count.
 fn printed_resolution_warnings(
     lost: &LostImages,
     source: &Document,
@@ -1443,17 +1444,22 @@ fn printed_resolution_warnings(
     if areas.is_empty() {
         return vec![];
     }
-    let (before, after) = (std::cell::OnceCell::new(), std::cell::OnceCell::new());
-    lost.resolution_warnings(source, objects, |staged, key| {
-        let (art, used) = if staged { (source, &before) } else { (prepared, &after) };
-        let used = used.get_or_init(|| {
-            let scoped = vectorcraft_brush::with_placed_brushes(art);
-            let mounted = scoped.with_placed_art();
-            let art = mounted.without_template_layers();
-            let shown = super::fileio::shown_art(&art, &shown_areas(areas, bitmap), super::fileio::HiddenArtwork::Omitted);
-            super::fileio::drawn_definitions(&shown).0
-        });
-        used.contains(key)
+    let shown = |art: &Document| {
+        let scoped = vectorcraft_brush::with_placed_brushes(art);
+        let mounted = scoped.with_placed_art();
+        let art = mounted.without_template_layers();
+        super::fileio::shown_art(&art, &shown_areas(areas, bitmap), super::fileio::HiddenArtwork::Omitted)
+    };
+    let (before, used_before, used_after) = (std::cell::OnceCell::new(), std::cell::OnceCell::new(), std::cell::OnceCell::new());
+    let art_before = || before.get_or_init(|| shown(source));
+    let undrawn = super::fileio::UndrawnInDefinitions::default();
+    lost.resolution_warnings(source, objects, |staged, key, id| {
+        let used = if staged {
+            used_before.get_or_init(|| super::fileio::drawn_definitions(art_before()).0)
+        } else {
+            used_after.get_or_init(|| super::fileio::drawn_definitions(&shown(prepared)).0)
+        };
+        used.contains(key) && undrawn.draws(art_before(), key, id)
     })
 }
 
