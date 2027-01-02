@@ -273,7 +273,8 @@ impl<'a, T: Copy> ReadyFiles<'a, T> {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use vectorcraft_testkit::TempDir;
 
