@@ -204,7 +204,7 @@ fn check_fields(cmd: &str, ty: &str, params: &Value, more: &[&str]) -> Result<()
     keys.extend(["name", "type"]);
     check_option_keys(cmd, "params.", given, &keys, &why, &field_trees())?;
     match given.get("type").filter(|other| !other.is_null() && other.as_str() != Some(ty)) {
-        Some(other) => Err(bad(cmd, format!("`params.type` is {other}, but the brush is a {ty} brush, and a brush keeps its type"))),
+        Some(other) => Err(bad(cmd, format!("`params.type` is {other}, but the type of the brush is {ty}, and a brush keeps its type"))),
         None => Ok(()),
     }
 }

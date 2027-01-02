@@ -335,6 +335,33 @@ fn a_shadow_or_glow_mode_that_is_no_blend_mode_is_refused() {
     }
 }
 
+/// `effect.apply` and `appearance.addEffect` read a null `effect` as left out: `id` then names the effect, and the
+/// selected object gets it, in a new call and in a saved step. An `effect` that is not a string is refused and changes
+/// nothing.
+#[test]
+fn a_null_effect_leaves_the_name_of_the_effect_to_id() {
+    for cmd in ["effect.apply", "appearance.addEffect"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+        let effects = |s: &Session| {
+            let doc = &s.active().unwrap().doc;
+            doc.layers[0].children().unwrap()[0].appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>()
+        };
+        let steps = s.active().unwrap().history.undo.len();
+        let e = s.execute(cmd, &json!({"effect": 5, "id": "stylize.dropShadow"})).unwrap_err().to_string();
+        assert!(e.contains("`effect` must be a string"), "{cmd}: {e}");
+        assert_eq!((effects(&s), s.active().unwrap().history.undo.len()), (vec![], steps), "{cmd}");
+
+        let params = json!({"effect": null, "id": "stylize.dropShadow"});
+        s.execute(cmd, &params).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        assert_eq!(effects(&s), ["stylize.dropShadow"], "{cmd}");
+        s.replay(cmd, &params).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        assert_eq!(effects(&s), ["stylize.dropShadow"; 2], "{cmd}");
+        assert_eq!(s.active().unwrap().history.undo.len(), steps + 2, "{cmd}");
+    }
+}
+
 /// What a command adds to its own journal entry passes the check, so a recorded journal can be
 /// sent back through the control channel or MCP.
 #[test]

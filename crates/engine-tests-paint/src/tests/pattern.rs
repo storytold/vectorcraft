@@ -550,6 +550,7 @@ fn place_art_is_refused_without_changing_anything() {
         ("x not a number", json!({"name": "Dots", "x": "100"}), "`x` must be a number"),
         ("y not a number", json!({"name": "Dots", "y": true}), "`y` must be a number"),
         ("no art", json!({"name": "Empty"}), "no artwork"),
+        ("x off the drawing area", json!({"name": "Dots", "x": 20_000}), crate::OFF_DRAWING_AREA_ERR),
     ] {
         let err = s.execute("pattern.placeArt", &p).unwrap_err();
         assert!(err.to_string().contains(why), "{case}: {err}");

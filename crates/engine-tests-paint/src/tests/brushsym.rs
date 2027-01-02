@@ -564,6 +564,58 @@ fn an_unknown_field_of_a_brush_is_refused() {
     assert_eq!(s.execute("brush.get", &json!({"name": "Nib"})).unwrap()["size"], json!(7.0));
 }
 
+/// Params of a brush that the command cannot apply are refused, and the error names the parameter to use: a name that is
+/// not the brush's, another type, a value that is not an object, and the art or swatch of a tile beside another choice for
+/// the tile. Nothing changes. A saved step with one of them plays without it.
+#[test]
+fn params_of_a_brush_that_have_no_effect_are_refused() {
+    let mut s = session();
+    let r = rect(&mut s, 10.0, 20.0, 40.0, 8.0);
+    let art = art_json(&mut s, r);
+    let state = |s: &Session| (s.doc().unwrap().doc.clone(), undo_steps(s));
+    let before = state(&s);
+    for (command, call, why) in [
+        ("brush.options", json!({"name": "Arrow", "params": {"name": "Dart"}}), "`params.name` does not set the name of a brush; use `newName`"),
+        (
+            "brush.options",
+            json!({"name": "Arrow", "newName": "Dart", "params": {"name": "Spear"}}),
+            "`params.name` does not set the name of a brush; use `newName`",
+        ),
+        ("brush.options", json!({"name": "Arrow", "params": {"type": "scatter"}}), "`params.type` is \"scatter\", but the type of the brush is art"),
+        ("brush.options", json!({"name": "Arrow", "params": [50]}), "`params` must be an object"),
+        (
+            "brush.options",
+            json!({"name": "Chain", "params": {"side_tile": "original", "side": art}}),
+            "`params.side` has no effect beside `params.side_tile`",
+        ),
+        (
+            "brush.options",
+            json!({"name": "Chain", "params": {"side_tile": "original", "side_swatch": "Dots"}}),
+            "`params.side_swatch` has no effect beside `params.side_tile`",
+        ),
+        (
+            "brush.new",
+            json!({"type": "calligraphic", "params": {"name": "Nib", "size": 8}}),
+            "`params.name` does not set the name of a brush; use `name`",
+        ),
+        ("brush.new", json!({"type": "calligraphic", "name": "Nib", "params": {"type": "bristle"}}), "`params.type` is \"bristle\""),
+        ("brush.new", json!({"type": "calligraphic", "name": "Nib", "params": "size"}), "`params` must be an object"),
+    ] {
+        let e = s.execute(command, &call).unwrap_err();
+        assert!(matches!(e, EngineError::BadParams { .. }), "{command} {call}: {e}");
+        assert!(e.to_string().contains(why), "{command} {call}: {e}");
+        assert_eq!(state(&s), before, "{command} {call}");
+    }
+    let named = |s: &mut Session, name: &str| s.execute("brush.get", &json!({ "name": name }));
+    s.replay("brush.options", &json!({"name": "Arrow", "params": {"name": "Dart", "type": "scatter", "width": 60}})).unwrap();
+    let arrow = named(&mut s, "Arrow").unwrap();
+    assert_eq!((&arrow["width"], &arrow["type"]), (&json!(60.0), &json!("art")));
+    named(&mut s, "Dart").unwrap_err();
+    // The new name may stand in both places, and a null is a value left out.
+    s.execute("brush.options", &json!({"name": "Arrow", "newName": "Dart", "params": {"name": "Dart", "type": null, "width": 70}})).unwrap();
+    assert_eq!(named(&mut s, "Dart").unwrap()["width"], json!(70.0));
+}
+
 /// Expanding a brush stroke whose art stops at the limit of a stroke says so, and expanding one that is
 /// made whole does not.
 #[test]

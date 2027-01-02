@@ -3179,6 +3179,50 @@ fn confined_preserve_editing_svg_refuses_a_brush_library_entry_it_cannot_read() 
     }
 }
 
+/// A confined caller's files that carry the native document are written with a stored brush of a type this version does not
+/// know, and keep it as it is. They are refused when a text in the brush is a path outside the read roots, at any depth and
+/// under any field name.
+#[test]
+fn a_confined_document_with_a_brush_of_an_unknown_type_is_written_unless_it_names_a_hidden_file() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let (home, away) = (Folder::new("unknown-brush-home"), Folder::new("unknown-brush-away"));
+    let (inside, outside) = (home.file("photo.png"), away.file("photo.png"));
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
+    let mut serialize = |brush: &Value, params: &Value| {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.unknown.insert(vectorcraft_brush::DOC_KEY.into(), json!([brush]));
+        confine(roots.as_ref(), || s.execute("document.serialize", params))
+    };
+    let linked = |path: &str| json!({"name": "Blob", "type": "blob", "art": {"children": [{"kind": {"link": {"path": path}}}]}});
+    let formats = [json!({"format": "vectorcraft"}), json!({"format": "svg", "preserveEditing": true})];
+    for brush in [json!({"name": "Blob", "type": "blob", "size": 9, "tip": "soft", "angles": [0, 45]}), linked(&inside)] {
+        for params in &formats {
+            serialize(&brush, params).unwrap_or_else(|e| panic!("{params} {brush}: {e}"));
+        }
+        let native = serialize(&brush, &formats[0]).unwrap();
+        let bytes = vectorcraft_format::base64_decode(native["dataBase64"].as_str().unwrap()).unwrap();
+        let carried = carried_document("vectorcraft", &bytes);
+        assert_eq!(carried.unknown.get(vectorcraft_brush::DOC_KEY), Some(&json!([brush])));
+    }
+    for brush in [
+        linked(&outside),
+        json!({"name": "Blob", "type": "blob", "tips": [{"relative": "../../elsewhere/photo.png"}]}),
+        json!({"name": "Blob", "type": "blob", "texture": outside}),
+        json!({"name": "Blob", "type": "blob", "files": {(outside.as_str()): 1}}),
+        // A brush of a known type that does not read as one.
+        json!({"name": "Blob", "type": "calligraphic", "size": [[]]}),
+        json!({"type": "blob"}),
+    ] {
+        for params in &formats {
+            let e = serialize(&brush, params).unwrap_err().to_string();
+            assert!(e.contains("a linked image file is outside the read roots"), "{params} {brush}: {e}");
+        }
+    }
+}
+
 /// A confined caller's SVG and SVGZ with Preserve Editing Capabilities carry a native document
 /// without the Export for Screens folder when it is outside the read roots, with the other export
 /// settings and the art; the open document keeps the folder. A folder inside the roots, and any

@@ -2181,6 +2181,81 @@ fn objects_centered_past_the_largest_coordinate_go_where_they_fit() {
     }
 }
 
+/// Each command that puts a copy, an instance or a file's art at a place refuses a place completely off the drawing area,
+/// with the error of a move, and leaves the document as it was. A saved step with that place plays in one undo step.
+#[test]
+fn a_place_off_the_drawing_area_is_refused_by_every_placing_command() {
+    let mut s = session();
+    let source_rect = rect(&mut s, 0.0, 0.0, 40.0, 20.0);
+    new_doc(&mut s);
+    let r = rect(&mut s, 0.0, 0.0, 40.0, 20.0);
+    copy(&mut s, &[r]);
+    s.execute("symbol.addFromLibrary", &json!({"library": "basic shapes", "name": "Square"})).unwrap();
+    let (source, own) = (s.documents()[0].uid, s.doc().unwrap().uid);
+    let svg = vectorcraft_format::base64_encode(br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><path d="M0 0H40V20H0Z"/></svg>"#);
+    let calls = |x: f64| {
+        [
+            ("edit.paste", json!({"center": [x, 100]})),
+            ("edit.paste", json!({"dx": x, "dy": 10})),
+            ("edit.pasteWithoutFormatting", json!({"center": [x, 100]})),
+            ("edit.duplicate", json!({"dx": x})),
+            ("edit.dropSelection", json!({"sourceDocument": source, "ids": [source_rect.0], "grab": [5, 5], "at": [x, 50]})),
+            ("symbol.duplicateLinked", json!({"ids": [r.0], "dx": x})),
+            ("symbol.place", json!({"name": "Square", "x": x, "y": 100})),
+            ("symbol.placeFromDocument", json!({"sourceDocument": own, "name": "Square", "x": x})),
+            ("symbol.addFromLibrary", json!({"library": "basic shapes", "name": "Square", "place": true, "x": x})),
+            ("brush.placeArt", json!({"name": "Arrow", "x": x})),
+            ("file.place", json!({"name": "box.svg", "dataBase64": svg, "at": [x, 100]})),
+            ("file.place", json!({"name": "box.svg", "dataBase64": svg, "rect": [x, 100, 40, 20]})),
+        ]
+    };
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    for ((command, far), (_, near)) in calls(20_000.0).into_iter().zip(calls(60.0)) {
+        sel(&mut s, &[r]);
+        let before = (s.doc().unwrap().doc.clone(), steps(&s));
+        let refused = s.execute(command, &far).unwrap_err().to_string();
+        assert!(refused.contains(crate::OFF_DRAWING_AREA_ERR), "{command} {far}: {refused}");
+        assert_eq!((&s.doc().unwrap().doc, steps(&s)), (&before.0, before.1), "{command} {far}");
+
+        s.replay(command, &far).unwrap_or_else(|e| panic!("{command} {far}: {e}"));
+        assert_eq!(steps(&s), before.1 + 1, "{command} {far}");
+        let placed = doc(&s).bounds_of(&s.doc().unwrap().selection.objects, false).unwrap();
+        assert!(placed.x0 > doc(&s).drawing_area().x1, "{command} {far}: {placed:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+
+        sel(&mut s, &[r]);
+        s.execute(command, &near).unwrap_or_else(|e| panic!("{command} {near}: {e}"));
+        assert_eq!(steps(&s), before.1 + 1, "{command} {near}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+/// An object that a paste leaves partly on the drawing area is pasted. One that was off the drawing area when it was
+/// copied or duplicated can go back there in its own document, and Paste in Place refuses it in another document.
+#[test]
+fn objects_at_the_edge_and_from_off_the_drawing_area_keep_their_place() {
+    let mut s = session();
+    let r = rect(&mut s, 0.0, 0.0, 40.0, 20.0);
+    copy(&mut s, &[r]);
+    let edge = doc(&s).drawing_area().x1;
+    let pasted = ids_of(&s.execute("edit.paste", &json!({"center": [edge + 10.0, 100]})).unwrap());
+    assert!((doc(&s).bounds_of(&pasted, false).unwrap().x0 - (edge - 10.0)).abs() < 1e-6);
+
+    let off = rect(&mut s, 20_000.0, 0.0, 40.0, 20.0);
+    copy(&mut s, &[off]);
+    for command in ["edit.pasteInPlace", "edit.duplicate"] {
+        sel(&mut s, &[off]);
+        let ids = ids_of(&s.execute(command, &json!({})).unwrap_or_else(|e| panic!("{command}: {e}")));
+        assert!((doc(&s).bounds_of(&ids, false).unwrap().x0 - 20_000.0).abs() < 1e-6, "{command}");
+    }
+    new_doc(&mut s);
+    let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let refused = s.execute("edit.pasteInPlace", &json!({})).unwrap_err().to_string();
+    assert!(refused.contains(crate::OFF_DRAWING_AREA_ERR), "{refused}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+}
+
 /// Objects wider than the canvas, copied from an infinite canvas, fit nowhere on it. Their paste is refused, and the
 /// document stays as it was.
 #[test]

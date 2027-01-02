@@ -469,7 +469,7 @@ fn artboard_fit_to_art_records_nothing_when_it_already_fits() {
 }
 
 /// `edit.paste {artboardsAt}` centers the copied artboards on the point as they lay. A value that is
-/// not a point is an error.
+/// not a point is an error, and so is a point that puts an artboard outside the drawing area, which a saved step plays.
 #[test]
 fn paste_centers_copied_artboards_on_artboards_at() {
     let mut s = session();
@@ -479,7 +479,14 @@ fn paste_centers_copied_artboards_on_artboards_at() {
     for bad in [json!("here"), json!([1]), json!(["1", "2"]), json!([1, 2, 3]), json!(null)] {
         assert!(s.execute("edit.paste", &json!({"artboardsAt": bad})).is_err(), "{bad}");
     }
+    let (off, before) = (json!({"artboardsAt": [20_000, 0]}), s.doc().unwrap().doc.clone());
+    let refused = s.execute("edit.paste", &off).unwrap_err().to_string();
+    assert!(refused.contains(crate::ARTBOARD_OFF_DRAWING_AREA_ERR), "{refused}");
+    assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    s.replay("edit.paste", &off).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 4);
+    s.execute("edit.undo", &json!({})).unwrap();
     let r = s.execute("edit.paste", &json!({"artboardsAt": [5000.0, 7000.0]})).unwrap();
     assert_eq!(r["artboards"], json!([2, 3]));
     let d = &s.doc().unwrap().doc;

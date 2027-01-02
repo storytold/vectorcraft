@@ -1950,6 +1950,18 @@ fn an_svg_placed_with_crop_is_framed_by_its_viewbox() {
         let r = place(&mut s, "glyph.svg", svg, extra);
         assert!(near(path_bounds(&s, &r["ids"][0]), Rect::new(120.0, 100.0, 280.0, 300.0)), "{r}");
     }
+    // A saved step reads a null as left out. A new call refuses it and places nothing.
+    for key in ["cropTo", "crop"] {
+        let mut s = session();
+        let mut step = file("glyph.svg", svg);
+        step["rect"] = json!([100, 100, 200, 200]);
+        step[key] = Value::Null;
+        let e = s.execute("file.place", &step).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{key}` must be a string")), "{e}");
+        assert!(top_children(&s).is_empty(), "{key}");
+        let r = s.replay("file.place", &step).unwrap();
+        assert!(near(path_bounds(&s, &r["ids"][0]), Rect::new(120.0, 100.0, 280.0, 300.0)), "{key}: {r}");
+    }
 }
 
 /// An SVG whose top-level group is clipped is placed as one clip group: the clip is kept, and its
