@@ -40,7 +40,7 @@ pub fn glyph_art(document: &[u8], gid: u32, upem: f64, fill: Color, stroke: Opti
 fn glyph_art_with(document: &[u8], gid: u32, upem: f64, fill: Color, stroke: Option<Color>, reduce: bool) -> Option<(Node, bool)> {
     // The SVGZ budget left is the glyph's cap.
     let unpacked = AtomicU64::new(crate::MAX_SVGZ.saturating_sub(MAX_SVG_GLYPH_BYTES));
-    let text = crate::text_within(document, &unpacked).ok()?;
+    let text = crate::text_within(document, &unpacked).ok()?.text;
     if text.len() as u64 > MAX_SVG_GLYPH_BYTES {
         return None;
     }

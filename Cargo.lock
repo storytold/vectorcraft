@@ -10016,6 +10016,7 @@ dependencies = [
  "craft-svg",
  "craft-xml",
  "data-url",
+ "encoding_rs",
  "flate2",
  "image",
  "kurbo",

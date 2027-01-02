@@ -1394,16 +1394,18 @@ fn nothing_left(cmd: &str, warnings: &[String]) -> Option<crate::EngineError> {
 
 fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "clipboard.importSvg";
-    let svg = match (str_param(p, "svg"), str_param(p, "dataBase64")) {
-        (Some(svg), _) => std::borrow::Cow::Borrowed(svg),
+    let (svg, unread) = match (str_param(p, "svg"), str_param(p, "dataBase64")) {
+        (Some(svg), _) => (std::borrow::Cow::Borrowed(svg), None),
         (None, Some(b64)) => {
             let bytes = vectorcraft_format::base64_decode(b64).ok_or_else(|| bad(C, "bad base64"))?;
-            vectorcraft_svg::text_of(&bytes).map_err(|e| bad(C, e.to_string()))?.into_owned().into()
+            let read = vectorcraft_svg::read_text(vectorcraft_doc::source::Source::Borrowed(&bytes)).map_err(|e| bad(C, e.to_string()))?;
+            (read.text.into_owned().into(), read.warning)
         }
         (None, None) => return Err(bad(C, "give svg, or dataBase64 of an SVG or SVGZ file")),
     };
     let fonts = super::fonts::generation();
     let (mut src, mut warnings) = super::fileio::import_svg(&svg, None).map_err(|e| bad(C, e.to_string()))?;
+    warnings.extend(unread.filter(|warning| !warnings.contains(warning)));
     super::place::group_styled_layers(&mut src, false, &mut warnings);
     for note in Clipboard::measure_read(&mut src, fonts) {
         if !warnings.contains(&note) {

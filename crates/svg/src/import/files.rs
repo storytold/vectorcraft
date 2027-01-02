@@ -1193,6 +1193,16 @@ impl Files {
         Outcome::shown(Source::Svg(Arc::new(SvgFile { id: svg.id.clone(), text, sources, skipped_links: HashSet::new() })))
     }
 
+    /// Notes `warning` about an SVG image, unless the same one is noted.
+    fn note_change(&self, warning: Option<String>) {
+        if let Some(warning) = warning
+            && let Ok(mut changes) = self.changes.lock()
+            && !changes.contains(&warning)
+        {
+            changes.push(warning);
+        }
+    }
+
     /// The copy that is kept of `text`, the text of SVG image data `bytes`. Past the limit of one chunk on what is
     /// read, of which `read` bytes are and one chunk may have `limit`, or on what SVGZ data unpacks to, it needs the
     /// memory for the copy, past the limit of all the chunks too.
@@ -1211,8 +1221,8 @@ impl Files {
     fn source(&mut self, file: &str, bytes: Vec<u8>, link: LinkInfo, before: u64, credit: Option<&FileCredit>) -> Result<Option<Source>, TooLarge> {
         let Some(format) = image_format(&bytes) else {
             // Unpacked once, here, within what the SVGZ images may unpack to.
-            let text = match crate::text_within(&bytes, &self.unpacked) {
-                Ok(text) => text,
+            let crate::SvgText { text, warning } = match crate::text_within(&bytes, &self.unpacked) {
+                Ok(read) => read,
                 Err(SvgError::NoMemory) => return Err(TooLarge),
                 Err(_) => return Ok(None),
             };
@@ -1224,6 +1234,7 @@ impl Files {
                 chunks::add_unpacked(&text);
             }
             let text = self.kept_text(&bytes, &text, before.saturating_add(text.len() as u64), MAX_NESTED_SVG_TEXT).map_err(|_| TooLarge)?;
+            self.note_change(warning);
             return Ok(Some(Source::Svg(Arc::new(SvgFile { id: identity(file), text, sources: HashMap::new(), skipped_links: HashSet::new() }))));
         };
         let Some(shown) = shown(Arc::new(bytes), format)? else { return Ok(None) };
@@ -1688,8 +1699,13 @@ impl Files {
     /// noted.
     fn svg_text(&self, bytes: &[u8]) -> Decoded {
         let read = self.data_bytes.load(Ordering::Relaxed);
-        match crate::text_within(bytes, &self.unpacked).and_then(|text| self.kept_text(bytes, &text, read, MAX_DATA_URL_BYTES)) {
-            Ok(text) => Decoded::Svg(text),
+        let kept =
+            crate::text_within(bytes, &self.unpacked).and_then(|svg| Ok((self.kept_text(bytes, &svg.text, read, MAX_DATA_URL_BYTES)?, svg.warning)));
+        match kept {
+            Ok((text, warning)) => {
+                self.note_change(warning);
+                Decoded::Svg(text)
+            }
             Err(e) => {
                 let why = match e {
                     SvgError::TooBig(_) => &self.too_big,

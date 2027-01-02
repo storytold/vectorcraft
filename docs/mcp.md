@@ -3861,7 +3861,10 @@ An import has limits of its own: 999,999 elements, 2,000,000 objects, 64 MB of c
 images, 256 MB of filters copied into the objects' effects, and 512 MB each for the text of its SVG images, for its data URLs and for what its SVGZ images unpack to. They hold for each chunk:
 64 MB of the SVG's text or 999,999 start and end tags in it, whichever gives the higher limit. SVG files linked by `<image>` or `<use>`,
 and the files that a linked SVG image shows, count once toward that length. Files linked by `<image>` are read only
-once the SVG's own elements and styles fit the limits without them. An SVGZ file may unpack to 512 MB
+once the SVG's own elements and styles fit the limits without them. An SVG file, packed or not, is read in UTF-8, in
+UTF-16 after a byte order mark, or in the encoding that its XML declaration names, such as ISO 8859-1, windows-1251, KOI8-R or
+Shift_JIS. An encoding name that isn't read is an error that gives the name, unless the file is valid UTF-8. A
+byte that is no character of the encoding is read as U+FFFD, with a warning. An SVGZ file may unpack to 512 MB
 for each 4 MB of it. SVGZ images can unpack to 512 MB for
 each chunk, together. The text that linked SVGZ files unpack to does not raise that limit. Each 4 MB of their bytes, or part of
 it, past the first 4 MB raises it by 512 MB. In the web app the limits hold for the whole file, with 500,000 elements and objects. The style

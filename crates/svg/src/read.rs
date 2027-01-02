@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::io::{self, BufRead, Read};
 
 use craft_svg::svgz;
+use encoding_rs::{CoderResult, Encoding};
 use flate2::bufread::GzDecoder;
 use vectorcraft_doc::cancel;
 use vectorcraft_doc::source::{Chunks, SPARE_MEMORY, Source, SourceError, SourceReader, free_memory};
@@ -32,6 +33,23 @@ pub enum ReadError {
     Svg(#[from] SvgError),
 }
 
+/// The end of the warning about bytes that are not characters of the encoding the file names.
+pub(crate) const REPLACED_BYTES: &str = "has bytes that are not characters of it: each was read as U+FFFD";
+
+/// The text of an SVG file.
+#[derive(Debug)]
+pub struct SvgText<'a> {
+    pub text: Cow<'a, str>,
+    /// What the file holds that is not in the text.
+    pub warning: Option<String>,
+}
+
+impl<'a> From<Cow<'a, str>> for SvgText<'a> {
+    fn from(text: Cow<'a, str>) -> Self {
+        Self { text, warning: None }
+    }
+}
+
 /// The text of the SVG or SVGZ `file`, as [`crate::text_of`] gives it. A file in memory that is UTF-8
 /// and not compressed lends its text.
 ///
@@ -41,7 +59,7 @@ pub enum ReadError {
 ///
 /// This does not call [`Source::finish`]. The caller does that, even after an error, to find out if
 /// the file on disk changed.
-pub fn read_text(file: Source<'_>) -> Result<Cow<'_, str>, ReadError> {
+pub fn read_text(file: Source<'_>) -> Result<SvgText<'_>, ReadError> {
     text_up_to(file, room_of(file.len()))
 }
 
@@ -51,14 +69,14 @@ pub(crate) fn room_of(len: u64) -> Room {
 }
 
 /// [`read_text`], an SVGZ file unpacking within `room`.
-fn text_up_to(file: Source<'_>, room: Room) -> Result<Cow<'_, str>, ReadError> {
+fn text_up_to(file: Source<'_>, room: Room) -> Result<SvgText<'_>, ReadError> {
     if is_svgz(file.head()) {
-        return Ok(Cow::Owned(owned_text(unpacked(file, room, || cancel::check().map_err(SourceError::from))?)?));
+        return Ok(owned_text(unpacked(file, room, || cancel::check().map_err(SourceError::from))?)?);
     }
     match file {
         Source::File(_) => {
             let bytes = file.read_at(0, file.len())?.ok_or(SourceError::Changed)?;
-            Ok(Cow::Owned(owned_text(bytes)?))
+            Ok(owned_text(bytes)?)
         }
         memory => Ok(decoded(memory.head())?),
     }
@@ -70,34 +88,122 @@ fn too_big(most: usize) -> SvgError {
 }
 
 /// The text of the plain bytes of an SVG file. UTF-8 text stays in their buffer.
-pub(crate) fn owned_text(mut bytes: Vec<u8>) -> Result<String, SvgError> {
+pub(crate) fn owned_text(mut bytes: Vec<u8>) -> Result<SvgText<'static>, SvgError> {
     let len = match decoded(&bytes)? {
-        Cow::Owned(text) => return Ok(text),
-        Cow::Borrowed(text) => text.len(),
+        SvgText { text: Cow::Owned(text), warning } => return Ok(SvgText { text: Cow::Owned(text), warning }),
+        SvgText { text: Cow::Borrowed(text), .. } => text.len(),
     };
     // What comes before the text is the byte order mark.
     bytes.drain(..bytes.len() - len);
-    String::from_utf8(bytes).map_err(|_| not_utf8())
+    String::from_utf8(bytes).map(|text| SvgText::from(Cow::Owned(text))).map_err(|_| not_utf8())
 }
 
 /// The text of `bytes`, which aren't compressed, lent where it is UTF-8. Text longer than [`MAX_SVGZ`] is
 /// converted from another encoding only where there is the memory for it.
-pub(crate) fn decoded(bytes: &[u8]) -> Result<Cow<'_, str>, SvgError> {
+pub(crate) fn decoded(bytes: &[u8]) -> Result<SvgText<'_>, SvgError> {
     if bytes.len() as u64 > MAX_SVGZ && is_converted(bytes) {
         room_to_decode(bytes.len() as u64)?;
     }
-    svgz::decode(bytes).map_err(|_| not_utf8())
+    match named(bytes) {
+        Named::Shared => svgz::decode(bytes).map(SvgText::from).map_err(|_| not_utf8()),
+        Named::Latin1 => Ok(encoding_rs::mem::decode_latin1(bytes).into()),
+        Named::Other(encoding) => converted(bytes, encoding),
+        Named::Unknown(name) => std::str::from_utf8(bytes)
+            .map(|text| Cow::Borrowed(text).into())
+            .map_err(|_| SvgError::Parse(format!("the SVG names the encoding {name:?}, which VectorCraft doesn't read"))),
+    }
 }
 
-/// Does [`svgz::decode`] write the text of `bytes` anew? It converts what isn't UTF-8, and all of a file whose
-/// XML declaration, in the first 200 bytes, names ISO 8859-1.
-fn is_converted(bytes: &[u8]) -> bool {
+/// The encoding that the XML declaration of an SVG file names.
+enum Named {
+    /// One that [`svgz::decode`] reads, or none.
+    Shared,
+    /// ISO 8859-1, by a name that [`svgz::decode`] doesn't read.
+    Latin1,
+    /// An encoding of the Encoding Standard, <https://encoding.spec.whatwg.org/#names-and-labels>.
+    Other(&'static Encoding),
+    /// None that is read, with the name as the file writes it.
+    Unknown(String),
+}
+
+/// The names of ISO 8859-1 and ASCII that [`svgz::decode`] reads. ASCII is read as UTF-8. The Encoding Standard
+/// gives windows-1252 for most of them, which has other characters at 0x80 to 0x9F.
+const SHARED_NAMES: [&str; 9] = ["iso-8859-1", "iso8859-1", "iso_8859-1", "latin1", "latin-1", "l1", "ascii", "us-ascii", "ansi_x3.4-1968"];
+
+/// The other names of ISO 8859-1.
+const LATIN1_NAMES: [&str; 6] = ["cp819", "csisolatin1", "ibm819", "iso-ir-100", "iso88591", "iso_8859-1:1987"];
+
+fn named(bytes: &[u8]) -> Named {
+    let Some(name) = declared(bytes) else { return Named::Shared };
+    let is_one_of = |names: &[&str]| names.iter().any(|known| name.eq_ignore_ascii_case(known));
+    if is_one_of(&SHARED_NAMES) {
+        return Named::Shared;
+    }
+    if is_one_of(&LATIN1_NAMES) {
+        return Named::Latin1;
+    }
+    match Encoding::for_label_no_replacement(name.as_bytes()) {
+        // Text in UTF-16 starts with a byte order mark. Without one, the bytes that name it are not UTF-16.
+        Some(encoding) if [encoding_rs::UTF_8, encoding_rs::UTF_16LE, encoding_rs::UTF_16BE].contains(&encoding) => Named::Shared,
+        Some(encoding) => Named::Other(encoding),
+        None => Named::Unknown(name),
+    }
+}
+
+/// The encoding name in the XML declaration, which is in the first 200 bytes, as the file writes it.
+fn declared(bytes: &[u8]) -> Option<String> {
     let start = bytes.get(..200).unwrap_or(bytes);
-    matches!(svgz::decode(start), Ok(Cow::Owned(_))) || std::str::from_utf8(bytes).is_err()
+    if !start.starts_with(b"<?xml") {
+        return None;
+    }
+    let declaration = String::from_utf8_lossy(start.split(|b| *b == b'>').next()?);
+    let at = declaration.to_ascii_lowercase().find("encoding")?;
+    let value = declaration.get(at + "encoding".len()..)?.trim_start().strip_prefix('=')?.trim_start();
+    let value = value.strip_prefix(['"', '\'']).unwrap_or(value);
+    let name = value.split(|c: char| matches!(c, '"' | '\'' | '?') || c.is_whitespace()).next()?;
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
-/// How many times the bytes that aren't UTF-8 their text takes while it is made: it may be twice as long, and it
-/// grows from a buffer as long as the bytes.
+/// Are `bytes` in `encoding` the same text in UTF-8?
+fn is_utf8_too(bytes: &[u8], encoding: &'static Encoding) -> bool {
+    encoding.is_ascii_compatible() && bytes.is_ascii()
+}
+
+/// The text of `bytes`, which are in `encoding`. A byte that is no character of it becomes U+FFFD, with a warning.
+fn converted<'a>(bytes: &'a [u8], encoding: &'static Encoding) -> Result<SvgText<'a>, SvgError> {
+    if is_utf8_too(bytes, encoding) {
+        return std::str::from_utf8(bytes).map(|text| Cow::Borrowed(text).into()).map_err(|_| not_utf8());
+    }
+    let mut decoder = encoding.new_decoder_without_bom_handling();
+    let most = decoder.max_utf8_buffer_length(bytes.len()).ok_or(SvgError::NoMemory)?;
+    let mut text = String::new();
+    text.try_reserve_exact(most).map_err(|_| SvgError::NoMemory)?;
+    let (result, _, is_replaced) = decoder.decode_to_string(bytes, &mut text, true);
+    if result != CoderResult::InputEmpty {
+        return Err(SvgError::NoMemory);
+    }
+    text.shrink_to_fit();
+    let warning = is_replaced.then(|| format!("SVG text in the encoding {} {REPLACED_BYTES}", encoding.name()));
+    Ok(SvgText { text: Cow::Owned(text), warning })
+}
+
+/// Does [`decoded`] write the text of `bytes` anew? It converts what isn't UTF-8, and all of a file whose
+/// XML declaration names ISO 8859-1.
+fn is_converted(bytes: &[u8]) -> bool {
+    match named(bytes) {
+        Named::Shared => {
+            let start = bytes.get(..200).unwrap_or(bytes);
+            matches!(svgz::decode(start), Ok(Cow::Owned(_))) || std::str::from_utf8(bytes).is_err()
+        }
+        Named::Latin1 => true,
+        Named::Other(encoding) => !is_utf8_too(bytes, encoding),
+        Named::Unknown(_) => false,
+    }
+}
+
+/// How many times the bytes that aren't UTF-8 their text takes while it is made. ISO 8859-1 and UTF-16 text may be
+/// twice as long, and it grows from a buffer as long as the bytes. Text in another encoding is made in a buffer for
+/// three bytes from each byte.
 const DECODED_COPIES: u64 = 3;
 
 /// Fails when `len` bytes that aren't UTF-8 don't leave the memory for their text. Where the free memory isn't
@@ -296,21 +402,104 @@ mod tests {
             ("another encoding", b"<svg>\xe9</svg>".into(), None),
         ];
         for (what, bytes, text) in files {
-            let memory = text_of(&bytes);
-            assert_eq!(memory.as_deref().ok(), text, "{what}");
             assert_eq!(svgz::text(&bytes, usize::MAX).ok().as_deref(), text, "{what}, as the shared SVG crate reads it");
-            let told = memory.map(Cow::into_owned).map_err(|e| e.to_string());
-            let read = |file: Source<'_>| read_text(file).map(Cow::into_owned).map_err(|e| e.to_string());
-            let (disk, whole) = on_disk(&bytes, read);
-            assert_eq!(disk, told, "{what}, on disk");
-            assert!(!whole, "{what}: the whole file is held beside its text");
-            assert_eq!(read(Source::Shared(&Arc::new(bytes))), told, "{what}, in memory");
+            assert_eq!(read_everywhere(what, bytes).ok(), text.map(|text| (text.to_owned(), None)), "{what}");
+        }
+    }
+
+    /// The text and the warning of `bytes`, which are the same from disk and from memory.
+    fn read_everywhere(what: &str, bytes: Vec<u8>) -> Result<(String, Option<String>), String> {
+        let read = |file: Source<'_>| read_text(file).map(|read| (read.text.into_owned(), read.warning)).map_err(|e| e.to_string());
+        let told = read(Source::Borrowed(&bytes));
+        let text = text_of(&bytes).map(Cow::into_owned).map_err(|e| e.to_string());
+        assert_eq!(text, told.clone().map(|(text, _)| text), "{what}, its text only");
+        let (disk, whole) = on_disk(&bytes, read);
+        assert_eq!(disk, told, "{what}, on disk");
+        assert!(!whole, "{what}: the whole file is held beside its text");
+        assert_eq!(read(Source::Shared(&Arc::new(bytes))), told, "{what}, in memory");
+        told
+    }
+
+    /// An SVG whose XML declaration holds `declared`, with `art` in it.
+    fn declaring(declared: &str, art: &[u8]) -> Vec<u8> {
+        [format!("<?xml version=\"1.0\" {declared}?><svg>").as_bytes(), art, b"</svg>"].concat()
+    }
+
+    #[test]
+    fn a_file_is_read_in_the_encoding_it_names() {
+        let files: [(&str, &[u8], &str); _] = [
+            ("encoding=\"windows-1250\"", b"\x9c\xe9", "\u{15b}\u{e9}"),
+            ("encoding='windows-1251'", b"\xcf\xf0", "\u{41f}\u{440}"),
+            ("encoding=\"WINDOWS-1252\"", b"\x80\x93", "\u{20ac}\u{201c}"),
+            ("encoding = 'cp1252' standalone='no'", b"\x80", "\u{20ac}"),
+            ("encoding=\"KOI8-R\"", b"\xf0\xd2", "\u{41f}\u{440}"),
+            ("encoding='Shift_JIS'", b"\x83\x65\x83\x58", "\u{30c6}\u{30b9}"),
+            ("encoding=\"ISO-2022-JP\"", b"\x1b$B%F%9\x1b(B", "\u{30c6}\u{30b9}"),
+            // ISO 8859-1 has control characters where windows-1252 has others.
+            ("encoding=\"ISO-8859-1\"", b"\x80\xe9", "\u{80}\u{e9}"),
+            ("encoding=\"CP819\"", b"\x80\xe9", "\u{80}\u{e9}"),
+            // The bytes are UTF-8 too, and the name decides.
+            ("encoding=\"windows-1252\"", "\u{e9}".as_bytes(), "\u{c3}\u{a9}"),
+            ("encoding=\"utf-8\"", "\u{e9}".as_bytes(), "\u{e9}"),
+            ("encoding=\"US-ASCII\"", "\u{e9}".as_bytes(), "\u{e9}"),
+            ("encoding=\"martian-7\"", "\u{e9}".as_bytes(), "\u{e9}"),
+            ("encoding=\"\"", "\u{e9}".as_bytes(), "\u{e9}"),
+        ];
+        for (declared, art, text) in files {
+            let bytes = declaring(declared, art);
+            let whole = String::from_utf8(declaring(declared, text.as_bytes())).unwrap();
+            assert_eq!(read_everywhere(declared, compress_bytes(&bytes)), Ok((whole.clone(), None)), "{declared}, compressed");
+            assert_eq!(read_everywhere(declared, bytes), Ok((whole, None)), "{declared}");
         }
     }
 
     #[test]
+    fn bytes_that_are_no_text_in_the_named_encoding_are_replaced_or_refused() {
+        // windows-1253 has no character for 0xAA, and no Shift_JIS character is 0x83 before "<".
+        for (name, art) in [("windows-1253", b"\xaa"), ("Shift_JIS", b"\x83")] {
+            let declared = format!("encoding=\"{name}\"");
+            let bytes = declaring(&declared, art);
+            let text = String::from_utf8(declaring(&declared, "\u{fffd}".as_bytes())).unwrap();
+            let warning = format!("SVG text in the encoding {name} {REPLACED_BYTES}");
+            assert!(crate::is_loss(&warning));
+            assert_eq!(read_everywhere(name, compress_bytes(&bytes)), Ok((text.clone(), Some(warning.clone()))), "{name}, compressed");
+            assert_eq!(read_everywhere(name, bytes), Ok((text, Some(warning))), "{name}");
+        }
+        for (name, names_it) in [("Martian-7", true), ("UTF-8", false)] {
+            let told = read_everywhere(name, declaring(&format!("encoding='{name}'"), b"\xe9")).unwrap_err();
+            assert_eq!(told.contains("Martian-7"), names_it, "{told}");
+        }
+    }
+
+    /// An image in the SVG gives the warning too, once.
+    #[test]
+    fn an_svg_image_in_another_encoding_is_read() {
+        let image = |art: &[u8]| {
+            let svg = [
+                b"<?xml version='1.0' encoding='windows-1253'?><svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><rect id='".as_slice(),
+                art,
+                b"' width='9' height='9'/></svg>",
+            ]
+            .concat();
+            let hex: String = svg.iter().map(|b| format!("%{b:02x}")).collect();
+            format!("<image width='9' height='9' href='data:image/svg+xml,{hex}'/>")
+        };
+        let replaced = |images: &[&[u8]]| {
+            let images: String = images.iter().map(|art| image(art)).collect();
+            let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'>{images}</svg>");
+            let (_, warnings) = crate::import_with(&svg, &crate::ImportOptions::default()).unwrap();
+            warnings.iter().filter(|w| w.contains(REPLACED_BYTES)).count()
+        };
+        assert_eq!([replaced(&[b"\xe1"]), replaced(&[b"\xaa"]), replaced(&[b"\xaa", b"\xd2"])], [0, 1, 1]);
+    }
+
+    #[test]
     fn plain_text_in_memory_is_lent() {
-        assert!(matches!(read_text(Source::Borrowed(SVG.as_bytes())), Ok(Cow::Borrowed(SVG))));
+        let declared = "<?xml version='1.0' encoding='windows-1251'?><svg/>";
+        for text in [SVG, declared] {
+            let read = read_text(Source::Borrowed(text.as_bytes())).unwrap();
+            assert!(matches!(read, SvgText { text: Cow::Borrowed(lent), warning: None } if lent == text), "{read:?}");
+        }
     }
 
     #[test]
@@ -325,14 +514,14 @@ mod tests {
         let first = member(PART - member(1).len());
         assert_eq!(first.len(), PART - 1, "the next member's first byte is the last of the first part");
         let file = [first, compress_bytes(b"<svg/>")].concat();
-        let text = on_disk(&file, |file| read_text(file).unwrap().into_owned()).0;
+        let text = on_disk(&file, |file| read_text(file).unwrap().text.into_owned()).0;
         assert_eq!((text.len(), text.trim_start()), (spaces.len() + 6, "<svg/>"));
     }
 
     #[test]
     fn a_file_that_unpacks_to_too_much_is_refused() {
         let two = [compress_bytes(&[b' '; 600]), compress_bytes(&[b' '; 400])].concat();
-        let in_room = |room: Room| on_disk(&two, |file| text_up_to(file, room).map(|text| text.len())).0;
+        let in_room = |room: Room| on_disk(&two, |file| text_up_to(file, room).map(|read| read.text.len())).0;
         let up_to = |most: u64| in_room(Room::of(Chunks::default(), most));
         assert_eq!(up_to(1000).unwrap(), 1000);
         assert!(matches!(up_to(999), Err(ReadError::Svg(SvgError::TooBig(_)))));
@@ -362,6 +551,11 @@ mod tests {
         let utf8 = format!("<svg/>{}\u{e9}", " ".repeat(193));
         let texts = [latin.as_bytes(), long.as_bytes(), &utf16, b"<svg>\xe9</svg>", utf8.as_bytes(), b"<svg/>"];
         assert_eq!(texts.map(is_converted), [true, true, true, true, false, false]);
+
+        let named = |name: &str, art: &[u8]| is_converted(&declaring(&format!("encoding='{name}'"), art));
+        let converted = [named("windows-1251", b"\xcf"), named("Shift_JIS", b"\x83\x65"), named("ISO-2022-JP", b""), named("cp819", b"\xe9")];
+        assert_eq!(converted, [true; 4]);
+        assert_eq!([named("windows-1251", b"a"), named("martian-7", b"a")], [false; 2]);
     }
 
     #[test]
@@ -400,7 +594,7 @@ mod tests {
             let token = CancelToken::new();
             let raised = token.clone();
             let sink: ProgressSink = Rc::new(move |_, _, _| raised.cancel());
-            let (read, _) = on_disk(bytes, |file| scope(&token, Some(sink), || read_text(file).map(|text| text.len())));
+            let (read, _) = on_disk(bytes, |file| scope(&token, Some(sink), || read_text(file).map(|read| read.text.len())));
             assert!(matches!(read, Err(ReadError::Source(SourceError::Cancelled))), "{read:?}");
         }
 
@@ -414,7 +608,7 @@ mod tests {
                 std::fs::File::options().write(true).open(&path).unwrap().set_len(1 << 10).unwrap();
             }
         });
-        let read = scope(&CancelToken::new(), Some(sink), || read_text(Source::File(&file)).map(|text| text.len()));
+        let read = scope(&CancelToken::new(), Some(sink), || read_text(Source::File(&file)).map(|read| read.text.len()));
         assert!(matches!(read, Err(ReadError::Source(SourceError::Changed))), "{read:?}");
     }
 }
