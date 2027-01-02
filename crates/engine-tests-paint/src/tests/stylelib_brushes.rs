@@ -941,6 +941,47 @@ fn a_missing_pattern_tile_brush_is_named_and_then_restored() {
     assert_eq!(undo_len(&target), undo + 1);
 }
 
+/// [`tiled_style`] "Hatched" with pattern "Hatch" and brush "Nib", and graphic style "Layered", filled with pattern
+/// "Outer" whose tile is painted with "Hatch".
+fn layered_style(s: &mut Session) {
+    tiled_style(s, "Hatched", "Hatch", "Nib");
+    let id = rect(s);
+    s.edit("Pattern", |d, _| {
+        let fill = |name: &str| Paint::Pattern { pattern: name.into(), xf: Default::default() };
+        let look = Appearance::basic(fill("Hatch"), Paint::None, 1.0);
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), look);
+        d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 60.0, 60.0), ..PatternDef::new("Outer", vec![Arc::new(square)]) });
+        d.node_mut(id).unwrap().appearance.set_fill(fill("Outer"));
+        Ok(())
+    })
+    .unwrap();
+    run(s, "graphicStyle.new", json!({"name": "Layered", "id": id.0}));
+}
+
+/// A library style fills with a pattern whose tile is painted with a pattern whose tile strokes use a brush. The brush
+/// comes along with both patterns, and a document that has the style without the brush gets the brush back in one step.
+#[test]
+fn a_brush_in_a_tile_that_a_library_tile_is_painted_with_comes_along_and_is_restored() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    layered_style(&mut source);
+    let file = run(&mut source, "document.serialize", json!({}))["dataBase64"].clone();
+    for (has_style, list, patterns) in [(false, "added", ["Outer", "Hatch"]), (true, "existing", ["Hatch", "Outer"])] {
+        let mut target = session();
+        if has_style {
+            layered_style(&mut target);
+        }
+        assert!(brush(&target, "Nib").is_none());
+        let loaded = run(&mut target, "graphicStyle.loadLibrary", json!({"dataBase64": file, "name": "inks.vectorcraft"}));
+        let undo = undo_len(&target);
+        let r = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": loaded["library"], "names": ["Layered"]}));
+        assert_eq!((&r[list], r.get("warning")), (&json!(["Layered"]), None), "{r}");
+        assert_eq!(doc(&target).patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), patterns);
+        assert_eq!(brush(&target, "Nib"), brush(&source, "Nib"), "{r}");
+        assert_eq!(undo_len(&target), undo + 1, "{r}");
+    }
+}
+
 /// A new style's direct stroke shares the brush restored for a later new style's matching tile.
 #[test]
 fn a_direct_stroke_shares_the_brush_restored_for_a_later_styles_tile() {

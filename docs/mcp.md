@@ -14734,8 +14734,10 @@ styles in the `graphicStyle.list` shape (`library` is an id or a name). `graphic
 names?}` copies styles into the document's Graphic Styles as one undo step (no names: the whole library); styles the
 document already has (same name and look, whether or not the document's colors are linked to swatches) are reported
 under `existing`, a name another look has gets a number, and
-the patterns and brushes the styles paint with come along, including the brushes the strokes in those patterns' tiles
-use (a tile that comes in names each brush as the document does). If a matching style names a missing brush that the library
+the patterns and brushes the styles paint with come along, including the library's patterns that those patterns' tiles
+are painted with and the brushes the strokes in the tiles use (a tile that comes in names each pattern and brush as the
+document does, whatever the order of the styles). A pattern the document already has is used as it is: one with the same
+tile, which is painted with the same patterns, whatever the names. If a matching style names a missing brush that the library
 supplies under that name, the style is reused and the brush is restored in the same undo step. Otherwise, a brush the
 document already has under any name is used as it is, with the random placement it has in the document. When the document
 has the brush more than once, the style uses the one with the random placement of the library's brush, or the one of the

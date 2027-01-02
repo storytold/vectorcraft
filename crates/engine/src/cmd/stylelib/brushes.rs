@@ -8,11 +8,12 @@ use std::sync::Arc;
 use serde_json::Value;
 use vectorcraft_brush::{self as brush, Brush, BrushKind};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::style_libs::{art_brush_strokes, art_brushes, unlink_art_with_inks};
+use vectorcraft_doc::style_libs::{art_brush_strokes, art_brushes, patterns_with_tiles, unlink_art_with_inks};
 use vectorcraft_doc::swatches::{graph_paints, node_paints, walk_with_masks};
 use vectorcraft_doc::{Appearance, AppearanceItem, ChangedMasks, Document, GraphicStyle, Node, NodeKind, StrokeLayer, StyleLibrary};
 
 use super::clipping_paths_on_top;
+use super::tiles::{rename_patterns, rewrite_members};
 use crate::cmd::brushsym::referenced_brush_names;
 use crate::cmd::unique_name;
 
@@ -98,8 +99,7 @@ fn varying(lib: &StyleLibrary, picked: &[&GraphicStyle], brushes: &[Brush]) -> H
             add(stroke, name);
         }
     }
-    let painted: HashSet<&str> = picked.iter().flat_map(|g| g.patterns()).collect();
-    for art in lib.patterns.iter().filter(|p| painted.contains(p.name.as_str())).flat_map(|p| &p.art) {
+    for art in patterns_with_tiles(picked.iter().flat_map(|g| g.patterns()), &lib.patterns).into_iter().flat_map(|p| &p.art) {
         art_brush_strokes(art, false, &mut add);
     }
     names
@@ -425,8 +425,8 @@ pub(super) fn missing_tile_brush<'a>(art: &'a [Arc<Node>], held: &[&str]) -> Opt
     tile_brushes(art).into_iter().find(|name| !held.contains(name))
 }
 
-/// Pattern tile `art` with its brush names blanked for artwork comparison, those of Shaper looks
-/// that are never drawn included.
+/// Pattern tile `art` with its brush names and the names of the patterns it is painted with blanked for
+/// artwork comparison, those of Shaper looks that are never drawn included.
 pub(super) fn tile_key(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
     let mut renamed = HashMap::new();
     for n in art {
@@ -443,6 +443,7 @@ pub(super) fn tile_key(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
             }
         }
     }
+    rename_patterns(&mut art, &|_| Some(String::new()));
     art
 }
 
@@ -450,23 +451,7 @@ pub(super) fn tile_key(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
 /// Return a copy only when the node or a descendant has a renamed stroke. `masks` is for all the trees
 /// renamed with the same `renamed`.
 fn rename_strokes(n: &Arc<Node>, renamed: &HashMap<String, String>, masks: &mut ChangedMasks) -> Option<Arc<Node>> {
-    let mut out = None;
-    if let Some(mask) = n.extras().mask.as_deref()
-        && let Some(art) = masks.changed(&mask.art, |art, masks| rename_strokes(art, renamed, masks))
-    {
-        let copy = Arc::make_mut(out.get_or_insert_with(|| Arc::clone(n)));
-        if let Some(mask) = copy.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
-            mask.art = art;
-        }
-    }
-    for (i, child) in n.children().into_iter().flatten().enumerate() {
-        if let Some(child) = rename_strokes(child, renamed, masks) {
-            let copy = Arc::make_mut(out.get_or_insert_with(|| Arc::clone(n)));
-            if let Some(slot) = copy.children_mut().and_then(|children| children.get_mut(i)) {
-                *slot = child;
-            }
-        }
-    }
+    let mut out = rewrite_members(n, masks, &|member, masks| rename_strokes(member, renamed, masks));
     let rename = |items: &mut [AppearanceItem]| {
         for it in items {
             if let AppearanceItem::Stroke(s) = it
