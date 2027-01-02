@@ -9029,10 +9029,15 @@ mod tests {
         let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
         let keys = || vec![square(50.0, &red), square(0.0, &blue)];
         assert_eq!(stand_in(&frame, live_blend(keys())), Some(blue.clone()), "the first key of a blend without a spine stays outside");
-        let mut turned = live_blend(keys());
-        let NodeKind::Blend { spec, .. } = &mut turned.kind else { panic!("expected a blend") };
-        spec.orientation = crate::BlendOrientation::AlignToPath;
-        assert_eq!(stand_in(&frame, turned), Some(red.clone()), "the place of a key along a path is not known");
+        let turned = crate::BlendSpec { orientation: crate::BlendOrientation::AlignToPath, ..Default::default() };
+        let spine = shapes::line(Point::new(5.0, 5.0), Point::new(55.0, 5.0));
+        let along_a_spine = crate::BlendSpec { spine: Some(spine), ..Default::default() };
+        for (what, along) in [("keys that turn", turned), ("a spine", along_a_spine)] {
+            let mut blend = live_blend(keys());
+            let NodeKind::Blend { spec, .. } = &mut blend.kind else { panic!("expected a blend") };
+            *spec = along;
+            assert_eq!(stand_in(&frame, blend), Some(red.clone()), "{what}: the place of a key is not known");
+        }
         assert_eq!(stand_in(&frame, live_blend(vec![square(50.0, &red), square(-50.0, &red)])), None, "only the steps lie in the clip");
     }
 
@@ -9136,16 +9141,42 @@ mod tests {
         let line = Node::path(NodeId(2), line, Appearance::basic(red.clone(), Paint::None, 0.0));
         assert_eq!(stand_in(line.clone()), Some(Paint::None), "a filled line");
         assert_eq!(stand_in(live_envelope(line.clone())), Some(red.clone()), "a filled line that an envelope bends");
-        let beside = Node::group(NodeId(3), vec![Arc::new(live_envelope(hidden())), Arc::new(line)]);
+        let beside = Node::group(NodeId(3), vec![Arc::new(live_envelope(hidden())), Arc::new(line.clone())]);
         assert_eq!(stand_in(beside), Some(Paint::None), "a filled line above an envelope");
 
         let blank = || filled_square(&Paint::None);
         assert_eq!(stand_in(live_repeat(RepeatSpec::grid(vec![Arc::new(blank())], 5.0, 5.0))), Some(Paint::None), "a repeat of blank art");
-        let mut repeater = RepeatSpec::repeater(vec![Arc::new(filled_square(&blue))], Arc::new(filled_square(&red)));
-        assert_eq!(stand_in(live_repeat(repeater.clone())), Some(blue.clone()), "the boundary does not draw");
-        let RepeatKind::Repeater(grid) = &mut repeater.kind else { panic!("expected a Repeater") };
-        grid.backdrop.colorizer = crate::repeater::BackdropMode::BackdropContent;
-        assert_eq!(stand_in(live_repeat(repeater)), None, "the copies take the color of the backdrop");
+        // A Repeater of `source` with the grid that `set` changes.
+        let repeater = |source: Node, set: &dyn Fn(&mut RepeaterGrid)| {
+            let mut repeat = RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(filled_square(&red)));
+            let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+            set(grid);
+            stand_in(live_repeat(repeat))
+        };
+        assert_eq!(repeater(filled_square(&blue), &|_| {}), Some(blue.clone()), "the boundary does not draw");
+        let backdrop = |grid: &mut RepeaterGrid| grid.backdrop.colorizer = crate::repeater::BackdropMode::BackdropContent;
+        assert_eq!(repeater(filled_square(&blue), &backdrop), None, "the copies take the color of the backdrop");
+        for (samples, want) in [(false, Some(blue.clone())), (true, None)] {
+            let recursion = |grid: &mut RepeaterGrid| {
+                (grid.geometry, grid.recursion_options.sample_colors) = (RepeaterGeometry::Recursion, samples);
+            };
+            assert_eq!(repeater(filled_square(&blue), &recursion), want, "a Recursion, its copies sample the backdrop: {samples}");
+        }
+        let area = crate::repeater_template::TemplateArea { name: "logo".into(), bounds: Rect::new(0.0, 0.0, 5.0, 5.0) };
+        let template = |grid: &mut RepeaterGrid| {
+            grid.geometry = RepeaterGeometry::Template;
+            grid.template = crate::repeater_template::RepeaterTemplate::new(vec![area.clone()]).map(Box::new);
+        };
+        let named = |name: &str| Node { name: Some(name.into()), ..filled_square(&blue) };
+        assert_eq!(repeater(named("logo"), &template), Some(blue.clone()), "the source of a Template's area");
+        assert_eq!(repeater(named("other"), &template), None, "a Template's area whose source is not in the Repeater");
+        let warp = crate::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 5.0}), visible: true };
+        let distorted = |grid: &mut RepeaterGrid| {
+            grid.distorted = true;
+            grid.boundary_distortion = Some(Box::new(crate::repeater::BoundaryDistortion { outline: None, effects: vec![warp.clone()] }));
+        };
+        assert_eq!(repeater(line.clone(), &|_| {}), None, "a Repeater of a filled line");
+        assert_eq!(repeater(line, &distorted), Some(red.clone()), "a filled line that the effects of the boundary bend");
     }
 
     /// On a plate, a key of a blend that overprints without a paint is the first color only where it has
