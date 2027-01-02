@@ -1139,6 +1139,72 @@ fn canceled_automatic_symbol_exit_restores_the_prior_scope() {
     check_canceled_symbol_mode_change(true);
 }
 
+/// Two groups of two squares each, the first one isolated. → the session, a square of the isolated group and the other
+/// group.
+fn isolated_group_beside_another() -> (Session, NodeId, NodeId) {
+    let mut s = session();
+    let [(inside, isolated), (_, other)] = [100.0, 300.0].map(|x| {
+        let squares = [x, x + 60.0].map(|x| rect(&mut s, x, 100.0, 50.0, 50.0));
+        run(&mut s, "select.set", json!({"ids": [squares[0].0, squares[1].0]}));
+        (squares[0], id_of(&run(&mut s, "object.group", json!({}))))
+    });
+    run(&mut s, "object.isolate", json!({"id": isolated.0}));
+    (s, inside, other)
+}
+
+/// A batch that moves `inside` 10 to the right and then isolates `next`, or leaves isolation mode for None.
+fn move_and_isolate(inside: NodeId, next: Option<NodeId>) -> Value {
+    let last = match next {
+        Some(id) => json!({"command": "object.isolate", "params": {"id": id.0}}),
+        None => json!({"command": "object.exitIsolation"}),
+    };
+    json!({"commands": [{"command": "object.move", "params": {"ids": [inside.0], "dx": 10, "dy": 0}}, last]})
+}
+
+/// The left edge of object `id`.
+fn left_of(s: &Session, id: NodeId) -> Option<f64> {
+    Some(node(s, id)?.geometric_bounds()?.x0)
+}
+
+/// A batch that edits the isolated group and then isolates another group or leaves isolation mode is one undo step. Its
+/// Undo gives the document from before the batch.
+#[test]
+fn a_batch_that_edits_and_then_changes_isolation_is_one_undo_step() {
+    for isolates_another in [true, false] {
+        let (mut s, inside, other) = isolated_group_beside_another();
+        let next = isolates_another.then_some(other);
+        let st = s.doc().unwrap();
+        let (before, steps) = (st.doc.clone(), st.history.undo.len());
+        run(&mut s, "command.batch", move_and_isolate(inside, next));
+        let st = s.doc().unwrap();
+        let after = st.doc.clone();
+        assert_eq!((st.isolation, st.history.undo.len()), (next, steps + 1));
+        assert_eq!(left_of(&s, inside), Some(110.0), "{next:?}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc().unwrap().doc, before, "{next:?}: Undo");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc().unwrap().doc, after, "{next:?}: Redo");
+    }
+}
+
+/// Canceling the preview of such a batch takes its edits back and adds no undo step.
+#[test]
+fn canceling_the_preview_of_a_batch_that_changes_isolation_takes_its_edits_back() {
+    for isolates_another in [true, false] {
+        let (mut s, inside, other) = isolated_group_beside_another();
+        let next = isolates_another.then_some(other);
+        let st = s.doc().unwrap();
+        let (before, steps) = (st.doc.clone(), st.history.undo.len());
+        s.begin_interaction("Batch").unwrap();
+        s.preview("command.batch", &move_and_isolate(inside, next)).unwrap();
+        assert_eq!(left_of(&s, inside), Some(110.0), "{next:?}: the preview");
+        s.cancel_interaction().unwrap();
+        let st = s.doc().unwrap();
+        assert_eq!(st.history.undo.len(), steps, "{next:?}");
+        assert_eq!(st.doc, before, "{next:?}");
+    }
+}
+
 #[test]
 fn canceled_creation_clears_isolation_without_a_prior_root() {
     let mut s = session();

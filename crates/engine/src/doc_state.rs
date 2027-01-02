@@ -1425,7 +1425,7 @@ impl DocState {
             let effect = std::mem::replace(&mut self.effect_step, it.effect);
             let baseline = Arc::as_ptr(&it.doc);
             self.push_undo(it.label, it.doc, selection, Some(it.gradient_marks), it.suppress_subject);
-            if let Some(entered) = it.symbol_entered {
+            if let Some((entered, _)) = it.symbol_entered {
                 self.note_edit_after_entry(&entered);
             }
             if let Some(e) = self.history.undo.last_mut()
@@ -1570,19 +1570,18 @@ impl DocState {
     /// script run, with the state right after entering.
     pub(crate) fn note_edit_after_entry(&mut self, was: &Arc<Document>) {
         if self.history.undo.last().is_some_and(|e| !e.edited_after_entry && self.history.symbol_edit_return.entered_by(e))
-            && self.edited_apart_from_modes(was)
+            && self.edited_apart_from_modes(was, self.history_document())
             && let Some(e) = self.history.undo.last_mut()
         {
             e.edited_after_entry = true;
         }
     }
 
-    /// Whether edits changed the document the history leads to ([`DocState::history_document`]) since it was `was`, apart
-    /// from the editing layers, which go when their mode is left ([`Document::without_edit_modes`]). What changes without
-    /// an undo step does not count: type measured again in other fonts, the dates of a save, and the state
-    /// [`cmd::Unrecorded`] holds. Raised IDs alone do not count, as a script can raise them.
-    fn edited_apart_from_modes(&self, was: &Arc<Document>) -> bool {
-        let now = self.history_document();
+    /// Whether edits changed the document `was`, which is `now` by now, apart from the editing layers, which go when
+    /// their mode is left ([`Document::without_edit_modes`]). What changes without an undo step does not count: type
+    /// measured again in other fonts, the dates of a save, and the state [`cmd::Unrecorded`] holds. Raised IDs alone do
+    /// not count, as a script can raise them.
+    pub(crate) fn edited_apart_from_modes(&self, was: &Arc<Document>, now: &Arc<Document>) -> bool {
         if self.unsaved_changes.same(was, now) {
             return false;
         }
@@ -1730,7 +1729,19 @@ impl DocState {
             self.isolation = it.isolation;
             self.isolation_changes = it.isolation_changes;
             self.leave_isolation_if_gone();
+            if let Some(back) = it.symbol_return {
+                self.history.restore_symbol_edit_return(back);
+            }
             self.revision += 1;
+        }
+    }
+    /// Puts back what leaving symbol editing gives back, after the document is at the baseline of the open interaction
+    /// again: the preview before it can have entered or left the mode.
+    pub(crate) fn restore_symbol_return(&mut self) {
+        let Some(it) = &mut self.interaction else { return };
+        it.symbol_entered = None;
+        if let Some(back) = it.symbol_return.take() {
+            self.history.restore_symbol_edit_return(back);
         }
     }
     /// Whether a tool that looks for art under its gesture may change an object: it is editable

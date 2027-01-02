@@ -224,7 +224,7 @@ fn basic_shapes() -> SymbolLibrary {
         let edge = fill.lerp(&Color::BLACK, 0.4);
         let id = doc.alloc_id();
         let art = Node::path(id, path, Appearance::basic(Paint::solid(fill), Paint::solid(edge), 1.0));
-        let Ok((art, size, _)) = normalize(art) else { continue };
+        let Ok((art, size, _)) = normalize(&doc, art) else { continue };
         doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
         set_natural_size(&mut doc, name, Some(size));
     }
@@ -247,7 +247,7 @@ fn ui_frames() -> SymbolLibrary {
         let edge = Color::from_hex(edge_hex).unwrap_or(Color::BLACK);
         let id = doc.alloc_id();
         let art = Node::path(id, shapes::rounded_rectangle(rect, radius), Appearance::basic(Paint::solid(fill), Paint::solid(edge), 1.5));
-        let Ok((art, size, _)) = normalize(art) else { continue };
+        let Ok((art, size, _)) = normalize(&doc, art) else { continue };
         doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
         set_natural_size(&mut doc, name, Some(size));
         doc.set_symbol_nine_slice(name, Some(SymbolNineSlice::default()));
@@ -275,7 +275,7 @@ fn map_markers() -> SymbolLibrary {
         let edge = fill.lerp(&Color::BLACK, 0.35);
         let id = doc.alloc_id();
         let art = Node::path(id, path, Appearance::basic(Paint::solid(fill), Paint::solid(edge), 1.25));
-        let Ok((art, size, _)) = normalize(art) else { continue };
+        let Ok((art, size, _)) = normalize(&doc, art) else { continue };
         doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
         set_natural_size(&mut doc, name, Some(size));
     }
@@ -337,7 +337,7 @@ fn inventory_icons() -> SymbolLibrary {
         let edge = fill.lerp(&Color::BLACK, 0.35);
         let id = doc.alloc_id();
         let art = Node::path(id, path, Appearance::basic(Paint::solid(fill), Paint::solid(edge), 1.25));
-        let Ok((art, size, _)) = normalize(art) else { continue };
+        let Ok((art, size, _)) = normalize(&doc, art) else { continue };
         doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
         set_natural_size(&mut doc, name, Some(size));
     }
@@ -382,7 +382,7 @@ fn skill_icons() -> SymbolLibrary {
         let edge = fill.lerp(&Color::BLACK, 0.35);
         let id = doc.alloc_id();
         let art = Node::path(id, path, Appearance::basic(Paint::solid(fill), Paint::solid(edge), 1.25));
-        let Ok((art, size, _)) = normalize(art) else { continue };
+        let Ok((art, size, _)) = normalize(&doc, art) else { continue };
         doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
         set_natural_size(&mut doc, name, Some(size));
     }
@@ -516,7 +516,7 @@ fn weather_icons() -> SymbolLibrary {
         let edge = fill.lerp(&Color::BLACK, 0.35);
         let id = doc.alloc_id();
         let art = Node::path(id, path, Appearance::basic(Paint::solid(fill), Paint::solid(edge), 1.25));
-        let Ok((art, size, _)) = normalize(art) else { continue };
+        let Ok((art, size, _)) = normalize(&doc, art) else { continue };
         doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
         set_natural_size(&mut doc, name, Some(size));
     }
@@ -601,7 +601,7 @@ fn nature_icons() -> SymbolLibrary {
         let edge = fill.lerp(&Color::BLACK, 0.35);
         let id = doc.alloc_id();
         let art = Node::path(id, path, Appearance::basic(Paint::solid(fill), Paint::solid(edge), 1.25));
-        let Ok((art, size, _)) = normalize(art) else { continue };
+        let Ok((art, size, _)) = normalize(&doc, art) else { continue };
         doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
         set_natural_size(&mut doc, name, Some(size));
     }
@@ -725,7 +725,7 @@ fn media_controls() -> SymbolLibrary {
         let edge = fill.lerp(&Color::BLACK, 0.35);
         let id = doc.alloc_id();
         let art = Node::path(id, path, Appearance::basic(Paint::solid(fill), Paint::solid(edge), 1.25));
-        let Ok((art, size, _)) = normalize(art) else { continue };
+        let Ok((art, size, _)) = normalize(&doc, art) else { continue };
         doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
         set_natural_size(&mut doc, name, Some(size));
     }
@@ -1229,7 +1229,7 @@ fn solid_icons<'a>(name: &str, icons: impl IntoIterator<Item = (&'a str, PathDat
         let edge = fill.lerp(&Color::BLACK, 0.35);
         let id = doc.alloc_id();
         let art = Node::path(id, path, Appearance::basic(Paint::solid(fill), Paint::solid(edge), 1.25));
-        let Ok((art, size, _)) = normalize(art) else { continue };
+        let Ok((art, size, _)) = normalize(&doc, art) else { continue };
         doc.symbols.push(Symbol { dynamic: false, name: sym_name.into(), art: Arc::new(art) });
         set_natural_size(&mut doc, sym_name, Some(size));
     }

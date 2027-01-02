@@ -323,11 +323,13 @@ fn note_silhouette() {
 }
 
 impl Renderer {
-    /// Drop shadow / outer glow `fx` (shadow-cache slot `i` of `n`) as a cached raster: the
-    /// silhouette `paint` draws is rendered once into a small crop, blurred and tinted on the CPU,
-    /// and reused while the object, the zoom/rotation and what the silhouette reads ([`Inputs`]) are
-    /// unchanged (pans only move it), and while interacting after the object only moved
-    /// ([`Self::move_shadow`]). A raster of the whole reach too large for the budget is cropped to
+    /// Drop shadow / outer glow `fx` (effect `i` of `content`) as a raster: the silhouette `paint`
+    /// draws is rendered once into a small crop, blurred and tinted on the CPU, and reused while the
+    /// object, the zoom/rotation and what the silhouette reads ([`Inputs`]) are unchanged (pans only
+    /// move it), and while interacting after the object only moved ([`Self::move_shadow`]). The raster
+    /// of content without a cache slot ([`Content::cache`]), or drawn from an image of what this frame
+    /// needs, is for this frame alone. A raster of the whole reach too large for the budget, or for
+    /// this frame alone and larger than what shows while interacting, is cropped to
     /// what can show in the `screen` (device pixels): the view, and around it the blur's spread and
     /// `around` (document units: how far the shadows and glows stacked over this one look), made
     /// coarser to fit the budget where the blur hides the coarser grid. Such a raster, and one
@@ -360,7 +362,7 @@ impl Renderer {
             _ => return None,
         };
         let linear = linear_key(f.view);
-        let key = self.raster_key(f, n, i, f.ink);
+        let key = self.raster_key(f, n, content.cache.unwrap_or(0) + i, f.ink);
         let stamp = self.stamp;
         let interacting = f.opts.interacting;
         // What the silhouette reads: as the raster kept for `n` found it, else found now.
@@ -374,8 +376,8 @@ impl Renderer {
         let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none()).map(|request| (request, around, over));
         let work = self.work_state(content, f.opts.made_art);
         let tile_side = self.tile_side;
-        // Content drawn from an image of what this frame needs makes a raster for this frame alone.
-        let keeps = !content.part.cropped;
+        // Whether the raster is kept for later frames.
+        let keeps = content.cache.is_some() && !content.part.cropped;
         let exact = |e: &ShadowEntry| {
             keeps
                 && e.linear == linear
@@ -447,7 +449,12 @@ impl Renderer {
                 #[cfg(not(test))]
                 let budget = PIXEL_BUDGET;
                 let coarser = matches!(fx, RasterFx::OuterGlow { .. }).then_some(1.0);
-                let full = region(whole, coarser, 4.0e6_f64.min(budget)).filter(|_| over.is_none());
+                let m = spread + around / f.own_px();
+                // While interacting, a raster for this frame alone holds no more than can show in the view. A still
+                // frame makes all of it: a later change is drawn into a part of the frame only when no raster in the
+                // frame was cropped ([`crate::FrameStats::view_sized`]).
+                let fits = keeps || !interacting || whole.area() <= screen.inflate(m, m).area();
+                let full = region(whole, coarser, 4.0e6_f64.min(budget)).filter(|_| fits && over.is_none());
                 // Else it is cropped to what can show in the view, within the budget of the filter
                 // layer it would otherwise be drawn through, and made coarser in the same way. Made
                 // again at this zoom and rotation (after a pan), it covers a margin around the view
@@ -456,7 +463,6 @@ impl Renderer {
                 let ((x0, y0, w, h, scale), cropped) = match full {
                     Some(r) => (r, None),
                     None => {
-                        let m = spread + around / f.own_px();
                         let again = keeps
                             && band_request.is_none()
                             && self.shadows.get(&key).is_some_and(|e| e.linear == linear)
@@ -1547,8 +1553,8 @@ impl Renderer {
                         None => bounded.then(|| self.image_bounds(f, a, cache)).flatten(),
                     }
                 };
-                // A symbol's art can change while the instance doesn't: no cached shadows, nor any of
-                // the group that an image of an instance is placed in.
+                // A symbol's art can change while the instance doesn't: its shadows are not kept for
+                // later frames, nor are those of the group that an image of an instance is placed in.
                 let shows_symbol = matches!(a.kind, NodeKind::SymbolInstance { .. }) || (group && crate::node_checks::holds_instance(a));
                 let cache = (cache && !shows_symbol).then_some(self.fx_place << PLACEMENT_SLOT_SHIFT);
                 // These bounds hold the brush art already, and so does the reach of placed images.
@@ -2600,8 +2606,8 @@ impl Renderer {
         // Below the content: shadows and outer glows, each of the content with the ones before it in the stack, as AI
         // files draw a glow round a glow and the SVG export nests them. Their rasters are made first to last, each once
         // and drawn into the later ones' silhouettes as an image (so n of them cost n rasters, not 2^n draws), then
-        // drawn with the last lowest. One without a raster (an object drawn uncached, a glow past the budget) is drawn
-        // through a filter layer from the content alone, and goes into the later silhouettes that way.
+        // drawn with the last lowest. One without a raster (past the budget) is drawn through a filter layer from the
+        // content alone, and goes into the later silhouettes that way.
         let mut made: Vec<(&RasterFx, Option<Shadow>)> = vec![];
         let mut stacked = reach;
         let screen = Rect::new(0.0, 0.0, f64::from(ctx.width()), f64::from(ctx.height()));
@@ -2662,9 +2668,7 @@ impl Renderer {
                 let view = (screen, around, over);
                 let short = made.iter().enumerate().filter_map(|(at, (_, s))| Some((at, s.as_ref()?.left_out_at?))).collect();
                 // Each raster is measured from where the content starts, so it is reused from the same count.
-                content.cache.and_then(|slot| {
-                    self.drawing_again(made_start, |r| r.shadow_raster(f, content, slot + i, fx, stacked, owner.as_ref(), view, short, &mut art))
-                })
+                self.drawing_again(made_start, |r| r.shadow_raster(f, content, i, fx, stacked, owner.as_ref(), view, short, &mut art))
             };
             if effects::render_allowance::refused()
                 || matches!(self.rasterize_band, Some(crate::RasterizeBand::Rejected | crate::RasterizeBand::WorkDenied))

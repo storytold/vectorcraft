@@ -204,7 +204,7 @@ fn symbol_source(d: &mut Document, source: &Arc<Node>, work: &mut RepeatExpansio
     link_masks(&mut art);
     // The instance is hidden or locked in place of the art, which other instances draw too.
     let (visible, locked) = (std::mem::replace(&mut art.visible, true), std::mem::replace(&mut art.locked, false));
-    let (art, size, center) = normalize(art)?;
+    let (art, size, center) = normalize(d, art)?;
     let base = source.name.as_deref().map(str::trim).filter(|name| !name.is_empty()).unwrap_or("New Symbol");
     let name = symbols.unique(base);
     // The copies of a Repeat in the art are not in the document, so storing the art does not find their
