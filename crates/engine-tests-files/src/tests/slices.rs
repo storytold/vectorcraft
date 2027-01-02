@@ -909,6 +909,63 @@ fn releasing_a_slice_with_crop_marks_selects_inside_the_isolated_group() {
     }
 }
 
+/// A slice moved while the inner of two groups with crop marks is isolated leaves the outer crop marks where
+/// they are. With the outer group isolated, or none, they move along.
+#[test]
+fn a_moved_slice_leaves_the_crop_marks_outside_the_isolated_group() {
+    for isolated in [None, Some("outer"), Some("inner")] {
+        let mut s = session();
+        let outer = rect(&mut s, 100.0, 100.0, 50.0, 40.0);
+        run(&mut s, "object.slice.make", json!({}));
+        for _ in 0..2 {
+            run(&mut s, "select.set", json!({"ids": [outer]}));
+            run(&mut s, "effect.apply", json!({"effect": "cropMarks", "item": null}));
+            run(&mut s, "effect.expandAppearance", json!({}));
+        }
+        let object = s.selected_slice_ids()[0];
+        let inner = s.doc().unwrap().doc.parent_of(object).unwrap();
+        let marks = |s: &Session, group: NodeId| s.doc().unwrap().doc.node(group).unwrap().children().unwrap()[1].geometric_bounds().unwrap().x0;
+        if let Some(group) = isolated {
+            let id = if group == "outer" { outer } else { inner.0 };
+            run(&mut s, "object.isolate", json!({ "id": id }));
+        }
+        let was = [marks(&s, NodeId(outer)), marks(&s, inner)];
+        run(&mut s, "object.slice.move", json!({"slices": [object.0], "dx": 10, "dy": 0}));
+        assert_eq!(rect_of(&mut s, object.0), [110.0, 100.0, 50.0, 40.0], "{isolated:?}");
+        let moved = [marks(&s, NodeId(outer)) - was[0], marks(&s, inner) - was[1]];
+        let expected = [if isolated == Some("inner") { 0.0 } else { 10.0 }, 10.0];
+        assert!(moved.iter().zip(expected).all(|(m, e)| (m - e).abs() < 1e-6), "{isolated:?}: {moved:?}");
+    }
+}
+
+/// Release selects no group of a hidden or locked object and its crop marks, as a move of the group would move
+/// the object too.
+#[test]
+fn releasing_the_slice_of_a_protected_object_does_not_select_its_group() {
+    for protect in ["nothing", "hidden", "locked"] {
+        let mut s = session();
+        let group = rect(&mut s, 100.0, 100.0, 50.0, 40.0);
+        run(&mut s, "object.slice.make", json!({}));
+        run(&mut s, "effect.apply", json!({"effect": "cropMarks", "item": null}));
+        run(&mut s, "effect.expandAppearance", json!({}));
+        let object = s.selected_slice_ids()[0];
+        s.edit("Protect", |d, _| {
+            let n = d.node_mut(object).unwrap();
+            n.visible = protect != "hidden";
+            n.locked = protect == "locked";
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "select.set", json!({"ids": [group]}));
+        assert_eq!(s.selected_slice_ids(), [object], "{protect}: the group stands for the slice");
+        assert_eq!(run(&mut s, "object.slice.release", json!({}))["ids"], json!([group]), "{protect}");
+        assert!(!sliced(&s, object.0), "{protect}");
+        let selected = &s.doc().unwrap().selection.objects;
+        let expected: &[NodeId] = if protect == "nothing" { &[NodeId(group)] } else { &[] };
+        assert_eq!(selected, expected, "{protect}");
+    }
+}
+
 /// A group of two objects of which one is sliced does not stand for that slice.
 #[test]
 fn a_plain_group_does_not_stand_for_the_slice_of_an_object_in_it() {

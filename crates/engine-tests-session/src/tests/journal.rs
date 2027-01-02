@@ -1378,6 +1378,52 @@ fn convert_to_artboards_records_its_offset() {
     assert_eq!(older.doc().unwrap().doc.artboards[1].rect, craft_geom::Rect::new(1000.0, 0.0, 1100.0, 50.0));
 }
 
+/// The commands that save print settings in a document without any record the paper that they start on, so a
+/// replay saves the same one whatever paper the region and the preferences then give. They record none when the
+/// document has settings already, and a live call takes the paper of the preferences.
+#[test]
+fn saved_print_settings_keep_their_paper_in_a_replay() {
+    use vectorcraft_engine::cmd::print::Region;
+
+    let steps = [
+        ("print.setup", json!({"settings": {"copies": 3}})),
+        ("print.setup", json!({"preset": "[Default]"})),
+        ("print.tiling.set", json!({"origin": [10, 10]})),
+    ];
+    for (id, params) in steps {
+        for kept in [None, Some("a5")] {
+            let case = format!("{id} {params}, kept: {kept:?}");
+            let mut s = Session::new();
+            s.use_print_region(&Region::from_tag("de-DE"));
+            s.execute("file.new", &json!({"width": 300, "height": 200, "created": null})).unwrap();
+            s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+            if let Some(media) = kept {
+                s.prefs.last_print_paper.insert("media".into(), json!(media));
+            }
+            s.execute(id, &params).unwrap();
+            // The [Default] preset is on the paper of the region.
+            let paper = kept.filter(|_| params.get("preset").is_none()).unwrap_or("a4");
+            let media = |s: &Session| s.doc().unwrap().doc.print_setup.as_ref().unwrap()["media"].clone();
+            assert_eq!(media(&s), paper, "{case}");
+            s.execute("print.setup", &json!({"settings": {"reverse": true}})).unwrap();
+            assert_eq!(s.journal.last().unwrap().1, json!({"settings": {"reverse": true}}), "{case}: saved settings have a paper");
+
+            let mut replay = Session::new();
+            for (id, p) in &s.journal {
+                replay.replay(id, p).unwrap_or_else(|e| panic!("{case}: {id}: {e}"));
+            }
+            assert_eq!(documents(&replay), documents(&s), "{case}");
+
+            // A step of an older version has no paper, and takes that of the preferences.
+            let mut older = Session::new();
+            older.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+            older.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+            older.replay(id, &params).unwrap();
+            assert_eq!(media(&older), "letter", "{case}");
+        }
+    }
+}
+
 #[test]
 fn a_batch_that_opens_a_new_document_is_journaled_and_replays() {
     let mut s = Session::new();

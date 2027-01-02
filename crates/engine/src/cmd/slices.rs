@@ -369,6 +369,8 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
     let (parent, isolation) = (st.insertion_parent(), st.isolation);
     let ids = s.edit("Release Slice", |d, sel| {
         let mut out = vec![];
+        // The groups whose sliced object is hidden or locked: an edit of the group would change it too.
+        let mut protected = vec![];
         for id in &targets {
             match d.slice(*id).map(|s| s.rect) {
                 // A user slice becomes an unpainted rectangle.
@@ -381,12 +383,15 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
                 }
                 None => {
                     let object = released_object(d, isolation, *id);
+                    if object != *id && !super::select::is_selectable_on_any_artboard(d, isolation, *id) {
+                        protected.push(object);
+                    }
                     remove_slice(d, *id);
                     out.push(object);
                 }
             }
         }
-        select_released(d, sel, isolation, &out);
+        select_released(d, sel, isolation, &out, &protected);
         Ok(out)
     })?;
     Ok(json!({ "ids": ids_json(&ids) }))
@@ -402,10 +407,10 @@ fn released_object(d: &Document, isolation: Option<NodeId>, id: NodeId) -> NodeI
 }
 
 /// Select the released objects `ids`: a layer released alone is targeted, and one released with
-/// others has its art selected. Hidden and locked objects are left out. In isolation mode a layer
-/// that is not inside the isolated object is not targeted, and what the isolation leaves out, the
-/// isolated group itself included, is not selected.
-fn select_released(d: &Document, sel: &mut vectorcraft_doc::Selection, isolation: Option<NodeId>, ids: &[NodeId]) {
+/// others has its art selected. Hidden and locked objects are left out, and so are the groups
+/// `protected`. In isolation mode a layer that is not inside the isolated object is not targeted, and
+/// what the isolation leaves out, the isolated group itself included, is not selected.
+fn select_released(d: &Document, sel: &mut vectorcraft_doc::Selection, isolation: Option<NodeId>, ids: &[NodeId], protected: &[NodeId]) {
     let is_layer = |id: NodeId| d.node(id).is_some_and(Node::is_layer);
     match ids {
         [id] if is_layer(*id) && d.is_editable(*id) && super::layer::in_isolation(d, isolation, *id) => {
@@ -414,7 +419,8 @@ fn select_released(d: &Document, sel: &mut vectorcraft_doc::Selection, isolation
         }
         _ => {
             let released = |id: &NodeId| if is_layer(*id) { layer_art(d, *id) } else { vec![*id] };
-            sel.set(ids.iter().flat_map(released).filter(|id| super::select::is_selectable_on_any_artboard(d, isolation, *id)));
+            let free = ids.iter().filter(|id| !protected.contains(id));
+            sel.set(free.flat_map(released).filter(|id| super::select::is_selectable_on_any_artboard(d, isolation, *id)));
         }
     }
 }
@@ -811,7 +817,7 @@ fn move_slices(s: &mut Session, p: &Value) -> Result<Value> {
     if v == craft_geom::Vec2::ZERO {
         return Ok(json!({ "ids": ids_json(&targets) }));
     }
-    let d = &s.doc()?.doc;
+    let (d, isolation) = (&s.doc()?.doc, s.doc()?.isolation);
     // A layer's slice moves the layer's art, as moving the targeted layer does. What is inside
     // another moved object moves with it, once.
     let locked_guide = |id: &NodeId| s.menu.guides_locked && d.node(*id).is_some_and(Node::is_guide);
@@ -820,8 +826,8 @@ fn move_slices(s: &mut Session, p: &Value) -> Result<Value> {
         match d.node(*id) {
             // Lock Guides keeps the layer's guides where they are; one in a group moves with its group.
             Some(n) if n.is_layer() => moved.extend(layer_art(d, *id).into_iter().filter(|id| !locked_guide(id))),
-            // The crop marks around an object move with it.
-            _ => moved.push(d.slice_group(*id).unwrap_or(*id)),
+            // The crop marks around an object move with it, except those outside the isolated group.
+            _ => moved.push(d.slice_mover(*id, isolation)),
         }
     }
     let moved = super::edit::outermost_once(d, moved);

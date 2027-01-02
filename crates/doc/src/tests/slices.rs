@@ -47,6 +47,34 @@ fn a_slice_group_requires_trim_marks() {
     }
 }
 
+/// A moved object slice takes the crop marks around its object along, but none outside the isolated object.
+#[test]
+fn a_slice_moves_with_its_crop_marks_inside_the_isolation() {
+    let mut d = Document::new(100.0, 100.0);
+    let bounds = Rect::new(20.0, 20.0, 80.0, 80.0);
+    let object = rect(&mut d, bounds);
+    let plain = rect(&mut d, bounds);
+    let own = user(&mut d, bounds);
+    let mut node = d.remove(object).unwrap();
+    Arc::make_mut(&mut node).extras_mut().slice = Some(Box::default());
+    let mut groups = vec![];
+    for _ in 0..2 {
+        let marks = TrimMarks::default().group(bounds, &mut || d.alloc_id());
+        let group = d.alloc_id();
+        node = Arc::new(Node::group(group, vec![node, Arc::new(marks)]));
+        groups.push(group);
+    }
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, node).unwrap();
+    let [inner, outer] = groups[..] else { panic!("two groups") };
+    for (isolation, expected) in
+        [(None, outer), (Some(layer), outer), (Some(plain), outer), (Some(outer), outer), (Some(inner), inner), (Some(object), object)]
+    {
+        assert_eq!(d.slice_mover(object, isolation), expected, "{isolation:?}");
+        assert_eq!([plain, own].map(|id| d.slice_mover(id, isolation)), [plain, own], "{isolation:?}");
+    }
+}
+
 /// How many of `rects` hold point `p` (strictly inside).
 fn holders(rects: &[Rect], p: Point) -> usize {
     rects.iter().filter(|r| r.x0 < p.x && p.x < r.x1 && r.y0 < p.y && p.y < r.y1).count()

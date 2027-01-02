@@ -821,8 +821,22 @@ pub(super) fn whole_roots(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
 /// The places along a line `len` long, as fractions of it, that divide it into steps of `piece_tol / 2` or
 /// less, at most 4,000 of them, without its ends: where [`BuilderMap::hits_along`] tests for pieces close by.
 pub fn tolerance_steps(len: f64, piece_tol: f64) -> impl Iterator<Item = f64> {
-    let n = ((len / (piece_tol / 2.0).max(1e-3)).ceil() as usize).min(4000);
+    let n = (wanted_steps(len, piece_tol) as usize).min(MAX_TOLERANCE_STEPS);
     (1..n).map(move |k| k as f64 / n as f64)
+}
+
+/// Whether a line `len` long is too long for [`tolerance_steps`] to divide it as finely as `piece_tol` asks,
+/// so a piece within the tolerance can lie between two of its places.
+pub fn steps_are_coarse(len: f64, piece_tol: f64) -> bool {
+    wanted_steps(len, piece_tol) > MAX_TOLERANCE_STEPS as f64
+}
+
+/// The most steps that [`tolerance_steps`] divides a line into.
+const MAX_TOLERANCE_STEPS: usize = 4000;
+
+/// How many steps of `piece_tol / 2` or less a line `len` long takes.
+fn wanted_steps(len: f64, piece_tol: f64) -> f64 {
+    (len / (piece_tol / 2.0).max(1e-3)).ceil()
 }
 
 /// Sample points along a polyline every `step` units (always including the vertices).

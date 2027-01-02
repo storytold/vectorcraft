@@ -260,7 +260,8 @@ impl Document {
     }
 
     /// Visit every paint in the places [`Document::map_solid_paints`] visits (fills, strokes, text
-    /// runs, image colorize paints, dynamic symbol instances' own paints and graphs' stored series and
+    /// runs, image colorize paints, dynamic symbol instances' own paints, the looks that Shaper Groups keep
+    /// for their faces and edges ([`crate::shaper::ShaperSpec::looks`]) and graphs' stored series and
     /// label paints in the art, opacity masks included, symbol definitions, graph designs, pattern tiles and the tile that pattern
     /// editing's Cancel puts back; graphic styles; the swatches; character and paragraph styles'
     /// fill and stroke), whatever its kind, and the color of each gradient mesh point linked to a swatch as a
@@ -783,6 +784,18 @@ fn map_node_in(n: &Node, in_mask: bool, map: &mut dyn FnMut(&Paint, bool) -> Opt
             count += k;
         }
     }
+    // The looks a Shaper Group keeps for its faces and edges, which it draws again when its shapes change.
+    if let Some(spec) = n.extras().shaper.as_deref() {
+        let mut spec = spec.clone();
+        let mut k = 0;
+        for it in spec.looks_mut().flat_map(|look| look.items.iter_mut()) {
+            k += usize::from(replace_paint(item_paint_mut(it), f));
+        }
+        if k > 0 {
+            out.get_or_insert_with(|| n.clone()).extras_mut().shaper = Some(Box::new(spec));
+            count += k;
+        }
+    }
     // The gradient mesh points linked to a swatch.
     if let NodeKind::Mesh(mesh) = &n.kind {
         let linked = mesh.points.iter().enumerate().filter(|(_, p)| p.swatch.is_some());
@@ -1047,6 +1060,49 @@ mod tests {
         assert_eq!((group(&d, "Twin"), group(&d, "Pair"), group(&d, "None")), (None, Some("First".into()), None));
         d.remove_swatch("Twin").unwrap();
         assert_eq!(group(&d, "Twin"), Some("First".into()), "the grouped one is left");
+    }
+
+    /// The looks that a Shaper Group keeps for its faces and edges follow a swatch, in the art and in an opacity
+    /// mask. A group with looks of other colors stays as it is.
+    #[test]
+    fn the_looks_of_shaper_groups_follow_their_swatch() {
+        use crate::shaper::{EdgeEdit, FaceEdit, FaceSelector, ShaperSpec};
+
+        let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        let shaper = |id: u64, fill: Paint, stroke: Paint| {
+            let face = FaceEdit {
+                selector: FaceSelector { sources: vec![0], anchor: craft_geom::Point::ZERO },
+                erase: false,
+                erase_edges: false,
+                paint_source: None,
+                merge: None,
+                paint: Some(Appearance::basic(fill, Paint::None, 0.0)),
+            };
+            let look = Appearance::basic(Paint::None, stroke, 1.0);
+            let edge = EdgeEdit { source: 0, sides: [vec![], vec![0]], anchor: craft_geom::Point::ZERO, erase: false, paint: Some(look) };
+            let mut n = Node::group(NodeId(id), vec![]);
+            n.extras_mut().shaper = Some(Box::new(ShaperSpec { faces: vec![face], edges: vec![edge] }));
+            n
+        };
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        let mask = OpacityMask::new(shaper(1002, linked(red, "Brand"), Paint::solid(red)), true);
+        let masked = shaper(1001, linked(red, "Brand"), linked(red, "Brand")).with_mask(Some(Box::new(mask)));
+        d.insert(Some(layer), 0, masked).unwrap();
+        d.insert(Some(layer), 1, shaper(1003, linked(red, "Other"), Paint::solid(red))).unwrap();
+        let other = d.node(NodeId(1003)).unwrap().clone();
+
+        let changed = d.map_paints(&mut |p| matches!(p, Paint::Solid { swatch: Some(name), .. } if name == "Brand").then(|| linked(blue, "Brand")));
+        assert_eq!(changed, 3);
+        let looks = |n: &Node| {
+            let spec = n.extras().shaper.as_deref().unwrap();
+            (spec.faces[0].paint.as_ref().unwrap().fill_paint(), spec.edges[0].paint.as_ref().unwrap().stroke_paint())
+        };
+        let group = d.node(NodeId(1001)).unwrap();
+        assert_eq!(looks(group), (linked(blue, "Brand"), linked(blue, "Brand")));
+        let mask = &group.extras().mask.as_ref().unwrap().art;
+        assert_eq!(looks(mask), (linked(blue, "Brand"), Paint::solid(red)));
+        assert_eq!(*d.node(NodeId(1003)).unwrap(), other);
     }
 
     /// The first swatches linked keep their links, Registration's always, and a swatch linked again

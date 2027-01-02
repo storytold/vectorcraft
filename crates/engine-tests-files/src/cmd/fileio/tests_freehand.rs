@@ -804,6 +804,54 @@ fn printing_does_not_warn_of_the_color_of_a_hidden_picture() {
     }
 }
 
+/// A picture whose color its file does not take gives a warning only when it is on a printed sheet, also where
+/// another picture of the same file prints. The preflight of a print job gives the same warning.
+#[test]
+fn printing_warns_only_of_the_color_of_pictures_on_its_sheets() {
+    let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
+    let dir = vectorcraft_testkit::TempDir::new("freehand-print-off-sheet");
+    let mut s = open_colored(&dir, &red, false);
+    let [plain, colored] = linked_ids(&s)[..] else { panic!("two pictures") };
+    s.edit("Plain", |d, _| {
+        d.node_mut(vectorcraft_doc::NodeId(plain)).unwrap().extras_mut().colorize = None;
+        Ok(())
+    })
+    .unwrap();
+    write_gray_with_alpha(&dir.join("logo.png"));
+    for on_sheet in [true, false] {
+        if !on_sheet {
+            s.execute("select.set", &json!({"ids": [colored]})).unwrap();
+            s.execute("object.move", &json!({"dx": 4000, "dy": 0})).unwrap();
+        }
+        let jobs = [("print.preview", json!({})), ("file.print", json!({"format": "pdf"})), ("file.print", json!({"format": "postscript"}))];
+        for (command, params) in jobs {
+            let r = s.execute(command, &params).unwrap();
+            assert_eq!(notes_of(&r, "logo.png"), usize::from(on_sheet), "{command} {params}, on the sheet: {on_sheet}: {r}");
+        }
+        let r = s.execute("document.preflight", &json!({"output": "print"})).unwrap();
+        let notes = notes_of(&json!({"warnings": r["outputWarnings"]}), "logo.png");
+        assert_eq!(notes, usize::from(on_sheet), "preflight, on the sheet: {on_sheet}: {r}");
+    }
+}
+
+/// A picture in a placed document that prints gives the warning too.
+#[test]
+fn printing_warns_once_of_color_left_off_inside_a_placed_document() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-placed-print-alpha");
+    let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
+    let mut s = open_colored(&dir, &red, false);
+    let placed = dir.join("mark.vectorcraft");
+    s.execute("document.save", &json!({"path": placed})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let r = s.execute("file.place", &json!({"path": placed, "link": true})).unwrap();
+    assert_eq!(r["linked"], true, "{r}");
+    write_gray_with_alpha(&dir.join("logo.png"));
+    for (command, params) in [("print.preview", json!({})), ("file.print", json!({"format": "pdf"}))] {
+        let r = s.execute(command, &params).unwrap();
+        assert_eq!(notes_of(&r, "logo.png"), 1, "{command}: {r}");
+    }
+}
+
 /// Export reads a file that turned up after the drawing was opened, before Update Links does.
 #[test]
 fn an_export_draws_a_color_picture_that_turned_up_later_in_its_own_colors() {

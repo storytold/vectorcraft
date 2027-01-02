@@ -277,6 +277,18 @@ impl Document {
         let stands = |group: &&NodeId| self.node(**group).and_then(Node::sliced).is_some_and(|n| n.id == id);
         around.iter().rev().skip(1).take_while(stands).last().copied()
     }
+    /// The object that moves when object slice `id` is moved: [`Document::slice_group`], or else the object
+    /// itself. When the object is inside `isolation` (the isolated object) or is that object, nothing
+    /// around the isolated object moves. A user slice moves alone.
+    pub fn slice_mover(&self, id: NodeId, isolation: Option<NodeId>) -> NodeId {
+        let Some(group) = self.slice_group(id) else { return id };
+        let around = self.ancestry(id).unwrap_or_default();
+        let at = |id: NodeId| around.iter().position(|a| *a == id);
+        match isolation.and_then(|iso| Some((iso, at(iso)?))) {
+            Some((iso, place)) if at(group).is_some_and(|group| group < place) => iso,
+            _ => group,
+        }
+    }
     /// The options of slice `id` (user or object).
     pub fn slice_options(&self, id: NodeId) -> Option<&SliceOptions> {
         match self.slice(id) {
