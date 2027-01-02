@@ -48,9 +48,14 @@ struct Choice {
     forms: (String, String),
 }
 
+/// Checks whether the rule reads the file at `path`.
+pub(super) fn reads(path: &str) -> bool {
+    path.starts_with("crates/")
+}
+
 /// Finds plural forms that are spliced into format text in the shipped parts of the file.
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
-    if !file.path.starts_with("crates/") || !FORMATS.iter().any(|(name, _)| contains(&file.m, name.trim_end_matches('!').as_bytes())) {
+    if !reads(file.path) || !FORMATS.iter().any(|(name, _)| contains(&file.m, name.trim_end_matches('!').as_bytes())) {
         return vec![];
     }
     // Few files have such a choice, and the rest is only read for them.

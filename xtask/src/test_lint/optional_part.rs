@@ -19,10 +19,11 @@
 //!   field or the result of a function whose name says so ([`NAMES`]).
 //!
 //! The rule follows a value through locals and, in the same file, through functions. It leaves out a
-//! placeholder between quotes, which also matches an empty text, one with `?`, and the forms of a word that
-//! `spliced-plural` reports. It does not find a value from a tuple, a field or a method, a text that `write!` or
-//! `push_str` adds to a message, a message that goes through a local with another name, or one that goes directly
-//! to a function the rule does not recognize as taking a message.
+//! placeholder between quotes, which also matches an empty text, and one with `?`. In `crates` it also leaves out
+//! the singular and the plural of a word, such as `""` and `"s"`, which `spliced-plural` reports there. It does
+//! not find a value from a tuple, a field or a method, a text that `write!` or `push_str` adds to a message, a
+//! message that goes through a local with another name, or one that goes directly to a function the rule does not
+//! recognize as taking a message.
 
 use super::flow::{
     Callable, KEYWORDS, Source, Span, arguments, braced_start, callables, called, plain_let, receiver, source, unborrowed, value_of, whole_call,
@@ -30,7 +31,7 @@ use super::flow::{
 use super::joined_warning::value_end;
 use super::loops::{is_word, shipped};
 use super::name_scopes;
-use super::spliced_plural::{choice_spans, if_blocks, match_values, named_value};
+use super::spliced_plural::{self, choice_spans, if_blocks, match_values, named_value};
 use super::{
     File, Hit, Rule, calls_at, contains, enclosing_open, find, is_assignment, is_ident, literals_in, matching, name_at, norm, skip_ws, split_args,
     words,
@@ -340,7 +341,8 @@ fn options(file: &File, m: &[u8]) -> Vec<Span> {
     let choices = ifs.chain(matches).filter(|(_, values)| has_option(file, values)).map(|(span, _)| span);
     let made = calls_at(m, 0, m.len()).into_iter().filter(|(_, _, method)| *method).filter_map(|(at, name, _)| made_or_empty(file, m, at, &name));
     let added = words(m, b"let", 0, m.len()).into_iter().filter_map(|at| added_to(file, m, at));
-    let plural = choice_spans(file.src, m);
+    // `spliced-plural` reports these in the files that it reads.
+    let plural = if spliced_plural::reads(file.path) { choice_spans(file.src, m) } else { vec![] };
     choices.chain(made).chain(added).filter(|span| !plural.contains(span)).collect()
 }
 
@@ -592,6 +594,20 @@ fn label(cut: bool, n: usize) -> String {
             r#"let of = if n > 1 { " of two" } else { "" }; log(of); let of = "all"; warnings.push(format!("the plot {of} is empty"));"#,
         ] {
             assert_eq!(lines(body), Vec::<usize>::new(), "{body}");
+        }
+    }
+
+    /// The `spliced-plural` rule reads `crates` only, so a plural ending in an app is reported here.
+    #[test]
+    fn a_plural_ending_is_reported_by_one_rule_in_crates_and_in_apps() {
+        for forms in [r#"if n == 1 { "" } else { "s" }"#, r#"if n == 1 { " was" } else { "s were" }"#, r#"match n { 1 => "", _ => "s" }"#] {
+            let src = format!("fn note(n: usize) -> String {{\n    format!(\"{{n}} page{{}} left out\", {forms})\n}}\n");
+            for (path, rule) in [(PATH, "spliced-plural"), ("apps/vectorcraft/src/printing.rs", "optional-part")] {
+                let found = lint_file(path, &src, &Ctx::default());
+                let found: Vec<_> =
+                    found.iter().map(|h| (h.rule.id(), h.line)).filter(|(id, _)| ["optional-part", "spliced-plural"].contains(id)).collect();
+                assert_eq!(found, [(rule, 2)], "{path}: {forms}");
+            }
         }
     }
 

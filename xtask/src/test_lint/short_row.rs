@@ -39,16 +39,18 @@ const WRONG: [&str; 15] = [
 
 /// The short rows that the change since `base` adds. `files` are the files of the work tree.
 pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit>, String> {
-    let catalogs: Vec<String> = files.iter().filter(|path| is_catalog(path)).cloned().collect();
     let list = git(root, &["diff", "--name-only", "-z", "--no-renames", base, "--", "*.tsv"])?;
     let added = git(root, &["ls-files", "-z", "--others", "--exclude-standard", "--", "*.tsv"])?;
     let changed: HashSet<&str> = list.split('\0').chain(added.split('\0')).collect();
-    let changed: Vec<&String> = catalogs.iter().filter(|path| changed.contains(path.as_str())).collect();
+    let changed: Vec<&String> = files.iter().filter(|path| is_catalog(path) && changed.contains(path.as_str())).collect();
     let mut found = in_files(root, &changed);
     if found.is_empty() {
         return Ok(vec![]);
     }
-    // A row that another catalog has is a translation of a text that the app already has.
+    // A row that a catalog of `base` has is a text that the app already has. The change can rename or delete that
+    // catalog, so the paths come from `base`.
+    let list = git(root, &["ls-tree", "-r", "-z", "--name-only", base])?;
+    let catalogs: Vec<String> = list.split('\0').filter(|path| is_catalog(path)).map(str::to_owned).collect();
     let before = texts_at(root, base, &catalogs)?;
     let known: HashSet<String> = before.values().flat_map(|text| every_short_row(text)).map(|(_, english, _)| english).collect();
     found.retain(|(_, english)| !known.contains(english));
@@ -117,6 +119,11 @@ mod tests {
 
     /// The files and the lines of the hits when the files of `base` change to those of `work`, and the report.
     fn hits(base: &[(&str, &str)], work: &[(&str, &str)]) -> (Vec<(String, usize)>, String) {
+        hits_without(base, &[], work)
+    }
+
+    /// The same as [`hits`], when the change also deletes the files `gone` of `base`.
+    fn hits_without(base: &[(&str, &str)], gone: &[&str], work: &[(&str, &str)]) -> (Vec<(String, usize)>, String) {
         let repo = tempfile::Builder::new().prefix("test-lint-short-row-").tempdir().unwrap();
         let root = repo.path();
         let write = |files: &[(&str, &str)]| {
@@ -129,6 +136,7 @@ mod tests {
         write(base);
         git(root, &["add", "-A"]).unwrap();
         let tree = git(root, &["write-tree"]).unwrap();
+        gone.iter().for_each(|path| std::fs::remove_file(root.join(path)).unwrap());
         write(work);
         let files = crate::repo_files(root).unwrap();
         let found = since(root, &tree, &files).unwrap();
@@ -155,6 +163,16 @@ mod tests {
         let kept = format!("# test-lint: allow short-row the code quotes each name\n{de}");
         assert_eq!(hits(&[(DE, &kept), (LO, "")], &[(LO, "@msg\tcomments\tຄຳເຫັນ\n")]).0, [], "the other catalog gives a reason");
         assert_eq!(hits(&[(DE, de)], &[("crates/x/words.tsv", "@msg\tstyles\tStile\n")]).0, [], "no catalog");
+    }
+
+    #[test]
+    fn a_row_of_a_catalog_that_the_change_renames_or_deletes_is_not_new() {
+        let de = "@msg\tcomments\tKommentare\n";
+        let more = format!("{de}@msg\tstyles\tStile\n");
+        assert_eq!(hits_without(&[(DE, de)], &[DE], &[(LO, &more)]).0, [(LO.to_owned(), 2)], "renamed, with one new row");
+        assert_eq!(hits_without(&[(DE, de), (LO, "")], &[DE], &[(LO, de)]).0, [], "moved into a catalog that stays");
+        let words = "crates/x/words.tsv";
+        assert_eq!(hits_without(&[(words, de)], &[words], &[(LO, de)]).0, [(LO.to_owned(), 1)], "the deleted file is no catalog");
     }
 
     #[test]
