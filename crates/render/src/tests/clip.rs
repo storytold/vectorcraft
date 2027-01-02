@@ -45,6 +45,11 @@ fn with_effect(mut n: Node, id: &str, params: serde_json::Value) -> Node {
 /// A red image of `side` x `side` pixels, 60 pt wide and high with its top left corner at (60, 20),
 /// in a clip group for each of `clips`, the innermost first, all of it placed by `place`.
 fn clipped_image(side: u32, clips: &[Rect], place: Affine) -> Document {
+    image_in_clips(side, clips.iter().copied().map(rect), place)
+}
+
+/// [`clipped_image`] with clips of any shape.
+fn image_in_clips(side: u32, clips: impl IntoIterator<Item = PathData>, place: Affine) -> Document {
     let mut d = Document::new(180.0, 120.0);
     let png = super::encoded(image::RgbImage::from_pixel(side, side, image::Rgb([255, 0, 0])).into(), image::ImageFormat::Png);
     d.images.insert("red".into(), vectorcraft_doc::ImageBlob::new("image/png", png));
@@ -58,8 +63,8 @@ fn clipped_image(side: u32, clips: &[Rect], place: Affine) -> Document {
         pixels: None,
     };
     let mut art = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
-    for &clip in clips {
-        let children = vec![path(&mut d, rect(clip), FillRule::NonZero), Arc::new(art)];
+    for clip in clips {
+        let children = vec![path(&mut d, clip, FillRule::NonZero), Arc::new(art)];
         art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
     }
     art.transform(place, false);
@@ -108,6 +113,36 @@ fn an_image_ends_at_its_edge_in_a_clip_that_reaches_past_it() {
                         let case = format!("{side} px, {placed}, {} clips, {anti_alias:?}: {at}", clips.len());
                         assert_eq!(img.pixel(p.x as u32, p.y as u32), color, "{case}");
                     }
+                }
+            }
+        }
+    }
+}
+
+/// An image of few pixels ends at its own edge and at the curve of its clip, when the clip is an ellipse that
+/// reaches past the image on three sides.
+#[test]
+fn an_image_ends_at_its_edge_in_a_round_clip_that_reaches_past_it() {
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    let points = [
+        ((50.0, 50.0), WHITE, "left of the image"),
+        ((72.0, 15.0), WHITE, "above the image"),
+        ((72.0, 85.0), WHITE, "below the image"),
+        ((107.0, 50.0), WHITE, "right of the ellipse"),
+        ((65.0, 50.0), RED, "inside the left edge"),
+        ((95.0, 50.0), RED, "inside the ellipse's right side"),
+        ((72.0, 25.0), RED, "inside the top edge"),
+        ((72.0, 75.0), RED, "inside the bottom edge"),
+    ];
+    for side in [1, 4] {
+        for (placed, place) in placements() {
+            let d = image_in_clips(side, [shapes::ellipse(Rect::new(38.0, 10.0, 102.0, 90.0))], place);
+            for anti_alias in [AntiAlias::Art, AntiAlias::None] {
+                let img = over_white(&d, anti_alias);
+                for ((x, y), color, at) in points {
+                    let p = place * Point::new(x, y);
+                    assert_eq!(img.pixel(p.x as u32, p.y as u32), color, "{side} px, {placed}, {anti_alias:?}: {at}");
                 }
             }
         }
