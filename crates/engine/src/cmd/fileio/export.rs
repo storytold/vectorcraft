@@ -18,6 +18,7 @@ use crate::DocState;
 
 use super::super::clipboard::resources::{ArtUsers, cut_to_layers, retain_art_symbols_and_patterns};
 use super::super::links::{LinkBase, LinkPaths};
+use super::super::object::can_draw_brush_art;
 use super::super::place::document::{PlacedLinks, placed_links, with_placed_files};
 use super::super::{Result, Session, bad, check_switches, edit, is_reading_saved_step, number_or, str_param, switch_or, text_param};
 use super::clip_region::{ClipRegion, ClipWork};
@@ -793,7 +794,8 @@ fn drawn_resources(art: &Document, with_brushes: bool) -> DrawnResources {
     let mut brush_art: Vec<Arc<Node>> = vec![];
     let mut used = HashSet::new();
     let mut look: Vec<_> = drawn.layers.iter().cloned().map(|n| (n, false)).collect();
-    // Each round looks at the art that the round before it found.
+    // Each round looks at the art that the round before it found, the first one at the layers.
+    let mut in_layers = true;
     while !look.is_empty() {
         let (mut held, mut masks): (Vec<Arc<Node>>, _) = (vec![], HashSet::new());
         for (part, root) in &look {
@@ -811,6 +813,9 @@ fn drawn_resources(art: &Document, with_brushes: bool) -> DrawnResources {
                         && (in_blend || (stroke.visible && !stroke.paint.is_none() && (stroke.opacity > 0.0 || stroke.opacity.is_nan())))
                         && let Some((brush, stroke)) = brushes.resolved_stroke(art, stroke)
                     {
+                        if in_layers && !painting.contains(&(Arc::as_ptr(&brush), 0)) && !can_draw_brush_art(art, n, &brush, &stroke) {
+                            continue;
+                        }
                         let path = || (!in_blend && matches!(n.kind, NodeKind::Path { .. })).then(|| n.stroke_path()).flatten();
                         let tiles = brush.drawn_art(n, &stroke, path);
                         let first = brush_art.len();
@@ -837,6 +842,7 @@ fn drawn_resources(art: &Document, with_brushes: bool) -> DrawnResources {
         look = held.into_iter().map(|n| (n, false)).collect();
         look.extend(art_added(&drawn, &found, &used));
         used = found;
+        in_layers = false;
     }
     DrawnResources { names: overridden.names(used), files, brushes: brush_art }
 }
@@ -1300,66 +1306,6 @@ fn edit_children(n: &mut Arc<Node>, edit: &mut dyn FnMut(&mut Arc<Node>)) {
     }
 }
 
-/// `doc`, its placed documents groups already, without the scatter brushes of the paths in its layers that are too short
-/// for the first stamp ([`vectorcraft_brush::scatter_places_copy`]). A path keeps its brush when an effect of its own, of a
-/// stroke of it or of a group around it is visible, which can make it longer, and when it is in an object other than a
-/// plain group or layer, such as a symbol or a blend.
-fn without_stampless_brushes(doc: Cow<'_, Document>) -> Cow<'_, Document> {
-    type Draws<'a> = dyn FnMut(&vectorcraft_doc::StrokeLayer, &craft_geom::BezPath) -> bool + 'a;
-
-    fn take_off(n: &mut Arc<Node>, draws: &mut Draws<'_>) {
-        let mut effects = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(AppearanceItem::effects));
-        if effects.any(|e| e.visible) || n.extras().mounted_stroke_path.is_some() {
-            return;
-        }
-        if matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) {
-            edit_children(n, &mut |child| take_off(child, draws));
-            return;
-        }
-        let brushed = |item: &AppearanceItem| matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
-        if !matches!(n.kind, NodeKind::Path { .. }) || !n.appearance.items.iter().any(brushed) {
-            return;
-        }
-        let Some(path) = n.stroke_path() else { return };
-        let mut without = vec![];
-        for (i, item) in n.appearance.items.iter().enumerate() {
-            if let AppearanceItem::Stroke(stroke) = item
-                && !draws(stroke, &path)
-            {
-                without.push(i);
-            }
-        }
-        for i in without {
-            if let Some(AppearanceItem::Stroke(stroke)) = Arc::make_mut(n).appearance.items.get_mut(i) {
-                stroke.brush = None;
-            }
-        }
-    }
-
-    if !doc.unknown.contains_key(vectorcraft_brush::DOC_KEY) && doc.placed_resource_documents().next().is_none() {
-        return doc;
-    }
-    let brushes = vectorcraft_brush::BrushLookup::default();
-    // The width of the art of each scatter brush. `brushes` keeps the addresses in use.
-    let mut widths = HashMap::new();
-    let mut draws = |stroke: &vectorcraft_doc::StrokeLayer, path: &craft_geom::BezPath| {
-        let Some((brush, stroke)) = brushes.resolved_stroke(&doc, stroke) else { return true };
-        let vectorcraft_brush::BrushKind::Scatter(scatter) = &brush.kind else { return true };
-        let width = *widths.entry(Arc::as_ptr(&brush)).or_insert_with(|| vectorcraft_brush::scatter_art_width_in(&doc, scatter));
-        width.is_some_and(|width| vectorcraft_brush::scatter_places_copy(&brush, width, path, &stroke))
-    };
-    let mut layers = doc.layers.clone();
-    for layer in &mut layers {
-        take_off(layer, &mut draws);
-    }
-    if layers.iter().zip(&doc.layers).all(|(a, b)| Arc::ptr_eq(a, b)) {
-        return doc;
-    }
-    let mut out = doc.into_owned();
-    out.layers = layers;
-    Cow::Owned(out)
-}
-
 /// `doc` with an empty group for the art of each of its own brushes, except a brush whose art shows a placed document. The
 /// brushes of placed files stay as they are.
 fn without_own_brush_art(doc: &Document) -> Cow<'_, Document> {
@@ -1514,7 +1460,7 @@ pub(super) fn shaded_faces_warnings(doc: &Document, areas: Option<&[craft_geom::
         return vec![];
     }
     let placed = with_placed_as_groups(doc, held.hidden);
-    let doc = &*if held.weightless_brushes { placed } else { without_stampless_brushes(without_weightless_brushes(placed)) };
+    let doc = &*if held.weightless_brushes { placed } else { without_weightless_brushes(placed) };
     // Finding the art over the regions measures every object, so a document without such an effect skips it.
     if !holds_rendered_effects(doc) {
         return vec![];
@@ -1711,8 +1657,19 @@ pub(super) fn holds_rendered_effects(doc: &Document) -> bool {
         || vectorcraft_brush::mounted_libraries(doc).any(|(_, brushes)| brushes.values().any(in_brush))
 }
 
+/// [`with_art_as_symbols`] for the art of brushes and placed files ([`stored_art`]). Objects in such art can share an id, so
+/// each one gets an id of its own. New ids give each object its own copy of an opacity mask that it shares, so art that
+/// holds more than [`PlacedCounts::MOST`] objects with these copies keeps its ids.
+fn with_stored_as_symbols(mut doc: Document, stored: Vec<Arc<Node>>) -> Document {
+    let mut all = Vec::with_capacity(stored.len());
+    for art in stored {
+        let fits = art.count_with_masks() <= PlacedCounts::MOST;
+        all.push(if fits { Arc::new(doc.reid_drawn(Node::clone(&art))) } else { art });
+    }
+    with_art_as_symbols(doc, all)
+}
+
 /// `doc` with each tree of `art` as a symbol, and with an instance of each symbol in one group in front.
-/// Objects in the art of a brush can share an id, so each one gets an id of its own.
 fn with_art_as_symbols(mut doc: Document, art: Vec<Arc<Node>>) -> Document {
     let existing: HashSet<String> = doc.symbols.iter().map(|s| s.name.clone()).collect();
     let mut instances = vec![];
@@ -1723,7 +1680,6 @@ fn with_art_as_symbols(mut doc: Document, art: Vec<Arc<Node>>) -> Document {
         }
         let instance = NodeKind::SymbolInstance { symbol: name.clone(), xf: craft_geom::Affine::IDENTITY };
         instances.push(Arc::new(Node::new(doc.alloc_id(), instance)));
-        let art = Arc::new(doc.reid(&art));
         doc.symbols.push(Symbol { name, art, dynamic: false });
     }
     let id = doc.alloc_id();
@@ -1745,7 +1701,7 @@ fn shaded_faces_warnings_in(shown: &Document, held: HeldArt) -> Vec<String> {
         stored = stored.iter().map(|art| tree.printed_root(art, false)).collect();
     }
     if !stored.is_empty() {
-        drawn = faces_in(&with_art_as_symbols(shown.clone(), stored));
+        drawn = faces_in(&with_stored_as_symbols(shown.clone(), stored));
     }
     let shown = with_drawn_definitions(drawn, held);
     // Each tree of art with whether it is the layers.
@@ -1861,12 +1817,13 @@ fn held_art_over(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt, el
 /// group outside its clipping path do not count. Neither do the effects of a member that its group draws outside the
 /// area, unless an effect of the group reads the members together ([`MembersElsewhere::EffectsOff`]). Objects at 0%
 /// opacity do not count where `held` leaves them out ([`leave_out_clear_art`]). The art of a brush counts for the
-/// strokes that draw with it, which strokes at weight 0 ([`without_weightless_brushes`]) and strokes too short for a stamp
-/// ([`without_stampless_brushes`]) do not in a picture. In a vector file the writer counts the brush art that strokes
-/// draw, so this check skips the document's own brushes except those whose art shows a placed document
-/// ([`without_own_brush_art`]). The art of a placed file counts as that of a group ([`with_placed_as_groups`]). The fill
-/// of an open path that the document setup leaves out does not count ([`Document::with_open_fills_hidden`]). `None`
-/// checks the whole document, and an empty list no art ([`Encoded::areas`]).
+/// strokes that draw with it, which strokes at weight 0 do not in a picture ([`without_weightless_brushes`]), and strokes
+/// too short for the first copy of a scatter brush do not in any file ([`can_draw_brush_art`]). In a vector file the
+/// writer counts the brush art that strokes draw, so this check skips the document's own brushes except those whose art
+/// shows a placed document ([`without_own_brush_art`]). The art of a placed file counts as that of a group
+/// ([`with_placed_as_groups`]). The fill of an open path that the document setup leaves out does not count
+/// ([`Document::with_open_fills_hidden`]). `None` checks the whole document, and an empty list no art
+/// ([`Encoded::areas`]).
 ///
 /// [`leaves_drawn_effect_incomplete`]: vectorcraft_render::effects::leaves_drawn_effect_incomplete
 pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom::Rect]>, held: HeldArt, warnings: &mut Vec<String>) {
@@ -1880,7 +1837,7 @@ pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom
         let doc = &*doc.with_open_fills_hidden();
         let doc = &*if held.weightless_brushes { without_own_brush_art(doc) } else { Cow::Borrowed(doc) };
         let placed = with_placed_as_groups(doc, held.hidden);
-        let mut scoped = if held.weightless_brushes { placed } else { without_stampless_brushes(without_weightless_brushes(placed)) };
+        let mut scoped = if held.weightless_brushes { placed } else { without_weightless_brushes(placed) };
         if !held.clear {
             scoped = with_clear_art_of_instances(scoped);
         }
@@ -2273,7 +2230,7 @@ fn without_covered_patterns(doc: &mut Document) {
 /// that holds `held`. `None` when there is none.
 fn with_stored_art(whole: Document, shown: &Document, held: HeldArt) -> Option<Document> {
     let stored = stored_art(shown, held);
-    (!stored.is_empty()).then(|| with_art_as_symbols(whole, stored))
+    (!stored.is_empty()).then(|| with_stored_as_symbols(whole, stored))
 }
 
 /// Whether baking the `written` art of `doc` for a vector file leaves an effect incomplete ([`probing_bake`]).
@@ -3463,6 +3420,11 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         }
         search.clips.is_empty() || painted_box(&drawn, symbols, renderer).is_none_or(|b| search.shows(b + to_place.translation(), regions))
     }
+    /// Whether `n` is a layer without a look of its own that holds nothing but such layers.
+    fn is_empty_layer(n: &Node) -> bool {
+        let empty = || n.children().into_iter().flatten().all(|c| is_empty_layer(c));
+        matches!(n.kind, NodeKind::Layer { clip: false, .. }) && has_plain_look(n) && empty()
+    }
     /// `n`, which shows in `regions` only, with the art of its opacity mask there, for
     /// [`ArtboardCrop::Shown`]. `None` when its mask is drawn, has no art there and hides what is outside that art.
     /// The mask of an object whose effects move or reshape it, which move its mask too, stays whole.
@@ -3486,13 +3448,13 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         } else {
             let art = vectorcraft_doc::symbol_overrides::root_shown(&mask.art);
             let clips = std::mem::take(&mut search.clips);
-            let left = kept(&art, symbols, regions, renderer, crop, search);
+            let left = kept(&art, symbols, regions, renderer, crop, search).filter(|art| !is_empty_layer(art));
             search.clips = clips;
             // The stored art keeps its address reserved for this cache entry.
             search.masks.insert(key, (mask.art.clone(), left.clone()));
             left
         };
-        let hides = matches!(crop, ArtboardCrop::Shown { masked: true, .. }) && !mask.disabled && mask.clip && !mask.invert;
+        let hides = matches!(crop, ArtboardCrop::Shown { masked: true, .. }) && !mask.disabled && mask.clip != mask.invert;
         if left.is_none() && hides {
             return None;
         }

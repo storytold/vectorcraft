@@ -1829,38 +1829,46 @@ fn shown_art_preserves_sharing_in_nested_opacity_masks() {
     }
 }
 
-/// An object on the artboard shows nothing there when its clipping opacity mask lies beside the artboard. It
-/// shows without the mask when the mask is inverted, disabled or does not clip, and in a file that leaves out
-/// opacity masks.
+/// An object on the artboard shows nothing there when its opacity mask lies beside the artboard and hides what is
+/// outside its art, as a mask with either Clip or Invert Mask on does. It shows without the mask when both are on or
+/// off, when the mask is disabled, and in a file that leaves out opacity masks. The art of the mask counts also when
+/// it is in layers.
 #[test]
 fn shown_art_drops_objects_hidden_by_an_opacity_mask_outside_the_artboard() {
     use craft_geom::{Rect, shapes};
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{Appearance, Node, OpacityMask};
+    use vectorcraft_doc::{Appearance, LayerColor, Node, OpacityMask};
 
     let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
     let square = |doc: &mut vectorcraft_doc::Document, x| {
         let path = shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 20.0));
         Node::path(doc.alloc_id(), path, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0))
     };
-    let mask = OpacityMask::new(square(&mut doc, 110.0), true);
-    let cases = [(true, false, false, false), (true, true, false, true), (true, false, true, true), (false, false, false, true)];
-    let cases = cases.map(|(clip, invert, disabled, stays)| {
-        let mut object = square(&mut doc, 10.0);
-        let id = object.id;
-        let mask = OpacityMask { clip, invert, disabled, ..mask.clone() };
-        object.extras_mut().mask = Some(Box::new(mask));
-        doc.insert(doc.default_layer(), usize::MAX, object).unwrap();
-        (clip, invert, disabled, stays, id)
-    });
+    let beside = square(&mut doc, 110.0);
+    let mut in_layers = square(&mut doc, 110.0);
+    for name in ["Sublayer", "Layer"] {
+        let mut layer = Node::layer(doc.alloc_id(), name, LayerColor::Preset(0));
+        layer.children_mut().unwrap().push(std::sync::Arc::new(in_layers));
+        in_layers = layer;
+    }
+    let cases =
+        [(true, false, false, false), (true, true, false, true), (true, false, true, true), (false, false, false, true), (false, true, false, false)];
+    let mut objects = vec![];
+    for (art, place) in [(beside, "alone"), (in_layers, "in layers")] {
+        for (clip, invert, disabled, stays) in cases {
+            let mut object = square(&mut doc, 10.0);
+            objects.push((object.id, stays, format!("mask art {place}, clip {clip}, invert {invert}, disabled {disabled}")));
+            object.extras_mut().mask = Some(Box::new(OpacityMask { invert, disabled, ..OpacityMask::new(art.clone(), clip) }));
+            doc.insert(doc.default_layer(), usize::MAX, object).unwrap();
+        }
+    }
     for masked in [true, false] {
         let shown = super::export::shown_art_in(&doc, &[doc.artboards[0].rect], HiddenArtwork::Omitted, masked);
-        for (clip, invert, disabled, stays, id) in cases {
-            let what = format!("masks drawn {masked}, clip {clip}, invert {invert}, disabled {disabled}");
-            let object = shown.node(id);
-            assert_eq!(object.is_some(), stays || !masked, "{what}");
+        for (id, stays, what) in &objects {
+            let object = shown.node(*id);
+            assert_eq!(object.is_some(), *stays || !masked, "masks drawn {masked}, {what}");
             if let Some(object) = object {
-                assert!(object.extras().mask.is_none(), "{what}");
+                assert!(object.extras().mask.is_none(), "masks drawn {masked}, {what}");
             }
         }
     }
