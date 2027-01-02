@@ -5,6 +5,7 @@ use super::{
     Arc, BTreeMap, BTreeSet, FontDb, FontFace, HashMap, TextObject, drawn_hyphen, own_paint, shown_repeat, shown_text, standard_paragraphs,
     without_soft_hyphens, xml_text_char,
 };
+use crate::css::{FaceNames, same_family};
 use vectorcraft_doc::Document;
 use vectorcraft_text::embed::{Embedding, variation_sequences};
 use vectorcraft_text::{PositionedGlyph, TextLayout};
@@ -165,14 +166,36 @@ pub(super) fn used_fonts(t: &TextObject, lay: &TextLayout) -> Vec<UsedFont> {
     }
     // The selector can be drawn in another font than the character, whose font has the form for the two.
     let clusters = text_clusters(lay);
+    let mut names = RunNames { t, names: HashMap::new() };
     for (at, run, sequence) in apart {
         let drawn = clusters.range(..=at).next_back().map(|(_, g)| g).filter(|g| at < g.byte + g.len);
-        let Some(g) = drawn.filter(|g| g.image.is_none() && g.colour.is_none() && first.get(g.run) == Some(&run)) else { continue };
-        if let Some(font) = places.get(&(g.font_id, run)).copied().flatten().and_then(|place| used.get_mut(place)) {
+        let Some(g) = drawn.filter(|g| g.image.is_none() && g.colour.is_none()) else { continue };
+        let Some(&own) = first.get(g.run).filter(|&&own| names.alike(own, run)) else { continue };
+        if let Some(font) = places.get(&(g.font_id, own)).copied().flatten().and_then(|place| used.get_mut(place)) {
             font.chars.plain_sequences.insert(sequence);
         }
     }
     used
+}
+
+/// How the file names the fonts of the runs of `t`, looked up once for each run that is asked for.
+struct RunNames<'a> {
+    t: &'a TextObject,
+    names: HashMap<usize, Option<FaceNames>>,
+}
+
+impl RunNames<'_> {
+    /// Whether the file describes the fonts of runs `a` and `b` alike, as it does for two spellings of a style.
+    fn alike(&mut self, a: usize, b: usize) -> bool {
+        if a == b {
+            return true;
+        }
+        for run in [a, b] {
+            self.names.entry(run).or_insert_with(|| self.t.runs.get(run).map(|r| FaceNames::of(&r.style)));
+        }
+        let (Some(Some(a)), Some(Some(b))) = (self.names.get(&a), self.names.get(&b)) else { return false };
+        (a.weight, a.italic, a.stretch) == (b.weight, b.italic, b.stretch) && same_family(a.first(), b.first())
+    }
 }
 
 /// A glyph of each cluster of the text that `lay` sets, by the byte offset where the cluster starts.

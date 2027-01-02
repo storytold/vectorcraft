@@ -778,10 +778,12 @@ fn standard_variation_warning_skips_a_soft_hyphen() {
     let st = style(FAMILY, "Regular");
     let embed = ExportOptions { embed_fonts: true, ..Default::default() };
     let other = style("Source Sans 3", "Regular");
-    for (written, pairs, warned) in [
-        (vec![("क\u{fe00}", st.clone())], 2, true),
-        (vec![("क\u{ad}\u{fe00}", st.clone())], 2, true),
-        (vec![("क", st.clone()), ("\u{ad}\u{fe00}", other)], 1, false),
+    for (written, expected) in [
+        (vec![("क\u{fe00}", st.clone())], 1),
+        (vec![("क\u{ad}\u{fe00}", st.clone())], 1),
+        // Another spelling of the style names the same font.
+        (vec![("क", st.clone()), ("\u{ad}\u{fe00}", style(FAMILY, "regular"))], 1),
+        (vec![("क", st.clone()), ("\u{ad}\u{fe00}", other)], 0),
     ] {
         let mut d = Document::new(300.0, 200.0);
         let mut standard = text(Point::new(20.0, 60.0), &written);
@@ -794,9 +796,11 @@ fn standard_variation_warning_skips_a_soft_hyphen() {
         add(&mut d, shaped);
 
         let o = export_full(&d, &embed, None);
-        assert_eq!(o.svg.matches("क\u{fe00}").count(), pairs, "{}", o.svg);
+        let characters: String = o.svg.split('<').filter_map(|part| part.split_once('>')).map(|(_, characters)| characters).collect();
+        assert_eq!(characters.matches("क\u{fe00}").count(), 2, "{}", o.svg);
         let warnings = o.warnings.iter().filter(|w| w.contains(FAMILY) && w.contains("variation selectors")).count();
-        assert_eq!(warnings, usize::from(warned), "{pairs} pairs: {:?}", o.warnings);
+        let runs: Vec<_> = written.iter().map(|(s, st)| (*s, &st.font_family, &st.font_style)).collect();
+        assert_eq!(warnings, expected, "{runs:?}: {:?}", o.warnings);
     }
 }
 
