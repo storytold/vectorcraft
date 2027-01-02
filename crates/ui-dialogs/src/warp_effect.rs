@@ -2,6 +2,7 @@
 //! different schema.
 use std::sync::LazyLock;
 
+use craft::behavior::Mixed;
 use craft::ui::contract::{Bind, Entry, MemoProps, Show as _};
 use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamKind};
 use craft::ui::pickers::Select;
@@ -93,16 +94,16 @@ pub fn static_style(id: &str) -> &'static str {
     WARP_STYLES.iter().find(|(style, _)| *style == id).or(WARP_STYLES.first()).map_or("arc", |(style, _)| *style)
 }
 
-/// The Style row: a select over the warp styles, each with its grid glyph (the closed face shows the held one). A pick
-/// writes the style suffix under `key` and `true` under `styleChosen`, so a mixed selection changes style only once one
-/// was chosen. `current` is the style the row opens on.
+/// The Style row: a select over the warp styles, each with its grid glyph (the closed face shows the held one, and none
+/// while `key` is marked mixed). A pick writes the style suffix under `key` and `true` under `styleChosen`, so a mixed
+/// selection changes style only once one was chosen. `current` is the style the row opens on.
 pub fn style_param(key: &str, current: &str) -> Param {
     let field = key.to_owned();
     Param::custom(key, row_label(tl!("Style:")), move |ui, fields, _| {
-        let held = static_style(fields.text(&field).unwrap_or_default());
+        let held = if fields.is_mixed(&field) { Mixed::Mixed } else { Mixed::Same(static_style(fields.text(&field).unwrap_or_default())) };
         let entries = style_entries(true);
         let out = Select::new(row_label(tl!("Style:")), Bind::given(held), &entries).show(ui);
-        if let Some(&style) = out.events.committed().filter(|&&style| style != held) {
+        if let Some(&style) = out.events.committed().filter(|&&style| held != Mixed::Same(style)) {
             fields.set(field.as_str(), style);
             fields.set(STYLE_CHOSEN, true);
         }

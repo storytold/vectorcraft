@@ -321,6 +321,12 @@ mod tests {
         assert_eq!(spec(&app, blend).spacing, BlendSpacing::SmoothColor);
     }
 
+    /// The option fields of the open dialog that are mixed.
+    fn mixed(app: &VectorcraftApp) -> Vec<&'static str> {
+        let fields = fields(app);
+        ["spacing", "steps", "distance", "orientation"].into_iter().filter(|key| fields.is_mixed(key)).collect()
+    }
+
     #[test]
     fn on_several_blends_ok_sets_only_the_fields_changed() {
         let mut app = app();
@@ -338,27 +344,43 @@ mod tests {
             ((sa.spacing, sa.orientation), (sb.spacing, sb.orientation))
         };
         app.run("select.set", json!({"ids": [a, b]})).unwrap();
-        // The dialog shows the first blend's options; changing only the orientation leaves each
-        // blend's spacing as it was.
+        // OK on the mixed options keeps the ones of each blend and records no undo step.
+        let (made, depth) = (both(&app), app.session.doc().unwrap().history.undo.len());
+        app.run("ui.blendOptions", json!({})).unwrap();
+        assert_eq!(mixed(&app), ["spacing", "steps", "distance", "orientation"]);
+        frame(&mut app);
+        confirm(&mut app);
+        assert!(!is_open(&app));
+        assert_eq!((both(&app), app.session.doc().unwrap().history.undo.len()), (made, depth));
+        // Changing only the orientation leaves each blend's spacing as it was.
         app.run("ui.blendOptions", json!({})).unwrap();
         set(&app, "orientation", json!("path"));
         frame(&mut app);
         confirm(&mut app);
         let path = BlendOrientation::AlignToPath;
         assert_eq!(both(&app), ((BlendSpacing::Steps(3), path), (BlendSpacing::Distance(12.0), path)));
-        // Changing only the step count gives both blends that count and keeps their orientation.
+        // Specified Steps with a count gives both blends that spacing and keeps their orientation.
         app.run("object.blend.options", json!({"id": b, "orientation": "page"})).unwrap();
         app.run("ui.blendOptions", json!({})).unwrap();
+        set(&app, "spacing", json!("steps"));
         set(&app, "steps", json!(8));
         frame(&mut app);
         confirm(&mut app);
         assert_eq!(both(&app), ((BlendSpacing::Steps(8), path), (BlendSpacing::Steps(8), BlendOrientation::AlignToPage)));
-        // An orientation set back to the opened value sends nothing: each blend keeps its own.
+        // With one mode, a differing count alone is mixed, and setting it keeps the orientations.
+        app.run("object.blend.options", json!({"id": b, "steps": 5})).unwrap();
+        app.run("ui.blendOptions", json!({})).unwrap();
+        assert_eq!(mixed(&app), ["steps", "orientation"]);
+        set(&app, "steps", json!(6));
+        frame(&mut app);
+        confirm(&mut app);
+        assert_eq!(both(&app), ((BlendSpacing::Steps(6), path), (BlendSpacing::Steps(6), BlendOrientation::AlignToPage)));
+        // The first blend's orientation, picked while mixed, goes to both.
         app.run("ui.blendOptions", json!({})).unwrap();
         set(&app, "orientation", json!("path"));
         frame(&mut app);
         confirm(&mut app);
-        assert_eq!(both(&app), ((BlendSpacing::Steps(8), path), (BlendSpacing::Steps(8), BlendOrientation::AlignToPage)));
+        assert_eq!(both(&app), ((BlendSpacing::Steps(6), path), (BlendSpacing::Steps(6), path)));
         // OK without changes changes nothing and records no undo step.
         let depth = app.session.doc().unwrap().history.undo.len();
         app.run("ui.blendOptions", json!({})).unwrap();

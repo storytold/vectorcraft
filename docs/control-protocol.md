@@ -1572,8 +1572,9 @@ Object → Envelope Distort's dialogs open through their menu items or `ui.menuD
 Mesh… open `envelopeMesh` (`rows`, `cols`, `reset`, and `maintainShape` when resetting). Envelope Options…
 (`object.envelope.options`) opens `envelopeOptions` (`antiAlias`, `preserveShape`, `fidelity`, `distortAppearance`,
 `distortLinearGradients`, `distortPatternFills`) with the selected envelope's values, or with nothing selected the
-defaults for new envelopes. They preview live while an envelope is involved, and `ui.dialog.confirm` keeps the result
-as one undo step.
+defaults for new envelopes. A field in which the selected envelopes differ is missing from the dialog's fields until it
+is set, and each envelope keeps its own value for it. The dialogs preview live while an envelope is involved, and
+`ui.dialog.confirm` keeps the result as one undo step, or records none when no envelope changes.
 
 Liquify Tool Options: double-clicking a Liquify tool (`tool.options {tool: "twirl"}`) opens a `liquifyOptions` dialog.
 Its fields are `tool`, the Global Brush Dimensions `width`, `height` (pt), `angle`, `intensity` (%) and `usePressure`,
@@ -1624,7 +1625,9 @@ that type's built-in views and the saved presets (`ui.perspectiveUserPreset<type
 
 Blend Options (Object › Blend › Blend Options…, `ui.blendOptions`, the Blend tool's double-click, Alt-click and
 toolbar button) opens the `blendOptions` dialog on the selected blend's options: `spacing` (`smooth` | `steps` |
-`distance`), `steps`, `distance` (pt), `orientation` (`page` | `path`) and `preview`; it previews live and
+`distance`), `steps`, `distance` (pt), `orientation` (`page` | `path`) and `preview`. A field in which the selected
+blends differ is missing until it is set, and each blend keeps its own value for it. To give blends with different
+spacings one count, set `spacing` first and then `steps` or `distance`. The dialog previews live and
 `ui.dialog.confirm` keeps the change as one undo step. With no blend selected (`__target: "defaults"`) OK sets what
 new blends start with. Object › Blend › Make… and its shortcut open the same dialog (`__target: "make"`) when two or
 more objects are selected, on the options new blends start with (or those of a blend among the objects): with

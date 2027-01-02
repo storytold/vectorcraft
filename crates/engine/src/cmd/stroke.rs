@@ -669,6 +669,8 @@ impl Session {
     /// selected, the next object drawn's ([`Session::new_art_stroke`]), and so while the Live Paint
     /// Bucket is the active tool (the stroke it paints with). None without a document or the
     /// selection's stroke. Selected type paths show their active stroke row when it applies to every target, else their top stroke.
+    /// The art of graph designs drawn in graph series, which `stroke.set` leaves out, gives its stroke only when
+    /// nothing else is selected.
     pub fn shown_stroke(&self) -> Option<StrokeLayer> {
         let st = self.active()?;
         if self.tool_paints(true) {
@@ -684,13 +686,15 @@ impl Session {
         }
         let Some(first) = st.selection.objects.first() else { return Some(self.new_art_stroke()) };
         let first = st.doc.node(*first)?;
+        let is_design_art = |n: &Node| super::graph::is_design_art(&st.doc, n.id);
         // An active row belongs to the subject that draws the selected object.
-        if let Some(index) = self.appearance_item() {
+        if let Some(index) = self.edited_appearance_item() {
             let owner = self.first_appearance_subject().unwrap_or(first);
             if let Some(i) = owner.appearance.item_of_kind(Some(index), false) {
                 return owner.appearance.stroke_at(Some(i)).cloned();
             }
         }
+        let mut design_art = None;
         // A Live Paint group without edges shows the next selected object's stroke; any other object
         // without a painted object shows none. A face or edge selected with its Live Paint group counts
         // with the group, wherever it is in the selection.
@@ -699,14 +703,15 @@ impl Session {
             let Some(n) = st.doc.node(*id).map(|n| appearance_owner(&st.doc, n)) else { continue };
             let mut nodes = vec![];
             edited_by_stroke_set(n, &mut nodes);
-            if let Some(n) = nodes.first() {
+            if let Some(n) = nodes.iter().find(|n| !is_design_art(n)) {
                 return node_stroke(n);
             }
-            if !is_live_paint(n) {
+            if nodes.is_empty() && !is_live_paint(n) && !is_design_art(n) {
                 return None;
             }
+            design_art = design_art.or(nodes.first().copied());
         }
-        None
+        design_art.and_then(node_stroke)
     }
 
     /// Returns the whole-object stroke behind the Stroke proxy ([`Session::proxy_source`]).
@@ -917,7 +922,8 @@ impl DocState {
     /// Which Stroke panel values the selected objects' strokes (type: every run's) don't share,
     /// and whether Align Stroke applies to them (no open path among them). With an object of a
     /// dynamic symbol instance selected ([`DocState::selected_symbol_part`]), that object alone is
-    /// read. Selected type paths read their own top strokes and path closure. One walk of the
+    /// read. Selected type paths read their own top strokes and path closure. The art of graph designs
+    /// drawn in graph series counts only when nothing else is selected. One walk of the
     /// selection, so callers that ask every frame cache it by revision. Use [`Session::stroke_mixed`]
     /// to include the session's active type path stroke row.
     pub fn stroke_mixed(&self) -> StrokeMixed {
@@ -959,6 +965,13 @@ impl DocState {
                 if seen.insert(owner.id) {
                     read(owner, &mut nodes);
                 }
+            }
+            // The edits leave out the art of graph designs, which counts only when nothing else is selected.
+            let mut counts = super::graph::SeriesCounts::default();
+            let kept: Vec<&Node> =
+                nodes.iter().copied().filter(|n| !self.doc.is_graph_design_art_with(n.id, |group| counts.is_group(&self.doc, group))).collect();
+            if !kept.is_empty() {
+                nodes = kept;
             }
         }
         let mut strokes = vec![];

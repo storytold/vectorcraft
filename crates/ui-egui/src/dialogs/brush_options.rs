@@ -49,6 +49,7 @@ use super::color_context::OwnerProfiles;
 use super::set_rules::{set_choice, set_number_in};
 use super::{brush_art_options, form, host};
 use crate::VectorcraftApp;
+use crate::panels::brushes::options_brush;
 
 // PLAN: the `craft::ui::…` import paths above follow the framework crates' module layout; the app tree
 // has no other user of these components yet. `brush_art_options::{params, edited_def, fields,
@@ -148,11 +149,11 @@ fn variation_key(key: &str) -> String {
     format!("{key}Variation")
 }
 
-/// Open the options of brush `name` (default: the selected path's brush, else the current one).
+/// Open the options of brush `name` (default: the one that the Brushes panel shows for the selection).
 pub fn open(app: &mut VectorcraftApp, name: Option<&str>) -> Result<Value, String> {
     let name = match name {
         Some(n) => n.to_string(),
-        None => target(app).ok_or("no brush selected")?,
+        None => options_brush(app).ok_or("no brush selected")?,
     };
     let def = app.run("brush.get", json!({ "name": name }))?;
     let b = Brush::from_value(def.clone()).map_err(|e| e.to_string())?;
@@ -284,17 +285,10 @@ fn fields(b: &Brush, def: Value) -> Result<Map<String, Value>, String> {
     Ok(f)
 }
 
-/// Can Brush Options open without a name (the selected path's brush, else the current one, exists)?
+/// Can Brush Options open without a name (the brush the Brushes panel shows selected exists)?
 pub fn available(app: &VectorcraftApp) -> bool {
     let Some(st) = app.session.active() else { return false };
-    target(app).is_some_and(|n| vectorcraft_brush::find(&st.doc, &n).is_some())
-}
-
-/// The brush Brush Options opens on without a name: the selected path's brush, else the current one.
-fn target(app: &VectorcraftApp) -> Option<String> {
-    let st = app.session.active()?;
-    let selected = st.selection.objects.first().and_then(|id| vectorcraft_engine::cmd::drawn_brush(&st.doc, *id));
-    selected.map(str::to_string).or_else(|| vectorcraft_brush::current(&st.doc))
+    options_brush(app).is_some_and(|n| vectorcraft_brush::find(&st.doc, &n).is_some())
 }
 
 /// The brush that the first brushed stroke of path `id` paints with, in library `lib`.

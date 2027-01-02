@@ -969,6 +969,24 @@ fn a_full_kind_offers_nothing_to_add() {
     assert_eq!(app.ui.quick_actions["path"], kept);
 }
 
+/// Expand Shape is a Quick Action while any selected object is a live shape, whichever object was selected first.
+#[test]
+fn expand_shape_is_offered_when_any_selected_object_is_a_live_shape() {
+    let mut app = new_app();
+    let (path, live) = front_rect(&mut app);
+    let other = rect(&mut app, 80.0);
+    app.run("select.set", json!({"ids": [path, other]})).unwrap();
+    app.run("object.expandShape", json!({})).unwrap();
+    let mut offered = |picked: Value| {
+        app.run("select.set", json!({ "ids": picked })).unwrap();
+        ids(&mut app).iter().any(|id| id == "object.expandShape")
+    };
+    assert!(offered(json!([live])));
+    assert!(offered(json!([path, live])), "the path is selected first");
+    assert!(offered(json!([live, path])));
+    assert!(!offered(json!([path, other])), "neither is a live shape");
+}
+
 /// A default Quick Action the selection does not offer can't be added: Expand Shape, removed for a live rectangle, is
 /// not offered for a path that is not a live shape, so adding it there is an error and the More menu dims it.
 #[test]

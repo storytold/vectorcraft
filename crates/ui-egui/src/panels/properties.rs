@@ -600,7 +600,11 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
     // that is neither a clip group nor a clipping path.
     let ungroups =
         has_group && (!app.session.prefs.ungroup_keeps_clipping_masks || vectorcraft_engine::cmd::selection_has_ungroup_target(&app.session));
-    let is_live = matches!(kind, Some(NodeKind::Path { live: Some(l), .. }) if !matches!(**l, LiveShape::Path { .. }));
+    // Expand Shape turns every live shape among the selected objects into a plain path.
+    let is_live = app.session.active().is_some_and(|st| {
+        let live = |n: &Node| matches!(&n.kind, NodeKind::Path { live: Some(l), .. } if !matches!(**l, LiveShape::Path { .. }));
+        vectorcraft_engine::cmd::selected_root_ids(&app.session).iter().any(|id| st.doc.node(*id).is_some_and(live))
+    });
     // Blend Options for one selected blend, Merge Live Paint for a Live Paint group selected with more to merge into
     // it, as the Properties panel overview lists them
     // (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/properties-panel-overview.html>,

@@ -713,6 +713,17 @@ fn info_compares_the_options_of_the_masks() {
     s.execute("select.none", &json!({})).unwrap();
     assert_eq!(options(s.transparency_info()), (false, None, None));
 
+    // Whether the masks are disabled and linked, and whether an object has none.
+    let state = |info: vectorcraft_engine::cmd::TransparencyInfo| (info.unmasked, info.disabled, info.linked);
+    s.execute("transparency.setOpacityMask", &json!({"ids": [b.0], "disabled": true})).unwrap();
+    assert_eq!(state(s.transparency_info_of(&[a])), (false, Some(false), Some(true)));
+    assert_eq!(state(s.transparency_info_of(&[a, b])), (false, None, Some(true)), "only one mask is disabled");
+    assert_eq!(state(s.transparency_info_of(&[plain, b])), (true, Some(true), Some(true)));
+    s.execute("transparency.setOpacityMask", &json!({"ids": [b.0], "disabled": false, "linked": false})).unwrap();
+    assert_eq!(state(s.transparency_info_of(&[b, a])), (false, Some(false), None), "only one mask is linked");
+    assert_eq!(state(s.transparency_info_of(&[plain])), (true, None, None));
+    assert_eq!(state(s.transparency_info()), (false, None, None), "nothing is selected");
+
     let (path, other) = (rect(&mut s, 0.0, 20.0), rect(&mut s, 10.0, 20.0));
     s.execute("select.set", &json!({"ids": [path.0, other.0]})).unwrap();
     let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());

@@ -323,14 +323,27 @@ impl Session {
         (a.owner == n.id && a.index < len).then_some(a.index)
     }
 
-    /// The active Appearance row's opacity and blend mode, read from the first selected object's
-    /// stack or its type path's own stack while type paths are selected. None without an active row.
+    /// The active row ([`Self::appearance_item`]) as the edits without `item` take it. `None` also for a row of the art
+    /// of a graph design drawn in a graph series while other objects are selected: the edits leave that art out and
+    /// edit the other objects as a whole.
+    pub fn edited_appearance_item(&self) -> Option<usize> {
+        let index = self.appearance_item()?;
+        let st = self.active()?;
+        let is_art = |id: NodeId| super::graph::is_design_art(&st.doc, id);
+        let left_out = !st.selection.is_type_paths()
+            && self.first_appearance_subject().is_some_and(|n| is_art(n.id))
+            && st.selection.subjects().iter().any(|id| !is_art(*id));
+        (!left_out).then_some(index)
+    }
+
+    /// The opacity and blend mode of the active Appearance row ([`Self::edited_appearance_item`]), read from the first
+    /// selected object's stack or its type path's own stack while type paths are selected. None without an active row.
     pub fn appearance_item_transparency(&self) -> Option<(f32, BlendMode)> {
         let st = self.active()?;
         let n = self.first_appearance_subject()?;
         let shape = st.selection.is_type_paths().then(|| super::typepath::shape_of(n)).flatten();
         let n = if st.selection.is_type_paths() { shape.as_ref()? } else { n };
-        let it = n.appearance.items.get(self.appearance_item()?)?;
+        let it = n.appearance.items.get(self.edited_appearance_item()?)?;
         Some((it.opacity(), it.blend()))
     }
 

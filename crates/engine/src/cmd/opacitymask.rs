@@ -106,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transparency Info",
             [],
             None,
-            "{id?|ids?} → {ids, opacity: 0..100, blend, isolate, knockout: \"on\"|\"off\"|\"neutral\", knockoutShape, editingMask, pageIsolatedBlending, pageKnockoutGroup} the Transparency panel's values for `ids`, the selection, or the object whose mask is being edited. A value is null where those objects differ (or there are none). Without ids or id, the masked object supplies opacity and blend while its mask is edited. Outside mask editing, an object of a dynamic symbol instance selected by Direct Selection supplies its opacity and blend for this instance; editingMask is the id of the object whose mask is being edited, or null; the page values are the document's",
+            "{id?|ids?} → {ids, opacity: 0..100, blend, isolate, knockout: \"on\"|\"off\"|\"neutral\", knockoutShape, editingMask, pageIsolatedBlending, pageKnockoutGroup} the Transparency panel's values for `ids`, the selection, or the object whose mask is being edited. A value is null where those objects differ (or there are none). Without ids or id, the masked object supplies opacity and blend while its mask is edited. Without them, the art of graph designs in graph series, which transparency.set leaves out, counts only when nothing else is selected. Outside mask editing, an object of a dynamic symbol instance selected by Direct Selection supplies its opacity and blend for this instance; editingMask is the id of the object whose mask is being edited, or null; the page values are the document's",
             has_doc,
             info
         ),
@@ -219,6 +219,18 @@ fn can_make(s: &Session) -> std::result::Result<(), String> {
         named_objects(&st.doc, &st.selection.objects).len() <= 1
     };
     if one { super::maskedit::can_edit_mask(s) } else { Ok(()) }
+}
+
+/// Why [`make`] refuses a single object below the mask object, or a single target, that has a mask.
+const HAS_MASK: &str = "the object already has an opacity mask";
+
+/// Make Opacity Mask for the selection: an error when it masks a single object that has a mask already, which is the only
+/// one selected or the lower one of two. More objects below the topmost one go into a group, which has no mask.
+pub(super) fn can_make_for_selection(s: &Session) -> std::result::Result<(), String> {
+    let Ok(roots) = super::appearance::subject_roots(s) else { return Ok(()) };
+    let ([single] | [single, _]) = roots[..] else { return Ok(()) };
+    let masked = s.active().and_then(|st| st.doc.node(single)).is_some_and(|n| n.extras().mask.is_some());
+    if masked { Err(HAS_MASK.into()) } else { Ok(()) }
 }
 
 /// The outermost objects that `ids` name for [`make`], in paint order. Among several ids, a path of a
@@ -364,7 +376,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
         })?;
         let n = d.node_mut(target).ok_or(EngineError::NoNode(target))?;
         if n.extras().mask.is_some() {
-            return Err(EngineError::Other("the object already has an opacity mask".into()));
+            return Err(EngineError::Other(HAS_MASK.into()));
         }
         let mut m = OpacityMask::new(mask_art, clip);
         m.invert = invert;
@@ -507,10 +519,16 @@ pub struct TransparencyInfo {
     pub knockout_shape: Option<bool>,
     /// Whether any object that `transparency.setOpacityMask` edits has an opacity mask.
     pub has_mask: bool,
+    /// Whether any of those objects has no opacity mask.
+    pub unmasked: bool,
     /// The Clip option of those masks. An object without a mask does not count.
     pub clip: Option<bool>,
     /// The Invert Mask option of the same masks.
     pub invert: Option<bool>,
+    /// Whether the same masks are disabled.
+    pub disabled: Option<bool>,
+    /// Whether the same masks are linked to their objects.
+    pub linked: Option<bool>,
 }
 
 impl TransparencyInfo {
@@ -525,7 +543,8 @@ impl TransparencyInfo {
         let nodes = nodes_of(d, &ids);
         // A path of a compound path has its own mask, and the compound path supplies the rest.
         let members = (masked != ids).then(|| nodes_of(d, masked));
-        let masks: Vec<&OpacityMask> = members.as_ref().unwrap_or(&nodes).iter().filter_map(|n| n.extras().mask.as_deref()).collect();
+        let members = members.as_ref().unwrap_or(&nodes);
+        let masks: Vec<&OpacityMask> = members.iter().filter_map(|n| n.extras().mask.as_deref()).collect();
         Self {
             // Compared in hundredths of a percent, as shown.
             opacity: same(&nodes, |n| (n.opacity as f64 * 10_000.0).round() as i64).map(|o| o as f64 / 100.0),
@@ -534,8 +553,11 @@ impl TransparencyInfo {
             knockout: same(&nodes, |n| n.knockout),
             knockout_shape: same(&nodes, |n| n.knockout_shape),
             has_mask: !masks.is_empty(),
+            unmasked: masks.len() < members.len(),
             clip: same(&masks, |m| m.clip),
             invert: same(&masks, |m| m.invert),
+            disabled: same(&masks, |m| m.disabled),
+            linked: same(&masks, |m| m.linked),
             ids,
         }
     }
@@ -580,10 +602,17 @@ impl Session {
 
     /// The Transparency panel's values for the selection or for the object whose mask is being
     /// edited. An active type-path row supplies matched row values, with mixed values absent.
-    /// A selected dynamic symbol part supplies its opacity and blend mode.
+    /// A selected dynamic symbol part supplies its opacity and blend mode. The art of graph designs drawn
+    /// in graph series, which `transparency.set` leaves out, is a target only when nothing else is selected.
     pub fn transparency_info(&self) -> TransparencyInfo {
         match (self.active(), transparency_targets(self, &Value::Null), mask_targets(self, &Value::Null)) {
-            (Some(st), Ok(ids), Ok(masked)) => {
+            (Some(st), Ok(mut ids), Ok(masked)) => {
+                if st.doc.mask_edit.is_none() && !st.selection.is_type_paths() {
+                    let editable = super::appearance::drop_design_art(&st.doc, ids.clone());
+                    if !editable.is_empty() {
+                        ids = editable;
+                    }
+                }
                 let points = self.mesh_points_picked();
                 let mut info = TransparencyInfo::of(&st.doc, ids, &masked).with_mesh_points(&st.doc, points);
                 if st.doc.mask_edit.is_none()
@@ -694,5 +723,35 @@ mod tests {
         s.execute("select.none", &json!({})).unwrap();
         assert_eq!(can_make(&s), Ok(()));
         assert_eq!(found(), before + 1, "no roots: no sort");
+    }
+
+    /// Make Opacity Mask is offered for a selection exactly when it can run on it: a single object that would get the
+    /// mask has none, and several objects below the topmost one can have masks.
+    #[test]
+    fn make_is_offered_when_the_object_to_mask_has_no_mask() {
+        let (mut s, a, b) = session_with_two();
+        let [art, c, top] = [0, 1, 2].map(|i| {
+            let id = s.execute("shape.rectangle", &json!({"x": 20 * i, "y": 20, "width": 15, "height": 15})).unwrap();
+            id["id"].as_u64().unwrap()
+        });
+        s.execute("transparency.makeOpacityMask", &json!({"ids": [b, art]})).unwrap();
+        let make = crate::find_command("transparency.makeOpacityMask").unwrap();
+        for (ids, offered) in [
+            (vec![b], false),
+            (vec![b, c], false),
+            (vec![c, b], false),
+            (vec![a, b], true),
+            (vec![b, a], true),
+            (vec![b, c, top], true),
+            (vec![c, top], true),
+        ] {
+            select(&mut s, &ids);
+            assert_eq!(make.offered(&s).is_ok(), offered, "{ids:?}");
+            let made = s.execute("transparency.makeOpacityMask", &json!({}));
+            assert_eq!(made.is_ok(), offered, "{ids:?}: {made:?}");
+            if offered {
+                s.execute("edit.undo", &json!({})).unwrap();
+            }
+        }
     }
 }

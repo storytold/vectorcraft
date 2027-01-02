@@ -117,7 +117,7 @@ pub(crate) fn shown(app: &mut VectorcraftApp) -> Shown {
 /// instead of a dynamic symbol part or an Appearance fill or stroke.
 fn object_controls(app: &VectorcraftApp, editing: bool) -> bool {
     editing
-        || (app.session.appearance_item().is_none()
+        || (app.session.edited_appearance_item().is_none()
             && !app.session.active().is_some_and(|st| st.selection.symbol_part.is_some() || st.selection.is_type_paths()))
 }
 
@@ -368,11 +368,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             events = mask_row(app, ui, n.as_ref(), mask, editing, object);
         }
         Stack::new().show(ui, |ui, _| {
-            let label = if mask.is_some() { tl!("Release") } else { tl!("Make Mask") };
-            let enabled = object && (mask.is_some() || can_make);
+            // Release takes the mask off each of the objects that has one.
+            let label = if info.has_mask { tl!("Release") } else { tl!("Make Mask") };
+            let enabled = object && (info.has_mask || can_make);
             let button = Button::new(label).enabled(enabled).tooltip(tl!("Select the art (and, on top of it, the mask object)")).show(ui);
             if button.clicked() {
-                cmds.push((if mask.is_some() { "transparency.releaseOpacityMask" } else { "transparency.makeOpacityMask" }, json!({})));
+                cmds.push((if info.has_mask { "transparency.releaseOpacityMask" } else { "transparency.makeOpacityMask" }, json!({})));
             }
             let one_unmasked_bitmap = n.as_ref().is_some_and(|node| {
                 matches!(&node.kind, NodeKind::Image(_))
@@ -435,49 +436,41 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// The menu's opacity-mask rows (label, command, enabled) for the target's `mask`; Make needs a
-/// target without one, outside mask editing (`can_make`).
-fn mask_items(mask: Option<&OpacityMask>, can_make: bool) -> [(&'static str, &'static str, bool); 4] {
-    match mask {
-        Some(m) => [
-            (tl!("Make Opacity Mask"), "transparency.makeOpacityMask", false),
-            (tl!("Release Opacity Mask"), "transparency.releaseOpacityMask", true),
-            if m.disabled {
-                (tl!("Enable Opacity Mask"), "transparency.enableOpacityMask", true)
-            } else {
-                (tl!("Disable Opacity Mask"), "transparency.disableOpacityMask", true)
-            },
-            if m.linked {
-                (tl!("Unlink Opacity Mask"), "transparency.unlinkOpacityMask", true)
-            } else {
-                (tl!("Link Opacity Mask"), "transparency.linkOpacityMask", true)
-            },
-        ],
-        None => [
-            (tl!("Make Opacity Mask"), "transparency.makeOpacityMask", can_make),
-            (tl!("Release Opacity Mask"), "transparency.releaseOpacityMask", false),
-            (tl!("Disable Opacity Mask"), "transparency.disableOpacityMask", false),
-            (tl!("Unlink Opacity Mask"), "transparency.unlinkOpacityMask", false),
-        ],
-    }
+/// The menu's opacity-mask rows (label, command, enabled) for the objects of `info`; Make needs an
+/// object without a mask, outside mask editing (`can_make`). The others act on every mask of the objects: they turn
+/// the masks on or link them once all of them are off or unlinked.
+fn mask_items(info: &TransparencyInfo, can_make: bool) -> [(&'static str, &'static str, bool); 4] {
+    [
+        (tl!("Make Opacity Mask"), "transparency.makeOpacityMask", can_make),
+        (tl!("Release Opacity Mask"), "transparency.releaseOpacityMask", info.has_mask),
+        if info.disabled == Some(true) {
+            (tl!("Enable Opacity Mask"), "transparency.enableOpacityMask", true)
+        } else {
+            (tl!("Disable Opacity Mask"), "transparency.disableOpacityMask", info.has_mask)
+        },
+        if info.linked == Some(false) {
+            (tl!("Link Opacity Mask"), "transparency.linkOpacityMask", true)
+        } else {
+            (tl!("Unlink Opacity Mask"), "transparency.unlinkOpacityMask", info.has_mask)
+        },
+    ]
 }
 
-/// The masked object's mask, also while editing it (the selection then is the mask art), whether the
-/// object controls apply, and whether Make is possible. Make's check runs only for an object without a mask, the one
-/// case whose rows read it ([`mask_items`]).
-fn menu_context(app: &VectorcraftApp) -> (Option<Arc<Node>>, bool, bool) {
+/// The values of the selected objects or, while a mask is edited (the selection then is its art), of the masked
+/// object, whether the object controls apply, and whether Make is possible. Make's check runs only with an object
+/// without a mask, the one case whose rows read it ([`mask_items`]).
+fn menu_context(app: &VectorcraftApp) -> (TransparencyInfo, bool, bool) {
     let editing = app.session.active().is_some_and(|d| d.doc.mask_edit.is_some());
-    let n = first_mask_node(app);
-    let unmasked = n.as_ref().is_some_and(|n| n.extras().mask.is_none());
-    let can_make = unmasked && !editing && crate::menus::enabled(app, "transparency.makeOpacityMask");
-    (n, object_controls(app, editing), can_make)
+    let info = app.session.transparency_info();
+    let can_make = info.unmasked && !editing && crate::menus::enabled(app, "transparency.makeOpacityMask");
+    (info, object_controls(app, editing), can_make)
 }
 
 /// The panel menu's rows: the two view toggles, the opacity-mask commands, the new-mask defaults and the page options.
 pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
     let command = |id: &str| PanelRow::Command(CommandRef::new(id));
-    let (n, _, can_make) = menu_context(app);
-    let items = mask_items(n.as_ref().and_then(|n| n.extras().mask.as_deref()), can_make);
+    let (info, _, can_make) = menu_context(app);
+    let items = mask_items(&info, can_make);
     let mut rows = vec![command(THUMBNAILS), command(OPTIONS), PanelRow::Separator];
     rows.extend(items.iter().map(|(_, id, _)| command(id)));
     rows.extend([
@@ -496,8 +489,8 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let panel = &app.ui.transparency_panel;
     states.set(THUMBNAILS, CommandState::new().title(if panel.hide_thumbs { tl!("Show Thumbnails") } else { tl!("Hide Thumbnails") }));
     states.set(OPTIONS, CommandState::new().title(if panel.hide_options { tl!("Show Options") } else { tl!("Hide Options") }));
-    let (n, object, can_make) = menu_context(app);
-    for (label, id, enabled) in mask_items(n.as_ref().and_then(|n| n.extras().mask.as_deref()), can_make) {
+    let (info, object, can_make) = menu_context(app);
+    for (label, id, enabled) in mask_items(&info, can_make) {
         states.set(id, CommandState::new().title(label).enabled(enabled && object));
     }
     let (clip, invert) = app.session.new_mask_defaults();
@@ -576,15 +569,16 @@ mod tests {
         let thumb = thumb.expect("the member supplies the mask thumbnail");
         assert_eq!(thumb.id.0, a.as_u64().unwrap());
         assert!(thumb.extras().mask.is_some());
-        assert_eq!(menu_context(&app).0.unwrap().id, thumb.id);
+        assert_eq!(mask_items(&menu_context(&app).0, false).map(|(_, _, on)| on), [false, true, true, true], "the member's mask");
     }
 
-    /// The menu's states check Make Opacity Mask only for a first object without a mask: a masked one shows Release,
-    /// Disable and Unlink instead, and Make dimmed without its check.
+    /// The menu's states check Make Opacity Mask only with an object without a mask: with masked ones alone it shows
+    /// Release, Disable and Unlink enabled, and Make dimmed without its check.
     #[test]
     fn the_menu_checks_make_only_for_an_object_without_a_mask() {
         let mut app = new_app();
         let rectangle = |app: &mut VectorcraftApp, x| run_cmd(app, "shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20}));
+        let below = rectangle(&mut app, 80)["id"].clone();
         let masked = rectangle(&mut app, 10)["id"].clone();
         let art = rectangle(&mut app, 12)["id"].clone();
         let plain = rectangle(&mut app, 50)["id"].clone();
@@ -601,6 +595,59 @@ mod tests {
         assert_eq!(asked(&app), (0, false), "a masked object: Make is dimmed without its check");
         run_cmd(&mut app, "select.set", json!({"ids": [plain]}));
         assert_eq!(asked(&app), (1, true), "an object without a mask: Make's check runs once");
+        run_cmd(&mut app, "select.set", json!({"ids": [masked, below]}));
+        assert_eq!(asked(&app), (1, true), "a masked object selected first: it becomes the mask of the one below it");
+        run_cmd(&mut app, "select.set", json!({"ids": [plain, masked]}));
+        assert_eq!(asked(&app), (1, false), "the object below has a mask: Make is dimmed by its check");
+    }
+
+    /// The mask commands of the menu and the panel's button go by every mask of the selection, in either order of the
+    /// objects: a first object without a mask leaves them enabled, and Enable and Link show only once every mask is
+    /// disabled and unlinked. Each command covers every masked object in one undo step.
+    #[test]
+    fn the_mask_commands_go_by_every_selected_object() {
+        let mut app = new_app();
+        let rectangle =
+            |app: &mut VectorcraftApp, x: i32| run_cmd(app, "shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20}))["id"].clone();
+        let plain = rectangle(&mut app, 0);
+        let [a, b] = [25, 50].map(|x| {
+            let (object, art) = (rectangle(&mut app, x), rectangle(&mut app, x + 2));
+            run_cmd(&mut app, "transparency.makeOpacityMask", json!({"ids": [object, art]}));
+            object
+        });
+        // The commands after Make that the menu shows, and whether each is enabled.
+        let shown = |app: &VectorcraftApp| {
+            let (info, _, can_make) = menu_context(app);
+            let [_, rest @ ..] = mask_items(&info, can_make);
+            rest.map(|(_, id, on)| (id.trim_start_matches("transparency.").to_string(), on))
+        };
+        let row = |release: bool, disable: &str, unlink: &str| {
+            [("releaseOpacityMask".to_string(), release), (format!("{disable}OpacityMask"), release), (format!("{unlink}OpacityMask"), release)]
+        };
+        run_cmd(&mut app, "select.set", json!({"ids": [plain]}));
+        assert_eq!(shown(&app), row(false, "disable", "unlink"), "no mask");
+        run_cmd(&mut app, "transparency.disableOpacityMask", json!({"ids": [a]}));
+        run_cmd(&mut app, "transparency.unlinkOpacityMask", json!({"ids": [a]}));
+        for (ids, disable, unlink) in [
+            (json!([plain, a]), "enable", "link"),
+            (json!([a, plain]), "enable", "link"),
+            (json!([plain, b]), "disable", "unlink"),
+            (json!([a, b]), "disable", "unlink"),
+            (json!([b, a]), "disable", "unlink"),
+        ] {
+            run_cmd(&mut app, "select.set", json!({ "ids": ids }));
+            assert_eq!(shown(&app), row(true, disable, unlink), "{ids}");
+        }
+
+        run_cmd(&mut app, "select.set", json!({"ids": [plain, a, b]}));
+        let undo = app.session.doc().unwrap().history.undo.len();
+        let mut panel = Panel::new(app, show);
+        assert!(panel.shows("Release") && !panel.shows("Make Mask"));
+        panel.click("Release");
+        let app = panel.app();
+        let info = app.session.transparency_info();
+        assert_eq!((info.has_mask, info.unmasked), (false, true));
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1);
     }
 
     #[test]
@@ -615,9 +662,9 @@ mod tests {
         assert_eq!(panel.value("Opacity").as_deref(), Some("60%"), "the masked object's opacity, not the mask art's");
         assert!(panel.shows("Release"));
         let (info, n) = state(&mut panel.app());
-        assert_eq!((info.ids, n.as_ref().map(|n| n.id.0)), (vec![vectorcraft_doc::NodeId(a)], Some(a)));
         // The menu is enabled for the masked object while editing (Make is not).
-        let items = mask_items(n.as_ref().and_then(|n| n.extras().mask.as_deref()), false);
+        let items = mask_items(&info, false);
+        assert_eq!((info.ids, n.as_ref().map(|n| n.id.0)), (vec![vectorcraft_doc::NodeId(a)], Some(a)));
         assert_eq!(items.map(|(_, _, on)| on), [false, true, true, true]);
         // The panel's controls run without ids and reach the masked object.
         for (id, p) in [

@@ -164,8 +164,14 @@ fn reshaped(s: &Session, f: impl Fn(&Node, &EnvelopeKind) -> Result<EnvelopeKind
     Ok(out)
 }
 
-/// Give each envelope of `kinds` its new kind (as one undo step `label`).
-fn set_kinds(s: &mut Session, label: &str, kinds: Vec<(NodeId, EnvelopeKind)>) -> Result<Value> {
+/// Give each envelope of `kinds` its new kind (as one undo step `label`, and none when every envelope has its kind
+/// already).
+fn set_kinds(s: &mut Session, label: &str, mut kinds: Vec<(NodeId, EnvelopeKind)>) -> Result<Value> {
+    let doc = &s.doc()?.doc;
+    kinds.retain(|(e, k)| !matches!(doc.node(*e).map(|n| &n.kind), Some(NodeKind::Envelope { kind, .. }) if **kind == *k));
+    if kinds.is_empty() {
+        return ok();
+    }
     s.edit(label, |d, _| {
         for (e, k) in kinds {
             if let Some(NodeKind::Envelope { kind, .. }) = d.node_mut(e).map(|n| &mut n.kind) {
@@ -378,12 +384,18 @@ pub(super) fn env_options(s: &mut Session, p: &Value) -> Result<Value> {
     let mut updates = vec![];
     for e in &envs {
         if let Some(NodeKind::Envelope { kind, options, fidelity, .. }) = doc.node(*e).map(|n| &n.kind) {
-            let kind = match &**kind {
+            let next_kind = match &**kind {
                 k @ EnvelopeKind::Warp { .. } => warp_kind(p, C, Some(k))?,
                 k => k.clone(),
             };
-            updates.push((*e, kind, options_param(p, C, *options)?, fid.unwrap_or(*fidelity)));
+            let (next_options, next_fidelity) = (options_param(p, C, *options)?, fid.unwrap_or(*fidelity));
+            if next_kind != **kind || next_options != *options || next_fidelity != *fidelity {
+                updates.push((*e, next_kind, next_options, next_fidelity));
+            }
         }
+    }
+    if updates.is_empty() {
+        return ok();
     }
     s.edit("Envelope Options", |d, _| {
         for (e, k, o, f) in updates {

@@ -10013,7 +10013,11 @@ Transparency and opacity-mask commands take `ids` (or `id`), so they need no sel
 the Transparency panel's values, with `null` where the objects differ. While the selected objects differ in opacity, the
 Opacity field of the Transparency panel, the Properties panel and the Control bar is blank, and the check box of a
 transparency or mask option in which they differ shows a dash. Clip and Invert Mask show and set the options of every
-selected mask, also when the first selected object has none. Making a mask from one object gives it an
+selected mask, also when the first selected object has none. So do Release, Disable and Unlink Opacity Mask in the panel's
+menu and the panel's Release button. The menu shows Enable once every selected mask is disabled, and Link once every one
+is unlinked. Make Opacity Mask needs a selected object without a mask, and of two selected objects the lower one must have none.
+The Transparency and Stroke panels leave out the
+art of a graph design in a graph series, as `transparency.set` and `stroke.set` do, unless nothing else is selected. Making a mask from one object gives it an
 empty mask and enters mask editing: art drawn then becomes the mask, and the mask commands act on the masked object
 until `transparency.stopEditingOpacityMask`. While a mask is edited, `object.exitIsolation` (Esc, the isolation bar's
 back arrow, Exit Isolation Mode) leaves mask editing the same way, in one undo step. Saves and exports never include
@@ -11130,7 +11134,7 @@ A kind the user has not changed shows the default Quick Actions. The More Quick 
 a menu. The menu lists the default Quick Actions the selection offers that were removed, then every Object menu item,
 and Type menu item for a selection that holds type, that acts on the selection and is on in the menu bar, with the
 menu bar's dividers between their groups. Each command appears once. The Image Trace button of one image and the Embed and Unembed… buttons of several images
-stand before the Quick Actions.
+stand before the Quick Actions. Expand Shape is offered while any selected object is a live shape.
 The Global Edit controls stand after the Quick Actions. These fixed controls can't be moved or removed, and
 `ui.quickActions.list` leaves them out of `actions`. More Quick Actions leaves out the Type menu's font lists and
 the commands of installed plug-ins. Clicking a command row runs it. Clicking an enabled command row in Add to
@@ -11889,6 +11893,9 @@ already walks Image Trace. Short agent entry points:
   box, or black when the current stroke is none.
   For `object.expandBrush`, the originals are removed and the reply’s `ids` name the replacement groups; use those
   returned group IDs for later commands. The Brushes panel and Brush Options read the compound's brush for it.
+  The panel highlights the brush that the top strokes of all the selected objects draw with, or the current brush when none of
+  them draws with one. When they differ, no brush is highlighted, and Brush Options is disabled until one is clicked. A single
+  brush picked with a Cmd/Ctrl-click, Shift-click or secondary click is the one that Brush Options opens, whatever the objects draw with.
   Each group takes the text wrap options of the object it replaces, unless its outline has more than 20,000 anchors and
   subpaths and is larger than the object's, or type below would take too much work to wrap around it. A negative offset and an
   inverted wrap also need pieces with at most 800 anchors and subpaths together, or one piece alone. The reply has the Text Wrap warning in
@@ -33118,7 +33125,9 @@ the options, `editing`), or with no envelope selected the options new envelopes 
 the current shape) switch its kind and keep its content. `object.envelope.options` sets `fidelity` and the options
 (`antiAlias`, `preserveShape`: clippingMask or transparency, `distortAppearance`, `distortLinearGradients`,
 `distortPatternFills`; the last two need `distortAppearance`); with no envelope selected it sets them for new
-envelopes. With `antiAlias` false, the envelope's distorted images are drawn without smoothing, SVG export writes
+envelopes. Each of these three commands changes only the envelopes that have other values, and records no undo step when
+none changes. In their dialogs, a field in which the selected envelopes differ opens without a value, and each envelope
+keeps its own value until one is set. With `antiAlias` false, the envelope's distorted images are drawn without smoothing, SVG export writes
 them with `image-rendering: pixelated` and PDF export writes them without `/Interpolate`. With `preserveShape`
 `transparency`, each piece of a distorted image is the image with a white opacity mask in the piece's shape instead
 of a clip group, after Expand too. New envelopes start with Distort Appearance on, as in the reference app; envelopes saved before these
@@ -33709,7 +33718,8 @@ Blend › Make… runs it that way after it makes the blend. The Blend panel's R
 a drag previews and its release records one undo step. Its Fill to Stroke as Rings check box runs it with `rings`
 and its Blend Stroke Edges check box with `strokeEdges`, and `object.blend.info` reports both. In the Blend panel, an
 option in which the selected blends differ is mixed, or blank in a number field, and a value set there goes to each of
-them. Blend Options sends only the spacing or orientation set in the dialog.
+them. In Blend Options, a spacing, count or orientation in which the selected blends differ opens without a value. The
+dialog sends only the spacing or orientation set in it, so each blend keeps its own value for the rest.
 While Blend Options previews a selected blend, the canvas of the current window is not dimmed under the dialog, and the
 wheel over it still scrolls the view. Other dialogs that preview on the canvas (envelope, path, Flare Tool,
 Justification, Proof Setup, Swatch Options, Effect Gallery, Bullets and Numbering, add-on and

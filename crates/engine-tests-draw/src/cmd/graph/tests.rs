@@ -854,6 +854,41 @@ fn an_active_row_of_a_graph_designs_art_is_not_applied_to_other_objects() {
     assert!(s.doc().unwrap().doc.node(art).unwrap().appearance.effects.is_empty());
 }
 
+/// The Stroke and Transparency panels show the objects that their commands edit: the art of a graph design counts only
+/// when nothing else is selected, also when it was selected first or has the active Appearance row.
+#[test]
+fn the_shown_stroke_and_transparency_leave_out_a_graph_designs_art() {
+    let (mut s, _, _, art, mark) = design_art();
+    let black = || Paint::solid(vectorcraft_color::Color::BLACK);
+    s.edit("Looks", |d, _| {
+        for (id, width) in [(art, 2.0), (mark, 7.0)] {
+            d.node_mut(id).unwrap().appearance = vectorcraft_doc::Appearance::basic(Paint::None, black(), width).into();
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("transparency.set", &json!({"ids": [mark.0], "opacity": 40})).unwrap();
+    let shown = |s: &Session| (s.shown_stroke().map(|stroke| stroke.width), s.stroke_mixed().weight, s.transparency_info().opacity);
+    for picked in [[art, mark], [mark, art]] {
+        s.execute("select.set", &json!({"ids": picked.map(|id| id.0)})).unwrap();
+        assert_eq!(shown(&s), (Some(7.0), false, Some(40.0)), "{picked:?}");
+    }
+
+    s.execute("select.set", &json!({"ids": [art.0, mark.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.subjects().first(), Some(&art));
+    let stroke = top_row(&s, art, false);
+    s.execute("appearance.setActiveItem", &json!({"index": stroke})).unwrap();
+    assert_eq!((s.appearance_item(), s.edited_appearance_item()), (Some(stroke), None), "the active row is one of the art");
+    assert_eq!(s.appearance_item_transparency(), None);
+    assert_eq!(shown(&s), (Some(7.0), false, Some(40.0)));
+
+    // Alone, the art shows its own values and keeps its active row.
+    s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": stroke})).unwrap();
+    assert_eq!(s.edited_appearance_item(), Some(stroke));
+    assert_eq!(shown(&s), (Some(2.0), false, Some(100.0)));
+}
+
 #[test]
 fn an_enclosing_groups_active_row_accepts_an_effect_when_a_selected_child_is_graph_art() {
     let (mut s, graph, _, art, _) = design_art();
