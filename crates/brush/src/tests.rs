@@ -5791,6 +5791,17 @@ fn a_placed_files_scatter_copies_and_random_reach_are_those_of_its_file() {
         assert!(near(fixed, copy * scale + effect, 1e-6), "{scale}: {fixed}");
         assert!(near(grown, 10.0 * copy * scale, 1e-6), "{scale}: {grown}");
     }
+
+    // An effect that takes 0.5 pt off each side leaves nothing of the art at its own size in the smaller
+    // placement, and it leaves some of a copy three times as large.
+    let BrushKind::Scatter(s) = &mut turned.kind else { panic!("scatter brush") };
+    s.size = (50.0, 300.0);
+    let smaller = |art: &Node| art.visual_bounds().map(|b| b.inflate(-0.5, -0.5)).filter(|b| b.width() > 0.0 && b.height() > 0.0);
+    let small = Affine::scale(0.1);
+    let got = random_reach(&turned, &(small * &path), &moved(small), smaller).unwrap();
+    assert!(near(got, 3.0 * copy * 0.1, 1e-6), "{got}");
+    let got = random_reach(&turned, &path, &stroke(1.0), with_effect).unwrap();
+    assert!(near(got, 3.0 * copy + effect, 1e-6), "{got}");
 }
 
 /// A coordinate next to the middle between two steps of the random values takes the same step in the document

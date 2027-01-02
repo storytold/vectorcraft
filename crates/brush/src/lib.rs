@@ -2539,8 +2539,8 @@ pub fn scatter_places_copy(brush: &Brush, art_width: f64, bp: &BezPath, stroke: 
 
 /// The farthest that `brush` can paint past `bp` with any random values: they come from where the
 /// path lies, so the same path drawn elsewhere takes others. `art_box` measures the artwork of a
-/// scatter brush with its effects, and gives `None` for artwork that paints nothing. For a stroke of a
-/// placed file it gets the artwork at the size that the placement gives it. The stroke's
+/// scatter brush with its effects, and gives `None` for artwork that paints nothing. It gets the
+/// artwork at the size of the largest copy, and for a stroke of a placed file as the placement scales it. The stroke's
 /// own brush settings apply as in [`stroke_pieces`]. `None` for a brush without random values and
 /// when the brush draws nothing along `bp`.
 pub fn random_reach(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, art_box: impl FnOnce(&Node) -> Option<Rect>) -> Option<f64> {

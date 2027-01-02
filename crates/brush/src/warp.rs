@@ -2352,8 +2352,9 @@ pub(crate) fn scatter_can_place(sc: &Scatter, art_width: f64, bp: &BezPath, weig
 
 /// The farthest a copy of scatter brush `sc` can paint past `bp` with any random values: how far the
 /// outlines of the largest copy reach, turned any way, at the largest offset, and how far its effects
-/// reach past them. `art_box` measures the brush's artwork with its effects, whose distances a smaller
-/// copy keeps. `None` when no value is random, when no copy can be placed and when the artwork has no box.
+/// reach past them. `art_box` measures the brush's artwork with its effects at the size of the largest copy,
+/// or at its own size when every copy is smaller, as a smaller copy keeps their distances. `None` when no
+/// value is random, when no copy can be placed and when the artwork has no box.
 pub(crate) fn random_reach(
     sc: &Scatter,
     bp: &BezPath,
@@ -2390,10 +2391,18 @@ pub(crate) fn random_reach(
     let size = most(sc.size, size_mode).max(1.0) / 100.0 * weight;
     let off = most(sc.scatter, scatter_mode) / 100.0 * b.height().max(1e-3) * size;
     let (stroked, c) = (art.visual_bounds().map_or(b, |a| a.union(b)), b.center());
-    let shown = art_box(&art)?.union(stroked);
+    let grown = size.max(1.0);
+    let shown = if grown > 1.0 {
+        let mut largest = Node::clone(&art);
+        largest.transform(Affine::scale(grown), true);
+        Affine::scale(1.0 / grown).transform_rect_bbox(art_box(&largest)?)
+    } else {
+        art_box(&art)?
+    };
+    let shown = shown.union(stroked);
     let corner = (c.x - stroked.x0).max(stroked.x1 - c.x).hypot((c.y - stroked.y0).max(stroked.y1 - c.y));
     let effects = (stroked.x0 - shown.x0).max(shown.x1 - stroked.x1).hypot((stroked.y0 - shown.y0).max(shown.y1 - stroked.y1));
-    Some(off + corner * size + effects * size.max(1.0))
+    Some(off + corner * size + effects * grown)
 }
 
 /// A scatter brush's copies along `bp`, taken off `room`. `anchors`: those of the stroke's art so

@@ -40,7 +40,7 @@
 //!   of tables nested deeper than [`MAX_NESTED`]: their text is placed.
 
 use super::super::cells::{Contents, Merge, RowCell, Sets};
-use super::{Chars, Dest, Group, Reader};
+use super::{Chars, Dest, Group, Para, Reader};
 
 /// The most cells of a row whose definitions are read.
 const MAX_CELLS: usize = 1024;
@@ -333,6 +333,11 @@ impl Cells {
     }
 }
 
+/// How deep a paragraph with the formatting `para` is in tables.
+fn depth_of(para: &Para) -> usize {
+    if para.table { usize::try_from(para.itap).unwrap_or(0).max(1) } else { 0 }
+}
+
 /// May the RTF text `bytes` have a covered or a deleted cell?
 fn has_covered_cells(bytes: &[u8]) -> bool {
     let has = |word: &[u8]| bytes.windows(word.len()).any(|w| w == word);
@@ -364,8 +369,14 @@ impl Reader {
 
     /// How deep the paragraph being read is in tables.
     fn table_depth(&self) -> usize {
-        let para = &self.group.para;
-        if para.table { usize::try_from(para.itap).unwrap_or(0).max(1) } else { 0 }
+        depth_of(&self.group.para)
+    }
+
+    /// Was text placed in the row that ends at control word `w` since its last cell? Text before a nested
+    /// row is that of the cell around it.
+    fn row_has_text(&self, w: &str) -> bool {
+        let in_row = w != "nestrow" || depth_of(&self.flow.last) >= self.table_depth();
+        self.flow.cell_text && in_row && !self.covered()
     }
 
     /// Reads control word `w` of a row's definitions, or the end of a cell or a row. False: it is read
@@ -502,7 +513,7 @@ impl Reader {
     pub(super) fn end_table_row(&mut self, w: &str) {
         self.finish_bytes();
         let depth = if w == "nestrow" { self.table_depth().max(2) } else { 1 };
-        if self.flow.cell_text && !self.covered() && self.cells.without_cells.binary_search(&self.cells.at).is_ok() {
+        if self.row_has_text(w) && self.cells.without_cells.binary_search(&self.cells.at).is_ok() {
             self.cells.kept_deleted = true;
         }
         if self.no_row() {
@@ -1104,9 +1115,10 @@ mod tests {
             assert_eq!(text(&body), placed, "{body}");
             assert_eq!(warnings, Vec::from_iter(warning), "{body}");
         }
-        // A row without cells and text places nothing, also when its text is left out or comes before the table.
+        // A row without cells places deleted cells only when it has text itself that isn't left out.
         let empty = defs(&[gone]);
-        let inner = format!(r"\pard\intbl\itap2 x{{\*\nesttableprops{empty}\nestrow}}{{\nonesttables\par}}\pard\intbl y");
+        let nested = |text: &str| format!(r"\pard\intbl\itap2 {text}{{\*\nesttableprops{empty}\nestrow}}{{\nonesttables\par}}\pard\intbl y");
+        let (inner, hidden) = (nested("x"), nested(r"{\v x}"));
         for (body, warning) in [
             (format!(r"{empty}\row\pard z"), None),
             (format!(r"{empty}\pard\intbl {{\v x}}\row\pard z"), None),
@@ -1114,6 +1126,9 @@ mod tests {
             (format!(r"\pard a\par {empty}\row\pard z"), None),
             (row(&[gone, ("", 200)], &[&inner, "b"]), Some(accepted)),
             (row(&[("", 100), ("", 200)], &[&inner, "b"]), Some(kept)),
+            // The text before a nested row is that of the cell around it.
+            (row(&[("", 100), ("", 200)], &[&format!("a{hidden}"), "b"]), None),
+            (row(&[("", 100), ("", 200)], &[&format!(r"a\par{hidden}"), "b"]), None),
         ] {
             let (_, warnings) = import(format!(r"{{\rtf1\ansi {body}}}").as_bytes(), "file.place").unwrap();
             assert_eq!(warnings, Vec::from_iter(warning), "{body}");
