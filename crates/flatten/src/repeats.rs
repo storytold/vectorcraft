@@ -40,7 +40,7 @@ fn mark_materialized_samples(art: &Node, placed: &mut HashSet<NodeId>) {
 }
 
 /// The error of command `label` for copies past the expansion limit.
-fn past_expansion_limit(label: &str) -> EngineError {
+pub fn past_expansion_limit(label: &str) -> EngineError {
     EngineError::Other(format!("{label}: generated artwork exceeds the expansion limit"))
 }
 

@@ -18,6 +18,7 @@ use vectorcraft_doc::{Node, NodeId, NodeKind, SymbolRegistration};
 
 use super::super::brushsym::{instance_in_place, normalize, place_xf, store_symbol};
 use super::super::fileio::{self, SaveMode};
+use super::super::object::CopyCount;
 use super::super::{CommandSpec, always, bad, checked_ids_param, clock_date, cmd, date_param, has_doc, str_param, switch_or};
 use crate::{Result, Session};
 
@@ -61,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Symbols from Layers",
             ["Object", "Plug-ins", "Document Tools"],
             None,
-            "{layers?: [layer id…] (top-level layers; default: those highlighted in the Layers panel when two or more are, else every one), replace?: bool (false: the art stays; true: each layer's art is replaced by an instance of its symbol in the same place)} make one symbol of each layer's art as symbol.new makes one (registration in the centre), named after the layer (with a number added when a symbol has that name), as one undo step. Layers with no art are skipped, and with replace so are locked layers; with replace the instances are selected → {symbols: [name…], ids: [instance id…] (with replace), skipped: [{layer, name, reason: \"empty\"|\"locked\"}…]}",
+            "{layers?: [layer id…] (top-level layers; default: those highlighted in the Layers panel when two or more are, else every one), replace?: bool (false: the art stays; true: each layer's art is replaced by an instance of its symbol in the same place)} make one symbol of each layer's art as symbol.new makes one (registration in the centre), named after the layer (with a number added when a symbol has that name), as one undo step. Layers with no art are skipped, and with replace so are locked layers; with replace the instances are selected; an error when the copies of opacity masks that objects share would hold more than 250,000 objects for all the layers together → {symbols: [name…], ids: [instance id…] (with replace), skipped: [{layer, name, reason: \"empty\"|\"locked\"}…]}",
             has_doc,
             symbols_from_layers
         ),
@@ -258,24 +259,32 @@ fn symbols_from_layers(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Each layer with art: its id and name, the art's roots, and the art ready for a symbol.
     let (mut made, mut skipped) = (vec![], vec![]);
+    let mut copies = CopyCount::default();
     for layer in layers.iter().filter_map(|id| d.layers.iter().find(|l| l.id == *id)) {
         let name = layer.display_name();
         // The layer's ruler guides stay where they are.
         let children: Vec<Arc<Node>> = layer.children().into_iter().flatten().filter(|n| !n.is_ruler_guide()).cloned().collect();
         let roots: Vec<NodeId> = children.iter().map(|n| n.id).collect();
+        if replace && layer.locked {
+            skipped.push(json!({ "layer": layer.id.0, "name": name, "reason": "locked" }));
+            continue;
+        }
         let art = match children.as_slice() {
             [] => None,
             [one] => Some(without_layers(one)),
             many => Some(without_layers(&Node::group(NodeId(0), many.to_vec()))),
         };
-        let reason = if replace && layer.locked { Some("locked") } else { None };
+        // A symbol gets a copy of an opacity mask for each object that shares it. Art without bounds makes no symbol.
+        if art.as_ref().is_some_and(|art| art.geometric_bounds().is_some()) {
+            copies.add_shared(&children)?;
+        }
         let ready = art.and_then(|mut art| {
             crate::cmd::threads::keep_shown_text(d, &mut art);
-            normalize(art).ok()
+            normalize(d, art).ok()
         });
-        match (reason, ready) {
-            (None, Some(ready)) => made.push((name, roots, ready)),
-            (reason, _) => skipped.push(json!({ "layer": layer.id.0, "name": name, "reason": reason.unwrap_or("empty") })),
+        match ready {
+            Some(ready) => made.push((name, roots, ready)),
+            None => skipped.push(json!({ "layer": layer.id.0, "name": name, "reason": "empty" })),
         }
     }
     if made.is_empty() {

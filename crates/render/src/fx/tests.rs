@@ -2540,8 +2540,8 @@ fn a_moved_group_draws_its_coarser_glow_round_a_members_shadow_from_the_kept_ras
 #[test]
 fn thirty_stacked_glows_draw_thirty_silhouettes_cached_or_not() {
     // GUARDS: each glow is of the content with the glows before it; drawing those again for every glow costs 2^n.
-    // A shape draws through the shadow cache, a symbol instance without it (the filter layers).
-    // Each glow's silhouette is drawn once.
+    // Each glow's silhouette is drawn once in the first frame, for a shape and for a symbol instance, and both
+    // objects look the same.
     let glows: Vec<(&str, serde_json::Value)> =
         (0..30).map(|k| ("stylize.outerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 20, "blur": 1 + k % 4}))).collect();
     let shape = doc_with(Rect::new(30.0, 30.0, 70.0, 70.0), Color::BLACK, glows.clone());
@@ -2557,12 +2557,227 @@ fn thirty_stacked_glows_draw_thirty_silhouettes_cached_or_not() {
     instance.appearance.effects = glows.into_iter().map(|(id, p)| Effect { id: id.into(), params: p, visible: true }).collect();
     let l = instanced.layers[0].id;
     instanced.insert(Some(l), 0, instance).unwrap();
-    for d in [&shape, &instanced] {
+    let [of_shape, of_instance] = [&shape, &instanced].map(|d| {
         let before = super::renderer::silhouettes();
-        let p = render(d).pixel(25, 50);
+        let picture = render(d);
         let drawn = super::renderer::silhouettes() - before;
         assert_eq!(drawn, 30, "silhouettes drawn for 30 glows");
+        let p = picture.pixel(25, 50);
         assert!(p[1] < 250, "the glows show: {p:?}");
+        picture.pixels
+    });
+    assert!(of_instance == of_shape, "the instance glows as the shape does");
+}
+
+/// While interacting, the shadow of a symbol instance is made only where the view can show it, and looks as it
+/// does in a still frame, which makes all of it.
+#[test]
+fn an_instances_shadow_past_the_view_is_left_out_while_interacting() {
+    let mut d = Document::new(100.0, 100.0);
+    let art =
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art: std::sync::Arc::new(art) });
+    let mut instance =
+        Node::new(d.alloc_id(), vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::translate((30.0, 30.0)) });
+    let shadow = json!({"mode": "normal", "opacity": 100, "x": 4, "y": 4, "blur": 2, "color": "#ff0000"});
+    instance.appearance.effects = vec![Effect { id: "stylize.dropShadow".into(), params: shadow, visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, instance).unwrap();
+    // The view shows 10 by 10 points around the bottom right corner of the square, and its shadow is 40 points wide.
+    let view = Affine::translate((-650.0, -650.0)) * Affine::scale(10.0);
+    let draw = |interacting: bool| {
+        let mut r = Renderer::new();
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), interacting, ..Default::default() };
+        let picture = r.render(&d, 100, 100, view, &opts);
+        (picture, r.stats.view_sized)
+    };
+    let ((still, whole), (live, part)) = (draw(false), draw(true));
+    assert_eq!(whole, 0, "the still frame makes the whole shadow");
+    assert!(part > 0, "the interactive frame makes what shows of it");
+    let beside = still.pixel(65, 20);
+    assert!(beside[0] > 250 && beside[1] < 20, "the shadow shows beside the square: {beside:?}");
+    let worst = still.pixels.iter().zip(&live.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(worst <= 1, "the frames differ by {worst}");
+}
+
+/// A black square of 40 points, the art of a symbol.
+fn square_art(d: &mut Document) -> Node {
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), black)
+}
+
+/// An instance at (30, 30), with `effects`, of a symbol that holds a second symbol, "Square".
+fn nested_instance_doc(effects: &[(&str, serde_json::Value)]) -> Document {
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let mut d = Document::new(100.0, 100.0);
+    let square = square_art(&mut d);
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(square) });
+    let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    let outer = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
+    d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(outer) });
+    let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::translate((30.0, 30.0)) });
+    n.appearance.effects = effects.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n).unwrap();
+    d
+}
+
+/// The effect lists of the tests of kept rasters of an instance, each with its count of silhouettes.
+fn instance_effects() -> [(Vec<(&'static str, serde_json::Value)>, u64); 4] {
+    let shadow = ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 4, "y": 4, "blur": 2, "color": "#ff0000"}));
+    let glow = ("stylize.outerGlow", json!({"mode": "normal", "opacity": 100, "blur": 3, "color": "#0000ff"}));
+    let image = ("rasterize", json!({"background": "transparent", "useDocumentResolution": false, "resolution": 72}));
+    let copies = ("distort.transform", json!({"moveH": 5, "copies": 1}));
+    [
+        (vec![shadow.clone()], 1),
+        (vec![shadow.clone(), glow], 2),
+        (vec![("blur.gaussian", json!({"radius": 2}))], 0),
+        // The shadow is around both places of the image.
+        (vec![image, copies, shadow], 1),
+    ]
+}
+
+/// The raster effects of a symbol instance are drawn in the first frame. Later frames, also after a pan by
+/// whole pixels, draw the rasters that the first one made.
+#[test]
+fn later_frames_draw_the_kept_rasters_of_an_instances_effects() {
+    let still = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let live = RenderOptions { interacting: true, ..still.clone() };
+    for (effects, silhouettes) in instance_effects() {
+        let d = nested_instance_doc(&effects);
+        let images = |r: &Renderer| r.pixel_fx.iter().map(|(key, e)| (*key, e.image.clone())).collect::<Vec<_>>();
+        let mut r = Renderer::new();
+        let before = super::renderer::silhouettes();
+        r.render(&d, 100, 100, Affine::IDENTITY, &still);
+        assert_eq!(super::renderer::silhouettes() - before, silhouettes, "{effects:?}: the first frame");
+        let filters = effects.iter().any(|(id, _)| *id == "blur.gaussian");
+        let first = if filters { images(&r) } else { vec![] };
+        assert_eq!(first.len(), usize::from(filters), "{effects:?}: the filtered content is kept");
+        for (pan, opts) in [((0.0, 0.0), &still), ((3.0, 2.0), &still), ((-4.0, 1.0), &live), ((0.0, 0.0), &still)] {
+            let view = Affine::translate(pan);
+            let before = super::renderer::silhouettes();
+            let later = r.render(&d, 100, 100, view, opts);
+            assert_eq!(super::renderer::silhouettes() - before, 0, "{effects:?}: a pan by {pan:?} draws no silhouette");
+            let now = images(&r);
+            for (key, image) in &first {
+                assert!(now.iter().any(|(k, i)| k == key && Arc::ptr_eq(i, image)), "{effects:?}: a pan by {pan:?} filters nothing again");
+            }
+            let fresh = Renderer::new().render(&d, 100, 100, view, opts);
+            let off = most_off(&later.pixels, &fresh.pixels);
+            assert!(off <= 1, "{effects:?}: a pan by {pan:?} leaves a pixel {off} levels off");
+        }
+    }
+}
+
+/// An edit of the art of a symbol, or of a symbol inside it, makes the rasters of the effects of an
+/// instance again. So do undoing the edit, a change of the effect and another zoom. Each frame looks as
+/// it does in a new renderer.
+#[test]
+fn the_rasters_of_an_instances_effects_are_made_again_when_what_they_show_changes() {
+    let still = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    for (effects, silhouettes) in instance_effects() {
+        let original = nested_instance_doc(&effects);
+        // The square inside gets smaller, then the outer symbol shows a second one.
+        let mut nested = original.clone();
+        let mut small = Node::clone(&nested.symbols[0].art);
+        small.transform(Affine::scale(0.5), false);
+        nested.symbols[0].art = Arc::new(small);
+        let mut outer = original.clone();
+        let mut art = square_art(&mut outer);
+        art.transform(Affine::translate((-20.0, -20.0)), false);
+        let both = vec![outer.symbols[1].art.clone(), Arc::new(art)];
+        outer.symbols[1].art = Arc::new(Node::group(outer.alloc_id(), both));
+        let mut other = original.clone();
+        let id = other.layers[0].children().unwrap()[0].id;
+        let last = other.node_mut(id).unwrap().appearance.effects.last_mut().unwrap();
+        last.params = match last.id.as_str() {
+            "blur.gaussian" => json!({"radius": 6}),
+            _ => json!({"mode": "normal", "opacity": 50, "x": 9, "y": 9, "blur": 1, "color": "#00ff00"}),
+        };
+        let zoom = Affine::scale(0.5);
+        let steps = [
+            ("the nested symbol is edited", &nested, Affine::IDENTITY),
+            ("the edit is undone", &original, Affine::IDENTITY),
+            ("the symbol is edited", &outer, Affine::IDENTITY),
+            ("that is undone", &original, Affine::IDENTITY),
+            ("the view zooms", &original, zoom),
+            ("the last effect changes", &other, zoom),
+        ];
+        let mut r = Renderer::new();
+        let mut shown = r.render(&original, 100, 100, Affine::IDENTITY, &still);
+        for (what, d, view) in steps {
+            let before = super::renderer::silhouettes();
+            let warm = r.render(d, 100, 100, view, &still);
+            let drawn = super::renderer::silhouettes() - before;
+            assert!(drawn <= silhouettes, "{effects:?}, {what}: {drawn} silhouettes");
+            assert!(silhouettes == 0 || drawn > 0, "{effects:?}, {what}: the silhouettes are drawn again");
+            assert!(warm.pixels != shown.pixels, "{effects:?}, {what}: the picture changes");
+            let fresh = Renderer::new().render(d, 100, 100, view, &still);
+            assert!(warm.pixels == fresh.pixels, "{effects:?}, {what}: the frame looks as in a new renderer");
+            shown = warm;
+        }
+    }
+}
+
+/// The part of an instance's shadow that an interactive frame makes is not kept: the still frame after it
+/// makes the whole shadow, and the interactive frames after that one pan over it.
+#[test]
+fn a_still_frame_makes_the_whole_shadow_of_an_instance_after_an_interactive_one() {
+    let (effects, _) = instance_effects().into_iter().next().unwrap();
+    let d = nested_instance_doc(&effects);
+    // The view shows 10 by 10 points around the bottom right corner of the square.
+    let view = |x: f64| Affine::translate((x - 650.0, -650.0)) * Affine::scale(10.0);
+    let still = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let live = RenderOptions { interacting: true, ..still.clone() };
+    let mut r = Renderer::new();
+    r.render(&d, 100, 100, view(0.0), &live);
+    assert!(r.stats.view_sized > 0, "the interactive frame makes what shows of the shadow");
+    assert!(r.shadows.is_empty(), "and keeps none of it");
+    for (x, opts, drawn) in [(0.0, &still, 1), (0.0, &still, 0), (30.0, &live, 0), (-30.0, &live, 0)] {
+        let before = super::renderer::silhouettes();
+        let warm = r.render(&d, 100, 100, view(x), opts);
+        assert_eq!(super::renderer::silhouettes() - before, drawn, "silhouettes at a pan by {x}");
+        assert_eq!(r.stats.view_sized, 0, "the whole shadow is drawn at a pan by {x}");
+        let fresh = Renderer::new().render(&d, 100, 100, view(x), &still);
+        let off = most_off(&warm.pixels, &fresh.pixels);
+        assert!(off <= 1, "a pan by {x} leaves a pixel {off} levels off");
+    }
+}
+
+/// While an instance, or a group that holds one, is dragged at a zoom where its shadow is larger than the
+/// view, each frame makes what shows of the shadow. The whole shadow of the still frame before the drag is
+/// not drawn again to compare it.
+#[test]
+fn a_dragged_instance_makes_what_shows_of_its_large_shadow() {
+    let lists = instance_effects();
+    let [shadow, placed] = [&lists[0].0, &lists[3].0];
+    let still = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let live = RenderOptions { interacting: true, ..still.clone() };
+    let view = Affine::translate((-650.0, -650.0)) * Affine::scale(10.0);
+    for (name, effects, grouped) in [("an instance", shadow, false), ("placed images", placed, false), ("a placed group", placed, true)] {
+        let mut d = nested_instance_doc(effects);
+        let id = d.layers[0].children().unwrap()[0].id;
+        if grouped {
+            let member = d.alloc_id();
+            let n = d.node_mut(id).unwrap();
+            let mut group = Node::group(id, vec![Arc::new(Node::new(member, n.kind.clone()))]);
+            group.appearance = n.appearance.clone();
+            *n = group;
+        }
+        let mut r = Renderer::new();
+        r.render(&d, 100, 100, view, &still);
+        assert_eq!(r.stats.view_sized, 0, "{name}: the still frame makes the whole shadow");
+        for step in 1..=2 {
+            d.node_mut(id).unwrap().transform(Affine::translate((1.0, 0.0)), false);
+            let warm = r.render(&d, 100, 100, view, &live);
+            assert!(r.stats.view_sized > 0, "{name}: drag step {step} makes what shows");
+            let moved = r.shadows.iter().filter(|(_, e)| e.moved).count();
+            assert_eq!(moved, 0, "{name}: drag step {step} moves no kept shadow");
+            let fresh = Renderer::new().render(&d, 100, 100, view, &live);
+            let off = most_off(&warm.pixels, &fresh.pixels);
+            assert!(off <= 1, "{name}: drag step {step} leaves a pixel {off} levels off");
+        }
     }
 }
 
@@ -7485,7 +7700,7 @@ fn cmyk_pans_draw_both_planes_kept_rasters_at_fractional_and_whole_offsets() {
     }
 }
 
-/// Fractional CMYK pans reuse both cached ink planes without retrying when a symbol's Torn Edges effect filters on every frame.
+/// Fractional CMYK pans reuse both cached ink planes without retrying when a Torn Edges effect inside a symbol's art filters on every frame.
 #[test]
 fn cmyk_pans_reuse_cached_planes_without_retrying_for_uncached_symbol_effects() {
     use vectorcraft_doc::{NodeKind, Symbol};
@@ -7496,10 +7711,11 @@ fn cmyk_pans_reuse_cached_planes_without_retrying_for_uncached_symbol_effects() 
     d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
     let root = d.layers[0].children().unwrap()[0].id;
     d.node_mut(root).unwrap().opacity = 0.6;
-    let art = Node::path(d.alloc_id(), shapes::rectangle(bounds), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+    let path = Node::path(d.alloc_id(), shapes::rectangle(bounds), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+    let mut art = Node::group(d.alloc_id(), vec![Arc::new(path)]);
+    art.appearance.effects.push(Effect { id: "sketch.tornEdges".into(), params: json!({}), visible: true });
     d.symbols.push(Symbol { dynamic: false, name: "Rectangle".into(), art: Arc::new(art) });
     let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Rectangle".into(), xf: Affine::IDENTITY });
-    instance.appearance.effects.push(Effect { id: "sketch.tornEdges".into(), params: json!({}), visible: true });
     instance.opacity = 0.6;
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, instance).unwrap();

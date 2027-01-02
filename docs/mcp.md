@@ -11589,12 +11589,17 @@ already walks Image Trace. Short agent entry points:
   app passes; every instance follows each edit and stays linked; ruler guides on that layer and on its sublayers are not
   part of the symbol, and they stay in the document when the mode ends; while another symbol is edited, that edit ends first,
   and a call that fails leaves it open), `symbol.exitEditing`
-  (leaves the mode; with nothing changed since the mode was entered it adds no undo step, unless the step that
+  (leaves the mode; with nothing changed or saved since the mode was entered it adds no undo step, unless the step that
   entered it also holds earlier edits, as a batch's can; it keeps ruler guides and art outside the symbol changed since
-  then, also by the undo group, batch, script or plug-in that entered the mode, and is then an undo step of its own;
-  in an open undo group it is part of that group's step instead, and undoing that step takes back everything in it;
-  in a batch that changes other art and then leaves, only the leaving is an undo step, and undoing it goes back into
-  the mode and keeps the change), `symbol.duplicate`,
+  then, also by the undo group, batch, script or plug-in that entered the mode; after an edit made in the mode it is
+  part of that edit's undo step, so one undo takes the edit back and returns to the mode, or gives the document from
+  before the mode when that step entered it too; in an open undo group or a batch, it is part of the one step of that
+  group or batch, and undoing that step takes back everything in it; when nothing was changed or saved between entering
+  the mode and leaving it in a batch, leaving takes the entering step back, and undoing what the batch does after that
+  gives the document from before the mode; otherwise, as after a save in the mode, when every edit made in the mode was
+  undone before leaving, or when only the step that entered the mode changed other art, it is an undo step of its own,
+  and undoing it only returns to the mode),
+  `symbol.duplicate`,
   `symbol.selectInstances {name}`, `symbol.delete {name | names, expandInstances?}` (`names` deletes several in one
   undo step). `symbol.new` and `symbol.duplicate {name, newName?}` trim the white space around the
   name they are given, as `symbol.options` trims `newName`; a blank one gives "New Symbol" or "<name> copy".
@@ -15932,7 +15937,13 @@ Grid Repeat keeps its rows level when it is turned, a Radial Repeat keeps its st
 steps to the page boxes of its keys, and the copies in a symbol turn with the instance.
 So is one that stretches or skews copies of a shape with any Repeat in it, because a live Repeat follows that only in part.
 Expand that object first to convert the Repeater. So is a call that places more objects than one Expand may place: the limit counts the instances, the group around each copy and the copies of the
-Repeats in the shapes, over all the targets together.
+Repeats in the shapes, over all the targets together. Each object in a new symbol gets its own copy of an opacity mask
+that objects in the shapes share, and so does each copy that a Repeat in a shape draws. When the copies after the first
+of each mask would hold more than 250,000 objects in all the new symbols together, the command is refused. The masks of a
+Repeat that draws no copies are not in a symbol and do not count there. An envelope that holds a Repeat becomes the art it
+draws, and the masks that a placed document in it brings are told apart only by their number of objects: two different
+ones of the same size count as copies of one mask. The objects that shared masks repeat in the
+shapes before the Repeats are expanded are also limited, to as many objects as one Expand may place.
 With the Selection tool and the edges and bounding box shown, a single editable Repeater selected whole shows spacing and
 shift handles in the `grid` geometry with Fixed Tile Count off. With Shift held, a drag of the spacing handle, between
 the center cell and its neighbor down and across, adds the same distance to `spaceX` and `spaceY`. The distance is twice
@@ -23284,8 +23295,8 @@ pattern of the tile (`edit.colors.*` and `recolor.apply`), and a paste or an imp
 another document. An object that uses such a pattern or symbol still pastes into its own document, unless the color
 profiles of that document changed after the copy, but other apps get no art of it. The commands that make a definition of
 objects count the masks these share: `object.pattern.make`, `object.pattern.replaceArt`, `symbol.new`, `symbol.update`,
-`symbol.duplicateLinked`, `brush.new`, `brush.replaceArt` and the commands that make a graph design. A change of the fonts
-measures the type in a shared mask once, and the objects still share the mask.
+`symbol.duplicateLinked`, `addon.document.symbolsFromLayers`, `object.repeater.toSymbolSet`, `brush.new`,
+`brush.replaceArt` and the commands that make a graph design. A change of the fonts measures the type in a shared mask once, and the objects still share the mask.
 
 Placement: `edit.paste {center}` centres the objects on a point (the app passes the view centre), else offsets them
 by `dx`/`dy` (the Paste Offset preference). Copied artboards and their art ignore `center`, `dx` and `dy`: they go right
@@ -35997,7 +36008,8 @@ one undo step. `layers` lists layer ids (top-level layers only; anything else is
 layers highlighted in the Layers panel when two or more are, else every layer. With `replace` (Convert Layers to
 Symbols in the menu) each layer's art is replaced by an instance of its symbol at the same place and size, the
 instances are selected, and locked layers are skipped. Layers with no art are skipped too; with nothing to make
-there is no step. → `{symbols: [name…], ids: [instance id…], skipped: [{layer, name, reason: "empty" | "locked"}…]}`
+there is no step. Each object in a symbol gets its own copy of an opacity mask that objects share. When the copies after
+the first would hold more than 250,000 objects for all the layers together, the command is an error and nothing changes. → `{symbols: [name…], ids: [instance id…], skipped: [{layer, name, reason: "empty" | "locked"}…]}`
 
 ```json
 {"name":"run_command","arguments":{"command":"addon.document.symbolsFromLayers","params":{"replace":true}}}

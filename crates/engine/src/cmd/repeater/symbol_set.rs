@@ -8,11 +8,13 @@ use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::pattern::RepeatKind;
-use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_doc::swatches::{walk_with_masks, walk_with_masks_once};
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, SymbolRegistration};
+use vectorcraft_flatten::repeats::past_expansion_limit;
 use vectorcraft_render::effects::settle_object_pieces;
 
 use super::super::brushsym::{DEFAULT_SPRAY_DENSITY, SYMBOL_SET, normalize, place_xf, record_set_density, store_symbol};
+use super::super::object::{check_mask_objects, shared_mask_objects};
 use super::super::pathops::Beside;
 use super::super::patterncmds::{RepeatExpansion, editable_repeats, has_repeat, is_repeater, selected_repeats};
 use super::super::shaper::editing_layer;
@@ -31,7 +33,7 @@ pub(super) fn specs() -> [CommandSpec; 1] {
         "Convert to Symbol Set",
         ["Object", "Repeat"],
         None,
-        "{ids?: Repeaters (default: the selected ones)} replace each Repeater by a symbol set, a group named Symbol Set that holds one symbol instance per copy of each shape, where the copy was, for the symbolism tools to change. A shape that is not a symbol instance becomes a new symbol of the document, named after the shape, with a number when a symbol has that name; a symbol instance keeps its symbol, and a shape without bounds is left out. A Repeat in a shape becomes its copies in the symbol, a blend with a Repeat in a key becomes its steps, and an envelope with one in its content becomes the art it draws. The boundary stays as a hidden object directly behind the set, or behind the outermost object the set is in; none is kept in the art of a symbol, pattern or opacity mask being edited. In a Template Repeater, the set of a named Repeater is in a group with that name. With Clipped Content on, the Repeater becomes a clip group that holds the boundary, unpainted, and the set. One undo step; a Repeater that draws no copies, that clips other art, that samples colors and has another that samples colors in the shapes it draws, or that turns or flips copies of a shape with a Grid or Radial Repeat or a blend of a Repeat, or stretches or skews copies of one with any Repeat, or a call that places more objects than one Expand Repeat may place, is an error → {ids: the sets, selected; symbols: names of the new symbols}",
+        "{ids?: Repeaters (default: the selected ones)} replace each Repeater by a symbol set, a group named Symbol Set that holds one symbol instance per copy of each shape, where the copy was, for the symbolism tools to change. A shape that is not a symbol instance becomes a new symbol of the document, named after the shape, with a number when a symbol has that name; a symbol instance keeps its symbol, and a shape without bounds is left out. A Repeat in a shape becomes its copies in the symbol, a blend with a Repeat in a key becomes its steps, and an envelope with one in its content becomes the art it draws. The boundary stays as a hidden object directly behind the set, or behind the outermost object the set is in; none is kept in the art of a symbol, pattern or opacity mask being edited. In a Template Repeater, the set of a named Repeater is in a group with that name. With Clipped Content on, the Repeater becomes a clip group that holds the boundary, unpainted, and the set. One undo step; a Repeater that draws no copies, that clips other art, that samples colors and has another that samples colors in the shapes it draws, or that turns or flips copies of a shape with a Grid or Radial Repeat or a blend of a Repeat, or stretches or skews copies of one with any Repeat, or a call that places more objects than one Expand Repeat may place, or whose copies of opacity masks, one for each object that shares a mask and for each copy that a Repeat in a shape draws, would hold more than 250,000 objects after the first copy of each mask, is an error → {ids: the sets, selected; symbols: names of the new symbols}",
         has_repeater,
         convert
     )]
@@ -51,16 +53,27 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.iter().any(|id| super::super::flatten::in_clipping_path(doc, *id)) {
         return Err(bad(CONVERT, "a clipping path can't become a symbol set: select the clip group, or release its mask"));
     }
+    // The expansion of the Repeats in the shapes goes through a shared opacity mask once for each object that has it, also
+    // in a shape that makes no symbol.
+    let shapes = ids.iter().filter_map(|id| match &doc.node(*id)?.kind {
+        NodeKind::Repeat(spec) => Some(spec.repeated()),
+        _ => None,
+    });
+    let shapes = shapes.flatten().map(|shape| &**shape).filter(|shape| !is_instance(shape));
+    if shared_mask_objects(shapes) > vectorcraft_doc::live::max_generated() {
+        return Err(past_expansion_limit(LABEL));
+    }
     let (sets, symbols) = s.edit_with_placed_backdrops(LABEL, |d, sel, placed| {
         let threaded = threads::frames(d);
         let mut work = RepeatExpansion::new(placed);
         let mut symbols = SymbolNames::new(d);
+        let mut masks = MaskCopies::default();
         let mut sets = vec![];
         let mut boundaries: Vec<(NodeId, Vec<Node>)> = vec![];
         d.keep_envelope_sources(&ids, |d| -> Result<()> {
             let mut converted = Beside::replacing(d, &ids);
             for id in &ids {
-                let (set, mut node, boundary) = symbol_set(d, *id, &mut work, &mut symbols)?;
+                let (set, mut node, boundary) = symbol_set(d, *id, &mut work, &mut symbols, &mut masks)?;
                 // A Repeater in a clipping path is refused above.
                 settle_object_pieces(d, &mut node, false);
                 sets.push(set);
@@ -92,8 +105,14 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
 /// What Repeater `id` becomes: the id of the symbol set, the object that goes in the Repeater's place
 /// (the set, or the group around it) and, unless that object holds it, the boundary. The
 /// Repeater did not draw its boundary, so it is hidden. The names of the symbols the shapes become
-/// are added to `symbols`.
-fn symbol_set(d: &mut Document, id: NodeId, work: &mut RepeatExpansion, symbols: &mut SymbolNames) -> Result<(NodeId, Node, Option<Node>)> {
+/// are added to `symbols`, and the opacity masks in them to `masks`.
+fn symbol_set(
+    d: &mut Document,
+    id: NodeId,
+    work: &mut RepeatExpansion,
+    symbols: &mut SymbolNames,
+    masks: &mut MaskCopies,
+) -> Result<(NodeId, Node, Option<Node>)> {
     let spec = read(d, id, CONVERT)?;
     let mut repeater = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
     repeater.knockout = vectorcraft_doc::live::group_knockout(&repeater, crate::cmd::live::in_knockout_group(d, id));
@@ -109,7 +128,7 @@ fn symbol_set(d: &mut Document, id: NodeId, work: &mut RepeatExpansion, symbols:
     // whether the layout of a Repeat in it does not turn with it.
     let mut laid_out: HashMap<String, (Affine, bool)> = HashMap::new();
     for source in spec.repeated() {
-        let instance = symbol_source(d, source, work, symbols)?;
+        let instance = symbol_source(d, source, work, symbols, masks)?;
         if let NodeKind::SymbolInstance { symbol, xf } = &instance.kind
             && !is_instance(source)
             && holds_repeat(source, |_| true)
@@ -187,12 +206,21 @@ fn outermost(d: &Document, id: NodeId) -> NodeId {
 /// What each copy of `source` draws in the set: a symbol instance as it is, and other art as an
 /// instance, where the art is, of a new symbol of it. Art without bounds draws nothing, so it gives
 /// an empty group, which the set leaves out. The Repeats in the art become their copies, because the
-/// uneven scale of a symbol's art would change the layout of a live Repeat.
-fn symbol_source(d: &mut Document, source: &Arc<Node>, work: &mut RepeatExpansion, symbols: &mut SymbolNames) -> Result<Arc<Node>> {
+/// uneven scale of a symbol's art would change the layout of a live Repeat. An error when the opacity masks
+/// in the symbols are over the limit of `masks`.
+fn symbol_source(
+    d: &mut Document,
+    source: &Arc<Node>,
+    work: &mut RepeatExpansion,
+    symbols: &mut SymbolNames,
+    masks: &mut MaskCopies,
+) -> Result<Arc<Node>> {
     if is_instance(source) {
         return Ok(source.clone());
     }
     let mut art = (**source).clone();
+    let mut mask_sources = vec![];
+    mark_masks(&mut art, &mut HashMap::new(), &mut mask_sources);
     threads::keep_shown_text(d, &mut art);
     let had = d.symbols.len();
     work.expand_nested(d, &mut art, LABEL)?;
@@ -201,10 +229,12 @@ fn symbol_source(d: &mut Document, source: &Arc<Node>, work: &mut RepeatExpansio
     if art.geometric_bounds().is_none() {
         return Ok(Arc::new(Node::group(NodeId(0), vec![])));
     }
+    masks.add(&art, &mask_sources)?;
+    unmark_masks(&mut art, &mask_sources);
     link_masks(&mut art);
     // The instance is hidden or locked in place of the art, which other instances draw too.
     let (visible, locked) = (std::mem::replace(&mut art.visible, true), std::mem::replace(&mut art.locked, false));
-    let (art, size, center) = normalize(art)?;
+    let (art, size, center) = normalize(d, art)?;
     let base = source.name.as_deref().map(str::trim).filter(|name| !name.is_empty()).unwrap_or("New Symbol");
     let name = symbols.unique(base);
     // The copies of a Repeat in the art are not in the document, so storing the art does not find their
@@ -219,6 +249,94 @@ fn symbol_source(d: &mut Document, source: &Arc<Node>, work: &mut RepeatExpansio
     (instance.visible, instance.locked) = (visible, locked);
     symbols.made.push(name);
     Ok(Arc::new(instance))
+}
+
+/// Counts the copies of opacity masks in the new symbols. Each object in a symbol gets its own copy of a mask
+/// that objects share, and so does each copy that a Repeat in a shape draws.
+#[derive(Default)]
+struct MaskCopies {
+    /// The art of the masks of the shapes that a symbol has, by its address. It is held, so no other art gets
+    /// that address.
+    first: HashMap<*const Node, Arc<Node>>,
+    /// How many objects the copies of each mask after the first hold, for all the masks.
+    objects: usize,
+    /// How many objects each mask in the symbols that is of no shape holds, as the masks of a placed document in
+    /// an envelope are. Masks of one size count as copies of one mask.
+    other_sizes: HashSet<usize>,
+}
+
+impl MaskCopies {
+    /// Adds the masks in `art`, whose marks ([`mark_masks`]) are places in `sources`. An error when the copies
+    /// counted hold too many objects ([`check_mask_objects`]).
+    fn add(&mut self, art: &Node, sources: &[Arc<Node>]) -> Result<()> {
+        // The copies of masks that objects in `art` still share, and below the other masks in it.
+        let mut copies = shared_mask_objects([art]);
+        let mut seen = HashSet::new();
+        walk_with_masks_once(art, &mut HashSet::new(), &mut |n| {
+            let Some(mask) = n.extras().mask.as_deref().filter(|mask| seen.insert(Arc::as_ptr(&mask.art))) else { return };
+            let mut size = 0usize;
+            mask.art.walk(&mut |_| size += 1);
+            let first = match marked_source(&mask.art, sources) {
+                Some(source) => self.first.insert(Arc::as_ptr(source), Arc::clone(source)).is_none(),
+                None => self.other_sizes.insert(size),
+            };
+            if !first {
+                copies = copies.saturating_add(size);
+            }
+        });
+        self.objects = self.objects.saturating_add(copies);
+        check_mask_objects(self.objects)
+    }
+}
+
+/// The name that [`mark_masks`] gives the art of a mask at `place` in its sources. The address of `source`, which
+/// stays in memory, tells it from a name in the document.
+fn mask_mark(source: &Arc<Node>, place: usize) -> String {
+    format!("\0mask {:p} {place}", Arc::as_ptr(source))
+}
+
+/// Adds the art of each opacity mask in `n` to `sources`, and names the root of the art in `n` after its place
+/// there. The name stays on each copy that a Repeat or an envelope makes of the art, where the id changes. `marked`
+/// has the named art by the address of its source, so objects that share a mask still do.
+fn mark_masks(n: &mut Node, marked: &mut HashMap<*const Node, Arc<Node>>, sources: &mut Vec<Arc<Node>>) {
+    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+        let source = Arc::clone(&mask.art);
+        mask.art = match marked.get(&Arc::as_ptr(&source)) {
+            Some(art) => Arc::clone(art),
+            None => {
+                let mut art = Node::clone(&source);
+                art.name = Some(mask_mark(&source, sources.len()));
+                sources.push(Arc::clone(&source));
+                mark_masks(&mut art, marked, sources);
+                let art = Arc::new(art);
+                marked.insert(Arc::as_ptr(&source), Arc::clone(&art));
+                art
+            }
+        };
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        mark_masks(Arc::make_mut(child), marked, sources);
+    }
+}
+
+/// The mask art in `sources` that [`mark_masks`] named `n` after.
+fn marked_source<'a>(n: &Node, sources: &'a [Arc<Node>]) -> Option<&'a Arc<Node>> {
+    let name = n.name.as_deref().filter(|name| name.starts_with('\0'))?;
+    let place = name.rsplit(' ').next()?.parse::<usize>().ok()?;
+    sources.get(place).filter(|source| name == mask_mark(source, place))
+}
+
+/// Gives the art that [`mark_masks`] named, in `n` and its opacity masks, the name it has in `sources`.
+fn unmark_masks(n: &mut Node, sources: &[Arc<Node>]) {
+    if let Some(source) = marked_source(n, sources) {
+        n.name = source.name.clone();
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+        unmark_masks(Arc::make_mut(&mut mask.art), sources);
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        unmark_masks(Arc::make_mut(child), sources);
+    }
 }
 
 /// The names of the new symbols, given as [`Document::unique_symbol_name`] gives them, without

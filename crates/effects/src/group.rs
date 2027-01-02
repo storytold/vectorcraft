@@ -34,7 +34,7 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData, Rect};
 use craft_pathops::{self as po, PathfinderOp};
 use serde_json::Value;
-use vectorcraft_doc::color::{BlendMode, Color, Paint};
+use vectorcraft_doc::color::{BlendMode, Color, GradientGeom, Paint};
 use vectorcraft_doc::intertwine::{MarkRaised, tier_areas, without_raised_copies};
 use vectorcraft_doc::live::{PlacementCharges, RepeaterCharges, generation_left, generation_refusals, restore_generation, without_second_charge};
 use vectorcraft_doc::open_fills::{self, CLOSED_PARTS};
@@ -3427,16 +3427,42 @@ struct Joined {
     source: usize,
 }
 
-/// Do `a` and `b` paint the same? What Don't Fill Open Paths did with a fill
-/// ([`open_fills::OpenFill`]) does not change what the fill paints.
+/// Are the starts, ends and focal points of `a` and `b` at the same places but for rounding? Each can be a millionth of a
+/// point off, and in a gradient shorter than a point a millionth of its length: a conic gradient shows its direction at
+/// any length.
+fn same_place(a: &GradientGeom, b: &GradientGeom) -> bool {
+    if a == b {
+        return true;
+    }
+    let near = 1e-6 * a.start.distance(a.end).min(b.start.distance(b.end)).min(1.0);
+    a.start.distance(b.start) <= near && a.end.distance(b.end) <= near && a.focal_point().distance(b.focal_point()) <= near
+}
+
+/// Do `a` and `b` paint the same? Gradients that have their places already can differ by the rounding of these
+/// ([`same_place`]). What Don't Fill Open Paths did with a fill ([`open_fills::OpenFill`]) does not change what the fill
+/// paints.
 fn same_items(a: &[AppearanceItem], b: &[AppearanceItem]) -> bool {
-    let same = |a: &AppearanceItem, b: &AppearanceItem| match (a, b) {
-        (AppearanceItem::Fill(a), AppearanceItem::Fill(b)) if a.open != b.open => {
-            let mut b = b.clone();
-            b.open = a.open;
-            *a == b
+    fn same_item(a: &AppearanceItem, b: &AppearanceItem) -> bool {
+        let (Paint::Gradient(left), Paint::Gradient(right)) = (a.paint(), b.paint()) else { return a == b };
+        let (Some(left_geom), Some(right_geom)) = (&left.geom, &right.geom) else { return a == b };
+        if !left.is_placed() || !right.is_placed() {
+            return a == b;
         }
-        _ => a == b,
+        // The places tell most gradients of a large group apart, and comparing them is fast.
+        if !same_place(left_geom, right_geom) {
+            return false;
+        }
+        let appearance = |item: &AppearanceItem| Appearance { items: vec![item.clone()], ..Default::default() };
+        a == b || (left.gradient.stops == right.gradient.stops && appearance(a).approx_eq(&appearance(b)))
+    }
+
+    let same = |a: &AppearanceItem, b: &AppearanceItem| match (a, b) {
+        (AppearanceItem::Fill(fill), AppearanceItem::Fill(other)) if fill.open != other.open => {
+            let mut other = other.clone();
+            other.open = fill.open;
+            same_item(a, &AppearanceItem::Fill(other))
+        }
+        _ => same_item(a, b),
     };
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
 }
@@ -3445,9 +3471,10 @@ fn same_items(a: &[AppearanceItem], b: &[AppearanceItem]) -> bool {
 /// backmost one, so that Merge joins them. `shapes[i].key` is the index of a shape's source. Returns
 /// the shapes that share a key, back to front, by that key.
 fn join_alike(shapes: &mut [po::Shape], sources: &[Node]) -> HashMap<u64, Vec<Joined>> {
-    // Sources that look the same have the same fill color, opacity and blend mode, so only those that
-    // share all three are compared.
-    type Look = (Option<[u32; 4]>, u32, BlendMode);
+    // Sources that look the same have the same fill color or angle of the fill's gradient, opacity and blend
+    // mode, so only those that share all of these are compared. The top fill that paints counts: a hidden one
+    // adds no color.
+    type Look = (Option<[u32; 4]>, Option<u64>, u32, BlendMode);
     let mut looks: HashMap<Look, Vec<usize>> = HashMap::new();
     let mut alike_shapes: HashMap<u64, Vec<(usize, usize)>> = HashMap::new();
     for (at, shape) in shapes.iter_mut().enumerate() {
@@ -3455,7 +3482,13 @@ fn join_alike(shapes: &mut [po::Shape], sources: &[Node]) -> HashMap<u64, Vec<Jo
         let Some(src) = sources.get(i) else { continue };
         // Adding 0 makes a negative zero positive.
         let bits = |v: f32| (v + 0.0).to_bits();
-        let candidates = looks.entry((fill_cmyk(src).map(|c| c.map(bits)), bits(src.opacity), src.blend)).or_default();
+        let paint = top_painting_fill(&src.appearance).map(AppearanceItem::paint);
+        let color = paint.and_then(tinted_color).map(|c| c.to_cmyk().map(bits));
+        let angle = match paint {
+            Some(Paint::Gradient(g)) => Some((g.angle + 0.0).to_bits()),
+            _ => None,
+        };
+        let candidates = looks.entry((color, angle, bits(src.opacity), src.blend)).or_default();
         // One that isolates its blend modes shows them only on its own fills.
         let isolates = |o: &Node| o.isolate && blends_inside(o);
         let alike = |o: &Node| same_items(&o.appearance.items, &src.appearance.items) && o.opacity == src.opacity && isolates(o) == isolates(src);
@@ -4176,11 +4209,6 @@ fn tidied(path: PathData, options: &PathfinderEffectOptions) -> PathData {
 
 fn mixing_rate(params: &Value) -> f64 {
     crate::util::number(params, "mixingRate").filter(|r| *r > 0.0 && *r <= 100.0).map_or(0.5, |r| r / 100.0)
-}
-
-fn fill_cmyk(src: &Node) -> Option<[f32; 4]> {
-    // The top fill that paints: a hidden fill adds no color.
-    tinted_color(top_painting_fill(&src.appearance)?.paint()).map(|c| c.to_cmyk())
 }
 
 /// The color that a solid `paint` shows, at its tint.

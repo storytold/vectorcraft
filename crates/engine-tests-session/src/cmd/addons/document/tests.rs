@@ -2,9 +2,10 @@
 //! was, symbols made of layers, a folder of images traced, and bad params refused.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_doc::{Node, NodeId, NodeKind, OpacityMask};
 
 use crate::Session;
 
@@ -329,6 +330,52 @@ fn replace_puts_an_instance_where_the_layers_art_was() {
     let now = bounds(&s, layer);
     assert!((now.x0 - art.x0).abs() < 1e-6 && (now.y1 - art.y1).abs() < 1e-6 && (now.width() - art.width()).abs() < 1e-6, "{art:?} {now:?}");
     assert_eq!(s.doc().unwrap().doc.layers.len(), 3, "the other layers untouched");
+}
+
+/// The symbols get a copy of an opacity mask for each object that shares it. Two layers that are each within the limit
+/// on these copies are over it together. With `replace`, a locked layer does not count, and neither does one whose art has
+/// no bounds.
+#[test]
+fn layers_that_share_a_large_opacity_mask_make_no_symbols() {
+    let mut s = layered();
+    let layers = layer_ids(&s);
+    let (first, icons) = (NodeId(layers[0]), NodeId(layers[2]));
+    s.edit("Shared Mask", |d, _| {
+        let members = (0..999).map(|_| Arc::new(Node::group(d.alloc_id(), vec![]))).collect();
+        let mask = OpacityMask::new(Node::group(d.alloc_id(), members), true);
+        let square = Node::clone(&d.node(first).unwrap().children().unwrap()[0]);
+        for layer in [first, icons] {
+            for _ in 0..127 {
+                let path = Node { id: d.alloc_id(), ..square.clone() }.with_mask(Some(Box::new(mask.clone())));
+                d.insert(Some(layer), usize::MAX, path)?;
+            }
+        }
+        for _ in 0..252 {
+            let empty = Node::group(d.alloc_id(), vec![]).with_mask(Some(Box::new(mask.clone())));
+            d.insert(Some(NodeId(layers[1])), usize::MAX, empty)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let (names, steps, before) = (symbol_names(&s), s.doc().unwrap().history.undo.len(), s.doc().unwrap().doc.clone());
+    for replace in [false, true] {
+        let error = s.execute("addon.document.symbolsFromLayers", &json!({"replace": replace})).unwrap_err().to_string();
+        assert!(error.contains("would hold too many objects"), "{error}");
+        assert_eq!(symbol_names(&s), names, "replace: {replace}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "replace: {replace}");
+        assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &before), "replace: {replace}");
+    }
+
+    s.edit("Lock", |d, _| {
+        d.node_mut(icons).unwrap().locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute("addon.document.symbolsFromLayers", &json!({"replace": true})).unwrap();
+    assert_eq!(r["symbols"].as_array().unwrap().len(), 1, "{r}");
+    let skipped: Vec<(u64, &str)> =
+        r["skipped"].as_array().unwrap().iter().map(|x| (x["layer"].as_u64().unwrap(), x["reason"].as_str().unwrap())).collect();
+    assert_eq!(skipped, [(layers[1], "empty"), (layers[2], "locked")]);
 }
 
 /// An instance in the place of a clipping layer's art would show what the clip hides: the art stays.
