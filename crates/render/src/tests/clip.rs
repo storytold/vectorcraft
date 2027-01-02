@@ -216,8 +216,8 @@ fn an_image_keeps_its_edge_where_the_clip_around_its_own_clip_ends() {
 fn an_image_is_cut_to_its_edge_where_the_clip_around_its_own_clip_goes_on() {
     let frame = Rect::new(60.0, 20.0, 120.0, 80.0);
     let wide = frame.inflate(10.0, 10.0);
-    // The lower half of the image's left side is open, or a narrow part between its middle and a quarter.
-    for (y0, y1) in [(50.0, 80.0), (40.0, 44.0)] {
+    // The lower half of the image's left side is open, or a narrow part inside it or at its corner.
+    for (y0, y1) in [(50.0, 80.0), (40.0, 44.0), (20.0, 24.0)] {
         let open = rects(&[frame, Rect::new(45.0, y0, 60.0, y1)]);
         let img = over_white(&image_in_clips(1, [(rect(wide), FillRule::NonZero), (open, FillRule::NonZero)], Affine::IDENTITY), AntiAlias::Art);
         let y = (y0 + 2.0) as u32;

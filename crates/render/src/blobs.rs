@@ -185,8 +185,8 @@ pub(crate) fn plain_image(n: &Node, im: &vectorcraft_doc::ImageObject, region: O
 ///
 /// `around` is a clip that the paint is clipped by besides. Where it ends at the frame too, at most
 /// half a point or half a pixel of the output past it, the region isn't cut: two edges in one place would
-/// smooth the image's edge twice. Near the two ends of the region's side, about as far as the region
-/// goes past the frame, `around` may go on. The pieces of a mesh-warped image in a file have such a
+/// smooth the image's edge twice. Less than a point from the two ends of the region's side, `around`
+/// may go on. The pieces of a mesh-warped image in a file have such a
 /// clip around them, the outline of the whole image ([`crate::joined_warp_pieces`]), where a piece's
 /// neighbors show beside it.
 pub(crate) fn image_clip_area<'a>(
@@ -207,12 +207,9 @@ pub(crate) fn image_clip_area<'a>(
     let slack = Vec2::new(half.x.min(1.0), half.y.min(1.0));
     // The pieces of a mesh-warped image, and so their outline, reach past the image by as much as they overlap.
     let overlap = across_sides(im.xf, vectorcraft_doc::image_quad::Density::PAGE.overlap);
-    let shows = |from: Point, to: Point, side: Vec2, past: f64| {
-        around.is_none_or(|around| {
-            let beside = Vec2::new(side.x * slack.x.max(overlap.x), side.y * slack.y.max(overlap.y));
-            let reach = (im.xf * (from + side * past)).distance(im.xf * from);
-            fills_between(around, Line::new(im.xf * (from + beside), im.xf * (to + beside)), 1.5 * reach)
-        })
+    let shows = |from: Point, to: Point, side: Vec2| {
+        let beside = Vec2::new(side.x * slack.x.max(overlap.x), side.y * slack.y.max(overlap.y));
+        around.is_none_or(|around| fills_between(around, Line::new(im.xf * (from + beside), im.xf * (to + beside))))
     };
     if let Some(area) = cut_to_frame(im, &region.0, &shows) {
         return Some(Cow::Owned((area, region.1)));
@@ -220,12 +217,21 @@ pub(crate) fn image_clip_area<'a>(
     inside_frame(im, &region.0, slack).then_some(Cow::Borrowed(region))
 }
 
-/// Does `area` fill any part of `line` but the `ends` points at each end, a quarter of it at most?
-fn fills_between((path, rule): &(BezPath, FillRule), line: Line, ends: f64) -> bool {
+/// Does `area` fill any part of `line` but [`LINE_ENDS`] at each end, a quarter of it at most? An area
+/// that crosses the line more than [`MAX_CROSSINGS`] times counts as one that does.
+fn fills_between((path, rule): &(BezPath, FillRule), line: Line) -> bool {
+    /// In points: what the neighbors of a mesh-warped image's piece can take of the side that the piece
+    /// has in common with the image, as they overlap it.
+    const LINE_ENDS: f64 = 1.5 * vectorcraft_doc::image_quad::Density::PAGE.overlap;
+    /// Each part between two crossings is looked up in the whole path.
+    const MAX_CROSSINGS: usize = 32;
     let length = line.p0.distance(line.p1);
-    let end = if length > 0.0 { (ends / length).min(0.25) } else { 0.25 };
-    let mut at: Vec<f64> = path.segments().flat_map(|s| s.intersect_line(line)).map(|hit| hit.line_t).collect();
-    at.retain(|t| *t > end && *t < 1.0 - end);
+    let end = if length > 0.0 { (LINE_ENDS / length).min(0.25) } else { 0.25 };
+    let crossings = path.segments().flat_map(|s| s.intersect_line(line)).map(|hit| hit.line_t);
+    let mut at: Vec<f64> = crossings.filter(|t| *t > end && *t < 1.0 - end).take(MAX_CROSSINGS + 1).collect();
+    if at.len() > MAX_CROSSINGS {
+        return true;
+    }
     at.extend([end, 1.0 - end]);
     at.sort_by(f64::total_cmp);
     at.windows(2).any(|part| {
@@ -240,8 +246,8 @@ fn fills_between((path, rule): &(BezPath, FillRule), line: Line, ends: f64) -> b
 }
 
 /// Whether anything shows past a side of an image's frame: between two points on that side, in the image's
-/// pixels, given the direction out of the image and how far a clip reaches that way.
-type ShowsPast<'a> = &'a dyn Fn(Point, Point, Vec2, f64) -> bool;
+/// pixels, given the direction out of the image.
+type ShowsPast<'a> = &'a dyn Fn(Point, Point, Vec2) -> bool;
 
 /// `region` without what lies outside image `im`'s frame, for a region with straight sides only.
 /// Both fill rules fill the result as they fill the region inside the frame. `None` for a region with
@@ -287,7 +293,6 @@ fn cut_to_frame(im: &vectorcraft_doc::ImageObject, region: &BezPath, shows: Show
 fn cut_ring(ring: Vec<Point>, depth: impl Fn(Point) -> f64, side: Vec2, shows: ShowsPast) -> Vec<Point> {
     let mut kept = Vec::with_capacity(ring.len() + 2);
     let mut crossings = vec![];
-    let past = ring.iter().map(|p| -depth(*p)).fold(0.0, f64::max);
     let Some(mut from) = ring.last().copied() else { return kept };
     for &to in &ring {
         let (a, b) = (depth(from), depth(to));
@@ -301,7 +306,7 @@ fn cut_ring(ring: Vec<Point>, depth: impl Fn(Point) -> f64, side: Vec2, shows: S
         }
         from = to;
     }
-    let shown = crossings.windows(2).any(|c| shows(c[0], c[1], side, past));
+    let shown = crossings.windows(2).any(|c| shows(c[0], c[1], side));
     if crossings.is_empty() || shown { kept } else { ring }
 }
 
