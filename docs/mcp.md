@@ -4988,7 +4988,7 @@ A radial `gradient` given to `paint.setFill`, `paint.setStroke` or another comma
 targets instead. Its `focalOffset`, `[along, across]`, places the focal point there: `along` is a fraction of the
 radius along the vector and `across` a fraction of the radius across it, 90 degrees clockwise from the vector. A point
 outside the ellipse is pulled inside. `focalOffset` is an error with `start` and `end`, with `focal` and for the
-other kinds. A `gradient` keeps an `aspect` past the limits of an edit, as art that was stretched or opened from a file can have one. Only a ratio under 1e-12 or over 1e12 is held to that size.
+other kinds. A `gradient` keeps an `aspect` past the limits of an edit, as art that was stretched or opened from a file can have one. Only a ratio that is too small or too large to draw is held: a radial gradient's to 0.1% to 1,000,000%, and that of the other kinds to 1e-12 to 1e12 times the vector.
 `paint.editGradient` and `paint.setGradientGeom` hold the one they are given to 0.5% to 32,767%.
 New art takes the gradient without the aspect ratio and focal point, unless a swatch gives them or
 `paint.setFill` or `paint.setStroke` has `fitGradient: true`. A radial gradient dragged from the Gradient panel or a Fill/Stroke proxy onto art keeps its focal point and aspect ratio this way:
