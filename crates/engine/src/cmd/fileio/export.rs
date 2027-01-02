@@ -522,7 +522,11 @@ pub(crate) fn shown_art(doc: &Document, regions: &[craft_geom::Rect], hidden: Hi
 /// [`shown_art`], where `masked` says whether the file draws opacity masks. Then the art leaves out the objects
 /// that a mask hides in all of `regions`.
 pub(super) fn shown_art_in(doc: &Document, regions: &[craft_geom::Rect], hidden: HiddenArtwork, masked: bool) -> Document {
-    let crop = ArtboardCrop::Shown { masked };
+    shown_art_cropped(doc, regions, hidden, ArtboardCrop::Shown { masked, trims_effects: false })
+}
+
+/// [`shown_art`] with the art over `regions` that `crop` keeps.
+fn shown_art_cropped(doc: &Document, regions: &[craft_geom::Rect], hidden: HiddenArtwork, crop: ArtboardCrop) -> Document {
     let mut masks = ChangedMasks::default();
     let shown = |art: &[Arc<Node>], masks: &mut ChangedMasks| -> Vec<Arc<Node>> {
         art.iter().filter_map(|n| shown_node_with_masks(n, hidden, masks)).collect()
@@ -1217,8 +1221,10 @@ fn has_plain_look(n: &Node) -> bool {
 /// reason once. `None` checks the whole document, and an empty list no art ([`Encoded::areas`]). The art of a
 /// symbol counts as each instance draws it ([`with_art_of_instances`]), and all of it for an instance that is
 /// only partly over an area. The art of a brush counts for each stroke that draws with it, as that of a symbol.
-/// Template layers, also those in symbols and pattern tiles, give no reason, and neither do 3D effects that the file
-/// does not show ([`without_unseen_faces`]), symbols, patterns and brushes that the art does not draw with
+/// An object in a group or layer with effects counts where they draw it, and wherever it is when one of them reads
+/// the members together ([`members_map`](vectorcraft_render::effects::preview::members_map)). Template layers,
+/// also those in symbols and pattern tiles, give no reason, and neither do 3D effects that the file does not show
+/// ([`without_unseen_faces`]), symbols, patterns and brushes that the art does not draw with
 /// ([`resources_in_file`]), the fills that Don't Fill Open Paths leaves out and the art of placed files.
 pub(super) fn shaded_faces_warnings(doc: &Document, areas: Option<&[craft_geom::Rect]>, held: HeldArt) -> Vec<String> {
     let regions = areas.unwrap_or_default();
@@ -1226,7 +1232,8 @@ pub(super) fn shaded_faces_warnings(doc: &Document, areas: Option<&[craft_geom::
     if (areas.is_some() && regions.is_empty()) || !holds_rendered_effects(doc) {
         return vec![];
     }
-    let mut shown = shown_art_in(&with_rendered_instances(doc).without_template_layers(), regions, held.hidden, held.masks);
+    let crop = ArtboardCrop::Shown { masked: held.masks, trims_effects: true };
+    let mut shown = shown_art_cropped(&with_rendered_instances(doc).without_template_layers(), regions, held.hidden, crop);
     let in_images = if held.non_printing { None } else { empty_non_printing_layers(&mut shown, held) };
     let mut warnings = shaded_faces_warnings_in(&shown, held);
     if let Some(art) = in_images {
@@ -1546,11 +1553,15 @@ fn held_art_over(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) ->
 /// effect in the art over one of `areas` that `held` lets a picture of `doc` hold could not be applied in full.
 /// Each area is that of a picture of its own. The renderer applies effects as it draws and does not count those it
 /// leaves incomplete, so this bakes the art over each area to find them, with the symbols, pattern tiles and placed
-/// files it uses. The art of one picture takes nothing from what the effects in another may make. Members of a clip
+/// files it uses. Each live object may make as much as when it is drawn, and an effect that does not fit in the
+/// limit on the whole check counts as incomplete ([`leaves_drawn_effect_incomplete`]).
+/// The art of one picture takes nothing from what the effects in another may make. Members of a clip
 /// group outside its clipping path do not count. The art of a brush counts for the strokes that draw with it. `None`
 /// checks the whole document, and an empty list no art ([`Encoded::areas`]).
+///
+/// [`leaves_drawn_effect_incomplete`]: vectorcraft_render::effects::leaves_drawn_effect_incomplete
 pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom::Rect]>, held: HeldArt, warnings: &mut Vec<String>) {
-    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+    use vectorcraft_render::effects::{INCOMPLETE_EFFECTS, leaves_drawn_effect_incomplete};
 
     if areas.is_some_and(<[_]>::is_empty) || warnings.iter().any(|w| w == INCOMPLETE_EFFECTS) {
         return;
@@ -1560,7 +1571,8 @@ pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom
         let scoped = vectorcraft_brush::with_placed_brushes(doc);
         let shows_in = |regions: &[craft_geom::Rect]| {
             let shown = held_art_over(&scoped, regions, held);
-            bakes_incomplete(&shown, held.written_layers()) || brush_art_bakes_incomplete(&shown, held)
+            let incomplete = |doc: &Document| probing_bake(|| leaves_drawn_effect_incomplete(doc, held.written_layers()));
+            incomplete(&shown) || with_brush_art(&shown, held).is_some_and(|doc| incomplete(&doc))
         };
         areas.map_or_else(|| shows_in(&[]), |areas| areas.chunks(1).any(shows_in))
     };
@@ -1569,23 +1581,28 @@ pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom
     }
 }
 
-/// Whether baking the art of `doc` with the art of the brushes that its strokes draw with leaves an effect
-/// incomplete, in a file that holds `held`. `false` when no stroke draws with such a brush.
-fn brush_art_bakes_incomplete(doc: &Document, held: HeldArt) -> bool {
+/// `doc` with the art of the brushes that its strokes draw with, in a file that holds `held`. `None` when no
+/// stroke draws with such a brush.
+fn with_brush_art(doc: &Document, held: HeldArt) -> Option<Document> {
     if !doc.unknown.contains_key(vectorcraft_brush::DOC_KEY) {
-        return false;
+        return None;
     }
     let brushes = resources_in_file(doc, held).brushes;
-    !brushes.is_empty() && bakes_incomplete(&with_art_as_symbols(doc.clone(), brushes), held.written_layers())
+    (!brushes.is_empty()).then(|| with_art_as_symbols(doc.clone(), brushes))
 }
 
-/// Whether baking the `written` art of `doc` leaves an effect incomplete. The counts of strokes that a
-/// halftone leaves uncut and of Rasterize images drawn at the resolution around them stay as they are.
+/// Whether baking the `written` art of `doc` for a vector file leaves an effect incomplete ([`probing_bake`]).
 fn bakes_incomplete(doc: &Document, written: vectorcraft_render::effects::WrittenLayers) -> bool {
+    probing_bake(|| vectorcraft_render::effects::leaves_effect_incomplete(doc, written))
+}
+
+/// What `probe` finds in a bake that is dropped. The counts of strokes that a halftone leaves uncut and of
+/// Rasterize images drawn at the resolution around them stay as they are.
+fn probing_bake(probe: impl FnOnce() -> bool) -> bool {
     use vectorcraft_render::addons::halftone::{restore_uncut_strokes, uncut_strokes};
 
     let count = uncut_strokes();
-    let incomplete = vectorcraft_render::without_rasterize_band_fallbacks(|| vectorcraft_render::effects::leaves_effect_incomplete(doc, written));
+    let incomplete = vectorcraft_render::without_rasterize_band_fallbacks(probe);
     restore_uncut_strokes(count);
     incomplete
 }
@@ -2413,9 +2430,11 @@ pub(super) fn trim_raster_export_source<'a>(doc: &'a Document, regions: &[craft_
 #[derive(Clone, Copy)]
 enum ArtboardCrop {
     Artwork,
-    /// `masked`: whether opacity masks are drawn and can hide the objects that have them.
     Shown {
+        /// Whether opacity masks are drawn and can hide the objects that have them.
         masked: bool,
+        /// Whether the 3D members that the effects of a group draw elsewhere come out of it.
+        trims_effects: bool,
     },
     BeforeRasterEffects {
         raster_symbols: bool,
@@ -2453,6 +2472,8 @@ fn clipped_regions(clip: &Node, symbols: &SymbolBoxes, regions: &[craft_geom::Re
 
 /// Keep artwork that reaches any requested export region.
 fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut vectorcraft_render::Renderer, crop: ArtboardCrop) -> Document {
+    use vectorcraft_render::effects::preview::members_map;
+
     /// The address of a mask's art, and the bits of the corners of the regions it is cropped to.
     type MaskRegions = (*const Node, Vec<[u64; 4]>);
     /// The art of each mask and what is left of it in the regions.
@@ -2552,7 +2573,114 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             let shows = plain_layer || children.len() > skipped;
             return if shows { mask_kept(Arc::new(container), symbols, masked, renderer, crop, masks) } else { None };
         }
-        if reaches(n, symbols, regions, renderer, crop) { mask_kept(n.clone(), symbols, regions, renderer, crop, masks) } else { None }
+        if !reaches(n, symbols, regions, renderer, crop) {
+            return None;
+        }
+        let trims = matches!(crop, ArtboardCrop::Shown { trims_effects: true, .. });
+        let shown = if trims { members_kept(n, &mut vec![], symbols, regions, renderer, crop) } else { n.clone() };
+        mask_kept(shown, symbols, regions, renderer, crop, masks)
+    }
+    /// A group or layer around the objects that [`members_kept`] looks at.
+    struct Around<'a> {
+        /// It without its members, its opacity mask and its clipping.
+        empty: Node,
+        /// How its effects move its members ([`members_map`]).
+        map: craft_geom::Affine,
+        clip: Option<&'a Arc<Node>>,
+    }
+    /// `n` without the members that can have 3D effects and that its effects, and those of the groups and layers
+    /// `around` it, draw outside `regions`. The members stay when such an effect reads them together
+    /// ([`members_map`]). The effects around a hidden member leave it in its place.
+    fn members_kept<'a>(
+        n: &'a Arc<Node>,
+        around: &mut Vec<Around<'a>>,
+        symbols: &SymbolBoxes,
+        regions: &[craft_geom::Rect],
+        renderer: &mut vectorcraft_render::Renderer,
+        crop: ArtboardCrop,
+    ) -> Arc<Node> {
+        let Some(children) = n.children().filter(|_| n.visible) else { return n.clone() };
+        let Some(map) = members_map(symbols.document(), n) else { return n.clone() };
+        let clip = n.clipping_path_index();
+        let skipped = if clip.is_some() { 0 } else { children.len().saturating_sub(n.editing_children().len()) };
+        let mut empty = Node::clone(n);
+        empty.set_clips(false);
+        empty.extras_mut().mask = None;
+        if let Some(members) = empty.children_mut() {
+            members.clear();
+        }
+        around.push(Around { empty, map, clip: clip.and_then(|at| children.get(at)) });
+        let mut left = Vec::with_capacity(children.len());
+        for (i, c) in children.iter().enumerate() {
+            if i < skipped || clip == Some(i) || !can_have_faces(c) {
+                left.push(c.clone());
+            } else if !c.visible {
+                if reaches(c, symbols, regions, renderer, crop) {
+                    left.push(c.clone());
+                }
+            } else if reaches_around(c, around, symbols, regions, renderer, crop) {
+                left.push(members_kept(c, around, symbols, regions, renderer, crop));
+            }
+        }
+        around.pop();
+        let mut out = Node::clone(n);
+        if let Some(members) = out.children_mut() {
+            *members = left;
+        }
+        Arc::new(out)
+    }
+    /// Can `n`, an object in it, or a symbol, a pattern or a brush that they draw with have a 3D effect in Rendered
+    /// mode?
+    fn can_have_faces(n: &Node) -> bool {
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::swatches::{node_paints, walk_with_masks_once};
+
+        let mut found = false;
+        walk_with_masks_once(n, &mut HashSet::new(), &mut |n| {
+            found = found
+                || renders(n)
+                || matches!(n.kind, NodeKind::SymbolInstance { .. })
+                || vectorcraft_brush::has_brush(n)
+                || node_paints(n).any(|paint| matches!(paint, Paint::Pattern { .. }));
+        });
+        found
+    }
+    /// [`reaches`] of `n` where the groups and layers `around` it, the outermost first, draw it. Each one is
+    /// measured with `n` alone in it. The place of its reference point is then another one than with all members,
+    /// so what is measured lies beside its place by a move, which the maps of the two tell.
+    fn reaches_around(
+        n: &Arc<Node>,
+        around: &[Around<'_>],
+        symbols: &SymbolBoxes,
+        regions: &[craft_geom::Rect],
+        renderer: &mut vectorcraft_render::Renderer,
+        crop: ArtboardCrop,
+    ) -> bool {
+        // The map takes `drawn` to its place.
+        let (mut drawn, mut to_place) = (n.clone(), craft_geom::Affine::IDENTITY);
+        for group in around.iter().rev() {
+            let mut alone = group.empty.clone();
+            if let Some(members) = alone.children_mut() {
+                members.push(drawn);
+            }
+            drawn = Arc::new(alone);
+            let Some(map) = members_map(symbols.document(), &drawn) else { return true };
+            to_place = group.map * to_place * map.inverse();
+            let back = group.map.inverse();
+            if !to_place.is_finite() || !back.is_finite() {
+                return true;
+            }
+            // A Transform effect moves the clipping path too, so the two are compared before it.
+            if let Some(clip) = group.clip {
+                let reach = vectorcraft_brush::reach_within(symbols, &drawn);
+                let bounds = renderer.effect_bounds(symbols, &drawn).map(|b| b.inflate(reach, reach) + to_place.translation());
+                if bounds.is_some_and(|b| clipped_regions(clip, symbols, &[back.transform_rect_bbox(b)]).is_empty()) {
+                    return false;
+                }
+            }
+        }
+        let regions: Vec<_> = regions.iter().map(|r| *r - to_place.translation()).collect();
+        reaches(&drawn, symbols, &regions, renderer, crop)
     }
     /// `n`, which shows in `regions` only, with the art of its opacity mask there, for
     /// [`ArtboardCrop::Shown`]. `None` when its mask is drawn, has no art there and hides what is outside that art.
@@ -2580,7 +2708,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             masks.insert(key, (mask.art.clone(), left.clone()));
             left
         };
-        let hides = matches!(crop, ArtboardCrop::Shown { masked: true }) && !mask.disabled && mask.clip && !mask.invert;
+        let hides = matches!(crop, ArtboardCrop::Shown { masked: true, .. }) && !mask.disabled && mask.clip && !mask.invert;
         if left.is_none() && hides {
             return None;
         }

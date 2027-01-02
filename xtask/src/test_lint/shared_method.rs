@@ -198,7 +198,7 @@ const ROWS: &[Row] = &[
             },
             Keep {
                 file: "crates/engine/src/cmd/fileio/export.rs",
-                function: "shown_art_in",
+                function: "shown_art_cropped",
                 why: "the copy is searched for the objects and definitions that the pages draw",
             },
             Keep {

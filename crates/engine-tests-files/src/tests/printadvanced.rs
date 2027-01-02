@@ -564,8 +564,9 @@ fn an_export_warns_of_a_shared_effect_limit_only_when_other_art_takes_it_first()
     assert_eq!(warned(&mut grouped, limit), 0, "the Repeater in a group with an effect is distorted last");
 }
 
-/// Each artboard of an image export and each slice of Save for Web is a picture of its own. A Repeater in one takes
-/// nothing from the limit that a Repeater in another has.
+/// Each artboard of an image export and each slice of Save for Web is a picture of its own. Each Repeater in it has a
+/// limit of its own, and the whole check of the picture has twice that limit. A Repeater in one picture takes nothing
+/// from the limit of another.
 #[test]
 fn an_image_warns_of_an_effect_limit_only_when_one_picture_passes_it() {
     if !crate::tests::in_own_process("tests::printadvanced::an_image_warns_of_an_effect_limit_only_when_one_picture_passes_it") {
@@ -596,7 +597,39 @@ fn an_image_warns_of_an_effect_limit_only_when_one_picture_passes_it() {
         assert_eq!(incomplete_warnings(&mut apart, export, limit), 0, "one Repeater in each picture, {command} {params}");
         assert_eq!(incomplete_warnings(&mut apart, export, limit - 1), 1, "a Repeater past the limit, {command} {params}");
         let mut together = document(&[10, 10], sliced);
-        assert_eq!(incomplete_warnings(&mut together, export, limit), 1, "two Repeaters in one picture, {command} {params}");
+        assert_eq!(incomplete_warnings(&mut together, export, limit), 0, "two Repeaters in one picture, {command} {params}");
+        let mut many = document(&[10, 10, 10], sliced);
+        assert_eq!(incomplete_warnings(&mut many, export, limit), 1, "more than one check may make, {command} {params}");
+    }
+}
+
+/// A picture shows each of two Repeaters that do not fit in the limit of a vector file together. That is so also in a
+/// group whose effect the file then leaves out. Only the file tells of an incomplete effect.
+#[test]
+fn a_picture_does_not_tell_of_a_limit_that_only_a_vector_file_has() {
+    if !crate::tests::in_own_process("tests::printadvanced::a_picture_does_not_tell_of_a_limit_that_only_a_vector_file_has") {
+        return;
+    }
+    let document = |places: &[i32], grouped: bool| {
+        let mut s = distorted_repeaters(places);
+        if grouped {
+            let ids: Vec<u64> = s.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id.0).collect();
+            let group = s.execute("object.group", &json!({"ids": ids})).unwrap()["id"].clone();
+            s.execute("effect.apply", &json!({"ids": [group], "effect": "distort.transform", "params": {"moveH": 5}})).unwrap();
+        }
+        s
+    };
+    let svg = json!({"format": "svg", "useArtboards": true});
+    let png = json!({"format": "png", "useArtboards": true});
+    let web = json!({"format": "png24"});
+    for grouped in [false, true] {
+        let limit = limit_of_one_repeater(&mut document(&[10], grouped), ("document.export", &svg));
+        let mut two = document(&[10, 60], grouped);
+        assert_eq!(incomplete_warnings(&mut two, ("document.export", &svg), limit), 1, "a vector file, grouped: {grouped}");
+        for (command, params) in [("document.export", &png), ("document.exportForWeb", &web)] {
+            assert_eq!(incomplete_warnings(&mut two, (command, params), limit), 0, "{command}, grouped: {grouped}");
+            assert_eq!(incomplete_warnings(&mut two, (command, params), 0), 1, "a Repeater past its own limit, {command}, grouped: {grouped}");
+        }
     }
 }
 

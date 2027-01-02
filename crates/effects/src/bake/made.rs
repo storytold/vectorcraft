@@ -132,9 +132,15 @@ thread_local! {
     pub(super) static LIMIT: Cell<usize> = const { Cell::new(MAX_GENERATED) };
 }
 
-/// The limit on the art of instances, on that of other objects, and on the copies in the steps and cells
-/// of a live object that stays live ([`super::bake_kept_members`]).
+/// The limit on the art of instances, and on that of other objects. Each is for all art of a bake
+/// ([`super::shared_limit`]).
 pub(super) fn limit() -> usize {
+    super::shared_limit(evaluation_limit())
+}
+
+/// The limit on one evaluation, and on the copies in the steps and cells of a live object that stays live
+/// ([`super::bake_kept_members`]).
+pub(super) fn evaluation_limit() -> usize {
     #[cfg(test)]
     return LIMIT.get();
     #[cfg(not(test))]

@@ -785,6 +785,89 @@ fn an_export_does_not_tell_of_shaded_faces_off_the_artboard_in_a_group() {
     }
 }
 
+/// A 3D object in a group, a clip group or a layer with an effect gives a reason where the effect draws it, which a
+/// Transform effect scales and moves with all the other members. A Warp effect bends the members together, so a 3D object
+/// counts for it wherever the object is. A file with an editing copy holds them all.
+#[test]
+fn an_export_tells_of_the_shaded_faces_in_a_group_where_its_effect_draws_them() {
+    let effect = |id: &str, params: Value| effects::new_effect(id, &params).unwrap();
+    // The reference point 3 is in the middle of the left side.
+    let scale = |percent: f64| effect("distort.transform", json!({"scaleH": percent, "scaleV": percent, "reference": 3}));
+    // The effect, which square is the 3D object, and the reasons of a file with the artboard and of one with all art.
+    let cases = [
+        ("a small move", effect("distort.transform", json!({"moveH": 5})), 2, with_graphic(), [0, 0], [1, 0]),
+        ("a move onto the artboard", effect("distort.transform", json!({"moveH": -300})), 2, with_graphic(), [1, 0], [1, 0]),
+        ("a scale onto the artboard", scale(25.0), 2, with_graphic(), [1, 0], [1, 0]),
+        ("a scale off the artboard", scale(300.0), 1, with_graphic(), [0, 0], [1, 0]),
+        ("a shadow", effect("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 2})), 2, with_graphic(), [0, 0], [1, 0]),
+        ("an offset off the artboard", offset(), 2, image(), [0, 0], [0, 1]),
+        ("an offset on the artboard", offset(), 1, image(), [0, 1], [0, 1]),
+        ("a warp", effect("warp.arc", json!({"bend": 10})), 2, with_graphic(), [1, 0], [1, 0]),
+    ];
+    for around in ["a group", "a clip group", "a layer", "a group in a group"] {
+        for (case, look, raised, solid, shown, all) in &cases {
+            let (mut s, ids) = squares();
+            let outline = super::rect(&mut s, 0.0, 0.0, 500.0, 100.0);
+            s.edit("Set Up", |d, _| {
+                d.node_mut(ids[*raised]).unwrap().appearance.effects = solid.clone();
+                let mut members: Vec<Arc<Node>> = ids.iter().map(|id| d.remove(*id).unwrap()).collect();
+                let mut outline = Arc::unwrap_or_clone(d.remove(outline).unwrap());
+                if around == "a clip group" {
+                    outline.appearance = Appearance::default().into();
+                    outline.set_clipping_path(true);
+                    members.insert(0, Arc::new(outline));
+                }
+                if around == "a group in a group" {
+                    members = vec![Arc::new(Node::group(d.alloc_id(), members))];
+                }
+                let id = d.alloc_id();
+                let mut group = if around == "a layer" { Node::layer(id, "Squares", LayerColor::Preset(1)) } else { Node::group(id, vec![]) };
+                *group.children_mut().unwrap() = members;
+                group.set_clips(around == "a clip group");
+                group.appearance.effects = vec![look.clone()];
+                d.insert(Some(d.layers[0].id), 0, group).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            for (params, want) in
+                [(json!({"format": "svg", "artboard": 0}), shown), (json!({"format": "png", "artboard": 0}), shown), (json!({"format": "ai"}), all)]
+            {
+                assert_eq!(reasons(&s.execute("document.export", &params).unwrap()), *want, "{around}, {case}, {params}");
+            }
+        }
+    }
+}
+
+/// A clipping path that hides a 3D object in a group with an effect hides its reason too, also where a Transform effect
+/// moves both.
+#[test]
+fn an_export_does_not_tell_of_shaded_faces_that_a_clip_group_with_an_effect_hides() {
+    for (side, want) in [(60.0, [0, 0]), (180.0, [1, 0])] {
+        for look in [
+            effects::new_effect("distort.transform", &json!({"moveH": 30})).unwrap(),
+            effects::new_effect("stylize.dropShadow", &json!({"x": 5, "y": 5, "blur": 2})).unwrap(),
+        ] {
+            let (mut s, [first, second, _]) = squares();
+            let outline = super::rect(&mut s, 0.0, 0.0, side, 100.0);
+            s.edit("Set Up", |d, _| {
+                d.node_mut(second).unwrap().appearance.effects = with_graphic();
+                let mut outline = Arc::unwrap_or_clone(d.remove(outline).unwrap());
+                outline.appearance = Appearance::default().into();
+                outline.set_clipping_path(true);
+                let members = vec![Arc::new(outline), d.remove(first).unwrap(), d.remove(second).unwrap()];
+                let mut group = Node::group(d.alloc_id(), members);
+                group.set_clips(true);
+                group.appearance.effects = vec![look.clone()];
+                d.insert(Some(d.layers[0].id), 0, group).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            let reply = s.execute("document.export", &json!({"format": "svg", "artboard": 0})).unwrap();
+            assert_eq!(reasons(&reply), want, "a clipping path {side} pt wide, {}", look.id);
+        }
+    }
+}
+
 /// A PDF without the layers that do not print has such a layer of a symbol or an opacity mask only in the image of an
 /// object with a raster effect that shows it. The 3D object on the layer gives no reason for a raster effect elsewhere.
 #[test]

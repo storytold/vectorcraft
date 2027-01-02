@@ -231,8 +231,12 @@ thread_local! {
     /// Repeaters and the blends ([`bake_blend_steps`]) it bakes and the envelopes and Repeats it expands
     /// ([`bake_live_contents`]), with the live objects in their copies and steps and in nested bakes, may
     /// still generate ([`charged_to_repeaters`],
-    /// [`with_repeaters_charged`]), out of [`vectorcraft_doc::live::MAX_GENERATED`].
+    /// [`with_repeaters_charged`]), out of [`vectorcraft_doc::live::MAX_GENERATED`], or out of
+    /// [`PICTURE_WORK`] times as many while [`FOR_PICTURE`] is set.
     static REPEATER_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Whether the bake only looks for effects that a picture shows incomplete
+    /// ([`leaves_drawn_effect_incomplete`]).
+    static FOR_PICTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What the same objects may still generate in the art of the opacity masks that an export leaves out,
     /// all of them together. `None` outside a bake and while such art is baked ([`UnwrittenMask`]).
     static UNWRITTEN_MASKS_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -489,6 +493,15 @@ impl Drop for Flag {
     }
 }
 
+/// How many times the objects of one evaluation ([`vectorcraft_doc::live::MAX_GENERATED`]) the whole
+/// check of [`leaves_drawn_effect_incomplete`] may make.
+const PICTURE_WORK: usize = 2;
+
+/// The limit that all art of one bake shares, where the limit on one evaluation is `limit`.
+fn shared_limit(limit: usize) -> usize {
+    if FOR_PICTURE.get() { limit.saturating_mul(PICTURE_WORK) } else { limit }
+}
+
 /// Starts the generation allowances for the outermost bake on this thread and resets them when it ends.
 struct RepeaterBudget(bool);
 
@@ -496,7 +509,7 @@ impl RepeaterBudget {
     fn enter() -> Self {
         let outermost = REPEATER_LEFT.with(|c| c.get().is_none());
         if outermost {
-            let limit = vectorcraft_doc::live::max_generated();
+            let limit = shared_limit(vectorcraft_doc::live::max_generated());
             REPEATER_LEFT.with(|c| c.set(Some(limit)));
             UNWRITTEN_MASKS_LEFT.set(Some(limit));
             DISCARDED_STEPS_LEFT.set(limit);
@@ -1265,7 +1278,8 @@ fn charges_hidden() -> bool {
 /// An early refusal from `bake` spends the room it was given. The object then stays live, which fails
 /// an evaluation that requires whole effects ([`crate::try_whole_effects`]). In a bake that places no
 /// symbols, one that is hidden or in a hidden object takes nothing from what the shown ones may
-/// generate ([`HIDDEN_REPEATERS`]).
+/// generate ([`HIDDEN_REPEATERS`]). In a check for a picture ([`FOR_PICTURE`]), each `source` may
+/// generate what one evaluation may, as when it is drawn.
 pub(crate) fn charged_to_repeaters(
     source: NodeId,
     bake: impl FnOnce(usize) -> Result<Option<Node>, RepeaterRefused>,
@@ -1274,7 +1288,14 @@ pub(crate) fn charged_to_repeaters(
     let shared = REPEATER_LEFT.with(std::cell::Cell::get).unwrap_or_default();
     let hidden = charges_hidden();
     let by_hidden = HIDDEN_REPEATERS.with(std::cell::Cell::get);
-    let before = if hidden { shared.min(vectorcraft_doc::live::max_generated().saturating_sub(by_hidden)) } else { shared };
+    let own = vectorcraft_doc::live::max_generated();
+    let before = if hidden {
+        shared.min(own.saturating_sub(by_hidden))
+    } else if FOR_PICTURE.get() {
+        shared.min(own)
+    } else {
+        shared
+    };
     let mut left = before;
     let _inside = InRepeater::enter(source);
     let mut attempt = Ok(None);
@@ -1289,7 +1310,7 @@ pub(crate) fn charged_to_repeaters(
     if hidden {
         HIDDEN_REPEATERS.with(|c| c.set(by_hidden + (before - left)));
     } else {
-        REPEATER_LEFT.with(|c| c.set(Some(left)));
+        REPEATER_LEFT.with(|c| c.set(Some(shared - (before - left))));
     }
     let baked = baked.ok_or(RepeaterRefused).and(attempt);
     if baked.is_err() {
@@ -4146,7 +4167,7 @@ fn bake_kept_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
         && matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_))
     {
         let drawn = drawn_objects(d, baked);
-        if drawn > made::limit() && drawn > drawn_objects(d, n) {
+        if drawn > made::evaluation_limit() && drawn > drawn_objects(d, n) {
             left_clips::note_left();
             crate::note_incomplete_effect();
             count_left_out_art();
@@ -6270,6 +6291,17 @@ pub fn leaves_effect_incomplete(doc: &Document, written: WrittenLayers) -> bool 
             drop(crate::stroke::without_lobe_fallback(|| bake_document_placing_symbols(doc, true, written)));
         })
     })
+}
+
+/// Whether a picture of the written art shows an effect incomplete. The renderer evaluates each live object
+/// within a limit of its own and draws the effects of a group whatever the objects in it make together. So
+/// each Repeater, blend and envelope here may generate what one evaluation may
+/// ([`vectorcraft_doc::live::MAX_GENERATED`]), while [`leaves_effect_incomplete`] gives all art of a file
+/// that much together. All objects that the check makes share a limit of [`PICTURE_WORK`] times as many,
+/// which bounds its time. An effect past that limit cannot be checked and counts as incomplete.
+pub fn leaves_drawn_effect_incomplete(doc: &Document, written: WrittenLayers) -> bool {
+    let _picture = Flag::set(&FOR_PICTURE, true);
+    leaves_effect_incomplete(doc, written)
 }
 
 /// How the written clipping copies fit the object limit.
