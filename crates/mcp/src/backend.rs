@@ -146,9 +146,11 @@ pub(crate) type SigningIn = Receiver<Result<ControlClient, ConnectError>>;
 
 /// Whether the call closes an undo group, as the last one of an atomic batch does. A canceled step
 /// drops the connection, and without this call the app would keep the group open: it signs in although
-/// the MCP call was canceled ([`for_call`]), and waits [`CALL_TIMEOUT`] for that.
+/// the MCP call was canceled ([`for_call`]), and waits [`CALL_TIMEOUT`] for that. The app takes the
+/// command from `command`, or from `id`.
 pub(crate) fn closes_undo_group(method: &str, params: &Value) -> bool {
-    method == "engine.execute" && params.get("command").and_then(Value::as_str) == Some("edit.undoGroup.end")
+    let text = |key: &str| params.get(key).and_then(Value::as_str);
+    method == "engine.execute" && text("command").or_else(|| text("id")) == Some("edit.undoGroup.end")
 }
 
 /// Runs `sign_in` for a call of `method`; the cancel of the MCP call doesn't reach it when the call

@@ -449,8 +449,10 @@ fn the_setting_lets_only_sessions_without_folders_use_any_file() {
     super::set_files_outside_folders(&mut app, false).unwrap();
     let off = any_file(&mut app, &mut client, "app.open", outside);
     assert!(refused(&off, file_access::ANY_FILE_OFF), "{off:?}");
-    let end = any_file(&mut app, &mut client, "engine.execute", json!({"command": "edit.undoGroup.end", "params": {}}));
-    assert!(!refused(&end, file_access::ANY_FILE_OFF), "{end:?}");
+    for key in ["command", "id"] {
+        let end = any_file(&mut app, &mut client, "engine.execute", json!({key: "edit.undoGroup.end", "params": {}}));
+        assert!(!refused(&end, file_access::ANY_FILE_OFF), "{key}: {end:?}");
+    }
     let _ = std::fs::remove_dir_all(&base);
 }
 

@@ -165,7 +165,7 @@ pub(crate) fn take_any_file(req: &mut ControlRequest) -> bool {
 
 /// Whether `req` closes an undo group, as the last request of an atomic batch does.
 pub(crate) fn closes_undo_group(req: &ControlRequest) -> bool {
-    req.method == "engine.execute" && req.params["command"] == "edit.undoGroup.end"
+    req.method == "engine.execute" && command_id(&req.params) == Some("edit.undoGroup.end")
 }
 
 /// How the error of a request that stopped with a panic starts.
@@ -627,7 +627,7 @@ fn active_document(app: &VectorcraftApp) -> Option<LinkPaths> {
 }
 
 /// The id of the command that a request with the params `p` runs: its `command`, or its `id`.
-fn command_id(p: &Value) -> Option<&str> {
+pub(crate) fn command_id(p: &Value) -> Option<&str> {
     let text = |key: &str| p.get(key).and_then(Value::as_str);
     text("command").or_else(|| text("id"))
 }
