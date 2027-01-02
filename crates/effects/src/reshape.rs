@@ -4169,21 +4169,19 @@ impl LetterOutlines {
 /// Whether the outlines of `all` that are copied for `parts`, lists of fills and strokes that each paint
 /// on their own, fit the limit on the copies of one effect. Those that fit are taken from the room for
 /// copies. A part copies one outline for each run of fills or strokes when it has several runs, one of
-/// its fills paints and its fills need contours of their own ([`TypePaths::rows`]).
+/// its fills paints and its fills need contours of their own ([`TypePaths::rows`]). Fills and strokes that
+/// draw nothing make no run.
 pub fn take_row_copies(all: &TypePaths, parts: &[&[AppearanceItem]]) -> bool {
     let (fill, stroke) = (all.fill().elements().len(), all.stroke().elements().len());
     let copied = parts
         .iter()
-        .filter(|items| paints_a_fill(items) && row_runs(items).nth(1).is_some())
-        .flat_map(|items| row_runs(items))
-        .map(|run| if run.iter().any(AppearanceItem::is_fill) { fill } else { stroke })
+        .filter(|items| paints_a_fill(items))
+        .map(|items| crate::type_paths::drawn_runs(items))
+        .filter(|runs| runs.len() > 1)
+        .flatten()
+        .map(|(fills, _)| if fills { fill } else { stroke })
         .fold(0, usize::saturating_add);
     copied == 0 || all.fills_alike() || take_outline_copies(copied)
-}
-
-/// `items` as runs of fills and runs of strokes.
-fn row_runs(items: &[AppearanceItem]) -> impl Iterator<Item = &[AppearanceItem]> {
-    items.chunk_by(|a, b| a.is_fill() == b.is_fill())
 }
 
 /// Whether outlines of `copied` path elements fit the limit on the copies of one effect.

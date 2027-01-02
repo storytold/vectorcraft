@@ -494,6 +494,15 @@ fn many_fills_and_strokes_beside_text_share_an_outline_past_the_copy_limit() {
     let all = whole_type_outline(&layout, &[], &items);
     let fits = |items: &[AppearanceItem]| vectorcraft_doc::live::with_copy_room(100, || take_row_copies(&all, &[items])).0;
     assert_eq!((all.rows(&hidden).len(), fits(&hidden), fits(&items)), (1, true, false));
+    // Hidden fills and strokes go on the outlines of those that draw, and copy none of their own.
+    let hidden_stroke = AppearanceItem::Stroke(StrokeLayer { visible: false, ..StrokeLayer::new(Paint::solid(red()), 4.0) });
+    let between: Vec<_> = (0..20).flat_map(|_| [hide(&fill), hidden_stroke.clone()]).collect();
+    let mixed = [&between[..], std::slice::from_ref(&fill), &between, std::slice::from_ref(&stroke), &between].concat();
+    let rows: Vec<_> = all.rows(&mixed).into_iter().map(|(path, row)| (path == all.fill(), row.len())).collect();
+    assert_eq!(rows, [(true, 81), (false, 41)]);
+    let elements = all.fill().elements().len() + all.stroke().elements().len();
+    let fits_in = |room: usize| vectorcraft_doc::live::with_copy_room(room, || take_row_copies(&all, &[&mixed])).0;
+    assert_eq!([elements - 1, elements].map(fits_in), [false, true], "two outlines of {elements} elements in all");
 }
 
 /// Letters of one font run one way and overlap without a hole: a fill and a stroke stay one path.
