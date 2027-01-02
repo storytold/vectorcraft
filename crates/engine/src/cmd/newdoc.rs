@@ -1022,7 +1022,7 @@ impl Session {
 }
 
 /// Recent keeps this many sizes.
-const RECENT: usize = 12;
+pub const RECENT: usize = 12;
 
 /// `file.new`: a new document from a preset and/or explicit settings.
 pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {

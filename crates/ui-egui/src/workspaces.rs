@@ -152,8 +152,9 @@ impl Default for Workspaces {
 
 impl Workspaces {
     /// Make a state read from a file consistent: the built-ins (code, not stored) are supplied
-    /// again, only workspaces that exist keep records and remembered changes, no more than
-    /// [`MAX_REMEMBERED`] are remembered, and an unknown current workspace becomes Essentials.
+    /// again, every saved workspace has an id of its own, only workspaces that exist keep records and
+    /// remembered changes, no more than [`MAX_REMEMBERED`] are remembered, and an unknown current
+    /// workspace becomes Essentials.
     pub fn sanitize(&mut self) {
         self.set.builtin = builtin_set();
         if self.set.find(&self.set.current).is_none() {
@@ -166,7 +167,52 @@ impl Workspaces {
         let order = &self.edit_order;
         self.edited.retain(|id, _| order.contains(id));
         self.set.edited.retain(|id, _| order.contains(id));
+        // An id given out here has no records or changes of a deleted workspace any more.
+        self.separate_ids();
         self.trim();
+    }
+
+    /// Give saved workspaces that share an id one each, with a copy of the record kept under the shared
+    /// id. Two copies of the app that are open together can each save a workspace, and names such as
+    /// "Type 2" and "Type-2" give both the same id. The workspace whose name is the id keeps it, else the
+    /// first in the list, so that [`resolve`] finds each one by its name. Of those with the current id, the
+    /// first in the list stays current, with the panels and bars that the window shows. The changes remembered
+    /// under a shared id are forgotten, because the id does not say in which of the workspaces they were made:
+    /// a switch to one of them opens it as it was saved.
+    fn separate_ids(&mut self) {
+        let set = &mut self.set;
+        let current = set.saved.iter().position(|w| w.id == set.current);
+        let mut taken: BTreeSet<String> = set.builtin.iter().chain(&set.saved).flat_map(|w| [w.id.to_lowercase(), w.name.to_lowercase()]).collect();
+        let mut keepers: BTreeMap<String, usize> = BTreeMap::new();
+        for (at, workspace) in set.saved.iter().enumerate() {
+            let keeper = keepers.entry(workspace.id.clone()).or_insert(at);
+            if workspace.name.to_lowercase() == workspace.id.to_lowercase() {
+                *keeper = at;
+            }
+        }
+        // The lowest number that can still be free, by the id it follows.
+        let mut next: BTreeMap<String, usize> = BTreeMap::new();
+        let mut shared: BTreeSet<String> = BTreeSet::new();
+        for (at, workspace) in set.saved.iter_mut().enumerate() {
+            if keepers.get(&workspace.id) == Some(&at) {
+                continue;
+            }
+            let number = next.entry(workspace.id.to_lowercase()).or_insert(2);
+            let free = (*number..).map(|n| (n, format!("{}-{n}", workspace.id))).find(|(_, id)| !taken.contains(&id.to_lowercase()));
+            let Some((n, id)) = free else { continue };
+            *number = n + 1;
+            if let Some(record) = self.records.get(&workspace.id).cloned() {
+                self.records.insert(id.clone(), record);
+            }
+            taken.insert(id.to_lowercase());
+            shared.insert(std::mem::replace(&mut workspace.id, id));
+        }
+        self.edited.retain(|id, _| !shared.contains(id));
+        set.edited.retain(|id, _| !shared.contains(id));
+        self.edit_order.retain(|id| !shared.contains(id));
+        if let Some(workspace) = current.and_then(|at| set.saved.get(at)) {
+            set.current.clone_from(&workspace.id);
+        }
     }
 
     /// Forget the changes of the oldest workspaces beyond the cap.
@@ -1160,6 +1206,82 @@ mod tests {
         let layout = crate::panel_docking::layout_of(ui);
         crate::panel_docking::column_of(layout, panel)
             .is_some_and(|(_, column)| column.groups.iter().any(|g| g.panels.get(g.active).is_some_and(|p| p == panel)))
+    }
+
+    /// Saved workspaces that share an id each get their own, with the names kept and the record of the shared id for
+    /// each. An id that another workspace has is not given out, and a second pass changes nothing.
+    #[test]
+    fn saved_workspaces_with_one_id_are_told_apart() {
+        let mut editor = app();
+        editor.ui.control_bar = true;
+        for name in ["Type", "Plan", "Draft", "Notes"] {
+            save_as(&mut editor.ui, name).unwrap();
+        }
+        let workspaces = &mut editor.ui.workspaces;
+        let id = workspaces.set.saved[0].id.clone();
+        workspaces.set.saved[1].id.clone_from(&id);
+        workspaces.set.saved[2].id = format!("{id}-2");
+        workspaces.set.saved[3].id.clone_from(&id);
+        let record = workspaces.records[&id].clone();
+        assert!(record.control_bar);
+        workspaces.sanitize();
+        let saved: Vec<(&str, &str)> = workspaces.set.saved.iter().map(|w| (w.name.as_str(), w.id.as_str())).collect();
+        let (second, third, fourth) = (format!("{id}-3"), format!("{id}-2"), format!("{id}-4"));
+        assert_eq!(saved, [("Type", id.as_str()), ("Plan", second.as_str()), ("Draft", third.as_str()), ("Notes", fourth.as_str())]);
+        assert_eq!([&second, &fourth].map(|id| workspaces.records.get(id)), [Some(&record); 2]);
+        let once = workspaces.clone();
+        workspaces.sanitize();
+        assert_eq!(*workspaces, once);
+    }
+
+    /// Two workspaces with one id are each found by name, also when the name of the second one is that id.
+    #[test]
+    fn workspaces_with_one_id_are_each_found_by_name() {
+        let mut editor = app();
+        save_as(&mut editor.ui, "My Plan").unwrap();
+        let workspaces = &mut editor.ui.workspaces;
+        let mut other = workspaces.set.saved[0].clone();
+        other.name = "My-Plan".into();
+        assert_eq!(other.id, "my-plan");
+        workspaces.set.saved.push(other);
+        workspaces.sanitize();
+        for name in ["My Plan", "My-Plan"] {
+            assert_eq!(find(&editor.ui, name).unwrap().name, name);
+        }
+        assert_ne!(id_of(&editor.ui, "My Plan"), id_of(&editor.ui, "My-Plan"));
+        assert_eq!(current_name(&editor.ui), "My Plan");
+    }
+
+    /// The changes remembered under an id that two workspaces share open with neither of them, and those of another
+    /// workspace stay.
+    #[test]
+    fn changes_remembered_under_a_shared_id_open_with_no_other_workspace() {
+        let mut editor = app();
+        editor.ui.control_bar = false;
+        save_as(&mut editor.ui, "My Plan").unwrap();
+        editor.ui.control_bar = true;
+        switch(&mut editor, "Essentials").unwrap();
+        switch(&mut editor, "Painting").unwrap();
+        let workspaces = &mut editor.ui.workspaces;
+        assert!(workspaces.edited["my-plan"].control_bar);
+        assert_eq!(workspaces.edit_order, ["my-plan", ESSENTIALS_ID]);
+        // A deleted workspace left changes under the id that My Plan gets.
+        let (record, layout) = (workspaces.edited["my-plan"].clone(), workspaces.set.edited[ESSENTIALS_ID].clone());
+        workspaces.edited.insert("my-plan-2".into(), record);
+        workspaces.set.edited.insert("my-plan-2".into(), layout);
+        workspaces.edit_order.push("my-plan-2".into());
+        let mut other = workspaces.set.saved[0].clone();
+        other.name = "My-Plan".into();
+        workspaces.set.saved.push(other);
+        workspaces.sanitize();
+        assert_eq!(workspaces.edit_order, [ESSENTIALS_ID]);
+        assert_eq!(workspaces.edited.keys().collect::<Vec<_>>(), [ESSENTIALS_ID]);
+        assert_eq!(workspaces.set.edited.keys().collect::<Vec<_>>(), [ESSENTIALS_ID]);
+        for name in ["My-Plan", "My Plan"] {
+            switch(&mut editor, name).unwrap();
+            assert_eq!(current_name(&editor.ui), name);
+            assert!(!editor.ui.control_bar, "{name}");
+        }
     }
 
     #[test]
