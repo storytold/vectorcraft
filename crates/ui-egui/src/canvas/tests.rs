@@ -6127,6 +6127,63 @@ fn a_first_frame_landed_as_the_worker_ends() {
     assert!(app.canvas.worker.is_none(), "dropped in the next pass");
 }
 
+/// The Color Picker's canvas eyedropper samples the artwork's own colors: in isolation mode the art
+/// around the isolated group is only dimmed on screen, so sampling it gives its full color.
+#[test]
+fn color_picker_samples_the_artwork_without_isolation_dimming() {
+    let ctx = crate::testing::ui_context();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    app.canvas.worker_started = true; // render on this thread
+    let a = app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap()["id"].clone();
+    let b = app.run("shape.rectangle", json!({"x": 80, "y": 20, "width": 40, "height": 40})).unwrap()["id"].clone();
+    let outside = app.run("shape.rectangle", json!({"x": 130, "y": 130, "width": 40, "height": 40})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"ids": [outside], "color": "#0000ff"})).unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    let group = app.run("object.group", json!({})).unwrap()["id"].clone();
+    let origin = app.session.active().unwrap().doc.artboards[0].rect.origin();
+    let view = CanvasView::new(egui::Rect::from_min_size(Pos2::ZERO, vec2(200.0, 200.0)), origin + craft_geom::Vec2::new(100.0, 100.0), 1.0);
+    let at = origin + craft_geom::Vec2::new(150.0, 150.0);
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let sample = |app: &mut VectorcraftApp, ui: &egui::Ui| raster::sample_color(app, ui, &view, at).expect("a color").to_hex();
+        let normal = sample(&mut app, ui);
+        assert_eq!(normal, "#0000ff", "the art outside the group");
+        app.run("object.isolate", json!({"id": group})).unwrap();
+        let isolated = sample(&mut app, ui);
+        assert_eq!(isolated, normal, "in isolation mode the picker samples the artwork's blue, not the dimmed overlay");
+    });
+    output.textures_delta.clear();
+}
+
+/// While a screen color pick samples the frame (a capture or a held Color Picker eyedropper), the
+/// frame leaves isolation mode's dimming out: it is a view overlay, not artwork.
+#[test]
+fn screen_color_sampling_leaves_isolation_dimming_out_of_the_frame() {
+    let ctx = crate::testing::ui_context();
+    let (mut app, group) = isolation_canvas(&ctx);
+    app.run("object.isolate", json!({"id": group})).unwrap();
+    shapes(&mut app, &ctx);
+    let hanging = app.canvas.key.clone().unwrap();
+    assert!(hanging.isolated.is_some(), "isolation mode dims the frame");
+    assert!(raster::frame_options(&app, &hanging, None, false).isolated.is_some(), "the dimming is in the options");
+
+    app.screen_pick.start("test");
+    assert!(app.screen_pick.busy());
+    shapes(&mut app, &ctx);
+    let key = app.canvas.key.clone().unwrap();
+    assert!(key.screen_sampling, "sampling the screen marks the frame");
+    assert!(key.isolated.is_some(), "the document stays in isolation mode");
+    let opts = raster::frame_options(&app, &key, None, false);
+    assert!(opts.isolated.is_none(), "the sampled frame leaves the dimming out");
+
+    app.screen_pick.cancel();
+    assert!(!app.screen_pick.busy());
+    shapes(&mut app, &ctx);
+    let key = app.canvas.key.clone().unwrap();
+    assert!(!key.screen_sampling);
+    assert!(raster::frame_options(&app, &key, None, false).isolated.is_some(), "the dimming returns after sampling");
+}
+
 /// An edit in isolation mode is drawn into the frame from before isolation mode when leaving it,
 /// as an edit is drawn into the frame shown: only the art near the edit is drawn, not the square
 /// away from it. An edit that changes more than half of the frame renders the whole frame instead

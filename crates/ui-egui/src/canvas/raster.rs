@@ -1348,6 +1348,8 @@ pub(super) fn cache_key(
         } else {
             0
         },
+        // A screen color pick samples the artwork's own colors, without isolation mode's dimming.
+        screen_sampling: app.screen_pick.busy() || app.screen_pick_held,
         // Appearance of Black › On Screen: Display All Blacks as Rich Black.
         rich_black: app.session.prefs.black_on_screen == "rich",
         // A tool's drag on the canvas, during an interaction (not a dialog's preview).
@@ -1699,8 +1701,9 @@ pub(super) fn frame_options(
         smooth_images,
         // Out of Pixel Preview only enlarged images show their pixels.
         smooth_shrunk_images: key.pixel.is_none(),
-        // Isolation mode: the art around the isolated group or layer is dimmed (#833).
-        isolated: key.isolated.map(vectorcraft_doc::NodeId),
+        // Isolation mode: the art around the isolated group or layer is dimmed (#833), except
+        // while a screen color pick samples the frame (the dimming is a view overlay, not art).
+        isolated: if key.screen_sampling { None } else { key.isolated.map(vectorcraft_doc::NodeId) },
         // General › Show Clipped Art in Isolation Mode.
         clipped_art_in_isolation: key.clipped_art,
         clipped_art_outlines: key.clipped_art,
@@ -1746,6 +1749,9 @@ pub(super) fn sample_color(app: &mut VectorcraftApp, ui: &Ui, view: &CanvasView,
     let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), view, (w, h, ppp), (pixel, smooth, [0; 3], 0));
     let mut opts = frame_options(app, &key, st.shown_mask(), smooth);
     opts.clipped_art_outlines = false;
+    // The Color Picker samples the artwork's own color: isolation mode's dimming is a view
+    // overlay around the isolated art, not part of what is painted there.
+    opts.isolated = None;
     let (w, h, matrix) = frame_view(pixel, (w, h), view, ppp);
     let point = matrix * at;
     if !Rect::new(0.0, 0.0, f64::from(w), f64::from(h)).contains(point) {

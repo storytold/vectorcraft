@@ -770,6 +770,9 @@ pub struct CacheKey {
     /// Tenths of a percent (`0..=1000`) for non-isolated artwork opacity in isolation mode
     /// ([`vectorcraft_render::RenderOptions::isolation_dim`]).
     pub isolation_dim: u16,
+    /// A screen color pick is running, so isolation mode's dimming is left out of the frame
+    /// sampled from the screen (both a held drag in the app and a screen capture).
+    pub screen_sampling: bool,
     /// Appearance of Black › On Screen › Display All Blacks as Rich Black
     /// ([`vectorcraft_render::RenderOptions::rich_black`]).
     pub rich_black: bool,

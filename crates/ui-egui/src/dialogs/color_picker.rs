@@ -1552,6 +1552,8 @@ fn follow_new_profiles(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::Win
 /// its display colors. The child's fields and gamut warning keep to the dialog's document, also when
 /// another one comes in front while it is open or once that document has closed ([`kept_profiles`]).
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    // A button held over the app sets this again while it samples the canvas frame.
+    app.screen_pick_held = false;
     follow_swatch_renames(app);
     let Some(dialogs) = app.dialogs() else { return };
     follow_owners(app);

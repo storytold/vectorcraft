@@ -323,6 +323,7 @@ impl VectorcraftApp {
             saves: io::save::Saves::new(Wake::none()),
             original_editor: Default::default(),
             screen_pick: craft::color_ui::ui::ScreenPick::new(),
+            screen_pick_held: false,
             font_watch: None,
             fonts_changed: Default::default(),
             session_fonts_seen: crate::session_fonts::changes(),

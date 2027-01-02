@@ -342,6 +342,9 @@ pub struct VectorcraftApp {
     pub(crate) original_editor: original_editor::Draft,
     /// The screen colour picker: the pick in progress and where its colour goes.
     pub(crate) screen_pick: craft::color_ui::ui::ScreenPick,
+    /// The screen colour picker's button is held down over the app, sampling its frame: the frame leaves
+    /// out isolation mode's dimming, which is not artwork.
+    pub(crate) screen_pick_held: bool,
     /// The font catalog's watch for fonts installed or removed while the app runs.
     pub(crate) font_watch: Option<craft::font_catalog::Watch>,
     /// Set by [`Self::font_watch`] when it found fonts installed or removed, and by [`Self::note_document_fonts_changed`],
