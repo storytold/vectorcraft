@@ -8315,7 +8315,26 @@ fn blends_of_several_spot_colors_are_kept_live() {
     first_text.appearance.effects.push(fx("distort.roughen", json!({"size": 10})));
     let last_text = text(895, 100.0, look.fill_paint(), look.stroke_paint());
     let mixed_text = text(895, 100.0, look.stroke_paint(), look.fill_paint());
+    // Two letters, each in a run of its own paint.
+    let letters = |n: &Node, paints: [Paint; 2]| {
+        let mut n = n.clone();
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        let run = t.runs[0].clone();
+        t.runs = std::iter::zip(["A", "B"], paints)
+            .map(|(text, fill)| {
+                let style = vectorcraft_doc::CharStyle { fill, stroke: Paint::None, ..run.style.clone() };
+                vectorcraft_doc::TextRun { text: text.into(), style, ..run.clone() }
+            })
+            .collect();
+        n
+    };
+    let (ink_a, black) = (look.fill_paint(), look.stroke_paint());
+    let first_letters = letters(&first_text, [ink_a.clone(), black.clone()]);
+    let last_letters = letters(&last_text, [ink_a.clone(), black.clone()]);
+    let mixed_letters = letters(&last_text, [black, ink_a]);
     for (what, first, last, live) in [
+        ("type of two inks", &first_letters, &last_letters, false),
+        ("type of two inks the other way round", &first_letters, &mixed_letters, true),
         ("a path and a compound path", &first, &last, false),
         ("a path and a group of one path", &first, &one, false),
         ("a path and a group in a group", &first, &two, false),

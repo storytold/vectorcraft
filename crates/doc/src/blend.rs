@@ -5759,6 +5759,14 @@ pub fn member_pairs_of<'a>(a: &'a Node, b: &'a Node) -> Option<Vec<(Option<&'a N
     Some(pairs.into_iter().map(|(i, j)| (i.and_then(|i| member_node(a, i)), j.and_then(|j| member_node(b, j)))).collect())
 }
 
+/// The runs of type keys `a` and `b` whose paints the steps between them blend: for each run of the nearer
+/// key, which either is, the run of each at its middle ([`lerp_text`]).
+pub fn run_pairs_of<'a>(a: &'a TextObject, b: &'a TextObject) -> Vec<(&'a crate::text::TextRun, &'a crate::text::TextRun)> {
+    let (at_a, at_b) = (RunPlaces::of(a), RunPlaces::of(b));
+    let middles = run_middles(&a.runs).into_iter().chain(run_middles(&b.runs));
+    middles.filter_map(|u| at_a.run_at(u).zip(at_b.run_at(u))).collect()
+}
+
 /// How many times the weight of two keys together ([`weight`]) a step may weigh when members are
 /// shared among several pairs ([`member_pairing`]), past [`SMALL_STEP_WEIGHT`].
 const MAX_SHARED_WEIGHT: usize = 4;

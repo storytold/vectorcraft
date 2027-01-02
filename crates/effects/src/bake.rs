@@ -1478,11 +1478,6 @@ fn same_places(a: &Node, b: &Node, spots: &[String]) -> bool {
         }
         alike(&a.fill_paint(), &b.fill_paint()) && alike(&a.stroke_paint(), &b.stroke_paint())
     };
-    // The fills of the runs of type pair with fills and the strokes with strokes, by how far along they are.
-    let one_link = |a: &vectorcraft_doc::TextObject, b: &vectorcraft_doc::TextObject, paint: fn(&vectorcraft_doc::CharStyle) -> &Paint| {
-        let mut all = a.runs.iter().chain(&b.runs).map(|r| paint(&r.style)).filter(|p| !p.is_none()).map(links);
-        all.next().is_none_or(|first| all.all(|other| other == first))
-    };
     let group = |n: &Node| matches!(n.kind, NodeKind::Group { .. });
     // A compound shape draws its own fills and strokes alone.
     if (group(a) || group(b)) && !a.is_compound_shape() && !b.is_compound_shape() {
@@ -1496,7 +1491,9 @@ fn same_places(a: &Node, b: &Node, spots: &[String]) -> bool {
         (NodeKind::Mesh(from), NodeKind::Mesh(to)) if (from.rows, from.cols, from.points.len()) == (to.rows, to.cols, to.points.len()) => {
             from.points.iter().map(|p| link(&p.swatch)).eq(to.points.iter().map(|p| link(&p.swatch)))
         }
-        (NodeKind::Text(from), NodeKind::Text(to)) => one_link(from, to, |s| &s.fill) && one_link(from, to, |s| &s.stroke),
+        (NodeKind::Text(from), NodeKind::Text(to)) => vectorcraft_doc::blend::run_pairs_of(from, to)
+            .into_iter()
+            .all(|(a, b)| alike(&a.style.fill, &b.style.fill) && alike(&a.style.stroke, &b.style.stroke)),
         // Paths pair by their outlines. The steps between any other two objects are copies of the nearer one, whose
         // own fills and strokes alone blend.
         _ => true,
