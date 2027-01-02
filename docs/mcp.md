@@ -3918,6 +3918,9 @@ its own, so a closed path stays closed and a shape smaller than one step keeps i
 file and saving it again does not bring back the dropped digits. The embedded preview and the PDF that `pdfCompatible: true` adds show the rounded paths. Without `precision` a save writes the coordinates exactly, and Save does not remember it. A `.ai` file ignores
 `precision`. A save first writes and flushes a temporary file, then renames it over the destination or copies the complete
 content into the destination. The copy path keeps a flushed copy of any existing content before overwriting it.
+When a process that ended in a save left files at the names of these files, the save takes the next free name, and the files stay.
+After 100 taken names the save writes its temporary file in the system's temporary folder and copies the content to the destination.
+It fails when that folder has no free name either.
 A failure during that copy reports the locations of the new content and any saved original.
 Only the images the document uses are written, and document keys written by a newer version are kept.
 On Unix, a save flushes the destination directory after writing or replacing the file. If that flush fails,

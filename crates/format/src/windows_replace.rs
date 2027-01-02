@@ -6,18 +6,20 @@
 //! replaces the file in more than one step. [`keep_permissions`] calls it on a second name (a hard
 //! link) of the old file, which stays whole under its own name. The temporary file then has what
 //! `ReplaceFileW` gave it, and one rename puts it in place. Where the volume or the file takes no
-//! hard link, [`put`] calls `ReplaceFileW` on the file itself, with a backup name.
+//! hard link, or one could not be removed again, [`put`] calls `ReplaceFileW` on the file itself, with a
+//! backup name.
 
 use std::fs::{File, FileTimes, OpenOptions};
 use std::io;
-use std::os::windows::fs::FileTimesExt as _;
+use std::os::windows::fs::{FileTimesExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use winsafe::co;
 
 use crate::atomic::{
-    OverwriteError, RecoveryError, create_private, held_by_other, keep_whole, rename_no_replace, sync_file, temp_path, verbatim_if_long,
+    OverwriteError, RecoveryError, at_free_temp_path, create_private, held_by_other, keep_whole, name_in_use, rename_no_replace, sync_file,
+    temp_path, verbatim_if_long,
 };
 
 /// How often [`replace_file`] tries a file that another program holds open. A virus scanner opens a
@@ -29,6 +31,19 @@ const PAUSE: Duration = Duration::from_millis(20);
 /// file that isn't there, or that another program holds open, is `Ok`.
 pub(crate) fn writable(target: &Path) -> io::Result<()> {
     match OpenOptions::new().write(true).open(target) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// The right to delete a file, `DELETE`
+/// (<https://learn.microsoft.com/en-us/windows/win32/secauthz/standard-access-rights>).
+const DELETE: u32 = 0x0001_0000;
+
+/// The error of a file whose names can't be removed: its access control list and that of its folder both
+/// deny it. A file that isn't there, or that another program holds open, is `Ok`.
+fn removable(target: &Path) -> io::Result<()> {
+    match OpenOptions::new().access_mode(DELETE).open(target) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(e),
         _ => Ok(()),
     }
@@ -78,9 +93,11 @@ fn take_over(target: &Path, tmp: &Path) -> Result<(), Stopped> {
         keep_creation_time(target, tmp)?;
         return Ok(set_attributes(tmp)?);
     }
+    // A second name has the access control list of the file, so it would stay where the file's own name can't
+    // be removed.
+    removable(target)?;
     let written = std::fs::metadata(tmp).and_then(|m| m.modified());
-    let other = temp_path(target)?;
-    std::fs::hard_link(target, &other)?;
+    let (other, ()) = at_free_temp_path(target, name_in_use, |other| std::fs::hard_link(target, other))?;
     if let Err(error) = replace_file(&other, tmp, None, &|| Ok(())) {
         let _ = std::fs::remove_file(&other);
         return Err(error.into());
@@ -258,6 +275,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+    use crate::atomic::leave_files;
     use crate::{write_atomic, write_atomic_checked, write_atomic_with};
 
     const HIDDEN: u32 = 0x2;
@@ -430,6 +448,47 @@ mod tests {
         })
         .unwrap();
         assert_eq!(staged, Some(own));
+    }
+
+    /// The temporary file has that list, and the document is replaced with it, also when an ended process left
+    /// files at the next temporary names. Those files stay.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
+    #[test]
+    fn a_private_document_is_private_past_files_left_at_the_temporary_names() {
+        let dir = vectorcraft_testkit::TempDir::new("windows-names-left");
+        let path = dir.join("doc.vectorcraft");
+        std::fs::write(&path, b"old").unwrap();
+        make_private(&path);
+        let (own, left) = (access(&path), leave_files(&path, "tmp"));
+        let mut staged = vec![];
+        write_atomic_with(&path, |f| {
+            let files = names(&dir).into_iter().filter(|name| name.ends_with(".tmp")).map(|name| dir.join(name));
+            staged.extend(files.filter(|file| !left.contains(file)).map(|file| access(&file)));
+            f.write_all(b"new")
+        })
+        .unwrap();
+        assert_eq!(staged, [own.clone()], "one temporary file, beside the document");
+        assert_eq!((std::fs::read(&path).unwrap(), access(&path)), (b"new".to_vec(), own));
+        assert_eq!(names(&dir).len(), 1 + left.len(), "only the files of the ended process stay");
+    }
+
+    /// A document that can't be deleted, by its own access control list and by that of its folder, is saved
+    /// without a second name of it, which could not be removed.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
+    #[test]
+    fn a_save_leaves_no_second_name_of_a_document_that_denies_deleting() {
+        let dir = vectorcraft_testkit::TempDir::new("windows-denies-deleting");
+        let path = dir.join("doc.vectorcraft");
+        std::fs::write(&path, b"old").unwrap();
+        icacls(&path, &["/deny", &format!("{}:(DE)", me())]);
+        icacls(&dir, &["/deny", &format!("{}:(DC)", me())]);
+        let saved = ["first", "second"].map(|content| write_atomic(&path, content.as_bytes()));
+        let (content, left, own) = (std::fs::read_to_string(&path).unwrap(), names(&dir), access(&path));
+        icacls(&dir, &["/remove:d", &me()]);
+        icacls(&path, &["/remove:d", &me()]);
+        saved.into_iter().for_each(Result::unwrap);
+        assert_eq!((content.as_str(), left), ("second", vec!["doc.vectorcraft".to_string()]));
+        assert!(own.contains("(DENY)"), "the document keeps its list: {own}");
     }
 
     /// A file whose access control list denies writing is not replaced, and keeps its list.
