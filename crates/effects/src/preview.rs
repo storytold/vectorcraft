@@ -727,6 +727,45 @@ pub fn container_map(doc: &Document, n: &Node) -> Option<Affine> {
     carry?.map()
 }
 
+/// [`container_map`] of `n`, a group or layer that draws its members as they are
+/// ([`crate::holds_or_clips_members`]), when its effects draw each member as they would without the others,
+/// apart from the reference point of a Transform effect. The map is the identity when they move no member;
+/// an offset, an outline or a shadow still paints past it. `None` for every other object, for copies, and for
+/// an effect that reads the members together, such as a 3D effect, a Warp, or a blur around their center.
+pub fn members_map(doc: &Document, n: &Node) -> Option<Affine> {
+    let mut shown = n.appearance.effects.iter().filter(|e| e.visible);
+    if !crate::holds_or_clips_members(n) || n.projection().is_some() || !shown.clone().all(|e| takes_members_apart(&e.id)) {
+        return None;
+    }
+    if !shown.clone().any(|e| e.id == "distort.transform") {
+        return Some(Affine::IDENTITY);
+    }
+    // A Transform effect after a Rasterize effect moves the image of all members.
+    if shown.any(|e| e.id == crate::RASTERIZE) { None } else { container_map(doc, n) }
+}
+
+/// Does the effect `id` on a group draw each member as it would without the others? A Transform effect does,
+/// apart from its reference point.
+fn takes_members_apart(id: &str) -> bool {
+    crate::is_adjustment(id)
+        || id == crate::RASTERIZE
+        || matches!(
+            id,
+            "distort.transform"
+                | "path.offsetPath"
+                | "path.outlineObject"
+                | "path.outlineStroke"
+                | "stylize.roundCorners"
+                | "stylize.dropShadow"
+                | "stylize.innerGlow"
+                | "stylize.outerGlow"
+                | "stylize.feather"
+                | "blur.gaussian"
+                | "blur.smart"
+                | "sharpen.unsharpMask"
+        )
+}
+
 /// `n`, a path, compound path, type or an image whose Rasterize image Transform effects place
 /// ([`rasterize_stage`]), as the areas that its images paint, for the pointer: a group of a path over
 /// each image, turned and scaled with it, that has a hard shadow without an offset, which covers what

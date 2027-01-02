@@ -564,8 +564,9 @@ fn an_export_warns_of_a_shared_effect_limit_only_when_other_art_takes_it_first()
     assert_eq!(warned(&mut grouped, limit), 0, "the Repeater in a group with an effect is distorted last");
 }
 
-/// Each artboard of an image export and each slice of Save for Web is a picture of its own. A Repeater in one takes
-/// nothing from the limit that a Repeater in another has.
+/// Each artboard of an image export and each slice of Save for Web is a picture of its own. Each Repeater in it has a
+/// limit of its own, and the whole check of the picture has twice that limit. A Repeater in one picture takes nothing
+/// from the limit of another.
 #[test]
 fn an_image_warns_of_an_effect_limit_only_when_one_picture_passes_it() {
     if !crate::tests::in_own_process("tests::printadvanced::an_image_warns_of_an_effect_limit_only_when_one_picture_passes_it") {
@@ -596,7 +597,382 @@ fn an_image_warns_of_an_effect_limit_only_when_one_picture_passes_it() {
         assert_eq!(incomplete_warnings(&mut apart, export, limit), 0, "one Repeater in each picture, {command} {params}");
         assert_eq!(incomplete_warnings(&mut apart, export, limit - 1), 1, "a Repeater past the limit, {command} {params}");
         let mut together = document(&[10, 10], sliced);
-        assert_eq!(incomplete_warnings(&mut together, export, limit), 1, "two Repeaters in one picture, {command} {params}");
+        assert_eq!(incomplete_warnings(&mut together, export, limit), 0, "two Repeaters in one picture, {command} {params}");
+        let mut many = document(&[10, 10, 10], sliced);
+        assert_eq!(incomplete_warnings(&mut many, export, limit), 1, "more than one check may make, {command} {params}");
+    }
+}
+
+/// A picture shows each of two Repeaters that do not fit in the limit of a vector file together. That is so also in a
+/// group whose effect the file then leaves out. Only the file tells of an incomplete effect.
+#[test]
+fn a_picture_does_not_tell_of_a_limit_that_only_a_vector_file_has() {
+    if !crate::tests::in_own_process("tests::printadvanced::a_picture_does_not_tell_of_a_limit_that_only_a_vector_file_has") {
+        return;
+    }
+    let document = |places: &[i32], grouped: bool| {
+        let mut s = distorted_repeaters(places);
+        if grouped {
+            let ids: Vec<u64> = s.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id.0).collect();
+            let group = s.execute("object.group", &json!({"ids": ids})).unwrap()["id"].clone();
+            s.execute("effect.apply", &json!({"ids": [group], "effect": "distort.transform", "params": {"moveH": 5}})).unwrap();
+        }
+        s
+    };
+    let svg = json!({"format": "svg", "useArtboards": true});
+    let png = json!({"format": "png", "useArtboards": true});
+    let web = json!({"format": "png24"});
+    for grouped in [false, true] {
+        let limit = limit_of_one_repeater(&mut document(&[10], grouped), ("document.export", &svg));
+        let mut two = document(&[10, 60], grouped);
+        assert_eq!(incomplete_warnings(&mut two, ("document.export", &svg), limit), 1, "a vector file, grouped: {grouped}");
+        for (command, params) in [("document.export", &png), ("document.exportForWeb", &web)] {
+            assert_eq!(incomplete_warnings(&mut two, (command, params), limit), 0, "{command}, grouped: {grouped}");
+            assert_eq!(incomplete_warnings(&mut two, (command, params), 0), 1, "a Repeater past its own limit, {command}, grouped: {grouped}");
+        }
+    }
+}
+
+/// An incomplete effect of an object at 0% opacity gives a picture no warning, whether the object, its group or its layer
+/// has that opacity. In a knockout group or page the object still hides what is behind it, so it counts.
+#[test]
+fn a_picture_does_not_tell_of_an_incomplete_effect_at_0_opacity() {
+    use vectorcraft_doc::Knockout;
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+
+    for (clear, knockout, want) in [
+        ("nothing", "nothing", 1),
+        ("the object", "nothing", 0),
+        ("the group", "nothing", 0),
+        ("the layer", "nothing", 0),
+        ("the object", "the page", 1),
+        ("the object", "the group", 1),
+        ("the object", "another group", 0),
+    ] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let [object, other] = [20.0, 100.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
+        let group = s.execute("object.group", &json!({"ids": [object.0, other.0]})).unwrap()["id"].as_u64().unwrap();
+        s.edit("Set Up", |d, _| {
+            let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+            d.node_mut(object).unwrap().appearance.effects = vec![absent];
+            let id = match clear {
+                "the object" => object,
+                "the group" => NodeId(group),
+                _ => d.layers[0].id,
+            };
+            d.node_mut(id).unwrap().opacity = if clear == "nothing" { 1.0 } else { 0.0 };
+            d.page_knockout = knockout == "the page";
+            if knockout == "the group" {
+                d.node_mut(NodeId(group)).unwrap().knockout = Knockout::On;
+            }
+            if knockout == "another group" {
+                let mut beside = Node::group(d.alloc_id(), vec![]);
+                beside.knockout = Knockout::On;
+                let mut member = d.node(other).unwrap().clone();
+                member.id = d.alloc_id();
+                beside.children_mut().unwrap().push(Arc::new(member));
+                d.insert(Some(d.layers[0].id), 0, beside).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        for (command, params) in [("document.export", json!({"format": "png", "artboard": 0})), ("document.exportForWeb", json!({"format": "png24"}))]
+        {
+            let out = s.execute(command, &params).unwrap();
+            let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+            let got = warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count();
+            assert_eq!(got, want, "0% opacity: {clear}, knockout: {knockout}, {command}");
+        }
+    }
+}
+
+/// An incomplete effect of a member at 0% opacity gives a picture no warning in a group whose effect draws each member
+/// as it would without the others. With a Warp, a fill of the group or a knockout group, the member still counts.
+#[test]
+fn a_picture_does_not_tell_of_an_incomplete_effect_at_0_opacity_in_a_group_with_an_effect() {
+    use vectorcraft_doc::Knockout;
+    use vectorcraft_render::effects::new_effect;
+
+    let transform = || Some(new_effect("distort.transform", &json!({"moveH": 5})).unwrap());
+    let copy = || Some(new_effect("distort.transform", &json!({"moveH": 5, "copies": 1})).unwrap());
+    let shadow = || Some(new_effect("stylize.dropShadow", &json!({"x": 5, "y": 5, "blur": 2})).unwrap());
+    let warp = || Some(new_effect("warp.arc", &json!({"bend": 10})).unwrap());
+    for (case, opacity, effect, want) in [
+        ("a group with a Transform", 1.0, transform(), 1),
+        ("a group with a Transform", 0.0, transform(), 0),
+        ("a group in a group with a Transform", 1.0, transform(), 1),
+        ("a group in a group with a Transform", 0.0, transform(), 0),
+        ("a knockout group with a Transform", 0.0, transform(), 1),
+        ("a group with a Transform that makes a copy", 0.0, copy(), 1),
+        ("a group with a shadow", 0.0, shadow(), 0),
+        ("a group with a Warp", 0.0, warp(), 1),
+        ("a group with a fill", 0.0, None, 1),
+    ] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let [object, other] = [20.0, 100.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
+        let mut group = s.execute("object.group", &json!({"ids": [object.0, other.0]})).unwrap()["id"].as_u64().unwrap();
+        if case == "a group in a group with a Transform" {
+            let beside = super::rect(&mut s, 60.0, 20.0, 20.0, 20.0);
+            group = s.execute("object.group", &json!({"ids": [group, beside.0]})).unwrap()["id"].as_u64().unwrap();
+        }
+        s.edit("Set Up", |d, _| {
+            let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+            let member = d.node_mut(object).unwrap();
+            member.appearance.effects = vec![absent];
+            member.opacity = opacity;
+            let around = d.node_mut(NodeId(group)).unwrap();
+            if case == "a group with a fill" {
+                around.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+            }
+            if case == "a knockout group with a Transform" {
+                around.knockout = Knockout::On;
+            }
+            around.appearance.effects.extend(effect);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(picture_incomplete_warnings(&mut s), want, "{case}, a member at opacity {opacity}");
+    }
+}
+
+/// An incomplete effect of a member of a clip group counts in a picture where the clipping path shows the stroke of the
+/// member. A Transform effect that scales the two and not the stroke moves the stroke into the clipping path.
+#[test]
+fn a_picture_tells_of_an_incomplete_effect_when_a_scale_moves_the_stroke_into_the_clipping_path() {
+    use vectorcraft_render::effects::new_effect;
+
+    for (params, want) in [(json!({"moveH": 5}), 0), (json!({"scaleH": 50, "scaleV": 50}), 1)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let [outline, shown] = [(0.0, 40.0), (10.0, 20.0)].map(|(x, width)| super::rect(&mut s, x, 20.0, width, 20.0));
+        // The stroke begins 10 pt beside the clipping path, and 5 pt inside it at half the size.
+        let object = super::rect(&mut s, 70.0, 20.0, 20.0, 20.0);
+        s.edit("Set Up", |d, _| {
+            let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 40.0);
+            // The box that the export measures has room for the longest miter of a stroke with miter joins.
+            look.stroke_mut().unwrap().join = vectorcraft_doc::LineJoin::Round;
+            let member = d.node_mut(object).unwrap();
+            member.appearance = look.into();
+            member.appearance.effects = vec![absent];
+            let mut members: Vec<Arc<Node>> = [outline, shown, object].iter().map(|id| d.remove(*id).unwrap()).collect();
+            let path = Arc::make_mut(&mut members[0]);
+            path.appearance = Appearance::default().into();
+            path.set_clipping_path(true);
+            let mut group = Node::group(d.alloc_id(), members);
+            group.set_clips(true);
+            group.appearance.effects = vec![new_effect("distort.transform", &params).unwrap()];
+            d.insert(Some(d.layers[0].id), 0, group).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(picture_incomplete_warnings(&mut s), want, "{params}");
+    }
+}
+
+/// An incomplete effect of a member of a group that clips counts in a picture at 0% opacity too, because the clipping
+/// region has the shape of the member.
+#[test]
+fn a_picture_tells_of_an_incomplete_effect_at_0_opacity_in_a_clipping_path() {
+    use vectorcraft_render::effects::new_effect;
+
+    for effect in [None, Some(new_effect("distort.transform", &json!({"moveH": 5})).unwrap())] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let ids = [20.0, 60.0, 20.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
+        let moves = effect.is_some();
+        s.edit("Set Up", |d, _| {
+            let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+            let member = d.node_mut(ids[0]).unwrap();
+            member.appearance.effects = vec![absent];
+            member.opacity = 0.0;
+            let [first, second, shown] = ids.map(|id| d.remove(id).unwrap());
+            let mut outline = Node::group(d.alloc_id(), vec![first, second]);
+            outline.set_clipping_path(true);
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(outline), shown]);
+            group.set_clips(true);
+            group.appearance.effects.extend(effect);
+            d.insert(Some(d.layers[0].id), 0, group).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(picture_incomplete_warnings(&mut s), 1, "with a Transform effect: {moves}");
+    }
+}
+
+/// An incomplete effect of a member of a group with a Transform effect counts in a picture where the group draws the
+/// member. With a Warp, which bends the members together, it counts wherever the member is.
+#[test]
+fn a_picture_tells_of_an_incomplete_effect_in_a_group_where_its_effect_draws_it() {
+    use vectorcraft_render::effects::{INCOMPLETE_EFFECTS, new_effect};
+
+    for (x, effect, params, want) in [
+        (400.0, "distort.transform", json!({"moveH": 5}), 0),
+        (400.0, "distort.transform", json!({"moveH": -350}), 1),
+        (20.0, "distort.transform", json!({"moveH": 5}), 1),
+        (400.0, "warp.arc", json!({"bend": 10}), 1),
+    ] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        // The long object shows on the artboard wherever the effect moves it.
+        let long = super::rect(&mut s, 10.0, 60.0, 560.0, 20.0);
+        let object = super::rect(&mut s, x, 20.0, 20.0, 20.0);
+        let group = s.execute("object.group", &json!({"ids": [long.0, object.0]})).unwrap()["id"].as_u64().unwrap();
+        s.edit("Set Up", |d, _| {
+            let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+            d.node_mut(object).unwrap().appearance.effects = vec![absent];
+            d.node_mut(NodeId(group)).unwrap().appearance.effects = vec![new_effect(effect, &params).unwrap()];
+            Ok(())
+        })
+        .unwrap();
+        for (command, export) in [("document.export", json!({"format": "png", "artboard": 0})), ("document.exportForWeb", json!({"format": "png24"}))]
+        {
+            let out = s.execute(command, &export).unwrap();
+            let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+            let got = warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count();
+            assert_eq!(got, want, "a member at {x}, {effect} {params}, {command}");
+        }
+    }
+}
+
+/// An incomplete effect of the boundary that distorts a Repeater counts in a picture where the group around the Repeater
+/// draws it. It does not count for a Repeater at 0% opacity or off the artboard.
+#[test]
+fn a_picture_tells_of_the_incomplete_distortion_of_a_repeater_where_its_group_draws_it() {
+    use vectorcraft_render::effects::new_effect;
+
+    for (x, opacity, move_h, want) in [(400.0, 1.0, 5, 0), (400.0, 1.0, -350, 1), (20.0, 1.0, 5, 1), (20.0, 0.0, 5, 0)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        // The long object shows on the artboard wherever the effect moves it.
+        let long = super::rect(&mut s, 10.0, 60.0, 560.0, 20.0);
+        let [boundary, art] = [50.0, 10.0].map(|side| super::rect(&mut s, x, 10.0, side, side));
+        s.edit("Set Up", |d, _| {
+            let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+            d.node_mut(boundary).unwrap().appearance.effects = vec![new_effect("distort.transform", &json!({"moveH": 20})).unwrap(), absent];
+            Ok(())
+        })
+        .unwrap();
+        let params = json!({"ids": [boundary.0, art.0], "boundary": boundary.0, "distorted": true});
+        let repeater = s.execute("object.repeater.make", &params).unwrap()["id"].as_u64().unwrap();
+        let group = s.execute("object.group", &json!({"ids": [long.0, repeater]})).unwrap()["id"].as_u64().unwrap();
+        s.edit("Set Up", |d, _| {
+            d.node_mut(NodeId(repeater)).unwrap().opacity = opacity;
+            d.node_mut(NodeId(group)).unwrap().appearance.effects = vec![new_effect("distort.transform", &json!({"moveH": move_h})).unwrap()];
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(picture_incomplete_warnings(&mut s), want, "a Repeater at {x} with the opacity {opacity}, moved by {move_h}");
+    }
+}
+
+/// How often a PNG picture of the artboard tells of incomplete effects.
+fn picture_incomplete_warnings(s: &mut Session) -> usize {
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+
+    let out = s.execute("document.exportForWeb", &json!({"format": "png24"})).unwrap();
+    let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+    warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count()
+}
+
+/// A small square with the look `fill`, for the art of a brush or a pattern.
+fn square_art(fill: Paint) -> Node {
+    Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(fill, Paint::None, 0.0))
+}
+
+/// [`square_art`] in black with an effect that is not installed.
+fn incomplete_art() -> Node {
+    let mut art = square_art(Paint::solid(Color::BLACK));
+    let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+    art.appearance.effects.push(absent);
+    art
+}
+
+fn scatter_brush(name: &str, art: Node) -> vectorcraft_brush::Brush {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    Brush { name: name.into(), kind: BrushKind::Scatter(Scatter { art, ..Scatter::default() }) }
+}
+
+/// An incomplete effect in the pattern or brush of a group's member counts in a picture where the group draws the member.
+#[test]
+fn a_picture_tells_of_an_incomplete_pattern_or_brush_in_a_group_where_its_effect_draws_it() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_render::effects::new_effect;
+
+    for resource in ["fill", "stroke", "brush"] {
+        for (move_h, want) in [(5, 0), (-350, 1)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+            // The long object shows on the artboard wherever the effect moves it.
+            let long = super::rect(&mut s, 10.0, 60.0, 560.0, 20.0);
+            let object = super::rect(&mut s, 400.0, 20.0, 20.0, 20.0);
+            let group = s.execute("object.group", &json!({"ids": [long.0, object.0]})).unwrap()["id"].as_u64().unwrap();
+            s.edit("Set Up", |d, _| {
+                let black = Paint::solid(Color::BLACK);
+                d.patterns.push(PatternDef::new("Tile", vec![Arc::new(incomplete_art())]));
+                let mut look = match resource {
+                    "fill" => Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0),
+                    "stroke" => Appearance::basic(black, pattern_paint("Tile"), 1.0),
+                    _ => Appearance::basic(black.clone(), black, 1.0),
+                };
+                if resource == "brush" {
+                    vectorcraft_brush::store(d, &[scatter_brush("Mark", incomplete_art())]);
+                    look.stroke_mut().unwrap().brush = Some("Mark".into());
+                }
+                d.node_mut(object).unwrap().appearance = look.into();
+                d.node_mut(NodeId(group)).unwrap().appearance.effects = vec![new_effect("distort.transform", &json!({"moveH": move_h})).unwrap()];
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(picture_incomplete_warnings(&mut s), want, "{resource}, moved by {move_h}");
+        }
+    }
+}
+
+/// A pattern with an incomplete effect that a brush of the document uses counts when a stroke draws with that brush.
+#[test]
+fn a_picture_tells_of_an_incomplete_pattern_only_when_the_brush_that_uses_it_draws() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+
+    for (brush, painted, want) in [(None, true, 0), (Some("Plain"), true, 0), (Some("Patterned"), false, 0), (Some("Patterned"), true, 1)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let object = super::rect(&mut s, 40.0, 20.0, 60.0, 20.0);
+        s.edit("Set Up", |d, _| {
+            let black = Paint::solid(Color::BLACK);
+            d.patterns.push(PatternDef::new("Tile", vec![Arc::new(incomplete_art())]));
+            let brushes = [scatter_brush("Plain", square_art(black.clone())), scatter_brush("Patterned", square_art(pattern_paint("Tile")))];
+            vectorcraft_brush::store(d, &brushes);
+            let mut look = Appearance::basic(black.clone(), if painted { black } else { Paint::None }, 1.0);
+            look.stroke_mut().unwrap().brush = brush.map(str::to_owned);
+            d.node_mut(object).unwrap().appearance = look.into();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(picture_incomplete_warnings(&mut s), want, "brush: {brush:?}, a stroke with paint: {painted}");
+    }
+}
+
+/// The art of a brush with an incomplete effect counts when the stroke that uses the brush has paint.
+#[test]
+fn a_picture_tells_of_an_incomplete_brush_only_when_its_stroke_has_paint() {
+    for (painted, want) in [(false, 0), (true, 1)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let object = super::rect(&mut s, 40.0, 20.0, 60.0, 20.0);
+        s.edit("Set Up", |d, _| {
+            let black = Paint::solid(Color::BLACK);
+            vectorcraft_brush::store(d, &[scatter_brush("Mark", incomplete_art())]);
+            let mut look = Appearance::basic(black.clone(), if painted { black } else { Paint::None }, 1.0);
+            look.stroke_mut().unwrap().brush = Some("Mark".into());
+            d.node_mut(object).unwrap().appearance = look.into();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(picture_incomplete_warnings(&mut s), want, "a stroke with paint: {painted}");
     }
 }
 

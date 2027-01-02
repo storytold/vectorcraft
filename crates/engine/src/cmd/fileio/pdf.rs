@@ -1665,7 +1665,7 @@ fn without_non_printing_in_art<'a>(art: Cow<'a, Document>, areas: &[craft_geom::
     let left_out = |n: &Node| matches!(&n.kind, NodeKind::Layer { children, template: false, printable: false, .. } if !children.is_empty());
     let holds_left_out = |n: &Node| {
         let mut found = false;
-        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| found = found || left_out(c));
+        vectorcraft_doc::swatches::walk_with_masks_once(n, &mut std::collections::HashSet::new(), &mut |c| found = found || left_out(c));
         found
     };
     let as_template = |n: &mut Node| {

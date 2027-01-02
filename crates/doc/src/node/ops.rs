@@ -1614,28 +1614,32 @@ impl Node {
 
     /// [`Self::count`], with the art of the opacity masks in the subtree (and theirs): what copying
     /// and transforming the subtree makes, as [`Self::walk`] doesn't go into masks. The art of a mask
-    /// counts for each object that has the mask, and is walked once. At most [`usize::MAX`].
+    /// that objects share counts for each of them, and is looked at once. At most [`usize::MAX`].
     pub fn count_with_masks(&self) -> usize {
-        fn count(art: &Node, masks: &mut HashMap<*const Node, usize>) -> usize {
-            let mut total = 0usize;
-            art.walk(&mut |node| {
-                total = total.saturating_add(usize::from(!node.is_ruler_guide()));
-                if let Some(mask) = &node.extras().mask {
-                    let key = Arc::as_ptr(&mask.art);
-                    let nodes = if let Some(&nodes) = masks.get(&key) {
-                        nodes
-                    } else {
-                        let nodes = count(&mask.art, masks);
-                        masks.insert(key, nodes);
-                        nodes
-                    };
-                    total = total.saturating_add(nodes);
-                }
-            });
-            total
-        }
+        self.total_with_masks(&|n| usize::from(!n.is_ruler_guide()))
+    }
 
-        count(self, &mut HashMap::new())
+    /// The sum of `size` over the nodes that [`Self::count_with_masks`] counts and the ruler guides
+    /// among them. At most [`usize::MAX`].
+    pub(crate) fn total_with_masks(&self, size: &impl Fn(&Self) -> usize) -> usize {
+        /// `masks` holds the total of each mask looked at, by the address of its art.
+        fn total(n: &Node, size: &impl Fn(&Node) -> usize, masks: &mut HashMap<*const Node, usize>) -> usize {
+            let mut sum = 0usize;
+            n.walk(&mut |c| {
+                let mask = c.extras().mask.as_ref().map_or(0, |m| {
+                    let key = Arc::as_ptr(&m.art);
+                    if let Some(known) = masks.get(&key) {
+                        return *known;
+                    }
+                    let made = total(&m.art, size, masks);
+                    masks.insert(key, made);
+                    made
+                });
+                sum = sum.saturating_add(size(c)).saturating_add(mask);
+            });
+            sum
+        }
+        total(self, size, &mut HashMap::new())
     }
 
     /// Fix this node's unplaced gradients to their fit on its current bounds (before a transform

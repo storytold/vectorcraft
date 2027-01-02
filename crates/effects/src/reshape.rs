@@ -10459,11 +10459,12 @@ fn copied_art_nodes_counting(n: &Node, art: &Node, placed: u64, path_members: bo
 /// it as it is too.
 pub(crate) fn holds_placed_mask(n: &Node) -> bool {
     let mut any = false;
+    let mut seen = HashSet::new();
     n.walk(&mut |c| {
         any |= match &c.kind {
             NodeKind::SymbolInstance { .. } => false,
             NodeKind::Image(_) => c.extras().mask.as_ref().is_some_and(|m| m.linked),
-            _ => crate::group::has_placed_mask(c),
+            _ => crate::group::has_new_placed_mask(c, &mut seen),
         };
     });
     any

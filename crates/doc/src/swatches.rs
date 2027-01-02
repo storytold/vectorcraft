@@ -939,6 +939,71 @@ mod tests {
         assert_eq!(visited, [5, 2, 3, 1, 4, 6]);
     }
 
+    /// A group of two objects that share an opacity mask, whose art is such a group too, and so on through `levels`
+    /// masks. The art of the innermost mask is an empty group.
+    fn nested_shared_masks(doc: &mut Document, levels: usize) -> Node {
+        let mut art = Node::group(doc.alloc_id(), vec![]);
+        for _ in 0..levels {
+            let mask = OpacityMask::new(art, true);
+            let mut masked = || Arc::new(Node::group(doc.alloc_id(), vec![]).with_mask(Some(Box::new(mask.clone()))));
+            let pair = vec![masked(), masked()];
+            art = Node::group(doc.alloc_id(), pair);
+        }
+        art
+    }
+
+    /// An edit of a document changes each object of a shared mask once, and the objects that share the mask share
+    /// the changed art.
+    #[test]
+    fn an_edit_changes_shared_nested_masks_once_and_keeps_them_shared() {
+        let levels = 24;
+        let mut doc = Document::new(100.0, 100.0);
+        let group = Arc::new(nested_shared_masks(&mut doc, levels));
+        doc.layers = vec![group.clone()];
+        let mut edited = vec![];
+        doc.edit_nodes_where(
+            |_| true,
+            |n| {
+                edited.push(n.id);
+                n.name = Some("Edited".into());
+            },
+        );
+        // Each level has a group and its two members, and the innermost mask has one group.
+        assert_eq!(edited.len(), 3 * levels + 1);
+        assert_eq!(edited.iter().collect::<HashSet<_>>().len(), edited.len());
+
+        let mask_of = |n: &Node| n.extras().mask.as_ref().map(|m| m.art.clone()).unwrap();
+        let members = doc.layers[0].children().unwrap();
+        let (first, second) = (mask_of(&members[0]), mask_of(&members[1]));
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.name.as_deref(), Some("Edited"));
+        assert_eq!(mask_of(&group.children().unwrap()[0]).name, None, "the art before the edit stays as it was");
+    }
+
+    /// The art of a shared mask counts for each object that has it. Counting it takes one look at each mask, so masks
+    /// in one another do not double the work, and a total too large to count stays at the largest count.
+    #[test]
+    fn the_count_with_masks_looks_at_a_shared_mask_once() {
+        use std::cell::Cell;
+
+        let levels = 24;
+        let mut doc = Document::new(100.0, 100.0);
+        let art = nested_shared_masks(&mut doc, levels);
+        let looks = Cell::new(0);
+        let counted = art.total_with_masks(&|_| {
+            looks.set(looks.get() + 1);
+            1
+        });
+        assert_eq!(looks.get(), 3 * levels + 1);
+        // Each level has three objects of its own and the art of its mask twice.
+        let expected = (0..levels).fold(1, |inside, _| 3 + 2 * inside);
+        assert_eq!(counted, expected);
+        assert_eq!(art.count_with_masks(), expected);
+
+        let past_the_largest = nested_shared_masks(&mut doc, usize::BITS as usize + 1);
+        assert_eq!(past_the_largest.count_with_masks(), usize::MAX);
+    }
+
     /// A search of a document asks about each object of a shared mask once, also when masks nest in one another, and
     /// asks about no object after the one it finds.
     #[test]
