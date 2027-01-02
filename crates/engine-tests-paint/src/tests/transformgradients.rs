@@ -84,7 +84,7 @@ fn assert_vectors(s: &Session, want: &[Option<Vector>], name: &str) {
 #[test]
 fn a_transform_keeps_gradients_where_the_effects_draw_them() {
     type Make = fn(&mut Session) -> Vec<Placed>;
-    let art: [(&str, Make); 4] = [
+    let art: [(&str, Make); _] = [
         ("a linear gradient", grown_linear),
         ("a radial gradient", |s| vec![(grown(s, "radial"), [40.0, 45.0], [72.0, 45.0])]),
         ("a group with Add", |s| {

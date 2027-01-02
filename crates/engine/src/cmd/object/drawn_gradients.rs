@@ -95,6 +95,12 @@ impl DrawnGradients {
         if pins_fitted(xf, sc) { self.pinned(d, n).unwrap_or_else(|| n.clone()) } else { n.clone() }
     }
 
+    /// [`Self::source`] for the object `id` of `d`.
+    pub(crate) fn stored(&mut self, d: &Document, id: NodeId, xf: Affine, sc: Scaling) -> Option<Arc<Node>> {
+        let n = super::transform::node_arc(d, &d.index_path(id)?)?;
+        Some(self.source(d, &n, xf, sc))
+    }
+
     /// Pins the gradients of `n`, which the document `d` need not hold, for a transform by `xf` with `sc`.
     pub(crate) fn pin(&mut self, d: &Document, n: &mut Node, xf: Affine, sc: Scaling) {
         if pins_fitted(xf, sc) {

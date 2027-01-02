@@ -99,7 +99,8 @@ pub(super) fn grid_set(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(g.definition_json());
     }
     let before = s.doc()?.doc.clone();
-    s.edit("Define Perspective Grid", |d, _| {
+    let mut gradients = gradients_of_drag(s)?;
+    let edited = s.edit("Define Perspective Grid", |d, _| {
         let boxes = before.node_boxes();
         if reproject {
             old.adopt_stored_attachments(d);
@@ -111,12 +112,14 @@ pub(super) fn grid_set(s: &mut Session, p: &Value) -> Result<Value> {
                 let m = h.and_then(|(hi, h)| h.checked_then_after(&hi));
                 let m = m.ok_or_else(|| EngineError::Other("an object in perspective would leave the edited grid".into()))?;
                 let symbols = boxes.of_subtree(d.node(id).ok_or(EngineError::NoNode(id))?);
-                warp_checked(d, symbols, &corners, id, &m, planes)?;
+                warp_checked(d, &Target { id, symbols, corners: &corners }, Some(&mut gradients), &m, planes)?;
             }
         }
         store_grid(d, &g);
         Ok(())
-    })?;
+    });
+    gradients.keep(s);
+    edited?;
     Ok(g.definition_json())
 }
 
@@ -315,16 +318,37 @@ struct Planes {
 /// The [`Document::corner_placements`] of the objects an edit maps.
 type Corners = HashMap<NodeId, Affine>;
 
-/// Map object `id` with `h` (type and symbols in perspective keep their art and are drawn through it)
+/// An object that an edit maps.
+struct Target<'a> {
+    id: NodeId,
+    /// Measures the symbol instances of the object.
+    symbols: &'a SymbolBoxes<'a>,
+    /// The [`Corners`] of the edit's objects before it changes the first.
+    corners: &'a Corners,
+}
+
+/// The gradients for an edit of objects in perspective, which the previews of a drag share
+/// ([`DrawnGradients::of`]). When the grid lists attachments of its own ([`stores_attachments`]), each
+/// edit puts them on new copies of the objects, so the previews share nothing.
+fn gradients_of_drag(s: &mut Session) -> Result<DrawnGradients> {
+    Ok(if stores_attachments(&s.doc()?.doc) { DrawnGradients::default() } else { DrawnGradients::of(s) })
+}
+
+/// Map object `target` with `h` (type and symbols in perspective keep their art and are drawn through it)
 /// onto the plane `planes.to`, failing if any point would leave the plane's visible side or a
 /// projection would not be finite. An object moved as a whole goes by the derivative of `h` at its
 /// center, which can take a corner of its box past the horizon although `h` does not, so the points of
 /// the mapped object are checked on the plane as well. A member of it that reached past the horizon of
 /// `planes.from` before, as a grid change can leave it, needs no place there after the edit either.
-/// `symbols` measures the symbol instances, and `corners` are the [`Document::corner_placements`] of the
-/// edit's objects before it changes the first.
-fn warp_checked(d: &mut Document, symbols: &SymbolBoxes, corners: &Corners, id: NodeId, h: &Homography, planes: Planes) -> Result<()> {
-    let n = DrawnGradients::default().node_for_warp(d, id).ok_or(EngineError::NoNode(id))?;
+/// `gradients` pins the gradients of the object where its effects draw them. It is `None` for an object
+/// whose gradients are pinned already and for a document that is only measured.
+fn warp_checked(d: &mut Document, target: &Target, gradients: Option<&mut DrawnGradients>, h: &Homography, planes: Planes) -> Result<()> {
+    let Target { id, symbols, corners } = *target;
+    let n = match gradients {
+        Some(gradients) => gradients.node_for_warp(d, id),
+        None => d.node_mut(id),
+    };
+    let n = n.ok_or(EngineError::NoNode(id))?;
     if let Some(placement) = corners.get(&id) {
         start_warp_corner_axes(n, *placement, Some(h));
     }
@@ -375,27 +399,27 @@ fn on_plane(d: &Document, g: &PerspectiveGrid, id: NodeId, plane: Plane) -> bool
     d.node(id).is_some() && g.attachment_of(d, id).is_some_and(|(pl, _)| pl == plane)
 }
 
-/// Attach `id` to `plane`: projected by `map`, else by the map that keeps its proportions and its
+/// Attach `target` to `plane`: projected by `map`, else by the map that keeps its proportions and its
 /// bounds' top-left corner ([`PerspectiveGrid::keep_shape_homography`]). Without `map`, an object
-/// already on `plane` stays where it is, at its own depth. `symbols` and `corners` are as in [`warp_checked`].
+/// already on `plane` stays where it is, at its own depth. `gradients` is as in [`warp_checked`].
 fn attach_in(
     d: &mut Document,
-    symbols: &SymbolBoxes,
-    corners: &Corners,
+    target: &Target,
+    gradients: Option<&mut DrawnGradients>,
     g: &mut PerspectiveGrid,
-    id: NodeId,
     plane: Plane,
     map: Option<Homography>,
 ) -> Result<()> {
+    let id = target.id;
     if map.is_none() && on_plane(d, g, id, plane) {
         g.attached.insert(id.0.to_string(), plane);
         return Ok(());
     }
     let m = match map {
         Some(m) => m,
-        None => g.keep_shape_homography(plane, bounds_of(d, symbols, id)?).ok_or_else(object_beyond_horizon)?,
+        None => g.keep_shape_homography(plane, bounds_of(d, target.symbols, id)?).ok_or_else(object_beyond_horizon)?,
     };
-    warp_checked(d, symbols, corners, id, &m, Planes { from: None, to: g.homography(plane) })?;
+    warp_checked(d, target, gradients, &m, Planes { from: None, to: g.homography(plane) })?;
     persp::set_attachment(d.node_mut(id).ok_or(EngineError::NoNode(id))?, plane, g.offset(plane));
     g.attached.insert(id.0.to_string(), plane);
     Ok(())
@@ -420,9 +444,10 @@ pub(super) fn attach(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit("Attach to Active Plane", |d, _| {
         let boxes = before.node_boxes();
         let corners = d.corner_placements(ids.iter().copied());
-        for id in &ids {
-            let symbols = boxes.of_subtree(d.node(*id).ok_or(EngineError::NoNode(*id))?);
-            attach_in(d, symbols, &corners, &mut g, *id, plane, None)?;
+        let mut gradients = DrawnGradients::default();
+        for &id in &ids {
+            let symbols = boxes.of_subtree(d.node(id).ok_or(EngineError::NoNode(id))?);
+            attach_in(d, &Target { id, symbols, corners: &corners }, Some(&mut gradients), &mut g, plane, None)?;
         }
         store_grid(d, &g);
         Ok(())
@@ -505,6 +530,7 @@ fn persp_edit(
     let attaches = fallback.filter(|_| ids.iter().any(|id| g.attachment_of(d, *id).is_none()));
     let kept = if copy && !stores_attachments(&s.doc()?.doc) { crate::cmd::object::preview_copies(s, ids, false, false)? } else { None };
     let before = s.doc()?.doc.clone();
+    let mut gradients = gradients_of_drag(s)?;
     let edited = s.edit(label, |d, sel| {
         let boxes = before.node_boxes();
         g.adopt_stored_attachments(d);
@@ -521,25 +547,29 @@ fn persp_edit(
         };
         let mut first = None;
         let corners = d.corner_placements(targets.iter().copied());
-        for id in &targets {
-            let symbols = boxes.of_subtree(d.node(*id).ok_or(EngineError::NoNode(*id))?);
-            let (plane, depth) = match g.attachment_of(d, *id) {
-                Some(a) => a,
+        for &id in &targets {
+            let symbols = boxes.of_subtree(d.node(id).ok_or(EngineError::NoNode(id))?);
+            let target = Target { id, symbols, corners: &corners };
+            // Attaching an object pins its gradients, so the map after it has none to pin.
+            let (plane, depth, to_pin) = match g.attachment_of(d, id) {
+                Some((plane, depth)) => (plane, depth, Some(&mut gradients)),
                 None => {
                     let pl = fallback.ok_or_else(|| EngineError::Other("the object isn't on a perspective plane".into()))?;
-                    attach_in(d, symbols, &corners, &mut g, *id, pl, None)?;
-                    (pl, g.offset(pl))
+                    attach_in(d, &target, Some(&mut gradients), &mut g, pl, None)?;
+                    (pl, g.offset(pl), None)
                 }
             };
             first.get_or_insert((plane, depth));
             let from = g.homography_at(plane, depth);
             let (h, depth) = step(&g, plane, depth)?;
-            warp_checked(d, symbols, &corners, *id, &h, Planes { from, to: g.homography_at(plane, depth) })?;
-            persp::set_attachment(d.node_mut(*id).ok_or(EngineError::NoNode(*id))?, plane, depth);
+            warp_checked(d, &target, to_pin, &h, Planes { from, to: g.homography_at(plane, depth) })?;
+            persp::set_attachment(d.node_mut(id).ok_or(EngineError::NoNode(id))?, plane, depth);
         }
         store_grid(d, &g);
         Ok((targets, first))
-    })?;
+    });
+    gradients.keep(s);
+    let edited = edited?;
     if let Some(plane) = attaches {
         crate::cmd::perspgrid::plane_positioning_used(s, plane)?;
     }
@@ -584,7 +614,8 @@ fn with_fallback<'a>(d: &'a Document, ids: &[NodeId], fallback: Option<Plane>) -
     let corners = d.corner_placements(loose.iter().copied());
     for id in loose {
         let Some(node) = d.node(id) else { return Ok(std::borrow::Cow::Borrowed(d)) };
-        if attach_in(&mut out, boxes.of_subtree(node), &corners, &mut g, id, plane, None).is_err() {
+        let target = Target { id, symbols: boxes.of_subtree(node), corners: &corners };
+        if attach_in(&mut out, &target, None, &mut g, plane, None).is_err() {
             return Ok(std::borrow::Cow::Borrowed(d));
         }
     }
@@ -855,6 +886,7 @@ pub(super) fn plane_move(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
     let before = s.doc()?.doc.clone();
+    let mut gradients = gradients_of_drag(s)?;
     let ids = s.edit(label, |d, sel| {
         let boxes = before.node_boxes();
         old.adopt_stored_attachments(d);
@@ -875,16 +907,18 @@ pub(super) fn plane_move(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let m = old.transform_map(plane, from, Affine::IDENTITY, to - from).ok_or_else(beyond_horizon)?;
             let corners = d.corner_placements(ids.iter().copied());
-            for id in &ids {
+            for &id in &ids {
                 let planes = Planes { from: old.homography_at(plane, from), to: old.homography_at(plane, to) };
-                let symbols = boxes.of_subtree(d.node(*id).ok_or(EngineError::NoNode(*id))?);
-                warp_checked(d, symbols, &corners, *id, &m, planes)?;
-                persp::set_attachment(d.node_mut(*id).ok_or(EngineError::NoNode(*id))?, plane, to);
+                let symbols = boxes.of_subtree(d.node(id).ok_or(EngineError::NoNode(id))?);
+                warp_checked(d, &Target { id, symbols, corners: &corners }, Some(&mut gradients), &m, planes)?;
+                persp::set_attachment(d.node_mut(id).ok_or(EngineError::NoNode(id))?, plane, to);
             }
         }
         store_grid(d, &g);
         Ok(ids)
-    })?;
+    });
+    gradients.keep(s);
+    let ids = ids?;
     Ok(json!({ "plane": plane.id(), "offset": to, "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }))
 }
 
@@ -1099,7 +1133,8 @@ fn draw_on_plane(s: &mut Session, req: DrawRequest) -> Result<Value> {
                     None => g.attach_homography(plane, bounds_of(d, &symbols, id)?, snap).ok_or_else(object_beyond_horizon)?,
                 };
                 let corners = d.corner_placements([id]);
-                attach_in(d, &symbols, &corners, &mut g, id, plane, Some(map))?;
+                let target = Target { id, symbols: &symbols, corners: &corners };
+                attach_in(d, &target, Some(&mut DrawnGradients::default()), &mut g, plane, Some(map))?;
                 place(d, shown.inverse());
                 store_grid(d, &g);
                 Ok(())

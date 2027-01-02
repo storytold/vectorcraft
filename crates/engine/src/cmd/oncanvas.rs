@@ -9,7 +9,7 @@ use craft_geom::{Affine, PathData, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{HeldKeys, drawn_document, drawn_transform, drawn_transforms};
 use vectorcraft_doc::live::{envelope_grid, warp_grid};
-use vectorcraft_doc::{Document, EnvelopeKind, GradientMesh, Node, NodeId, NodeKind, Selection};
+use vectorcraft_doc::{Document, EnvelopeKind, GradientMesh, Node, NodeId, NodeKind, Scaling, Selection};
 
 use super::{finite_numbers, object_param, switch_or};
 use crate::{DocState, Result, Session};

@@ -868,8 +868,8 @@ impl Changed {
     /// A replayed transform already scales or moves the peer's own appearance.
     fn exclude_transformed_appearance(&mut self, ctx: &mut GiveContext<'_>, before: &Node, after: &Node, xf: Affine, scaling: Scaling) {
         if self.appearance.is_some() {
-            let mut transformed = before.clone();
-            ctx.gradients.pin(ctx.before, &mut transformed, xf, scaling);
+            let pinned = ctx.gradients.stored(ctx.before, before.id, xf, scaling);
+            let mut transformed = pinned.map_or_else(|| before.clone(), |n| Node::clone(&n));
             transformed.transform(xf, scaling);
             self.appearance = (transformed.appearance != after.appearance).then(|| [transformed.appearance, after.appearance.clone()]);
         }
@@ -1572,7 +1572,7 @@ pub(crate) fn propagate(
         } else {
             first
         };
-    let model = model.clone();
+    let model = Arc::new(model.clone());
     let back = model_xf.inverse();
     let (mut masks, mut gradients) = (TransformedMasks::default(), super::object::DrawnGradients::default());
     for (id, xf) in &ge.members {
@@ -1596,8 +1596,7 @@ pub(crate) fn propagate(
         let snap = if let Some(snap) = ctx.apply_mesh_effect(was, &model, &mut n)? {
             snap
         } else {
-            let mut placed = model.clone();
-            ctx.gradients.pin(ctx.doc, &mut placed, placement, Scaling::default());
+            let mut placed = Node::clone(&ctx.gradients.source(ctx.doc, &model, placement, Scaling::default()));
             placed.transform_with(placement, Scaling::default(), ctx.masks);
             give(was, &model, placed, &mut n, &mut ctx, false)?
         };
