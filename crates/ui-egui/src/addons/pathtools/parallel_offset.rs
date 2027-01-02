@@ -5,12 +5,12 @@
 
 use craft::behavior::IconId;
 use craft::ui::buttons::ToggleButton;
-use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+use craft::ui::choice::{Checkbox, SegmentStyle, Segmented};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::Text;
 use craft::ui::layout_components::Row;
-use craft::ui::primitives::{IconSpec, paint_icon};
-use craft::ui::runtime::env::Env;
+use craft::ui::runtime::env::with_env;
+use craft::ui::style::Adjust;
 use craft::ui::text::NumberField;
 use craft_geom::BezPath;
 use egui::Ui;
@@ -41,52 +41,13 @@ const CORNER_ICON_PT: f32 = 48.0;
 /// Clickable square side length for each Corners radio button.
 const CORNER_BUTTON_PT: f32 = 56.0;
 
+static CORNER_SEGMENT: Adjust<SegmentStyle> = Adjust::new("vectorcraft.parallel_offset.corner_segment", |style, _| {
+    style.icon.side = CORNER_ICON_PT;
+    style.metrics.min_size = egui::Vec2::splat(CORNER_BUTTON_PT);
+});
+
 const CORNER_ENTRIES: [(&str, &str, &str); 3] =
     [("miter", "Miter", "dc-parallel-offset-miter"), ("round", "Round", "dc-parallel-offset-round"), ("bevel", "Bevel", "dc-parallel-offset-bevel")];
-
-fn rgba(c: craft::theme::Rgba) -> egui::Color32 {
-    egui::Color32::from_rgba_unmultiplied(c.0[0], c.0[1], c.0[2], c.0[3])
-}
-
-/// Three-way icon radio group for Miter / Round / Bevel at 3x standard icon size.
-fn corner_radio_group(ui: &mut Ui, current: &str) -> Option<&'static str> {
-    let env = Env::of(ui);
-    let tokens = env.tokens.tokens();
-    let radius = tokens.shape.radius.control;
-    let gap = tokens.space.gap.tight;
-    let mut picked = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        for &(key, label, icon) in &CORNER_ENTRIES {
-            let selected = current == key;
-            let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(CORNER_BUTTON_PT), egui::Sense::click());
-            let label_text = tl!(label);
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, label_text));
-            let fill = if selected {
-                rgba(tokens.color.accent.soft)
-            } else if resp.hovered() {
-                rgba(tokens.color.state.hover)
-            } else {
-                rgba(tokens.color.surface.control)
-            };
-            let (stroke_w, stroke_c) = if resp.has_focus() {
-                (tokens.stroke.focus, rgba(tokens.color.line.focus))
-            } else if selected {
-                (tokens.stroke.medium, rgba(tokens.color.accent.border))
-            } else {
-                (tokens.stroke.thin, rgba(tokens.color.line.control_edge))
-            };
-            let painter = ui.painter();
-            painter.rect(rect, radius, fill, egui::Stroke::new(stroke_w, stroke_c), egui::StrokeKind::Inside);
-            let icon_rect = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(CORNER_ICON_PT));
-            paint_icon(painter, &env.tokens, env.direction, icon_rect, &IconSpec::svg(IconId::new(icon)));
-            if resp.on_hover_text(label_text).clicked() && !selected {
-                picked = Some(key);
-            }
-        }
-    });
-    picked
-}
 
 /// Object › Plug-ins › Path Precision Tools › Parallel Offset Tool.
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
@@ -310,7 +271,18 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         updates.insert("count".into(), json!(c));
     }
 
-    if let Some(joins) = place(ui, "Corners", "parallel-offset-joins", |ui| corner_radio_group(ui, opts.joins.as_str())) {
+    let corner_entries: Vec<Entry<&'static str>> =
+        CORNER_ENTRIES.iter().map(|&(k, label, icon)| Entry::new(k, tl!(label)).icon(IconId::new(icon))).collect();
+    let corner_field = |ui: &mut Ui| {
+        with_env(
+            ui,
+            |o| {
+                o.adjust(&CORNER_SEGMENT);
+            },
+            |ui| Segmented::new(tl!("Corners"), Bind::given(opts.joins.as_str()), &corner_entries).show(ui).events.committed().copied(),
+        )
+    };
+    if let Some(joins) = place(ui, "Corners", "parallel-offset-joins", corner_field) {
         updates.insert("joins".into(), json!(joins));
     }
 
@@ -366,6 +338,31 @@ mod tests {
         panel.type_into("Step", "7 pt");
         let step = read_options(&panel.app()).step;
         assert!((step - 7.0).abs() < 1e-6, "the step typed beside the note is set: {step}");
+    }
+
+    #[test]
+    fn corners_radio_group_selects_round_and_hides_miter_limit() {
+        use craft::ui::contract::Role;
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        panel.frame();
+        assert_eq!(read_options(&panel.app()).joins, CornerJoin::Miter);
+        assert!(panel.shows("Miter Limit"), "Miter Limit is shown while Miter is selected");
+        assert!(panel.shows_role("Corners", Role::RADIO_GROUP), "the radio group is named Corners");
+
+        panel.click("Round");
+        panel.frame();
+        assert_eq!(read_options(&panel.app()).joins, CornerJoin::Round);
+        assert!(!panel.shows("Miter Limit"), "Miter Limit is hidden when Round is selected");
+        assert!(panel.shows_role("Corners", Role::RADIO_GROUP), "the radio group remains named Corners");
+        assert_eq!(
+            panel.toggled_role("Round", Role::RADIO_BUTTON),
+            Some(craft::behavior::Mixed::Same(true)),
+            "Round is selected in the Corners group"
+        );
     }
 
     #[test]
