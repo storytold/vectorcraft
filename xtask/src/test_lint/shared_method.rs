@@ -178,11 +178,6 @@ const ROWS: &[Row] = &[
             Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "writes_blend_loss", why: "the copy is searched for images" },
             Keep {
                 file: "crates/engine/src/cmd/fileio/export.rs",
-                function: "shows_incomplete_effect",
-                why: "the copy is baked to look for effects left incomplete and not written",
-            },
-            Keep {
-                file: "crates/engine/src/cmd/fileio/export.rs",
                 function: "art_over_regions",
                 why: "the SVG writer writes only the resources that the art of the copy uses, and the editing copy in the file is of the document",
             },
