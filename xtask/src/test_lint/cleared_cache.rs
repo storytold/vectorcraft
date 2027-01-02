@@ -6,6 +6,8 @@
 //!
 //! In code that ships, the rule reports `list.clear()` anywhere in the then block of an `if` that tests
 //! whether `list.len()` exceeds, reaches, or equals a limit. Equality with a literal zero is left out.
+//! Another condition beside that test makes no difference: `len >= MAX || stale` and the same condition
+//! written as `!(len < MAX && !stale)` both empty a list that is full.
 //! The rule checks the declared types of the list and the values added to it. It looks for
 //! `TextureHandle` or a name that starts or ends with `Texture`, excluding known metadata types.
 //! It also recognizes added values that keep the result of `load_texture`. It misses limits checked
@@ -295,6 +297,9 @@ mod tests {
             ("if (c.len() <= MAX) == false {\nc.clear();\n}\nc.push(made);", 4),
             ("if !(MAX > c.len()) {\nc.clear();\n}\nc.push(made);", 4),
             ("if !(c.len() != MAX) {\nc.clear();\n}\nc.push(made);", 4),
+            // One condition, written in two ways: both empty the full cache.
+            ("if c.len() >= MAX || stale {\nc.clear();\n}\nc.push(made);", 4),
+            ("if !(c.len() < MAX && !stale) {\nc.clear();\n}\nc.push(made);", 4),
             ("if { record_size(); c.len() == MAX } {\nc.clear();\n}\nc.push(made);", 4),
             ("if { if ready { record_size(); } c.len() == MAX } {\nc.clear();\n}\nc.push(made);", 4),
             ("if { let full = c.len() > MAX; full } {\nc.clear();\n}\nc.push(made);", 4),

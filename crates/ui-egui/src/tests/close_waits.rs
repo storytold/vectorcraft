@@ -215,12 +215,21 @@ fn the_end_of_the_session_keeps_copies_of_unsaved_changes() {
     }
 }
 
-/// The copies made when the app closes without a question hold the SVG Source draft, also of a document without other
-/// changes that is not in front. A draft that is not valid leaves the copy of the document's other changes.
+/// The copies made when the app closes without a question, or is asked to close by an installer, hold the SVG Source
+/// draft, also of a document without other changes that is not in front. The document in front stays there. A draft that
+/// is not valid leaves the copy of the document's other changes. After an installer's request the close still asks.
 #[test]
 fn copies_made_without_a_question_hold_the_svg_source_draft() {
-    for (session, valid, edited) in [(true, true, true), (true, true, false), (true, false, true), (false, true, false)] {
-        let case = format!("the end of the session: {session}, valid: {valid}, edited: {edited}");
+    for (way, valid, edited) in [
+        ("session", true, true),
+        ("session", true, false),
+        ("session", false, true),
+        ("no graphics", true, false),
+        ("installer", true, true),
+        ("installer", true, false),
+        ("installer", false, true),
+    ] {
+        let case = format!("{way}, valid: {valid}, edited: {edited}");
         let gate = Gate::default();
         let mut app = app(gate.clone()).0;
         let store = recovery(&mut app);
@@ -235,16 +244,21 @@ fn copies_made_without_a_question_hold_the_svg_source_draft() {
             if valid { source.replace("L50 10", "L70 10") } else { source.replace("</svg>", "") }
         });
         app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-        if session {
-            app.session_ends(true);
-        } else {
-            app.close_without_questions();
+        let front = app.session.active().unwrap().uid;
+        match way {
+            "session" => app.session_ends(true),
+            "installer" => app.session_ends(false),
+            _ => app.close_without_questions(),
         }
+        assert_eq!(app.session.active().unwrap().uid, front, "{case}");
         let names = store.list().unwrap();
         let copy = names.iter().find(|n| n.ends_with(".vectorcraft")).unwrap_or_else(|| panic!("{case}: no copy"));
         let doc = vectorcraft_format::load(&store.read(copy).unwrap()).unwrap();
         assert_eq!(vectorcraft_svg::source::project(&doc).source.contains("L70 10"), valid, "{case}");
-        assert!(app.quits(), "{case}");
+        let goes = way != "installer";
+        assert_eq!(app.quits(), goes, "{case}");
+        assert_eq!(matches!(app.close_decision(), CloseDecision::Close), goes, "{case}: the close after it");
+        assert_eq!(asks_to_save(&app), !goes, "{case}: the close after it");
     }
 }
 

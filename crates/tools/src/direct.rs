@@ -484,6 +484,9 @@ pub struct DirectSelectionTool {
     segment_hover: Option<SegmentEdit>,
     /// With Shared Points, the edges a press at the pointer acts on.
     edge_hover: Option<EdgeHover>,
+    /// The anchor of a shape selected whole that the pointer was last over where a press keeps the selection, so
+    /// that the anchors at its place are searched for once.
+    kept_hover: Option<EdgeHover>,
     /// What a drag from a modified segment press starts, found when the press was made on art shown before an edit it
     /// entered ([`Tool::press_shown`]).
     segment_drag: Option<(State, Vec<Action>)>,
@@ -730,6 +733,7 @@ impl DirectSelectionTool {
             handle_hover: None,
             segment_hover: None,
             edge_hover: None,
+            kept_hover: None,
             segment_drag: None,
             guide: GuideEdit::default(),
             click: None,
@@ -2211,6 +2215,20 @@ pub(crate) fn anchor_picked(cx: &ToolContext, id: NodeId, (si, ai): AnchorRef) -
     in_selection(cx, id) && cx.selection.partial(id).is_none_or(|set| set.contains(&(si, ai))) && !ends_picked_segment(cx, id, (si, ai))
 }
 
+/// Whether a press on anchor `(si, ai)` of path `id` keeps the selection, as the anchor is selected already. The
+/// endpoint of a connector selected whole is picked alone, so that a drag releases its binding immediately.
+/// `shared`: the press picks the anchors at that place too (Shared Points without Shift). It then picks a point of
+/// a shape selected whole in every shape, and does not move that shape away from the others.
+pub(crate) fn press_keeps_selection(cx: &ToolContext, id: NodeId, (si, ai): AnchorRef, shared: bool) -> bool {
+    let connector_end = si == 0
+        && cx.selection.partial(id).is_none()
+        && cx.doc.node(id).is_some_and(|node| {
+            node.extras().connector.is_some()
+                && node.path_data().and_then(|path| path.subpaths.first()).is_some_and(|part| ai == 0 || ai + 1 == part.anchors.len())
+        });
+    !connector_end && anchor_picked(cx, id, (si, ai)) && !(shared && shared::parts_anchor(cx, id, (si, ai)))
+}
+
 /// Whether anchor `(si, ai)` of path `id` is an end of a picked segment.
 fn ends_picked_segment(cx: &ToolContext, id: NodeId, (si, ai): AnchorRef) -> bool {
     cx.selection.segments.get(&id).is_some_and(|picked| {
@@ -3462,22 +3480,34 @@ impl DirectSelectionTool {
         let before = self.edge_hover.take();
         self.edge_hover = match edge {
             Some((edge, press)) => Some(EdgeHover::at(cx, edge, press, before)),
-            None => self.dragged_anchor_under(cx, p, mods).map(|anchor| EdgeHover::at_anchor(cx, anchor, before)),
+            None => self.dragged_anchor_under(cx, p, mods, before.as_ref()).map(|anchor| EdgeHover::at_anchor(cx, anchor, before)),
         };
     }
 
     /// The anchor that a drag from `p` moves with Shared Points, whose edges the hover marks. None with the edges
-    /// hidden, and with a modifier that gives the press another meaning.
-    fn dragged_anchor_under(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<(NodeId, AnchorRef)> {
+    /// hidden, and with a modifier that gives the press another meaning. `before` is what the hover marked last.
+    fn dragged_anchor_under(&mut self, cx: &ToolContext, p: Point, mods: Mods, before: Option<&EdgeHover>) -> Option<(NodeId, AnchorRef)> {
         if !self.shared || !cx.edges || mods.alt || mods.cmd || self.press_comes_before_mesh_point(cx, p, mods) {
             return None;
         }
         if hit_handle(cx, p, cx.point_tol()).is_some() || self.mesh.hit(cx, &cx.selection.objects, p).is_some() {
             return None;
         }
-        // A drag of a shape selected whole moves it as one.
-        let alone = |id: NodeId| cx.selection.partial(id).is_some() || !in_selection(cx, id);
-        hit_anchor(cx, p, cx.point_tol()).filter(|(id, ..)| alone(*id)).map(|(id, si, ai, _)| (id, (si, ai)))
+        let (id, si, ai, _) = hit_anchor(cx, p, cx.point_tol())?;
+        let anchor = (id, (si, ai));
+        if cx.selection.partial(id).is_some() || !in_selection(cx, id) {
+            return Some(anchor);
+        }
+        // A drag of a shape selected whole moves it as one, unless the press picks the anchor in every shape there.
+        let found = |hover: Option<&EdgeHover>| hover.is_some_and(|hover| hover.is_at(cx, anchor));
+        if mods.shift || found(self.kept_hover.as_ref()) {
+            return None;
+        }
+        if !found(before) && press_keeps_selection(cx, id, anchor.1, true) {
+            self.kept_hover = Some(EdgeHover::none_at(cx, anchor));
+            return None;
+        }
+        Some(anchor)
     }
 
     /// The direction-handle tip a press at `p` takes, after controls with higher priority.
@@ -4207,19 +4237,7 @@ impl DirectSelectionTool {
         }
         // A path with all its anchors selected is stored whole (no partial entry), and so is each
         // path inside a selected group.
-        // On a connector, a press on either endpoint picks the anchor even when the path is
-        // selected whole, so dragging the endpoint can release its binding immediately.
-        let connector_end = si == 0
-            && cx.selection.partial(id).is_none()
-            && cx.doc.node(id).is_some_and(|node| {
-                node.extras().connector.is_some()
-                    && node.path_data().and_then(|path| path.subpaths.first()).is_some_and(|part| ai == 0 || ai + 1 == part.anchors.len())
-            });
-        let already = !connector_end
-            && anchor_picked(cx, id, (si, ai))
-            // With Shared Points, a point of a shape selected whole is picked in every shape, not held to
-            // move that shape away from the others.
-            && !(self.shared && !ev.mods.shift && shared::parts_anchor(cx, id, (si, ai)));
+        let already = press_keeps_selection(cx, id, (si, ai), self.shared && !ev.mods.shift);
         // Paths all selected whole move as objects, held by this anchor, so Alt can turn
         // the copy on and off during the drag as with the Selection tool.
         self.state = if already && cx.selection.anchors.is_empty() {

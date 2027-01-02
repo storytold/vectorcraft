@@ -415,8 +415,11 @@ struct Flow {
     cell_depth: usize,
     /// The cell being read has placed text or an end of a paragraph.
     cell_text: bool,
-    /// How deep in tables the paragraph of the last placed character was when it was placed.
-    text_depth: usize,
+    /// How deep in tables the last text or note placed in the cell being read is. None: there is none.
+    content: Option<usize>,
+    /// Where text, notes and cells were placed, as the count of ends read before each ([`merged`]) and how
+    /// deep in tables it is: the last place of all, and before it the last one of each greater depth.
+    placed: Vec<(usize, usize)>,
     /// The formatting of the text around the last note in the cell being read, for a cell without text.
     cell_note: Option<Chars>,
     /// The formatting at the end of the last cell that isn't covered, for the tab to a blank one. A cell
@@ -486,6 +489,8 @@ struct Note {
     older: lists::Older,
     /// The tables around it, which go on after the note.
     tables: Vec<merged::Table>,
+    /// How deep in tables the paragraph around it is.
+    table_depth: usize,
 }
 
 /// The character set a font table entry names for the 8-bit text set in its font.
@@ -911,9 +916,10 @@ impl Reader {
         }
         // The end of a paragraph before the table isn't in a cell.
         self.flow.cell_text = c != '\n' || self.flow.last.table;
-        self.flow.text_depth = self.table_depth();
-        if !self.flow.cell_text {
-            self.flow.cell_note = None;
+        if self.flow.cell_text {
+            self.place_content(self.table_depth());
+        } else {
+            (self.flow.cell_note, self.flow.content) = (None, None);
         }
     }
 
@@ -1005,6 +1011,7 @@ impl Reader {
             return;
         }
         let around = std::mem::take(&mut self.group.chars);
+        let table_depth = self.table_depth();
         self.group.para = Para::default();
         // The note is part of its line, whose number or bullet is placed though it has no other text.
         if !covered {
@@ -1019,6 +1026,7 @@ impl Reader {
             main: std::mem::take(&mut self.flow),
             older: self.lists.start_note(),
             tables: self.cells.start_note(),
+            table_depth,
         });
     }
 
@@ -1044,7 +1052,8 @@ impl Reader {
         self.cell_tab();
         self.begin_line();
         let at = self.span().map(|s| s.len());
-        (self.flow.cell_text, self.flow.text_depth) = (true, self.table_depth());
+        self.flow.cell_text = true;
+        self.place_content(self.table_depth());
         self.reference = self.flow.spans.len().checked_sub(1).zip(at);
     }
 
@@ -1094,6 +1103,7 @@ impl Reader {
         if text.end() {
             return;
         }
+        self.place_content(note.table_depth);
         if let Some(notes) = self.notes.get_mut(note.kind) {
             notes.append(text);
         }
