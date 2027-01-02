@@ -383,6 +383,8 @@ fn preserves_none(file: &File, m: &[u8], (from, to): Span, param: &Param, depth:
     if depth >= 8 {
         return false;
     }
+    // Without the `,` that can come after the only argument.
+    let [(from, to)] = split_args(m, from, to)[..] else { return false };
     let from = skip_ws(&m[..to], from);
     let capture = m[from..to].strip_prefix(b"move").filter(|rest| !rest.first().copied().is_some_and(is_ident));
     let pipe = capture.map_or(from, |_| skip_ws(&m[..to], from + "move".len()));
@@ -426,8 +428,9 @@ fn else_returns_err(m: &[u8], at: usize) -> bool {
         && matching(m, open).is_some_and(|close| returns_err(last_statement(&m[open + 1..close])))
 }
 
-/// Whether the argument of an `and_then` is `Value::as_str` or another reader of one type.
+/// Whether the argument of an `and_then` is `Value::as_str` or another reader of one type, also with a `,` after it.
 fn reads_type(argument: &[u8]) -> bool {
+    let argument = argument.strip_suffix(b",").unwrap_or(argument).trim_ascii_end();
     let path = argument.strip_prefix(b"serde_json::").unwrap_or(argument);
     path.strip_prefix(b"Value::as_").is_some_and(|kind| kind.iter().all(|&c| is_ident(c)))
 }
@@ -581,7 +584,24 @@ fn checked(file: &File, m: &[u8], readers: &Readers, read: &Read) -> bool {
         !nested.iter().any(|&(from, to)| from <= at && at < to)
             && [read.at, end].into_iter().any(|pos| can_run(m, all, at, pos, &mut BTreeSet::new()))
     };
-    (start..end).any(|at| m[at] == b'"' && file.src[at..].starts_with(key) && refusing(file, m, readers, at, object, &runs) && runs(at))
+    let alternates = alternates(m, read);
+    let is_default = |at: usize| {
+        let gives_value = |open: usize| matches!(m[..open].trim_ascii_end().rsplit(|&c| !is_ident(c)).next(), Some(b"get" | b"given"));
+        alternates.iter().any(|&(from, to)| from <= at && at < to) && enclosing_open(m, at).is_some_and(gives_value)
+    };
+    let is_key = |at: usize| m[at] == b'"' && file.src[at..].starts_with(key);
+    (start..end).any(|at| is_key(at) && !is_default(at) && refusing(file, m, readers, at, object, &runs) && runs(at))
+}
+
+/// The arguments of `read` and of the methods after it, up to its fallback, that return no error with a `?`. A
+/// `p.get("mode")` in one of them, as in `.or(p.get("mode").map(|_| "on"))`, is a part of the default and refuses nothing.
+fn alternates(m: &[u8], read: &Read) -> Vec<Span> {
+    let Outcome::Default(to) = read.outcome else { return vec![] };
+    let name = read.at + m[read.at..].iter().take_while(|&&c| is_ident(c)).count();
+    let close = matching(m, skip_turbofish(m, skip_ws(m, name)));
+    let later = close.map_or(vec![], |close| chain(m, close + 1).1);
+    let all = arguments(m, read.at).into_iter().chain(later);
+    all.filter(|&(from, end)| from <= to && !m[from..end].contains(&b'?')).collect()
 }
 
 #[cfg(test)]
@@ -784,6 +804,11 @@ mod tests {
     #[test]
     fn an_alternate_read_must_pass_on_none() {
         for (alternate, expected) in [
+            ("|| None", 0),
+            ("|| None,", 0),
+            ("|| p[\"mode\"].as_bool().map(name),", 0),
+            ("|| p[\"mode\"].as_bool().map(name).or_else(|| None,),", 0),
+            ("|| Some(\"on\"),", 1),
             ("|| p[\"mode\"].as_bool().map(name).or(Some(\"on\"))", 1),
             ("|| p[\"mode\"].as_bool().map(|b| label(b).unwrap_or(\"on\"))", 0),
             ("|| { p[\"mode\"].as_bool().map(|b| label(b).unwrap_or(\"on\")) }", 0),
@@ -835,12 +860,19 @@ mod tests {
             "s(p, \"key\").ok_or(\"bad\").ok(); let key = s(p, \"key\").unwrap_or(\"enter\");",
             "let _ = str_param(p, \"key\").ok_or(\"bad\"); let key = str_param(p, \"key\").unwrap_or(\"enter\");",
             "let _key = s(p, \"key\").ok_or(\"bad\"); let key = s(p, \"key\").unwrap_or(\"enter\");",
+            "let mut _key = s(p, \"key\").ok_or(\"bad\"); let key = s(p, \"key\").unwrap_or(\"enter\");",
+            "let _key: Result<&str, &str> = s(p, \"key\").ok_or(\"bad\"); let key = s(p, \"key\").unwrap_or(\"enter\");",
+            "let _: Result<&str, &str> = s(p, \"key\").ok_or(\"bad\"); let key = s(p, \"key\").unwrap_or(\"enter\");",
+            "_ = s(p, \"key\").ok_or(\"bad\"); let key = s(p, \"key\").unwrap_or(\"enter\");",
             "drop(s(p, \"key\").ok_or(\"bad\")); let key = s(p, \"key\").unwrap_or(\"enter\");",
             // The second read takes another type, and the default the rest. The key of another object is a default.
             "let mode = s(p, \"mode\").or(p[\"mode\"].as_bool().map(name)).unwrap_or(\"on\");",
             "let mode = s(p, \"mode\").or_else(|| Some(p[\"mode\"].as_bool().map_or(\"on\", name))).ok_or(\"bad `mode`\")?;",
             "let mode = s(p, \"mode\").or_else(|| p[\"mode\"].as_bool().map(name).or(Some(\"on\"))).ok_or(\"bad `mode`\")?;",
             "let mode = s(p, \"mode\").or(p.get(\"mode\").map(|_| \"on\")).ok_or(\"missing `mode`\")?;",
+            "let mode = s(p, \"mode\").or_else(|| given(p, \"mode\").map(|_| \"on\"),).ok_or(\"missing `mode`\")?;",
+            "let gap = f64_or(p, \"gap\", p.get(\"gap\").map_or(0.0, |_| 1.0));",
+            "let mode = p.get(\"mode\").and_then(Value::as_str,).unwrap_or(\"on\");",
             "let _key = s(p, \"key\").ok_or(\"bad\"); let _key = other(p); _key?; let key = s(p, \"key\").unwrap_or(\"enter\");",
             "let mode = s(p, \"mode\").or(app[\"mode\"].as_str()).ok_or(\"missing `mode`\")?;",
             "let mode = s(p, \"mode\").or(saved.p[\"mode\"].as_str()).ok_or(\"missing `mode`\")?;",
@@ -861,6 +893,10 @@ mod tests {
             "let mode = s(p, \"mode\").or(p[\"mode\"].as_str().map(|n| n.parse().unwrap_or(0))).ok_or(\"bad `mode`\")?;",
             "let mode = s(p, \"mode\").or_else(|| p.get(\"mode\").and_then(Value::as_bool).map(name)).ok_or(\"bad `mode`\")?;",
             "let _key = s(p, \"key\").ok_or(\"bad\"); _key?; let key = s(p, \"key\").unwrap_or(\"enter\");",
+            "let mut _key: Result<&str, &str> = s(p, \"key\").ok_or(\"bad\"); _key?; let key = s(p, \"key\").unwrap_or(\"enter\");",
+            // The default itself returns an error for another type.
+            "let size = s(p, \"size\").map(Ok).unwrap_or_else(|| { size_of(p.get(\"size\"))?; Ok(\"12\") })?;",
+            "let size = match s(p, \"size\") { Some(size) => size, None => { if let Some(v) = p.get(\"size\") { size_of(v)?; } \"12\" } };",
             "drop(s(p, \"key\").ok_or(\"bad\")?); let key = s(p, \"key\").unwrap_or(\"enter\");",
             // A local with the name.
             "let s = |p, k| raw(p, k); let key = s(p, \"key\").unwrap_or(\"enter\");",

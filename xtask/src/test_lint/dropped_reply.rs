@@ -7,13 +7,15 @@
 //!
 //! The rule reads the code of the interface ([`reads`]) that ships. A function gives a reply when it returns a
 //! `Value`, also in a `Result` or an `Option` ([`gives_reply`]). Its reply is a pending one when its body writes
-//! such an object, or when it returns what another function with a pending reply gives, also through a local.
+//! such an object, or when it returns what another function with a pending reply gives, also through a local. What a
+//! closure in it returns does not count, also when the function runs the closure at once.
 //!
 //! A call loses a pending reply with `.map(drop)`, `.map(|_| ())`, `.map(|_| Value::Null)`, `let _ =`,
 //! `let _reply =`, `if let Err(e) = …` or as a statement of its own, also with a `?`. Every call in a function that gives no reply
 //! loses it, unless the function names the key `pending` or `background`. The rule looks for these calls in the
 //! functions that give a reply and write no pending one themselves, and follows them through the functions that lose
-//! it. It reports the call in the function that gives the reply, and the call that loses the pending one.
+//! it. It reports the call in the function that gives the reply, and the call that loses the pending one. A function that
+//! gives a reply and loses the pending one is reported itself, and the calls of it are not.
 //!
 //! It does not report a callback: a closure that the code gives to a function or keeps, such as what a button or a
 //! file dialog runs later. It does not follow methods, such as `app.run(…)`, the functions in [`RUNNERS`], or a name
@@ -273,20 +275,30 @@ fn is_path_cut(m: &[u8], at: usize) -> bool {
 
 /// Which functions the call at `at` of the file `index` can run, following a function or module imported into scope.
 fn targets(sources: &[Source], functions: &[Function], named: &HashMap<&str, Vec<usize>>, (index, at): (usize, usize), name: &str) -> Vec<usize> {
-    let Source { m, module, of, imports, .. } = &sources[index];
+    let Source { m, all, module, of, imports, .. } = &sources[index];
     let path = norm(&m[path_start(m, at)..at]);
     let mut parts: Vec<&str> = path.split("::").filter(|part| !part.is_empty()).chain([name]).collect();
     let same = |name: &str| named.get(name).map_or(&[][..], Vec::as_slice);
-    if matches!(parts.as_slice(), [_] | ["self", _]) {
-        let own: Vec<usize> = same(name).iter().copied().filter(|&i| functions[i].source == index).collect();
+    // `self::pick` is a name of the module, and not one that a block of a function brings in.
+    let selfs = usize::from(parts.len() > 1 && parts[0] == "self");
+    let in_function = |open: usize| all.iter().any(|c| c.body.0 <= open && open <= c.body.1);
+    let sees = |block: Option<Span>| block.is_none_or(|(from, to)| from < at && at < to && (selfs == 0 || !in_function(from)));
+    let visible = |import: &&Import| sees(import.scope);
+    let import = imports.iter().filter(visible).filter(|import| import.name == parts[selfs]).max_by_key(|import| import.scope);
+    if parts.len() == selfs + 1 {
+        // The name that the innermost block has comes first.
+        let is_nearer = |i: usize, import: &Import| {
+            let block = block_around(m, all[functions[i].own].span.0);
+            sees(block) && block >= import.scope
+        };
+        let of_file = same(name).iter().copied().filter(|&i| functions[i].source == index);
+        let own: Vec<usize> = of_file.filter(|&i| import.is_none_or(|import| is_nearer(i, import))).collect();
         if !own.is_empty() {
             return own;
         }
     }
-    let visible = |import: &&Import| import.scope.is_none_or(|(from, to)| from < at && at < to);
-    let import = imports.iter().filter(visible).filter(|import| import.name == parts[0]).max_by_key(|import| import.scope);
     if let Some(import) = import {
-        parts.splice(..1, import.path.iter().map(String::as_str));
+        parts.splice(..=selfs, import.path.iter().map(String::as_str));
     }
     let Some((name, owners)) = parts.split_last() else { return vec![] };
     let same = same(name);
@@ -342,6 +354,11 @@ fn nearest(sources: &[Source], functions: &[Function], same: &[usize], home: &st
     vec![]
 }
 
+/// The innermost braces around `at`. `None` at the top level of the file.
+fn block_around(m: &[u8], at: usize) -> Option<Span> {
+    enclosing_open(m, at).and_then(|open| Some((open, matching(m, open)?)))
+}
+
 /// Each name introduced by a use tree and the block where it is visible.
 fn imports(m: &[u8]) -> Vec<Import> {
     let mut imports = vec![];
@@ -351,7 +368,7 @@ fn imports(m: &[u8]) -> Vec<Import> {
         if m.get(from) == Some(&b'<') {
             continue;
         }
-        let scope = enclosing_open(m, at).and_then(|open| Some((open, matching(m, open)?)));
+        let scope = block_around(m, at);
         let mut names = vec![];
         use_tree(m, (from, statement_end(m, from)), &[], &mut names);
         imports.extend(names.into_iter().map(|(name, path)| Import { scope, name, path }));
@@ -453,24 +470,27 @@ fn at_end(m: &[u8], all: &[Callable], (from, to): Span, body: Span) -> (Fate, Ve
     let with_statement = || vec![(skip_ws(m, statement_start(m, 0, from)), end)];
     let head = m[..from].trim_ascii_end();
     let after_word = |word: &[u8]| head.strip_suffix(word).is_some_and(|before| !before.last().is_some_and(|&c| is_ident(c)));
+    // A closure gives its value to the code that runs it, also in `(|| { reply })()`.
+    let returned = || {
+        let in_closure = closure_around(m, all, from).is_some_and(|(span, _)| span.0 > body.0);
+        (if in_closure { Fate::Used } else { Fate::Given }, vec![])
+    };
     if after_word(b"return") {
-        return (Fate::Given, vec![]);
+        return returned();
     }
     let next = m.get(to);
     let starts = matches!(head.last(), None | Some(b';' | b'{' | b'}'));
     let value = head.strip_suffix(b"=").map(<[u8]>::trim_ascii_end);
-    let unnamed = value.and_then(|head| head.strip_suffix(b"_")).is_some_and(|head| !head.last().is_some_and(|&c| is_ident(c)));
     // The arm of a `match` can have no `,` after a block.
     let is_arm = head.ends_with(b"=>") && (matches!(next, Some(b',' | b'}')) || m[..end].ends_with(b"}"));
     match next {
         Some(b';') if starts => (Fate::Lost, vec![(from, end)]),
-        Some(b';') if unnamed => (Fate::Lost, with_statement()),
         Some(b'{') if value.is_some_and(takes_error) => (Fate::Lost, with_statement()),
         Some(b';') if is_returned_later(m, all, from, body) => (Fate::Given, vec![]),
         Some(b';') if value.is_some_and(|value| is_unread_let(m, all, value.len())) => (Fate::Lost, with_statement()),
         // The value of a block is that of the `if` or the `match` with the block.
         _ if is_arm || (starts && next == Some(&b'}')) => {
-            let Some((open, close)) = around(m, from, body) else { return (Fate::Given, vec![]) };
+            let Some((open, close)) = around(m, from, body) else { return returned() };
             let (fate, outer) = value_fate(m, all, (open, skip_ws(m, close)), body);
             let mut spans = vec![(from, end)];
             if let [(start, stop), rest @ ..] = &outer[..] {
@@ -487,8 +507,15 @@ fn at_end(m: &[u8], all: &[Callable], (from, to): Span, body: Span) -> (Fate, Ve
 /// The `if`, the `match` or the block whose braces are the innermost ones around `at`. `None` for the `body` of the
 /// function and for a closure.
 fn around(m: &[u8], at: usize, body: Span) -> Option<Span> {
-    let open = enclosing_open(m, at).filter(|&open| open > body.0 && !m[..open].trim_ascii_end().ends_with(b"|"))?;
+    let open = enclosing_open(m, at).filter(|&open| open > body.0 && !is_closure_body(m, open))?;
     block_expression(m, open)
+}
+
+/// Whether the brace at `open` is the body of a closure: `|app| {` or `|app| -> Value {`.
+fn is_closure_body(m: &[u8], open: usize) -> bool {
+    let head = m[statement_start(m, 0, open)..open].trim_ascii_end();
+    let params = head.windows(2).rposition(|pair| pair == b"->").map_or(head, |arrow| head[..arrow].trim_ascii_end());
+    params.ends_with(b"|")
 }
 
 /// Whether the code ends with the pattern `Err(…)`.
@@ -594,6 +621,10 @@ mod tests {
             "    let _ = crate::placing::spawn(app, name);\n    Some(Ok(Value::Null))",
             "    _ = crate::placing::spawn(app, name);\n    Some(Ok(Value::Null))",
             "    let _reply = crate::placing::spawn(app, name)?;\n    Some(Ok(Value::Null))",
+            "    let mut _reply = crate::placing::spawn(app, name);\n    Some(Ok(Value::Null))",
+            "    let _reply: Value = crate::placing::spawn(app, name)?;\n    Some(Ok(Value::Null))",
+            "    let mut _reply: Result<Value, String> = crate::placing::spawn(app, name);\n    Some(Ok(Value::Null))",
+            "    let _: Value = crate::placing::spawn(app, name)?;\n    Some(Ok(Value::Null))",
             "    drop(crate::placing::spawn(app, name));\n    Some(Ok(Value::Null))",
             "    crate::placing::spawn(app, name).ok();\n    Some(Ok(Value::Null))",
             "    if let Err(e) = crate::placing::spawn(app, name) {\n        app.status(e);\n    }\n    Some(Ok(Value::Null))",
@@ -618,6 +649,7 @@ mod tests {
             "    Some(Ok(crate::placing::pick(app)))",
             "    let reply = crate::placing::spawn(app, name);\n    Some(reply)",
             "    let _reply = crate::placing::spawn(app, name);\n    Some(_reply)",
+            "    let mut _reply: Result<Value, String> = crate::placing::spawn(app, name);\n    note(&_reply);\n    None",
             "    Some(crate::placing::spawn(app, name).map(|reply| json!({ \"read\": reply })))",
             // It says so itself.
             "    let _ = crate::placing::spawn(app, name);\n    Some(Ok(json!({ \"background\": true })))",
@@ -691,10 +723,18 @@ mod tests {
             "let mut reply = crate::placing::pick(app); reply[\"path\"] = json!(1); reply",
             "let reply = crate::placing::pick(app); if app.busy { let reply = Value::Null; note(reply); } reply",
             "let reply = crate::placing::pick(app); if app.busy { return reply; } let reply = Value::Null; reply",
+            "let reply = crate::placing::pick(app); app.ask(|| { 1 }); reply",
         ] {
             assert_eq!(lines(body), [5], "{body}");
         }
         for body in [
+            // A closure returns the reply to the code that runs it, also when that is the function itself.
+            "let reply = crate::placing::pick(app); let then = move || { reply }; app.ask(then); Value::Null",
+            "let reply = crate::placing::pick(app); app.ask(move || { return reply; }); Value::Null",
+            "let reply = crate::placing::pick(app); app.ask(move || -> Value { reply }); Value::Null",
+            "let reply = crate::placing::pick(app); app.ask(move || { if app.busy { reply } else { Value::Null } }); Value::Null",
+            "let reply = crate::placing::pick(app); let asked = (|| { reply })(); note(asked); Value::Null",
+            "app.rows.iter().for_each(|row| { crate::placing::pick(app) }); Value::Null",
             "let reply = crate::placing::pick(app); let reply = Value::Null; reply",
             "let mut reply = crate::placing::pick(app); reply = Value::Null; reply",
             "let reply = crate::placing::pick(app); match app.last { Some(reply) => reply, None => Value::Null }",
@@ -888,6 +928,30 @@ mod tests {
         assert_eq!(child.len(), 1, "a name of the parent module");
         let parent = hits_in("crates/ui-egui/src/placing/tools.rs", &run.replace("spawn", "super::spawn"));
         assert_eq!(parent.len(), 1, "a path to the parent module");
+    }
+
+    /// A `use` or a function in a block comes before one around it, and `self::` leaves out those in a function.
+    #[test]
+    fn the_innermost_import_or_function_of_a_name_is_called() {
+        let own = "fn pick(app: &mut App) -> Value { json!(1) }";
+        let other = format!("use crate::placing::pick;\nfn other() {{ {own} }}");
+        for (head, body, expected) in [
+            (own, "use crate::placing::pick; let _ = pick(app);", 1),
+            (own, "use crate::placing::pick; let _ = self::pick(app);", 0),
+            (own, "{ use crate::placing::pick; } let _ = pick(app);", 0),
+            ("use crate::placing::pick;", "let _ = self::pick(app);", 1),
+            ("use crate::placing::pick as choose;", "let _ = self::choose(app);", 1),
+            ("use crate::placing;", "let _ = self::placing::pick(app);", 1),
+            ("use crate::worker::pick;", "let _ = self::pick(app);", 0),
+            ("use crate::placing::pick;", &format!("{own} let _ = pick(app);"), 0),
+            ("use crate::placing::pick;", &format!("{own} let _ = self::pick(app);"), 1),
+            (&other, "let _ = pick(app);", 1),
+            ("", "use crate::placing::pick; { use crate::worker::pick; let _ = pick(app); }", 0),
+            ("", "use crate::worker::pick; { use crate::placing::pick; let _ = pick(app); }", 1),
+        ] {
+            let src = format!("{head}\nfn run(app: &mut App) -> Value {{\n    {body}\n    Value::Null\n}}\n");
+            assert_eq!(hits_in(LINKS, &src).len(), expected, "{head} {body}");
+        }
     }
 
     #[test]

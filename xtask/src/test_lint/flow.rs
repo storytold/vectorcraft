@@ -96,24 +96,27 @@ pub(super) fn plain_let(m: &[u8], at: usize) -> Option<(String, Span)> {
         .then(|| (String::from_utf8_lossy(&pattern[..name]).into_owned(), (skip_ws(m, equals + 1), statement_end(m, equals))))
 }
 
-/// Whether the code in front of the `=` at `equals` is a `let _`, or a `let _name` whose local the rest of its block does
-/// not use.
+/// Whether the code in front of the `=` at `equals` is a `_`, a `let _`, or a `let _name` whose local the rest of its block
+/// does not use. The `let` can have a `mut` and a type: `let mut _name: Value`.
 pub(super) fn is_unread_let(m: &[u8], all: &[Callable], equals: usize) -> bool {
-    let head = m[..equals].trim_ascii_end();
-    let (before, name) = head.split_at(head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count());
-    let Some(before) = before.trim_ascii_end().strip_suffix(b"let").filter(|_| name.starts_with(b"_")) else { return false };
-    let start = before.len();
-    let Ok(local) = std::str::from_utf8(name) else { return false };
+    let equals = skip_ws(m, equals);
+    if m[..equals].trim_ascii_end().strip_suffix(b"_").is_some_and(|before| !before.last().copied().is_some_and(is_ident)) {
+        return true;
+    }
+    let block = enclosing_open(m, equals).unwrap_or(0);
+    let last = words(m, b"let", block, equals).into_iter().next_back();
+    let Some(start) = last.filter(|&at| let_pattern_end(m, at + "let".len()) == equals) else { return false };
+    let Some((local, _)) = plain_let(m, start).filter(|(local, _)| local.starts_with('_')) else { return false };
+    let name = local.as_bytes();
     let is_use = |at: usize| {
         let head = m[..at].trim_ascii_end();
         let tail = m[at + name.len()..].trim_ascii_start();
         let member = head.ends_with(b"::") || head.ends_with(b".") && !head.ends_with(b"..");
         let label = tail.starts_with(b":") && !tail.starts_with(b"::");
         let inner_item_or_params = all.iter().any(|c| start < c.span.0 && c.span.0 <= at && at <= c.span.1 && (c.scope.is_none() || at <= c.body.0));
-        !member && !label && !inner_item_or_params && !binds(m, at) && binder(m, all, local, at).is_some_and(|(from, _)| from == start)
+        !member && !label && !inner_item_or_params && !binds(m, at) && binder(m, all, &local, at).is_some_and(|(from, _)| from == start)
     };
-    !before.last().copied().is_some_and(is_ident)
-        && (name == b"_" || !words(m, name, statement_end(m, equals), block_close(m, start)).into_iter().any(is_use))
+    local == "_" || !words(m, name, statement_end(m, equals), block_close(m, start)).into_iter().any(is_use)
 }
 
 /// The expression without the space around it and the `&` in front of it.
