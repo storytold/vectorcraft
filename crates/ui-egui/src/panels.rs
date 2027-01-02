@@ -2264,10 +2264,10 @@ pub(crate) fn subheading<'a>(title: impl Into<Label>) -> Section<'a> {
     Section::fixed(title).strength(HeaderStrength::Subheading)
 }
 
-/// A link to a control's options ("Stroke", "Opacity:", "Character:"): underlined in the normal ink, as the reference
-/// app drew them; links that leave the panel's subject (a file, more results) keep the accent.
+/// A link to a control's options ("Style:", "Transform", "Character:") in the normal ink, underlined as Underline Labels
+/// That Open a Panel says. Links that leave the panel's subject (a file, more results) keep the accent and their line.
 pub(crate) fn option_link(label: impl Into<Label>) -> Link {
-    Link::new(label).tone(Tone::Neutral)
+    Link::new(label).tone(Tone::Neutral).as_label()
 }
 
 /// The empty state of a panel with nothing to show: `icon` over the title and the message,
