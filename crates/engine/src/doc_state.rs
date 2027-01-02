@@ -63,8 +63,10 @@ pub struct SourceStamp {
     #[serde(skip)]
     pub(crate) link_time: Option<u64>,
     /// What tells the file apart from another one of the same size and time: on Unix its device, inode and
-    /// change time (seconds and nanoseconds). `None` elsewhere, when it isn't known and in a stamp read back
-    /// from a saved record.
+    /// change time (seconds and nanoseconds). On Windows the stamp of a file that is opened
+    /// ([`SourceFile::stamp_of`]) or that is a document's own ([`cmd::fileio::OwnFile`]) has its volume and
+    /// file index, then two zeros. `None` elsewhere, when it isn't
+    /// known and in a stamp read back from a saved record.
     #[serde(skip)]
     pub(crate) id: Option<[u64; 4]>,
 }
@@ -104,13 +106,13 @@ impl SourceFile {
     /// The stamp of the file at `path` now; `None` when there is no such file, or automation may
     /// not read it. Taken before the file's bytes are read, it tells a file replaced since.
     pub fn stamp_of(path: &str) -> Option<SourceStamp> {
-        cmd::fileio::source_stamp(path)
+        cmd::fileio::identified_stamp(path)
     }
 
     /// Whether the file has changed on disk since it was read. A file that is gone, or whose stamp
     /// wasn't known when it was read, has not.
     pub(crate) fn changed(&self) -> bool {
-        self.stamp.is_some_and(|was| Self::stamp_of(&self.path).is_some_and(|now| now != was))
+        self.stamp.is_some_and(|was| cmd::fileio::source_stamp(&self.path).is_some_and(|now| now != was))
     }
 }
 

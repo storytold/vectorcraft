@@ -284,6 +284,7 @@ impl Session {
             cmd::reading_saved_step(saved, || cmd::rasterfx::checking_type_edges(edges, || s.execute_unwatched(id, params, run_spec, preview)))
         });
         self.restoring_selection = was_restoring;
+        cmd::recovery::note_rewrites(self);
         if r.is_err()
             && let Some(poll) = history_font_poll
         {

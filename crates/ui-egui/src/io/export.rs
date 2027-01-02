@@ -366,6 +366,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             // keeps what it holds.
             if let Some(stream) = stream {
                 asks.check_drawing(&path, Some(f.id))?;
+                fileio::refuse_read_only(&path).map_err(|e| e.to_string())?;
                 if asks.asks(exists.as_ref(), &path, &allowed, &path) {
                     return Ok(json!({ "replaces": [&path] }));
                 }
@@ -376,6 +377,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                 let check = || {
                     asks.check_drawing(&path, Some(f.id)).map_err(EngineError::Other)?;
                     if asks.loses(&path) || taken(&path) {
+                        fileio::refuse_read_only(&path)?;
                         late.set(true);
                         return Err(EngineError::Cancelled);
                     }
@@ -460,6 +462,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                     // program may have created it.
                     asks.check_drawing(p, output_format(at))?;
                     if asks.loses(p) || taken(p) {
+                        fileio::refuse_read_only(p).map_err(|e| e.to_string())?;
                         late = Some((at, p));
                         break;
                     }

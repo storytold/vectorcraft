@@ -1209,6 +1209,47 @@ fn a_file_written_while_the_options_of_its_save_as_are_open_is_asked_about() {
     assert!(!unsaved && !kept, "Replace writes the document: {}", app.ui.status);
 }
 
+/// Another app writes the file of a Save As over the document's own file, and a script then saves the document to another
+/// file: while the Save As waits for the worker, or while its options are open. The Save As ends with a message, leaves
+/// that version there, and the document keeps its new file.
+#[test]
+fn a_save_as_over_a_file_the_document_no_longer_has_ends_when_that_file_changed() {
+    for case in ["waits", "options"] {
+        let (d, path, mut app, gate) = if case == "waits" {
+            save_behind_another("former-file-waits", "file.saveAs")
+        } else {
+            let (d, path, mut app) = saved_then_changed("former-file-options", "own.svg", |_| {});
+            let picker = scripted(&mut app);
+            app.run("file.saveAs", json!({})).unwrap();
+            picker.answer_saved(&path, None);
+            poll(&mut app);
+            finish_saving(&mut app);
+            (d, path, app, super::background::Gate::default())
+        };
+        let options = open_dialogs(&app).len();
+        std::fs::write(&path, OTHER).unwrap();
+        let another = d.join("another.vectorcraft").to_string_lossy().into_owned();
+        app.session.execute("document.save", &json!({"path": another})).unwrap();
+        gate.open();
+        if case == "options" {
+            answer_top(&mut app, true);
+        }
+        finish_saving(&mut app);
+        let (asked, _, kept) = asks_and_leaves(&app, &path);
+        let front = app.session.active().unwrap();
+        let (own, told) = (front.path.clone(), app.told.0.last().cloned());
+        let saved = objects_in(&another) == Some(objects(&app));
+        let name = std::path::Path::new(&path).file_name().unwrap().to_string_lossy().into_owned();
+        let _ = std::fs::remove_dir_all(d);
+        assert_eq!(options, usize::from(case == "options"), "{case}: the dialogs open before the script runs");
+        assert!(!asked && kept, "{case}: asked {asked}, the other app's version kept {kept}: {}", app.ui.status);
+        assert_eq!(own, Some(another), "{case}");
+        assert!(saved, "{case}: the script's file has the document");
+        let why = crate::i18n::message(crate::i18n::current(), &vectorcraft_engine::EngineError::ChangedOnDisk.to_string());
+        assert_eq!(told, Some((format!("Can't save “{name}”."), why)), "{case}");
+    }
+}
+
 /// Replace allows the version that was there as the question opened. One that another app writes while the question is
 /// open is asked about as well, and the next Replace writes over that one.
 #[test]
