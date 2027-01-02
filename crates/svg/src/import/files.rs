@@ -49,7 +49,7 @@ use super::circles::{Images, Usage};
 use super::gradients::Gradients;
 use super::prepass::mixing_in_image;
 use super::{Edits, budget, circles, colors, depth, href, links, variables};
-use crate::chunks::{self, FileCredit, Past, Room};
+use crate::chunks::{self, FileCredit, FileLength, Past, Room};
 use crate::{ImportOptions, MAX_ELEMENT_DEPTH, MAX_SVGZ, SvgError, fnv1a};
 
 // Each of these limits holds for each chunk of the imported SVG ([`chunks`]).
@@ -208,6 +208,9 @@ pub(in crate::import) struct Files {
     /// Why an SVG image refused the whole SVG: what usvg would make of it is past [`budget`]'s
     /// limits. The first one.
     refused: Mutex<Option<SvgError>>,
+    /// The hash of the link or data URL of each image usvg got ([`Files::note_image`]), once for each time. An
+    /// image that is left out takes those in it along.
+    images_in: Mutex<Vec<u64>>,
     /// What the import has to know of each SVG image read.
     known: Mutex<Known>,
     /// The colors of SVG images that can't be read, where there is no other.
@@ -432,7 +435,8 @@ pub(in crate::import) fn embedded_note(names: &BTreeSet<&str>) -> Option<String>
 
 enum DataUrl {
     Encoded(Arc<str>),
-    Decoded(Decoded),
+    /// What it decoded to, and the hash of the URL.
+    Decoded(Decoded, u64),
     /// The file that an `<feImage>` links to, its path in the SVG's folder, whether it has extra
     /// channels that aren't shown, and whether usvg asked for it, as it does for the filters that
     /// something uses.
@@ -584,6 +588,11 @@ struct Reading<'a, 'w> {
     added: u64,
     /// The links of the imported SVG that count as those of a linked SVG file ([`Spent::images`]).
     copied: HashSet<String>,
+    /// The address ([`key`]) of the bytes of each of the placeholders noted ([`Files::placeholders`]).
+    stand_ins: Vec<usize>,
+    /// The placeholders in linked SVG files that were let go, by address: the warning and the path of each. A
+    /// linked SVG file in one of those can still be shown by another ([`Files::note_again`]).
+    let_go: Vec<(usize, (String, String))>,
     /// What the linked SVG files measured for their links make, all together ([`budget`]); of one
     /// past what is left, the selector tests it made.
     measured: budget::Cost,
@@ -592,15 +601,17 @@ struct Reading<'a, 'w> {
 }
 
 impl Reading<'_, '_> {
-    /// Keeps `credit`, the length that SVG file `file`, with `text`, added to the drawing ([`chunks::add_file`]).
-    /// The file of the imported SVG itself adds nothing, as its text counts already.
-    fn keep_credit(&mut self, credit: FileCredit, file: &str, text: &str) {
+    /// Keeps `credit`, the length that SVG file `file`, with `text`, added to the drawing ([`chunks::add_file`]),
+    /// and gives that length. The file of the imported SVG itself adds nothing, as its text counts already.
+    fn keep_credit(&mut self, credit: FileCredit, file: &str, text: &str) -> Option<FileLength> {
         let folder = self.opts.folder;
         if self.own.take_if(|own| own.is_of(file, text, folder)).is_some() {
             credit.mark_counted();
-        } else {
-            credit.keep();
+            return None;
         }
+        let length = credit.length();
+        credit.keep();
+        Some(length)
     }
 
     /// The files read for links passed [`MAX_NESTED_SVG_READS`] or [`MAX_NESTED_SVG_TEXT`] for each chunk.
@@ -767,6 +778,8 @@ impl Files {
             svg_text: before.text,
             added: 0,
             copied: before.images,
+            stand_ins: vec![],
+            let_go: vec![],
             measured: budget::Cost::default(),
             own: before.own,
         };
@@ -802,7 +815,7 @@ impl Files {
                 let n = data.add(file.data_url(), DataUrl::File { image, name, extra_channels, asked: false });
                 held.insert(link.range.start, n);
                 for unread in &link.unread {
-                    let n = *nothing.get_or_insert_with(|| data.add(Arc::from(NO_IMAGE), DataUrl::Decoded(Decoded::Nothing)));
+                    let n = *nothing.get_or_insert_with(|| data.add(Arc::from(NO_IMAGE), DataUrl::Decoded(Decoded::Nothing, 0)));
                     held.insert(unread.start, n);
                 }
             }
@@ -973,6 +986,8 @@ impl Files {
         reading: &mut Reading<'_, '_>,
     ) -> HashMap<String, Source> {
         let mut sources: HashMap<String, Source> = HashMap::new();
+        // The files that there isn't the memory for: no other link here reads them again.
+        let mut refused: HashSet<String> = HashSet::new();
         let nested = !reading.active.is_empty();
         for n in xml.descendants().filter(|n| n.is_element() && n.tag_name().name() == "image") {
             let Some(h) = file_href(n) else { continue };
@@ -987,7 +1002,13 @@ impl Files {
                         reading.placed = true;
                         Ok(Outcome::not_read("leads back to an SVG file that shows it"))
                     }
-                    Some(outcome) => Ok(outcome),
+                    Some(outcome) => {
+                        if let Ok(Source::Svg(shown)) = &outcome.source {
+                            self.note_again(shown, reading);
+                        }
+                        Ok(outcome)
+                    }
+                    None if file.as_ref().is_some_and(|f| refused.contains(f)) => Err(Past::Memory),
                     None => {
                         let around = std::mem::replace(&mut reading.placed, false);
                         let nested = nested || reading.copied.contains(h);
@@ -995,10 +1016,14 @@ impl Files {
                         // Kept unless what it shows depends on where it is.
                         let placed = reading.placed;
                         reading.placed |= around;
-                        if let (Some(file), Ok(outcome)) = (file, &outcome)
-                            && !placed
-                        {
-                            reading.by_file.insert(file, outcome.clone());
+                        match (file, &outcome) {
+                            (Some(file), Ok(outcome)) if !placed => {
+                                reading.by_file.insert(file, outcome.clone());
+                            }
+                            (Some(file), Err(Past::Memory)) => {
+                                refused.insert(file);
+                            }
+                            _ => {}
                         }
                         outcome
                     }
@@ -1024,6 +1049,7 @@ impl Files {
                     reading.warnings.push(warning.clone());
                     let bytes = Arc::new(reading.placeholder.get_or_insert_with(missing_placeholder).clone().ok_or(why)?);
                     self.placeholders.push((warning, path.clone()));
+                    reading.stand_ins.push(key(&bytes));
                     self.note_link(&bytes, LinkInfo::new(path), true);
                     Ok::<_, &str>(Source::Raster(ImageKind::PNG, bytes, false))
                 });
@@ -1035,6 +1061,35 @@ impl Files {
             }
         }
         sources
+    }
+
+    /// Notes the placeholders in linked SVG file `file`, and in those it shows, again when they went with a file that
+    /// was let go ([`Reading::let_go`]).
+    fn note_again(&mut self, file: &Arc<SvgFile>, reading: &mut Reading<'_, '_>) {
+        if reading.let_go.is_empty() {
+            return;
+        }
+        let (mut in_it, mut seen, mut todo) = (HashSet::new(), HashSet::new(), vec![file]);
+        while let Some(file) = todo.pop() {
+            if !seen.insert(Arc::as_ptr(file)) {
+                continue;
+            }
+            for source in file.sources.values() {
+                match source {
+                    Source::Svg(file) => todo.push(file),
+                    Source::Raster(_, bytes, _) => {
+                        in_it.insert(key(bytes));
+                    }
+                }
+            }
+        }
+        let (again, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut reading.let_go).into_iter().partition(|(at, _)| in_it.contains(at));
+        reading.let_go = rest;
+        for (at, placeholder) in again {
+            reading.stand_ins.push(at);
+            reading.warnings.push(placeholder.0.clone());
+            self.placeholders.push(placeholder);
+        }
     }
 
     /// What reading linked file `file` gives, linked from `xml`, whose SVG images nest `inside`
@@ -1101,7 +1156,8 @@ impl Files {
     /// are passed, its links aren't read ([`Outcome::capped`], noted when it links to files). Its
     /// links aren't read either when it nests too deep to be shown, or when it isn't XML. Text that grows past
     /// the limit of one chunk is let go again where there isn't the memory for it. `credit`, what the file added
-    /// to the limits, is kept only when the file is an SVG with a size that can be shown there.
+    /// to the limits, is kept only when the file is an SVG with a size that can be shown there, and is taken back when
+    /// its text is let go.
     fn svg_file(
         &mut self,
         svg: Arc<SvgFile>,
@@ -1122,9 +1178,7 @@ impl Files {
         let xml = if is_read && !too_deep { super::parse(&text).ok() } else { None };
         let can_show = xml.as_ref().is_some_and(|xml| is_svg(xml) && svg_has_size(xml));
         // Dropping the credit takes the file's length back.
-        if let Some(credit) = credit.filter(|_| can_show) {
-            reading.keep_credit(credit, file, &text);
-        }
+        let length = credit.filter(|_| can_show).and_then(|credit| reading.keep_credit(credit, file, &text));
         reading.svg_reads += usize::from(links);
         if reading.spent() {
             if links && let Some(xml) = xml.or_else(|| super::parse(&text).ok()) {
@@ -1183,9 +1237,13 @@ impl Files {
             // The edited text is written, then copied.
             if !reading.has_memory((text.len() as u64).saturating_add(more).saturating_mul(2)) {
                 reading.added -= more;
-                // The placeholders in it go with it.
+                // The placeholders in it go with it, and so does its length.
                 reading.warnings.truncate(noted.0);
-                self.placeholders.truncate(noted.1);
+                let stand_ins = reading.stand_ins.split_off(noted.1);
+                reading.let_go.extend(stand_ins.into_iter().zip(self.placeholders.drain(noted.1..)));
+                if let Some(length) = length {
+                    length.take_back();
+                }
                 return Outcome::not_read("is too large for the available memory");
             }
             Arc::from(edits.apply(&text).as_ref())
@@ -1512,7 +1570,8 @@ impl Files {
                     return leave_out(self.flag(past, &self.too_much_data), true);
                 }
                 self.data_bytes.store(spent, Ordering::Relaxed);
-                self.show(self.decoded(mime, bytes), opts)
+                let hash = fnv1a(&bytes);
+                self.note_image(hash, self.show(self.decoded(mime, bytes), opts))
             }),
             resolve_string: Box::new(move |h, opts| {
                 self.ask(h);
@@ -1521,14 +1580,17 @@ impl Files {
                     Some(Err(link)) => link,
                     None => Arc::from(h),
                 };
-                match self.find(&link) {
+                let source = self.find(&link);
+                let is_placeholder = source.as_ref().is_some_and(|source| self.missing(source));
+                match source {
+                    Some(Source::Raster(kind, bytes, _)) if is_placeholder => Some(kind(bytes)),
                     Some(Source::Raster(kind, bytes, extra_channels)) => {
                         if extra_channels {
                             self.extra_channels.store(true, Ordering::Relaxed);
                         }
-                        Some(kind(bytes))
+                        self.note_image(fnv1a(link.as_bytes()), Some(kind(bytes)))
                     }
-                    Some(Source::Svg(file)) => self.svg(&file.text.clone(), Some(file), opts),
+                    Some(Source::Svg(file)) => self.note_image(fnv1a(link.as_bytes()), self.svg(&file.text.clone(), Some(file), opts)),
                     // `data:` without a comma: not a URL usvg decodes.
                     None if is_data(&link) => leave_out(&self.unreadable, true),
                     // Blank links and `#id` references name no external file.
@@ -1603,29 +1665,50 @@ impl Files {
     fn data_url(&self, n: usize, opts: &usvg::Options) -> Result<Option<ImageKind>, Arc<str>> {
         // The lock is let go before the image is shown: an SVG image takes it again.
         let state = match self.data.lock().ok().as_deref_mut().and_then(|d| d.urls.get_mut(n)) {
-            Some(DataUrl::Decoded(decoded)) => Ok(decoded.clone()),
-            Some(DataUrl::File { image, extra_channels, asked, .. }) => {
+            Some(DataUrl::Decoded(decoded, hash)) => Ok((decoded.clone(), *hash)),
+            Some(DataUrl::File { image, name, extra_channels, asked }) => {
                 *asked = true;
                 if *extra_channels {
                     self.extra_channels.store(true, Ordering::Relaxed);
                 }
-                Ok(image.clone())
+                Ok((image.clone(), fnv1a(name.as_bytes())))
             }
             Some(DataUrl::Encoded(url)) => Err(url.clone()),
             Some(DataUrl::Link(link)) => return Err(link.clone()),
             None => return Ok(None),
         };
         let url = match state {
-            Ok(decoded) => return Ok(self.show(decoded, opts)),
+            Ok((decoded, hash)) => return Ok(self.note_image(hash, self.show(decoded, opts))),
             Err(url) => url,
         };
-        let decoded = self.decode(&url);
+        let (decoded, hash) = (self.decode(&url), fnv1a(url.as_bytes()));
         if let Ok(mut data) = self.data.lock()
             && let Some(slot) = data.urls.get_mut(n)
         {
-            *slot = DataUrl::Decoded(decoded.clone());
+            *slot = DataUrl::Decoded(decoded.clone(), hash);
         }
-        Ok(self.show(decoded, opts))
+        Ok(self.note_image(hash, self.show(decoded, opts)))
+    }
+
+    /// `image`, noted by the `hash` of its link or data URL and the linked SVG file it is shown in when there is one.
+    fn note_image(&self, hash: u64, image: Option<ImageKind>) -> Option<ImageKind> {
+        if image.is_some() {
+            let within = self.within.lock().ok().and_then(|w| w.iter().rev().find_map(Clone::clone));
+            let place = fnv1a(format!("{}\n{hash:x}", within.as_ref().map_or("", |file| &*file.id)).as_bytes());
+            if let Ok(mut images) = self.images_in.lock() {
+                images.push(place);
+            }
+        }
+        image
+    }
+
+    /// How many times usvg got each image, by the hashes that [`Self::note_image`] notes. Placeholders don't count.
+    pub(in crate::import) fn came_in(&self) -> HashMap<u64, usize> {
+        let mut counts = HashMap::new();
+        for image in self.images_in.lock().iter().flat_map(|images| images.iter()) {
+            *counts.entry(*image).or_insert(0) += 1;
+        }
+        counts
     }
 
     /// What data URL `url` decodes to, as usvg decodes it, in what is left of
@@ -1633,7 +1716,10 @@ impl Files {
     /// noted. Tabs and line breaks mean nothing in it, also in the percent escapes, where `data_url` doesn't
     /// skip them.
     fn decode(&self, url: &str) -> Decoded {
-        let url = vectorcraft_effects::dataurl::with_whole_escapes(url);
+        let Ok(url) = vectorcraft_effects::dataurl::with_whole_escapes(url) else {
+            self.no_memory.store(true, Ordering::Relaxed);
+            return Decoded::Nothing;
+        };
         let Ok(parsed) = data_url::DataUrl::process(&url) else { return self.no_image() };
         let spent = self.data_bytes.load(Ordering::Relaxed);
         let room = Room::here(MAX_DATA_URL_BYTES).after(spent);
@@ -1735,9 +1821,13 @@ impl Files {
         // The image's place is taken while usvg reads it, so the images inside it get what is left.
         // usvg reads them all on this thread, so no other read comes between these steps.
         self.svg_images.store(decoded + 1, Ordering::Relaxed);
+        let images = self.images_in.lock().map_or(0, |images| images.len());
         let tree = self.svg_tree(text, file, opts);
         if tree.is_none() {
             self.svg_images.store(decoded, Ordering::Relaxed);
+            if let Ok(mut all) = self.images_in.lock() {
+                all.truncate(images);
+            }
         }
         tree
     }
@@ -1923,6 +2013,7 @@ impl Files {
             changes.extend(warnings);
         }
         self.take_data_urls(&xml, &HashMap::new(), &mut edits);
+        super::fx::rename_function_results(&xml, &mut edits);
         let kept = super::outlined::reopen(text, &xml, &mut edits, self.stretches.load(Ordering::Relaxed));
         super::server_transform::write_inherited(text, &xml, &mut edits);
         let (keyed, repeated) = edits.apply_counting(text);
@@ -1950,7 +2041,7 @@ impl Files {
         };
         let read = edited.as_ref().unwrap_or(&xml);
         let filters = Arc::new(super::fx::filter_metadata(read, text));
-        let filter_sources = super::fx::outlined_sources(read, &kept);
+        let filter_sources = super::fx::outlined_sources(read, &kept, |h| self.data_href(h));
         let reuse = circles::measure(read);
         // As in the SVG holding it (`import`): found in the text usvg gets, whose rules decide what is drawn.
         let mut circles_opened = Edits::default();
@@ -2681,6 +2772,8 @@ mod tests {
             svg_text: text,
             added: 0,
             copied: HashSet::new(),
+            stand_ins: vec![],
+            let_go: vec![],
             measured: budget::Cost::default(),
             own: None,
         };
@@ -2789,7 +2882,8 @@ mod tests {
     fn linked_files_past_one_chunks_text_limit_need_memory() {
         use vectorcraft_doc::source::with_free;
 
-        let a = linking(&["one.png", "two.png"]);
+        // Each file is read once, whatever links to it and whether or not there is the memory for it.
+        let a = linking(&["one.png", "two.png", "two.png", "./two.png"]);
         let image = png();
         let text = MAX_NESTED_SVG_TEXT - (a.len() + image.len()) as u64;
         let served = [("a.svg", a), ("one.png", image.clone()), ("two.png", image)];
@@ -2799,7 +2893,7 @@ mod tests {
             assert_eq!(log, ["a.svg", "one.png", "two.png"]);
             let Some(Source::Svg(a)) = files.sources.get("a.svg") else { panic!("a.svg is shown") };
             assert!(matches!(a.sources.get("one.png"), Some(Source::Raster(..))));
-            assert_eq!(a.sources.contains_key("two.png"), shows_two);
+            assert_eq!(["two.png", "./two.png"].map(|link| a.sources.contains_key(link)), [shows_two; 2]);
             let notes = files.left_out();
             if shows_two {
                 assert!(notes.is_empty(), "{notes:?}");
@@ -2836,6 +2930,50 @@ mod tests {
         let read = || read_links(&["a.svg", "b.svg"], &served, 0, before);
         let (_, files) = with_free(Some(0), None, || chunks::with_at_least(2, || chunks::reading("<svg/>", read)));
         assert_eq!(["a.svg", "b.svg"].map(|name| matches!(files.sources.get(name), Some(Source::Svg(_)))), [true, false]);
+    }
+
+    /// An SVG file in one that is let go keeps the placeholder in it where another image shows it.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_file_let_go_leaves_the_placeholders_of_a_file_shown_elsewhere() {
+        use vectorcraft_doc::source::with_free;
+
+        let [outer, inner] = [linking(&["inner.svg", "gone_outer.png"]), linking(&["gone_inner.png"])];
+        // What `inner.svg` adds fits in one chunk's limit, and what `outer.svg` adds after it doesn't.
+        let added = r#" preserveAspectRatio="none""#.len();
+        let before = MAX_NESTED_SVG_TEXT + 1 - (outer.len() + inner.len() + 2 * added) as u64;
+        let served = [("outer.svg", outer), ("inner.svg", inner)];
+        let shown = |free: u64, links: &[&str]| {
+            let read = || read_links(links, &served, 0, before);
+            let (log, files) = with_free(Some(free), None, || chunks::with_at_least(2, || chunks::reading("<svg/>", read)));
+            assert_eq!(log, ["outer.svg", "inner.svg", "gone_inner.png", "gone_outer.png"], "{free} {links:?}");
+            let names = files.placeholders.iter().filter_map(|(_, path)| Path::new(path).file_name()).map(|name| name.to_string_lossy().into_owned());
+            names.collect::<Vec<_>>()
+        };
+        assert_eq!(shown(0, &["outer.svg"]), ["outer.svg"]);
+        assert_eq!(shown(0, &["outer.svg", "inner.svg"]), ["outer.svg", "gone_inner.png"]);
+        assert_eq!(shown(0, &["outer.svg", "inner.svg", "./inner.svg"]), ["outer.svg", "gone_inner.png"]);
+        assert_eq!(shown(u64::MAX, &["outer.svg", "inner.svg"]), ["gone_inner.png", "gone_outer.png"]);
+    }
+
+    /// A linked SVG file that is let go, as there isn't the memory for its placeholders, adds nothing to the limits.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_linked_svg_file_let_go_adds_no_chunks() {
+        use vectorcraft_doc::source::with_free;
+
+        let text = linking(&["gone.png"]);
+        let length = text.len() as u64;
+        let packed = crate::compress(std::str::from_utf8(&text).unwrap());
+        for bytes in [text, packed] {
+            let served = [("a.svg", bytes)];
+            let chunks_after = |free: u64| {
+                let read = || (read_links(&["a.svg"], &served, 0, MAX_NESTED_SVG_TEXT - length), chunks::most(1));
+                let ((_, files), most) = with_free(Some(free), None, || chunks::with_chunks_of(length, u64::MAX, || chunks::reading("<svg/>", read)));
+                (matches!(files.sources.get("a.svg"), Some(Source::Svg(_))), most)
+            };
+            assert_eq!([chunks_after(u64::MAX), chunks_after(0)], [(true, 2), (false, 1)]);
+        }
     }
 
     /// The bytes of another image take no link from a placeholder that was let go with the SVG file that showed it,
@@ -2978,6 +3116,8 @@ mod tests {
             svg_text: MAX_NESTED_SVG_TEXT,
             added: 0,
             copied: HashSet::new(),
+            stand_ins: vec![],
+            let_go: vec![],
             measured: budget::Cost::default(),
             own: None,
         };
@@ -3189,6 +3329,21 @@ mod tests {
         assert!(shown.iter().all(|b| Arc::ptr_eq(b, &shown[0]) && **b == png));
         assert_eq!(files.data_bytes.load(Ordering::Relaxed), png.len() as u64);
         assert!(files.left_out().is_empty(), "{:?}", files.left_out());
+    }
+
+    /// A data URL in the drawing counts apart from the same one in a linked SVG file, so copies in the file don't
+    /// stand in for the drawing's own.
+    #[test]
+    fn an_image_counts_apart_in_each_file_that_shows_it() {
+        let url = data("image/png", &png());
+        let (_, files) = read_links(&["a.svg", &url], &[("a.svg", linking(&[&url, &url]))], 0, 0);
+        // The drawing as usvg gets it, with the key of its data URL.
+        let keyed = String::from_utf8(linking(&["a.svg", &format!("{DATA_URL_KEY}0")])).unwrap();
+        let opts = usvg::Options { image_href_resolver: files.resolver(2), ..usvg::Options::default() };
+        usvg::Tree::from_str(&keyed, &opts).unwrap();
+        let mut counts: Vec<usize> = files.came_in().into_values().collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [1, 1, 2], "the file, the image in the drawing, and that in the file");
     }
 
     /// Tabs and line breaks in a data URL are skipped, also those inside a percent escape, in the data and
@@ -3670,6 +3825,8 @@ mod tests {
             svg_text: 0,
             added: 0,
             copied: HashSet::new(),
+            stand_ins: vec![],
+            let_go: vec![],
             measured: budget::Cost::default(),
             own: None,
         };
@@ -3717,6 +3874,8 @@ mod tests {
             svg_text: 0,
             added: 0,
             copied: HashSet::new(),
+            stand_ins: vec![],
+            let_go: vec![],
             measured: budget::Cost::default(),
             own: None,
         };
@@ -3781,6 +3940,8 @@ mod tests {
             svg_text: 0,
             added: 0,
             copied: HashSet::new(),
+            stand_ins: vec![],
+            let_go: vec![],
             measured: budget::Cost::default(),
             own: None,
         };

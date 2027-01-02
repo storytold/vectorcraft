@@ -657,6 +657,7 @@ fn a_changed_outlined_group_is_not_reopened() {
         ("another operator", &feathered, feathered.replace(r#"in2="fade" operator="in""#, r#"in2="fade" operator="out""#)),
         ("other mask units", &feathered, feathered.replace("<mask ", r#"<mask maskContentUnits="objectBoundingBox" "#)),
         ("a style on the silhouette", &glowing, glowing.replace("</defs>", "</defs><style>path[pointer-events] { fill: none }</style>")),
+        ("a rule for groups with a filter", &glowing, glowing.replace("</defs>", "</defs><style>g[filter] { opacity: 0 }</style>")),
         ("one filter linked by a character reference", &glowing, glowing.replace("</svg>", &format!("{shared}</svg>"))),
         ("a filter on the group", &glowing, glowing.replace("</defs>", BLUR).replace(&marked, &format!("<g filter=\"url(#more)\" {OUTLINED}="))),
     ] {
@@ -671,6 +672,24 @@ fn a_changed_outlined_group_is_not_reopened() {
                 assert_similar(&render_region(&back, back.artboards[0].rect, f64::from(SCALE)), &drawn(&file), 40.0, 0.02);
             }
         }
+    }
+}
+
+/// The filter of a changed Inner Glow in an SVG image is kept with the image it holds, as in the drawing.
+#[test]
+fn a_changed_outlined_filter_keeps_its_image_in_an_svg_image() {
+    /// A picture of one pixel.
+    const PIXEL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+    let glowing = export(&doc(square(StrokeAlign::Center, vec![glow(12.0, "edge", "normal")])), &ExportOptions::default());
+    let first = "<feComponentTransfer in=\"SourceAlpha\"";
+    let changed = glowing.replacen(first, &format!("<feImage href=\"{PIXEL}\" result=\"unused\"/>{first}"), 1);
+    assert_ne!(glowing, changed, "the filter starts otherwise: {glowing}");
+    for (what, source) in [("the drawing", changed.clone()), ("an SVG image", as_image(&changed))] {
+        let (back, warnings) = import_with_report(&source).unwrap();
+        assert!(!warnings.iter().any(|w| w.contains("filter")), "{what}: {warnings:?}");
+        let holds_pixel = |fx: &RasterFx| matches!(fx, RasterFx::Pixel(PixelFx::Svg(f)) if f.xml().contains(PIXEL));
+        assert!(live(&back).iter().any(holds_pixel), "{what}: {:?}", live(&back));
+        assert_similar(&render_region(&back, back.artboards[0].rect, f64::from(SCALE)), &drawn(&changed), 40.0, 0.02);
     }
 }
 

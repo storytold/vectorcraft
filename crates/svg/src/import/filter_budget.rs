@@ -127,6 +127,19 @@ impl FilterBudget {
         std::mem::replace(&mut self.count, count)
     }
 
+    /// Counts anew for a pass whose objects aren't kept, and gives the count before. The XML copied for
+    /// comparisons stays counted.
+    pub(super) fn start_over(&mut self) -> Self {
+        let fresh = Self { compared: self.compared, ..Self::default() };
+        std::mem::replace(self, fresh)
+    }
+
+    /// Goes back to the count `before` [`Self::start_over`], with the XML copied for comparisons since then
+    /// still counted.
+    pub(super) fn go_back_to(&mut self, before: Self) {
+        *self = Self { compared: self.compared, ..before };
+    }
+
     pub(super) fn is_comparing(&self) -> bool {
         matches!(self.count, Count::Compared { .. })
     }
@@ -239,6 +252,25 @@ mod tests {
         budget.replace_count(Count::compared(&noted));
         assert_eq!(budget.take(xml(1)), Err(Past::Xml));
         budget.replace_count(outer);
+        assert_eq!(budget.take(xml(1)), Ok(()));
+    }
+
+    /// A pass whose objects aren't kept starts without what the document holds and leaves it as it was. What it
+    /// copies for comparisons counts with what is copied before and after it.
+    #[test]
+    fn a_pass_without_objects_spends_from_the_limit_of_comparisons() {
+        let mut budget = FilterBudget { held: xml(MAX_KEPT_XML - 1), compared: MAX_COMPARED_XML - 3, ..FilterBudget::default() };
+        let compared = || Count::compared(&Arc::from([]));
+        let before = budget.start_over();
+        assert_eq!(budget.take(xml(2)), Ok(()), "the pass starts with nothing held");
+        budget.replace_count(compared());
+        assert_eq!(budget.take(xml(4)), Err(Past::Xml), "what was compared before the pass counts in it");
+        assert_eq!(budget.take(xml(2)), Ok(()));
+        budget.go_back_to(before);
+        assert_eq!(budget.take(xml(2)), Err(Past::Xml), "the document holds what it held before the pass");
+        assert_eq!(budget.take(xml(1)), Ok(()));
+        budget.replace_count(compared());
+        assert_eq!(budget.take(xml(2)), Err(Past::Xml), "what the pass compared counts after it");
         assert_eq!(budget.take(xml(1)), Ok(()));
     }
 }

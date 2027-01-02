@@ -1,5 +1,7 @@
+use super::budget::first_ids;
 use super::convert::{MADE_UP_ID, href};
 use super::layers::{GUIDE_LAYER, INKSCAPE, marked_layer};
+use super::linked_uses::is_inherited;
 use super::{
     Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, SVG_NS, XNode, css, css_transform, depth, files,
     outlined, roxmltree, server_transform, symbol_units, vector_effect,
@@ -499,8 +501,7 @@ pub(super) fn prepass<'s>(
     }
     found.text_uses = text_uses(svg, xml, &mut edits);
     let (display, non_scaling) = (markers.contains("display"), markers.contains(vector_effect::NON_SCALING));
-    let mut hidden_depth = 0;
-    let mut shown_elsewhere = vec![];
+    let mut hidden = Hidden::default();
     if display || non_scaling || not {
         let css = css::Styles::new(xml);
         // First: an undisplayed object shown for usvg is shown after these.
@@ -509,18 +510,14 @@ pub(super) fn prepass<'s>(
             not_rules(svg, xml, &css, &mut edits, &mut unlimited);
         }
         if display {
-            (hidden_depth, shown_elsewhere) = hidden_objects(svg, xml, &css, &zero_size.svg_ids(), &mut edits, &mut found, room);
+            hidden = hidden_objects(svg, xml, &css, &zero_size.svg_ids(), &mut edits, &mut found, room);
         }
         if non_scaling {
             vector_effect::find(svg, xml, &css, &mut edits, &mut found);
         }
     }
-    let room = Room {
-        depth: room.saturating_sub(hidden_depth),
-        limit: super::MAX_ELEMENT_DEPTH.saturating_sub(link_depth + hidden_depth),
-        styles: styles_room(),
-    };
-    found.moves_rules |= zero_size.leave_out(svg, xml, room, &mut edits, &mut found.warnings);
+    let room = Room { depth: room.saturating_sub(hidden.depth), limit: super::MAX_ELEMENT_DEPTH.saturating_sub(link_depth), styles: styles_room() };
+    found.moves_rules |= zero_size.leave_out(svg, xml, &hidden.wrapped, room, &mut edits, &mut found.warnings);
     found.files = files::Files::read(svg, xml, opts, read, &mut edits, &mut found.warnings);
     let mut symbol_edits = Edits::default();
     if !symbols.is_empty() {
@@ -538,7 +535,7 @@ pub(super) fn prepass<'s>(
     edits.list.extend(symbol_edits.list);
     edits.differs |= symbol_edits.differs;
     edits.again += symbol_edits.again;
-    warn_of_shared_text(xml, &edits, &shown_elsewhere, &mut found.warnings);
+    warn_of_shared_text(xml, &edits, &hidden.shown_elsewhere, &mut found.warnings);
     Ok((edits.apply(svg), found))
 }
 
@@ -654,7 +651,7 @@ fn mark_in_symbol(svg: &str, g: XNode, mask: Entry<'_, KnockoutMark, String>, ed
 }
 
 /// Do the style sheets have an attribute selector, which what is written here may match?
-fn has_attribute_selectors(xml: &roxmltree::Document) -> bool {
+pub(super) fn has_attribute_selectors(xml: &roxmltree::Document) -> bool {
     xml.descendants().filter(|n| n.is_element() && n.tag_name().name() == "style").filter_map(|n| n.text()).any(|text| text.contains('['))
 }
 
@@ -737,7 +734,7 @@ pub(super) fn mixing_in_image(
     warnings: &mut Vec<String>,
 ) -> Option<HashSet<String>> {
     let ids = if svg.contains(crate::export::MIXES) { mixing(svg, xml, edits) } else { HashSet::new() };
-    let moves_rules = ZeroSize::find(xml).leave_out(svg, xml, Room { depth, limit, styles: *room }, edits, warnings);
+    let moves_rules = ZeroSize::find(xml).leave_out(svg, xml, &HashSet::new(), Room { depth, limit, styles: *room }, edits, warnings);
     if moves_rules || rules_reach_marks(xml, &ids) {
         id_styles::preserve_within(svg, xml, edits, &mut vec![], room).ok()?;
     }
@@ -820,18 +817,73 @@ fn is_drawn(n: XNode) -> bool {
     matches!(n.tag_name().namespace(), None | Some(SVG_NS))
 }
 
-/// Is `n` in an element that only defines something, with no id, on that element or inside it around `n`, that
-/// is one of the names `linked`?
-fn is_unused_definition(n: XNode, linked: &HashSet<&str>) -> bool {
+/// Is `n` in an element that only defines something, when neither that element nor one inside it around `n` is
+/// one of the elements `linked`?
+fn is_unused_definition(n: XNode, linked: &HashSet<roxmltree::NodeId>) -> bool {
     for ancestor in n.ancestors() {
-        if ancestor.attributes().any(|a| a.name() == "id" && linked.contains(a.value())) {
+        if linked.contains(&ancestor.id()) {
             return false;
         }
-        if matches!(ancestor.tag_name().name(), "defs" | "symbol" | "clipPath" | "mask" | "marker" | "pattern") {
+        if only_defines(ancestor) {
             return true;
         }
     }
     false
+}
+
+/// Is `n` an element whose content is drawn only where something links to it?
+fn only_defines(n: XNode) -> bool {
+    matches!(n.tag_name().name(), "defs" | "symbol" | "clipPath" | "mask" | "marker" | "pattern")
+}
+
+/// The elements that what may be drawn links to: those with `sheet_ids`, the ids that the style sheets name, and those
+/// that an element names which is in no definition or in one that such a link leads to. An `<a>` draws nothing of its
+/// target. As usvg reads links, by an `id` or an `xml:id`, a `<use>` or `<tref>` finds the first element with the id
+/// ([`first_ids`]), and any other link the last one that usvg keeps ([`depth::by_id`]). The art in a
+/// pattern, mask, clip path or marker inherits from the elements around it, so what those pass on ([`inherited_ids`])
+/// counts too, also where the art sets its own. What a `<use>` shows inherits from the `<use>`.
+fn linked_elements(xml: &roxmltree::Document, sheet_ids: &[String]) -> HashSet<roxmltree::NodeId> {
+    let (kept, copied) = (depth::by_id(xml), first_ids(xml));
+    let (mut linked, mut seen, mut around) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut todo = vec![xml.root_element()];
+    // What is linked to in another way than by a `<use>`.
+    let mut resources: Vec<XNode> = sheet_ids.iter().filter_map(|id| kept.get(id.as_str()).copied()).collect();
+    loop {
+        while let Some(resource) = resources.pop() {
+            linked.insert(resource.id());
+            todo.push(resource);
+            if only_defines(resource) {
+                let outer = resource.ancestors().skip(1).take_while(|a| around.insert(a.id()));
+                resources.extend(outer.flat_map(inherited_ids).filter_map(|id| kept.get(id.as_str()).copied()));
+            }
+        }
+        let Some(n) = todo.pop() else { break };
+        if !seen.insert(n.id()) {
+            continue;
+        }
+        todo.extend(n.children().filter(|c| c.is_element() && !only_defines(*c)));
+        let link = href(n).and_then(|h| h.trim().strip_prefix('#'));
+        match n.tag_name().name() {
+            "a" => {}
+            "use" | "tref" => {
+                if let Some(shown) = link.and_then(|id| copied.get(id)) {
+                    linked.insert(shown.id());
+                    todo.push(*shown);
+                }
+            }
+            _ => resources.extend(link.and_then(|id| kept.get(id))),
+        }
+        resources.extend(n.attributes().flat_map(|a| depth::urls(a.value())).filter_map(|id| kept.get(id)));
+    }
+    linked
+}
+
+/// The ids that the inherited properties of `n` name, in its attributes and its `style`.
+fn inherited_ids(n: XNode) -> Vec<String> {
+    let style = css::parse_decls(css::style(n).unwrap_or_default());
+    let declared = style.iter().map(|(name, value, _)| (name.as_str(), value.as_str()));
+    let given = declared.chain(n.attributes().map(|a| (a.name(), a.value())));
+    given.filter(|(name, _)| is_inherited(name)).flat_map(|(_, value)| depth::urls(value)).map(str::to_owned).collect()
 }
 
 /// The IDs named by local `href` fragments.
@@ -846,9 +898,9 @@ fn stylesheet_url_ids(css: &css::Styles) -> impl Iterator<Item = String> {
     supported.into_iter().chain(unsupported).flatten()
 }
 
-/// The source positions of entity elements displayed in at least one place. Definitions count
-/// when a link other than an `<a>`, which draws nothing of its target, names them or a group around them. An
-/// element in a hidden one is not displayed, unless a link names it or one between the two.
+/// The source positions of entity elements displayed in at least one place. Definitions count when what may be drawn
+/// links to them or to a group around them ([`linked_elements`]). An element in a hidden one is not displayed, unless
+/// such a link names it or one between the two.
 fn displayed_entities<'a, 'input>(
     xml: &'a roxmltree::Document<'input>,
     css: &css::Styles,
@@ -860,14 +912,11 @@ fn displayed_entities<'a, 'input>(
         return HashSet::new();
     }
     let sheet_ids: Vec<String> = stylesheet_url_ids(css).collect();
-    let attribute_ids = root.descendants().flat_map(|n| n.attributes()).flat_map(|a| depth::urls(a.value()));
-    let linked = root.descendants().filter(|n| n.tag_name().name() != "a").filter_map(href).filter_map(|h| h.trim().strip_prefix('#'));
-    let referenced: HashSet<&str> = linked.chain(attribute_ids).chain(sheet_ids.iter().map(String::as_str)).collect();
+    let referenced = linked_elements(xml, &sheet_ids);
     let (mut hidden, mut displayed) = (HashSet::new(), HashSet::new());
     // A parent comes before its children.
     for n in root.descendants().filter(XNode::is_element) {
-        let is_referenced = n.attribute("id").is_some_and(|id| referenced.contains(id));
-        let in_hidden = !is_referenced && n.parent().is_some_and(|parent| hidden.contains(&parent.id()));
+        let in_hidden = !referenced.contains(&n.id()) && n.parent().is_some_and(|parent| hidden.contains(&parent.id()));
         if in_hidden || is_hidden(n) {
             hidden.insert(n.id());
         } else if in_entity(n) && !is_unused_definition(n, &referenced) {
@@ -877,12 +926,22 @@ fn displayed_entities<'a, 'input>(
     displayed
 }
 
+/// What [`hidden_objects`] did.
+#[derive(Default)]
+struct Hidden<'a, 'input> {
+    /// How many of the `<g>`s it wrote are in one another.
+    depth: usize,
+    /// The elements it put in a `<g>` each.
+    wrapped: HashSet<roxmltree::NodeId>,
+    /// The undisplayed objects that stay as they are because an entity displays them in another place.
+    shown_elsewhere: Vec<XNode<'a, 'input>>,
+}
+
 /// Show the undisplayed objects outside `<defs>` (and the like) for usvg, recording their ids. The
 /// objects in a `<switch>` count too (some apps wrap all their layers in one), and so do those in a
 /// nested `<svg>`. An undisplayed `<svg>` or `<switch>` with objects in it is put in a hidden `<g>`
 /// ([`Showing::wrap`]): at most `room` in one another, which is how much deeper the elements may nest.
-/// What is in the `<svg>`s `empty` stays as it is: they show nothing. Gives how many of the `<g>`s are in one
-/// another, and the undisplayed objects that stay as they are because an entity displays them in another place.
+/// What is in the `<svg>`s `empty` stays as it is: they show nothing.
 fn hidden_objects<'a, 'input>(
     svg: &str,
     xml: &'a roxmltree::Document<'input>,
@@ -891,7 +950,7 @@ fn hidden_objects<'a, 'input>(
     edits: &mut Edits,
     found: &mut Found,
     room: usize,
-) -> (usize, Vec<XNode<'a, 'input>>) {
+) -> Hidden<'a, 'input> {
     let linked = href_ids(xml);
     let root = xml.root_element();
     let texts = (!css.has_not_rules() && css.of_rules(sets_hidden_properties).1.contains(&true)).then(|| id_styles::style_texts(xml));
@@ -945,9 +1004,10 @@ fn hidden_objects<'a, 'input>(
     }
     // The ends first: that of an element can be where the next one starts.
     let wraps = showing.wraps;
+    let wrapped = wraps.iter().map(|w| w.node).collect();
     edits.id_edits.extend(wraps.iter().map(|w| (w.range.end..w.range.end, w.close.clone())));
     edits.id_edits.extend(wraps.into_iter().map(|w| (w.range.start..w.range.start, w.open)));
-    (room.saturating_sub(least), shown_elsewhere)
+    Hidden { depth: room.saturating_sub(least), wrapped, shown_elsewhere }
 }
 
 /// How [`hidden_objects`] shows undisplayed elements.
@@ -1155,6 +1215,8 @@ fn drawing_holders(xml: &roxmltree::Document) -> HashSet<roxmltree::NodeId> {
 /// The `<g>` that [`Showing::wrap`] puts an element in.
 struct Wrap {
     id: String,
+    /// The element.
+    node: roxmltree::NodeId,
     /// Where the element is.
     range: std::ops::Range<usize>,
     open: String,
@@ -1174,7 +1236,7 @@ impl Wrap {
             }
         }
         open.push('>');
-        Some(Self { id, range: n.range(), open, close: format!("</{q}g>") })
+        Some(Self { id, node: n.id(), range: n.range(), open, close: format!("</{q}g>") })
     }
 }
 

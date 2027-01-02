@@ -264,13 +264,17 @@ pub(super) fn sources(
 }
 
 /// The filters `ids` of an SVG image, which its outlined effects need ([`super::outlined`]): without them
-/// the silhouettes would paint. The image's other filters are not kept.
-pub(super) fn outlined_sources(xml: &roxmltree::Document, ids: &HashSet<&str>) -> HashMap<String, Source> {
+/// the silhouettes would paint. The image's other filters are not kept. `href` gives the href of each key, as in
+/// [`sources`].
+pub(super) fn outlined_sources(
+    xml: &roxmltree::Document,
+    ids: &HashSet<&str>,
+    href: impl Fn(&str) -> Option<(Arc<str>, Option<Arc<str>>)>,
+) -> HashMap<String, Source> {
     if ids.is_empty() {
         return HashMap::new();
     }
-    let keep = |n: roxmltree::Node, id: &str| ids.contains(id) && !n.children().any(|p| p.tag_name().name() == "feImage");
-    let mut sources = sources_matching(xml, xml.input_text(), |_| None, keep);
+    let mut sources = sources_matching(xml, xml.input_text(), href, |_, id| ids.contains(id));
     // Without its primitives a source is found by its id alone ([`source_of`]): a filter that is not kept
     // can have the same ones.
     sources.values_mut().for_each(|s| s.primitives.clear());
@@ -587,6 +591,40 @@ fn steps_kept<'a>(
         }
     }
     Some(steps)
+}
+
+/// The SVG Filters effect that keeps `filter`, which runs on `art` after others of its list, with its region in
+/// user units. `None` when it can't be kept ([`steps_kept`]) or `take` refuses what the effect would hold.
+pub(super) fn kept_later(
+    filter: &Arc<Filter>,
+    ts: Affine,
+    metadata: &RecordedFilters,
+    sources: &HashMap<String, Source>,
+    art: Art,
+    take: impl FnOnce(Held) -> Result<(), Past>,
+) -> Option<Effect> {
+    let mut step = step_kept(filter, ts, metadata, sources, art)?;
+    if !step.resolve_regions(filter, true) {
+        return None;
+    }
+    take(step.held()?).ok()?;
+    kept(vec![step], ts)?.pop()?
+}
+
+/// Gives the one primitive of each `<filter>` in an SVG image, `xml`, another result when it is the one of a CSS
+/// function ([`is_function`]). The filters of an image are not kept as sources to tell them from functions by.
+/// Nothing changes when a style rule could match the name of the result.
+pub(super) fn rename_function_results(xml: &roxmltree::Document, edits: &mut super::prepass::Edits) {
+    if super::prepass::has_attribute_selectors(xml) {
+        return;
+    }
+    for filter in xml.descendants().filter(|n| n.has_tag_name((super::SVG_NS, "filter"))) {
+        let mut primitives = filter.children().filter(|p| p.tag_name().name().starts_with("fe"));
+        let (Some(only), None) = (primitives.next(), primitives.next()) else { continue };
+        for a in only.attributes().filter(|a| a.name() == "result" && a.value() == "result") {
+            edits.set_value(a, "r");
+        }
+    }
 }
 
 /// The names of the files that the effects [`kept`] made from `sources` hold in `doc`, the art of its
