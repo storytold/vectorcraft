@@ -1117,6 +1117,23 @@ fn rtl_type_on_a_curve_whose_letters_take_the_line_back_is_arranged_a_bounded_nu
     }
 }
 
+/// The caret of a right-to-left letter that takes the line back stands before that of the letter drawn in front of it.
+/// Spacing moves nothing on a straight path, so the arrows visit the carets there as they do without it.
+#[test]
+fn arrows_go_back_to_the_caret_of_a_letter_that_takes_the_line_back() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let line = kurbo::Line::new((0.0, 0.0), (400.0, 0.0)).to_path(0.1);
+    // In visual order letter 2 takes 10 points, letter 1 goes 4 back and letter 0 takes 10.
+    let mut t = stepped_hebrew(&db, 3, &[10.0, -4.0, 10.0], &line, (0.0, None));
+    for spacing in [0.0, 1.0] {
+        t.path_spacing = spacing;
+        let l = layout(&db, &t);
+        assert!(!l.overflow, "Spacing {spacing}");
+        let stops: Vec<usize> = std::iter::successors(Some(6), |&byte| Some(caret_horizontal(&l, byte, true))).take(4).collect();
+        assert_eq!(stops, [6, 2, 4, 0], "Spacing {spacing}");
+    }
+}
+
 /// `s` set on `path` from its start.
 fn on_path(s: &str, path: &BezPath) -> TextObject {
     let mut t = TextObject::point(Point::ZERO, s, CharStyle { size: 20.0, ..Default::default() });

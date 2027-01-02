@@ -5709,8 +5709,8 @@ mod tests {
     /// flattened under an Offset Path, which is none of the tile's effects.
     #[test]
     fn an_offset_around_a_placed_file_leaves_the_copies_in_its_tiles_alone() {
-        use craft_geom::FillRule;
         use craft_geom::kurbo::Shape;
+        use craft_geom::{FillRule, Point};
         use vectorcraft_doc::PatternDef;
         use vectorcraft_doc::pattern::pattern_paint;
 

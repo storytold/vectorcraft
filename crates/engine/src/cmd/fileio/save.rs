@@ -2127,16 +2127,18 @@ fn save_to_library(s: &mut Session) -> Result<Value> {
     let changed = !st.is_saved(&source);
     let (reply, unflushed) = vectorcraft_format::noting_unflushed(|| crate::cmd::library::save_item(s, &item, &source, changed));
     let reply = reply?;
-    if changed {
-        crate::cmd::library::saved_item(s, uid, &item, unflushed);
-    }
     let st = s.doc_mut()?;
     if changed && st.same_content(&source) {
         st.by_script = None;
     }
     // Also without changes: the saved document can be a later one with the content of `source`.
     st.mark_saved_as(&source);
-    if !st.has_unsaved_work() {
+    let all_saved = !st.has_unsaved_work();
+    if changed {
+        // Reads which work the document was saved with.
+        crate::cmd::library::saved_item(s, uid, &item, unflushed);
+    }
+    if all_saved {
         crate::cmd::recovery::forget(s, uid);
     }
     if changed {

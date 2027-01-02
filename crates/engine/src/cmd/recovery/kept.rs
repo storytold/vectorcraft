@@ -1094,6 +1094,29 @@ mod tests {
         assert_eq!(listed(&mut app(&recovery)), copy);
     }
 
+    /// A second save of a library graphic decides by the work that it saved itself whether a late job still writes the
+    /// kept copy.
+    #[test]
+    fn the_last_save_of_a_graphic_decides_whether_a_late_job_writes_the_kept_copy() {
+        // The steps before the first save and before the second one, and whether the job has the work saved last.
+        for (first, second, writes) in [(None, "edit.undo", false), (Some("edit.undo"), "edit.redo", true)] {
+            let (recovery, libraries) = (TempDir::new("kept-graphic-twice"), TempDir::new("kept-graphic-twice-files"));
+            let mut s = app_with_changed_graphic(&recovery, &libraries);
+            draw(&mut s);
+            let late = job(&mut s);
+            let _folder = HeldFolder::new(&libraries).unwrap();
+            if let Some(step) = first {
+                run(&mut s, step, json!({}));
+            }
+            run(&mut s, "document.save", json!({}));
+            run(&mut s, second, json!({}));
+            assert!(s.doc().unwrap().has_unsaved_work(), "{second} changes the saved graphic");
+            run(&mut s, "document.save", json!({}));
+            assert_eq!(copies(&recovery), [late.file.as_str()], "{second}: the copy is kept");
+            assert_eq!(late.write().unwrap().get("superseded").is_none(), writes, "{second}");
+        }
+    }
+
     /// A flushed save of another graphic writes the library's file with the graphic saved before it. The copy kept for
     /// that one goes, and its late job writes nothing more.
     #[test]

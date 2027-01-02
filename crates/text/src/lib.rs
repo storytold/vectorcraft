@@ -1351,14 +1351,16 @@ fn drawn_on_path(cluster: &[PositionedGlyph]) -> Option<(f64, f64)> {
 /// How far along the path the caret in front of the last cluster of `glyphs` counts as standing, for type
 /// whose Spacing draws the glyphs closer together or further apart. It is where the caret is drawn, and not
 /// before the caret in front of an earlier cluster, which a much wider glyph can be drawn back over: so the
-/// caret stops at each character. A cluster after a negative advance does stand before the one in front of it.
+/// caret stops at each character. A cluster after a negative advance does stand before the one in front of it,
+/// and so does a right-to-left cluster with a negative advance, whose caret is at the end of that advance.
 fn front_on_path(glyphs: &[PositionedGlyph]) -> f64 {
     let (mut furthest, mut goes_back) = (f64::NEG_INFINITY, false);
     for cluster in glyphs.chunk_by(|a, b| a.byte == b.byte && a.len == b.len) {
         let Some((start, end)) = drawn_on_path(cluster) else { continue };
-        let front = if cluster.first().is_some_and(|g| g.rtl) { end } else { start };
-        furthest = if goes_back { front } else { furthest.max(front) };
-        goes_back = end < start;
+        let rtl = cluster.first().is_some_and(|g| g.rtl);
+        let (front, backward) = (if rtl { end } else { start }, end < start);
+        furthest = if goes_back || (rtl && backward) { front } else { furthest.max(front) };
+        goes_back = backward;
     }
     furthest
 }
