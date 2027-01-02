@@ -763,6 +763,10 @@ mod tests {
     /// copy is being written, the kept one waits for the next heartbeat.
     #[test]
     fn a_flushed_save_ends_the_wait_for_a_late_job() {
+        // No other test writes a copy meanwhile.
+        if !crate::tests::in_own_process("cmd::recovery::kept::tests::a_flushed_save_ends_the_wait_for_a_late_job") {
+            return;
+        }
         // The steps before the first save and before the second one, and whether a copy is being written during that.
         for (first, second, writing) in [(Some("edit.undo"), "edit.redo", false), (None, "edit.undo", false), (None, "edit.undo", true)] {
             let case = format!("{second}, a copy is being written: {writing}");
@@ -1094,6 +1098,10 @@ mod tests {
     /// that one goes, and its late job writes nothing more.
     #[test]
     fn a_flushed_save_of_another_graphic_ends_the_wait_for_a_late_job() {
+        // No other test writes a copy meanwhile.
+        if !crate::tests::in_own_process("cmd::recovery::kept::tests::a_flushed_save_of_another_graphic_ends_the_wait_for_a_late_job") {
+            return;
+        }
         let (recovery, libraries) = (TempDir::new("kept-other-graphic"), TempDir::new("kept-other-graphic-files"));
         let mut s = app_with_changed_graphic(&recovery, &libraries);
         draw(&mut s);

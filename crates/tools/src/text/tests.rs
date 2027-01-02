@@ -1937,50 +1937,63 @@ fn arrows_follow_a_path_that_runs_to_the_left() {
 }
 
 /// Spacing closes type up round the outside of a curve, so the caret inside a ligature is drawn past the start of
-/// the next one. The Left and Right arrows visit the carets as they stand round the curve, and end a selection at
-/// its end on their side.
+/// the next one. Negative kerning draws it past the ligature's own end. The Left and Right arrows visit the carets
+/// as they stand round the curve, and end a selection at its end on their side. With an empty paragraph between
+/// the ligatures they go by the text, and reach each character.
 #[test]
 fn arrows_follow_the_carets_of_closed_up_type_on_a_path() {
     let _inputs = crate::testutil::changing_layout_inputs();
     let font = vectorcraft_text::test_fonts::ligature_caret_font(Some(600)).expect("the test font builds");
     assert_eq!(FontDb::global().add_font(font), 1, "the test font is new to this process");
-    let (mut d, id) = doc_with_text("fifi");
-    let t = text_mut(&mut d, id);
-    t.runs[0].style.font_family = vectorcraft_text::test_fonts::LIGATURE_CARET_FAMILY.into();
-    t.runs[0].style.size = 12.0;
-    t.path_spacing = 300.0;
     let mut arc = BezPath::new();
     arc.move_to((0.0, 0.0));
     let half = kurbo::Arc::new(Point::new(0.0, 100.0), (100.0, 100.0), -std::f64::consts::FRAC_PI_2, std::f64::consts::PI, 0.0);
     arc.extend(half.append_iter(0.01));
-    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&arc), start: 0.0, end: None };
-    let mut tool = TypeTool::new("type");
-    tool.start_editing(id, 0);
-    for (arrow, from, stops) in [(ToolKey::Right, 0, [2, 1, 3, 4]), (ToolKey::Left, 4, [3, 1, 2, 0])] {
-        (tool.anchor, tool.caret) = (from, from);
-        let visited = [(); 4].map(|()| {
-            key(&mut tool, &d, arrow, Mods::default());
-            tool.caret
-        });
-        assert_eq!(visited, stops, "{arrow:?} from {from}");
-    }
-    for (arrow, to) in [(ToolKey::Left, 2), (ToolKey::Right, 1)] {
-        for selected in [(1, 2), (2, 1)] {
-            (tool.anchor, tool.caret) = selected;
-            key(&mut tool, &d, arrow, Mods::default());
-            assert_eq!((tool.anchor, tool.caret), (to, to), "{arrow:?} ends the selection {selected:?}");
+    // The stops of Right from the start and of Left from the last of them, and the ends that Left and Right leave of
+    // a selection of the first i.
+    let cases = [
+        ("fifi", None, 300.0, vec![2, 1, 3, 4], vec![3, 1, 2, 0], (2, 1)),
+        ("fi", Some(-400.0), 0.0, vec![2, 1], vec![2, 0], (2, 1)),
+        ("fi\n\nfi", None, 300.0, vec![1, 2, 3, 4, 5, 6], vec![5, 4, 3, 2, 1, 0], (1, 2)),
+    ];
+    for (s, kerning, spacing, right, left, (left_end, right_end)) in cases {
+        let (mut d, id) = doc_with_text(s);
+        let t = text_mut(&mut d, id);
+        for run in &mut t.runs {
+            run.style.font_family = vectorcraft_text::test_fonts::LIGATURE_CARET_FAMILY.into();
+            (run.style.size, run.style.kerning) = (12.0, kerning);
+        }
+        t.path_spacing = spacing;
+        t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&arc), start: 0.0, end: None };
+        let mut tool = TypeTool::new("type");
+        tool.start_editing(id, 0);
+        (tool.anchor, tool.caret) = (0, 0);
+        for (arrow, stops) in [(ToolKey::Right, right), (ToolKey::Left, left)] {
+            for to in stops {
+                let from = tool.caret;
+                key(&mut tool, &d, arrow, Mods::default());
+                assert_eq!(tool.caret, to, "{s:?}: {arrow:?} from {from}");
+            }
+        }
+        for (arrow, to) in [(ToolKey::Left, left_end), (ToolKey::Right, right_end)] {
+            for selected in [(1, 2), (2, 1)] {
+                (tool.anchor, tool.caret) = selected;
+                key(&mut tool, &d, arrow, Mods::default());
+                assert_eq!((tool.anchor, tool.caret), (to, to), "{s:?}: {arrow:?} ends the selection {selected:?}");
+            }
         }
     }
 }
 
-/// On a path, the arrows reach each character next to a paragraph break, in an empty paragraph and in the type
-/// that overflows the path, one after the other.
+/// On a straight path with Spacing, the arrows reach each character next to a paragraph break, in an empty paragraph
+/// and in the type that overflows the path, one after the other.
 #[test]
 fn arrows_reach_each_character_of_type_on_a_path() {
     for (s, length, overflows) in [("a\nb", 400.0, false), ("a\n\nb", 400.0, false), ("abcdef", 25.0, true)] {
         let (mut d, id) = doc_with_text(s);
         let t = text_mut(&mut d, id);
         let path = craft_geom::Line::new((0.0, 0.0), (length, 0.0)).to_path(0.1);
+        t.path_spacing = 10.0;
         t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&path), start: 0.0, end: None };
         assert_eq!(vectorcraft_text::layout(FontDb::global(), t).overflow, overflows, "{s:?}");
         let mut tool = TypeTool::new("type");

@@ -5,6 +5,7 @@ use super::{
     Range, Rect, Shape, SurroundingUnit, TextKind, TextRun, Tool, ToolContext, ToolKey, TypeFragment, TypeStyles, TypeTool, Value, double_click_port,
     edit, json,
 };
+use vectorcraft_text::PositionedGlyph;
 
 /// The `copy` option's copied type: a list of text runs, or a [`TypeFragment`], with
 /// `clipboard` beside its keys when `text.paste` is to paste it ([`from_clipboard`]).
@@ -74,13 +75,23 @@ fn visible_vertical_caret(lay: &vectorcraft_text::TextLayout, kind: &TextKind, t
 }
 
 /// Whether the Left and Right arrows take the carets for the bytes `a` and `b` in the order in which they
-/// are drawn, and not in the order of the text: in type with right-to-left letters, and on a path, where Spacing can
-/// draw a later caret before an earlier one. On a path without such letters, a byte with no caret of its own, in
-/// type that overflows or in an empty paragraph, is reached in the order of the text.
+/// are drawn, and not in the order of the text: in type with right-to-left letters, and on a path, where Spacing and
+/// negative kerning can draw a later caret before an earlier one. On a path without such letters, a caret in type
+/// that overflows has no place of its own and is reached in the order of the text, as all carets are when the type
+/// has an empty paragraph, whose caret has none either.
 fn in_drawn_order(lay: &vectorcraft_text::TextLayout, a: usize, b: usize) -> bool {
+    if lay.glyphs.iter().any(|g| g.rtl) {
+        return true;
+    }
+    let can_turn = |g: &PositionedGlyph| g.path_at.is_some() || g.advance < 0.0 || (!g.carets.is_empty() && g.advance < g.width);
+    if !lay.on_path || !lay.glyphs.iter().any(can_turn) {
+        return false;
+    }
     let has_caret =
         |byte: usize| lay.glyphs.iter().any(|g| g.byte == byte || g.byte + g.len == byte || g.carets.iter().any(|&(inner, _)| inner == byte));
-    lay.glyphs.iter().any(|g| g.rtl) || (lay.on_path && has_caret(a) && has_caret(b))
+    // One paragraph break, a byte without a glyph, can stand between two letters.
+    let no_empty_paragraph = lay.glyphs.iter().filter(|g| g.len > 0).is_sorted_by(|g, next| next.byte <= g.byte + g.len + 1);
+    no_empty_paragraph && has_caret(a) && has_caret(b)
 }
 
 /// Where the Left arrow, or the Right one (`right`), takes the caret from `caret`: over one whole cluster.
