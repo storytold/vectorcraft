@@ -1038,12 +1038,11 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     // Move ordinary stamps for IDs the restored allocator can give to a new object.
     let previous_next_id = turned.doc.peek_next_id();
     turned.studio_makers = vectorcraft_doc::ActionStudio::note_undone(&mut st.action_studio, st.doc.peek_next_id());
-    turned.svg_source_targets = st.take_freed_svg_source_targets(previous_next_id);
+    turned.svg_source_targets = st.note_history_restore(previous_next_id);
     turned.recost_paints();
     st.history.push_redo(turned);
     st.trim_history();
     st.history.remember_current(&st.doc);
-    st.note_history_restore(previous_next_id);
     st.revision += 1;
     st.selection.prune(&st.doc);
     prune_reselect_target(st);
