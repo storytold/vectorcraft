@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use super::loops::is_word;
+use super::loops::{is_word, jump_target};
 use super::shared_process::{Scope, enclosing_brace, type_head};
 use super::thread_spawn::ends_with_word;
 use super::{
@@ -802,7 +802,9 @@ pub(super) fn conditions(m: &[u8], at: usize, pos: usize) -> impl Iterator<Item 
 /// Whether the code at `at` runs each time that the code goes on to `pos` after it: no condition, closure or jump leaves
 /// it out.
 pub(super) fn always_runs(m: &[u8], all: &[Callable], at: usize, pos: usize) -> bool {
-    let jumps = |open: usize| [&b"break"[..], b"continue"].iter().any(|word| !words(m, word, open, at).is_empty());
+    // A jump out of a loop that ends before `at` goes on to it.
+    let skips = |jump: usize| jump_target(m, jump).is_some_and(|(_, close)| at < close && close < pos);
+    let jumps = |open: usize| [&b"break"[..], b"continue"].iter().any(|word| words(m, word, open, at).into_iter().any(skips));
     closure_around(m, all, at).is_none_or(|(span, _)| span.0 <= pos && pos <= span.1)
         && conditions(m, at, pos).next().is_none()
         && !blocks_without(m, at, pos).last().is_some_and(jumps)

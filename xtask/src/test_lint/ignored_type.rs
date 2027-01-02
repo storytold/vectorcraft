@@ -44,8 +44,8 @@ const FALLBACKS: [&str; 9] =
 /// The methods of an iterator that can leave out some of its items.
 const PARTIAL: [&str; 9] = ["filter", "filter_map", "map_while", "nth", "skip", "skip_while", "step_by", "take", "take_while"];
 
-/// The methods of a list or an iterator that give each item in its order.
-const IN_ORDER: [&str; 10] = ["as_slice", "by_ref", "cloned", "copied", "enumerate", "inspect", "into_iter", "iter", "map", "peekable"];
+/// The methods of a list or an iterator that give each item itself in its order. A `map` can give another key.
+const IN_ORDER: [&str; 9] = ["as_slice", "by_ref", "cloned", "copied", "enumerate", "inspect", "into_iter", "iter", "peekable"];
 
 /// A param that the code reads: the object it is in ([`object_name`]), and its key as written (a literal with
 /// its quotes, or the name that a loop gives it).
@@ -697,7 +697,8 @@ mod tests {
             "    for key in [\"big\", \"copy\", \"all\"].iter().step_by(2) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
             "    for key in [\"big\", \"all\", \"copy\"].iter().skip(1).take(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
             "    for key in [\"copy\", \"big\"].iter().nth(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
-            // Nothing is known of the order after a sort.
+            // Nothing is known of the key after a `map`, or of the order after a sort.
+            "    for key in [\"copy\", \"big\"].into_iter().map(|_| \"big\").take(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
             "    for key in [\"copy\", \"big\"].iter().sorted().take(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
             "    [\"copy\"].iter().filter(|key| known(key)).try_for_each(|key| check(p, key))?;\n    let copy = bool_or(p, \"copy\", false);",
             "    check_switches(p, [\"copy\"].iter().take(0), C)?;\n    let copy = bool_or(p, \"copy\", false);",

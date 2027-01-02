@@ -371,6 +371,7 @@ mod tests {
             ("let mut tag = \"a\"; if other { tag = \"b\"; }", "tag", "", "tag", 0),
             ("let mut tag = \"a\";", "\"b\"", "if other { tag = \"c\"; } tag = \"b\";", "tag", 0),
             ("let mut tag = \"a\";", "\"b\"", "{ tag = \"b\"; }", "tag", 0),
+            ("let mut tag = \"a\";", "\"b\"", "{ loop { break; } tag = \"b\"; }", "tag", 0),
             ("let mut tag = \"a\";", "\"b\"", "for _ in [1, 2] { tag = \"b\"; }", "tag", 0),
             // What gets a `&mut` can change the value.
             ("let mut tag = \"a\";", "tag", "retag(&mut tag);", "tag", 1),
