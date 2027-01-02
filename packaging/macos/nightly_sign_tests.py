@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The macOS Nightly signing and verification scripts, run on any POSIX host against generated
 fixtures and stand-in Apple tools (codesign, notarytool, stapler, spctl, security, ditto, plutil,
-lipo) that log their arguments. The unsigned producer also runs with a stub GUI build. These
+lipo, sysctl) that log their arguments. The unsigned producer also runs with a stub GUI build. These
 check the scripts and bundle layout, not native signing, notarization or Mac execution."""
 import base64
 import importlib.util
@@ -53,6 +53,10 @@ with open(os.environ["SHIM_LOG"], "a") as log:
 team = os.environ.get("SHIM_TEAM", "")
 if name == "uname":
     print({"-s": "Darwin", "-m": "arm64"}.get(args[0], "Darwin"))
+elif name == "sysctl":
+    if args != ["-in", "sysctl.proc_translated"]:
+        sys.exit(1)
+    print(os.environ.get("SHIM_TRANSLATED", "0"))
 elif name == "lipo":
     print("arm64")
 elif name == "ditto":
@@ -123,7 +127,7 @@ elif name == "cargo":
 # sleep: the retry waits pass at once.
 """
 
-TOOLS = ("uname", "lipo", "ditto", "plutil", "security", "codesign", "xcrun", "spctl", "cargo", "sleep")
+TOOLS = ("uname", "sysctl", "lipo", "ditto", "plutil", "security", "codesign", "xcrun", "spctl", "cargo", "sleep")
 
 
 class Fixture:
@@ -468,6 +472,14 @@ class Verify(unittest.TestCase):
         self.f.bundle(extra={"Contents/CodeResources": b"ticket"})
         self.assertEqual(self.verify("--expect", "signed", "--team", TEAM).returncode, 0)
         self.assertNotEqual(self.verify("--expect", "signed", "--team", TEAM, SHIM_TEAM="ZZZZZ99999").returncode, 0)
+
+    def test_refuses_a_translated_shell_before_running_the_payload(self):
+        self.f.bundle()
+        result = self.verify("--expect", "unsigned", SHIM_TRANSLATED="1")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("use a native Mac matching the nightly architecture", result.stdout)
+        self.assertIn(["sysctl", "-in", "sysctl.proc_translated"], self.f.calls())
+        self.assertFalse(self.f.ran.exists(), "the payload must not run in a translated shell")
 
     def test_refuses_to_run_the_payload_beside_signing_material(self):
         self.f.bundle()
