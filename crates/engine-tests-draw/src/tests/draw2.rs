@@ -9359,6 +9359,42 @@ fn join_by_ids_prefers_the_earlier_line_when_a_merge_ties() {
     assert_eq!(subpath_points(&s, p), [vec![pt(50.0), pt(31.0), pt(30.0), pt(6.0), pt(10.0), pt(0.0), pt(14.0), pt(20.0)]]);
 }
 
+/// Join of a path with a closed subpath between two open ones and of the two members of a compound path. The first path
+/// gets the joined line and keeps its closed subpath. The joined paths and the compound path, which is empty then, are
+/// removed, and one undo step brings everything back.
+#[test]
+fn join_by_ids_removes_the_joined_paths_and_their_empty_compound_path() {
+    let mut s = session();
+    let pt = |x| Point::new(x, 0.0);
+    let p = path_of_lines(&mut s, &[[pt(20.0), pt(30.0)], [pt(20.0), pt(30.0)], [pt(60.0), pt(70.0)]]);
+    let ring = craft_geom::SubPath::polyline(&[Point::new(0.0, 50.0), Point::new(10.0, 50.0), Point::new(5.0, 60.0)], true);
+    s.edit("Set Subpath", |d, _| {
+        if let NodeKind::Path { path, .. } = &mut d.node_mut(p).unwrap().kind {
+            path.subpaths[1] = ring.clone();
+        }
+        Ok(())
+    })
+    .unwrap();
+    let q = line(&mut s, 40.0, 0.0, 50.0, 0.0);
+    let r = line(&mut s, 0.0, 0.0, 10.0, 0.0);
+    s.select(|_, sel| sel.set([q, r])).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let compound = before.parent_of(q).unwrap();
+    assert!(matches!(before.node(compound).unwrap().kind, NodeKind::Compound { .. }));
+    assert_eq!(before.parent_of(r), Some(compound));
+
+    s.execute("path.join", &json!({"ids": [p.0, q.0, r.0]})).unwrap();
+    let joined = [70.0, 60.0, 50.0, 40.0, 30.0, 20.0, 10.0, 0.0].map(pt).to_vec();
+    assert_eq!(subpath_points(&s, p), [joined, ring.anchors.iter().map(|a| a.p).collect()]);
+    assert_eq!(path(&s, p).subpaths.iter().map(|sp| sp.closed).collect::<Vec<_>>(), [false, true]);
+    for gone in [q, r, compound] {
+        assert!(s.doc().unwrap().doc.node(gone).is_none(), "{gone:?}");
+    }
+    s.undo().unwrap();
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
 /// With one id, `subpaths` names the two subpaths to join, or one twice to close it; `ends` joins
 /// the ends asked for when the path has exactly two open subpaths.
 #[test]

@@ -23,9 +23,11 @@ use super::{
 };
 use crate::EngineError;
 use crate::history::TransformAgain;
+use nearest::NearestEnds;
 
 mod edges;
 mod follow;
+mod nearest;
 pub(in crate::cmd) use follow::{Followed, SegmentMotion, keeping_shared};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -2704,7 +2706,6 @@ impl JoinKind {
 
 /// The anchors where subpaths were joined into one, for adjusting them after the last join: a
 /// smooth anchor can follow its curves, which adjusting another one first would turn.
-#[derive(Default)]
 struct JoinPoints {
     /// How many anchors the subpath has.
     len: usize,
@@ -2799,17 +2800,9 @@ fn close_where_ends_meet(d: &mut Document, id: NodeId, si: usize, join_kind: Joi
     if meets { close_subpath_in_node(d, id, si, join_kind) } else { Ok(()) }
 }
 
-/// Join subpaths `sa` and `sb` in the same path node `id`.
-fn join_subpaths_in_node(d: &mut Document, id: NodeId, (sa, sb): (usize, usize), (rx, ry): (bool, bool), join_kind: JoinKind) -> Result<()> {
-    if sa == sb {
-        return close_subpath_in_node(d, id, sa, join_kind);
-    }
-    let path = path_mut(d, id)?;
-    let mut x = path.subpaths.get(sa).cloned().ok_or_else(|| EngineError::Other("join needs open paths".into()))?;
-    let mut y = path.subpaths.get(sb).cloned().ok_or_else(|| EngineError::Other("join needs open paths".into()))?;
-    if x.closed || y.closed {
-        return Err(EngineError::Other("join needs open paths".into()));
-    }
+/// The open subpath `y` joined to the end of the open subpath `x`, each turned first where `(rx, ry)` says so. Ends
+/// that lie on one another become one anchor.
+fn joined_subpath(mut x: SubPath, mut y: SubPath, (rx, ry): (bool, bool), join_kind: JoinKind) -> SubPath {
     if rx {
         x.reverse();
     }
@@ -2830,6 +2823,21 @@ fn join_subpaths_in_node(d: &mut Document, id: NodeId, (sa, sb): (usize, usize),
     if let JoinKind::Adjust(smooth) = join_kind {
         join_point(&mut x, junction, smooth);
     }
+    x
+}
+
+/// Join subpaths `sa` and `sb` in the same path node `id`, oriented by `reverse` as [`joined_subpath`] takes it.
+fn join_subpaths_in_node(d: &mut Document, id: NodeId, (sa, sb): (usize, usize), reverse: (bool, bool), join_kind: JoinKind) -> Result<()> {
+    if sa == sb {
+        return close_subpath_in_node(d, id, sa, join_kind);
+    }
+    let path = path_mut(d, id)?;
+    let x = path.subpaths.get(sa).cloned().ok_or_else(|| EngineError::Other("join needs open paths".into()))?;
+    let y = path.subpaths.get(sb).cloned().ok_or_else(|| EngineError::Other("join needs open paths".into()))?;
+    if x.closed || y.closed {
+        return Err(EngineError::Other("join needs open paths".into()));
+    }
+    let x = joined_subpath(x, y, reverse, join_kind);
     if sa > sb {
         path.subpaths.remove(sb);
         if let Some(sub) = path.subpaths.get_mut(sa - 1) {
@@ -3201,7 +3209,7 @@ fn join_open_subpaths(s: &mut Session, mut open_subs: Vec<(NodeId, usize)>, ends
 
     let joined: Vec<NodeId> = open_subs.iter().map(|(id, _)| *id).collect();
     join_edit(s, &joined, |d, sel| {
-        let top = join_nearest(d, open_subs, join_kind)?;
+        let top = join_nearest(d, &open_subs, join_kind)?;
         sel.set([top]);
         Ok(())
     })?;
@@ -3211,107 +3219,64 @@ fn join_open_subpaths(s: &mut Session, mut open_subs: Vec<(NodeId, usize)>, ends
 /// Join open subpaths, always the two whose ends lie nearest each other, until one is left, and
 /// close that one when its own ends lie on one another. `open_subs` lists `(node, subpath)` pairs.
 /// Returns the node holding the result (or its compound).
-fn join_nearest(d: &mut Document, mut open_subs: Vec<(NodeId, usize)>, join_kind: JoinKind) -> Result<NodeId> {
+fn join_nearest(d: &mut Document, open_subs: &[(NodeId, usize)], join_kind: JoinKind) -> Result<NodeId> {
     let err = || EngineError::Other("join needs open paths".into());
-    let ends_of = |d: &Document, (id, si): (NodeId, usize)| {
+    let mut subs = Vec::with_capacity(open_subs.len());
+    let mut ends = Vec::with_capacity(open_subs.len());
+    for &(id, si) in open_subs {
         let path = d.node(id).and_then(Node::path_data).ok_or(EngineError::NoNode(id))?;
-        path.subpaths.get(si).and_then(end_points).ok_or_else(err)
-    };
-    let ends = open_subs.iter().map(|&at| ends_of(d, at)).collect::<Result<Vec<_>>>()?;
-    let mut nearest = NearestEnds::new(ends);
+        let sub = path.subpaths.get(si).filter(|sub| !sub.closed).ok_or_else(err)?;
+        ends.push(end_points(sub).ok_or_else(err)?);
+        subs.push(Some((sub.clone(), JoinPoints::new(d, (id, si)))));
+    }
+    let mut nearest = NearestEnds::new(&ends);
     let (kind, adjust) = join_kind.adjusted_later();
-    let mut points: Vec<JoinPoints> = open_subs.iter().map(|&at| JoinPoints::new(d, at)).collect();
-    for _ in 1..open_subs.len() {
+    for _ in 1..subs.len() {
         let (i, pair) = nearest.pair().ok_or_else(err)?;
-        let ((ida, sa), (idb, sb)) = (open_subs[i], open_subs[pair.other]);
-        if ida == idb {
-            join_subpaths_in_node(d, ida, (sa, sb), pair.reverse, kind)?;
+        let ((a, mut points), (b, other)) = subs[i].take().zip(subs[pair.other].take()).ok_or_else(err)?;
+        let joined = joined_subpath(a, b, pair.reverse, kind);
+        points.join(other, pair.reverse, joined.anchors.len());
+        nearest.merge(i, pair, end_points(&joined).ok_or_else(err)?.1);
+        subs[i] = Some((joined, points));
+    }
+    // The earlier of two subpaths takes the joined one, so the first one is left.
+    let (joined, points) = subs.into_iter().next().flatten().ok_or_else(err)?;
+    let at = store_joined(d, open_subs, joined)?;
+    finish_joins(d, at, points, (kind, adjust))?;
+    Ok(compound_or_self(d, at.0))
+}
+
+/// Put `merged`, all of `open_subs` joined into one, in the place of the first of them and remove the others in one
+/// step, along with the paths and the compound paths that this leaves empty. Returns where `merged` is.
+fn store_joined(d: &mut Document, open_subs: &[(NodeId, usize)], merged: SubPath) -> Result<(NodeId, usize)> {
+    let (&(first, si), others) = open_subs.split_first().ok_or_else(|| EngineError::Other("join needs open paths".into()))?;
+    let mut gone: BTreeMap<NodeId, BTreeSet<usize>> = BTreeMap::new();
+    for &(id, sub) in others {
+        gone.entry(id).or_default().insert(sub);
+    }
+    if let Some(sub) = path_mut(d, first)?.subpaths.get_mut(si) {
+        *sub = merged;
+    }
+    let (mut empty, mut compounds) = (vec![], BTreeSet::new());
+    for (&id, subs) in &gone {
+        if d.node(id).and_then(Node::path_data).is_some_and(|path| path.subpaths.len() > subs.len()) {
+            let mut k = 0;
+            path_mut(d, id)?.subpaths.retain(|_| {
+                k += 1;
+                !subs.contains(&(k - 1))
+            });
         } else {
-            // `join_two` removes `b` only when `sb` was its last subpath; otherwise `b` keeps its
-            // other subpaths.
-            join_two(d, ida, idb, (sa, sb), pair.reverse, kind)?;
-        }
-        // Subpath `sb` is gone and `sa` took the merged result; later subpaths shift down.
-        for item in &mut open_subs {
-            if item.0 == idb && item.1 > sb {
-                item.1 -= 1;
-            }
-        }
-        nearest.merge(i, pair.other, ends_of(d, open_subs[i])?);
-        let other = std::mem::take(&mut points[pair.other]);
-        points[i].join(other, pair.reverse, JoinPoints::count(d, open_subs[i]));
-    }
-    // The earlier of two subpaths takes the merged result, so the first one is left.
-    let (first, si) = open_subs.first().copied().ok_or_else(err)?;
-    finish_joins(d, (first, si), points.into_iter().next().unwrap_or_default(), (kind, adjust))?;
-    Ok(compound_or_self(d, first))
-}
-
-/// The subpath nearest to another one, by the distance between an end of each.
-#[derive(Clone, Copy)]
-struct NearestPair {
-    /// The place of the other subpath in the list.
-    other: usize,
-    /// How to orient the two, as [`join_two`] takes it.
-    reverse: (bool, bool),
-    distance: f64,
-}
-
-/// The ends of the open subpaths [`join_nearest`] joins, and for each the nearest one after it. A
-/// merge searches again only for the merged subpath and for those whose nearest one it moved farther
-/// away, so joining `n` subpaths compares about `n` squared pairs.
-struct NearestEnds {
-    /// First and last point of each subpath, `None` once it is merged into an earlier one.
-    ends: Vec<Option<(Point, Point)>>,
-    /// The nearest later subpath of each, the first of several at the same distance.
-    nearest: Vec<Option<NearestPair>>,
-}
-
-impl NearestEnds {
-    fn new(ends: Vec<(Point, Point)>) -> Self {
-        let ends: Vec<_> = ends.into_iter().map(Some).collect();
-        let nearest = (0..ends.len()).map(|i| nearest_later(&ends, i)).collect();
-        Self { ends, nearest }
-    }
-
-    /// The nearest two subpaths, the first two of several at the same distance.
-    fn pair(&self) -> Option<(usize, NearestPair)> {
-        let pairs = self.nearest.iter().enumerate().filter_map(|(i, pair)| Some((i, (*pair)?)));
-        pairs.min_by(|(_, a), (_, b)| a.distance.total_cmp(&b.distance))
-    }
-
-    /// Subpath `j` was merged into the earlier subpath `i`, which now has the ends `merged`.
-    fn merge(&mut self, i: usize, j: usize, merged: (Point, Point)) {
-        self.ends[i] = Some(merged);
-        self.ends[j] = None;
-        self.nearest[j] = None;
-        for k in 0..j {
-            let Some(pair) = self.nearest[k] else { continue };
-            // No other subpath is nearer to `k` than `pair` is, so a merged one that is as near needs no search.
-            if k < i
-                && let Some(from) = self.ends[k]
-            {
-                let (distance, reverse) = nearest_orientation(from, merged);
-                if distance < pair.distance || (distance <= pair.distance && i <= pair.other) {
-                    self.nearest[k] = Some(NearestPair { other: i, reverse, distance });
-                    continue;
-                }
-            }
-            if k == i || pair.other == i || pair.other == j {
-                self.nearest[k] = nearest_later(&self.ends, k);
-            }
+            empty.push(id);
+            compounds.extend(Some(compound_or_self(d, id)).filter(|compound| *compound != id));
         }
     }
-}
-
-/// The subpath after `i` whose ends lie nearest those of `i`.
-fn nearest_later(ends: &[Option<(Point, Point)>], i: usize) -> Option<NearestPair> {
-    let from = (*ends.get(i)?)?;
-    let later = ends.iter().enumerate().skip(i + 1).filter_map(|(other, to)| {
-        let (distance, reverse) = nearest_orientation(from, (*to)?);
-        Some(NearestPair { other, reverse, distance })
-    });
-    later.min_by(|a, b| a.distance.total_cmp(&b.distance))
+    // Removing a compound path can leave the compound path around it empty.
+    while !empty.is_empty() {
+        d.remove_many(&empty)?;
+        empty = compounds.iter().copied().filter(|id| d.node(*id).and_then(Node::children).is_some_and(|members| members.is_empty())).collect();
+    }
+    let before = gone.get(&first).map_or(0, |subs| subs.range(..si).count());
+    Ok((first, si - before))
 }
 
 /// From where path `b` is stored to where path `a` would store it for the canvas to show it at the
@@ -3367,34 +3332,15 @@ pub(super) fn remove_joined(d: &mut Document, id: NodeId) -> Result<()> {
 }
 
 /// Join path `b` into path `a` along the specified subpaths and orientations.
-fn join_two(d: &mut Document, a: NodeId, b: NodeId, (sa, sb): (usize, usize), (rx, ry): (bool, bool), join_kind: JoinKind) -> Result<()> {
+fn join_two(d: &mut Document, a: NodeId, b: NodeId, (sa, sb): (usize, usize), reverse: (bool, bool), join_kind: JoinKind) -> Result<()> {
     let pb = d.node(b).and_then(|n| n.path_data()).cloned().ok_or(EngineError::NoNode(b))?;
     let pa = path_mut(d, a)?;
-    let mut x = pa.subpaths.get(sa).cloned().ok_or_else(|| EngineError::Other("join needs open paths".into()))?;
-    let mut y = pb.subpaths.get(sb).cloned().ok_or_else(|| EngineError::Other("join needs open paths".into()))?;
+    let x = pa.subpaths.get(sa).cloned().ok_or_else(|| EngineError::Other("join needs open paths".into()))?;
+    let y = pb.subpaths.get(sb).cloned().ok_or_else(|| EngineError::Other("join needs open paths".into()))?;
     if x.closed || y.closed || x.anchors.is_empty() || y.anchors.is_empty() {
         return Err(EngineError::Other("join needs open paths".into()));
     }
-    if rx {
-        x.reverse();
-    }
-    if ry {
-        y.reverse();
-    }
-    let junction = x.anchors.len().saturating_sub(1);
-    if let (Some(xe), Some(ys)) = (x.anchors.last().map(|a| a.p), y.anchors.first().map(|a| a.p))
-        && xe.distance(ys) < 1e-6
-    {
-        let first = y.anchors.remove(0);
-        if let Some(l) = x.anchors.last_mut() {
-            l.h_out = first.h_out;
-            join_kind.classify(l);
-        }
-    }
-    x.anchors.extend(y.anchors);
-    if let JoinKind::Adjust(smooth) = join_kind {
-        join_point(&mut x, junction, smooth);
-    }
+    let x = joined_subpath(x, y, reverse, join_kind);
     if let Some(sub) = pa.subpaths.get_mut(sa) {
         *sub = x;
     }
