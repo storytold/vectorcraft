@@ -674,7 +674,7 @@ impl Piece {
         let first = of.actual_starts.partition_point(|(index, _)| *index < self.from);
         let starts = of.actual_starts.iter().skip(first).take_while(|(index, _)| *index < to);
         self.line.actual_starts = starts.filter_map(|&(index, at)| Some((index.saturating_sub(self.from), glyph(at)?))).collect();
-        (self.line.file_font, self.line.has_type3) = (of.file_font, of.has_type3);
+        (self.line.file_font, self.line.has_type3, self.line.type3_painted) = (of.file_font, of.has_type3, of.type3_painted);
         self.line.over_from = Some(self.from);
         self.line.drawn_to = self.line.drawn_end();
         self.line
@@ -918,7 +918,8 @@ pub(crate) struct LineFacts {
     pub undrawn_ink: Vec<Rect>,
     /// [`TextLine::ink_areas`].
     pub ink_areas: Vec<OutlineArea>,
-    /// [`TextLine::has_type3`]. What such glyphs draw is not in [`ink`](Self::ink).
+    /// Whether it holds painted glyphs of a Type 3 font ([`TextLine::type3_painted`]). What such glyphs draw is
+    /// not in [`ink`](Self::ink).
     pub has_type3: bool,
     /// Horizontal point type: it ended in a space (as a line an editor wrapped in a frame does), or
     /// it [runs on](Self::runs_on).
@@ -2760,7 +2761,7 @@ impl TextLine {
         self.flush_stroke();
         let ink_turned = self.turned_ink().to_vec();
         let (ink, ink_areas) = (std::mem::take(&mut self.ink), std::mem::take(&mut self.ink_areas));
-        let mut facts = LineFacts { ink, ink_turned, ink_areas, has_type3: self.has_type3, ..LineFacts::default() };
+        let mut facts = LineFacts { ink, ink_turned, ink_areas, has_type3: self.type3_painted, ..LineFacts::default() };
         // Turned along a curve: type on a path through the glyphs.
         let path = if self.curved() { self.baseline_path() } else { None };
         let actual_advance = if path.is_none() && self.upright.is_none() { self.apply_actual_starts() } else { 0.0 };
@@ -4510,17 +4511,20 @@ mod tests {
         assert_eq!(finish(true), finish(false));
     }
 
-    /// Outlines draw all of a line's text unless a glyph of it is of a Type 3 font, which has none.
+    /// Outlines draw all of a line's text unless a glyph of it is of a Type 3 font, which has none. The
+    /// finished line tells of a painted one only, as an invisible one draws nothing.
     #[test]
     fn a_type3_glyph_leaves_the_ink_of_a_line_unknown() {
         let at = Placement { origin: Point::new(100.0, 100.0), dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 };
         let (look, _) = filled_and_stroke();
-        let mut line = TextLine::new(at, 1.0);
-        assert!(line.push_upright(&look, at, 1.0, Upright { top: Point::new(100.0, 82.0) }, "a"));
-        assert!(line.outlines_draw_text());
-        line.has_type3 = true;
-        assert!(!line.outlines_draw_text());
-        assert!(line.finish().is_some_and(|(_, _, facts)| facts.has_type3), "the finished line tells it");
+        for painted in [true, false] {
+            let mut line = TextLine::new(at, 1.0);
+            assert!(line.push_upright(&look, at, 1.0, Upright { top: Point::new(100.0, 82.0) }, "a"));
+            assert!(line.outlines_draw_text());
+            line.note_type3(None, painted);
+            assert!(!line.outlines_draw_text(), "painted: {painted}");
+            assert_eq!(line.finish().map(|(_, _, facts)| facts.has_type3), Some(painted), "the finished line tells it");
+        }
     }
 
     /// Type of its own stroked in a column after a span whose see-through stroke it may touch is a
