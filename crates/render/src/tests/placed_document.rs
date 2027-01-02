@@ -5955,4 +5955,8 @@ fn nested_placement_refusal_marks_the_canvas_frame_as_view_sized() {
     placed_document::PLACEMENT_LIMIT.set(limit);
     assert!(placed_document::refused_placed_expansions() > before);
     assert!(r.stats.view_sized > 0, "a refused frame cannot be reused for newly visible strips");
+    assert_eq!(r.stats.placement_refusals, placed_document::refused_placed_expansions() - before);
+    assert!(r.stats.view_sized_bounds().is_none());
+    r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert_eq!(r.stats.placement_refusals, 0, "a later frame with enough allowance resets the count");
 }

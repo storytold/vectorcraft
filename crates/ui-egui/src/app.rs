@@ -134,6 +134,7 @@ impl VectorcraftApp {
             host,
             canvas: Box::new(CanvasCache {
                 contour_fallback: false,
+                placement_refusal: false,
                 contour_reduced: false,
                 renderer: vectorcraft_render::Renderer::new(),
                 texture: None,

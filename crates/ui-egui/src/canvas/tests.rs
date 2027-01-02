@@ -2118,6 +2118,7 @@ fn cached_frames_keep_their_scale() {
                 deferred: false,
                 no_inks: false,
                 contour_fallback: false,
+                placement_refusal: false,
                 contour_reduced: false,
             })
             .unwrap();
@@ -2273,6 +2274,7 @@ fn a_pan_fills_the_area() {
             deferred: false,
             no_inks: false,
             contour_fallback: false,
+            placement_refusal: false,
             contour_reduced: false,
         })
         .unwrap();
@@ -2333,6 +2335,7 @@ fn a_pan_fills_the_area() {
             deferred: false,
             no_inks: false,
             contour_fallback: false,
+            placement_refusal: false,
             contour_reduced: false,
         })
         .unwrap();
@@ -2352,6 +2355,7 @@ fn a_pan_fills_the_area() {
             deferred: false,
             no_inks: false,
             contour_fallback: false,
+            placement_refusal: false,
             contour_reduced: false,
         })
         .unwrap();
@@ -4091,6 +4095,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             deferred: false,
             no_inks: false,
             contour_fallback: false,
+            placement_refusal: false,
             contour_reduced: false,
         })
         .unwrap();
@@ -4119,6 +4124,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             deferred: false,
             no_inks: false,
             contour_fallback: false,
+            placement_refusal: false,
             contour_reduced: false,
         })
         .unwrap();
@@ -4146,6 +4152,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             deferred: false,
             no_inks: false,
             contour_fallback: false,
+            placement_refusal: false,
             contour_reduced: false,
         })
         .unwrap();
@@ -4173,6 +4180,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             deferred: false,
             no_inks: false,
             contour_fallback: false,
+            placement_refusal: false,
             contour_reduced: false,
         })
         .unwrap();
@@ -4246,6 +4254,7 @@ fn finished(job: &crate::render_worker::Job) -> crate::render_worker::Done {
         deferred: false,
         no_inks: false,
         contour_fallback: false,
+        placement_refusal: false,
         contour_reduced: false,
     }
 }
@@ -4352,6 +4361,7 @@ fn wheel_steps_of_part_of_a_pixel(rulers: bool, scaling: f64) {
                 deferred,
                 no_inks: frame.no_inks,
                 contour_fallback: frame.contour_fallback,
+                placement_refusal: frame.placement_refusal,
                 contour_reduced: frame.contour_reduced,
             })
             .unwrap();
@@ -5096,6 +5106,36 @@ fn the_canvas_reports_a_reduced_contour_gradient() {
     assert_eq!(flags, [Some(false), Some(false)], "a document without a frame yet");
 }
 
+#[test]
+fn the_canvas_reports_nested_placement_refusal_once_until_it_clears() {
+    keeping_color_settings(|| {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        app.canvas.worker_started = true;
+        let (worker, jobs, _done) = crate::render_worker::Worker::test_channel();
+        app.canvas.worker = Some(worker);
+        let ctx = crate::testing::ui_context();
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+        ctx.run_ui(raw, |ui| show(&mut app, ui)).textures_delta.clear();
+        let job = jobs.try_recv().expect("the first frame");
+        let mut shown = |refused| {
+            let mut done = finished(&job);
+            done.placement_refusal = refused;
+            done.view_sized = refused;
+            app.ui.status.clear();
+            let doc = done.key.doc;
+            super::raster::show_worker_frame(&mut app, &ctx, done, doc);
+            (app.ui.status.clone(), app.canvas.placement_refusal)
+        };
+        let warning = "The canvas reached its drawing limit for nested placed documents. Some show previews or are missing.".to_owned();
+        assert_eq!(shown(false), (String::new(), false));
+        assert_eq!(shown(true), (warning.clone(), true));
+        assert_eq!(shown(true), (String::new(), true), "no repeated status on redraw");
+        assert_eq!(shown(false), (String::new(), false));
+        assert_eq!(shown(true), (warning, true), "a new refusal after a complete frame is reported");
+    });
+}
+
 /// The whole frames and the layers of moved objects [`render_job`] renders for `job`, a frame of a
 /// drag of `ids`, whether the frame counts as copied, and how far its pixels are from a fresh
 /// render of the job, at most: first those the moved objects leave clear or cover with opaque art,
@@ -5639,6 +5679,7 @@ fn a_pan_after_the_settling_frame() {
             deferred: f.deferred,
             no_inks: f.no_inks,
             contour_fallback: f.contour_fallback,
+            placement_refusal: f.placement_refusal,
             contour_reduced: f.contour_reduced,
         };
         done_tx.send(done).unwrap();
@@ -6781,6 +6822,7 @@ fn a_frame_that_left_stacks_renders_again() {
         deferred: f.deferred,
         no_inks: f.no_inks,
         contour_fallback: f.contour_fallback,
+        placement_refusal: f.placement_refusal,
         contour_reduced: f.contour_reduced,
     };
     done_tx.send(done).unwrap();

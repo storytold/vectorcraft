@@ -417,6 +417,7 @@ impl Renderer {
         patch: Option<&std::cell::Cell<bool>>,
     ) -> Rendered<P> {
         let start = now();
+        let placement_before = crate::placed_document::refused_placed_expansions();
         let _reads = crate::placed_document::CanvasReads::of(opts);
         let drawn = open_fills_hidden(doc);
         let doc = drawn.as_deref().unwrap_or(doc);
@@ -454,6 +455,7 @@ impl Renderer {
                 #[cfg(test)]
                 group::FINISHED.with(|p| p.set(pixels.bytes_mut().as_ptr() as usize));
                 drop(big);
+                self.finish_placement_stats(placement_before);
                 self.stats.micros = now().saturating_sub(start);
                 return Rendered { width: w, height: h, pixels };
             }
@@ -546,6 +548,7 @@ impl Renderer {
             };
             self.end_frame();
             self.stats.symbol_art = symbols.art_measured();
+            self.finish_placement_stats(placement_before);
             self.stats.micros = now().saturating_sub(start);
             return Rendered { width: w as u32, height: h as u32, pixels };
         }
@@ -664,8 +667,19 @@ impl Renderer {
         }
         self.end_frame();
         self.stats.symbol_art = symbols.art_measured();
+        self.finish_placement_stats(placement_before);
         self.stats.micros = now().saturating_sub(start);
         Rendered { width: w as u32, height: h as u32, pixels }
+    }
+
+    /// Count refusals that survived the render's speculative work, including
+    /// nested renderers (pattern tiles and visibility passes). A frame that
+    /// refused a placement cannot supply pixels for a partial redraw.
+    fn finish_placement_stats(&mut self, before: u64) {
+        self.stats.placement_refusals = crate::placed_document::refused_placed_expansions().wrapping_sub(before);
+        if self.stats.placement_refusals > 0 {
+            self.stats.view_sized = self.stats.view_sized.max(1);
+        }
     }
 
     /// In both visibility passes the ordinary artwork is identical. Their difference

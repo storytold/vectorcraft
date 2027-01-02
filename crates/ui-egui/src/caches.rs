@@ -94,6 +94,8 @@ impl HoverOutlineCache {
 pub struct CanvasCache {
     /// A contour drawn with its first stop in the most recent full canvas frame.
     pub(crate) contour_fallback: bool,
+    /// A nested placement refused by the drawing allowance in the shown frame.
+    pub(crate) placement_refusal: bool,
     /// A contour gradient drawn at a lower resolution than the view's
     /// ([`vectorcraft_render::FrameStats::contour_reduced`]) in the most recent full canvas frame that
     /// was not a frame of an interaction, or in one since.

@@ -85,9 +85,9 @@ fn observe<T>(areas: Vec<Rect>, document_space: bool, draw: impl FnOnce() -> T) 
         definitions: HashMap::new(),
     })));
     let result = draw();
-    let refusals = OBSERVED.with_borrow(|observed| {
-        let o = observed.as_ref().expect("installed observation");
-        RegionRefusals { direct: o.first_hit.is_some(), definitions: o.definitions.keys().cloned().collect() }
+    let refusals = OBSERVED.with_borrow(|observed| RegionRefusals {
+        direct: observed.as_ref().is_some_and(|o| o.first_hit.is_some()),
+        definitions: observed.as_ref().map(|o| o.definitions.keys().cloned().collect()).unwrap_or_default(),
     });
     (result, refusals)
 }

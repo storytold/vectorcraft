@@ -3342,3 +3342,51 @@ fn vector_exports_scope_nested_placement_refusals_to_translated_definitions() {
         }
     }
 }
+
+/// Both legacy AI's expanded artwork and the separate AI editing copy can
+/// rasterize a shadowed group; saving must report its refused placements even
+/// when no PDF-compatible page draws anything.
+#[test]
+fn ai_saves_report_nested_placement_refusals_in_legacy_and_editing_art() {
+    let dir = Folder::new("nested-placement-ai-save");
+    let mut host = nested_placements_on_second_artboard(&dir);
+    let warning = crate::cmd::rasterfx::NESTED_PLACEMENT_LIMIT;
+    for (kind, options) in [
+        ("legacy", json!({"format": "ai", "aiVersion": "7", "range": "2"})),
+        ("editing-only", json!({"format": "ai", "pdfCompatible": false, "editingData": true})),
+    ] {
+        let before = vectorcraft_render::refused_placed_expansions();
+        let result = host.execute("file.saveCopy", &options).unwrap();
+        assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "{kind} editing artwork reached the drawing limit");
+        let bytes = decode(&result);
+        assert!(!bytes.is_empty(), "{kind} saved editable artwork");
+        let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+        assert_eq!(count, 1, "{kind} save reports the drawing-limit warning exactly once: {}", result["warnings"]);
+    }
+}
+
+/// A halftone sampled after exhausting the frame's placement allowance must
+/// not be cached without its warning for the next export.
+#[test]
+fn vector_halftone_warns_about_refused_placements_on_every_export() {
+    use std::sync::Arc;
+    use vectorcraft_render::effects::{addons::halftone::HALFTONE, new_effect};
+
+    let dir = Folder::new("nested-placement-halftone-export");
+    let mut host = nested_placements_on_second_artboard(&dir);
+    {
+        let d = Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+        let id = d.layers[0].children().unwrap()[1].id;
+        let group = d.node_mut(id).unwrap();
+        group.appearance.effects = vec![new_effect(HALFTONE, &json!({"frequency": 6, "clip": false})).unwrap()];
+    }
+    let warning = crate::cmd::rasterfx::NESTED_PLACEMENT_LIMIT;
+    for attempt in 1..=2 {
+        let before = vectorcraft_render::refused_placed_expansions();
+        let result = host.execute("document.export", &json!({"format": "png", "artboard": 1, "ppi": 72})).unwrap();
+        assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "export {attempt} reaches the placement limit while sampling its dots");
+        assert!(!decode(&result).is_empty());
+        let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+        assert_eq!(count, 1, "export {attempt} must report the refusal once: {}", result["warnings"]);
+    }
+}

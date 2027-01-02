@@ -405,9 +405,11 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     // Sampling draws other objects that may have the effect: not inside `with_cache`.
     let warnings = crate::paint::DrawMark::now();
     let previews = crate::placed_document::stand_ins();
+    let refused = crate::placed_document::refused_placed_expansions();
     let ((art, fallback), nesting) = with_nesting(|| with_lobe_fallback(|| make(doc, n, &ht, draft)));
-    if crate::placed_document::stand_ins() != previews {
-        // Sampled from the preview of a file that is being read: made again once it is.
+    if crate::placed_document::stand_ins() != previews || crate::placed_document::refused_placed_expansions() != refused {
+        // A preview of a file being read or a frame-dependent placement refusal cannot
+        // stand for a later sampling pass with the complete art.
         return art;
     }
     let warnings = warnings.warnings();

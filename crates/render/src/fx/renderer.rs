@@ -1808,6 +1808,7 @@ impl Renderer {
             (m.1, m.2, m.3)
         });
         let previews = crate::placed_document::stand_ins();
+        let refused = crate::placed_document::refused_placed_expansions();
         let (art, warnings) = match measured {
             Some((art, was, warnings)) => {
                 let now = match &found {
@@ -1823,8 +1824,13 @@ impl Renderer {
             }
             None => FxArtWarnings::capture(|| self.make_fx_art(symbols, a, found.is_none())),
         };
-        // Art sampled from the preview of a file that is being read is made again once it is.
-        if cache && !effects::render_allowance::refused() && crate::placed_document::stand_ins() == previews {
+        // Art sampled from a pending preview or a frame-dependent placement refusal
+        // must not replace the complete art in later draws.
+        if cache
+            && !effects::render_allowance::refused()
+            && crate::placed_document::stand_ins() == previews
+            && crate::placed_document::refused_placed_expansions() == refused
+        {
             let bytes = crate::lru::node_bytes(&art);
             self.fx_arts.insert(key, (a.clone(), art.clone(), found, warnings), bytes, self.stamp);
         }
@@ -1856,6 +1862,7 @@ impl Renderer {
             return art.clone();
         }
         let previews = crate::placed_document::stand_ins();
+        let refused = crate::placed_document::refused_placed_expansions();
         let (art, warnings) = FxArtWarnings::capture(|| self.make_fx_art(symbols, a, now.is_none()));
         // Art held for an object before (made from what it read then) gives way.
         if let Some(old) = self.measured.remove(&key) {
@@ -1863,10 +1870,11 @@ impl Renderer {
         }
         let bytes = crate::lru::node_bytes(&art);
         // Within a budget: past it, what is measured is made again to draw it. So is art sampled from
-        // the preview of a file that is being read.
+        // the preview of a file that is being read or made with a placement refusal.
         if self.measured_bytes + bytes <= self.measured_budget
             && !effects::render_allowance::refused()
             && crate::placed_document::stand_ins() == previews
+            && crate::placed_document::refused_placed_expansions() == refused
         {
             self.measured_bytes += bytes;
             self.measured.insert(key, (a.clone(), art.clone(), now, warnings));

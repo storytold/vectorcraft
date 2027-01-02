@@ -417,6 +417,9 @@ pub struct FrameStats {
     /// allowance. A part of the frame rendered on its own can draw that art
     /// with other pixels than the whole frame does.
     pub view_sized: usize,
+    /// Nested placement draws refused by the frame's allowance. Repeated
+    /// ink or coverage passes can count the same placement again.
+    pub placement_refusals: u64,
     bounded_view_sized: usize,
     view_sized_bounds: Option<Rect>,
     /// The worker threads the frame's rasterizer was made with; 0 when the calling thread rasterized it.
@@ -447,7 +450,7 @@ impl FrameStats {
     /// A conservative enclosure in the frame's output pixels, when every view-sized operation has
     /// a known bound. `None` leaves the choice to render the whole frame.
     pub fn view_sized_bounds(&self) -> Option<Rect> {
-        self.view_sized_bounds.filter(|_| self.bounded_view_sized == self.view_sized)
+        self.view_sized_bounds.filter(|_| self.placement_refusals == 0 && self.bounded_view_sized == self.view_sized)
     }
 }
 
