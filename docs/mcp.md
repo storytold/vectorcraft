@@ -24435,7 +24435,8 @@ Table cells are separated by tabs and each row is a paragraph; hidden text, dele
 are left out. Of cells merged into one, only the first gives its text: one that `\clmrg` merges into the cell to its left
 adds no tab, and one that `\clvmrg` merges into the set above it is blank. Its edges must be within 3 twips of the
 first cell in that set. A cell deleted with Track Changes gives no text, and one that `\cldel` deletes adds no tab. When
-only the mark that ends a cell is deleted (`\deleted`), the cell's other text stays and joins the text of the next cell.
+only the mark that ends a cell is deleted (`\deleted`), the text that the cell would otherwise give stays and joins the
+text of the next cell.
 When a deleted cell is the first
 of the merged cells, the next one in its row gives its own text, as in a Word document (below). What a merged cell
 holds is left out without a warning, its notes included, and neither its paragraphs count in lists nor its notes in the
@@ -28957,9 +28958,9 @@ is selected, and records no undo step.
 
 When text flows from one frame into another, its patterns and placed gradients stay where they are on the page, also
 when the frames are turned differently. Releasing a frame and breaking a thread keep the story's ruby. They also leave
-the story in the fonts its file carries when one copy of each font there has all the glyphs that the joined text needs.
-When none has, the frame keeps no copy of that font, and the installed font draws the text, or a substitute when the
-font is not installed.
+the story in the fonts its file carries when one copy of each font there has all the glyphs that the joined text needs,
+and when, for a font that is not installed, all frames with type in it use the same copy. Otherwise the installed font
+draws the text, or a substitute when the font is not installed.
 
 In every thread, a paragraph that continues from one frame into the next has its first line, first-line indent and
 bullet or number in the frame where it starts. In the next frame its first line starts where its wrapped lines start,
@@ -29149,8 +29150,8 @@ whole, turned or within 0.03 too, is never cut. The shape stays an outline when:
   more than one object;
 - its letters overlap deeply or lean over each other;
 - it is turned by more than about 6 degrees from level, a quarter turn and a half turn, and straight edges of one
-  direction (or square to it) are less than half the length of its straight edges. Without such a direction, Retype tries
-  only the quarter turns and the half turn.
+  direction (or square to it) are less than half the length of its straight edges. Without such a direction, Retype reads
+  the shape as it lies and then tries only the quarter turns and the half turn.
 
 When a united shape needs to paint as one object, its letters start a line of their own so neighboring shapes can convert separately.
 When `tolerance` is omitted, united letters also have lines of their own, so their wider tolerance leaves the size and angle
@@ -31147,9 +31148,10 @@ ground and lettering on a plate with transparent surroundings are read too. So i
 light one in the same area, when each holds two or more letters of the other tone. Free-standing letters beside such a
 plate, in the tone of the letters on it, are read with them. When a letter or a mark in the area has both tones along its
 transparent surroundings, as a letter in two colors does, all opaque pixels in the area count as one ink instead, unless
-there are plates of both tones. This takes dark pixels to be 10% to 90% of the opaque pixels beside transparent ones in the
-area. Outside that range, the tone that nearly all of those pixels have is the ground of a plate, or the other tone is
-when the first is only a rim around it. A mark less than 6 pixels both wide and high does not count for this. A straight letter in the other ink, such as an I, is read when the letters near it, also
+there are plates of both tones. This applies when more than half of the area's edge is transparent and dark pixels are more
+than 10% and less than 90% of the opaque pixels beside transparent ones in the area. With 10% or less, or 90% or more,
+the tone that nearly all of those pixels have is the ground of a plate, or the other tone is when the first is only a
+rim around it. A mark less than 6 pixels both wide and high does not count for this. A straight letter in the other ink, such as an I, is read when the letters near it, also
 those outside the area in the part of the image traced around it, show that it is lettering. The letters in the area are
 kept before those around it when there are more than the limit on shapes allows, and `truncated` is also true when only
 letters around the area are dropped, because a straight letter may then stay unread. A part of more than 67,108,864 pixels is scaled
