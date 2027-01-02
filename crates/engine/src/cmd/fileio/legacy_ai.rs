@@ -235,7 +235,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
     let mut contours = contour_counts();
     let mut uncut = None;
     let mut fonts = BTreeSet::new();
-    let drawn = super::save::DrawnBoxes::of(doc);
+    let drawn = super::save::DrawnBoxes::of_full(doc, base);
     for b in boards {
         let uncut_before = uncut_strokes();
         let board_left_out = LeftOut::so_far();

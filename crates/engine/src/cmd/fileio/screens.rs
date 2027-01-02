@@ -1853,12 +1853,18 @@ fn names_scripts(item: &Item, r: &Row, single: Option<&[usize]>) -> bool {
 /// ([`names_scripts`]): Full Document's PDF of every artboard, the item's artboard alone for a
 /// native, `.ai` or EPS row ([`board_document`]), else the item's document. `ungrown`: the document
 /// with its artboards as they are, which a PDF row writes, when Include Bleed grew them by the
-/// document's bleed.
-fn carried_document<'a>(item: &'a Item, r: &Row, single: Option<&[usize]>, ungrown: Option<&'a Document>) -> std::borrow::Cow<'a, Document> {
+/// document's bleed. `base`: as for [`board_document`].
+fn carried_document<'a>(
+    item: &'a Item,
+    r: &Row,
+    single: Option<&[usize]>,
+    ungrown: Option<&'a Document>,
+    base: crate::cmd::links::LinkBase<'_>,
+) -> std::borrow::Cow<'a, Document> {
     match (&item.every_artboard, r.format.id, single) {
         (_, "pdf", _) if let Some(doc) = ungrown => std::borrow::Cow::Borrowed(doc),
         (Some(all), "pdf", None) => std::borrow::Cow::Borrowed(&**all),
-        _ if r.whole_document() && item.artboard.is_some() => std::borrow::Cow::Owned(board_document(item, ungrown.is_some())),
+        _ if r.whole_document() && item.artboard.is_some() => std::borrow::Cow::Owned(board_document(item, ungrown.is_some(), base)),
         _ => std::borrow::Cow::Borrowed(&*item.doc),
     }
 }
@@ -1869,7 +1875,8 @@ fn carried_document<'a>(item: &'a Item, r: &Row, single: Option<&[usize]>, ungro
 /// is written with a bleed of 0: opened again, its pages are not grown by the bleed a second time.
 /// An asset, a layer, a selection or Full Document keeps all the art it holds, its template
 /// sublayers included; with Use Artboard Size only the art on the artboard. The writer of a legacy `.ai` file leaves out what is off the page.
-fn board_document(item: &Item, grown: bool) -> Document {
+/// The files of the placed documents that are measured for that are looked for from `base`.
+fn board_document(item: &Item, grown: bool, base: crate::cmd::links::LinkBase<'_>) -> Document {
     let mut d = single_artboard(&item.doc, item.region, &item.name);
     if let (Some(a), Some(from)) = (d.artboards.first_mut(), item.doc.artboards.get(item.artboard.unwrap_or(0))) {
         a.color = from.color;
@@ -1878,7 +1885,7 @@ fn board_document(item: &Item, grown: bool) -> Document {
         (d.last_view, d.layers_open) = (None, None);
     }
     if item.on_artboard() {
-        super::save::keep_art_on(&mut d, item.region, item.drawn.get_or_init(|| super::save::DrawnBoxes::of(&item.doc)));
+        super::save::keep_art_on(&mut d, item.region, item.drawn.get_or_init(|| super::save::DrawnBoxes::of_full(&item.doc, base)));
     }
     if grown && item.every_artboard.is_none() {
         d.setup.bleed = [0.0; 4];
@@ -1996,7 +2003,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
             for (_, item) in carried.filter(|(_, i)| names_scripts(i, r, single.as_deref())) {
                 let all = item.every_artboard.is_some() && r.format.id == "pdf" && single.is_none();
                 let board = item.artboard.filter(|_| !all && r.whole_document());
-                let doc = || carried_document(item, r, single.as_deref(), ungrown.as_deref());
+                let doc = || carried_document(item, r, single.as_deref(), ungrown.as_deref(), base);
                 // Formats that hold the art of placed documents hold it differently.
                 if looked.insert((Arc::as_ptr(&item.doc) as usize, all, board, copied.then_some(id)))
                     && super::access::carried_names_hidden_file(id, copied, &doc(), base)
@@ -2459,7 +2466,7 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
                 let b = item.artboard.unwrap_or(0);
                 let d = board_docs
                     .entry((Arc::as_ptr(&item.doc) as usize, b))
-                    .or_insert_with(|| Arc::new(board_document(item, pdf_doc.is_some())))
+                    .or_insert_with(|| Arc::new(board_document(item, pdf_doc.is_some(), base)))
                     .clone();
                 let d = item.alone.then(|| super::export::for_format(C, r.format, &r.options, &d)).flatten().map_or(d, Arc::new);
                 let mut options = r.options_for(item.region, None)?;

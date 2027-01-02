@@ -2705,6 +2705,55 @@ fn vector_exports_draw_a_reshaped_placed_file_with_its_own_brushes() {
     }
 }
 
+/// A file with a 20 pt square that an effect of its layer moves 100 pt right.
+fn moved_square() -> Vec<u8> {
+    let mut d = Document::new(100.0, 100.0);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(40.0, 40.0, 60.0, 60.0)), look([0; 3]));
+    d.insert(Some(d.layers[0].id), 0, square).unwrap();
+    let moved = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 100}), visible: true };
+    std::sync::Arc::make_mut(&mut d.layers[0]).appearance.effects.push(moved);
+    vectorcraft_format::save_file(&d)
+}
+
+/// The file of an artboard holds a placed file whose effect moves its art onto that artboard, also when
+/// nothing has read the placed file since the document was opened. Its box is off the artboard.
+#[test]
+fn artboard_files_hold_art_moved_out_of_a_placed_file_that_was_not_read() {
+    let dir = Folder::new("placed-moved-unread");
+    let (src, saved, out) = (dir.file("moved.vectorcraft"), dir.file("parent.vectorcraft"), dir.file("out.vectorcraft"));
+    let bytes = moved_square();
+    for format in ["vectorcraft", "ai"] {
+        write(&src, &bytes);
+        let mut s = session();
+        let r = s.execute("file.place", &json!({"path": src, "at": [-50, 150], "crop": "bounding"})).unwrap();
+        let id = NodeId(r["ids"][0].as_u64().unwrap());
+        assert!(bounds(&s, id).x1 < 0.0);
+        save(&mut s, &saved);
+        // The file is away while the document opens, so nothing has read it.
+        std::fs::remove_file(&src).unwrap();
+        open(&mut s, &saved);
+        assert!(s.doc().unwrap().doc.images[&placed(&s, id).key].is_proxy());
+        write(&src, &bytes);
+
+        if format == "ai" {
+            let ink = exported_ink(&mut s, "ai", json!({"aiVersion": "7"}));
+            assert!((ink.width() / ink.height() - 1.0).abs() < 0.2, "the square: {ink:?}");
+            continue;
+        }
+        let params = json!({"path": out, "separateArtboards": true, "preview": false, "pdfCompatible": false});
+        s.execute("file.saveCopy", &params).unwrap();
+        let mut files = std::fs::read_dir(std::path::Path::new(&out).parent().unwrap()).unwrap().map(|entry| entry.unwrap().path());
+        let board = files.find(|path| path.file_name().unwrap().to_string_lossy().starts_with("out-")).expect("a file of the artboard");
+        let mut opened = session();
+        open(&mut opened, &board.to_string_lossy());
+        let mut found = false;
+        for layer in &opened.doc().unwrap().doc.layers {
+            layer.walk(&mut |n| found |= matches!(n.kind, NodeKind::PlacedDocument(_)));
+        }
+        assert!(found, "the artboard's file has the placed file");
+    }
+}
+
 /// Every vector format draws what an effect in a placed file moves out of the box that the file is placed
 /// by. That box is off the artboard. The effect moves the 20 pt square in it 100 pt right, onto the
 /// artboard, where it is 100 pt left of an equal square of the document.
@@ -2712,12 +2761,7 @@ fn vector_exports_draw_a_reshaped_placed_file_with_its_own_brushes() {
 fn vector_exports_draw_what_an_effect_moves_out_of_a_placed_file() {
     let dir = Folder::new("placed-moved-exports");
     let src = dir.file("moved.vectorcraft");
-    let mut d = Document::new(100.0, 100.0);
-    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(40.0, 40.0, 60.0, 60.0)), look([0; 3]));
-    d.insert(Some(d.layers[0].id), 0, square).unwrap();
-    let moved = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 100}), visible: true };
-    std::sync::Arc::make_mut(&mut d.layers[0]).appearance.effects.push(moved);
-    write(&src, &vectorcraft_format::save_file(&d));
+    write(&src, &moved_square());
 
     let mut wrong = vec![];
     for in_symbol in [false, true] {
