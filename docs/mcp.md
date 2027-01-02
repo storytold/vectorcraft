@@ -16263,7 +16263,8 @@ of two or more keys can show in its steps counts as one that draws. So does one 
 also where the export leaves the graphic out, as HP-GL does in type without geometry effects and PDF does for graphics
 more than four deep in one another. The Repeaters in a pattern tile of the placed art, and those of a file that has them
 only in opacity masks, count after those in the layers of the document. An export that leaves the
-mask or tile out does not write the Repeater and gives no warning about it.
+mask or tile out does not write the Repeater and gives no warning about it. The editing data of an `.ai` file or an editable
+EPS holds a Repeater in an opacity mask of the placed art undistorted, with the warning, even when it fits.
 Exports apply the geometry effects and color adjustments in the art of a linked placed document at the size of the file,
 and then scale and turn the result with the placed document. An HP-GL plot applies them to the placed art instead, except
 those of a file with a distorted Repeater. They count toward the same limits as those of the document. When the placed
@@ -26185,8 +26186,8 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
 
 - `separateArtboards: true` also writes each artboard of `range` (`"1-3, 5"`, default `"all"`) to
   `<name>-<artboard>.<ext>` beside the file: that artboard and the art touching it, also where geometry effects such as
-  Transform draw it. A layer whose own geometry effects draw on the artboard is kept whole. A frame of a threaded
-  story whose other frames are on other artboards is kept as other type is, with the text it shows.
+  Transform draw it and where a linked placed document draws past its box. A layer whose own geometry effects draw on the
+  artboard is kept whole. A frame of a threaded story whose other frames are on other artboards is kept as other type is, with the text it shows.
   The result's `files` lists every file written, the master file first (without a path: `files: [{name, dataBase64}]`).
   3 artboards give 4 files.
   `warnings` includes those that only the artboards' files give, naming up to three artboards

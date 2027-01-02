@@ -147,6 +147,52 @@ fn a_corner_on_an_edge_marks_that_edge() {
     }
 }
 
+/// A press on a corner that a shape selected whole shares with a shape that is not selected picks the corner in both
+/// and lets go of the rest of the selection. The pointer there marks the edge of another selected shape below the
+/// corner, which then stays and gets an anchor. With all three shapes selected, or with Shift, nothing is marked. A
+/// pointer that stays there searches for no shared points again.
+#[test]
+fn a_shared_corner_of_a_selected_shape_marks_the_edge_that_stays() {
+    let (mut d, rect) = doc_with_rect();
+    let layer = d.layers[0].id;
+    let corner = Point::new(200.0, 150.0);
+    let [line, twin] = [160.0, 120.0].map(|y| {
+        let id = d.alloc_id();
+        let path = PathData::single(craft_geom::SubPath::polyline(&[corner, Point::new(300.0, y)], false));
+        d.insert(Some(layer), 1, Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        id
+    });
+    let p = paint();
+    let edge = Rect::new(200.0, 100.0, 200.0, 200.0);
+    let shift = Mods { shift: true, ..Mods::default() };
+    for (what, selected, mods, parts, marked) in [
+        ("the line and the rectangle", vec![line, rect], Mods::default(), true, vec![edge]),
+        ("the line alone", vec![line], Mods::default(), true, vec![edge]),
+        ("all three", vec![line, twin, rect], Mods::default(), false, vec![]),
+        ("the line and the rectangle, with Shift", vec![line, rect], shift, true, vec![]),
+    ] {
+        let mut sel = Selection::default();
+        sel.set(selected);
+        let c = ToolContext { highlight_anchors: false, ..cx(&d, &sel, &p) };
+        let mut t = DirectSelectionTool::shared_points();
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, corner.x, corner.y).with_mods(mods));
+        let searched = shared::SEARCHES.get();
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, corner.x + 0.5, corner.y).with_mods(mods));
+        assert_eq!(shared::SEARCHES.get(), searched, "{what}: the pointer stays at the corner");
+        let lines = t.edge_hover.as_ref().map_or_else(Vec::new, |hover| hover.overlays(&c));
+        let boxes: Vec<Rect> = lines
+            .iter()
+            .filter_map(|o| if let Overlay::Path { path, .. } = o { Some(craft_geom::Shape::bounding_box(path)) } else { None })
+            .collect();
+        assert_eq!(boxes, marked, "{what}");
+        if !mods.shift {
+            let pressed = t.pointer(&c, &PointerEvent::new(PointerKind::Down, corner.x, corner.y));
+            let picks = pressed.iter().any(|a| matches!(a, Action::Exec(command, params) if command == "select.anchors" && params["mode"] == "set"));
+            assert_eq!(picks, parts, "the press with {what} selected: {pressed:?}");
+        }
+    }
+}
+
 /// The search for a handle's twins compares only what is near it: with many shapes, one walk of the document finds
 /// them and one the anchors on the edge that changes, and a drag that goes on searches no more.
 #[test]

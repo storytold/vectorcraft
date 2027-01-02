@@ -4585,52 +4585,57 @@ mod tests {
         assert_eq!(super::row_blend(&n), None);
     }
 
-    /// An export says that Repeaters are not distorted when baking took placed files into other art as
-    /// the files have them, which no writer sees. One such warning is enough.
+    /// An export tells what placed files lost when baking took them into other art as the files have them,
+    /// which no writer sees: the distortion of a Repeater, or else other effects. One such warning is enough.
     #[test]
     fn placed_files_taken_into_art_unbaked_are_reported_once() {
         use std::sync::Arc;
 
         use craft_geom::{Affine, Rect, shapes};
-        use vectorcraft_doc::{Appearance, Document, ImageBlob, LinkInfo, Node, NodeId, PlacedDocument};
-        use vectorcraft_render::effects::{GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, expand_live_deep};
+        use vectorcraft_doc::repeater::BoundaryDistortion;
+        use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, LinkInfo, Node, NodeId, PlacedDocument, RepeatKind, RepeatSpec};
+        use vectorcraft_render::effects::{ART_LEFT_OUT, GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, expand_live_deep};
 
         use super::{LeftOut, left_out_warnings};
 
-        let squares = |n| {
-            let square = Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
-            Node::group(NodeId(0), vec![square; n])
-        };
-        let p = PlacedDocument {
-            link: LinkInfo::new("squares.vectorcraft"),
-            key: "engine-baked-too-large".into(),
-            bounding: false,
-            page_box: Default::default(),
-            width: 100.0,
-            height: 100.0,
-            xf: Affine::IDENTITY,
-            placement: Default::default(),
-        };
-        let key = p.key.clone();
-        let blob = ImageBlob::new("application/json", vec![48]);
-        let read = (Document::new(100.0, 100.0), squares(1), Rect::new(0.0, 0.0, 100.0, 100.0));
-        vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), read);
-        let mut doc = Document::new(100.0, 100.0);
-        doc.images.insert(key.clone(), blob);
-        let placed = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
-        doc.insert(Some(doc.layers[0].id), 0, placed.clone()).unwrap();
-        let mut doc = doc.with_placed_art().into_owned();
-        doc.bake_placed_art(&key, squares(200));
+        let square = |side| Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art()));
+        let squares = |n| Node::group(NodeId(0), vec![square(10.0); n]);
+        let mut spec = RepeatSpec::repeater(vec![square(10.0)], square(30.0));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.distorted = true;
+        let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 20}), visible: true };
+        grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: vec![moved] }));
+        let repeater = Node::new(NodeId(0), NodeKind::Repeat(spec));
+        for (name, art, lost) in [("repeater", repeater, REPEATER_UNDISTORTED), ("squares", squares(1), ART_LEFT_OUT)] {
+            let p = PlacedDocument {
+                link: LinkInfo::new(format!("{name}.vectorcraft")),
+                key: format!("engine-baked-too-large-{name}"),
+                bounding: false,
+                page_box: Default::default(),
+                width: 100.0,
+                height: 100.0,
+                xf: Affine::IDENTITY,
+                placement: Default::default(),
+            };
+            let key = p.key.clone();
+            let blob = ImageBlob::new("application/json", vec![48]);
+            let read = (Document::new(100.0, 100.0), art, Rect::new(0.0, 0.0, 100.0, 100.0));
+            vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), read);
+            let mut doc = Document::new(100.0, 100.0);
+            doc.images.insert(key.clone(), blob);
+            let placed = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
+            doc.insert(Some(doc.layers[0].id), 0, placed.clone()).unwrap();
+            let mut doc = doc.with_placed_art().into_owned();
+            doc.bake_placed_art(&key, squares(200));
 
-        let before = LeftOut::so_far();
-        let expand = |room| vectorcraft_doc::live::with_generation_budget(room, || expand_live_deep(Some(&doc), &placed));
-        expand(1_000);
-        assert!(left_out_warnings(before, std::iter::empty()).is_empty(), "the baked art fits");
-        expand(150);
-        for (given, want) in
-            [(None, Some(REPEATER_UNDISTORTED)), (Some(GROUP_EFFECTS_LEFT_OUT), Some(REPEATER_UNDISTORTED)), (Some(REPEATER_UNDISTORTED), None)]
-        {
-            assert_eq!(left_out_warnings(before, given.into_iter()), Vec::from_iter(want), "after {given:?}");
+            let before = LeftOut::so_far();
+            let expand = |room| vectorcraft_doc::live::with_generation_budget(room, || expand_live_deep(Some(&doc), &placed));
+            expand(1_000);
+            assert!(left_out_warnings(before, std::iter::empty()).is_empty(), "{name}: the baked art fits");
+            expand(150);
+            for (given, want) in [(None, Some(lost)), (Some(GROUP_EFFECTS_LEFT_OUT), Some(lost)), (Some(lost), None)] {
+                assert_eq!(left_out_warnings(before, given.into_iter()), Vec::from_iter(want), "{name}, after {given:?}");
+            }
         }
     }
 

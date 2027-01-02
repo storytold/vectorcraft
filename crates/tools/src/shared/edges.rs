@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{AnchorRef, NodeId, SegmentRef};
 
 use super::{Boxes, PointIndex, SharedAnchors, anchors_with, applies, backward, held_ends, is_source, place_along, walk_sharing};
-use crate::direct::{Masks, anchor_picked, in_selection_all};
+use crate::direct::{Masks, in_selection_all, press_keeps_selection};
 use crate::{ToolContext, drawn};
 
 /// The largest distance from an edge at which a point counts as on it, in points of the document.
@@ -513,15 +513,15 @@ pub(super) fn beside_edit(cx: &ToolContext, edited: &SharedAnchors) -> Resting {
     search.resting(hosts)
 }
 
-/// The edges that a drag of anchor `anchor` of path `id`, and of those at its place, adds an anchor to. A press on a
-/// selected anchor keeps the selection, and what is selected moves with it: that gets no anchor.
+/// The edges that a drag of anchor `anchor` of path `id`, and of those at its place, adds an anchor to. Where the
+/// press keeps the selection ([`press_keeps_selection`]), what is selected moves with the anchor and gets none.
 pub(super) fn under_anchor(cx: &ToolContext, id: NodeId, anchor: AnchorRef) -> Vec<(NodeId, SegmentRef)> {
     let Some(at) = drawn::anchor(cx.doc, id, anchor.0, anchor.1).filter(|_| applies(cx, id)).map(|a| a.p) else { return vec![] };
     let mut moving = anchors_with(cx, id, anchor);
     moving.entry(id).or_default().insert(anchor);
     let tips = moving.iter().flat_map(|(id, set)| set.iter().map(|anchor| (at, Tip { id: *id, anchor: *anchor, select: false }))).collect();
     let mut whole = HashSet::new();
-    if anchor_picked(cx, id, anchor) {
+    if press_keeps_selection(cx, id, anchor, true) {
         whole = selected_whole(cx);
         super::join(&mut moving, &cx.selection.anchors);
     }

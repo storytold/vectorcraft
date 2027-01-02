@@ -7,7 +7,7 @@
 //! makes the file the document's own (path, format, options, saved state) for Save and Save As.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1059,12 +1059,24 @@ pub(super) fn artboard_doc(doc: &Document, i: usize, drawn: &DrawnBoxes) -> Docu
     d
 }
 
-/// Where a document's objects with geometry effects, and its layers with ones of their own, are
-/// drawn: measured once for all the artboards whose art [`keep_art_on`] keeps.
+/// Where a document's objects that can draw past their boxes ([`draws_elsewhere`]), and its layers with
+/// geometry effects of their own, are drawn: measured once for all the artboards whose art
+/// [`keep_art_on`] keeps.
 #[derive(Default)]
 pub(super) struct DrawnBoxes(HashMap<NodeId, Vec<craft_geom::Rect>>);
 
 impl DrawnBoxes {
+    /// [`Self::of`] `doc` with the files of its placed documents, looked for from `base`, as the files written
+    /// of it show them: with their own symbols and brushes. A document that is not read has only the box that it
+    /// is placed by.
+    pub(super) fn of_full(doc: &Document, base: LinkBase<'_>) -> Self {
+        use crate::cmd::place::document::{placed_links, with_placed_files};
+
+        let full = with_placed_files(doc, doc, &placed_links(doc), base);
+        let _reads = full.use_prepared_placed_reads();
+        Self::of(&vectorcraft_brush::with_placed_brushes(&full).with_placed_art())
+    }
+
     pub(super) fn of(doc: &Document) -> Self {
         let mut boxes = Self::default();
         // Measuring draws nothing in a file, so it leaves no warning about a stroke's outline.
@@ -1080,18 +1092,20 @@ impl DrawnBoxes {
 
     fn measure_layers(&mut self, doc: &Document) {
         let symbols = doc.symbol_boxes();
+        let with_files = symbols_with_files(doc);
         for layer in &doc.layers {
-            self.measure(layer, &symbols);
+            self.measure(layer, &symbols, &with_files);
         }
     }
 
-    fn measure(&mut self, n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) {
-        let moves = if n.is_layer() { has_own_geometry(n) } else { holds_geometry(n, symbols) };
+    /// `with_files`: [`symbols_with_files`].
+    fn measure(&mut self, n: &Node, symbols: &vectorcraft_doc::SymbolBoxes, with_files: &HashSet<&str>) {
+        let moves = if n.is_layer() { has_own_geometry(n) } else { draws_elsewhere(n, symbols, with_files) };
         if moves && let Some(b) = vectorcraft_render::effect_bounds(symbols, n) {
             self.0.entry(n.id).or_default().push(b);
         }
         for c in n.children().into_iter().flatten().filter(|_| n.is_layer()) {
-            self.measure(c, symbols);
+            self.measure(c, symbols, with_files);
         }
     }
 
@@ -1152,13 +1166,56 @@ fn has_own_geometry(n: &Node) -> bool {
     has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| i.visible() && has_geometry(i.effects()))
 }
 
-/// Whether `n` or an object in it has a geometry effect ([`has_own_geometry`]) or shows a symbol
-/// whose art has effects.
-fn holds_geometry(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> bool {
+/// Whether `n` or an object in it can draw past its box: with a geometry effect ([`has_own_geometry`]), as
+/// a symbol whose art has effects, or as a placed file, whose art can lie past the box that the file is
+/// placed by. So can a symbol in `with_files` ([`symbols_with_files`]).
+fn draws_elsewhere(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes, with_files: &HashSet<&str>) -> bool {
     use std::ops::ControlFlow::{Break, Continue};
 
     let in_symbol = |n: &Node| matches!(&n.kind, vectorcraft_doc::NodeKind::SymbolInstance { symbol, .. } if symbols.has_effects(symbol));
-    n.try_walk(&mut |n| if has_own_geometry(n) || in_symbol(n) { Break(()) } else { Continue(()) }).is_break()
+    n.try_walk(&mut |n| if has_own_geometry(n) || in_symbol(n) || shows_file(n, with_files) { Break(()) } else { Continue(()) }).is_break()
+}
+
+/// Whether `n` itself is a placed file or an instance of a symbol in `with_files`.
+fn shows_file(n: &Node, with_files: &HashSet<&str>) -> bool {
+    use vectorcraft_doc::NodeKind;
+
+    match &n.kind {
+        NodeKind::PlacedDocument(_) => true,
+        NodeKind::SymbolInstance { symbol, .. } => with_files.contains(symbol.as_str()),
+        _ => false,
+    }
+}
+
+/// The names of the symbols of `doc` whose art shows a placed file, also through the symbols in it.
+fn symbols_with_files(doc: &Document) -> HashSet<&str> {
+    use std::ops::ControlFlow::{Break, Continue};
+
+    use vectorcraft_doc::NodeKind;
+
+    // The symbols whose art has an instance of each symbol, and those found whose own are still to be looked at.
+    let mut users: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut next = vec![];
+    for s in &doc.symbols {
+        let holds = s.art.try_walk(&mut |n| {
+            match &n.kind {
+                NodeKind::PlacedDocument(_) => return Break(()),
+                NodeKind::SymbolInstance { symbol, .. } => users.entry(symbol).or_default().push(&s.name),
+                _ => {}
+            }
+            Continue(())
+        });
+        if holds.is_break() {
+            next.push(s.name.as_str());
+        }
+    }
+    let mut found = HashSet::new();
+    while let Some(name) = next.pop() {
+        if found.insert(name) {
+            next.extend(users.remove(name).into_iter().flatten());
+        }
+    }
+    found
 }
 
 /// `doc` with empty layers: the pages of a `.ai` file saved without PDF content.
@@ -1629,7 +1686,7 @@ impl SaveJob {
         let _layouts = vectorcraft_text::OutputLayouts::begin();
         let (encoded, fallback) = with_lobe_fallback(|| -> Result<Encoded> {
             let mut enc = self.encode_one(&self.doc)?;
-            let drawn = if self.boards.is_empty() { DrawnBoxes::default() } else { DrawnBoxes::of(&self.doc) };
+            let drawn = if self.boards.is_empty() { DrawnBoxes::default() } else { DrawnBoxes::of_full(&self.doc, self.link_paths.base()) };
             let (mut lost, mut settings) = (ArtboardNotes::default(), ArtboardNotes::default());
             for &b in &self.boards {
                 let one = self.encode_one(&artboard_doc(&self.doc, b, &drawn))?;

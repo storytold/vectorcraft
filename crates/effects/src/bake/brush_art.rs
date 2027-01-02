@@ -5,7 +5,7 @@
 //! turned or bent it: an Offset Path of 10 pt is 10 pt in a copy of any size. So a writer that draws brush
 //! art bakes the pieces of each stroke, not the art that the brush holds.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -15,8 +15,8 @@ use vectorcraft_brush::BrushLookup;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, MAX_COORD, Node, NodeKind, StrokeLayer, SymbolBoxes};
 
 use super::{
-    ArtAllowance, WrittenLayers, bake, bake_art_for_export_within, blend_steps_left_out, discarding_losses, drawn_symbols, graphics, item_effects,
-    keeping_spot_blends, needs_bake, raster_staging_losses,
+    ArtAllowance, EffectFiles, WrittenLayers, bake, bake_art_for_export_within, bends_before_effects, bends_file_effects, blend_steps_left_out,
+    discarding_losses, drawn_symbols, graphics, item_effects, keeping_spot_blends, needs_bake, raster_staging_losses,
 };
 
 /// Bakes the brush art of the strokes that a writer draws, one stroke after another. All of them share the
@@ -41,6 +41,9 @@ struct State {
     of: (Vec<Arc<Node>>, Vec<String>, Option<vectorcraft_doc::BrushPlate>),
     /// The symbols whose art needs baking, or shows one that does.
     symbols: HashSet<String>,
+    /// The placed files whose effects apply after an envelope in the symbols or in a piece bends them. Empty until
+    /// an envelope asks for them ([`Self::files_for`]).
+    files: OnceCell<Option<Arc<EffectFiles>>>,
     limits: Limits,
     /// The limits of the strokes that [`BrushArtBaker::reach`] and [`BrushArtBaker::reach_past_paths`] measure,
     /// which take nothing from `limits`.
@@ -240,6 +243,8 @@ impl BrushArtBaker {
         if !pieces.iter().any(may_need_baking) {
             return pieces;
         }
+        // The files of a bake around this one are not those of `doc`.
+        let _around = EffectFiles::enter_found(None);
         let mut state = self.state.borrow_mut();
         if let Some(old) = state.take_if(|state| !state.is_of(doc)) {
             let State { limits, reach_limits, note_limits, .. } = old;
@@ -255,6 +260,7 @@ impl BrushArtBaker {
         } else if takes != Takes::Nothing {
             state.limits.before.insert(stroke, rest);
         }
+        let _files = EffectFiles::enter_found(state.files_for(&pieces));
         let bake = |state: &mut State| {
             if pieces.iter().any(|piece| state.places_art(piece)) {
                 return state.bake_placing_symbols(pieces, self.clip_slices);
@@ -321,8 +327,14 @@ impl State {
                 }
             }
         }
+        // An envelope in a symbol can ask for the files, and its symbol then needs baking.
+        let around = EffectFiles::enter(&scratch, WRITTEN.masks, WRITTEN.masks);
+        let symbols = drawn_symbols(&scratch, WRITTEN);
+        let files = EffectFiles::entered().map_or_else(OnceCell::new, |found| OnceCell::from(Some(found)));
+        drop(around);
         Self {
-            symbols: drawn_symbols(&scratch, WRITTEN),
+            symbols,
+            files,
             of: (doc.symbols.iter().map(|s| s.art.clone()).collect(), doc.images.keys().cloned().collect(), doc.brush_plate.clone()),
             doc: scratch,
             limits: Limits::whole(),
@@ -338,12 +350,26 @@ impl State {
         arts.len() == doc.symbols.len() && arts.iter().zip(&doc.symbols).all(same) && images.iter().eq(doc.images.keys()) && *plate == doc.brush_plate
     }
 
-    /// Does `piece` show a symbol whose art needs baking, or have an opacity mask with such art? Only
+    /// The files for [`EffectFiles::enter_found`] while `pieces` are baked. The placed files are looked through
+    /// once, for the first piece with an envelope that asks for them.
+    fn files_for(&self, pieces: &[Node]) -> Option<Arc<EffectFiles>> {
+        if let Some(found) = self.files.get() {
+            return found.clone();
+        }
+        if !pieces.iter().any(|piece| any_with_masks(piece, &mut bends_before_effects)) {
+            return None;
+        }
+        self.files.get_or_init(|| EffectFiles::in_files(&self.doc, WRITTEN.masks, WRITTEN.masks).map(Arc::new)).clone()
+    }
+
+    /// Does `piece` show a symbol whose art needs baking, have an opacity mask with such art, or hold an envelope
+    /// that bends placed files before their effects, which can have such masks? Only
     /// [`super::bake_document_placing_symbols`] bakes those.
     fn places_art(&self, piece: &Node) -> bool {
         any_with_masks(piece, &mut |n| {
             matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.symbols.contains(symbol))
                 || n.extras().mask.as_ref().is_some_and(|mask| needs_bake(&mask.art))
+                || bends_file_effects(n)
         })
     }
 
@@ -427,9 +453,10 @@ pub(super) fn key(pieces: &[Node]) -> u64 {
     hash.finish()
 }
 
-/// Can `piece` need baking, as far as it tells without the symbols of the document?
+/// Can `piece` need baking, as far as it tells without the symbols and placed files of the document?
 fn may_need_baking(piece: &Node) -> bool {
-    needs_bake(piece) || any_with_masks(piece, &mut |n| matches!(n.kind, NodeKind::SymbolInstance { .. }) || n.extras().mask.is_some())
+    needs_bake(piece)
+        || any_with_masks(piece, &mut |n| matches!(n.kind, NodeKind::SymbolInstance { .. }) || n.extras().mask.is_some() || bends_before_effects(n))
 }
 
 /// Does the art of `brush` have a visible live effect, or a symbol instance or placed file, whose art can have
