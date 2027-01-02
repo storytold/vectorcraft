@@ -4,8 +4,8 @@
 use serde_json::Value;
 
 use super::{EngineError, FillEffects, NO_GRADIENT_FILLS, NOTHING_TO_EXPAND, Result, append_warning, with_dropped};
-use crate::TOO_DEEP;
 use crate::session::OUT_OF_RANGE;
+use crate::{DRAWN_TOO_DEEP, TOO_DEEP};
 
 /// Why each undone step of an Expand was undone, in the order of the steps.
 #[derive(Default)]
@@ -88,9 +88,9 @@ fn stops_command(error: &EngineError) -> bool {
     matches!(error, EngineError::Cancelled | EngineError::Busy | EngineError::PluginBusy)
 }
 
-/// Whether `error` refuses the document that an edit made: nested too deep, or past the canvas.
+/// Whether `error` refuses the document that an edit made: nested or drawn too deep, or past the canvas.
 fn refuses_result(error: &EngineError) -> bool {
-    matches!(error, EngineError::Other(message) if message == TOO_DEEP || message == OUT_OF_RANGE)
+    matches!(error, EngineError::Other(message) if [TOO_DEEP, DRAWN_TOO_DEEP, OUT_OF_RANGE].contains(&message.as_str()))
 }
 
 #[cfg(test)]
@@ -193,7 +193,8 @@ mod tests {
 
     #[test]
     fn only_a_refused_result_of_expand_appearance_is_noted() {
-        for (message, noted) in [(TOO_DEEP, true), (OUT_OF_RANGE, true), ("Expand Appearance: the selection has a basic appearance", false)] {
+        let basic = "Expand Appearance: the selection has a basic appearance";
+        for (message, noted) in [(TOO_DEEP, true), (DRAWN_TOO_DEEP, true), (OUT_OF_RANGE, true), (basic, false)] {
             let mut undone = Undone::default();
             undone.note_appearance(refusal(message)).unwrap();
             assert_eq!(reason(undone), noted.then(|| message.to_string()));

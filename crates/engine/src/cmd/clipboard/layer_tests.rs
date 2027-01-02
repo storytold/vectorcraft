@@ -534,7 +534,7 @@ fn a_paste_keeps_a_painted_clipping_path_whose_art_is_drawn_too_deep() {
         }
         let pasted = t.execute("edit.pasteInPlace", &json!({}));
         if !((clip_painted && clip_visible) || group_painted || target_painted) {
-            assert_eq!(pasted.unwrap_err().to_string(), crate::TOO_DEEP, "{what}");
+            assert_eq!(pasted.unwrap_err().to_string(), crate::DRAWN_TOO_DEEP, "{what}");
             assert_eq!(node(&t, group).children().unwrap().len(), 1, "{what}");
             continue;
         }
@@ -576,7 +576,7 @@ fn a_paste_that_draws_other_art_too_deep_is_refused() {
         let missing = instance(held, 0);
         let missing = held.insert(Some(group), usize::MAX, missing).unwrap();
         let refused = t.execute("edit.pasteInPlace", &json!({})).expect_err(name);
-        assert_eq!(refused.to_string(), crate::TOO_DEEP, "{name}");
+        assert_eq!(refused.to_string(), crate::DRAWN_TOO_DEEP, "{name}");
         let ids: Vec<NodeId> = node(&t, group).children().unwrap().iter().map(|c| c.id).collect();
         assert_eq!((ids.len(), ids.last()), (2, Some(&missing)), "{name}");
     }
@@ -618,7 +618,7 @@ fn art_drawn_too_deep_in_the_deepest_group_is_left_out_with_a_warning() {
         let innermost = deepest_isolated_group(&mut t);
         let pasted = t.execute("edit.pasteInPlace", &json!({}));
         if alone {
-            assert_eq!(pasted.unwrap_err().to_string(), crate::TOO_DEEP);
+            assert_eq!(pasted.unwrap_err().to_string(), crate::DRAWN_TOO_DEEP);
             assert_eq!(node(&t, innermost).children().unwrap().len(), 1);
             continue;
         }

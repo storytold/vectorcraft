@@ -110,10 +110,10 @@ fn make_refuses_when_symbol_writeback_would_exceed_the_drawn_depth_limit() {
         let outer_depth = before.ancestry(outer).unwrap().len();
         assert_eq!(DrawnHeights::of(&before).deepest(before.node(outer).unwrap(), outer_depth), MAX_DRAWN_DEPTH);
 
-        assert_eq!(cmd::can_make_repeater(&s).unwrap_err(), TOO_DEEP);
+        assert_eq!(cmd::can_make_repeater(&s).unwrap_err(), DRAWN_TOO_DEEP);
         assert!(Arc::ptr_eq(&before, &s.doc().unwrap().doc), "the eligibility check leaves the document unchanged");
         let err = s.execute("object.repeater.make", &json!({})).unwrap_err();
-        assert!(matches!(err, EngineError::Other(reason) if reason == TOO_DEEP));
+        assert!(matches!(err, EngineError::Other(reason) if reason == DRAWN_TOO_DEEP));
         assert!(Arc::ptr_eq(&before, &s.doc().unwrap().doc), "the document is unchanged");
     });
 }

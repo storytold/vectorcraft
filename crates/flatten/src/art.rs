@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use vectorcraft_doc::depth::DepthLimit;
 pub use vectorcraft_doc::is_trace_group;
 use vectorcraft_doc::{Document, Knockout, Node, NodeId};
 
@@ -140,3 +141,15 @@ pub fn unique_key(d: &Document, stem: &str) -> String {
 
 /// The error of an edit that would nest objects deeper than [`vectorcraft_doc::MAX_DEPTH`].
 pub const TOO_DEEP: &str = "objects can't be nested more than 32 deep";
+
+/// The error of an edit that would make symbols or patterns draw objects deeper than
+/// [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`].
+pub const DRAWN_TOO_DEEP: &str = "symbols and patterns can't draw objects more than 128 deep";
+
+/// The error of an edit that would pass `limit`: [`TOO_DEEP`] or [`DRAWN_TOO_DEEP`].
+pub fn too_deep(limit: DepthLimit) -> &'static str {
+    match limit {
+        DepthLimit::Nested => TOO_DEEP,
+        DepthLimit::Drawn => DRAWN_TOO_DEEP,
+    }
+}

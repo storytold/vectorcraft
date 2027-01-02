@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use craft_geom::{Point, Rect};
 use serde_json::Value;
+use vectorcraft_doc::depth::DepthLimit;
 use vectorcraft_doc::{CharStyle, Document, ImageObject, LAYER_COLORS, LayerColor, MAX_COORD, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_plugins::import::{ImportObject, Mode};
 use vectorcraft_plugins::{Manifest, Plugin, export, import, objects};
@@ -538,8 +539,10 @@ fn build(
     } else {
         layers.into_iter().enumerate().map(|(li, l)| build_layer(doc, l, li, &mut members)).collect::<std::result::Result<Vec<_>, _>>()?
     };
-    if doc.too_deep(None) {
-        return Err(format!("plug-in output: objects nested more than {} deep", vectorcraft_doc::MAX_DEPTH));
+    match doc.depth_limit_passed(None) {
+        Some(DepthLimit::Nested) => return Err(format!("plug-in output: objects nested more than {} deep", vectorcraft_doc::MAX_DEPTH)),
+        Some(DepthLimit::Drawn) => return Err(format!("plug-in output: {}", crate::DRAWN_TOO_DEEP)),
+        None => {}
     }
     warnings.extend(crate::cmd::fonts::set_font_warnings(fonts));
     Ok(ids)

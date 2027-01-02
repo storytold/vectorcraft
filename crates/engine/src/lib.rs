@@ -83,6 +83,7 @@ pub use vectorcraft_tools as tools;
 /// Coordinates beyond this (points) are rejected: ~1,400 m, far past Illustrator's large canvas.
 pub use vectorcraft_doc::MAX_COORD;
 const _: () = assert!(vectorcraft_doc::MAX_DEPTH == 32, "TOO_DEEP (and its catalog rows) names the cap");
+const _: () = assert!(vectorcraft_doc::depth::MAX_DRAWN_DEPTH == 128, "DRAWN_TOO_DEEP names the cap");
 
 pub struct ArtboardDeletionGuard {
     pub document: (u64, u64),
@@ -871,7 +872,7 @@ pub use prefs::{
     CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference,
     UnreadPreference,
 };
-pub use sanity::TOO_DEEP;
+pub use sanity::{DRAWN_TOO_DEEP, TOO_DEEP};
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
 pub use session::closed::{ClosedDocument, ClosingAll, MAX_CLOSED};
 pub use session::effect_watch::{EffectSlot, effect_at};
