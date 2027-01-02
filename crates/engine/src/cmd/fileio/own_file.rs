@@ -232,10 +232,12 @@ impl OwnFile {
     }
 }
 
-/// Whether the paths have the same text or their entries have the same identity.
-/// A symbolic link at either path is compared as an entry itself.
+/// Whether the paths are the same, however their separators are written, or their entries have the same
+/// identity. A symbolic link at either path is compared as an entry itself.
 pub fn one_file(a: &str, b: &str) -> bool {
-    a == b || matches!((entry_identity(a.as_ref()), entry_identity(b.as_ref())), (Some(a), Some(b)) if a == b)
+    // No entry has to be there for the paths to be compared.
+    let same_path = std::path::Path::new(a) == std::path::Path::new(b);
+    same_path || matches!((entry_identity(a.as_ref()), entry_identity(b.as_ref())), (Some(a), Some(b)) if a == b)
 }
 
 /// The version of a document's own file: the one the document was read from, or the one written since.
@@ -576,6 +578,15 @@ mod tests {
         let a = a.to_str().unwrap();
         assert!(one_file(a, a));
         assert!(!one_file(a, b.to_str().unwrap()));
+
+        // No file is at these paths, so only the paths tell.
+        let parent = folder.to_str().unwrap();
+        let gone = folder.join("gone");
+        let gone = gone.to_str().unwrap();
+        assert!(one_file(&format!("{parent}//gone"), gone));
+        #[cfg(windows)]
+        assert!(one_file(&format!("{parent}/gone"), gone));
+        assert!(!one_file(&format!("{parent}//other"), gone));
 
         #[cfg(any(unix, windows))]
         {
