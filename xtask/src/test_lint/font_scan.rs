@@ -32,6 +32,10 @@
 //!
 //! A test that calls a function of another file with `settle` or `steady` in its name
 //! (`settled_app()`) is not reported.
+//!
+//! The rule takes a wait in a closure for one that runs where the closure is written, and a closure that a function gets
+//! for one that it calls. A guard of `steady_inputs()` counts until the end of the test, also when its block ends earlier,
+//! but not when a `let _ = …` drops it at once.
 
 use std::collections::HashSet;
 
@@ -45,8 +49,8 @@ use super::{
     skip_ws, split_args, statement_end, statement_start, words,
 };
 
-/// Calls that wait until the installed fonts are read.
-const WAITS: &[&str] = &["family_list", "families", "listed_families", "wait_for_installed", "wait_for_installed_or_cancel"];
+/// Calls that wait until the installed fonts are read. `wait_for_installed_or_cancel` is none: it can return before that.
+const WAITS: &[&str] = &["family_list", "families", "listed_families", "wait_for_installed"];
 
 /// The functions that keep the other tests from changing the fonts, and from changing the plug-ins.
 const HOLDS_ONE: &[&str] = &["steady_fonts", "steady_plugins"];
@@ -431,14 +435,21 @@ fn reached(source: &Source, first: Vec<Code>, count: usize) -> Vec<Code> {
 
 /// Whether the code in `run` waits for the scan of the installed fonts, or calls something that can.
 fn waits(source: &Source, run: &[Code]) -> bool {
-    calls_one(source, run, |name| WAITS.contains(&name) || is_steady(source, name))
+    calls_one(source, run, |name, _| WAITS.contains(&name) || is_steady(source, name))
 }
 
 /// Whether the code in `run` calls a function of another file that waits for the scan and can keep the other tests from
 /// changing the fonts and the plug-ins. [`HOLDS_ONE`] are functions that hold one of the two each, so it calls both.
 fn holds_inputs(source: &Source, run: &[Code]) -> bool {
-    calls_one(source, run, |name| is_steady(source, name) && !HOLDS_ONE.contains(&name))
-        || HOLDS_ONE.iter().all(|one| calls_one(source, run, |name| name == *one))
+    let is_kept = |at: usize| !is_dropped(source.m, at);
+    calls_one(source, run, |name, at| is_steady(source, name) && !HOLDS_ONE.contains(&name) && is_kept(at))
+        || HOLDS_ONE.iter().all(|one| calls_one(source, run, |name, at| name == *one && is_kept(at)))
+}
+
+/// Whether the statement drops what the call at `at` gives: `let _ = steady_inputs();`.
+fn is_dropped(m: &[u8], at: usize) -> bool {
+    let head = norm(&m[statement_start(m, 0, at)..at]);
+    head.starts_with("let_=") || head.starts_with("let_:")
 }
 
 /// Whether `name` is that of a function of another file with `settle` or `steady` in it.
@@ -446,11 +457,11 @@ fn is_steady(source: &Source, name: &str) -> bool {
     !source.functions.contains_key(name) && ["settle", "steady"].iter().any(|part| name.contains(part))
 }
 
-/// Whether the code in `run` calls a function with a name that `is` one of those asked for.
-fn calls_one(source: &Source, run: &[Code], is: impl Fn(&str) -> bool) -> bool {
+/// Whether the code in `run` has a call that `is` one of those asked for, by its name and its place.
+fn calls_one(source: &Source, run: &[Code], is: impl Fn(&str, usize) -> bool) -> bool {
     run.iter().any(|code| {
         let (from, to) = code.body;
-        calls_at(source.m, from, to).iter().any(|(at, name, _)| is(name) && !in_stringify(source.m, from, to, *at))
+        calls_at(source.m, from, to).iter().any(|(at, name, _)| is(name, *at) && !in_stringify(source.m, from, to, *at))
     })
 }
 
@@ -476,6 +487,8 @@ mod tests {
             ),
             ("let builds = |app: &App| app.menus.rebuilds;\nlet n = builds(&app);\nFontDb::global().family_list();\nassert_eq!(builds(&app), n);", 4),
             ("FontDb::global().scan_in_background();\nassert_eq!(app.menus.rebuilds, 1);", 5),
+            // A canceled wait returns while the scan runs.
+            ("FontDb::global().wait_for_installed_or_cancel().unwrap_err();\nassert_eq!(app.menus.rebuilds, 1);", 5),
             ("if !in_own_process(\"t\") {\nreturn;\n}\nlet n = app\n.menus\n.rebuilds;\nassert_eq!(n, 1);", 9),
             ("let before = dock_runs();\nframe(&mut app);\nassert_eq!(dock_runs(), before);", 4),
             ("let before = dock_runs();\nFontDb::global().family_list();\nassert_eq!(dock_runs(), before);", 4),
@@ -589,6 +602,10 @@ mod tests {
             ("FontDb::global().family_list();\nassert_eq!(runs_in(&mut panel, 5), 0);", 5),
             // Another test can still change the plug-ins.
             ("let _fonts = steady_fonts(FontDb::global());\nassert_eq!(runs_in(&mut panel, 5), 0);", 5),
+            // The guard, or one of the two, is dropped before the count.
+            ("let _ = crate::testing::steady_inputs();\nassert_eq!(runs_in(&mut panel, 5), 0);", 5),
+            ("let _: SteadyInputs = steady_inputs();\nassert_eq!(runs_in(&mut panel, 5), 0);", 5),
+            ("let _fonts = steady_fonts(FontDb::global());\nlet _ = steady_plugins();\nassert_eq!(runs_in(&mut panel, 5), 0);", 6),
         ] {
             assert_eq!(viewed(CANVAS, &format!("{PANEL}\n{count}"), VIEW), [line], "{count}");
         }
@@ -670,7 +687,11 @@ mod tests {
         let early = after_move.replace("move_to(", "FontDb::global().wait_for_installed();\nmove_to(");
         assert!(hovered(CANVAS, asked, &format!("{sends}{early}")).is_empty(), "a wait before the move");
         let takes = format!("{sends}fn forward<T>(app: &mut App, at: Point, seen: T) -> T {{\nmove_to(app, at);\nseen\n}}\n");
-        assert_eq!(hovered(CANVAS, "forward(&mut app, at, |app: &mut App| outline_box(app, at));", &takes), [4], "a closure that runs later");
+        assert_eq!(
+            hovered(CANVAS, "forward(&mut app, at, |app: &mut App| outline_box(app, at))(&mut app);", &takes),
+            [4],
+            "a closure that runs later"
+        );
         assert!(hovered(CANVAS, "forward(&mut app, at, outline_box(&mut app, at));", &takes).is_empty(), "a question before the move");
     }
 

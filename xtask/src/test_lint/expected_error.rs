@@ -15,7 +15,9 @@
 //! An error of something else leaves a doubt: one that a loop or a helper with the value also names, and one of a local
 //! that the code uses with the value, as in `store.add(text); assert!(store.load().is_err());`. In doubt the test counts
 //! as one that expects the error, unless the code takes the value without one ([`ACCEPTED`]), as in
-//! `install(text).unwrap(); assert!(other().is_err());`. Code that writes the value to a file does not take it, and then
+//! `install(text).unwrap(); assert!(other().is_err());`. An `Err` at another place of a tuple in the same assertion, an error
+//! that the caller of a helper with the value expects and one that a later method of the same chain gives
+//! (`parse(text).unwrap().check().unwrap_err()`) count as errors of the value, whatever gives them. Code that writes the value to a file does not take it, and then
 //! each error that the function names later leaves a doubt.
 
 use std::collections::{BTreeSet, HashSet};

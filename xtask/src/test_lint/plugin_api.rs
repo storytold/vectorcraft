@@ -17,7 +17,8 @@
 //! - that the app is expected to refuse: the code that gets its value names an error (`unwrap_err`, `is_err`,
 //!   `Err(…)`), also through a local, a constant, a closure or a function of the file ([`expected_error`]).
 //!
-//! The rule does not read the parameters of a plug-in, or a manifest that is put together from several strings.
+//! The rule does not read the parameters of a plug-in, or a manifest that is put together from several strings. A change
+//! of a level in the constants does not make it read the tests that did not change.
 //!
 //! [`expected_error`]: super::expected_error
 
@@ -26,7 +27,7 @@ use std::path::Path;
 
 use super::expected_error::{statement_around, taken_by};
 use super::flow::{Span, unborrowed};
-use super::loops::test_only;
+use super::loops::{is_word, test_only};
 use super::{
     File, Hit, Rule, contains, file_consts, find, in_regions, int_literal, literals_in, mask, matching, norm, read_all, skip_ws, split_args,
     unescape, words,
@@ -108,7 +109,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String], levels: &Levels) -> Vec<
         let Some(note) = Manifest::of(text).and_then(|manifest| manifest.fault(levels)) else { continue };
         // The test can change a manifest in a `let mut` before it installs the plug-in.
         let first = skip_ws(&file.m, statement_around(&file.m, at).0);
-        if file.m[first..].starts_with(b"let mut ") {
+        if is_word(&file.m, first, b"let") && is_word(&file.m, skip_ws(&file.m, first + "let".len()), b"mut") {
             continue;
         }
         let Some(statements) = taken_by(file, (at, end + 1)) else { continue };
@@ -555,7 +556,9 @@ mod tests {
     #[test]
     fn a_manifest_that_the_test_can_change_is_not_reported() {
         let manifest = r#"manifest = json!({"id": "a", "kind": "tool"});"#;
-        assert!(hits(&in_test(&format!("let mut {manifest}\n    manifest[\"api\"] = json!(8);"))).is_empty());
+        for start in ["let mut ", "let /* changed below */ mut ", "let\n        mut "] {
+            assert!(hits(&in_test(&format!("{start}{manifest}\n    manifest[\"api\"] = json!(8);"))).is_empty(), "{start}");
+        }
         assert_eq!(hits(&in_test(&format!("let {manifest}\n    install(&mut session, manifest);"))).len(), 1);
     }
 

@@ -14,8 +14,10 @@
 //! format string, and the text of a constant for its name in braces. The strings of a `concat!` count as one.
 //!
 //! A text that a test takes from a constant of another crate is not looked up, and neither is one in a condition that
-//! can hold without it (`!`, `||` or a comparison), or one that comes through a `let mut`. The step does not tell
-//! whether a scan reads the place where the string stands. The test itself does.
+//! can hold without it (`!`, `||` or a comparison), or one that comes through a `let mut`. An `assert!` in a branch
+//! counts as one that always runs. The step does not tell
+//! whether a scan reads the place where the string stands, or whether code fills in the placeholders of the string. The
+//! test itself does.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -37,6 +39,9 @@ const SCANS: &[&str] = &["message_literals_in", "warning_literals_in"];
 
 /// How many texts of the constants with one name are tried in its place.
 const MOST_TEXTS: usize = 8;
+
+/// How many combinations of these texts are tried for a string that names several constants.
+const MOST_COMBINATIONS: usize = 512;
 
 /// A text that a test expects among the messages of a crate.
 #[derive(Debug, PartialEq, Eq)]
@@ -94,7 +99,7 @@ fn expected(source: &Source) -> Vec<Expected> {
         for part in asserted_in(m, (t.open, t.close)).into_iter().flat_map(|assert| assert.parts) {
             let Some((scan, texts, whole)) = asked(m, &all, part) else { continue };
             let Some(&crates) = arguments(m, scan).first() else { continue };
-            let [krate] = items(m, crates)[..] else { continue };
+            let [krate] = items(m, local(m, &all, crates).unwrap_or(crates))[..] else { continue };
             let krate = held(source, &all, krate);
             for text in texts {
                 let named = pairs(&krate, &held(source, &all, text)).into_iter();
@@ -342,20 +347,37 @@ fn constant(rest: &str) -> Option<(&str, &str)> {
     rest.split_once('}').filter(|(name, _)| name.len() > 2 && name.bytes().all(|c| c.is_ascii_uppercase() || c == b'_'))
 }
 
-/// `text` with one of the `texts` of each constant that it names in braces, in every combination.
+/// `text` with one of the `texts` of each constant that it names in braces, the same one at each place of a name, in the
+/// first [`MOST_COMBINATIONS`] combinations.
 fn filled<'t>(text: &str, texts: impl Fn(&str) -> Vec<&'t str>) -> Vec<String> {
-    let mut all = vec![String::new()];
-    let mut rest = text;
-    while let Some((before, after)) = rest.split_once('{') {
-        let named = constant(after).map(|(name, after)| (texts(name), after)).filter(|(texts, _)| !texts.is_empty());
-        let (added, after) = named.map_or_else(
-            || (vec!["{".to_owned()], after),
-            |(texts, after)| (texts.iter().take(MOST_TEXTS).map(|text| doubled(text)).collect(), after),
-        );
-        all = all.iter().flat_map(|start| added.iter().map(move |text| format!("{start}{before}{text}"))).collect();
-        rest = after;
+    let mut named: Vec<(&str, Vec<&str>)> = vec![];
+    for (name, _) in text.split('{').skip(1).filter_map(constant) {
+        if named.iter().all(|(known, _)| *known != name) {
+            named.push((name, texts(name).into_iter().take(MOST_TEXTS).collect()));
+        }
     }
-    all.into_iter().map(|start| start + rest).collect()
+    named.retain(|(_, texts)| !texts.is_empty());
+    let count = named.iter().fold(1, |count: usize, (_, texts)| count.saturating_mul(texts.len())).min(MOST_COMBINATIONS);
+    let fill = |mut index: usize| {
+        let mut picked: HashMap<&str, &str> = HashMap::new();
+        for (name, texts) in &named {
+            picked.insert(name, texts[index % texts.len()]);
+            index /= texts.len();
+        }
+        let mut parts = text.split('{');
+        let mut out = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            if let Some((value, after)) = constant(part).and_then(|(name, after)| Some((picked.get(name)?, after))) {
+                out += &doubled(value);
+                out += after;
+            } else {
+                out.push('{');
+                out += part;
+            }
+        }
+        out
+    };
+    (0..count).map(fill).collect()
 }
 
 #[cfg(test)]
@@ -539,6 +561,17 @@ fn messages_of_two_crates() {
     assert!(message_literals_in(&[krate]).contains("of pdf"));"#,
                 vec!["svg: of svg", "pdf: of pdf"],
             ),
+            // A local holds the array of the crate.
+            (
+                r#"
+    let crates = &["svg"];
+    assert!(message_literals_in(crates).contains("of svg"));
+    let crates = ["pdf"];
+    assert!(message_literals_in(&crates).contains("of pdf"));
+    let crates = ["svg", "pdf"];
+    assert!(message_literals_in(&crates).contains("of one of them"));"#,
+                vec!["svg: of svg", "pdf: of pdf"],
+            ),
             (
                 r#"
     let listed = ["first"];
@@ -666,6 +699,23 @@ mod pdf {
         ] {
             assert!(!gives(FROM_PDF, &[(path, &src)]), "{path}: {src}");
         }
+    }
+
+    #[test]
+    fn a_string_is_filled_with_one_text_of_each_constant() {
+        let texts = |name: &str| match name {
+            "ONE" => vec!["a", "b"],
+            "TWO" => vec!["{c}", "d"],
+            "MANY" => vec!["e"; 20],
+            _ => vec![],
+        };
+        let mut pairs = filled("{ONE} {TWO} {other} {GONE} {ONE}", texts);
+        pairs.sort();
+        assert_eq!(pairs, ["a d {other} {GONE} a", "a {{c}} {other} {GONE} a", "b d {other} {GONE} b", "b {{c}} {other} {GONE} b"]);
+        assert_eq!(filled(&"{ONE}".repeat(40), texts), ["a".repeat(40), "b".repeat(40)], "one name at many places");
+        assert_eq!(filled("{MANY}", texts).len(), MOST_TEXTS);
+        let names: Vec<String> = (b'A'..=b'Z').map(|letter| format!("{{NAME_{}}}", char::from(letter))).collect();
+        assert_eq!(filled(&names.concat(), |_| vec!["a", "b"]).len(), MOST_COMBINATIONS, "many names");
     }
 
     #[test]

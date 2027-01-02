@@ -6,8 +6,8 @@
 //! out a row with two placeholders side by side, and one without any text. The message then stays in English
 //! in every language. The interface's tests find such a message only when they run.
 //!
-//! In the code of `crates` that ships, the rule reports the text of a `format!` with two placeholders side
-//! by side and three words or more besides them, on one line. A placeholder with the name of a constant
+//! In the code of `crates` that ships, the rule reports the text of a `format!` or of an `#[error("…")]` with
+//! two placeholders side by side and three words or more besides them, on one line. A placeholder with the name of a constant
 //! (`{NOTE_PREFIX}{why}`) is text that the message always has, so it is no value here. Text with a `<`
 //! or `=` is markup or code and is not read, and neither is text that starts or ends as a part of
 //! another one.
@@ -17,10 +17,12 @@
 //! the crates, the code before a message (`Err(`, `.status(`) and the helpers that take one
 //! (`bad(cmd, …)`). The argument of an error's variant (`PsError::Limit(…)`) is such a place too, and so is each value
 //! that a closure given to `.map_err` returns: a text in a condition is none, and neither is one that other code makes
-//! another value from (`.len()`). The text of a message that a local holds first is not read this way.
+//! another value from (`.len()`). The text of a message that a local holds first is not read this way. In those crates an
+//! `#[error("…")]` is reported for two placeholders side by side, and not for a value alone (`#[error("{0}")]`), which
+//! passes on the message of another error.
 //!
 //! The rule does not find a value beside the text of another `format!`, or placeholders that stand side by
-//! side in a string that is not the text of a `format!`. Raw strings (`r"…"`) hold markup, paths and JSON in
+//! side in a string that is not one of these texts. Raw strings (`r"…"`) hold markup, paths and JSON in
 //! this repository, and it does not read them.
 
 use std::path::Path;
@@ -32,7 +34,7 @@ use super::loops::{self, shipped};
 use super::name_scopes::binders;
 use super::{
     File, Hit, Rule, arm_end, block_tail, calls_at, closure_body_end, closure_body_start, closure_params_end, conditional_body, contains,
-    enclosing_open, is_ident, literals_in, matching, norm, read_all, skip_ws, split_args, unescape,
+    enclosing_open, is_ident, literals_in, matching, norm, read_all, skip_ws, split_args, unescape, words,
 };
 
 /// The fewest words that a message has besides its values.
@@ -123,7 +125,7 @@ impl Places {
             return true;
         }
         let Some(outer) = enclosing_open(m, from) else { return false };
-        if m[outer] != b'(' || before.ends_with(b"|") {
+        if m[outer] != b'(' || before.ends_with(b"|") || is_group(m, outer) {
             return matching(m, open).is_some_and(|close| gives_error(m, (from, close + 1)));
         }
         let call = &m[..=outer];
@@ -146,7 +148,8 @@ impl Places {
 
 /// Whether the call `text` makes a value that a closure given to `.map_err` returns.
 fn gives_error(m: &[u8], text: Span) -> bool {
-    let around = std::iter::successors(enclosing_open(m, text.0), |&open| enclosing_open(m, open)).find(|&open| m[open] != b'{');
+    let mut around = std::iter::successors(enclosing_open(m, text.0), |&open| enclosing_open(m, open));
+    let around = around.find(|&open| m[open] != b'{' && !is_group(m, open));
     let Some(open) = around.filter(|&open| m[..=open].ends_with(b".map_err(")) else { return false };
     let body = || {
         let close = matching(m, open)?;
@@ -154,9 +157,19 @@ fn gives_error(m: &[u8], text: Span) -> bool {
         Some((closure_body_start(m, closure_params_end(m, pipe, close)?, close), closure_body_end(m, pipe, close)? + 1))
     };
     // A `return` in a closure or a function inside this one gives the value of the inner one.
-    let returns = || closure_around(m, &callables(m), text.0).is_some_and(|((from, _), _)| from == skip_ws(m, open + 1));
-    let is_returned = last_name(m[..text.0].trim_ascii_end()) == b"return" && gives(m, (text.0, arm_end(m, text.0)), text) && returns();
+    let is_own = |at: usize| closure_around(m, &callables(m), at).is_some_and(|((from, _), _)| from == skip_ws(m, open + 1));
+    let is_returned = words(m, b"return", open, text.0).into_iter().any(|at| {
+        let value = at + "return".len();
+        gives(m, (value, arm_end(m, value)), text) && is_own(at)
+    });
     is_returned || body().is_some_and(|body| gives(m, body, text))
+}
+
+/// Whether the `(` at `open` only groups an expression or starts a tuple, and is not the one of a call.
+fn is_group(m: &[u8], open: usize) -> bool {
+    let head = m[..open].trim_ascii_end();
+    let is_called = head.last().is_some_and(|c| b"!>)]".contains(c)) && !head.ends_with(b"=>");
+    m[open] == b'(' && !is_called && matches!(last_name(head), b"" | b"return")
 }
 
 /// Whether the expression can have the value of the call `text`: the call is the whole expression, or the last one of its
@@ -234,12 +247,18 @@ pub(super) fn hits(file: &File, module_cfgs: &[String], places: &Places) -> Vec<
         // The interface's `fmt` fills in a template that is translated.
         let formats = name == "format!";
         let fills = || matches!(norm(&m[path_start(&m, at)..at]).as_str(), "" | "i18n::" | "crate::i18n::");
-        if !formats && (krate.is_none() || method || name != "fmt" || !fills()) {
+        // The text that `#[error("…")]` gives a variant of an error.
+        let is_error = name == "error" && m[..at].trim_ascii_end().ends_with(b"#[");
+        if !formats && !is_error && (krate.is_none() || method || name != "fmt" || !fills()) {
             continue;
         }
         let Some((open, text, to)) = text_of(file, &m, at, &name) else { continue };
-        let sentence = side_by_side(&text).filter(|_| formats).map(joined);
-        let message = || unmatched(&text).filter(|_| krate.is_some_and(|krate| !places.others.contains(&text) && places.hold(krate, &m, at, open)));
+        let sentence = side_by_side(&text).filter(|_| formats || is_error).map(joined);
+        let message = || {
+            let krate = krate.filter(|_| !places.others.contains(&text))?;
+            // `#[error("{0}")]` passes on the message of another error.
+            if is_error { parts(&text, |_| true).1.map(joined) } else { unmatched(&text).filter(|_| places.hold(krate, &m, at, open)) }
+        };
         let Some(note) = sentence.or_else(message) else { continue };
         let mut hit = file.hit(at, Rule::JoinedValues, "", note);
         hit.last = file.lines.of(to);
@@ -419,6 +438,15 @@ mod tests {
     }
 
     #[test]
+    fn the_sentence_of_an_error_is_read_in_every_crate() {
+        let error = |text: &str| format!("enum Failed {{\n    #[error(\"{text}\")]\n    Stops(String, String),\n}}\n");
+        let found = hits_in("crates/x/src/save.rs", &error("some stops were left out: {0}{1}"));
+        let shown: Vec<_> = found.iter().map(|h| (h.line, h.note.as_str())).collect();
+        assert_eq!(shown, [(2, "no translation can match a message with `{0}{1}`")]);
+        assert_eq!(hits_in("crates/x/src/save.rs", &error("some stops were left out: {0} and {1}")), []);
+    }
+
+    #[test]
     fn the_hit_names_the_values_and_takes_a_reason() {
         let found = hits_in("crates/x/src/save.rs", CODE);
         let shown: Vec<_> = found.iter().map(|h| (h.line, h.note.as_str())).collect();
@@ -501,6 +529,14 @@ Err(bad(cmd, format!(\"{why}{others}\")))";
             (ENGINE, "read(path).map_err(|e| if full { text(e) } else { &format!(\"{e}\").clone() }.to_string())?;", alone("{e}")),
             (ENGINE, "read(path).map_err(|e| -> Cow<'static, str> { format!(\"{e}\").into() },)?;", alone("{e}")),
             (ENGINE, "fonts.first().ok_or_else(|| format!(\"{family:?}\"))?;", alone("{family:?}")),
+            // A branch of what a `return` gives, and parentheses around the text.
+            (ENGINE, "read(path).map_err(|e| { return if full { format!(\"{e}{disk}\") } else { text(e) }; })?;", pair("{e}{disk}")),
+            (ENGINE, "read(path).map_err(|e| { return match e { A(e) => format!(\"{e}\"), _ => text(e) }; })?;", alone("{e}")),
+            (ENGINE, "read(path).map_err(|e| (format!(\"{e}{disk}\")))?;", pair("{e}{disk}")),
+            (ENGINE, "read(path).map_err(|e| { if e.gone() { return (format!(\"{e}\")); } text(e) })?;", alone("{e}")),
+            (ENGINE, "read(path).map_err(|e| match e { A(e) => (format!(\"{e}\")), _ => text(e) })?;", alone("{e}")),
+            // The text of an error's variant.
+            (ENGINE, "enum Failed { #[error(\"{0}{1}\")] Read(String, String) }", pair("{0}{1}")),
         ] {
             assert_eq!(with_lists(LISTS, path, body), [(2, note)], "{body}");
         }
@@ -547,6 +583,12 @@ Err(bad(cmd, format!(\"{why}{others}\")))";
             (ENGINE, "read(path).map_err(|e| match e { A(e) => { format!(\"{a}{b}\") }.len(), _ => 0 })?;"),
             (ENGINE, "read(path).map_err(|e| match e { A(e) => format!(\"{a}{b}\"), _ => text(e) }.len())?;"),
             (ENGINE, "read(path).map_err(|e| { if e.gone() { return format!(\"{a}{b}\").len(); } 0 })?;"),
+            (ENGINE, "read(path).map_err(|e| { return if { format!(\"{a}{b}\") }.is_empty() { gone() } else { text(e) }; })?;"),
+            (ENGINE, "read(path).map_err(|e| { let key = || { return if old { format!(\"{a}{b}\") } else { name() }; }; note(key()); text(e) })?;"),
+            (ENGINE, "read(path).map_err(|e| (format!(\"{a}{b}\"), e))?;"),
+            // The message of another error, and a function with the name of the attribute.
+            (ENGINE, "enum Failed { #[error(\"{0}\")] Read(String) }"),
+            (ENGINE, "error(\"{a}{b}\");"),
             // Keys, names and paths.
             (ENGINE, "let key = format!(\"{group}{name}\");"),
             (ENGINE, "names.push(format!(\"{family}\"));"),

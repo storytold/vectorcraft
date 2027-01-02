@@ -207,7 +207,7 @@ fn a_first_scan_does_not_wait_for_steady_fonts() {
     std::thread::scope(|scope| {
         let scanning = scope.spawn(|| scanned.load_system_fonts());
         let id = scanning.thread().id();
-        wait_until("the scan to end or to wait for the guard", || scanning.is_finished() || crate::test_fonts::font_changers().contains(&id));
+        wait_until("the scan to end or to wait for the guard", || scanning.is_finished() || crate::test_fonts::font_change_asked(id));
         let finished = scanning.is_finished();
         drop(steady);
         assert!(finished, "the first scan waited for the guard");
@@ -234,7 +234,7 @@ fn a_font_added_while_faces_are_published_is_added() {
         added
     });
     let id = adding.thread().id();
-    let changes = || crate::test_fonts::font_changers().iter().filter(|t| **t == id).count();
+    let changes = || crate::test_fonts::font_changes_asked(id);
     wait_until("the adds to end or to wait for each other", || adding.is_finished() || changes() >= 2);
     assert!(adding.is_finished(), "the hook's add waited for the change around it");
     assert!(adding.join().unwrap() > 0);
