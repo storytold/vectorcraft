@@ -87,6 +87,7 @@ under; the status bar says how many loaded. The item is disabled while no plug-i
 An exporter adds a write-only format, `plugin.<id>`, which `document.formats` lists with its `plugin` id.
 `document.export {"format": "plugin.<id>", "params"?: {…}, "path"?}` writes it, and so does a `path` ending in one of
 its extensions that no built-in format has; `selectedOnly` hands it the selection, as for the built-in formats.
+`file.exportAs` with a path refuses a parameter that the exporter does not declare, as `document.export` does.
 
 An importer adds a read-only format, `plugin.<id>`, which `document.formats` lists with its `plugin` id. `openExtensions`
 holds the extensions File › Open opens with the importer (the lists below describe which are left out). `document.open
@@ -106,7 +107,8 @@ An importer whose manifest has `"place": true` also places its files. `document.
 `place: true`. `file.place`, `file.place.info` and `file.place.queue` read a file with it by the rules above, among the
 importers that set `place`: when no built-in format reads the file, the first such importer by id that lists its
 extension reads it, and `"importer": "plugin.<id>"` names one, which must set `place` and list the file's extension,
-also one a built-in format reads. `"params"?: {…}` holds its parameters, which take their defaults when left out. The
+also one a built-in format reads. `"params"?: {…}` holds its parameters, which take their defaults when left out. When
+the place cursor places a queued file, it drops the parameters that the installed importer no longer declares. The
 importer is given at most 128 MiB of the file and `_context.mode` `"place"`, and returns its objects as it does for
 File › Open. In the desktop app an importer that sets `readsParts` also places a file on disk of any size. Scripts keep
 the limit, and some larger files need `importer`

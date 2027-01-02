@@ -42,6 +42,27 @@ fn export_as_lists_exporters_and_writes_their_file_whole() {
     app.run("plugin.remove", json!({"id": "test.ui.whole"})).unwrap();
 }
 
+/// Export As with an explicit path checks the exporter's parameter names before writing the file.
+#[test]
+fn export_as_with_path_checks_exporter_parameter_names() {
+    let (mut app, written) = app(1);
+    let params = r#"{"density":{"type":"number","min":0,"max":10,"default":4}}"#;
+    let manifest = tpl::exporter("test.ui.exportparam", r#"["tuep"]"#, params);
+    install(&mut app, &tpl::returning(&manifest, r#"{"dataBase64":"SGk="}"#));
+
+    let path = "/out/Art.tuep";
+    let result = app.run("file.exportAs", json!({"path": path, "params": {"densty": 2}}));
+    assert!(written.borrow().is_empty());
+    assert!(kind(&app).is_none());
+    let error = result.unwrap_err();
+    assert!(error.contains("unknown parameter `params.densty`; did you mean `params.density`?"), "{error}");
+
+    app.run("file.exportAs", json!({"path": path, "params": {"density": 2}})).unwrap();
+    assert_eq!(names(&written), [path]);
+    assert_eq!(written.borrow()[0].1, b"Hi");
+    app.run("plugin.remove", json!({"id": "test.ui.exportparam"})).unwrap();
+}
+
 /// An exporter replaced while its parameters are asked for, by a version without one of them, writes the file with the
 /// parameters it still takes.
 #[test]

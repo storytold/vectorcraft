@@ -633,21 +633,21 @@ pub(crate) fn check_edited_effect_params(id: &str, effect: &str, params: &Value,
     check_effect_halftone_inks(id, effect, params)?;
     check_effect_vector_bevel(id, effect, params)?;
     check_effect_pathfinder(id, effect, params)?;
-    check_effect_ranges(id, effect, given, stored)
+    check_effect_ranges(id, effect, params, stored)
 }
 
-/// Checks each number in `given` against the range for `effect` ([`vectorcraft_render::effects::taken_range`]).
+/// Checks each number in `params` against the range for `effect` ([`vectorcraft_render::effects::taken_range`]).
 /// Mosaic Tiles and Patchwork use `_scaled` to extend the ranges for sizes that scale with the object.
-/// An edit uses the stored ranges only when `given` omits `_scaled`. A number equal to a stored value
+/// An edit uses the stored ranges only when `params` omits `_scaled`. A number equal to a stored value
 /// always passes. Saved steps skip range checks, and the effect draws with values clamped to its range.
-fn check_effect_ranges(id: &str, effect: &str, given: &serde_json::Map<String, Value>, stored: &[&Value]) -> Result<()> {
+fn check_effect_ranges(id: &str, effect: &str, params: &Value, stored: &[&Value]) -> Result<()> {
     if super::is_reading_saved_step() {
         return Ok(());
     }
-    let params = Value::Object(given.clone());
+    let Value::Object(given) = params else { return Ok(()) };
     for (key, v) in given {
         let Some(number) = v.as_f64() else { continue };
-        let Some(range) = vectorcraft_render::effects::taken_range(effect, key, &params) else { continue };
+        let Some(range) = vectorcraft_render::effects::taken_range(effect, key, params) else { continue };
         let kept = |kept: &&Value| {
             kept.get(key).and_then(Value::as_f64) == Some(number)
                 || (!given.contains_key("_scaled")
@@ -1155,7 +1155,7 @@ fn drop_unread_options(row: &mut serde_json::Map<String, Value>, exporter: Optio
 }
 
 /// `params`, the values saved for `plugin`, without those that its manifest does not declare.
-pub(crate) fn drop_undeclared_params(plugin: &vectorcraft_plugins::Plugin, params: &mut Value) {
+pub fn drop_undeclared_params(plugin: &vectorcraft_plugins::Plugin, params: &mut Value) {
     if let Value::Object(params) = params {
         let declared = &plugin.manifest().params;
         params.retain(|name, _| declared.iter().any(|(declared, _)| declared == name));
@@ -1241,7 +1241,7 @@ fn check_screen_rows(id: &str, within: &str, p: &serde_json::Map<String, Value>,
 
 /// The `params` in `given`, the options at `within` of an export, name only parameters that the exporter plug-in
 /// writing `format`, or else the file at the `path` in `given`, declares. Without such a plug-in they pass.
-fn check_exporter_params(id: &str, within: &str, given: &serde_json::Map<String, Value>, format: Option<&str>) -> Result<()> {
+pub fn check_exporter_params(id: &str, within: &str, given: &serde_json::Map<String, Value>, format: Option<&str>) -> Result<()> {
     let Some(params) = given.get("params") else { return Ok(()) };
     match exporter(format, given.get("path").and_then(Value::as_str)) {
         Some(plugin) => check_plugin_params(id, &format!("{within}params."), &plugin.manifest().params, params, &[]),

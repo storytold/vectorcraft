@@ -5741,12 +5741,13 @@ A batch checks them before its first step runs. A step after `plugin.install`, `
 `plugin.retry`, `prefs.set` or `prefs.reset` is checked when it runs, against the plug-in that is installed then.
 A replayed journal or action plays with a parameter that the plug-in no longer declares, and leaves it out.
 
-The `params` for an exporter plug-in (`document.export`, `document.exportSelection`, `document.serialize`, and the rows
-and `settings` of `document.exportForScreens` and the Asset Export commands) and for an importer plug-in
-(`document.open`, `file.place`, `file.place.info` and `file.place.queue`) are checked against the plug-in that writes or
+The `params` for an exporter plug-in (`file.exportAs` with a path, `document.export`, `document.exportSelection`,
+`document.serialize`, and the rows and `settings` of `document.exportForScreens` and the Asset Export commands) and
+for an importer plug-in (`document.open`, `file.place`, `file.place.info` and `file.place.queue`) are checked against the plug-in that writes or
 reads the file in the same way. `file.place.queue` leaves that file out and gives the error in `skipped`; with no other
-file to place, the command fails with it. Saved presets, saved steps and the settings that a document keeps still work
-with a name that the plug-in does not declare, and leave it out.
+file to place, the command fails with it. When the cursor places a queued file, it drops parameters that the installed
+importer no longer declares. Saved presets, saved steps and the settings that a document keeps still work with a name
+that the plug-in does not declare, and leave it out.
 
 The objects inside the `params` of these commands are checked too:
 

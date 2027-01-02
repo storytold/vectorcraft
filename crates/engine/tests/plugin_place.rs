@@ -382,6 +382,26 @@ fn a_parameter_the_importer_does_not_declare_places_nothing() {
     assert_eq!(state(&mut s).0, before.0 + 2);
 }
 
+/// A click places a queued file when its importer has dropped a parameter the queue used.
+#[test]
+fn the_place_cursor_uses_the_replacement_importers_parameters() {
+    let mut s = with_document();
+    let manifest = placing("test.place.replaced", r#"["tprepl"]"#);
+    let with_density = manifest.replace(r#""place":true"#, r#""place":true,"params":{"density":{"type":"number","default":4}}"#);
+    install(&mut s, &tpl::returning(&with_density, ART));
+    let file = json!({"name": "Shapes.tprepl", "dataBase64": vectorcraft_format::base64_encode(b"?")});
+    let q = s.execute("file.place.queue", &json!({"files": [file], "params": {"density": 2}})).unwrap();
+    assert_eq!(q["files"][0]["format"], "plugin.test.place.replaced");
+
+    let wasm = wat::parse_str(tpl::returning(&manifest, ART)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "replace": true})).unwrap();
+    let before = state(&mut s);
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 100.0, 100.0), ViewInfo::default()).unwrap();
+    }
+    assert_eq!(state(&mut s).0, before.0 + 1);
+}
+
 /// Built-in formats keep their files: an importer that lists `svg` places an `.svg` only when
 /// `importer` names it. An importer whose manifest doesn't set `place` opens its files and places
 /// none: File › Place doesn't read them, and naming it is an error, as is naming it for a file of an
