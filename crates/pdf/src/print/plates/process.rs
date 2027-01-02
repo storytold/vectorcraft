@@ -10,7 +10,7 @@ use vectorcraft_doc::cmyk::has_cmyk_alpha;
 use vectorcraft_doc::inks::visit_node_colors;
 use vectorcraft_doc::overprint::{DiscardWhite, any_overprints};
 use vectorcraft_doc::swatches::node_paints;
-use vectorcraft_doc::{AppearanceItem, BrushPlate, ColorMode, Document, ImageBlob, Node, cancel};
+use vectorcraft_doc::{AppearanceItem, BrushPlate, ColorMode, Document, ImageBlob, Node, NotCmyk, bilevel_coverage, cancel};
 
 use super::{
     MaskArt, MaskBrushes, PlateColors, PrintSettings, Separator, holds_mask, keep_brush_paints, keep_colorized_pixels, keep_mask_pixels,
@@ -28,8 +28,8 @@ pub struct ProcessPage {
 
 impl ProcessPage {
     /// The page of `doc`, the document that the plates of a separation of `set` are made from
-    /// ([`crate::PrintPlan::doc`]). `None` when its process plates differ in more than the amounts of their
-    /// colors and images, so that each has to be flattened by itself.
+    /// ([`crate::PrintPlan::doc`]). `None` when each of its process plates has to be flattened by itself: they
+    /// differ in more than the amounts of their colors and images, or an image can't hold these amounts.
     pub fn of(doc: &Document, set: &PrintSettings) -> Result<Option<Self>, PdfError> {
         cancel::check().map_err(|_| PdfError::Cancelled)?;
         let separator = Separator::new(doc, set, true);
@@ -69,12 +69,9 @@ impl ProcessPage {
         }
         for blob in d.images.values_mut() {
             cancel::check().map_err(|_| PdfError::Cancelled)?;
-            if !blob.is_cmyk() || separator.cmyk_images.keeps_amounts(blob) {
-                continue;
+            if !take_amounts(&separator, blob) {
+                return Ok(None);
             }
-            let read = separator.cmyk_images.read(blob).ok().flatten();
-            let Some(printed) = read.and_then(|(inks, _)| inks.into_cmyk_tiff(None, None)) else { return Ok(None) };
-            *blob = printed;
         }
         masks.finish(&mut d, colorized);
         d.color_mode = ColorMode::Cmyk;
@@ -199,6 +196,33 @@ fn share_flattening(separator: &Separator<'_>, brushes: &MaskBrushes, placed: &[
         });
     }
     same
+}
+
+/// Give image `blob` of the page the ink amounts that the process plates print of it. An RGB image stays as it
+/// is when it has partly transparent pixels, with which flattening composites all of it, and when it doesn't
+/// decode. False when the image can't hold the amounts: a CMYK image that doesn't decode, one with too many
+/// pixels, and an RGB image that flattening can leave as it is in part and whose other pixels are fully clear.
+fn take_amounts(separator: &Separator<'_>, blob: &mut ImageBlob) -> bool {
+    let printed = if !blob.is_cmyk() {
+        let inks = |c: Color| {
+            let [c, m, y, k] = separator.colors.process_inks(&c);
+            Color::cmyk(c, m, y, k)
+        };
+        match blob.convert_to_cmyk(false, inks) {
+            Ok(printed) => printed,
+            Err(NotCmyk) => {
+                let partly_clear = |(_, _, pixels): (u32, u32, Vec<u8>)| !bilevel_coverage(pixels.into_iter().skip(3).step_by(4));
+                return blob.rgba().is_none_or(partly_clear);
+            }
+        }
+    } else if separator.cmyk_images.keeps_amounts(blob) {
+        return true;
+    } else {
+        separator.cmyk_images.read(blob).ok().flatten().and_then(|(inks, _)| inks.into_cmyk_tiff(None, None))
+    };
+    let Some(printed) = printed else { return false };
+    *blob = printed;
+    true
 }
 
 impl PlateColors {
@@ -373,9 +397,9 @@ mod tests {
         Inks::new(1, 1, amounts.to_vec()).unwrap()
     }
 
-    fn rgb_pixel() -> ImageBlob {
+    fn rgb_pixel(alpha: u8) -> ImageBlob {
         let mut png = vec![];
-        let pixels = image::RgbImage::from_pixel(1, 1, image::Rgb([200, 40, 90]));
+        let pixels = image::RgbaImage::from_pixel(1, 1, image::Rgba([200, 40, 90, alpha]));
         pixels.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
         ImageBlob::png(png)
     }
@@ -425,6 +449,7 @@ mod tests {
         art.extend([instance(&mut d), in_brush(&mut d, instance)]);
         art.push(Node::new(d.alloc_id(), NodeKind::Mesh(mesh(&gold(1.0)))));
         art.push(pixel(&mut d, "press", uncoated_pixel()));
+        art.push(pixel(&mut d, "screen", rgb_pixel(255)));
         // One image that is shown as it is, colorized and in an opacity mask.
         let photo = pixel(&mut d, "photo", plate_image("Black", &inks([0, 0, 0, 120])).unwrap());
         let copied = |d: &mut Document| {
@@ -455,6 +480,7 @@ mod tests {
             let page = ProcessPage::of(&job.doc, &set).unwrap().unwrap();
             let pressed = page.art().images["press"].cmyk().unwrap();
             assert_ne!(pressed.data, [60, 120, 30, 10], "the image is converted from its own profile");
+            let separated = page.art().images["screen"].cmyk().unwrap();
             let mut flat = page.art().clone();
             leave_out(&mut flat);
             let plates = process_plates(&job);
@@ -468,6 +494,7 @@ mod tests {
                 assert_eq!(made.symbols, want.symbols, "{what}");
                 assert_eq!(made.patterns, want.patterns, "{what}");
                 assert_eq!(plate_image(ink, &pressed).unwrap().bytes, plate.images["press"].bytes, "{what}");
+                assert_eq!(plate_image(ink, &separated).unwrap().rgba(), plate.images["screen"].rgba(), "{what}");
             }
         }
     }
@@ -494,7 +521,8 @@ mod tests {
             ("a Classic gradient", |d| square(d, gradient(GradientMethod::Classic))),
             ("a brush", |d| in_brush(d, |d| square(d, gold(1.0)))),
             ("an opacity mask", |d| in_mask(d, |d| square(d, Paint::solid(Color::WHITE)))),
-            ("an RGB image", |d| pixel(d, "photo", rgb_pixel())),
+            ("an RGB image", |d| pixel(d, "photo", rgb_pixel(255))),
+            ("a see-through RGB image", |d| pixel(d, "photo", rgb_pixel(128))),
             ("a CMYK image", |d| pixel(d, "photo", ImageBlob::cmyk_tiff(&inks([60, 120, 30, 10])).unwrap())),
             ("a CMYK image with a profile", |d| pixel(d, "photo", uncoated_pixel())),
             ("a mesh with a spot ink", |d| Node::new(d.alloc_id(), NodeKind::Mesh(mesh(&gold(1.0))))),
@@ -510,6 +538,7 @@ mod tests {
             ("a Perceptual gradient", |d| square(d, gradient(GradientMethod::Perceptual))),
             ("a Perceptual gradient that an instance sets", repainted_instance),
             ("a CMYK image with transparency", |d| pixel(d, "photo", see_through_pixel())),
+            ("an RGB image with clear pixels", |d| pixel(d, "photo", rgb_pixel(0))),
             ("an image with plates of its own", |d| pixel(d, "photo", separated_pixel())),
             ("the pieces of a mesh with a spot ink", |d| cut_mesh(d, &gold(1.0))),
         ];
@@ -529,10 +558,10 @@ mod tests {
         assert_eq!(sharing(&alike, &printer), without(&["an opacity mask"]));
         // A page converts RGB pixels from sRGB with the profile of its CMYK space.
         printer.color.profile = cms::DEVICE_CMYK.into();
-        assert_eq!(sharing(&alike, &printer), without(&["an opacity mask", "an RGB image"]));
+        assert_eq!(sharing(&alike, &printer), without(&["an opacity mask", "an RGB image", "a see-through RGB image"]));
         let wide = Cms::new(&ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() }).unwrap();
         let shared = cms::with_active(Arc::new(wide), || sharing(&alike, &set));
-        assert_eq!(shared, without(&["an RGB image"]));
+        assert_eq!(shared, without(&["an RGB image", "a see-through RGB image"]));
     }
 
     /// A CMYK image that has to be converted and doesn't decode leaves each plate by itself.
@@ -574,7 +603,7 @@ mod tests {
 
         let changes: [(&str, fn(&mut Document)); _] = [
             ("an image in screen colors", |d| {
-                d.images.insert("screen".into(), rgb_pixel());
+                d.images.insert("screen".into(), rgb_pixel(255));
             }),
             ("a symbol", |d| {
                 in_symbol(d, overprint);

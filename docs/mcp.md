@@ -26009,6 +26009,7 @@ when art that prints uses one of these modes, in an object, a fill, a stroke, a 
 - The document holds an opacity mask, and the job converts colors with another profile or intent than the document.
 - The document holds an RGB or grayscale image, and the working RGB space is not sRGB or the CMYK space of the job is
   Device CMYK.
+- The document holds an RGB or grayscale image with fully clear pixels and no partly transparent ones.
 - The preset preserves alpha, or flattening makes an image that can't be stored in ink amounts.
 
 A preset with `preserveOverprints: false` drops the overprints of the art, that of brushes included;

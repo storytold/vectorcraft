@@ -118,6 +118,22 @@ pub(crate) struct PreparedNotes {
     pub(crate) flattened_contours: (usize, usize),
 }
 
+impl PreparedNotes {
+    /// Add what [`flatten_plate`] noted in `plate`, each loss once.
+    fn add_plate(&mut self, plate: Self) {
+        for loss in plate.losses {
+            if !self.losses.contains(&loss) {
+                self.losses.push(loss);
+            }
+        }
+        self.transparency_flattened |= plate.transparency_flattened;
+        self.live_text |= plate.live_text;
+        self.live_strokes |= plate.live_strokes;
+        self.flattened_contours.0 += plate.flattened_contours.0;
+        self.flattened_contours.1 += plate.flattened_contours.1;
+    }
+}
+
 /// [`prepare`], with the note on an image Print as Bitmap prints below `advanced.bitmapResolution`
 /// added to `output.notes`. `output.losses` takes what the printed copy lost
 /// ([`vectorcraft_pdf::printed_document_noting`]). It also records decode failures that leave art
@@ -391,11 +407,16 @@ impl<'a> FlatPlates<'a> {
         }
         let page = ProcessPage::of(&self.plan.doc, self.set).map_err(|e| pdf_error(super::print::PRINT, e))?;
         let Some(page) = page else { return Ok(ProcessPlates::Each) };
-        let flatten = || flatten_plate(page.art(), self.preset, self.level, pages, output);
+        let mut notes = PreparedNotes::default();
+        let flatten = || flatten_plate(page.art(), self.preset, self.level, pages, &mut notes);
         let flat = vectorcraft_pdf::in_separation_spaces(&self.plan.doc, self.set, flatten)?;
         if flat.as_ref().is_some_and(|flat| !page.gives_plates(flat)) {
+            // The page doesn't print, so the job reports only what the plates note. The counts are of all the
+            // contour gradients that were drawn.
+            output.add_plate(PreparedNotes { flattened_contours: notes.flattened_contours, ..Default::default() });
             return Ok(ProcessPlates::Each);
         }
+        output.add_plate(notes);
         Ok(ProcessPlates::Page(Box::new((page, flat))))
     }
 }

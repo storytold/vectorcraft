@@ -595,11 +595,16 @@ fn effect_mode(e: &Effect) -> Option<BlendMode> {
 
 /// Whether node `n` itself (not its children, its opacity mask or the art of its symbol) blends with Hue,
 /// Saturation, Color or Luminosity, which mix the inks of a color with each other: as an object, in a visible
-/// fill or stroke, or in a visible shadow or glow.
+/// fill or stroke, or in a visible shadow or glow. A fill or stroke at 0% opacity and a stroke without a weight
+/// show nothing, unless an effect of that stroke paints by itself.
 pub fn blends_inks_together(n: &Node) -> bool {
     let mixes = |mode: BlendMode| !mode.is_separable();
     let effects = |list: &[Effect]| list.iter().any(|e| e.visible && effect_mode(e).is_some_and(mixes));
-    let item = |i: &AppearanceItem| i.visible() && !i.paint().is_none() && (mixes(i.blend()) || effects(i.effects()));
+    let paints = |i: &AppearanceItem| match i {
+        AppearanceItem::Stroke(s) if s.width <= 0.0 => i.paints_without_input(),
+        _ => i.visible() && !i.paint().is_none(),
+    };
+    let item = |i: &AppearanceItem| i.opacity() > 0.0 && paints(i) && (mixes(i.blend()) || effects(i.effects()));
     let appearance = |ap: &Appearance| effects(&ap.effects) || ap.items.iter().any(item);
     let type_path = match &n.kind {
         NodeKind::Text(t) => t.type_path_paint.as_deref(),
@@ -879,7 +884,7 @@ mod tests {
     #[test]
     fn an_object_blends_inks_together_with_a_nonseparable_mode_that_shows() {
         type Change = fn(&mut Node);
-        let cases: [(&str, bool, Change); 9] = [
+        let cases: [(&str, bool, Change); _] = [
             ("separable modes", false, |_| {}),
             ("the object", true, |n| n.blend = BlendMode::Hue),
             ("the stroke", true, |n| {
@@ -889,6 +894,14 @@ mod tests {
             ("a hidden stroke", false, |n| {
                 let Some(AppearanceItem::Stroke(s)) = n.appearance.items.last_mut() else { panic!("no stroke") };
                 (s.blend, s.visible) = (BlendMode::Saturation, false);
+            }),
+            ("a stroke at 0% opacity", false, |n| {
+                let Some(AppearanceItem::Stroke(s)) = n.appearance.items.last_mut() else { panic!("no stroke") };
+                (s.blend, s.opacity) = (BlendMode::Saturation, 0.0);
+            }),
+            ("a stroke without a weight", false, |n| {
+                let Some(AppearanceItem::Stroke(s)) = n.appearance.items.last_mut() else { panic!("no stroke") };
+                (s.blend, s.width) = (BlendMode::Saturation, 0.0);
             }),
             ("the object's shadow", true, |n| n.appearance.effects.push(shadow("(Color)"))),
             ("a hidden shadow", false, |n| n.appearance.effects.push(Effect { visible: false, ..shadow("color") })),
