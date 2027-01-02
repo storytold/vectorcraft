@@ -1,5 +1,7 @@
 use super::char_style::CharStyle;
 use super::{Affine, Deserialize, PathData, Point, Rect, Serialize, Vec2, yes};
+use crate::rounding::same_anchor;
+use craft_geom::SubPath;
 
 /// A named character or paragraph style: the attributes it sets (a subset of [`CharStyle`] or
 /// [`ParaStyle`] fields, by their serialized names). Text using it records the name.
@@ -168,6 +170,19 @@ pub(super) fn move_anchors(path: &mut PathData, to_text: Affine, refs: &[(usize,
     // A distance: only the linear part of the document → text map applies.
     let local = to_text * d.to_point() - to_text * Point::ZERO;
     refs.iter().all(|&(si, ai)| path.anchor_mut(si, ai).map(|a| a.translate(local)).is_some())
+}
+
+/// Puts into `next` the anchors of `stored` that `xf` draws where `given`, the same subpath in document
+/// space, has them. A map to document space and back changes their numbers by a rounding error.
+pub(super) fn keep_stored_anchors(next: &mut SubPath, given: &SubPath, stored: &SubPath, xf: Affine) {
+    if given.anchors.len() != stored.anchors.len() {
+        return;
+    }
+    for ((next, given), stored) in next.anchors.iter_mut().zip(&given.anchors).zip(&stored.anchors) {
+        if same_anchor(given, &stored.transform(xf)) {
+            *next = *stored;
+        }
+    }
 }
 
 /// `x` as a fraction of a path's length (0..1; 0 when not finite).

@@ -2206,6 +2206,83 @@ fn transformed_type_bounds_follow_its_frame_or_path() {
     }
 }
 
+/// The turns at which the tests below place type on [`turned_type_path`]'s curve, in degrees.
+const TYPE_PATH_TURNS: [f64; 4] = [17.0, 31.0, 77.7, 123.4];
+
+/// Type on an open curve of three anchors, the middle one smooth, moved and turned by `deg` degrees.
+fn turned_type_path(deg: f64) -> TextObject {
+    use craft_geom::{Anchor, SubPath};
+    let (start, end) = (Point::new(20.3, 30.1), Point::new(180.3, 120.1));
+    let anchors = vec![
+        Anchor::with_handles(start, start, Point::new(80.1, 10.3)),
+        Anchor::smooth(Point::new(100.7, 90.9), Point::new(120.7, 120.9)),
+        Anchor::with_handles(end, Point::new(90.3, 150.7), end),
+    ];
+    let mut t = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+    t.kind = TextKind::OnPath { path: PathData::new(vec![SubPath::new(anchors, false)]), start: 0.0, end: None };
+    t.xf = Affine::translate((31.7, 12.9)) * craft_geom::rotate_deg(deg);
+    t
+}
+
+/// The anchors stored for the first subpath of type on a path.
+fn stored_type_path(t: &TextObject) -> Vec<craft_geom::Anchor> {
+    let TextKind::OnPath { path, .. } = &t.kind else { panic!("type on a path") };
+    path.subpaths[0].anchors.to_vec()
+}
+
+/// Type on a path takes the path that it is drawn on and keeps its stored numbers. With one anchor moved, the other
+/// anchors keep theirs, and a path of another number of anchors replaces the stored one.
+#[test]
+fn type_on_a_path_keeps_the_stored_anchors_that_are_drawn_where_the_given_path_has_them() {
+    for deg in TYPE_PATH_TURNS {
+        let mut t = turned_type_path(deg);
+        let stored = stored_type_path(&t);
+        let drawn = t.type_path_outline().unwrap();
+        assert!(t.set_type_path(&drawn));
+        assert_eq!(stored_type_path(&t), stored, "the drawn path at {deg}°");
+
+        let mut moved = drawn.clone();
+        moved.anchor_mut(0, 1).unwrap().translate(Vec2::new(5.0, 7.0));
+        assert!(t.set_type_path(&moved));
+        let now = stored_type_path(&t);
+        assert_eq!((now[0], now[2]), (stored[0], stored[2]), "one anchor moved at {deg}°");
+        let off = t.xf * now[1].p - (t.xf * stored[1].p + Vec2::new(5.0, 7.0));
+        assert!(off.hypot() < 1e-9, "the moved anchor at {deg}° is {off:?} off");
+
+        let mut shorter = drawn;
+        shorter.subpaths[0].anchors.remove(0);
+        assert!(t.set_type_path(&shorter));
+        let outline = t.type_path_outline().unwrap();
+        let off: Vec<f64> = outline.anchors().zip(shorter.anchors()).map(|((.., is), (.., given))| (is.p - given.p).hypot()).collect();
+        assert_eq!(off.len(), 2, "one anchor fewer at {deg}°");
+        assert!(off.iter().all(|d| *d < 1e-9), "one anchor fewer at {deg}°: {off:?}");
+    }
+}
+
+/// The handles of type on a turned path take a place once: the same edit again leaves the stored numbers as they are.
+#[test]
+fn a_handle_of_a_type_path_that_has_its_place_keeps_its_stored_numbers() {
+    type Edit = fn(&mut TextObject, Point) -> bool;
+    let edits: [(&str, Edit); _] = [
+        ("one handle", |t, at| t.set_path_handle((0, 1), false, at, false)),
+        ("a handle and its mirror image", |t, at| t.set_path_handle_with_symmetry((0, 1), true, at, false, true)),
+        ("the length of both handles", |t, at| t.scale_path_handles((0, 1), false, at)),
+    ];
+    for deg in TYPE_PATH_TURNS {
+        for (x, y) in [(90.1, 20.3), (33.3, 141.7), (171.9, 7.1), (12.7, 88.8)] {
+            for (name, edit) in edits {
+                let mut t = turned_type_path(deg);
+                let before = stored_type_path(&t);
+                assert!(edit(&mut t, Point::new(x, y)));
+                let once = stored_type_path(&t);
+                assert_ne!(once, before, "{name} to ({x}, {y}) at {deg}°");
+                assert!(edit(&mut t, Point::new(x, y)));
+                assert_eq!(stored_type_path(&t), once, "{name} to ({x}, {y}) again at {deg}°");
+            }
+        }
+    }
+}
+
 /// Type on an open path may start before the path's start: the start is kept, saved and read back,
 /// while the start bracket stays at the path's start. On a closed path, and for a start that is not
 /// finite, the start is the start bracket as before.

@@ -61,6 +61,24 @@ fn undo_depth(s: &Session) -> usize {
     s.doc().unwrap().history.undo.len()
 }
 
+/// How many undo and redo steps the document has.
+fn steps(s: &Session) -> (usize, usize) {
+    (undo_depth(s), s.doc().unwrap().history.redo.len())
+}
+
+/// The object that `command` makes of `params`, selected and without a fill, so that the erasers take an open path as a line.
+fn unfilled(s: &mut Session, command: &str, params: &Value) -> NodeId {
+    let id = id_of(&s.execute(command, params).unwrap());
+    s.execute("paint.setFill", &json!({"ids": [id.0], "none": true})).unwrap();
+    select(s, &[id]);
+    id
+}
+
+/// How many anchors each contour of `id` has.
+fn anchor_counts(s: &Session, id: NodeId) -> Vec<usize> {
+    geometry(s, id).0.subpaths.iter().map(|sp| sp.anchors.len()).collect()
+}
+
 #[test]
 fn line_cut_splits_a_shape_in_one_undo_step() {
     let mut s = session();
@@ -416,6 +434,192 @@ fn later_cuts_keep_the_pieces_of_a_compound_clipping_path_apart() {
         assert_eq!(heights.len(), want.len(), "{command}: {heights:?}");
         assert!(heights.iter().zip(&want).all(|(got, want)| (got - want).abs() < 1e-3), "{command}: {heights:?}");
     }
+}
+
+/// The same cut made again keeps the document, the selection and the undo and redo steps.
+#[test]
+fn a_cut_made_again_changes_nothing() {
+    let curve = "M20 30C80 10 90 150 180 120";
+    let closed = "M20 60C40 0 150 10 170 80C190 160 60 180 20 60Z";
+    let two = "M10 10L100 40M10 60C40 20 80 90 100 60";
+    let drag = json!([[90, 0], [100, 200]]);
+    for (d, command, params) in [
+        (curve, "path.lineCut", json!({"from": [60, 0], "to": [100, 200]})),
+        (two, "path.lineCut", json!({"from": [50, 0], "to": [61, 100]})),
+        (two, "path.rectCut", json!({"rect": [30, 0, 40, 200]})),
+        (curve, "path.mirrorCut", json!({"axis": "free", "from": [60, 0], "to": [100, 200]})),
+        (two, "path.mirrorCut", json!({"axis": "free", "from": [50, 0], "to": [61, 100]})),
+        ("M20 30L180 120", "path.mirrorCut", json!({"axis": "vertical", "from": [90.3, 0]})),
+        // Both ends are on the axis, so the first cut closes the path and the second one cuts a filled shape.
+        ("M60 20C10 60 30 140 80 190", "path.mirrorCut", json!({"axis": "free", "from": [60, 20], "to": [80, 190]})),
+        // The second cut can leave a short segment along the axis at each end of the filled shape.
+        ("M50.5 0C49.5 0 49.5 100 50.5 100", "path.mirrorCut", json!({"axis": "vertical", "from": [50, 0], "keep": "left"})),
+        (closed, "path.mirrorCut", json!({"axis": "free", "from": [60, 0], "to": [100, 200]})),
+        (closed, "path.mirrorCut", json!({"axis": "free", "from": [10, 40], "to": [180, 110]})),
+        (curve, "path.eraseSegments", json!({"points": drag, "width": 8})),
+        (closed, "path.eraseSegments", json!({"points": drag, "width": 8})),
+        (two, "path.eraseSegments", json!({"points": drag, "width": 8})),
+        (curve, "path.eraseRegion", json!({"points": drag, "size": 10})),
+        (two, "path.eraseRegion", json!({"rect": [50, 0, 20, 200]})),
+    ] {
+        let mut s = session();
+        unfilled(&mut s, "path.create", &json!({"d": d}));
+        let whole = s.doc().unwrap().doc.clone();
+        s.execute(command, &params).unwrap();
+        assert!(!s.doc().unwrap().same_content(&whole), "{command} {params} cuts {d}");
+        s.execute("object.move", &json!({"dx": 3, "dy": 0})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let st = s.doc().unwrap();
+        let (cut, selected, count) = (st.doc.clone(), st.selection.objects.clone(), steps(&s));
+        assert_eq!(count.1, 1, "the move can be redone");
+        s.execute(command, &params).unwrap();
+        let st = s.doc().unwrap();
+        assert!(st.same_content(&cut), "{command} {params} on {d}");
+        assert_eq!((&st.selection.objects, steps(&s)), (&selected, count), "{command} {params} on {d}");
+    }
+}
+
+#[test]
+fn rect_cut_trims_a_short_open_path_to_the_edge() {
+    let mut s = session();
+    let id = unfilled(&mut s, "path.create", &json!({"d": "M10 20L10.00008 20"}));
+    let params = json!({"rect": [10.00005, 0, 50, 50]});
+    let before = undo_depth(&s);
+    s.execute("path.rectCut", &params).unwrap();
+    let outline = geometry(&s, id);
+    let anchors = &outline.0.subpaths[0].anchors;
+    assert_eq!(anchors.len(), 2);
+    assert!((anchors[0].p.x - 10.00005).abs() <= 2e-9, "{:?}", anchors[0].p);
+    assert_eq!(anchors[1].p.x, 10.00008);
+    assert_eq!(undo_depth(&s), before + 1);
+    let st = s.doc().unwrap();
+    let (cut, selected, count) = (st.doc.clone(), st.selection.objects.clone(), steps(&s));
+    s.execute("path.rectCut", &params).unwrap();
+    let st = s.doc().unwrap();
+    assert!(st.same_content(&cut));
+    assert_eq!((&st.selection.objects, steps(&s)), (&selected, count));
+}
+
+#[test]
+fn mirror_cut_keeps_an_open_path_near_the_axis_apart_from_its_reflection() {
+    let mut s = session();
+    let id = unfilled(&mut s, "path.create", &json!({"d": "M49.9995 20L49.9995 200"}));
+    let params = json!({"axis": "vertical", "from": [50, 0], "keep": "left"});
+    let before = undo_depth(&s);
+    s.execute("path.mirrorCut", &params).unwrap();
+    let (outline, _) = geometry(&s, id);
+    assert_eq!(outline.subpaths.len(), 2);
+    for (sp, x) in outline.subpaths.iter().zip([49.9995, 50.0005]) {
+        assert!(!sp.closed);
+        assert_eq!(sp.anchors.len(), 2);
+        assert!(sp.anchors.iter().all(|a| (a.p.x - x).abs() <= 1e-9));
+    }
+    assert_eq!(undo_depth(&s), before + 1);
+    let st = s.doc().unwrap();
+    let (cut, selected, count) = (st.doc.clone(), st.selection.objects.clone(), steps(&s));
+    s.execute("path.mirrorCut", &params).unwrap();
+    let st = s.doc().unwrap();
+    assert!(st.same_content(&cut));
+    assert_eq!((&st.selection.objects, steps(&s)), (&selected, count));
+}
+
+#[test]
+fn mirror_cut_joins_a_near_axis_open_path_at_its_end_on_the_axis() {
+    let mut s = session();
+    let id = unfilled(&mut s, "path.create", &json!({"d": "M49.9995 20L50 30"}));
+    let params = json!({"axis": "vertical", "from": [50, 0], "keep": "left"});
+    s.execute("path.mirrorCut", &params).unwrap();
+    let (outline, _) = geometry(&s, id);
+    assert_eq!(outline.subpaths.len(), 1);
+    let sp = &outline.subpaths[0];
+    assert!(!sp.closed);
+    assert_eq!(sp.anchors.len(), 3);
+    let join = sp.anchors[1].p;
+    assert_eq!((join.x, join.y), (50.0, 30.0));
+    assert!(sp.anchors[0].p.x < join.x && join.x < sp.anchors[2].p.x);
+    let st = s.doc().unwrap();
+    let (cut, selected, count) = (st.doc.clone(), st.selection.objects.clone(), steps(&s));
+    s.execute("path.mirrorCut", &params).unwrap();
+    let st = s.doc().unwrap();
+    assert!(st.same_content(&cut));
+    assert_eq!((&st.selection.objects, steps(&s)), (&selected, count));
+}
+
+/// A path that lies on the cutting line is not split by it, and one on the axis is its own reflection.
+#[test]
+fn a_path_on_the_line_of_the_cut_stays_as_it_is() {
+    // The distances of points on a slanted line from that line are rounding errors on either side.
+    let slanted = json!({"axis": "free", "from": [10, 10], "to": [97, 61.3]});
+    for (d, command, params) in [
+        ("M10 10L97 61.3", "path.lineCut", json!({"from": [10, 10], "to": [97, 61.3]})),
+        ("M10 10L97 61.3", "path.lineCut", json!({"from": [97, 61.3], "to": [10, 10]})),
+        ("M10 10L97 61.3", "path.mirrorCut", slanted),
+        ("M50.1 20L50.1 200", "path.mirrorCut", json!({"axis": "vertical", "from": [50.1, 0]})),
+    ] {
+        let mut s = session();
+        let id = unfilled(&mut s, "path.create", &json!({"d": d}));
+        let (whole, before) = (geometry(&s, id), undo_depth(&s));
+        let out = s.execute(command, &params).unwrap();
+        assert_eq!((geometry(&s, id), undo_depth(&s)), (whole, before), "{command} {params}");
+        assert_eq!(out["removed"], 0, "{command} {params}");
+        // A line cut names only the objects that it splits.
+        let named = if command == "path.mirrorCut" { vec![id] } else { vec![] };
+        assert_eq!(ids(&out), named, "{command} {params}");
+    }
+}
+
+/// The halves meet in the same points on the axis, so they become one contour also where those points are rounded.
+#[test]
+fn mirror_cut_joins_both_halves_across_a_slanted_axis() {
+    let triangle = json!({"cx": 120, "cy": 90, "radius": 44, "sides": 3});
+    let frame = json!({"x": 30, "y": 40, "width": 140, "height": 90});
+    for (command, params, from, to) in [
+        ("shape.polygon", triangle.clone(), [60, 0], [100, 200]),
+        ("shape.polygon", triangle, [90, 0], [140, 200]),
+        ("shape.ellipse", frame.clone(), [60, 0], [140, 200]),
+        ("shape.rectangle", frame, [60, 0], [140, 200]),
+    ] {
+        let mut s = session();
+        let id = unfilled(&mut s, command, &params);
+        s.execute("path.mirrorCut", &json!({"axis": "free", "from": from, "to": to})).unwrap();
+        assert_eq!(anchor_counts(&s, id).len(), 1, "{command} {params} across {from:?} to {to:?}");
+    }
+}
+
+/// An open path and its reflection share one anchor on the axis, and a straight one gets no handles there, however often
+/// it is cut.
+#[test]
+fn mirror_cut_adds_one_anchor_to_an_open_path_at_the_axis() {
+    for (d, handles) in [("M20 30L180 120", false), ("M20 30C80 10 90 150 180 120", true)] {
+        for params in [json!({"axis": "vertical", "from": [90.3, 0]}), json!({"axis": "free", "from": [60, 0], "to": [100, 200]})] {
+            let mut s = session();
+            let id = unfilled(&mut s, "path.create", &json!({"d": d}));
+            for turn in 1..=3 {
+                s.execute("path.mirrorCut", &params).unwrap();
+                assert_eq!(anchor_counts(&s, id), [3], "{d} {params}, run {turn}");
+                let joint = geometry(&s, id).0.subpaths[0].anchors[1];
+                assert_eq!((joint.has_in(), joint.has_out()), (handles, handles), "{d} {params}, run {turn}");
+            }
+        }
+    }
+}
+
+/// Of several objects, one that is its own reflection already keeps its outline. It stays selected and among the ids.
+#[test]
+fn mirror_cut_keeps_an_object_that_is_its_own_reflection() {
+    let mut s = session();
+    let params = json!({"axis": "vertical", "from": [90.3, 0]});
+    let done = unfilled(&mut s, "path.create", &json!({"d": "M20 60C40 0 150 10 170 80C190 160 60 180 20 60Z"}));
+    s.execute("path.mirrorCut", &params).unwrap();
+    let outline = geometry(&s, done);
+    let other = path(&mut s, &[(40.0, 200.0), (120.0, 220.0), (40.0, 260.0)], true);
+    select(&mut s, &[done, other]);
+    let before = undo_depth(&s);
+    let out = s.execute("path.mirrorCut", &params).unwrap();
+    assert_eq!((ids(&out), &out["removed"]), (vec![done, other], &json!(0)));
+    assert_eq!(s.doc().unwrap().selection.objects, [done, other]);
+    assert_eq!((geometry(&s, done), undo_depth(&s)), (outline, before + 1));
+    assert!(near(bounds(&s, other), Rect::new(40.0, 200.0, 140.6, 260.0)), "{:?}", bounds(&s, other));
 }
 
 #[test]

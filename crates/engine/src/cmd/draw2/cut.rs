@@ -12,6 +12,7 @@ use super::{
 use kurbo::{CubicBez, Line, ParamCurveExtrema, PathSeg};
 use vectorcraft_brush::{Brush, BrushKind, Calligraphic, Variation};
 use vectorcraft_doc::StrokeLayer;
+use vectorcraft_doc::rounding::same_point;
 use vectorcraft_tools::draw2::{MAX_FIT_TOLERANCE, MIN_FIT_TOLERANCE};
 
 /// Longer sweeps keep the sampled cutter and avoid doing an additional whole-gesture fit.
@@ -124,16 +125,74 @@ fn segment_part(sp: &SubPath, i: usize, t0: f64, t1: f64) -> CubicBez {
     }
 }
 
-/// The pieces of `sp` where `remove(point)` is false. `None` when nothing is removed. Each segment
-/// uses 24 through 4096 even samples, aiming for spacing no greater than `step` pt, plus the
-/// parameters supplied by `extra`.
+/// A part of a contour: the segment, and its first and last parameter.
+type Part = (usize, f64, f64);
+
+/// Adds a part of `sp` to `run`. A part of no length is left out, because its ends would be two anchors in one place. A
+/// whole segment always stays.
+fn push_part(sp: &SubPath, run: &mut Vec<Part>, part: Part) {
+    let (i, t0, t1) = part;
+    let whole = t0 == 0.0 && t1 == 1.0;
+    let c = segment_part(sp, i, t0, t1);
+    if whole || ![c.p1, c.p2, c.p3].iter().all(|q| same_point(c.p0, *q)) {
+        run.push(part);
+    }
+}
+
+/// The parameters beside the place between `from` and `to` where `holds` changes: the last one found where it holds and
+/// the first one where it does not. It holds at `from` and not at `to`.
+fn change_between(from: f64, to: f64, holds: &dyn Fn(f64) -> bool) -> (f64, f64) {
+    let (mut before, mut after) = (from, to);
+    for _ in 0..60 {
+        let m = 0.5 * (before + after);
+        if m <= before || m >= after {
+            break;
+        }
+        if holds(m) { before = m } else { after = m }
+    }
+    (before, after)
+}
+
+/// The contour that the consecutive `parts` of `sp` make.
+fn piece_of(sp: &SubPath, parts: &[Part]) -> SubPath {
+    let mut anchors: Vec<Anchor> = vec![];
+    for &(i, t0, t1) in parts {
+        let c = segment_part(sp, i, t0, t1);
+        match anchors.last_mut() {
+            Some(a) => a.h_out = c.p1,
+            None => anchors.push(Anchor { h_out: c.p1, ..Anchor::corner(c.p0) }),
+        }
+        anchors.push(Anchor { p: c.p3, h_in: c.p2, h_out: c.p3, kind: AnchorKind::Corner });
+    }
+    for a in &mut anchors {
+        *a = Anchor::with_handles(a.p, a.h_in, a.h_out);
+    }
+    SubPath::new(anchors, false)
+}
+
+/// Whether two contours have the same segments in the same order, with every point `near` the other contour's. Handles
+/// that no segment uses, at the ends of an open contour, do not count.
+pub(in super::super) fn same_segments(a: &SubPath, b: &SubPath, near: &dyn Fn(Point, Point) -> bool) -> bool {
+    a.closed == b.closed
+        && a.anchors.len() == b.anchors.len()
+        && a.anchors.iter().zip(b.anchors.iter()).all(|(x, y)| near(x.p, y.p))
+        && (0..a.segment_count()).all(|i| {
+            let (x, y) = (a.segment(i), b.segment(i));
+            near(x.p1, y.p1) && near(x.p2, y.p2)
+        })
+}
+
+/// The pieces of `sp` where `remove(point)` is false. `None` when nothing is removed, or only a length that rounding
+/// leaves at an end of an open contour. A piece ends at the last point found that stays, so the same cut of a piece
+/// removes nothing. Each segment uses 24 through 4096 even samples, aiming for spacing no greater than `step` pt, plus
+/// the parameters supplied by `extra`.
 fn cut_subpath(sp: &SubPath, step: f64, remove: &dyn Fn(Point) -> bool, extra: &dyn Fn(CubicBez) -> Vec<f64>) -> Option<Vec<SubPath>> {
     let nseg = sp.segment_count();
     if nseg == 0 {
         return sp.anchors.first().filter(|a| remove(a.p)).map(|_| vec![]);
     }
-    let mut runs: Vec<Vec<(usize, f64, f64)>> = vec![];
-    let mut cur: Vec<(usize, f64, f64)> = vec![];
+    let mut runs: Vec<Vec<Part>> = vec![];
+    let mut cur: Vec<Part> = vec![];
     let mut any = false;
     for i in 0..nseg {
         let c = sp.segment(i);
@@ -158,18 +217,13 @@ fn cut_subpath(sp: &SubPath, step: f64, remove: &dyn Fn(Point) -> bool, extra: &
         for t in ts {
             let rm = removed_at(t);
             if rm != prev_rm {
-                let (mut lo, mut hi) = (prev_t, t);
-                for _ in 0..30 {
-                    let m = 0.5 * (lo + hi);
-                    if removed_at(m) == prev_rm { lo = m } else { hi = m }
-                }
-                let b = 0.5 * (lo + hi);
+                let (before, after) = change_between(prev_t, t, &|m| removed_at(m) == prev_rm);
                 if prev_rm {
-                    start = Some(b);
+                    start = Some(after);
                 } else {
                     any = true;
                     if let Some(s) = start.take() {
-                        cur.push((i, s, b));
+                        push_part(sp, &mut cur, (i, s, before));
                     }
                     runs.push(std::mem::take(&mut cur));
                 }
@@ -178,7 +232,7 @@ fn cut_subpath(sp: &SubPath, step: f64, remove: &dyn Fn(Point) -> bool, extra: &
             prev_rm = rm;
         }
         if let Some(s) = start {
-            cur.push((i, s, 1.0));
+            push_part(sp, &mut cur, (i, s, 1.0));
         }
     }
     if !cur.is_empty() {
@@ -199,7 +253,7 @@ fn cut_subpath(sp: &SubPath, step: f64, remove: &dyn Fn(Point) -> bool, extra: &
             }
         }
     }
-    let out = runs
+    let out: Vec<SubPath> = runs
         .iter()
         // A piece within one segment is kept when it spans more than 0.0001 of the segment's t, or
         // when its control polygon is longer than 0.001 pt (a piece of a very long segment).
@@ -208,24 +262,11 @@ fn cut_subpath(sp: &SubPath, step: f64, remove: &dyn Fn(Point) -> bool, extra: &
             let c = segment_part(sp, i, t0, t1);
             r.len() > 1 || t1 - t0 > 1e-4 || (c.p1 - c.p0).hypot() + (c.p2 - c.p1).hypot() + (c.p3 - c.p2).hypot() > 1e-3
         })
-        .map(|r| {
-            let mut anchors: Vec<Anchor> = vec![];
-            for &(i, t0, t1) in r {
-                let c = segment_part(sp, i, t0, t1);
-                match anchors.last_mut() {
-                    Some(a) => a.h_out = c.p1,
-                    None => anchors.push(Anchor { h_out: c.p1, ..Anchor::corner(c.p0) }),
-                }
-                anchors.push(Anchor { p: c.p3, h_in: c.p2, h_out: c.p3, kind: AnchorKind::Corner });
-            }
-            for a in &mut anchors {
-                *a = Anchor::with_handles(a.p, a.h_in, a.h_out);
-            }
-            SubPath::new(anchors, false)
-        })
+        .map(|r| piece_of(sp, r))
         .filter(|s| s.anchors.len() >= 2)
         .collect();
-    Some(out)
+    let uncut = matches!(out.as_slice(), [whole] if same_segments(sp, whole, &same_point));
+    (!uncut).then_some(out)
 }
 
 /// Erase from an outline path (open or closed) where `remove` holds, aiming to sample every `step`
@@ -1447,7 +1488,36 @@ mod eraser_area_tests {
     use craft_geom::shapes::rectangle;
     use vectorcraft_doc::{Appearance, Node};
 
-    use super::{Document, FillRule, NodeKind, PathData, Point, Rect, SubPath, closing_chords, cut_subpath, erase_filled_area, erase_target, po};
+    use super::{
+        Anchor, Document, FillRule, NodeKind, PathData, Point, Rect, SubPath, closing_chords, cut_subpath, erase_filled_area, erase_target, po,
+    };
+
+    /// Each piece ends at points that stay, so the same cut leaves it as it is.
+    #[test]
+    fn a_piece_is_not_cut_again_at_its_ends() {
+        let (from, to) = (Point::new(20.0, 30.0), Point::new(180.0, 120.0));
+        let curve = SubPath::new(
+            vec![Anchor::with_handles(from, from, Point::new(80.0, 10.0)), Anchor::with_handles(to, Point::new(90.0, 150.0), to)],
+            false,
+        );
+        for at in [37.3, 60.0, 101.7, 150.1] {
+            let gone = |q: Point| (q.x - at).abs() < 4.0;
+            let pieces = cut_subpath(&curve, 2.0, &gone, &|_| vec![]).unwrap();
+            assert_eq!(pieces.len(), 2, "a gap at {at}");
+            for piece in &pieces {
+                assert_eq!(cut_subpath(piece, 2.0, &gone, &|_| vec![]), None, "a gap at {at}: {piece:?}");
+            }
+        }
+    }
+
+    /// The part of a segment between an anchor and a cut right behind it has no length, and the piece ends at the anchor.
+    #[test]
+    fn a_cut_at_an_anchor_adds_no_second_anchor_there() {
+        let line = SubPath::polyline(&[0.0, 10.0, 20.0].map(|x| Point::new(x, 0.0)), false);
+        let pieces = cut_subpath(&line, 2.0, &|q: Point| q.x > 10.0, &|_| vec![]).unwrap();
+        let places: Vec<Vec<Point>> = pieces.iter().map(|piece| piece.anchors.iter().map(|a| a.p).collect()).collect();
+        assert_eq!(places, [[Point::new(0.0, 0.0), Point::new(10.0, 0.0)]]);
+    }
 
     /// The formula of a cubic misses these coordinates by a rounding error at many places on a side.
     #[test]

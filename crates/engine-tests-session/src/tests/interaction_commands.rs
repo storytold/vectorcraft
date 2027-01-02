@@ -761,7 +761,7 @@ fn a_step_in_a_batch_uses_the_paint_a_standalone_step_applied_before_it() {
     failing.push(json!({"command": "paint.setFill", "params": {"swatch": "No Such Swatch"}}));
     s.execute("command.batch", &json!({"commands": failing})).unwrap_err();
     assert_eq!(remembered(&s), before, "a failed batch remembers no paint");
-    // An Undo step takes back the step before the batch, which is not to be the one that drew the square.
+    // The Undo step takes back the stroke, whose color is still the newest one used.
     s.execute("paint.setFill", &json!({"color": "#808080"})).unwrap();
     steps.push(json!({"command": "select.none", "params": {}}));
     s.execute("command.batch", &json!({"commands": steps})).unwrap();

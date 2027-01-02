@@ -398,6 +398,9 @@
 //! `untargeted-field` also reads code that ships: a number field that shows a value of the selection and
 //! keeps a value typed for one object when another is selected ([`untargeted_field`]).
 //!
+//! `unscoped-field` also reads code that ships: a number field that runs a command for each value that is
+//! typed in it and records an undo step each time ([`unscoped_field`]).
+//!
 //! `joined-warning` also reads code that ships: several warnings of a command that reach the interface as one
 //! text, which it cannot translate ([`joined_warning`]).
 //!
@@ -644,6 +647,7 @@ mod unpainted_bounds;
 mod unpainted_stroke;
 mod unread_params;
 mod unread_stroke;
+mod unscoped_field;
 mod unseeded_random;
 mod unseen_move;
 mod unsettled;
@@ -832,6 +836,7 @@ pub enum Rule {
     UnnamedArea,
     IdleFrame,
     UntargetedField,
+    UnscopedField,
     UnmarkedClipPaint,
     LostSymbolSize,
     ComplexType,
@@ -989,6 +994,7 @@ impl Rule {
         Rule::UnnamedArea,
         Rule::IdleFrame,
         Rule::UntargetedField,
+        Rule::UnscopedField,
         Rule::UnmarkedClipPaint,
         Rule::LostSymbolSize,
         Rule::ComplexType,
@@ -1146,6 +1152,7 @@ impl Rule {
             Rule::UnnamedArea => "unnamed-area",
             Rule::IdleFrame => "idle-frame",
             Rule::UntargetedField => "untargeted-field",
+            Rule::UnscopedField => "unscoped-field",
             Rule::UnmarkedClipPaint => "unmarked-clip-paint",
             Rule::LostSymbolSize => "lost-symbol-size",
             Rule::ComplexType => "complex-type",
@@ -1520,6 +1527,9 @@ impl Rule {
             Rule::UntargetedField => {
                 "add `.edit_target(selection_target(app))`, or `shape_edit_target(app)` where the edit clears the selected anchors. If the value is no value of the selection, say so in an allow comment"
             }
+            Rule::UnscopedField => {
+                "apply the edit with `apply_scoped_number`, `apply_number` or `apply_edits` of crates/ui-egui/src/edits.rs, which record one undo step for it. If the command records no undo step, say so in an allow comment"
+            }
             Rule::UnmarkedClipPaint => {
                 "call `mark_clip_paint` on each part before anything reads its strokes, so the effects of an instance's fill and stroke leave it as it is. If no instance is around the art here, or the art is only counted, say so in an allow comment"
             }
@@ -1689,6 +1699,7 @@ fn route_gate_changed(
 /// An `unnamed-area` hit also counts if the area lost its `widget_info`.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts, and an `untargeted-field`
 /// hit if the field lost its target.
+/// An `unscoped-field` hit also counts if a function that the value goes through starts to run a command.
 /// An `unmade-folder` hit also counts if the test lost the line that made the folder.
 /// `joined-values`, `default-extras`, `letter-paper`, `brush-reach` and `bare-decoder` read the code that ships as well.
 /// A `short-limit` hit also counts if the local or the constant that it reads got a shorter time, or if
@@ -1741,6 +1752,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::UnnamedArea
             | Rule::IdleFrame
             | Rule::UntargetedField
+            | Rule::UnscopedField
             | Rule::UnmadeFolder
             | Rule::UnmarkedClipPaint
             | Rule::LostSymbolSize
@@ -4583,6 +4595,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(unnamed_area::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
     hits.extend(untargeted_field::hits(&file, inherited_cfgs));
+    hits.extend(unscoped_field::hits(&file, inherited_cfgs));
     hits.extend(unmarked_paint::hits(&file, inherited_cfgs));
     hits.extend(symbol_size::hits(&file, inherited_cfgs));
     hits.extend(complex_type::hits(&file, &ctx.lints_off));

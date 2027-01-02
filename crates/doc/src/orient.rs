@@ -40,9 +40,9 @@ impl OrientedBox {
     pub fn to_local(&self, p: Point) -> Point {
         self.to_doc().inverse() * p
     }
-    /// `a`, a transform of the turned frame, as a page transform.
+    /// `a`, a transform of the turned frame, as a page transform. The identity stays the identity in any frame.
     pub fn conjugate(&self, a: Affine) -> Affine {
-        if self.angle == 0.0 { a } else { self.to_doc() * a * self.to_doc().inverse() }
+        if self.angle == 0.0 || a == Affine::IDENTITY { a } else { self.to_doc() * a * self.to_doc().inverse() }
     }
     pub fn center(&self) -> Point {
         self.to_doc() * self.rect.center()
@@ -121,14 +121,20 @@ pub fn has_shear(xf: Affine) -> bool {
     lx > 1e-9 && ly > 1e-9 && (a * c + b * d).abs() > 1e-6 * lx * ly
 }
 
+/// The turn from the angle `from` to the angle `to` (degrees, in (-180, 180]): 0 when the two are the same
+/// within [`EPS_DEG`] or one of them is not finite.
+fn turn_between(from: f64, to: f64) -> f64 {
+    let turn = normalize_deg(to - from);
+    if turn.is_finite() && turn.abs() > EPS_DEG { turn } else { 0.0 }
+}
+
 /// The turn (counter-clockwise degrees) from the boxes of art placed by a symbol instance's
 /// transform `xf` to the instance's own box at `angle`: 0 while the box turns with the transform,
 /// otherwise the change Reset Bounding Box made to it. Under a mirroring `xf` the instance's box can
 /// stand 180° from the one `xf` gives in one step ([`transformed_angle`] keeps the angle nearer the
 /// one before at each step); the turn is then 180°, so the art's boxes match the instance's.
 pub fn placed_turn(angle: f64, xf: Affine) -> f64 {
-    let turn = normalize_deg(angle - transformed_angle(0.0, xf));
-    if turn.is_finite() && turn.abs() > EPS_DEG { turn } else { 0.0 }
+    turn_between(transformed_angle(0.0, xf), angle)
 }
 
 impl MaskScope {
@@ -525,6 +531,11 @@ impl Document {
         let Some(first) = angles.next() else { return 0.0 };
         if angles.all(|a| normalize_deg(a - first).abs() <= EPS_DEG) { first } else { 0.0 }
     }
+    /// The turn (counter-clockwise degrees, in (-180, 180]) that takes the bounding box of `ids` from the angle it
+    /// stands at ([`Document::bbox_angle`]) to `angle`: 0 when it stands there already, within a millionth of a degree.
+    pub fn turn_to(&self, ids: &[NodeId], angle: f64) -> f64 {
+        turn_between(self.bbox_angle(ids), normalize_deg(angle))
+    }
     /// The bounding box of `ids` square to their shared angle ([`Document::bbox_angle`]):
     /// geometric bounds, or `visual` with their strokes, symbol instances measured by their art
     /// ([`Document::bounds_of`]).
@@ -616,6 +627,41 @@ mod tests {
         assert!(close(transformed_angle(170.0, rot(20.0)), -170.0));
         assert_eq!(transformed_angle(30.0, Affine::translate((5.0, 7.0))), 30.0);
         assert_eq!(transformed_angle(45.0, rot(-45.0)), 0.0);
+    }
+
+    /// The turn of a box to an angle: none when it stands there but for rounding, or a whole number of turns away.
+    #[test]
+    fn a_box_turns_to_an_angle_by_the_shortest_way_and_not_at_all_when_it_stands_there() {
+        let mut d = Document::new(500.0, 500.0);
+        let (id, layer) = (d.alloc_id(), d.layers[0].id);
+        d.insert(Some(layer), 0, Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art())).unwrap();
+        for (stands, asked, turn) in [
+            (30.0, 30.0, 0.0),
+            (30.0, 390.0, 0.0),
+            (30.0, -330.0, 0.0),
+            (30.0, 30.0 + EPS_DEG / 2.0, 0.0),
+            (30.0 - EPS_DEG / 2.0, 30.0, 0.0),
+            (30.0, 30.0 + EPS_DEG * 2.0, EPS_DEG * 2.0),
+            (30.0, 75.0, 45.0),
+            (-170.0, 170.0, -20.0),
+            (0.0, 360.0, 0.0),
+            (0.0, -180.0, 180.0),
+            (30.0, 1e9, -110.0),
+            (30.0, f64::NAN, 0.0),
+        ] {
+            d.node_mut(id).unwrap().bbox_angle = stands;
+            let got = d.turn_to(&[id], asked);
+            assert!(close(got, turn) && (turn != 0.0 || got == 0.0), "from {stands}° to {asked}°: {got}°");
+        }
+        assert_eq!(d.turn_to(&[], 45.0), 45.0, "a selection of nothing stands at 0°");
+    }
+
+    /// No transform in the turned frame is none on the page, at every angle.
+    #[test]
+    fn the_identity_of_a_turned_frame_is_the_identity_on_the_page() {
+        for angle in (-180..=180).map(f64::from) {
+            assert_eq!(OrientedBox { angle, rect: Rect::ZERO }.conjugate(Affine::IDENTITY), Affine::IDENTITY, "{angle}°");
+        }
     }
 
     #[test]

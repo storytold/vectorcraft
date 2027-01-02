@@ -1125,7 +1125,22 @@ A hit of either rule on an unchanged line also fails the lint when the base did 
 
 A `NumberField` keeps what the user has typed and not entered while its panel shows it. When another object is selected in between, Enter gives the value to that object. Give a field that shows a value of the selection `.edit_target(selection_target(app))`, from `crates/ui-egui/src/panels/transform.rs`: the field drops the value when the target changes. Use `shape_edit_target(app)` where the edit itself clears the selected anchors.
 
-The lint fails on a hit of `untargeted-field`, which reads the code of `crates/ui-egui` that ships, without its dialogs. In a file that calls `apply_edits`, `apply_event`, `apply_number` or `apply_number_event`, it reports a `NumberField` made with `Bind::given`, and a `fields::size_field`, in a function that names no `edit_target`. It does not report a function that returns the field. It does not find a field without a target in a function that gives one to another field, or a field in a file that calls none of these functions. For a value that is no value of the selection, such as a preference, write `// test-lint: allow untargeted-field <reason>` above the field.
+The lint fails on a hit of `untargeted-field`, which reads the code of `crates/ui-egui` that ships, without its dialogs. In a file that calls a function of `crates/ui-egui/src/edits.rs` whose name begins with `apply_`, such as `apply_edits` or `apply_scoped_number`, it reports a `NumberField` made with `Bind::given`, and a `fields::size_field`, in a function that names no `edit_target`. It does not report a function that returns the field. It does not find a field without a target in a function that gives one to another field, or a field in a file that calls none of these functions. For a value that is no value of the selection, such as a preference, write `// test-lint: allow untargeted-field <reason>` above the field.
+
+### Number fields that record an undo step for each digit
+
+A number field gives a value for each digit that is typed, each step of a drag and each repeat of an arrow key. Code that runs a command for each of these values records an undo step each time: typing `125` records three. Apply the edit with `apply_scoped_number`, `apply_number` or `apply_edits` of `crates/ui-egui/src/edits.rs`, which record one undo step for it.
+
+The lint fails on a hit of `unscoped-field`, which reads the code of `crates/ui-egui` that ships, without its dialogs. It follows each value that `landed()` or `value()` reads from an edit through the locals, the functions and the closures of the file. It reports the read when the value, or a condition on it, leads to a `run`, an `execute` or an `invoke` with the ID of a command. It does not report:
+
+- a control that gives one value for each click, such as a `Checkbox`;
+- code that runs only once the edit ends, as indicated by `committed()`, `ended()` or `phase()`, including code after a guard that returns early while the edit is still in progress. The name of a local or a parameter, such as `committed`, counts by the value that it gets;
+- code of a named closure, or of a function inside a function, that is only passed to the functions of `edits.rs` that apply an edit;
+- a command whose ID begins with `tool.`, `prefs.` or `magicWand.`, which records no undo step.
+
+It does not find a field that is bound to a local with `Bind::bound`, a value that goes on through a name in an arm of a `match` or that is kept in a struct or a list, a command that a method or another file runs, or an ID that is not written in its call. When the command records no undo step, write `// test-lint: allow unscoped-field <reason>` above the statement that reads the value.
+
+A hit on an unchanged line also fails the lint when the base did not have it, for example after a change of a function that the value goes through.
 
 ### Menu choices that stay in English
 
@@ -1383,6 +1398,12 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   build once for all of them; `cargo xtask layers` fails when a package that both link has others in
   the Linux or the macOS build. After a change to the engine, run its own tests and those of the four crates;
   `cargo nextest run -p vectorcraft-engine-tests-draw` runs one of them.
+- The tests in `crates/engine-tests-session/src/tests/commands_twice.rs` run every command twice on one
+  small document, with the values that its params text describes
+  (`vectorcraft_testkit::examples::described_params`). They fail when a run that changes nothing records
+  an undo step or takes the step to redo away, and when the second run moves numbers by less than
+  0.00001. A new command is part of them without a change there. A command that needs a file, the
+  network or another program goes into the list `LEFT_OUT` with the reason.
 - `crates/eps-read` reads EPS, PostScript and `.ai` editing data, and `crates/eps` writes them.
   `vectorcraft-eps` depends on the reader and exports its functions, so other crates use
   `vectorcraft-eps` alone. A test that writes a file and reads it back goes in `crates/eps`; one that

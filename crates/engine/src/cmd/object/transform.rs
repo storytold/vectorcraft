@@ -1536,10 +1536,10 @@ pub(super) fn rotate(s: &mut Session, p: &Value) -> Result<Value> {
     note_pivot(s, p, &ids);
     let mut angle = f64_or(p, "angle", 0.0);
     if bool_or(p, "absolute", false) {
-        angle = craft_geom::normalize_deg(angle - measured_doc(s.doc()?, p, &ids).bbox_angle(&ids));
+        angle = measured_doc(s.doc()?, p, &ids).turn_to(&ids, angle);
     }
-    // Angles are counter-clockwise; y is down, so negate.
-    let a = about(o, Affine::rotate(-angle.to_radians()));
+    // Angles are counter-clockwise; y is down, so negate. A whole turn is the identity, which changes nothing.
+    let a = about(o, craft_geom::rotate_deg(-angle));
     apply_transform(s, "Rotate", ids, a, p, true)
 }
 
@@ -1655,9 +1655,10 @@ pub fn shear_matrix(axis: Option<&Value>, t: f64) -> std::result::Result<Affine,
         Some(Value::String(a)) if a == "horizontal" => Ok(horizontal),
         Some(Value::String(a)) if a == "vertical" => Ok(Affine::new([1.0, t, 0.0, 1.0, 0.0, 0.0])),
         Some(Value::Number(n)) if n.as_f64().is_some_and(|a| (-SHEAR_AXIS_MAX..=SHEAR_AXIS_MAX).contains(&a)) => {
-            // y is down, so the page's counter-clockwise angle turns the other way on screen.
+            // y is down, so the page's counter-clockwise angle turns the other way on screen. No slant is
+            // the identity along any line, and the product of the turns is off it by rounding.
             let turn = craft_geom::rotate_deg(-n.as_f64().unwrap_or(0.0));
-            Ok(turn * horizontal * turn.inverse())
+            Ok(if t == 0.0 { horizontal } else { turn * horizontal * turn.inverse() })
         }
         Some(v) => {
             let given = v.as_str().map_or_else(|| v.to_string(), str::to_string);

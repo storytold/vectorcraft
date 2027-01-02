@@ -1710,6 +1710,14 @@ fn a_length_for_a_flat_side_is_reported_and_changes_nothing() {
     }
     let after = page_bounds(&s);
     assert!(near(after.width(), 40.0) && near(after.height(), 0.0), "{after:?}");
+
+    // A tiny height is reported as well, however long the line is.
+    let line = id_of(&s.execute("shape.line", &json!({"x1": 100, "y1": 300, "x2": 10100, "y2": 300})).unwrap());
+    sel(&mut s, &[line]);
+    let (before, depth) = (page_bounds(&s), undo_len(&s));
+    let reply = s.execute("object.setBounds", &json!({"height": 1e-5, "basis": "page"})).unwrap();
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("no height to scale")), "{reply}");
+    assert_eq!((page_bounds(&s), undo_len(&s)), (before, depth));
 }
 
 /// `origin` keeps a page point in place while the selection is sized, in place of the reference point; it is an

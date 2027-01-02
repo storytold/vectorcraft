@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::hit::{HeldKeys, drawn_transforms, placed_within};
+use vectorcraft_doc::rounding::same;
 use vectorcraft_doc::{AnchorRef, IdMap, RepeaterExtent, SymbolBoxes, TransformedMasks};
 
 use super::align::choice;
@@ -744,8 +745,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
         };
         let frame = frame.ok_or_else(|| EngineError::Other("no bounds".into()))?;
         let at = frame.to_doc() * craft_geom::reference_point(frame.rect, refi);
-        let target = Point::new(f64_or(p, "x", at.x), f64_or(p, "y", at.y));
-        return Ok(Bounds { ids, xf: Affine::translate(target - at), anchors: false, sizing: None });
+        return Ok(Bounds { ids, xf: Affine::translate(wanted_point(p, at) - at), anchors: false, sizing: None });
     }
     let (xf, fit) = fitted_size(s, p, &ids, least, page, size, None)?;
     Ok(Bounds { ids, xf, anchors: false, sizing: Some(fit) })
@@ -807,7 +807,7 @@ fn fitted_size(
     // x, y place the reference point on the page. With no size change, translating that point
     // gives the requested bounds without inspecting strokes or fitting rebuilt geometry.
     let at = frame.to_doc() * rp;
-    let target = Point::new(f64_or(p, "x", at.x), f64_or(p, "y", at.y));
+    let target = wanted_point(p, at);
     if requested == [v.width(), v.height()] {
         let mut fit = BoundsSize::unadjusted(v, requested);
         if page && how.preview && !scaling_options(s, p).strokes {
@@ -1291,7 +1291,7 @@ fn fitted_size(
     }
     let xf = frame.conjugate(Affine::translate(to - new_rp) * scale);
     // `origin` stays where it is instead of the reference point.
-    let xf = finite_bounds_transform(keep_origin(xf))?;
+    let xf = settled(finite_bounds_transform(keep_origin(xf))?, frame, v);
     if origin.is_some()
         && resize_areas
         && roots().filter(|root| area_text(root).is_some()).any(|root| !resize_type_area(&mut root.clone(), xf, options.patterns.then_some(xf)))
@@ -1303,6 +1303,28 @@ fn fitted_size(
 
 fn finite_bounds_transform(xf: Affine) -> Result<Affine> {
     if xf.is_finite() { Ok(xf) } else { Err(bad("object.setBounds", "the size and reference point produce a nonfinite transform")) }
+}
+
+/// How far apart two lengths may be and still count as one in a box whose longest side is `longest`. In a box of up to
+/// 50,000 pt each fit stops within half of this, and measuring its result adds a rounding error. In a longer box a
+/// change of more than 0.0001 pt always counts, so the long side hides no change of the short one.
+fn size_tolerance(longest: f64) -> f64 {
+    (2e-9 * longest.max(1.0)).min(1e-4)
+}
+
+/// Returns the identity when `xf` preserves the corners and side lengths of `v` in `frame` within [`size_tolerance`].
+/// Returns `xf` for any larger change or for a transform that flattens the box or turns it over.
+fn settled(xf: Affine, frame: OrientedBox, v: Rect) -> Affine {
+    let (width, height) = (v.width(), v.height());
+    let tolerance = size_tolerance(width.max(height));
+    let stays = OrientedBox { rect: v, ..frame }.corners().iter().all(|&corner| (xf * corner - corner).hypot() <= tolerance);
+    let linear = xf.with_translation(Vec2::ZERO);
+    let to_doc = frame.to_doc();
+    let sides_stay = [Point::new(width, 0.0), Point::new(0.0, height)]
+        .into_iter()
+        .map(|side| to_doc * side)
+        .all(|side| ((linear * side).to_vec2().hypot() - side.to_vec2().hypot()).abs() <= tolerance);
+    if stays && sides_stay && xf.determinant() > 0.0 { Affine::IDENTITY } else { xf }
 }
 
 /// The area text that a direct transform can reshape.
@@ -1676,18 +1698,43 @@ fn nearer_sample(
 
 /// The `width` and `height` `object.setBounds` asks for a box now `b`: the one not given stays, or
 /// with `proportional` follows the one given. A side with no length beyond rounding, such as the height
-/// of a level line, gives no proportion to follow.
+/// of a level line, gives no proportion to follow. A side longer than [`FLAT`] that has the length given,
+/// within [`size_tolerance`], gets its exact length. With `proportional`, the box keeps its exact size
+/// only when both changes are within their own side's tolerance.
+/// A size of 0 or below is always the one given: it flattens the side or turns it over.
 fn wanted_size(p: &Value, b: Rect) -> [f64; 2] {
-    let mut w = f64_or(p, "width", b.width());
-    let mut h = f64_or(p, "height", b.height());
+    let (w, h) = (f64_or(p, "width", b.width()), f64_or(p, "height", b.height()));
+    let or_now =
+        |size: f64, now: f64, longest: f64| if size > 0.0 && now > FLAT && (size - now).abs() <= size_tolerance(longest) { now } else { size };
     if bool_or(p, "proportional", false) {
-        if given(p, "width") && b.width() > 1e-9 {
-            h = b.height() * (w / b.width());
-        } else if given(p, "height") && b.height() > 1e-9 {
-            w = b.width() * (h / b.height());
+        let proportional = |size: f64, now: f64, other: f64| {
+            let scaled = other * (size / now);
+            if size > 0.0 && (size - now).abs() <= size_tolerance(now) && (scaled - other).abs() <= size_tolerance(other) {
+                [now, other]
+            } else {
+                [size, scaled]
+            }
+        };
+        if given(p, "width") && b.width() > FLAT {
+            return proportional(w, b.width(), b.height());
+        }
+        if given(p, "height") && b.height() > FLAT {
+            let [h, w] = proportional(h, b.height(), b.width());
+            return [w, h];
         }
     }
-    [w, h]
+    let longest = w.abs().max(h.abs());
+    [or_now(w, b.width(), longest), or_now(h, b.height(), longest)]
+}
+
+/// Where `object.setBounds` places the reference point, now at `at`: a coordinate not given stays, and so does one that
+/// is already the one given but for rounding.
+fn wanted_point(p: &Value, at: Point) -> Point {
+    let or_now = |key: &str, now: f64| {
+        let wanted = f64_or(p, key, now);
+        if same(wanted, now) { now } else { wanted }
+    };
+    Point::new(or_now("x", at.x), or_now("y", at.y))
 }
 
 /// Whether the requested size reduces a nonzero measured side to zero.
@@ -1718,8 +1765,7 @@ fn anchor_bounds_transform(p: &Value, refi: usize, b: Rect, [w, h]: [f64; 2]) ->
     // A single anchor, or anchors in a line, have no size to scale on that side.
     let ratio = |size: f64, now: f64, floor: ScaleFloor| if now > FLAT { floor.keep(size / now) } else { 1.0 };
     let scale = about(rp, Affine::scale_non_uniform(ratio(w, b.width(), floors[0]), ratio(h, b.height(), floors[1])));
-    let to = Point::new(f64_or(p, "x", rp.x), f64_or(p, "y", rp.y));
-    Affine::translate(to - rp) * scale
+    Affine::translate(wanted_point(p, rp) - rp) * scale
 }
 
 /// Whether `object.setBounds` params `p` measure the box square to the page (`basis` "page") instead of
@@ -1937,9 +1983,88 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoundsMeasure, DRAWN_SIZE_SAMPLES, OversizedSide, Point, Rect, RefusedTrials, RepeaterExtent, Session, drawn_size, fit_drawn_size,
-        fit_uniform, holds_extent_grid, json, larger_scale_on_plateau, nearer_sample, nearest_drawn_step, refit_drawn, refit_uniform,
+        Affine, BoundsMeasure, DRAWN_SIZE_SAMPLES, OrientedBox, OversizedSide, Point, Rect, RefusedTrials, RepeaterExtent, Session, drawn_size,
+        fit_drawn_size, fit_uniform, holds_extent_grid, json, larger_scale_on_plateau, nearer_sample, nearest_drawn_step, refit_drawn, refit_uniform,
+        settled, wanted_point, wanted_size,
     };
+
+    /// A size or a position that the box has but for rounding is its exact one. Any other is the one given, also when
+    /// it is only a little off.
+    #[test]
+    fn a_size_or_a_position_that_the_box_has_is_its_exact_one() {
+        let b = Rect::new(10.0, 20.0, 110.0, 70.0);
+        for (p, want) in [
+            (json!({}), [100.0, 50.0]),
+            (json!({"width": 100.0 + 1e-10}), [100.0, 50.0]),
+            (json!({"width": 100.0 + 1e-6}), [100.0 + 1e-6, 50.0]),
+            (json!({"width": 80, "height": 50.0 - 1e-10}), [80.0, 50.0]),
+            (json!({"width": 100.0 - 1e-10, "proportional": true}), [100.0, 50.0]),
+            (json!({"height": 50.0 + 1e-10, "proportional": true}), [100.0, 50.0]),
+            (json!({"width": 200, "proportional": true}), [200.0, 100.0]),
+            (json!({"width": -100}), [-100.0, 50.0]),
+        ] {
+            assert_eq!(wanted_size(&p, b), want, "{p}");
+        }
+        // A long side hides no change of the short one. A size of 0 or below always counts, and so does any size for a
+        // flat side.
+        let (thin, thinner) = (Rect::new(0.0, 0.0, 1e6, 0.015625), Rect::new(0.0, 0.0, 1e5, 4e-5));
+        let flat = Rect::new(0.0, 0.0, 1e4, 0.0);
+        let (upright, level) = (Rect::new(0.0, 0.0, 0.01, 1e6), Rect::new(0.0, 0.0, 1e6, 0.01));
+        let grown = 1e6 * (0.010000001 / 0.01);
+        for (b, p, want) in [
+            (upright, json!({"width": 0.010000001, "proportional": true}), [0.010000001, grown]),
+            (level, json!({"height": 0.010000001, "proportional": true}), [grown, 0.010000001]),
+            (upright, json!({"width": 0.0100000000001, "proportional": true}), [0.01, 1e6]),
+            (thin, json!({"height": 0.016}), [1e6, 0.016]),
+            (thin, json!({"height": 0.015_640_258_789_062_5, "proportional": true}), [1_000_976.562_5, 0.015_640_258_789_062_5]),
+            (thinner, json!({"height": 0}), [1e5, 0.0]),
+            (thinner, json!({"height": -4e-5}), [1e5, -4e-5]),
+            (flat, json!({"height": 1e-5}), [1e4, 1e-5]),
+            (flat, json!({"width": 1e4 + 1e-6, "height": 0}), [1e4, 0.0]),
+        ] {
+            assert_eq!(wanted_size(&p, b), want, "{p}");
+        }
+        let at = Point::new(40.1, 30.3);
+        for (p, want) in [
+            (json!({}), at),
+            (json!({"x": 40.1 + 1e-12}), at),
+            (json!({"x": 40.1 + 1e-6, "y": 30.3 - 1e-12}), Point::new(40.1 + 1e-6, 30.3)),
+            (json!({"y": 12}), Point::new(40.1, 12.0)),
+        ] {
+            assert_eq!(wanted_point(&p, at), want, "{p}");
+        }
+    }
+
+    /// A transform counts when it moves a corner or changes a side length beyond the tolerance, or when it flips the box.
+    #[test]
+    fn a_fit_that_leaves_the_box_in_place_is_no_transform() {
+        let v = Rect::new(0.0, 0.0, 100.0, 50.0);
+        for angle in [0.0, 31.0] {
+            let frame = OrientedBox { angle, rect: v };
+            for (xf, stays) in [
+                (Affine::translate((1e-10, -1e-10)), true),
+                (Affine::scale(1.0 + 1e-12), true),
+                (Affine::translate((1e-6, 0.0)), false),
+                (Affine::scale_non_uniform(1.0, 1.0 + 1e-6), false),
+                (Affine::scale_non_uniform(-1.0, 1.0), false),
+            ] {
+                let want = if stays { Affine::IDENTITY } else { xf };
+                assert_eq!(settled(xf, frame, v), want, "{xf:?} at {angle}°");
+            }
+        }
+        let wide = Rect::new(-50_000.0, -25.0, 50_000.0, 25.0);
+        for (angle, change, stays) in [(0.0, 0.00015, false), (31.0, 0.00015, false), (31.0, 0.000075, true)] {
+            let frame = OrientedBox { angle, rect: wide };
+            let xf = frame.conjugate(Affine::scale_non_uniform(1.0 + change / wide.width(), 1.0));
+            let want = if stays { Affine::IDENTITY } else { xf };
+            assert_eq!(settled(xf, frame, wide), want, "width change {change} at {angle}°");
+        }
+        // A long side hides no change of the short one, and a flip always counts.
+        let (thin, thinner) = (Rect::new(0.0, 0.0, 1e6, 0.01), Rect::new(0.0, 0.0, 1e5, 4e-5));
+        for (v, xf) in [(thin, Affine::scale_non_uniform(1.0, 1.1)), (thinner, Affine::scale_non_uniform(1.0, -1.0))] {
+            assert_eq!(settled(xf, OrientedBox::aligned(v), v), xf);
+        }
+    }
 
     #[test]
     fn retry_step_finds_the_edge_of_a_drawing_interval() {

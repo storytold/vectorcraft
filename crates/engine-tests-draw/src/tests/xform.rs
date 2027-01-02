@@ -1506,8 +1506,8 @@ fn shear_rejects_angles_with_no_shear_or_out_of_range() {
     assert_eq!(undo_len(&s), n, "no undo step");
 }
 
-/// Shear by 0, 180 or -180 degrees, along either axis, has no slant: the art keeps its exact
-/// coordinates and no undo step is recorded.
+/// Shear by 0, 180 or -180 degrees, along either axis or a line at an angle, has no slant: the art keeps
+/// its exact coordinates and no undo step is recorded.
 #[test]
 fn shear_by_0_and_180_changes_nothing() {
     let mut s = session();
@@ -1515,11 +1515,20 @@ fn shear_by_0_and_180_changes_nothing() {
     let before = bounds(&s, a);
     let n = undo_len(&s);
     for angle in [180.0, -180.0, 0.0, 180.0 + 1e-12, -180.0 - 1e-12] {
-        for axis in ["horizontal", "vertical"] {
+        for axis in [json!("horizontal"), json!("vertical"), json!(4), json!(40)] {
             s.execute("object.shear", &json!({"angle": angle, "axis": axis})).unwrap();
             assert_eq!(bounds(&s, a), before, "{angle} {axis}");
             assert_eq!(undo_len(&s), n, "{angle} {axis}: no undo step");
         }
+    }
+}
+
+/// The matrix of a shear without a slant is the identity along a line at any angle.
+#[test]
+fn no_slant_is_the_identity_along_every_line() {
+    for axis in -359..=359 {
+        let matrix = vectorcraft_engine::cmd::shear_matrix(Some(&json!(axis)), 0.0);
+        assert_eq!(matrix, Ok(Affine::IDENTITY), "{axis}°");
     }
 }
 

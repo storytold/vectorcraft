@@ -346,6 +346,25 @@ fn accelerated_playback_plays_every_step_as_one_undo_step() {
     assert_eq!(tick_playback(&mut app, 0.0), None, "nothing waits for a frame");
 }
 
+/// An Undo step of an action takes back the step before it at each speed, not the edit from before the action.
+#[test]
+fn an_undo_step_of_an_action_takes_back_the_step_before_it_at_each_speed() {
+    let step = |dx: u32| ("object.move", json!({"dx": dx, "dy": 0}));
+    for speed in [PlaybackSpeed::Accelerated, PlaybackSpeed::Step] {
+        let (mut app, x) = app_with_three_moves();
+        app.run("object.move", json!({"dx": 20, "dy": 0})).unwrap();
+        app.ui.actions.replace(ActionList::new());
+        push_set(&mut app, "Moves", vec![action("Move Again", &[step(1), ("edit.undo", json!({})), step(2)])]);
+        app.ui.action_playback.speed = speed;
+        let before = undo_steps(&app);
+        play(&mut app, 0, 0).unwrap();
+        play_out(&mut app);
+        assert_eq!((x(&app), undo_steps(&app)), (22.0, before + 1), "{speed:?}");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(x(&app), 20.0, "{speed:?}: Undo");
+    }
+}
+
 #[test]
 fn step_by_step_plays_one_step_per_frame_and_redraws_between_steps() {
     let (mut app, x) = app_with_three_moves();

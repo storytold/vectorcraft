@@ -6,15 +6,19 @@
 //! Knife and Path Eraser helpers). Each command is one undo step; the tools in
 //! `vectorcraft_tools::cut` preview it live while dragging.
 
+use std::collections::VecDeque;
+
 use craft_geom::{Affine, Anchor, BezPath, FillRule, PathData, Point, Rect, Shape, SubPath, Vec2};
 use craft_pathops as po;
 use craft_pathops::BoolOp;
+use kurbo::CubicBez;
 use serde_json::{Value, json};
+use vectorcraft_doc::rounding::same_point;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::draw2::{
     clipping_targets, components, erase_outline, erase_outline_within, filled_areas, ids_json, keeps_pieces_in_one_path, replace_cut_pieces,
-    running_like,
+    running_like, same_segments,
 };
 use super::edit::selected_roots;
 use super::pathops::{Beside, node_path};
@@ -27,7 +31,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Mirror & Cut",
             [],
             None,
-            "{axis?: \"vertical\"|\"horizontal\"|\"free\" (vertical), from?: [x,y], to?: [x,y] (free: the axis through both; vertical/horizontal: the axis through `from`, default the selection's centre), keep?: \"left\"|\"right\"|\"top\"|\"bottom\" (the side kept; default left, or top for a horizontal-ish axis)} cut the selected paths and compound paths at the axis, reflect the kept half across it and join both halves into one closed shape (open paths are joined where they meet the axis); art wholly on the other side is deleted, as one undo step → {ids, removed}",
+            "{axis?: \"vertical\"|\"horizontal\"|\"free\" (vertical), from?: [x,y], to?: [x,y] (free: the axis through both; vertical/horizontal: the axis through `from`, default the selection's centre), keep?: \"left\"|\"right\"|\"top\"|\"bottom\" (the side kept; default left, or top for a horizontal-ish axis)} cut the selected paths and compound paths at the axis, reflect the kept half across it and join both halves into one closed shape (open paths are joined where they meet the axis); art wholly on the other side is deleted, and an object that has the resulting outline already stays as it is and among the ids; as one undo step, or none when no object changes → {ids, removed}",
             has_selection,
             mirror_cut
         ),
@@ -66,6 +70,10 @@ const AXIS_TOL: f64 = 1e-3;
 /// Contours no wider than this on average are left by rounding, not by the cut.
 const SLIVER_WIDTH: f64 = 1e-5;
 
+/// Closed outlines whose points differ by at most this distance count as the same. The difference is below the
+/// resolution of the boolean operations ([`po::DEFAULT_PRECISION`]).
+const SAME_OUTLINE: f64 = 1e-4;
+
 /// A straight line through `p` along the unit vector `d`.
 #[derive(Clone, Copy, Debug)]
 struct Axis {
@@ -87,6 +95,18 @@ impl Axis {
     /// quarter turn clockwise on screen (y pointing down).
     fn side(&self, q: Point) -> f64 {
         self.d.cross(q - self.p)
+    }
+
+    /// Whether `q` is on the side where [`Axis::side`] times `sign` is negative. A point that only the rounding of
+    /// `side` puts there is on the line.
+    fn behind(&self, q: Point, sign: f64) -> bool {
+        let far = [q.x, q.y, self.p.x, self.p.y].into_iter().fold(0.0, |far: f64, v| far.max(v.abs()));
+        self.side(q) * sign < -16.0 * f64::EPSILON * far
+    }
+
+    /// Tests whether `q` is on the axis within rounding.
+    fn on_axis(&self, q: Point) -> bool {
+        !self.behind(q, 1.0) && !self.behind(q, -1.0)
     }
 
     /// Whether all of `pd` lies on one side of the line, judged by the box around its anchors and handles.
@@ -163,15 +183,16 @@ fn cut_targets(s: &Session) -> Result<Vec<NodeId>> {
     Ok(out)
 }
 
-/// What a cut does to one object: its new pieces (none deletes it).
-type Plan = Vec<(NodeId, Vec<PathData>)>;
+/// What a cut does to each object: its new pieces (none deletes it), or `None` when it has the outline that the cut makes.
+type Plan = Vec<(NodeId, Option<Vec<PathData>>)>;
 
 /// What a cut makes of one object: its pieces (`None`: unchanged), or the pathops refusal.
 type Cut = std::result::Result<Option<Vec<PathData>>, po::PathOpsError>;
 
 /// Run `cut` on every target's geometry (`None`: unchanged) and apply the result as one undo step. A shape the
 /// booleans refuse (too complex, too far out) fails the command with the art untouched: it is not "nothing on that side".
-/// With `cut_area`, an object that keeps its pieces in one path is cut piece by piece ([`cut_each_area`]).
+/// With `cut_area`, an object that keeps its pieces in one path is cut piece by piece ([`cut_each_area`]). An object that
+/// gets its own outline back ([`same_outline`]) is among the returned ids and stays as it is.
 fn run_cut(
     s: &mut Session,
     cmd: &str,
@@ -205,9 +226,76 @@ fn run_cut(
                 }
             }
         }
-        plan.push((id, pieces));
+        let same = matches!(pieces.as_slice(), [whole] if same_outline(&pd, whole));
+        plan.push((id, (!same).then_some(pieces)));
     }
     apply(s, label, plan)
+}
+
+/// Whether `a` and `b` have the same contours. Closed paths use [`SAME_OUTLINE`], and open paths allow only rounding
+/// differences. Short segments of a closed contour do not count ([`without_short_segments`]). Each contour of `a` is
+/// compared with the next 64 unmatched contours of `b`.
+fn same_outline(a: &PathData, b: &PathData) -> bool {
+    let near: fn(Point, Point) -> bool = if a.is_closed() { |p, q| p.distance(q) <= SAME_OUTLINE } else { same_point };
+    let mut left: VecDeque<(&SubPath, Option<SubPath>)> = b.subpaths.iter().map(|sp| (sp, without_short_segments(sp))).collect();
+    a.subpaths.len() == left.len()
+        && a.subpaths.iter().all(|sp| {
+            let long = without_short_segments(sp);
+            let found = left.iter().take(64).position(|(other, other_long)| {
+                let shorter = long.is_some() || other_long.is_some();
+                same_contour(sp, other, near) || (shorter && same_contour(long.as_ref().unwrap_or(sp), other_long.as_ref().unwrap_or(other), near))
+            });
+            found.and_then(|k| left.remove(k)).is_some()
+        })
+}
+
+/// The closed contour `sp` without its short segments, those whose points all lie within [`SAME_OUTLINE`] of the anchor
+/// that is kept before them. The boolean operations can leave such a segment where a contour touches the line of the cut.
+/// `None` when the contour is open, has no such segment or consists of them.
+fn without_short_segments(sp: &SubPath) -> Option<SubPath> {
+    let n = sp.anchors.len();
+    if !sp.closed || n < 2 {
+        return None;
+    }
+    let short = |from: Point, i: usize| {
+        let c = sp.segment(i);
+        [c.p1, c.p2, c.p3].iter().all(|q| from.distance(*q) <= SAME_OUTLINE)
+    };
+    // The walk starts at the end of a segment that is not short, and that segment closes the new contour.
+    let start = (0..n).find(|&i| !short(sp.anchors[i].p, i))? + 1;
+    let mut anchors = vec![sp.anchors[start % n]];
+    for i in start..start + n - 1 {
+        let next = sp.anchors[(i + 1) % n];
+        match anchors.last_mut() {
+            Some(kept) if short(kept.p, i) => kept.h_out = next.h_out,
+            _ => anchors.push(next),
+        }
+    }
+    (anchors.len() < n).then(|| SubPath::new(anchors, true))
+}
+
+/// Whether the anchors and segment handles of two contours match according to `near`. Closed contours may start at
+/// different anchors and run in opposite directions.
+fn same_contour(a: &SubPath, b: &SubPath, near: fn(Point, Point) -> bool) -> bool {
+    let n = a.anchors.len();
+    if !(a.closed && b.closed) || n == 0 || n != b.anchors.len() {
+        return same_segments(a, b, &near);
+    }
+    let same_from = |start: usize, back: bool| {
+        (0..n).all(|i| {
+            let x = a.segment(i);
+            let y = if back {
+                let c = b.segment((start + n - 1 - i) % n);
+                CubicBez::new(c.p3, c.p2, c.p1, c.p0)
+            } else {
+                b.segment((start + i) % n)
+            };
+            near(x.p0, y.p0) && near(x.p1, y.p1) && near(x.p2, y.p2) && near(x.p3, y.p3)
+        })
+    };
+    let first = a.segment(0).p0;
+    // A contour can go through the place of its first anchor more than once.
+    b.anchors.iter().enumerate().filter(|(_, other)| near(first, other.p)).take(8).any(|(k, _)| same_from(k, false) || same_from(k, true))
 }
 
 /// What `cut_area` makes of `areas` ([`filled_areas`] of one object), `None` when it changes none of them. The pieces of
@@ -228,23 +316,31 @@ fn cut_each_area(areas: Vec<PathData>, cut_area: &dyn Fn(&PathData) -> Cut) -> C
     Ok(changed.then_some(out))
 }
 
+/// Gives the objects of `plan` their new pieces as one undo step and selects what is left. When every object stays as it
+/// is, there is no step and the selection stays.
 fn apply(s: &mut Session, label: &str, plan: Plan) -> Result<Value> {
-    if plan.is_empty() {
-        return Ok(json!({ "ids": [], "removed": 0 }));
-    }
-    let (ids, removed) = s.edit(label, |d: &mut Document, sel| {
-        let clipping = clipping_targets(d, plan.iter().map(|(id, _)| *id));
-        let (mut all, mut removed) = (vec![], 0);
-        let mut cut = Beside::replacing(d, &plan.iter().map(|(id, _)| *id).collect::<Vec<_>>());
-        for (id, pieces) in plan {
-            let made = replace_cut_pieces(d, &mut cut, id, pieces, clipping.contains(&id))?;
-            removed += made.is_empty() as usize;
-            all.extend(made);
-        }
-        cut.finish(d)?;
-        sel.set(all.iter().copied());
-        Ok((all, removed))
-    })?;
+    let changed: Vec<NodeId> = plan.iter().filter(|(_, pieces)| pieces.is_some()).map(|(id, _)| *id).collect();
+    let (ids, removed): (Vec<NodeId>, usize) = if changed.is_empty() {
+        (plan.into_iter().map(|(id, _)| id).collect(), 0)
+    } else {
+        s.edit(label, |d: &mut Document, sel| {
+            let clipping = clipping_targets(d, changed.iter().copied());
+            let (mut all, mut removed) = (vec![], 0);
+            let mut cut = Beside::replacing(d, &changed);
+            for (id, pieces) in plan {
+                let Some(pieces) = pieces else {
+                    all.push(id);
+                    continue;
+                };
+                let made = replace_cut_pieces(d, &mut cut, id, pieces, clipping.contains(&id))?;
+                removed += made.is_empty() as usize;
+                all.extend(made);
+            }
+            cut.finish(d)?;
+            sel.set(all.iter().copied());
+            Ok((all, removed))
+        })?
+    };
     let mut out = ids_json(&ids);
     out["removed"] = json!(removed);
     Ok(out)
@@ -287,16 +383,25 @@ fn split_by_line(pd: &PathData, rule: FillRule, axis: &Axis) -> Cut {
         }
         return Ok(Some(components(&a).into_iter().chain(components(&b)).collect()));
     }
-    // Open paths: the parts on each side (each pass removes the other side).
-    let (Some(a), Some(b)) = (erase_outline(pd, f64::INFINITY, &|q| axis.side(q) < 0.0), erase_outline(pd, f64::INFINITY, &|q| axis.side(q) >= 0.0))
-    else {
+    // Open paths: each contour becomes its parts on each side (each pass removes the other side). A contour that is on
+    // one side stays as it is.
+    let mut split = false;
+    let mut subs = vec![];
+    for sp in &pd.subpaths {
+        let contour = PathData::single(sp.clone());
+        let a = erase_outline(&contour, f64::INFINITY, &|q| axis.behind(q, 1.0)).filter(|a| !a.is_empty());
+        let b = erase_outline(&contour, f64::INFINITY, &|q| !axis.behind(q, 1.0)).filter(|b| !b.is_empty());
+        if let (Some(a), Some(b)) = (a, b) {
+            split = true;
+            subs.extend(a.into_iter().chain(b).flat_map(|p| p.subpaths));
+        } else {
+            subs.push(sp.clone());
+        }
+    }
+    if !split {
         return Ok(None);
-    };
-    Ok(Some(if pd.subpaths.len() == 1 {
-        a.into_iter().chain(b).collect()
-    } else {
-        vec![PathData::new(a.into_iter().chain(b).flat_map(|p| p.subpaths).collect())]
-    }))
+    }
+    Ok(Some(if pd.subpaths.len() == 1 { subs.into_iter().map(PathData::single).collect() } else { vec![PathData::new(subs)] }))
 }
 
 // ---------- Rectangle Cut ----------
@@ -411,21 +516,87 @@ fn mirror(pd: &PathData, rule: FillRule, axis: &Axis, sign: f64) -> std::result:
         if kept.is_empty() {
             return Ok(vec![]);
         }
-        let joined = po::try_boolean(&kept, FillRule::NonZero, &kept.transformed(m), FillRule::NonZero, BoolOp::Union, po::DEFAULT_PRECISION)?;
+        // The booleans do not always join edges whose ends are a rounding error apart, so both halves get the same
+        // points on the axis.
+        let (mut half, mut other) = (vec![], vec![]);
+        for sp in &kept.subpaths {
+            let (a, b): (Vec<Anchor>, Vec<Anchor>) = sp.anchors.iter().map(|a| with_reflection(a, axis, m, SLIVER_WIDTH)).unzip();
+            half.push(SubPath::new(a, sp.closed));
+            other.push(SubPath::new(b, sp.closed));
+        }
+        let (half, other) = (PathData::new(half), PathData::new(other));
+        let joined = po::try_boolean(&half, FillRule::NonZero, &other, FillRule::NonZero, BoolOp::Union, po::DEFAULT_PRECISION)?;
         return Ok(if joined.is_empty() { vec![] } else { vec![joined] });
     }
-    let kept = match erase_outline(pd, f64::INFINITY, &|q| axis.side(q) * sign < 0.0) {
-        Some(pieces) => pieces.into_iter().flat_map(|p| p.subpaths).collect(),
-        None => pd.subpaths.clone(),
-    };
-    let subs: Vec<SubPath> = kept.iter().flat_map(|sp| mirror_open(sp, axis, m)).collect();
+    let subs: Vec<SubPath> = pd.subpaths.iter().flat_map(|sp| mirror_open_contour(sp, axis, m, sign)).collect();
     Ok(if subs.is_empty() { vec![] } else { vec![PathData::new(subs)] })
 }
 
-/// An open run and its reflection, joined where its ends touch the axis (closed when both do);
-/// the two apart when neither does.
+/// Clips a contour to the kept side and reflects its runs across the axis.
+fn mirror_open_contour(sp: &SubPath, axis: &Axis, m: Affine, sign: f64) -> Vec<SubPath> {
+    // Sampling a shallow crossing can leave a short segment past the on-axis anchor of a joined reflection.
+    if joined_near_axis(sp, axis, m) {
+        return vec![sp.clone()];
+    }
+    let contour = PathData::single(sp.clone());
+    match erase_outline(&contour, f64::INFINITY, &|q| axis.behind(q, sign)) {
+        Some(pieces) => pieces.iter().flat_map(|p| &p.subpaths).flat_map(|run| mirror_open(run, axis, m)).collect(),
+        None => mirror_open(sp, axis, m),
+    }
+}
+
+/// Tests whether a narrow open contour consists of a run on one side and its reflection joined at the middle anchor.
+fn joined_near_axis(sp: &SubPath, axis: &Axis, m: Affine) -> bool {
+    let segments = sp.segment_count();
+    if sp.closed || segments == 0 || !segments.is_multiple_of(2) {
+        return false;
+    }
+    let middle = segments / 2;
+    let start = sp.anchors[0].p;
+    let side = axis.side(start).signum();
+    if axis.on_axis(start) || !axis.on_axis(sp.anchors[middle].p) || !axis.behind(sp.anchors[segments].p, side) {
+        return false;
+    }
+    (0..middle).all(|i| {
+        let a = sp.segment(i);
+        let b = sp.segment(segments - 1 - i);
+        [a.p0, a.p1, a.p2, a.p3]
+            .into_iter()
+            .zip([b.p3, b.p2, b.p1, b.p0])
+            .all(|(p, q)| axis.side(p).abs() <= AXIS_TOL && !axis.behind(p, side) && !axis.behind(q, -side) && same_point(m * p, q))
+    })
+}
+
+/// An anchor and its reflection. An anchor no further than `reach` from the axis is moved onto it with its handles, and
+/// its reflection has exactly the same point.
+fn with_reflection(a: &Anchor, axis: &Axis, m: Affine, reach: f64) -> (Anchor, Anchor) {
+    if axis.side(a.p).abs() > reach {
+        return (*a, a.transform(m));
+    }
+    let p = axis.project(a.p);
+    let here = Anchor::with_handles(p, p + (a.h_in - a.p), p + (a.h_out - a.p));
+    let across = |h: Point| if h == p { p } else { m * h };
+    (here, Anchor::with_handles(p, across(here.h_in), across(here.h_out)))
+}
+
+/// Returns an open run and its reflection, joining ends within [`AXIS_TOL`] of the axis. When the whole run is
+/// within that tolerance, only ends on the axis within rounding are joined. A run entirely on the axis within
+/// rounding is its own reflection and is returned alone.
 fn mirror_open(sp: &SubPath, axis: &Axis, m: Affine) -> Vec<SubPath> {
-    let on = |a: Option<&Anchor>| a.is_some_and(|a| axis.side(a.p).abs() <= AXIS_TOL);
+    let near = |q: Point| axis.side(q).abs() <= AXIS_TOL;
+    let on_axis = |q| axis.on_axis(q);
+    let all_points = |test: &dyn Fn(Point) -> bool| {
+        sp.anchors.iter().all(|a| test(a.p))
+            && (0..sp.segment_count()).all(|i| {
+                let c = sp.segment(i);
+                test(c.p1) && test(c.p2)
+            })
+    };
+    if all_points(&on_axis) {
+        return vec![sp.clone()];
+    }
+    let all_near = all_points(&near);
+    let on = |a: Option<&Anchor>| a.is_some_and(|a| if all_near { on_axis(a.p) } else { near(a.p) });
     let (start_on, end_on) = (on(sp.anchors.first()), on(sp.anchors.last()));
     if sp.closed || sp.anchors.len() < 2 || !(start_on || end_on) {
         return vec![sp.clone(), SubPath::new(sp.anchors.iter().map(|a| a.transform(m)).collect(), sp.closed)];
@@ -437,16 +608,16 @@ fn mirror_open(sp: &SubPath, axis: &Axis, m: Affine) -> Vec<SubPath> {
     }
     let run = run.anchors.into_vec();
     let Some((last, body)) = run.split_last() else { return vec![] };
-    let q = axis.project(last.p);
+    let (end, back) = with_reflection(last, axis, m, AXIS_TOL);
     let mut anchors = body.to_vec();
-    anchors.push(Anchor::with_handles(q, last.h_in, m * last.h_in));
+    anchors.push(Anchor::with_handles(end.p, end.h_in, back.h_in));
     anchors.extend(body.iter().rev().map(|a| Anchor::with_handles(m * a.p, m * a.h_out, m * a.h_in)));
     let closed = start_on && end_on && anchors.len() > 2;
-    if closed && let (Some(first), Some(back)) = (anchors.first().copied(), anchors.pop()) {
+    if closed && let Some(first) = anchors.first_mut() {
         // The start and its reflection meet on the axis: one closed shape.
-        if let Some(f) = anchors.first_mut() {
-            *f = Anchor::with_handles(axis.project(first.p), back.h_in, first.h_out);
-        }
+        let (start, back) = with_reflection(first, axis, m, AXIS_TOL);
+        *first = Anchor::with_handles(start.p, back.h_out, start.h_out);
+        anchors.pop();
     }
     vec![SubPath::new(anchors, closed)]
 }
@@ -494,6 +665,39 @@ mod tests {
             assert!(axis.misses(&square(x)), "{x}");
         }
         assert!(!axis.misses(&square(15.0)));
+    }
+
+    /// Segments within 0.0001 pt of an anchor do not change an outline, wherever the contour starts and whichever way it
+    /// runs. A longer one does, and so do short ones that add up to more, and a loop that comes back to its anchor.
+    #[test]
+    fn short_segments_beside_an_anchor_leave_an_outline_the_same() {
+        let corners = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(Point::from);
+        let square = polygon(&corners);
+        for (after, added, same) in [
+            (1, vec![(10.0, 3e-5)], true),
+            (1, vec![(10.0, 3e-5), (10.0, 6e-5)], true),
+            (3, vec![(0.0, 3e-5)], true),
+            (1, vec![(10.0, 2e-4)], false),
+            (1, vec![(10.0, 4e-5), (10.0, 8e-5), (10.0, 1.2e-4), (10.0, 1.6e-4)], false),
+        ] {
+            let between: Vec<Point> = added.iter().copied().map(Point::from).collect();
+            let mut points = [&corners[..=after], &between, &corners[after + 1..]].concat();
+            for turn in 0..points.len() {
+                points.rotate_left(1);
+                let back: Vec<Point> = points.iter().rev().copied().collect();
+                for other in [polygon(&points), polygon(&back)] {
+                    assert_eq!(same_outline(&square, &other), same, "{added:?} after {after}, turned by {turn}");
+                    assert_eq!(same_outline(&other, &square), same, "{added:?} after {after}, turned by {turn}");
+                }
+            }
+        }
+        let mut anchors: Vec<Anchor> = corners.iter().map(|p| Anchor::corner(*p)).collect();
+        anchors[1].h_out = Point::new(14.0, -4.0);
+        anchors.insert(2, Anchor::with_handles(Point::new(10.0, 3e-5), Point::new(14.0, 4.0), Point::new(10.0, 3e-5)));
+        let looped = PathData::single(SubPath::new(anchors, true));
+        assert!(!same_outline(&square, &looped) && !same_outline(&looped, &square));
+        let dot = polygon(&corners.map(|p| Point::new(p.x * 1e-6, p.y * 1e-6)));
+        assert!(same_outline(&dot, &dot) && !same_outline(&dot, &square));
     }
 
     #[test]

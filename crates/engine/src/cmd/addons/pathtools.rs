@@ -36,6 +36,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use craft_geom::{PathData, Point, SubPath};
 use craft_pathops::addons::{self as po, pathtools as pt};
 use serde_json::{Value, json};
+use vectorcraft_doc::rounding::same_anchor;
 use vectorcraft_doc::{AnchorRef, Appearance, AppearanceItem, Document, LineCap, NodeId, NodeKind, Selection};
 
 use super::super::draw2::{pieces_in_place, replace_with_pieces, usize_opt};
@@ -96,7 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Anchor",
             [],
             None,
-            "{x?, y?: pt (on the page), inLength?, outLength?: pt (0 retracts), inAngle?, outAngle?: degrees counter-clockwise} move the selected anchors (with their handles) and set their handles, as one undo step: direct-selected anchors, or every anchor of a path selected whole; a smooth anchor's other handle turns with the one set; with Keep Shared Points Together on, anchors coincident with one that moves go with it → {anchors}",
+            "{x?, y?: pt (on the page), inLength?, outLength?: pt (0 retracts), inAngle?, outAngle?: degrees counter-clockwise} move the selected anchors (with their handles) and set their handles, as one undo step: direct-selected anchors, or every anchor of a path selected whole; a smooth anchor's other handle turns with the one set; with Keep Shared Points Together on, anchors coincident with one that moves go with it. An anchor that has the values already stays as it is, and when no anchor changes the command records no undo step → {anchors (changed)}",
             has_selection,
             set_anchor
         ),
@@ -123,7 +124,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Equalize Handles",
             ["Object", "Plug-ins", "Path Precision Tools"],
             None,
-            "{} give each selected anchor's two handles their average length (a missing one is made opposite the other), as one undo step → {anchors (changed)}",
+            "{} give each selected anchor's two handles their average length (a missing one is made opposite the other), as one undo step. An anchor whose handles have the same length already stays as it is, and when no anchor changes the command records no undo step → {anchors (changed)}",
             has_selection,
             equalize
         ),
@@ -482,8 +483,28 @@ fn picked_anchors(s: &Session, whole: bool) -> Result<Picked> {
     Ok(out)
 }
 
-/// Edit each selected anchor ([`picked_anchors`]) in place with `f` (true when it changed one), as
-/// one step labelled `label`; the selection stays. → how many anchors changed.
+/// Edit anchor `i` of `sp` with `f`, which changes no other anchor and tells whether it changed this one. True when a
+/// point or the kind of the anchor changed; an anchor whose points `f` gave back with a rounding error gets its exact
+/// points back and counts as not changed.
+fn edit_anchor(sp: &mut SubPath, i: usize, f: impl Fn(&mut SubPath, usize) -> bool) -> bool {
+    let Some(before) = sp.anchors.get(i).copied() else {
+        return false;
+    };
+    if !f(sp, i) {
+        return false;
+    }
+    let Some(after) = sp.anchors.get_mut(i) else {
+        return true;
+    };
+    let stays = same_anchor(after, &before);
+    if stays {
+        *after = before;
+    }
+    !stays
+}
+
+/// Edit each selected anchor ([`picked_anchors`]) in place with `f` ([`edit_anchor`]), as one step
+/// labelled `label`; the selection stays. → how many anchors changed.
 fn edit_anchors(s: &mut Session, label: &str, cmd: &str, f: impl Fn(&mut SubPath, usize) -> bool) -> Result<usize> {
     let picked = picked_anchors(s, true)?;
     if picked.is_empty() {
@@ -502,7 +523,7 @@ fn edit_anchors(s: &mut Session, label: &str, cmd: &str, f: impl Fn(&mut SubPath
             let Some(sp) = np.subpaths.get_mut(*si) else {
                 continue;
             };
-            count += anchors.iter().filter(|&&i| f(sp, i)).count();
+            count += anchors.iter().filter(|&&i| edit_anchor(sp, i, &f)).count();
         }
         if count > before {
             changed.push((*id, np));

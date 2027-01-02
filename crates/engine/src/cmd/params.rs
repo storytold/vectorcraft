@@ -48,10 +48,9 @@ use crate::Result;
 
 mod text;
 
-pub use text::ParamKeys;
 #[cfg(test)]
 pub(crate) use text::is_key;
-pub(crate) use text::{object_body, split_top};
+pub use text::{ParamKeys, object_body, split_top};
 
 /// The keys a params description names, or what in it doesn't read as one.
 pub fn doc_keys(doc: &str) -> std::result::Result<ParamKeys<'_>, String> {

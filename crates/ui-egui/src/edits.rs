@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
-use craft::behavior::{CancelReason, EditEvent, GestureId};
+use craft::behavior::{CancelReason, EditEvent, EditEvents, GestureId};
 use craft::ui::contract::EditResponse;
 use vectorcraft_doc::{Document, NodeId, Selection};
 use vectorcraft_engine::UndoScope;
@@ -257,6 +257,60 @@ pub(crate) fn apply_number_event(app: &mut VectorcraftApp, event: &EditEvent<Opt
     });
 }
 
+/// Applies a number field's edits through `apply`, which runs a value's command: the objects follow each value of a scrub,
+/// a wheel run and typing, and the gesture is one undo step ([`EditPath::Scope`]). A blank field has no value to run, so
+/// each object goes back to what it was when the edit began ([`restart_scope`]), and a field left blank keeps them so.
+pub(crate) fn apply_scoped_number<T: Clone>(
+    app: &mut VectorcraftApp,
+    events: &EditEvents<Option<T>>,
+    mut apply: impl FnMut(&mut VectorcraftApp, &T),
+) {
+    for event in events {
+        let blank = blank_commit(event);
+        let event = blank.as_ref().unwrap_or(event);
+        let id = event.id();
+        apply_event(app, event, &EditPath::Scope, &mut |app, value: &Option<T>, _| match (value, id) {
+            (Some(value), _) => apply(app, value),
+            (None, Some(id)) => {
+                restart_scope(app, id);
+            }
+            (None, None) => {}
+        });
+    }
+}
+
+/// The commit of a field left blank as a cancel, which puts back what the edit began with; `None` for any other event.
+pub(crate) fn blank_commit<T>(event: &EditEvent<Option<T>>) -> Option<EditEvent<Option<T>>> {
+    match event {
+        EditEvent::Commit { id, after: None, .. } => Some(EditEvent::cancel(*id, CancelReason::Dismissed, None)),
+        _ => None,
+    }
+}
+
+/// Takes back what gesture `id` has applied in its undo scope so far and opens the scope again, so the gesture goes on
+/// from the document it began with. Call it while an update of the gesture is applied, in place of a value's command.
+/// When something besides the gesture ran in the scope ([`OpenScope::others_ran`]), its edits stay until the gesture
+/// ends. Returns whether they were taken back.
+pub(crate) fn restart_scope(app: &mut VectorcraftApp, id: GestureId) -> bool {
+    let Some(scope) = app.edit_scopes.get(&id).filter(|open| !open.others_ran).map(|open| open.scope.clone()) else { return false };
+    if !app.session.take_back_undo_scope(scope) {
+        return false;
+    }
+    app.edit_scopes.remove(&id);
+    app.sync_views();
+    begin_scope(app, id);
+    true
+}
+
+/// Opens the undo scope of gesture `id` in the active document.
+fn begin_scope(app: &mut VectorcraftApp, id: GestureId) {
+    let Some(scope) = app.session.begin_undo_scope() else { return };
+    let uid = app.session.active().map(|st| st.uid);
+    let journaled = journal_mark(app);
+    let seen = doc_state(app, uid);
+    app.edit_scopes.insert(id, OpenScope { scope, uid, journaled, seen, others: vec![], unplayable: false, others_ran: false });
+}
+
 /// Whether `event` is a cancel whose gesture no longer owns the preview in progress. For one, it clears the gesture's
 /// preview records, and the caller leaves that preview running.
 pub(crate) fn discard_unowned_cancel<V>(app: &mut VectorcraftApp, event: &EditEvent<V>) -> bool {
@@ -345,11 +399,8 @@ pub(crate) fn apply_event<V: Clone>(
     }
     match event {
         EditEvent::Begin { id, .. } => {
-            if scoped && let Some(scope) = app.session.begin_undo_scope() {
-                let uid = app.session.active().map(|st| st.uid);
-                let journaled = journal_mark(app);
-                let seen = doc_state(app, uid);
-                app.edit_scopes.insert(*id, OpenScope { scope, uid, journaled, seen, others: vec![], unplayable: false, others_ran: false });
+            if scoped {
+                begin_scope(app, *id);
             }
         }
         EditEvent::Update { id, value, .. } => {
@@ -1538,5 +1589,89 @@ mod tests {
         let journaled = a.session.journal.len();
         feed_stroke(&mut a, &[update(1, 5.0), escape()]);
         assert_eq!(a.session.journal.len(), journaled + 2, "the journal holds the gesture's two commands");
+    }
+
+    /// Two selected rectangles with strokes of 4 pt and 7 pt.
+    fn two_weights() -> (VectorcraftApp, [NodeId; 2]) {
+        let mut a = app();
+        let ids = [(10, 4), (50, 7)].map(|(x, weight)| {
+            let id = a.run("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+            a.run("stroke.set", json!({"weight": weight})).unwrap();
+            NodeId(id)
+        });
+        a.run("select.set", json!({"ids": ids.map(|id| id.0)})).unwrap();
+        (a, ids)
+    }
+
+    /// The stroke weights of `ids`.
+    fn weights(app: &VectorcraftApp, ids: [NodeId; 2]) -> [f64; 2] {
+        let doc = &app.session.active().unwrap().doc;
+        ids.map(|id| doc.node(id).unwrap().appearance.stroke_width())
+    }
+
+    /// Feeds one event of a number field that sets the stroke weight of the selection.
+    fn feed_weight(app: &mut VectorcraftApp, event: EditEvent<Option<f64>>) {
+        apply_scoped_number(app, &EditEvents::from(event), |app, v| {
+            app.run("stroke.set", json!({"weight": v})).unwrap();
+        });
+    }
+
+    /// Begins gesture 1 in a number field that is blank because the selected objects differ.
+    fn begin_blank(app: &mut VectorcraftApp) {
+        feed_weight(app, EditEvent::begin(GestureId::new(1), Mixed::Same(None), Arc::from("Test"), None));
+    }
+
+    /// A number field cleared while it is typed in gives each object its own number back at once, and the field keeps its
+    /// edit target. The next number goes on with the same edit, which is one undo step. A field left blank makes none.
+    #[test]
+    fn clearing_a_number_gives_each_object_its_own_back() {
+        let id = GestureId::new(1);
+        for last in [None, Some(3.0)] {
+            let (mut a, ids) = two_weights();
+            let state = |a: &VectorcraftApp| {
+                let st = a.session.active().unwrap();
+                (st.doc.clone(), st.history_restores)
+            };
+            let (before, base) = (state(&a), steps(&a));
+            begin_blank(&mut a);
+            feed_weight(&mut a, EditEvent::update(id, Some(11.0)));
+            assert_eq!(weights(&a, ids), [11.0; 2]);
+            feed_weight(&mut a, EditEvent::update(id, None));
+            assert_eq!(weights(&a, ids), [4.0, 7.0]);
+            assert!(state(&a) == before, "{last:?}: the document and its restore count");
+            if last.is_some() {
+                feed_weight(&mut a, EditEvent::update(id, last));
+            }
+            feed_weight(&mut a, EditEvent::commit(id, Mixed::Same(None), last));
+            assert!(a.edit_scopes.is_empty(), "{last:?}");
+            assert_eq!(steps(&a), base + usize::from(last.is_some()), "{last:?}");
+            if let Some(weight) = last {
+                assert_eq!(weights(&a, ids), [weight; 2]);
+                a.run("edit.undo", json!({})).unwrap();
+            }
+            assert_eq!(weights(&a, ids), [4.0, 7.0], "{last:?}");
+        }
+    }
+
+    /// A command another caller ran while a number field is typed in stays when the field is cleared, as an undo step of its
+    /// own. The typed number stays with it until the edit ends, and then each object has its own number back.
+    #[test]
+    fn clearing_a_number_keeps_another_callers_command() {
+        let id = GestureId::new(1);
+        let (mut a, ids) = two_weights();
+        let uid = a.session.active().unwrap().uid;
+        let fills = |a: &VectorcraftApp| ids.map(|id| stroke_and_fill(a, uid, id.0).1);
+        let base = steps(&a);
+        begin_blank(&mut a);
+        feed_weight(&mut a, EditEvent::update(id, Some(11.0)));
+        let before = fills(&a);
+        a.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+        let filled = fills(&a);
+        assert_ne!(filled, before);
+        feed_weight(&mut a, EditEvent::update(id, None));
+        assert_eq!((weights(&a, ids), fills(&a)), ([11.0; 2], filled.clone()));
+        feed_weight(&mut a, EditEvent::commit(id, Mixed::Same(None), None));
+        assert_eq!((weights(&a, ids), fills(&a)), ([4.0, 7.0], filled));
+        assert_eq!(steps(&a), base + 1);
     }
 }

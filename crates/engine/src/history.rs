@@ -72,6 +72,9 @@ pub struct HistoryEntry {
     /// The state that changes without an undo step as the next state had it: undo and redo compare
     /// it with `doc` to tell what the step changed.
     pub(crate) unrecorded: Arc<crate::cmd::Unrecorded>,
+    /// What edits in the batch that made the step changed of that state, which record a step for it on their own
+    /// ([`crate::Interaction::edited_unrecorded`]).
+    pub(crate) edited_unrecorded: crate::cmd::UnrecordedParts,
     /// The selected gradient stop, midpoint diamond and freeform point as they were, put back with `doc`; `None` for a
     /// step that keeps them as they are when it is undone or redone.
     pub(crate) gradient_marks: Option<crate::cmd::gradient::GradientMarks>,
@@ -85,6 +88,10 @@ pub struct HistoryEntry {
     /// What Transform Again repeated on this step's `doc` side: put back by Undo and Redo while
     /// General › Transform Again Follows Undo History is on.
     pub(crate) transform_again: TransformAgain,
+    /// The redo steps that this step cleared while the history is held ([`History::clear_redo`]). They go forward from
+    /// `doc`, and a batch that joins the step away puts them back ([`History::put_back_redo`]). None of them keeps
+    /// steps of its own here.
+    pub(crate) cleared_redo: Option<Arc<Vec<HistoryEntry>>>,
 }
 
 /// The [`crate::LastTransform::Matrix`] option that holds the `[dx, dy]` the selected ruler guides
@@ -289,19 +296,89 @@ impl Clone for HistoryEntry {
             new_art_weight: self.new_art_weight,
             metadata_bytes: self.metadata_bytes,
             unrecorded: self.unrecorded.clone(),
+            edited_unrecorded: self.edited_unrecorded,
             gradient_marks: self.gradient_marks,
             appearance_item: self.appearance_item.clone(),
             appearance_item_changed: self.appearance_item_changed,
             appearance_item_remaps: self.appearance_item_remaps,
             transform_again: self.transform_again.clone(),
+            cleared_redo: self.cleared_redo.clone(),
         }
     }
 }
 
 /// The next [`HistoryEntry::serial`]: 1 for the first step made, so 0 never names a step.
-fn next_serial() -> u64 {
+pub(crate) fn next_serial() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How a batch began, for the undo step it leaves in each document ([`crate::DocState::join_batch_steps`]).
+pub(crate) struct BatchBegan<'a> {
+    /// The documents that were open, as they were.
+    pub(crate) docs: &'a [crate::DocState],
+    /// The selected gradient stop, midpoint diamond and freeform point.
+    pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
+    /// The active Appearance row.
+    pub(crate) appearance_item: &'a Option<crate::cmd::appearance::ActiveItem>,
+}
+
+impl HistoryEntry {
+    /// Leaves out of [`HistoryEntry::unrecorded`] what a command that records no step took back after this step: `later` is
+    /// that state after the command, and a part of it that is as before this step counts as one that the step did not
+    /// change.
+    pub(crate) fn settle_unrecorded(&mut self, later: &crate::cmd::Unrecorded) {
+        let settled = self.unrecorded.settled(&crate::cmd::Unrecorded::of(&self.doc), later);
+        if settled != *self.unrecorded {
+            self.unrecorded = Arc::new(settled);
+        }
+    }
+
+    /// Joins `later`, the undo step right after this one, into this step. The caller then estimates the memory of the
+    /// joined step ([`HistoryEntry::recost_paints`], [`HistoryEntry::recost`]).
+    pub(crate) fn join(&mut self, later: Self) {
+        let between = crate::cmd::Unrecorded::of(&later.doc);
+        self.settle_unrecorded(&between);
+        self.unrecorded = Arc::new(self.unrecorded.moved(&between, &later.unrecorded));
+        self.edited_unrecorded = self.edited_unrecorded.and(later.edited_unrecorded);
+        self.swatch_edits.extend(later.swatch_edits);
+        // Undo and Redo of a step with both take the weight from the paints, so each side of them has the weight of its
+        // side of the joined step.
+        if let Some(mut paints) = later.color_mode_paints {
+            match &mut self.color_mode_paints {
+                Some((_, after)) => *after = paints.1,
+                slot => {
+                    if let Some((before, after)) = self.new_art_weight {
+                        turn_new_art_weight(&mut paints.0, after, before);
+                    }
+                    *slot = Some(paints);
+                }
+            }
+        } else if let (Some((_, paint)), Some((before, after))) = (&mut self.color_mode_paints, later.new_art_weight) {
+            turn_new_art_weight(paint, before, after);
+        }
+        if let Some(weight) = later.new_art_weight {
+            match &mut self.new_art_weight {
+                Some((_, after)) => *after = weight.1,
+                slot => *slot = Some(weight),
+            }
+        }
+        if self.appearance_item.is_none() {
+            self.appearance_item = later.appearance_item;
+        }
+        self.appearance_item_changed |= later.appearance_item_changed;
+        self.appearance_item_remaps = self.appearance_item_remaps.saturating_add(later.appearance_item_remaps);
+    }
+
+    /// Estimates the step with `next` as its next document and gives it a new serial.
+    pub(crate) fn recost(&mut self, next: &Document) {
+        let (before, after) = self.doc.retained_bytes_each(next);
+        self.bytes = before.saturating_add(self.metadata_bytes);
+        self.next_bytes = after.saturating_add(self.metadata_bytes);
+        self.next = std::ptr::from_ref(next) as usize;
+        self.next_symbol_editing = next.symbol_edit.is_some();
+        self.serial = next_serial();
+    }
 }
 
 /// The name of the undo step that applies or edits built-in effect `id`: its menu label without
@@ -649,11 +726,13 @@ impl HistoryEntry {
             new_art_weight: None,
             metadata_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(next)),
+            edited_unrecorded: Default::default(),
             gradient_marks: None,
             appearance_item: None,
             appearance_item_changed: false,
             appearance_item_remaps: 0,
             transform_again: TransformAgain::default(),
+            cleared_redo: None,
         }
     }
 
@@ -730,11 +809,13 @@ impl HistoryEntry {
             new_art_weight: None,
             metadata_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(now)),
+            edited_unrecorded: Default::default(),
             gradient_marks: None,
             appearance_item: None,
             appearance_item_changed: false,
             appearance_item_remaps: 0,
             transform_again: TransformAgain::default(),
+            cleared_redo: None,
         }
     }
 
@@ -888,10 +969,11 @@ pub struct History {
     /// The undo steps let go while the document kept what they did (trimmed, or removed by Clear
     /// History).
     pub(crate) kept: KeptSteps,
-    /// Between [`History::mark`] and [`History::release`] or [`History::put_back`].
+    /// Between [`History::hold`] and [`History::let_go`], or [`History::mark`] and
+    /// [`History::release`] or [`History::put_back`].
     pub(crate) held: bool,
-    /// The redo steps a new step cleared while held ([`History::clear_redo`]).
-    pub(crate) set_aside: Option<Vec<HistoryEntry>>,
+    /// The first redo stack cleared while held, for rollback to a checkpoint.
+    pub(crate) set_aside: Option<Arc<Vec<HistoryEntry>>>,
     /// The history to restore when leaving symbol editing without a change.
     pub(crate) symbol_edit_return: crate::cmd::symboledit::Return,
     /// Applied identity edits from trimmed working undo steps, oldest first. Only script
@@ -1186,7 +1268,9 @@ impl History {
     }
 
     fn steps(&self) -> impl Iterator<Item = &HistoryEntry> {
-        self.undo.iter().chain(&self.redo).chain(self.set_aside.iter().flatten())
+        let held = self.undo.iter().chain(&self.redo).filter_map(|e| e.cleared_redo.as_ref());
+        let others = held.filter(|steps| self.set_aside.as_ref().is_none_or(|first| !Arc::ptr_eq(first, steps)));
+        self.undo.iter().chain(&self.redo).chain(self.set_aside.iter().chain(others).flat_map(|steps| steps.iter()))
     }
 
     /// Returns the documents that Undo, Redo, and leaving symbol editing can put back.
@@ -1303,13 +1387,25 @@ impl History {
         self.bookmarks.retain(|b| kept.contains(&b.state.as_ptr()));
     }
 
-    /// Removes every undo and redo step, with the redo steps saved on entry to symbol editing. The
-    /// caller prunes the bookmarks.
+    /// Removes every undo and redo step, with the redo steps saved on entry to symbol editing and those set aside while
+    /// held. The caller prunes the bookmarks.
     pub(crate) fn clear_steps(&mut self) {
         self.note_kept(self.undo.len());
         self.undo.clear();
         self.redo.clear();
+        self.drop_cleared_redo();
         self.symbol_edit_return = Default::default();
+    }
+
+    /// Makes this copy the history of a script's run, which starts without steps and bookmarks. What holds the history
+    /// it was copied from ([`History::hold`]) does not hold it, so the limits apply during the run.
+    pub(crate) fn start_run(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.bookmarks.clear();
+        self.held = false;
+        self.drop_cleared_redo();
+        self.start_swatch_prefix();
     }
 
     /// Notes that the `n` oldest undo steps go while the document keeps what they did.
@@ -1361,10 +1457,14 @@ impl History {
 
     /// Enforces the undo step limit, then the memory budget. For the budget, parked redo steps go
     /// first ([`trim_parked_redo`]), then the oldest undo steps, then the furthest ahead redo steps.
-    /// Bookmarks on unreachable states are pruned before each budget check.
+    /// Bookmarks on unreachable states are pruned before each budget check. A history that is held
+    /// ([`History::hold`]) lets no step go.
     pub(crate) fn trim(&mut self, holds: Holds<'_>) {
         self.release_unreachable_returns(holds);
         self.prune_bookmarks(holds);
+        if self.held {
+            return;
+        }
         let over = self.undo.len().saturating_sub(self.limit);
         if over > 0 {
             self.trim_undo(over, holds);
@@ -1465,9 +1565,37 @@ impl History {
         self.bookmarks.iter().filter(|b| !kept.contains(&b.state.as_ptr())).fold(own, |bytes, b| bytes.saturating_add(b.bytes()))
     }
 
-    /// A [`HistoryMark`] of the history now. Until [`History::release`] or [`History::put_back`],
-    /// [`History::trim`] lets no step go, so the steps under the newest one stay where they are, and
-    /// [`History::clear_redo`] sets the redo steps aside.
+    /// Holds the history until [`History::let_go`]: [`History::trim`] lets no step go, also when the
+    /// limits change meanwhile, and [`History::clear_redo`] sets the redo steps aside. → `false` when
+    /// it is held already: what holds it also lets it go.
+    pub(crate) fn hold(&mut self) -> bool {
+        if self.held {
+            return false;
+        }
+        self.held = true;
+        self.drop_cleared_redo();
+        true
+    }
+
+    /// Ends what [`History::hold`] began: the limits apply again.
+    pub(crate) fn let_go(&mut self, holds: Holds<'_>) {
+        self.held = false;
+        self.drop_cleared_redo();
+        self.trim(holds);
+    }
+
+    /// Lets go of the redo steps that were kept while the history was held: those for a rollback, and those that each
+    /// step cleared.
+    fn drop_cleared_redo(&mut self) {
+        for e in self.undo.iter_mut().chain(&mut self.redo) {
+            e.cleared_redo = None;
+        }
+        self.set_aside = None;
+    }
+
+    /// A [`HistoryMark`] of the history now, which is held ([`History::hold`]) until
+    /// [`History::release`] or [`History::put_back`], so the steps under the newest one stay where
+    /// they are.
     /// While the history is already held, the mark is nested: releasing it leaves the enclosing
     /// hold in place, and putting it back restores the stacks and keeps that hold.
     pub(crate) fn mark(&mut self) -> HistoryMark {
@@ -1481,43 +1609,52 @@ impl History {
             nested: None,
             seen_now: self.seen_now.clone(),
         };
-        if self.held {
+        if !self.hold() {
             mark.nested = Some(Nested { set_aside: self.set_aside.is_some() });
-            return mark;
         }
-        self.limit = usize::MAX;
-        self.byte_budget = usize::MAX;
-        self.held = true;
-        self.set_aside = None;
         mark
     }
 
     /// Clears the redo steps, saving them for a cancelable group when given. A held checkpoint
-    /// ([`History::mark`]) also keeps its first cleared stack for [`History::put_back`]. The caller
+    /// ([`History::mark`]) keeps its first cleared stack for rollback. With `by_step` it is the newest undo step that
+    /// clears them, and while the history is held that step keeps them ([`HistoryEntry::cleared_redo`]). The caller
     /// prunes the bookmarks.
-    pub(crate) fn clear_redo(&mut self, group_redo: Option<&mut Vec<HistoryEntry>>) {
-        if let Some(group_redo) = group_redo {
-            *group_redo = std::mem::take(&mut self.redo);
-            if self.held && self.set_aside.is_none() {
-                self.set_aside = Some(group_redo.clone());
-            }
-        } else if self.held && self.set_aside.is_none() {
-            self.set_aside = Some(std::mem::take(&mut self.redo));
+    pub(crate) fn clear_redo(&mut self, by_step: bool, group_redo: Option<&mut Vec<HistoryEntry>>) {
+        let sets_aside = self.held && self.set_aside.is_none();
+        let keeps = self.held && by_step && !self.redo.is_empty();
+        let mut redo = std::mem::take(&mut self.redo);
+        for e in &mut redo {
+            e.cleared_redo = None;
+        }
+        let save = sets_aside || keeps;
+        let saved = if let Some(group_redo) = group_redo {
+            *group_redo = redo;
+            save.then(|| Arc::new(group_redo.clone()))
         } else {
-            self.redo.clear();
+            save.then(|| Arc::new(redo))
+        };
+        if keeps && let Some(step) = self.undo.last_mut() {
+            step.cleared_redo.clone_from(&saved);
+        }
+        if sets_aside {
+            self.set_aside = saved;
         }
     }
 
-    /// Keeps the history as it is now: the limits `mark` held back apply again.
-    pub(crate) fn release(&mut self, mark: &HistoryMark, holds: Holds<'_>) {
-        if mark.nested.is_some() {
-            return;
+    /// Puts back `redo`, which a step that a batch joined away had cleared ([`HistoryEntry::cleared_redo`]), unless
+    /// Undo has left other steps.
+    pub(crate) fn put_back_redo(&mut self, redo: Arc<Vec<HistoryEntry>>) {
+        if self.redo.is_empty() {
+            self.redo = Arc::unwrap_or_clone(redo);
         }
-        self.held = false;
-        self.set_aside = None;
-        self.limit = mark.limit;
-        self.byte_budget = mark.byte_budget;
-        self.trim(holds);
+    }
+
+    /// Keeps the history as it is now: the limits that `mark` held back apply again, with the values
+    /// they have now.
+    pub(crate) fn release(&mut self, mark: &HistoryMark, holds: Holds<'_>) {
+        if mark.nested.is_none() {
+            self.let_go(holds);
+        }
     }
 
     /// Gives the history back as it was at `mark`. → `false` when that is not possible: an undo or
@@ -1528,7 +1665,7 @@ impl History {
         if mark.nested.as_ref().is_none_or(|n| !n.set_aside)
             && let Some(redo) = self.set_aside.take()
         {
-            self.redo = redo;
+            self.redo = Arc::unwrap_or_clone(redo);
         }
         let undo = mark.undo.put_back(&mut self.undo);
         let redo = mark.redo.put_back(&mut self.redo);
@@ -1540,22 +1677,19 @@ impl History {
             return intact;
         }
         self.held = false;
+        self.drop_cleared_redo();
         self.limit = mark.limit;
         self.byte_budget = mark.byte_budget;
         self.prune_bookmarks(holds);
         intact
     }
 
-    /// Estimate the newest undo step again, its next state now being `now` (the steps after it were
-    /// merged into it, or an undo group extended it). It takes a new number ([`History::step`]).
+    /// Estimate the newest undo step again, its next state now being `now` (the steps after it were merged into it, or an
+    /// undo group extended it). It takes a new number ([`History::step`]) and the state that `now` has for what commands
+    /// change without an undo step.
     pub(crate) fn recost_last(&mut self, now: &Document) {
         if let Some(e) = self.undo.last_mut() {
-            let (before, after) = e.doc.retained_bytes_each(now);
-            e.bytes = before.saturating_add(e.metadata_bytes);
-            e.next_bytes = after.saturating_add(e.metadata_bytes);
-            e.next = std::ptr::from_ref(now) as usize;
-            e.next_symbol_editing = now.symbol_edit.is_some();
-            e.serial = next_serial();
+            e.recost(now);
             e.unrecorded = Arc::new(crate::cmd::Unrecorded::of(now));
         }
     }

@@ -93,7 +93,7 @@ fn of_panel(id: &str) -> bool {
 }
 
 /// Whether the text has the form of a command's id: names with a `.` between them.
-fn is_id(text: &str) -> bool {
+pub(super) fn is_id(text: &str) -> bool {
     text.contains('.') && text.split('.').all(|part| !part.is_empty() && part.bytes().all(is_ident))
 }
 

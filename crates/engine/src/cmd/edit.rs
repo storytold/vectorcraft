@@ -814,6 +814,23 @@ pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
     Ok(())
 }
 
+/// Parts of [`Unrecorded`], a bit for each: the grid preferences, the export settings, and the perspective grid's five
+/// view options and its active plane. Choosing a brush or a symbol is no edit, so these two have none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UnrecordedParts(u8);
+
+impl UnrecordedParts {
+    /// These parts and those of `more`.
+    pub(crate) fn and(self, more: Self) -> Self {
+        UnrecordedParts(self.0 | more.0)
+    }
+
+    /// Whether these parts and `others` have one in common.
+    pub(crate) fn meet(self, others: Self) -> bool {
+        self.0 & others.0 != 0
+    }
+}
+
 /// The document state that commands also change without an undo step: the perspective grid's view
 /// options (whether it shows, Lock Grid, Lock Station Point, Snap to Grid and Show Rulers), its
 /// active plane, the grid preferences, the export settings, and the current brush and symbol. Each
@@ -843,6 +860,30 @@ impl Unrecorded {
         }
     }
 
+    /// Whether this state differs between `a` and `b`.
+    pub(crate) fn differ(a: &Document, b: &Document) -> bool {
+        let stored = [vectorcraft_brush::CURRENT_KEY, super::brushsym::CURRENT_SYMBOL, vectorcraft_tools::distort::perspective::DOC_KEY];
+        let same = a.grid == b.grid && a.export_settings == b.export_settings && stored.iter().all(|key| a.unknown.get(*key) == b.unknown.get(*key));
+        !same && Self::of(a) != Self::of(b)
+    }
+
+    /// The parts of this state that differ between `a` and `b`, apart from the current brush and symbol.
+    pub(crate) fn changed(a: &Document, b: &Document) -> UnrecordedParts {
+        if !Self::differ(a, b) {
+            return UnrecordedParts::default();
+        }
+        let (a, b) = (Self::of(a), Self::of(b));
+        let bit = |changed: bool, at: usize| u8::from(changed) << at;
+        let perspective = match (a.perspective, b.perspective) {
+            (Some((a_options, a_plane)), Some((b_options, b_plane))) => {
+                (0..5).fold(bit(a_plane != b_plane, 7), |bits, i| bits | bit(a_options[i] != b_options[i], 2 + i))
+            }
+            (None, None) => 0,
+            _ => u8::MAX << 2,
+        };
+        UnrecordedParts(bit(a.grid != b.grid, 0) | bit(a.export_settings != b.export_settings, 1) | perspective)
+    }
+
     /// This state after a step from `step` to `back`: a part the step did not change stays as it is,
     /// and a part it changed is as in `back`.
     pub(crate) fn moved(&self, step: &Self, back: &Self) -> Self {
@@ -860,6 +901,27 @@ impl Unrecorded {
                     pick(&back_plane, &step_plane, &now_plane),
                 )),
                 _ => back.perspective,
+            },
+        }
+    }
+
+    /// This state, which a step left, for a document that came to `later` after it: a part that `later` has as in
+    /// `before`, the state before the step, is as in `before`, and the others stay.
+    pub(crate) fn settled(&self, before: &Self, later: &Self) -> Self {
+        fn pick<T: Clone + PartialEq>(before: &T, later: &T, left: &T) -> T {
+            if before == later { before.clone() } else { left.clone() }
+        }
+        Unrecorded {
+            grid: pick(&before.grid, &later.grid, &self.grid),
+            export_settings: pick(&before.export_settings, &later.export_settings, &self.export_settings),
+            brush: pick(&before.brush, &later.brush, &self.brush),
+            symbol: pick(&before.symbol, &later.symbol, &self.symbol),
+            perspective: match (before.perspective, later.perspective, self.perspective) {
+                (Some((before_options, before_plane)), Some((later_options, later_plane)), Some((left_options, left_plane))) => Some((
+                    std::array::from_fn(|i| pick(&before_options[i], &later_options[i], &left_options[i])),
+                    pick(&before_plane, &later_plane, &left_plane),
+                )),
+                _ => pick(&before.perspective, &later.perspective, &self.perspective),
             },
         }
     }
@@ -1026,6 +1088,8 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.effect = e.effect;
     turned.subject = e.subject;
     turned.edited_after_entry = e.edited_after_entry;
+    turned.edited_unrecorded = e.edited_unrecorded;
+    turned.cleared_redo = e.cleared_redo;
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
     turned.appearance_item_changed = e.appearance_item_changed;
     turned.appearance_item_remaps = e.appearance_item_remaps;
@@ -1113,6 +1177,8 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.effect = e.effect;
     turned.subject = e.subject;
     turned.edited_after_entry = e.edited_after_entry;
+    turned.edited_unrecorded = e.edited_unrecorded;
+    turned.cleared_redo = e.cleared_redo;
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
     turned.appearance_item_changed = e.appearance_item_changed;
     turned.appearance_item_remaps = e.appearance_item_remaps;
