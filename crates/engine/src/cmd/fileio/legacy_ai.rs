@@ -1387,8 +1387,15 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
                         cost.expanded = self.add(cost.expanded, drawn.expanded.checked_sub(hidden.expanded)?)?;
                     }
                 }
-                if let (Some(left), Some(right)) = (left, right) {
-                    self.hidden_blend_members(left, right, depth + 1, placement, draw, cost)?;
+                match (left, right) {
+                    (Some(left), Some(right)) => self.hidden_blend_members(left, right, depth + 1, placement, draw, cost)?,
+                    // An unmatched group blends against its collapsed copy.
+                    // Count hidden descendants on both sides as an upper bound,
+                    // since those descendants also become visible in the step.
+                    (Some(member), None) | (None, Some(member)) => {
+                        self.hidden_blend_members(member, member, depth + 1, placement, draw, cost)?;
+                    }
+                    (None, None) => {}
                 }
             }
             Some(())
@@ -1609,7 +1616,12 @@ fn flatten_images(
     if images.is_empty() {
         return Ok(());
     }
-    let (work, templates) = flatten_work(d, images, budget.work).ok_or_else(|| FlattenBudget::too_much(cmd, "object work"))?;
+    crate::cancel::check()?;
+    let estimated = flatten_work(d, images, budget.work);
+    // Cancellation may arrive while estimating, including when the work cap
+    // is exceeded. Report that before a limit error or consuming the budget.
+    crate::cancel::check()?;
+    let (work, templates) = estimated.ok_or_else(|| FlattenBudget::too_much(cmd, "object work"))?;
     budget.work -= work;
     let src = d.clone();
     for &(at, id) in images {
@@ -2710,6 +2722,84 @@ mod flatten_budget_tests {
         assert!(flatten_work(&d, &images, 21).is_none());
         assert_eq!(flatten_work(&d, &images, 25), Some((25, false)));
         flatten_images("document.save", &mut d, &images, None, &mut FlattenBudget::new(25, 10_000)).unwrap();
+    }
+
+    #[test]
+    fn legacy_ai_flattening_counts_hidden_descendants_of_unmatched_blend_groups() {
+        use craft_geom::shapes;
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, blend};
+
+        for reverse in [false, true] {
+            let mut d = Document::new(50., 50.);
+            let layer = d.layers[0].id;
+            let fill = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.);
+            let path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10., 10., 20., 20.)), fill.clone());
+            symbol(&mut d, "hidden", path);
+            let mut hidden = instance(&mut d, "hidden");
+            hidden.visible = false;
+            let unmatched = Node::group(d.alloc_id(), vec![Arc::new(hidden)]);
+            let mut matched = |x| {
+                let path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0., x + 10., 10.)), fill.clone());
+                Arc::new(Node::group(d.alloc_id(), vec![Arc::new(path)]))
+            };
+            let (a, b) = (matched(0.), matched(10.));
+            let mut keys = [Arc::new(Node::group(d.alloc_id(), vec![a, Arc::new(unmatched)])), Arc::new(Node::group(d.alloc_id(), vec![b]))];
+            if reverse {
+                keys.swap(0, 1);
+            }
+            let pairs = blend::member_pairs_of(&keys[0], &keys[1]).unwrap();
+            assert_eq!(pairs.iter().filter(|(a, b)| a.is_none() != b.is_none()).count(), 1);
+            let step = blend::lerp_node(&keys[0], &keys[1], 0.5);
+            let mut visible = 0;
+            step.walk(&mut |n| {
+                if n.visible && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+                    visible += 1;
+                }
+            });
+            assert_eq!(visible, 1, "the unmatched group's hidden instance is shown in the step");
+            let blend = Node::new(
+                d.alloc_id(),
+                NodeKind::Blend {
+                    children: keys.into_iter().collect(),
+                    spec: Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..Default::default() }),
+                },
+            );
+            d.insert(Some(layer), 0, blend).unwrap();
+            let image = partial_image(&mut d, 10.);
+            d.insert(Some(layer), 1, image).unwrap();
+            let images = see_through_images(&d, SeeThrough::Flatten);
+            assert_eq!(images.len(), 1);
+            // Eleven structural visits plus two copies of the eight key objects.
+            // The collapsed counterpart adds a conservative two symbol-art
+            // visits per intermediate step, even though the stored group hides it.
+            assert!(flatten_work(&d, &images, 27).is_none());
+            assert_eq!(flatten_work(&d, &images, 31), Some((31, false)));
+        }
+    }
+
+    #[test]
+    fn legacy_ai_flattening_prioritizes_cancellation_over_work_budget() {
+        use crate::cancel::{self, CancelToken};
+
+        let mut d = Document::new(50., 50.);
+        let layer = d.layers[0].id;
+        let image = partial_image(&mut d, 10.);
+        let image_id = image.id;
+        d.insert(Some(layer), 0, image).unwrap();
+        let images = see_through_images(&d, SeeThrough::Flatten);
+        assert_eq!(images.len(), 1);
+        assert_eq!(flatten_work(&d, &images, 2), Some((2, false)));
+        assert!(flatten_work(&d, &images, 1).is_none());
+        let token = CancelToken::new();
+        token.cancel();
+        for work in [1, 2] {
+            let mut budget = FlattenBudget::new(work, 10_000);
+            let result = cancel::scope(&token, None, || flatten_images("document.save", &mut d, &images, None, &mut budget));
+            assert!(matches!(result, Err(EngineError::Cancelled)));
+            assert_eq!(budget.work, work, "cancelled work does not consume the budget");
+            assert!(d.node(image_id).is_some(), "cancelled flattening does not remove the image");
+        }
     }
 
     #[test]
