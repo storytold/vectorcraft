@@ -2477,26 +2477,25 @@ fn unite(shapes: &[(BezPath, FillRule)]) -> BezPath {
 }
 
 /// `shapes` as the subpaths of one path to fill non-zero, all wound the same way, so that where two shapes overlap
-/// they don't cancel out. A shape with subpaths in both directions is resolved first. One that can't be resolved
-/// stays as it is.
+/// they don't cancel out. A shape with subpaths in both directions is resolved first. When one can't be resolved,
+/// they all stay as they are.
 fn side_by_side(shapes: &[(BezPath, FillRule)]) -> BezPath {
-    let mut all = BezPath::new();
-    for (bp, rule) in shapes {
-        let path = PathData::from_bezpath(bp);
+    let wound = |(bp, rule): &(BezPath, FillRule)| {
+        let mut path = PathData::from_bezpath(bp);
         let runs = |way: f64| path.subpaths.iter().any(|s| s.signed_area() * way > 0.0);
-        let is_mixed = runs(1.0) && runs(-1.0);
-        let resolve = || spend_union_work(&[&path]).then(|| craft_pathops::try_normalize(&path, *rule).ok()).flatten();
-        let Some(mut shape) = (if is_mixed { resolve() } else { Some(path.clone()) }) else {
-            all.extend(bp.elements().iter().copied());
-            continue;
-        };
-        // The holes of a resolved shape run against its outlines, which have the larger area.
-        if shape.subpaths.iter().map(craft_geom::SubPath::signed_area).sum::<f64>() < 0.0 {
-            shape.reverse();
+        if runs(1.0) && runs(-1.0) {
+            path = spend_union_work(&[&path]).then(|| craft_pathops::try_normalize(&path, *rule).ok()).flatten()?;
         }
-        all.extend(shape.to_bezpath());
+        // The holes of a resolved shape run against its outlines, which have the larger area.
+        if path.subpaths.iter().map(craft_geom::SubPath::signed_area).sum::<f64>() < 0.0 {
+            path.reverse();
+        }
+        Some(path.to_bezpath())
+    };
+    match shapes.iter().map(wound).collect::<Option<Vec<BezPath>>>() {
+        Some(wound) => wound.into_iter().flatten().collect(),
+        None => shapes.iter().flat_map(|(bp, _)| bp.elements().iter().copied()).collect(),
     }
-    all
 }
 
 /// What every one of `regions` covers, each under its own fill rule, as a path and the rule it is
@@ -2594,20 +2593,31 @@ mod tests {
         let all = side_by_side(&[parts, other()].map(|path| (path.to_bezpath(), FillRule::NonZero)));
         let covers = |x: f64| craft_geom::Shape::winding(&all, craft_geom::Point::new(x, 20.0)) != 0;
         assert_eq!([20.0, 37.0, 60.0, 90.0, 150.0].map(covers), [true, true, true, false, true], "{all:?}");
+        // One that is too complex to resolve, over another that runs the same way: both stay as they are.
+        let mut grid = bars(true);
+        grid.subpaths.extend(bars(false).subpaths);
+        let mut grid = reversed(grid);
+        grid.subpaths.extend(square(600.0, 640.0).subpaths);
+        assert!(craft_pathops::try_normalize(&grid, FillRule::NonZero).is_err());
+        let all = side_by_side(&[grid, reversed(square(0.0, 40.0))].map(|path| (path.to_bezpath(), FillRule::NonZero)));
+        // The first point is on one bar, the second between the bars.
+        let covers = |x: f64, y: f64| craft_geom::Shape::winding(&all, craft_geom::Point::new(x, y)) != 0;
+        assert_eq!([covers(0.3, 0.1), covers(0.3, 0.3), covers(620.0, 20.0)], [true; 3]);
+    }
+
+    /// 1,100 bars `across` or down: 4,840,000 pairs of the edges of both cross.
+    fn bars(across: bool) -> PathData {
+        let bar = |i: u32| {
+            let at = f64::from(i) * 0.5;
+            shapes::rectangle(if across { Rect::new(0.0, at, 550.0, at + 0.25) } else { Rect::new(at, 0.0, at + 0.25, 550.0) }).subpaths
+        };
+        PathData::new((0..1100).flat_map(bar).collect())
     }
 
     /// The refusal of the two halves counts like that of all the regions, and once none are left the
     /// halves are not tried.
     #[test]
     fn each_refused_overlap_takes_one_from_the_limit() {
-        // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges cross.
-        let bars = |across: bool| {
-            let bar = |i: u32| {
-                let at = f64::from(i) * 0.5;
-                shapes::rectangle(if across { Rect::new(0.0, at, 550.0, at + 0.25) } else { Rect::new(at, 0.0, at + 0.25, 550.0) }).subpaths
-            };
-            PathData::new((0..1100).flat_map(bar).collect())
-        };
         let (across, down) = (bars(true), bars(false));
         let regions = [(&across, FillRule::NonZero), (&down, FillRule::NonZero)];
         for (limit, left, found) in [(3, 1, true), (2, 0, true), (1, 0, false)] {

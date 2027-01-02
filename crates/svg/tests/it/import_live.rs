@@ -1047,6 +1047,16 @@ fn an_inner_glow_after_a_cut_blur_follows_the_blurred_alpha() {
     let (d, warnings) = open(&as_image(&svg(&body)));
     assert!(matches!(warnings.as_slice(), [w] if w.contains("approximated") && vectorcraft_svg::is_loss(w)), "{warnings:?}");
     assert_eq!(effect_ids(&d), ["blur.gaussian", "stylize.innerGlow"]);
+    // So it does in an alpha mask, whose art is made white.
+    let masked = body.replace("<rect", r#"<mask id="m" mask-type="alpha"><rect"#);
+    let (d, warnings) = open(&format!(r#"{masked}</mask><rect width="200" height="120" mask="url(#m)"/>"#));
+    assert!(matches!(warnings.as_slice(), [w] if w.contains("approximated")), "{warnings:?}");
+    let mut in_mask = vec![];
+    for mask in art(&d).iter().filter_map(|n| n.extras().mask.as_ref()) {
+        mask.art.walk(&mut |n| in_mask.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
+    }
+    in_mask.sort_unstable();
+    assert_eq!(in_mask, ["blur.gaussian", "stylize.innerGlow"]);
 }
 
 /// A zero-opacity shadow contributes no paint to the filter region check.
@@ -1550,6 +1560,7 @@ fn a_shadow_past_the_reach_of_a_filter_gives_a_warning() {
         ("art moved far", wide, r#"<feOffset dx="12000" dy="0"/>"#, 1, true),
         ("a shadow that the drawing enlarges", wide, r#"<feDropShadow dx="6000" dy="0" stdDeviation="2"/>"#, 2, true),
         ("a far shadow that the region cuts", narrow, r#"<feDropShadow dx="12000" dy="0" stdDeviation="2"/>"#, 1, false),
+        ("a far shadow without opacity", wide, r#"<feDropShadow dx="12000" dy="0" stdDeviation="2" flood-opacity="0"/>"#, 1, false),
         ("art moved a little in a large region", wide, r#"<feOffset dx="120" dy="0"/>"#, 1, false),
     ] {
         let (d, warnings) = open(&format!(

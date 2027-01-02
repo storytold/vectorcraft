@@ -178,6 +178,7 @@ fn copies_shown(f: &usvg::filter::Filter, object: Rect) -> Option<Rect> {
         let moved = |input: &Input, dx: f32, dy: f32| read(input).and_then(|b| cut(b + Vec2::new(dx.into(), dy.into())));
         let made = match p.kind() {
             Kind::Offset(o) => moved(o.input(), o.dx(), o.dy()),
+            Kind::DropShadow(d) if d.opacity().get() == 0.0 => read(d.input()),
             Kind::DropShadow(d) => both(read(d.input()), moved(d.input(), d.dx(), d.dy())),
             Kind::Composite(c) => match (read(c.input1()), read(c.input2())) {
                 (Some(a), Some(b)) if c.operator() == CompositeOperator::In => a.overlaps(b).then(|| a.intersect(b)),
@@ -1271,8 +1272,11 @@ impl Importer {
             if let Some(mut effect) = step {
                 painted = painted.map(|b| effects_painted_bounds(std::slice::from_ref(&effect), b, glow_grow));
                 if reshaped && effect.id == "stylize.innerGlow" && !paints(&art) {
+                    // The art of an alpha mask is made white, which the colors in a kept filter can't be.
+                    let can_keep = self.in_mask != Some(usvg::MaskType::Alpha);
                     let take = |held| self.filter_budget.take(held);
-                    match fx::kept_later(f, ts, &self.filter_metadata, &self.filter_sources, fx::Art::of(g), take) {
+                    let keep = || fx::kept_later(f, ts, &self.filter_metadata, &self.filter_sources, fx::Art::of(g), take);
+                    match can_keep.then(keep).flatten() {
                         Some(kept) => effect = kept,
                         None => approximated = true,
                     }
