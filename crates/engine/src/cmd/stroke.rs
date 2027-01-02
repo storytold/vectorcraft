@@ -8,8 +8,8 @@ use craft_geom::PathData;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
-    ArrowAlign, Arrowhead, CharStyle, CustomArrowhead, Dash, LineCap, LineJoin, Node, NodeKind, SavedProfile, StrokeAlign, StrokeGradientMode,
-    StrokeLayer, TextObject, Unit, WidthProfile,
+    ArrowAlign, Arrowhead, CharStyle, CustomArrowhead, Dash, Document, LineCap, LineJoin, Node, NodeKind, SavedProfile, StrokeAlign,
+    StrokeGradientMode, StrokeLayer, TextObject, Unit, WidthProfile,
 };
 use vectorcraft_tools::builder::is_live_paint;
 
