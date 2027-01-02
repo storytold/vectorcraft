@@ -341,9 +341,31 @@ fn place_group(g: usize, ocgs: &Ocgs, slots: &mut Vec<Slot>, nesting: &mut Nesti
     slots.push(Slot::Group(child));
 }
 
+/// `held`, bottom first, with each of `made`, bottom first too, below the item of `held` at the place it comes
+/// with (the number of them: above all). One goes further down where a later one of `made` has a lower place,
+/// so that `made` keeps its order.
+fn put_below<T>(held: Vec<T>, mut made: Vec<(usize, T)>) -> Vec<T> {
+    let mut lowest = held.len();
+    for (at, _) in made.iter_mut().rev() {
+        lowest = lowest.min(*at);
+        *at = lowest;
+    }
+    let mut all = Vec::with_capacity(held.len() + made.len());
+    let mut made = made.into_iter().peekable();
+    for (i, item) in held.into_iter().enumerate() {
+        while let Some((_, below)) = made.next_if(|(at, _)| *at == i) {
+            all.push(below);
+        }
+        all.push(item);
+    }
+    all.extend(made.map(|(_, above)| above));
+    all
+}
+
 /// Add empty layers for groups that have no layer of their own or a copy. Insert each empty top-level
-/// layer below the next placed group in `order`, or at the end if none follows. Placed layers keep their
-/// positions among the page layers. Fill in empty sublayers with [`nest_marked_groups`].
+/// layer below the next placed group in `order`, or at the end if none follows, and below the empty ones after
+/// it. Placed layers keep their positions among the page layers. Fill in empty sublayers with
+/// [`nest_marked_groups`].
 fn with_empty_groups(slots: Vec<Slot>, order: &[usize], sublayers: &Sublayers, ocgs: &Ocgs, nesting: &mut Nesting) -> Vec<Slot> {
     // The first layer of each group: its own comes before the copies.
     let mut layers = HashMap::new();
@@ -352,31 +374,30 @@ fn with_empty_groups(slots: Vec<Slot>, order: &[usize], sublayers: &Sublayers, o
     }
     let has_layer: HashSet<usize> = layers.keys().copied().collect();
     nest_marked_groups(sublayers, layers, ocgs, nesting);
-    let with_art: HashSet<usize> = slots.iter().filter_map(|s| if let Slot::Group(g) = s { Some(*g) } else { None }).collect();
-    let mut below: HashMap<usize, Vec<usize>> = HashMap::new();
-    let mut empty = vec![];
+    let mut places = HashMap::new();
+    for (at, slot) in slots.iter().enumerate() {
+        if let Slot::Group(g) = slot {
+            places.entry(*g).or_insert(at);
+        }
+    }
+    let mut empty: Vec<(usize, Slot)> = vec![];
+    // How many of the empty layers are below a placed group.
+    let mut placed = 0;
     let mut added = HashSet::new();
     for &g in order {
-        if with_art.contains(&g) {
-            below.insert(g, std::mem::take(&mut empty));
+        if let Some(&place) = places.get(&g) {
+            empty.iter_mut().skip(placed).for_each(|(at, _)| *at = place);
+            placed = empty.len();
             continue;
         }
         let nested = nesting.contains_key(&g);
         // A copy has the print state of the content it was marked in: an empty layer is the group's own.
         let own = if nested { g } else { top_group(ocgs.group_of_layer(g), ocgs) };
         if (nested || !has_layer.contains(&own)) && added.insert(own) {
-            empty.push(own);
+            empty.push((slots.len(), Slot::Group(own)));
         }
     }
-    let mut all = Vec::with_capacity(slots.len());
-    for slot in slots {
-        if let Slot::Group(g) = &slot {
-            all.extend(below.remove(g).into_iter().flatten().map(Slot::Group));
-        }
-        all.push(slot);
-    }
-    all.extend(empty.into_iter().map(Slot::Group));
-    all
+    put_below(slots, empty)
 }
 
 /// The groups that the pages mark, or that have a marked one listed under them, by the group they are
@@ -386,7 +407,8 @@ type Sublayers = HashMap<usize, (Vec<usize>, HashSet<usize>)>;
 /// Create empty sublayers for groups that have no layer, including ancestors the pages mark through
 /// their descendants. Visit parents before their children and use the first layer of each parent.
 /// Place each empty sublayer below the next group in mark order that has a layer there, its own or that of
-/// a group listed under it, or at the end of the parent's contents if none follows.
+/// a group listed under it, or at the end of the parent's contents if none follows. The empty ones keep their
+/// mark order too.
 fn nest_marked_groups(sublayers: &Sublayers, mut layers: HashMap<usize, usize>, ocgs: &Ocgs, nesting: &mut Nesting) {
     // Each group comes after the one it is listed under.
     let mut parents: Vec<usize> = sublayers.keys().copied().filter(|&g| ocgs.list.get(g).is_some_and(|o| o.parent.is_none())).collect();
@@ -417,15 +439,7 @@ fn nest_marked_groups(sublayers: &Sublayers, mut layers: HashMap<usize, usize>, 
             above = first.get(&g).copied().unwrap_or(above);
         }
         made.reverse();
-        made.sort_by_key(|&(at, _)| at);
-        let mut made = made.into_iter().peekable();
-        let mut all = Vec::with_capacity(held.len() + made.len());
-        for (at, c) in held.into_iter().enumerate() {
-            all.extend(std::iter::from_fn(|| made.next_if(|&(below, _)| below == at)).map(|(_, g)| g));
-            all.push(c);
-        }
-        all.extend(made.map(|(_, g)| g));
-        nesting.insert(layer, all);
+        nesting.insert(layer, put_below(held, made));
         parents.extend(order);
     }
 }
