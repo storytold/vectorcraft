@@ -589,11 +589,11 @@ fn probe_acting<'a>(app: &mut VectorcraftApp, ids: HashSet<&'a str>) -> HashSet<
         }
     }
     if !app_commands.is_empty() {
-        std::mem::swap(&mut app.session, &mut probe);
+        std::mem::swap(&mut *app.session, &mut probe);
         let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             acting.extend(app_commands.into_iter().filter(|id| !crate::menus::enabled(app, id)));
         }));
-        std::mem::swap(&mut app.session, &mut probe);
+        std::mem::swap(&mut *app.session, &mut probe);
         if let Err(payload) = checked {
             std::panic::resume_unwind(payload);
         }

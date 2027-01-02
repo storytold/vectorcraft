@@ -519,7 +519,7 @@ fn home_hides_floating_tools_and_restores_their_placement() {
 
     let settings: crate::settings::AppSettings = toml::from_str(&saved).unwrap();
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.ui = settings.ui.sanitized();
+    *app.ui = settings.ui.sanitized();
     crate::prefs_dialog::restore(&mut app);
     let mut restarted = Harness::with_app(app);
     restarted.frame(vec![]);

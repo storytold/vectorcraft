@@ -32,8 +32,8 @@ use crate::workspaces::Workspaces;
 
 /// Saved preferences, and whether reading them discarded anything.
 pub struct ReadPreferences {
-    /// The state with every value that could be read.
-    pub ui: UiState,
+    /// The state with every value that could be read. Boxed: it is large, and this struct can lie on the stack.
+    pub ui: Box<UiState>,
     /// False when unreadable docking data, or a layout that could not be converted, was dropped:
     /// the caller keeps a copy of the file before saving over it.
     pub intact: bool,
@@ -104,7 +104,7 @@ impl UiState {
             outcome = outcome.and(converted);
             fields.insert("workspaces".into(), serde_json::to_value(&workspaces).ok()?);
         }
-        let (mut ui, reset) = read_values::<UiState>(fields)?;
+        let (mut ui, reset) = read_values::<Box<UiState>>(fields)?;
         if !reset.is_empty() && read_values::<LegacyDock>(fields).is_none_or(|(_, dock)| !dock.is_empty()) {
             // A docking value was reset, so the layout below is not the saved one.
             outcome.intact = false;

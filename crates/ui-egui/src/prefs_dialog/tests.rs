@@ -1222,7 +1222,7 @@ fn unread_scratch_disk_and_legacy_clipboard_settings_are_stored_but_not_shown() 
     snapshot(&mut a);
     let saved = serde_json::to_vec(&a.ui).unwrap();
     let mut b = app();
-    b.ui = serde_json::from_slice::<crate::UiState>(&saved).unwrap().sanitized();
+    *b.ui = serde_json::from_slice::<crate::UiState>(&saved).unwrap().sanitized();
     restore(&mut b);
     for key in UNREAD {
         assert_eq!(b.run("prefs.get", json!({"key": key})).unwrap(), values[key], "the saved UI state keeps {key}");

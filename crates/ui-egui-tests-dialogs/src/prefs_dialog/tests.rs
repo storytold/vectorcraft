@@ -235,7 +235,7 @@ fn prefs_persist_through_ui_state() {
     snapshot(&mut a);
     let saved = serde_json::to_vec(&a.ui).unwrap();
     let mut b = app();
-    b.ui = serde_json::from_slice::<crate::UiState>(&saved).unwrap().sanitized();
+    *b.ui = serde_json::from_slice::<crate::UiState>(&saved).unwrap().sanitized();
     restore(&mut b);
     assert_eq!(b.session.prefs.gridline_every, 50.0);
 }
@@ -257,7 +257,7 @@ fn lock_guides_by_default_shows_applies_and_restores() {
     let saved = serde_json::to_vec(&a.ui).unwrap();
     let mut b = app();
     assert!(!b.session.guides_locked());
-    b.ui = serde_json::from_slice::<crate::UiState>(&saved).unwrap().sanitized();
+    *b.ui = serde_json::from_slice::<crate::UiState>(&saved).unwrap().sanitized();
     restore(&mut b);
     assert!(b.session.guides_locked());
 

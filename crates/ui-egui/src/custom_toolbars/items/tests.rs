@@ -440,7 +440,7 @@ fn a_button_saved_before_its_item_was_built_is_the_items() {
     let mut saved = serde_json::to_value(&app.ui).unwrap();
     let bar = json!({"id": 1, "name": "Mine", "slots": [["pen"]], "commands": ["object.lock", GROUP_BY_PATH, "object.group"], "labels": {GROUP_BY_PATH: "Grp"}});
     saved["custom_toolbars"] = json!([bar]);
-    app.ui = serde_json::from_value::<UiState>(saved).unwrap().sanitized();
+    *app.ui = serde_json::from_value::<UiState>(saved).unwrap().sanitized();
     assert_eq!(commands(&app), ["object.lock", "object.group"]);
     assert_eq!(app.ui.custom_toolbars[0].labels["object.group"], "Grp");
     let mut run = |id: &str, p: Value| app.run(id, p);
@@ -536,18 +536,18 @@ fn a_saved_export_without_a_path_loads_as_its_dialogs_button() {
     };
     for (old, dialog) in moved {
         assert!(!can_hold(old) && can_hold(dialog), "{old}");
-        app.ui = load(&["object.lock", old, "object.group"], json!({(old): "Mine"}));
+        *app.ui = load(&["object.lock", old, "object.group"], json!({(old): "Mine"}));
         assert_eq!(commands(&app), ["object.lock", dialog, "object.group"]);
         assert_eq!(app.ui.custom_toolbars[0].labels, [(dialog.to_string(), "Mine".to_string())].into());
-        app.ui = load(&[dialog, old], json!({(old): "Old", (dialog): "New"}));
+        *app.ui = load(&[dialog, old], json!({(old): "Old", (dialog): "New"}));
         assert_eq!(commands(&app), [dialog], "{old} is there once");
         assert_eq!(app.ui.custom_toolbars[0].labels[dialog], "New");
-        app.ui = load(&[dialog, old], json!({(old): "Old", (dialog): " "}));
+        *app.ui = load(&[dialog, old], json!({(old): "Old", (dialog): " "}));
         assert_eq!(app.ui.custom_toolbars[0].labels[dialog], "Old", "an empty label does not keep it out");
-        app.ui = load(&[old], json!({(old): "Old", (dialog): "Stray"}));
+        *app.ui = load(&[old], json!({(old): "Old", (dialog): "Stray"}));
         assert_eq!(app.ui.custom_toolbars[0].labels[dialog], "Old", "nor does the label of no button");
     }
-    app.ui = load(&["cut.export"], json!({}));
+    *app.ui = load(&["cut.export"], json!({}));
     let mut panel = Panel::new(app, draw);
     panel.room(vec2(1200.0, 5000.0));
     panel.frame();
@@ -795,7 +795,7 @@ fn menu_items_are_saved_with_their_toolbar() {
     assert_eq!(loaded, [bar], "a toolbar of tools alone");
     let mixed = ["object.group", "no.such", r#"object.align {"horizontal":"sideways"}"#, "menu:Nowhere › Nothing", ALIGN_LEFT];
     saved["custom_toolbars"] = json!([{"id": 1, "name": "Mine", "slots": [["pen"]], "commands": mixed}]);
-    app.ui = load(&saved);
+    *app.ui = load(&saved);
     assert_eq!(commands(&app), mixed);
     let mut panel = Panel::new(app, draw);
     panel.room(vec2(1200.0, 5000.0));
@@ -828,7 +828,7 @@ fn a_saved_button_that_did_nothing_goes_or_opens_its_settings() {
     let held: Vec<&str> = dropped.into_iter().chain(moved.map(|(old, _)| old)).chain(["object.group"]).collect();
     let labels = json!({"learn.list": "Lessons", "ui.colorPanel": "Mode"});
     saved["custom_toolbars"] = json!([{"id": 1, "name": "Mine", "slots": [["pen"]], "commands": held, "labels": labels}]);
-    app.ui = serde_json::from_value::<UiState>(saved).unwrap().sanitized();
+    *app.ui = serde_json::from_value::<UiState>(saved).unwrap().sanitized();
     let now: Vec<&str> = moved.into_iter().map(|(_, now)| now).chain(["object.group"]).collect();
     assert_eq!(commands(&app), now);
     assert_eq!(app.ui.custom_toolbars[0].labels, [("panel:color".to_string(), "Mode".to_string())].into());

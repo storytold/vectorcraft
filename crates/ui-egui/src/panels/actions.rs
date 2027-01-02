@@ -170,7 +170,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         app.ui.action_include_preview = None;
         app.ui.action_flipped = None;
     }
-    let UiState { actions_panel, actions, .. } = &mut app.ui;
+    let UiState { actions_panel, actions, .. } = &mut *app.ui;
     let output = ActionsPanel::new(actions_panel, actions).host(&host).step_cells(StepCells::IncludeAndGroupDialog).enabled(enabled).show(ui);
     // The current set is where a recording goes and what Set Options renames: the set of the
     // selected row, and unchanged when nothing is selected.

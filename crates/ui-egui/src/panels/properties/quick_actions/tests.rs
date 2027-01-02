@@ -522,7 +522,7 @@ fn an_added_action_shows_and_comes_back_after_a_restart() {
     assert_eq!(panel.app().ui.quick_actions.get("path").and_then(|l| l.last()).map(String::as_str), Some(SEND_TO_BACK));
     assert!(panel.shows("Arrange: Send to Back"), "the panel shows the added button: {:?}", panel.texts());
     let mut app = new_app();
-    app.ui = restarted(&panel.app());
+    *app.ui = restarted(&panel.app());
     front_rect(&mut app);
     let mut expected = defaults;
     expected.push(SEND_TO_BACK.to_string());
@@ -657,7 +657,7 @@ fn a_removed_default_stays_removed_until_reset() {
     panel.frame();
     assert!(!panel.shows("Lock"));
     let mut app = new_app();
-    app.ui = restarted(&panel.app());
+    *app.ui = restarted(&panel.app());
     let other = rect(&mut app, 200.0);
     app.run("select.set", json!({"ids": [other]})).unwrap();
     assert!(!ids(&mut app).iter().any(|id| id == "object.lock"), "kept for every path and after a restart");
@@ -1225,7 +1225,7 @@ fn an_added_tool_chooses_the_tool_and_comes_back_after_a_restart() {
     assert_eq!(panel.app().session.tool_id(), "pen");
 
     let mut app = new_app();
-    app.ui = restarted(&panel.app());
+    *app.ui = restarted(&panel.app());
     front_rect(&mut app);
     let mut expected = defaults;
     expected.push("tool:pen".to_string());

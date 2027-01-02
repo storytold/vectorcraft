@@ -8,15 +8,16 @@ use crate::{Services, VectorcraftApp};
 
 include!("../../../ui-egui/src/tests/support/app/tests.rs");
 
-/// The app's state is at most 96 KB. A debug build gives every window a test makes its own room on a
-/// test thread's 2 MB stack, so a large part of the state is kept behind a pointer: what the canvas
-/// keeps between frames, the renderer of the Flattener Preview panel, the Stroke panel's state, the
-/// records of the Print dialogs, and in the session the interaction a command set aside and the
-/// filter run that calls commands.
+/// The app's state is at most 24 KB, and the saved preferences that were read are a few pointers. A debug
+/// build gives every window a test makes its own room on a test thread's 2 MB stack, and a function that
+/// makes or moves an app can keep several copies of it there, so the large parts of the state are kept
+/// behind a pointer: the session, the interface's state and the models of the larger dialogs and panels.
 #[test]
 fn the_app_state_stays_small_enough_for_the_stack() {
     let size = std::mem::size_of::<VectorcraftApp>();
-    assert!(size <= 96 << 10, "the app's state is {size} bytes: box the large field that was added");
+    assert!(size <= 24 << 10, "the app's state is {size} bytes: box its largest field");
+    let size = std::mem::size_of::<vectorcraft_ui_egui::layout_migration::ReadPreferences>();
+    assert!(size <= 64, "the preferences that were read are {size} bytes: box the large field");
 }
 
 /// One frame in which the OS asks the root window to close: the app draws its pass, then the

@@ -183,7 +183,7 @@ fn compact_tools_toggle_roundtrip_and_columns_keep_the_selected_tool() {
     assert_eq!(app.run("window.toolbarCompact", json!({"on": true})).unwrap(), true);
     app.run("window.toolbarColumns", json!({"double": true})).unwrap();
     assert_eq!(app.session.tool_id(), "pen");
-    app.ui = serde_json::from_value::<UiState>(serde_json::to_value(&app.ui).unwrap()).unwrap();
+    *app.ui = serde_json::from_value::<UiState>(serde_json::to_value(&app.ui).unwrap()).unwrap();
     let mut frames = ToolbarFrames::new(app, 1600.0);
     let compact = frames.settled();
     assert!(compact.column_pitch.is_some(), "saved preferences keep the two columns");
@@ -321,7 +321,7 @@ fn compact_tools_workspace_roundtrip_restores_density_and_legacy_defaults() {
     // The same workspace as an older file wrote it, without the density key.
     strip_key(&mut legacy_state, "toolbarCompact");
     let mut app = frames.app;
-    app.ui = serde_json::from_value::<UiState>(legacy_state).unwrap();
+    *app.ui = serde_json::from_value::<UiState>(legacy_state).unwrap();
     app.run("window.toolbarCompact", json!({"on": true})).unwrap();
     workspaces::reset(&mut app);
     let mut frames = ToolbarFrames::new(app, 1600.0);

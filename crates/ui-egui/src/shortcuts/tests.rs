@@ -886,7 +886,7 @@ fn a_question_mark_recorded_in_the_dialog_runs_after_ok_and_in_the_next_session(
         assert!(window.app().ui.palette_open, "{layout}: the shortcut runs after OK");
 
         let mut next = new_app();
-        next.ui = serde_json::from_value::<crate::UiState>(saved).unwrap().sanitized();
+        *next.ui = serde_json::from_value::<crate::UiState>(saved).unwrap().sanitized();
         crate::shortcut_editor::use_active_set(&mut next);
         assert_eq!(next.shortcut_overrides, live, "{layout}: the next session reads the shortcuts that ran");
         let ctx = ready(&mut next);

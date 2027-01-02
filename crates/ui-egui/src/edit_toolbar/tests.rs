@@ -175,14 +175,14 @@ fn a_saved_toolbar_without_polygonal_lasso_keeps_its_layout() {
             app.run("window.toolbarAdvanced", json!({})).unwrap();
         }
         app.ui.toolbar_edits = edits(vec![category(&[&["lasso", enclosing]])]);
-        app.ui = std::mem::take(&mut app.ui).sanitized();
+        *app.ui = std::mem::take(&mut app.ui).sanitized();
         assert_eq!(slots(&app), [["lasso", enclosing]], "advanced: {advanced}");
         assert!(slot_of(&app, id).is_none(), "advanced: {advanced}");
         app.run("toolbar.reset", json!({})).unwrap();
         let slot = slot_of(&app, "lasso").map(|i| slots(&app)[i].clone());
         assert!(slot.is_some_and(|s| s.contains(&id)), "Reset Toolbar adds it; advanced: {advanced}");
         app.ui.toolbar_edits = edits(vec![category(&[&["lasso", enclosing], &[id]])]);
-        app.ui = std::mem::take(&mut app.ui).sanitized();
+        *app.ui = std::mem::take(&mut app.ui).sanitized();
         assert_eq!(slots(&app), [vec!["lasso", enclosing], vec![id]], "advanced: {advanced}");
     }
 }
@@ -275,14 +275,14 @@ fn a_saved_toolbar_without_smart_pen_keeps_its_layout() {
             app.run("window.toolbarAdvanced", json!({})).unwrap();
         }
         app.ui.toolbar_edits = edits(vec![category(&[&["pen", "addAnchor"]])]);
-        app.ui = std::mem::take(&mut app.ui).sanitized();
+        *app.ui = std::mem::take(&mut app.ui).sanitized();
         assert_eq!(slots(&app), [["pen", "addAnchor"]], "advanced: {advanced}");
         assert!(slot_of(&app, id).is_none(), "advanced: {advanced}");
         app.run("toolbar.reset", json!({})).unwrap();
         let slot = slot_of(&app, "pen").map(|i| slots(&app)[i].clone());
         assert!(slot.is_some_and(|s| s.contains(&id)), "Reset Toolbar adds it; advanced: {advanced}");
         app.ui.toolbar_edits = edits(vec![category(&[&["pen", "addAnchor"], &[id]])]);
-        app.ui = std::mem::take(&mut app.ui).sanitized();
+        *app.ui = std::mem::take(&mut app.ui).sanitized();
         assert_eq!(slots(&app), [vec!["pen", "addAnchor"], vec![id]], "advanced: {advanced}");
     }
 }
@@ -634,13 +634,13 @@ fn a_saved_toolbar_with_circle_in_the_ellipse_slot_gives_it_its_own() {
     // Through the whole preferences load, the app shows the upgraded layout.
     let mut app = app();
     app.ui.toolbar_edits = serde_json::from_value(json!({"basic": [{"name": "Shapes", "slots": [["ellipse", "circle"]]}]})).unwrap();
-    app.ui = std::mem::take(&mut app.ui).sanitized();
+    *app.ui = std::mem::take(&mut app.ui).sanitized();
     assert_eq!(slots(&app), [["ellipse"], ["circle"]]);
     // An invalid version leaves a saved group in place through the preferences load.
     for bad in [json!("1"), json!(-1), json!(1.5), json!(u64::from(u32::MAX) + 1)] {
         app.ui.toolbar_edits =
             serde_json::from_value(json!({"basic": [{"name": "Shapes", "slots": [["ellipse", "circle"]]}], "version": bad})).unwrap();
-        app.ui = std::mem::take(&mut app.ui).sanitized();
+        *app.ui = std::mem::take(&mut app.ui).sanitized();
         assert_eq!(slots(&app), [["ellipse", "circle"]], "{bad}");
     }
 }
@@ -659,7 +659,7 @@ fn loading_old_preferences_shows_the_remembered_curvature_circle_in_its_new_slot
     saved["slot_tool"] = json!({"ellipse": "curvatureCircle"});
 
     let bytes = serde_json::to_vec(&saved).unwrap();
-    app.ui = crate::state::UiState::read_preferences(&bytes).unwrap().ui.sanitized();
+    *app.ui = crate::state::UiState::read_preferences(&bytes).unwrap().ui.sanitized();
 
     let slot = slot_of(&app, "circle").unwrap();
     assert_eq!(crate::toolbar::shown_tool(&app, &slots(&app)[slot]), "curvatureCircle");
@@ -682,7 +682,7 @@ fn loading_old_preferences_prefers_the_circle_choice_of_the_toolbar_in_use() {
             app.ui.tools_last_used.set(crate::toolbar::slot_id(first), choice.to_string());
         }
         let saved = serde_json::to_value(&app.ui).unwrap();
-        app.ui = serde_json::from_value::<crate::state::UiState>(saved).unwrap().sanitized();
+        *app.ui = serde_json::from_value::<crate::state::UiState>(saved).unwrap().sanitized();
         let slot = slot_of(&app, "circle").unwrap();
         crate::toolbar::shown_tool(&app, &slots(&app)[slot])
     };
@@ -704,7 +704,7 @@ fn loading_old_preferences_keeps_an_existing_circle_choice() {
     app.ui.tools_last_used.set(circle, "curvatureCircle".into());
     let saved = serde_json::to_value(&app.ui).unwrap();
 
-    app.ui = serde_json::from_value::<crate::state::UiState>(saved).unwrap().sanitized();
+    *app.ui = serde_json::from_value::<crate::state::UiState>(saved).unwrap().sanitized();
 
     let slot = slot_of(&app, "circle").unwrap();
     assert_eq!(crate::toolbar::shown_tool(&app, &slots(&app)[slot]), "curvatureCircle");
@@ -713,7 +713,7 @@ fn loading_old_preferences_keeps_an_existing_circle_choice() {
     app.ui.toolbar_edits = serde_json::from_value(json!({"basic": [{"name": "Shapes", "slots": [["circle", "star"]]}]})).unwrap();
     app.ui.tools_last_used.set(circle, "star".into());
     app.ui.tools_last_used.set(crate::toolbar::slot_id("rectangle"), "curvatureCircle".into());
-    app.ui = std::mem::take(&mut app.ui).sanitized();
+    *app.ui = std::mem::take(&mut app.ui).sanitized();
     assert_eq!(crate::toolbar::shown_tool(&app, &["circle", "star"]), "star");
 }
 
@@ -742,7 +742,7 @@ fn a_torn_off_ellipse_group_from_before_becomes_the_circle_group() {
     };
     let before: ToolbarEdits = serde_json::from_value(json!({})).unwrap();
     let mut app = old(before.clone());
-    app.ui = std::mem::take(&mut app.ui).sanitized();
+    *app.ui = std::mem::take(&mut app.ui).sanitized();
     assert_eq!((holds(&app, &circle), holds(&app, &ellipse)), ((true, Some(true)), (false, Some(false))));
     assert!(crate::toolbar::is_floating(&app, None, "circle"));
     assert_eq!(app.ui.strips_hidden_with.get("toolbar:1"), Some(&vec![circle.clone()]), "the strips hidden with a rail follow");
@@ -751,14 +751,14 @@ fn a_torn_off_ellipse_group_from_before_becomes_the_circle_group() {
     app.run("window.floatTools", json!({"tool": "circle", "floating": true})).unwrap();
     let rail = tools.panel();
     app.ui.strips_hidden_with.insert(rail.clone(), vec![ellipse.clone()]);
-    app.ui = std::mem::take(&mut app.ui).sanitized();
+    *app.ui = std::mem::take(&mut app.ui).sanitized();
     assert_eq!(app.ui.strips_hidden_with[&rail], std::slice::from_ref(&circle));
     assert_eq!((holds(&app, &circle).0, holds(&app, &ellipse).0), (true, true), "both open strips stay");
     // Preferences without toolbar edits used the old shipped groups.
     let mut app = old(ToolbarEdits::default());
     let mut saved = serde_json::to_value(&app.ui).unwrap();
     saved.as_object_mut().unwrap().remove("toolbar_edits");
-    app.ui = serde_json::from_value::<crate::state::UiState>(saved).unwrap().sanitized();
+    *app.ui = serde_json::from_value::<crate::state::UiState>(saved).unwrap().sanitized();
     assert_eq!((holds(&app, &circle).0, holds(&app, &ellipse).0), (true, false));
     // A Circle strip closed after docking and floating again has two records.
     let mut app = old(before.clone());
@@ -776,7 +776,7 @@ fn a_torn_off_ellipse_group_from_before_becomes_the_circle_group() {
     let untouched = newer.clone();
     crate::edit_toolbar::rename_strip(&mut newer, &ellipse, &circle);
     assert_eq!(newer, untouched);
-    app.ui = std::mem::take(&mut app.ui).sanitized();
+    *app.ui = std::mem::take(&mut app.ui).sanitized();
     assert_eq!((holds(&app, &circle).0, holds(&app, &ellipse).0), (true, false));
     // A closed old strip's record replaces the stale record of a closed Circle strip.
     let mut app = old(before.clone());
@@ -785,12 +785,12 @@ fn a_torn_off_ellipse_group_from_before_becomes_the_circle_group() {
     app.run("window.panel.close", json!({"panel": ellipse})).unwrap();
     let recorded = |app: &VectorcraftApp, panel: &String| app.ui.dock_workspace.hidden().iter().filter(|(p, _)| p == panel).count();
     assert_eq!((holds(&app, &ellipse).0, recorded(&app, &ellipse), recorded(&app, &circle)), (false, 1, 1));
-    app.ui = std::mem::take(&mut app.ui).sanitized();
+    *app.ui = std::mem::take(&mut app.ui).sanitized();
     assert_eq!((recorded(&app, &ellipse), recorded(&app, &circle)), (0, 1));
     // The shipped toolbars share the strip even when Advanced was selected at save time.
     let mut app = old(before.clone());
     app.ui.toolbar_advanced = true;
-    app.ui = std::mem::take(&mut app.ui).sanitized();
+    *app.ui = std::mem::take(&mut app.ui).sanitized();
     assert_eq!((holds(&app, &circle), holds(&app, &ellipse)), ((true, Some(true)), (false, Some(false))));
     // The list follows a strip hidden with Tools after switching away from its workspace.
     let mut app = old(before.clone());
@@ -817,19 +817,19 @@ fn a_torn_off_ellipse_group_from_before_becomes_the_circle_group() {
     let mut grouped = before.clone();
     grouped.advanced = Some(vec![ToolbarCategory { name: None, slots: vec![vec!["ellipse".into(), "star".into()]] }]);
     let mut app = old(grouped);
-    app.ui = std::mem::take(&mut app.ui).sanitized();
+    *app.ui = std::mem::take(&mut app.ui).sanitized();
     assert_eq!((holds(&app, &circle), holds(&app, &ellipse)), ((false, Some(false)), (true, Some(true))));
     // An Ellipse slot that still has several tools keeps its strip.
     let mut grouped = before;
     let slot = ["ellipse", "circle", "curvatureCircle", "star"].map(str::to_string).to_vec();
     grouped.basic = Some(vec![ToolbarCategory { name: Some("Shapes".into()), slots: vec![slot] }]);
     let mut app = old(grouped);
-    app.ui = std::mem::take(&mut app.ui).sanitized();
+    *app.ui = std::mem::take(&mut app.ui).sanitized();
     assert_eq!(slots(&app), [vec!["ellipse", "star"], vec!["circle", "curvatureCircle"]]);
     assert_eq!(holds(&app, &ellipse), (true, Some(true)));
     // Current preferences are not moved.
     let mut app = old(ToolbarEdits::default());
-    app.ui = std::mem::take(&mut app.ui).sanitized();
+    *app.ui = std::mem::take(&mut app.ui).sanitized();
     assert_eq!(holds(&app, &ellipse), (true, Some(true)));
 }
 
@@ -844,7 +844,7 @@ fn a_torn_off_ellipse_strip_stays_when_circle_has_no_group_after_the_split() {
     .unwrap();
     app.run("window.floatTools", json!({"tool": "ellipse", "floating": true})).unwrap();
 
-    app.ui = std::mem::take(&mut app.ui).sanitized();
+    *app.ui = std::mem::take(&mut app.ui).sanitized();
 
     let owner = crate::toolbar::Owner::Tools;
     let live = crate::panel_docking::layout_of(&app.ui);
@@ -867,7 +867,7 @@ fn a_torn_off_ellipse_strip_becomes_the_circle_group_of_the_shipped_advanced_too
     .unwrap();
     app.run("window.floatTools", json!({"tool": "ellipse", "floating": true})).unwrap();
 
-    app.ui = std::mem::take(&mut app.ui).sanitized();
+    *app.ui = std::mem::take(&mut app.ui).sanitized();
 
     let live = crate::panel_docking::layout_of(&app.ui);
     assert_eq!(
@@ -894,7 +894,7 @@ fn a_torn_off_ellipse_strip_stays_when_circle_was_already_separate() {
     // With neither mode splitting an old group, removing Star leaves a one-tool Ellipse strip.
     app.ui.toolbar_edits.basic.as_mut().unwrap()[0].slots.push(vec!["circle".into(), "curvatureCircle".into()]);
     app.run("toolbar.removeTool", json!({"tool": "star"})).unwrap();
-    app.ui = std::mem::take(&mut app.ui).sanitized();
+    *app.ui = std::mem::take(&mut app.ui).sanitized();
     let live = crate::panel_docking::layout_of(&app.ui);
     assert_eq!((live.contains(&ellipse), live.contains(&circle)), (true, false));
 }
@@ -911,7 +911,7 @@ fn shipped_advanced_keeps_a_torn_off_ellipse_strip_when_basic_has_no_circle() {
     .unwrap();
     app.run("window.floatTools", json!({"tool": "ellipse", "floating": true})).unwrap();
     app.run("toolbar.removeTool", json!({"tool": "star"})).unwrap();
-    app.ui = std::mem::take(&mut app.ui).sanitized();
+    *app.ui = std::mem::take(&mut app.ui).sanitized();
     let live = crate::panel_docking::layout_of(&app.ui);
     assert_eq!((live.contains(&ellipse), live.contains(&circle)), (true, false));
 }

@@ -36,7 +36,7 @@ fn create_new_set_names_a_set_that_recordings_go_into() {
     assert_eq!(counts(&app), [8, 1], "recorded into the set made current");
     let saved = serde_json::to_value(&app.ui).unwrap();
     let mut restored = new_app();
-    restored.ui = serde_json::from_value::<crate::state::UiState>(saved).unwrap();
+    *restored.ui = serde_json::from_value::<crate::state::UiState>(saved).unwrap();
     assert_eq!(set_names(&restored), ["Default Actions", "Print"]);
     assert_eq!(current_set(&restored).as_deref(), Some("Default Actions"));
 }
