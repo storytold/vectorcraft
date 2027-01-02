@@ -412,13 +412,14 @@ fn svg_and_print_name_a_symbols_reduced_image_only_where_it_is_written() {
 
 /// SVG Tiny has no opacity masks. A mask shows only in the image of a group around the masked object, also
 /// when the object is in a symbol. The image of the masked object itself, or of a fill of the group, leaves
-/// the mask out, and an image in a symbol that nothing shows is not in the file.
+/// the mask out, and an image in a symbol that nothing shows, or in a group at 0% opacity, is not in the file.
 #[test]
 fn svg_tiny_names_a_symbols_reduced_image_only_in_a_mask_that_an_image_draws() {
     for (rasterized, want) in [
         ("group", 1),
         ("group around a symbol", 1),
         ("unused symbol around a symbol", 0),
+        ("transparent group around a symbol", 0),
         ("fill of the group", 0),
         ("masked object", 0),
         ("nothing", 0),
@@ -442,6 +443,12 @@ fn svg_tiny_names_a_symbols_reduced_image_only_in_a_mask_that_an_image_draws() {
         if rasterized.starts_with("unused symbol") {
             let unused = with(Node::group(d.alloc_id(), vec![Arc::new(member.clone())]), rasterize());
             d.symbols.push(vectorcraft_doc::Symbol { name: "Unused".into(), art: Arc::new(unused), dynamic: false });
+        }
+        if rasterized.starts_with("transparent group") {
+            let image = with(Node::group(d.alloc_id(), vec![Arc::new(member.clone())]), rasterize());
+            let mut transparent = Node::group(d.alloc_id(), vec![Arc::new(image)]);
+            transparent.opacity = 0.0;
+            add(&mut d, transparent);
         }
         let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
         if rasterized == "fill of the group" {

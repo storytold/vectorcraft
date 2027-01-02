@@ -301,16 +301,18 @@ impl Omitted {
     /// `art` and in the symbols, patterns and placed files of `written`.
     fn drawn_in_images(self, art: &Document, (drawn, files): &Shown) -> Shown {
         let mut images = vec![];
-        art.layers.iter().for_each(|root| self.images_in(root, true, &mut images));
+        art.layers.iter().for_each(|root| self.images_in(root, true, false, &mut images));
         for symbol in art.symbols.iter().filter(|symbol| drawn.contains(&(false, symbol.name.clone()))) {
-            self.images_in(&symbol.art, false, &mut images);
+            // The root of a symbol draws at any opacity.
+            let root = Node { opacity: 1.0, ..Node::clone(&symbol.art) };
+            self.images_in(&root, false, false, &mut images);
         }
         for pattern in art.patterns.iter().filter(|pattern| drawn.contains(&(true, pattern.name.clone()))) {
-            pattern.art.iter().for_each(|root| self.images_in(root, false, &mut images));
+            pattern.art.iter().for_each(|root| self.images_in(root, false, false, &mut images));
         }
         // This art names the resources as `art` does.
         for root in files.iter().filter_map(|key| art.placed_file_art(key)) {
-            self.images_in(&root, false, &mut images);
+            self.images_in(&root, false, false, &mut images);
         }
         if images.is_empty() {
             return Default::default();
@@ -322,17 +324,23 @@ impl Omitted {
 
     /// Add what the images of `n` and of the objects in it draw to `images`. `own` tells whether `n` is in the
     /// layers of the document ([`image_holds_members`]). The opacity mask of an object is not in its image.
-    fn images_in(self, n: &Node, own: bool, images: &mut Vec<Arc<Node>>) {
+    /// Objects at 0% opacity draw nothing, unless they are `in_blend`, whose steps can show them.
+    fn images_in(self, n: &Node, own: bool, in_blend: bool, images: &mut Vec<Arc<Node>>) {
+        if !in_blend && n.opacity <= 0.0 {
+            return;
+        }
         let whole = self.holds_members(n, own);
         if whole || imaged(n, self.which) {
             let mut image = n.clone().with_mask(None);
+            image.opacity = 1.0;
             if !whole && let Some(children) = image.children_mut() {
                 children.clear();
             }
             images.push(Arc::new(image));
         }
         if !whole {
-            n.children().into_iter().flatten().for_each(|child| self.images_in(child, own, images));
+            let members = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
+            n.children().into_iter().flatten().for_each(|child| self.images_in(child, own, members, images));
         }
     }
 

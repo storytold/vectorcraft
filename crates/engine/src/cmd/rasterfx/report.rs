@@ -381,22 +381,20 @@ fn placed_files_in(art: &[Arc<Node>]) -> HashSet<NodeId> {
 /// The name of the file that `doc` has mounted under `key`, from an object that places it in the document or
 /// in another mounted file. `None` when no object does.
 fn placed_file_name(doc: &Document, key: &str) -> Option<String> {
-    let (mut seen, mut name) = (HashSet::new(), None);
-    let mut see = |art: &Node| {
-        vectorcraft_doc::swatches::walk_with_masks_once(art, &mut seen, &mut |n| {
+    let name_in = |art: &Node| {
+        let mut name = None;
+        vectorcraft_doc::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| {
             if let NodeKind::PlacedDocument(p) = &n.kind
                 && p.key == key
             {
                 name.get_or_insert_with(|| p.link.name().to_owned());
             }
         });
+        name
     };
-    doc.art_roots().for_each(|art| see(art));
-    doc.placed_files_where(|art| {
-        see(art);
-        false
-    });
-    name
+    // The art of a mounted file has the keys that the files placed in it are mounted under.
+    let in_files = || doc.placed_files_where(|_| true).iter().filter_map(|file| doc.placed_file_art(file)).find_map(|art| name_in(&art));
+    doc.art_roots().find_map(|art| name_in(art)).or_else(in_files)
 }
 
 impl Reduction {
@@ -1556,6 +1554,23 @@ mod tests {
             let expected = vec![format!("raster effects on object {} [effects.vectorcraft]", object.id.0); expected];
             assert_eq!(named, expected, "object {:?} of {files:?} over {area:?}", object.id);
         }
+    }
+
+    /// A file that is placed in another one is named as the file around it is.
+    #[test]
+    fn a_file_placed_in_a_placed_file_has_its_name() {
+        use super::super::tests::placing;
+
+        let (outer, inner) = ("engine-report-file-around", "placed:engine-report-file-around/inner");
+        let (read, mut visible) = placing(inner, 69, Document::new(100.0, 100.0), vec![Node::group(NodeId(2), vec![])]);
+        let NodeKind::PlacedDocument(p) = &mut visible.kind else { panic!("a placed file") };
+        p.key = "inner".into();
+        let mut file = Document::new(100.0, 100.0);
+        file.images.insert("inner".into(), read.images[inner].clone());
+        let (doc, _) = placing(outer, 70, file, vec![visible]);
+        let mounted = doc.with_placed_art();
+        let names = [outer, inner, "missing"].map(|key| placed_file_name(&mounted, key));
+        assert_eq!(names, [Some("effects.vectorcraft".to_owned()), Some("effects.vectorcraft".to_owned()), None]);
     }
 
     /// A file without opacity masks leaves out those in a placed file, and a symbol that only such a mask
