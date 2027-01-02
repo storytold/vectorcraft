@@ -9035,7 +9035,7 @@ mod tests {
         for (what, along) in [("keys that turn", turned), ("a spine", along_a_spine)] {
             let mut blend = live_blend(keys());
             let NodeKind::Blend { spec, .. } = &mut blend.kind else { panic!("expected a blend") };
-            *spec = along;
+            **spec = along;
             assert_eq!(stand_in(&frame, blend), Some(red.clone()), "{what}: the place of a key is not known");
         }
         assert_eq!(stand_in(&frame, live_blend(vec![square(50.0, &red), square(-50.0, &red)])), None, "only the steps lie in the clip");
