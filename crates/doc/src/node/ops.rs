@@ -718,6 +718,18 @@ impl Node {
         }
     }
 
+    /// How far the letters of the type on a path in this object that is not laid out yet can stand from
+    /// their paths ([`crate::TextObject::unmeasured_letters_reach`]), stretched as the cells of the
+    /// Repeaters in it place them. Type in perspective is left out, and so is the type in the art of
+    /// symbols.
+    fn unmeasured_letters_reach(&self) -> f64 {
+        match &self.kind {
+            NodeKind::Text(t) if self.projection().is_none() => t.unmeasured_letters_reach(),
+            NodeKind::Repeat(r) => r.reach_of_stretched_copies(Node::unmeasured_letters_reach),
+            _ => self.children().into_iter().flatten().map(|n| n.unmeasured_letters_reach()).fold(0.0, f64::max),
+        }
+    }
+
     /// A quick box round everything the object can paint, for culling clicks: paths and compound
     /// paths grow their geometric bounds by the farthest their strokes can reach from any path
     /// ([`Appearance::outset`]) instead of measuring along their shape. A clip group's or a
@@ -730,7 +742,8 @@ impl Node {
     /// ([`crate::hit::set_image_paint`]). A blend's box takes in where its spine can put its keys
     /// and steps. The box of area type or type on a path takes in the letters that stand out of the
     /// frame or away from the path ([`crate::TextObject::letters_box`]), and so do those of a blend
-    /// and a Repeat of such type.
+    /// and a Repeat of such type. Type on a path that is not laid out yet takes in as far as its letters
+    /// can stand from the path.
     pub fn reach_bounds(&self) -> Option<Rect> {
         self.reach(None)
     }
@@ -775,13 +788,13 @@ impl Node {
             // Keys and steps placed on a spine, turned to it with Align to Path, can reach past the
             // keys and the spine.
             NodeKind::Blend { children, spec } => {
-                let o = self.letters_past_bounds(symbols);
+                let o = self.letters_past_bounds(symbols).max(self.unmeasured_letters_reach());
                 craft_geom::union_opt(self.visual(symbols), crate::blend::rail_reach(children, spec, symbols)).map(|b| b.inflate(o, o))
             }
             // The copies are measured by the frames and paths of the type in them. A Repeater can
             // scale its copies, their letters with them.
             NodeKind::Repeat(_) => {
-                let o = self.letters_past_bounds(symbols);
+                let o = self.letters_past_bounds(symbols).max(self.unmeasured_letters_reach());
                 self.visual(symbols).map(|b| b.inflate(o, o))
             }
             // The live geometry effects of a clipping path can move or grow the region it clips to
@@ -789,7 +802,7 @@ impl Node {
             // stand out of its frame or away from its path.
             NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => {
                 let region = split_clipping_path(children).and_then(|(clip, _)| {
-                    let past = clip.letters_past_bounds(symbols);
+                    let past = clip.letters_past_bounds(symbols).max(clip.unmeasured_letters_reach());
                     let letters = (past > 0.0).then(|| clip.geometric(symbols)).flatten().map(|b| b.inflate(past, past));
                     craft_geom::union_opt(crate::hit::reshaped_clip_box(clip), letters)
                 });
@@ -830,7 +843,9 @@ impl Node {
             NodeKind::Text(t) if self.projection().is_none() => {
                 let inline_outset = symbols.map_or(0.0, |s| s.inline_outset(t));
                 let o = self.appearance.outset().max(t.char_paint_reach()).max(inline_outset);
-                craft_geom::union_opt(self.visual(symbols), t.letters_box().map(|b| t.xf.transform_rect_bbox(b).inflate(o, o)))
+                let unmeasured = t.unmeasured_letters_reach();
+                let drawn = self.visual(symbols).map(|b| b.inflate(unmeasured, unmeasured));
+                craft_geom::union_opt(drawn, t.letters_box().map(|b| t.xf.transform_rect_bbox(b).inflate(o, o)))
             }
             _ => self.visual(symbols),
         }
@@ -865,12 +880,20 @@ impl Node {
     /// [`Node::geometric_bounds_with`] with each envelope, those in groups, blends and repeats too,
     /// measured where it draws the art of the symbol instances in it. That can be past the envelope's
     /// own shape, which [`Node::geometric_bounds_with`] measures. Without such an envelope the two are
-    /// the same.
+    /// the same, and so they are for each member of a group, layer, blend or Intertwine object that holds
+    /// none. Hidden members count as they do there.
     pub fn drawn_geometric_bounds_with(&self, symbols: &SymbolBoxes) -> Option<Rect> {
         if !crate::live::holds_enveloped_instances(self) {
             return self.geometric_bounds_with(symbols);
         }
-        crate::live::geometric_with_drawn_envelopes(self, symbols)
+        let add = |acc: Option<Rect>, c: &Arc<Node>| craft_geom::union_opt(acc, c.drawn_geometric_bounds_with(symbols));
+        match &self.kind {
+            NodeKind::Layer { clip: false, .. } => self.editing_children().iter().filter(|c| c.visible).fold(None, add),
+            NodeKind::Group { clip: false, .. } => self.editing_children().iter().fold(None, add),
+            NodeKind::Intertwine { children } => children.iter().fold(None, add),
+            NodeKind::Blend { children, spec } => children.iter().fold(spec.spine.as_ref().and_then(|s| s.bounds()), add),
+            _ => crate::live::geometric_with_drawn_envelopes(self, symbols),
+        }
     }
 
     /// [`Node::geometric_bounds_with`] the symbols of `doc` for art that shows a symbol instance, and
@@ -1086,13 +1109,14 @@ impl Node {
 
     /// The visual box of this member of a compound path or compound shape, which paints it with
     /// `appearance`: a path or compound path along its shape, and another object as its geometric box
-    /// grown by the farthest the paint can reach ([`Appearance::outset`]).
+    /// grown by the farthest the paint can reach ([`Appearance::outset`]). The Repeats and envelopes in it
+    /// are measured where they draw their art.
     pub(crate) fn visual_bounds_painted_by(&self, appearance: &Appearance, symbols: &SymbolBoxes) -> Option<Rect> {
         if matches!(self.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
             return self.stroked_by(appearance, Some(symbols));
         }
         let o = appearance.outset();
-        self.geometric(Some(symbols)).map(|b| b.inflate(o, o))
+        crate::live::geometric_with_drawn_envelopes(self, symbols).map(|b| b.inflate(o, o))
     }
 
     /// The geometric box of the region this object clips to as a clipping path. A clip group uses

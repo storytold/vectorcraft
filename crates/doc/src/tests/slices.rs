@@ -41,9 +41,36 @@ fn a_slice_group_requires_trim_marks() {
     let mut empty = Node::group(d.alloc_id(), vec![]);
     empty.name = Some(TrimMarks::GROUP_NAME.into());
 
-    for (marks, expected) in [(marks, Some(id)), (clipping, None), (filled, None), (empty, None)] {
+    // Unfilled paths that are no straight lines.
+    let mut curve = BezPath::new();
+    curve.move_to((0.0, 0.0));
+    curve.curve_to((0.0, 10.0), (10.0, 10.0), (10.0, 0.0));
+    let mut corner = BezPath::new();
+    corner.move_to((0.0, 0.0));
+    corner.line_to((10.0, 0.0));
+    corner.line_to((10.0, 10.0));
+    let mut unfilled = |path: PathData| {
+        let look = Appearance::basic(crate::color::Paint::None, crate::color::Paint::solid(crate::color::Color::BLACK), 1.0);
+        let path = Node::path(d.alloc_id(), path, look);
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(path)]);
+        group.name = Some(TrimMarks::GROUP_NAME.into());
+        group
+    };
+    let boxed = unfilled(shapes::rectangle(bounds));
+    let curved = unfilled(PathData::from_bezpath(&curve));
+    let bent = unfilled(PathData::from_bezpath(&corner));
+
+    for (what, marks, expected) in [
+        ("trim marks", marks, Some(id)),
+        ("a clip group", clipping, None),
+        ("a filled path", filled, None),
+        ("an empty group", empty, None),
+        ("a rectangle", boxed, None),
+        ("a curve", curved, None),
+        ("two lines", bent, None),
+    ] {
         let group = Node::group(d.alloc_id(), vec![object.clone(), Arc::new(marks)]);
-        assert_eq!(group.sliced().map(|node| node.id), expected);
+        assert_eq!(group.sliced().map(|node| node.id), expected, "{what}");
     }
 }
 

@@ -391,11 +391,15 @@ impl PatternDef {
     }
     /// `area`, the bounds of a fill in pattern space, less the strip along its edges as wide as rounding can
     /// move them against the tiles. An object that only touches the edge of the fill lies outside of it, also
-    /// where the pattern is placed far away.
+    /// where the pattern is placed far away. Each axis has the strip of its own coordinates. An axis on which
+    /// the strips would take up the whole fill keeps its full length.
     pub fn surely_in(&self, area: Rect) -> Rect {
-        let far = [area.x0, area.y0, area.x1, area.y1, self.tile.x0, self.tile.y0].into_iter().fold(0.0, |far: f64, v| far.max(v.abs()));
-        let strip = 8.0 * f64::EPSILON * far;
-        area.inflate(-strip, -strip)
+        let inset = |from: f64, to: f64, tile: f64| {
+            let strip = 8.0 * f64::EPSILON * from.abs().max(to.abs()).max(tile.abs());
+            if to - from > 2.0 * strip { (from + strip, to - strip) } else { (from, to) }
+        };
+        let ((x0, x1), (y0, y1)) = (inset(area.x0, area.x1, self.tile.x0), inset(area.y0, area.y1, self.tile.y0));
+        Rect::new(x0, y0, x1, y1)
     }
     /// The width and height, in whole pixels, of the image the canvas draws the tiling's period as at
     /// `scale` pixels a unit along x and y ([`raster_scale`]).
@@ -7574,6 +7578,38 @@ mod tests {
         assert_eq!(row.geometric_bounds_with(&symbols), Some(Rect::new(0.0, 0.0, 60.0, 10.0)));
         // Without an envelope in it, the box with drawn envelopes is the same one.
         assert_eq!(row.drawn_geometric_bounds_with(&symbols), Some(Rect::new(0.0, 0.0, 60.0, 10.0)));
+        // A compound path paints it where it draws its copies.
+        let drawn = row.visual_bounds_painted_by(&Appearance::default(), &symbols);
+        assert_eq!(drawn, Some(Rect::new(0.0, 0.0, 80.0, 10.0)));
+    }
+
+    /// Only the envelope of an instance is measured where it draws its art. The row beside it keeps the box
+    /// that it has without the envelope, and a hidden envelope in a layer changes nothing.
+    #[test]
+    fn an_envelope_of_an_instance_leaves_the_boxes_beside_it_alone() {
+        let mut doc = Document::new(200.0, 200.0);
+        doc.symbols.push(crate::Symbol { dynamic: false, name: "Square".into(), art: sq(0.0, 0.0, 10.0) });
+        let instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(instance)],
+            kind: Box::new(crate::EnvelopeKind::top_object(shapes::rectangle(Rect::new(1.0, 1.0, 9.0, 9.0)))),
+            fidelity: 50.0,
+            editing: false,
+            options: crate::live::EnvelopeOptions::default(),
+            frame: Box::new(Affine::IDENTITY),
+        };
+        let envelope = Node::new(NodeId(6), envelope);
+        let mut hidden = envelope.clone();
+        hidden.visible = false;
+        let members = |envelope: Node| vec![flipping_row(), Arc::new(envelope)];
+        let mut layer = Node::layer(NodeId(7), "Layer", crate::LayerColor::Preset(0));
+        *layer.children_mut().unwrap() = members(hidden);
+        let blend = Node::new(NodeId(8), NodeKind::Blend { children: members(envelope.clone()), spec: Box::default() });
+        let symbols = doc.symbol_boxes();
+        for (what, node) in [("a group", Node::group(NodeId(9), members(envelope))), ("a blend", blend), ("a layer that hides it", layer)] {
+            assert!(crate::live::holds_enveloped_instances(&node), "{what}");
+            assert_eq!(node.drawn_geometric_bounds_with(&symbols), Some(Rect::new(0.0, 0.0, 60.0, 10.0)), "{what}");
+        }
     }
 
     /// Three nested Radial Repeats of 30 copies each, round a row of three tiles: 27,000 rows.
@@ -7963,6 +7999,14 @@ mod tests {
         for (case, strip) in [("the fill", strip(&def, 1e8)), ("the tile", strip(&far_tile, 0.0))] {
             assert!((1.5e-8..1e-6).contains(&strip), "{case}: {strip}");
         }
+        // Each axis has a strip of its own, and a fill as thin as its strips keeps its size.
+        let flat = def.surely_in(Rect::new(1e8, 0.0, 1e8 + 10.0, 1e-7));
+        assert!(flat.x0 > 1e8 && flat.height() > 0.9e-7, "far along x: {flat:?}");
+        let upright = def.surely_in(Rect::new(0.0, 1e8, 1e-7, 1e8 + 10.0));
+        assert!(upright.y0 > 1e8 && upright.width() > 0.9e-7, "far along y: {upright:?}");
+        let thin = Rect::new(1e8, 0.0, 1e8 + 1.5e-8, 10.0);
+        let inside = def.surely_in(thin);
+        assert_eq!((inside.x0, inside.x1), (thin.x0, thin.x1));
     }
 
     #[test]

@@ -650,10 +650,8 @@ impl StrokeLayer {
         if side.edges.len() > MOST_EDGES_BESIDE && tol > rounding {
             return heads_paint_near(heads, p, tol) && side.near_side(bp, rule, tol);
         }
-        // Each subpath gets its own nearest point so a nearer part that was clipped cannot hide another.
-        let nearest = heads.iter().flat_map(|head| {
-            subpaths(head).into_iter().filter_map(move |(r, _)| nearest_on_path(craft_geom::kurbo::segments(head.elements()[r].iter().copied()), p))
-        });
+        // Each segment gets its own nearest point so a nearer part that was clipped cannot hide another.
+        let nearest = heads.iter().flat_map(|head| head.segments()).map(|seg| seg.eval(nearest_point(&seg, p).t));
         if nearest.filter(|at| at.distance(p) <= tol).any(|at| side.keeps(bp, rule, at)) {
             return true;
         }
@@ -5168,7 +5166,8 @@ mod tests {
         assert!(!st.hits(&bp, FillRule::NonZero, p, 0.1));
     }
 
-    /// A click near a head of two bars hits the bar that is left where the fill cuts off the other, nearer one.
+    /// A click near a head of two bars hits the bar that is left where the fill cuts off the other, nearer one,
+    /// also when a stem joins the bars into one outline.
     #[test]
     fn clicks_hit_the_bar_that_is_left_past_the_one_the_fill_cuts_off() {
         // The fill is cut off at y = -90, between the bars: one ends at y = -98.75, and the other is 120 pt wide
@@ -5178,12 +5177,31 @@ mod tests {
         bp.extend(open.elements().iter().copied());
         let square = closed_polyline(&[(2000.0, 2000.0), (2100.0, 2000.0), (2100.0, 2100.0), (2000.0, 2100.0)]);
         bp.extend(square.elements().iter().copied());
-        let st = StrokeLayer { start_arrow: Some(Arrowhead::DoubleBar), ..with_triangles(StrokeAlign::Inside, (true, false)) };
-        let tol = 14.5;
-        for (distance, painted) in [(0.99 * tol, true), (1.01 * tol, false)] {
-            // Straight out from the middle of a side of the polygon that the tolerance is tested along.
-            let p = Point::new(60.0, -76.25) - Vec2::from_angle(101.25_f64.to_radians()) * distance;
-            assert_eq!(st.hits(&bp, FillRule::NonZero, p, tol), painted, "{distance} pt from the bar");
+        // The tip of a custom head 4 units long, each 30 pt, is at y = -170, so these bars end and begin at the
+        // same places.
+        let joined = closed_polyline(&[
+            (0.0, -2.0),
+            (0.0, 2.0),
+            (2.375, 2.0),
+            (2.375, 0.25),
+            (3.125, 0.25),
+            (3.125, 2.0),
+            (4.0, 2.0),
+            (4.0, -2.0),
+            (3.125, -2.0),
+            (3.125, -0.25),
+            (2.375, -0.25),
+            (2.375, -2.0),
+        ]);
+        let joined = crate::CustomArrowhead::new("Joined Bars".into(), PathData::from_bezpath(&joined));
+        for (what, head) in [("two bars", Arrowhead::DoubleBar), ("joined bars", Arrowhead::Custom(std::sync::Arc::new(joined)))] {
+            let st = StrokeLayer { start_arrow: Some(head), ..with_triangles(StrokeAlign::Inside, (true, false)) };
+            let tol = 14.5;
+            for (distance, painted) in [(0.99 * tol, true), (1.01 * tol, false)] {
+                // Straight out from the middle of a side of the polygon that the tolerance is tested along.
+                let p = Point::new(60.0, -76.25) - Vec2::from_angle(101.25_f64.to_radians()) * distance;
+                assert_eq!(st.hits(&bp, FillRule::NonZero, p, tol), painted, "{what}: {distance} pt from the bar");
+            }
         }
     }
 

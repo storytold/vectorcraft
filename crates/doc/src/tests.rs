@@ -2925,6 +2925,24 @@ fn mask_edit_naming_art_leaves_it() {
     assert_eq!(d.mask_edit, None);
 }
 
+/// The art of an opacity mask that is being edited takes no part in a page that is a knockout group, also
+/// when its layer is a sublayer. The art beside that layer does.
+#[test]
+fn art_edited_apart_in_a_sublayer_is_not_in_a_knockout_page() {
+    let (mut d, a, b) = doc_with_rects();
+    d.page_knockout = true;
+    let top = d.layers[0].id;
+    let layer = d.alloc_id();
+    let art = d.remove(a).unwrap();
+    let mut edited = Node::layer(layer, "Opacity Mask", LayerColor::Preset(1));
+    edited.children_mut().unwrap().push(art);
+    d.insert(Some(top), usize::MAX, edited).unwrap();
+    let in_page = |d: &Document| [top, layer, a, b].map(|id| d.in_knockout_page(id));
+    assert_eq!(in_page(&d), [true; 4], "no mask is being edited");
+    d.mask_edit = Some(MaskEdit { object: b, layer });
+    assert_eq!(in_page(&d), [true, false, false, true]);
+}
+
 /// A copy whose nodes were written again with the values they had is unchanged. Changes to art, document state,
 /// allocated IDs, link identities and replacement art for placed files count.
 #[test]

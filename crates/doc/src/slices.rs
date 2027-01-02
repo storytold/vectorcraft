@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::Rect;
+use craft_geom::{PathData, Rect};
 use serde::{Deserialize, Serialize};
 
 use crate::marks::TrimMarks;
@@ -158,14 +158,25 @@ impl Node {
     }
 }
 
-/// Is `n` a group of crop marks as [`TrimMarks::group`] makes it: unfilled paths under its name?
+/// Is `n` a group of crop marks as [`TrimMarks::group`] makes it: unfilled straight lines under its name?
 fn is_trim_marks_group(n: &Node) -> bool {
     let NodeKind::Group { children, clip: false } = &n.kind else { return false };
     n.name.as_deref() == Some(TrimMarks::GROUP_NAME)
         && !children.is_empty()
         && children.iter().all(|child| {
-            matches!(child.kind, NodeKind::Path { .. }) && !child.appearance.items.iter().any(|item| item.is_fill() && !item.paint().is_none())
+            child.path_data().is_some_and(is_straight_line) && !child.appearance.items.iter().any(|item| item.is_fill() && !item.paint().is_none())
         })
+}
+
+/// Is `path` one open segment whose handles lie on the line through its ends, up to rounding?
+fn is_straight_line(path: &PathData) -> bool {
+    let [line] = path.subpaths.as_slice() else { return false };
+    if line.closed || line.anchors.len() != 2 {
+        return false;
+    }
+    let segment = line.segment(0);
+    let chord = segment.p3 - segment.p0;
+    [segment.p1, segment.p2].into_iter().all(|handle| chord.cross(handle - segment.p0).abs() <= 1e-6 * chord.hypot2())
 }
 
 /// A user slice: a rectangle drawn with the Slice tool or made by an Object → Slice command.

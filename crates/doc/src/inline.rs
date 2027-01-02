@@ -475,9 +475,9 @@ impl InlineBounds<'_> {
             }
             let boxes = self.doc.symbol_boxes().with_names(names).with_shared(self.shared.take()).copying_at_most(left);
             let bounds = self.doc.symbol_art_bounds_in(name, &boxes);
-            // Boxes that needed more hold estimates, which are not shared.
-            spent += boxes.spent_of(left)?;
+            let taken = boxes.spent_of(left);
             self.shared.replace(boxes.into_shared());
+            spent += taken?;
             self.measured.0.borrow_mut().insert(name.to_owned(), bounds);
         }
         Some(spent)
@@ -812,9 +812,9 @@ impl KeptInlineSize {
         let known = shared.borrow_mut().remove(&source).unwrap_or_default();
         let boxes = doc.symbol_boxes().with_names(names).with_shared(known).copying_at_most(room);
         let bounds = doc.symbol_art_bounds_in(&self.symbol, &boxes);
-        // Boxes that needed more hold estimates, which are not shared.
-        let spent = boxes.spent_of(room)?;
+        let spent = boxes.spent_of(room);
         shared.borrow_mut().insert(source, boxes.into_shared());
+        let spent = spent?;
         self.bounds.get_or_init(|| bounds);
         Some(spent)
     }
@@ -1048,6 +1048,18 @@ mod tests {
         let mut kept = doc.clone();
         kept.keep_inline_sizes_of(&doc);
         assert_eq!(spent(&kept, &["Moved", "Moved again"]), moved, "also for the sizes that a copy keeps");
+        // A graphic that needs more than the room leaves the art measured before it to the next ones, and its
+        // own art is measured again.
+        assert!(moved > 0, "the art of an instance that moves it is read");
+        for (what, d) in [("the document", &doc), ("a copy that keeps the sizes", &kept)] {
+            let bounds = d.inline_bounds();
+            assert_eq!(bounds.measure_within(&showing(&["Moved"]), 100_000), Some(moved), "{what}");
+            assert_eq!(bounds.measure_within(&showing(&["Scaled"]), 1), None, "{what}");
+            assert_eq!(bounds.measure_within(&showing(&["Moved again"]), 0), Some(0), "{what}");
+            let scaled = showing(&["Scaled"]);
+            assert!(bounds.measure_within(&scaled, 100_000).is_some_and(|spent| spent >= 101), "{what}");
+            assert_eq!(bounds.resolve(&scaled).runs[1].inline.as_ref().and_then(|a| a.bounds), doc.inline_art_bounds("Scaled"), "{what}");
+        }
         let boxes_for = |symbols: &[&str]| {
             let before = crate::art_boxes_measured();
             spent(&doc, symbols);

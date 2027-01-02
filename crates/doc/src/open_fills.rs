@@ -1828,6 +1828,38 @@ mod tests {
         d
     }
 
+    /// An image in a live object is stored at 0..2. It shows where a copy, a step or the envelope's shape lies
+    /// in the clip, and not past all that the object draws.
+    #[test]
+    fn an_image_in_a_live_object_shows_where_the_object_draws_it() {
+        let mut repeat = crate::RepeatSpec::grid(vec![Arc::new(picture(40))], 20.0, 20.0);
+        let crate::RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("expected a grid") };
+        (*rows, *cols) = (1, 3);
+        let mut last = picture(41);
+        last.transform(Affine::translate((100.0, 0.0)), true);
+        let blend = NodeKind::Blend { children: vec![Arc::new(picture(40)), Arc::new(last)], spec: Default::default() };
+        let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(50.0, 0.0, 100.0, 50.0));
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(picture(40))],
+            kind: Box::new(crate::EnvelopeKind::top_object(shape)),
+            fidelity: 50.0,
+            editing: false,
+            options: crate::live::EnvelopeOptions::default(),
+            frame: Box::new(Affine::IDENTITY),
+        };
+        let d = Document::new(200.0, 200.0);
+        for (what, kind, x, shows) in [
+            ("the last copy of a Repeat", NodeKind::Repeat(repeat.clone()), 44.0, true),
+            ("past a Repeat", NodeKind::Repeat(repeat), 100.0, false),
+            ("a step of a blend", blend, 45.0, true),
+            ("an envelope", envelope.clone(), 60.0, true),
+            ("past an envelope", envelope, 200.0, false),
+        ] {
+            let art = clipped(50, x, Node::new(NodeId(42), kind));
+            assert_eq!(art.shows_image_in(Some(&d)).shows, shows, "{what}");
+        }
+    }
+
     /// The search for an image counts the objects of a clipping path toward its limit at each place: art
     /// without an image passes it with 300 instances of a clipping path of 500 paths, and not with 100.
     #[test]

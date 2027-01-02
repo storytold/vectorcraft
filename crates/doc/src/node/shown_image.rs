@@ -186,6 +186,16 @@ impl Search {
         // Effects and perspective can move the art into the clip.
         let shown = shown.filter(|_| !has_visible_effects(n) && n.projection().is_none());
         let xf = place.map_or(Affine::IDENTITY, |place| place.xf);
+        // A live object draws its art elsewhere than the art is stored. Where all that it draws lies past
+        // the clip, none of its images show.
+        let shown = match (shown, &n.kind) {
+            (Some(_), NodeKind::Blend { .. }) => None,
+            (Some(clip), NodeKind::Repeat(_) | NodeKind::Envelope { .. }) => {
+                let past = |b: Rect| xf.transform_rect_bbox(b).intersect(clip).area() <= 0.0;
+                (!crate::inline::holds_instances(n) && n.geometric_bounds().is_some_and(past)).then_some(Rect::ZERO)
+            }
+            (shown, _) => shown,
+        };
         match &n.kind {
             NodeKind::Image(_) => {
                 let inside = |clip: Rect| n.geometric_bounds().is_none_or(|b| xf.transform_rect_bbox(b).intersect(clip).area() > 0.0);
