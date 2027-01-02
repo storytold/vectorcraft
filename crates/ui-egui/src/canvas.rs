@@ -7,14 +7,14 @@ use std::cell::{Cell, RefCell};
 use craft::behavior::{CanvasView, PressPhase, ZoomScheme};
 use craft::keymap::Mods;
 use craft::ui::canvas::{
-    Canvas, CanvasScrollbars, CanvasSpace, ContextSource, MomentaryTool, RotateView, ShownBars, ToolHost, ToolHostResponse, ToolPass, ViewCommands,
-    ViewRequest, ViewTarget, canvas_space, tool_pass, with_canvas_space,
+    Canvas, CanvasScrollbars, CanvasSpace, ContextSource, MomentaryTool, RotateView, ScrollbarsStyle, ShownBars, ToolHost, ToolHostResponse,
+    ToolPass, ViewCommands, ViewRequest, ViewTarget, canvas_space, tool_pass, with_canvas_space,
 };
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::primitives::PaintSlot;
 use craft::ui::runtime::env::{Env, with_env};
 use craft::ui::runtime::focus::NudgeMods;
-use craft::ui::style::StyleCx;
+use craft::ui::style::{Adjust, StyleCx};
 use craft_geom::{Rect, Size};
 use egui::Ui;
 use serde_json::json;
@@ -225,7 +225,16 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     let canvas_kind = app.canvas_of(Some(win));
     let large = !canvas_kind.is_infinite() && app.session.documents().get(win.0).is_some_and(|st| st.doc.is_large_canvas());
     let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, canvas_kind, large);
-    let pressed = with_env(ui, |o| _ = o.values.set(scheme), |ui| show_document_body(app, ui, win, kind));
+    // Keep the tracks and the space reserved for them flush with each document pane.
+    static FLUSH_BARS: Adjust<ScrollbarsStyle> = Adjust::new("vectorcraft.canvas.scrollbars", |style, _| style.margin = 0.0);
+    let pressed = with_env(
+        ui,
+        |o| {
+            o.values.set(scheme);
+            o.adjust(&FLUSH_BARS);
+        },
+        |ui| show_document_body(app, ui, win, kind),
+    );
     let ctx = ui.ctx();
     app.spans.add_canvas(ctx.viewport_id(), ctx.cumulative_pass_nr(), craft::platform::clock::monotonic_ms() - t0);
     pressed
