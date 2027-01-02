@@ -271,6 +271,9 @@ pub struct HaloProfile {
     pub flick_to_fire: bool,
     #[serde(default)]
     pub always_show_labels: bool,
+    /// Number of root slots shown on the ring (6, 8, or 12). Stored separately so lowering it preserves hidden slots.
+    #[serde(default)]
+    pub visible_slots: usize,
     #[serde(default)]
     pub slots: Vec<HaloSlot>,
 }
@@ -283,6 +286,14 @@ fn default_true() -> bool {
     true
 }
 
+fn normalize_slot_count(count: usize) -> usize {
+    match count {
+        0..=6 => 6,
+        7..=10 => 8,
+        _ => 12,
+    }
+}
+
 impl HaloProfile {
     fn default_vector_craft() -> Self {
         Self {
@@ -291,6 +302,7 @@ impl HaloProfile {
             icon_opacity: default_opacity(),
             flick_to_fire: true,
             always_show_labels: false,
+            visible_slots: 8,
             slots: vec![
                 HaloSlot::action("tool:pen", "Pen", 0),                                     // Nectarine
                 HaloSlot::action("object.align {\"horizontal\":\"center\"}", "Align C", 2), // Willow
@@ -314,6 +326,11 @@ impl HaloProfile {
         }
     }
 
+    fn visible_count(&self) -> usize {
+        let count = if self.visible_slots == 0 { normalize_slot_count(self.slots.len()) } else { normalize_slot_count(self.visible_slots) };
+        count.min(self.slots.len())
+    }
+
     fn set_slot_count(&mut self, count: usize) {
         let count = match count {
             6 => 6,
@@ -324,7 +341,7 @@ impl HaloProfile {
             let idx = self.slots.len();
             self.slots.push(HaloSlot::empty(idx % WHEEL_COLORS.len()));
         }
-        self.slots.truncate(count);
+        self.visible_slots = count;
     }
 }
 
@@ -356,12 +373,9 @@ impl ShortcutHaloConfig {
             if p.name.trim().is_empty() {
                 p.name = "Halo Profile".to_owned();
             }
-            let count = match p.slots.len() {
-                0..=6 => 6,
-                7..=10 => 8,
-                _ => 12,
-            };
-            p.set_slot_count(count);
+            let desired = if p.visible_slots == 0 { normalize_slot_count(p.slots.len()) } else { normalize_slot_count(p.visible_slots) };
+            p.set_slot_count(desired);
+            p.slots.truncate(12);
             for slot in &mut p.slots {
                 slot.color_index %= WHEEL_COLORS.len();
                 if let Some(f) = slot.folder.as_mut() {
@@ -502,12 +516,31 @@ pub(crate) fn is_picking(app: &VectorcraftApp) -> bool {
     app.shortcut_halo.pick_target.is_some()
 }
 
-/// Records the exact keyboard chord that opened the Halo so Flick-to-Fire works for any user-configured shortcut.
+fn active_shortcut_keys(app: &VectorcraftApp) -> Vec<egui::Key> {
+    let texts: Vec<String> = match app.shortcut_overrides.get(CMD_OPEN) {
+        Some(list) => list.iter().filter(|s| !s.trim().is_empty()).cloned().collect(),
+        None => vec!["Alt+Q".to_owned()],
+    };
+    let mut keys = Vec::new();
+    for text in texts {
+        if let Some(last) = text.split('+').map(str::trim).next_back()
+            && !matches!(last, "Alt" | "Option" | "Ctrl" | "Control" | "Shift" | "Cmd" | "Command" | "Super" | "Meta")
+            && let Some(key) = egui::Key::from_name(last)
+            && !keys.contains(&key)
+        {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// Records only the activation chord's modifiers and key(s) so unrelated held keys cannot trigger Flick-to-Fire.
 pub(crate) fn note_key_open(app: &mut VectorcraftApp, ctx: &egui::Context, mods: craft::keymap::Mods) {
     if app.shortcut_halo.open && app.ui.shortcut_halo.active().flick_to_fire {
+        let bound_keys = active_shortcut_keys(app);
         app.shortcut_halo.hold_active = true;
         app.shortcut_halo.hold_mods = mods;
-        app.shortcut_halo.hold_keys = ctx.input(|i| i.keys_down.iter().copied().collect());
+        app.shortcut_halo.hold_keys = ctx.input(|i| bound_keys.into_iter().filter(|k| i.key_down(*k)).collect());
     }
 }
 
@@ -932,7 +965,7 @@ fn update_halo_hover(app: &mut VectorcraftApp, ctx: &egui::Context, profile: &Ha
         return;
     };
     let m = profile.size.metrics();
-    let n = profile.slots.len().max(1);
+    let n = profile.visible_count().max(1);
     let step = 360.0 / n as f32;
     let center = app.shortcut_halo.center;
     let gear_offset = vec2(-(m.hub_r + 7.5), -(m.hub_r + 7.5));
@@ -1016,7 +1049,7 @@ fn update_halo_hover(app: &mut VectorcraftApp, ctx: &egui::Context, profile: &Ha
 
 fn draw_halo_overlay(app: &mut VectorcraftApp, ctx: &egui::Context, visuals: &egui::Visuals, profile: &HaloProfile, dt: f32, animating: &mut bool) {
     let m = profile.size.metrics();
-    let n = profile.slots.len().max(1);
+    let n = profile.visible_count().max(1);
     let step = 360.0 / n as f32;
     let center = app.shortcut_halo.center;
     let tools = ToolIcons::of(&app.session.prefs);
@@ -1130,7 +1163,7 @@ fn draw_halo_overlay(app: &mut VectorcraftApp, ctx: &egui::Context, visuals: &eg
 
             // 3. Root floating round icon nodes (empty slots are hidden in the live Halo).
             let folder_active = app.shortcut_halo.open_folder.is_some() && !app.shortcut_halo.closing_folder;
-            for (i, slot) in profile.slots.iter().enumerate() {
+            for (i, slot) in profile.slots.iter().take(n).enumerate() {
                 if slot.is_empty() {
                     continue;
                 }
@@ -1366,22 +1399,29 @@ pub fn show_panel(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     ui.push_id(PANEL_ID, |ui| {
         egui::ScrollArea::vertical().id_salt(("shortcut_halo_settings_scroll", ctx.viewport_id())).auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                ui.style_mut().interaction.selectable_labels = false;
                 // 1. Profile controls at the TOP of the panel.
-                ui.label(egui::RichText::new(tl!("Profile")).strong().size(11.5));
+                let profile_lbl = ui.label(egui::RichText::new(tl!("Profile")).strong().size(11.5));
                 let active_idx = app.ui.shortcut_halo.active_profile;
                 let active_name = app.ui.shortcut_halo.active().name.clone();
                 ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt(ui.scope_id().with("halo_profile_combo")).selected_text(active_name).show_ui(ui, |ui| {
-                        for (i, prof) in app.ui.shortcut_halo.profiles.iter().enumerate() {
-                            if ui.selectable_label(i == active_idx, &prof.name).clicked() {
-                                app.ui.shortcut_halo.active_profile = i;
-                                app.shortcut_halo.settings_folder_idx = None;
-                                app.shortcut_halo.settings_sel_idx = 0;
-                                app.shortcut_halo.open_folder = None;
-                                app.shortcut_halo.pick_target = None;
-                                changed = true;
+                    let combo =
+                        egui::ComboBox::from_id_salt(ui.scope_id().with("halo_profile_combo")).selected_text(active_name.clone()).show_ui(ui, |ui| {
+                            for (i, prof) in app.ui.shortcut_halo.profiles.iter().enumerate() {
+                                if ui.selectable_label(i == active_idx, &prof.name).clicked() {
+                                    app.ui.shortcut_halo.active_profile = i;
+                                    app.shortcut_halo.settings_folder_idx = None;
+                                    app.shortcut_halo.settings_sel_idx = 0;
+                                    app.shortcut_halo.open_folder = None;
+                                    app.shortcut_halo.pick_target = None;
+                                    changed = true;
+                                }
                             }
-                        }
+                        });
+                    let combo_resp = combo.response.labelled_by(profile_lbl.id);
+                    ui.ctx().accesskit_node_builder(combo_resp.id, |node| {
+                        node.set_label(tl!("Profile"));
+                        node.set_value(active_name);
                     });
                     if ui.small_button(tl!("+ New")).clicked() && app.ui.shortcut_halo.profiles.len() < MAX_PROFILES {
                         let n = app.ui.shortcut_halo.profiles.len() + 1;
@@ -1440,7 +1480,7 @@ pub fn show_panel(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 });
                 ui.horizontal(|ui| {
                     ui.label(tl!("Root Icons:"));
-                    let cur = p.slots.len();
+                    let cur = p.visible_count();
                     for count in [6_usize, 8, 12] {
                         if ui.selectable_label(cur == count, count.to_string()).clicked() {
                             p.set_slot_count(count);
@@ -1453,11 +1493,17 @@ pub fn show_panel(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 });
                 let mut opacity = p.icon_opacity as u32;
                 ui.horizontal(|ui| {
-                    ui.label(tl!("Icon Opacity:"));
-                    if ui.add(egui::Slider::new(&mut opacity, 45..=100).suffix("%")).changed() {
+                    let opacity_lbl = ui.label(tl!("Icon Opacity:"));
+                    let slider_resp = ui.add(egui::Slider::new(&mut opacity, 45..=100).show_value(false)).labelled_by(opacity_lbl.id);
+                    ui.ctx().accesskit_node_builder(slider_resp.id, |node| {
+                        node.set_label(tl!("Icon Opacity"));
+                        node.set_numeric_value(opacity as f64);
+                    });
+                    if slider_resp.changed() {
                         p.icon_opacity = opacity as u8;
                         changed = true;
                     }
+                    ui.label(format!("{opacity}%"));
                 });
             });
         });
@@ -1477,7 +1523,7 @@ fn draw_mini_halo_editor(app: &mut VectorcraftApp, ui: &mut egui::Ui, tools: Too
 
     let mut items: Vec<HaloSlot> = match folder_idx {
         Some(fi) => profile.slots[fi].folder.as_ref().map_or_else(Vec::new, |f| f.items.clone()),
-        None => profile.slots.clone(),
+        None => profile.slots.iter().take(profile.visible_count()).cloned().collect(),
     };
     let n = items.len();
     if n == 0 {
@@ -1567,7 +1613,7 @@ fn draw_mini_halo_editor(app: &mut VectorcraftApp, ui: &mut egui::Ui, tools: Too
                     let p_mut = app.ui.shortcut_halo.active_mut();
                     let moved = p_mut.slots.remove(src);
                     p_mut.slots.insert(target, moved);
-                    items = p_mut.slots.clone();
+                    items = p_mut.slots.iter().take(p_mut.visible_count()).cloned().collect();
                     if let Some(of) = app.shortcut_halo.open_folder {
                         app.shortcut_halo.open_folder = Some(if of == src {
                             target
@@ -1649,6 +1695,7 @@ fn draw_mini_halo_editor(app: &mut VectorcraftApp, ui: &mut egui::Ui, tools: Too
 
         let resp =
             ui.interact(Rect::from_center_size(pos, Vec2::splat(r * 2.0)), ui.scope_id().with(("sp_mini", i, folder_idx)), Sense::click_and_drag());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, slot.label.clone()));
         if resp.hovered() && active_drag.is_none() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
@@ -1692,7 +1739,15 @@ fn draw_mini_halo_editor(app: &mut VectorcraftApp, ui: &mut egui::Ui, tools: Too
     painter.circle(c, hub_r, visuals.panel_fill, Stroke::new(1.2, visuals.widgets.noninteractive.bg_stroke.color));
     let txt = if folder_idx.is_some() { "←" } else { "×" };
     painter.text(c, egui::Align2::CENTER_CENTER, txt, egui::FontId::proportional(13.0), visuals.weak_text_color());
-    if ui.interact(Rect::from_center_size(c, Vec2::splat(hub_r * 2.0)), ui.scope_id().with("sp_mini_hub"), Sense::click()).clicked() {
+    let hub_resp = ui.interact(Rect::from_center_size(c, Vec2::splat(hub_r * 2.0)), ui.scope_id().with("sp_mini_hub"), Sense::click());
+    hub_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            true,
+            if folder_idx.is_some() { tl!("Back to root") } else { tl!("Close Shortcut Halo Settings") },
+        )
+    });
+    if hub_resp.clicked() {
         if let Some(fi) = folder_idx {
             app.shortcut_halo.settings_sel_idx = fi;
             app.shortcut_halo.settings_folder_idx = None;
@@ -1832,15 +1887,43 @@ fn draw_mini_halo_editor(app: &mut VectorcraftApp, ui: &mut egui::Ui, tools: Too
     // Inline slot / sub-folder settings (no color picker).
     let editing_folder_root = folder_idx.is_none() && sel_slot.folder.is_some();
     let mut label_buf = sel_slot.label.clone();
+    let field_label = if editing_folder_root { tl!("Folder Name") } else { tl!("Label") };
     ui.horizontal(|ui| {
-        ui.label(if editing_folder_root { tl!("Folder Name:") } else { tl!("Label:") });
-        if ui.add(egui::TextEdit::singleline(&mut label_buf).desired_width(180.0)).changed() {
+        let lbl_resp = ui.label(if editing_folder_root { tl!("Folder Name:") } else { tl!("Label:") });
+        let edit_resp = ui.add(egui::TextEdit::singleline(&mut label_buf).desired_width(180.0)).labelled_by(lbl_resp.id);
+        ui.ctx().accesskit_node_builder(edit_resp.id, |node| {
+            node.set_label(field_label);
+            node.set_value(label_buf.clone());
+        });
+        if edit_resp.changed() {
+            // Keep the text as typed while editing so spaces and cleared fields are not clobbered mid-entry.
+            match folder_idx {
+                Some(fi) => {
+                    if let Some(it) =
+                        app.ui.shortcut_halo.active_mut().slots.get_mut(fi).and_then(|s| s.folder.as_mut()).and_then(|f| f.items.get_mut(sel_idx))
+                    {
+                        it.label = label_buf.clone();
+                        *changed = true;
+                    }
+                }
+                None => {
+                    let s = &mut app.ui.shortcut_halo.active_mut().slots[sel_idx];
+                    s.label = label_buf.clone();
+                    if let Some(f) = s.folder.as_mut() {
+                        f.name = label_buf.clone();
+                    }
+                    *changed = true;
+                }
+            }
+        }
+        if edit_resp.lost_focus() {
             let trimmed = label_buf.trim().to_owned();
             let final_label = if trimmed.is_empty() { "Empty".to_owned() } else { trimmed };
             match folder_idx {
                 Some(fi) => {
                     if let Some(it) =
                         app.ui.shortcut_halo.active_mut().slots.get_mut(fi).and_then(|s| s.folder.as_mut()).and_then(|f| f.items.get_mut(sel_idx))
+                        && it.label != final_label
                     {
                         it.label = final_label;
                         *changed = true;
@@ -1848,11 +1931,13 @@ fn draw_mini_halo_editor(app: &mut VectorcraftApp, ui: &mut egui::Ui, tools: Too
                 }
                 None => {
                     let s = &mut app.ui.shortcut_halo.active_mut().slots[sel_idx];
-                    s.label = final_label.clone();
-                    if let Some(f) = s.folder.as_mut() {
-                        f.name = final_label;
+                    if s.label != final_label {
+                        s.label = final_label.clone();
+                        if let Some(f) = s.folder.as_mut() {
+                            f.name = final_label;
+                        }
+                        *changed = true;
                     }
-                    *changed = true;
                 }
             }
         }
@@ -1996,6 +2081,7 @@ mod tests {
                 icon_opacity: 10,
                 flick_to_fire: false,
                 always_show_labels: true,
+                visible_slots: 0,
                 slots: vec![HaloSlot::empty(99)],
             }],
         };
@@ -2003,8 +2089,24 @@ mod tests {
         assert_eq!(cfg.active_profile, 0);
         assert_eq!(cfg.profiles[0].icon_opacity, 45);
         assert_eq!(cfg.profiles[0].slots.len(), 6);
+        assert_eq!(cfg.profiles[0].visible_count(), 6);
         assert_eq!(cfg.profiles[0].slots[0].color_index, 9);
         assert_eq!(cfg.profiles[0].name, "Halo Profile");
+    }
+
+    #[test]
+    fn shrinking_visible_root_count_preserves_hidden_slots() {
+        let mut cfg = ShortcutHaloConfig::default();
+        let orig_6 = cfg.active().slots[6].clone();
+        let orig_7 = cfg.active().slots[7].clone();
+        cfg.active_mut().set_slot_count(6);
+        cfg.sanitize();
+        assert_eq!(cfg.active().visible_count(), 6);
+        assert_eq!(cfg.active().slots.len(), 8);
+        cfg.active_mut().set_slot_count(8);
+        assert_eq!(cfg.active().visible_count(), 8);
+        assert_eq!(cfg.active().slots[6], orig_6);
+        assert_eq!(cfg.active().slots[7], orig_7);
     }
 
     #[test]

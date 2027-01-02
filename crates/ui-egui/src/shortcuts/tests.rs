@@ -825,7 +825,12 @@ fn a_key_runs_a_ui_command_whose_params_are_all_optional() {
         app.ui.status.clear();
         key_frame(&mut app, &ctx, tap(Key::F12, cmd() | Modifiers::ALT | Modifiers::SHIFT));
         key_frame(&mut app, &ctx, vec![]);
-        assert!(dialog_kind(&app).is_some() || !app.ui.status.is_empty(), "{id}: the key opens a dialog or reports why not");
+        assert!(
+            dialog_kind(&app).is_some()
+                || !app.ui.status.is_empty()
+                || (id == crate::shortcut_halo::CMD_SETTINGS && crate::panel_docking::visible(&app, crate::shortcut_halo::PANEL_ID)),
+            "{id}: the key opens a dialog or reports why not"
+        );
     }
 }
 

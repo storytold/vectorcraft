@@ -54,9 +54,15 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     }
     // Shortcut Halo pick mode intercepts menu bar / context menu clicks before text-field handlers so
     // items like Edit › Cut assign to the slot instead of editing a focused label field, while leaving
-    // keyboard shortcuts unaffected.
-    if fired.source == FireSource::Menu && crate::shortcut_halo::intercept_pick_command(app, &fired.command.id, &fired.command.params) {
-        return;
+    // keyboard shortcuts unaffected. Resolve the normalized menu target first so rows like Clean Up
+    // capture their options dialog action instead of raw defaults.
+    if fired.source == FireSource::Menu && crate::shortcut_halo::is_picking(app) {
+        let (pick_id, pick_params) = menu_target(&fired.command)
+            .or_else(|| clicked_row(app, fired.source, &fired.command))
+            .unwrap_or_else(|| (fired.command.id.clone(), shortcut_params(&fired.command)));
+        if crate::shortcut_halo::intercept_pick_command(app, &pick_id, &pick_params) {
+            return;
+        }
     }
     // A menu's Select All (the macOS menu bar's, or the window's menu that gave the keys back) selects the text of the
     // field that has the keys, as Cmd+A does: it goes to the field as the framework's edit command. The Type tool's

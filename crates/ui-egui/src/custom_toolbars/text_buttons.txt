@@ -58,3 +58,6 @@ help.discord
 help.github
 help.safeMode
 help.website
+
+reason: opens the Shortcut Halo Settings panel; the main Shortcut Halo command holds its icon
+ui.shortcutHalo.settings
