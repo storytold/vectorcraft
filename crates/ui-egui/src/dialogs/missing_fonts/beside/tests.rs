@@ -469,8 +469,13 @@ fn the_status_keeps_every_note_for_the_hover() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     let notes = ["A Regular is drawn from b.ttf", "c.ttf could not be read", "d.ttf could not be read"];
     let warning = "The selected characters moved to another frame when the type was laid out again. Select them again.";
-    status(&mut app, &json!({"fonts": [{}], "notes": notes, "warning": warning}));
-    assert!(app.ui.status.starts_with(warning));
-    assert!(app.ui.status.ends_with("; 3 notes: A Regular is drawn from b.ttf"));
+    let ru = crate::i18n::tests::lang("ru");
+    crate::i18n::in_language(ru, || status(&mut app, &json!({"fonts": [{}], "notes": notes, "warning": warning})));
+    let used = "1 font next to the document is used while it is open; 3 notes: A Regular is drawn from b.ttf";
+    assert_eq!(app.ui.status, format!("{warning} {used}"), "the message is kept in English");
     assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), notes.map(str::to_string).to_vec())));
+    // The status bar translates the warning and the count each by itself.
+    let russian = [warning, used].map(|text| crate::i18n::message(ru, text));
+    assert_ne!(russian[0], warning);
+    assert_eq!(crate::i18n::in_language(ru, || crate::chrome::status_message(&app)), russian.join(" "));
 }

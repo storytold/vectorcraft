@@ -349,6 +349,8 @@ pub(crate) struct Saves {
     pub(crate) replace_asked: bool,
     /// What that OK lets it lose of the file the document was read from.
     replace_losing_ok: LosingOk,
+    /// Whether a save that runs inside the one running now has opened its PDF or will once it is written ([`viewing`]).
+    pub(crate) viewed: bool,
     /// The original snapshot for the export command a confirmation runs again.
     pub(super) export_retry: Option<WriteSnapshot>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -396,6 +398,7 @@ impl Saves {
             replace_count: 0,
             replace_asked: false,
             replace_losing_ok: LosingOk::default(),
+            viewed: false,
             export_retry: None,
             #[cfg(not(target_arch = "wasm32"))]
             done: HashMap::new(),
@@ -1712,12 +1715,10 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
         }
         // The document's own file, whatever a save panel answered with this name before.
         fileio::settle_new(path);
-        let view = params["options"]["viewAfterSaving"] == true;
-        let r = plan(app, mode, &params).and_then(|plan| write_plan(app, plan, params, retry, false, compared));
         // A Save As over the file whose write found another version goes on here.
-        if view && let Ok(r) = &r {
-            view_written(app, r);
-        }
+        let r = viewing(app, asks_to_view(&params), |app| {
+            plan(app, mode, &params).and_then(|plan| write_plan(app, plan, params, retry, false, compared))
+        });
         // The document the user went to while the file was compared stays in front, unless the save asks something.
         if r.as_ref().is_ok_and(|r| r.get("pending").is_none_or(|p| p == "checkingFile"))
             && let Some(index) = front.and_then(|front| app.session.documents().iter().position(|d| d.uid == front))
@@ -1749,11 +1750,8 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
     let write = move |app: &mut VectorcraftApp, path: String| {
         // A control request can make another document active, or close or revert this one, while the question is open.
         file_asks::return_to(app, source)?;
-        let r = finish_picked(app, mode, &params, ask, (&path, compared), retrying, false)?;
         // A PDF saved with View PDF after Saving opens under the name that was picked for it too.
-        if asks_to_view(&params) {
-            view_written(app, &r);
-        }
+        let r = viewing(app, asks_to_view(&params), |app| finish_picked(app, mode, &params, ask, (&path, compared), retrying, false))?;
         // The write of the picked file is not the flow's, which ended above, but the work in the queue waited for it too.
         if r["queued"] == true {
             app.background.goes_first();
@@ -2963,6 +2961,8 @@ fn finish_picked(
         if changed_retry_format {
             o.remove("options");
             o.remove("rememberCompression");
+            // It speaks of the View PDF after Saving in the options removed above ([`view_as_remembered`]).
+            o.remove("viewAfterSaving");
         }
         o.insert("path".into(), json!(picked));
     }
@@ -3149,11 +3149,7 @@ fn save_again(
             }
             let view = asks_to_view(&params);
             remember_view(app);
-            let r = write_plan(app, plan(app, mode, &params)?, params, retry, automatic, compared)?;
-            if view {
-                view_written(app, &r);
-            }
-            Ok(r)
+            viewing(app, view, |app| write_plan(app, plan(app, mode, &params)?, params, retry, automatic, compared))
         });
         app.saves.replace_files_ok.clear();
         result
@@ -3661,19 +3657,49 @@ pub(crate) fn save_pdf_with(app: &mut VectorcraftApp, mode: SaveMode, mut params
     let path = params.as_object_mut().and_then(|o| o.remove("path"));
     let view = params.get("viewAfterSaving").and_then(Value::as_bool).unwrap_or(false);
     let params = json!({ "path": path, "format": "pdf", "options": params });
-    let r = match suggested_from {
+    viewing(app, view, |app| match suggested_from {
         Some(base) => save_under_host_suggestion(app, mode, &params, base),
         None => save(app, mode, &params, false),
-    }?;
-    if view {
-        view_written(app, &r);
-    }
-    Ok(r)
+    })
 }
 
-/// Whether the params `p` of a save ask for View PDF after Saving, in `options` or beside the path.
+/// Whether the params `p` of a save ask for View PDF after Saving, in `options` or beside the path. A `null` beside the
+/// path says that the one in `options` is only what the document remembers ([`view_as_remembered`]).
 pub(crate) fn asks_to_view(p: &Value) -> bool {
-    p["options"]["viewAfterSaving"] == true || p["viewAfterSaving"] == true
+    match p.get("viewAfterSaving") {
+        Some(Value::Null) => false,
+        Some(beside) if *beside == true => true,
+        _ => p["options"]["viewAfterSaving"] == true,
+    }
+}
+
+/// Marks the View PDF after Saving in the `options` of the params `p` as one that the document remembers and that the
+/// save does not ask for. The save keeps it with the document and opens nothing ([`asks_to_view`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn view_as_remembered(p: &mut Value) {
+    p["viewAfterSaving"] = Value::Null;
+}
+
+/// Runs `save` and, with `view`, opens the PDF that it wrote ([`view_written`]). A save can run inside another one that
+/// asks for the same file, as when the OK of a question runs File › Save again: the innermost one that writes the file
+/// opens it, and the others do not open it again.
+pub(crate) fn viewing(
+    app: &mut VectorcraftApp,
+    view: bool,
+    save: impl FnOnce(&mut VectorcraftApp) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let outer = std::mem::take(&mut app.saves.viewed);
+    let r = save(app);
+    if view
+        && !app.saves.viewed
+        && let Ok(r) = &r
+        && r.get("pending").is_none()
+    {
+        app.saves.viewed = true;
+        view_written(app, r);
+    }
+    app.saves.viewed |= outer;
+    r
 }
 
 /// The PDF that the save which replied `r` has written. A save that asks first has written nothing yet.
@@ -3765,6 +3791,18 @@ pub(crate) fn prepend_save_note(reply: &mut Value, note: &str) {
 /// hover ([`crate::state::UiState::status_notes`]). Without notes nothing is kept.
 pub(crate) fn show_with_notes(app: &mut VectorcraftApp, status: String, notes: Vec<String>) {
     app.status(status);
+    keep_notes(app, notes);
+}
+
+/// [`show_with_notes`] for a message made of `sentences`, in English, which the status bar translates each by itself
+/// ([`VectorcraftApp::status_with_sentences`]).
+pub(crate) fn show_sentences_with_notes(app: &mut VectorcraftApp, sentences: Vec<String>, notes: Vec<String>) {
+    app.status_with_sentences(sentences);
+    keep_notes(app, notes);
+}
+
+/// Keeps `notes` for the hover of the message that the status bar shows now.
+fn keep_notes(app: &mut VectorcraftApp, notes: Vec<String>) {
     app.ui.script_print_failure_notes.clear();
     app.ui.status_startup_note_text.clear();
     app.ui.status_notes = (!notes.is_empty()).then(|| (app.ui.status.clone(), notes));

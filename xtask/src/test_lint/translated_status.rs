@@ -552,7 +552,7 @@ fn leaves_error(file: &File, m: &[u8], all: &[Callable], (from, mut end): Span) 
         if m.get(next) != Some(&b'.') {
             let span = (from, end);
             return m.get(next) != Some(&b'?')
-                && (is_dropped(file, m, all, span) || reads_no_error(m, from) || stored_without_error(file, m, all, span));
+                && (is_dropped(file, m, all, span) || reads_no_error(file, m, from) || stored_without_error(file, m, all, span));
         }
         let call = skip_ws(m, next + 1);
         if is_one(call, ERROR_DROPPED) || is_one(call, ERROR_GIVEN) && ignored(call) {
@@ -564,8 +564,8 @@ fn leaves_error(file: &File, m: &[u8], all: &[Callable], (from, mut end): Span) 
 }
 
 /// Whether the closure `span`, which gets an error, gives another value and only shows the error, as in
-/// `|why| { app.show(why); "Busy" }`. A closure that names the error and stores something, returns early, also by any
-/// `?`, or names it in its value can give the error on.
+/// `|why| { app.show(why); "Busy" }`. A closure that assigns the error, gives it to one of the methods of [`KEEPING`] or
+/// the calls of [`KEEPING_CALLS`], returns early, also by any `?`, or names it in its value can give the error on.
 fn replaces_error(file: &File, m: &[u8], (from, to): Span) -> bool {
     let Some(pipe) = closure_pipe(m, from) else { return false };
     let first = skip_ws(m, pipe + 1);
@@ -591,10 +591,29 @@ fn replaces_error(file: &File, m: &[u8], (from, to): Span) -> bool {
     let block = m.get(from) == Some(&b'{') && matching(m, from) == to.checked_sub(1);
     let leaves = || m[from..to].contains(&b'?') || [&b"let"[..], b"return"].iter().any(|word| !words(m, word, from, to).is_empty());
     let stores = |at: usize| (statement_start(m, from, at)..statement_end(m, at)).any(|at| is_assignment(m, at));
-    block && !leaves() && !passes_error(m, &name, (from, to)) && {
+    // By place, because the name can be in a format string: `reasons.push(format!("{why}"))`.
+    let kept = |at: usize| {
+        calls_at(m, from, at).into_iter().any(|(call, name, method)| {
+            let keeps = if method { KEEPING } else { KEEPING_CALLS };
+            keeps.contains(&name.as_str()) && holds(m, call, at)
+        })
+    };
+    block && !leaves() && !passes_error(file, m, &name, (from, to)) && {
         let tail = block_tail_start(m, from + 1, to - 1);
-        uses.into_iter().all(|at| at < tail && !stores(at))
+        uses.into_iter().all(|at| at < tail && !stores(at) && !kept(at))
     }
+}
+
+/// The methods that keep an argument for later, as in `reason.replace(why)`.
+const KEEPING: &[&str] = &["extend", "get_or_insert", "insert", "insert_str", "push", "push_back", "push_str", "replace", "send", "set"];
+
+/// The functions and the macros that keep an argument for later, as in `mem::replace(&mut reason, why)`.
+const KEEPING_CALLS: &[&str] = &["replace", "write!", "writeln!"];
+
+/// Whether `at` is between the parentheses of the call whose name starts at `call`.
+fn holds(m: &[u8], call: usize, at: usize) -> bool {
+    let open = m[call..].iter().position(|&c| c == b'(').map(|open| call + open);
+    open.is_some_and(|open| open < at && matching(m, open).is_some_and(|close| at < close))
 }
 
 /// Whether the `Result` at `from..end` is the whole value of a `let` with one name, and each use of that local leaves the
@@ -630,13 +649,15 @@ fn is_dropped(file: &File, m: &[u8], all: &[Callable], (from, to): Span) -> bool
 }
 
 /// Whether the `let` or the `match` that reads the `Result` at `from` does not give its error on: `let _ =`,
-/// `if let Ok(row) =`, and an `if let Err(why) =` or a `match` that only shows `why`.
-fn reads_no_error(m: &[u8], from: usize) -> bool {
+/// `if let Ok(row) =`, and an `if let Err(why) =` or a `match` that neither makes an error of `why` nor refuses a dialog
+/// with it. A `why` that such code stores is not followed.
+fn reads_no_error(file: &File, m: &[u8], from: usize) -> bool {
     let before = m[..from].trim_ascii_end();
     if before.strip_suffix(b"match").is_some_and(|before| !before.last().is_some_and(|&c| is_ident(c))) {
         let Some((open, _)) = loop_body(m, from) else { return false };
         let mut arms = error_arms(m, open).peekable();
-        return arms.peek().is_some() && arms.all(|(name, body)| name == "_" || !(returns_name(m, &name, body) || passes_error(m, &name, body)));
+        return arms.peek().is_some()
+            && arms.all(|(name, body)| name == "_" || !(returns_name(m, &name, body) || passes_error(file, m, &name, body)));
     }
     let Some(equals) = before.strip_suffix(b"=").map(<[u8]>::len) else { return false };
     let block = enclosing_open(m, equals).map_or(0, |open| open + 1);
@@ -652,7 +673,7 @@ fn reads_no_error(m: &[u8], from: usize) -> bool {
         || text.strip_prefix("Err(").and_then(|text| text.strip_suffix(')')).is_some_and(|name| {
             plain_local(name)
                 && conditional_let(m, at)
-                && let_body(m, pattern).is_some_and(|(_, open, close)| !passes_error(m, name, (open + 1, close)))
+                && let_body(m, pattern).is_some_and(|(_, open, close)| !passes_error(file, m, name, (open + 1, close)))
         })
 }
 
@@ -681,9 +702,17 @@ fn returns_name(m: &[u8], name: &str, span: Span) -> bool {
     name != "_" && uncopied(&norm(value)) == name
 }
 
-/// Whether the body uses the bound error to make an error or give a reason to the app.
-fn passes_error(m: &[u8], name: &str, (from, to): Span) -> bool {
-    let uses_name = |at| arguments(m, at).into_iter().any(|(start, end)| !words(m, name.as_bytes(), start, end).is_empty());
+/// Whether the body uses the bound error to make an error or give a reason to the app, also inside a format string, as in
+/// `app.refusal(id, format!("Busy: {why}"))`.
+fn passes_error(file: &File, m: &[u8], name: &str, (from, to): Span) -> bool {
+    // `{why}` and `{why:?}`, and not the text `{{why}}`.
+    let captured = |at: usize| {
+        let braces = file.src[..at].iter().rev().take_while(|&&c| c == b'{').count();
+        braces % 2 == 1 && matches!(file.src.get(at + name.len()), Some(b'}' | b':'))
+    };
+    let named =
+        |start, end| !words(m, name.as_bytes(), start, end).is_empty() || words(file.src, name.as_bytes(), start, end).into_iter().any(captured);
+    let uses_name = |at| arguments(m, at).into_iter().any(|(start, end)| named(start, end));
     words(m, b"Err", from, to).into_iter().any(|at| !is_pattern(m, at) && uses_name(at))
         || words(m, b"refusal", from, to).into_iter().any(|at| m[..at].trim_ascii_end().ends_with(b".") && is_app(m, at) && uses_name(at))
 }
@@ -1022,6 +1051,8 @@ mod tests {
         let passed: [&str; _] = [
             "if let Err(why) = check(app) { return Err(why); } Ok(())",
             "if let Err(why) = check(app) { app.refusal(id, why); } Ok(())",
+            "if let Err(why) = check(app) { return Err(format!(\"Busy: {why}\")); } Ok(())",
+            "match check(app) { Err(why) => { app.refusal(id, format!(\"{why}\")); Ok(()) }, Ok(()) => Ok(()) }",
             "let Err(why) = check(app) else { return Ok(()) }; Err(why)",
             "match check(app) { Err(why) => Err(why), Ok(()) => Ok(()) }",
         ];
@@ -1112,6 +1143,18 @@ mod tests {
             ("|why| { if app.shows() { return why; } \"Busy\".to_owned() }", true),
             ("|why| { text = why; text.clone() }", true),
             ("|why| { app.refusal(id, why); \"Busy\".to_owned() }", true),
+            // The error in a format string.
+            ("|why| { app.refusal(id, format!(\"{why}\")); \"Busy\".to_owned() }", true),
+            ("|why| { app.refusal(id, format!(\"Busy: {why:?}\")); \"Busy\".to_owned() }", true),
+            ("|why| { app.refusal(id, format!(\"{{why}}\")); \"Busy\".to_owned() }", false),
+            ("|why| { app.show(format!(\"{why}\")); \"Busy\".to_owned() }", false),
+            // The error kept by a call.
+            ("|why| { reason.replace(why); reason.take().unwrap() }", true),
+            ("|why| { reasons.push(why.clone()); reasons.join(\" \") }", true),
+            ("|why| { reasons.push(format!(\"{why}\")); reasons.join(\" \") }", true),
+            ("|why| { std::mem::replace(&mut reason, why); reason.clone() }", true),
+            ("|why| { write!(text, \"{why}\").unwrap(); text.clone() }", true),
+            ("|why| { reasons.push(1); app.show(why); \"Busy\".to_owned() }", false),
         ] {
             let src = format!(
                 "fn open(app: &mut App) {{ open_held(app, dialog, |app, name| check(app).map_err({closure})); }}\nfn check(app: &App) -> Result<(), String> {{ Err(tl!(\"Busy\").into()) }}"

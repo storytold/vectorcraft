@@ -138,6 +138,80 @@ fn readonly_retry_views_a_pdf_only_when_its_save_asked_for_it() {
     }
 }
 
+/// A Save over the document's own file that asks for the viewer opens the PDF once, also when it goes on after the question
+/// about what the file loses and when it is written in the background.
+#[test]
+fn a_save_in_place_views_its_pdf_once() {
+    let view = json!({"viewAfterSaving": true});
+    let saves = [(json!({"options": view}), true), (view, true), (json!({}), false)];
+    for ((params, asked), (question, in_background)) in
+        saves.iter().flat_map(|save| [(false, false), (true, false), (false, true), (true, true)].map(|way| (save, way)))
+    {
+        let (mut app, files) = app("pdf", ErrorKind::ReadOnlyFilesystem);
+        // The location takes the write.
+        files.lock().unwrap().original.clear();
+        app.session.prefs.background_save = in_background;
+        let opened = Rc::new(RefCell::new(Vec::<String>::new()));
+        let seen = opened.clone();
+        app.services.open_file = Some(Box::new(move |path| {
+            seen.borrow_mut().push(path.to_owned());
+            Ok(())
+        }));
+        let st = app.session.doc_mut().unwrap();
+        st.save_options = json!({"viewAfterSaving": true}).as_object().unwrap().clone();
+        if question {
+            st.imported_from = Some("/locked/Poster.pdf".into());
+            st.import_losses = vec!["hidden type".into()];
+        }
+        let picker = scripted(&mut app);
+        app.run("file.save", params.clone()).unwrap();
+        let case = format!("{params}, question: {question}, in the background: {in_background}");
+        assert_eq!(confirm::open_question(&app).is_some(), question, "{case}");
+        if question {
+            let id = picks::open_dialogs(&app).pop().expect("the question is open").id;
+            picks::answer_dialog(&mut app, id, &[], true);
+        }
+        poll(&mut app);
+        background::wait_all(&mut app);
+        assert_eq!(files.lock().unwrap().attempts, ["/locked/Poster.pdf"], "{case}");
+        assert_eq!(picker.requests().len(), 0, "{case}");
+        let viewed = std::path::absolute("/locked/Poster.pdf").unwrap().to_string_lossy().into_owned();
+        assert_eq!(*opened.borrow(), if *asked { vec![viewed] } else { vec![] }, "{case}");
+    }
+}
+
+/// The file picked after a location refused a plain Save has the options that the Save had, also when another save changes
+/// the ones that the document remembers while the picker is open. It opens no viewer.
+#[test]
+fn readonly_retry_keeps_the_options_of_its_save() {
+    for before in [json!({"viewAfterSaving": true, "compatibility": "1.4"}), json!({"compatibility": "1.4"}), json!({})] {
+        let (mut app, files) = app("pdf", ErrorKind::ReadOnlyFilesystem);
+        let opened = Rc::new(RefCell::new(Vec::<String>::new()));
+        let seen = opened.clone();
+        app.services.open_file = Some(Box::new(move |path| {
+            seen.borrow_mut().push(path.to_owned());
+            Ok(())
+        }));
+        app.session.doc_mut().unwrap().save_options = before.as_object().unwrap().clone();
+        let picker = scripted(&mut app);
+        app.run("file.save", json!({})).unwrap();
+        background::wait_all(&mut app);
+        assert_eq!(picker.requests().len(), 1, "{before}");
+        // What a save with other options leaves with the document.
+        app.session.doc_mut().unwrap().save_options = json!({"compatibility": "1.6", "thumbnails": true}).as_object().unwrap().clone();
+        picker.answer_saved("/elsewhere/Poster.pdf", None);
+        poll(&mut app);
+        background::wait_all(&mut app);
+        assert_eq!(files.lock().unwrap().attempts, ["/locked/Poster.pdf", "/elsewhere/Poster.pdf"], "{before}");
+        let (path, dirty, format, options) = state(&app);
+        assert_eq!((path.as_deref(), dirty, format), (Some("/elsewhere/Poster.pdf"), false, "pdf"), "{before}");
+        for key in ["compatibility", "thumbnails", "viewAfterSaving"] {
+            assert_eq!(options.get(key), before.get(key), "{key} of {before}");
+        }
+        assert_eq!(*opened.borrow(), [""; 0], "{before}");
+    }
+}
+
 /// A Save whose compression the document is not to remember keeps to that after its own location refused it. A PDF picked
 /// there has no compression to remember: it asks for its own options and leaves the document as it was. Both hold also when
 /// the first name picked is the one of another open document, which is a PDF.

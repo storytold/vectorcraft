@@ -934,23 +934,24 @@ fn add_fonts(app: &mut VectorcraftApp, chosen: &[Value]) -> Result<Value, String
         return Err("choose the font files to add".into());
     }
     let r = app.run("text.addFontFiles", json!({ "files": chosen }))?;
-    if let Some(status) = add_fonts_status(&r) {
-        app.status(status);
+    if let Some(sentences) = add_fonts_status(&r) {
+        app.status_with_sentences(sentences);
     }
     Ok(r)
 }
 
-/// Leave the warning that `app.run` reported visible, including it in the status when files were skipped.
-fn add_fonts_status(r: &Value) -> Option<String> {
+/// The sentences that the status bar shows for the reply `r`, in English. Returns `None` to leave the warning that
+/// `app.run` reported visible. When files were skipped, that warning is the first sentence.
+fn add_fonts_status(r: &Value) -> Option<Vec<String>> {
     let warning = r["warning"].as_str().filter(|w| !w.is_empty());
     let len = |k: &str| r[k].as_array().map_or(0, Vec::len);
     let n = len("copied") + len("kept");
     let folder = r["folder"].as_str().unwrap_or_default();
     match r["skipped"].as_array().and_then(|s| s.first()) {
         None if warning.is_some() => None,
-        None => Some(
-            crate::i18n::msg_n(n as u64, "{n} font file is now in {folder}", "{n} font files are now in {folder}", &[("folder", folder)]).to_string(),
-        ),
+        None => {
+            Some(vec![crate::i18n::msg_n(n as u64, "{n} font file is now in {folder}", "{n} font files are now in {folder}", &[("folder", folder)])])
+        }
         Some(first) => {
             let failed = len("skipped");
             let file =
@@ -962,10 +963,7 @@ fn add_fonts_status(r: &Value) -> Option<String> {
                 "{n} font files are now in {folder}; {failed} couldn't be added: {reason}",
                 &[("failed", &failed.to_string()), ("folder", folder), ("reason", &reason)],
             );
-            Some(match warning {
-                Some(w) => format!("{} {status}", crate::i18n::message(crate::i18n::current(), w)),
-                None => status.to_string(),
-            })
+            Some(warning.map(str::to_owned).into_iter().chain([status]).collect())
         }
     }
 }
@@ -982,12 +980,12 @@ fn add_fonts_status_preserves_the_warning_and_skipped_file_details() {
     assert!(add_fonts_status(&result).is_none(), "keep the status already set by app.run");
 
     result["skipped"] = json!([{"file": "B.ttf", "reason": "not a file"}]);
-    let status = add_fonts_status(&result).unwrap();
-    let translated = crate::i18n::message(crate::i18n::current(), warning);
-    assert_eq!(status.matches(&*translated).count(), 1);
-    assert!(status.contains("B.ttf: not a file"));
+    // Both stay in English in every language: the status bar translates each one by itself.
+    let skipped = "1 font file is now in Fonts; 1 couldn't be added: B.ttf: not a file";
+    let sentences = crate::i18n::in_language(crate::i18n::tests::lang("ru"), || add_fonts_status(&result));
+    assert_eq!(sentences, Some(vec![warning.to_string(), skipped.to_string()]));
     result["warning"] = Value::Null;
-    assert!(add_fonts_status(&result).unwrap().contains("B.ttf: not a file"));
+    assert_eq!(add_fonts_status(&result), Some(vec![skipped.to_string()]));
 }
 
 #[cfg(test)]
