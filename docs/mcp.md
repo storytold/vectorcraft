@@ -34572,7 +34572,10 @@ edit is refused, even if other components have center paths; lower the minimum b
 does not guarantee preservation of every sub-tolerance feature in a self-intersecting contour, and a notch or spike
 narrower than one mask cell (half the tolerance) can pass between the sample points and be left out. Unsupported input,
 cancellation and budget failures leave the artwork unchanged. Raise tolerance for a coarser approximation when a work
-limit is exceeded. This is an approximation; the stroked paths do not exactly reconstruct arbitrary filled outlines.
+limit is exceeded. Skeleton nodes are the junctions and line ends, counted together before short branches are pruned,
+so a longer minimum branch length does not bring a shape under the limits on nodes and branches. The error for too many
+junctions and line ends, branches or fitted anchors names that limit; raise tolerance or split the shape into parts.
+This is an approximation; the stroked paths do not exactly reconstruct arbitrary filled outlines.
 
 In the desktop app, Object › Plug-ins › Path Precision Tools › Centerline… opens the command's dialog. The dialog
 offers Preview; Cancel restores the opening artwork, and OK commits one undo step. The desktop app traces the preview
