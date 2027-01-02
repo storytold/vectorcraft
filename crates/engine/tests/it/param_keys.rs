@@ -335,6 +335,41 @@ fn a_shadow_or_glow_mode_that_is_no_blend_mode_is_refused() {
     }
 }
 
+/// `effect.apply` and `appearance.addEffect` read a null `effect` as left out: `id` then names the effect, and the
+/// selected object gets it, in a new call and in a saved step. An `effect` that is not a string is refused and changes
+/// nothing.
+#[test]
+fn a_null_effect_leaves_the_name_of_the_effect_to_id() {
+    for cmd in ["effect.apply", "appearance.addEffect"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+        let effects = |s: &Session| {
+            let doc = &s.active().unwrap().doc;
+            doc.layers[0].children().unwrap()[0].appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>()
+        };
+        let steps = s.active().unwrap().history.undo.len();
+        let wrong = json!({"effect": 5, "id": "stylize.dropShadow"});
+        // The batch stops before its first step adds a second object.
+        let circle = json!({"command": "shape.ellipse", "params": {"x": 80, "y": 10, "width": 20, "height": 20}});
+        let batch = json!({"commands": [circle, {"command": cmd, "params": wrong}]});
+        for (id, params) in [(cmd, &wrong), ("command.batch", &batch)] {
+            for e in [s.check_params(id, params).unwrap_err(), s.execute(id, params).unwrap_err()] {
+                assert!(e.to_string().contains("`effect` must be a string"), "{id}: {e}");
+            }
+        }
+        assert_eq!(s.active().unwrap().doc.layers[0].children().unwrap().len(), 1, "{cmd}");
+        assert_eq!((effects(&s), s.active().unwrap().history.undo.len()), (vec![], steps), "{cmd}");
+
+        let params = json!({"effect": null, "id": "stylize.dropShadow"});
+        s.execute(cmd, &params).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        assert_eq!(effects(&s), ["stylize.dropShadow"], "{cmd}");
+        s.replay(cmd, &params).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        assert_eq!(effects(&s), ["stylize.dropShadow"; 2], "{cmd}");
+        assert_eq!(s.active().unwrap().history.undo.len(), steps + 2, "{cmd}");
+    }
+}
+
 /// What a command adds to its own journal entry passes the check, so a recorded journal can be
 /// sent back through the control channel or MCP.
 #[test]

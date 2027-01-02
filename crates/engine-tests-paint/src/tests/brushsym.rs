@@ -513,6 +513,166 @@ fn new_brushes_from_params_and_selection() {
     assert!(s.execute("brush.new", &json!({"type": "nope"})).is_err());
 }
 
+/// The `params` of a brush take the fields of its type, in `colorization` and an Art brush's `scale` too, and an
+/// unknown one changes nothing. What `brush.get` gives can be given back. A saved step with an unknown field plays.
+#[test]
+fn an_unknown_field_of_a_brush_is_refused() {
+    let mut s = session();
+    let l = line(&mut s);
+    s.execute("brush.apply", &json!({"name": "Arrow", "ids": [l.0]})).unwrap();
+    let state = |s: &Session| (s.doc().unwrap().doc.clone(), undo_steps(s));
+    let before = state(&s);
+    let calligraphic = json!({"type": "calligraphic", "name": "Nib", "params": {"size": 8, "sizee": 9}});
+    for (command, call, why) in [
+        ("brush.new", calligraphic.clone(), "unknown parameter `params.sizee`; did you mean `params.size`?"),
+        ("brush.new", json!({"type": "calligraphic", "params": {"spacing": 9}}), "the params of a calligraphic brush are: angle, roundness, size"),
+        ("brush.new", json!({"type": "pattern", "params": {"side_tile": "none"}}), "`params.side_tile`"),
+        ("brush.options", json!({"name": "Arrow", "params": {"widht": 50}}), "unknown parameter `params.widht`; did you mean `params.width`?"),
+        (
+            "brush.options",
+            json!({"name": "Arrow", "params": {"colorization": {"method": "tints", "kye": "#ff0000"}}}),
+            "unknown parameter `params.colorization.kye`; did you mean `params.colorization.key`?",
+        ),
+        (
+            "brush.options",
+            json!({"name": "Arrow", "params": {"scale": {"mode": "betweenGuides", "start": 0.1, "ende": 0.9}}}),
+            "unknown parameter `params.scale.ende`; did you mean `params.scale.end`?",
+        ),
+        ("brush.options", json!({"name": "Arrow", "params": {"side_tile": "original"}}), "`params.side_tile`"),
+        (
+            "brush.objectOptions",
+            json!({"ids": [l.0], "params": {"colorization": {"method": "tints", "kye": "#ff0000"}}}),
+            "unknown parameter `params.colorization.kye`; did you mean `params.colorization.key`?",
+        ),
+    ] {
+        let e = s.execute(command, &call).unwrap_err();
+        assert!(matches!(e, EngineError::BadParams { .. }), "{command} {call}: {e}");
+        assert!(e.to_string().contains(why), "{command} {call}: {e}");
+        assert_eq!(state(&s), before, "{command} {call}");
+    }
+    for name in ["3 pt. Round", "Arrow", "Dots", "Chain", "Bristle Round"] {
+        let def = s.execute("brush.get", &json!({ "name": name })).unwrap();
+        s.execute("brush.options", &json!({"name": name, "params": def})).unwrap_or_else(|e| panic!("{name}: {e}"));
+        s.execute("brush.new", &json!({"type": def["type"], "name": format!("{name} copy"), "params": def}))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    s.execute("brush.options", &json!({"name": "Chain", "params": {"side_tile": "original"}})).unwrap();
+
+    s.replay("brush.new", &calligraphic).unwrap();
+    assert_eq!(s.execute("brush.get", &json!({"name": "Nib"})).unwrap()["size"], json!(8.0));
+    s.replay("brush.options", &json!({"name": "Nib", "params": {"size": 7, "sizee": 9}})).unwrap();
+    assert_eq!(s.execute("brush.get", &json!({"name": "Nib"})).unwrap()["size"], json!(7.0));
+}
+
+/// Params of a brush that the command cannot apply are refused, and the error names the parameter to use: a name that is
+/// not the brush's, another type and a value that is not an object. Nothing changes. A saved step with one of them plays
+/// without it.
+#[test]
+fn params_of_a_brush_that_have_no_effect_are_refused() {
+    let mut s = session();
+    let state = |s: &Session| (s.doc().unwrap().doc.clone(), undo_steps(s));
+    let before = state(&s);
+    for (command, call, why) in [
+        ("brush.options", json!({"name": "Arrow", "params": {"name": "Dart"}}), "`params.name` does not set the name of a brush; use `newName`"),
+        (
+            "brush.options",
+            json!({"name": "Arrow", "newName": "Dart", "params": {"name": "Spear"}}),
+            "`params.name` does not set the name of a brush; use `newName`",
+        ),
+        (
+            "brush.options",
+            json!({"name": "Arrow", "newName": " ", "params": {"name": "", "width": 70}}),
+            "`params.name` does not set the name of a brush; use `newName`",
+        ),
+        ("brush.options", json!({"name": "Arrow", "params": {"type": "scatter"}}), "`params.type` is \"scatter\", but the type of the brush is art"),
+        ("brush.options", json!({"name": "Arrow", "params": [50]}), "`params` must be an object"),
+        (
+            "brush.new",
+            json!({"type": "calligraphic", "params": {"name": "Nib", "size": 8}}),
+            "`params.name` does not set the name of a brush; use `name`",
+        ),
+        ("brush.new", json!({"type": "calligraphic", "name": "Nib", "params": {"type": "bristle"}}), "`params.type` is \"bristle\""),
+        ("brush.new", json!({"type": "calligraphic", "name": "Nib", "params": "size"}), "`params` must be an object"),
+    ] {
+        let e = s.execute(command, &call).unwrap_err();
+        assert!(matches!(e, EngineError::BadParams { .. }), "{command} {call}: {e}");
+        assert!(e.to_string().contains(why), "{command} {call}: {e}");
+        assert_eq!(state(&s), before, "{command} {call}");
+    }
+    let named = |s: &mut Session, name: &str| s.execute("brush.get", &json!({ "name": name }));
+    s.replay("brush.options", &json!({"name": "Arrow", "params": {"name": "Dart", "type": "scatter", "width": 60}})).unwrap();
+    let arrow = named(&mut s, "Arrow").unwrap();
+    assert_eq!((&arrow["width"], &arrow["type"]), (&json!(60.0), &json!("art")));
+    named(&mut s, "Dart").unwrap_err();
+    // The new name may stand in both places, with white space around one of them, and a null is a value left out.
+    s.execute("brush.options", &json!({"name": "Arrow", "newName": " Dart ", "params": {"name": "Dart", "type": null, "width": 70}})).unwrap();
+    assert_eq!(named(&mut s, "Dart").unwrap()["width"], json!(70.0));
+}
+
+/// The art, frame, swatch and source of a pattern tile are refused beside another choice for that tile, and the error
+/// names both fields. Nothing changes. A saved step plays with the choice. A field that says the same as the choice is
+/// accepted, with whole numbers in place of floats too.
+#[test]
+fn fields_of_a_pattern_tile_beside_another_choice_for_it_are_refused() {
+    let mut s = session();
+    let r = rect(&mut s, 10.0, 20.0, 40.0, 8.0);
+    let art = art_json(&mut s, r);
+    s.edit("Pattern", |d, _| {
+        let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)), vectorcraft_doc::Appearance::default_art());
+        d.patterns.push(vectorcraft_doc::PatternDef {
+            tile: Rect::new(0.0, 0.0, 10.0, 4.0),
+            ..vectorcraft_doc::PatternDef::new("Wide", vec![std::sync::Arc::new(art)])
+        });
+        Ok(())
+    })
+    .unwrap();
+    // Chain has art for both corners and no source. Diamonds has no corner art, and here a source for both corners.
+    s.execute("brush.options", &json!({"name": "Diamonds", "params": {"outer_source": "autoBetween", "inner_source": "autoBetween"}})).unwrap();
+    let state = |s: &Session| (s.doc().unwrap().doc.clone(), undo_steps(s));
+    let before = state(&s);
+    let frame = json!({"x0": 1, "y0": 0, "x1": 10, "y1": 4});
+    for (brush, tile, choice, field, value) in [
+        ("Chain", "side_tile", "original", "side", art),
+        ("Chain", "side_tile", "original", "side_frame", frame.clone()),
+        ("Chain", "side_tile", "Wide", "side_frame", frame),
+        ("Chain", "side_tile", "original", "side_swatch", json!("Wide")),
+        ("Chain", "outer_corner_tile", "original", "outer_source", json!("none")),
+        ("Chain", "inner_corner_tile", "original", "inner_source", json!("none")),
+        ("Chain", "outer_corner_tile", "Wide", "outer_source", json!("none")),
+        ("Chain", "inner_corner_tile", "autoSliced", "inner_source", json!("none")),
+        ("Diamonds", "outer_corner_tile", "original", "outer_source", json!("autoSliced")),
+        ("Diamonds", "inner_corner_tile", "original", "inner_source", json!("autoSliced")),
+        ("Diamonds", "inner_corner_tile", "original", "inner_source", Value::Null),
+    ] {
+        let call = json!({"name": brush, "params": {(tile): choice, (field): value}});
+        let e = s.execute("brush.options", &call).unwrap_err();
+        assert!(matches!(e, EngineError::BadParams { .. }), "{call}: {e}");
+        assert!(e.to_string().contains(&format!("`params.{field}` has no effect beside `params.{tile}`")), "{call}: {e}");
+        assert_eq!(state(&s), before, "{call}");
+    }
+    // The object form of a choice takes `pattern` only.
+    for tile in ["side_tile", "outer_corner_tile", "inner_corner_tile", "start_tile", "end_tile"] {
+        let call = json!({"name": "Chain", "params": {(tile): {"pattern": "Wide", "patern": "Dots"}}});
+        let e = s.execute("brush.options", &call).unwrap_err();
+        assert!(e.to_string().contains(&format!("unknown parameter `params.{tile}.patern`; did you mean `params.{tile}.pattern`?")), "{call}: {e}");
+        assert_eq!(state(&s), before, "{call}");
+    }
+    let chain = s.execute("brush.get", &json!({"name": "Chain"})).unwrap();
+    s.replay("brush.options", &json!({"name": "Chain", "params": {"outer_corner_tile": "original", "outer_source": "none"}})).unwrap();
+    assert_eq!(s.execute("brush.get", &json!({"name": "Chain"})).unwrap()["outer_corner"], chain["outer_corner"]);
+
+    let same = json!({"side_tile": "Wide", "side_frame": {"x0": 0, "y0": 0, "x1": 10, "y1": 4}, "side_swatch": "Wide",
+        "outer_corner_tile": "original", "outer_source": "autoBetween", "inner_corner_tile": "autoSliced", "inner_source": "autoSliced"});
+    s.execute("brush.options", &json!({"name": "Diamonds", "params": same})).unwrap();
+    let saved = s.execute("brush.get", &json!({"name": "Diamonds"})).unwrap();
+    assert_eq!([&saved["side_swatch"], &saved["outer_source"], &saved["inner_source"]], ["Wide", "autoBetween", "autoSliced"]);
+    assert_eq!(saved["side_frame"], json!(Rect::new(0.0, 0.0, 10.0, 4.0)));
+
+    // A saved step with another key in the object form of a choice takes the pattern.
+    s.replay("brush.options", &json!({"name": "Chain", "params": {"side_tile": {"pattern": "Wide", "patern": "Dots"}}})).unwrap();
+    assert_eq!(s.execute("brush.get", &json!({"name": "Chain"})).unwrap()["side_swatch"], "Wide");
+}
+
 /// Expanding a brush stroke whose art stops at the limit of a stroke says so, and expanding one that is
 /// made whole does not.
 #[test]

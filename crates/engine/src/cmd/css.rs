@@ -11,7 +11,7 @@ use super::fileio::{
     Note, ObjectCrops, OutputCrops, check_files_not_lossy_overwrite, check_replaceable, default_name, encode_with_notes_and_base, lossy_source,
     note_texts, write_export_file,
 };
-use super::{CommandSpec, Result, Session, bad, cmd, has_doc, named_ids, switch_or, targets};
+use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, targets};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -24,13 +24,13 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             selection
         ),
-        cmd!(query "css.generate", "Generate CSS", [], None, "{…options as css.selection} css.selection of every object in the document; ids and id are not used, and a malformed one is an error", has_doc, generate),
+        cmd!(query "css.generate", "Generate CSS", [], None, "{…options as css.selection} css.selection of every object in the document; ids and id are not used, and a malformed one, or one that names no object, is an error", has_doc, generate),
         cmd!(
             "css.export",
             "Export CSS",
             [],
             None,
-            "{path?: string, scope?: selection|all (default selection when left out; ids? picks the objects), …options as css.selection, id?: object id (default: the selection), acknowledgeLoss?: bool (write over the file the document was read from although reading it left things out; without it nothing is written)} a path or scope given as anything but a string, null included, is an error, and so is a malformed ids or id with scope all, which does not use them; write the CSS (css.selection, or css.generate for all; with rasterize, an object that holds no art gets no rule, and is an error when nothing else has one; a path without a fill or stroke, also as a clipping path, keeps its rule) to path and, with rasterize, each picture its rules refer to next to it (PNG of what the object draws, with the clips, masks and effects of the groups and layers that hold it, 1 px per point) → {path, bytes, rules: n, images: [path…], warnings}; no path → {data: the CSS, name: <document>.css, rules, images: [{name, dataBase64}], warnings}; warnings are css.selection's and the pictures' as document.export gives them (an image that couldn't be decoded, type in the fallback font or that doesn't fit its frame), each once",
+            "{path?: string, scope?: selection|all (default selection when left out; ids? picks the objects), …options as css.selection, id?: object id (default: the selection), acknowledgeLoss?: bool (write over the file the document was read from although reading it left things out; without it nothing is written)} a path or scope given as anything but a string, null included, is an error, and so is an ids or id that is malformed or names no object, also with scope all, which does not use them; write the CSS (css.selection, or css.generate for all; with rasterize, an object that holds no art gets no rule, and is an error when nothing else has one; a path without a fill or stroke, also as a clipping path, keeps its rule) to path and, with rasterize, each picture its rules refer to next to it (PNG of what the object draws, with the clips, masks and effects of the groups and layers that hold it, 1 px per point) → {path, bytes, rules: n, images: [path…], warnings}; no path → {data: the CSS, name: <document>.css, rules, images: [{name, dataBase64}], warnings}; warnings are css.selection's and the pictures' as document.export gives them (an image that couldn't be decoded, type in the fallback font or that doesn't fit its frame), each once",
             has_doc,
             export
         ),
@@ -117,14 +117,8 @@ fn selection(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(result(&sheet(s, p, ids, "css.selection")?.0))
 }
 
-/// Checks the form of the `ids` or `id` that `p` gives a command that exports every object and does
-/// not use them: a malformed one is an error, as it is for the selection.
-fn unused_ids(p: &Value) -> Result<()> {
-    named_ids(p).map(|_| ())
-}
-
+/// Every object. [`Session::execute`] checks the `ids` or `id` of `p`, which this does not use.
 fn generate(s: &mut Session, p: &Value) -> Result<Value> {
-    unused_ids(p)?;
     let ids = everything(s)?;
     Ok(result(&sheet(s, p, ids, "css.generate")?.0))
 }
@@ -143,10 +137,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     switch_or(p, "acknowledgeLoss", false, C)?;
     let ids = match scope.unwrap_or("selection") {
         "selection" => targets(s, p)?,
-        "all" => {
-            unused_ids(p)?;
-            everything(s)?
-        }
+        "all" => everything(s)?,
         other => return Err(bad(C, format!("scope must be selection or all (got {other})"))),
     };
     let (mut sheet, output) = sheet(s, p, ids, C)?;

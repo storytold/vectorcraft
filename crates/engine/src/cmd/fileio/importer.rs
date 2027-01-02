@@ -404,13 +404,15 @@ type Read = (&'static Format, Document, Vec<NodeId>, Vec<import::OutArtboard>, V
 /// The file `name` (`file`) read by importer `plugin` for `mode` with command `cmd`'s params
 /// `p` (`params`: the importer's own parameters) → the importer's format, a new document holding its
 /// objects (on its first layer, or in the layers the importer returned), their ids, the artboards
-/// the importer returned, and its warnings.
+/// the importer returned, and its warnings. A parameter that the importer does not declare is refused before it runs,
+/// except in a saved step that plays ([`crate::cmd::params::check_plugin_params`]).
 fn read(name: &str, file: FileSource<'_>, path: Option<&str>, plugin: &Plugin, p: &Value, cmd: &str, mode: Mode) -> Result<Read> {
     let m = plugin.manifest();
     let format = format(&export::format_id(&m.id)).filter(|f| f.read).ok_or_else(|| err(vectorcraft_plugins::Error::NotFound(m.id.clone())))?;
     let (ext, stem) = (extension(name), file_stem(name));
     let source = import::Source { extension: &ext, name: &stem };
     let params = p.get("params").cloned().unwrap_or(Value::Null);
+    crate::cmd::params::check_plugin_params(cmd, "params.", &m.params, &params, &[])?;
     let imported = import::run_file(plugin, file, &params, source, mode);
     // What the importer made of a file that changed meanwhile may mix two versions of it.
     file.finish()?;

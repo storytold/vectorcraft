@@ -70,8 +70,8 @@ fn guides_follow_the_objects_a_paste_centers_on_a_point() {
     }
 }
 
-/// Guides pasted with an object have to fit within the largest coordinate too. When the object has room around the point
-/// and its guide does not, both go to the nearest place where they fit, as far apart as they were, and the reply has a
+/// Guides that a saved step pastes with an object have to fit within the largest coordinate too. When the object has room
+/// around the point and its guide does not, both go to the nearest place where they fit, as far apart as they were, and the reply has a
 /// warning. An object as wide as the canvas and a guide on its edge go to the one place where they fit.
 #[test]
 fn a_paste_at_a_point_keeps_its_guides_within_the_largest_coordinate() {
@@ -87,7 +87,7 @@ fn a_paste_at_a_point_keeps_its_guides_within_the_largest_coordinate() {
         run(&mut s, "edit.copy", json!({}));
         run(&mut s, "file.new", json!({"width": 400, "height": 300}));
         let steps = s.doc().unwrap().history.undo.len();
-        let reply = run(&mut s, "edit.paste", json!({"center": [point, 150]}));
+        let reply = s.replay("edit.paste", &json!({"center": [point, 150]})).unwrap();
         assert_eq!(reply["warnings"], json!([PASTE_NOT_CENTERED]), "{width} pt wide");
         let st = s.doc().unwrap();
         let center = st.doc.bounds_of(&[NodeId(reply["ids"][0].as_u64().unwrap())], false).unwrap().center();

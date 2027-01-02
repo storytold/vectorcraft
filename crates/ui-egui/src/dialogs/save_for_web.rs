@@ -227,6 +227,9 @@ fn settings_of(matte: Option<&str>, options: &SaveForWebOptions, table: &Value, 
         o.insert("width".into(), json!(size.map(|s| s.width)));
         o.insert("height".into(), json!(size.map(|s| s.height)));
         o.insert("percent".into(), if size.is_some() { Value::Null } else { json!(options.percent) });
+        // The commands refuse the fields that only the dialog has.
+        let engine = WebSettings::default().to_json();
+        o.retain(|key, _| engine.get(key.as_str()).is_some());
         if let Some(p) = path {
             o.insert("path".into(), json!(p));
         }

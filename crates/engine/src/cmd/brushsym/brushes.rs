@@ -4,10 +4,11 @@ use super::{
     owns_members_appearance, roots, selection_art, set_unknown, str_param, switch_or,
 };
 use crate::cmd::newart::NewArt;
+use crate::cmd::params::check_option_keys;
 use crate::cmd::textwrap_results::{fit_made_wraps, note_dropped, pieces_keep, set_wrap_alone, warn_dropped, with_dropped};
 use crate::cmd::{is_reading_saved_step, stored_color_value, trimmed_param};
 use vectorcraft_doc::ClippingPathAt;
-use vectorcraft_doc::text::wrap_outline_units;
+use vectorcraft_doc::text::{same_attr, wrap_outline_units};
 
 // ---------- brushes ----------
 
@@ -178,6 +179,79 @@ fn merge(base: &mut Value, patch: &Value) {
             }
         }
     }
+}
+
+/// The fields of `brush.options` that choose a Pattern brush's tiles, each with the definition field of the tile's art.
+const TILES: [(&str, &str); 5] = [
+    ("side_tile", "side"),
+    ("outer_corner_tile", "outer_corner"),
+    ("inner_corner_tile", "inner_corner"),
+    ("start_tile", "start"),
+    ("end_tile", "end"),
+];
+
+/// The parameter error of command `cmd` for a field of `params` that a brush of type `ty` does not take, in
+/// `colorization` and an Art brush's `scale` too. `more` names the fields that the command reads beside those of the
+/// definition. The `name` that `brush.get` gives passes here ([`check_name`]), and so does its `type` when it is `ty`.
+/// In a saved step every field passes.
+fn check_fields(cmd: &str, ty: &str, params: &Value, more: &[&str]) -> Result<()> {
+    if params.is_null() || is_reading_saved_step() {
+        return Ok(());
+    }
+    let Value::Object(given) = params else { return Err(bad(cmd, "`params` must be an object")) };
+    let mut keys = [brush::definition_keys(ty), more].concat();
+    let why = format!("the params of a {ty} brush are: {}", keys.join(", "));
+    keys.extend(["name", "type"]);
+    check_option_keys(cmd, "params.", given, &keys, &why, &field_trees())?;
+    match given.get("type").filter(|other| !other.is_null() && other.as_str() != Some(ty)) {
+        Some(other) => Err(bad(cmd, format!("`params.type` is {other}, but the type of the brush is {ty}, and a brush keeps its type"))),
+        None => Ok(()),
+    }
+}
+
+/// The parameter error of command `cmd` for a `name` in `params` that is none of `names`: `key` is the parameter that
+/// sets the name of the brush. White space around a name is left aside, as a brush takes its name without it. In a
+/// saved step every name passes.
+fn check_name(cmd: &str, params: &Value, names: &[&str], key: &str) -> Result<()> {
+    match params.get("name").filter(|name| !name.is_null() && !is_reading_saved_step()) {
+        Some(name) if !names.iter().any(|known| name.as_str().map(str::trim) == Some(known.trim())) => {
+            Err(bad(cmd, format!("`params.name` does not set the name of a brush; use `{key}`")))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The parameter error of command `cmd` for a field of `params` that sets the art, frame, swatch or source of a tile
+/// that `params` also chooses ([`TILES`]), when it differs from what the choice gives: the value in `made`, the changed
+/// definition, and for the source of a corner that stays `original` the one in `before`, the definition without the
+/// change. Numbers are compared by value (`2` and `2.0` are the same). In a saved step every field passes.
+fn check_tile_fields(cmd: &str, params: &Value, before: &Value, made: &Value) -> Result<()> {
+    if is_reading_saved_step() {
+        return Ok(());
+    }
+    for (tile, art) in TILES {
+        let Some(choice) = params.get(tile) else { continue };
+        for field in [art.to_string(), format!("{art}_frame"), format!("{art}_swatch"), art.replace("_corner", "_source")] {
+            let kept = field.ends_with("_source") && choice == "original";
+            let chosen = if kept { &before[&field] } else { &made[&field] };
+            if params.get(&field).is_some_and(|value| !same_attr(&field, Some(value), Some(chosen))) {
+                return Err(bad(cmd, format!("`params.{field}` has no effect beside `params.{tile}`; give one of them")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The brush fields that are objects, key by key, and the object form of a tile choice ([`TILES`]).
+fn field_trees() -> Value {
+    let mut trees = json!({
+        "colorization": {"method": null, "key": null},
+        "scale": {"mode": null, "start": null, "end": null},
+    });
+    for (tile, _) in TILES {
+        trees[tile] = json!({"pattern": null});
+    }
+    trees
 }
 
 /// The brush fields `params` with the key color of their `colorization` read as the Brush Options dialog
@@ -411,6 +485,9 @@ pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut v = json!({"name": name, "type": ty});
     if let Some(params) = p.get("params") {
+        check_fields(C, ty, params, &[])?;
+        // A definition that `brush.get` gave has the name of its own brush, and `name` names the new one.
+        given.map_or_else(|| check_name(C, params, &[], "name"), |_| Ok(()))?;
         merge(&mut v, &with_key_color(params, C)?);
         v["name"] = json!(name);
         v["type"] = json!(ty);
@@ -693,18 +770,15 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
     let mut v = serde_json::to_value(&lib[i]).unwrap_or_default();
     if let Some(params) = p.get("params") {
         let original = v.clone();
+        let ty = lib[i].kind.type_id();
+        let tile_fields = if ty == "pattern" { TILES.map(|(tile, _)| tile).to_vec() } else { vec![] };
+        check_fields(C, ty, params, &tile_fields)?;
+        check_name(C, params, &[name.as_str(), trimmed_param(p, "newName", C)?.unwrap_or(&name)], "newName")?;
         merge(&mut v, &with_key_color(params, C)?);
-        if lib[i].kind.type_id() == "pattern" {
-            let tiles = [
-                ("side_tile", "side"),
-                ("outer_corner_tile", "outer_corner"),
-                ("inner_corner_tile", "inner_corner"),
-                ("start_tile", "start"),
-                ("end_tile", "end"),
-            ];
+        if ty == "pattern" {
             // Resolve all Original choices against the brush before any tile can clear the art
             // another corner borrows. Keep the matching frame with each copied tile.
-            let originals: Vec<_> = tiles
+            let originals: Vec<_> = TILES
                 .iter()
                 .map(|(_, art)| {
                     let from = if art.ends_with("corner")
@@ -718,7 +792,7 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
                     (original.get(from).cloned().unwrap_or(Value::Null), original.get(format!("{from}_frame")).cloned().unwrap_or(Value::Null))
                 })
                 .collect();
-            for ((tile, art), (original_art, original_frame)) in tiles.into_iter().zip(originals) {
+            for ((tile, art), (original_art, original_frame)) in TILES.into_iter().zip(originals) {
                 let frame = format!("{art}_frame");
                 let swatch = format!("{art}_swatch");
                 let Some(choice) = params.get(tile) else {
@@ -762,6 +836,7 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
             }
+            check_tile_fields(C, params, &original, &v)?;
         }
     }
     let new_name = trimmed_param(p, "newName", C)?.filter(|n| *n != name).map(str::to_string);
@@ -833,6 +908,10 @@ pub(super) fn brush_object_options(s: &mut Session, p: &Value) -> Result<Value> 
         return Err(bad(C, "a bristle brush has no options of its own on a path"));
     }
     first.kind.check_stroke_options_set(&params).map_err(|e| bad(C, e))?;
+    if !is_reading_saved_step() {
+        // The names of the fields are checked above, so this finds a key inside `colorization`.
+        check_option_keys(C, "params.", &params, first.kind.stroke_option_keys(), "", &field_trees())?;
+    }
     let takes_profile = first.kind.takes_width_profile();
     if profile_source.is_some() && !takes_profile {
         return Err(bad(C, "this brush does not take width profiles"));
@@ -1082,6 +1161,7 @@ pub(super) fn brush_place_art(s: &mut Session, p: &Value) -> Result<Value> {
     let densities = b.art().into_iter().flat_map(|art| d.set_densities_for_brush(art)).collect();
     let parent = s.doc()?.target_parent()?;
     let tiles = matches!(b.kind, BrushKind::Pattern(_));
+    let given_xy = crate::cmd::object::gives_xy(p);
     let id = s.edit("Place Brush Art", |d, sel| {
         // The copied symbol sets take the densities of those in the brush.
         let copy = |d: &mut Document, art: &Node| {
@@ -1102,6 +1182,7 @@ pub(super) fn brush_place_art(s: &mut Session, p: &Value) -> Result<Value> {
         let id = art.id;
         d.insert(parent, usize::MAX, art)?;
         crate::cmd::intertwine::check_placed(d, &[id], C)?;
+        crate::cmd::object::ensure_placed_on_drawing_area(d, given_xy.then_some(id).as_slice())?;
         sel.set([id]);
         Ok(id)
     })?;

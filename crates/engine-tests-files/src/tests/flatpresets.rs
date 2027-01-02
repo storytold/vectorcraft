@@ -71,6 +71,35 @@ fn saved_presets_are_made_changed_renamed_and_used() {
 }
 
 #[test]
+fn flattener_commands_check_nested_options() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    let id = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50}))["id"].clone();
+    run(&mut s, "transparency.set", json!({"ids": [id], "opacity": 50}));
+
+    for (command, mut params) in
+        [("flattener.presets.save", json!({"name": "Press"})), ("flattener.preview", json!({})), ("object.flattenTransparency", json!({"ids": [id]}))]
+    {
+        params["options"] = json!({"balanc": 40});
+        let err = s.execute(command, &params).unwrap_err().to_string();
+        assert!(err.contains("unknown parameter `options.balanc`; did you mean `options.balance`?"), "{command}: {err}");
+
+        params["options"] = json!({"preset": "high"});
+        let err = s.execute(command, &params).unwrap_err().to_string();
+        assert!(err.contains("unknown parameter `options.preset`"), "{command}: {err}");
+
+        params["options"] = json!(5);
+        let err = s.execute(command, &params).unwrap_err().to_string();
+        assert!(err.contains("`options` must be an object"), "{command}: {err}");
+
+        params["options"] = json!({"balance": 40});
+        let r = run(&mut s, command, params);
+        assert_eq!(r["options"]["balance"].as_f64(), Some(40.0), "{command}: {r}");
+    }
+    assert_eq!(s.flatten_options(&json!({"preset": "Press"})).unwrap().balance, 40.0);
+}
+
+#[test]
 fn presets_round_trip_through_export_and_import() {
     let mut s = Session::new();
     assert!(s.execute("flattener.presets.export", &json!({})).is_err(), "nothing saved to export");

@@ -1587,7 +1587,7 @@ impl Session {
                 // The public preview field also accepts deferred commands without a queue flag.
                 // Applied direct commands are tracked separately and must never run twice.
                 .filter(|it| it.preview_queued || (it.preview_commands.is_empty() && Arc::ptr_eq(&it.doc, &d.doc)))
-                .and_then(|it| it.preview.clone())
+                .and_then(Interaction::preview_to_run)
         })
     }
 
@@ -2297,16 +2297,6 @@ impl Session {
     /// or error for that command's result. `tool_preview`: it is a preview of the tool's drag
     /// ([`crate::Interaction::tool_preview`]).
     fn preview_again(&mut self, cmd: &str, p: &Value, warn_on_snap: bool, tool_preview: bool) {
-        let mut draft;
-        let p = if cmd == "document.editSvgSource" && p.get("source").is_some() && p.get("recorded").is_some() {
-            draft = p.clone();
-            if let Some(params) = draft.as_object_mut() {
-                params.remove("recorded");
-            }
-            &draft
-        } else {
-            p
-        };
         match self.preview_with_snap_warning(cmd, p, warn_on_snap) {
             Ok(v) => {
                 if tool_preview {

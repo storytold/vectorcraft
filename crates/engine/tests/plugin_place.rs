@@ -10,8 +10,9 @@
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::cmd::fileio;
-use vectorcraft_engine::{EngineError, Session};
+use vectorcraft_engine::{EngineError, Session, ViewInfo};
 use vectorcraft_plugins::wat::{self as tpl, Given};
+use vectorcraft_tools::{PointerEvent, PointerKind};
 
 /// An importer's output: a red rectangle "A" from (10, 20) to (110, 70) under a line "B" from
 /// (10, 20) to (60, 20), and a warning.
@@ -36,11 +37,21 @@ fn install(s: &mut Session, src: &str) -> Value {
 
 /// `file.place` of a file `name` holding `bytes`, with more params `extra`.
 fn place(s: &mut Session, name: &str, bytes: &[u8], extra: Value) -> Result<Value, EngineError> {
+    s.execute("file.place", &place_params(name, bytes, &extra))
+}
+
+/// [`place`] as a saved step, which also places art off the drawing area.
+fn place_saved(s: &mut Session, name: &str, bytes: &[u8], extra: &Value) -> Result<Value, EngineError> {
+    s.replay("file.place", &place_params(name, bytes, extra))
+}
+
+/// The params of [`place`].
+fn place_params(name: &str, bytes: &[u8], extra: &Value) -> Value {
     let mut p = json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)});
     if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
         p.extend(extra.clone());
     }
-    s.execute("file.place", &p)
+    p
 }
 
 /// A session with a new document holding one rectangle, selected.
@@ -84,7 +95,7 @@ fn placing_importer_checks_the_transformed_bounds_before_editing() {
                 assert_eq!(state(&mut s), before);
             }
         }
-        let inside = place(&mut s, "Art.tpc", b"?", json!({"at": [4_000_000.0 - half_width, 400.0], "importer": importer}));
+        let inside = place_saved(&mut s, "Art.tpc", b"?", &json!({"at": [4_000_000.0 - half_width, 400.0], "importer": importer}));
         assert!(inside.is_ok(), "{index}: {inside:?}");
         assert_eq!(s.doc().unwrap().history.undo.len(), before.0 + 1);
     }
@@ -105,7 +116,7 @@ fn cropped_svg_placement_checks_art_outside_its_frame_before_editing() {
         }
     }
     let mut s = with_document();
-    assert!(place(&mut s, "cropped.svg", svg, json!({"at": [3_999_930.0, 400.0], "crop": "crop"})).is_ok());
+    place_saved(&mut s, "cropped.svg", svg, &json!({"at": [3_999_930.0, 400.0], "crop": "crop"})).unwrap();
 }
 
 /// A placed group: its name, the names of its children, and its bounds as `(x0, y0, x1, y1)`.
@@ -331,11 +342,94 @@ fn the_importer_is_told_it_places() {
         s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "replace": i > 0})).unwrap();
         let r = place(&mut s, "Shapes.tpm", b"not json", json!({"params": {"density": 12}}));
         assert_eq!(r.map(|r| r["format"].clone()).map_err(|e| e.to_string()), Ok(json!("plugin.test.place.mode")), "{needle}");
+        // The place cursor reads a file with the importer and the parameters it is given.
+        let file = json!({"name": "Shapes.tpm", "dataBase64": vectorcraft_format::base64_encode(b"not json")});
+        let files = json!({"files": [file], "importer": "plugin.test.place.mode", "params": {"density": 12}});
+        let q = s.execute("file.place.queue", &files).unwrap();
+        assert_eq!(q["files"][0]["format"], "plugin.test.place.mode", "{needle}: {q}");
     }
     let before = state(&mut s);
     let e = place(&mut s, "Shapes.tpm", b"", json!({"params": {"density": "lots"}})).unwrap_err();
     assert!(matches!(e, EngineError::BadParams { .. }), "{e}");
     assert_eq!(state(&mut s), before);
+}
+
+/// A parameter that the importer doesn't declare is refused with the nearest one it declares when a
+/// file is placed, described or queued, and the document stays as it is. `file.place.queue` keeps
+/// the files that another reader takes and names the error for this one. A replayed `file.place`
+/// places the file without that parameter, and a file that a replayed `file.place.queue` loaded is placed by a click.
+#[test]
+fn a_parameter_the_importer_does_not_declare_places_nothing() {
+    let mut s = with_document();
+    let params = r#"{"density":{"type":"number","min":0,"max":10,"default":4}}"#;
+    let manifest = placing("test.place.undeclared", r#"["tpu"]"#).replace(r#""place":true"#, &format!(r#""place":true,"params":{params}"#));
+    install(&mut s, &tpl::returning(&manifest, ART));
+    let why = "unknown parameter `params.densty`; did you mean `params.density`?";
+    let shapes = json!({"name": "Shapes.tpu", "dataBase64": vectorcraft_format::base64_encode(b"?")});
+    let mut call = shapes.clone();
+    call["params"] = json!({"density": 2, "densty": 3});
+    let before = state(&mut s);
+    for (cmd, p) in [("file.place", &call), ("file.place.info", &call), ("file.place.queue", &json!({"files": [shapes], "params": {"densty": 3}}))] {
+        let e = s.execute(cmd, p).unwrap_err();
+        assert!(e.to_string().contains(why), "{cmd}: {e}");
+        assert_eq!(state(&mut s), before, "{cmd}");
+    }
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="40"><rect width="10" height="10"/></svg>"#;
+    let art = json!({"name": "a.svg", "dataBase64": vectorcraft_format::base64_encode(svg)});
+    let q = s.execute("file.place.queue", &json!({"files": [art, shapes], "params": {"densty": 3}})).unwrap();
+    assert_eq!(q["files"].as_array().map(Vec::len), Some(1), "{q}");
+    assert!(q["skipped"][0].to_string().contains(why), "{q}");
+    s.execute("file.place.info", &json!({"name": "Shapes.tpu", "dataBase64": shapes["dataBase64"], "params": {"density": 2}})).unwrap();
+
+    let r = s.replay("file.place", &call).unwrap();
+    assert_eq!(r["format"], "plugin.test.place.undeclared");
+    assert_eq!(state(&mut s).0, before.0 + 1);
+
+    s.replay("file.place.queue", &json!({"files": [shapes], "params": {"density": 2, "densty": 3}})).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 100.0, 100.0), ViewInfo::default()).unwrap();
+    }
+    assert_eq!(state(&mut s).0, before.0 + 2);
+}
+
+/// A click places a queued file when its importer has dropped a parameter the queue used.
+#[test]
+fn the_place_cursor_uses_the_replacement_importers_parameters() {
+    let mut s = with_document();
+    let manifest = placing("test.place.replaced", r#"["tprepl"]"#);
+    let with_density = manifest.replace(r#""place":true"#, r#""place":true,"params":{"density":{"type":"number","default":4}}"#);
+    install(&mut s, &tpl::returning(&with_density, ART));
+    let file = json!({"name": "Shapes.tprepl", "dataBase64": vectorcraft_format::base64_encode(b"?")});
+    let q = s.execute("file.place.queue", &json!({"files": [file], "params": {"density": 2}})).unwrap();
+    assert_eq!(q["files"][0]["format"], "plugin.test.place.replaced");
+
+    let wasm = wat::parse_str(tpl::returning(&manifest, ART)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "replace": true})).unwrap();
+    let before = state(&mut s);
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 100.0, 100.0), ViewInfo::default()).unwrap();
+    }
+    assert_eq!(state(&mut s).0, before.0 + 1);
+}
+
+/// A click places a queued file when an importer installed since then comes first for its extension and does
+/// not declare a parameter the queue used.
+#[test]
+fn the_place_cursor_uses_the_parameters_of_the_importer_that_now_comes_first() {
+    let mut s = with_document();
+    let manifest = placing("test.place.second", r#"["tpfirst"]"#);
+    let with_density = manifest.replace(r#""place":true"#, r#""place":true,"params":{"density":{"type":"number","default":4}}"#);
+    install(&mut s, &tpl::returning(&with_density, ART));
+    let file = json!({"name": "Shapes.tpfirst", "dataBase64": vectorcraft_format::base64_encode(b"?")});
+    let q = s.execute("file.place.queue", &json!({"files": [file], "params": {"density": 2}})).unwrap();
+    assert_eq!(q["files"][0]["format"], "plugin.test.place.second");
+
+    install(&mut s, &tpl::returning(&placing("test.place.first", r#"["tpfirst"]"#), ART));
+    let before = state(&mut s);
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 100.0, 100.0), ViewInfo::default()).unwrap();
+    }
+    assert_eq!(state(&mut s).0, before.0 + 1);
 }
 
 /// Built-in formats keep their files: an importer that lists `svg` places an `.svg` only when

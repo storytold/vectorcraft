@@ -521,10 +521,14 @@ pub(super) fn symbol_duplicate_linked(s: &mut Session, p: &Value) -> Result<Valu
         } else {
             existing.as_ref().map(|(id, _)| *id).ok_or_else(|| bad(C, "nothing selected"))?
         };
+        let was_on_area = !crate::cmd::object::on_drawing_area(d, &[original]).is_empty();
         let id = crate::cmd::edit::duplicate_in(d, sel, &[original], Affine::translate(offset))?
             .into_iter()
             .next()
             .ok_or(EngineError::NoNode(original))?;
+        if was_on_area {
+            crate::cmd::object::ensure_placed_on_drawing_area(d, &[id])?;
+        }
         Ok((original, id))
     })?;
     if flows_between_layers {
@@ -641,9 +645,11 @@ pub(super) fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
         Some(parent) => Placement { parent: Some(parent), behind: false, anchor: None },
         None => Placement::of(s)?,
     };
+    let given_xy = crate::cmd::object::gives_xy(p);
     let id = s.edit("Place Symbol Instance", |d, sel| {
         let id = d.alloc_id();
         spot.insert(d, Node::new(id, NodeKind::SymbolInstance { symbol: name.clone(), xf: place_xf(at, size, reg) }))?;
+        crate::cmd::object::ensure_placed_on_drawing_area(d, given_xy.then_some(id).as_slice())?;
         sel.set([id]);
         Ok(id)
     })?;

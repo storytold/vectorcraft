@@ -1832,8 +1832,9 @@ proptest! {
         let b64 = vectorcraft_format::base64_encode(&bytes);
         let r = catch_quiet(|| {
             let mut s = vectorcraft_engine::Session::new();
-            let p = json!({"name": "x.pdf", "dataBase64": b64, "pages": pages, "cropTo": crop, "password": password, "thumbnail": 1, "thumbnailSize": 64});
-            let _ = no_panic(s.execute("document.pdfInfo", &p));
+            let info = json!({"name": "x.pdf", "dataBase64": b64, "cropTo": crop, "password": password, "thumbnail": 1, "thumbnailSize": 64});
+            let _ = no_panic(s.execute("document.pdfInfo", &info));
+            let p = json!({"name": "x.pdf", "dataBase64": b64, "pages": pages, "cropTo": crop, "password": password});
             if no_panic(s.execute("document.open", &p)).is_ok() {
                 let d = (*s.doc().unwrap().doc).clone();
                 survive("pdf options", || Some(d)).unwrap();
@@ -2022,6 +2023,18 @@ fn no_panic(r: Result<Value, vectorcraft_engine::EngineError>) -> Result<Value, 
         panic!("{cmd} panicked: {msg}");
     }
     r
+}
+
+/// Read `file`, its name and bytes with its options, for its size and a thumbnail, then place it. Either may fail, but
+/// not for a key the command does not take, which ends the call before the file is read.
+fn read_and_place(s: &mut vectorcraft_engine::Session, file: &Value) {
+    let mut info = file.clone();
+    info["thumbnail"] = json!(8);
+    for (command, p) in [("file.place.info", &info), ("file.place", file)] {
+        if let Err(e) = no_panic(s.execute(command, p)) {
+            assert!(!e.to_string().contains("unknown parameter"), "{command}: {e}");
+        }
+    }
 }
 
 /// Library file `data` loaded with `load`; what it holds is then used on the rich document
@@ -2787,9 +2800,7 @@ proptest! {
             let _ = vectorcraft_engine::cmd::fileio::ppi::with_png_resolution(&bytes, (72.0, 72.0));
             let mut s = vectorcraft_engine::Session::new();
             s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-            let p = json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&bytes), "thumbnail": 8});
-            let _ = no_panic(s.execute("file.place.info", &p));
-            let _ = no_panic(s.execute("file.place", &p));
+            read_and_place(&mut s, &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&bytes)}));
         });
         prop_assert!(r.is_ok(), "{name}: panicked: {:?}", r.err());
     }
@@ -2888,8 +2899,7 @@ proptest! {
             let _ = vectorcraft_engine::cmd::fileio::psdread::clipping_path(&bytes);
             let mut s = vectorcraft_engine::Session::new();
             s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-            let p = json!({"name": "c.psd", "dataBase64": vectorcraft_format::base64_encode(&bytes), "thumbnail": 8});
-            let _ = no_panic(s.execute("file.place", &p));
+            read_and_place(&mut s, &json!({"name": "c.psd", "dataBase64": vectorcraft_format::base64_encode(&bytes)}));
             let _ = no_panic(s.execute("document.open", &json!({"name": "c.psd", "dataBase64": vectorcraft_format::base64_encode(&bytes), "layers": false})));
         });
         prop_assert!(r.is_ok(), "panicked: {:?}", r.err());
@@ -3201,9 +3211,7 @@ proptest! {
         let r = catch_quiet(|| {
             let mut s = vectorcraft_engine::Session::new();
             s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-            let p = json!({"name": "fax.tif", "dataBase64": vectorcraft_format::base64_encode(&bytes), "thumbnail": 8});
-            let _ = no_panic(s.execute("file.place.info", &p));
-            let _ = no_panic(s.execute("file.place", &p));
+            read_and_place(&mut s, &json!({"name": "fax.tif", "dataBase64": vectorcraft_format::base64_encode(&bytes)}));
         });
         prop_assert!(r.is_ok(), "panicked: {:?}", r.err());
     }
@@ -3285,9 +3293,7 @@ proptest! {
         let r = catch_quiet(|| {
             let mut s = vectorcraft_engine::Session::new();
             s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-            let p = json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&bytes), "thumbnail": 8});
-            let _ = no_panic(s.execute("file.place.info", &p));
-            let _ = no_panic(s.execute("file.place", &p));
+            read_and_place(&mut s, &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&bytes)}));
             let _ = no_panic(s.execute("clipboard.importImage", &json!({"dataBase64": vectorcraft_format::base64_encode(&bytes)})));
         });
         prop_assert!(r.is_ok(), "{name}: panicked: {:?}", r.err());
@@ -3338,9 +3344,7 @@ proptest! {
         let r = catch_quiet(|| {
             let mut s = vectorcraft_engine::Session::new();
             s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-            let p = json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&bytes), "thumbnail": 8});
-            let _ = no_panic(s.execute("file.place.info", &p));
-            let _ = no_panic(s.execute("file.place", &p));
+            read_and_place(&mut s, &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&bytes)}));
             let _ = no_panic(s.execute("document.open", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&bytes)})));
             let _ = no_panic(s.execute("clipboard.importImage", &json!({"dataBase64": vectorcraft_format::base64_encode(&bytes)})));
         });
@@ -3406,9 +3410,7 @@ proptest! {
         let r = catch_quiet(|| {
             let mut s = vectorcraft_engine::Session::new();
             s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-            let p = json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&bytes), "thumbnail": 8});
-            let _ = no_panic(s.execute("file.place.info", &p));
-            let _ = no_panic(s.execute("file.place", &p));
+            read_and_place(&mut s, &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&bytes)}));
             let _ = no_panic(s.execute("document.open", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&bytes)})));
             let _ = no_panic(s.execute("clipboard.importImage", &json!({"dataBase64": vectorcraft_format::base64_encode(&bytes)})));
         });
@@ -4525,10 +4527,9 @@ fn survive_dxf(what: &str, bytes: &[u8], fit: bool) -> Result<(), TestCaseError>
     survive(what, || {
         let mut s = vectorcraft_engine::Session::new();
         no_panic(s.execute("file.new", &json!({"width": 300, "height": 200}))).ok()?;
-        let p = json!({"name": "x.dxf", "dataBase64": vectorcraft_format::base64_encode(bytes), "dxf": {"fit": fit}, "thumbnail": 8});
-        let _ = no_panic(s.execute("file.place.info", &p));
-        let _ = no_panic(s.execute("file.place", &p));
-        let _ = no_panic(s.execute("document.dxfInfo", &p));
+        let data = vectorcraft_format::base64_encode(bytes);
+        read_and_place(&mut s, &json!({"name": "x.dxf", "dataBase64": data, "dxf": {"fit": fit}}));
+        let _ = no_panic(s.execute("document.dxfInfo", &json!({"name": "x.dxf", "dataBase64": data})));
         Some((*s.doc().ok()?.doc).clone())
     })
 }

@@ -3240,9 +3240,9 @@ fn a_new_swatch_refuses_a_paint_it_cannot_save() {
     assert_eq!((doc(&s).clone(), undo_len(&s)), before);
 }
 
-/// `swatch.edit` refuses a `paint` next to another param that names a paint, and a `tint` in a
-/// `paint` that names no swatch, as `swatch.new` does, and leaves the swatch and the undo history
-/// as they were. A null param and a `none` of false name no paint.
+/// `swatch.edit` refuses a `paint` next to a `color`, a param that only `swatch.new` takes, and a
+/// `tint` in a `paint` that names no swatch, and leaves the swatch and the undo history as they were.
+/// A null `color` names no paint.
 #[test]
 fn a_swatch_edit_refuses_a_paint_it_would_use_in_part() {
     let mut s = session();
@@ -3250,12 +3250,12 @@ fn a_swatch_edit_refuses_a_paint_it_would_use_in_part() {
     let blue = json!({"color": "#0000ff"});
     for (p, message) in [
         (json!({"paint": blue, "color": "#00ff00"}), "give `paint` or `color`, not both"),
-        (json!({"paint": blue, "colors": ["#00ff00"]}), "give `paint` or `colors`, not both"),
-        (json!({"paint": blue, "swatch": "Teal"}), "give `paint` or `swatch`, not both"),
-        (json!({"paint": blue, "tint": 40}), "give `paint` or `tint`, not both"),
-        (json!({"paint": blue, "gradient": radial_gradient(json!({}))}), "give `paint` or `gradient`, not both"),
-        (json!({"paint": blue, "pattern": "Nope"}), "give `paint` or `pattern`, not both"),
-        (json!({"paint": blue, "none": true}), "give `paint` or `none`, not both"),
+        (json!({"paint": blue, "colors": ["#00ff00"]}), "unknown parameter `colors`"),
+        (json!({"paint": blue, "swatch": "Teal"}), "unknown parameter `swatch`"),
+        (json!({"paint": blue, "tint": 40}), "unknown parameter `tint`"),
+        (json!({"paint": blue, "gradient": radial_gradient(json!({}))}), "unknown parameter `gradient`"),
+        (json!({"paint": blue, "pattern": "Nope"}), "unknown parameter `pattern`"),
+        (json!({"paint": blue, "none": true}), "unknown parameter `none`"),
         (json!({"paint": {"color": "#0000ff", "tint": 40}}), "`tint` needs"),
         (json!({"paint": {"color": "#0000ff", "tint": 40, "swatch": null}}), "`tint` needs"),
         (json!({"paint": {"color": "#0000ff", "tint": 40, "swatch": 5}}), "`swatch` must be a string"),
@@ -3266,8 +3266,7 @@ fn a_swatch_edit_refuses_a_paint_it_would_use_in_part() {
         assert!(e.contains(message), "{p}: {e}");
         assert_eq!((doc(&s).clone(), undo_len(&s)), before, "{p}");
     }
-    // test-lint: allow unlisted-param another paint that is null or false is not one given beside `paint`
-    run(&mut s, "swatch.edit", json!({"name": "Red", "paint": blue, "color": null, "swatch": null, "none": false}));
+    run(&mut s, "swatch.edit", json!({"name": "Red", "paint": blue, "color": null}));
     assert_eq!(doc(&s).swatch("Red").unwrap().paint, Paint::solid(Color::from_hex("#0000ff").unwrap()));
 }
 

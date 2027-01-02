@@ -469,7 +469,7 @@ fn artboard_fit_to_art_records_nothing_when_it_already_fits() {
 }
 
 /// `edit.paste {artboardsAt}` centers the copied artboards on the point as they lay. A value that is
-/// not a point is an error.
+/// not a point is an error, and so is a point that puts an artboard outside the drawing area, which a saved step plays.
 #[test]
 fn paste_centers_copied_artboards_on_artboards_at() {
     let mut s = session();
@@ -479,13 +479,50 @@ fn paste_centers_copied_artboards_on_artboards_at() {
     for bad in [json!("here"), json!([1]), json!(["1", "2"]), json!([1, 2, 3]), json!(null)] {
         assert!(s.execute("edit.paste", &json!({"artboardsAt": bad})).is_err(), "{bad}");
     }
+    let (off, before) = (json!({"artboardsAt": [20_000, 0]}), s.doc().unwrap().doc.clone());
+    let refused = s.execute("edit.paste", &off).unwrap_err().to_string();
+    assert!(refused.contains(crate::ARTBOARD_OFF_DRAWING_AREA_ERR), "{refused}");
+    assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    s.replay("edit.paste", &off).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 4);
+    s.execute("edit.undo", &json!({})).unwrap();
     let r = s.execute("edit.paste", &json!({"artboardsAt": [5000.0, 7000.0]})).unwrap();
     assert_eq!(r["artboards"], json!([2, 3]));
     let d = &s.doc().unwrap().doc;
     let together = d.artboards[2].rect.union(d.artboards[3].rect).center();
     assert_eq!((together.x, together.y), (5000.0, 7000.0));
     assert_eq!(d.artboards[3].rect.x0 - d.artboards[2].rect.x0, 1000.0, "as they lay");
+}
+
+/// A paste is refused when one of the copied artboards would be outside the drawing area: right of the last artboard, in
+/// place in another document, and at a point for an artboard that was copied from the drawing area. One that was outside
+/// it in the same document can be pasted there again.
+#[test]
+fn a_paste_refuses_each_copied_artboard_outside_the_drawing_area() {
+    let refused = |s: &mut Session, command: &str, params: serde_json::Value| {
+        let state = |s: &Session| (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let before = state(s);
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains(crate::ARTBOARD_OFF_DRAWING_AREA_ERR), "{command} {params}: {e}");
+        assert_eq!(state(s), before, "{command} {params}");
+    };
+    let mut s = session();
+    let edge = s.doc().unwrap().doc.drawing_area().x1;
+    s.execute("artboard.new", &json!({"x": edge - 110.0, "y": 0, "width": 100, "height": 100})).unwrap();
+    s.execute("artboard.copy", &json!({"index": 0, "art": false})).unwrap();
+    refused(&mut s, "edit.paste", json!({}));
+    s.replay("edit.paste", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 3);
+
+    // The third artboard is outside the drawing area now. Its own copy can go there, and the first one's cannot.
+    s.execute("artboard.copy", &json!({"indices": [0, 2], "art": false})).unwrap();
+    refused(&mut s, "edit.paste", json!({"artboardsAt": [20_000, 0]}));
+    s.execute("artboard.copy", &json!({"index": 2, "art": false})).unwrap();
+    s.execute("edit.paste", &json!({"artboardsAt": [20_000, 0]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 4);
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    refused(&mut s, "edit.pasteInPlace", json!({}));
 }
 
 /// A paste of copied artboards takes neither `center` nor `dx` and `dy`. The artboards and their art go right of the last

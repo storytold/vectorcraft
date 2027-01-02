@@ -550,6 +550,7 @@ fn place_art_is_refused_without_changing_anything() {
         ("x not a number", json!({"name": "Dots", "x": "100"}), "`x` must be a number"),
         ("y not a number", json!({"name": "Dots", "y": true}), "`y` must be a number"),
         ("no art", json!({"name": "Empty"}), "no artwork"),
+        ("x off the drawing area", json!({"name": "Dots", "x": 20_000}), crate::OFF_DRAWING_AREA_ERR),
     ] {
         let err = s.execute("pattern.placeArt", &p).unwrap_err();
         assert!(err.to_string().contains(why), "{case}: {err}");
@@ -1864,8 +1865,7 @@ fn a_graph_keeps_a_label_pattern_without_its_placement() {
 }
 
 /// A swatch keeps no placement of its pattern, so the swatch commands refuse a `patternMatrix`: in
-/// `paint`, and as a parameter of `swatch.edit`, with where to give it, and as a parameter of
-/// `swatch.new` as one it does not take.
+/// `paint` with where to give it, and beside it as a parameter they do not take.
 #[test]
 fn a_swatch_refuses_a_pattern_placement() {
     let mut s = session();
@@ -1875,16 +1875,14 @@ fn a_swatch_refuses_a_pattern_placement() {
     let paint = json!({"pattern": "Dots", "patternMatrix": m});
     refused(
         &mut s,
-        vec![
-            ("swatch.new", json!({"name": "Placed", "paint": paint}), why.clone()),
-            ("swatch.edit", json!({"name": "Dots", "paint": paint}), why.clone()),
-            ("swatch.edit", json!({"name": "Dots", "patternMatrix": m}), why),
-        ],
+        vec![("swatch.new", json!({"name": "Placed", "paint": paint}), why.clone()), ("swatch.edit", json!({"name": "Dots", "paint": paint}), why)],
     );
     let before = untouched(&s);
-    let r = s.execute("swatch.new", &json!({"pattern": "Dots", "patternMatrix": m}));
-    assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg.starts_with("unknown parameter `patternMatrix`")), "{r:?}");
-    assert!(untouched(&s) == before, "nothing changes");
+    for (id, p) in [("swatch.new", json!({"pattern": "Dots", "patternMatrix": m})), ("swatch.edit", json!({"name": "Dots", "patternMatrix": m}))] {
+        let r = s.execute(id, &p);
+        assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg.starts_with("unknown parameter `patternMatrix`")), "{id}: {r:?}");
+        assert!(untouched(&s) == before, "{id} changes nothing");
+    }
 }
 
 /// The Shape Builder commands take a pattern by name in `fill`, as they take a swatch.

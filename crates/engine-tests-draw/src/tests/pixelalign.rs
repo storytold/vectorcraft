@@ -2175,8 +2175,8 @@ fn a_centered_paste_keeps_pixel_aligned_art_on_the_grid_beside_the_point() {
     assert_eq!(undo_len(&s), steps + 1);
 }
 
-/// Where pixel-aligned art has no room around the point next to the largest coordinate, Paste puts it on the pixel grid at
-/// the nearest place where it fits, though the grid moves its right side to the right there.
+/// Where pixel-aligned art has no room around the point next to the largest coordinate, a saved paste puts it on the pixel
+/// grid at the nearest place where it fits, though the grid moves its right side to the right there.
 #[test]
 fn a_centered_paste_past_the_largest_coordinate_keeps_pixel_aligned_art_on_the_grid() {
     let mut s = new_doc();
@@ -2184,7 +2184,7 @@ fn a_centered_paste_past_the_largest_coordinate_keeps_pixel_aligned_art_on_the_g
     s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
     s.execute("edit.copy", &json!({})).unwrap();
     let (steps, limit) = (undo_len(&s), s.doc().unwrap().doc.coord_limit());
-    let reply = s.execute("edit.paste", &json!({"center": [limit - 0.1, 150.2]})).unwrap();
+    let reply = s.replay("edit.paste", &json!({"center": [limit - 0.1, 150.2]})).unwrap();
     assert_eq!(reply["warnings"], json!([crate::PASTE_NOT_CENTERED]));
     let copy = reply["ids"][0].as_u64().unwrap();
     assert!(aligned(&s, copy));

@@ -1295,9 +1295,13 @@ fn attributes_of_a_picked_object_are_the_instances_note_url_and_image_map() {
         let e = s.execute("attributes.set", &refused).unwrap_err().to_string();
         assert!(e.contains(REFUSED), "{refused}: {e}");
     }
-    for bad in [json!({"note": "x", "target": "inside"}), json!({"note": "x", "item": "first"})] {
-        assert!(s.execute("attributes.set", &bad).is_err(), "{bad} is refused as with the instance selected whole");
-        assert!(s.execute("attributes.info", &bad).is_err(), "{bad} is refused as with the instance selected whole");
+    for bad in [json!({"target": "inside"}), json!({"item": "first"})] {
+        let mut set = bad.clone();
+        set["note"] = json!("x");
+        for (command, p) in [("attributes.set", &set), ("attributes.info", &bad)] {
+            let e = s.execute(command, p).unwrap_err().to_string();
+            assert!(!e.contains("unknown parameter"), "{command} {p} is refused as with the instance selected whole: {e}");
+        }
     }
     assert_eq!(s.attributes_info().note.as_deref(), Some("instance note"), "a refused set changes no note");
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "a refused set adds no step");
@@ -2355,12 +2359,12 @@ fn a_variant_nothing_draws_is_deleted() {
     let (inst, _) = card(&mut s);
     let layer = id(&s.execute("layer.new", &json!({})).unwrap());
     let own = id(&s.execute("symbol.place", &json!({"name": "Card", "x": 145, "y": 30})).unwrap());
-    for (instance, command, target) in [(inst, "object.expand", inst), (own, "layer.delete", layer)] {
+    for (instance, command, params) in [(inst, "object.expand", json!({})), (own, "layer.delete", json!({"ids": [layer.0]}))] {
         s.execute("symbol.replace", &json!({"name": "Star", "ids": [instance.0], "path": [0]})).unwrap();
         assert_eq!(symbols(&s), ["Star", "Dot", "Card", "Card [0: Star]"], "{command}");
         // Expand takes the selection.
         s.execute("select.set", &json!({"ids": [instance.0]})).unwrap();
-        s.execute(command, &json!({"ids": [target.0]})).unwrap();
+        s.execute(command, &params).unwrap();
         assert_eq!(symbols(&s), ["Star", "Dot", "Card"], "{command}");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(symbols(&s).len(), 4, "{command}: undone");
@@ -3073,12 +3077,13 @@ fn expanding_a_nested_symbol_while_its_holder_is_edited_keeps_its_tint() {
                 nested = Some(n.id.0);
             }
         });
-        // Expand with its Stroke option would replace the object with outlines that no change names.
+        // Expand takes the selection, which is the symbol's art. Its Stroke option would replace the object with
+        // outlines that no change names.
         let nested = nested.expect("Dot on the editing layer");
         let params = match command {
             "symbol.delete" => json!({"name": "Dot"}),
             "symbol.breakLink" => json!({"ids": [nested]}),
-            _ => json!({"ids": [nested], "stroke": false}),
+            _ => json!({"stroke": false}),
         };
         s.execute(command, &params).unwrap();
         s.execute("symbol.exitEditing", &json!({})).unwrap();

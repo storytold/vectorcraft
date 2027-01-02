@@ -766,6 +766,18 @@ pub(crate) fn ensure_stayed_on_drawing_area(doc: &Document, before: &[NodeId]) -
     Ok(())
 }
 
+/// Rejects an edit that puts one of `ids`, objects added at a place that the caller gave, completely outside the
+/// drawing area. A saved step puts them there all the same.
+pub(crate) fn ensure_placed_on_drawing_area(doc: &Document, ids: &[NodeId]) -> Result<()> {
+    if crate::cmd::is_reading_saved_step() { Ok(()) } else { ensure_stayed_on_drawing_area(doc, ids) }
+}
+
+/// Whether `p` gives the `x` or the `y` at which a command adds an object. The object then has to be on the drawing area
+/// ([`ensure_placed_on_drawing_area`]), which is not checked at the command's default place.
+pub(crate) fn gives_xy(p: &Value) -> bool {
+    ["x", "y"].into_iter().any(|key| crate::cmd::given(p, key).is_some())
+}
+
 /// Apply `xf` to `ids` (`copy` param: duplicate first; `strokes`/`corners`: see [`scaling`];
 /// `patterns`: see [`transform_patterns`]; `objects`: see [`transforms_objects`]; `typeAreas`:
 /// see [`resize_type_area`]; `drawn`: `xf` maps what the canvas shows, where a blend can draw a key

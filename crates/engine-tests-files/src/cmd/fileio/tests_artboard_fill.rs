@@ -104,6 +104,8 @@ fn pdf_and_svg_show_the_color_and_their_editing_data_keeps_it_as_the_artboards()
         assert_eq!(corner(name, &file(&mut s, p.clone())), RED, "{format}");
         assert_eq!(corner(name, &file(&mut s, with(p, &json!({"includeArtboardFill": false}))))[3], 0, "{format}");
     }
+    let own = s.execute("document.exportPdf", &json!({"artboard": 0, "preserveEditing": false, "includeArtboardFill": false})).unwrap();
+    assert_eq!(corner("a.pdf", &b64(&own))[3], 0, "document.exportPdf");
     let reopened = opened("a.pdf", &file(&mut s, json!({"format": "pdf", "preserveEditing": true})));
     let (back, doc) = (&reopened.doc().unwrap().doc, &s.doc().unwrap().doc);
     assert_eq!(back.artboards[0].color, doc.artboards[0].color);
@@ -141,6 +143,8 @@ fn eps_and_postscript_print_draw_the_color() {
     };
     assert!(red(&eps(&mut s, json!({}))), "EPS");
     assert!(!red(&eps(&mut s, json!({"includeArtboardFill": false}))), "EPS without it");
+    let own = s.execute("document.exportEps", &json!({"useArtboards": true, "artboard": 0, "includeArtboardFill": false})).unwrap();
+    assert!(!red(&String::from_utf8_lossy(&b64(&own))), "document.exportEps without it");
     let ps = |s: &mut Session, more: Value| {
         String::from_utf8_lossy(&b64(&s.execute("file.print", &with(json!({"format": "postscript"}), &more)).unwrap())).into_owned()
     };

@@ -141,7 +141,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Drop Artwork",
             [],
             None,
-            "{sourceDocument: uid, ids: [id…], grab: [x,y], at: [x,y], profileMismatch?: as edit.paste} copy 1–10000 editable source objects from an open document to the active document, preserving their stacking order (whatever order ids has), the grab point and clipboard, as one undo step; members of a compound path are copied as paths of their own, or as the compound path when ids includes all members and the source has no isolated compound path; colors from a document with another RGB or CMYK profile keep their numbers or convert as profileMismatch says, else as edit.colorSettings' policy of their model says (as edit.paste; clipboard.profileMismatch {sourceDocument, ids} lists them, and with askMismatchPaste on the desktop app asks first) → {ids, added, merged, renamed, profileMismatch?}",
+            "{sourceDocument: uid, ids: [id…], grab: [x,y], at: [x,y], profileMismatch?: as edit.paste} copy 1–10000 editable source objects from an open document to the active document, preserving their stacking order (whatever order ids has), the grab point and clipboard, as one undo step; refused when it puts an object completely off the drawing area, as in edit.paste; members of a compound path are copied as paths of their own, or as the compound path when ids includes all members and the source has no isolated compound path; colors from a document with another RGB or CMYK profile keep their numbers or convert as profileMismatch says, else as edit.colorSettings' policy of their model says (as edit.paste; clipboard.profileMismatch {sourceDocument, ids} lists them, and with askMismatchPaste on the desktop app asks first) → {ids, added, merged, renamed, profileMismatch?}",
             has_doc,
             drop_selection
         ),
@@ -222,7 +222,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste",
             ["Edit"],
             Some("Cmd+V"),
-            "{center?: [x, y], artboardsAt?: [x, y], dx?, dy?, swatchConflict?, profileMismatch?: \"preserveNumbers\"|\"convert\"|{rgb?, cmyk?}} paste centred on `center` (the app passes the view centre) by the bounds the objects have once they are pasted, else offset by dx/dy (default: the Paste Offset preference); copied artboards and their art ignore `center`, dx and dy. Pasting brings the image blobs, symbols, patterns, global and spot swatches (with the tint swatches of the tints used), gradient swatches, graphic styles, character and paragraph styles, brushes and composite fonts the objects use; one of the same name that differs, or a composite font named like an installed font, comes in renamed. swatchConflict, for a swatch whose name the document gives another colour (clipboard.conflicts): \"merge\" (default: the objects take the document's swatch; legend labels in a pie's wedges that it turns dark or light take a redraw's contrast, unless their fill is their own, also for a pie in the art of a symbol, pattern, brush or graph design the paste brings) | \"add\" (paste renames the incoming swatch and its plate in each separated image) | {name: \"merge\"|\"add\"}. profileMismatch, for colors copied from a document whose RGB or CMYK profile is not this document's (clipboard.profileMismatch): \"preserveNumbers\" keeps their numbers, \"convert\" converts them into this document's profile with the working intent, and {rgb?, cmyk?} gives one of those for each model (default, also for a model left out and for null: as the model's policy of edit.colorSettings says; any other value is an error; colors whose source or destination profile is not available keep their numbers, also with \"convert\" (clipboard.profileMismatch's convertible: false); every paste command takes it, and the reply's profileMismatch lists [{model, clipboard, document, choice, blackPointCompensationSkipped?}] and warning reports skipped black-point compensation). In a document in CMYK mode, RGB colors of objects copied from another document or from outside one then become CMYK through its color settings, as Document Color Mode converts them, also after profileMismatch keeps their numbers and when their profile is not available; Gray, Lab and Lab spot colors keep their models, and objects pasted back into the document they were copied from keep RGB colors in RGB. Threaded type copied with every frame of its thread is linked to its own pasted frames in the same order; frames copied without the rest of their thread paste unlinked with the text they hold (every paste command). With Paste Remembers Layers on (layer.pasteRemembersLayers), objects go back into the layers and sublayers they came from (by the names of the layer and the layers around it in another document; a missing sublayer is made inside its layer; a hidden or locked one is an error and nothing is pasted, except the Screen Print Marks layer for the marks copied with their artboard). While an opacity mask is edited, objects go into the mask and art copied with artboards still goes back into its own layers. Artboards copied with artboard.copy come with their art, together right of the last artboard as they lay, or centered on `artboardsAt` (the Artboard tool's canvas menu passes the right-click point; a value that is not [x, y] is an error) (the other paste commands but Paste on All Artboards: where they were), their art back in the layers it came from, and the Artboard tool, when chosen, selects them. In Draw Inside (view.drawMode) the objects go inside the object drawn into, as new art does, and Paste Remembers Layers doesn't apply; edit.pasteInPlace and edit.pasteOnAllArtboards do the same, and in Draw Behind they go behind the selection as edit.pasteInBack puts them; edit.pasteInFront and edit.pasteInBack ignore the drawing mode. Every paste command is an error when the objects share an opacity mask, as paths copied out of a compound path do, and its copies after the first would hold more than 250,000 objects → {ids, artboard: the first new artboard's index or null, artboards: the new artboards' indices, added: resources added, merged: conflicts merged, renamed: [{kind, from, to}], warnings?: [text] (every paste command: those the clipboard.importSvg, importPdf, importEps, importEmf or importCad that loaded the objects gave, and those of clipboard.importImage's image, which each paste takes in by this document's color settings and policies; this command also warns of objects it could not center on `center`, as where the canvas has no room for them around it; pixel-aligned art counts as centered up to half a point away)}",
+            "{center?: [x, y], artboardsAt?: [x, y], dx?, dy?, swatchConflict?, profileMismatch?: \"preserveNumbers\"|\"convert\"|{rgb?, cmyk?}} paste centred on `center` (the app passes the view centre) by the bounds the objects have once they are pasted, else offset by dx/dy (default: the Paste Offset preference); copied artboards and their art ignore `center`, dx and dy. A place that puts an object or a copied artboard off the drawing area is refused, except for one that was copied from off it in the same document. Pasting brings the image blobs, symbols, patterns, global and spot swatches (with the tint swatches of the tints used), gradient swatches, graphic styles, character and paragraph styles, brushes and composite fonts the objects use; one of the same name that differs, or a composite font named like an installed font, comes in renamed. swatchConflict, for a swatch whose name the document gives another colour (clipboard.conflicts): \"merge\" (default: the objects take the document's swatch; legend labels in a pie's wedges that it turns dark or light take a redraw's contrast, unless their fill is their own, also for a pie in the art of a symbol, pattern, brush or graph design the paste brings) | \"add\" (paste renames the incoming swatch and its plate in each separated image) | {name: \"merge\"|\"add\"}. profileMismatch, for colors copied from a document whose RGB or CMYK profile is not this document's (clipboard.profileMismatch): \"preserveNumbers\" keeps their numbers, \"convert\" converts them into this document's profile with the working intent, and {rgb?, cmyk?} gives one of those for each model (default, also for a model left out and for null: as the model's policy of edit.colorSettings says; any other value is an error; colors whose source or destination profile is not available keep their numbers, also with \"convert\" (clipboard.profileMismatch's convertible: false); every paste command takes it, and the reply's profileMismatch lists [{model, clipboard, document, choice, blackPointCompensationSkipped?}] and warning reports skipped black-point compensation). In a document in CMYK mode, RGB colors of objects copied from another document or from outside one then become CMYK through its color settings, as Document Color Mode converts them, also after profileMismatch keeps their numbers and when their profile is not available; Gray, Lab and Lab spot colors keep their models, and objects pasted back into the document they were copied from keep RGB colors in RGB. Threaded type copied with every frame of its thread is linked to its own pasted frames in the same order; frames copied without the rest of their thread paste unlinked with the text they hold (every paste command). With Paste Remembers Layers on (layer.pasteRemembersLayers), objects go back into the layers and sublayers they came from (by the names of the layer and the layers around it in another document; a missing sublayer is made inside its layer; a hidden or locked one is an error and nothing is pasted, except the Screen Print Marks layer for the marks copied with their artboard). While an opacity mask is edited, objects go into the mask and art copied with artboards still goes back into its own layers. Artboards copied with artboard.copy come with their art, together right of the last artboard as they lay, or centered on `artboardsAt` (the Artboard tool's canvas menu passes the right-click point; a value that is not [x, y] is an error) (the other paste commands but Paste on All Artboards: where they were), their art back in the layers it came from, and the Artboard tool, when chosen, selects them. In Draw Inside (view.drawMode) the objects go inside the object drawn into, as new art does, and Paste Remembers Layers doesn't apply; edit.pasteInPlace and edit.pasteOnAllArtboards do the same, and in Draw Behind they go behind the selection as edit.pasteInBack puts them; edit.pasteInFront and edit.pasteInBack ignore the drawing mode. Every paste command is an error when the objects share an opacity mask, as paths copied out of a compound path do, and its copies after the first would hold more than 250,000 objects → {ids, artboard: the first new artboard's index or null, artboards: the new artboards' indices, added: resources added, merged: conflicts merged, renamed: [{kind, from, to}], warnings?: [text] (every paste command: those the clipboard.importSvg, importPdf, importEps, importEmf or importCad that loaded the objects gave, and those of clipboard.importImage's image, which each paste takes in by this document's color settings and policies; this command also warns of objects it could not center on `center`, as where the canvas has no room for them around it; pixel-aligned art counts as centered up to half a point away)}",
             has_clipboard,
             |s, p| paste(s, p, PasteMode::Offset)
         ),
@@ -249,7 +249,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste in Place",
             ["Edit"],
             Some("Cmd+Shift+V"),
-            "{swatchConflict?, profileMismatch?, artboard?: index, artboards?: [index…] (as edit.pasteInFront)} paste where the objects were copied (resources, layers and drawing modes as edit.paste) → {ids, added, merged, renamed}",
+            "{swatchConflict?, profileMismatch?, artboard?: index, artboards?: [index…] (as edit.pasteInFront)} paste where the objects were copied (resources, layers, drawing modes and the drawing area as edit.paste) → {ids, added, merged, renamed}",
             has_clipboard,
             |s, p| paste(s, p, PasteMode::InPlace)
         ),
@@ -276,7 +276,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Duplicate",
             ["Edit"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), dx?, dy?} duplicate the selection in place (offset optional); an error when the copies of an opacity mask that the objects share would hold more than 250,000 objects, as in edit.paste",
+            "{ids?: [id…] (selected first; default: the selection), dx?, dy?} duplicate the selection in place (offset optional); an error when the offset puts the copy of an object that is on the drawing area completely off it, and when the copies of an opacity mask that the objects share would hold more than 250,000 objects, as in edit.paste",
             has_selection,
             duplicate
         ),
@@ -2201,6 +2201,27 @@ pub fn check_paste(id: &str, p: &Value) -> Result<()> {
     super::clipboard::check_paste_answers(p, id)
 }
 
+/// For each object of `clip`: whether a paste must not put it off the drawing area. Only an object of the document it
+/// goes to (`same_doc`) that lay off the drawing area at Copy ([`Clipboard::off_area`]) may be.
+fn placed_from_drawing_area(clip: &Clipboard, same_doc: bool) -> Vec<bool> {
+    let was_off = |i: usize| same_doc && clip.off_area.get(i) == Some(&true);
+    (0..clip.nodes.len()).map(|i| !was_off(i)).collect()
+}
+
+/// An error when a paste into `doc` puts an artboard of `clip`, moved by `dv`, outside the drawing area. An artboard of
+/// this document (`same_doc`) that lay outside its drawing area at Copy ([`Clipboard::source_area`]) can go anywhere, and
+/// so can those of a saved step.
+fn check_pasted_artboards(doc: &Document, clip: &Clipboard, dv: Vec2, same_doc: bool, mode: PasteMode) -> Result<()> {
+    if super::is_reading_saved_step() {
+        return Ok(());
+    }
+    let area = clip.source_area.filter(|_| same_doc);
+    let was_outside = |a: &vectorcraft_doc::Artboard| area.is_some_and(|area| !Document::artboard_fits_rect(a.rect, area));
+    let fit = doc.new_artboards_fit_drawing_area(&clip.artboards.iter().map(|a| a.rect + dv).collect::<Vec<_>>());
+    let outside = clip.artboards.iter().zip(fit).any(|(a, fits)| !fits && !was_outside(a));
+    if outside { Err(bad(mode.label(), crate::ARTBOARD_OFF_DRAWING_AREA_ERR)) } else { Ok(()) }
+}
+
 /// Insert clipboard resources atomically in the active editable context using the requested placement mode.
 fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, choices: &SwatchChoices) -> Result<Value> {
     let off = s.prefs.paste_offset;
@@ -2226,6 +2247,8 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         };
         (&clip.artboards, dv)
     });
+    boards.map_or(Ok(()), |(_, dv)| check_pasted_artboards(&st.doc, clip, dv, same_doc, mode))?;
+    let checked = placed_from_drawing_area(clip, same_doc);
     // Drawing modes (#3705): Draw Inside puts what Paste, Paste in Place and Paste on All
     // Artboards bring inside the object it draws into; Draw Behind puts what Paste in Place and
     // Paste on All Artboards bring behind the selection, as Paste in Back does. Paste in Front and
@@ -2333,6 +2356,8 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         // Objects pasted into each parent so far (keeps their order in front and back pastes).
         let mut placed: BTreeMap<Option<NodeId>, usize> = BTreeMap::new();
         let mut new_ids = vec![];
+        // The pasted objects that must not end up off the drawing area.
+        let mut on_area: Vec<NodeId> = vec![];
         let parts: Vec<Arc<Node>> = clip.nodes.iter().cloned().map(Arc::new).collect();
         for xf in placements {
             let mut frames = HashMap::new();
@@ -2342,6 +2367,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                 if !clip.text_threads.is_empty() {
                     pasted_frame_ids(n, &c, &mut frames);
                 }
+                let before = new_ids.len();
                 // A pasted object never goes in as a clip group's clipping path, so a copied clipping
                 // path comes back as an ordinary path that the path commands work on (#9227).
                 c.set_clipping_path(false);
@@ -2427,10 +2453,11 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                     *placed.entry(par).or_default() += 1;
                     new_ids.push(d.insert(par, idx, c)?);
                 }
+                on_area.extend(new_ids.iter().skip(before).filter(|_| checked[k]));
             }
             d.text_threads.extend(copied_threads(&clip.text_threads, &frames));
         }
-        limit_pasted(d, clip, placed.keys().copied().flatten(), &mut new_ids, &mut imported.warnings)?;
+        limit_pasted(d, clip, placed.keys().copied().flatten(), (&mut new_ids, &mut on_area), &mut imported.warnings)?;
         super::intertwine::check_placed(d, &new_ids, mode.label())?;
         let mut masks = TransformedMasks::default();
         for id in &new_ids {
@@ -2467,6 +2494,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         // Pasted type arrives without the layout bounds cache: fill it so boxes and alignment are
         // right away (opening the file later would, but paste must not depend on a reopen).
         super::typecmd::refresh_bounds_of(d, &new_ids);
+        super::object::ensure_placed_on_drawing_area(d, &on_area)?;
         Ok((new_ids, imported, artboards, into))
     };
     let (ids, imported, artboards, into) = run_paste(s, mode, center, put)?;
@@ -2685,12 +2713,13 @@ fn move_pasted(node: &mut Node, xf: Affine, scaling: vectorcraft_doc::Scaling, f
 /// too deep below that is merged or left out, as Place does, with a warning in `notes`, and `ids`
 /// becomes what is left of the objects. A path whose pattern paint is left out stays, as Place keeps
 /// it. An error when no object is left, or only hidden ones of art that showed. A clipping path counts
-/// as an object when it paints, or when a group or layer around it paints its members.
+/// as an object when it paints, or when a group or layer around it paints its members. What is left is
+/// added to `on_area`, the objects that must not be off the drawing area.
 fn limit_pasted(
     d: &mut Document,
     clip: &Clipboard,
     parents: impl Iterator<Item = NodeId>,
-    ids: &mut Vec<NodeId>,
+    (ids, on_area): (&mut Vec<NodeId>, &mut Vec<NodeId>),
     notes: &mut Vec<String>,
 ) -> Result<()> {
     if !clip.foreign {
@@ -2730,6 +2759,7 @@ fn limit_pasted(
             let pasted: std::collections::HashSet<NodeId> = held.iter().map(|c| c.id).filter(|id| all.contains(id)).collect();
             ids.retain(|id| !pasted.contains(id));
             ids.extend(left.iter().map(|c| c.id));
+            on_area.extend(left.iter().map(|c| c.id));
         }
         *d.children_mut(Some(parent))? = children;
     }
@@ -2908,7 +2938,13 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let roots = selected_roots(s)?;
     let dx = number_or(p, "dx", 0.0, "edit.duplicate")?;
     let dy = number_or(p, "dy", 0.0, "edit.duplicate")?;
-    let ids = s.edit("Duplicate", |d, sel| duplicate_in(d, sel, &roots, Affine::translate((dx, dy))))?;
+    let ids = s.edit("Duplicate", |d, sel| {
+        let on_area: IdSet = super::object::on_drawing_area(d, &roots).into_iter().collect();
+        let ids = duplicate_in(d, sel, &roots, Affine::translate((dx, dy)))?;
+        let kept_on: Vec<NodeId> = roots.iter().zip(&ids).filter(|(root, _)| on_area.contains(root)).map(|(_, copy)| *copy).collect();
+        super::object::ensure_placed_on_drawing_area(d, &kept_on)?;
+        Ok(ids)
+    })?;
     Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }))
 }
 

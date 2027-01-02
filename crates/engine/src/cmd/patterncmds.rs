@@ -66,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Place Pattern Art",
             [],
             None,
-            "{name, x?, y?} place a copy of pattern `name`'s tile art, as dragging its swatch from the Swatches panel onto an empty part of the canvas does: one group with an unpainted rectangle of the tile at its back, centered on (x, y) (default: the center of the first artboard) in the layer new art goes into, and selected; object.pattern.replaceArt reads the rectangle back as the tile; the pattern does not change; one undo step; refused while a pattern is edited and for a pattern with no art → {id}",
+            "{name, x?, y?} place a copy of pattern `name`'s tile art, as dragging its swatch from the Swatches panel onto an empty part of the canvas does: one group with an unpainted rectangle of the tile at its back, centered on (x, y) (default: the center of the first artboard; an x or y that puts the art completely off the drawing area is refused) in the layer new art goes into, and selected; object.pattern.replaceArt reads the rectangle back as the tile; the pattern does not change; one undo step; refused while a pattern is edited and for a pattern with no art → {id}",
             can_replace_pattern_art,
             pattern_place_art
         ),
@@ -770,12 +770,14 @@ fn pattern_place_art(s: &mut Session, p: &Value) -> Result<Value> {
         art.transform(craft_geom::Affine::translate(at - r.center()), false);
     }
     let parent = s.doc()?.target_parent()?;
+    let given_xy = super::object::gives_xy(p);
     let id = s.edit("Place Pattern Art", |d, sel| {
         let mut art = d.reid_with_connectors(&art);
         art.keep_connector_routes();
         let id = art.id;
         d.insert(parent, usize::MAX, art)?;
         super::intertwine::check_placed(d, &[id], C)?;
+        super::object::ensure_placed_on_drawing_area(d, given_xy.then_some(id).as_slice())?;
         sel.set([id]);
         Ok(id)
     })?;

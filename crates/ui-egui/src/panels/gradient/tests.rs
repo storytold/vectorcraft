@@ -10,23 +10,66 @@ use super::*;
 
 include!("../../tests/support/panels/gradient/tests.rs");
 
-/// Two selected rectangles with ramps of their own, stop 1 selected: the first has [`four_stops`] and the second a red
-/// stop, a faded green one at 20 percent, a yellow one at 50 percent and a blue one.
+/// A red stop, a faded green one at 20 percent, a yellow one at 50 percent and a blue one.
+fn colored_stops() -> Value {
+    json!([
+        {"offset": 0, "color": "#ff0000"},
+        {"offset": 0.2, "color": "#00ff00", "opacity": 0.75},
+        {"offset": 0.5, "color": "#ffff00"},
+        {"offset": 1, "color": "#0000ff"},
+    ])
+}
+
+/// Two selected rectangles with ramps of their own, stop 1 selected: the first has [`four_stops`] and the second
+/// [`colored_stops`].
 fn two_ramps() -> (VectorcraftApp, [NodeId; 2]) {
     let mut app = app(json!({"gradient": {"stops": four_stops()}}));
     let first = app.session.active().unwrap().selection.objects[0];
     app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
     let second = app.session.active().unwrap().selection.objects[0];
-    let stops = json!([
-        {"offset": 0, "color": "#ff0000"},
-        {"offset": 0.2, "color": "#00ff00", "opacity": 0.75},
-        {"offset": 0.5, "color": "#ffff00"},
-        {"offset": 1, "color": "#0000ff"},
-    ]);
-    app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+    app.run("paint.setFill", json!({"gradient": {"stops": colored_stops()}})).unwrap();
     app.run("select.set", json!({"ids": [first.0, second.0]})).unwrap();
     app.run("gradient.selectStop", json!({"index": 1})).unwrap();
     (app, [first, second])
+}
+
+/// An area type frame at `y`, its type path selected.
+fn select_new_type_path(app: &mut VectorcraftApp, y: i32) -> NodeId {
+    let frame = json!({"x": 10, "y": y, "text": "Frame", "area": {"width": 180, "height": 60}});
+    let id = app.run("text.create", frame).unwrap()["id"].as_u64().unwrap();
+    app.run("select.typePath", json!({"ids": [id]})).unwrap();
+    NodeId(id)
+}
+
+/// Two type paths with the ramps of [`two_ramps`], stop 1 selected. The first `selected` of them are selected, with their
+/// fill as the active row when `active`.
+fn two_type_path_ramps(selected: usize, active: bool) -> (VectorcraftApp, [NodeId; 2]) {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let ids = [(10, four_stops()), (100, colored_stops())].map(|(y, stops)| {
+        let id = select_new_type_path(&mut app, y);
+        app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+        id
+    });
+    let frames: Vec<u64> = ids.iter().take(selected).map(|id| id.0).collect();
+    app.run("select.typePath", json!({"ids": frames})).unwrap();
+    if active {
+        app.run("appearance.setActiveItem", json!({"index": 0})).unwrap();
+    }
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    (app, ids)
+}
+
+/// The stops of the gradient fills of the type paths `ids`.
+fn type_path_ramps_of(app: &VectorcraftApp, ids: [NodeId; 2]) -> [Vec<GradientStop>; 2] {
+    let doc = &app.session.doc().unwrap().doc;
+    ids.map(|id| {
+        let vectorcraft_doc::NodeKind::Text(text) = &doc.node(id).unwrap().kind else { panic!("expected a type frame") };
+        match text.type_path_paint.as_ref().expect("the frame has a paint of its own").fill_paint() {
+            Paint::Gradient(g) => g.gradient.stops.clone(),
+            other => panic!("expected a gradient fill, got {other:?}"),
+        }
+    })
 }
 
 /// The stops of the gradient fills of `ids`.
@@ -336,6 +379,26 @@ fn successive_draft_placement_previews_keep_the_ramp_and_fail_without_changing_t
     edit_placement(&mut app, "aspect", -75.0, Live::Released, Some(&draft));
     assert_eq!(active_paint(&app), original);
     assert!(!app.ui.status.is_empty(), "the failed draft reports its error");
+}
+
+/// An Angle scrub on the solid fill of a selected type path turns the same ramp with each value, in one undo step.
+#[test]
+fn successive_draft_placement_previews_turn_the_ramp_of_a_selected_type_path() {
+    let mut app = app(json!({"color": "#20965f"}));
+    select_new_type_path(&mut app, 10);
+    app.run("paint.setFill", json!({"color": "#20965f"})).unwrap();
+    let original = active_paint(&app);
+    let draft = app.session.gradient_from_fill_color(&original).unwrap();
+    let undo = app.session.doc().unwrap().history.undo.len();
+    let steps = [(20.0, Live::Dragging, Some(&draft)), (45.0, Live::Dragging, None), (65.0, Live::Dragging, None), (80.0, Live::Released, None)];
+    for (angle, phase, ramp) in steps {
+        edit_placement(&mut app, "angle", angle, phase, ramp);
+        let shown = current(&app).unwrap_or_else(|| panic!("at {angle} degrees: {}", app.ui.status));
+        assert_eq!((&shown.gradient.stops, shown.angle), (&draft.gradient.stops, angle));
+    }
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "the scrub is one undo step");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(active_paint(&app), original);
 }
 
 impl Rig {
@@ -2773,6 +2836,105 @@ fn a_location_scrub_moves_and_recolors_the_stop_of_each_selected_ramp() {
     assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "the scrub is one undo step");
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(ramps_of(&app, ids), original);
+}
+
+/// During a Location scrub on selected type paths, each opacity chosen fades the scrubbed stop of each of them. The preview
+/// keeps one step that fades the stop and one that moves it.
+#[test]
+fn a_location_scrub_moves_and_fades_the_stop_of_each_selected_type_path() {
+    for (selected, active) in [(1, false), (2, false), (2, true)] {
+        let case = format!("{selected} selected, active row: {active}");
+        let (mut app, ids) = two_type_path_ramps(selected, active);
+        let original = type_path_ramps_of(&app, ids);
+        // A type path that is not selected keeps its ramp.
+        let moved = |ramps: &[Vec<GradientStop>; 2], offset| {
+            let mut moved = with_moved_stops(ramps.clone(), offset);
+            moved[selected..].clone_from_slice(&original[selected..]);
+            moved
+        };
+        let undo = app.session.doc().unwrap().history.undo.len();
+        let id = GestureId::default();
+        apply_location(&mut app, &location_gesture(40.0, &[55.0]), true);
+        assert_eq!(type_path_ramps_of(&app, ids), moved(&original, 0.55), "{case}");
+        let mut faded = original.clone();
+        for (opacity, percent, offset) in [(0.875, 70.0, 0.7), (0.5, 30.0, 0.3), (0.25, 55.0, 0.55)] {
+            for stops in &mut faded {
+                stops[1].opacity = opacity;
+            }
+            let index = app.session.shown_stop().expect("the scrubbed stop is shown");
+            set_stop_opacity(&mut app, index, opacity, Live::Dragging).unwrap();
+            let mut update = EditEvents::new();
+            update.push(EditEvent::update(id, Some(percent)));
+            apply_location(&mut app, &update, true);
+            assert_eq!(type_path_ramps_of(&app, ids), moved(&faded, offset), "{case}: opacity {opacity} at {percent} percent");
+            assert_eq!(preview_steps(open_preview(&app)).1.len(), 2, "{case}: opacity {opacity}");
+        }
+        let mut end = EditEvents::new();
+        end.push(EditEvent::commit(id, Mixed::Same(Some(40.0)), Some(55.0)));
+        apply_location(&mut app, &end, true);
+        assert_eq!(type_path_ramps_of(&app, ids), moved(&faded, 0.55), "{case}");
+        assert!(!app.session.in_interaction(), "{case}: the scrub's end commits its preview");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "{case}: the scrub is one undo step");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(type_path_ramps_of(&app, ids), original, "{case}");
+    }
+}
+
+/// While the open preview shows a stop, a stop edit that follows another one of the same stop on selected type paths takes
+/// its place in the preview.
+#[test]
+fn repeated_stop_edits_on_selected_type_paths_replace_one_another() {
+    let (mut app, ids) = two_type_path_ramps(2, false);
+    let mut faded = type_path_ramps_of(&app, ids);
+    for opacity in [0.875, 0.5, 0.25] {
+        for stops in &mut faded {
+            stops[1].opacity = opacity;
+        }
+        edit_stop(&mut app, 1, json!({"opacity": opacity}), true, None, Live::Dragging).unwrap();
+        // The next edit joins the preview because it shows a stop.
+        assert!(app.session.preview_stop(Some(1)), "opacity {opacity}");
+        assert_eq!(type_path_ramps_of(&app, ids), faded, "opacity {opacity}");
+        assert_eq!(preview_steps(open_preview(&app)).1.len(), 1, "opacity {opacity}");
+    }
+}
+
+/// A stop edit of the active row of selected type paths keeps the edit of their topmost row that came before that row was
+/// the active one.
+#[test]
+fn a_stop_edit_of_the_active_row_keeps_the_one_of_the_topmost_row() {
+    let (mut app, ids) = two_type_path_ramps(2, false);
+    app.session
+        .edit("Add a fill above", |doc, _| {
+            for id in ids {
+                let vectorcraft_doc::NodeKind::Text(text) = &mut doc.node_mut(id).unwrap().kind else { panic!("expected a type frame") };
+                let items = &mut text.type_path_paint.as_deref_mut().unwrap().items;
+                let ramp = items[0].clone();
+                items.push(ramp);
+            }
+            Ok(())
+        })
+        .unwrap();
+    // The opacity of stop 1 in each row of each type path, the topmost row last.
+    let opacities = |app: &VectorcraftApp| {
+        let doc = &app.session.doc().unwrap().doc;
+        ids.map(|id| {
+            let vectorcraft_doc::NodeKind::Text(text) = &doc.node(id).unwrap().kind else { panic!("expected a type frame") };
+            let stop = |item: &vectorcraft_doc::AppearanceItem| match item.paint() {
+                Paint::Gradient(g) => g.gradient.stops[1].opacity,
+                other => panic!("expected a gradient, got {other:?}"),
+            };
+            text.type_path_paint.as_ref().unwrap().items.iter().map(stop).collect::<Vec<_>>()
+        })
+    };
+    let [first, second] = opacities(&app).map(|rows| rows[0]);
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    edit_stop(&mut app, 1, json!({"opacity": 0.5}), true, None, Live::Dragging).unwrap();
+    // The next edit joins the preview because it shows a stop.
+    assert!(app.session.preview_stop(Some(1)));
+    assert_eq!(opacities(&app), [vec![first, 0.5], vec![second, 0.5]]);
+    app.run("appearance.setActiveItem", json!({"index": 0})).unwrap();
+    edit_stop(&mut app, 1, json!({"opacity": 0.25}), true, None, Live::Dragging).unwrap();
+    assert_eq!(opacities(&app), [vec![0.25, 0.5], vec![0.25, 0.5]]);
 }
 
 /// A stop dragged along the slider past its neighbor moves in each selected ramp, which keeps its other stops.

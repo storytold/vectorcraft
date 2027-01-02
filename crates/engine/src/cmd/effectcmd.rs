@@ -694,7 +694,8 @@ fn leave_art(e: &mut Effect) {
     }
 }
 
-/// The effect an apply request names, including the older `id` parameter.
+/// The effect an apply request names, including the older `id` parameter, which is read when
+/// `effect` is not a string: left out, null, or another value in a saved step.
 pub(crate) fn requested_effect(p: &Value) -> Option<&str> {
     str_param(p, "effect").or_else(|| str_param(p, "id"))
 }
@@ -719,6 +720,9 @@ pub fn validate_effect_params(cmd: &str, id: &str, params: &Value) -> Result<()>
 /// A Pathfinder effect on loose objects groups them first. → `{ids, index, item}`.
 pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "effect.apply";
+    if !super::is_reading_saved_step() {
+        super::text_or_null(p, "effect", C)?;
+    }
     let id = requested_effect(p).ok_or_else(|| bad(C, "missing `effect` id"))?;
     // An effect given as `id` names no objects: the targets are read with that `id` left out.
     // The legacy alias has always applied to each path, even when the selection is loose.
@@ -1043,9 +1047,14 @@ fn move_effect(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(effect_reply(&ids, anchor, item.flatten(), index))
 }
 
-/// The ids of the effects `effect.setParams` with `p` edits, for the check of their parameters
-/// (none when `p` doesn't say which: running it reports why).
+/// The ids of the effects `effect.setParams` with `p` edits (none when `p` doesn't say which: running it reports why).
 pub(crate) fn set_params_effects(s: &Session, p: &Value) -> Vec<String> {
+    set_params_edited(s, p).into_iter().map(|(id, _)| id).collect()
+}
+
+/// The effects `effect.setParams` with `p` edits, for the check of their parameters: the id each has once it is edited
+/// and the parameters it has now.
+pub(crate) fn set_params_edited<'a>(s: &'a Session, p: &Value) -> Vec<(String, &'a Value)> {
     const C: &str = "effect.setParams";
     let (Ok(index), Ok(item), Ok(st)) = (index_param(p, "index", C), item_target(s, p, C), s.doc()) else {
         return vec![];
@@ -1055,13 +1064,22 @@ pub(crate) fn set_params_effects(s: &Session, p: &Value) -> Vec<String> {
     // the new effect's parameters.
     let kind = three_d_type(p, C).ok().flatten();
     let warp = p.get("warpStyle").and_then(Value::as_str).filter(|style| effects::WarpStyle::from_id(style).is_some());
-    edited_effect_ids(&st.doc, &targets, kind, warp)
+    edited_effects(&st.doc, &targets, kind, warp)
 }
 
 fn edited_effect_ids(d: &vectorcraft_doc::Document, targets: &[EffectTarget], kind: Option<&str>, warp: Option<&str>) -> Vec<String> {
-    let effect = |&(id, at, index): &(NodeId, Option<usize>, usize)| {
-        let id = &d.node(id)?.appearance.effects_at(at)?.get(index)?.id;
-        Some(edited_effect_id(id, kind, warp))
+    edited_effects(d, targets, kind, warp).into_iter().map(|(id, _)| id).collect()
+}
+
+fn edited_effects<'a>(
+    d: &'a vectorcraft_doc::Document,
+    targets: &[EffectTarget],
+    kind: Option<&str>,
+    warp: Option<&str>,
+) -> Vec<(String, &'a Value)> {
+    let effect = |&(id, at, index): &EffectTarget| {
+        let effect = d.node(id)?.appearance.effects_at(at)?.get(index)?;
+        Some((edited_effect_id(&effect.id, kind, warp), &effect.params))
     };
     targets.iter().filter_map(effect).collect()
 }

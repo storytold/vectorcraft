@@ -923,6 +923,11 @@ impl Document {
         !self.canvas.is_infinite() && misses(r, self.drawing_area())
     }
 
+    /// Does bounding box `r` fall completely off rectangle `da` (typically [`Document::drawing_area`])?
+    pub fn falls_off_rect(r: Rect, da: Rect) -> bool {
+        misses(r, da)
+    }
+
     /// Fast check for whether node `n` falls completely off rectangle `da` (typically
     /// [`Document::drawing_area`]). For paths, avoids measuring Bezier segments whenever any
     /// anchor lies inside `da` or the control-point hull (grown by stroke outset) lies wholly
@@ -959,7 +964,22 @@ impl Document {
     /// Does the artboard rectangle `r` fit entirely within the document's drawing area?
     /// Always `true` on an infinite canvas.
     pub fn artboard_fits_drawing_area(&self, r: Rect) -> bool {
-        self.canvas.is_infinite() || fits(r, self.drawing_area())
+        self.canvas.is_infinite() || Self::artboard_fits_rect(r, self.drawing_area())
+    }
+
+    /// Does the artboard rectangle `r` fit entirely within rectangle `da` (typically [`Document::drawing_area`])?
+    pub fn artboard_fits_rect(r: Rect, da: Rect) -> bool {
+        fits(r, da)
+    }
+
+    /// For each rectangle of `rects`: would a new artboard there fit within the document's drawing area when all of
+    /// them are added? A new artboard that makes the document a large canvas ([`Self::is_large_canvas`]) makes the
+    /// drawing area large. Always `true` on an infinite canvas.
+    pub fn new_artboards_fit_drawing_area(&self, rects: &[Rect]) -> Vec<bool> {
+        let large = self.is_large_canvas() || rects.iter().any(|r| r.width().max(r.height()) > crate::DRAWING_AREA_SIDE);
+        let half = if large { crate::LARGE_CANVAS_HALF } else { crate::DRAWING_AREA_HALF };
+        let area = Rect::from_center_size(self.drawing_area().center(), (2.0 * half, 2.0 * half));
+        rects.iter().map(|r| self.canvas.is_infinite() || fits(*r, area)).collect()
     }
 
     /// Would any new rectangle in `now` move its artboard from inside the drawing area to outside it?

@@ -2126,8 +2126,8 @@ fn paths_pasted_into_a_compound_path_are_centered_without_their_strokes() {
     assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
 }
 
-/// Next to the largest coordinate there is no room to center the paths by the size they get. They stay where they fit,
-/// the paste is not refused, and its reply has a warning, also when they are a quarter of a point off.
+/// Next to the largest coordinate there is no room to center the paths by the size they get. They stay where they fit, a
+/// saved step that pastes them there plays, and its reply has a warning, also when they are a quarter of a point off.
 #[test]
 fn a_paste_with_no_room_to_center_the_objects_leaves_them_where_they_fit() {
     for off in [4.5, 0.25] {
@@ -2135,7 +2135,7 @@ fn a_paste_with_no_room_to_center_the_objects_leaves_them_where_they_fit() {
         let compound = stroked_squares_for_a_compound_path(&mut s, off);
         let (steps, edge) = (s.doc().unwrap().history.undo.len(), -doc(&s).coord_limit());
         // The squares start 30 pt left of their own center, which is `off` right of the center of their strokes.
-        let reply = s.execute("edit.paste", &json!({"center": [edge + 30.0 - off + 0.1, 150]})).unwrap();
+        let reply = s.replay("edit.paste", &json!({"center": [edge + 30.0 - off + 0.1, 150]})).unwrap();
         assert_eq!(reply["warnings"], json!([crate::PASTE_NOT_CENTERED]), "{off}");
         let ids = ids_of(&reply);
         assert_eq!(ids.iter().map(|id| doc(&s).parent_of(*id)).collect::<Vec<_>>(), [Some(compound); 2], "{off}");
@@ -2145,8 +2145,9 @@ fn a_paste_with_no_room_to_center_the_objects_leaves_them_where_they_fit() {
     }
 }
 
-/// At the largest coordinate and past it there is no room for the objects around the point. Paste and Libraries are not
-/// refused there: the objects go to the nearest place where they fit, in one undo step, and the reply has a warning.
+/// At the largest coordinate and past it there is no room for the objects around the point. Paste and Libraries refuse
+/// such a point, as it is off the drawing area, and leave the document as it was. A saved step that has it plays: the
+/// objects go to the nearest place where they fit, in one undo step, and the reply has a warning.
 #[test]
 fn objects_centered_past_the_largest_coordinate_go_where_they_fit() {
     let mut s = session();
@@ -2165,7 +2166,10 @@ fn objects_centered_past_the_largest_coordinate_go_where_they_fit() {
             [("edit.paste", json!({"center": center})), ("library.use", json!({"kind": "graphic", "item": item, "center": center}))]
         {
             let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
-            let reply = s.execute(command, &params).unwrap();
+            let refused = s.execute(command, &params).unwrap_err().to_string();
+            assert!(refused.contains(crate::OFF_DRAWING_AREA_ERR), "{command} {center:?}: {refused}");
+            assert_eq!((&s.doc().unwrap().doc, s.doc().unwrap().history.undo.len()), (&before, steps), "{command} {center:?}");
+            let reply = s.replay(command, &params).unwrap();
             assert_eq!(reply["warnings"], json!([crate::PASTE_NOT_CENTERED]), "{command} {center:?}");
             let b = doc(&s).bounds_of(&ids_of(&reply), false).unwrap();
             assert!((b.width() - 40.0).abs() < 1e-6 && (b.height() - 20.0).abs() < 1e-6, "{command} {center:?}: {b:?}");
@@ -2175,6 +2179,133 @@ fn objects_centered_past_the_largest_coordinate_go_where_they_fit() {
             assert_eq!(s.doc().unwrap().doc, before, "{command} {center:?}");
         }
     }
+}
+
+/// Each command that puts a copy, an instance or a file's art at a place refuses a place completely off the drawing area,
+/// with the error of a move, and leaves the document as it was. A saved step with that place plays in one undo step.
+#[test]
+fn a_place_off_the_drawing_area_is_refused_by_every_placing_command() {
+    let mut s = session();
+    let source_rect = rect(&mut s, 0.0, 0.0, 40.0, 20.0);
+    new_doc(&mut s);
+    let r = rect(&mut s, 0.0, 0.0, 40.0, 20.0);
+    copy(&mut s, &[r]);
+    s.execute("symbol.addFromLibrary", &json!({"library": "basic shapes", "name": "Square"})).unwrap();
+    let (source, own) = (s.documents()[0].uid, s.doc().unwrap().uid);
+    let svg = vectorcraft_format::base64_encode(br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><path d="M0 0H40V20H0Z"/></svg>"#);
+    let calls = |x: f64| {
+        [
+            ("edit.paste", json!({"center": [x, 100]})),
+            ("edit.paste", json!({"dx": x, "dy": 10})),
+            ("edit.pasteWithoutFormatting", json!({"center": [x, 100]})),
+            ("edit.duplicate", json!({"dx": x})),
+            ("edit.dropSelection", json!({"sourceDocument": source, "ids": [source_rect.0], "grab": [5, 5], "at": [x, 50]})),
+            ("symbol.duplicateLinked", json!({"ids": [r.0], "dx": x})),
+            ("symbol.place", json!({"name": "Square", "x": x, "y": 100})),
+            ("symbol.placeFromDocument", json!({"sourceDocument": own, "name": "Square", "x": x})),
+            ("symbol.addFromLibrary", json!({"library": "basic shapes", "name": "Square", "place": true, "x": x})),
+            ("brush.placeArt", json!({"name": "Arrow", "x": x})),
+            ("file.place", json!({"name": "box.svg", "dataBase64": svg, "at": [x, 100]})),
+            ("file.place", json!({"name": "box.svg", "dataBase64": svg, "rect": [x, 100, 40, 20]})),
+        ]
+    };
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    for ((command, far), (_, near)) in calls(20_000.0).into_iter().zip(calls(60.0)) {
+        sel(&mut s, &[r]);
+        let before = (s.doc().unwrap().doc.clone(), steps(&s));
+        let refused = s.execute(command, &far).unwrap_err().to_string();
+        assert!(refused.contains(crate::OFF_DRAWING_AREA_ERR), "{command} {far}: {refused}");
+        assert_eq!((&s.doc().unwrap().doc, steps(&s)), (&before.0, before.1), "{command} {far}");
+
+        s.replay(command, &far).unwrap_or_else(|e| panic!("{command} {far}: {e}"));
+        assert_eq!(steps(&s), before.1 + 1, "{command} {far}");
+        let placed = doc(&s).bounds_of(&s.doc().unwrap().selection.objects, false).unwrap();
+        assert!(placed.x0 > doc(&s).drawing_area().x1, "{command} {far}: {placed:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+
+        sel(&mut s, &[r]);
+        s.execute(command, &near).unwrap_or_else(|e| panic!("{command} {near}: {e}"));
+        assert_eq!(steps(&s), before.1 + 1, "{command} {near}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+/// An object that a paste leaves partly on the drawing area is pasted. One that was off the drawing area when it was
+/// copied or duplicated can go back there in its own document, and Paste in Place refuses it in another document.
+#[test]
+fn objects_at_the_edge_and_from_off_the_drawing_area_keep_their_place() {
+    let mut s = session();
+    let r = rect(&mut s, 0.0, 0.0, 40.0, 20.0);
+    copy(&mut s, &[r]);
+    let edge = doc(&s).drawing_area().x1;
+    let pasted = ids_of(&s.execute("edit.paste", &json!({"center": [edge + 10.0, 100]})).unwrap());
+    assert!((doc(&s).bounds_of(&pasted, false).unwrap().x0 - (edge - 10.0)).abs() < 1e-6);
+
+    let off = rect(&mut s, 20_000.0, 0.0, 40.0, 20.0);
+    copy(&mut s, &[off]);
+    for command in ["edit.pasteInPlace", "edit.duplicate"] {
+        sel(&mut s, &[off]);
+        let ids = ids_of(&s.execute(command, &json!({})).unwrap_or_else(|e| panic!("{command}: {e}")));
+        assert!((doc(&s).bounds_of(&ids, false).unwrap().x0 - 20_000.0).abs() < 1e-6, "{command}");
+    }
+    new_doc(&mut s);
+    let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let refused = s.execute("edit.pasteInPlace", &json!({})).unwrap_err().to_string();
+    assert!(refused.contains(crate::OFF_DRAWING_AREA_ERR), "{refused}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+}
+
+/// Whether an object or an artboard can go back off the drawing area goes by its place at Copy. On an infinite canvas it
+/// was on the drawing area, so Paste in Place refuses it there once the canvas is standard.
+#[test]
+fn what_was_copied_on_an_infinite_canvas_is_not_put_off_the_standard_one() {
+    for (boards, refusal) in [(false, crate::OFF_DRAWING_AREA_ERR), (true, crate::ARTBOARD_OFF_DRAWING_AREA_ERR)] {
+        let mut s = session();
+        s.execute("file.new", &json!({"width": 400, "height": 300, "canvas": "infinite"})).unwrap();
+        if boards {
+            s.execute("artboard.new", &json!({"x": 20_000, "y": 0, "width": 400, "height": 300})).unwrap();
+            s.execute("artboard.copy", &json!({"index": 1, "art": false})).unwrap();
+            s.execute("artboard.delete", &json!({"index": 1})).unwrap();
+        } else {
+            let far = rect(&mut s, 20_000.0, 0.0, 40.0, 20.0);
+            copy(&mut s, &[far]);
+        }
+        s.execute("edit.pasteInPlace", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("document.setup", &json!({"canvas": "standard"})).unwrap();
+        assert!(doc(&s).drawing_area().x1 < 20_000.0, "{:?}", doc(&s).drawing_area());
+        let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let refused = s.execute("edit.pasteInPlace", &json!({})).unwrap_err().to_string();
+        assert!(refused.contains(refusal), "artboard {boards}: {refused}");
+        assert_eq!((&s.doc().unwrap().doc, s.doc().unwrap().history.undo.len()), (&before, steps), "artboard {boards}");
+        s.replay("edit.pasteInPlace", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "artboard {boards}");
+    }
+}
+
+/// A symbol instance that reached onto the drawing area only with its stroke was on it at Copy, also when the symbol is
+/// deleted before the paste.
+#[test]
+fn an_instance_of_a_deleted_symbol_is_not_put_off_the_drawing_area() {
+    let mut s = session();
+    let r = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("stroke.set", &json!({"ids": [r.0], "weight": 40})).unwrap();
+    sel(&mut s, &[r]);
+    let ring = id_of(&s.execute("symbol.new", &json!({"name": "Ring"})).unwrap());
+    let edge = doc(&s).drawing_area().x1;
+    sel(&mut s, &[ring]);
+    s.execute("object.move", &json!({"dx": edge + 10.0, "dy": 0})).unwrap();
+    let left = |visual: bool| doc(&s).bounds_of(&[ring], visual).unwrap().x0;
+    assert!(left(true) < edge && edge < left(false), "{} {edge} {}", left(true), left(false));
+    copy(&mut s, &[ring]);
+    s.execute("edit.clear", &json!({})).unwrap();
+    s.execute("symbol.delete", &json!({"name": "Ring"})).unwrap();
+    let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let refused = s.execute("edit.paste", &json!({"center": [edge + 500.0, 50]})).unwrap_err().to_string();
+    assert!(refused.contains(crate::OFF_DRAWING_AREA_ERR), "{refused}");
+    assert_eq!((&s.doc().unwrap().doc, s.doc().unwrap().history.undo.len()), (&before, steps));
+    s.execute("edit.pasteInPlace", &json!({})).unwrap();
 }
 
 /// Objects wider than the canvas, copied from an infinite canvas, fit nowhere on it. Their paste is refused, and the

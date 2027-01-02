@@ -352,6 +352,27 @@ fn a_file_read_apart_from_the_session_places_as_file_place_does() {
     assert_eq!(s.prepare_place(&q).err().map(|e| e.to_string()), Some(expected));
 }
 
+/// A misspelled key of a Place command is refused when the files are read apart from the session too, before anything reads
+/// them. A saved step that is played keeps the key.
+#[test]
+fn a_file_read_apart_from_the_session_refuses_a_misspelled_key_before_it_is_read() {
+    let mut s = session();
+    let picture = file("red.png", &png(2, 2, [0; 4], None));
+    for (command, given) in [("file.place", picture.clone()), ("file.place.queue", json!({"files": [picture]}))] {
+        let p = with(given, json!({"lnk": false}));
+        let prepared = |s: &Session| match command {
+            "file.place" => s.prepare_place(&p).err(),
+            _ => s.prepare_place_queue(&p).err(),
+        };
+        let expected = s.execute(command, &p).unwrap_err().to_string();
+        assert!(expected.contains("`lnk`; did you mean `link`?"), "{command}: {expected}");
+        assert_eq!(prepared(&s).map(|e| e.to_string()), Some(expected));
+        let outer = s.set_replaying(true);
+        assert_eq!(prepared(&s).map(|e| e.to_string()), None, "{command}: a saved step");
+        s.set_replaying(outer);
+    }
+}
+
 /// Replace swaps the object selected when Place started, even when another one is selected by the
 /// time the file has been read, and the journal replays the same; when that object was deleted or
 /// changed meanwhile, nothing is placed.
@@ -896,7 +917,8 @@ fn a_placed_symbol_instance_is_measured_by_its_art() {
     assert!(close(frame.width(), 200.0) && close(frame.height(), 20.0), "{frame:?}");
 }
 
-/// Crop "crop" still frames the art by its artboard (an SVG by its viewBox), hidden members or not.
+/// Crop "crop" still frames the art by its artboard (an SVG by its viewBox), hidden members or not. `cropTo` is
+/// the same as `crop`.
 #[test]
 fn crop_placement_keeps_the_artboard_with_a_hidden_member() {
     let (mut src, _) = group_with_a_hidden_member();
@@ -905,10 +927,12 @@ fn crop_placement_keeps_the_artboard_with_a_hidden_member() {
     let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><g><rect x="20" y="20" width="40" height="40"/><rect x="100" y="100" width="170" height="42" style="display:none"/></g></svg>"#;
     let cases: [(&str, &[u8]); 3] = [("pair.eps", &eps), ("pair.vectorcraft", &native), ("pair.svg", svg)];
     for (name, bytes) in cases {
-        let mut s = session();
-        assert_eq!(info_size(&mut s, name, bytes, json!({"crop": "crop"})), (400.0, 300.0), "{name}");
-        let r = place(&mut s, name, bytes, json!({"crop": "crop"}));
-        assert_eq!((r["width"].as_f64(), r["height"].as_f64()), (Some(400.0), Some(300.0)), "{name}: {r}");
+        for params in [json!({"crop": "crop"}), json!({"cropTo": "crop"})] {
+            let mut s = session();
+            assert_eq!(info_size(&mut s, name, bytes, params.clone()), (400.0, 300.0), "{name} {params}");
+            let r = place(&mut s, name, bytes, params.clone());
+            assert_eq!((r["width"].as_f64(), r["height"].as_f64()), (Some(400.0), Some(300.0)), "{name} {params}: {r}");
+        }
     }
 }
 
@@ -1432,6 +1456,57 @@ fn hpgl_cursor_click_keeps_native_size_and_drag_keeps_every_page() {
     }
 }
 
+/// `file.place.info` describes the pages of an HP-GL plot that `file.place` keeps with the same `at`, and every page
+/// with `rect` or `replace: true`.
+#[test]
+fn hpgl_place_info_reports_the_pages_kept_for_placement() {
+    let plot = |pages: usize| file("pages.plt", format!("IN;SP1;{}", "PA0,0;PD10000000,10000000;PU;PG;".repeat(pages)).as_bytes());
+    let mut s = session();
+    let size = |info: &Value| (info["width"].as_f64().unwrap(), info["height"].as_f64().unwrap());
+    let leaves_out_pages =
+        |info: &Value| info["warnings"].as_array().unwrap().iter().any(|warning| warning == "pages that don't fit on the canvas were left out");
+
+    // Centered on the origin, 11 of the 12 rows of five pages fit.
+    let rows = plot(60);
+    let kept = s.execute("file.place.info", &rows).unwrap();
+    assert!(leaves_out_pages(&kept), "{kept}");
+    for every_page in [json!({"rect": [0, 0, 100, 100]}), json!({"replace": true})] {
+        let info = s.execute("file.place.info", &with(rows.clone(), every_page)).unwrap();
+        assert!(!leaves_out_pages(&info) && size(&info).1 > size(&kept).1, "{info}");
+    }
+
+    // Centered 1,000,000 pt from the right edge of the canvas, two pages fit.
+    let at_edge = with(plot(27), json!({"at": [3_000_000, 0]}));
+    let info = s.execute("file.place.info", &at_edge).unwrap();
+    assert!(leaves_out_pages(&info), "{info}");
+    // Only a saved step places art there, off the drawing area.
+    let placed = s.replay("file.place", &at_edge).unwrap();
+    let group = node(&s, &placed["ids"][0]);
+    assert_eq!(group.children().unwrap().len(), 2);
+    let (width, height) = size(&info);
+    let bounds = group.visual_bounds().unwrap();
+    assert!((width - bounds.width()).abs() < 0.01 && (height - bounds.height()).abs() < 0.01, "{info}: {bounds:?}");
+}
+
+/// A `rect`, `at` or `replace` that `file.place` refuses is refused by `file.place.info` too, for any file.
+#[test]
+fn place_info_rejects_malformed_placement_values_for_a_png() {
+    let mut s = session();
+    let entry = file("tiny.png", &png(4, 2, [20, 40, 60, 255], None));
+    for (key, value, expected) in [
+        ("rect", json!([0, 0, 0, 5]), "rect must be [x, y, width, height] with a positive width and height"),
+        ("at", json!([1]), "at must be [x, y]"),
+        ("replace", json!(1), "`replace` must be true or false"),
+    ] {
+        let mut params = entry.clone();
+        params[key] = value;
+        match s.execute("file.place.info", &params) {
+            Err(EngineError::BadParams { cmd, msg }) => assert_eq!((cmd.as_str(), msg.as_str()), ("file.place.info", expected)),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 /// A headless click of the place cursor shows the notes of the HP-GL plot it places, as the
 /// `warnings` that `file.place` returns for the pages it leaves out at the canvas edge.
 #[test]
@@ -1646,7 +1721,7 @@ fn a_saved_place_queue_step_plays_with_a_key_it_does_not_read() {
     let step = json!({"paths": [path.to_string_lossy()], "path": []});
     let mut s = session();
     let refused = s.prepare_place_queue(&step).map(drop).unwrap_err().to_string();
-    assert!(refused.contains("`path` must be a string"), "{refused}");
+    assert!(refused.contains("`path`; did you mean `paths`?"), "{refused}");
     s.replay("file.place.queue", &step).unwrap();
     assert_eq!(s.tool_id(), "place");
     assert_eq!(s.tool_options()["names"], json!(["image.png"]));
@@ -1874,6 +1949,18 @@ fn an_svg_placed_with_crop_is_framed_by_its_viewbox() {
         let mut s = session();
         let r = place(&mut s, "glyph.svg", svg, extra);
         assert!(near(path_bounds(&s, &r["ids"][0]), Rect::new(120.0, 100.0, 280.0, 300.0)), "{r}");
+    }
+    // A saved step reads a null as left out. A new call refuses it and places nothing.
+    for key in ["cropTo", "crop"] {
+        let mut s = session();
+        let mut step = file("glyph.svg", svg);
+        step["rect"] = json!([100, 100, 200, 200]);
+        step[key] = Value::Null;
+        let e = s.execute("file.place", &step).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{key}` must be a string")), "{e}");
+        assert!(top_children(&s).is_empty(), "{key}");
+        let r = s.replay("file.place", &step).unwrap();
+        assert!(near(path_bounds(&s, &r["ids"][0]), Rect::new(120.0, 100.0, 280.0, 300.0)), "{key}: {r}");
     }
 }
 
