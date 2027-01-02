@@ -344,7 +344,7 @@ use write_fonts::{
         fvar::{AxisInstanceArrays, Fvar, InstanceRecord, VariationAxisRecord},
         gdef::{CaretValue, Gdef, LigCaretList, LigGlyph},
         gsub::{
-            AlternateSet, AlternateSubstFormat1, Gsub, Ligature, LigatureSet, LigatureSubstFormat1, ReverseChainSingleSubstFormat1,
+            AlternateSet, AlternateSubstFormat1, Gsub, Ligature, LigatureSet, LigatureSubst, LigatureSubstFormat1, ReverseChainSingleSubstFormat1,
             SingleSubstFormat2, SubstitutionChainContext, SubstitutionLookup,
         },
         gvar::{GlyphDelta, GlyphDeltas, GlyphVariations, Gvar, Tent},
@@ -2378,7 +2378,7 @@ fn add_gsub(font: &mut FontBuilder<'_>, letters: &Letters, ids: &BTreeMap<char, 
             })
             .collect();
         let coverage = sets.keys().copied().collect();
-        LigatureSubstFormat1::new(coverage, sets.into_values().collect())
+        LigatureSubst::from(LigatureSubstFormat1::new(coverage, sets.into_values().collect()))
     };
     if !plan.ligatures.is_empty() {
         let sub = ligature_table(&plan.ligatures);
@@ -2394,7 +2394,7 @@ fn add_gsub(font: &mut FontBuilder<'_>, letters: &Letters, ids: &BTreeMap<char, 
         let sets = plan.alternates.values().map(|v| AlternateSet::new(v.iter().map(id).collect())).collect();
         let sub = AlternateSubstFormat1::new(coverage, sets);
         features.push(FeatureRecord::new(Tag::new(b"salt"), Feature::new(None, vec![lookups.len() as u16])));
-        lookups.push(SubstitutionLookup::Alternate(Lookup::new(LookupFlag::empty(), vec![sub])));
+        lookups.push(SubstitutionLookup::Alternate(Lookup::new(LookupFlag::empty(), vec![sub.into()])));
     }
     if !plan.fractions.is_empty() {
         let ligature_lookup = lookups.len() as u16;
@@ -2423,7 +2423,7 @@ fn add_gsub(font: &mut FontBuilder<'_>, letters: &Letters, ids: &BTreeMap<char, 
             .contextual
             .iter()
             .map(|((before, source, after), target)| {
-                ReverseChainSingleSubstFormat1::new(cover(source), vec![cover(before)], vec![cover(after)], vec![id(target)])
+                ReverseChainSingleSubstFormat1::new(cover(source), vec![cover(before)], vec![cover(after)], vec![id(target)]).into()
             })
             .collect();
         features.push(FeatureRecord::new(Tag::new(b"calt"), Feature::new(None, vec![lookups.len() as u16])));

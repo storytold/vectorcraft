@@ -256,7 +256,8 @@ mod tests {
             ("e\u{180B}", &typed, "e", true),
             ("e\u{200B}e", &typed, "e ", true),
             ("e\u{200B}e", &typed, "e", false),
-            ("e\u{180F}", &typed, "e ", false),
+            ("e\u{180F}", &typed, "e ", true),
+            ("e\u{1BCA0}", &typed, "e ", false),
             // White space can come from another font, a mark on it cannot.
             ("\u{A0}\u{301}", &typed, "e\u{301}", true),
             ("\u{A0}\u{301}", &typed, "eé", false),

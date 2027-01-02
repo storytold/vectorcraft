@@ -1009,12 +1009,20 @@ impl ttf_parser::OutlineBuilder for Pen {
     }
 }
 
+/// The font `bytes` as the shaper reads it, at its default place on the axes. Its instances share its layout tables.
+pub(crate) fn shaping_font(bytes: &[u8]) -> Result<harfrust::Font, String> {
+    #[cfg(test)]
+    SHAPING_FONTS_READ.set(SHAPING_FONTS_READ.get() + 1);
+    harfrust::Font::new(bytes.to_vec(), 0).ok_or_else(|| "The font cannot be read.".into())
+}
+
+/// Moves `face` to the place on the axes that `features` previews, and gives `font` at the same place.
 pub(crate) fn proof_instance(
     face: &mut ttf_parser::Face<'_>,
-    hb: &harfrust::FontRef<'_>,
+    font: &harfrust::Font,
     letters: &Letters,
     features: &Features,
-) -> Result<harfrust::ShaperInstance, String> {
+) -> Result<harfrust::Font, String> {
     let mut set_variation = |tag: &[u8; 4], value| {
         let tag = ttf_parser::Tag::from_bytes(tag);
         if !face.variation_axes().into_iter().any(|axis| axis.tag == tag) {
@@ -1042,8 +1050,8 @@ pub(crate) fn proof_instance(
         set_variation(b"opsz", range.coordinate_value(features.preview_optical_size.unwrap_or(range.default)))?;
     }
     // Use the outline parser's normalized coordinates in axis order for shaping, too.
-    let coords = face.variation_coordinates().iter().map(|coord| harfrust::NormalizedCoord::from_bits(coord.get()));
-    Ok(harfrust::ShaperInstance::from_coords(hb, coords))
+    let coords = face.variation_coordinates().iter().map(|coord| harfrust::font::NormalizedCoord::from_bits(coord.get()));
+    Ok(font.instance_builder().normalized_coords(coords).build())
 }
 
 /// A glyph [`shape_line`] places: its id, its pen position and vertical offset in font units, and
@@ -1055,53 +1063,66 @@ pub(crate) type Shaped = (ttf_parser::GlyphId, f32, f32, Option<vectorcraft_colo
 
 type ProofLayers<'a> = BTreeMap<u16, (char, &'a [(char, [u8; 3])])>;
 
-/// The font-wide data shared by the shapers for a face's instances.
+/// The font-wide data that the lines set in a font share at every place on its axes.
 pub(crate) struct ShapeData<'a> {
-    data: harfrust::ShaperData,
+    /// The font to take instances of ([`proof_instance`]).
+    pub(crate) font: harfrust::Font,
     layers: ProofLayers<'a>,
 }
 
 #[cfg(test)]
 thread_local! {
-    pub(crate) static SHAPE_DATA_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How often this thread has read a font for the shaper ([`shaping_font`]).
+    pub(crate) static SHAPING_FONTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl<'a> ShapeData<'a> {
-    pub(crate) fn new(face: &ttf_parser::Face<'_>, hb: &harfrust::FontRef<'_>, letters: &'a Letters) -> Self {
-        #[cfg(test)]
-        SHAPE_DATA_BUILDS.set(SHAPE_DATA_BUILDS.get() + 1);
-        Self { data: harfrust::ShaperData::new(hb), layers: proof_layers(letters, face) }
+    /// For the font `bytes`, which `face` is read from.
+    pub(crate) fn new(face: &ttf_parser::Face<'_>, bytes: &[u8], letters: &'a Letters) -> Result<Self, String> {
+        Ok(Self { font: shaping_font(bytes)?, layers: proof_layers(letters, face) })
     }
+}
 
-    pub(crate) fn shaper<'b>(&'b self, hb: &harfrust::FontRef<'b>, instance: &'b harfrust::ShaperInstance) -> harfrust::Shaper<'b> {
-        self.data.shaper(hb).instance(Some(instance)).build()
+/// Replaces the text in `buffer` by its glyphs in `font`, with the metrics that `metrics` gives.
+fn shape_buffer(
+    font: &harfrust::Font,
+    buffer: &mut harfrust::Buffer,
+    options: &[harfrust::Feature],
+    metrics: &dyn harfrust::FontFuncs,
+) -> Result<(), String> {
+    let font = harfrust::ShaperFont::new(font).with_font_funcs(Some(metrics));
+    harfrust::shape(&font, buffer, harfrust::ShapeOptions::new().features(options)).map_err(|error| error.to_string())?;
+    if !buffer.allocation_successful() {
+        return Err("The sample needs more room or more steps than the shaper allows.".into());
     }
+    Ok(())
 }
 
 /// The glyphs [`shape_glyphs`] places, with the glyphs the font gives no color in black, and the line's advance in font
 /// units.
 pub(crate) fn shape_line(
     face: &ttf_parser::Face<'_>,
-    shaper: &harfrust::Shaper<'_>,
+    font: &harfrust::Font,
     data: &ShapeData<'_>,
     bidi: &unicode_bidi::BidiInfo<'_>,
     line: std::ops::Range<usize>,
     letters: &Letters,
     features: &Features,
 ) -> Result<(Vec<Placed>, f32), String> {
-    let (glyphs, advance, _) = shape_glyphs(face, shaper, data, bidi, line, letters, features)?;
+    let (glyphs, advance, _) = shape_glyphs(face, font, data, bidi, line, letters, features)?;
     let black = || vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
     Ok((glyphs.into_iter().map(|(glyph, x, y, paint)| (glyph, x, y, paint.unwrap_or_else(black))).collect(), advance))
 }
 
-/// The glyphs in `line` shaped by `shaper`, in visual order, with each
+/// The glyphs in `line` shaped in `font`, `face` at its place on the axes, in visual order, with each
 /// color glyph replaced by its layers in the preview palette, and the line's advance in font units.
 /// `bidi` holds the paragraph analysis of the text that contains the line.
-/// An error names the part of the text the font has no glyph for. In a preview those parts take the font's box and are
-/// the last value.
+/// Outside a preview, text that the font has no glyph for is an error that names it. In a preview that text takes the
+/// font's box and is the last value. A line that the shaper cannot shape within its limits is an error in both, and
+/// that error names no text.
 pub(crate) fn shape_glyphs(
     face: &ttf_parser::Face<'_>,
-    shaper: &harfrust::Shaper<'_>,
+    font: &harfrust::Font,
     data: &ShapeData<'_>,
     bidi: &unicode_bidi::BidiInfo<'_>,
     line: std::ops::Range<usize>,
@@ -1109,15 +1130,15 @@ pub(crate) fn shape_glyphs(
     features: &Features,
 ) -> Result<(Vec<Shaped>, f32, String), String> {
     let mut placed = PlacedGlyphs::default();
-    let x = shape_runs(face, shaper, bidi, line, features, |placement| placed.add(face, data, letters, features, &placement))?;
+    let x = shape_runs(face, font, bidi, line, features, |placement| placed.add(face, data, letters, features, &placement))?;
     Ok((placed.positions, x as f32, placed.missing))
 }
 
-/// The glyphs of `line` set from top to bottom by `shaper`, as [`shape_glyphs`] gives them, and the length of the line in
+/// The glyphs of `line` set from top to bottom in `font`, as [`shape_glyphs`] gives them, and the length of the line in
 /// font units. The line starts at height zero and runs down, and the middle of each glyph's advance is at zero.
 pub(crate) fn shape_vertical_glyphs(
     face: &ttf_parser::Face<'_>,
-    shaper: &harfrust::Shaper<'_>,
+    font: &harfrust::Font,
     data: &ShapeData<'_>,
     line: &str,
     letters: &Letters,
@@ -1127,13 +1148,11 @@ pub(crate) fn shape_vertical_glyphs(
     let mut y = 0;
     for range in crate::font_opentype::script_runs(line, 0..line.len(), false) {
         let run = &line[range];
-        let mut buffer = harfrust::UnicodeBuffer::new();
-        buffer.push_str(run);
-        buffer.set_direction(harfrust::Direction::TopToBottom);
-        buffer.guess_segment_properties();
-        let options = preview_shaping(features);
-        let mut metrics = VerticalOrigins(face);
-        let shaped = shaper.shape(buffer, harfrust::ShapeOptions::new().features(&options).font_funcs(Some(&mut metrics)));
+        let mut shaped = harfrust::Buffer::new();
+        shaped.push_str(run);
+        shaped.set_direction(harfrust::Direction::TopToBottom);
+        shaped.guess_segment_properties();
+        shape_buffer(font, &mut shaped, &preview_shaping(features), &VerticalOrigins(face))?;
         for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
             let placement = Placement {
                 glyph: ttf_parser::GlyphId(info.glyph_id as u16),
@@ -1189,7 +1208,7 @@ impl PlacedGlyphs {
 }
 
 /// The part of `run` that the glyphs of the cluster at `start` stand for.
-fn cluster_text<'t>(run: &'t str, shaped: &harfrust::GlyphBuffer, start: u32) -> &'t str {
+fn cluster_text<'t>(run: &'t str, shaped: &harfrust::Buffer, start: u32) -> &'t str {
     let end = shaped.glyph_infos().iter().map(|glyph| glyph.cluster).filter(|&offset| offset > start).min();
     run.get(start as usize..end.map_or(run.len(), |end| end as usize)).unwrap_or(run)
 }
@@ -1208,9 +1227,9 @@ fn preview_shaping(features: &Features) -> Vec<harfrust::Feature> {
 /// the chosen place on the axes, which would move the origin of a TrueType glyph with its top.
 struct VerticalOrigins<'a>(&'a ttf_parser::Face<'a>);
 
-impl harfrust::font::FontFuncs for VerticalOrigins<'_> {
-    fn vertical_origin(&mut self, builtin: &harfrust::font::BuiltinFontFuncs<'_>, glyph: harfrust::GlyphId) -> (i32, i32) {
-        let (x, y) = builtin.vertical_origin(glyph);
+impl harfrust::FontFuncs for VerticalOrigins<'_> {
+    fn glyph_v_origin(&self, font: &harfrust::ShaperFont<'_, '_>, glyph: harfrust::GlyphId) -> (i32, i32) {
+        let (x, y) = font.default_glyph_v_origin(glyph);
         let tables = self.0.tables();
         let own = || {
             let id = ttf_parser::GlyphId(u16::try_from(glyph.to_u32()).ok()?);
@@ -1241,13 +1260,14 @@ impl Placement<'_> {
     }
 }
 
+/// The advances of the font's own tables that the shaper asked for, by glyph.
 #[derive(Default)]
-struct ProofMetrics(std::collections::BTreeMap<u32, i32>);
+struct ProofMetrics(std::cell::RefCell<std::collections::BTreeMap<u32, i32>>);
 
-impl harfrust::font::FontFuncs for ProofMetrics {
-    fn advance_width(&mut self, builtin: &harfrust::font::BuiltinFontFuncs<'_>, glyph: harfrust::GlyphId) -> i32 {
-        let advance = builtin.advance_width(glyph);
-        self.0.insert(glyph.to_u32(), advance);
+impl harfrust::FontFuncs for ProofMetrics {
+    fn glyph_h_advance(&self, font: &harfrust::ShaperFont<'_, '_>, glyph: harfrust::GlyphId) -> i32 {
+        let advance = font.default_glyph_h_advance(glyph);
+        self.0.borrow_mut().insert(glyph.to_u32(), advance);
         advance
     }
 }
@@ -1257,22 +1277,19 @@ fn proof_layers<'a>(letters: &'a Letters, face: &ttf_parser::Face<'_>) -> ProofL
 }
 
 fn shape_proof(
-    hb: &harfrust::FontRef<'_>,
-    instance: &harfrust::ShaperInstance,
+    font: &harfrust::Font,
     sample: &str,
     face: &ttf_parser::Face<'_>,
     features: &Features,
     mut visit: impl FnMut(Placement<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let data = harfrust::ShaperData::new(hb);
-    let shaper = data.shaper(hb).instance(Some(instance)).build();
     let text: String = sample.chars().take(80).collect();
     let bidi = unicode_bidi::BidiInfo::new(&text, None);
     let visit = |placement: Placement<'_>| {
         placement.check()?;
         visit(placement)
     };
-    shape_runs(face, &shaper, &bidi, 0..text.len(), features, visit).map(|_| ())
+    shape_runs(face, font, &bidi, 0..text.len(), features, visit).map(|_| ())
 }
 
 /// The kerning of two glyphs, in reading order, in the `GPOS` table of a font that this module compiled. As in a shaper,
@@ -1296,11 +1313,11 @@ fn pair_kerning(face: &ttf_parser::Face<'_>, first: ttf_parser::GlyphId, second:
     subtables.find_map(adjustment).unwrap_or(0)
 }
 
-/// Shape `line` of the text `bidi` analyzes with `shaper`, passing each glyph to `visit` in visual
+/// Shape `line` of the text `bidi` analyzes in `font`, passing each glyph to `visit` in visual
 /// order → the line's advance in font units. Glyph 0 is a part of the text the font has no glyph for.
 fn shape_runs<'t>(
     face: &ttf_parser::Face<'_>,
-    shaper: &harfrust::Shaper<'_>,
+    font: &harfrust::Font,
     bidi: &unicode_bidi::BidiInfo<'t>,
     line: std::ops::Range<usize>,
     features: &Features,
@@ -1324,13 +1341,13 @@ fn shape_runs<'t>(
                 previous = None;
             }
             let run = &text[range.clone()];
-            let mut buffer = harfrust::UnicodeBuffer::new();
-            buffer.push_str(run);
-            buffer.set_direction(if levels[range.start].is_rtl() { harfrust::Direction::RightToLeft } else { harfrust::Direction::LeftToRight });
-            buffer.guess_segment_properties();
-            let options = preview_shaping(features);
-            let mut metrics = ProofMetrics::default();
-            let shaped = shaper.shape(buffer, harfrust::ShapeOptions::new().features(&options).font_funcs(Some(&mut metrics)));
+            let mut shaped = harfrust::Buffer::new();
+            shaped.push_str(run);
+            shaped.set_direction(if levels[range.start].is_rtl() { harfrust::Direction::RightToLeft } else { harfrust::Direction::LeftToRight });
+            shaped.guess_segment_properties();
+            let metrics = ProofMetrics::default();
+            shape_buffer(font, &mut shaped, &preview_shaping(features), &metrics)?;
+            let advances = metrics.0.into_inner();
             // Kerning between runs pairs spacing glyphs and skips positioned marks.
             let kerning_glyph = |glyph: &&harfrust::GlyphInfo| {
                 face.tables().gdef.and_then(|gdef| gdef.glyph_class(ttf_parser::GlyphId(glyph.glyph_id as u16)))
@@ -1351,8 +1368,7 @@ fn shape_runs<'t>(
             for (index, (info, pos)) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()).enumerate() {
                 let id = ttf_parser::GlyphId(info.glyph_id as u16);
                 let cluster = cluster_text(run, &shaped, info.cluster);
-                let nominal_advance = metrics
-                    .0
+                let nominal_advance = advances
                     .get(&info.glyph_id)
                     .and_then(|&width| u16::try_from(width).ok())
                     .or_else(|| face.glyph_hor_advance(id))
@@ -1375,15 +1391,13 @@ fn shape_runs<'t>(
 
 pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
     let mut face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
-    let hb = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
-    let instance = proof_instance(&mut face, &hb, letters, features)?;
-    let data = ShapeData::new(&face, &hb, letters);
-    let shaper = data.shaper(&hb, &instance);
+    let data = ShapeData::new(&face, bytes, letters)?;
+    let font = proof_instance(&mut face, &data.font, letters, features)?;
     let mut image = tiny_skia::Pixmap::new(840, 180).ok_or("Cannot allocate the preview.")?;
     image.fill(tiny_skia::Color::WHITE);
     let text: String = sample.chars().take(80).collect();
     let bidi = unicode_bidi::BidiInfo::new(&text, None);
-    let (positions, _) = shape_line(&face, &shaper, &data, &bidi, 0..text.len(), letters, features)?;
+    let (positions, _) = shape_line(&face, &font, &data, &bidi, 0..text.len(), letters, features)?;
     let (mut left, mut right) = (0.0_f32, 0.0_f32);
     let bounds = face.global_bounding_box();
     let mut top = f32::from(bounds.y_max.max(face.ascender()));
@@ -1468,8 +1482,7 @@ fn filled_layer_bounds(face: &ttf_parser::Face<'_>, layer: ttf_parser::GlyphId) 
 
 pub fn spacing_proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<Vec<SpacingGlyph>, String> {
     let mut face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
-    let hb = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
-    let instance = proof_instance(&mut face, &hb, letters, features)?;
+    let font = proof_instance(&mut face, &shaping_font(bytes)?, letters, features)?;
     let layers = proof_layers(letters, &face);
     let default_face = if face.is_variable() { Some(ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?) } else { None };
     // A font whose bearing changes are not stored varies them with its outlines.
@@ -1478,7 +1491,7 @@ pub fn spacing_proof(bytes: &[u8], sample: &str, letters: &Letters, features: &F
     let mut rows = Vec::new();
     let mut layer_bounds = std::collections::BTreeMap::new();
     for (index, line) in lines.into_iter().enumerate() {
-        shape_proof(&hb, &instance, line, &face, features, |placement| {
+        shape_proof(&font, line, &face, features, |placement| {
             let glyph = placement.glyph;
             let advance = placement.nominal_advance;
             let mut left = i32::from(face.glyph_hor_side_bearing(glyph).ok_or("The glyph has no left side bearing.")?);
@@ -3915,6 +3928,16 @@ mod tests {
         Ok(doc)
     }
 
+    /// The places of the glyphs of `text` in the font `bytes`, as the shaper sets it without a preview.
+    fn shaped_positions(bytes: &[u8], text: &str) -> Result<Vec<harfrust::GlyphPosition>, String> {
+        let font = shaping_font(bytes)?;
+        let mut buffer = harfrust::Buffer::new();
+        buffer.push_str(text);
+        buffer.guess_segment_properties();
+        harfrust::shape(&harfrust::ShaperFont::new(&font), &mut buffer, harfrust::ShapeOptions::new()).map_err(|error| error.to_string())?;
+        Ok(buffer.glyph_positions().to_vec())
+    }
+
     #[test]
     fn components_and_anchors_follow_custom_metrics() -> crate::Result<()> {
         let command = "document.exportFont";
@@ -3939,15 +3962,9 @@ mod tests {
         // A sits at its custom bearing, and the accent meets A's moved top anchor.
         assert_eq!(bounds('Á'), Some((30, 0, 274, 780)));
         assert_eq!((advance('Á'), advance('\u{301}')), (Some(400), Some(0)));
-        let font = harfrust::FontRef::from_index(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
-        let data = harfrust::ShaperData::new(&font);
-        let shaper = data.shaper(&font).build();
         // Shaping composes A and the acute into the mapped Á, so B carries the mark.
-        let mut text = harfrust::UnicodeBuffer::new();
-        text.push_str("B\u{301}");
-        text.guess_segment_properties();
-        let shaped = shaper.shape(text, harfrust::ShapeOptions::new());
-        let mark = shaped.glyph_positions().get(1).ok_or_else(|| bad(command, "Missing mark."))?;
+        let shaped = shaped_positions(&bytes, "B\u{301}").map_err(|error| bad(command, error))?;
+        let mark = shaped.get(1).ok_or_else(|| bad(command, "Missing mark."))?;
         // The offset is measured from the pen position after B's 400-unit advance.
         assert_eq!((mark.x_offset, mark.y_offset, mark.x_advance), (-20 - 400, 700, 0));
 
@@ -4139,14 +4156,8 @@ mod tests {
         assert_eq!(bounds('Á'), Some((40, 0, 240, 780)));
         let advance = |ch| face.glyph_index(ch).and_then(|id| face.glyph_hor_advance(id));
         assert_eq!((advance('A'), advance('Á')), (Some(280), Some(280)));
-        let font = harfrust::FontRef::from_index(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
-        let data = harfrust::ShaperData::new(&font);
-        let shaper = data.shaper(&font).build();
-        let mut text = harfrust::UnicodeBuffer::new();
-        text.push_str("B\u{301}");
-        text.guess_segment_properties();
-        let shaped = shaper.shape(text, harfrust::ShapeOptions::new());
-        let mark = shaped.glyph_positions().get(1).ok_or_else(|| bad(command, "Missing mark."))?;
+        let shaped = shaped_positions(&bytes, "B\u{301}").map_err(|error| bad(command, error))?;
+        let mark = shaped.get(1).ok_or_else(|| bad(command, "Missing mark."))?;
         // B's anchor at 140 less the mark's anchor at 40, measured from the pen after B's 280-unit advance.
         assert_eq!((mark.x_offset, mark.y_offset), (140 - 40 - 280, 700));
         Ok(())
@@ -6317,17 +6328,17 @@ mod tests {
         let mut features = Features { width_axis: true, slant_axis: true, ..Default::default() };
         features.apply(&mut letters)?;
         let bytes = export(&letters, "Proof Axes", "", "ttf")?;
-        let hb = harfrust::FontRef::from_index(&bytes, 0).map_err(|e| e.to_string())?;
+        let font = shaping_font(&bytes)?;
         let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
 
         for (width, slant) in [(78, -11), (100, 0), (75, -12), (99, -1)] {
             features.preview_width = width;
             features.preview_slant = slant;
-            let instance = proof_instance(&mut face, &hb, &letters, &features)?;
+            let instance = proof_instance(&mut face, &font, &letters, &features)?;
             let outlines: Vec<_> = face.variation_coordinates().iter().map(|coord| coord.get()).collect();
             assert_eq!(outlines.len(), 2);
-            // HarfRust represents an all-default instance with no coordinate entries.
-            let coords = instance.coords();
+            // The shaper's font has no coordinates at the default place on all axes.
+            let coords = instance.normalized_coords();
             let shaping = if coords.is_empty() { vec![0; outlines.len()] } else { coords.iter().map(|coord| coord.to_bits()).collect() };
             assert_eq!(outlines, shaping, "proof width {width}, slant {slant}");
         }

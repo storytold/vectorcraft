@@ -1010,7 +1010,7 @@ pub fn half_form_font(half: bool) -> Option<Vec<u8>> {
         let coverage = CoverageFormat1::new(vec![gid('K')?]);
         let subst = LigatureSubstFormat1::new(coverage.into(), vec![LigatureSet::new(vec![Ligature::new(gid('k')?, vec![gid('.')?])])]);
         let features = FeatureList::new(vec![FeatureRecord::new(Tag::new(b"half"), Feature::new(None, vec![0]))]);
-        let lookups = SubstitutionLookupList::new(vec![SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![subst]))]);
+        let lookups = SubstitutionLookupList::new(vec![SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![subst.into()]))]);
         (features, lookups)
     } else {
         (FeatureList::new(vec![]), SubstitutionLookupList::new(vec![]))
@@ -1069,7 +1069,7 @@ pub fn conjunct_font() -> Option<Vec<u8>> {
     ]);
     let lookups = SubstitutionLookupList::new(vec![
         SubstitutionLookup::Single(Lookup::new(Default::default(), vec![aalt.into()])),
-        SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![half])),
+        SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![half.into()])),
         SubstitutionLookup::Single(Lookup::new(Default::default(), vec![salt.into()])),
     ]);
     let langsys = || Script::new(Some(LangSys::new(vec![0, 1, 2])), vec![]);
@@ -1125,9 +1125,9 @@ pub fn matra_font() -> Option<Vec<u8>> {
         FeatureRecord::new(Tag::new(b"ss01"), Feature::new(None, vec![2])),
     ]);
     let lookups = SubstitutionLookupList::new(vec![
-        SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![nukt])),
+        SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![nukt.into()])),
         SubstitutionLookup::Single(Lookup::new(Default::default(), vec![salt.into()])),
-        SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![ss01])),
+        SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![ss01.into()])),
     ]);
     let scripts = ScriptList::new(vec![ScriptRecord::new(Tag::new(b"dev2"), Script::new(Some(LangSys::new(vec![0, 1, 2])), vec![]))]);
     builder.add_table(&Gsub::new(scripts, features, lookups)).ok()?;
@@ -1192,7 +1192,7 @@ pub fn lam_alef_font(feature: &[u8; 4]) -> Option<Vec<u8>> {
         FeatureRecord::new(Tag::new(b"salt"), Feature::new(None, vec![1])),
     ]);
     let lookups = SubstitutionLookupList::new(vec![
-        SubstitutionLookup::Ligature(Lookup::new(LookupFlag::IGNORE_MARKS, vec![subst])),
+        SubstitutionLookup::Ligature(Lookup::new(LookupFlag::IGNORE_MARKS, vec![subst.into()])),
         SubstitutionLookup::Single(Lookup::new(Default::default(), vec![salt.into()])),
     ]);
     let scripts = ScriptList::new(vec![ScriptRecord::new(Tag::new(b"arab"), Script::new(Some(LangSys::new(vec![0, 1])), vec![]))]);
@@ -1326,7 +1326,10 @@ pub fn alternates_font(aalt: bool) -> Option<Vec<u8>> {
     let single = |to: GlyphId16| SingleSubst::from(SingleSubstFormat2::new(cover().into(), vec![to]));
     let lookup = |subtable: SingleSubst| SubstitutionLookup::Single(Lookup::new(Default::default(), vec![subtable]));
     let alternates = |set: Vec<GlyphId16>| {
-        SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![AlternateSubstFormat1::new(cover().into(), vec![AlternateSet::new(set)])]))
+        SubstitutionLookup::Alternate(Lookup::new(
+            Default::default(),
+            vec![AlternateSubstFormat1::new(cover().into(), vec![AlternateSet::new(set)]).into()],
+        ))
     };
     let delta = i16::try_from(i32::from(u2.to_u16()) - i32::from(a.to_u16())).ok()?;
     let extension = ExtensionSubtable::Single(ExtensionSubstFormat1::new(1, single(u4)));
@@ -1390,9 +1393,9 @@ pub fn capped_candidates_font(emptied: bool) -> Option<Vec<u8>> {
     let salt = SingleSubst::from(SingleSubstFormat2::new(cover().into(), vec![gid('c')?]));
     let empty = MultipleSubstFormat1::new(CoverageFormat1::new(vec![gid('b')?]).into(), vec![Sequence::new(vec![])]);
     let lookups = SubstitutionLookupList::new(vec![
-        SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![alternates])),
+        SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![alternates.into()])),
         SubstitutionLookup::Single(Lookup::new(Default::default(), vec![salt])),
-        SubstitutionLookup::Multiple(Lookup::new(Default::default(), vec![empty])),
+        SubstitutionLookup::Multiple(Lookup::new(Default::default(), vec![empty.into()])),
     ]);
     let aalt = if emptied { vec![0, 2] } else { vec![0] };
     let records =
@@ -1442,7 +1445,7 @@ pub fn substitutions_in_text_font() -> Option<Vec<u8>> {
     let cover = |c| Some(CoverageFormat1::new(vec![gid(c)?]));
     let ligature = |first, second, to| {
         let set = LigatureSet::new(vec![Ligature::new(gid(to)?, vec![gid(second)?])]);
-        Some(SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![LigatureSubstFormat1::new(cover(first)?.into(), vec![set])])))
+        Some(SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![LigatureSubstFormat1::new(cover(first)?.into(), vec![set]).into()])))
     };
     // Lookup `nested` on `on` between the glyphs of `last` and `next`.
     let between = |last: Option<char>, on, next, nested| {
@@ -1458,7 +1461,7 @@ pub fn substitutions_in_text_font() -> Option<Vec<u8>> {
     };
     let alternates = |set: &str| {
         let set = AlternateSet::new(set.chars().map(gid).collect::<Option<Vec<_>>>()?);
-        Some(SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![AlternateSubstFormat1::new(cover('a')?.into(), vec![set])])))
+        Some(SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![AlternateSubstFormat1::new(cover('a')?.into(), vec![set]).into()])))
     };
     // No feature lists lookups 6, 7, 10 and 11: only the contexts reach them.
     let lookups = SubstitutionLookupList::new(vec![
@@ -1560,7 +1563,7 @@ pub fn limited_search_font() -> Option<Vec<u8>> {
         let first = LIMITED_SEARCH_FIRST + 16 * set;
         let glyphs = (first..first + 16).map(GlyphId16::new).collect();
         let alternates = AlternateSubstFormat1::new(cover(&[a]), vec![AlternateSet::new(glyphs)]);
-        lookups.push(SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![alternates])));
+        lookups.push(SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![alternates.into()])));
     }
     let single = SingleSubst::from(SingleSubstFormat2::new(cover(&[a, c, e]), vec![gid('W')?, gid('W')?, gid('D')?]));
     lookups.push(SubstitutionLookup::Single(Lookup::new(Default::default(), vec![single])));
@@ -1617,8 +1620,8 @@ pub fn categories_font() -> Option<Vec<u8>> {
     let liga = LigatureSubstFormat1::new(cover('f')?.into(), vec![LigatureSet::new(vec![Ligature::new(gid('L')?, vec![gid('i')?])])]);
     let onum = AlternateSubstFormat1::new(cover('1')?.into(), vec![AlternateSet::new(vec![gid('7')?, gid('8')?])]);
     let lookups = SubstitutionLookupList::new(vec![
-        SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![liga])),
-        SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![onum])),
+        SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![liga.into()])),
+        SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![onum.into()])),
         // The second subtable's substitution of a is never made: the first one covers a.
         SubstitutionLookup::Single(Lookup::new(Default::default(), vec![single('a', 'B')?, single('a', 'C')?])),
         SubstitutionLookup::Single(Lookup::new(Default::default(), vec![single('g', 'G')?])),
@@ -1701,7 +1704,7 @@ pub fn joining_alternates_font() -> Option<Vec<u8>> {
         let sets = ids.into_iter().map(|p| AlternateSet::new(p.1)).collect();
         Some(SubstitutionLookup::Alternate(Lookup::new(
             Default::default(),
-            vec![AlternateSubstFormat1::new(CoverageFormat1::new(from).into(), sets)],
+            vec![AlternateSubstFormat1::new(CoverageFormat1::new(from).into(), sets).into()],
         )))
     };
     // Lookups: 0 init, 1 medi, 2 fina, 3 salt, 4 ss01, 5 cv01.
@@ -1774,7 +1777,7 @@ pub fn typed_ligatures_font(family: &str) -> Option<Vec<u8>> {
         let rest = rest.iter().map(|c| gid(*c)).collect::<Option<Vec<_>>>()?;
         let set = LigatureSet::new(vec![Ligature::new(gid(to)?, rest)]);
         let table = LigatureSubstFormat1::new(CoverageFormat1::new(vec![gid(first)?]).into(), vec![set]);
-        Some(SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![table])))
+        Some(SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![table.into()])))
     };
     let small = SingleSubst::from(SingleSubstFormat2::new(CoverageFormat1::new(vec![gid('b')?]).into(), vec![gid('B')?]));
     let historical = SingleSubst::from(SingleSubstFormat2::new(CoverageFormat1::new(vec![gid('d')?, gid('e')?]).into(), vec![gid('D')?, gid('B')?]));
@@ -1804,7 +1807,7 @@ pub fn typed_ligatures_font(family: &str) -> Option<Vec<u8>> {
         SubstitutionLookup::Single(Lookup::new(Default::default(), vec![small])),
         ligature('v', &['v'], 'V')?,
         ligature('B', &['B'], 'C')?,
-        SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![swashes])),
+        SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![swashes.into()])),
         SubstitutionLookup::ChainContextual(Lookup::new(Default::default(), vec![context.into()])),
         ligature('j', &['k'], 'J')?,
         ligature('f', &['f'], 'F')?,
@@ -1815,10 +1818,10 @@ pub fn typed_ligatures_font(family: &str) -> Option<Vec<u8>> {
         ligature('p', &[' ', 'u'], 'P')?,
         SubstitutionLookup::Contextual(Lookup::new(Default::default(), vec![rule_set.into()])),
         ligature('r', &['t'], 'U')?,
-        SubstitutionLookup::Multiple(Lookup::new(Default::default(), vec![split])),
+        SubstitutionLookup::Multiple(Lookup::new(Default::default(), vec![split.into()])),
         ligature('K', &['x'], 'Z')?,
         ligature('r', &['s'], 'X')?,
-        SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![superiors])),
+        SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![superiors.into()])),
         ligature('2', &['2'], '3')?,
     ]);
     // Features sorted by tag, as OpenType requires.
@@ -1957,7 +1960,7 @@ pub fn ligature_caret_font(caret: Option<i16>) -> Option<Vec<u8>> {
         vec![LigatureSet::new(vec![Ligature::new(ligature, vec![gid('i')?])])],
     );
     let features = FeatureList::new(vec![FeatureRecord::new(Tag::new(b"liga"), Feature::new(None, vec![0]))]);
-    let lookups = SubstitutionLookupList::new(vec![SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![subst]))]);
+    let lookups = SubstitutionLookupList::new(vec![SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![subst.into()]))]);
     let langsys = || Script::new(Some(LangSys::new(vec![0])), vec![]);
     let scripts = ScriptList::new(vec![ScriptRecord::new(Tag::new(b"DFLT"), langsys()), ScriptRecord::new(Tag::new(b"latn"), langsys())]);
     builder.add_table(&Gsub::new(scripts, features, lookups)).ok()?;
@@ -2044,7 +2047,7 @@ pub fn proportional_vertical_ligature_caret_font(caret: i16, y_advance: i16) -> 
         vec![LigatureSet::new(vec![Ligature::new(ligature, vec![gid('i')?])])],
     );
     let features = FeatureList::new(vec![FeatureRecord::new(Tag::new(b"ccmp"), Feature::new(None, vec![0]))]);
-    let lookups = SubstitutionLookupList::new(vec![SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![subst]))]);
+    let lookups = SubstitutionLookupList::new(vec![SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![subst.into()]))]);
     let gsub = Gsub::new(scripts(), features, lookups);
     let pos = SinglePos::format_1(CoverageFormat1::new(vec![ligature]).into(), ValueRecord::new().with_y_advance(y_advance));
     let features = FeatureList::new(vec![FeatureRecord::new(Tag::new(b"vpal"), Feature::new(None, vec![0]))]);

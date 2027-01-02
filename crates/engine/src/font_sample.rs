@@ -65,10 +65,8 @@ impl SampleArt {
     pub fn new(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<Self, String> {
         let samples = proof_lines(sample, true)?;
         let mut face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
-        let hb = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
-        let instance = proof_instance(&mut face, &hb, letters, features)?;
-        let data = ShapeData::new(&face, &hb, letters);
-        let shaper = data.shaper(&hb, &instance);
+        let data = ShapeData::new(&face, bytes, letters)?;
+        let font = proof_instance(&mut face, &data.font, letters, features)?;
         let stand_ins = letters.stand_in_glyphs();
         // The glyphs of the characters follow the box and the space.
         let characters: HashMap<u16, char> = (2..=u16::MAX).zip(letters.keys().copied()).collect();
@@ -83,10 +81,10 @@ impl SampleArt {
         for sample in samples {
             let text: String = sample.chars().take(LINE_CHARACTERS).collect();
             let (placed, advance, unmapped) = if vertical {
-                shape_vertical_glyphs(&face, &shaper, &data, &text, letters, features)?
+                shape_vertical_glyphs(&face, &font, &data, &text, letters, features)?
             } else {
                 let bidi = unicode_bidi::BidiInfo::new(&text, None);
-                shape_glyphs(&face, &shaper, &data, &bidi, 0..text.len(), letters, features)?
+                shape_glyphs(&face, &font, &data, &bidi, 0..text.len(), letters, features)?
             };
             missing_characters.extend(unmapped.chars().filter(|ch| !letters.contains_key(ch)));
             let mut glyphs = Vec::with_capacity(placed.len());

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use write_fonts::{
     FontBuilder,
     tables::{glyf::Bbox, hmtx::LongMetric, vhea::Vhea, vmtx::Vmtx},
-    types::Tag,
+    types::{Tag, Version16Dot16},
 };
 
 /// The largest advance, bearing and gap, in font units.
@@ -160,6 +160,7 @@ impl VerticalWriting {
         let (top, bottom, extent) = extremes.unwrap_or_default();
         let units = |value: i32| i16::try_from(value).map_err(|_| too_far(None));
         let vhea = Vhea {
+            version: Version16Dot16::VERSION_1_1,
             ascender: ASCENDER.into(),
             descender: (-ASCENDER).into(),
             line_gap: self.line_gap.into(),
@@ -407,23 +408,21 @@ mod tests {
         for format in ["ttf", "otf"] {
             let bytes = built(settings(), format)?;
             let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
-            let font = harfrust::FontRef::from_index(&bytes, 0).map_err(|error| error.to_string())?;
-            let data = harfrust::ShaperData::new(&font);
-            let shaper = data.shaper(&font).build();
-            let shape = |direction| {
-                let mut buffer = harfrust::UnicodeBuffer::new();
+            let font = harfrust::Font::new(bytes.clone(), 0).ok_or("The font cannot be read.")?;
+            let shape = |direction| -> Result<Vec<_>, String> {
+                let mut buffer = harfrust::Buffer::new();
                 buffer.push_str("AB");
                 buffer.set_direction(direction);
                 buffer.guess_segment_properties();
-                let line = shaper.shape(buffer, harfrust::ShapeOptions::new());
-                let places = line.glyph_infos().iter().zip(line.glyph_positions());
-                places.map(|(info, at)| (info.glyph_id, at.x_advance, at.y_advance, at.x_offset, at.y_offset)).collect::<Vec<_>>()
+                harfrust::shape(&harfrust::ShaperFont::new(&font), &mut buffer, harfrust::ShapeOptions::new()).map_err(|error| error.to_string())?;
+                let places = buffer.glyph_infos().iter().zip(buffer.glyph_positions());
+                Ok(places.map(|(info, at)| (info.glyph_id, at.x_advance, at.y_advance, at.x_offset, at.y_offset)).collect())
             };
             let id = |ch| face.glyph_index(ch).map_or(0, |id| u32::from(id.0));
-            assert_eq!(shape(harfrust::Direction::LeftToRight), [(id('A'), 500, 0, 0, 0), (id('B'), 500, 0, 0, 0)], "{format}");
+            assert_eq!(shape(harfrust::Direction::LeftToRight)?, [(id('A'), 500, 0, 0, 0), (id('B'), 500, 0, 0, 0)], "{format}");
             // Each glyph moves from its baseline to its origin and is centered on the line.
             let vertical = [(id('C'), 0, -1100, -250, -850), (id('B'), 0, -1300, -250, -940)];
-            assert_eq!(shape(harfrust::Direction::TopToBottom), vertical, "{format}");
+            assert_eq!(shape(harfrust::Direction::TopToBottom)?, vertical, "{format}");
         }
         Ok(())
     }
