@@ -1098,6 +1098,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_outlined_marks_inside_a_multiply_group_keep_their_overprint_settings() {
+        let square = |k: f32, side: f64| {
+            let look = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, k)), Paint::None, 0.0);
+            Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), look))
+        };
+        let mut multiply = Node::group(NodeId(0), vec![square(0.5, 6.0), square(0.25, 4.0)]);
+        multiply.blend = BlendMode::Multiply;
+        let art = Node::group(NodeId(0), vec![square(1.0, 8.0), Arc::new(multiply)]);
+        let kind = BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() });
+        let brushes = [Brush { name: "Marks".into(), kind }];
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        (stroke.brush, stroke.overprint) = (Some("Marks".into()), true);
+        let path = PathData::single(SubPath::polyline(&[Point::new(10.0, 50.0), Point::new(90.0, 50.0)], false));
+        let art = outlined_stroke(&mut Document::new(100.0, 100.0), &brushes, &path, FillRule::NonZero, &stroke).unwrap().unwrap();
+        let mut marks = vec![];
+        art.walk(&mut |n| marks.extend(n.appearance.fill().map(|f| f.overprint)));
+        assert_eq!(marks, [true, false, false]);
+    }
+
     /// Type with an ink and a white in the art of a stroke whose overprint is simulated becomes outlines. Each paint of
     /// them has its own blend mode, so the ink darkens what is below it and the white covers it. Type in inks alone
     /// stays live and darkens as one picture.

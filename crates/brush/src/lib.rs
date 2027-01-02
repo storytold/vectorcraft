@@ -3310,10 +3310,21 @@ fn node_pieces_made(brushes: &BrushLookup, doc: &Document, n: &Node, mut left: O
 }
 
 /// Marks the brush pieces to overprint when the stroke overprints in Normal mode.
+/// Objects with a blend mode other than Normal and their contents retain their overprint settings.
 /// The pieces for a print plate or a darkened stroke already show the overprint.
 pub fn keep_overprint(doc: &Document, pieces: &mut [Node], st: &StrokeLayer) {
+    fn mark_normal_overprints(n: &mut Node) {
+        if n.blend != BlendMode::Normal {
+            return;
+        }
+        mark_own_overprints(n);
+        for child in n.children_mut().into_iter().flatten() {
+            mark_normal_overprints(Arc::make_mut(child));
+        }
+    }
+
     if should_mark_overprint(doc, st) {
-        pieces.iter_mut().for_each(mark_brush_overprints);
+        pieces.iter_mut().for_each(mark_normal_overprints);
     }
 }
 
