@@ -685,7 +685,7 @@ impl Session {
 
     /// The objects that a gradient edit without explicit targets writes when no characters and no type paths are selected,
     /// each with its row. `None` stands for the topmost row, or for the characters of type without one.
-    fn edited_rows(&self, stroke: bool) -> Result<Vec<(&Node, Option<usize>)>> {
+    pub(super) fn edited_rows(&self, stroke: bool) -> Result<Vec<(&Node, Option<usize>)>> {
         const CMD: &str = "paint.editGradient";
         let p = json!({ "stroke": stroke });
         let doc = &self.doc()?.doc;

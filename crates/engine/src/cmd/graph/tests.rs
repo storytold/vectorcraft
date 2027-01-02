@@ -101,6 +101,149 @@ fn paint_targets_leave_a_graph_designs_copy_out() {
     assert_eq!(super::paint_targets(d, &[copy, art, mark]), [mark]);
 }
 
+/// A new rectangle beside the graph with a solid fill and a solid stroke of `weight` points.
+fn painted_rect(s: &mut Session, x: f64, fill: &str, stroke: &str, weight: f64) -> NodeId {
+    let id = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [id], "color": fill})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [id], "color": stroke})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [id], "weight": weight})).unwrap();
+    NodeId(id)
+}
+
+fn select(s: &mut Session, ids: &[NodeId]) {
+    s.execute("select.set", &json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+}
+
+fn hex(paint: &Paint) -> Option<String> {
+    paint.color().map(|color| color.to_hex())
+}
+
+/// The Fill and Stroke proxies pass over the art of a graph design, whatever its place in the selection, while another
+/// object is selected with it. The paints for new art then come from that other object. Design art alone still shows its own.
+#[test]
+fn the_proxies_show_a_graph_designs_art_only_when_nothing_else_is_selected() {
+    let (mut s, _, copy, art, mark) = design_art();
+    let rect = painted_rect(&mut s, 10.0, "#ff0000", "#0000ff", 5.0);
+    let of = |s: &Session, id: NodeId| {
+        let ap = &s.doc().unwrap().doc.node(id).unwrap().appearance;
+        [hex(&ap.fill_paint()), hex(&ap.stroke_paint())]
+    };
+    assert_eq!(of(&s, rect), ["#ff0000", "#0000ff"].map(|c| Some(c.to_string())));
+    assert_eq!(of(&s, art), ["#ffffff", "#000000"].map(|c| Some(c.to_string())));
+    assert_ne!(of(&s, mark), of(&s, art));
+    for (selected, shown) in
+        [(vec![art, rect], rect), (vec![copy, rect], rect), (vec![rect, art], rect), (vec![art, mark], mark), (vec![art], art), (vec![copy], art)]
+    {
+        // The paints for new art start from the same colors in each case.
+        s.execute("select.none", &json!({})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#123456"})).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#654321"})).unwrap();
+        select(&mut s, &selected);
+        let what = format!("{selected:?}");
+        assert_eq!([false, true].map(|stroke| s.proxy_source_id(stroke)), [Some((shown, None)); 2], "{what}");
+        let (fill, stroke) = s.proxy_paints();
+        assert_eq!([hex(&fill), hex(&stroke)], of(&s, shown), "{what}");
+        assert_eq!(s.proxy_mixed(), (false, false), "{what}");
+        assert!(!s.active().unwrap().proxy_weight_mixed(), "{what}");
+        assert_eq!([hex(&s.paint.fill), hex(&s.paint.stroke)], of(&s, shown), "{what}: new art");
+    }
+}
+
+/// An active Appearance row of a graph design's art has no part in the proxies while another object is selected: they show
+/// the topmost fill of that object, which is the one that a new color changes.
+#[test]
+fn an_active_row_of_a_graph_designs_art_leaves_the_proxies_to_the_other_object() {
+    let (mut s, _, _, art, _) = design_art();
+    let rect = painted_rect(&mut s, 10.0, "#ff0000", "#0000ff", 5.0);
+    s.execute("appearance.addFill", &json!({"ids": [rect.0]})).unwrap();
+    let top = top_row(&s, rect, true);
+    s.execute("paint.setFill", &json!({"ids": [rect.0], "item": top, "color": "#00ff00"})).unwrap();
+    select(&mut s, &[art, rect]);
+    let row = top_row(&s, art, true);
+    s.execute("appearance.setActiveItem", &json!({"index": row})).unwrap();
+
+    assert_eq!(s.proxy_source_id(false), Some((rect, None)));
+    assert_eq!(hex(&s.proxy_paints().0).as_deref(), Some("#00ff00"));
+    assert_eq!(s.proxy_mixed(), (false, false));
+
+    let fills = |s: &Session, id: NodeId| -> Vec<Option<String>> {
+        let items = s.doc().unwrap().doc.node(id).unwrap().appearance.items.clone();
+        items.iter().filter(|item| item.is_fill()).map(|item| hex(item.paint())).collect()
+    };
+    let (art_fills, mut want) = (fills(&s, art), fills(&s, rect));
+    assert_eq!(want.len(), 2);
+    s.execute("paint.setFill", &json!({"color": "#ffff00"})).unwrap();
+    want[1] = Some("#ffff00".to_string());
+    assert_eq!(fills(&s, rect), want, "the fill that the proxy showed");
+    assert_eq!(fills(&s, art), art_fills);
+    assert_eq!(hex(&s.proxy_paints().0).as_deref(), Some("#ffff00"));
+}
+
+/// The comparison of paints that is kept while the selection changes object by object answers as a new one does, with art of
+/// a graph design joining and leaving the selection in any order.
+#[test]
+fn the_kept_paint_comparison_follows_a_graph_designs_art_in_and_out_of_the_selection() {
+    let (mut s, _, copy, art, _) = design_art();
+    let a = painted_rect(&mut s, 10.0, "#ff0000", "#000000", 1.0);
+    let b = painted_rect(&mut s, 50.0, "#ff0000", "#0000ff", 5.0);
+    let (same, strokes_differ) = ((false, false, false), (false, true, true));
+    for (selected, want) in [
+        (vec![a], same),
+        (vec![a, art], same),
+        (vec![a, art, b], strokes_differ),
+        (vec![art, b], same),
+        (vec![art], same),
+        (vec![art, a], same),
+        (vec![a], same),
+        (vec![a, copy], same),
+        (vec![copy], same),
+        (vec![copy, b], same),
+        (vec![copy, b, a], strokes_differ),
+        (vec![b, a], strokes_differ),
+        (vec![b], same),
+    ] {
+        select(&mut s, &selected);
+        let what = format!("{selected:?}");
+        let st = s.active().unwrap();
+        let answer = |p: &crate::cmd::SelectionPaints| (p.fill_mixed(), p.stroke_mixed(), p.weight_mixed());
+        assert_eq!(st.selection_paints().map(answer), Some(want), "{what}: kept");
+        assert_eq!(answer(&crate::cmd::SelectionPaints::of(&st.doc, &selected)), want, "{what}: read again");
+        let (fill, stroke) = st.proxy_mixed(None);
+        assert_eq!((fill, stroke, st.proxy_weight_mixed()), want, "{what}: without the record");
+    }
+}
+
+/// `color.contrast` without a color measures the color that the Fill proxy shows, so it passes over the art of a graph design
+/// selected before another object.
+#[test]
+fn contrast_measures_the_object_selected_with_a_graph_designs_art() {
+    let (mut s, _, _, art, _) = design_art();
+    let rect = painted_rect(&mut s, 10.0, "#ff0000", "#0000ff", 5.0);
+    s.fill_active = true;
+    let want = s.execute("color.contrast", &json!({"color": "#ff0000", "against": "#ffffff"})).unwrap()["ratio"].as_f64().unwrap();
+    assert!((3.9..4.1).contains(&want), "red on white: {want}");
+    for (selected, ratio) in [(vec![art, rect], want), (vec![art], 1.0)] {
+        select(&mut s, &selected);
+        let shown = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap()["ratio"].as_f64().unwrap();
+        assert!((shown - ratio).abs() < 1e-6, "{selected:?}: {shown}");
+    }
+}
+
+/// With the Shape Builder, which paints with the fill for new art, Swap Fill and Stroke gives that fill the stroke that the
+/// Stroke proxy shows, also when art of a graph design is selected before the object that the proxy shows.
+#[test]
+fn a_swap_with_the_shape_builder_takes_the_stroke_shown_beside_a_graph_designs_art() {
+    let (mut s, _, _, art, _) = design_art();
+    let rect = painted_rect(&mut s, 10.0, "#ff0000", "#0000ff", 5.0);
+    select(&mut s, &[art, rect]);
+    s.execute("paint.setStroke", &json!({"color": "#00ff00", "defaultsOnly": true})).unwrap();
+    s.select_tool("shapeBuilder", crate::ViewInfo::default()).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    s.execute("paint.swap", &json!({})).unwrap();
+    assert_eq!(hex(&s.paint.fill).as_deref(), Some("#0000ff"));
+    assert_eq!(s.doc().unwrap().doc, before, "the selected art keeps its paints");
+}
+
 /// Writing the stroke weight of a mark of a sheared graph as it is leaves the kept gradient and the document as they are,
 /// also after the drawn graph was turned, and a stop's new color leaves the gradient where it is kept, whatever the kind of
 /// gradient; a longer vector is kept. The shear turns a radial gradient's vector within its ellipse, on the way to the page

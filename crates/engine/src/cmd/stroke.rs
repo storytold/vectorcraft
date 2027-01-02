@@ -922,6 +922,9 @@ impl DocState {
                     read(owner, &mut nodes);
                 }
             }
+            if proxy {
+                nodes = super::paint::counted_in_proxies(&self.doc, nodes, |n| n.id);
+            }
         }
         let mut strokes = vec![];
         let mut can_align = true;

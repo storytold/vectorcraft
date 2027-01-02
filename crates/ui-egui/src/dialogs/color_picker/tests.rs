@@ -583,6 +583,130 @@ fn a_gradient_picker_leaves_gradients_selected_later_unchanged() {
     }
 }
 
+/// Two freeform gradients with eight and four points, a linear gradient and a solid fill, with nothing selected. The ids are
+/// in this order.
+fn freeform_and_other_fills() -> (VectorcraftApp, egui::Context, [u64; 4]) {
+    let (mut app, ctx) = app();
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    let fills = [
+        (10, 120, json!({"gradient": {"kind": "freeform", "stops": stops}})),
+        (135, 40, json!({"gradient": {"kind": "freeform", "stops": stops}})),
+        (10, 40, json!({"gradient": {"kind": "linear", "stops": stops}})),
+        (60, 40, json!({"color": "#8030c0"})),
+    ];
+    let mut y = 10;
+    let ids = fills.map(|(x, width, fill)| {
+        y += 45;
+        let id = app.run("shape.rectangle", json!({"x": x, "y": y, "width": width, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        app.run("paint.setFill", fill).unwrap();
+        id
+    });
+    app.run("select.none", json!({})).unwrap();
+    (app, ctx, ids)
+}
+
+/// The colors of each object's fill: a freeform gradient's points, a gradient's stops, or the solid color.
+fn fill_colors(app: &VectorcraftApp, ids: &[u64]) -> Vec<Vec<String>> {
+    let doc = &app.session.doc().unwrap().doc;
+    let colors = |id: &u64| {
+        let node = doc.node(NodeId(*id)).unwrap();
+        if let Some((freeform, _)) = node.proxy_freeform(false, None) {
+            return freeform.points.iter().map(|point| point.color.to_hex()).collect();
+        }
+        match node.appearance.fill_paint() {
+            Paint::Gradient(g) => g.gradient.stops.iter().map(|stop| stop.color.to_hex()).collect(),
+            other => vec![other.color().expect("a solid fill").to_hex()],
+        }
+    };
+    ids.iter().map(colors).collect()
+}
+
+/// The picker recolors the selected freeform point in each selected freeform gradient that has it, in the preview and on
+/// OK, as one undo step. Cancel restores every gradient. Selected art without the point keeps its paint.
+#[test]
+fn a_freeform_point_picker_recolors_the_point_of_each_selected_freeform_gradient() {
+    for (point, changed) in [(1, vec![0, 1]), (6, vec![0])] {
+        let (mut app, ctx, ids) = freeform_and_other_fills();
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        app.run("paint.freeform.selectPoint", json!({"index": point})).unwrap();
+        let before = fill_colors(&app, &ids);
+        assert_eq!(before.iter().map(Vec::len).collect::<Vec<_>>(), [8, 4, 2, 1]);
+        let mut want = before.clone();
+        for object in &changed {
+            want[*object][point] = "#008000".to_string();
+        }
+        let (doc, steps) = (app.session.doc().unwrap().doc.clone(), undo_len(&app));
+        for confirm in [false, true] {
+            app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+            frame(&mut app, &ctx);
+            set_hex(&mut app, &ctx, "#008000");
+            assert_eq!(fill_colors(&app, &ids), want, "point {point}: the preview");
+            if confirm {
+                ok(&mut app, &ctx);
+                assert_eq!(fill_colors(&app, &ids), want, "point {point}: OK");
+                assert_eq!(undo_len(&app), steps + 1, "point {point}: one step");
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(fill_colors(&app, &ids), before, "point {point}: undone");
+            } else {
+                cancel(&mut app, &ctx);
+                assert_eq!(app.session.doc().unwrap().doc, doc, "point {point}: Cancel");
+                assert_eq!(undo_len(&app), steps, "point {point}: no step");
+            }
+        }
+    }
+}
+
+/// The picker writes to the freeform gradients that were selected when it opened. When others are selected behind the same
+/// first object, it previews and writes nothing. In another order behind the first one, each changes.
+#[test]
+fn a_freeform_point_picker_leaves_gradients_selected_later_unchanged() {
+    for (opened, later, changed) in
+        [(vec![0, 2], vec![0, 1], vec![]), (vec![0], vec![0, 1], vec![]), (vec![0, 1], vec![0], vec![]), (vec![0, 1, 3], vec![0, 3, 1], vec![0, 1])]
+    {
+        let (mut app, ctx, ids) = freeform_and_other_fills();
+        let select = |app: &mut VectorcraftApp, at: &[usize]| {
+            app.run("select.set", json!({"ids": at.iter().map(|i| ids[*i]).collect::<Vec<_>>()})).unwrap();
+        };
+        select(&mut app, &opened);
+        app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+        frame(&mut app, &ctx);
+        select(&mut app, &later);
+        assert_eq!(app.session.proxy_source_id(false), Some((NodeId(ids[0]), None)), "the same gradient shows: {later:?}");
+        let mut want = fill_colors(&app, &ids);
+        for object in &changed {
+            want[*object][0] = "#008000".to_string();
+        }
+        let steps = undo_len(&app);
+        set_hex(&mut app, &ctx, "#008000");
+        assert_eq!(fill_colors(&app, &ids), want, "the preview: {opened:?}, then {later:?}");
+        ok(&mut app, &ctx);
+        assert_eq!(fill_colors(&app, &ids), want, "OK: {opened:?}, then {later:?}");
+        assert_eq!(undo_len(&app) - steps, usize::from(!changed.is_empty()), "undo steps: {opened:?}, then {later:?}");
+    }
+}
+
+/// When a point of the second selected freeform gradient is deleted while the picker is open, another point has the
+/// index there. The picker then changes neither gradient. Art that moves with its points does not stop the picker.
+#[test]
+fn a_freeform_point_picker_stops_when_a_point_of_another_selected_gradient_is_deleted() {
+    let (mut app, ctx, ids) = freeform_and_other_fills();
+    app.run("select.set", json!({"ids": [ids[0], ids[1]]})).unwrap();
+    app.run("paint.freeform.selectPoint", json!({"index": 1})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+    app.run("object.move", json!({"dx": 7, "dy": 3})).unwrap();
+    assert!(target.paint_row_problem(&app).is_none(), "the art moved with its points");
+
+    app.run("paint.freeform.deletePoint", json!({"ids": [ids[1]], "index": 0, "stroke": false})).unwrap();
+    let (before, steps) = (fill_colors(&app, &ids), undo_len(&app));
+    assert_eq!(before[1].len(), 3);
+    set_hex(&mut app, &ctx, "#008000");
+    ok(&mut app, &ctx);
+    assert_eq!(fill_colors(&app, &ids), before);
+    assert_eq!(undo_len(&app), steps);
+}
+
 /// Recolors a white and black freeform default for the fill or stroke through the picker and checks that its first stop
 /// takes the color.
 fn recolor_freeform_default(app: &mut VectorcraftApp, ctx: &egui::Context, stroke: bool) {
