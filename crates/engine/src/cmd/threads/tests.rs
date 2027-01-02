@@ -1249,6 +1249,53 @@ fn characters_follow_the_style_that_a_patch_gives_a_shared_paragraph_while_a_fra
     }
 }
 
+/// A patch gives a shared paragraph a style with larger characters in the first frame, sets Auto Size on the second
+/// frame and takes the third one out of the thread. The second frame is fitted once, to the text that the patch gives
+/// it, and not again to the larger characters that it takes from the thread.
+#[test]
+fn a_frame_with_auto_size_is_not_fitted_to_the_style_that_the_same_patch_gives_a_shared_paragraph() {
+    let (mut s, frames) = threaded_through(&["word"; 44].join(" "), &[60, 40, 40, 100]);
+    s.execute("paraStyle.new", &json!({"name": "Large", "attrs": {}, "charAttrs": {"size": 16.0}})).unwrap();
+    let height = |t: &TextObject| {
+        let TextKind::Area { frame } = &t.kind else { panic!("not area type") };
+        frame.bounds().unwrap().height()
+    };
+    let mut fitted = type_object(&s, frames[1]).clone();
+    assert!((height(&fitted) - 40.0).abs() < 1e-6, "{}", height(&fitted));
+    fitted.area.fit = vectorcraft_doc::AreaFit::AutoHeight;
+    refresh_bounds(&mut fitted);
+    assert!(height(&fitted) < 39.0, "the text leaves room in the frame: {}", height(&fitted));
+    let replace = [
+        changed_type(&s, frames[0], |t| {
+            t.edit_paras(None, |para| para.style_name = Some("Large".into()));
+            t.runs.iter_mut().for_each(|run| run.style.size = 16.0);
+        }),
+        changed_type(&s, frames[1], |t| t.area.fit = vectorcraft_doc::AreaFit::AutoHeight),
+    ];
+    let patch = based(&mut s, json!({"replace": replace, "threads": [[frames[2]]]}));
+    s.execute("document.patch", &patch).unwrap();
+    assert_eq!(threads(&s), [[frames[0], frames[1], frames[3]]]);
+    let second = type_object(&s, frames[1]);
+    assert_eq!((second.para.style_name.as_deref(), second.runs[0].style.size), (Some("Large"), 16.0));
+    assert_eq!(second.area.fit, vectorcraft_doc::AreaFit::None);
+    assert!((height(second) - height(&fitted)).abs() < 1e-6, "{} and {}", height(second), height(&fitted));
+}
+
+/// A frame that is the only one left of its thread, because the same patch takes one frame out and makes point type of
+/// the other, keeps the Auto Size that the patch gives it.
+#[test]
+fn a_frame_that_a_patch_leaves_alone_keeps_the_auto_size_it_gets() {
+    let (mut s, frames) = threaded_through(&["word"; 44].join(" "), &[60, 40, 100]);
+    let replace = [
+        changed_type(&s, frames[0], |t| t.area.fit = vectorcraft_doc::AreaFit::AutoHeight),
+        changed_type(&s, frames[1], |t| t.kind = TextKind::Point),
+    ];
+    let patch = based(&mut s, json!({"replace": replace, "threads": [[frames[2]]]}));
+    s.execute("document.patch", &patch).unwrap();
+    assert!(threads(&s).is_empty(), "{:?}", threads(&s));
+    assert_eq!(type_object(&s, frames[0]).area.fit, vectorcraft_doc::AreaFit::AutoHeight);
+}
+
 /// A frame that starts its own paragraph keeps it when the frame between it and an open paragraph leaves.
 #[test]
 fn a_frame_that_starts_a_paragraph_keeps_its_break_when_the_middle_frame_leaves() {

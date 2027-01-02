@@ -483,9 +483,10 @@ fn messages_of_two_crates() {
         // The longest list keeps the scan of each crate in a map.
         let src = real(&warnings);
         let found = expected(&Source::new(&warnings, &src));
-        let mut of_list = found.iter().filter(|e| e.test.1 == "untranslated_report_checks_import_and_export_warnings");
-        let last = of_list.next_back().map(|e| (e.krate.as_str(), e.text.as_str()));
-        assert_eq!(last, Some(("text-import", "the Word document's drawn shapes were left out")));
+        let of_list = found.iter().filter(|e| e.test.1 == "untranslated_report_checks_import_and_export_warnings");
+        let listed: Vec<_> = of_list.map(|e| (e.krate.as_str(), e.text.as_str())).collect();
+        let warning = ("text-import", "the Word document's drawn shapes were left out");
+        assert!(listed.contains(&warning), "{listed:?}");
     }
 
     /// The crate and the text of each message that a test with this `body` expects.

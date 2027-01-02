@@ -261,12 +261,8 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
         vectorcraft_text::edit::normalize(&mut story);
         if live.len() >= 2 {
             // Threaded frames keep their size: Auto Size is off for them (as in Illustrator).
+            auto_size_off(doc, &live);
             for id in &live {
-                if text_of(doc, *id).is_some_and(|t| t.area.fit == vectorcraft_doc::AreaFit::AutoHeight)
-                    && let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind)
-                {
-                    t.area.fit = vectorcraft_doc::AreaFit::None;
-                }
                 // Nor the lines a file laid one of them out in: the story is composed.
                 if text_of(doc, *id).is_some_and(|t| t.source_lines.is_some())
                     && let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind)
@@ -775,7 +771,11 @@ fn end_with_paragraph(t: &mut TextObject, next: ParaStyle, parted: bool) {
 /// the story flows again in any case. When it does not, the empty paragraph that a frame ends with keeps its
 /// attributes: changing the frame would make the story flow, and text could move between the frames. `before` is
 /// the document that the edit started from, when the edit can also have restyled the frames ([`settled_paras`]).
+/// Frames that stay threaded have Auto Size turned off first, so that measuring them here does not resize them.
 fn keep_look(before: Option<&Document>, d: &mut Document, was: &[NodeId], story: &[NodeId], flows: bool) {
+    if story.iter().filter(|id| text_of(d, **id).is_some()).count() >= 2 {
+        auto_size_off(d, story);
+    }
     let mut rest = was.iter();
     let cuts: Vec<bool> = story.iter().map(|id| rest.position(|w| w == id) != Some(0)).collect();
     if let Some(before) = before {
@@ -1050,12 +1050,18 @@ pub(crate) fn keep_frame_sizes(doc: &mut Document) {
             continue;
         }
         dynamic_text_off(doc, &live);
-        for id in live {
-            if text_of(doc, id).is_some_and(|t| t.area.fit == vectorcraft_doc::AreaFit::AutoHeight)
-                && let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind)
-            {
-                t.area.fit = vectorcraft_doc::AreaFit::None;
-            }
+        auto_size_off(doc, &live);
+    }
+}
+
+/// Turn Auto Size off on the frames among `ids` that have it on, each keeping the size it has: the frames of a
+/// thread do not fit their size to the text they hold.
+fn auto_size_off(doc: &mut Document, ids: &[NodeId]) {
+    for id in ids {
+        if text_of(doc, *id).is_some_and(|t| t.area.fit == vectorcraft_doc::AreaFit::AutoHeight)
+            && let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind)
+        {
+            t.area.fit = vectorcraft_doc::AreaFit::None;
         }
     }
 }

@@ -465,6 +465,8 @@ mod tests {
             // Code that only reads it does not install it.
             ("", "let manifest = parse(OLD).unwrap(); install(manifest).unwrap_err();"),
             ("", "parse(OLD).unwrap().install().unwrap_err();"),
+            ("", "let fixture = build_install_fixture(OLD).unwrap(); install_bytes(fixture).unwrap_err();"),
+            ("", "build_install_fixture(OLD).unwrap().install().unwrap_err();"),
             // It is said not to be taken.
             ("", "assert!(!install(OLD).is_ok());"),
             ("", "assert!(!(install(OLD).is_ok()));"),
@@ -523,6 +525,8 @@ mod tests {
             ("", "install(OLD).unwrap().run().unwrap_err();"),
             ("", "let plugin = install(OLD).unwrap(); plugin.run().unwrap_err();"),
             ("", "let plugin: Plugin = kit.try_install(OLD).expect(\"level 7\"); assert!(plugin.run().is_err());"),
+            ("", "let plugin = registry::install_bytes(OLD).unwrap(); plugin.run().unwrap_err();"),
+            ("", "install_checked(OLD, &mut check).unwrap().run().unwrap_err();"),
             ("", "assert!(matches!(install(OLD).unwrap().run(), Err(_)));"),
             ("fn installs(old: &str) { let plugin = install(old).unwrap(); plugin.run().unwrap_err(); }", "installs(OLD);"),
         ] {

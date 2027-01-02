@@ -32,8 +32,8 @@ use super::flow::{
 };
 use super::name_scopes::binders;
 use super::{
-    File, block_like_close, conditional_body, contains, enclosing_open, is_ident, matching, name_at, pattern_names, should_panic_attr,
-    skip_turbofish, skip_ws, split_args, words,
+    File, block_like_close, conditional_body, enclosing_open, is_ident, matching, name_at, pattern_names, should_panic_attr, skip_turbofish, skip_ws,
+    split_args, words,
 };
 
 /// The methods that take the error of a result, or tell that it has one.
@@ -45,8 +45,9 @@ const ACCEPTED: &[&[u8]] = &[b"?", b"expect", b"is_ok", b"is_ok_and", b"unwrap"]
 /// Those of the [`ACCEPTED`] that give the value of a result.
 const TAKES: &[&[u8]] = &[b"?", b"expect", b"unwrap"];
 
-/// What the name of a call that installs the value has in it, as in `install` and `try_install`.
-const INSTALLS: &[u8] = b"install";
+/// The calls that install the value. A helper with another name, such as `build_install_fixture`, can give the value to
+/// one of them later.
+const INSTALLS: &[&[u8]] = &[b"install", b"install_bytes", b"install_checked", b"try_install"];
 
 /// A place that the value reaches.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -169,7 +170,7 @@ impl Search<'_> {
         let taken = code.calls.iter().position(|call| TAKES.contains(&call.name));
         let installs = |&taken: &usize| {
             let maker = code.calls[..taken].iter().rev().find(|call| !call.name.is_empty());
-            maker.is_some_and(|call| contains(call.name, INSTALLS))
+            maker.is_some_and(|call| INSTALLS.contains(&call.name))
         };
         let Some(taken) = taken.filter(installs) else { return 0..0 };
         // A call around the expression has its bracket in front of the value.
