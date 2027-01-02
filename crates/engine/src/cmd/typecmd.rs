@@ -1895,6 +1895,12 @@ impl TextRange {
         let b = self.end.map_or_else(|| runs_len(&t.runs), |end| floor_run_char(&t.runs, end));
         (a.min(b), a.max(b))
     }
+    /// Whether an offset falls inside a character of `t`, for a command that refuses one.
+    pub(crate) fn splits_character(&self, t: &TextObject) -> bool {
+        use vectorcraft_text::edit::{floor_run_char, runs_len};
+        let len = runs_len(&t.runs);
+        [self.start, self.end].into_iter().flatten().any(|at| at < len && floor_run_char(&t.runs, at) != at)
+    }
     /// The paragraphs of `t` the range touches.
     pub(crate) fn paras(&self, t: &TextObject) -> std::ops::Range<usize> {
         let (a, b) = self.bytes(t);

@@ -1148,6 +1148,32 @@ fn shape_builder_pointer_leaves_after_a_move_ends_a_held_press() {
     }
 }
 
+/// A move with Alt during a held drag without Alt does not turn the drag's merge into an erase.
+#[test]
+fn shape_builder_keeps_the_mode_of_a_held_drag_when_a_move_comes_during_it() {
+    use PointerKind::{Down, Drag, Move, Up};
+    let v = ViewInfo::default();
+    let built = |with_move: bool| {
+        let mut s = session();
+        square_row(&mut s);
+        click_row(&mut s, v);
+        for (kind, x) in [(Down, 75.0), (Move, 85.0), (Drag, 95.0), (Up, 95.0)] {
+            let mut ev = PointerEvent::new(kind, x, 10.0);
+            ev.mods.alt = kind == Move;
+            if with_move || kind != Move {
+                s.pointer(&ev, v).unwrap();
+            }
+        }
+        while s.tool_waiting() {
+            s.tool_poll(v, true).unwrap();
+        }
+        (layer_children(&s), s.doc().unwrap().doc.clone())
+    };
+    let (merged, moved) = (built(false), built(true));
+    assert!(merged.0 > 1, "the merges leave the other squares");
+    assert_eq!(moved, merged);
+}
+
 /// A move after a drag held for a merge keeps the cursor swatches at the pointer while the drag is replayed and once its
 /// own merge is applied. A click held after the move takes them to where it was made, once it is replayed; a press held
 /// after it and dropped does not.

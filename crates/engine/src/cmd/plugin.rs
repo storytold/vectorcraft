@@ -3143,6 +3143,8 @@ fn listed_file(s: &Session, file: String) -> String {
     let mut listed: Vec<String> = safe_mode::disabled()
         .into_iter()
         .chain(safe_mode::previous())
+        // One turned on again to save that is in no list any more.
+        .chain(safe_mode::unsaved_enables())
         .filter_map(|i| i.file)
         .chain(registry::list().iter().filter_map(|p| p.source().map(str::to_string)))
         .chain(failed_loads(s).into_iter().map(|(f, _, _)| f))
@@ -3188,8 +3190,8 @@ fn set_enabled(s: &mut Session, p: &Value) -> Result<Value> {
     // process doesn't change the store in between.
     let turn = s.plugin_store_turn().ok();
     // A plug-in that is on here, while the list that says so could not be saved, can be turned on again to save it.
-    let listed = || safe_mode::disabled().iter().any(|i| items.iter().any(|item| i.same(item)));
-    if enabled && !listed() && !items.iter().any(|item| safe_mode::enable_waits(item)) {
+    let listed = |list: Vec<safe_mode::Item>| list.iter().any(|i| items.iter().any(|item| i.same(item)));
+    if enabled && !listed(safe_mode::disabled()) && !listed(safe_mode::unsaved_enables()) {
         return Err(bad(C, "that plug-in isn't disabled (see plugin.safeMode)"));
     }
     let mut changed = false;
