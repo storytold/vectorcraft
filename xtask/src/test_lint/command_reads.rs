@@ -324,6 +324,9 @@ fn unlisted_reads(sources: &[(String, String)]) -> Checked {
     let mut engine = Engine::new(sources, declaring);
     let mut reached: BTreeMap<(Site, String), Vec<(usize, bool)>> = BTreeMap::new();
     for (i, spec) in specs.iter().enumerate() {
+        if !engine.codes[spec.code].ships(spec.at) {
+            continue;
+        }
         for (site, key, saved) in engine.reads_of(spec) {
             reached.entry((site, key)).or_default().push((i, saved));
         }
@@ -1215,7 +1218,7 @@ fn import_cfgs(m: &[u8], from: usize) -> Vec<Span> {
 }
 
 /// Whether the `cfg(…)` with its bracket at `open` is an attribute itself: `#[cfg(…)]`.
-fn is_attribute(m: &[u8], open: usize) -> bool {
+pub(super) fn is_attribute(m: &[u8], open: usize) -> bool {
     let head = m[..open].trim_ascii_end().strip_suffix(b"cfg").and_then(|head| head.trim_ascii_end().strip_suffix(b"["));
     head.is_some_and(|head| head.trim_ascii_end().ends_with(b"#"))
 }
@@ -1938,9 +1941,15 @@ mod tests {
             commands: vec!["charStyle.set".into()],
         };
         assert_eq!(read, [expected], "the text of paraStyle.set lists it");
-        let in_test = made.replace("\npub fn specs", "\n#[cfg(test)]\npub fn specs");
-        assert_ne!(in_test, made);
-        assert_eq!(found(&[("crates/engine/src/cmd/textstyles.rs", &in_test)]), [], "only a test uses the macro");
+        // The function that runs the command is in code that ships.
+        let named = super::command_specs::tests::MADE.replace("|s, p| set(s, p, $kind)", "named");
+        let named = format!("{named}fn named(s: &mut Session, p: &Value) {{ s.set(p.get(\"height\")); }}\n");
+        for (made, key) in [(made, "charAttrs"), (named, "height")] {
+            let keys =
+                |src: &str| -> Vec<String> { found(&[("crates/engine/src/cmd/textstyles.rs", src)]).into_iter().map(|read| read.key).collect() };
+            assert_eq!(keys(&made), [key]);
+            assert_eq!(keys(&made.replace("\npub fn specs", "\n#[cfg(test)]\npub fn specs")), [""; 0], "{key}: only a test uses the macro");
+        }
     }
 
     #[test]

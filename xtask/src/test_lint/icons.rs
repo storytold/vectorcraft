@@ -679,7 +679,7 @@ impl App<'_> {
                     && !opened.contains(id)
                     && (spec.query || needs.contains(id) || params_doc::names_a_required_field(&spec.text)));
             let listed = !left_out.contains(id) && !interface.contains_key(id) && (!needs_a_value || picks.contains(id));
-            if listed && !code.is_test(spec.at) {
+            if listed && code.ships(spec.at) {
                 let at = format!("{}:{}", code.path, code.used_at.unwrap_or_else(|| lines[spec.code].of(spec.at)));
                 held.entry(id.to_owned()).or_insert(Held { at, alone: None });
             }

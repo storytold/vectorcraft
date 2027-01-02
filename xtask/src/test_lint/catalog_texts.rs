@@ -374,7 +374,7 @@ fn strings_of(path: &str, src: &str) -> Vec<Literal> {
 fn parameter_labels(sources: &[(String, String)], files: &[(String, Vec<Literal>)]) -> HashSet<String> {
     let (codes, specs) = command_specs::specs(sources);
     let shipped: HashSet<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
-    let ships = |spec: &&command_specs::Spec| shipped.contains(codes[spec.code].path.as_str()) && !codes[spec.code].is_test(spec.at);
+    let ships = |spec: &&command_specs::Spec| shipped.contains(codes[spec.code].path.as_str()) && codes[spec.code].ships(spec.at);
     let keys = specs.iter().filter(ships).filter_map(|spec| command_params::listed_keys(&spec.text)).flatten();
     let mut labels: HashSet<String> = keys.map(|name| label_of(&name)).collect();
     for (path, strings) in files {
@@ -641,7 +641,10 @@ macro_rules! fixed {
     };
 }
 fn specs() -> Vec<CommandSpec> {
-    area!("text.area", "{lineGap?}")
+    let mut v = area!("text.area", "{lineGap?}");
+    #[cfg(test)]
+    v.extend(area!("text.late", "{lateName?}"));
+    v
 }
 #[cfg(test)]
 mod checks {
@@ -652,13 +655,16 @@ mod checks {
     }
 }
 "#;
-        let lost = |text: &str| -> Vec<String> {
-            let sources = [("crates/engine/src/lib.rs", "mod text;\n"), ("crates/engine/src/text.rs", text)];
-            let found = found_in(&sources, &[("de", &rows(&["Fixed Name", "Line Gap", "Old Name"]))], &[], "", None);
+        let lost = |text: &str, other: &str| -> Vec<String> {
+            let lib = ("crates/engine/src/lib.rs", "#[macro_use]\nmod text;\nmod other;\n");
+            let sources = [lib, ("crates/engine/src/text.rs", text), ("crates/engine/src/other.rs", other)];
+            let found = found_in(&sources, &[("de", &rows(&["Fixed Name", "Late Name", "Line Gap", "Old Name"]))], &[], "", None);
             texts(&found).into_iter().map(str::to_owned).collect()
         };
-        assert_eq!(lost(text), ["Fixed Name", "Old Name"]);
-        assert_eq!(lost(&text.replace("#[cfg(test)]\n", "")), [""; 0], "the module ships");
+        assert_eq!(lost(text, ""), ["Fixed Name", "Late Name", "Old Name"]);
+        assert_eq!(lost(&text.replace("#[cfg(test)]\n", ""), ""), [""; 0], "all of the code ships");
+        let other = "fn specs() -> Vec<CommandSpec> {\n    fixed!(run)\n}\n";
+        assert_eq!(lost(text, other), ["Late Name", "Old Name"], "another file uses the macro");
     }
 
     #[test]

@@ -127,10 +127,9 @@ mod tests {
         let made = MADE.replace("set: \"attrs: {…}\"", "set: \"in any order\"");
         assert_eq!(shown(&made).len(), 1);
         assert_eq!(shown(&made.replace("\npub fn specs", "\n#[cfg(test)]\npub fn specs")), [], "a use of a macro in a test");
-        // The text is in the macro, on line 10.
-        let fixed = MADE.replace("concat!($p, \".delete\"), \"Delete\", NAME", "\"style.delete\", \"Delete\", \"{any object}\"");
-        assert_eq!(shown(&fixed).into_iter().map(|(line, _)| line).collect::<Vec<_>>(), [10, 15, 16]);
-        assert_eq!(shown(&fixed.replace("\npub fn specs", "\n#[cfg(test)]\npub fn specs")), [], "a macro that only a test uses");
+        let made = MADE.replace("set: \"attrs?: {…}, charAttrs?: {…}\"", "set: \"in any order\"");
+        assert_eq!(shown(&made).len(), 1);
+        assert_eq!(shown(&made.replace("    v.extend(", "    #[cfg(test)]\n    v.extend(")), [], "a use of a macro in a statement of a test");
     }
 
     #[test]
