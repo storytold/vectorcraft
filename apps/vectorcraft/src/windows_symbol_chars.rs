@@ -29,7 +29,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use egui::Event;
 
@@ -115,16 +115,27 @@ fn is_made_up(e: &Event, next: Option<&Event>, typed: &VecDeque<Typed>) -> bool 
 /// Leave to egui each missing character that the text of `events` has more often than `typed` has it
 /// as a character egui reports.
 fn leave_reported(typed: &mut VecDeque<Typed>, events: &[Event]) {
-    for i in 0..typed.len() {
-        let Typed::Missing(c) = typed[i] else { continue };
-        let in_text = |e: &Event| match e {
-            Event::Text(text) => text.chars().filter(|t| *t == c).count(),
-            _ => 0,
-        };
-        let reported: usize = events.iter().map(in_text).sum();
-        let expected = typed.iter().filter(|t| **t == Typed::Char(c)).count();
-        if reported > expected {
-            typed[i] = Typed::Char(c);
+    // How many more of each character the text has than `typed` has as `Typed::Char`.
+    let mut surplus: HashMap<char, isize> = HashMap::new();
+    for e in events {
+        if let Event::Text(text) = e {
+            for c in text.chars() {
+                *surplus.entry(c).or_default() += 1;
+            }
+        }
+    }
+    for t in typed.iter() {
+        if let Typed::Char(c) = t {
+            *surplus.entry(*c).or_default() -= 1;
+        }
+    }
+    for t in typed.iter_mut() {
+        if let Typed::Missing(c) = *t
+            && let Some(left) = surplus.get_mut(&c)
+            && *left > 0
+        {
+            *left -= 1;
+            *t = Typed::Char(c);
         }
     }
 }
