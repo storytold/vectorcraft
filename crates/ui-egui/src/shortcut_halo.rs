@@ -623,11 +623,12 @@ fn active_shortcut_keys(app: &VectorcraftApp) -> Vec<egui::Key> {
 /// Records only the activation chord's modifiers and key(s) so unrelated held keys cannot trigger Flick-to-Fire.
 pub(crate) fn note_key_open(app: &mut VectorcraftApp, ctx: &egui::Context, mods: craft::keymap::Mods, shortcut_chord: Option<craft::keymap::Chord>) {
     if app.shortcut_halo.open && app.ui.shortcut_halo.active().flick_to_fire {
+        let current_vp = ctx.viewport_id();
         let focused_vp = ctx.input(|i| {
             if i.focused {
                 egui::ViewportId::ROOT
             } else {
-                i.raw.viewports.iter().find_map(|(&id, info)| (info.focused == Some(true)).then_some(id)).unwrap_or_else(|| ctx.viewport_id())
+                i.raw.viewports.iter().find_map(|(&id, info)| (info.focused == Some(true)).then_some(id)).unwrap_or(current_vp)
             }
         });
         let bound_keys = active_shortcut_keys(app);
