@@ -3,12 +3,19 @@
 //! blur, or any blur zoomed in) draws its raster from the last frame. A cropped raster made again
 //! after a pan is kept while later pans stay within the margin it is made with.
 
+use std::sync::Arc;
+
 use craft_geom::{Affine, Rect, shapes};
 use serde_json::json;
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind};
 
+use crate::fx::RasterBudget;
 use crate::{RenderOptions, Renderer};
+
+/// The pixels a raster has here: more than a drag's, so that a raster a drag makes again at a lower
+/// resolution counts as previewed, and fewer than the whole reach of each of [`cases`] covers.
+const BUDGET: f64 = 1.5e6;
 
 /// An A4 page filled by a blue rectangle under `effects`, and a small orange square over it
 /// (returned with the document): the square is the art a drag moves.
@@ -65,11 +72,18 @@ fn cases() -> Vec<Case> {
     ]
 }
 
+/// The effect rasters that the last frame of `r` drew.
+fn drawn(r: &Renderer) -> Vec<Arc<vello_cpu::Pixmap>> {
+    let pixels = r.pixel_fx.values().filter(|e| e.stamp == r.stamp).map(|e| e.image.clone());
+    pixels.chain(r.shadows.values().filter(|e| e.stamp == r.stamp).map(|e| e.image.clone())).collect()
+}
+
 /// A drag of the square over the backdrop draws the backdrop's effects from the rasters of the
 /// frame before the drag, at full resolution: no frame of the drag previews them at a drag's lower
 /// resolution, and each draws as a fresh renderer draws its still frame.
 #[test]
 fn a_drag_over_art_with_effects_past_the_view_draws_their_rasters_kept() {
+    let _small = RasterBudget::hold(BUDGET);
     let size = (640, 360);
     for (name, effects, zoom) in cases() {
         let (base, id) = backdrop(&effects);
@@ -79,10 +93,15 @@ fn a_drag_over_art_with_effects_past_the_view_draws_their_rasters_kept() {
         let mut r = Renderer::new();
         r.threads = 2;
         r.render(&base, size.0, size.1, xf, &opts);
+        let kept = drawn(&r);
+        assert_eq!(kept.len(), 1, "{name}: the backdrop has one raster");
         for step in 1..4 {
             let d = moved(&base, id, step, zoom);
             let drag = r.render(&d, size.0, size.1, xf, &live);
             assert_eq!(r.stats.previewed, 0, "{name}: drag frame {step} drew the backdrop's effects from the rasters kept");
+            let now = drawn(&r);
+            assert_eq!(now.len(), 1, "{name}: drag frame {step} drew the backdrop's effects from one raster");
+            assert!(Arc::ptr_eq(&now[0], &kept[0]), "{name}: drag frame {step} drew the raster of the frame before the drag");
             let mut fresh = Renderer::new();
             fresh.threads = 2;
             let still = fresh.render(&d, size.0, size.1, xf, &opts);
@@ -91,10 +110,12 @@ fn a_drag_over_art_with_effects_past_the_view_draws_their_rasters_kept() {
     }
 }
 
-/// A pan by whole pixels or a zoom makes the rasters cropped to the view again: the frame after it draws as a
-/// fresh renderer draws it.
+/// A pan by whole pixels or a zoom makes the rasters cropped to the view again, and a pan keeps the
+/// raster of the whole glow at a lower resolution: the frame after it draws as a fresh renderer
+/// draws it.
 #[test]
 fn rasters_cropped_to_the_view_follow_a_pan_and_a_zoom() {
+    let _small = RasterBudget::hold(BUDGET);
     let size = (640, 360);
     for (name, effects, zoom) in cases() {
         let (d, _) = backdrop(&effects);
@@ -102,8 +123,14 @@ fn rasters_cropped_to_the_view_follow_a_pan_and_a_zoom() {
         let mut r = Renderer::new();
         r.threads = 2;
         r.render(&d, size.0, size.1, view(zoom, size), &opts);
-        for xf in [Affine::translate((37.0, -21.0)) * view(zoom, size), view(zoom * 1.25, size)] {
+        let whole = effects[0].0 == "stylize.outerGlow";
+        for (xf, keeps) in [(Affine::translate((37.0, -21.0)) * view(zoom, size), whole), (view(zoom * 1.25, size), false)] {
+            let before = drawn(&r);
+            assert_eq!(before.len(), 1, "{name}: the backdrop has one raster");
             let image = r.render(&d, size.0, size.1, xf, &opts);
+            let after = drawn(&r);
+            assert_eq!(after.len(), 1, "{name}: the backdrop has one raster after the view changed");
+            assert_eq!(Arc::ptr_eq(&before[0], &after[0]), keeps, "{name}: whether the frame drew the raster of the one before");
             let mut fresh = Renderer::new();
             fresh.threads = 2;
             assert!(image.pixels == fresh.render(&d, size.0, size.1, xf, &opts).pixels, "{name}");

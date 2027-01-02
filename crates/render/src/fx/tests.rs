@@ -998,6 +998,16 @@ fn doc_with(r: Rect, fill: Color, effects: Vec<(&str, serde_json::Value)>) -> Do
     d
 }
 
+/// A rectangle of 3200 × 2400 px at 6400%, past the budget of [`small_rasters`]. Its whole raster
+/// has about 0.26 of the view's resolution there.
+const LARGE: Rect = Rect::new(250.0, 156.25, 300.0, 193.75);
+const LARGE_RIGHT_HALF: Rect = Rect::new(275.0, 156.25, 300.0, 193.75);
+
+/// Limits effect rasters to a sixteenth of [`PIXEL_BUDGET`] until the result is dropped.
+fn small_rasters() -> super::RasterBudget {
+    super::RasterBudget::hold(PIXEL_BUDGET / 16.0)
+}
+
 /// A stroked line from (10, 50) to (60, 50) beside a lone anchor at (90, 90), closed or open
 /// (`line` false: the lone anchor alone), its stroke 4 pt wide with `cap`, round joins and the
 /// object-level `object` and stroke-level `stroke` effects.
@@ -7041,15 +7051,16 @@ fn a_zoomed_drag_keeps_the_sampling_footprint_inside_the_valid_crop() {
     assert_eq!(r.stats.previewed, 1, "the sampling footprint outside the valid crop filters the content again");
 }
 
-/// At 6400% a 200 × 150 pt rectangle with Torn Edges, which looks anywhere in the object, covers
-/// 12800 × 9600 px, past the pixel budget, so its raster holds the whole object at a lower
+/// At 6400% a 50 × 37.5 pt rectangle with Torn Edges, which looks anywhere in the object, covers
+/// 3200 × 2400 px, past the budget set here, so its raster holds the whole object at a lower
 /// resolution. The view shows its torn right edge. Pans by whole pixels with the same sampling
 /// grid draw that raster again, and a frame through the same view copies its pixels resampled to
 /// the view. Pans within rounding of whole pixels draw it resampled at their offset; a new fill,
 /// color mode or zoom filters the content again.
 #[test]
 fn pans_draw_the_lower_resolution_raster_of_the_whole_object_again() {
-    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let _small = small_rasters();
+    let mut d = doc_with(LARGE, Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
     let id = d.layers[0].children().unwrap()[0].id;
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
     let view = |zoom: f64, dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(zoom) * Affine::translate((-295.0, -175.0));
@@ -7172,7 +7183,8 @@ fn the_largest_effect_pixel_is_as_wide_as_the_rasters_with_its_padding() {
 /// mips enabled and screen quality options, and matches a fresh renderer's ink amounts.
 #[test]
 fn panned_region_inks_filter_whole_object_rasters_again() {
-    let d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let _small = small_rasters();
+    let d = doc_with(LARGE, Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
     let opts = RenderOptions { image_mips: true, precise: false, skip_templates: false, ..Default::default() };
     let region = Rect::new(285.0, 168.75, 305.0, 181.25);
     let mut r = Renderer::new();
@@ -7239,16 +7251,17 @@ fn a_fractional_group_shadow_keeps_the_foreground_at_its_own_phase() {
 /// and size bit-identical to a fresh render's and draws the kept raster.
 #[test]
 fn pans_of_a_centered_view_draw_the_whole_object_raster_again() {
-    let d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let _small = small_rasters();
+    let d = doc_with(LARGE, Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
     let view = |scale: f64, c: Point| Affine::translate((640.0, 400.0)) * Affine::scale(scale) * Affine::translate((-c.x, -c.y));
     for (scale, c) in [
         (96.0, Point::new(295.3, 175.7)),
         (96.0, Point::new(291.137, 171.913)),
-        (96.0, Point::new(150.0, 120.0)),
-        (72.0, Point::new(200.0, 175.0)),
+        (96.0, Point::new(262.0, 166.0)),
+        (72.0, Point::new(275.0, 175.0)),
         (120.0, Point::new(295.3, 175.7)),
-        (56.0, Point::new(150.0, 120.0)),
+        (56.0, Point::new(262.0, 166.0)),
         (50.0, Point::new(291.137, 171.913)),
     ] {
         let mut r = Renderer::new();
@@ -7284,7 +7297,7 @@ fn channel_differences(a: &[u8], b: &[u8], by: u8) -> (u8, usize) {
     })
 }
 
-/// At 6400% the Torn Edges raster of a 200 × 150 pt rectangle holds the whole object at a lower
+/// At 6400% the Torn Edges raster of a 50 × 37.5 pt rectangle holds the whole object at a lower
 /// resolution. A pan by part of a device pixel draws that raster again, resampled at the pan's
 /// offset: each channel lies within 64 of a fresh render's, and at most 1% of the channel values
 /// differ from it by more than 8. The frame differs from the frames of the whole-pixel pans around
@@ -7292,8 +7305,9 @@ fn channel_differences(a: &[u8], b: &[u8], by: u8) -> (u8, usize) {
 /// draw the raster as a fresh renderer does.
 #[test]
 fn a_pan_by_part_of_a_pixel_draws_the_lower_resolution_raster_of_the_whole_object_again() {
+    let _small = small_rasters();
     // At a contrast of 10 the torn grain shows all over the fill, so a pan along the edge shows too.
-    let d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({"contrast": 10}))]);
+    let d = doc_with(LARGE, Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({"contrast": 10}))]);
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
     let view = |dx: f64, dy: f64| Affine::translate((640.0 + dx, 400.0 + dy)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
     let drawn = |r: &Renderer, image: &Arc<vello_cpu::Pixmap>| r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, image));
@@ -7376,7 +7390,7 @@ fn whole_pans_around(
     pans.into_iter().map(|(x, y)| r.render(d, w, h, view(x, y), opts).pixels).collect()
 }
 
-/// At 6400% the rasters of Torn Edges, Cutout and Radial Blur on a 200 × 150 pt rectangle hold the
+/// At 6400% the rasters of Torn Edges, Cutout and Radial Blur on a 50 × 37.5 pt rectangle hold the
 /// whole object at a lower resolution, filled flat or with stripes 0.25 pt wide. A pan by part of a device pixel draws the kept raster resampled at the pan's offset. Each
 /// channel value lies within 4 of the range the frames of the whole-pixel pans around it show
 /// within one device pixel.
@@ -7384,16 +7398,16 @@ fn whole_pans_around(
 fn a_pan_by_part_of_a_pixel_draws_kept_rasters_of_detailed_and_thresholded_content() {
     use craft_geom::PathData;
 
+    let _small = small_rasters();
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
     let view = |dx: f64, dy: f64| Affine::translate((320.0 + dx, 200.0 + dy)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
-    let stripes = PathData::new(
-        (0..400).flat_map(|i| shapes::rectangle(Rect::new(100.0 + f64::from(i) * 0.5, 100.0, 100.25 + f64::from(i) * 0.5, 250.0)).subpaths).collect(),
-    );
+    let stripe = |x: f64| Rect::new(x, LARGE.y0, x + 0.25, LARGE.y1);
+    let stripes = PathData::new((0..100).flat_map(|i| shapes::rectangle(stripe(LARGE.x0 + f64::from(i) * 0.5)).subpaths).collect());
     let effects = [("sketch.tornEdges", json!({})), ("artistic.cutout", json!({})), ("blur.radial", json!({"amount": 1, "quality": "draft"}))];
     let mut outside = Vec::new();
     for (id, params) in effects {
         for striped in [false, true] {
-            let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![(id, params.clone())]);
+            let mut d = doc_with(LARGE, Color::rgb(0.9, 0.4, 0.1), vec![(id, params.clone())]);
             if striped {
                 let node = d.layers[0].children().unwrap()[0].id;
                 let vectorcraft_doc::NodeKind::Path { path, .. } = &mut d.node_mut(node).unwrap().kind else { panic!("the rectangle is a path") };
@@ -7425,7 +7439,8 @@ fn a_pan_by_part_of_a_pixel_draws_kept_rasters_of_detailed_and_thresholded_conte
 /// offsets that the crop's whole-pixel tolerance accepts.
 #[test]
 fn returning_from_a_fractional_pan_rebuilds_the_view_copy_at_the_original_phase() {
-    let d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let _small = small_rasters();
+    let d = doc_with(LARGE, Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
     let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
     let fresh = Renderer::new().render(&d, 1280, 800, view, &opts).pixels;
@@ -7451,7 +7466,8 @@ fn returning_from_a_fractional_pan_rebuilds_the_view_copy_at_the_original_phase(
 /// pixel. A whole-pixel pan draws both kept rasters and matches a fresh renderer exactly.
 #[test]
 fn cmyk_pans_draw_both_planes_kept_rasters_at_fractional_and_whole_offsets() {
-    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::cmyk(0.1, 0.6, 0.9, 0.3), vec![("sketch.tornEdges", json!({}))]);
+    let _small = small_rasters();
+    let mut d = doc_with(LARGE, Color::cmyk(0.1, 0.6, 0.9, 0.3), vec![("sketch.tornEdges", json!({}))]);
     d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
     let root = d.layers[0].children().unwrap()[0].id;
     d.node_mut(root).unwrap().opacity = 0.6;
@@ -7490,7 +7506,8 @@ fn cmyk_pans_draw_both_planes_kept_rasters_at_fractional_and_whole_offsets() {
 fn cmyk_pans_reuse_cached_planes_without_retrying_for_uncached_symbol_effects() {
     use vectorcraft_doc::{NodeKind, Symbol};
 
-    let bounds = Rect::new(100.0, 100.0, 300.0, 250.0);
+    let _small = small_rasters();
+    let bounds = LARGE;
     let color = Color::cmyk(0.1, 0.6, 0.9, 0.3);
     let mut d = doc_with(bounds, color, vec![("sketch.tornEdges", json!({}))]);
     d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
@@ -7518,6 +7535,8 @@ fn cmyk_pans_reuse_cached_planes_without_retrying_for_uncached_symbol_effects() 
             (*key, e.image.clone())
         })
         .collect();
+    // The same four whole-pixel pans lie around both pans.
+    let whole = whole_pans_around(&mut Renderer::new(), &d, (1280, 800), view, (0.5, 0.5), &opts);
     for (dx, dy) in [(0.5, 0.5), (0.75, 0.25)] {
         let retries = crate::renderer::ink_retries();
         let pixels = r.render(&d, 1280, 800, view(dx, dy), &opts).pixels;
@@ -7527,7 +7546,6 @@ fn cmyk_pans_reuse_cached_planes_without_retrying_for_uncached_symbol_effects() 
         for (key, image) in &images {
             assert!(Arc::ptr_eq(&r.pixel_fx[key].image, image), "both planes draw the rectangle's kept rasters");
         }
-        let whole = whole_pans_around(&mut Renderer::new(), &d, (1280, 800), view, (dx, dy), &opts);
         let (over, most) = outside_nearby_range(&pixels, &whole.iter().map(Vec::as_slice).collect::<Vec<_>>(), 1280, 1, 2);
         assert_eq!(over, 0, "a pan of ({dx}, {dy}) px: {over} channel values lie up to {most} outside the whole-pixel pans' nearby range");
     }
@@ -7539,7 +7557,8 @@ fn cmyk_cache_trimming_reduces_and_evicts_both_planes_together() {
     use super::entries::raster_bytes;
     use crate::ink::Ink;
 
-    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::cmyk(0.1, 0.6, 0.9, 0.3), vec![("sketch.tornEdges", json!({}))]);
+    let _small = small_rasters();
+    let mut d = doc_with(LARGE, Color::cmyk(0.1, 0.6, 0.9, 0.3), vec![("sketch.tornEdges", json!({}))]);
     d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
     let root = d.layers[0].children().unwrap()[0].id;
     d.node_mut(root).unwrap().opacity = 0.6;
@@ -7633,7 +7652,8 @@ fn whole_phase_view_copies_serve_pans_with_rounding() {
 fn cmyk_cache_trimming_keeps_a_pair_whole_when_one_plane_lacks_a_view_copy() {
     use crate::ink::Ink;
 
-    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::cmyk(0.1, 0.6, 0.9, 0.3), vec![("sketch.tornEdges", json!({}))]);
+    let _small = small_rasters();
+    let mut d = doc_with(LARGE, Color::cmyk(0.1, 0.6, 0.9, 0.3), vec![("sketch.tornEdges", json!({}))]);
     d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
     let root = d.layers[0].children().unwrap()[0].id;
     d.node_mut(root).unwrap().opacity = 0.6;
@@ -7670,12 +7690,15 @@ fn cmyk_cache_trimming_keeps_a_pair_whole_when_one_plane_lacks_a_view_copy() {
 fn cmyk_pans_keep_planes_in_phase_after_one_whole_raster_is_trimmed() {
     use crate::ink::Ink;
 
-    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::cmyk(0.1, 0.6, 0.9, 0.3), vec![("sketch.tornEdges", json!({}))]);
+    let _small = small_rasters();
+    let mut d = doc_with(LARGE, Color::cmyk(0.1, 0.6, 0.9, 0.3), vec![("sketch.tornEdges", json!({}))]);
     d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
     let root = d.layers[0].children().unwrap()[0].id;
     d.node_mut(root).unwrap().opacity = 0.6;
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
     let view = |dx: f64, dy: f64| Affine::translate((640.0 + dx, 400.0 + dy)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    // Draws the whole-pixel pans from rasters that are never trimmed.
+    let mut around = Renderer::new();
     for plane in [Ink::Cmy, Ink::K] {
         let mut r = Renderer::new();
         let initial = r.render(&d, 1280, 800, view(0.0, 0.0), &opts).pixels;
@@ -7721,7 +7744,7 @@ fn cmyk_pans_keep_planes_in_phase_after_one_whole_raster_is_trimmed() {
                     let resampled = &e.shown.as_ref().unwrap().1;
                     assert!(!Arc::ptr_eq(resampled, copy.as_ref().unwrap()), "each plane resamples its view copy at the new offset");
                 }
-                let whole = whole_pans_around(&mut Renderer::new(), &d, (1280, 800), view, (dx, dy), &opts);
+                let whole = whole_pans_around(&mut around, &d, (1280, 800), view, (dx, dy), &opts);
                 let (over, most) = outside_nearby_range(&pixels, &whole.iter().map(Vec::as_slice).collect::<Vec<_>>(), 1280, 1, 2);
                 assert_eq!(over, 0, "{plane:?}, pan ({dx}, {dy}): {over} channel values lie up to {most} outside the whole-pixel pans' nearby range");
             }
@@ -7740,47 +7763,36 @@ fn a_pan_by_part_of_a_pixel_draws_screen_rasters_and_filters_export_rasters_agai
 
     let _fonts = fonts_steady();
     let _plugins = vectorcraft_plugins::steady::steady_plugins();
+    let _small = small_rasters();
     let torn = || ("sketch.tornEdges", json!({}));
-    let plain = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![torn()]);
-    let thresholded =
-        doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({"contrast": 18.0}))]);
-    let cutout = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("artistic.cutout", json!({}))]);
-    let copied_cutout = doc_with(
-        Rect::new(100.0, 100.0, 300.0, 250.0),
-        Color::rgb(0.9, 0.4, 0.1),
-        vec![("artistic.cutout", json!({})), ("distort.transform", json!({"moveH": 5, "copies": 1})), torn()],
-    );
+    let orange = Color::rgb(0.9, 0.4, 0.1);
+    let plain = doc_with(LARGE, orange, vec![torn()]);
+    let thresholded = doc_with(LARGE, orange, vec![("sketch.tornEdges", json!({"contrast": 18.0}))]);
+    let cutout = doc_with(LARGE, orange, vec![("artistic.cutout", json!({}))]);
+    let copied_cutout =
+        doc_with(LARGE, orange, vec![("artistic.cutout", json!({})), ("distort.transform", json!({"moveH": 5, "copies": 1})), torn()]);
     // Torn Edges reads the whole object, keeping these local filters in a whole-object raster.
-    let smart_edges = doc_with(
-        Rect::new(100.0, 100.0, 300.0, 250.0),
-        Color::rgb(0.9, 0.4, 0.1),
-        vec![torn(), ("blur.smart", json!({"blurMode": "edgeOnly", "quality": "low"}))],
-    );
-    let poster_edges = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![torn(), ("artistic.posterEdges", json!({}))]);
+    let smart_edges = doc_with(LARGE, orange, vec![torn(), ("blur.smart", json!({"blurMode": "edgeOnly", "quality": "low"}))]);
+    let poster_edges = doc_with(LARGE, orange, vec![torn(), ("artistic.posterEdges", json!({}))]);
     let mut hard_child = thresholded.clone();
     let layer = hard_child.layers[0].id;
     let child = hard_child.node_mut(layer).unwrap().children_mut().unwrap().remove(0);
     let mut group = Node::group(hard_child.alloc_id(), vec![child]);
     group.appearance.effects = vec![Effect { id: "blur.radial".into(), params: json!({"amount": 1, "quality": "draft"}), visible: true }];
     hard_child.insert(Some(layer), 0, group).unwrap();
-    let rasterized =
-        doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("rasterize", json!({"antiAlias": "none"})), torn()]);
-    let interlaced = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![torn(), ("video.deinterlace", json!({}))]);
-    let crystallized = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![torn(), ("pixelate.crystallize", json!({}))]);
+    let rasterized = doc_with(LARGE, orange, vec![("rasterize", json!({"antiAlias": "none"})), torn()]);
+    let interlaced = doc_with(LARGE, orange, vec![torn(), ("video.deinterlace", json!({}))]);
+    let crystallized = doc_with(LARGE, orange, vec![torn(), ("pixelate.crystallize", json!({}))]);
     let rendered = doc_with(
-        Rect::new(100.0, 100.0, 300.0, 250.0),
-        Color::rgb(0.9, 0.4, 0.1),
+        LARGE,
+        orange,
         vec![
             ("threeD.extrude", json!({"depth": 20.0, "position": "front", "render": {"mode": "rendered", "quality": "low", "resolution": 36.0}})),
             torn(),
         ],
     );
     let mut nested = Document::new(100.0, 100.0);
-    let mut child = Node::path(
-        nested.alloc_id(),
-        shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
-        Appearance::basic(Paint::solid(Color::rgb(0.9, 0.4, 0.1)), Paint::None, 0.0),
-    );
+    let mut child = Node::path(nested.alloc_id(), shapes::rectangle(LARGE), Appearance::basic(Paint::solid(orange), Paint::None, 0.0));
     child.appearance.effects = vec![Effect { id: "video.deinterlace".into(), params: json!({}), visible: true }];
     let mut group = Node::group(nested.alloc_id(), vec![Arc::new(child)]);
     group.appearance.effects = vec![Effect { id: torn().0.into(), params: torn().1, visible: true }];
@@ -7798,7 +7810,7 @@ fn a_pan_by_part_of_a_pixel_draws_screen_rasters_and_filters_export_rasters_agai
     let dithered = vectorcraft_doc::color::Gradient { dither: true, ..Default::default() };
     let mut mask_art = Node::path(
         masked.alloc_id(),
-        shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
+        shapes::rectangle(LARGE),
         Appearance::basic(Paint::Gradient(Box::new(vectorcraft_doc::color::GradientPaint::new(dithered))), Paint::None, 0.0),
     );
     mask_art.visible = false;
@@ -7806,20 +7818,19 @@ fn a_pan_by_part_of_a_pixel_draws_screen_rasters_and_filters_export_rasters_agai
     child.appearance.effects.clear();
     child.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask_art, true)));
     let mut meshed = nested.clone();
-    let mesh = vectorcraft_doc::GradientMesh::from_surface(2, 2, &|u, v| Point::new(100.0 + u * 200.0, 100.0 + v * 150.0), &|u, v| {
-        Color::rgb(u as f32, v as f32, 0.5)
-    });
+    let mesh = vectorcraft_doc::GradientMesh::from_surface(
+        2,
+        2,
+        &|u, v| Point::new(LARGE.x0 + u * LARGE.width(), LARGE.y0 + v * LARGE.height()),
+        &|u, v| Color::rgb(u as f32, v as f32, 0.5),
+    );
     let child = meshed.node_mut(child_id).unwrap();
     child.kind = NodeKind::Mesh(mesh);
     child.appearance.effects.clear();
     let mut placed = crate::tests::placed_document::doc_with("fractional-pan-placed", b"blue fractional pan");
     let layer = placed.layers[0].id;
     placed.node_mut(layer).unwrap().children_mut().unwrap().clear();
-    let square = Node::path(
-        placed.alloc_id(),
-        shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
-        Appearance::basic(Paint::solid(Color::rgb(0.9, 0.4, 0.1)), Paint::None, 0.0),
-    );
+    let square = Node::path(placed.alloc_id(), shapes::rectangle(LARGE), Appearance::basic(Paint::solid(orange), Paint::None, 0.0));
     let page = Node::new(
         placed.alloc_id(),
         NodeKind::PlacedDocument(Box::new(PlacedDocument {
@@ -7876,7 +7887,7 @@ fn a_pan_by_part_of_a_pixel_draws_screen_rasters_and_filters_export_rasters_agai
     mapped.patterns.push(pattern);
     let art = Node::path(
         mapped.alloc_id(),
-        shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 150.0)),
+        shapes::rectangle(Rect::new(0.0, 0.0, LARGE.width(), LARGE.height())),
         Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tile"), Paint::None, 0.0),
     );
     mapped.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mapped".into(), art: Arc::new(art) });
@@ -7962,7 +7973,8 @@ fn a_supersampled_render_too_large_to_supersample_filters_again_after_a_fraction
     let (w, h) = (16_385, 32);
     assert!(crate::supersample_factor(w, h).is_none());
     let _fonts = fonts_steady();
-    let d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let _small = small_rasters();
+    let d = doc_with(LARGE, Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
     let opts = RenderOptions { supersample: true, image_mips: true, background: Some([255, 255, 255, 255]), ..Default::default() };
     let view = |dx: f64, dy: f64| Affine::translate((8192.0 + dx, 16.0 + dy)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
     with_fonts_unchanged(|| {
@@ -8002,12 +8014,9 @@ fn a_supersampled_render_too_large_to_supersample_filters_again_after_a_fraction
 /// filters both rasters again and matches a fresh renderer with image mips off.
 #[test]
 fn a_cropped_parent_with_a_fractionally_panned_child_filters_again_without_image_mips() {
+    let _small = small_cropped_rasters();
     let mut d = Document::new(100.0, 100.0);
-    let mut child = Node::path(
-        d.alloc_id(),
-        shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
-        Appearance::basic(Paint::solid(Color::rgb(0.9, 0.4, 0.1)), Paint::None, 0.0),
-    );
+    let mut child = Node::path(d.alloc_id(), shapes::rectangle(CORNER), Appearance::basic(Paint::solid(Color::rgb(0.9, 0.4, 0.1)), Paint::None, 0.0));
     child.appearance.effects = vec![Effect { id: "sketch.tornEdges".into(), params: json!({}), visible: true }];
     let child_id = child.id;
     let mut group = Node::group(d.alloc_id(), vec![Arc::new(child)]);
@@ -8019,9 +8028,9 @@ fn a_cropped_parent_with_a_fractionally_panned_child_filters_again_without_image
     let exact = RenderOptions { image_mips: false, ..screen.clone() };
     // The top-left stays inside the view as the parent's crop grows, keeping the child's view
     // and output offsets together across the half-pixel pan.
-    let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-105.0, -105.0));
+    let view = corner_view();
     let mut r = Renderer::new();
-    let _ = r.render(&d, 1280, 800, view, &screen);
+    let _ = r.render(&d, 640, 400, view, &screen);
     let parent = r.pixel_fx.values().find(|e| e.node.id() == group_id).unwrap();
     assert!(parent.view.is_some() && parent.k >= 1.0, "the parent is cropped to the view at full resolution");
     let parent_image = parent.image.clone();
@@ -8030,7 +8039,7 @@ fn a_cropped_parent_with_a_fractionally_panned_child_filters_again_without_image
     let child_image = child.image.clone();
 
     let panned = Affine::translate((0.5, 0.5)) * view;
-    let pixels = r.render(&d, 1280, 800, panned, &screen).pixels;
+    let pixels = r.render(&d, 640, 400, panned, &screen).pixels;
     let parent = r.pixel_fx.values().find(|e| e.node.id() == group_id).unwrap();
     assert!(parent.view.is_some() && parent.k >= 1.0, "the panned parent is cropped at full resolution");
     assert!(!Arc::ptr_eq(&parent.image, &parent_image), "the fractional pan rebuilds the parent's crop");
@@ -8038,29 +8047,42 @@ fn a_cropped_parent_with_a_fractionally_panned_child_filters_again_without_image
     let child = r.pixel_fx.values().find(|e| e.node.id() == child_id).unwrap();
     assert!(child.view.is_none() && child.k < 1.0 && child.pan.is_some(), "the panned child keeps its whole-object raster");
     assert!(!Arc::ptr_eq(&child.image, &child_image), "the blur's input filters the child again after a fractional pan");
-    assert!(pixels == Renderer::new().render(&d, 1280, 800, panned, &screen).pixels, "the panned blur matches a fresh renderer");
+    assert!(pixels == Renderer::new().render(&d, 640, 400, panned, &screen).pixels, "the panned blur matches a fresh renderer");
     let child_image = child.image.clone();
 
-    let pixels = r.render(&d, 1280, 800, panned, &exact).pixels;
+    let pixels = r.render(&d, 640, 400, panned, &exact).pixels;
     let parent = r.pixel_fx.values().find(|e| e.node.id() == group_id).unwrap();
     assert!(!Arc::ptr_eq(&parent.image, &parent_image), "turning image mips off filters the parent again");
     let child = r.pixel_fx.values().find(|e| e.node.id() == child_id).unwrap();
     assert!(!Arc::ptr_eq(&child.image, &child_image), "turning image mips off filters the child again");
-    assert!(pixels == Renderer::new().render(&d, 1280, 800, panned, &exact).pixels, "without image mips the pixels match a fresh renderer's");
+    assert!(pixels == Renderer::new().render(&d, 640, 400, panned, &exact).pixels, "without image mips the pixels match a fresh renderer's");
+}
+
+/// A rectangle of 3200 × 2400 px at 6400%, whose top-left corner [`corner_view`] shows.
+const CORNER: Rect = Rect::new(100.0, 100.0, 150.0, 137.5);
+
+/// A view of 640 × 400 px at 6400% with the top-left corner of [`CORNER`] 128 px from its left
+/// edge and 72 px from its top.
+fn corner_view() -> Affine {
+    Affine::translate((320.0, 200.0)) * Affine::scale(64.0) * Affine::translate((-103.0, -102.0))
+}
+
+/// Limits effect rasters to an eighth of [`PIXEL_BUDGET`] until the result is dropped: room for what
+/// [`corner_view`] shows with the margin of Crystallize, and not for all of [`CORNER`].
+fn small_cropped_rasters() -> super::RasterBudget {
+    super::RasterBudget::hold(PIXEL_BUDGET / 8.0)
 }
 
 /// Grid-dependent groups filter fresh child pixels after a fractional pan, including through
 /// nested groups with smooth effects. Their frames match a fresh renderer's pixels.
 #[test]
 fn grid_dependent_parents_refuse_fractionally_resampled_child_rasters() {
+    let _small = small_cropped_rasters();
     for effect in ["pixelate.crystallize", "video.deinterlace"] {
         for depth in [0, 2] {
             let mut d = Document::new(100.0, 100.0);
-            let mut child = Node::path(
-                d.alloc_id(),
-                shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
-                Appearance::basic(Paint::solid(Color::rgb(0.9, 0.4, 0.1)), Paint::None, 0.0),
-            );
+            let mut child =
+                Node::path(d.alloc_id(), shapes::rectangle(CORNER), Appearance::basic(Paint::solid(Color::rgb(0.9, 0.4, 0.1)), Paint::None, 0.0));
             child.appearance.effects = vec![Effect { id: "sketch.tornEdges".into(), params: json!({}), visible: true }];
             let child_id = child.id;
             for _ in 0..depth {
@@ -8074,9 +8096,9 @@ fn grid_dependent_parents_refuse_fractionally_resampled_child_rasters() {
             let layer = d.layers[0].id;
             d.insert(Some(layer), 0, group).unwrap();
             let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
-            let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-105.0, -105.0));
+            let view = corner_view();
             let mut r = Renderer::new();
-            let _ = r.render(&d, 1280, 800, view, &opts);
+            let _ = r.render(&d, 640, 400, view, &opts);
             let parent = r.pixel_fx.values().find(|e| e.node.id() == group_id).unwrap();
             assert!(parent.view.is_some() && parent.k >= 1.0, "{effect}, depth {depth}: the parent is cropped at full resolution");
             let parent_image = parent.image.clone();
@@ -8085,14 +8107,14 @@ fn grid_dependent_parents_refuse_fractionally_resampled_child_rasters() {
             let child_image = child.image.clone();
 
             let panned = Affine::translate((0.5, 0.5)) * view;
-            let pixels = r.render(&d, 1280, 800, panned, &opts).pixels;
+            let pixels = r.render(&d, 640, 400, panned, &opts).pixels;
             let parent = r.pixel_fx.values().find(|e| e.node.id() == group_id).unwrap();
             assert!(!Arc::ptr_eq(&parent.image, &parent_image), "{effect}, depth {depth}: the parent filters its input again");
             let child = r.pixel_fx.values().find(|e| e.node.id() == child_id).unwrap();
             assert!(!Arc::ptr_eq(&child.image, &child_image), "{effect}, depth {depth}: the child filters fresh pixels");
             assert!(child.shown.is_some(), "{effect}, depth {depth}: the fresh child raster has a view copy");
             assert!(
-                pixels == Renderer::new().render(&d, 1280, 800, panned, &opts).pixels,
+                pixels == Renderer::new().render(&d, 640, 400, panned, &opts).pixels,
                 "{effect}, depth {depth}: the frame matches a fresh render"
             );
         }
@@ -8104,12 +8126,11 @@ fn grid_dependent_parents_refuse_fractionally_resampled_child_rasters() {
 /// with the pan or stays fixed at the screen's margin. The frame matches a fresh renderer's pixels.
 #[test]
 fn a_cropped_outer_glow_filters_the_child_raster_again_after_a_fractional_pan() {
+    // Within this budget a raster of the glow's whole reach has pixels 3 px wide, too wide for its
+    // blur, and a raster cropped to the view has room for a pan margin.
+    let _small = super::RasterBudget::hold(1.5e6);
     let mut d = Document::new(100.0, 100.0);
-    let mut child = Node::path(
-        d.alloc_id(),
-        shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
-        Appearance::basic(Paint::solid(Color::rgb(0.9, 0.4, 0.1)), Paint::None, 0.0),
-    );
+    let mut child = Node::path(d.alloc_id(), shapes::rectangle(CORNER), Appearance::basic(Paint::solid(Color::rgb(0.9, 0.4, 0.1)), Paint::None, 0.0));
     child.appearance.effects = vec![Effect { id: "sketch.tornEdges".into(), params: json!({}), visible: true }];
     let child_id = child.id;
     let mut group = Node::group(d.alloc_id(), vec![Arc::new(child)]);
@@ -8118,8 +8139,8 @@ fn a_cropped_outer_glow_filters_the_child_raster_again_after_a_fractional_pan() 
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, group).unwrap();
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
-    for (center, fixed_origin) in [((105.0, 105.0), false), ((200.0, 175.0), true)] {
-        // At (200, 175) the rectangle extends beyond the screen and blur spread on every side,
+    for (center, fixed_origin) in [((105.0, 105.0), false), ((125.0, 118.75), true)] {
+        // At (125, 118.75) the rectangle extends beyond the screen and blur spread on every side,
         // so the screen's margin sets the crop's origin across the half-pixel pan.
         let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-center.0, -center.1));
         let mut r = Renderer::new();
@@ -8155,12 +8176,9 @@ fn a_cropped_outer_glow_filters_the_child_raster_again_after_a_fractional_pan() 
 /// effect draws the middle group's input as a fresh renderer does.
 #[test]
 fn a_grid_dependent_effect_replaces_a_smooth_groups_fractionally_resampled_input() {
+    let _small = small_cropped_rasters();
     let mut d = Document::new(100.0, 100.0);
-    let mut child = Node::path(
-        d.alloc_id(),
-        shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
-        Appearance::basic(Paint::solid(Color::rgb(0.9, 0.4, 0.1)), Paint::None, 0.0),
-    );
+    let mut child = Node::path(d.alloc_id(), shapes::rectangle(CORNER), Appearance::basic(Paint::solid(Color::rgb(0.9, 0.4, 0.1)), Paint::None, 0.0));
     child.appearance.effects = vec![Effect { id: "sketch.tornEdges".into(), params: json!({}), visible: true }];
     let child_id = child.id;
     let mut middle = Node::group(d.alloc_id(), vec![Arc::new(child)]);
@@ -8172,9 +8190,9 @@ fn a_grid_dependent_effect_replaces_a_smooth_groups_fractionally_resampled_input
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, outer).unwrap();
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
-    let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-105.0, -105.0));
+    let view = corner_view();
     let mut r = Renderer::new();
-    let _ = r.render(&d, 1280, 800, view, &opts);
+    let _ = r.render(&d, 640, 400, view, &opts);
     for id in [outer_id, middle_id] {
         let parent = r.pixel_fx.values().find(|e| e.node.id() == id).unwrap();
         assert!(parent.view.is_some() && parent.k >= 1.0, "both parents are cropped to the view at full resolution");
@@ -8184,7 +8202,7 @@ fn a_grid_dependent_effect_replaces_a_smooth_groups_fractionally_resampled_input
     let child_image = child.image.clone();
 
     let panned = Affine::translate((0.5, 0.5)) * view;
-    let pixels = r.render(&d, 1280, 800, panned, &opts).pixels;
+    let pixels = r.render(&d, 640, 400, panned, &opts).pixels;
     for id in [outer_id, middle_id] {
         let parent = r.pixel_fx.values().find(|e| e.node.id() == id).unwrap();
         assert!(parent.view.is_some() && parent.k >= 1.0, "both panned parents are cropped at full resolution");
@@ -8194,12 +8212,12 @@ fn a_grid_dependent_effect_replaces_a_smooth_groups_fractionally_resampled_input
     // The middle group's input frame has exact pans, so PixelEntry::draws_after_pan filters the
     // child again.
     assert!(!Arc::ptr_eq(&child.image, &child_image), "the middle group's input filters the child again after a fractional pan");
-    assert!(pixels == Renderer::new().render(&d, 1280, 800, panned, &opts).pixels, "the nested smooth effects match a fresh renderer");
+    assert!(pixels == Renderer::new().render(&d, 640, 400, panned, &opts).pixels, "the nested smooth effects match a fresh renderer");
 
     d.node_mut(outer_id).unwrap().appearance.effects =
         vec![Effect { id: "pixelate.crystallize".into(), params: json!({"cellSize": 3.0}), visible: true }];
-    let pixels = r.render(&d, 1280, 800, panned, &opts).pixels;
-    assert!(pixels == Renderer::new().render(&d, 1280, 800, panned, &opts).pixels, "Crystallize draws the same pixels as a fresh renderer");
+    let pixels = r.render(&d, 640, 400, panned, &opts).pixels;
+    assert!(pixels == Renderer::new().render(&d, 640, 400, panned, &opts).pixels, "Crystallize draws the same pixels as a fresh renderer");
 }
 
 /// After a whole-pixel pan of the view, a whole-object raster kept for pans draws again only while
@@ -8280,10 +8298,11 @@ fn a_pan_near_a_whole_pixel_draws_a_width_capped_whole_object_raster_resampled()
 /// Hiding a member of a group filters its whole-object raster again after a pan by whole pixels.
 #[test]
 fn hiding_a_member_filters_the_whole_object_raster_again_after_a_pan() {
+    let _small = small_rasters();
     let mut d = Document::new(100.0, 100.0);
     let mut square =
         |r: Rect, c: Color| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(c), Paint::None, 0.0)));
-    let members = vec![square(Rect::new(100.0, 100.0, 300.0, 250.0), Color::WHITE), square(Rect::new(200.0, 100.0, 300.0, 250.0), Color::BLACK)];
+    let members = vec![square(LARGE, Color::WHITE), square(LARGE_RIGHT_HALF, Color::BLACK)];
     let id = members[1].id;
     let mut g = Node::group(d.alloc_id(), members);
     g.appearance.effects = vec![Effect { id: "sketch.tornEdges".into(), params: json!({}), visible: true }];
@@ -8436,17 +8455,10 @@ fn removing_a_plugin_in_brush_art_filters_a_brushed_strokes_raster_again_after_a
 fn symbol_editing_filters_the_whole_object_raster_again_after_a_pan() {
     use vectorcraft_doc::{NodeKind, Symbol, SymbolEdit};
 
+    let _small = small_rasters();
     let mut d = Document::new(100.0, 100.0);
-    let white = Node::path(
-        d.alloc_id(),
-        shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
-        Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
-    );
-    let art = Node::path(
-        d.alloc_id(),
-        shapes::rectangle(Rect::new(200.0, 100.0, 300.0, 250.0)),
-        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
-    );
+    let white = Node::path(d.alloc_id(), shapes::rectangle(LARGE), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+    let art = Node::path(d.alloc_id(), shapes::rectangle(LARGE_RIGHT_HALF), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
     d.symbols.push(Symbol { dynamic: false, name: "Stamp".into(), art: Arc::new(art.clone()) });
     let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
     let id = instance.id;
@@ -8484,12 +8496,13 @@ fn symbol_editing_filters_the_whole_object_raster_again_after_a_pan() {
 /// that holds a template sublayer again after a pan by whole pixels.
 #[test]
 fn hiding_templates_filters_the_whole_object_raster_again_after_a_pan() {
+    let _small = small_rasters();
     let mut d = Document::new(100.0, 100.0);
     let l = d.layers[0].id;
     let mut square =
         |r: Rect, c: Color| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(c), Paint::None, 0.0)));
-    let white = square(Rect::new(100.0, 100.0, 300.0, 250.0), Color::WHITE);
-    let black = square(Rect::new(200.0, 100.0, 300.0, 250.0), Color::BLACK);
+    let white = square(LARGE, Color::WHITE);
+    let black = square(LARGE_RIGHT_HALF, Color::BLACK);
     let mut template = Node::layer(d.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(0));
     if let vectorcraft_doc::NodeKind::Layer { template: flag, children, .. } = &mut template.kind {
         *flag = true;
@@ -8520,13 +8533,10 @@ fn hiding_templates_filters_the_whole_object_raster_again_after_a_pan() {
 fn outline_images_filters_the_whole_object_raster_again_after_a_pan() {
     use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
 
+    let _small = small_rasters();
     let mut d = Document::new(100.0, 100.0);
     let l = d.layers[0].id;
-    let white = Node::path(
-        d.alloc_id(),
-        shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
-        Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
-    );
+    let white = Node::path(d.alloc_id(), shapes::rectangle(LARGE), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
     let rgba = [255, 0, 0, 255].repeat(200 * 150);
     let png = crate::encode::png::encode(&rgba, 200, 150, &Default::default()).unwrap();
     d.images.insert("red".into(), ImageBlob::new("image/png", png));
@@ -8534,7 +8544,7 @@ fn outline_images_filters_the_whole_object_raster_again_after_a_pan() {
         key: "red".into(),
         width: 200,
         height: 150,
-        xf: Affine::translate((100.0, 100.0)),
+        xf: Affine::translate(LARGE.origin().to_vec2()) * Affine::scale(0.25),
         link: None,
         placement: Default::default(),
         pixels: None,
@@ -8629,13 +8639,14 @@ fn separations_preview_keeps_3d_art_between_frames() {
 /// off again after a pan by whole pixels.
 #[test]
 fn guide_style_and_layer_options_filter_the_whole_object_raster_again_after_a_pan() {
+    let _small = small_rasters();
     let mut d = Document::new(100.0, 100.0);
     let l = d.layers[0].id;
     let mut square =
         |r: Rect, c: Color| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(c), Paint::None, 0.0)));
-    let white = square(Rect::new(100.0, 100.0, 300.0, 250.0), Color::WHITE);
-    let black = square(Rect::new(200.0, 100.0, 300.0, 250.0), Color::BLACK);
-    let mut guide = Arc::unwrap_or_clone(square(Rect::new(150.0, 120.0, 290.0, 230.0), Color::BLACK));
+    let white = square(LARGE, Color::WHITE);
+    let black = square(LARGE_RIGHT_HALF, Color::BLACK);
+    let mut guide = Arc::unwrap_or_clone(square(Rect::new(262.5, 161.25, 290.0, 188.75), Color::BLACK));
     if let vectorcraft_doc::NodeKind::Path { guide: flag, .. } = &mut guide.kind {
         *flag = true;
     }
@@ -8673,7 +8684,8 @@ fn guide_style_and_layer_options_filter_the_whole_object_raster_again_after_a_pa
 /// again after a pan by whole pixels.
 #[test]
 fn render_mode_filters_the_whole_object_raster_again_after_a_pan() {
-    let d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let _small = small_rasters();
+    let d = doc_with(LARGE, Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
     let opts = RenderOptions { precise: false, background: Some([255, 255, 255, 255]), ..Default::default() };
     let precise = RenderOptions { precise: true, ..opts.clone() };
     let view = |dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
@@ -8696,12 +8708,9 @@ fn anti_aliasing_mode_filters_the_whole_object_text_raster_again_after_a_pan() {
     use vectorcraft_doc::text::{CharStyle, TextObject};
 
     let _fonts = fonts_steady();
+    let _small = small_rasters();
     let mut d = Document::new(100.0, 100.0);
-    let white = Node::path(
-        d.alloc_id(),
-        shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
-        Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
-    );
+    let white = Node::path(d.alloc_id(), shapes::rectangle(LARGE), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
     let style = CharStyle { font_family: "Source Sans 3".into(), size: 20.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
     let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(270.013, 180.017), "Hm", style))));
     let mut group = Node::group(d.alloc_id(), vec![Arc::new(white), Arc::new(text)]);
@@ -8764,7 +8773,8 @@ fn a_pan_by_part_of_a_pixel_draws_the_whole_object_text_raster_resampled() {
 /// The same view draws the copy again without filtering the content.
 #[test]
 fn a_lower_resolution_whole_raster_keeps_its_view_copy_under_the_cache_budget() {
-    let d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let _small = small_rasters();
+    let d = doc_with(LARGE, Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
     let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
     let mut r = Renderer::new();
@@ -10515,7 +10525,8 @@ fn exact_frames_refuse_fractional_screen_copies_before_and_after_trimming() {
 /// filter again through that view and match a fresh renderer's pixels.
 #[test]
 fn trimming_keeps_a_fractional_view_copy_for_screen_frames_and_filters_export_frames_again() {
-    let d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let _small = small_rasters();
+    let d = doc_with(LARGE, Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
     let screen = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
     let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
     let panned = Affine::translate((0.5, 0.5)) * view;
@@ -10701,7 +10712,8 @@ fn fractional_pans_draw_whole_rasters_containing_plugin_output_resampled() {
 
     let _fonts = fonts_steady();
     const ID: &str = "test.render.fx.fractional-grid";
-    let path = shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0));
+    let _small = small_rasters();
+    let path = shapes::rectangle(LARGE);
     let fill = Paint::solid(Color::BLACK);
     let output = json!({"objects": [{"path": path, "fills": [{"paint": fill,
         "effects": [{"id": "video.deinterlace", "params": {}, "visible": true}]}]}]})
@@ -10770,8 +10782,9 @@ fn an_older_shadow_is_evicted_before_the_newest_whole_raster_loses_its_whole_ima
 /// frame's start holds the previous frame's rasters, so the test marks one of two rasters older.
 #[test]
 fn an_older_whole_raster_is_evicted_before_a_newer_whole_raster_is_reduced() {
-    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::BLACK, vec![("sketch.tornEdges", json!({}))]);
-    let next = doc_with(Rect::new(300.0, 100.0, 500.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let _small = small_rasters();
+    let mut d = doc_with(LARGE, Color::BLACK, vec![("sketch.tornEdges", json!({}))]);
+    let next = doc_with(LARGE + Vec2::new(LARGE.width(), 0.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
     let mut n = (**next.layers[0].children().unwrap().first().unwrap()).clone();
     n.id = d.alloc_id();
     d.insert(Some(d.layers[0].id), 0, n).unwrap();
@@ -11173,15 +11186,20 @@ fn zoomed_drag_perf() {
 
 #[test]
 fn photoshop_filters_on_content_larger_than_the_budget() {
-    // Zoomed in 200×: the 40 pt square covers 8000 × 8000 px around a 200 × 200 view.
+    // Zoomed in 25×: the 40 pt square covers 1000 × 1000 px around a 200 × 200 view.
+    let _small = super::RasterBudget::hold(PIXEL_BUDGET / 64.0);
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    let view = Affine::translate((100.0, 100.0)) * Affine::scale(200.0) * Affine::translate((-70.0, -50.0));
+    let view = Affine::translate((100.0, 100.0)) * Affine::scale(25.0) * Affine::translate((-70.0, -50.0));
     for (id, p) in [("sharpen.unsharpMask", json!({"amount": 200})), ("blur.smart", json!({})), ("blur.radial", json!({"quality": "draft"}))] {
         let d = doc_with(Rect::new(30.0, 30.0, 70.0, 70.0), Color::rgb(0.2, 0.4, 0.8), vec![(id, p)]);
-        let img = Renderer::new().render(&d, 200, 200, view, &opts);
-        // The view shows the square's right side half way down: inside left, outside right.
-        assert!(lum(img.pixel(40, 100)) < 600, "{id}: inside {:?}", img.pixel(40, 100));
-        assert!(lum(img.pixel(190, 100)) >= WHITE - 3 * 25, "{id}: outside {:?}", img.pixel(190, 100));
+        let mut r = Renderer::new();
+        let img = r.render(&d, 200, 200, view, &opts);
+        assert_eq!(r.pixel_fx.len(), 1, "{id}: one raster");
+        assert!(r.pixel_fx.values().all(|e| e.view.is_some() || e.k < 1.0), "{id}: cropped to the view or at a lower resolution");
+        // The view shows the square's right side half way down: inside left, outside right, 0.32 pt
+        // and 0.44 pt from the edge.
+        assert!(lum(img.pixel(92, 100)) < 600, "{id}: inside {:?}", img.pixel(92, 100));
+        assert!(lum(img.pixel(111, 100)) >= WHITE - 3 * 25, "{id}: outside {:?}", img.pixel(111, 100));
     }
 }
 
@@ -11937,7 +11955,8 @@ fn rich_black_retry_keeps_source_coverage_and_symbol_budgets() {
     use crate::ink::Ink;
     use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, NodeKind, Symbol};
 
-    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::cmyk(0.0, 0.0, 0.0, 1.0), vec![("sketch.tornEdges", json!({}))]);
+    let _small = small_rasters();
+    let mut d = doc_with(LARGE, Color::cmyk(0.0, 0.0, 0.0, 1.0), vec![("sketch.tornEdges", json!({}))]);
     d.color_mode = ColorMode::Cmyk;
     let inks = vectorcraft_doc::cmyk::Inks::new(20, 20, [0, 0, 0, 255].repeat(400)).unwrap();
     d.images.insert("black".into(), ImageBlob::cmyk_tiff(&inks).unwrap());
@@ -11993,7 +12012,8 @@ fn ink_retry_counts_undecodable_images_once() {
     use crate::ink::Ink;
     use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, NodeKind};
 
-    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::cmyk(0.1, 0.6, 0.9, 0.3), vec![("sketch.tornEdges", json!({}))]);
+    let _small = small_rasters();
+    let mut d = doc_with(LARGE, Color::cmyk(0.1, 0.6, 0.9, 0.3), vec![("sketch.tornEdges", json!({}))]);
     d.color_mode = ColorMode::Cmyk;
     d.images.insert("cut".into(), ImageBlob::new("image/png", b"\x89PNG\r\n\x1a\n".to_vec()));
     let image = Node::new(

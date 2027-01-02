@@ -192,6 +192,36 @@ thread_local! {
     pub(super) static BAND_STACK_WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Limits the rasters of effects on this thread, those of shadows and glows included, to fewer
+/// pixels than [`PIXEL_BUDGET`] until it is dropped.
+#[cfg(test)]
+#[must_use]
+pub(crate) struct RasterBudget {
+    content: f64,
+    shadow: f64,
+    /// Keeps it on the thread whose limits it restores.
+    thread: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(test)]
+impl RasterBudget {
+    pub(crate) fn hold(pixels: f64) -> Self {
+        Self {
+            content: PIXEL_CONTENT_BUDGET.replace(pixels),
+            shadow: super::renderer::SHADOW_PIXEL_BUDGET.replace(pixels),
+            thread: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for RasterBudget {
+    fn drop(&mut self) {
+        PIXEL_CONTENT_BUDGET.set(self.content);
+        super::renderer::SHADOW_PIXEL_BUDGET.set(self.shadow);
+    }
+}
+
 /// Most pixels the raster of [`Renderer::pixel_content`] holds: [`PIXEL_BUDGET`].
 pub(super) fn pixel_content_budget() -> f64 {
     #[cfg(test)]
