@@ -23924,7 +23924,8 @@ fills or strokes carry effects is written as one piece per fill and stroke, so o
 A blend, a repeat, an Intertwine group or an envelope whose members have such effects is written as a group of the
 objects it draws, each with images of its own effects. SVG export does the same for the effects it writes as images.
 In one export, the live objects converted this way can make up to 4,004 images with 64,000,000 pixels in all, and one
-live object can make up to 8,009 objects. The images that Transform effects place after Rasterize in a blend, a repeat
+live object can make up to 8,009 objects. That count takes in every copy, hidden objects and the objects in opacity
+masks. The images that Transform effects place after Rasterize in a blend, a repeat
 or an Intertwine group count toward the same limits, and are made first. A live object is written without the raster
 effects of its members, and the PDF or SVG export gives a warning about them, when:
 
@@ -24062,7 +24063,9 @@ earlier fills and strokes leave. One with none that fits is drawn as an image of
 each fill and stroke of an object that has a live-effect plug-in, has Outline Stroke on the object or on a fill, or
 has more than one fill or stroke that its own Transform effect copies. When a Transform before Rasterize in the
 effects of a fill or stroke makes copies that each carry the raster effects listed before it, such as Drop Shadow, the
-image that is moved holds the copies with those effects. Without such effects, a fill or stroke with a gradient,
+image that is moved holds the copies with those effects. A fill or stroke with an opacity below 100 that also has a
+copying Transform before those raster effects is an exception: it is drawn as an image of its moved art. Without such
+effects, a fill or stroke with a gradient,
 arrowheads, an opacity below 100 or the even-odd fill rule is also drawn as an image of its moved art when such a
 Transform makes copies. The same goes for one with an SVG filter before a Transform that makes copies, for one with
 Transform Patterns or Scale Strokes & Effects on in a Transform before Rasterize, and for a stroke whose copies carry raster effects and that has a Feather, an Inner Glow or `clippingMask` of its own. A stroke's own Feather,
@@ -24112,11 +24115,13 @@ Intertwine group, and write it as a group of the objects it draws. One export ma
 4,004 places and 64,000,000 pixels in all, from blends, repeats, Intertwine groups and symbol instances written as
 groups that draw at most 4,000,000 objects in all. The images of the other raster effects in blends, repeats,
 Intertwine groups and envelopes count toward the limits of images and pixels too. A blend, repeat or Intertwine group
-past those limits is not written this way, and neither is one that draws more than 8,009 objects: the Transform effects
-move the art of its members, and only its own raster effects make an image. PDF, SVG, EMF and
+past those limits is not written this way, and neither is one that draws more than 8,009 objects, hidden ones included:
+the Transform effects move the art of its members, and only its own raster effects make an image. The same holds when the
+art of one placed image in it draws more than 8,009 objects, which counts the art of every symbol instance, every copy
+and hidden objects. PDF, SVG, EMF and
 WMF export and Print return a warning with the number of objects past the limits in the art they write. When an object's
 placed images fit and the images of the other raster effects of its members do not, it keeps the placed images and the
-number doesn't count it: those members keep their effects, which the PDF export names in a warning as left out. In a blend,
+number doesn't count it: those members keep their effects without images, and the PDF or SVG export warns about them. In a blend,
 repeat or Intertwine group that has a clipping path with raster effects, the images are made of the moved art of the
 members. An object with a 3D effect, Vector Bevel or Vector Halftone keeps these effects: they are made of the art of its members, the art of
 the symbols whose instances it holds included, and not of placed images. Vector Bevel makes no facets of a symbol
@@ -24137,10 +24142,13 @@ with a Pathfinder effect or a compound shape, whose art is still reshaped. If th
 or is a compound shape, or type in it shows such a symbol inline, the group's effects apply to the finished images.
 Otherwise, the effects still reshape the art of the other members before their images are made. The effects of a group in the opacity mask of an object do the
 same, also when the object is in a symbol, blend, repeat or Intertwine group. An inline graphic in type gets a symbol
-of its own with the art that an instance would be written as. An instance or inline graphic past the limits shows the
+of its own with the art that an instance would be written as. A symbol instance is not written as a group, and an inline
+graphic gets no symbol of its own, when the art of its symbol has a clipping path with raster effects at any depth. An
+instance without a color adjustment of its own, or an inline graphic, past the limits shows the
 images made for the art of the symbol. A color adjustment on a group, layer, symbol instance, blend, repeat or Intertwine
 group recolors the art before these images are made, so the white background of Rasterize stays white. The images in a
-symbol instance past the limits of images, places and pixels are made of its moved and recolored art. When the art of
+symbol instance with a color adjustment of its own, past the limits of images, places and pixels, are made of its moved
+and recolored art. When the art of
 the instance exceeds the object limit, the images are made of the art of the symbol before it is recolored. An
 instance of a symbol whose instances change parts of it or recolor it is also written as a group when its art has a
 color adjustment, a blend, a repeat or an Intertwine group that holds placed images. Past the limits, the adjustment in
@@ -24497,7 +24505,10 @@ subscript, baseline shift and color, and each paragraph's alignment, indents, sp
 Table cells are separated by tabs and each row is a paragraph; hidden text, deleted text (with a warning) and pictures
 are left out. Of cells merged into one, only the first gives its text: one that `\clmrg` merges into the cell to its left
 adds no tab, and one that `\clvmrg` merges into the set above it is blank. Its edges must be within 3 twips of the
-first cell in that set. A cell deleted with Track Changes gives no text, and one that `\cldel` deletes adds no tab. When it is the first
+first cell in that set. A cell deleted with Track Changes gives no text, and one that `\cldel` deletes adds no tab. When
+only the mark that ends a cell is deleted (`\deleted`), the text that the cell would otherwise give stays and joins the
+text of the next cell.
+When a deleted cell is the first
 of the merged cells, the next one in its row gives its own text, as in a Word document (below). What a merged cell
 holds is left out without a warning, its notes included, and neither its paragraphs count in lists nor its notes in the
 numbers of the others. Some cells keep their text although the file marks them as merged: one that follows no merged
@@ -24796,7 +24807,8 @@ size, or is missing or empty though the main text has anchors, and otherwise for
 position that holds no anchor; the text boxes of headers and footers have a list of their own. Anchors in placed text
 that no text box takes are those of floating pictures and shapes. A text box, note, header or footer with only blank text places nothing, and no
 warning says that it was placed; an automatic number that shows in a note's own text is not blank.
-A paragraph whose formatting is stored apart from the text and can't be read there places in the default paragraph style.
+A paragraph whose formatting is stored apart from the text and can't be read there places in the default paragraph style,
+unless the properties that the file keeps with that piece of text give it another style.
 `warnings` names the kinds of content left out or changed (drawn shapes, floating pictures and shapes that can't be read, paragraph formatting that can't be read, changes of the type size by font levels, list
 markers that were changed or can't be read, symbols that can't be read, text that names
 a symbol but isn't marked as one, fields, tracked changes, tables, text boxes, footnotes, endnotes, note numbers that
@@ -25330,7 +25342,7 @@ was closed or reverted meanwhile, or when the object to replace was changed or d
 
 ## Links panel
 
-`links.replaceEmbedded {ids, dataBase64}` uses raster file bytes to replace existing canvas images. It embeds the new pixels and keeps the image ids. The new aspect ratio fits inside the old bounds, and a distorted image keeps its corners. If the linked file was never read, the new pixels take the image's color as described by `links.update`, with the same warning. Color Settings' policies apply to the new pixels as they do to an image `file.place` embeds. The command records one undo step and returns `{replaced: [ids], warnings?}`. In the browser, Replace sends image bytes from the file picker to this command. The Control bar and Properties panel omit Replace for placed documents in the browser.
+`links.replaceEmbedded {ids, dataBase64}` uses raster file bytes to replace existing canvas images. It embeds the new pixels and keeps the image ids. The new aspect ratio fits inside the old bounds, and a distorted image keeps its corners. If the linked file was never read, the new pixels take the image's color as they do on the first read of a linked file, with the same exceptions and warnings (see `paint.setFill` under [Common command tools](#common-command-tools)): a color file, for example, keeps its own colors. Color Settings' policies apply to the new pixels as they do to an image `file.place` embeds. The command records one undo step and returns `{replaced: [ids], warnings?}`. In the browser, Replace sends image bytes from the file picker to this command. The Control bar and Properties panel omit Replace for placed documents in the browser.
 
 `links.list {show?: all|missing|modified|embedded, sort?: name|kind|status|size}` lists every image in the layers, top
 first, as the Links panel does (`sort: "size"`, the panel menu's Sort by Size, puts the smallest file first by the
@@ -25559,13 +25571,14 @@ locked, on a template layer or outside the isolated object is not selected, and 
 instance, or of a layer that holds one, covers the symbol's art.
 
 The slice of an object inside another object covers the object as that one draws it, which is VectorCraft's own rule. A
-path in a compound path or compound shape is measured with the stroke of the compound. An object in an envelope is
+path in a compound path or compound shape is measured with the stroke of the compound. The fills and strokes of a group
+or layer around the object are not counted, so what they paint along it can lie outside the slice. An object in an envelope is
 measured where the envelope draws it, and an object in a Repeat by the box around all of its copies. A clipped Repeater
 uses the box of its clip outline, and copies that only touch that box contribute no slice area. When the boundary's
 effects reshape the copies after placement, the whole distorted Repeat's box conservatively measures each source,
 with its stroke reach unchanged. In an envelope, in a distorted Repeater, and in a Repeat that turns, scales or flips
 its copies, a stroke with miter joins counts as reaching to its miter limit on every side, so the slice can be larger
-than the art.
+than the art. The strokes of type's characters count without their miter spikes there.
 
 The Object → Slice commands act on the selected slices: the ones `select.object.slices` (Select → Object → Slices)
 selects, and the selected objects that are object slices. `slice.list` reports both kinds as `selected`.
@@ -25822,8 +25835,9 @@ The image of a Rasterize effect with a Transform effect after it is made first, 
 as on the canvas. Symbol instances that change colors, parts or stroke widths, that have geometry effects, or whose
 containers use their paths still get the image of the transformed path. So does the art of a symbol, in all its instances,
 when a container in it needs the paths of its rasterized members. Beside such an instance, a plain one shows the turned
-image when it has no effects or opacity mask of its own and it is directly in a layer, in groups or clipping groups without effects, or in the art of a symbol that such a
-plain instance shows.
+image when it has no effects or opacity mask of its own and it is directly in a layer, in groups or clipping groups, or in the art of a symbol that such a
+plain instance shows. The layers, groups and clipping groups around it must have no visible effects, no fills or strokes
+of their own and no opacity mask.
 Kept linear and radial gradients are smooth shadings at PostScript Level 3 and bands with `compatibleGradients` or
 Level 2. Colors are checked at sample points along each span, and stops are added until the sampled colors are within
 1/255 of the art's, color weighted by alpha. Gradient regions stay in the image when visible art in the region contributes
@@ -26582,7 +26596,9 @@ a filled shape is its closed outline, also when a stroke gives its color, and a 
 fills, stroke widths, dashes, brushes and arrowheads are not painted. The fills and strokes of a group or layer draw
 the outline of each member once as well, in the color of the top stroke, or of the top fill when no stroke paints, and
 closed where they have a fill. Where the own effect of a fill or stroke changes the outline of a member, that outline is
-drawn too. The groups that the steps of a blend make can draw one outline for each of their fills and strokes. Type is drawn as its glyph outlines, also where
+drawn too. The plot compares a limited number of outlines: past 100 fills and strokes with different outlines in one
+group or layer, or past 100 outlines that could match another one, some can be drawn twice, with a warning.
+The groups that the steps of a blend make can draw one outline for each of their fills and strokes. Type is drawn as its glyph outlines, also where
 its frame or path lies off the artboard and its glyphs reach the artboard, and a gradient mesh as its outline, also
 inside a blend (a mesh whose every point is at 0% opacity draws nothing). An envelope off the artboard that enlarges the
 type in it can be left out even where that type reaches the artboard. A symbol instance is drawn as its symbol's art with the art's effects, in the colors of the instance's stain.
@@ -28721,8 +28737,9 @@ placed document, to `action.batch` that places files, to the art of `symbol.new`
 `object.pattern.make` and `object.pattern.replaceArt`, and to art taken for a brush, a graph design or a 3D graphic. An
 object that also changes the lines of type of its own layer keeps its options, and so does one that holds area type. The
 result then has a warning that type can flow around an object that was on another layer. When finding what the type of the
-art wraps around takes too much work, all objects keep their options, and the result has that warning too. The original
-art does not change.
+art wraps around takes too much work, all objects keep their options, and the result has that warning too. The objects
+that the art is copied from keep their own text wrap options. `symbol.new` and `symbol.update` leave these objects in
+their place only with `keepArt: true`, and otherwise put an instance there, as `symbol.duplicateLinked` does.
 
 The image that Rasterize makes of several objects or of a group, and the path that Stencil Bridges makes, have options by
 the same rule as a Pathfinder result. With `clippingMask`, the clip group that Rasterize returns as `id` has them, and
@@ -29013,8 +29030,10 @@ the isolated group does not count as selected, and such frames of a thread are l
 is selected, and records no undo step.
 
 When text flows from one frame into another, its patterns and placed gradients stay where they are on the page, also
-when the frames are turned differently. Releasing a frame and breaking a thread keep the story's ruby and leave the
-story in the fonts its file carries.
+when the frames are turned differently. Releasing a frame and breaking a thread keep the story's ruby. They also leave
+the story in the fonts its file carries when one copy of each font there has all the glyphs that the joined text needs,
+and when, for a font that is not installed, all frames with type in it use the same copy. Otherwise the installed font
+draws the text, or a substitute when the font is not installed.
 
 In every thread, a paragraph that continues from one frame into the next has its first line, first-line indent and
 bullet or number in the frame where it starts. In the next frame its first line starts where its wrapped lines start,
@@ -29203,8 +29222,9 @@ whole, turned or within 0.03 too, is never cut. The shape stays an outline when:
 - it has an opacity below 100%, a blend mode other than Normal or a gradient or pattern fill, and its letters would become
   more than one object;
 - its letters overlap deeply or lean over each other;
-- it is turned by more than about 6 degrees and straight edges of one direction (or square to it) are less than half the
-  length of its straight edges.
+- it is turned by more than about 6 degrees from level, a quarter turn and a half turn, and straight edges of one
+  direction (or square to it) are less than half the length of its straight edges. Without such a direction, Retype reads
+  the shape as it lies and then tries only the quarter turns and the half turn.
 
 When a united shape needs to paint as one object, its letters start a line of their own so neighboring shapes can convert separately.
 When `tolerance` is omitted, united letters also have lines of their own, so their wider tolerance leaves the size and angle
@@ -29224,7 +29244,9 @@ These rules are VectorCraft's own.
 
 Create Outlines on a stroked letter whose glyph has contours that overlap gives the outside of the glyph. `type.retype` and
 `type.retypeFonts` compare stroked outlines that match no glyph exactly with the outsides of the glyphs of the first 96
-loaded fonts, exactly, at any `tolerance`. If an outside matches exactly, `type.retypeFonts` counts only exact hits for that
+loaded fonts, exactly, at any `tolerance`. The fonts come in this order: for `type.retype` the families in `fonts`, then
+for both commands the fonts of the document's type, those that earlier searches of the installed fonts loaded, and the
+other loaded fonts. If an outside matches exactly, `type.retypeFonts` counts only exact hits for that
 shape. At most an equal share of 131,072 glyphs, or 4,096 if that is more, is drawn of each font for it, 500,000 in all, and at
 most 4,096 attempts are made to compute glyph outsides, including failed attempts. `type.retypeFonts` sets `truncated` when either
 limit skips glyphs, unless every stroked outline in this comparison is read as united letters. `type.retype` sets
@@ -31199,7 +31221,10 @@ ground and lettering on a plate with transparent surroundings are read too. So i
 light one in the same area, when each holds two or more letters of the other tone. Free-standing letters beside such a
 plate, in the tone of the letters on it, are read with them. When a letter or a mark in the area has both tones along its
 transparent surroundings, as a letter in two colors does, all opaque pixels in the area count as one ink instead, unless
-there are plates of both tones. A mark less than 6 pixels both wide and high does not count for this. A straight letter in the other ink, such as an I, is read when the letters near it, also
+there are plates of both tones. This applies when more than half of the area's edge is transparent and dark pixels are more
+than 10% and less than 90% of the opaque pixels beside transparent ones in the area. With 10% or less, or 90% or more,
+the tone that nearly all of those pixels have is the ground of a plate, or the other tone is when the first is only a
+rim around it. A mark less than 6 pixels both wide and high does not count for this. A straight letter in the other ink, such as an I, is read when the letters near it, also
 those outside the area in the part of the image traced around it, show that it is lettering. The letters in the area are
 kept before those around it when there are more than the limit on shapes allows, and `truncated` is also true when only
 letters around the area are dropped, because a straight letter may then stay unread. A part of more than 67,108,864 pixels is scaled
@@ -32765,8 +32790,9 @@ changed ones with no undo step. For `rotate` it is the Rotate dialog, which has 
 `rotationTickStep` below its options. OK saves these two outside the rotation's undo step, and `object.rotate` does not
 take them. With nothing selected the dialog's other fields are dimmed and OK rotates nothing. Any other tool opens what
 `tool.options {tool}` opens and returns the same result: `{dialog}` for a dialog, and `{open}` for a tool whose options
-are in a panel, such as `magicWand`. With their art selected, `flare`, `blend` and the symbolism tools open the options
-of that art, which OK edits. A tool with no settings returns the error `the {tool} tool has no settings`. Any other
+are in a panel, such as `magicWand`. With their art selected, `flare` and `blend` open the options of that art, which OK
+edits. The symbolism tools open their tool options: OK saves them for the tools, and of these only a changed `density`
+also goes to the selected symbol sets. A tool with no settings returns the error `the {tool} tool has no settings`. Any other
 parameter, a null `tool` and a `tool` that is not a string are errors.
 
 `tool.options {tool}` opens what double-clicking the tool's button opens (its params doc lists every tool), in the
@@ -36689,7 +36715,7 @@ The Action Studio panel records eligible journaled commands run on the active do
 - `actionStudio.group {id, target}` → `{group}`: drop entry `id` onto `target` to create or join a group.
 - `actionStudio.setCollapsed {id, collapsed?}` → `{id, collapsed}`: collapse or expand a group.
 - `actionStudio.play {id}`: replay the entry or group as one batch (one undo step, never recorded back into Action Studio; refused inside `command.batch`).
-- `actionStudio.steps {id}` → `{name, steps}`: the flattened playback steps (`origin` on rotations, scales, reflections and shears and SVG filter origins are converted to/from object-relative `originRel`: `[rx, ry]` in parts of the box's width and height from its center, or `[rx, ry, dx, dy]` with the distance in points along an axis on which the object has no size, such as a point beside a horizontal line, measured from the object without its stroke and effects, and null along the other axis of a transform. An `origin` at the center of the box is left out without an `originRel`, and the step plays back about the center of the selection. An `originRel` that the command was given stays, also `[0, 0]`. With Use Preview Bounds on, the box of a transform includes strokes and effects. A recorded SVG filter origin always has four numbers, relative to the box without strokes and effects, and `dx` or `dy` is 0, not null, along an axis without a distance. A filter origin of two numbers, from `actionStudio.setParams` or an earlier version, is returned unchanged and plays back relative to the same box as a transform; and explicit effect `ids`/`id` are stripped so playback targets the current selection). A step with `typeSelection` leaves its text out, unless an earlier entry of the same group made that text: then it formats the same characters of the text that this playback makes, and the two steps carry `madeArt` and `pickedArt`.
+- `actionStudio.steps {id}` → `{name, steps}`: the flattened playback steps (`origin` on rotations, scales, reflections and shears and SVG filter origins are converted to/from object-relative `originRel`: `[rx, ry]` in parts of the box's width and height from its center, or `[rx, ry, dx, dy]` with the distance in points along an axis on which the object has no size, such as a point beside a horizontal line, measured from the object without its stroke and effects, and null along the other axis of a transform. An `origin` at the center of the box is left out without an `originRel`, and the step plays back about the center of the selection. An `originRel` that the command was given stays, also `[0, 0]`. With Use Preview Bounds on, the box of a transform includes strokes and effects. A recorded SVG filter origin always has four numbers, relative to the box without strokes and effects, and `dx` or `dy` is 0, not null, along an axis without a distance. A filter origin of two numbers, from `actionStudio.setParams` or an earlier version, is returned unchanged and plays back relative to the same box as a transform; and explicit effect `ids`/`id` are stripped so playback targets the current selection). A recorded command with `typeSelection` gives a step that keeps `typeSelection` and leaves its text out. When an earlier entry of the same group made that text, the step has no `typeSelection` instead: it names the text and formats the same characters of the text that this playback makes, with `madeArt` on the step that made the text and `pickedArt` on the step that formats it.
 - `actionStudio.setRecording {paused?}` → `{recordingPaused}`: pause or resume recording.
 - `actionStudio.setLimit {limit}` → `{limit}`: set the history limit (`0..=100000`). Entries protected by locks or ticked pause fields are exempt, even at a limit of `0`.
 - `actionStudio.setHotkey {id, hotkey?}` → `{id, hotkey}`: assign or clear a function key (`F9`, `F10`, `F11`, `F12`; default shortcuts `F1`..=`F8` are rejected).
