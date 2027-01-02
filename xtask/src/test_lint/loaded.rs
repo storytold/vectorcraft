@@ -328,7 +328,7 @@ fn texts(src: &str, m: &[u8], from: usize, to: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Ctx, finish, lint_file};
+    use super::super::{Ctx, finish, is_scanned, lint_file};
     use super::*;
 
     const MANIFEST: &str = "crates/x/Cargo.toml";
@@ -336,8 +336,7 @@ mod tests {
 
     /// The modules of a package in `crates/x` with the manifest `manifest` and the files `files`.
     fn modules(manifest: &str, files: &[(&str, &str)]) -> (Modules, Vec<String>) {
-        // As in the work tree, only the `.rs` files are source files.
-        let paths: Vec<String> = files.iter().map(|(path, _)| (*path).to_owned()).filter(|path| path.ends_with(".rs")).collect();
+        let paths: Vec<String> = files.iter().map(|(path, _)| (*path).to_owned()).filter(|path| is_scanned(path)).collect();
         let read = |path: &str| files.iter().find(|(own, _)| *own == path).map(|(_, src)| (*src).to_owned());
         (Modules::of(&paths, &[(MANIFEST.to_owned(), manifest.to_owned())], &read), paths)
     }
