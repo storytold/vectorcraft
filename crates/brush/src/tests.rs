@@ -5180,12 +5180,19 @@ fn a_group_s_own_white_knocks_out_for_the_whole_brush() {
         let kind = vectorcraft_doc::RepeatKind::Grid { h_spacing: 1.0, v_spacing: 1.0, rows: 2, cols: 2, grid_type, flip_rows, flip_cols };
         repeat(kind, vec![source])
     };
-    // A Repeater of a path without points in a square boundary.
-    let repeater = |clipped: bool| {
+    // A Repeater of `source` in a square boundary.
+    let repeater = |source: Node, clipped: bool| {
         let mut options = vectorcraft_doc::repeater::RepeaterGrid::for_source(Rect::new(0.0, 0.0, 5.0, 5.0));
         options.clipped = clipped;
-        repeat(vectorcraft_doc::RepeatKind::Repeater(Box::new(options)), vec![empty(), bare()])
+        repeat(vectorcraft_doc::RepeatKind::Repeater(Box::new(options)), vec![source, bare()])
     };
+    // Only the Repeater with art to copy makes a group that its boundary clips.
+    for (source, groups) in [(image(), 1), (empty(), 0)] {
+        let clipped = repeater(source, true);
+        let NodeKind::Repeat(spec) = &clipped.kind else { panic!("a Repeater") };
+        let art = spec.expand(None);
+        assert_eq!((art.len(), art.iter().filter(|n| n.clips()).count()), (groups, groups));
+    }
     let blend = |first: Node, second: Node| {
         let children = vec![Arc::new(first), Arc::new(second)];
         Node::new(NodeId(15), NodeKind::Blend { children, spec: Box::default() })
@@ -5216,10 +5223,13 @@ fn a_group_s_own_white_knocks_out_for_the_whole_brush() {
         ("a repeat of a path without points", grid(empty()), false),
         ("a repeat of underlined spaces", grid(decorated(true, false)), false),
         ("a repeat of an image", grid(image()), true),
-        ("a clipped Repeater of a path without points", repeater(true), true),
-        ("a Repeater of a path without points", repeater(false), false),
+        ("a repeat of spaces in a painted frame", grid(framed_spaces()), false),
+        ("a clipped Repeater of an image", repeater(image(), true), true),
+        ("a clipped Repeater of a path without points", repeater(empty(), true), false),
+        ("a Repeater of a path without points", repeater(empty(), false), false),
         ("a blend of paths without points", blend(empty(), empty()), false),
         ("a blend of underlined spaces", blend(decorated(true, false), decorated(true, false)), false),
+        ("a blend of spaces in painted frames", blend(framed_spaces(), framed_spaces()), false),
         ("a blend to a path", blend(empty(), bare()), true),
         ("an Intertwine group of a path without points", intertwined(empty()), false),
         ("an Intertwine group of a path", intertwined(bare()), true),
@@ -5264,10 +5274,15 @@ fn a_group_s_own_white_knocks_out_for_the_whole_brush() {
         ("a repeat of a path without points", grid(empty()), false),
         ("a repeat of underlined spaces", grid(decorated(true, false)), true),
         ("a repeat of an image", grid(image()), false),
-        ("a clipped Repeater of a path without points", repeater(true), true),
-        ("a Repeater of a path without points", repeater(false), false),
+        ("a repeat of spaces in a painted frame", grid(framed_spaces()), true),
+        ("bent spaces in a painted frame", bent(framed_spaces()), true),
+        ("a clipped Repeater of an image", repeater(image(), true), true),
+        ("a Repeater of an image", repeater(image(), false), false),
+        ("a clipped Repeater of a path without points", repeater(empty(), true), false),
+        ("a Repeater of a path without points", repeater(empty(), false), false),
         ("a blend of paths without points", blend(empty(), empty()), false),
         ("a blend of underlined spaces", blend(decorated(true, false), decorated(true, false)), true),
+        ("a blend of spaces in painted frames", blend(framed_spaces(), framed_spaces()), true),
         ("a blend of hidden paths", blend(hidden(bare()), hidden(bare())), true),
         ("an Intertwine group of a path without points", intertwined(empty()), false),
         ("an Intertwine group of a path", intertwined(bare()), true),
