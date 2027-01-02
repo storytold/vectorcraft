@@ -3,14 +3,16 @@
 - A file named after an artboard, an asset, a slice, a library or a recovered document keeps the
   combining marks of its letters, and a zero-width joiner or non-joiner between two letters. So does a
   packaged font that is named after its family and style. Characters that no file name takes are still
-  replaced, or left out of a font's name. In Export for Screens, two names that differ only in a
-  composed and a decomposed accent get a number, as two that differ only in case do.
+  replaced, or left out of a font's name. In Export for Screens and in a package, the second
+  of two names that differ only in a composed and a decomposed accent gets a number, as for two that
+  differ only in case.
 - A WebP file that ends in its picture, or in the first frame of an animation, opens with the warning
   that a part of its picture may be missing, when enough of it is there to open it.
 - A save, a copy or an export to a path that ends in a slash, or that is a folder, is refused, and the
   error names the path. `vectorcraft-cli` refuses such a path too, also for `thumbnail`.
 - On Windows, a save first tries whether a new file in the folder can be deleted again. Where it can't,
-  the temporary file is in the system's temporary folder, and the content is copied into the document.
+  the temporary file is in the system's temporary folder, and the content is copied into the document. When
+  the copy into a new file fails and the incomplete file can't be deleted, the error says where it is.
 - A save that makes its `.tmp` file beside the document makes the `.unfinished` file that marks it
   first. On Windows, the second name of a document that a save uses before it writes any content has
   such a mark as well. The cleanup of files that ended processes left also removes the marked

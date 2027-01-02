@@ -1112,7 +1112,8 @@ pub(crate) fn create_private(path: &Path) -> io::Result<File> {
 /// failure during the copy leaves a partial file. On Unix, what another program writes into the new
 /// file itself during the copy is not kept apart from the content. A failed copy removes the new
 /// file unless another program has put its own file there. On Unix a file put there right before the
-/// removal is kept too, and where it can't be moved back to `path` the error says where it is.
+/// removal is kept too, and where it can't be moved back to `path` the error says where it is. The
+/// error also says where the new file is when it can't be removed.
 /// Cleanup attempts to remove the temporary file and ignores removal errors.
 pub fn write_new_with(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
     write_new_linking(path, fill, |tmp, path| std::fs::hard_link(tmp, path))
@@ -1328,7 +1329,7 @@ fn before_rename() -> io::Result<()> {
 
 /// [`create_new`] for a file that [`copy_to_new`] fills. On Windows no other program can write,
 /// rename or delete it while it is open.
-fn create_held(path: &Path) -> io::Result<File> {
+pub(crate) fn create_held(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(windows)]
@@ -1341,9 +1342,9 @@ fn create_held(path: &Path) -> io::Result<File> {
 const FILE_SHARE_READ: u32 = 1;
 
 /// Copy the content of the file `from` into `to`, the new file created at `path`; a failed copy
-/// removes it again. A file that another program wrote to, or put at `path` instead, stays and is
-/// reported as `AlreadyExists`.
-fn copy_to_new(from: &Path, path: &Path, mut to: File) -> io::Result<()> {
+/// removes it again, or says in the error where it is when it can't be removed. A file that another
+/// program wrote to, or put at `path` instead, stays and is reported as `AlreadyExists`.
+pub(crate) fn copy_to_new(from: &Path, path: &Path, mut to: File) -> io::Result<()> {
     if file_len(&to).is_some_and(|len| len > 0) || !names_file(path, &to)? {
         return Err(mark_name_taken(io::ErrorKind::AlreadyExists.into()));
     }
@@ -1366,12 +1367,19 @@ fn copy_to_new(from: &Path, path: &Path, mut to: File) -> io::Result<()> {
         {
             // The name stays on this file until it is closed, and Windows removes no open one.
             drop(to);
-            // Best effort: the part copied is all there is to clean up.
-            let _ = std::fs::remove_file(path);
-            return Err(e);
+            return Err(match std::fs::remove_file(path) {
+                Err(refused) if refused.kind() != io::ErrorKind::NotFound => left_incomplete(&e, path),
+                _ => e,
+            });
         }
     }
     if ours? { Ok(()) } else { Err(mark_name_taken(io::ErrorKind::AlreadyExists.into())) }
+}
+
+/// The error to report when the copy into a new file failed with `error` and the incomplete `file`
+/// could not be removed.
+fn left_incomplete(error: &io::Error, file: &Path) -> io::Error {
+    io::Error::new(error.kind(), RecoveryError(format!("{error} (an incomplete file may be left at {})", file.display())))
 }
 
 /// Remove the incomplete file that `to` is open on from `name` in the folder `dir`, after the copy into
@@ -1397,7 +1405,7 @@ fn remove_incomplete(
         hook();
     }
     let noted = |note: String| io::Error::new(error.kind(), RecoveryError(format!("{error} ({note})")));
-    let left_at = |file: &Path| noted(format!("an incomplete file may be left at {}", shown(file).display()));
+    let left_at = |file: &Path| left_incomplete(&error, &shown(file));
     let Some(file_name) = name.file_name() else { return left_at(name) };
     if rustix::fs::mkdirat(dir, aside, Mode::RWXU).is_err() {
         return left_at(name);

@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::EngineError;
 
 use super::fileio::{
-    ReplaceCheck, check_replaceable, create_dir, document_path, name_characters, replaced, replaces_reply, share_file, shown_link, shown_path,
+    ReplaceCheck, check_replaceable, create_dir, document_path, fold, name_characters, replaced, replaces_reply, share_file, shown_link, shown_path,
     write_file,
 };
 use super::links::{LinkBase, LinkPlace, LinkedBytes, LinkedFile, ShownLink, link_place, linked_files};
@@ -42,14 +42,15 @@ pub fn specs() -> Vec<CommandSpec> {
 /// copied as it is keeps the buffer it was read into.
 type Entry = (String, Arc<Vec<u8>>);
 
-/// `name`, else the first free `stem 2.ext`, `stem 3.ext`… (compared without case, as most
-/// desktop file systems do); the name is taken.
+/// `name`, else the first free `stem 2.ext`, `stem 3.ext`…; the name is taken. `taken` holds the
+/// keys of [`fold`], so names that differ only in case, or in whether an accented letter is one
+/// character or two, are one name.
 pub(crate) fn free_name(name: &str, taken: &mut HashSet<String>) -> String {
     let p = Path::new(name);
     let stem = p.file_stem().map_or_else(|| name.to_string(), |s| s.to_string_lossy().into_owned());
     let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    let out = unique_name(&stem, |s| taken.contains(&format!("{s}{ext}").to_lowercase())) + &ext;
-    taken.insert(out.to_lowercase());
+    let out = unique_name(&stem, |s| taken.contains(&fold(&format!("{s}{ext}")))) + &ext;
+    taken.insert(fold(&out));
     out
 }
 
@@ -377,7 +378,7 @@ struct Collector<'a> {
 impl<'a> Collector<'a> {
     fn new(opts: &'a Options, root: Option<PathBuf>, doc_name: &str) -> Self {
         let mut taken = HashSet::new();
-        taken.insert(doc_name.to_lowercase());
+        taken.insert(fold(doc_name));
         Self {
             opts,
             root,
@@ -1046,6 +1047,15 @@ mod tests {
         assert_eq!(name(None, ttf), "SomeFamily-Bold.ttf");
         // The marks of a family's letters stay.
         assert_eq!(packaged_name(None, "हिन्दी / e\u{301}te", "Bold", otf), "हिन्दीe\u{301}te-Bold.otf");
+    }
+
+    /// A file system can take names that differ only in case, or in how an accent is written, for one
+    /// name, so the second of them gets a number.
+    #[test]
+    fn two_spellings_of_one_name_are_two_files() {
+        let mut taken = HashSet::new();
+        let given = ["Été.ttf", "E\u{301}te\u{301}.ttf", "ÉTÉ.TTF", "Ete.ttf"].map(|name| free_name(name, &mut taken));
+        assert_eq!(given, ["Été.ttf", "E\u{301}te\u{301} 2.ttf", "ÉTÉ 3.TTF", "Ete.ttf"]);
     }
 
     /// The pages of a file are those placed by the links that lead to it, not those placed by other

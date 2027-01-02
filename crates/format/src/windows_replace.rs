@@ -577,6 +577,23 @@ mod tests {
         assert_eq!(names(&dir).len(), 2, "the file that is tried does not stay");
     }
 
+    /// The error of a copy that failed names the incomplete new file where the folder denies deleting it, and
+    /// is the error of the copy alone where the file was removed.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
+    #[test]
+    fn an_incomplete_new_file_that_can_not_be_deleted_is_named() {
+        let dir = vectorcraft_testkit::TempDir::new("windows-incomplete-file");
+        let (missing, path) = (dir.join("missing.tmp"), dir.join("new.svg"));
+        let copy = || crate::atomic::copy_to_new(&missing, &path, crate::atomic::create_held(&path).unwrap()).unwrap_err().to_string();
+        let removed = copy();
+        assert_eq!(names(&dir), [""; 0]);
+        icacls(&dir, &["/deny", &format!("{}:(OI)(CI)(DE,DC)", me())]);
+        let (left, stays) = (copy(), names(&dir));
+        icacls(&dir, &["/remove:d", &me()]);
+        assert_eq!(stays, ["new.svg"]);
+        assert_eq!(left, format!("{removed} (an incomplete file may be left at {})", path.display()));
+    }
+
     /// The second name of a document has an unfinished mark while its replacement is empty, and none when the
     /// replacement has content. Both go when the replacement fails.
     // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main

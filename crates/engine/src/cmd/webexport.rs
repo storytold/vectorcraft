@@ -1497,6 +1497,9 @@ fn export_document(s: &mut Session, p: &Value) -> Result<Value> {
     if settings.output == WebOutput::Html {
         settings.output_settings.keep_background(dir, &targets).map_err(|e| bad(C, e))?;
     }
+    // The images of slices are written beside the path.
+    #[cfg(not(target_arch = "wasm32"))]
+    super::fileio::refuse_folder(path)?;
     if let Some(slot) = &mut s.web_hand_off {
         let reply = json!({"path": targets.first(), "files": targets, "bytes": total, "width": width, "height": height, "warnings": warnings});
         *slot = Some(WebExportFiles { files: files.into_iter().zip(targets).map(|(f, path)| (path, f.bytes, f.format)).collect(), reply });
@@ -1504,9 +1507,6 @@ fn export_document(s: &mut Session, p: &Value) -> Result<Value> {
     }
     super::fileio::portal_grants_only(path, targets.iter().map(String::as_str))?;
     super::fileio::check_replaceable(targets.iter().map(String::as_str))?;
-    // The images of slices are written beside the path.
-    #[cfg(not(target_arch = "wasm32"))]
-    super::fileio::refuse_folder(path)?;
     let replaced = super::fileio::replaced(s.replace_check.as_ref(), targets.iter().map(String::as_str));
     if !replaced.is_empty() {
         return Ok(super::fileio::replaces_reply(&replaced));

@@ -332,9 +332,12 @@ fn slices_are_not_written_for_the_path_of_a_folder() {
     std::fs::create_dir(&folder).unwrap();
     let path = folder.to_string_lossy().into_owned();
     let mut s = sliced(json!({"name": "logo"}));
-    let error = s.execute("document.exportForWeb", &json!({"path": path, "format": "png24"})).unwrap_err().to_string();
-    assert_eq!(error, format!("{path}: {}", crate::cmd::fileio::NAMES_A_FOLDER));
-    let found = [&*dir, folder.as_path()].map(|folder| std::fs::read_dir(folder).unwrap().count());
+    let params = json!({"path": path, "format": "png24"});
+    let refused = format!("{path}: {}", crate::cmd::fileio::NAMES_A_FOLDER);
+    assert_eq!(s.execute("document.exportForWeb", &params).unwrap_err().to_string(), refused);
+    // The dialog writes the files it gets from here itself.
+    assert_eq!(s.prepare_web_export(&params).err().map(|e| e.to_string()), Some(refused));
+    let found = [dir.as_path(), folder.as_path()].map(|folder| std::fs::read_dir(folder).unwrap().count());
     assert_eq!(found, [1, 0], "nothing is written");
 }
 

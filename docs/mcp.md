@@ -25572,7 +25572,8 @@ is the whole name or comes before its first period gets a `-` after it (`CON-.pn
 another item, other characters that are no letter, digit, `-`, `_` or `.` become `-` too. A combining mark (an accent,
 a vowel sign or a virama) after a letter or a digit stays, and so does a zero-width joiner or non-joiner between two
 letters, so `हिन्दी` gives `हिन्दी.png`. The files of an export per artboard, of web slices, of libraries and of
-packaged fonts that are named after their family and style keep these marks and joiners in the same way. When a row's file would take a
+packaged fonts that are named after their family and style keep these marks and joiners in the same way. In a package, two files whose names
+differ only in case, or in a composed and a decomposed accent, get different names (`Été.ttf` and `Été 2.ttf`). When a row's file would take a
 name another row's file already has, compared without case and with a composed and a decomposed accent as the same (two PNG rows with different backgrounds and no suffix, or
 with sizes that round to one suffix, such as `1.2341x` and `1.2344x`),
 the later file is written as `-2`, `-3`… (`Artboard-1-2.png`) and listed under that name in `files`. Two rows write
