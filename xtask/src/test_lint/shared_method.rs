@@ -203,8 +203,13 @@ const ROWS: &[Row] = &[
             },
             Keep {
                 file: "crates/engine/src/cmd/fileio/export.rs",
-                function: "shown_art",
+                function: "shown_art_in",
                 why: "the copy is searched for the objects and definitions that the pages draw",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/export.rs",
+                function: "held_art_over",
+                why: "the copy is searched for effects and is not written",
             },
             Keep { file: "crates/engine/src/cmd/fileio/importer.rs", function: "build", why: "it fills a new document with the objects it reads" },
             Keep { file: "crates/engine/src/cmd/fileio/legacy_ai.rs", function: "flattened", why: "the copy is drawn into an image" },
@@ -232,6 +237,11 @@ const ROWS: &[Row] = &[
                 file: "crates/engine/src/cmd/fileio/pdf.rs",
                 function: "pdf_art",
                 why: "the copy is drawn and searched for warnings, and is not written",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/pdf.rs",
+                function: "without_non_printing_in_art",
+                why: "the copy is drawn for the thumbnails of the pages and is not written",
             },
             Keep {
                 file: "crates/engine/src/cmd/fileio/save.rs",
