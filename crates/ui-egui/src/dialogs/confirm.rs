@@ -325,8 +325,10 @@ pub(crate) fn ask_replace_files(app: &mut VectorcraftApp, doc: u64, files: &[Str
 /// it itself, as one over the document's own file does. An export opens its PDF itself.
 pub(crate) fn run_again(command: &str, params: Value) -> Then {
     let command = command.to_string();
-    let view = command.starts_with("file.save") && crate::io::save::asks_to_view(&params);
-    Box::new(move |app: &mut VectorcraftApp| crate::io::save::viewing(app, view, |app| app.run(&command, params)))
+    if command.starts_with("file.save") {
+        return Box::new(move |app: &mut VectorcraftApp| crate::io::save::save_command_again(app, &command, params));
+    }
+    Box::new(move |app: &mut VectorcraftApp| app.run(&command, params))
 }
 
 /// Ask whether to replace `files`, files that are there beside the one a save or export of the

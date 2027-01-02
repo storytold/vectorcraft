@@ -49,7 +49,7 @@ pub(crate) use save::FILE_TYPES;
 pub(crate) use save::save_current;
 pub(crate) use save::{
     ReplaceAsk, ask_format_options_with, clear_notes_left, export_path, is_web, notes_of, prepend_save_note, recheck_host_name, report_saved,
-    save_pdf_with, save_under_host_suggestion, show_sentences_with_notes, show_with_notes, target_path, write_named, write_named_over,
+    save_params, save_pdf_with, save_under_host_suggestion, show_sentences_with_notes, show_with_notes, target_path, write_named, write_named_over,
     write_reporting, write_to,
 };
 pub use save::{

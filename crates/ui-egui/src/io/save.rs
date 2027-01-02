@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -351,6 +352,8 @@ pub(crate) struct Saves {
     replace_losing_ok: LosingOk,
     /// Whether a save that runs inside the one running now has opened its PDF or will once it is written ([`viewing`]).
     pub(crate) viewed: bool,
+    /// The save command that starts next has the params of an earlier save ([`save_params`]).
+    keeps_view_mark: bool,
     /// The original snapshot for the export command a confirmation runs again.
     pub(super) export_retry: Option<WriteSnapshot>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -399,6 +402,7 @@ impl Saves {
             replace_asked: false,
             replace_losing_ok: LosingOk::default(),
             viewed: false,
+            keeps_view_mark: false,
             export_retry: None,
             #[cfg(not(target_arch = "wasm32"))]
             done: HashMap::new(),
@@ -3664,7 +3668,7 @@ pub(crate) fn save_pdf_with(app: &mut VectorcraftApp, mode: SaveMode, mut params
 }
 
 /// Whether the params `p` of a save ask for View PDF after Saving, in `options` or beside the path. A `null` beside the
-/// path says that the one in `options` is only what the document remembers ([`view_as_remembered`]).
+/// path says that the one in `options` is only what the document remembers ([`view_as_remembered`], [`save_params`]).
 pub(crate) fn asks_to_view(p: &Value) -> bool {
     match p.get("viewAfterSaving") {
         Some(Value::Null) => false,
@@ -3678,6 +3682,31 @@ pub(crate) fn asks_to_view(p: &Value) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn view_as_remembered(p: &mut Value) {
     p["viewAfterSaving"] = Value::Null;
+}
+
+/// The params `p` of a save command. A `viewAfterSaving` of `null` from the caller counts as left out. In the params
+/// that [`save_command_again`] passes on, it is the mark of [`view_as_remembered`] and stays.
+pub(crate) fn save_params<'a>(app: &mut VectorcraftApp, p: &'a Value) -> Cow<'a, Value> {
+    if std::mem::take(&mut app.saves.keeps_view_mark) || p.get("viewAfterSaving") != Some(&Value::Null) {
+        return Cow::Borrowed(p);
+    }
+    let mut p = p.clone();
+    if let Some(given) = p.as_object_mut() {
+        given.remove("viewAfterSaving");
+    }
+    Cow::Owned(p)
+}
+
+/// Runs the save `command` with `params`, those of a save that asked a question first, and opens its PDF when they ask for
+/// it ([`viewing`]).
+pub(crate) fn save_command_again(app: &mut VectorcraftApp, command: &str, params: Value) -> Result<Value, String> {
+    viewing(app, asks_to_view(&params), |app| {
+        app.saves.keeps_view_mark = true;
+        let r = app.run(command, params);
+        // A command that is refused before it starts has not read it.
+        app.saves.keeps_view_mark = false;
+        r
+    })
 }
 
 /// Runs `save` and, with `view`, opens the PDF that it wrote ([`view_written`]). A save can run inside another one that

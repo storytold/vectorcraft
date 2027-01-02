@@ -99,6 +99,8 @@ fn readonly_retry_views_a_pdf_only_when_its_save_asked_for_it() {
     // The params of the Save, whether it asks for the viewer, and whether the document remembers the option after it.
     let saves = [
         (json!({"options": view}), true, true),
+        // A null beside the options is one that is left out.
+        (json!({"options": view, "viewAfterSaving": null}), true, true),
         (view, true, true),
         (json!({}), false, true),
         (json!({"useRememberedOptions": false}), false, false),

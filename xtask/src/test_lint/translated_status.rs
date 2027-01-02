@@ -705,10 +705,12 @@ fn returns_name(m: &[u8], name: &str, span: Span) -> bool {
 /// Whether the body uses the bound error to make an error or give a reason to the app, also inside a format string, as in
 /// `app.refusal(id, format!("Busy: {why}"))`.
 fn passes_error(file: &File, m: &[u8], name: &str, (from, to): Span) -> bool {
-    // `{why}` and `{why:?}`, and not the text `{{why}}`.
+    // `{why}` and `{why:?}` between the parentheses of a macro, and not the text `{{why}}`.
     let captured = |at: usize| {
         let braces = file.src[..at].iter().rev().take_while(|&&c| c == b'{').count();
-        braces % 2 == 1 && matches!(file.src.get(at + name.len()), Some(b'}' | b':'))
+        braces % 2 == 1
+            && matches!(file.src.get(at + name.len()), Some(b'}' | b':'))
+            && enclosing_open(m, at).is_some_and(|open| m[..open].trim_ascii_end().ends_with(b"!"))
     };
     let named =
         |start, end| !words(m, name.as_bytes(), start, end).is_empty() || words(file.src, name.as_bytes(), start, end).into_iter().any(captured);
@@ -1147,6 +1149,7 @@ mod tests {
             ("|why| { app.refusal(id, format!(\"{why}\")); \"Busy\".to_owned() }", true),
             ("|why| { app.refusal(id, format!(\"Busy: {why:?}\")); \"Busy\".to_owned() }", true),
             ("|why| { app.refusal(id, format!(\"{{why}}\")); \"Busy\".to_owned() }", false),
+            ("|why| { app.refusal(id, \"{why}\".to_owned()); \"Busy\".to_owned() }", false),
             ("|why| { app.show(format!(\"{why}\")); \"Busy\".to_owned() }", false),
             // The error kept by a call.
             ("|why| { reason.replace(why); reason.take().unwrap() }", true),
