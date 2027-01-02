@@ -96,9 +96,16 @@ impl VectorcraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             self.leave_pending_update();
             if self.background.idle() {
-                vectorcraft_engine::cmd::recovery::forget_all(&mut self.session);
+                crate::recovery::forget_all(self);
             }
         }
+    }
+
+    /// The system asks whether it may end the session or close the app. Nothing ends yet. The next frame starts
+    /// recovery copies in the background of the documents that changed since their last ones, as Data Recovery does
+    /// when its interval is over, so that little is left to write when [`Self::session_ends`] follows.
+    pub fn session_may_end(&mut self) {
+        crate::recovery::round_soon(self);
     }
 
     /// Whether the host closes the window now: Quit has nothing left to ask or to wait for, whatever

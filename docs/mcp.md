@@ -26043,9 +26043,11 @@ closes without asking, and the next start offers them; without unsaved changes i
 does the same for the signals `SIGTERM`, `SIGHUP` and `SIGINT`, unless it was started with the signal ignored (`nohup`),
 and when its display server goes away. A second `SIGTERM`, or a `SIGINT` after any of them, ends the app at once. When an
 installer asks the app to close on Windows, the app writes them too, with a valid SVG Source draft applied to its document as a
-save does unless an edit is in progress, and asks as usual when its window is closed. When the recovery folder does not answer, for
-example because a copy is still being written there after about two seconds, the app can end without these copies, and the next
-start offers the last periodic ones. On macOS and Linux, when the folder of a saved file
+save does unless an edit is in progress, and asks as usual when its window is closed. When Windows or an installer only asks
+whether the session or the app may end, the app agrees and starts copies in the background of the documents that changed since
+their last ones, unless Data Recovery is off. In all these cases the app waits for the recovery folder for about two seconds in
+all. The document in front gets its copy first, then the others, the largest last. When the folder does not answer in that
+time, the next start offers the last periodic copies of the documents that got no new one. On macOS and Linux, when the folder of a saved file
 does not answer within two seconds, the save succeeds and the copy that the document has stays until that folder has been
 flushed to the disk, also after the document is closed or the app quits. The save does not make a copy: a document that was saved before the app started its
 first copy has none to keep. Changes made after such a save go into another copy beside the kept one. That copy goes when

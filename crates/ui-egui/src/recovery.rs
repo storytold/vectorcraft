@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use craft::ui::dialog::{DialogResult, PromptChoice, RecoveredDocument, RecoveryAnswer, RecoveryDialog, StandardPrompt, StartupStage};
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::recovery::{self, RecoveryStore};
+use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::recovery::{self, HeartbeatDone, RecoveryStore};
 
 use crate::VectorcraftApp;
 use crate::background::{self, Writer};
@@ -55,6 +56,8 @@ pub struct Timer {
     errors: Vec<String>,
     /// How many copies were discarded so far in this round.
     discarded: usize,
+    /// How long the interface waits for the recovery folder ([`store_wait`]), when a test sets it.
+    pub store_wait: Option<Duration>,
 }
 
 /// The questions about the linked files of a restored document (by uid): the missing files, then
@@ -79,12 +82,10 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
         offer(app);
     }
     tick(app, now);
+    let mut asks = false;
     if !(0.0..recovery::HEARTBEAT_EVERY).contains(&(now - app.recovery.beat)) {
         app.recovery.beat = now;
-        // Copies another app removed while this one's timers were paused (it took this one for
-        // gone) are written again, once copies can be made.
-        let lost = recovery::heartbeat(&mut app.session);
-        app.recovery.lost.extend(lost);
+        asks = beat(app, recovery::HEARTBEAT_ROUNDS);
     }
     if !(app.recovery.lost.is_empty() && app.recovery.left_out.is_empty()) && !app.session.plugin_calls_open() {
         let waiting = waiting_for_fonts(app);
@@ -102,8 +103,8 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
             write(app, &store, |uid| ready.contains(&uid), &ready);
         }
     }
-    if clean_up(app) {
-        return Some(CLEANED_UP_LOOK);
+    if clean_up(app) || asks {
+        return Some(APART_LOOK);
     }
     let interval = f64::from(app.session.prefs.autosave_interval.max(1)) * 60.0;
     let round = app.recovery.last.map(|t| t + interval - now);
@@ -115,8 +116,61 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
     Some(round.map_or(beat, |round| round.min(beat)).max(1.0))
 }
 
-/// In how many seconds the next frame looks whether the work that [`clean_up`] started is done.
-const CLEANED_UP_LOOK: f64 = 0.1;
+/// In how many seconds the next frame looks whether the work that [`clean_up`] or [`beat`] started is done.
+const APART_LOOK: f64 = 0.1;
+
+/// How long the interface waits for a recovery folder that does not answer, for all the copies that it makes at once. A
+/// test on a busy computer gets longer.
+pub(crate) fn store_wait(app: &VectorcraftApp) -> Duration {
+    app.recovery.store_wait.unwrap_or(Duration::from_secs(if crate::under_test() { 60 } else { 2 }))
+}
+
+/// Does `work`, whose calls to the recovery folder wait for [`store_wait`] at most, all together.
+fn in_time<T>(app: &mut VectorcraftApp, work: impl FnOnce(&mut Session) -> T) -> T {
+    let mut left = store_wait(app);
+    recovery::limited(&mut left, || work(&mut app.session))
+}
+
+/// Removes this app's copies as it closes with nothing unsaved ([`recovery::forget_all`]).
+pub(crate) fn forget_all(app: &mut VectorcraftApp) {
+    in_time(app, recovery::forget_all);
+}
+
+/// Makes the next [`frame`] start a round of copies as if the interval were over ([`tick`]). With Data Recovery off, and
+/// before the timer started, it does nothing.
+pub(crate) fn round_soon(app: &mut VectorcraftApp) {
+    if let Some(last) = &mut app.recovery.last {
+        *last = f64::NEG_INFINITY;
+    }
+}
+
+/// Starts a heartbeat ([`recovery::heartbeat_work`]), on a thread of its own in an app that has one for such work, unless
+/// the one before has no answer yet → whether that thread runs. At most `rounds` heartbeats follow each other.
+fn beat(app: &mut VectorcraftApp, rounds: usize) -> bool {
+    if rounds == 0 {
+        return false;
+    }
+    let Some(work) = in_time(app, recovery::heartbeat_work) else { return false };
+    if !work.runs_apart() {
+        return beaten(app, work.run(), rounds);
+    }
+    // A heartbeat that is lost leaves the session its area, and the next one starts as usual.
+    background::look_up(app, "recovery-heartbeat", Box::new(|_| {}), move || {
+        let done = work.run();
+        Box::new(move |app: &mut VectorcraftApp| {
+            beaten(app, done, rounds);
+        })
+    });
+    true
+}
+
+/// What the heartbeat `done` found. Copies that another app removed while this one's timers were paused (it took this
+/// one for gone) are written again, once copies can be made → as [`beat`], for the one that follows at once.
+fn beaten(app: &mut VectorcraftApp, done: HeartbeatDone, rounds: usize) -> bool {
+    let (lost, again) = in_time(app, |s| done.finish(s));
+    app.recovery.lost.extend(lost);
+    again && beat(app, rounds - 1)
+}
 
 /// Starts the work on copies that no document needs any more ([`recovery::copy_work`]) on threads of its own, so that
 /// a recovery folder that does not answer holds neither a save nor a close → whether it started any.
@@ -215,10 +269,14 @@ fn write(app: &mut VectorcraftApp, store: &Arc<dyn RecoveryStore>, pick: impl Fn
     if app.session.plugin_calls_open() {
         return 0;
     }
-    recovery::forget_clean(&mut app.session);
     // The folder `store` writes to, named in a failure even when the preference changes meanwhile.
     let place = recovery::folder(&app.session);
-    let jobs = match recovery::round_jobs(&mut app.session, store, overdue) {
+    let jobs = in_time(app, |s| {
+        recovery::finish_written(s);
+        recovery::forget_clean(s);
+        recovery::round_jobs(s, store, overdue)
+    });
+    let jobs = match jobs {
         // A document whose save or last copy is still being written waits for the next round. One whose save
         // is only queued does not: a dialog or a drag can hold that save back.
         Ok((jobs, _)) => jobs.into_iter().filter(|j| pick(j.uid) && !app.background.running_for(j.uid)).collect::<Vec<_>>(),
@@ -243,7 +301,7 @@ fn write(app: &mut VectorcraftApp, store: &Arc<dyn RecoveryStore>, pick: impl Fn
             let show = app.ui.status_sets == sets || (app.ui.status_sets == sets.wrapping_add(1) && app.ui.status == started_line);
             match (r, at) {
                 (Ok(r), _) => {
-                    done.finish(&mut app.session);
+                    in_time(app, |s| done.finish(s));
                     if show {
                         app.status(format!("Saved recovery data for {title}"));
                     }

@@ -358,6 +358,79 @@ fn a_removal_that_waits_keeps_the_heartbeat_with_data_recovery_off() {
     assert_eq!(crate::recovery::frame(&mut app, 2.0), None);
 }
 
+/// A recovery store whose list waits for the gate once `held` is set.
+struct HeldList {
+    memory: MemoryStore,
+    gate: Gate,
+    held: std::sync::atomic::AtomicBool,
+    /// How many lists waited.
+    waited: std::sync::atomic::AtomicUsize,
+    entered: std::sync::mpsc::Sender<()>,
+}
+
+impl RecoveryStore for HeldList {
+    fn list(&self) -> Result<Vec<String>, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.held.load(SeqCst) {
+            self.waited.fetch_add(1, SeqCst);
+            let _ = self.entered.send(());
+            self.gate.wait();
+        }
+        self.memory.list()
+    }
+    fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+        self.memory.read(name)
+    }
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        self.memory.write(name, bytes)
+    }
+    fn remove(&self, name: &str) -> Result<(), String> {
+        self.memory.remove(name)
+    }
+    fn location(&self) -> String {
+        self.memory.location()
+    }
+    fn lock(&self, area: &str) -> Result<vectorcraft_engine::cmd::recovery::Lock, String> {
+        self.memory.lock(area)
+    }
+}
+
+/// The heartbeat asks the recovery folder on another thread. Frames go on without its answer and start no second heartbeat.
+/// Once the answer says that a copy is gone, the document gets a new one.
+#[test]
+fn a_frame_does_not_wait_for_the_heartbeat() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (file, folder) = (Gate::default(), Gate::default());
+    let mut app = app(file.clone()).0;
+    let (entered, lists) = std::sync::mpsc::channel();
+    let store = Arc::new(HeldList { memory: MemoryStore::default(), gate: folder.clone(), held: false.into(), waited: 0.into(), entered });
+    app.session.recovery.set_store(store.clone());
+    app.session.recovery.work_apart(std::time::Duration::from_secs(600));
+    // No round of copies is due in this test.
+    app.session.prefs.autosave_interval = 60;
+    crate::recovery::set_checked(&mut app, true);
+    app.now_override = Some(0.0);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    app.run("file.recovery.save", json!({})).unwrap();
+    for name in store.memory.list().unwrap() {
+        store.memory.remove(&name).unwrap();
+    }
+    store.held.store(true, SeqCst);
+    let beat = vectorcraft_engine::cmd::recovery::HEARTBEAT_EVERY;
+    crate::recovery::frame(&mut app, beat);
+    lists.recv().unwrap();
+    crate::recovery::frame(&mut app, 2.0 * beat);
+    assert!(app.background.looking_up(), "the folder has not answered");
+    store.held.store(false, SeqCst);
+    folder.open();
+    background::wait_lookups(&mut app);
+    assert_eq!((store.waited.load(SeqCst), copies(&store.memory)), (1, 0), "the folder has answered");
+    crate::recovery::frame(&mut app, 2.0 * beat + 1.0);
+    release(&mut app, &file);
+    assert_eq!(copies(&store.memory), 1, "{}", app.ui.status);
+}
+
 /// The copies made when the app closes without a question, or an installer asks it to close, hold the SVG Source draft, also
 /// of a document without other changes that is not in front. A draft that is not valid leaves the copy of the document's
 /// other changes.
@@ -435,6 +508,7 @@ fn a_stuck_recovery_copy_does_not_hold_the_app() {
         let (entered, stores) = std::sync::mpsc::sync_channel(1);
         let store = Arc::new(HeldStore { memory: MemoryStore::default(), gate: gate.clone(), entered, listed: false.into(), waiting: false.into() });
         app.session.recovery.set_store(store.clone());
+        app.recovery.store_wait = Some(std::time::Duration::from_millis(20));
         // A frame does not look for copies left behind, which lists the store.
         crate::recovery::set_checked(&mut app, true);
         app.now_override = Some(0.0);

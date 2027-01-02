@@ -1,0 +1,8 @@
+# Recovery copies at the end of a session
+
+- When the system ends the session, VectorCraft waits for the recovery folder for about two seconds in all, also when the folder is on a drive that does not answer. The time to prepare the documents comes on top of that. The document in front gets its recovery copy first, then the others, the largest last. A document without a new copy keeps its last periodic one.
+- When a sign-out is canceled after the recovery folder gave no answer, the app goes on with its documents, and the next round of Data Recovery writes the copies that are missing.
+- The regular check of the recovery folder, about once a minute, does not hold the window when the folder does not answer. A round of Data Recovery waits for the folder for about two seconds at most before it goes on in the background.
+- When Windows asks whether the session may end, or an installer asks whether the app may close, the app agrees at once and starts recovery copies in the background of the documents that changed since their last copies. With Data Recovery turned off it starts none. While the dialog of a printer driver is open, the copies start after it closes.
+- On FreeBSD, OpenBSD, NetBSD and DragonFly BSD, VectorCraft writes recovery copies of the unsaved changes when the X server or the Wayland compositor goes away, and closes, as it does on Linux. An X library without `XSetIOErrorExitHandler` ends the app before it can do so.
+- A portable copy that starts for the first time does not copy the recovery folder of a running app of version 0.3.0 or later, also when that app does not mark its folder.

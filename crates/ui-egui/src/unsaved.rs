@@ -35,10 +35,9 @@ const SAVING: &str = "saving";
 /// The key of the prompt shown while a close or Quit waits for files still being written.
 const WAITS: &str = "closeWaits";
 
-/// How long the recovery copies made before the app closes wait for one being written in the background, and how long
-/// Quit Without Waiting gives a font being installed or removed until it is written to the font store
+/// How long Quit Without Waiting gives a font being installed or removed until it is written to the font store
 /// ([`background::wait_awaited_within`]).
-fn copy_wait() -> std::time::Duration {
+fn font_wait() -> std::time::Duration {
     std::time::Duration::from_millis(if crate::under_test() { 100 } else { 2000 })
 }
 
@@ -581,26 +580,26 @@ pub(crate) fn close_unseen(app: &mut VectorcraftApp) {
 }
 
 fn quit_unseen(app: &mut VectorcraftApp) {
-    keep_changes(app, false, |app| background::wait_awaited_within(app, copy_wait()));
+    keep_changes(app, false, |app| background::wait_awaited_within(app, font_wait()));
     app.close_waits.quit_now = true;
     app.status("quit");
 }
 
 /// Keeps the unsaved changes in recovery copies and then gives work on the font store its time with `wait`, or drops the
-/// copies when nothing is unsaved. With `one_limit` all copies together wait for another writer for [`copy_wait`] at most,
-/// else those with the applied SVG Source drafts wait anew.
+/// copies when nothing is unsaved. With `one_limit` all copies together wait for the recovery folder for
+/// [`crate::recovery::store_wait`] at most, else those with the applied SVG Source drafts wait anew.
 fn keep_changes(app: &mut VectorcraftApp, one_limit: bool, wait: impl FnOnce(&mut VectorcraftApp)) {
     if !any_dirty(app) && app.background.idle() {
         // Nothing unsaved is left: no recovery copies either.
-        vectorcraft_engine::cmd::recovery::forget_all(&mut app.session);
+        crate::recovery::forget_all(app);
         return;
     }
     // The copies come before the drafts, which can take long to apply, and once more with the applied drafts.
-    let mut left = copy_wait();
+    let mut left = crate::recovery::store_wait(app);
     copy_changes(app, &mut left);
     if apply_drafts(app) {
         if !one_limit {
-            left = copy_wait();
+            left = crate::recovery::store_wait(app);
         }
         copy_changes(app, &mut left);
     }
@@ -634,13 +633,14 @@ pub(crate) fn session_ends(app: &mut VectorcraftApp, closes: bool) {
     if closes {
         #[cfg(not(target_arch = "wasm32"))]
         app.leave_pending_update();
-        // The system gives the app about five seconds in all. The copies and a font that is being written wait for
-        // [`copy_wait`] each, and a font that is not being written yet gets no time.
-        keep_changes(app, true, |app| background::wait_awaited_for(app, std::time::Duration::ZERO, copy_wait()));
+        // The system gives the app about five seconds in all. The copies wait for the recovery folder for
+        // [`crate::recovery::store_wait`] and a font that is being written gets [`font_wait`]. A font that is not being
+        // written yet gets no time.
+        keep_changes(app, true, |app| background::wait_awaited_for(app, std::time::Duration::ZERO, font_wait()));
         app.close_waits.quit_now = true;
         app.status("quit");
     } else if any_dirty(app) {
-        let mut left = copy_wait();
+        let mut left = crate::recovery::store_wait(app);
         copy_changes(app, &mut left);
         if !app.session.in_interaction() && apply_drafts(app) {
             copy_changes(app, &mut left);
@@ -649,8 +649,8 @@ pub(crate) fn session_ends(app: &mut VectorcraftApp, closes: bool) {
 }
 
 /// Writes recovery copies of the changes made since the last ones, before the app closes without a
-/// question about them. A copy still being written in the background may never end: they wait for it
-/// for `left` at most, and the time they waited comes off it.
+/// question about them. The recovery folder may never answer, and a copy still being written in the
+/// background may never end: they wait for `left` at most, and the time they waited comes off it.
 fn copy_changes(app: &mut VectorcraftApp, left: &mut std::time::Duration) {
     if let Err(e) = vectorcraft_engine::cmd::recovery::save_within(&mut app.session, left) {
         log::warn!("vectorcraft: no recovery copies before quitting: {e}");
@@ -743,13 +743,13 @@ fn close_all_then(app: &mut VectorcraftApp, then: Then, by: By) -> Result<Value,
     let by = closes_now(app, by).begin_all(app);
     // The save that is not waited for may never end.
     if then == Then::QuitNow {
-        copy_changes(app, &mut copy_wait());
+        copy_changes(app, &mut crate::recovery::store_wait(app));
     }
     if let Some(i) = app.session.documents().iter().position(|d| must_ask(app, d, then)) {
         return ask(app, i, then, by);
     }
     if then == Then::QuitNow {
-        background::wait_awaited_within(app, copy_wait());
+        background::wait_awaited_within(app, font_wait());
         // What is still being written may not end up saved: its recovery copies stay.
         app.close_waits.quit_now = true;
         app.status("quit");
@@ -757,7 +757,7 @@ fn close_all_then(app: &mut VectorcraftApp, then: Then, by: By) -> Result<Value,
     }
     if then == Then::Quit {
         // Nothing unsaved is left: no recovery copies either.
-        vectorcraft_engine::cmd::recovery::forget_all(&mut app.session);
+        crate::recovery::forget_all(app);
         // The host closes the window.
         app.close_waits.finished = true;
         app.status("quit");

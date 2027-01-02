@@ -1088,7 +1088,7 @@ fn populated_area_cannot_be_retired() {
     // Simulate retirement being reached with files still present after a failed list/unlink.
     drop(old);
     let cmd::recovery::Lock::Held(hold) = store.lock(&area).unwrap() else { panic!("expected a held area") };
-    assert!(store.retire(&area, Some(hold.as_ref())).unwrap().is_none());
+    assert!(store.retire(&area, Some(&hold)).unwrap().is_none());
     assert!(root.join(&area).join(".vectorcraft-recovery-area").is_file());
     assert!(root.join(&area).join(".lock").is_file());
     drop(hold);

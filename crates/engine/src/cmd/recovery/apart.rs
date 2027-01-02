@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use super::kept::{self, FileVersion, Kept};
 use super::{
-    Lock, Own, Recovery, RecoveryStore, SharedHold, WeakHold, give_up, holding_left, remove_copy_files, require_mutable, slot_of, tidy_in, turn,
-    turn_within, unless_gone,
+    Lock, Own, Recovery, RecoveryStore, WeakHold, give_up, holding_left, remove_copy_files, require_mutable, slot_of, tidy_in, turn, turn_within,
+    unless_gone,
 };
 use crate::Session;
 
@@ -125,9 +125,9 @@ impl Task {
     /// Runs `work` while the copy's area is held, as [`super::holding`] does.
     fn holding(&self, store: &dyn RecoveryStore, work: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
         let Area::Own(hold) = &self.area else { return holding_left(store, &self.file, work) };
-        let hold: Option<SharedHold> = hold.as_ref().and_then(Weak::upgrade);
+        let hold = hold.as_ref().and_then(Weak::upgrade);
         let (area, _) = self.file.split_once('/').ok_or("not a recovery copy name")?;
-        require_mutable(store, area, hold.as_deref())?;
+        require_mutable(store, area, hold.as_ref())?;
         work()
     }
 

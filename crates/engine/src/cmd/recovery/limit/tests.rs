@@ -1,0 +1,289 @@
+//! What an app does with a recovery store that gives no answer: at the end of the session, and in its heartbeat.
+
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Condvar, Mutex};
+
+use serde_json::json;
+
+use super::super::apart::tests::{draw, run};
+use super::super::{DOC_EXT, MemoryStore, heartbeat, heartbeat_work, save_within, store};
+use super::*;
+use crate::Session;
+
+/// Longer than any test takes.
+const LONG: Duration = Duration::from_secs(600);
+/// For a call that gets no answer, however long it waits.
+const SHORT: Duration = Duration::from_millis(20);
+
+/// The calls that can wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Call {
+    Hold,
+    Names,
+    Claim,
+    Write,
+    Remove,
+}
+
+/// A store in memory in which one kind of call waits until the test lets it go on.
+struct Stuck {
+    memory: MemoryStore,
+    waits: Mutex<Option<Call>>,
+    goes_on: Condvar,
+    /// Told when a call starts to wait.
+    began: Sender<()>,
+    /// Told when a hold that [`RecoveryStore::lock`] gave after it waited is let go.
+    let_go: Sender<()>,
+    /// The documents written, in order.
+    written: Mutex<Vec<String>>,
+}
+
+/// A hold that tells when it is let go.
+struct Told {
+    hold: Option<Hold>,
+    let_go: Sender<()>,
+}
+
+impl Drop for Told {
+    fn drop(&mut self) {
+        self.hold = None;
+        // A test that ended does not listen.
+        let _ = self.let_go.send(());
+    }
+}
+
+impl Stuck {
+    /// The store, what tells that a call waits, and what tells that a late hold is let go.
+    fn new() -> (Arc<Self>, Receiver<()>, Receiver<()>) {
+        let ((began, begins), (let_go, goes)) = (channel(), channel());
+        let (memory, waits, goes_on, written) = Default::default();
+        (Arc::new(Self { memory, waits, goes_on, began, let_go, written }), begins, goes)
+    }
+
+    /// From now on `call` waits, or nothing does.
+    fn set(&self, call: Option<Call>) {
+        *self.waits.lock().unwrap() = call;
+        self.goes_on.notify_all();
+    }
+
+    /// Waits while `call` is the one that gets no answer → whether it did.
+    fn wait(&self, call: Call) -> bool {
+        let waits = self.waits.lock().unwrap();
+        let waited = *waits == Some(call);
+        if waited {
+            let _ = self.began.send(());
+        }
+        drop(self.goes_on.wait_while(waits, |waits| *waits == Some(call)).unwrap());
+        waited
+    }
+
+    fn copies(&self) -> Vec<String> {
+        self.memory.list().unwrap().iter().filter_map(|name| name.strip_suffix(DOC_EXT)).map(str::to_string).collect()
+    }
+
+    fn written(&self) -> Vec<String> {
+        self.written.lock().unwrap().clone()
+    }
+}
+
+impl RecoveryStore for Stuck {
+    fn list(&self) -> Result<Vec<String>, String> {
+        self.wait(Call::Names);
+        self.memory.list()
+    }
+    fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+        self.memory.read(name)
+    }
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        if let Some(copy) = name.strip_suffix(DOC_EXT) {
+            self.written.lock().unwrap().push(copy.into());
+            self.wait(Call::Write);
+        }
+        self.memory.write(name, bytes)
+    }
+    fn remove(&self, name: &str) -> Result<(), String> {
+        if name.ends_with(DOC_EXT) {
+            self.wait(Call::Remove);
+        }
+        self.memory.remove(name)
+    }
+    fn location(&self) -> String {
+        format!("memory:{self:p}")
+    }
+    fn lock(&self, area: &str) -> Result<Lock, String> {
+        let late = self.wait(Call::Claim);
+        Ok(match self.memory.lock(area)? {
+            Lock::Held(hold) if late => Lock::Held(Arc::new(Told { hold: Some(hold), let_go: self.let_go.clone() })),
+            lock => lock,
+        })
+    }
+    fn still_held(&self, _: &str, _: &Hold) -> bool {
+        self.wait(Call::Hold);
+        true
+    }
+    fn now(&self) -> Option<i64> {
+        self.memory.now()
+    }
+}
+
+/// An app with its copies in `store` and no document.
+fn app(store: &Arc<Stuck>) -> Session {
+    let mut s = Session::new();
+    s.recovery.set_store(store.clone());
+    s.recovery.work_apart(LONG);
+    s
+}
+
+/// A new document with `objects` rectangles, which becomes the one in front.
+fn document(s: &mut Session, objects: usize) {
+    run(s, "file.new", json!({"width": 50, "height": 50}));
+    for _ in 0..objects {
+        draw(s);
+    }
+}
+
+/// Whichever call gets no answer, the end of the session goes on once its time is over. The document stays as it is. Once
+/// the store answers, the next copies are complete, and a document that the late call wrote is not written again.
+#[test]
+fn the_end_of_the_session_does_not_wait_for_a_call_without_an_answer() {
+    // (the call, the document has a copy before, documents written in the end)
+    for (call, copied, writes) in [
+        (Call::Claim, false, 1),
+        (Call::Names, false, 1),
+        (Call::Names, true, 2),
+        (Call::Hold, true, 2),
+        (Call::Write, false, 1),
+        (Call::Write, true, 2),
+    ] {
+        let case = format!("{call:?}, with a copy before: {copied}");
+        let (store, ..) = Stuck::new();
+        let mut s = app(&store);
+        document(&mut s, 1);
+        if copied {
+            run(&mut s, "file.recovery.save", json!({}));
+            draw(&mut s);
+        }
+        store.set(Some(call));
+        let mut left = SHORT;
+        let result = save_within(&mut s, &mut left);
+        assert_eq!((result.is_err(), left), (true, Duration::ZERO), "{case}: {result:?}");
+        assert!(s.docs.len() == 1 && s.docs[0].has_unsaved_work(), "{case}: the document");
+
+        store.set(None);
+        let mut left = LONG;
+        save_within(&mut s, &mut left).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let copy = s.docs[0].recovery.as_ref().unwrap_or_else(|| panic!("{case}: no copy")).file.clone();
+        assert_eq!((store.copies(), store.written().len()), (vec![copy], writes), "{case}");
+    }
+}
+
+/// The removal of a copy that is not needed any more does not hold the end of the session either, and is done again.
+#[test]
+fn the_end_of_the_session_does_not_wait_for_a_removal_without_an_answer() {
+    let (store, ..) = Stuck::new();
+    let mut s = app(&store);
+    document(&mut s, 1);
+    run(&mut s, "file.recovery.save", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!s.docs[0].has_unsaved_work());
+    store.set(Some(Call::Remove));
+    let mut left = SHORT;
+    save_within(&mut s, &mut left).unwrap();
+    assert_eq!((left, store.copies().len()), (Duration::ZERO, 1));
+    store.set(None);
+    save_within(&mut s, &mut { LONG }).unwrap();
+    assert!(store.copies().is_empty());
+}
+
+/// The document in front gets its copy first, then the smaller ones, and the largest last.
+#[test]
+fn the_front_document_is_copied_first_and_the_largest_last() {
+    let (store, ..) = Stuck::new();
+    let mut s = app(&store);
+    for objects in [9, 1, 4, 6] {
+        document(&mut s, objects);
+    }
+    save_within(&mut s, &mut { LONG }).unwrap();
+    let file = |i: usize| s.docs[i].recovery.as_ref().unwrap().file.clone();
+    assert_eq!(store.written(), [3, 1, 2, 0].map(file));
+}
+
+/// A lock that comes after the app stopped waiting for it is let go, so that the area does not look held.
+#[test]
+fn a_late_lock_is_let_go() {
+    let (stuck, began, let_go) = Stuck::new();
+    let s = app(&stuck);
+    let limited_store = store(&s).unwrap();
+    stuck.set(Some(Call::Claim));
+    let mut left = SHORT;
+    let answer = limited(&mut left, || limited_store.lock("1-1").err());
+    assert_eq!((answer.as_deref(), left), (Some(NO_ANSWER), Duration::ZERO));
+    began.recv().unwrap();
+    stuck.set(None);
+    let_go.recv().unwrap();
+    assert!(matches!(stuck.memory.lock("1-1"), Ok(Lock::Held(_))));
+}
+
+/// With no time left the store is not asked. A limit ends with its work, and one inside another gives the outer one its
+/// time back.
+#[test]
+fn a_limit_applies_to_its_own_work() {
+    let (stuck, began, _) = Stuck::new();
+    let s = app(&stuck);
+    let limited_store = store(&s).unwrap();
+    stuck.set(Some(Call::Names));
+    assert!(limited(&mut { Duration::ZERO }, || limited_store.list()).is_err());
+    assert!(began.try_recv().is_err(), "the store was asked");
+    stuck.set(None);
+    let (mut outer, mut inner) = (LONG, Duration::ZERO);
+    let (inside, after) = limited(&mut outer, || (limited(&mut inner, || limited_store.list()).is_ok(), limited_store.list().is_ok()));
+    assert_eq!((inside, after, outer.is_zero()), (false, true, false));
+    assert!(limited_store.list().is_ok());
+}
+
+/// A heartbeat that gets no answer leaves the session its area and its copies, and no second one starts meanwhile. A copy
+/// that is gone counts as lost only once the store has answered.
+#[test]
+fn a_heartbeat_without_an_answer_changes_nothing() {
+    for call in [Call::Hold, Call::Names] {
+        let (store, began, _) = Stuck::new();
+        let mut s = app(&store);
+        document(&mut s, 1);
+        run(&mut s, "file.recovery.save", json!({}));
+        let (uid, area) = (s.docs[0].uid, s.recovery.own.as_ref().unwrap().area.clone());
+        let copy = store.copies().remove(0);
+        store.memory.remove(&format!("{copy}{DOC_EXT}")).unwrap();
+        store.set(Some(call));
+        let work = heartbeat_work(&mut s).unwrap();
+        assert!(work.runs_apart(), "{call:?}");
+        let worker = std::thread::spawn(move || work.run());
+        began.recv().unwrap();
+        assert!(heartbeat_work(&mut s).is_none(), "{call:?}: a second heartbeat");
+        assert!(s.docs[0].recovery.is_some(), "{call:?}: lost before the answer");
+
+        store.set(None);
+        let (lost, again) = worker.join().unwrap().finish(&mut s);
+        assert_eq!((lost, again), (vec![uid], false), "{call:?}");
+        assert_eq!(s.recovery.own.as_ref().unwrap().area, area, "{call:?}");
+        assert!(heartbeat_work(&mut s).is_some(), "{call:?}: the next heartbeat");
+    }
+}
+
+/// A heartbeat on the interface's own thread with a limit keeps the area when no answer comes.
+#[test]
+fn a_limited_heartbeat_keeps_the_area() {
+    for call in [Call::Hold, Call::Names] {
+        let (store, ..) = Stuck::new();
+        let mut s = app(&store);
+        document(&mut s, 1);
+        run(&mut s, "file.recovery.save", json!({}));
+        let area = s.recovery.own.as_ref().unwrap().area.clone();
+        store.set(Some(call));
+        let mut left = SHORT;
+        let lost = limited(&mut left, || heartbeat(&mut s));
+        assert!(lost.is_empty(), "{call:?}: {lost:?}");
+        assert_eq!((left, &s.recovery.own.as_ref().unwrap().area), (Duration::ZERO, &area), "{call:?}");
+        assert!(s.docs[0].recovery.is_some(), "{call:?}");
+        store.set(None);
+    }
+}

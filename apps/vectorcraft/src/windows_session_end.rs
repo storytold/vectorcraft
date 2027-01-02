@@ -3,7 +3,8 @@
 //!
 //! Windows sends `WM_QUERYENDSESSION` to each top-level window and then `WM_ENDSESSION` with the
 //! outcome, and allows about five seconds for each. The app agrees to the first at once, which is the
-//! default answer, and asks nothing. Once the session ends, the process can be stopped as soon as the
+//! default answer, and asks nothing. The next frame then starts recovery copies in the background
+//! ([`vectorcraft_ui_egui::VectorcraftApp::session_may_end`]). Once the session ends, the process can be stopped as soon as the
 //! window has returned from `WM_ENDSESSION`. The window procedure here therefore runs a frame of the
 //! app before it returns, and that frame writes the recovery copies
 //! ([`vectorcraft_ui_egui::VectorcraftApp::session_ends`]). When the sign-out is canceled, the message says so and the app
@@ -16,6 +17,8 @@
 
 use super::session_end::{Ends, note};
 
+/// `WM_QUERYENDSESSION` (`winuser.h`): whether the session or the app may end.
+const WM_QUERYENDSESSION: u32 = 0x0011;
 /// `WM_ENDSESSION` (`winuser.h`): whether the session ends (`wParam`) and why (`lParam`).
 const WM_ENDSESSION: u32 = 0x0016;
 /// A flag of `lParam`: an installer has to replace a file that the app uses, and only the app closes.
@@ -36,10 +39,15 @@ fn ends(message: u32, wparam: usize, lparam: isize) -> Option<Ends> {
 
 /// Notes what a window message says ends and runs a frame that takes it: with the first of `draws`
 /// that leads to one. When none does (the event loop is in the middle of an event), the note stays
-/// for the next frame.
-fn received(message: u32, wparam: usize, lparam: isize, draws: [&dyn Fn(); 2]) {
-    let Some(ends) = ends(message, wparam, lparam) else { return };
+/// for the next frame. For a message that only asks, `soon` has a frame run after the answer.
+fn received(message: u32, wparam: usize, lparam: isize, soon: &dyn Fn(), draws: [&dyn Fn(); 2]) {
     let note = note();
+    if message == WM_QUERYENDSESSION {
+        note.ask();
+        soon();
+        return;
+    }
+    let Some(ends) = ends(message, wparam, lparam) else { return };
     note.tell(ends);
     for draw in draws {
         if note.waits() {
@@ -72,6 +80,12 @@ mod window {
     }
 
     unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, id: usize, _: usize) -> LRESULT {
+        // Windows puts a paint message in the queue. A minimized or hidden window can get none, and its next frame
+        // comes as usual.
+        let soon = || {
+            // SAFETY: a window of this thread, without a rectangle or a region.
+            let _ = unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INTERNALPAINT) };
+        };
         let redraw = || {
             // SAFETY: a window of this thread, redrawn as a whole without a rectangle or a region.
             let _ = unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INTERNALPAINT | RDW_UPDATENOW) };
@@ -81,7 +95,7 @@ mod window {
             // SAFETY: a window of this thread, and `WM_PAINT` has no parameters.
             unsafe { SendMessageW(hwnd, WM_PAINT, None, None) };
         };
-        super::received(message, wparam.0, lparam.0, [&redraw, &paint]);
+        super::received(message, wparam.0, lparam.0, &soon, [&redraw, &paint]);
         if message == WM_NCDESTROY {
             // SAFETY: the window is being destroyed, and this is the subclass `watch` added.
             let _ = unsafe { RemoveWindowSubclass(hwnd, Some(procedure), id) };
@@ -100,7 +114,6 @@ mod tests {
     use super::*;
     use crate::session_end::in_frame;
 
-    const WM_QUERYENDSESSION: u32 = 0x0011;
     /// The sign-out flag as a 64-bit `lParam`, with and without its sign extended.
     const LOGOFF: [isize; 2] = [ENDSESSION_LOGOFF as isize, ENDSESSION_LOGOFF as i32 as isize];
 
@@ -135,7 +148,7 @@ mod tests {
                     taken.set(note().take());
                 }
             };
-            received(WM_ENDSESSION, 1, 0, [&|| draw(0, redraws), &|| draw(1, paints)]);
+            received(WM_ENDSESSION, 1, 0, &|| panic!("the frame can't wait"), [&|| draw(0, redraws), &|| draw(1, paints)]);
             let runs = redraws || paints;
             assert_eq!((count.map(Cell::into_inner), taken.get()), (calls, runs.then_some(Ends::Session)), "{redraws} {paints}");
             assert_eq!(note().take(), (!runs).then_some(Ends::Session), "{redraws} {paints}: the next frame");
@@ -162,8 +175,93 @@ mod tests {
 
             let (app, closed) = (std::cell::RefCell::new(app), Cell::new(None));
             let frame = || closed.set(Some(in_frame(&mut app.borrow_mut(), &ctx)));
-            received(WM_ENDSESSION, 1, lparam, [&frame, &frame]);
+            received(WM_ENDSESSION, 1, lparam, &|| (), [&frame, &frame]);
             assert_eq!((copies(), close_sent(), closed.get()), (1, closes, Some(closes)), "{lparam}");
+        }
+    }
+
+    /// A store in memory that counts the documents written to it.
+    #[derive(Default)]
+    struct Counting {
+        memory: vectorcraft_engine::cmd::recovery::MemoryStore,
+        documents: std::sync::atomic::AtomicUsize,
+    }
+
+    impl vectorcraft_engine::cmd::recovery::RecoveryStore for Counting {
+        fn list(&self) -> Result<Vec<String>, String> {
+            self.memory.list()
+        }
+        fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+            self.memory.read(name)
+        }
+        fn write(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+            if name.ends_with(".vectorcraft") {
+                self.documents.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.memory.write(name, bytes)
+        }
+        fn remove(&self, name: &str) -> Result<(), String> {
+            self.memory.remove(name)
+        }
+        fn location(&self) -> String {
+            self.memory.location()
+        }
+        fn lock(&self, area: &str) -> Result<vectorcraft_engine::cmd::recovery::Lock, String> {
+            self.memory.lock(area)
+        }
+    }
+
+    /// The question whether the session may end runs no frame before it is answered. The next frame starts a copy of the
+    /// changed document and closes nothing. The end of the session after it writes that copy no second time, and a
+    /// canceled sign-out leaves the app open. Without changes, and with Data Recovery off, the question makes no copy.
+    #[test]
+    fn the_question_starts_copies_that_the_end_of_the_session_does_not_repeat() {
+        use serde_json::json;
+        use vectorcraft_ui_egui::recovery;
+        for (edited, on, lparam, ends) in
+            [(true, true, 0, true), (true, true, 0, false), (true, true, 1, true), (false, true, 0, true), (true, false, 0, false)]
+        {
+            let case = format!("edited: {edited}, Data Recovery: {on}, {lparam}, ends: {ends}");
+            let store = std::sync::Arc::new(Counting::default());
+            let written = || store.documents.load(std::sync::atomic::Ordering::SeqCst);
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.session.recovery.set_store(store.clone());
+            app.recovery.store_wait = Some(std::time::Duration::from_secs(600));
+            app.session.prefs.autosave_recovery = on;
+            app.session.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+            if edited {
+                app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+            }
+            recovery::frame(&mut app, 0.0);
+            let ctx = egui::Context::default();
+            let asked = Cell::new(0);
+            let at_once = Cell::new(0);
+            let draws = || at_once.set(at_once.get() + 1);
+            received(WM_QUERYENDSESSION, 0, lparam, &|| asked.set(asked.get() + 1), [&draws, &draws]);
+            assert_eq!((asked.get(), at_once.get(), written()), (1, 0, 0), "{case}: the question");
+
+            assert!(!in_frame(&mut app, &ctx), "{case}: the frame after the question");
+            recovery::frame(&mut app, 1.0);
+            let copied = usize::from(edited && on);
+            assert_eq!((written(), app.quits()), (copied, false), "{case}: the frame after the question");
+
+            let (app, closed) = (std::cell::RefCell::new(app), Cell::new(None));
+            let frame = || closed.set(Some(in_frame(&mut app.borrow_mut(), &ctx)));
+            received(WM_ENDSESSION, usize::from(ends), lparam, &|| (), [&frame, &frame]);
+            assert_eq!((written(), closed.get()), (copied, ends.then_some(lparam == 0)), "{case}: the outcome");
+            recovery::frame(&mut app.borrow_mut(), 2.0);
+            assert_eq!(written(), copied, "{case}: a later frame");
+        }
+    }
+
+    /// The question does not take the place of an end that no frame has taken yet, and the end replaces the question.
+    #[test]
+    fn the_end_of_the_session_goes_before_the_question() {
+        for messages in [[WM_ENDSESSION, WM_QUERYENDSESSION], [WM_QUERYENDSESSION, WM_ENDSESSION]] {
+            for message in messages {
+                received(message, 1, 0, &|| (), [&|| (), &|| ()]);
+            }
+            assert_eq!(note().take(), Some(Ends::Session), "{messages:?}");
         }
     }
 
@@ -210,6 +308,7 @@ mod tests {
                 (answer.0, FRAMES.take())
             };
             assert_eq!(send(WM_QUERYENDSESSION, 0, LOGOFF[0]), (1, None), "the app agrees at once");
+            assert_eq!(note().take(), Some(Ends::Asked), "the question waits for the next frame");
             assert_eq!(send(WM_ENDSESSION, 0, LOGOFF[0]), (0, None), "the sign-out is canceled");
             assert_eq!(send(WM_ENDSESSION, 1, LOGOFF[0]), (0, Some(Ends::Session)));
             assert_eq!(send(WM_ENDSESSION, 1, 1), (0, Some(Ends::App)));

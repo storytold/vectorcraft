@@ -16,6 +16,9 @@ pub(crate) enum Ends {
     /// Only the app, for an installer, which then closes the window. That close asks about unsaved changes.
     #[cfg(any(windows, test))]
     App,
+    /// Nothing yet: the system asks whether the session or the app may end.
+    #[cfg(any(windows, test))]
+    Asked,
 }
 
 /// What the app was told ends, until a frame takes it. Clones share the note, so another thread can leave it.
@@ -29,6 +32,12 @@ impl Note {
 
     pub(crate) fn tell(&self, ends: Ends) {
         *self.get() = Some(ends);
+    }
+
+    /// Notes that the system asks ([`Ends::Asked`]), unless the note already says what ends.
+    #[cfg(any(windows, test))]
+    pub(crate) fn ask(&self) {
+        self.get().get_or_insert(Ends::Asked);
     }
 
     /// What ends, when the system has said so since the last call.
@@ -53,9 +62,15 @@ pub(crate) fn note() -> Note {
 }
 
 /// The part of a frame that keeps recovery copies of the unsaved changes when the system has said that the
-/// session or the app ends → whether the app closes now.
+/// session or the app ends → whether the app closes now. When the system only asks, the rest of the frame starts the
+/// copies in the background.
 pub(crate) fn in_frame(app: &mut VectorcraftApp, ctx: &egui::Context) -> bool {
     let Some(ends) = note().take() else { return false };
+    #[cfg(any(windows, test))]
+    if ends == Ends::Asked {
+        app.session_may_end();
+        return false;
+    }
     app.session_ends(ends == Ends::Session);
     let closes = app.quits();
     if closes {
