@@ -41454,7 +41454,7 @@ fn a_scaled_warp_with_outlined_strokes_is_written_as_drawn() {
 #[test]
 fn an_envelope_that_outlined_strokes_enlarge_is_written_as_drawn() {
     use vectorcraft_doc::StrokeAlign;
-    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeMap, EnvelopeOptions};
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeMap, EnvelopeOptions, WARP_NET};
     let red = Color::rgb(1.0, 0.0, 0.0);
     let stops = [(0.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5), (1.0, Color::rgb(0.0, 1.0, 0.0), 1.0, 0.5)];
     let graded = StrokeLayer::new(gradient_paint(ramp(GradientKind::Linear, &stops), None, None), 4.0);
@@ -41464,6 +41464,10 @@ fn an_envelope_that_outlined_strokes_enlarge_is_written_as_drawn() {
     // On the open path, one dash at its start: the end that reaches the box's side is in the gap.
     let dashed = StrokeLayer { dash: Some(vectorcraft_doc::Dash { pattern: vec![10.0, 1000.0], ..Default::default() }), ..graded.clone() };
     let (edge, middle) = (Rect::new(40.0, 20.0, 100.0, 80.0), Rect::new(80.0, 40.0, 120.0, 60.0));
+    // A flag moves each point straight up or down, and a low one by little. So the gradient keeps its box
+    // across, and an outline bent with the contents has nearly the width of a stroke drawn after the
+    // bend. The reader then compares two looks that differ only if the boxes do.
+    let flag = EnvelopeKind::Warp { style: "flag".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
     let current = AiVersion::Current;
     let rows = [
         ("gradient", &graded, edge, "path", AiVersion::V15, false),
@@ -41505,8 +41509,7 @@ fn an_envelope_that_outlined_strokes_enlarge_is_written_as_drawn() {
                 }
                 _ => member,
             };
-            let (_, arc) = live_envelope_kinds().remove(0);
-            let mut envelope = envelope_node(&mut doc, arc, 50.0, false, options);
+            let mut envelope = envelope_node(&mut doc, flag.clone(), 50.0, false, options);
             let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
             *content = vec![Arc::new(square(&mut doc, Rect::new(60.0, 20.0, 160.0, 80.0), red)), Arc::new(member)];
             if at == middle {
@@ -41519,7 +41522,7 @@ fn an_envelope_that_outlined_strokes_enlarge_is_written_as_drawn() {
             assert_eq!(program.contains("(AIDeformStyle)"), live, "{what}");
             if live {
                 let back = &back.layers[0].children().unwrap()[0];
-                assert!(matches!(&back.kind, NodeKind::Envelope { kind, .. } if matches!(**kind, EnvelopeKind::Warp { .. })), "{what}: {back:#?}");
+                assert!(matches!(&back.kind, NodeKind::Envelope { kind, .. } if same_envelope_kind(&flag, kind)), "{what}: {back:#?}");
                 let read = EnvelopeMap::of(back).unwrap_or_else(|| panic!("{what}: {back:#?}")).src();
                 assert!((read.origin() - src.origin()).hypot() < 1e-2, "{what}: {read:?}");
                 assert!((read.width() - src.width()).abs() < 1e-2 && (read.height() - src.height()).abs() < 1e-2, "{what}: {read:?}");
