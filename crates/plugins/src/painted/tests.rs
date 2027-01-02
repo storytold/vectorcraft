@@ -514,7 +514,8 @@ fn linked_spot_stop_plates_are_kept() {
 }
 
 /// The color of a stop with process `plates` is how they look with the ink: the one of a stop of the same inks that
-/// the effect was given, and otherwise the mix of the plates and the ink's current color.
+/// the effect was given, and otherwise the mix of the plates and the ink's current color. Where the given stops have
+/// different colors, the stop keeps a color that one of them has, and another color gives way to the mix.
 #[test]
 fn stops_with_plates_show_the_mix_with_their_ink() {
     let mut doc = Document::new(100.0, 100.0);
@@ -540,7 +541,9 @@ fn stops_with_plates_show_the_mix_with_their_ink() {
     };
     let file_mix = Color::cmyk(0.2, 0.7, 0.9, 0.4);
     assert_eq!(shown(&doc, &[file_mix]), file_mix, "the color of the given stop");
-    assert_eq!(shown(&doc, &[file_mix, Color::WHITE]), Color::gray(1.0), "given stops that differ keep the color returned");
+    // The effect returns the stop in black.
+    assert_eq!(shown(&doc, &[file_mix, Color::gray(1.0)]), Color::gray(1.0), "the returned color is one of the given ones");
+    near(shown(&doc, &[file_mix, Color::WHITE]), [0.1, 0.6, 1.0, 0.4]);
     near(shown(&doc, &[]), [0.1, 0.6, 1.0, 0.4]);
     doc.swatch_mut("Ink").unwrap().paint = Paint::solid(Color::cmyk(0.5, 0.0, 0.0, 0.0));
     near(shown(&doc, &[]), [0.55, 0.2, 0.3, 0.4]);

@@ -61,6 +61,8 @@ struct Outline {
     /// The numbers of its subpaths ([`Subpaths`]).
     subpaths: Vec<usize>,
     stroke: bool,
+    /// Is one of its subpaths open? A fill closes it with a line that a stroke doesn't draw.
+    open: bool,
 }
 
 /// Numbers subpaths: equal ones have the same number.
@@ -96,22 +98,21 @@ fn add_outlines<'n>(doc: &Document, brushes: &BrushLookup, n: &'n Node, subpaths
     if skips_plot_paint(n, false) {
         return;
     }
-    let numbers: Vec<usize> = match &n.kind {
+    let parts: Vec<&SubPath> = match &n.kind {
         NodeKind::Group { children, clip: false } if n.appearance.items.is_empty() => {
             for c in children {
                 add_outlines(doc, brushes, c, subpaths, out);
             }
             return;
         }
-        NodeKind::Path { path, guide: false, .. } => path.subpaths.iter().map(|s| subpaths.number(s)).collect(),
-        NodeKind::Compound { children, .. } => {
-            children.iter().filter_map(|c| c.path_data()).flat_map(|p| &p.subpaths).map(|s| subpaths.number(s)).collect()
-        }
+        NodeKind::Path { path, guide: false, .. } => path.subpaths.iter().collect(),
+        NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).flat_map(|p| &p.subpaths).collect(),
         _ => return,
     };
     let stroke = top_stroke(doc, brushes, n).is_some();
-    if !numbers.is_empty() && (stroke || top_fill(n).is_some()) {
-        out.push(Outline { path: n, subpaths: numbers, stroke });
+    if !parts.is_empty() && (stroke || top_fill(n).is_some()) {
+        let open = parts.iter().any(|s| !s.closed);
+        out.push(Outline { path: n, subpaths: parts.into_iter().map(|s| subpaths.number(s)).collect(), stroke, open });
     }
 }
 
@@ -159,7 +160,9 @@ fn cover(piece: &mut Vec<Outline>, top: &[Outline], with: &HashMap<usize, Vec<us
         *passed += places.iter().skip(*passed).take_while(|i| is_used(i)).count();
         let left = || places.iter().skip(*passed).take(MAX_OUTLINES).filter(|i| !is_used(i)).filter_map(|i| Some((*i, top.get(*i)?)));
         let equal = left().find(|(_, t)| t.subpaths == o.subpaths);
-        let Some((i, t)) = equal.or_else(|| left().find(|(_, t)| holds(&t.subpaths, &o.subpaths))) else {
+        // A fill of some of the subpaths that a stroke has draws the lines that close them itself.
+        let closes = |t: &Outline| t.stroke && !o.stroke && o.open;
+        let Some((i, t)) = equal.or_else(|| left().find(|(_, t)| !closes(t) && holds(&t.subpaths, &o.subpaths))) else {
             limited |= places.len().saturating_sub(*passed) > MAX_OUTLINES;
             return true;
         };

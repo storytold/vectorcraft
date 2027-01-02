@@ -929,51 +929,19 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     }
 
     /// Tracks module declarations and engine statements. Returns true for tokens in an engine
-    /// statement's name list.
+    /// statement's name list. A name such a statement imports holds what the other engine exports:
+    /// nothing the check follows, with a meaning of the script's own.
     pub(super) fn module_check(&mut self, t: &Sig<'s>) -> bool {
-        let punct = |list: &[&str]| t.kind == T::Punct && list.contains(&t.text);
-        let top = self.depth() == 0;
-        let ident = t.kind == T::Ident;
-        self.module_candidate = match std::mem::take(&mut self.module_candidate) {
-            ModuleStart::Keyword { export: true } if t.word("let") => ModuleStart::ExportLet,
-            ModuleStart::Keyword { export } if ident && !(export && DECLARES.contains(&t.text)) => ModuleStart::Name { export },
-            ModuleStart::Keyword { .. } if !punct(&["(", ".", "=", ":", ",", ")"]) => {
-                self.module |= top;
-                ModuleStart::None
+        let step = self.module_candidate.step(t, self.h[0], self.depth() == 0);
+        self.module_candidate = step.next;
+        self.module |= step.module;
+        if step.imports {
+            if self.in_catch(t.text) {
+                self.declare_in_catch(t.text);
             }
-            ModuleStart::ExportLet if (ident && !(t.nl && starts_after_let(t.text))) || punct(&["[", "{"]) => {
-                self.module |= top;
-                ModuleStart::None
-            }
-            ModuleStart::Name { export: true } | ModuleStart::ExportLet if t.is(",") => ModuleStart::ExportNext,
-            ModuleStart::ExportNext if ident => ModuleStart::Name { export: true },
-            ModuleStart::Name { export: false } if t.is(".") => ModuleStart::Dot,
-            ModuleStart::Name { export: false } => {
-                self.module |= top;
-                ModuleStart::None
-            }
-            ModuleStart::Name { export: true } if !t.nl && !punct(&[";", "}"]) => {
-                self.module |= top;
-                ModuleStart::None
-            }
-            ModuleStart::Dot if ident || t.is("*") => ModuleStart::Imported,
-            ModuleStart::Imported if t.is(",") => ModuleStart::Keyword { export: false },
-            ModuleStart::Keyword { .. }
-            | ModuleStart::Name { export: true }
-            | ModuleStart::ExportLet
-            | ModuleStart::ExportNext
-            | ModuleStart::Dot
-            | ModuleStart::Imported
-            | ModuleStart::None => ModuleStart::None,
-        };
-        if !matches!(self.module_candidate, ModuleStart::None) {
-            return true;
+            self.unbind(t.text);
         }
-        let starts = t.stmt || (top && (self.h[0].is_none() || t.nl || is(self.h[0], ";") || is(self.h[0], "}")));
-        if ident && matches!(t.text, "import" | "export") && !member_mark(self.h[0]) && starts {
-            self.module_candidate = ModuleStart::Keyword { export: t.text == "export" };
-        }
-        false
+        step.listed
     }
 }
 
@@ -1010,7 +978,53 @@ pub(super) enum ModuleStart {
     Imported,
 }
 
+/// What one token does to a [`ModuleStart`].
+pub(super) struct ModuleStep {
+    pub(super) next: ModuleStart,
+    /// The statement makes the file a module.
+    pub(super) module: bool,
+    /// The token is in an engine statement's name list.
+    pub(super) listed: bool,
+    /// The token is a name that an engine statement imports.
+    pub(super) imports: bool,
+}
+
 impl ModuleStart {
+    /// Reads `t`, which follows `h0` (`top`: outside any bracket).
+    pub(super) fn step(self, t: &Sig, h0: Option<Sig>, top: bool) -> ModuleStep {
+        let punct = |list: &[&str]| t.kind == T::Punct && list.contains(&t.text);
+        let ident = t.kind == T::Ident;
+        let imports = ident && matches!(self, Self::Dot);
+        let (next, module) = match self {
+            Self::Keyword { export: true } if t.word("let") => (Self::ExportLet, false),
+            Self::Keyword { export } if ident && !(export && DECLARES.contains(&t.text)) => (Self::Name { export }, false),
+            Self::Keyword { .. } if !punct(&["(", ".", "=", ":", ",", ")"]) => (Self::None, top),
+            Self::ExportLet if (ident && !(t.nl && starts_after_let(t.text))) || punct(&["[", "{"]) => (Self::None, top),
+            Self::Name { export: true } | Self::ExportLet if t.is(",") => (Self::ExportNext, false),
+            Self::ExportNext if ident => (Self::Name { export: true }, false),
+            Self::Name { export: false } if t.is(".") => (Self::Dot, false),
+            Self::Name { export: false } => (Self::None, top),
+            Self::Name { export: true } if !t.nl && !punct(&[";", "}"]) => (Self::None, top),
+            Self::Dot if ident || t.is("*") => (Self::Imported, false),
+            Self::Imported if t.is(",") => (Self::Keyword { export: false }, false),
+            Self::Keyword { .. } | Self::Name { export: true } | Self::ExportLet | Self::ExportNext | Self::Dot | Self::Imported | Self::None => {
+                (Self::None, false)
+            }
+        };
+        if !matches!(next, Self::None) {
+            return ModuleStep { next, module, listed: true, imports };
+        }
+        let starts = t.stmt || (top && (h0.is_none() || t.nl || is(h0, ";") || is(h0, "}")));
+        let keyword = ident && matches!(t.text, "import" | "export") && !member_mark(h0) && starts;
+        let next = if keyword { Self::Keyword { export: t.text == "export" } } else { Self::None };
+        ModuleStep { next, module, listed: false, imports: false }
+    }
+
+    /// Whether an engine statement is complete there, so that a line break ends it.
+    pub(super) fn complete(self) -> bool {
+        matches!(self, Self::Name { export: true } | Self::ExportLet | Self::Imported)
+    }
+
     /// Whether a file that ends there is a module.
     pub(super) fn module_at_end(self) -> bool {
         matches!(self, Self::Keyword { .. } | Self::Name { export: false })

@@ -2340,8 +2340,8 @@ alpha channel takes only a spot color, black or white; a process color is refuse
 A colorized image whose link is missing shows the placeholder, and a color set on it replaces its colorize color. A
 process color is refused there when the image is colorized with a spot color, black or white. On the first read, a file
 with black-and-white or gray pixels takes the color. A color file keeps its own colors. A gray file with an alpha channel
-leaves off a process color with a warning. It falls back to black when its white is see-through, and keeps its own look
-when its white is solid. Files with a palette of grays and gray PSDs have pixels
+takes only a spot color, black or white. It leaves off any other color with a warning, and is then black when its white is
+see-through and keeps its own look when its white is solid. Files with a palette of grays and gray PSDs have pixels
 stored in RGB. They keep their own look, with a warning when see-through white, a spot color, or a color other than
 black is left off.
 For `draw_shape` and `draw_path`, omitted paint fields inherit the current [new-art appearance](#new-art).
@@ -26531,9 +26531,9 @@ frame is painted, and a clipping path only when it plots. The art of a symbol in
 as one object. The art under the clipping mask of a group or layer also counts as one object, and the box of the mask
 decides whether it is off the artboard. Such an object off the artboard is named only when something in it has a visible
 fill or stroke, except a placed file, which is always named. A blend with a paint that does not show can still be named,
-and so can a Repeater whose copies take their color from the backdrop. A symbol instance or placed file off every artboard whose art has effects that change its shape is not named when
-other art is plotted, and in a very large document the search for art off every artboard stops early, so the warning
-can be missing. The search of symbol instances with a stain or other changes of their own stops after 100,000 objects
+and so can a Repeater whose copies take their color from the backdrop. A symbol instance, live object or placed file
+whose art has effects that change its shape is off every artboard when none of the art in it that would plot lies on one.
+In a very large document the search for art off every artboard stops early, so the warning can be missing. The search of symbol instances with a stain or other changes of their own stops after 100,000 objects
 of their symbols' art.
 
 Coordinates are plotter units (1016 to the inch, y up) from the artboard's bottom-left corner, or its

@@ -89,8 +89,9 @@ pub(crate) struct Lexer<'s> {
     /// A statement may start here: a `{` here opens a block. A `{` where only an expression may
     /// start opens an object literal.
     stmt: bool,
-    /// The last significant token was `return`, `throw`, `break` or `continue`: a line break here
-    /// ends the statement (ECMA-262 3rd edition, section 7.9.1).
+    /// The last significant token was `return`, `throw`, `break` or `continue`, or completed an
+    /// engine statement ([`Self::restrict`]): a line break here ends the statement (ECMA-262 3rd
+    /// edition, section 7.9.1).
     restricted: bool,
     /// The last significant token was `.`, `..`, `.@` or `::`: a name here is a property's, also when
     /// it is a keyword such as `return`.
@@ -844,9 +845,15 @@ impl<'s> Lexer<'s> {
         false
     }
 
+    /// A line break right after the last token read ends its statement, as one after `return` does:
+    /// the token completes an `export name` or `import engine.name` statement.
+    pub fn restrict(&mut self) {
+        self.restricted = true;
+    }
+
     /// A line break after the last significant token. After the end of an expression a statement
     /// may start (JavaScript ends the statement at the line break when the next token can't go on
-    /// with it), and after `return`, `throw`, `break` and `continue` a new statement starts.
+    /// with it), and where [`Self::restricted`] is set a new statement starts.
     fn line_ended(&mut self) {
         if std::mem::take(&mut self.restricted) {
             self.expr = true;

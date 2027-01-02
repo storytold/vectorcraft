@@ -136,7 +136,7 @@ pub(crate) fn scan<'s>(
     let mut a = Analyzer::new(acc, file, paths, known, declared);
     let mut breaks = LineBreaks::default();
     let mut braced = braced.iter().peekable();
-    for t in lexer.by_ref() {
+    while let Some(t) = lexer.next() {
         while let Some((line, escape)) = braced.next_if(|(line, _)| *line <= t.line) {
             a.acc.problem(report::NEWER_SYNTAX, Some(*line), file, Some(escape));
         }
@@ -146,7 +146,12 @@ pub(crate) fn scan<'s>(
         match breaks.read(&t) {
             Read::Skip => {}
             Read::Directive => a.directive(&t),
-            Read::Token(sig) => a.token(sig),
+            Read::Token(sig) => {
+                a.token(sig);
+                if a.module_candidate.complete() {
+                    lexer.restrict();
+                }
+            }
         }
     }
     for (line, escape) in braced {

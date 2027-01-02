@@ -342,15 +342,18 @@ const MAX_LAB_CELLS: u16 = 64;
 /// with positive sides, and limit `cols` and `rows`.
 ///
 /// With `in_inks`, each color shows in the inks it separates into, as the canvas of a CMYK document
-/// draws art outside opacity masks. Points in different color models mix in inks; points that share a
-/// model mix in it first. Each pixel can have a color of its own, so the inks of RGB colors are read
-/// from a table. Past the edge of the field, the outer cells' inks mix. Lab colors, which the table
-/// does not hold, are separated in cells over `b`, at most [`MAX_LAB_CELLS`] a side, and their inks
-/// smoothed between those ([`smoothed_inks`]).
+/// draws art outside opacity masks. Points in different color models mix in inks, and a color that comes
+/// from points of Gray at 100% alone is plain black; points that share a model mix in it first. Each
+/// pixel can have a color of its own, so the inks of RGB colors are read from a table. Past the edge of
+/// the field, the outer cells' inks mix. Lab colors, which the table does not hold, are separated in
+/// cells over `b`, at most [`MAX_LAB_CELLS`] a side, and their inks smoothed between those
+/// ([`smoothed_inks`]).
 pub fn freeform_pixels(f: &Freeform, b: Rect, scale: f64, area: Rect, (cols, rows): (u16, u16), in_inks: bool) -> Vec<u8> {
     let cells = f.page_grid(b, scale, in_inks);
     let mut points = Cow::Borrowed(f);
+    let mut gray_black = None;
     if in_inks && f.shared_model().is_none() {
+        gray_black = gray_black_points(f).map(|f| f.model_field(spread_scale(b)).padded(b, cells));
         points.to_mut().points.iter_mut().for_each(|p| p.color = p.color.separated());
     }
     let field = points.model_field(spread_scale(b)).padded(b, cells);
@@ -371,7 +374,25 @@ pub fn freeform_pixels(f: &Freeform, b: Rect, scale: f64, area: Rect, (cols, row
     if matches!(field.model(), Some(Model::Gray | Model::Rgb)) {
         return with_ink_table(|| field.ink_grid(area, cols, rows).flat_map(|(c, a)| shown_separation(c).to_rgba8(a)).collect());
     }
-    with_ink_table(|| field.grid(area, cols, rows).flat_map(|(c, a)| shown_in_inks(&c).to_rgba8(a)).collect())
+    let Some(gray_black) = gray_black else {
+        return with_ink_table(|| field.grid(area, cols, rows).flat_map(|(c, a)| shown_in_inks(&c).to_rgba8(a)).collect());
+    };
+    // Black where the other points leave less than half a step of an 8-bit channel.
+    let plain = |share| matches!(share, Color::Gray { k } if k >= 1.0 - 0.5 / 255.0);
+    let cells = field.grid(area, cols, rows).zip(gray_black.grid(area, cols, rows));
+    cells.flat_map(|((c, a), (share, _))| if plain(share) { Color::gray(1.0) } else { c }.to_rgba8(a)).collect()
+}
+
+/// `f` with its points of Gray at 100% in black and its other points in white, whose mix tells what share of
+/// a color comes from those of Gray at 100%. `None` without one.
+fn gray_black_points(f: &Freeform) -> Option<Freeform> {
+    let black = |c: Color| matches!(c, Color::Gray { k } if k >= 1.0);
+    if !f.points.iter().any(|p| black(p.color)) {
+        return None;
+    }
+    let mut f = f.clone();
+    f.points.iter_mut().for_each(|p| p.color = Color::gray(if black(p.color) { 1.0 } else { 0.0 }));
+    Some(f)
 }
 
 /// The straight RGBA pixels, `cols` across and `rows` down over `area`, of an `across` × `down` grid
@@ -944,6 +965,27 @@ mod tests {
         }
         let (got, want) = (middle([gray, blue], true), Color::cmyk(c, m, y, k).to_rgba8(1.0));
         assert!(apart(got, want) <= 3, "two models: {got:?}, not {want:?}");
+    }
+
+    /// A point of Gray at 100% shows as plain black beside a point in another model, and one of black ink
+    /// keeps the color of that ink.
+    #[test]
+    fn a_gray_black_point_beside_another_model_shows_as_plain_black() {
+        let b = Rect::new(0.0, 0.0, 100.0, 100.0);
+        vectorcraft_color::cms::with_active(Arc::new(Cms::default()), || {
+            let ink = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+            let plain = [0, 0, 0, 255];
+            assert_ne!(ink.to_rgba8(1.0), plain, "black ink is lighter than plain black here");
+            for (black, want) in [(Color::gray(1.0), plain), (ink, ink.to_rgba8(1.0))] {
+                // Both points lie on the centers of pixels.
+                let points = [(20.5, black), (79.5, Color::rgb(0.0, 0.0, 1.0))];
+                let points = points.map(|(x, c)| FreeformPoint { spread: 0.0, ..FreeformPoint::new(Point::new(x, 50.5), c) }).to_vec();
+                let pixels = freeform_pixels(&Freeform { points, ..Default::default() }, b, 1.0, b, (100, 100), true);
+                let at = |x: usize| [0, 1, 2, 3].map(|i| pixels[(50 * 100 + x) * 4 + i]);
+                assert_eq!(at(20), want, "{black:?}");
+                assert!(at(79)[2] > 100, "{black:?}: the blue point stays blue: {:?}", at(79));
+            }
+        });
     }
 
     #[test]
