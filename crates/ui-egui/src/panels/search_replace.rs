@@ -501,9 +501,9 @@ pub struct SearchReplaceUi {
     pub replace_shape_id: Option<u64>,
     /// Holds the display name of the captured template object.
     pub replace_shape_label: Option<String>,
-    /// The uid and the revert count of the document the Shape capture came from. An object id names
-    /// that object only there, and only until File > Revert.
-    pub replace_shape_doc: Option<(u64, u64)>,
+    /// The document the Shape capture came from: its uid, and its counts of File > Revert, of history restores and of
+    /// rollbacks outside interactions. An object id names that object only there, and only while the counts stay the same.
+    pub replace_shape_doc: Option<(u64, u64, u64, u64)>,
     /// Tracks the index to use for Find Next.
     pub find_cursor: usize,
     /// Identifies the last match reached by Find Next.
@@ -529,6 +529,10 @@ pub struct SearchReplaceUi {
     cache: Option<MatchCache>,
     /// The uid and the revert count of the document the panel showed last.
     last_doc: Option<(u64, u64)>,
+    /// That document's counts ([`restores`]) when `cache` was checked last.
+    last_restores: Option<(u64, u64, u64, u64)>,
+    /// That document's [`DocState::id_frees`] when `last_found_id` and `selection_roots` were checked last.
+    last_id_frees: u64,
 }
 
 impl Default for SearchReplaceUi {
@@ -559,6 +563,8 @@ impl Default for SearchReplaceUi {
             status: None,
             cache: None,
             last_doc: None,
+            last_restores: None,
+            last_id_frees: 0,
         }
     }
 }
@@ -652,6 +658,39 @@ impl SearchReplaceUi {
     /// Discards the cached search result.
     pub fn invalidate_cache(&mut self) {
         self.cache = None;
+    }
+
+    /// Drops the captured Shape when its id can name another object in `st`, or names none there.
+    fn check_captured_shape(&mut self, st: &DocState) {
+        let Some(id) = self.replace_shape_id else { return };
+        if self.replace_shape_doc != Some(restores(st)) || st.history_document().node(NodeId(id)).is_none() {
+            self.replace_shape_id = None;
+            self.replace_shape_label = None;
+            self.replace_shape_doc = None;
+        }
+    }
+
+    /// Drops the objects of the Selection scope whose ids new objects can have now, and the cached matches after an older
+    /// state of the document came back. When that took the last match of Find Next away or freed its id, Find Next goes
+    /// on with the match that has its place in the list now.
+    fn check_restored_ids(&mut self, st: &DocState) {
+        let restores = Some(restores(st));
+        let restored = self.last_restores != restores;
+        if restored {
+            self.last_restores = restores;
+            self.cache = None;
+        }
+        let frees = std::mem::replace(&mut self.last_id_frees, st.id_frees());
+        let freed = |id: u64| st.id_freed_since(NodeId(id), frees);
+        let gone = |id: &mut u64| freed(*id) || (restored && st.history_document().node(NodeId(*id)).is_none());
+        if self.last_found_id.take_if(gone).is_some() {
+            self.find_cursor = self.find_cursor.saturating_sub(1);
+        }
+        if let Some(roots) = &mut self.selection_roots
+            && frees != st.id_frees()
+        {
+            roots.retain(|id| !freed(*id));
+        }
     }
 
     /// Populates up to 3 core traits (`Type`, `Fill Color`, and `Stroke Color` / `Stroke Weight` / `Font`)
@@ -833,6 +872,12 @@ fn current_selection(st: &DocState) -> SeenSelection {
     (st.selections.wrapping_sub(st.history_restores), st.selection.objects.iter().map(|id| id.0).collect())
 }
 
+/// A document's uid and the counts that advance when an id of one of its objects can come to name another: File > Revert,
+/// history restores and rollbacks. The previews of a drag and a canceled drag free only ids of what the drag made.
+fn restores(st: &DocState) -> (u64, u64, u64, u64) {
+    (st.uid, st.reverts, st.history_restores, st.rollbacks_outside_interactions())
+}
+
 /// Keeps the Selection scope after the panel itself changed the selection.
 fn keep_selection_roots(app: &mut VectorcraftApp) {
     if app.ui.search_replace_panel.scope == ScopeChoice::Selection {
@@ -840,6 +885,8 @@ fn keep_selection_roots(app: &mut VectorcraftApp) {
     }
 }
 
+/// Brings the objects that the panel keeps by id up to date with the active document: the captured Shape, the match that
+/// Find Next reached last and the objects of the Selection scope.
 fn sync_selection_roots(app: &mut VectorcraftApp) {
     let Some(st) = app.session.active() else {
         app.ui.search_replace_panel.selection_roots = None;
@@ -856,11 +903,9 @@ fn sync_selection_roots(app: &mut VectorcraftApp) {
         panel.selection_roots = None;
         panel.seen_selection = None;
         panel.cache = None;
-        // The id of a captured Shape can name a different object now.
-        panel.replace_shape_id = None;
-        panel.replace_shape_label = None;
-        panel.replace_shape_doc = None;
     }
+    panel.check_captured_shape(st);
+    panel.check_restored_ids(st);
     if panel.scope != ScopeChoice::Selection {
         panel.selection_roots = None;
         panel.seen_selection = None;
@@ -1741,7 +1786,7 @@ fn run_replace_all(app: &mut VectorcraftApp, active_artboard: usize) {
 /// Draws the Advanced Search & Replace panel and handles its actions.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     refresh_replace_swatch(app);
-    let Some((doc_uid, doc_reverts, doc_revision)) = app.session.active().map(|st| (st.uid, st.reverts, st.revision)) else {
+    let Some((doc_uid, doc_restores, doc_revision)) = app.session.active().map(|st| (st.uid, restores(st), st.revision)) else {
         super::empty_state(ui, "search", tl!("No document"), tl!("Open a document to search and replace text and art."));
         return;
     };
@@ -1767,10 +1812,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let footer_err = preview_err.or(replace_err);
     let replace_ready = match app.ui.search_replace_panel.replace_field {
         ReplaceField::None => false,
-        ReplaceField::Shape => {
-            let panel = &app.ui.search_replace_panel;
-            panel.replace_shape_id.is_some() && panel.replace_shape_doc == Some((doc_uid, doc_reverts))
-        }
+        // `cached_matches` above drops a capture that no longer holds.
+        ReplaceField::Shape => app.ui.search_replace_panel.replace_shape_id.is_some(),
         _ => true,
     };
     let can_replace = preview.is_ok() && footer_err.is_none() && match_count > 0 && replace_ready;
@@ -1971,7 +2014,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             let panel = &mut app.ui.search_replace_panel;
             panel.replace_shape_id = Some(node.id.0);
             panel.replace_shape_label = Some(label);
-            panel.replace_shape_doc = Some((doc_uid, doc_reverts));
+            panel.replace_shape_doc = Some(doc_restores);
             panel.status = None;
             repaint = true;
         }
@@ -2463,6 +2506,95 @@ mod tests {
         assert_no_captured_shape(&panel);
     }
 
+    /// After an undo that took the captured shape back, the next object that is drawn has its id.
+    #[test]
+    fn captured_shape_is_cleared_when_undo_gives_its_id_to_another_object() {
+        let take_over_the_id = |panel: &crate::tests::panel_harness::Panel| {
+            let mut app = panel.app();
+            let captured = app.ui.search_replace_panel.replace_shape_id;
+            app.run("edit.undo", json!({})).unwrap();
+            let drawn = app.session.execute("shape.ellipse", &json!({"x": 200, "y": 100, "width": 40, "height": 40})).unwrap();
+            assert!(captured.is_some());
+            assert_eq!(drawn["id"].as_u64(), captured, "the new object has the id of the captured one");
+        };
+
+        let mut panel = panel_with_a_captured_shape();
+        take_over_the_id(&panel);
+        (0..2).for_each(|_| panel.frame());
+        assert_no_captured_shape(&panel);
+        assert!(panel.shows("No shape captured"), "{:?}", panel.names());
+
+        // Replace All checks the capture itself, also when the panel was not drawn since.
+        let panel = panel_with_a_captured_shape();
+        take_over_the_id(&panel);
+        let before = panel.app().session.doc().unwrap().doc.clone();
+        run_replace_all(&mut panel.app(), 0);
+        let app = panel.app();
+        assert_eq!(app.ui.search_replace_panel.status, Some((Tone::Bad, tl!("Capture a shape from the selection first").to_string())));
+        assert!(Arc::ptr_eq(&app.session.doc().unwrap().doc, &before), "nothing is replaced");
+    }
+
+    #[test]
+    fn captured_shape_is_cleared_when_it_is_gone() {
+        for command in ["edit.undo", "edit.clear"] {
+            let mut panel = panel_with_a_captured_shape();
+            panel.app().session.execute(command, &json!({})).unwrap();
+            (0..2).for_each(|_| panel.frame());
+            assert!(panel.shows("No shape captured"), "{command}: {:?}", panel.names());
+            assert_no_captured_shape(&panel);
+        }
+    }
+
+    /// An edit keeps the ids of the objects, so the capture holds while the edit is previewed and after it.
+    #[test]
+    fn captured_shape_is_kept_through_an_edit() {
+        let mut panel = panel_with_a_captured_shape();
+        let captured = panel.app().ui.search_replace_panel.replace_shape_id;
+        assert!(captured.is_some());
+        {
+            let mut app = panel.app();
+            app.session.begin_interaction("Opacity").unwrap();
+            app.session.preview("object.setProps", &json!({"opacity": 40})).unwrap();
+        }
+        panel.frame();
+        assert_eq!(panel.app().ui.search_replace_panel.replace_shape_id, captured, "previewed");
+        panel.app().session.commit_interaction().unwrap();
+        (0..2).for_each(|_| panel.frame());
+        assert_eq!(panel.app().ui.search_replace_panel.replace_shape_id, captured, "committed");
+        assert!(panel.enabled("Replace All"));
+        run_replace_all(&mut panel.app(), 0);
+        assert_eq!(panel.app().ui.search_replace_panel.status, Some((Tone::Neutral, "1 matched · 1 updated".into())));
+    }
+
+    /// Each preview of a copying drag frees the id of the copy before it, and never that of the captured shape.
+    #[test]
+    fn captured_shape_is_kept_through_a_copying_drag() {
+        for commit in [true, false] {
+            let mut panel = panel_with_a_captured_shape();
+            let captured = panel.app().ui.search_replace_panel.replace_shape_id;
+            assert!(captured.is_some());
+            let rollbacks = panel.app().session.doc().unwrap().rollbacks;
+            panel.app().session.begin_interaction("Copy").unwrap();
+            for dx in [10, 20] {
+                panel.app().session.preview("object.move", &json!({"dx": dx, "dy": 0, "copy": true})).unwrap();
+                panel.frame();
+                assert_eq!(panel.app().ui.search_replace_panel.replace_shape_id, captured, "commit {commit}, dx {dx}");
+            }
+            {
+                let mut app = panel.app();
+                if commit {
+                    app.session.commit_interaction().unwrap();
+                } else {
+                    app.session.cancel_interaction().unwrap();
+                }
+                assert!(app.session.doc().unwrap().rollbacks > rollbacks, "a preview was taken back");
+            }
+            (0..2).for_each(|_| panel.frame());
+            assert_eq!(panel.app().ui.search_replace_panel.replace_shape_id, captured, "commit {commit}");
+            assert!(panel.enabled("Replace All"));
+        }
+    }
+
     /// An object that gives no type, fill or stroke condition gives its opacity as it is stored.
     #[test]
     fn from_selection_keeps_fractional_opacity_exact() {
@@ -2573,6 +2705,95 @@ mod tests {
         assert_eq!(panel.app().session.doc().unwrap().selection.objects, vec![r1]);
         run_replace_all(&mut panel.app(), 0);
         assert_eq!(panel.app().ui.search_replace_panel.status, Some((Tone::Neutral, "2 matched · 2 updated".into())));
+    }
+
+    /// A new object can have the id of one that an undo took out of the scope.
+    #[test]
+    fn undo_takes_objects_that_are_gone_out_of_the_scope() {
+        // Whether another object takes the id before the panel is drawn again.
+        for id_taken in [false, true] {
+            let (mut panel, [r1, _]) = panel_over_two_selected_strokes();
+            let draw = |panel: &crate::tests::panel_harness::Panel, select: bool| {
+                let params = json!({"x": 130, "y": 10, "width": 40, "height": 40, "select": select});
+                NodeId(panel.app().session.execute("shape.rectangle", &params).unwrap()["id"].as_u64().unwrap())
+            };
+            panel.app().session.select(|_, sel| sel.set([r1])).unwrap();
+            let drawn = draw(&panel, true);
+            panel.app().session.select(|_, sel| sel.set([r1, drawn])).unwrap();
+            panel.frame();
+            run_find_next(&mut panel.app(), 0);
+            {
+                let app = panel.app();
+                let state = &app.ui.search_replace_panel;
+                assert_eq!((&state.selection_roots, state.last_found_id), (&Some(vec![r1.0, drawn.0]), Some(r1.0)));
+            }
+
+            panel.app().run("edit.undo", json!({})).unwrap();
+            if id_taken {
+                assert_eq!(draw(&panel, false), drawn, "the new object has the id of the one that is gone");
+            }
+            panel.frame();
+            let app = panel.app();
+            assert_eq!(app.session.doc().unwrap().selection.objects, vec![r1], "the selection is the one Find Next made");
+            let state = &app.ui.search_replace_panel;
+            assert_eq!((&state.selection_roots, state.last_found_id), (&Some(vec![r1.0]), Some(r1.0)), "id taken: {id_taken}");
+        }
+    }
+
+    /// The undo puts another match before the one that Find Next reached.
+    #[test]
+    fn find_next_goes_on_after_its_last_match_when_an_undo_adds_a_match_before_it() {
+        let (mut panel, [r1, r2]) = panel_over_two_selected_strokes();
+        let r3 = {
+            let mut app = panel.app();
+            app.ui.search_replace_panel.scope = ScopeChoice::Document;
+            let drawn = app.session.execute("shape.rectangle", &json!({"x": 130, "y": 10, "width": 40, "height": 40})).unwrap();
+            let r3 = NodeId(drawn["id"].as_u64().unwrap());
+            app.session.execute("paint.setStroke", &json!({"ids": [r3.0], "color": "#000000"})).unwrap();
+            app.session.execute("stroke.set", &json!({"ids": [r3.0], "weight": 2.0})).unwrap();
+            app.session.execute("stroke.set", &json!({"ids": [r1.0], "weight": 3.0})).unwrap();
+            r3
+        };
+        panel.frame();
+        run_find_next(&mut panel.app(), 0);
+        assert_eq!(panel.app().session.doc().unwrap().selection.objects, vec![r2]);
+
+        panel.app().run("edit.undo", json!({})).unwrap();
+        panel.frame();
+        run_find_next(&mut panel.app(), 0);
+        let app = panel.app();
+        assert_eq!(app.ui.search_replace_panel.status, Some((Tone::Neutral, "Match 3 of 3".into())));
+        assert_eq!(app.session.doc().unwrap().selection.objects, vec![r3]);
+    }
+
+    /// The match after the removed one is next, and none is passed over.
+    #[test]
+    fn find_next_keeps_its_position_when_redo_removes_its_last_match() {
+        use crate::tests::panel_harness::Panel;
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        for y in [40, 80, 120, 160] {
+            s.execute("text.create", &json!({"x": 20, "y": y, "text": "needle"})).unwrap();
+        }
+        let mut panel = Panel::showing(VectorcraftApp::new(s, Default::default()), show);
+        let (removed, expected) = {
+            let mut app = panel.app();
+            app.ui.search_replace_panel.conditions[0].text = "needle".into();
+            let matches = cached_matches(&mut app, 0).unwrap();
+            let &[_, second, third, _] = matches.as_ref() else { panic!("expected four matches") };
+            app.run("edit.clear", json!({"ids": [second]})).unwrap();
+            app.run("edit.undo", json!({})).unwrap();
+            (NodeId(second), NodeId(third))
+        };
+        run_find_next(&mut panel.app(), 0);
+        run_find_next(&mut panel.app(), 0);
+        assert_eq!(panel.app().session.doc().unwrap().selection.objects, vec![removed]);
+
+        panel.app().run("edit.redo", json!({})).unwrap();
+        panel.frame();
+        run_find_next(&mut panel.app(), 0);
+        assert_eq!(panel.app().session.doc().unwrap().selection.objects, vec![expected]);
     }
 
     #[test]
