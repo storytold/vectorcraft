@@ -186,8 +186,8 @@ pub(crate) fn plain_image(n: &Node, im: &vectorcraft_doc::ImageObject, region: O
 /// `around` is a clip that the paint is clipped by besides. Where it ends at the frame too, at most
 /// half a point or half a pixel of the output past it, the region isn't cut: two edges in one place would
 /// smooth the image's edge twice. Less than a point from the two ends of the region's side, `around`
-/// may go on. What the region has farther out than that must lie outside `around` everywhere, its
-/// separate parts included. The pieces of a mesh-warped image in a file have such a
+/// may go on. The box of what the region has farther out than that must lie outside `around` everywhere,
+/// its separate parts included. The pieces of a mesh-warped image in a file have such a
 /// clip around them, the outline of the whole image ([`crate::joined_warp_pieces`]), where a piece's
 /// neighbors show beside it.
 pub(crate) fn image_clip_area<'a>(
