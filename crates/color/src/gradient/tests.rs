@@ -34,6 +34,24 @@ fn hard_padding_keeps_stop_geometry_and_outer_ink() {
     }
 }
 
+/// The jump at the end of a radial gradient stays at the radius that the gradient is drawn with, also when
+/// its vector is shorter.
+#[test]
+fn hard_padding_keeps_the_jump_at_the_drawn_radius() {
+    let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let (white, black) = (GradientStop::new(1.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK));
+    let stops = vec![GradientStop::new(0.0, Color::WHITE), white, black];
+    for (length, radius) in [(0.0, 1e-6), (1e-7, 1e-6), (1e-6, 1e-6), (40.0, 40.0)] {
+        let geom = GradientGeom { start: Point::ZERO, end: Point::new(0.0, length), aspect: 1.0, focal: None };
+        let paint = GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient::new(GradientKind::Radial, stops.clone())) };
+        let padded = paint.with_hard_padding(bounds, 0.01).unwrap();
+        let offsets: Vec<f32> = padded.gradient.stops.iter().map(|s| s.offset).collect();
+        assert_eq!((offsets.len(), offsets[1], offsets[3]), (4, offsets[2], 1.0), "{length}: {offsets:?}");
+        let jump = f64::from(offsets[1]) * padded.resolve(bounds).drawn_radius();
+        assert!((jump / radius - 1.0).abs() < 1e-6, "{length}: {jump}, expected {radius}");
+    }
+}
+
 /// An end color over an interval narrower than a cell of a lookup table gets a cell of its own, with
 /// the jump where it was. An exported shading already holds it, and a wider interval needs none.
 #[test]

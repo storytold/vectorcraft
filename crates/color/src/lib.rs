@@ -679,8 +679,9 @@ impl Paint {
         self.map_links_mixing(f, &|_| None)
     }
     /// [`Self::map_links`], after which each gradient stop that is still linked and has process plates takes the color
-    /// `mix` gives for it, or the color it had before `f` when `mix` gives none. `mix` gets the stop as `f` left it, and
-    /// may take its plates off. Returns whether anything changed.
+    /// `mix` gives for it. When `mix` gives none, a stop whose plates print takes the color it had before `f`, and one
+    /// whose plates are all empty keeps the color `f` gave it. `mix` gets the stop as `f` left it, and may take its
+    /// plates off. Returns whether anything changed.
     pub fn map_links_mixing(
         &mut self,
         f: &mut dyn FnMut(&mut Color, &mut Option<String>, &mut f32) -> bool,
@@ -693,9 +694,9 @@ impl Paint {
         if let (Paint::Gradient(g), Paint::Gradient(was)) = (&mut *self, &before) {
             for (s, was) in g.gradient.stops.iter_mut().zip(&was.gradient.stops).filter(|(s, _)| s.plates.is_some()) {
                 match mix(s) {
-                    None => (s.color, s.tints) = (was.color, was.tints),
+                    None if gradient::prints_plates(was) => (s.color, s.tints) = (was.color, was.tints),
                     Some(color) if color != s.color => (s.color, s.tints) = (color, None),
-                    Some(_) => {}
+                    None | Some(_) => {}
                 }
             }
         }
@@ -1185,7 +1186,8 @@ mod tests {
     fn a_linked_stop_with_process_plates_takes_the_color_of_its_mix() {
         let (mix, shown) = (Color::cmyk(0.3, 0.4, 0.0, 0.0), Color::cmyk(0.0, 0.8, 0.0, 0.0));
         let linked = |plates| GradientStop { swatch: Some("Ink".into()), tint: 0.4, plates, ..GradientStop::new(0.0, mix) };
-        let stops = vec![linked(Some([0.3, 0.0, 0.0, 0.0])), linked(None)];
+        // Plates without any ink print nothing, so the last stop is a tint of the ink alone.
+        let stops = vec![linked(Some([0.3, 0.0, 0.0, 0.0])), linked(None), linked(Some([0.0; 4]))];
         let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
         let recolor = &mut |c: &mut Color, _: &mut Option<String>, _: &mut f32| std::mem::replace(c, shown) != shown;
         let colors = |p: &Paint| match p {
@@ -1194,16 +1196,16 @@ mod tests {
         };
         let mut kept = paint.clone();
         assert!(kept.map_links_keeping_mixes(recolor));
-        assert_eq!(colors(&kept), [mix, shown]);
+        assert_eq!(colors(&kept), [mix, shown, shown]);
         assert!(!kept.map_links_keeping_mixes(recolor), "nothing is left to change");
         let new = Color::cmyk(0.3, 0.8, 0.0, 0.0);
         let mut mixed = paint.clone();
         assert!(mixed.map_links_mixing(recolor, &|_| Some(new)));
-        assert_eq!(colors(&mixed), [new, shown]);
+        assert_eq!(colors(&mixed), [new, shown, new]);
         // An unlinked stop has no mix: it keeps the color `f` leaves it.
         let mut unlinked = paint;
         assert!(unlinked.map_links_mixing(&mut |_, l, _| l.take().is_some(), &|_| Some(new)));
-        assert_eq!(colors(&unlinked), [mix, mix]);
+        assert_eq!(colors(&unlinked), [mix; 3]);
     }
 
     #[test]

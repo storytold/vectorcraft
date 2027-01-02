@@ -5775,6 +5775,38 @@ fn a_placed_files_scatter_copies_and_random_reach_are_those_of_its_file() {
     let path = line(0.0, 0.0, 100.0, 0.0);
     assert!(near(reach(&path, &stroke(1.0)), 7.0, 1e-9));
     assert!(near(reach(&(longer * &path), &moved(longer)), 28.0, 1e-6));
+
+    // The copies of a scatter brush take the size of the placement, and the effects of its art keep theirs.
+    let mut turned = scatter_brush(100.0);
+    let BrushKind::Scatter(s) = &mut turned.kind else { panic!("scatter brush") };
+    s.rotation = (-180.0, 180.0);
+    let copy = 5.0_f64.hypot(2.0);
+    let effect = 30.0_f64.hypot(30.0);
+    let with_effect = |art: &Node| art.visual_bounds().map(|b| b.inflate(30.0, 30.0));
+    for scale in [0.1, 1.0, 10.0] {
+        let placed = Affine::scale(scale);
+        let got = random_reach(&turned, &(placed * &path), &moved(placed), with_effect).unwrap();
+        assert!(near(got, copy * scale + effect, 1e-6), "{scale}: {got}");
+    }
+}
+
+/// A coordinate next to the middle between two steps of the random values takes the same step in the document
+/// and in a placed file, whose placement leaves the coordinate as it is.
+#[test]
+fn a_reflected_placement_keeps_the_random_values_of_a_path_on_its_axis() {
+    let doc = Document::new(300.0, 100.0);
+    let mut nib = calli(0.0, 100.0, 40.0);
+    let BrushKind::Calligraphic(c) = &mut nib.kind else { panic!("calligraphic brush") };
+    c.variation = [0.0, 0.0, 20.0];
+    let half_step = 1.0 / 128.0_f64;
+    let flip = Affine::scale_non_uniform(1.0, -1.0);
+    let placed = StrokeLayer { brush_placement: Some("a file".into()), brush_space: Some(Box::new(flip)), ..stroke(1.0) };
+    for x in [half_step.next_down(), half_step, half_step.next_up()] {
+        let path = line(x, 0.0, 100.0, 0.0);
+        let height = |path: &BezPath, s: &StrokeLayer| bounds(&stroke_pieces(&doc, &nib, path, s)).height();
+        let (own, flipped) = (height(&path, &stroke(1.0)), height(&(flip * &path), &placed));
+        assert!(near(own, flipped, 1e-9), "{x}: {own} in the document, {flipped} placed");
+    }
 }
 
 /// [`draw_count`] never counts fewer anchors than a Calligraphic brush draws, and says so before
@@ -7247,6 +7279,25 @@ fn random_reach_holds_a_nib_that_a_width_profile_widens() {
     }
 }
 
+/// A nib has a least size of its own, which a width profile makes smaller still. The reach holds it.
+#[test]
+fn random_reach_holds_the_smallest_nib() {
+    let doc = Document::new(300.0, 100.0);
+    let mut nib = calli(0.0, 100.0, Calligraphic::MIN_NIB_SIZE);
+    let BrushKind::Calligraphic(c) = &mut nib.kind else { panic!("calligraphic brush") };
+    c.variation = [90.0, 0.0, 0.0];
+    let path = line(0.0, 0.0, 100.0, 0.0);
+    for side in [0.1, 1.0] {
+        let mut s = stroke(0.001);
+        s.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, side, side), (1.0, side, side)] });
+        s.brush_uses_width_profile = true;
+        let reach = random_reach(&nib, &path, &s, Node::visual_bounds).unwrap();
+        let b = bounds(&stroke_pieces(&doc, &nib, &path, &s));
+        let past = b.y1.max(-b.y0);
+        assert!(past > 0.0 && near(past / reach, 1.0, 1e-6), "sides of {side}: {past}, expected {reach}");
+    }
+}
+
 /// Wherever a path lies, and so whatever random values its stroke draws, the brush art stays within
 /// `random_reach` of the path. Brushes without random values have none.
 #[test]
@@ -7325,6 +7376,29 @@ fn contours_drawn_one_by_one_share_the_limit_on_anchors() {
         // Room for one more piece.
         assert_eq!(draw(1_999_999), ([1, 0], true), "{}", brush.name);
         assert_eq!(with_placement_scale(8.0, || draw(1_999_999)), ([1, 0], true), "{}, enlarged", brush.name);
+    }
+}
+
+/// The contours of a path are all refined for an enlarged placement, or none is when the refined outline of
+/// the whole path does not fit.
+#[test]
+fn contours_drawn_one_by_one_are_refined_together() {
+    let doc = Document::new(300.0, 100.0);
+    let contours = [line(0.0, 10.0, 100.0, 10.0), line(150.0, 40.0, 250.0, 60.0)];
+    let mut whole = BezPath::new();
+    whole.extend(contours.iter().flatten());
+    for brush in [calli(0.0, 50.0, 12.0), Brush { name: "b".into(), kind: BrushKind::Bristle(Bristle::default()) }] {
+        let draw = |made: usize, scale: f64| {
+            let mut values = ContourValues { anchors: made, ..Default::default() };
+            with_placement_scale(scale, || {
+                contours.each_ref().map(|contour| anchors(&contour_pieces(&doc, &brush, &whole, contour, &stroke(1.0), &mut values)))
+            })
+        };
+        let (stored, refined) = (draw(0, 1.0), draw(0, 8.0));
+        assert!(stored[0] < refined[0] && stored[1] < refined[1], "{}: {stored:?}, {refined:?}", brush.name);
+        let full = 2_000_000 - refined[0] - refined[1];
+        assert_eq!(draw(full, 8.0), refined, "{}: room for both", brush.name);
+        assert_eq!(draw(full + 1, 8.0), stored, "{}: room for the first alone", brush.name);
     }
 }
 

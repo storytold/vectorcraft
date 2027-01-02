@@ -36,7 +36,10 @@ pub fn premultiplied_stops(stops: &[ExpandedStop], most: usize) -> Premultiplied
     let mut tolerance = PERCEPTUAL_TOLERANCE;
     let mut limited = false;
     let added = loop {
-        let added: usize = spans.iter().map(|&(_, s)| pieces(s, tolerance) - 1).sum();
+        let mut added = 0;
+        for (&(left, stray), next) in spans.iter().zip(stops.iter().skip(1)) {
+            between((left, next.0), stray, tolerance, |_| added += 1);
+        }
         if added == 0 || stops.len().saturating_add(added) <= most {
             break added;
         }
@@ -52,23 +55,46 @@ pub fn premultiplied_stops(stops: &[ExpandedStop], most: usize) -> Premultiplied
         let (Some(&next), Some(&(t0, stray))) = (stops.get(i + 1), spans.get(i)) else { continue };
         let ((_, c0, o0), (t1, c1, o1)) = (stop, next);
         let (o0, o1) = (o0.clamp(0.0, 1.0), o1.clamp(0.0, 1.0));
-        let n = pieces(stray, tolerance);
-        let mut last = t0;
-        for k in 1..n {
-            let t = t0 + (t1 - t0) * (k as f32 / n as f32);
-            // Offsets this close together leave no room for a stop in between.
-            if t > last && t < t1 {
-                // The mix at the offset as it was rounded.
-                let v = (t - t0) / (t1 - t0);
-                // Lab keeps the display mix outside the working RGB gamut.
-                let color = Color::from_display_rgb_in(c0.lerp_display(&c1, v), cms::Model::Lab);
-                out.push((t, color, o0 + (o1 - o0) * v));
-                last = t;
-            }
-        }
+        between((t0, t1), stray, tolerance, |t| {
+            // The mix at the offset as it was rounded.
+            let v = (t - t0) / (t1 - t0);
+            // Lab keeps the display mix outside the working RGB gamut.
+            let color = Color::from_display_rgb_in(c0.lerp_display(&c1, v), cms::Model::Lab);
+            out.push((t, color, o0 + (o1 - o0) * v));
+        });
     }
-    let stops = if out.len() == stops.len() { Cow::Borrowed(stops) } else { Cow::Owned(out) };
-    PremultipliedStops { stops, limited }
+    PremultipliedStops { stops: Cow::Owned(out), limited }
+}
+
+/// Give `add` the offsets between `t0` and `t1`, in ascending order, that cut a mix that strays by `stray`
+/// into parts that stray by at most `tolerance`: even ones, each rounded to an `f32`, and the middle of a
+/// part that the rounding leaves too wide. Two neighboring `f32` have no offset between them, so a span of
+/// fewer steps than parts gets each of its steps once.
+fn between((t0, t1): (f32, f32), stray: f32, tolerance: f32, mut add: impl FnMut(f32)) {
+    /// How much (as a share) a part may pass the tolerance, for the rounding of its own ends.
+    const ROUNDING: f64 = 1e-3;
+    let n = pieces(stray, tolerance);
+    let (from, span) = (f64::from(t0), f64::from(t1) - f64::from(t0));
+    let strays = |a: f32, b: f32| {
+        let share = (f64::from(b) - f64::from(a)) / span;
+        f64::from(stray) * share * share > f64::from(tolerance) * (1.0 + ROUNDING)
+    };
+    let mut last = t0;
+    for k in 1..=n {
+        let end = k == n;
+        let t = if end { t1 } else { (from + span * k as f64 / n as f64) as f32 };
+        if t <= last || (!end && t >= t1) {
+            continue;
+        }
+        let middle = ((f64::from(last) + f64::from(t)) / 2.0) as f32;
+        if last < middle && middle < t && strays(last, t) {
+            add(middle);
+        }
+        if !end {
+            add(t);
+        }
+        last = t;
+    }
 }
 
 /// How far (display RGB, 0..1) the premultiplied mix between two stops strays from the separate one
@@ -145,6 +171,42 @@ mod tests {
         for list in [&stops[..], &[]] {
             assert_eq!(premultiplied_stops(list, 1000), PremultipliedStops { stops: Cow::Borrowed(list), limited: false });
         }
+    }
+
+    /// Between stops a few `f32` steps apart, the parts that rounding leaves too wide are cut once more, so no
+    /// two neighbors with a step between them stray farther than the others.
+    #[test]
+    fn added_stops_hold_the_tolerance_at_their_rounded_offsets() {
+        let step = f32::EPSILON / 2.0;
+        // The offsets from 0.5 in steps, and the stops a span of that many steps gets: at most a 13th apart.
+        for (steps, want) in [(1u16, 0), (2, 1), (5, 4), (20, 19), (26, 12)] {
+            let ends = [(0.5, Color::BLACK, 1.0), (0.5 + f32::from(steps) * step, Color::WHITE, 0.0)];
+            let PremultipliedStops { stops, limited } = premultiplied_stops(&ends, 1000);
+            assert_eq!((stops.len() - 2, limited), (want, false), "{steps} steps");
+            for w in stops.windows(2) {
+                let apart = (w[1].0 - w[0].0) / step;
+                let stray = 0.25 * (apart / f32::from(steps)).powi(2);
+                assert!(apart > 0.5, "{steps} steps: {stops:?}");
+                assert!(apart < 1.5 || stray <= PERCEPTUAL_TOLERANCE * 1.01, "{steps} steps: {apart} apart");
+            }
+        }
+    }
+
+    /// Stops with no `f32` between them take nothing from the limit, so the span that has room for stops gets
+    /// all it needs.
+    #[test]
+    fn neighboring_offsets_do_not_count_toward_the_limit() {
+        let step = f32::EPSILON / 2.0;
+        let mut stops: Vec<ExpandedStop> = (0..2000u16)
+            .map(|i| {
+                let (color, opacity) = if i.is_multiple_of(2) { (Color::BLACK, 1.0) } else { (Color::WHITE, 0.0) };
+                (0.5 + f32::from(i) * step, color, opacity)
+            })
+            .collect();
+        stops.push((1.0, Color::BLACK, 1.0));
+        let got = premultiplied_stops(&stops, 16_384);
+        assert_eq!((got.stops.len(), got.limited), (2013, false));
+        assert_eq!(got.stops[..2000], stops[..2000]);
     }
 
     /// Added stops follow CSS's adjusted offsets and keep the original stops intact.

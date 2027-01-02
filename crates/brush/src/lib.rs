@@ -2317,13 +2317,14 @@ pub fn drawing_pieces_with_budget(
     stroke_pieces_at(doc, brush, path, source.as_ref().unwrap_or(stroke), plate, (origin, source_path, None), (budget, &mut warp::Room::All))
 }
 
-/// The random values that a stroke's brush art takes and the anchors it has so far, carried from one
-/// contour of its path to the next ([`contour_pieces`]).
+/// The random values that a stroke's brush art takes, the scale its outlines are refined for and the
+/// anchors it has so far, carried from one contour of its path to the next ([`contour_pieces`]).
 #[derive(Default)]
 pub struct ContourValues {
     seed: Option<u64>,
     rng: Option<track::Rng>,
     anchors: usize,
+    scale: Option<f64>,
 }
 
 /// [`stroke_pieces`] of `contour`, a contour of `path`, where they lie when the brush draws `path`
@@ -2564,16 +2565,29 @@ fn random_reach_measured(
     left: Option<&mut usize>,
     art_box: impl FnOnce(&Node) -> Option<Rect>,
 ) -> Option<f64> {
+    random_reach_parts(brush, bp, stroke, doc, left, art_box).map(|(outlines, effects)| outlines + effects)
+}
+
+/// [`random_reach`] as how far the outlines of the brush art reach and how far effects reach past them. A
+/// placement scales the outlines and keeps the distances of the effects.
+fn random_reach_parts(
+    brush: &Brush,
+    bp: &BezPath,
+    stroke: &StrokeLayer,
+    doc: Option<&Document>,
+    left: Option<&mut usize>,
+    art_box: impl FnOnce(&Node) -> Option<Rect>,
+) -> Option<(f64, f64)> {
     if let Some((stroke, placed)) = file_stroke(stroke) {
-        let reach = random_reach_measured(brush, &(placed.inverse() * bp), &stroke, doc, left, art_box)?;
-        return Some(reach * vectorcraft_doc::image_quad::max_stretch(placed));
+        let (outlines, effects) = random_reach_parts(brush, &(placed.inverse() * bp), &stroke, doc, left, art_box)?;
+        return Some((outlines * vectorcraft_doc::image_quad::max_stretch(placed), effects));
     }
     let brush = with_stroke_settings(brush, stroke);
     let w = stroke_weight(stroke);
     let drawn = || !track::tracks(bp, tolerance(w)).is_empty();
     match &brush.kind {
-        BrushKind::Calligraphic(c) => calli::random_reach(c, w, stroke).filter(|_| drawn()),
-        BrushKind::Bristle(b) => drawn().then(|| calli::bristle_reach(b, w, stroke)),
+        BrushKind::Calligraphic(c) => calli::random_reach(c, w, stroke).filter(|_| drawn()).map(|reach| (reach, 0.0)),
+        BrushKind::Bristle(b) => drawn().then(|| (calli::bristle_reach(b, w, stroke), 0.0)),
         BrushKind::Scatter(s) => warp::random_reach(s, bp, w, stroke, doc, left, art_box),
         BrushKind::Art(_) | BrushKind::Pattern(_) => None,
     }
@@ -2624,22 +2638,6 @@ fn path_in_file<'a>(stroke: &StrokeLayer, path: &'a BezPath) -> std::borrow::Cow
     file_stroke(stroke).map_or(std::borrow::Cow::Borrowed(path), |(_, placed)| std::borrow::Cow::Owned(placed.inverse() * path))
 }
 
-/// `path`, transformed back into its file, without the rounding of the transforms: each coordinate at
-/// the nearest multiple of 2⁻³² pt. The random values start from the coordinates in steps of 1/64 pt,
-/// and a coordinate halfway between two steps takes the same one as in the file.
-fn settled(path: &BezPath) -> BezPath {
-    const STEPS: f64 = 4_294_967_296.0;
-    let at = |p: craft_geom::Point| craft_geom::Point::new((p.x * STEPS).round() / STEPS, (p.y * STEPS).round() / STEPS);
-    let settle = |el: &kurbo::PathEl| match *el {
-        kurbo::PathEl::MoveTo(p) => kurbo::PathEl::MoveTo(at(p)),
-        kurbo::PathEl::LineTo(p) => kurbo::PathEl::LineTo(at(p)),
-        kurbo::PathEl::QuadTo(a, p) => kurbo::PathEl::QuadTo(at(a), at(p)),
-        kurbo::PathEl::CurveTo(a, b, p) => kurbo::PathEl::CurveTo(at(a), at(b), at(p)),
-        kurbo::PathEl::ClosePath => kurbo::PathEl::ClosePath,
-    };
-    path.elements().iter().map(settle).collect()
-}
-
 /// [`pieces_along`] of a stroke as its placed file has it, transformed to where the file is placed
 /// ([`file_stroke`]). A source path is in the coordinates that `origin` moves the path from.
 fn stroke_pieces_at(
@@ -2659,7 +2657,6 @@ fn stroke_pieces_at(
     let back = placed.inverse();
     let own = back * bp;
     let source = source_path.map_or_else(|| own.clone(), |source| back * Affine::translate(-origin) * source);
-    let source = settled(&source);
     let geometry = (craft_geom::Vec2::ZERO, Some(&source), values);
     let (budget, room) = work;
     // Effects use the placed size. Ink conversion still happens in file coordinates.
@@ -2712,19 +2709,27 @@ fn pieces_along(
     let brush = brush.as_ref();
     let name = brush.name.as_str();
     let salt = seed_name(owner, name);
+    // The path that `bp` is one of several contours of.
+    let whole = source_path.filter(|whole| values.is_some() && whole.elements().len() != bp.elements().len());
     let mut own = ContourValues::default();
-    let ContourValues { seed, rng, anchors } = values.unwrap_or(&mut own);
+    let ContourValues { seed, rng, anchors, scale } = values.unwrap_or(&mut own);
     let mut stroke_seed = || {
         *seed.get_or_insert_with(|| match source_path {
             Some(source) => track::seed_of(source, salt, craft_geom::Vec2::ZERO),
             None => track::seed_of(bp, salt, origin),
         })
     };
+    // All contours are refined or none is, as in the whole path.
+    let scale = *scale.get_or_insert_with(|| {
+        let asked = PLACEMENT_SCALE.get();
+        let too_large = |whole: &BezPath| !calli::fits_refined(&brush.kind, whole, w, stroke, stroke_seed(), asked, *anchors);
+        if asked > 1.0 && whole.is_some_and(too_large) { 1.0 } else { asked }
+    });
     let mut out = match &brush.kind {
-        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, stroke_seed(), PLACEMENT_SCALE.get(), anchors),
+        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, stroke_seed(), scale, anchors),
         BrushKind::Bristle(b) => {
             let rng = rng.get_or_insert_with(|| track::Rng::new(stroke_seed()));
-            calli::bristle(b, bp, w, stroke, rng, PLACEMENT_SCALE.get(), anchors)
+            calli::bristle(b, bp, w, stroke, rng, scale, anchors)
         }
         BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin, anchors, room),
         BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, rng.get_or_insert_with(|| track::Rng::new(stroke_seed())), anchors, room),
