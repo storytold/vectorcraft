@@ -206,6 +206,16 @@ const ROWS: &[Row] = &[
                 function: "held_art_over",
                 why: "the copy is searched for effects and is not written",
             },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/export.rs",
+                function: "with_placed_as_groups",
+                why: "the copy is searched for effects and is not written",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/export.rs",
+                function: "without_own_brush_art",
+                why: "the copy is searched for placed files and is not written",
+            },
             Keep { file: "crates/engine/src/cmd/fileio/importer.rs", function: "build", why: "it fills a new document with the objects it reads" },
             Keep { file: "crates/engine/src/cmd/fileio/legacy_ai.rs", function: "flattened", why: "the copy is drawn into an image" },
             Keep {
