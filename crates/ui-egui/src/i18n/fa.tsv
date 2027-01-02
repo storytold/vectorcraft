@@ -2332,7 +2332,6 @@ file-filter	Export presets	پیش‌تنظیم‌های برون‌بری
 	Exported {path}	برون‌بری‌شده {path}
 @msg	Exported {path}	{path} برون‌بری شد
 	Exported {what}	{what} برون‌بری شد
-@msg	Exported {what}	{what} برون‌بری شد
 @msgplural	Exported {what} with {n} note: {first}|Exported {what} with {n} notes: {first}	{what} با {n} یادداشت برون‌بری شد: {first}|{what} با {n} یادداشت برون‌بری شد: {first}
 @msg	Exporting {_1}	در حال برون‌بری {_1}
 	Exporting {}	در حال برون‌بری {}
@@ -5772,11 +5771,9 @@ swatch	Sand	شنی
 @msg	Saved to User Defined: {_1}	در «تعریف‌شده توسط کاربر» ذخیره شد: {_1}
 	Saved to User Defined: {}	در «تعریف‌شده توسط کاربر» ذخیره شد: {}
 @msg	Saved {_1}	{_1} ذخیره شد
-@msg	Saved {name}	{name} ذخیره شد
 	Saved {n} files beside {path}	{n} فایل کنار {path} ذخیره شد
 @msg	Saved {n} files beside {path}	{n} فایل کنار {path} ذخیره شد
 	Saved {path}	{path} ذخیره شد
-@msg	Saved {path}	{path} ذخیره شد
 @msgplural	Saved {path} with {n} note: {first}|Saved {path} with {n} notes: {first}	{path} با {n} یادداشت ذخیره شد: {first}|{path} با {n} یادداشت ذخیره شد: {first}
 	Saves the current bars, toolbar and panel layout.	نوارها، نوار ابزار و چیدمان پنل فعلی را ذخیره می‌کند.
 	Save…	ذخیره…
@@ -5845,7 +5842,6 @@ liquify-tool	Scallop	صدفی‌سازی
 @msg	Script file access denied	دسترسی اسکریپت به فایل رد شد
 @msg	Script file access denied: {_1}	دسترسی اسکریپت به فایل رد شد: {_1}
 @msg	Script file access denied: {_1} isn't valid text	دسترسی اسکریپت به فایل رد شد: {_1} متن معتبری نیست
-@msg	Script file access denied: {path}	دسترسی اسکریپت به فایل رد شد: {path}
 @msg	Script file access is unavailable on the web	دسترسی اسکریپت به فایل در وب در دسترس نیست
 @msg	Script file access revoked	دسترسی اسکریپت به فایل لغو شد
 @msg	Script file access to the app's own folders is not allowed	دسترسی اسکریپت به پوشه‌های خود برنامه مجاز نیست
@@ -7662,7 +7658,6 @@ swatch	[Registration]	[ثبت]
 @msg	`anchor` needs `id`, the path the point is on	`anchor` به `id` نیاز دارد، یعنی مسیری که نقطه روی آن است
 @msg	`anchors` must be an array of [subpath, anchor] pairs	`anchors` باید آرایه‌ای از جفت‌های [subpath, anchor] باشد
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {k}	`anchors` باید شاخص‌های لنگر (۰، ۱، ۲…) را فهرست کند، نه {k}
-@msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors` باید شاخص‌های لنگر (۰، ۱، ۲…) را فهرست کند، نه {v}
 @msg	`angle` cannot be {angle}: ±90 and ±270 degrees have no shear	`angle` نمی‌تواند {angle} باشد: زاویه‌های ±۹۰ و ±۲۷۰ درجه کجی ندارند
 @msg	`angle` must be a number	`angle` باید یک عدد باشد
 @msg	`angle` must be from -180 to 180 degrees	`angle` باید از -۱۸۰ تا ۱۸۰ درجه باشد
@@ -7670,7 +7665,6 @@ swatch	[Registration]	[ثبت]
 @msg	`answer` for a script's file dialog must be one of: once, always, deny, stop	`answer` برای کادر گفتگوی فایل یک اسکریپت باید یکی از این‌ها باشد: once، always، deny، stop
 @msg	`answer` for the print question must be one of: print, cancel	`answer` برای پرسش چاپ باید یکی از این‌ها باشد: print، cancel
 @msg	`answer` for this {_1} dialog must be one of: {_2}	`answer` برای این کادر گفتگوی {_1} باید یکی از این‌ها باشد: {_2}
-@msg	`answer` for this {kind} dialog must be one of: {_1}	`answer` برای این کادر گفتگوی {kind} باید یکی از این‌ها باشد: {_1}
 @msg	`answers[{i}]` {e}	`answers[{i}]` {e}
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers` بیش از {MAX_ANSWERS} پاسخ دارد
 @msgplural	`answers` has {n} answer the script did not use|`answers` has {n} answers the script did not use	`answers` {n} پاسخ دارد که اسکریپت از آن استفاده نکرد|`answers` {n} پاسخ دارد که اسکریپت از آن‌ها استفاده نکرد
@@ -7957,7 +7951,6 @@ swatch	[Registration]	[ثبت]
 @msg	`maxFuel` must be a whole number from 1 to {_1}	`maxFuel` باید عدد صحیحی از ۱ تا {_1} باشد
 @msg	`maxLength` must be 1-{MAX_TEXT}, and the default no longer	`maxLength` باید ۱ تا {MAX_TEXT} باشد و مقدار پیش‌فرض از آن طولانی‌تر نباشد
 @msg	`max` must be 1 to {MAX_SUGGESTIONS}	`max` باید ۱ تا {MAX_SUGGESTIONS} باشد
-@msg	`max` must be 1 to {MAX_WORDS}	`max` باید ۱ تا {MAX_WORDS} باشد
 @msg	`message` has {chars} characters; at most {MAX_CHARS} are allowed	`message` {chars} کاراکتر دارد؛ حداکثر {MAX_CHARS} مجاز است
 @msg	`message` is required	`message` لازم است
 @msg	`message` must be a string	`message` باید یک string باشد
@@ -8180,7 +8173,6 @@ swatch	[Registration]	[ثبت]
 @msg	`values` must name hex, rgb, cmyk, lab or gray	`values` باید hex، rgb، cmyk، lab یا gray را نام ببرد
 @msg	`values` names a kind twice	`values` یک نوع را دو بار نام می‌برد
 @msg	`version` must be 0 or {_1}	`version` باید ۰ یا {_1} باشد
-@msg	`version` must be 0 or {newest}	`version` باید ۰ یا {newest} باشد
 @msg	`version`, `description` or `author` is too long	`version`، `description` یا `author` بیش از حد طولانی است
 @msg	`view` is smallThumb, mediumThumb, largeThumb, smallList or largeList	`view` یکی از smallThumb، mediumThumb، largeThumb، smallList یا largeList است
 @msg	`view` must be one of {_1}	`view` باید یکی از {_1} باشد
@@ -8228,9 +8220,7 @@ swatch	[Registration]	[ثبت]
 @msg	`{KEY}` takes no `{other}` beside it	`{KEY}` در کنار خود `{other}` نمی‌گیرد
 @msg	`{MAP_ART}` entries take surface, symbol, x, y, scaleX, scaleY and rotation, not `{k}`	ورودی‌های `{MAP_ART}` مقادیر surface، symbol، x، y، scaleX، scaleY و rotation را می‌گیرند، نه `{k}`
 @msg	`{MAP_ART}` maps surface {_1} more than once	`{MAP_ART}` سطح {_1} را بیش از یک بار نگاشت می‌کند
-@msg	`{MAP_ART}` must be an array	`{MAP_ART}` باید یک آرایه باشد
 @msg	`{MAP_ART}` takes at most {MAX_MAPS} maps	`{MAP_ART}` حداکثر {MAX_MAPS} نگاشت می‌گیرد
-@msg	`{MAP_ART}` {key} must be a number from {lo} to {hi}	`{MAP_ART}` {key} باید عددی از {lo} تا {hi} باشد
 @msg	`{_1}` can't be edited or removed	`{_1}` را نمی‌توان ویرایش یا حذف کرد
 @msg	`{_1}` can't name a Kinsoku set (1 to {KINSOKU_NAME_MAX} characters, no control characters, not None, Hard or Soft)	`{_1}` نمی‌تواند نام یک مجموعهٔ Kinsoku باشد (۱ تا {KINSOKU_NAME_MAX} کاراکتر، بدون کاراکتر کنترلی، و نه None، Hard یا Soft)
 @msg	`{_1}` can't name a composite font	`{_1}` نمی‌تواند نام یک قلم ترکیبی باشد
@@ -8255,7 +8245,6 @@ swatch	[Registration]	[ثبت]
 @msg	`{_1}`: the document has no Kinsoku set named `{f}`	`{_1}`: سند مجموعهٔ Kinsoku به نام `{f}` ندارد
 @msg	`{_1}`: {_2} is set in `{font}`, a composite font	`{_1}`: {_2} با `{font}` تنظیم شده است که قلمی ترکیبی است
 @msg	`{_1}`: {msg}	`{_1}`: {msg}
-@msg	`{action}` is no save command	`{action}` فرمان ذخیره نیست
 @msg	`{area}` is no recovery area name	`{area}` نام ناحیهٔ بازیابی نیست
 @msg	`{base}` is larger than {_1} MB	`{base}` بزرگ‌تر از {_1} مگابایت است
 @msg	`{base}` is not in the DCS file's folder	`{base}` در پوشهٔ فایل DCS نیست
@@ -8264,7 +8253,6 @@ swatch	[Registration]	[ثبت]
 @msg	`{field}` can't take {value}	`{field}` نمی‌تواند {value} را بپذیرد
 @msg	`{field}` must be an object of options, not {value}	`{field}` باید شیئی از گزینه‌ها باشد، نه {value}
 @msg	`{field}` must be one of {_1}	`{field}` باید یکی از {_1} باشد
-@msg	`{field}` must be true or false	`{field}` باید true یا false باشد
 @msg	`{field}` takes a string	`{field}` یک string می‌پذیرد
 @msg	`{field}` takes no input now: its row is hidden or disabled	`{field}` اکنون ورودی نمی‌پذیرد: ردیف آن پنهان یا غیرفعال است
 @msg	`{file}` has no art to place	`{file}` طرحی برای قرار دادن ندارد
@@ -8317,7 +8305,6 @@ swatch	[Registration]	[ثبت]
 @msg	`{key}` must be a #rrggbb color or a layer color name	`{key}` باید رنگی به شکل #rrggbb یا نام رنگ یک لایه باشد
 @msg	`{key}` must be a #rrggbb colour	`{key}` باید رنگی به شکل #rrggbb باشد
 @msg	`{key}` must be a color or {_1}	`{key}` باید رنگ یا {_1} باشد
-@msg	`{key}` must be a list	`{key}` باید فهرست باشد
 @msg	`{key}` must be a list of artboard indices	`{key}` باید فهرستی از نمایه‌های بوم هنری باشد
 @msg	`{key}` must be a list of words	`{key}` باید فهرستی از واژه‌ها باشد
 @msg	`{key}` must be a list, not {v}	`{key}` باید فهرست باشد، نه {v}
@@ -8327,7 +8314,6 @@ swatch	[Registration]	[ثبت]
 @msg	`{key}` must be a number from 0 to 1	`{key}` باید عددی از ۰ تا ۱ باشد
 @msg	`{key}` must be a number from 1 to 10, not {v}	`{key}` باید عددی از ۱ تا ۱۰ باشد، نه {v}
 @msg	`{key}` must be a number from {_1} to {_2}	`{key}` باید عددی از {_1} تا {_2} باشد
-@msg	`{key}` must be a number from {lo} to {hi}	`{key}` باید عددی از {lo} تا {hi} باشد
 @msg	`{key}` must be a number not below 0	`{key}` باید عددی نه کمتر از ۰ باشد
 @msg	`{key}` must be a number or null, not {v}	`{key}` باید عدد یا null باشد، نه {v}
 @msg	`{key}` must be a number {_1}..{_2}	`{key}` باید عددی در بازهٔ {_1}..{_2} باشد
@@ -8337,14 +8323,11 @@ swatch	[Registration]	[ثبت]
 @msg	`{key}` must be a string	`{key}` باید یک string باشد
 @msg	`{key}` must be a whole number	`{key}` باید عدد صحیح باشد
 @msg	`{key}` must be a whole number between {min} and {max} (got {n})	`{key}` باید عدد صحیحی بین {min} و {max} باشد (دریافت‌شده: {n})
-@msg	`{key}` must be a whole number between {min} and {max} (got {x})	`{key}` باید عدد صحیحی بین {min} و {max} باشد (دریافت‌شده: {x})
 @msg	`{key}` must be a whole number from 1 to {MAX_CELLS}	`{key}` باید عدد صحیحی از ۱ تا {MAX_CELLS} باشد
 @msg	`{key}` must be a whole number of 0 or more	`{key}` باید عدد صحیح ۰ یا بیشتر باشد
 @msg	`{key}` must be a whole number of at least 0, not {n}	`{key}` باید عدد صحیح دست‌کم ۰ باشد، نه {n}
-@msg	`{key}` must be a whole number of at least 0, not {v}	`{key}` باید عدد صحیح دست‌کم ۰ باشد، نه {v}
 @msg	`{key}` must be a whole number of pixels from {lo} to {hi}	`{key}` باید عدد صحیحی بر حسب پیکسل از {lo} تا {hi} باشد
 @msg	`{key}` must be an appearance item index (paint order) or null	`{key}` باید نمایهٔ یک مورد ظاهر (ترتیب رنگ‌آمیزی) یا null باشد
-@msg	`{key}` must be an array	`{key}` باید یک array باشد
 @msg	`{key}` must be an array of asset ids (see assets.list)	`{key}` باید یک array از شناسه‌های دارایی باشد (assets.list را ببینید)
 @msg	`{key}` must be an array of at most {MAX_ITEMS} entries	`{key}` باید یک array با حداکثر {MAX_ITEMS} مدخل باشد
 @msg	`{key}` must be an array of these names: {_1}	`{key}` باید یک array از این نام‌ها باشد: {_1}
@@ -8355,22 +8338,17 @@ swatch	[Registration]	[ثبت]
 @msg	`{key}` must be from 0 to 100	`{key}` باید از ۰ تا ۱۰۰ باشد
 @msg	`{key}` must be from 0 to 180 degrees, not {a}	`{key}` باید از ۰ تا ۱۸۰ درجه باشد، نه {a}
 @msg	`{key}` must be from 0 to {MAX_DISTANCE} pt	`{key}` باید از ۰ تا {MAX_DISTANCE} pt باشد
-@msg	`{key}` must be from 0 to {max} pt	`{key}` باید از ۰ تا {max} pt باشد
 @msg	`{key}` must be from 0 to {max}, not {n}	`{key}` باید از ۰ تا {max} باشد، نه {n}
 @msg	`{key}` must be from 0.01 to 1000 pt	`{key}` باید از ۰٫۰۱ تا ۱۰۰۰ pt باشد
 @msg	`{key}` must be from {_1} to {_2}	`{key}` باید از {_1} تا {_2} باشد
-@msg	`{key}` must be from {_1} to {shift_max}	`{key}` باید از {_1} تا {shift_max} باشد
-@msg	`{key}` must be from {lo} to {hi}	`{key}` باید از {lo} تا {hi} باشد
 @msg	`{key}` must be from {lo} to {hi} pt	`{key}` باید از {lo} تا {hi} pt باشد
 @msg	`{key}` must be from {lo} to {hi}, not {v}	`{key}` باید از {lo} تا {hi} باشد، نه {v}
 @msg	`{key}` must be of the type its default {d} has	`{key}` باید از همان نوع مقدار پیش‌فرض خود، {d}، باشد
 @msg	`{key}` must be one of "{_1}"	`{key}` باید یکی از "{_1}" باشد
 @msg	`{key}` must be one of auto, always, never	`{key}` باید یکی از auto، always یا never باشد
 @msg	`{key}` must be one of miter, round, bevel	`{key}` باید یکی از miter، round یا bevel باشد
-@msg	`{key}` must be one of {_1}	`{key}` باید یکی از {_1} باشد
 @msg	`{key}` must be one word of at most {_1} characters	`{key}` باید یک واژه با حداکثر {_1} کاراکتر باشد
 @msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` باید شش عدد متناهی در بازهٔ ±{MAX_COORD} باشد که شیء را تخت نکنند
-@msg	`{key}` must be true or false	`{key}` باید true یا false باشد
 @msg	`{key}` must contain whole numbers	`{key}` باید شامل اعداد صحیح باشد
 @msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` باید ۱ تا {max} مورد داشته باشد (اکنون {n} مورد دارد)
 @msg	`{key}` must hold single words of at most {_1} characters	`{key}` باید واژه‌های تکی با حداکثر {_1} کاراکتر داشته باشد
@@ -8388,17 +8366,10 @@ swatch	[Registration]	[ثبت]
 @msg	`{k}` is true or false	`{k}` مقدار true یا false است
 @msg	`{k}` isn't an export setting: {_1}	`{k}` تنظیم برون‌بری نیست: {_1}
 @msg	`{k}` isn't an export setting: {_1}, openLocation	`{k}` تنظیم برون‌بری نیست: {_1}، openLocation
-@msg	`{k}` must be [x, y]	`{k}` باید [x, y] باشد
 @msg	`{k}` must be a byte offset	`{k}` باید یک آفست بایتی باشد
-@msg	`{k}` must be a number	`{k}` باید عدد باشد
 @msg	`{k}` must be a number of points	`{k}` باید عددی بر حسب پوینت باشد
-@msg	`{k}` must be a string	`{k}` باید یک رشته باشد
-@msg	`{k}` must be a whole number	`{k}` باید عدد صحیح باشد
 @msg	`{k}` must be at most {max_length} characters	`{k}` باید حداکثر {max_length} کاراکتر باشد
 @msg	`{k}` must be from {lo} to {hi} for {key}	`{k}` برای {key} باید از {lo} تا {hi} باشد
-@msg	`{k}` must be from {min} to {max}	`{k}` باید از {min} تا {max} باشد
-@msg	`{k}` must be one of {_1}	`{k}` باید یکی از {_1} باشد
-@msg	`{k}` must be true or false	`{k}` باید true یا false باشد
 @msg	`{k}` must be {what}	`{k}` باید {what} باشد
 @msg	`{k}` must be {what}, not {v}	`{k}` باید {what} باشد، نه {v}
 @msg	`{l}` isn't a global or spot colour	`{l}` رنگ سراسری یا نقطه‌ای نیست
@@ -8414,7 +8385,6 @@ swatch	[Registration]	[ثبت]
 @msg	`{name}` can't name a folder	`{name}` نمی‌تواند نام یک پوشه باشد
 @msg	`{name}` has no `params`	`{name}` هیچ `params` ندارد
 @msg	`{name}` has no art (only scatter, art and pattern brushes do)	`{name}` طرحی ندارد (فقط قلم‌موهای پراکنش، هنری و الگو طرح دارند)
-@msg	`{name}` has no art to place	`{name}` طرحی برای قرار دادن ندارد
 @msg	`{name}` has no options	`{name}` گزینه‌ای ندارد
 @msg	`{name}` has no text to place	`{name}` متنی برای قرار دادن ندارد
 @msg	`{name}` in the Word document is not UTF-8 or UTF-16 text	`{name}` در سند Word متن UTF-8 یا UTF-16 نیست
@@ -8438,9 +8408,7 @@ swatch	[Registration]	[ثبت]
 @msg	`{name}` isn't a global or spot color	`{name}` رنگ سراسری یا نقطه‌ای نیست
 @msg	`{name}` takes a paint of its own kind (colour, gradient or pattern)	`{name}` رنگ‌آمیزی از نوع خودش را می‌گیرد (رنگ، گرادیان یا الگو)
 @msg	`{name}`: Minimum must not exceed Desired, nor Desired Maximum	`{name}`: کمینه نباید از مطلوب بیشتر باشد، و مطلوب نباید از بیشینه بیشتر باشد
-@msg	`{name}`: U+{code} is a control character or past U+FFFF	`{name}`: U+{code} یک کاراکتر کنترلی است یا از U+FFFF فراتر است
 @msg	`{name}`: U+{code} is listed twice	`{name}`: U+{code} دو بار فهرست شده است
-@msg	`{name}`: a character set keeps at most {CUSTOM_CHARS_MAX} characters	`{name}`: یک مجموعهٔ کاراکتر حداکثر {CUSTOM_CHARS_MAX} کاراکتر نگه می‌دارد
 @msg	`{name}`: a composite font keeps at most {CUSTOM_SETS_MAX} character sets	`{name}`: یک قلم مرکب حداکثر {CUSTOM_SETS_MAX} مجموعهٔ کاراکتر نگه می‌دارد
 @msg	`{name}`: custom must be a list of character sets	`{name}`: custom باید فهرستی از مجموعه‌های کاراکتر باشد
 @msg	`{name}`: from must be text	`{name}`: from باید متن باشد
@@ -8461,8 +8429,6 @@ swatch	[Registration]	[ثبت]
 @msg	`{name}`: {k}: only kana, roman and numerals can be scaled	`{name}`: {k}: فقط کانا، حروف رومی و اعداد را می‌توان مقیاس داد
 @msg	`{name}`: {k}: scale must be {_1} to {_2}%	`{name}`: {k}: scale باید {_1} تا {_2}٪ باشد
 @msg	`{name}`: {k}: size must be {_1} to {_2}%	`{name}`: {k}: size باید {_1} تا {_2}٪ باشد
-@msg	`{name}`: {msg}	`{name}`: {msg}
-@msg	`{n}` can't be deleted	`{n}` را نمی‌توان حذف کرد
 @msg	`{n}` can't be merged	`{n}` را نمی‌توان ادغام کرد
 @msg	`{n}` can't be moved	`{n}` را نمی‌توان جابه‌جا کرد
 @msg	`{n}` is a built-in preset: only saved presets are exported	`{n}` یک پیش‌تنظیم توکار است: فقط پیش‌تنظیم‌های ذخیره‌شده برون‌بری می‌شوند
@@ -8476,12 +8442,9 @@ swatch	[Registration]	[ثبت]
 @msg	`{path}` is nested too deeply	`{path}` بیش از حد تودرتو است
 @msg	`{path}` must be a bool or an object of bools	`{path}` باید یک bool یا شیئی از boolها باشد
 @msg	`{path}` must be one of {_1}, not {got}	`{path}` باید یکی از {_1} باشد، نه {got}
-@msg	`{path}` must be {expected}, not {got}	`{path}` باید {expected} باشد، نه {got}
-@msg	`{raw}` can't name a Kinsoku set (1 to {KINSOKU_NAME_MAX} characters, no control characters, not None, Hard or Soft)	`{raw}` نمی‌تواند نام یک مجموعهٔ Kinsoku باشد (۱ تا {KINSOKU_NAME_MAX} کاراکتر، بدون کاراکتر کنترلی، و نه None، Hard یا Soft)
 @msg	`{raw}` can't name a character set (1 to {COMPOSITE_NAME_MAX} characters, no control characters)	`{raw}` نمی‌تواند نام یک مجموعهٔ کاراکتر باشد (۱ تا {COMPOSITE_NAME_MAX} کاراکتر، بدون کاراکتر کنترلی)
 @msg	`{raw}` can't name a composite font (1 to {COMPOSITE_NAME_MAX} characters, no control characters)	`{raw}` نمی‌تواند نام یک قلم مرکب باشد (۱ تا {COMPOSITE_NAME_MAX} کاراکتر، بدون کاراکتر کنترلی)
 @msg	`{swatch}` needs a global or spot base swatch `{base}`	`{swatch}` به نمونه‌رنگ پایهٔ سراسری یا نقطه‌ای `{base}` نیاز دارد
-@msg	`{s}` is not a colour (#rrggbb or a preset name)	`{s}` رنگ نیست (#rrggbb یا نام یک پیش‌تنظیم)
 @msg	`{s}`: the step's references copy in more than {_1} MB of values	`{s}`: ارجاع‌های این گام بیش از {_1} MB مقدار را کپی می‌کنند
 @msg	`{tag}` is not an OpenType feature the panel sets	`{tag}` از ویژگی‌های OpenType که پنل تنظیم می‌کند نیست
 @msg	`{tag}` is not an axis tag: a tag is four characters, such as "wght"	`{tag}` برچسب محور نیست: برچسب چهار کاراکتر است، مانند "wght"
@@ -8492,7 +8455,6 @@ swatch	[Registration]	[ثبت]
 @msg	`{to}` is empty or already used	`{to}` خالی است یا از قبل استفاده شده است
 @msg	`{to}` is not an available name	`{to}` نام در دسترسی نیست
 @msg	`{u}` is no Unicode character	`{u}` یک کاراکتر Unicode نیست
-@msg	`{var_key}` must be from {_1} to {most}	`{var_key}` باید از {_1} تا {most} باشد
 @msg	`{what}` closes nothing	`{what}` چیزی را نمی‌بندد
 @msg	`{what}` closes something it didn't open	`{what}` چیزی را می‌بندد که خودش باز نکرده است
 @msg	`{what}` is longer than {MAX_TEXT} bytes	`{what}` بیش از {MAX_TEXT} بایت است
@@ -8693,8 +8655,6 @@ swatch	[Registration]	[ثبت]
 @msg	a plug-in with id {_1} is already installed	افزونه‌ای با شناسهٔ {_1} از قبل نصب شده است
 @msg	a point's pressure must be a number, not {f}	فشار یک نقطه باید عدد باشد، نه {f}
 @msg	a preset named `{_1}` exists	پیش‌تنظیمی به نام `{_1}` وجود دارد
-@msg	a preset named `{name}` exists	پیش‌تنظیمی به نام `{name}` وجود دارد
-@msg	a preset named `{n}` exists	پیش‌تنظیمی به نام `{n}` وجود دارد
 @msg	a print presets file with over {_1} presets	یک فایل پیش‌تنظیم‌های چاپ با بیش از {_1} پیش‌تنظیم
 @msg	a process color can't colorize a grayscale image with transparency: use a spot color, black or white	رنگ فرایندی نمی‌تواند تصویر خاکستری دارای شفافیت را رنگی کند: از رنگ نقطه‌ای، سیاه یا سفید استفاده کنید
 @msg	a profile is already called {n}	نمایه‌ای به نام {n} از قبل وجود دارد
@@ -8751,9 +8711,7 @@ swatch	[Registration]	[ثبت]
 @msg	a style name must not be empty	نام سبک نباید خالی باشد
 @msg	a style name must not hold control characters	نام سبک نباید کاراکتر کنترلی داشته باشد
 @msg	a style named `{name}` already exists	سبکی به نام `{name}` از قبل وجود دارد
-@msg	a style named `{to}` already exists	سبکی به نام `{to}` از قبل وجود دارد
 @msg	a style named {name} already exists	سبکی به نام {name} از قبل وجود دارد
-@msg	a style named {to} already exists	سبکی به نام {to} از قبل وجود دارد
 @msg	a swatch exchange block is too long	یک بلوک تبادل نمونه‌رنگ بیش از حد طولانی است
 @msg	a swatch exchange name is too long	یک نام تبادل نمونه‌رنگ بیش از حد طولانی است
 @msg	a swatch needs a colour, gradient or pattern	نمونه‌رنگ به رنگ، گرادیان یا الگو نیاز دارد
@@ -8775,7 +8733,6 @@ swatch	[Registration]	[ثبت]
 @msg	a variable library holds text variables, and the document has none	کتابخانهٔ متغیر شامل متغیرهای متنی است و سند هیچ‌کدام را ندارد
 @msg	a variable of unknown kind can't be bound to objects	متغیری از نوع ناشناخته را نمی‌توان به شیءها پیوند داد
 @msg	a view named `{_1}` exists	نمایی به نام `{_1}` وجود دارد
-@msg	a view named `{name}` exists	نمایی به نام `{name}` وجود دارد
 @msg	a word's `id` must be a type object's id	`id` یک واژه باید شناسهٔ یک شیء متنی باشد
 @msg	a word's `{k}` must be a whole number	`{k}` یک واژه باید عدد صحیح باشد
 @msg	a workspace keeps at most {MAX} toolbars	فضای کار حداکثر {MAX} نوارابزار نگه می‌دارد
@@ -8850,11 +8807,9 @@ swatch	[Registration]	[ثبت]
 @msg	an image of {_1} MB, at most {_2} MB	تصویری با حجم {_1} MB، حداکثر {_2} MB
 @msg	an image of {declared_w} × {declared_h} pixels is too large to draw	تصویری با ابعاد {declared_w} × {declared_h} پیکسل برای ترسیم بیش از حد بزرگ است
 @msg	an image of {sw} × {sh} pixels is too large to resample	تصویری با ابعاد {sw} × {sh} پیکسل برای بازنمونه‌برداری بیش از حد بزرگ است
-@msg	an image of {width} × {height} pixels is too large to draw	تصویری با ابعاد {width} × {height} پیکسل برای ترسیم بیش از حد بزرگ است
 @msg	an image of {w} × {h} pixels is shown at reduced size	تصویری با ابعاد {w} × {h} پیکسل در اندازهٔ کوچک‌شده نمایش داده می‌شود
 @msg	an image of {w} × {h} pixels is too large to change	تصویری با ابعاد {w} × {h} پیکسل برای تغییر بیش از حد بزرگ است
 @msg	an image of {w} × {h} pixels is too large to convert (at most {_1} pixels)	تصویری با ابعاد {w} × {h} پیکسل برای تبدیل بیش از حد بزرگ است (حداکثر {_1} پیکسل)
-@msg	an image of {w} × {h} pixels is too large to draw	تصویری با ابعاد {w} × {h} پیکسل برای ترسیم بیش از حد بزرگ است
 @msg	an image that couldn't be read was left out	تصویری که خوانده نشد کنار گذاشته شد
 @msg	an image whose data is cut short was left out	تصویری که داده‌اش ناقص است کنار گذاشته شد
 @msg	an imported path must include its geometry in `path`	مسیر درون‌ریزی‌شده باید هندسهٔ خود را در `path` داشته باشد
@@ -8976,7 +8931,6 @@ swatch	[Registration]	[ثبت]
 @msg	automation path rejected: {why}: {path}	مسیر خودکارسازی رد شد: {why}: {path}
 @msg	axis must be "horizontal", "vertical" or an angle in degrees {range}, not `{given}`	axis باید "horizontal"، "vertical" یا زاویه‌ای بر حسب درجه {range} باشد، نه `{given}`
 @msg	axis must be "vertical", "horizontal" or an angle in degrees, not `{given}`	axis باید "vertical"، "horizontal" یا زاویه‌ای بر حسب درجه باشد، نه `{given}`
-@msg	axis must be "vertical", "horizontal" or an angle in degrees, not `{v}`	axis باید "vertical"، "horizontal" یا زاویه‌ای بر حسب درجه باشد، نه `{v}`
 @msg	background {other}: transparent, white, black or a colour such as "#ff8800"	پس‌زمینهٔ {other}: باید transparent، white، black یا رنگی مانند "#ff8800" باشد
 @msg	background {v}: a color such as "#808080"	پس‌زمینهٔ {v}: باید رنگی مانند "#808080" باشد
 @msg	backgroundContents must be transparent or white	backgroundContents باید transparent یا white باشد
@@ -8985,7 +8939,6 @@ swatch	[Registration]	[ثبت]
 @msg	bad arrowScale	arrowScale نامعتبر
 @msg	bad base64	base64 نامعتبر
 @msg	bad color {c}	رنگ نامعتبر {c}
-@msg	bad color {v}	رنگ نامعتبر {v}
 @msg	bad colour	رنگ نامعتبر
 @msg	bad colour `{hex}` (#rrggbb)	رنگ نامعتبر `{hex}` (#rrggbb)
 @msg	bad colour in `colors`	رنگ نامعتبر در `colors`
@@ -9055,12 +9008,10 @@ liquify-kind	blends	ترکیب‌ها
 @msg	can't linearise the PDF: {why}	نمی‌توان PDF را خطی‌سازی کرد: {why}
 @msg	can't open `{_1}`: not a PDF	نمی‌توان `{_1}` را باز کرد: PDF نیست
 @msg	can't open `{_1}`: {_2}	نمی‌توان `{_1}` را باز کرد: {_2}
-@msg	can't open `{_1}`: {e}	نمی‌توان `{_1}` را باز کرد: {e}
 @msg	can't open `{name}`: not a format VectorCraft reads (see document.formats)	نمی‌توان `{name}` را باز کرد: قالبی نیست که VectorCraft بخواند (document.formats را ببینید)
 @msg	can't open “{name}”: {e}	نمی‌توان «{name}» را باز کرد: {e}
 @msg	can't parse shortcut `{c}`	نمی‌توان میان‌بر `{c}` را تجزیه کرد
 @msg	can't parse shortcut `{s}` for `{k}`	نمی‌توان میان‌بر `{s}` را برای `{k}` تجزیه کرد
-@msg	can't parse shortcut `{text}`	نمی‌توان میان‌بر `{text}` را تجزیه کرد
 @msg	can't place `{_1}`: {e}	نمی‌توان `{_1}` را قرار داد: {e}
 @msg	can't place `{name}`: not a format VectorCraft reads (see document.formats)	نمی‌توان `{name}` را قرار داد: قالبی نیست که VectorCraft بخواند (document.formats را ببینید)
 @msg	can't read back the written PDF: {e}	نمی‌توان PDF نوشته‌شده را دوباره خواند: {e}
@@ -9077,7 +9028,6 @@ liquify-kind	blends	ترکیب‌ها
 @msg	cannot align zip entries to {align} bytes	نمی‌توان ورودی‌های zip را با {align} بایت تراز کرد
 @msg	cannot apply brush `{name}`: path has no stroke	نمی‌توان قلم‌موی `{name}` را اعمال کرد: مسیر ضربه ندارد
 @msg	cannot assign to property '{key}': {why}	نمی‌توان به ویژگی '{key}' مقدار داد: {why}
-@msg	cannot assign to property '{name}': {why}	نمی‌توان به ویژگی '{name}' مقدار داد: {why}
 @msg	cannot convert a Symbol value to a number	نمی‌توان مقدار Symbol را به عدد تبدیل کرد
 @msg	cannot convert a Symbol value to a string	نمی‌توان مقدار Symbol را به رشته تبدیل کرد
 @msg	cannot convert the object to a primitive value	نمی‌توان شیء را به مقدار اولیه تبدیل کرد
@@ -9087,7 +9037,6 @@ liquify-kind	blends	ترکیب‌ها
 @msg	cannot define property '{key}': {why}	نمی‌توان ویژگی '{key}' را تعریف کرد: {why}
 @msg	cannot define property '{name}' of a typed array	نمی‌توان ویژگی '{name}' یک آرایهٔ نوع‌دار را تعریف کرد
 @msg	cannot delete hidden or locked objects: {_1}	نمی‌توان اشیای پنهان یا قفل‌شده را حذف کرد: {_1}
-@msg	cannot delete hidden or locked objects: {list}	نمی‌توان اشیای پنهان یا قفل‌شده را حذف کرد: {list}
 @msg	cannot delete hidden or locked paths: {list}	نمی‌توان مسیرهای پنهان یا قفل‌شده را حذف کرد: {list}
 @msg	cannot delete hidden or locked type: {list}	نمی‌توان متن پنهان یا قفل‌شده را حذف کرد: {list}
 @msg	cannot delete property '{key}'	نمی‌توان ویژگی '{key}' را حذف کرد
@@ -9203,7 +9152,6 @@ liquify-kind	blends	ترکیب‌ها
 @msg	copyrightUrl must be a URL (no spaces, at most 2048 characters)	copyrightUrl باید یک URL باشد (بدون فاصله، حداکثر ۲۰۴۸ کاراکتر)
 @msg	corners must be 4 [x, y] points (TL, TR, BR, BL)	corners باید ۴ نقطهٔ [x, y] باشد (TL, TR, BR, BL)
 @msg	could not decode image: {0}	رمزگشایی تصویر ممکن نشد: {0}
-@msg	could not decode image: {_1}	رمزگشایی تصویر ممکن نشد: {_1}
 @msg	couldn't start the download: {e}	شروع بارگیری ممکن نشد: {e}
 @msg	counterPer `{c}`: item or file	counterPer `{c}`: item یا file
 @msg	crop `{_1}`: only PDF pages have art, trim, bleed and media boxes; use "crop" or "bounding"	crop `{_1}`: فقط صفحه‌های PDF کادرهای art، trim، bleed و media دارند؛ از "crop" یا "bounding" استفاده کنید
@@ -9230,14 +9178,12 @@ liquify-kind	blends	ترکیب‌ها
 @msg	data set `{name}` is declared twice	مجموعه‌داده `{name}` دو بار تعریف شده است
 @msg	data set `{name}` starts or ends with white space, which a variable library can't hold	مجموعه‌داده `{name}` با فاصلهٔ سفید شروع یا تمام می‌شود که کتابخانهٔ متغیر نمی‌تواند آن را نگه دارد
 @msg	data set `{set}` holds a graph value for `{var}` longer than {MAX_GRAPH_CSV} bytes	مجموعه‌داده `{set}` یک مقدار نمودار برای `{var}` دارد که بلندتر از {MAX_GRAPH_CSV} بایت است
-@msg	data set `{set}` holds a graph value for `{var}` with {_1}	مجموعه‌داده `{set}` یک مقدار نمودار برای `{var}` با {_1} دارد
 @msg	data set `{set}` holds a value for `{_1}` that isn't {what}	مجموعه‌داده `{set}` مقداری برای `{_1}` دارد که {what} نیست
 @msg	data set `{set}` holds a value for `{var}` that isn't a graph's `data` element	مجموعه‌داده `{set}` مقداری برای `{var}` دارد که عنصر `data` یک نمودار نیست
 @msg	data takes at most {MAX_DATA} keys at once	data هر بار حداکثر {MAX_DATA} کلید می‌پذیرد
 @msg	data the program reads is damaged or cut short, or the program asks for a position in a file that has none	داده‌ای که برنامه می‌خواند آسیب‌دیده یا ناقص است، یا برنامه موقعیتی را در فایلی می‌خواهد که آن موقعیت را ندارد
 @msg	dataBase64 is not base64	dataBase64 به‌صورت base64 نیست
 @msg	dataset `{name}` already exists	مجموعه‌داده `{name}` از قبل وجود دارد
-@msg	dataset `{to}` already exists	مجموعه‌داده `{to}` از قبل وجود دارد
 @msg	date `{d}`: YYYY-MM-DD	تاریخ `{d}`: YYYY-MM-DD
 @msg	decimals must be {_1}–{_2} (got {_3})	decimals باید {_1}–{_2} باشد (دریافت شد: {_3})
 @msg	decoded data is too large	داده‌های رمزگشایی‌شده بیش از حد بزرگ است
@@ -9295,9 +9241,7 @@ liquify-kind	blends	ترکیب‌ها
 @msg	each of `words` takes id, start and end, not `{k}`	هر یک از `words` مقدارهای id، start و end را می‌گیرد، نه `{k}`
 @msg	each of `{GRAPHICS}` must be an object	هر یک از `{GRAPHICS}` باید یک شیء باشد
 @msg	each of `{GRAPHICS}` needs `symbol`, the name of a symbol	هر یک از `{GRAPHICS}` به `symbol`، یعنی نام یک نماد، نیاز دارد
-@msg	each of `{MAP_ART}` must be an object	هر یک از `{MAP_ART}` باید یک شیء باشد
 @msg	each of `{MAP_ART}` needs `surface`, a whole number from 1 to {MAX_MAP_SURFACE}	هر یک از `{MAP_ART}` به `surface`، یعنی عددی صحیح از ۱ تا {MAX_MAP_SURFACE}، نیاز دارد
-@msg	each of `{MAP_ART}` needs `symbol`, the name of a symbol	هر یک از `{MAP_ART}` به `symbol`، یعنی نام یک نماد، نیاز دارد
 @msg	each path chunk must contain 1 to 4096 points	هر بخش مسیر باید ۱ تا ۴۰۹۶ نقطه داشته باشد
 @msg	each pick is {{at: [x, y]}} or {{rect: [x0, y0, x1, y1]}} (got {v})	هر انتخاب به شکل {{at: [x, y]}} یا {{rect: [x0, y0, x1, y1]}} است (دریافت‌شده: {v})
 @msg	each piece needs a `path`	هر قطعه به یک `path` نیاز دارد
@@ -9370,7 +9314,6 @@ liquify-kind	envelopes	پاکت‌های اعوجاج
 @msg	field `{field}` takes a string, got {value}	فیلد `{field}` یک string می‌پذیرد، دریافت شد: {value}
 @msg	field `{field}` takes true or false, got {value}	فیلد `{field}` مقدار true یا false می‌پذیرد، دریافت شد: {value}
 @msg	file name too long to zip: {_1}	نام فایل برای zip کردن بیش از حد طولانی است: {_1}
-@msg	file name too long to zip: {name}	نام فایل برای zip کردن بیش از حد طولانی است: {name}
 @msg	file version {0} is newer than this VectorCraft supports ({VERSION})	نسخهٔ فایل {0} از نسخه‌ای که این VectorCraft پشتیبانی می‌کند ({VERSION}) جدیدتر است
 @id	file.close	بستن
 @msg	file.info gave no fields	file.info هیچ فیلدی نداد
@@ -9393,9 +9336,7 @@ liquify-kind	envelopes	پاکت‌های اعوجاج
 @msg	flipProfile must be along|across, got {o}	flipProfile باید along|across باشد، اما {o} دریافت شد
 @msg	folders `{f}`: none, rows, format, item or itemFormat	folders `{f}`: none، rows، format، item یا itemFormat
 @msg	folders deeper than {MAX_BATCH_DEPTH} levels	پوشه‌های عمیق‌تر از {MAX_BATCH_DEPTH} سطح
-@msg	folders deeper than {MAX_DEPTH} levels	پوشه‌های عمیق‌تر از {MAX_DEPTH} سطح
 @msg	font family `{family}` is not available	خانوادهٔ قلم `{family}` در دسترس نیست
-@msg	font family `{tf}` is not available	خانوادهٔ قلم `{tf}` در دسترس نیست
 @msg	fonts must be a list of composite fonts	fonts باید فهرستی از قلم‌های ترکیبی باشد
 @msg	fonts must be a list of family names	fonts باید فهرستی از نام‌های خانوادهٔ قلم باشد
 	fonts not copied: {fonts}	قلم‌های رونوشت‌نشده: {fonts}
@@ -9643,7 +9584,6 @@ liquify-kind	images	تصاویر
 @msg	invalid image data for `{0}`	دادهٔ تصویر نامعتبر برای `{0}`
 @msg	invalid native panel set	مجموعهٔ پنل بومی نامعتبر
 @msg	invalid object id {value}: expected a non-negative integer	شناسهٔ شیء {value} نامعتبر است: یک عدد صحیح نامنفی انتظار می‌رفت
-@msg	invalid object id {v}: expected a non-negative integer	شناسهٔ شیء {v} نامعتبر است: یک عدد صحیح نامنفی انتظار می‌رفت
 @msg	invalid parameter name {k}	نام پارامتر نامعتبر {k}
 @msg	invalid parameters for `{cmd}`: {msg}	پارامترهای نامعتبر برای `{cmd}`: {msg}
 @msg	invalid pattern tile choice	انتخاب کاشی الگوی نامعتبر
@@ -9796,7 +9736,6 @@ liquify-kind	images	تصاویر
 @msg	manifest is not UTF-8	مانیفست UTF-8 نیست
 @msg	manifest is too long (limit {MAX_MANIFEST_BYTES} bytes)	مانیفست بیش از حد بلند است (حد {MAX_MANIFEST_BYTES} بایت)
 @msg	manifest is {_1} bytes (limit {MAX_MANIFEST_BYTES})	مانیفست {_1} بایت است (حد {MAX_MANIFEST_BYTES})
-@msg	manifest is {size} bytes (limit {MAX_MANIFEST_BYTES})	مانیفست {size} بایت است (حد {MAX_MANIFEST_BYTES})
 @msg	manifest: {e}	مانیفست: {e}
 @msg	manifest: {e} at line {line} column {column}	مانیفست: {e} در خط {line} ستون {column}
 @msg	margin: a {m} pt margin leaves no imageable area on the paper	margin: حاشیهٔ {m} pt هیچ ناحیهٔ قابل چاپی روی کاغذ باقی نمی‌گذارد
@@ -9879,8 +9818,6 @@ liquify-kind	meshes	مش‌ها
 @msg	missing `value`	`value` وجود ندارد
 @msg	missing `word`	`word` وجود ندارد
 @msg	missing `{key}`	`{key}` وجود ندارد
-@msg	missing `{k}`	`{k}` وجود ندارد
-@msg	missing `{path}`	`{path}` وجود ندارد
 @msg	missing anchor	لنگر وجود ندارد
 @msg	missing anchors	لنگرها وجود ندارند
 @msg	missing anchors [[subpath, anchor]…]	لنگرهای [[subpath, anchor]…] وجود ندارند
@@ -10014,8 +9951,6 @@ liquify-kind	meshes	مش‌ها
 @msg	no artboard	هیچ بوم هنری‌ای نیست
 @msg	no artboard {_1}	بوم هنری {_1} وجود ندارد
 @msg	no artboard {artboard} (0-based; the document has {_1})	بوم هنری {artboard} وجود ندارد (شمارش از ۰؛ سند {_1} بوم هنری دارد)
-@msg	no artboard {i} (0-based; the document has {_1})	بوم هنری {i} وجود ندارد (شمارش از ۰؛ سند {_1} بوم هنری دارد)
-@msg	no artboard {i} (0-based; the document has {count})	بوم هنری {i} وجود ندارد (شمارش از ۰؛ سند {count} بوم هنری دارد)
 @msg	no artboards named	هیچ بوم هنری‌ای نام برده نشده است
 @msg	no artwork	طرحی نیست
 @msg	no asset {id}	دارایی {id} وجود ندارد
@@ -10030,7 +9965,6 @@ liquify-kind	meshes	مش‌ها
 @msg	no brush `{n}` in `{_1}`	قلم‌موی `{n}` در `{_1}` وجود ندارد
 @msg	no brush library `{key}` (see brush.libraries)	کتابخانهٔ قلم‌موی `{key}` وجود ندارد (brush.libraries را ببینید)
 @msg	no brush named `{name}`	قلم‌مویی به نام `{name}` وجود ندارد
-@msg	no brush named `{n}`	قلم‌مویی به نام `{n}` وجود ندارد
 @msg	no brush selected	هیچ قلم‌مویی انتخاب نشده است
 @msg	no catalog	کاتالوگی وجود ندارد
 @msg	no category `{name}`	دستهٔ `{name}` وجود ندارد
@@ -10045,9 +9979,6 @@ liquify-kind	meshes	مش‌ها
 @msg	no color group `{name}` in the document (see swatch.list)	گروه رنگ `{name}` در سند وجود ندارد (swatch.list را ببینید)
 @msg	no colour	رنگی وجود ندارد
 @msg	no colour group `{group}`	گروه رنگ `{group}` وجود ندارد
-@msg	no colour group `{g}`	گروه رنگ `{g}` وجود ندارد
-@msg	no colour group `{name}`	گروه رنگ `{name}` وجود ندارد
-@msg	no colour group `{n}`	گروه رنگ `{n}` وجود ندارد
 @msg	no composite font	قلم ترکیبی وجود ندارد
 @msg	no composite font named `{n}`	قلم ترکیبی به نام `{n}` وجود ندارد
 @msg	no composite fonts to export	قلم ترکیبی‌ای برای برون‌بری نیست
@@ -10060,11 +9991,8 @@ liquify-kind	meshes	مش‌ها
 	no data set to rename	مجموعه‌داده‌ای برای تغییر نام نیست
 @msg	no data sets	مجموعه‌داده‌ای وجود ندارد
 @msg	no dataset named `{from}`	مجموعه‌داده‌ای به نام `{from}` وجود ندارد
-@msg	no dataset named `{name}`	مجموعه‌داده‌ای به نام `{name}` وجود ندارد
 @msg	no datasets	مجموعه‌داده‌ای وجود ندارد
 @msg	no design named `{name}`	طراحی‌ای به نام `{name}` وجود ندارد
-@msg	no design named `{n}`	طراحی‌ای به نام `{n}` وجود ندارد
-@msg	no design named `{old}`	طراحی‌ای به نام `{old}` وجود ندارد
 @msg	no dialog open	هیچ کادر گفتگویی باز نیست
 	no document	بدون سند
 @msg	no document	هیچ سندی نیست
@@ -10077,7 +10005,6 @@ liquify-kind	meshes	مش‌ها
 @msg	no encoder for {_1} yet	هنوز کدگذاری برای {_1} وجود ندارد
 @msg	no end record	رکورد پایانی وجود ندارد
 @msg	no export preset `{name}` (see document.exportPresets.list)	پیش‌تنظیم برون‌بری `{name}` وجود ندارد (document.exportPresets.list را ببینید)
-@msg	no export preset `{n}` (see document.exportPresets.list)	پیش‌تنظیم برون‌بری `{n}` وجود ندارد (document.exportPresets.list را ببینید)
 @msg	no field {field}	فیلد {field} وجود ندارد
 @msg	no fields	فیلدی وجود ندارد
 @msg	no file manager here	اینجا مدیر فایلی نیست
@@ -10099,7 +10026,6 @@ liquify-kind	meshes	مش‌ها
 @msg	no gradient stop or freeform point is selected	هیچ ایستگاه گرادیان یا نقطهٔ آزادی انتخاب نشده است
 @msg	no gradient swatch `{name}`	نمونه‌رنگ گرادیان `{name}` وجود ندارد
 @msg	no graphic style `{name}`	سبک نگارهٔ `{name}` وجود ندارد
-@msg	no graphic style `{n}`	سبک نگارهٔ `{n}` وجود ندارد
 @msg	no graphic style `{n}` in `{_1}`	سبک نگارهٔ `{n}` در `{_1}` وجود ندارد
 @msg	no graphic style library `{key}` (see graphicStyle.libraries)	کتابخانهٔ سبک نگارهٔ `{key}` وجود ندارد (graphicStyle.libraries را ببینید)
 @msg	no guide selected	هیچ راهنمایی انتخاب نشده است
@@ -10111,7 +10037,6 @@ liquify-kind	meshes	مش‌ها
 @msg	no instructions	دستورالعملی وجود ندارد
 @msg	no interaction in progress	هیچ تعاملی در جریان نیست
 @msg	no item at index {_1}	در اندیس {_1} موردی نیست
-@msg	no item at index {from}	در اندیس {from} موردی نیست
 @msg	no item at one of the indices {idx}	در یکی از اندیس‌های {idx} موردی نیست
 @msg	no key object	هیچ شیء کلیدی وجود ندارد
 @msg	no key object: set one with select.key	هیچ شیء کلیدی وجود ندارد: یکی را با select.key تعیین کنید
@@ -10120,7 +10045,6 @@ liquify-kind	meshes	مش‌ها
 @msg	no layer {id} (see layer.list)	لایهٔ {id} وجود ندارد (layer.list را ببینید)
 @msg	no layers to export	لایه‌ای برای برون‌بری نیست
 @msg	no library `{id}`	کتابخانهٔ `{id}` وجود ندارد
-@msg	no library `{key}`	کتابخانهٔ `{key}` وجود ندارد
 @msg	no library `{key}` (see {list})	کتابخانهٔ `{key}` وجود ندارد ({list} را ببینید)
 @msg	no map value {key}	مقدار نگاشت {key} وجود ندارد
 @msg	no match of `find` at bytes {_1}..{_2} of object {_3}	هیچ مطابقتی برای `find` در بایت‌های {_1}..{_2} شیء {_3} نیست
@@ -10133,38 +10057,29 @@ liquify-kind	meshes	مش‌ها
 @msg	no object {_1}	شیء {_1} وجود ندارد
 @msg	no objects	شیئی وجود ندارد
 @msg	no option class {class}	ردهٔ گزینهٔ {class} وجود ندارد
-@msg	no option class {c}	ردهٔ گزینهٔ {c} وجود ندارد
 @msg	no pages	صفحه‌ای وجود ندارد
 @msg	no panels are docked on the {_1} side	هیچ پنلی در سمت {_1} متصل نیست
 @msg	no params	پارامتری وجود ندارد
 @msg	no parent layer	لایهٔ والد وجود ندارد
 @msg	no path painted with a brush is selected	هیچ مسیر رنگ‌شده با قلم‌مو انتخاب نشده است
 @msg	no pattern `{name}`	الگوی `{name}` وجود ندارد
-@msg	no pattern `{pat}`	الگوی `{pat}` وجود ندارد
 @msg	no pattern named `{choice}`	الگویی به نام `{choice}` وجود ندارد
 @msg	no pattern swatch `{name}`	نمونه‌رنگ الگوی `{name}` وجود ندارد
 @msg	no perspective grid preset named `{b}` (see perspective.presets.list)	پیش‌تنظیم شبکهٔ پرسپکتیو به نام `{b}` وجود ندارد (perspective.presets.list را ببینید)
 @msg	no perspective grid preset named `{name}`	پیش‌تنظیم شبکهٔ پرسپکتیو به نام `{name}` وجود ندارد
-@msg	no perspective grid preset named `{n}`	پیش‌تنظیم شبکهٔ پرسپکتیو به نام `{n}` وجود ندارد
 @msg	no plug-in effect is deferred	هیچ جلوهٔ افزونه‌ای به تعویق نیفتاده است
 @msg	no plug-in filter to repeat: run one from Object › Plug-ins first	پالایهٔ افزونه‌ای برای تکرار نیست: ابتدا یکی را از شیء › افزونه‌ها اجرا کنید
 @msg	no plug-in {0} is installed	افزونهٔ {0} نصب نشده است
-@msg	no plug-in {id} is installed	افزونهٔ {id} نصب نشده است
 @msg	no point selected (give `index`)	هیچ نقطه‌ای انتخاب نشده است (`index` را بدهید)
 @msg	no point {i} (the gradient has {_1})	نقطهٔ {i} وجود ندارد (گرادیان {_1} نقطه دارد)
 @msg	no preset called `{from}` (see file.newPresets)	پیش‌تنظیمی به نام `{from}` وجود ندارد (file.newPresets را ببینید)
-@msg	no preset called `{name}` (see file.newPresets)	پیش‌تنظیمی به نام `{name}` وجود ندارد (file.newPresets را ببینید)
 @msg	no preset editor	ویرایشگر پیش‌تنظیم وجود ندارد
 @msg	no preset named `{name}`	پیش‌تنظیمی به نام `{name}` وجود ندارد
-@msg	no preset named `{n}`	پیش‌تنظیمی به نام `{n}` وجود ندارد
 @msg	no preset named {from}	پیش‌تنظیمی به نام {from} وجود ندارد
 @msg	no previous transform	تبدیل قبلی‌ای وجود ندارد
 @msg	no print preset named `{base}`	پیش‌تنظیم چاپی به نام `{base}` وجود ندارد
 @msg	no print preset named `{b}` (see print.presets.list)	پیش‌تنظیم چاپی به نام `{b}` وجود ندارد (print.presets.list را ببینید)
-@msg	no print preset named `{key}`	پیش‌تنظیم چاپی به نام `{key}` وجود ندارد
-@msg	no print preset named `{name}`	پیش‌تنظیم چاپی به نام `{name}` وجود ندارد
 @msg	no print preset named `{name}` (presets: {_1})	پیش‌تنظیم چاپی به نام `{name}` وجود ندارد (پیش‌تنظیم‌ها: {_1})
-@msg	no print preset named `{n}`	پیش‌تنظیم چاپی به نام `{n}` وجود ندارد
 @msg	no print service	سرویس چاپ وجود ندارد
 @msg	no profile named `{name}`	نمایه‌ای به نام `{name}` وجود ندارد
 @msg	no random numbers ({e})	عدد تصادفی در دسترس نیست ({e})
@@ -10184,7 +10099,6 @@ liquify-kind	meshes	مش‌ها
 @msg	no saved preset called `{name}`	پیش‌تنظیم ذخیره‌شده‌ای به نام `{name}` وجود ندارد
 @msg	no saved preset named `{name}`	پیش‌تنظیم ذخیره‌شده‌ای به نام `{name}` وجود ندارد
 @msg	no saved preset named `{name}` to rename	پیش‌تنظیم ذخیره‌شده‌ای به نام `{name}` برای تغییر نام وجود ندارد
-@msg	no saved preset named `{n}`	پیش‌تنظیم ذخیره‌شده‌ای به نام `{n}` وجود ندارد
 @msg	no saved presets	پیش‌تنظیم ذخیره‌شده‌ای وجود ندارد
 @msg	no saved presets to export (name [Default] in `names` to export it)	پیش‌تنظیم ذخیره‌شده‌ای برای برون‌بری وجود ندارد (برای برون‌بری [Default]، نام آن را در `names` بیاورید)
 @msg	no saved presets to export (name built-in ones in `names`)	پیش‌تنظیم ذخیره‌شده‌ای برای برون‌بری وجود ندارد (نام پیش‌تنظیم‌های توکار را در `names` بیاورید)
@@ -10228,7 +10142,6 @@ liquify-kind	meshes	مش‌ها
 @msg	no such function key	چنین کلید تابعی وجود ندارد
 @msg	no such layer or object	چنین لایه یا شیئی وجود ندارد
 @msg	no such object id {_1}	شناسهٔ شیء {_1} وجود ندارد
-@msg	no such object id {value}	شناسهٔ شیء {value} وجود ندارد
 @msg	no such object {0}	شیء {0} وجود ندارد
 @msg	no such objects	چنین اشیائی وجود ندارد
 @msg	no such path anchor, or the path would reach past the canvas	چنین لنگر مسیری وجود ندارد، یا مسیر از بوم بیرون می‌زند
@@ -10246,13 +10159,10 @@ liquify-kind	meshes	مش‌ها
 @msg	no such view	چنین نمایی وجود ندارد
 @msg	no such width point	چنین نقطهٔ عرضی وجود ندارد
 @msg	no swatch `{keep}`	نمونه‌رنگ `{keep}` وجود ندارد
-@msg	no swatch `{name}`	نمونه‌رنگ `{name}` وجود ندارد
-@msg	no swatch `{n}`	نمونه‌رنگ `{n}` وجود ندارد
 @msg	no swatch `{n}` (swatches and colour groups move separately)	نمونه‌رنگ `{n}` وجود ندارد (نمونه‌رنگ‌ها و گروه‌های رنگ جداگانه جابه‌جا می‌شوند)
 @msg	no swatch library `{key}` (see swatch.library.list)	کتابخانهٔ نمونه‌رنگ `{key}` وجود ندارد (swatch.library.list را ببینید)
 @msg	no swatch library `{key}` (see swatch.library.list; "document": the document's swatches)	کتابخانهٔ نمونه‌رنگ `{key}` وجود ندارد (swatch.library.list را ببینید؛ "document": نمونه‌رنگ‌های سند)
 @msg	no swatch library `{key}` (see swatch.library.list; "{DOCUMENT_SWATCHES}": the document's swatches)	کتابخانهٔ نمونه‌رنگ `{key}` وجود ندارد (swatch.library.list را ببینید؛ "{DOCUMENT_SWATCHES}": نمونه‌رنگ‌های سند)
-@msg	no swatch library `{l}` (see swatch.library.list)	کتابخانهٔ نمونه‌رنگ `{l}` وجود ندارد (swatch.library.list را ببینید)
 @msg	no swatch named `{n}`	نمونه‌رنگی به نام `{n}` وجود ندارد
 @msg	no swatch or colour group `{n}`	نمونه‌رنگ یا گروه رنگ `{n}` وجود ندارد
 @msg	no swatch or colour group `{n}` in `{_1}`	نمونه‌رنگ یا گروه رنگ `{n}` در `{_1}` وجود ندارد
@@ -10261,9 +10171,7 @@ liquify-kind	meshes	مش‌ها
 @msg	no symbol instances selected	هیچ نمونهٔ نمادی انتخاب نشده است
 @msg	no symbol library `{key}` (see symbol.libraries)	کتابخانهٔ نماد `{key}` وجود ندارد (symbol.libraries را ببینید)
 @msg	no symbol named `{_1}`	نمادی به نام `{_1}` وجود ندارد
-@msg	no symbol named `{name}`	نمادی به نام `{name}` وجود ندارد
 @msg	no symbol named `{name}` in the document it came from	نمادی به نام `{name}` در سندی که از آن آمده است وجود ندارد
-@msg	no symbol named `{n}`	نمادی به نام `{n}` وجود ندارد
 @msg	no symbol set selected	هیچ مجموعهٔ نمادی انتخاب نشده است
 @msg	no tab stop to delete	توقف جدول‌بندی‌ای برای حذف وجود ندارد
 @msg	no tab stop to repeat	توقف جدول‌بندی‌ای برای تکرار وجود ندارد
@@ -10274,17 +10182,12 @@ liquify-kind	meshes	مش‌ها
 @msg	no thread was left to load it	رشته‌ای برای بارگذاری آن باقی نمانده بود
 @msg	no threaded text selected	هیچ متن زنجیره‌شده‌ای انتخاب نشده است
 @msg	no toolbar named `{_1}`	نوارابزاری به نام `{_1}` وجود ندارد
-@msg	no toolbar named `{bar}`	نوارابزاری به نام `{bar}` وجود ندارد
-@msg	no toolbar named `{name}`	نوارابزاری به نام `{name}` وجود ندارد
 @msg	no tracing preset `{preset}` (see imageTrace.presets)	پیش‌تنظیم ردیابی `{preset}` وجود ندارد (imageTrace.presets را ببینید)
 @msg	no two circles are within reach: raise the reach	هیچ دو دایره‌ای در برد یکدیگر نیستند: برد را افزایش دهید
 @msg	no user library folder here	اینجا پوشهٔ کتابخانهٔ کاربری وجود ندارد
 @msg	no user library folder here (save with a path, or without one to get the data)	اینجا پوشهٔ کتابخانهٔ کاربری وجود ندارد (با یک مسیر ذخیره کنید، یا بدون مسیر تا داده را دریافت کنید)
 @msg	no user workspace `{from}`	فضای کار کاربری `{from}` وجود ندارد
 @msg	no variable named `{from}`	متغیری به نام `{from}` وجود ندارد
-@msg	no variable named `{name}`	متغیری به نام `{name}` وجود ندارد
-@msg	no variable named `{var}`	متغیری به نام `{var}` وجود ندارد
-@msg	no variable named `{v}`	متغیری به نام `{v}` وجود ندارد
 	no variable to rename	متغیری برای تغییر نام وجود ندارد
 @msg	no view named `{name}`	نمایی به نام `{name}` وجود ندارد
 @msg	no window	پنجره‌ای وجود ندارد
@@ -10437,7 +10340,6 @@ liquify-kind	meshes	مش‌ها
 @msg	object {_1}: surface {surface} has no map: give `symbol`	شیء {_1}: سطح {surface} نگاشتی ندارد: `symbol` را بدهید
 @msg	object {_1}: with a depth of 0 the object has one face: map its graphics onto the front	شیء {_1}: با عمق ۰ شیء فقط یک رویه دارد: نگاره‌هایش را روی جلو نگاشت کنید
 @msg	object {_1}: {_2}	شیء {_1}: {_2}
-@msg	object {_1}: {e}	شیء {_1}: {e}
 @msg	object {_1}: {name} at index {index} has no lighting presets; set its lights with effect.setParams	شیء {_1}: {name} در نمایهٔ {index} پیش‌تنظیم نورپردازی ندارد؛ نورهایش را با effect.setParams تنظیم کنید
 @msg	object {id} has anchors 0–{_1} for `corners`, not {past}	شیء {id} برای `corners` لنگرهای ۰–{_1} را دارد، نه {past}
 @msg	object {id} has {n} anchors, so no anchor {past}	شیء {id} {n} لنگر دارد، پس لنگر {past} ندارد
@@ -10445,7 +10347,6 @@ liquify-kind	meshes	مش‌ها
 @msg	object {id} is not a selected top-level object	شیء {id} یک شیء انتخاب‌شدهٔ سطح بالا نیست
 @msg	object {k} must be in exactly one layer	شیء {k} باید دقیقاً در یک لایه باشد
 @msg	object {value} fills no area	شیء {value} هیچ ناحیه‌ای را پر نمی‌کند
-@msg	object {value} is not a closed path or compound path	شیء {value} مسیر بسته یا مسیر مرکب نیست
 @msg	object {value} is not a path or compound path	شیء {value} مسیر یا مسیر مرکب نیست
 @msg	object {value} is not the stored path: it changed, or the document is another one	شیء {value} همان مسیر ذخیره‌شده نیست: تغییر کرده است، یا سند دیگری است
 @msg	object {value} is too complex to measure	شیء {value} برای اندازه‌گیری بیش از حد پیچیده است
@@ -10496,7 +10397,6 @@ liquify-kind	meshes	مش‌ها
 @msg	options must be an object (see file.formatOptions)	options باید یک شیء باشد (file.formatOptions را ببینید)
 	or more spaces with a tab	یا تعداد بیشتری فاصله با یک تب
 @msg	order is a whole number from 0 to {_1}, not `{v}`	order عدد صحیحی از ۰ تا {_1} است، نه `{v}`
-@msg	order is a whole number from 0 to {others}, not `{v}`	order عدد صحیحی از ۰ تا {others} است، نه `{v}`
 @msg	order must be leftToRight or rightToLeft	order باید leftToRight یا rightToLeft باشد
 @msg	orientation must be a TextOrientation value	orientation باید یک مقدار TextOrientation باشد
 @msg	orientation must be page or path	orientation باید page یا path باشد
@@ -10531,7 +10431,6 @@ liquify-kind	meshes	مش‌ها
 @msg	page {0} does not exist (the PDF has {1})	صفحهٔ {0} وجود ندارد (PDF دارای {1} صفحه است)
 @msg	page {page} of the PDF has no objects	صفحهٔ {page} از PDF هیچ شیئی ندارد
 @msg	page {page}: `{file}` has {n} {artboards}	صفحهٔ {page}: `{file}` دارای {n} {artboards} است
-@msg	page {page}: `{name}` has {n} {pages}	صفحهٔ {page}: `{name}` دارای {n} {pages} است
 @msg	pages must be a range such as "2-3" or a page number, not {v}	pages باید محدوده‌ای مانند "2-3" یا یک شمارهٔ صفحه باشد، نه {v}
 @msg	pages: {e}	pages: {e}
 @msg	panel group is empty	گروه پنل خالی است
@@ -10543,7 +10442,6 @@ liquify-kind	meshes	مش‌ها
 @msg	panicked while loading	هنگام بارگذاری با خطای بحرانی متوقف شد
 @msg	panicked while loading: {what}	هنگام بارگذاری با خطای بحرانی متوقف شد: {what}
 @msg	parameter `{k}`: {what}	پارامتر `{k}`: {what}
-@msg	parameter `{name}`: {what}	پارامتر `{name}`: {what}
 @msg	parameters must be an object	parameters باید یک شیء باشد
 @msg	params must be an object	params باید یک شیء باشد
 @msg	part of the program isn't valid PostScript text	بخشی از برنامه متن PostScript معتبر نیست
@@ -10706,7 +10604,6 @@ liquify-kind	repeats	تکرارها
 @msg	scale `{s}`: a factor such as 2x, a width (100w), a height (100h) or a resolution (72ppi)	scale `{s}`: یک ضریب مانند 2x، یک عرض (100w)، یک ارتفاع (100h) یا یک وضوح (72ppi)
 @msg	scale must be a number above 0, at most 64	scale باید عددی بزرگ‌تر از ۰ و حداکثر ۶۴ باشد
 @msg	scale must be a number from {_1} to {_2}, not {_3}	scale باید عددی از {_1} تا {_2} باشد، نه {_3}
-@msg	scale must be a number from {_1} to {_2}, not {s}	scale باید عددی از {_1} تا {_2} باشد، نه {s}
 @msg	scale must be non-zero	scale باید غیرصفر باشد
 @msg	scale: give one percentage, or the same width and height, while scale.linked is on (linked: false scales them apart)	scale: تا وقتی scale.linked روشن است، یک درصد یا عرض و ارتفاع یکسان بدهید (linked: false آن‌ها را جداگانه مقیاس‌بندی می‌کند)
 @msg	scale: width ({_1}%) and height ({_2}%) must be equal while scale.linked is on	scale: تا وقتی scale.linked روشن است، عرض ({_1}%) و ارتفاع ({_2}%) باید برابر باشند
@@ -10877,8 +10774,6 @@ liquify-kind	repeats	تکرارها
 @msg	show: {what} is longer than 16 KiB	show: {what} بیشتر از ۱۶ KiB است
 @msg	showOptionsDialog must be true or false	showOptionsDialog باید true یا false باشد
 @msg	side is left or right, not `{other}`	side باید left یا right باشد، نه `{other}`
-@msg	side is left or right, not `{s}`	side باید left یا right باشد، نه `{s}`
-@msg	side is left or right, not `{v}`	side باید left یا right باشد، نه `{v}`
 @msg	size must be "small", "medium", "large" or a number of points over 0 up to {_1}	size باید "small"، "medium"، "large" یا تعداد نقطه‌ای بیشتر از ۰ تا {_1} باشد
 @msg	size must be from 0.1 to 1296 points	size باید از ۰٫۱ تا ۱۲۹۶ نقطه باشد
 @msg	size must be positive	size باید مثبت باشد
@@ -11176,7 +11071,6 @@ liquify-kind	symbols	نمادها
 @msg	the document has never been saved: give `folder`	سند هرگز ذخیره نشده است: `folder` را بدهید
 @msg	the document has no Kinsoku set named '{shown}'	سند مجموعهٔ Kinsoku به نام '{shown}' ندارد
 @msg	the document has no SVG filter named {name}	سند پالایهٔ SVG به نام {name} ندارد
-@msg	the document has no SVG filter named {r}	سند پالایهٔ SVG به نام {r} ندارد
 @msg	the document has no artboard	سند بوم هنری ندارد
 @msg	the document has no artboards	سند هیچ بوم هنری‌ای ندارد
 @msg	the document has no brushes to save	سند قلم‌مویی برای ذخیره ندارد
@@ -11273,7 +11167,6 @@ liquify-kind	symbols	نمادها
 @msg	the guide is hidden or locked	راهنما پنهان یا قفل است
 @msg	the guide is on a hidden or locked layer	راهنما روی لایه‌ای پنهان یا قفل است
 @msg	the header `{cell}` for `{name}` would read back as the variable `{other}`: rename one of them	سرآیند `{cell}` برای `{name}` هنگام خواندن دوباره به‌صورت متغیر `{other}` خوانده می‌شود: نام یکی از آن‌ها را تغییر دهید
-@msg	the header `{header}` for `{name}` would read back as the variable `{other}`: rename one of them	سرآیند `{header}` برای `{name}` هنگام خواندن دوباره به‌صورت متغیر `{other}` خوانده می‌شود: نام یکی از آن‌ها را تغییر دهید
 @msg	the hem is too deep for the banner	لبهٔ دوخت برای بنر بیش از حد عمیق است
 @msg	the host class {_1} describes the member {name} twice	کلاس میزبان {_1} عضو {name} را دو بار توصیف می‌کند
 @msg	the host class {_1} describes {name}, which is not one of its members	کلاس میزبان {_1}، {name} را توصیف می‌کند که یکی از اعضای آن نیست
@@ -11312,7 +11205,6 @@ liquify-kind	symbols	نمادها
 @msg	the iterator's return is not a function	return مربوط به iterator یک تابع نیست
 @msg	the iterator's {name} is not a function	{name} مربوط به iterator یک تابع نیست
 @msg	the job would print more than {MAX_PAGES} pages	این کار بیش از {MAX_PAGES} صفحه چاپ می‌کند
-@msg	the job would print more than {_1} pages	این کار بیش از {_1} صفحه چاپ می‌کند
 @msg	the key store can't read or keep the key	مخزن کلید نمی‌تواند کلید را بخواند یا نگه دارد
 @msg	the key store failed ({e})	مخزن کلید ناموفق بود ({e})
 @msg	the key store is locked or can't be reached ({e})	مخزن کلید قفل است یا در دسترس نیست ({e})
@@ -11333,7 +11225,6 @@ liquify-kind	symbols	نمادها
 @msg	the library has another item of that kind named `{name}`	کتابخانه مورد دیگری از آن نوع به نام `{name}` دارد
 @msg	the library has no group `{name}`	کتابخانه گروه `{name}` ندارد
 @msg	the library has no item `{item}`	کتابخانه مورد `{item}` ندارد
-@msg	the library has no item `{other}`	کتابخانه مورد `{other}` ندارد
 @msg	the library holds {MAX_GROUPS} groups already	کتابخانه از قبل {MAX_GROUPS} گروه دارد
 @msg	the library holds {MAX_ITEMS} items of this kind already	کتابخانه از قبل {MAX_ITEMS} مورد از این نوع دارد
 @msg	the library item is damaged	مورد کتابخانه آسیب دیده است
@@ -11639,15 +11530,12 @@ liquify-kind	symbols	نمادها
 @msg	the {locale} pack is still installing	بستهٔ {locale} هنوز در حال نصب است
 @msg	the {name} profile can't be read: {e}	نمایهٔ {name} خوانده نمی‌شود: {e}
 @msg	the {name} profile's [Normal Character Style] has attributes charStyle.new does not take	[سبک کاراکتر عادی] نمایهٔ {name} ویژگی‌هایی دارد که charStyle.new نمی‌پذیرد
-@msg	the {tool} tool has no options	ابزار {tool} گزینه‌ای ندارد
 @msg	the {what} is too long	{what} بیش از حد طولانی است
 @msg	there are no colour swatches to draw	نمونه‌رنگی برای رسم وجود ندارد
 @msg	there are no objects to release	شیئی برای رهاسازی وجود ندارد
 @msg	there are no printer settings to open here	در اینجا تنظیمات چاپگری برای باز کردن وجود ندارد
 @msg	there is already a design named `{name}`	از قبل طراحی‌ای به نام `{name}` وجود دارد
-@msg	there is already a design named `{to}`	از قبل طراحی‌ای به نام `{to}` وجود دارد
 @msg	there is already a toolbar named `{name}`	از قبل نوارابزاری به نام `{name}` وجود دارد
-@msg	there is already a toolbar named `{to}`	از قبل نوارابزاری به نام `{to}` وجود دارد
 @msg	there is no Language pack for {locale}	بستهٔ زبانی برای {locale} وجود ندارد
 @msg	there is no action set “{_1}”	مجموعهٔ کنش «{_1}» وجود ندارد
 @msg	there is no artboard for the sheet	بوم هنری‌ای برای برگه وجود ندارد
@@ -11694,8 +11582,6 @@ liquify-kind	symbols	نمادها
 @msg	this is not a collection of text	این یک مجموعهٔ متن نیست
 @msg	this is not a page item	این یک مورد صفحه نیست
 @msg	this is not a {_1}	این یک {_1} نیست
-@msg	this is not a {class}	این یک {class} نیست
-@msg	this is not a {name}	این یک {name} نیست
 @msg	this is not an HP-GL export	این یک برون‌بری HP-GL نیست
 @msg	this isn't a flat-colour logo ({_1}% of its solid areas match a few flat colours), so Flat Logo mode would turn its gradients into patches: use Color mode instead	این یک لوگوی رنگ تخت نیست ({_1}٪ از ناحیه‌های یکدست آن با چند رنگ تخت مطابقت دارد)، بنابراین حالت لوگوی تخت گرادیان‌های آن را به لکه‌ها تبدیل می‌کند: به‌جای آن از حالت رنگ استفاده کنید
 @msg	this library cannot add items to a drawing	این کتابخانه نمی‌تواند موردی به طرح اضافه کند
@@ -11824,8 +11710,6 @@ diagnostics	ui	رابط کاربری
 @msg	unknown artboardLayout key `{k}` (layout, columns, rows, spacing, rightToLeft)	کلید ناشناختهٔ `{k}` در artboardLayout (layout، columns، rows، spacing، rightToLeft)
 @msg	unknown artboardLayout key `{k}` (layout, columns, spacing, rightToLeft)	کلید ناشناختهٔ `{k}` در artboardLayout (layout، columns، spacing، rightToLeft)
 @msg	unknown attribute `{attribute}`	ویژگی ناشناختهٔ `{attribute}`
-@msg	unknown attribute `{key}`	ویژگی ناشناختهٔ `{key}`
-@msg	unknown attribute `{k}`	ویژگی ناشناختهٔ `{k}`
 @msg	unknown axis `{other}` (vertical|horizontal|free)	محور ناشناختهٔ `{other}` (vertical|horizontal|free)
 @msg	unknown blend mode `{b}`	حالت ترکیب ناشناختهٔ `{b}`
 @msg	unknown blend mode {b}	حالت ترکیب ناشناختهٔ {b}
@@ -11841,19 +11725,15 @@ diagnostics	ui	رابط کاربری
 @msg	unknown colour profile: {0}	نمایهٔ رنگ ناشناخته: {0}
 @msg	unknown command `{0}`	فرمان ناشناختهٔ `{0}`
 @msg	unknown command `{0}`; did you mean `{1}`?	فرمان ناشناختهٔ `{0}`؛ منظورتان `{1}` بود؟
-@msg	unknown command `{id}`	فرمان ناشناختهٔ `{id}`
 @msg	unknown command ui.character.{other}	فرمان ناشناختهٔ ui.character.{other}
 @msg	unknown command {SET_FOLD_ANGLE}	فرمان ناشناختهٔ {SET_FOLD_ANGLE}
 @msg	unknown control `{name}`: fillStroke, coloring, drawMode or screenMode	کنترل ناشناختهٔ `{name}`: fillStroke، coloring، drawMode یا screenMode
 @msg	unknown dither `{d}` (diffusion, pattern, noise or none)	dither ناشناختهٔ `{d}` (diffusion، pattern، noise یا none)
 @msg	unknown docking command `{id}`	فرمان داک ناشناختهٔ `{id}`
 @msg	unknown effect `{effect}`	جلوهٔ ناشناختهٔ `{effect}`
-@msg	unknown effect `{e}`	جلوهٔ ناشناختهٔ `{e}`
-@msg	unknown effect `{id}`	جلوهٔ ناشناختهٔ `{id}`
 @msg	unknown effect {_1}	جلوهٔ ناشناختهٔ {_1}
 @msg	unknown end {e}	انتهای ناشناختهٔ {e}
 @msg	unknown field `{field}`	فیلد ناشناختهٔ `{field}`
-@msg	unknown field `{key}`	فیلد ناشناختهٔ `{key}`
 @msg	unknown flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution or a saved one: see flattener.presets.list)	flattenerPreset ناشناختهٔ `{name}` (High Resolution، Medium Resolution، Low Resolution یا یک پیش‌تنظیم ذخیره‌شده: flattener.presets.list را ببینید)
 @msg	unknown format	قالب ناشناخته
 @msg	unknown format `{f}` (Save writes {_1})	قالب ناشناختهٔ `{f}` (ذخیره {_1} را می‌نویسد)
@@ -11867,11 +11747,8 @@ diagnostics	ui	رابط کاربری
 @msg	unknown grid colours `{name}` (one of {_1})	رنگ‌های شبکهٔ ناشناختهٔ `{name}` (یکی از {_1})
 @msg	unknown gridType `{t}`	gridType ناشناختهٔ `{t}`
 @msg	unknown highlight `{h}`	برجسته‌سازی ناشناختهٔ `{h}`
-@msg	unknown highlight `{v}`	برجسته‌سازی ناشناختهٔ `{v}`
 @msg	unknown intent `{intent}`	هدف ناشناختهٔ `{intent}`
-@msg	unknown intent `{i}`	هدف ناشناختهٔ `{i}`
 @msg	unknown issue kind {id}	نوع مشکل ناشناختهٔ {id}
-@msg	unknown issue kind {v}	نوع مشکل ناشناختهٔ {v}
 @msg	unknown key '{k}'	کلید ناشناختهٔ '{k}'
 @msg	unknown key `{k}`; a font takes name and parts	کلید ناشناختهٔ `{k}`؛ یک قلم name و parts می‌پذیرد
 @msg	unknown key `{k}`; a font takes name, parts and custom	کلید ناشناختهٔ `{k}`؛ یک قلم name، parts و custom می‌پذیرد
@@ -11879,7 +11756,6 @@ diagnostics	ui	رابط کاربری
 @msg	unknown key `{k}`; the keys here are {_1}	کلید ناشناختهٔ `{k}`؛ کلیدهای این‌جا {_1} هستند
 @msg	unknown knockout state {k}	وضعیت ناک‌اوت ناشناختهٔ {k}
 @msg	unknown language `{language}` (one of {_1})	زبان ناشناختهٔ `{language}` (یکی از {_1})
-@msg	unknown language `{l}` (one of {_1})	زبان ناشناختهٔ `{l}` (یکی از {_1})
 @msg	unknown light setting: use color, intensity, rotation, height, softness or behind	تنظیم نور ناشناخته: از color، intensity، rotation، height، softness یا behind استفاده کنید
 @msg	unknown method `{m}` ({_1})	روش ناشناختهٔ `{m}` ({_1})
 @msg	unknown mode `{other}` (gray, rgb, hsb, lab, cmyk or web)	حالت ناشناختهٔ `{other}` (gray، rgb، hsb، lab، cmyk یا web)
@@ -11894,10 +11770,8 @@ diagnostics	ui	رابط کاربری
 @msg	unknown option `{path}.{k}`	گزینهٔ ناشناختهٔ `{path}.{k}`
 @msg	unknown order `{o}`: toggle, front, forward, backward or back	ترتیب ناشناختهٔ `{o}`: toggle، front، forward، backward یا back
 @msg	unknown overprints `{o}` (preserve, simulate or discard)	چاپ روی هم ناشناختهٔ `{o}` (preserve، simulate یا discard)
-@msg	unknown overprints `{v}` (preserve, simulate or discard)	چاپ روی هم ناشناختهٔ `{v}` (preserve، simulate یا discard)
 @msg	unknown panel	پنل ناشناخته
 @msg	unknown panel `{panel}`	پنل ناشناختهٔ `{panel}`
-@msg	unknown panel `{raw}`	پنل ناشناختهٔ `{raw}`
 @msg	unknown paragraph command {id}	فرمان پاراگراف ناشناختهٔ {id}
 @msg	unknown paragraph option {key}	گزینهٔ پاراگراف ناشناختهٔ {key}
 @msg	unknown parameter `{key}`	پارامتر ناشناختهٔ `{key}`
@@ -11905,8 +11779,6 @@ diagnostics	ui	رابط کاربری
 @msg	unknown parameter `{key}`; did you mean `{near}`?	پارامتر ناشناختهٔ `{key}`؛ منظورتان `{near}` بود؟
 @msg	unknown parameter `{key}`; the command takes no parameters	پارامتر ناشناختهٔ `{key}`؛ این فرمان پارامتری نمی‌پذیرد
 @msg	unknown parameter `{key}`; the command takes: {_1}	پارامتر ناشناختهٔ `{key}`؛ این فرمان این‌ها را می‌پذیرد: {_1}
-@msg	unknown parameter `{key}`; the command takes: {keys}	پارامتر ناشناختهٔ `{key}`؛ این فرمان این‌ها را می‌پذیرد: {keys}
-@msg	unknown parameter `{key}`; the command takes: {only}	پارامتر ناشناختهٔ `{key}`؛ این فرمان این‌ها را می‌پذیرد: {only}
 @msg	unknown parameter `{key}`; {why_not}	پارامتر ناشناختهٔ `{key}`؛ {why_not}
 @msg	unknown parameter `{path}`; it takes: {keys}	پارامتر ناشناختهٔ `{path}`؛ این‌ها را می‌پذیرد: {keys}
 @msg	unknown parameter `{path}`; the object takes no keys	پارامتر ناشناختهٔ `{path}`؛ این شیء هیچ کلیدی نمی‌پذیرد
@@ -11916,7 +11788,6 @@ diagnostics	ui	رابط کاربری
 @msg	unknown pieSort `{v}` (none, all or first)	pieSort ناشناختهٔ `{v}` (none، all یا first)
 @msg	unknown plate `{n}`	پلیت ناشناختهٔ `{n}`
 @msg	unknown preference `{key}`	تنظیم ناشناختهٔ `{key}`
-@msg	unknown preference `{k}`	تنظیم ناشناختهٔ `{k}`
 @msg	unknown preset (one of {_1})	پیش‌تنظیم ناشناخته (یکی از {_1})
 @msg	unknown preset `{name}` (high, medium, low or a saved one: see flattener.presets.list)	پیش‌تنظیم ناشناختهٔ `{name}` (high، medium، low یا یک پیش‌تنظیم ذخیره‌شده: flattener.presets.list را ببینید)
 @msg	unknown preset `{name}` (see flattener.presets.list)	پیش‌تنظیم ناشناختهٔ `{name}` (flattener.presets.list را ببینید)
@@ -11924,7 +11795,6 @@ diagnostics	ui	رابط کاربری
 @msg	unknown preset `{name}`: not a built-in or saved preset (see imageTrace.presets)	پیش‌تنظیم ناشناختهٔ `{name}`: پیش‌تنظیم توکار یا ذخیره‌شده نیست (imageTrace.presets را ببینید)
 @msg	unknown profile {id} (see stroke.widthProfile.list)	نمایهٔ ناشناختهٔ {id} (stroke.widthProfile.list را ببینید)
 @msg	unknown proof target `{target}`	هدف نمونهٔ چاپی ناشناختهٔ `{target}`
-@msg	unknown proof target `{t}`	هدف نمونهٔ چاپی ناشناختهٔ `{t}`
 @msg	unknown quotes key `{k}` (double, single)	کلید quotes ناشناختهٔ `{k}` (double، single)
 @msg	unknown reduction `{reduction}` (selective, perceptual, adaptive, web, gray, blackWhite, uniform or document)	روش کاهش ناشناختهٔ `{reduction}` (selective، perceptual، adaptive، web، gray، blackWhite، uniform یا document)
 @msg	unknown resolution `{v}`	وضوح ناشناختهٔ `{v}`
@@ -11940,7 +11810,6 @@ diagnostics	ui	رابط کاربری
 @msg	unknown spacing `{o}` (smooth|steps|distance)	فاصله‌گذاری ناشناختهٔ `{o}` (smooth|steps|distance)
 @msg	unknown tileType `{t}` ({_1})	tileType ناشناختهٔ `{t}` ({_1})
 @msg	unknown tool `{tool}`	ابزار ناشناختهٔ `{tool}`
-@msg	unknown tool `{t}`	ابزار ناشناختهٔ `{t}`
 @msg	unknown tool or command `{key}`	ابزار یا فرمان ناشناختهٔ `{key}`
 @msg	unknown tutorial `{id}` (see learn.list)	آموزش ناشناختهٔ `{id}` (learn.list را ببینید)
 	unknown type	نوع ناشناخته
@@ -11968,7 +11837,6 @@ diagnostics	ui	رابط کاربری
 @msg	variable `{_1}` starts or ends with white space or holds a control character, which a variable library can't hold	متغیر `{_1}` با فاصلهٔ سفید شروع یا تمام می‌شود یا یک کاراکتر کنترلی دارد که کتابخانهٔ متغیر نمی‌تواند آن را نگه دارد
 @msg	variable `{name}` can't be saved in a variable library: rename it to start with a letter or `_`, without spaces or symbols other than `-`, `_` and `.`	متغیر `{name}` را نمی‌توان در کتابخانهٔ متغیر ذخیره کرد: نامش را طوری تغییر دهید که با یک حرف یا `_` شروع شود، بدون فاصله یا نمادهایی جز `-`، `_` و `.`
 @msg	variable `{name}` is a {_1} variable, and this slot takes a {_2} variable	متغیر `{name}` یک متغیر {_1} است و این جایگاه یک متغیر {_2} می‌پذیرد
-@msg	variable `{name}` is already defined	متغیر `{name}` از قبل تعریف شده است
 @msg	variable `{name}` is declared twice	متغیر `{name}` دو بار تعریف شده است
 @msg	variable `{to}` already exists	متغیر `{to}` از قبل وجود دارد
 @msg	variables are locked	متغیرها قفل‌شده‌اند
@@ -12039,7 +11907,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{BEVEL_NAME} must be a string	{BEVEL_NAME} باید یک string باشد
 @msg	{BEVEL_PROFILE} must be 2 to {most} [x, y] points, each share between 0 and 1, from [0, 0] (the cap's edge) to [1, 1] (the side wall)	{BEVEL_PROFILE} باید ۲ تا {most} نقطهٔ [x, y] باشد، هر سهم بین ۰ و ۱، از [0, 0] (لبهٔ درپوش) تا [1, 1] (دیوارهٔ کناری)
 @msg	{C}: no effect at index {from}	{C}: هیچ جلوه‌ای در نمایهٔ {from} نیست
-@msg	{C}: no effect at index {list}	{C}: هیچ جلوه‌ای در نمایهٔ {list} نیست
 @msg	{C}: {_1}: {e}: nothing was installed	{C}: {_1}: {e}: چیزی نصب نشد
 @msg	{DEFAULT_PRESET} is protected and stays	{DEFAULT_PRESET} محافظت‌شده است و باقی می‌ماند
 @msg	{DEFAULT_PRESET} is protected: save the settings under another name	{DEFAULT_PRESET} محافظت‌شده است: تنظیمات را با نام دیگری ذخیره کنید
@@ -12064,7 +11931,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{_1} cannot be used on Windows	{_1} را نمی‌توان در Windows استفاده کرد
 @msg	{_1} cannot hold objects	{_1} نمی‌تواند شیء نگه دارد
 @msg	{_1} clashes with a built-in profile name	{_1} با نام یک نمایهٔ داخلی تداخل دارد
-@msg	{_1} failed: {e}	{_1} ناموفق بود: {e}
 @msg	{_1} files	فایل‌های {_1}
 @msg	{_1} files are written by file.saveAsTemplate	فایل‌های {_1} با file.saveAsTemplate نوشته می‌شوند
 @msg	{_1} files can be opened but not written (see document.formats)	فایل‌های {_1} را می‌توان باز کرد اما نمی‌توان نوشت (document.formats را ببینید)
@@ -12131,7 +11997,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{at}.{key} is longer than {MAX_NAME_BYTES} bytes	{at}.{key} بلندتر از {MAX_NAME_BYTES} بایت است
 @msg	{at}.{key} must be a string	{at}.{key} باید یک string باشد
 @msg	{at}: the action has more than {MAX_ACTION_STEPS} steps	{at}: کنش بیش از {MAX_ACTION_STEPS} گام دارد
-@msg	{at}: {msg}	{at}: {msg}
 @msg	{a}..{b} is not a word of {_1}'s text	{a}..{b} یک کلمه از متن {_1} نیست
 @msg	{bpp}-bit bitmaps can't be read	بیت‌مپ‌های {bpp} بیتی خواندنی نیستند
 @msg	{bytes} bytes of text (limit {MAX_INPUT_TEXT})	{bytes} بایت متن (حد {MAX_INPUT_TEXT})
@@ -12139,22 +12004,17 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{class}.{key} must be a number	{class}.{key} باید عدد باشد
 @msg	{class}.{key} must be from {min} to {max}	{class}.{key} باید از {min} تا {max} باشد
 @msg	{class}.{name} is not available yet	{class}.{name} هنوز در دسترس نیست
-@msg	{code}: {0}	{code}: {0}
 @msg	{command} didn't create an object	{command} شیئی نساخت
 	{count} of {total} artboards	{count} از {total} بوم هنری
 @msg	{count} presets are more than one file holds ({TRACE_PRESET_MAX_COUNT}): export fewer with `names`	{count} پیش‌تنظیم بیشتر از گنجایش یک فایل ({TRACE_PRESET_MAX_COUNT}) است: با `names` تعداد کمتری برون‌بری کنید
 @msg	{depth}-bit PSD files in this colour mode can't be read	فایل‌های PSD {depth} بیتی در این حالت رنگ خواندنی نیستند
-@msg	{dest}: {e}	{dest}: {e}
-@msg	{dir}: {e}	{dir}: {e}
 @msg	{doc} has no folder	{doc} پوشه ندارد
 	{dropped}, {cut}	{dropped}، {cut}
 	{effect} is already applied	{effect} از قبل اعمال شده است
 @msg	{e} (these files stay written: {paths})	{e} (این فایل‌ها نوشته‌شده باقی می‌مانند: {paths})
 @msg	{e} ({sent} of {_1} print jobs were sent)	{e} ({sent} از {_1} کار چاپ ارسال شد)
-@msg	{e}.{m} is not available yet	{e}.{m} هنوز در دسترس نیست
 @msg	{e}; its editing data couldn't be read either ({why})	{e}؛ دادهٔ ویرایش آن نیز خوانده نشد ({why})
 @msg	{field} takes text	{field} متن می‌پذیرد
-@msg	{field}: {e}	{field}: {e}
 @msg	{file} is not a plug-in that failed to load (see plugin.list's failed)	{file} افزونه‌ای نیست که بارگذاری آن ناموفق بوده باشد (failed در plugin.list را ببینید)
 @msg	{file} isn't linked	{file} پیوند نشده است
 @msg	{file} names more than one linked JavaScript file	{file} بیش از یک فایل JavaScript پیوندشده را نام می‌برد
@@ -12164,8 +12024,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 	{folders} and {files} searched	{folders} و {files} جستجو شد
 @msg	{folder} is not a package folder	{folder} پوشهٔ بسته نیست
 @msg	{folder}: more than {max} files and folders	{folder}: بیش از {max} فایل و پوشه
-@msg	{folder}: the folder's path is not valid Unicode	{folder}: مسیر پوشه یونیکد معتبر نیست
-@msg	{folder}: {e}	{folder}: {e}
 	{format} Options	گزینه‌های {format}
 	{format}; {size}; {detail}	{format}؛ {size}؛ {detail}
 	{glyph} belongs to {base} (U+{base_code}) {place}; your selection is {sel} (U+{code}).	{glyph} به {base} (U+{base_code}) {place} تعلق دارد؛ انتخاب شما {sel} (U+{code}) است.
@@ -12179,7 +12037,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{id} is no top-level layer	{id} لایهٔ سطح بالا نیست
 @msg	{id} is not a slice	{id} برش نیست
 @msg	{id} is not available	{id} در دسترس نیست
-@msg	{id} is not available now	{id} اکنون در دسترس نیست
 @msg	{id} opens another app: only the person at the keyboard can run it	{id} برنامهٔ دیگری را باز می‌کند: فقط کسی که پشت صفحه‌کلید است می‌تواند آن را اجرا کند
 @msg	{key} cannot be set on a Repeat	{key} را نمی‌توان روی تکرار تنظیم کرد
 @msg	{key} cannot be set on a blend	{key} را نمی‌توان روی ترکیب تنظیم کرد
@@ -12200,8 +12057,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{key} must be a paint object (color, none, swatch or gradient), got {v}	{key} باید یک شیء رنگ‌آمیزی (color، none، swatch یا gradient) باشد، دریافت‌شده: {v}
 @msg	{key} must be a percentage {min}..100	{key} باید درصدی در بازهٔ {min}..۱۰۰ باشد
 @msg	{key} must be a positive number, not {n}	{key} باید عدد مثبت باشد، نه {n}
-@msg	{key} must be a positive number, not {v}	{key} باید عدد مثبت باشد، نه {v}
-@msg	{key} must be a string	{key} باید یک string باشد
 @msg	{key} must be an array of non-negative integer object ids	{key} باید آرایه‌ای از شناسه‌های شیء با عدد صحیح نامنفی باشد
 @msg	{key} must be more than 0 and at most 3999856 points	{key} باید بیشتر از ۰ و حداکثر ۳۹۹۹۸۵۶ پوینت باشد
 @msg	{key} must be one of {_1}	{key} باید یکی از {_1} باشد
@@ -12230,9 +12085,7 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{k} is too long (at most {MAX_TEXT} characters)	{k} بیش از حد بلند است (حداکثر {MAX_TEXT} کاراکتر)
 @msg	{k} must be > 0	{k} باید > ۰ باشد
 @msg	{k} must be a number (pt) or a length such as "210 mm"	{k} باید عدد (pt) یا طولی مانند "210 mm" باشد
-@msg	{k} must be a number from {min} to {max}	{k} باید عددی از {min} تا {max} باشد
 @msg	{k} must be a number or "auto"	{k} باید عدد یا "auto" باشد
-@msg	{k} must be a string	{k} باید یک string باشد
 @msg	{k} must be text	{k} باید متن باشد
 @msg	{k} must be true or false	{k} باید true یا false باشد
 @msg	{k} must be {{size?, position?}}	{k} باید {{size?, position?}} باشد
@@ -12252,7 +12105,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{label} currently requires a path, compound path, type, group, blend or symbol instance. Expand other objects first.	{label} در حال حاضر به مسیر، مسیر مرکب، متن، گروه، ترکیب یا نمونهٔ نماد نیاز دارد. ابتدا اشیای دیگر را گسترش دهید.
 @msg	{label} draws no faces for this object	{label} برای این شیء هیچ وجهی رسم نمی‌کند
 @msg	{label} draws the source art for this object instead of its 3D surface	{label} به‌جای سطح سه‌بعدی این شیء، طرح منبع آن را رسم می‌کند
-@msg	{label} failed: {e}	{label} ناموفق بود: {e}
 @msg	{label} files hold real numbers up to {max}, and the page of artboard {n}, {side} pt long, needs larger ones: choose PDF 1.6 or later without a PDF/X standard, or a smaller artboard	فایل‌های {label} اعداد حقیقی را تا {max} نگه می‌دارند، و صفحهٔ بوم هنری {n} با طول {side} pt به اعداد بزرگ‌تری نیاز دارد: PDF 1.6 یا بالاتر را بدون استاندارد PDF/X انتخاب کنید، یا بوم هنری کوچک‌تری
 @msg	{label} keeps 1 of the document's {n} artboards: the file reopens with one. Turn on Preserve Editing Capabilities to keep them all.	{label} فقط ۱ بوم هنری از {n} بوم هنری سند را نگه می‌دارد: فایل با یک بوم هنری دوباره باز می‌شود. برای نگه‌داشتن همهٔ آن‌ها، «حفظ قابلیت‌های ویرایش» را روشن کنید.
 @msg	{label} must be a number	{label} باید عدد باشد
@@ -12260,14 +12112,12 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{label} must be a number at most {max}	{label} باید عددی حداکثر {max} باشد
 @msg	{label} must be a number from -1296 to 1296	{label} باید عددی از -۱۲۹۶ تا ۱۲۹۶ باشد
 @msg	{label} must be a number from 1 to 10000	{label} باید عددی از ۱ تا ۱۰۰۰۰ باشد
-@msg	{label} must be a number from {min} to {max}	{label} باید عددی از {min} تا {max} باشد
 @msg	{label} must be a number of at least 0.1	{label} باید عددی دست‌کم ۰٫۱ باشد
 @msg	{label} must be a whole number from {min} to {max}	{label} باید عدد صحیحی از {min} تا {max} باشد
 @msg	{label} must be at most {max} characters	{label} باید حداکثر {max} کاراکتر باشد
 @msg	{label} must be one character	{label} باید یک کاراکتر باشد
 @msg	{label} on a group needs paths, compound paths, type, groups, clipping groups, blends and symbol instances: release or expand its {what} first.	{label} روی گروه به مسیرها، مسیرهای مرکب، متن، گروه‌ها، گروه‌های برشی، ترکیب‌ها و نمونه‌های نماد نیاز دارد: ابتدا {what} آن را آزاد یا گسترش دهید.
 @msg	{label} on a group takes at most {MAX_MEMBERS} objects	{label} روی گروه حداکثر {MAX_MEMBERS} شیء می‌گیرد
-@msg	{label} produced an empty result	{label} نتیجهٔ خالی داد
 @msg	{label} produced an empty result: a line or other open path encloses no area; to include it, apply Object › Path › Outline Stroke to it first	{label} نتیجهٔ خالی داد: خط یا مسیر باز دیگری ناحیه‌ای را محصور نمی‌کند؛ برای گنجاندن آن، ابتدا شیء › مسیر › خط دور ضربه را روی آن اعمال کنید
 @msg	{label} requires a group holding a shape with at least two anchors	{label} به گروهی نیاز دارد که شکلی با دست‌کم دو لنگر داشته باشد
 @msg	{label} requires a shape with at least two anchors	{label} به شکلی با دست‌کم دو لنگر نیاز دارد
@@ -12278,7 +12128,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{label}: {e} to cut with the open paths; select fewer paths	{label}: {e} برای برش با مسیرهای باز؛ مسیرهای کمتری انتخاب کنید
 @msg	{label}…	{label}…
 @msg	{message} (no window to ask in)	{message} (پنجره‌ای برای پرسیدن وجود ندارد)
-@msg	{message}: {path}	{message}: {path}
 @msg	{method} needs a File	{method} به یک File نیاز دارد
 @msg	{mode_key} is one of {ERASER_MODES}, not `{id}`	{mode_key} یکی از {ERASER_MODES} است، نه `{id}`
 @msg	{mode_key} is one of {ERASER_MODES}, not {other}	{mode_key} یکی از {ERASER_MODES} است، نه {other}
@@ -12295,8 +12144,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{name} is not an RGB profile	{name} نمایهٔ RGB نیست
 @msg	{name} must be a TextFrame or null	{name} باید یک TextFrame یا null باشد
 @msg	{name} must be a finite number	{name} باید عددی متناهی باشد
-@msg	{name} must be a number	{name} باید عدد باشد
-@msg	{name} must be called with new	{name} باید با new فراخوانی شود
 @msg	{name} must be from -1296 to 1296 points	{name} باید از -۱۲۹۶ تا ۱۲۹۶ پوینت باشد
 @msg	{name} must be from 1 to 10000 percent	{name} باید از ۱ تا ۱۰۰۰۰ درصد باشد
 @msg	{name} must be {range} (got {v})	{name} باید {range} باشد (دریافت‌شده: {v})
@@ -12308,7 +12155,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{name}: a file dialog cannot open inside a callback of a built-in function, a getter, a conversion or a file $.evalFile runs; call it from the script's own code	{name}: کادر گفتگوی فایل نمی‌تواند درون callback یک تابع داخلی، یک getter، یک تبدیل یا فایلی که $.evalFile اجرا می‌کند باز شود؛ آن را از کد خود اسکریپت فراخوانی کنید
 @msg	{name}: give a message	{name}: یک پیام بدهید
 @msg	{name}: give the text the field starts with	{name}: متنی را بدهید که فیلد با آن شروع می‌شود
-@msg	{name}: larger than {MAX_FILE} bytes	{name}: بزرگ‌تر از {MAX_FILE} بایت
 @msg	{name}: line {line}, column {column} of {file}: {e} (internal)	{name}: خط {line}، ستون {column} از {file}: {e} (داخلی)
 @msg	{name}: line {line}, column {column} of {file}: {e} (limit)	{name}: خط {line}، ستون {column} از {file}: {e} (حد)
 @msg	{name}: line {line}, column {column} of {file}: {e} (stopped)	{name}: خط {line}، ستون {column} از {file}: {e} (متوقف‌شده)
@@ -12329,14 +12175,11 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{name}: the text the field starts with is longer than 16 KiB	{name}: متنی که فیلد با آن شروع می‌شود بیش از ۱۶ KiB است
 @msg	{name}: the title is longer than 256 bytes	{name}: عنوان بیش از ۲۵۶ بایت است
 @msg	{name}: the two frames are in different documents	{name}: دو قاب در سندهای متفاوت هستند
-@msg	{name}: {err}	{name}: {err}
-@msg	{name}: {e}	{name}: {e}
 @msg	{name}: {e} (internal)	{name}: {e} (داخلی)
 @msg	{name}: {e} (limit)	{name}: {e} (حد)
 @msg	{name}: {e} (stopped)	{name}: {e} (متوقف‌شده)
 @msg	{name}: {e} (syntax)	{name}: {e} (نحوی)
 @msg	{name}: {e} (thrown)	{name}: {e} (پرتاب‌شده)
-@msg	{name}: {m}	{name}: {m}
 @msg	{native}; its embedded preview can't be read either ({e})	{native}؛ پیش‌نمایش جای‌گذاری‌شدهٔ آن نیز خوانده نمی‌شود ({e})
 @msg	{none} (give ids, id or item to edit an object's)	{none} (برای ویرایش مورد یک شیء، ids، id یا item را بدهید)
 @msg	{note}) ({more}	{note}) ({more}
@@ -12416,8 +12259,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{path}: no file system here (pass dataBase64 to open; omit the path to get dataBase64)	{path}: اینجا سیستم فایلی وجود ندارد (برای باز کردن dataBase64 را بدهید؛ برای گرفتن dataBase64 مسیر را حذف کنید)
 @msg	{path}: not a PNG, JPEG, WebP, TIFF or BMP image	{path}: تصویر PNG، JPEG، WebP، TIFF یا BMP نیست
 @msg	{path}: not a file	{path}: فایل نیست
-@msg	{path}: {error}	{path}: {error}
-@msg	{path}: {e}	{path}: {e}
 	{people} contributors · {commits} commits	{people} مشارکت‌کننده · {commits} کامیت
 	{percent}% opacity	کدری {percent}٪
 	{pos} of {total}: {name}	{pos} از {total}: {name}
@@ -12443,7 +12284,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{target} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead, or pass acknowledgeLoss: true to replace it anyway	{target} فایلی است که این سند از آن خوانده شده، و در خواندن آن چیزهایی کنار گذاشته شد ({what}): نوشتن روی آن، آن‌ها را برای همیشه از بین می‌برد. به جای آن فایل دیگری بنویسید، یا برای جایگزینی آن به هر حال acknowledgeLoss: true را بدهید
 	{time}, {calls}	{time}، {calls}
 	{title} (selection)	{title} (انتخاب)
-@msg	{title}: not saved, so not closed	{title}: ذخیره نشد، پس بسته نشد
 	{toolbar}, in the {tool} group	{toolbar}، در گروه {tool}
 	{tool} Options	گزینه‌های {tool}
 	{tool} Tool Options	گزینه‌های ابزار {tool}
@@ -12459,35 +12299,24 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{what} can't be intertwined	{what} را نمی‌توان درهم‌تنید
 @msg	{what} doesn't fit the paper with its bleed and marks	{what} با حاشیهٔ اضافی و علامت‌هایش در کاغذ جا نمی‌شود
 @msg	{what} is at most {max}	{what} حداکثر {max} است
-@msg	{what} is not a function	{what} تابع نیست
 @msg	{what} is not available yet	{what} هنوز در دسترس نیست
 @msg	{what} is not iterable	{what} پیمایش‌پذیر نیست
 @msg	{what} is outside the canvas	{what} بیرون از بوم است
 @msg	{what} is too long	{what} بیش از حد طولانی است
 @msg	{what} must be a File	{what} باید یک File باشد
 @msg	{what} must be a color object	{what} باید یک شیء رنگ باشد
-@msg	{what} must be a finite number	{what} باید عددی متناهی باشد
-@msg	{what} must be a number	{what} باید عدد باشد
-@msg	{what} must be a string	{what} باید یک string باشد
 @msg	{what} must be a string or a number	{what} باید یک string یا عدد باشد
 @msg	{what} must be a whole number from 1 or a range	{what} باید عدد صحیحی از ۱ به بالا یا یک محدوده باشد
-@msg	{what} must be a whole number from {lo} to {hi}	{what} باید عدد صحیحی از {lo} تا {hi} باشد
-@msg	{what} must be a whole number from {min} to {max}	{what} باید عدد صحیحی از {min} تا {max} باشد
 @msg	{what} must be a {c}	{what} باید یک {c} باشد
 @msg	{what} must be a {enumeration} value	{what} باید مقداری از {enumeration} باشد
-@msg	{what} must be a {e} value	{what} باید مقداری از {e} باشد
 @msg	{what} must be an array of lengths	{what} باید یک array از طول‌ها باشد
 @msg	{what} must be an array of two numbers	{what} باید یک array از دو عدد باشد
 @msg	{what} must be an integer from 0 to 2^53 - 1	{what} باید عدد صحیحی از ۰ تا ۲^۵۳ - ۱ باشد
-@msg	{what} must be an object	{what} باید یک شیء باشد
 @msg	{what} must be at least 1 and at most 776.19	{what} باید دست‌کم ۱ و حداکثر ۷۷۶٫۱۹ باشد
 @msg	{what} must be from 0 to 3999856 points	{what} باید از ۰ تا ۳۹۹۹۸۵۶ پوینت باشد
 @msg	{what} must be from {lo} to {hi}	{what} باید از {lo} تا {hi} باشد
-@msg	{what} must be more than 0 and at most 3999856 points	{what} باید بیشتر از ۰ و حداکثر ۳۹۹۹۸۵۶ پوینت باشد
-@msg	{what} must be true or false	{what} باید true یا false باشد
 @msg	{what} must name a {kind}	{what} باید نام یک {kind} را ببرد
 @msg	{what} names no {kind}: {name}	{what} به هیچ {kind} اشاره نمی‌کند: {name}
-@msg	{what} needs a File	{what} به یک File نیاز دارد
 @msg	{what} needs a length that is not 0	{what} به طولی غیر از ۰ نیاز دارد
 @msg	{what} points outside memory	{what} به بیرون از حافظه اشاره می‌کند
 @msg	{what} takes at most {MAX_DASHES} lengths	{what} حداکثر {MAX_DASHES} طول می‌گیرد
@@ -12518,7 +12347,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{what}: this is not a ScriptUI window or control	{what}: این یک پنجره یا کنترل ScriptUI نیست
 @msg	{what}: this is not a list	{what}: این یک فهرست نیست
 @msg	{what}: this is not a list item	{what}: این یک مورد فهرست نیست
-@msg	{what}: {m}	{what}: {m}
 @msg	{what}: {name} is not a language alternative array	{what}: {name} یک array جایگزین زبانی نیست
 @msg	{what}: {name} is not a simple property	{what}: {name} یک ویژگی ساده نیست
 @msg	{what}: {name} is not a valid property name	{what}: {name} نام ویژگی معتبری نیست
@@ -12535,7 +12363,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	“{_1}” asks for a heavy budget (each run up to {minutes} minutes and {times} times the usual instructions): a person has to approve it in the desktop app, or pass `allowHeavy: true` in a session started with --allow-plugin-grants	«{_1}» بودجهٔ سنگینی درخواست می‌کند (هر اجرا تا {minutes} دقیقه و {times} برابر دستورالعمل‌های معمول): یک شخص باید آن را در برنامهٔ دسکتاپ تأیید کند، یا `allowHeavy: true` را در نشستی بدهید که با --allow-plugin-grants شروع شده باشد
 	“{file}” is protected by a password.	«{file}» با گذرواژه محافظت شده است.
 	“{name}” already exists. Replace it?	«{name}» از قبل وجود دارد. جایگزین شود؟
-@msg	“{name}” asks for a heavy budget (each run up to {minutes} minutes and {times} times the usual instructions): a person has to approve it in the desktop app, or pass `allowHeavy: true` in a session started with --allow-plugin-grants	«{name}» بودجهٔ سنگینی درخواست می‌کند (هر اجرا تا {minutes} دقیقه و {times} برابر دستورالعمل‌های معمول): یک شخص باید آن را در برنامهٔ دسکتاپ تأیید کند، یا `allowHeavy: true` را در نشستی بدهید که با --allow-plugin-grants شروع شده باشد
 @msg	“{name}” asks for the permissions {asked}: a person has to approve them in the desktop app, or pass `grant` in a session started with --allow-plugin-grants	«{name}» مجوزهای {asked} را درخواست می‌کند: یک شخص باید آن‌ها را در برنامهٔ دسکتاپ تأیید کند، یا `grant` را در نشستی بدهید که با --allow-plugin-grants شروع شده باشد
 @msg	“{name}” is another module than the plug-in with id {_1} and would get the settings and cache kept for it: install it with `replace: true` once the user agrees	«{name}» ماژولی غیر از افزونه با شناسهٔ {_1} است و تنظیمات و حافظهٔ نهانی را که برای آن نگه داشته شده می‌گیرد: پس از موافقت کاربر، آن را با `replace: true` نصب کنید
 @msg	“{name}” is not a file	«{name}» فایل نیست

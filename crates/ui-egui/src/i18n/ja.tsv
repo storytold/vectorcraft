@@ -5229,7 +5229,6 @@ swatch	Bright Violet	ビビッドバイオレット
 @msg	at this scale the drawing is {w} × {h} pt, more than the canvas holds: choose a smaller scale or fit it to the artboard	この縮尺では図面が {w} × {h} pt になり、カンバスに収まりません: 縮尺を小さくするか、アートボードに合わせてください
 @msg	the scale is not a usable number	縮尺が有効な数値ではありません
 @msg	the drawing is too large to open	図面が大きすぎて開けません
-@msg	scale must be a number from {_1} to {_2}, not {_3}	scale は {_1} から {_2} までの数値にしてください ({_3} は指定できません)
 @msg	an image has no pixels and was left out	ピクセルがない画像を省略しました
 @msg	object {0} cannot have children	オブジェクト {0} には子オブジェクトを含められません
 @msg	range `{s}` is empty	範囲 `{s}` が空です
@@ -5576,7 +5575,6 @@ variable-list-end	{0}, {1}	{0}、{1}
 @msg	colorTable.shifted: `{k}` names a color another key names	colorTable.shifted: `{k}` は別のキーと同じカラーを指しています
 @msg	colorTable.{what}: `{h}` is not a colour such as "#ff8800"	colorTable.{what}: `{h}` は「#ff8800」のような形式のカラーではありません
 @msg	colorTable.{what}: at most {MAX_TABLE} colours	colorTable.{what}: 指定できるカラーは {MAX_TABLE} 色までです
-@msg	no artboard {i} (0-based; the document has {_1})	アートボード {i} はありません (番号は 0 始まり、このドキュメントには {_1} 個あります)
 @msg	no selected slice in the image: select slices, or save all of them	画像内に選択されたスライスがありません: スライスを選択するか、すべてのスライスを保存してください
 @msg	nothing to save: the document has no visible art	保存するものがありません: ドキュメントに表示されているアートがありません
 @msg	percent must be above 0 and at most 6400, not {p}	percent は 0 より大きく 6400 以下にしてください ({p} は指定できません)
@@ -5775,7 +5773,6 @@ variable-list-end	{0}, {1}	{0}、{1}
 @msg	internal error: {msg} (please report this bug)	内部エラー: {msg} (このバグを報告してください)
 @msg	the background worker stopped	バックグラウンド処理が停止しました
 @msg	the blend has no spine	ブレンドにスパインがありません
-@msg	{_1} failed: {e}	{_1} に失敗しました: {e}
 @msg	{label}…	{label}…
 @msg	no blend options	ブレンドオプションがありません
 @msg	bad color {v}	カラー {v} が正しくありません
@@ -5808,7 +5805,6 @@ variable-list-end	{0}, {1}	{0}、{1}
 @msg	`{tool}` isn't a freehand tool	`{tool}` はフリーハンドツールではありません
 @msg	bad colour `{hex}` (#rrggbb)	カラー `{hex}` が正しくありません (#rrggbb の形式で指定してください)
 @msg	no gradient stop or freeform point is selected	グラデーションの分岐点またはフリーフォームポイントが選択されていません
-@msg	no graphic style `{n}`	グラフィックスタイル `{n}` が見つかりません
 @msg	select two or more graphic styles to merge	統合するグラフィックスタイルを 2 つ以上選択してください
 @msg	the PDF is no longer loaded	PDF はもう読み込まれていません
 @msg	no such layer or object	指定されたレイヤーまたはオブジェクトが見つかりません
@@ -5829,7 +5825,6 @@ variable-list-end	{0}, {1}	{0}、{1}
 @msg	give `at` or `clear`, not both	`at` または `clear` のどちらか一方を指定してください
 @msg	plane must be left, right or ground	plane には left、right、ground のいずれかを指定してください
 @msg	missing `id` (see plugin.list)	`id` が指定されていません (plugin.list を参照)
-@msg	no plug-in {id} is installed	プラグイン {id} はインストールされていません
 @msg	{_1} is a live effect (Effect › Plug-ins)	{_1} はライブ効果です (「効果 › プラグイン」から使用してください)
 @msg	{_1} is an exporter (File › Export › Export As…)	{_1} は書き出しプラグインです (「ファイル › 書き出し › 形式を指定して書き出し…」から使用してください)
 @msg	`documentData` is {size} bytes (limit {MAX_DOCUMENT_DATA})	`documentData` は {size} バイトです (上限 {MAX_DOCUMENT_DATA})
@@ -5840,7 +5835,6 @@ variable-list-end	{0}, {1}	{0}、{1}
 @msg	`{name}` is a built-in preset and stays	`{name}` は組み込みのプリセットのため削除できません
 @msg	a swatch or color group named `{n}` exists	`{n}` という名前のスウォッチまたはカラーグループはすでに存在します
 @msg	no print preset named `{base}`	`{base}` という名前のプリントプリセットが見つかりません
-@msg	no print preset named `{name}`	`{name}` という名前のプリントプリセットが見つかりません
 @msg	no saved print preset named `{name}` ({DEFAULT_PRESET} is protected: start a new one from it)	`{name}` という名前の保存済みプリントプリセットが見つかりません ({DEFAULT_PRESET} は保護されています: これを元に新しいプリセットを作成してください)
 @msg	print settings are not an object	プリント設定がオブジェクト形式ではありません
 @msg	no colour group `{g}`	カラーグループ `{g}` が見つかりません
@@ -5874,7 +5868,6 @@ variable-list-end	{0}, {1}	{0}、{1}
 @msg	choice must be "merge" or "add", not `{choice}`	choice には "merge" または "add" を指定してください (`{choice}` は指定できません)
 @msg	`{name}` has no options	`{name}` にはオプションがありません
 @msg	no swatch `{name}`	スウォッチ `{name}` が見つかりません
-@msg	`{color}` is not a colour (#rrggbb or a preset name)	`{color}` はカラーではありません (#rrggbb またはプリセット名で指定してください)
 @msg	give the path `id` and the width point `index`	パスの `id` と幅ポイントの `index` を指定してください
 @msg	no such width point	指定された幅ポイントが見つかりません
 @msg	`single` must be `incoming` or `outgoing`	`single` は `incoming` または `outgoing` にしてください
@@ -6195,7 +6188,6 @@ liquify-list-end	{0}, {1}	{0}、{1}
 @msg	Only the person at the keyboard can allow a script's file access	スクリプトのファイルアクセスを許可できるのはキーボードの前にいる人だけです
 @msg	A script is given at most 2,048 files: the files picked after them were left out	スクリプトに渡せるファイルは 2,048 個までのため、それ以降に選んだファイルは除外されました
 @msg	Copied the link info	リンク情報をコピーしました
-@msg	Exported {path}	{path} を書き出しました
 @msg	no CSS to copy: select objects with CSS of their own	コピーする CSS がありません: 独自の CSS を持つオブジェクトを選択してください
 @msg	unknown highlight `{h}`	`{h}` は不明なハイライトの指定です
 @msg	unknown overprints `{o}` (preserve, simulate or discard)	`{o}` は不明なオーバープリントの指定です (preserve、simulate、discard のいずれか)
@@ -6293,7 +6285,6 @@ liquify-list-end	{0}, {1}	{0}、{1}
 @msg	the active fill or stroke is drawn through an opacity mask: give `color`	アクティブな塗りまたは線は不透明マスクを通して描画されます：`color` を指定してください
 @msg	nothing selected is in a group	選択したオブジェクトはどれもグループ内にありません
 @msg	the {tool} tool has no options	{tool} ツールにはオプションがありません
-@msg	unknown tool `{tool}`	`{tool}` は不明なツールです
 @msg	{tool} isn't in a toolbar group of several tools	{tool} は複数のツールからなるツールグループに含まれていません
 @msg	Presentation Mode hides the toolbars: change the screen mode to show them	プレゼンテーションモードではツールバーが表示されません: 表示するにはスクリーンモードを変更してください
 @msg	Tab has hidden the toolbars: press Tab to show them	Tab でツールバーが非表示になっています: 表示するには Tab キーを押してください
@@ -6817,7 +6808,6 @@ lighting	Light	ライト
 @msg	each of `{GRAPHICS}` needs `symbol`, the name of a symbol	`{GRAPHICS}` の各項目にはシンボルの名前 `symbol` が必要です
 @msg	`{GRAPHICS}` face must be front, back or side	`{GRAPHICS}` の face には front、back、side のいずれかを指定してください
 @msg	`{GRAPHICS}` {key} must be a number from {lo} to {hi}	`{GRAPHICS}` の {key} は {lo} から {hi} までの数値にしてください
-@msg	`{GRAPHICS}` must be an array	`{GRAPHICS}` は配列にしてください
 @msg	Graphics map onto the Plane, Extrude, Revolve and Inflate object types	グラフィックはオブジェクトの種類が平面、押し出し、回転体、膨張のときにマッピングされます
 	Graphics map onto the Plane, Extrude, Revolve and Inflate object types.	グラフィックはオブジェクトの種類が平面、押し出し、回転体、膨張のときにマッピングされます。
 @msg	Revolve maps graphics onto its side: map them onto the front	回転体はグラフィックを側面にマッピングします。前面にマッピングしてください
@@ -7251,7 +7241,6 @@ axis	Y Axis	Y 軸
 @msg	`name` must be 1-64 printable characters	`name` は印刷可能な 1-64 文字にしてください
 @msg	`version`, `description` or `author` is too long	`version`、`description` または `author` が長すぎます
 @msg	`warnings` must be a list of strings	`warnings` は文字列のリストにしてください
-@msg	`{k}` must be one of {_1}	`{k}` は {_1} のいずれかにしてください
 @msg	`{k}` must be {what}	`{k}` は {what} にしてください
 @msg	an exporter declares 1 to {MAX_EXTENSIONS} `extensions`	書き出しプラグインは `extensions` を 1～{MAX_EXTENSIONS} 個宣言します
 @msg	at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`	グループ外のパラメーターは {MAX_UNGROUPED} 個までです。ほかのパラメーターには `group` を指定してください
@@ -7273,7 +7262,6 @@ axis	Y Axis	Y 軸
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} parameters	関数型のパラメーター数が上限の {MAX_FUNC_TYPE_VALUES} 個を超えています
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} results	関数型の結果の数が上限の {MAX_FUNC_TYPE_VALUES} 個を超えています
 @msg	parameter `{k}`: {what}	パラメーター `{k}`: {what}
-@msg	parameter `{name}`: {what}	パラメーター `{name}`: {what}
 @msg	plug-in parameters must be a JSON object	プラグインのパラメーターは JSON オブジェクトにしてください
 @msg	the module must export its linear memory as `memory`	モジュールは線形メモリを `memory` としてエクスポートする必要があります
 @msg	the module must export `{name}` with the type {signature}	モジュールは `{name}` を型 {signature} でエクスポートする必要があります
@@ -7296,7 +7284,6 @@ axis	Y Axis	Y 軸
 @msg	{_1} is not a file	{_1} はファイルではありません
 @msg	{_1} is {_2} bytes (limit {_3})	{_1} は {_2} バイトです (上限 {_3})
 @msg	{_1} objects (limit {MAX_OBJECTS})	オブジェクトが {_1} 個あります (上限 {MAX_OBJECTS})
-@msg	{at}: {msg}	{at}: {msg}
 @msg	{what} points outside memory	{what} がメモリの外を指しています
 @msg	`angle` must be a number	`angle` には数値を指定してください
 @msg	`aspect` must be from 0.01 to 100	`aspect` は 0.01 から 100 の範囲にしてください
@@ -7682,7 +7669,6 @@ axis	Y Axis	Y 軸
 @msg	`target` must be an object of the same Objects on Path group as `member`	`target` には `member` と同じパス上のオブジェクトグループのオブジェクトを指定してください
 @msg	`tolerance` must be from 0 to 100 pt	`tolerance` には 0～100 pt の値を指定してください
 @msg	`version` must be 0 or {_1}	`version` には 0 または {_1} を指定してください
-@msg	`version` must be 0 or {newest}	`version` には 0 または {newest} を指定してください
 @msg	`warichuAlign` must be one of {_1}	`warichuAlign` には {_1} のいずれかを指定してください
 @msg	`warichuLines` must be a whole number from {_1} to {_2}	`warichuLines` には {_1} から {_2} までの整数を指定してください
 @msg	`weight` must be from 0.01 to 1000 pt	`weight` には 0.01～1000 pt の値を指定してください
@@ -7805,7 +7791,6 @@ axis	Y Axis	Y 軸
 @msg	instruction {pc} reached with stack depths {seen} and {d}	命令 {pc} にスタックの深さ {seen} と {d} で到達しました
 @msg	invalid array length	配列の長さが無効です
 @msg	invalid group	グループが無効です
-@msg	invalid object id {v}: expected a non-negative integer	オブジェクト ID {v} が無効です: 0 以上の整数を指定してください
 @msg	invalid regular expression flag '{_1}'	正規表現のフラグ '{_1}' が無効です
 @msg	invalid regular expression: {m}	正規表現が無効です: {m}
 @msg	invalid time value	時刻の値が無効です
@@ -7853,7 +7838,6 @@ axis	Y Axis	Y 軸
 @msg	no random numbers ({e})	乱数を取得できません ({e})
 @msg	no selected or given object has a visible 3D effect	選択または指定したオブジェクトに、表示されている 3D 効果がありません
 @msg	no such artboard {v}	アートボード {v} はありません
-@msg	no symbol named `{_1}`	`{_1}` という名前のシンボルはありません
 @msg	node {_1} already has the text variable `{_2}`	ノード {_1} にはすでにテキスト変数 `{_2}` があります
 @msg	not a DCS file	DCS ファイルではありません
 @msg	not a RegExp object	RegExp オブジェクトではありません
@@ -7865,7 +7849,6 @@ axis	Y Axis	Y 軸
 @msg	object {_1}: a hollow Extrude & Bevel has no caps: turn on Cap to map a graphic	オブジェクト {_1}: 中空の「押し出しとベベル」にはキャップがありません: グラフィックをマッピングするには「キャップ」をオンにしてください
 @msg	object {_1}: with a depth of 0 the object has one face: map its graphics onto the front	オブジェクト {_1}: 奥行きが 0 のオブジェクトは面が 1 つです: グラフィックは前面にマッピングしてください
 @msg	object {_1}: {_2}	オブジェクト {_1}: {_2}
-@msg	object {_1}: {e}	オブジェクト {_1}: {e}
 @msg	object {_1}: {name} at index {index} has no lighting presets; set its lights with effect.setParams	オブジェクト {_1}: インデックス {index} の {name} には照明プリセットがありません。ライトは effect.setParams で設定してください
 @msg	opacity must be a number	opacity には数値を指定してください
 @msg	operand too large	オペランドが大きすぎます
@@ -7919,7 +7902,6 @@ axis	Y Axis	Y 軸
 @msg	the document already has an SVG filter named {name}	ドキュメントにはすでに {name} という名前の SVG フィルターがあります
 @msg	the document has another SVG filter named {name}: use svgFilter.apply, or svgFilter.define with `replace` to edit it	ドキュメントには {name} という名前の別の SVG フィルターがあります: svgFilter.apply を使用するか、編集するには `replace` を付けて svgFilter.define を使用してください
 @msg	the document has no SVG filter named {name}	ドキュメントに {name} という名前の SVG フィルターはありません
-@msg	the document has no SVG filter named {r}	ドキュメントに {r} という名前の SVG フィルターはありません
 @msg	the document has no color swatches	ドキュメントにカラースウォッチがありません
 @msg	the document's swatches hold {_1} colors; the document reduction takes at most 255	ドキュメントのスウォッチには {_1} 色ありますが、ドキュメント減色で使用できるのは最大 255 色です
 @msg	the file isn't valid SVG: {e}	ファイルが有効な SVG ではありません: {e}
@@ -7972,7 +7954,6 @@ axis	Y Axis	Y 軸
 @msg	too many quantifiers	量指定子が多すぎます
 @msg	unknown OpenType feature `{t}` (liga, calt, dlig, smcp, frac, onum, tnum, ordn, swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom, aalt, hkna, ital; prefix - to turn off; swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom and aalt take an alternate's number as `tag=N` with N from 0 to {_1}, as `salt=2`)	`{t}` は不明な OpenType 機能です (liga, calt, dlig, smcp, frac, onum, tnum, ordn, swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom, aalt, hkna, ital。オフにするには先頭に - を付けます。swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom, aalt には、`salt=2` のように `tag=N` の形式で代替字形の番号を指定できます。N は 0 から {_1} まで)
 @msg	unknown dither `{d}` (diffusion, pattern, noise or none)	`{d}` は不明なディザの指定です (diffusion、pattern、noise、none のいずれか)
-@msg	unknown panel `{panel}`	`{panel}` は不明なパネルです
 @msg	unknown parameter `{key}`	`{key}` は不明なパラメーターです
 @msg	unknown reduction `{reduction}` (selective, perceptual, adaptive, web, gray, blackWhite, uniform or document)	`{reduction}` は不明な減色の指定です (selective、perceptual、adaptive、web、gray、blackWhite、uniform、document のいずれか)
 @msg	unmatched ')'	対応していない ')' があります
@@ -7984,8 +7965,6 @@ axis	Y Axis	Y 軸
 @msg	{GRANT_NOT_REMOVED}, and its settings and cache can't be moved back from {_1} to {_2}: {e}	{GRANT_NOT_REMOVED}。また、設定とキャッシュを {_1} から {_2} に戻せません: {e}
 @msg	{_1} is not a folder: {e}	{_1} はフォルダーではありません: {e}
 @msg	{_1}: {_2} and {_3} are in the way	{_1}: {_2} と {_3} が妨げになっています
-@msg	{code}: {0}	{code}: {0}
-@msg	{dir}: {e}	{dir}: {e}
 @msg	{file} names more than one linked JavaScript file	{file} にリンクされた JavaScript ファイルが複数指定されています
 @msg	{k}: a custom arrowhead's path needs an area to fill and at most {most} anchors and {most} subpaths, each anchor within {far} head units of its tip	{k}: カスタム矢印のパスには塗りつぶせる領域が必要で、アンカーは最大 {most} 個、サブパスは最大 {most} 個、各アンカーは先端から矢印単位で {far} 以内に収めてください
 @msg	{k}: bad custom arrowhead path: {e}	{k}: カスタム矢印のパスが正しくありません: {e}
@@ -8055,7 +8034,6 @@ axis	Y Axis	Y 軸
 @msg	`align` is start, center or end	`align` には start、center、end のいずれかを指定してください
 @msg	`anchors` must be an array of [subpath, anchor] pairs	`anchors` には [subpath, anchor] の組の配列を指定してください
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {k}	`anchors` にはアンカーのインデックス (0, 1, 2…) を指定してください ({k} は指定できません)
-@msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors` にはアンカーのインデックス (0, 1, 2…) を指定してください ({v} は指定できません)
 @msg	`artboards` must be a list of artboard indices	`artboards` にはアートボードのインデックスのリストを指定してください
 @msg	`asset` is the asset id (see assets.list)	`asset` にはアセット ID を指定してください (assets.list を参照)
 @msg	`at` must be a byte offset	`at` にはバイトオフセットを指定してください
@@ -8239,12 +8217,8 @@ axis	Y Axis	Y 軸
 @msg	`{k}` is true or false	`{k}` には true または false を指定してください
 @msg	`{k}` isn't an export setting: {_1}	`{k}` は書き出し設定ではありません: {_1}
 @msg	`{k}` must be a byte offset	`{k}` にはバイトオフセットを指定してください
-@msg	`{k}` must be a number	`{k}` には数値を指定してください
 @msg	`{k}` must be a number of points	`{k}` にはポイント単位の数値を指定してください
-@msg	`{k}` must be a string	`{k}` には文字列を指定してください
-@msg	`{k}` must be a whole number	`{k}` には整数を指定してください
 @msg	`{k}` must be from {lo} to {hi} for {key}	{key} の `{k}` には {lo} から {hi} までの値を指定してください
-@msg	`{k}` must be {what}, not {v}	`{k}` には {what} を指定してください ({v} は指定できません)
 @msg	`{l}` isn't a global or spot colour	`{l}` はグローバルカラーでも特色でもありません
 @msg	`{m}` isn't a bitmap: use clipboard.importSvg, importPdf or importText	`{m}` はビットマップではありません: clipboard.importSvg、importPdf、importText のいずれかを使用してください
 @msg	`{name}` can't be deleted	`{name}` は削除できません
@@ -8253,7 +8227,6 @@ axis	Y Axis	Y 軸
 @msg	`{name}` can't be edited this way	`{name}` はこの方法では編集できません
 @msg	`{name}` can't be renamed	`{name}` は名前を変更できません
 @msg	`{name}` can't name a folder	`{name}` にフォルダーは指定できません
-@msg	`{name}` has no art to place	`{name}` に配置できるアートがありません
 @msg	`{name}` has no text to place	`{name}` に配置できるテキストがありません
 @msg	`{name}` in the Word document is not UTF-8 or UTF-16 text	Word 文書内の `{name}` が UTF-8 または UTF-16 のテキストではありません
 @msg	`{name}` in the Word document is not well-formed XML: {e}	Word 文書内の `{name}` が整形式の XML ではありません: {e}
@@ -8265,7 +8238,6 @@ axis	Y Axis	Y 軸
 @msg	`{name}` is a working space: choose another with edit.colorSettings first	`{name}` は作業用スペースです: 先に edit.colorSettings で別のものを選択してください
 @msg	`{name}` is built in and stays	`{name}` は組み込みのため、削除されません
 @msg	`{name}` takes a paint of its own kind (colour, gradient or pattern)	`{name}` には同じ種類のペイント (カラー、グラデーション、パターン) を指定してください
-@msg	`{n}` can't be deleted	`{n}` は削除できません
 @msg	`{n}` can't be merged	`{n}` は結合できません
 @msg	`{n}` can't be moved	`{n}` は移動できません
 @msg	`{n}` is not a colour swatch	`{n}` はカラースウォッチではありません
@@ -8308,21 +8280,18 @@ axis	Y Axis	Y 軸
 @msg	a pattern layer's colors hold something else	パターンレイヤーのカラーに別のものが含まれています
 @msg	a pattern named `{n}` exists	`{n}` という名前のパターンがすでにあります
 @msg	a plug-in with id {_1} is already installed	ID が {_1} のプラグインはすでにインストールされています
-@msg	a preset named `{n}` exists	`{n}` という名前のプリセットがすでにあります
 @msg	a print presets file with over {_1} presets	プリントプリセットファイルに {_1} 個を超えるプリセットがあります
 @msg	a profile is already called {n}	{n} という名前のプロファイルがすでにあります
 @msg	a row can't go into itself	行を自身の中に入れることはできません
 @msg	a series goes on the left or the right value axis	系列は左または右の数値軸に割り当てます
 @msg	a start must be an anchor index ≥ 0 or null	開始位置には 0 以上のアンカーのインデックスまたは null を指定してください
 @msg	a style named `{name}` already exists	`{name}` という名前のスタイルがすでにあります
-@msg	a style named `{to}` already exists	`{to}` という名前のスタイルがすでにあります
 @msg	a swatch needs a colour, gradient or pattern	スウォッチにはカラー、グラデーション、パターンのいずれかが必要です
 @msg	a symbol named `{n}` already exists	`{n}` という名前のシンボルがすでにあります
 @msg	a theme has 1 to {THEME_SIZE} colours	テーマのカラーは 1 から {THEME_SIZE} 色までです
 @msg	a theme is already called {name} (replace: "{name}" overwrites it)	{name} という名前のテーマがすでにあります (replace: "{name}" で上書きできます)
 @msg	a toolbar name has at most {MAX_NAME} characters	ツールバー名は {MAX_NAME} 文字以内です
 @msg	a view named `{_1}` exists	`{_1}` という名前の表示がすでにあります
-@msg	a view named `{name}` exists	`{name}` という名前の表示がすでにあります
 @msg	a workspace keeps at most {MAX} toolbars	ワークスペースに保存できるツールバーは最大 {MAX} 個です
 @msg	a {_1} series can't go in a {_2} graph	{_1} の系列は {_2} グラフに入れられません
 @msg	aiVersion {v}: "pdf" (PDF-compatible, the default) or "7" (legacy .ai, version 7)	aiVersion {v}: "pdf" (PDF 互換、初期設定) または "7" (旧形式の .ai、バージョン 7) を指定してください
@@ -8333,8 +8302,6 @@ axis	Y Axis	Y 軸
 @msg	an empty artboard has no width or height to scale to	空のアートボードには、拡大・縮小の基準となる幅も高さもありません
 @msg	an image is too large for DXF and was left out	画像が DXF には大きすぎるため、除外しました
 @msg	an image of {_1} MB, at most {_2} MB	画像が {_1} MB あります (上限は {_2} MB)
-@msg	an image of {declared_w} × {declared_h} pixels is too large to draw	{declared_w} × {declared_h} ピクセルの画像は大きすぎて描画できません
-@msg	an image of {width} × {height} pixels is too large to draw	{width} × {height} ピクセルの画像は大きすぎて描画できません
 @msg	an index must be a whole number	インデックスには整数を指定してください
 @msg	an inline graphic has no glyphs	インライングラフィックにグリフがありません
 @msg	an invisible text form can't be read	非表示テキストのフォームを読み込めません
@@ -8377,13 +8344,11 @@ axis	Y Axis	Y 軸
 @msg	automation path rejected: the folder's name isn't valid text	自動処理のパスを拒否しました: フォルダー名が有効なテキストではありません
 @msg	automation path rejected: {_1} isn't valid text	自動処理のパスを拒否しました: {_1} が有効なテキストではありません
 @msg	automation path rejected: {why}: {path}	自動処理のパスを拒否しました: {why}: {path}
-@msg	axis must be "vertical", "horizontal" or an angle in degrees, not `{given}`	axis には "vertical"、"horizontal"、または度数の角度を指定してください (`{given}` は指定できません)
 @msg	backgroundContents must be transparent or white	backgroundContents には transparent または white を指定してください
 @msg	bad AES key	AES キーが正しくありません
 @msg	bad `runs`: {e}	`runs` が正しくありません: {e}
 @msg	bad arrowScale	arrowScale が正しくありません
 @msg	bad base64	base64 が正しくありません
-@msg	bad color {c}	カラー {c} が正しくありません
 @msg	bad colour	カラーが正しくありません
 @msg	bad colour in `colors`	`colors` 内のカラーが正しくありません
 @msg	bad colour {v}	カラー {v} が正しくありません
@@ -8416,7 +8381,6 @@ axis	Y Axis	Y 軸
 @msg	can't encrypt the PDF: {why}	PDF を暗号化できません: {why}
 @msg	can't linearise the PDF: {why}	PDF をリニアライズできません: {why}
 @msg	can't open `{_1}`: {_2}	`{_1}` を開けません: {_2}
-@msg	can't open `{_1}`: {e}	`{_1}` を開けません: {e}
 @msg	can't open `{name}`: not a format VectorCraft reads (see document.formats)	`{name}` を開けません: VectorCraft で読み込める形式ではありません (document.formats を参照)
 @msg	can't place `{name}`: not a format VectorCraft reads (see document.formats)	`{name}` を配置できません: VectorCraft で読み込める形式ではありません (document.formats を参照)
 @msg	can't read back the written PDF: {e}	書き出した PDF を読み戻せません: {e}
@@ -8483,7 +8447,6 @@ axis	Y Axis	Y 軸
 @msg	data set `{name}` is declared twice	データセット `{name}` が 2 回宣言されています
 @msg	data takes at most {MAX_DATA} keys at once	data に一度に指定できるキーは最大 {MAX_DATA} 個です
 @msg	dataset `{name}` already exists	データセット `{name}` はすでにあります
-@msg	dataset `{to}` already exists	データセット `{to}` はすでにあります
 @msg	date `{d}`: YYYY-MM-DD	date `{d}`: YYYY-MM-DD の形式で指定してください
 @msg	decoded data is too large	デコードしたデータが大きすぎます
 @msg	define a variable first	先に変数を定義してください
@@ -8532,9 +8495,7 @@ axis	Y Axis	Y 軸
 @msg	flipProfile must be along|across, got {o}	flipProfile には along|across のいずれかを指定してください (指定値: {o})
 @msg	folders `{f}`: none, rows, format, item or itemFormat	folders `{f}`: none、rows、format、item、itemFormat のいずれかを指定してください
 @msg	folders deeper than {MAX_BATCH_DEPTH} levels	フォルダーの階層が {MAX_BATCH_DEPTH} を超えています
-@msg	folders deeper than {MAX_DEPTH} levels	フォルダーの階層が {MAX_DEPTH} を超えています
 @msg	font family `{family}` is not available	フォントファミリー `{family}` は使用できません
-@msg	font family `{tf}` is not available	フォントファミリー `{tf}` は使用できません
 @msg	format `{f}`: pdf or postscript	format `{f}`: pdf または postscript を指定してください
 @msg	format `{f}`: text or json	format `{f}`: text または json を指定してください
 @msg	format is `{format}`	format は `{format}` です
@@ -8697,8 +8658,6 @@ axis	Y Axis	Y 軸
 @msg	missing `to`: a non-negative integer	`to` がありません: 0 以上の整数を指定してください
 @msg	missing `type`	`type` がありません
 @msg	missing `value`	`value` がありません
-@msg	missing `{key}`	`{key}` がありません
-@msg	missing `{k}`	`{k}` がありません
 @msg	missing anchor	anchor がありません
 @msg	missing anchors	anchors がありません
 @msg	missing anchors [[subpath, anchor]…]	anchors [[subpath, anchor]…] がありません
@@ -8756,25 +8715,17 @@ axis	Y Axis	Y 軸
 @msg	no active data set	アクティブなデータセットがありません
 @msg	no appearance item {index}	アピアランス項目 {index} はありません
 @msg	no artboard {_1}	アートボード {_1} はありません
-@msg	no artboard {artboard} (0-based; the document has {_1})	アートボード {artboard} はありません (0 から始まるインデックス。ドキュメントのアートボードは {_1} 個)
 @msg	no asset {id}	アセット {id} はありません
 @msg	no asset {id} (see assets.list)	アセット {id} はありません (assets.list を参照)
 @msg	no assets to export	書き出すアセットがありません
 @msg	no assets yet: collect art for export first (assets.add)	アセットがまだありません: 先に書き出すアートを収集してください (assets.add)
-@msg	no brush named `{n}`	`{n}` という名前のブラシはありません
 @msg	no character at byte {start}	バイト {start} の位置に文字はありません
 @msg	no colour	カラーがありません
-@msg	no colour group `{group}`	カラーグループ `{group}` はありません
-@msg	no colour group `{name}`	カラーグループ `{name}` はありません
 @msg	no data sets	データセットがありません
 @msg	no dataset named `{from}`	`{from}` という名前のデータセットはありません
-@msg	no dataset named `{name}`	`{name}` という名前のデータセットはありません
 @msg	no datasets	データセットがありません
 @msg	no design named `{name}`	`{name}` という名前のデザインはありません
-@msg	no design named `{n}`	`{n}` という名前のデザインはありません
-@msg	no design named `{old}`	`{old}` という名前のデザインはありません
 @msg	no encoder for {_1} yet	{_1} のエンコーダーはまだありません
-@msg	no export preset `{name}` (see document.exportPresets.list)	書き出しプリセット `{name}` はありません (document.exportPresets.list を参照)
 @msg	no folder: pass `path` or set Preferences › Plug-ins & Scratch Disks › Additional Plug-ins Folder	フォルダーがありません: `path` を指定するか、「環境設定 › プラグイン & 仮想記憶ディスク › 追加プラグインフォルダー」を設定してください
 @msg	no fonts to look for: they are all available	検索するフォントがありません: すべて使用できます
 @msg	no formats to export	書き出す形式がありません
@@ -8786,25 +8737,20 @@ axis	Y Axis	Y 軸
 @msg	no guide {i}	ガイド {i} はありません
 @msg	no images in the folder	フォルダーに画像がありません
 @msg	no item at index {_1}	インデックス {_1} に項目はありません
-@msg	no item at index {from}	インデックス {from} に項目はありません
 @msg	no item at one of the indices {idx}	インデックス {idx} のいずれかに項目がありません
 @msg	no layer	レイヤーがありません
 @msg	no layer {id} (see layer.list)	レイヤー {id} はありません (layer.list を参照)
 @msg	no layers to export	書き出すレイヤーがありません
-@msg	no library `{key}`	ライブラリ `{key}` はありません
 @msg	no metafile format	メタファイル形式はありません
 @msg	no object {_1}	オブジェクト {_1} はありません
 @msg	no objects	オブジェクトがありません
 @msg	no parent layer	親レイヤーがありません
 @msg	no perspective grid preset named `{b}` (see perspective.presets.list)	`{b}` という名前の遠近グリッドプリセットはありません (perspective.presets.list を参照)
-@msg	no perspective grid preset named `{n}`	`{n}` という名前の遠近グリッドプリセットはありません
 @msg	no point selected (give `index`)	ポイントが選択されていません (`index` を指定してください)
 @msg	no preset called `{from}` (see file.newPresets)	`{from}` というプリセットはありません (file.newPresets を参照)
-@msg	no preset called `{name}` (see file.newPresets)	`{name}` というプリセットはありません (file.newPresets を参照)
 @msg	no preset named `{n}`	`{n}` という名前のプリセットはありません
 @msg	no print preset named `{b}` (see print.presets.list)	`{b}` という名前のプリントプリセットはありません (print.presets.list を参照)
 @msg	no print preset named `{name}` (presets: {_1})	`{name}` という名前のプリントプリセットはありません (プリセット: {_1})
-@msg	no print preset named `{n}`	`{n}` という名前のプリントプリセットはありません
 @msg	no profile named `{name}`	`{name}` という名前のプロファイルはありません
 @msg	no readable files in the folder	フォルダーに読み込めるファイルがありません
 @msg	no recovery copy `{f}` (see file.recovery.list)	復元用コピー `{f}` はありません (file.recovery.list を参照)
@@ -8831,25 +8777,17 @@ axis	Y Axis	Y 軸
 @msg	no such objects	該当するオブジェクトはありません
 @msg	no such path anchor, or the path would reach past the canvas	該当するパスのアンカーがないか、パスがキャンバスからはみ出します
 @msg	no such rows	該当する行はありません
-@msg	no swatch `{keep}`	スウォッチ `{keep}` はありません
-@msg	no swatch `{n}`	スウォッチ `{n}` はありません
 @msg	no swatch `{n}` (swatches and colour groups move separately)	スウォッチ `{n}` はありません (スウォッチとカラーグループは別々に移動します)
-@msg	no swatch library `{key}` (see swatch.library.list)	スウォッチライブラリ `{key}` はありません (swatch.library.list を参照)
 @msg	no swatch library `{key}` (see swatch.library.list; "document": the document's swatches)	スウォッチライブラリ `{key}` はありません (swatch.library.list を参照。"document" はドキュメントのスウォッチ)
 @msg	no swatch library `{key}` (see swatch.library.list; "{DOCUMENT_SWATCHES}": the document's swatches)	スウォッチライブラリ `{key}` はありません (swatch.library.list を参照。"{DOCUMENT_SWATCHES}" はドキュメントのスウォッチ)
 @msg	no swatch named `{n}`	`{n}` という名前のスウォッチはありません
 @msg	no swatch or colour group `{n}`	スウォッチまたはカラーグループ `{n}` はありません
 @msg	no swatch or colour group `{n}` in `{_1}`	`{_1}` にスウォッチまたはカラーグループ `{n}` はありません
-@msg	no symbol named `{name}`	`{name}` という名前のシンボルはありません
 @msg	no text objects selected	テキストオブジェクトが選択されていません
 @msg	no toolbar named `{_1}`	`{_1}` という名前のツールバーはありません
-@msg	no toolbar named `{name}`	`{name}` という名前のツールバーはありません
 @msg	no tracing preset `{preset}` (see imageTrace.presets)	トレースプリセット `{preset}` はありません (imageTrace.presets を参照)
 @msg	no user library folder here (save with a path, or without one to get the data)	ここにはユーザーライブラリフォルダーがありません (パスを指定して保存するか、パスを指定せずにデータを取得してください)
 @msg	no variable named `{from}`	`{from}` という名前の変数はありません
-@msg	no variable named `{name}`	`{name}` という名前の変数はありません
-@msg	no variable named `{var}`	`{var}` という名前の変数はありません
-@msg	no variable named `{v}`	`{v}` という名前の変数はありません
 @msg	no view named `{name}`	`{name}` という名前の表示はありません
 @msg	node {_1} is not a graph	ノード {_1} はグラフではありません
 @msg	node {_1} is not an image	ノード {_1} は画像ではありません
@@ -8943,7 +8881,6 @@ axis	Y Axis	Y 軸
 @msg	page thumbnail: {e}	ページのサムネール: {e}
 @msg	page {page} of the PDF has no objects	PDF の {page} ページにオブジェクトがありません
 @msg	page {page}: `{file}` has {n} {artboards}	{page} ページ: `{file}` には {n} {artboards} あります
-@msg	page {page}: `{name}` has {n} {pages}	{page} ページ: `{name}` には {n} {pages} あります
 @msg	pages must be a range such as "2-3" or a page number, not {v}	pages には "2-3" のような範囲またはページ番号を指定してください ({v} は指定できません)
 @msg	pages: {e}	pages: {e}
 @msg	panel position must be finite	パネルの位置には有限の値を指定してください
@@ -9150,7 +9087,6 @@ axis	Y Axis	Y 軸
 @msg	the graphic is empty	グラフィックが空です
 @msg	the graphic's data is damaged	グラフィックのデータが破損しています
 @msg	the graphic's document has no artboard	グラフィックのドキュメントにアートボードがありません
-@msg	the header `{cell}` for `{name}` would read back as the variable `{other}`: rename one of them	`{name}` のヘッダー `{cell}` は、読み戻すと変数 `{other}` として扱われます: どちらかの名前を変更してください
 @msg	the image `{path}` isn't followed: {r}	画像 `{path}` は参照しません: {r}
 @msg	the image has no embedded pixels	画像に埋め込みピクセルがありません
 @msg	the image is empty	画像が空です
@@ -9161,13 +9097,11 @@ axis	Y Axis	Y 軸
 @msg	the image's pixels can't be read: {e}	画像のピクセルを読み込めません: {e}
 @msg	the image's transparency doesn't fit it	画像の透明情報が画像と合っていません
 @msg	the job would print more than {MAX_PAGES} pages	このジョブでは {MAX_PAGES} ページを超えてプリントされます
-@msg	the job would print more than {_1} pages	このジョブでは {_1} ページを超えてプリントされます
 @msg	the layers hold no art to mask	レイヤーにマスクするアートがありません
 @msg	the layout moved	レイアウトが移動しました
 @msg	the library has a group `{name}` already	ライブラリにはすでにグループ `{name}` があります
 @msg	the library has no group `{name}`	ライブラリにグループ `{name}` はありません
 @msg	the library has no item `{item}`	ライブラリに項目 `{item}` はありません
-@msg	the library has no item `{other}`	ライブラリに項目 `{other}` はありません
 @msg	the library holds {MAX_GROUPS} groups already	ライブラリにはすでに {MAX_GROUPS} 個のグループがあります
 @msg	the library holds {MAX_ITEMS} items of this kind already	ライブラリにはこの種類の項目がすでに {MAX_ITEMS} 個あります
 @msg	the name is empty	名前が空です
@@ -9224,9 +9158,7 @@ axis	Y Axis	Y 軸
 @msg	the written PDF's metadata can't be edited	書き出した PDF のメタデータを編集できません
 @msg	there are no colour swatches to draw	描画するカラースウォッチがありません
 @msg	there is already a design named `{name}`	`{name}` という名前のデザインがすでにあります
-@msg	there is already a design named `{to}`	`{to}` という名前のデザインがすでにあります
 @msg	there is already a toolbar named `{name}`	`{name}` という名前のツールバーがすでにあります
-@msg	there is already a toolbar named `{to}`	`{to}` という名前のツールバーがすでにあります
 @msg	there is no library: create one first	ライブラリがありません: 先に作成してください
 @msg	these paths are too degenerate for Shaper	これらのパスは縮退しているため、Shaper では使用できません
 @msg	thumbnail: no page {v} (the {what} has {count})	thumbnail: ページ {v} はありません ({what} のページ数は {count})
@@ -9260,7 +9192,6 @@ axis	Y Axis	Y 軸
 @msg	unknown arrowhead {v}	{v} は不明な矢印です
 @msg	unknown artboardLayout key `{k}` (layout, columns, spacing, rightToLeft)	`{k}` は不明な artboardLayout のキーです (layout、columns、spacing、rightToLeft のいずれか)
 @msg	unknown attribute `{attribute}`	`{attribute}` は不明な属性です
-@msg	unknown attribute `{k}`	`{k}` は不明な属性です
 @msg	unknown axis `{other}` (vertical|horizontal|free)	`{other}` は不明な軸の指定です (vertical|horizontal|free)
 @msg	unknown blend mode `{b}`	`{b}` は不明な描画モードです
 @msg	unknown blend mode {b}	{b} は不明な描画モードです
@@ -9269,7 +9200,6 @@ axis	Y Axis	Y 軸
 @msg	unknown category `{c}` ({_1})	`{c}` は不明なカテゴリです ({_1})
 @msg	unknown character `{c}`	`{c}` は不明な文字です
 @msg	unknown character style number field	文字スタイルの数値フィールドが不明です
-@msg	unknown effect `{e}`	`{e}` は不明な効果です
 @msg	unknown end {e}	{e} は不明な end の指定です
 @msg	unknown flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution or a saved one: see flattener.presets.list)	`{name}` は不明な flattenerPreset です (High Resolution、Medium Resolution、Low Resolution、または保存済みのプリセット: flattener.presets.list を参照)
 @msg	unknown format `{f}` (vcswatches, gpl, ase or css)	`{f}` は不明な形式です (vcswatches、gpl、ase、css のいずれか)
@@ -9277,13 +9207,10 @@ axis	Y Axis	Y 軸
 @msg	unknown graph type `{t}`	`{t}` は不明なグラフの種類です
 @msg	unknown grid colours `{name}` (one of {_1})	`{name}` は不明なグリッドカラーです ({_1} のいずれか)
 @msg	unknown gridType `{t}`	`{t}` は不明な gridType です
-@msg	unknown highlight `{v}`	`{v}` は不明なハイライトの指定です
 @msg	unknown intent `{i}`	`{i}` は不明なインテントです
 @msg	unknown issue kind {id}	{id} は不明な問題の種類です
-@msg	unknown issue kind {v}	{v} は不明な問題の種類です
 @msg	unknown knockout state {k}	{k} は不明な抜きの状態です
 @msg	unknown language `{language}` (one of {_1})	`{language}` は不明な言語です ({_1} のいずれか)
-@msg	unknown language `{l}` (one of {_1})	`{l}` は不明な言語です ({_1} のいずれか)
 @msg	unknown method `{m}` ({_1})	`{m}` は不明な方法です ({_1})
 @msg	unknown mode `{other}` (gray, rgb, hsb, lab, cmyk or web)	`{other}` は不明なモードです (gray、rgb、hsb、lab、cmyk、web のいずれか)
 @msg	unknown mode `{other}` (mono|cmyk)	`{other}` は不明なモードです (mono|cmyk)
@@ -9295,13 +9222,11 @@ axis	Y Axis	Y 軸
 @msg	unknown model `{other}` (keep, new or document)	`{other}` は不明な model です (keep、new、document のいずれか)
 @msg	unknown op {o}	{o} は不明な op です
 @msg	unknown order `{o}`: toggle, front, forward, backward or back	`{o}` は不明な order です: toggle、front、forward、backward、back のいずれかを指定してください
-@msg	unknown overprints `{v}` (preserve, simulate or discard)	`{v}` は不明な overprints の指定です (preserve、simulate、discard のいずれか)
 @msg	unknown panel	不明なパネルです
 @msg	unknown pieLegend `{v}` (none, standard or wedges)	`{v}` は不明な pieLegend の指定です (none、standard、wedges のいずれか)
 @msg	unknown piePosition `{v}` (even, ratio or stacked)	`{v}` は不明な piePosition の指定です (even、ratio、stacked のいずれか)
 @msg	unknown pieSort `{v}` (none, all or first)	`{v}` は不明な pieSort の指定です (none、all、first のいずれか)
 @msg	unknown plate `{n}`	`{n}` は不明な版です
-@msg	unknown preference `{k}`	`{k}` は不明な環境設定です
 @msg	unknown profile {id} (see stroke.widthProfile.list)	{id} は不明なプロファイルです (stroke.widthProfile.list を参照)
 @msg	unknown proof target `{t}`	`{t}` は不明な校正ターゲットです
 @msg	unknown quotes key `{k}` (double, single)	`{k}` は不明な quotes のキーです (double、single のいずれか)
@@ -9327,7 +9252,6 @@ axis	Y Axis	Y 軸
 @msg	value for `{var}` must match its variable kind	`{var}` の値は変数の種類に合わせてください
 @msg	variable `{_1}` is already defined	変数 `{_1}` はすでに定義されています
 @msg	variable `{name}` has no `trait`	変数 `{name}` に `trait` がありません
-@msg	variable `{name}` is already defined	変数 `{name}` はすでに定義されています
 @msg	variable `{name}` is declared twice	変数 `{name}` が 2 回宣言されています
 @msg	variable `{to}` already exists	変数 `{to}` はすでにあります
 @msg	view is required	view は必須です
@@ -9342,10 +9266,8 @@ axis	Y Axis	Y 軸
 @msg	x and y must be given together	x と y は一緒に指定してください
 @msg	zone needs an anchor: dock beside a panel with anchor, or in a new dock column with side (Start or End)	zone には anchor が必要です: anchor でパネルの横にドッキングするか、side (Start または End) で新しいドック列にドッキングしてください
 @msg	zoom must be positive	zoom には正の値を指定してください
-@msg	{C}: no effect at index {list}	{C}: インデックス {list} に効果はありません
 @msg	{DEFAULT_PRESET} is protected and stays	{DEFAULT_PRESET} は保護されているため、削除されません
 @msg	{DEFAULT_PRESET} is protected: save the settings under another name	{DEFAULT_PRESET} は保護されています: 設定を別の名前で保存してください
-@msg	{LABEL} produced an empty result	{LABEL} の結果が空になりました
 @msg	{_1} MB of document, at most {_2} MB	ドキュメントが {_1} MB あります (上限は {_2} MB)
 @msg	{_1} MB of images, at most {_2} MB	画像が {_1} MB あります (上限は {_2} MB)
 @msg	{_1} bytes of RGBA data for a {width} × {height} image	{width} × {height} の画像に対して RGBA データが {_1} バイトあります
@@ -9368,19 +9290,16 @@ axis	Y Axis	Y 軸
 @msg	{_1}: belongs to another account	{_1}: 別のアカウントのものです
 @msg	{_1}: not a folder of its own	{_1}: 専用のフォルダーではありません
 @msg	{_1}: not a plain file	{_1}: 通常のファイルではありません
-@msg	{dest}: {e}	{dest}: {e}
 @msg	{doc} has no folder	{doc} にフォルダーがありません
 @msg	{file} isn't linked	{file} はリンクされていません
 @msg	{folder} is not a package folder	{folder} はパッケージフォルダーではありません
 @msg	{folder}: more than {max} files and folders	{folder}: ファイルとフォルダーが {max} 個を超えています
-@msg	{folder}: {e}	{folder}: {e}
 @msg	{g} is not a Live Paint group	{g} はライブペイントグループではありません
 @msg	{id} is not a slice	{id} はスライスではありません
 @msg	{key} must be 0–{MAX_ADD_AROUND} pt	{key} には 0–{MAX_ADD_AROUND} pt を指定してください
 @msg	{key} must be [x,y]	{key} には [x,y] を指定してください
 @msg	{key} must be a percentage {min}..100	{key} には {min}..100 のパーセント値を指定してください
 @msg	{key} must be a positive number, not {n}	{key} には正の数値を指定してください ({n} は指定できません)
-@msg	{key} must be a positive number, not {v}	{key} には正の数値を指定してください ({v} は指定できません)
 @msg	{key} must be one of {_1}	{key} には {_1} のいずれかを指定してください
 @msg	{key} must be {_1}, got {s}	{key} には {_1} を指定してください (指定値: {s})
 @msg	{key} must name a floating panel	{key} にはフローティングパネルを指定してください
@@ -9393,9 +9312,7 @@ axis	Y Axis	Y 軸
 @msg	{k} is too long (at most {MAX_TEXT} characters)	{k} が長すぎます (最大 {MAX_TEXT} 文字)
 @msg	{k} must be > 0	{k} には 0 より大きい値を指定してください
 @msg	{k} must be a number (pt) or a length such as "210 mm"	{k} には数値 (pt)、または "210 mm" のような長さを指定してください
-@msg	{k} must be a number from {min} to {max}	{k} には {min} から {max} までの数値を指定してください
 @msg	{k} must be a number or "auto"	{k} には数値または "auto" を指定してください
-@msg	{k} must be a string	{k} には文字列を指定してください
 @msg	{k} must be text	{k} にはテキストを指定してください
 @msg	{k} must be true or false	{k} には true または false を指定してください
 @msg	{k} must be {{size?, position?}}	{k} には {{size?, position?}} を指定してください
@@ -9407,7 +9324,6 @@ axis	Y Axis	Y 軸
 @msg	{name} is built in and can't be deleted	{name} は組み込みのため、削除できません
 @msg	{name}: CRC or size mismatch	{name}: CRC またはサイズが一致しません
 @msg	{name}: only this Affinity file's embedded preview could be read; use File › Open to see it with its warning, or export SVG or PDF from Affinity before placing	{name}: この Affinity ファイルは埋め込みプレビューしか読み込めませんでした。「ファイル › 開く」で警告とともに表示するか、配置する前に Affinity から SVG または PDF を書き出してください
-@msg	{name}: {e}	{name}: {e}
 @msg	{native}; its embedded preview can't be read either ({e})	{native}。埋め込みプレビューも読み込めません ({e})
 @msg	{std} files are CMYK, and the file would have colours in {_1}	{std} ファイルは CMYK ですが、ファイルに {_1} のカラーが含まれます
 @msg	{std} files embed their fonts, and the file would have one that isn't	{std} ファイルにはフォントを埋め込みますが、ファイルに埋め込まれないフォントが含まれます
@@ -10044,7 +9960,6 @@ arrowhead	Feather	矢羽根
 @msg	the shape's numbers are out of range	シェイプの値が範囲外です
 @msg	`kind` must be one of: rectangle, ellipse, polygon, star, ring, arrow, cross, heart, gear, bubble	`kind` には次のいずれかを指定してください:rectangle, ellipse, polygon, star, ring, arrow, cross, heart, gear, bubble
 @msg	`count` must be a whole number from 3 to 1000	`count` には 3 から 1000 の整数を指定してください
-@msg	`{key}` must be from {lo} to {hi}	`{key}` には {lo} から {hi} を指定してください
 # Smart Pen add-on (Object › Plug-ins › Smart Pen): its tool, panel, commands and messages.
 	Smart Pen	スマートペン
 	Smart Pen Tool	スマートペンツール
@@ -10066,7 +9981,6 @@ arrowhead	Feather	矢羽根
 @msg	`t` must be from 0 to 1	`t` には 0 から 1 を指定してください
 @msg	`segment` must be "straight" or "curved"	`segment` には "straight" または "curved" を指定してください
 @msg	`mode` must be "free", "keepAngles" or "symmetric"	`mode` には "free"、"keepAngles" または "symmetric" を指定してください
-@msg	`{key}` must be [x, y]	`{key}` には [x, y] を指定してください
 
 # Unit Converter add-on (Object › Plug-ins › Unit Converter): its panel.
 	Unit Converter	単位換算
@@ -10087,14 +10001,12 @@ arrowhead	Feather	矢羽根
 	Dot Color from Art	ドットの色をアートから取得
 	Basic Character Formats	基本文字形式
 	Case	大文字と小文字
-@msg	{label} must be a number	{label} には数値を指定してください
 @msg	{label} must be a number of at least 0.1	{label} には 0.1 以上の数値を指定してください
 	Advanced Character Formats	詳細文字形式
 	Basic Paragraph Formats	基本段落形式
 	Composition	組版
 	Horizontal Scale	水平比率
 	Vertical Scale	垂直比率
-@msg	{label} must be a number from {min} to {max}	{label} には {min} から {max} までの数値を指定してください
 @msg	{label} must be a whole number from {min} to {max}	{label} には {min} から {max} までの整数を指定してください
 	Character Color	文字カラー
 	OpenType Features	OpenType 機能
@@ -10593,7 +10505,6 @@ breakText	Glyphs	字形
 	Align New Objects to Pixel Grid	新規オブジェクトをピクセルグリッドに整合
 	Not Aligned to Pixel Grid	ピクセルグリッドに未整合
 @msg	only paths and compound paths can be aligned to the pixel grid	ピクセルグリッドに整合できるのはパスと複合パスのみです
-@msg	side is left or right, not `{s}`	side は left または right です（`{s}` ではありません）
 	Ignore All	すべて無視
 	Add to Dictionary	辞書に追加
 	No Suggestions	候補なし
@@ -10762,7 +10673,6 @@ breakText	Glyphs	字形
 @msg	color book version {version} isn't supported (only 1)	カラーブックのバージョン {version} には対応していません (対応しているのは 1 のみ)
 @msg	color books in color space {other} aren't supported (only RGB, CMYK and Lab)	色空間 {other} のカラーブックには対応していません (対応しているのは RGB、CMYK、Lab のみ)
 @msg	file name too long to zip: {_1}	ファイル名が長すぎて ZIP に格納できません: {_1}
-@msg	file name too long to zip: {name}	ファイル名が長すぎて ZIP に格納できません: {name}
 @msg	freeform line {i}: {e}	フリーフォームのライン {i}: {e}
 @msg	freeform point {i}: {e}	フリーフォームのポイント {i}: {e}
 @msg	give `{key}` or `{other}`, not both	`{key}` と `{other}` のどちらか一方を指定してください (両方は指定できません)

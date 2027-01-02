@@ -5365,7 +5365,6 @@ liquify-list-end	{0}, {1}	{0} och {1}
 @msg	`{name}` isn't a colour swatch	`{name}` är inte en färgruta
 @msg	a process color can't colorize a grayscale image with transparency: use a spot color, black or white	en processfärg kan inte färglägga en gråskalebild med genomskinlighet: använd en dekorfärg, svart eller vitt
 @msg	`{path}` must be a bool or an object of bools	`{path}` måste vara ett booleskt värde eller ett objekt med booleska värden
-@msg	`{s}` is not a colour (#rrggbb or a preset name)	`{s}` är inte en färg (#rrggbb eller namnet på en förinställning)
 @msg	`{tool}` isn't a Liquify tool	`{tool}` är inte ett verktyg för Gör flytande
 @msg	`{tool}` isn't a freehand tool	`{tool}` är inte ett frihandsverktyg
 @msg	`{to}` is not an available name	`{to}` är inte ett tillgängligt namn
@@ -5551,7 +5550,6 @@ liquify-list-end	{0}, {1}	{0} och {1}
 @msg	no app to open files here	det finns ingen app för att öppna filer här
 @msg	no artboard	ingen rityta
 @msg	no artboard {i} (0-based; the document has {_1})	ingen rityta {i} (räknat från 0; dokumentet har {_1})
-@msg	no artboard {i} (0-based; the document has {count})	ingen rityta {i} (räknat från 0; dokumentet har {count})
 @msg	no artboards named	inga ritytor har angetts
 @msg	no artwork	ingen grafik
 @msg	no blend options	inga blandningsalternativ
@@ -5563,7 +5561,6 @@ liquify-list-end	{0}, {1}	{0} och {1}
 @msg	no catalog	ingen katalog
 @msg	no changes since the last save	inga ändringar sedan senaste sparningen
 @msg	no clock to keep a heartbeat by	ingen klocka att styra hjärtslagen efter
-@msg	no colour group `{g}`	ingen färggrupp `{g}`
 @msg	no cross-reference table	ingen korsreferenstabell
 @msg	no current layer	inget aktuellt lager
 @msg	no data	inga data
@@ -5585,7 +5582,6 @@ liquify-list-end	{0}, {1}	{0} och {1}
 @msg	no free recovery area	inget ledigt återställningsområde
 @msg	no gradient stop or freeform point is selected	inget gradientstopp eller fri punkt är markerad
 @msg	no graphic style `{name}`	ingen grafisk stil `{name}`
-@msg	no graphic style `{n}`	ingen grafisk stil `{n}`
 @msg	no interaction in progress	ingen interaktion pågår
 @msg	no key object	inget nyckelobjekt
 @msg	Align to Key Object isn't available with the Artboard tool	Justera mot nyckelobjekt är inte tillgängligt med ritytsverktyget
@@ -5596,12 +5592,10 @@ liquify-list-end	{0}, {1}	{0} och {1}
 @msg	art painted with `{name}` can't be its tile	grafik målad med `{name}` kan inte vara dess ruta
 @msg	no perspective grid preset named `{name}`	ingen förinställning för perspektivrutnät med namnet `{name}`
 @msg	no plug-in {0} is installed	inget plugin {0} är installerat
-@msg	no plug-in {id} is installed	inget plugin {id} är installerat
 @msg	no point {i} (the gradient has {_1})	ingen punkt {i} (gradienten har {_1})
 @msg	no preset editor	ingen förinställningsredigerare
 @msg	no previous transform	ingen föregående transformering
 @msg	no print preset named `{base}`	ingen utskriftsförinställning med namnet `{base}`
-@msg	no print preset named `{name}`	ingen utskriftsförinställning med namnet `{name}`
 @msg	no print service	ingen utskriftstjänst
 @msg	no revert command	inget kommando för att återgå
 @msg	no saved PDF preset named `{name}` (built-in presets are read-only: start a new one from them)	ingen sparad PDF-förinställning med namnet `{name}` (inbyggda förinställningar är skrivskyddade: skapa en ny utifrån dem)
@@ -5739,7 +5733,6 @@ liquify-list-end	{0}, {1}	{0} och {1}
 @msg	objects can't be nested more than 32 deep	objekt kan inte kapslas djupare än 32 nivåer
 @msg	the SVG's elements are nested more than {0} deep	SVG-filens element är nästlade mer än {0} nivåer djupt
 @msg	scale must be a number from {_1} to {_2}, not {_3}	scale måste vara ett tal från {_1} till {_2}, inte {_3}
-@msg	scale must be a number from {_1} to {_2}, not {s}	scale måste vara ett tal från {_1} till {_2}, inte {s}
 @msg	select (or target) objects whose appearance isn't basic	markera (eller ange som mål) objekt vars utseende inte är grundläggande
 @msg	select a Live Paint group	markera en direktmålningsgrupp
 @msg	select a blend	markera en blandning
@@ -5914,7 +5907,6 @@ liquify-list-end	{0}, {1}	{0} och {1}
 @msg	unknown preset `{name}`: not a built-in or saved preset (see imageTrace.presets)	okänd förinställning `{name}`: varken inbyggd eller sparad (se imageTrace.presets)
 @msg	unknown side `{other}` (left|right|top|bottom)	okänd sida `{other}` (left|right|top|bottom)
 @msg	unknown tool `{tool}`	okänt verktyg `{tool}`
-@msg	unknown tool `{t}`	okänt verktyg `{t}`
 @msg	unknown tool or command `{key}`	okänt verktyg eller kommando `{key}`
 @msg	unknown workspace (one of {_1})	okänd arbetslayout (en av {_1})
 @msg	unsupported: {0}	stöds inte: {0}
@@ -5938,7 +5930,6 @@ variable-list-end	{0}, {1}	{0} och {1}
 @msg	workspace name can't be empty	arbetslayoutens namn får inte vara tomt
 @msg	x and y must be finite	x och y måste vara ändliga
 @msg	{C}: no effect at index {from}	{C}: ingen effekt vid index {from}
-@msg	{_1} failed: {e}	{_1} misslyckades: {e}
 @msg	{_1} files can be opened but not written (see document.formats)	{_1}-filer kan öppnas men inte skrivas (se document.formats)
 @msg	{_1} files are written by file.saveAsTemplate	{_1}-filer skrivs av file.saveAsTemplate
 @msg	{_1} font families available	{_1} typsnittsfamiljer tillgängliga
@@ -5970,7 +5961,6 @@ variable-list-end	{0}, {1}	{0} och {1}
 @msg	Couldn't paste: the document it was pasted in was closed	Kunde inte klistra in: dokumentet det klistrades in i har stängts
 @msg	Saved {path} with {_1} note(s): {first}	Sparade {path} med {_1} anteckning(ar): {first}
 @msg	Exported {what} with {_1} note(s): {first}	Exporterade {what} med {_1} anteckning(ar): {first}
-@msg	Exported {what}	Exporterade {what}
 @msg	Saved {n} files beside {path}	Sparade {n} filer bredvid {path}
 @msg	Saving	Sparar
 @msg	Saving {_1}	Sparar {_1}
@@ -6629,7 +6619,6 @@ lighting	Light	Ljus
 @msg	each of `{GRAPHICS}` needs `symbol`, the name of a symbol	varje post i `{GRAPHICS}` behöver `symbol`, namnet på en symbol
 @msg	`{GRAPHICS}` face must be front, back or side	face i `{GRAPHICS}` måste vara front, back eller side
 @msg	`{GRAPHICS}` {key} must be a number from {lo} to {hi}	{key} i `{GRAPHICS}` måste vara ett tal från {lo} till {hi}
-@msg	`{GRAPHICS}` must be an array	`{GRAPHICS}` måste vara en matris
 @msg	Graphics map onto the Plane, Extrude, Revolve and Inflate object types	Grafik placeras på objekttyperna Plan, Extrudera, Rotera runt axel och Blås upp
 	Graphics map onto the Plane, Extrude, Revolve and Inflate object types.	Grafik placeras på objekttyperna Plan, Extrudera, Rotera runt axel och Blås upp.
 @msg	Revolve maps graphics onto its side: map them onto the front	Rotera runt axel placerar grafik på sin mantelyta: placera den på framsidan
@@ -7603,7 +7592,6 @@ axis	Y Axis	Y-axel
 @msg	an exporter always gets an export's budget: leave `budget` out	ett exportplugin får alltid en exports budget: utelämna `budget`
 @msg	“{_1}” asks for a heavy budget (each run up to {minutes} minutes and {times} times the usual instructions): a person has to approve it in the desktop app, or pass `allowHeavy: true` in a session started with --allow-plugin-grants	”{_1}” begär en stor beräkningsbudget (varje körning upp till {minutes} minuter och {times} gånger de vanliga instruktionerna): en person måste godkänna det i skrivbordsappen, eller skicka `allowHeavy: true` i en session som startats med --allow-plugin-grants
 # Plug-in host messages: manifests, modules, runs and plug-in output
-@msg	`{k}` must be one of {_1}	`{k}` måste vara något av {_1}
 @msg	needs approval: it asks for {0}, which the user grants when installing it on its own	kräver godkännande: det begär {0}, som användaren beviljar när pluginet installeras för sig
 @msg	`angle` must be a number	`angle` måste vara ett tal
 @msg	`aspect` must be from 0.01 to 100	`aspect` måste vara från 0.01 till 100
@@ -8494,7 +8482,6 @@ anchor	Points:	Punkter:
 @msg	`t` must be from 0 to 1	`t` måste vara från 0 till 1
 @msg	`segment` must be "straight" or "curved"	`segment` måste vara "straight" eller "curved"
 @msg	`mode` must be "free", "keepAngles" or "symmetric"	`mode` måste vara "free", "keepAngles" eller "symmetric"
-@msg	`{key}` must be [x, y]	`{key}` måste vara [x, y]
 	 on the canvas to create one	 på arbetsytan för att skapa en
 	Arrow Scale:	Pilskala:
 	Arrow Style:	Pilstil:
@@ -8551,7 +8538,6 @@ shape	Open	Öppen
 	Composition	Sättning
 	Horizontal Scale	Horisontell skala
 	Vertical Scale	Vertikal skala
-@msg	{label} must be a number from {min} to {max}	{label} måste vara ett tal från {min} till {max}
 @msg	{label} must be a whole number from {min} to {max}	{label} måste vara ett heltal från {min} till {max}
 	Character Color	Teckenfärg
 	OpenType Features	OpenType-funktioner
@@ -9033,15 +9019,11 @@ digits	Hindi	Hindi
 @msg	{_1}: belongs to another account	{_1}: tillhör ett annat konto
 @msg	{_1}: not a folder of its own	{_1}: inte en egen mapp
 @msg	{_1}: not a plain file	{_1}: inte en vanlig fil
-@msg	{at}: {msg}	{at}: {msg}
-@msg	{C}: no effect at index {list}	{C}: ingen effekt vid index {list}
 @msg	{DEFAULT_PRESET} is protected and stays	{DEFAULT_PRESET} är skyddad och finns kvar
 @msg	{DEFAULT_PRESET} is protected: save the settings under another name	{DEFAULT_PRESET} är skyddad: spara inställningarna under ett annat namn
-@msg	{dest}: {e}	{dest}: {e}
 @msg	{doc} has no folder	{doc} har ingen mapp
 @msg	{file} isn't linked	{file} är inte länkad
 @msg	{folder} is not a package folder	{folder} är inte en paketmapp
-@msg	{folder}: {e}	{folder}: {e}
 @msg	{folder}: more than {max} files and folders	{folder}: fler än {max} filer och mappar
 @msg	{g} is not a Live Paint group	{g} är inte en direktmålningsgrupp
 @msg	{id} is not a slice	{id} är inte en skiva
@@ -9059,7 +9041,6 @@ digits	Hindi	Hindi
 @msg	{key} must be 0–{MAX_ADD_AROUND} pt	{key} måste vara 0–{MAX_ADD_AROUND} pt
 @msg	{key} must be a percentage {min}..100	{key} måste vara en procentsats {min}..100
 @msg	{key} must be a positive number, not {n}	{key} måste vara ett positivt tal, inte {n}
-@msg	{key} must be a positive number, not {v}	{key} måste vara ett positivt tal, inte {v}
 @msg	{key} must name a floating panel	{key} måste vara namnet på en flytande panel
 @msg	{key} must name a panel in another group	{key} måste vara namnet på en panel i en annan grupp
 @msg	{key} must name a panel that shows	{key} måste vara namnet på en panel som visas
@@ -9069,11 +9050,9 @@ digits	Hindi	Hindi
 @msg	{label} must be a number at most {max}	{label} måste vara ett tal på högst {max}
 @msg	{label} must be a number from -1296 to 1296	{label} måste vara ett tal från -1296 till 1296
 @msg	{label} must be a number from 1 to 10000	{label} måste vara ett tal från 1 till 10 000
-@msg	{LABEL} produced an empty result	{LABEL} gav ett tomt resultat
 @msg	{name} `{s}`: {ids}	{name} `{s}`: {ids}
 @msg	{name} is built in and can't be deleted	{name} är inbyggd och kan inte tas bort
 @msg	{name} must be {range} (got {v})	{name} måste vara {range} (fick {v})
-@msg	{name}: {e}	{name}: {e}
 @msg	{name}: CRC or size mismatch	{name}: CRC eller storlek stämmer inte
 @msg	{name}: only this Affinity file's embedded preview could be read; use File › Open to see it with its warning, or export SVG or PDF from Affinity before placing	{name}: endast den inbäddade förhandsgranskningen i den här Affinity-filen kunde läsas; använd Fil › Öppna för att se den med dess varning, eller exportera SVG eller PDF från Affinity innan du placerar den
 @msg	{native}; its embedded preview can't be read either ({e})	{native}; dess inbäddade förhandsgranskning kan inte heller läsas ({e})
@@ -9106,7 +9085,6 @@ digits	Hindi	Hindi
 @msg	`{k}` is true or false	`{k}` är true eller false
 @msg	`{k}` isn't an export setting: {_1}	`{k}` är inte en exportinställning: {_1}
 @msg	`{k}` must be {what}	`{k}` måste vara {what}
-@msg	`{k}` must be {what}, not {v}	`{k}` måste vara {what}, inte {v}
 @msg	`{k}` must be a byte offset	`{k}` måste vara en byteförskjutning
 @msg	`{k}` must be a number of points	`{k}` måste vara ett antal punkter
 @msg	`{k}` must be from {lo} to {hi} for {key}	`{k}` måste vara från {lo} till {hi} för {key}
@@ -9122,7 +9100,6 @@ digits	Hindi	Hindi
 @msg	`{key}` must be a whole number of at least 0, not {n}	`{key}` måste vara ett heltal på minst 0, inte {n}
 @msg	`{key}` must be an appearance item index (paint order) or null	`{key}` måste vara ett index för ett utseendeobjekt (målningsordning) eller null
 @msg	`{key}` must be an array of asset ids (see assets.list)	`{key}` måste vara en array med resurs-id:n (se assets.list)
-@msg	`{key}` must be from {_1} to {shift_max}	`{key}` måste vara från {_1} till {shift_max}
 @msg	`{key}` must be from 0 to 180 degrees, not {a}	`{key}` måste vara från 0 till 180 grader, inte {a}
 @msg	`{key}`: not a colour: {v}	`{key}`: inte en färg: {v}
 @msg	`{l}` isn't a global or spot colour	`{l}` är inte en global färg eller dekorfärg
@@ -9133,13 +9110,11 @@ digits	Hindi	Hindi
 @msg	`{n}` is not a colour swatch	`{n}` är ingen färgruta
 @msg	`{n}` isn't a solid colour	`{n}` är ingen enhetlig färg
 @msg	`{n}`: colour groups hold solid colours only	`{n}`: färggrupper innehåller bara enhetliga färger
-@msg	`{name}` can't be deleted	`{name}` kan inte tas bort
 @msg	`{name}` can't be duplicated	`{name}` kan inte dupliceras
 @msg	`{name}` can't be edited	`{name}` kan inte redigeras
 @msg	`{name}` can't be edited this way	`{name}` kan inte redigeras på det här sättet
 @msg	`{name}` can't be renamed	Det går inte att byta namn på `{name}`
 @msg	`{name}` can't name a folder	`{name}` kan inte användas som mappnamn
-@msg	`{name}` has no art to place	`{name}` har ingen grafik att placera
 @msg	`{name}` has no text to place	`{name}` har ingen text att placera
 @msg	`{name}` in the Word document is not UTF-8 or UTF-16 text	`{name}` i Word-dokumentet är inte UTF-8- eller UTF-16-text
 @msg	`{name}` in the Word document is not well-formed XML: {e}	`{name}` i Word-dokumentet är inte välformad XML: {e}
@@ -9160,7 +9135,6 @@ digits	Hindi	Hindi
 @msg	`align` is start, center or end	`align` är start, center eller end
 @msg	`anchors` must be an array of [subpath, anchor] pairs	`anchors` måste vara en array av par [subpath, anchor]
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {k}	`anchors` måste lista ankarpunktsindex (0, 1, 2…), inte {k}
-@msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors` måste lista ankarpunktsindex (0, 1, 2…), inte {v}
 @msg	`artboards` must be a list of artboard indices	`artboards` måste vara en lista med ritytsindex
 @msg	`asset` is the asset id (see assets.list)	`asset` är resursens id (se assets.list)
 @msg	`at` must be a byte offset	`at` måste vara en byteförskjutning
@@ -9353,14 +9327,12 @@ digits	Hindi	Hindi
 @msg	a series goes on the left or the right value axis	en serie hamnar på den vänstra eller den högra värdeaxeln
 @msg	a start must be an anchor index ≥ 0 or null	en start måste vara ett ankarpunktsindex ≥ 0 eller null
 @msg	a style named `{name}` already exists	det finns redan en stil med namnet `{name}`
-@msg	a style named `{to}` already exists	det finns redan en stil med namnet `{to}`
 @msg	a swatch needs a colour, gradient or pattern	en färgruta behöver en färg, en gradient eller ett mönster
 @msg	a symbol named `{n}` already exists	det finns redan en symbol med namnet `{n}`
 @msg	a theme has 1 to {THEME_SIZE} colours	ett tema har 1 till {THEME_SIZE} färger
 @msg	a theme is already called {name} (replace: "{name}" overwrites it)	det finns redan ett tema som heter {name} (replace: "{name}" skriver över det)
 @msg	a toolbar name has at most {MAX_NAME} characters	ett verktygsfältsnamn har högst {MAX_NAME} tecken
 @msg	a view named `{_1}` exists	det finns redan en vy med namnet `{_1}`
-@msg	a view named `{name}` exists	det finns redan en vy med namnet `{name}`
 @msg	a workspace keeps at most {MAX} toolbars	en arbetslayout rymmer högst {MAX} verktygsfält
 @msg	Add Points at Crossings: a path went missing	Lägg till punkter vid korsningar: en bana försvann
 @msg	aiVersion {v}: "pdf" (PDF-compatible, the default) or "7" (legacy .ai, version 7)	aiVersion {v}: "pdf" (PDF-kompatibel, standard) eller "7" (äldre .ai, version 7)
@@ -9372,7 +9344,6 @@ digits	Hindi	Hindi
 @msg	an exporter declares 1 to {MAX_EXTENSIONS} `extensions`	en exportfunktion anger 1 till {MAX_EXTENSIONS} `extensions`
 @msg	an image is too large for DXF and was left out	en bild är för stor för DXF och utelämnades
 @msg	an image of {_1} MB, at most {_2} MB	en bild på {_1} MB, högst {_2} MB
-@msg	an image of {declared_w} × {declared_h} pixels is too large to draw	en bild på {declared_w} × {declared_h} pixlar är för stor för att ritas
 @msg	an index must be a whole number	ett index måste vara ett heltal
 @msg	an inline graphic has no glyphs	en grafik i texten har inga glyfer
 @msg	an invisible text form can't be read	ett formobjekt med osynlig text kan inte läsas
@@ -9452,7 +9423,6 @@ digits	Hindi	Hindi
 @msg	can't encrypt the PDF: {why}	kan inte kryptera PDF-filen: {why}
 @msg	can't linearise the PDF: {why}	kan inte linjärisera PDF-filen: {why}
 @msg	can't open `{_1}`: {_2}	kan inte öppna `{_1}`: {_2}
-@msg	can't open `{_1}`: {e}	kan inte öppna `{_1}`: {e}
 @msg	can't open `{name}`: not a format VectorCraft reads (see document.formats)	kan inte öppna `{name}`: VectorCraft kan inte läsa formatet (se document.formats)
 @msg	can't place `{name}`: not a format VectorCraft reads (see document.formats)	kan inte placera `{name}`: VectorCraft kan inte läsa formatet (se document.formats)
 @msg	can't read back the written PDF: {e}	kan inte läsa in den skrivna PDF-filen igen: {e}
@@ -9531,7 +9501,6 @@ digits	Hindi	Hindi
 @msg	data set `{name}` is declared twice	datauppsättningen `{name}` deklareras två gånger
 @msg	data takes at most {MAX_DATA} keys at once	data tar högst {MAX_DATA} nycklar åt gången
 @msg	dataset `{name}` already exists	datauppsättningen `{name}` finns redan
-@msg	dataset `{to}` already exists	datauppsättningen `{to}` finns redan
 @msg	date `{d}`: YYYY-MM-DD	datum `{d}`: ÅÅÅÅ-MM-DD
 @msg	decoded data is too large	avkodade data är för stora
 @msg	define a variable first	definiera en variabel först
@@ -9597,9 +9566,7 @@ digits	Hindi	Hindi
 @msg	flipProfile must be along|across, got {o}	flipProfile måste vara along|across, fick {o}
 @msg	folders `{f}`: none, rows, format, item or itemFormat	folders `{f}`: none, rows, format, item eller itemFormat
 @msg	folders deeper than {MAX_BATCH_DEPTH} levels	mapparna är djupare än {MAX_BATCH_DEPTH} nivåer
-@msg	folders deeper than {MAX_DEPTH} levels	mapparna är djupare än {MAX_DEPTH} nivåer
 @msg	font family `{family}` is not available	typsnittsfamiljen `{family}` är inte tillgänglig
-@msg	font family `{tf}` is not available	typsnittsfamiljen `{tf}` är inte tillgänglig
 @msg	format `{f}`: pdf or postscript	format `{f}`: pdf eller postscript
 @msg	format `{f}`: text or json	format `{f}`: text eller json
 @msg	format is `{format}`	formatet är `{format}`
@@ -9745,8 +9712,6 @@ digits	Hindi	Hindi
 @msg	matte: {e}	bakgrundsfärg: {e}
 @msg	member is for order front, forward, backward or back	member gäller order front, forward, backward eller back
 @msg	memory budget (the selection is too large to hand over)	minnesbudget (markeringen är för stor för att lämnas över)
-@msg	missing `{k}`	`{k}` saknas
-@msg	missing `{key}`	`{key}` saknas
 @msg	missing `artboards`	`artboards` saknas
 @msg	missing `at` [x, y]	`at` [x, y] saknas
 @msg	missing `attrs`	`attrs` saknas
@@ -9841,14 +9806,10 @@ digits	Hindi	Hindi
 @msg	no assets yet: collect art for export first (assets.add)	inga resurser än: samla grafik för export först (assets.add)
 @msg	no character at byte {start}	inget tecken vid byte {start}
 @msg	no colour	ingen färg
-@msg	no colour group `{name}`	ingen färggrupp `{name}`
 @msg	no data sets	inga datauppsättningar
 @msg	no dataset named `{from}`	ingen datauppsättning med namnet `{from}`
-@msg	no dataset named `{name}`	ingen datauppsättning med namnet `{name}`
 @msg	no datasets	inga datauppsättningar
 @msg	no design named `{n}`	ingen design med namnet `{n}`
-@msg	no design named `{name}`	ingen design med namnet `{name}`
-@msg	no design named `{old}`	ingen design med namnet `{old}`
 @msg	no encoder for {_1} yet	ingen kodare för {_1} än
 @msg	no folder: pass `path` or set Preferences › Plug-ins & Scratch Disks › Additional Plug-ins Folder	ingen mapp: ange `path` eller ställ in Inställningar › Plugins & arbetsdiskar › Mapp för ytterligare plugins
 @msg	no fonts to look for: they are all available	inga typsnitt att leta efter: alla är tillgängliga
@@ -9860,12 +9821,10 @@ digits	Hindi	Hindi
 @msg	no guide selected (or give an index)	ingen stödlinje markerad (eller ange ett index)
 @msg	no images in the folder	inga bilder i mappen
 @msg	no item at index {_1}	inget objekt vid index {_1}
-@msg	no item at index {from}	inget objekt vid index {from}
 @msg	no item at one of the indices {idx}	inget objekt vid något av indexen {idx}
 @msg	no layer	inget lager
 @msg	no layer {id} (see layer.list)	inget lager {id} (se layer.list)
 @msg	no layers to export	inga lager att exportera
-@msg	no library `{key}`	inget bibliotek `{key}`
 @msg	no metafile format	inget metafilformat
 @msg	no object {_1}	inget objekt {_1}
 @msg	no objects	inga objekt
@@ -9874,7 +9833,6 @@ digits	Hindi	Hindi
 @msg	no perspective grid preset named `{b}` (see perspective.presets.list)	ingen förinställning för perspektivrutnät med namnet `{b}` (se perspective.presets.list)
 @msg	no point selected (give `index`)	ingen punkt markerad (ange `index`)
 @msg	no preset called `{from}` (see file.newPresets)	ingen förinställning med namnet `{from}` (se file.newPresets)
-@msg	no preset called `{name}` (see file.newPresets)	ingen förinställning med namnet `{name}` (se file.newPresets)
 @msg	no preset named `{n}`	ingen förinställning med namnet `{n}`
 @msg	no print preset named `{b}` (see print.presets.list)	ingen utskriftsförinställning med namnet `{b}` (se print.presets.list)
 @msg	no print preset named `{name}` (presets: {_1})	ingen utskriftsförinställning med namnet `{name}` (förinställningar: {_1})
@@ -9900,7 +9858,6 @@ digits	Hindi	Hindi
 @msg	no such objects	inga sådana objekt
 @msg	no such path anchor, or the path would reach past the canvas	inget sådant ankare för banan, eller så skulle banan nå utanför arbetsytan
 @msg	no such rows	inga sådana rader
-@msg	no swatch `{keep}`	ingen färgruta `{keep}`
 @msg	no swatch `{n}` (swatches and colour groups move separately)	ingen färgruta `{n}` (färgrutor och färggrupper flyttas separat)
 @msg	no swatch library `{key}` (see swatch.library.list; "{DOCUMENT_SWATCHES}": the document's swatches)	inget färgrutebibliotek `{key}` (se swatch.library.list; "{DOCUMENT_SWATCHES}": dokumentets färgrutor)
 @msg	no swatch library `{key}` (see swatch.library.list; "document": the document's swatches)	inget färgrutebibliotek `{key}` (se swatch.library.list; "document": dokumentets färgrutor)
@@ -9909,13 +9866,9 @@ digits	Hindi	Hindi
 @msg	no swatch or colour group `{n}` in `{_1}`	ingen färgruta eller färggrupp `{n}` i `{_1}`
 @msg	no text objects selected	inga textobjekt markerade
 @msg	no toolbar named `{_1}`	inget verktygsfält med namnet `{_1}`
-@msg	no toolbar named `{name}`	inget verktygsfält med namnet `{name}`
 @msg	no tracing preset `{preset}` (see imageTrace.presets)	ingen vektoriseringsförinställning `{preset}` (se imageTrace.presets)
 @msg	no user library folder here (save with a path, or without one to get the data)	ingen mapp för användarbibliotek här (spara med en sökväg, eller utan för att få data)
 @msg	no variable named `{from}`	ingen variabel med namnet `{from}`
-@msg	no variable named `{name}`	ingen variabel med namnet `{name}`
-@msg	no variable named `{v}`	ingen variabel med namnet `{v}`
-@msg	no variable named `{var}`	ingen variabel med namnet `{var}`
 @msg	no view named `{name}`	ingen vy med namnet `{name}`
 @msg	node {_1} is not a graph	nod {_1} är inte ett diagram
 @msg	node {_1} is not an image	nod {_1} är inte en bild
@@ -10021,7 +9974,6 @@ digits	Hindi	Hindi
 @msg	overlapping Shaper paths must be in the same layer or group	överlappande banor från Formning måste ligga i samma lager eller grupp
 @msg	page {page} of the PDF has no objects	sida {page} i PDF-filen har inga objekt
 @msg	page {page}: `{file}` has {n} {artboards}	sida {page}: `{file}` har {n} {artboards}
-@msg	page {page}: `{name}` has {n} {pages}	sida {page}: `{name}` har {n} {pages}
 @msg	page art conflicts with image data for {key}	sidans bildmaterial står i konflikt med bilddata för {key}
 @msg	page art conflicts with pattern {name}	sidans bildmaterial står i konflikt med mönstret {name}
 @msg	page art conflicts with swatch {name}	sidans bildmaterial står i konflikt med färgrutan {name}
@@ -10034,7 +9986,6 @@ digits	Hindi	Hindi
 @msg	pages: {e}	sidor: {e}
 @msg	panel position must be finite	panelens position måste vara ändlig
 @msg	parameter `{k}`: {what}	parameter `{k}`: {what}
-@msg	parameter `{name}`: {what}	parameter `{name}`: {what}
 @msg	parameters must be an object	parametrarna måste vara ett objekt
 @msg	passwords can have up to {MAX_PASSWORD} bytes	lösenord får vara högst {MAX_PASSWORD} byte
 @msg	path has no open end	banan har ingen öppen ände
@@ -10240,13 +10191,11 @@ digits	Hindi	Hindi
 @msg	the image's pixels aren't in the document	bildens pixlar finns inte i dokumentet
 @msg	the image's transparency doesn't fit it	bildens transparens passar inte bilden
 @msg	the job would print more than {_1} pages	jobbet skulle skriva ut fler än {_1} sidor
-@msg	the job would print more than {MAX_PAGES} pages	jobbet skulle skriva ut fler än {MAX_PAGES} sidor
 @msg	the layers hold no art to mask	lagren innehåller inga objekt att maskera
 @msg	the layout moved	layouten har flyttats
 @msg	the library has a group `{name}` already	biblioteket har redan en grupp `{name}`
 @msg	the library has no group `{name}`	biblioteket har ingen grupp `{name}`
 @msg	the library has no item `{item}`	biblioteket har inget objekt `{item}`
-@msg	the library has no item `{other}`	biblioteket har inget objekt `{other}`
 @msg	the library holds {MAX_GROUPS} groups already	biblioteket innehåller redan {MAX_GROUPS} grupper
 @msg	the library holds {MAX_ITEMS} items of this kind already	biblioteket innehåller redan {MAX_ITEMS} objekt av den här typen
 @msg	the module must export its linear memory as `memory`	modulen måste exportera sitt linjära minne som `memory`
@@ -10330,9 +10279,7 @@ digits	Hindi	Hindi
 @msg	the written PDF's metadata can't be edited	den skrivna PDF-filens metadata kan inte redigeras
 @msg	there are no colour swatches to draw	det finns inga färgrutor att rita
 @msg	there is already a design named `{name}`	det finns redan en design med namnet `{name}`
-@msg	there is already a design named `{to}`	det finns redan en design med namnet `{to}`
 @msg	there is already a toolbar named `{name}`	det finns redan ett verktygsfält med namnet `{name}`
-@msg	there is already a toolbar named `{to}`	det finns redan ett verktygsfält med namnet `{to}`
 @msg	there is no library: create one first	det finns inget bibliotek: skapa ett först
 @msg	these paths are too degenerate for Shaper	banorna är för degenererade för Formning
 @msg	thumbnail: no page {v} (the {what} has {count})	miniatyr: ingen sida {v} ({what} har {count})
@@ -10367,7 +10314,6 @@ digits	Hindi	Hindi
 @msg	unknown arrowhead {v}	okänd pilspets {v}
 @msg	unknown artboardLayout key `{k}` (layout, columns, spacing, rightToLeft)	okänd artboardLayout-nyckel `{k}` (layout, columns, spacing, rightToLeft)
 @msg	unknown attribute `{attribute}`	okänt attribut `{attribute}`
-@msg	unknown attribute `{k}`	okänt attribut `{k}`
 @msg	unknown axis `{other}` (vertical|horizontal|free)	okänd axel `{other}` (vertical|horizontal|free)
 @msg	unknown blend mode {b}	okänt blandningsläge {b}
 @msg	unknown blend mode `{b}`	okänt blandningsläge `{b}`
@@ -10387,10 +10333,8 @@ digits	Hindi	Hindi
 @msg	unknown gridType `{t}`	okänd gridType `{t}`
 @msg	unknown intent `{i}`	okänd återgivningsmetod `{i}`
 @msg	unknown issue kind {id}	okänd problemtyp {id}
-@msg	unknown issue kind {v}	okänd problemtyp {v}
 @msg	unknown knockout state {k}	okänt utsparningsläge {k}
 @msg	unknown language `{l}` (one of {_1})	okänt språk `{l}` (ett av {_1})
-@msg	unknown language `{language}` (one of {_1})	okänt språk `{language}` (ett av {_1})
 @msg	unknown method `{m}` ({_1})	okänd metod `{m}` ({_1})
 @msg	unknown mode {m}	okänt läge {m}
 @msg	unknown mode `{o}`	okänt läge `{o}`
@@ -10433,7 +10377,6 @@ digits	Hindi	Hindi
 @msg	value for `{var}` must match its variable kind	värdet för `{var}` måste passa variabelns typ
 @msg	variable `{_1}` is already defined	variabeln `{_1}` är redan definierad
 @msg	variable `{name}` has no `trait`	variabeln `{name}` har ingen `trait`
-@msg	variable `{name}` is already defined	variabeln `{name}` är redan definierad
 @msg	variable `{name}` is declared twice	variabeln `{name}` deklareras två gånger
 @msg	variable `{to}` already exists	variabeln `{to}` finns redan
 @msg	vc_abi_version returned {v}; this host implements version {ABI_VERSION}	vc_abi_version returnerade {v}; den här värden implementerar version {ABI_VERSION}
@@ -10535,7 +10478,6 @@ digits	Hindi	Hindi
 @msg	`target` must be an object of the same Objects on Path group as `member`	`target` måste vara ett objekt i samma grupp Objekt på bana som `member`
 @msg	`tolerance` must be from 0 to 100 pt	`tolerance` måste vara från 0 till 100 pt
 @msg	`version` must be 0 or {_1}	`version` måste vara 0 eller {_1}
-@msg	`version` must be 0 or {newest}	`version` måste vara 0 eller {newest}
 @msg	`warichuAlign` must be one of {_1}	`warichuAlign` måste vara något av {_1}
 @msg	`warichuLines` must be a whole number from {_1} to {_2}	`warichuLines` måste vara ett heltal från {_1} till {_2}
 @msg	`weight` must be from 0.01 to 1000 pt	`weight` måste vara från 0,01 till 1000 pt
@@ -10652,7 +10594,6 @@ digits	Hindi	Hindi
 @msg	instruction {pc} ({op}) pops below the stack	instruktion {pc} ({op}) hämtar fler värden än stacken innehåller
 @msg	instruction {pc} reached with stack depths {seen} and {d}	instruktion {pc} nås med stackdjupen {seen} och {d}
 @msg	invalid group	ogiltig grupp
-@msg	invalid object id {v}: expected a non-negative integer	ogiltigt objekt-id {v}: ett icke-negativt heltal förväntades
 @msg	invalid regular expression flag '{_1}'	ogiltig flagga '{_1}' för reguljärt uttryck
 @msg	invalid regular expression: {m}	ogiltigt reguljärt uttryck: {m}
 @msg	invalid time value	ogiltigt tidsvärde
@@ -10691,7 +10632,6 @@ digits	Hindi	Hindi
 @msg	no random numbers ({e})	inga slumptal ({e})
 @msg	no selected or given object has a visible 3D effect	inget markerat eller angivet objekt har en synlig 3D-effekt
 @msg	no such artboard {v}	ritytan {v} finns inte
-@msg	no symbol named `{_1}`	ingen symbol med namnet `{_1}`
 @msg	node {_1} already has the text variable `{_2}`	nod {_1} har redan textvariabeln `{_2}`
 @msg	not a DCS file	inte en DCS-fil
 @msg	not a RegExp object	inte ett RegExp-objekt
@@ -10702,7 +10642,6 @@ digits	Hindi	Hindi
 @msg	object {_1}: a hollow Extrude & Bevel has no caps: turn on Cap to map a graphic	objekt {_1}: en ihålig Extrudera och fasa saknar lock: aktivera Lock för att mappa en grafik
 @msg	object {_1}: with a depth of 0 the object has one face: map its graphics onto the front	objekt {_1}: med djupet 0 har objektet en enda yta: mappa dess grafik på framsidan
 @msg	object {_1}: {_2}	objekt {_1}: {_2}
-@msg	object {_1}: {e}	objekt {_1}: {e}
 @msg	object {_1}: {name} at index {index} has no lighting presets; set its lights with effect.setParams	objekt {_1}: {name} vid index {index} har inga belysningsförinställningar; ange dess ljus med effect.setParams
 @msg	opacity must be a number	opacity måste vara ett tal
 @msg	operand too large	operanden är för stor
@@ -10755,7 +10694,6 @@ digits	Hindi	Hindi
 @msg	the document already has an SVG filter named {name}	dokumentet har redan ett SVG-filter med namnet {name}
 @msg	the document has another SVG filter named {name}: use svgFilter.apply, or svgFilter.define with `replace` to edit it	dokumentet har ett annat SVG-filter med namnet {name}: använd svgFilter.apply, eller svgFilter.define med `replace` för att redigera det
 @msg	the document has no SVG filter named {name}	dokumentet har inget SVG-filter med namnet {name}
-@msg	the document has no SVG filter named {r}	dokumentet har inget SVG-filter med namnet {r}
 @msg	the document has no color swatches	dokumentet har inga färgrutor
 @msg	the document's swatches hold {_1} colors; the document reduction takes at most 255	dokumentets färgrutor innehåller {_1} färger; reduceringen document tar högst 255
 @msg	the file isn't valid SVG: {e}	filen är inte giltig SVG: {e}
@@ -10807,7 +10745,6 @@ digits	Hindi	Hindi
 @msg	turn on at least one side	aktivera minst en sida
 @msg	unknown OpenType feature `{t}` (liga, calt, dlig, smcp, frac, onum, tnum, ordn, swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom, aalt; prefix - to turn off; swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom and aalt take an alternate's number as `tag=N` with N from 0 to {_1}, as `salt=2`)	okänd OpenType-funktion `{t}` (liga, calt, dlig, smcp, frac, onum, tnum, ordn, swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom, aalt; prefixet - stänger av; swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom och aalt tar ett alternativs nummer som `tag=N` med N från 0 till {_1}, som `salt=2`)
 @msg	unknown dither `{d}` (diffusion, pattern, noise or none)	okänd dithering `{d}` (diffusion, pattern, noise eller none)
-@msg	unknown panel `{panel}`	okänd panel `{panel}`
 @msg	unknown parameter `{key}`	okänd parameter `{key}`
 @msg	unknown reduction `{reduction}` (selective, perceptual, adaptive, web, gray, blackWhite, uniform or document)	okänd reducering `{reduction}` (selective, perceptual, adaptive, web, gray, blackWhite, uniform eller document)
 @msg	unmatched ')'	')' utan motsvarande '('
@@ -10820,14 +10757,11 @@ digits	Hindi	Hindi
 @msg	{GRANT_NOT_REMOVED}, and its settings and cache can't be moved back from {_1} to {_2}: {e}	{GRANT_NOT_REMOVED}, och dess inställningar och cache kan inte flyttas tillbaka från {_1} till {_2}: {e}
 @msg	{_1} is not a folder: {e}	{_1} är inte en mapp: {e}
 @msg	{_1}: {_2} and {_3} are in the way	{_1}: {_2} och {_3} ligger i vägen
-@msg	{code}: {0}	{code}: {0}
-@msg	{dir}: {e}	{dir}: {e}
 @msg	{file} names more than one linked JavaScript file	{file} anger fler än en länkad JavaScript-fil
 @msg	{k}: a custom arrowhead's path needs an area to fill and at most {most} anchors and {most} subpaths, each anchor within {far} head units of its tip	{k}: banan för en anpassad pilspets behöver en yta att fylla och högst {most} ankarpunkter och {most} delbanor, med varje ankarpunkt inom {far} pilspetsenheter från spetsen
 @msg	{k}: bad custom arrowhead path: {e}	{k}: ogiltig bana för anpassad pilspets: {e}
 @msg	{k}: bad custom arrowhead: {e}	{k}: ogiltig anpassad pilspets: {e}
 @msg	{k}: custom must be a name	{k}: custom måste vara ett namn
-@msg	{name} must be a number	{name} måste vara ett tal
 @msg	{path}: copy takes a DCS file only when its plates are inside it; relink to it where its plate files are	{path}: copy tar en DCS-fil bara när dess plåtar ligger i filen; länka om till den där dess plåtfiler finns
 @msg	{path}: larger than {_1} MB	{path}: större än {_1} MB
 @msg	{saving} failed: {e}	{saving} misslyckades: {e}
@@ -10840,15 +10774,8 @@ digits	Hindi	Hindi
 @msg	`count` must be a whole number from 1 to 100	`count` måste vara ett heltal från 1 till 100
 @msg	`diameter` must be from 0.1 to 2500 pt	`diameter` måste vara från 0,1 till 2500 pt
 @msg	`to` must be [x, y]	`to` måste vara [x, y]
-@msg	`{k}` must be a number	`{k}` måste vara ett tal
-@msg	`{k}` must be a string	`{k}` måste vara en sträng
-@msg	`{k}` must be a whole number	`{k}` måste vara ett heltal
 @msg	`{name}` is a built-in profile and stays	`{name}` är en inbyggd profil och finns kvar
-@msg	a preset named `{n}` exists	det finns redan en förinställning med namnet `{n}`
-@msg	an image of {width} × {height} pixels is too large to draw	en bild på {width} × {height} pixlar är för stor för att ritas
 @msg	at must be [x, y]	at måste vara [x, y]
-@msg	axis must be "vertical", "horizontal" or an angle in degrees, not `{given}`	axis måste vara "vertical", "horizontal" eller en vinkel i grader, inte `{given}`
-@msg	bad color {c}	ogiltig färg {c}
 @msg	bad colour {v}	ogiltig färg {v}
 @msg	missing `effect` id	id för `effect` saknas
 @msg	missing `find`	`find` saknas
@@ -10858,36 +10785,21 @@ digits	Hindi	Hindi
 @msg	missing indexes	indexes saknas
 @msg	missing name	name saknas
 @msg	names is empty	names är tom
-@msg	no artboard {artboard} (0-based; the document has {_1})	ingen rityta {artboard} (räknat från 0; dokumentet har {_1})
-@msg	no brush named `{n}`	ingen pensel med namnet `{n}`
-@msg	no export preset `{name}` (see document.exportPresets.list)	ingen exportförinställning `{name}` (se document.exportPresets.list)
 @msg	no formats to export	inga format att exportera
-@msg	no perspective grid preset named `{n}`	ingen förinställning för perspektivrutnät med namnet `{n}`
-@msg	no print preset named `{n}`	ingen utskriftsförinställning med namnet `{n}`
 @msg	no saved PDF preset named `{name}`	ingen sparad PDF-förinställning med namnet `{name}`
 @msg	no saved preset called `{name}`	ingen sparad förinställning med namnet `{name}`
 @msg	no saved presets to export (name built-in ones in `names`)	inga sparade förinställningar att exportera (ange inbyggda i `names`)
 @msg	no saved print preset named `{name}`	ingen sparad utskriftsförinställning med namnet `{name}`
-@msg	no swatch `{n}`	ingen färgruta `{n}`
-@msg	no swatch library `{key}` (see swatch.library.list)	inget färgrutebibliotek `{key}` (se swatch.library.list)
-@msg	no symbol named `{name}`	ingen symbol med namnet `{name}`
 @msg	node {_1} is not type	nod {_1} är inte text
 @msg	nothing to export: the document has no visible art	inget att exportera: dokumentet har ingen synlig grafik
 @msg	on must be true or false	on måste vara true eller false
 @msg	params must be an object	params måste vara ett objekt
 @msg	resolution must be between 1 and 2400 ppi	upplösningen måste vara mellan 1 och 2400 ppi
 @msg	select one Intertwine group	markera en sammanflätningsgrupp
-@msg	the header `{cell}` for `{name}` would read back as the variable `{other}`: rename one of them	rubriken `{cell}` för `{name}` skulle läsas som variabeln `{other}`: byt namn på en av dem
 @msg	the image's pixels can't be read: {e}	bildens pixlar kan inte läsas: {e}
 @msg	the selection has no bounds	markeringen har inga gränser
-@msg	unknown effect `{e}`	okänd effekt `{e}`
-@msg	unknown highlight `{v}`	okänd framhävning `{v}`
-@msg	unknown overprints `{v}` (preserve, simulate or discard)	okänt övertrycksval `{v}` (preserve, simulate eller discard)
-@msg	unknown preference `{k}`	okänd inställning `{k}`
 @msg	{key} must be [x,y]	{key} måste vara [x,y]
 @msg	{key} must be one of {_1}	{key} måste vara något av {_1}
-@msg	{k} must be a number from {min} to {max}	{k} måste vara ett tal från {min} till {max}
-@msg	{k} must be a string	{k} måste vara en sträng
 @msg	{k} must be true or false	{k} måste vara true eller false
 
 # Importer plug-ins (File › Open With, document.open)
@@ -10956,7 +10868,6 @@ digits	Hindi	Hindi
 	Not Aligned to Pixel Grid	Inte justerade mot pixelrutnät
 @msg	only paths and compound paths can be aligned to the pixel grid	bara banor och sammansatta banor kan justeras mot pixelrutnätet
 @msg	side is left or right, not `{s}`	side är left eller right, inte `{s}`
-@msg	side is left or right, not `{v}`	side är left eller right, inte `{v}`
 @msg	order is a whole number from 0 to {others}, not `{v}`	order är ett heltal från 0 till {others}, inte `{v}`
 	Ignore All	Ignorera alla
 	Add to Dictionary	Lägg till i ordlistan
@@ -11163,7 +11074,6 @@ digits	Hindi	Hindi
 @msg	color book version {version} isn't supported (only 1)	färgboksversion {version} stöds inte (endast 1)
 @msg	color books in color space {other} aren't supported (only RGB, CMYK and Lab)	färgböcker i färgrymden {other} stöds inte (endast RGB, CMYK och Lab)
 @msg	file name too long to zip: {_1}	filnamnet är för långt för att zippas: {_1}
-@msg	file name too long to zip: {name}	filnamnet är för långt för att zippas: {name}
 @msg	freeform line {i}: {e}	fri linje {i}: {e}
 @msg	freeform point {i}: {e}	fri punkt {i}: {e}
 @msg	give `{key}` or `{other}`, not both	ange `{key}` eller `{other}`, inte båda

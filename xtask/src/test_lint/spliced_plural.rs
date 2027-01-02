@@ -48,9 +48,14 @@ struct Choice {
     forms: (String, String),
 }
 
+/// Checks whether the rule reads the file at `path`.
+pub(super) fn reads(path: &str) -> bool {
+    path.starts_with("crates/")
+}
+
 /// Finds plural forms that are spliced into format text in the shipped parts of the file.
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
-    if !file.path.starts_with("crates/") || !FORMATS.iter().any(|(name, _)| contains(&file.m, name.trim_end_matches('!').as_bytes())) {
+    if !reads(file.path) || !FORMATS.iter().any(|(name, _)| contains(&file.m, name.trim_end_matches('!').as_bytes())) {
         return vec![];
     }
     // Few files have such a choice, and the rest is only read for them.
@@ -146,7 +151,7 @@ impl Choice {
 }
 
 /// Splits a macro argument into its optional name and its value.
-fn named_value(m: &[u8], (from, to): Span) -> (Option<&[u8]>, Span) {
+pub(super) fn named_value(m: &[u8], (from, to): Span) -> (Option<&[u8]>, Span) {
     let (start, end) = name_at(m, from);
     let equals = skip_ws(m, end);
     if equals < to && is_assignment(m, equals) { (Some(&m[start..end]), (equals + 1, to)) } else { (None, (from, to)) }
@@ -182,22 +187,34 @@ fn choices(src: &[u8], m: &[u8]) -> Vec<Choice> {
     ifs.chain(matches).collect()
 }
 
+/// The spans of every `if … else` and `match` that gives two forms of a text.
+pub(super) fn choice_spans(src: &[u8], m: &[u8]) -> Vec<Span> {
+    choices(src, m).into_iter().map(|choice| choice.span).collect()
+}
+
 /// Finds the plural choice for the final `else` at `at`. The span covers the entire conditional.
 fn if_choice(src: &[u8], m: &[u8], at: usize) -> Option<Choice> {
+    let (span, blocks) = if_blocks(m, at)?;
+    let texts: Vec<&str> = blocks.into_iter().filter_map(|block| whole_text(src, m, block)).collect();
+    Some(Choice { span, forms: forms_among(&texts)? })
+}
+
+/// Finds the whole conditional whose final `else` is at `at`, and its blocks from the last to the first.
+pub(super) fn if_blocks(m: &[u8], at: usize) -> Option<(Span, Vec<Span>)> {
     let open = skip_ws(m, at + "else".len());
     let close = matching(m, open).filter(|_| m[open] == b'{')?;
-    let mut texts = Vec::from_iter(whole_text(src, m, (open, close + 1)));
+    let mut blocks = vec![(open, close + 1)];
     let mut last = at;
     let start = loop {
         let (start, then) = if_before(m, last)?;
-        texts.extend(whole_text(src, m, then));
+        blocks.push(then);
         let before = m[..start].trim_ascii_end();
         if !ends_with_word(before, "else") {
             break start;
         }
         last = before.len() - "else".len();
     };
-    Some(Choice { span: (start, close + 1), forms: forms_among(&texts)? })
+    Some(((start, close + 1), blocks))
 }
 
 /// Finds the first pair of texts that differ only in number.
@@ -217,19 +234,26 @@ fn if_before(m: &[u8], at: usize) -> Option<(usize, Span)> {
 
 /// Finds the plural choice in the arms of the `match` at `at`. `arms` are those of all of `m`.
 fn match_choice(src: &[u8], m: &[u8], arms: &[Arm], at: usize) -> Option<Choice> {
+    let (span, values) = match_values(m, arms, at)?;
+    let texts: Vec<&str> = values.into_iter().filter_map(|value| whole_text(src, m, value)).collect();
+    Some(Choice { span, forms: forms_among(&texts)? })
+}
+
+/// Finds the whole `match` at `at` and the value of each of its arms. `arms` are those of all of `m`.
+pub(super) fn match_values(m: &[u8], arms: &[Arm], at: usize) -> Option<(Span, Vec<Span>)> {
     let mut open = at + "match".len();
     while m.get(open)? != &b'{' {
         open = if matches!(m[open], b'(' | b'[') { matching(m, open)? + 1 } else { open + 1 };
     }
     let close = matching(m, open)?;
     let mut arms = arms.iter().filter(|arm| arm.owner.is_some_and(|(owner, _)| owner == open)).peekable();
-    let mut texts = Vec::new();
+    let mut values = Vec::new();
     while let Some(arm) = arms.next() {
         // Without a comma, a pattern such as `-1` can look like a continuation of the block.
         let end = arms.peek().map_or(arm.end, |next| arm.end.min(next.start));
-        texts.extend(whole_text(src, m, (arm.arrow + 2, end)));
+        values.push((arm.arrow + 2, end));
     }
-    Some(Choice { span: (at, close + 1), forms: forms_among(&texts)? })
+    Some(((at, close + 1), values))
 }
 
 /// Reads a span that consists of a string literal, optionally wrapped in a block.

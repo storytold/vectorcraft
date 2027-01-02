@@ -5108,7 +5108,6 @@ antiAlias	Sharp	શાર્પ
 @msg	a new document won't read these variables back with their kind: {names}	નવો દસ્તાવેજ આ વેરિએબલ્સને તેમના પ્રકાર સાથે પાછા વાંચશે નહીં: {names}
 @msg	a new document refuses this file because of these variables: {names}	આ વેરિએબલ્સને કારણે નવો દસ્તાવેજ આ ફાઇલ સ્વીકારશે નહીં: {names}
 @msg	the header `{cell}` for `{name}` would read back as the variable `{other}`: rename one of them	`{name}` માટેનું હેડર `{cell}` વેરિએબલ `{other}` તરીકે વંચાશે: બેમાંથી એકનું નામ બદલો
-@msg	the header `{header}` for `{name}` would read back as the variable `{other}`: rename one of them	`{name}` માટેનું હેડર `{header}` વેરિએબલ `{other}` તરીકે વંચાશે: બેમાંથી એકનું નામ બદલો
 @msg	({note}) ({more})	({note}) ({more})
 @msg	{note}) ({more}	{note} ({more})
 @msg	invalid parameters for `{cmd}`: {msg}	`{cmd}` માટે અમાન્ય પેરામીટર: {msg}
@@ -6530,9 +6529,7 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	Saved recovery data for {title}	{title} માટે પુનઃપ્રાપ્તિ ડેટા સાચવ્યો
 @msg	Saved to User Defined: {_1}	વપરાશકર્તા-વ્યાખ્યાયિતમાં સાચવ્યું: {_1}
 @msg	Saved {_1}	{_1} સાચવ્યું
-@msg	Saved {name}	{name} સાચવ્યું
 @msg	Saved {n} files beside {path}	{path} ની બાજુમાં {n} ફાઇલો સાચવી
-@msg	Saved {path}	{path} સાચવ્યું
 @msg	Scale Text Attributes: selected type has no scale to bake	ટેક્સ્ટ ગુણધર્મો સ્કેલ કરો: પસંદ કરેલા ટાઇપમાં લાગુ કરવા માટે કોઈ સ્કેલ નથી
 @msg	Scale must be drawing:real, for example 1:10	સ્કેલ drawing:real હોવો જોઈએ, ઉદાહરણ તરીકે 1:10
 @msg	Scale ratio must be between 1:1000000 and 1000000:1	સ્કેલ ગુણોત્તર 1:1000000 અને 1000000:1 ની વચ્ચે હોવો જોઈએ
@@ -6540,7 +6537,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	Script file access denied	સ્ક્રિપ્ટ ફાઇલ ઍક્સેસ નકારાઈ
 @msg	Script file access denied: {_1}	સ્ક્રિપ્ટ ફાઇલ ઍક્સેસ નકારાઈ: {_1}
 @msg	Script file access denied: {_1} isn't valid text	સ્ક્રિપ્ટ ફાઇલ ઍક્સેસ નકારાઈ: {_1} માન્ય ટેક્સ્ટ નથી
-@msg	Script file access denied: {path}	સ્ક્રિપ્ટ ફાઇલ ઍક્સેસ નકારાઈ: {path}
 @msg	Script file access is unavailable on the web	વેબ પર સ્ક્રિપ્ટ ફાઇલ ઍક્સેસ ઉપલબ્ધ નથી
 @msg	Script file access to the app's own folders is not allowed	ઍપના પોતાના ફોલ્ડર્સમાં સ્ક્રિપ્ટ ફાઇલ ઍક્સેસની મંજૂરી નથી
 @msg	Script file cannot be decoded	સ્ક્રિપ્ટ ફાઇલ ડીકોડ કરી શકાતી નથી
@@ -6694,7 +6690,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	`anchor` needs `id`, the path the point is on	`anchor` ને `id` જોઈએ, એટલે કે જે પાથ પર બિંદુ છે તે
 @msg	`anchors` must be an array of [subpath, anchor] pairs	`anchors` [subpath, anchor] જોડીઓનો એરે હોવો જોઈએ
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {k}	`anchors` માં એન્કર ઇન્ડેક્સ (0, 1, 2…) હોવા જોઈએ, {k} નહીં
-@msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors` માં એન્કર ઇન્ડેક્સ (0, 1, 2…) હોવા જોઈએ, {v} નહીં
 @msg	`angle` cannot be {angle}: ±90 and ±270 degrees have no shear	`angle` {angle} ન હોઈ શકે: ±90 અને ±270 ડિગ્રીએ કોઈ શિયર થતું નથી
 @msg	`angle` must be a number	`angle` સંખ્યા હોવી જોઈએ
 @msg	`angle` must be from -180 to 180 degrees	`angle` -180 થી 180 ડિગ્રી સુધી હોવો જોઈએ
@@ -6702,7 +6697,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	`answer` for a script's file dialog must be one of: once, always, deny, stop	સ્ક્રિપ્ટના ફાઇલ ડાયલોગ માટે `answer` આમાંથી એક હોવો જોઈએ: once, always, deny, stop
 @msg	`answer` for the print question must be one of: print, cancel	પ્રિન્ટના પ્રશ્ન માટે `answer` આમાંથી એક હોવો જોઈએ: print, cancel
 @msg	`answer` for this {_1} dialog must be one of: {_2}	આ {_1} ડાયલોગ માટે `answer` આમાંથી એક હોવો જોઈએ: {_2}
-@msg	`answer` for this {kind} dialog must be one of: {_1}	આ {kind} ડાયલોગ માટે `answer` આમાંથી એક હોવો જોઈએ: {_1}
 @msg	`answers[{i}]` {e}	`answers[{i}]` {e}
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers` માં {MAX_ANSWERS} થી વધુ જવાબો છે
 @msg	`answers` is larger than 1 MiB	`answers` 1 MiB થી મોટું છે
@@ -6975,7 +6969,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	`maxFuel` must be a whole number from 1 to {_1}	`maxFuel` 1 થી {_1} સુધીની પૂર્ણ સંખ્યા હોવી જોઈએ
 @msg	`maxLength` must be 1-{MAX_TEXT}, and the default no longer	`maxLength` 1-{MAX_TEXT} હોવી જોઈએ, અને ડિફૉલ્ટ તેનાથી લાંબું નહીં
 @msg	`max` must be 1 to {MAX_SUGGESTIONS}	`max` 1 થી {MAX_SUGGESTIONS} હોવું જોઈએ
-@msg	`max` must be 1 to {MAX_WORDS}	`max` 1 થી {MAX_WORDS} હોવું જોઈએ
 @msg	`message` has {chars} characters; at most {MAX_CHARS} are allowed	`message` માં {chars} અક્ષરો છે; વધુમાં વધુ {MAX_CHARS} માન્ય છે
 @msg	`message` is required	`message` જરૂરી છે
 @msg	`message` must be a string	`message` સ્ટ્રિંગ હોવી જોઈએ
@@ -7195,7 +7188,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	`values` must name hex, rgb, cmyk, lab or gray	`values` એ hex, rgb, cmyk, lab અથવા gray નું નામ આપવું જોઈએ
 @msg	`values` names a kind twice	`values` એક પ્રકારનું નામ બે વાર આપે છે
 @msg	`version` must be 0 or {_1}	`version` 0 અથવા {_1} હોવું જોઈએ
-@msg	`version` must be 0 or {newest}	`version` 0 અથવા {newest} હોવું જોઈએ
 @msg	`version`, `description` or `author` is too long	`version`, `description` અથવા `author` ખૂબ લાંબું છે
 @msg	`view` is smallThumb, mediumThumb, largeThumb, smallList or largeList	`view` એ smallThumb, mediumThumb, largeThumb, smallList અથવા largeList છે
 @msg	`view` must be one of {_1}	`view` {_1} માંથી એક હોવું જોઈએ
@@ -7243,9 +7235,7 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	`{KEY}` takes no `{other}` beside it	`{KEY}` તેની સાથે કોઈ `{other}` લેતું નથી
 @msg	`{MAP_ART}` entries take surface, symbol, x, y, scaleX, scaleY and rotation, not `{k}`	`{MAP_ART}` એન્ટ્રીઓ surface, symbol, x, y, scaleX, scaleY અને rotation લે છે, `{k}` નહીં
 @msg	`{MAP_ART}` maps surface {_1} more than once	`{MAP_ART}` સપાટી {_1} ને એક કરતાં વધુ વાર મૅપ કરે છે
-@msg	`{MAP_ART}` must be an array	`{MAP_ART}` એરે હોવો જોઈએ
 @msg	`{MAP_ART}` takes at most {MAX_MAPS} maps	`{MAP_ART}` વધુમાં વધુ {MAX_MAPS} મૅપ લે છે
-@msg	`{MAP_ART}` {key} must be a number from {lo} to {hi}	`{MAP_ART}` {key} {lo} થી {hi} સુધીની સંખ્યા હોવી જોઈએ
 @msg	`{_1}` can't be edited or removed	`{_1}` સંપાદિત કે દૂર કરી શકાતું નથી
 @msg	`{_1}` can't name a Kinsoku set (1 to {KINSOKU_NAME_MAX} characters, no control characters, not None, Hard or Soft)	`{_1}` Kinsoku સેટનું નામ ન હોઈ શકે (1 થી {KINSOKU_NAME_MAX} અક્ષરો, કંટ્રોલ અક્ષરો વિના, None, Hard કે Soft નહીં)
 @msg	`{_1}` can't name a composite font	`{_1}` કમ્પોઝિટ ફોન્ટનું નામ ન હોઈ શકે
@@ -7277,7 +7267,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	`{field}` can't take {value}	`{field}` {value} લઈ શકતું નથી
 @msg	`{field}` must be an object of options, not {value}	`{field}` વિકલ્પોનો ઑબ્જેક્ટ હોવો જોઈએ, {value} નહીં
 @msg	`{field}` must be one of {_1}	`{field}` {_1} માંથી એક હોવું જોઈએ
-@msg	`{field}` must be true or false	`{field}` true અથવા false હોવું જોઈએ
 @msg	`{field}` takes a string	`{field}` સ્ટ્રિંગ લે છે
 @msg	`{field}` takes no input now: its row is hidden or disabled	`{field}` હમણાં કોઈ ઇનપુટ લેતું નથી: તેની પંક્તિ છુપાયેલી કે બંધ છે
 @msg	`{file}` has no art to place	`{file}` પાસે મૂકવા માટે કોઈ આર્ટ નથી
@@ -7329,7 +7318,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	`{key}` must be a #rrggbb color	`{key}` #rrggbb રંગ હોવો જોઈએ
 @msg	`{key}` must be a #rrggbb colour	`{key}` #rrggbb રંગ હોવો જોઈએ
 @msg	`{key}` must be a color or {_1}	`{key}` રંગ અથવા {_1} હોવું જોઈએ
-@msg	`{key}` must be a list	`{key}` યાદી હોવી જોઈએ
 @msg	`{key}` must be a list of artboard indices	`{key}` આર્ટબોર્ડ ઇન્ડેક્સની યાદી હોવી જોઈએ
 @msg	`{key}` must be a list of words	`{key}` શબ્દોની યાદી હોવી જોઈએ
 @msg	`{key}` must be a list, not {v}	`{key}` યાદી હોવી જોઈએ, {v} નહીં
@@ -7339,7 +7327,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	`{key}` must be a number from 0 to 1	`{key}` 0 થી 1 સુધીની સંખ્યા હોવી જોઈએ
 @msg	`{key}` must be a number from 1 to 10, not {v}	`{key}` 1 થી 10 સુધીની સંખ્યા હોવી જોઈએ, {v} નહીં
 @msg	`{key}` must be a number from {_1} to {_2}	`{key}` {_1} થી {_2} સુધીની સંખ્યા હોવી જોઈએ
-@msg	`{key}` must be a number from {lo} to {hi}	`{key}` {lo} થી {hi} સુધીની સંખ્યા હોવી જોઈએ
 @msg	`{key}` must be a number not below 0	`{key}` 0 થી ઓછી ન હોય તેવી સંખ્યા હોવી જોઈએ
 @msg	`{key}` must be a number or null, not {v}	`{key}` સંખ્યા અથવા null હોવું જોઈએ, {v} નહીં
 @msg	`{key}` must be a number {_1}..{_2}	`{key}` {_1}..{_2} સંખ્યા હોવી જોઈએ
@@ -7349,14 +7336,11 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	`{key}` must be a string	`{key}` સ્ટ્રિંગ હોવી જોઈએ
 @msg	`{key}` must be a whole number	`{key}` પૂર્ણાંક હોવો જોઈએ
 @msg	`{key}` must be a whole number between {min} and {max} (got {n})	`{key}` {min} અને {max} વચ્ચેનો પૂર્ણાંક હોવો જોઈએ ({n} મળ્યું)
-@msg	`{key}` must be a whole number between {min} and {max} (got {x})	`{key}` {min} અને {max} વચ્ચેનો પૂર્ણાંક હોવો જોઈએ ({x} મળ્યું)
 @msg	`{key}` must be a whole number from 1 to {MAX_CELLS}	`{key}` 1 થી {MAX_CELLS} સુધીનો પૂર્ણાંક હોવો જોઈએ
 @msg	`{key}` must be a whole number of 0 or more	`{key}` 0 કે તેથી વધુનો પૂર્ણાંક હોવો જોઈએ
 @msg	`{key}` must be a whole number of at least 0, not {n}	`{key}` ઓછામાં ઓછો 0 નો પૂર્ણાંક હોવો જોઈએ, {n} નહીં
-@msg	`{key}` must be a whole number of at least 0, not {v}	`{key}` ઓછામાં ઓછો 0 નો પૂર્ણાંક હોવો જોઈએ, {v} નહીં
 @msg	`{key}` must be a whole number of pixels from {lo} to {hi}	`{key}` {lo} થી {hi} સુધીના પિક્સેલનો પૂર્ણાંક હોવો જોઈએ
 @msg	`{key}` must be an appearance item index (paint order) or null	`{key}` દેખાવ આઇટમ ઇન્ડેક્સ (પેઇન્ટ ક્રમ) અથવા null હોવું જોઈએ
-@msg	`{key}` must be an array	`{key}` એરે હોવો જોઈએ
 @msg	`{key}` must be an array of asset ids (see assets.list)	`{key}` એસેટ id નો એરે હોવો જોઈએ (assets.list જુઓ)
 @msg	`{key}` must be an array of at most {MAX_ITEMS} entries	`{key}` વધુમાં વધુ {MAX_ITEMS} એન્ટ્રીઓનો એરે હોવો જોઈએ
 @msg	`{key}` must be an array of these names: {_1}	`{key}` આ નામોનો એરે હોવો જોઈએ: {_1}
@@ -7367,21 +7351,17 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	`{key}` must be from 0 to 100	`{key}` 0 થી 100 સુધી હોવું જોઈએ
 @msg	`{key}` must be from 0 to 180 degrees, not {a}	`{key}` 0 થી 180 ડિગ્રી સુધી હોવું જોઈએ, {a} નહીં
 @msg	`{key}` must be from 0 to {MAX_DISTANCE} pt	`{key}` 0 થી {MAX_DISTANCE} pt સુધી હોવું જોઈએ
-@msg	`{key}` must be from 0 to {max} pt	`{key}` 0 થી {max} pt સુધી હોવું જોઈએ
 @msg	`{key}` must be from 0 to {max}, not {n}	`{key}` 0 થી {max} સુધી હોવું જોઈએ, {n} નહીં
 @msg	`{key}` must be from 0.01 to 1000 pt	`{key}` 0.01 થી 1000 pt સુધી હોવું જોઈએ
 @msg	`{key}` must be from {_1} to {_2}	`{key}` {_1} થી {_2} સુધી હોવું જોઈએ
-@msg	`{key}` must be from {lo} to {hi}	`{key}` {lo} થી {hi} સુધી હોવું જોઈએ
 @msg	`{key}` must be from {lo} to {hi} pt	`{key}` {lo} થી {hi} pt સુધી હોવું જોઈએ
 @msg	`{key}` must be from {lo} to {hi}, not {v}	`{key}` {lo} થી {hi} સુધી હોવું જોઈએ, {v} નહીં
 @msg	`{key}` must be of the type its default {d} has	`{key}` તેના ડિફૉલ્ટ {d} ના પ્રકારનું હોવું જોઈએ
 @msg	`{key}` must be one of "{_1}"	`{key}` "{_1}" માંથી એક હોવું જોઈએ
 @msg	`{key}` must be one of auto, always, never	`{key}` auto, always, never માંથી એક હોવું જોઈએ
 @msg	`{key}` must be one of miter, round, bevel	`{key}` miter, round, bevel માંથી એક હોવું જોઈએ
-@msg	`{key}` must be one of {_1}	`{key}` {_1} માંથી એક હોવું જોઈએ
 @msg	`{key}` must be one word of at most {_1} characters	`{key}` વધુમાં વધુ {_1} અક્ષરોનો એક શબ્દ હોવો જોઈએ
 @msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` ±{MAX_COORD} ની અંદરની છ સીમિત સંખ્યાઓ હોવી જોઈએ જે ઑબ્જેક્ટને સપાટ ન કરે
-@msg	`{key}` must be true or false	`{key}` true અથવા false હોવું જોઈએ
 @msg	`{key}` must contain whole numbers	`{key}` માં પૂર્ણાંકો હોવા જોઈએ
 @msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` માં 1 થી {max} એન્ટ્રીઓ હોવી જોઈએ (તેમાં {n} છે)
 @msg	`{key}` must hold single words of at most {_1} characters	`{key}` માં વધુમાં વધુ {_1} અક્ષરોના એકલ શબ્દો હોવા જોઈએ
@@ -7398,17 +7378,10 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	`{k}` is not a parameter of `{_1}`	`{k}` એ `{_1}` નું પેરામીટર નથી
 @msg	`{k}` is true or false	`{k}` true અથવા false છે
 @msg	`{k}` isn't an export setting: {_1}, openLocation	`{k}` એક્સપોર્ટ સેટિંગ નથી: {_1}, openLocation
-@msg	`{k}` must be [x, y]	`{k}` [x, y] હોવું જોઈએ
 @msg	`{k}` must be a byte offset	`{k}` બાઇટ ઑફસેટ હોવું જોઈએ
-@msg	`{k}` must be a number	`{k}` સંખ્યા હોવી જોઈએ
 @msg	`{k}` must be a number of points	`{k}` પોઇન્ટની સંખ્યા હોવી જોઈએ
-@msg	`{k}` must be a string	`{k}` સ્ટ્રિંગ હોવી જોઈએ
-@msg	`{k}` must be a whole number	`{k}` પૂર્ણાંક હોવો જોઈએ
 @msg	`{k}` must be at most {max_length} characters	`{k}` વધુમાં વધુ {max_length} અક્ષરોનું હોવું જોઈએ
 @msg	`{k}` must be from {lo} to {hi} for {key}	{key} માટે `{k}` {lo} થી {hi} સુધી હોવું જોઈએ
-@msg	`{k}` must be from {min} to {max}	`{k}` {min} થી {max} સુધી હોવું જોઈએ
-@msg	`{k}` must be one of {_1}	`{k}` {_1} માંથી એક હોવું જોઈએ
-@msg	`{k}` must be true or false	`{k}` true અથવા false હોવું જોઈએ
 @msg	`{k}` must be {what}	`{k}` {what} હોવું જોઈએ
 @msg	`{k}` must be {what}, not {v}	`{k}` {what} હોવું જોઈએ, {v} નહીં
 @msg	`{l}` isn't a global or spot colour	`{l}` ગ્લોબલ કે સ્પોટ રંગ નથી
@@ -7422,7 +7395,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	`{name}` can't name a character set	`{name}` અક્ષર સેટનું નામ ન હોઈ શકે
 @msg	`{name}` can't name a folder	`{name}` ફોલ્ડરનું નામ ન હોઈ શકે
 @msg	`{name}` has no `params`	`{name}` પાસે `params` નથી
-@msg	`{name}` has no art to place	`{name}` પાસે મૂકવા માટે કોઈ આર્ટ નથી
 @msg	`{name}` has no options	`{name}` પાસે કોઈ વિકલ્પો નથી
 @msg	`{name}` has no text to place	`{name}` પાસે મૂકવા માટે કોઈ ટેક્સ્ટ નથી
 @msg	`{name}` in the Word document is not UTF-8 or UTF-16 text	Word દસ્તાવેજમાંનું `{name}` UTF-8 કે UTF-16 ટેક્સ્ટ નથી
@@ -7445,9 +7417,7 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	`{name}` isn't a global or spot color	`{name}` ગ્લોબલ કે સ્પોટ રંગ નથી
 @msg	`{name}` takes a paint of its own kind (colour, gradient or pattern)	`{name}` પોતાના પ્રકારનો પેઇન્ટ લે છે (રંગ, ગ્રેડિયન્ટ કે પેટર્ન)
 @msg	`{name}`: Minimum must not exceed Desired, nor Desired Maximum	`{name}`: ન્યૂનતમ ઇચ્છિતથી વધુ ન હોવું જોઈએ, કે ઇચ્છિત મહત્તમથી વધુ નહીં
-@msg	`{name}`: U+{code} is a control character or past U+FFFF	`{name}`: U+{code} કંટ્રોલ અક્ષર છે અથવા U+FFFF પછીનો છે
 @msg	`{name}`: U+{code} is listed twice	`{name}`: U+{code} બે વાર દર્શાવેલ છે
-@msg	`{name}`: a character set keeps at most {CUSTOM_CHARS_MAX} characters	`{name}`: અક્ષર સેટ વધુમાં વધુ {CUSTOM_CHARS_MAX} અક્ષરો રાખે છે
 @msg	`{name}`: a composite font keeps at most {CUSTOM_SETS_MAX} character sets	`{name}`: કમ્પોઝિટ ફોન્ટ વધુમાં વધુ {CUSTOM_SETS_MAX} અક્ષર સેટ રાખે છે
 @msg	`{name}`: custom must be a list of character sets	`{name}`: custom અક્ષર સેટની યાદી હોવી જોઈએ
 @msg	`{name}`: from must be text	`{name}`: from ટેક્સ્ટ હોવું જોઈએ
@@ -7462,8 +7432,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	`{name}`: {_1}: {e}	`{name}`: {_1}: {e}
 @msg	`{name}`: {key} must be at most {KINSOKU_CATEGORY_MAX} characters	`{name}`: {key} વધુમાં વધુ {KINSOKU_CATEGORY_MAX} અક્ષરોનું હોવું જોઈએ
 @msg	`{name}`: {key} must be text, one character after another	`{name}`: {key} ટેક્સ્ટ હોવું જોઈએ, એક પછી એક અક્ષર
-@msg	`{name}`: {msg}	`{name}`: {msg}
-@msg	`{n}` can't be deleted	`{n}` કાઢી નાખી શકાતું નથી
 @msg	`{n}` can't be merged	`{n}` મર્જ કરી શકાતું નથી
 @msg	`{n}` can't be moved	`{n}` ખસેડી શકાતું નથી
 @msg	`{n}` is a built-in preset: only saved presets are exported	`{n}` બિલ્ટ-ઇન પ્રીસેટ છે: ફક્ત સાચવેલા પ્રીસેટ એક્સપોર્ટ થાય છે
@@ -7475,8 +7443,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	`{panel}` has no display sizes to cycle	`{panel}` પાસે બદલવા માટે કોઈ ડિસ્પ્લે કદ નથી
 @msg	`{path}` is nested too deeply	`{path}` ખૂબ ઊંડે નેસ્ટ થયેલું છે
 @msg	`{path}` must be a bool or an object of bools	`{path}` bool અથવા bools નો ઑબ્જેક્ટ હોવો જોઈએ
-@msg	`{path}` must be {expected}, not {got}	`{path}` {expected} હોવું જોઈએ, {got} નહીં
-@msg	`{raw}` can't name a Kinsoku set (1 to {KINSOKU_NAME_MAX} characters, no control characters, not None, Hard or Soft)	`{raw}` Kinsoku સેટનું નામ ન હોઈ શકે (1 થી {KINSOKU_NAME_MAX} અક્ષરો, કંટ્રોલ અક્ષરો વિના, None, Hard કે Soft નહીં)
 @msg	`{raw}` can't name a character set (1 to {COMPOSITE_NAME_MAX} characters, no control characters)	`{raw}` અક્ષર સેટનું નામ ન હોઈ શકે (1 થી {COMPOSITE_NAME_MAX} અક્ષરો, કંટ્રોલ અક્ષરો વિના)
 @msg	`{raw}` can't name a composite font (1 to {COMPOSITE_NAME_MAX} characters, no control characters)	`{raw}` કમ્પોઝિટ ફોન્ટનું નામ ન હોઈ શકે (1 થી {COMPOSITE_NAME_MAX} અક્ષરો, કંટ્રોલ અક્ષરો વિના)
 @msg	`{swatch}` needs a global or spot base swatch `{base}`	`{swatch}` ને ગ્લોબલ કે સ્પોટ બેઝ સ્વેચ `{base}` જોઈએ
@@ -7489,7 +7455,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	`{tool}` isn't a freehand tool	`{tool}` ફ્રીહેન્ડ ટૂલ નથી
 @msg	`{to}` is empty or already used	`{to}` ખાલી છે અથવા પહેલેથી વપરાયેલું છે
 @msg	`{u}` is no Unicode character	`{u}` કોઈ Unicode અક્ષર નથી
-@msg	`{var_key}` must be from {_1} to {most}	`{var_key}` {_1} થી {most} સુધી હોવું જોઈએ
 @msg	`{what}` closes nothing	`{what}` કંઈ બંધ કરતું નથી
 @msg	`{what}` closes something it didn't open	`{what}` એવું કંઈક બંધ કરે છે જે તેણે ખોલ્યું ન હતું
 @msg	`{what}` is longer than {MAX_TEXT} bytes	`{what}` {MAX_TEXT} બાઇટ્સ કરતાં લાંબું છે
@@ -7665,7 +7630,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	a plug-in with id {_1} is already installed	id {_1} વાળું પ્લગ-ઇન પહેલેથી ઇન્સ્ટોલ છે
 @msg	a point's pressure must be a number, not {f}	બિંદુનું દબાણ સંખ્યા હોવું જોઈએ, {f} નહીં
 @msg	a preset named `{name}` exists	`{name}` નામનું પ્રીસેટ અસ્તિત્વમાં છે
-@msg	a preset named `{n}` exists	`{n}` નામનું પ્રીસેટ અસ્તિત્વમાં છે
 @msg	a print presets file with over {_1} presets	{_1} થી વધુ પ્રીસેટ્સ ધરાવતી પ્રિન્ટ પ્રીસેટ્સ ફાઇલ
 @msg	a process color can't colorize a grayscale image with transparency: use a spot color, black or white	પ્રોસેસ રંગ પારદર્શકતાવાળી ગ્રેસ્કેલ ઇમેજને રંગી શકતો નથી: સ્પૉટ રંગ, કાળો અથવા સફેદ વાપરો
 @msg	a profile is already called {n}	{n} નામની પ્રોફાઇલ પહેલેથી છે
@@ -7716,9 +7680,7 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	a style name must not be empty	સ્ટાઇલનું નામ ખાલી ન હોવું જોઈએ
 @msg	a style name must not hold control characters	સ્ટાઇલના નામમાં કંટ્રોલ અક્ષરો ન હોવા જોઈએ
 @msg	a style named `{name}` already exists	`{name}` નામની સ્ટાઇલ પહેલેથી અસ્તિત્વમાં છે
-@msg	a style named `{to}` already exists	`{to}` નામની સ્ટાઇલ પહેલેથી અસ્તિત્વમાં છે
 @msg	a style named {name} already exists	{name} નામની સ્ટાઇલ પહેલેથી અસ્તિત્વમાં છે
-@msg	a style named {to} already exists	{to} નામની સ્ટાઇલ પહેલેથી અસ્તિત્વમાં છે
 @msg	a swatch exchange block is too long	સ્વેચ એક્સચેન્જ બ્લોક ખૂબ લાંબો છે
 @msg	a swatch exchange name is too long	સ્વેચ એક્સચેન્જ નામ ખૂબ લાંબું છે
 @msg	a swatch needs a colour, gradient or pattern	સ્વેચને રંગ, ગ્રેડિયન્ટ અથવા પેટર્ન જોઈએ
@@ -7737,7 +7699,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	a variable cannot be given the kind VariableKind.Unknown	વેરિએબલને VariableKind.Unknown પ્રકાર આપી શકાતો નથી
 @msg	a variable of unknown kind can't be bound to objects	અજ્ઞાત પ્રકારના વેરિએબલને ઑબ્જેક્ટ્સ સાથે બાંધી શકાતું નથી
 @msg	a view named `{_1}` exists	`{_1}` નામનો વ્યૂ અસ્તિત્વમાં છે
-@msg	a view named `{name}` exists	`{name}` નામનો વ્યૂ અસ્તિત્વમાં છે
 @msg	a word's `id` must be a type object's id	શબ્દનું `id` ટાઇપ ઑબ્જેક્ટનું id હોવું જોઈએ
 @msg	a word's `{k}` must be a whole number	શબ્દનું `{k}` પૂર્ણ સંખ્યા હોવું જોઈએ
 @msg	a workspace keeps at most {MAX} toolbars	વર્કસ્પેસમાં વધુમાં વધુ {MAX} ટૂલબાર રહે છે
@@ -7809,7 +7770,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	an image of {width} × {height} pixels is too large to draw	{width} × {height} પિક્સેલની ઇમેજ દોરવા માટે ખૂબ મોટી છે
 @msg	an image of {w} × {h} pixels is too large to change	{w} × {h} પિક્સેલની ઇમેજ બદલવા માટે ખૂબ મોટી છે
 @msg	an image of {w} × {h} pixels is too large to convert (at most {_1} pixels)	{w} × {h} પિક્સેલની ઇમેજ રૂપાંતરિત કરવા માટે ખૂબ મોટી છે (વધુમાં વધુ {_1} પિક્સેલ)
-@msg	an image of {w} × {h} pixels is too large to draw	{w} × {h} પિક્સેલની ઇમેજ દોરવા માટે ખૂબ મોટી છે
 @msg	an imported path must include its geometry in `path`	ઇમ્પોર્ટ કરેલા પાથની ભૂમિતિ `path` માં હોવી જોઈએ
 @msg	an importer always gets an import's budget: leave `budget` out	ઇમ્પોર્ટરને હંમેશાં ઇમ્પોર્ટનું બજેટ મળે છે: `budget` છોડી દો
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	ઇમ્પોર્ટર 1 થી {MAX_EXTENSIONS} `extensions` જાહેર કરે છે
@@ -7922,7 +7882,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	bad arrowScale	ખોટું arrowScale
 @msg	bad base64	ખોટું base64
 @msg	bad color {c}	ખોટો રંગ {c}
-@msg	bad color {v}	ખોટો રંગ {v}
 @msg	bad colour	ખોટો રંગ
 @msg	bad colour `{hex}` (#rrggbb)	ખોટો રંગ `{hex}` (#rrggbb)
 @msg	bad colour in `colors`	`colors` માં ખોટો રંગ
@@ -7984,7 +7943,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	can't linearise the PDF: {why}	PDF લિનિયરાઇઝ કરી શકાતી નથી: {why}
 @msg	can't open `{_1}`: not a PDF	`{_1}` ખોલી શકાતી નથી: PDF નથી
 @msg	can't open `{_1}`: {_2}	`{_1}` ખોલી શકાતી નથી: {_2}
-@msg	can't open `{_1}`: {e}	`{_1}` ખોલી શકાતી નથી: {e}
 @msg	can't open `{name}`: not a format VectorCraft reads (see document.formats)	`{name}` ખોલી શકાતી નથી: VectorCraft વાંચી શકે તેવું ફોર્મેટ નથી (document.formats જુઓ)
 @msg	can't open “{name}”: {e}	“{name}” ખોલી શકાતી નથી: {e}
 @msg	can't parse shortcut `{s}` for `{k}`	`{k}` માટેનો શોર્ટકટ `{s}` પાર્સ કરી શકાતો નથી
@@ -8005,7 +7963,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	cannot align zip entries to {align} bytes	zip એન્ટ્રીઓને {align} બાઇટ પર સંરેખિત કરી શકાતી નથી
 @msg	cannot apply brush `{name}`: path has no stroke	બ્રશ `{name}` લાગુ કરી શકાતું નથી: પાથમાં સ્ટ્રોક નથી
 @msg	cannot assign to property '{key}': {why}	પ્રોપર્ટી '{key}' માં અસાઇન કરી શકાતું નથી: {why}
-@msg	cannot assign to property '{name}': {why}	પ્રોપર્ટી '{name}' માં અસાઇન કરી શકાતું નથી: {why}
 @msg	cannot convert a Symbol value to a number	Symbol વેલ્યુને સંખ્યામાં રૂપાંતરિત કરી શકાતી નથી
 @msg	cannot convert a Symbol value to a string	Symbol વેલ્યુને સ્ટ્રિંગમાં રૂપાંતરિત કરી શકાતી નથી
 @msg	cannot convert the object to a primitive value	ઑબ્જેક્ટને પ્રિમિટિવ વેલ્યુમાં રૂપાંતરિત કરી શકાતો નથી
@@ -8015,7 +7972,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	cannot define property '{key}': {why}	પ્રોપર્ટી '{key}' વ્યાખ્યાયિત કરી શકાતી નથી: {why}
 @msg	cannot define property '{name}' of a typed array	typed array ની પ્રોપર્ટી '{name}' વ્યાખ્યાયિત કરી શકાતી નથી
 @msg	cannot delete hidden or locked objects: {_1}	છુપાયેલા અથવા લૉક ઑબ્જેક્ટ્સ ડિલીટ કરી શકાતા નથી: {_1}
-@msg	cannot delete hidden or locked objects: {list}	છુપાયેલા અથવા લૉક ઑબ્જેક્ટ્સ ડિલીટ કરી શકાતા નથી: {list}
 @msg	cannot delete hidden or locked paths: {list}	છુપાયેલા અથવા લૉક પાથ ડિલીટ કરી શકાતા નથી: {list}
 @msg	cannot delete hidden or locked type: {list}	છુપાયેલો અથવા લૉક ટાઇપ ડિલીટ કરી શકાતો નથી: {list}
 @msg	cannot delete property '{key}'	પ્રોપર્ટી '{key}' ડિલીટ કરી શકાતી નથી
@@ -8115,7 +8071,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	copyrightUrl must be a URL (no spaces, at most 2048 characters)	copyrightUrl એ URL હોવું જોઈએ (જગ્યા વગર, વધુમાં વધુ 2048 અક્ષરો)
 @msg	corners must be 4 [x, y] points (TL, TR, BR, BL)	corners એ 4 [x, y] બિંદુઓ હોવા જોઈએ (TL, TR, BR, BL)
 @msg	could not decode image: {0}	ઇમેજ ડીકોડ કરી શકાઈ નહીં: {0}
-@msg	could not decode image: {_1}	ઇમેજ ડીકોડ કરી શકાઈ નહીં: {_1}
 @msg	couldn't start the download: {e}	ડાઉનલોડ શરૂ કરી શકાયું નહીં: {e}
 @msg	counterPer `{c}`: item or file	counterPer `{c}`: item અથવા file
 @msg	crop `{_1}`: only PDF pages have art, trim, bleed and media boxes; use "crop" or "bounding"	crop `{_1}`: ફક્ત PDF પેજમાં art, trim, bleed અને media બૉક્સ હોય છે; "crop" અથવા "bounding" વાપરો
@@ -8139,13 +8094,11 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	data set `{name}` is declared twice	ડેટા સેટ `{name}` બે વાર જાહેર કરાયો છે
 @msg	data set `{name}` starts or ends with white space, which a variable library can't hold	ડેટા સેટ `{name}` ખાલી જગ્યાથી શરૂ કે સમાપ્ત થાય છે, જે વેરિએબલ લાઇબ્રેરી રાખી શકતી નથી
 @msg	data set `{set}` holds a graph value for `{var}` longer than {MAX_GRAPH_CSV} bytes	ડેટા સેટ `{set}` માં `{var}` માટે {MAX_GRAPH_CSV} બાઇટ કરતાં લાંબી ગ્રાફ વેલ્યુ છે
-@msg	data set `{set}` holds a graph value for `{var}` with {_1}	ડેટા સેટ `{set}` માં `{var}` માટે {_1} વાળી ગ્રાફ વેલ્યુ છે
 @msg	data set `{set}` holds a value for `{_1}` that isn't {what}	ડેટા સેટ `{set}` માં `{_1}` માટે એવી વેલ્યુ છે જે {what} નથી
 @msg	data set `{set}` holds a value for `{var}` that isn't a graph's `data` element	ડેટા સેટ `{set}` માં `{var}` માટે એવી વેલ્યુ છે જે ગ્રાફનું `data` એલિમેન્ટ નથી
 @msg	data takes at most {MAX_DATA} keys at once	data એકસાથે વધુમાં વધુ {MAX_DATA} કી લે છે
 @msg	dataBase64 is not base64	dataBase64 એ base64 નથી
 @msg	dataset `{name}` already exists	ડેટા સેટ `{name}` પહેલેથી અસ્તિત્વમાં છે
-@msg	dataset `{to}` already exists	ડેટા સેટ `{to}` પહેલેથી અસ્તિત્વમાં છે
 @msg	date `{d}`: YYYY-MM-DD	તારીખ `{d}`: YYYY-MM-DD
 @msg	decimals must be {_1}–{_2} (got {_3})	decimals એ {_1}–{_2} હોવું જોઈએ ({_3} મળ્યું)
 @msg	decoded data is too large	ડીકોડ કરેલો ડેટા ખૂબ મોટો છે
@@ -8198,9 +8151,7 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	each of `words` takes id, start and end, not `{k}`	`words` માંનું દરેક id, start અને end લે છે, `{k}` નહીં
 @msg	each of `{GRAPHICS}` must be an object	`{GRAPHICS}` માંનું દરેક ઑબ્જેક્ટ હોવું જોઈએ
 @msg	each of `{GRAPHICS}` needs `symbol`, the name of a symbol	`{GRAPHICS}` માંના દરેકને `symbol`, સિમ્બોલનું નામ, જોઈએ
-@msg	each of `{MAP_ART}` must be an object	`{MAP_ART}` માંનું દરેક ઑબ્જેક્ટ હોવું જોઈએ
 @msg	each of `{MAP_ART}` needs `surface`, a whole number from 1 to {MAX_MAP_SURFACE}	`{MAP_ART}` માંના દરેકને `surface`, 1 થી {MAX_MAP_SURFACE} સુધીની પૂર્ણ સંખ્યા, જોઈએ
-@msg	each of `{MAP_ART}` needs `symbol`, the name of a symbol	`{MAP_ART}` માંના દરેકને `symbol`, સિમ્બોલનું નામ, જોઈએ
 @msg	each path chunk must contain 1 to 4096 points	દરેક પાથ ટુકડામાં 1 થી 4096 બિંદુઓ હોવા જોઈએ
 @msg	each pick is {{at: [x, y]}} or {{rect: [x0, y0, x1, y1]}} (got {v})	દરેક pick {{at: [x, y]}} અથવા {{rect: [x0, y0, x1, y1]}} છે (મળ્યું {v})
 @msg	each piece needs a `path`	દરેક ટુકડાને `path` જોઈએ
@@ -8262,7 +8213,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	field `{field}` takes a string, got {value}	`{field}` ફીલ્ડ સ્ટ્રિંગ લે છે, મળ્યું {value}
 @msg	field `{field}` takes true or false, got {value}	`{field}` ફીલ્ડ true અથવા false લે છે, મળ્યું {value}
 @msg	file name too long to zip: {_1}	zip કરવા માટે ફાઇલનું નામ ખૂબ લાંબું છે: {_1}
-@msg	file name too long to zip: {name}	zip કરવા માટે ફાઇલનું નામ ખૂબ લાંબું છે: {name}
 @msg	file version {0} is newer than this VectorCraft supports ({VERSION})	ફાઇલ આવૃત્તિ {0} આ VectorCraft જે સપોર્ટ કરે છે તેના કરતાં નવી છે ({VERSION})
 @msg	file.info gave no fields	file.info એ કોઈ ફીલ્ડ આપ્યાં નહીં
 @msg	files can't be read here	ફાઇલો અહીં વાંચી શકાતી નથી
@@ -8283,9 +8233,7 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	flipProfile must be along|across, got {o}	flipProfile along|across હોવું જોઈએ, મળ્યું {o}
 @msg	folders `{f}`: none, rows, format, item or itemFormat	folders `{f}`: none, rows, format, item અથવા itemFormat
 @msg	folders deeper than {MAX_BATCH_DEPTH} levels	{MAX_BATCH_DEPTH} સ્તરો કરતાં ઊંડા ફોલ્ડર્સ
-@msg	folders deeper than {MAX_DEPTH} levels	{MAX_DEPTH} સ્તરો કરતાં ઊંડા ફોલ્ડર્સ
 @msg	font family `{family}` is not available	ફોન્ટ ફેમિલી `{family}` ઉપલબ્ધ નથી
-@msg	font family `{tf}` is not available	ફોન્ટ ફેમિલી `{tf}` ઉપલબ્ધ નથી
 @msg	fonts must be a list of composite fonts	fonts કમ્પોઝિટ ફોન્ટ્સની યાદી હોવી જોઈએ
 @msg	fonts must be a list of family names	fonts ફેમિલી નામોની યાદી હોવી જોઈએ
 @msg	format `{f}`: pdf or postscript	format `{f}`: pdf અથવા postscript
@@ -8506,7 +8454,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	invalid id {_1}: use 1-64 characters from A-Z a-z 0-9 . _ -	અમાન્ય id {_1}: A-Z a-z 0-9 . _ - માંથી 1-64 અક્ષરો વાપરો
 @msg	invalid image data for `{0}`	`{0}` માટે અમાન્ય ઇમેજ ડેટા
 @msg	invalid object id {value}: expected a non-negative integer	અમાન્ય ઑબ્જેક્ટ id {value}: બિન-ઋણ પૂર્ણાંક અપેક્ષિત હતો
-@msg	invalid object id {v}: expected a non-negative integer	અમાન્ય ઑબ્જેક્ટ id {v}: બિન-ઋણ પૂર્ણાંક અપેક્ષિત હતો
 @msg	invalid parameter name {k}	અમાન્ય પેરામીટર નામ {k}
 @msg	invalid pattern tile choice	અમાન્ય પેટર્ન ટાઇલ પસંદગી
 @msg	invalid point	અમાન્ય બિંદુ
@@ -8636,7 +8583,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	manifest is not UTF-8	મેનિફેસ્ટ UTF-8 નથી
 @msg	manifest is too long (limit {MAX_MANIFEST_BYTES} bytes)	મેનિફેસ્ટ ખૂબ લાંબું છે (મર્યાદા {MAX_MANIFEST_BYTES} બાઇટ્સ)
 @msg	manifest is {_1} bytes (limit {MAX_MANIFEST_BYTES})	મેનિફેસ્ટ {_1} બાઇટ્સ છે (મર્યાદા {MAX_MANIFEST_BYTES})
-@msg	manifest is {size} bytes (limit {MAX_MANIFEST_BYTES})	મેનિફેસ્ટ {size} બાઇટ્સ છે (મર્યાદા {MAX_MANIFEST_BYTES})
 @msg	manifest: {e}	મેનિફેસ્ટ: {e}
 @msg	margin: a {m} pt margin leaves no imageable area on the paper	margin: {m} pt માર્જિન કાગળ પર કોઈ છાપવાયોગ્ય વિસ્તાર છોડતું નથી
 @msg	mask art ends outside a mask dictionary	માસ્ક આર્ટ માસ્ક ડિક્શનરીની બહાર પૂરી થાય છે
@@ -8713,8 +8659,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	missing `value`	`value` ખૂટે છે
 @msg	missing `word`	`word` ખૂટે છે
 @msg	missing `{key}`	`{key}` ખૂટે છે
-@msg	missing `{k}`	`{k}` ખૂટે છે
-@msg	missing `{path}`	`{path}` ખૂટે છે
 @msg	missing anchor	એન્કર બિંદુ ખૂટે છે
 @msg	missing anchors	એન્કર બિંદુઓ ખૂટે છે
 @msg	missing anchors [[subpath, anchor]…]	એન્કર બિંદુઓ ખૂટે છે [[subpath, anchor]…]
@@ -8840,8 +8784,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	no artboard	કોઈ આર્ટબોર્ડ નથી
 @msg	no artboard {_1}	કોઈ આર્ટબોર્ડ {_1} નથી
 @msg	no artboard {artboard} (0-based; the document has {_1})	કોઈ આર્ટબોર્ડ {artboard} નથી (0-આધારિત; દસ્તાવેજમાં {_1} છે)
-@msg	no artboard {i} (0-based; the document has {_1})	કોઈ આર્ટબોર્ડ {i} નથી (0-આધારિત; દસ્તાવેજમાં {_1} છે)
-@msg	no artboard {i} (0-based; the document has {count})	કોઈ આર્ટબોર્ડ {i} નથી (0-આધારિત; દસ્તાવેજમાં {count} છે)
 @msg	no artboards named	કોઈ આર્ટબોર્ડનું નામ આપ્યું નથી
 @msg	no artwork	કોઈ આર્ટવર્ક નથી
 @msg	no asset {id}	કોઈ ઍસેટ {id} નથી
@@ -8856,7 +8798,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	no brush `{n}` in `{_1}`	`{_1}` માં કોઈ બ્રશ `{n}` નથી
 @msg	no brush library `{key}` (see brush.libraries)	કોઈ બ્રશ લાઇબ્રેરી `{key}` નથી (brush.libraries જુઓ)
 @msg	no brush named `{name}`	`{name}` નામનું કોઈ બ્રશ નથી
-@msg	no brush named `{n}`	`{n}` નામનું કોઈ બ્રશ નથી
 @msg	no brush selected	કોઈ બ્રશ પસંદ કરેલું નથી
 @msg	no catalog	કોઈ કેટલોગ નથી
 @msg	no category `{name}`	કોઈ કેટેગરી `{name}` નથી
@@ -8871,9 +8812,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	no color group `{name}` in the document (see swatch.list)	દસ્તાવેજમાં કોઈ રંગ ગ્રૂપ `{name}` નથી (swatch.list જુઓ)
 @msg	no colour	કોઈ રંગ નથી
 @msg	no colour group `{group}`	કોઈ રંગ ગ્રૂપ `{group}` નથી
-@msg	no colour group `{g}`	કોઈ રંગ ગ્રૂપ `{g}` નથી
-@msg	no colour group `{name}`	કોઈ રંગ ગ્રૂપ `{name}` નથી
-@msg	no colour group `{n}`	કોઈ રંગ ગ્રૂપ `{n}` નથી
 @msg	no composite font	કોઈ કમ્પોઝિટ ફોન્ટ નથી
 @msg	no composite font named `{n}`	`{n}` નામનો કોઈ કમ્પોઝિટ ફોન્ટ નથી
 @msg	no composite fonts to export	નિકાસ કરવા કોઈ કમ્પોઝિટ ફોન્ટ નથી
@@ -8884,11 +8822,8 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	no data	કોઈ ડેટા નથી
 @msg	no data sets	કોઈ ડેટા સેટ નથી
 @msg	no dataset named `{from}`	`{from}` નામનો કોઈ ડેટા સેટ નથી
-@msg	no dataset named `{name}`	`{name}` નામનો કોઈ ડેટા સેટ નથી
 @msg	no datasets	કોઈ ડેટા સેટ નથી
 @msg	no design named `{name}`	`{name}` નામની કોઈ ડિઝાઇન નથી
-@msg	no design named `{n}`	`{n}` નામની કોઈ ડિઝાઇન નથી
-@msg	no design named `{old}`	`{old}` નામની કોઈ ડિઝાઇન નથી
 @msg	no dialog open	કોઈ ડાયલોગ ખુલ્લો નથી
 @msg	no document	કોઈ દસ્તાવેજ નથી
 @msg	no document open	કોઈ દસ્તાવેજ ખુલ્લો નથી
@@ -8900,7 +8835,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	no encoder for {_1} yet	{_1} માટે હજી કોઈ એન્કોડર નથી
 @msg	no end record	કોઈ અંતિમ રેકોર્ડ નથી
 @msg	no export preset `{name}` (see document.exportPresets.list)	કોઈ નિકાસ પ્રીસેટ `{name}` નથી (document.exportPresets.list જુઓ)
-@msg	no export preset `{n}` (see document.exportPresets.list)	કોઈ નિકાસ પ્રીસેટ `{n}` નથી (document.exportPresets.list જુઓ)
 @msg	no field {field}	કોઈ ફીલ્ડ {field} નથી
 @msg	no fields	કોઈ ફીલ્ડ નથી
 @msg	no file manager here	અહીં કોઈ ફાઇલ મેનેજર નથી
@@ -8920,7 +8854,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	no gradient preset `{name}` (see gradient.presets.list)	કોઈ ગ્રેડિયન્ટ પ્રીસેટ `{name}` નથી (gradient.presets.list જુઓ)
 @msg	no gradient swatch `{name}`	કોઈ ગ્રેડિયન્ટ સ્વેચ `{name}` નથી
 @msg	no graphic style `{name}`	કોઈ ગ્રાફિક સ્ટાઇલ `{name}` નથી
-@msg	no graphic style `{n}`	કોઈ ગ્રાફિક સ્ટાઇલ `{n}` નથી
 @msg	no graphic style `{n}` in `{_1}`	`{_1}` માં કોઈ ગ્રાફિક સ્ટાઇલ `{n}` નથી
 @msg	no graphic style library `{key}` (see graphicStyle.libraries)	કોઈ ગ્રાફિક સ્ટાઇલ લાઇબ્રેરી `{key}` નથી (graphicStyle.libraries જુઓ)
 @msg	no guide selected	કોઈ ગાઇડ પસંદ કરેલી નથી
@@ -8932,7 +8865,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	no instructions	કોઈ સૂચનાઓ નથી
 @msg	no interaction in progress	કોઈ ક્રિયાપ્રતિક્રિયા ચાલુ નથી
 @msg	no item at index {_1}	ઇન્ડેક્સ {_1} પર કોઈ આઇટમ નથી
-@msg	no item at index {from}	ઇન્ડેક્સ {from} પર કોઈ આઇટમ નથી
 @msg	no item at one of the indices {idx}	ઇન્ડેક્સ {idx} માંથી એક પર કોઈ આઇટમ નથી
 @msg	no key object	કોઈ કી ઑબ્જેક્ટ નથી
 @msg	no key object: set one with select.key	કોઈ કી ઑબ્જેક્ટ નથી: select.key વડે એક સેટ કરો
@@ -8941,7 +8873,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	no layer {id} (see layer.list)	કોઈ લેયર {id} નથી (layer.list જુઓ)
 @msg	no layers to export	નિકાસ કરવા કોઈ લેયર નથી
 @msg	no library `{id}`	કોઈ લાઇબ્રેરી `{id}` નથી
-@msg	no library `{key}`	કોઈ લાઇબ્રેરી `{key}` નથી
 @msg	no library `{key}` (see {list})	કોઈ લાઇબ્રેરી `{key}` નથી ({list} જુઓ)
 @msg	no map value {key}	કોઈ map મૂલ્ય {key} નથી
 @msg	no match of `find` at bytes {_1}..{_2} of object {_3}	ઑબ્જેક્ટ {_3} ના બાઇટ {_1}..{_2} પર `find` નો કોઈ મેળ નથી
@@ -8954,36 +8885,28 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	no object {_1}	કોઈ ઑબ્જેક્ટ {_1} નથી
 @msg	no objects	કોઈ ઑબ્જેક્ટ નથી
 @msg	no option class {class}	કોઈ વિકલ્પ વર્ગ {class} નથી
-@msg	no option class {c}	કોઈ વિકલ્પ વર્ગ {c} નથી
 @msg	no pages	કોઈ પેજ નથી
 @msg	no panels are docked on the {_1} side	{_1} બાજુએ કોઈ પેનલ ડૉક કરેલી નથી
 @msg	no params	કોઈ params નથી
 @msg	no parent layer	કોઈ પેરેન્ટ લેયર નથી
 @msg	no path painted with a brush is selected	બ્રશથી રંગેલો કોઈ પાથ પસંદ કરેલો નથી
 @msg	no pattern `{name}`	કોઈ પેટર્ન `{name}` નથી
-@msg	no pattern `{pat}`	કોઈ પેટર્ન `{pat}` નથી
 @msg	no pattern named `{choice}`	`{choice}` નામની કોઈ પેટર્ન નથી
 @msg	no pattern swatch `{name}`	કોઈ પેટર્ન સ્વેચ `{name}` નથી
 @msg	no perspective grid preset named `{b}` (see perspective.presets.list)	`{b}` નામનો કોઈ પરસ્પેક્ટિવ ગ્રિડ પ્રીસેટ નથી (perspective.presets.list જુઓ)
 @msg	no perspective grid preset named `{name}`	`{name}` નામનો કોઈ પરસ્પેક્ટિવ ગ્રિડ પ્રીસેટ નથી
-@msg	no perspective grid preset named `{n}`	`{n}` નામનો કોઈ પરસ્પેક્ટિવ ગ્રિડ પ્રીસેટ નથી
 @msg	no plug-in effect is deferred	કોઈ પ્લગ-ઇન ઇફેક્ટ સ્થગિત નથી
 @msg	no plug-in filter to repeat: run one from Object › Plug-ins first	પુનરાવર્તન કરવા કોઈ પ્લગ-ઇન ફિલ્ટર નથી: પહેલાં ઑબ્જેક્ટ › પ્લગ-ઇન્સ માંથી એક ચલાવો
 @msg	no plug-in {0} is installed	કોઈ પ્લગ-ઇન {0} ઇન્સ્ટોલ કરેલું નથી
-@msg	no plug-in {id} is installed	કોઈ પ્લગ-ઇન {id} ઇન્સ્ટોલ કરેલું નથી
 @msg	no point selected (give `index`)	કોઈ બિંદુ પસંદ કરેલું નથી (`index` આપો)
 @msg	no point {i} (the gradient has {_1})	કોઈ બિંદુ {i} નથી (ગ્રેડિયન્ટમાં {_1} છે)
 @msg	no preset called `{from}` (see file.newPresets)	`{from}` નામનો કોઈ પ્રીસેટ નથી (file.newPresets જુઓ)
-@msg	no preset called `{name}` (see file.newPresets)	`{name}` નામનો કોઈ પ્રીસેટ નથી (file.newPresets જુઓ)
 @msg	no preset named `{name}`	`{name}` નામનો કોઈ પ્રીસેટ નથી
-@msg	no preset named `{n}`	`{n}` નામનો કોઈ પ્રીસેટ નથી
 @msg	no preset named {from}	{from} નામનો કોઈ પ્રીસેટ નથી
 @msg	no previous transform	કોઈ અગાઉનું ટ્રાન્સફોર્મ નથી
 @msg	no print preset named `{base}`	`{base}` નામનો કોઈ પ્રિન્ટ પ્રીસેટ નથી
 @msg	no print preset named `{b}` (see print.presets.list)	`{b}` નામનો કોઈ પ્રિન્ટ પ્રીસેટ નથી (print.presets.list જુઓ)
-@msg	no print preset named `{key}`	`{key}` નામનો કોઈ પ્રિન્ટ પ્રીસેટ નથી
 @msg	no print preset named `{name}` (presets: {_1})	`{name}` નામનો કોઈ પ્રિન્ટ પ્રીસેટ નથી (પ્રીસેટ: {_1})
-@msg	no print preset named `{n}`	`{n}` નામનો કોઈ પ્રિન્ટ પ્રીસેટ નથી
 @msg	no print service	કોઈ પ્રિન્ટ સેવા નથી
 @msg	no profile named `{name}`	`{name}` નામની કોઈ પ્રોફાઇલ નથી
 @msg	no random numbers ({e})	કોઈ રેન્ડમ સંખ્યાઓ નથી ({e})
@@ -9002,7 +8925,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	no saved preset called `{name}`	`{name}` નામનો કોઈ સાચવેલો પ્રીસેટ નથી
 @msg	no saved preset named `{name}`	`{name}` નામનો કોઈ સાચવેલો પ્રીસેટ નથી
 @msg	no saved preset named `{name}` to rename	નામ બદલવા માટે `{name}` નામનો કોઈ સાચવેલો પ્રીસેટ નથી
-@msg	no saved preset named `{n}`	`{n}` નામનો કોઈ સાચવેલો પ્રીસેટ નથી
 @msg	no saved presets	કોઈ સાચવેલા પ્રીસેટ નથી
 @msg	no saved presets to export (name [Default] in `names` to export it)	નિકાસ કરવા કોઈ સાચવેલા પ્રીસેટ નથી ([Default] ની નિકાસ કરવા તેનું નામ `names` માં આપો)
 @msg	no saved presets to export (name built-in ones in `names`)	નિકાસ કરવા કોઈ સાચવેલા પ્રીસેટ નથી (બિલ્ટ-ઇન પ્રીસેટનાં નામ `names` માં આપો)
@@ -9045,7 +8967,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	no such function key	આવી કોઈ ફંક્શન કી નથી
 @msg	no such layer or object	આવું કોઈ લેયર કે ઑબ્જેક્ટ નથી
 @msg	no such object id {_1}	આવો કોઈ ઑબ્જેક્ટ id {_1} નથી
-@msg	no such object id {value}	આવો કોઈ ઑબ્જેક્ટ id {value} નથી
 @msg	no such object {0}	આવો કોઈ ઑબ્જેક્ટ {0} નથી
 @msg	no such objects	આવા કોઈ ઑબ્જેક્ટ નથી
 @msg	no such path anchor, or the path would reach past the canvas	આવો કોઈ પાથ એન્કર નથી, અથવા પાથ કેનવાસની બહાર પહોંચી જશે
@@ -9063,13 +8984,10 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	no such view	આવો કોઈ વ્યૂ નથી
 @msg	no such width point	આવું કોઈ પહોળાઈ બિંદુ નથી
 @msg	no swatch `{keep}`	કોઈ સ્વેચ `{keep}` નથી
-@msg	no swatch `{name}`	કોઈ સ્વેચ `{name}` નથી
-@msg	no swatch `{n}`	કોઈ સ્વેચ `{n}` નથી
 @msg	no swatch `{n}` (swatches and colour groups move separately)	કોઈ સ્વેચ `{n}` નથી (સ્વેચ અને રંગ ગ્રૂપ અલગથી ખસે છે)
 @msg	no swatch library `{key}` (see swatch.library.list)	કોઈ સ્વેચ લાઇબ્રેરી `{key}` નથી (swatch.library.list જુઓ)
 @msg	no swatch library `{key}` (see swatch.library.list; "document": the document's swatches)	કોઈ સ્વેચ લાઇબ્રેરી `{key}` નથી (swatch.library.list જુઓ; "document": દસ્તાવેજના સ્વેચ)
 @msg	no swatch library `{key}` (see swatch.library.list; "{DOCUMENT_SWATCHES}": the document's swatches)	કોઈ સ્વેચ લાઇબ્રેરી `{key}` નથી (swatch.library.list જુઓ; "{DOCUMENT_SWATCHES}": દસ્તાવેજના સ્વેચ)
-@msg	no swatch library `{l}` (see swatch.library.list)	કોઈ સ્વેચ લાઇબ્રેરી `{l}` નથી (swatch.library.list જુઓ)
 @msg	no swatch named `{n}`	`{n}` નામનો કોઈ સ્વેચ નથી
 @msg	no swatch or colour group `{n}`	કોઈ સ્વેચ કે રંગ ગ્રૂપ `{n}` નથી
 @msg	no swatch or colour group `{n}` in `{_1}`	`{_1}` માં કોઈ સ્વેચ કે રંગ ગ્રૂપ `{n}` નથી
@@ -9078,9 +8996,7 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	no symbol instances selected	કોઈ સિમ્બોલ ઇન્સ્ટન્સ પસંદ કરેલા નથી
 @msg	no symbol library `{key}` (see symbol.libraries)	કોઈ સિમ્બોલ લાઇબ્રેરી `{key}` નથી (symbol.libraries જુઓ)
 @msg	no symbol named `{_1}`	`{_1}` નામનો કોઈ સિમ્બોલ નથી
-@msg	no symbol named `{name}`	`{name}` નામનો કોઈ સિમ્બોલ નથી
 @msg	no symbol named `{name}` in the document it came from	જે દસ્તાવેજમાંથી તે આવ્યો તેમાં `{name}` નામનો કોઈ સિમ્બોલ નથી
-@msg	no symbol named `{n}`	`{n}` નામનો કોઈ સિમ્બોલ નથી
 @msg	no symbol set selected	કોઈ સિમ્બોલ સેટ પસંદ કરેલો નથી
 @msg	no tab stop to delete	કાઢી નાખવા કોઈ ટૅબ સ્ટૉપ નથી
 @msg	no tab stop to repeat	પુનરાવર્તન કરવા કોઈ ટૅબ સ્ટૉપ નથી
@@ -9091,17 +9007,12 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	no thread was left to load it	તેને લોડ કરવા કોઈ થ્રેડ બાકી નહોતો
 @msg	no threaded text selected	કોઈ થ્રેડેડ ટેક્સ્ટ પસંદ કરેલું નથી
 @msg	no toolbar named `{_1}`	`{_1}` નામનો કોઈ ટૂલબાર નથી
-@msg	no toolbar named `{bar}`	`{bar}` નામનો કોઈ ટૂલબાર નથી
-@msg	no toolbar named `{name}`	`{name}` નામનો કોઈ ટૂલબાર નથી
 @msg	no tracing preset `{preset}` (see imageTrace.presets)	કોઈ ટ્રેસિંગ પ્રીસેટ `{preset}` નથી (imageTrace.presets જુઓ)
 @msg	no two circles are within reach: raise the reach	કોઈ બે વર્તુળ પહોંચમાં નથી: પહોંચ વધારો
 @msg	no user library folder here	અહીં કોઈ વપરાશકર્તા લાઇબ્રેરી ફોલ્ડર નથી
 @msg	no user library folder here (save with a path, or without one to get the data)	અહીં કોઈ વપરાશકર્તા લાઇબ્રેરી ફોલ્ડર નથી (પાથ સાથે સાચવો, અથવા ડેટા મેળવવા પાથ વિના સાચવો)
 @msg	no user workspace `{from}`	કોઈ વપરાશકર્તા વર્કસ્પેસ `{from}` નથી
 @msg	no variable named `{from}`	`{from}` નામનો કોઈ વેરિએબલ નથી
-@msg	no variable named `{name}`	`{name}` નામનો કોઈ વેરિએબલ નથી
-@msg	no variable named `{var}`	`{var}` નામનો કોઈ વેરિએબલ નથી
-@msg	no variable named `{v}`	`{v}` નામનો કોઈ વેરિએબલ નથી
 @msg	no view named `{name}`	`{name}` નામનો કોઈ વ્યૂ નથી
 @msg	no window	કોઈ વિન્ડો નથી
 @msg	no window to ask in	પૂછવા માટે કોઈ વિન્ડો નથી
@@ -9247,7 +9158,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	object {_1}: surface {surface} has no map: give `symbol`	ઑબ્જેક્ટ {_1}: સપાટી {surface} પર કોઈ મેપ નથી: `symbol` આપો
 @msg	object {_1}: with a depth of 0 the object has one face: map its graphics onto the front	ઑબ્જેક્ટ {_1}: 0 ઊંડાઈ સાથે ઑબ્જેક્ટની એક જ સપાટી હોય છે: તેના ગ્રાફિક્સ આગળની સપાટી પર મેપ કરો
 @msg	object {_1}: {_2}	ઑબ્જેક્ટ {_1}: {_2}
-@msg	object {_1}: {e}	ઑબ્જેક્ટ {_1}: {e}
 @msg	object {_1}: {name} at index {index} has no lighting presets; set its lights with effect.setParams	ઑબ્જેક્ટ {_1}: ઇન્ડેક્સ {index} પરના {name} માં કોઈ લાઇટિંગ પ્રીસેટ નથી; તેની લાઇટ effect.setParams વડે સેટ કરો
 @msg	object {id} has anchors 0–{_1} for `corners`, not {past}	`corners` માટે ઑબ્જેક્ટ {id} પાસે એન્કર 0–{_1} છે, {past} નહીં
 @msg	object {id} has {n} anchors, so no anchor {past}	ઑબ્જેક્ટ {id} પાસે {n} એન્કર છે, તેથી એન્કર {past} નથી
@@ -9255,7 +9165,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	object {id} is not a selected top-level object	ઑબ્જેક્ટ {id} પસંદ કરેલો ટોપ-લેવલ ઑબ્જેક્ટ નથી
 @msg	object {k} must be in exactly one layer	ઑબ્જેક્ટ {k} બરાબર એક લેયરમાં હોવો જોઈએ
 @msg	object {value} fills no area	ઑબ્જેક્ટ {value} કોઈ ક્ષેત્ર ભરતો નથી
-@msg	object {value} is not a closed path or compound path	ઑબ્જેક્ટ {value} બંધ પાથ કે કમ્પાઉન્ડ પાથ નથી
 @msg	object {value} is not a path or compound path	ઑબ્જેક્ટ {value} પાથ કે કમ્પાઉન્ડ પાથ નથી
 @msg	object {value} is not the stored path: it changed, or the document is another one	ઑબ્જેક્ટ {value} સંગ્રહિત પાથ નથી: તે બદલાયો છે, અથવા દસ્તાવેજ બીજો છે
 @msg	object {value} is too complex to measure	ઑબ્જેક્ટ {value} માપવા માટે ખૂબ જટિલ છે
@@ -9325,7 +9234,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	page {0} does not exist (the PDF has {1})	પેજ {0} અસ્તિત્વમાં નથી (PDF માં {1} પેજ છે)
 @msg	page {page} of the PDF has no objects	PDF ના પેજ {page} માં કોઈ ઑબ્જેક્ટ નથી
 @msg	page {page}: `{file}` has {n} {artboards}	પેજ {page}: `{file}` માં {n} {artboards} છે
-@msg	page {page}: `{name}` has {n} {pages}	પેજ {page}: `{name}` માં {n} {pages} છે
 @msg	pages must be a range such as "2-3" or a page number, not {v}	pages "2-3" જેવી શ્રેણી કે પેજ નંબર હોવું જોઈએ, {v} નહીં
 @msg	pages: {e}	pages: {e}
 @msg	panel is required	panel જરૂરી છે
@@ -9334,7 +9242,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	panicked while loading	લોડ કરતી વખતે ક્રૅશ (panic) થયું
 @msg	panicked while loading: {what}	લોડ કરતી વખતે ક્રૅશ (panic) થયું: {what}
 @msg	parameter `{k}`: {what}	પેરામીટર `{k}`: {what}
-@msg	parameter `{name}`: {what}	પેરામીટર `{name}`: {what}
 @msg	parameters must be an object	પેરામીટર ઑબ્જેક્ટ હોવા જોઈએ
 @msg	params must be an object	params ઑબ્જેક્ટ હોવું જોઈએ
 @msg	parts of the drawing nested too deeply, or past the import limits, were left out	ચિત્રના જે ભાગો ખૂબ ઊંડે નેસ્ટ થયેલા હતા, અથવા ઇમ્પોર્ટ મર્યાદાની બહાર હતા, તે બાકાત રાખવામાં આવ્યા
@@ -9482,7 +9389,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	scale `{s}`: a factor such as 2x, a width (100w), a height (100h) or a resolution (72ppi)	scale `{s}`: 2x જેવો ગુણક, પહોળાઈ (100w), ઊંચાઈ (100h) અથવા રિઝોલ્યુશન (72ppi)
 @msg	scale must be a number above 0, at most 64	scale 0 થી વધુ અને વધુમાં વધુ 64 ની સંખ્યા હોવી જોઈએ
 @msg	scale must be a number from {_1} to {_2}, not {_3}	scale {_1} થી {_2} સુધીની સંખ્યા હોવી જોઈએ, {_3} નહીં
-@msg	scale must be a number from {_1} to {_2}, not {s}	scale {_1} થી {_2} સુધીની સંખ્યા હોવી જોઈએ, {s} નહીં
 @msg	scale must be non-zero	scale શૂન્ય ન હોવું જોઈએ
 @msg	scale: give one percentage, or the same width and height, while scale.linked is on (linked: false scales them apart)	scale: scale.linked ચાલુ હોય ત્યારે એક ટકાવારી આપો, અથવા સમાન પહોળાઈ અને ઊંચાઈ આપો (linked: false તેમને અલગથી સ્કેલ કરે છે)
 @msg	scale: width ({_1}%) and height ({_2}%) must be equal while scale.linked is on	scale: scale.linked ચાલુ હોય ત્યારે પહોળાઈ ({_1}%) અને ઊંચાઈ ({_2}%) સમાન હોવી જોઈએ
@@ -9648,8 +9554,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	show: {what} is longer than 16 KiB	show: {what} 16 KiB કરતાં લાંબું છે
 @msg	showOptionsDialog must be true or false	showOptionsDialog true અથવા false હોવું જોઈએ
 @msg	side is left or right, not `{other}`	side left અથવા right હોય છે, `{other}` નહીં
-@msg	side is left or right, not `{s}`	side left અથવા right હોય છે, `{s}` નહીં
-@msg	side is left or right, not `{v}`	side left અથવા right હોય છે, `{v}` નહીં
 @msg	size must be "small", "medium", "large" or a number of points over 0 up to {_1}	size "small", "medium", "large" અથવા 0 થી વધુ અને {_1} સુધીના પોઇન્ટની સંખ્યા હોવી જોઈએ
 @msg	size must be from 0.1 to 1296 points	size 0.1 થી 1296 પોઇન્ટ વચ્ચે હોવું જોઈએ
 @msg	sizeMode is {MODES}, not `{other}`	sizeMode {MODES} હોય છે, `{other}` નહીં
@@ -9917,7 +9821,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	the document has never been saved: give `folder`	દસ્તાવેજ ક્યારેય સાચવાયો નથી: `folder` આપો
 @msg	the document has no Kinsoku set named '{shown}'	દસ્તાવેજમાં '{shown}' નામનો કોઈ Kinsoku સેટ નથી
 @msg	the document has no SVG filter named {name}	દસ્તાવેજમાં {name} નામનું કોઈ SVG ફિલ્ટર નથી
-@msg	the document has no SVG filter named {r}	દસ્તાવેજમાં {r} નામનું કોઈ SVG ફિલ્ટર નથી
 @msg	the document has no artboard	દસ્તાવેજમાં કોઈ આર્ટબોર્ડ નથી
 @msg	the document has no artboards	દસ્તાવેજમાં એક પણ આર્ટબોર્ડ નથી
 @msg	the document has no brushes to save	દસ્તાવેજમાં સાચવવા માટે કોઈ બ્રશ નથી
@@ -10042,7 +9945,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	the iterator's return is not a function	ઇટરેટરનું return ફંક્શન નથી
 @msg	the iterator's {name} is not a function	ઇટરેટરનું {name} ફંક્શન નથી
 @msg	the job would print more than {MAX_PAGES} pages	જૉબ {MAX_PAGES} થી વધુ પેજ છાપશે
-@msg	the job would print more than {_1} pages	જૉબ {_1} થી વધુ પેજ છાપશે
 @msg	the key store can't read or keep the key	કી સ્ટોર કી વાંચી કે રાખી શકતો નથી
 @msg	the key store failed ({e})	કી સ્ટોર નિષ્ફળ ગયો ({e})
 @msg	the key store is locked or can't be reached ({e})	કી સ્ટોર લૉક છે અથવા તેના સુધી પહોંચી શકાતું નથી ({e})
@@ -10057,7 +9959,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	the library has another item of that kind named `{name}`	લાઇબ્રેરીમાં `{name}` નામની તે પ્રકારની બીજી આઇટમ છે
 @msg	the library has no group `{name}`	લાઇબ્રેરીમાં `{name}` ગ્રૂપ નથી
 @msg	the library has no item `{item}`	લાઇબ્રેરીમાં `{item}` આઇટમ નથી
-@msg	the library has no item `{other}`	લાઇબ્રેરીમાં `{other}` આઇટમ નથી
 @msg	the library holds {MAX_GROUPS} groups already	લાઇબ્રેરીમાં પહેલેથી {MAX_GROUPS} ગ્રૂપ છે
 @msg	the library holds {MAX_ITEMS} items of this kind already	લાઇબ્રેરીમાં આ પ્રકારની પહેલેથી {MAX_ITEMS} આઇટમ છે
 @msg	the library item is damaged	લાઇબ્રેરી આઇટમ ખરાબ છે
@@ -10328,13 +10229,11 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	the {locale} pack is still installing	{locale} પૅક હજુ ઇન્સ્ટોલ થઈ રહ્યું છે
 @msg	the {name} profile can't be read: {e}	{name} પ્રોફાઇલ વાંચી શકાતી નથી: {e}
 @msg	the {name} profile's [Normal Character Style] has attributes charStyle.new does not take	{name} પ્રોફાઇલની [Normal Character Style] માં એવા એટ્રિબ્યૂટ્સ છે જે charStyle.new લેતું નથી
-@msg	the {tool} tool has no options	{tool} ટૂલમાં કોઈ વિકલ્પો નથી
 @msg	the {what} is too long	{what} ખૂબ લાંબું છે
 @msg	there are no colour swatches to draw	દોરવા માટે કોઈ રંગ સ્વેચ નથી
 @msg	there are no objects to release	રિલીઝ કરવા માટે કોઈ ઑબ્જેક્ટ્સ નથી
 @msg	there are no printer settings to open here	અહીં ખોલવા માટે કોઈ પ્રિન્ટર સેટિંગ્સ નથી
 @msg	there is already a design named `{name}`	`{name}` નામની ડિઝાઇન પહેલેથી છે
-@msg	there is already a design named `{to}`	`{to}` નામની ડિઝાઇન પહેલેથી છે
 @msg	there is already a toolbar named `{name}`	`{name}` નામનું ટૂલબાર પહેલેથી છે
 @msg	there is no Language pack for {locale}	{locale} માટે કોઈ Language પૅક નથી
 @msg	there is no action set “{_1}”	કોઈ ક્રિયા સેટ “{_1}” નથી
@@ -10381,8 +10280,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	this is not a collection of text	આ ટેક્સ્ટનો સંગ્રહ નથી
 @msg	this is not a page item	આ પેજ આઇટમ નથી
 @msg	this is not a {_1}	આ {_1} નથી
-@msg	this is not a {class}	આ {class} નથી
-@msg	this is not a {name}	આ {name} નથી
 @msg	this is not an HP-GL export	આ HP-GL એક્સપોર્ટ નથી
 @msg	this isn't a flat-colour logo ({_1}% of its solid areas match a few flat colours), so Flat Logo mode would turn its gradients into patches: use Color mode instead	આ સપાટ-રંગનો લોગો નથી (તેના ઘન વિસ્તારોમાંથી {_1}% થોડા સપાટ રંગો સાથે મેળ ખાય છે), તેથી Flat Logo મોડ તેના ગ્રેડિયન્ટ્સને પૅચમાં ફેરવી દેશે: તેના બદલે Color મોડ વાપરો
 @msg	this library cannot add items to a drawing	આ લાઇબ્રેરી ડ્રૉઇંગમાં આઇટમ્સ ઉમેરી શકતી નથી
@@ -10493,8 +10390,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	unknown arrowhead {v}	અજાણ્યું arrowhead {v}
 @msg	unknown artboardLayout key `{k}` (layout, columns, rows, spacing, rightToLeft)	અજાણી artboardLayout કી `{k}` (layout, columns, rows, spacing, rightToLeft)
 @msg	unknown attribute `{attribute}`	અજાણ્યો એટ્રિબ્યૂટ `{attribute}`
-@msg	unknown attribute `{key}`	અજાણ્યો એટ્રિબ્યૂટ `{key}`
-@msg	unknown attribute `{k}`	અજાણ્યો એટ્રિબ્યૂટ `{k}`
 @msg	unknown axis `{other}` (vertical|horizontal|free)	અજાણી અક્ષ `{other}` (vertical|horizontal|free)
 @msg	unknown blend mode `{b}`	અજાણ્યો બ્લેન્ડ મોડ `{b}`
 @msg	unknown blend mode {b}	અજાણ્યો બ્લેન્ડ મોડ {b}
@@ -10510,19 +10405,15 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	unknown colour profile: {0}	અજાણી રંગ પ્રોફાઇલ: {0}
 @msg	unknown command `{0}`	અજાણ્યો કમાન્ડ `{0}`
 @msg	unknown command `{0}`; did you mean `{1}`?	અજાણ્યો કમાન્ડ `{0}`; શું તમારો મતલબ `{1}` હતો?
-@msg	unknown command `{id}`	અજાણ્યો કમાન્ડ `{id}`
 @msg	unknown command ui.character.{other}	અજાણ્યો કમાન્ડ ui.character.{other}
 @msg	unknown command {SET_FOLD_ANGLE}	અજાણ્યો કમાન્ડ {SET_FOLD_ANGLE}
 @msg	unknown control `{name}`: fillStroke, coloring, drawMode or screenMode	અજાણ્યું કંટ્રોલ `{name}`: fillStroke, coloring, drawMode અથવા screenMode
 @msg	unknown dither `{d}` (diffusion, pattern, noise or none)	અજાણ્યું dither `{d}` (diffusion, pattern, noise અથવા none)
 @msg	unknown docking command `{id}`	અજાણ્યો ડૉકિંગ કમાન્ડ `{id}`
 @msg	unknown effect `{effect}`	અજાણી ઇફેક્ટ `{effect}`
-@msg	unknown effect `{e}`	અજાણી ઇફેક્ટ `{e}`
-@msg	unknown effect `{id}`	અજાણી ઇફેક્ટ `{id}`
 @msg	unknown effect {_1}	અજાણી ઇફેક્ટ {_1}
 @msg	unknown end {e}	અજાણ્યો છેડો {e}
 @msg	unknown field `{field}`	અજાણ્યું ફીલ્ડ `{field}`
-@msg	unknown field `{key}`	અજાણ્યું ફીલ્ડ `{key}`
 @msg	unknown flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution or a saved one: see flattener.presets.list)	અજાણ્યો flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution અથવા સાચવેલો એક: flattener.presets.list જુઓ)
 @msg	unknown format	અજાણ્યું ફોર્મેટ
 @msg	unknown format `{f}` (Save writes {_1})	અજાણ્યું ફોર્મેટ `{f}` (સાચવો {_1} લખે છે)
@@ -10536,18 +10427,14 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	unknown grid colours `{name}` (one of {_1})	અજાણ્યા ગ્રિડ રંગો `{name}` ({_1} માંથી એક)
 @msg	unknown gridType `{t}`	અજાણ્યો gridType `{t}`
 @msg	unknown highlight `{h}`	અજાણ્યું હાઇલાઇટ `{h}`
-@msg	unknown highlight `{v}`	અજાણ્યું હાઇલાઇટ `{v}`
 @msg	unknown intent `{intent}`	અજાણ્યો intent `{intent}`
-@msg	unknown intent `{i}`	અજાણ્યો intent `{i}`
 @msg	unknown issue kind {id}	અજાણ્યો સમસ્યા પ્રકાર {id}
-@msg	unknown issue kind {v}	અજાણ્યો સમસ્યા પ્રકાર {v}
 @msg	unknown key '{k}'	અજાણી કી '{k}'
 @msg	unknown key `{k}`; a font takes name, parts and custom	અજાણી કી `{k}`; ફોન્ટ name, parts અને custom લે છે
 @msg	unknown key `{k}`; a set takes {_1}	અજાણી કી `{k}`; સેટ {_1} લે છે
 @msg	unknown key `{k}`; the keys here are {_1}	અજાણી કી `{k}`; અહીંની કીઝ {_1} છે
 @msg	unknown knockout state {k}	અજાણી knockout સ્થિતિ {k}
 @msg	unknown language `{language}` (one of {_1})	અજાણી ભાષા `{language}` ({_1} માંથી એક)
-@msg	unknown language `{l}` (one of {_1})	અજાણી ભાષા `{l}` ({_1} માંથી એક)
 @msg	unknown light setting: use color, intensity, rotation, height, softness or behind	અજાણ્યું લાઇટ સેટિંગ: color, intensity, rotation, height, softness અથવા behind વાપરો
 @msg	unknown method `{m}` ({_1})	અજાણી પદ્ધતિ `{m}` ({_1})
 @msg	unknown mode `{other}` (gray, rgb, hsb, lab, cmyk or web)	અજાણ્યો મોડ `{other}` (gray, rgb, hsb, lab, cmyk અથવા web)
@@ -10562,10 +10449,8 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	unknown option `{path}.{k}`	અજાણ્યો વિકલ્પ `{path}.{k}`
 @msg	unknown order `{o}`: toggle, front, forward, backward or back	અજાણ્યો ક્રમ `{o}`: toggle, front, forward, backward અથવા back
 @msg	unknown overprints `{o}` (preserve, simulate or discard)	અજાણ્યું overprints `{o}` (preserve, simulate અથવા discard)
-@msg	unknown overprints `{v}` (preserve, simulate or discard)	અજાણ્યું overprints `{v}` (preserve, simulate અથવા discard)
 @msg	unknown panel	અજાણી પેનલ
 @msg	unknown panel `{panel}`	અજાણી પેનલ `{panel}`
-@msg	unknown panel `{raw}`	અજાણી પેનલ `{raw}`
 @msg	unknown paragraph command {id}	અજાણ્યો ફકરા કમાન્ડ {id}
 @msg	unknown paragraph option {key}	અજાણ્યો ફકરા વિકલ્પ {key}
 @msg	unknown parameter `{key}`	અજાણ્યો પેરામીટર `{key}`
@@ -10573,8 +10458,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	unknown parameter `{key}`; did you mean `{near}`?	અજાણ્યો પેરામીટર `{key}`; શું તમારો મતલબ `{near}` હતો?
 @msg	unknown parameter `{key}`; the command takes no parameters	અજાણ્યો પેરામીટર `{key}`; કમાન્ડ કોઈ પેરામીટર્સ લેતો નથી
 @msg	unknown parameter `{key}`; the command takes: {_1}	અજાણ્યો પેરામીટર `{key}`; કમાન્ડ આ લે છે: {_1}
-@msg	unknown parameter `{key}`; the command takes: {keys}	અજાણ્યો પેરામીટર `{key}`; કમાન્ડ આ લે છે: {keys}
-@msg	unknown parameter `{key}`; the command takes: {only}	અજાણ્યો પેરામીટર `{key}`; કમાન્ડ આ લે છે: {only}
 @msg	unknown parameter `{key}`; {why_not}	અજાણ્યો પેરામીટર `{key}`; {why_not}
 @msg	unknown parameter `{path}`; it takes: {keys}	અજાણ્યો પેરામીટર `{path}`; તે આ લે છે: {keys}
 @msg	unknown parameter `{path}`; the object takes no keys	અજાણ્યો પેરામીટર `{path}`; ઑબ્જેક્ટ કોઈ કીઝ લેતો નથી
@@ -10584,7 +10467,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	unknown pieSort `{v}` (none, all or first)	અજાણ્યું pieSort `{v}` (none, all અથવા first)
 @msg	unknown plate `{n}`	અજાણી પ્લેટ `{n}`
 @msg	unknown preference `{key}`	અજાણી પસંદગી `{key}`
-@msg	unknown preference `{k}`	અજાણી પસંદગી `{k}`
 @msg	unknown preset (one of {_1})	અજાણ્યો પ્રીસેટ ({_1} માંથી એક)
 @msg	unknown preset `{name}` (high, medium, low or a saved one: see flattener.presets.list)	અજાણ્યો પ્રીસેટ `{name}` (high, medium, low અથવા સાચવેલો એક: flattener.presets.list જુઓ)
 @msg	unknown preset `{name}` (see flattener.presets.list)	અજાણ્યો પ્રીસેટ `{name}` (flattener.presets.list જુઓ)
@@ -10592,7 +10474,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	unknown preset `{name}`: not a built-in or saved preset (see imageTrace.presets)	અજાણ્યો પ્રીસેટ `{name}`: બિલ્ટ-ઇન કે સાચવેલો પ્રીસેટ નથી (imageTrace.presets જુઓ)
 @msg	unknown profile {id} (see stroke.widthProfile.list)	અજાણી પ્રોફાઇલ {id} (stroke.widthProfile.list જુઓ)
 @msg	unknown proof target `{target}`	અજાણ્યું પ્રૂફ લક્ષ્ય `{target}`
-@msg	unknown proof target `{t}`	અજાણ્યું પ્રૂફ લક્ષ્ય `{t}`
 @msg	unknown quotes key `{k}` (double, single)	અજાણી quotes કી `{k}` (double, single)
 @msg	unknown reduction `{reduction}` (selective, perceptual, adaptive, web, gray, blackWhite, uniform or document)	અજાણ્યું reduction `{reduction}` (selective, perceptual, adaptive, web, gray, blackWhite, uniform અથવા document)
 @msg	unknown resolution `{v}`	અજાણ્યું રિઝોલ્યુશન `{v}`
@@ -10606,7 +10487,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	unknown spacing `{o}` (smooth|steps|distance)	અજાણ્યું spacing `{o}` (smooth|steps|distance)
 @msg	unknown tileType `{t}` ({_1})	અજાણ્યો tileType `{t}` ({_1})
 @msg	unknown tool `{tool}`	અજાણ્યું ટૂલ `{tool}`
-@msg	unknown tool `{t}`	અજાણ્યું ટૂલ `{t}`
 @msg	unknown tool or command `{key}`	અજાણ્યું ટૂલ અથવા કમાન્ડ `{key}`
 @msg	unknown tutorial `{id}` (see learn.list)	અજાણ્યું ટ્યુટોરિયલ `{id}` (learn.list જુઓ)
 @msg	unknown ui.dock operation `{other}`	અજાણ્યું ui.dock ઑપરેશન `{other}`
@@ -10632,7 +10512,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	variable `{_1}` starts or ends with white space or holds a control character, which a variable library can't hold	વેરિએબલ `{_1}` ખાલી જગ્યાથી શરૂ કે સમાપ્ત થાય છે અથવા તેમાં કંટ્રોલ અક્ષર છે, જે વેરિએબલ લાઇબ્રેરી રાખી શકતી નથી
 @msg	variable `{name}` can't be saved in a variable library: rename it to start with a letter or `_`, without spaces or symbols other than `-`, `_` and `.`	વેરિએબલ `{name}` વેરિએબલ લાઇબ્રેરીમાં સાચવી શકાતું નથી: તેનું નામ બદલો જેથી તે અક્ષર કે `_` થી શરૂ થાય, અને તેમાં ખાલી જગ્યા કે `-`, `_` અને `.` સિવાયનાં ચિહ્નો ન હોય
 @msg	variable `{name}` is a {_1} variable, and this slot takes a {_2} variable	વેરિએબલ `{name}` {_1} વેરિએબલ છે, અને આ સ્લૉટ {_2} વેરિએબલ લે છે
-@msg	variable `{name}` is already defined	વેરિએબલ `{name}` પહેલેથી વ્યાખ્યાયિત છે
 @msg	variable `{name}` is declared twice	વેરિએબલ `{name}` બે વાર જાહેર કરેલું છે
 @msg	variable `{to}` already exists	વેરિએબલ `{to}` પહેલેથી અસ્તિત્વમાં છે
 @msg	variables are locked	વેરિએબલ્સ લૉક કરેલા છે
@@ -10705,7 +10584,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	{_1} cannot be renamed	{_1} નું નામ બદલી શકાતું નથી
 @msg	{_1} cannot hold objects	{_1} માં ઑબ્જેક્ટ રાખી શકાતા નથી
 @msg	{_1} clashes with a built-in profile name	{_1} બિલ્ટ-ઇન પ્રોફાઇલ નામ સાથે ટકરાય છે
-@msg	{_1} failed: {e}	{_1} નિષ્ફળ: {e}
 @msg	{_1} false is not available yet: gradients move with the art	{_1} false હજુ ઉપલબ્ધ નથી: ગ્રેડિયન્ટ્સ આર્ટ સાથે ખસે છે
 @msg	{_1} files are written by file.saveAsTemplate	{_1} ફાઇલો file.saveAsTemplate વડે લખાય છે
 @msg	{_1} files can be opened but not written (see document.formats)	{_1} ફાઇલો ખોલી શકાય છે પણ લખી શકાતી નથી (document.formats જુઓ)
@@ -10746,7 +10624,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	{_1}: the folder's path is not valid Unicode	{_1}: ફોલ્ડરનો પાથ માન્ય Unicode નથી
 @msg	{_1}: the {_2} data does not give a press model	{_1}: {_2} ડેટા પ્રેસ મૉડલ આપતો નથી
 @msg	{_1}: {_2} and {_3} are in the way	{_1}: {_2} અને {_3} આડે આવે છે
-@msg	{_1}: {list}	{_1}: {list}
 @msg	{at} gives two options the same label	{at} બે વિકલ્પોને એક જ લેબલ આપે છે
 @msg	{at} has the unknown key `{_1}`	{at} માં અજાણી કી `{_1}` છે
 @msg	{at} is a command.batch inside a command.batch	{at} એ command.batch ની અંદરનું command.batch છે
@@ -10762,40 +10639,31 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	{at}.{key} is longer than {MAX_NAME_BYTES} bytes	{at}.{key} {MAX_NAME_BYTES} બાઇટ કરતાં લાંબું છે
 @msg	{at}.{key} must be a string	{at}.{key} સ્ટ્રિંગ હોવી જોઈએ
 @msg	{at}: the action has more than {MAX_ACTION_STEPS} steps	{at}: ક્રિયામાં {MAX_ACTION_STEPS} કરતાં વધુ પગલાં છે
-@msg	{at}: {msg}	{at}: {msg}
 @msg	{a}..{b} is not a word of {_1}'s text	{a}..{b} એ {_1} ના ટેક્સ્ટનો શબ્દ નથી
 @msg	{bytes} bytes of text (limit {MAX_INPUT_TEXT})	{bytes} બાઇટ ટેક્સ્ટ (મર્યાદા {MAX_INPUT_TEXT})
 @msg	{class} has no option {name}	{class} માં {name} વિકલ્પ નથી
 @msg	{class}.{key} must be a number	{class}.{key} સંખ્યા હોવી જોઈએ
 @msg	{class}.{key} must be from {min} to {max}	{class}.{key} {min} થી {max} સુધી હોવું જોઈએ
 @msg	{class}.{name} is not available yet	{class}.{name} હજુ ઉપલબ્ધ નથી
-@msg	{code}: {0}	{code}: {0}
 @msg	{command} didn't create an object	{command} એ ઑબ્જેક્ટ બનાવ્યો નહીં
 @msg	{count} presets are more than one file holds ({TRACE_PRESET_MAX_COUNT}): export fewer with `names`	{count} પ્રીસેટ્સ એક ફાઇલમાં સમાય તેના કરતાં વધુ છે ({TRACE_PRESET_MAX_COUNT}): `names` વડે ઓછા એક્સપોર્ટ કરો
 @msg	{depth}-bit PSD files in this colour mode can't be read	{depth}-bit PSD ફાઇલો આ રંગ મોડમાં વાંચી શકાતી નથી
-@msg	{dest}: {e}	{dest}: {e}
-@msg	{dir}: {e}	{dir}: {e}
 @msg	{doc} has no folder	{doc} નું કોઈ ફોલ્ડર નથી
 @msg	{e} ({sent} of {_1} print jobs were sent)	{e} ({_1} માંથી {sent} પ્રિન્ટ જૉબ મોકલાઈ)
-@msg	{e}.{m} is not available yet	{e}.{m} હજુ ઉપલબ્ધ નથી
 @msg	{e}; its editing data couldn't be read either ({why})	{e}; તેનો એડિટિંગ ડેટા પણ વાંચી શકાયો નહીં ({why})
 @msg	{field} takes text	{field} ટેક્સ્ટ લે છે
-@msg	{field}: {e}	{field}: {e}
 @msg	{file} is not a plug-in that failed to load (see plugin.list's failed)	{file} લોડ થવામાં નિષ્ફળ ગયેલું પ્લગ-ઇન નથી (plugin.list નું failed જુઓ)
 @msg	{file} isn't linked	{file} લિંક કરેલી નથી
 @msg	{file} names more than one linked JavaScript file	{file} એક કરતાં વધુ લિંક કરેલી JavaScript ફાઇલનાં નામ આપે છે
 @msg	{file}: larger than {MAX_FILE} bytes	{file}: {MAX_FILE} બાઇટ કરતાં મોટી
 @msg	{folder} is not a package folder	{folder} પેકેજ ફોલ્ડર નથી
 @msg	{folder}: more than {max} files and folders	{folder}: {max} કરતાં વધુ ફાઇલો અને ફોલ્ડરો
-@msg	{folder}: the folder's path is not valid Unicode	{folder}: ફોલ્ડરનો પાથ માન્ય Unicode નથી
-@msg	{folder}: {e}	{folder}: {e}
 @msg	{g} is not a Live Paint group	{g} લાઇવ પેઇન્ટ ગ્રૂપ નથી
 @msg	{ident} is not defined	{ident} વ્યાખ્યાયિત નથી
 @msg	{ident} is used before it is initialized	{ident} ઇનિશિયલાઇઝ થાય તે પહેલાં વપરાયું છે
 @msg	{id} is no top-level layer	{id} ટોપ-લેવલ લેયર નથી
 @msg	{id} is not a slice	{id} સ્લાઇસ નથી
 @msg	{id} is not available	{id} ઉપલબ્ધ નથી
-@msg	{id} is not available now	{id} અત્યારે ઉપલબ્ધ નથી
 @msg	{id} opens another app: only the person at the keyboard can run it	{id} બીજી ઍપ ખોલે છે: ફક્ત કીબોર્ડ પર બેઠેલી વ્યક્તિ જ તેને ચલાવી શકે છે
 @msg	{key} cannot be set on a Repeat	{key} પુનરાવર્તન પર સેટ કરી શકાતું નથી
 @msg	{key} cannot be set on a blend	{key} બ્લેન્ડ પર સેટ કરી શકાતું નથી
@@ -10816,8 +10684,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	{key} must be a paint object (color, none, swatch or gradient), got {v}	{key} પેઇન્ટ ઑબ્જેક્ટ (color, none, swatch અથવા gradient) હોવો જોઈએ, {v} મળ્યું
 @msg	{key} must be a percentage {min}..100	{key} {min}..100 ટકાવારી હોવી જોઈએ
 @msg	{key} must be a positive number, not {n}	{key} ધન સંખ્યા હોવી જોઈએ, {n} નહીં
-@msg	{key} must be a positive number, not {v}	{key} ધન સંખ્યા હોવી જોઈએ, {v} નહીં
-@msg	{key} must be a string	{key} સ્ટ્રિંગ હોવી જોઈએ
 @msg	{key} must be an array of non-negative integer object ids	{key} ઋણ ન હોય એવા પૂર્ણાંક ઑબ્જેક્ટ id નો એરે હોવો જોઈએ
 @msg	{key} must be more than 0 and at most 3999856 points	{key} 0 થી વધુ અને વધુમાં વધુ 3999856 પૉઇન્ટ હોવું જોઈએ
 @msg	{key} must be one of {_1}	{key} {_1} માંથી એક હોવું જોઈએ
@@ -10841,9 +10707,7 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	{k} is too long (at most {MAX_TEXT} characters)	{k} ખૂબ લાંબું છે (વધુમાં વધુ {MAX_TEXT} અક્ષરો)
 @msg	{k} must be > 0	{k} > 0 હોવું જોઈએ
 @msg	{k} must be a number (pt) or a length such as "210 mm"	{k} સંખ્યા (pt) અથવા "210 mm" જેવી લંબાઈ હોવી જોઈએ
-@msg	{k} must be a number from {min} to {max}	{k} {min} થી {max} સુધીની સંખ્યા હોવી જોઈએ
 @msg	{k} must be a number or "auto"	{k} સંખ્યા અથવા "auto" હોવું જોઈએ
-@msg	{k} must be a string	{k} સ્ટ્રિંગ હોવી જોઈએ
 @msg	{k} must be text	{k} ટેક્સ્ટ હોવું જોઈએ
 @msg	{k} must be true or false	{k} true અથવા false હોવું જોઈએ
 @msg	{k} must be {{size?, position?}}	{k} {{size?, position?}} હોવું જોઈએ
@@ -10860,20 +10724,17 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	{k}: size must be {_1} to {_2}%	{k}: કદ {_1} થી {_2}% હોવું જોઈએ
 @msg	{label} draws no faces for this object	{label} આ ઑબ્જેક્ટ માટે કોઈ ફેસ દોરતું નથી
 @msg	{label} draws the source art for this object instead of its 3D surface	{label} આ ઑબ્જેક્ટ માટે તેની 3D સપાટીને બદલે મૂળ આર્ટ દોરે છે
-@msg	{label} failed: {e}	{label} નિષ્ફળ: {e}
 @msg	{label} files hold real numbers up to {max}, and the page of artboard {n}, {side} pt long, needs larger ones: choose PDF 1.6 or later without a PDF/X standard, or a smaller artboard	{label} ફાઇલો {max} સુધીની વાસ્તવિક સંખ્યાઓ રાખે છે, અને આર્ટબોર્ડ {n} ના પેજને, જે {side} pt લાંબું છે, તેનાથી મોટી સંખ્યાઓ જોઈએ: PDF/X ધોરણ વિના PDF 1.6 કે પછીનું પસંદ કરો, અથવા નાનું આર્ટબોર્ડ
 @msg	{label} must be a number	{label} સંખ્યા હોવી જોઈએ
 @msg	{label} must be a number at most {max}	{label} વધુમાં વધુ {max} હોય એવી સંખ્યા હોવી જોઈએ
 @msg	{label} must be a number from -1296 to 1296	{label} -1296 થી 1296 સુધીની સંખ્યા હોવી જોઈએ
 @msg	{label} must be a number from 1 to 10000	{label} 1 થી 10000 સુધીની સંખ્યા હોવી જોઈએ
-@msg	{label} must be a number from {min} to {max}	{label} {min} થી {max} સુધીની સંખ્યા હોવી જોઈએ
 @msg	{label} must be a number of at least 0.1	{label} ઓછામાં ઓછું 0.1 હોય એવી સંખ્યા હોવી જોઈએ
 @msg	{label} must be a whole number from {min} to {max}	{label} {min} થી {max} સુધીની પૂર્ણ સંખ્યા હોવી જોઈએ
 @msg	{label} must be at most {max} characters	{label} વધુમાં વધુ {max} અક્ષરોનું હોવું જોઈએ
 @msg	{label} must be one character	{label} એક અક્ષર હોવો જોઈએ
 @msg	{label} on a group needs paths, compound paths, type, groups, clipping groups, blends and symbol instances: release or expand its {what} first.	{label} ને ગ્રૂપ પર લાગુ કરવા માટે પાથ, કમ્પાઉન્ડ પાથ, ટાઇપ, ગ્રૂપ, ક્લિપિંગ ગ્રૂપ, બ્લેન્ડ અને સિમ્બોલ ઇન્સ્ટન્સ જોઈએ: પહેલાં તેના {what} રિલીઝ કરો અથવા એક્સપાન્ડ કરો.
 @msg	{label} on a group takes at most {MAX_MEMBERS} objects	{label} ગ્રૂપ પર વધુમાં વધુ {MAX_MEMBERS} ઑબ્જેક્ટ લે છે
-@msg	{label} produced an empty result	{label} એ ખાલી પરિણામ આપ્યું
 @msg	{label} produced an empty result: a line or other open path encloses no area; to include it, apply Object › Path › Outline Stroke to it first	{label} એ ખાલી પરિણામ આપ્યું: રેખા કે અન્ય ખુલ્લો પાથ કોઈ ક્ષેત્રફળ ઘેરતો નથી; તેને સામેલ કરવા, પહેલાં તેના પર ઑબ્જેક્ટ › પાથ › સ્ટ્રોકની આઉટલાઇન લાગુ કરો
 @msg	{label} requires a group holding a shape with at least two anchors	{label} માટે ઓછામાં ઓછા બે એન્કરવાળો શેપ ધરાવતું ગ્રૂપ જરૂરી છે
 @msg	{label} requires a shape with at least two anchors	{label} માટે ઓછામાં ઓછા બે એન્કરવાળો શેપ જરૂરી છે
@@ -10884,7 +10745,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	{label}: {e} to cut with the open paths; select fewer paths	{label}: ખુલ્લા પાથ વડે કાપવા માટે {e}; ઓછા પાથ પસંદ કરો
 @msg	{label}…	{label}…
 @msg	{message} (no window to ask in)	{message} (પૂછવા માટે કોઈ વિન્ડો નથી)
-@msg	{message}: {path}	{message}: {path}
 @msg	{method} needs a File	{method} ને File જોઈએ
 @msg	{mode_key} is one of {ERASER_MODES}, not `{id}`	{mode_key} {ERASER_MODES} માંથી એક હોય છે, `{id}` નહીં
 @msg	{mode_key} is one of {ERASER_MODES}, not {other}	{mode_key} {ERASER_MODES} માંથી એક હોય છે, {other} નહીં
@@ -10897,7 +10757,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	{name} is not an RGB profile	{name} RGB પ્રોફાઇલ નથી
 @msg	{name} must be a TextFrame or null	{name} TextFrame અથવા null હોવું જોઈએ
 @msg	{name} must be a finite number	{name} મર્યાદિત સંખ્યા હોવી જોઈએ
-@msg	{name} must be called with new	{name} ને new સાથે કૉલ કરવું જોઈએ
 @msg	{name} must be from -1296 to 1296 points	{name} -1296 થી 1296 પૉઇન્ટ સુધી હોવું જોઈએ
 @msg	{name} must be from 1 to 10000 percent	{name} 1 થી 10000 ટકા સુધી હોવું જોઈએ
 @msg	{name} must be {range} (got {v})	{name} {range} હોવું જોઈએ ({v} મળ્યું)
@@ -10908,7 +10767,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	{name}: a file dialog cannot open inside a callback of a built-in function, a getter, a conversion or a file $.evalFile runs; call it from the script's own code	{name}: બિલ્ટ-ઇન ફંક્શનના કૉલબૅક, getter, રૂપાંતર અથવા $.evalFile ચલાવે છે તે ફાઇલની અંદર ફાઇલ ડાયલોગ ખૂલી શકતો નથી; તેને સ્ક્રિપ્ટના પોતાના કોડમાંથી કૉલ કરો
 @msg	{name}: give a message	{name}: સંદેશ આપો
 @msg	{name}: give the text the field starts with	{name}: ફીલ્ડ જે ટેક્સ્ટથી શરૂ થાય તે આપો
-@msg	{name}: larger than {MAX_FILE} bytes	{name}: {MAX_FILE} બાઇટ કરતાં મોટી
 @msg	{name}: no local header	{name}: કોઈ લોકલ હેડર નથી
 @msg	{name}: no such recovery entry	{name}: આવી કોઈ રિકવરી એન્ટ્રી નથી
 @msg	{name}: only area type and type on a path can be threaded	{name}: ફક્ત એરિયા ટાઇપ અને પાથ પર ટાઇપ જ થ્રેડ કરી શકાય છે
@@ -10919,9 +10777,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	{name}: the text the field starts with is longer than 16 KiB	{name}: ફીલ્ડ જે ટેક્સ્ટથી શરૂ થાય છે તે 16 KiB કરતાં લાંબું છે
 @msg	{name}: the title is longer than 256 bytes	{name}: શીર્ષક 256 બાઇટ કરતાં લાંબું છે
 @msg	{name}: the two frames are in different documents	{name}: બંને ફ્રેમ જુદા જુદા દસ્તાવેજોમાં છે
-@msg	{name}: {err}	{name}: {err}
-@msg	{name}: {e}	{name}: {e}
-@msg	{name}: {m}	{name}: {m}
 @msg	{native}; its embedded preview can't be read either ({e})	{native}; તેનું એમ્બેડ કરેલું પ્રીવ્યૂ પણ વાંચી શકાતું નથી ({e})
 @msg	{none} (give ids, id or item to edit an object's)	{none} (ઑબ્જેક્ટનું સંપાદિત કરવા ids, id અથવા item આપો)
 @msg	{noun} {_1} cannot be distorted this way: it is being edited flat in Edit Text	{noun} {_1} ને આ રીતે વિકૃત કરી શકાતું નથી: તેને ટેક્સ્ટ સંપાદિત કરો માં સપાટ રીતે સંપાદિત કરવામાં આવી રહ્યું છે
@@ -10938,8 +10793,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	{path}: no file system here (pass dataBase64 to open; omit the path to get dataBase64)	{path}: અહીં કોઈ ફાઇલ સિસ્ટમ નથી (ખોલવા માટે dataBase64 આપો; dataBase64 મેળવવા પાથ છોડી દો)
 @msg	{path}: not a PNG, JPEG, WebP, TIFF or BMP image	{path}: PNG, JPEG, WebP, TIFF અથવા BMP ઇમેજ નથી
 @msg	{path}: not a file	{path}: ફાઇલ નથી
-@msg	{path}: {error}	{path}: {error}
-@msg	{path}: {e}	{path}: {e}
 @msg	{saving} failed: {e}	{saving} નિષ્ફળ: {e}
 @msg	{shown} is not an XPath 1.0 function	{shown} XPath 1.0 ફંક્શન નથી
 @msg	{source} is not a gradient	{source} ગ્રેડિયન્ટ નથી
@@ -10947,7 +10800,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	{std} files are CMYK, and the file would have colours in {_1}	{std} ફાઇલો CMYK હોય છે, અને ફાઇલમાં {_1} માં રંગો હશે
 @msg	{std} files embed their fonts, and the file would have one that isn't	{std} ફાઇલો તેમના ફોન્ટ એમ્બેડ કરે છે, અને ફાઇલમાં એક એવો ફોન્ટ હશે જે એમ્બેડ થયેલો નથી
 @msg	{target} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead, or pass acknowledgeLoss: true to replace it anyway	{target} એ ફાઇલ છે જેમાંથી આ દસ્તાવેજ વાંચવામાં આવ્યો હતો, અને તેને વાંચતી વખતે કેટલીક વસ્તુઓ છૂટી ગઈ ({what}): તેના પર લખવાથી તે કાયમ માટે ગુમ થઈ જશે. તેના બદલે બીજી ફાઇલ લખો, અથવા છતાં બદલવા માટે acknowledgeLoss: true આપો
-@msg	{title}: not saved, so not closed	{title}: સાચવ્યું નથી, તેથી બંધ કર્યું નથી
 @msg	{tool} isn't in a toolbar group of several tools	{tool} ઘણાં ટૂલ્સવાળા ટૂલબાર ગ્રૂપમાં નથી
 @msg	{ty} brushes need selected art (or params.{k})	{ty} બ્રશને પસંદ કરેલો આર્ટ જોઈએ (અથવા params.{k})
 @msg	{var_key} must be 0 or more	{var_key} 0 અથવા વધુ હોવું જોઈએ
@@ -10958,35 +10810,24 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	{what} can't be intertwined	{what} ને ગૂંથી શકાતું નથી
 @msg	{what} doesn't fit the paper with its bleed and marks	{what} તેના બ્લીડ અને ચિહ્નો સાથે કાગળમાં સમાતું નથી
 @msg	{what} is at most {max}	{what} વધુમાં વધુ {max} હોય છે
-@msg	{what} is not a function	{what} ફંક્શન નથી
 @msg	{what} is not available yet	{what} હજુ ઉપલબ્ધ નથી
 @msg	{what} is not iterable	{what} પર ઇટરેટ કરી શકાતું નથી
 @msg	{what} is outside the canvas	{what} કેનવાસની બહાર છે
 @msg	{what} is too long	{what} ખૂબ લાંબું છે
 @msg	{what} must be a File	{what} File હોવું જોઈએ
 @msg	{what} must be a color object	{what} રંગ ઑબ્જેક્ટ હોવો જોઈએ
-@msg	{what} must be a finite number	{what} મર્યાદિત સંખ્યા હોવી જોઈએ
-@msg	{what} must be a number	{what} સંખ્યા હોવી જોઈએ
-@msg	{what} must be a string	{what} સ્ટ્રિંગ હોવી જોઈએ
 @msg	{what} must be a string or a number	{what} સ્ટ્રિંગ અથવા સંખ્યા હોવી જોઈએ
 @msg	{what} must be a whole number from 1 or a range	{what} 1 થી શરૂ થતી પૂર્ણ સંખ્યા અથવા શ્રેણી હોવી જોઈએ
-@msg	{what} must be a whole number from {lo} to {hi}	{what} {lo} થી {hi} સુધીની પૂર્ણ સંખ્યા હોવી જોઈએ
-@msg	{what} must be a whole number from {min} to {max}	{what} {min} થી {max} સુધીની પૂર્ણ સંખ્યા હોવી જોઈએ
 @msg	{what} must be a {c}	{what} {c} હોવું જોઈએ
 @msg	{what} must be a {enumeration} value	{what} {enumeration} મૂલ્ય હોવું જોઈએ
-@msg	{what} must be a {e} value	{what} {e} મૂલ્ય હોવું જોઈએ
 @msg	{what} must be an array of lengths	{what} લંબાઈઓનો એરે હોવો જોઈએ
 @msg	{what} must be an array of two numbers	{what} બે સંખ્યાઓનો એરે હોવો જોઈએ
 @msg	{what} must be an integer from 0 to 2^53 - 1	{what} 0 થી 2^53 - 1 સુધીનો પૂર્ણાંક હોવો જોઈએ
-@msg	{what} must be an object	{what} ઑબ્જેક્ટ હોવો જોઈએ
 @msg	{what} must be at least 1 and at most 776.19	{what} ઓછામાં ઓછું 1 અને વધુમાં વધુ 776.19 હોવું જોઈએ
 @msg	{what} must be from 0 to 3999856 points	{what} 0 થી 3999856 પૉઇન્ટ સુધી હોવું જોઈએ
 @msg	{what} must be from {lo} to {hi}	{what} {lo} થી {hi} સુધી હોવું જોઈએ
-@msg	{what} must be more than 0 and at most 3999856 points	{what} 0 થી વધુ અને વધુમાં વધુ 3999856 પૉઇન્ટ હોવું જોઈએ
-@msg	{what} must be true or false	{what} true અથવા false હોવું જોઈએ
 @msg	{what} must name a {kind}	{what} કોઈ {kind} નું નામ હોવું જોઈએ
 @msg	{what} names no {kind}: {name}	{what} કોઈ {kind} નું નામ નથી: {name}
-@msg	{what} needs a File	{what} ને File જોઈએ
 @msg	{what} needs a length that is not 0	{what} ને 0 ન હોય એવી લંબાઈ જોઈએ
 @msg	{what} points outside memory	{what} મેમરીની બહાર નિર્દેશ કરે છે
 @msg	{what} takes at most {MAX_DASHES} lengths	{what} વધુમાં વધુ {MAX_DASHES} લંબાઈઓ લે છે
@@ -11017,7 +10858,6 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	{what}: this is not a ScriptUI window or control	{what}: આ ScriptUI વિન્ડો કે કંટ્રોલ નથી
 @msg	{what}: this is not a list	{what}: આ યાદી નથી
 @msg	{what}: this is not a list item	{what}: આ યાદીની આઇટમ નથી
-@msg	{what}: {m}	{what}: {m}
 @msg	{what}: {name} is not a language alternative array	{what}: {name} ભાષા વિકલ્પોનો એરે નથી
 @msg	{what}: {name} is not a simple property	{what}: {name} સાદી પ્રોપર્ટી નથી
 @msg	{what}: {name} is not a valid property name	{what}: {name} માન્ય પ્રોપર્ટી નામ નથી

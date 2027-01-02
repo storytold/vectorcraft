@@ -408,7 +408,6 @@ liquify-list-end	{0}, {1}	{0} en {1}
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} parameters	een functietype overschrijdt de limiet van {MAX_FUNC_TYPE_VALUES} parameters
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} results	een functietype overschrijdt de limiet van {MAX_FUNC_TYPE_VALUES} resultaten
 @msg	parameter `{k}`: {what}	parameter `{k}`: {what}
-@msg	parameter `{name}`: {what}	parameter `{name}`: {what}
 @msg	plug-in parameters must be a JSON object	plug-in-parameters moeten een JSON-object zijn
 @msg	the module must export its linear memory as `memory`	de module moet haar lineaire geheugen exporteren als `memory`
 @msg	the module must export `{name}` with the type {signature}	de module moet `{name}` exporteren met het type {signature}
@@ -5981,7 +5980,6 @@ imageTrace	Outline	Contour
 @msg	`{key}` must be a whole number	`{key}` moet een geheel getal zijn
 @msg	`{key}` must be a whole number between {min} and {max} (got {x})	`{key}` moet een geheel getal tussen {min} en {max} zijn (kreeg {x})
 @msg	`{key}` must be between {min} and {max} (got {x})	`{key}` moet tussen {min} en {max} liggen (kreeg {x})
-@msg	`{key}` must be one of {_1}	`{key}` moet een van {_1} zijn
 @msg	`{path}` must be one of {_1}, not {got}	`{path}` moet een van {_1} zijn, niet {got}
 @msg	`{key}` must be true or false	`{key}` moet true of false zijn
 @msg	`{k}` must be [x, y]	`{k}` moet [x, y] zijn
@@ -5991,7 +5989,6 @@ imageTrace	Outline	Contour
 @msg	`{name}` is no recovery entry name	`{name}` is geen naam van een herstelitem
 @msg	`{name}` isn't a colour swatch	`{name}` is geen kleurstaal
 @msg	`{path}` must be a bool or an object of bools	`{path}` moet een booleaanse waarde zijn of een object met booleaanse waarden
-@msg	`{s}` is not a colour (#rrggbb or a preset name)	`{s}` is geen kleur (#rrggbb of een voorinstellingsnaam)
 @msg	`{tool}` isn't a Liquify tool	`{tool}` is geen gereedschap voor Vloeibaar maken
 @msg	`{tool}` isn't a freehand tool	`{tool}` is geen vrijhandgereedschap
 @msg	`{to}` is not an available name	`{to}` is geen beschikbare naam
@@ -6154,7 +6151,6 @@ imageTrace	Outline	Contour
 @msg	no app to open files here	hier is geen app om bestanden mee te openen
 @msg	no artboard	geen tekengebied
 @msg	no artboard {i} (0-based; the document has {_1})	geen tekengebied {i} (vanaf 0; het document heeft er {_1})
-@msg	no artboard {i} (0-based; the document has {count})	geen tekengebied {i} (vanaf 0; het document heeft er {count})
 @msg	no artboards named	geen benoemde tekengebieden
 @msg	no artwork	geen artwork
 @msg	no blend options	geen mengselopties
@@ -6186,7 +6182,6 @@ imageTrace	Outline	Contour
 @msg	no free recovery area	geen vrij herstelgebied
 @msg	no gradient stop or freeform point is selected	geen verloopstop of vrijvormpunt geselecteerd
 @msg	no graphic style `{name}`	geen grafische stijl `{name}`
-@msg	no graphic style `{n}`	geen grafische stijl `{n}`
 @msg	no interaction in progress	geen interactie gaande
 @msg	no key object	geen sleutelobject
 @msg	Align to Key Object isn't available with the Artboard tool	Uitlijnen op sleutelobject is niet beschikbaar met het tekengebied-gereedschap
@@ -6197,12 +6192,10 @@ imageTrace	Outline	Contour
 @msg	art painted with `{name}` can't be its tile	illustratie die met `{name}` is geverfd, kan niet de tegel ervan zijn
 @msg	no perspective grid preset named `{name}`	geen perspectiefrastervoorinstelling met de naam `{name}`
 @msg	no plug-in {0} is installed	er is geen plug-in {0} geïnstalleerd
-@msg	no plug-in {id} is installed	er is geen plug-in {id} geïnstalleerd
 @msg	no point {i} (the gradient has {_1})	geen punt {i} (het verloop heeft {_1})
 @msg	no preset editor	geen voorinstellingseditor
 @msg	no previous transform	geen eerdere transformatie
 @msg	no print preset named `{base}`	geen afdrukvoorinstelling met de naam `{base}`
-@msg	no print preset named `{name}`	geen afdrukvoorinstelling met de naam `{name}`
 @msg	no print service	geen afdrukservice
 @msg	no revert command	geen terugzetopdracht
 @msg	no saved PDF preset named `{name}` (built-in presets are read-only: start a new one from them)	geen opgeslagen PDF-voorinstelling met de naam `{name}` (ingebouwde voorinstellingen zijn alleen-lezen: maak een nieuwe op basis van een ingebouwde)
@@ -6325,7 +6318,6 @@ imageTrace	Outline	Contour
 @msg	objects can't be nested more than 32 deep	objecten kunnen niet dieper dan 32 niveaus worden genest
 @msg	the SVG's elements are nested more than {0} deep	de elementen van de SVG zijn dieper dan {0} niveaus genest
 @msg	scale must be a number from {_1} to {_2}, not {_3}	scale moet een getal van {_1} tot {_2} zijn, niet {_3}
-@msg	scale must be a number from {_1} to {_2}, not {s}	scale moet een getal van {_1} tot {_2} zijn, niet {s}
 @msg	select (or target) objects whose appearance isn't basic	selecteer (of richt je op) objecten waarvan de vormgeving niet basis is
 @msg	select a Live Paint group	selecteer een Live Paint-groep
 @msg	select a blend	selecteer een vermenging
@@ -6475,7 +6467,6 @@ imageTrace	Outline	Contour
 @msg	unknown preset `{name}` (see webExport.presets.list)	onbekende voorinstelling `{name}` (zie webExport.presets.list)
 @msg	unknown side `{other}` (left|right|top|bottom)	onbekende zijde `{other}` (left|right|top|bottom)
 @msg	unknown tool `{tool}`	onbekend gereedschap `{tool}`
-@msg	unknown tool `{t}`	onbekend gereedschap `{t}`
 @msg	unknown tool or command `{key}`	onbekend gereedschap of opdracht `{key}`
 @msg	unknown workspace (one of {_1})	onbekende werkruimte (één van {_1})
 @msg	unsupported: {0}	niet ondersteund: {0}
@@ -6483,7 +6474,6 @@ imageTrace	Outline	Contour
 @msg	width and height are at least 1 pixel	breedte en hoogte zijn minstens 1 pixel
 @msg	workspace name can't be empty	de naam van de werkruimte mag niet leeg zijn
 @msg	{C}: no effect at index {from}	{C}: geen effect bij index {from}
-@msg	{_1} failed: {e}	{_1} mislukt: {e}
 @msg	{_1} files can be opened but not written (see document.formats)	{_1}-bestanden kunnen worden geopend maar niet worden geschreven (zie document.formats)
 @msg	{_1} files are written by file.saveAsTemplate	{_1}-bestanden worden geschreven door file.saveAsTemplate
 @msg	{_1} font families available	{_1} lettertypefamilies beschikbaar
@@ -6506,14 +6496,12 @@ imageTrace	Outline	Contour
 @msg	{path} can't be found: relink it first	{path} kan niet worden gevonden: koppel het eerst opnieuw
 @msg	{path}: no file system here (pass dataBase64 to open; omit the path to get dataBase64)	{path}: hier is geen bestandssysteem (geef dataBase64 door om te openen; laat het pad weg om dataBase64 te krijgen)
 @msg	{path}: not a file	{path}: geen bestand
-@msg	{path}: {e}	{path}: {e}
 @msg	{status} ({e})	{status} ({e})
 @msg	Couldn't place {name}: {e}	Kon {name} niet plaatsen: {e}
 @msg	Couldn't paste from the clipboard: {e}	Kon niet van het klembord plakken: {e}
 @msg	Couldn't paste: the document it was pasted in was closed	Kon niet plakken: het document waarin werd geplakt, is gesloten
 @msg	Saved {path} with {_1} note(s): {first}	{path} opgeslagen met {_1} opmerking(en): {first}
 @msg	Exported {what} with {_1} note(s): {first}	{what} geëxporteerd met {_1} opmerking(en): {first}
-@msg	Exported {what}	{what} geëxporteerd
 @msg	Saved {n} files beside {path}	{n} bestanden opgeslagen naast {path}
 @msg	Saving	Bezig met opslaan
 @msg	Saving {_1}	Bezig met opslaan van {_1}
@@ -6837,7 +6825,6 @@ imageTrace	Outline	Contour
 @msg	`align` must be a string	`align` moet een string zijn
 @msg	`anchors` must be an array of [subpath, anchor] pairs	`anchors` moet een array van paren [subpath, anchor] zijn
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {k}	`anchors` moet ankerindexen bevatten (0, 1, 2…), niet {k}
-@msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors` moet ankerindexen bevatten (0, 1, 2…), niet {v}
 @msg	`answer` for this {kind} dialog must be one of: {_1}	`answer` voor dit dialoogvenster {kind} moet een van de volgende zijn: {_1}
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers` heeft meer dan {MAX_ANSWERS} antwoorden
 @msg	{MAX_WAITING} script palette events already wait; this one was not kept	er wachten al {MAX_WAITING} gebeurtenissen van scriptpaletten; deze is niet bewaard
@@ -7047,7 +7034,6 @@ imageTrace	Outline	Contour
 @msg	`values` must name hex, rgb, cmyk, lab or gray	`values` moet hex, rgb, cmyk, lab of gray noemen
 @msg	`values` names a kind twice	`values` noemt een soort twee keer
 @msg	`version` must be 0 or {_1}	`version` moet 0 of {_1} zijn
-@msg	`version` must be 0 or {newest}	`version` moet 0 of {newest} zijn
 @msg	`warichuAlign` must be one of {_1}	`warichuAlign` moet een van {_1} zijn
 @msg	`warichuLines` must be a whole number from {_1} to {_2}	`warichuLines` moet een geheel getal van {_1} tot {_2} zijn
 @msg	`weight` must be from 0.01 to 1000 pt	`weight` moet van 0,01 tot 1000 pt zijn
@@ -7115,12 +7101,8 @@ imageTrace	Outline	Contour
 @msg	`{k}` is true or false	`{k}` is true of false
 @msg	`{k}` isn't an export setting: {_1}	`{k}` is geen exportinstelling: {_1}
 @msg	`{k}` must be a byte offset	`{k}` moet een bytepositie zijn
-@msg	`{k}` must be a number	`{k}` moet een getal zijn
 @msg	`{k}` must be a number of points	`{k}` moet een aantal punten zijn
-@msg	`{k}` must be a string	`{k}` moet een string zijn
-@msg	`{k}` must be a whole number	`{k}` moet een geheel getal zijn
 @msg	`{k}` must be from {lo} to {hi} for {key}	`{k}` moet van {lo} tot {hi} zijn voor {key}
-@msg	`{k}` must be {what}, not {v}	`{k}` moet {what} zijn, niet {v}
 @msg	`{l}` isn't a global or spot colour	`{l}` is geen globale kleur of steunkleur
 @msg	`{m}` isn't a bitmap: use clipboard.importSvg, importPdf or importText	`{m}` is geen bitmap: gebruik clipboard.importSvg, importPdf of importText
 @msg	`{name}` can't be deleted	`{name}` kan niet worden verwijderd
@@ -7129,7 +7111,6 @@ imageTrace	Outline	Contour
 @msg	`{name}` can't be edited this way	`{name}` kan niet op deze manier worden bewerkt
 @msg	`{name}` can't be renamed	`{name}` kan geen andere naam krijgen
 @msg	`{name}` can't name a folder	`{name}` kan geen naam van een map zijn
-@msg	`{name}` has no art to place	`{name}` heeft geen illustratie om te plaatsen
 @msg	`{name}` has no text to place	`{name}` heeft geen tekst om te plaatsen
 @msg	`{name}` in the Word document is not UTF-8 or UTF-16 text	`{name}` in het Word-document is geen UTF-8- of UTF-16-tekst
 @msg	`{name}` in the Word document is not well-formed XML: {e}	`{name}` in het Word-document is geen welgevormde XML: {e}
@@ -7143,7 +7124,6 @@ imageTrace	Outline	Contour
 @msg	`{name}` is built in and stays	`{name}` is ingebouwd en blijft bestaan
 @msg	`{name}` takes a paint of its own kind (colour, gradient or pattern)	`{name}` accepteert een verf van zijn eigen soort (kleur, verloop of patroon)
 @msg	`{name}`: {_1}: {e}	`{name}`: {_1}: {e}
-@msg	`{n}` can't be deleted	`{n}` kan niet worden verwijderd
 @msg	`{n}` can't be merged	`{n}` kan niet worden samengevoegd
 @msg	`{n}` can't be moved	`{n}` kan niet worden verplaatst
 @msg	`{n}` is not a colour swatch	`{n}` is geen kleurstaal
@@ -7208,7 +7188,6 @@ imageTrace	Outline	Contour
 @msg	a pattern layer's colors hold something else	de kleuren van een patroonlaag bevatten iets anders
 @msg	a pattern named `{n}` exists	er bestaat al een patroon met de naam `{n}`
 @msg	a plug-in with id {_1} is already installed	er is al een plug-in met id {_1} geïnstalleerd
-@msg	a preset named `{n}` exists	er bestaat al een voorinstelling met de naam `{n}`
 @msg	a print presets file with over {_1} presets	een bestand met afdrukvoorinstellingen met meer dan {_1} voorinstellingen
 @msg	a profile is already called {n}	er heet al een profiel {n}
 @msg	a property descriptor cannot have both a value or writable and a get or set	een eigenschapsdescriptor kan niet zowel value of writable als get of set hebben
@@ -7222,14 +7201,12 @@ imageTrace	Outline	Contour
 @msg	a string holds an escape sequence JSON does not have	een string bevat een escapereeks die JSON niet kent
 @msg	a string is not closed	een string is niet afgesloten
 @msg	a style named `{name}` already exists	er bestaat al een stijl met de naam `{name}`
-@msg	a style named `{to}` already exists	er bestaat al een stijl met de naam `{to}`
 @msg	a swatch needs a colour, gradient or pattern	een staal heeft een kleur, verloop of patroon nodig
 @msg	a symbol named `{n}` already exists	er bestaat al een symbool met de naam `{n}`
 @msg	a theme has 1 to {THEME_SIZE} colours	een thema heeft 1 tot {THEME_SIZE} kleuren
 @msg	a theme is already called {name} (replace: "{name}" overwrites it)	er heet al een thema {name} (replace: "{name}" overschrijft het)
 @msg	a toolbar name has at most {MAX_NAME} characters	de naam van een werkbalk heeft maximaal {MAX_NAME} tekens
 @msg	a view named `{_1}` exists	er bestaat al een weergave met de naam `{_1}`
-@msg	a view named `{name}` exists	er bestaat al een weergave met de naam `{name}`
 @msg	a workspace keeps at most {MAX} toolbars	een werkruimte bewaart maximaal {MAX} werkbalken
 @msg	a {_1} series can't go in a {_2} graph	een reeks van het type {_1} kan niet in een grafiek van het type {_2} staan
 @msg	aiVersion {v}: "pdf" (PDF-compatible, the default) or "7" (legacy .ai, version 7)	aiVersion {v}: "pdf" (PDF-compatibel, de standaard) of "7" (oude .ai, versie 7)
@@ -7254,7 +7231,6 @@ imageTrace	Outline	Contour
 @msg	an image is too large for DXF and was left out	een afbeelding is te groot voor DXF en is weggelaten
 @msg	an image of {_1} MB, at most {_2} MB	een afbeelding van {_1} MB, maximaal {_2} MB
 @msg	an image of {declared_w} × {declared_h} pixels is too large to draw	een afbeelding van {declared_w} × {declared_h} pixels is te groot om te tekenen
-@msg	an image of {width} × {height} pixels is too large to draw	een afbeelding van {width} × {height} pixels is te groot om te tekenen
 @msg	an image of {w} × {h} pixels is too large to convert (at most {_1} pixels)	een afbeelding van {w} × {h} pixels is te groot om te converteren (maximaal {_1} pixels)
 @msg	an index must be a whole number	een index moet een geheel getal zijn
 @msg	an inline graphic has no glyphs	een inline afbeelding heeft geen glyphs
@@ -7303,13 +7279,11 @@ imageTrace	Outline	Contour
 @msg	automation path rejected: the folder's name isn't valid text	automatiseringspad geweigerd: de naam van de map is geen geldige tekst
 @msg	automation path rejected: {_1} isn't valid text	automatiseringspad geweigerd: {_1} is geen geldige tekst
 @msg	automation path rejected: {why}: {path}	automatiseringspad geweigerd: {why}: {path}
-@msg	axis must be "vertical", "horizontal" or an angle in degrees, not `{given}`	axis moet "vertical", "horizontal" of een hoek in graden zijn, niet `{given}`
 @msg	backgroundContents must be transparent or white	backgroundContents moet transparent of white zijn
 @msg	bad AES key	ongeldige AES-sleutel
 @msg	bad `runs`: {e}	ongeldige `runs`: {e}
 @msg	bad arrowScale	ongeldige arrowScale
 @msg	bad base64	ongeldige base64
-@msg	bad color {c}	ongeldige kleur {c}
 @msg	bad colour	ongeldige kleur
 @msg	bad colour in `colors`	ongeldige kleur in `colors`
 @msg	bad colour {v}	ongeldige kleur {v}
@@ -7345,7 +7319,6 @@ imageTrace	Outline	Contour
 @msg	can't encrypt the PDF: {why}	kan de PDF niet versleutelen: {why}
 @msg	can't linearise the PDF: {why}	kan de PDF niet lineariseren: {why}
 @msg	can't open `{_1}`: {_2}	kan `{_1}` niet openen: {_2}
-@msg	can't open `{_1}`: {e}	kan `{_1}` niet openen: {e}
 @msg	can't open `{name}`: not a format VectorCraft reads (see document.formats)	kan `{name}` niet openen: geen indeling die VectorCraft leest (zie document.formats)
 @msg	can't place `{name}`: not a format VectorCraft reads (see document.formats)	kan `{name}` niet plaatsen: geen indeling die VectorCraft leest (zie document.formats)
 @msg	can't read back the written PDF: {e}	kan de geschreven PDF niet teruglezen: {e}
@@ -7418,7 +7391,6 @@ imageTrace	Outline	Contour
 @msg	data set `{name}` is declared twice	gegevensset `{name}` is twee keer gedeclareerd
 @msg	data takes at most {MAX_DATA} keys at once	data accepteert maximaal {MAX_DATA} sleutels tegelijk
 @msg	dataset `{name}` already exists	gegevensset `{name}` bestaat al
-@msg	dataset `{to}` already exists	gegevensset `{to}` bestaat al
 @msg	date `{d}`: YYYY-MM-DD	datum `{d}`: YYYY-MM-DD
 @msg	decoded data is too large	de gedecodeerde gegevens zijn te groot
 @msg	define a variable first	definieer eerst een variabele
@@ -7472,9 +7444,7 @@ imageTrace	Outline	Contour
 @msg	flipProfile must be along|across, got {o}	flipProfile moet along|across zijn, kreeg {o}
 @msg	folders `{f}`: none, rows, format, item or itemFormat	folders `{f}`: none, rows, format, item of itemFormat
 @msg	folders deeper than {MAX_BATCH_DEPTH} levels	mappen dieper dan {MAX_BATCH_DEPTH} niveaus
-@msg	folders deeper than {MAX_DEPTH} levels	mappen dieper dan {MAX_DEPTH} niveaus
 @msg	font family `{family}` is not available	lettertypefamilie `{family}` is niet beschikbaar
-@msg	font family `{tf}` is not available	lettertypefamilie `{tf}` is niet beschikbaar
 @msg	format `{f}`: pdf or postscript	format `{f}`: pdf of postscript
 @msg	format `{f}`: text or json	format `{f}`: text of json
 @msg	format is `{format}`	de indeling is `{format}`
@@ -7591,7 +7561,6 @@ imageTrace	Outline	Contour
 @msg	invalid colour {c}	ongeldige kleur {c}
 @msg	invalid delta	ongeldige delta
 @msg	invalid group	ongeldige groep
-@msg	invalid object id {v}: expected a non-negative integer	ongeldige object-id {v}: verwacht een niet-negatief geheel getal
 @msg	invalid point	ongeldig punt
 @msg	invalid regular expression flag '{_1}'	ongeldige vlag '{_1}' voor reguliere expressie
 @msg	invalid regular expression: {m}	ongeldige reguliere expressie: {m}
@@ -7688,8 +7657,6 @@ imageTrace	Outline	Contour
 @msg	missing `type`	`type` ontbreekt
 @msg	missing `value`	`value` ontbreekt
 @msg	missing `word`	`word` ontbreekt
-@msg	missing `{key}`	`{key}` ontbreekt
-@msg	missing `{k}`	`{k}` ontbreekt
 @msg	missing anchor	anker ontbreekt
 @msg	missing anchors	ankers ontbreken
 @msg	missing anchors [[subpath, anchor]…]	anchors [[subpath, anchor]…] ontbreekt
@@ -7762,27 +7729,19 @@ imageTrace	Outline	Contour
 @msg	no appearance item {index}	geen vormgevingsitem {index}
 @msg	no arrowheads file here	hier is geen bestand met pijlpunten
 @msg	no artboard {_1}	geen tekengebied {_1}
-@msg	no artboard {artboard} (0-based; the document has {_1})	geen tekengebied {artboard} (begint bij 0; het document heeft er {_1})
 @msg	no asset {id}	geen asset {id}
 @msg	no asset {id} (see assets.list)	geen asset {id} (zie assets.list)
 @msg	no assets to export	geen assets om te exporteren
 @msg	no assets yet: collect art for export first (assets.add)	nog geen assets: verzamel eerst illustraties voor export (assets.add)
-@msg	no brush named `{n}`	geen penseel met de naam `{n}`
 @msg	no character at byte {start}	geen teken op byte {start}
 @msg	no character has code {code}	geen teken heeft code {code}
 @msg	no colour	geen kleur
-@msg	no colour group `{group}`	geen kleurgroep `{group}`
-@msg	no colour group `{name}`	geen kleurgroep `{name}`
 @msg	no custom arrowhead {name} (see stroke.arrowheads.list)	geen aangepaste pijlpunt {name} (zie stroke.arrowheads.list)
 @msg	no data sets	geen gegevenssets
 @msg	no dataset named `{from}`	geen gegevensset met de naam `{from}`
-@msg	no dataset named `{name}`	geen gegevensset met de naam `{name}`
 @msg	no datasets	geen gegevenssets
 @msg	no design named `{name}`	geen ontwerp met de naam `{name}`
-@msg	no design named `{n}`	geen ontwerp met de naam `{n}`
-@msg	no design named `{old}`	geen ontwerp met de naam `{old}`
 @msg	no encoder for {_1} yet	nog geen encoder voor {_1}
-@msg	no export preset `{name}` (see document.exportPresets.list)	geen exportvoorinstelling `{name}` (zie document.exportPresets.list)
 @msg	no file to open	geen bestand om te openen
 @msg	no folder: pass `path` or set Preferences › Plug-ins & Scratch Disks › Additional Plug-ins Folder	geen map: geef `path` op of stel Voorkeuren › Plug-ins & Scratchschijven › Extra map met plug-ins in
 @msg	no fonts to look for: they are all available	geen lettertypen om te zoeken: ze zijn allemaal beschikbaar
@@ -7796,26 +7755,21 @@ imageTrace	Outline	Contour
 @msg	no images in the folder	geen afbeeldingen in de map
 @msg	no instructions	geen instructies
 @msg	no item at index {_1}	geen item op index {_1}
-@msg	no item at index {from}	geen item op index {from}
 @msg	no item at one of the indices {idx}	geen item op een van de indexen {idx}
 @msg	no layer	geen laag
 @msg	no layer to rename	geen laag om te hernoemen
 @msg	no layer {id} (see layer.list)	geen laag {id} (zie layer.list)
 @msg	no layers to export	geen lagen om te exporteren
-@msg	no library `{key}`	geen bibliotheek `{key}`
 @msg	no metafile format	geen metafile-indeling
 @msg	no object {_1}	geen object {_1}
 @msg	no objects	geen objecten
 @msg	no parent layer	geen bovenliggende laag
 @msg	no perspective grid preset named `{b}` (see perspective.presets.list)	geen voorinstelling voor het perspectiefraster met de naam `{b}` (zie perspective.presets.list)
-@msg	no perspective grid preset named `{n}`	geen voorinstelling voor het perspectiefraster met de naam `{n}`
 @msg	no point selected (give `index`)	geen punt geselecteerd (geef `index`)
 @msg	no preset called `{from}` (see file.newPresets)	geen voorinstelling met de naam `{from}` (zie file.newPresets)
-@msg	no preset called `{name}` (see file.newPresets)	geen voorinstelling met de naam `{name}` (zie file.newPresets)
 @msg	no preset named `{n}`	geen voorinstelling met de naam `{n}`
 @msg	no print preset named `{b}` (see print.presets.list)	geen afdrukvoorinstelling met de naam `{b}` (zie print.presets.list)
 @msg	no print preset named `{name}` (presets: {_1})	geen afdrukvoorinstelling met de naam `{name}` (voorinstellingen: {_1})
-@msg	no print preset named `{n}`	geen afdrukvoorinstelling met de naam `{n}`
 @msg	no profile named `{name}`	geen profiel met de naam `{name}`
 @msg	no random numbers ({e})	geen willekeurige getallen ({e})
 @msg	no readable files in the folder	geen leesbare bestanden in de map
@@ -7845,26 +7799,18 @@ imageTrace	Outline	Contour
 @msg	no such objects	deze objecten bestaan niet
 @msg	no such path anchor, or the path would reach past the canvas	dit padanker bestaat niet, of het pad zou voorbij het canvas reiken
 @msg	no such rows	deze rijen bestaan niet
-@msg	no swatch `{keep}`	geen staal `{keep}`
-@msg	no swatch `{n}`	geen staal `{n}`
 @msg	no swatch `{n}` (swatches and colour groups move separately)	geen staal `{n}` (stalen en kleurgroepen worden apart verplaatst)
-@msg	no swatch library `{key}` (see swatch.library.list)	geen stalenbibliotheek `{key}` (zie swatch.library.list)
 @msg	no swatch library `{key}` (see swatch.library.list; "document": the document's swatches)	geen stalenbibliotheek `{key}` (zie swatch.library.list; "document": de stalen van het document)
 @msg	no swatch library `{key}` (see swatch.library.list; "{DOCUMENT_SWATCHES}": the document's swatches)	geen stalenbibliotheek `{key}` (zie swatch.library.list; "{DOCUMENT_SWATCHES}": de stalen van het document)
 @msg	no swatch named `{n}`	geen staal met de naam `{n}`
 @msg	no swatch or colour group `{n}`	geen staal of kleurgroep `{n}`
 @msg	no swatch or colour group `{n}` in `{_1}`	geen staal of kleurgroep `{n}` in `{_1}`
 @msg	no symbol named `{_1}`	geen symbool met de naam `{_1}`
-@msg	no symbol named `{name}`	geen symbool met de naam `{name}`
 @msg	no text objects selected	geen tekstobjecten geselecteerd
 @msg	no toolbar named `{_1}`	geen werkbalk met de naam `{_1}`
-@msg	no toolbar named `{name}`	geen werkbalk met de naam `{name}`
 @msg	no tracing preset `{preset}` (see imageTrace.presets)	geen traceervoorinstelling `{preset}` (zie imageTrace.presets)
 @msg	no user library folder here (save with a path, or without one to get the data)	hier is geen map voor gebruikersbibliotheken (sla op met een pad, of zonder pad om de gegevens te krijgen)
 @msg	no variable named `{from}`	geen variabele met de naam `{from}`
-@msg	no variable named `{name}`	geen variabele met de naam `{name}`
-@msg	no variable named `{var}`	geen variabele met de naam `{var}`
-@msg	no variable named `{v}`	geen variabele met de naam `{v}`
 @msg	no view named `{name}`	geen weergave met de naam `{name}`
 @msg	node {_1} already has the text variable `{_2}`	knooppunt {_1} heeft de tekstvariabele `{_2}` al
 @msg	node {_1} is not a graph	knooppunt {_1} is geen grafiek
@@ -7927,7 +7873,6 @@ imageTrace	Outline	Contour
 @msg	object {_1}: a hollow Extrude & Bevel has no caps: turn on Cap to map a graphic	object {_1}: een holle Extruderen en afschuinen heeft geen kappen: schakel Kap in om een afbeelding toe te wijzen
 @msg	object {_1}: with a depth of 0 the object has one face: map its graphics onto the front	object {_1}: met een diepte van 0 heeft het object één vlak: wijs de afbeeldingen ervan toe aan de voorkant
 @msg	object {_1}: {_2}	object {_1}: {_2}
-@msg	object {_1}: {e}	object {_1}: {e}
 @msg	object {_1}: {name} at index {index} has no lighting presets; set its lights with effect.setParams	object {_1}: {name} op index {index} heeft geen belichtingsvoorinstellingen; stel de lichten ervan in met effect.setParams
 @msg	object {id} has anchors 0–{_1} for `corners`, not {past}	object {id} heeft de ankers 0–{_1} voor `corners`, niet {past}
 @msg	object {id} has {n} anchors, so no anchor {past}	object {id} heeft {n} ankers, dus geen anker {past}
@@ -7974,7 +7919,6 @@ imageTrace	Outline	Contour
 @msg	page thumbnail: {e}	paginaminiatuur: {e}
 @msg	page {page} of the PDF has no objects	pagina {page} van de PDF heeft geen objecten
 @msg	page {page}: `{file}` has {n} {artboards}	pagina {page}: `{file}` heeft {n} {artboards}
-@msg	page {page}: `{name}` has {n} {pages}	pagina {page}: `{name}` heeft {n} {pages}
 @msg	pages must be a range such as "2-3" or a page number, not {v}	pages moet een bereik zoals "2-3" of een paginanummer zijn, niet {v}
 @msg	pages: {e}	pagina’s: {e}
 @msg	panel position must be finite	de paneelpositie moet eindig zijn
@@ -8218,7 +8162,6 @@ imageTrace	Outline	Contour
 @msg	the document already has an SVG filter named {name}	het document heeft al een SVG-filter met de naam {name}
 @msg	the document has another SVG filter named {name}: use svgFilter.apply, or svgFilter.define with `replace` to edit it	het document heeft een ander SVG-filter met de naam {name}: gebruik svgFilter.apply, of svgFilter.define met `replace` om het te bewerken
 @msg	the document has no SVG filter named {name}	het document heeft geen SVG-filter met de naam {name}
-@msg	the document has no SVG filter named {r}	het document heeft geen SVG-filter met de naam {r}
 @msg	the document has no color swatches	het document heeft geen kleurstalen
 @msg	the document's swatches hold {_1} colors; the document reduction takes at most 255	de stalen van het document bevatten {_1} kleuren; de documentreductie accepteert er maximaal 255
 @msg	the editing data's hash has no place	de hash van de bewerkingsgegevens heeft geen plaats
@@ -8253,13 +8196,11 @@ imageTrace	Outline	Contour
 @msg	the image's pixels can't be read: {e}	de pixels van de afbeelding kunnen niet worden gelezen: {e}
 @msg	the image's transparency doesn't fit it	de transparantie van de afbeelding past er niet bij
 @msg	the job would print more than {MAX_PAGES} pages	de taak zou meer dan {MAX_PAGES} pagina’s afdrukken
-@msg	the job would print more than {_1} pages	de taak zou meer dan {_1} pagina’s afdrukken
 @msg	the layers hold no art to mask	de lagen bevatten geen illustratie om te maskeren
 @msg	the layout moved	de indeling is verplaatst
 @msg	the library has a group `{name}` already	de bibliotheek heeft al een groep `{name}`
 @msg	the library has no group `{name}`	de bibliotheek heeft geen groep `{name}`
 @msg	the library has no item `{item}`	de bibliotheek heeft geen item `{item}`
-@msg	the library has no item `{other}`	de bibliotheek heeft geen item `{other}`
 @msg	the library holds {MAX_GROUPS} groups already	de bibliotheek bevat al {MAX_GROUPS} groepen
 @msg	the library holds {MAX_ITEMS} items of this kind already	de bibliotheek bevat al {MAX_ITEMS} items van dit soort
 @msg	the library's file is outside the read roots	het bestand van de bibliotheek staat buiten de leesroots
@@ -8345,9 +8286,7 @@ imageTrace	Outline	Contour
 @msg	the {_1} plate lies outside the file	de plaat {_1} ligt buiten het bestand
 @msg	there are no colour swatches to draw	er zijn geen kleurstalen om te tekenen
 @msg	there is already a design named `{name}`	er is al een ontwerp met de naam `{name}`
-@msg	there is already a design named `{to}`	er is al een ontwerp met de naam `{to}`
 @msg	there is already a toolbar named `{name}`	er is al een werkbalk met de naam `{name}`
-@msg	there is already a toolbar named `{to}`	er is al een werkbalk met de naam `{to}`
 @msg	there is no banner to mark	er is geen banner om te markeren
 @msg	there is no library: create one first	er is geen bibliotheek: maak er eerst een
 @msg	these paths are too degenerate for Shaper	deze paden zijn te gedegenereerd voor Shaper
@@ -8400,7 +8339,6 @@ imageTrace	Outline	Contour
 @msg	unknown arrowhead {v}	onbekende pijlpunt {v}
 @msg	unknown artboardLayout key `{k}` (layout, columns, spacing, rightToLeft)	onbekende sleutel `{k}` van artboardLayout (layout, columns, spacing, rightToLeft)
 @msg	unknown attribute `{attribute}`	onbekend kenmerk `{attribute}`
-@msg	unknown attribute `{k}`	onbekend kenmerk `{k}`
 @msg	unknown axis `{other}` (vertical|horizontal|free)	onbekende as `{other}` (vertical|horizontal|free)
 @msg	unknown blend mode `{b}`	onbekende vermengingsmodus `{b}`
 @msg	unknown blend mode {b}	onbekende vermengingsmodus {b}
@@ -8410,7 +8348,6 @@ imageTrace	Outline	Contour
 @msg	unknown character `{c}`	onbekend teken `{c}`
 @msg	unknown character style number field	onbekend getalveld van een tekenstijl
 @msg	unknown dither `{d}` (diffusion, pattern, noise or none)	onbekende dither `{d}` (diffusion, pattern, noise of none)
-@msg	unknown effect `{e}`	onbekend effect `{e}`
 @msg	unknown end {e}	onbekend uiteinde {e}
 @msg	unknown flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution or a saved one: see flattener.presets.list)	onbekende flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution of een opgeslagen voorinstelling: zie flattener.presets.list)
 @msg	unknown format `{f}` (vcswatches, gpl, ase or css)	onbekende indeling `{f}` (vcswatches, gpl, ase of css)
@@ -8418,13 +8355,10 @@ imageTrace	Outline	Contour
 @msg	unknown graph type `{t}`	onbekend grafiektype `{t}`
 @msg	unknown grid colours `{name}` (one of {_1})	onbekende rasterkleuren `{name}` (een van {_1})
 @msg	unknown gridType `{t}`	onbekende gridType `{t}`
-@msg	unknown highlight `{v}`	onbekende markering `{v}`
 @msg	unknown intent `{i}`	onbekende intentie `{i}`
 @msg	unknown issue kind {id}	onbekend soort probleem {id}
-@msg	unknown issue kind {v}	onbekend soort probleem {v}
 @msg	unknown knockout state {k}	onbekende knockoutstatus {k}
 @msg	unknown language `{language}` (one of {_1})	onbekende taal `{language}` (een van {_1})
-@msg	unknown language `{l}` (one of {_1})	onbekende taal `{l}` (een van {_1})
 @msg	unknown method `{m}` ({_1})	onbekende methode `{m}` ({_1})
 @msg	unknown mode `{other}` (gray, rgb, hsb, lab, cmyk or web)	onbekende modus `{other}` (gray, rgb, hsb, lab, cmyk of web)
 @msg	unknown mode `{other}` (mono|cmyk)	onbekende modus `{other}` (mono|cmyk)
@@ -8436,15 +8370,12 @@ imageTrace	Outline	Contour
 @msg	unknown model `{other}` (keep, new or document)	onbekend model `{other}` (keep, new of document)
 @msg	unknown op {o}	onbekende op {o}
 @msg	unknown order `{o}`: toggle, front, forward, backward or back	onbekende volgorde `{o}`: toggle, front, forward, backward of back
-@msg	unknown overprints `{v}` (preserve, simulate or discard)	onbekende overprints `{v}` (preserve, simulate of discard)
 @msg	unknown panel	onbekend paneel
-@msg	unknown panel `{panel}`	onbekend paneel `{panel}`
 @msg	unknown parameter `{key}`	onbekende parameter `{key}`
 @msg	unknown pieLegend `{v}` (none, standard or wedges)	onbekende pieLegend `{v}` (none, standard of wedges)
 @msg	unknown piePosition `{v}` (even, ratio or stacked)	onbekende piePosition `{v}` (even, ratio of stacked)
 @msg	unknown pieSort `{v}` (none, all or first)	onbekende pieSort `{v}` (none, all of first)
 @msg	unknown plate `{n}`	onbekende plaat `{n}`
-@msg	unknown preference `{k}`	onbekende voorkeur `{k}`
 @msg	unknown profile {id} (see stroke.widthProfile.list)	onbekend profiel {id} (zie stroke.widthProfile.list)
 @msg	unknown proof target `{t}`	onbekend proefdoel `{t}`
 @msg	unknown quotes key `{k}` (double, single)	onbekende sleutel `{k}` van quotes (double, single)
@@ -8474,7 +8405,6 @@ imageTrace	Outline	Contour
 @msg	value for `{var}` must match its variable kind	de waarde voor `{var}` moet bij het soort variabele passen
 @msg	variable `{_1}` is already defined	variabele `{_1}` is al gedefinieerd
 @msg	variable `{name}` has no `trait`	variabele `{name}` heeft geen `trait`
-@msg	variable `{name}` is already defined	variabele `{name}` is al gedefinieerd
 @msg	variable `{name}` is declared twice	variabele `{name}` is twee keer gedeclareerd
 @msg	variable `{to}` already exists	variabele `{to}` bestaat al
 @msg	view is required	view is vereist
@@ -8493,11 +8423,9 @@ imageTrace	Outline	Contour
 @msg	xpath needs the expression as a string	xpath heeft de expressie als string nodig
 @msg	zone needs an anchor: dock beside a panel with anchor, or in a new dock column with side (Start or End)	zone heeft een anker nodig: dock naast een paneel met anchor, of in een nieuwe dockkolom met side (Start of End)
 @msg	zoom must be positive	zoom moet positief zijn
-@msg	{C}: no effect at index {list}	{C}: geen effect op index {list}
 @msg	{DEFAULT_PRESET} is protected and stays	{DEFAULT_PRESET} is beveiligd en blijft bestaan
 @msg	{DEFAULT_PRESET} is protected: save the settings under another name	{DEFAULT_PRESET} is beveiligd: sla de instellingen onder een andere naam op
 @msg	{GRANT_NOT_REMOVED}, and its settings and cache can't be moved back from {_1} to {_2}: {e}	{GRANT_NOT_REMOVED}, en de instellingen en cache ervan kunnen niet van {_1} naar {_2} worden teruggezet: {e}
-@msg	{LABEL} produced an empty result	{LABEL} heeft een leeg resultaat opgeleverd
 @msg	{_1} MB of document, at most {_2} MB	{_1} MB aan document, maximaal {_2} MB
 @msg	{_1} MB of images, at most {_2} MB	{_1} MB aan afbeeldingen, maximaal {_2} MB
 @msg	{_1} bytes of RGBA data for a {width} × {height} image	{_1} bytes aan RGBA-gegevens voor een afbeelding van {width} × {height}
@@ -8522,22 +8450,17 @@ imageTrace	Outline	Contour
 @msg	{_1}: not a folder of its own	{_1}: geen eigen map
 @msg	{_1}: not a plain file	{_1}: geen gewoon bestand
 @msg	{_1}: {_2} and {_3} are in the way	{_1}: {_2} en {_3} staan in de weg
-@msg	{code}: {0}	{code}: {0}
-@msg	{dest}: {e}	{dest}: {e}
-@msg	{dir}: {e}	{dir}: {e}
 @msg	{doc} has no folder	{doc} heeft geen map
 @msg	{file} isn't linked	{file} is niet gekoppeld
 @msg	{file} names more than one linked JavaScript file	{file} noemt meer dan één gekoppeld JavaScript-bestand
 @msg	{folder} is not a package folder	{folder} is geen pakketmap
 @msg	{folder}: more than {max} files and folders	{folder}: meer dan {max} bestanden en mappen
-@msg	{folder}: {e}	{folder}: {e}
 @msg	{g} is not a Live Paint group	{g} is geen Live Paint-groep
 @msg	{id} is not a slice	{id} is geen slice
 @msg	{key} must be 0–{MAX_ADD_AROUND} pt	{key} moet 0–{MAX_ADD_AROUND} pt zijn
 @msg	{key} must be [x,y]	{key} moet [x,y] zijn
 @msg	{key} must be a percentage {min}..100	{key} moet een percentage {min}..100 zijn
 @msg	{key} must be a positive number, not {n}	{key} moet een positief getal zijn, niet {n}
-@msg	{key} must be a positive number, not {v}	{key} moet een positief getal zijn, niet {v}
 @msg	{key} must be one of {_1}	{key} moet een van {_1} zijn
 @msg	{key} must be {_1}, got {s}	{key} moet {_1} zijn, kreeg {s}
 @msg	{key} must name a floating panel	{key} moet een zwevend paneel noemen
@@ -8550,7 +8473,6 @@ imageTrace	Outline	Contour
 @msg	{k} is too long (at most {MAX_TEXT} characters)	{k} is te lang (maximaal {MAX_TEXT} tekens)
 @msg	{k} must be > 0	{k} moet > 0 zijn
 @msg	{k} must be a number (pt) or a length such as "210 mm"	{k} moet een getal (pt) of een lengte zoals "210 mm" zijn
-@msg	{k} must be a number from {min} to {max}	{k} moet een getal van {min} tot {max} zijn
 @msg	{k} must be a number or "auto"	{k} moet een getal of "auto" zijn
 @msg	{k} must be a string	{k} moet een string zijn
 @msg	{k} must be text	{k} moet tekst zijn
@@ -8566,10 +8488,8 @@ imageTrace	Outline	Contour
 @msg	{label} must be a number from 1 to 10000	{label} moet een getal van 1 tot 10000 zijn
 @msg	{name} `{s}`: {ids}	{name} `{s}`: {ids}
 @msg	{name} is built in and can't be deleted	{name} is ingebouwd en kan niet worden verwijderd
-@msg	{name} must be a number	{name} moet een getal zijn
 @msg	{name}: CRC or size mismatch	{name}: CRC of grootte komt niet overeen
 @msg	{name}: only this Affinity file's embedded preview could be read; use File › Open to see it with its warning, or export SVG or PDF from Affinity before placing	{name}: alleen de ingesloten voorvertoning van dit Affinity-bestand kon worden gelezen; gebruik Bestand › Openen om die met de bijbehorende waarschuwing te bekijken, of exporteer SVG of PDF vanuit Affinity voordat je plaatst
-@msg	{name}: {e}	{name}: {e}
 @msg	{native}; its embedded preview can't be read either ({e})	{native}; de ingesloten voorvertoning ervan kan ook niet worden gelezen ({e})
 @msg	{path}: copy takes a DCS file only when its plates are inside it; relink to it where its plate files are	{path}: copy accepteert een DCS-bestand alleen wanneer de platen erin zitten; koppel het opnieuw op de plek waar de plaatbestanden staan
 @msg	{path}: larger than {_1} MB	{path}: groter dan {_1} MB
@@ -8988,7 +8908,6 @@ mark-style	Japanese	Japans
 @msg	its 3D effect builds no solid	het 3D-effect ervan maakt geen massief object
 @msg	bevel must be none or one of {_1}, or custom with {BEVEL_PROFILE}	bevel moet none, een van {_1} of custom met {BEVEL_PROFILE} zijn
 @msg	bevel custom needs {BEVEL_PROFILE}, the bevel's points	bevel custom heeft {BEVEL_PROFILE} nodig, de punten van de afschuining
-@msg	{BEVEL_NAME} must be a string	{BEVEL_NAME} moet een tekenreeks zijn
 @msg	{BEVEL_PROFILE} must be 2 to {most} [x, y] points, each share between 0 and 1, from [0, 0] (the cap's edge) to [1, 1] (the side wall)	{BEVEL_PROFILE} moet 2 tot {most} punten [x, y] bevatten, elk aandeel tussen 0 en 1, van [0, 0] (de rand van de bovenkant) tot [1, 1] (de zijwand)
 @msg	{_1} can't build solids from this art: its symbol instances, blends and clipping groups hold too many objects	{_1} kan van deze illustratie geen massieve objecten maken: de symboolinstanties, vermengingen en knipgroepen ervan bevatten te veel objecten
 @msg	{label} can't build a solid from the instance of symbol "{symbol}": the symbol's art isn't available	{label} kan geen massief object maken van de instantie van symbool "{symbol}": de illustratie van het symbool is niet beschikbaar
@@ -9008,13 +8927,11 @@ mark-style	Japanese	Japans
 @msg	light behind must be true or false	behind van een licht moet true of false zijn
 @msg	shadow must be true or false	shadow moet true of false zijn
 @msg	shadowPosition must be behind or below	shadowPosition moet behind of below zijn
-@msg	{key} must be a number from {min} to {max}	{key} moet een getal van {min} tot {max} zijn
 @msg	each of `{GRAPHICS}` must be an object	elk item van `{GRAPHICS}` moet een object zijn
 @msg	`{GRAPHICS}` entries take symbol, face, x, y, scale and rotation, not `{k}`	items van `{GRAPHICS}` nemen symbol, face, x, y, scale en rotation aan, niet `{k}`
 @msg	each of `{GRAPHICS}` needs `symbol`, the name of a symbol	elk item van `{GRAPHICS}` heeft `symbol` nodig, de naam van een symbool
 @msg	`{GRAPHICS}` face must be front, back or side	face in `{GRAPHICS}` moet front, back of side zijn
 @msg	`{GRAPHICS}` {key} must be a number from {lo} to {hi}	{key} in `{GRAPHICS}` moet een getal van {lo} tot {hi} zijn
-@msg	`{GRAPHICS}` must be an array	`{GRAPHICS}` moet een array zijn
 @msg	Graphics map onto planar faces: use the Extrude or Plane object type	Illustraties worden op platte vlakken geplaatst: gebruik het objecttype Extruderen of Vlak
 @msg	Graphics map onto the Plane, Extrude, Revolve and Inflate object types	Illustraties worden op de objecttypen Vlak, Extruderen, Draaien en Opblazen geplaatst
 @msg	Revolve maps graphics onto its side: map them onto the front	Draaien plaatst illustraties op de zijkant: plaats ze op de voorkant
@@ -9051,7 +8968,6 @@ mark-style	Japanese	Japans
 @msg	raster effects on object {object}: requested {requested} ppi, achieved {achieved} ppi due to the 64 million pixel cap	rastereffecten op object {object}: {requested} ppi gevraagd, {achieved} ppi bereikt vanwege de limiet van 64 miljoen pixels
 @msg	unknown parameter `{key}`; the command takes: {keys}	onbekende parameter `{key}`; de opdracht accepteert: {keys}
 	Load EPS into Clipboard	EPS in het klembord laden
-@msg	an image of {w} × {h} pixels is too large to draw	een afbeelding van {w} × {h} pixels is te groot om te tekenen
 @msg	an image of {w} × {h} pixels is shown at reduced size	een afbeelding van {w} × {h} pixels wordt verkleind weergegeven
 	Fill and Stroke Controls	Besturingselementen voor vulling en lijn
 	Coloring Controls	Besturingselementen voor kleuren
@@ -9447,7 +9363,6 @@ swatch	Bright Violet	Felviolet
 @msg	{_1} cannot be used on Windows	{_1} kan niet worden gebruikt in Windows
 @msg	more than one action is named “{_1}”	meer dan één actie heet „{_1}”
 @msg	the action “{_1}” sets the folder preference {_2}; delete that step to save the set	de actie „{_1}” stelt de mapvoorkeur {_2} in; verwijder die stap om de set op te slaan
-@msg	no symbol named `{n}`	geen symbool met de naam `{n}`
 	Remove Color Profile…	Kleurprofiel verwijderen…
 	Color wheel	Kleurenwiel
 	First Artboard	Eerste tekenbord
@@ -9649,7 +9564,6 @@ variable-list-middle	{0}, {1}	{0}, {1}
 variable-list-end	{0}, {1}	{0} en {1}
 @msg	a new document won't read these variables back with their kind: {names}	een nieuw document leest deze variabelen niet terug met hun soort: {names}
 @msg	a new document refuses this file because of these variables: {names}	een nieuw document weigert dit bestand vanwege deze variabelen: {names}
-@msg	the header `{header}` for `{name}` would read back as the variable `{other}`: rename one of them	de kop `{header}` voor `{name}` zou worden gelezen als de variabele `{other}`: wijzig de naam van een van beide
 @msg	x and y must be finite	x en y moeten eindig zijn
 @msg	Persistent libraries not found: {files}	Permanente bibliotheken niet gevonden: {files}
 @msg	`{given}` isn't a library panel (see window.swatchLibrary)	`{given}` is geen bibliotheekpaneel (zie window.swatchLibrary)
@@ -10432,7 +10346,6 @@ anchor	Points:	Punten:
 @msg	the shape's numbers are out of range	de waarden van de vorm liggen buiten het bereik
 @msg	`kind` must be one of: rectangle, ellipse, polygon, star, ring, arrow, cross, heart, gear, bubble	`kind` moet een van deze zijn: rectangle, ellipse, polygon, star, ring, arrow, cross, heart, gear, bubble
 @msg	`count` must be a whole number from 3 to 1000	`count` moet een geheel getal van 3 tot 1000 zijn
-@msg	`{key}` must be from {lo} to {hi}	`{key}` moet tussen {lo} en {hi} liggen
 # Smart Pen add-on (Object › Plug-ins › Smart Pen): its tool, panel, commands and messages.
 	Smart Pen	Slimme pen
 	Smart Pen Tool	Slimme pen-gereedschap
@@ -10454,7 +10367,6 @@ anchor	Points:	Punten:
 @msg	`t` must be from 0 to 1	`t` moet tussen 0 en 1 liggen
 @msg	`segment` must be "straight" or "curved"	`segment` moet "straight" of "curved" zijn
 @msg	`mode` must be "free", "keepAngles" or "symmetric"	`mode` moet "free", "keepAngles" of "symmetric" zijn
-@msg	`{key}` must be [x, y]	`{key}` moet [x, y] zijn
 
 # Unit Converter add-on (Object › Plug-ins › Unit Converter): its panel.
 	Unit Converter	Eenhedenomrekenaar
@@ -10920,7 +10832,6 @@ breakText	Glyphs	Glyphs
 	Align to Pixel Grid	Uitlijnen op pixelraster
 	Align New Objects to Pixel Grid	Nieuwe objecten uitlijnen op pixelraster
 	Not Aligned to Pixel Grid	Niet uitgelijnd op pixelraster
-@msg	side is left or right, not `{s}`	side is left of right, niet `{s}`
 	Edit Custom Dictionary	Aangepast woordenboek bewerken
 	Entry:	Item:
 # Script Console
@@ -11075,7 +10986,6 @@ breakText	Glyphs	Glyphs
 @msg	color book version {version} isn't supported (only 1)	kleurenboekversie {version} wordt niet ondersteund (alleen 1)
 @msg	color books in color space {other} aren't supported (only RGB, CMYK and Lab)	kleurenboeken in kleurruimte {other} worden niet ondersteund (alleen RGB, CMYK en Lab)
 @msg	file name too long to zip: {_1}	bestandsnaam te lang om te zippen: {_1}
-@msg	file name too long to zip: {name}	bestandsnaam te lang om te zippen: {name}
 @msg	freeform line {i}: {e}	lijn in vrije vorm {i}: {e}
 @msg	freeform point {i}: {e}	punt in vrije vorm {i}: {e}
 @msg	give `{key}` or `{other}`, not both	geef `{key}` of `{other}`, niet beide

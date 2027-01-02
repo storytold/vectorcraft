@@ -6465,7 +6465,6 @@ digits	Malayalam	Malaiàlam
 @msg	`{name}` is no recovery entry name	`{name}` no és un nom d’entrada de recuperació
 @msg	`{name}` isn't a colour swatch	`{name}` no és una mostra de color
 @msg	`{path}` must be a bool or an object of bools	`{path}` ha de ser un booleà o un objecte de booleans
-@msg	`{s}` is not a colour (#rrggbb or a preset name)	`{s}` no és un color (#rrggbb o un nom de preajust)
 @msg	`{text}`: step {i}'s result has no such value (write $$ for a literal $)	`{text}`: el resultat del pas {i} no té aquest valor (escriviu $$ per a un $ literal)
 @msg	`{text}`: there is no step {i} before this one (steps count from 0; write $$ for a literal $)	`{text}`: no hi ha cap pas {i} abans d’aquest (els passos comencen a 0; escriviu $$ per a un $ literal)
 @msg	`{tool}` isn't a freehand tool	`{tool}` no és una eina de mà alçada
@@ -6918,7 +6917,6 @@ liquify-list-end	{0}, {1}	{0} i {1}
 @plural	{n} more save waiting|{n} more saves waiting	{n} desament més en espera|{n} desaments més en espera
 @msg	Save canceled	Desament cancel·lat
 @msg	Exported {path}	S’ha exportat {path}
-@msg	Exported {what}	S’ha exportat {what}
 @msg	Exporting {_1}	S’està exportant {_1}
 @msg	file version {0} is newer than this VectorCraft supports ({VERSION})	la versió de fitxer {0} és més nova que la que admet aquest VectorCraft ({VERSION})
 @msg	First measured segment no longer exists	El primer segment mesurat ja no existeix
@@ -7095,7 +7093,6 @@ liquify-list-end	{0}, {1}	{0} i {1}
 @msg	no app to open files here	aquí no hi ha cap aplicació per obrir fitxers
 @msg	no artboard	no hi ha tauler
 @msg	no artboard {i} (0-based; the document has {_1})	no hi ha el tauler {i} (basat en 0; el document en té {_1})
-@msg	no artboard {i} (0-based; the document has {count})	no hi ha el tauler {i} (basat en 0; el document en té {count})
 @msg	no artboards named	no hi ha taulers amb nom
 @msg	no artwork	no hi ha art
 @msg	no blend options	no hi ha opcions de fusió
@@ -7109,7 +7106,6 @@ liquify-list-end	{0}, {1}	{0} i {1}
 @msg	no changes since the last save	no hi ha canvis des de l’últim desament
 @msg	no clock to keep a heartbeat by	no hi ha cap rellotge per mantenir un senyal de vida
 @msg	no color group `{name}` in the document (see swatch.list)	no hi ha el grup de colors `{name}` al document (vegeu swatch.list)
-@msg	no colour group `{g}`	no hi ha el grup de colors `{g}`
 @msg	no cross-reference table	no hi ha taula de referències creuades
 @msg	no CSS to copy: select objects with CSS of their own	no hi ha CSS per copiar: seleccioneu objectes amb CSS propi
 @msg	no current layer	no hi ha capa actual
@@ -7133,7 +7129,6 @@ liquify-list-end	{0}, {1}	{0} i {1}
 @msg	no gradient swatch `{name}`	no hi ha la mostra de degradat `{name}`
 @msg	no gradient stop or freeform point is selected	no hi ha cap parada de degradat ni cap punt de forma lliure seleccionat
 @msg	no graphic style `{name}`	no hi ha l’estil gràfic `{name}`
-@msg	no graphic style `{n}`	no hi ha l’estil gràfic `{n}`
 @msg	no history to clear	no hi ha historial per esborrar
 @msg	no history state {v}	no hi ha cap estat de l’historial {v}
 @msg	no interaction in progress	no hi ha cap interacció en curs
@@ -7154,13 +7149,11 @@ liquify-list-end	{0}, {1}	{0} i {1}
 @msg	no pattern swatch `{name}`	no hi ha la mostra de motiu `{name}`
 @msg	no perspective grid preset named `{name}`	no hi ha cap preajust de quadrícula de perspectiva anomenat `{name}`
 @msg	no plug-in {0} is installed	no hi ha instal·lat el complement {0}
-@msg	no plug-in {id} is installed	no hi ha instal·lat el complement {id}
 @msg	no PNG encoder	no hi ha codificador PNG
 @msg	no point {i} (the gradient has {_1})	no hi ha el punt {i} (el degradat en té {_1})
 @msg	no preset editor	no hi ha editor de preajustos
 @msg	no previous transform	no hi ha cap transformació anterior
 @msg	no print preset named `{base}`	no hi ha cap preajust d’impressió anomenat `{base}`
-@msg	no print preset named `{name}`	no hi ha cap preajust d’impressió anomenat `{name}`
 @msg	no print service	no hi ha servei d’impressió
 @msg	no revert command	no hi ha cap ordre de reversió
 @msg	no saved PDF preset named `{name}` (built-in presets are read-only: start a new one from them)	no hi ha cap preajust de PDF desat anomenat `{name}` (els preajustos integrats són de només lectura: creeu-ne un de nou a partir d’ells)
@@ -7404,7 +7397,6 @@ liquify-list-end	{0}, {1}	{0} i {1}
 @msg	Saving recovery data for {_1}	S’estan desant les dades de recuperació de {_1}
 @msg	Saving {_1}	S’està desant {_1}
 @msg	scale must be a number from {_1} to {_2}, not {_3}	scale ha de ser un número de {_1} a {_2}, no {_3}
-@msg	scale must be a number from {_1} to {_2}, not {s}	scale ha de ser un número de {_1} a {_2}, no {s}
 @msg	Scale must be drawing:real, for example 1:10	L’escala ha de ser drawing:real, per exemple 1:10
 @msg	Scale ratio must be between 1:1000000 and 1000000:1	La relació d’escala ha d’estar entre 1:1000000 i 1000000:1
 @msg	Scale Text Attributes: selected type has no scale to bake	Escala els atributs de text: el text seleccionat no té cap escala per aplicar
@@ -7567,7 +7559,6 @@ liquify-list-end	{0}, {1}	{0} i {1}
 @msg	each of `{GRAPHICS}` needs `symbol`, the name of a symbol	cada element de `{GRAPHICS}` necessita `symbol`, el nom d’un símbol
 @msg	`{GRAPHICS}` face must be front, back or side	face de `{GRAPHICS}` ha de ser front, back o side
 @msg	`{GRAPHICS}` {key} must be a number from {lo} to {hi}	{key} de `{GRAPHICS}` ha de ser un nombre de {lo} a {hi}
-@msg	`{GRAPHICS}` must be an array	`{GRAPHICS}` ha de ser una matriu
 @msg	Graphics map onto the Plane, Extrude, Revolve and Inflate object types	Els gràfics s’apliquen als tipus d’objecte Pla, Extrusió, Revolució i Infla
 @msg	Revolve maps graphics onto its side: map them onto the front	Revoluciona aplica els gràfics al seu lateral: aplica’ls a la cara davantera
 @msg	Inflate maps graphics onto its front and back, not onto a side	Infla aplica els gràfics a la cara davantera i a la posterior, no a un lateral
@@ -7808,7 +7799,6 @@ liquify-list-end	{0}, {1}	{0} i {1}
 @msg	unknown side `{other}` (left|right|top|bottom)	costat desconegut `{other}` (left|right|top|bottom)
 @msg	unknown snap option `{key}` (use {options})	opció d’ajustament desconeguda `{key}` (fes servir {options})
 @msg	unknown tool `{tool}`	eina desconeguda `{tool}`
-@msg	unknown tool `{t}`	eina desconeguda `{t}`
 @msg	unknown tool or command `{key}`	eina o ordre desconeguda `{key}`
 @msg	Unknown unit	Unitat desconeguda
 @msg	unknown workspace (one of {_1})	espai de treball desconegut (un de {_1})
@@ -7892,7 +7882,6 @@ variable-list-end	{0}, {1}	{0} i {1}
 @msg	the layers can't be read ({e}): the file opened as its merged image	no es poden llegir les capes ({e}): el fitxer s’ha obert com a imatge combinada
 @msg	zone must be a string	zone ha de ser una cadena
 @msg	zone must be tab, center, left, right, top or bottom	zone ha de ser tab, center, left, right, top o bottom
-@msg	{_1} failed: {e}	{_1} ha fallat: {e}
 @msg	{_1} files	{_1} fitxers
 @msg	{_1} files are written by file.saveAsTemplate	els fitxers {_1} els escriu file.saveAsTemplate
 @msg	{_1} files can be opened but not written (see document.formats)	els fitxers {_1} es poden obrir però no escriure (consulta document.formats)
@@ -7941,7 +7930,6 @@ variable-list-end	{0}, {1}	{0} i {1}
 @msg	`name` must be 1-64 printable characters	`name` ha de tenir 1-64 caràcters imprimibles
 @msg	`version`, `description` or `author` is too long	`version`, `description` o `author` és massa llarg
 @msg	`warnings` must be a list of strings	`warnings` ha de ser una llista de cadenes
-@msg	`{k}` must be one of {_1}	`{k}` ha de ser un de {_1}
 @msg	`{k}` must be {what}	`{k}` ha de ser {what}
 @msg	an exporter declares 1 to {MAX_EXTENSIONS} `extensions`	un exportador declara d’1 a {MAX_EXTENSIONS} `extensions`
 @msg	at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`	com a màxim {MAX_UNGROUPED} paràmetres fora de grups: doneu un `group` als altres
@@ -7963,7 +7951,6 @@ variable-list-end	{0}, {1}	{0} i {1}
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} parameters	un tipus de funció supera el límit de {MAX_FUNC_TYPE_VALUES} paràmetres
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} results	un tipus de funció supera el límit de {MAX_FUNC_TYPE_VALUES} resultats
 @msg	parameter `{k}`: {what}	paràmetre `{k}`: {what}
-@msg	parameter `{name}`: {what}	paràmetre `{name}`: {what}
 @msg	plug-in parameters must be a JSON object	els paràmetres del complement han de ser un objecte JSON
 @msg	the module must export its linear memory as `memory`	el mòdul ha d’exportar la seva memòria lineal com a `memory`
 @msg	the module must export `{name}` with the type {signature}	el mòdul ha d’exportar `{name}` amb el tipus {signature}
@@ -7986,7 +7973,6 @@ variable-list-end	{0}, {1}	{0} i {1}
 @msg	{_1} is not a file	{_1} no és un fitxer
 @msg	{_1} is {_2} bytes (limit {_3})	{_1} té {_2} bytes (límit {_3})
 @msg	{_1} objects (limit {MAX_OBJECTS})	{_1} objectes (límit {MAX_OBJECTS})
-@msg	{at}: {msg}	{at}: {msg}
 @msg	{what} points outside memory	{what} apunta fora de la memòria
 @msg	`angle` must be a number	`angle` ha de ser un nombre
 @msg	`aspect` must be from 0.01 to 100	`aspect` ha d’estar entre 0.01 i 100
@@ -8497,7 +8483,6 @@ anchor	Points:	Punts:
 @msg	`t` must be from 0 to 1	`t` ha de ser de 0 a 1
 @msg	`segment` must be "straight" or "curved"	`segment` ha de ser "straight" o "curved"
 @msg	`mode` must be "free", "keepAngles" or "symmetric"	`mode` ha de ser "free", "keepAngles" o "symmetric"
-@msg	`{key}` must be [x, y]	`{key}` ha de ser [x, y]
 
 # Unit Converter add-on (Object › Plug-ins › Unit Converter): its panel.
 	Unit Converter	Convertidor d’unitats
@@ -8528,7 +8513,6 @@ anchor	Points:	Punts:
 	Composition	Composició
 	Horizontal Scale	Escala horitzontal
 	Vertical Scale	Escala vertical
-@msg	{label} must be a number from {min} to {max}	{label} ha de ser un nombre de {min} a {max}
 @msg	{label} must be a whole number from {min} to {max}	{label} ha de ser un nombre enter de {min} a {max}
 	Character Color	Color del caràcter
 	OpenType Features	Funcions OpenType
@@ -9056,14 +9040,12 @@ breakText	Glyphs	Glifs
 	Not Aligned to Pixel Grid	No alineat a la quadrícula de píxels
 @msg	only paths and compound paths can be aligned to the pixel grid	només els traçats i els traçats compostos es poden alinear a la quadrícula de píxels
 @msg	side is left or right, not `{s}`	side ha de ser left o right, no `{s}`
-@msg	side is left or right, not `{v}`	side ha de ser left o right, no `{v}`
 @msg	order is a whole number from 0 to {others}, not `{v}`	order ha de ser un nombre enter de 0 a {others}, no `{v}`
 @msg	toolbar (a toolbar's name) must be a string	toolbar (el nom d’una barra d’eines) ha de ser una cadena
 @msg	no toolbar named `{name}`	no hi ha cap barra d’eines anomenada `{name}`
 @msg	toolbar name can't be empty	el nom de la barra d’eines no pot ser buit
 @msg	a toolbar name has at most {MAX_NAME} characters	un nom de barra d’eines té com a màxim {MAX_NAME} caràcters
 @msg	there is already a toolbar named `{name}`	ja hi ha una barra d’eines anomenada `{name}`
-@msg	there is already a toolbar named `{to}`	ja hi ha una barra d’eines anomenada `{to}`
 @msg	a workspace keeps at most {MAX} toolbars	un espai de treball conté com a màxim {MAX} barres d’eines
 @msg	name (a toolbar's name) must be a string	name (el nom d’una barra d’eines) ha de ser una cadena
 @msg	name (a toolbar's name) is required	cal name (el nom d’una barra d’eines)
@@ -9250,7 +9232,6 @@ breakText	Glyphs	Glifs
 @msg	color book version {version} isn't supported (only 1)	la versió {version} del llibre de colors no és compatible (només 1)
 @msg	color books in color space {other} aren't supported (only RGB, CMYK and Lab)	els llibres de colors en l’espai de color {other} no són compatibles (només RGB, CMYK i Lab)
 @msg	file name too long to zip: {_1}	nom de fitxer massa llarg per afegir-lo al zip: {_1}
-@msg	file name too long to zip: {name}	nom de fitxer massa llarg per afegir-lo al zip: {name}
 @msg	freeform line {i}: {e}	línia de forma lliure {i}: {e}
 @msg	freeform point {i}: {e}	punt de forma lliure {i}: {e}
 @msg	give `{key}` or `{other}`, not both	indiqueu `{key}` o `{other}`, no tots dos

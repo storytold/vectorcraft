@@ -409,6 +409,12 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   names, and a new test that needs a row in every catalog gets an entry there. The strings of these lists have to be
   written out as literals. The step does not see strings that a test collects while it runs, such as the menus of
   palette results that share a name, or a banner message that is not the argument of a `bad` call.
+  The step also fails on a `@msg` row whose English text differs from an earlier row of the catalog only in the names of
+  its placeholders, as ``no swatch `{name}` `` after ``no swatch `{n}` ``. The app uses the first of them for both messages.
+  Keep one row: the names of the placeholders are not shown, and a row translates a message with other names too.
+  `message_whole` in `crates/ui-egui/src/i18n.rs` translates some values by the name of their placeholder, such as the
+  `{list}` of a plot warning. Keep the row with the name that it asks for. When tests need the rows of two such messages,
+  give their placeholders the same names in the code.
 - `cargo xtask icons`, a step of `cargo xtask ci`, reads the sources and fails when a button has no icon: a command that
   a custom toolbar can hold, a panel, an effect, or a button of the Control bar, the bars at the selection and the
   Properties panel. It also fails on an icon name that nothing draws, an icon that two commands share, and a command
@@ -1045,6 +1051,20 @@ if n == 1 { format!("{n} page was left out") } else { format!("{n} pages were le
 ```
 
 The rule follows locals and, within the same file, only functions and closures whose body is one expression. It skips a value when both forms have at least three words and the format string has no letters outside its placeholders, as in `format!("{path}: {detail}")` with a complete message in `detail`. Doubled braces count as literal text. The rule does not find a form that comes from a tuple, a field or a method, and it does not read a text without a space. When no person reads the text, write `// test-lint: allow spliced-plural <reason>` on the line above.
+
+### Messages with a part that can be empty
+
+`optional-part` reads the code of `crates` and `apps` that ships. It reports a `format!` that makes a warning, a status or an error from a value that is empty in some cases, or that starts with a space, `:`, `;` or `,`. A placeholder of a catalog row never matches an empty text, so the message stays in English without the part, and the part itself has no row. Write one whole message for each case:
+
+```rust
+if boards > 1 { format!("the plot of artboard {n} is empty") } else { "the plot is empty".to_string() }
+```
+
+The value can be an `if … else` or a `match`, a made text with `unwrap_or_default()`, `unwrap_or("")` or `map_or(String::new(), …)`, or a `String::new()` that only an `if` without `else` adds to. The rule follows locals and the functions of the same file. A text counts as a message when it goes into an error, a status or a list of warnings, or into a local, a field or the result of a function with a name such as `left_out_warning`. A placeholder between quotes also matches an empty text and is not reported. A plural ending such as `if n == 1 { "" } else { "s" }` is reported in `apps` only, because `spliced-plural` reports it in `crates`. When no person reads the text, write `// test-lint: allow optional-part <reason>` on the line above.
+
+### Message rows of one or two words
+
+`short-row` reads the catalogs in `crates/ui-egui/src/i18n`. It reports a new `@msg` row without a placeholder whose English text is one or two words in lowercase, such as `comments`. The app also translates the values in a message, so such a row translates a layer or a style that a user named `comments`. Give the row a context of its own, as `word-story` has, and look it up with that context. The rule leaves out a text that says what is wrong, such as `missing color`, and a text that a catalog had before the change, also when the change renames or deletes that catalog. To keep a row, write `# test-lint: allow short-row <reason>` on the line above it.
 
 ### Art of a symbol that an instance or a line of type shows
 

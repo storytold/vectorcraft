@@ -5806,7 +5806,6 @@ imageTrace	Outline	Körvonal
 @msg	`{name}` isn't a colour swatch	nem színes színminta: `{name}`
 @msg	a process color can't colorize a grayscale image with transparency: use a spot color, black or white	skálaszín nem színezhet átlátszóságot tartalmazó szürkeárnyalatos képet: használjon direktszínt, feketét vagy fehéret
 @msg	`{path}` must be a bool or an object of bools	`{path}`: logikai érték vagy logikai értékeket tartalmazó objektum kell
-@msg	`{s}` is not a colour (#rrggbb or a preset name)	nem szín: `{s}` (#rrggbb vagy előbeállítás neve)
 @msg	`{text}`: step {i}'s result has no such value (write $$ for a literal $)	`{text}`: a lépés eredményében nincs ilyen érték: {i} (a $ jelhez írj $$-t)
 @msg	`{text}`: there is no step {i} before this one (steps count from 0; write $$ for a literal $)	`{text}`: e lépés előtt nincs ilyen sorszámú lépés: {i} (a lépések 0-tól számozódnak; a $ jelhez írj $$-t)
 @msg	`{tool}` isn't a freehand tool	nem szabadkézi eszköz: `{tool}`
@@ -6216,7 +6215,6 @@ liquify-list-end	{0}, {1}	{0} és {1}
 @msg	Expand: no gradient fills	Kibontás: nincs színátmenetes kitöltés
 @msg	Expand: nothing to expand	Kibontás: nincs mit kibontani
 @msg	Exported {path}	Exportálva: {path}
-@msg	Exported {what}	Exportálva: {what}
 @msg	Exporting {_1}	Exportálás: {_1}
 @msg	Packaging {_1}	Csomagolás: {_1}
 @msg	Placing {_1}	Elhelyezés: {_1}
@@ -6356,7 +6354,6 @@ liquify-list-end	{0}, {1}	{0} és {1}
 @msg	no app to open files here	itt nincs fájlmegnyitó alkalmazás
 @msg	no artboard	nincs rajztábla
 @msg	no artboard {i} (0-based; the document has {_1})	nincs ilyen sorszámú rajztábla: {i} (0-tól számozva; a dokumentumban ennyi van: {_1})
-@msg	no artboard {i} (0-based; the document has {count})	nincs ilyen sorszámú rajztábla: {i} (0-tól számozva; a dokumentumban ennyi van: {count})
 @msg	no artboards named	nincs megnevezett rajztábla
 @msg	no artwork	nincs grafika
 @msg	no blend options	nincsenek összemosási beállítások
@@ -6392,7 +6389,6 @@ liquify-list-end	{0}, {1}	{0} és {1}
 @msg	no free recovery area	nincs szabad helyreállítási terület
 @msg	no gradient stop or freeform point is selected	nincs kijelölt színátmenet-pont vagy szabad formájú pont
 @msg	no graphic style `{name}`	nincs ilyen grafikai stílus: `{name}`
-@msg	no graphic style `{n}`	nincs ilyen grafikai stílus: `{n}`
 @msg	no interaction in progress	nincs folyamatban lévő művelet
 @msg	no key object	nincs kulcsobjektum
 @msg	Align to Key Object isn't available with the Artboard tool	az „Igazítás a kulcsobjektumhoz” nem érhető el a Rajztábla eszközzel
@@ -6407,13 +6403,11 @@ liquify-list-end	{0}, {1}	{0} és {1}
 @msg	art painted with `{name}` can't be its tile	a(z) `{name}` mintázattal festett grafika nem lehet annak csempéje
 @msg	no perspective grid preset named `{name}`	nincs ilyen nevű perspektivikusrács-előbeállítás: `{name}`
 @msg	no plug-in {0} is installed	nincs telepítve ilyen bővítmény: {0}
-@msg	no plug-in {id} is installed	nincs telepítve ilyen bővítmény: {id}
 @msg	no PNG encoder	nincs PNG-kódoló
 @msg	no point {i} (the gradient has {_1})	nincs ilyen pont: {i} (a színátmenetben ennyi van: {_1})
 @msg	no preset editor	nincs előbeállítás-szerkesztő
 @msg	no previous transform	nincs előző átalakítás
 @msg	no print preset named `{base}`	nincs ilyen nevű nyomtatási előbeállítás: `{base}`
-@msg	no print preset named `{name}`	nincs ilyen nevű nyomtatási előbeállítás: `{name}`
 @msg	no print service	nincs nyomtatási szolgáltatás
 @msg	no revert command	nincs visszaállító parancs
 @msg	no saved PDF preset named `{name}` (built-in presets are read-only: start a new one from them)	nincs ilyen nevű mentett PDF-előbeállítás: `{name}` (a beépített előbeállítások csak olvashatók: újat indíthatsz belőlük)
@@ -6635,7 +6629,6 @@ liquify-list-end	{0}, {1}	{0} és {1}
 @msg	Saving recovery data for {_1}	Helyreállítási adatok mentése: {_1}
 @msg	Saving {_1}	Mentés: {_1}
 @msg	scale must be a number from {_1} to {_2}, not {_3}	a scale {_1} és {_2} közötti szám lehet, ez nem az: {_3}
-@msg	scale must be a number from {_1} to {_2}, not {s}	a scale {_1} és {_2} közötti szám lehet, ez nem az: {s}
 @msg	searching a folder isn't available on the web	a webes változatban nem lehet mappában keresni
 @msg	select (or target) objects whose appearance isn't basic	jelölj ki (vagy célozz meg) olyan objektumokat, amelyeknek nem alapmegjelenésük van
 @msg	select a blend	jelölj ki egy összemosást
@@ -6900,7 +6893,6 @@ liquify-list-end	{0}, {1}	{0} és {1}
 @msg	unknown preset `{name}`: not a built-in or saved preset (see imageTrace.presets)	ismeretlen előbeállítás: `{name}`, sem beépített, sem mentett (lásd: imageTrace.presets)
 @msg	unknown side `{other}` (left|right|top|bottom)	ismeretlen oldal: `{other}` (left|right|top|bottom)
 @msg	unknown tool `{tool}`	ismeretlen eszköz: `{tool}`
-@msg	unknown tool `{t}`	ismeretlen eszköz: `{t}`
 @msg	unknown tool or command `{key}`	ismeretlen eszköz vagy parancs: `{key}`
 @msg	unknown workspace (one of {_1})	ismeretlen munkaterület (ezek egyike lehet: {_1})
 @msg	unsupported native docking operation	nem támogatott natív dokkolási művelet
@@ -6983,7 +6975,6 @@ variable-list-end	{0}, {1}	{0} és {1}
 @msg	the layers can't be read ({e}): the file opened as its merged image	a rétegek nem olvashatók ({e}): a fájl az egyesített képeként nyílt meg
 @msg	zone must be a string	a zone értéke szöveg lehet
 @msg	zone must be tab, center, left, right, top or bottom	a zone értéke tab, center, left, right, top vagy bottom lehet
-@msg	{_1} failed: {e}	sikertelen: {_1}: {e}
 @msg	{_1} files	{_1} fájlok
 @msg	{_1} files can be opened but not written (see document.formats)	ezek a fájlok megnyithatók, de nem írhatók: {_1} (lásd: document.formats)
 @msg	{_1} files are written by file.saveAsTemplate	ezeket a fájlokat a file.saveAsTemplate írja: {_1}
@@ -7140,7 +7131,6 @@ variable-list-end	{0}, {1}	{0} és {1}
 @msg	each of `{GRAPHICS}` needs `symbol`, the name of a symbol	a `{GRAPHICS}` minden eleméhez kell `symbol`, egy szimbólum neve
 @msg	`{GRAPHICS}` face must be front, back or side	a `{GRAPHICS}` face értéke front, back vagy side lehet
 @msg	`{GRAPHICS}` {key} must be a number from {lo} to {hi}	a `{GRAPHICS}` {key} értéke {lo} és {hi} közötti szám lehet
-@msg	`{GRAPHICS}` must be an array	a `{GRAPHICS}` értéke tömb kell legyen
 @msg	Graphics map onto the Plane, Extrude, Revolve and Inflate object types	A grafikák a Sík, a Kihúzás, a Forgatás tengely körül és a Felfújás objektumtípusra kerülnek
 @msg	Revolve maps graphics onto its side: map them onto the front	A Forgatás tengely körül a grafikákat a palástjára helyezi: az elülső oldalra helyezze őket
 @msg	Inflate maps graphics onto its front and back, not onto a side	A Felfújás a grafikákat az elülső és a hátoldalra helyezi, nem az oldalára
@@ -7540,7 +7530,6 @@ axis	Y Axis	Y tengely
 @msg	`name` must be 1-64 printable characters	a `name` 1-64 nyomtatható karakter legyen
 @msg	`version`, `description` or `author` is too long	a `version`, a `description` vagy az `author` túl hosszú
 @msg	`warnings` must be a list of strings	a `warnings` karakterláncok listája legyen
-@msg	`{k}` must be one of {_1}	`{k}`: ezek egyike kell: {_1}
 @msg	`{k}` must be {what}	`{k}`: {what} kell
 @msg	an exporter declares 1 to {MAX_EXTENSIONS} `extensions`	az exportáló bővítmény 1–{MAX_EXTENSIONS} `extensions` értéket ad meg
 @msg	at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`	csoporton kívül legfeljebb {MAX_UNGROUPED} paraméter lehet: a többinek adj meg `group` értéket
@@ -7562,7 +7551,6 @@ axis	Y Axis	Y tengely
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} parameters	egy függvénytípus paramétereinek száma meghaladja a korlátot ({MAX_FUNC_TYPE_VALUES})
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} results	egy függvénytípus eredményeinek száma meghaladja a korlátot ({MAX_FUNC_TYPE_VALUES})
 @msg	parameter `{k}`: {what}	`{k}` paraméter: {what}
-@msg	parameter `{name}`: {what}	`{name}` paraméter: {what}
 @msg	plug-in parameters must be a JSON object	a bővítmény paraméterei JSON-objektumot alkossanak
 @msg	the module must export its linear memory as `memory`	a modulnak `memory` néven kell exportálnia a lineáris memóriáját
 @msg	the module must export `{name}` with the type {signature}	a modulnak a(z) `{name}` elemet {signature} típussal kell exportálnia
@@ -7585,7 +7573,6 @@ axis	Y Axis	Y tengely
 @msg	{_1} is not a file	nem fájl: {_1}
 @msg	{_1} is {_2} bytes (limit {_3})	{_1}: {_2} bájt (korlát: {_3})
 @msg	{_1} objects (limit {MAX_OBJECTS})	{_1} objektum (korlát: {MAX_OBJECTS})
-@msg	{at}: {msg}	{at}: {msg}
 @msg	{what} points outside memory	{what}: a memórián kívülre mutat
 @msg	`angle` must be a number	`angle`: szám kell
 @msg	`aspect` must be from 0.01 to 100	`aspect`: 0.01 és 100 közötti érték kell
@@ -8496,7 +8483,6 @@ anchor	Points:	Pontok:
 @msg	`t` must be from 0 to 1	`t`: 0 és 1 között kell
 @msg	`segment` must be "straight" or "curved"	`segment`: "straight" vagy "curved" kell
 @msg	`mode` must be "free", "keepAngles" or "symmetric"	`mode`: "free", "keepAngles" vagy "symmetric" kell
-@msg	`{key}` must be [x, y]	`{key}`: [x, y] kell
 
 # Unit Converter add-on (Object › Plug-ins › Unit Converter): its panel.
 	Unit Converter	Mértékegység-átváltó
@@ -8524,7 +8510,6 @@ anchor	Points:	Pontok:
 	Composition	Szedés
 	Horizontal Scale	Vízszintes méretezés
 	Vertical Scale	Függőleges méretezés
-@msg	{label} must be a number from {min} to {max}	{label} {min} és {max} közötti szám kell legyen
 @msg	{label} must be a whole number from {min} to {max}	{label} {min} és {max} közötti egész szám kell legyen
 	Character Color	Karakterszín
 	OpenType Features	OpenType-funkciók
@@ -9213,7 +9198,6 @@ breakText	Glyphs	Glifák
 @msg	`align` must be a string	`align`: karakterlánc kell
 @msg	`anchors` must be an array of [subpath, anchor] pairs	`anchors`: [subpath, anchor] párok tömbje kell
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {k}	`anchors`: horgonypont-indexek listája kell (0, 1, 2…), ez nem az: {k}
-@msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors`: horgonypont-indexek listája kell (0, 1, 2…), ez nem az: {v}
 @msg	`answer` for this {kind} dialog must be one of: {_1}	`answer`: ennél a párbeszédablaknál ({kind}) ezek egyike kell: {_1}
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers`: több mint {MAX_ANSWERS} választ tartalmaz
 @msg	{MAX_WAITING} script palette events already wait; this one was not kept	már {MAX_WAITING} parancsfájlpaletta-esemény várakozik; ez nem lett megtartva
@@ -9423,7 +9407,6 @@ breakText	Glyphs	Glifák
 @msg	`values` must name hex, rgb, cmyk, lab or gray	`values`: ezek közül kell megneveznie: hex, rgb, cmyk, lab vagy gray
 @msg	`values` names a kind twice	`values`: egy fajtát kétszer nevez meg
 @msg	`version` must be 0 or {_1}	`version`: 0 vagy {_1} kell
-@msg	`version` must be 0 or {newest}	`version`: 0 vagy {newest} kell
 @msg	`warichuAlign` must be one of {_1}	`warichuAlign`: ezek egyike kell: {_1}
 @msg	`warichuLines` must be a whole number from {_1} to {_2}	`warichuLines`: {_1} és {_2} közötti egész szám kell
 @msg	`weight` must be from 0.01 to 1000 pt	`weight`: 0.01 és 1000 pt közötti érték kell
@@ -9476,7 +9459,6 @@ breakText	Glyphs	Glifák
 @msg	`{key}` must be an array of asset ids (see assets.list)	`{key}`: elemazonosítók tömbje kell (lásd: assets.list)
 @msg	`{key}` must be from 0 to 180 degrees, not {a}	`{key}`: 0 és 180 fok közötti érték kell, ez nem az: {a}
 @msg	`{key}` must be from 0 to {MAX_DISTANCE} pt	`{key}`: 0 és {MAX_DISTANCE} pt közötti érték kell
-@msg	`{key}` must be from {_1} to {shift_max}	`{key}`: {_1} és {shift_max} közötti érték kell
 @msg	`{key}` must be from {lo} to {hi}, not {v}	`{key}`: {lo} és {hi} közötti érték kell, ez nem az: {v}
 @msg	`{key}` must be one of auto, always, never	`{key}`: ezek egyike kell: auto, always, never
 @msg	`{key}` must be one of miter, round, bevel	`{key}`: ezek egyike kell: miter, round, bevel
@@ -9490,12 +9472,8 @@ breakText	Glyphs	Glifák
 @msg	`{k}` is true or false	`{k}`: true vagy false
 @msg	`{k}` isn't an export setting: {_1}	`{k}`: nem exportálási beállítás: {_1}
 @msg	`{k}` must be a byte offset	`{k}`: bájteltolás kell
-@msg	`{k}` must be a number	`{k}`: szám kell
 @msg	`{k}` must be a number of points	`{k}`: pontban megadott szám kell
-@msg	`{k}` must be a string	`{k}`: karakterlánc kell
-@msg	`{k}` must be a whole number	`{k}`: egész szám kell
 @msg	`{k}` must be from {lo} to {hi} for {key}	`{k}`: {lo} és {hi} közötti érték kell ehhez: {key}
-@msg	`{k}` must be {what}, not {v}	`{k}`: ez kell: {what}; ez nem az: {v}
 @msg	`{l}` isn't a global or spot colour	nem globális szín és nem direktszín: `{l}`
 @msg	`{m}` isn't a bitmap: use clipboard.importSvg, importPdf or importText	nem bitkép: `{m}`; használd a clipboard.importSvg, az importPdf vagy az importText parancsot
 @msg	`{name}` can't be deleted	nem törölhető: `{name}`
@@ -9504,7 +9482,6 @@ breakText	Glyphs	Glifák
 @msg	`{name}` can't be edited this way	így nem szerkeszthető: `{name}`
 @msg	`{name}` can't be renamed	nem nevezhető át: `{name}`
 @msg	`{name}` can't name a folder	nem nevezhet meg mappát: `{name}`
-@msg	`{name}` has no art to place	nincs benne elhelyezhető grafika: `{name}`
 @msg	`{name}` has no text to place	nincs benne elhelyezhető szöveg: `{name}`
 @msg	`{name}` in the Word document is not UTF-8 or UTF-16 text	a Word-dokumentumban lévő `{name}` nem UTF-8 vagy UTF-16 szöveg
 @msg	`{name}` in the Word document is not well-formed XML: {e}	a Word-dokumentumban lévő `{name}` nem jól formált XML: {e}
@@ -9518,7 +9495,6 @@ breakText	Glyphs	Glifák
 @msg	`{name}` is built in and stays	`{name}` beépített elem, megmarad
 @msg	`{name}` takes a paint of its own kind (colour, gradient or pattern)	`{name}` csak a saját fajtájának megfelelő festést fogad (szín, színátmenet vagy mintázat)
 @msg	`{name}`: {_1}: {e}	`{name}`: {_1}: {e}
-@msg	`{n}` can't be deleted	nem törölhető: `{n}`
 @msg	`{n}` can't be merged	nem egyesíthető: `{n}`
 @msg	`{n}` can't be moved	nem helyezhető át: `{n}`
 @msg	`{n}` is not a colour swatch	nem színes színminta: `{n}`
@@ -9579,7 +9555,6 @@ breakText	Glyphs	Glifák
 @msg	a pattern layer's colors hold something else	egy mintázatréteg színei mást tartalmaznak
 @msg	a pattern named `{n}` exists	már van ilyen nevű mintázat: `{n}`
 @msg	a plug-in with id {_1} is already installed	már telepítve van ilyen azonosítójú bővítmény: {_1}
-@msg	a preset named `{n}` exists	már van ilyen nevű előbeállítás: `{n}`
 @msg	a print presets file with over {_1} presets	olyan nyomtatási előbeállításfájl, amelyben több mint {_1} előbeállítás van
 @msg	a profile is already called {n}	már van ilyen nevű profil: {n}
 @msg	a property descriptor cannot have both a value or writable and a get or set	egy tulajdonságleíróban nem lehet egyszerre value vagy writable és get vagy set
@@ -9593,14 +9568,12 @@ breakText	Glyphs	Glifák
 @msg	a string holds an escape sequence JSON does not have	egy karakterlánc olyan escape-sorozatot tartalmaz, amely a JSON-ban nem létezik
 @msg	a string is not closed	egy karakterlánc nincs lezárva
 @msg	a style named `{name}` already exists	már van ilyen nevű stílus: `{name}`
-@msg	a style named `{to}` already exists	már van ilyen nevű stílus: `{to}`
 @msg	a swatch needs a colour, gradient or pattern	a színmintához szín, színátmenet vagy mintázat kell
 @msg	a symbol named `{n}` already exists	már van ilyen nevű szimbólum: `{n}`
 @msg	a theme has 1 to {THEME_SIZE} colours	egy témában 1–{THEME_SIZE} szín lehet
 @msg	a theme is already called {name} (replace: "{name}" overwrites it)	már van ilyen nevű téma: {name} (a replace: "{name}" felülírja)
 @msg	a toolbar name has at most {MAX_NAME} characters	az eszköztár neve legfeljebb {MAX_NAME} karakter lehet
 @msg	a view named `{_1}` exists	már van ilyen nevű nézet: `{_1}`
-@msg	a view named `{name}` exists	már van ilyen nevű nézet: `{name}`
 @msg	a workspace keeps at most {MAX} toolbars	egy munkaterület legfeljebb {MAX} eszköztárat tárol
 @msg	a {_1} series can't go in a {_2} graph	{_1} típusú adatsor nem kerülhet {_2} típusú diagramba
 @msg	aiVersion {v}: "pdf" (PDF-compatible, the default) or "7" (legacy .ai, version 7)	aiVersion {v}: "pdf" (PDF-kompatibilis, ez az alapértelmezés) vagy "7" (régi .ai, 7-es verzió)
@@ -9624,8 +9597,6 @@ breakText	Glyphs	Glifák
 @msg	an image couldn't be decoded and is missing from the picture	egy képet nem sikerült dekódolni, ezért hiányzik az ábráról
 @msg	an image is too large for DXF and was left out	egy kép túl nagy a DXF-hez, ezért kimaradt
 @msg	an image of {_1} MB, at most {_2} MB	a kép {_1} MB, legfeljebb {_2} MB lehet
-@msg	an image of {declared_w} × {declared_h} pixels is too large to draw	egy {declared_w} × {declared_h} képpontos kép túl nagy a kirajzoláshoz
-@msg	an image of {width} × {height} pixels is too large to draw	egy {width} × {height} képpontos kép túl nagy a kirajzoláshoz
 @msg	an image of {w} × {h} pixels is too large to convert (at most {_1} pixels)	egy {w} × {h} képpontos kép túl nagy az átalakításhoz (legfeljebb {_1} képpont)
 @msg	an index must be a whole number	az index egész szám kell legyen
 @msg	an inline graphic has no glyphs	egy szövegközi grafikának nincsenek glifái
@@ -9674,13 +9645,11 @@ breakText	Glyphs	Glifák
 @msg	automation path rejected: the folder's name isn't valid text	az automatizálás útvonala elutasítva: a mappa neve nem érvényes szöveg
 @msg	automation path rejected: {_1} isn't valid text	az automatizálás útvonala elutasítva: nem érvényes szöveg: {_1}
 @msg	automation path rejected: {why}: {path}	az automatizálás útvonala elutasítva: {why}: {path}
-@msg	axis must be "vertical", "horizontal" or an angle in degrees, not `{given}`	axis: "vertical", "horizontal" vagy fokban megadott szög kell, ez nem az: `{given}`
 @msg	backgroundContents must be transparent or white	backgroundContents: transparent vagy white kell
 @msg	bad AES key	hibás AES-kulcs
 @msg	bad `runs`: {e}	hibás `runs`: {e}
 @msg	bad arrowScale	hibás arrowScale
 @msg	bad base64	hibás base64
-@msg	bad color {c}	hibás szín: {c}
 @msg	bad colour	hibás szín
 @msg	bad colour in `colors`	hibás szín itt: `colors`
 @msg	bad colour {v}	hibás szín: {v}
@@ -9716,7 +9685,6 @@ breakText	Glyphs	Glifák
 @msg	can't encrypt the PDF: {why}	a PDF nem titkosítható: {why}
 @msg	can't linearise the PDF: {why}	a PDF nem linearizálható: {why}
 @msg	can't open `{_1}`: {_2}	nem nyitható meg: `{_1}`: {_2}
-@msg	can't open `{_1}`: {e}	nem nyitható meg: `{_1}`: {e}
 @msg	can't open `{name}`: not a format VectorCraft reads (see document.formats)	nem nyitható meg: `{name}`; ezt a formátumot a VectorCraft nem olvassa (lásd: document.formats)
 @msg	can't place `{name}`: not a format VectorCraft reads (see document.formats)	nem helyezhető el: `{name}`; ezt a formátumot a VectorCraft nem olvassa (lásd: document.formats)
 @msg	can't read back the written PDF: {e}	a kiírt PDF nem olvasható vissza: {e}
@@ -9789,7 +9757,6 @@ breakText	Glyphs	Glifák
 @msg	data set `{name}` is declared twice	az adatkészlet kétszer van deklarálva: `{name}`
 @msg	data takes at most {MAX_DATA} keys at once	data: egyszerre legfeljebb {MAX_DATA} kulcsot fogad
 @msg	dataset `{name}` already exists	már van ilyen adatkészlet: `{name}`
-@msg	dataset `{to}` already exists	már van ilyen adatkészlet: `{to}`
 @msg	date `{d}`: YYYY-MM-DD	dátum `{d}`: YYYY-MM-DD
 @msg	decoded data is too large	a dekódolt adatok túl nagyok
 @msg	define a variable first	előbb definiálj egy változót
@@ -9843,9 +9810,7 @@ breakText	Glyphs	Glifák
 @msg	flipProfile must be along|across, got {o}	flipProfile: along|across kell, kapott érték: {o}
 @msg	folders `{f}`: none, rows, format, item or itemFormat	folders `{f}`: none, rows, format, item vagy itemFormat
 @msg	folders deeper than {MAX_BATCH_DEPTH} levels	{MAX_BATCH_DEPTH} szintnél mélyebb mappák
-@msg	folders deeper than {MAX_DEPTH} levels	{MAX_DEPTH} szintnél mélyebb mappák
 @msg	font family `{family}` is not available	a betűcsalád nem érhető el: `{family}`
-@msg	font family `{tf}` is not available	a betűcsalád nem érhető el: `{tf}`
 @msg	format `{f}`: pdf or postscript	format `{f}`: pdf vagy postscript
 @msg	format `{f}`: text or json	format `{f}`: text vagy json
 @msg	format is `{format}`	a formátum: `{format}`
@@ -9962,7 +9927,6 @@ breakText	Glyphs	Glifák
 @msg	invalid colour {c}	érvénytelen szín: {c}
 @msg	invalid delta	érvénytelen eltérés
 @msg	invalid group	érvénytelen csoport
-@msg	invalid object id {v}: expected a non-negative integer	érvénytelen objektumazonosító: {v}; nemnegatív egész szám kell
 @msg	invalid point	érvénytelen pont
 @msg	invalid regular expression flag '{_1}'	érvénytelen jelző a reguláris kifejezésben: '{_1}'
 @msg	invalid regular expression: {m}	érvénytelen reguláris kifejezés: {m}
@@ -10059,8 +10023,6 @@ breakText	Glyphs	Glifák
 @msg	missing `type`	hiányzik: `type`
 @msg	missing `value`	hiányzik: `value`
 @msg	missing `word`	hiányzik: `word`
-@msg	missing `{key}`	hiányzik: `{key}`
-@msg	missing `{k}`	hiányzik: `{k}`
 @msg	missing anchor	hiányzik a horgonypont
 @msg	missing anchors	hiányoznak a horgonypontok
 @msg	missing anchors [[subpath, anchor]…]	hiányoznak a horgonypontok: [[subpath, anchor]…]
@@ -10133,27 +10095,19 @@ breakText	Glyphs	Glifák
 @msg	no appearance item {index}	nincs ilyen megjelenési elem: {index}
 @msg	no arrowheads file here	itt nincs nyílhegyfájl
 @msg	no artboard {_1}	nincs ilyen rajztábla: {_1}
-@msg	no artboard {artboard} (0-based; the document has {_1})	nincs ilyen rajztábla: {artboard} (0-tól számozva; a dokumentumban {_1} van)
 @msg	no asset {id}	nincs ilyen elem: {id}
 @msg	no asset {id} (see assets.list)	nincs ilyen elem: {id} (lásd: assets.list)
 @msg	no assets to export	nincs exportálható elem
 @msg	no assets yet: collect art for export first (assets.add)	még nincsenek elemek: előbb gyűjts grafikát az exportáláshoz (assets.add)
-@msg	no brush named `{n}`	nincs ilyen nevű ecset: `{n}`
 @msg	no character at byte {start}	nincs karakter ennél a bájtnál: {start}
 @msg	no character has code {code}	egyetlen karakternek sem ez a kódja: {code}
 @msg	no colour	nincs szín
-@msg	no colour group `{group}`	nincs ilyen színcsoport: `{group}`
-@msg	no colour group `{name}`	nincs ilyen színcsoport: `{name}`
 @msg	no custom arrowhead {name} (see stroke.arrowheads.list)	nincs ilyen egyéni nyílhegy: {name} (lásd: stroke.arrowheads.list)
 @msg	no data sets	nincsenek adatkészletek
 @msg	no dataset named `{from}`	nincs ilyen nevű adatkészlet: `{from}`
-@msg	no dataset named `{name}`	nincs ilyen nevű adatkészlet: `{name}`
 @msg	no datasets	nincsenek adatkészletek
 @msg	no design named `{name}`	nincs ilyen nevű diagramminta: `{name}`
-@msg	no design named `{n}`	nincs ilyen nevű diagramminta: `{n}`
-@msg	no design named `{old}`	nincs ilyen nevű diagramminta: `{old}`
 @msg	no encoder for {_1} yet	ehhez még nincs kódoló: {_1}
-@msg	no export preset `{name}` (see document.exportPresets.list)	nincs ilyen exportálási előbeállítás: `{name}` (lásd: document.exportPresets.list)
 @msg	no file to open	nincs megnyitandó fájl
 @msg	no folder: pass `path` or set Preferences › Plug-ins & Scratch Disks › Additional Plug-ins Folder	nincs mappa: add meg a `path` értéket, vagy állítsd be ezt: Beállítások › Bővítmények & Munkalemezek › További bővítmények mappája
 @msg	no fonts to look for: they are all available	nincs keresendő betűtípus: mindegyik elérhető
@@ -10167,26 +10121,21 @@ breakText	Glyphs	Glifák
 @msg	no images in the folder	a mappában nincsenek képek
 @msg	no instructions	nincsenek utasítások
 @msg	no item at index {_1}	nincs elem ennél az indexnél: {_1}
-@msg	no item at index {from}	nincs elem ennél az indexnél: {from}
 @msg	no item at one of the indices {idx}	az indexek egyikénél nincs elem: {idx}
 @msg	no layer	nincs réteg
 @msg	no layer to rename	nincs átnevezhető réteg
 @msg	no layer {id} (see layer.list)	nincs ilyen réteg: {id} (lásd: layer.list)
 @msg	no layers to export	nincs exportálható réteg
-@msg	no library `{key}`	nincs ilyen könyvtár: `{key}`
 @msg	no metafile format	nincs metafájlformátum
 @msg	no object {_1}	nincs ilyen objektum: {_1}
 @msg	no objects	nincsenek objektumok
 @msg	no parent layer	nincs szülőréteg
 @msg	no perspective grid preset named `{b}` (see perspective.presets.list)	nincs ilyen nevű perspektivikusrács-előbeállítás: `{b}` (lásd: perspective.presets.list)
-@msg	no perspective grid preset named `{n}`	nincs ilyen nevű perspektivikusrács-előbeállítás: `{n}`
 @msg	no point selected (give `index`)	nincs kijelölt pont (add meg az `index` értéket)
 @msg	no preset called `{from}` (see file.newPresets)	nincs ilyen nevű előbeállítás: `{from}` (lásd: file.newPresets)
-@msg	no preset called `{name}` (see file.newPresets)	nincs ilyen nevű előbeállítás: `{name}` (lásd: file.newPresets)
 @msg	no preset named `{n}`	nincs ilyen nevű előbeállítás: `{n}`
 @msg	no print preset named `{b}` (see print.presets.list)	nincs ilyen nevű nyomtatási előbeállítás: `{b}` (lásd: print.presets.list)
 @msg	no print preset named `{name}` (presets: {_1})	nincs ilyen nevű nyomtatási előbeállítás: `{name}` (előbeállítások: {_1})
-@msg	no print preset named `{n}`	nincs ilyen nevű nyomtatási előbeállítás: `{n}`
 @msg	no profile named `{name}`	nincs ilyen nevű profil: `{name}`
 @msg	no random numbers ({e})	nincsenek véletlenszámok ({e})
 @msg	no readable files in the folder	a mappában nincsenek olvasható fájlok
@@ -10216,26 +10165,17 @@ breakText	Glyphs	Glifák
 @msg	no such objects	nincsenek ilyen objektumok
 @msg	no such path anchor, or the path would reach past the canvas	nincs ilyen útvonal-horgonypont, vagy az útvonal túlnyúlna a vásznon
 @msg	no such rows	nincsenek ilyen sorok
-@msg	no swatch `{keep}`	nincs ilyen színminta: `{keep}`
-@msg	no swatch `{n}`	nincs ilyen színminta: `{n}`
 @msg	no swatch `{n}` (swatches and colour groups move separately)	nincs ilyen színminta: `{n}` (a színminták és a színcsoportok külön mozgathatók)
-@msg	no swatch library `{key}` (see swatch.library.list)	nincs ilyen színmintakönyvtár: `{key}` (lásd: swatch.library.list)
 @msg	no swatch library `{key}` (see swatch.library.list; "document": the document's swatches)	nincs ilyen színmintakönyvtár: `{key}` (lásd: swatch.library.list; "document": a dokumentum színmintái)
 @msg	no swatch library `{key}` (see swatch.library.list; "{DOCUMENT_SWATCHES}": the document's swatches)	nincs ilyen színmintakönyvtár: `{key}` (lásd: swatch.library.list; "{DOCUMENT_SWATCHES}": a dokumentum színmintái)
 @msg	no swatch named `{n}`	nincs ilyen nevű színminta: `{n}`
 @msg	no swatch or colour group `{n}`	nincs ilyen színminta vagy színcsoport: `{n}`
 @msg	no swatch or colour group `{n}` in `{_1}`	nincs ilyen színminta vagy színcsoport: `{n}` (itt: `{_1}`)
-@msg	no symbol named `{_1}`	nincs ilyen nevű szimbólum: `{_1}`
-@msg	no symbol named `{name}`	nincs ilyen nevű szimbólum: `{name}`
 @msg	no text objects selected	nincs kijelölt szövegobjektum
 @msg	no toolbar named `{_1}`	nincs ilyen nevű eszköztár: `{_1}`
-@msg	no toolbar named `{name}`	nincs ilyen nevű eszköztár: `{name}`
 @msg	no tracing preset `{preset}` (see imageTrace.presets)	nincs ilyen vektorizálási előbeállítás: `{preset}` (lásd: imageTrace.presets)
 @msg	no user library folder here (save with a path, or without one to get the data)	itt nincs felhasználói könyvtármappa (ments elérési úttal, vagy anélkül, hogy megkapd az adatokat)
 @msg	no variable named `{from}`	nincs ilyen nevű változó: `{from}`
-@msg	no variable named `{name}`	nincs ilyen nevű változó: `{name}`
-@msg	no variable named `{var}`	nincs ilyen nevű változó: `{var}`
-@msg	no variable named `{v}`	nincs ilyen nevű változó: `{v}`
 @msg	no view named `{name}`	nincs ilyen nevű nézet: `{name}`
 @msg	node {_1} already has the text variable `{_2}`	a(z) {_1} csomópontnak már van szövegváltozója: `{_2}`
 @msg	node {_1} is not a graph	nem diagram ez a csomópont: {_1}
@@ -10298,7 +10238,6 @@ breakText	Glyphs	Glifák
 @msg	object {_1}: a hollow Extrude & Bevel has no caps: turn on Cap to map a graphic	{_1} objektum: az üreges Kihúzás és élletörés effektusnak nincsenek fedőlapjai; grafika leképezéséhez kapcsold be a Fedőlap beállítást
 @msg	object {_1}: with a depth of 0 the object has one face: map its graphics onto the front	{_1} objektum: 0 mélységnél az objektumnak egy lapja van; a grafikáit az előlapra képezd le
 @msg	object {_1}: {_2}	{_1} objektum: {_2}
-@msg	object {_1}: {e}	{_1} objektum: {e}
 @msg	object {_1}: {name} at index {index} has no lighting presets; set its lights with effect.setParams	{_1} objektum: a(z) {index} indexű {name} effektusnak nincsenek megvilágítási előbeállításai; a fényeit az effect.setParams paranccsal állítsd be
 @msg	object {id} has anchors 0–{_1} for `corners`, not {past}	a(z) {id} objektum horgonypontjai a `corners` értékhez: 0–{_1}; ilyen nincs: {past}
 @msg	object {id} has {n} anchors, so no anchor {past}	a(z) {id} objektumnak {n} horgonypontja van, ezért ilyen nincs: {past}
@@ -10345,7 +10284,6 @@ breakText	Glyphs	Glifák
 @msg	page thumbnail: {e}	oldalbélyegkép: {e}
 @msg	page {page} of the PDF has no objects	a PDF {page}. oldalán nincsenek objektumok
 @msg	page {page}: `{file}` has {n} {artboards}	{page}. oldal: `{file}` tartalma: {n} {artboards}
-@msg	page {page}: `{name}` has {n} {pages}	{page}. oldal: `{name}` tartalma: {n} {pages}
 @msg	pages must be a range such as "2-3" or a page number, not {v}	pages: tartomány (például "2-3") vagy oldalszám kell, ez nem az: {v}
 @msg	pages: {e}	pages: {e}
 @msg	panel position must be finite	a panel pozíciója véges érték kell legyen
@@ -10487,7 +10425,6 @@ breakText	Glyphs	Glifák
 @msg	settings must be an object	settings: objektum kell
 @msg	show `{show}`: all, missing, modified or embedded	show `{show}`: all, missing, modified vagy embedded
 @msg	show must be true or false	show: true vagy false kell
-@msg	side is left or right, not `{v}`	side: left vagy right, ez nem az: `{v}`
 @msg	size must be "small", "medium", "large" or a number of points over 0 up to {_1}	size: "small", "medium", "large" vagy 0-nál nagyobb, legfeljebb {_1} pontérték kell
 @msg	size must be positive	size: pozitív érték kell
 @msg	sizeMode is "fixed" or "pressure", not `{other}`	sizeMode: "fixed" vagy "pressure", ez nem az: `{other}`
@@ -10586,7 +10523,6 @@ breakText	Glyphs	Glifák
 @msg	the document already has an SVG filter named {name}	a dokumentumban már van ilyen nevű SVG-szűrő: {name}
 @msg	the document has another SVG filter named {name}: use svgFilter.apply, or svgFilter.define with `replace` to edit it	a dokumentumban van egy másik ilyen nevű SVG-szűrő: {name}; használd az svgFilter.apply parancsot, vagy a szerkesztéséhez az svgFilter.define parancsot a `replace` értékkel
 @msg	the document has no SVG filter named {name}	a dokumentumban nincs ilyen nevű SVG-szűrő: {name}
-@msg	the document has no SVG filter named {r}	a dokumentumban nincs ilyen nevű SVG-szűrő: {r}
 @msg	the document has no color swatches	a dokumentumban nincsenek színes színminták
 @msg	the document's swatches hold {_1} colors; the document reduction takes at most 255	a dokumentum színmintái {_1} színt tartalmaznak; a document színcsökkentés legfeljebb 255-öt fogad
 @msg	the editing data's hash has no place	a szerkesztési adatok kivonatának nincs helye
@@ -10608,7 +10544,6 @@ breakText	Glyphs	Glifák
 @msg	the graphic's data is damaged	a grafika adatai sérültek
 @msg	the graphic's document has no artboard	a grafika dokumentumában nincs rajztábla
 @msg	the guide is hidden or locked	a segédvonal rejtett vagy zárolt
-@msg	the header `{cell}` for `{name}` would read back as the variable `{other}`: rename one of them	a(z) `{name}` változó `{cell}` fejléce a(z) `{other}` változóként olvasódna vissza: nevezd át az egyiket
 @msg	the image `{path}` isn't followed: {r}	a kép nem lesz követve: `{path}`: {r}
 @msg	the image has no embedded pixels	a képnek nincsenek beágyazott képpontjai
 @msg	the image is empty	a kép üres
@@ -10619,13 +10554,11 @@ breakText	Glyphs	Glifák
 @msg	the image's pixels can't be read: {e}	a kép képpontjai nem olvashatók: {e}
 @msg	the image's transparency doesn't fit it	a kép átlátszósága nem illik a képhez
 @msg	the job would print more than {MAX_PAGES} pages	a feladat több mint {MAX_PAGES} oldalt nyomtatna
-@msg	the job would print more than {_1} pages	a feladat több mint {_1} oldalt nyomtatna
 @msg	the layers hold no art to mask	a rétegekben nincs maszkolható grafika
 @msg	the layout moved	az elrendezés elmozdult
 @msg	the library has a group `{name}` already	a könyvtárban már van ilyen csoport: `{name}`
 @msg	the library has no group `{name}`	a könyvtárban nincs ilyen csoport: `{name}`
 @msg	the library has no item `{item}`	a könyvtárban nincs ilyen elem: `{item}`
-@msg	the library has no item `{other}`	a könyvtárban nincs ilyen elem: `{other}`
 @msg	the library holds {MAX_GROUPS} groups already	a könyvtár már {MAX_GROUPS} csoportot tartalmaz
 @msg	the library holds {MAX_ITEMS} items of this kind already	a könyvtár már {MAX_ITEMS} ilyen fajta elemet tartalmaz
 @msg	the library's file is outside the read roots	a könyvtár fájlja kívül esik az olvasási gyökereken
@@ -10710,9 +10643,7 @@ breakText	Glyphs	Glifák
 @msg	the {_1} plate lies outside the file	ez a színkivonat a fájlon kívül esik: {_1}
 @msg	there are no colour swatches to draw	nincs kirajzolható színes színminta
 @msg	there is already a design named `{name}`	már van ilyen nevű diagramminta: `{name}`
-@msg	there is already a design named `{to}`	már van ilyen nevű diagramminta: `{to}`
 @msg	there is already a toolbar named `{name}`	már van ilyen nevű eszköztár: `{name}`
-@msg	there is already a toolbar named `{to}`	már van ilyen nevű eszköztár: `{to}`
 @msg	there is no library: create one first	nincs könyvtár: előbb hozz létre egyet
 @msg	these paths are too degenerate for Shaper	ezek az útvonalak túlságosan elfajultak az Alakformálóhoz
 @msg	this is a binary DXF file, which can't be read: save it from the CAD app as an ASCII DXF and open that	ez bináris DXF-fájl, amely nem olvasható: mentsd ASCII DXF-ként a CAD-alkalmazásból, és azt nyisd meg
@@ -10763,7 +10694,6 @@ breakText	Glyphs	Glifák
 @msg	unknown arrowhead {v}	ismeretlen nyílhegy: {v}
 @msg	unknown artboardLayout key `{k}` (layout, columns, spacing, rightToLeft)	ismeretlen artboardLayout kulcs: `{k}` (layout, columns, spacing, rightToLeft)
 @msg	unknown attribute `{attribute}`	ismeretlen attribútum: `{attribute}`
-@msg	unknown attribute `{k}`	ismeretlen attribútum: `{k}`
 @msg	unknown axis `{other}` (vertical|horizontal|free)	ismeretlen tengely: `{other}` (vertical|horizontal|free)
 @msg	unknown blend mode `{b}`	ismeretlen keverési mód: `{b}`
 @msg	unknown blend mode {b}	ismeretlen keverési mód: {b}
@@ -10773,7 +10703,6 @@ breakText	Glyphs	Glifák
 @msg	unknown character `{c}`	ismeretlen karakter: `{c}`
 @msg	unknown character style number field	ismeretlen karakterstílus-számmező
 @msg	unknown dither `{d}` (diffusion, pattern, noise or none)	ismeretlen dither: `{d}` (diffusion, pattern, noise vagy none)
-@msg	unknown effect `{e}`	ismeretlen effektus: `{e}`
 @msg	unknown end {e}	ismeretlen end: {e}
 @msg	unknown flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution or a saved one: see flattener.presets.list)	ismeretlen flattenerPreset: `{name}` (High Resolution, Medium Resolution, Low Resolution vagy egy mentett előbeállítás: lásd: flattener.presets.list)
 @msg	unknown format `{f}` (vcswatches, gpl, ase or css)	ismeretlen formátum: `{f}` (vcswatches, gpl, ase vagy css)
@@ -10781,13 +10710,10 @@ breakText	Glyphs	Glifák
 @msg	unknown graph type `{t}`	ismeretlen diagramtípus: `{t}`
 @msg	unknown grid colours `{name}` (one of {_1})	ismeretlen rácsszínek: `{name}` (ezek egyike kell: {_1})
 @msg	unknown gridType `{t}`	ismeretlen gridType: `{t}`
-@msg	unknown highlight `{v}`	ismeretlen highlight: `{v}`
 @msg	unknown intent `{i}`	ismeretlen intent: `{i}`
 @msg	unknown issue kind {id}	ismeretlen problémafajta: {id}
-@msg	unknown issue kind {v}	ismeretlen problémafajta: {v}
 @msg	unknown knockout state {k}	ismeretlen kiütési állapot: {k}
 @msg	unknown language `{language}` (one of {_1})	ismeretlen nyelv: `{language}` (ezek egyike kell: {_1})
-@msg	unknown language `{l}` (one of {_1})	ismeretlen nyelv: `{l}` (ezek egyike kell: {_1})
 @msg	unknown method `{m}` ({_1})	ismeretlen módszer: `{m}` ({_1})
 @msg	unknown mode `{other}` (gray, rgb, hsb, lab, cmyk or web)	ismeretlen mód: `{other}` (gray, rgb, hsb, lab, cmyk vagy web)
 @msg	unknown mode `{other}` (mono|cmyk)	ismeretlen mód: `{other}` (mono|cmyk)
@@ -10799,15 +10725,12 @@ breakText	Glyphs	Glifák
 @msg	unknown model `{other}` (keep, new or document)	ismeretlen modell: `{other}` (keep, new vagy document)
 @msg	unknown op {o}	ismeretlen op: {o}
 @msg	unknown order `{o}`: toggle, front, forward, backward or back	ismeretlen order: `{o}`; toggle, front, forward, backward vagy back lehet
-@msg	unknown overprints `{v}` (preserve, simulate or discard)	ismeretlen overprints: `{v}` (preserve, simulate vagy discard)
 @msg	unknown panel	ismeretlen panel
-@msg	unknown panel `{panel}`	ismeretlen panel: `{panel}`
 @msg	unknown parameter `{key}`	ismeretlen paraméter: `{key}`
 @msg	unknown pieLegend `{v}` (none, standard or wedges)	ismeretlen pieLegend: `{v}` (none, standard vagy wedges)
 @msg	unknown piePosition `{v}` (even, ratio or stacked)	ismeretlen piePosition: `{v}` (even, ratio vagy stacked)
 @msg	unknown pieSort `{v}` (none, all or first)	ismeretlen pieSort: `{v}` (none, all vagy first)
 @msg	unknown plate `{n}`	ismeretlen színkivonat: `{n}`
-@msg	unknown preference `{k}`	ismeretlen beállítás: `{k}`
 @msg	unknown profile {id} (see stroke.widthProfile.list)	ismeretlen profil: {id} (lásd: stroke.widthProfile.list)
 @msg	unknown proof target `{t}`	ismeretlen proofcél: `{t}`
 @msg	unknown quotes key `{k}` (double, single)	ismeretlen quotes kulcs: `{k}` (double, single)
@@ -10837,7 +10760,6 @@ breakText	Glyphs	Glifák
 @msg	value for `{var}` must match its variable kind	a(z) `{var}` értékének meg kell felelnie a változó típusának
 @msg	variable `{_1}` is already defined	a változó már definiálva van: `{_1}`
 @msg	variable `{name}` has no `trait`	a(z) `{name}` változónak nincs `trait` értéke
-@msg	variable `{name}` is already defined	a változó már definiálva van: `{name}`
 @msg	variable `{name}` is declared twice	a változó kétszer van deklarálva: `{name}`
 @msg	variable `{to}` already exists	már van ilyen változó: `{to}`
 @msg	view is required	a view kötelező
@@ -10855,11 +10777,9 @@ breakText	Glyphs	Glifák
 @msg	xpath needs the expression as a string	xpath: a kifejezést karakterláncként kell megadni
 @msg	zone needs an anchor: dock beside a panel with anchor, or in a new dock column with side (Start or End)	zone: anchor is kell hozzá; dokkolj egy panel mellé az anchor értékkel, vagy új dokkoszlopba a side értékkel (Start vagy End)
 @msg	zoom must be positive	zoom: pozitív érték kell
-@msg	{C}: no effect at index {list}	{C}: nincs effektus ennél az indexnél: {list}
 @msg	{DEFAULT_PRESET} is protected and stays	{DEFAULT_PRESET} védett, megmarad
 @msg	{DEFAULT_PRESET} is protected: save the settings under another name	{DEFAULT_PRESET} védett: mentsd a beállításokat más néven
 @msg	{GRANT_NOT_REMOVED}, and its settings and cache can't be moved back from {_1} to {_2}: {e}	{GRANT_NOT_REMOVED}, a beállításai és a gyorsítótára pedig nem helyezhetők vissza innen: {_1}, ide: {_2}: {e}
-@msg	{LABEL} produced an empty result	{LABEL}: az eredmény üres
 @msg	{_1} MB of document, at most {_2} MB	a dokumentum {_1} MB, legfeljebb {_2} MB lehet
 @msg	{_1} MB of images, at most {_2} MB	a képek összesen {_1} MB, legfeljebb {_2} MB lehet
 @msg	{_1} bytes of RGBA data for a {width} × {height} image	{_1} bájt RGBA-adat egy {width} × {height} méretű képhez
@@ -10884,22 +10804,17 @@ breakText	Glyphs	Glifák
 @msg	{_1}: not a folder of its own	{_1}: nem saját mappa
 @msg	{_1}: not a plain file	{_1}: nem egyszerű fájl
 @msg	{_1}: {_2} and {_3} are in the way	{_1}: útban van: {_2} és {_3}
-@msg	{code}: {0}	{code}: {0}
-@msg	{dest}: {e}	{dest}: {e}
-@msg	{dir}: {e}	{dir}: {e}
 @msg	{doc} has no folder	nincs mappája: {doc}
 @msg	{file} isn't linked	nincs csatolva: {file}
 @msg	{file} names more than one linked JavaScript file	{file}: egynél több csatolt JavaScript-fájlt nevez meg
 @msg	{folder} is not a package folder	nem csomagmappa: {folder}
 @msg	{folder}: more than {max} files and folders	{folder}: több mint {max} fájl és mappa
-@msg	{folder}: {e}	{folder}: {e}
 @msg	{g} is not a Live Paint group	nem Élő festés csoport: {g}
 @msg	{id} is not a slice	nem szelet: {id}
 @msg	{key} must be 0–{MAX_ADD_AROUND} pt	{key}: 0–{MAX_ADD_AROUND} pt kell
 @msg	{key} must be [x,y]	{key}: [x,y] kell
 @msg	{key} must be a percentage {min}..100	{key}: százalék kell, {min}..100
 @msg	{key} must be a positive number, not {n}	{key}: pozitív szám kell, ez nem az: {n}
-@msg	{key} must be a positive number, not {v}	{key}: pozitív szám kell, ez nem az: {v}
 @msg	{key} must be one of {_1}	{key}: ezek egyike kell: {_1}
 @msg	{key} must be {_1}, got {s}	{key}: ez kell: {_1}; kapott érték: {s}
 @msg	{key} must name a floating panel	{key}: lebegő panelt kell megneveznie
@@ -10912,9 +10827,7 @@ breakText	Glyphs	Glifák
 @msg	{k} is too long (at most {MAX_TEXT} characters)	{k}: túl hosszú (legfeljebb {MAX_TEXT} karakter)
 @msg	{k} must be > 0	{k}: > 0 érték kell
 @msg	{k} must be a number (pt) or a length such as "210 mm"	{k}: szám (pt) vagy hosszúság kell, például "210 mm"
-@msg	{k} must be a number from {min} to {max}	{k}: {min} és {max} közötti szám kell
 @msg	{k} must be a number or "auto"	{k}: szám vagy "auto" kell
-@msg	{k} must be a string	{k}: karakterlánc kell
 @msg	{k} must be text	{k}: szöveg kell
 @msg	{k} must be true or false	{k}: true vagy false kell
 @msg	{k} must be {{size?, position?}}	{k}: {{size?, position?}} kell
@@ -10928,10 +10841,8 @@ breakText	Glyphs	Glifák
 @msg	{label} must be a number from 1 to 10000	{label}: 1 és 10000 közötti szám kell
 @msg	{name} `{s}`: {ids}	{name} `{s}`: {ids}
 @msg	{name} is built in and can't be deleted	{name}: beépített elem, nem törölhető
-@msg	{name} must be a number	{name}: szám kell
 @msg	{name}: CRC or size mismatch	{name}: a CRC vagy a méret nem egyezik
 @msg	{name}: only this Affinity file's embedded preview could be read; use File › Open to see it with its warning, or export SVG or PDF from Affinity before placing	{name}: ennek az Affinity-fájlnak csak a beágyazott előnézete volt olvasható; a Fájl › Megnyitás paranccsal megnézheted a figyelmeztetésével együtt, vagy az elhelyezés előtt exportálj SVG-t vagy PDF-et az Affinityből
-@msg	{name}: {e}	{name}: {e}
 @msg	{native}; its embedded preview can't be read either ({e})	{native}; a beágyazott előnézete sem olvasható ({e})
 @msg	{path}: copy takes a DCS file only when its plates are inside it; relink to it where its plate files are	{path}: a copy csak akkor fogad DCS-fájlt, ha a színkivonatai benne vannak; ott csatold újra, ahol a színkivonatfájljai vannak
 @msg	{path}: larger than {_1} MB	{path}: nagyobb, mint {_1} MB
@@ -11024,7 +10935,6 @@ breakText	Glyphs	Glifák
 @msg	color book version {version} isn't supported (only 1)	a színkönyv verziója nem támogatott: {version} (csak 1)
 @msg	color books in color space {other} aren't supported (only RGB, CMYK and Lab)	a színkönyvek nem támogatottak ebben a színtérben: {other} (csak RGB, CMYK és Lab)
 @msg	file name too long to zip: {_1}	a fájlnév túl hosszú a zip-tömörítéshez: {_1}
-@msg	file name too long to zip: {name}	a fájlnév túl hosszú a zip-tömörítéshez: {name}
 @msg	freeform line {i}: {e}	szabad formájú vonal {i}: {e}
 @msg	freeform point {i}: {e}	szabad formájú pont {i}: {e}
 @msg	give `{key}` or `{other}`, not both	`{key}` vagy `{other}`: csak az egyiket add meg, ne mindkettőt

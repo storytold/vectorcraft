@@ -3097,7 +3097,10 @@ file-filter	Proof setups	Наборы настроек цветопробы
 	Retype scan mode ended	Режим сканирования перенабора завершён
 @msg	Retype scan mode ended	Режим сканирования перенабора завершён
 	Retype to Editable Text	Перенабрать в редактируемый текст
-@msg	Retype: no selected shape matches a glyph of an available font ({_1} checked){limit}	Перенабор: ни одна выделенная фигура не совпадает с глифом доступного шрифта (проверено: {_1}){limit}
+@msg	Retype: no selected shape matches a glyph of an available font ({checked} checked)	Перенабор: ни одна выделенная фигура не совпадает с глифом доступного шрифта (проверено: {checked})
+@msg	Retype: no selected shape matches a glyph of an available font ({checked} checked); processing limit reached, some shapes or image parts were omitted	Перенабор: ни одна выделенная фигура не совпадает с глифом доступного шрифта (проверено: {checked}); достигнут предел обработки, некоторые фигуры или части изображений пропущены
+@msg	Retype: no selected shape matches a glyph of an available font ({checked} checked); installed fonts not fully compared: {skipped}	Перенабор: ни одна выделенная фигура не совпадает с глифом доступного шрифта (проверено: {checked}); установленные шрифты, сравненные не полностью: {skipped}
+@msg	Retype: no selected shape matches a glyph of an available font ({checked} checked); processing limit reached, some shapes or image parts were omitted; installed fonts not fully compared: {skipped}	Перенабор: ни одна выделенная фигура не совпадает с глифом доступного шрифта (проверено: {checked}); достигнут предел обработки, некоторые фигуры или части изображений пропущены; установленные шрифты, сравненные не полностью: {skipped}
 @msg	Retype: select outlined text (paths or compound paths) or a readable placed image	Перенабор: выделите преобразованный в контуры текст (контуры или составные контуры) или читаемое помещённое изображение
 	Reverse Slice	Обратить дольку
 	Reversed	В обратном порядке
@@ -4160,7 +4163,9 @@ file-filter	Text	Текст
 @msg	The saved preferences could not be read, so older ones are used	Не удалось прочитать сохранённые настройки, поэтому используются более старые
 @msg	The saved preferences could not be read, so the defaults are used	Не удалось прочитать сохранённые настройки, поэтому используются настройки по умолчанию
 @msg	The saved preferences could not be read, so their backup is used	Не удалось прочитать сохранённые настройки, поэтому используется их резервная копия
-@msg	The saved value of {name} could not be read{suffix}	Не удалось прочитать сохранённое значение параметра «{name}»{suffix}
+@msg	The saved value of {name} could not be read	Не удалось прочитать сохранённое значение параметра «{name}»
+@msg	The saved value of {name} could not be read, so its default is used	Не удалось прочитать сохранённое значение параметра «{name}», поэтому используется значение по умолчанию
+@msg	The saved value of {name} could not be read, so the folder is not read until it is cleared and set again	Не удалось прочитать сохранённое значение параметра «{name}», поэтому папка не читается, пока параметр не будет очищен и задан снова
 @msg	The scaled character contour distance would be outside the supported range.	Масштабированное расстояние контура символа оказалось бы вне поддерживаемого диапазона.
 	The script asks to print these jobs. Its changes to the documents are kept whether or not you print.	Сценарий просит напечатать эти задания. Изменения, внесённые им в документы, сохранятся независимо от того, напечатаете вы их или нет.
 @msg	The script changed after its warning opened: check the warning again	Сценарий изменился после открытия предупреждения о нём: проверьте предупреждение ещё раз
@@ -5043,7 +5048,6 @@ file-filter	ZIP Archive	Архив ZIP
 @msg	`fidelity` applies to `points`, not `rect`	`fidelity` применяется к `points`, а не к `rect`
 @msg	`field` is not a string	`field` не является строкой
 @msg	`fields` holds {_1} items; at most {MAX_DIALOG_FIELDS}	в `fields` элементов: {_1}; допускается не более {MAX_DIALOG_FIELDS}
-@msg	`fields` holds {_1} items; at most {most}	в `fields` элементов: {_1}; допускается не более {most}
 @msg	`fields` is not a list	`fields` не является списком
 @msg	`fields` takes the place of `field` and `value`	`fields` заменяет `field` и `value`
 @msg	`fileAccess` must be true or false	`fileAccess` должно быть true или false
@@ -5414,14 +5418,12 @@ file-filter	ZIP Archive	Архив ZIP
 @msg	`{family}` is also the name of a composite font of the document, which hides that font	`{family}` также является именем составного шрифта в документе, который скрывает этот шрифт
 @msg	`{field}` can't take {value}	`{field}` не может принимать {value}
 @msg	`{field}` must be an object of options, not {value}	`{field}` должно быть объектом параметров, а не {value}
-@msg	`{field}` must be true or false	`{field}` должно быть true или false
 @msg	`{field}` takes a string	`{field}` принимает строку
 @msg	`{field}` takes no input now: its row is hidden or disabled	`{field}` сейчас не принимает ввод: его строка скрыта или отключена
 @msg	`{file}` is not an owned recovery copy	копия для восстановления `{file}` не принадлежит программе
 @msg	`{format}` has no color table: use gif or png8	у `{format}` нет таблицы цветов: используйте gif или png8
 @msg	`{f}` can be recovered as a copy but cannot be discarded	`{f}` можно восстановить как копию, но нельзя удалить
 @msg	`{id}` is a tool: toolbar.addTool adds tools	`{id}` является инструментом: инструменты добавляет toolbar.addTool
-@msg	`{id}` is a {_1}, not a panel	`{id}` имеет вид {_1} и не является панелью
 @msg	`{id}` is not a Quick Action or a menu bar item that a Quick Action can run	`{id}` не является быстрым действием или пунктом строки меню, который можно выполнить как быстрое действие
 @msg	`{id}` is not a step of a batch with `discard: true`	`{id}` не является шагом пакета с `discard: true`
 @msg	`{id}` is not the preview of a batch with `discard: true`	`{id}` не является предварительным просмотром пакета с `discard: true`
@@ -5470,7 +5472,6 @@ file-filter	ZIP Archive	Архив ZIP
 @msg	`{key}` must be true, false or null	`{key}` должно быть true, false или null
 @msg	`{key}` must be {_1} or {_2}	`{key}` должен быть {_1} или {_2}
 @msg	`{key}` must be {lo} or more, not {v}	`{key}` должно быть не меньше {lo}, а не {v}
-@msg	`{key}` must be {now} or {earlier}	`{key}` должен быть {now} или {earlier}
 @msg	`{key}` must contain only strings	`{key}` должно содержать только строки
 @msg	`{key}` must not be null: leave it out for the default	`{key}` не может быть null: опустите его, чтобы использовать значение по умолчанию
 @msg	`{key}` names "{name}" twice	`{key}` называет «{name}» дважды
@@ -5492,12 +5493,10 @@ file-filter	ZIP Archive	Архив ZIP
 @msg	`{k}` must be at most {max_length} characters	`{k}` должен быть не длиннее {max_length} символов
 @msg	`{k}` must be from {min} to {max}	`{k}` должен быть от {min} до {max}
 @msg	`{k}` must be positive	`{k}` должно быть положительным
-@msg	`{k}` must be true or false	`{k}` должно быть true или false
 @msg	`{k}` must have a value; leave it out to keep the one it has	`{k}` должно иметь значение; не указывайте его, чтобы сохранить текущее
 @msg	`{k}`: a person picks its files in the plug-in's dialog; give no value or []	`{k}`: файлы для него выбирает человек в диалоговом окне модуля; не задавайте значение или передайте []
 @msg	`{mime}` is not a copy	`{mime}` не является типом скопированных данных
 @msg	`{mime}` isn't a type of art to read	`{mime}` не является типом графики, который можно прочитать
-@msg	`{name}` can't be kept: {e}	`{name}` невозможно сохранить: {e}
 @msg	`{name}` has no `params`	у `{name}` нет `params`
 @msg	`{name}` has no text to open	в `{name}` нет текста для открытия
 @msg	`{name}` is carried by an open document: load its file with color.loadProfile to proof with it	профиль `{name}` встроен в открытый документ: загрузите его файл через color.loadProfile, чтобы выполнять по нему цветопробу
@@ -5655,7 +5654,6 @@ file-filter	ZIP Archive	Архив ZIP
 @msg	a group with a blend mode that hides the art below it in a knockout group was taken apart: where a mask mixes its objects, each blends on its own instead of their mix	группа с режимом наложения, скрывающая графику под ней в группе с вырезанием, разобрана: там, где маска смешивает её объекты, каждый накладывается отдельно, а не в виде их смеси
 @msg	a guide has `points`, `closed` and `dashed`, not `{_1}`	у направляющей есть `points`, `closed` и `dashed`, но не `{_1}`
 @msg	a held key can't invert `{id}`	удерживаемая клавиша не может инвертировать `{id}`
-@msg	a held key can't invert `{key}`	удерживаемая клавиша не может инвертировать `{key}`
 @msg	a host function returned a Symbol in a realm without Symbol	хост-функция вернула Symbol в области без Symbol
 @msg	a host function waited for its result where the run cannot pause	хост-функция ждала результат там, где запуск нельзя приостановить
 @msg	a host value names an object of a host class wrongly	значение хоста неверно называет объект класса хоста
@@ -5820,7 +5818,6 @@ file-filter	ZIP Archive	Архив ZIP
 @msg	a style name must not be empty	имя стиля не должно быть пустым
 @msg	a style name must not hold control characters	имя стиля не должно содержать управляющие символы
 @msg	a style named {name} already exists	стиль с именем {name} уже есть
-@msg	a style named {to} already exists	стиль с именем {to} уже есть
 @msg	a swatch is named `{name}` already	образец с именем `{name}` уже есть
 @msg	a swatch keeps no placement: give `patternMatrix` to paint.setFill or paint.setStroke	образец не хранит размещение: передайте `patternMatrix` в paint.setFill или paint.setStroke
 @msg	a symbol holds type that its text document doesn't make	символ содержит текст, который не создаётся его текстовым документом
@@ -6171,11 +6168,9 @@ text-item-loss	attributes (such as a URL or note)	атрибуты (наприм
 @msg	can't change to a standard canvas: these lie more than {limit} pt from the origin ({_1}); move them nearer first	нельзя перейти на стандартный холст: эти объекты лежат дальше {limit} pt от начала координат ({_1}); сначала переместите их ближе
 @msg	can't open `{_1}`: there isn't enough memory for the file	не удаётся открыть `{_1}`: для файла не хватает памяти
 @msg	can't open {path} in {_1}: {e}	не удаётся открыть {path} в {_1}: {e}
-@msg	can't open {path} in {_1}: {why}	не удаётся открыть {path} в {_1}: {why}
 @msg	can't open {path}: the path contains a quotation mark	не удаётся открыть {path}: путь содержит кавычку
 @msg	can't open {path}: {e}	не удаётся открыть {path}: {e}
 @msg	can't open {url}: it starts with '-'	не удаётся открыть {url}: адрес начинается с '-'
-@msg	can't open {url}: {e}	не удаётся открыть {url}: {e}
 @msg	can't parse shortcut `{text}`	не удаётся разобрать сочетание клавиш `{text}`
 @msg	can't place `{_1}`: {e}	не удалось поместить `{_1}`: {e}
 @msg	can't show {path}: {e}	не удаётся показать {path}: {e}
@@ -6538,7 +6533,6 @@ text-item-loss	flow around wrap objects	огибание объектов обт
 @msg	font folder: {_1} has id {actual}, expected {expected}	папка шрифтов: у {_1} id {actual}, ожидается {expected}
 @msg	font folder: {_1} has unreadable font data	папка шрифтов: в {_1} нечитаемые данные шрифта
 @msg	font folder: {_1} has {_2} bytes, not {size}; skipping its fonts	папка шрифтов: размер {_1} в байтах: {_2}, а не {size}; его шрифты пропущены
-@msg	font folder: {_1} has {len} bytes, not {size}; skipping its fonts	папка шрифтов: размер {_1} в байтах: {len}, а не {size}; его шрифты пропущены
 @msg	font index {id} failed its checks	индекс шрифтов {id} не прошёл проверки
 @msg	font index {id} is given twice	индекс шрифтов {id} задан дважды
 @msg	font names longer than 256 bytes were cut short	имена шрифтов длиннее 256 байт обрезаны
@@ -6611,7 +6605,7 @@ text-item-loss	flow around wrap objects	огибание объектов обт
 @msg	fonts that aren't available show in the fallback font until they are	недоступные шрифты отображаются запасным шрифтом, пока не станут доступны
 @msg	fonts that aren't available are drawn in the fallback font, {family} {style}: {_1} (install them, or replace them with Find Font)	недоступные шрифты заменены при отрисовке запасным шрифтом, {family} {style}: {_1} (установите их или замените через «Найти шрифт»)
 @msg	fonts that aren't available were written in the fallback font, {family} {style}: {_1} (install them, or replace them with Find Font)	недоступные шрифты заменены при записи запасным шрифтом, {family} {style}: {_1} (установите их или замените через «Найти шрифт»)
-@msg	fonts that aren't available{replacement}: {_1} (install them, or replace them with Find Font)	недоступные шрифты{replacement}: {_1} (установите их или замените через «Найти шрифт»)
+@msg	fonts that aren't available: {_1} (install them, or replace them with Find Font)	недоступные шрифты: {_1} (установите их или замените через «Найти шрифт»)
 @msg	fonts, kerning, dashes, patterns and swatch links of type past VectorCraft's limits were left out	шрифты, кернинг, штрихи, узоры и связи с образцами в тексте сверх пределов VectorCraft пропущены
 @msg	force {f} g is outside {_1} to {_2} g	усилие {f} g выходит за пределы от {_1} до {_2} g
 @msg	format must be dxf, dwg or hpgl	format должен быть dxf, dwg или hpgl
@@ -6800,7 +6794,7 @@ unread-kind	gradient meshes it can't read	градиентные сетки, к�
 @msg	hatch, pattern and interpolated fills were filled with their fill color	штриховки, узорные и интерполированные заливки заполнены своим цветом заливки
 @msg	hatched and patterned fills are filled solid	штриховки и заливки узором заливаются сплошным цветом
 @msg	hatches with too many boundary points to sort into islands are filled as if every loop were a boundary	штриховки, у которых слишком много точек границы для разбора на островки, заливаются так, будто каждый замкнутый контур является границей
-@msg	headers and footers	верхние и нижние колонтитулы
+word-story	headers and footers	верхние и нижние колонтитулы
 @msg	help.whatsNew takes no parameters	help.whatsNew не принимает параметров
 @msg	hexGap must be above minus the cell's width by row, or minus its height by column	hexGap должно быть больше минус ширины ячейки при расположении по строкам или минус её высоты при расположении по столбцам
 @msg	hexGap needs a hex grid: set hexGrid to auto, hexByRow, hexByColumn or matchShape, and leave out spaces, shifts and fixedTileCount	для hexGap нужна шестиугольная сетка: задайте hexGrid значение auto, hexByRow, hexByColumn или matchShape и не указывайте промежутки, сдвиги и fixedTileCount
@@ -7360,7 +7354,6 @@ font-technology	Variable	Вариативные
 @msg	no menu has the command {id}	ни в одном меню нет команды {id}
 @msg	no midpoint after stop {i} (the gradient has {n} stops)	после точки перехода {i} нет средней точки (в градиенте точек перехода: {n})
 @msg	no option class {class}	нет класса параметров {class}
-@msg	no option class {c}	нет класса параметров {c}
 @msg	no options	нет параметров
 @msg	no options dialog is open	нет открытого окна параметров
 @msg	no page size was stored; a US Letter page was used	размер страницы не был сохранён; использована страница US Letter
@@ -7426,7 +7419,6 @@ font-technology	Variable	Вариативные
 @msg	node {_1} is not an image or a linked file	узел {_1} не является изображением или связанным файлом
 @msg	non-native art (a placed PDF's content) that VectorCraft can't read is left out	нестандартная графика (содержимое помещённого PDF), которую VectorCraft не может прочитать, пропущена
 @msg	non-native art (a placed PDF's content) that VectorCraft can't read is left out ({_1})	нестандартная графика (содержимое помещённого PDF), которую VectorCraft не может прочитать, пропущена ({_1})
-@msg	non-native art (a placed PDF's content) that VectorCraft can't read is left out ({e})	нестандартная графика (содержимое помещённого PDF), которую VectorCraft не может прочитать, пропущена ({e})
 @msg	non-native art (a placed PDF's content) that VectorCraft can't read is left out ({why} with the placed PDF)	нестандартная графика (содержимое помещённого PDF), которую VectorCraft не может прочитать, пропущена ({why} в помещённом PDF)
 @msg	non-scaling stroke on {label} approximated: the text is stretched or skewed	немасштабируемая обводка на {label} передана приближённо: текст растянут или наклонён
 @msg	non-scaling stroke on {label} in a pattern, marker or reused element: it scales with the transform there	немасштабируемая обводка на {label} в узоре, маркере или повторно используемом элементе: там она масштабируется вместе с трансформацией
@@ -8059,7 +8051,7 @@ unread-kind	symbols	символы
 @msg	templateId must be a group id	templateId должно быть идентификатором группы
 @msg	text beyond the characters one document may hold (truncated)	текст сверх числа символов, которое может содержать один документ (обрезан)
 @msg	text beyond the work one document may hold (truncated)	текст сверх объёма работы, допустимого для одного документа (обрезан)
-@msg	text boxes in headers and footers	надписи в верхних и нижних колонтитулах
+word-story	text boxes in headers and footers	надписи в верхних и нижних колонтитулах
 @msg	text frames too short for their first line (made taller so the line shows)	текстовые фреймы, слишком низкие для первой строки (увеличены по высоте, чтобы строка была видна)
 @msg	text frames whose last lines hang out of them (made taller so the lines show)	текстовые фреймы, последние строки которых выступают за них (увеличены по высоте, чтобы строки были видны)
 @msg	text in a character set other than ASCII, Latin-1, UTF-8 and UTF-16 was read as Latin-1	текст в кодировке, отличной от ASCII, Latin-1, UTF-8 и UTF-16, прочитан как Latin-1
@@ -8248,11 +8240,16 @@ text-item-loss	text wrap	обтекание текстом
 @msg	the Word document's {notes} referred to in hidden or deleted text or in a field's instructions were left out	из документа Word пропущено: {notes}, на которые есть ссылки в скрытом или удалённом тексте или в инструкциях поля
 @msg	the Word document's {notes} in a number format VectorCraft doesn't have were numbered {numbers}	{notes} из документа Word в формате номеров, которого нет в VectorCraft, пронумерованы так: {numbers}
 @msg	the Word document's {notes} that restart their numbers on each page were numbered through each section instead	{notes} из документа Word с нумерацией, начинающейся заново на каждой странице, пронумерованы заново в каждом разделе
-@msg	the Word document's {notes} were left out: {why}	из документа Word пропущено: {notes} ({why})
-@msg	the Word document's {notes} were placed after its text{numbered}	{notes} из документа Word помещены после его текста{numbered}
-@msg	footnotes	сноски
-@msg	endnotes	концевые сноски
-@msg	, numbered from {first}	, нумерация с {first}
+@msg	the Word document's {notes} were placed after its text	{notes} из документа Word помещены после его текста
+@msg	the Word document's {notes} were placed after its text, numbered from {first}	{notes} из документа Word помещены после его текста, нумерация с {first}
+@msg	the Word document's {list} were left out	из документа Word пропущено: {list}
+word-story	comments	комментарии
+word-story	text boxes	надписи
+word-story	footnotes	сноски
+word-story	endnotes	концевые сноски
+word-story	list numbers, bullets and list indents	номера, маркеры и отступы списков
+word-story	theme fonts	шрифты темы
+word-story	styles	стили
 @msg	the Word document's {what} were left out: its package has no `{_1}`	из документа Word пропущено: {what}; в его пакете нет `{_1}`
 @msg	the XMP packet is too long for JPEG (at most {MAX_XMP} bytes)	пакет XMP слишком длинный для JPEG (байт не более {MAX_XMP})
 @msg	the XMP packet needs a JPEG file	для пакета XMP нужен файл JPEG
@@ -8441,7 +8438,6 @@ text-item-loss	text wrap	обтекание текстом
 @msg	the download failed: check your internet connection	загрузка не удалась: проверьте подключение к интернету
 @msg	the downloaded file isn't the font the list describes, so it was not installed	загруженный файл не является шрифтом, описанным в списке, поэтому он не установлен
 @msg	the drawing can't be read: {e}	невозможно прочитать чертёж: {e}
-@msg	the drawing can't be read: {why}	невозможно прочитать чертёж: {why}
 @msg	the drawing has 2,000,000 objects for each 64 MB of it: the parts of some leaders and multilines are not grouped	на каждые 64 МБ чертежа в нём 2 000 000 объектов: части некоторых выносок и мультилиний не сгруппированы
 @msg	the drawing has more dashed lines than can be kept: the rest are drawn solid	в чертеже больше пунктирных линий, чем можно сохранить: остальные рисуются сплошными
 @msg	the drawing has more objects or path points than VectorCraft reads back from its own files: save a copy in another format	в чертеже больше объектов или точек контуров, чем VectorCraft читает из своих файлов: сохраните копию в другом формате
@@ -8473,7 +8469,11 @@ text-item-loss	text wrap	обтекание текстом
 @msg	the exporter “{name}” stopped at its instruction budget (up to {_1} instructions for this export): no file was written	экспортёр «{name}» остановлен: исчерпан его лимит инструкций (до {_1} инструкций на этот экспорт); файл не записан
 @msg	the exporter “{name}” stopped at its time budget ({_1} s for this export): no file was written	экспортёр «{name}» остановлен: исчерпан его лимит времени ({_1} с на этот экспорт); файл не записан
 @msg	the exporter “{name}” stopped at its {what}: no file was written	экспортёр «{name}» остановлен: {what}; файл не записан
-@msg	the external reference `{full}` ({stored}){why}: it is left out	внешняя ссылка `{full}` ({stored}){why}: она пропущена
+@msg	the external reference `{name}` ({path}) is past the 256 MB allowance: it is left out	внешняя ссылка `{name}` ({path}) превышает допустимый объём 256 МБ: она пропущена
+@msg	the external reference `{name}` ({path}) isn't a drawing that can be read: it is left out	внешняя ссылка `{name}` ({path}) не является чертежом, который можно прочитать: она пропущена
+@msg	the external reference `{name}` ({path}) needs more memory than is free: it is left out	внешней ссылке `{name}` ({path}) нужно больше памяти, чем свободно: она пропущена
+@msg	the external reference `{name}` ({path}) wasn't found: it is left out	внешняя ссылка `{name}` ({path}) не найдена: она пропущена
+@msg	the external reference `{name}` ({path}): {why}: it is left out	внешняя ссылка `{name}` ({path}): {why}: она пропущена
 @msg	the external reference `{full}` names no drawing: it is left out	внешняя ссылка `{full}` не указывает на чертёж: она пропущена
 @msg	the file can't be read	невозможно прочитать файл
 @msg	the file can't be read as a font	невозможно прочитать файл как шрифт
@@ -8521,7 +8521,6 @@ text-item-loss	text wrap	обтекание текстом
 	the file is larger than 4 MB	файл больше 4 МБ
 @msg	the file is larger than {MAX_FILE} bytes	файл больше {MAX_FILE} байт
 @msg	the file is larger than {_1} MiB	файл больше {_1} МиБ
-@msg	the file is larger than {_1} bytes	файл больше {_1} байт
 @msg	the file is no longer in the plug-in store	файла больше нет в хранилище модулей
 @msg	the file is not a PDF or .ai file	файл не является файлом PDF или .ai
 @msg	the file is not a document	файл не является документом
@@ -8535,6 +8534,7 @@ text-item-loss	text wrap	обтекание текстом
 @msg	the file paints some layers in turns: where their art overlaps, it may be stacked in another order than in the file. The layers are {names}	файл рисует некоторые слои попеременно: там, где их графика перекрывается, порядок наложения может отличаться от порядка в файле. Слои: {names}
 @msg	the file paints some layers in turns: where their art overlaps, it may be stacked in another order than in the file. The layers are {names} and {n} more	файл рисует некоторые слои попеременно: там, где их графика перекрывается, порядок наложения может отличаться от порядка в файле. Слои: {names} и ещё {n}
 @msg	the file rectangle must be nonempty and within the rendering	прямоугольник файла должен быть непустым и находиться в пределах отрисованной области
+@msg	the file was changed or removed while it was read: open it again	файл был изменён или удалён во время чтения: откройте его снова
 @msg	the file was downloaded, but this style still isn't available	файл загружен, но это начертание всё ещё недоступно
 @msg	the file was replaced while it was opened	файл был заменён, пока открывался
 @msg	the file would be larger than {_1} MiB: export fewer with `names`	файл был бы больше {_1} МиБ: экспортируйте меньше наборов с помощью `names`
@@ -8794,8 +8794,10 @@ text-item-loss	text wrap	обтекание текстом
 @msg	the plot has too many paths to sort in full: the rest are drawn in paint order	на чертеже слишком много контуров для полной сортировки: остальные рисуются в порядке отрисовки
 @msg	the plot has too many paths to sort in full: the rest are drawn in paint order, each after the paths inside it	на чертеже слишком много контуров для полной сортировки: остальные рисуются в порядке отрисовки, каждый после контуров внутри него
 @msg	the plot leaves out {list}	в чертёж для плоттера не включено: {list}
-@msg	the plot{of} is empty	чертёж для плоттера{of} пуст
-@msg	the plot{of} is empty: it leaves out {list}	чертёж для плоттера{of} пуст: в него не включено: {list}
+@msg	the plot is empty	чертёж для плоттера пуст
+@msg	the plot is empty: it leaves out {list}	чертёж для плоттера пуст: в него не включено: {list}
+@msg	the plot of artboard {number} is empty	чертёж монтажной области {number} для плоттера пуст
+@msg	the plot of artboard {number} is empty: it leaves out {list}	чертёж монтажной области {number} для плоттера пуст: в него не включено: {list}
 @msg	the plug-in maps too much symbol art onto its objects: map it onto fewer objects, or use simpler symbols	модуль наносит на объекты слишком много графики символов: наносите на меньшее число объектов или используйте более простые символы
 @msg	the point cannot slide on this line within the tolerance and work limit	точку нельзя сдвинуть по этой линии в пределах допуска и объёма работы
 @msg	the point in `points` is on `center`	точка в `points` совпадает с `center`
@@ -9237,10 +9239,6 @@ text-item-loss	text wrap	обтекание текстом
 @msg	this is not a collection of text	это не коллекция текста
 @msg	this is not a page item	это не элемент страницы
 @msg	this is not a {class}	это не {class}
-@msg	this is not a {cls}	это не {cls}
-@msg	this is not a {c}	это не {c}
-@msg	this is not a {name}	это не {name}
-@msg	this is not a {what}	это не {what}
 @msg	this is not an HP-GL export	это не экспорт в HP-GL
 @msg	this is the file the document was read from, and reading it left things out ({what}): sending the job there would lose them for good. Choose another file	это файл, из которого прочитан документ, и при чтении часть содержимого пропущена ({what}): отправка задания туда уничтожила бы её безвозвратно. Выберите другой файл
 @msg	this is the file the document was read from, and reading it left things out ({what}; {n} more): sending the job there would lose them for good. Choose another file	это файл, из которого прочитан документ, и при чтении часть содержимого пропущена ({what}; ещё {n}): отправка задания туда уничтожила бы её безвозвратно. Выберите другой файл
@@ -9388,10 +9386,8 @@ unread-kind	type in a pattern	текст внутри узора
 @msg	unknown character attribute {key}	неизвестный атрибут символа {key}
 @msg	unknown character option {other}	неизвестный параметр символа {other}
 @msg	unknown command `{cmd}`	неизвестная команда `{cmd}`
-@msg	unknown command `{id}`	неизвестная команда `{id}`
 @msg	unknown command ui.character.{other}	неизвестная команда ui.character.{other}
 @msg	unknown command {FLOOD_FILL}	неизвестная команда {FLOOD_FILL}
-@msg	unknown command {SET_FOLD_ANGLE}	неизвестная команда {SET_FOLD_ANGLE}
 @msg	unknown connection {other}	неизвестное соединение {other}
 @msg	unknown contour setting `{key}` (distance, direction, corners)	неизвестный параметр контура `{key}` (distance, direction, corners)
 @msg	unknown dialog method	неизвестный метод диалогового окна
@@ -9417,12 +9413,12 @@ unread-kind	type in a pattern	текст внутри узора
 @msg	unknown parameter `{key}`; the command takes: remove	неизвестный параметр `{key}`; команда принимает: remove
 @msg	unknown parameter `{key}`; the command takes: tool	неизвестный параметр `{key}`; команда принимает: tool
 @msg	unknown parameter `{key}`; the command takes: {only}	неизвестный параметр `{key}`; команда принимает: {only}
-@msg	unknown plate `{n}`{note}	неизвестная пластина `{n}`{note}
+@msg	unknown plate `{n}` (a placed file could not be read)	неизвестная пластина `{n}` (не удалось прочитать размещённый файл)
+@msg	unknown plate `{n}` (a placed file has not been read, and `readFiles` is false)	неизвестная пластина `{n}` (размещённый файл не прочитан, а `readFiles` имеет значение false)
 @msg	unknown proof target `{target}`	неизвестная цель цветопробы `{target}`
 @msg	unknown set field `{key}`	неизвестное поле набора `{key}`
 @msg	unknown shape `{v}` (circle|ellipse|square|diamond|line|euclidean|elliptical|merging)	неизвестная форма `{v}` (circle|ellipse|square|diamond|line|euclidean|elliptical|merging)
 @msg	unknown stop field `{TINT_SOURCE}`	неизвестное поле точки перехода `{TINT_SOURCE}`
-@msg	unknown stop field `{key}`	неизвестное поле точки перехода `{key}`
 @msg	unknown style `{v}` ({_1})	неизвестный стиль `{v}` ({_1})
 @msg	unknown ui.dock operation `{other}`	неизвестная операция ui.dock `{other}`
 @msg	unknown unit `{name}`	неизвестная единица `{name}`
@@ -9593,7 +9589,6 @@ unread-kind	whole blends and masked objects with symbols that are left out	це�
 	{export} export failed: {error}	Сбой экспорта ({export}): {error}
 @msg	{e} ({sent} of {_1} print jobs were sent)	{e} (отправлено заданий печати: {sent} из {_1})
 @msg	{e} to cut with the open paths; select fewer paths	{e} для разрезания незамкнутыми контурами; выделите меньше контуров
-@msg	{e}.{m} is not available yet	{e}.{m} пока недоступно
 @msg	{e}; its editing data couldn't be read either ({why})	{e}; данные редактирования тоже не удалось прочитать ({why})
 @msg	{e}; select fewer objects	{e}; выделите меньше объектов
 @msg	{family} {style} can't be downloaded	{family} {style} невозможно загрузить
@@ -9729,8 +9724,6 @@ unread-kind	whole blends and masked objects with symbols that are left out	це�
 @msg	{ident} is used before it is initialized	{ident} используется до инициализации
 @msg	{id} gave no object	{id} не вернул объект
 @msg	{id} is not available	{id} недоступно
-@msg	{id} is not available now	{id} сейчас недоступно
-@msg	{id} takes no parameters	{id} не принимает параметров
 @msg	{key} end must be "start" or "end"	конец {key} должен быть "start" или "end"
 	{key} is already assigned to action {name}	{key} уже назначено действию {name}
 	{key} is already assigned to {name}	{key} уже назначено: {name}
@@ -10452,7 +10445,6 @@ page-box	Trim	Обрезной формат
 @msg	{name} sets no {what}: set it on the machine's panel	{name} не задаёт значение «{what}»: задайте его на панели устройства
 @msg	{name} sets the force and the acceleration together: give both, or neither	{name} задаёт усилие и ускорение вместе: укажите оба значения или ни одного
 @msg	{name}.prototype.{method} was called on a value that is not a {name}	{name}.prototype.{method} вызван для значения, не являющегося {name}
-@msg	{name}: larger than {MAX_FILE} bytes	{name}: больше {MAX_FILE} байт
 @msg	{name}: no usable RGB or CMYK transform to/from sRGB	{name}: нет пригодного преобразования RGB или CMYK в sRGB и обратно
 @msg	{name}: only area type and type on a path can be threaded	{name}: связывать можно только текст в области и текст по контуру
 @msg	{name}: outside the font folder	{name}: вне папки шрифтов
@@ -10949,19 +10941,15 @@ file-filter	Templates	Шаблоны
 @msg	{what} must be a Matrix	{what} должно быть объектом Matrix
 @msg	{what} must be a PerspectiveGridPlaneType value	{what} должно быть значением PerspectiveGridPlaneType
 @msg	{what} must be a color object	{what} должно быть объектом цвета
-@msg	{what} must be a finite number	{what} должно быть конечным числом
 @msg	{what} must be a number	{what} должно быть числом
 @msg	{what} must be a number above 0	{what} должно быть числом больше 0
-@msg	{what} must be a string	{what} должно быть строкой
 @msg	{what} must be a string or a number	{what} должно быть строкой или числом
 @msg	{what} must be a whole number from 0 to {_1}	{what}: нужно целое число от 0 до {_1}
 @msg	{what} must be a whole number from 1 or a range	{what} должно быть целым числом от 1 или диапазоном
 @msg	{what} must be a whole number from {lo} to {hi}	{what} должно быть целым числом от {lo} до {hi}
-@msg	{what} must be a whole number from {min} to {max}	{what} должно быть целым числом от {min} до {max}
 @msg	{what} must be a {c}	{what} должно быть объектом {c}
 @msg	{what}: must be a list of {n} numbers	{what}: нужен список из чисел, всего {n}
 @msg	{what} must be a {enumeration} value	{what} должно быть значением {enumeration}
-@msg	{what} must be a {e} value	{what} должно быть значением {e}
 @msg	{what} must be an RGBColor	{what} должно быть объектом RGBColor
 @msg	{what} must be an RGBColor, CMYKColor, GrayColor or LabColor	{what} должно быть RGBColor, CMYKColor, GrayColor или LabColor
 @msg	{what} must be an array of asset ids	{what} должно быть массивом идентификаторов ресурсов
@@ -10969,7 +10957,6 @@ file-filter	Templates	Шаблоны
 @msg	{what} must be an array of lengths	{what} должно быть массивом длин
 @msg	{what} must be an array of two numbers	{what} должно быть массивом из двух чисел
 @msg	{what} must be an integer from 0 to 2^53 - 1	{what} должно быть целым числом от 0 до 2^53 - 1
-@msg	{what} must be an object	{what} должно быть объектом
 @msg	{what} must be at least 0.0001 and at most 1000	{what} должно быть не меньше 0.0001 и не больше 1000
 @msg	{what} must be at least 1 and at most 776.19	{what} должно быть не меньше 1 и не больше 776.19
 @msg	{what} must be at least 1 point wide and tall	{what}: ширина и высота должны быть не меньше 1 пункта
@@ -10977,13 +10964,11 @@ file-filter	Templates	Шаблоны
 @msg	{what} must be finite	{what} должно быть конечным числом
 @msg	{what} must be from 0 to 100	{what} должно быть от 0 до 100
 @msg	{what} must be from 0 to 3999856 points	{what} должно быть от 0 до 3999856 пунктов
-@msg	{what} must be more than 0 and at most 3999856 points	{what} должно быть больше 0 и не больше 3999856 пунктов
 @msg	{what} must be true or false	{what} должно быть true или false
 @msg	{what} must have its right side right of its left side and its bottom below its top	{what}: правая сторона должна быть правее левой, а нижняя ниже верхней
 @msg	{what} must name a {kind}	{what} должно указывать {kind}
 @msg	{what} named {new} already exists	{what} с именем {new} уже существует
 @msg	{what} names no {kind}: {name}	{what}: нет такого {kind}: {name}
-@msg	{what} needs a File	для {what} нужен объект File
 @msg	{what} needs a length that is not 0	для {what} нужна длина, не равная 0
 @msg	{what} subpath {si} is not an open subpath of the path	{what}: вложенный контур {si} не является незамкнутым вложенным контуром этого контура
 @msg	{what} takes at most {MAX_DASHES} lengths	{what} принимает не более {MAX_DASHES} длин
@@ -14737,7 +14722,6 @@ axis	Both	Оба
 @msg	cannot read a property of {base}	невозможно прочитать свойство у {base}
 @msg	cannot set a property of {base}	невозможно задать свойство у {base}
 @msg	cannot define property '{key}': {why}	невозможно определить свойство '{key}': {why}
-@msg	cannot assign to property '{key}': {why}	невозможно присвоить значение свойству '{key}': {why}
 @msg	cannot delete property '{key}'	невозможно удалить свойство '{key}'
 @msg	cannot declare function {ident}	невозможно объявить функцию {ident}
 @msg	invalid assignment target	недопустимая цель присваивания
@@ -14944,7 +14928,6 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	aiVersion 7 writes legacy .ai files, not .ait templates	aiVersion 7 записывает устаревшие файлы .ai, а не шаблоны .ait
 @msg	Saved recovery data for {title}	Сохранены данные восстановления для {title}
 @msg	Saved to User Defined: {_1}	Сохранено в «Пользовательский»: {_1}
-@msg	Saved {path}	Сохранено: {path}
 @msg	Select text or click into text with the Type tool to insert glyphs	Выделите текст или щёлкните внутри текста инструментом «Текст», чтобы вставить глифы
 @msg	Shape Builder: no region under the pointer	Создание фигур: под указателем нет области
 @msg	Fill Area: no enclosed area under the pointer	Заливка области: под указателем нет замкнутой области
@@ -14972,9 +14955,7 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	`globalAdjust` must be an object	`globalAdjust` должно быть объектом
 @msg	`sampleSize` must be 1, 3 or 5	`sampleSize` должно быть 1, 3 или 5
 @msg	`stops` must be an array	`stops` должно быть массивом
-@msg	`{key}` must be an array	`{key}` должно быть массивом
 @msg	`svg` must be an object of SVG options (see document.formats)	`svg` должно быть объектом параметров SVG (см. document.formats)
-@msg	`{_1}` is no save command	`{_1}` не является командой сохранения
 @msg	`{area}` is no recovery area name	`{area}` не является именем области восстановления
 @msg	`{color}` is not a colour (#rrggbb or a preset name)	`{color}` не является цветом (#rrggbb или именем набора)
 @msg	`{id}` has no envelope dialog	`{id}` не имеет диалогового окна оболочки
@@ -14994,7 +14975,6 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	`{key}` must be a whole number between {min} and {max} (got {x})	`{key}` должно быть целым числом от {min} до {max} (получено {x})
 @msg	`{key}` must be between {min} and {max} (got {x})	`{key}` должно быть от {min} до {max} (получено {x})
 @msg	`{key}` must be one of {_1}	`{key}` должно быть одним из: {_1}
-@msg	`{key}` must be true or false	`{key}` должно быть true или false
 @msg	`top` and `below` can't both be true	`top` и `below` не могут одновременно быть true
 @msg	`select` must be true or false	`select` должно быть true или false
 @msg	`minAnchors` and `maxAnchors` must be whole numbers	`minAnchors` и `maxAnchors` должны быть целыми числами
@@ -15017,7 +14997,6 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	`{name}` isn't a colour swatch	`{name}` не является цветовым образцом
 @msg	a process color can't colorize a grayscale image with transparency: use a spot color, black or white	составной цвет не может раскрасить изображение в оттенках серого с прозрачностью: используйте плашечный цвет, чёрный или белый
 @msg	`{path}` must be a bool or an object of bools	`{path}` должно быть логическим значением или объектом логических значений
-@msg	`{s}` is not a colour (#rrggbb or a preset name)	`{s}` не является цветом (#rrggbb или именем набора)
 @msg	`{tool}` isn't a Liquify tool	`{tool}` не является инструментом пластики
 @msg	`{tool}` isn't a freehand tool	`{tool}` не является инструментом рисования от руки
 @msg	`{to}` is not an available name	`{to}` не является доступным именем
@@ -15061,7 +15040,6 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	a page tree kid isn't a reference	потомок дерева страниц не является ссылкой
 @msg	a page tree node has no kids	узел дерева страниц не имеет потомков
 @msg	a page's placement is not finite	размещение страницы не конечно
-@msg	a preset named `{_1}` exists	набор с именем `{_1}` уже существует
 @msg	`name` is empty	параметр `name` пуст
 @msg	`newName` is empty	параметр `newName` пуст
 @msg	`{name}` is a built-in preset and can't change: save it under another name	встроенный набор `{name}` нельзя изменить: сохраните его под другим именем
@@ -15101,7 +15079,6 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	action step {_1} (`{id}`) failed: {reason}	шаг действия {_1} (`{id}`) не выполнен: {reason}
 @msg	brightness must be dark|mediumDark|mediumLight|light	brightness должен быть dark|mediumDark|mediumLight|light
 @msg	can't encode the document: {0}	не удалось закодировать документ: {0}
-@msg	can't parse shortcut `{c}`	не удалось разобрать сочетание `{c}`
 @msg	can't parse shortcut `{s}` for `{k}`	не удалось разобрать сочетание `{s}` для `{k}`
 @msg	can't save version {0}: VectorCraft writes versions {MIN_VERSION} to {VERSION}	не удалось сохранить версию {0}: VectorCraft записывает версии от {MIN_VERSION} до {VERSION}
 @msg	can't write .{ext} images	не удалось записать изображения .{ext}
@@ -15209,7 +15186,6 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	no app to open files here	здесь нет приложения для открытия файлов
 @msg	no artboard	нет монтажной области
 @msg	no artboard {i} (0-based; the document has {_1})	нет монтажной области {i} (счёт с 0; в документе {_1})
-@msg	no artboard {i} (0-based; the document has {count})	нет монтажной области {i} (счёт с 0; в документе {count})
 @msg	no artboards named	монтажные области не указаны
 @msg	no artwork	нет рисунка
 @msg	no blend options	нет параметров перехода
@@ -15221,7 +15197,6 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	no catalog	нет каталога
 @msg	no changes since the last save	нет изменений с момента последнего сохранения
 @msg	no clock to keep a heartbeat by	нет часов для поддержания сигнала
-@msg	no colour group `{g}`	нет цветовой группы `{g}`
 @msg	no cross-reference table	нет таблицы перекрёстных ссылок
 @msg	no current layer	нет текущего слоя
 @msg	no data	нет данных
@@ -15243,7 +15218,6 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	no free recovery area	нет свободной области восстановления
 @msg	no gradient stop or freeform point is selected	не выделена ни точка перехода градиента, ни произвольная точка
 @msg	no graphic style `{name}`	нет графического стиля `{name}`
-@msg	no graphic style `{n}`	нет графического стиля `{n}`
 @msg	no interaction in progress	нет взаимодействия в процессе
 @msg	no key object	нет ключевого объекта
 @msg	Align to Key Object isn't available with the Artboard tool	«Выровнять по ключевому объекту» недоступно с инструментом «Монтажная область»
@@ -15254,16 +15228,12 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	art painted with `{name}` can't be its tile	графика, окрашенная узором `{name}`, не может быть его плиткой
 @msg	no perspective grid preset named `{name}`	нет набора сетки перспективы с именем `{name}`
 @msg	no plug-in {0} is installed	модуль {0} не установлен
-@msg	no plug-in {id} is installed	модуль {id} не установлен
 @msg	no point {i} (the gradient has {_1})	нет точки {i} (в градиенте {_1})
 @msg	no preset editor	нет редактора наборов
 @msg	no previous transform	нет предыдущего преобразования
-@msg	no print preset named `{base}`	нет набора печати с именем `{base}`
-@msg	no print preset named `{name}`	нет набора печати с именем `{name}`
 @msg	no print service	нет службы печати
 @msg	no revert command	нет команды возврата
 @msg	no saved PDF preset named `{name}` (built-in presets are read-only: start a new one from them)	нет сохранённого набора PDF с именем `{name}` (встроенные наборы доступны только для чтения: создайте новый на их основе)
-@msg	no saved preset named `{name}`	нет сохранённого набора с именем `{name}`
 @msg	no saved preset named `{name}` to rename	нет сохранённого набора с именем `{name}` для переименования
 @msg	no saved presets	нет сохранённых наборов
 @msg	no saved print preset named `{name}` ({DEFAULT_PRESET} is protected: start a new one from it)	нет сохранённого набора печати с именем `{name}` ({DEFAULT_PRESET} защищён: создайте новый на его основе)
@@ -15399,7 +15369,6 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	the SVG's style sheets take too long to match	сопоставление таблиц стилей SVG занимает слишком много времени
 @msg	the SVG's styles expand to more than {0} MB	после развёртывания стили SVG занимают более {0} МБ
 @msg	scale must be a number from {_1} to {_2}, not {_3}	scale должен быть числом от {_1} до {_2}, а не {_3}
-@msg	scale must be a number from {_1} to {_2}, not {s}	scale должен быть числом от {_1} до {_2}, а не {s}
 @msg	select (or target) objects whose appearance isn't basic	выделите (или укажите как объект) объекты, оформление которых не является основным
 @msg	select a Live Paint group	выделите группу быстрой заливки
 @msg	select a blend	выделите переход
@@ -15533,7 +15502,6 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	the stroke has no weight	у обводки нет толщины
 @msg	the thumbnail image is malformed	изображение миниатюры повреждено
 @msg	the top object must be a path, compound path or text object to use as a clipping mask	верхний объект должен быть контуром, составным контуром или текстовым объектом, чтобы использовать его как маску обрезки
-@msg	the {tool} tool has no options	инструмент {tool} не имеет параметров
 @msg	there are no objects to release	нет объектов для освобождения
 @msg	there are no printer settings to open here	здесь нет настроек принтера для открытия
 @msg	this PostScript file can't be read ({why}): save it as PDF or SVG in the app that made it	этот файл PostScript невозможно прочитать ({why}): сохраните его как PDF или SVG в приложении, которое его создало
@@ -15544,10 +15512,8 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	this is not a PostScript file	это не файл PostScript
 @msg	tool shortcuts must be a single key (optionally with Shift)	сочетания инструментов должны быть одной клавишей (необязательно с Shift)
 @msg	truncated	усечено
-@msg	unknown command `{0}`	неизвестная команда `{0}`
 @msg	step {step} of “{action}” runs the unknown command `{command}`	шаг {step} действия «{action}» выполняет неизвестную команду `{command}`
 @msg	unknown command `{0}`; did you mean `{1}`?	неизвестная команда `{0}`; возможно, имелась в виду `{1}`?
-@msg	unknown effect `{id}`	неизвестный эффект `{id}`
 @msg	unknown format	неизвестный формат
 @msg	unknown format `{f}` (Save writes {_1})	неизвестный формат `{f}` (сохранение записывает {_1})
 @msg	unknown freeform mode `{m}` (points, lines)	неизвестный режим произвольной формы `{m}` (points, lines)
@@ -15581,7 +15547,6 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	unknown preset `{name}`: not a built-in or saved preset (see imageTrace.presets)	неизвестный набор `{name}`: не встроенный и не сохранённый (см. imageTrace.presets)
 @msg	unknown side `{other}` (left|right|top|bottom)	неизвестная сторона `{other}` (left|right|top|bottom)
 @msg	unknown tool `{tool}`	неизвестный инструмент `{tool}`
-@msg	unknown tool `{t}`	неизвестный инструмент `{t}`
 @msg	unknown tool or command `{key}`	неизвестный инструмент или команда `{key}`
 @msg	unknown workspace (one of {_1})	неизвестная рабочая среда (одна из: {_1})
 @msg	unsupported: {0}	не поддерживается: {0}
@@ -15605,7 +15570,6 @@ variable-list-end	{0}, {1}	{0} и {1}
 @msg	workspace name can't be empty	имя рабочей среды не может быть пустым
 @msg	x and y must be finite	x и y должны быть конечными
 @msg	{C}: no effect at index {from}	{C}: нет эффекта с индексом {from}
-@msg	{_1} failed: {e}	{_1} завершился с ошибкой: {e}
 @msg	{_1} files can be opened but not written (see document.formats)	файлы {_1} можно открыть, но не записать (см. document.formats)
 @msg	{_1} files are written by file.saveAsTemplate	файлы {_1} записывает file.saveAsTemplate
 @msg	{_1} font families available	доступно семейств шрифтов: {_1}
@@ -15637,7 +15601,6 @@ variable-list-end	{0}, {1}	{0} и {1}
 @msg	Couldn't paste: the document it was pasted in was closed	Не удалось вставить: документ, в который выполнялась вставка, был закрыт
 @msg	Saved {path} with {_1} note(s): {first}	Сохранено: {path} с примечаниями ({_1}) : {first}
 @msg	Exported {what} with {_1} note(s): {first}	Экспортировано: {what} с примечаниями ({_1}) : {first}
-@msg	Exported {what}	Экспортировано: {what}
 @msg	Saved {n} files beside {path}	Сохранено файлов: {n} рядом с {path}
 @msg	Saving	Сохранение
 @msg	Saving {_1}	Сохранение {_1}
@@ -16257,7 +16220,6 @@ lighting	Light	Свет
 @msg	its 3D effect builds no solid	его 3D-эффект не строит тела
 @msg	bevel must be none or one of {_1}, or custom with {BEVEL_PROFILE}	bevel должен быть none, одним из: {_1}, или custom с {BEVEL_PROFILE}
 @msg	bevel custom needs {BEVEL_PROFILE}, the bevel's points	для bevel custom нужен {BEVEL_PROFILE}, точки фаски
-@msg	{BEVEL_NAME} must be a string	{BEVEL_NAME} должно быть строкой
 @msg	{BEVEL_PROFILE} must be 2 to {most} [x, y] points, each share between 0 and 1, from [0, 0] (the cap's edge) to [1, 1] (the side wall)	{BEVEL_PROFILE} должен содержать от 2 до {most} точек [x, y], каждая доля от 0 до 1, от [0, 0] (край торца) до [1, 1] (боковая стенка)
 @msg	{_1} can't build solids from this art: its symbol instances, blends and clipping groups hold too many objects	{_1}: нельзя построить тела из этой иллюстрации: её экземпляры символов, переходы и обтравочные группы содержат слишком много объектов
 @msg	{label} can't build a solid from the instance of symbol "{symbol}": the symbol's art isn't available	{label}: нельзя построить тело из экземпляра символа «{symbol}»: иллюстрация символа недоступна
@@ -16278,12 +16240,8 @@ lighting	Light	Свет
 @msg	shadow must be true or false	shadow должен быть true или false
 @msg	shadowPosition must be behind or below	shadowPosition должен быть behind или below
 @msg	{key} must be a number from {min} to {max}	{key} должно быть числом от {min} до {max}
-@msg	each of `{GRAPHICS}` must be an object	каждый элемент `{GRAPHICS}` должен быть объектом
 @msg	`{GRAPHICS}` entries take symbol, face, x, y, scale and rotation, not `{k}`	элементы `{GRAPHICS}` принимают symbol, face, x, y, scale и rotation, а не `{k}`
-@msg	each of `{GRAPHICS}` needs `symbol`, the name of a symbol	каждому элементу `{GRAPHICS}` нужен `symbol`, имя символа
 @msg	`{GRAPHICS}` face must be front, back or side	face в `{GRAPHICS}` должен быть front, back или side
-@msg	`{GRAPHICS}` {key} must be a number from {lo} to {hi}	{key} в `{GRAPHICS}` должен быть числом от {lo} до {hi}
-@msg	`{GRAPHICS}` must be an array	`{GRAPHICS}` должен быть массивом
 @msg	Graphics map onto the Plane, Extrude, Revolve and Inflate object types	Графика наносится на объекты типов «Плоскость», «Выдавливание», «Вращение» и «Надувание»
 @msg	Revolve maps graphics onto its side: map them onto the front	«Вращение» наносит графику на свою боковую поверхность: размещайте её на передней стороне
 @msg	Inflate maps graphics onto its front and back, not onto a side	«Надувание» наносит графику на переднюю и заднюю стороны, а не на боковую поверхность
@@ -16317,7 +16275,6 @@ lighting	Light	Свет
 @msg	Sent “{title}” to {to}. The spooler replied: {note}	“{title}” отправлено: {to}. Ответ очереди печати: {note}
 @msg	the default printer	принтер по умолчанию
 @msg	raster effects on object {object}: requested {requested} ppi, achieved {achieved} ppi due to the 64 million pixel cap	растровые эффекты объекта {object}: запрошено {requested} ppi, получено {achieved} ppi из-за ограничения в 64 миллиона пикселей
-@msg	unknown parameter `{key}`; the command takes: {keys}	неизвестный параметр `{key}`; команда принимает: {keys}
 @msg	the params must be an object, not {got}	параметры должны быть объектом, а не {got}
 @msg	unknown parameter `{path}`; the object takes no keys	неизвестный параметр `{path}`; объект не принимает ключей
 @msg	unknown parameter `{path}`; it takes: {keys}	неизвестный параметр `{path}`; принимает: {keys}
@@ -16688,12 +16645,10 @@ axis	Y Axis	Ось Y
 @msg	`notice` must be a string with visible text	`notice` должен быть строкой с видимым текстом
 @msg	a live effect runs while the document is drawn, so it can't be `heavy`	динамический эффект выполняется во время отрисовки документа, поэтому он не может быть `heavy`
 @msg	an exporter always gets an export's budget: leave `budget` out	модуль экспорта всегда получает бюджет экспорта: не указывайте `budget`
-@msg	“{_1}” asks for a heavy budget (each run up to {minutes} minutes and {times} times the usual instructions): a person has to approve it in the desktop app, or pass `allowHeavy: true` in a session started with --allow-plugin-grants	«{_1}» запрашивает большой вычислительный бюджет (каждый запуск до {minutes} минут и в {times} раз больше инструкций, чем обычно): его должен одобрить человек в настольном приложении, либо передайте `allowHeavy: true` в сеансе, запущенном с --allow-plugin-grants
 # Plug-in host messages: manifests, modules, runs and plug-in output
 @msg	`name` must be 1-64 printable characters	`name` должен содержать 1-64 печатаемых символа
 @msg	`version`, `description` or `author` is too long	`version`, `description` или `author` слишком длинное
 @msg	`warnings` must be a list of strings	`warnings` должно быть списком строк
-@msg	`{k}` must be one of {_1}	`{k}` должно быть одним из: {_1}
 @msg	`{k}` must be {what}	`{k}` должно быть: {what}
 @msg	an exporter declares 1 to {MAX_EXTENSIONS} `extensions`	модуль экспорта объявляет от 1 до {MAX_EXTENSIONS} `extensions`
 @msg	at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`	вне групп может быть не более {MAX_UNGROUPED} параметров: задайте остальным `group`
@@ -16707,7 +16662,6 @@ axis	Y Axis	Ось Y
 @msg	invalid parameter name {k}	недопустимое имя параметра {k}
 @msg	manifest is not UTF-8	манифест не в кодировке UTF-8
 @msg	manifest is too long (limit {MAX_MANIFEST_BYTES} bytes)	манифест слишком длинный (предел {MAX_MANIFEST_BYTES} байт)
-@msg	manifest is {_1} bytes (limit {MAX_MANIFEST_BYTES})	манифест занимает {_1} байт (предел {MAX_MANIFEST_BYTES})
 @msg	module is {_1} bytes (limit {_2})	модуль занимает {_1} байт (предел {_2})
 @msg	needs approval: it asks for {0}, which the user grants when installing it on its own	требуется одобрение: он запрашивает {0}, что пользователь разрешает при отдельной установке
 @msg	not JSON: {e}	не JSON: {e}
@@ -16715,7 +16669,6 @@ axis	Y Axis	Ось Y
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} parameters	у типа функции больше параметров, чем допускает предел ({MAX_FUNC_TYPE_VALUES})
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} results	у типа функции больше результатов, чем допускает предел ({MAX_FUNC_TYPE_VALUES})
 @msg	parameter `{k}`: {what}	параметр `{k}`: {what}
-@msg	parameter `{name}`: {what}	параметр `{name}`: {what}
 @msg	plug-in parameters must be a JSON object	параметры модуля должны быть объектом JSON
 @msg	the module must export its linear memory as `memory`	модуль должен экспортировать свою линейную память как `memory`
 @msg	the module must export `{name}` with the type {signature}	модуль должен экспортировать `{name}` с типом {signature}
@@ -16738,7 +16691,6 @@ axis	Y Axis	Ось Y
 @msg	{_1} is not a file	{_1} не является файлом
 @msg	{_1} is {_2} bytes (limit {_3})	{_1} занимает {_2} байт (предел {_3})
 @msg	{_1} objects (limit {MAX_OBJECTS})	объектов: {_1} (предел {MAX_OBJECTS})
-@msg	{at}: {msg}	{at}: {msg}
 @msg	{what} points outside memory	{what} указывает за пределы памяти
 @msg	`angle` must be a number	`angle` должно быть числом
 @msg	`aspect` must be from 0.01 to 100	`aspect` должно быть от 0.01 до 100
@@ -16767,7 +16719,6 @@ axis	Y Axis	Ось Y
 @msg	`visibleWhen` names at most {MAX_CONDITIONS} parameters	`visibleWhen` указывает не более {MAX_CONDITIONS} параметров
 @msg	`visibleWhen` takes `{other}`'s values, of a checkbox or a choice	`visibleWhen` принимает значения `{other}`, флажка или списка вариантов
 @msg	`visible` must be true or false	`visible` должно быть true или false
-@msg	`{key}` must be a number from {_1} to {_2}	`{key}` должно быть числом от {_1} до {_2}
 @msg	`{key}` must be an array of at most {MAX_ITEMS} entries	`{key}` должно быть массивом не более чем из {MAX_ITEMS} элементов
 @msg	a color default must be a color object or a hex string such as "#3a7bd5"	цвет по умолчанию должен быть объектом цвета или шестнадцатеричной строкой, например "#3a7bd5"
 @msg	a color object or a hex string such as "#3a7bd5"	объект цвета или шестнадцатеричная строка, например "#3a7bd5"
@@ -17998,7 +17949,6 @@ anchor	Points:	Точки:
 @msg	the shape's numbers are out of range	значения фигуры вне допустимого диапазона
 @msg	`kind` must be one of: rectangle, ellipse, polygon, star, ring, arrow, cross, heart, gear, bubble	`kind` должно быть одним из: rectangle, ellipse, polygon, star, ring, arrow, cross, heart, gear, bubble
 @msg	`count` must be a whole number from 3 to 1000	`count` должно быть целым числом от 3 до 1000
-@msg	`{key}` must be from {lo} to {hi}	`{key}` должно быть от {lo} до {hi}
 # Smart Pen add-on (Object › Plug-ins › Smart Pen): its tool, panel, commands and messages.
 	Smart Pen	Умное перо
 	Smart Pen Tool	Инструмент «Умное перо»
@@ -18020,7 +17970,6 @@ anchor	Points:	Точки:
 @msg	`t` must be from 0 to 1	`t` должно быть от 0 до 1
 @msg	`segment` must be "straight" or "curved"	`segment` должно быть "straight" или "curved"
 @msg	`mode` must be "free", "keepAngles" or "symmetric"	`mode` должно быть "free", "keepAngles" или "symmetric"
-@msg	`{key}` must be [x, y]	`{key}` должно быть [x, y]
 
 # Unit Converter add-on (Object › Plug-ins › Unit Converter): its panel.
 	Unit Converter	Конвертер единиц
@@ -18041,15 +17990,12 @@ anchor	Points:	Точки:
 	Dot Color from Art	Цвет точек из рисунка
 	Basic Character Formats	Основные форматы символов
 	Case	Регистр
-@msg	{label} must be a number	{label} должно быть числом
 @msg	{label} must be a number of at least 0.1	{label} должно быть числом не меньше 0,1
 	Advanced Character Formats	Дополнительные форматы символов
 	Basic Paragraph Formats	Основные форматы абзацев
 	Composition	Компоновка
 	Horizontal Scale	Масштаб по горизонтали
 	Vertical Scale	Масштаб по вертикали
-@msg	{label} must be a number from {min} to {max}	{label} должно быть числом от {min} до {max}
-@msg	{label} must be a whole number from {min} to {max}	{label} должно быть целым числом от {min} до {max}
 	Character Color	Цвет символов
 	OpenType Features	Функции OpenType
 	Stylistic Sets	Стилистические наборы
@@ -18623,7 +18569,6 @@ shape	Open	Открытый
 @msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	изображения содержат больше {MAX_PIXEL_BYTES} байт пикселей
 @msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	вывод содержит `{kind}`, которого нет в `outputKinds` модуля импорта
 @msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	текст занимает больше {MAX_TEXT_TOTAL} байт
-@msg	unknown field `{key}`	неизвестное поле `{key}`
 @msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} пикселей (предел {MAX_IMAGE_SIDE} пикселей на сторону)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	файл больше {MAX_INPUT_BYTES} байт, которые читает модуль импорта
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	модуль импорта объявляет от 1 до {MAX_EXTENSIONS} `extensions`
@@ -18658,7 +18603,6 @@ shape	Open	Открытый
 	Align New Objects to Pixel Grid	Выравнивать новые объекты по пиксельной сетке
 	Not Aligned to Pixel Grid	Не выровненные по пиксельной сетке
 @msg	only paths and compound paths can be aligned to the pixel grid	по пиксельной сетке можно выровнять только контуры и составные контуры
-@msg	side is left or right, not `{s}`	side — это left или right, а не `{s}`
 	Ignore All	Пропустить все
 	Add to Dictionary	Добавить в словарь
 	No Suggestions	Нет вариантов
@@ -18873,7 +18817,6 @@ shape	Open	Открытый
 @msg	`align` must be a string	`align` должно быть строкой
 @msg	`anchors` must be an array of [subpath, anchor] pairs	`anchors` должно быть массивом пар [subpath, anchor]
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {k}	`anchors` должно содержать индексы опорных точек (0, 1, 2…), а не {k}
-@msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors` должно содержать индексы опорных точек (0, 1, 2…), а не {v}
 @msg	`answer` for this {kind} dialog must be one of: {_1}	`answer` для этого диалогового окна {kind} должно быть одним из: {_1}
 @msg	`artboard` must be the index of an artboard of the document	`artboard` должно быть индексом монтажной области документа
 @msg	`artboardsAt` must be [x, y]	`artboardsAt` должно быть [x, y]
@@ -19077,7 +19020,6 @@ shape	Open	Открытый
 @msg	`values` must name hex, rgb, cmyk, lab or gray	`values` должно указывать hex, rgb, cmyk, lab или gray
 @msg	`values` names a kind twice	`values` указывает один вид дважды
 @msg	`version` must be 0 or {_1}	`version` должно быть 0 или {_1}
-@msg	`version` must be 0 or {newest}	`version` должно быть 0 или {newest}
 @msg	`warichuAlign` must be one of {_1}	`warichuAlign` должно быть одним из: {_1}
 @msg	`warichuLines` must be a whole number from {_1} to {_2}	`warichuLines` должно быть целым числом от {_1} до {_2}
 @msg	`weight` must be from 0.01 to 1000 pt	`weight` должно быть от 0.01 до 1000 pt
@@ -19093,7 +19035,6 @@ shape	Open	Открытый
 @msg	`{KEY}` entry {n}: unknown key `{k}`	`{KEY}`, запись {n}: неизвестный ключ `{k}`
 @msg	`{KEY}` entry {n}: {_1} is not a type object	`{KEY}`, запись {n}: {_1} не является текстовым объектом
 @msg	`{KEY}` is empty	`{KEY}` пусто
-@msg	`{KEY}` must be a list	`{KEY}` должно быть списком
 @msg	`{KEY}` takes at most {MAX_PARAGRAPH_INDENTS} entries (got {_1})	`{KEY}` принимает не более {MAX_PARAGRAPH_INDENTS} записей (получено {_1})
 @msg	`{KEY}` takes no `{other}` beside it	`{KEY}` не допускает `{other}` рядом с собой
 @msg	`{_1}` can't be edited or removed	`{_1}` нельзя изменить или удалить
@@ -19131,7 +19072,6 @@ shape	Open	Открытый
 @msg	`{key}` must be from 0 to 180 degrees, not {a}	`{key}` должно быть от 0 до 180 градусов, а не {a}
 @msg	`{key}` must be from 0 to {MAX_DISTANCE} pt	`{key}` должно быть от 0 до {MAX_DISTANCE} pt
 @msg	`{key}` must be from 0.01 to 1000 pt	`{key}` должно быть от 0.01 до 1000 pt
-@msg	`{key}` must be from {_1} to {shift_max}	`{key}` должно быть от {_1} до {shift_max}
 @msg	`{key}` must be from {lo} to {hi}, not {v}	`{key}` должно быть от {lo} до {hi}, а не {v}
 @msg	`{key}` must be one of auto, always, never	`{key}` должно быть одним из: auto, always, never
 @msg	`{key}` must be one of miter, round, bevel	`{key}` должно быть одним из: miter, round, bevel
@@ -19145,12 +19085,8 @@ shape	Open	Открытый
 @msg	`{k}` is true or false	`{k}` принимает true или false
 @msg	`{k}` isn't an export setting: {_1}	`{k}` не является параметром экспорта: {_1}
 @msg	`{k}` must be a byte offset	`{k}` должно быть смещением в байтах
-@msg	`{k}` must be a number	`{k}` должно быть числом
 @msg	`{k}` must be a number of points	`{k}` должно быть числом в пунктах
-@msg	`{k}` must be a string	`{k}` должно быть строкой
-@msg	`{k}` must be a whole number	`{k}` должно быть целым числом
 @msg	`{k}` must be from {lo} to {hi} for {key}	`{k}` должно быть от {lo} до {hi} для {key}
-@msg	`{k}` must be {what}, not {v}	`{k}` должно быть {what}, а не {v}
 @msg	`{l}` isn't a global or spot colour	`{l}` не является глобальным или плашечным цветом
 @msg	`{m}` isn't a bitmap: use clipboard.importSvg, importPdf or importText	`{m}` не является растровым изображением: используйте clipboard.importSvg, importPdf или importText
 @msg	`{name}` can't be deleted	`{name}` нельзя удалить
@@ -19159,7 +19095,6 @@ shape	Open	Открытый
 @msg	`{name}` can't be edited this way	`{name}` нельзя изменить таким способом
 @msg	`{name}` can't be renamed	`{name}` нельзя переименовать
 @msg	`{name}` can't name a folder	`{name}` не может быть именем папки
-@msg	`{name}` has no art to place	в `{name}` нет графики для помещения
 @msg	`{name}` has no text to place	в `{name}` нет текста для помещения
 @msg	`{name}` in the Word document is not UTF-8 or UTF-16 text	`{name}` в документе Word не является текстом UTF-8 или UTF-16
 @msg	`{name}` in the Word document is not well-formed XML: {e}	`{name}` в документе Word не является корректным XML: {e}
@@ -19173,7 +19108,6 @@ shape	Open	Открытый
 @msg	`{name}` is built in and stays	`{name}` встроен и не удаляется
 @msg	`{name}` takes a paint of its own kind (colour, gradient or pattern)	`{name}` принимает краску только своего вида (цвет, градиент или узор)
 @msg	`{name}`: {_1}: {e}	`{name}`: {_1}: {e}
-@msg	`{n}` can't be deleted	`{n}` нельзя удалить
 @msg	`{n}` can't be merged	`{n}` нельзя объединить
 @msg	`{n}` can't be moved	`{n}` нельзя переместить
 @msg	`{n}` is not a colour swatch	`{n}` не является цветовым образцом
@@ -19235,9 +19169,7 @@ shape	Open	Открытый
 @msg	a pattern layer's colors hold something else	цвета слоя узора содержат что-то другое
 @msg	a pattern named `{n}` exists	узор с именем `{n}` уже существует
 @msg	a plug-in with id {_1} is already installed	модуль с идентификатором {_1} уже установлен
-@msg	a preset named `{n}` exists	набор с именем `{n}` уже существует
 @msg	a print presets file with over {_1} presets	файл наборов печати, в котором больше {_1} наборов
-@msg	a profile is already called {n}	профиль с именем {n} уже существует
 @msg	a property descriptor cannot have both a value or writable and a get or set	дескриптор свойства не может одновременно содержать value или writable и get или set
 @msg	a property descriptor must be an object	дескриптор свойства должен быть объектом
 @msg	a property's {name} must be a function or undefined	{name} свойства должно быть функцией или undefined
@@ -19249,14 +19181,12 @@ shape	Open	Открытый
 @msg	a string holds an escape sequence JSON does not have	строка содержит escape-последовательность, которой нет в JSON
 @msg	a string is not closed	строка не закрыта
 @msg	a style named `{name}` already exists	стиль с именем `{name}` уже существует
-@msg	a style named `{to}` already exists	стиль с именем `{to}` уже существует
 @msg	a swatch needs a colour, gradient or pattern	образцу нужен цвет, градиент или узор
 @msg	a symbol named `{n}` already exists	символ с именем `{n}` уже существует
 @msg	a theme has 1 to {THEME_SIZE} colours	в теме от 1 до {THEME_SIZE} цветов
 @msg	a theme is already called {name} (replace: "{name}" overwrites it)	тема с именем {name} уже существует (replace: "{name}" перезапишет её)
 @msg	a toolbar name has at most {MAX_NAME} characters	имя панели инструментов содержит не более {MAX_NAME} символов
 @msg	a view named `{_1}` exists	вид с именем `{_1}` уже существует
-@msg	a view named `{name}` exists	вид с именем `{name}` уже существует
 @msg	a workspace keeps at most {MAX} toolbars	рабочая среда хранит не более {MAX} панелей инструментов
 @msg	a {_1} series can't go in a {_2} graph	ряд типа {_1} нельзя поместить в диаграмму типа {_2}
 @msg	aiVersion {v}: "pdf" (PDF-compatible, the default) or "7" (legacy .ai, version 7)	aiVersion {v}: "pdf" (совместимый с PDF, по умолчанию) или "7" (устаревший .ai, версия 7)
@@ -19280,8 +19210,6 @@ shape	Open	Открытый
 @msg	an image couldn't be decoded and is missing from the picture	изображение не удалось декодировать, и его нет на рисунке
 @msg	an image is too large for DXF and was left out	изображение слишком велико для DXF и пропущено
 @msg	an image of {_1} MB, at most {_2} MB	изображение размером {_1} МБ при допустимых {_2} МБ
-@msg	an image of {declared_w} × {declared_h} pixels is too large to draw	изображение размером {declared_w} × {declared_h} пикселей слишком велико для отрисовки
-@msg	an image of {width} × {height} pixels is too large to draw	изображение размером {width} × {height} пикселей слишком велико для отрисовки
 @msg	an image of {w} × {h} pixels is too large to convert (at most {_1} pixels)	изображение размером {w} × {h} пикселей слишком велико для преобразования (не более {_1} пикселей)
 @msg	an index must be a whole number	индекс должен быть целым числом
 @msg	an inline graphic has no glyphs	у встроенной в строку графики нет глифов
@@ -19331,13 +19259,11 @@ shape	Open	Открытый
 @msg	automation path rejected: the folder's name isn't valid text	путь автоматизации отклонён: имя папки не является допустимым текстом
 @msg	automation path rejected: {_1} isn't valid text	путь автоматизации отклонён: {_1} не является допустимым текстом
 @msg	automation path rejected: {why}: {path}	путь автоматизации отклонён: {why}: {path}
-@msg	axis must be "vertical", "horizontal" or an angle in degrees, not `{given}`	axis должно быть "vertical", "horizontal" или углом в градусах, а не `{given}`
 @msg	backgroundContents must be transparent or white	backgroundContents должно быть transparent или white
 @msg	bad AES key	недопустимый ключ AES
 @msg	bad `runs`: {e}	недопустимое `runs`: {e}
 @msg	bad arrowScale	недопустимое arrowScale
 @msg	bad base64	недопустимый base64
-@msg	bad color {c}	недопустимый цвет {c}
 @msg	bad colour	недопустимый цвет
 @msg	bad colour in `colors`	недопустимый цвет в `colors`
 @msg	bad colour {v}	недопустимый цвет {v}
@@ -19373,7 +19299,6 @@ shape	Open	Открытый
 @msg	can't encrypt the PDF: {why}	невозможно зашифровать PDF: {why}
 @msg	can't linearise the PDF: {why}	невозможно линеаризовать PDF: {why}
 @msg	can't open `{_1}`: {_2}	невозможно открыть `{_1}`: {_2}
-@msg	can't open `{_1}`: {e}	невозможно открыть `{_1}`: {e}
 @msg	can't open `{name}`: not a format VectorCraft reads (see document.formats)	невозможно открыть `{name}`: VectorCraft не читает этот формат (см. document.formats)
 @msg	can't place `{name}`: not a format VectorCraft reads (see document.formats)	невозможно поместить `{name}`: VectorCraft не читает этот формат (см. document.formats)
 @msg	can't read back the written PDF: {e}	невозможно прочитать записанный PDF: {e}
@@ -19442,7 +19367,6 @@ shape	Open	Открытый
 @msg	data set `{name}` is declared twice	набор данных `{name}` объявлен дважды
 @msg	data takes at most {MAX_DATA} keys at once	data принимает не более {MAX_DATA} ключей за раз
 @msg	dataset `{name}` already exists	набор данных `{name}` уже существует
-@msg	dataset `{to}` already exists	набор данных `{to}` уже существует
 @msg	date `{d}`: YYYY-MM-DD	дата `{d}`: YYYY-MM-DD
 @msg	decoded data is too large	декодированные данные слишком велики
 @msg	define a variable first	сначала определите переменную
@@ -19496,9 +19420,6 @@ shape	Open	Открытый
 @msg	flipProfile must be along|across, got {o}	flipProfile должно быть along|across, получено {o}
 @msg	folders `{f}`: none, rows, format, item or itemFormat	folders `{f}`: none, rows, format, item или itemFormat
 @msg	folders deeper than {MAX_BATCH_DEPTH} levels	папки глубже {MAX_BATCH_DEPTH} уровней
-@msg	folders deeper than {MAX_DEPTH} levels	папки глубже {MAX_DEPTH} уровней
-@msg	font family `{family}` is not available	семейство шрифтов `{family}` недоступно
-@msg	font family `{tf}` is not available	семейство шрифтов `{tf}` недоступно
 @msg	format `{f}`: pdf or postscript	формат `{f}`: pdf или postscript
 @msg	format `{f}`: text or json	формат `{f}`: text или json
 @msg	format is `{format}`	формат: `{format}`
@@ -19615,7 +19536,6 @@ shape	Open	Открытый
 @msg	invalid colour {c}	недопустимый цвет {c}
 @msg	invalid delta	недопустимое приращение
 @msg	invalid group	недопустимая группа
-@msg	invalid object id {v}: expected a non-negative integer	недопустимый идентификатор объекта {v}: ожидается неотрицательное целое число
 @msg	invalid point	недопустимая точка
 @msg	invalid regular expression flag '{_1}'	недопустимый флаг регулярного выражения '{_1}'
 @msg	invalid regular expression: {m}	недопустимое регулярное выражение: {m}
@@ -19708,8 +19628,6 @@ shape	Open	Открытый
 @msg	missing `type`	отсутствует `type`
 @msg	missing `value`	отсутствует `value`
 @msg	missing `word`	отсутствует `word`
-@msg	missing `{key}`	отсутствует `{key}`
-@msg	missing `{k}`	отсутствует `{k}`
 @msg	missing anchor	отсутствует anchor
 @msg	missing anchors	отсутствует anchors
 @msg	missing anchors [[subpath, anchor]…]	отсутствует anchors [[subpath, anchor]…]
@@ -19778,27 +19696,19 @@ shape	Open	Открытый
 @msg	no appearance item {index}	нет элемента оформления {index}
 @msg	no arrowheads file here	здесь нет файла стрелок
 @msg	no artboard {_1}	нет монтажной области {_1}
-@msg	no artboard {artboard} (0-based; the document has {_1})	нет монтажной области {artboard} (отсчёт от 0; всего в документе: {_1})
 @msg	no asset {id}	нет ресурса {id}
 @msg	no asset {id} (see assets.list)	нет ресурса {id} (см. assets.list)
 @msg	no assets to export	нет ресурсов для экспорта
 @msg	no assets yet: collect art for export first (assets.add)	ресурсов пока нет: сначала соберите графику для экспорта (assets.add)
-@msg	no brush named `{n}`	нет кисти с именем `{n}`
 @msg	no character at byte {start}	нет символа по байту {start}
 @msg	no character has code {code}	нет символа с кодом {code}
 @msg	no colour	нет цвета
-@msg	no colour group `{group}`	нет цветовой группы `{group}`
-@msg	no colour group `{name}`	нет цветовой группы `{name}`
 @msg	no custom arrowhead {name} (see stroke.arrowheads.list)	нет пользовательской стрелки {name} (см. stroke.arrowheads.list)
 @msg	no data sets	нет наборов данных
 @msg	no dataset named `{from}`	нет набора данных с именем `{from}`
-@msg	no dataset named `{name}`	нет набора данных с именем `{name}`
 @msg	no datasets	нет наборов данных
 @msg	no design named `{name}`	нет дизайна с именем `{name}`
-@msg	no design named `{n}`	нет дизайна с именем `{n}`
-@msg	no design named `{old}`	нет дизайна с именем `{old}`
 @msg	no encoder for {_1} yet	кодировщика для {_1} пока нет
-@msg	no export preset `{name}` (see document.exportPresets.list)	нет набора настроек экспорта `{name}` (см. document.exportPresets.list)
 @msg	no file to open	нет файла для открытия
 @msg	no folder: pass `path` or set Preferences › Plug-ins & Scratch Disks › Additional Plug-ins Folder	нет папки: передайте `path` или задайте «Настройки › Модули & Рабочие диски › Папка дополнительных модулей»
 @msg	no fonts to look for: they are all available	нет шрифтов для поиска: все они доступны
@@ -19812,26 +19722,20 @@ shape	Open	Открытый
 @msg	no images in the folder	в папке нет изображений
 @msg	no instructions	нет инструкций
 @msg	no item at index {_1}	нет элемента с индексом {_1}
-@msg	no item at index {from}	нет элемента с индексом {from}
 @msg	no item at one of the indices {idx}	нет элемента по одному из индексов {idx}
 @msg	no layer	нет слоя
 @msg	no layer to rename	нет слоя для переименования
 @msg	no layer {id} (see layer.list)	нет слоя {id} (см. layer.list)
 @msg	no layers to export	нет слоёв для экспорта
-@msg	no library `{key}`	нет библиотеки `{key}`
 @msg	no metafile format	нет формата метафайла
 @msg	no object {_1}	нет объекта {_1}
 @msg	no objects	нет объектов
 @msg	no parent layer	нет родительского слоя
 @msg	no perspective grid preset named `{b}` (see perspective.presets.list)	нет набора сетки перспективы с именем `{b}` (см. perspective.presets.list)
-@msg	no perspective grid preset named `{n}`	нет набора сетки перспективы с именем `{n}`
 @msg	no point selected (give `index`)	точка не выделена (укажите `index`)
 @msg	no preset called `{from}` (see file.newPresets)	нет набора с именем `{from}` (см. file.newPresets)
-@msg	no preset called `{name}` (see file.newPresets)	нет набора с именем `{name}` (см. file.newPresets)
-@msg	no preset named `{n}`	нет набора с именем `{n}`
 @msg	no print preset named `{b}` (see print.presets.list)	нет набора печати с именем `{b}` (см. print.presets.list)
 @msg	no print preset named `{name}` (presets: {_1})	нет набора печати с именем `{name}` (наборы: {_1})
-@msg	no print preset named `{n}`	нет набора печати с именем `{n}`
 @msg	no profile named `{name}`	нет профиля с именем `{name}`
 @msg	no random numbers ({e})	нет случайных чисел ({e})
 @msg	no readable files in the folder	в папке нет читаемых файлов
@@ -19861,26 +19765,15 @@ shape	Open	Открытый
 @msg	no such objects	таких объектов нет
 @msg	no such path anchor, or the path would reach past the canvas	такой опорной точки контура нет, или контур вышел бы за пределы холста
 @msg	no such rows	таких строк нет
-@msg	no swatch `{keep}`	нет образца `{keep}`
-@msg	no swatch `{n}`	нет образца `{n}`
 @msg	no swatch `{n}` (swatches and colour groups move separately)	нет образца `{n}` (образцы и цветовые группы перемещаются отдельно)
-@msg	no swatch library `{key}` (see swatch.library.list)	нет библиотеки образцов `{key}` (см. swatch.library.list)
 @msg	no swatch library `{key}` (see swatch.library.list; "document": the document's swatches)	нет библиотеки образцов `{key}` (см. swatch.library.list; "document": образцы документа)
 @msg	no swatch library `{key}` (see swatch.library.list; "{DOCUMENT_SWATCHES}": the document's swatches)	нет библиотеки образцов `{key}` (см. swatch.library.list; "{DOCUMENT_SWATCHES}": образцы документа)
-@msg	no swatch named `{n}`	нет образца с именем `{n}`
 @msg	no swatch or colour group `{n}`	нет образца или цветовой группы `{n}`
 @msg	no swatch or colour group `{n}` in `{_1}`	нет образца или цветовой группы `{n}` в `{_1}`
-@msg	no symbol named `{_1}`	нет символа с именем `{_1}`
-@msg	no symbol named `{name}`	нет символа с именем `{name}`
 @msg	no text objects selected	текстовые объекты не выделены
-@msg	no toolbar named `{_1}`	нет панели инструментов с именем `{_1}`
-@msg	no toolbar named `{name}`	нет панели инструментов с именем `{name}`
 @msg	no tracing preset `{preset}` (see imageTrace.presets)	нет набора трассировки `{preset}` (см. imageTrace.presets)
 @msg	no user library folder here (save with a path, or without one to get the data)	здесь нет папки пользовательских библиотек (сохраните с путём или без пути, чтобы получить данные)
 @msg	no variable named `{from}`	нет переменной с именем `{from}`
-@msg	no variable named `{name}`	нет переменной с именем `{name}`
-@msg	no variable named `{var}`	нет переменной с именем `{var}`
-@msg	no variable named `{v}`	нет переменной с именем `{v}`
 @msg	no view named `{name}`	нет вида с именем `{name}`
 @msg	node {_1} already has the text variable `{_2}`	у узла {_1} уже есть текстовая переменная `{_2}`
 @msg	node {_1} is not a graph	узел {_1} не является диаграммой
@@ -19942,7 +19835,6 @@ shape	Open	Открытый
 @msg	object {_1}: a hollow Extrude & Bevel has no caps: turn on Cap to map a graphic	объект {_1}: у полого эффекта «Выдавливание и фаска» нет торцов: включите «Окончание», чтобы наложить графику
 @msg	object {_1}: with a depth of 0 the object has one face: map its graphics onto the front	объект {_1}: при глубине 0 у объекта одна грань: наложите его графику на переднюю сторону
 @msg	object {_1}: {_2}	объект {_1}: {_2}
-@msg	object {_1}: {e}	объект {_1}: {e}
 @msg	object {_1}: {name} at index {index} has no lighting presets; set its lights with effect.setParams	объект {_1}: у {name} с индексом {index} нет наборов освещения; задайте источники света через effect.setParams
 @msg	object {id} has anchors 0–{_1} for `corners`, not {past}	у объекта {id} для `corners` есть опорные точки 0–{_1}, а не {past}
 @msg	object {id} has {n} anchors, so no anchor {past}	у объекта {id} опорных точек: {n}, поэтому опорной точки {past} нет
@@ -19989,7 +19881,6 @@ shape	Open	Открытый
 @msg	page thumbnail: {e}	миниатюра страницы: {e}
 @msg	page {page} of the PDF has no objects	на странице {page} файла PDF нет объектов
 @msg	page {page}: `{file}` has {n} {artboards}	страница {page}: в `{file}` {n} {artboards}
-@msg	page {page}: `{name}` has {n} {pages}	страница {page}: в `{name}` {n} {pages}
 @msg	pages must be a range such as "2-3" or a page number, not {v}	pages должно быть диапазоном, например "2-3", или номером страницы, а не {v}
 @msg	pages: {e}	pages: {e}
 @msg	panel position must be finite	положение панели должно быть конечным
@@ -20128,7 +20019,6 @@ shape	Open	Открытый
 @msg	settings must be an object	settings должно быть объектом
 @msg	show `{show}`: all, missing, modified or embedded	show `{show}`: all, missing, modified или embedded
 @msg	show must be true or false	show должно быть true или false
-@msg	side is left or right, not `{v}`	side принимает left или right, а не `{v}`
 @msg	size must be "small", "medium", "large" or a number of points over 0 up to {_1}	size должно быть "small", "medium", "large" или числом в пунктах больше 0 и не больше {_1}
 @msg	size must be positive	size должно быть положительным
 @msg	sizeMode is "fixed" or "pressure", not `{other}`	sizeMode принимает "fixed" или "pressure", а не `{other}`
@@ -20227,7 +20117,6 @@ shape	Open	Открытый
 @msg	the document already has an SVG filter named {name}	в документе уже есть фильтр SVG с именем {name}
 @msg	the document has another SVG filter named {name}: use svgFilter.apply, or svgFilter.define with `replace` to edit it	в документе есть другой фильтр SVG с именем {name}: используйте svgFilter.apply или, чтобы изменить его, svgFilter.define с `replace`
 @msg	the document has no SVG filter named {name}	в документе нет фильтра SVG с именем {name}
-@msg	the document has no SVG filter named {r}	в документе нет фильтра SVG с именем {r}
 @msg	the document has no color swatches	в документе нет цветовых образцов
 @msg	the document's swatches hold {_1} colors; the document reduction takes at most 255	образцы документа содержат цветов: {_1}; редукция document принимает не более 255
 @msg	the editing data's hash has no place	для хеша данных редактирования нет места
@@ -20250,7 +20139,6 @@ shape	Open	Открытый
 @msg	the graphic's document has no artboard	в документе графики нет монтажной области
 @msg	the grommet inset is too large for the banner	отступ люверсов слишком велик для баннера
 @msg	the guide is hidden or locked	направляющая скрыта или заблокирована
-@msg	the header `{cell}` for `{name}` would read back as the variable `{other}`: rename one of them	заголовок `{cell}` для `{name}` при чтении дал бы переменную `{other}`: переименуйте одну из них
 @msg	the hem is too deep for the banner	подгиб слишком широк для баннера
 @msg	the image `{path}` isn't followed: {r}	переход к изображению `{path}` не выполняется: {r}
 @msg	the image has no embedded pixels	у изображения нет встроенных пикселей
@@ -20262,13 +20150,11 @@ shape	Open	Открытый
 @msg	the image's pixels can't be read: {e}	пиксели изображения невозможно прочитать: {e}
 @msg	the image's transparency doesn't fit it	прозрачность изображения не соответствует ему
 @msg	the job would print more than {MAX_PAGES} pages	задание напечатало бы больше {MAX_PAGES} страниц
-@msg	the job would print more than {_1} pages	задание напечатало бы больше {_1} страниц
 @msg	the layers hold no art to mask	в слоях нет графики для маски
 @msg	the layout moved	расположение изменилось
 @msg	the library has a group `{name}` already	в библиотеке уже есть группа `{name}`
 @msg	the library has no group `{name}`	в библиотеке нет группы `{name}`
 @msg	the library has no item `{item}`	в библиотеке нет элемента `{item}`
-@msg	the library has no item `{other}`	в библиотеке нет элемента `{other}`
 @msg	the library holds {MAX_GROUPS} groups already	в библиотеке уже наибольшее число групп: {MAX_GROUPS}
 @msg	the library holds {MAX_ITEMS} items of this kind already	в библиотеке уже наибольшее число элементов этого вида: {MAX_ITEMS}
 @msg	the library's file is outside the read roots	файл библиотеки находится вне папок, разрешённых для чтения
@@ -20354,9 +20240,7 @@ shape	Open	Открытый
 @msg	the {_1} plate lies outside the file	пластина {_1} находится за пределами файла
 @msg	there are no colour swatches to draw	нет цветовых образцов для отрисовки
 @msg	there is already a design named `{name}`	дизайн с именем `{name}` уже существует
-@msg	there is already a design named `{to}`	дизайн с именем `{to}` уже существует
 @msg	there is already a toolbar named `{name}`	панель инструментов с именем `{name}` уже существует
-@msg	there is already a toolbar named `{to}`	панель инструментов с именем `{to}` уже существует
 @msg	there is no banner to mark	нет баннера для разметки
 @msg	there is no library: create one first	библиотеки нет: сначала создайте её
 @msg	these paths are too degenerate for Shaper	эти контуры слишком вырождены для Shaper
@@ -20408,8 +20292,6 @@ shape	Open	Открытый
 @msg	unknown alignToPath `{a}`	неизвестное значение alignToPath `{a}`
 @msg	unknown arrowhead {v}	неизвестная стрелка {v}
 @msg	unknown artboardLayout key `{k}` (layout, columns, spacing, rightToLeft)	неизвестный ключ artboardLayout `{k}` (layout, columns, spacing, rightToLeft)
-@msg	unknown attribute `{attribute}`	неизвестный атрибут `{attribute}`
-@msg	unknown attribute `{k}`	неизвестный атрибут `{k}`
 @msg	unknown axis `{other}` (vertical|horizontal|free)	неизвестная ось `{other}` (vertical|horizontal|free)
 @msg	unknown blend mode `{b}`	неизвестный режим наложения `{b}`
 @msg	unknown blend mode {b}	неизвестный режим наложения {b}
@@ -20419,7 +20301,6 @@ shape	Open	Открытый
 @msg	unknown character `{c}`	неизвестный символ `{c}`
 @msg	unknown character style number field	неизвестное числовое поле стиля символов
 @msg	unknown dither `{d}` (diffusion, pattern, noise or none)	неизвестный дизеринг `{d}` (diffusion, pattern, noise или none)
-@msg	unknown effect `{e}`	неизвестный эффект `{e}`
 @msg	unknown end {e}	неизвестное значение end {e}
 @msg	unknown flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution or a saved one: see flattener.presets.list)	неизвестный flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution или сохранённый набор: см. flattener.presets.list)
 @msg	unknown format `{f}` (vcswatches, gpl, ase or css)	неизвестный формат `{f}` (vcswatches, gpl, ase или css)
@@ -20427,13 +20308,9 @@ shape	Open	Открытый
 @msg	unknown graph type `{t}`	неизвестный тип диаграммы `{t}`
 @msg	unknown grid colours `{name}` (one of {_1})	неизвестные цвета сетки `{name}` (допустимо одно из: {_1})
 @msg	unknown gridType `{t}`	неизвестное значение gridType `{t}`
-@msg	unknown highlight `{v}`	неизвестное значение highlight `{v}`
-@msg	unknown intent `{i}`	неизвестное значение intent `{i}`
 @msg	unknown issue kind {id}	неизвестный вид проблемы {id}
-@msg	unknown issue kind {v}	неизвестный вид проблемы {v}
 @msg	unknown knockout state {k}	неизвестное состояние вырезания {k}
 @msg	unknown language `{language}` (one of {_1})	неизвестный язык `{language}` (допустимо одно из: {_1})
-@msg	unknown language `{l}` (one of {_1})	неизвестный язык `{l}` (допустимо одно из: {_1})
 @msg	unknown method `{m}` ({_1})	неизвестный метод `{m}` ({_1})
 @msg	unknown mode `{other}` (gray, rgb, hsb, lab, cmyk or web)	неизвестный режим `{other}` (gray, rgb, hsb, lab, cmyk или web)
 @msg	unknown mode `{other}` (mono|cmyk)	неизвестный режим `{other}` (mono|cmyk)
@@ -20445,17 +20322,13 @@ shape	Open	Открытый
 @msg	unknown model `{other}` (keep, new or document)	неизвестная модель `{other}` (keep, new или document)
 @msg	unknown op {o}	неизвестная операция {o}
 @msg	unknown order `{o}`: toggle, front, forward, backward or back	неизвестный порядок `{o}`: toggle, front, forward, backward или back
-@msg	unknown overprints `{v}` (preserve, simulate or discard)	неизвестное значение overprints `{v}` (preserve, simulate или discard)
 @msg	unknown panel	неизвестная панель
-@msg	unknown panel `{panel}`	неизвестная панель `{panel}`
 @msg	unknown parameter `{key}`	неизвестный параметр `{key}`
 @msg	unknown pieLegend `{v}` (none, standard or wedges)	неизвестное значение pieLegend `{v}` (none, standard или wedges)
 @msg	unknown piePosition `{v}` (even, ratio or stacked)	неизвестное значение piePosition `{v}` (even, ratio или stacked)
 @msg	unknown pieSort `{v}` (none, all or first)	неизвестное значение pieSort `{v}` (none, all или first)
 @msg	unknown plate `{n}`	неизвестная пластина `{n}`
-@msg	unknown preference `{k}`	неизвестная настройка `{k}`
 @msg	unknown profile {id} (see stroke.widthProfile.list)	неизвестный профиль {id} (см. stroke.widthProfile.list)
-@msg	unknown proof target `{t}`	неизвестная цель цветопробы `{t}`
 @msg	unknown quotes key `{k}` (double, single)	неизвестный ключ quotes `{k}` (double, single)
 @msg	unknown reduction `{reduction}` (selective, perceptual, adaptive, web, gray, blackWhite, uniform or document)	неизвестная редукция `{reduction}` (selective, perceptual, adaptive, web, gray, blackWhite, uniform или document)
 @msg	unknown resolution `{v}`	неизвестное разрешение `{v}`
@@ -20483,7 +20356,6 @@ shape	Open	Открытый
 @msg	value for `{var}` must match its variable kind	значение `{var}` должно соответствовать типу переменной
 @msg	variable `{_1}` is already defined	переменная `{_1}` уже определена
 @msg	variable `{name}` has no `trait`	у переменной `{name}` нет `trait`
-@msg	variable `{name}` is already defined	переменная `{name}` уже определена
 @msg	variable `{name}` is declared twice	переменная `{name}` объявлена дважды
 @msg	variable `{to}` already exists	переменная `{to}` уже существует
 @msg	view is required	требуется view
@@ -20503,11 +20375,9 @@ shape	Open	Открытый
 @msg	zone needs an anchor: dock beside a panel with anchor, or in a new dock column with side (Start or End)	для zone нужен anchor: прикрепите рядом с панелью через anchor или в новом столбце прикрепления через side (Start или End)
 @msg	zoom must be positive	zoom должно быть положительным
 # Messages that begin with a placeholder.
-@msg	{C}: no effect at index {list}	{C}: нет эффекта с индексом {list}
 @msg	{DEFAULT_PRESET} is protected and stays	{DEFAULT_PRESET} защищён и не удаляется
 @msg	{DEFAULT_PRESET} is protected: save the settings under another name	{DEFAULT_PRESET} защищён: сохраните настройки под другим именем
 @msg	{GRANT_NOT_REMOVED}, and its settings and cache can't be moved back from {_1} to {_2}: {e}	{GRANT_NOT_REMOVED}, а его настройки и кэш невозможно переместить обратно из {_1} в {_2}: {e}
-@msg	{LABEL} produced an empty result	{LABEL}: получен пустой результат
 @msg	{_1} MB of document, at most {_2} MB	документ размером {_1} МБ при допустимых {_2} МБ
 @msg	{_1} MB of images, at most {_2} MB	изображения размером {_1} МБ при допустимых {_2} МБ
 @msg	{_1} bytes of RGBA data for a {width} × {height} image	данных RGBA: {_1} байт для изображения {width} × {height}
@@ -20522,7 +20392,6 @@ shape	Open	Открытый
 @msg	{_1} files need a creation date, and this platform has no clock to give one	файлам {_1} нужна дата создания, а на этой платформе нет часов, чтобы её получить
 @msg	{_1} is not a folder: {e}	{_1} не является папкой: {e}
 @msg	{_1} isn't a path	{_1} не является контуром
-@msg	{_1} options: {e}	параметры {_1}: {e}
 @msg	{_1} paints nothing to rasterize	{_1} не рисует ничего, что можно растеризовать
 @msg	{_1} passwords can have up to {MAX_LEGACY_PASSWORD} ASCII characters (PDF 1.7 and later take any)	пароли {_1} могут содержать до {MAX_LEGACY_PASSWORD} символов ASCII (PDF 1.7 и новее принимают любые)
 @msg	{_1} with linked images or an image map writes several files: use document.export	{_1} со связанными изображениями или картой изображения записывает несколько файлов: используйте document.export
@@ -20532,22 +20401,17 @@ shape	Open	Открытый
 @msg	{_1}: not a folder of its own	{_1}: не отдельная папка
 @msg	{_1}: not a plain file	{_1}: не обычный файл
 @msg	{_1}: {_2} and {_3} are in the way	{_1}: мешают {_2} и {_3}
-@msg	{code}: {0}	{code}: {0}
-@msg	{dest}: {e}	{dest}: {e}
-@msg	{dir}: {e}	{dir}: {e}
 @msg	{doc} has no folder	у {doc} нет папки
 @msg	{file} isn't linked	{file} не связан
 @msg	{file} names more than one linked JavaScript file	{file} обозначает больше одного связанного файла JavaScript
 @msg	{folder} is not a package folder	{folder} не является папкой пакета
 @msg	{folder}: more than {max} files and folders	{folder}: больше {max} файлов и папок
-@msg	{folder}: {e}	{folder}: {e}
 @msg	{g} is not a Live Paint group	{g} не является группой быстрой заливки
 @msg	{id} is not a slice	{id} не является фрагментом
 @msg	{key} must be 0–{MAX_ADD_AROUND} pt	{key} должно быть 0–{MAX_ADD_AROUND} pt
 @msg	{key} must be [x,y]	{key} должно быть [x,y]
 @msg	{key} must be a percentage {min}..100	{key} должно быть процентом {min}..100
 @msg	{key} must be a positive number, not {n}	{key} должно быть положительным числом, а не {n}
-@msg	{key} must be a positive number, not {v}	{key} должно быть положительным числом, а не {v}
 @msg	{key} must be one of {_1}	{key} должно быть одним из: {_1}
 @msg	{key} must be {_1}, got {s}	{key} должно быть {_1}, получено {s}
 @msg	{key} must name a floating panel	{key} должно указывать плавающую панель
@@ -20560,11 +20424,8 @@ shape	Open	Открытый
 @msg	{k} is too long (at most {MAX_TEXT} characters)	{k} слишком длинно (не более {MAX_TEXT} символов)
 @msg	{k} must be > 0	{k} должно быть > 0
 @msg	{k} must be a number (pt) or a length such as "210 mm"	{k} должно быть числом (pt) или длиной, например "210 mm"
-@msg	{k} must be a number from {min} to {max}	{k} должно быть числом от {min} до {max}
 @msg	{k} must be a number or "auto"	{k} должно быть числом или "auto"
-@msg	{k} must be a string	{k} должно быть строкой
 @msg	{k} must be text	{k} должно быть текстом
-@msg	{k} must be true or false	{k} должно быть true или false
 @msg	{k} must be {{size?, position?}}	{k} должно быть {{size?, position?}}
 @msg	{k}: a custom arrowhead's path needs an area to fill and at most {most} anchors and {most} subpaths, each anchor within {far} head units of its tip	{k}: контуру пользовательской стрелки нужна область для заливки, не более {most} опорных точек и {most} вложенных контуров, причём каждая опорная точка должна быть не дальше {far} единиц наконечника от его острия
 @msg	{k}: bad custom arrowhead path: {e}	{k}: недопустимый контур пользовательской стрелки: {e}
@@ -20576,10 +20437,8 @@ shape	Open	Открытый
 @msg	{label} must be a number from 1 to 10000	{label} должно быть числом от 1 до 10000
 @msg	{name} `{s}`: {ids}	{name} `{s}`: {ids}
 @msg	{name} is built in and can't be deleted	{name} встроен, его нельзя удалить
-@msg	{name} must be a number	{name} должно быть числом
 @msg	{name}: CRC or size mismatch	{name}: несовпадение CRC или размера
 @msg	{name}: only this Affinity file's embedded preview could be read; use File › Open to see it with its warning, or export SVG or PDF from Affinity before placing	{name}: удалось прочитать только встроенный предпросмотр этого файла Affinity; используйте «Файл › Открыть», чтобы увидеть его с предупреждением, или перед помещением экспортируйте SVG или PDF из Affinity
-@msg	{name}: {e}	{name}: {e}
 @msg	{native}; its embedded preview can't be read either ({e})	{native}; его встроенный предпросмотр тоже невозможно прочитать ({e})
 @msg	{path}: copy takes a DCS file only when its plates are inside it; relink to it where its plate files are	{path}: copy принимает файл DCS, только когда его пластины находятся внутри него; восстановите связь с ним там, где находятся файлы его пластин
 @msg	{path}: larger than {_1} MB	{path}: больше {_1} МБ
@@ -20593,7 +20452,6 @@ shape	Open	Открытый
 @msg	{v} names no layer or sublayer	{v} не указывает ни слой, ни подслой
 @msg	{what} can't be intertwined	{what} нельзя переплести
 @msg	{what} doesn't fit the paper with its bleed and marks	{what} не помещается на бумаге вместе с вылетом и метками
-@msg	{what} is not a function	{what} не является функцией
 @msg	{what} would print more than {MAX_COPIES_PER_SHEET} copies on a sheet: scale it up	для {what} на листе печаталось бы больше {MAX_COPIES_PER_SHEET} копий: увеличьте масштаб
 @msg	{what} would print on more than {MAX_TILES} tiles: scale it down	для {what} потребовалось бы больше {MAX_TILES} плиток: уменьшите масштаб
 @msg	{what} {i} out of range	{what} {i} вне диапазона
@@ -20663,7 +20521,6 @@ shape	Open	Открытый
 @msg	color book version {version} isn't supported (only 1)	версия цветовой книги {version} не поддерживается (только 1)
 @msg	color books in color space {other} aren't supported (only RGB, CMYK and Lab)	цветовые книги в цветовом пространстве {other} не поддерживаются (только RGB, CMYK и Lab)
 @msg	file name too long to zip: {_1}	имя файла слишком длинное для zip: {_1}
-@msg	file name too long to zip: {name}	имя файла слишком длинное для zip: {name}
 @msg	freeform line {i}: {e}	произвольная линия {i}: {e}
 @msg	freeform point {i}: {e}	произвольная точка {i}: {e}
 @msg	give `{key}` or `{other}`, not both	укажите `{key}` или `{other}`, но не то и другое
@@ -21003,7 +20860,6 @@ file-filter	Applications	Приложения
 @msg	`limit` must be a whole number from 1 to {MAX_SIMILAR}	`limit` должно быть целым числом от 1 до {MAX_SIMILAR}
 @msg	`lineWidth` must be a number, not {w}	`lineWidth` должно быть числом, а не {w}
 @msg	`lineWidth` must be from {min} to {max} pt, not {w}	`lineWidth` должно быть от {min} до {max} пт, а не {w}
-@msg	`max` must be 1 to {MAX_WORDS}	`max` должно быть от 1 до {MAX_WORDS}
 @msg	`panel` is swatches, graphicStyles or symbols	`panel` имеет значение swatches, graphicStyles или symbols
 @msg	`points` must be three [x, y] pairs of numbers	`points` должно быть тремя парами чисел [x, y]
 @msg	`reference` must be a whole number from 0 to 8	`reference` должно быть целым числом от 0 до 8
@@ -21028,22 +20884,16 @@ file-filter	Applications	Приложения
 @msg	`{key}` must be a list of artboard indices	`{key}` должно быть списком индексов монтажных областей
 @msg	`{key}` must be a non-empty list of artboard indices	`{key}` должно быть непустым списком индексов монтажных областей
 @msg	`{key}` must be a number from 0 to 1	`{key}` должно быть числом от 0 до 1
-@msg	`{key}` must be a whole number between {min} and {max} (got {n})	`{key}` должно быть целым числом от {min} до {max} (получено {n})
-@msg	`{key}` must be a whole number of at least 0, not {v}	`{key}` должно быть целым числом не меньше 0, а не {v}
-@msg	`{key}` must be from 0 to {max} pt	`{key}` должно быть от 0 до {max} пт
 @msg	`{key}` must be from 0 to {max}, not {n}	`{key}` должно быть от 0 до {max}, а не {n}
 @msg	`{key}` must contain whole numbers	`{key}` должно содержать целые числа
 @msg	`{k}` isn't an export setting: {_1}, openLocation	`{k}` не является параметром экспорта: {_1}, openLocation
 @msg	`{name}` already carries the {_1} role	`{name}` уже имеет тип линии {_1}
 @msg	`{name}` can't name a character set	`{name}` нельзя использовать как имя набора символов
 @msg	`{name}` isn't a global or spot color	`{name}` не является глобальным или плашечным цветом
-@msg	`{name}`: a character set keeps at most {CUSTOM_CHARS_MAX} characters	`{name}`: набор символов содержит не более {CUSTOM_CHARS_MAX} символов
 @msg	`{name}`: a composite font keeps at most {CUSTOM_SETS_MAX} character sets	`{name}`: составной шрифт содержит не более {CUSTOM_SETS_MAX} наборов символов
 @msg	`{name}`: custom must be a list of character sets	`{name}`: custom должно быть списком наборов символов
-@msg	`{name}`: U+{code} is a control character or past U+FFFF	`{name}`: U+{code} является управляющим символом или лежит за U+FFFF
 @msg	`{name}`: U+{code} is listed twice	`{name}`: U+{code} указан дважды
 @msg	`{raw}` can't name a character set (1 to {COMPOSITE_NAME_MAX} characters, no control characters)	`{raw}` нельзя использовать как имя набора символов (от 1 до {COMPOSITE_NAME_MAX} символов, без управляющих символов)
-@msg	`{var_key}` must be from {_1} to {most}	`{var_key}` должно быть от {_1} до {most}
 @msg	a composite font keeps at most {CUSTOM_SETS_MAX} character sets	составной шрифт содержит не более {CUSTOM_SETS_MAX} наборов символов
 @msg	a document holds at most {_1} SVG filters, and applying a default filter adds it	документ содержит не более {_1} фильтров SVG, и применение фильтра по умолчанию добавляет его
 @msg	a new document has no artboard	у нового документа нет монтажной области
@@ -21059,12 +20909,10 @@ file-filter	Applications	Приложения
 @msg	can't open `{_1}`: not a PDF	не удаётся открыть `{_1}`: это не PDF
 @msg	cannot apply brush `{name}`: path has no stroke	не удаётся применить кисть `{name}`: у контура нет обводки
 @msg	commands[{i}]: `prefs.import` runs on its own, not as a batch step	commands[{i}]: `prefs.import` выполняется отдельно, а не как шаг пакета
-@msg	could not decode image: {_1}	не удалось декодировать изображение: {_1}
 @msg	data set `{name}` holds a graph value for `{var}` with {_1}	набор данных `{name}` содержит значение графика для `{var}` с {_1}
 @msg	data set `{name}` holds a graph value for `{var}` without rows or series	набор данных `{name}` содержит значение графика для `{var}` без строк или рядов
 @msg	data set `{name}` holds an image value for `{var}` that isn't a file's absolute path	набор данных `{name}` содержит значение изображения для `{var}`, которое не является абсолютным путём к файлу
 @msg	data set `{set}` holds a graph value for `{var}` longer than {MAX_GRAPH_CSV} bytes	набор данных `{set}` содержит значение графика для `{var}` длиннее {MAX_GRAPH_CSV} байт
-@msg	data set `{set}` holds a graph value for `{var}` with {_1}	набор данных `{set}` содержит значение графика для `{var}` с {_1}
 @msg	data set `{set}` holds a value for `{_1}` that isn't {what}	набор данных `{set}` содержит значение для `{_1}`, которое не является {what}
 @msg	data set `{set}` holds a value for `{var}` that isn't a graph's `data` element	набор данных `{set}` содержит значение для `{var}`, которое не является элементом `data` графика
 @msg	direct-select three anchor points, or give `points`	выделите прямым выделением три опорные точки или укажите `points`
@@ -21111,7 +20959,6 @@ file-filter	Applications	Приложения
 @msg	mode must be replace or append	режим должен быть replace или append
 @msg	no character set	нет набора символов
 @msg	no panels are docked on the {_1} side	на стороне {_1} нет закреплённых панелей
-@msg	no pattern `{pat}`	нет узора `{pat}`
 @msg	no selected object fits on the sheet	ни один выделенный объект не помещается на листе
 @msg	no similar objects found (rotated or reflected copies are not matched); change the Global Edit Options and try again	похожие объекты не найдены (повёрнутые или отражённые копии не учитываются); измените параметры глобального редактирования и повторите попытку
 @msg	not a gradient mesh or mesh envelope	это не градиентная сетка и не сетка оболочки
@@ -21143,7 +20990,6 @@ file-filter	Applications	Приложения
 @msg	the document it was dropped on was closed	документ, на который это было перетащено, закрыт
 @msg	the document it was dropped on was reverted	документ, на который это было перетащено, возвращён к сохранённой версии
 @msg	the document was switched	документ был переключён
-@msg	the file has {_1} slices, more than the {MAX_SLICES} read	в файле {_1} фрагментов, больше чем {MAX_SLICES}, которые были прочитаны
 @msg	the image is too large to change	изображение слишком большое, чтобы его изменить
 @msg	the image is too large to draw	изображение слишком большое, чтобы его нарисовать
 @msg	the image's size can't be read	не удаётся прочитать размер изображения
@@ -21178,7 +21024,6 @@ file-filter	Applications	Приложения
 @msg	{a}..{b} is not a word of {_1}'s text	{a}..{b} не является словом текста объекта {_1}
 @msg	{C}: {_1}: {e}: nothing was installed	{C}: {_1}: {e}: ничего не установлено
 @msg	{EXPORT_SELECTION} must be true or false, not {v}	{EXPORT_SELECTION} должно быть true или false, а не {v}
-@msg	{label} failed: {e}	{label} не выполнено: {e}
 @msg	{label}: the clipping masks hide the selected art	{label}: маски обрезки скрывают выделенный рисунок
 @msg	{mode_key} is one of {ERASER_MODES}, not `{id}`	{mode_key} имеет одно из значений {ERASER_MODES}, а не `{id}`
 @msg	{mode_key} is one of {ERASER_MODES}, not {other}	{mode_key} имеет одно из значений {ERASER_MODES}, а не {other}

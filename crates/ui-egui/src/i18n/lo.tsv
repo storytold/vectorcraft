@@ -3697,7 +3697,6 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	at this scale the drawing is {w} × {h} pt, more than the canvas holds: choose a smaller scale or fit it to the artboard	ໃນມາດຕາສ່ວນນີ້ ແບບແຕ້ມມີຂະໜາດ {w} × {h} pt ເຊິ່ງເກີນຂະໜາດຜືນຜ້າໃບ: ເລືອກມາດຕາສ່ວນທີ່ນ້ອຍລົງ ຫຼື ປັບໃຫ້ພໍດີກັບອາດບອດ
 @msg	the scale is not a usable number	ມາດຕາສ່ວນບໍ່ແມ່ນຕົວເລກທີ່ໃຊ້ການໄດ້
 @msg	the drawing is too large to open	ແບບແຕ້ມໃຫຍ່ເກີນໄປ ຈົນບໍ່ສາມາດເປີດໄດ້
-@msg	scale must be a number from {_1} to {_2}, not {_3}	ມາດຕາສ່ວນຕ້ອງເປັນຕົວເລກແຕ່ {_1} ຫາ {_2}, ບໍ່ແມ່ນ {_3}
 @msg	image '{key}' has no pixels and was left out	ຮູບພາບ '{key}' ບໍ່ມີພິກເຊວ ຈຶ່ງຖືກຕັດອອກ
 @msg	object {0} cannot have children	ວັດຖຸ {0} ບໍ່ສາມາດມີລາຍການຍ່ອຍໄດ້
 @msg	range `{s}` is empty	ໄລຍະ `{s}` ວ່າງເປົ່າ
@@ -3928,7 +3927,6 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	Save for Web: the image is empty	ບັນທຶກສຳລັບເວັບ: ຮູບພາບວ່າງເປົ່າ
 @msg	colorTable.{what}: `{h}` is not a colour such as "#ff8800"	colorTable.{what}: `{h}` ບໍ່ແມ່ນສີ ເຊັ່ນ "#ff8800"
 @msg	colorTable.{what}: at most {MAX_TABLE} colours	colorTable.{what}: ມີສີໄດ້ສູງສຸດ {MAX_TABLE} ສີ
-@msg	no artboard {i} (0-based; the document has {_1})	ບໍ່ມີອາດບອດ {i} (ເລີ່ມຈາກ 0; ເອກະສານມີ {_1})
 @msg	no selected slice in the image: select slices, or save all of them	ບໍ່ໄດ້ເລືອກປ່ຽງໃນຮູບພາບ: ເລືອກປ່ຽງ ຫຼື ບັນທຶກທັງໝົດ
 @msg	nothing to save: the document has no visible art	ບໍ່ມີຫຍັງໃຫ້ບັນທຶກ: ເອກະສານບໍ່ມີງານສິລະປະທີ່ມອງເຫັນໄດ້
 @msg	percent must be above 0 and at most 6400, not {p}	ເປີເຊັນຕ້ອງຫຼາຍກວ່າ 0 ແລະ ບໍ່ເກີນ 6400, ບໍ່ແມ່ນ {p}
@@ -4085,7 +4083,6 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	`{tool}` isn't a freehand tool	`{tool}` ບໍ່ແມ່ນເຄື່ອງມືແຕ້ມແບບອິດສະຫຼະ
 @msg	bad colour `{hex}` (#rrggbb)	ສີບໍ່ຖືກຕ້ອງ `{hex}` (#rrggbb)
 @msg	no gradient stop or freeform point is selected	ບໍ່ໄດ້ເລືອກຈຸດຢຸດສີໄລ່ລະດັບ ຫຼື ຈຸດອິດສະຫຼະ
-@msg	no graphic style `{n}`	ບໍ່ມີສະໄຕລ໌ກຣາຟິກ `{n}`
 @msg	select two or more graphic styles to merge	ເລືອກສະໄຕລ໌ກຣາຟິກສອງແບບຂຶ້ນໄປເພື່ອຮວມເຂົ້າກັນ
 @msg	the PDF is no longer loaded	PDF ບໍ່ໄດ້ຖືກໂຫຼດອີກຕໍ່ໄປ
 @msg	no such layer or object	ບໍ່ມີເລເຢີ ຫຼື ວັດຖຸດັ່ງກ່າວ
@@ -4102,11 +4099,9 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	no active perspective plane	ບໍ່ມີລະນາບມິຕິທີ່ກຳລັງໃຊ້ງານ
 @msg	plane must be left, right or ground	ລະນາບຕ້ອງເປັນ left, right ຫຼື ground
 @msg	missing `id` (see plugin.list)	ຂາດຫາຍ `id` (ເບິ່ງ plugin.list)
-@msg	no plug-in {id} is installed	ບໍ່ໄດ້ຕິດຕັ້ງປລັກອິນ {id}
 @msg	{_1} is a live effect (Effect › Plug-ins)	{_1} ເປັນເອັບເຟັກສົດ (ເອັບເຟັກ › ປລັກອິນ)
 @msg	a preset named `{_1}` exists	ມີຄ່າຕັ້ງໄວ້ລ່ວງໜ້າຊື່ `{_1}` ຢູ່ແລ້ວ
 @msg	no print preset named `{base}`	ບໍ່ມີຄ່າຕັ້ງໄວ້ລ່ວງໜ້າສຳລັບການພິມຊື່ `{base}`
-@msg	no print preset named `{name}`	ບໍ່ມີຄ່າຕັ້ງໄວ້ລ່ວງໜ້າສຳລັບການພິມຊື່ `{name}`
 @msg	no saved print preset named `{name}` ({DEFAULT_PRESET} is protected: start a new one from it)	ບໍ່ມີຄ່າຕັ້ງໄວ້ລ່ວງໜ້າສຳລັບການພິມທີ່ບັນທຶກໄວ້ຊື່ `{name}` ({DEFAULT_PRESET} ຖືກປ້ອງກັນໄວ້: ກະລຸນາສ້າງອັນໃໝ່ຈາກຄ່ານີ້)
 @msg	print settings are not an object	ການຕັ້ງຄ່າການພິມບໍ່ແມ່ນວັດຖຸ
 @msg	no colour group `{g}`	ບໍ່ມີກຸ່ມສີ `{g}`
@@ -4125,7 +4120,6 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	choice must be "merge" or "add", not `{choice}`	ຕົວເລືອກຕ້ອງເປັນ "merge" ຫຼື "add", ບໍ່ແມ່ນ `{choice}`
 @msg	`{name}` has no options	`{name}` ບໍ່ມີຕົວເລືອກ
 @msg	no swatch `{name}`	ບໍ່ມີຕົວຢ່າງສີ `{name}`
-@msg	`{color}` is not a colour (#rrggbb or a preset name)	`{color}` ບໍ່ແມ່ນສີ (#rrggbb ຫຼື ຊື່ຄ່າທີ່ຕັ້ງໄວ້ລ່ວງໜ້າ)
 @msg	give the path `id` and the width point `index`	ກະລຸນາລະບຸ `id` ຂອງເສັ້ນພາທ ແລະ `index` ຂອງຈຸດຄວາມກວ້າງ
 @msg	no such width point	ບໍ່ມີຈຸດຄວາມກວ້າງດັ່ງກ່າວ
 @msg	onto must name a panel floating in another group	onto ຕ້ອງລະບຸແຜງໜ້າຕ່າງທີ່ລອຍຢູ່ໃນກຸ່ມອື່ນ
@@ -4182,7 +4176,6 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	{_1} font families available	ມີຕະກຸນຟອນໃຫ້ໃຊ້ {_1} ຕະກຸນ
 @msg	{_1} has no {_2} style	{_1} ບໍ່ມີຮູບແບບ {_2}
 @msg	Copied the script report	ຄັດລອກລາຍງານສະຄຣິບແລ້ວ
-@msg	Exported {path}	ສົ່ງອອກ {path} ແລ້ວ
 @msg	no CSS to copy: select objects with CSS of their own	ບໍ່ມີ CSS ໃຫ້ຄັດລອກ: ເລືອກວັດຖຸທີ່ມີ CSS ເປັນຂອງຕົນເອງ
 @msg	unknown highlight `{h}`	ບໍ່ຮູ້ຈັກການໄຮໄລ້ `{h}`
 @msg	unknown overprints `{o}` (preserve, simulate or discard)	ບໍ່ຮູ້ຈັກການພິມທັບ `{o}` (preserve, simulate ຫຼື discard)
@@ -4223,7 +4216,6 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	Couldn't paste from the clipboard: {e}	ບໍ່ສາມາດວາງຈາກຄລິບບອດໄດ້: {e}
 @msg	nothing selected	ບໍ່ມີລາຍການທີ່ເລືອກ
 @msg	the {tool} tool has no options	ເຄື່ອງມື {tool} ບໍ່ມີຕົວເລືອກ
-@msg	unknown tool `{tool}`	ບໍ່ຮູ້ຈັກເຄື່ອງມື `{tool}`
 @msg	{tool} isn't in a toolbar group of several tools	{tool} ບໍ່ໄດ້ຢູ່ໃນກຸ່ມແຖບເຄື່ອງມືທີ່ມີຫຼາຍເຄື່ອງມື
 @msg	no such document	ບໍ່ມີເອກະສານດັ່ງກ່າວ
 @msg	{_1}: not saved, so not closed	{_1}: ຍັງບໍ່ໄດ້ບັນທຶກ ຈຶ່ງບໍ່ຖືກປິດ

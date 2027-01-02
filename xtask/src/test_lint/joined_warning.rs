@@ -130,7 +130,7 @@ fn object_name(file: &File, m: &[u8], open: usize) -> Option<String> {
 
 /// Where the value that starts at `from` ends: at a `;` or a `,` outside brackets, or at the end of the
 /// block or the list around it.
-fn value_end(m: &[u8], from: usize) -> usize {
+pub(super) fn value_end(m: &[u8], from: usize) -> usize {
     let mut at = from;
     while at < m.len() && !b";,)]}".contains(&m[at]) {
         at = matching(m, at).map_or(at + 1, |close| close + 1);

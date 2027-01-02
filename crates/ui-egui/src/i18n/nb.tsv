@@ -4513,7 +4513,6 @@ page-box	Trim	Ferdig format
 @msg	Couldn't save recovery data: {e}	Kunne ikke lagre gjenopprettingsdata: {e}
 @msg	Downloaded {what}	Lastet ned {what}
 @msg	Exported {path}	Eksporterte {path}
-@msg	Exported {what}	Eksporterte {what}
 @msg	Invalid panel layout; restored the default dock	Ugyldig panellayout; gjenopprettet standarddokken
 @msg	No saved views (View → New View…)	Ingen lagrede visninger (Vis → Ny visning…)
 @msg	Opened {url}	Åpnet {url}
@@ -5279,7 +5278,6 @@ swatch	[Registration]	[Passmerke]
 @msg	`align` is start, center or end	`align` er start, center eller end
 @msg	`anchors` must be an array of [subpath, anchor] pairs	`anchors` må være en array av [subpath, anchor]-par
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {k}	`anchors` må liste ankerpunktindekser (0, 1, 2…), ikke {k}
-@msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors` må liste ankerpunktindekser (0, 1, 2…), ikke {v}
 @msg	`artboards` must be a list of artboard indices	`artboards` må være en liste med monteringsflateindekser
 @msg	`asset` is the asset id (see assets.list)	`asset` er ressursens id (se assets.list)
 @msg	`at` must be a byte offset	`at` må være en byteforskyvning
@@ -5476,7 +5474,6 @@ swatch	[Registration]	[Passmerke]
 @msg	`{name}` can't be edited this way	`{name}` kan ikke redigeres på denne måten
 @msg	`{name}` can't be renamed	`{name}` kan ikke få nytt navn
 @msg	`{name}` can't name a folder	`{name}` kan ikke brukes som mappenavn
-@msg	`{name}` has no art to place	`{name}` har ingen grafikk å plassere
 @msg	`{name}` has no text to place	`{name}` har ingen tekst å plassere
 @msg	`{name}` in the Word document is not UTF-8 or UTF-16 text	`{name}` i Word-dokumentet er ikke UTF-8- eller UTF-16-tekst
 @msg	`{name}` in the Word document is not well-formed XML: {e}	`{name}` i Word-dokumentet er ikke velformet XML: {e}
@@ -5488,7 +5485,6 @@ swatch	[Registration]	[Passmerke]
 @msg	`{name}` is built in and stays	`{name}` er innebygd og blir værende
 @msg	`{name}` takes a paint of its own kind (colour, gradient or pattern)	`{name}` krever en verdi av samme type (farge, gradient eller mønster)
 @msg	`{name}`: Minimum must not exceed Desired, nor Desired Maximum	`{name}`: Minimum kan ikke være større enn Ønsket, og Ønsket kan ikke være større enn Maksimum
-@msg	`{n}` can't be deleted	`{n}` kan ikke slettes
 @msg	`{n}` can't be merged	`{n}` kan ikke slås sammen
 @msg	`{n}` can't be moved	`{n}` kan ikke flyttes
 @msg	`{n}` is not a colour swatch	`{n}` er ikke en fargeprøve
@@ -5537,14 +5533,12 @@ swatch	[Registration]	[Passmerke]
 @msg	a series goes on the left or the right value axis	en serie havner på venstre eller høyre verdiakse
 @msg	a start must be an anchor index ≥ 0 or null	en start må være en ankerpunktindeks ≥ 0 eller null
 @msg	a style named `{name}` already exists	det finnes allerede en stil med navnet `{name}`
-@msg	a style named `{to}` already exists	det finnes allerede en stil med navnet `{to}`
 @msg	a swatch needs a colour, gradient or pattern	en fargeprøve trenger en farge, en gradient eller et mønster
 @msg	a symbol named `{n}` already exists	det finnes allerede et symbol med navnet `{n}`
 @msg	a theme has 1 to {THEME_SIZE} colours	et tema har 1 til {THEME_SIZE} farger
 @msg	a theme is already called {name} (replace: "{name}" overwrites it)	det finnes allerede et tema som heter {name} (replace: "{name}" skriver over det)
 @msg	a toolbar name has at most {MAX_NAME} characters	et verktøylinjenavn har maksimalt {MAX_NAME} tegn
 @msg	a view named `{_1}` exists	det finnes allerede en visning med navnet `{_1}`
-@msg	a view named `{name}` exists	det finnes allerede en visning med navnet `{name}`
 @msg	a workspace keeps at most {MAX} toolbars	et arbeidsområde rommer maksimalt {MAX} verktøylinjer
 @msg	a {_1} series can't go in a {_2} graph	en serie av typen {_1} kan ikke inngå i et diagram av typen {_2}
 @msg	aiVersion {v}: "pdf" (PDF-compatible, the default) or "7" (legacy .ai, version 7)	aiVersion {v}: "pdf" (PDF-kompatibel, standard) eller "7" (eldre .ai, versjon 7)
@@ -5637,7 +5631,6 @@ swatch	[Registration]	[Passmerke]
 @msg	can't encrypt the PDF: {why}	kan ikke kryptere PDF-filen: {why}
 @msg	can't linearise the PDF: {why}	kan ikke linearisere PDF-en: {why}
 @msg	can't open `{_1}`: {_2}	kan ikke åpne `{_1}`: {_2}
-@msg	can't open `{_1}`: {e}	kan ikke åpne `{_1}`: {e}
 @msg	can't open `{name}`: not a format VectorCraft reads (see document.formats)	kan ikke åpne `{name}`: ikke et format VectorCraft leser (se document.formats)
 @msg	can't place `{name}`: not a format VectorCraft reads (see document.formats)	kan ikke plassere `{name}`: ikke et format VectorCraft leser (se document.formats)
 @msg	can't read back the written PDF: {e}	kan ikke lese tilbake PDF-en som ble skrevet: {e}
@@ -5697,7 +5690,6 @@ swatch	[Registration]	[Passmerke]
 @msg	data set `{name}` is declared twice	datasettet `{name}` er deklarert to ganger
 @msg	data takes at most {MAX_DATA} keys at once	data tar maksimalt {MAX_DATA} nøkler om gangen
 @msg	dataset `{name}` already exists	datasettet `{name}` finnes allerede
-@msg	dataset `{to}` already exists	datasettet `{to}` finnes allerede
 @msg	date `{d}`: YYYY-MM-DD	dato `{d}`: ÅÅÅÅ-MM-DD
 @msg	decoded data is too large	avkodede data er for store
 @msg	detect must be true or false	detect må være true eller false
@@ -5749,9 +5741,7 @@ swatch	[Registration]	[Passmerke]
 @msg	flipProfile must be along|across, got {o}	flipProfile må være along|across, fikk {o}
 @msg	folders `{f}`: none, rows, format, item or itemFormat	mapper `{f}`: none, rows, format, item eller itemFormat
 @msg	folders deeper than {MAX_BATCH_DEPTH} levels	mapper dypere enn {MAX_BATCH_DEPTH} nivåer
-@msg	folders deeper than {MAX_DEPTH} levels	mapper dypere enn {MAX_DEPTH} nivåer
 @msg	font family `{family}` is not available	skriftfamilien `{family}` er ikke tilgjengelig
-@msg	font family `{tf}` is not available	skriftfamilien `{tf}` er ikke tilgjengelig
 @msg	format `{f}`: pdf or postscript	format `{f}`: pdf eller postscript
 @msg	format `{f}`: text or json	format `{f}`: text eller json
 @msg	format is `{format}`	formatet er `{format}`
@@ -5918,7 +5908,6 @@ swatch	[Registration]	[Passmerke]
 @msg	missing `type`	`type` mangler
 @msg	missing `value`	`value` mangler
 @msg	missing `{key}`	`{key}` mangler
-@msg	missing `{k}`	`{k}` mangler
 @msg	missing anchor	anker mangler
 @msg	missing anchors	ankere mangler
 @msg	missing anchors [[subpath, anchor]…]	ankere mangler [[subpath, anchor]…]
@@ -5982,11 +5971,8 @@ swatch	[Registration]	[Passmerke]
 @msg	no colour group `{name}`	ingen fargegruppe `{name}`
 @msg	no data sets	ingen datasett
 @msg	no dataset named `{from}`	ingen datasett med navnet `{from}`
-@msg	no dataset named `{name}`	ingen datasett med navnet `{name}`
 @msg	no datasets	ingen datasett
 @msg	no design named `{name}`	ingen design med navnet `{name}`
-@msg	no design named `{n}`	ingen design med navnet `{n}`
-@msg	no design named `{old}`	ingen design med navnet `{old}`
 @msg	no encoder for {_1} yet	ingen koder for {_1} ennå
 @msg	no folder: pass `path` or set Preferences › Plug-ins & Scratch Disks › Additional Plug-ins Folder	ingen mappe: oppgi `path`, eller angi Innstillinger › Programtillegg og kladdedisker › Ekstra mappe for programtillegg
 @msg	no fonts to look for: they are all available	ingen skrifttyper å lete etter: alle er tilgjengelige
@@ -5998,7 +5984,6 @@ swatch	[Registration]	[Passmerke]
 @msg	no guide {i}	ingen hjelpelinje {i}
 @msg	no images in the folder	ingen bilder i mappen
 @msg	no item at index {_1}	intet element ved indeks {_1}
-@msg	no item at index {from}	intet element ved indeks {from}
 @msg	no item at one of the indices {idx}	det mangler et element ved minst én av indeksene {idx}
 @msg	no layer	intet lag
 @msg	no layer {id} (see layer.list)	intet lag {id} (se layer.list)
@@ -6011,7 +5996,6 @@ swatch	[Registration]	[Passmerke]
 @msg	no perspective grid preset named `{b}` (see perspective.presets.list)	ikke noe forhåndsvalg for perspektivrutenett med navnet `{b}` (se perspective.presets.list)
 @msg	no point selected (give `index`)	intet punkt valgt (oppgi `index`)
 @msg	no preset called `{from}` (see file.newPresets)	ikke noe forhåndsvalg med navnet `{from}` (se file.newPresets)
-@msg	no preset called `{name}` (see file.newPresets)	ikke noe forhåndsvalg med navnet `{name}` (se file.newPresets)
 @msg	no preset named `{n}`	ikke noe forhåndsvalg med navnet `{n}`
 @msg	no print preset named `{b}` (see print.presets.list)	ikke noe utskriftsforhåndsvalg med navnet `{b}` (se print.presets.list)
 @msg	no print preset named `{name}` (presets: {_1})	ikke noe utskriftsforhåndsvalg med navnet `{name}` (forhåndsvalg: {_1})
@@ -6046,13 +6030,9 @@ swatch	[Registration]	[Passmerke]
 @msg	no swatch or colour group `{n}` in `{_1}`	ingen fargeprøve eller fargegruppe `{n}` i `{_1}`
 @msg	no text objects selected	ingen tekstobjekter er valgt
 @msg	no toolbar named `{_1}`	ingen verktøylinje med navnet `{_1}`
-@msg	no toolbar named `{name}`	ingen verktøylinje med navnet `{name}`
 @msg	no tracing preset `{preset}` (see imageTrace.presets)	ikke noe sporingsforhåndsvalg `{preset}` (se imageTrace.presets)
 @msg	no user library folder here (save with a path, or without one to get the data)	ingen mappe for brukerbiblioteker her (lagre med en sti, eller uten en for å få dataene)
 @msg	no variable named `{from}`	ingen variabel med navnet `{from}`
-@msg	no variable named `{name}`	ingen variabel med navnet `{name}`
-@msg	no variable named `{var}`	ingen variabel med navnet `{var}`
-@msg	no variable named `{v}`	ingen variabel med navnet `{v}`
 @msg	no view named `{name}`	ingen visning med navnet `{name}`
 @msg	node {_1} is not a graph	noden {_1} er ikke et diagram
 @msg	node {_1} is not an image	noden {_1} er ikke et bilde
@@ -6147,7 +6127,6 @@ swatch	[Registration]	[Passmerke]
 @msg	page thumbnail: {e}	sideminiatyr: {e}
 @msg	page {page} of the PDF has no objects	side {page} i PDF-en har ingen objekter
 @msg	page {page}: `{file}` has {n} {artboards}	side {page}: `{file}` har {n} {artboards}
-@msg	page {page}: `{name}` has {n} {pages}	side {page}: `{name}` har {n} {pages}
 @msg	pages must be a range such as "2-3" or a page number, not {v}	pages må være et intervall som "2-3" eller et sidetall, ikke {v}
 @msg	pages: {e}	sider: {e}
 @msg	panel position must be finite	panelets posisjon må være endelig
@@ -6354,13 +6333,11 @@ swatch	[Registration]	[Passmerke]
 @msg	the image's pixels aren't in the document	bildets piksler er ikke i dokumentet
 @msg	the image's transparency doesn't fit it	bildets gjennomsiktighet passer ikke til bildet
 @msg	the job would print more than {MAX_PAGES} pages	jobben ville skrevet ut flere enn {MAX_PAGES} sider
-@msg	the job would print more than {_1} pages	jobben ville skrevet ut flere enn {_1} sider
 @msg	the layers hold no art to mask	lagene inneholder ingen grafikk å maskere
 @msg	the layout moved	oppsettet flyttet seg
 @msg	the library has a group `{name}` already	biblioteket har allerede en gruppe `{name}`
 @msg	the library has no group `{name}`	biblioteket har ingen gruppe `{name}`
 @msg	the library has no item `{item}`	biblioteket har ingen oppføring `{item}`
-@msg	the library has no item `{other}`	biblioteket har ingen oppføring `{other}`
 @msg	the library holds {MAX_GROUPS} groups already	biblioteket rommer allerede {MAX_GROUPS} grupper
 @msg	the library holds {MAX_ITEMS} items of this kind already	biblioteket rommer allerede {MAX_ITEMS} oppføringer av denne typen
 @msg	the module must export its linear memory as `memory`	modulen må eksportere sitt lineære minne som `memory`
@@ -6419,9 +6396,7 @@ swatch	[Registration]	[Passmerke]
 @msg	the written PDF's metadata can't be edited	metadataene til den skrevne PDF-en kan ikke redigeres
 @msg	there are no colour swatches to draw	det finnes ingen fargeprøver å tegne
 @msg	there is already a design named `{name}`	det finnes allerede en design med navnet `{name}`
-@msg	there is already a design named `{to}`	det finnes allerede en design med navnet `{to}`
 @msg	there is already a toolbar named `{name}`	det finnes allerede en verktøylinje med navnet `{name}`
-@msg	there is already a toolbar named `{to}`	det finnes allerede en verktøylinje med navnet `{to}`
 @msg	there is no library: create one first	det finnes ikke noe bibliotek: opprett et først
 @msg	these paths are too degenerate for Shaper	disse banene er for degenererte for formgiveren
 @msg	thumbnail: no page {v} (the {what} has {count})	miniatyrbilde: ingen side {v} ({what} har {count})
@@ -6459,7 +6434,6 @@ swatch	[Registration]	[Passmerke]
 @msg	unknown arrowhead {v}	ukjent pilspiss {v}
 @msg	unknown artboardLayout key `{k}` (layout, columns, spacing, rightToLeft)	ukjent artboardLayout-nøkkel `{k}` (layout, columns, spacing, rightToLeft)
 @msg	unknown attribute `{attribute}`	ukjent attributt `{attribute}`
-@msg	unknown attribute `{k}`	ukjent attributt `{k}`
 @msg	unknown axis `{other}` (vertical|horizontal|free)	ukjent akse `{other}` (vertical|horizontal|free)
 @msg	unknown blend mode `{b}`	ukjent blandingsmodus `{b}`
 @msg	unknown blend mode {b}	ukjent blandingsmodus {b}
@@ -6477,10 +6451,8 @@ swatch	[Registration]	[Passmerke]
 @msg	unknown gridType `{t}`	ukjent gridType `{t}`
 @msg	unknown intent `{i}`	ukjent gjengivelsesmetode `{i}`
 @msg	unknown issue kind {id}	ukjent problemtype {id}
-@msg	unknown issue kind {v}	ukjent problemtype {v}
 @msg	unknown knockout state {k}	ukjent utsparingstilstand {k}
 @msg	unknown language `{language}` (one of {_1})	ukjent språk `{language}` (ett av {_1})
-@msg	unknown language `{l}` (one of {_1})	ukjent språk `{l}` (ett av {_1})
 @msg	unknown method `{m}` ({_1})	ukjent metode `{m}` ({_1})
 @msg	unknown mode `{other}` (gray, rgb, hsb, lab, cmyk or web)	ukjent modus `{other}` (gray, rgb, hsb, lab, cmyk eller web)
 @msg	unknown mode `{other}` (mono|cmyk)	ukjent modus `{other}` (mono|cmyk)
@@ -6522,7 +6494,6 @@ swatch	[Registration]	[Passmerke]
 @msg	value for `{var}` must match its variable kind	verdien for `{var}` må samsvare med variabeltypen
 @msg	variable `{_1}` is already defined	variabelen `{_1}` er allerede definert
 @msg	variable `{name}` has no `trait`	variabelen `{name}` har ingen `trait`
-@msg	variable `{name}` is already defined	variabelen `{name}` er allerede definert
 @msg	variable `{name}` is declared twice	variabelen `{name}` er deklarert to ganger
 @msg	variable `{to}` already exists	variabelen `{to}` finnes allerede
 @msg	vc_abi_version returned {v}; this host implements version {ABI_VERSION}	vc_abi_version returnerte {v}; denne verten implementerer versjon {ABI_VERSION}
@@ -6579,7 +6550,6 @@ swatch	[Registration]	[Passmerke]
 @msg	{key} must be 0–{MAX_ADD_AROUND} pt	{key} må være 0–{MAX_ADD_AROUND} pt
 @msg	{key} must be a percentage {min}..100	{key} må være en prosentandel {min}..100
 @msg	{key} must be a positive number, not {n}	{key} må være et positivt tall, ikke {n}
-@msg	{key} must be a positive number, not {v}	{key} må være et positivt tall, ikke {v}
 @msg	{key} must be {_1}, got {s}	{key} må være {_1}, fikk {s}
 @msg	{key} must name a floating panel	{key} må navngi et flytende panel
 @msg	{key} must name a panel in another group	{key} må navngi et panel i en annen gruppe

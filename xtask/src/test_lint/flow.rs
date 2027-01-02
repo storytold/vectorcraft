@@ -613,7 +613,7 @@ pub(super) fn arm_arrow(m: &[u8], from: usize, at: usize) -> Option<usize> {
 
 /// Where the expression starts that ends with the braces from `open`: at the `if`, the `match`, the loop or the
 /// `unsafe` of a block, at the path of a struct or the name of a macro, or at the `{` of a plain block.
-fn braced_start(m: &[u8], open: usize) -> usize {
+pub(super) fn braced_start(m: &[u8], open: usize) -> usize {
     let close = matching(m, open);
     let mut start = open;
     // `unsafe { … }`, `async move { … }`

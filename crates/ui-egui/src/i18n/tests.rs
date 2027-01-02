@@ -311,6 +311,191 @@ fn russian_messages_translate_the_words_the_code_fills_in() {
     }
 }
 
+/// A message with a part that only some cases have, such as the artboard of a plot, shows in Russian in each case, and so
+/// does every entry of a list in a message.
+#[test]
+fn russian_messages_translate_with_and_without_their_optional_parts() {
+    let no_match = "Retype: no selected shape matches a glyph of an available font (3 checked)";
+    let no_match_ru = "Перенабор: ни одна выделенная фигура не совпадает с глифом доступного шрифта (проверено: 3)";
+    let (limit, limit_ru) = (
+        "; processing limit reached, some shapes or image parts were omitted",
+        "; достигнут предел обработки, некоторые фигуры или части изображений пропущены",
+    );
+    let (skipped, skipped_ru) = ("; installed fonts not fully compared: 2", "; установленные шрифты, сравненные не полностью: 2");
+    for (english, russian) in [
+        ("unknown plate `Gold`", "неизвестная пластина `Gold`"),
+        ("unknown plate `Gold` (a placed file could not be read)", "неизвестная пластина `Gold` (не удалось прочитать размещённый файл)"),
+        (
+            "unknown plate `Gold` (a placed file has not been read, and `readFiles` is false)",
+            "неизвестная пластина `Gold` (размещённый файл не прочитан, а `readFiles` имеет значение false)",
+        ),
+        ("the plot is empty", "чертёж для плоттера пуст"),
+        ("the plot of artboard 2 is empty", "чертёж монтажной области 2 для плоттера пуст"),
+        (
+            "the plot is empty: it leaves out hidden or non-printing art",
+            "чертёж для плоттера пуст: в него не включено: скрытая или непечатаемая графика",
+        ),
+        (
+            "the plot of artboard 2 is empty: it leaves out art off the artboard and hidden or non-printing art",
+            "чертёж монтажной области 2 для плоттера пуст: в него не включено: графика за пределами монтажной области и скрытая или непечатаемая графика",
+        ),
+        (
+            "the plot leaves out art off the artboard, hidden or non-printing art and art with no visible fill or stroke",
+            "в чертёж для плоттера не включено: графика за пределами монтажной области, скрытая или непечатаемая графика и графика без видимой заливки и обводки",
+        ),
+        ("the Word document's footnotes were placed after its text", "сноски из документа Word помещены после его текста"),
+        (
+            "the Word document's endnotes were placed after its text, numbered from i",
+            "концевые сноски из документа Word помещены после его текста, нумерация с i",
+        ),
+        (
+            "the RTF file's own numbering of its footnotes was left out: they are numbered from 1",
+            "собственная нумерация в файле RTF пропущена (сноски): нумерация начинается с 1",
+        ),
+        ("the Word document's footnotes were left out", "сноски документа Word пропущены"),
+        (
+            "the Word document's footnotes were left out: its package has no `word/footnotes.xml`",
+            "из документа Word пропущено: сноски; в его пакете нет `word/footnotes.xml`",
+        ),
+        (
+            "the Word document's endnotes were left out: `word/document.xml` doesn't hold endnotes",
+            "из документа Word пропущено: концевые сноски (`word/document.xml` не содержит ожидаемых данных: концевые сноски)",
+        ),
+        (
+            "the Word document's theme fonts were left out: its package has no `word/theme/theme1.xml`",
+            "из документа Word пропущено: шрифты темы; в его пакете нет `word/theme/theme1.xml`",
+        ),
+        (
+            "the Word document's styles were left out: its package has no `word/styles.xml`",
+            "из документа Word пропущено: стили; в его пакете нет `word/styles.xml`",
+        ),
+        (
+            "the Word document's list numbers, bullets and list indents were left out: `word/numbering.xml` in the Word document is not UTF-8 or UTF-16 text",
+            "из документа Word пропущено: номера, маркеры и отступы списков (`word/numbering.xml` в документе Word не является текстом UTF-8 или UTF-16)",
+        ),
+        ("the Word document's comments and text boxes were left out", "из документа Word пропущено: комментарии и надписи"),
+        (
+            "fonts that aren't available: art off the artboard (install them, or replace them with Find Font)",
+            "недоступные шрифты: art off the artboard (установите их или замените через «Найти шрифт»)",
+        ),
+        (
+            "the Word document's footnotes, headers and footers and text boxes in headers and footers were left out",
+            "из документа Word пропущено: сноски, верхние и нижние колонтитулы и надписи в верхних и нижних колонтитулах",
+        ),
+        (
+            "fonts that aren't available: Arial, Helvetica (install them, or replace them with Find Font)",
+            "недоступные шрифты: Arial, Helvetica (установите их или замените через «Найти шрифт»)",
+        ),
+        (no_match, no_match_ru),
+        (format!("{no_match}{limit}").as_str(), format!("{no_match_ru}{limit_ru}").as_str()),
+        (format!("{no_match}{skipped}").as_str(), format!("{no_match_ru}{skipped_ru}").as_str()),
+        (format!("{no_match}{limit}{skipped}").as_str(), format!("{no_match_ru}{limit_ru}{skipped_ru}").as_str()),
+    ] {
+        assert_eq!(message(lang("ru"), english), russian);
+    }
+}
+
+/// The warning for an external reference that is left out shows in Russian for each reason, and the reference and its
+/// path stay as the drawing names them, also when the path reads like a message.
+#[test]
+fn the_reasons_for_a_left_out_external_reference_translate() {
+    let changed = vectorcraft_doc::source::SourceError::Changed.to_string();
+    for (path, why, russian) in [
+        ("plan.dxf", " wasn't found", "внешняя ссылка `Plan` (plan.dxf) не найдена: она пропущена"),
+        ("plan (2).dxf", " wasn't found", "внешняя ссылка `Plan` (plan (2).dxf) не найдена: она пропущена"),
+        ("nothing is selected", " wasn't found", "внешняя ссылка `Plan` (nothing is selected) не найдена: она пропущена"),
+        ("plan.dxf", " is past the 256 MB allowance", "внешняя ссылка `Plan` (plan.dxf) превышает допустимый объём 256 МБ: она пропущена"),
+        ("plan.dwg", " needs more memory than is free", "внешней ссылке `Plan` (plan.dwg) нужно больше памяти, чем свободно: она пропущена"),
+        (
+            "plan.dwg",
+            " isn't a drawing that can be read",
+            "внешняя ссылка `Plan` (plan.dwg) не является чертежом, который можно прочитать: она пропущена",
+        ),
+        (
+            "plan.dwg",
+            ": the drawing can't be read: os error 5",
+            "внешняя ссылка `Plan` (plan.dwg): невозможно прочитать чертёж: os error 5: она пропущена",
+        ),
+        (
+            "plan.dwg",
+            format!(": {changed}").as_str(),
+            "внешняя ссылка `Plan` (plan.dwg): файл был изменён или удалён во время чтения: откройте его снова: она пропущена",
+        ),
+    ] {
+        assert_eq!(message(lang("ru"), &format!("the external reference `Plan` ({path}){why}: it is left out")), russian);
+    }
+}
+
+/// Each style in a long list of replaced font styles shows in Russian, and a font's name keeps its comma.
+#[test]
+fn every_replaced_font_style_of_a_long_list_translates() {
+    let list = |verb: &str| {
+        let styles = (1..=8).map(|n| format!("Face {n} Bold {verb} Inter Regular"));
+        styles.chain([format!("Stone, Cut Bold {verb} Inter Bold")]).collect::<Vec<_>>().join(", ")
+    };
+    for (drawn, verb, drawn_ru, verb_ru) in
+        [("are drawn", "is drawn in", "нарисованы", "заменяется на"), ("were written", "was drawn in", "записаны", "заменено на")]
+    {
+        let english = format!("font styles that aren't available {drawn} in the closest style: {} (pick a style the family has)", list(verb));
+        let russian = format!(
+            "недоступные начертания шрифтов {drawn_ru} в ближайшем начертании: {} (выберите начертание, которое есть в семействе)",
+            list(verb_ru)
+        );
+        assert_eq!(message(lang("ru"), &english), russian);
+    }
+}
+
+/// A replaced font style whose name holds the words of the warning stays as it is written, and the others translate.
+#[test]
+fn a_font_style_named_like_the_warning_keeps_its_name() {
+    let english = "font styles that aren't available are drawn in the closest style: Face Bold is drawn in Inter Regular, \
+                   Face Ink is drawn in Paper is drawn in Inter Bold, Face Ink is drawn in is drawn in Inter Bold (pick a style the family has)";
+    let russian = "недоступные начертания шрифтов нарисованы в ближайшем начертании: Face Bold заменяется на Inter Regular, \
+                   Face Ink is drawn in Paper is drawn in Inter Bold, Face Ink is drawn in is drawn in Inter Bold (выберите начертание, которое есть в семействе)";
+    assert_eq!(message(lang("ru"), english), russian);
+}
+
+/// The warnings that the export of a plot returns show in Russian, for a document with one artboard and with two.
+#[test]
+fn the_warnings_of_an_exported_plot_translate() {
+    use serde_json::json;
+    for (artboards, empty) in [(1, "чертёж для плоттера пуст"), (2, "чертёж монтажной области 1 для плоттера пуст")]
+    {
+        let mut s = vectorcraft_engine::Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100, "artboards": artboards})).unwrap();
+        let shown = |s: &mut vectorcraft_engine::Session| -> Vec<String> {
+            let result = s.execute("document.export", &json!({"format": "hpgl", "artboard": 0})).unwrap();
+            let warnings: Vec<String> = serde_json::from_value(result["warnings"].clone()).unwrap();
+            warnings.iter().map(|warning| message(lang("ru"), warning)).collect()
+        };
+        assert_eq!(shown(&mut s), [empty]);
+        let art = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap()["id"].clone();
+        s.execute("object.hide", &json!({"ids": [art]})).unwrap();
+        assert_eq!(shown(&mut s), [format!("{empty}: в него не включено: скрытая или непечатаемая графика")]);
+    }
+}
+
+/// An entry of a list without a row stays in English among the others, and so does a list with an entry that the app does
+/// not know.
+#[test]
+fn a_list_with_an_untranslated_entry_keeps_that_entry() {
+    let rows = "@msg\tthe plot leaves out {list}\tNicht geplottet: {list}\n\
+                @msg\tart off the artboard\tGrafik außerhalb\n\
+                variable-list-two\t{0}, {1}\t{0} und {1}";
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), rows.to_string())], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let de = catalog.from_code("de").unwrap();
+    for (english, shown) in [
+        (
+            "the plot leaves out art off the artboard and hidden or non-printing art",
+            "Nicht geplottet: Grafik außerhalb und hidden or non-printing art",
+        ),
+        ("the plot leaves out art off the artboard and notes", "Nicht geplottet: art off the artboard and notes"),
+    ] {
+        assert_eq!(message_in(&catalog, de, english), shown);
+    }
+}
+
 /// The languages that are not English, the source language, and have complete catalogs.
 fn translated() -> Vec<Lang> {
     Lang::all().filter(|l| l.complete_menus()).collect()
@@ -2581,15 +2766,17 @@ fn untranslated_report_checks_text_item_losses() {
 }
 
 /// The rows, by context and English text, that translate a part of a message by itself: the kinds of
-/// the warning about an SVG's variables, the tools and the object kinds of Liquify's warning, and the
-/// patterns that join the entries of a list ([`left_out_kinds`], [`liquify_skip_values`],
-/// [`localized_list`]).
+/// the warning about an SVG's variables, the tools and the object kinds of Liquify's warning, the parts
+/// of a Word document, the entries of a list of font styles, and the patterns that join the entries of
+/// a list ([`left_out_kinds`], [`liquify_skip_values`], [`known_list`], [`closest_styles`], [`localized_list`]).
 fn message_part_rows() -> Vec<(&'static str, &'static str)> {
     let kinds = LEFT_OUT_KINDS.map(|kind| (VARIABLE_KIND_CONTEXT, kind));
     let tools = LIQUIFY_TOOLS.map(|tool| (LIQUIFY_TOOL_CONTEXT, tool));
     let objects = LIQUIFY_KINDS.map(|kind| (LIQUIFY_KIND_CONTEXT, kind));
+    let stories = WORD_STORIES.map(|story| (WORD_STORY_CONTEXT, story));
+    let styles = CLOSEST_STYLES.map(|(_, entry)| ("@msg", entry));
     let lists = VARIABLE_LIST_CONTEXTS.into_iter().chain(LIQUIFY_LIST_CONTEXTS);
-    kinds.into_iter().chain(tools).chain(objects).chain(lists.map(|context| (context, "{0}, {1}"))).collect()
+    kinds.into_iter().chain(tools).chain(objects).chain(stories).chain(styles).chain(lists.map(|context| (context, "{0}, {1}"))).collect()
 }
 
 /// The [`message_part_rows`] that `lang` lacks, as `context: text`.
@@ -2610,7 +2797,14 @@ fn untranslated_report_checks_the_parts_of_messages() {
     for translated in ["variable-kind: Unknown", "variable-list-two: {0}, {1}", "liquify-tool: Warp"] {
         assert!(!gaps.contains(translated), "{translated:?} has a row");
     }
-    for missing in ["variable-kind: Visibility", "variable-list-end: {0}, {1}", "liquify-kind: graphs", "liquify-list-two: {0}, {1}"] {
+    for missing in [
+        "variable-kind: Visibility",
+        "variable-list-end: {0}, {1}",
+        "liquify-kind: graphs",
+        "liquify-list-two: {0}, {1}",
+        "word-story: comments",
+        "@msg: {asked} was drawn in {used}",
+    ] {
         assert!(gaps.contains(missing), "the report skips {missing:?}");
     }
     assert_eq!(gaps.len() + 3, message_part_rows().len(), "every other row is listed: {gaps:?}");

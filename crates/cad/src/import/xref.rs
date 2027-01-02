@@ -399,6 +399,10 @@ impl<'o, 'r> Loader<'o, 'r> {
         let max = self.allowance();
         let file = if given.is_some() { (self.x.given)(&stored, max) } else { (self.x.read)(&stored, of.path, max) };
         let why = match file {
+            XrefFile::NotFound => LeftOut::NotFound,
+            XrefFile::TooLarge { .. } if self.by_memory => LeftOut::NoMemory,
+            XrefFile::TooLarge { .. } => LeftOut::TooLarge,
+            XrefFile::Unreadable { why, .. } => LeftOut::Unread(why),
             XrefFile::Read { path, file } => match self.drawing(&path, file, of) {
                 Ok(Some((drawing, identity, repeated))) => {
                     let index = self.files.len();
@@ -411,18 +415,14 @@ impl<'o, 'r> Loader<'o, 'r> {
                     return;
                 }
                 Ok(None) => return,
-                Err(why) if why == NO_MEMORY => format!(" {XREF_MEMORY}"),
-                Err(why) if why == NO_DISK || why == SourceError::Changed.to_string() => format!(": {why}"),
-                Err(why) if why.starts_with(CANT_READ) => format!(": {why}"),
-                Err(_) => format!(" {NOT_A_DRAWING}"),
+                Err(why) if why == NO_MEMORY => LeftOut::NoMemory,
+                Err(why) if why == NO_DISK || why == SourceError::Changed.to_string() => LeftOut::Unread(why),
+                Err(why) if why.starts_with(CANT_READ) => LeftOut::Unread(why),
+                Err(_) => LeftOut::NotADrawing,
             },
-            XrefFile::Unreadable { why, .. } => format!(": {why}"),
-            XrefFile::TooLarge { .. } if self.by_memory => format!(" {XREF_MEMORY}"),
-            XrefFile::TooLarge { .. } => " is past the 256 MB allowance".into(),
-            XrefFile::NotFound => " wasn't found".into(),
         };
         // Listed with the missing ones, so that another drawing can be given for it.
-        self.warn(format!("the external reference `{full}` ({stored}){why}: it is left out"));
+        self.warn(left_out(&full, &stored, &why));
         self.missing.push(Xref { name: full, path: listed });
     }
 
@@ -452,6 +452,31 @@ impl<'o, 'r> Loader<'o, 'r> {
             read
         });
         read.map(|drawing| Some((drawing, identity, repeated)))
+    }
+}
+
+/// Why a reference that names a path is left out.
+enum LeftOut {
+    NotFound,
+    /// Its file holds more bytes than [`MAX_XREF_BYTES`] leaves.
+    TooLarge,
+    /// Reading it takes more memory than is free.
+    NoMemory,
+    /// Its file holds no drawing that the import reads.
+    NotADrawing,
+    /// Its file was not read, for this reason.
+    Unread(String),
+}
+
+/// The warning for the reference `name` to the file at `path`. Each case is a whole sentence, so that a
+/// translation catalog can have a row for it.
+fn left_out(name: &str, path: &str, why: &LeftOut) -> String {
+    match why {
+        LeftOut::NotFound => format!("the external reference `{name}` ({path}) wasn't found: it is left out"),
+        LeftOut::TooLarge => format!("the external reference `{name}` ({path}) is past the 256 MB allowance: it is left out"),
+        LeftOut::NoMemory => format!("the external reference `{name}` ({path}) {XREF_MEMORY}: it is left out"),
+        LeftOut::NotADrawing => format!("the external reference `{name}` ({path}) {NOT_A_DRAWING}: it is left out"),
+        LeftOut::Unread(why) => format!("the external reference `{name}` ({path}): {why}: it is left out"),
     }
 }
 
@@ -551,6 +576,14 @@ mod tests {
         assert_eq!(missing, [Xref { name: "Plan".into(), path: "plan.dwg".into() }]);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains(XREF_MEMORY), "{warnings:?}");
+    }
+
+    /// Where the free memory isn't known, a file past the fixed allowance is left out for its size.
+    #[test]
+    fn a_reference_past_the_fixed_allowance_says_so() {
+        let (loaded, missing, warnings) = with_free(None, None, || load_reference(b"0\nEOF\n", MAX_XREF_BYTES));
+        assert_eq!((loaded, missing.len()), (0, 1));
+        assert_eq!(warnings, ["the external reference `Plan` (plan.dwg) is past the 256 MB allowance: it is left out"]);
     }
 
     /// Free memory for a drawing of the fixed allowance lifts the limit on a file's size, and past the

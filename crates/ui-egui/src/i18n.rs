@@ -717,6 +717,20 @@ fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
     // The hook sees only values that are not between quotes; a quoted value stays as written.
     catalog.message_with(lang, s, &|m, key, value| match key {
         key if key != "n" && lists_unread_kinds(m.english) => unread_kinds(catalog, lang, value, m.captures.iter().any(|(name, _)| *name == "n")),
+        "list" if m.english.starts_with("the plot ") => known_list(catalog, lang, value, "@msg", &PLOT_LEFT_OUT),
+        "list" | "lists" | "notes" | "what"
+            if ["the Word document", "the RTF file", "`{shown}` doesn't hold {what}"].iter().any(|words| m.english.contains(words)) =>
+        {
+            known_list(catalog, lang, value, WORD_STORY_CONTEXT, &WORD_STORIES)
+        }
+        "name" if SAVED_PREFERENCE_WARNINGS.iter().any(|start| m.english.starts_with(start)) => {
+            Some(catalog.get(lang, "", value).unwrap_or(value).to_string())
+        }
+        // The names the user gave the entries.
+        "entries" if SAVED_PREFERENCE_WARNINGS.iter().any(|start| m.english.starts_with(start)) => Some(value.to_string()),
+        "_1" if CLOSEST_STYLES.iter().any(|(warning, _)| *warning == m.english) => closest_styles(catalog, lang, m.english, value),
+        // The names of fonts.
+        "_1" | "family" | "style" if m.english.starts_with("fonts that aren't available") => Some(value.to_string()),
         "kinds" => left_out_kinds(lang, s, m.captures),
         "lost" if TEXT_ITEM_LOSS_WARNINGS.contains(&m.english) => text_item_losses(catalog, lang, value),
         "first" if crate::sysclip::PASTED_WITH_LOSSES.contains(&m.english) => Some(note_in(catalog, lang, value)),
@@ -909,6 +923,70 @@ fn left_out_kinds(lang: Lang, s: &str, caps: &[(&str, &str)]) -> Option<String> 
     localized_list(catalog, lang, &entries, "{0}, {1}")
 }
 
+/// What a plot leaves out, as the warnings of `crates/engine/src/cmd/fileio/hpgl.rs` list it, each translated by its
+/// `@msg` row.
+const PLOT_LEFT_OUT: [&str; 3] = ["art off the artboard", "hidden or non-printing art", "art with no visible fill or stroke"];
+
+/// The parts of a Word or RTF document that the warnings of `crates/text-import` name, each translated by its `word-story` row.
+const WORD_STORIES: [&str; 9] = [
+    "footnotes",
+    "headers and footers",
+    "comments",
+    "endnotes",
+    "text boxes",
+    "text boxes in headers and footers",
+    "list numbers, bullets and list indents",
+    "theme fonts",
+    "styles",
+];
+
+/// The catalog context of [`WORD_STORIES`].
+const WORD_STORY_CONTEXT: &str = "word-story";
+
+/// Translates a list of `known` entries, each by its row in `context`. The entries are separated by `, ` and, before the
+/// last one, ` and `. An entry without a row stays in English. `None` for a list with any other entry.
+fn known_list(catalog: &I18n, lang: Lang, list: &str, context: &str, known: &[&str]) -> Option<String> {
+    let mut entries = Vec::new();
+    let mut rest = list;
+    loop {
+        let (entry, after) = known.iter().find_map(|entry| {
+            let after = rest.strip_prefix(entry)?;
+            unread_kind_boundary(after).then_some((*entry, after))
+        })?;
+        entries.push(catalog.get(lang, context, entry).unwrap_or(entry).to_string());
+        if after.is_empty() {
+            return localized_list(catalog, lang, &entries, "{0} and {1}");
+        }
+        rest = after.strip_prefix(" and ").or_else(|| after.strip_prefix(", "))?;
+    }
+}
+
+/// How the warnings about saved preferences that can't be read start (`crates/ui-egui/src/prefs_dialog/runtime.rs`).
+/// The name of the preference in them is its label in Preferences.
+const SAVED_PREFERENCE_WARNINGS: [&str; 2] = ["The saved value of {name} ", "Some saved entries of {name} "];
+
+/// The warnings that list the styles drawn in the closest one of their family, built in
+/// `crates/engine/src/cmd/fonts.rs` and `crates/ui-egui/src/app/commands.rs`, each with the template of an entry.
+const CLOSEST_STYLES: [(&str, &str); 2] = [
+    ("font styles that aren't available are drawn in the closest style: {_1} (pick a style the family has)", "{asked} is drawn in {used}"),
+    ("font styles that aren't available were written in the closest style: {_1} (pick a style the family has)", "{asked} was drawn in {used}"),
+];
+
+/// Translates the list of styles in `warning`, one of [`CLOSEST_STYLES`], entry by entry. The names of the fonts stay as
+/// they are, and so does an entry in which a name holds the words between the two names. `None` when the catalog has no
+/// row for an entry.
+fn closest_styles(catalog: &I18n, lang: Lang, warning: &str, list: &str) -> Option<String> {
+    let (_, entry) = CLOSEST_STYLES.iter().find(|(english, _)| *english == warning)?;
+    let verb = entry.strip_prefix("{asked}")?.strip_suffix("{used}")?;
+    let row = catalog.get(lang, "@msg", entry)?;
+    let shown = |style: &str| match style.split_once(verb) {
+        Some((asked, used)) if style.rfind(verb) == Some(asked.len()) => fmt_plain(row, &[("asked", asked), ("used", used)]),
+        // A part of a font's name that holds a comma, or an entry whose two names can't be told apart.
+        _ => style.to_string(),
+    };
+    Some(list.split(", ").map(shown).collect::<Vec<_>>().join(", "))
+}
+
 /// The warnings that list settings a library text item does not keep, built in
 /// `crates/engine/src/cmd/library/text.rs`.
 const TEXT_ITEM_LOSS_WARNINGS: [&str; 5] = [
@@ -996,7 +1074,7 @@ fn unread_kind_end(value: &str, close: &str) -> Option<usize> {
     value.match_indices(close).map(|(start, mark)| start + mark.len()).find(|&end| unread_kind_boundary(&value[end..]))
 }
 
-/// Whether an entry of [`unread_kinds`]'s list can end before `after`.
+/// Whether an entry of the list of [`unread_kinds`] or [`known_list`] can end before `after`.
 fn unread_kind_boundary(after: &str) -> bool {
     after.is_empty() || after.starts_with(", ") || after.starts_with(" and ")
 }

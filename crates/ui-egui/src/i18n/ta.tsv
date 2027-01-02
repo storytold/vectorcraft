@@ -6620,7 +6620,6 @@ page-box	Trim	இறுதி அளவு
 @msg	{_1} can't go into {into}	{_1}-ஐ {into}-க்குள் வைக்க முடியாது
 @msg	{_1} can't limit printing to low resolution: choose PDF 1.4 or later, or allow high-resolution printing	{_1}-ஆல் அச்சிடலைக் குறைந்த தெளிவுத்திறனுக்கு மட்டுப்படுத்த முடியாது: PDF 1.4 அல்லது அதற்குப் பிந்தையதைத் தேர்ந்தெடுக்கவும், அல்லது உயர் தெளிவுத்திறன் அச்சிடலை அனுமதிக்கவும்
 @msg	{_1} cannot be used on Windows	{_1}-ஐ Windows-இல் பயன்படுத்த முடியாது
-@msg	{_1} failed: {e}	{_1} தோல்வியடைந்தது: {e}
 @msg	{_1} files	{_1} கோப்புகள்
 @msg	{_1} files are written by file.saveAsTemplate	{_1} கோப்புகள் file.saveAsTemplate ஆல் எழுதப்படுகின்றன
 @msg	{_1} files can be opened but not written (see document.formats)	{_1} கோப்புகளைத் திறக்கலாம் ஆனால் எழுத முடியாது (document.formats ஐப் பார்க்கவும்)
@@ -6657,16 +6656,13 @@ page-box	Trim	இறுதி அளவு
 @msg	{bpp}-bit bitmaps can't be read	{bpp}-பிட் பிட்மேப்களைப் படிக்க முடியாது
 @msg	{bytes} bytes of text (limit {MAX_INPUT_TEXT})	{bytes} பைட்டுகள் உரை (வரம்பு {MAX_INPUT_TEXT})
 @msg	{C}: no effect at index {from}	{C}: குறியீடு {from} இல் விளைவு இல்லை
-@msg	{C}: no effect at index {list}	{C}: சுட்டெண் {list} இல் விளைவு எதுவும் இல்லை
 @msg	{command} didn't create an object	{command} ஒரு பொருளை உருவாக்கவில்லை
 @msg	{DEFAULT_PRESET} is protected and stays	{DEFAULT_PRESET} பாதுகாக்கப்பட்டுள்ளது, அது அப்படியே இருக்கும்
 @msg	{DEFAULT_PRESET} is protected: save the settings under another name	{DEFAULT_PRESET} பாதுகாக்கப்பட்டுள்ளது: அமைப்புகளை வேறு பெயரில் சேமிக்கவும்
 @msg	{depth}-bit PSD files in this colour mode can't be read	இந்த நிறப் பயன்முறையில் {depth}-பிட் PSD கோப்புகளைப் படிக்க முடியாது
-@msg	{dest}: {e}	{dest}: {e}
 @msg	{doc} has no folder	{doc} க்குக் கோப்புறை இல்லை
 @msg	{file} isn't linked	{file} இணைக்கப்படவில்லை
 @msg	{folder} is not a package folder	{folder} ஒரு தொகுப்புக் கோப்புறை அல்ல
-@msg	{folder}: {e}	{folder}: {e}
 @msg	{folder}: more than {max} files and folders	{folder}: {max} க்கும் மேற்பட்ட கோப்புகளும் கோப்புறைகளும்
 @msg	{g} is not a Live Paint group	{g} ஒரு நேரடி வண்ணக் குழு அல்ல
 @msg	{id} is no top-level layer	{id} ஒரு மேல்நிலை அடுக்கு அல்ல
@@ -6692,7 +6688,6 @@ page-box	Trim	இறுதி அளவு
 @msg	{key} must be a finite coordinate	{key} ஒரு வரம்புக்குட்பட்ட ஆயத்தொலைவாக இருக்க வேண்டும்
 @msg	{key} must be a percentage {min}..100	{key} {min}..100 வரம்பில் ஒரு சதவீதமாக இருக்க வேண்டும்
 @msg	{key} must be a positive number, not {n}	{key} ஆனது {n} அல்ல, நேர்மறை எண்ணாக இருக்க வேண்டும்
-@msg	{key} must be a positive number, not {v}	{key} ஒரு நேர்ம எண்ணாக இருக்க வேண்டும், {v} அல்ல
 @msg	{key} must be an array of non-negative integer object ids	{key} எதிர்மறையற்ற முழு எண்ணான பொருள் அடையாளங்களின் அணியாக இருக்க வேண்டும்
 @msg	{key} must be one of {_1}	{key} {_1} ஆகியவற்றில் ஒன்றாக இருக்க வேண்டும்
 @msg	{key} must be Unix seconds (an integer) or null	{key} Unix வினாடிகளாக (ஒரு முழு எண்) அல்லது null ஆக இருக்க வேண்டும்
@@ -6712,12 +6707,10 @@ page-box	Trim	இறுதி அளவு
 @msg	at most {max} tab stops	அதிகபட்சம் {max} தாவல் நிறுத்தங்கள்
 @msg	{label} must be a number at most {max}	{label} என்பது {max}-க்கு மிகாத ஓர் எண்ணாக இருக்க வேண்டும்
 @msg	{label} must be a number from -1296 to 1296	{label} என்பது -1296 முதல் 1296 வரையிலான ஓர் எண்ணாக இருக்க வேண்டும்
-@msg	{label} must be a number from {min} to {max}	{label} என்பது {min} முதல் {max} வரையிலான ஓர் எண்ணாக இருக்க வேண்டும்
 @msg	{label} must be a whole number from {min} to {max}	{label} என்பது {min} முதல் {max} வரையிலான ஒரு முழு எண்ணாக இருக்க வேண்டும்
 @msg	{label} must be a number from 1 to 10000	{label} என்பது 1 முதல் 10000 வரையிலான ஓர் எண்ணாக இருக்க வேண்டும்
 @msg	{label} must be a number of at least 0.1	{label} என்பது குறைந்தது 0.1 ஆக உள்ள ஓர் எண்ணாக இருக்க வேண்டும்
 @msg	{label} produced an empty result	{label} ஒரு காலி முடிவைத் தந்தது
-@msg	{LABEL} produced an empty result	{LABEL} வெற்று முடிவைத் தந்தது
 @msg	{label} requires a shape with at least two anchors	{label} க்கு குறைந்தது இரண்டு நங்கூரப் புள்ளிகள் உள்ள வடிவம் தேவை
 @msg	{label}: lost track of a shape's style	{label}: ஒரு வடிவத்தின் பாணி தொலைந்தது
 @msg	{label}: select paths	{label}: பாதைகளைத் தேர்ந்தெடுக்கவும்
@@ -6729,7 +6722,6 @@ page-box	Trim	இறுதி அளவு
 @msg	{MAX_WAITING} script palette events already wait; this one was not kept	{MAX_WAITING} ஸ்கிரிப்ட் பலகை நிகழ்வுகள் ஏற்கெனவே காத்திருக்கின்றன; இது வைக்கப்படவில்லை
 @msg	{name} `{s}`: {ids}	{name} `{s}`: {ids}
 @msg	{name} is built in and can't be deleted	{name} உள்ளமைந்தது, அதை நீக்க முடியாது
-@msg	{name}: {e}	{name}: {e}
 @msg	{name}: CRC mismatch	{name}: CRC பொருந்தவில்லை
 @msg	{name}: CRC or size mismatch	{name}: CRC அல்லது அளவு பொருந்தவில்லை
 @msg	{name}: no local header	{name}: உள்ளூர் தலைப்பு இல்லை
@@ -6739,7 +6731,6 @@ page-box	Trim	இறுதி அளவு
 @msg	{note}) ({more}	{note}) ({more}
 @msg	{path} can't be found: relink it first	{path} கண்டுபிடிக்க முடியவில்லை: முதலில் அதை மீண்டும் இணைக்கவும்
 @msg	{path} is not a folder	{path} ஒரு கோப்புறை அல்ல
-@msg	{path}: {e}	{path}: {e}
 @msg	{reason} ({id}, {script} line {line}, column {column})	{reason} ({id}, {script} வரி {line}, நெடுவரிசை {column})
 @msg	{reason} ({id}, {script})	{reason} ({id}, {script})
 @msg	{path}: no file system here (pass dataBase64 to open; omit the path to get dataBase64)	{path}: இங்கே கோப்பு முறைமை இல்லை (திறக்க dataBase64 ஐக் கொடுக்கவும்; dataBase64 பெற பாதையை விடவும்)
@@ -6771,7 +6762,6 @@ page-box	Trim	இறுதி அளவு
 @msg	the line is too long, or the paths it passes too many, to check	கோடு மிக நீளமாக இருப்பதால், அல்லது அது கடக்கும் பாதைகள் மிக அதிகமாக இருப்பதால், சரிபார்க்க முடியவில்லை
 @msg	the paths are too many or too tangled to find where they cross	பாதைகள் மிக அதிகமாக அல்லது மிகவும் சிக்கலாகப் பின்னியிருப்பதால் அவை குறுக்கிடும் இடங்களைக் கண்டுபிடிக்க முடியவில்லை
 @msg	the rectangle or line reaches too many paths to check	செவ்வகம் அல்லது கோடு சரிபார்க்க முடியாத அளவுக்கு அதிகமான பாதைகளைத் தொடுகிறது
-@msg	{name} must be a number	{name} ஓர் எண்ணாக இருக்க வேண்டும்
 @msg	3D effects require finite coordinates within 100 million points	3D விளைவுகளுக்கு 100 மில்லியன் புள்ளிகளுக்குள் முடிவுள்ள ஆயத்தொலைவுகள் தேவை
 @msg	3D effects require one to ten lights	3D விளைவுகளுக்கு ஒன்று முதல் பத்து ஒளிகள் தேவை
 @msg	BMP depth {_1}: 1, 4, 8, 16, 24 or 32 bits per pixel	BMP ஆழம் {_1}: ஒரு பிக்சலுக்கு 1, 4, 8, 16, 24 அல்லது 32 பிட்கள்
@@ -6840,7 +6830,6 @@ page-box	Trim	இறுதி அளவு
 @msg	color book version {version} isn't supported (only 1)	நிறப் புத்தகப் பதிப்பு {version} ஆதரிக்கப்படவில்லை (1 மட்டும்)
 @msg	color books in color space {other} aren't supported (only RGB, CMYK and Lab)	{other} நிற வெளியில் உள்ள நிறப் புத்தகங்கள் ஆதரிக்கப்படவில்லை (RGB, CMYK, Lab மட்டும்)
 @msg	file name too long to zip: {_1}	zip செய்ய முடியாத அளவுக்குக் கோப்புப் பெயர் நீளமானது: {_1}
-@msg	file name too long to zip: {name}	zip செய்ய முடியாத அளவுக்குக் கோப்புப் பெயர் நீளமானது: {name}
 @msg	freeform line {i}: {e}	கட்டற்ற கோடு {i}: {e}
 @msg	freeform point {i}: {e}	கட்டற்ற புள்ளி {i}: {e}
 @msg	give `{key}` or `{other}`, not both	`{key}` அல்லது `{other}` ஐக் கொடுக்கவும், இரண்டையும் அல்ல
@@ -7113,7 +7102,6 @@ file-filter	Composite fonts	கூட்டு எழுத்துருக்
 @msg	`{key}` is out of range	`{key}` வரம்பிற்கு வெளியே உள்ளது
 @msg	`{key}` must be [min, desired, max] or {{min?, desired?, max?}}, in percent	`{key}` சதவீதத்தில் [min, desired, max] அல்லது {{min?, desired?, max?}} ஆக இருக்க வேண்டும்
 @msg	`{key}` must be [x, y, width, height]: four finite numbers, width and height not negative	`{key}` ஆனது [x, y, width, height] ஆக இருக்க வேண்டும்: நான்கு முடிவுள்ள எண்கள், width, height எதிர்மறையாக இருக்கக்கூடாது
-@msg	`{key}` must be [x, y]	`{key}` [x, y] ஆக இருக்க வேண்டும்
 	Unit Converter	அலகு மாற்றி
 	Unit Converter Panel	அலகு மாற்றிப் பலகம்
 	Copy with Units	அலகுகளுடன் நகலெடு
@@ -7128,14 +7116,11 @@ file-filter	Composite fonts	கூட்டு எழுத்துருக்
 @msg	`{key}` must be a #rrggbb colour	`{key}` ஒரு #rrggbb நிறமாக இருக்க வேண்டும்
 @msg	`{key}` must be a color or {_1}	`{key}` ஒரு நிறமாக அல்லது {_1} ஆக இருக்க வேண்டும்
 @msg	`{key}` must be a non-negative integer	`{key}` ஆனது எதிர்மறையல்லாத முழு எண்ணாக இருக்க வேண்டும்
-@msg	`{key}` must be a number	`{key}` ஓர் எண்ணாக இருக்க வேண்டும்
 @msg	`{key}` must be a number {_1}..{_2}	`{key}` {_1}..{_2} வரம்பில் உள்ள எண்ணாக இருக்க வேண்டும்
 @msg	`{key}` must be a number not below 0	`{key}` ஆனது 0 க்குக் குறையாத எண்ணாக இருக்க வேண்டும்
 @msg	`{key}` must be four numbers not below 0: [tl, tr, br, bl]	`{key}` 0 க்குக் குறையாத நான்கு எண்களாக இருக்க வேண்டும்: [tl, tr, br, bl]
 @msg	`{key}` must be a number, not {v}	`{key}` ஓர் எண்ணாக இருக்க வேண்டும், {v} ஆக அல்ல
 @msg	`{key}` must be a profile name or null	`{key}` ஆனது ஒரு சுயவிவரப் பெயராகவோ null ஆகவோ இருக்க வேண்டும்
-@msg	`{key}` must be a string	`{key}` ஒரு உரையாக இருக்க வேண்டும்
-@msg	`{key}` must be a whole number	`{key}` ஒரு முழு எண்ணாக இருக்க வேண்டும்
 @msg	`{key}` must be a whole number between {min} and {max} (got {x})	`{key}` {min} மற்றும் {max} இடையே உள்ள ஒரு முழு எண்ணாக இருக்க வேண்டும் (பெறப்பட்டது {x})
 @msg	`{key}` must be a whole number of at least 0, not {n}	`{key}` ஆனது {n} அல்ல, 0 அல்லது அதற்கு மேற்பட்ட முழு எண்ணாக இருக்க வேண்டும்
 @msg	`{key}` must be an appearance item index (paint order) or null	`{key}` ஒரு தோற்ற உருப்படிக் குறியீடாக (வண்ணம் தீட்டும் வரிசை) அல்லது null ஆக இருக்க வேண்டும்
@@ -7153,9 +7138,7 @@ file-filter	Composite fonts	கூட்டு எழுத்துருக்
 	{home}, not shown now	{home}, இப்போது காட்டப்படவில்லை
 @msg	`{key}` must be between {min} and {max} (got {x})	`{key}` {min} மற்றும் {max} இடையே இருக்க வேண்டும் (பெறப்பட்டது {x})
 @msg	`{key}` must be from {_1} to {shift_max}	`{key}` {_1} முதல் {shift_max} வரை இருக்க வேண்டும்
-@msg	`{key}` must be from {lo} to {hi}	`{key}` {lo} முதல் {hi} வரை இருக்க வேண்டும்
 @msg	`{key}` must be from 0 to 180 degrees, not {a}	`{key}` 0 முதல் 180 டிகிரி வரை இருக்க வேண்டும், {a} அல்ல
-@msg	`{key}` must be one of {_1}	`{key}` இவற்றில் ஒன்றாக இருக்க வேண்டும்: {_1}
 @msg	`{key}` must be true or false	`{key}` true அல்லது false ஆக இருக்க வேண்டும்
 @msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` 1 முதல் {max} உருப்படிகளைக் கொண்டிருக்க வேண்டும் (அதில் {n} உள்ளன)
 @msg	`{key}`: not a colour: {v}	`{key}`: நிறம் அல்ல: {v}
@@ -7168,13 +7151,11 @@ file-filter	Composite fonts	கூட்டு எழுத்துருக்
 @msg	`{n}` is not a colour swatch	`{n}` ஒரு நிற மாதிரி அல்ல
 @msg	`{n}` isn't a solid colour	`{n}` ஒரு திட நிறம் அல்ல
 @msg	`{n}`: colour groups hold solid colours only	`{n}`: வண்ணக் குழுக்களில் திட நிறங்கள் மட்டுமே இருக்கலாம்
-@msg	`{name}` can't be deleted	`{name}` ஐ நீக்க முடியாது
 @msg	`{name}` can't be duplicated	`{name}` ஐ நகலெடுக்க முடியாது
 @msg	`{name}` can't be edited	`{name}` ஐத் திருத்த முடியாது
 @msg	`{name}` can't be edited this way	`{name}` ஐ இவ்வாறு திருத்த முடியாது
 @msg	`{name}` can't be renamed	`{name}` இன் பெயரை மாற்ற முடியாது
 @msg	`{name}` can't name a folder	`{name}` ஒரு கோப்புறையின் பெயராக இருக்க முடியாது
-@msg	`{name}` has no art to place	`{name}` இல் வைப்பதற்கு ஓவியம் இல்லை
 @msg	`{name}` has no options	`{name}`-க்கு விருப்பங்கள் இல்லை
 @msg	`{name}` has no text to place	`{name}` இல் வைப்பதற்கு உரை இல்லை
 @msg	`{name}` in the Word document is not UTF-8 or UTF-16 text	Word ஆவணத்திலுள்ள `{name}` UTF-8 அல்லது UTF-16 உரை அல்ல
@@ -7198,7 +7179,6 @@ file-filter	Composite fonts	கூட்டு எழுத்துருக்
 @msg	`{name}`: Minimum must not exceed Desired, nor Desired Maximum	`{name}`: குறைந்தபட்சம் விரும்பியதை விடவும், விரும்பியது அதிகபட்சத்தை விடவும் அதிகமாக இருக்கக் கூடாது
 @msg	`{other}` doesn't trace an image	`{other}` படத்தைத் தடமறியாது
 @msg	`{path}` must be a bool or an object of bools	`{path}` ஒரு bool ஆக அல்லது bool-களின் பொருளாக இருக்க வேண்டும்
-@msg	`{s}` is not a colour (#rrggbb or a preset name)	`{s}` ஒரு நிறம் அல்ல (#rrggbb அல்லது முன்னமைவுப் பெயர்)
 @msg	`{s}`: the step's references copy in more than {_1} MB of values	`{s}`: படியின் குறிப்புகள் {_1} MB க்கும் அதிகமான மதிப்புகளை நகலெடுக்கின்றன
 @msg	`{tag}` is not an axis tag: a tag is four characters, such as "wght"	`{tag}` ஓர் அச்சுக் குறிச்சொல் அல்ல: குறிச்சொல் என்பது "wght" போன்ற நான்கு எழுத்துகள்
 @msg	`{text}`: step {i}'s result has no such value (write $$ for a literal $)	`{text}`: படி {i}-இன் முடிவில் அந்த மதிப்பு இல்லை (நேரடி $ க்கு $$ என எழுதவும்)
@@ -7217,7 +7197,6 @@ file-filter	Composite fonts	கூட்டு எழுத்துருக்
 @msg	`align` must be "left", "center" or "right", not {other}	`align` "left", "center" அல்லது "right" ஆக இருக்க வேண்டும், {other} அல்ல
 @msg	`anchors` must be an array of [subpath, anchor] pairs	`anchors` என்பது [subpath, anchor] இணைகளின் வரிசையாக இருக்க வேண்டும்
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {k}	`anchors` நங்கூரக் குறியீடுகளைப் (0, 1, 2…) பட்டியலிட வேண்டும், {k} அல்ல
-@msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors` நங்கூரக் குறியீடுகளைப் (0, 1, 2…) பட்டியலிட வேண்டும், {v} அல்ல
 @msg	`antiAlias` must be "none", "sharp", "crisp" or "strong"	`antiAlias` "none", "sharp", "crisp" அல்லது "strong" ஆக இருக்க வேண்டும்
 @msg	`artboards` must be a list of artboard indices	`artboards` கலைப்பலகைக் குறியீடுகளின் பட்டியலாக இருக்க வேண்டும்
 @msg	`artboards`: all or a range such as 1, 3-5, not {v}	`artboards`: all அல்லது 1, 3-5 போன்ற ஒரு வரம்பாக இருக்க வேண்டும், {v} அல்ல
@@ -7543,7 +7522,6 @@ file-filter	Composite fonts	கூட்டு எழுத்துருக்
 @msg	a PostScript error ({name}; {meaning})	ஒரு PostScript பிழை ({name}; {meaning})
 @msg	a PostScript error ({name})	ஒரு PostScript பிழை ({name})
 @msg	a preset named `{_1}` exists	`{_1}` என்ற பெயரில் ஒரு முன்னமைவு ஏற்கனவே உள்ளது
-@msg	a preset named `{n}` exists	`{n}` என்ற பெயரில் ஒரு முன்னமைவு ஏற்கனவே உள்ளது
 @msg	a print presets file with over {_1} presets	{_1} க்கும் மேற்பட்ட முன்னமைவுகள் கொண்ட அச்சு முன்னமைவுக் கோப்பு
 @msg	a process color can't colorize a grayscale image with transparency: use a spot color, black or white	வெளிப்படைத்தன்மை கொண்ட சாம்பல் அளவுப் படத்திற்குச் செயல்முறை நிறத்தால் நிறமூட்ட முடியாது: புள்ளி நிறம், கறுப்பு அல்லது வெள்ளையைப் பயன்படுத்தவும்
 @msg	a profile is already called {n}	{n} என்ற பெயரில் ஏற்கனவே ஒரு சுயவிவரம் உள்ளது
@@ -7557,7 +7535,6 @@ file-filter	Composite fonts	கூட்டு எழுத்துருக்
 @msg	a stream's length is wrong	ஓட்டத்தின் நீளம் தவறு
 @msg	a stream's length isn't a number	ஓட்டத்தின் நீளம் ஓர் எண் அல்ல
 @msg	a style named `{name}` already exists	`{name}` என்ற பெயரில் ஒரு பாணி ஏற்கெனவே உள்ளது
-@msg	a style named `{to}` already exists	`{to}` என்ற பெயரில் ஒரு பாணி ஏற்கெனவே உள்ளது
 @msg	a swatch needs a colour, gradient or pattern	வண்ண மாதிரிக்கு ஒரு நிறம், சாய்வு அல்லது வடிவமாதிரி தேவை
 @msg	a swatch or color group named `{n}` exists	`{n}` என்ற பெயரில் ஒரு வண்ண மாதிரி அல்லது வண்ணக் குழு உள்ளது
 @msg	a symbol can't hold an instance of itself	ஒரு சின்னம் தன்னுடைய சொந்த நிகழ்வைக் கொண்டிருக்க முடியாது
@@ -7571,7 +7548,6 @@ file-filter	Composite fonts	கூட்டு எழுத்துருக்
 @msg	a variable library holds text variables, and the document has none	மாறி நூலகம் உரை மாறிகளை மட்டுமே வைத்திருக்கும், ஆனால் ஆவணத்தில் அவை எதுவும் இல்லை
 @msg	a variable of unknown kind can't be bound to objects	தெரியாத வகை மாறியைப் பொருட்களுடன் இணைக்க முடியாது
 @msg	a view named `{_1}` exists	`{_1}` என்ற பெயரில் ஒரு காட்சி ஏற்கெனவே உள்ளது
-@msg	a view named `{name}` exists	`{name}` என்ற பெயரில் ஒரு காட்சி ஏற்கெனவே உள்ளது
 @msg	a WebAssembly module's manifest leaves `runtime` out: "js" is for a JavaScript plug-in	WebAssembly நிரல்கூறின் விவரப் பட்டியல் `runtime`-ஐ விட்டுவிடும்: "js" JavaScript செருகுநிரலுக்கு மட்டுமே
 @msg	a workspace keeps at most {MAX} toolbars	ஒரு பணியிடம் அதிகபட்சம் {MAX} கருவிப்பட்டிகளை வைத்திருக்கலாம்
 @msg	a wraparound group is inside a compound path	ஓர் உரை சுற்றல் குழு கூட்டுப் பாதைக்குள் உள்ளது
@@ -7597,8 +7573,6 @@ file-filter	Composite fonts	கூட்டு எழுத்துருக்
 @msg	an image of {_1} MB, at most {_2} MB	{_1} MB அளவுள்ள படம், அதிகபட்சம் {_2} MB
 @msg	an image of {declared_w} × {declared_h} pixels is too large to draw	{declared_w} × {declared_h} பிக்சல்கள் கொண்ட படம் வரைய முடியாத அளவுக்குப் பெரியது
 @msg	an image of {w} × {h} pixels is shown at reduced size	{w} × {h} பிக்சல்கள் கொண்ட படம் குறைக்கப்பட்ட அளவில் காட்டப்படுகிறது
-@msg	an image of {w} × {h} pixels is too large to draw	{w} × {h} பிக்சல் படம் வரைய முடியாத அளவுக்குப் பெரியது
-@msg	an image of {width} × {height} pixels is too large to draw	{width} × {height} பிக்சல்கள் கொண்ட படம் வரைய முடியாத அளவுக்குப் பெரியது
 @msg	an image VectorCraft can't read was left out	VectorCraft படிக்க முடியாத ஒரு படம் விடுபட்டது
 @msg	an image whose data is cut short was left out	தரவு முழுமையற்ற ஒரு படம் விடுபட்டது
 @msg	an embedded image of {_1} × {_2} pixels was reduced to {_3} × {_4} pixels to keep the layers	அடுக்குகளைத் தக்கவைக்க, {_1} × {_2} பிக்சல் உட்பொதிக்கப்பட்ட படம் {_3} × {_4} பிக்சல்களாகக் குறைக்கப்பட்டது
@@ -7671,7 +7645,6 @@ file-filter	Composite fonts	கூட்டு எழுத்துருக்
 @msg	automation path rejected: reserved device names are not allowed: {path}	தானியக்கப் பாதை நிராகரிக்கப்பட்டது: ஒதுக்கப்பட்ட சாதனப் பெயர்கள் அனுமதிக்கப்படவில்லை: {path}
 @msg	automation path rejected: the folder's name isn't valid text	தானியக்கப் பாதை நிராகரிக்கப்பட்டது: கோப்புறையின் பெயர் செல்லுபடியான உரை அல்ல
 @msg	axis must be "vertical", "horizontal" or an angle in degrees, not `{given}`	axis "vertical", "horizontal" அல்லது பாகைகளில் ஒரு கோணமாக இருக்க வேண்டும், `{given}` அல்ல
-@msg	axis must be "vertical", "horizontal" or an angle in degrees, not `{v}`	axis "vertical", "horizontal" அல்லது டிகிரியில் ஒரு கோணமாக இருக்க வேண்டும், `{v}` அல்ல
 @msg	background {other}: transparent, white, black or a colour such as "#ff8800"	பின்னணி {other}: transparent, white, black அல்லது "#ff8800" போன்ற நிறம்
 @msg	backgroundContents must be transparent or white	backgroundContents ஆனது transparent அல்லது white ஆக இருக்க வேண்டும்
 @msg	bad {k} colour	தவறான {k} நிறம்
@@ -7680,7 +7653,6 @@ file-filter	Composite fonts	கூட்டு எழுத்துருக்
 @msg	bad arrowScale	தவறான arrowScale
 @msg	bad base64	தவறான base64
 @msg	bad color {c}	தவறான நிறம் {c}
-@msg	bad color {v}	தவறான நிறம் {v}
 @msg	`guideLabel` is null, a layer color's name or #rrggbb	`guideLabel` null ஆகவோ, ஓர் அடுக்கு நிறத்தின் பெயராகவோ, #rrggbb ஆகவோ இருக்க வேண்டும்
 @msg	bad colour	தவறான நிறம்
 @msg	bad colour {v}	தவறான நிறம் {v}
@@ -7732,7 +7704,6 @@ file-filter	Composite fonts	கூட்டு எழுத்துருக்
 @msg	can't encrypt the PDF: {why}	PDF-ஐக் குறியாக்க முடியவில்லை: {why}
 @msg	can't linearise the PDF: {why}	PDF-ஐ வேக இணையப் பார்வைக்காக மறுஒழுங்கமைக்க முடியவில்லை: {why}
 @msg	can't open `{_1}`: {_2}	`{_1}` ஐத் திறக்க முடியவில்லை: {_2}
-@msg	can't open `{_1}`: {e}	`{_1}` ஐத் திறக்க முடியவில்லை: {e}
 @msg	can't open `{name}`: not a format VectorCraft reads (see document.formats)	`{name}` ஐத் திறக்க முடியவில்லை: இது VectorCraft படிக்கும் வடிவம் அல்ல (document.formats ஐப் பார்க்கவும்)
 @msg	can't parse shortcut `{c}`	குறுக்குவழி `{c}` ஐ பகுக்க முடியவில்லை
 @msg	can't parse shortcut `{s}` for `{k}`	`{k}`-க்கான குறுக்குவழி `{s}` ஐ பகுக்க முடியவில்லை
@@ -8071,7 +8042,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	data takes at most {MAX_DATA} keys at once	data ஒரே நேரத்தில் அதிகபட்சம் {MAX_DATA} திறவுச்சொற்களை ஏற்கும்
 @msg	data the program reads is damaged or cut short, or the program asks for a position in a file that has none	நிரல் படிக்கும் தரவு சேதமடைந்துள்ளது அல்லது இடையில் துண்டிக்கப்பட்டுள்ளது, அல்லது நிலை எதுவும் இல்லாத ஒரு கோப்பில் நிரல் ஒரு நிலையைக் கேட்கிறது
 @msg	dataset `{name}` already exists	`{name}` என்ற தரவுத் தொகுப்பு ஏற்கெனவே உள்ளது
-@msg	dataset `{to}` already exists	`{to}` என்ற தரவுத் தொகுப்பு ஏற்கெனவே உள்ளது
 @msg	date `{d}`: YYYY-MM-DD	date `{d}`: YYYY-MM-DD வடிவில் இருக்க வேண்டும்
 @msg	decimals must be {_1}–{_2} (got {_3})	தசம இலக்கங்கள் {_1}–{_2} ஆக இருக்க வேண்டும் ({_3} கொடுக்கப்பட்டது)
 @msg	decoded data is too large	குறிவிலக்கப்பட்ட தரவு மிகப் பெரியது
@@ -8153,7 +8123,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	Export for Screens writes png, png8, jpg, webp, gif, tiff, bmp, tga, psd, svg, svgz, pdf, eps, ai or vectorcraft	திரைகளுக்கு ஏற்றுமதி png, png8, jpg, webp, gif, tiff, bmp, tga, psd, svg, svgz, pdf, eps, ai அல்லது vectorcraft வடிவங்களில் மட்டுமே எழுதும்
 @msg	export presets file is larger than {MAX_PRESET_FILE_BYTES} bytes	ஏற்றுமதி முன்னமைவுக் கோப்பு {MAX_PRESET_FILE_BYTES} பைட்டுகளை விடப் பெரியது
 @msg	Exported {path}	{path} ஏற்றுமதி செய்யப்பட்டது
-@msg	Exported {what}	{what} ஏற்றுமதி செய்யப்பட்டது
 @msg	Exported {what} with {_1} note(s): {first}	{_1} குறிப்பு(கள்) உடன் {what} ஏற்றுமதி செய்யப்பட்டது: {first}
 @msg	Exporting {_1}	{_1} ஏற்றுமதி செய்யப்படுகிறது
 @msg	exportText must be editable or appearance	exportText ஆனது editable அல்லது appearance ஆக இருக்க வேண்டும்
@@ -8181,9 +8150,7 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	flipProfile must be along|across, got {o}	flipProfile along|across ஆக இருக்க வேண்டும், {o} அல்ல
 @msg	folders `{f}`: none, rows, format, item or itemFormat	folders `{f}`: none, rows, format, item அல்லது itemFormat ஆக இருக்க வேண்டும்
 @msg	folders deeper than {MAX_BATCH_DEPTH} levels	கோப்புறைகள் {MAX_BATCH_DEPTH} மட்டங்களை விட ஆழமாக உள்ளன
-@msg	folders deeper than {MAX_DEPTH} levels	{MAX_DEPTH} மட்டங்களுக்கு மேல் ஆழமான கோப்புறைகள்
 @msg	font family `{family}` is not available	`{family}` எழுத்துரு குடும்பம் கிடைக்கவில்லை
-@msg	font family `{tf}` is not available	`{tf}` எழுத்துரு குடும்பம் கிடைக்கவில்லை
 @msg	fonts not copied: {fonts}	நகலெடுக்கப்படாத எழுத்துருக்கள்: {fonts}
 @msg	format `{f}`: pdf or postscript	format `{f}`: pdf அல்லது postscript மட்டும்
 @msg	format `{f}`: text or json	format `{f}`: text அல்லது json ஆக இருக்க வேண்டும்
@@ -8469,7 +8436,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	memory budget	நினைவக ஒதுக்கீடு
 @msg	memory budget (the selection is too large to hand over)	நினைவக ஒதுக்கீடு (ஒப்படைக்க முடியாத அளவுக்குத் தேர்வு மிகப் பெரியது)
 @msg	missing `{k}`	`{k}` கொடுக்கப்படவில்லை
-@msg	missing `{key}`	`{key}` இல்லை
 @msg	missing `align`	`align` காணவில்லை
 @msg	missing `artboards`	`artboards` இல்லை
 @msg	missing `at` [x, y]	`at` [x, y] கொடுக்கப்படவில்லை
@@ -8620,8 +8586,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	no artboard	கலைப்பலகை இல்லை
 @msg	no artboard {_1}	கலைப்பலகை {_1} இல்லை
 @msg	no artboard {artboard} (0-based; the document has {_1})	கலைப்பலகை {artboard} இல்லை (0 இலிருந்து எண்ணப்படும்; ஆவணத்தில் {_1} உள்ளன)
-@msg	no artboard {i} (0-based; the document has {_1})	கலைப்பலகை {i} இல்லை (0 இலிருந்து எண்ணப்படும்; ஆவணத்தில் {_1} உள்ளது)
-@msg	no artboard {i} (0-based; the document has {count})	கலைப்பலகை {i} இல்லை (0 இலிருந்து எண்ணப்படும்; ஆவணத்தில் {count} உள்ளது)
 @msg	no artboards named	பெயரிடப்பட்ட கலைப்பலகைகள் எதுவும் குறிப்பிடப்படவில்லை
 @msg	no artwork	ஓவியம் இல்லை
 @msg	no asset {id}	சொத்து {id} இல்லை
@@ -8635,7 +8599,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	no brush `{n}` in `{_1}`	`{_1}` இல் `{n}` என்ற தூரிகை இல்லை
 @msg	no brush library `{key}` (see brush.libraries)	`{key}` என்ற தூரிகை நூலகம் இல்லை (brush.libraries ஐப் பார்க்கவும்)
 @msg	no brush named `{n}`	`{n}` என்ற பெயரில் தூரிகை இல்லை
-@msg	no brush named `{name}`	`{name}` என்ற பெயரில் தூரிகை இல்லை
 @msg	no brush selected	தூரிகை எதுவும் தேர்ந்தெடுக்கப்படவில்லை
 @msg	no catalog	பட்டியல் இல்லை
 @msg	no changes since the last save	கடைசியாகச் சேமித்ததிலிருந்து மாற்றங்கள் இல்லை
@@ -8645,19 +8608,14 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	no color group `{name}` in the document (see swatch.list)	ஆவணத்தில் `{name}` என்ற வண்ணக் குழு இல்லை (swatch.list ஐப் பார்க்கவும்)
 @msg	no colour	நிறம் இல்லை
 @msg	no colour group `{g}`	`{g}` என்ற வண்ணக் குழு இல்லை
-@msg	no colour group `{group}`	`{group}` என்ற வண்ணக் குழு இல்லை
-@msg	no colour group `{name}`	`{name}` என்ற வண்ணக் குழு இல்லை
 @msg	no cross-reference table	குறுக்கு-குறிப்பு அட்டவணை இல்லை
 @msg	no CSS to copy: select objects with CSS of their own	நகலெடுக்க CSS இல்லை: சொந்த CSS உள்ள பொருட்களைத் தேர்ந்தெடுக்கவும்
 @msg	no current layer	தற்போதைய அடுக்கு இல்லை
 @msg	no data	தரவு இல்லை
 @msg	no data sets	தரவுத் தொகுப்புகள் இல்லை
 @msg	no dataset named `{from}`	`{from}` என்ற பெயரில் தரவுத் தொகுப்பு இல்லை
-@msg	no dataset named `{name}`	`{name}` என்ற பெயரில் தரவுத் தொகுப்பு இல்லை
 @msg	no datasets	தரவுத் தொகுப்புகள் இல்லை
 @msg	no design named `{n}`	`{n}` என்ற பெயரில் வடிவமைப்பு இல்லை
-@msg	no design named `{name}`	`{name}` என்ற பெயரில் வடிவமைப்பு இல்லை
-@msg	no design named `{old}`	`{old}` என்ற பெயரில் வடிவமைப்பு இல்லை
 @msg	no dialog open	உரையாடல் பெட்டி திறக்கப்படவில்லை
 @msg	no document	ஆவணம் இல்லை
 @msg	no document open	ஆவணம் எதுவும் திறக்கப்படவில்லை
@@ -8667,7 +8625,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	no encoder for {_1} yet	{_1} க்கு இன்னும் குறியாக்கி இல்லை
 @msg	no end record	முடிவுப் பதிவு இல்லை
 @msg	no export preset `{n}` (see document.exportPresets.list)	`{n}` என்ற ஏற்றுமதி முன்னமைவு இல்லை (document.exportPresets.list ஐப் பார்க்கவும்)
-@msg	no export preset `{name}` (see document.exportPresets.list)	`{name}` என்ற ஏற்றுமதி முன்னமைவு இல்லை (document.exportPresets.list ஐப் பார்க்கவும்)
 @msg	no file manager here	இங்கே கோப்பு மேலாளர் இல்லை
 @msg	no file reader	கோப்பு வாசிப்பான் இல்லை
 @msg	no file system here	இங்கே கோப்பு முறைமை இல்லை
@@ -8686,7 +8643,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	no gradient swatch `{name}`	`{name}` என்ற சாய்வு வண்ண மாதிரி இல்லை
 @msg	no graphic style `{n}`	`{n}` என்ற வரைகலை பாணி இல்லை
 @msg	no graphic style `{n}` in `{_1}`	`{_1}` இல் `{n}` என்ற வரைகலை பாணி இல்லை
-@msg	no graphic style `{name}`	`{name}` என்ற வரைகலை பாணி இல்லை
 @msg	no graphic style library `{key}` (see graphicStyle.libraries)	`{key}` என்ற வரைகலை பாணி நூலகம் இல்லை (graphicStyle.libraries ஐப் பார்க்கவும்)
 @msg	no guide {i}	வழிகாட்டி {i} இல்லை
 @msg	no guide selected	வழிகாட்டி எதுவும் தேர்ந்தெடுக்கப்படவில்லை
@@ -8696,7 +8652,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	no images in the folder	கோப்புறையில் படங்கள் இல்லை
 @msg	no interaction in progress	நடைபெறும் தொடர்பு எதுவும் இல்லை
 @msg	no item at index {_1}	சுட்டெண் {_1} இல் உருப்படி இல்லை
-@msg	no item at index {from}	குறியீடு {from} இல் உருப்படி இல்லை
 @msg	no item at one of the indices {idx}	சுட்டெண்கள் {idx} இல் ஒன்றில் உருப்படி இல்லை
 @msg	no key object	முக்கியப் பொருள் இல்லை
 	No Language packs are installed.	மொழித் தொகுப்புகள் எதுவும் நிறுவப்படவில்லை.
@@ -8706,7 +8661,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	no layers to export	ஏற்றுமதி செய்ய அடுக்குகள் எதுவும் இல்லை
 @msg	no library `{id}`	`{id}` என்ற நூலகம் இல்லை
 @msg	the library has another item of that kind named `{name}`	நூலகத்தில் `{name}` என்ற பெயரில் அதே வகையான வேறோர் உருப்படி ஏற்கெனவே உள்ளது
-@msg	no library `{key}`	`{key}` என்ற நூலகம் இல்லை
 @msg	no library `{key}` (see {list})	`{key}` என்ற நூலகம் இல்லை ({list} ஐப் பார்க்கவும்)
 @msg	No line breaks to remove	அகற்ற வரி முறிவுகள் எதுவும் இல்லை
 @msg	No linked files to look for	தேடுவதற்கு இணைக்கப்பட்ட கோப்புகள் இல்லை
@@ -8729,21 +8683,16 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	no PDF preset named `{n}`	`{n}` என்ற PDF முன்னமைவு இல்லை
 @msg	no perspective grid preset named `{b}` (see perspective.presets.list)	`{b}` என்ற முன்னோக்குக் கட்ட முன்னமைவு இல்லை (perspective.presets.list ஐப் பார்க்கவும்)
 @msg	no perspective grid preset named `{n}`	`{n}` என்ற முன்னோக்குக் கட்ட முன்னமைவு இல்லை
-@msg	no perspective grid preset named `{name}`	`{name}` என்ற முன்னோக்குக் கட்ட முன்னமைவு இல்லை
 @msg	no plug-in {0} is installed	செருகுநிரல் {0} நிறுவப்படவில்லை
-@msg	no plug-in {id} is installed	செருகுநிரல் {id} நிறுவப்படவில்லை
 @msg	no PNG encoder	PNG குறியாக்கி இல்லை
 @msg	no point {i} (the gradient has {_1})	புள்ளி {i} இல்லை (சாய்வில் {_1} உள்ளது)
 @msg	no point selected (give `index`)	எந்தப் புள்ளியும் தேர்ந்தெடுக்கப்படவில்லை (`index` ஐக் கொடுக்கவும்)
 @msg	no preset called `{from}` (see file.newPresets)	`{from}` என்ற முன்னமைவு இல்லை (file.newPresets ஐப் பார்க்கவும்)
-@msg	no preset called `{name}` (see file.newPresets)	`{name}` என்ற முன்னமைவு இல்லை (file.newPresets ஐப் பார்க்கவும்)
 @msg	no preset editor	முன்னமைவு திருத்தி இல்லை
 @msg	no preset named `{n}`	`{n}` என்ற பெயரில் முன்னமைவு இல்லை
 @msg	no previous transform	முந்தைய உருமாற்றம் இல்லை
 @msg	no print preset named `{b}` (see print.presets.list)	`{b}` என்ற அச்சு முன்னமைவு இல்லை (print.presets.list ஐப் பார்க்கவும்)
 @msg	no print preset named `{base}`	`{base}` என்ற அச்சு முன்னமைவு இல்லை
-@msg	no print preset named `{n}`	`{n}` என்ற அச்சு முன்னமைவு இல்லை
-@msg	no print preset named `{name}`	`{name}` என்ற அச்சு முன்னமைவு இல்லை
 @msg	no print preset named `{name}` (presets: {_1})	`{name}` என்ற அச்சு முன்னமைவு இல்லை (முன்னமைவுகள்: {_1})
 @msg	no print service	அச்சுச் சேவை இல்லை
 @msg	no profile named `{name}`	`{name}` என்ற பெயரில் சுயவிவரம் எதுவும் இல்லை
@@ -8822,13 +8771,10 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	`index` and `outIndex` must be the two halves of one discontinuous width point	`index`, `outIndex` ஆகியவை ஒரே தொடர்ச்சியற்ற அகலப் புள்ளியின் இரு பாதிகளாக இருக்க வேண்டும்
 @msg	a discontinuous width point keeps its place	தொடர்ச்சியற்ற அகலப் புள்ளி அதன் இடத்திலேயே இருக்கும்
 @msg	no swatch `{keep}`	`{keep}` என்ற வண்ண மாதிரி இல்லை
-@msg	no swatch `{n}`	`{n}` என்ற வண்ண மாதிரி இல்லை
 @msg	no swatch `{n}` (swatches and colour groups move separately)	`{n}` என்ற வண்ண மாதிரி இல்லை (வண்ண மாதிரிகளும் வண்ணக் குழுக்களும் தனித்தனியாக நகரும்)
-@msg	no swatch `{name}`	`{name}` என்ற வண்ண மாதிரி இல்லை
 @msg	no swatch library `{key}` (see swatch.library.list; "{DOCUMENT_SWATCHES}": the document's swatches)	`{key}` என்ற வண்ண மாதிரி நூலகம் இல்லை (swatch.library.list ஐப் பார்க்கவும்; "{DOCUMENT_SWATCHES}": ஆவணத்தின் வண்ண மாதிரிகள்)
 @msg	no swatch library `{key}` (see swatch.library.list; "document": the document's swatches)	`{key}` என்ற வண்ண மாதிரி நூலகம் இல்லை (swatch.library.list ஐப் பார்க்கவும்; "document": ஆவணத்தின் வண்ண மாதிரிகள்)
 @msg	no swatch library `{key}` (see swatch.library.list)	`{key}` என்ற வண்ண மாதிரி நூலகம் இல்லை (swatch.library.list ஐப் பார்க்கவும்)
-@msg	no swatch library `{l}` (see swatch.library.list)	`{l}` என்ற வண்ண மாதிரி நூலகம் இல்லை (swatch.library.list ஐப் பார்க்கவும்)
 @msg	no swatch named `{n}`	`{n}` என்ற பெயரில் வண்ண மாதிரி இல்லை
 @msg	no swatch or colour group `{n}`	`{n}` என்ற வண்ண மாதிரியோ வண்ணக் குழுவோ இல்லை
 @msg	no swatch or colour group `{n}` in `{_1}`	`{_1}` இல் `{n}` என்ற வண்ண மாதிரியோ வண்ணக் குழுவோ இல்லை
@@ -8838,21 +8784,16 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	no symbol library `{key}` (see symbol.libraries)	`{key}` என்ற சின்ன நூலகம் இல்லை (symbol.libraries ஐப் பார்க்கவும்)
 @msg	no symbol named `{n}`	`{n}` என்ற சின்னம் இல்லை
 @msg	no target has that fill or stroke to take the opacity	ஒளிபுகாமையை ஏற்க அந்த நிரப்போ தீற்றோ எந்த இலக்கிலும் இல்லை
-@msg	no symbol named `{name}`	`{name}` என்ற பெயரில் சின்னம் இல்லை
 @msg	no target object has an opacity mask: select one or give `id`	இலக்குப் பொருளுக்கு ஒளிபுகாநிலை முகமூடி இல்லை: ஒன்றைத் தேர்ந்தெடுக்கவும் அல்லது `id` ஐக் கொடுக்கவும்
 @msg	no text objects selected	உரைப் பொருட்கள் எதுவும் தேர்ந்தெடுக்கப்படவில்லை
 @msg	no thread was left to load it	அதை ஏற்ற எந்த இழையும் மீதமில்லை
 @msg	no threaded text selected	இணைக்கப்பட்ட உரை எதுவும் தேர்ந்தெடுக்கப்படவில்லை
 @msg	no toolbar named `{_1}`	`{_1}` என்ற கருவிப்பட்டி இல்லை
-@msg	no toolbar named `{name}`	`{name}` என்ற பெயரில் கருவிப்பட்டி இல்லை
 @msg	no tracing preset `{preset}` (see imageTrace.presets)	`{preset}` என்ற தடமறிதல் முன்னமைவு இல்லை (imageTrace.presets ஐப் பார்க்கவும்)
 @msg	no user library folder here	இங்கே பயனர் நூலகக் கோப்புறை இல்லை
 @msg	no user library folder here (save with a path, or without one to get the data)	இங்கே பயனர் நூலகக் கோப்புறை இல்லை (ஒரு கோப்புப் பாதையுடன் சேமிக்கவும், அல்லது தரவைப் பெற பாதை இல்லாமல் சேமிக்கவும்)
 @msg	no user workspace `{from}`	`{from}` என்ற பயனர் பணியிடம் இல்லை
 @msg	no variable named `{from}`	`{from}` என்ற பெயரில் மாறி இல்லை
-@msg	no variable named `{name}`	`{name}` என்ற பெயரில் மாறி இல்லை
-@msg	no variable named `{v}`	`{v}` என்ற பெயரில் மாறி இல்லை
-@msg	no variable named `{var}`	`{var}` என்ற பெயரில் மாறி இல்லை
 @msg	no view named `{name}`	`{name}` என்ற பெயரில் காட்சி இல்லை
 @msg	node {_1} is not a graph	கணு {_1} ஒரு வரைபடம் அல்ல
 @msg	node {_1} is not an image	கணு {_1} ஒரு படம் அல்ல
@@ -9014,7 +8955,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	page {0} does not exist (the PDF has {1})	பக்கம் {0} இல்லை (PDF இல் {1} உள்ளது)
 @msg	page {page} of the PDF has no objects	PDF இன் பக்கம் {page} இல் பொருட்கள் எதுவும் இல்லை
 @msg	page {page}: `{file}` has {n} {artboards}	பக்கம் {page}: `{file}` இல் {n} {artboards} உள்ளன
-@msg	page {page}: `{name}` has {n} {pages}	பக்கம் {page}: `{name}` இல் {n} {pages} உள்ளன
 @msg	page art conflicts with image data for {key}	{key} க்கான படத் தரவுடன் பக்க ஓவியம் முரண்படுகிறது
 @msg	page art conflicts with pattern {name}	{name} வடிவமாதிரியுடன் பக்க ஓவியம் முரண்படுகிறது
 @msg	page art conflicts with swatch {name}	{name} வண்ண மாதிரியுடன் பக்க ஓவியம் முரண்படுகிறது
@@ -9031,7 +8971,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	panel must name a registered panel	panel பதிவுசெய்யப்பட்ட ஒரு பலகத்தின் பெயராக இருக்க வேண்டும்
 @msg	panel position must be finite	பலகத்தின் நிலை ஒரு முடிவுறு எண்ணாக இருக்க வேண்டும்
 @msg	parameter `{k}`: {what}	அளவுரு `{k}`: {what}
-@msg	parameter `{name}`: {what}	அளவுரு `{name}`: {what}
 @msg	parameters must be an object	அளவுருக்கள் ஒரு JSON பொருளாக இருக்க வேண்டும்
 @msg	params must be an object	params ஒரு பொருளாக இருக்க வேண்டும்
 @msg	part of the program isn't valid PostScript text	நிரலின் ஒரு பகுதி செல்லுபடியான PostScript உரை அல்ல
@@ -9169,7 +9108,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	scale `{s}`: a factor such as 2x, a width (100w), a height (100h) or a resolution (72ppi)	அளவிடல் `{s}`: 2x போன்ற ஒரு காரணி, ஓர் அகலம் (100w), ஓர் உயரம் (100h) அல்லது ஒரு தெளிவுத்திறன் (72ppi) ஆக இருக்க வேண்டும்
 @msg	scale must be a number above 0, at most 64	அளவிடல் 0 க்கு மேல், அதிகபட்சம் 64 வரையிலான எண்ணாக இருக்க வேண்டும்
 @msg	scale must be a number from {_1} to {_2}, not {_3}	அளவிடல் {_1} முதல் {_2} வரையிலான எண்ணாக இருக்க வேண்டும், {_3} அல்ல
-@msg	scale must be a number from {_1} to {_2}, not {s}	அளவிடல் {_1} முதல் {_2} வரையிலான எண்ணாக இருக்க வேண்டும், {s} அல்ல
 @msg	Scale must be drawing:real, for example 1:10	அளவுகோல் வரைதல்:உண்மை வடிவில் இருக்க வேண்டும், எடுத்துக்காட்டாக 1:10
 @msg	scale must be non-zero	அளவிடல் பூஜ்ஜியமாக இருக்கக்கூடாது
 @msg	Scale ratio must be between 1:1000000 and 1000000:1	அளவு விகிதம் 1:1000000 மற்றும் 1000000:1 இடையே இருக்க வேண்டும்
@@ -9484,7 +9422,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	its 3D effect builds no solid	அதன் 3D விளைவு எந்தத் திடப்பொருளையும் உருவாக்கவில்லை
 @msg	bevel must be none or one of {_1}, or custom with {BEVEL_PROFILE}	bevel ஆனது none ஆகவோ, {_1} இல் ஒன்றாகவோ, அல்லது {BEVEL_PROFILE} உடன் custom ஆகவோ இருக்க வேண்டும்
 @msg	bevel custom needs {BEVEL_PROFILE}, the bevel's points	bevel custom க்கு {BEVEL_PROFILE}, அதாவது சரிவின் புள்ளிகள், தேவை
-@msg	{BEVEL_NAME} must be a string	{BEVEL_NAME} ஒரு உரையாக இருக்க வேண்டும்
 @msg	{BEVEL_PROFILE} must be 2 to {most} [x, y] points, each share between 0 and 1, from [0, 0] (the cap's edge) to [1, 1] (the side wall)	{BEVEL_PROFILE} 2 முதல் {most} வரையிலான [x, y] புள்ளிகளாக இருக்க வேண்டும், ஒவ்வொன்றும் 0 முதல் 1 வரையிலான பங்கு, [0, 0] (முனையின் விளிம்பு) இலிருந்து [1, 1] (பக்கச் சுவர்) வரை
 @msg	{_1} can't build solids from this art: its symbol instances, blends and clipping groups hold too many objects	{_1}: இந்த ஓவியத்திலிருந்து திடப்பொருட்களை உருவாக்க முடியாது: அதன் சின்ன நிகழ்வுகள், கலப்புகள் மற்றும் வெட்டுக் குழுக்களில் மிக அதிகமான பொருட்கள் உள்ளன
 @msg	{label} can't build a solid from the instance of symbol "{symbol}": the symbol's art isn't available	{label}: "{symbol}" சின்னத்தின் நிகழ்விலிருந்து திடப்பொருளை உருவாக்க முடியாது: சின்னத்தின் ஓவியம் கிடைக்கவில்லை
@@ -9504,14 +9441,12 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	light behind must be true or false	ஒளி: behind ஆனது true அல்லது false ஆக இருக்க வேண்டும்
 @msg	shadow must be true or false	shadow ஆனது true அல்லது false ஆக இருக்க வேண்டும்
 @msg	shadowPosition must be behind or below	shadowPosition ஆனது behind அல்லது below ஆக இருக்க வேண்டும்
-@msg	{key} must be a number from {min} to {max}	{key} ஆனது {min} முதல் {max} வரையிலான எண்ணாக இருக்க வேண்டும்
 @msg	each of `{GRAPHICS}` must be an object	`{GRAPHICS}` இன் ஒவ்வொரு உருப்படியும் ஒரு பொருளாக இருக்க வேண்டும்
 @msg	`{GRAPHICS}` entries take symbol, face, x, y, scale and rotation, not `{k}`	`{GRAPHICS}` உருப்படிகள் symbol, face, x, y, scale, rotation ஆகியவற்றை ஏற்கும், `{k}` ஐ அல்ல
 @msg	each of `{GRAPHICS}` needs `symbol`, the name of a symbol	`{GRAPHICS}` இன் ஒவ்வொரு உருப்படிக்கும் `symbol`, அதாவது ஒரு சின்னத்தின் பெயர், தேவை
 @msg	`{GRAPHICS}` face must be front, back or side	`{GRAPHICS}` இன் face ஆனது front, back அல்லது side ஆக இருக்க வேண்டும்
 @msg	`{GRAPHICS}` face must be front or back	`{GRAPHICS}` இன் face ஆனது front அல்லது back ஆக இருக்க வேண்டும்
 @msg	`{GRAPHICS}` {key} must be a number from {lo} to {hi}	`{GRAPHICS}` இன் {key} ஆனது {lo} முதல் {hi} வரையிலான எண்ணாக இருக்க வேண்டும்
-@msg	`{GRAPHICS}` must be an array	`{GRAPHICS}` ஒரு வரிசையாக இருக்க வேண்டும்
 @msg	Graphics map onto the Plane, Extrude, Revolve and Inflate object types	வரைகலைகள் தளம், வெளித்தள்ளு, சுழற்றி உருவாக்கு, ஊதிப்பெருக்கு ஆகிய பொருள் வகைகளில் பொருத்தப்படும்
 @msg	Revolve maps graphics onto its side: map them onto the front	சுழற்றி உருவாக்கு வரைகலைகளை அதன் பக்கவாட்டில் பொருத்துகிறது: அவற்றை முன்பக்கத்தில் பொருத்தவும்
 @msg	Inflate maps graphics onto its front and back, not onto a side	ஊதிப்பெருக்கு வரைகலைகளை அதன் முன்புறத்திலும் பின்புறத்திலும் பொருத்தும், பக்கத்தில் அல்ல
@@ -9621,7 +9556,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	The graphics were lost and have been restarted	வரைகலைகள் இழக்கப்பட்டு மறுதொடக்கம் செய்யப்பட்டன
 @msg	the guide is on a hidden or locked layer	வழிகாட்டி மறைக்கப்பட்ட அல்லது பூட்டப்பட்ட அடுக்கில் உள்ளது
 @msg	the header `{cell}` for `{name}` would read back as the variable `{other}`: rename one of them	`{name}` க்கான `{cell}` என்ற தலைப்பு மீண்டும் படிக்கும்போது `{other}` என்ற மாறியாகப் படிக்கப்படும்: அவற்றில் ஒன்றின் பெயரை மாற்றவும்
-@msg	the header `{header}` for `{name}` would read back as the variable `{other}`: rename one of them	`{name}` க்கான தலைப்பு `{header}` மீண்டும் படிக்கப்படும்போது `{other}` என்ற மாறியாகப் படிக்கப்படும்: அவற்றில் ஒன்றின் பெயரை மாற்றவும்
 @msg	the image `{path}` isn't followed: {r}	`{path}` என்ற படப் பாதை பின்தொடரப்படவில்லை: {r}
 @msg	the image can't be read as a texture	படத்தை அமைப்பாகப் படிக்க முடியாது
 @msg	the image has no embedded pixels	படத்தில் உட்பொதிக்கப்பட்ட பிக்சல்கள் இல்லை
@@ -9645,7 +9579,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	the image's transparency doesn't fit it	படத்தின் வெளிப்படைத்தன்மை அதன் அளவுக்குப் பொருந்தவில்லை
 @msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	படங்களில் {MAX_PIXEL_BYTES} பைட்டுகளுக்கு மேல் பிக்சல்கள் உள்ளன
 @msg	the job would print more than {_1} pages	இந்த அச்சுப் பணி {_1} க்கும் மேற்பட்ட பக்கங்களை அச்சிடும்
-@msg	the job would print more than {MAX_PAGES} pages	இந்த அச்சு வேலை {MAX_PAGES}-க்கும் அதிகமான பக்கங்களை அச்சிடும்
 @msg	the JPEG 2000 file can't be read	JPEG 2000 கோப்பைப் படிக்க முடியவில்லை
 @msg	the JPEG 2000 file has an unsupported color space or JPX content	JPEG 2000 கோப்பில் ஆதரிக்கப்படாத நிற வெளி அல்லது JPX உள்ளடக்கம் உள்ளது
 @msg	The last start of VectorCraft ended on {name} before its window appeared, so it started on {summary}. To try that graphics processor again, change Preferences › Performance › Graphics Processor or start with WGPU_BACKEND set	சாளரம் தோன்றுவதற்கு முன் VectorCraft இன் கடைசித் தொடக்கம் {name} இல் முடிந்தது, எனவே அது {summary} இல் தொடங்கியது. அந்த வரைகலைச் செயலாக்கியை மீண்டும் முயல, விருப்பத்தேர்வுகள் › செயல்திறன் › வரைகலைச் செயலாக்கியை மாற்றவும் அல்லது WGPU_BACKEND அமைக்கப்பட்ட நிலையில் தொடங்கவும்
@@ -9658,7 +9591,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	the library has a group `{name}` already	நூலகத்தில் ஏற்கெனவே `{name}` என்ற குழு உள்ளது
 @msg	the library has no group `{name}`	நூலகத்தில் `{name}` என்ற குழு இல்லை
 @msg	the library has no item `{item}`	நூலகத்தில் `{item}` என்ற உருப்படி இல்லை
-@msg	the library has no item `{other}`	நூலகத்தில் `{other}` என்ற உருப்படி இல்லை
 @msg	the library holds {MAX_GROUPS} groups already	நூலகத்தில் ஏற்கெனவே {MAX_GROUPS} குழுக்கள் உள்ளன
 @msg	the library holds {MAX_ITEMS} items of this kind already	நூலகத்தில் ஏற்கெனவே இந்த வகையில் {MAX_ITEMS} உருப்படிகள் உள்ளன
 @msg	the library item is damaged	நூலக உருப்படி சேதமடைந்துள்ளது
@@ -9821,9 +9753,7 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	there are no objects to release	விடுவிக்க பொருட்கள் இல்லை
 @msg	there are no printer settings to open here	இங்கே திறக்க அச்சுப்பொறி அமைப்புகள் இல்லை
 @msg	there is already a design named `{name}`	`{name}` என்ற பெயரில் ஏற்கெனவே ஒரு வடிவமைப்பு உள்ளது
-@msg	there is already a design named `{to}`	`{to}` என்ற பெயரில் ஏற்கெனவே ஒரு வடிவமைப்பு உள்ளது
 @msg	there is already a toolbar named `{name}`	`{name}` என்ற பெயரில் ஒரு கருவிப்பட்டி ஏற்கனவே உள்ளது
-@msg	there is already a toolbar named `{to}`	`{to}` என்ற பெயரில் ஒரு கருவிப்பட்டி ஏற்கனவே உள்ளது
 @msg	there is no clock here	இங்கே கடிகாரம் இல்லை
 @msg	there is no clock here: give `time` (Unix seconds)	இங்கே கடிகாரம் இல்லை: `time` ஐக் கொடுக்கவும் (Unix வினாடிகள்)
 	There is no Language pack for {language} yet.	{language} மொழிக்கு இன்னும் மொழித் தொகுப்பு இல்லை.
@@ -9899,7 +9829,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	unknown arrowhead {v}	அறியப்படாத அம்புத் தலை {v}
 @msg	unknown artboardLayout key `{k}` (layout, columns, spacing, rightToLeft)	அறியப்படாத artboardLayout திறவுச்சொல் `{k}` (layout, columns, spacing, rightToLeft)
 @msg	unknown attribute `{attribute}`	அறியப்படாத பண்பு `{attribute}`
-@msg	unknown attribute `{k}`	தெரியாத பண்பு `{k}`
 @msg	unknown axis `{other}` (vertical|horizontal|free)	அறியப்படாத அச்சு `{other}` (vertical|horizontal|free)
 @msg	unknown blend mode {b}	அறியப்படாத கலப்பு முறை {b}
 @msg	unknown blending mode; `blend` is one of {_1}	அறியப்படாத கலப்பு முறை; `blend` {_1} இல் ஒன்று
@@ -9919,7 +9848,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	Unknown dimension orientation	அறியப்படாத அளவீட்டுத் திசையமைவு
 @msg	Unknown dimension style	அறியப்படாத அளவீட்டுப் பாணி
 @msg	unknown effect `{e}`	தெரியாத விளைவு `{e}`
-@msg	unknown effect `{id}`	அறியப்படாத விளைவு `{id}`
 @msg	unknown end {e}	தெரியாத end {e}
 @msg	unknown field `{key}`	அறியப்படாத புலம் `{key}`
 @msg	unknown File Info field `{k}`	அறியப்படாத கோப்புத் தகவல் புலம் `{k}`
@@ -9934,14 +9862,11 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	unknown grid colours `{name}` (one of {_1})	தெரியாத கட்ட நிறங்கள் `{name}` ({_1} இல் ஒன்று)
 @msg	unknown gridType `{t}`	அறியப்படாத gridType `{t}`
 @msg	unknown highlight `{h}`	அறியப்படாத முன்னிலைப்படுத்தல் `{h}`
-@msg	unknown highlight `{v}`	அறியப்படாத முன்னிலைப்படுத்தல் `{v}`
 @msg	unknown intent `{i}`	அறியப்படாத நோக்கம் `{i}`
 @msg	unknown issue kind {id}	தெரியாத சிக்கல் வகை {id}
-@msg	unknown issue kind {v}	அறியப்படாத சிக்கல் வகை {v}
 @msg	unknown key '{k}'	அறியப்படாத திறவுச்சொல் '{k}'
 @msg	unknown knockout state {k}	அறியப்படாத நாக்அவுட் நிலை {k}
 @msg	unknown language `{l}` (one of {_1})	தெரியாத மொழி `{l}` ({_1} இல் ஒன்று)
-@msg	unknown language `{language}` (one of {_1})	தெரியாத மொழி `{language}` ({_1} இல் ஒன்று)
 @msg	unknown method `{m}` ({_1})	தெரியாத வழிமுறை `{m}` ({_1})
 @msg	unknown mode {m}	தெரியாத mode {m}
 @msg	unknown mode `{o}`	அறியப்படாத பயன்முறை `{o}`
@@ -9958,7 +9883,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	unknown option `{path}.{k}`	அறியப்படாத விருப்பம் `{path}.{k}`
 @msg	unknown order `{o}`: toggle, front, forward, backward or back	அறியப்படாத வரிசை `{o}`: toggle, front, forward, backward அல்லது back ஆக இருக்க வேண்டும்
 @msg	unknown overprints `{o}` (preserve, simulate or discard)	அறியப்படாத மேல்அச்சுகள் `{o}` (preserve, simulate அல்லது discard)
-@msg	unknown overprints `{v}` (preserve, simulate or discard)	அறியப்படாத மேல்அச்சு அமைப்பு `{v}` (preserve, simulate அல்லது discard)
 @msg	unknown panel	அறியப்படாத பலகம்
 @msg	unknown panel `{raw}`	அறியப்படாத பலகம் `{raw}`
 @msg	`{panel}` has no display sizes to cycle	`{panel}` க்கு மாறி மாறிக் காட்டக்கூடிய காட்சி அளவுகள் இல்லை
@@ -9983,8 +9907,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	the params must be an object, not {got}	அளவுருக்கள் ஒரு JSON பொருளாக இருக்க வேண்டும், {got} ஆக அல்ல
 @msg	unknown parameter `{path}`; the object takes no keys	அறியப்படாத அளவுரு `{path}`; இந்த JSON பொருள் எந்த விசையையும் ஏற்காது
 @msg	unknown parameter `{path}`; it takes: {keys}	தெரியாத அளவுரு `{path}`; இது ஏற்பவை: {keys}
-@msg	missing `{path}`	`{path}` காணவில்லை
-@msg	`{path}` must be {expected}, not {got}	`{path}` {got} ஆக அல்ல, {expected} ஆக இருக்க வேண்டும்
 @msg	`{path}` is nested too deeply	`{path}` மிக ஆழமாக உள்ளமைக்கப்பட்டுள்ளது
 @msg	unknown PDF preset `{name}` (presets: {_1})	தெரியாத PDF முன்னமைவு `{name}` (முன்னமைவுகள்: {_1})
 @msg	unknown pieLegend `{v}` (none, standard or wedges)	அறியப்படாத pieLegend `{v}` (none, standard அல்லது wedges)
@@ -9992,7 +9914,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	unknown pieSort `{v}` (none, all or first)	அறியப்படாத pieSort `{v}` (none, all அல்லது first)
 @msg	unknown plate `{n}`	அறியப்படாத தகடு `{n}`
 @msg	unknown preference `{k}`	அறியப்படாத விருப்பத்தேர்வு `{k}`
-@msg	unknown preference `{key}`	அறியப்படாத விருப்பத்தேர்வு `{key}`
 @msg	Preferences imported.	விருப்பத்தேர்வுகள் இறக்குமதி செய்யப்பட்டன.
 @msg	not a preferences file: {e}	விருப்பத்தேர்வுகள் கோப்பு அல்ல: {e}
 @msg	not a preferences file: no JSON object	விருப்பத்தேர்வுகள் கோப்பு அல்ல: JSON பொருள் இல்லை
@@ -10025,7 +9946,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	unknown spacing `{o}` (smooth|steps|distance)	அறியப்படாத இடைவெளி முறை `{o}` (smooth|steps|distance)
 @msg	unknown tileType `{t}` ({_1})	தெரியாத tileType `{t}` ({_1})
 @msg	unknown tool `{t}`	அறியப்படாத கருவி `{t}`
-@msg	unknown tool `{tool}`	அறியப்படாத கருவி `{tool}`
 @msg	unknown tool or command `{key}`	அறியப்படாத கருவி அல்லது கட்டளை `{key}`
 @msg	Unknown unit	அறியப்படாத அலகு
 	Close the circular ends of open profiles. Partial sweeps also close their cut sides.	திறந்த வெளிவடிவங்களின் வட்ட முனைகளை மூடும். பகுதிச் சுழற்சிகள் அவற்றின் வெட்டப்பட்ட பக்கங்களையும் மூடும்.
@@ -10046,7 +9966,6 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	variable `{_1}` is already defined	மாறி `{_1}` ஏற்கெனவே வரையறுக்கப்பட்டுள்ளது
 @msg	variable `{name}` can't be saved in a variable library: rename it to start with a letter or `_`, without spaces or symbols other than `-`, `_` and `.`	`{name}` என்ற மாறியை மாறி நூலகத்தில் சேமிக்க முடியாது: அது ஓர் எழுத்து அல்லது `_` உடன் தொடங்குமாறும், இடைவெளிகளோ `-`, `_`, `.` தவிர வேறு குறியீடுகளோ இல்லாமலும் அதன் பெயரை மாற்றவும்
 @msg	variable `{name}` has no `trait`	`{name}` என்ற மாறிக்கு `trait` இல்லை
-@msg	variable `{name}` is already defined	`{name}` என்ற மாறி ஏற்கெனவே வரையறுக்கப்பட்டுள்ளது
 @msg	variable `{name}` is declared twice	`{name}` என்ற மாறி இருமுறை அறிவிக்கப்பட்டுள்ளது
 @msg	variable `{to}` already exists	`{to}` என்ற மாறி ஏற்கெனவே உள்ளது
 @msg	variables are locked	மாறிகள் பூட்டப்பட்டுள்ளன
@@ -10943,7 +10862,6 @@ theme	Appearance	தோற்றப்பாணி
 @msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	`text` {len} பைட்டுகள் (வரம்பு {MAX_TYPE_TEXT})
 @msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text` ஒரு hex நிறமாக (#rgb, #rgba, #rrggbb அல்லது #rrggbbaa) அல்லது அதிகபட்சம் 48 எழுத்துகள் கொண்ட CSS rgb(), hsl() அல்லது oklch() நிறமாக இருக்க வேண்டும்
 @msg	`version` must be 0 or {_1}	`version` 0 அல்லது {_1} ஆக இருக்க வேண்டும்
-@msg	`version` must be 0 or {newest}	`version` 0 அல்லது {newest} ஆக இருக்க வேண்டும்
 @msg	`weight` must be from 0.01 to 1000 pt	`weight` 0.01 முதல் 1000 pt வரை இருக்க வேண்டும்
 @msg	`weights` must be a list of {_1} numbers, one per row (got {v})	`weights` ஒவ்வொரு வரிசைக்கும் ஒன்று என, {_1} எண்களின் பட்டியலாக இருக்க வேண்டும் (கிடைத்தது {v})
 @msg	`xml` must be a string	`xml` ஒரு உரையாக இருக்க வேண்டும்
@@ -11070,7 +10988,6 @@ theme	Appearance	தோற்றப்பாணி
 @msg	instruction {pc} reached with stack depths {seen} and {d}	அறிவுறுத்தல் {pc} {seen}, {d} என இருவேறு ஸ்டாக் ஆழங்களுடன் அடையப்படுகிறது
 @msg	invalid array length	தவறான வரிசை நீளம்
 @msg	invalid group	தவறான குழு
-@msg	invalid object id {v}: expected a non-negative integer	தவறான பொருள் அடையாளம் {v}: எதிர்மறையற்ற முழு எண் எதிர்பார்க்கப்பட்டது
 @msg	invalid regular expression flag '{_1}'	தவறான வழக்கமான வெளிப்பாட்டுக் கொடி '{_1}'
 @msg	invalid regular expression: {m}	தவறான வழக்கமான வெளிப்பாடு: {m}
 @msg	invalid time value	தவறான நேர மதிப்பு
@@ -11119,7 +11036,6 @@ theme	Appearance	தோற்றப்பாணி
 @msg	no random numbers ({e})	சீரற்ற எண்கள் கிடைக்கவில்லை ({e})
 @msg	no selected or given object has a visible 3D effect	தேர்ந்தெடுத்த அல்லது கொடுக்கப்பட்ட எந்தப் பொருளிலும் புலப்படும் 3D விளைவு இல்லை
 @msg	no such artboard {v}	கலைப்பலகை {v} இல்லை
-@msg	no symbol named `{_1}`	`{_1}` என்ற பெயரில் சின்னம் இல்லை
 @msg	node {_1} already has the text variable `{_2}`	கணு {_1} இல் ஏற்கெனவே `{_2}` என்ற உரை மாறி உள்ளது
 @msg	not a DCS file	இது DCS கோப்பு அல்ல
 @msg	not a RegExp object	இது RegExp பொருள் அல்ல
@@ -11131,7 +11047,6 @@ theme	Appearance	தோற்றப்பாணி
 @msg	object {_1}: a hollow Extrude & Bevel has no caps: turn on Cap to map a graphic	பொருள் {_1}: உள்ளீடற்ற வெளித்தள்ளல் மற்றும் சரிவுக்கு முனைகள் இல்லை: ஒரு வரைகலையைப் பொருத்த ‘முனை’ என்பதை இயக்கவும்
 @msg	object {_1}: with a depth of 0 the object has one face: map its graphics onto the front	பொருள் {_1}: ஆழம் 0 ஆக இருப்பதால் பொருளுக்கு ஒரே ஒரு முகம் உண்டு: அதன் வரைகலைகளை முன்புறத்தில் பொருத்தவும்
 @msg	object {_1}: {_2}	பொருள் {_1}: {_2}
-@msg	object {_1}: {e}	பொருள் {_1}: {e}
 @msg	object {_1}: {name} at index {index} has no lighting presets; set its lights with effect.setParams	பொருள் {_1}: சுட்டெண் {index} இல் உள்ள {name} க்கு ஒளியமைப்பு முன்னமைவுகள் இல்லை; அதன் ஒளிகளை effect.setParams மூலம் அமைக்கவும்
 @msg	opacity must be a number	opacity ஓர் எண்ணாக இருக்க வேண்டும்
 @msg	operand too large	செயலேற்பி மிகப் பெரியது
@@ -11152,7 +11067,6 @@ theme	Appearance	தோற்றப்பாணி
 @msg	select one layer, group or object to rename	பெயர் மாற்ற ஒரே ஓர் அடுக்கு, குழு அல்லது பொருளைத் தேர்ந்தெடுக்கவும்
 @msg	select the art to weed	களைநீக்க வேண்டிய ஓவியத்தைத் தேர்ந்தெடுக்கவும்
 @msg	select type on a path or area type	பாதையில் உரையையோ பரப்பு உரையையோ தேர்ந்தெடுக்கவும்
-@msg	side is left or right, not `{v}`	side என்பது left அல்லது right, `{v}` அல்ல
 @msg	source text transform is collapsed or unrepresentable	மூல உரையின் உருமாற்றம் சுருங்கிவிட்டது அல்லது அதைக் குறிப்பிட முடியாது
 @msg	table must be true or false	table ஆனது true அல்லது false ஆக இருக்க வேண்டும்
 @msg	takes one name	ஒரே ஒரு பெயரை மட்டுமே ஏற்கும்
@@ -11185,7 +11099,6 @@ theme	Appearance	தோற்றப்பாணி
 @msg	the document already has an SVG filter named {name}	ஆவணத்தில் ஏற்கெனவே {name} என்ற பெயரில் ஒரு SVG வடிகட்டி உள்ளது
 @msg	the document has another SVG filter named {name}: use svgFilter.apply, or svgFilter.define with `replace` to edit it	ஆவணத்தில் {name} என்ற பெயரில் வேறொரு SVG வடிகட்டி உள்ளது: svgFilter.apply ஐப் பயன்படுத்தவும், அல்லது அதைத் திருத்த `replace` உடன் svgFilter.define ஐப் பயன்படுத்தவும்
 @msg	the document has no SVG filter named {name}	ஆவணத்தில் {name} என்ற பெயரில் SVG வடிகட்டி இல்லை
-@msg	the document has no SVG filter named {r}	ஆவணத்தில் {r} என்ற பெயரில் SVG வடிகட்டி இல்லை
 @msg	the document has no color swatches	ஆவணத்தில் நிற மாதிரிகள் எதுவும் இல்லை
 @msg	the document has no Kinsoku set named '{shown}'	ஆவணத்தில் '{shown}' என்ற பெயரில் Kinsoku தொகுப்பு இல்லை
 @msg	the document's swatches hold {_1} colors; the document reduction takes at most 255	ஆவணத்தின் வண்ண மாதிரிகளில் {_1} நிறங்கள் உள்ளன; document குறைப்பு அதிகபட்சம் 255 நிறங்களை மட்டுமே ஏற்கும்
@@ -11242,7 +11155,6 @@ theme	Appearance	தோற்றப்பாணி
 @msg	unknown OpenType feature `{t}` (liga, calt, dlig, smcp, frac, onum, tnum, ordn, swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom, aalt, hkna, ital; prefix - to turn off; swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom and aalt take an alternate's number as `tag=N` with N from 0 to {_1}, as `salt=2`)	தெரியாத OpenType அம்சம் `{t}` (liga, calt, dlig, smcp, frac, onum, tnum, ordn, swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom, aalt, hkna, ital; முடக்க, முன்னால் - ஐச் சேர்க்கவும்; swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom, aalt ஆகியவை ஒரு மாற்றின் எண்ணை `tag=N` ஆக ஏற்கும், N 0 முதல் {_1} வரை, எடுத்துக்காட்டாக `salt=2`)
 @msg	unknown OpenType feature `{t}` (liga, calt, dlig, smcp, frac, onum, tnum, ordn, swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom, aalt; prefix - to turn off; swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom and aalt take an alternate's number as `tag=N` with N from 0 to {_1}, as `salt=2`)	தெரியாத OpenType அம்சம் `{t}` (liga, calt, dlig, smcp, frac, onum, tnum, ordn, swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom, aalt; முடக்க, முன்னால் - ஐச் சேர்க்கவும்; swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom, aalt ஆகியவை ஒரு மாற்றின் எண்ணை `tag=N` ஆக ஏற்கும், N 0 முதல் {_1} வரை, எடுத்துக்காட்டாக `salt=2`)
 @msg	unknown dither `{d}` (diffusion, pattern, noise or none)	அறியப்படாத நிறக் கலப்பு `{d}` (diffusion, pattern, noise அல்லது none)
-@msg	unknown panel `{panel}`	அறியப்படாத பலகம் `{panel}`
 @msg	unknown parameter `{key}`	அறியப்படாத அளவுரு `{key}`
 @msg	unknown parameter `{within}settings.{format}`; {why}	அறியப்படாத அளவுரு `{within}settings.{format}`; {why}
 @msg	unknown reduction `{reduction}` (selective, perceptual, adaptive, web, gray, blackWhite, uniform or document)	அறியப்படாத குறைப்பு `{reduction}` (selective, perceptual, adaptive, web, gray, blackWhite, uniform அல்லது document)
@@ -11260,8 +11172,6 @@ theme	Appearance	தோற்றப்பாணி
 @msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} `de` அல்லது `pt-BR` போன்ற மொழிக் குறியீடு அல்ல, அல்லது முன்பே கொடுக்கப்பட்ட ஒன்றை மீண்டும் தருகிறது
 @msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} திசை அல்லது வரிப் பிரிப்பு எழுத்துகள் இல்லாமல் 1-{max} அச்சிடக்கூடிய எழுத்துகளாக இருக்க வேண்டும்
 @msg	{at} names or translates something the manifest doesn't declare	அறிவிப்புப் பட்டியலில் குறிப்பிடப்படாத ஒரு உருப்படிக்கு {at} பெயரிடுகிறது அல்லது அதை மொழிபெயர்க்கிறது
-@msg	{code}: {0}	{code}: {0}
-@msg	{dir}: {e}	{dir}: {e}
 @msg	{file} names more than one linked JavaScript file	{file} ஒன்றுக்கும் மேற்பட்ட இணைக்கப்பட்ட JavaScript கோப்புகளைக் குறிக்கிறது
 @msg	{k}: a custom arrowhead's path needs an area to fill and at most {most} anchors and {most} subpaths, each anchor within {far} head units of its tip	{k}: தனிப்பயன் அம்புத் தலையின் பாதைக்கு நிரப்புவதற்கு ஒரு பரப்பு தேவை, அதில் அதிகபட்சம் {most} நங்கூரங்களும் {most} துணைப் பாதைகளும் இருக்கலாம், ஒவ்வொரு நங்கூரமும் அம்புத் தலையின் முனையிலிருந்து {far} தலை அலகுகளுக்குள் இருக்க வேண்டும்
 @msg	{k}: bad custom arrowhead path: {e}	{k}: தவறான தனிப்பயன் அம்புத் தலைப் பாதை: {e}

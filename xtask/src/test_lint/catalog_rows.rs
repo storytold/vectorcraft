@@ -11,7 +11,12 @@
 //! language and then, for a region (`pt-br`), in the one of its parent. It leaves out a row that the app
 //! drops when it reads the catalog. Strings that a test collects while it runs, such as the menus of the
 //! Command Palette's results that share a name, are not checked.
+//!
+//! The step also finds a `@msg` row that no message reaches: an earlier row of the catalog has the same text
+//! with other names for the placeholders, as `no swatch {name}` after `no swatch {n}`. The app takes the first
+//! of them for every message, so the translation of the other one is never shown.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
@@ -168,20 +173,83 @@ const LISTS: &[List] = &[
 
 /// `cargo xtask catalog-rows`: fails when a catalog lacks a row that a test needs.
 pub fn run(root: &Path) -> Result<(), String> {
-    let is_catalog = |p: &String| p.strip_prefix(CATALOGS).is_some_and(|name| !name.contains('/') && name.ends_with(".tsv"));
-    let catalogs: Vec<String> = crate::repo_files(root)?.into_iter().filter(is_catalog).collect();
+    let catalogs: Vec<String> = crate::repo_files(root)?.into_iter().filter(|path| is_catalog(path)).collect();
     let files: BTreeSet<&str> = LISTS.iter().flat_map(|list| [list.test.0, list.file]).chain([I18N_TESTS]).collect();
     let files: Vec<String> = files.into_iter().map(str::to_owned).collect();
-    let Checked { strings, languages, missing } = check(LISTS, &read_all(root, &files)?, &read_all(root, &catalogs)?)?;
-    if missing.is_empty() {
-        println!("catalog-rows: {languages} catalogs have the rows that tests need for {strings} strings");
+    let catalogs = read_all(root, &catalogs)?;
+    let Checked { strings, languages, missing } = check(LISTS, &read_all(root, &files)?, &catalogs)?;
+    let hidden: Vec<String> = catalogs.iter().flat_map(|(path, text)| hidden_rows(path, text)).collect();
+    let mut problems = vec![];
+    if !missing.is_empty() {
+        problems.push(format!(
+            "catalog-rows: {} string(s) without a row that a test needs:\n{}\nAdd the row to each catalog named, `{CATALOGS}<code>.tsv`. When the English text of a string changes, change it in the rows too.",
+            missing.len(),
+            missing.join("\n")
+        ));
+    }
+    if !hidden.is_empty() {
+        problems.push(format!(
+            "catalog-rows: {} message row(s) that an earlier row hides, because the two differ only in the names of their placeholders:\n{}\nKeep one of the two rows, with the names that `message_whole` in crates/ui-egui/src/i18n.rs asks for when it translates a value of the message. The names are not shown, so the row also translates the messages of the other one.",
+            hidden.len(),
+            hidden.join("\n")
+        ));
+    }
+    if problems.is_empty() {
+        println!("catalog-rows: {languages} catalogs have the rows that tests need for {strings} strings, and no message row hides another");
         return Ok(());
     }
-    Err(format!(
-        "catalog-rows: {} string(s) without a row that a test needs:\n{}\nAdd the row to each catalog named, `{CATALOGS}<code>.tsv`. When the English text of a string changes, change it in the rows too.",
-        missing.len(),
-        missing.join("\n")
-    ))
+    Err(problems.join("\n"))
+}
+
+/// Whether the file at `path` is a translation catalog.
+pub(super) fn is_catalog(path: &str) -> bool {
+    path.strip_prefix(CATALOGS).is_some_and(|name| !name.contains('/') && name.ends_with(".tsv"))
+}
+
+/// The `@msg` rows of the catalog `text` whose English text is the one of an earlier row with other names for
+/// the placeholders, each with both lines. Two rows with one English text are left to the test of the catalogs.
+fn hidden_rows(path: &str, text: &str) -> Vec<String> {
+    let mut first: HashMap<String, (usize, String)> = HashMap::new();
+    let mut hidden = vec![];
+    for (n, line) in lines_of(text).enumerate().filter(|(_, line)| line.starts_with("@msg\t")) {
+        let Some(((_, english), _)) = row(line) else { continue };
+        match first.entry(shape(&english)) {
+            Entry::Vacant(place) => {
+                place.insert((n + 1, english));
+            }
+            Entry::Occupied(place) => {
+                let (at, earlier) = place.get();
+                if *earlier != english {
+                    hidden.push(format!("  {path}:{}: {english:?}, after {earlier:?} on line {at}", n + 1));
+                }
+            }
+        }
+    }
+    hidden
+}
+
+/// The template of a message with the number of each placeholder in place of its name. A name that occurs twice
+/// has one number.
+fn shape(template: &str) -> String {
+    let (mut out, mut rest, mut names) = (String::new(), template, vec![]);
+    while let Some((before, after)) = rest.split_once('{') {
+        out.push_str(before);
+        if let Some(after) = after.strip_prefix('{') {
+            out.push_str("{{");
+            rest = after;
+        } else if let Some((name, after)) = after.split_once('}') {
+            let number = names.iter().position(|known| *known == name).unwrap_or_else(|| {
+                names.push(name);
+                names.len() - 1
+            });
+            out.push_str(&format!("{{{number}}}"));
+            rest = after;
+        } else {
+            out.push('{');
+            rest = after;
+        }
+    }
+    out + rest
 }
 
 /// What [`check`] found.
@@ -266,12 +334,16 @@ fn translation<'a>(rows: &'a HashMap<String, Rows>, code: &str, context: &str, t
     [Some(code), parent].into_iter().flatten().find_map(|code| rows.get(code)?.get(&key)).map(String::as_str)
 }
 
+/// The lines of a catalog, without a byte order mark before the first one.
+pub(super) fn lines_of(text: &str) -> impl Iterator<Item = &str> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line))
+}
+
 /// The rows of a catalog that the app keeps, the first of two with the same context and English text.
 fn rows_of(text: &str) -> Rows {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let lines = text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line));
     let mut rows = Rows::new();
-    for (key, translation) in lines.filter(|line| !line.starts_with('#')).filter_map(row) {
+    for (key, translation) in lines_of(text).filter(|line| !line.starts_with('#')).filter_map(row) {
         rows.entry(key).or_insert(translation);
     }
     rows
@@ -281,7 +353,7 @@ fn rows_of(text: &str) -> Rows {
 /// it has other than three columns, a control character, an unknown escape or an empty column, the
 /// translation has other placeholders or another ending `…` than the English text, or no message can be
 /// matched with its template.
-fn row(line: &str) -> Option<((String, String), String)> {
+pub(super) fn row(line: &str) -> Option<((String, String), String)> {
     let columns: Vec<&str> = line.split('\t').collect();
     let [context, source, translation] = columns[..] else { return None };
     if line.chars().any(|c| c != '\t' && (c.is_control() || c == '\u{feff}')) {
@@ -688,6 +760,31 @@ const NOT_MESSAGES: &[&str] = &["quit"];
         for (text, rows) in [("{a} of {b}", 0), ("{{{a}}}{b}", 0), ("{a}, {{b}}", 0), ("Size {a}{b}", 1), ("{a}", 1), ("{a} {", 0)] {
             assert_eq!(found(Needs::MessageRows, text, text), rows, "{text}");
         }
+    }
+
+    #[test]
+    fn a_message_row_that_an_earlier_one_hides_is_reported() {
+        let hidden = |rows: &str| hidden_rows("de.tsv", rows);
+        assert_eq!(
+            hidden("@msg\tno swatch {n}\tkein Feld {n}\r\n@msg\tno brush {n}\tkein Pinsel {n}\n@msg\tno swatch {name}\tFeld {name} fehlt\n"),
+            ["  de.tsv:3: \"no swatch {name}\", after \"no swatch {n}\" on line 1"]
+        );
+        // A byte order mark before the first row.
+        assert_eq!(hidden("\u{feff}@msg\tno swatch {n}\tkein Feld {n}\n@msg\tno swatch {name}\tFeld {name} fehlt\n").len(), 1);
+        // Each of them after the first one.
+        assert_eq!(hidden("@msg\t{a}: {b}\t{a}: {b}\n@msg\t{b}: {a}\t{b}: {a}\n@msg\t{path}: {e}\t{path}: {e}\n").len(), 2);
+        for (second, why) in [
+            ("@msg\tno swatch {n}\tFeld {n} fehlt", "one English text"),
+            ("@msg\tno swatch {{name}}\tkein {{name}}", "braces of the text"),
+            ("@msg\tno swatch '{name}'\tkein Feld '{name}'", "another text"),
+            ("\tno swatch {name}\tkein Feld {name}", "no message row"),
+            ("#@msg\tno swatch {name}\tkein Feld {name}", "a comment"),
+            ("@msg\tno swatch {name}\tkein Feld", "the app drops the row"),
+        ] {
+            assert_eq!(hidden(&format!("@msg\tno swatch {{n}}\tkein Feld {{n}}\n{second}\n")), Vec::<String>::new(), "{why}");
+        }
+        // One name for two places asks for the same text in both.
+        assert!(hidden("@msg\t{a} and {a}\t{a} und {a}\n@msg\t{a} and {b}\t{a} und {b}\n").is_empty());
     }
 
     #[test]

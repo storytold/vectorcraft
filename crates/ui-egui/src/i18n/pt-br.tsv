@@ -4737,7 +4737,6 @@ axis	Both	Ambos
 @msg	`{name}` isn't a colour swatch	`{name}` não é uma amostra de cor
 @msg	a process color can't colorize a grayscale image with transparency: use a spot color, black or white	uma cor de processo não pode colorir uma imagem em escala de cinza com transparência: use uma cor spot, preto ou branco
 @msg	`{path}` must be a bool or an object of bools	`{path}` deve ser um booleano ou um objeto de booleanos
-@msg	`{s}` is not a colour (#rrggbb or a preset name)	`{s}` não é uma cor (#rrggbb ou o nome de uma predefinição)
 @msg	`{tool}` isn't a Liquify tool	`{tool}` não é uma ferramenta de Liquidificar
 @msg	`{tool}` isn't a freehand tool	`{tool}` não é uma ferramenta de mão livre
 @msg	`{to}` is not an available name	`{to}` não é um nome disponível
@@ -4920,7 +4919,6 @@ axis	Both	Ambos
 @msg	no app to open files here	nenhum aplicativo para abrir arquivos aqui
 @msg	no artboard	nenhuma prancheta
 @msg	no artboard {i} (0-based; the document has {_1})	nenhuma prancheta {i} (base 0; o documento tem {_1})
-@msg	no artboard {i} (0-based; the document has {count})	nenhuma prancheta {i} (base 0; o documento tem {count})
 @msg	no artboards named	nenhuma prancheta com esse nome
 @msg	no artwork	nenhuma arte-final
 @msg	no blend options	sem opções de mesclagem
@@ -4954,7 +4952,6 @@ axis	Both	Ambos
 @msg	no free recovery area	nenhuma área de recuperação livre
 @msg	no gradient stop or freeform point is selected	nenhuma parada de gradiente ou ponto de forma livre selecionado
 @msg	no graphic style `{name}`	nenhum estilo gráfico `{name}`
-@msg	no graphic style `{n}`	nenhum estilo gráfico `{n}`
 @msg	no interaction in progress	nenhuma interação em andamento
 @msg	no key object	nenhum objeto-chave
 @msg	Align to Key Object isn't available with the Artboard tool	Alinhar ao objeto-chave não está disponível com a ferramenta Prancheta
@@ -4965,12 +4962,10 @@ axis	Both	Ambos
 @msg	art painted with `{name}` can't be its tile	uma arte pintada com `{name}` não pode ser o ladrilho dele
 @msg	no perspective grid preset named `{name}`	nenhuma predefinição de grade de perspectiva chamada `{name}`
 @msg	no plug-in {0} is installed	o plug-in {0} não está instalado
-@msg	no plug-in {id} is installed	o plug-in {id} não está instalado
 @msg	no point {i} (the gradient has {_1})	nenhum ponto {i} (o gradiente tem {_1})
 @msg	no preset editor	sem editor de predefinições
 @msg	no previous transform	nenhuma transformação anterior
 @msg	no print preset named `{base}`	nenhuma predefinição de impressão chamada `{base}`
-@msg	no print preset named `{name}`	nenhuma predefinição de impressão chamada `{name}`
 @msg	no print service	sem serviço de impressão
 @msg	no revert command	sem comando de reverter
 @msg	no saved PDF preset named `{name}` (built-in presets are read-only: start a new one from them)	nenhuma predefinição de PDF salva chamada `{name}` (as predefinições integradas são somente leitura: crie uma nova a partir delas)
@@ -5106,7 +5101,6 @@ axis	Both	Ambos
 @msg	objects can't be nested more than 32 deep	os objetos não podem ser aninhados em mais de 32 níveis
 @msg	the SVG's elements are nested more than {0} deep	os elementos do SVG estão aninhados em mais de {0} níveis
 @msg	scale must be a number from {_1} to {_2}, not {_3}	scale deve ser um número de {_1} a {_2}, não {_3}
-@msg	scale must be a number from {_1} to {_2}, not {s}	scale deve ser um número de {_1} a {_2}, não {s}
 @msg	select (or target) objects whose appearance isn't basic	selecione (ou direcione) objetos cuja aparência não seja básica
 @msg	select a Live Paint group	selecione um grupo de Pintura dinâmica
 @msg	select a blend	selecione uma mesclagem
@@ -5288,7 +5282,6 @@ axis	Both	Ambos
 @msg	unknown preset `{name}`: not a built-in or saved preset (see imageTrace.presets)	predefinição desconhecida `{name}`: não é integrada nem salva (veja imageTrace.presets)
 @msg	unknown side `{other}` (left|right|top|bottom)	lado desconhecido `{other}` (left|right|top|bottom)
 @msg	unknown tool `{tool}`	ferramenta desconhecida `{tool}`
-@msg	unknown tool `{t}`	ferramenta desconhecida `{t}`
 @msg	unknown tool or command `{key}`	ferramenta ou comando desconhecido `{key}`
 @msg	unknown workspace (one of {_1})	espaço de trabalho desconhecido (um de {_1})
 @msg	unsupported: {0}	não suportado: {0}
@@ -5312,7 +5305,6 @@ variable-list-end	{0}, {1}	{0} e {1}
 @msg	workspace name can't be empty	o nome do espaço de trabalho não pode estar vazio
 @msg	x and y must be finite	x e y devem ser finitos
 @msg	{C}: no effect at index {from}	{C}: nenhum efeito no índice {from}
-@msg	{_1} failed: {e}	{_1} falhou: {e}
 @msg	{_1} files can be opened but not written (see document.formats)	arquivos {_1} podem ser abertos, mas não gravados (veja document.formats)
 @msg	{_1} files are written by file.saveAsTemplate	arquivos {_1} são gravados por file.saveAsTemplate
 @msg	{_1} font families available	{_1} famílias de fontes disponíveis
@@ -5343,7 +5335,6 @@ variable-list-end	{0}, {1}	{0} e {1}
 @msg	Couldn't paste: the document it was pasted in was closed	Não foi possível colar: o documento em que estava sendo colado foi fechado
 @msg	Saved {path} with {_1} note(s): {first}	{path} salvo com {_1} observação(ões): {first}
 @msg	Exported {what} with {_1} note(s): {first}	{what} exportado com {_1} observação(ões): {first}
-@msg	Exported {what}	{what} exportado
 @msg	Saved {n} files beside {path}	{n} arquivos salvos ao lado de {path}
 @msg	Saving	Salvando
 @msg	Saving {_1}	Salvando {_1}
@@ -7102,7 +7093,6 @@ mark-style	Japanese	Japonesas
 @msg	each of `{GRAPHICS}` needs `symbol`, the name of a symbol	cada item de `{GRAPHICS}` precisa de `symbol`, o nome de um símbolo
 @msg	`{GRAPHICS}` face must be front, back or side	face de `{GRAPHICS}` deve ser front, back ou side
 @msg	`{GRAPHICS}` {key} must be a number from {lo} to {hi}	{key} de `{GRAPHICS}` deve ser um número de {lo} a {hi}
-@msg	`{GRAPHICS}` must be an array	`{GRAPHICS}` deve ser uma matriz
 @msg	Graphics map onto the Plane, Extrude, Revolve and Inflate object types	Os gráficos são mapeados nos tipos de objeto Plano, Extrusão, Revolver e Inflar
 @msg	Revolve maps graphics onto its side: map them onto the front	Revolver mapeia os gráficos na sua lateral: mapeie-os na face frontal
 @msg	Inflate maps graphics onto its front and back, not onto a side	Inflar mapeia os gráficos na face frontal e no verso, não em uma lateral
@@ -7454,7 +7444,6 @@ axis	Y Axis	Eixo Y
 @msg	`name` must be 1-64 printable characters	`name` deve ter 1-64 caracteres imprimíveis
 @msg	`version`, `description` or `author` is too long	`version`, `description` ou `author` é longo demais
 @msg	`warnings` must be a list of strings	`warnings` deve ser uma lista de strings
-@msg	`{k}` must be one of {_1}	`{k}` deve ser um de {_1}
 @msg	`{k}` must be {what}	`{k}` deve ser {what}
 @msg	an exporter declares 1 to {MAX_EXTENSIONS} `extensions`	um plug-in de exportação declara de 1 a {MAX_EXTENSIONS} `extensions`
 @msg	at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`	no máximo {MAX_UNGROUPED} parâmetros fora de grupos: dê um `group` aos outros
@@ -7476,7 +7465,6 @@ axis	Y Axis	Eixo Y
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} parameters	um tipo de função excede o limite de {MAX_FUNC_TYPE_VALUES} parâmetros
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} results	um tipo de função excede o limite de {MAX_FUNC_TYPE_VALUES} resultados
 @msg	parameter `{k}`: {what}	parâmetro `{k}`: {what}
-@msg	parameter `{name}`: {what}	parâmetro `{name}`: {what}
 @msg	plug-in parameters must be a JSON object	os parâmetros do plug-in devem ser um objeto JSON
 @msg	the module must export its linear memory as `memory`	o módulo deve exportar sua memória linear como `memory`
 @msg	the module must export `{name}` with the type {signature}	o módulo deve exportar `{name}` com o tipo {signature}
@@ -7499,7 +7487,6 @@ axis	Y Axis	Eixo Y
 @msg	{_1} is not a file	{_1} não é um arquivo
 @msg	{_1} is {_2} bytes (limit {_3})	{_1} tem {_2} bytes (limite {_3})
 @msg	{_1} objects (limit {MAX_OBJECTS})	{_1} objetos (limite {MAX_OBJECTS})
-@msg	{at}: {msg}	{at}: {msg}
 @msg	{what} points outside memory	{what} aponta para fora da memória
 @msg	`angle` must be a number	`angle` deve ser um número
 @msg	`aspect` must be from 0.01 to 100	`aspect` deve estar entre 0.01 e 100
@@ -8410,7 +8397,6 @@ anchor	Points:	Pontos:
 @msg	`t` must be from 0 to 1	`t` deve estar entre 0 e 1
 @msg	`segment` must be "straight" or "curved"	`segment` deve ser "straight" ou "curved"
 @msg	`mode` must be "free", "keepAngles" or "symmetric"	`mode` deve ser "free", "keepAngles" ou "symmetric"
-@msg	`{key}` must be [x, y]	`{key}` deve ser [x, y]
 
 # Unit Converter add-on (Object › Plug-ins › Unit Converter): its panel.
 	Unit Converter	Conversor de unidades
@@ -8438,7 +8424,6 @@ anchor	Points:	Pontos:
 	Composition	Composição
 	Horizontal Scale	Escala horizontal
 	Vertical Scale	Escala vertical
-@msg	{label} must be a number from {min} to {max}	{label} deve ser um número de {min} a {max}
 @msg	{label} must be a whole number from {min} to {max}	{label} deve ser um número inteiro de {min} a {max}
 	Character Color	Cor do caractere
 	OpenType Features	Recursos OpenType
@@ -8627,7 +8612,6 @@ breakText	Glyphs	Glifos
 @msg	color book version {version} isn't supported (only 1)	a versão {version} do livro de cores não tem suporte (somente 1)
 @msg	color books in color space {other} aren't supported (only RGB, CMYK and Lab)	livros de cores no espaço de cores {other} não têm suporte (somente RGB, CMYK e Lab)
 @msg	file name too long to zip: {_1}	nome de arquivo longo demais para o zip: {_1}
-@msg	file name too long to zip: {name}	nome de arquivo longo demais para o zip: {name}
 @msg	freeform line {i}: {e}	linha {i} de forma livre: {e}
 @msg	freeform point {i}: {e}	ponto {i} de forma livre: {e}
 @msg	give `{key}` or `{other}`, not both	informe `{key}` ou `{other}`, não ambos
@@ -9395,7 +9379,6 @@ swatch	Yellow Green	Verde-amarelado
 @msg	`align` must be a string	`align` deve ser uma string
 @msg	`anchors` must be an array of [subpath, anchor] pairs	`anchors` deve ser uma matriz de pares [subpath, anchor]
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {k}	`anchors` deve listar índices de pontos de ancoragem (0, 1, 2…), não {k}
-@msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors` deve listar índices de pontos de ancoragem (0, 1, 2…), não {v}
 @msg	`answer` for this {kind} dialog must be one of: {_1}	`answer` para esta caixa de diálogo {kind} deve ser um de: {_1}
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers` tem mais de {MAX_ANSWERS} respostas
 @msg	{MAX_WAITING} script palette events already wait; this one was not kept	já há {MAX_WAITING} eventos de paletas de script aguardando; este não foi mantido
@@ -9614,7 +9597,6 @@ swatch	Yellow Green	Verde-amarelado
 @msg	`values` must name hex, rgb, cmyk, lab or gray	`values` deve indicar hex, rgb, cmyk, lab ou gray
 @msg	`values` names a kind twice	`values` indica um tipo duas vezes
 @msg	`version` must be 0 or {_1}	`version` deve ser 0 ou {_1}
-@msg	`version` must be 0 or {newest}	`version` deve ser 0 ou {newest}
 @msg	`warichuAlign` must be one of {_1}	`warichuAlign` deve ser um de {_1}
 @msg	`warichuLines` must be a whole number from {_1} to {_2}	`warichuLines` deve ser um número inteiro de {_1} a {_2}
 @msg	`weight` must be from 0.01 to 1000 pt	`weight` deve estar entre 0.01 e 1000 pt
@@ -9667,7 +9649,6 @@ swatch	Yellow Green	Verde-amarelado
 @msg	`{key}` must be an array of asset ids (see assets.list)	`{key}` deve ser uma matriz de ids de ativos (veja assets.list)
 @msg	`{key}` must be from 0 to 180 degrees, not {a}	`{key}` deve estar entre 0 e 180 graus, não {a}
 @msg	`{key}` must be from 0 to {MAX_DISTANCE} pt	`{key}` deve estar entre 0 e {MAX_DISTANCE} pt
-@msg	`{key}` must be from {_1} to {shift_max}	`{key}` deve estar entre {_1} e {shift_max}
 @msg	`{key}` must be from {lo} to {hi}, not {v}	`{key}` deve estar entre {lo} e {hi}, não {v}
 @msg	`{key}` must be one of auto, always, never	`{key}` deve ser um de auto, always, never
 @msg	`{key}` must be one of miter, round, bevel	`{key}` deve ser um de miter, round, bevel
@@ -9681,12 +9662,8 @@ swatch	Yellow Green	Verde-amarelado
 @msg	`{k}` is true or false	`{k}` é true ou false
 @msg	`{k}` isn't an export setting: {_1}	`{k}` não é uma configuração de exportação: {_1}
 @msg	`{k}` must be a byte offset	`{k}` deve ser um deslocamento em bytes
-@msg	`{k}` must be a number	`{k}` deve ser um número
 @msg	`{k}` must be a number of points	`{k}` deve ser um número de pontos
-@msg	`{k}` must be a string	`{k}` deve ser uma string
-@msg	`{k}` must be a whole number	`{k}` deve ser um número inteiro
 @msg	`{k}` must be from {lo} to {hi} for {key}	`{k}` deve estar entre {lo} e {hi} para {key}
-@msg	`{k}` must be {what}, not {v}	`{k}` deve ser {what}, não {v}
 @msg	`{l}` isn't a global or spot colour	`{l}` não é uma cor global nem spot
 @msg	`{m}` isn't a bitmap: use clipboard.importSvg, importPdf or importText	`{m}` não é um bitmap: use clipboard.importSvg, importPdf ou importText
 @msg	`{name}` can't be deleted	`{name}` não pode ser excluído
@@ -9695,7 +9672,6 @@ swatch	Yellow Green	Verde-amarelado
 @msg	`{name}` can't be edited this way	`{name}` não pode ser editado dessa forma
 @msg	`{name}` can't be renamed	`{name}` não pode ser renomeado
 @msg	`{name}` can't name a folder	`{name}` não pode ser o nome de uma pasta
-@msg	`{name}` has no art to place	`{name}` não tem arte para colocar
 @msg	`{name}` has no text to place	`{name}` não tem texto para colocar
 @msg	`{name}` in the Word document is not UTF-8 or UTF-16 text	`{name}` no documento do Word não é texto UTF-8 nem UTF-16
 @msg	`{name}` in the Word document is not well-formed XML: {e}	`{name}` no documento do Word não é XML bem formado: {e}
@@ -9709,7 +9685,6 @@ swatch	Yellow Green	Verde-amarelado
 @msg	`{name}` is built in and stays	`{name}` é integrado e permanece
 @msg	`{name}` takes a paint of its own kind (colour, gradient or pattern)	`{name}` aceita uma pintura do seu próprio tipo (cor, gradiente ou padrão)
 @msg	`{name}`: {_1}: {e}	`{name}`: {_1}: {e}
-@msg	`{n}` can't be deleted	`{n}` não pode ser excluído
 @msg	`{n}` can't be merged	`{n}` não pode ser mesclado
 @msg	`{n}` can't be moved	`{n}` não pode ser movido
 @msg	`{n}` is not a colour swatch	`{n}` não é uma amostra de cor
@@ -9770,7 +9745,6 @@ swatch	Yellow Green	Verde-amarelado
 @msg	a pattern layer's colors hold something else	as cores de uma camada de padrão contêm outra coisa
 @msg	a pattern named `{n}` exists	já existe um padrão chamado `{n}`
 @msg	a plug-in with id {_1} is already installed	um plug-in com o id {_1} já está instalado
-@msg	a preset named `{n}` exists	já existe uma predefinição chamada `{n}`
 @msg	a print presets file with over {_1} presets	um arquivo de predefinições de impressão com mais de {_1} predefinições
 @msg	a profile is already called {n}	já existe um perfil chamado {n}
 @msg	a property descriptor cannot have both a value or writable and a get or set	um descritor de propriedade não pode ter value ou writable junto com get ou set
@@ -9784,14 +9758,12 @@ swatch	Yellow Green	Verde-amarelado
 @msg	a string holds an escape sequence JSON does not have	uma string contém uma sequência de escape que o JSON não tem
 @msg	a string is not closed	uma string não foi fechada
 @msg	a style named `{name}` already exists	já existe um estilo chamado `{name}`
-@msg	a style named `{to}` already exists	já existe um estilo chamado `{to}`
 @msg	a swatch needs a colour, gradient or pattern	uma amostra precisa de uma cor, um gradiente ou um padrão
 @msg	a symbol named `{n}` already exists	já existe um símbolo chamado `{n}`
 @msg	a theme has 1 to {THEME_SIZE} colours	um tema tem de 1 a {THEME_SIZE} cores
 @msg	a theme is already called {name} (replace: "{name}" overwrites it)	já existe um tema chamado {name} (replace: "{name}" o sobrescreve)
 @msg	a toolbar name has at most {MAX_NAME} characters	o nome de uma barra de ferramentas tem no máximo {MAX_NAME} caracteres
 @msg	a view named `{_1}` exists	já existe uma vista chamada `{_1}`
-@msg	a view named `{name}` exists	já existe uma vista chamada `{name}`
 @msg	a workspace keeps at most {MAX} toolbars	um espaço de trabalho mantém no máximo {MAX} barras de ferramentas
 @msg	a {_1} series can't go in a {_2} graph	uma série {_1} não pode ficar em um gráfico {_2}
 @msg	aiVersion {v}: "pdf" (PDF-compatible, the default) or "7" (legacy .ai, version 7)	aiVersion {v}: "pdf" (compatível com PDF, o padrão) ou "7" (.ai legado, versão 7)
@@ -9815,8 +9787,6 @@ swatch	Yellow Green	Verde-amarelado
 @msg	an image couldn't be decoded and is missing from the picture	uma imagem não pôde ser decodificada e não aparece na figura
 @msg	an image is too large for DXF and was left out	uma imagem é grande demais para o DXF e foi omitida
 @msg	an image of {_1} MB, at most {_2} MB	uma imagem de {_1} MB, no máximo {_2} MB
-@msg	an image of {declared_w} × {declared_h} pixels is too large to draw	uma imagem de {declared_w} × {declared_h} pixels é grande demais para desenhar
-@msg	an image of {width} × {height} pixels is too large to draw	uma imagem de {width} × {height} pixels é grande demais para desenhar
 @msg	an image of {w} × {h} pixels is too large to convert (at most {_1} pixels)	uma imagem de {w} × {h} pixels é grande demais para converter (no máximo {_1} pixels)
 @msg	an index must be a whole number	um índice deve ser um número inteiro
 @msg	an inline graphic has no glyphs	um gráfico em linha não tem glifos
@@ -9865,13 +9835,11 @@ swatch	Yellow Green	Verde-amarelado
 @msg	automation path rejected: the folder's name isn't valid text	caminho de automação rejeitado: o nome da pasta não é texto válido
 @msg	automation path rejected: {_1} isn't valid text	caminho de automação rejeitado: {_1} não é texto válido
 @msg	automation path rejected: {why}: {path}	caminho de automação rejeitado: {why}: {path}
-@msg	axis must be "vertical", "horizontal" or an angle in degrees, not `{given}`	axis deve ser "vertical", "horizontal" ou um ângulo em graus, não `{given}`
 @msg	backgroundContents must be transparent or white	backgroundContents deve ser transparent ou white
 @msg	bad AES key	chave AES inválida
 @msg	bad `runs`: {e}	`runs` inválido: {e}
 @msg	bad arrowScale	arrowScale inválido
 @msg	bad base64	base64 inválido
-@msg	bad color {c}	cor inválida {c}
 @msg	bad colour	cor inválida
 @msg	bad colour in `colors`	cor inválida em `colors`
 @msg	bad colour {v}	cor inválida {v}
@@ -9907,7 +9875,6 @@ swatch	Yellow Green	Verde-amarelado
 @msg	can't encrypt the PDF: {why}	não é possível criptografar o PDF: {why}
 @msg	can't linearise the PDF: {why}	não é possível linearizar o PDF: {why}
 @msg	can't open `{_1}`: {_2}	não é possível abrir `{_1}`: {_2}
-@msg	can't open `{_1}`: {e}	não é possível abrir `{_1}`: {e}
 @msg	can't open `{name}`: not a format VectorCraft reads (see document.formats)	não é possível abrir `{name}`: não é um formato que o VectorCraft lê (veja document.formats)
 @msg	can't place `{name}`: not a format VectorCraft reads (see document.formats)	não é possível colocar `{name}`: não é um formato que o VectorCraft lê (veja document.formats)
 @msg	can't read back the written PDF: {e}	não é possível reler o PDF gravado: {e}
@@ -9980,7 +9947,6 @@ swatch	Yellow Green	Verde-amarelado
 @msg	data set `{name}` is declared twice	o conjunto de dados `{name}` é declarado duas vezes
 @msg	data takes at most {MAX_DATA} keys at once	data aceita no máximo {MAX_DATA} chaves por vez
 @msg	dataset `{name}` already exists	o conjunto de dados `{name}` já existe
-@msg	dataset `{to}` already exists	o conjunto de dados `{to}` já existe
 @msg	date `{d}`: YYYY-MM-DD	data `{d}`: YYYY-MM-DD
 @msg	decoded data is too large	os dados decodificados são grandes demais
 @msg	define a variable first	defina uma variável primeiro
@@ -10034,9 +10000,7 @@ swatch	Yellow Green	Verde-amarelado
 @msg	flipProfile must be along|across, got {o}	flipProfile deve ser along|across, recebido {o}
 @msg	folders `{f}`: none, rows, format, item or itemFormat	folders `{f}`: none, rows, format, item ou itemFormat
 @msg	folders deeper than {MAX_BATCH_DEPTH} levels	pastas com mais de {MAX_BATCH_DEPTH} níveis de profundidade
-@msg	folders deeper than {MAX_DEPTH} levels	pastas com mais de {MAX_DEPTH} níveis de profundidade
 @msg	font family `{family}` is not available	a família de fontes `{family}` não está disponível
-@msg	font family `{tf}` is not available	a família de fontes `{tf}` não está disponível
 @msg	format `{f}`: pdf or postscript	formato `{f}`: pdf ou postscript
 @msg	format `{f}`: text or json	formato `{f}`: text ou json
 @msg	format is `{format}`	o formato é `{format}`
@@ -10154,7 +10118,6 @@ swatch	Yellow Green	Verde-amarelado
 @msg	invalid colour {c}	cor inválida {c}
 @msg	invalid delta	delta inválido
 @msg	invalid group	grupo inválido
-@msg	invalid object id {v}: expected a non-negative integer	id de objeto inválido {v}: esperado um inteiro não negativo
 @msg	invalid point	ponto inválido
 @msg	invalid regular expression flag '{_1}'	sinalizador de expressão regular inválido '{_1}'
 @msg	invalid regular expression: {m}	expressão regular inválida: {m}
@@ -10251,8 +10214,6 @@ swatch	Yellow Green	Verde-amarelado
 @msg	missing `type`	falta `type`
 @msg	missing `value`	falta `value`
 @msg	missing `word`	falta `word`
-@msg	missing `{key}`	falta `{key}`
-@msg	missing `{k}`	falta `{k}`
 @msg	missing anchor	falta o ponto de ancoragem
 @msg	missing anchors	faltam os pontos de ancoragem
 @msg	missing anchors [[subpath, anchor]…]	faltam os pontos de ancoragem [[subpath, anchor]…]
@@ -10325,27 +10286,19 @@ swatch	Yellow Green	Verde-amarelado
 @msg	no appearance item {index}	nenhum item de aparência {index}
 @msg	no arrowheads file here	nenhum arquivo de pontas de seta aqui
 @msg	no artboard {_1}	nenhuma prancheta {_1}
-@msg	no artboard {artboard} (0-based; the document has {_1})	nenhuma prancheta {artboard} (com base 0; o documento tem {_1})
 @msg	no asset {id}	nenhum ativo {id}
 @msg	no asset {id} (see assets.list)	nenhum ativo {id} (veja assets.list)
 @msg	no assets to export	nenhum ativo para exportar
 @msg	no assets yet: collect art for export first (assets.add)	ainda não há ativos: colete a arte para exportação primeiro (assets.add)
-@msg	no brush named `{n}`	nenhum pincel chamado `{n}`
 @msg	no character at byte {start}	nenhum caractere no byte {start}
 @msg	no character has code {code}	nenhum caractere tem o código {code}
 @msg	no colour	nenhuma cor
-@msg	no colour group `{group}`	nenhum grupo de cores `{group}`
-@msg	no colour group `{name}`	nenhum grupo de cores `{name}`
 @msg	no custom arrowhead {name} (see stroke.arrowheads.list)	nenhuma ponta de seta personalizada {name} (veja stroke.arrowheads.list)
 @msg	no data sets	nenhum conjunto de dados
 @msg	no dataset named `{from}`	nenhum conjunto de dados chamado `{from}`
-@msg	no dataset named `{name}`	nenhum conjunto de dados chamado `{name}`
 @msg	no datasets	nenhum conjunto de dados
 @msg	no design named `{name}`	nenhum projeto chamado `{name}`
-@msg	no design named `{n}`	nenhum projeto chamado `{n}`
-@msg	no design named `{old}`	nenhum projeto chamado `{old}`
 @msg	no encoder for {_1} yet	ainda não há codificador para {_1}
-@msg	no export preset `{name}` (see document.exportPresets.list)	nenhuma predefinição de exportação `{name}` (veja document.exportPresets.list)
 @msg	no file to open	nenhum arquivo para abrir
 @msg	no folder: pass `path` or set Preferences › Plug-ins & Scratch Disks › Additional Plug-ins Folder	nenhuma pasta: passe `path` ou defina Preferências › Plug-ins & discos de cópia › Pasta adicional de plug-ins
 @msg	no fonts to look for: they are all available	nenhuma fonte a procurar: todas estão disponíveis
@@ -10359,26 +10312,21 @@ swatch	Yellow Green	Verde-amarelado
 @msg	no images in the folder	nenhuma imagem na pasta
 @msg	no instructions	nenhuma instrução
 @msg	no item at index {_1}	nenhum item no índice {_1}
-@msg	no item at index {from}	nenhum item no índice {from}
 @msg	no item at one of the indices {idx}	nenhum item em um dos índices {idx}
 @msg	no layer	nenhuma camada
 @msg	no layer to rename	nenhuma camada para renomear
 @msg	no layer {id} (see layer.list)	nenhuma camada {id} (veja layer.list)
 @msg	no layers to export	nenhuma camada para exportar
-@msg	no library `{key}`	nenhuma biblioteca `{key}`
 @msg	no metafile format	nenhum formato de metarquivo
 @msg	no object {_1}	nenhum objeto {_1}
 @msg	no objects	nenhum objeto
 @msg	no parent layer	nenhuma camada pai
 @msg	no perspective grid preset named `{b}` (see perspective.presets.list)	nenhuma predefinição de grade de perspectiva chamada `{b}` (veja perspective.presets.list)
-@msg	no perspective grid preset named `{n}`	nenhuma predefinição de grade de perspectiva chamada `{n}`
 @msg	no point selected (give `index`)	nenhum ponto selecionado (informe `index`)
 @msg	no preset called `{from}` (see file.newPresets)	nenhuma predefinição chamada `{from}` (veja file.newPresets)
-@msg	no preset called `{name}` (see file.newPresets)	nenhuma predefinição chamada `{name}` (veja file.newPresets)
 @msg	no preset named `{n}`	nenhuma predefinição chamada `{n}`
 @msg	no print preset named `{b}` (see print.presets.list)	nenhuma predefinição de impressão chamada `{b}` (veja print.presets.list)
 @msg	no print preset named `{name}` (presets: {_1})	nenhuma predefinição de impressão chamada `{name}` (predefinições: {_1})
-@msg	no print preset named `{n}`	nenhuma predefinição de impressão chamada `{n}`
 @msg	no profile named `{name}`	nenhum perfil chamado `{name}`
 @msg	no random numbers ({e})	sem números aleatórios ({e})
 @msg	no readable files in the folder	nenhum arquivo legível na pasta
@@ -10408,26 +10356,17 @@ swatch	Yellow Green	Verde-amarelado
 @msg	no such objects	objetos inexistentes
 @msg	no such path anchor, or the path would reach past the canvas	ponto de ancoragem de caminho inexistente, ou o caminho ultrapassaria a tela
 @msg	no such rows	linhas inexistentes
-@msg	no swatch `{keep}`	nenhuma amostra `{keep}`
-@msg	no swatch `{n}`	nenhuma amostra `{n}`
 @msg	no swatch `{n}` (swatches and colour groups move separately)	nenhuma amostra `{n}` (amostras e grupos de cores são movidos separadamente)
-@msg	no swatch library `{key}` (see swatch.library.list)	nenhuma biblioteca de amostras `{key}` (veja swatch.library.list)
 @msg	no swatch library `{key}` (see swatch.library.list; "document": the document's swatches)	nenhuma biblioteca de amostras `{key}` (veja swatch.library.list; "document": as amostras do documento)
 @msg	no swatch library `{key}` (see swatch.library.list; "{DOCUMENT_SWATCHES}": the document's swatches)	nenhuma biblioteca de amostras `{key}` (veja swatch.library.list; "{DOCUMENT_SWATCHES}": as amostras do documento)
 @msg	no swatch named `{n}`	nenhuma amostra chamada `{n}`
 @msg	no swatch or colour group `{n}`	nenhuma amostra ou grupo de cores `{n}`
 @msg	no swatch or colour group `{n}` in `{_1}`	nenhuma amostra ou grupo de cores `{n}` em `{_1}`
-@msg	no symbol named `{_1}`	nenhum símbolo chamado `{_1}`
-@msg	no symbol named `{name}`	nenhum símbolo chamado `{name}`
 @msg	no text objects selected	nenhum objeto de texto selecionado
 @msg	no toolbar named `{_1}`	nenhuma barra de ferramentas chamada `{_1}`
-@msg	no toolbar named `{name}`	nenhuma barra de ferramentas chamada `{name}`
 @msg	no tracing preset `{preset}` (see imageTrace.presets)	nenhuma predefinição de traçado `{preset}` (veja imageTrace.presets)
 @msg	no user library folder here (save with a path, or without one to get the data)	nenhuma pasta de bibliotecas do usuário aqui (salve com um caminho, ou sem ele para obter os dados)
 @msg	no variable named `{from}`	nenhuma variável chamada `{from}`
-@msg	no variable named `{name}`	nenhuma variável chamada `{name}`
-@msg	no variable named `{var}`	nenhuma variável chamada `{var}`
-@msg	no variable named `{v}`	nenhuma variável chamada `{v}`
 @msg	no view named `{name}`	nenhuma vista chamada `{name}`
 @msg	node {_1} already has the text variable `{_2}`	o nó {_1} já tem a variável de texto `{_2}`
 @msg	node {_1} is not a graph	o nó {_1} não é um gráfico
@@ -10489,7 +10428,6 @@ swatch	Yellow Green	Verde-amarelado
 @msg	object {_1}: a hollow Extrude & Bevel has no caps: turn on Cap to map a graphic	objeto {_1}: uma Extrusão e bisel oca não tem tampas: ative Tampa para mapear um gráfico
 @msg	object {_1}: with a depth of 0 the object has one face: map its graphics onto the front	objeto {_1}: com profundidade 0, o objeto tem uma única face: mapeie os gráficos na face frontal
 @msg	object {_1}: {_2}	objeto {_1}: {_2}
-@msg	object {_1}: {e}	objeto {_1}: {e}
 @msg	object {_1}: {name} at index {index} has no lighting presets; set its lights with effect.setParams	objeto {_1}: {name} no índice {index} não tem predefinições de iluminação; defina as luzes com effect.setParams
 @msg	object {id} has anchors 0–{_1} for `corners`, not {past}	o objeto {id} tem os pontos de ancoragem 0–{_1} para `corners`, não {past}
 @msg	object {id} has {n} anchors, so no anchor {past}	o objeto {id} tem {n} pontos de ancoragem, então não há ponto de ancoragem {past}
@@ -10536,7 +10474,6 @@ swatch	Yellow Green	Verde-amarelado
 @msg	page thumbnail: {e}	miniatura de página: {e}
 @msg	page {page} of the PDF has no objects	a página {page} do PDF não tem objetos
 @msg	page {page}: `{file}` has {n} {artboards}	página {page}: `{file}` tem {n} {artboards}
-@msg	page {page}: `{name}` has {n} {pages}	página {page}: `{name}` tem {n} {pages}
 @msg	pages must be a range such as "2-3" or a page number, not {v}	pages deve ser um intervalo como "2-3" ou um número de página, não {v}
 @msg	pages: {e}	pages: {e}
 @msg	panel position must be finite	a posição do painel deve ser finita
@@ -10678,7 +10615,6 @@ swatch	Yellow Green	Verde-amarelado
 @msg	settings must be an object	settings deve ser um objeto
 @msg	show `{show}`: all, missing, modified or embedded	show `{show}`: all, missing, modified ou embedded
 @msg	show must be true or false	show deve ser true ou false
-@msg	side is left or right, not `{v}`	side é left ou right, não `{v}`
 @msg	size must be "small", "medium", "large" or a number of points over 0 up to {_1}	size deve ser "small", "medium", "large" ou um número de pontos acima de 0 até {_1}
 @msg	size must be positive	size deve ser positivo
 @msg	sizeMode is "fixed" or "pressure", not `{other}`	sizeMode é "fixed" ou "pressure", não `{other}`
@@ -10777,7 +10713,6 @@ swatch	Yellow Green	Verde-amarelado
 @msg	the document already has an SVG filter named {name}	o documento já tem um filtro SVG chamado {name}
 @msg	the document has another SVG filter named {name}: use svgFilter.apply, or svgFilter.define with `replace` to edit it	o documento tem outro filtro SVG chamado {name}: use svgFilter.apply, ou svgFilter.define com `replace` para editá-lo
 @msg	the document has no SVG filter named {name}	o documento não tem nenhum filtro SVG chamado {name}
-@msg	the document has no SVG filter named {r}	o documento não tem nenhum filtro SVG chamado {r}
 @msg	the document has no color swatches	o documento não tem amostras de cor
 @msg	the document's swatches hold {_1} colors; the document reduction takes at most 255	as amostras do documento contêm {_1} cores; a redução do documento aceita no máximo 255
 @msg	the editing data's hash has no place	o hash dos dados de edição não tem lugar
@@ -10799,7 +10734,6 @@ swatch	Yellow Green	Verde-amarelado
 @msg	the graphic's data is damaged	os dados do gráfico estão danificados
 @msg	the graphic's document has no artboard	o documento do gráfico não tem prancheta
 @msg	the guide is hidden or locked	a guia está oculta ou bloqueada
-@msg	the header `{cell}` for `{name}` would read back as the variable `{other}`: rename one of them	o cabeçalho `{cell}` de `{name}` seria lido de volta como a variável `{other}`: renomeie uma delas
 @msg	the image `{path}` isn't followed: {r}	a imagem `{path}` não é seguida: {r}
 @msg	the image has no embedded pixels	a imagem não tem pixels incorporados
 @msg	the image is empty	a imagem está vazia
@@ -10810,13 +10744,11 @@ swatch	Yellow Green	Verde-amarelado
 @msg	the image's pixels can't be read: {e}	não é possível ler os pixels da imagem: {e}
 @msg	the image's transparency doesn't fit it	a transparência da imagem não corresponde a ela
 @msg	the job would print more than {MAX_PAGES} pages	o trabalho imprimiria mais de {MAX_PAGES} páginas
-@msg	the job would print more than {_1} pages	o trabalho imprimiria mais de {_1} páginas
 @msg	the layers hold no art to mask	as camadas não contêm arte para mascarar
 @msg	the layout moved	o layout mudou de lugar
 @msg	the library has a group `{name}` already	a biblioteca já tem um grupo `{name}`
 @msg	the library has no group `{name}`	a biblioteca não tem nenhum grupo `{name}`
 @msg	the library has no item `{item}`	a biblioteca não tem nenhum item `{item}`
-@msg	the library has no item `{other}`	a biblioteca não tem nenhum item `{other}`
 @msg	the library holds {MAX_GROUPS} groups already	a biblioteca já contém {MAX_GROUPS} grupos
 @msg	the library holds {MAX_ITEMS} items of this kind already	a biblioteca já contém {MAX_ITEMS} itens deste tipo
 @msg	the library's file is outside the read roots	o arquivo da biblioteca está fora das raízes de leitura
@@ -10901,9 +10833,7 @@ swatch	Yellow Green	Verde-amarelado
 @msg	the {_1} plate lies outside the file	a placa {_1} fica fora do arquivo
 @msg	there are no colour swatches to draw	não há amostras de cor para desenhar
 @msg	there is already a design named `{name}`	já existe um projeto chamado `{name}`
-@msg	there is already a design named `{to}`	já existe um projeto chamado `{to}`
 @msg	there is already a toolbar named `{name}`	já existe uma barra de ferramentas chamada `{name}`
-@msg	there is already a toolbar named `{to}`	já existe uma barra de ferramentas chamada `{to}`
 @msg	there is no library: create one first	não há biblioteca: crie uma primeiro
 @msg	these paths are too degenerate for Shaper	estes caminhos são degenerados demais para o Formador
 @msg	this is a binary DXF file, which can't be read: save it from the CAD app as an ASCII DXF and open that	este é um arquivo DXF binário, que não pode ser lido: salve-o pelo aplicativo de CAD como DXF ASCII e abra esse arquivo
@@ -10954,7 +10884,6 @@ swatch	Yellow Green	Verde-amarelado
 @msg	unknown arrowhead {v}	ponta de seta desconhecida {v}
 @msg	unknown artboardLayout key `{k}` (layout, columns, spacing, rightToLeft)	chave de artboardLayout desconhecida `{k}` (layout, columns, spacing, rightToLeft)
 @msg	unknown attribute `{attribute}`	atributo desconhecido `{attribute}`
-@msg	unknown attribute `{k}`	atributo desconhecido `{k}`
 @msg	unknown axis `{other}` (vertical|horizontal|free)	eixo desconhecido `{other}` (vertical|horizontal|free)
 @msg	unknown blend mode `{b}`	modo de mesclagem desconhecido `{b}`
 @msg	unknown blend mode {b}	modo de mesclagem desconhecido {b}
@@ -10964,7 +10893,6 @@ swatch	Yellow Green	Verde-amarelado
 @msg	unknown character `{c}`	caractere desconhecido `{c}`
 @msg	unknown character style number field	campo numérico de estilo de caractere desconhecido
 @msg	unknown dither `{d}` (diffusion, pattern, noise or none)	dither desconhecido `{d}` (diffusion, pattern, noise ou none)
-@msg	unknown effect `{e}`	efeito desconhecido `{e}`
 @msg	unknown end {e}	end desconhecido {e}
 @msg	unknown flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution or a saved one: see flattener.presets.list)	flattenerPreset desconhecido `{name}` (High Resolution, Medium Resolution, Low Resolution ou uma salva: veja flattener.presets.list)
 @msg	unknown format `{f}` (vcswatches, gpl, ase or css)	formato desconhecido `{f}` (vcswatches, gpl, ase ou css)
@@ -10972,13 +10900,10 @@ swatch	Yellow Green	Verde-amarelado
 @msg	unknown graph type `{t}`	tipo de gráfico desconhecido `{t}`
 @msg	unknown grid colours `{name}` (one of {_1})	cores de grade desconhecidas `{name}` (uma de {_1})
 @msg	unknown gridType `{t}`	gridType desconhecido `{t}`
-@msg	unknown highlight `{v}`	highlight desconhecido `{v}`
 @msg	unknown intent `{i}`	intent desconhecido `{i}`
 @msg	unknown issue kind {id}	tipo de problema desconhecido {id}
-@msg	unknown issue kind {v}	tipo de problema desconhecido {v}
 @msg	unknown knockout state {k}	estado de knockout desconhecido {k}
 @msg	unknown language `{language}` (one of {_1})	idioma desconhecido `{language}` (um de {_1})
-@msg	unknown language `{l}` (one of {_1})	idioma desconhecido `{l}` (um de {_1})
 @msg	unknown method `{m}` ({_1})	método desconhecido `{m}` ({_1})
 @msg	unknown mode `{other}` (gray, rgb, hsb, lab, cmyk or web)	modo desconhecido `{other}` (gray, rgb, hsb, lab, cmyk ou web)
 @msg	unknown mode `{other}` (mono|cmyk)	modo desconhecido `{other}` (mono|cmyk)
@@ -10990,15 +10915,12 @@ swatch	Yellow Green	Verde-amarelado
 @msg	unknown model `{other}` (keep, new or document)	modelo desconhecido `{other}` (keep, new ou document)
 @msg	unknown op {o}	op desconhecido {o}
 @msg	unknown order `{o}`: toggle, front, forward, backward or back	order desconhecido `{o}`: toggle, front, forward, backward ou back
-@msg	unknown overprints `{v}` (preserve, simulate or discard)	overprints desconhecido `{v}` (preserve, simulate ou discard)
 @msg	unknown panel	painel desconhecido
-@msg	unknown panel `{panel}`	painel desconhecido `{panel}`
 @msg	unknown parameter `{key}`	parâmetro desconhecido `{key}`
 @msg	unknown pieLegend `{v}` (none, standard or wedges)	pieLegend desconhecido `{v}` (none, standard ou wedges)
 @msg	unknown piePosition `{v}` (even, ratio or stacked)	piePosition desconhecido `{v}` (even, ratio ou stacked)
 @msg	unknown pieSort `{v}` (none, all or first)	pieSort desconhecido `{v}` (none, all ou first)
 @msg	unknown plate `{n}`	placa desconhecida `{n}`
-@msg	unknown preference `{k}`	preferência desconhecida `{k}`
 @msg	unknown profile {id} (see stroke.widthProfile.list)	perfil desconhecido {id} (veja stroke.widthProfile.list)
 @msg	unknown proof target `{t}`	destino de prova desconhecido `{t}`
 @msg	unknown quotes key `{k}` (double, single)	chave de quotes desconhecida `{k}` (double, single)
@@ -11028,7 +10950,6 @@ swatch	Yellow Green	Verde-amarelado
 @msg	value for `{var}` must match its variable kind	o valor de `{var}` deve corresponder ao tipo da variável
 @msg	variable `{_1}` is already defined	a variável `{_1}` já está definida
 @msg	variable `{name}` has no `trait`	a variável `{name}` não tem `trait`
-@msg	variable `{name}` is already defined	a variável `{name}` já está definida
 @msg	variable `{name}` is declared twice	a variável `{name}` é declarada duas vezes
 @msg	variable `{to}` already exists	a variável `{to}` já existe
 @msg	view is required	view é obrigatório
@@ -11046,11 +10967,9 @@ swatch	Yellow Green	Verde-amarelado
 @msg	xpath needs the expression as a string	xpath precisa da expressão como uma string
 @msg	zone needs an anchor: dock beside a panel with anchor, or in a new dock column with side (Start or End)	zone precisa de uma âncora: encaixe ao lado de um painel com anchor, ou em uma nova coluna do dock com side (Start ou End)
 @msg	zoom must be positive	zoom deve ser positivo
-@msg	{C}: no effect at index {list}	{C}: nenhum efeito no índice {list}
 @msg	{DEFAULT_PRESET} is protected and stays	{DEFAULT_PRESET} é protegida e permanece
 @msg	{DEFAULT_PRESET} is protected: save the settings under another name	{DEFAULT_PRESET} é protegida: salve as configurações com outro nome
 @msg	{GRANT_NOT_REMOVED}, and its settings and cache can't be moved back from {_1} to {_2}: {e}	{GRANT_NOT_REMOVED}, e as configurações e o cache dele não podem ser movidos de volta de {_1} para {_2}: {e}
-@msg	{LABEL} produced an empty result	{LABEL} produziu um resultado vazio
 @msg	{_1} MB of document, at most {_2} MB	{_1} MB de documento, no máximo {_2} MB
 @msg	{_1} MB of images, at most {_2} MB	{_1} MB de imagens, no máximo {_2} MB
 @msg	{_1} bytes of RGBA data for a {width} × {height} image	{_1} bytes de dados RGBA para uma imagem de {width} × {height}
@@ -11075,22 +10994,17 @@ swatch	Yellow Green	Verde-amarelado
 @msg	{_1}: not a folder of its own	{_1}: não é uma pasta própria
 @msg	{_1}: not a plain file	{_1}: não é um arquivo comum
 @msg	{_1}: {_2} and {_3} are in the way	{_1}: {_2} e {_3} estão no caminho
-@msg	{code}: {0}	{code}: {0}
-@msg	{dest}: {e}	{dest}: {e}
-@msg	{dir}: {e}	{dir}: {e}
 @msg	{doc} has no folder	{doc} não tem pasta
 @msg	{file} isn't linked	{file} não está vinculado
 @msg	{file} names more than one linked JavaScript file	{file} indica mais de um arquivo JavaScript vinculado
 @msg	{folder} is not a package folder	{folder} não é uma pasta de pacote
 @msg	{folder}: more than {max} files and folders	{folder}: mais de {max} arquivos e pastas
-@msg	{folder}: {e}	{folder}: {e}
 @msg	{g} is not a Live Paint group	{g} não é um grupo de Pintura dinâmica
 @msg	{id} is not a slice	{id} não é uma fatia
 @msg	{key} must be 0–{MAX_ADD_AROUND} pt	{key} deve ser 0–{MAX_ADD_AROUND} pt
 @msg	{key} must be [x,y]	{key} deve ser [x,y]
 @msg	{key} must be a percentage {min}..100	{key} deve ser uma porcentagem {min}..100
 @msg	{key} must be a positive number, not {n}	{key} deve ser um número positivo, não {n}
-@msg	{key} must be a positive number, not {v}	{key} deve ser um número positivo, não {v}
 @msg	{key} must be one of {_1}	{key} deve ser um de {_1}
 @msg	{key} must be {_1}, got {s}	{key} deve ser {_1}, recebido {s}
 @msg	{key} must name a floating panel	{key} deve indicar um painel flutuante
@@ -11105,9 +11019,7 @@ swatch	Yellow Green	Verde-amarelado
 @msg	{k} is too long (at most {MAX_TEXT} characters)	{k} é longo demais (no máximo {MAX_TEXT} caracteres)
 @msg	{k} must be > 0	{k} deve ser > 0
 @msg	{k} must be a number (pt) or a length such as "210 mm"	{k} deve ser um número (pt) ou um comprimento como "210 mm"
-@msg	{k} must be a number from {min} to {max}	{k} deve ser um número de {min} a {max}
 @msg	{k} must be a number or "auto"	{k} deve ser um número ou "auto"
-@msg	{k} must be a string	{k} deve ser uma string
 @msg	{k} must be text	{k} deve ser texto
 @msg	{k} must be true or false	{k} deve ser true ou false
 @msg	{k} must be {{size?, position?}}	{k} deve ser {{size?, position?}}
@@ -11121,10 +11033,8 @@ swatch	Yellow Green	Verde-amarelado
 @msg	{label} must be a number from 1 to 10000	{label} deve ser um número de 1 a 10000
 @msg	{name} `{s}`: {ids}	{name} `{s}`: {ids}
 @msg	{name} is built in and can't be deleted	{name} é integrado e não pode ser excluído
-@msg	{name} must be a number	{name} deve ser um número
 @msg	{name}: CRC or size mismatch	{name}: CRC ou tamanho não confere
 @msg	{name}: only this Affinity file's embedded preview could be read; use File › Open to see it with its warning, or export SVG or PDF from Affinity before placing	{name}: só foi possível ler a prévia incorporada deste arquivo do Affinity; use Arquivo › Abrir para vê-la com o aviso, ou exporte SVG ou PDF pelo Affinity antes de colocar
-@msg	{name}: {e}	{name}: {e}
 @msg	{native}; its embedded preview can't be read either ({e})	{native}; a prévia incorporada também não pode ser lida ({e})
 @msg	{path}: copy takes a DCS file only when its plates are inside it; relink to it where its plate files are	{path}: copy só aceita um arquivo DCS quando as placas estão dentro dele; revincule-o no local onde estão os arquivos de placa
 @msg	{path}: larger than {_1} MB	{path}: mais de {_1} MB

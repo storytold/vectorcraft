@@ -5277,7 +5277,6 @@ axis	Both	И двете
 @msg	`{name}` is no recovery entry name	`{name}` не е име на запис за възстановяване
 @msg	`{name}` isn't a colour swatch	`{name}` не е образцов цвят
 @msg	`{path}` must be a bool or an object of bools	`{path}` трябва да бъде булева стойност или обект от булеви стойности
-@msg	`{s}` is not a colour (#rrggbb or a preset name)	`{s}` не е цвят (#rrggbb или име на предварителна настройка)
 @msg	`{tool}` isn't a Liquify tool	`{tool}` не е инструмент за втечняване
 @msg	`{tool}` isn't a freehand tool	`{tool}` не е инструмент за свободно рисуване
 @msg	`{to}` is not an available name	`{to}` не е налично име
@@ -5444,7 +5443,6 @@ axis	Both	И двете
 @msg	no app to open files here	няма приложение за отваряне на файлове тук
 @msg	no artboard	няма работна област
 @msg	no artboard {i} (0-based; the document has {_1})	няма работна област {i} (базирана на 0; документът има {_1})
-@msg	no artboard {i} (0-based; the document has {count})	няма работна област {i} (базирана на 0; документът има {count})
 @msg	no artboards named	няма именувани работни области
 @msg	no artwork	няма илюстрация
 @msg	no blend options	няма опции за преливане
@@ -5481,7 +5479,6 @@ axis	Both	И двете
 @msg	no free recovery area	няма свободна зона за възстановяване
 @msg	no gradient stop or freeform point is selected	няма избран стоп на градиент или свободна точка
 @msg	no graphic style `{name}`	няма графичен стил `{name}`
-@msg	no graphic style `{n}`	няма графичен стил `{n}`
 @msg	no interaction in progress	няма текущо взаимодействие
 @msg	no key object	няма основен обект
 @msg	Align to Key Object isn't available with the Artboard tool	„Подравняване спрямо ключов обект“ не е налично с инструмента „Работна област“
@@ -5491,12 +5488,10 @@ axis	Both	И двете
 @msg	no pattern `{name}`	няма мостра `{name}`
 @msg	no perspective grid preset named `{name}`	няма предварителна настройка на перспективна мрежа с име `{name}`
 @msg	no plug-in {0} is installed	няма инсталирана приставка {0}
-@msg	no plug-in {id} is installed	няма инсталирана приставка {id}
 @msg	no point {i} (the gradient has {_1})	няма точка {i} (градиентът има {_1})
 @msg	no preset editor	няма редактор на предварителни настройки
 @msg	no previous transform	няма предишно трансформиране
 @msg	no print preset named `{base}`	няма предварителна настройка за печат с име `{base}`
-@msg	no print preset named `{name}`	няма предварителна настройка за печат с име `{name}`
 @msg	no print service	няма услуга за печат
 @msg	no revert command	няма команда за връщане
 @msg	no saved PDF preset named `{name}` (built-in presets are read-only: start a new one from them)	няма запазен PDF просет с име `{name}` (вградените настройки са само за четене: създайте нова от тях)
@@ -5627,7 +5622,6 @@ axis	Both	И двете
 @msg	objects can't be nested more than 32 deep	обектите не могат да бъдат вложени на повече от 32 нива
 @msg	the SVG's elements are nested more than {0} deep	елементите на SVG са вложени на повече от {0} нива
 @msg	scale must be a number from {_1} to {_2}, not {_3}	scale трябва да е число от {_1} до {_2}, а не {_3}
-@msg	scale must be a number from {_1} to {_2}, not {s}	scale трябва да е число от {_1} до {_2}, а не {s}
 @msg	select (or target) objects whose appearance isn't basic	изберете (или насочете към) обекти, чийто изглед не е основен
 @msg	select a Live Paint group	изберете група за интерактивно оцветяване (Live Paint)
 @msg	select a blend	изберете преход (blend)
@@ -5803,7 +5797,6 @@ axis	Both	И двете
 @msg	unknown preset `{name}` (see webExport.presets.list)	непозната предварителна настройка `{name}` (вижте webExport.presets.list)
 @msg	unknown side `{other}` (left|right|top|bottom)	непозната страна `{other}` (left|right|top|bottom)
 @msg	unknown tool `{tool}`	непознат инструмент `{tool}`
-@msg	unknown tool `{t}`	непознат инструмент `{t}`
 @msg	unknown tool or command `{key}`	непознат инструмент или команда `{key}`
 @msg	unknown workspace (one of {_1})	непознато работно пространство (едно от {_1})
 @msg	unsupported: {0}	не се поддържа: {0}
@@ -5903,7 +5896,6 @@ axis	Both	И двете
 @msg	`{GRAPHICS}` face must be front or back	face в `{GRAPHICS}` трябва да е front или back
 @msg	`{GRAPHICS}` face must be front, back or side	face в `{GRAPHICS}` трябва да е front, back или side
 @msg	`{GRAPHICS}` {key} must be a number from {lo} to {hi}	{key} в `{GRAPHICS}` трябва да е число от {lo} до {hi}
-@msg	`{GRAPHICS}` must be an array	`{GRAPHICS}` трябва да е масив
 @msg	Graphics map onto the Plane, Extrude, Revolve and Inflate object types	Графиките се нанасят върху типовете обекти Равнина, Избутване, Завъртане около ос и Издуване
 @msg	Revolve maps graphics onto its side: map them onto the front	Завъртането около ос нанася графиките върху страната си: нанесете ги върху предната страна
 @msg	Inflate maps graphics onto its front and back, not onto a side	Издуването нанася графиките върху предната и задната си страна, а не върху странична
@@ -5935,7 +5927,6 @@ axis	Both	И двете
 @msg	nothing in data set {name} was applied: no object is bound to a variable it has a value for	нищо от набора от данни {name} не беше приложено: нито един обект не е свързан с променлива, за която наборът има стойност
 @msg	no bound object reports a value (locked objects and embedded images report none)	нито един свързан обект не връща стойност (заключените обекти и вградените изображения не връщат)
 @msg	{C}: no effect at index {from}	{C}: няма ефект на индекс {from}
-@msg	{_1} failed: {e}	{_1} неуспешно: {e}
 @msg	{_1} files can be opened but not written (see document.formats)	{_1} файловете могат да се отварят, но не и да се записват (вижте document.formats)
 @msg	{_1} files are written by file.saveAsTemplate	{_1} файловете се записват с file.saveAsTemplate
 @msg	{_1} font families available	наличности на шрифтови семейства: {_1}
@@ -5963,7 +5954,6 @@ axis	Both	И двете
 @msg	Couldn't paste: the document it was pasted in was closed	Неуспешно поставяне: документът, в който се поставяше, е затворен
 @msg	Saved {path} with {_1} note(s): {first}	{path} е запазен с {_1} бележка/и: {first}
 @msg	Exported {what} with {_1} note(s): {first}	{what} е експортиран с {_1} бележка/и: {first}
-@msg	Exported {what}	Експортирано: {what}
 @msg	Saved {n} files beside {path}	Записани са {n} файла до {path}
 @msg	Saving	Запазване
 @msg	Saving {_1}	Записване на {_1}
@@ -7268,7 +7258,6 @@ theme	Appearance	Външен вид
 @msg	`name` must be 1-64 printable characters	`name` трябва да е от 1 до 64 видими знака
 @msg	`version`, `description` or `author` is too long	`version`, `description` или `author` е твърде дълго
 @msg	`warnings` must be a list of strings	`warnings` трябва да е списък от низове
-@msg	`{k}` must be one of {_1}	`{k}` трябва да е едно от {_1}
 @msg	`{k}` must be {what}	`{k}` трябва да е {what}
 @msg	an exporter declares 1 to {MAX_EXTENSIONS} `extensions`	форматът за експортиране обявява от 1 до {MAX_EXTENSIONS} `extensions`
 @msg	at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`	най-много {MAX_UNGROUPED} параметъра извън групи: задайте `group` на останалите
@@ -7288,7 +7277,6 @@ theme	Appearance	Външен вид
 @msg	not JSON: {e}	не е JSON: {e}
 @msg	not a WebAssembly binary (missing \\0asm header)	не е двоичен файл WebAssembly (липсва заглавка \\0asm)
 @msg	parameter `{k}`: {what}	параметър `{k}`: {what}
-@msg	parameter `{name}`: {what}	параметър `{name}`: {what}
 @msg	plug-in parameters must be a JSON object	параметрите на приставката трябва да са обект JSON
 @msg	the module must export its linear memory as `memory`	модулът трябва да експортира линейната си памет като `memory`
 @msg	the objects to change are no longer in the document	обектите за промяна вече не са в документа
@@ -7301,7 +7289,6 @@ theme	Appearance	Външен вид
 @msg	{_1} is not a file	{_1} не е файл
 @msg	{_1} is {_2} bytes (limit {_3})	{_1} е {_2} байта (ограничение {_3})
 @msg	{_1} objects (limit {MAX_OBJECTS})	{_1} обекта (ограничение {MAX_OBJECTS})
-@msg	{at}: {msg}	{at}: {msg}
 @msg	{what} points outside memory	{what} сочи извън паметта
 @msg	`angle` must be a number	`angle` трябва да е число
 @msg	`aspect` must be from 0.01 to 100	`aspect` трябва да е от 0.01 до 100
@@ -7478,7 +7465,6 @@ theme	Appearance	Външен вид
 @msg	the window's {what} ({points} points × {scale} DPI) cannot size a screenshot	{what} на прозореца ({points} точки × {scale} DPI) не може да определи размера на екранна снимка
 @msg	{label} must be a number	{label} трябва да е число
 @msg	{label} must be a number of at least 0.1	{label} трябва да е число не по-малко от 0.1
-@msg	{label} must be a number from {min} to {max}	{label} трябва да е число от {min} до {max}
 @msg	{label} must be a whole number from {min} to {max}	{label} трябва да е цяло число от {min} до {max}
 @msg	features lists at most {max} tags	features изброява най-много {max} етикета
 @msg	unknown OpenType feature `{t}`	неизвестна функция на OpenType `{t}`
@@ -8250,7 +8236,6 @@ anchor	Points:	Точки:
 @msg	`t` must be from 0 to 1	`t` трябва да е от 0 до 1
 @msg	`segment` must be "straight" or "curved"	`segment` трябва да е "straight" или "curved"
 @msg	`mode` must be "free", "keepAngles" or "symmetric"	`mode` трябва да е "free", "keepAngles" или "symmetric"
-@msg	`{key}` must be [x, y]	`{key}` трябва да е [x, y]
 
 # Unit Converter add-on (Object › Plug-ins › Unit Converter): its panel.
 	Unit Converter	Преобразувател на мерни единици
@@ -9132,7 +9117,6 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	color book version {version} isn't supported (only 1)	версия {version} на цветова книга не се поддържа (само 1)
 @msg	color books in color space {other} aren't supported (only RGB, CMYK and Lab)	цветови книги в цветово пространство {other} не се поддържат (само RGB, CMYK и Lab)
 @msg	file name too long to zip: {_1}	името на файла е твърде дълго за zip: {_1}
-@msg	file name too long to zip: {name}	името на файла е твърде дълго за zip: {name}
 @msg	freeform line {i}: {e}	свободна линия {i}: {e}
 @msg	freeform point {i}: {e}	свободна точка {i}: {e}
 @msg	give `{key}` or `{other}`, not both	задайте `{key}` или `{other}`, но не и двете
@@ -9223,14 +9207,12 @@ variable-list-two	{0}, {1}	{0} и {1}
 variable-list-middle	{0}, {1}	{0}, {1}
 variable-list-end	{0}, {1}	{0} и {1}
 @msg	`{name}`: Minimum must not exceed Desired, nor Desired Maximum	`{name}`: Минимум не трябва да надхвърля Желано, нито Желано да надхвърля Максимум
-@msg	side is left or right, not `{v}`	side е left или right, а не `{v}`
 @msg	order is a whole number from 0 to {others}, not `{v}`	order е цяло число от 0 до {others}, а не `{v}`
 @msg	toolbar (a toolbar's name) must be a string	toolbar (името на лента с инструменти) трябва да е низ
 @msg	no toolbar named `{name}`	няма лента с инструменти с име `{name}`
 @msg	toolbar name can't be empty	името на лентата с инструменти не може да е празно
 @msg	a toolbar name has at most {MAX_NAME} characters	името на лента с инструменти има най-много {MAX_NAME} знака
 @msg	there is already a toolbar named `{name}`	вече има лента с инструменти с име `{name}`
-@msg	there is already a toolbar named `{to}`	вече има лента с инструменти с име `{to}`
 @msg	a workspace keeps at most {MAX} toolbars	работното пространство съдържа най-много {MAX} ленти с инструменти
 @msg	name (a toolbar's name) must be a string	name (името на лента с инструменти) трябва да е низ
 @msg	name (a toolbar's name) is required	name (името на лента с инструменти) е задължително

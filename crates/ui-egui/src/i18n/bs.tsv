@@ -5491,7 +5491,6 @@ imageTrace	Outline	Obris
 @msg	`{name}` isn't a colour swatch	`{name}` nije uzorak boje
 @msg	a process color can't colorize a grayscale image with transparency: use a spot color, black or white	procesna boja ne može obojiti sliku u sivim tonovima s prozirnošću: koristite spot boju, crnu ili bijelu
 @msg	`{path}` must be a bool or an object of bools	`{path}` mora biti bool ili objekat boolova
-@msg	`{s}` is not a colour (#rrggbb or a preset name)	`{s}` nije boja (#rrggbb ili naziv predloška)
 @msg	`{tool}` isn't a Liquify tool	`{tool}` nije alat za ukapljivanje
 @msg	`{tool}` isn't a freehand tool	`{tool}` nije alat za slobodno crtanje
 @msg	`{to}` is not an available name	`{to}` nije dostupan naziv
@@ -5653,7 +5652,6 @@ imageTrace	Outline	Obris
 @msg	no app to open files here	ovdje nema aplikacije za otvaranje datoteka
 @msg	no artboard	nema radne ploče
 @msg	no artboard {i} (0-based; the document has {_1})	nema radne ploče {i} (od 0; dokument ima {_1})
-@msg	no artboard {i} (0-based; the document has {count})	nema radne ploče {i} (od 0; dokument ima {count})
 @msg	no artboards named	nisu navedene radne ploče
 @msg	no artwork	nema crteža
 @msg	no blend options	nema opcija stapanja
@@ -5686,7 +5684,6 @@ imageTrace	Outline	Obris
 @msg	no free recovery area	nema slobodnog područja za oporavak
 @msg	no gradient stop or freeform point is selected	nije odabrana tačka gradijenta ni tačka slobodnog oblika
 @msg	no graphic style `{name}`	nema grafičkog stila `{name}`
-@msg	no graphic style `{n}`	nema grafičkog stila `{n}`
 @msg	no interaction in progress	nema interakcije u toku
 @msg	no key object	nema ključnog objekta
 @msg	Align to Key Object isn't available with the Artboard tool	„Poravnaj s ključnim objektom“ nije dostupno s alatom radna ploča
@@ -5696,13 +5693,11 @@ imageTrace	Outline	Obris
 @msg	no pattern `{name}`	nema uzorka `{name}`
 @msg	no perspective grid preset named `{name}`	nema predloška mreže perspektive pod nazivom `{name}`
 @msg	no plug-in {0} is installed	nije instaliran dodatak {0}
-@msg	no plug-in {id} is installed	nije instaliran dodatak {id}
 @msg	no point {i} (the gradient has {_1})	nema tačke {i} (gradijent ima {_1})
 @msg	no preset editor	nema uređivača predložaka
 @msg	no export preset `{n}` (see document.exportPresets.list)	nema predloška izvoza `{n}` (vidi document.exportPresets.list)
 @msg	no previous transform	nema prethodne transformacije
 @msg	no print preset named `{base}`	nema predloška štampanja pod nazivom `{base}`
-@msg	no print preset named `{name}`	nema predloška štampanja pod nazivom `{name}`
 @msg	no print service	nema usluge štampanja
 @msg	no revert command	nema naredbe za vraćanje
 @msg	no saved PDF preset named `{name}` (built-in presets are read-only: start a new one from them)	nema sačuvanog PDF predloška pod nazivom `{name}` (ugrađeni predlošci su samo za čitanje: započnite novi od njih)
@@ -5829,7 +5824,6 @@ imageTrace	Outline	Obris
 @msg	objects can't be nested more than 32 deep	objekti ne mogu biti ugniježđeni dublje od 32 nivoa
 @msg	the SVG's elements are nested more than {0} deep	elementi SVG-a ugniježđeni su dublje od {0} nivoa
 @msg	scale must be a number from {_1} to {_2}, not {_3}	scale mora biti broj od {_1} do {_2}, a ne {_3}
-@msg	scale must be a number from {_1} to {_2}, not {s}	scale mora biti broj od {_1} do {_2}, a ne {s}
 @msg	select (or target) objects whose appearance isn't basic	odaberite (ili ciljajte) objekte čiji izgled nije osnovni
 @msg	select a Live Paint group	odaberite grupu živog bojenja
 @msg	select a blend	odaberite stapanje
@@ -5984,7 +5978,6 @@ imageTrace	Outline	Obris
 @msg	unknown preset `{name}`: not a built-in or saved preset (see imageTrace.presets)	nepoznata unaprijed postavljena vrijednost `{name}`: nije ugrađena niti sačuvana (pogledajte imageTrace.presets)
 @msg	unknown side `{other}` (left|right|top|bottom)	nepoznata strana `{other}` (left|right|top|bottom)
 @msg	unknown tool `{tool}`	nepoznat alat `{tool}`
-@msg	unknown tool `{t}`	nepoznat alat `{t}`
 @msg	unknown tool or command `{key}`	nepoznat alat ili naredba `{key}`
 @msg	unknown workspace (one of {_1})	nepoznat radni prostor (jedan od {_1})
 @msg	unsupported: {0}	nepodržano: {0}
@@ -6029,7 +6022,6 @@ imageTrace	Outline	Obris
 @msg	Couldn't paste: the document it was pasted in was closed	Nije moguće zalijepiti: dokument u koji se lijepilo je zatvoren
 @msg	Saved {path} with {_1} note(s): {first}	Sačuvano {path} s bilješkama ({_1}): {first}
 @msg	Exported {what} with {_1} note(s): {first}	Izvezeno {what} s bilješkama ({_1}): {first}
-@msg	Exported {what}	Izvezeno: {what}
 @msg	Saved {n} files beside {path}	Sačuvano datoteka pored {path}: {n}
 @msg	Saving	Čuvanje
 @msg	Saving {_1}	Čuvanje {_1}

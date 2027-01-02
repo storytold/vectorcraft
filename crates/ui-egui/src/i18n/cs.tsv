@@ -5796,7 +5796,6 @@ liquify-list-end	{0}, {1}	{0} a {1}
 @msg	`{name}` isn't a colour swatch	`{name}` není barevná položka vzorníku
 @msg	a process color can't colorize a grayscale image with transparency: use a spot color, black or white	procesní barva nemůže obarvit obraz ve stupních šedi s průhledností: použijte přímou barvu, černou nebo bílou
 @msg	`{path}` must be a bool or an object of bools	`{path}` musí být bool nebo objekt hodnot bool
-@msg	`{s}` is not a colour (#rrggbb or a preset name)	`{s}` není barva (#rrggbb nebo název přednastavení)
 @msg	`{tool}` isn't a Liquify tool	`{tool}` není nástroj zkapalnění
 @msg	`{tool}` isn't a freehand tool	`{tool}` není nástroj pro kreslení od ruky
 @msg	`{to}` is not an available name	`{to}` není dostupný název
@@ -5988,7 +5987,6 @@ liquify-list-end	{0}, {1}	{0} a {1}
 @msg	no app to open files here	zde chybí aplikace pro otevírání souborů
 @msg	no artboard	žádná pracovní plocha
 @msg	no artboard {i} (0-based; the document has {_1})	pracovní plocha {i} neexistuje (číslováno od 0; dokument jich má {_1})
-@msg	no artboard {i} (0-based; the document has {count})	pracovní plocha {i} neexistuje (číslováno od 0; dokument jich má {count})
 @msg	no artboards named	nejsou zadány žádné pracovní plochy
 @msg	no artwork	žádná kresba
 @msg	no blend options	žádné možnosti prolnutí
@@ -6022,7 +6020,6 @@ liquify-list-end	{0}, {1}	{0} a {1}
 @msg	no free recovery area	žádná volná oblast pro obnovení
 @msg	no gradient stop or freeform point is selected	není vybrána žádná zarážka přechodu ani volný bod
 @msg	no graphic style `{name}`	grafický styl `{name}` neexistuje
-@msg	no graphic style `{n}`	grafický styl `{n}` neexistuje
 @msg	no interaction in progress	neprobíhá žádná interakce
 @msg	no key object	žádný klíčový objekt
 @msg	Align to Key Object isn't available with the Artboard tool	„Zarovnat ke klíčovému objektu“ není s nástrojem Pracovní plocha k dispozici
@@ -6033,12 +6030,10 @@ liquify-list-end	{0}, {1}	{0} a {1}
 @msg	art painted with `{name}` can't be its tile	kresba vybarvená vzorkem `{name}` nemůže být jeho dlaždicí
 @msg	no perspective grid preset named `{name}`	přednastavení perspektivní mřížky s názvem `{name}` neexistuje
 @msg	no plug-in {0} is installed	zásuvný modul {0} není nainstalován
-@msg	no plug-in {id} is installed	zásuvný modul {id} není nainstalován
 @msg	no point {i} (the gradient has {_1})	bod {i} neexistuje (přechod jich má {_1})
 @msg	no preset editor	chybí editor přednastavení
 @msg	no previous transform	žádná předchozí transformace
 @msg	no print preset named `{base}`	přednastavení tisku s názvem `{base}` neexistuje
-@msg	no print preset named `{name}`	přednastavení tisku s názvem `{name}` neexistuje
 @msg	no print service	chybí tisková služba
 @msg	no revert command	chybí příkaz pro návrat k uložené verzi
 @msg	no saved PDF preset named `{name}` (built-in presets are read-only: start a new one from them)	uložené přednastavení PDF s názvem `{name}` neexistuje (vestavěná přednastavení jsou jen pro čtení: vytvořte z nich nové)
@@ -6175,7 +6170,6 @@ liquify-list-end	{0}, {1}	{0} a {1}
 @msg	objects can't be nested more than 32 deep	objekty nelze vnořit hlouběji než do 32 úrovní
 @msg	the SVG's elements are nested more than {0} deep	prvky SVG jsou vnořeny hlouběji než do {0} úrovní
 @msg	scale must be a number from {_1} to {_2}, not {_3}	scale musí být číslo od {_1} do {_2}, ne {_3}
-@msg	scale must be a number from {_1} to {_2}, not {s}	scale musí být číslo od {_1} do {_2}, ne {s}
 @msg	select (or target) objects whose appearance isn't basic	vyberte (nebo zacilte) objekty, jejichž vzhled není základní
 @msg	select a Live Paint group	vyberte skupinu živé malby
 @msg	select a blend	vyberte prolnutí
@@ -6357,7 +6351,6 @@ liquify-list-end	{0}, {1}	{0} a {1}
 @msg	unknown preset `{name}`: not a built-in or saved preset (see imageTrace.presets)	neznámé přednastavení `{name}`: není vestavěné ani uložené (viz imageTrace.presets)
 @msg	unknown side `{other}` (left|right|top|bottom)	neznámá strana `{other}` (left|right|top|bottom)
 @msg	unknown tool `{tool}`	neznámý nástroj `{tool}`
-@msg	unknown tool `{t}`	neznámý nástroj `{t}`
 @msg	unknown tool or command `{key}`	neznámý nástroj nebo příkaz `{key}`
 @msg	unknown workspace (one of {_1})	neznámý pracovní prostor (jeden z {_1})
 @msg	unsupported: {0}	nepodporováno: {0}
@@ -6381,7 +6374,6 @@ variable-list-end	{0}, {1}	{0} a {1}
 @msg	workspace name can't be empty	název pracovního prostoru nesmí být prázdný
 @msg	x and y must be finite	x a y musí být konečná čísla
 @msg	{C}: no effect at index {from}	{C}: na indexu {from} není žádný efekt
-@msg	{_1} failed: {e}	{_1} selhalo: {e}
 @msg	{_1} files can be opened but not written (see document.formats)	soubory {_1} lze otevřít, ale ne zapisovat (viz document.formats)
 @msg	{_1} files are written by file.saveAsTemplate	soubory {_1} zapisuje file.saveAsTemplate
 @msg	{_1} font families available	Dostupné rodiny písem: {_1}
@@ -6413,7 +6405,6 @@ variable-list-end	{0}, {1}	{0} a {1}
 @msg	Couldn't paste: the document it was pasted in was closed	Nelze vložit: dokument, do kterého se vkládalo, byl zavřen
 @msg	Saved {path} with {_1} note(s): {first}	Uloženo: {path}, poznámky ({_1}): {first}
 @msg	Exported {what} with {_1} note(s): {first}	Exportováno: {what}, poznámky ({_1}): {first}
-@msg	Exported {what}	Exportováno: {what}
 @msg	Saved {n} files beside {path}	Uloženo souborů: {n} vedle {path}
 @msg	Saving	Ukládání
 @msg	Saving {_1}	Ukládání {_1}
@@ -7164,7 +7155,6 @@ mark-style	Japanese	Japonské
 @msg	each of `{GRAPHICS}` needs `symbol`, the name of a symbol	každá položka `{GRAPHICS}` potřebuje `symbol`, název symbolu
 @msg	`{GRAPHICS}` face must be front, back or side	face v `{GRAPHICS}` musí být front, back nebo side
 @msg	`{GRAPHICS}` {key} must be a number from {lo} to {hi}	{key} v `{GRAPHICS}` musí být číslo od {lo} do {hi}
-@msg	`{GRAPHICS}` must be an array	`{GRAPHICS}` musí být pole
 @msg	Graphics map onto the Plane, Extrude, Revolve and Inflate object types	Grafika se mapuje na typy objektu Rovina, Vysunutí, Rotační těleso a Nafouknutí
 @msg	Revolve maps graphics onto its side: map them onto the front	Rotační těleso mapuje grafiku na svůj bok: umístěte ji na přední stranu
 @msg	Inflate maps graphics onto its front and back, not onto a side	Nafouknutí mapuje grafiku na přední a zadní stranu, ne na bok
@@ -7564,7 +7554,6 @@ axis	Y Axis	osa Y
 @msg	`name` must be 1-64 printable characters	`name` musí mít 1-64 tisknutelných znaků
 @msg	`version`, `description` or `author` is too long	`version`, `description` nebo `author` je příliš dlouhé
 @msg	`warnings` must be a list of strings	`warnings` musí být seznam řetězců
-@msg	`{k}` must be one of {_1}	`{k}` musí být jedno z {_1}
 @msg	`{k}` must be {what}	`{k}` musí být {what}
 @msg	an exporter declares 1 to {MAX_EXTENSIONS} `extensions`	exportní zásuvný modul deklaruje 1 až {MAX_EXTENSIONS} `extensions`
 @msg	at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`	mimo skupiny smí být nejvýše {MAX_UNGROUPED} parametrů: ostatním přiřaďte `group`
@@ -7586,7 +7575,6 @@ axis	Y Axis	osa Y
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} parameters	typ funkce má více parametrů, než dovoluje limit ({MAX_FUNC_TYPE_VALUES})
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} results	typ funkce má více výsledků, než dovoluje limit ({MAX_FUNC_TYPE_VALUES})
 @msg	parameter `{k}`: {what}	parametr `{k}`: {what}
-@msg	parameter `{name}`: {what}	parametr `{name}`: {what}
 @msg	plug-in parameters must be a JSON object	parametry zásuvného modulu musí být objekt JSON
 @msg	the module must export its linear memory as `memory`	modul musí exportovat svou lineární paměť jako `memory`
 @msg	the module must export `{name}` with the type {signature}	modul musí exportovat `{name}` s typem {signature}
@@ -7609,7 +7597,6 @@ axis	Y Axis	osa Y
 @msg	{_1} is not a file	{_1} není soubor
 @msg	{_1} is {_2} bytes (limit {_3})	{_1} má {_2} bajtů (limit {_3})
 @msg	{_1} objects (limit {MAX_OBJECTS})	{_1} objektů (limit {MAX_OBJECTS})
-@msg	{at}: {msg}	{at}: {msg}
 @msg	{what} points outside memory	{what} ukazuje mimo paměť
 @msg	`angle` must be a number	`angle` musí být číslo
 @msg	`aspect` must be from 0.01 to 100	`aspect` musí být od 0.01 do 100
@@ -8519,7 +8506,6 @@ anchor	Points:	Body:
 @msg	`t` must be from 0 to 1	`t` musí být od 0 do 1
 @msg	`segment` must be "straight" or "curved"	`segment` musí být "straight" nebo "curved"
 @msg	`mode` must be "free", "keepAngles" or "symmetric"	`mode` musí být "free", "keepAngles" nebo "symmetric"
-@msg	`{key}` must be [x, y]	`{key}` musí být [x, y]
 
 # Unit Converter add-on (Object › Plug-ins › Unit Converter): its panel.
 	Unit Converter	Převodník jednotek
@@ -8547,7 +8533,6 @@ anchor	Points:	Body:
 	Composition	Sazba
 	Horizontal Scale	Vodorovná změna velikosti
 	Vertical Scale	Svislá změna velikosti
-@msg	{label} must be a number from {min} to {max}	{label} musí být číslo od {min} do {max}
 @msg	{label} must be a whole number from {min} to {max}	{label} musí být celé číslo od {min} do {max}
 	Character Color	Barva znaků
 	OpenType Features	Funkce OpenType
@@ -9139,7 +9124,6 @@ breakText	Glyphs	Glyfy
 @msg	color book version {version} isn't supported (only 1)	verze barevné knihy {version} není podporována (pouze 1)
 @msg	color books in color space {other} aren't supported (only RGB, CMYK and Lab)	barevné knihy v barevném prostoru {other} nejsou podporovány (pouze RGB, CMYK a Lab)
 @msg	file name too long to zip: {_1}	název souboru je pro zip příliš dlouhý: {_1}
-@msg	file name too long to zip: {name}	název souboru je pro zip příliš dlouhý: {name}
 @msg	freeform line {i}: {e}	volná čára {i}: {e}
 @msg	freeform point {i}: {e}	volný bod {i}: {e}
 @msg	give `{key}` or `{other}`, not both	zadejte `{key}` nebo `{other}`, ne obojí
@@ -9351,7 +9335,6 @@ breakText	Glyphs	Glyfy
 @msg	`align` must be a string	`align` musí být řetězec
 @msg	`anchors` must be an array of [subpath, anchor] pairs	`anchors` musí být pole dvojic [subpath, anchor]
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {k}	`anchors` musí uvádět indexy kotevních bodů (0, 1, 2…), ne {k}
-@msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors` musí uvádět indexy kotevních bodů (0, 1, 2…), ne {v}
 @msg	`answer` for this {kind} dialog must be one of: {_1}	`answer` pro tento dialog {kind} musí být jedna z hodnot: {_1}
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers` má více než {MAX_ANSWERS} odpovědí
 @msg	{MAX_WAITING} script palette events already wait; this one was not kept	už čeká {MAX_WAITING} událostí palet skriptů; tato nebyla zachována
@@ -9561,7 +9544,6 @@ breakText	Glyphs	Glyfy
 @msg	`values` must name hex, rgb, cmyk, lab or gray	`values` musí uvádět hex, rgb, cmyk, lab nebo gray
 @msg	`values` names a kind twice	`values` uvádí některý druh dvakrát
 @msg	`version` must be 0 or {_1}	`version` musí být 0 nebo {_1}
-@msg	`version` must be 0 or {newest}	`version` musí být 0 nebo {newest}
 @msg	`warichuAlign` must be one of {_1}	`warichuAlign` musí být jedna z hodnot {_1}
 @msg	`warichuLines` must be a whole number from {_1} to {_2}	`warichuLines` musí být celé číslo od {_1} do {_2}
 @msg	`weight` must be from 0.01 to 1000 pt	`weight` musí být od 0.01 do 1000 pt
@@ -9614,7 +9596,6 @@ breakText	Glyphs	Glyfy
 @msg	`{key}` must be an array of asset ids (see assets.list)	`{key}` musí být pole ID prvků (viz assets.list)
 @msg	`{key}` must be from 0 to 180 degrees, not {a}	`{key}` musí být od 0 do 180 stupňů, ne {a}
 @msg	`{key}` must be from 0 to {MAX_DISTANCE} pt	`{key}` musí být od 0 do {MAX_DISTANCE} pt
-@msg	`{key}` must be from {_1} to {shift_max}	`{key}` musí být od {_1} do {shift_max}
 @msg	`{key}` must be from {lo} to {hi}, not {v}	`{key}` musí být od {lo} do {hi}, ne {v}
 @msg	`{key}` must be one of auto, always, never	`{key}` musí být jedna z hodnot auto, always, never
 @msg	`{key}` must be one of miter, round, bevel	`{key}` musí být jedna z hodnot miter, round, bevel
@@ -9628,12 +9609,8 @@ breakText	Glyphs	Glyfy
 @msg	`{k}` is true or false	`{k}` je true nebo false
 @msg	`{k}` isn't an export setting: {_1}	`{k}` není nastavení exportu: {_1}
 @msg	`{k}` must be a byte offset	`{k}` musí být bajtový posun
-@msg	`{k}` must be a number	`{k}` musí být číslo
 @msg	`{k}` must be a number of points	`{k}` musí být počet bodů
-@msg	`{k}` must be a string	`{k}` musí být řetězec
-@msg	`{k}` must be a whole number	`{k}` musí být celé číslo
 @msg	`{k}` must be from {lo} to {hi} for {key}	`{k}` musí být pro {key} od {lo} do {hi}
-@msg	`{k}` must be {what}, not {v}	`{k}` musí být {what}, ne {v}
 @msg	`{l}` isn't a global or spot colour	`{l}` není globální ani přímá barva
 @msg	`{m}` isn't a bitmap: use clipboard.importSvg, importPdf or importText	`{m}` není bitmapa: použijte clipboard.importSvg, importPdf nebo importText
 @msg	`{name}` can't be deleted	`{name}` nelze odstranit
@@ -9642,7 +9619,6 @@ breakText	Glyphs	Glyfy
 @msg	`{name}` can't be edited this way	`{name}` nelze tímto způsobem upravit
 @msg	`{name}` can't be renamed	`{name}` nelze přejmenovat
 @msg	`{name}` can't name a folder	`{name}` nemůže být názvem složky
-@msg	`{name}` has no art to place	`{name}` nemá žádnou kresbu k umístění
 @msg	`{name}` has no text to place	`{name}` nemá žádný text k umístění
 @msg	`{name}` in the Word document is not UTF-8 or UTF-16 text	`{name}` v dokumentu Word není text v UTF-8 ani UTF-16
 @msg	`{name}` in the Word document is not well-formed XML: {e}	`{name}` v dokumentu Word není správně utvořené XML: {e}
@@ -9656,7 +9632,6 @@ breakText	Glyphs	Glyfy
 @msg	`{name}` is built in and stays	`{name}` je vestavěné a zůstává
 @msg	`{name}` takes a paint of its own kind (colour, gradient or pattern)	`{name}` přijímá nátěr svého druhu (barvu, přechod nebo vzorek)
 @msg	`{name}`: {_1}: {e}	`{name}`: {_1}: {e}
-@msg	`{n}` can't be deleted	`{n}` nelze odstranit
 @msg	`{n}` can't be merged	`{n}` nelze sloučit
 @msg	`{n}` can't be moved	`{n}` nelze přesunout
 @msg	`{n}` is not a colour swatch	`{n}` není barevná položka vzorníku
@@ -9717,7 +9692,6 @@ breakText	Glyphs	Glyfy
 @msg	a pattern layer's colors hold something else	barvy vrstvy vzorku obsahují něco jiného
 @msg	a pattern named `{n}` exists	vzorek s názvem `{n}` už existuje
 @msg	a plug-in with id {_1} is already installed	zásuvný modul s ID {_1} je už nainstalován
-@msg	a preset named `{n}` exists	přednastavení s názvem `{n}` už existuje
 @msg	a print presets file with over {_1} presets	soubor přednastavení tisku s více než {_1} přednastaveními
 @msg	a profile is already called {n}	některý profil se už jmenuje {n}
 @msg	a property descriptor cannot have both a value or writable and a get or set	popisovač vlastnosti nemůže mít zároveň value nebo writable a get nebo set
@@ -9731,14 +9705,12 @@ breakText	Glyphs	Glyfy
 @msg	a string holds an escape sequence JSON does not have	řetězec obsahuje řídicí sekvenci, kterou JSON nezná
 @msg	a string is not closed	řetězec není uzavřen
 @msg	a style named `{name}` already exists	styl s názvem `{name}` už existuje
-@msg	a style named `{to}` already exists	styl s názvem `{to}` už existuje
 @msg	a swatch needs a colour, gradient or pattern	položka vzorníku potřebuje barvu, přechod nebo vzorek
 @msg	a symbol named `{n}` already exists	symbol s názvem `{n}` už existuje
 @msg	a theme has 1 to {THEME_SIZE} colours	motiv má 1 až {THEME_SIZE} barev
 @msg	a theme is already called {name} (replace: "{name}" overwrites it)	některý motiv se už jmenuje {name} (replace: "{name}" ho přepíše)
 @msg	a toolbar name has at most {MAX_NAME} characters	název panelu nástrojů má nejvýše {MAX_NAME} znaků
 @msg	a view named `{_1}` exists	zobrazení s názvem `{_1}` už existuje
-@msg	a view named `{name}` exists	zobrazení s názvem `{name}` už existuje
 @msg	a workspace keeps at most {MAX} toolbars	pracovní prostor uchovává nejvýše {MAX} panelů nástrojů
 @msg	a {_1} series can't go in a {_2} graph	řadu typu {_1} nelze vložit do grafu typu {_2}
 @msg	aiVersion {v}: "pdf" (PDF-compatible, the default) or "7" (legacy .ai, version 7)	aiVersion {v}: "pdf" (kompatibilní s PDF, výchozí) nebo "7" (starší .ai, verze 7)
@@ -9762,8 +9734,6 @@ breakText	Glyphs	Glyfy
 @msg	an image couldn't be decoded and is missing from the picture	obraz nešlo dekódovat a v obrázku chybí
 @msg	an image is too large for DXF and was left out	obraz je pro DXF příliš velký a byl vynechán
 @msg	an image of {_1} MB, at most {_2} MB	obraz o velikosti {_1} MB, nejvýše {_2} MB
-@msg	an image of {declared_w} × {declared_h} pixels is too large to draw	obraz o rozměrech {declared_w} × {declared_h} obrazových bodů je příliš velký na vykreslení
-@msg	an image of {width} × {height} pixels is too large to draw	obraz o rozměrech {width} × {height} obrazových bodů je příliš velký na vykreslení
 @msg	an image of {w} × {h} pixels is too large to convert (at most {_1} pixels)	obraz o rozměrech {w} × {h} obrazových bodů je příliš velký na převod (nejvýše {_1} obrazových bodů)
 @msg	an index must be a whole number	index musí být celé číslo
 @msg	an inline graphic has no glyphs	vložená grafika v textu nemá žádné glyfy
@@ -9812,13 +9782,11 @@ breakText	Glyphs	Glyfy
 @msg	automation path rejected: the folder's name isn't valid text	cesta automatizace byla odmítnuta: název složky není platný text
 @msg	automation path rejected: {_1} isn't valid text	cesta automatizace byla odmítnuta: {_1} není platný text
 @msg	automation path rejected: {why}: {path}	cesta automatizace byla odmítnuta: {why}: {path}
-@msg	axis must be "vertical", "horizontal" or an angle in degrees, not `{given}`	axis musí být "vertical", "horizontal" nebo úhel ve stupních, ne `{given}`
 @msg	backgroundContents must be transparent or white	backgroundContents musí být transparent nebo white
 @msg	bad AES key	chybný klíč AES
 @msg	bad `runs`: {e}	chybné `runs`: {e}
 @msg	bad arrowScale	chybné arrowScale
 @msg	bad base64	chybný base64
-@msg	bad color {c}	chybná barva {c}
 @msg	bad colour	chybná barva
 @msg	bad colour in `colors`	chybná barva v `colors`
 @msg	bad colour {v}	chybná barva {v}
@@ -9854,7 +9822,6 @@ breakText	Glyphs	Glyfy
 @msg	can't encrypt the PDF: {why}	PDF nelze zašifrovat: {why}
 @msg	can't linearise the PDF: {why}	PDF nelze linearizovat: {why}
 @msg	can't open `{_1}`: {_2}	`{_1}` nelze otevřít: {_2}
-@msg	can't open `{_1}`: {e}	`{_1}` nelze otevřít: {e}
 @msg	can't open `{name}`: not a format VectorCraft reads (see document.formats)	`{name}` nelze otevřít: nejde o formát, který VectorCraft čte (viz document.formats)
 @msg	can't place `{name}`: not a format VectorCraft reads (see document.formats)	`{name}` nelze umístit: nejde o formát, který VectorCraft čte (viz document.formats)
 @msg	can't read back the written PDF: {e}	zapsané PDF nelze znovu načíst: {e}
@@ -9927,7 +9894,6 @@ breakText	Glyphs	Glyfy
 @msg	data set `{name}` is declared twice	sada dat `{name}` je deklarována dvakrát
 @msg	data takes at most {MAX_DATA} keys at once	data přijímá najednou nejvýše {MAX_DATA} klíčů
 @msg	dataset `{name}` already exists	sada dat `{name}` už existuje
-@msg	dataset `{to}` already exists	sada dat `{to}` už existuje
 @msg	date `{d}`: YYYY-MM-DD	datum `{d}`: YYYY-MM-DD
 @msg	decoded data is too large	dekódovaná data jsou příliš velká
 @msg	define a variable first	nejprve definujte proměnnou
@@ -9981,9 +9947,7 @@ breakText	Glyphs	Glyfy
 @msg	flipProfile must be along|across, got {o}	flipProfile musí být along|across, zadáno {o}
 @msg	folders `{f}`: none, rows, format, item or itemFormat	folders `{f}`: none, rows, format, item nebo itemFormat
 @msg	folders deeper than {MAX_BATCH_DEPTH} levels	složky hlubší než {MAX_BATCH_DEPTH} úrovní
-@msg	folders deeper than {MAX_DEPTH} levels	složky hlubší než {MAX_DEPTH} úrovní
 @msg	font family `{family}` is not available	rodina písma `{family}` není dostupná
-@msg	font family `{tf}` is not available	rodina písma `{tf}` není dostupná
 @msg	format `{f}`: pdf or postscript	formát `{f}`: pdf nebo postscript
 @msg	format `{f}`: text or json	formát `{f}`: text nebo json
 @msg	format is `{format}`	formát je `{format}`
@@ -10101,7 +10065,6 @@ breakText	Glyphs	Glyfy
 @msg	invalid colour {c}	neplatná barva {c}
 @msg	invalid delta	neplatný rozdíl
 @msg	invalid group	neplatná skupina
-@msg	invalid object id {v}: expected a non-negative integer	neplatné ID objektu {v}: očekáváno nezáporné celé číslo
 @msg	invalid point	neplatný bod
 @msg	invalid regular expression flag '{_1}'	neplatný příznak regulárního výrazu '{_1}'
 @msg	invalid regular expression: {m}	neplatný regulární výraz: {m}
@@ -10198,8 +10161,6 @@ breakText	Glyphs	Glyfy
 @msg	missing `type`	chybí `type`
 @msg	missing `value`	chybí `value`
 @msg	missing `word`	chybí `word`
-@msg	missing `{key}`	chybí `{key}`
-@msg	missing `{k}`	chybí `{k}`
 @msg	missing anchor	chybí kotevní bod
 @msg	missing anchors	chybí kotevní body
 @msg	missing anchors [[subpath, anchor]…]	chybí kotevní body [[subpath, anchor]…]
@@ -10272,27 +10233,19 @@ breakText	Glyphs	Glyfy
 @msg	no appearance item {index}	položka vzhledu {index} neexistuje
 @msg	no arrowheads file here	zde není žádný soubor šipek
 @msg	no artboard {_1}	pracovní plocha {_1} neexistuje
-@msg	no artboard {artboard} (0-based; the document has {_1})	pracovní plocha {artboard} neexistuje (počítáno od 0; dokument jich má {_1})
 @msg	no asset {id}	prvek {id} neexistuje
 @msg	no asset {id} (see assets.list)	prvek {id} neexistuje (viz assets.list)
 @msg	no assets to export	žádné prvky k exportu
 @msg	no assets yet: collect art for export first (assets.add)	zatím žádné prvky: nejprve shromážděte kresbu pro export (assets.add)
-@msg	no brush named `{n}`	štětec s názvem `{n}` neexistuje
 @msg	no character at byte {start}	na bajtu {start} není žádný znak
 @msg	no character has code {code}	žádný znak nemá kód {code}
 @msg	no colour	žádná barva
-@msg	no colour group `{group}`	skupina barev `{group}` neexistuje
-@msg	no colour group `{name}`	skupina barev `{name}` neexistuje
 @msg	no custom arrowhead {name} (see stroke.arrowheads.list)	vlastní šipka {name} neexistuje (viz stroke.arrowheads.list)
 @msg	no data sets	žádné sady dat
 @msg	no dataset named `{from}`	sada dat s názvem `{from}` neexistuje
-@msg	no dataset named `{name}`	sada dat s názvem `{name}` neexistuje
 @msg	no datasets	žádné sady dat
 @msg	no design named `{name}`	návrh s názvem `{name}` neexistuje
-@msg	no design named `{n}`	návrh s názvem `{n}` neexistuje
-@msg	no design named `{old}`	návrh s názvem `{old}` neexistuje
 @msg	no encoder for {_1} yet	pro {_1} zatím není žádný kodér
-@msg	no export preset `{name}` (see document.exportPresets.list)	přednastavení exportu `{name}` neexistuje (viz document.exportPresets.list)
 @msg	no file to open	žádný soubor k otevření
 @msg	no folder: pass `path` or set Preferences › Plug-ins & Scratch Disks › Additional Plug-ins Folder	žádná složka: předejte `path` nebo nastavte Předvolby › Zásuvné moduly a odkládací disky › Další složka zásuvných modulů
 @msg	no fonts to look for: they are all available	žádná písma k hledání: všechna jsou dostupná
@@ -10306,26 +10259,21 @@ breakText	Glyphs	Glyfy
 @msg	no images in the folder	ve složce nejsou žádné obrázky
 @msg	no instructions	žádné instrukce
 @msg	no item at index {_1}	na indexu {_1} není žádná položka
-@msg	no item at index {from}	na indexu {from} není žádná položka
 @msg	no item at one of the indices {idx}	na některém z indexů {idx} není žádná položka
 @msg	no layer	žádná vrstva
 @msg	no layer to rename	žádná vrstva k přejmenování
 @msg	no layer {id} (see layer.list)	vrstva {id} neexistuje (viz layer.list)
 @msg	no layers to export	žádné vrstvy k exportu
-@msg	no library `{key}`	knihovna `{key}` neexistuje
 @msg	no metafile format	žádný formát metasouboru
 @msg	no object {_1}	objekt {_1} neexistuje
 @msg	no objects	žádné objekty
 @msg	no parent layer	žádná nadřazená vrstva
 @msg	no perspective grid preset named `{b}` (see perspective.presets.list)	přednastavení perspektivní mřížky s názvem `{b}` neexistuje (viz perspective.presets.list)
-@msg	no perspective grid preset named `{n}`	přednastavení perspektivní mřížky s názvem `{n}` neexistuje
 @msg	no point selected (give `index`)	není vybrán žádný bod (zadejte `index`)
 @msg	no preset called `{from}` (see file.newPresets)	přednastavení s názvem `{from}` neexistuje (viz file.newPresets)
-@msg	no preset called `{name}` (see file.newPresets)	přednastavení s názvem `{name}` neexistuje (viz file.newPresets)
 @msg	no preset named `{n}`	přednastavení s názvem `{n}` neexistuje
 @msg	no print preset named `{b}` (see print.presets.list)	přednastavení tisku s názvem `{b}` neexistuje (viz print.presets.list)
 @msg	no print preset named `{name}` (presets: {_1})	přednastavení tisku s názvem `{name}` neexistuje (přednastavení: {_1})
-@msg	no print preset named `{n}`	přednastavení tisku s názvem `{n}` neexistuje
 @msg	no profile named `{name}`	profil s názvem `{name}` neexistuje
 @msg	no random numbers ({e})	náhodná čísla nejsou k dispozici ({e})
 @msg	no readable files in the folder	ve složce nejsou žádné čitelné soubory
@@ -10355,26 +10303,17 @@ breakText	Glyphs	Glyfy
 @msg	no such objects	takové objekty neexistují
 @msg	no such path anchor, or the path would reach past the canvas	takový kotevní bod cesty neexistuje, nebo by cesta přesáhla plátno
 @msg	no such rows	takové řádky neexistují
-@msg	no swatch `{keep}`	položka vzorníku `{keep}` neexistuje
-@msg	no swatch `{n}`	položka vzorníku `{n}` neexistuje
 @msg	no swatch `{n}` (swatches and colour groups move separately)	položka vzorníku `{n}` neexistuje (položky vzorníku a skupiny barev se přesouvají zvlášť)
-@msg	no swatch library `{key}` (see swatch.library.list)	knihovna vzorníku `{key}` neexistuje (viz swatch.library.list)
 @msg	no swatch library `{key}` (see swatch.library.list; "document": the document's swatches)	knihovna vzorníku `{key}` neexistuje (viz swatch.library.list; "document": vzorník dokumentu)
 @msg	no swatch library `{key}` (see swatch.library.list; "{DOCUMENT_SWATCHES}": the document's swatches)	knihovna vzorníku `{key}` neexistuje (viz swatch.library.list; "{DOCUMENT_SWATCHES}": vzorník dokumentu)
 @msg	no swatch named `{n}`	položka vzorníku s názvem `{n}` neexistuje
 @msg	no swatch or colour group `{n}`	položka vzorníku ani skupina barev `{n}` neexistuje
 @msg	no swatch or colour group `{n}` in `{_1}`	položka vzorníku ani skupina barev `{n}` v `{_1}` neexistuje
-@msg	no symbol named `{_1}`	symbol s názvem `{_1}` neexistuje
-@msg	no symbol named `{name}`	symbol s názvem `{name}` neexistuje
 @msg	no text objects selected	nejsou vybrány žádné textové objekty
 @msg	no toolbar named `{_1}`	panel nástrojů s názvem `{_1}` neexistuje
-@msg	no toolbar named `{name}`	panel nástrojů s názvem `{name}` neexistuje
 @msg	no tracing preset `{preset}` (see imageTrace.presets)	přednastavení vektorizace `{preset}` neexistuje (viz imageTrace.presets)
 @msg	no user library folder here (save with a path, or without one to get the data)	zde není žádná složka uživatelských knihoven (uložte s cestou, nebo bez ní, chcete-li získat data)
 @msg	no variable named `{from}`	proměnná s názvem `{from}` neexistuje
-@msg	no variable named `{name}`	proměnná s názvem `{name}` neexistuje
-@msg	no variable named `{var}`	proměnná s názvem `{var}` neexistuje
-@msg	no variable named `{v}`	proměnná s názvem `{v}` neexistuje
 @msg	no view named `{name}`	zobrazení s názvem `{name}` neexistuje
 @msg	node {_1} already has the text variable `{_2}`	uzel {_1} už má textovou proměnnou `{_2}`
 @msg	node {_1} is not a graph	uzel {_1} není graf
@@ -10437,7 +10376,6 @@ breakText	Glyphs	Glyfy
 @msg	object {_1}: a hollow Extrude & Bevel has no caps: turn on Cap to map a graphic	objekt {_1}: duté Vysunutí a zkosení nemá zakončení: chcete-li mapovat grafiku, zapněte Zakončení
 @msg	object {_1}: with a depth of 0 the object has one face: map its graphics onto the front	objekt {_1}: při hloubce 0 má objekt jednu plochu: mapujte jeho grafiku na přední stranu
 @msg	object {_1}: {_2}	objekt {_1}: {_2}
-@msg	object {_1}: {e}	objekt {_1}: {e}
 @msg	object {_1}: {name} at index {index} has no lighting presets; set its lights with effect.setParams	objekt {_1}: {name} na indexu {index} nemá žádná přednastavení osvětlení; světla nastavte pomocí effect.setParams
 @msg	object {id} has anchors 0–{_1} for `corners`, not {past}	objekt {id} má pro `corners` kotevní body 0–{_1}, ne {past}
 @msg	object {id} has {n} anchors, so no anchor {past}	objekt {id} má {n} kotevních bodů, takže kotevní bod {past} neexistuje
@@ -10484,7 +10422,6 @@ breakText	Glyphs	Glyfy
 @msg	page thumbnail: {e}	miniatura stránky: {e}
 @msg	page {page} of the PDF has no objects	stránka {page} dokumentu PDF nemá žádné objekty
 @msg	page {page}: `{file}` has {n} {artboards}	stránka {page}: `{file}` má {n} {artboards}
-@msg	page {page}: `{name}` has {n} {pages}	stránka {page}: `{name}` má {n} {pages}
 @msg	pages must be a range such as "2-3" or a page number, not {v}	pages musí být rozsah jako "2-3" nebo číslo stránky, ne {v}
 @msg	pages: {e}	pages: {e}
 @msg	panel position must be finite	pozice panelu musí být konečná
@@ -10626,7 +10563,6 @@ breakText	Glyphs	Glyfy
 @msg	settings must be an object	settings musí být objekt
 @msg	show `{show}`: all, missing, modified or embedded	show `{show}`: all, missing, modified nebo embedded
 @msg	show must be true or false	show musí být true nebo false
-@msg	side is left or right, not `{v}`	side je left nebo right, ne `{v}`
 @msg	size must be "small", "medium", "large" or a number of points over 0 up to {_1}	size musí být "small", "medium", "large" nebo počet bodů větší než 0 a nejvýše {_1}
 @msg	size must be positive	size musí být kladné
 @msg	sizeMode is "fixed" or "pressure", not `{other}`	sizeMode je "fixed" nebo "pressure", ne `{other}`
@@ -10725,7 +10661,6 @@ breakText	Glyphs	Glyfy
 @msg	the document already has an SVG filter named {name}	dokument už má filtr SVG s názvem {name}
 @msg	the document has another SVG filter named {name}: use svgFilter.apply, or svgFilter.define with `replace` to edit it	dokument má jiný filtr SVG s názvem {name}: použijte svgFilter.apply, nebo ho upravte pomocí svgFilter.define s `replace`
 @msg	the document has no SVG filter named {name}	dokument nemá žádný filtr SVG s názvem {name}
-@msg	the document has no SVG filter named {r}	dokument nemá žádný filtr SVG s názvem {r}
 @msg	the document has no color swatches	dokument nemá žádné barevné položky vzorníku
 @msg	the document's swatches hold {_1} colors; the document reduction takes at most 255	vzorník dokumentu obsahuje {_1} barev; redukce podle dokumentu jich přijímá nejvýše 255
 @msg	the editing data's hash has no place	pro hash dat pro úpravy není místo
@@ -10747,7 +10682,6 @@ breakText	Glyphs	Glyfy
 @msg	the graphic's data is damaged	data grafiky jsou poškozená
 @msg	the graphic's document has no artboard	dokument grafiky nemá žádnou pracovní plochu
 @msg	the guide is hidden or locked	vodítko je skryté nebo zamknuté
-@msg	the header `{cell}` for `{name}` would read back as the variable `{other}`: rename one of them	záhlaví `{cell}` pro `{name}` by se zpětně načetlo jako proměnná `{other}`: jednu z nich přejmenujte
 @msg	the image `{path}` isn't followed: {r}	obrázek `{path}` se nenačítá: {r}
 @msg	the image has no embedded pixels	obraz nemá žádné vložené obrazové body
 @msg	the image is empty	obraz je prázdný
@@ -10758,13 +10692,11 @@ breakText	Glyphs	Glyfy
 @msg	the image's pixels can't be read: {e}	obrazové body obrazu nelze přečíst: {e}
 @msg	the image's transparency doesn't fit it	průhlednost obrazu k němu nepasuje
 @msg	the job would print more than {MAX_PAGES} pages	úloha by vytiskla více než {MAX_PAGES} stránek
-@msg	the job would print more than {_1} pages	úloha by vytiskla více než {_1} stránek
 @msg	the layers hold no art to mask	vrstvy neobsahují žádnou kresbu k maskování
 @msg	the layout moved	rozvržení se posunulo
 @msg	the library has a group `{name}` already	knihovna už má skupinu `{name}`
 @msg	the library has no group `{name}`	knihovna nemá skupinu `{name}`
 @msg	the library has no item `{item}`	knihovna nemá položku `{item}`
-@msg	the library has no item `{other}`	knihovna nemá položku `{other}`
 @msg	the library holds {MAX_GROUPS} groups already	knihovna už obsahuje {MAX_GROUPS} skupin
 @msg	the library holds {MAX_ITEMS} items of this kind already	knihovna už obsahuje {MAX_ITEMS} položek tohoto druhu
 @msg	the library's file is outside the read roots	soubor knihovny je mimo kořenové složky pro čtení
@@ -10849,9 +10781,7 @@ breakText	Glyphs	Glyfy
 @msg	the {_1} plate lies outside the file	výtažek {_1} leží mimo soubor
 @msg	there are no colour swatches to draw	nejsou žádné barevné položky vzorníku k vykreslení
 @msg	there is already a design named `{name}`	návrh s názvem `{name}` už existuje
-@msg	there is already a design named `{to}`	návrh s názvem `{to}` už existuje
 @msg	there is already a toolbar named `{name}`	panel nástrojů s názvem `{name}` už existuje
-@msg	there is already a toolbar named `{to}`	panel nástrojů s názvem `{to}` už existuje
 @msg	there is no library: create one first	žádná knihovna neexistuje: nejprve ji vytvořte
 @msg	these paths are too degenerate for Shaper	tyto cesty jsou pro Shaper příliš degenerované
 @msg	this is a binary DXF file, which can't be read: save it from the CAD app as an ASCII DXF and open that	toto je binární soubor DXF, který nelze přečíst: uložte ho z aplikace CAD jako ASCII DXF a otevřete ten
@@ -10902,7 +10832,6 @@ breakText	Glyphs	Glyfy
 @msg	unknown arrowhead {v}	neznámá šipka {v}
 @msg	unknown artboardLayout key `{k}` (layout, columns, spacing, rightToLeft)	neznámý klíč artboardLayout `{k}` (layout, columns, spacing, rightToLeft)
 @msg	unknown attribute `{attribute}`	neznámý atribut `{attribute}`
-@msg	unknown attribute `{k}`	neznámý atribut `{k}`
 @msg	unknown axis `{other}` (vertical|horizontal|free)	neznámá osa `{other}` (vertical|horizontal|free)
 @msg	unknown blend mode `{b}`	neznámý režim míchání `{b}`
 @msg	unknown blend mode {b}	neznámý režim míchání {b}
@@ -10912,7 +10841,6 @@ breakText	Glyphs	Glyfy
 @msg	unknown character `{c}`	neznámý znak `{c}`
 @msg	unknown character style number field	neznámé číselné pole stylu znaků
 @msg	unknown dither `{d}` (diffusion, pattern, noise or none)	neznámý rozklad barev `{d}` (diffusion, pattern, noise nebo none)
-@msg	unknown effect `{e}`	neznámý efekt `{e}`
 @msg	unknown end {e}	neznámý konec {e}
 @msg	unknown flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution or a saved one: see flattener.presets.list)	neznámé flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution nebo uložené přednastavení: viz flattener.presets.list)
 @msg	unknown format `{f}` (vcswatches, gpl, ase or css)	neznámý formát `{f}` (vcswatches, gpl, ase nebo css)
@@ -10920,13 +10848,10 @@ breakText	Glyphs	Glyfy
 @msg	unknown graph type `{t}`	neznámý typ grafu `{t}`
 @msg	unknown grid colours `{name}` (one of {_1})	neznámé barvy mřížky `{name}` (jedna z hodnot {_1})
 @msg	unknown gridType `{t}`	neznámé gridType `{t}`
-@msg	unknown highlight `{v}`	neznámé zvýraznění `{v}`
 @msg	unknown intent `{i}`	neznámý záměr `{i}`
 @msg	unknown issue kind {id}	neznámý druh problému {id}
-@msg	unknown issue kind {v}	neznámý druh problému {v}
 @msg	unknown knockout state {k}	neznámý stav vykrojení {k}
 @msg	unknown language `{language}` (one of {_1})	neznámý jazyk `{language}` (jeden z {_1})
-@msg	unknown language `{l}` (one of {_1})	neznámý jazyk `{l}` (jeden z {_1})
 @msg	unknown method `{m}` ({_1})	neznámá metoda `{m}` ({_1})
 @msg	unknown mode `{other}` (gray, rgb, hsb, lab, cmyk or web)	neznámý režim `{other}` (gray, rgb, hsb, lab, cmyk nebo web)
 @msg	unknown mode `{other}` (mono|cmyk)	neznámý režim `{other}` (mono|cmyk)
@@ -10938,15 +10863,12 @@ breakText	Glyphs	Glyfy
 @msg	unknown model `{other}` (keep, new or document)	neznámý model `{other}` (keep, new nebo document)
 @msg	unknown op {o}	neznámé op {o}
 @msg	unknown order `{o}`: toggle, front, forward, backward or back	neznámé pořadí `{o}`: toggle, front, forward, backward nebo back
-@msg	unknown overprints `{v}` (preserve, simulate or discard)	neznámé overprints `{v}` (preserve, simulate nebo discard)
 @msg	unknown panel	neznámý panel
-@msg	unknown panel `{panel}`	neznámý panel `{panel}`
 @msg	unknown parameter `{key}`	neznámý parametr `{key}`
 @msg	unknown pieLegend `{v}` (none, standard or wedges)	neznámé pieLegend `{v}` (none, standard nebo wedges)
 @msg	unknown piePosition `{v}` (even, ratio or stacked)	neznámé piePosition `{v}` (even, ratio nebo stacked)
 @msg	unknown pieSort `{v}` (none, all or first)	neznámé pieSort `{v}` (none, all nebo first)
 @msg	unknown plate `{n}`	neznámý výtažek `{n}`
-@msg	unknown preference `{k}`	neznámá předvolba `{k}`
 @msg	unknown profile {id} (see stroke.widthProfile.list)	neznámý profil {id} (viz stroke.widthProfile.list)
 @msg	unknown proof target `{t}`	neznámý cíl nátisku `{t}`
 @msg	unknown quotes key `{k}` (double, single)	neznámý klíč quotes `{k}` (double, single)
@@ -10976,7 +10898,6 @@ breakText	Glyphs	Glyfy
 @msg	value for `{var}` must match its variable kind	hodnota pro `{var}` musí odpovídat druhu její proměnné
 @msg	variable `{_1}` is already defined	proměnná `{_1}` je už definována
 @msg	variable `{name}` has no `trait`	proměnná `{name}` nemá `trait`
-@msg	variable `{name}` is already defined	proměnná `{name}` je už definována
 @msg	variable `{name}` is declared twice	proměnná `{name}` je deklarována dvakrát
 @msg	variable `{to}` already exists	proměnná `{to}` už existuje
 @msg	view is required	view je povinné
@@ -10994,11 +10915,9 @@ breakText	Glyphs	Glyfy
 @msg	xpath needs the expression as a string	xpath vyžaduje výraz jako řetězec
 @msg	zone needs an anchor: dock beside a panel with anchor, or in a new dock column with side (Start or End)	zone vyžaduje kotvu: ukotvěte vedle panelu pomocí anchor, nebo do nového sloupce doku pomocí side (Start nebo End)
 @msg	zoom must be positive	zoom musí být kladné
-@msg	{C}: no effect at index {list}	{C}: na indexu {list} není žádný efekt
 @msg	{DEFAULT_PRESET} is protected and stays	{DEFAULT_PRESET} je chráněné a zůstává
 @msg	{DEFAULT_PRESET} is protected: save the settings under another name	{DEFAULT_PRESET} je chráněné: uložte nastavení pod jiným názvem
 @msg	{GRANT_NOT_REMOVED}, and its settings and cache can't be moved back from {_1} to {_2}: {e}	{GRANT_NOT_REMOVED} a jeho nastavení a mezipaměť nelze přesunout zpět z {_1} do {_2}: {e}
-@msg	{LABEL} produced an empty result	{LABEL} vytvořilo prázdný výsledek
 @msg	{_1} MB of document, at most {_2} MB	{_1} MB dokumentu, nejvýše {_2} MB
 @msg	{_1} MB of images, at most {_2} MB	{_1} MB obrázků, nejvýše {_2} MB
 @msg	{_1} bytes of RGBA data for a {width} × {height} image	{_1} bajtů dat RGBA pro obraz {width} × {height}
@@ -11023,22 +10942,17 @@ breakText	Glyphs	Glyfy
 @msg	{_1}: not a folder of its own	{_1}: nejde o jeho vlastní složku
 @msg	{_1}: not a plain file	{_1}: nejde o obyčejný soubor
 @msg	{_1}: {_2} and {_3} are in the way	{_1}: překáží {_2} a {_3}
-@msg	{code}: {0}	{code}: {0}
-@msg	{dest}: {e}	{dest}: {e}
-@msg	{dir}: {e}	{dir}: {e}
 @msg	{doc} has no folder	{doc} nemá složku
 @msg	{file} isn't linked	{file} není propojený
 @msg	{file} names more than one linked JavaScript file	{file} uvádí více než jeden propojený soubor JavaScript
 @msg	{folder} is not a package folder	{folder} není složka balíčku
 @msg	{folder}: more than {max} files and folders	{folder}: více než {max} souborů a složek
-@msg	{folder}: {e}	{folder}: {e}
 @msg	{g} is not a Live Paint group	{g} není skupina živé malby
 @msg	{id} is not a slice	{id} není řez
 @msg	{key} must be 0–{MAX_ADD_AROUND} pt	{key} musí být 0–{MAX_ADD_AROUND} pt
 @msg	{key} must be [x,y]	{key} musí být [x,y]
 @msg	{key} must be a percentage {min}..100	{key} musí být procento {min}..100
 @msg	{key} must be a positive number, not {n}	{key} musí být kladné číslo, ne {n}
-@msg	{key} must be a positive number, not {v}	{key} musí být kladné číslo, ne {v}
 @msg	{key} must be one of {_1}	{key} musí být jedna z hodnot {_1}
 @msg	{key} must be {_1}, got {s}	{key} musí být {_1}, zadáno {s}
 @msg	{key} must name a floating panel	{key} musí uvádět plovoucí panel
@@ -11051,9 +10965,7 @@ breakText	Glyphs	Glyfy
 @msg	{k} is too long (at most {MAX_TEXT} characters)	{k} je příliš dlouhé (nejvýše {MAX_TEXT} znaků)
 @msg	{k} must be > 0	{k} musí být > 0
 @msg	{k} must be a number (pt) or a length such as "210 mm"	{k} musí být číslo (pt) nebo délka jako "210 mm"
-@msg	{k} must be a number from {min} to {max}	{k} musí být číslo od {min} do {max}
 @msg	{k} must be a number or "auto"	{k} musí být číslo nebo "auto"
-@msg	{k} must be a string	{k} musí být řetězec
 @msg	{k} must be text	{k} musí být text
 @msg	{k} must be true or false	{k} musí být true nebo false
 @msg	{k} must be {{size?, position?}}	{k} musí být {{size?, position?}}
@@ -11067,10 +10979,8 @@ breakText	Glyphs	Glyfy
 @msg	{label} must be a number from 1 to 10000	{label} musí být číslo od 1 do 10000
 @msg	{name} `{s}`: {ids}	{name} `{s}`: {ids}
 @msg	{name} is built in and can't be deleted	{name} je vestavěné a nelze ho odstranit
-@msg	{name} must be a number	{name} musí být číslo
 @msg	{name}: CRC or size mismatch	{name}: nesouhlasí CRC nebo velikost
 @msg	{name}: only this Affinity file's embedded preview could be read; use File › Open to see it with its warning, or export SVG or PDF from Affinity before placing	{name}: z tohoto souboru Affinity šlo přečíst jen vložený náhled; pomocí Soubor › Otevřít ho zobrazíte s varováním, nebo před umístěním exportujte SVG či PDF z Affinity
-@msg	{name}: {e}	{name}: {e}
 @msg	{native}; its embedded preview can't be read either ({e})	{native}; jeho vložený náhled také nelze přečíst ({e})
 @msg	{path}: copy takes a DCS file only when its plates are inside it; relink to it where its plate files are	{path}: copy přijímá soubor DCS, jen když jsou jeho výtažky uvnitř něj; propojte ho znovu tam, kde jsou soubory jeho výtažků
 @msg	{path}: larger than {_1} MB	{path}: větší než {_1} MB

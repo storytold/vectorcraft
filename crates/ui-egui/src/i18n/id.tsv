@@ -350,7 +350,6 @@
 @msg	`{GRAPHICS}` face must be front or back	face `{GRAPHICS}` harus front atau back
 @msg	`{GRAPHICS}` face must be front, back or side	face `{GRAPHICS}` harus front, back, atau side
 @msg	`{GRAPHICS}` {key} must be a number from {lo} to {hi}	{key} `{GRAPHICS}` harus berupa angka dari {lo} sampai {hi}
-@msg	`{GRAPHICS}` must be an array	`{GRAPHICS}` harus berupa larik
 @msg	Graphics map onto the Plane, Extrude, Revolve and Inflate object types	Grafis dipetakan ke jenis objek Bidang, Ekstrusi, Revolusi, dan Gelembungkan
 @msg	Revolve maps graphics onto its side: map them onto the front	Revolusi memetakan grafis ke sisinya: petakan ke bagian depan
 @msg	Inflate maps graphics onto its front and back, not onto a side	Gelembungkan memetakan grafis ke bagian depan dan belakangnya, bukan ke sisi
@@ -448,7 +447,6 @@
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} parameters	sebuah tipe fungsi melampaui batas {MAX_FUNC_TYPE_VALUES} parameter
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} results	sebuah tipe fungsi melampaui batas {MAX_FUNC_TYPE_VALUES} hasil
 @msg	parameter `{k}`: {what}	parameter `{k}`: {what}
-@msg	parameter `{name}`: {what}	parameter `{name}`: {what}
 @msg	plug-in parameters must be a JSON object	parameter plug-in harus berupa objek JSON
 @msg	the module must export its linear memory as `memory`	modul harus mengekspor memori liniernya sebagai `memory`
 @msg	the module must export `{name}` with the type {signature}	modul harus mengekspor `{name}` dengan tipe {signature}
@@ -719,7 +717,6 @@
 @msg	the window's {what} ({points} points × {scale} DPI) cannot size a screenshot	{what} jendela ({points} poin × {scale} DPI) tidak dapat menentukan ukuran tangkapan layar
 @msg	{label} must be a number	{label} harus berupa angka
 @msg	{label} must be a number of at least 0.1	{label} harus berupa angka setidaknya 0.1
-@msg	{label} must be a number from {min} to {max}	{label} harus berupa angka dari {min} sampai {max}
 @msg	{label} must be a whole number from {min} to {max}	{label} harus berupa bilangan bulat dari {min} sampai {max}
 @msg	features lists at most {max} tags	features mencantumkan paling banyak {max} tag
 @msg	unknown OpenType feature `{t}`	fitur OpenType tidak dikenal `{t}`
@@ -5979,7 +5976,6 @@ imageTrace	Outline	Kontur
 @msg	`{key}` must be a whole number	`{key}` harus berupa bilangan bulat
 @msg	`{key}` must be a whole number between {min} and {max} (got {x})	`{key}` harus berupa bilangan bulat antara {min} dan {max} (diperoleh {x})
 @msg	`{key}` must be between {min} and {max} (got {x})	`{key}` harus di antara {min} dan {max} (diperoleh {x})
-@msg	`{key}` must be one of {_1}	`{key}` harus salah satu dari {_1}
 @msg	`{path}` must be one of {_1}, not {got}	`{path}` harus salah satu dari {_1}, bukan {got}
 @msg	`{key}` must be true or false	`{key}` harus true atau false
 @msg	`{k}` must be [x, y]	`{k}` harus [x, y]
@@ -5989,7 +5985,6 @@ imageTrace	Outline	Kontur
 @msg	`{name}` is no recovery entry name	`{name}` bukan nama entri pemulihan
 @msg	`{name}` isn't a colour swatch	`{name}` bukan sampel warna
 @msg	`{path}` must be a bool or an object of bools	`{path}` harus berupa bool atau objek bool
-@msg	`{s}` is not a colour (#rrggbb or a preset name)	`{s}` bukan warna (#rrggbb atau nama preset)
 @msg	`{tool}` isn't a Liquify tool	`{tool}` bukan alat Liquify
 @msg	`{tool}` isn't a freehand tool	`{tool}` bukan alat gambar bebas
 @msg	`{to}` is not an available name	`{to}` bukan nama yang tersedia
@@ -6134,7 +6129,6 @@ imageTrace	Outline	Kontur
 @msg	no app to open files here	tidak ada aplikasi untuk membuka file di sini
 @msg	no artboard	tidak ada artboard
 @msg	no artboard {i} (0-based; the document has {_1})	tidak ada artboard {i} (berbasis 0; dokumen memiliki {_1})
-@msg	no artboard {i} (0-based; the document has {count})	tidak ada artboard {i} (berbasis 0; dokumen memiliki {count})
 @msg	no artboards named	tidak ada artboard bernama
 @msg	no artwork	tidak ada karya seni
 @msg	no blend options	tidak ada opsi blend
@@ -6166,7 +6160,6 @@ imageTrace	Outline	Kontur
 @msg	no free recovery area	tidak ada area pemulihan yang kosong
 @msg	no gradient stop or freeform point is selected	tidak ada perhentian gradien atau titik bentuk bebas yang dipilih
 @msg	no graphic style `{name}`	tidak ada gaya grafis `{name}`
-@msg	no graphic style `{n}`	tidak ada gaya grafis `{n}`
 @msg	no interaction in progress	tidak ada interaksi yang berlangsung
 @msg	no key object	tidak ada objek kunci
 @msg	Align to Key Object isn't available with the Artboard tool	Ratakan ke objek kunci tidak tersedia dengan alat artboard
@@ -6176,12 +6169,10 @@ imageTrace	Outline	Kontur
 @msg	no pattern `{name}`	tidak ada pola `{name}`
 @msg	no perspective grid preset named `{name}`	tidak ada preset kisi perspektif bernama `{name}`
 @msg	no plug-in {0} is installed	tidak ada plug-in {0} yang terpasang
-@msg	no plug-in {id} is installed	tidak ada plug-in {id} yang terpasang
 @msg	no point {i} (the gradient has {_1})	tidak ada titik {i} (gradien memiliki {_1})
 @msg	no preset editor	tidak ada editor preset
 @msg	no previous transform	tidak ada transformasi sebelumnya
 @msg	no print preset named `{base}`	tidak ada preset cetak bernama `{base}`
-@msg	no print preset named `{name}`	tidak ada preset cetak bernama `{name}`
 @msg	no print service	tidak ada layanan cetak
 @msg	no revert command	tidak ada perintah pengembalian
 @msg	no saved PDF preset named `{name}` (built-in presets are read-only: start a new one from them)	tidak ada preset PDF tersimpan bernama `{name}` (preset bawaan bersifat hanya-baca: buat yang baru dari preset tersebut)
@@ -6299,7 +6290,6 @@ imageTrace	Outline	Kontur
 @msg	objects can't be nested more than 32 deep	objek tidak dapat bersarang lebih dari 32 tingkat
 @msg	the SVG's elements are nested more than {0} deep	elemen SVG bersarang lebih dari {0} tingkat
 @msg	scale must be a number from {_1} to {_2}, not {_3}	scale harus berupa angka dari {_1} sampai {_2}, bukan {_3}
-@msg	scale must be a number from {_1} to {_2}, not {s}	scale harus berupa angka dari {_1} sampai {_2}, bukan {s}
 @msg	select (or target) objects whose appearance isn't basic	pilih (atau jadikan target) objek yang penampilannya bukan dasar
 @msg	select a Live Paint group	pilih grup Live Paint
 @msg	select a blend	pilih blend
@@ -6442,7 +6432,6 @@ imageTrace	Outline	Kontur
 @msg	unknown preset `{name}` (see webExport.presets.list)	preset `{name}` tidak dikenal (lihat webExport.presets.list)
 @msg	unknown side `{other}` (left|right|top|bottom)	sisi `{other}` tidak dikenal (left|right|top|bottom)
 @msg	unknown tool `{tool}`	alat `{tool}` tidak dikenal
-@msg	unknown tool `{t}`	alat `{t}` tidak dikenal
 @msg	unknown tool or command `{key}`	alat atau perintah `{key}` tidak dikenal
 @msg	unknown workspace (one of {_1})	ruang kerja tidak dikenal (salah satu dari {_1})
 @msg	unsupported: {0}	tidak didukung: {0}
@@ -6450,7 +6439,6 @@ imageTrace	Outline	Kontur
 @msg	width and height are at least 1 pixel	lebar dan tinggi minimal 1 piksel
 @msg	workspace name can't be empty	nama ruang kerja tidak boleh kosong
 @msg	{C}: no effect at index {from}	{C}: tidak ada efek pada indeks {from}
-@msg	{_1} failed: {e}	{_1} gagal: {e}
 @msg	{_1} files can be opened but not written (see document.formats)	berkas {_1} dapat dibuka tetapi tidak dapat ditulis (lihat document.formats)
 @msg	{_1} files are written by file.saveAsTemplate	berkas {_1} ditulis oleh file.saveAsTemplate
 @msg	{_1} font families available	{_1} keluarga font tersedia
@@ -6471,14 +6459,12 @@ imageTrace	Outline	Kontur
 @msg	{path} can't be found: relink it first	{path} tidak dapat ditemukan: tautkan ulang dulu
 @msg	{path}: no file system here (pass dataBase64 to open; omit the path to get dataBase64)	{path}: tidak ada sistem berkas di sini (berikan dataBase64 untuk membuka; hilangkan jalurnya untuk mendapatkan dataBase64)
 @msg	{path}: not a file	{path}: bukan berkas
-@msg	{path}: {e}	{path}: {e}
 @msg	{status} ({e})	{status} ({e})
 @msg	Couldn't place {name}: {e}	Tidak dapat menempatkan {name}: {e}
 @msg	Couldn't paste from the clipboard: {e}	Tidak dapat menempel dari papan klip: {e}
 @msg	Couldn't paste: the document it was pasted in was closed	Tidak dapat menempel: dokumen tempatnya ditempel sudah ditutup
 @msg	Saved {path} with {_1} note(s): {first}	{path} disimpan dengan {_1} catatan: {first}
 @msg	Exported {what} with {_1} note(s): {first}	{what} diekspor dengan {_1} catatan: {first}
-@msg	Exported {what}	{what} diekspor
 @msg	Saved {n} files beside {path}	{n} berkas disimpan di sebelah {path}
 @msg	Saving	Menyimpan
 @msg	Saving {_1}	Menyimpan {_1}
@@ -8390,7 +8376,6 @@ anchor	Points:	Titik:
 @msg	`t` must be from 0 to 1	`t` harus antara 0 dan 1
 @msg	`segment` must be "straight" or "curved"	`segment` harus "straight" atau "curved"
 @msg	`mode` must be "free", "keepAngles" or "symmetric"	`mode` harus "free", "keepAngles" atau "symmetric"
-@msg	`{key}` must be [x, y]	`{key}` harus [x, y]
 
 # Unit Converter add-on (Object › Plug-ins › Unit Converter): its panel.
 	Unit Converter	Pengonversi Satuan
@@ -9288,7 +9273,6 @@ liquify-list-end	{0}, {1}	{0}, dan {1}
 @msg	color book version {version} isn't supported (only 1)	versi buku warna {version} tidak didukung (hanya 1)
 @msg	color books in color space {other} aren't supported (only RGB, CMYK and Lab)	buku warna dalam ruang warna {other} tidak didukung (hanya RGB, CMYK, dan Lab)
 @msg	file name too long to zip: {_1}	nama file terlalu panjang untuk zip: {_1}
-@msg	file name too long to zip: {name}	nama file terlalu panjang untuk zip: {name}
 @msg	freeform line {i}: {e}	garis bentuk bebas {i}: {e}
 @msg	freeform point {i}: {e}	titik bentuk bebas {i}: {e}
 @msg	give `{key}` or `{other}`, not both	berikan `{key}` atau `{other}`, bukan keduanya
@@ -9379,14 +9363,12 @@ variable-list-two	{0}, {1}	{0} dan {1}
 variable-list-middle	{0}, {1}	{0}, {1}
 variable-list-end	{0}, {1}	{0}, dan {1}
 @msg	`{name}`: Minimum must not exceed Desired, nor Desired Maximum	`{name}`: Minimum tidak boleh melebihi Diinginkan, dan Diinginkan tidak boleh melebihi Maksimum
-@msg	side is left or right, not `{v}`	side berupa left atau right, bukan `{v}`
 @msg	order is a whole number from 0 to {others}, not `{v}`	order berupa bilangan bulat dari 0 sampai {others}, bukan `{v}`
 @msg	toolbar (a toolbar's name) must be a string	toolbar (nama bilah alat) harus berupa string
 @msg	no toolbar named `{name}`	tidak ada bilah alat bernama `{name}`
 @msg	toolbar name can't be empty	nama bilah alat tidak boleh kosong
 @msg	a toolbar name has at most {MAX_NAME} characters	nama bilah alat paling banyak {MAX_NAME} karakter
 @msg	there is already a toolbar named `{name}`	sudah ada bilah alat bernama `{name}`
-@msg	there is already a toolbar named `{to}`	sudah ada bilah alat bernama `{to}`
 @msg	a workspace keeps at most {MAX} toolbars	ruang kerja menyimpan paling banyak {MAX} bilah alat
 @msg	name (a toolbar's name) must be a string	name (nama bilah alat) harus berupa string
 @msg	name (a toolbar's name) is required	name (nama bilah alat) wajib diisi

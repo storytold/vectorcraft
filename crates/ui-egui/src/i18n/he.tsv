@@ -239,7 +239,6 @@ swatch	[Registration]	[רישום (Registration)]
 @msg	`anchor` needs `id`, the path the point is on	`anchor` דורש את `id`, הנתיב שעליו נמצאת הנקודה
 @msg	`anchors` must be an array of [subpath, anchor] pairs	`anchors` חייב להיות מערך של זוגות [subpath, anchor]
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {k}	`anchors` חייב לציין אינדקסים של נקודות עוגן (0, 1, 2…), לא {k}
-@msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors` חייב לציין אינדקסים של נקודות עוגן (0, 1, 2…), לא {v}
 @msg	`angle` cannot be {angle}: ±90 and ±270 degrees have no shear	`angle` אינו יכול להיות {angle}: ל-±90 ול-±270 מעלות אין הטיה
 @msg	`angle` must be a number	`angle` חייב להיות מספר
 @msg	`angle` must be from -180 to 180 degrees	`angle` חייב להיות בין -180 ל-180 מעלות
@@ -247,7 +246,6 @@ swatch	[Registration]	[רישום (Registration)]
 @msg	`answer` for a script's file dialog must be one of: once, always, deny, stop	`answer` עבור תיבת דו-שיח לקבצים של סקריפט חייב להיות אחד מהבאים: once, always, deny, stop
 @msg	`answer` for the print question must be one of: print, cancel	`answer` עבור שאלת ההדפסה חייב להיות אחד מהבאים: print, cancel
 @msg	`answer` for this {_1} dialog must be one of: {_2}	`answer` עבור תיבת דו-שיח זו מסוג {_1} חייב להיות אחד מבין: {_2}
-@msg	`answer` for this {kind} dialog must be one of: {_1}	`answer` עבור תיבת דו-שיח זו מסוג {kind} חייב להיות אחד מבין: {_1}
 @msg	`answers[{i}]` {e}	`answers[{i}]` {e}
 @msg	`answers` has more than {MAX_ANSWERS} answers	ל-`answers` יש יותר מ-{MAX_ANSWERS} תשובות
 @msgplural	`answers` has {n} answer the script did not use|`answers` has {n} answers the script did not use	ב-`answers` יש {n} תשובה שהסקריפט לא השתמש בה|ב-`answers` יש {n} תשובות שהסקריפט לא השתמש בהן|ב-`answers` יש {n} תשובות שהסקריפט לא השתמש בהן
@@ -402,7 +400,6 @@ swatch	[Registration]	[רישום (Registration)]
 @msg	`fidelity` must be from {lo} to {hi} pt	`fidelity` חייב להיות מ-{lo} עד {hi} נק'
 @msg	`field` is not a string	`field` אינו מחרוזת
 @msg	`fields` holds {_1} items; at most {MAX_DIALOG_FIELDS}	`fields` מכיל {_1} פריטים; לכל היותר {MAX_DIALOG_FIELDS}
-@msg	`fields` holds {_1} items; at most {most}	`fields` מכיל {_1} פריטים; לכל היותר {most}
 @msg	`fields` is not a list	`fields` אינו רשימה
 @msg	`fields` takes the place of `field` and `value`	`fields` בא במקום `field` ו-`value`
 @msg	`file` must be a file plugin.list's failed names	`file` חייב להיות קובץ מתוך השמות שנכשלו ב-plugin.list
@@ -555,7 +552,6 @@ swatch	[Registration]	[רישום (Registration)]
 @msg	`match` must be distance or channels	`match` חייב להיות distance או channels
 @msg	`material` must be an object holding only `roughness` and `metallic`, each a number from 0 to 1	`material` חייב להיות אובייקט המכיל רק את `roughness` ואת `metallic`, כל אחד מספר מ-0 עד 1
 @msg	`max` must be 1 to {MAX_SUGGESTIONS}	`max` חייב להיות 1 עד {MAX_SUGGESTIONS}
-@msg	`max` must be 1 to {MAX_WORDS}	`max` חייב להיות 1 עד {MAX_WORDS}
 @msg	`maxFuel` must be a whole number from 1 to {_1}	`maxFuel` חייב להיות מספר שלם מ-1 עד {_1}
 @msg	`maxLength` must be 1-{MAX_TEXT}, and the default no longer	`maxLength` חייב להיות 1-{MAX_TEXT}, וברירת המחדל לא ארוכה יותר
 @msg	`message` has {chars} characters; at most {MAX_CHARS} are allowed	`message` מכיל {chars} תווים; מותרים לכל היותר {MAX_CHARS}
@@ -800,7 +796,6 @@ swatch	[Registration]	[רישום (Registration)]
 @msg	`values` names a kind twice	`values` מציין סוג פעמיים
 @msg	`variations` must list different style ids of job {job}	`variations` חייב לפרט מזהי סגנון שונים של משימה {job}
 @msg	`version` must be 0 or {_1}	`version` חייב להיות 0 או {_1}
-@msg	`version` must be 0 or {newest}	`version` חייב להיות 0 או {newest}
 @msg	`version`, `description` or `author` is too long	`version`, `description` או `author` ארוך מדי
 @msg	`view` is smallThumb, mediumThumb, largeThumb, smallList or largeList	`view` הוא smallThumb, mediumThumb, largeThumb, smallList או largeList
 @msg	`view` must be one of {_1}	`view` חייב להיות אחד מבין {_1}
@@ -851,7 +846,6 @@ swatch	[Registration]	[רישום (Registration)]
 @msg	`{_1}`: U+{_2} is a control character or past U+FFFF	`{_1}`: U+{_2} הוא תו בקרה או מעבר ל-U+FFFF
 @msg	`{_1}`: {_2} is set in `{font}`, a composite font	`{_1}`: {_2} מוגדר ב-`{font}`, שהוא גופן מורכב
 @msg	`{_1}`: {msg}	`{_1}`: {msg}
-@msg	`{action}` is no save command	`{action}` אינו פקודת שמירה
 @msg	`{area}` is no recovery area name	`{area}` אינו שם אזור שחזור
 @msg	`{base}` is larger than {_1} MB	`{base}` גדול מ-{_1} MB
 @msg	`{base}` is not in the DCS file's folder	`{base}` אינו בתיקייה של קובץ ה-DCS
@@ -883,7 +877,6 @@ swatch	[Registration]	[רישום (Registration)]
 @msg	`{GRAPHICS}` takes at most {MAX_GRAPHICS} graphics	`{GRAPHICS}` מקבל לכל היותר {MAX_GRAPHICS} פריטי גרפיקה
 @msg	`{GRAPHICS}` {key} must be a number from {lo} to {hi}	{key} בתוך `{GRAPHICS}` חייב להיות מספר מ-{lo} עד {hi}
 @msg	`{GROUP_ACTION}` must be "save", "new" or "delete", not {action}	`{GROUP_ACTION}` חייב להיות "save", "new" או "delete", לא {action}
-@msg	`{GROUP_STORAGE}` must be true or false	`{GROUP_STORAGE}` חייב להיות true או false
 @msg	`{id}` has no envelope dialog	ל-`{id}` אין תיבת דו-שיח של מעטפת
 @msg	`{id}` is a tool: toolbar.addTool adds tools	`{id}` הוא כלי: toolbar.addTool מוסיף כלים
 @msg	`{id}` is finished (see learn.resetProgress)	`{id}` הושלם (ראו learn.resetProgress)
@@ -932,7 +925,6 @@ swatch	[Registration]	[רישום (Registration)]
 @msg	`{key}` must be a #rrggbb colour	`{key}` חייב להיות צבע בתבנית #rrggbb
 @msg	`{key}` must be a color or {_1}	`{key}` חייב להיות צבע או {_1}
 @msg	`{KEY}` must be a list	`{KEY}` חייב להיות רשימה
-@msg	`{key}` must be a list	`{key}` חייב להיות רשימה
 @msg	`{key}` must be a list of artboard indices	`{key}` חייב להיות רשימה של אינדקסי משטחי יצירה
 @msg	`{key}` must be a list of words	`{key}` חייב להיות רשימה של מילים
 @msg	`{key}` must be a list, not {v}	`{key}` חייב להיות רשימה, לא {v}
@@ -942,7 +934,6 @@ swatch	[Registration]	[רישום (Registration)]
 @msg	`{key}` must be a number from 0 to 1	`{key}` חייב להיות מספר מ-0 עד 1
 @msg	`{key}` must be a number from 1 to 10, not {v}	`{key}` חייב להיות מספר מ-1 עד 10, לא {v}
 @msg	`{key}` must be a number from {_1} to {_2}	`{key}` חייב להיות מספר מ-{_1} עד {_2}
-@msg	`{key}` must be a number from {lo} to {hi}	`{key}` חייב להיות מספר מ-{lo} עד {hi}
 @msg	`{key}` must be a number not below 0	`{key}` חייב להיות מספר שאינו קטן מ-0
 @msg	`{key}` must be a number or null, not {v}	`{key}` חייב להיות מספר או null, לא {v}
 @msg	`{key}` must be a number {_1}..{_2}	`{key}` חייב להיות מספר {_1}..{_2}
@@ -952,14 +943,11 @@ swatch	[Registration]	[רישום (Registration)]
 @msg	`{key}` must be a string	`{key}` חייב להיות מחרוזת
 @msg	`{key}` must be a whole number	`{key}` חייב להיות מספר שלם
 @msg	`{key}` must be a whole number between {min} and {max} (got {n})	`{key}` חייב להיות מספר שלם בין {min} ל-{max} (התקבל {n})
-@msg	`{key}` must be a whole number between {min} and {max} (got {x})	`{key}` חייב להיות מספר שלם בין {min} ל-{max} (התקבל {x})
 @msg	`{key}` must be a whole number from 1 to {MAX_CELLS}	`{key}` חייב להיות מספר שלם מ-1 עד {MAX_CELLS}
 @msg	`{key}` must be a whole number of 0 or more	`{key}` חייב להיות מספר שלם של 0 ומעלה
 @msg	`{key}` must be a whole number of at least 0, not {n}	`{key}` חייב להיות מספר שלם של לפחות 0, לא {n}
-@msg	`{key}` must be a whole number of at least 0, not {v}	`{key}` חייב להיות מספר שלם של לפחות 0, לא {v}
 @msg	`{key}` must be a whole number of pixels from {lo} to {hi}	`{key}` חייב להיות מספר שלם של פיקסלים מ-{lo} עד {hi}
 @msg	`{key}` must be an appearance item index (paint order) or null	`{key}` חייב להיות אינדקס של פריט מראה (סדר צביעה) או null
-@msg	`{key}` must be an array	`{key}` חייב להיות מערך
 @msg	`{key}` must be an array of asset ids (see assets.list)	`{key}` חייב להיות מערך של מזהי נכסים (ראו assets.list)
 @msg	`{key}` must be an array of at most {MAX_ITEMS} entries	`{key}` חייב להיות מערך של לכל היותר {MAX_ITEMS} רשומות
 @msg	`{key}` must be an array of these names: {_1}	`{key}` חייב להיות מערך של שמות אלה: {_1}
@@ -970,22 +958,17 @@ swatch	[Registration]	[רישום (Registration)]
 @msg	`{key}` must be from 0 to 100	`{key}` חייב להיות מ-0 עד 100
 @msg	`{key}` must be from 0 to 180 degrees, not {a}	`{key}` חייב להיות מ-0 עד 180 מעלות, לא {a}
 @msg	`{key}` must be from 0 to {MAX_DISTANCE} pt	`{key}` חייב להיות מ-0 עד {MAX_DISTANCE} נק'
-@msg	`{key}` must be from 0 to {max} pt	`{key}` חייב להיות מ-0 עד {max} נק'
 @msg	`{key}` must be from 0 to {max}, not {n}	`{key}` חייב להיות מ-0 עד {max}, לא {n}
 @msg	`{key}` must be from 0.01 to 1000 pt	`{key}` חייב להיות מ-0.01 עד 1000 נק'
 @msg	`{key}` must be from {_1} to {_2}	`{key}` חייב להיות מ-{_1} עד {_2}
-@msg	`{key}` must be from {_1} to {shift_max}	`{key}` חייב להיות מ-{_1} עד {shift_max}
-@msg	`{key}` must be from {lo} to {hi}	`{key}` חייב להיות מ-{lo} עד {hi}
 @msg	`{key}` must be from {lo} to {hi} pt	`{key}` חייב להיות מ-{lo} עד {hi} נק'
 @msg	`{key}` must be from {lo} to {hi}, not {v}	`{key}` חייב להיות בין {lo} ל-{hi}, לא {v}
 @msg	`{key}` must be of the type its default {d} has	`{key}` חייב להיות מאותו סוג כמו ערך ברירת המחדל שלו {d}
 @msg	`{key}` must be one of "{_1}"	`{key}` חייב להיות אחד מבין "{_1}"
 @msg	`{key}` must be one of auto, always, never	`{key}` חייב להיות אחד מבין auto, always או never
 @msg	`{key}` must be one of miter, round, bevel	`{key}` חייב להיות אחד מבין miter, round או bevel
-@msg	`{key}` must be one of {_1}	`{key}` חייב להיות אחד מבין {_1}
 @msg	`{key}` must be one word of at most {_1} characters	`{key}` חייב להיות מילה אחת באורך של לכל היותר {_1} תווים
 @msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` חייב להיות שישה מספרים סופיים בטווח ±{MAX_COORD} שאינם משטחים את האובייקט
-@msg	`{key}` must be true or false	`{key}` חייב להיות true או false
 @msg	`{key}` must be {_1} or {_2}	`{key}` חייב להיות {_1} או {_2}
 @msg	`{key}` must contain whole numbers	`{key}` חייב להכיל מספרים שלמים
 @msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` חייב להכיל 1 עד {max} רשומות (מכיל {n})
@@ -1007,25 +990,16 @@ swatch	[Registration]	[רישום (Registration)]
 @msg	`{k}` is true or false	`{k}` הוא true או false
 @msg	`{k}` isn't an export setting: {_1}	`{k}` אינו הגדרת ייצוא: {_1}
 @msg	`{k}` isn't an export setting: {_1}, openLocation	`{k}` אינו הגדרת ייצוא: {_1}, openLocation
-@msg	`{k}` must be [x, y]	`{k}` חייב להיות [x, y]
 @msg	`{k}` must be a byte offset	`{k}` חייב להיות היסט בתים
-@msg	`{k}` must be a number	`{k}` חייב להיות מספר
 @msg	`{k}` must be a number of points	`{k}` חייב להיות מספר של נקודות
-@msg	`{k}` must be a string	`{k}` חייב להיות מחרוזת
-@msg	`{k}` must be a whole number	`{k}` חייב להיות מספר שלם
 @msg	`{k}` must be at most {max_length} characters	`{k}` חייב להכיל לכל היותר {max_length} תווים
 @msg	`{k}` must be from {lo} to {hi} for {key}	`{k}` חייב להיות בין {lo} ל-{hi} עבור {key}
-@msg	`{k}` must be from {min} to {max}	`{k}` חייב להיות בין {min} ל-{max}
-@msg	`{k}` must be one of {_1}	`{k}` חייב להיות אחד מבין {_1}
-@msg	`{k}` must be true or false	`{k}` חייב להיות true או false
 @msg	`{k}` must be {what}	`{k}` חייב להיות {what}
 @msg	`{k}` must be {what}, not {v}	`{k}` חייב להיות {what}, לא {v}
 @msg	`{l}` isn't a global or spot colour	`{l}` אינו צבע גלובלי או צבע ספוט
 @msg	`{MAP_ART}` entries take surface, symbol, x, y, scaleX, scaleY and rotation, not `{k}`	רשומות `{MAP_ART}` מקבלות surface, symbol, x, y, scaleX, scaleY ו-rotation, לא `{k}`
 @msg	`{MAP_ART}` maps surface {_1} more than once	`{MAP_ART}` ממפה את המשטח {_1} יותר מפעם אחת
-@msg	`{MAP_ART}` must be an array	`{MAP_ART}` חייב להיות מערך
 @msg	`{MAP_ART}` takes at most {MAX_MAPS} maps	`{MAP_ART}` מקבל לכל היותר {MAX_MAPS} מיפויים
-@msg	`{MAP_ART}` {key} must be a number from {lo} to {hi}	`{MAP_ART}` {key} חייב להיות מספר בין {lo} ל-{hi}
 @msg	`{min_key}` is greater than `{max_key}`	`{min_key}` גדול מ-`{max_key}`
 @msg	`{m}` isn't a bitmap: use clipboard.importSvg, importPdf or importText	`{m}` אינו מפת סיביות: יש להשתמש ב-clipboard.importSvg, importPdf או importText
 @msg	`{name}` already carries the {_1} role	ל-`{name}` כבר יש התפקיד {_1}
@@ -1038,7 +1012,6 @@ swatch	[Registration]	[רישום (Registration)]
 @msg	`{name}` can't name a folder	`{name}` אינו יכול לשמש כשם תיקייה
 @msg	`{name}` has no `params`	ל-`{name}` אין `params`
 @msg	`{name}` has no art (only scatter, art and pattern brushes do)	ל-`{name}` אין גרפיקה (רק למברשות פיזור, מברשות אמנותיות ומברשות דוגמת מילוי יש)
-@msg	`{name}` has no art to place	ל-`{name}` אין גרפיקה למיקום
 @msg	`{name}` has no options	ל-`{name}` אין אפשרויות
 @msg	`{name}` has no text to place	ל-`{name}` אין טקסט למיקום
 @msg	`{name}` in the Word document is not UTF-8 or UTF-16 text	`{name}` במסמך ה-Word אינו טקסט UTF-8 או UTF-16
@@ -1062,7 +1035,6 @@ swatch	[Registration]	[רישום (Registration)]
 @msg	`{name}` isn't a colour swatch	`{name}` אינה דוגמית צבע
 @msg	`{name}` isn't a global or spot color	`{name}` אינו צבע גלובלי או צבע ספוט
 @msg	`{name}` takes a paint of its own kind (colour, gradient or pattern)	`{name}` מקבל צביעה מסוגו שלו (צבע, מעבר צבע או דוגמת מילוי)
-@msg	`{name}`: a character set keeps at most {CUSTOM_CHARS_MAX} characters	`{name}`: ערכת תווים שומרת לכל היותר {CUSTOM_CHARS_MAX} תווים
 @msg	`{name}`: a composite font keeps at most {CUSTOM_SETS_MAX} character sets	`{name}`: גופן מורכב שומר לכל היותר {CUSTOM_SETS_MAX} ערכות תווים
 @msg	`{name}`: custom must be a list of character sets	`{name}`: custom חייב להיות רשימה של ערכות תווים
 @msg	`{name}`: from must be text	`{name}`: from חייב להיות טקסט
@@ -1072,7 +1044,6 @@ swatch	[Registration]	[רישום (Registration)]
 @msg	`{name}`: inseparable: at most {KINSOKU_CATEGORY_MAX} characters in all	`{name}`: inseparable: לכל היותר {KINSOKU_CATEGORY_MAX} תווים בסך הכול
 @msg	`{name}`: Minimum must not exceed Desired, nor Desired Maximum	`{name}`: הערך המזערי אינו יכול לעלות על הרצוי, והרצוי אינו יכול לעלות על המרבי
 @msg	`{name}`: parts must be an object	`{name}`: parts חייב להיות אובייקט
-@msg	`{name}`: U+{code} is a control character or past U+FFFF	`{name}`: U+{code} הוא תו בקרה או שהוא מעבר ל-U+FFFF
 @msg	`{name}`: U+{code} is listed twice	`{name}`: U+{code} מופיע פעמיים ברשימה
 @msg	`{name}`: unknown class `{k}`; the classes are kanji, kana, punctuation, symbols, roman and numerals	`{name}`: מחלקה לא ידועה `{k}`; המחלקות הן kanji, kana, punctuation, symbols, roman ו-numerals
 @msg	`{name}`: unknown key `{k}` in {_1}	`{name}`: מפתח לא ידוע `{k}` בתוך {_1}
@@ -1086,8 +1057,6 @@ swatch	[Registration]	[רישום (Registration)]
 @msg	`{name}`: {k}: only kana, roman and numerals can be scaled	`{name}`: {k}: רק את kana, roman ו-numerals ניתן לשנות בקנה מידה
 @msg	`{name}`: {k}: scale must be {_1} to {_2}%	`{name}`: {k}: scale חייב להיות בין {_1} ל-{_2}%
 @msg	`{name}`: {k}: size must be {_1} to {_2}%	`{name}`: {k}: size חייב להיות בין {_1} ל-{_2}%
-@msg	`{name}`: {msg}	`{name}`: {msg}
-@msg	`{n}` can't be deleted	לא ניתן למחוק את `{n}`
 @msg	`{n}` can't be merged	לא ניתן למזג את `{n}`
 @msg	`{n}` can't be moved	לא ניתן להזיז את `{n}`
 @msg	`{n}` is a built-in preset: only saved presets are exported	`{n}` היא הגדרה קבועה מראש מובנית: רק הגדרות קבועות מראש שמורות מיוצאות
@@ -1101,16 +1070,13 @@ swatch	[Registration]	[רישום (Registration)]
 @msg	`{path}` is nested too deeply	`{path}` מקונן לעומק רב מדי
 @msg	`{path}` must be a bool or an object of bools	`{path}` חייב להיות ערך בוליאני או אובייקט של ערכים בוליאניים
 @msg	`{path}` must be one of {_1}, not {got}	`{path}` חייב להיות אחד מבין {_1}, לא {got}
-@msg	`{path}` must be {expected}, not {got}	`{path}` חייב להיות {expected}, לא {got}
 @msg	`{pid}` does not make vector art	`{pid}` אינו יוצר גרפיקה וקטורית
 @msg	`{pid}` does not take an image	`{pid}` אינו מקבל תמונה
 @msg	`{pid}` takes no prompt	`{pid}` אינו מקבל הנחיה
 @msg	`{pid}` takes no prompt and makes vector art only	`{pid}` אינו מקבל הנחיה ויוצר גרפיקה וקטורית בלבד
 @msg	`{raw}` can't name a character set (1 to {COMPOSITE_NAME_MAX} characters, no control characters)	`{raw}` אינו יכול לשמש כשם של ערכת תווים (1 עד {COMPOSITE_NAME_MAX} תווים, ללא תווי בקרה)
 @msg	`{raw}` can't name a composite font (1 to {COMPOSITE_NAME_MAX} characters, no control characters)	`{raw}` אינו יכול לשמש כשם של גופן מורכב (1 עד {COMPOSITE_NAME_MAX} תווים, ללא תווי בקרה)
-@msg	`{raw}` can't name a Kinsoku set (1 to {KINSOKU_NAME_MAX} characters, no control characters, not None, Hard or Soft)	`{raw}` אינו יכול לשמש כשם של ערכת Kinsoku (1 עד {KINSOKU_NAME_MAX} תווים, ללא תווי בקרה, לא None, Hard או Soft)
 @msg	`{swatch}` needs a global or spot base swatch `{base}`	`{swatch}` דורש דוגמית בסיס גלובלית או דוגמית ספוט `{base}`
-@msg	`{s}` is not a colour (#rrggbb or a preset name)	`{s}` אינו צבע (#rrggbb או שם מוגדר מראש)
 @msg	`{s}`: the step's references copy in more than {_1} MB of values	`{s}`: ההפניות של הצעד מעתיקות יותר מ-{_1} MB של ערכים
 @msg	`{tag}` is not an axis tag: a tag is four characters, such as "wght"	`{tag}` אינו תג ציר: תג מורכב מארבעה תווים, כגון "wght"
 @msg	`{tag}` is not an OpenType feature the panel sets	`{tag}` אינו מאפיין OpenType שהחלונית מגדירה
@@ -1121,7 +1087,6 @@ swatch	[Registration]	[רישום (Registration)]
 @msg	`{to}` is empty or already used	`{to}` ריק או שכבר נמצא בשימוש
 @msg	`{to}` is not an available name	`{to}` אינו שם זמין
 @msg	`{u}` is no Unicode character	`{u}` אינו תו Unicode
-@msg	`{var_key}` must be from {_1} to {most}	`{var_key}` חייב להיות בין {_1} ל-{most}
 @msg	`{what}` closes nothing	`{what}` אינו סוגר דבר
 @msg	`{what}` closes something it didn't open	`{what}` סוגר דבר שלא פתח
 @msg	`{what}` is longer than {MAX_TEXT} bytes	`{what}` ארוך מ-{MAX_TEXT} בתים
@@ -1379,14 +1344,11 @@ swatch	[Registration]	[רישום (Registration)]
 @msg	a preference's key must have a length of 1 to {MAX_KEY_UNITS} (UTF-16 code units, as `length` counts)	אורך המפתח של העדפה חייב להיות בין 1 ל-{MAX_KEY_UNITS} (יחידות קוד UTF-16, כפי ש-`length` סופר)
 @msg	a preference's text has at most {MAX_STRING_BYTES} bytes	הטקסט של העדפה מכיל לכל היותר {MAX_STRING_BYTES} בתים
 @msg	a preset named `{_1}` exists	הגדרה קבועה מראש בשם `{_1}` כבר קיימת
-@msg	a preset named `{name}` exists	הגדרה קבועה מראש בשם `{name}` כבר קיימת
-@msg	a preset named `{n}` exists	הגדרה קבועה מראש בשם `{n}` כבר קיימת
 @msg	A preset with this name already exists.	הגדרה קבועה מראש בשם זה כבר קיימת.
 @msg	A print job from an earlier script still waits for approval	עבודת הדפסה מסקריפט קודם עדיין ממתינה לאישור
 @msg	a print presets file with over {_1} presets	קובץ הגדרות קבועות מראש להדפסה עם יותר מ-{_1} הגדרות
 @msg	a process color can't colorize a grayscale image with transparency: use a spot color, black or white	צבע פרוצס אינו יכול לצבוע תמונת גווני אפור עם שקיפות: יש להשתמש בצבע ספוט, בשחור או בלבן
 @msg	a profile is already called {n}	פרופיל כבר נקרא {n}
-@msg	a profile is already called {to}	כבר קיים פרופיל בשם {to}
 @msg	A profile supports one Revolve effect. Edit the existing effect's options instead.	פרופיל תומך באפקט 'סיבוב סביב ציר' אחד. יש לערוך את אפשרויות האפקט הקיים במקום זאת.
 @msg	a property descriptor cannot have both a value or writable and a get or set	מתאר מאפיין אינו יכול להכיל גם value או writable וגם get או set
 @msg	a property descriptor must be an object	מתאר מאפיין חייב להיות אובייקט
@@ -1459,9 +1421,7 @@ swatch	[Registration]	[רישום (Registration)]
 @msg	a style name must not be empty	שם סגנון אינו יכול להיות ריק
 @msg	a style name must not hold control characters	שם סגנון אינו יכול להכיל תווי בקרה
 @msg	a style named `{name}` already exists	סגנון בשם `{name}` כבר קיים
-@msg	a style named `{to}` already exists	סגנון בשם `{to}` כבר קיים
 @msg	a style named {name} already exists	סגנון בשם {name} כבר קיים
-@msg	a style named {to} already exists	סגנון בשם {to} כבר קיים
 @msg	a swatch exchange block is too long	בלוק בקובץ חילופי דוגמיות ארוך מדי
 @msg	a swatch exchange name is too long	שם בקובץ חילופי דוגמיות ארוך מדי
 @msg	a swatch needs a colour, gradient or pattern	דוגמית צבע דורשת צבע, מעבר צבע או דוגמת מילוי
@@ -1487,7 +1447,6 @@ swatch	[Registration]	[רישום (Registration)]
 @msg	a variable library holds text variables, and the document has none	ספריית משתנים מכילה משתני טקסט, ולמסמך אין כאלה
 @msg	a variable of unknown kind can't be bound to objects	לא ניתן לקשור משתנה מסוג לא ידוע לאובייקטים
 @msg	a view named `{_1}` exists	תצוגה בשם `{_1}` כבר קיימת
-@msg	a view named `{name}` exists	תצוגה בשם `{name}` כבר קיימת
 @msg	a WebAssembly module's manifest leaves `runtime` out: "js" is for a JavaScript plug-in	המניפסט של מודול WebAssembly משמיט את `runtime`: "js" מיועד לתוסף JavaScript
 @msg	a word's `id` must be a type object's id	ה-`id` של מילה חייב להיות מזהה של אובייקט טקסט
 @msg	a word's `{k}` must be a whole number	ה-`{k}` של מילה חייב להיות מספר שלם
@@ -1759,11 +1718,9 @@ swatch	Amber	ענבר
 @msg	an image of {_1} MB, at most {_2} MB	תמונה בגודל {_1} MB, לכל היותר {_2} MB
 @msg	an image of {declared_w} × {declared_h} pixels is too large to draw	תמונה בגודל {declared_w} × {declared_h} פיקסלים גדולה מכדי להצטייר
 @msg	an image of {sw} × {sh} pixels is too large to resample	תמונה בגודל {sw} × {sh} פיקסלים גדולה מכדי לדגום אותה מחדש
-@msg	an image of {width} × {height} pixels is too large to draw	תמונה בגודל {width} × {height} פיקסלים גדולה מכדי להצטייר
 @msg	an image of {w} × {h} pixels is shown at reduced size	תמונה בגודל {w} × {h} פיקסלים מוצגת בגודל מוקטן
 @msg	an image of {w} × {h} pixels is too large to change	תמונה בגודל {w} × {h} פיקסלים גדולה מכדי להשתנות
 @msg	an image of {w} × {h} pixels is too large to convert (at most {_1} pixels)	תמונה בגודל {w} × {h} פיקסלים גדולה מכדי להמיר אותה (לכל היותר {_1} פיקסלים)
-@msg	an image of {w} × {h} pixels is too large to draw	תמונה בגודל {w} × {h} פיקסלים גדולה מכדי להצטייר
 @msg	an image that couldn't be read was left out	תמונה שלא ניתן היה לקרוא הושמטה
 @msg	an image VectorCraft can't read was left out	תמונה ש-VectorCraft אינה יכולה לקרוא הושמטה
 @msg	an image whose data is cut short was left out	תמונה שהנתונים שלה קטועים הושמטה
@@ -2139,7 +2096,6 @@ swatch	Aqua	אקווה (טורקיז בהיר)
 	Axis Angle	זווית ציר
 @msg	axis must be "horizontal", "vertical" or an angle in degrees {range}, not `{given}`	axis חייב להיות "horizontal", "vertical" או זווית במעלות {range}, לא `{given}`
 @msg	axis must be "vertical", "horizontal" or an angle in degrees, not `{given}`	axis חייב להיות "vertical", "horizontal" או זווית במעלות, לא `{given}`
-@msg	axis must be "vertical", "horizontal" or an angle in degrees, not `{v}`	הציר חייב להיות "vertical", "horizontal" או זווית במעלות, לא `{v}`
 	Axis side	צד ציר
 	Axis:	ציר:
 swatch	Azure	תכלת עז (Azure)
@@ -2167,7 +2123,6 @@ swatch	Azure	תכלת עז (Azure)
 @msg	bad arrowScale	ערך arrowScale שגוי
 @msg	bad base64	ערך Base64 שגוי
 @msg	bad color {c}	צבע שגוי {c}
-@msg	bad color {v}	צבע שגוי {v}
 @msg	bad colour	צבע שגוי
 @msg	bad colour `{hex}` (#rrggbb)	צבע שגוי `{hex}` (#rrggbb)
 @msg	bad colour in `colors`	צבע שגוי ב-`colors`
@@ -2486,13 +2441,11 @@ swatch	Brown	חום
 @msg	can't linearise the PDF: {why}	לא ניתן להפוך את ה-PDF לליניארי: {why}
 @msg	can't open `{_1}`: not a PDF	לא ניתן לפתוח את `{_1}`: אינו קובץ PDF
 @msg	can't open `{_1}`: {_2}	לא ניתן לפתוח את `{_1}`: {_2}
-@msg	can't open `{_1}`: {e}	לא ניתן לפתוח את `{_1}`: {e}
 @msg	can't open `{name}`: not a format VectorCraft reads (see document.formats)	לא ניתן לפתוח את `{name}`: אינו בפורמט ש-VectorCraft קוראת (ראו document.formats)
 	Can't open “{name}”.	לא ניתן לפתוח את “{name}”.
 @msg	can't open “{name}”: {e}	לא ניתן לפתוח את “{name}”: {e}
 @msg	can't parse shortcut `{c}`	לא ניתן לפענח את קיצור הדרך `{c}`
 @msg	can't parse shortcut `{s}` for `{k}`	לא ניתן לפענח את קיצור הדרך `{s}` עבור `{k}`
-@msg	can't parse shortcut `{text}`	לא ניתן לפענח את קיצור הדרך `{text}`
 @msg	can't place `{_1}`: {e}	לא ניתן למקם את `{_1}`: {e}
 @msg	can't place `{name}`: not a format VectorCraft reads (see document.formats)	לא ניתן למקם את `{name}`: אינו בפורמט ש-VectorCraft קוראת (ראו document.formats)
 	Can't print these settings: see the Summary	לא ניתן להדפיס הגדרות אלו: ראו סיכום
@@ -2525,7 +2478,6 @@ swatch	Brown	חום
 @msg	cannot align zip entries to {align} bytes	לא ניתן ליישר רשומות ZIP ל-{align} בתים
 @msg	cannot apply brush `{name}`: path has no stroke	לא ניתן להחיל את המברשת `{name}`: לנתיב אין קו מתאר
 @msg	cannot assign to property '{key}': {why}	לא ניתן להקצות ערך למאפיין '{key}': {why}
-@msg	cannot assign to property '{name}': {why}	לא ניתן להקצות ערך למאפיין '{name}': {why}
 @msg	Cannot change GroupItem {_1}: it is hidden or locked	לא ניתן לשנות את GroupItem {_1}: הוא מוסתר או נעול
 @msg	Cannot change guides on PathItem {_1}: guides are locked	לא ניתן לשנות קווים מנחים ב-PathItem {_1}: הקווים המנחים נעולים
 @msg	Cannot clip GroupItem {_1}: its topmost object {_2} is hidden or locked	לא ניתן לחתוך את GroupItem {_1}: האובייקט העליון שלו {_2} מוסתר או נעול
@@ -2539,7 +2491,6 @@ swatch	Brown	חום
 @msg	cannot define property '{name}' of a typed array	לא ניתן להגדיר את המאפיין '{name}' של typed array
 @msg	cannot delete a clipping path while its group or layer keeps other objects; release the clipping mask first: {list}	לא ניתן למחוק נתיב חיתוך כל עוד הקבוצה או השכבה שלו מכילות אובייקטים אחרים; יש לשחרר תחילה את מסכת החיתוך: {list}
 @msg	cannot delete hidden or locked objects: {_1}	לא ניתן למחוק אובייקטים מוסתרים או נעולים: {_1}
-@msg	cannot delete hidden or locked objects: {list}	לא ניתן למחוק אובייקטים מוסתרים או נעולים: {list}
 @msg	cannot delete hidden or locked paths: {list}	לא ניתן למחוק נתיבים מוסתרים או נעולים: {list}
 @msg	cannot delete hidden or locked symbol instances: {list}	לא ניתן למחוק מופעי סמל מוסתרים או נעולים: {list}
 @msg	cannot delete hidden or locked type: {list}	לא ניתן למחוק טקסט מוסתר או נעול: {list}
@@ -3252,7 +3203,6 @@ swatch	Copper	נחושת
 	Corners selected: {count}	פינות שנבחרו: {count}
 	Corners…	פינות…
 @msg	could not decode image: {0}	לא ניתן לפענח תמונה: {0}
-@msg	could not decode image: {_1}	לא ניתן לפענח תמונה: {_1}
 	Couldn't copy to the system clipboard: {e}	לא ניתן היה להעתיק ללוח של המערכת: {e}
 @msg	Couldn't copy to the system clipboard: {e}	לא ניתן היה להעתיק ללוח של המערכת: {e}
 	Couldn't get the list of Language packs: {error}	לא ניתן היה לקבל את רשימת חבילות השפה: {error}
@@ -3485,7 +3435,6 @@ swatch	Cyan Green	ציאן-ירוק
 @msg	data set `{name}` is declared twice	ערכת הנתונים `{name}` מוצהרת פעמיים
 @msg	data set `{name}` starts or ends with white space, which a variable library can't hold	ערכת הנתונים `{name}` מתחילה או מסתיימת ברווח לבן, שספריית משתנים אינה יכולה להכיל
 @msg	data set `{set}` holds a graph value for `{var}` longer than {MAX_GRAPH_CSV} bytes	ערכת הנתונים `{set}` מכילה ערך גרף עבור `{var}` שארוך מ-{MAX_GRAPH_CSV} בתים
-@msg	data set `{set}` holds a graph value for `{var}` with {_1}	ערכת הנתונים `{set}` מכילה ערך גרף עבור `{var}` עם {_1}
 @msg	data set `{set}` holds a value for `{_1}` that isn't {what}	ערכת הנתונים `{set}` מכילה ערך עבור `{_1}` שאינו {what}
 @msg	data set `{set}` holds a value for `{var}` that isn't a graph's `data` element	ערכת הנתונים `{set}` מכילה ערך עבור `{var}` שאינו רכיב `data` של גרף
 	Data Set Name	שם ערכת נתונים
@@ -3494,7 +3443,6 @@ swatch	Cyan Green	ציאן-ירוק
 @msg	data the program reads is damaged or cut short, or the program asks for a position in a file that has none	נתונים שהתוכנית קוראת פגומים או קטועים, או שהתוכנית מבקשת מיקום בקובץ שאין בו מיקום כזה
 @msg	dataBase64 is not base64	dataBase64 אינו Base64
 @msg	dataset `{name}` already exists	ערכת הנתונים `{name}` כבר קיימת
-@msg	dataset `{to}` already exists	ערכת הנתונים `{to}` כבר קיימת
 @msg	DataView must be called with new	יש לקרוא ל-DataView עם new
 @msg	DataView.prototype.{name} was called on a value that is not a DataView	DataView.prototype.{name} נקרא עבור ערך שאינו DataView
 	Data…	נתונים…
@@ -4041,9 +3989,7 @@ digits	Devanagari	דוונאגרי
 @msg	each of `words` takes id, start and end, not `{k}`	כל אחד מ-`words` מקבל id, start ו-end, לא `{k}`
 @msg	each of `{GRAPHICS}` must be an object	כל רכיב של `{GRAPHICS}` חייב להיות אובייקט
 @msg	each of `{GRAPHICS}` needs `symbol`, the name of a symbol	כל רכיב של `{GRAPHICS}` דורש `symbol`, שם של סמל
-@msg	each of `{MAP_ART}` must be an object	כל אחד מ-`{MAP_ART}` חייב להיות אובייקט
 @msg	each of `{MAP_ART}` needs `surface`, a whole number from 1 to {MAX_MAP_SURFACE}	כל אחד מ-`{MAP_ART}` צריך `surface`, מספר שלם מ-1 עד {MAX_MAP_SURFACE}
-@msg	each of `{MAP_ART}` needs `symbol`, the name of a symbol	כל אחד מ-`{MAP_ART}` צריך `symbol`, שם של סמל
 	Each page prints as one image, at the document's raster effects resolution.	כל עמוד מודפס כתמונה אחת, ברזולוציית אפקטי הרסטר של המסמך.
 @msg	each path chunk must contain 1 to 4096 points	כל מקטע נתיב חייב להכיל 1 עד 4096 נקודות
 @msg	each pick is {{at: [x, y]}} or {{rect: [x0, y0, x1, y1]}} (got {v})	כל בחירה היא {{at: [x, y]}} או {{rect: [x0, y0, x1, y1]}} (התקבל {v})
@@ -4430,7 +4376,6 @@ file-filter	Export presets	הגדרות ייצוא קבועות מראש
 	Exported {path}	הייצוא הושלם: {path}
 @msg	Exported {path}	יוצא {path}
 	Exported {what}	יוצא {what}
-@msg	Exported {what}	יוצא {what}
 @msg	Exported {what} with {_1} note(s): {first}	יוצא {what} עם {_1} הערות: {first}
 @msgplural	Exported {what} with {n} note: {first}|Exported {what} with {n} notes: {first}	יוצא {what} עם {n} הערה: {first}|יוצא {what} עם {n} הערות: {first}|יוצא {what} עם {n} הערות: {first}
 	Exported {what} with {} note(s): {first}	יוצא {what} עם {} הערות: {first}
@@ -4531,7 +4476,6 @@ arrowhead	Feather	נוצה
 	File Info…	מידע על הקובץ…
 	File Name and Date	שם קובץ ותאריך
 @msg	file name too long to zip: {_1}	שם הקובץ ארוך מדי לדחיסת ZIP: {_1}
-@msg	file name too long to zip: {name}	שם הקובץ ארוך מדי לדחיסת ZIP: {name}
 	File Name:	שם קובץ:
 	File or URL:	קובץ או כתובת URL:
 	File SHA-256: {hash}	SHA-256 של הקובץ: {hash}
@@ -4745,15 +4689,12 @@ file-filter	Flattener presets	הגדרות קבועות מראש למשטח שק
 	Folder Name:	שם תיקייה:
 @msg	folders `{f}`: none, rows, format, item or itemFormat	folders `{f}`: none, rows, format, item או itemFormat
 @msg	folders deeper than {MAX_BATCH_DEPTH} levels	תיקיות בעומק של יותר מ-{MAX_BATCH_DEPTH} רמות
-@msg	folders deeper than {MAX_DEPTH} levels	תיקיות בעומק של יותר מ-{MAX_DEPTH} רמות
 	Folders:	תיקיות:
 	Font	גופן
 	Font Details	פרטי גופן
 	Font Family	משפחת גופנים
 	Font Family & Style	משפחת גופנים וסגנון
 @msg	font family `{family}` is not available	משפחת הגופנים `{family}` אינה זמינה
-@msg	font family `{f}` is not available	משפחת הגופנים `{f}` אינה זמינה
-@msg	font family `{tf}` is not available	משפחת הגופנים `{tf}` אינה זמינה
 	Font Family, Style & Size	משפחת גופנים, סגנון וגודל
 	Font Family:	משפחת גופנים:
 	Font List	רשימת גופנים
@@ -5617,7 +5558,6 @@ effect	Horizontal	אופקי
 @msg	id {_1} is on a locked artboard	המזהה {_1} נמצא על משטח יצירה נעול
 @msg	id {_1} is part of a compound path or another object; give that object's id	המזהה {_1} הוא חלק מנתיב מורכב או מאובייקט אחר; יש לציין את המזהה של אותו אובייקט
 @msg	id {_1} {message}	המזהה {_1} {message}
-@msg	id {value} is a layer, not an object	המזהה {value} הוא שכבה, לא אובייקט
 @msg	id {value} is a layer, not an object; move layers with layer.move	המזהה {value} הוא שכבה, לא אובייקט; יש להזיז שכבות באמצעות layer.move
 @msg	id {value} is a ruler guide, not an object	המזהה {value} הוא קו עזר מסרגל, לא אובייקט
 	ID: {id}	מזהה: {id}
@@ -5888,7 +5828,6 @@ swatch	Indigo	אינדיגו
 @msg	Invalid measured point	נקודה מדודה לא תקינה
 @msg	invalid native panel set	ערכת חלוניות מקורית לא תקינה
 @msg	invalid object id {value}: expected a non-negative integer	מזהה אובייקט לא תקין {value}: נדרש מספר שלם אי-שלילי
-@msg	invalid object id {v}: expected a non-negative integer	מזהה אובייקט לא תקין {v}: נדרש מספר שלם אי-שלילי
 	Invalid panel layout; restored the default dock	פריסת הפאנלים אינה חוקית; אזור העגינה שוחזר לברירת המחדל
 @msg	Invalid panel layout; restored the default dock	פריסת חלוניות לא תקינה; שוחזר העיגון שבברירת המחדל
 @msg	invalid parameter name {k}	שם פרמטר לא תקין {k}
@@ -6542,7 +6481,6 @@ digits	Malayalam	מליאלאם
 @msg	manifest is not UTF-8	המניפסט אינו בקידוד UTF-8
 @msg	manifest is too long (limit {MAX_MANIFEST_BYTES} bytes)	המניפסט ארוך מדי (המגבלה היא {MAX_MANIFEST_BYTES} בתים)
 @msg	manifest is {_1} bytes (limit {MAX_MANIFEST_BYTES})	גודל המניפסט הוא {_1} בתים (המגבלה היא {MAX_MANIFEST_BYTES})
-@msg	manifest is {size} bytes (limit {MAX_MANIFEST_BYTES})	גודל המניפסט הוא {size} בתים (המגבלה: {MAX_MANIFEST_BYTES})
 	Manifest name: {name}	שם במניפסט: {name}
 @msg	manifest: {e}	מניפסט: {e}
 @msg	manifest: {e} at line {line} column {column}	מניפסט: {e} בשורה {line} עמודה {column}
@@ -6751,8 +6689,6 @@ liquify-kind	meshes	רשתות
 @msg	missing `value`	חסר `value`
 @msg	missing `word`	חסר `word`
 @msg	missing `{key}`	חסר `{key}`
-@msg	missing `{k}`	חסר `{k}`
-@msg	missing `{path}`	חסר `{path}`
 @msg	missing anchor	נקודת עוגן חסרה
 @msg	missing anchors	נקודות עוגן חסרות
 @msg	missing anchors [[subpath, anchor]…]	חסרות נקודות עוגן [[subpath, anchor]…]
@@ -7129,8 +7065,6 @@ liquify-kind	meshes	רשתות
 @msg	no artboard	אין משטח יצירה
 @msg	no artboard {_1}	אין משטח יצירה {_1}
 @msg	no artboard {artboard} (0-based; the document has {_1})	אין משטח יצירה {artboard} (מבוסס-0; למסמך יש {_1})
-@msg	no artboard {i} (0-based; the document has {_1})	אין משטח יצירה {i} (מבוסס-0; במסמך יש {_1})
-@msg	no artboard {i} (0-based; the document has {count})	אין משטח יצירה {i} (מבוסס-0; במסמך יש {count})
 	No artboards match.	לא נמצאו משטחי עבודה תואמים.
 @msg	no artboards named	לא צוינו שמות משטחי יצירה
 @msg	no artwork	אין גרפיקה
@@ -7150,7 +7084,6 @@ liquify-kind	meshes	רשתות
 @msg	no brush `{n}` in `{_1}`	אין מברשת `{n}` בתוך `{_1}`
 @msg	no brush library `{key}` (see brush.libraries)	אין ספריית מברשות `{key}` (ראו brush.libraries)
 @msg	no brush named `{name}`	אין מברשת בשם `{name}`
-@msg	no brush named `{n}`	אין מברשת בשם `{n}`
 @msg	no brush selected	לא נבחרה מברשת
 	No brushes	אין מברשות
 @msg	no catalog	אין קטלוג
@@ -7168,9 +7101,6 @@ liquify-kind	meshes	רשתות
 	No colors to recolor (preserved colors are left out).	אין צבעים לצביעה מחדש (צבעים שמורים הושמטו).
 @msg	no colour	אין צבע
 @msg	no colour group `{group}`	אין קבוצת צבעים `{group}`
-@msg	no colour group `{g}`	אין קבוצת צבעים `{g}`
-@msg	no colour group `{name}`	אין קבוצת צבעים `{name}`
-@msg	no colour group `{n}`	אין קבוצת צבעים `{n}`
 	No commands match	אין פקודות תואמות
 @msg	no composite font	אין גופן מורכב
 @msg	no composite font named `{n}`	אין גופן מורכב בשם `{n}`
@@ -7193,11 +7123,8 @@ liquify-kind	meshes	רשתות
 	no data set to rename	אין ערכת נתונים לשינוי שם
 @msg	no data sets	אין ערכות נתונים
 @msg	no dataset named `{from}`	אין ערכת נתונים בשם `{from}`
-@msg	no dataset named `{name}`	אין ערכת נתונים בשם `{name}`
 @msg	no datasets	אין ערכות נתונים
 @msg	no design named `{name}`	אין עיצוב בשם `{name}`
-@msg	no design named `{n}`	אין עיצוב בשם `{n}`
-@msg	no design named `{old}`	אין עיצוב בשם `{old}`
 @msg	no dialog open	אין תיבת דו-שיח פתוחה
 	No Dither	ללא פיזור גוונים
 	No Document	אין מסמך
@@ -7218,7 +7145,6 @@ liquify-kind	meshes	רשתות
 @msg	no end record	אין רשומת סיום
 	No equivalent	אין מקבילה
 @msg	no export preset `{name}` (see document.exportPresets.list)	אין ערכת ייצוא מוגדרת מראש `{name}` (ראו document.exportPresets.list)
-@msg	no export preset `{n}` (see document.exportPresets.list)	אין ערכת ייצוא מוגדרת מראש `{n}` (ראו document.exportPresets.list)
 @msg	no field {field}	אין שדה {field}
 @msg	no fields	אין שדות
 @msg	no file manager here	אין מנהל קבצים כאן
@@ -7249,7 +7175,6 @@ liquify-kind	meshes	רשתות
 	No gradient swatches	אין דוגמיות מעבר צבע
 	No gradient to save	אין מעבר צבעים לשמירה
 @msg	no graphic style `{name}`	אין סגנון גרפי `{name}`
-@msg	no graphic style `{n}`	אין סגנון גרפי `{n}`
 @msg	no graphic style `{n}` in `{_1}`	אין סגנון גרפי `{n}` בתוך `{_1}`
 @msg	no graphic style library `{key}` (see graphicStyle.libraries)	אין ספריית סגנונות גרפיים `{key}` (ראו graphicStyle.libraries)
 	No graphic styles	אין סגנונות גרפיים
@@ -7270,7 +7195,6 @@ liquify-kind	meshes	רשתות
 @msg	no interaction in progress	אין פעולת אינטראקציה בתהליך
 	No issues found.	לא נמצאו בעיות.
 @msg	no item at index {_1}	אין פריט באינדקס {_1}
-@msg	no item at index {from}	אין פריט באינדקס {from}
 @msg	no item at one of the indices {idx}	אין פריט באחד מהאינדקסים {idx}
 	No items in this library match “{query}”.	אין פריטים בספרייה זו התואמים ל-“{query}”.
 	No JavaScript files linked	לא מקושרים קובצי JavaScript
@@ -7287,7 +7211,6 @@ liquify-kind	meshes	רשתות
 @msg	no layers to export	אין שכבות לייצוא
 	No Legend	ללא מקרא
 @msg	no library `{id}`	אין ספרייה `{id}`
-@msg	no library `{key}`	אין ספרייה `{key}`
 @msg	no library `{key}` (see {list})	אין ספרייה `{key}` (ראו {list})
 	No limit	ללא הגבלה
 @msg	No line breaks to remove	אין מעברי שורה להסרה
@@ -7315,7 +7238,6 @@ liquify-kind	meshes	רשתות
 	No objects are selected.	לא נבחרו אובייקטים.
 	No OpenType feature draws this glyph here, so it replaces the character's glyph and may not join its neighbors.	אף תכונת OpenType אינה מציירת גליף זה כאן, לכן הוא מחליף את הגליף של התו ועלול שלא להתחבר לתווים השכנים.
 @msg	no option class {class}	אין מחלקת אפשרויות {class}
-@msg	no option class {c}	אין מחלקת אפשרויות {c}
 	No options	אין אפשרויות
 @msg	no options	אין אפשרויות
 @msg	no Package dialog open	אין תיבת דו-שיח של אריזה פתוחה
@@ -7328,36 +7250,28 @@ liquify-kind	meshes	רשתות
 @msg	no path painted with a brush is selected	לא נבחר נתיב שצויר במברשת
 @msg	no Pathfinder operation applied yet	עדיין לא הוחלה פעולת מיזוג צורות
 @msg	no pattern `{name}`	אין דוגמת מילוי `{name}`
-@msg	no pattern `{pat}`	אין תבנית `{pat}`
 @msg	no pattern named `{choice}`	אין דוגמת מילוי בשם `{choice}`
 @msg	no pattern swatch `{name}`	אין דוגמית תבנית `{name}`
 @msg	no PDF preset named `{n}`	אין ערכת PDF מוגדרת מראש בשם `{n}`
 @msg	no perspective grid preset called {name}	אין הגדרת רשת פרספקטיבה קבועה מראש בשם {name}
 @msg	no perspective grid preset named `{b}` (see perspective.presets.list)	אין ערכה מוגדרת מראש של רשת פרספקטיבה בשם `{b}` (ראו perspective.presets.list)
 @msg	no perspective grid preset named `{name}`	אין ערכה מוגדרת מראש של רשת פרספקטיבה בשם `{name}`
-@msg	no perspective grid preset named `{n}`	אין ערכה מוגדרת מראש של רשת פרספקטיבה בשם `{n}`
 @msg	no plug-in effect is deferred	אף אפקט תוסף אינו מושהה
 	No plug-in failed to load	אף תוסף לא נכשל בטעינה
 @msg	no plug-in filter to repeat: run one from Object › Plug-ins first	אין מסנן תוסף לחזור עליו: יש להפעיל תחילה מסנן מתוך אובייקט › תוספים
 @msg	no plug-in {0} is installed	לא מותקן תוסף {0}
-@msg	no plug-in {id} is installed	לא מותקן תוסף {id}
 	No plug-ins are disabled.	אין תוספים מושבתים.
 @msg	no PNG encoder	אין מקודד PNG
 @msg	no point selected (give `index`)	לא נבחרה נקודה (יש לציין `index`)
 @msg	no point {i} (the gradient has {_1})	אין נקודה {i} (במעבר הצבע יש {_1})
 @msg	no preset called `{from}` (see file.newPresets)	אין ערכה מוגדרת מראש בשם `{from}` (ראו file.newPresets)
-@msg	no preset called `{name}` (see file.newPresets)	אין ערכה מוגדרת מראש בשם `{name}` (ראו file.newPresets)
 @msg	no preset editor	אין עורך ערכות מוגדרות מראש
 @msg	no preset named `{name}`	אין הגדרה קבועה מראש בשם `{name}`
-@msg	no preset named `{n}`	אין ערכה מוגדרת מראש בשם `{n}`
 @msg	no preset named {from}	אין הגדרה קבועה מראש בשם {from}
 @msg	no previous transform	אין שינוי צורה קודם
 @msg	no print preset named `{base}`	אין ערכת הדפסה מוגדרת מראש בשם `{base}`
 @msg	no print preset named `{b}` (see print.presets.list)	אין ערכת הדפסה מוגדרת מראש בשם `{b}` (ראו print.presets.list)
-@msg	no print preset named `{key}`	אין הגדרת הדפסה קבועה מראש בשם `{key}`
-@msg	no print preset named `{name}`	אין ערכת הדפסה מוגדרת מראש בשם `{name}`
 @msg	no print preset named `{name}` (presets: {_1})	אין ערכת הדפסה מוגדרת מראש בשם `{name}` (ערכות מוגדרות מראש: {_1})
-@msg	no print preset named `{n}`	אין ערכת הדפסה מוגדרת מראש בשם `{n}`
 @msg	no print service	אין שירות הדפסה
 	No printer settings to open here	אין הגדרות מדפסת לפתיחה כאן
 @msg	no profile named `{name}`	אין פרופיל בשם `{name}`
@@ -7380,7 +7294,6 @@ liquify-kind	meshes	רשתות
 @msg	no saved preset called `{name}`	אין ערכה מוגדרת מראש שמורה בשם `{name}`
 @msg	no saved preset named `{name}`	אין ערכה מוגדרת מראש שמורה בשם `{name}`
 @msg	no saved preset named `{name}` to rename	אין ערכה מוגדרת מראש שמורה בשם `{name}` לשינוי שם
-@msg	no saved preset named `{n}`	אין הגדרה קבועה מראש שמורה בשם `{n}`
 @msg	no saved presets	אין ערכות מוגדרות מראש שמורות
 @msg	no saved presets to export (name [Default] in `names` to export it)	אין ערכות מוגדרות מראש שמורות לייצוא (יש לציין [Default] בתוך `names` כדי לייצא אותה)
 @msg	no saved presets to export (name built-in ones in `names`)	אין ערכות מוגדרות מראש שמורות לייצוא (יש לציין ערכות מובנות בתוך `names`)
@@ -7436,7 +7349,6 @@ liquify-kind	meshes	רשתות
 @msg	no such Kinsoku set	אין ערכת Kinsoku כזו
 @msg	no such layer or object	אין שכבה או אובייקט כאלה
 @msg	no such object id {_1}	אין אובייקט עם המזהה {_1}
-@msg	no such object id {value}	אין מזהה אובייקט כזה {value}
 @msg	no such object {0}	אין אובייקט כזה {0}
 @msg	no such objects	אין אובייקטים כאלה
 @msg	no such path anchor, or the path would reach past the canvas	אין נקודת עוגן כזו בנתיב, או שהנתיב יחרוג מעבר למשטח העבודה
@@ -7456,15 +7368,11 @@ liquify-kind	meshes	רשתות
 	No Suggestions	אין הצעות
 @msg	no SVG filter at index {k}	אין מסנן SVG באינדקס {k}
 @msg	no swatch `{keep}`	אין דוגמית צבע `{keep}`
-@msg	no swatch `{name}`	אין דוגמית צבע `{name}`
-@msg	no swatch `{n}`	אין דוגמית צבע `{n}`
 @msg	no swatch `{n}` (swatches and colour groups move separately)	אין דוגמית צבע `{n}` (דוגמיות צבע וקבוצות צבעים מוזזות בנפרד)
 @msg	no swatch library `{key}` (see swatch.library.list)	אין ספריית דוגמיות צבע `{key}` (ראו swatch.library.list)
 @msg	no swatch library `{key}` (see swatch.library.list; "document": the document's swatches)	אין ספריית דוגמיות צבע `{key}` (ראו swatch.library.list; "document": דוגמיות הצבע של המסמך)
 @msg	no swatch library `{key}` (see swatch.library.list; "{DOCUMENT_SWATCHES}": the document's swatches)	אין ספריית דוגמיות צבע `{key}` (ראו swatch.library.list; "{DOCUMENT_SWATCHES}": דוגמיות הצבע של המסמך)
-@msg	no swatch library `{l}` (see swatch.library.list)	אין ספריית דוגמיות צבע `{l}` (ראו swatch.library.list)
 @msg	no swatch named `{name}`	אין דוגמית צבע בשם `{name}`
-@msg	no swatch named `{n}`	אין דוגמית צבע בשם `{n}`
 @msg	no swatch or colour group `{n}`	אין דוגמית צבע או קבוצת צבעים `{n}`
 @msg	no swatch or colour group `{n}` in `{_1}`	אין דוגמית צבע או קבוצת צבעים `{n}` בתוך `{_1}`
 @msg	no symbol `{n}`	אין סמל `{n}`
@@ -7472,9 +7380,7 @@ liquify-kind	meshes	רשתות
 @msg	no symbol instances selected	לא נבחרו מופעי סמלים
 @msg	no symbol library `{key}` (see symbol.libraries)	אין ספריית סמלים `{key}` (ראו symbol.libraries)
 @msg	no symbol named `{_1}`	אין סמל בשם `{_1}`
-@msg	no symbol named `{name}`	אין סמל בשם `{name}`
 @msg	no symbol named `{name}` in the document it came from	אין סמל בשם `{name}` במסמך שממנו הוא הגיע
-@msg	no symbol named `{n}`	אין סמל בשם `{n}`
 @msg	no symbol set selected	לא נבחרה ערכת סמלים
 	No symbols in this document	אין סמלים במסמך זה
 @msg	no tab stop to delete	אין עצירת טאב למחיקה
@@ -7491,8 +7397,6 @@ liquify-kind	meshes	רשתות
 	No timed recovery copies are made of documents with more than 20,000 objects.	לא נשמרים עותקי שחזור מתוזמנים למסמכים עם יותר מ-20,000 אובייקטים.
 @msg	No tool is named "{name}"	אין כלי בשם "{name}"
 @msg	no toolbar named `{_1}`	אין סרגל כלים בשם `{_1}`
-@msg	no toolbar named `{bar}`	אין סרגל כלים בשם `{bar}`
-@msg	no toolbar named `{name}`	אין סרגל כלים בשם `{name}`
 @msg	no tracing preset `{preset}` (see imageTrace.presets)	אין ערכת עקיבה מוגדרת מראש `{preset}` (ראו imageTrace.presets)
 @msg	no two circles are within reach: raise the reach	אין שני עיגולים בטווח: יש להגדיל את הטווח
 	No unused symbols	אין סמלים שאינם בשימוש
@@ -7501,9 +7405,6 @@ liquify-kind	meshes	רשתות
 @msg	no user library folder here (save with a path, or without one to get the data)	אין כאן תיקיית ספריית משתמש (יש לשמור עם נתיב, או ללא נתיב כדי לקבל את הנתונים)
 @msg	no user workspace `{from}`	אין סביבת עבודה של משתמש `{from}`
 @msg	no variable named `{from}`	אין משתנה בשם `{from}`
-@msg	no variable named `{name}`	אין משתנה בשם `{name}`
-@msg	no variable named `{var}`	אין משתנה בשם `{var}`
-@msg	no variable named `{v}`	אין משתנה בשם `{v}`
 	no variable to rename	אין משתנה לשינוי שם
 @msg	no view named `{name}`	אין תצוגה בשם `{name}`
 @msg	no width profile called {name} (see stroke.widthProfile.list)	אין פרופיל רוחב בשם {name} (ראו stroke.widthProfile.list)
@@ -7736,7 +7637,6 @@ liquify-kind	meshes	רשתות
 @msg	object {_1}: surface {surface} has no map: give `symbol`	אובייקט {_1}: למשטח {surface} אין מיפוי: יש לציין `symbol`
 @msg	object {_1}: with a depth of 0 the object has one face: map its graphics onto the front	אובייקט {_1}: בעומק 0 לאובייקט יש פאה אחת בלבד: מפה את הגרפיקה שלו על החזית
 @msg	object {_1}: {_2}	אובייקט {_1}: {_2}
-@msg	object {_1}: {e}	אובייקט {_1}: {e}
 @msg	object {_1}: {name} at index {index} has no lighting presets; set its lights with effect.setParams	אובייקט {_1}: ל-{name} באינדקס {index} אין ערכות תאורה מוגדרות מראש; יש להגדיר את התאורה שלו באמצעות effect.setParams
 @msg	object {id} has anchors 0–{_1} for `corners`, not {past}	לאובייקט {id} יש נקודות עוגן 0–{_1} עבור `corners`, לא {past}
 @msg	object {id} has {n} anchors, so no anchor {past}	לאובייקט {id} יש {n} נקודות עוגן, ולכן אין נקודת עוגן {past}
@@ -7744,7 +7644,6 @@ liquify-kind	meshes	רשתות
 @msg	object {id} is not a selected top-level object	אובייקט {id} אינו אובייקט נבחר ברמה העליונה
 @msg	object {k} must be in exactly one layer	אובייקט {k} חייב להיות בשכבה אחת בדיוק
 @msg	object {value} fills no area	אובייקט {value} אינו ממלא שטח כלשהו
-@msg	object {value} is not a closed path or compound path	אובייקט {value} אינו נתיב סגור או נתיב מורכב
 @msg	object {value} is not a path or compound path	אובייקט {value} אינו נתיב או נתיב מורכב
 @msg	object {value} is not the stored path: it changed, or the document is another one	אובייקט {value} אינו הנתיב השמור: הוא השתנה, או שמדובר במסמך אחר
 @msg	object {value} is too complex to measure	אובייקט {value} מורכב מדי למדידה
@@ -8011,7 +7910,6 @@ swatch	Orange Red	כתום-אדום
 	Orange to Yellow	כתום לצהוב
 	Orbit Lines	קווי מסלול
 @msg	order is a whole number from 0 to {_1}, not `{v}`	order הוא מספר שלם מ-0 עד {_1}, לא `{v}`
-@msg	order is a whole number from 0 to {others}, not `{v}`	order הוא מספר שלם מ-0 עד {others}, לא `{v}`
 @msg	order must be leftToRight or rightToLeft	order חייב להיות leftToRight או rightToLeft
 	Order:	סדר:
 	Ordinals	סודרים
@@ -8161,7 +8059,6 @@ imageTrace	Outline	קו מתאר
 @msg	page {page} of the PDF has no objects	בעמוד {page} של ה-PDF אין אובייקטים
 	Page {page} of {pages}	עמוד {page} מתוך {pages}
 @msg	page {page}: `{file}` has {n} {artboards}	עמוד {page}: ל-`{file}` יש {n} {artboards}
-@msg	page {page}: `{name}` has {n} {pages}	עמוד {page}: ל-`{name}` יש {n} {pages}
 	Pages	עמודים
 @msg	pages must be a range such as "2-3" or a page number, not {v}	pages חייב להיות טווח כגון "2-3" או מספר עמוד, לא {v}
 @msg	pages: {e}	pages: {e}
@@ -8207,7 +8104,6 @@ imageTrace	Outline	קו מתאר
 	Paragraph Symbol	סמל פסקה
 	Paragraph:	פסקה:
 @msg	parameter `{k}`: {what}	פרמטר `{k}`: {what}
-@msg	parameter `{name}`: {what}	פרמטר `{name}`: {what}
 @msg	parameters must be an object	parameters חייב להיות אובייקט
 	Parametric Shape	צורה פרמטרית
 	Parametric Shape Tool	כלי צורה פרמטרית
@@ -9030,7 +8926,6 @@ effect	Regular	רגיל
 	Relink to Folder…	קישור מחדש לתיקייה…
 @msg	Relinked {_1} image(s)	קושרו מחדש {_1} תמונות
 	Relinked {n} image(s)	קושרו מחדש {n} תמונות
-@msg	Relinked {n} image(s)	קושרו מחדש {n} תמונות
 @msg	Relinked {n} image(s); not in that folder: {_1}	קושרו מחדש {n} תמונות; לא בתיקייה זו: {_1}
 	Relinked {n} image(s); not in that folder: {}	קושרו מחדש {n} תמונות; לא בתיקייה זו: {}
 @msg	Relinked {n} image(s); {name} couldn't be relinked: {reason}	קושרו מחדש {n} תמונות; לא ניתן היה לקשר מחדש את {name}: {reason}
@@ -9646,11 +9541,9 @@ swatch	Sand	חול
 	Saved View 9	תצוגה שמורה 9
 	Saved Views	תצוגות שמורות
 @msg	Saved {_1}	נשמר {_1}
-@msg	Saved {name}	נשמר {name}
 	Saved {n} files beside {path}	נשמרו {n} קבצים לצד {path}
 @msg	Saved {n} files beside {path}	נשמרו {n} קבצים לצד {path}
 	Saved {path}	נשמר {path}
-@msg	Saved {path}	נשמר {path}
 @msg	Saved {path} with {_1} note(s): {first}	נשמר {path} עם {_1} הערות: {first}
 @msgplural	Saved {path} with {n} note: {first}|Saved {path} with {n} notes: {first}	{path} נשמר עם {n} הערה: {first}|{path} נשמר עם {n} הערות: {first}|{path} נשמר עם {n} הערות: {first}
 	Saved {path} with {} note(s): {first}	נשמר {path} עם {} הערות: {first}
@@ -9676,7 +9569,6 @@ swatch	Sand	חול
 	Scale mode	מצב קנה מידה
 @msg	scale must be a number above 0, at most 64	scale חייב להיות מספר מעל 0, לכל היותר 64
 @msg	scale must be a number from {_1} to {_2}, not {_3}	קנה המידה חייב להיות מספר בין {_1} ל-{_2}, לא {_3}
-@msg	scale must be a number from {_1} to {_2}, not {s}	קנה המידה חייב להיות מספר בין {_1} ל-{_2}, לא {s}
 @msg	Scale must be drawing:real, for example 1:10	קנה המידה חייב להיות שרטוט:מציאות, לדוגמה 1:10
 @msg	scale must be non-zero	scale אינו יכול להיות אפס
 	Scale Presets	ערכות הגדרות קנה מידה
@@ -9744,7 +9636,6 @@ liquify-tool	Scallop	סלסול
 @msg	Script file access denied	הגישה לקובץ הסקריפט נדחתה
 @msg	Script file access denied: {_1}	הגישה של הסקריפט לקובץ נדחתה: {_1}
 @msg	Script file access denied: {_1} isn't valid text	הגישה של הסקריפט לקובץ נדחתה: {_1} אינו טקסט תקין
-@msg	Script file access denied: {path}	הגישה של הסקריפט לקובץ נדחתה: {path}
 @msg	Script file access is unavailable on the web	גישה לקובצי סקריפט אינה זמינה בגרסת האינטרנט
 @msg	Script file access revoked	הרשאת הגישה של הסקריפט לקבצים נשללה
 @msg	Script file access to the app's own folders is not allowed	לסקריפטים אסור לגשת לתיקיות של היישום עצמו
@@ -10379,8 +10270,6 @@ antiAlias	Sharp	חד
 	Side 2	צד 2
 	Side 2:	צד 2:
 @msg	side is left or right, not `{other}`	side הוא left או right, לא `{other}`
-@msg	side is left or right, not `{s}`	side הוא left או right, לא `{s}`
-@msg	side is left or right, not `{v}`	side הוא left או right, לא `{v}`
 	Side Length	אורך צלע
 	Side Length:	אורך צלע:
 	Side Tile	אריח צד
@@ -11273,7 +11162,6 @@ file-filter	Templates	תבניות
 @msg	the document has no patterns	למסמך אין דוגמאות מילוי
 @msg	the document has no slices	למסמך אין גזירים
 @msg	the document has no SVG filter named {name}	למסמך אין מסנן SVG בשם {name}
-@msg	the document has no SVG filter named {r}	למסמך אין מסנן SVG בשם {r}
 @msg	the document has no swatch {n}	למסמך אין דוגמית צבע {n}
 @msg	the document has no symbols	למסמך אין סמלים
 @msg	the document has no symbols to save	למסמך אין סמלים לשמירה
@@ -11401,7 +11289,6 @@ file-filter	Templates	תבניות
 @msg	the guide is on a hidden or locked layer	קו העזר נמצא בשכבה מוסתרת או נעולה
 @msg	the guide would reach past the edge of the canvas	קו העזר היה חורג מקצה משטח העבודה
 @msg	the header `{cell}` for `{name}` would read back as the variable `{other}`: rename one of them	הכותרת `{cell}` עבור `{name}` תיקרא מחדש כמשתנה `{other}`: יש לשנות את השם של אחד מהם
-@msg	the header `{header}` for `{name}` would read back as the variable `{other}`: rename one of them	הכותרת `{header}` עבור `{name}` תיקרא מחדש כמשתנה `{other}`: יש לשנות את השם של אחד מהם
 @msg	the HEIC or HEIF file can't be read	לא ניתן לקרוא את קובץ ה-HEIC או ה-HEIF
 @msg	the HEIC or HEIF file holds a kind of image that can't be read	קובץ ה-HEIC או ה-HEIF מכיל סוג תמונה שלא ניתן לקרוא
 @msg	the hem is too deep for the banner	המכפלת עמוקה מדי עבור הכרזה
@@ -11463,7 +11350,6 @@ file-filter	Templates	תבניות
 @msg	the iterator's {name} is not a function	ה-{name} של האיטרטור אינו פונקציה
 @msg	the Japanese layout rules of legacy type were left out	כללי הפריסה היפניים של טקסט מדור קודם הושמטו
 @msg	the job would print more than {_1} pages	העבודה תדפיס יותר מ-{_1} עמודים
-@msg	the job would print more than {MAX_PAGES} pages	העבודה תדפיס יותר מ-{MAX_PAGES} עמודים
 @msg	the JPEG 2000 file can't be read	לא ניתן לקרוא את קובץ ה-JPEG 2000
 @msg	the JPEG 2000 file has an unsupported color space or JPX content	קובץ ה-JPEG 2000 כולל מרחב צבע לא נתמך או תוכן JPX
 @msg	the JPEG XL container is too large to read	מכל ה-JPEG XL גדול מכדי להיקרא
@@ -11504,7 +11390,6 @@ file-filter	Templates	תבניות
 @msg	the library has another item of that kind named `{name}`	לספרייה כבר יש פריט אחר מסוג זה בשם `{name}`
 @msg	the library has no group `{name}`	לספרייה אין קבוצה `{name}`
 @msg	the library has no item `{item}`	לספרייה אין פריט `{item}`
-@msg	the library has no item `{other}`	לספרייה אין פריט `{other}`
 @msg	the library holds {MAX_GROUPS} groups already	הספרייה כבר מכילה {MAX_GROUPS} קבוצות
 @msg	the library holds {MAX_ITEMS} items of this kind already	הספרייה כבר מכילה {MAX_ITEMS} פריטים מסוג זה
 @msg	the library item is damaged	פריט הספרייה פגום
@@ -12004,16 +11889,13 @@ file-filter	Templates	תבניות
 @msg	The {name} profile could not be read, so the new document has the default settings: {reason}	לא ניתן היה לקרוא את הפרופיל {name}, ולכן למסמך החדש יש הגדרות ברירת מחדל: {reason}
 @msg	the {name} profile's [Normal Character Style] has attributes charStyle.new does not take	ל-[Normal Character Style] של הפרופיל {name} יש תכונות ש-charStyle.new אינו מקבל
 @msg	the {tab} tab has no button for `action` {action}	בכרטיסייה {tab} אין לחצן עבור `action` {action}
-@msg	the {tool} tool has no options	לכלי {tool} אין אפשרויות
 @msg	the {what} is too long	{what} ארוך מדי
 	Theme colors	צבעי ערכת נושא
 @msg	there are no colour swatches to draw	אין דוגמיות צבע לציור
 @msg	there are no objects to release	אין אובייקטים לשחרור
 @msg	there are no printer settings to open here	אין כאן הגדרות מדפסת לפתיחה
 @msg	there is already a design named `{name}`	כבר קיים עיצוב בשם `{name}`
-@msg	there is already a design named `{to}`	כבר קיים עיצוב בשם `{to}`
 @msg	there is already a toolbar named `{name}`	כבר קיים סרגל כלים בשם `{name}`
-@msg	there is already a toolbar named `{to}`	כבר קיים סרגל כלים בשם `{to}`
 @msg	there is no action set “{_1}”	אין ערכת פעולות “{_1}”
 @msg	there is no artboard for the sheet	אין משטח יצירה עבור הגיליון
 @msg	there is no artboard {i}	אין משטח יצירה {i}
@@ -12100,11 +11982,6 @@ file-filter	Templates	תבניות
 @msg	this is not a TextFrame	זה אינו TextFrame
 @msg	this is not a View	זה אינו View
 @msg	this is not a {_1}	זה אינו {_1}
-@msg	this is not a {class}	זה אינו {class}
-@msg	this is not a {cls}	זה אינו {cls}
-@msg	this is not a {c}	זה אינו {c}
-@msg	this is not a {name}	זה אינו {name}
-@msg	this is not a {what}	זה אינו {what}
 @msg	this is not an HP-GL export	זה אינו ייצוא HP-GL
 @msg	this isn't a flat-colour logo ({_1}% of its solid areas match a few flat colours), so Flat Logo mode would turn its gradients into patches: use Color mode instead	זה אינו לוגו בצבעים שטוחים ({_1}% מהאזורים האחידים שלו תואמים למספר צבעים שטוחים), ולכן מצב 'לוגו שטוח' יהפוך את מעברי הצבע שלו לטלאים: יש להשתמש במצב 'צבע' במקום זאת
 @msg	this kind of brush has no options dialog yet	לסוג מברשת זה עדיין אין תיבת דו-שיח של אפשרויות
@@ -12552,8 +12429,6 @@ variable-kind	Unknown	לא ידוע
 @msg	unknown artboardLayout key `{k}` (layout, columns, rows, spacing, rightToLeft)	מפתח artboardLayout לא ידוע `{k}` (layout, columns, rows, spacing, rightToLeft)
 @msg	unknown artboardLayout key `{k}` (layout, columns, spacing, rightToLeft)	מפתח artboardLayout לא מוכר `{k}` (layout, columns, spacing, rightToLeft)
 @msg	unknown attribute `{attribute}`	תכונה לא מוכרת `{attribute}`
-@msg	unknown attribute `{key}`	מאפיין לא ידוע `{key}`
-@msg	unknown attribute `{k}`	תכונה לא מוכרת `{k}`
 @msg	unknown axis `{other}` (vertical|horizontal|free)	ציר לא מוכר `{other}` (vertical|horizontal|free)
 @msg	unknown blend mode `{b}`	מצב מיזוג לא מוכר `{b}`
 @msg	unknown blend mode {b}	מצב מיזוג לא מוכר {b}
@@ -12570,12 +12445,9 @@ variable-kind	Unknown	לא ידוע
 @msg	unknown colour profile: {0}	פרופיל צבע לא מוכר: {0}
 @msg	unknown command `{0}`	פקודה לא ידועה `{0}`
 @msg	unknown command `{0}`; did you mean `{1}`?	פקודה לא מוכרת `{0}`; האם התכוונת אל `{1}`?
-@msg	unknown command `{cmd}`	פקודה לא ידועה `{cmd}`
-@msg	unknown command `{id}`	פקודה לא ידועה `{id}`
 @msg	unknown command ui.character.{other}	פקודה לא ידועה ui.character.{other}
 @msg	unknown command {FLOOD_FILL}	פקודה לא ידועה {FLOOD_FILL}
 @msg	Unknown command {id}	פקודה לא ידועה {id}
-@msg	unknown command {SET_FOLD_ANGLE}	פקודה לא ידועה {SET_FOLD_ANGLE}
 @msg	unknown control `{name}`: fillStroke, coloring, drawMode or screenMode	פקד לא ידוע `{name}`: fillStroke, coloring, drawMode או screenMode
 @msg	Unknown dimension mode	מצב מידות לא ידוע
 @msg	Unknown dimension option {k}	אפשרות מידות לא ידועה {k}
@@ -12585,12 +12457,9 @@ variable-kind	Unknown	לא ידוע
 @msg	unknown dither `{d}` (diffusion, pattern, noise or none)	פיזור גוונים (dither) לא מוכר `{d}` (diffusion, pattern, noise או none)
 @msg	unknown docking command `{id}`	פקודת עגינה לא ידועה `{id}`
 @msg	unknown effect `{effect}`	אפקט לא ידוע `{effect}`
-@msg	unknown effect `{e}`	אפקט לא מוכר `{e}`
-@msg	unknown effect `{id}`	אפקט לא ידוע `{id}`
 @msg	unknown effect {_1}	אפקט לא ידוע {_1}
 @msg	unknown end {e}	סיום (end) לא מוכר {e}
 @msg	unknown field `{field}`	שדה לא ידוע `{field}`
-@msg	unknown field `{key}`	שדה לא מוכר `{key}`
 @msg	unknown File Info field `{k}`	שדה 'פרטי קובץ' לא מוכר `{k}`
 @msg	unknown flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution or a saved one: see flattener.presets.list)	flattenerPreset לא מוכר `{name}` (High Resolution, Medium Resolution, Low Resolution או ערכה שמורה: ראו flattener.presets.list)
 	Unknown format	פורמט לא ידוע
@@ -12607,11 +12476,8 @@ variable-kind	Unknown	לא ידוע
 @msg	unknown grid colours `{name}` (one of {_1})	צבעי רשת לא מוכרים `{name}` (אחד מבין {_1})
 @msg	unknown gridType `{t}`	gridType לא מוכר `{t}`
 @msg	unknown highlight `{h}`	הדגשה לא ידועה `{h}`
-@msg	unknown highlight `{v}`	הדגשה לא מוכרת `{v}`
 @msg	unknown intent `{intent}`	כוונה לא ידועה `{intent}`
-@msg	unknown intent `{i}`	כוונת רינדור לא מוכרת `{i}`
 @msg	unknown issue kind {id}	סוג בעיה לא מוכר {id}
-@msg	unknown issue kind {v}	סוג בעיה לא מוכר {v}
 @msg	unknown key '{k}'	מפתח לא מוכר '{k}'
 @msg	unknown key `{k}`; a font takes name and parts	מפתח לא מוכר `{k}`; גופן מקבל name ו-parts
 @msg	unknown key `{k}`; a font takes name, parts and custom	מפתח לא ידוע `{k}`; גופן מקבל name, parts ו-custom
@@ -12619,7 +12485,6 @@ variable-kind	Unknown	לא ידוע
 @msg	unknown key `{k}`; the keys here are {_1}	מפתח לא מוכר `{k}`; המפתחות כאן הם {_1}
 @msg	unknown knockout state {k}	מצב חיתוך (Knockout) לא מוכר {k}
 @msg	unknown language `{language}` (one of {_1})	שפה לא מוכרת `{language}` (אחת מבין {_1})
-@msg	unknown language `{l}` (one of {_1})	שפה לא מוכרת `{l}` (אחת מבין {_1})
 @msg	unknown light setting: use color, intensity, rotation, height, softness or behind	הגדרת תאורה לא מוכרת: יש להשתמש ב-color, intensity, rotation, height, softness או behind
 @msg	unknown Live Paint option `{key}`	אפשרות 'צביעה חיה' לא מוכרת `{key}`
 @msg	unknown method `{m}` ({_1})	שיטה לא מוכרת `{m}` ({_1})
@@ -12638,10 +12503,8 @@ variable-kind	Unknown	לא ידוע
 @msg	unknown option `{path}.{k}`	אפשרות לא ידועה `{path}.{k}`
 @msg	unknown order `{o}`: toggle, front, forward, backward or back	סדר לא מוכר `{o}`: toggle, front, forward, backward או back
 @msg	unknown overprints `{o}` (preserve, simulate or discard)	הדפסות-על לא ידועות `{o}` (preserve, simulate או discard)
-@msg	unknown overprints `{v}` (preserve, simulate or discard)	הדפסות-על לא מוכרות `{v}` (preserve, simulate או discard)
 @msg	unknown panel	חלונית לא מוכרת
 @msg	unknown panel `{panel}`	חלונית לא מוכרת `{panel}`
-@msg	unknown panel `{raw}`	חלונית לא ידועה `{raw}`
 @msg	unknown paragraph command {id}	פקודת פסקה לא ידועה {id}
 @msg	unknown paragraph option {key}	אפשרות פסקה לא ידועה {key}
 @msg	unknown parameter `{key}`	פרמטר לא מוכר `{key}`
@@ -12649,8 +12512,6 @@ variable-kind	Unknown	לא ידוע
 @msg	unknown parameter `{key}`; did you mean `{near}`?	פרמטר לא ידוע `{key}`; האם התכוונת ל-`{near}`?
 @msg	unknown parameter `{key}`; the command takes no parameters	פרמטר לא ידוע `{key}`; הפקודה אינה מקבלת פרמטרים
 @msg	unknown parameter `{key}`; the command takes: {_1}	פרמטר לא ידוע `{key}`; הפקודה מקבלת: {_1}
-@msg	unknown parameter `{key}`; the command takes: {keys}	פרמטר לא ידוע `{key}`; הפקודה מקבלת: {keys}
-@msg	unknown parameter `{key}`; the command takes: {only}	פרמטר לא ידוע `{key}`; הפקודה מקבלת: {only}
 @msg	unknown parameter `{key}`; {why_not}	פרמטר לא מוכר `{key}`; {why_not}
 @msg	unknown parameter `{path}`; it takes: {keys}	פרמטר לא מוכר `{path}`; הוא מקבל: {keys}
 @msg	unknown parameter `{path}`; the object takes no keys	פרמטר לא מוכר `{path}`; האובייקט אינו מקבל מפתחות
@@ -12661,7 +12522,6 @@ variable-kind	Unknown	לא ידוע
 @msg	unknown pieSort `{v}` (none, all or first)	pieSort לא מוכר `{v}` (none, all או first)
 @msg	unknown plate `{n}`	לוח הדפסה לא מוכר `{n}`
 @msg	unknown preference `{key}`	העדפה לא ידועה `{key}`
-@msg	unknown preference `{k}`	העדפה לא מוכרת `{k}`
 @msg	unknown preset (one of {_1})	ערכה מוגדרת מראש לא ידועה (אחת מתוך {_1})
 @msg	unknown preset `{name}` (high, medium, low or a saved one: see flattener.presets.list)	ערכה מוגדרת מראש לא ידועה `{name}` (high, medium, low או ערכה שמורה: ראו flattener.presets.list)
 @msg	unknown preset `{name}` (see flattener.presets.list)	ערכה מוגדרת מראש לא ידועה `{name}` (ראו flattener.presets.list)
@@ -12669,7 +12529,6 @@ variable-kind	Unknown	לא ידוע
 @msg	unknown preset `{name}`: not a built-in or saved preset (see imageTrace.presets)	הגדרה קבועה מראש לא מוכרת `{name}`: אינה הגדרה מובנית או שמורה (ראו imageTrace.presets)
 @msg	unknown profile {id} (see stroke.widthProfile.list)	פרופיל לא מוכר {id} (ראו stroke.widthProfile.list)
 @msg	unknown proof target `{target}`	יעד הגהה לא ידוע `{target}`
-@msg	unknown proof target `{t}`	יעד הגהה לא מוכר `{t}`
 @msg	unknown quotes key `{k}` (double, single)	מפתח quotes לא מוכר `{k}` (double, single)
 @msg	unknown reduction `{reduction}` (selective, perceptual, adaptive, web, gray, blackWhite, uniform or document)	הפחתת צבעים לא מוכרת `{reduction}` (selective, perceptual, adaptive, web, gray, blackWhite, uniform או document)
 @msg	unknown resolution `{v}`	רזולוציה לא מוכרת `{v}`
@@ -12688,7 +12547,6 @@ variable-kind	Unknown	לא ידוע
 @msg	unknown style `{v}` (custom|grid|gridAngle|gridDots|gridDotsAngle)	סגנון לא ידוע `{v}` (custom|grid|gridAngle|gridDots|gridDotsAngle)
 @msg	unknown tileType `{t}` ({_1})	tileType לא מוכר `{t}` ({_1})
 @msg	unknown tool `{tool}`	כלי לא ידוע `{tool}`
-@msg	unknown tool `{t}`	כלי לא ידוע `{t}`
 @msg	unknown tool or command `{key}`	כלי או פקודה לא ידועים `{key}`
 @msg	unknown tutorial `{id}` (see learn.list)	מדריך לא מוכר `{id}` (ראו learn.list)
 	unknown type	סוג לא ידוע
@@ -12848,7 +12706,6 @@ font-technology	Variable	משתנה
 @msg	variable `{name}` can't be saved in a variable library: rename it to start with a letter or `_`, without spaces or symbols other than `-`, `_` and `.`	לא ניתן לשמור את המשתנה `{name}` בספריית משתנים: יש לשנות את שמו כך שיתחיל באות או ב-`_`, ללא רווחים או סמלים פרט ל-`-`, `_` ו-`.`
 @msg	variable `{name}` has no `trait`	למשתנה `{name}` אין `trait`
 @msg	variable `{name}` is a {_1} variable, and this slot takes a {_2} variable	המשתנה `{name}` הוא משתנה מסוג {_1}, ומשבצת זו מקבלת משתנה מסוג {_2}
-@msg	variable `{name}` is already defined	המשתנה `{name}` כבר מוגדר
 @msg	variable `{name}` is declared twice	המשתנה `{name}` מוצהר פעמיים
 @msg	variable `{to}` already exists	המשתנה `{to}` כבר קיים
 	Variable Font	גופן משתנה
@@ -13213,7 +13070,6 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	{_1} cannot hold objects	{_1} אינו יכול להכיל אובייקטים
 @msg	{_1} clashes with a built-in profile name	{_1} מתנגש עם שם של פרופיל מובנה
 @msg	{_1} different from {_2} is not available yet	{_1} השונה מ-{_2} עדיין אינו זמין
-@msg	{_1} failed: {e}	{_1} נכשל: {e}
 @msg	{_1} files	קובצי {_1}
 @msg	{_1} files are written by file.saveAsTemplate	קובצי {_1} נכתבים על ידי file.saveAsTemplate
 @msg	{_1} files can be opened but not written (see document.formats)	ניתן לפתוח קובצי {_1} אך לא לכתוב אותם (ראו document.formats)
@@ -13300,7 +13156,6 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	{class}.{key} must be a number	{class}.{key} חייב להיות מספר
 @msg	{class}.{key} must be from {min} to {max}	{class}.{key} חייב להיות בין {min} ל-{max}
 @msg	{class}.{name} is not available yet	{class}.{name} אינו זמין עדיין
-@msg	{code}: {0}	{code}: {0}
 @msg	{command} didn't create an object	{command} לא יצרה אובייקט
 	{count} file(s) in {folder} {note}. Show the package folder?	{count} קבצים ב-{folder} {note}. להציג את תיקיית החבילה?
 	{count} file(s) in {folder}. Show the package folder?	{count} קבצים ב-{folder}. להציג את תיקיית החבילה?
@@ -13316,13 +13171,10 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	{count} presets are more than one file holds ({TRACE_PRESET_MAX_COUNT}): export fewer with `names`	{count} הגדרות קבועות מראש הן יותר ממה שקובץ אחד מכיל ({TRACE_PRESET_MAX_COUNT}): יש לייצא פחות באמצעות `names`
 	{count} unnamed objects left out: name them, or turn on Unnamed Objects in the panel menu.	{count} אובייקטים ללא שם הושמטו: יש לתת להם שם, או להפעיל את 'אובייקטים ללא שם' בתפריט החלונית.
 @msg	{C}: no effect at index {from}	{C}: אין אפקט באינדקס {from}
-@msg	{C}: no effect at index {list}	{C}: אין אפקט באינדקס {list}
 @msg	{C}: {_1}: {e}: nothing was installed	{C}: {_1}: {e}: לא הותקן דבר
 @msg	{DEFAULT_PRESET} is protected and stays	{DEFAULT_PRESET} מוגן ונשאר במקומו
 @msg	{DEFAULT_PRESET} is protected: save the settings under another name	{DEFAULT_PRESET} מוגן: יש לשמור את ההגדרות בשם אחר
 @msg	{depth}-bit PSD files in this colour mode can't be read	לא ניתן לקרוא קובצי PSD של {depth} סיביות במצב צבע זה
-@msg	{dest}: {e}	{dest}: {e}
-@msg	{dir}: {e}	{dir}: {e}
 @msg	{doc} has no folder	ל-{doc} אין תיקייה
 	{dropped}, {cut}	{dropped}, {cut}
 	{effect} is already applied	{effect} כבר מוחל
@@ -13330,10 +13182,8 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	{EXTERNAL_SCRIPT_WARNING} is set with setBooleanPreference	{EXTERNAL_SCRIPT_WARNING} מוגדר באמצעות setBooleanPreference
 @msg	{e} (these files stay written: {paths})	{e} (קבצים אלה נותרים כתובים: {paths})
 @msg	{e} ({sent} of {_1} print jobs were sent)	{e} (נשלחו {sent} מתוך {_1} עבודות הדפסה)
-@msg	{e}.{m} is not available yet	{e}.{m} אינו זמין עדיין
 @msg	{e}; its editing data couldn't be read either ({why})	{e}; גם נתוני העריכה שלו לא נקראו ({why})
 @msg	{field} takes text	{field} מקבל טקסט
-@msg	{field}: {e}	{field}: {e}
 @msg	{file} is not a plug-in that failed to load (see plugin.list's failed)	{file} אינו תוסף שנכשל בטעינה (ראו failed של plugin.list)
 @msg	{file} isn't linked	{file} אינו מקושר
 @msg	{file} names more than one linked JavaScript file	{file} מציין יותר מקובץ JavaScript מקושר אחד
@@ -13345,8 +13195,6 @@ variable-list-two	{0}, {1}	{0} ו{1}
 	{folders} folder(s) and {files} file(s) searched	בוצע חיפוש ב-{folders} תיקיות וב-{files} קבצים
 @msg	{folder} is not a package folder	{folder} אינו תיקיית חבילה
 @msg	{folder}: more than {max} files and folders	{folder}: יותר מ-{max} קבצים ותיקיות
-@msg	{folder}: the folder's path is not valid Unicode	{folder}: נתיב התיקייה אינו Unicode תקין
-@msg	{folder}: {e}	{folder}: {e}
 	{format} Options	אפשרויות {format}
 	{format}; {size}; {detail}	{format}; {size}; {detail}
 	{glyph} belongs to {base} (U+{base_code}) {place}; your selection is {sel} (U+{code}).	{glyph} שייך ל-{base} (U+{base_code}) {place}; הבחירה הנוכחית היא {sel} (U+{code}).
@@ -13382,8 +13230,6 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	{key} must be a paint object (color, none, swatch or gradient), got {v}	{key} חייב להיות אובייקט צביעה (color, none, swatch או gradient), התקבל {v}
 @msg	{key} must be a percentage {min}..100	{key} חייב להיות ערך באחוזים {min}..100
 @msg	{key} must be a positive number, not {n}	{key} חייב להיות מספר חיובי, לא {n}
-@msg	{key} must be a positive number, not {v}	{key} חייב להיות מספר חיובי, לא {v}
-@msg	{key} must be a string	{key} חייב להיות מחרוזת
 @msg	{key} must be an array of non-negative integer object ids	{key} חייב להיות מערך של מזהי אובייקטים שלמים אי-שליליים
 @msg	{key} must be more than 0 and at most 3999856 points	{key} חייב להיות גדול מ-0 ולכל היותר 3999856 נקודות
 @msg	{key} must be one of {_1}	{key} חייב להיות אחד מבין {_1}
@@ -13403,7 +13249,6 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	{kind} files have no transparency, and the file would have {what}: flatten it first (object.flattenTransparency)	לקובצי {kind} אין שקיפות, ובקובץ היה {what}: יש לשטח אותו תחילה (object.flattenTransparency)
 	{kind} Gradient	מעבר צבע {kind}
 @msg	{kind} images can't be opened (see document.formats)	לא ניתן לפתוח תמונות {kind} (ראו document.formats)
-@msg	{kind} options: {e}	אפשרויות {kind}: {e}
 @msg	{kind} scale must be a positive number up to {_1}, not {scale}	קנה המידה של {kind} חייב להיות מספר חיובי עד {_1}, לא {scale}
 	{kind} Style Options…	אפשרויות סגנון {kind}…
 @msg	{kind} {field} `{s}`: {allowed}	{kind} {field} `{s}`: {allowed}
@@ -13416,9 +13261,7 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	{k} is too long (at most {MAX_TEXT} characters)	{k} ארוך מדי (לכל היותר {MAX_TEXT} תווים)
 @msg	{k} must be > 0	{k} חייב להיות > 0
 @msg	{k} must be a number (pt) or a length such as "210 mm"	{k} חייב להיות מספר (pt) או אורך כגון "210 mm"
-@msg	{k} must be a number from {min} to {max}	{k} חייב להיות מספר מ-{min} עד {max}
 @msg	{k} must be a number or "auto"	{k} חייב להיות מספר או "auto"
-@msg	{k} must be a string	{k} חייב להיות מחרוזת
 @msg	{k} must be text	{k} חייב להיות טקסט
 @msg	{k} must be true or false	{k} חייב להיות true או false
 @msg	{k} must be {{size?, position?}}	{k} חייב להיות {{size?, position?}}
@@ -13439,7 +13282,6 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	{label} currently requires a path, compound path, type, group, blend or symbol instance. Expand other objects first.	{label} דורש כעת נתיב, נתיב מורכב, טקסט, קבוצה, מיזוג או מופע סמל. יש להרחיב אובייקטים אחרים תחילה.
 @msg	{label} draws no faces for this object	{label} אינו מצייר פאות עבור אובייקט זה
 @msg	{label} draws the source art for this object instead of its 3D surface	{label} מצייר את גרפיקת המקור עבור אובייקט זה במקום את משטח התלת-ממד שלו
-@msg	{label} failed: {e}	{label} נכשל: {e}
 @msg	{label} files hold real numbers up to {max}, and the page of artboard {n}, {side} pt long, needs larger ones: choose PDF 1.6 or later without a PDF/X standard, or a smaller artboard	קובצי {label} מחזיקים מספרים ממשיים עד {max}, והעמוד של משטח היצירה {n}, באורך {side} pt, דורש מספרים גדולים יותר: יש לבחור PDF 1.6 ואילך ללא תקן PDF/X, או משטח יצירה קטן יותר
 @msg	{label} keeps 1 of the document's {n} artboards: the file reopens with one. Turn on Preserve Editing Capabilities to keep them all.	{label} שומר 1 מתוך {n} משטחי היצירה של המסמך: הקובץ נפתח מחדש עם אחד. יש להפעיל את 'שמירה על יכולות עריכה' כדי לשמור את כולם.
 @msg	{label} must be a number	{label} חייב להיות מספר
@@ -13447,7 +13289,6 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	{label} must be a number at most {max}	{label} חייב להיות מספר שלכל היותר {max}
 @msg	{label} must be a number from -1296 to 1296	{label} חייב להיות מספר מ--1296 עד 1296
 @msg	{label} must be a number from 1 to 10000	{label} חייב להיות מספר מ-1 עד 10000
-@msg	{label} must be a number from {min} to {max}	{label} חייב להיות מספר מ-{min} עד {max}
 @msg	{label} must be a number of at least 0.1	{label} חייב להיות מספר של 0.1 לפחות
 @msg	{label} must be a whole number from {min} to {max}	{label} חייב להיות מספר שלם מ-{min} עד {max}
 @msg	{label} must be at most {max} characters	{label} חייב להיות באורך של לכל היותר {max} תווים
@@ -13455,7 +13296,6 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	{label} on a group needs paths, compound paths, type, groups, clipping groups, blends and symbol instances: release or expand its {what} first.	{label} על קבוצה דורש נתיבים, נתיבים מורכבים, טקסט, קבוצות, קבוצות חיתוך, מיזוגים ומופעי סמלים: יש לשחרר או להרחיב תחילה את {what} שלה.
 @msg	{label} on a group takes at most {MAX_MEMBERS} objects	{label} על קבוצה מקבל לכל היותר {MAX_MEMBERS} אובייקטים
 @msg	{LABEL} produced an empty result	{LABEL} יצר תוצאה ריקה
-@msg	{label} produced an empty result	{label} הפיק תוצאה ריקה
 @msg	{label} produced an empty result: a line or other open path encloses no area; to include it, apply Object › Path › Outline Stroke to it first	{label} יצר תוצאה ריקה: קו או נתיב פתוח אחר אינו תוחם שטח; כדי לכלול אותו, יש להחיל עליו תחילה את אובייקט › נתיב › המרת קו מתאר לנתיב
 @msg	{label} requires a group holding a shape with at least two anchors	{label} דורש קבוצה המכילה צורה עם שתי נקודות עוגן לפחות
 @msg	{label} requires a shape with at least two anchors	{label} דורש צורה עם שני עוגנים לפחות
@@ -13469,13 +13309,10 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	{len} bytes is over the {MAX_CATALOG_BYTES}-byte limit	{len} בתים חורג ממגבלת {MAX_CATALOG_BYTES} הבתים
 @msg	{MAX_WAITING} script palette events already wait; this one was not kept	כבר ממתינים {MAX_WAITING} אירועים של לוח סקריפט; אירוע זה לא נשמר
 @msg	{message} (no window to ask in)	{message} (אין חלון שבו לשאול)
-@msg	{message}: {path}	{message}: {path}
 @msg	{method} needs a File	{method} דורש File
-@msg	{METRICS} is not available now	{METRICS} אינו זמין כעת
 @msg	{mode_key} is one of {ERASER_MODES}, not `{id}`	{mode_key} הוא אחד מתוך {ERASER_MODES}, לא `{id}`
 @msg	{mode_key} is one of {ERASER_MODES}, not {other}	{mode_key} הוא אחד מתוך {ERASER_MODES}, לא {other}
 	{ms} ms	{ms} מ"ש
-@msg	{m}: {path}	{m}: {path}
 	{name1} {value1}, {name2} {value2}	{name1} {value1}, {name2} {value2}
 	{name} (document)	{name} (מסמך)
 	{name} (spot)	{name} (ספוט)
@@ -13490,9 +13327,7 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	{name} is not an RGB profile	{name} אינו פרופיל RGB
 @msg	{name} Iterator.prototype.next was called on a value that is not a {name} Iterator	{name} Iterator.prototype.next נקרא על ערך שאינו {name} Iterator
 @msg	{name} must be a finite number	{name} חייב להיות מספר סופי
-@msg	{name} must be a number	{name} חייב להיות מספר
 @msg	{name} must be a TextFrame or null	{name} חייב להיות TextFrame או null
-@msg	{name} must be called with new	יש לקרוא ל-{name} עם new
 @msg	{name} must be from -1296 to 1296 points	{name} חייב להיות בין -1296 ל-1296 נקודות
 @msg	{name} must be from 1 to 10000 percent	{name} חייב להיות בין 1 ל-10000 אחוז
 @msg	{name} must be {range} (got {v})	{name} חייב להיות {range} (התקבל {v})
@@ -13504,7 +13339,6 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	{name}: CRC or size mismatch	{name}: אי-התאמה של CRC או גודל
 @msg	{name}: give a message	{name}: יש לציין הודעה
 @msg	{name}: give the text the field starts with	{name}: יש לציין את הטקסט שבו השדה מתחיל
-@msg	{name}: larger than {MAX_FILE} bytes	{name}: גדול מ-{MAX_FILE} בתים
 @msg	{name}: line {line}, column {column} of {file}: {e} (internal)	{name}: שורה {line}, עמודה {column} מתוך {file}: {e} (שגיאה פנימית)
 @msg	{name}: line {line}, column {column} of {file}: {e} (limit)	{name}: שורה {line}, עמודה {column} מתוך {file}: {e} (מגבלה)
 @msg	{name}: line {line}, column {column} of {file}: {e} (stopped)	{name}: שורה {line}, עמודה {column} מתוך {file}: {e} (נעצר)
@@ -13526,15 +13360,11 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	{name}: the text the field starts with is longer than 16 KiB	{name}: הטקסט שבו השדה מתחיל ארוך מ-16 KiB
 @msg	{name}: the title is longer than 256 bytes	{name}: הכותרת ארוכה מ-256 בתים
 @msg	{name}: the two frames are in different documents	{name}: שתי המסגרות נמצאות במסמכים שונים
-@msg	{name}: {_1}	{name}: {_1}
-@msg	{name}: {err}	{name}: {err}
-@msg	{name}: {e}	{name}: {e}
 @msg	{name}: {e} (internal)	{name}: {e} (שגיאה פנימית)
 @msg	{name}: {e} (limit)	{name}: {e} (מגבלה)
 @msg	{name}: {e} (stopped)	{name}: {e} (נעצר)
 @msg	{name}: {e} (syntax)	{name}: {e} (שגיאת תחביר)
 @msg	{name}: {e} (thrown)	{name}: {e} (נזרקה שגיאה)
-@msg	{name}: {m}	{name}: {m}
 @msg	{native}; its embedded preview can't be read either ({e})	{native}; לא ניתן לקרוא גם את התצוגה המקדימה המוטבעת שלו ({e})
 @msg	{none} (give ids, id or item to edit an object's)	{none} (יש לציין ids, id או item כדי לערוך את זה של אובייקט)
 @msg	{note}) ({more}	{note}) ({more}
@@ -13605,7 +13435,6 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	{n} type layers came in as pixels: the text isn't editable	{n} שכבות טקסט נטענו כפיקסלים: הטקסט אינו ניתן לעריכה
 @plural	{n} unnamed object left out: name it, or turn on Unnamed Objects in the panel menu.|{n} unnamed objects left out: name them, or turn on Unnamed Objects in the panel menu.	{n} אובייקט ללא שם הושמט: יש לתת לו שם, או להפעיל את 'אובייקטים ללא שם' בתפריט החלונית.|{n} אובייקטים ללא שם הושמטו: יש לתת להם שם, או להפעיל את 'אובייקטים ללא שם' בתפריט החלונית.|{n} אובייקטים ללא שם הושמטו: יש לתת להם שם, או להפעיל את 'אובייקטים ללא שם' בתפריט החלונית.
 @plural	{n} use|{n} uses	{n} שימוש|{n} שימושים|{n} שימושים
-@msg	{ON_LOCKED_ARTBOARD}: {list}	{ON_LOCKED_ARTBOARD}: {list}
 	{pages} in all, {count} per copy	{pages} בסך הכול, {count} לכל עותק
 	{page} of {count}	{page} מתוך {count}
 @msg	{paragraphs} paragraphs (limit {MAX_INPUT_RUNS})	{paragraphs} פסקאות (מגבלה {MAX_INPUT_RUNS})
@@ -13618,9 +13447,6 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	{path}: no file system here (pass dataBase64 to open; omit the path to get dataBase64)	{path}: אין כאן מערכת קבצים (יש להעביר dataBase64 לפתיחה; יש להשמיט את הנתיב כדי לקבל dataBase64)
 @msg	{path}: not a file	{path}: אינו קובץ
 @msg	{path}: not a PNG, JPEG, WebP, TIFF or BMP image	{path}: אינו תמונת PNG, JPEG, WebP, TIFF או BMP
-@msg	{path}: {error}	{path}: {error}
-@msg	{path}: {e}	{path}: {e}
-@msg	{path}: {SCRIPT_OPEN_TOO_LARGE}	{path}: {SCRIPT_OPEN_TOO_LARGE}
 	{people} contributors · {commits} commits	{people} תורמים · {commits} קומיטים
 	{percent}% opacity	{percent}% אטימות
 	{pos} of {total}: {name}	{pos} מתוך {total}: {name}
@@ -13647,7 +13473,6 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	{target} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead, or pass acknowledgeLoss: true to replace it anyway	{target} הוא הקובץ שממנו נקרא מסמך זה, וקריאתו השמיטה פריטים ({what}): כתיבה מעליו תאבד אותם לצמיתות. יש לכתוב קובץ אחר במקום זאת, או להעביר acknowledgeLoss: true כדי להחליף אותו בכל זאת
 	{time}, {calls}	{time}, {calls}
 	{title} (selection)	{title} (בחירה)
-@msg	{title}: not saved, so not closed	{title}: לא נשמר, ולכן לא נסגר
 	{toolbar}, in the {tool} group	{toolbar}, בקבוצת {tool}
 @msg	{tool} isn't in a toolbar group of several tools	{tool} אינו בקבוצת סרגל כלים של מספר כלים
 	{tool} Options	אפשרויות {tool}
@@ -13671,7 +13496,6 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	{what} is larger than {_1} MiB	{what} גדול מ-{_1} MiB
 @msg	{what} is longer than 255 bytes	{what} ארוך מ-255 בתים
 @msg	{what} is longer than {MAX_NAME_BYTES} bytes	{what} ארוך מ-{MAX_NAME_BYTES} בתים
-@msg	{what} is not a function	{what} אינה פונקציה
 @msg	{what} is not available yet	{what} אינו זמין עדיין
 @msg	{what} is not iterable	{what} אינו ניתן לאיטרציה
 @msg	{what} is outside the canvas	{what} נמצא מחוץ לקנבס
@@ -13679,25 +13503,18 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	{what} must be 0 or from {MIN_PAPER} to {MAX_PAPER}	{what} חייב להיות 0 או מ-{MIN_PAPER} עד {MAX_PAPER}
 @msg	{what} must be a color object	{what} חייב להיות אובייקט צבע
 @msg	{what} must be a File	{what} חייב להיות File
-@msg	{what} must be a finite number	{what} חייב להיות מספר סופי
 @msg	{what} must be a Matrix	{what} חייב להיות Matrix
-@msg	{what} must be a number	{what} חייב להיות מספר
 @msg	{what} must be a number above 0	{what} חייב להיות מספר גדול מ-0
-@msg	{what} must be a string	{what} חייב להיות מחרוזת
 @msg	{what} must be a string or a number	{what} חייב להיות מחרוזת או מספר
 @msg	{what} must be a whole number from 0 to {_1}	{what} חייב להיות מספר שלם מ-0 עד {_1}
 @msg	{what} must be a whole number from 1 or a range	{what} חייב להיות מספר שלם מ-1 ומעלה או טווח
-@msg	{what} must be a whole number from {lo} to {hi}	{what} חייב להיות מספר שלם מ-{lo} עד {hi}
-@msg	{what} must be a whole number from {min} to {max}	{what} חייב להיות מספר שלם מ-{min} עד {max}
 @msg	{what} must be a {c}	{what} חייב להיות {c}
 @msg	{what} must be a {enumeration} value	{what} חייב להיות ערך {enumeration}
-@msg	{what} must be a {e} value	{what} חייב להיות ערך {e}
 @msg	{what} must be an array of asset ids	{what} חייב להיות מערך של מזהי נכסים
 @msg	{what} must be an array of four numbers	{what} חייב להיות מערך של ארבעה מספרים
 @msg	{what} must be an array of lengths	{what} חייב להיות מערך של אורכים
 @msg	{what} must be an array of two numbers	{what} חייב להיות מערך של שני מספרים
 @msg	{what} must be an integer from 0 to 2^53 - 1	{what} חייב להיות מספר שלם מ-0 עד 2^53 - 1
-@msg	{what} must be an object	{what} חייב להיות אובייקט
 @msg	{what} must be an RGBColor	{what} חייב להיות RGBColor
 @msg	{what} must be an RGBColor, CMYKColor, GrayColor or LabColor	{what} חייב להיות RGBColor, CMYKColor, GrayColor או LabColor
 @msg	{what} must be at least 0.0001 and at most 1000	{what} חייב להיות לפחות 0.0001 ולכל היותר 1000
@@ -13706,13 +13523,10 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	{what} must be at most 3999856 points wide and tall	הרוחב והגובה של {what} חייבים להיות לכל היותר 3999856 נקודות
 @msg	{what} must be from 0 to 3999856 points	{what} חייב להיות מ-0 עד 3999856 נקודות
 @msg	{what} must be from {lo} to {hi}	{what} חייב להיות מ-{lo} עד {hi}
-@msg	{what} must be more than 0 and at most 3999856 points	{what} חייב להיות גדול מ-0 ולכל היותר 3999856 נקודות
-@msg	{what} must be true or false	{what} חייב להיות true או false
 @msg	{what} must have its right side right of its left side and its bottom below its top	ב-{what} הצד הימני חייב להיות מימין לצד השמאלי, והתחתית חייבת להיות מתחת לחלק העליון
 @msg	{what} must name a {kind}	{what} חייב לציין {kind}
 @msg	{what} named {new} already exists	{what} בשם {new} כבר קיים
 @msg	{what} names no {kind}: {name}	{what} אינו מציין {kind}: {name}
-@msg	{what} needs a File	{what} דורש File
 @msg	{what} needs a length that is not 0	{what} דורש אורך שאינו 0
 @msg	{what} points outside memory	{what} מצביע אל מחוץ לזיכרון
 @msg	{what} takes at most {MAX_DASHES} lengths	{what} מקבל לכל היותר {MAX_DASHES} אורכים
@@ -13744,7 +13558,6 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	{what}: this is not a list item	{what}: זה אינו פריט רשימה
 @msg	{what}: this is not a ScriptUI window	{what}: זה אינו חלון ScriptUI
 @msg	{what}: this is not a ScriptUI window or control	{what}: זה אינו חלון או פקד ScriptUI
-@msg	{what}: {m}	{what}: {m}
 @msg	{what}: {name} is not a language alternative array	{what}: {name} אינו מערך של חלופות שפה
 @msg	{what}: {name} is not a simple property	{what}: {name} אינו מאפיין פשוט
 @msg	{what}: {name} is not a valid property name	{what}: {name} אינו שם מאפיין תקין
@@ -13761,7 +13574,6 @@ variable-list-two	{0}, {1}	{0} ו{1}
 @msg	“{_1}” asks for a heavy budget (each run up to {minutes} minutes and {times} times the usual instructions): a person has to approve it in the desktop app, or pass `allowHeavy: true` in a session started with --allow-plugin-grants	“{_1}” מבקש תקציב חישוב כבד (כל הרצה עד {minutes} דקות ופי {times} מהפקודות הרגילות): אדם צריך לאשר זאת ביישום שולחן העבודה, או העבר `allowHeavy: true` בהפעלה שהותנעה עם --allow-plugin-grants
 	“{file}” is protected by a password.	“{file}” מוגן בסיסמה.
 	“{name}” already exists. Replace it?	“{name}” כבר קיים. להחליף אותו?
-@msg	“{name}” asks for a heavy budget (each run up to {minutes} minutes and {times} times the usual instructions): a person has to approve it in the desktop app, or pass `allowHeavy: true` in a session started with --allow-plugin-grants	“{name}” מבקש תקציב כבד (כל הפעלה עד {minutes} דקות ופי {times} מההוראות הרגילות): אדם צריך לאשר זאת ביישום שולחן העבודה, או להעביר `allowHeavy: true` בהפעלה שהותנעה עם --allow-plugin-grants
 @msg	“{name}” asks for the permissions {asked}: a person has to approve them in the desktop app, or pass `grant` in a session started with --allow-plugin-grants	“{name}” מבקש את ההרשאות {asked}: אדם צריך לאשר אותן ביישום שולחן העבודה, או העבר `grant` בהפעלה שהותנעה עם --allow-plugin-grants
 @msg	“{name}” is another module than the plug-in with id {_1} and would get the settings and cache kept for it: install it with `replace: true` once the user agrees	“{name}” הוא מודול שונה מהתוסף עם מזהה {_1} והיה מקבל את ההגדרות ואת המטמון שנשמרו עבורו: יש להתקין אותו עם `replace: true` לאחר שהמשתמש יסכים
 @msg	“{name}” is not a file	“{name}” אינו קובץ
