@@ -290,6 +290,7 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("dc-shared-edge", include_bytes!("../../../assets/icons/dc-shared-edge.svg")),
     ("dc-shared-points", include_bytes!("../../../assets/icons/dc-shared-points.svg")),
     ("dc-shear", include_bytes!("../../../assets/icons/dc-shear.svg")),
+    ("dc-shortcut-halo", include_bytes!("../../../assets/icons/dc-shortcut-halo.svg")),
     ("dc-slice", include_bytes!("../../../assets/icons/dc-slice.svg")),
     ("dc-slice-select", include_bytes!("../../../assets/icons/dc-slice-select.svg")),
     ("dc-slice-tool", include_bytes!("../../../assets/icons/dc-slice-tool.svg")),
