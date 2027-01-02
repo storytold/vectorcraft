@@ -483,7 +483,7 @@ unread-kind	whole blends and masked objects with symbols that are left out	მ�
 	Scribble	ჯღაბნა
 	Search AmbientCG Materials	AmbientCG-ის მასალების ძიება
 	Search Art and Text	ნახატისა და ტექსტის ძიება
-	Search Commands Also Finds Settings Inside Panels and Dialogs	„ბრძანებების ძებნა“ პანელებისა და დიალოგების პარამეტრებსაც პოულობს
+	Search Commands Also Finds Settings Inside Panels and Dialogs	„ბრძანებების ძიება“ პანელებისა და დიალოგების პარამეტრებსაც პოულობს
 	Select Blends and Envelopes by Artwork	გადასვლებისა და გარსების მონიშვნა ნახატით
 	Select Gradient Midpoint	გრადიენტის შუა წერტილის მონიშვნა
 	Select Only the Shapes When Releasing a Repeater	გამმეორებლის მოხსნისას მხოლოდ ფიგურების მონიშვნა
@@ -1053,7 +1053,7 @@ unread-kind	whole blends and masked objects with symbols that are left out	მ�
 	Hide thumbnails	ესკიზების დამალვა
 	Hiragana	ჰირაგანა
 	Horizontal Offset	ჰორიზონტალური წანაცვლება
-	Hundreds of icons are redrawn, and the tools have new cursors. Many more menu commands show an icon on your own toolbars. Tool Icon Size makes the tools larger.	ასობით ხატულა ხელახლა დაიხატა, ხელსაწყოებს კი ახალი კურსორები აქვს. მენიუს კიდევ ბევრ ბრძანებას აქვს ხატულა თქვენს საკუთარ ხელსაწყოთა ზოლებზე. „ხელსაწყოს ხატულის ზომა“ ხელსაწყოებს ადიდებს.
+	Hundreds of icons are redrawn, and the tools have new cursors. Many more menu commands show an icon on your own toolbars. Tool Icon Size makes the tools larger.	ასობით ხატულა ხელახლა დაიხატა, ხელსაწყოებს კი ახალი კურსორები აქვს. მენიუს კიდევ ბევრ ბრძანებას აქვს ხატულა თქვენს საკუთარ ხელსაწყოთა ზოლებზე. „ხელსაწყოების ხატულების ზომა“ ხელსაწყოებს ადიდებს.
 	Ideograph	იეროგლიფი
 	Image clipping	გამოსახულების მოჭრა
 	Image color masks	გამოსახულების ფერის ნიღბები
@@ -1522,8 +1522,8 @@ unread-kind	whole blends and masked objects with symbols that are left out	მ�
 	Separate sizes with commas	ზომები მძიმეებით გამოყავით
 	Serial Port	მიმდევრობითი პორტი
 	Set Fixed Count to 0 to use this option.	ამ პარამეტრის გამოსაყენებლად „ფიქსირებული რაოდენობა“ დააყენეთ 0-ზე.
-	Set Fixed Segments to 0 to use this option.	ამ პარამეტრის გამოსაყენებლად „ფიქსირებული სეგმენტები“ დააყენეთ 0-ზე.
-	Set Fixed Stripes to 0 to use this option.	ამ პარამეტრის გამოსაყენებლად „ფიქსირებული ზოლები“ დააყენეთ 0-ზე.
+	Set Fixed Segments to 0 to use this option.	ამ პარამეტრის გამოსაყენებლად „სეგმენტების ფიქსირებული რაოდენობა“ დააყენეთ 0-ზე.
+	Set Fixed Stripes to 0 to use this option.	ამ პარამეტრის გამოსაყენებლად „ზოლების ფიქსირებული რაოდენობა“ დააყენეთ 0-ზე.
 	Set Gutters In	შუალედების ერთეული
 	Set Mode to Distance to use this option.	ამ პარამეტრის გამოსაყენებლად „რეჟიმში“ აირჩიეთ „მანძილი“.
 	Set Opacity to {percent}%	გაუმჭვირვალობის დაყენება {percent}%-ზე
@@ -1699,7 +1699,7 @@ unread-kind	whole blends and masked objects with symbols that are left out	მ�
 	The documents close once their files are written.	დოკუმენტები მათი ფაილების ჩაწერისთანავე დაიხურება.
 	The drawing dragged from changed through Undo or Redo.	ნახაზი, საიდანაც ობიექტი გადმოათრიეთ, დაბრუნებით ან ხელახლა შესრულებით შეიცვალა.
 	The drawing or the font changed before the kerning was ready. Choose Auto Space and Kern again.	ნახაზი ან შრიფტი კერნინგის მომზადებამდე შეიცვალა. ხელახლა აირჩიეთ „ავტომატური დაშორება და კერნინგი“.
-	The dropped files could not be read. Add them with Import Fonts.	ჩაგდებული ფაილების წაკითხვა ვერ მოხერხდა. დაამატეთ ისინი ბრძანებით „შრიფტების იმპორტი“.
+	The dropped files could not be read. Add them with Import Fonts.	ჩაგდებული ფაილების წაკითხვა ვერ მოხერხდა. დაამატეთ ისინი ბრძანებით „შრიფტების იმპორტირება“.
 	The editable layers look different from the PDF artwork. Choose which version to open.	რედაქტირებადი შრეები PDF-ის ნახატისგან განსხვავებულად გამოიყურება. აირჩიეთ, რომელი ვერსია გაიხსნას.
 	The editor added kerning pairs.	რედაქტორმა კერნინგის წყვილები დაამატა.
 	The editor found no new kerning pairs.	რედაქტორმა კერნინგის ახალი წყვილები ვერ იპოვა.
@@ -1793,7 +1793,7 @@ unread-kind	whole blends and masked objects with symbols that are left out	მ�
 	Turn Your Drawings into a Font	აქციეთ თქვენი ნახატები შრიფტად
 	Turn each selected object or group into a character. You can also drag art from the canvas onto this window.	აქციეთ თითოეული მონიშნული ობიექტი ან ჯგუფი სიმბოლოდ. ნახატის ტილოდან ამ ფანჯარაში გადათრევაც შეგიძლიათ.
 	Turn filled shapes into strokes along their middle. Select them and choose Object › Plug-ins › Path Precision Tools › Centerline. Variable Width keeps the thick and thin parts of strokes with open ends.	აქციეთ შევსებული ფიგურები მათ შუაში გამავალ კონტურებად. მონიშნეთ ისინი და აირჩიეთ ობიექტი › პლაგინები › ტრაექტორიების ზუსტი ხელსაწყოები › ღერძული ხაზი. „ცვლადი სიგანე“ ღია ბოლოების მქონე კონტურების მსხვილ და წვრილ ნაწილებს ინარჩუნებს.
-	Turn it on, and Help › Search Commands also finds settings inside panels, dialogs and Preferences.	ჩართეთ და „დახმარება › ბრძანებების ძებნა“ პანელების, დიალოგებისა და პარამეტრების ფანჯრის პარამეტრებსაც იპოვის.
+	Turn it on, and Help › Search Commands also finds settings inside panels, dialogs and Preferences.	ჩართეთ და „დახმარება › ბრძანებების ძიება“ პანელების, დიალოგებისა და პარამეტრების ფანჯრის პარამეტრებსაც იპოვის.
 	Turn on Move Artwork with Artboard or Scale Artwork with Artboard to use this option.	ამ პარამეტრის გამოსაყენებლად ჩართეთ „ნახატის გადაადგილება სამუშაო დაფასთან ერთად“ ან „ნახატის მასშტაბირება სამუშაო დაფასთან ერთად“.
 	Turn on Rotate by Tone to use this option.	ამ პარამეტრის გამოსაყენებლად ჩართეთ „ტონის მიხედვით შემობრუნება“.
 	Turn on Save Changes to File Automatically, and the app saves the .vectorcraft document in front every few minutes. Save a new document yourself the first time, in the .vectorcraft format.	ჩართეთ „ცვლილებების ფაილში ავტომატურად შენახვა“, და აპი წინა პლანზე მყოფ .vectorcraft დოკუმენტს ყოველ რამდენიმე წუთში შეინახავს. ახალი დოკუმენტი პირველად თავად შეინახეთ .vectorcraft ფორმატში.
@@ -2307,7 +2307,7 @@ file-filter	ZIP Archive	ZIP არქივი
 	Save Geometry Style…	გეომეტრიის სტილის შენახვა…
 	Scale (%):	მასშტაბი (%):
 	Screening	რასტრის ტიპი
-	Search Commands	ბრძანებების ძებნა
+	Search Commands	ბრძანებების ძიება
 	Search and download CC0 materials from ambientCG. Your search terms and network requests go to this external service.	მოძებნეთ და ჩამოტვირთეთ CC0 მასალები ambientCG-დან. თქვენი საძიებო სიტყვები და ქსელური მოთხოვნები ამ გარე სერვისს ეგზავნება.
 	Search materials	მასალების ძიება
 	Search to find available material texture sets.	ხელმისაწვდომი მასალების ტექსტურების ნაკრებების საპოვნელად გამოიყენეთ ძიება.
@@ -3230,7 +3230,7 @@ preflight-output	Screen	ეკრანი
 	Update check is not supported in the web browser.	განახლებების შემოწმება ვებბრაუზერში მხარდაჭერილი არ არის.
 	VectorCraft Nightly's updates come from ArtCraft Launcher.	VectorCraft Nightly-ს ArtCraft Launcher აახლებს.
 @msgplural	{n} RGB colour|{n} RGB colours	{n} RGB ფერი|{n} RGB ფერი
-@msgplural	{n} RGB image that is written in RGB, not CMYK: to write it in CMYK, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset|{n} RGB images that are written in RGB, not CMYK: to write them in CMYK, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset	{n} RGB გამოსახულება, რომელიც CMYK-ის ნაცვლად RGB-ში იწერება: CMYK-ში ჩასაწერად აირჩიეთ „გამოტანა“ › „ფერის გარდაქმნა“ › „სამიზნეში გარდაქმნა“ CMYK დანიშნულებით ან პრესეტი PDF/X-1a:2001|{n} RGB გამოსახულება, რომელიც CMYK-ის ნაცვლად RGB-ში იწერება: CMYK-ში ჩასაწერად აირჩიეთ „გამოტანა“ › „ფერის გარდაქმნა“ › „სამიზნეში გარდაქმნა“ CMYK დანიშნულებით ან პრესეტი PDF/X-1a:2001
+@msgplural	{n} RGB image that is written in RGB, not CMYK: to write it in CMYK, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset|{n} RGB images that are written in RGB, not CMYK: to write them in CMYK, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset	{n} RGB გამოსახულება, რომელიც CMYK-ის ნაცვლად RGB-ში იწერება: CMYK-ში ჩასაწერად აირჩიეთ „გამოტანა“ › „ფერის გარდაქმნა“ › „სამიზნეში გადაყვანა“ CMYK დანიშნულებით ან პრესეტი PDF/X-1a:2001|{n} RGB გამოსახულება, რომელიც CMYK-ის ნაცვლად RGB-ში იწერება: CMYK-ში ჩასაწერად აირჩიეთ „გამოტანა“ › „ფერის გარდაქმნა“ › „სამიზნეში გადაყვანა“ CMYK დანიშნულებით ან პრესეტი PDF/X-1a:2001
 @msgplural	{n} RGB image|{n} RGB images	{n} RGB გამოსახულება|{n} RGB გამოსახულება
 @msg	this CMYK document has {converted}; and {kept}	ამ CMYK დოკუმენტშია {converted}; ასევე {kept}
 @msg	this CMYK document has {contents}	ამ CMYK დოკუმენტშია {contents}
@@ -6341,7 +6341,7 @@ preflight-output	Screen	ეკრანი
 	ArtCraft Website	ArtCraft-ის ვებსაიტი
 	VectorCraft on getartcraft.com	VectorCraft getartcraft.com-ზე
 	VectorCraft on GitHub	VectorCraft GitHub-ზე
-	Search Commands…	ბრძანებების ძებნა…
+	Search Commands…	ბრძანებების ძიება…
 	VectorCraft Help…	VectorCraft-ის დახმარება…
 	Automatic	ავტომატური
 	Isolate Selected Group	მონიშნული ჯგუფის იზოლირება
@@ -6582,7 +6582,7 @@ lighting	Light	სინათლე
 	Import Keyboard Shortcuts…	კლავიატურის მალსახმობების იმპორტირება…
 	Justify all lines	ყველა სტრიქონის ორმხრივი სწორება
 	Align Text to Top	ზემოთ სწორება
-	Center Text Vertically	ცენტრში სწორება
+	Center Text Vertically	ვერტიკალურად ცენტრში სწორება
 	Align Text to Bottom	ქვემოთ სწორება
 	Justify Text Vertically	ვერტიკალური ორმხრივი სწორება
 	Justify with last line aligned left	ორმხრივი სწორება, ბოლო სტრიქონი მარცხნივ
@@ -6784,7 +6784,7 @@ lighting	Light	სინათლე
 	Search commands, tools, panels and effects	ბრძანებების, ხელსაწყოების, პანელებისა და ეფექტების ძიება
 	Style:	სტილი:
 	Switch workspace	სამუშაო სივრცის გადართვა
-	Search commands	ბრძანებების ძებნა
+	Search commands	ბრძანებების ძიება
 	Show all open documents	ყველა ღია დოკუმენტის ჩვენება
 	Use 	გამოიყენეთ 
 	 the object to select  |  	 ობიექტზე — მოსანიშნად  |  
@@ -7688,7 +7688,7 @@ digits	Malayalam	მალაიალამური
 	Center-Justified Tab	ცენტრით სწორებული ტაბულაცია
 	Above Text	ტექსტის ზემოთ
 	Position Panel Above Text	პანელის ტექსტის ზემოთ განთავსება
-	Click to add a tab stop, drag to move it, drag it off the ruler to delete it	დაწკაპეთ ტაბულაციის პოზიციის დასამატებლად, გადაათრიეთ გადასაადგილებლად, სახაზავიდან გაიტანეთ წასაშლელად
+	Click to add a tab stop, drag to move it, drag it off the ruler to delete it	დაწკაპეთ ტაბულაციის გაჩერების დასამატებლად, გადაათრიეთ გადასაადგილებლად, სახაზავიდან გაიტანეთ წასაშლელად
 	Decimal-Justified Tab	ათწილადი მძიმით სწორებული ტაბულაცია
 	Delete Tab	ტაბულაციის წაშლა
 	Leader:	შემავსებელი:
@@ -8273,7 +8273,7 @@ page-box	Trim	საბოლოო ზომა
 	Convert {name} to process	პროცესულად გარდაქმნა: {name}
 	Keep {name} as spot	სპოტ-ფერად დატოვება: {name}
 	Default Printer	ნაგულისხმევი პრინტერი
-	Document Ink Options	დოკუმენტის საღებავების პარამეტრები
+	Document Ink Options	დოკუმენტის მელნების პარამეტრები
 	Download:	ჩამოტვირთვა:
 	Drag the art to move it on the paper	გადაათრიეთ ნახატი ქაღალდზე გადასაადგილებლად
 	Each page prints as one image, at the document's raster effects resolution.	ყოველი გვერდი იბეჭდება ერთ გამოსახულებად, დოკუმენტის რასტრული ეფექტების გარჩევადობით.
@@ -11635,7 +11635,7 @@ arrowhead	Feather	ბუმბული
 	Create Compound Path From Ellipses	ელიფსებიდან შედგენილი ტრაექტორიის შექმნა
 	Fill Grid	ბადის შევსება
 	Select two or more objects, or a group	მონიშნეთ ორი ან მეტი ობიექტი, ან ჯგუფი
-	Back	უკნიდან
+	Back	უკან
 	Both sides	ორივე მხარე
 	Classic	კლასიკური
 	Cove	ღარი
