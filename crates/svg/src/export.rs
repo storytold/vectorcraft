@@ -44,7 +44,7 @@ pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
 use nodes::{BlendSearch, BlendsInside, ClipRegions, DrawnRuns, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
-use nodes::{MAX_SYMBOL_NEST, SHALLOW_SYMBOL_NEST};
+use nodes::{MAX_SYMBOL_NEST, SHALLOW_SYMBOL_NEST, UNREADABLE_SYMBOLS};
 pub(crate) use outlined::{FEATHER, GLOW, OUTLINED};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
@@ -141,10 +141,12 @@ fn export_scoped(
     let mut attempt = written(MAX_SYMBOL_NEST);
     // Many nested symbols can take a file past the depth or the number of elements that import reads, with
     // filters, masks and groups in each or several instances in each. Fewer symbols are then written inside
-    // one another, if import reads that file.
+    // one another, if import reads that file. If it reads neither, the whole one is kept, with a warning.
     if attempt.end.deep_symbols && !attempt.end.stopped && crate::import::refused(&attempt.out.svg) {
         let shallow = written(SHALLOW_SYMBOL_NEST);
-        if !crate::import::refused(&shallow.out.svg) {
+        if crate::import::refused(&shallow.out.svg) {
+            attempt.out.warnings.push(UNREADABLE_SYMBOLS.into());
+        } else {
             attempt = shallow;
         }
     }

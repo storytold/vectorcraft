@@ -111,9 +111,9 @@ fn parse(svg: &str) -> Result<roxmltree::Document<'_>, SvgError> {
 }
 
 /// Whether import refuses `svg`, an exported file, because its elements nest too deep or expand to too
-/// many, references followed.
+/// many, references followed. The limits are those of opening `svg` by itself ([`chunks::reading`]).
 pub(crate) fn refused(svg: &str) -> bool {
-    Source::of(svg, &mut budget::Cost::default()).map_or(true, |s| depth::height(&s.xml, MAX_ELEMENT_DEPTH).is_none())
+    chunks::reading(svg, || Source::of(svg, &mut budget::Cost::default()).map_or(true, |s| depth::height(&s.xml, MAX_ELEMENT_DEPTH).is_none()))
 }
 
 /// The texts [`Source::read`] makes of an SVG: with only colors usvg reads, then with its custom

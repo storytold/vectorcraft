@@ -79,12 +79,16 @@ struct WrittenSymbol {
 }
 
 impl WrittenSymbol {
-    /// Whether the definition holds what an instance in `symbols` symbols and `inlines` inline graphics
-    /// shows of the symbol's art, where at most `most` symbols may be in one another.
-    fn holds_art(&self, symbols: u32, inlines: u32, most: u32) -> bool {
-        symbols + self.symbol_levels <= most
-            && inlines + self.inline_levels <= MAX_INLINE_NEST
-            && self.cut_at.is_none_or(|(s, i)| symbols >= s && inlines >= i)
+    /// Whether an instance in `symbols` symbols and `inlines` inline graphics could not show more of the
+    /// symbol's art than the definition holds.
+    fn holds_art(&self, symbols: u32, inlines: u32) -> bool {
+        self.cut_at.is_none_or(|(s, i)| symbols >= s && inlines >= i)
+    }
+
+    /// Whether the art in the definition stays within the limits for nesting in an instance that is in
+    /// `symbols` symbols and `inlines` inline graphics, where at most `most` symbols may be in one another.
+    fn fits(&self, symbols: u32, inlines: u32, most: u32) -> bool {
+        symbols + self.symbol_levels <= most && inlines + self.inline_levels <= MAX_INLINE_NEST
     }
 
     /// Returns whether the definition serves the instance's pattern nesting, link context, and mask context.
@@ -348,6 +352,9 @@ pub(super) const SHALLOW_SYMBOL_NEST: u32 = 8;
 
 /// What an export leaves out past [`MAX_SYMBOL_NEST`].
 const NESTED_SYMBOLS: &str = "symbols nested too deep in one another are left out";
+
+/// What an export says of a file that import refuses with [`SHALLOW_SYMBOL_NEST`] too.
+pub(super) const UNREADABLE_SYMBOLS: &str = "the symbols nested in one another are too many or too deep for VectorCraft to open this file";
 
 /// How deep inline graphics may sit in the type of one another's art. The canvas draws fewer of them
 /// ([`vectorcraft_doc::MAX_INLINE_DEPTH`]).
@@ -4636,7 +4643,8 @@ impl Writer<'_> {
         let (symbols, inlines) = (self.symbol_nest, self.inline_nest);
         let most = self.max_symbol_nest;
         let any_art = self.cut_symbols >= MAX_CUT_SYMBOLS || !text_left;
-        let serves = |w: &WrittenSymbol| w.serves(nest, in_link, in_mask) && (any_art || w.holds_art(symbols, inlines, most));
+        let in_context = |w: &WrittenSymbol| w.serves(nest, in_link, in_mask);
+        let serves = |w: &WrittenSymbol| in_context(w) && w.fits(symbols, inlines, most) && (any_art || w.holds_art(symbols, inlines));
         // A `<use>` that would take the placed 9-slice art past `MAX_SYMBOL_NODES` gives way to
         // the instance's own art, which leaves out the instances that don't fit.
         if let Some(written) = written_symbol(defs, variant, &sizes, text_left, serves) {
@@ -4665,6 +4673,12 @@ impl Writer<'_> {
             }
             self.warn_shared_blends(&id, isolated);
             return Some((id, own_placement));
+        }
+        // With no more definitions to write for other depths, an instance for which all of them nest too
+        // deep has its own art, which counts toward `MAX_SYMBOL_TEXT`.
+        let mut usable = defs.iter().flatten().filter(|w| in_context(w)).peekable();
+        if any_art && usable.peek().is_some() && usable.all(|w| !w.fits(symbols, inlines, most)) {
+            return None;
         }
         // A knockout shape shares its element's definitions, so they are no copies it repeats. Where
         // the element took the one written for use in a live filter or inside an `<a>`, the shape's own
@@ -5165,6 +5179,29 @@ mod path_format_tests {
             let opened = crate::import_with_report(&svg).map(|_| ()).map_err(|e| e.to_string());
             assert_eq!(opened, Ok(()), "each on the page: {each_on_page}");
         }
+    }
+
+    /// A file that is refused when it is opened, also with fewer nested symbols, comes with a warning.
+    #[test]
+    fn nested_symbols_with_too_many_objects_at_any_depth_are_reported() {
+        let mut doc = Document::new(100.0, 100.0);
+        let look = Appearance::basic(Paint::solid(Color::rgb8(18, 171, 52)), Paint::None, 0.0);
+        let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        for level in 0..12 {
+            let symbol = format!("Level {level}");
+            doc.symbols.push(vectorcraft_doc::Symbol { name: symbol.clone(), art: std::sync::Arc::new(art), dynamic: false });
+            let instances = (0..8).map(|i| {
+                let kind = NodeKind::SymbolInstance { symbol: symbol.clone(), xf: Affine::translate((f64::from(i) * 20.0, 0.0)) };
+                std::sync::Arc::new(Node::new(doc.alloc_id(), kind))
+            });
+            let instances = instances.collect();
+            art = Node::group(doc.alloc_id(), instances);
+        }
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, art).unwrap();
+        let (svg, warnings) = vectorcraft_doc::depth::with_deep_stack(|| crate::export_with_report(&doc, &crate::ExportOptions::default()));
+        assert_eq!(warnings, [UNREADABLE_SYMBOLS]);
+        assert!(crate::import_with_report(&svg).is_err(), "the file opens");
     }
 
     /// A symbol whose art is cut off in the innermost of too many nested symbols is written whole for an
@@ -5697,6 +5734,35 @@ mod symbol_copy_tests {
         SYMBOL_TEXT_LIMIT.set(whole);
         let warned = out.warnings.iter().any(|w| w == SYMBOL_TEXT);
         (out, warned)
+    }
+
+    /// At the text limit, an instance in too many others for its symbol's definition is left out.
+    #[test]
+    fn symbols_stay_within_their_depth_at_the_text_limit() {
+        use craft_svg::tree::usvg::roxmltree::{Document as Xml, Node as Element, ParsingOptions};
+
+        /// How many `<use>` elements are in one another in `e`, references followed.
+        fn nested_uses<'a, 'i>(xml: &'a Xml<'i>, e: Element<'a, 'i>) -> usize {
+            let target = e.attribute(("http://www.w3.org/1999/xlink", "href")).and_then(|href| href.strip_prefix('#'));
+            let used = target.filter(|_| e.has_tag_name("use")).and_then(|id| xml.descendants().find(|d| d.attribute("id") == Some(id)));
+            let own = usize::from(used.is_some());
+            let drawn = e.children().filter(|c| !c.has_tag_name("defs") && !c.has_tag_name("symbol"));
+            own + drawn.chain(used.into_iter().flat_map(|u| u.children())).map(|c| nested_uses(xml, c)).max().unwrap_or(0)
+        }
+
+        let mut doc = Document::new(100.0, 100.0);
+        let look = Appearance::basic(Paint::solid(Color::rgb8(18, 171, 52)), Paint::None, 0.0);
+        let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        for level in 1..=60 {
+            let name = format!("Level {level}");
+            doc.symbols.push(Symbol { name: name.clone(), art: std::sync::Arc::new(art), dynamic: false });
+            art = placed(doc.alloc_id(), &name, Affine::IDENTITY);
+        }
+        add_instance(&mut doc, "Level 40", Affine::IDENTITY);
+        add_instance(&mut doc, "Level 60", Affine::IDENTITY);
+        let (svg, warned) = vectorcraft_doc::depth::with_deep_stack(|| export_within(0, &doc));
+        let xml = Xml::parse_with_options(&svg, ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+        assert_eq!((nested_uses(&xml, xml.root_element()), warned), (40, true), "{svg}");
     }
 
     /// At the text limit, a scaled instance uses the base definition's gradient image.
