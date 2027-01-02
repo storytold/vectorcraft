@@ -2427,13 +2427,13 @@ fn writes_object_data(doc: &Document, hidden: HiddenObjects) -> bool {
         strokes: HashSet::new(),
     };
     for layer in &mounted.layers {
-        art.left.push((layer.clone(), Around { with_hidden: !omits || !layer.visible, only_clips: false, redrawn: false }, true));
+        art.left.push((layer.clone(), Around { with_hidden: !omits || !layer.visible, ..Around::default() }, true));
     }
     art.any(keeps_data)
 }
 
 /// What the objects around an object mean for how the file holds it.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct Around {
     /// Hidden objects are written, as in a hidden layer.
     with_hidden: bool,
@@ -2444,6 +2444,9 @@ struct Around {
     /// ([`reshapes_art`]), blended, reflected or stretched, in the copies of a Repeat, in type as an inline
     /// graphic or along the stroke of a brush.
     redrawn: bool,
+    /// Paths can be scaled or turned while their effects stay as they are, which can give a clipping path an
+    /// outline ([`can_gain_outline`]).
+    placed: bool,
 }
 
 /// Art outside the layers that an object shows.
@@ -2486,7 +2489,8 @@ impl WrittenObjects<'_> {
             let redrawn = around.redrawn || reshapes_art(&n) || matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_));
             let around = Around { redrawn, ..around };
             // The members of a compound path give it their outlines and are not painted themselves.
-            if let Some(clip) = n.clipping_path().filter(|clip| vectorcraft_effects::clip_outline(clip).is_none()) {
+            let hides = |clip: &Arc<Node>| !can_gain_outline(clip, around.placed) && vectorcraft_effects::clip_outline(clip).is_none();
+            if let Some(clip) = n.clipping_path().filter(|clip| hides(clip)) {
                 // Nothing to clip by hides the clipped art. The path that the type is in still paints.
                 if clip.clip_paint().background.is_some() {
                     self.left.push((clip.clone(), Around { only_clips: true, ..around }, false));
@@ -2508,7 +2512,7 @@ impl WrittenObjects<'_> {
     fn add_shown_by(&mut self, n: &Node, around: Around) {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, xf } => {
-                let around = Around { redrawn: around.redrawn || !keeps_corners(*xf), ..around };
+                let around = Around { redrawn: around.redrawn || !keeps_corners(*xf), placed: around.placed || !only_moves(*xf), ..around };
                 let changes = &n.extras().symbol_overrides;
                 if changes.is_empty() {
                     self.add(ShownArt::Symbol(symbol.clone()), around);
@@ -2518,14 +2522,14 @@ impl WrittenObjects<'_> {
                     self.left.push((Arc::new(vectorcraft_doc::symbol_overrides::dynamic_art(art, n)), around, true));
                 }
             }
-            NodeKind::PlacedDocument(p) => self.add(ShownArt::File(p.key.clone()), around),
+            NodeKind::PlacedDocument(p) => self.add(ShownArt::File(p.key.clone()), Around { placed: true, ..around }),
             // Type with inline graphics is written as its outlines and the art of the graphics, which the type can
             // turn and stretch. Those that don't fit in the type's frame are not written.
             NodeKind::Text(t) if !around.only_clips && vectorcraft_effects::inline_symbols(n).next().is_some() => {
                 let t = self.doc.inline_resolved(t);
                 for graphic in &vectorcraft_text::laid_out(&t).inlines {
                     if let Some(art) = t.runs.get(graphic.run).and_then(|r| r.inline.as_ref()) {
-                        self.add(ShownArt::Symbol(art.symbol.clone()), Around { redrawn: true, ..around });
+                        self.add(ShownArt::Symbol(art.symbol.clone()), Around { redrawn: true, placed: true, ..around });
                     }
                 }
             }
@@ -2544,7 +2548,7 @@ impl WrittenObjects<'_> {
     /// Adds the art of the pattern that `paint` is of.
     fn add_pattern(&mut self, paint: &Paint, around: Around) {
         if let Paint::Pattern { pattern, .. } = paint {
-            self.add(ShownArt::Pattern(pattern.clone()), around);
+            self.add(ShownArt::Pattern(pattern.clone()), Around { placed: true, ..around });
         }
     }
 
@@ -2572,7 +2576,7 @@ impl WrittenObjects<'_> {
         let Some((brush, stroke)) = self.brushes.resolved_stroke(self.doc, s).filter(|(brush, _)| brush.has_art()) else { return false };
         if s.opacity > 0.0 {
             let path = || if around.redrawn { None } else { n.stroke_path() };
-            let inside = Around { with_hidden: false, redrawn: true, ..around };
+            let inside = Around { with_hidden: false, redrawn: true, placed: true, ..around };
             for (tile, art) in brush.drawn_art(n, &stroke, path) {
                 if self.strokes.insert((s.brush_placement.clone(), name.clone(), tile, inside)) {
                     self.left.push((Arc::new(art.clone()), inside, true));
@@ -2615,6 +2619,12 @@ fn keeps_corners(xf: Affine) -> bool {
     let [a, b, c, d, ..] = xf.as_coeffs();
     let size = a.abs().max(b.abs());
     size > 0.0 && (a - d).abs().max((b + c).abs()) <= 1e-9 * size
+}
+
+/// Does `xf` move paths without scaling or turning them?
+fn only_moves(xf: Affine) -> bool {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    [a - 1.0, b, c, d - 1.0].iter().all(|v| v.abs() <= 1e-9)
 }
 
 /// Can `n` and the objects in it be written as other paths than they have: under an effect that reshapes or

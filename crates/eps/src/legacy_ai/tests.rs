@@ -5987,7 +5987,8 @@ fn a_repeater_symbol_in_an_opacity_mask_takes_nothing_from_the_shown_ones() {
 }
 
 /// Art that a symbol's clipping path hides at the size of the symbol is written for an instance whose
-/// size gives that path an outline: two bars that an effect moves apart overlap at twice the size.
+/// size gives that path an outline: two bars that an effect moves apart overlap at twice the size. The note on
+/// the art is reported when the art is written.
 #[test]
 fn a_clipping_path_with_an_outline_only_in_a_scaled_instance_shows_its_art() {
     let columns = |scale: f64| {
@@ -6000,16 +6001,17 @@ fn a_clipping_path_with_an_outline_only_in_a_scaled_instance_shows_its_art() {
         clip.extras_mut().clip_intersect = true;
         let mut art = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), red(), Paint::None);
         art.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveV": 1})));
+        art.edit_attrs(|a| a.note = "Cut twice".into());
         let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
         let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(group)]));
         doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Clipped".into(), art });
         let shown = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::scale_non_uniform(scale, 1.0) });
         doc.insert(doc.default_layer(), 0, shown).unwrap();
         let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
-        red_columns(&crate::import(&out.bytes).unwrap().document)
+        (red_columns(&crate::import(&out.bytes).unwrap().document), out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES))
     };
-    assert_eq!(columns(1.0), None, "the bars are apart");
-    assert_eq!(columns(2.0), Some((100, 119)), "the bars overlap");
+    assert_eq!(columns(1.0), (None, false), "the bars are apart");
+    assert_eq!(columns(2.0), (Some((100, 119)), true), "the bars overlap");
 }
 
 /// A Pathfinder effect takes in the art that a clipping path without an outline hides, in its group and in

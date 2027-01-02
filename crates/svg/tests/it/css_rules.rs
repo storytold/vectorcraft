@@ -422,31 +422,36 @@ fn a_gradient_with_translucent_stops_looks_like_the_canvas_when_css_premultiplie
     }
 }
 
-/// CSS moves a position before an earlier stop's up to it. The stops of a mirrored conic gradient that are out
-/// of order are written mirrored, and the opacity between them is that of the canvas on the mirrored turn.
+/// CSS moves a position before an earlier stop's up to it. A gradient with stops out of order is written with
+/// stops in order, and the opacity on both sides of the jump between them is that of the canvas, also on the
+/// turn of a mirrored conic gradient.
 #[test]
-fn a_mirrored_conic_gradient_with_stops_out_of_order_keeps_its_opacity() {
+fn a_gradient_with_stops_out_of_order_keeps_its_opacity() {
     let stop = |at: f32, color: Color, opacity: f32| GradientStop { opacity, ..GradientStop::new(at, color) };
     let stops = vec![stop(0.0, Color::BLACK, 1.0), stop(0.6, Color::WHITE, 0.0), stop(0.2, Color::BLACK, 1.0), stop(1.0, Color::WHITE, 0.0)];
-    let geom = GradientGeom { start: Point::new(50.0, 25.0), end: Point::new(100.0, 25.0), aspect: -1.0, focal: None };
-    let gradient = Gradient::new(GradientKind::Conic, stops);
-    let drawn = f64::from(gradient.sample(0.7).1);
-    assert!((drawn - 0.375).abs() < 1e-3, "{drawn}");
-    let paint = Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..GradientPaint::new(gradient) }));
-    let mut d = doc();
-    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::basic(paint, Paint::None, 0.0));
-    let id = add(&mut d, n);
-    let r = one(&d, id, &CssOptions::default());
-    let css = prop(&r, "background-image").unwrap();
-    let mut reached = 0.0;
-    let placed = css_stops(css).into_iter().map(|(_, opacity, at)| {
-        reached = at.max(reached);
-        (reached, opacity)
-    });
-    let placed: Vec<(f64, f64)> = placed.collect();
-    let at = placed.windows(2).find(|w| w[0].0 <= 0.3 && 0.3 < w[1].0).unwrap();
-    let shown = at[0].1 + (at[1].1 - at[0].1) * (0.3 - at[0].0) / (at[1].0 - at[0].0);
-    assert!((shown - drawn).abs() < 0.01, "{shown} for {drawn}: {css}");
+    for (kind, aspect) in [(GradientKind::Conic, -1.0), (GradientKind::Conic, 1.0), (GradientKind::Radial, 1.0)] {
+        let geom = GradientGeom { start: Point::new(50.0, 25.0), end: Point::new(100.0, 25.0), aspect, focal: None };
+        let gradient = Gradient::new(kind, stops.clone());
+        let paint = Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..GradientPaint::new(gradient.clone()) }));
+        let mut d = doc();
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::basic(paint, Paint::None, 0.0));
+        let id = add(&mut d, n);
+        let r = one(&d, id, &CssOptions::default());
+        let css = prop(&r, "background-image").unwrap();
+        let mut reached = 0.0;
+        let placed = css_stops(css).into_iter().map(|(_, opacity, at)| {
+            reached = at.max(reached);
+            (reached, opacity)
+        });
+        let placed: Vec<(f64, f64)> = placed.collect();
+        for (t, drawn) in [(0.1, 5.0 / 6.0), (0.55, 1.0 / 12.0), (0.65, 0.4375), (0.7, 0.375), (0.9, 0.125)] {
+            assert!((f64::from(gradient.sample(t).1) - drawn).abs() < 1e-3, "setup: {t}");
+            let place = if aspect < 0.0 { 1.0 - f64::from(t) } else { f64::from(t) };
+            let at = placed.windows(2).find(|w| w[0].0 <= place && place < w[1].0).unwrap();
+            let shown = at[0].1 + (at[1].1 - at[0].1) * (place - at[0].0) / (at[1].0 - at[0].0);
+            assert!((shown - drawn).abs() < 0.01, "{kind:?}, {aspect}, {t}: {shown} for {drawn}: {css}");
+        }
+    }
 }
 
 /// A reflected stroke fade matches the canvas in the first run and its mirror.

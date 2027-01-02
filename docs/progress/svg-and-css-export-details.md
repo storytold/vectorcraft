@@ -1,5 +1,6 @@
 CSS from the CSS Properties panel and its exports gives the stops of a narrow fade as many decimals as they need to
-stay in place in it. A mirrored conic gradient with stops out of order keeps the opacity that it has on the canvas.
+stay in place in it. A gradient with stops out of order keeps the colors and opacity that it has on the canvas, also a
+mirrored conic one.
 
 SVG files measure the percentages of a live SVG filter's region on area type against the brush art along its frame,
 also in a turned space and with a shadow or blur on the frame's stroke. Where the file has room for the tiles of only

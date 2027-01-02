@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use craft_geom::shapes::{self, CornerKind};
 use craft_geom::{Affine, PathData, Point, Rect};
 use serde::{Deserialize, Serialize};
-use vectorcraft_color::gradient::{MAX_SPREAD_STOPS, PremultipliedStops, premultiplied_stops};
+use vectorcraft_color::gradient::{ExpandedStop, MAX_SPREAD_STOPS, PremultipliedStops, premultiplied_stops};
 use vectorcraft_color::{BlendMode, Color, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{AppearanceItem, CharStyle, Document, Justify, LineCap, LiveShape, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, TextKind};
 use vectorcraft_effects::RasterFx;
@@ -492,16 +492,35 @@ fn mix_decimals<I: Iterator<Item = f64>>(mixes: bool, positions: impl Fn() -> I,
     if mixes { crate::stop_decimals(positions, decimals.max(crate::fade_decimals(ends)), 12) } else { decimals }
 }
 
-/// Mirrors the stops of a mirrored sweep (offset, color and opacity) about the seam where they are out of
-/// order, and tells whether it did. CSS moves a position before an earlier stop's up to it, which comes out
-/// differently the other way around, so this is done before stops are added between them.
-fn mirror_unordered(stops: &mut [(f32, Color, f32)]) -> bool {
-    let unordered = stops.windows(2).any(|w| w[1].0 < w[0].0);
-    if unordered {
-        stops.reverse();
-        stops.iter_mut().for_each(|s| s.0 = 1.0 - s.0);
+/// `stops` with the offsets in order, for the same colors and opacities as [`vectorcraft_color::Gradient::sample`]
+/// gives. CSS moves a stop that lies before an earlier one up to that one and mixes from there, while the canvas
+/// starts such a fade partway: a stop with the mix at that place stands for it.
+fn stops_in_order(stops: Vec<ExpandedStop>) -> Vec<ExpandedStop> {
+    if !stops.windows(2).any(|w| w[1].0 < w[0].0) {
+        return stops;
     }
-    unordered
+    let mut placed: Vec<ExpandedStop> = stops.first().copied().into_iter().collect();
+    let add = |placed: &mut Vec<ExpandedStop>, stop: ExpandedStop| {
+        if placed.last() != Some(&stop) {
+            placed.push(stop);
+        }
+    };
+    let mut reach = f32::NEG_INFINITY;
+    for w in stops.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        reach = reach.max(a.0);
+        if b.0 <= reach {
+            continue;
+        }
+        let v = (reach - a.0) / (b.0 - a.0);
+        add(&mut placed, if v > 0.0 { (reach, a.1.lerp(&b.1, v), a.2 + (b.2 - a.2) * v) } else { a });
+        add(&mut placed, b);
+    }
+    // The last stop colors what is after all of them.
+    if let Some(&(t, color, opacity)) = stops.last() {
+        add(&mut placed, (reach.max(t), color, opacity));
+    }
+    placed
 }
 
 /// A conic stop's percentage clockwise from the seam.
@@ -980,9 +999,7 @@ impl Rules<'_> {
         };
         // The stops at the opacity they are written with. CSS mixes colors premultiplied by it, so
         // stops are added between two that differ in color and opacity.
-        let mut expanded: Vec<_> = gradient.expanded().map(|(t, c, o, _)| (t, c, o * opacity)).collect();
-        // Whether the stops are still to be mirrored, once those between them are added.
-        let mirrored = kind == GradientKind::Conic && geom.is_mirrored() && !mirror_unordered(&mut expanded);
+        let expanded = stops_in_order(gradient.expanded().map(|(t, c, o, _)| (t, c, o * opacity)).collect());
         let PremultipliedStops { stops: placed, limited } = premultiplied_stops(&expanded, MAX_SPREAD_STOPS);
         if limited {
             self.warn("a gradient has too many stops to match the canvas where color and opacity both change");
@@ -1059,6 +1076,7 @@ impl Rules<'_> {
                     self.warn("conic gradients are written circular (an elliptical sweep is left out)");
                 }
                 let mut stops = placed.to_vec();
+                let mirrored = geom.is_mirrored();
                 if mirrored {
                     stops.reverse();
                 }
