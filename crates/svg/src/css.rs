@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 use craft_geom::shapes::{self, CornerKind};
 use craft_geom::{Affine, PathData, Point, Rect};
 use serde::{Deserialize, Serialize};
-use vectorcraft_color::gradient::{MAX_SPREAD_STOPS, PremultipliedStops, premultiplied_stops};
-use vectorcraft_color::{BlendMode, Color, GradientGeom, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::gradient::{ExpandedStop, MAX_SPREAD_STOPS, PremultipliedStops, premultiplied_stops};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{AppearanceItem, CharStyle, Document, Justify, LineCap, LiveShape, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, TextKind};
 use vectorcraft_effects::RasterFx;
 use vectorcraft_text::{CssFaceGap, DecorationMetrics};
@@ -485,9 +485,50 @@ fn period_decimals(period: f64, reach: f64, least: u8) -> u8 {
     if d.is_nan() || d == f64::INFINITY { 12 } else { d.clamp(f64::from(least), 12.0) as u8 }
 }
 
-/// Preserve distinct positions of stops added for a mix in CSS percentages.
-fn mix_decimals<I: Iterator<Item = f64>>(mixes: bool, positions: impl Fn() -> I, decimals: u8) -> u8 {
-    if mixes { crate::stop_decimals(positions, decimals, 12) } else { decimals }
+/// The decimals of the CSS percentages `positions`, at least `decimals`. Where stops were added for a mix
+/// (`mixes`) between the stops at `ends`, all positions stay distinct and in place in their fade
+/// ([`crate::fade_decimals`]).
+fn mix_decimals<I: Iterator<Item = f64>>(mixes: bool, positions: impl Fn() -> I, ends: impl Iterator<Item = f64>, decimals: u8) -> u8 {
+    if mixes { crate::stop_decimals(positions, decimals.max(crate::fade_decimals(ends)), 12) } else { decimals }
+}
+
+/// The stops of `gradient` ([`Gradient::expanded_stops`]) with the offsets in order, for the same colors and
+/// opacities as [`Gradient::sample`] gives. CSS moves a stop that lies before an earlier one up to that one and
+/// mixes from there, while the canvas starts such a fade partway: a stop with the mix at that place stands for it.
+fn stops_in_order(gradient: &Gradient) -> Vec<ExpandedStop> {
+    let (Some(first), Some(last)) = (gradient.stops.first(), gradient.stops.last()) else { return vec![] };
+    if !gradient.stops.windows(2).any(|w| w[1].offset < w[0].offset) {
+        return gradient.expanded_stops();
+    }
+    let mut placed = vec![(first.offset, first.color, first.opacity)];
+    let add = |placed: &mut Vec<ExpandedStop>, stop: ExpandedStop| {
+        if placed.last() != Some(&stop) {
+            placed.push(stop);
+        }
+    };
+    let alone = Gradient { stops: vec![], midpoints: gradient.painted_midpoints(), ..gradient.clone() };
+    let mut reach = f32::NEG_INFINITY;
+    for pair in gradient.stops.windows(2) {
+        reach = reach.max(pair[0].offset);
+        if pair[1].offset <= reach {
+            continue;
+        }
+        // Each fade with its own midpoint, also where that lies in the part that an earlier fade covers.
+        let fade = Gradient { stops: pair.to_vec(), ..alone.clone() }.expanded_stops();
+        for w in fade.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if b.0 <= reach {
+                continue;
+            }
+            let v = (reach - a.0) / (b.0 - a.0);
+            add(&mut placed, if v > 0.0 { (reach, a.1.lerp(&b.1, v), a.2 + (b.2 - a.2) * v) } else { a });
+            add(&mut placed, b);
+            reach = b.0;
+        }
+    }
+    // The last stop colors what is after all of them.
+    add(&mut placed, (reach.max(last.offset), last.color, last.opacity));
+    placed
 }
 
 /// A conic stop's percentage clockwise from the seam.
@@ -966,7 +1007,7 @@ impl Rules<'_> {
         };
         // The stops at the opacity they are written with. CSS mixes colors premultiplied by it, so
         // stops are added between two that differ in color and opacity.
-        let expanded: Vec<_> = gradient.expanded().map(|(t, c, o, _)| (t, c, o * opacity)).collect();
+        let expanded: Vec<_> = stops_in_order(&gradient).into_iter().map(|(t, c, o)| (t, c, o * opacity)).collect();
         let PremultipliedStops { stops: placed, limited } = premultiplied_stops(&expanded, MAX_SPREAD_STOPS);
         if limited {
             self.warn("a gradient has too many stops to match the canvas where color and opacity both change");
@@ -977,7 +1018,8 @@ impl Rules<'_> {
         let (mixes, least) = (mixes || added, if added { 4 } else { 2 });
         let stops = |pos: &dyn Fn(f32) -> f64, decimals: u8| {
             let percent = |t| pos(t) * 100.0;
-            let decimals = mix_decimals(mixes, || placed.iter().map(|s| percent(s.0)), decimals.max(least));
+            let ends = expanded.iter().map(|s| percent(s.0));
+            let decimals = mix_decimals(mixes, || placed.iter().map(|s| percent(s.0)), ends, decimals.max(least));
             let stops: Vec<String> = placed.iter().map(|(t, c, o)| format!("{} {}%", color_css(c, *o), fmt_num(percent(*t), decimals))).collect();
             stops.join(", ")
         };
@@ -1047,7 +1089,8 @@ impl Rules<'_> {
                     stops.reverse();
                 }
                 let percent = |t| conic_percent(t, mirrored, mixes);
-                let decimals = mix_decimals(mixes, || stops.iter().map(|s| percent(s.0)), least);
+                let ends = expanded.iter().map(|s| percent(s.0));
+                let decimals = mix_decimals(mixes, || stops.iter().map(|s| percent(s.0)), ends, least);
                 let stops: Vec<String> = stops.iter().map(|(t, c, o)| format!("{} {}%", color_css(c, *o), fmt_num(percent(*t), decimals))).collect();
                 let at = format!("at {} {}", self.len(geom.start.x - b.x0), self.len(geom.start.y - b.y0));
                 Some(format!("conic-gradient(from {}deg {at}, {})", fmt_num(from, 2), stops.join(", ")))

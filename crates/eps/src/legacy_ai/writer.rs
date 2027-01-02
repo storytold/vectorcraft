@@ -56,6 +56,15 @@ fn carries(carried: &[(&str, &str)], st: &CharStyle) -> bool {
     carried.contains(&(st.font_family.as_str(), st.font_style.as_str()))
 }
 
+/// Show the hidden objects in `n`, at any depth.
+fn show_members(n: &mut Node) {
+    for member in n.children_mut().into_iter().flatten().filter(|member| super::holds(member, &|c| !c.visible)) {
+        let member = Arc::make_mut(member);
+        member.visible = true;
+        show_members(member);
+    }
+}
+
 /// Whether `n` is a symbol instance, a live object or a distorted image, which is written as its art.
 fn written_as_art(n: &Node) -> bool {
     matches!(n.kind, NodeKind::SymbolInstance { .. }) || vectorcraft_doc::live::is_live(n) || n.is_distorted_image()
@@ -532,14 +541,18 @@ impl<'a> Writer<'a> {
         let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brushes.art_along(doc, path, st, left);
         // Whether the art of `n` draws is looked at only when it matters.
         let own = vectorcraft_effects::raster_effects_draw(doc, n, true, left, &mut art) && {
-            // The writer includes the art of template layers.
-            let mut layer;
-            let drawn_art = if n.is_template() {
-                layer = n.clone();
-                if let NodeKind::Layer { template, .. } = &mut layer.kind {
+            // The writer includes the art of template layers, and hidden objects where they are to show.
+            let shows_hidden = self.hidden == HiddenObjects::Visible;
+            let mut written;
+            let drawn_art = if n.is_template() || (shows_hidden && super::holds(n, &|c| !c.visible)) {
+                written = n.clone();
+                if let NodeKind::Layer { template, .. } = &mut written.kind {
                     *template = false;
                 }
-                &layer
+                if shows_hidden {
+                    show_members(&mut written);
+                }
+                &written
             } else {
                 n
             };
@@ -889,6 +902,13 @@ impl<'a> Writer<'a> {
         }
         // Nothing to clip by hides the clipped art.
         let Some((outline, rule)) = vectorcraft_effects::clip_outline(clip) else { return };
+        // So does an outline without points, as that of type without characters.
+        if outline.elements().is_empty() {
+            if let Some(stroke) = &paint.stroke {
+                self.node(stroke, locked);
+            }
+            return;
+        }
         self.lock(locked);
         self.line("q");
         let path = PathData::from_bezpath(&outline);

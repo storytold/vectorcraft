@@ -348,6 +348,23 @@ const MAX_LAB_CELLS: u16 = 64;
 /// does not hold, are separated in cells over `b`, at most [`MAX_LAB_CELLS`] a side, and their inks
 /// smoothed between those ([`smoothed_inks`]).
 pub fn freeform_pixels(f: &Freeform, b: Rect, scale: f64, area: Rect, (cols, rows): (u16, u16), in_inks: bool) -> Vec<u8> {
+    let along = |n: u16, len: f64, side: f64| (f64::from(n) * side / len - 1e-6).ceil().clamp(1.0, f64::from(MAX_LAB_CELLS)) as u16;
+    let over_box = (along(cols, area.width(), b.width()), along(rows, area.height(), b.height()));
+    freeform_pixels_as_fine(f, b, scale, area, (cols, rows), over_box, in_inks)
+}
+
+/// [`freeform_pixels`] with Lab colors separated into inks in at least as many cells across and down `b` as
+/// `over_box` says, up to [`MAX_LAB_CELLS`] a side. An image that covers a large area with few pixels keeps
+/// the colors of a smaller one this way.
+pub fn freeform_pixels_as_fine(
+    f: &Freeform,
+    b: Rect,
+    scale: f64,
+    area: Rect,
+    (cols, rows): (u16, u16),
+    over_box: (u16, u16),
+    in_inks: bool,
+) -> Vec<u8> {
     let cells = f.page_grid(b, scale, in_inks);
     let mut points = Cow::Borrowed(f);
     if in_inks && f.shared_model().is_none() {
@@ -360,8 +377,7 @@ pub fn freeform_pixels(f: &Freeform, b: Rect, scale: f64, area: Rect, (cols, row
     }
     if field.model() == Some(Model::Lab) {
         // As many cells as the canvas has, or as the image has pixels along the box when it is finer.
-        let along = |n: u16, len: f64, side: f64| (f64::from(n) * side / len - 1e-6).ceil().clamp(1.0, f64::from(MAX_LAB_CELLS)) as u16;
-        let (across, down) = (cells.0.max(along(cols, area.width(), b.width())), cells.1.max(along(rows, area.height(), b.height())));
+        let (across, down) = (cells.0.max(over_box.0.min(MAX_LAB_CELLS)), cells.1.max(over_box.1.min(MAX_LAB_CELLS)));
         let (cw, ch) = (b.width() / f64::from(across), b.height() / f64::from(down));
         return smoothed_inks(b, (across, down), area, (cols, rows), |column, row| {
             let (c, a) = field.sample(Point::new(b.x0 + (column as f64 + 0.5) * cw, b.y0 + (row as f64 + 0.5) * ch));

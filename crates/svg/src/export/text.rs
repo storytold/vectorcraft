@@ -1648,6 +1648,9 @@ struct Capitals {
     last: usize,
     x: f64,
     last_x: f64,
+    /// How wide a reader sets those before the last one, where it stretches them to a width
+    /// (`textLength`) and the font's kerning moves the last one nearer or farther.
+    width: Option<f64>,
 }
 
 impl Capitals {
@@ -1665,8 +1668,13 @@ impl Capitals {
         if glyphs.iter().take_while(|g| g.len > 0 && g.byte == first.byte).count() != shown.chars().count() {
             return None;
         }
-        let at = glyphs.get(shown.get(..last)?.chars().count())?;
-        Some(Self { first: 0, last, x, last_x: x + at.origin.x - first.origin.x })
+        let index = shown.get(..last)?.chars().count();
+        let (before, at) = (glyphs.get(index.checked_sub(1)?)?, glyphs.get(index)?);
+        let last_x = x + at.origin.x - first.origin.x;
+        let width = before.origin.x + before.width - first.origin.x;
+        let stretched = uneven_scale(st) || (first.scale - 1.0).abs() > 1e-9;
+        let width = (stretched && (x + width - last_x).abs() > PLACE_TOLERANCE).then_some(width);
+        Some(Self { first: 0, last, x, last_x, width })
     }
 
     /// These capitals after `len` more bytes of text.
@@ -1703,16 +1711,18 @@ impl Segment {
             return vec![self];
         }
         let text = std::mem::take(&mut self.text);
-        // Where each part starts, in the text and on the line, and whether it is without spacing.
-        let mut starts = vec![(0, self.x, false)];
-        starts.extend(capitals.iter().flat_map(|c| [(c.first, c.x, true), (c.last, c.last_x, false)]));
+        /// Where a part starts, in the text and on the line, whether it is without spacing, and its width when
+        /// that doesn't end where the next part starts.
+        type Start = (usize, f64, bool, Option<f64>);
+        let mut starts: Vec<Start> = vec![(0, self.x, false, None)];
+        starts.extend(capitals.iter().flat_map(|c| [(c.first, c.x, true, c.width), (c.last, c.last_x, false, None)]));
         let end = (text.len(), self.x + self.advance * self.scale);
-        let ends = starts.iter().skip(1).map(|&(at, x, _)| (at, x)).chain([end]);
-        let part = |(&(from, x, unspaced), (to, until)): (&(usize, f64, bool), (usize, f64))| Self {
+        let ends = starts.iter().skip(1).map(|&(at, x, ..)| (at, x)).chain([end]);
+        let part = |(&(from, x, unspaced, width), (to, until)): (&Start, (usize, f64))| Self {
             x,
             text: text.get(from..to).unwrap_or_default().to_string(),
-            advance: (until - x) / self.scale,
-            brk: self.brk && to == text.len(),
+            advance: width.unwrap_or(until - x) / self.scale,
+            brk: width.is_some() || (self.brk && to == text.len()),
             unspaced,
             capitals: vec![],
             ..self

@@ -1359,6 +1359,16 @@ fn drawn_box(n: &Node, symbols: &SymbolBoxes<'_>) -> Option<Rect> {
     craft_geom::union_opt(n.visual_bounds_with(symbols), vectorcraft_render::effect_bounds(symbols, n))
 }
 
+/// How much farther than an object draws the reader can find its box in the file, whose numbers are
+/// rounded, in points of the canvas.
+const COMPARED_ROOM: f64 = 0.01;
+
+/// Box `drawn` of an object on a canvas at 1/`scale`, at full size and as far as the reader can find the
+/// object in the file ([`COMPARED_ROOM`]), so that the save counts each page the reader compares it with.
+fn compared_reach(scale: f64, drawn: Rect) -> Rect {
+    Affine::scale(scale).transform_rect_bbox(drawn.inflate(COMPARED_ROOM, COMPARED_ROOM))
+}
+
 /// The box the reader compares with pages for art on the layers. For an image, it leaves out the
 /// opacity mask and raster effects.
 fn comparison_box(n: &Node, symbols: &SymbolBoxes<'_>) -> Option<Rect> {
@@ -3870,8 +3880,8 @@ impl Writer<'_> {
         if shown.is_empty() {
             return;
         }
-        let (pages, symbols, full) = (self.compared_pages(), doc.symbol_boxes(), Affine::scale(self.canvas_scale));
-        let on = |n: &Node| drawn_box(n, &symbols).map_or(0, |b| crate::import::page_comparisons(&pages, full.transform_rect_bbox(b)));
+        let (pages, symbols, scale) = (self.compared_pages(), doc.symbol_boxes(), self.canvas_scale);
+        let on = |n: &Node| drawn_box(n, &symbols).map_or(0, |b| crate::import::page_comparisons(&pages, compared_reach(scale, b)));
         let compared = pieces.into_values().chain(self.styled.values().map(|n| &**n)).filter(|n| shown.contains(&n.id));
         self.mask_pages = compared.map(|n| (n.id, on(&as_compared_in_mask(n)))).collect();
         let objects = self.styled.len().saturating_add(self.applied_groups.len()).saturating_add(crate::import::ENVELOPE_CHECKS);
@@ -3964,8 +3974,8 @@ impl Writer<'_> {
         let doc = self.doc;
         let pages = self.compared_pages();
         let symbols = doc.symbol_boxes();
-        let full = Affine::scale(self.canvas_scale);
-        let reach = |n: &Node| comparison_box(n, &symbols).map(|b| full.transform_rect_bbox(b));
+        let scale = self.canvas_scale;
+        let reach = |n: &Node| comparison_box(n, &symbols).map(|b| compared_reach(scale, b));
         // An object on the layers that is in a graph written as a graph or in art cut to a clipping object
         // takes no check.
         let mut drawn_alone = HashSet::new();
@@ -4077,7 +4087,7 @@ impl Writer<'_> {
             return 0;
         }
         let Some(reach) = comparison_box(n, &self.doc.symbol_boxes()) else { return 0 };
-        crate::import::page_comparisons(&self.compared_pages(), Affine::scale(self.canvas_scale).transform_rect_bbox(reach))
+        crate::import::page_comparisons(&self.compared_pages(), compared_reach(self.canvas_scale, reach))
     }
 
     /// [`Self::page_comparisons_of`] for `orig` where it is an image that is compared with pages: one with
@@ -5728,6 +5738,11 @@ impl Writer<'_> {
         // What a group's live members took of the reader's budget for blends, and what the object wrote as
         // gradient art; no definition holds a blend, and its flat gradients don't count.
         self.blend_budget = blends;
+        // The gradients that the limit made flat in an image's mask are written again with it. Those in
+        // definitions, which stay, are not in this count ([`Self::define_symbol`]).
+        if live_effects_image(orig) {
+            self.limits_told -= self.gradients_limited - gradients.3;
+        }
         (self.gradients_flat, self.gradients_limited) = (gradients.2, gradients.3);
         if !defines {
             (self.wrote_gradient_art, self.wrote_freeform) = (gradients.0, gradients.1);
@@ -6963,6 +6978,21 @@ pub(super) fn near(a: &Value, b: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reader compares an object with a page that it reaches by a pixel of the comparison, with 2 points
+    /// around the object. Less than the rounding of the file's numbers short of that, the save counts the page
+    /// too, as the numbers written can reach it. Farther away it doesn't.
+    #[test]
+    fn an_object_as_near_a_page_as_numbers_are_rounded_takes_a_comparison() {
+        // A pixel is a point on this page.
+        let doc = Document::new(400.0, 400.0);
+        for (right, comparisons) in [(-0.9, 1), (-1.001, 1), (-1.1, 0)] {
+            let path = craft_geom::shapes::rectangle(Rect::new(-50.0, 100.0, right, 200.0));
+            let n = Node::path(NodeId(7), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+            assert_eq!(w.page_comparisons_of(&n), comparisons, "to {right}");
+        }
+    }
 
     /// A group with a drop shadow takes an art style around a repeat of a square with one fill. It takes
     /// none around a repeat of a square with two fills or a Repeater, nor with an Offset Path, which

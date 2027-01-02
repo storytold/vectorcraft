@@ -421,7 +421,15 @@ fn a_live_filters_region_is_measured_against_brush_art() {
             [110.0 * half, -90.0 * half, 180.0 * half, 180.0 * half],
         ),
         ("a rectangle with a transparent brush stroke", zero_opacity, 24.0, None, [50.0, 60.0, 100.0, 80.0]),
-        ("an area type frame with a narrow nib", area_type, 0.5, None, [47.5, 57.5, 105.0, 85.0]),
+        ("an area type frame with a narrow nib", area_type.clone(), 0.5, None, [47.5, 57.5, 105.0, 85.0]),
+        // The frame's corners at (50, 60) and (150, 140) give the box along the diagonals.
+        (
+            "an area type frame with a narrow nib, turned",
+            area_type,
+            0.5,
+            diagonal,
+            [110.0 * half - 2.5, -90.0 * half - 2.5, 180.0 * half + 5.0, 180.0 * half + 5.0],
+        ),
     ] {
         let found = region(n, nib(size), axes);
         assert!(largest_difference(found, expected) < 0.5, "{what}: {found:?}, not {expected:?}");
@@ -511,6 +519,10 @@ fn a_live_filters_region_holds_the_raster_effects_inside_the_object() {
     *path = shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 140.0));
     frame.set_clipping_path(true);
     let shadowed = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Shadowed".into(), xf: Affine::IDENTITY });
+    let mut text = TextObject::point(Point::ZERO, "Hi", CharStyle { size: 12.0, ..Default::default() });
+    text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 140.0)) };
+    text.type_path_paint = Some(Box::new((*line_with(shadow(0.0, 40.0)).appearance).clone()));
+    let area_type = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
     let blur = Effect { params: json!({ "radius": 10.0 }), ..fx("blur.gaussian") };
     let hidden = Effect { visible: false, ..shadow(30.0, 0.0) };
     let h = std::f64::consts::FRAC_1_SQRT_2;
@@ -534,6 +546,13 @@ fn a_live_filters_region_holds_the_raster_effects_inside_the_object() {
             line_with(shadow(0.0, 40.0)),
             &diagonal,
             [150.0 * h - 12.0, -50.0 * h - 12.0, 140.0 * h + 24.0, 140.0 * h + 24.0],
+        ),
+        // The frame goes from (110, -90) to (290, 90) along the diagonals, divided by the root of 2.
+        (
+            "the shadow of an area type frame's brushed stroke, turned",
+            area_type,
+            &diagonal,
+            [110.0 * h - 12.0, -90.0 * h - 12.0, 220.0 * h + 24.0, 220.0 * h + 24.0],
         ),
     ] {
         let found = region(n, space.clone());

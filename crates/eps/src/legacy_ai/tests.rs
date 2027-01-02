@@ -5987,7 +5987,8 @@ fn a_repeater_symbol_in_an_opacity_mask_takes_nothing_from_the_shown_ones() {
 }
 
 /// Art that a symbol's clipping path hides at the size of the symbol is written for an instance whose
-/// size gives that path an outline: two bars that an effect moves apart overlap at twice the size.
+/// size gives that path an outline: two bars that an effect moves apart overlap at twice the size. The note on
+/// the art is reported when the art is written.
 #[test]
 fn a_clipping_path_with_an_outline_only_in_a_scaled_instance_shows_its_art() {
     let columns = |scale: f64| {
@@ -6000,20 +6001,21 @@ fn a_clipping_path_with_an_outline_only_in_a_scaled_instance_shows_its_art() {
         clip.extras_mut().clip_intersect = true;
         let mut art = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), red(), Paint::None);
         art.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveV": 1})));
+        art.edit_attrs(|a| a.note = "Cut twice".into());
         let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
         let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(group)]));
         doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Clipped".into(), art });
         let shown = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::scale_non_uniform(scale, 1.0) });
         doc.insert(doc.default_layer(), 0, shown).unwrap();
         let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
-        red_columns(&crate::import(&out.bytes).unwrap().document)
+        (red_columns(&crate::import(&out.bytes).unwrap().document), out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES))
     };
-    assert_eq!(columns(1.0), None, "the bars are apart");
-    assert_eq!(columns(2.0), Some((100, 119)), "the bars overlap");
+    assert_eq!(columns(1.0), (None, false), "the bars are apart");
+    assert_eq!(columns(2.0), (Some((100, 119)), true), "the bars overlap");
 }
 
 /// A Pathfinder effect takes in the art that a clipping path without an outline hides, in its group and in
-/// the art of a symbol there.
+/// the art of a symbol there. A note on that art is reported.
 #[test]
 fn a_pathfinder_effect_takes_in_art_that_a_clipping_path_hides() {
     for in_symbol in [false, true] {
@@ -6023,6 +6025,7 @@ fn a_pathfinder_effect_takes_in_art_that_a_clipping_path_hides() {
         let clip = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
         let mut clipped = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 20.0, 40.0, 80.0)), red(), Paint::None);
         clipped.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 10})));
+        clipped.edit_attrs(|a| a.note = "Cut twice".into());
         let mut below = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(clipped)], clip: true });
         if in_symbol {
             let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(below)]));
@@ -6035,6 +6038,7 @@ fn a_pathfinder_effect_takes_in_art_that_a_clipping_path_hides() {
         doc.insert(doc.default_layer(), 0, group).unwrap();
         let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
         assert_eq!(red_columns(&crate::import(&out.bytes).unwrap().document), Some((20, 89)), "in a symbol: {in_symbol}");
+        assert!(out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES), "in a symbol: {in_symbol}: {:?}", out.warnings);
     }
 }
 
@@ -7845,6 +7849,46 @@ fn a_raster_effect_lost_to_a_template_layer_is_reported() {
     }
 }
 
+/// A layer, sublayer or group whose only painted object is hidden has no shadow on the canvas. Where the file
+/// shows that object, the shadow it is written without is reported. Hidden objects without paint, and those on a
+/// layer of their own or left out, give no warning.
+#[test]
+fn the_shadow_of_hidden_objects_that_are_written_as_shown_is_reported() {
+    for (hidden, painted, reported) in [
+        (HiddenObjects::Visible, true, true),
+        (HiddenObjects::Visible, false, false),
+        (HiddenObjects::Layer, true, false),
+        (HiddenObjects::Omit, true, false),
+    ] {
+        for place in ["a layer", "a sublayer", "a group"] {
+            let mut doc = Document::new(200.0, 100.0);
+            let fill = if painted { red() } else { Paint::None };
+            let mut square = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 50.0, 50.0)), fill, Paint::None);
+            square.visible = false;
+            let shadow = effect("stylize.dropShadow", serde_json::json!({}));
+            let inner = match place {
+                "a layer" => {
+                    Arc::make_mut(&mut doc.layers[0]).appearance.effects.push(shadow);
+                    square
+                }
+                _ => {
+                    let mut holder = if place == "a group" {
+                        Node::group(doc.alloc_id(), vec![])
+                    } else {
+                        Node::layer(doc.alloc_id(), "Inner", vectorcraft_doc::LayerColor::Preset(2))
+                    };
+                    holder.children_mut().unwrap().push(Arc::new(square));
+                    holder.appearance.effects.push(shadow);
+                    holder
+                }
+            };
+            doc.insert(doc.default_layer(), 0, inner).unwrap();
+            let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden, ..LegacyAiOptions::default() }).unwrap();
+            assert_eq!(out.warnings.iter().any(|w| w == RASTER_FX), reported, "{place}, {hidden:?}, painted: {painted}: {:?}", out.warnings);
+        }
+    }
+}
+
 /// An instance with a color of its own in the tile of a pattern that nothing is painted with does not keep the
 /// art of its symbol from coming apart from a template layer, so the effect in the symbol moves that art. In a
 /// tile that is drawn, such an instance does.
@@ -8545,6 +8589,252 @@ fn data_in_a_hidden_clipping_group_gives_a_warning_where_it_shapes_the_clip() {
     }
 }
 
+/// A clipping group or layer whose clipping path has no outline hides the objects it clips, so the file does not
+/// have them and data on them gives no warning. The frame of its type is still painted, so data on the type does.
+/// Where the outline comes from strokes that a symbol instance scales, each instance counts with its own scale.
+#[test]
+fn data_of_objects_that_a_clip_without_an_outline_hides_gives_no_warning() {
+    for layer in [false, true] {
+        for (what, guide, framed, noted, warned) in [
+            ("a path", false, false, "art", true),
+            ("a guide", true, false, "art", false),
+            ("type without characters in a painted frame", false, true, "art", false),
+            ("type without characters in a painted frame", false, true, "clip", true),
+        ] {
+            let mut doc = Document::new(100.0, 100.0);
+            let frame = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+            let mut clip = if framed {
+                let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+                text.kind = vectorcraft_doc::TextKind::Area { frame };
+                text.type_path_paint = Some(Box::new(Appearance::basic(red(), Paint::None, 0.0)));
+                Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)))
+            } else {
+                shape(&mut doc, frame, Paint::None, Paint::None)
+            };
+            if let NodeKind::Path { guide: is_guide, .. } = &mut clip.kind {
+                *is_guide = guide;
+            }
+            clip.set_clipping_path(true);
+            assert_eq!(super::hides_clipped(&clip), what != "a path", "{what}");
+            let mut art = shape(&mut doc, shapes::rectangle(Rect::new(5.0, 5.0, 50.0, 50.0)), red(), Paint::None);
+            (if noted == "art" { &mut art } else { &mut clip }).edit_attrs(|a| a.note = "Cut twice".into());
+            let children = vec![Arc::new(clip), Arc::new(art)];
+            if layer {
+                let holder = Arc::make_mut(&mut doc.layers[0]);
+                *holder.children_mut().unwrap() = children;
+                holder.set_clips(true);
+            } else {
+                let group = Node::new(doc.alloc_id(), NodeKind::Group { children, clip: true });
+                doc.insert(doc.default_layer(), 0, group).unwrap();
+            }
+            let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+            assert_eq!(
+                out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES),
+                warned,
+                "{what}, a layer: {layer}, the {noted} has a note: {:?}",
+                out.warnings
+            );
+            // The square that is clipped reaches past the frame.
+            let image = vectorcraft_testkit::raster::render_region(&crate::import(&out.bytes).unwrap().document, doc.artboards[0].rect, 1.0);
+            let red_at = |x, y| vectorcraft_testkit::raster::channel_diff(image.pixel(x, y), [255, 0, 0, 255]) < 24;
+            assert_eq!((red_at(20, 20), red_at(40, 40)), (!guide, false), "{what}, a layer: {layer}");
+        }
+    }
+    // Two bars that their outlined strokes widen overlap at four times the stroke width. With more scales than are
+    // looked at, the clipped art counts as shown.
+    let narrow = |count: usize| (1..=count).map(|k| 1.0 - k as f64 / 1000.0).collect::<Vec<_>>();
+    for changed in [false, true] {
+        for (scales, warned) in [
+            (vec![1.0], false),
+            (vec![4.0], true),
+            (vec![1.0, 4.0], true),
+            (vec![4.0, 1.0], true),
+            (narrow(MAX_STROKE_SCALES), false),
+            (narrow(MAX_STROKE_SCALES + 1), true),
+        ] {
+            let mut doc = Document::new(100.0, 100.0);
+            let bars = [10.0, 40.0].map(|x| {
+                let mut bar = shape(&mut doc, shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 50.0)), Paint::None, red());
+                bar.appearance.stroke_mut().unwrap().width = 10.0;
+                bar.appearance.effects.push(effect("path.outlineStroke", serde_json::json!({})));
+                Arc::new(bar)
+            });
+            let mut clip = Node::group(doc.alloc_id(), bars.to_vec());
+            clip.extras_mut().clip_intersect = true;
+            let mut art = shape(&mut doc, shapes::rectangle(Rect::new(5.0, 5.0, 90.0, 90.0)), red(), Paint::None);
+            art.edit_attrs(|a| a.note = "Cut twice".into());
+            let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+            let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(group)]));
+            doc.symbols.push(vectorcraft_doc::Symbol { name: "Bars".into(), art, dynamic: true });
+            for &scale in &scales {
+                let mut n = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Bars".into(), xf: Affine::IDENTITY });
+                n.scale_art_strokes(scale);
+                let change = changed.then(|| vectorcraft_doc::SymbolOverride { path: vec![0, 1], opacity: Some(0.5), ..Default::default() });
+                n.extras_mut().symbol_overrides.extend(change);
+                doc.insert(doc.default_layer(), 0, n).unwrap();
+            }
+            let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+            let found = out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES);
+            assert_eq!(found, warned, "strokes scaled by {scales:?}, changed: {changed}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// The file has the Crop Marks and strokes of a clipping path without an outline, so data on that path, or on the
+/// pieces of it that they belong to, gives the warning. Data on a path or piece that the file has nothing of gives
+/// none, and neither does data on the art that the path hides.
+#[test]
+fn data_of_a_clip_without_an_outline_gives_a_warning_where_its_marks_or_strokes_show() {
+    type Make = fn(&mut Document) -> Node;
+    fn noted(mut n: Node) -> Node {
+        n.edit_attrs(|a| a.note = "Cut twice".into());
+        n
+    }
+    fn marked(mut n: Node) -> Node {
+        n.appearance.effects.push(effect("cropMarks", serde_json::json!({})));
+        n
+    }
+    fn type_of(doc: &mut Document, text: &str, stroke: Paint) -> Node {
+        let style = CharStyle { stroke, stroke_width: 2.0, ..CharStyle::default() };
+        let mut text = TextObject::point(Point::ZERO, text, style);
+        text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)) };
+        Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)))
+    }
+    fn square(doc: &mut Document, x: f64) -> Node {
+        shape(doc, shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 20.0)), Paint::None, red())
+    }
+    fn line(doc: &mut Document, y: f64) -> Node {
+        shape(doc, shapes::line(Point::new(10.0, y), Point::new(30.0, y)), Paint::None, red())
+    }
+    fn pieces(doc: &mut Document, members: Vec<Node>, overlap: bool) -> Node {
+        let mut group = Node::group(doc.alloc_id(), members.into_iter().map(Arc::new).collect());
+        group.extras_mut().clip_pieces = true;
+        group.extras_mut().clip_intersect = overlap;
+        group
+    }
+    // Each makes the clipping path. Then: whether the file has something of it, and whether the warning is given.
+    let cases: [(&str, Make, bool, bool); _] = [
+        ("empty type with marks", |doc| noted(marked(type_of(doc, "", Paint::None))), true, true),
+        ("empty type", |doc| noted(type_of(doc, "", Paint::None)), false, false),
+        ("empty type with a stroke", |doc| noted(type_of(doc, "", red())), false, false),
+        ("a space with a stroke", |doc| noted(type_of(doc, " ", red())), true, true),
+        (
+            "a space with a stroke and a fill of a pattern with a note",
+            |doc| {
+                let mut n = type_of(doc, " ", red());
+                if let NodeKind::Text(t) = &mut n.kind {
+                    t.runs[0].style.fill = vectorcraft_doc::pattern::pattern_paint("Dots");
+                }
+                n
+            },
+            true,
+            false,
+        ),
+        (
+            "a group with marks around empty type",
+            |doc| {
+                let text = type_of(doc, "", Paint::None);
+                noted(marked(pieces(doc, vec![text], false)))
+            },
+            true,
+            true,
+        ),
+        (
+            "a piece with marks beside one that it does not overlap",
+            |doc| {
+                let members = vec![noted(marked(square(doc, 10.0))), square(doc, 40.0)];
+                pieces(doc, members, true)
+            },
+            true,
+            true,
+        ),
+        (
+            "a piece that one with marks does not overlap",
+            |doc| {
+                let members = vec![marked(square(doc, 10.0)), noted(square(doc, 40.0))];
+                pieces(doc, members, true)
+            },
+            true,
+            false,
+        ),
+        (
+            "a stroked line in a group of two",
+            |doc| {
+                let members = vec![noted(line(doc, 10.0)), line(doc, 20.0)];
+                pieces(doc, members, false)
+            },
+            true,
+            true,
+        ),
+        ("empty type with marks that hides art with a note", |doc| marked(type_of(doc, "", Paint::None)), true, false),
+    ];
+    for (what, make, written, warned) in cases {
+        let mut doc = noted_resources();
+        let mut clip = make(&mut doc);
+        clip.set_clipping_path(true);
+        assert!(super::hides_clipped(&clip), "{what}");
+        let mut art = shape(&mut doc, shapes::rectangle(Rect::new(5.0, 5.0, 50.0, 50.0)), red(), Paint::None);
+        if what.ends_with("hides art with a note") {
+            art = noted(art);
+        }
+        let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES), warned, "{what}: {:?}", out.warnings);
+        let mut paths = 0;
+        for layer in &crate::import(&out.bytes).unwrap().document.layers {
+            layer.walk(&mut |n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+        }
+        // A text object starts with `To`.
+        let texts = out.bytes.windows(4).filter(|w| w == b" To\n").count();
+        assert_eq!(paths + texts > 0, written, "{what}: {paths} paths and {texts} text objects in the file");
+    }
+}
+
+/// A Pathfinder effect takes in the outlines of objects at 0% opacity, so data on one gives a warning there,
+/// also when a symbol instance makes the object clear. The paint of such an object does not show, so data in its
+/// pattern gives none, and neither does data on a clear object that is hidden or without such an effect, nor on an
+/// image in a clear group, which the effect leaves out.
+#[test]
+fn data_of_a_clear_object_gives_a_warning_where_a_pathfinder_effect_takes_it_in() {
+    for holder in ["none", "none, hidden", "a group that holds an image", "an instance that makes it clear", "a clear instance"] {
+        for (merged, tiled) in [(true, false), (true, true), (false, false)] {
+            let mut doc = noted_resources();
+            let back = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), red(), Paint::None);
+            let fill = if tiled { vectorcraft_doc::pattern::pattern_paint("Dots") } else { red() };
+            let mut front = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), fill, Paint::None);
+            if !tiled {
+                front.edit_attrs(|a| a.note = "Cut twice".into());
+            }
+            let (hidden, image) = (holder == "none, hidden", holder == "a group that holds an image");
+            if hidden || holder == "none" {
+                (front.opacity, front.visible) = (0.0, !hidden);
+            } else if image {
+                let xf = Affine::translate((20.0, 20.0));
+                let im = ImageObject { key: "front".into(), width: 20, height: 20, xf, link: None, placement: Default::default(), pixels: None };
+                front.kind = NodeKind::Image(Box::new(im));
+                front = Node::group(doc.alloc_id(), vec![Arc::new(front)]);
+                front.opacity = 0.0;
+            } else {
+                let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(front)]));
+                doc.symbols.push(Symbol { name: "Front".into(), art, dynamic: true });
+                front = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Front".into(), xf: Affine::IDENTITY });
+                if holder == "a clear instance" {
+                    front.opacity = 0.0;
+                } else {
+                    let clear = vectorcraft_doc::SymbolOverride { path: vec![0], opacity: Some(0.0), ..Default::default() };
+                    front.extras_mut().symbol_overrides.push(clear);
+                }
+            }
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(back), Arc::new(front)]);
+            if merged {
+                group.appearance.effects.push(effect("pathfinder.subtract", serde_json::json!({})));
+            }
+            assert_eq!(data_warned(doc, group), merged && !tiled && !hidden && !image, "holder: {holder}, merged: {merged}, tiled: {tiled}");
+        }
+    }
+}
+
 /// The file has no ruler guides, so data on them gives no warning, on a layer or on a sublayer.
 #[test]
 fn data_of_ruler_guides_gives_no_warning() {
@@ -8608,6 +8898,64 @@ fn data_in_the_symbols_of_type_and_the_patterns_of_instances_gives_a_warning() {
         let mut n = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::translate((20.0, 20.0)) });
         n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { fill: Some(fill), ..Default::default() });
         assert_eq!(data_warned(doc, n), data, "an instance that changes the fill");
+    }
+}
+
+/// Data in a symbol gives a warning where an instance shows its object. An instance that hides the object by its
+/// opacity gives none, in either order beside one that shows it, and neither does a pattern that such an instance
+/// gives the object.
+#[test]
+fn data_in_a_symbol_gives_a_warning_where_the_changes_of_an_instance_show_it() {
+    let opacity = |opacity: f32| vectorcraft_doc::SymbolOverride { opacity: Some(opacity), ..Default::default() };
+    let patterned = vectorcraft_doc::SymbolOverride { fill: Some(vectorcraft_doc::pattern::pattern_paint("Dots")), ..opacity(0.0) };
+    for (what, symbol, stored, instances, warned) in [
+        ("hidden", "Mark", 1.0, vec![Some(opacity(0.0))], false),
+        ("hidden, then shown", "Mark", 1.0, vec![Some(opacity(0.0)), None], true),
+        ("shown, then hidden", "Mark", 1.0, vec![None, Some(opacity(0.0))], true),
+        ("half opaque beside a hidden one", "Mark", 1.0, vec![Some(opacity(0.0)), Some(opacity(0.5))], true),
+        ("clear in the symbol", "Mark", 0.0, vec![None], false),
+        ("clear in the symbol and shown", "Mark", 0.0, vec![Some(opacity(1.0))], true),
+        ("hidden with a pattern", "Badge", 1.0, vec![Some(patterned)], false),
+    ] {
+        let mut doc = noted_resources();
+        for s in doc.symbols.iter_mut().filter(|s| s.name == symbol) {
+            // The symbol's root is the group that holds its object.
+            let mut art = Node::clone(&s.art);
+            art.opacity = stored;
+            (s.art, s.dynamic) = (Arc::new(Node::group(vectorcraft_doc::NodeId(900), vec![Arc::new(art)])), true);
+        }
+        for change in instances {
+            let mut n = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+            let change = change.map(|change| vectorcraft_doc::SymbolOverride { path: vec![0], ..change });
+            n.extras_mut().symbol_overrides.extend(change);
+            doc.insert(doc.default_layer(), 0, n).unwrap();
+        }
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES), warned, "{what}: {:?}", out.warnings);
+    }
+}
+
+/// Clipping type without paint in a symbol leaves out its inline graphic. An instance that fills the type has
+/// the graphic written, so data in it gives a warning.
+#[test]
+fn data_in_the_graphic_of_clipping_type_gives_a_warning_where_an_instance_fills_the_type() {
+    for filled in [false, true] {
+        let mut doc = noted_resources();
+        let style = CharStyle { size: 20.0, fill: Paint::None, ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(20.0, 50.0), "O", style.clone());
+        t.runs.push(TextRun::inline(vectorcraft_doc::InlineArt::new("Mark"), style));
+        let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        text.set_clipping_path(true);
+        let clipped = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), red(), Paint::None);
+        let art = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(text), Arc::new(clipped)], clip: true });
+        doc.symbols.push(Symbol { name: "Lettered".into(), art: Arc::new(art), dynamic: true });
+        let mut n = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Lettered".into(), xf: Affine::IDENTITY });
+        let fill = filled.then(|| vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(red()), ..Default::default() });
+        n.extras_mut().symbol_overrides.extend(fill);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(n)]);
+        group.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 5})));
+        doc.resolve_inline_art();
+        assert_eq!(data_warned(doc, group), filled, "filled by the instance: {filled}");
     }
 }
 
