@@ -7513,6 +7513,88 @@ mod candidate_tests {
         }
     }
 
+    /// What a change of units does to the art of opacity masks, it does once for the objects that share a
+    /// mask, and they still share the changed one. Equal masks that are not shared are changed each.
+    #[test]
+    fn a_change_of_units_keeps_shared_masks_shared() {
+        use vectorcraft_doc::shared_mask_art::{read_each, rows, shared_levels};
+        use vectorcraft_doc::{GapOptions, GapSize, live::BlendSpec};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+        let moved = Affine::translate((5.0, 0.0));
+        for row in rows(&mut doc, &instance) {
+            let mut n = Arc::new(row.art);
+            place_instances_by(&mut n, moved);
+            let placed = read_each(&n, |n| if let NodeKind::SymbolInstance { xf, .. } = &n.kind { Some(*xf) } else { None });
+            assert_eq!(placed, vec![moved; row.copies], "instances in {}", row.name);
+            assert_eq!(shared_levels(&n), row.shared, "instances in {}", row.name);
+        }
+
+        let mut wrapped = Node::group(doc.alloc_id(), vec![]);
+        wrapped.extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 6.0, invert: false });
+        for row in rows(&mut doc, &wrapped) {
+            let mut n = row.art;
+            scale_mask_wrap_offsets(&mut n, 10.0, false, true);
+            // Only offsets in the art of a mask are scaled.
+            let offset = if row.shared > 0 || row.copies > 1 { 60.0 } else { 6.0 };
+            assert_eq!(read_each(&n, |n| n.extras().wrap.map(|w| w.offset)), vec![offset; row.copies], "wrap options in {}", row.name);
+            assert_eq!(shared_levels(&n), row.shared, "wrap options in {}", row.name);
+        }
+
+        let spec = BlendSpec { spacing: BlendSpacing::Distance(8.0), ..BlendSpec::default() };
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: vec![], spec: Box::new(spec) });
+        for row in rows(&mut doc, &blend) {
+            let mut n = row.art;
+            scale_blend_distances(&mut n, 0.5);
+            let spacing = read_each(&n, |n| if let NodeKind::Blend { spec, .. } = &n.kind { Some(spec.spacing) } else { None });
+            assert_eq!(spacing, vec![BlendSpacing::Distance(4.0); row.copies], "blends in {}", row.name);
+            assert_eq!(shared_levels(&n), row.shared, "blends in {}", row.name);
+        }
+
+        let mut painted = Node::group(doc.alloc_id(), vec![]);
+        painted.extras_mut().live_paint_gaps = Some(Box::new(GapOptions { detect: true, size: GapSize::Small, ..GapOptions::default() }));
+        for row in rows(&mut doc, &painted) {
+            let mut n = row.art;
+            scale_live_paint_gaps(&mut n, 10.0);
+            let sizes = read_each(&n, |n| n.extras().live_paint_gaps.as_ref().map(|gaps| gaps.size));
+            assert_eq!(sizes, vec![GapSize::Custom(30.0); row.copies], "gaps in {}", row.name);
+            assert_eq!(shared_levels(&n), row.shared, "gaps in {}", row.name);
+        }
+    }
+
+    /// A change of units scales the art of a mask for the objects that it is not linked to, and leaves it to
+    /// the transform of the object for the others, also where objects of both sorts share the mask.
+    #[test]
+    fn a_change_of_units_scales_a_shared_mask_for_the_objects_it_is_not_linked_to() {
+        use vectorcraft_doc::shared_mask_art::{LEVELS, pair, read_each, rows, shared_levels};
+
+        let scale = |n: &mut Node| transform_unlinked_masks(n, Affine::scale(10.0), document_scaling(false), false, &mut HashMap::new());
+        let widths = |n: &Node| read_each(n, |n| n.path_data().and_then(|_| n.geometric_bounds()).map(|r| r.width()));
+        let mut doc = Document::new(100.0, 100.0);
+        let square = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+        for row in rows(&mut doc, &square) {
+            let mut n = row.art;
+            scale(&mut n);
+            assert_eq!(widths(&n), vec![10.0; row.copies], "{}", row.name);
+            assert_eq!(shared_levels(&n), row.shared, "{}", row.name);
+        }
+        for levels in [1, LEVELS] {
+            let mut n = (0..levels).fold(square.clone(), |art, _| {
+                let art = Arc::new(art);
+                let mut n = pair(&mut doc, [art.clone(), art]);
+                let first = Arc::make_mut(&mut n.children_mut().unwrap()[0]);
+                first.extras_mut().mask.as_mut().unwrap().linked = false;
+                n
+            });
+            scale(&mut n);
+            let mut widths = widths(&n);
+            widths.sort_by(f64::total_cmp);
+            widths.dedup();
+            assert_eq!(widths, [10.0, 100.0], "{levels} levels");
+        }
+    }
+
     /// The Precision of a Pathfinder effect is in the document's points in VectorCraft's own data, set
     /// or missing, and in the data's units in other files, as an effect's other lengths are in both.
     #[test]

@@ -152,4 +152,19 @@ mod tests {
             assert_eq!(has_object_data(&holding(n)), data, "{what}");
         }
     }
+
+    /// Data in the art of masks counts where objects share the masks, and art without data has none.
+    #[test]
+    fn data_in_shared_masks_counts() {
+        for noted in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut n = square();
+            if noted {
+                n.edit_attrs(|a| a.note = "Inside".into());
+            }
+            for row in vectorcraft_doc::shared_mask_art::rows(&mut doc, &n) {
+                assert_eq!(holds_kept_data(&row.art), noted, "{}, with a note: {noted}", row.name);
+            }
+        }
+    }
 }

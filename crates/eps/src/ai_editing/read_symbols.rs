@@ -355,3 +355,69 @@ fn shown_copies<'a>(doc: &'a Document, copies: &HashMap<String, String>, styled:
     }
     shown
 }
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::{Affine, Rect, shapes};
+    use vectorcraft_doc::shared_mask_art::{read_each, rows, shared_levels};
+    use vectorcraft_doc::{Appearance, Symbol};
+
+    use super::*;
+
+    fn instance(doc: &mut Document, symbol: &str) -> Node {
+        Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY })
+    }
+
+    fn square(doc: &mut Document, side: f64) -> Node {
+        Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art())
+    }
+
+    /// Instances in masks that objects share show the symbol again in place of its copy, and the objects
+    /// still share the masks. A copy with art of its own stays.
+    #[test]
+    fn instances_in_shared_masks_show_the_symbol_again() {
+        for differs in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let shown = instance(&mut doc, "Dot copy");
+            for row in rows(&mut doc, &shown) {
+                let what = format!("{}, a copy that differs: {differs}", row.name);
+                doc.layers = vec![Arc::new(row.art)];
+                doc.symbols = [("Dot", 10.0), ("Dot copy", if differs { 20.0 } else { 10.0 })]
+                    .map(|(name, side)| Symbol { dynamic: false, name: name.into(), art: Arc::new(square(&mut doc, side)) })
+                    .into();
+                let source = doc.clone();
+                let mut styled = doc.layers[0].clone();
+                let copies = HashMap::from([("Dot copy".to_owned(), "Dot".to_owned())]);
+                let unused = join(&mut doc, &source, &copies, std::iter::once((Tree::Layers, &mut styled)));
+                let (name, out) = if differs { ("Dot copy", HashSet::new()) } else { ("Dot", HashSet::from(["Dot copy".to_owned()])) };
+                assert_eq!(unused, out, "{what}");
+                assert_eq!(doc.symbols.len(), 2 - unused.len(), "{what}");
+                for n in [&doc.layers[0], &styled] {
+                    let symbols = read_each(n, |n| if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { Some(symbol.clone()) } else { None });
+                    assert_eq!(symbols, vec![name; row.copies], "{what}");
+                    assert_eq!(shared_levels(n), row.shared, "{what}");
+                }
+            }
+        }
+    }
+
+    /// Two arts with shared masks are the same when they differ in the ids of their objects only, and the
+    /// instances in the same place of both are paired once for each mask.
+    #[test]
+    fn art_with_shared_masks_is_compared_but_for_its_ids() {
+        let mut doc = Document::new(100.0, 100.0);
+        let [first, again, larger] = [10.0, 10.0, 20.0].map(|side| square(&mut doc, side));
+        let [first, again, larger] = [first, again, larger].map(|n| rows(&mut doc, &n));
+        for ((a, b), other) in first.iter().zip(&again).zip(&larger) {
+            assert!(same_art(&a.art, &b.art, &mut HashSet::new()), "{}", a.name);
+            assert!(!same_art(&a.art, &other.art, &mut HashSet::new()), "{}", a.name);
+        }
+        let [symbol, copy] = ["Dot", "Dot copy"].map(|name| instance(&mut doc, name));
+        let [symbol, copy] = [symbol, copy].map(|n| rows(&mut doc, &n));
+        for (a, b) in symbol.iter().zip(&copy) {
+            let mut pairs = vec![];
+            each_symbol_pair(&a.art, &b.art, &mut HashSet::new(), &mut |shown, other| pairs.push((shown, other)));
+            assert_eq!(pairs, vec![("Dot", "Dot copy"); a.copies], "{}", a.name);
+        }
+    }
+}

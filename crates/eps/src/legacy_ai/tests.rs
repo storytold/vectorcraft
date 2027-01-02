@@ -7875,6 +7875,29 @@ fn a_changed_instance_in_an_unused_tile_does_not_keep_a_symbol_whole() {
     }
 }
 
+/// The symbols of changed instances, and those that Vector Halftone samples, are found in the masks that
+/// objects share, as in masks of their own and in no mask.
+#[test]
+fn instances_in_shared_masks_are_found() {
+    let mut doc = Document::new(100.0, 100.0);
+    let plain = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+    let mut changed = plain.clone();
+    changed.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { path: vec![1], fill: Some(red()), ..Default::default() }];
+    let square = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red(), Paint::None);
+    for (object, n, shown, overridden) in
+        [("a path", &square, false, false), ("an instance", &plain, true, false), ("a changed instance", &changed, true, true)]
+    {
+        for row in vectorcraft_doc::shared_mask_art::rows(&mut doc, n) {
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(row.art)]);
+            group.appearance.effects.push(effect("addon.color.halftone", serde_json::json!({})));
+            doc.layers = vec![Arc::new(group)];
+            let found = [symbols_sampled(&doc), overridden_symbols(&doc)];
+            let want = [shown, overridden].map(|found| if found { HashSet::from(["Dot".to_owned()]) } else { HashSet::new() });
+            assert_eq!(found, want, "{object} in {}", row.name);
+        }
+    }
+}
+
 /// A compound path whose paths are all hidden still paints, and Crop Marks go around hidden members, so
 /// both count as art where hidden objects are left out. A plain group of hidden objects does not, and
 /// neither does one whose only effect is off.

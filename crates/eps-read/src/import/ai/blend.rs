@@ -6234,4 +6234,24 @@ mod tests {
             assert_eq!(spec.orientation, BlendOrientation::AlignToPage, "{named:?}");
         }
     }
+
+    /// The art of an opacity mask counts for each object that has the mask, shared or not, and the work of
+    /// more objects than a number can hold is the largest number.
+    #[test]
+    fn shared_mask_art_is_work_for_each_object() {
+        use vectorcraft_doc::shared_mask_art::{nested, rows};
+
+        let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+        let square = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+        let [empty, one] = [&Node::group(NodeId(900), vec![]), &square].map(object_work);
+        assert!(empty > 0 && one > 0);
+        for row in rows(&mut doc, &square) {
+            let masks = if row.copies > 1 { 1 } else { row.shared };
+            let unmasked = if masks > 0 { one } else { empty + one };
+            // A pair is a group and two objects, each with the art of its mask.
+            let want = (0..masks).fold(unmasked, |art, _| 3 * empty + 2 * art);
+            assert_eq!(object_work(&row.art), want, "{}", row.name);
+        }
+        assert_eq!(object_work(&nested(&mut doc, square, 70)), usize::MAX);
+    }
 }
