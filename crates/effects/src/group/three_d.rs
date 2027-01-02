@@ -4,7 +4,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::{Document, Effect, Node, NodeKind, SymbolOverride};
 
 use super::{DRAWN, DRAWN_IMAGES, DRAWN_PLACED, has_own_paint, has_pathfinder, is_container};
@@ -607,18 +606,20 @@ pub(crate) fn instance_shows_faces(doc: &Document, n: &Node, renders: fn(&Node) 
 /// own places ([`draw_placed_three_d`]), or with `masks` one in a linked opacity mask of these? Members, symbol
 /// art and mask art at 0% opacity draw nothing and do not count, and neither does an object whose paints draw nothing,
 /// each with the opacity and the paints that the instance around it gives it. Each symbol is looked through once for
-/// all the instances that hide, show and paint the same objects in it. Their other overrides do not change effects.
+/// all the instances that hide and show the same objects in it and give them the same paints. Their other overrides do
+/// not change effects.
 pub(crate) fn places_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool, masks: bool) -> bool {
     use vectorcraft_doc::symbol_overrides::{apply, opacity_switches, root_opacity};
 
-    // The objects that `overrides` paint, by path, and for each paint whether it is `Paint::None` and whether it
-    // draws. A clear gradient draws nothing, but a group that has it does not show the faces of its members.
-    let paint_switches = |overrides: &[SymbolOverride]| {
-        let painted = overrides.iter().filter(|o| o.tint.is_none() && (o.fill.is_some() || o.stroke.is_some()));
-        let switch = |p: &Option<Paint>| p.as_ref().map(|p| (p.is_none(), vectorcraft_doc::coverage::draws_color(p)));
-        painted.map(|o| (o.path.clone(), [switch(&o.fill), switch(&o.stroke)])).collect::<Vec<_>>()
+    // The objects that `overrides` paint, by path, with the whole paints and tints, as text. The size of a paint
+    // decides whether faces with a copy of it each can be drawn.
+    let paints = |overrides: &[SymbolOverride]| {
+        let painted = overrides.iter().filter(|o| o.fill.is_some() || o.stroke.is_some());
+        format!("{:?}", painted.map(|o| (&o.path, &o.fill, &o.stroke, &o.tint)).collect::<Vec<_>>())
     };
     let mut symbols = HashSet::new();
+    // Does an effect around an instance of the symbol with this name take its art?
+    let mut takes_effects: HashMap<&str, bool> = HashMap::new();
     let mut looked_at = MasksLookedAt::new();
     // Does `n` itself draw such faces? If not, what it holds goes into `left`.
     let mut draws = |n: &Node, left: &mut Vec<Arc<Node>>| {
@@ -634,10 +635,11 @@ pub(crate) fn places_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool,
             if !crate::reshape::has_own_effects_art(n)
                 && !super::has_placed_mask(n)
                 && let Some(symbol) = doc.symbols.iter().find(|s| s.name == *symbol)
-                && symbols.insert((symbol.name.as_str(), opacity_switches(&symbol.art, overrides), paint_switches(overrides)))
+                && symbols.insert((symbol.name.as_str(), opacity_switches(&symbol.art, overrides), paints(overrides)))
                 && root_opacity(&symbol.art, overrides) > 0.0
-                && !super::keeps_plain_instances(doc, symbol)
-                && !crate::reshape::holds_placed_mask(&symbol.art)
+                && *takes_effects
+                    .entry(symbol.name.as_str())
+                    .or_insert_with(|| !super::keeps_plain_instances(doc, symbol) && !crate::reshape::holds_placed_mask(&symbol.art))
             {
                 let mut art = symbol.art.clone();
                 if !overrides.is_empty() {

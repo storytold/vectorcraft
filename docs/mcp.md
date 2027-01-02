@@ -4284,7 +4284,9 @@ settings that `document.pdfSettings` refuses are errors that write nothing. The 
 not change.
 `thumbnails: true` embeds each page drawn small (106 px on its long side, without the layers the page leaves out, also
 those in symbols, pattern tiles, opacity masks, brush art and placed files) as its `/Thumb` image. A layer whose Print
-option is off still shows in the thumbnail when it is in the art of a brush stored in a placed file's own library. `fastWebView: true` writes a linearised file (the linearization dictionary first, then the first
+option is off still shows in the thumbnail when it is in the art of a brush stored in a placed file's own library. It
+also shows when it is in a symbol, a pattern tile, an opacity mask, brush art or a placed file that an object with a
+raster effect draws, because the image of that object on the page shows it too. `fastWebView: true` writes a linearised file (the linearization dictionary first, then the first
 page with hint tables saying where every other page's objects are), which stays linearised when a password encrypts it.
 `compatibility: "1.3"` writes a PDF 1.3 file, which has no transparency: a copy of the document is flattened first
 with `flattenerPreset` (empty: High Resolution; `high`, `medium`, `low` or a saved preset, `flattener.presets.list`)
@@ -13813,9 +13815,12 @@ The 3D and Materials dock scrolls vertically to keep the library controls reacha
 - `material.apply {name,builtIn?,ids?|id?}` applies a copy to the selected or given objects. A shape without a
   3D effect gets Extrude & Bevel. Library maps use Rendered mode. When an object is drawn with its shaded faces
   instead of an image, as one with a mapped graphic is, the faces show the material's color, emission and opacity, and
-  the result's `warning` tells the reason. A material with a texture that can't be read is refused, and so is an object
-  that can be drawn neither as an image nor with its shaded faces. `material.clear {ids?|id?}` restores the
-  default scalar material. Applying, clearing and editing a document material use one undo step each.
+  the result's `warning` tells the reason. A face painted with a gradient or a pattern keeps that paint, without the
+  emission, under a material that has no base color. A material with a texture that can't be read is refused, and so is
+  an object that can be drawn neither as an image nor with its shaded faces. `material.clear {ids?|id?}` restores the
+  default scalar material. It and a material that leaves the render mode as it is are refused for an object that is
+  drawn now and could not be drawn afterward, because its faces would get a gradient or a pattern back that is too
+  large. Applying, clearing and editing a document material use one undo step each.
 - `material.export {name,builtIn?,format?,path?}` writes an open texture and MaterialX ZIP (`zip` or `mtlx`),
   glTF or GLB. Without a path it returns `dataBase64`. Warnings describe unsupported representations.
 - `material.library.list {}`, `material.library.save {name,builtIn?}`, `material.library.load {id}` and

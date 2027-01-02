@@ -53,7 +53,7 @@ fn assert_scaled(d: &Document, member: Node, source: Rect, scale: f64, what: &st
 }
 
 /// The search for 3D faces that the effects around an object show looks at a mask that objects share once, also
-/// when each mask is shared by two objects in the art of the next.
+/// when each mask is shared by two objects in the art of the next, in the document or in the art of a symbol.
 #[test]
 fn the_search_for_shown_faces_looks_at_a_shared_mask_once() {
     thread_local! {
@@ -64,13 +64,18 @@ fn the_search_for_shown_faces_looks_at_a_shared_mask_once() {
         false
     }
     let mut art = square_with(1, vec![extrude()]);
-    for level in 0..24 {
+    // A search that looks at each mask once for every object with it does not end.
+    for level in 0..40 {
         let mask = vectorcraft_doc::OpacityMask::new(art, true);
         let masked = |id| Arc::new(Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone()))));
         art = Node::group(NodeId(10 * level + 10), vec![masked(10 * level + 11), masked(10 * level + 12)]);
     }
     assert!(!crate::group::places_faces(&doc(), &art, counted, true));
     assert_eq!(LOOKS.get(), 1, "the innermost object");
+    let mut placing = doc();
+    placing.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "s".into(), art: Arc::new(art) });
+    assert!(!crate::group::places_faces(&placing, &instance_of(6, "s"), counted, true));
+    assert_eq!(LOOKS.get(), 2, "the innermost object again");
 }
 
 /// The group's Transform scales the 3D art of a member, its depth included, for each kind of 3D effect,
@@ -891,6 +896,44 @@ fn a_rendered_object_gives_the_warning_with_the_paint_that_an_instance_gives_it(
             let warning = crate::members_rendered_warning(&d, d.node(NodeId(10)).unwrap());
             assert_eq!(warning.as_deref(), warns.then_some(crate::rendered::PATHS_ONLY), "{what}, {id}, opacity {opacity:?}");
         }
+    }
+}
+
+/// Each face of a revolved object holds a copy of its paint, and an object whose copies take more than their limit has no
+/// faces. An instance can give the object in its art such a paint or take it away. Each instance in the art of another
+/// symbol counts for itself, in any order, also when all of them give the object a paint that draws.
+#[test]
+fn a_rendered_object_gives_the_warning_with_the_size_of_the_paint_that_an_instance_gives_it() {
+    use vectorcraft_doc::SymbolOverride;
+
+    let black = || Paint::solid(Color::BLACK);
+    // More than 64 copies of this name pass the limit.
+    let large = || Paint::Solid { color: Color::BLACK, swatch: Some("s".repeat(crate::revolve::MAX_PAINT_COPIES / 64)), tint: 1.0 };
+    let given = |fill: Paint| SymbolOverride { fill: Some(fill), ..Default::default() };
+    let tinted = || SymbolOverride { tint: Some(1.0), ..given(black()) };
+    for (what, stored, changes, warns) in [
+        ("the large paint", black(), vec![given(large())], false),
+        ("the large paint below a small one", black(), vec![given(large()), given(black())], true),
+        ("the large paint above a small one", black(), vec![given(black()), given(large())], true),
+        ("the large paint of the symbol", large(), vec![SymbolOverride::default()], false),
+        ("the large paint of the symbol below a tint that replaces it", large(), vec![SymbolOverride::default(), tinted()], true),
+        ("the large paint of the symbol above a tint that replaces it", large(), vec![tinted(), SymbolOverride::default()], true),
+    ] {
+        let mut solid = square_with(1, vec![]);
+        solid.appearance = Appearance::basic(stored, Paint::None, 0.0).into();
+        solid.appearance.effects = vec![effect(crate::REVOLVE, serde_json::json!({"render": {"mode": "rendered", "quality": "low"}}))];
+        let instances = changes.into_iter().zip(5..).map(|(change, id)| {
+            let mut n = instance_of(id, "solid");
+            n.extras_mut().symbol_overrides.push(change);
+            Arc::new(n)
+        });
+        let holder = Node::group(NodeId(21), instances.collect());
+        let mut d = doc_with_symbols(vec![("solid", solid), ("holder", holder)]);
+        let group = Node::group(NodeId(10), vec![Arc::new(instance_of(9, "holder"))]);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, with_effect(group, offset_10())).unwrap();
+        let warning = crate::members_rendered_warning(&d, d.node(NodeId(10)).unwrap());
+        assert_eq!(warning.as_deref(), warns.then_some(crate::rendered::PATHS_ONLY), "{what}");
     }
 }
 

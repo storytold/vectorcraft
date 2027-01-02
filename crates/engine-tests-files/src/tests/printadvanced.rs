@@ -834,6 +834,37 @@ fn a_picture_tells_of_an_incomplete_effect_in_a_group_where_its_effect_draws_it(
     }
 }
 
+/// An incomplete effect of the boundary that distorts a Repeater counts in a picture where the group around the Repeater
+/// draws it. It does not count for a Repeater at 0% opacity or off the artboard.
+#[test]
+fn a_picture_tells_of_the_incomplete_distortion_of_a_repeater_where_its_group_draws_it() {
+    use vectorcraft_render::effects::new_effect;
+
+    for (x, opacity, move_h, want) in [(400.0, 1.0, 5, 0), (400.0, 1.0, -350, 1), (20.0, 1.0, 5, 1), (20.0, 0.0, 5, 0)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        // The long object shows on the artboard wherever the effect moves it.
+        let long = super::rect(&mut s, 10.0, 60.0, 560.0, 20.0);
+        let [boundary, art] = [50.0, 10.0].map(|side| super::rect(&mut s, x, 10.0, side, side));
+        s.edit("Set Up", |d, _| {
+            let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+            d.node_mut(boundary).unwrap().appearance.effects = vec![new_effect("distort.transform", &json!({"moveH": 20})).unwrap(), absent];
+            Ok(())
+        })
+        .unwrap();
+        let params = json!({"ids": [boundary.0, art.0], "boundary": boundary.0, "distorted": true});
+        let repeater = s.execute("object.repeater.make", &params).unwrap()["id"].as_u64().unwrap();
+        let group = s.execute("object.group", &json!({"ids": [long.0, repeater]})).unwrap()["id"].as_u64().unwrap();
+        s.edit("Set Up", |d, _| {
+            d.node_mut(NodeId(repeater)).unwrap().opacity = opacity;
+            d.node_mut(NodeId(group)).unwrap().appearance.effects = vec![new_effect("distort.transform", &json!({"moveH": move_h})).unwrap()];
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(picture_incomplete_warnings(&mut s), want, "a Repeater at {x} with the opacity {opacity}, moved by {move_h}");
+    }
+}
+
 /// How often a PNG picture of the artboard tells of incomplete effects.
 fn picture_incomplete_warnings(s: &mut Session) -> usize {
     use vectorcraft_render::effects::INCOMPLETE_EFFECTS;

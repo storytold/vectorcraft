@@ -154,26 +154,11 @@ fn a_material_with_a_texture_that_is_no_image_is_refused() {
 /// stroke has nothing to draw, so it takes each material.
 #[test]
 fn a_material_whose_faces_can_not_be_drawn_either_is_refused() {
-    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
-    use vectorcraft_doc::{AppearanceItem, FillLayer};
+    use vectorcraft_doc::AppearanceItem;
     use vectorcraft_render::effects;
 
     let mut s = set_up();
-    let corners = (0..200).map(|k| {
-        let (y, x) = (f64::from(k) * std::f64::consts::TAU / 200.0).sin_cos();
-        format!("{} {}", 50.0 + 40.0 * x, 50.0 + 40.0 * y)
-    });
-    let d = format!("M{} Z", corners.collect::<Vec<_>>().join(" L"));
-    let id = NodeId(command(&mut s, "path.create", json!({"d": d}))["id"].as_u64().unwrap());
-    // One copy takes 4 MiB, and each face of the sides has two.
-    let count = (4 << 20) / std::mem::size_of::<GradientStop>();
-    let stops = (0..count).map(|i| GradientStop::new(i as f32 / count as f32, Color::rgb(1.0, 0.0, 0.0))).collect();
-    let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
-    s.edit("Set Up", |doc, _| {
-        doc.node_mut(id).unwrap().appearance.items = vec![AppearanceItem::Fill(FillLayer::new(ramp))];
-        Ok(())
-    })
-    .unwrap();
+    let id = large_gradient_shape(&mut s);
     command(&mut s, "material.new", json!({"name": "Unlit", "surface": {"unlit": true}}));
     command(&mut s, "material.new", json!({"name": "Blue", "surface": {"unlit": true, "baseColor": [0.0, 0.0, 1.0, 1.0]}}));
     for (name, drawn) in [("Unlit", false), ("Blue", true), ("Unlit", false)] {
@@ -206,6 +191,68 @@ fn a_material_whose_faces_can_not_be_drawn_either_is_refused() {
     })
     .unwrap();
     assert_eq!(command(&mut s, "material.apply", json!({"name": "Unlit", "ids": [id.0]})), json!({"ids": [id.0]}));
+}
+
+/// An object drawn in the base color of its material is not left without faces: when the faces can't be drawn with the
+/// gradient of the object, clearing the material is refused, and so is a material that needs no Rendered mode. This holds
+/// in each render mode. An object that is not drawn with its material either can have it cleared.
+#[test]
+fn a_change_that_gives_the_faces_a_gradient_they_can_not_be_drawn_with_is_refused() {
+    use vectorcraft_render::effects;
+
+    let mut s = set_up();
+    let id = large_gradient_shape(&mut s);
+    command(&mut s, "material.new", json!({"name": "Satin", "surface": {"roughness": 0.5}}));
+    command(&mut s, "material.new", json!({"name": "Blue", "surface": {"unlit": true, "baseColor": [0.0, 0.0, 1.0, 1.0]}}));
+    command(&mut s, "material.apply", json!({"name": "Blue", "ids": [id.0]}));
+    for mode in ["rendered", "shaded"] {
+        s.edit("Set Up", |doc, _| {
+            doc.node_mut(id).unwrap().appearance.effects[0].params[effects::RENDER]["mode"] = json!(mode);
+            Ok(())
+        })
+        .unwrap();
+        for (step, params) in [("material.clear", json!({"ids": [id.0]})), ("material.apply", json!({"name": "Satin", "ids": [id.0]}))] {
+            let (original, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+            let error = s.execute(step, &params).unwrap_err().to_string();
+            let now = s.doc().unwrap();
+            assert!(error.contains("complex"), "{mode}, {step}: {error}");
+            assert!(std::sync::Arc::ptr_eq(&now.doc, &original), "{mode}, {step}");
+            assert_eq!(now.history.undo.len(), undo, "{mode}, {step}");
+        }
+    }
+    s.edit("Set Up", |doc, _| {
+        doc.node_mut(id).unwrap().appearance.effects[0].params[effects::MATERIAL] =
+            json!(SurfaceMaterial { unlit: true, ..SurfaceMaterial::default() });
+        Ok(())
+    })
+    .unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    assert_eq!(command(&mut s, "material.clear", json!({"ids": [id.0]}))["ids"], json!([id.0]), "no faces are lost");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+}
+
+/// A new shape with 200 corners, whose only paint is a gradient with so many stops that its copies in the faces of an
+/// extruded solid pass their limit.
+fn large_gradient_shape(s: &mut Session) -> NodeId {
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+
+    let corners = (0..200).map(|k| {
+        let (y, x) = (f64::from(k) * std::f64::consts::TAU / 200.0).sin_cos();
+        format!("{} {}", 50.0 + 40.0 * x, 50.0 + 40.0 * y)
+    });
+    let d = format!("M{} Z", corners.collect::<Vec<_>>().join(" L"));
+    let id = NodeId(command(s, "path.create", json!({"d": d}))["id"].as_u64().unwrap());
+    // One copy takes 4 MiB, and each face of the sides has two.
+    let count = (4 << 20) / std::mem::size_of::<GradientStop>();
+    let stops = (0..count).map(|i| GradientStop::new(i as f32 / count as f32, Color::rgb(1.0, 0.0, 0.0))).collect();
+    let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    s.edit("Set Up", |doc, _| {
+        doc.node_mut(id).unwrap().appearance.items = vec![AppearanceItem::Fill(FillLayer::new(ramp))];
+        Ok(())
+    })
+    .unwrap();
+    id
 }
 
 /// The fill's 3D effect takes a material although a texture of the stroke's own 3D effect can't be read. The reply

@@ -1420,6 +1420,12 @@ pub(super) fn holds_rendered_effects(doc: &Document) -> bool {
     doc.any_node(can_render) || doc.unknown.contains_key(vectorcraft_brush::DOC_KEY) && in_brushes()
 }
 
+/// [`with_art_as_symbols`] for the art of brushes. Objects in such art can share an id, so each one gets an id of its own.
+fn with_brushes_as_symbols(mut doc: Document, brushes: Vec<Arc<Node>>) -> Document {
+    let art = brushes.into_iter().map(|art| Arc::new(doc.reid_drawn(Node::clone(&art)))).collect();
+    with_art_as_symbols(doc, art)
+}
+
 /// `doc` with each tree of `art` as a symbol, and with an instance of each symbol in one group in front.
 fn with_art_as_symbols(mut doc: Document, art: Vec<Arc<Node>>) -> Document {
     let existing: HashSet<String> = doc.symbols.iter().map(|s| s.name.clone()).collect();
@@ -1453,7 +1459,7 @@ fn shaded_faces_warnings_in(shown: &Document, held: HeldArt) -> Vec<String> {
             brushes = brushes.iter().map(|art| tree.printed_root(art, false)).collect();
         }
         if !brushes.is_empty() {
-            drawn = faces_in(&with_art_as_symbols(shown.clone(), brushes));
+            drawn = faces_in(&with_brushes_as_symbols(shown.clone(), brushes));
         }
     }
     let shown = with_drawn_definitions(drawn, held);
@@ -1604,10 +1610,11 @@ pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom
 fn leave_out_clear_art(doc: &mut Document) {
     use vectorcraft_render::effects::{holds_or_clips_members, preview::members_map};
 
-    /// Takes these objects out of `art`, whose objects knock each other out with `knockout`, or turns their effects off
-    /// when an effect around `art` has `measured` it. Nothing is copied where there are none.
-    fn leave_out(doc: &Document, art: &mut Vec<Arc<Node>>, clip: Option<usize>, knockout: bool, measured: bool) {
-        let clear = |at: usize, n: &Node| clip != Some(at) && n.opacity <= 0.0 && !(knockout && !n.knockout_shape);
+    /// Takes these objects out of `art`, or turns their effects off when an effect around `art` has `measured` it.
+    /// `knockout` tells whether an object of `art` is in a knockout group or page. Nothing is copied where there are
+    /// none.
+    fn leave_out(doc: &Document, art: &mut Vec<Arc<Node>>, clip: Option<usize>, knockout: &dyn Fn(NodeId) -> bool, measured: bool) {
+        let clear = |at: usize, n: &Node| clip != Some(at) && n.opacity <= 0.0 && (n.knockout_shape || !knockout(n.id));
         let path = clip.and_then(|at| art.get(at)).map(Arc::as_ptr);
         if measured {
             for (at, n) in art.iter_mut().enumerate() {
@@ -1636,14 +1643,14 @@ fn leave_out_clear_art(doc: &mut Document) {
             {
                 continue;
             }
-            let (clip, knockout) = (n.clipping_path_index(), n.knocks_out(knockout));
+            let (clip, knockout) = (n.clipping_path_index(), n.knocks_out(knockout(n.id)));
             if let Some(members) = Arc::make_mut(n).children_mut() {
-                leave_out(doc, members, clip, knockout, measured || !plain);
+                leave_out(doc, members, clip, &|_| knockout, measured || !plain);
             }
         }
     }
     let whole = doc.clone();
-    leave_out(&whole, &mut doc.layers, None, whole.page_knockout, false);
+    leave_out(&whole, &mut doc.layers, None, &whole.layers_in_knockout_page(), false);
 }
 
 /// Whether `n` or an object in it has something that [`with_effects_off`] turns off or takes away.
@@ -1660,13 +1667,14 @@ fn effects_to_turn_off(n: &Node) -> bool {
             || n.extras().mask.is_some()
             || !n.extras().symbol_overrides.is_empty()
             || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_some())
+            || matches!(&n.kind, NodeKind::Repeat(r) if r.distorted())
             || node_paints(n).any(|paint| matches!(paint, Paint::Pattern { .. }))
     };
     n.try_walk(&mut |c| if has(c) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
 }
 
-/// `n` with its effects and those of the objects in it turned off, and without their opacity masks and brushes. Black
-/// takes the place of their patterns.
+/// `n` with its effects and those of the objects in it turned off, and without their opacity masks, their brushes and
+/// the distortion of their Repeaters. Black takes the place of their patterns.
 fn with_effects_off(n: &Node) -> Node {
     use vectorcraft_color::{Color, Paint};
 
@@ -1692,6 +1700,14 @@ fn with_effects_off(n: &Node) -> Node {
     {
         turn_off(look);
     }
+    if let NodeKind::Repeat(r) = &mut n.kind
+        && let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut r.kind
+        && grid.distorted
+    {
+        // The copies are laid out as before, and no effect of the boundary distorts them. Copies that are not distorted
+        // are laid out in the outline that is stored here.
+        grid.boundary_distortion = None;
+    }
     vectorcraft_doc::swatches::node_paints_mut(&mut n).for_each(without_pattern);
     if let Some(extras) = n.extras_if_any() {
         extras.symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten().for_each(without_pattern);
@@ -1709,7 +1725,7 @@ fn with_brush_art(doc: &Document, held: HeldArt) -> Option<Document> {
         return None;
     }
     let brushes = resources_in_file(doc, held).brushes;
-    (!brushes.is_empty()).then(|| with_art_as_symbols(doc.clone(), brushes))
+    (!brushes.is_empty()).then(|| with_brushes_as_symbols(doc.clone(), brushes))
 }
 
 /// Whether baking the `written` art of `doc` for a vector file leaves an effect incomplete ([`probing_bake`]).
@@ -2623,6 +2639,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         n.walk(&mut |c| holds_instance |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
         // Measured in boxes of its own, which find symbols through the same index.
         let painted = || holds_instance && vectorcraft_render::painted_bounds_with(&symbols.unmeasured(), n).is_some_and(over);
+        // test-lint: allow brush-reach `live` adds the live effects in the brush art
         let reach = vectorcraft_brush::reach_within(symbols, n);
         let brushed = |b: craft_geom::Rect| over(if reach > 0.0 { b.inflate(reach, reach) } else { b });
         // The live effects in brush art can paint past the room measured from the brushes.
@@ -2656,6 +2673,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
     }
     /// The box around all that [`reaches`] measures of `n`. `None` when its effects leave nothing to measure.
     fn painted_box(n: &Arc<Node>, symbols: &SymbolBoxes, renderer: &mut vectorcraft_render::Renderer) -> Option<craft_geom::Rect> {
+        // test-lint: allow brush-reach `live_brush_reach` adds the live effects in the brush art
         let room = vectorcraft_brush::reach_within(symbols, n) + live_brush_reach(n, symbols);
         let drawn = renderer.effect_bounds(symbols, n)?.inflate(room, room);
         let own = if reshaped(n) { None } else { n.visual_bounds_with(symbols).map(|b| b.inflate(room, room)) };
@@ -2843,8 +2861,9 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             // Offset Path also grows the clipping path, and a Transform effect can scale it and not the strokes of
             // the members, so the two are compared after such an effect.
             if let Some(clip) = group.clip.filter(|_| !cuts_first) {
-                let reach = vectorcraft_brush::reach_within(symbols, &drawn);
-                let bounds = renderer.effect_bounds(symbols, &drawn).map(|b| b.inflate(reach, reach) + to_place.translation());
+                // test-lint: allow brush-reach `live_brush_reach` adds the live effects in the brush art
+                let room = vectorcraft_brush::reach_within(symbols, &drawn) + live_brush_reach(&drawn, symbols);
+                let bounds = renderer.effect_bounds(symbols, &drawn).map(|b| b.inflate(room, room) + to_place.translation());
                 if bounds.is_some_and(|b| clipped_regions(clip, symbols, &[back.transform_rect_bbox(b)]).is_empty()) {
                     return false;
                 }
@@ -3824,10 +3843,28 @@ pub(crate) fn png_dimensions(bytes: &[u8]) -> (u32, u32) {
 
 #[cfg(test)]
 mod placement_tests {
-    use super::{PlacedInstances, placement_count, with_art_of_instances};
-    use craft_geom::{Affine, Rect, shapes};
+    use super::{PlacedInstances, placement_count, with_art_of_instances, with_effects_off};
+    use craft_geom::{Affine, FillRule, Rect, shapes};
     use std::sync::Arc;
-    use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, OpacityMask, Symbol};
+    use vectorcraft_doc::repeater::BoundaryDistortion;
+    use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, OpacityMask, RepeatKind, RepeatSpec, Symbol};
+
+    /// A Repeater whose copies are not distorted lays them out in the outline that its boundary had with its effects, also
+    /// when it is measured without effects. One that distorts them draws them without the distortion then.
+    #[test]
+    fn a_repeater_without_its_effects_keeps_the_outline_it_lays_its_copies_out_in() {
+        let square = |id, side| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default()));
+        let outline = (shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), FillRule::NonZero);
+        let stored = Some(Box::new(BoundaryDistortion { outline: Some(outline), effects: vec![] }));
+        for (distorted, want) in [(false, &stored), (true, &None)] {
+            let mut spec = RepeatSpec::repeater(vec![square(1, 5.0)], square(2, 40.0));
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+            (grid.distorted, grid.boundary_distortion) = (distorted, stored.clone());
+            let off = with_effects_off(&Node::new(NodeId(3), NodeKind::Repeat(spec)));
+            let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(grid), .. }) = &off.kind else { panic!("a Repeater") };
+            assert_eq!(&grid.boundary_distortion, want, "distorted {distorted}");
+        }
+    }
 
     #[test]
     fn placement_count_stops_at_the_limit_for_nested_shared_masks() {

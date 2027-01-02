@@ -802,7 +802,8 @@ those faces without the detail of its textures. These rules are VectorCraft's ow
   refuses a material with such a texture.
 - The copies of an object's paints in its faces can take 256 MiB. A gradient or a pattern does not count when the faces
   show the base color in its place. Apply refuses a material when the copies take more and the object can't be drawn as
-  an image.
+  an image. Clear Material, and a material that leaves the render mode as it is, are refused for an object that is drawn
+  now when the copies of its own paints would take more.
 
 Export 3D Object defaults to glTF for a newly collected object using a library surface. In every format
 the textures and the solid's UV coordinates preserve the applied material, including its repeat, rotation and offset:
