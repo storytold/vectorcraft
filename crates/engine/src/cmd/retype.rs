@@ -2072,10 +2072,10 @@ fn merged_near_keys(
 
 /// The glyphs of `index` that `m`'s matches keep for a letter traced from an image (`path`), at
 /// `tolerance`: those that paint the letter's ink, filled by the even-odd rule as traced, checked at
-/// twice the letter's own leftover distance from the glyph rather than at the whole tolerance, so
+/// twice the leftover distance of the glyph's first pose rather than at the whole tolerance, so
 /// the narrow counter of a bold e can be probed.
 fn traced_painted(index: &RetypeIndex, ms: Vec<GlyphMatch>, path: &BezPath, tolerance: f64) -> Vec<GlyphMatch> {
-    ms.iter().filter_map(|m| index.painted_agrees(m, path, false, (2.0 * m.residual).min(tolerance))).collect()
+    ms.iter().filter_map(|m| index.painted_agrees(m, path, false, (2.0 * m.pose_residual).min(tolerance))).collect()
 }
 
 /// The candidates of a letter traced from an image (`path`) in `indexes`. A traced letter is

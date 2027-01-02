@@ -529,6 +529,7 @@ impl RetypeIndex {
         let first = agreeing.next()?;
         let rest: Vec<GlyphMatch> = agreeing.collect();
         Some(GlyphMatch {
+            residual: rest.iter().map(|p| p.pose_residual).fold(first.pose_residual, f64::min),
             alts: rest.iter().map(|p| Pose { scale: p.scale, angle: p.angle, origin: p.origin }).collect(),
             alt_residuals: rest.iter().map(|p| p.pose_residual).collect(),
             ..first
@@ -797,7 +798,7 @@ impl RetypeIndex {
                     p
                 }
             };
-            let Some((pose, residual, rest)) = posed else { continue };
+            let Some((pose, pose_residual, rest)) = posed else { continue };
             let m = GlyphMatch {
                 face: face.clone(),
                 gid: e.gid,
@@ -805,12 +806,12 @@ impl RetypeIndex {
                 scale: pose.scale,
                 angle: pose.angle,
                 origin: pose.origin,
-                residual,
+                residual: rest.iter().map(|(_, r)| *r).fold(pose_residual, f64::min),
                 exact: false,
                 contours: e.sig.contours,
                 alts: rest.iter().map(|(p, _)| *p).collect(),
                 alt_residuals: rest.iter().map(|(_, r)| *r).collect(),
-                pose_residual: residual,
+                pose_residual,
             };
             out.push((e.face, m));
         }
@@ -2933,6 +2934,28 @@ mod tests {
         };
         let seen: Vec<(f64, f64)> = m.poses().map(|p| (p.angle, p.residual)).collect();
         assert_eq!(seen, vec![(0.0, 0.014), (turn, 0.010)]);
+    }
+
+    /// An o that is drawn a little turned and a little too wide lies closer to the glyph turned than upright. The near
+    /// match has the upright pose first, and its leftover distance is that of the closest pose, also after the check of
+    /// what the glyph paints.
+    #[test]
+    fn the_leftover_distance_of_a_near_match_is_that_of_its_closest_pose() {
+        let db = FontDb::global();
+        let face = db.face("Source Sans 3", "Regular").unwrap();
+        let gid = face.mapped_chars().iter().find(|(c, _)| *c == 'o').map(|(_, g)| *g).unwrap();
+        let shape = drawn_turned(&db.outline_uncached(&face, gid), 0.02, 1.02);
+        let index = RetypeIndex::build_near(db, [face], &BTreeSet::new(), &[near_key(&shape).unwrap()]);
+        let found = index.near_matches(&shape, 0.02);
+        let near = found.iter().find(|m| m.ch == 'o').unwrap();
+        let painted = index.painted_agrees(near, &shape, false, 0.02).unwrap();
+        for m in [near, &painted] {
+            let poses: Vec<(f64, f64)> = m.poses().map(|p| (p.angle, p.residual)).collect();
+            let (upright, own) = *poses.first().unwrap();
+            let closest = poses.iter().map(|(_, left)| *left).fold(f64::INFINITY, f64::min);
+            assert!(upright.abs() < 1e-9 && closest < own, "the first pose is upright and another one is closer: {poses:?}");
+            assert_eq!((m.residual, m.pose_residual), (closest, own));
+        }
     }
 
     #[test]
