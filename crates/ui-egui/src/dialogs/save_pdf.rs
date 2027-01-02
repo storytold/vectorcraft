@@ -31,7 +31,7 @@ use vectorcraft_doc::{Document, Unit};
 use vectorcraft_engine::cmd::FlattenOptions;
 use vectorcraft_engine::cmd::fileio::{SaveMode, pdf};
 use vectorcraft_engine::file_access::ScopeHandle;
-use vectorcraft_pdf::{APP, ActiveProfiles, PdfSettings, check_tagged, default_preset_name};
+use vectorcraft_pdf::{APP, ActiveProfiles, PdfSettings, check_tagged};
 
 use super::host::{HeldOptions, open_held_with};
 use crate::background::JobReply;
@@ -124,8 +124,7 @@ pub(crate) fn open_with(app: &mut VectorcraftApp, params: &Value, selection: boo
         (false, Some(range)) => PdfArtboards::Range(range.to_string()),
         (false, None) => PdfArtboards::All,
     };
-    let preset = s("preset").map_or_else(|| default_preset_name(APP).to_string(), str::to_string);
-    let dialog = base_dialog(app, settings).preset(preset).artboards(artboards);
+    let dialog = base_dialog(app, settings).preset(listed_preset(app, s("preset"))).artboards(artboards);
     let job = SavePdfJob {
         document,
         path: s("path").map(str::to_string),
@@ -162,15 +161,32 @@ pub fn open_preset(app: &mut VectorcraftApp, params: &Value) -> Result<Value, St
             (p.name.clone(), p.name.clone())
         }
         None => {
-            let base = preset.map_or_else(|| default_preset_name(APP).to_string(), str::to_string);
             draft.name = app.session.new_pdf_preset_name();
-            (base, String::new())
+            (listed_preset(app, preset), String::new())
         }
     };
     let settings = pdf::resolve("ui.savePdfDialog", &json!({ "preset": base }), &app.session.prefs.pdf_presets).map_err(|e| e.to_string())?;
     let taken = taken_names(app, &editing);
     let dialog = base_dialog(app, settings).preset(base).mode(PdfExportMode::PresetEditor).draft(draft).check_name(move |n| name_error(&taken, n));
     open_dialog(app, dialog, None, editing)
+}
+
+/// The name that the dialog's preset list has for the preset `name` (default: the app default), which the export finds in
+/// any case. The dialog looks for its chosen preset by the exact name. A name that no preset has stays as it is, for
+/// [`pdf::resolve`] to refuse.
+fn listed_preset(app: &VectorcraftApp, name: Option<&str>) -> String {
+    let name = name.unwrap_or("default");
+    pdf::listed_name(name, &pdf::presets(&app.session)).unwrap_or(name).to_owned()
+}
+
+/// Why `ui.dialogReset` cannot reset the dialog `id` when it is Save PDF or the preset editor: no preset is chosen, or the
+/// chosen one was deleted or renamed while the dialog was open. `None` when the preset is listed, and for another dialog.
+pub(crate) fn reset_refusal(app: &VectorcraftApp, id: DialogId) -> Option<String> {
+    app.save_pdf.as_ref().filter(|open| open.id == id)?;
+    let fields = app.dialogs()?.with(|host| dialog_fields(host, id))?;
+    let Some(chosen) = fields["preset"].as_str() else { return Some("no PDF preset is chosen".into()) };
+    let listed = pdf::presets(&app.session).iter().any(|name| name == chosen);
+    (!listed).then(|| format!("no saved PDF preset named `{chosen}`"))
 }
 
 /// The names a preset other than `editing` (empty: a new one) has: a built-in preset's or another saved one's.
@@ -291,7 +307,6 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 struct Filed {
     settings: Value,
     fields: Value,
-    events: Vec<PdfPresetEvent>,
     custom: bool,
     showing_summary: bool,
     save_summary: bool,
@@ -302,6 +317,8 @@ struct Filed {
 fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) -> bool {
     let Some(dialogs) = app.dialogs() else { return false };
     let id = open.id;
+    // A refused change puts the chosen preset back before the fields are read, so it does not cancel a waiting Save Summary….
+    preset_events(app, open);
     let filed = dialogs.with(|host| {
         host.get_mut_by_id::<HostedPdfExport>(id).map(|d| {
             let mut fields = d.json_fields().unwrap_or_default();
@@ -309,7 +326,6 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
             Filed {
                 settings: Value::Object(settings_json(d.settings())),
                 fields,
-                events: d.take_preset_events(),
                 custom: d.take_custom_flattener(),
                 showing_summary: section.as_ref().and_then(Value::as_str) == Some("summary"),
                 save_summary: d.take_save_summary().is_some(),
@@ -325,11 +341,6 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
         io::save::drop_asked(app, io::save::SaveQuestion::Options(id));
         return true;
     };
-    for event in filed.events {
-        if let Err(e) = preset_event(app, event) {
-            app.status(e);
-        }
-    }
     if filed.custom
         && let Some(job) = &open.job
     {
@@ -758,9 +769,29 @@ fn with_custom(open: &SavePdfOpen, mut settings: Value) -> Value {
     settings
 }
 
+/// Carry out the changes that the dialog of `open` made to the saved presets since the last frame. After a refused one the
+/// status says why, and the dialog has the preset again that was chosen before. When the change was to delete a preset
+/// that is already gone, no preset stays chosen.
+fn preset_events(app: &mut VectorcraftApp, open: &SavePdfOpen) {
+    let Some(dialogs) = app.dialogs() else { return };
+    let events = dialogs.with(|host| host.get_mut_by_id::<HostedPdfExport>(open.id).map(HostedPdfExport::take_preset_events));
+    for event in events.into_iter().flatten() {
+        let deleted = if let PdfPresetEvent::Deleted(name) = &event { Some(name.clone()) } else { None };
+        let Err(e) = preset_event(app, event) else { continue };
+        app.status(e);
+        if deleted.is_some_and(|name| !pdf::presets(&app.session).contains(&name)) {
+            continue;
+        }
+        dialogs.with(|host| {
+            if let Some(dialog) = host.get_mut_by_id::<HostedPdfExport>(open.id) {
+                choose_previous(open, dialog);
+            }
+        });
+    }
+}
+
 /// Carry out a change the dialog made to the saved presets.
 fn preset_event(app: &mut VectorcraftApp, event: PdfPresetEvent) -> Result<(), String> {
-    // PLAN: assumed `PdfPreset { name, description, settings }` and the params `name`/`newName` of `pdf.preset.rename`.
     let (command, params) = match event {
         PdfPresetEvent::Saved(preset) => {
             let mut p = settings_json(&preset.settings);
@@ -768,11 +799,26 @@ fn preset_event(app: &mut VectorcraftApp, event: PdfPresetEvent) -> Result<(), S
             p.insert("description".into(), json!(preset.description));
             ("pdf.preset.save", Value::Object(p))
         }
-        PdfPresetEvent::Renamed { from, to, .. } => ("pdf.preset.rename", json!({ "name": from, "newName": to })),
+        PdfPresetEvent::Renamed { from, to, .. } => {
+            // Without a preset of that name, the command would save a new one on the app default's settings.
+            if !app.session.prefs.pdf_presets.iter().any(|preset| preset.name == from) {
+                return Err(format!("no saved PDF preset named `{from}`"));
+            }
+            ("pdf.preset.save", json!({ "name": from, "newName": to }))
+        }
         PdfPresetEvent::Deleted(name) => ("pdf.preset.delete", json!({ "name": name })),
         _ => return Ok(()),
     };
     app.run(command, params).map(|_| ())
+}
+
+/// Choose the preset again that the `dialog` had at the last look, also one that is deleted by now. The dialog chooses the
+/// new name, or none after a Delete, before [`preset_event`] runs. The options and the passwords stay.
+fn choose_previous(open: &SavePdfOpen, dialog: &mut HostedPdfExport) {
+    let Some(previous) = open.options["preset"].as_str() else { return };
+    // `HostedPdfExport::preset` sets only the name, and takes the dialog by value.
+    let own = std::mem::replace(dialog, HostedPdfExport::new(APP, PdfSettings::default()));
+    *dialog = own.preset(previous);
 }
 
 /// The preset editor's OK: `pdf.preset.save`, then back to Edit → PDF Presets on it.

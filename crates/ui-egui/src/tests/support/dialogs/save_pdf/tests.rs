@@ -169,8 +169,9 @@ fn save_summary_to(app: &mut VectorcraftApp, written: &Log, path: &str) -> Strin
     String::from_utf8(written.borrow().last().unwrap().1.clone()).unwrap()
 }
 
-fn line_count(text: &str) -> usize {
-    text.lines().count()
+/// The lines of the Summary `text` that the Summary `other` does not have.
+fn lines_not_in<'t>(text: &'t str, other: &str) -> Vec<&'t str> {
+    text.lines().filter(|line| !other.lines().any(|held| held == *line)).collect()
 }
 
 /// A host that keeps each job until the test runs it.

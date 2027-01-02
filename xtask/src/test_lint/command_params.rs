@@ -806,7 +806,7 @@ pub(super) fn hits(file: &File, known: &Known) -> Vec<Hit> {
             hits.push((what, hit));
         }
     }
-    hits.into_iter().map(|(_, hit)| hit).collect()
+    hits.into_iter().map(|(_, hit)| hit).chain(unknown_command::shipped(file, &known.ids)).collect()
 }
 
 /// The lines of the call at `at`, up to the `.` or the `?` after it.
