@@ -483,6 +483,8 @@ fn addresses_are_read_in_the_encodings_that_files_use() {
     for (string, expected) in [
         ("( https://example.com/a%20b )".to_string(), "https://example.com/a%20b"),
         (hex(&utf16), "https://example.com/é"),
+        // The app's Browser button takes no control character.
+        ("(https://example.com/a\\tb)".to_string(), "https://example.com/a%09b"),
         (hex("https://example.com/é".as_bytes()), "https://example.com/é"),
         // In an encoding of one byte for each letter.
         (hex(b"https://example.com/\xE9"), "https://example.com/%E9"),
@@ -511,6 +513,146 @@ fn an_address_that_cannot_be_kept_is_left_out_with_a_warning() {
         let report = import_with_report(&pdf_with(&[page], &[], None), &ImportOptions::default()).unwrap();
         assert_eq!(kinds(&report.document), [(false, address("red"))], "{case}");
         assert_eq!(report.warnings, [LINKS_LEFT_OUT], "{case}");
+    }
+}
+
+/// A link annotation over the red square of [`squares`] whose address is the PDF string `string`.
+fn link_to(string: &str) -> String {
+    let [x0, y0, x1, y1] = OVER_RED;
+    format!("<< /Subtype /Link /Rect [{x0} {y0} {x1} {y1}] /A << /S /URI /URI {string} >> >> ")
+}
+
+/// The import of a page with the link annotations `annotations`, in a file with the entries `catalog` in its catalog.
+fn open_with_catalog(catalog: &str, annotations: &str) -> ImportReport {
+    let pdf = pdf_with_catalog(&[squares(annotations)], &["<< /Base (http://a/b/c/d;p?q) >>"], catalog, None);
+    import_with_report(&pdf, &ImportOptions::default()).unwrap()
+}
+
+/// The base address and most of the relative ones, with what they give, are the examples of RFC 3986 §5.4.
+#[test]
+fn a_relative_address_is_resolved_against_the_base_address_of_the_file() {
+    let direct = "/URI << /Base (http://a/b/c/d;p?q) >> ".to_string();
+    let utf16: Vec<u8> = "\u{feff}é".encode_utf16().flat_map(u16::to_be_bytes).collect();
+    for (string, expected) in [
+        ("(g)".to_string(), "http://a/b/c/g"),
+        ("( g/ )".to_string(), "http://a/b/c/g/"),
+        ("(/g)".to_string(), "http://a/g"),
+        ("(../../g)".to_string(), "http://a/g"),
+        ("(../../../g)".to_string(), "http://a/g"),
+        ("(?y)".to_string(), "http://a/b/c/d;p?y"),
+        ("(#s)".to_string(), "http://a/b/c/d;p?q#s"),
+        ("()".to_string(), "http://a/b/c/d;p?q"),
+        ("(./g:h)".to_string(), "http://a/b/c/g:h"),
+        ("(//example.com/g)".to_string(), "http://example.com/g"),
+        (hex(&utf16), "http://a/b/c/%C3%A9"),
+        ("(a\\tb\\nc)".to_string(), "http://a/b/c/a%09b%0Ac"),
+        // A scheme has no tab in it.
+        ("(java\\tscript:x)".to_string(), "http://a/b/c/java%09script:x"),
+        // An address that is whole stays as it is.
+        ("(HTTPS://example.com/../g)".to_string(), "HTTPS://example.com/../g"),
+    ] {
+        for catalog in [direct.clone(), format!("/URI {} 0 R ", first_extra(1))] {
+            let report = open_with_catalog(&catalog, &link_to(&string));
+            assert_eq!(kinds(&report.document), [(false, expected.to_string())], "{string}, {catalog}");
+            assert!(report.warnings.is_empty(), "{string}, {catalog}: {:?}", report.warnings);
+        }
+    }
+    let report = open_with_catalog("/URI << /Base ( http://a/b\\tc/ ) >> ", &link_to("(g)"));
+    assert_eq!(kinds(&report.document), [(false, "http://a/b%09c/g".to_string())], "a tab in the base address");
+    let report = open_with_catalog(&direct, &link_to("(g)"));
+    check_moved_links(report.document, 100.0);
+}
+
+/// Two links to the same address repeat each other, also when the file has only one of them in percent encoding or
+/// relative to its base address.
+#[test]
+fn a_link_repeats_one_whose_address_is_written_in_another_way() {
+    let (whole, encoded, relative) = (hex("http://a/é".as_bytes()), "(http://a/%C3%A9)".to_string(), hex("é".as_bytes()));
+    for (first, second, kept) in [(&whole, &relative, "http://a/é"), (&relative, &whole, "http://a/%C3%A9"), (&encoded, &whole, "http://a/%C3%A9")] {
+        let report = open_with_catalog("/URI << /Base (http://a/) >> ", &[link_to(first), link_to(second)].concat());
+        assert_eq!(kinds(&report.document), [(false, kept.to_string())], "{first}, {second}");
+    }
+}
+
+/// A relative address in a file that has no web address as its base is left out with the warning. An address of
+/// another kind is no web link, so it gives none, and neither does an empty one without a base.
+#[test]
+fn a_relative_address_without_a_base_address_is_left_out_with_a_warning() {
+    let base = |string: &str| format!("/URI << /Base {string} >> ");
+    let web = base("(http://a/b/)");
+    let too_long = base(&format!("(http://a/{}/)", "x".repeat(70_000)));
+    let cut = base(&hex(&[0xFE, 0xFF, 0x00]));
+    for (catalog, string, warned) in [
+        (String::new(), "(page.html)", true),
+        ("/URI << >> ".into(), "(page.html)", true),
+        ("/URI (http://a/b/) ".into(), "(page.html)", true),
+        (base("(www.example.com/)"), "(page.html)", true),
+        (base("(file:///a/)"), "(page.html)", true),
+        (base("(mailto:a@example.com)"), "(page.html)", true),
+        (too_long, "(page.html)", true),
+        (cut, "(page.html)", true),
+        (web.clone(), "(//)", true),
+        (web.clone(), "(javascript:x)", false),
+        (web, "(file:///a/page.html)", false),
+        (String::new(), "(javascript:x)", false),
+        (String::new(), "()", false),
+        // Half a letter after the byte order mark.
+        (String::new(), "<FEFF00>", true),
+    ] {
+        let case = format!("{string}, {catalog:.60}");
+        let [x0, y0, x1, y1] = OVER_BLUE;
+        let report = open_with_catalog(&catalog, &[link_to(string), link([x0, y0, x1, y1], "blue", "")].concat());
+        assert_eq!(kinds(&report.document), [(false, address("blue"))], "{case}");
+        let expected: &[&str] = if warned { &[LINKS_LEFT_OUT] } else { &[] };
+        assert_eq!(report.warnings, expected, "{case}");
+    }
+}
+
+/// The limit on the length of an address is that of the whole one.
+#[test]
+fn a_relative_address_can_be_as_long_as_the_whole_one_may_be() {
+    let base = "http://a/b/";
+    let longest = 32_767 - base.len();
+    for (length, kept) in [(longest, true), (longest + 1, false)] {
+        let name = "x".repeat(length);
+        let report = open_with_catalog(&format!("/URI << /Base ({base}) >> "), &link_to(&format!("({name})")));
+        let (links, warnings): (Vec<_>, &[&str]) = if kept { (vec![(false, format!("{base}{name}"))], &[]) } else { (vec![], &[LINKS_LEFT_OUT]) };
+        assert!(kinds(&report.document) == links, "{length} letters");
+        assert_eq!(report.warnings, warnings, "{length} letters");
+    }
+}
+
+/// A link over a lower one to another address becomes a rectangle when the box of its object is smaller and would
+/// leave a part of its area to the box of the lower link's object.
+#[test]
+fn a_link_keeps_its_area_where_its_object_would_uncover_a_lower_link() {
+    // The sides of the red box, which is 30 pt high, its link, and the blue box and its link above them.
+    let (wide, over_wide) = ([10.0, 60.0], [10.0, 50.0, 60.0, 80.0]);
+    let top = [40.0, 50.0, 80.0, 80.0];
+    for (what, red, over_red, blue, over_blue, rectangle) in [
+        ("the left of the link is open", wide, over_wide, [43.0, 50.0, 80.0, 80.0], top, true),
+        ("the bottom of the link is open", wide, over_wide, [40.0, 53.0, 80.0, 80.0], top, true),
+        ("only the lower box reaches the open part", wide, [10.0, 53.0, 60.0, 80.0], [40.0, 53.0, 80.0, 80.0], top, true),
+        ("the box has the link's edges, but for rounding", wide, over_wide, [40.05, 50.0, 80.0, 80.0], top, false),
+        ("the box is larger", wide, over_wide, [38.0, 50.0, 80.0, 80.0], top, false),
+        ("the open part is beside the lower link", wide, over_wide, [40.0, 50.0, 77.0, 80.0], top, false),
+        (
+            "the lower box does not reach the open part",
+            [10.0, 40.0],
+            [10.0, 50.0, 43.0, 80.0],
+            [44.0, 50.0, 80.0, 80.0],
+            [41.0, 50.0, 80.0, 80.0],
+            false,
+        ),
+    ] {
+        let [x0, y0, x1, y1] = blue;
+        let content = format!("1 0 0 rg {} 50 {} 30 re f 0 0 1 rg {x0} {y0} {} {} re f", red[0], red[1] - red[0], x1 - x0, y1 - y0);
+        let annotations = [link(over_red, "red", ""), link(over_blue, "blue", "")].concat();
+        let d = open(PdfPage { entries: format!("/Annots [{annotations}]"), ..PdfPage::new(200.0, 100.0, &content) });
+        assert_eq!(kinds(&d), [(false, address("red")), (rectangle, address("blue"))], "{what}");
+        let [x0, y0, x1, y1] = if rectangle { over_blue } else { blue };
+        assert_boxes(&d, &[Rect::new(red[0], 20.0, red[1], 50.0), Rect::new(x0, 100.0 - y1, x1, 100.0 - y0)], what);
+        check_moved_links(d, 100.0);
     }
 }
 

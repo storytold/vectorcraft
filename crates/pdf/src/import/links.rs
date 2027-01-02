@@ -6,8 +6,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use craft::pdf::syntax::Pdf;
 use craft::pdf::syntax::object::{self, Array, Dict, MaybeRef, Name, Object, ObjectIdentifier};
 use craft::pdf::syntax::page::Page;
+use url::Url;
 use vectorcraft_doc::{Appearance, DocSetup, Document, LayerColor, Node, NodeId, NodeKind};
 
 use super::entry::Slot;
@@ -18,10 +20,10 @@ use crate::import_mask::contains;
 use crate::import_scan::Ocgs;
 use crate::{ArtPages, CropTo, ImportOptions};
 
-/// The warning for web links past the import limits or with unreadable addresses. [`LinkAreas::add_to`] gives it: an
-/// import whose links go into no document has lost nothing.
-pub(crate) const LINKS_LEFT_OUT: &str =
-    "some web links were left out: the file has more than an import takes, or their addresses are too long or can't be read";
+/// The warning for web links past the import limits or with addresses that are unreadable or relative to no web
+/// address. [`LinkAreas::add_to`] gives it: an import whose links go into no document has lost nothing.
+pub(crate) const LINKS_LEFT_OUT: &str = "some web links were left out: the file has more than an import takes, \
+     or their addresses are too long, can't be read or are relative without a base address in the file";
 
 /// The layer for the rectangles of links in a file with layers.
 pub(crate) const LINKS_LAYER: &str = "Hyperlinks";
@@ -65,6 +67,8 @@ const EXTRA_COVERAGE: f64 = 0.25;
 #[derive(Clone, Debug)]
 struct Link {
     address: Arc<str>,
+    /// The address as an export writes it. Links with the same one open the same.
+    written: Arc<str>,
     /// An area it covers, in the document.
     area: Rect,
     /// The page, by its place among those read, which is that of its artboard.
@@ -142,6 +146,8 @@ pub(super) struct Links {
     to_art: bool,
     /// The file's groups are layers.
     in_layers: bool,
+    /// The address that relative ones of the file are resolved against ([`base_address`]).
+    base: Option<Url>,
     found: Vec<Link>,
     places: Vec<Place>,
     left: Left,
@@ -162,11 +168,12 @@ pub struct LinkAreas {
 }
 
 impl Links {
-    /// No links yet of a file imported with `opts`, whose groups are layers when `in_layers` is set.
-    pub(super) fn new(opts: &ImportOptions, in_layers: bool) -> Self {
+    /// No links yet of the file `pdf` imported with `opts`, whose groups are layers when `in_layers` is set.
+    pub(super) fn new(pdf: &Pdf, opts: &ImportOptions, in_layers: bool) -> Self {
         Self {
             to_art: opts.crop == CropTo::Bounding,
             in_layers,
+            base: base_address(pdf),
             found: vec![],
             places: vec![],
             left: Left { annotations: MAX_ANNOTATIONS, areas: MAX_AREAS, address_bytes: MAX_ADDRESS_BYTES },
@@ -207,17 +214,44 @@ impl Links {
             if !self.spend(uri.len()) {
                 return;
             }
-            let (address, valid) = address_text(uri.get(..MAX_DECODED_BYTES).unwrap_or(&uri));
-            let address = address.trim();
-            if !opens(address) {
-                continue;
+            if let Some(address) = self.web_address(&uri) {
+                self.take(&address, areas(&link).into_iter().filter_map(on_page), number);
             }
-            if uri.len() > MAX_DECODED_BYTES || !valid || uri_bytes(address).len() > MAX_PDF_STRING_BYTES {
-                self.left_out = true;
-                continue;
-            }
-            self.take(address, areas(&link).into_iter().filter_map(on_page), number);
         }
+    }
+
+    /// The web or mail address in the bytes `uri` of a link, where a relative one is resolved against the file's
+    /// base address. `None`: it is an address of another kind, or the link is left out and counted so.
+    fn web_address(&mut self, uri: &[u8]) -> Option<String> {
+        let (address, valid) = address_text(uri.get(..MAX_DECODED_BYTES).unwrap_or(uri));
+        let address = address.trim();
+        let absolute = opens(address);
+        if !absolute && (has_scheme(address) || (valid && address.is_empty() && self.base.is_none())) {
+            return None;
+        }
+        let whole = valid && uri.len() <= MAX_DECODED_BYTES;
+        let found = match (whole, absolute) {
+            (false, _) => None,
+            // The app opens no address with a control character in the browser, and an export writes the same bytes.
+            (true, true) if address.contains(char::is_control) => Some(uri_bytes(address)),
+            (true, true) => Some(address.to_string()),
+            (true, false) => self.resolved(address),
+        };
+        let kept = found.filter(|address| uri_bytes(address).len() <= MAX_PDF_STRING_BYTES);
+        self.left_out |= kept.is_none();
+        kept
+    }
+
+    /// The relative `address` resolved against the file's base address, whose bytes count as read again. `None`: the
+    /// file has no such base, the import takes no more bytes, or the two give no web address.
+    fn resolved(&mut self, address: &str) -> Option<String> {
+        let bytes = self.base.as_ref()?.as_str().len();
+        if !self.spend(bytes) {
+            return None;
+        }
+        // `Url` drops tabs and line breaks that are not percent-encoded.
+        let whole = self.base.as_ref()?.join(&uri_bytes(address)).ok()?;
+        Some(String::from(whole)).filter(|whole| opens(whole))
     }
 
     /// Counts `bytes` more of addresses. `false`: the import does not take so many.
@@ -230,7 +264,9 @@ impl Links {
 
     /// Adds a link to `address` for each of `areas` of page `page` in the document.
     fn take(&mut self, address: &str, areas: impl Iterator<Item = Rect>, page: usize) {
+        let written = uri_bytes(address);
         let address: Arc<str> = address.into();
+        let written = if *written == *address { Arc::clone(&address) } else { written.into() };
         for (i, area) in areas.enumerate() {
             // The address was counted for the first area when it was read.
             if self.left.areas == 0 || (i > 0 && !self.spend(address.len())) {
@@ -238,7 +274,7 @@ impl Links {
                 return;
             }
             self.left.areas -= 1;
-            self.found.push(Link { address: Arc::clone(&address), area, page });
+            self.found.push(Link { address: Arc::clone(&address), written: Arc::clone(&written), area, page });
         }
     }
 
@@ -342,7 +378,7 @@ impl Link {
             *left = rest;
             let other = &lower.link;
             let overlaps = overlap(self.area, other.area);
-            if other.address == self.address {
+            if other.written == self.written {
                 if topmost && overlaps && lies_in(self.area, other.area) && self.opens_without(lower, below, object, left) {
                     return Lies::Repeated(at);
                 }
@@ -360,12 +396,14 @@ impl Link {
     }
 
     /// Would the boxes of two links with different addresses change their precedence on export, or that of a link that
-    /// repeats `lower`? `true` also where more than the `left` comparisons would tell.
+    /// repeats `lower`? They do also where the box of `object` leaves a part of this link to the lower one. `true` also
+    /// where more than the `left` comparisons would tell.
     fn out_of_order(&self, object: &FittedObject, lower: &Below, overlaps: bool, left: &mut usize) -> bool {
         let other = lower.link.area;
         match &lower.object {
             None => overlaps,
             Some(below) if below.trail >= object.trail => overlaps || takes_too_much(below.shown, other, self.area),
+            Some(below) if overlaps && uncovers(object.shown, self.area, below.shown) => true,
             Some(_) => {
                 let Some(rest) = left.checked_sub(lower.repeats.len()) else { return true };
                 *left = rest;
@@ -384,7 +422,7 @@ impl Link {
         let Some(own) = &lower.object else { return true };
         let Some(rest) = left.checked_sub(below.len().saturating_sub(1)) else { return false };
         *left = rest;
-        let others = below.iter().filter(|b| b.link.address != self.address).filter_map(|b| b.object.as_ref());
+        let others = below.iter().filter(|b| b.link.written != self.written).filter_map(|b| b.object.as_ref());
         // A part that two of these objects cover counts twice, which can only keep a link.
         let over: f64 = others.filter(|o| o.trail > own.trail).map(|o| shared_area(o.shown, self.area)).sum();
         let area = self.area.area();
@@ -398,6 +436,33 @@ impl Link {
 /// the object's link, did?
 fn takes_too_much(shown: Rect, own: Rect, other: Rect) -> bool {
     shared_area(shown, other) - shared_area(own, other) > EXTRA_COVERAGE * other.area()
+}
+
+/// Does the box `shown` of an object leave open a part of `lower`, the area where another link opens on export, that
+/// `own`, the area of the object's link, covers? Edges in the same place leave nothing open.
+fn uncovers(shown: Rect, own: Rect, lower: Rect) -> bool {
+    overlap(own, lower) && shared(own, lower).is_some_and(|both| !lies_in(both, shown))
+}
+
+/// The address that the relative addresses of `pdf` are resolved against: the `/Base` of the catalog's `/URI`
+/// dictionary (ISO 32000-1 §12.6.4.7), when it is a web address.
+fn base_address(pdf: &Pdf) -> Option<Url> {
+    let xref = pdf.xref();
+    let catalog = xref.get::<Dict<'_>>(xref.root_id())?;
+    let base = catalog.get::<Dict<'_>>(b"URI")?.get::<object::String<'_>>(b"Base")?;
+    if base.len() > MAX_DECODED_BYTES {
+        return None;
+    }
+    let (base, valid) = address_text(&base);
+    let base = Url::parse(&uri_bytes(&base)).ok().filter(|_| valid)?;
+    matches!(base.scheme(), "http" | "https").then_some(base)
+}
+
+/// Does `address` start with a scheme (RFC 3986 §3.1), so that it is not relative?
+fn has_scheme(address: &str) -> bool {
+    address.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
 }
 
 /// Is annotation `d` a link that viewers show when the file, whose groups are `ocgs`, opens?
@@ -634,8 +699,7 @@ impl Fit {
 
 #[cfg(test)]
 mod tests {
-    use craft::pdf::syntax::Pdf;
-    use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+    use vectorcraft_testkit::pdf::{PdfPage, pdf_with_catalog};
 
     use super::*;
 
@@ -651,9 +715,14 @@ mod tests {
 
     /// The links read from a page with the link annotations `annotations`, with `left` for them.
     fn read(annotations: &str, left: Left) -> Links {
+        read_with_catalog("", annotations, left)
+    }
+
+    /// [`read`] of a file with the entries `catalog` in its catalog.
+    fn read_with_catalog(catalog: &str, annotations: &str, left: Left) -> Links {
         let page = PdfPage { entries: format!("/Annots [{annotations}]"), ..PdfPage::new(200.0, 100.0, "") };
-        let pdf = Pdf::new(pdf_with(&[page], &[], None)).unwrap();
-        let mut links = Links { left, ..Links::new(&ImportOptions::default(), false) };
+        let pdf = Pdf::new(pdf_with_catalog(&[page], &[], catalog, None)).unwrap();
+        let mut links = Links { left, ..Links::new(&pdf, &ImportOptions::default(), false) };
         let place = PageRects { shown: PAGE, artboard: PAGE, own: PAGE };
         links.read_page(&pdf.pages()[0], &Ocgs::default(), Affine::IDENTITY, place, None);
         links
@@ -695,6 +764,19 @@ mod tests {
         }
     }
 
+    /// The base address counts to the limit each time that a relative address is resolved against it.
+    #[test]
+    fn the_base_address_counts_to_the_limit_for_each_relative_address() {
+        let base = "http://a/";
+        let relative = "<< /Subtype /Link /Rect [10 10 20 20] /A << /S /URI /URI (b) >> >> ";
+        let each = base.len() + 1;
+        for (address_bytes, read_of_them, left_out) in [(2 * each, 2, false), (2 * each - 1, 1, true), (each, 1, true), (each - 1, 0, true)] {
+            let links = read_with_catalog(&format!("/URI << /Base ({base}) >> "), &relative.repeat(2), Left { address_bytes, ..enough() });
+            let found: Vec<&str> = links.found.iter().map(|link| &*link.address).collect();
+            assert_eq!((found, links.left_out), (vec!["http://a/b"; read_of_them], left_out), "{address_bytes} bytes");
+        }
+    }
+
     /// Without comparisons left, a link is not known to repeat another one, and no object is known to be under it.
     #[test]
     fn links_are_compared_as_often_as_the_limit_allows() {
@@ -716,7 +798,7 @@ mod tests {
         let (given, others) = give(links.clone(), vec![object.clone(); 2], 1);
         assert_eq!((given.len(), others.len()), (1, 0), "the annotation repeats even when the object's box is smaller");
         // The link that repeats the one of an object is compared with the other links too.
-        let apart = Link { address: "https://c.d".into(), area: Rect::new(100.0, 10.0, 130.0, 30.0), page: 0 };
+        let apart = Link { address: "https://c.d".into(), written: "https://c.d".into(), area: Rect::new(100.0, 10.0, 130.0, 30.0), page: 0 };
         let three = [vec![apart], links].concat();
         for (comparisons, rectangles) in [(3, 1), (2, 2)] {
             let (given, others) = give(three.clone(), vec![None, object.clone(), None], comparisons);
@@ -729,7 +811,7 @@ mod tests {
     /// the place of that one.
     #[test]
     fn links_that_are_left_out_take_few_comparisons() {
-        let to = |address: &str, area: Rect| Link { address: address.into(), area, page: 0 };
+        let to = |address: &str, area: Rect| Link { address: address.into(), written: address.into(), area, page: 0 };
         let whole = to(ADDRESS, Rect::new(10.0, 10.0, 40.0, 30.0));
         let parts = [10.0, 20.0, 30.0].map(|x| to(ADDRESS, Rect::new(x, 10.0, x + 10.0, 30.0)));
         let next = to("https://c.d", Rect::new(40.0, 10.0, 70.0, 30.0));
