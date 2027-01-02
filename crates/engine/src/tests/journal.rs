@@ -187,6 +187,49 @@ fn a_failed_batch_leaves_no_undo_group_that_its_own_steps_began_and_canceled() {
     assert!(s.doc().unwrap().undo_group.is_none() && s.explicit_undo_group.is_none());
 }
 
+/// Undo and leaving an empty text free the node IDs of what they take back, and a later undo of another step frees none.
+#[test]
+fn a_freed_node_id_is_told_apart_from_a_kept_one() {
+    for (command, params, take_back) in [
+        ("shape.rectangle", rect_step(60)["params"].clone(), "edit.undo"),
+        ("text.create", json!({"x": 10, "y": 40, "text": ""}), "text.discardEmpty"),
+    ] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let made = |s: &mut Session, command: &str, params: &serde_json::Value| NodeId(s.execute(command, params).unwrap()["id"].as_u64().unwrap());
+        let kept = made(&mut s, "shape.rectangle", &rect_step(10)["params"]);
+        let freed = made(&mut s, command, &params);
+        let before = s.doc().unwrap().id_frees();
+        let args = if take_back == "edit.undo" { json!({}) } else { json!({"id": freed.0}) };
+        s.execute(take_back, &args).unwrap();
+        // Another object has the ID now.
+        assert_eq!(made(&mut s, "shape.rectangle", &rect_step(60)["params"]), freed, "{take_back}");
+        let st = s.doc().unwrap();
+        assert!(st.id_freed_since(freed, before), "{take_back}");
+        assert!(!st.id_freed_since(kept, before), "{take_back}");
+
+        let before = st.id_frees();
+        s.execute("object.setProps", &json!({"ids": [freed.0], "opacity": 40})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(!s.doc().unwrap().id_freed_since(freed, before), "{take_back}: the object is older than the undone step");
+    }
+}
+
+#[test]
+fn undo_counts_each_allocator_rewind_once() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let before = s.doc().unwrap().id_frees();
+    s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().id_frees(), before + 1);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().id_frees(), before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().id_frees(), before + 2);
+}
+
 /// A command that panics after changing a document advances that document's `rollbacks` when the document is put
 /// back; one that panics before changing it leaves the count as it is.
 #[test]

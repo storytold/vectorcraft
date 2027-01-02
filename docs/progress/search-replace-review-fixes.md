@@ -20,7 +20,8 @@ Shape replacement skips clipping paths, graph-owned art, groups with protected d
 template, and it skips descendant matches after replacing an ancestor. It counts copied objects against a hard cap and
 measures symbol instances by their art. A copy that replaces a horizontal or vertical line is as long as the line. Copies
 keep their internal connector, trace, clipping, mask, blend and fitted-type references, and a copied symbol set keeps its
-Symbol Set Density. A captured shape is dropped when another document becomes active and at File > Revert.
+Symbol Set Density. A captured shape is dropped when another document becomes active, at File > Revert, after Undo
+and Redo, and when the shape is deleted. A canceled drag keeps it.
 
 The panel replaces the Advanced Find & Replace Art panel. A saved workspace that has the old panel opens without it.
 `art.find`, `art.replace` and `art.used` stay as commands. `art.find` and `art.replace` search by caps, joins, overprint,

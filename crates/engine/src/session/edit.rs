@@ -1687,7 +1687,7 @@ impl Session {
         if previewed {
             let previous_next_id = st.doc.peek_next_id();
             if previous_next_id > interaction.doc.peek_next_id() {
-                st.rollbacks += 1;
+                st.note_interaction_rollback();
             }
             st.doc = interaction.doc.clone();
             svg_source_targets = st.take_freed_svg_source_targets(previous_next_id);
@@ -2689,7 +2689,7 @@ impl Session {
         if let Some(st) = self.docs.iter_mut().find(|d| d.uid == discarded_uid)
             && (freed_ids || (r.is_err() && discarded))
         {
-            st.rollbacks += 1;
+            st.note_interaction_rollback();
         }
         let st = self.doc_mut()?;
         if let Some(it) = &mut st.interaction {

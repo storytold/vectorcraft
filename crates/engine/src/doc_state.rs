@@ -324,6 +324,14 @@ pub struct DocState {
     /// node IDs.
     /// The same node ID can name different objects across that boundary.
     pub rollbacks: u64,
+    /// How many of the `rollbacks` took back only what the interaction in progress had made. Objects from
+    /// before the interaction keep their node IDs through these.
+    pub(crate) interaction_rollbacks: u64,
+    /// How many times an earlier document that came back freed node IDs. It is not saved.
+    id_frees: u64,
+    /// The node IDs that were freed: a value of `id_frees`, and the lowest ID that was free when the count
+    /// reached it. Both rise from entry to entry, as an entry replaces the earlier ones with no lower ID.
+    freed_ids: Vec<(u64, u64)>,
     /// Preferences › User Interface › Open Documents As Tabs when the document opened: cleared,
     /// the UI opens it in a floating window of its own.
     pub opened_as_tab: bool,
@@ -919,18 +927,45 @@ impl DocState {
         self.interaction.as_ref().map_or(&self.doc, |it| &it.doc)
     }
 
-    pub(crate) fn note_history_restore(&mut self, previous_next_id: u64) {
+    /// Records the restore and returns the SVG source stamps freed by it.
+    pub(crate) fn note_history_restore(&mut self, previous_next_id: u64) -> Vec<(NodeId, u64)> {
         self.history_restores += 1;
-        self.take_freed_svg_source_targets(previous_next_id);
+        self.take_freed_svg_source_targets(previous_next_id)
     }
 
-    /// Take stamps for ordinary IDs freed by restoring an earlier document. Later entries of the Action
-    /// Studio list no longer name the objects that had them.
+    /// How many times an earlier document that came back freed node IDs, for [`DocState::id_freed_since`].
+    pub fn id_frees(&self) -> u64 {
+        self.id_frees
+    }
+
+    /// Whether the node ID `id` was freed after [`DocState::id_frees`] was `frees`, so that it can name another
+    /// object than it did then. IDs that only a failed batch, command or plug-in run used are not counted.
+    pub fn id_freed_since(&self, id: NodeId, frees: u64) -> bool {
+        self.freed_ids.iter().find(|(count, _)| *count > frees).is_some_and(|(_, freed)| id.0 >= *freed)
+    }
+
+    /// [`DocState::rollbacks`] without those that took back only what an interaction had made, such as an
+    /// earlier preview of a drag. While it stays the same, an object from before the interaction keeps its node ID.
+    pub fn rollbacks_outside_interactions(&self) -> u64 {
+        self.rollbacks.saturating_sub(self.interaction_rollbacks)
+    }
+
+    /// Advances [`DocState::rollbacks`] for what an interaction had made and that is taken back now.
+    pub(crate) fn note_interaction_rollback(&mut self) {
+        self.rollbacks += 1;
+        self.interaction_rollbacks += 1;
+    }
+
+    /// Notes the ordinary IDs freed by restoring an earlier document for [`DocState::id_freed_since`] and takes
+    /// their stamps. Later entries of the Action Studio list no longer name the objects that had them.
     pub(crate) fn take_freed_svg_source_targets(&mut self, previous_next_id: u64) -> Vec<(NodeId, u64)> {
         let next_id = self.doc.peek_next_id();
         if next_id >= previous_next_id {
             return Vec::new();
         }
+        self.id_frees += 1;
+        while self.freed_ids.pop_if(|(_, freed)| *freed >= next_id).is_some() {}
+        self.freed_ids.push((self.id_frees, next_id));
         vectorcraft_doc::ActionStudio::note_undone(&mut self.action_studio, next_id);
         self.svg_source_targets.extract_if(NodeId(next_id)..NodeId(previous_next_id), |_, _| true).collect()
     }
@@ -1027,6 +1062,9 @@ impl DocState {
             unchanged_step: None,
             threads_wait_for_packs: false,
             rollbacks: 0,
+            interaction_rollbacks: 0,
+            id_frees: 0,
+            freed_ids: Vec::new(),
             opened_as_tab: true,
             mask_view: None,
             spelling_ignored: Default::default(),
@@ -1713,7 +1751,7 @@ impl DocState {
     pub(crate) fn undo_interaction(&mut self) {
         if let Some(it) = self.discard_interaction() {
             if !Arc::ptr_eq(&self.doc, &it.doc) {
-                self.rollbacks += 1;
+                self.note_interaction_rollback();
             }
             let previous_next_id = self.doc.peek_next_id();
             self.doc = it.doc;
