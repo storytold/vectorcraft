@@ -25,8 +25,8 @@ use super::name_scopes::binders;
 use super::shared_method::generic_parameter;
 use super::thread_spawn::{ends_with_word, parameter_list};
 use super::{
-    File, Hit, Rule, annotation_start, block_close, contains, declaration_block, enclosing_open, imports, in_use, let_pattern_end, macro_calls, norm,
-    norm_words, passed_names, skip_turbofish, skip_ws, statement_end, use_leaves, value_kept, words,
+    File, Hit, Rule, annotation_start, block_close, contains, declaration_block, enclosing_open, imports, in_use, let_pattern_end, macro_calls,
+    name_at, norm, norm_words, passed_names, skip_turbofish, skip_ws, statement_end, use_leaves, value_kept, words,
 };
 
 /// The crate that reads the native file for several apps.
@@ -92,8 +92,8 @@ pub(super) fn full_path(m: &[u8], named: &[Import], (at, end): Span) -> String {
 }
 
 /// The uses of `item` in the masked code of `file`, also under another name that an import gives it. A field, a method,
-/// a declaration and the imports themselves are left out, as is a bare name that a block or a generic parameter list
-/// around it declares. `all` has the functions of the file.
+/// a declaration and the imports themselves are left out, as is a bare name that a block around it declares and a path
+/// whose first name is a generic parameter. `all` has the functions of the file.
 fn uses(file: &str, m: &[u8], named: &[Import], all: &[Callable], item: &str) -> Vec<Use> {
     let is_item = |path: &str| path.rsplit("::").next() == Some(item);
     let is_value = !matches!(item, "Contents" | "File");
@@ -103,10 +103,15 @@ fn uses(file: &str, m: &[u8], named: &[Import], all: &[Callable], item: &str) ->
         for at in words(m, name.as_bytes(), 0, m.len()) {
             // The innermost of the items, the generic parameters and the imports with the name counts. A pattern with the
             // name of a constant compares with it, and no local hides the constant.
+            // In `Limit::VERSION`, this is about `Limit`, which can be a type parameter.
             let is_hidden = || {
-                let import = imported(named, name, at).map_or(0, |import| import.scope.0);
-                let parameter = || generic_parameter(m, all, name, at, is_value).map(|(start, _)| start);
-                path_start(m, at) == at && declared_in(m, name, at).max(parameter()).is_some_and(|own| own > import)
+                let (from, to) = name_at(m, path_start(m, at));
+                let first = String::from_utf8_lossy(&m[from..to]);
+                let is_bare = from == at;
+                let import = imported(named, &first, from).map_or(0, |import| import.scope.0);
+                let item = is_bare.then(|| declared_in(m, name, at)).flatten();
+                let parameter = generic_parameter(m, all, &first, from, is_bare && is_value).map(|(start, _)| start);
+                item.max(parameter).is_some_and(|own| own > import)
             };
             if follows_dot(m, at) || in_use(m, at) || is_declaration(m, at) || is_hidden() {
                 continue;
@@ -433,6 +438,8 @@ mod tests {
         let newer = "if f.version > VERSION { return Err(Error::Version); }";
         let newer_in_block = format!("const VERSION: u32 = 255;\n    {{ use vectorcraft_format::VERSION; {newer} }}");
         let imported = format!("use vectorcraft_format::VERSION;\n    {newer}");
+        let of_limit = "if f.version > Limit::VERSION { return Err(Error::Version); }";
+        let module = "use vectorcraft_format as Limit;";
         let [app, renamed, all, shared] = [
             "use vectorcraft_format::VERSION;",
             "use vectorcraft_format::VERSION as LAST;",
@@ -453,6 +460,10 @@ mod tests {
             (app, "<const VERSION: u32>", "if f.version > vectorcraft_format::VERSION { return Err(Error::Version); }", vec![]),
             (app, "<const VERSION: u32>", imported.as_str(), vec![]),
             (app, "", newer_in_block.as_str(), vec![]),
+            // The first name of a path: a module, and a type parameter with a constant of its own.
+            (module, "", of_limit, vec![]),
+            (module, "<Limit: Bound>", of_limit, vec![4]),
+            (module, "<const Limit: u32>", of_limit, vec![]),
         ] {
             let src = format!(
                 "use craft_vectorcraft_format::Contents;\n{imports}\nfn read{generics}(json: &[u8]) -> Result<Document, Error> {{\n    let f = Contents::<Document>::read(json)?;\n    {line}\n    Ok(f.document)\n}}\n"

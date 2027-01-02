@@ -302,7 +302,13 @@ impl Code<'_> {
         let (of, name) = path.rsplit_once("::").unwrap_or(("", path));
         let of = last_name(of.as_bytes());
         match name {
-            "default" if is_type(&of) => return self.of_type(ty),
+            "default" if is_type(&of) => {
+                // A function of the type itself comes before the one of the trait.
+                let is_own = |head: Span| trait_end(m, head).is_none() && type_name(m, head) == of;
+                let gives = |c: &&Callable| c.name == name && c.scope.is_none() && type_head(m, c.span.0).is_some_and(is_own);
+                let Some(own) = self.all.iter().find(gives) else { return self.of_type(ty) };
+                return self.value(value_of(m, own)?, ty, depth + 1);
+            }
             "new" if std_default(&of).is_some() => return self.of_type(&of),
             _ => {}
         }
@@ -737,6 +743,8 @@ mod tests {
         let [slow, fast, marked] = ["Self::Slow", "Self::Fast", "Self::default()"].map(gives);
         let alias = gives("Speed::Slow") + "\ntype Speed = Mode;\n";
         let of_trait = gives("Self::start()") + "\nimpl Start for Mode {}\n\nimpl Other {\n    fn start() -> Mode {\n        Mode::Fast\n    }\n}\n";
+        // The type has a `default` beside the one of the trait.
+        let inherent = marked.clone() + "\nimpl Mode {\n    fn default() -> Self {\n        Self::Fast\n    }\n}\n";
         let first = "#[serde(default = \"Mode::first\")]";
         let ending = "\nfn ending() -> String {\n    \"\\n\".into()\n}\n";
         let src = test("    assert_eq!(read(json!({})), Prefs::default());");
@@ -747,6 +755,9 @@ mod tests {
             (first, "Mode", "Mode::default()", slow.as_str(), 0),
             (first, "Mode", "Mode::Slow", marked.as_str(), 0),
             (first, "Mode", "Mode::Fast", marked.as_str(), 1),
+            (first, "Mode", "Mode::Fast", inherent.as_str(), 0),
+            (first, "Mode", "Mode::Slow", inherent.as_str(), 1),
+            (own, "Mode", "Mode::default()", inherent.as_str(), 1),
             (first, "Mode", "Mode::Slow", alias.as_str(), 0),
             // The function that `Self::start` names is not in the file.
             (first, "Mode", "Mode::Slow", of_trait.as_str(), 0),
