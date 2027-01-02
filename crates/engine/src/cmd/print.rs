@@ -57,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Print Preview",
             [],
             None,
-            "{preset?: name (as print.setup's: its settings instead of the document's), settings?: {…settings of print.setup} (over the document's or the preset's), includeArtboardFill?: true (each artboard's background color prints behind its art; false leaves it out), format?: pdf (default) | postscript (for output-specific setting notes), flattenerPreset?: \"medium\" (PostScript: as file.print's, for the warnings)} → {pages (copies included), sheets: [{artboard (0-based; null with artboards ignored), tile? (1-based), ink? (separations), width, height (pt, the page), orientation, scale: [width %, height %], transform: [a, b, c, d, e, f] (document space → the page, pt, y down), area: [x0, y0, x1, y1] (the document region the page prints), trim: [x0, y0, x1, y1] (the artboard on the page; with copies per sheet, the box around every copy's), copies?: [[x0, y0, x1, y1]…] (copies per sheet: each copy's artboard on the page, across then down), copyOffsets?: [[dx, dy]…] (each copy's offset from the first, in page axes and points, in the same order as copies), imageable: [x0, y0, x1, y1] (the imageable area on the page)}] (one copy, in order), ppd?: {path, nickname, pageSize, label, width, height, edges: [left, top, right, bottom] (pt the device can't print; null: the margin), languageLevel, resolution: [x, y] (dpi)} (the PPD's paper, when the settings name one), tiles: [{artboard, columns, rows, printed: [1-based tiles], tiles: [[x0, y0, x1, y1]…] (document space)}], inks: [{name, spot, print, frequency, angle}] (both separation modes: the plates, the output device's with inRipSeparations), documentInks: [{name, spot, print, frequency, angle, convertToProcess?: true (a spot ink printing as process, with no plate)}] (both separation modes: every ink of the document), warnings (art larger than the imageable area, type that prints in the fallback font, type that doesn't fit its frame, an image that can't be decoded, more than 30 bristle brush strokes in the document, options not applied yet…), settings, layout: {settings (resolved paper settings), imageable: [left, top, right, bottom] | null (resolved unprintable edges, pt)} (one paper snapshot for artwork and marks)} without printing",
+            "{preset?: name (as print.setup's: its settings instead of the document's), settings?: {…settings of print.setup} (over the document's or the preset's), includeArtboardFill?: true (each artboard's background color prints behind its art; false leaves it out), format?: pdf (default) | postscript (for output-specific setting notes), flattenerPreset?: \"medium\" (PostScript: as file.print's, for the warnings)} → {pages (copies included), sheets: [{artboard (0-based; null with artboards ignored), tile? (1-based), ink? (separations), width, height (pt, the page), orientation, scale: [width %, height %], transform: [a, b, c, d, e, f] (document space → the page, pt, y down), area: [x0, y0, x1, y1] (the document region the page prints), trim: [x0, y0, x1, y1] (the artboard on the page; with copies per sheet, the box around every copy's), copies?: [[x0, y0, x1, y1]…] (copies per sheet: each copy's artboard on the page, across then down), copyOffsets?: [[dx, dy]…] (each copy's offset from the first, in page axes and points, in the same order as copies), imageable: [x0, y0, x1, y1] (the imageable area on the page)}] (one copy, in order), ppd?: {path, nickname, pageSize, label, width, height, edges: [left, top, right, bottom] (pt the device can't print; null: the margin), languageLevel, resolution: [x, y] (dpi)} (the PPD's paper, when the settings name one), tiles: [{artboard, columns, rows, printed: [1-based tiles], tiles: [[x0, y0, x1, y1]…] (document space)}], inks: [{name, spot, print, frequency, angle}] (both separation modes: the plates, the output device's with inRipSeparations), documentInks: [{name, spot, print, frequency, angle, convertToProcess?: true (a spot ink printing as process, with no plate)}] (both separation modes: every ink of the document), warnings (art larger than the imageable area, type that prints in the fallback font, type that doesn't fit its frame, an image that can't be decoded, why a 3D object in Rendered mode prints with its shaded faces, more than 30 bristle brush strokes in the document, options not applied yet…), settings, layout: {settings (resolved paper settings), imageable: [left, top, right, bottom] | null (resolved unprintable edges, pt)} (one paper snapshot for artwork and marks)} without printing",
             has_doc,
             preview
         ),
@@ -314,6 +314,8 @@ struct CachedPreviewArt {
     type_measured: u64,
     art: PreparedPrintArt,
     files: Arc<super::links::OutputFiles>,
+    /// The areas whose objects the last preview prints, and their [`printed_face_warnings`].
+    face_warnings: Option<(Vec<Rect>, Vec<String>)>,
 }
 
 impl CachedPreviewArt {
@@ -470,8 +472,21 @@ impl PreviewArtCache {
             type_measured: state.doc.type_measured.get(),
             art: art.clone(),
             files: Arc::new(files),
+            face_warnings: None,
         });
         art
+    }
+
+    /// The [`printed_face_warnings`] of the prepared artwork over `areas`. They are made again only for other
+    /// artwork or areas: most settings of the Print dialog change neither.
+    fn face_warnings(&mut self, areas: &[Rect]) -> Vec<String> {
+        let Some(cached) = &mut self.prepared else { return vec![] };
+        if let Some((_, warnings)) = cached.face_warnings.as_ref().filter(|(of, _)| of == areas) {
+            return warnings.clone();
+        }
+        let warnings = printed_face_warnings(&cached.art.doc, areas);
+        cached.face_warnings = Some((areas.to_vec(), warnings.clone()));
+        warnings
     }
 }
 
@@ -564,8 +579,13 @@ fn preview_job(s: &Session, p: &Value, mut cache: Option<&mut PreviewArtCache>) 
     let live = !postscript && !bitmap && flattener.is_none();
     let on_plates = postscript && laid.output.mode == vectorcraft_pdf::OutputMode::Separations;
     let omits = live || on_plates && flattener.as_ref().is_none_or(|o| o.preserve_overprints);
-    let ArtWarnings { fallbacks: mut warnings, typed, mut images, missing_image, .. } =
-        art_warnings(doc, &laid, &areas(&pv), bitmap, omits, postscript);
+    let printed = areas(&pv);
+    let ArtWarnings { fallbacks: mut warnings, typed, mut images, missing_image, .. } = art_warnings(doc, &laid, &printed, bitmap, omits, postscript);
+    let printed = shown_areas(&printed, bitmap);
+    let faces = match cache.as_deref_mut() {
+        Some(cache) => cache.face_warnings(&printed),
+        None => printed_face_warnings(full, &printed),
+    };
     // Which images a flattener draws is known only once it has run, so with a preset and in
     // PostScript, which is always flattened, all of them count, except those left out of every
     // plate that PostScript separations print.
@@ -586,6 +606,7 @@ fn preview_job(s: &Session, p: &Value, mut cache: Option<&mut PreviewArtCache>) 
     }
     warnings.append(&mut pv.warnings);
     warnings.extend(art.color_notes.iter().cloned());
+    warnings.extend(faces);
     warnings.extend(typed);
     warnings.extend(bristle_strokes::warning(&state.doc).map(str::to_owned));
     // What the job loses comes first, then the notes on the options.
@@ -1248,6 +1269,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         note_printed_contours(warning_art, &printed_areas, &contours, bitmap, &mut warnings);
         warnings.extend(printed_resolution_warnings(&lost, warning_art, doc, &objects, &printed_areas, bitmap));
         super::rasterfx::note_left_out(printed_left_out(warning_art, &printed_areas, left_out, bitmap), &mut warnings);
+        warnings.extend(printed_face_warnings(warning_art, &shown_areas(&printed_areas, bitmap)));
         warnings.extend(typed);
         warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
         warnings.extend(r.setting_notes);
@@ -1351,6 +1373,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         }
     }
     super::rasterfx::note_left_out(printed_left_out(warning_art, &areas, left_out, bitmap), &mut warnings);
+    warnings.extend(printed_face_warnings(warning_art, &shown_areas(&areas, bitmap)));
     warnings.extend(typed);
     warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
     for w in plan.setting_notes.iter().chain(&out.setting_notes) {
@@ -1488,6 +1511,14 @@ fn printed_image_warnings(art: &Document, areas: &[Rect], lost: &LostImages, bit
 /// The areas whose objects print: vector pages write objects within 1 pt of theirs.
 pub(super) fn shown_areas(areas: &[Rect], bitmap: bool) -> Cow<'_, [Rect]> {
     if bitmap { Cow::Borrowed(areas) } else { Cow::Owned(areas.iter().map(|r| r.inflate(1.0, 1.0)).collect()) }
+}
+
+/// Why 3D objects of `art` in Rendered mode print with their shaded faces ([`super::fileio::note_shaded_faces`]).
+/// `areas` are those whose objects print ([`shown_areas`]).
+fn printed_face_warnings(art: &Document, areas: &[Rect]) -> Vec<String> {
+    let mut warnings = vec![];
+    super::fileio::note_shaded_faces(art, Some(areas), super::fileio::HeldArt::default(), &mut warnings);
+    warnings
 }
 
 /// The contour gradients counted ([`super::rasterfx::contour_counts`]) while a print job is made.

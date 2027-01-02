@@ -215,6 +215,19 @@ fn brush_draws(doc: &Document, node: &Node, stroke: &StrokeLayer, brushes: &Brus
     }
 }
 
+/// Can `stroke` of `node` draw the art of `brush`? Only a scatter brush without room for its first copy on a path in
+/// the layers of `doc` cannot. The brush counts as having room where the path can become longer: with a visible effect
+/// on the object, the stroke or a group or layer around them, in an object of another kind such as an envelope, and
+/// outside the layers, where an instance or an effect can enlarge the art of a symbol or of an opacity mask.
+pub(in crate::cmd) fn can_draw_brush_art(doc: &Document, node: &Node, brush: &Brush, stroke: &StrokeLayer) -> bool {
+    let BrushKind::Scatter(scatter) = &brush.kind else { return true };
+    let Some(mut ids) = doc.ancestry(node.id) else { return true };
+    ids.pop();
+    let in_groups = ids.iter().all(|id| doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })));
+    let width = || vectorcraft_brush::scatter_art_width_in(doc, scatter);
+    !in_groups || width().is_some_and(|width| scatter_places_copy(doc, node, brush, width, stroke))
+}
+
 /// Checks the path length only if the object, the brushed stroke, and all enclosing groups and
 /// layers are free of visible effects. A compound path of plain paths counts each contour, hidden
 /// members included, as its strokes follow them all ([`Node::stroke_path`]). All other cases count as

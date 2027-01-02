@@ -717,9 +717,9 @@ impl ImagePolicies {
         } else {
             d.edit_nodes_where(changed, show_made);
         }
-        let mut shown = HashSet::new();
+        let (mut shown, mut masks) = (HashSet::new(), HashSet::new());
         for n in &d.layers {
-            vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+            vectorcraft_doc::swatches::walk_with_masks_once(n, &mut masks, &mut |n| {
                 if let NodeKind::Image(im) = &n.kind {
                     shown.insert(im.key.as_str());
                 }

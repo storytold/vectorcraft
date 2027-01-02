@@ -2271,6 +2271,21 @@ fn headless_render_warns_of_an_undecodable_image_and_a_rasterize_band_fallback()
     }
 }
 
+/// The picture of `ui.render` has whole pixels, so the last ones can end past the edge of the artboard. A missing font is
+/// named when they show type in it. At 5.2% of its size an artboard 200 pt wide is 10 pixels wide, which end before the
+/// type. At 5.3% it is 11 pixels wide.
+#[test]
+fn headless_render_warns_of_a_missing_font_in_its_whole_pixels() {
+    let mut h = Headless::new();
+    h.session.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    h.session.execute("text.create", &json!({"x": 202, "y": 50, "text": "Ab", "font": "Nonexistent Sans Probe"})).unwrap();
+    for (scale, width, named) in [(0.052, 10, 0), (0.053, 11, 1)] {
+        let render = h.call("ui.render", json!({"scale": scale})).unwrap();
+        let warnings = render["warnings"].as_array().into_iter().flatten().filter(|w| w.to_string().contains("Nonexistent Sans Probe"));
+        assert_eq!((&render["width"], warnings.count()), (&json!(width), named), "at {scale} of the size: {render}");
+    }
+}
+
 /// A `w` × `h` PNG of one color.
 fn one_color_png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
     let mut png = Vec::new();

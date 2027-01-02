@@ -258,11 +258,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
         if omitted || symbols.hidden_omitted {
             enc.add_setting_notes([vectorcraft_eps::HIDDEN.to_string()]);
         }
-        // The expanded art is where the effects drew it.
-        if let Some(page) = d.artboards.first().map(|a| a.rect) {
-            let drawn = super::save::DrawnBoxes::of(&d);
-            super::save::keep_art_on(&mut d, page, &drawn);
-        }
+        let off_page = keep_expanded_on_page(&mut d, &source);
         note_expansion_losses(&mut enc.warnings, &raster);
         symbols.warnings(&mut enc.warnings);
         if fallback {
@@ -300,7 +296,8 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
         let (out, opened_clips) = super::super::rasterfx::with_opened_clip_warning(|| vectorcraft_eps::export_legacy_ai(&d, &o));
         let out = out.map_err(|e| bad(cmd, e))?;
         enc.add_warnings(opened_clips);
-        let previews = if placed.is_empty() { vec![] } else { written_preview_warnings(&placed, source.clone(), hidden, &omitted) };
+        let absent = [&omitted[..], &off_page[..]].concat();
+        let previews = if placed.is_empty() { vec![] } else { written_preview_warnings(&placed, source.clone(), hidden, &absent) };
         for w in previews.iter().chain(&out.warnings) {
             note(&mut enc.warnings, w);
         }
@@ -314,7 +311,8 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
         fonts.extend(written_fonts(source.clone(), hidden, &omitted, (!outline_text).then_some(&kept)));
         // Expanding makes the brushed strokes the art of their brushes, whose effects only `d` has.
         incomplete =
-            incomplete || board_left_out.left_incomplete() && [&source, &d].into_iter().any(|art| writes_incomplete_effect(art, hidden, &omitted));
+            incomplete || board_left_out.left_incomplete() && [&source, &d].into_iter().any(|art| writes_incomplete_effect(art, hidden, &absent));
+        note_written_faces(&source, hidden, &absent, &mut enc.warnings);
         uncut = written_strokes_warning(source, hidden, uncut_before).or(uncut);
     }
     if !incomplete {
@@ -334,6 +332,50 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
     Ok(enc)
 }
 
+/// Leaves in `d`, the expanded art of `source`, only what its effects drew on the artboard. Gives the objects of
+/// `source` that are not in the file because of that. They are objects of layers whose effects draw each one as they
+/// would without the others ([`members_map`]), and no clipping paths of layers.
+///
+/// [`members_map`]: vectorcraft_render::effects::preview::members_map
+fn keep_expanded_on_page(d: &mut Document, source: &Document) -> Vec<NodeId> {
+    use vectorcraft_render::effects::preview::members_map;
+
+    fn ids(d: &Document) -> HashSet<NodeId> {
+        let mut ids = HashSet::new();
+        for layer in &d.layers {
+            layer.walk(&mut |n| {
+                ids.insert(n.id);
+            });
+        }
+        ids
+    }
+    /// Adds to `gone` the objects of `layer` and its sublayers that are in `before` and not in `after`.
+    fn add_gone(source: &Document, layer: &Node, before: &HashSet<NodeId>, after: &HashSet<NodeId>, gone: &mut Vec<NodeId>) {
+        if members_map(source, layer).is_none() {
+            return;
+        }
+        let clip = layer.clipping_path().map(|c| c.id);
+        for n in layer.children().into_iter().flatten() {
+            if n.is_layer() {
+                add_gone(source, n, before, after, gone);
+            } else if Some(n.id) != clip && before.contains(&n.id) && !after.contains(&n.id) {
+                gone.push(n.id);
+            }
+        }
+    }
+
+    let Some(page) = d.artboards.first().map(|a| a.rect) else { return vec![] };
+    let before = ids(d);
+    let drawn = super::save::DrawnBoxes::of(d);
+    super::save::keep_art_on(d, page, &drawn);
+    let after = ids(d);
+    let mut gone = vec![];
+    for layer in &source.layers {
+        add_gone(source, layer, &before, &after, &mut gone);
+    }
+    gone
+}
+
 /// The warning for white strokes left in halftone dots since the count was `before`, in the art of
 /// `d` that its file holds. Expanding appearances also makes the dots of the hidden objects that
 /// `hidden` leaves out and of the objects at opacity 0.
@@ -343,14 +385,31 @@ fn written_strokes_warning(d: Document, hidden: HiddenObjects, before: u64) -> O
     super::export::uncut_strokes_warning_over(&d, &[], super::export::HiddenArtwork::Included, before)
 }
 
+/// Adds to `warnings` why 3D effects draw their shaded faces and not their image in the art of `source`
+/// that its file holds ([`super::export::note_all_shaded_faces`]), without the objects `absent`, whose images are left
+/// out or whose effects draw them off the artboard.
+fn note_written_faces(source: &Document, hidden: HiddenObjects, absent: &[NodeId], warnings: &mut Vec<String>) {
+    // Taking out what the file does not hold copies the art, so a document without such an effect skips it.
+    if !super::export::holds_rendered_effects(source) {
+        return;
+    }
+    let mut d = source.clone();
+    for id in absent {
+        let _ = d.remove(*id); // An image of a placed file is not an object of `d`.
+    }
+    // The writer leaves out opacity masks and the objects at 0% opacity.
+    let held = super::HeldArt { masks: false, clear: false, ..super::HeldArt::editing_copy() };
+    super::export::note_all_shaded_faces(&in_one_document(written_art(d, hidden, false)), held, warnings);
+}
+
 /// Whether an effect that expanding the appearances of `d` left incomplete is in the art that its file
-/// holds, without the objects `omitted`, whose images are left out. Expanding also applies the effects of
-/// the hidden objects that `hidden` leaves out.
-fn writes_incomplete_effect(d: &Document, hidden: HiddenObjects, omitted: &[NodeId]) -> bool {
+/// holds, without the objects `absent`, whose images are left out or whose effects draw them off the artboard.
+/// Expanding also applies the effects of the hidden objects that `hidden` leaves out.
+fn writes_incomplete_effect(d: &Document, hidden: HiddenObjects, absent: &[NodeId]) -> bool {
     let all = with_plain_templates(vectorcraft_brush::with_placed_brushes(d).into_owned());
     let page = all.artboards.first().map(|a| [a.rect]);
     let mut on_page = super::export::raster_art_over_any(&all, page.as_ref().map_or(&[], |page| &page[..])).into_owned();
-    for id in omitted {
+    for id in absent {
         let _ = on_page.remove(*id); // An image of a placed file is not an object of `d`.
     }
     let held = super::export::HeldArt::with_hidden(super::export::HiddenArtwork::Included);
@@ -366,9 +425,10 @@ fn in_one_document((mut d, visible): (Document, Option<Document>)) -> Document {
 }
 
 /// Those of the warnings `all` about previews of linked files that hold for the art of `d` that its
-/// file holds, without the images `omitted`. The file holds template layers too.
-fn written_preview_warnings(all: &[String], mut d: Document, hidden: HiddenObjects, omitted: &[NodeId]) -> Vec<String> {
-    for id in omitted {
+/// file holds, without the objects `absent`, whose images are left out or whose effects draw them off the artboard. The
+/// file holds template layers too.
+fn written_preview_warnings(all: &[String], mut d: Document, hidden: HiddenObjects, absent: &[NodeId]) -> Vec<String> {
+    for id in absent {
         let _ = d.remove(*id); // An image of a placed file is not an object of `d`.
     }
     let d = in_one_document(written_art_with_templates(d, hidden, false));
