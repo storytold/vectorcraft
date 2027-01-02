@@ -1218,7 +1218,7 @@ fn give_up(own: Own, kept: &[String]) {
 /// removal fails, no sidecar or blob that a surviving document needs has been removed. The copies
 /// `kept` stay.
 fn clear_own_area(store: &dyn RecoveryStore, area: &str, hold: Option<SharedHold>, kept: &[String]) -> std::result::Result<(), String> {
-    let _turn = WRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = turn(store);
     require_mutable(store, area, hold.as_deref())?;
     let names = store.list_area(area)?;
     let mine = || names.iter();
@@ -1420,22 +1420,35 @@ struct ImageRef {
     proxy: bool,
 }
 
-/// Writes of image entries and their sweeping ([`sweep`]) take turns, in this app (the background
-/// worker and the UI thread), so an image is never swept between being written and named.
-static WRITES: Mutex<()> = Mutex::new(());
+/// Writes of image entries and their sweeping ([`sweep`]) take turns in each store, in this app (the background
+/// threads and the UI thread), so an image is never swept between being written and named. The stores are told apart
+/// by [`RecoveryStore::location`], so one that does not answer holds up no other.
+static WRITES: Mutex<BTreeMap<String, &'static Mutex<()>>> = Mutex::new(BTreeMap::new());
+
+/// What the writers of `store` take turns with. An app has few stores, and each one's stays for as long as it runs.
+fn writes(store: &dyn RecoveryStore) -> &'static Mutex<()> {
+    let mut stores = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+    *stores.entry(store.location()).or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
+}
+
+/// The turn to write in `store` ([`WRITES`]), once it is free.
+fn turn(store: &dyn RecoveryStore) -> MutexGuard<'static, ()> {
+    writes(store).lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// How often [`turn_within`] looks whether the turn is free.
 const TURN_POLL: Duration = Duration::from_millis(5);
 
-/// The turn to write ([`WRITES`]), or an error when another writer still has it after about `wait`.
-fn turn_within(mut wait: Duration) -> std::result::Result<MutexGuard<'static, ()>, String> {
-    turn_from(&mut wait)
+/// The [`turn`] to write in `store`, or an error when another writer still has it after about `wait`.
+fn turn_within(store: &dyn RecoveryStore, mut wait: Duration) -> std::result::Result<MutexGuard<'static, ()>, String> {
+    turn_from(store, &mut wait)
 }
 
 /// [`turn_within`], which takes the time that it waited off `left`. With nothing left it takes a turn that is free.
-fn turn_from(left: &mut Duration) -> std::result::Result<MutexGuard<'static, ()>, String> {
+fn turn_from(store: &dyn RecoveryStore, left: &mut Duration) -> std::result::Result<MutexGuard<'static, ()>, String> {
+    let writes = writes(store);
     loop {
-        match WRITES.try_lock() {
+        match writes.try_lock() {
             Ok(turn) => return Ok(turn),
             Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
             Err(TryLockError::WouldBlock) if left.is_zero() => return Err("an earlier recovery copy is still being written".into()),
@@ -1612,7 +1625,7 @@ impl RecoveryJob {
     /// (images written now)}`. When a job made later has stored the copy already, or the document was
     /// saved or closed since, the copy stays as it is → `{file, title, superseded: true}`.
     pub fn write(&self) -> std::result::Result<Value, String> {
-        self.write_in(|| Ok(WRITES.lock().unwrap_or_else(PoisonError::into_inner)))
+        self.write_in(|| Ok(turn(self.store.as_ref())))
     }
 
     /// [`Self::write`] once `turn` gives the turn to write; its error writes nothing.
@@ -2021,11 +2034,11 @@ pub(crate) fn save_copies(s: &mut Session) -> Result<()> {
 pub fn save_within(s: &mut Session, left: &mut Duration) -> std::result::Result<(), String> {
     let store = store(s).ok_or("no recovery store")?;
     // Nothing is asked of a store that does not answer the other writer.
-    drop(turn_from(left)?);
+    drop(turn_from(store.as_ref(), left)?);
     let (jobs, _) = jobs(s, &store).map_err(|e| e.to_string())?;
     let (mut result, mut held) = (Ok(()), false);
     for job in jobs {
-        let written = job.write_in(|| turn_from(left).inspect_err(|_| held = true));
+        let written = job.write_in(|| turn_from(store.as_ref(), left).inspect_err(|_| held = true));
         if held {
             return written.map(|_| ());
         }
@@ -2191,7 +2204,7 @@ fn holder(s: &Session, store: &dyn RecoveryStore, area: &str) -> Owner {
 /// area is removed while it is still held, so an app taking a new area of that name meanwhile
 /// finds it held or gone and takes the next name.
 fn tidy(store: &dyn RecoveryStore, area: &str, hold: Vec<Hold>) -> std::result::Result<(), String> {
-    tidy_in(|| Ok(WRITES.lock().unwrap_or_else(PoisonError::into_inner)), store, area, hold)
+    tidy_in(|| Ok(turn(store)), store, area, hold)
 }
 
 /// [`tidy`] once `turn` gives the turn to write; its error removes nothing.
@@ -2231,7 +2244,7 @@ fn tidy_after_removal(s: &mut Session, store: &dyn RecoveryStore, file: &str) {
     let Some((area, _)) = file.split_once('/') else { return };
     let mut hold = vec![];
     if owner(s, store, area, &mut hold, false, &[]) == Owner::Gone
-        && let Err(e) = tidy_in(|| turn_within(Duration::ZERO), store, area, hold)
+        && let Err(e) = tidy_in(|| turn_within(store, Duration::ZERO), store, area, hold)
     {
         log::warn!("Could not clean up recovery data: {e}");
     }
@@ -2508,7 +2521,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
         preferred
     };
     {
-        let _turn = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = turn(store.as_ref());
         // A cancellation before publication leaves the source available. Once the first destination
         // write starts, finish the copy and report its outcome instead of returning Cancelled.
         vectorcraft_doc::cancel::check()?;

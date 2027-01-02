@@ -165,7 +165,7 @@ impl Kept {
             return;
         }
         let store = self.store.as_ref();
-        let named = holding(s, store, &self.file, || name_files(store, &self.file, files, || turn_within(wait)));
+        let named = holding(s, store, &self.file, || name_files(store, &self.file, files, || turn_within(store, wait)));
         self.noted = named.is_ok();
     }
 }
@@ -394,21 +394,14 @@ mod tests {
     use vectorcraft_testkit::TempDir;
 
     use super::*;
+    use crate::cmd::recovery::apart::tests::{draw, run};
     use crate::cmd::recovery::{self, DOC_EXT, FolderStore, RecoveryJob, forget_all, heartbeat};
-
-    fn run(s: &mut Session, command: &str, params: Value) -> Value {
-        s.execute(command, &params).unwrap_or_else(|e| panic!("{command} {params}: {e}"))
-    }
 
     /// An app that keeps its copies in the folder `recovery`, with nothing open.
     fn app(recovery: &Path) -> Session {
         let mut s = Session::new();
         s.prefs.recovery_folder = recovery.to_str().unwrap().to_string();
         s
-    }
-
-    fn draw(s: &mut Session) {
-        run(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 5, "height": 5}));
     }
 
     /// An app with one document, which has the file `name` in the folder `files` and a change since that only
@@ -827,7 +820,8 @@ mod tests {
             }
             let folder = HeldFolder::new(&files).unwrap();
             // The job has the turn while it writes.
-            let turn = (written == "during").then(|| recovery::WRITES.lock().unwrap());
+            let store = recovery::store(&s).unwrap();
+            let turn = (written == "during").then(|| recovery::turn(store.as_ref()));
             run(&mut s, "document.save", json!({}));
             drop(turn);
             if written == "after" {

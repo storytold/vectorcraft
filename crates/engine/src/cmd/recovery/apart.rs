@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use super::kept::{self, FileVersion, Kept};
 use super::{
-    Lock, Own, PoisonError, Recovery, RecoveryStore, SharedHold, WRITES, WeakHold, give_up, holding_left, remove_copy_files, require_mutable,
-    slot_of, tidy_in, turn_within, unless_gone,
+    Lock, Own, Recovery, RecoveryStore, SharedHold, WeakHold, give_up, holding_left, remove_copy_files, require_mutable, slot_of, tidy_in, turn,
+    turn_within, unless_gone,
 };
 use crate::Session;
 
@@ -102,10 +102,7 @@ impl Task {
                 }
                 Ok(())
             }
-            Work::Name(files) => {
-                let turn = || Ok(WRITES.lock().unwrap_or_else(PoisonError::into_inner));
-                self.holding(store, || kept::name_files(store, &self.file, files, turn))
-            }
+            Work::Name(files) => self.holding(store, || kept::name_files(store, &self.file, files, || Ok(turn(store)))),
         }
     }
 
@@ -123,7 +120,7 @@ impl Task {
     fn tidy(&self, store: &dyn RecoveryStore) {
         let Some((area, _)) = self.file.split_once('/').filter(|(area, _)| store.in_folder() && store.made(area)) else { return };
         if let Ok(Lock::Held(hold)) = store.lock(area)
-            && let Err(e) = tidy_in(|| turn_within(Duration::ZERO), store, area, vec![hold])
+            && let Err(e) = tidy_in(|| turn_within(store, Duration::ZERO), store, area, vec![hold])
         {
             log::warn!("Could not clean up recovery data: {e}");
         }
@@ -266,7 +263,7 @@ fn close_within(s: &mut Session, gives_up: bool, left: &mut Duration) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::path::Path;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -276,7 +273,7 @@ mod tests {
     use vectorcraft_testkit::TempDir;
 
     use super::*;
-    use crate::cmd::recovery::{DOC_EXT, Hold, MemoryStore, forget_all, heartbeat, jobs, save_within};
+    use crate::cmd::recovery::{DOC_EXT, FolderStore, Hold, MemoryStore, forget_all, heartbeat, jobs, save_within};
 
     /// Longer than any test takes.
     const LONG: Duration = Duration::from_secs(600);
@@ -342,11 +339,11 @@ mod tests {
         (Arc::new(store), begins, go)
     }
 
-    fn run(s: &mut Session, command: &str, params: Value) -> Value {
+    pub(in crate::cmd::recovery) fn run(s: &mut Session, command: &str, params: Value) -> Value {
         s.execute(command, &params).unwrap_or_else(|e| panic!("{command} {params}: {e}"))
     }
 
-    fn draw(s: &mut Session) {
+    pub(in crate::cmd::recovery) fn draw(s: &mut Session) {
         run(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 5, "height": 5}));
     }
 
@@ -398,7 +395,7 @@ mod tests {
         draw(&mut s);
         run(&mut s, "file.recovery.save", json!({}));
         let new = s.doc().unwrap().recovery.as_ref().unwrap().file.clone();
-        assert_ne!(old, [new.clone()]);
+        assert_ne!(old[0], new);
         assert!(copy_work(&mut s).is_empty(), "the store has not answered");
 
         go.send(()).unwrap();
@@ -494,6 +491,17 @@ mod tests {
             assert_eq!(copies(&store).len(), 1, "the end of the session: {ends_session}");
             drop(go);
         }
+    }
+
+    /// A recovery folder that does not answer a writer holds up the writers of that folder and no others.
+    #[test]
+    fn the_writers_of_each_store_take_their_own_turns() {
+        let (stuck, other) = (FolderStore::new("apart-stuck-folder"), FolderStore::new("apart-other-folder"));
+        let turn = turn(&stuck);
+        let free = |store: &FolderStore| turn_within(store, Duration::ZERO).is_ok();
+        assert_eq!((free(&stuck), free(&other)), (false, true));
+        drop(turn);
+        assert!(free(&stuck));
     }
 
     /// The end of the session removes a copy that another thread is still at. No new copy gets its name before that
