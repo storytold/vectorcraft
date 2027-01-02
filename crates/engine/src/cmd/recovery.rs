@@ -43,6 +43,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Read as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::Duration;
@@ -50,6 +52,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, ImageBlob};
+use vectorcraft_format::Damage;
 
 use super::fileio::{self, SAVE_FORMATS, SaveJob, SaveMode, SavePlan};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, text_param};
@@ -177,6 +180,35 @@ pub trait RecoveryStore: Send + Sync {
     /// verify the bytes at the point of use.
     fn recorded(&self, name: &str) -> bool {
         self.owns(name)
+    }
+    /// Has this store written an entry of this name, whatever it holds by now (default: yes)? That
+    /// alone never allows a change of it.
+    fn wrote(&self, _name: &str) -> bool {
+        true
+    }
+    /// When the entry was last written, in Unix seconds (default: not known).
+    fn written(&self, _name: &str) -> Option<i64> {
+        None
+    }
+    /// The damage of the document entry `name`, if it was cut short or overwritten.
+    fn damage(&self, name: &str) -> Option<Damage> {
+        vectorcraft_format::damage(&self.read(name).ok()?)
+    }
+    /// Delete an entry that this store wrote ([`RecoveryStore::wrote`]) if the bytes it holds are
+    /// `damaged` → whether it is gone. Only for a copy the person named, in an area the caller holds.
+    fn remove_damaged(&self, name: &str, damaged: &dyn Fn(&[u8]) -> bool) -> std::result::Result<bool, String> {
+        if !damaged(&self.read(name)?) {
+            return Ok(false);
+        }
+        self.remove(name).map(|()| true)
+    }
+    /// Delete the receipt that entry `name` left, which is gone itself (default: the store has no receipts).
+    fn remove_receipt(&self, _name: &str) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    /// A receipt that is left in `area`, whether its entry is there or gone (default: the store has none).
+    fn receipt_in(&self, _area: &str) -> std::result::Result<Option<String>, String> {
+        Ok(None)
     }
     /// Is an unlisted image slot also clear of links and leftover receipts?
     fn free_entry(&self, _name: &str) -> bool {
@@ -309,6 +341,10 @@ pub struct FolderStore(std::path::PathBuf);
 #[cfg(not(target_arch = "wasm32"))]
 const LOCK_FILE: &str = ".lock";
 
+/// The size up to which [`FolderStore`] checks a file for damage without a look at the free memory.
+#[cfg(not(target_arch = "wasm32"))]
+const CHECKED_FREELY: u64 = 256 << 20;
+
 #[cfg(not(target_arch = "wasm32"))]
 impl FolderStore {
     pub fn new(folder: impl Into<std::path::PathBuf>) -> Self {
@@ -335,6 +371,30 @@ impl FolderStore {
 
     fn marked(dir: &std::path::Path) -> bool {
         ownership::marker(dir).is_some()
+    }
+
+    /// Is there room to read a file of `len` bytes to look for damage?
+    fn room_to_check(len: u64) -> bool {
+        len <= CHECKED_FREELY || vectorcraft_doc::source::need_memory(len).is_ok()
+    }
+
+    /// Read the open file for a damage check if it fits in memory and its length matches the read.
+    fn read_for_damage(file: &std::fs::File) -> std::io::Result<Option<Vec<u8>>> {
+        let len = file.metadata()?.len();
+        if !Self::room_to_check(len) {
+            return Ok(None);
+        }
+        Self::read_if_length(file, len)
+    }
+
+    /// Read at most one byte beyond `len` to detect whether the length still matches. The memory for
+    /// them is taken at once, since a buffer that grows takes up to twice as much.
+    pub(crate) fn read_if_length(file: &std::fs::File, len: u64) -> std::io::Result<Option<Vec<u8>>> {
+        let most = len.saturating_add(1);
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(usize::try_from(most).map_err(std::io::Error::other)?)?;
+        file.take(most).read_to_end(&mut bytes)?;
+        Ok((bytes.len() as u64 == len).then_some(bytes))
     }
 
     /// Make area folder `dir` (and the store's folder) unless it is there, marked as made by this
@@ -673,6 +733,34 @@ impl RecoveryStore for FolderStore {
     }
     fn recorded(&self, name: &str) -> bool {
         self.file(name).is_ok_and(|f| ownership::Entry::new(&f).is_some_and(|entry| entry.current()))
+    }
+    fn wrote(&self, name: &str) -> bool {
+        self.file(name).is_ok_and(|f| ownership::Entry::new(&f).is_some_and(|entry| entry.has_receipt()))
+    }
+    fn written(&self, name: &str) -> Option<i64> {
+        let modified = std::fs::symlink_metadata(self.file(name).ok()?).ok()?.modified().ok()?;
+        i64::try_from(modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs()).ok()
+    }
+    fn damage(&self, name: &str) -> Option<Damage> {
+        let path = self.file(name).ok()?;
+        if let Some(dir) = path.parent() {
+            Self::own_area(dir).ok()?;
+        }
+        let file = crate::store::open_plain(&path).ok()?;
+        let bytes = Self::read_for_damage(&file).ok()??;
+        vectorcraft_format::damage(&bytes)
+    }
+    fn remove_damaged(&self, name: &str, damaged: &dyn Fn(&[u8]) -> bool) -> std::result::Result<bool, String> {
+        let f = self.file(name)?;
+        ownership::Entry::new(&f).ok_or_else(|| format!("{}: not an app-owned recovery entry", f.display()))?.remove_damaged(damaged)
+    }
+    fn remove_receipt(&self, name: &str) -> std::result::Result<(), String> {
+        let f = self.file(name)?;
+        ownership::Entry::new(&f).map_or(Ok(()), |entry| entry.remove_receipt())
+    }
+    fn receipt_in(&self, area: &str) -> std::result::Result<Option<String>, String> {
+        let dir = self.area(area)?;
+        ownership::receipt_in(&dir).map_err(|e| Self::folder_error(&dir, &e, false))
     }
     fn free_entry(&self, name: &str) -> bool {
         self.file(name).is_ok_and(|f| ownership::Entry::new(&f).is_some_and(|entry| entry.available()))
@@ -1555,7 +1643,11 @@ fn shown_location(store: &dyn RecoveryStore) -> Value {
 }
 
 fn read_meta(store: &dyn RecoveryStore, file: &str) -> Meta {
-    store.read(&format!("{file}{META_EXT}")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    try_read_meta(store, file).unwrap_or_default()
+}
+
+fn try_read_meta(store: &dyn RecoveryStore, file: &str) -> Option<Meta> {
+    store.read(&format!("{file}{META_EXT}")).ok().and_then(|b| serde_json::from_slice(&b).ok())
 }
 
 /// A copy of one document, snapshotted and ready to encode and store anywhere (the background
@@ -1799,13 +1891,54 @@ fn recorded_images(store: &dyn RecoveryStore, area: &str, meta: &Meta) -> bool {
     meta.images.values().all(|r| store.recorded(&format!("{area}/{}", r.blob)))
 }
 
-/// Can copy `file` of gone app's area `area`, held by `hold`, be discarded? Listing and discarding
-/// ask the same, so Discard is offered only where it works.
-fn discardable(store: &dyn RecoveryStore, area: &str, file: &str, meta: &Meta, hold: &[Hold]) -> bool {
-    require_mutable(store, area, hold.first().map(|h| h.as_ref())).is_ok() && owns_copy(store, file) && recorded_images(store, area, meta)
+/// What can be done with a gone app's copy. Listing and a discard that names a copy ask the same
+/// ([`Standing::of`]), so Discard is offered only where it works.
+#[derive(Clone, Copy, Default)]
+struct Standing {
+    /// Restore opens it as a copy and leaves its files, and a discard of every copy leaves it.
+    copy_only: bool,
+    /// Its document can't be opened.
+    damaged: bool,
+    /// A discard that names it deletes it.
+    discardable: bool,
 }
 
-/// Only a verified pair can be retired; an interrupted write is a read-only draft.
+impl Standing {
+    /// Is copy `file` of area `area` only to be opened as a copy? `mutable`: the area can be changed
+    /// ([`require_mutable`]). `owned`: the document is the store's own.
+    fn copy_only(store: &dyn RecoveryStore, area: &str, file: &str, meta: &Meta, mutable: bool, owned: bool) -> bool {
+        !(mutable && owned && store.owns(&format!("{file}{META_EXT}")) && recorded_images(store, area, meta))
+    }
+
+    /// The standing of copy `file` of gone app's area `area`, held by `hold`. A document that is not
+    /// known to be the store's own can be someone's work, so it is discardable only when it is damaged
+    /// and the store has written one of that name.
+    fn of(store: &dyn RecoveryStore, area: &str, file: &str, meta: &Meta, hold: &[Hold]) -> Self {
+        let document = format!("{file}{DOC_EXT}");
+        let mutable = require_mutable(store, area, hold.first().map(|h| h.as_ref())).is_ok();
+        let owned = store.owns(&document);
+        let copy_only = Self::copy_only(store, area, file, meta, mutable, owned);
+        // In a folder, an owned document holds the bytes that were written.
+        let damage = if owned && store.in_folder() { None } else { store.damage(&document) };
+        let damaged = damage.is_some_and(|d| d != Damage::Incomplete);
+        let removable = owned || remains_of_document(damage) && store.wrote(&document);
+        Self { copy_only, damaged, discardable: mutable && removable }
+    }
+}
+
+/// Is a file with this `damage` what is left of a document? Another kind of file in its place can be
+/// someone's own.
+fn remains_of_document(damage: Option<Damage>) -> bool {
+    damage.is_some_and(|d| d != Damage::Replaced)
+}
+
+/// Are `bytes` what is left of a copy's details, which the store writes as a JSON object?
+fn remains_of_details(bytes: &[u8]) -> bool {
+    let begins = bytes.first().is_none_or(|b| *b == b'{') || bytes.iter().all(|b| *b == 0);
+    begins && serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_err()
+}
+
+/// Only a verified pair is retired without being named; an interrupted write is a read-only draft.
 fn owns_copy(store: &dyn RecoveryStore, file: &str) -> bool {
     store.owns(&format!("{file}{DOC_EXT}")) && store.owns(&format!("{file}{META_EXT}"))
 }
@@ -1935,6 +2068,73 @@ fn remove_copy_files(store: &dyn RecoveryStore, file: &str) -> std::result::Resu
     }
     store.remove(&format!("{file}{DOC_EXT}"))?;
     store.remove(&format!("{file}{META_EXT}"))
+}
+
+/// The error for entry `name`, which a discard leaves because the store can't tell that the bytes are its own.
+fn stays(name: &str) -> std::result::Result<(), String> {
+    Err(format!("{name}: not known to be an app-owned recovery entry"))
+}
+
+/// Remove copy `file` of area `area` for a discard. One that the person `named` goes also when its
+/// document or its details are damaged ([`Standing::discardable`]). Once its document is gone the copy is
+/// discarded, and a receipt, details or an image that stays is a warning.
+fn discard_copy(store: &dyn RecoveryStore, area: &str, file: &str, named: bool, warnings: &mut Vec<String>) -> std::result::Result<(), String> {
+    let (document, details) = (format!("{file}{DOC_EXT}"), format!("{file}{META_EXT}"));
+    let owned = store.owns(&details);
+    if !(owned || named) {
+        return Err(format!("`{file}` is not an owned recovery copy"));
+    }
+    let meta = read_meta(store, file);
+    let gone = || store.list_area(area).is_ok_and(|entries| !entries.contains(&document));
+    if let Err(error) = store.remove(&document) {
+        if gone() {
+            cleanup::<()>(Err(error), warnings);
+        } else if named {
+            match store.remove_damaged(&document, &|bytes| remains_of_document(vectorcraft_format::damage(bytes))) {
+                Ok(true) => {}
+                Ok(false) => return Err(error),
+                Err(e) if gone() => cleanup::<()>(Err(e), warnings),
+                Err(e) => return Err(e),
+            }
+        } else {
+            return Err(error);
+        }
+    }
+    let removed = if owned { store.remove(&details).map(|()| true) } else { store.remove_damaged(&details, &remains_of_details) };
+    cleanup(removed.and_then(|removed| if removed { Ok(()) } else { stays(&details) }), warnings);
+    if !meta.images.is_empty() {
+        cleanup(check_discarded_images(store, area, &meta, warnings), warnings);
+    }
+    Ok(())
+}
+
+/// Warn about replaced images even when [`tidy`] leaves the area in use. Remove a missing image's
+/// receipt only when the remaining copies' details show that none uses it.
+fn check_discarded_images(store: &dyn RecoveryStore, area: &str, meta: &Meta, warnings: &mut Vec<String>) -> std::result::Result<(), String> {
+    let entries = store.list_area(area)?;
+    let mut missing = BTreeSet::new();
+    let blobs: BTreeSet<_> = meta.images.values().map(|r| r.blob.as_str()).collect();
+    for blob in blobs {
+        let image = format!("{area}/{blob}");
+        if !entries.contains(&image) {
+            missing.insert(blob);
+        } else if !store.owns(&image) {
+            cleanup(stays(&image), warnings);
+        }
+    }
+    for (_, copy) in copies_in(&entries) {
+        if missing.is_empty() {
+            break;
+        }
+        let Some(meta) = try_read_meta(store, &copy) else { return Ok(()) };
+        for image in meta.images.values() {
+            missing.remove(image.blob.as_str());
+        }
+    }
+    for blob in missing {
+        cleanup(store.remove_receipt(&format!("{area}/{blob}")), warnings);
+    }
+    Ok(())
 }
 
 /// Document `uid` needs its copy `file` in this session's area no more ([`kept::retire`]). Best effort: a
@@ -2151,8 +2351,9 @@ fn holder(s: &Session, store: &dyn RecoveryStore, area: &str) -> Owner {
 
 /// Tidy away a gone app's area `area` once no copies are left in it, then let it go (`hold`). The
 /// area is removed while it is still held, so an app taking a new area of that name meanwhile
-/// finds it held or gone and takes the next name.
-fn tidy(store: &dyn RecoveryStore, area: &str, hold: Vec<Hold>) -> std::result::Result<(), String> {
+/// finds it held or gone and takes the next name. Returns an entry that stays although the store
+/// wrote it, since its bytes are other ones now, or a receipt that stays.
+fn tidy(store: &dyn RecoveryStore, area: &str, hold: Vec<Hold>) -> std::result::Result<Option<String>, String> {
     tidy_in(|| Ok(WRITES.lock().unwrap_or_else(PoisonError::into_inner)), store, area, hold)
 }
 
@@ -2162,29 +2363,34 @@ fn tidy_in(
     store: &dyn RecoveryStore,
     area: &str,
     hold: Vec<Hold>,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<Option<String>, String> {
     let held = hold.first().map(|h| h.as_ref());
     if require_mutable(store, area, held).is_err() {
-        return Ok(());
+        return Ok(None);
     }
     let _turn = turn()?;
     let mine = store.list_area(area)?;
     // A folder the store can't prove it made (one the user keeps in the recovery folder) keeps
     // whatever is in it.
     if mine.iter().any(|n| n.ends_with(DOC_EXT)) {
-        return Ok(());
+        return Ok(None);
     }
     require_mutable(store, area, held)?;
-    for n in mine.iter().filter(|n| store.owns(n)) {
+    let (owned, others): (Vec<_>, Vec<_>) = mine.into_iter().partition(|n| store.owns(n));
+    for n in &owned {
         store.remove(n)?;
     }
+    let stays = match others.into_iter().find(|n| store.wrote(n)) {
+        Some(name) => Some(name),
+        None => store.receipt_in(area)?,
+    };
     let after_unlock = store.retire(area, held)?;
     drop(hold);
     if let Some(finish) = after_unlock {
         finish()?;
     }
     store.remove_empty_area(area);
-    Ok(())
+    Ok(stays)
 }
 
 /// [`tidy`] for the area of copy `file`, which was removed from `store`, when its app is gone. Nobody waits for
@@ -2211,13 +2417,17 @@ fn left_copies(s: &Session, store: &dyn RecoveryStore) -> Vec<String> {
 
 /// Housekeeping is best effort. A failure must not hide another area's drafts, or tell the
 /// user that an already committed Restore failed. Keep paths out of automation replies.
-fn cleanup(result: std::result::Result<(), String>, warnings: &mut Vec<String>) {
+fn cleanup<T>(result: std::result::Result<T, String>, warnings: &mut Vec<String>) {
     if let Err(e) = result {
         log::warn!("Could not clean up recovery data: {e}");
-        let message = "Could not clean up some recovery data. Older copies may be offered again.";
-        if !warnings.iter().any(|w| w == message) {
-            warnings.push(message.into());
-        }
+        warn_once(warnings, "Could not clean up some recovery data. Older copies may be offered again.");
+    }
+}
+
+/// Add `message` to `warnings` unless it is there.
+fn warn_once(warnings: &mut Vec<String>, message: &str) {
+    if !warnings.iter().any(|w| w == message) {
+        warnings.push(message.into());
     }
 }
 
@@ -2227,10 +2437,7 @@ fn discover(store: &dyn RecoveryStore, area: &str, warnings: &mut Vec<String>) -
         Ok(names) => Some(names),
         Err(e) => {
             log::warn!("Could not inspect a recovery area: {e}");
-            let message = "Some recovery data could not be checked. Check access to the Data Recovery folder.";
-            if !warnings.iter().any(|w| w == message) {
-                warnings.push(message.into());
-            }
+            warn_once(warnings, "Some recovery data could not be checked. Check access to the Data Recovery folder.");
             None
         }
     }
@@ -2256,15 +2463,25 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
             if kept::is_kept(s, &store, f, &meta, who, &mut wait) {
                 continue;
             }
-            let copy_only = if who == Owner::Gone {
-                !discardable(store.as_ref(), &area, f, &meta, &hold)
+            let standing = if who == Owner::Gone {
+                Standing::of(store.as_ref(), &area, f, &meta, &hold)
             } else {
-                !recorded_copy(store.as_ref(), f) || !recorded_images(store.as_ref(), &area, &meta)
+                let copy_only = !recorded_copy(store.as_ref(), f) || !recorded_images(store.as_ref(), &area, &meta);
+                Standing { copy_only, ..Standing::default() }
             };
+            if standing.damaged && !standing.discardable {
+                let file = format!("{f}{DOC_EXT}");
+                let message = format!(
+                    "The file {file} in the Data Recovery folder can't be opened. Move it to another folder, or delete it if you don't need it."
+                );
+                warn_once(&mut warnings, &message);
+            }
             let title = if meta.title.is_empty() { f.rsplit('/').next().unwrap_or(f).to_string() } else { meta.title };
+            let saved = meta.saved.or_else(|| store.written(&format!("{f}{DOC_EXT}")));
             rows.push(json!({
-                "file": f, "title": title, "path": shown_path(meta.path), "format": meta.format, "saved": meta.saved,
-                "open": (who == Owner::Mine && open.contains(f)) || left.contains(f), "running": who == Owner::Running, "copyOnly": copy_only,
+                "file": f, "title": title, "path": shown_path(meta.path), "format": meta.format, "saved": saved,
+                "open": (who == Owner::Mine && open.contains(f)) || left.contains(f), "running": who == Owner::Running,
+                "copyOnly": standing.copy_only, "damaged": standing.damaged, "discardable": standing.discardable,
             }));
         }
         // A gone app's empty area is tidied away.
@@ -2278,6 +2495,26 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// A gone app's area to act on: its name, the copies to act on, and its lock.
 type Target = (String, Vec<String>, Vec<Hold>);
+
+/// Does a discard delete copy `file`, with the details `meta`, of gone app's area `area`, held by `hold`? One of every
+/// copy leaves a copy-only one and does not look for damage in it. When the person `named` the copy, an error says why
+/// it stays.
+fn discards(store: &dyn RecoveryStore, cmd: &str, area: &str, file: &str, meta: &Meta, named: bool, hold: &[Hold]) -> Result<bool> {
+    if !named {
+        let mutable = require_mutable(store, area, hold.first().map(|h| h.as_ref())).is_ok();
+        let owned = mutable && store.owns(&format!("{file}{DOC_EXT}"));
+        return Ok(!Standing::copy_only(store, area, file, meta, mutable, owned));
+    }
+    let standing = Standing::of(store, area, file, meta, hold);
+    if standing.discardable {
+        return Ok(true);
+    }
+    Err(if standing.damaged {
+        bad(cmd, format!("`{file}` is damaged but cannot be discarded"))
+    } else {
+        bad(cmd, format!("`{file}` can be recovered as a copy but cannot be discarded"))
+    })
+}
 
 /// The copies a command acts on, by gone app's area, each area held until its hold is dropped:
 /// `file` (a copy a crash left behind), or every one when `p` leaves `file` out ([`text_param`]
@@ -2318,11 +2555,7 @@ fn targets(s: &mut Session, shared: &Arc<dyn RecoveryStore>, cmd: &str, p: &Valu
                     if file.is_none() && kept::is_kept(s, shared, f, &meta, Owner::Gone, &mut wait) {
                         continue;
                     }
-                    if discard && !discardable(store, area, f, &meta, &hold) {
-                        if file.is_some() {
-                            return Err(bad(cmd, format!("`{f}` can be recovered as a copy but cannot be discarded")));
-                        }
-                    } else {
+                    if !discard || discards(store, cmd, area, f, &meta, file.is_some(), &hold)? {
                         files.push(f.clone());
                     }
                 }
@@ -2380,7 +2613,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     // A details entry that is missing or can't be parsed does not say whether a script's command
     // changed the document: the copy restores as one a script opened, and the details written for
     // it say so.
-    let read = store.read(&format!("{file}{META_EXT}")).ok().and_then(|b| serde_json::from_slice::<Meta>(&b).ok());
+    let read = try_read_meta(store.as_ref(), file);
     let missing_details = read.is_none();
     let mut meta = read.unwrap_or_else(|| Meta { by_script: true, ..Meta::default() });
     // The restored document is unsaved work, whatever the files on disk hold.
@@ -2571,15 +2804,17 @@ pub(crate) fn restore(s: &mut Session, p: &Value) -> Result<Value> {
 fn discard(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.recovery.discard";
     let store = need_store(s, C)?;
+    let named = text_param(p, "file", C)?.is_some();
     let mut discarded = vec![];
     let mut warnings = vec![];
     for (area, files, hold) in targets(s, &store, C, p, true, &mut warnings)? {
         for f in files {
             require_mutable(store.as_ref(), &area, hold.first().map(|h| h.as_ref())).map_err(EngineError::Other)?;
-            remove_copy_files(store.as_ref(), &f).map_err(EngineError::Other)?;
+            discard_copy(store.as_ref(), &area, &f, named, &mut warnings).map_err(EngineError::Other)?;
             discarded.push(f);
         }
-        cleanup(tidy(store.as_ref(), &area, hold), &mut warnings);
+        let left = tidy(store.as_ref(), &area, hold);
+        cleanup(left.and_then(|name| name.map_or(Ok(()), |name| stays(&name))), &mut warnings);
     }
     kept::settle(s);
     Ok(json!({ "discarded": discarded, "warnings": warnings }))
@@ -2601,7 +2836,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Recovery Data",
             [],
             None,
-            "{} the recovery copies in the store → {copies: [{file (\"<area>/<name>\"), title, path (the document's file, if it had one), format, saved (Unix seconds or null), open (the copy of a document open here), running (kept by another VectorCraft that is running), copyOnly (the source lacks app ownership; Restore copies it and Discard leaves it)}], location, warnings}; copies neither open nor running were left behind by a crash; a copy that stays only until the folder of a saved file has been flushed is left out while that file can be read and is as it was saved; under automation read roots, path is null when the document's file is outside them, and location when the recovery folder is",
+            "{} the recovery copies in the store → {copies: [{file (\"<area>/<name>\"), title, path (the document's file, if it had one), format, saved (Unix seconds or null; the time of its file when its details can't be read), open (the copy of a document open here), running (kept by another VectorCraft that is running), copyOnly (not known to be written whole by this app; Restore opens a copy of it and its files stay), damaged (its file was cut short or overwritten and can't be opened), discardable (file.recovery.discard deletes it when file names it)}], location, warnings}; copies neither open nor running were left behind by a crash; a copy that stays only until the folder of a saved file has been flushed is left out while that file can be read and is as it was saved; under automation read roots, path is null when the document's file is outside them, and location when the recovery folder is",
             has_store,
             list
         ),
@@ -2619,7 +2854,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Discard Recovered Documents",
             [],
             None,
-            "{file?} delete a copy left behind by a crash (default: every one that file.recovery.list names; copies marked copyOnly and those of open documents and running VectorCraft apps stay) → {discarded: [file…], warnings}",
+            "{file?} delete a copy left behind by a crash (default: every one that file.recovery.list names and does not mark copyOnly; file can also name a copyOnly one that is marked discardable, such as a damaged one; copies of open documents and running VectorCraft apps stay) → {discarded: [file…], warnings}",
             has_store,
             discard
         ),

@@ -1,6 +1,8 @@
 //! A recovery folder can also be the Desktop. Never adopt an existing folder, and never infer
 //! ownership of a file from its folder or name (#9667). Keep native document, JSON and image
-//! formats unchanged. A missing or stale receipt makes a copy read-only, not disposable.
+//! formats unchanged. A missing or stale receipt makes a copy read-only, not disposable. Only a
+//! file that was cut short or overwritten can go with a stale receipt ([`Entry::remove_damaged`]),
+//! once the person has named its copy.
 
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -10,13 +12,15 @@ use sha2::{Digest as _, Sha256};
 use unicode_normalization::UnicodeNormalization as _;
 
 use super::FolderStore;
-use crate::store::{is_plain, read_capped_plain};
+use crate::store::{is_plain, open_plain, read_capped_plain};
 
 pub(super) const MARK: &str = ".vectorcraft-recovery-area";
 const MAGIC: &[u8] = b"VectorCraft Data Recovery v1\n";
 const ID: usize = 16;
 const AREA: usize = MAGIC.len() + ID + 32;
 const RECEIPT: usize = 32 + 32 + 32;
+/// How the name of a receipt begins. The key of its entry follows, as 64 hex digits.
+const RECEIPT_NAME: &str = ".vc-";
 
 fn create(path: &Path, bytes: &[u8]) -> Result<(), String> {
     vectorcraft_format::write_new_with(path, |f| f.write_all(bytes)).map_err(|e| FolderStore::file_error(path, &e))
@@ -101,6 +105,23 @@ thread_local! {
     pub(crate) static BEFORE_RECEIPT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
+/// The name of a receipt in area folder `dir`, if it holds one. The receipt's file can be gone.
+pub(super) fn receipt_in(dir: &Path) -> std::io::Result<Option<String>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if FolderStore::is_gone(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let name = entry?.file_name();
+        let key = name.to_str().and_then(|name| name.strip_prefix(RECEIPT_NAME));
+        if key.is_some_and(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Ok(name.to_str().map(str::to_string));
+        }
+    }
+    Ok(None)
+}
+
 /// The hidden receipt is beside its file. Its name is short even at the component length limit.
 /// Neither an unrelated receipt nor an unrelated file at the original name grants ownership.
 pub(super) struct Entry<'a> {
@@ -115,7 +136,7 @@ impl<'a> Entry<'a> {
         let area = marker(dir)?;
         let name: String = file.file_name()?.to_str()?.nfc().collect();
         let key: [u8; 32] = Sha256::new().chain_update(area).chain_update(name).finalize().into();
-        Some(Self { file, receipt: dir.join(format!(".vc-{}", vectorcraft_engine_base::to_hex(&key))), key })
+        Some(Self { file, receipt: dir.join(format!("{RECEIPT_NAME}{}", vectorcraft_engine_base::to_hex(&key))), key })
     }
 
     pub(super) fn available(&self) -> bool {
@@ -138,9 +159,15 @@ impl<'a> Entry<'a> {
         Some(hash.finalize().into())
     }
 
-    fn recorded(&self, meta: &fs::Metadata) -> Option<Vec<u8>> {
+    /// The bytes of the receipt, if it is whole and this entry's. Its stamp and digest can be stale.
+    fn read_receipt(&self) -> Option<Vec<u8>> {
         let proof = read_capped_plain(&self.receipt, RECEIPT as u64).ok()?;
-        (proof.len() == RECEIPT && is_plain(meta) && proof.starts_with(&self.key) && proof.get(32..64)? == Self::stamp(meta)?).then_some(proof)
+        (proof.len() == RECEIPT && proof.starts_with(&self.key)).then_some(proof)
+    }
+
+    fn recorded(&self, meta: &fs::Metadata) -> Option<Vec<u8>> {
+        let proof = self.read_receipt()?;
+        (is_plain(meta) && proof.get(32..64)? == Self::stamp(meta)?).then_some(proof)
     }
 
     pub(super) fn current(&self) -> bool {
@@ -227,6 +254,46 @@ impl<'a> Entry<'a> {
             return Err(self.foreign());
         }
         FolderStore::removed(&self.receipt, fs::remove_file(&self.receipt))
+    }
+
+    /// Has this store written the entry, whatever the file holds by now?
+    pub(super) fn has_receipt(&self) -> bool {
+        self.read_receipt().is_some()
+    }
+
+    /// Remove the receipt of an entry whose file is gone.
+    pub(super) fn remove_receipt(&self) -> Result<(), String> {
+        if !self.has_receipt() {
+            return Ok(());
+        }
+        if !fs::symlink_metadata(self.file).is_err_and(|e| FolderStore::is_gone(&e)) {
+            return Err(self.foreign());
+        }
+        FolderStore::removed(&self.receipt, fs::remove_file(&self.receipt))
+    }
+
+    /// Remove the file and its receipt if its bytes satisfy `damaged`. Returns whether the file is gone.
+    /// A file without a receipt, one that is too large to check, or one whose length changes stays.
+    pub(super) fn remove_damaged(&self, damaged: &dyn Fn(&[u8]) -> bool) -> Result<bool, String> {
+        if !self.has_receipt() {
+            return Ok(fs::symlink_metadata(self.file).is_err_and(|e| FolderStore::is_gone(&e)));
+        }
+        match open_plain(self.file) {
+            Ok(file) => {
+                let failed = |e: std::io::Error| FolderStore::file_error(self.file, &e);
+                let Some(bytes) = FolderStore::read_for_damage(&file).map_err(failed)? else {
+                    return Ok(false);
+                };
+                if !(damaged(&bytes) && FolderStore::still_named(&file, self.file)) {
+                    return Ok(false);
+                }
+                drop(file);
+                FolderStore::removed(self.file, fs::remove_file(self.file))?;
+            }
+            Err(_) if fs::symlink_metadata(self.file).is_err_and(|e| FolderStore::is_gone(&e)) => {}
+            Err(e) => return Err(format!("{}: {e}", self.file.display())),
+        }
+        FolderStore::removed(&self.receipt, fs::remove_file(&self.receipt)).map(|()| true)
     }
 
     fn matches(&self, proof: &[u8]) -> bool {

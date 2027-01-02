@@ -26089,9 +26089,12 @@ tab can take such a tab for gone; when it resumes, its next heartbeat or recover
 again. Several apps running at once (agents' instances included) never see each other's copies as crash leftovers,
 and an area being restored or discarded is held, so two apps launched together never both take it.
 
-`file.recovery.list` → `{copies: [{file, title, path, format, saved, open, running, copyOnly}], location}` (`open`: the
-copy of a document open here; `running`: kept by another VectorCraft that is running; `copyOnly`: a draft that Restore
-copies and Discard leaves). `file.recovery.restore {file?}` opens
+`file.recovery.list` → `{copies: [{file, title, path, format, saved, open, running, copyOnly, damaged, discardable}],
+location, warnings}` (`saved`: when the copy was written, or the time of its file when its details can't be read;
+`open`: the copy of a document open here; `running`: kept by another VectorCraft that is running; `copyOnly`: a draft
+whose files do not match the record of what VectorCraft wrote, which Restore copies; `damaged`: its file was cut short or
+overwritten, so it can't be opened; `discardable`: Discard deletes it when `file` names it). A document of more than
+256 MiB that does not fit the free memory is not checked for damage. `file.recovery.restore {file?}` opens
 copies left behind (default: all) as `"<name> [Recovered]"`. `<name>` is the document's name when the copy was written,
 without a file extension or a mark the tab added. A copy without details keeps its stored title, with any known
 file extension removed. If it has no title, it uses its file name in the store. Restored documents open as modified.
@@ -26101,8 +26104,13 @@ a save target. When cancellation stops a batch after at least one copy opens, th
 with `"cancelled": true`. An MCP request canceled by the client gets no reply. With `--connect`, cancellation while
 waiting for the app's reply drops the connection, and the restore can finish in the app. Check `file.recovery.list`
 and the open documents to see which copies were restored. `file.recovery.discard {file?}` deletes the
-copies (default: all it can delete; a copy listed as `copyOnly` stays). Both refuse a `file` that is not a string, `null` included, and act on no copy;
-only a saved step reads a `null` as `file` left out. Without a folder or browser storage the commands are disabled and say how to set one.
+copies (default: all that are not `copyOnly`). `file` can also name a `copyOnly` copy that is `discardable`: one that is
+damaged, or whose details or images are. Discard never deletes a whole document that does not match the record. It also
+leaves another kind of file in a document's place, a damaged document that VectorCraft has no record of, and one in a
+folder that it did not make: `warnings` of the list then names the file and says to move or delete it. When the document
+was deleted and another file of the copy stays, `warnings` of the discard says so. Both commands refuse a `file` that is
+not a string, `null` included, and act on no copy; only a saved step reads a `null` as `file` left out. Without a folder
+or browser storage the commands are disabled and say how to set one.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"recoveryFolder","value":"/tmp/vc-recovery"}}}

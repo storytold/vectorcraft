@@ -434,6 +434,8 @@ fn a_copy_found_gone_while_its_document_is_written_is_written_again_afterward() 
 struct Unlistable {
     inner: Arc<MemoryStore>,
     full: bool,
+    /// Whether it has records of the entries it wrote.
+    records: bool,
 }
 
 impl RecoveryStore for Unlistable {
@@ -463,9 +465,35 @@ impl RecoveryStore for Unlistable {
     fn lock(&self, area: &str) -> Result<vectorcraft_engine::cmd::recovery::Lock, String> {
         self.inner.lock(area)
     }
+    fn owns(&self, _name: &str) -> bool {
+        self.records
+    }
+    fn wrote(&self, _name: &str) -> bool {
+        self.records
+    }
     fn now(&self) -> Option<i64> {
         self.inner.now()
     }
+}
+
+/// When nothing is asked at the start, the status line shows the first warning, and its notes have every one.
+#[test]
+fn every_startup_warning_is_kept_when_nothing_is_asked() {
+    let inner = Arc::new(MemoryStore::default());
+    let mut crashed = app_with(&inner, Services::default());
+    crashed.run("file.recovery.save", json!({})).unwrap();
+    drop(crashed);
+    let document = inner.list().unwrap().into_iter().find(|name| name.ends_with(".vectorcraft")).unwrap();
+    inner.write(&document, b"").unwrap();
+    let store: Arc<dyn RecoveryStore> = Arc::new(Unlistable { inner, full: false, records: false });
+    let mut app = VectorcraftApp::new(Session::new(), Services { recovery_store: Some(store), ..Default::default() });
+    app.adopt_context(&crate::testing::ui_context());
+    assert!(!recovery::offer(&mut app));
+    let (shown, notes) = app.ui.status_notes.clone().expect("the warnings are kept");
+    let damaged =
+        format!("The file {document} in the Data Recovery folder can't be opened. Move it to another folder, or delete it if you don't need it.");
+    assert_eq!(notes, [damaged.clone(), "Some recovery data could not be checked. Check access to the Data Recovery folder.".into()]);
+    assert_eq!([shown, app.ui.status.clone()], [damaged.clone(), damaged]);
 }
 
 /// The warning that some recovery data couldn't be checked stays in the status line's notes after a
@@ -478,7 +506,7 @@ fn a_discard_and_a_failed_restore_keep_the_startup_warning() {
         let mut crashed = app_with(&inner, Services::default());
         crashed.run("file.recovery.save", json!({})).unwrap();
         drop(crashed);
-        let store: Arc<dyn RecoveryStore> = Arc::new(Unlistable { inner: inner.clone(), full });
+        let store: Arc<dyn RecoveryStore> = Arc::new(Unlistable { inner: inner.clone(), full, records: true });
         let mut app = VectorcraftApp::new(Session::new(), Services { recovery_store: Some(store), ..Default::default() });
         app.adopt_context(&crate::testing::ui_context());
         assert!(recovery::offer(&mut app));

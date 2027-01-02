@@ -2811,12 +2811,8 @@ fn shared_root_replaced_payload_is_not_discarded() {
     let (old, area) = saved_in(root);
     drop(old);
     let doc = root.join(&area).join("Untitled-1-1.vectorcraft");
-    let mut replacement = std::fs::read(&doc).unwrap();
-    replacement[0] ^= 1;
     // Size and timestamp alone cannot authorize deletion. Keep them unchanged here.
-    let modified = std::fs::metadata(&doc).unwrap().modified().unwrap();
-    std::fs::write(&doc, &replacement).unwrap();
-    std::fs::OpenOptions::new().write(true).open(&doc).unwrap().set_modified(modified).unwrap();
+    let replacement = replace_document(&doc);
     let mut launch = Session::new();
     launch.prefs.recovery_folder = root.to_string_lossy().into_owned();
     assert!(launch.execute("file.recovery.discard", &json!({"file":format!("{area}/Untitled-1-1")})).is_err());
@@ -3071,14 +3067,29 @@ fn shared_root_an_interrupted_image_receipt_does_not_block_the_next_save() {
     assert!(again.documents().iter().any(|d| d.doc.images.get("art").is_some_and(|b| b.bytes.as_slice() == png.as_slice())));
 }
 
-/// Change the first byte of `path` in place, keeping its size and time, so only its bytes tell. →
-/// the bytes it has now.
-fn replace_in_place(path: &std::path::Path) -> Vec<u8> {
+/// Change the bytes of `path` in place with `edit`, keeping its size and time, so only its bytes
+/// tell. → the bytes it has now.
+fn edit_in_place(path: &std::path::Path, edit: impl FnOnce(&mut [u8])) -> Vec<u8> {
     let mut bytes = std::fs::read(path).unwrap();
-    bytes[0] ^= 1;
+    edit(&mut bytes);
     let modified = std::fs::metadata(path).unwrap().modified().unwrap();
     std::fs::write(path, &bytes).unwrap();
     std::fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(modified).unwrap();
+    bytes
+}
+
+/// [`edit_in_place`] of the first byte, which damages a document.
+fn replace_in_place(path: &std::path::Path) -> Vec<u8> {
+    edit_in_place(path, |bytes| bytes[0] ^= 1)
+}
+
+/// [`edit_in_place`] of the program's name in the document at `path`, which leaves a document that opens.
+fn replace_document(path: &std::path::Path) -> Vec<u8> {
+    let bytes = edit_in_place(path, |bytes| {
+        let name = bytes.windows(11).position(|w| w == b"VectorCraft").unwrap();
+        bytes[name] = b'W';
+    });
+    vectorcraft_format::load_file(&bytes).unwrap();
     bytes
 }
 
@@ -3224,7 +3235,7 @@ fn an_area_that_cannot_be_checked_now_stays_held() {
     assert!(current.recovery.own_area().is_some_and(|now| now != second && now != area));
 }
 
-/// Listing offers Discard (`copyOnly` false) only for a draft that Discard would delete.
+/// A draft replaced by another document that opens is listed as `copyOnly`, and a discard that names it is refused.
 #[test]
 fn a_replaced_draft_is_listed_as_copy_only() {
     let scratch = crate::tests_links::Folder::new("recovery-replaced-listed");
@@ -3234,9 +3245,410 @@ fn a_replaced_draft_is_listed_as_copy_only() {
     let mut next = other_app(root);
     let copy_only = |s: &mut Session| s.execute("file.recovery.list", &json!({})).unwrap()["copies"][0]["copyOnly"].clone();
     assert_eq!(copy_only(&mut next), false);
-    replace_in_place(&root.join(&area).join("Untitled-1-1.vectorcraft"));
+    replace_document(&root.join(&area).join("Untitled-1-1.vectorcraft"));
     assert_eq!(copy_only(&mut next), true);
     assert!(next.execute("file.recovery.discard", &json!({"file": format!("{area}/Untitled-1-1")})).is_err());
+}
+
+const DOCUMENT: &str = "Untitled-1-1.vectorcraft";
+const DETAILS: &str = "Untitled-1-1.json";
+const CLEANUP_WARNING: &str = "Could not clean up some recovery data. Older copies may be offered again.";
+
+/// Cut the file at `path` in half.
+fn cut_short(path: &std::path::Path) {
+    let bytes = std::fs::read(path).unwrap();
+    std::fs::write(path, &bytes[..bytes.len() / 2]).unwrap();
+}
+
+/// Lists the receipt paths in `dir` in sorted order.
+fn receipts(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut paths: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".vc-"))
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// A copy with a damaged file is deleted when a discard names it, and not by a discard of every copy.
+#[test]
+fn a_damaged_copy_is_discarded_by_name() {
+    type Harm = fn(&std::path::Path);
+    // What happened to the files in the area's folder, whether the document can't be opened any more, and the file that stays.
+    let cases: [(&str, Harm, bool, Option<&str>); _] = [
+        ("the document cut short", |dir| cut_short(&dir.join(DOCUMENT)), true, None),
+        ("an empty document", |dir| std::fs::write(dir.join(DOCUMENT), b"").unwrap(), true, None),
+        ("the document filled with zeros", |dir| drop(edit_in_place(&dir.join(DOCUMENT), |bytes| bytes.fill(0))), true, None),
+        ("the document and its details cut short", |dir| [DOCUMENT, DETAILS].iter().for_each(|f| cut_short(&dir.join(f))), true, None),
+        (
+            "the color profile of the document cut short",
+            |dir| {
+                let profiles = [("Press".to_string(), vec![7; vectorcraft_format::INLINE_MAX + 1])].into();
+                let options = vectorcraft_format::SaveOptions { profiles, ..Default::default() };
+                let bytes = vectorcraft_format::save_with(&Document::new(50.0, 50.0), &options).unwrap();
+                std::fs::write(dir.join(DOCUMENT), &bytes[..bytes.len() - 1]).unwrap();
+            },
+            false,
+            None,
+        ),
+        ("the details cut short", |dir| cut_short(&dir.join(DETAILS)), false, None),
+        ("the details removed", |dir| std::fs::remove_file(dir.join(DETAILS)).unwrap(), false, None),
+        (
+            "the details never written",
+            |dir| {
+                use sha2::Digest as _;
+                let path = dir.join(DETAILS);
+                let digest = sha2::Sha256::digest(std::fs::read(&path).unwrap());
+                let receipt = receipts(dir).into_iter().find(|p| std::fs::read(p).unwrap().ends_with(&digest)).unwrap();
+                std::fs::remove_file(receipt).unwrap();
+                std::fs::remove_file(path).unwrap();
+            },
+            false,
+            None,
+        ),
+        ("whole details of another program", |dir| std::fs::write(dir.join(DETAILS), br#"{"plan": 1}"#).unwrap(), false, Some(DETAILS)),
+        ("another kind of file in the place of the details", |dir| std::fs::write(dir.join(DETAILS), b"%PDF-1.7\n").unwrap(), false, Some(DETAILS)),
+    ];
+    for (what, harm, damaged, stays) in cases {
+        let scratch = crate::tests_links::Folder::new("recovery-damaged");
+        let root = &scratch.0;
+        let (old, area) = saved_in(root);
+        drop(old);
+        let dir = root.join(&area);
+        harm(&dir);
+        let file = format!("{area}/Untitled-1-1");
+        let mut next = other_app(root);
+        let list = next.execute("file.recovery.list", &json!({})).unwrap();
+        let row = &list["copies"][0];
+        assert_eq!(row["file"], file, "{what}");
+        assert_eq!(json!([row["copyOnly"], row["damaged"], row["discardable"]]), json!([true, damaged, true]), "{what}");
+        assert!(row["saved"].is_i64(), "{what}: {row}");
+        assert_eq!(list["warnings"], json!([]), "{what}");
+        assert_eq!(next.execute("file.recovery.discard", &json!({})).unwrap()["discarded"], json!([]), "{what}");
+        assert!(dir.join(DOCUMENT).exists(), "{what}");
+        let discarded = next.execute("file.recovery.discard", &json!({"file": file})).unwrap();
+        let warnings: Vec<_> = stays.map(|_| CLEANUP_WARNING).into_iter().collect();
+        assert_eq!(discarded, json!({"discarded": [file], "warnings": warnings}), "{what}");
+        assert_eq!(dir.exists(), stays.is_some(), "{what}");
+        assert!(!dir.join(DOCUMENT).exists() && stays.is_none_or(|f| dir.join(f).exists()), "{what}");
+        assert_eq!(next.execute("file.recovery.list", &json!({})).unwrap()["copies"], json!([]), "{what}");
+    }
+}
+
+/// A store that takes every entry as its own, as the browser's does, lists a copy whose document was cut short as damaged
+/// too, and a discard of every copy deletes it.
+#[test]
+fn a_damaged_copy_in_a_store_without_records_is_listed_as_damaged() {
+    let (mut crashed, store) = session();
+    crashed.execute("file.recovery.save", &json!({})).unwrap();
+    drop(crashed);
+    let document = store.list().unwrap().into_iter().find(|name| name.ends_with(".vectorcraft")).unwrap();
+    let bytes = store.read(&document).unwrap();
+    let mut next = relaunch(&store);
+    for (kept, damaged) in [(bytes.len(), false), (bytes.len() / 2, true)] {
+        store.write(&document, &bytes[..kept]).unwrap();
+        let list = next.execute("file.recovery.list", &json!({})).unwrap();
+        let row = &list["copies"][0];
+        assert_eq!(json!([row["copyOnly"], row["damaged"], row["discardable"]]), json!([false, damaged, true]));
+    }
+    let discarded = next.execute("file.recovery.discard", &json!({})).unwrap();
+    assert_eq!(discarded["discarded"], json!([document.trim_end_matches(".vectorcraft")]));
+    assert_eq!(next.execute("file.recovery.list", &json!({})).unwrap()["copies"], json!([]));
+}
+
+/// A copy in an area of `root` whose document holds an image → the file it is discarded by, the area's folder and the
+/// image's file.
+fn saved_with_an_image(root: &std::path::Path) -> (String, std::path::PathBuf, std::path::PathBuf) {
+    let (mut old, area) = saved_in(root);
+    let art = vectorcraft_doc::ImageBlob::new("image/png", crate::tests_links::png(1, 1, [20, 40, 60]));
+    Arc::make_mut(&mut old.doc_mut().unwrap().doc).images.insert("art".into(), art);
+    old.execute("file.recovery.save", &json!({})).unwrap();
+    drop(old);
+    let dir = root.join(&area);
+    let image = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "blob")).unwrap();
+    (format!("{area}/Untitled-1-1"), dir, image)
+}
+
+/// A discard that names a copy whose image was cut short deletes the document and the details. The image stays, with a
+/// warning, also when the details were cut short and don't say that there is one.
+#[test]
+fn a_copy_with_a_damaged_image_is_discarded_by_name() {
+    for details_too in [false, true] {
+        let scratch = crate::tests_links::Folder::new("recovery-damaged-image");
+        let root = &scratch.0;
+        let (file, dir, image) = saved_with_an_image(root);
+        cut_short(&image);
+        if details_too {
+            cut_short(&dir.join(DETAILS));
+        }
+        let mut next = other_app(root);
+        let list = next.execute("file.recovery.list", &json!({})).unwrap();
+        let row = &list["copies"][0];
+        assert_eq!(json!([row["copyOnly"], row["damaged"], row["discardable"]]), json!([true, false, true]), "{details_too}");
+        assert_eq!(next.execute("file.recovery.discard", &json!({})).unwrap()["discarded"], json!([]), "{details_too}");
+        let discarded = next.execute("file.recovery.discard", &json!({"file": file})).unwrap();
+        assert_eq!(discarded, json!({"discarded": [file], "warnings": [CLEANUP_WARNING]}), "{details_too}");
+        assert_eq!([DOCUMENT, DETAILS].map(|f| dir.join(f).exists()), [false; 2], "{details_too}");
+        assert!(image.exists(), "{details_too}");
+        assert_eq!(next.execute("file.recovery.list", &json!({})).unwrap()["copies"], json!([]), "{details_too}");
+    }
+}
+
+/// An image whose file is gone leaves its receipt. A discard by name deletes that as well when the details name the image,
+/// and the folder with it. Otherwise the receipt stays, and the discard warns about it.
+#[test]
+fn a_discard_by_name_removes_or_reports_the_receipt_of_a_missing_image() {
+    for details_too in [false, true] {
+        let scratch = crate::tests_links::Folder::new("recovery-missing-image");
+        let root = &scratch.0;
+        let (file, dir, image) = saved_with_an_image(root);
+        std::fs::remove_file(image).unwrap();
+        if details_too {
+            cut_short(&dir.join(DETAILS));
+        }
+        let discarded = other_app(root).execute("file.recovery.discard", &json!({"file": file})).unwrap();
+        let warnings = if details_too { json!([CLEANUP_WARNING]) } else { json!([]) };
+        assert_eq!(discarded, json!({"discarded": [file], "warnings": warnings}), "{details_too}");
+        let receipts = std::fs::read_dir(&dir)
+            .map_or(0, |entries| entries.filter(|e| e.as_ref().is_ok_and(|e| e.file_name().to_string_lossy().starts_with(".vc-"))).count());
+        assert_eq!((dir.exists(), receipts), (details_too, usize::from(details_too)), "{details_too}");
+    }
+}
+
+/// An image whose bytes were replaced with its size and time kept stays as well. Only its bytes tell, so the copy is
+/// discarded with the others, and the discard warns about the image.
+#[test]
+fn a_discard_of_every_copy_warns_about_a_replaced_image() {
+    let scratch = crate::tests_links::Folder::new("recovery-replaced-image-discard");
+    let root = &scratch.0;
+    let (file, dir, image) = saved_with_an_image(root);
+    let replaced = replace_in_place(&image);
+    let discarded = other_app(root).execute("file.recovery.discard", &json!({})).unwrap();
+    assert_eq!(discarded, json!({"discarded": [file], "warnings": [CLEANUP_WARNING]}));
+    assert_eq!([DOCUMENT, DETAILS].map(|f| dir.join(f).exists()), [false; 2]);
+    assert_eq!(std::fs::read(image).unwrap(), replaced);
+}
+
+/// A discard deletes a copy whose details can't be deleted, and warns about them.
+#[test]
+fn a_discard_warns_about_details_that_stay() {
+    let scratch = crate::tests_links::Folder::new("recovery-details-folder");
+    let root = &scratch.0;
+    let (old, area) = saved_in(root);
+    drop(old);
+    let [document, details] = [DOCUMENT, DETAILS].map(|f| root.join(&area).join(f));
+    std::fs::remove_file(&details).unwrap();
+    std::fs::create_dir(&details).unwrap();
+    let file = format!("{area}/Untitled-1-1");
+    let discarded = other_app(root).execute("file.recovery.discard", &json!({"file": file})).unwrap();
+    assert_eq!(discarded, json!({"discarded": [file], "warnings": [CLEANUP_WARNING]}));
+    assert!(!document.exists() && details.is_dir());
+}
+
+/// What a [`DiscardStore`] does otherwise than the store in it.
+enum DiscardBehavior {
+    /// Deleting a document works and returns an error.
+    FailAfterRemovingDocument,
+    /// It owns no document, and a check of one for damage panics.
+    LeaveUnownedDocument,
+}
+
+/// A store in memory for discards.
+struct DiscardStore {
+    inner: Arc<MemoryStore>,
+    behavior: DiscardBehavior,
+}
+
+impl RecoveryStore for DiscardStore {
+    fn list(&self) -> std::result::Result<Vec<String>, String> {
+        self.inner.list()
+    }
+    fn read(&self, name: &str) -> std::result::Result<Vec<u8>, String> {
+        self.inner.read(name)
+    }
+    fn write(&self, name: &str, bytes: &[u8]) -> std::result::Result<(), String> {
+        self.inner.write(name, bytes)
+    }
+    fn remove(&self, name: &str) -> std::result::Result<(), String> {
+        self.inner.remove(name)?;
+        if name.ends_with(".vectorcraft") && matches!(self.behavior, DiscardBehavior::FailAfterRemovingDocument) {
+            return Err("could not remove the receipt".into());
+        }
+        Ok(())
+    }
+    fn location(&self) -> String {
+        self.inner.location()
+    }
+    fn lock(&self, area: &str) -> std::result::Result<cmd::recovery::Lock, String> {
+        self.inner.lock(area)
+    }
+    fn owns(&self, name: &str) -> bool {
+        !name.ends_with(".vectorcraft") || matches!(self.behavior, DiscardBehavior::FailAfterRemovingDocument)
+    }
+    fn damage(&self, name: &str) -> Option<vectorcraft_format::Damage> {
+        assert!(matches!(self.behavior, DiscardBehavior::FailAfterRemovingDocument), "discard checked damage for {name}");
+        self.inner.damage(name)
+    }
+    fn now(&self) -> Option<i64> {
+        self.inner.now()
+    }
+}
+
+/// A discard reports the copy as gone when deleting its document succeeds and cleaning up its receipt fails.
+#[test]
+fn a_discard_warns_when_document_cleanup_fails_after_deletion() {
+    for named in [true, false] {
+        let (mut old, memory) = session();
+        let saved = old.execute("file.recovery.save", &json!({})).unwrap();
+        let file = saved["saved"][0]["file"].as_str().unwrap();
+        drop(old);
+        let mut next = relaunch(&memory);
+        next.recovery.set_store(Arc::new(DiscardStore { inner: memory, behavior: DiscardBehavior::FailAfterRemovingDocument }));
+        let params = if named { json!({"file": file}) } else { json!({}) };
+        let discarded = next.execute("file.recovery.discard", &params).unwrap();
+        assert_eq!(discarded, json!({"discarded": [file], "warnings": [CLEANUP_WARNING]}), "named: {named}");
+        assert_eq!(next.execute("file.recovery.list", &json!({})).unwrap()["copies"], json!([]));
+    }
+}
+
+/// A discard of every copy leaves an unowned document without checking it for damage.
+#[test]
+fn a_discard_of_every_copy_skips_damage_checks_for_an_unowned_document() {
+    let (mut old, memory) = session();
+    let saved = old.execute("file.recovery.save", &json!({})).unwrap();
+    let file = saved["saved"][0]["file"].as_str().unwrap();
+    let document = format!("{file}.vectorcraft");
+    let bytes = memory.read(&document).unwrap();
+    drop(old);
+    let mut next = relaunch(&memory);
+    next.recovery.set_store(Arc::new(DiscardStore { inner: memory.clone(), behavior: DiscardBehavior::LeaveUnownedDocument }));
+    let discarded = next.execute("file.recovery.discard", &json!({})).unwrap();
+    assert_eq!(discarded, json!({"discarded": [], "warnings": []}));
+    assert_eq!(memory.read(&document).unwrap(), bytes);
+}
+
+/// A discard that names a file which can be someone else's is refused: one that is whole, one of another kind, one that the
+/// app has no record of, whatever its name is, and one in a folder that the app did not make. The list warns about those
+/// that can't be opened.
+#[test]
+fn a_discard_by_name_leaves_a_file_that_may_not_be_the_apps() {
+    type Change = fn(&std::path::Path) -> &'static str;
+    let cases: [(&str, Change, bool); _] = [
+        (
+            "a later version's document",
+            |dir| {
+                let later = json!({"format": "vectorcraft", "version": vectorcraft_format::VERSION + 1, "document": {}});
+                std::fs::write(dir.join(DOCUMENT), later.to_string()).unwrap();
+                "Untitled-1-1"
+            },
+            false,
+        ),
+        (
+            "another kind of file in the document's place",
+            |dir| {
+                std::fs::write(dir.join(DOCUMENT), b"%PDF-1.7\n").unwrap();
+                "Untitled-1-1"
+            },
+            true,
+        ),
+        (
+            "a damaged document with a name of its own",
+            |dir| {
+                std::fs::write(dir.join("Plan.vectorcraft"), b"{").unwrap();
+                "Plan"
+            },
+            true,
+        ),
+        (
+            "a damaged document with the name of a copy and no record",
+            |dir| {
+                std::fs::write(dir.join("Plan-1.vectorcraft"), b"{").unwrap();
+                "Plan-1"
+            },
+            true,
+        ),
+        (
+            "a damaged document in a folder without the app's mark",
+            |dir| {
+                cut_short(&dir.join(DOCUMENT));
+                std::fs::remove_file(dir.join(".vectorcraft-recovery-area")).unwrap();
+                "Untitled-1-1"
+            },
+            true,
+        ),
+        (
+            "a damaged document with empty receipts",
+            |dir| {
+                cut_short(&dir.join(DOCUMENT));
+                let paths = receipts(dir);
+                assert!(!paths.is_empty());
+                for path in paths {
+                    std::fs::write(path, b"").unwrap();
+                }
+                "Untitled-1-1"
+            },
+            true,
+        ),
+        (
+            "a damaged document with receipts from other entries",
+            |dir| {
+                cut_short(&dir.join(DOCUMENT));
+                let paths = receipts(dir);
+                assert!(paths.len() >= 2);
+                let mut contents: Vec<_> = paths.iter().map(|path| std::fs::read(path).unwrap()).collect();
+                contents.rotate_left(1);
+                for (path, bytes) in paths.into_iter().zip(contents) {
+                    std::fs::write(path, bytes).unwrap();
+                }
+                "Untitled-1-1"
+            },
+            true,
+        ),
+    ];
+    for (what, change, damaged) in cases {
+        let scratch = crate::tests_links::Folder::new("recovery-not-the-apps");
+        let root = &scratch.0;
+        let (old, area) = saved_in(root);
+        drop(old);
+        let name = change(&root.join(&area));
+        let (file, path) = (format!("{area}/{name}"), root.join(&area).join(format!("{name}.vectorcraft")));
+        let bytes = std::fs::read(&path).unwrap();
+        let mut next = other_app(root);
+        let list = next.execute("file.recovery.list", &json!({})).unwrap();
+        let row = list["copies"].as_array().unwrap().iter().find(|c| c["file"] == file).unwrap();
+        assert_eq!(json!([row["copyOnly"], row["damaged"], row["discardable"]]), json!([true, damaged, false]), "{what}");
+        let warning = format!(
+            "The file {file}.vectorcraft in the Data Recovery folder can't be opened. Move it to another folder, or delete it if you don't need it."
+        );
+        assert_eq!(list["warnings"], if damaged { json!([warning]) } else { json!([]) }, "{what}");
+        let refusal = next.execute("file.recovery.discard", &json!({"file": file})).unwrap_err().to_string();
+        let why = if damaged { "is damaged but cannot be discarded" } else { "can be recovered as a copy but cannot be discarded" };
+        assert!(refusal.contains(why), "{what}: {refusal}");
+        next.execute("file.recovery.discard", &json!({})).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "{what}");
+    }
+}
+
+/// A document of more than 256 MiB that does not fit the free memory is not read to look for damage. It is listed as one
+/// that can be opened, and a discard that names it is refused.
+#[test]
+fn a_document_too_large_for_the_free_memory_is_not_checked_for_damage() {
+    let scratch = crate::tests_links::Folder::new("recovery-too-large");
+    let root = &scratch.0;
+    let (old, area) = saved_in(root);
+    drop(old);
+    let document = root.join(&area).join(DOCUMENT);
+    std::fs::OpenOptions::new().write(true).open(&document).unwrap().set_len((256 << 20) + 1).unwrap();
+    let mut next = other_app(root);
+    let mut run = |command, params: serde_json::Value| vectorcraft_doc::source::with_free(Some(0), None, || next.execute(command, &params));
+    let list = run("file.recovery.list", json!({})).unwrap();
+    let row = &list["copies"][0];
+    assert_eq!(json!([row["copyOnly"], row["damaged"], row["discardable"]]), json!([true, false, false]));
+    assert_eq!(list["warnings"], json!([]));
+    assert!(run("file.recovery.discard", json!({"file": format!("{area}/Untitled-1-1")})).is_err());
+    assert!(document.exists());
 }
 
 /// No read permission on one directory, but its lock can still be checked. Never assume a

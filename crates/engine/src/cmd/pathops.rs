@@ -1352,7 +1352,7 @@ fn pf_label(op: PathfinderOp) -> &'static str {
 pub(crate) fn current_pf_options(s: &Session) -> PathfinderOptions {
     let mut stored = s.prefs.pathfinder;
     if !PATHFINDER_PRECISION_RANGE.contains(&stored.precision) {
-        // A preferences file edited by hand: the default, rather than refitting everything away.
+        // Outside the range: the default, rather than refitting everything away.
         stored.precision = po::DEFAULT_PRECISION;
     }
     stored

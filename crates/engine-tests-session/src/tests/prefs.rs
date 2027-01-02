@@ -70,6 +70,59 @@ fn saved_preferences_of_the_wrong_type_are_named_and_the_others_are_read() {
     assert_eq!((prefs, unread), expected);
 }
 
+/// A saved number outside its preference's range is named and gets the default, and the preferences saved with it are
+/// read. So is a number in a group of options, which keeps its other entries. The ends of a range are inside it, and so
+/// is every default. The Hold Shortcut Delay and UI Scaling are read as saved: they are brought inside the range in use.
+#[test]
+fn saved_numbers_outside_their_range_are_named_and_get_the_default() {
+    let from_saved = |saved: Value| Prefs::from_saved(saved.as_object().unwrap());
+    let outside = [
+        ("keyboardIncrement", json!(1e300)),
+        ("keyboardIncrement", json!(-5)),
+        ("keyboardIncrement", json!(0)),
+        ("constrainAngle", json!(360.5)),
+        ("rotationTickStep", json!(0)),
+        ("historyStates", json!(4)),
+        ("historyStates", json!(1001)),
+        ("renderThreads", json!(-2)),
+        ("renderThreads", json!(65)),
+        ("autosaveInterval", json!(0)),
+    ];
+    // Preferences saved without a `defaultsVersion` have version 0.
+    let others = Prefs { lock_guides_by_default: true, defaults_version: 0, ..Default::default() };
+    for (key, value) in outside {
+        let (prefs, unread) = from_saved(json!({(key): value, "lockGuidesByDefault": true}));
+        assert_eq!(prefs, others, "{key} {value}");
+        assert_eq!(unread, [UnreadPreference { key: key.into(), entries: vec![] }], "{key} {value}");
+    }
+
+    let (prefs, mut unread) = from_saved(json!({
+        "pathfinder": {"precision": 1e300, "removeUnpainted": true},
+        "eyedropper": {"sampleSize": 2, "pickUp": {"character": false}},
+    }));
+    assert_eq!(prefs.pathfinder, PathfinderOptions { remove_unpainted: true, ..Default::default() });
+    assert_eq!((prefs.eyedropper.sample_size, prefs.eyedropper.pick_up.character), (1, false));
+    unread.sort_unstable();
+    let named = |key: &str, entry: &str| UnreadPreference { key: key.into(), entries: vec![entry.into()] };
+    assert_eq!(unread, [named("eyedropper", "sampleSize"), named("pathfinder", "precision")]);
+
+    for ends in [
+        json!({"keyboardIncrement": 0.001, "constrainAngle": -360.0, "historyStates": 5, "renderThreads": -1, "autosaveInterval": 1}),
+        json!({"keyboardIncrement": 1296.0, "constrainAngle": 360.0, "historyStates": 1000, "renderThreads": 64, "autosaveInterval": 60}),
+    ] {
+        let (prefs, unread) = from_saved(ends.clone());
+        assert_eq!(unread, []);
+        let read = prefs.to_json();
+        for (key, value) in ends.as_object().unwrap() {
+            assert_eq!(&read[key], value, "{key}");
+        }
+    }
+    assert_eq!(from_saved(Prefs::default().to_json()).1, []);
+
+    let (prefs, unread) = from_saved(json!({"keyHoldDelay": 5.0, "uiScaling": 3.0}));
+    assert_eq!((prefs.key_hold_delay, prefs.ui_scaling, unread), (5.0, 3.0, vec![]));
+}
+
 /// A saved list, map or group of options with entries that can't be read keeps the others in their order, and the
 /// entries left out are named: by their name or key, and by their place in a list when they have no name.
 #[test]
