@@ -44,6 +44,8 @@ struct Gathered {
     left_out: HashSet<char>,
     /// The letters and marks that `left_out` is made of.
     left_out_parts: HashSet<char>,
+    /// The composed letters with a glyph, by each letter and mark that composes them.
+    composed_of: HashMap<char, Vec<char>>,
     /// Whether the font built from it has glyphs of a program: one that can't be written stays in `glyphs`, for
     /// [`FileFontGlyphs::fits`], and isn't in the font.
     writes: bool,
@@ -59,11 +61,14 @@ impl Gathered {
     /// Would a glyph for `ch` be drawn in place of a letter and its marks that show in the fallback font? The shaper
     /// composes them where the font has the composed letter.
     fn composes_left_out(&self, ch: char) -> bool {
-        if self.left_out.is_empty() {
-            return false;
-        }
-        let parts = composing_characters(ch);
-        parts.iter().skip(1).any(|part| self.left_out.contains(part)) && parts.iter().all(|part| self.left_out_parts.contains(part))
+        !self.left_out.is_empty() && self.composes_with(ch, &HashSet::new(), &HashSet::new())
+    }
+
+    /// [`Self::composes_left_out`] once `chars`, made of the letters and marks `parts`, are left out too.
+    fn composes_with(&self, ch: char, chars: &HashSet<char>, parts: &HashSet<char>) -> bool {
+        let made_of = composing_characters(ch);
+        made_of.iter().skip(1).any(|c| self.left_out.contains(c) || chars.contains(c))
+            && made_of.iter().all(|c| self.left_out_parts.contains(c) || parts.contains(c))
     }
 }
 
@@ -83,6 +88,7 @@ impl FileFontGlyphs {
             chars: HashMap::new(),
             left_out: HashSet::new(),
             left_out_parts: HashSet::new(),
+            composed_of: HashMap::new(),
             writes: false,
         });
         self.index.insert((family.to_string(), style.to_string()), i);
@@ -145,6 +151,9 @@ impl FileFontGlyphs {
             && !f.chars.contains_key(&glyph.ch)
         {
             f.chars.insert(glyph.ch, f.glyphs.len());
+            for part in composing_characters(glyph.ch) {
+                f.composed_of.entry(part).or_default().push(glyph.ch);
+            }
             f.glyphs.push(glyph);
             self.count += 1;
             return true;
@@ -153,18 +162,25 @@ impl FileFontGlyphs {
     }
 
     /// Leave `chars` out of font `font`, so that they show in the fallback font: whether that can be
-    /// done, as the font has a glyph for none of them.
-    pub fn leave_out(&mut self, font: usize, chars: HashSet<char>) -> bool {
+    /// done, as the font has a glyph for none of them, and neither it nor `beside`, the glyphs to
+    /// gather next, has the composed letter of a letter and marks left out.
+    pub fn leave_out(&mut self, font: usize, chars: HashSet<char>, beside: &[FileGlyph]) -> bool {
         let Some(f) = self.fonts.get_mut(font) else { return false };
-        let free = !chars.iter().any(|ch| f.chars.contains_key(ch));
-        if free {
-            for &ch in &chars {
-                f.left_out_parts.insert(ch);
-                f.left_out_parts.extend(composing_characters(ch));
-            }
+        if chars.is_empty() {
+            return true;
+        }
+        let parts: HashSet<char> = chars.iter().flat_map(|&ch| composing_characters(ch).into_iter().chain([ch])).collect();
+        // What was left out before was checked then.
+        let is_new = |part: &char| !f.left_out_parts.contains(part) || (chars.contains(part) && !f.left_out.contains(part));
+        let mut composed = parts.iter().filter(|part| is_new(part)).filter_map(|part| f.composed_of.get(part)).flatten().copied();
+        let taken = chars.iter().any(|ch| f.chars.contains_key(ch))
+            || beside.iter().any(|g| f.composes_with(g.ch, &chars, &parts))
+            || composed.any(|ch| f.composes_with(ch, &chars, &parts));
+        if !taken {
+            f.left_out_parts.extend(parts);
             f.left_out.extend(chars);
         }
-        free
+        !taken
     }
 
     /// Whether font `font` has a glyph for `ch`.
@@ -643,8 +659,34 @@ mod tests {
         ] {
             let mut fonts = FileFontGlyphs::default();
             let font = fonts.font("Page Font", "Regular", FileFontInfo::default);
-            assert!(fonts.leave_out(font, left_out.iter().copied().collect()));
+            assert!(fonts.leave_out(font, left_out.iter().copied().collect(), &[]));
             assert_eq!(fonts.fits(font, &[glyph(ch)]), fits, "{ch} beside {left_out:?}");
+        }
+    }
+
+    /// A letter and its mark aren't left out of a font that has their composed letter or gets it next, also when one of
+    /// them is left out already. Nothing is left out then.
+    #[test]
+    fn a_letter_and_mark_are_not_left_out_beside_their_composed_letter() {
+        for (before, ch, chars, free) in [
+            (vec![], 'é', vec!['e', '\u{301}'], false),
+            (vec!['e'], 'é', vec!['\u{301}'], false),
+            (vec!['\u{301}'], 'é', vec!['e'], false),
+            (vec![], 'ế', vec!['ê', '\u{301}'], false),
+            (vec![], 'è', vec!['e', '\u{301}'], true),
+            (vec![], 'é', vec!['a', '\u{301}'], true),
+        ] {
+            for gathered in [true, false] {
+                let mut fonts = FileFontGlyphs::default();
+                let font = fonts.font("Page Font", "Regular", FileFontInfo::default);
+                assert!(fonts.leave_out(font, before.iter().copied().collect(), &[]));
+                if gathered {
+                    assert!(fonts.add(font, glyph(ch)));
+                }
+                let beside = if gathered { vec![] } else { vec![glyph(ch)] };
+                assert_eq!(fonts.leave_out(font, chars.iter().copied().collect(), &beside), free, "{chars:?} beside {ch}");
+                assert_eq!(fonts.fits(font, &[glyph(chars[0])]), !free, "{chars:?} beside {ch}");
+            }
         }
     }
 

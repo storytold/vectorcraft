@@ -1396,7 +1396,7 @@ impl Interp<'_> {
             self.unalloc(held);
             return Ok(KeptGlyphs::No);
         }
-        if !self.out.file_glyphs.leave_out(font, left_out) {
+        if !self.out.file_glyphs.leave_out(font, left_out, &file) {
             self.unalloc(held);
             return Ok(KeptGlyphs::Outlines);
         }

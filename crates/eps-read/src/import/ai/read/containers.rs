@@ -2412,9 +2412,6 @@ impl<'a> Reader<'a> {
             painted = self.compound(fills, gs, hidden);
             if let Some(fill) = &mut painted {
                 self.finish_nested_path_effects(fill, &nested_paths);
-                if self.count_effect_copies(&effects, 1) {
-                    self.pass_effects(&effects, std::slice::from_mut(fill));
-                }
             }
         }
         // A drawn look in the compound path's place would have no paths to keep the slots with, nor the effects of a group.
@@ -2427,11 +2424,10 @@ impl<'a> Reader<'a> {
             return Ok((None, None));
         };
         self.finish_nested_path_effects(&mut n, &nested_paths);
-        if painted.is_some() && effects.iter().any(|e| e.visible && reshapes_around_bounds(e)) {
-            self.warn_once_shown(NESTED_PATHS_RESHAPED_APART);
-        }
-        if self.count_effect_copies(&effects, 1) {
+        // The fill has the effects only together with the path that it belongs to.
+        if self.count_effect_copies(&effects, 1 + usize::from(painted.is_some())) {
             self.pass_effects(&effects, std::slice::from_mut(&mut n));
+            self.pass_effects(&effects, painted.as_mut_slice());
         }
         if let (Some(painted), NodeKind::Compound { rule, .. }) = (painted_rule, &mut n.kind) {
             *rule = painted;
@@ -9008,7 +9004,11 @@ mod tests {
         let (_, plain, _) = read(&[], 0);
         let effects = &shifted.appearance.effects;
         assert_eq!(read(effects, 0), ([1, 1], plain + 2, vec![]));
-        assert_eq!(read(effects, MAX_NODES - plain), ([0, 0], MAX_NODES, vec![PATH_EFFECTS_LEFT_OUT.to_string()]));
+        assert_eq!(read(effects, MAX_NODES - plain - 2), ([1, 1], MAX_NODES, vec![]));
+        // With room for one of the two, neither has the effect, so the fill stays on its path.
+        for left in [0, 1] {
+            assert_eq!(read(effects, MAX_NODES - plain - left), ([0, 0], MAX_NODES - left, vec![PATH_EFFECTS_LEFT_OUT.to_string()]));
+        }
     }
 
     /// The fill that a path of a clip stack has itself is under the fills read apart from it.

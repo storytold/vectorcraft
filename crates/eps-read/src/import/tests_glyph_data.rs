@@ -375,6 +375,11 @@ fn a_composed_letter_does_not_replace_a_letter_and_mark_in_the_fallback_font() {
     let glyphs = vectorcraft_text::layout(db, text).glyphs;
     let in_file_font: Vec<_> = glyphs.iter().map(|g| db.is_file_font(g.font_id)).collect();
     assert!(matches!(in_file_font.as_slice(), [true, rest @ ..] if !rest.is_empty() && !rest.contains(&true)), "{in_file_font:?}");
+    // One string with both is outlines whole.
+    let r = super::tests::read(&format!("{font} /Plain42 findfont 50 scalefont setfont 10 20 moveto <01020304> show"));
+    let nodes = super::tests::all(&r.document);
+    assert!(nodes.iter().any(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. })), "{:?}", r.warnings);
+    assert!(!nodes.iter().any(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Text(_))), "{:?}", r.warnings);
 }
 
 #[test]

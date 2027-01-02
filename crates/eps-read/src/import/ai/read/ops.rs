@@ -5075,7 +5075,7 @@ fn heads_placed(object: &Node, look: &Node, mut appearance: Appearance, space: A
     if shift.is_infinite() {
         return Some(appearance);
     }
-    let want = if appearance.items.iter().all(is_shown) { look.visual_bounds() } else { shown_art(look).visual_bounds() }?;
+    let want = shown_art(look).visual_bounds()?;
     // Well under the distance between the placements, and under half a point: a look without
     // those heads, or with them elsewhere, is off by more.
     let tolerance = (shift / 4.0).clamp(0.05, 0.5);
@@ -7443,6 +7443,16 @@ mod tests {
             beside.items.extend(vec![AppearanceItem::Stroke(unseen); MAX_OUTLINE_LINES / most + 1]);
             let placed = heads_placed(&object(&beside), &look_of_copy(true), beside, Affine::IDENTITY, &mut OutlineChecks::new());
             assert!(placed.is_some(), "visible: {visible}, opacity {opacity}");
+        }
+        // Art of the drawn look that doesn't show, far from the rest, doesn't count either. The same art does when it shows.
+        let black = || Paint::solid(vectorcraft_doc::color::Color::BLACK);
+        let far = Node::path(NodeId(4), shapes::rectangle(Rect::new(900.0, 0.0, 950.0, 50.0)), Appearance::basic(black(), Paint::None, 0.0));
+        for (visible, opacity, fits) in [(false, 1.0, true), (true, 0.0, true), (true, 1.0, false)] {
+            let beside = Node { visible, opacity, ..far.clone() };
+            let look = Node::group(NodeId(5), vec![Arc::new(look_of_copy(true)), Arc::new(beside)]);
+            let plain = arrowed(1, true);
+            let placed = heads_placed(&object(&plain), &look, plain, Affine::IDENTITY, &mut OutlineChecks::new());
+            assert_eq!(placed.is_some(), fits, "visible: {visible}, opacity {opacity}");
         }
 
         let mut many = arrowed(1000, false);
