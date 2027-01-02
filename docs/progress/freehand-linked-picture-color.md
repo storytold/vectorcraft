@@ -8,3 +8,6 @@ have pixels stored in RGB. They keep their own look, with a warning when see-thr
 other than black is left off. These rules apply to any linked image with a color set before its file is first read.
 Tests: `crates/import/src/freehand.rs`, `crates/engine-tests-files/src/cmd/fileio/tests_freehand.rs`,
 `crates/engine/src/tests/link_paths.rs`. Headline numbers unchanged.
+
+The current rules for gray PSDs and gray TIFFs are in
+[linked gray PSDs and TIFFs in FreeHand drawings](freehand-linked-gray-psds-and-tiffs.md).
