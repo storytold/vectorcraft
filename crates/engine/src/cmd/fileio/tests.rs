@@ -1830,7 +1830,8 @@ fn shown_art_preserves_sharing_in_nested_opacity_masks() {
 }
 
 /// An object on the artboard shows nothing there when its clipping opacity mask lies beside the artboard. It
-/// shows without the mask when the mask is inverted, disabled or does not clip.
+/// shows without the mask when the mask is inverted, disabled or does not clip, and in a file that leaves out
+/// opacity masks.
 #[test]
 fn shown_art_drops_objects_hidden_by_an_opacity_mask_outside_the_artboard() {
     use craft_geom::{Rect, shapes};
@@ -1852,12 +1853,15 @@ fn shown_art_drops_objects_hidden_by_an_opacity_mask_outside_the_artboard() {
         doc.insert(doc.default_layer(), usize::MAX, object).unwrap();
         (clip, invert, disabled, stays, id)
     });
-    let shown = shown_art(&doc, &[doc.artboards[0].rect], HiddenArtwork::Omitted);
-    for (clip, invert, disabled, stays, id) in cases {
-        let object = shown.node(id);
-        assert_eq!(object.is_some(), stays, "clip {clip}, invert {invert}, disabled {disabled}");
-        if let Some(object) = object {
-            assert!(object.extras().mask.is_none(), "the mask with clip {clip}, invert {invert}, disabled {disabled}");
+    for masked in [true, false] {
+        let shown = super::export::shown_art_in(&doc, &[doc.artboards[0].rect], HiddenArtwork::Omitted, masked);
+        for (clip, invert, disabled, stays, id) in cases {
+            let what = format!("masks drawn {masked}, clip {clip}, invert {invert}, disabled {disabled}");
+            let object = shown.node(id);
+            assert_eq!(object.is_some(), stays || !masked, "{what}");
+            if let Some(object) = object {
+                assert!(object.extras().mask.is_none(), "{what}");
+            }
         }
     }
 }

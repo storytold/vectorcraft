@@ -516,12 +516,18 @@ fn shown_node_with_masks(node: &Arc<Node>, hidden: HiddenArtwork, masks: &mut Ch
 /// the whole document. Visible clipping paths stay with their groups, and disabled opacity masks come off.
 /// The symbols and patterns keep the art that the file can show.
 pub(crate) fn shown_art(doc: &Document, regions: &[craft_geom::Rect], hidden: HiddenArtwork) -> Document {
+    shown_art_in(doc, regions, hidden, false)
+}
+
+/// [`shown_art`], where `masked` says whether the file draws opacity masks. Then the art leaves out the objects
+/// that a mask hides in all of `regions`.
+pub(super) fn shown_art_in(doc: &Document, regions: &[craft_geom::Rect], hidden: HiddenArtwork, masked: bool) -> Document {
+    let crop = ArtboardCrop::Shown { masked };
     let mut masks = ChangedMasks::default();
     let shown = |art: &[Arc<Node>], masks: &mut ChangedMasks| -> Vec<Arc<Node>> {
         art.iter().filter_map(|n| shown_node_with_masks(n, hidden, masks)).collect()
     };
-    let mut out =
-        if regions.is_empty() { doc.clone() } else { art_over_regions(doc, regions, &mut vectorcraft_render::Renderer::new(), ArtboardCrop::Shown) };
+    let mut out = if regions.is_empty() { doc.clone() } else { art_over_regions(doc, regions, &mut vectorcraft_render::Renderer::new(), crop) };
     out.layers = shown(&out.layers, &mut masks);
     for symbol in &mut out.symbols {
         if let Some(art) = shown_node_with_masks(&vectorcraft_doc::symbol_overrides::root_shown(&symbol.art), hidden, &mut masks) {
@@ -1189,7 +1195,7 @@ pub(super) fn shaded_faces_warnings(doc: &Document, areas: Option<&[craft_geom::
     if (areas.is_some() && regions.is_empty()) || !holds_rendered_effects(doc) {
         return vec![];
     }
-    let mut shown = shown_art(&doc.without_template_layers(), regions, held.hidden);
+    let mut shown = shown_art_in(&doc.without_template_layers(), regions, held.hidden, held.masks);
     if !held.non_printing {
         empty_non_printing_layers(&mut shown);
     }
@@ -1379,10 +1385,10 @@ pub(crate) fn shows_incomplete_effect(doc: &Document, regions: &[craft_geom::Rec
     loses_effect_in(&scoped, &held_art_over(&raster_art_over_any(&scoped, regions), &[], held), held)
 }
 
-/// `doc` with the art shown in `regions` ([`shown_art`]) that `held` lets a file hold. Template layers are left
+/// `doc` with the art shown in `regions` ([`shown_art_in`]) that `held` lets a file hold. Template layers are left
 /// out. An empty region list includes the whole document.
 fn held_art_over(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> Document {
-    let mut shown = shown_art(doc, regions, held.hidden);
+    let mut shown = shown_art_in(doc, regions, held.hidden, held.masks);
     if let Some(layers) = super::pdf::without_left_out(&shown.layers, held.non_printing) {
         shown.layers = layers;
     }
@@ -2255,8 +2261,13 @@ pub(super) fn trim_raster_export_source<'a>(doc: &'a Document, regions: &[craft_
 #[derive(Clone, Copy)]
 enum ArtboardCrop {
     Artwork,
-    Shown,
-    BeforeRasterEffects { raster_symbols: bool },
+    /// `masked`: whether opacity masks are drawn and can hide the objects that have them.
+    Shown {
+        masked: bool,
+    },
+    BeforeRasterEffects {
+        raster_symbols: bool,
+    },
 }
 
 fn trim_source<'a>(doc: &'a Document, regions: &[craft_geom::Rect], prepare_raster_effects: bool) -> Cow<'a, Document> {
@@ -2321,11 +2332,11 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             ArtboardCrop::BeforeRasterEffects { raster_symbols } => {
                 crate::cmd::rasterfx::raster_export_reaches(symbols.document(), n, raster_symbols, &over)
             }
-            ArtboardCrop::Artwork | ArtboardCrop::Shown => false,
+            ArtboardCrop::Artwork | ArtboardCrop::Shown { .. } => false,
         };
         // A path or compound path without bounds has no anchors, or its effects leave none, and shows nothing.
-        let unmeasured_shows = !(matches!(crop, ArtboardCrop::Shown) && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }));
-        if matches!(crop, ArtboardCrop::Shown) && reshaped(n) {
+        let unmeasured_shows = !(matches!(crop, ArtboardCrop::Shown { .. }) && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }));
+        if matches!(crop, ArtboardCrop::Shown { .. }) && reshaped(n) {
             return renderer.effect_bounds(symbols, n).map_or(unmeasured_shows, brushed) || painted() || live();
         }
         n.visual_bounds_with(symbols).map_or(unmeasured_shows, brushed)
@@ -2348,7 +2359,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         crop: ArtboardCrop,
         masks: &mut KeptMasks,
     ) -> Option<Arc<Node>> {
-        if matches!(crop, ArtboardCrop::Shown) && regions.is_empty() {
+        if matches!(crop, ArtboardCrop::Shown { .. }) && regions.is_empty() {
             return None;
         }
         // Preserve the members that feed a container's own paint or effects, even if a member
@@ -2358,7 +2369,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         // keep their places.
         let plain_layer = matches!(n.kind, NodeKind::Layer { clip: false, .. });
         let plain_group = matches!(n.kind, NodeKind::Group { clip: false, .. });
-        let clip = matches!(crop, ArtboardCrop::Shown).then(|| n.clipping_path_index()).flatten();
+        let clip = matches!(crop, ArtboardCrop::Shown { .. }).then(|| n.clipping_path_index()).flatten();
         if (plain_layer || plain_group || clip.is_some()) && n.appearance.items.is_empty() && n.appearance.effects.is_empty() {
             if clip.is_some() && !reaches(n, symbols, regions, renderer, crop) {
                 return None;
@@ -2392,7 +2403,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         if reaches(n, symbols, regions, renderer, crop) { mask_kept(n.clone(), symbols, regions, renderer, crop, masks) } else { None }
     }
     /// `n`, which shows in `regions` only, with the art of its opacity mask there, for
-    /// [`ArtboardCrop::Shown`]. `None` when its mask has no art there and hides what is outside that art.
+    /// [`ArtboardCrop::Shown`]. `None` when its mask is drawn, has no art there and hides what is outside that art.
     /// The mask of an object whose effects move or reshape it, which move its mask too, stays whole.
     /// `masks` keeps the cropped art of each mask, which the objects that share the mask share too.
     fn mask_kept(
@@ -2403,7 +2414,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         crop: ArtboardCrop,
         masks: &mut KeptMasks,
     ) -> Option<Arc<Node>> {
-        if !matches!(crop, ArtboardCrop::Shown) || vectorcraft_render::effects::has_geometry(&n.appearance.effects) {
+        if !matches!(crop, ArtboardCrop::Shown { .. }) || vectorcraft_render::effects::has_geometry(&n.appearance.effects) {
             return Some(n);
         }
         let Some(mask) = &n.extras().mask else { return Some(n) };
@@ -2417,7 +2428,8 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             masks.insert(key, (mask.art.clone(), left.clone()));
             left
         };
-        if left.is_none() && !mask.disabled && mask.clip && !mask.invert {
+        let hides = matches!(crop, ArtboardCrop::Shown { masked: true }) && !mask.disabled && mask.clip && !mask.invert;
+        if left.is_none() && hides {
             return None;
         }
         let mut extras = Arc::make_mut(&mut n).extras_mut();
