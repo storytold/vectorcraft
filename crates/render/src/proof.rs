@@ -2379,8 +2379,17 @@ pub fn view() -> ProofView {
     VIEW.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
 }
 
+/// Make `v` the proof view. While it proofs through a profile that is not available, the profile is
+/// looked for again ([`cms::installed::refresh_failed`]).
 pub fn set_view(v: ProofView) {
-    *VIEW.write().unwrap_or_else(|e| e.into_inner()) = Some(v);
+    let proof = proof_from_view(v.clone());
+    let mut view = VIEW.write().unwrap_or_else(|e| e.into_inner());
+    cms::installed::track_proof_target(proof.as_ref().and_then(|p| match &p.target {
+        ProofTarget::Rgb(name) => Some((name.as_str(), cms::ProfileKind::Rgb)),
+        ProofTarget::Cmyk(name) => Some((name.as_str(), cms::ProfileKind::Cmyk)),
+        _ => None,
+    }));
+    *view = Some(v);
 }
 
 /// The proof to pass in [`RenderOptions::proof`] for the current view state.

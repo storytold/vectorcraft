@@ -1221,7 +1221,8 @@ fn language_command_sets_the_preference() {
 }
 
 /// Every `tl!("…")` and `tl_later!("…")` literal and every literal given to `tr` ([`tr_literals_in`]) in the sources of
-/// this crate and of the dialogs' crate, inline test modules aside, and the browser app's ([`web_templates`]).
+/// this crate and of the dialogs' crate, inline test modules aside, the browser app's ([`web_templates`]), and the
+/// templates of the installed color profiles' warnings.
 pub fn tl_literals() -> std::collections::BTreeSet<String> {
     let mut literals = std::collections::BTreeSet::new();
     for code in interface_sources() {
@@ -1229,6 +1230,7 @@ pub fn tl_literals() -> std::collections::BTreeSet<String> {
         literals.extend(tr_literals_in(&code));
     }
     literals.extend(web_templates());
+    literals.extend(vectorcraft_color::cms::installed::ScanWarning::TRANSLATION_KEYS.map(str::to_owned));
     literals
 }
 

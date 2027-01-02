@@ -157,7 +157,7 @@ impl Policy {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProfileKind {
     Rgb,
@@ -462,6 +462,7 @@ fn validate_profiles_using(profiles: &[(&str, ProfileKind)], pin: bool) -> Resul
     if installed_profiles.is_empty() {
         return Ok(());
     }
+    let unused = installed::not_waited_for(installed_profiles.iter().map(|&(name, _)| name));
     loop {
         let requested = || installed_profiles.iter().map(|&(name, kind)| (name, Some(kind)));
         installed::refresh_for(requested());
@@ -481,7 +482,7 @@ fn validate_profiles_using(profiles: &[(&str, ProfileKind)], pin: bool) -> Resul
         if installed::catalog_revision() != revision {
             continue;
         }
-        let candidates = candidates?;
+        let candidates = candidates.inspect_err(|_| installed::release_refused(&unused))?;
         if !pin || installed::try_commit(&candidates) {
             return Ok(());
         }
@@ -534,9 +535,11 @@ pub fn profile(name: &str) -> Option<ProfileInfo> {
     if let Some(retained) = retained_profile(name) {
         return Some(retained.info);
     }
-    profiles()
+    // The folders are read only for a name that is not built in or loaded.
+    registered_profiles()
         .into_iter()
         .find(|p| p.name == name)
+        .or_else(|| installed::list().iter().find(|p| p.name == name).map(installed_info))
         .or_else(|| document_profile(name).map(|p| ProfileInfo { name: p.name.clone(), kind: p.kind, builtin: false, system: false }))
         .or_else(|| installed::pinned_kind(name).map(|kind| ProfileInfo { name: name.into(), kind, builtin: false, system: true }))
 }
@@ -588,6 +591,22 @@ impl RetainedProfile {
 /// Every picker profile: built-in first, then explicitly loaded profiles,
 /// then installed profiles ([`installed::list`]) except names already offered.
 pub fn profiles() -> Vec<ProfileInfo> {
+    let mut v = registered_profiles();
+    let loaded = v.len();
+    for p in installed::list().iter() {
+        if !v[..loaded].iter().any(|x| x.name == p.name) {
+            v.push(installed_info(p));
+        }
+    }
+    v
+}
+
+fn installed_info(p: &installed::Installed) -> ProfileInfo {
+    ProfileInfo { name: p.name.clone(), kind: p.kind, builtin: false, system: true }
+}
+
+/// The built-in profiles, then the explicitly loaded ones.
+fn registered_profiles() -> Vec<ProfileInfo> {
     let mut v: Vec<ProfileInfo> = BUILTIN_RGB
         .iter()
         .map(|n| ProfileInfo { name: (*n).into(), kind: ProfileKind::Rgb, builtin: true, system: false })
@@ -595,12 +614,6 @@ pub fn profiles() -> Vec<ProfileInfo> {
         .collect();
     for p in USER.read().unwrap_or_else(|e| e.into_inner()).iter() {
         v.push(ProfileInfo { name: p.name.clone(), kind: p.kind, builtin: false, system: false });
-    }
-    let loaded = v.len();
-    for p in installed::list().iter() {
-        if !v[..loaded].iter().any(|x| x.name == p.name) {
-            v.push(ProfileInfo { name: p.name.clone(), kind: p.kind, builtin: false, system: true });
-        }
     }
     v
 }
@@ -746,7 +759,8 @@ pub fn unregister_icc(name: &str) -> bool {
 }
 
 /// Changes when a named profile is registered, removed, or finally released, and when the
-/// installed catalog changes or is explicitly rescanned. Conversions through a profile looked
+/// installed catalog changes, is explicitly rescanned, or has a profile that is read after its file
+/// could not be. Conversions through a profile looked
 /// up by name, such as a [`ProofTarget::Cmyk`] proof, give the same colors while it stays the same.
 pub fn profiles_generation() -> u64 {
     PROFILES_GENERATION.load(Ordering::Relaxed)
@@ -2173,6 +2187,12 @@ const DOCUMENT_CONTEXTS: usize = 8;
 pub fn for_document(rgb: Option<&str>, cmyk: Option<&str>) -> Arc<Cms> {
     static KEPT: Mutex<Vec<(u64, Weak<Cms>)>> = Mutex::new(Vec::new());
     let next = document_context(rgb, cmyk);
+    let assignments = [(rgb, ProfileKind::Rgb, &next.settings.rgb), (cmyk, ProfileKind::Cmyk, &next.settings.cmyk)];
+    for (name, kind, selected) in assignments {
+        if let Some(name) = name.map(canonical_name).filter(|name| *name != selected.as_str()).and_then(discovery_profile_name) {
+            installed::wait_for_failed(name, kind);
+        }
+    }
     // A context made with this thread's retained profiles is not shared with the other threads.
     if RETAINED_PROFILES.with(|kept| !kept.borrow().is_empty()) {
         return next;

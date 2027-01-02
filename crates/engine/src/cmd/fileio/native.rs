@@ -341,11 +341,12 @@ fn embedded_profiles(doc: &Document) -> BTreeMap<String, Vec<u8>> {
 /// Most profiles read from one file.
 const MAX_PROFILES: usize = 8;
 
-/// Make the profiles a file carries available (those not installed here), named as in the file →
-/// a warning per profile that can't be used. A profile the document's own file carried
-/// ([`cms::register_document_icc`], named with its digest) is registered as the document's again
-/// and kept with `doc`, as is a carried profile `doc` is tagged with that another open document
-/// has.
+/// Make the profiles a file carries available (those not loaded here), named as in the file →
+/// a warning per profile that can't be used. One that has the name of a profile installed in the
+/// operating system and other bytes becomes the document's own, and `doc` is tagged with it. A
+/// profile the document's own file carried ([`cms::register_document_icc`], named with its digest)
+/// is registered as the document's again and kept with `doc`, as is a carried profile `doc` is
+/// tagged with that another open document has.
 pub(super) fn install_profiles(doc: &mut Document, profiles: BTreeMap<String, Vec<u8>>) -> Vec<String> {
     let cannot = |name: &str, e: cms::CmsError| format!("the colour profile “{name}” the file carries can't be used: {e}");
     // A document is tagged with an RGB and a CMYK profile at most: more is junk.
@@ -362,10 +363,27 @@ pub(super) fn install_profiles(doc: &mut Document, profiles: BTreeMap<String, Ve
                     Err(e) => Some(cannot(&name, e)),
                 };
             }
-            if cms::profile(&name).is_some() {
-                return None;
+            match cms::profile(&name) {
+                // An installed profile of this name can hold other bytes than the file's. The document
+                // keeps the file's, under a name of its own when they differ.
+                Some(installed) if installed.system => match cms::register_document_icc(&icc, &name) {
+                    Ok((info, owner)) => {
+                        doc.profile_owners.extend(owner);
+                        let tag = match info.kind {
+                            cms::ProfileKind::Rgb => &mut doc.color_profiles.rgb,
+                            cms::ProfileKind::Cmyk => &mut doc.color_profiles.cmyk,
+                            cms::ProfileKind::Gray => return None,
+                        };
+                        if tag.as_deref() == Some(name.as_str()) {
+                            *tag = Some(info.name);
+                        }
+                        None
+                    }
+                    Err(e) => Some(cannot(&name, e)),
+                },
+                Some(_) => None,
+                None => cms::register_icc(&icc, Some(name.clone())).err().map(|e| cannot(&name, e)),
             }
-            cms::register_icc(&icc, Some(name.clone())).err().map(|e| cannot(&name, e))
         })
         .collect();
     // A file saved without its profiles may be tagged with one that only another open document

@@ -72,8 +72,9 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     fields["gridColors"] = json!(st.doc.setup.grid_colors.map(|c| grid_color_entry(&c)));
     let (rgb, cmyk) = doc_profiles(&st.doc);
     fields["colorMode"] = json!(mode_id(st.doc.color_mode));
-    fields["rgbProfile"] = json!(rgb.unwrap_or_else(|| WORKING_RGB.into()));
-    fields["cmykProfile"] = json!(cmyk.unwrap_or_else(|| WORKING_CMYK.into()));
+    fields["rgbProfile"] = json!(rgb.as_deref().unwrap_or(WORKING_RGB));
+    fields["cmykProfile"] = json!(cmyk.as_deref().unwrap_or(WORKING_CMYK));
+    let assigned = [rgb, cmyk];
     fields["convertColors"] = json!(true);
     let (source, mode, setup) = ((st.uid, st.reverts), st.doc.color_mode, st.doc.setup.clone());
     let Value::Object(map) = fields else { return Err("document.setup reported no settings".into()) };
@@ -82,12 +83,12 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let profiles = OwnerProfiles::of_active(app);
     let grid = GridView { display, profiles: profiles.clone() };
     // The tabs are built again when the interface language changes while the dialog is open.
-    let built = Mutex::new((crate::i18n::current(), tabs(mode, setup.clone(), presets.clone(), grid.clone())));
+    let built = Mutex::new((crate::i18n::current(), tabs(mode, setup.clone(), presets.clone(), grid.clone(), &assigned)));
     let dialog = HostedPropertiesDialog::new(KIND, dialog_fields(flatten(map)), move |values| {
         let lang = crate::i18n::current();
         let mut built = built.lock().unwrap_or_else(PoisonError::into_inner);
         if built.0 != lang {
-            *built = (lang, tabs(mode, setup.clone(), presets.clone(), grid.clone()));
+            *built = (lang, tabs(mode, setup.clone(), presets.clone(), grid.clone(), &assigned));
         }
         PropertiesDialog::new(KIND, tl!("Document Setup"), built.1.clone(), values).collection_body(false)
     });
@@ -262,13 +263,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// The four tabs. `setup` is the document's setting, which a grid field that holds no valid value
-/// falls back to; `mode` is the document's color mode.
-fn tabs(mode: ColorMode, setup: DocSetup, presets: Vec<String>, grid: GridView) -> Vec<PropertiesTab> {
+/// falls back to; `mode` is the document's color mode, and `assigned` its RGB and CMYK profiles.
+fn tabs(mode: ColorMode, setup: DocSetup, presets: Vec<String>, grid: GridView, assigned: &[Option<String>; 2]) -> Vec<PropertiesTab> {
     vec![
         PropertiesTab::new(tl!("General"), general()).key(TABS[0]),
         PropertiesTab::new(tl!("Transparency"), transparency(setup, presets, grid)).key(TABS[1]),
         PropertiesTab::new(tl!("Type"), typography()).key(TABS[2]),
-        PropertiesTab::new(tl!("Color"), color(mode)).key(TABS[3]),
+        PropertiesTab::new(tl!("Color"), color(mode, assigned)).key(TABS[3]),
     ]
 }
 
@@ -584,8 +585,9 @@ fn language_row(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut CustomCont
 }
 
 /// The Color tab: the document color mode, whether a mode change converts the colors (unchecked:
-/// they keep their numbers), and the RGB and CMYK profiles assigned to the document.
-fn color(mode: ColorMode) -> Vec<PropertyRow> {
+/// they keep their numbers), and the RGB and CMYK profiles assigned to the document. A profile in
+/// `assigned` that the document's own file carries is in the list of its model too.
+fn color(mode: ColorMode, assigned: &[Option<String>; 2]) -> Vec<PropertyRow> {
     let others: Vec<String> = ["rgb", "cmyk"].into_iter().filter(|m| *m != mode_id(mode)).map(String::from).collect();
     let convert = if mode == ColorMode::Rgb { tl!("Convert to CMYK") } else { tl!("Convert to RGB") };
     let mut rows = vec![
@@ -599,7 +601,10 @@ fn color(mode: ColorMode) -> Vec<PropertyRow> {
         section(tl!("Assign Profile")),
     ];
     let profiles = crate::panels::separations::rgb_cmyk_profile_entries([Some(WORKING_RGB), Some(WORKING_CMYK)]);
-    for ((key, label), entries) in [("rgbProfile", tl!("RGB:")), ("cmykProfile", tl!("CMYK:"))].into_iter().zip(profiles) {
+    let rows_of = [("rgbProfile", tl!("RGB:")), ("cmykProfile", tl!("CMYK:"))];
+    for (((key, label), mut entries), own) in rows_of.into_iter().zip(profiles).zip(assigned) {
+        let own = own.iter().filter(|name| vectorcraft_color::cms::document_profile_name(name).is_some());
+        entries.extend(own.map(|name| (name.clone(), crate::panels::separations::profile_label(name))));
         rows.push(choice(key, label, entries));
     }
     rows
@@ -658,6 +663,19 @@ mod tests {
         panel.app().dialogs().unwrap().with(|h| h.set_json_field(&ctx, picker, "swatches", json!(true))).unwrap();
         panel.frame();
         assert!(panel.shows("Setup blue"), "the picker lists the swatches of the drawing the dialog opened on");
+    }
+
+    /// The Color tab lists the profile that the document's file carries, under its description, and only for its model.
+    #[test]
+    fn a_carried_profile_is_listed_for_its_color_model() {
+        let carried = format!("Studio RGB (document ICC {})", "a".repeat(64));
+        let listed = |assigned: [Option<String>; 2]| {
+            let rows = format!("{:?}", super::color(ColorMode::Rgb, &assigned));
+            (rows.matches(carried.as_str()).count(), rows.matches("Studio RGB (document profile)").count())
+        };
+        assert_eq!(listed([None, None]), (0, 0));
+        assert_eq!(listed([Some(carried.clone()), None]), (1, 1));
+        assert_eq!(listed([Some(cms::DISPLAY_P3.into()), None]), (0, 0));
     }
 
     /// A bleed typed into Top changes no side while it is a draft; Tab commits it to the four linked

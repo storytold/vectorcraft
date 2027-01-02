@@ -13,7 +13,7 @@ use vectorcraft_color::cms::{self, Intent, ProofSetup, ProofTarget};
 use vectorcraft_render::proof;
 
 use super::super::{EngineError, fileio};
-use super::{Result, Session, bad, carried_target, setup_params, store_view, text_param, view_json};
+use super::{Result, Session, bad, carried_target, check_device_file, setup_params, store_view, text_param, use_device, view_json};
 
 /// The extension of a proof setup file.
 pub const EXT: &str = "vcproof";
@@ -84,8 +84,13 @@ fn setup_name<'a>(name: &'a str, cmd: &str) -> Result<&'a str> {
     Ok(name)
 }
 
-/// `Ok` when `t` is a device a custom proof setup can simulate and its profile is loaded.
+/// `Ok` when `t` is a device a custom proof setup can simulate and its profile can be used.
 fn check_device(t: &ProofTarget) -> std::result::Result<(), String> {
+    known_device(t).and_then(|()| check_device_file(t))
+}
+
+/// [`check_device`] without reading the profile's file.
+fn known_device(t: &ProofTarget) -> std::result::Result<(), String> {
     let loaded = |name: &str, kind| cms::profile(name).is_some_and(|k| k.kind == kind);
     if let Some(name) = carried_target(t) {
         return Err(format!(
@@ -195,39 +200,42 @@ fn encode_options(p: &Value, file: &str) -> Result<(ProofSetup, Vec<u8>)> {
     Ok((setup, bytes))
 }
 
-/// The file `p` names for `cmd` and the usable proof setup in it.
-fn read_setup(s: &Session, p: &Value, cmd: &str) -> Result<(String, ProofSetup)> {
+/// How a setup's device is checked: [`check_device`], or a check that also keeps its profile in use.
+type DeviceCheck = fn(&ProofTarget) -> std::result::Result<(), String>;
+
+/// The file `p` names for `cmd` and the proof setup in it, whose device `check` accepts.
+fn read_setup(s: &Session, p: &Value, cmd: &str, check: DeviceCheck) -> Result<(String, ProofSetup)> {
     let (path, _) = file_path(s, p, cmd)?;
     // One byte past the limit shows a file over it, which is not read further.
     let bytes = fileio::read_file_head(&path, MAX_FILE + 1)?;
-    let setup = checked_setup(&bytes, &path, cmd)?;
+    let setup = checked_setup(&bytes, &path, cmd, check)?;
     Ok((path, setup))
 }
 
 /// Read a picked proof setup's validated settings without applying them to the view.
 pub fn draft_fields(bytes: &[u8], name: &str) -> Result<Value> {
-    let setup = checked_setup(bytes, name, "view.proofSetup.read")?;
+    let setup = checked_setup(bytes, name, "view.proofSetup.read", check_device)?;
     Ok(Value::Object(setup_json(&setup)))
 }
 
-fn checked_setup(bytes: &[u8], name: &str, cmd: &str) -> Result<ProofSetup> {
+fn checked_setup(bytes: &[u8], name: &str, cmd: &str, check: DeviceCheck) -> Result<ProofSetup> {
     if bytes.len() > MAX_FILE {
         return Err(bad(cmd, format!("{name}: larger than {MAX_FILE} bytes")));
     }
     let setup = parse(bytes).map_err(|e| bad(cmd, format!("{name}: {e}")))?;
-    check_device(&setup.target).map_err(|e| bad(cmd, format!("{name}: {e}")))?;
+    check(&setup.target).map_err(|e| bad(cmd, format!("{name}: {e}")))?;
     Ok(setup)
 }
 
 pub(super) fn read(s: &mut Session, p: &Value) -> Result<Value> {
-    let (path, setup) = read_setup(s, p, "view.proofSetup.read")?;
+    let (path, setup) = read_setup(s, p, "view.proofSetup.read", check_device)?;
     let mut r = setup_json(&setup);
     r.insert("path".into(), json!(path));
     Ok(Value::Object(r))
 }
 
 pub(super) fn load(s: &mut Session, p: &Value) -> Result<Value> {
-    let (path, setup) = read_setup(s, p, "view.proofSetup.load")?;
+    let (path, setup) = read_setup(s, p, "view.proofSetup.load", |t| known_device(t).and_then(|()| use_device(t)))?;
     let mut v = proof::view();
     // Separations Preview's plates are not part of a proof setup file.
     v.setup = ProofSetup { separations: v.setup.separations.take(), ..setup };

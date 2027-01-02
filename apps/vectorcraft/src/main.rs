@@ -734,9 +734,9 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
 /// Agents in the open window (`vectorcraft_ui_egui::agents`): while the person lets agents use
 /// VectorCraft (“Let AI agents use this window”, or with the `AI-MCP` flag the ArtCraft Launcher's switch), the window serves agents on loopback and publishes the connection in its
 /// settings folder, where `vectorcraft-cli mcp` finds it. A connection file a crashed run left is
-/// removed first. With `--control` (`control_port`, served by `launched`) that channel serves the
-/// whole run and the link stays off. A nightly and a run without preferences have no link.
-fn agents_link(ctx: &egui::Context, control_port: Option<u16>, launched: Option<&Listening>) -> Option<vectorcraft_ui_egui::agents::Agents> {
+/// removed first. With `--control` that channel serves the whole run and the link stays off
+/// ([`vectorcraft_ui_egui::agents::Agents::launched_with_control`]). A nightly and a run without preferences have no link.
+fn agents_link(ctx: &egui::Context) -> Option<vectorcraft_ui_egui::agents::Agents> {
     use craft::automation::agents::{AgentSwitch, remove_stale_connection};
     use vectorcraft_ui_egui::agents::{Agents, LAUNCHER_APP_ID, ReloadFn, SaveFn, SaveOutsideFn};
     let dir = prefs_dir::prefs_dir()?;
@@ -763,14 +763,18 @@ fn agents_link(ctx: &egui::Context, control_port: Option<u16>, launched: Option<
             .map_err(|e| format!("couldn't save the agent settings in {}: {e}", save_dir.display()))
     });
     let saved_dir = dir.clone();
-    let agents = Agents::new(Some(dir), version, switch, settings, save)
-        .with_connect_agents(connect_agents)
-        .with_reload(reload)
-        .with_files_outside_folders(outside.last(), save_outside, Box::new(move || outside.changed()), move || {
-            agent_settings::files_outside_folders(&saved_dir)
-        });
-    // The port it listens on (the one the system picked for `--control 0`), none when it couldn't.
-    Some(if control_port.is_some() { agents.launched_with_control(launched.map(|l| l.addr.port())) } else { agents })
+    Some(Agents::new(Some(dir), version, switch, settings, save).with_connect_agents(connect_agents).with_reload(reload).with_files_outside_folders(
+        outside.last(),
+        save_outside,
+        Box::new(move || outside.changed()),
+        move || agent_settings::files_outside_folders(&saved_dir),
+    ))
+}
+
+/// Whether this run lists the color profiles installed in the operating system: not when `controlled` (its control
+/// channel serves automation), and not when the saved settings let agents use the window from the start.
+fn lists_installed_profiles(controlled: bool, agents: Option<&vectorcraft_ui_egui::agents::Agents>) -> bool {
+    !controlled && !agents.is_some_and(|agents| agents.allowed() && agents.settings().allow_agent_control)
 }
 
 /// The control channel's port, and the token's notice with the token itself.
@@ -1253,9 +1257,11 @@ fn main() -> std::process::ExitCode {
                 // Copy offers other apps an EMF where the system clipboard carries one.
                 session.clipboard_metafile = clipboard::CARRIES_METAFILES;
                 session.use_print_region(&craft::i18n::Region::system());
+                let agents = if !nightly && prefs_enabled() { agents_link(&cc.egui_ctx) } else { None };
+                vectorcraft_engine::store::configure_os_color_profiles(lists_installed_profiles(control_files.is_some(), agents.as_ref()));
                 // The profiles loaded before come back before the preferences name any of them.
                 prefs_dir::attach_profile_store(&mut session);
-                // Then Edit › Color Settings, which may name one of those profiles.
+                // Then Edit › Color Settings, which may name one of those profiles or an installed one.
                 prefs_dir::attach_color_settings(&mut session);
                 // Before any plug-in loads: this launch's marker in the Launch folder next to the
                 // preferences (none for runs without preferences), and Safe Mode.
@@ -1423,11 +1429,10 @@ fn main() -> std::process::ExitCode {
                         }
                     }
                 }
-                if !nightly
-                    && prefs_enabled()
-                    && let Some(agents) = agents_link(&cc.egui_ctx, control_port, control_server.as_ref())
-                {
-                    app.set_agents(agents);
+                if let Some(agents) = agents {
+                    // The port it listens on (the one the system picked for `--control 0`), none when it couldn't.
+                    let port = control_server.as_ref().map(|server| server.addr.port());
+                    app.set_agents(if control_port.is_some() { agents.launched_with_control(port) } else { agents });
                 }
                 // After the agents: they hold the setting that allows any file.
                 confine_control(&mut app, control_server.as_ref().and(control_files.as_ref()));

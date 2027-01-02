@@ -1,5 +1,34 @@
 use super::*;
 
+/// A start that automation can use lists no installed color profiles: with a control channel, or when the saved settings
+/// let agents in.
+#[test]
+fn a_start_that_automation_can_use_lists_no_installed_profiles() {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use vectorcraft_ui_egui::agents::Agents;
+    let agents = |flag, launcher, connect, allow_agent_control| {
+        let mut settings = AgentSettings::default();
+        settings.allow_agent_control = allow_agent_control;
+        let switch = AgentSwitch::fixed(flag, launcher);
+        Agents::new(None, "VectorCraft test".into(), switch, settings, Box::new(|_, _| Ok(()))).with_connect_agents(connect)
+    };
+    for (controlled, agents, listed) in [
+        (false, None, true),
+        (true, None, false),
+        (false, Some(agents(false, false, true, true)), false),
+        (false, Some(agents(true, true, false, true)), false),
+        (false, Some(agents(false, false, true, false)), true),
+        (false, Some(agents(false, false, false, true)), true),
+    ] {
+        assert_eq!(
+            lists_installed_profiles(controlled, agents.as_ref()),
+            listed,
+            "controlled: {controlled}, allowed: {:?}",
+            agents.as_ref().map(Agents::allowed)
+        );
+    }
+}
+
 /// Control requests of an app started without folders lose every file when the saved setting is turned off, and those of
 /// an app started with folders keep them whatever it says.
 #[test]

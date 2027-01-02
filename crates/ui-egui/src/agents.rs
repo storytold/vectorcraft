@@ -363,6 +363,11 @@ pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
         // The next frame stops a script that automation started ([`stop_refused_script`]), also one that waits for an answer.
         ctx.request_repaint();
     }
+    if update.changed && link.status().port.is_some() {
+        // Before the first request: agents don't see the color profiles installed in the operating system, and the
+        // window lists none until the next start.
+        vectorcraft_engine::store::configure_os_color_profiles(false);
+    }
     if let Some(requests) = update.requests {
         app.channel = Some(ControlChannel::new(requests));
     }
