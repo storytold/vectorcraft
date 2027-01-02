@@ -164,6 +164,152 @@ fn device_n_inks_become_spot_swatches_and_process_plates_cmyk() {
     assert_eq!(d.swatches.iter().filter(|s| s.spot).count(), 2);
 }
 
+/// Colors in a space of process plates alone are CMYK ones and choose the document's color mode as those
+/// in DeviceCMYK do. A space with a spot ink or Registration chooses none.
+#[test]
+fn a_page_painted_in_process_plates_alone_opens_in_cmyk() {
+    let two = "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length 7 >>\nstream\n{ 0 0 }\nendstream";
+    let one = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0 0 1] /N 1 >>";
+    let f = first_extra(1);
+    for (space, color, want) in [
+        (format!("[/DeviceN [/Cyan /Magenta] /DeviceCMYK {f} 0 R]"), "0.2 0.7", ColorMode::Cmyk),
+        (format!("[/DeviceN [/Cyan /None] /DeviceCMYK {f} 0 R]"), "0.2 0.7", ColorMode::Cmyk),
+        (format!("[/Separation /Black /DeviceCMYK {one}]"), "0.4", ColorMode::Cmyk),
+        (format!("[/DeviceN [/Gold /Cyan] /DeviceCMYK {f} 0 R]"), "0.2 0.7", ColorMode::Rgb),
+        (format!("[/Separation /Gold /DeviceCMYK {one}]"), "0.4", ColorMode::Rgb),
+        (format!("[/Separation /All /DeviceCMYK {one}]"), "0.4", ColorMode::Rgb),
+    ] {
+        let page = page_with(&format!("/CS0 {space}"), &[("CS0", color)]);
+        let back = import(&pdf_with(&[page], &[two], None)).unwrap();
+        assert_eq!(fills(&back).len(), 1, "{space}");
+        assert_eq!(back.color_mode, want, "{space}");
+    }
+}
+
+/// An alpha soft mask uses only the opacity of its art (ISO 32000-1, 11.5.2), so the colors in it do not
+/// choose the document's color mode. Those in a luminosity mask do.
+#[test]
+fn the_colors_in_an_alpha_mask_do_not_choose_the_color_mode() {
+    let (cmyk, rgb) = ("0 1 0 0 k 0 0 100 50 re f", "1 1 1 rg 0 0 100 50 re f");
+    let twice = |art: &str| format!("{art} {art}");
+    for (kind, content, mask, want) in [
+        ("Alpha", cmyk.to_string(), twice(rgb), ColorMode::Cmyk),
+        ("Alpha", rgb.to_string(), twice(cmyk), ColorMode::Rgb),
+        ("Luminosity", cmyk.to_string(), twice(rgb), ColorMode::Rgb),
+        ("Luminosity", rgb.to_string(), twice(cmyk), ColorMode::Cmyk),
+    ] {
+        let form =
+            super::import_fidelity::stream("/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group << /S /Transparency /CS /DeviceRGB >>", &mask);
+        let resources = format!("/ExtGState << /G0 << /SMask << /Type /Mask /S /{kind} /G {} 0 R >> >> >>", first_extra(1));
+        let page = PdfPage { resources, ..PdfPage::new(100.0, 50.0, &format!("/G0 gs {content}")) };
+        let back = import(&pdf_with(&[page], &[&form], None)).unwrap();
+        assert_eq!(back.color_mode, want, "{kind}, {content}");
+    }
+}
+
+/// The colors of a luminosity mask that is used inside an alpha mask choose the color mode when the same
+/// form is also the art of a luminosity mask, or when art of the page uses the inner mask, and only then.
+#[test]
+fn a_luminosity_mask_in_an_alpha_mask_chooses_the_color_mode_where_it_is_used_again() {
+    use super::import_fidelity::stream;
+    let luminosity = first_extra(1);
+    let masked = luminosity + 1;
+    // The reader gives the CMYK colors of a luminosity mask as grays when the group of its form is in CMYK.
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group << /S /Transparency /CS /DeviceRGB >>";
+    let state = |name: &str, kind: &str, form: usize| format!("/{name} << /SMask << /Type /Mask /S /{kind} /G {form} 0 R >> >>");
+    let inner = state("G1", "Luminosity", luminosity);
+    let gray = "0.5 g 0 0 100 50 re f";
+    let cmyk_art = stream(form, "0 1 0 0 k 0 0 100 50 re f");
+    let masked_art = stream(&format!("{form} /Resources << /ExtGState << {inner} >> >>"), &format!("/G1 gs {gray}"));
+    let (outer, second) = (state("G0", "Alpha", masked), state("G2", "Luminosity", masked));
+    // The form draws with `G1` at the same depth in both masks, so that mask has one cache key in them.
+    for (again, want) in [("", ColorMode::Rgb), ("/G2 gs", ColorMode::Cmyk), ("/G1 gs", ColorMode::Cmyk)] {
+        let resources = format!("/ExtGState << {outer} {inner} {second} >>");
+        let page = PdfPage { resources, ..PdfPage::new(100.0, 50.0, &format!("q /G0 gs {gray} Q {again} {gray}")) };
+        let back = import(&pdf_with(&[page], &[&cmyk_art, &masked_art], None)).unwrap();
+        assert_eq!(back.color_mode, want, "then drawn with {again:?}");
+    }
+}
+
+/// A tiling pattern first used in a luminosity mask inside an alpha mask contributes its colors when it
+/// fills art on the page, directly or in the cell of another pattern. Each fill counts there, as it does
+/// without the mask.
+#[test]
+fn a_tiling_pattern_in_a_nested_mask_chooses_the_color_mode_where_it_paints_again() {
+    use super::import_fidelity::stream;
+    let luminosity = first_extra(1);
+    let (alpha, cell) = (luminosity + 1, luminosity + 2);
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group << /S /Transparency /CS /DeviceCMYK >>";
+    let inner = format!("/Pattern << /P0 {cell} 0 R >>");
+    let patterns = format!("/Pattern << /P0 {cell} 0 R /P1 {} 0 R >>", cell + 1);
+    let gray = "0.5 g 0 0 100 50 re f";
+    let strips = |count: usize| (0..count).map(|i| format!("{} 0 2 50 re f ", i * 3)).collect::<String>();
+    // After the repeated fills the importer reuses the cells in the mask without reading them again.
+    let fills = strips(20);
+    let luminosity_art = stream(&format!("{form} /Resources << {patterns} >>"), &format!("/Pattern cs /P0 scn {fills} /Pattern cs /P1 scn {fills}"));
+    let alpha_art = stream(
+        &format!("{form} /Resources << /ExtGState << /G1 << /SMask << /Type /Mask /S /Luminosity /G {luminosity} 0 R >> >> >> >>"),
+        &format!("/G1 gs {gray}"),
+    );
+    let cell_art = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>",
+        "0 1 0 0 k 0 0 5 5 re f",
+    );
+    let outer_cell_art = stream(
+        &format!("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 20 20] /XStep 20 /YStep 20 /Resources << {inner} >>"),
+        "/Pattern cs /P0 scn 0 0 15 15 re f",
+    );
+    for (pattern, count, rgb, want) in [
+        ("P0", 0, 0, ColorMode::Rgb),
+        ("P0", 1, 0, ColorMode::Cmyk),
+        ("P1", 1, 0, ColorMode::Cmyk),
+        ("P0", 12, 6, ColorMode::Cmyk),
+        ("P1", 12, 6, ColorMode::Cmyk),
+        ("P0", 12, 24, ColorMode::Rgb),
+        ("P1", 12, 24, ColorMode::Rgb),
+    ] {
+        for masked in [false, true] {
+            let resources = format!("{patterns} /ExtGState << /G0 << /SMask << /Type /Mask /S /Alpha /G {alpha} 0 R >> >> >>");
+            let first = if masked { format!("q /G0 gs {gray} Q") } else { String::new() };
+            let content = format!("{first} /Pattern cs /{pattern} scn {} 1 0 0 rg {}", strips(count), strips(rgb));
+            let page = PdfPage { resources, ..PdfPage::new(100.0, 50.0, &content) };
+            let back = import(&pdf_with(&[page], &[&luminosity_art, &alpha_art, &cell_art, &outer_cell_art], None)).unwrap();
+            assert_eq!(back.color_mode, want, "{count} fills with {pattern} and {rgb} RGB fills, masked art first: {masked}");
+            if masked {
+                assert_eq!(back.patterns.len(), 2, "{count} fills with {pattern}: the page and the mask share the swatches");
+            }
+        }
+    }
+}
+
+/// A function-based shading that paints in an alpha mask and then on the page chooses the color mode as
+/// one that paints on the page alone does.
+#[test]
+fn a_shading_in_an_alpha_mask_chooses_the_color_mode_where_it_paints_again() {
+    use super::import_fidelity::{SHADINGS, stream};
+    let _held = SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let f = first_extra(1);
+    let (form, function) = (f, f + 1);
+    let pattern = format!(
+        "<< /PatternType 2 /Shading << /ShadingType 1 /ColorSpace /DeviceCMYK /Domain [-1 1 -1 1] /Matrix [50 0 0 50 50 50] /Function {function} 0 R >> >>"
+    );
+    let patterns = format!("/Pattern << /P0 {} 0 R >>", f + 2);
+    let paint = "/Pattern cs /P0 scn 0 0 100 100 re f";
+    let mask = stream(
+        &format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >> /Resources << {patterns} >>"),
+        paint,
+    );
+    let angle = stream("/FunctionType 4 /Domain [-1 1 -1 1] /Range [0 1 0 1 0 1 0 1]", "{ exch atan 360 div 0 0 0 }");
+    for (masked, again, want) in [(false, true, ColorMode::Cmyk), (true, true, ColorMode::Cmyk), (true, false, ColorMode::Rgb)] {
+        let resources = format!("{patterns} /ExtGState << /G0 << /SMask << /Type /Mask /S /Alpha /G {form} 0 R >> >> >>");
+        let gray = if masked { "q /G0 gs 0.5 g 0 0 100 100 re f Q " } else { "" };
+        let content = format!("{gray}{}", if again { paint } else { "" });
+        let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, &content) };
+        let back = import(&pdf_with(&[page], &[&mask, &angle, &pattern], None)).unwrap();
+        assert_eq!(back.color_mode, want, "in the mask: {masked}, on the page: {again}");
+    }
+}
+
 #[test]
 fn a_spot_ink_mixed_with_a_process_plate_keeps_its_swatch() {
     // Gold and Cyan → CMYK (cyan, 0, gold, 0): a fill, then an axial shading of Gold 0 to 1 over
@@ -715,9 +861,9 @@ fn a_function_based_shading_with_inks_changing_across_its_color_axis_warns() {
 fn a_conic_function_based_shading_warns_when_ink_tints_change_along_a_ray() {
     let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let entries = format!("/ShadingType 1 /Domain [-1 1 -1 1] /Matrix [50 0 0 50 50 50] /Function {} 0 R", first_extra(1) + 1);
-    // Berry is invisible and paints only outside the circle where the stops are read.
+    // Berry is invisible and paints only farther from the center than the stops are read.
     let tint = "{ pop 0 0 0 }";
-    let changing = "{ 2 copy exch atan 360 div 3 1 roll dup mul exch dup mul add 0.1 gt { 1 } { 0 } ifelse }";
+    let changing = "{ 2 copy exch atan 360 div 3 1 roll dup mul exch dup mul add 0.2 gt { 1 } { 0 } ifelse }";
     let following = "{ exch atan 360 div dup 0.5 lt { 0 } { pop 0 1 } ifelse }";
     for (program, lost) in [(changing, true), (following, false)] {
         let r = harbor_berry_by_function(&entries, program, tint);

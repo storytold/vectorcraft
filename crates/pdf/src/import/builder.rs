@@ -16,8 +16,8 @@ use super::overlap::{MAX_OVERLAP_WORK, outlines_cover_later_glyphs, paint_over_e
 use super::pattern_readings::CellArt;
 use super::reshaped;
 use super::state::{
-    Builder, Cover, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, MaskCopy, MixedClip, OfText, Painted, Saved, Shows, TextElement,
-    WholeClip, bounds, gray_png, grouped, may_overlap, mean_scale, opacity_in_range, stroke_layer, touches, type_stroke,
+    Builder, Cover, Frame, FrameKind, FunctionRead, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, MaskCopy, MixedClip, OfText, Painted, Saved, Shows,
+    TextElement, WholeClip, bounds, gray_png, grouped, may_overlap, mean_scale, opacity_in_range, stroke_layer, touches, type_stroke,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, BottomCover, CacheKey, CellBlends, Color, Colors, Families, FillLayer,
@@ -188,6 +188,7 @@ impl<'p> Builder<'p> {
             gray_masks: HashSet::new(),
             mask_copies: HashMap::new(),
             masks: HashMap::new(),
+            mask_transfers: HashMap::new(),
             mapped_images: Default::default(),
             transfers_left: crate::import_transfer::MAX_READS,
             patterns: vec![],
@@ -195,6 +196,7 @@ impl<'p> Builder<'p> {
             cell_blends: HashMap::new(),
             opaque_cells: HashSet::new(),
             function_paints: HashMap::new(),
+            in_alpha_mask: false,
             function_budget: FunctionBudget::new(),
             objects_left: max_objects(),
             objects_apart: 0,
@@ -3859,18 +3861,24 @@ impl<'p> Builder<'p> {
 
     /// What soft mask `m` does (read once per mask and placement).
     pub(super) fn soft_mask(&mut self, m: &SoftMask<'_>) -> Arc<MaskSpec> {
-        let key = m.cache_key();
-        if let Some((s, size)) = self.masks.get(&key)
-            && size.fits(&self.art_size)
-        {
+        let alpha = m.mask_type() == MaskType::Alpha;
+        // The colors of an alpha mask count nowhere.
+        let uncounted = self.in_alpha_mask && !alpha;
+        let id = m.cache_key();
+        let read = [false, uncounted].map(|uncounted| self.masks.get(&(id, uncounted)));
+        let known = read.into_iter().flatten().find(|(_, size)| size.fits(&self.art_size));
+        if let Some((s, size)) = known {
             self.art_size.add(size, Affine::IDENTITY);
             return s.clone();
         }
         let page = self.page;
-        let alpha = m.mask_type() == MaskType::Alpha;
         let mut transfer: Option<Transfer> = None;
         let inverted = m.transfer_function().is_some_and(|tf| {
-            let read = Transfer::read(&mut self.transfers_left, |values| tf.apply_to(values));
+            let read = self.mask_transfers.get(&id).cloned();
+            let read = read.unwrap_or_else(|| Transfer::read(&mut self.transfers_left, |values| tf.apply_to(values)));
+            if uncounted {
+                self.mask_transfers.insert(id, read.clone());
+            }
             let inverts = read.inverts();
             transfer = Some(read);
             inverts
@@ -3879,14 +3887,24 @@ impl<'p> Builder<'p> {
         let saved = (std::mem::replace(&mut self.white_images, alpha), std::mem::replace(&mut self.keeps_cells, recolored));
         let mut around = None;
         let scope = (!alpha).then(|| crate::import_scan::ImageScope::Mask(m.id()));
+        let in_alpha_mask = self.in_alpha_mask;
+        let mut counts = self.colors.counts();
         let art = self.nested(page, BlendMode::Normal, scope, |b| {
             // The lines drawn before the mask, finished or kept aside by now, are none of its art.
             let size = b.art_size.unread();
             around = Some(std::mem::replace(&mut b.art_size, size));
+            counts = b.colors.counts();
+            b.in_alpha_mask |= alpha;
             m.interpret(b);
         });
         let size = self.leave_size(around, Affine::IDENTITY);
         (self.white_images, self.keeps_cells) = saved;
+        self.in_alpha_mask = in_alpha_mask;
+        // Only the opacity of the art of an alpha mask shows (ISO 32000-1, 11.5.2): its colors do not
+        // choose the document's color mode.
+        if alpha {
+            self.colors.restore_counts(counts);
+        }
         let spec = match art {
             Some(mut art) => {
                 // A cover the file blends is art, not the Clip option: what is above may blend with it.
@@ -3928,7 +3946,7 @@ impl<'p> Builder<'p> {
             None => spec,
         });
         self.note_gray(&spec);
-        self.masks.insert(key, (spec.clone(), size));
+        self.masks.insert((id, uncounted), (spec.clone(), size));
         spec
     }
 
@@ -3977,8 +3995,13 @@ impl<'p> Builder<'p> {
     /// used and within the import's budget of function evaluations; `None` for other shadings.
     fn function_shading(&mut self, sp: &craft::pdf::interpret::pattern::ShadingPattern, inks: Option<&[String]>) -> Option<Paint> {
         let key = (sp.cache_key(), inks.map(<[String]>::to_vec));
-        if let Some(paint) = self.function_paints.get(&key) {
-            return Some(paint.clone());
+        let counts = self.colors.counts();
+        if let Some(read) = self.function_paints.get_mut(&key) {
+            if !self.in_alpha_mask {
+                let (cmyk, rgb) = std::mem::take(&mut read.uncounted);
+                self.colors.restore_counts((counts.0.saturating_add(cmyk), counts.1.saturating_add(rgb)));
+            }
+            return Some(read.paint.clone());
         }
         let paint = match function_paint(sp, &mut self.colors, inks, &self.function_budget)? {
             FunctionPaint::Gradient(g) => Paint::Gradient(g),
@@ -3993,7 +4016,13 @@ impl<'p> Builder<'p> {
                 Paint::solid(Color::rgb(0.5, 0.5, 0.5))
             }
         };
-        self.function_paints.insert(key, paint.clone());
+        let uncounted = if self.in_alpha_mask {
+            let (cmyk, rgb) = self.colors.counts();
+            (cmyk.saturating_sub(counts.0), rgb.saturating_sub(counts.1))
+        } else {
+            (0, 0)
+        };
+        self.function_paints.insert(key, FunctionRead { paint: paint.clone(), uncounted });
         Some(paint)
     }
 
@@ -4004,11 +4033,14 @@ impl<'p> Builder<'p> {
         // Inside an alpha mask only what the cell paints counts: a white swatch of its own, as uses
         // outside the mask keep the colours.
         let white = self.white_images;
-        let key = (t.cache_key(), stroke, white);
+        let id = t.cache_key();
+        let key = (id, stroke, white, self.in_alpha_mask);
         let tile = Rect::from_origin_size(t.bbox.origin(), (t.x_step.abs().max(1e-3) as f64, t.y_step.abs().max(1e-3) as f64));
         let xf = t.matrix * Affine::translate(tile.origin().to_vec2());
         let size = self.art_size.of_cell(t.matrix);
-        if let Some((made, nearest)) = self.pattern_keys.get(&key).and_then(|readings| readings.known(&size, lifts, t.is_coloured())) {
+        let readings = [false, self.in_alpha_mask].map(|uncounted| self.pattern_keys.get(&(id, stroke, white, uncounted)));
+        let known = readings.into_iter().flatten().filter_map(|r| r.known(&size, lifts, t.is_coloured())).min_by_key(|(_, nearest)| *nearest);
+        if let Some((made, nearest)) = known {
             self.art_size.add(&made.size, t.matrix);
             let paint = (Paint::Pattern { pattern: made.name.clone(), xf }, made.art.object_blend());
             self.warn_nearest_size(nearest);
@@ -4019,7 +4051,7 @@ impl<'p> Builder<'p> {
         let keeps_cells = self.keeps_cells;
         self.keeps_cells &= white;
         let mut around = None;
-        let scope = crate::import_scan::ImageScope::Pattern(t.cache_key());
+        let scope = crate::import_scan::ImageScope::Pattern(id);
         let seen = std::mem::replace(&mut self.seen, t.bbox);
         let art = self.nested(Rect::ZERO, BlendMode::Normal, Some(scope), |b| {
             // What was drawn before the pattern is finished by now, for its own size, or kept aside
@@ -4039,6 +4071,12 @@ impl<'p> Builder<'p> {
         let object = cell.object_blend();
         if let Some(made) = self.pattern_keys.entry(key).or_default().again(&cell, &size) {
             return Some((Paint::Pattern { pattern: made.name.clone(), xf }, object));
+        }
+        // Art inside an alpha mask and art outside it share a swatch.
+        let other = (id, stroke, white, !self.in_alpha_mask);
+        if let Some(name) = self.pattern_keys.get(&other).and_then(|r| r.made_for(&cell, &size)).map(|made| made.name.clone()) {
+            self.pattern_keys.entry(key).or_default().add(cell, name.clone(), size);
+            return Some((Paint::Pattern { pattern: name, xf }, object));
         }
         if cell.is_lifted() {
             unblend_cell(&mut art);
