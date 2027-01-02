@@ -3034,6 +3034,20 @@ impl Session {
         }
     }
 
+    /// The paint that waits for the recent colors, and whether the current step of a batch applied it, for
+    /// [`Session::put_back_waiting_paint`].
+    pub(crate) fn waiting_paint(&self) -> (Option<crate::Paint>, bool) {
+        (self.pending_paint.clone(), self.batch_stash.as_ref().is_some_and(|stash| stash.painted))
+    }
+
+    /// Puts back what [`Session::waiting_paint`] gave, after commands whose paints are not remembered.
+    pub(crate) fn put_back_waiting_paint(&mut self, (paint, painted): (Option<crate::Paint>, bool)) {
+        self.pending_paint = paint;
+        if let Some(stash) = &mut self.batch_stash {
+            stash.painted = painted;
+        }
+    }
+
     fn restore_preview_appearance_item(&mut self) {
         let changed = self.active_mut().and_then(|st| st.interaction.as_mut()).and_then(|it| it.active_appearance_item.take());
         if let Some(changed) = changed

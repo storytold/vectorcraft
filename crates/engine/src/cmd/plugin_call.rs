@@ -605,7 +605,7 @@ pub(crate) fn event_call(s: &mut Session, run: &Calls, event: &str, id: &str, ar
 /// A document `f` changed is given a newer revision, so it redraws.
 fn read_only<R>(s: &mut Session, f: impl FnOnce(&mut Session) -> R) -> (R, bool) {
     let saved = Saved::of(s);
-    let pending_paint = s.pending_paint.clone();
+    let waiting = s.waiting_paint();
     let start = s.docs.clone();
     let active = s.active;
     // A panic in `f` still puts everything back before it carries on.
@@ -629,7 +629,7 @@ fn read_only<R>(s: &mut Session, f: impl FnOnce(&mut Session) -> R) -> (R, bool)
     }
     s.active = active;
     saved.restore(s);
-    s.pending_paint = pending_paint;
+    s.put_back_waiting_paint(waiting);
     if changed {
         s.sync_front_profiles();
     }
