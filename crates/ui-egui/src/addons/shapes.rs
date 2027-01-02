@@ -399,10 +399,11 @@ fn shape_number_edits(
         };
         // A return to the starting value that restores nothing leaves the options to the change that was made outside the
         // field: what the preview of that value writes to them is put back.
-        let writes = restore.is_some() || (!returns && matches!(event, EditEvent::Update { value: Some(_), .. }));
+        let previews = matches!(event, EditEvent::Update { value: Some(_), .. });
+        let writes = restore.is_some() || (previews && !returns);
         let options = match restore {
             Some(snapshot) => Some(snapshot.opening),
-            None => (returns && !settled).then(|| options_at(&app.session.tool_options(), keys)),
+            None => (previews && returns && !settled).then(|| options_at(&app.session.tool_options(), keys)),
         };
         let gesture = held.as_ref().filter(|snapshot| event.id() == Some(snapshot.id));
         if !matches!(event, EditEvent::Cancel { .. }) {
