@@ -77,8 +77,8 @@ pub(crate) use context::shown_labels;
 #[cfg(test)]
 use entries::flatten;
 pub use entries::{
-    InsertableItem, MenuEntry, app_step_label, context_entries, insertable, insertable_items, menu_entries, plays_from_window_menu, plays_in_app,
-    shown_label,
+    InsertableItem, MenuEntry, app_step_label, can_insert, context_entries, insertable, insertable_items, menu_entries, plays_from_window_menu,
+    plays_in_app, shown_label,
 };
 pub use invoke::{click_target, invoke};
 pub(crate) use invoke::{graph_dialog, snapping_options_opener, story_start};
