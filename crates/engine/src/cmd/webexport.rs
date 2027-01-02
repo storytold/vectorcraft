@@ -1758,15 +1758,17 @@ fn each_export_reports_a_cut_brush_stroke_in_a_pattern_tile_once() {
     assert_eq!(reports, [("svg", [1, 1]), ("pdf", [1, 1]), ("eps", [1, 1]), ("png", [1, 1])]);
 }
 
-/// Collect warnings for missing images, Rasterize resolution, and stroke lobes. The caller adds those for contour
+/// Collect warnings for missing images, Rasterize resolution, nested placed documents, and stroke lobes. The caller adds those for contour
 /// gradients, halftone strokes and brush strokes cut at their limit, which depend on the slices it writes.
 fn render_with_warnings<T>(render: impl FnOnce() -> std::result::Result<T, String>) -> std::result::Result<(T, Vec<&'static str>), String> {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let refused_placements = vectorcraft_render::refused_placed_expansions();
     let (result, fallback) = with_lobe_fallback(render);
     let warnings = super::rasterfx::undecoded_warning(failed)
         .into_iter()
         .chain(super::rasterfx::rasterize_band_warning(band_fallbacks))
+        .chain(super::rasterfx::nested_placement_warning(refused_placements))
         .chain(fallback.then_some(STROKE_OUTLINE_LOBES))
         .collect();
     Ok((result?, warnings))

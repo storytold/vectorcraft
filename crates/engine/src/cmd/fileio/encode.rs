@@ -2268,9 +2268,10 @@ fn with_drawing_notes(doc: &Document, f: &Format, base: LinkBase<'_>, encode: im
     let cut_before = vectorcraft_brush::strokes_cut();
     let ((encoded, fallback), opened_clips) = crate::cmd::rasterfx::with_opened_clip_warning(|| with_lobe_fallback(encode));
     let mut enc = encoded?;
-    let refused = vectorcraft_render::refused_placed_expansions().wrapping_sub(refused_placements);
-    if refused != 0 {
-        crate::cmd::place::document::warn_placed_preview_limit(usize::try_from(refused).unwrap_or(usize::MAX), &mut enc.warnings);
+    if let Some(w) = crate::cmd::rasterfx::nested_placement_warning(refused_placements)
+        && !enc.warnings.iter().any(|note| note == w)
+    {
+        enc.warnings.push(w.into());
     }
     // Baking, flattening and drawing stop early when cancelled and leave a truncated result.
     vectorcraft_doc::cancel::check()?;

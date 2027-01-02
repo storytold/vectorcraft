@@ -4914,6 +4914,7 @@ fn expand_appearance_of(
     let failed = vectorcraft_render::decode_failures();
     let uncut_before = uncut_strokes();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let refused_placements = vectorcraft_render::refused_placed_expansions();
     let contours = rasterfx::contour_counts();
     let colorized_ok = super::paint::check_colorized(&s.doc()?.doc).is_ok();
     let held = held_by_faces(&s.doc()?.doc, &roots);
@@ -4991,6 +4992,7 @@ fn expand_appearance_of(
     let warnings: Vec<&str> = rasterfx::undecoded_warning(failed)
         .into_iter()
         .chain(rasterfx::rasterize_band_warning(band_fallbacks))
+        .chain(rasterfx::nested_placement_warning(refused_placements))
         .chain(rasterfx::contour_warnings(contours))
         .chain(rasterfx::uncut_strokes_warning(uncut_before))
         .chain((raster.left > 0).then_some(RASTER_EFFECTS_LEFT))

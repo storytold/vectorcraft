@@ -2955,7 +2955,7 @@ fn flattening_regression_host_tiles_prepare_linked_pages_before_export_probe() {
 }
 
 #[test]
-fn exporting_more_than_a_frames_nested_placements_reports_the_preview_limit() {
+fn rendering_more_than_a_frames_nested_placements_reports_the_drawing_limit() {
     use std::sync::Arc;
 
     let dir = Folder::new("nested-placement-export-limit");
@@ -2976,6 +2976,12 @@ fn exporting_more_than_a_frames_nested_placements_reports_the_preview_limit() {
     save(&mut nested, &card);
     let mut host = session();
     let id = place(&mut host, &card);
+    let warning = crate::cmd::rasterfx::NESTED_PLACEMENT_LIMIT;
+    let before = vectorcraft_render::refused_placed_expansions();
+    let control = host.execute("document.export", &json!({"format": "png"})).unwrap();
+    assert_eq!(vectorcraft_render::refused_placed_expansions(), before, "one card fits the drawing limit");
+    assert!(!control["warnings"].to_string().contains(warning));
+    let mut ids = vec![id.0];
     {
         let d = Arc::make_mut(&mut host.doc_mut().unwrap().doc);
         let placement = d.node(id).unwrap().clone();
@@ -2983,12 +2989,27 @@ fn exporting_more_than_a_frames_nested_placements_reports_the_preview_limit() {
         for i in 1..410 {
             let mut copy = placement.clone();
             copy.id = d.alloc_id();
+            ids.push(copy.id.0);
             d.insert(Some(d.layers[0].id), i, copy).unwrap();
         }
     }
-    let before = vectorcraft_render::refused_placed_expansions();
-    let result = host.execute("document.export", &json!({"format": "png"})).unwrap();
-    assert!(vectorcraft_render::refused_placed_expansions() > before, "the drawing limit was reached");
-    assert!(!result["dataBase64"].as_str().unwrap().is_empty());
-    assert!(result["warnings"].to_string().contains("source search reached its read limit"), "{result:?}");
+    // Rasterize changes the document, so exercise its image-making command last.
+    let cases = [
+        ("document.export", json!({"format": "png"}), "warnings"),
+        ("document.exportForWeb.preview", json!({"format": "png24", "image": true}), "warnings"),
+        ("file.print", json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true, "bitmapResolution": 72}}}), "warnings"),
+        ("object.rasterize", json!({"ids": ids, "ppi": 72}), "warningDetails"),
+    ];
+    for (command, params, field) in cases {
+        let before = vectorcraft_render::refused_placed_expansions();
+        let result = host.execute(command, &params).unwrap();
+        assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "{command} reached the drawing limit");
+        let count = result[field].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+        assert_eq!(count, 1, "{command}: the drawing warning is distinct from read limits: {}", result[field]);
+        if command == "object.rasterize" {
+            assert!(result["id"].as_u64().is_some(), "Rasterize produced its image");
+        } else {
+            assert!(!result["dataBase64"].as_str().unwrap().is_empty(), "{command} produced output");
+        }
+    }
 }

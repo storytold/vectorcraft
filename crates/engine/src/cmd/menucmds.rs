@@ -948,11 +948,12 @@ fn render_pixels(
 
 /// The warnings from drawing a raster image. `strokes` holds the counts of white strokes left in
 /// halftone dots and brush pieces refused at the stroke limit before the draw.
-fn raster_warnings(failed: u64, band_fallbacks: u64, contours: (usize, usize), strokes: (u64, u64)) -> Vec<&'static str> {
+fn raster_warnings(failed: u64, band_fallbacks: u64, refused_placements: u64, contours: (usize, usize), strokes: (u64, u64)) -> Vec<&'static str> {
     let (uncut_before, cut_before) = strokes;
     super::rasterfx::undecoded_warning(failed)
         .into_iter()
         .chain(super::rasterfx::rasterize_band_warning(band_fallbacks))
+        .chain(super::rasterfx::nested_placement_warning(refused_placements))
         .chain(super::rasterfx::contour_warnings(contours))
         .chain(super::rasterfx::uncut_strokes_warning(uncut_before))
         .chain(super::rasterfx::cut_brush_warning(cut_before))
@@ -970,11 +971,12 @@ fn render_png(
 ) -> Result<(Vec<u8>, u32, u32, Vec<&'static str>)> {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let refused_placements = vectorcraft_render::refused_placed_expansions();
     let contours = super::rasterfx::contour_counts();
     let strokes = (vectorcraft_render::addons::halftone::uncut_strokes(), vectorcraft_brush::strokes_cut());
     let img = render_pixels(doc, region, scale, opts, color)?;
     super::rasterfx::refuse_without_inks(failed)?;
-    let warnings = raster_warnings(failed, band_fallbacks, contours, strokes);
+    let warnings = raster_warnings(failed, band_fallbacks, refused_placements, contours, strokes);
     Ok((img.to_png().map_err(EngineError::Other)?, img.width, img.height, warnings))
 }
 
@@ -1248,6 +1250,7 @@ fn rasterize_art_showing(
     let opts = vectorcraft_render::RenderOptions { fine_images, overprint_preview: overprints, ..raster.render_options(RasterFormat::Png) };
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let refused_placements = vectorcraft_render::refused_placed_expansions();
     let contours = super::rasterfx::contour_counts();
     let strokes = (vectorcraft_render::addons::halftone::uncut_strokes(), vectorcraft_brush::strokes_cut());
     // Object › Rasterize drops an image that lacks an effect ([`rasterize_whole_art`]), so it is not
@@ -1271,7 +1274,7 @@ fn rasterize_art_showing(
             (vectorcraft_doc::ImageBlob::new(mime, bytes), None)
         }
     };
-    let mut warnings = raster_warnings(failed, band_fallbacks, contours, strokes);
+    let mut warnings = raster_warnings(failed, band_fallbacks, refused_placements, contours, strokes);
     warnings.extend(uncut);
     let xf = Affine::translate(region.origin().to_vec2()) * Affine::scale(1.0 / scale);
     Ok(Rasterized { blob, alpha, width: img.width, height: img.height, xf, clip, warnings })

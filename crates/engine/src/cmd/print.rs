@@ -517,9 +517,9 @@ pub fn document_inks(s: &Session, p: &Value, cache: &mut PreviewArtCache) -> Res
 
 fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -> Result<PreviewArtwork> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
-    let (result, notes) = with_stroke_notes(|| preview_job(s, p, cache));
+    let (result, notes) = with_draw_notes(|| preview_job(s, p, cache));
     let (mut preview, art) = result?;
-    add_stroke_notes(&mut preview, notes);
+    add_draw_notes(&mut preview, notes);
     Ok((preview, art))
 }
 
@@ -866,31 +866,39 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(crate) fn print_with_art(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Result<Value> {
-    with_print_stroke_warnings(|| super::fileio::over_own_file_at(s, p, |s| print_job(s, p, preview)))
+    with_print_drawing_warnings(|| super::fileio::over_own_file_at(s, p, |s| print_job(s, p, preview)))
 }
 
-/// The warnings about strokes that a print job drew another way or in part.
-type StrokeNotes = [Option<&'static str>; 2];
+/// The drawing warnings carried out of a print job or preview.
+type DrawNotes = [Option<&'static str>; 3];
 
 /// What `run` returns, with [`STROKE_OUTLINE_LOBES`] when an outline kept its inner lobes and
-/// [`vectorcraft_brush::STROKE_CUT`] when a brush stroke was cut at its limit.
-fn with_stroke_notes<R>(run: impl FnOnce() -> R) -> (R, StrokeNotes) {
+/// [`vectorcraft_brush::STROKE_CUT`] when a brush stroke was cut at its limit, and the nested-placement drawing limit.
+fn with_draw_notes<R>(run: impl FnOnce() -> R) -> (R, DrawNotes) {
     let cut_before = vectorcraft_brush::strokes_cut();
+    let refused_placements = vectorcraft_render::refused_placed_expansions();
     let (result, fallback) = with_lobe_fallback(run);
-    (result, [fallback.then_some(STROKE_OUTLINE_LOBES), super::rasterfx::cut_brush_warning(cut_before)])
+    (
+        result,
+        [
+            fallback.then_some(STROKE_OUTLINE_LOBES),
+            super::rasterfx::cut_brush_warning(cut_before),
+            super::rasterfx::nested_placement_warning(refused_placements),
+        ],
+    )
 }
 
-/// Report what [`with_stroke_notes`] finds during preparation or writing once, preserving a writer's
+/// Report what [`with_draw_notes`] finds during preparation or writing once, preserving a writer's
 /// existing warning.
-fn with_print_stroke_warnings(run: impl FnOnce() -> Result<Value>) -> Result<Value> {
-    let (result, notes) = with_stroke_notes(run);
+fn with_print_drawing_warnings(run: impl FnOnce() -> Result<Value>) -> Result<Value> {
+    let (result, notes) = with_draw_notes(run);
     let mut result = result?;
-    add_stroke_notes(&mut result, notes);
+    add_draw_notes(&mut result, notes);
     Ok(result)
 }
 
 /// Add to the `warnings` of `result` those of `notes` that it does not have.
-fn add_stroke_notes(result: &mut Value, notes: StrokeNotes) {
+fn add_draw_notes(result: &mut Value, notes: DrawNotes) {
     let Some(warnings) = result.get_mut("warnings").and_then(Value::as_array_mut) else { return };
     for note in notes.into_iter().flatten() {
         if !warnings.iter().any(|w| w.as_str() == Some(note)) {
@@ -999,9 +1007,9 @@ impl PrintTask {
         let source = request.source.clone();
         let _lent = FontDb::global().lend_document_composite_fonts(&source.composite_fonts);
         let run = || RetainedProfile::with_lookups(profiles, || cms::with_active(cms, || compose(request)));
-        let (composed, notes) = with_trim_inner_lobes(trim_inner_lobes, || with_stroke_notes(run));
+        let (composed, notes) = with_trim_inner_lobes(trim_inner_lobes, || with_draw_notes(run));
         let mut composed = composed?;
-        add_stroke_notes(&mut composed.reply, notes);
+        add_draw_notes(&mut composed.reply, notes);
         Ok(composed)
     }
 }
@@ -1542,7 +1550,7 @@ fn print_reports_a_lobe_fallback_during_preparation() {
 
     with_trim_inner_lobes(true, || {
         for writer_fallback in [false, true] {
-            let reply = with_print_stroke_warnings(|| {
+            let reply = with_print_drawing_warnings(|| {
                 note_lobe_fallback();
                 let (_, fallback) = with_lobe_fallback(|| {
                     if writer_fallback {
@@ -1565,13 +1573,13 @@ fn print_reports_a_cut_brush_stroke() {
     use vectorcraft_brush::{STROKE_CUT, restore_strokes_cut, strokes_cut};
 
     for given in [json!([]), json!([STROKE_CUT])] {
-        let reply = with_print_stroke_warnings(|| {
+        let reply = with_print_drawing_warnings(|| {
             restore_strokes_cut(strokes_cut() + 1);
             Ok(json!({ "warnings": given }))
         })
         .unwrap();
         assert_eq!(reply["warnings"], json!([STROKE_CUT]));
     }
-    let whole = with_print_stroke_warnings(|| Ok(json!({ "warnings": [] }))).unwrap();
+    let whole = with_print_drawing_warnings(|| Ok(json!({ "warnings": [] }))).unwrap();
     assert_eq!(whole["warnings"], json!([]));
 }
