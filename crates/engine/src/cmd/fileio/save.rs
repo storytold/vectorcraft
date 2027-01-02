@@ -262,14 +262,18 @@ pub fn save_format(format: Option<&str>, path: Option<&str>) -> std::result::Res
 
 /// `path` for a template in format `f`: kept when its extension names `f`, with the extension
 /// replaced when it names another format (`card.png` → `card.vctemplate`), else with `f`'s
-/// extension added (`card`, `card v1.2`).
-fn template_path(path: &str, f: &Format) -> String {
+/// extension added (`card`, `card v1.2`). An error when a folder is at a path whose extension would be replaced.
+fn template_path(path: &str, f: &Format) -> Result<String> {
     let ext = f.extensions[0];
-    match format_for_name(path) {
+    Ok(match format_for_name(path) {
         Some(g) if g.id == f.id => path.to_string(),
-        Some(_) => std::path::Path::new(path).with_extension(ext).to_string_lossy().into_owned(),
+        Some(_) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            super::refuse_folder(path)?;
+            std::path::Path::new(path).with_extension(ext).to_string_lossy().into_owned()
+        }
         None => format!("{path}.{ext}"),
-    }
+    })
 }
 
 /// [`save_format_of`] for command `cmd`.
@@ -308,7 +312,7 @@ fn read_save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
         (_, None, Some(f)) => checked(cmd, f.id)?,
         (_, None, None) => checked(cmd, st.format)?,
     };
-    let path = if mode == SaveMode::Template { path.map(|p| template_path(&p, format)) } else { path };
+    let path = if mode == SaveMode::Template { path.map(|p| template_path(&p, format)).transpose()? } else { path };
     if let Some((key, top, inner)) = disagreeing_option(p, is_svg(format)).map_err(|e| bad(cmd, e))? {
         return Err(bad(cmd, format!("`{key}: {top}` and `options.{key}: {inner}` disagree: give the option once")));
     }

@@ -1251,12 +1251,12 @@ pub(crate) fn refuse_folder_path(path: &str) -> Result<()> {
 
 /// An error when `path` is written as the path of a folder or a folder is there: for a writer that names its
 /// files after `path`, and for one outside the engine's commands. [`refuse_read_only`] asks the same about the
-/// file of a path that is written itself.
+/// file of a path that is written itself. A path that [`may_write`] refuses is not looked at: the caller asks
+/// about each file that it writes.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn refuse_folder(path: &str) -> Result<()> {
     refuse_folder_path(path)?;
-    may_write(path)?;
-    if std::path::Path::new(path).is_dir() { Err(EngineError::Other(format!("{path}: {NAMES_A_FOLDER}"))) } else { Ok(()) }
+    if may_write(path).is_ok() && std::path::Path::new(path).is_dir() { Err(EngineError::Other(format!("{path}: {NAMES_A_FOLDER}"))) } else { Ok(()) }
 }
 
 /// An [`EngineError::ReadOnlyLocation`] when the file at `path` is read-only, and an error when `path` is the path

@@ -35,6 +35,8 @@ pub(super) fn note(bytes: &[u8]) -> Option<&'static str> {
 /// ends before that part starts. The chunks are those of
 /// <https://developers.google.com/speed/webp/docs/riff_container>.
 fn webp_ends_early(b: &[u8]) -> Option<bool> {
+    let size = usize::try_from(u32::from_le_bytes(*b.get(4..)?.first_chunk()?)).ok()?;
+    let b = b.get(..b.len().min(size.saturating_add(8)))?;
     // After `RIFF`, the size of the file and `WEBP`.
     let mut at = 12usize;
     loop {
@@ -138,7 +140,9 @@ mod tests {
         for (before, picture) in [("ICCP", b"VP8 "), ("ALPH", b"VP8 "), ("ICCP", b"VP8L"), ("ANIM", b"ANMF")] {
             let head = [b"RIFF\0\0\0\0WEBP".to_vec(), chunk(b"VP8X", &[0; 10]), chunk(before.as_bytes().try_into().unwrap(), &[7; 5])].concat();
             // The data of the picture has an odd length, and the byte after it is not a part of the picture.
-            let file = [head.clone(), chunk(picture, &[9; 21]), chunk(picture, &[9; 21]), chunk(b"EXIF", &[1; 9])].concat();
+            let mut file = [head.clone(), chunk(picture, &[9; 21]), chunk(picture, &[9; 21]), chunk(b"EXIF", &[1; 9])].concat();
+            let size = u32::try_from(file.len() - 8).unwrap().to_le_bytes();
+            file[4..8].copy_from_slice(&size);
             let end = head.len() + 8 + 21;
             for n in [end, end + 1, end + 12, file.len() - 3, file.len()] {
                 assert_eq!(note(&file[..n]), None, "{before} {n} bytes");
@@ -147,9 +151,12 @@ mod tests {
             for n in [end - 1, head.len() + 8, head.len() + 6, head.len() + 2, head.len(), head.len() - 1, 20, 12] {
                 assert_eq!(note(&file[..n]), Some(WEBP), "{before} {n} bytes");
             }
+            let cut_size = u32::try_from(end - 1 - 8).unwrap().to_le_bytes();
+            file[4..8].copy_from_slice(&cut_size);
+            assert_eq!(note(&file), Some(WEBP), "{before}");
         }
-        // A size that goes past every file.
-        let huge = [&b"RIFF\0\0\0\0WEBPICCP"[..], &[0xff; 4], &[0; 40]].concat();
+        // The ICCP chunk declares more bytes than the container holds.
+        let huge = [&b"RIFF"[..], &52u32.to_le_bytes(), b"WEBPICCP", &[0xff; 4], &[0; 40]].concat();
         assert_eq!(note(&huge), Some(WEBP));
     }
 }

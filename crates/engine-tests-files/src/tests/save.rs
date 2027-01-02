@@ -42,6 +42,7 @@ fn objects(s: &Session) -> usize {
 
 /// A save and an export refuse a path written as a folder, such as `out/`, whether or not the folder is there, and
 /// the path of a folder that is there. The error names the path, and no file is written in the folder or beside it.
+/// A template with a name that has no extension is saved beside a folder of that name.
 #[test]
 fn a_save_and_an_export_refuse_the_path_of_a_folder() {
     let d = vectorcraft_testkit::TempDir::new("folder-as-file");
@@ -52,20 +53,19 @@ fn a_save_and_an_export_refuse_the_path_of_a_folder() {
     let there = path(&d, "there.svg");
     let separator = std::path::MAIN_SEPARATOR;
     let written = [format!("{there}/"), format!("{there}{separator}"), path(&d, "missing/"), path(&d, "missing.svg/"), path(&d, "missing/.")];
-    // Whether the path is the file's whole name. A template's extension is added to it.
     let commands = [
-        ("document.save", json!({}), true),
-        ("file.saveAs", json!({"format": "vectorcraft"}), true),
-        ("file.saveCopy", json!({"format": "svg"}), true),
-        ("document.export", json!({"format": "svg", "artboard": 0}), true),
-        ("document.export", json!({"format": "pdf"}), true),
-        ("document.exportForWeb", json!({"format": "png"}), true),
-        ("file.saveAsTemplate", json!({}), false),
+        ("document.save", json!({})),
+        ("file.saveAs", json!({"format": "vectorcraft"})),
+        ("file.saveCopy", json!({"format": "svg"})),
+        ("document.export", json!({"format": "svg", "artboard": 0})),
+        ("document.export", json!({"format": "pdf"})),
+        ("document.exportForWeb", json!({"format": "png"})),
+        ("file.saveAsTemplate", json!({})),
         // Each file has an artboard's name after the path's.
-        ("document.export", json!({"format": "png", "range": "1-2"}), true),
+        ("document.export", json!({"format": "png", "range": "1-2"})),
     ];
-    for (command, options, whole_name) in &commands {
-        for target in written.iter().chain(whole_name.then_some(&there)) {
+    for (command, options) in &commands {
+        for target in written.iter().chain([&there]) {
             let mut params = options.clone();
             params["path"] = json!(target);
             let error = s.execute(command, &params).unwrap_err().to_string();
@@ -79,6 +79,34 @@ fn a_save_and_an_export_refuse_the_path_of_a_folder() {
     // A file whose name has a dot at the front is no folder.
     s.execute("file.saveCopy", &json!({"path": path(&d, ".svg"), "format": "svg"})).unwrap();
     assert!(d.join(".svg").is_file());
+    std::fs::create_dir(d.join("plain")).unwrap();
+    s.execute("file.saveAsTemplate", &json!({"path": path(&d, "plain")})).unwrap();
+    assert!(d.join("plain.vctemplate").is_file());
+}
+
+/// A confined export can write each artboard beside a base path that links outside the write root.
+#[cfg(unix)]
+#[test]
+fn a_confined_artboard_export_writes_beside_a_link_to_an_outside_file() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let d = vectorcraft_testkit::TempDir::new("artboard-export-link");
+    let inside = d.join("in");
+    let outside = d.join("outside.png");
+    std::fs::create_dir(&inside).unwrap();
+    std::fs::write(&outside, b"old").unwrap();
+    let target = path(&inside, "export.png");
+    std::os::unix::fs::symlink(&outside, &target).unwrap();
+    let roots = AutomationRoots::new(&[inside.as_path()], &[inside.as_path()]).unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    rect(&mut s);
+    let p = json!({"path": target, "format": "png", "range": "1-2"});
+    confine(roots.as_ref(), || s.execute("document.export", &p)).unwrap();
+    let mut names: Vec<_> = std::fs::read_dir(&inside).unwrap().map(|e| e.unwrap().file_name()).collect();
+    names.sort();
+    assert_eq!(names, ["export-Artboard-1.png", "export-Artboard-2.png", "export.png"]);
+    assert_eq!(std::fs::read(outside).unwrap(), b"old");
 }
 
 /// Save As and Save to the file of another open document are refused, however the path is spelled and whether or not that

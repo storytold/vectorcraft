@@ -60,8 +60,12 @@ pub(crate) fn new_files_removable(target: &Path) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true).access_mode(GENERIC_WRITE | DELETE).custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
     let asked = at_free_temp_path(target, name_in_use, |tried| {
+        // A folder at the name gives the same error as a folder that takes no new file.
+        let open = match options.open(tried) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && name_in_use(tried) => return Err(io::ErrorKind::AlreadyExists.into()),
+            result => result?,
+        };
         // The system grants the right to the one that creates the file, so it is asked for again.
-        let open = options.open(tried)?;
         let asked = removable(tried);
         drop(open);
         asked
@@ -511,6 +515,20 @@ mod tests {
         })
         .unwrap();
         assert_eq!(staged, Some(own));
+    }
+
+    /// A folder at a temporary name is skipped and stays in place.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
+    #[test]
+    fn a_folder_at_a_temporary_name_is_skipped() {
+        let dir = vectorcraft_testkit::TempDir::new("windows-temp-folder");
+        let path = dir.join("doc.vectorcraft");
+        let left = leave_files(&path, "tmp");
+        let folder = &left[0];
+        std::fs::remove_file(folder).unwrap();
+        std::fs::create_dir(folder).unwrap();
+        assert_eq!(new_files_removable(&path).map_err(|e| e.kind()), Ok(()));
+        assert!(folder.is_dir(), "the folder stays");
     }
 
     /// The temporary file has that list, and the document is replaced with it, also when an ended process left
