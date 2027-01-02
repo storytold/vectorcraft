@@ -43,6 +43,20 @@ pub(super) enum Mixing {
     Opaque,
 }
 
+/// The document that is exported and what its file keeps, for the questions that staging asks of each object.
+#[derive(Clone, Copy)]
+pub(super) struct Target<'a> {
+    pub doc: &'a Document,
+    pub which: Which,
+    pub mixing: Mixing,
+}
+
+impl<'a> Target<'a> {
+    pub fn of(doc: &'a Document, report: &FlattenReport) -> Self {
+        Self { doc, which: report.which, mixing: report.mixing }
+    }
+}
+
 pub(super) struct FlattenReport {
     pub which: Which,
     /// What the file keeps of the way that art mixes.

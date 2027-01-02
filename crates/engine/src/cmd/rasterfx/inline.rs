@@ -13,7 +13,7 @@ use vectorcraft_doc::depth::MAX_DEPTH;
 use vectorcraft_doc::{Document, InlinePlacement, Node, NodeKind};
 use vectorcraft_render::effects;
 
-use super::report::{FlattenReport, KeptPlates};
+use super::report::{FlattenReport, KeptPlates, Target};
 use super::{hidden, holds_raster_clip, reserve_stage_images, staged};
 
 /// The symbols that staging has made for inline graphics.
@@ -190,7 +190,7 @@ fn staged_symbol_art(
     placement: InlinePlacement,
     report: &mut FlattenReport,
 ) -> Option<Node> {
-    if holds_raster_clip(source) {
+    if holds_raster_clip(source, Target::of(out, report)) {
         return None;
     }
     // The art becomes that of a symbol.

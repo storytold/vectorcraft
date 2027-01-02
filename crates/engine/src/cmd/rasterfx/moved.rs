@@ -11,7 +11,7 @@ use vectorcraft_doc::symbol_overrides::{scales_art_strokes, stain};
 use vectorcraft_doc::{Document, Node, NodeKind, Symbol};
 use vectorcraft_render::effects;
 
-use super::report::{Definition, FlattenReport};
+use super::report::{Definition, FlattenReport, Target};
 use super::{
     BLENDS_LOST, LostImages, Which, holds_shown_stage, is_container, keep_shown_reductions, keep_written_losses, scoped_for_images,
     staged_before_effects, symbol_roots_shown,
@@ -23,12 +23,13 @@ use crate::cmd::fileio::{HiddenArtwork, shown_art, writes_blend_loss};
 fn keep_recolored_symbols(source: &Document, made: &mut Document, report: &mut FlattenReport) {
     let mounted = source.with_placed_art();
     let art: HashMap<&str, &Arc<Node>> = mounted.symbols.iter().rev().map(|s| (s.name.as_str(), &s.art)).collect();
+    let to = Target::of(&mounted, report);
     let containers: BTreeSet<String> = made
         .symbols
         .iter()
         .filter_map(|s| {
             let live = *art.get(s.name.as_str())?;
-            (!Arc::ptr_eq(live, &s.art) && has_staged_members(live, &s.art)).then(|| s.name.clone())
+            (!Arc::ptr_eq(live, &s.art) && has_staged_members(live, &s.art, to)).then(|| s.name.clone())
         })
         .collect();
     let names = recolored_symbols(&mounted, containers.clone());
@@ -59,10 +60,10 @@ fn keep_recolored_symbols(source: &Document, made: &mut Document, report: &mut F
 }
 
 /// Whether a container keeps the appearance that needs its staged members as paths.
-fn has_staged_members(live: &Node, staged: &Node) -> bool {
+fn has_staged_members(live: &Node, staged: &Node, to: Target) -> bool {
     if let (Some(a), Some(b)) = (&live.extras().mask, &staged.extras().mask)
         && !Arc::ptr_eq(&a.art, &b.art)
-        && has_staged_members(&a.art, &b.art)
+        && has_staged_members(&a.art, &b.art, to)
     {
         return true;
     }
@@ -71,7 +72,7 @@ fn has_staged_members(live: &Node, staged: &Node) -> bool {
         return false;
     }
     let paths = needs_paths(live);
-    before.iter().zip(after).any(|(a, b)| !Arc::ptr_eq(a, b) && ((paths && holds_shown_stage(a)) || has_staged_members(a, b)))
+    before.iter().zip(after).any(|(a, b)| !Arc::ptr_eq(a, b) && ((paths && holds_shown_stage(a, to)) || has_staged_members(a, b, to)))
 }
 
 /// Whether `n` draws with the paths of its members, or of its symbol: a blend, an envelope or an
