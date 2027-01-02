@@ -1701,8 +1701,13 @@ mod tests {
         assert_eq!(shown_id(&app), Some(repeater));
         assert!(crate::tests::picks::open_dialogs(&app).is_empty());
 
-        for params in [json!({"id": other}), json!({"id": repeater.to_string()}), json!([other])] {
-            assert_eq!(app.run(SAVE_STYLE, params).unwrap_err(), "Select a Repeater.");
+        // Params that are no object are refused for every command, before the row looks for its target.
+        for (params, refusal) in [
+            (json!({"id": other}), "Select a Repeater."),
+            (json!({"id": repeater.to_string()}), "Select a Repeater."),
+            (json!([other]), "the params must be an object, not an array"),
+        ] {
+            assert_eq!(app.run(SAVE_STYLE, params).unwrap_err(), refusal);
             assert!(crate::tests::picks::open_dialogs(&app).is_empty());
         }
     }

@@ -126,6 +126,32 @@ fn halftones_of_another_thread_do_not_push_out_the_art_kept_on_this_one() {
     assert_eq!(sampled(), before + 1, "the art used longest ago is let go");
 }
 
+/// The dots kept for a brushed path serve a document with the same brushes, and are sampled again for one whose brush has
+/// another seed name, which gives its stroke another random variation.
+#[test]
+fn dots_of_a_brushed_path_follow_the_seed_name_of_its_brush() {
+    use vectorcraft_brush::{Brush, BrushKind, Calligraphic, set_seed_name, store};
+    let mut plain = Document::new(200.0, 200.0);
+    let nib = Calligraphic { angle: 30.0, roundness: 20.0, size: 40.0, variation: [90.0, 0.0, 30.0], modes: None };
+    store(&mut plain, &[Brush { name: "Nib".into(), kind: BrushKind::Calligraphic(nib) }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Nib".into());
+    look.effects.push(Effect { id: HALFTONE.into(), params: json!({"frequency": 18}), visible: true });
+    let line = shapes::line(craft_geom::Point::new(40.0, 100.0), craft_geom::Point::new(160.0, 100.0));
+    let n = Node::path(plain.alloc_id(), line, look);
+    let mut seeded = plain.clone();
+    set_seed_name(&mut seeded, "Nib", "Pen");
+
+    let first = art(&plain, &n);
+    assert!(first.is_some());
+    let before = sampled();
+    let other = art(&seeded, &n);
+    assert_eq!(sampled(), before + 1, "the document with another seed name has dots of its own");
+    assert!(other.is_some() && other != first, "the two names vary differently");
+    assert!(art(&plain, &n) == first && art(&seeded, &n) == other, "each document shows its own dots");
+    assert_eq!(sampled(), before + 1, "both are still kept");
+}
+
 /// Dots made while bounds are measured without brush art are kept for drawing, so they cover the
 /// brush art too.
 #[test]
