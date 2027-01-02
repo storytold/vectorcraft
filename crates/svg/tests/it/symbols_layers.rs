@@ -744,24 +744,32 @@ fn a_nine_slice_instance_past_the_object_limit_is_left_out() {
 /// instead of copying it: with small masks, the instance beside the masked square is copied. Of
 /// two instances of a symbol "Outer" whose art holds one such instance, the first is a `<use>` of
 /// a def holding the instance's nine clip groups, and the second, which the def's art would take
-/// past the limit, is written as its own art without the instance.
+/// past the limit, is written as its own art without the instance. The mask in "Outer" moves with
+/// its art, so each of its objects is copied for each cell: an instance of a symbol "Filler" before
+/// them, whose mask of 1,743,721 objects stays in place and is not copied, leaves room for 306,482
+/// objects, and the instance in "Outer" holds 203,888.
 /// An omitted opacity mask still counts toward its knockout shape's symbol budget.
 #[test]
 fn nine_slice_instances_share_one_object_limit_in_an_export() {
-    let doc = |mask_objects: usize, plain: &[f64], layout: &str| {
-        let mut d = Document::new(300.0, 200.0);
+    // Adds the symbol `name` with guides: a gradient square with a disabled mask of
+    // 1 + `mask_objects` + `mask_objects`² objects.
+    let sliced = |d: &mut Document, name: &str, mask_objects: usize, linked: bool| {
         let leaf = Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default()));
         let inner = Arc::new(Node::group(d.alloc_id(), vec![leaf; mask_objects]));
         let mut mask = vectorcraft_doc::OpacityMask::new(Node::group(d.alloc_id(), vec![inner; mask_objects]), true);
-        // A linked mask moves with its art, which lets "Outer" share a def.
-        (mask.linked, mask.disabled) = (layout == "outer", true);
+        (mask.linked, mask.disabled) = (linked, true);
         let gradient = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default())));
         let mut square =
             Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(gradient, Paint::None, 0.0));
         square.extras_mut().mask = Some(Box::new(mask));
         let art = Node::group(d.alloc_id(), vec![Arc::new(square)]);
-        d.symbols.push(Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
-        d.set_symbol_nine_slice("Panel", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice(name, Some(vectorcraft_doc::SymbolNineSlice::default()));
+    };
+    let doc = |mask_objects: usize, plain: &[f64], layout: &str| {
+        let mut d = Document::new(300.0, 200.0);
+        // A linked mask moves with its art, which lets "Outer" share a def.
+        sliced(&mut d, "Panel", mask_objects, layout == "outer");
         let xf = |x: f64| Affine::translate((x, 20.0)) * Affine::scale_non_uniform(2.0, 1.5);
         for x in plain {
             instance(&mut d, "Panel", xf(*x));
@@ -795,6 +803,8 @@ fn nine_slice_instances_share_one_object_limit_in_an_export() {
             group.knockout = vectorcraft_doc::Knockout::On;
             d.insert(Some(l), usize::MAX, group).unwrap();
         } else if layout == "outer" {
+            sliced(&mut d, "Filler", 1_320, false);
+            instance(&mut d, "Filler", xf(20.0));
             let art = Node::group(d.alloc_id(), vec![panel(&mut d, 20.0).into()]);
             d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(art) });
             for y in [0.0, 10.0] {
@@ -824,12 +834,14 @@ fn nine_slice_instances_share_one_object_limit_in_an_export() {
             assert_eq!(svg.matches("<clipPath").count(), clip_paths, "{layout}: {mask_objects}");
         }
     }
+    // Nine clip groups of "Filler" and nine in the def of "Outer".
     let svg = export(&doc(2, &[], "outer"), &ExportOptions::default());
     assert_eq!(svg.matches("<use ").count(), 2, "{svg}");
-    assert_eq!(svg.matches("<clipPath").count(), 9);
-    let svg = export(&doc(1_000, &[], "outer"), &ExportOptions::default());
+    assert_eq!(svg.matches("<clipPath").count(), 18);
+    let (svg, warnings) = vectorcraft_svg::export_with_report(&doc(150, &[], "outer"), &ExportOptions::default());
     assert_eq!(svg.matches("<use ").count(), 1);
-    assert_eq!(svg.matches("<clipPath").count(), 9);
+    assert_eq!(svg.matches("<clipPath").count(), 18);
+    assert!(limit_warning(&warnings), "{warnings:?}");
 }
 
 #[test]
