@@ -26180,8 +26180,8 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
 
 - `separateArtboards: true` also writes each artboard of `range` (`"1-3, 5"`, default `"all"`) to
   `<name>-<artboard>.<ext>` beside the file: that artboard and the art touching it, also where geometry effects such as
-  Transform draw it. A layer whose own geometry effects draw on the artboard is kept whole. A frame of a threaded
-  story whose other frames are on other artboards is kept as other type is, with the text it shows.
+  Transform draw it and where a linked placed document draws past its box. A layer whose own geometry effects draw on the
+  artboard is kept whole. A frame of a threaded story whose other frames are on other artboards is kept as other type is, with the text it shows.
   The result's `files` lists every file written, the master file first (without a path: `files: [{name, dataBase64}]`).
   3 artboards give 4 files.
   `warnings` includes those that only the artboards' files give, naming up to three artboards

@@ -2670,7 +2670,9 @@ fn exported_ink(s: &mut Session, format: &str, mut options: Value) -> Rect {
         }
     };
     let art = back.art_bounds().unwrap();
-    ink(&back, art.inflate(art.width() * 0.05, art.width() * 0.05))
+    let around = art.inflate(art.width() * 0.05, art.width() * 0.05);
+    // The page of an EPS file cuts its art, and the reader leaves out a clip that holds the page.
+    ink(&back, if format == "eps" { around.intersect(back.artboards[0].rect) } else { around })
 }
 
 /// Every vector format draws a reshaped placed file's stroke with the brush of that file: 88 points
@@ -2717,32 +2719,37 @@ fn vector_exports_draw_what_an_effect_moves_out_of_a_placed_file() {
     std::sync::Arc::make_mut(&mut d.layers[0]).appearance.effects.push(moved);
     write(&src, &vectorcraft_format::save_file(&d));
 
-    let mut s = session();
-    let r = s.execute("file.place", &json!({"path": src, "at": [-50, 150], "crop": "bounding"})).unwrap();
-    let frame = bounds(&s, NodeId(r["ids"][0].as_u64().unwrap()));
-    assert!(frame.x1 < 0.0 && frame.x0 + 100.0 > 0.0, "{frame:?}");
-    s.edit("Add a square", |d, _| {
-        let at = shapes::rectangle(frame + craft_geom::Vec2::new(200.0, 0.0));
-        let beside = Node::path(d.alloc_id(), at, look([0; 3]));
-        d.insert(d.default_layer(), usize::MAX, beside)?;
-        Ok(())
-    })
-    .unwrap();
     let mut wrong = vec![];
-    for (format, options) in [
-        ("pdf", json!({})),
-        ("eps", json!({})),
-        ("svg", json!({})),
-        ("emf", json!({})),
-        ("wmf", json!({})),
-        ("cmx", json!({})),
-        ("dxf", json!({})),
-        ("ai", json!({"aiVersion": "7"})),
-    ] {
-        let ink = exported_ink(&mut s, format, options);
-        let share = ink.width() / ink.height();
-        if (share - 120.0 / 20.0).abs() >= 0.5 {
-            wrong.push(format!("{format}: {ink:?}"));
+    for in_symbol in [false, true] {
+        let mut s = session();
+        let r = s.execute("file.place", &json!({"path": src, "at": [-50, 150], "crop": "bounding"})).unwrap();
+        let frame = bounds(&s, NodeId(r["ids"][0].as_u64().unwrap()));
+        assert!(frame.x1 < 0.0 && frame.x0 + 100.0 > 0.0, "{frame:?}");
+        if in_symbol {
+            s.execute("symbol.new", &json!({"name": "Placed"})).unwrap();
+        }
+        s.edit("Add a square", |d, _| {
+            let at = shapes::rectangle(frame + craft_geom::Vec2::new(200.0, 0.0));
+            let beside = Node::path(d.alloc_id(), at, look([0; 3]));
+            d.insert(d.default_layer(), usize::MAX, beside)?;
+            Ok(())
+        })
+        .unwrap();
+        for (format, options) in [
+            ("pdf", json!({})),
+            ("eps", json!({})),
+            ("svg", json!({})),
+            ("emf", json!({})),
+            ("wmf", json!({})),
+            ("cmx", json!({})),
+            ("dxf", json!({})),
+            ("ai", json!({"aiVersion": "7"})),
+        ] {
+            let ink = exported_ink(&mut s, format, options);
+            let share = ink.width() / ink.height();
+            if (share - 120.0 / 20.0).abs() >= 0.5 {
+                wrong.push(format!("{format}, in a symbol {in_symbol}: {ink:?}"));
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

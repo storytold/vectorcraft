@@ -1059,8 +1059,9 @@ pub(super) fn artboard_doc(doc: &Document, i: usize, drawn: &DrawnBoxes) -> Docu
     d
 }
 
-/// Where a document's objects with geometry effects, and its layers with ones of their own, are
-/// drawn: measured once for all the artboards whose art [`keep_art_on`] keeps.
+/// Where a document's objects that can draw past their boxes ([`draws_elsewhere`]), and its layers with
+/// geometry effects of their own, are drawn: measured once for all the artboards whose art
+/// [`keep_art_on`] keeps.
 #[derive(Default)]
 pub(super) struct DrawnBoxes(HashMap<NodeId, Vec<craft_geom::Rect>>);
 
@@ -1080,18 +1081,20 @@ impl DrawnBoxes {
 
     fn measure_layers(&mut self, doc: &Document) {
         let symbols = doc.symbol_boxes();
+        let files_in_symbols = doc.symbols.iter().any(|s| holds_placed_file(&s.art));
         for layer in &doc.layers {
-            self.measure(layer, &symbols);
+            self.measure(layer, &symbols, files_in_symbols);
         }
     }
 
-    fn measure(&mut self, n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) {
-        let moves = if n.is_layer() { has_own_geometry(n) } else { holds_geometry(n, symbols) };
+    /// `files_in_symbols`: the art of some symbol holds a placed file.
+    fn measure(&mut self, n: &Node, symbols: &vectorcraft_doc::SymbolBoxes, files_in_symbols: bool) {
+        let moves = if n.is_layer() { has_own_geometry(n) } else { draws_elsewhere(n, symbols, files_in_symbols) };
         if moves && let Some(b) = vectorcraft_render::effect_bounds(symbols, n) {
             self.0.entry(n.id).or_default().push(b);
         }
         for c in n.children().into_iter().flatten().filter(|_| n.is_layer()) {
-            self.measure(c, symbols);
+            self.measure(c, symbols, files_in_symbols);
         }
     }
 
@@ -1152,13 +1155,27 @@ fn has_own_geometry(n: &Node) -> bool {
     has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| i.visible() && has_geometry(i.effects()))
 }
 
-/// Whether `n` or an object in it has a geometry effect ([`has_own_geometry`]) or shows a symbol
-/// whose art has effects.
-fn holds_geometry(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> bool {
+/// Whether `n` or an object in it can draw past its box: with a geometry effect ([`has_own_geometry`]), as
+/// a symbol whose art has effects, or as a placed file, whose art can lie past the box that the file is
+/// placed by. With `files_in_symbols`, every symbol instance counts, as its art can show such a file.
+fn draws_elsewhere(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes, files_in_symbols: bool) -> bool {
     use std::ops::ControlFlow::{Break, Continue};
 
-    let in_symbol = |n: &Node| matches!(&n.kind, vectorcraft_doc::NodeKind::SymbolInstance { symbol, .. } if symbols.has_effects(symbol));
-    n.try_walk(&mut |n| if has_own_geometry(n) || in_symbol(n) { Break(()) } else { Continue(()) }).is_break()
+    use vectorcraft_doc::NodeKind;
+
+    let by_kind = |n: &Node| match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => files_in_symbols || symbols.has_effects(symbol),
+        NodeKind::PlacedDocument(_) => true,
+        _ => false,
+    };
+    n.try_walk(&mut |n| if has_own_geometry(n) || by_kind(n) { Break(()) } else { Continue(()) }).is_break()
+}
+
+/// Whether `n` is or holds a placed file.
+fn holds_placed_file(n: &Node) -> bool {
+    use std::ops::ControlFlow::{Break, Continue};
+
+    n.try_walk(&mut |n| if matches!(n.kind, vectorcraft_doc::NodeKind::PlacedDocument(_)) { Break(()) } else { Continue(()) }).is_break()
 }
 
 /// `doc` with empty layers: the pages of a `.ai` file saved without PDF content.
