@@ -29090,19 +29090,33 @@ line as it was has to lie within the same limits of it.
 
 When no glyph of that font continues the line, the shape starts a line of its own. The tolerance times one minus the
 cosine of the glyph's turn then takes the place of the differences from the line. A bar, a dot or another shape of one
-contour that fills at least 90% of its convex hull starts a line as an upright glyph before a turned one, then as the
-character with the smallest of the last distances above, then in the font most shapes match. The glyph that lies closest
-to a shape decides whether the shape is one of these.
+contour that fills at least 90% of its convex hull starts a line as an upright glyph before a turned one. Of these
+glyphs, a character without the last of the distances above comes first, then a glyph of the font most shapes match, and
+then the one with the smallest sum. The glyph that lies closest to a shape decides whether the shape is one of these.
 
 The next shape can change the glyphs that a line begins with. While a line holds one shape, or up to 16 bars and dots
 alone, Retype reads them again together with the next shape, in the first of these fonts that they make a line in: the
 line's font, then up to four other fonts that the next shape matches, in the order of how many shapes match them. Of the
 fonts that do not come first in that order, it tries only those in which each of these shapes has one to 15 matches. Of
 the glyphs that follow one another on the line, each starting after the one before it, the shapes become those with the
-smallest sum of squares, so the bar before the V of IVORY becomes an I in the font of the V. A nearly round glyph, such
-as an o, that fits a shape turned by at most 0.05 radians is fitted upright too, and both turns are kept when the
-upright one leaves at most one and a half times the distance and stays within the tolerance. These rules are
-VectorCraft's own.
+smallest sum of squares, so the bar before the V of IVORY becomes an I in the font of the V.
+
+A letter among these shapes limits the fonts they are read in, the line's own included. The letter is the next shape or,
+when that is a bar or a dot, the one before it. Of the fonts that the letter matches, the one that most shapes match is
+always allowed, and so is a font that as many shapes match as that one. Another font is allowed only when the letter's
+leftover distance in it is smaller by more than 7.5% of the tolerance.
+
+Bars and dots one below the other can fit a line that runs downward, as two bars fit two turned hyphens. When the first
+of them started the line as an upright glyph, such a line stays only if a letter continues it. Otherwise, and when the
+line holds more than 16 shapes, each shape continues the upright line before it or starts a line of its own. An I in the
+row above the word IVORY is therefore a separate line, and two I's that are turned by a quarter and have no other letter
+beside them become two dashes. When shapes are read again, the center of a bar or a dot has to lie more than 5% of the
+type size farther along the line than that of a bar or a dot before it, so two dots one above the other do not start one
+upright line.
+
+A nearly round glyph, such as an o or a period, that fits a shape in another turn is fitted upright too. Both turns are
+kept when the upright one leaves at most one and a half times the distance and stays within the tolerance. These rules
+are VectorCraft's own.
 
 When a line of near matches is complete, Retype can set it again in another font: one that more than half of its letters
 match and lie closer to in all than to the line's font, and that the matches of another of its letters leave out. That

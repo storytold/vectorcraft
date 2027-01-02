@@ -413,7 +413,11 @@ fn letters_drawn_alike_take_the_script_of_the_letters_beside_them() {
         "\u{41C}\u{43E}\u{441}\u{43A}\u{432}\u{430}",
         // The second word has only letters that Latin has too.
         "\u{41C}\u{43E}\u{440}\u{435} \u{438} \u{421}\u{421}\u{421}\u{420}",
+        // A word whose only letter that no usual Latin one is drawn like is the ve, drawn like a small capital B.
+        "\u{441}\u{43E}\u{432}\u{430}",
+        // Inter draws the mu like the micro sign.
         "\u{39A}\u{3CC}\u{3C3}\u{3BC}\u{3BF}\u{3C2}",
+        "5 \u{B5}m",
         // Latin words beside a Cyrillic one, and a Greek letter that is a sign.
         "\u{416}\u{443}\u{43A} Wolf",
         "\u{394}T = 5",
@@ -1498,7 +1502,7 @@ fn a_shape_that_cannot_join_its_line_for_lack_of_comparisons_is_reported() {
     let (sans, serif) = (db.face("Source Sans 3", "Regular").unwrap(), db.face("Source Serif 4", "Regular").unwrap());
     let scanned: Vec<u32> = db.loaded_faces().iter().map(|f| f.id()).collect();
     let d = &s.doc().unwrap().doc;
-    // The T in its own font, then the y with glyphs of another font alone.
+    // The T in its own font, then the y with glyphs of another font alone, which it fits less closely.
     let matched = |work: u64| {
         let handed = super::installed::Installed { scanned: scanned.clone(), ..Default::default() };
         let pieces = vec![t.clone(), y.clone()];
@@ -1508,6 +1512,9 @@ fn a_shape_that_cannot_join_its_line_for_lack_of_comparisons_is_reported() {
         m.found[0][0].truncate(1);
         for own in m.found[1].iter_mut().flatten() {
             own.face = serif.clone();
+            for leftover in [&mut own.residual, &mut own.pose_residual].into_iter().chain(&mut own.alt_residuals) {
+                *leftover += 0.01;
+            }
         }
         m.indexes = m.indexes.into_iter().map(|ix| ix.with_near_work(work)).collect();
         m
@@ -1515,18 +1522,22 @@ fn a_shape_that_cannot_join_its_line_for_lack_of_comparisons_is_reported() {
     let comb = kurbo::BezPath::from_svg("M0 0H40V30H36V4H28V22H24V4H14V34H10V4H4V12H0Z").unwrap();
     for (work, reported) in [(NEAR_WORK, false), (0, true)] {
         let m = matched(work);
-        let (votes, scripts, mut held) = (super::Votes::new(&m.votes), super::Scripts::default(), super::Held::default());
+        let (votes, scripts) = (super::Votes::new(&m.votes), super::Scripts::default());
         let choice = super::Choice { votes: &votes, scripts: &scripts };
-        let (first, next) = (&m.found[0][0], super::Part::new(&y, &m.found[1][0], &m.indexes, tolerance));
-        let mut line = held.start(super::Part::new(&t, first, &m.indexes, tolerance), &choice, tolerance).unwrap();
-        let joined = held.join(&mut line, next, &choice);
-        assert_eq!((joined, !joined && held.is_cut_short(&line, &next, &choice)), (!reported, reported), "{work} comparisons");
-        assert_eq!(m.set_in_lines(&asked, false).truncated, reported, "{work} comparisons");
+        let read = {
+            let mut reading = super::Reading::default();
+            for (pc, parts) in [(&t, &m.found[0]), (&y, &m.found[1])] {
+                reading.add(super::Part::new(pc, &parts[0], &m.indexes, tolerance, tolerance, choice));
+            }
+            (reading.lines.len(), reading.truncated)
+        };
+        assert_eq!(read, if reported { (2, true) } else { (1, false) }, "{work} comparisons");
+        assert_eq!(m.set_in_lines(&asked, false).unwrap().truncated, reported, "{work} comparisons");
     }
     // With comparisons left, a shape that the line's font has no glyph for.
     let mut m = matched(NEAR_WORK);
     m.pieces[1].path = comb;
-    assert!(!m.set_in_lines(&asked, false).truncated);
+    assert!(!m.set_in_lines(&asked, false).unwrap().truncated);
     // With none left, the index has no candidates for the two-contour y. The T already has a
     // serif match, so it needs no lookup there, and the match is too large for the y's line.
     let mut m = matched(0);
@@ -1540,7 +1551,7 @@ fn a_shape_that_cannot_join_its_line_for_lack_of_comparisons_is_reported() {
         ..first
     });
     m.pieces[1].path.extend(y.path.iter());
-    assert!(!m.set_in_lines(&asked, false).truncated);
+    assert!(!m.set_in_lines(&asked, false).unwrap().truncated);
     // A shape on the next row, and one with another paint than the line.
     let mut m = matched(0);
     let row = kurbo::Affine::translate((0.0, 3.0 * t.path.bounding_box().height()));
@@ -1551,10 +1562,16 @@ fn a_shape_that_cannot_join_its_line_for_lack_of_comparisons_is_reported() {
             pose.origin = row * pose.origin;
         }
     }
-    assert!(!m.set_in_lines(&asked, false).truncated);
+    assert!(!m.set_in_lines(&asked, false).unwrap().truncated);
     let mut m = matched(0);
     m.pieces[1].opacity = 0.5;
-    assert!(!m.set_in_lines(&asked, false).truncated);
+    assert!(!m.set_in_lines(&asked, false).unwrap().truncated);
+    // A cancel stops the command while the shapes are put in lines.
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    let m = matched(NEAR_WORK);
+    let stopped = vectorcraft_doc::cancel::scope(&token, None, || m.set_in_lines(&asked, false));
+    assert!(matches!(stopped, Err(crate::EngineError::Cancelled)));
     // The shape below the line reaches it when the line's one glyph may turn to run downward.
     let m = matched(0);
     let mut turned = m.found[0][0][0].clone();
@@ -1576,7 +1593,8 @@ fn a_bar_that_starts_no_line_for_lack_of_comparisons_is_reported() {
     let mut s = session();
     let (t, ..) = traced_t_and_y(&mut s);
     let asked = super::Asked::new(&json!({"fonts": ["Source Sans 3"]})).unwrap();
-    let db = FontDb::with_font_dirs(vec![]);
+    // A line is checked against a layout in the fonts of this list.
+    let db = FontDb::global();
     let serif = db.face("Source Serif 4", "Regular").unwrap();
     let scanned: Vec<u32> = db.loaded_faces().iter().map(|f| f.id()).collect();
     let d = &s.doc().unwrap().doc;
@@ -1590,7 +1608,7 @@ fn a_bar_that_starts_no_line_for_lack_of_comparisons_is_reported() {
     // left to look the bar up in the font of the T.
     let read = |work: u64| {
         let handed = super::installed::Installed { scanned: scanned.clone(), ..Default::default() };
-        let mut m = super::match_shapes(&db, d, (vec![bar.clone(), t.clone()], false, vec![]), &asked, Some(handed), false).unwrap();
+        let mut m = super::match_shapes(db, d, (vec![bar.clone(), t.clone()], false, vec![]), &asked, Some(handed), false).unwrap();
         assert_eq!((m.pieces.len(), m.truncated), (2, false));
         // The bar matches the combining macron of another font, and nothing else.
         m.found[0] = vec![vec![GlyphMatch {
@@ -1604,7 +1622,7 @@ fn a_bar_that_starts_no_line_for_lack_of_comparisons_is_reported() {
             ..m.found[1][0][0].clone()
         }]];
         m.indexes = m.indexes.into_iter().map(|ix| ix.with_near_work(work)).collect();
-        let retyped = m.set_in_lines(&asked, false);
+        let retyped = m.set_in_lines(&asked, false).unwrap();
         (retyped.truncated, retyped.letters_unmatched)
     };
     assert_eq!(read(NEAR_WORK), (false, 0), "the bar is a letter of the font of the T");

@@ -31,7 +31,7 @@ mod kept_glyphs;
 pub(crate) use kept_glyphs::KeptGlyphs;
 use kept_glyphs::{FaceGlyphs, Sampled};
 mod ring;
-use ring::{Ring, closest_start, squares_below};
+use ring::{Ring, closest_beside, closest_start, squares_below};
 
 /// At most this many faces are indexed.
 pub const MAX_FACES: usize = 96;
@@ -532,6 +532,7 @@ impl RetypeIndex {
         let first = agreeing.next()?;
         let rest: Vec<GlyphMatch> = agreeing.collect();
         Some(GlyphMatch {
+            residual: rest.iter().map(|p| p.pose_residual).fold(first.pose_residual, f64::min),
             alts: rest.iter().map(|p| Pose { scale: p.scale, angle: p.angle, origin: p.origin }).collect(),
             alt_residuals: rest.iter().map(|p| p.pose_residual).collect(),
             ..first
@@ -670,7 +671,7 @@ impl RetypeIndex {
     /// read from any start, in either direction, with their contours paired by length, so the
     /// shape need not be built as the glyph is. Upright ones first, then the closest; the other
     /// turns a glyph fits in (at most 7) are kept in [`GlyphMatch::alts`]. A nearly round glyph, such
-    /// as an o, that fits a little turned fits upright too, when it lies about as close so; at most
+    /// as an o, that fits turned fits upright too, when it lies about as close so; at most
     /// [`MAX_CANDIDATES`] for each face. Empty for a tolerance of 0 or less, and for shapes of more
     /// than 8 contours. A shape is compared with the glyphs of at most the 256 outlines closest to
     /// it in proportion (the spread-to-length ratio, the area over the squared length, and the share
@@ -802,7 +803,7 @@ impl RetypeIndex {
                     p
                 }
             };
-            let Some((pose, residual, rest)) = posed else { continue };
+            let Some((pose, pose_residual, rest)) = posed else { continue };
             let m = GlyphMatch {
                 face: face.clone(),
                 gid: e.gid,
@@ -810,12 +811,12 @@ impl RetypeIndex {
                 scale: pose.scale,
                 angle: pose.angle,
                 origin: pose.origin,
-                residual,
+                residual: rest.iter().map(|(_, r)| *r).fold(pose_residual, f64::min),
                 exact: false,
                 contours: e.sig.contours,
                 alts: rest.iter().map(|(p, _)| *p).collect(),
                 alt_residuals: rest.iter().map(|(_, r)| *r).collect(),
-                pose_residual: residual,
+                pose_residual,
                 spread: s.spread,
             };
             out.push((e.face, m));
@@ -1059,8 +1060,8 @@ fn near_signature(path: &BezPath) -> Option<Signature> {
 /// leftover distance relative to the shape's spread. The longest contours are paired first and give
 /// the turns to try (spread over the circle when that pair fits about as well at many). Under each
 /// turn, every glyph contour takes the shape contour, start and direction closest to it, and the
-/// turn is fitted again over them all, for up to [`REFITS`] rounds. A nearly round glyph that fits a
-/// little turned is fitted upright as well ([`upright_scale`]). The turns that fit about
+/// turn is fitted again over them all, for up to [`REFITS`] rounds. A nearly round glyph that fits
+/// turned is fitted upright as well ([`upright_scale`]). The turns that fit about
 /// equally well (a glyph that looks alike turned) and within `limit` are kept, the one nearest
 /// upright first ([`fits_within`]). Each step takes the most point comparisons it can need from `work`,
 /// also when it makes fewer; none when it runs out before the first turn is fitted, and the turns fitted
@@ -1079,7 +1080,7 @@ fn near_turns(g: &Signature, s: &Signature, work: &mut u64) -> Option<Vec<((f64,
     // Comparisons the longest pair's every start and direction take, and one round of pairing
     // every contour and fitting the turn.
     let first_cost = (4 * m * SAMPLES) as u64;
-    let round_cost = ((nc * (nc + 1) * m + 20 * nc) * SAMPLES) as u64;
+    let round_cost = ((nc * (nc + 1) * m + 4 * nc) * SAMPLES) as u64;
     let Some(left) = work.checked_sub(first_cost) else {
         *work = 0;
         return None;
@@ -1200,20 +1201,10 @@ fn near_turns(g: &Signature, s: &Signature, work: &mut u64) -> Option<Vec<((f64,
             let a = gpts(gc)?;
             let open = free.iter().map(|&sc| rings.get(sc)).collect::<Option<Vec<&Ring>>>()?;
             // No start is a finite distance away.
-            let Some((mut e, fi, k0, back)) = closest_start(a, &open, z) else { return Some(None) };
+            let Some((_, fi, k, back)) = closest_start(a, &open, z) else { return Some(None) };
             let sc = free.remove(fi);
             // The start between samples: the shape's samples need not fall where the glyph's do.
-            let b = rings.get(sc)?;
-            let k0 = k0 as f64;
-            let mut k = k0;
-            for d in 1..16 {
-                let kd = k0 - 0.5 + d as f64 / 16.0;
-                let ed = squares_below(a, b.from(kd, back, &mut between), z, e);
-                if ed < e {
-                    (e, k) = (ed, kd);
-                }
-            }
-            pairs.push((gc, sc, k, back));
+            pairs.push((gc, sc, closest_beside(a, rings.get(sc)?, z, k, back), back));
         }
         let (mut re, mut im, mut aa) = (0.0, 0.0, 0.0);
         for &(gc, sc, k, back) in &pairs {
@@ -1269,30 +1260,31 @@ fn near_turns(g: &Signature, s: &Signature, work: &mut u64) -> Option<Vec<((f64,
         }
         results.extend(fitted);
     }
-    let upright = upright_scale(g, &results).and_then(|scale| {
-        *work = work.checked_sub(round_cost)?;
-        pair_and_fit((scale, 0.0), true)?
-    });
-    results.extend(upright);
+    if let Some(scale) = upright_scale(g, &results) {
+        match work.checked_sub(round_cost) {
+            Some(left) => {
+                *work = left;
+                results.extend(pair_and_fit((scale, 0.0), true)?);
+            }
+            None => *work = 0,
+        }
+    }
     Some(results)
 }
 
-/// How far from upright, in radians, a nearly round glyph may fit to be fitted upright too.
-const NEARLY_UPRIGHT: f64 = 0.05;
-
 /// How far a nearly round outline moves across itself at most, as a share of its spread, for each
-/// radian it is turned. An o, an O and a dot move by less than 0.2 of it, the other letters and the
-/// digits by more than 0.25, and a long bar by 0.8.
+/// radian it is turned. In most of the fonts that come with the app an o, an O and a dot move by less
+/// than 0.24 of it, and an O with straight sides, such as that of a monospaced font, by 0.4. The other
+/// Latin letters and the digits move by more than 0.25, and a long bar by 0.8.
 const NEARLY_ROUND: f64 = 0.25;
 
 /// The size that nearly round glyph `g` has in the fit of `results` nearest upright, when that fit is
-/// a little turned. The glyph fits upright about as well: small differences between the shape and
-/// the glyph set its closest turn.
+/// turned. Small differences between the shape and the glyph set its closest turn, so it may fit
+/// upright about as well.
 fn upright_scale(g: &Signature, results: &[TurnFit]) -> Option<f64> {
     let turn = |r: &TurnFit| wrapped(r.0.1.atan2(r.0.0)).abs();
     let nearest = results.iter().min_by(|a, b| turn(a).total_cmp(&turn(b)))?;
-    let tilted = (1e-3..=NEARLY_UPRIGHT).contains(&turn(nearest));
-    (tilted && is_nearly_round(g)).then(|| nearest.0.0.hypot(nearest.0.1))
+    (turn(nearest) >= 1e-3 && is_nearly_round(g)).then(|| nearest.0.0.hypot(nearest.0.1))
 }
 
 /// Does glyph `g`'s outline move across itself by at most [`NEARLY_ROUND`] when it turns about its center?
@@ -2525,7 +2517,7 @@ mod tests {
         let (g, s) = (signature(&glyph).unwrap(), near_signature(&shape).unwrap());
         let m = SAMPLES * NEAR_OVERSAMPLE;
         let first_cost = (4 * m * SAMPLES) as u64;
-        let round_cost = ((2 * 3 * m + 40) * SAMPLES) as u64;
+        let round_cost = ((2 * 3 * m + 8) * SAMPLES) as u64;
         // Work for the longest pair and one round: the second contour is not tried, and the turn
         // is still fitted.
         let mut work = first_cost + round_cost;
@@ -2572,27 +2564,68 @@ mod tests {
         assert!(z.1.atan2(z.0).abs() < 0.06, "{z:?}");
     }
 
-    #[test]
-    fn a_nearly_round_glyph_turned_a_little_fits_upright_first() {
+    /// An oval of half axes `a` and `b`.
+    fn oval(a: f64, b: f64) -> BezPath {
         use kurbo::Shape;
-        let oval = |a: f64, b: f64| kurbo::Ellipse::new((0.0, 0.0), (a, b), 0.0).to_path(0.1);
-        let mut o = oval(300.0, 270.0);
-        o.extend(oval(180.0, 162.0).iter());
-        // The turns that glyph `g` fits in where it is drawn turned by 0.02 and `stretch` times as wide.
-        let turns = |g: &BezPath, stretch: f64| -> Vec<f64> {
-            let shape = Affine::rotate(0.02) * Affine::scale_non_uniform(0.05 * stretch, 0.05) * g.clone();
+        kurbo::Ellipse::new((0.0, 0.0), (a, b), 0.0).to_path(0.1)
+    }
+
+    /// An oval 600 wide and twice `b` high with an oval counter.
+    fn ring(b: f64) -> BezPath {
+        let mut o = oval(300.0, b);
+        o.extend(oval(180.0, 0.6 * b).iter());
+        o
+    }
+
+    /// Glyph `g` drawn turned by `by` and `stretch` times as wide.
+    fn drawn_turned(g: &BezPath, by: f64, stretch: f64) -> BezPath {
+        Affine::rotate(by) * Affine::scale_non_uniform(0.05 * stretch, 0.05) * g.clone()
+    }
+
+    #[test]
+    fn a_nearly_round_glyph_drawn_turned_fits_upright_first() {
+        // The turns that glyph `g` fits in.
+        let turns = |g: &BezPath, by: f64, stretch: f64| -> Vec<f64> {
+            let shape = drawn_turned(g, by, stretch);
             let mut work = u64::MAX;
             let fits = near_fit(&signature(g).unwrap(), &near_signature(&shape).unwrap(), 0.02, &mut work);
             fits.iter().map(|((re, im), _)| im.atan2(*re)).collect()
         };
-        let wide = turns(&o, 1.02);
-        assert!(wide.first().is_some_and(|t| t.abs() < 1e-9), "upright first: {wide:?}");
-        assert!(wide.iter().any(|t| (t - 0.02).abs() < 0.005), "and as it is drawn: {wide:?}");
+        // An o, one that is almost a circle and that no start fits within 0.3 of upright, and a dot whose
+        // outline starts half a step between two samples from where the glyph does.
+        let half_a_step = std::f64::consts::PI / (SAMPLES * NEAR_OVERSAMPLE) as f64;
+        let round = [
+            ("o", ring(270.0), 0.02, 1.02, 0.02),
+            ("rounder o", ring(298.0), 1.0, 1.03, 0.313),
+            ("dot", oval(300.0, 300.0), half_a_step, 1.002, half_a_step),
+        ];
+        for (name, g, by, stretch, nearest) in round {
+            let found = turns(&g, by, stretch);
+            assert!(found.first().is_some_and(|t| t.abs() < 1e-9), "{name} fits upright first: {found:?}");
+            assert!(found.get(1).is_some_and(|t| (t - nearest).abs() < 0.005), "{name} fits turned too: {found:?}");
+        }
         // An oval of the glyph's own proportions fits much closer at its turn than upright, and a P
         // is not round.
-        for (name, found) in [("o", turns(&o, 1.0)), ("P", turns(&letter(), 1.02))] {
+        for (name, found) in [("o", turns(&ring(270.0), 0.02, 1.0)), ("P", turns(&letter(), 0.02, 1.02))] {
             assert!(found.first().is_some_and(|t| (t - 0.02).abs() < 0.01), "{name} keeps its turn: {found:?}");
         }
+    }
+
+    #[test]
+    fn an_upright_fit_that_the_work_left_does_not_cover_leaves_none() {
+        let o = ring(270.0);
+        let (g, s) = (signature(&o).unwrap(), near_signature(&drawn_turned(&o, 0.02, 1.02)).unwrap());
+        // Whether the o is fitted upright with `work`, and the work left.
+        let fitted = |mut work: u64| {
+            let turns = near_turns(&g, &s, &mut work).unwrap();
+            assert!(turns.len() > 1, "fitted turned: {turns:?}");
+            (turns.iter().any(|((_, im), _)| *im == 0.0), work)
+        };
+        let (upright, left) = fitted(u64::MAX);
+        assert!(upright);
+        let all = u64::MAX - left;
+        assert_eq!(fitted(all), (true, 0));
+        assert_eq!(fitted(all - 1), (false, 0), "one comparison too few for the upright fit counts as spent");
     }
 
     #[test]
@@ -2961,6 +2994,28 @@ mod tests {
         };
         let seen: Vec<(f64, f64)> = m.poses().map(|p| (p.angle, p.residual)).collect();
         assert_eq!(seen, vec![(0.0, 0.014), (turn, 0.010)]);
+    }
+
+    /// An o that is drawn a little turned and a little too wide lies closer to the glyph turned than upright. The near
+    /// match has the upright pose first, and its leftover distance is that of the closest pose, also after the check of
+    /// what the glyph paints.
+    #[test]
+    fn the_leftover_distance_of_a_near_match_is_that_of_its_closest_pose() {
+        let db = FontDb::global();
+        let face = db.face("Source Sans 3", "Regular").unwrap();
+        let gid = face.mapped_chars().iter().find(|(c, _)| *c == 'o').map(|(_, g)| *g).unwrap();
+        let shape = drawn_turned(&db.outline_uncached(&face, gid), 0.02, 1.02);
+        let index = RetypeIndex::build_near(db, [face], &BTreeSet::new(), &[near_key(&shape).unwrap()]);
+        let found = index.near_matches(&shape, 0.02);
+        let near = found.iter().find(|m| m.ch == 'o').unwrap();
+        let painted = index.painted_agrees(near, &shape, false, 0.02).unwrap();
+        for m in [near, &painted] {
+            let poses: Vec<(f64, f64)> = m.poses().map(|p| (p.angle, p.residual)).collect();
+            let (upright, own) = *poses.first().unwrap();
+            let closest = poses.iter().map(|(_, left)| *left).fold(f64::INFINITY, f64::min);
+            assert!(upright.abs() < 1e-9 && closest < own, "the first pose is upright and another one is closer: {poses:?}");
+            assert_eq!((m.residual, m.pose_residual), (closest, own));
+        }
     }
 
     #[test]
