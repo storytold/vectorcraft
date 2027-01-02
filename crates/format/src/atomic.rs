@@ -1187,7 +1187,8 @@ fn sync_written_parent(path: &Path) -> io::Result<()> {
 /// rename or creation that the directory has not stored, and an error that comes later is not reported.
 /// [`crate::noting_unflushed`] tells which writes returned before their directory was known to be
 /// flushed, and when it has been flushed since.
-/// Where the system starts no thread for the flush, this waits for as long as the flush takes.
+/// Where the system starts no thread for the flush, this waits for as long as the flush takes. It does so in a
+/// test build too (the `test-access` feature), and waits there for an earlier flush of the directory first.
 #[cfg(unix)]
 pub fn sync_parent(path: &Path) -> io::Result<()> {
     flush_parent(path, FLUSH_WAIT).map(drop)
