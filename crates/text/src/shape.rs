@@ -982,7 +982,7 @@ pub(crate) fn shape_runs(
             // Whitespace the primary font doesn't map goes to the fallback face like any other
             // character (#1844): an ideographic space set at zero width would remove an indent.
             // All Caps and Small Caps need a face with the capitals, not with the letters as typed.
-            // A U+FFFD with a chosen glyph of the primary font needs no glyph of its own there.
+            // A character that the primary font draws with a chosen glyph needs no glyph of its own there.
             let face = if seg.face.id() != primary.id() && takes_unseen(&seg.face, cluster) {
                 // Keep hidden characters with the fallback letters.
                 seg.face.clone()
@@ -1829,8 +1829,8 @@ fn starts_inside<T>(runs: &[T], start: impl Fn(&T) -> usize, cluster: &Range<usi
 
 /// The characters of `text` drawn in style `st` ([`cased_chars`]) that `face` has no glyph for (all
 /// of them without a face). A letter and its marks need no glyphs of their own in a face that has
-/// the composed letter: `e` and U+0301 are drawn with the glyph of `é`. A U+FFFD that starts
-/// `text` and that the face draws with a chosen glyph ([`CharStyle::glyph_alternate`]) needs none.
+/// the composed letter: `e` and U+0301 are drawn with the glyph of `é`. A character that
+/// starts `text` and that the face draws with a chosen glyph ([`CharStyle::glyph_alternate`]) needs none.
 /// The text has no paragraph, so its brackets are taken as set left to right ([`undrawn_in_text`]).
 pub fn undrawn_chars(face: Option<&FontFace>, text: &str, st: &CharStyle) -> Vec<char> {
     let Some(face) = face else { return cased_chars(text, st).collect() };
