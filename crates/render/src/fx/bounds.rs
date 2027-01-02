@@ -1079,13 +1079,20 @@ fn transformed_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
 }
 
 /// The bounds of the paths in `art` ([`transformed_art`]), each with the geometry effects that its fills and
-/// strokes still have and with the art that its brushed strokes draw along it.
+/// strokes still have and with the art that its brushed strokes draw along it
+/// ([`crate::brush_fx::measures_brush_art`]). A path that paints nothing counts only when none paints.
 fn transformed_art_bounds(symbols: &SymbolBoxes, art: &Node) -> Option<Rect> {
-    if let NodeKind::Group { children, .. } = &art.kind {
-        return children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, transformed_art_bounds(symbols, c)));
+    fn pieces(symbols: &SymbolBoxes, art: &Node, unpainted: bool) -> Option<Rect> {
+        if let NodeKind::Group { children, .. } = &art.kind {
+            return children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, pieces(symbols, c, unpainted)));
+        }
+        if !unpainted && !art.appearance.items.iter().any(paints) {
+            return None;
+        }
+        let brushed = if crate::brush_fx::measures_brush_art(art) { path_brush_bounds(symbols, art) } else { None };
+        craft_geom::union_opt(shape_bounds(symbols, art, None), brushed)
     }
-    let brushed = if vectorcraft_brush::has_brush(art) { path_brush_bounds(symbols, art) } else { None };
-    craft_geom::union_opt(shape_bounds(symbols, art, None), brushed)
+    pieces(symbols, art, false).or_else(|| pieces(symbols, art, true))
 }
 
 /// [`drawn_bounds`] before the raster effects of `n`'s fills and strokes: its art, and the art of

@@ -1497,11 +1497,27 @@ fn an_offset_fill_and_brush_art_that_a_transform_scales_are_in_the_drawn_bounds(
         let n = path(&mut d, shapes::rectangle(Rect::new(190.0, 190.0, 210.0, 210.0)), look);
         let n = with(n, std::slice::from_ref(&scaled));
         let measured = crate::drawn_bounds(&d, &n).unwrap();
+        if brushed {
+            // Without brush art, the stroke is measured by its width, 4 pt.
+            let bare = crate::brush_fx::without_brush_art(|| crate::drawn_bounds(&d, &n)).unwrap();
+            assert!(near(bare, Rect::new(158.0, 158.0, 242.0, 242.0), 1e-6), "{bare:?}");
+        }
         insert(&mut d, n);
         let drawn = painted(&d).unwrap();
         assert!(drawn.width() > 84.0, "brushed {brushed}: more than the scaled square is painted: {drawn:?}");
         assert!(near(measured, drawn, 1.0), "brushed {brushed}: {measured:?}, not {drawn:?}");
     }
+}
+
+/// A Transform effect on a fill moves what the fill paints away from the path, whose stroke has no paint.
+/// The drawn bounds are those of the moved fill alone.
+#[test]
+fn a_stroke_without_paint_is_not_in_the_drawn_bounds_of_a_moved_fill() {
+    let mut d = doc();
+    let mut n = path(&mut d, shapes::rectangle(Rect::new(190.0, 190.0, 210.0, 210.0)), Appearance::basic(black(), Paint::None, 1.0));
+    n.appearance.fill_mut().unwrap().effects = vec![effect("distort.transform", json!({"moveH": 60, "strokes": true}))];
+    let measured = crate::drawn_bounds(&d, &n).unwrap();
+    assert!(near(measured, Rect::new(250.0, 190.0, 270.0, 210.0), 1e-6), "{measured:?}");
 }
 
 /// A fill's Convert to Shape makes a 20 pt square 60 pt wide on each copy, so the shadow 40 pt to
