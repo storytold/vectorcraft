@@ -1176,7 +1176,9 @@ fn keep_marks_and_shape(n: &mut Node) {
 /// group keeps the effects and transparency and includes the unpainted members for Crop Marks.
 /// Split nested plain groups into painted members and boxes. A nested group stays whole when it
 /// has visible Crop Marks of its own or a visible effect that changes its shape, so its marks and
-/// bounds-relative effects use the bounds of all its members. When marks go around the group
+/// bounds-relative effects use the bounds of all its members. One that paints stays whole with an opacity,
+/// blend mode, isolation, knockout or opacity mask of its own too, so that the strokes and the marks in it
+/// are composited once, together. When marks go around the group
 /// (`boxed`), its paint is hidden on the boxes ([`leave_measured_paint`]), so that the marks go around
 /// what it would paint there.
 fn keep_paint_inside_marks(group: &mut Node, plate: bool, boxed: bool) {
@@ -1208,13 +1210,13 @@ fn keep_paint_inside_marks(group: &mut Node, plate: bool, boxed: bool) {
 }
 
 /// Put member `n` of a group with Crop Marks in `painted` when it paints in the stroke pass and in
-/// `boxes` when it is there for the marks. Split a nested plain group between the two unless it
-/// has visible Crop Marks of its own or a visible effect that changes its shape. `plate` and `boxed`
-/// are those of [`keep_paint_inside_marks`].
+/// `boxes` when it is there for the marks. Split a nested plain group between the two unless it is one that
+/// [`keep_paint_inside_marks`] keeps whole. `plate` and `boxed` are those of that function.
 fn split_marks_member(n: Arc<Node>, (plate, boxed): (bool, bool), painted: &mut Vec<Arc<Node>>, boxes: &mut Vec<Arc<Node>>) {
     if let NodeKind::Group { children, clip: false } = &n.kind
         && !n.appearance.has_crop_marks()
         && !n.appearance.effects.iter().any(|e| reshapes_path(&e.id) && e.visible)
+        && (n.has_default_transparency() || !pieces_paint(&n, false, plate))
     {
         let mut painted_members = vec![];
         let mut box_members = vec![];
