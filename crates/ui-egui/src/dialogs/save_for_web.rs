@@ -34,6 +34,7 @@ use craft::ui::runtime::requests::PathRequest;
 use egui::load::SizedTexture;
 
 use super::preview_folders;
+use super::row_color::stored_text;
 use crate::file_asks::{self, Owner};
 use crate::{VectorcraftApp, io};
 
@@ -76,12 +77,22 @@ pub(crate) struct WebExport {
     optimized: Option<Value>,
     /// The engine's `colorTable` value: the edits the colour table's buttons made.
     table: Value,
-    /// The color tables of the presets the dialog lists, by name, as they were when it got the list.
-    preset_tables: Vec<(String, Value)>,
+    /// The matte of the settings that the dialog last took: those it opened with, a picked preset's or those of Optimize
+    /// to File Size.
+    matte: Option<String>,
+    /// The presets the dialog lists, as they were when it got the list.
+    presets: Vec<ListedPreset>,
     /// The art ([`art_key`]) at the last pass.
     art: Option<String>,
     /// The sizes of the slice files for the panes.
     slice_sizes: slice_sizes::SliceSizes,
+}
+
+/// What the dialog's entry for a preset lacks: its color table and its matte as the engine has them.
+struct ListedPreset {
+    name: String,
+    table: Value,
+    matte: String,
 }
 
 /// What an image's pixels depend on besides the document and the export settings.
@@ -177,13 +188,24 @@ pub(super) fn options_of(s: &WebSettings, natural: Option<PixelSize>) -> SaveFor
     serde_json::from_value(v).unwrap_or_default()
 }
 
-/// The engine's settings JSON for the dialog's `options`, the edited colour `table` and an optional
-/// `path`: what `webExport.settings`, `document.exportForWeb` and `file.saveForWeb` read.
-fn settings_of(options: &SaveForWebOptions, table: &Value, path: Option<&str>) -> Value {
+/// The engine's matte text for the display color `rgb` of the dialog: `matte` while it gives the files that color, else
+/// `#rrggbb` in the working RGB space.
+fn matte_text(matte: Option<&str>, rgb: [u8; 3]) -> String {
+    if let Some(matte) = matte {
+        let settings = WebSettings { matte: matte.to_owned(), ..WebSettings::default() };
+        if settings.matte_rgb() == Ok(Some(rgb)) {
+            return settings.matte;
+        }
+    }
+    stored_text(rgb.map(|v| f32::from(v) / 255.0))
+}
+
+/// The engine's settings JSON for the dialog's `options`, the `matte` of the settings they came from, the edited colour
+/// `table` and an optional `path`: what `webExport.settings`, `document.exportForWeb` and `file.saveForWeb` read.
+fn settings_of(matte: Option<&str>, options: &SaveForWebOptions, table: &Value, path: Option<&str>) -> Value {
     let mut v = serde_json::to_value(options).unwrap_or(Value::Null);
     if let Some(o) = v.as_object_mut() {
-        let [r, g, b] = options.matte;
-        o.insert("matte".into(), json!(format!("#{r:02x}{g:02x}{b:02x}")));
+        o.insert("matte".into(), json!(matte_text(matte, options.matte)));
         o.remove("colorTable");
         o.insert("reduction".into(), json!(reduction_of(options.color_table).id()));
         if !table.is_null() {
@@ -212,13 +234,18 @@ fn settings_of(options: &SaveForWebOptions, table: &Value, path: Option<&str>) -
     v
 }
 
-/// [`settings_of`] with the output settings Output Settings… remembers, for what writes, measures or shows the files.
+/// The settings of the open dialog ([`settings_of`]) for what writes, measures or shows the files
+/// ([`with_output_settings`]).
 fn export_of(app: &VectorcraftApp, options: &SaveForWebOptions, table: &Value) -> Value {
-    let mut v = settings_of(options, table, None);
-    if let Some(o) = v.as_object_mut() {
+    with_output_settings(app, settings_of(app.web_export.matte.as_deref(), options, table, None))
+}
+
+/// The engine's settings JSON `settings` with the output settings that Output Settings… remembers.
+fn with_output_settings(app: &VectorcraftApp, mut settings: Value) -> Value {
+    if let Some(o) = settings.as_object_mut() {
         o.insert("outputSettings".into(), json!(app.session.last_web_settings().output_settings));
     }
-    v
+    settings
 }
 
 /// Uses forward slashes for Windows path separators.
@@ -269,6 +296,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         document: Some(document),
         look: Look::of(app),
         table: serde_json::to_value(&s.color_table).unwrap_or_default(),
+        matte: Some(s.matte.clone()),
         ..WebExport::default()
     };
     let (name, artboards) = {
@@ -341,11 +369,16 @@ fn remembered(app: &VectorcraftApp) -> WebSettings {
     s
 }
 
-/// The saved presets and the built-in ones as the dialog lists them; the built-in ones come first. Their color tables,
-/// which the dialog's presets lack, are kept beside them ([`WebExport::preset_tables`]).
+/// The saved presets and the built-in ones as the dialog lists them; the built-in ones come first. What the dialog's
+/// presets lack is kept beside them ([`WebExport::presets`]).
 fn dialog_presets(app: &mut VectorcraftApp) -> Vec<WebPreset> {
     let all = app.session.web_presets();
-    app.web_export.preset_tables = all.iter().map(|p| (p.name.clone(), serde_json::to_value(&p.settings.color_table).unwrap_or_default())).collect();
+    let listed = |p: &webexport::WebPreset| ListedPreset {
+        name: p.name.clone(),
+        table: serde_json::to_value(&p.settings.color_table).unwrap_or_default(),
+        matte: p.settings.matte.clone(),
+    };
+    app.web_export.presets = all.iter().map(listed).collect();
     let built_in = all.len().saturating_sub(app.session.prefs.web_export_presets.len());
     all.iter()
         .enumerate()
@@ -407,6 +440,8 @@ enum Destination {
 /// ([`ask_folder`]).
 fn write(app: &mut VectorcraftApp, p: Value, path: String, destination: Destination) -> Result<Value, String> {
     let p = fileio::with_black_output(&app.session, "document.exportForWeb", &p).map_err(|e| e.to_string())?;
+    let folders = app.session.web_settings(&p)?.written_folders(&path);
+    let mut batch = io::export::OutputBatch::before_encoding(app, &folders);
     let approved = matches!(destination, Destination::Panel { approved: true });
     let asking = io::ReplaceAsk::for_params(app, if approved { &path } else { "" }, &p);
     let at = app.session.journal.len();
@@ -414,15 +449,15 @@ fn write(app: &mut VectorcraftApp, p: Value, path: String, destination: Destinat
     let prepared = app.session.prepare_web_export(&p);
     app.session.take_back_journaled(at, "document.exportForWeb");
     let prepared = prepared.map_err(|e| e.to_string())?;
-    if let Err(refused) = fileio::portal_grants_only(&path, prepared.files.iter().map(|(target, _)| target.as_str())) {
+    if let Err(refused) = fileio::portal_grants_only(&path, prepared.files.iter().map(|(target, _, _)| target.as_str())) {
         return match destination {
             Destination::Panel { .. } if file_asks::can(app, PickKind::Folder) => Ok(ask_folder(app, p, &path)),
             _ => Err(refused.to_string()),
         };
     }
     let step = crate::panels::actions::WrittenStep::new(app, "document.exportForWeb", p, snapshot)?;
-    let mut batch = io::export::OutputBatch::engine_files();
-    for (target, bytes) in prepared.files {
+    batch.check_own_file(prepared.files.iter().map(|(target, _, _)| target.as_str()))?;
+    for (target, bytes, format) in prepared.files {
         // As with the engine export, only companion images need a child directory.
         if target != path
             && let Some(parent) = std::path::Path::new(&target).parent()
@@ -430,7 +465,7 @@ fn write(app: &mut VectorcraftApp, p: Value, path: String, destination: Destinat
             vectorcraft_engine::file_access::check_write(&target)?;
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        batch.push(&target, &bytes)?;
+        batch.push_in_format(&target, &bytes, Some(format))?;
     }
     let r = prepared.reply;
     batch.write(
@@ -482,7 +517,7 @@ pub(crate) fn browser_preview(app: &mut VectorcraftApp, p: &Value) -> Result<Val
         return Err("Preview in Browser needs the desktop app (the web downloads files instead)".into());
     }
     app.refuse_automation("file.saveForWeb.browser")?;
-    let stem = app.session.active().map(|st| vectorcraft_engine::cmd::fileio::file_stem(&st.doc.title)).ok_or("no document")?;
+    let stem = app.session.active().map(|st| st.title_file_stem()).ok_or("no document")?;
     let dir = temp_folder()?;
     let path = format!("{dir}/{}.html", preview_folders::preview_name(&stem));
     let mut q = if p.is_object() { p.clone() } else { json!({}) };
@@ -823,14 +858,17 @@ fn replaces_table(edit: &ColorTableEdit) -> bool {
     matches!(edit, ColorTableEdit::Restore | ColorTableEdit::Preset(_))
 }
 
-/// Applies the `events` that [`replaces_table`] names, in order. A preset's table takes the place of the whole table.
+/// Applies the `events` that [`replaces_table`] names, in order. A preset's table takes the place of the whole table, and
+/// its matte that of the matte.
 fn replace_table(app: &mut VectorcraftApp, events: &[ColorTableEvent]) {
     for event in events {
         match &event.edit {
             ColorTableEdit::Restore => color_table::restore(&mut app.web_export.table),
             ColorTableEdit::Preset(name) => {
-                if let Some((_, table)) = app.web_export.preset_tables.iter().find(|(listed, _)| listed == name) {
-                    app.web_export.table = table.clone();
+                let WebExport { table, matte, presets, .. } = &mut app.web_export;
+                if let Some(preset) = presets.iter().find(|preset| preset.name == *name) {
+                    *table = preset.table.clone();
+                    *matte = Some(preset.matte.clone());
                 }
             }
             _ => {}
@@ -1014,6 +1052,7 @@ fn run_optimize(app: &mut VectorcraftApp, req: &OptimizeRequest) -> Result<Optim
     let r = app.run("webExport.optimizeToFileSize", p)?;
     let found = app.session.web_settings(&r["settings"])?;
     app.web_export.table = serde_json::to_value(&found.color_table).unwrap_or_default();
+    app.web_export.matte = Some(found.matte.clone());
     app.web_export.optimized = Some(
         json!({ "settings": r["settings"], "bytes": r["bytes"], "targetBytes": r["targetBytes"], "achieved": r["achieved"], "art": art_key(app) }),
     );
@@ -1036,7 +1075,8 @@ fn run_optimize(app: &mut VectorcraftApp, req: &OptimizeRequest) -> Result<Optim
 fn ask_path(app: &mut VectorcraftApp, host: &craft::ui::shell::WindowDialogs, id: DialogId, req: PathRequest, options: &SaveForWebOptions) {
     // An automation confirm that asks for the path has set its own.
     app.web_export.scope.get_or_insert_with(ScopeHandle::capture);
-    let settings = match app.session.web_settings(&settings_of(options, &app.web_export.table, None)) {
+    let WebExport { table, matte, .. } = &app.web_export;
+    let settings = match app.session.web_settings(&settings_of(matte.as_deref(), options, table, None)) {
         Ok(s) => s,
         Err(e) => {
             on_dialog(host, HostedSaveForWeb::cancel_requests);
@@ -1112,18 +1152,17 @@ fn finish_in_scope(app: &mut VectorcraftApp, result: SaveForWebResult) {
     } else {
         problem = apply_table_events(app, &result.options, &result.table_events).refused;
     }
-    let table = std::mem::take(&mut app.web_export.table);
-    let panel = app.web_export.panel.take();
-    app.web_export = WebExport::default();
+    let WebExport { table, matte, panel, .. } = std::mem::take(&mut app.web_export);
     if let Some(reason) = problem {
         return app.status(reason);
     }
     // The remembered output settings stay as they are: a request may not see their background image.
-    if let Err(e) = app.run("webExport.settings", settings_of(&result.options, &table, None)) {
+    let settings = settings_of(matte.as_deref(), &result.options, &table, None);
+    if let Err(e) = app.run("webExport.settings", settings.clone()) {
         return app.status(e);
     }
     let Some(path) = result.path else { return };
-    let mut p = export_of(app, &result.options, &table);
+    let mut p = with_output_settings(app, settings);
     let result = if io::is_web(app) {
         // The web downloads, so the name the panel stood in for is no path.
         save(app, p)

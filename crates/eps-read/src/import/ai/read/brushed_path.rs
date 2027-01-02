@@ -113,6 +113,7 @@ fn brushed_style(object: &Node, name: String, brush: PathBrush, scale: f64) -> O
         });
         st.looks.push(ItemLook { overprint: item.overprint(), ..ItemLook::default() });
     }
+    st.counted = st.items.len();
     brush.is_none().then_some(st)
 }
 
@@ -189,6 +190,8 @@ impl Reader<'_> {
         // Text of an older format version with no art after the drawn art goes, as in `plugin_group_ended`.
         frame.children.truncate(drawn + 1);
         let mut source = super::containers::remove_group(frame, at, &mut self.wrapped_masks, &mut self.type_paints, &self.legacy_left_out);
+        // One with a fill or stroke that isn't read goes, and what its brush drew stays.
+        self.leave_to_drawn_art(source.id);
         show_look_members(&mut source, &self.own_states, &self.joined_hidden);
         // A group of several objects isn't a brushed path; it goes all the same.
         let NodeKind::Group { children, .. } = &source.kind else { return Some(source) };

@@ -18,7 +18,7 @@ use vectorcraft_engine::cmd::recovery::{self, Hold, RecoveryStore};
 use vectorcraft_ui_egui::graphics::GraphicsLoss;
 use vectorcraft_ui_egui::i18n;
 use vectorcraft_ui_egui::place::{DropTarget, FontDrop, FontInbox, PlaceArrival, PlaceInbox};
-use vectorcraft_ui_egui::print::{PrintJob, PrintService, Printer};
+use vectorcraft_ui_egui::print::{PrintFailure, PrintJob, PrintService, Printer};
 use vectorcraft_ui_egui::sysclip::PasteOrigin;
 use vectorcraft_ui_egui::{Services, VectorcraftApp};
 use wasm_bindgen::JsCast as _;
@@ -150,7 +150,6 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
             web_options(),
             Box::new(move |cc| {
                 let ctx = &cc.egui_ctx;
-                crate::fonts::spawn_background_fonts(ctx.clone());
                 let loss = GraphicsLoss::default();
                 watch_canvas(&page, &loss, ctx);
                 if let Some(rs) = &cc.wgpu_render_state {
@@ -160,6 +159,7 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                 }
                 host.pasted.borrow_mut().ctx = Some(ctx.clone());
                 *host.ctx.borrow_mut() = Some(ctx.clone());
+                crate::fonts::spawn_background_fonts(host.ctx.clone());
                 if let Some(bridge) = &host.bridge {
                     bridge.set_context(ctx.clone());
                 }
@@ -483,7 +483,12 @@ impl eframe::App for WebShell {
             self.restart(&why);
         }
         let Some(app) = &mut self.app else { return };
+        if crate::fonts::take_document_font_refresh() {
+            app.note_document_fonts_changed();
+        }
         app.tick(ctx);
+        // A hidden tab lays type out here only.
+        crate::fonts::fetch_demand_fonts(&self.host.ctx);
         embed::logic(ctx, || app.close_decision());
         // A hidden tab runs no UI pass, but its control requests and the host's files still
         // change the documents here.
@@ -571,6 +576,7 @@ impl eframe::App for WebShell {
                 app.status(text);
             }
             app.ui(ui);
+            crate::fonts::fetch_demand_fonts(&self.host.ctx);
             // The hosting page hears when unsaved changes appear or go away.
             if let Some(bridge) = &self.host.bridge {
                 bridge.report_dirty(app);
@@ -656,10 +662,7 @@ impl RecoveryStore for BrowserStore {
 /// ([`BrowserFiles::page_saves`], installed when hosted) come here, so the page's script takes
 /// either first.
 fn page_save(path: &str, bytes: &[u8], save_as: bool) -> Option<Result<(), String>> {
-    if crate::api::capture(path, bytes) {
-        return Some(Ok(()));
-    }
-    craft_web_host::files::page_save(path, bytes, save_as)
+    crate::api::capture(path, bytes).or_else(|| craft_web_host::files::page_save(path, bytes, save_as))
 }
 
 /// Save `bytes` as the file named by the last component of `path`: kept by the page first
@@ -714,12 +717,46 @@ impl PrintService for BrowserPrint {
     }
 
     fn print(&mut self, job: &PrintJob) -> Result<String, String> {
-        print_pdf(job.pdf)?;
+        print_pdf(job.pdf, job.title)?;
         Ok(format!("Printing “{}”: pick the printer in the browser's print dialog", job.title))
+    }
+
+    fn opens_dialog(&self) -> bool {
+        true
+    }
+
+    fn take_failures(&mut self) -> Vec<PrintFailure> {
+        PRINT_FAILURES.with(RefCell::take)
     }
 }
 
-fn print_pdf(pdf: &[u8]) -> Result<(), String> {
+thread_local! {
+    /// The jobs whose print dialog the browser did not open. They outlive the services, which a graphics restart replaces.
+    static PRINT_FAILURES: RefCell<Vec<PrintFailure>> = const { RefCell::new(Vec::new()) };
+    /// The title of the job whose frame is still loading, so its print dialog has not been asked for.
+    static PRINT_LOADING: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Take the job that is still loading, if any, and report it as failed when `result` is an error.
+fn settle_print(result: Result<(), String>) {
+    let title = PRINT_LOADING.with(RefCell::take);
+    if let (Some(title), Err(error)) = (title, result) {
+        log::error!("printing failed: {error}");
+        PRINT_FAILURES.with(|failures| failures.borrow_mut().push(PrintFailure { title, error }));
+        crate::api::repaint();
+    }
+}
+
+/// Ask for the browser's print dialog for the PDF in `frame`.
+fn open_print_dialog(frame: &web_sys::HtmlIFrameElement) -> Result<(), String> {
+    let window = frame.content_window().ok_or("the browser did not load the print job")?;
+    window.focus().ok();
+    window.print().map_err(js_err)
+}
+
+/// Load `pdf` in a hidden frame, which asks for the print dialog once it has loaded. A failure then, or a later
+/// job that takes the frame's place first, goes to [`PRINT_FAILURES`] under `title`.
+fn print_pdf(pdf: &[u8], title: &str) -> Result<(), String> {
     let document = web_sys::window().and_then(|w| w.document()).ok_or("no document")?;
     // The previous job's frame and its blob go first.
     if let Some(old) = document.get_element_by_id(PRINT_FRAME_ID) {
@@ -727,6 +764,7 @@ fn print_pdf(pdf: &[u8]) -> Result<(), String> {
             web_sys::Url::revoke_object_url(&url).ok();
         }
         old.remove();
+        settle_print(Err("another print job replaced it before the print dialog opened".into()));
     }
     let url = blob_url(pdf, "application/pdf")?;
     let frame: web_sys::HtmlIFrameElement = document.create_element("iframe").map_err(js_err)?.dyn_into().map_err(|_| "not a frame")?;
@@ -737,16 +775,11 @@ fn print_pdf(pdf: &[u8]) -> Result<(), String> {
         style.set_property(k, v).map_err(js_err)?;
     }
     let loaded = frame.clone();
-    let onload = wasm_bindgen::closure::Closure::once_into_js(move || {
-        if let Some(w) = loaded.content_window() {
-            w.focus().ok();
-            if let Err(e) = w.print() {
-                log::error!("printing failed: {e:?}");
-            }
-        }
-    });
+    let onload = wasm_bindgen::closure::Closure::once_into_js(move || settle_print(open_print_dialog(&loaded)));
     frame.set_onload(Some(onload.unchecked_ref()));
     frame.set_src(&url);
     document.body().ok_or("no body")?.append_child(&frame).map_err(js_err)?;
+    // The frame loads later, so its handler finds the title.
+    PRINT_LOADING.with(|loading| loading.replace(Some(title.to_string())));
     Ok(())
 }

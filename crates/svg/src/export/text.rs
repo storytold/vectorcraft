@@ -9,8 +9,10 @@ use super::{
 use std::borrow::Cow;
 
 use crate::import::FACE;
+use embedded_fonts::{FontChars, FontsWithLayout};
 use vectorcraft_text::DecorationMetrics;
 
+mod embedded_fonts;
 mod own_paint;
 
 /// `chars` (sorted) as a CSS `unicode-range` (`U+41-5A,U+61`).
@@ -66,10 +68,7 @@ pub(super) struct FontUse {
     /// The `font-stretch` percentage ([`css::font_stretch`]), as bits; `None` for the normal width.
     stretch: Option<u64>,
     face: Arc<FontFace>,
-    /// The characters written in the face.
-    chars: BTreeSet<char>,
-    /// The characters the face composes those from ([`FontFace::composed_in_cluster`]).
-    composed: BTreeSet<char>,
+    chars: FontChars,
 }
 
 /// What tells a [`FontUse`] from the others: its font's id, weight, italic, width and family, without
@@ -154,11 +153,7 @@ impl Writer<'_> {
         {
             self.warn("dithered gradients on characters are written without dither");
         }
-        let (fill, opacity) = self.paint_at_opacity(&st.fill, Some(bounds), 1.0);
-        p.push(("fill", fill));
-        if opacity < 1.0 {
-            p.push(("fill-opacity", fmt_num(f64::from(opacity), 3)));
-        }
+        self.fill_props(&st.fill_layer(), FillRule::NonZero, Some(bounds), &mut p);
         // An inside or outside stroke is drawn on the glyph outlines instead
         // ([`Self::aligned_char_strokes`]): SVG strokes text centred only.
         if st.has_stroke() && !aligned(st) {
@@ -181,6 +176,8 @@ impl Writer<'_> {
     /// behind the characters through the path writer, including its stack filters. The object's own
     /// fill and stroke over characters without paint, and its own stroke under or over filled ones,
     /// are the paint of the live text where that draws the same picture ([`own_paint::own_paint`]).
+    /// Characters with a see-through fill are outlines where the fills of one run meet
+    /// ([`vectorcraft_effects::run_fills_overlap`]).
     ///
     /// Inline graphics ([`vectorcraft_doc::TextRun::inline`]) are written after the characters as
     /// instances of their symbols (a `<use>` of the symbol's def where it can be shared), all in
@@ -220,7 +217,7 @@ impl Writer<'_> {
             self.warn("type with contour gradient character paint is exported as outlines and images");
         }
         let db = FontDb::global();
-        let lay = vectorcraft_text::layout(db, t);
+        let lay = vectorcraft_text::laid_out(t);
         let has_overrides = !self.opts.outline_text
             && t.file_fonts.is_some()
             && lay.glyphs.iter().any(|g| {
@@ -256,7 +253,28 @@ impl Writer<'_> {
         } else if turned_cluster && !self.opts.outline_text {
             self.warn("type with rotated marks, ligatures or Glyph Scaling is exported as outlines to keep its look");
         }
+        // Readers paint glyphs and decoration bars separately, so a see-through fill can show twice.
+        let see_through = |opacity: f32| opacity > 0.0 && opacity < 1.0;
+        let overlapping = !self.opts.outline_text && {
+            use vectorcraft_doc::coverage::{draws_color, paint_shows_below};
+
+            let see_through_fills: Vec<_> = t
+                .runs
+                .iter()
+                .map(|r| {
+                    let (fill, opacity) = (&r.style.fill, r.style.fill_opacity);
+                    opacity > 0.0 && draws_color(fill) && (see_through(opacity) || paint_shows_below(fill))
+                })
+                .collect();
+            see_through_fills.iter().any(|&f| f)
+                && (t.runs.iter().zip(&see_through_fills).any(|(r, &f)| f && (r.style.underline || r.style.strikethrough))
+                    || vectorcraft_effects::run_fills_overlap(&lay, |i| see_through_fills.get(i).copied().unwrap_or_default()))
+        };
+        if overlapping {
+            self.warn("type with a see-through fill and overlapping glyphs or text decorations is exported as outlines to keep its look");
+        }
         let outlined = self.opts.outline_text
+            || overlapping
             || t.vertical
             || !t.ruby.is_empty()
             || t.stacks_warichu()
@@ -267,6 +285,19 @@ impl Writer<'_> {
             || unwritable_hyphen
             || turned_cluster
             || turned_decoration;
+        // The strokes of neighboring letters often meet, so type with a see-through one stays text.
+        let see_through_stroke = |i: usize| {
+            t.runs
+                .get(i)
+                .filter(|r| r.style.stroke_align == StrokeAlign::Center && see_through(r.style.stroke_opacity) && r.style.has_stroke())
+                .map(|r| r.style.stroke_layer())
+        };
+        if !outlined
+            && (0..t.runs.len()).any(|i| see_through_stroke(i).is_some())
+            && vectorcraft_effects::run_strokes_overlap(&lay, see_through_stroke)
+        {
+            self.warn("type with a see-through stroke can look denser where the strokes of its characters meet");
+        }
         // Every writer below draws this one layout of the type.
         if lay.ruby_omitted {
             self.warn("Ruby readings were omitted to keep text layout bounded");
@@ -274,13 +305,10 @@ impl Writer<'_> {
         // Fonts the file was to embed that can't be, or that draw the type differently once they are,
         // leave the own paint on the outlines, and so do substitute fonts in a file without embedded fonts.
         let to_user = self.xf * t.xf;
-        let own = (!outlined && !self.tiny()).then(|| own_paint::own_paint(n, t, &lay, to_user, self.opts.fewer_tspans)).flatten().filter(|_| {
-            if self.opts.embed_fonts {
-                self.left_out_font(db, &lay).is_none() && embedded_fonts_draw(t, &lay) && own_paint::settings_suit_other_fonts(t, &lay)
-            } else {
-                own_paint::named_fonts_draw(t, &lay)
-            }
-        });
+        let own = (!outlined && !self.tiny())
+            .then(|| own_paint::own_paint(n, t, &lay, to_user, self.opts.fewer_tspans))
+            .flatten()
+            .filter(|_| if self.opts.embed_fonts { self.embedded_fonts_suit(db, t, &lay) } else { own_paint::named_fonts_draw(t, &lay) });
         let t = own.as_ref().map_or(t, |own| &own.text);
         let fade = own.as_ref().map_or(1.0, |own| own.opacity);
         let stroke_first = own.as_ref().is_some_and(|own| own.stroke_first);
@@ -376,7 +404,7 @@ impl Writer<'_> {
         glyphs(self, above);
         self.anonymous = anonymous;
         self.depth -= 1;
-        self.end_type_group(start, art);
+        self.end_type_group(n.id, start, art);
     }
 
     /// Note in [`crate::WrittenType`] how `t`, laid out as `lay`, was written: its characters as
@@ -445,6 +473,12 @@ impl Writer<'_> {
         self.opts.may_embed_whole.is_some_and(|check| !(check.0)(face))
     }
 
+    /// Whether the file can hold `face` whole, with its layout features: its file may be read, and the
+    /// embedded font can be written. Each font is tried once.
+    fn can_hold_whole_font(&self, face: &FontFace) -> bool {
+        *self.whole_fonts.borrow_mut().entry(face.id()).or_insert_with(|| !self.whole_font_refused(face) && face.can_embed_with_layout())
+    }
+
     /// Why [`Self::font_faces`] leaves the font of a glyph of `lay` out of the file, by the font's
     /// license. Color glyphs are never drawn from an embedded font, so theirs don't count.
     fn left_out_font(&self, db: &FontDb, lay: &vectorcraft_text::TextLayout) -> Option<LeftOut> {
@@ -456,6 +490,20 @@ impl Writer<'_> {
             Embedding::Whole if self.whole_font_refused(&face) => Some(LeftOut::Refused),
             Embedding::Whole | Embedding::Subset => None,
         })
+    }
+
+    /// The fonts that the file holds with their layout features, for type `t`, laid out as `lay`.
+    fn fonts_with_layout(&self, t: &TextObject, lay: &vectorcraft_text::TextLayout) -> FontsWithLayout<'_> {
+        let for_any = move |face: &FontFace| {
+            let needed = self.layout_fonts.get_or_init(|| embedded_fonts::needed_with_layout(self.doc));
+            needed.contains(&face.id()) && self.can_hold_whole_font(face)
+        };
+        FontsWithLayout::of(t, lay, |face| !self.can_hold_whole_font(face), for_any)
+    }
+
+    /// Whether the file holds the fonts of type `t`, and they draw it as its layout `lay` does.
+    fn embedded_fonts_suit(&self, db: &FontDb, t: &TextObject, lay: &vectorcraft_text::TextLayout) -> bool {
+        self.left_out_font(db, lay).is_none() && embedded_fonts_draw(t, lay, &self.fonts_with_layout(t, lay))
     }
 
     /// Text as glyph outlines: one compound path per run, or one for each of its
@@ -555,15 +603,16 @@ impl Writer<'_> {
         }
         (self.xf, self.outer_xf, self.decimals) = saved;
         self.depth -= 1;
-        self.end_type_group(start, art);
+        self.end_type_group(n.id, start, art);
     }
 
-    /// Ends the group of a type object that starts at `start`, with its content from `art` on. One without
-    /// content, as for spaces written as outlines, is taken out again, except where SVG Source shows each
-    /// object as its own element.
-    fn end_type_group(&mut self, start: usize, art: usize) {
+    /// Ends the group of the type object `id` that starts at `start`, with its content from `art` on. One
+    /// without content, as for spaces written as outlines, is taken out again, except where SVG Source shows
+    /// each object as its own element.
+    fn end_type_group(&mut self, id: NodeId, start: usize, art: usize) {
         if self.body.len() == art && !self.opts.editor_markers {
-            self.body.truncate(start);
+            let group = self.body.split_off(start);
+            self.unbind(id, &group);
         } else {
             self.line("</g>");
         }
@@ -587,7 +636,8 @@ impl Writer<'_> {
         let rtl_lines = lay.lines.iter().any(|l| l.rtl && (unfit || l.glyph_start < l.glyph_end));
         if lay.glyphs.iter().any(|g| g.rtl) || rtl_lines || rtl_runs {
             let embedded = self.opts.embed_fonts && !self.tiny();
-            let Some((rtl, lines)) = bidi_lines(t, lay).filter(|_| !embedded || embedded_fonts_draw_bidi(t, lay)) else {
+            let drawn_alike = || !embedded || embedded_fonts_draw_bidi(t, lay, &self.fonts_with_layout(t, lay));
+            let Some((rtl, lines)) = bidi_lines(t, lay).filter(|_| drawn_alike()) else {
                 self.warn("bidirectional text is outlined to preserve shaping and visual order");
                 return self.text_outlines(n, t, lay);
             };
@@ -1005,15 +1055,7 @@ impl Writer<'_> {
         let (family, weight, italic, stretch) = names.description();
         let place: FontPlace = (face.id(), weight, italic, stretch, css::folded_family(family).collect());
         *self.font_places.entry(place).or_insert_with(|| {
-            self.fonts.push(FontUse {
-                family: family.to_string(),
-                weight,
-                italic,
-                stretch,
-                face: face.clone(),
-                chars: BTreeSet::new(),
-                composed: BTreeSet::new(),
-            });
+            self.fonts.push(FontUse { family: family.to_string(), weight, italic, stretch, face: face.clone(), chars: FontChars::default() });
             self.fonts.len() - 1
         })
     }
@@ -1027,62 +1069,89 @@ impl Writer<'_> {
         if self.tiny() {
             return self.warn("SVG Tiny 1.2 has no web fonts: fonts are not embedded");
         }
-        let db = FontDb::global();
-        let plain = t.plain_text();
-        let mut face: Option<Arc<FontFace>> = None;
-        // The names of the run the glyphs are in: a run's glyphs mostly follow each other.
-        let mut run_names: Option<(usize, Arc<css::FaceNames>)> = None;
-        // The run and font of the last glyph, and their place in `self.fonts`.
-        let mut last: Option<(usize, u32, usize)> = None;
-        for (i, g) in lay.glyphs.iter().enumerate() {
-            let Some(st) = t.runs.get(g.run).map(|r| &r.style) else { continue };
-            // A colour font's subset would hold no bitmaps or COLR layers: its emoji are left to the
-            // viewer.
-            if g.image.is_some() || g.colour.is_some() {
-                self.warn("colour emoji fonts are not embedded: viewers show emoji in their own fonts");
-                continue;
+        if lay.glyphs.iter().any(|g| g.image.is_some() || g.colour.is_some()) {
+            self.warn("colour emoji fonts are not embedded: viewers show emoji in their own fonts");
+        }
+        for used in embedded_fonts::used_fonts(t, lay) {
+            let Some(st) = t.runs.get(used.run).map(|r| &r.style) else { continue };
+            let names = self.face_names(st);
+            let at = self.font_place(&used.face, &names);
+            if let Some(font) = self.fonts.get_mut(at) {
+                font.chars.append(used.chars);
             }
-            if face.as_ref().is_none_or(|f| f.id() != g.font_id) {
-                face = db.face_by_id(g.font_id);
-            }
-            let Some(f) = &face else { continue };
-            let names = match &run_names {
-                Some((run, names)) if *run == g.run => names.clone(),
-                _ => {
-                    let names = self.face_names(st);
-                    run_names = Some((g.run, names.clone()));
-                    names
-                }
+        }
+    }
+
+    /// The font file to embed for the characters `chars` that `used` takes from its face: a subset, or
+    /// the whole face with a note that says why. One that [`crate::ExportOptions::may_embed_whole`]
+    /// refuses to embed whole is subset where it can be. A warning says when a subset takes away what
+    /// places the marks and joins the letters of type that needs it, and when a style of a variable
+    /// font can't place the marks exactly. `None`, with a warning, when the font is left out of the file.
+    fn embedded_font(&mut self, used: &FontUse, chars: &[char]) -> Option<vectorcraft_text::embed::EmbeddedFont> {
+        let face = &used.face;
+        let name = format!("{} {}", face.family, face.style);
+        let refused = self.whole_font_refused(face);
+        let by_layout = used.chars.need_layout(face);
+        let embedded = if refused || !by_layout { face.embed_subset(chars) } else { face.embed_with_layout(chars) };
+        let Some(font) = embedded else {
+            let why = if face.embedding() == vectorcraft_text::embed::Embedding::Forbidden {
+                format!("the license of the font {name} doesn't allow embedding")
+            } else {
+                format!("the font {name} can't be written into the file")
             };
-            let at = match last {
-                Some((run, id, at)) if (run, id) == (g.run, f.id()) => at,
-                _ => {
-                    let at = self.font_place(f, &names);
-                    last = Some((g.run, f.id(), at));
-                    at
-                }
-            };
-            let Some(FontUse { chars, composed, .. }) = self.fonts.get_mut(at) else { continue };
-            // As written: a list marker's characters, a hyphen where a line breaks, capitals for All
-            // Caps, the style's Digits, the character a repeat mark is drawn as.
-            if let Some(c) = shown_repeat(lay, i, g) {
-                chars.insert(c);
-                continue;
+            self.warn(&format!("{why}: viewers show its type in their own fonts"));
+            return None;
+        };
+        match (font.subset, refused) {
+            (true, _) if by_layout => {
+                let why = if refused { "its file is outside the allowed read scope" } else { "it can't be written whole" };
+                self.warn(&format!(
+                    "the font {name} is embedded without the layout features that place its marks and join its letters: they need the whole font, and {why}"
+                ));
             }
-            let src = lay
-                .marker_text(i)
-                .unwrap_or_else(|| if g.len == 0 { drawn_hyphen(g).unwrap_or("-") } else { plain.get(g.byte..g.byte + g.len).unwrap_or("") });
-            let src: String = src.chars().filter(|c| !c.is_control() && *c != '\u{ad}').collect();
-            let shown = vectorcraft_text::cased_text(&src, st.digits, st.all_caps);
-            chars.extend(shown.chars());
-            // Keep the parts of decomposed characters and each letter formed during composition.
-            composed.extend(f.composed_in_cluster(&shown));
+            (true, _) => {}
+            (false, true) => {
+                self.warn(&format!(
+                    "the font {name} can only be embedded whole, and its file is outside the allowed read scope: viewers show its type in their own fonts"
+                ));
+                return None;
+            }
+            (false, false) => {
+                let why = if face.embedding() == vectorcraft_text::embed::Embedding::Whole {
+                    "its license doesn't allow subsetting"
+                } else if by_layout {
+                    "a subset would lose the layout features that place its marks and join its letters"
+                } else {
+                    "its outlines can't be subset"
+                };
+                self.note_setting(&format!("the font {name} is embedded whole: {why}"));
+                self.warn_of_layout(used, &name, by_layout);
+            }
+        }
+        Some(font)
+    }
+
+    /// The warnings about type that the face of `used`, named `name` and embedded whole, sets by its
+    /// layout features otherwise than the layout does: marks of a style of a variable font, when type
+    /// needs those features (`by_layout`), and complex scripts that a Standard composer leaves unshaped.
+    fn warn_of_layout(&mut self, used: &FontUse, name: &str, by_layout: bool) {
+        let face = &used.face;
+        if by_layout && face.marks_vary() {
+            self.warn(&format!(
+                "the font {name} is embedded with the positions its marks have in the font's default style: they may be slightly off in this one"
+            ));
+        }
+        // The static font of a variable font's style has layout features only where type needs them.
+        let has_features = by_layout || face.variations().is_empty();
+        if has_features && face.needs_layout_for(&used.chars.unshaped.iter().copied().collect::<Vec<_>>()) {
+            self.warn(&format!(
+                "type in {name} is set by a Standard composer, which doesn't join letters or place marks: the font is embedded whole, so viewers may do so"
+            ));
         }
     }
 
     /// The `@font-face` rules of the faces type uses ([`ExportOptions::embed_fonts`]): each face
-    /// subset to its characters (whole when its licence forbids subsetting, left out with a
-    /// warning when it forbids embedding or [`ExportOptions::may_embed_whole`] refuses it). Faces
+    /// subset to its characters, whole or left out ([`Self::embedded_font`]). Faces
     /// sharing a description, as a face and those drawn for the characters it lacks do, cover their
     /// own characters (`unicode-range`); where two of them share characters as well, a warning says
     /// that browsers draw those in one of the faces.
@@ -1099,7 +1168,7 @@ impl Writer<'_> {
                 .get(..i)
                 .unwrap_or_default()
                 .iter()
-                .any(|o| described_alike(o, u) && o.face.id() != u.face.id() && !o.chars.is_disjoint(&u.chars));
+                .any(|o| described_alike(o, u) && o.face.id() != u.face.id() && !o.chars.written.is_disjoint(&u.chars.written));
             if clash && !clashing.iter().any(|f| css::same_family(f, &u.family)) {
                 clashing.push(&u.family);
             }
@@ -1110,25 +1179,12 @@ impl Writer<'_> {
             ));
         }
         for u in &uses {
-            let chars: Vec<char> = u.chars.union(&u.composed).copied().collect();
-            let name = format!("{} {}", u.face.family, u.face.style);
-            let Some(font) = u.face.embed(&chars) else {
-                self.warn(&format!("the licence of the font {name} doesn't allow embedding: viewers show its type in their own fonts"));
-                continue;
-            };
-            if !font.subset {
-                if self.whole_font_refused(&u.face) {
-                    self.warn(&format!(
-                        "the font {name} can only be embedded whole, and its file is outside the allowed read scope: viewers show its type in their own fonts"
-                    ));
-                    continue;
-                }
-                self.note_setting(&format!("the font {name} is embedded whole: its licence doesn't allow subsetting"));
-            }
+            let chars: Vec<char> = u.chars.written.union(&u.chars.composed).copied().collect();
+            let Some(font) = self.embedded_font(u, &chars) else { continue };
             let alike: Vec<&FontUse> = uses.iter().filter(|o| described_alike(o, u)).collect();
             let range = if alike.len() > 1 {
                 // A character written in another of the faces stays with that face.
-                let own = |c: &char| u.chars.contains(c) || !alike.iter().any(|o| o.chars.contains(c));
+                let own = |c: &char| u.chars.written.contains(c) || !alike.iter().any(|o| o.chars.written.contains(c));
                 format!(";unicode-range:{}", unicode_range(&chars.iter().copied().filter(own).collect()))
             } else {
                 String::new()
@@ -1273,6 +1329,18 @@ fn uses_retained_boundaries(db: &FontDb, text: &TextObject, layout: &vectorcraft
     let svg = vectorcraft_text::layout(db, &svg_text);
     let geometry = |g: &vectorcraft_text::PositionedGlyph| (g.font_id, g.gid, g.byte, g.len, g.origin, g.advance);
     !layout.glyphs.iter().map(geometry).eq(svg.glyphs.iter().map(geometry))
+}
+
+/// The bytes of `plain`, the text of `t`, in each paragraph that a Standard composer sets, which leaves
+/// complex scripts unshaped, each with the line break that ends it. In the order of the text.
+fn standard_paragraphs(t: &TextObject, plain: &str) -> Vec<std::ops::Range<usize>> {
+    let mut start = 0;
+    let paragraphs = plain.split('\n').enumerate().map(|(i, text)| {
+        let bytes = start..start + text.len() + 1;
+        start = bytes.end;
+        (i, bytes)
+    });
+    paragraphs.filter(|(i, _)| !t.para_at(*i).composer.shapes_complex_scripts()).map(|(_, bytes)| bytes).collect()
 }
 
 /// The printable character mapped to the hyphen glyph in its face, or none when it needs outlines.
@@ -1708,7 +1776,9 @@ fn repeat_widen(g: &vectorcraft_text::PositionedGlyph, cluster: &str) -> f64 {
 /// caps are upper case. Unless `fewer`, a line that is justified or composed with Mojikumi also
 /// starts a new segment at each character the layout draws elsewhere than a reader continuing
 /// the segment would ([`reader_advances`]): a Justify All line's letter gaps, the gaps between
-/// the characters of a justified Japanese line, and the spacing Mojikumi changes. Type the layout
+/// the characters of a justified Japanese line, and the spacing Mojikumi changes. Mojikumi in type
+/// without characters it spaces ([`vectorcraft_text::TextLayout::mojikumi_applies`]) needs no look at a
+/// reader's advances, unless a character is scaled unevenly, turned or has space before it. Type the layout
 /// spaces itself ([`layout_spaces`]) does so on every line, its list markers included. Text with Insert
 /// Aki or Tsume does so on every line, with `fewer` too.
 fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -> Vec<Line> {
@@ -1720,6 +1790,10 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
     let own_spacing = !fewer && layout_spaces(t, lay);
     let spaced_markers = lay.markers.iter().filter(|m| own_spacing && layout_spaces_marker(t, lay, m));
     let marker_chars: HashMap<usize, &str> = spaced_markers.filter_map(|m| marker_characters(t, lay, m)).flatten().collect();
+    // Mojikumi, which new type always has, spaces only Japanese characters. Other type needs a reader's
+    // advances only where its characters are stretched, turned or moved along the line.
+    let placed = |st: &CharStyle| uneven_scale(st) || st.rotation != 0.0 || st.kerning_before != 0.0;
+    let mojikumi_places = !fewer && (lay.mojikumi_applies(&plain) || t.runs.iter().any(|r| placed(&r.style)));
     for line in &lay.lines {
         let drawn_by = lines_by(lay, line);
         let para = plain.as_bytes().get(..line.start).map_or(0, |b| b.iter().filter(|&&c| c == b'\n').count());
@@ -1729,8 +1803,8 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
         // Justification…'s Desired word and letter spacing and glyph scaling move characters from
         // where a reader draws them, on every line (Block's word gap among them).
         let spaced = !fewer && !t.layout_justification(style).desired_is_default();
-        let mojikumi = !style.mojikumi.is_none() || style.mojikumi_roman_spacing() != (0, 0);
-        let reader = if aki || split_words || spaced || own_spacing || (!fewer && mojikumi) {
+        let mojikumi = mojikumi_places && (!style.mojikumi.is_none() || style.mojikumi_roman_spacing() != (0, 0));
+        let reader = if aki || split_words || spaced || own_spacing || mojikumi {
             Some(&*kerned.get_or_insert_with(|| reader_advances(t, lay, true)))
         } else {
             None
@@ -1985,11 +2059,8 @@ fn breaks_decorations(t: &TextObject, line: &Line) -> bool {
             return false;
         }
         let gap = b.x - (a.x + a.advance * a.scale);
-        gap > PLACE_TOLERANCE
-            || (gap < -PLACE_TOLERANCE
-                && !first.fill.is_none()
-                && !last.fill.is_none()
-                && !(matches!(first.fill, Paint::Solid { .. }) && matches!(last.fill, Paint::Solid { .. })))
+        let opaque = |st: &CharStyle| matches!(st.fill, Paint::Solid { .. }) && st.fill_opacity >= 1.0;
+        gap > PLACE_TOLERANCE || (gap < -PLACE_TOLERANCE && !first.fill.is_none() && !last.fill.is_none() && !(opaque(first) && opaque(last)))
     })
 }
 
@@ -2361,48 +2432,49 @@ fn bidi_line(t: &TextObject, line: BidiSource, rtl: bool) -> BidiLine {
 /// Whether the fonts embedded for bidirectional type `t`, laid out as `lay`, draw its characters as
 /// the layout does. A subset holds each character's own glyph and none of the font's layout features
 /// ([`FontFace::embed`]), so it has no joined, mirrored or combined forms, no ligatures or kerning
-/// and no marks placed on their letters. A line is one text chunk: a left-to-right word drawn wider
-/// or narrower would move the right-to-left characters beside it too, and the runs after its own. A
-/// left-to-right line of one run has neither: it is drawn as in left-to-right type, which is live with
-/// a subset whether the font kerns it or not.
-fn embedded_fonts_draw_bidi(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> bool {
-    embedded_fonts_draw_lines(t, lay, |line| line.iter().all(|g| !g.rtl) && line.windows(2).all(|w| matches!(w, [a, b] if a.run == b.run)))
+/// and no marks placed on their letters. The fonts that `fonts` lists have those features, which the
+/// settings written for the type turn on and off ([`own_paint::settings_suit_other_fonts`]). A line is one
+/// text chunk: a left-to-right word drawn wider or narrower would move the right-to-left characters
+/// beside it too, and the runs after its own. A left-to-right line of one run has neither: it is drawn
+/// as in left-to-right type, which is live also where its fonts draw it differently.
+fn embedded_fonts_draw_bidi(t: &TextObject, lay: &vectorcraft_text::TextLayout, fonts: &FontsWithLayout) -> bool {
+    embedded_fonts_draw_lines(t, lay, fonts, |line| line.iter().all(|g| !g.rtl) && line.windows(2).all(|w| matches!(w, [a, b] if a.run == b.run)))
 }
 
 /// Whether the embedded fonts draw every character of type `t` as its layout `lay` does, as
 /// [`embedded_fonts_draw_bidi`] asks of all but its plain lines.
-fn embedded_fonts_draw(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> bool {
-    !lay.lines.is_empty() && embedded_fonts_draw_lines(t, lay, |_| false)
+fn embedded_fonts_draw(t: &TextObject, lay: &vectorcraft_text::TextLayout, fonts: &FontsWithLayout) -> bool {
+    !lay.lines.is_empty() && embedded_fonts_draw_lines(t, lay, fonts, |_| false)
 }
 
 /// [`embedded_fonts_draw_bidi`], with the lines that `spared` picks out taken to be drawn alike.
 fn embedded_fonts_draw_lines(
     t: &TextObject,
     lay: &vectorcraft_text::TextLayout,
+    fonts: &FontsWithLayout,
     spared: impl Fn(&[&vectorcraft_text::PositionedGlyph]) -> bool,
 ) -> bool {
-    use vectorcraft_text::embed::Embedding;
     let db = FontDb::global();
     let plain = t.plain_text();
-    // The face of the glyph before, and whether it is embedded without its layout features.
-    let mut last: Option<(Arc<FontFace>, bool)> = None;
+    // Color glyphs are not embedded, and a character without ink or room (a direction mark, a soft
+    // return, a soft hyphen) looks the same in any font.
+    let same_in_any = |g: &vectorcraft_text::PositionedGlyph| {
+        g.image.is_some() || g.colour.is_some() || (g.outline.elements().is_empty() && g.advance.abs() <= PLACE_TOLERANCE)
+    };
+    // The run and face of the glyph before, and whether the file holds the face without the layout
+    // features that the layout used. The type isn't live in a font whose license forbids embedding.
+    let mut last: Option<(usize, Arc<FontFace>, bool)> = None;
     let mut draws = |line: &[&vectorcraft_text::PositionedGlyph], i: usize, g: &vectorcraft_text::PositionedGlyph| {
-        // Color glyphs are not embedded, and a character without ink or room (a direction mark, a
-        // soft return, a soft hyphen) looks the same in any font.
-        if g.image.is_some() || g.colour.is_some() || (g.outline.elements().is_empty() && g.advance.abs() <= PLACE_TOLERANCE) {
+        if same_in_any(g) {
             return true;
         }
-        if last.as_ref().is_none_or(|(face, _)| face.id() != g.font_id) {
+        if last.as_ref().is_none_or(|(run, face, _)| (*run, face.id()) != (g.run, g.font_id)) {
             last = db.face_by_id(g.font_id).map(|face| {
-                let bare = match face.embedding() {
-                    Embedding::Subset => true,
-                    Embedding::Whole => !face.variations().is_empty(),
-                    Embedding::Forbidden => false,
-                };
-                (face, bare)
+                let bare = face.embedding() != vectorcraft_text::embed::Embedding::Forbidden && !fonts.hold_alike(&face, g);
+                (g.run, face, bare)
             });
         }
-        let Some((face, _)) = last.as_ref().filter(|(_, bare)| *bare) else { return true };
+        let Some((_, face, _)) = last.as_ref().filter(|(.., bare)| *bare) else { return true };
         let Some(st) = t.runs.get(g.run).map(|r| &r.style) else { return false };
         let shown = shown_text(plain.get(g.byte..g.byte + g.len).unwrap_or(""), st);
         // A character shown as several (`ß` in All Caps) has a glyph for each of them, in order.
@@ -2423,12 +2495,14 @@ fn embedded_fonts_draw_lines(
         // A subset leaves out a character the font has no glyph for, and a viewer draws it in another font.
         unkerned && at_pen && g.gid != 0 && face.glyph_for(c) == g.gid
     };
-    lay.lines.iter().all(|line| {
+    let written = |line: &vectorcraft_text::LineInfo| {
         let end = line.start + written_text(&plain, line).unwrap_or("").len();
         let glyphs = lay.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default();
-        let written: Vec<_> = glyphs.iter().filter(|g| g.byte < end).collect();
-        spared(&written) || written.iter().enumerate().all(|(i, g)| draws(&written, i, g))
-    })
+        glyphs.iter().filter(|g| g.byte < end).collect::<Vec<_>>()
+    };
+    let lines: Vec<_> = lay.lines.iter().map(written).filter(|line| !spared(line)).collect();
+    let glyphs = lines.iter().flatten().copied().filter(|g| !same_in_any(g));
+    own_paint::settings_suit_other_fonts(t, glyphs, fonts) && lines.iter().all(|line| line.iter().enumerate().all(|(i, g)| draws(line, i, g)))
 }
 
 /// Whether line `line` of a layout of `plain`, whose runs start at the bytes `starts`, wraps or goes

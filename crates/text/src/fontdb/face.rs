@@ -415,6 +415,22 @@ impl FontFace {
     pub(crate) fn skrifa(&self) -> Option<skrifa::FontRef<'_>> {
         skrifa::FontRef::from_index(self.data(), self.index).ok()
     }
+    /// Does the face have a table of glyphs with colours of their own: colour bitmaps, COLR layers or
+    /// SVG documents?
+    pub fn has_colour_glyphs(&self) -> bool {
+        self.colour_bitmaps || self.colour_layers || self.svg_glyphs
+    }
+    /// Does glyph `gid` have COLR layers, an SVG document or a PNG bitmap within the size limits?
+    /// Read from the face's tables without drawing the glyph, so [`crate::FontDb::colour_content`]
+    /// can still give none, for a bitmap, layers or a document that do not read.
+    pub fn is_colour_glyph(&self, gid: u32) -> bool {
+        self.has_colour_glyphs()
+            && self.skrifa().is_some_and(|f| {
+                self.colour_layers && crate::colr::has_colour_glyph(&f, gid)
+                    || self.svg_glyphs && crate::svg_glyph::has_document(&f, gid)
+                    || self.colour_bitmaps && crate::bitmap::has_image(&f, gid)
+            })
+    }
     /// The face's nominal map from Unicode characters to glyphs: from a Unicode or symbol table, or
     /// from the Mac Roman table of a font with neither. Empty for a font with no table it reads,
     /// `None` when the font cannot be read. Reading it does not unpack a packed font.
@@ -520,6 +536,10 @@ impl FontFace {
     /// Does the face map `c` to a glyph?
     pub fn covers(&self, c: char) -> bool {
         self.character_map().is_some_and(|m| m.map(c).is_some())
+    }
+    /// Does the face map every character that `font` maps?
+    pub(super) fn covers_font(&self, font: &skrifa::FontRef<'_>) -> bool {
+        self.character_map().is_some_and(|own| CharacterMap::new(font).mappings().all(|(c, _)| own.map(c).is_some()))
     }
     /// Units per em.
     pub fn units_per_em(&self) -> f64 {

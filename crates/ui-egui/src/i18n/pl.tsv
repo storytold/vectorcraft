@@ -508,7 +508,7 @@
 	All on Same Layers	Wszystko na tych samych warstwach
 	Direction Handles	Uchwyty kierunkowe
 	Brush Strokes	Pociągnięcia pędzla
-	Bristle Brush Strokes	Pociągnięcia pędzla włosiankowego
+	Bristle Brush Strokes	Pociągnięcia pędzla z włosia
 	Clipping Masks	Maski przycinające
 	Slices	Plasterki
 	Stray Points	Zbłąkane punkty
@@ -1186,10 +1186,10 @@ lighting	Light	Światło
 	Home	Strona startowa
 	Import Keyboard Shortcuts…	Importuj skróty klawiaturowe…
 	Justify all lines	Justuj wszystkie wiersze
-	Align Top	Wyrównaj do góry
-	Align Center	Wyrównaj pionowo do środka
-	Align Bottom	Wyrównaj do dołu
-	Justify Vertically	Justuj w pionie
+	Align Text to Top	Wyrównaj do góry
+	Center Text Vertically	Wyrównaj pionowo do środka
+	Align Text to Bottom	Wyrównaj do dołu
+	Justify Text Vertically	Justuj w pionie
 	Justify with last line aligned left	Justuj z ostatnim wierszem do lewej
 	Keyboard Shortcut Conflicts	Konflikty skrótów klawiaturowych
 	Keyboard Shortcut Set	Zestaw skrótów klawiaturowych
@@ -1672,7 +1672,7 @@ lighting	Light	Światło
 	Use Non-Zero Winding Fill Rule	Użyj reguły wypełniania niezerowego
 	List View	Widok listy
 	New Art Brush from Selection	Nowy pędzel artystyczny z zaznaczenia
-	New Bristle Brush	Nowy pędzel włosiankowy
+	New Bristle Brush	Nowy pędzel z włosia
 	New Calligraphic Brush	Nowy pędzel kaligraficzny
 	New Pattern Brush from Selection	Nowy pędzel wzorka z zaznaczenia
 	New Scatter Brush from Selection	Nowy pędzel rozproszony z zaznaczenia
@@ -2578,7 +2578,7 @@ digits	Malayalam	Malajalam
 	The key color becomes the stroke color. The other colors shift their hue by the same amount and keep their saturation and brightness.	Kolor kluczowy staje się kolorem obrysu. Pozostałe kolory przesuwają się po kole barw o tyle samo co kolor kluczowy i zachowują nasycenie oraz jasność.
 	Size:	Rozmiar:
 	Calligraphic Brush Options	Opcje pędzla kaligraficznego
-	Bristle Brush Options	Opcje pędzla włosiankowego
+	Bristle Brush Options	Opcje pędzla z włosia
 	Roundness	Okrągłość
 	Roundness:	Okrągłość:
 	Shape:	Kształt:
@@ -2830,8 +2830,10 @@ digits	Malayalam	Malajalam
 	Bevel	Ścięte
 	A lower value follows the stroke closely; a higher one gives fewer points and smoother curves.	Niższa wartość ściśle odwzorowuje pociągnięcie; wyższa daje mniej punktów i gładsze krzywe.
 	Accurate	Dokładnie
-	Close paths when ends are within:	Zamykaj ścieżki, gdy końce są w odległości:
-	Edit selected paths within:	Edytuj zaznaczone ścieżki w odległości:
+	Close paths when ends are within	Zamykaj ścieżki, gdy końce są w odległości
+	Edit selected paths	Edytuj zaznaczone ścieżki
+	Edit selected paths within	Edytuj zaznaczone ścieżki w odległości
+	Within:	W odległości:
 	Fidelity:	Wierność:
 	Fill new strokes	Wypełniaj nowe pociągnięcia
 	Alt key toggles to Smooth Tool	Klawisz Alt przełącza na narzędzie Wygładzanie
@@ -3531,7 +3533,7 @@ antiAlias	Sharp	Ostre
 	Art	Artystyczny
 	Bearing	Kierunek
 	Stylus Wheel	Kółko pióra
-	Bristle	Włosiankowy
+	Bristle	Z włosia
 	Calligraphic	Kaligraficzny
 	Dots	Kropki
 	Fixed	Stały
@@ -3640,7 +3642,7 @@ theme	Appearance	Wygląd
 @msg	no path painted with a brush is selected	nie zaznaczono ścieżki malowanej pędzlem
 @msg	the selected paths are painted with brushes of different types	zaznaczone ścieżki są malowane pędzlami różnych typów
 @msg	give `params` or `reset`, not both	podaj `params` albo `reset`, nie oba
-@msg	a bristle brush has no options of its own on a path	pędzel włosiankowy nie ma własnych opcji na ścieżce
+@msg	a bristle brush has no options of its own on a path	pędzel z włosia nie ma własnych opcji na ścieżce
 	Current Brush	Bieżący pędzel
 	Current Symbol	Bieżący symbol
 	Delete Brush	Usuń pędzel
@@ -3667,7 +3669,7 @@ theme	Appearance	Wygląd
 	Calligraphic Brush	Pędzel kaligraficzny
 	Scatter Brush	Pędzel rozproszony
 	Art Brush	Pędzel artystyczny
-	Bristle Brush	Pędzel włosiankowy
+	Bristle Brush	Pędzel z włosia
 	Pattern Brush	Pędzel wzorka
 	missing from the Brushes panel	brak w panelu Pędzle
 	built in	wbudowany
@@ -5799,7 +5801,7 @@ liquify-list-end	{0}, {1}	{0} i {1}
 @msg	no blend options	brak opcji przejścia
 @msg	no bounds	brak granic
 @msg	no brush named `{name}`	brak pędzla o nazwie `{name}`
-@msg	a bristle brush name can have at most {max} characters: `{name}` has {count}	nazwa pędzla włosiankowego może mieć najwyżej {max} znaków (liczba znaków w `{name}`: {count})
+@msg	a bristle brush name can have at most {max} characters: `{name}` has {count}	nazwa pędzla z włosia może mieć najwyżej {max} znaków (liczba znaków w `{name}`: {count})
 @msg	no brush selected	nie zaznaczono pędzla
 @msg	brushes move only within their type	pędzle można przesuwać tylko w obrębie ich typu
 @msg	no catalog	brak katalogu
@@ -7877,7 +7879,7 @@ axis	Y Axis	Oś Y
 	Charge Wave	Fala ładunku
 	Spark Trail	Ślad iskier
 	Calligraphic Nibs	Stalówki kaligraficzne
-	Bristle Brushes	Pędzle włosiankowe
+	Bristle Brushes	Pędzle z włosia
 	Fine Liner	Cienka linia
 	Pointed Flat	Szpiczasty płaski
 	Stubby Round	Krótki okrągły
@@ -11102,3 +11104,26 @@ breakText	Glyphs	Glify
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Edytuj oryginał w:
 file-filter	Applications	Aplikacje
+
+# AI-assisted clean-room interface additions; reviewed by the contributor, a native Polish speaker.
+	The document was reverted. Reopen this dialog to continue.	Przywrócono dokument. Otwórz ponownie to okno dialogowe, aby kontynuować.
+	Finish the active edit first.	Najpierw zakończ bieżącą edycję.
+	This dialog was opened in a different document.	To okno dialogowe zostało otwarte w innym dokumencie.
+	Select a Repeater.	Zaznacz powielacz.
+	Remove master	Usuń wzorzec
+	Remove instance	Usuń instancję
+
+# Batch action folder and error-report labels (AI-assisted clean-room drafts; reviewed by the contributor, a native Polish speaker).
+	Source Folder	Folder źródłowy
+	Destination Folder	Folder docelowy
+	Error Log	Dziennik błędów
+	Text File	Plik tekstowy
+	Stop on Errors ended the batch at this error.	Przetwarzanie wsadowe zatrzymano na tym błędzie zgodnie z ustawieniem zatrzymywania po błędzie.
+
+# AI-assisted Polish terminology and labels; based on the English UI strings.
+	Repeater	Powielacz
+	Repeater Tool	Narzędzie Powielacz
+	Repeater Options	Opcje powielacza
+	Stop on Errors	Zatrzymuj po błędzie
+	Log Errors to File	Zapisuj błędy do pliku
+	Error Log:	Dziennik błędów:

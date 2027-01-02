@@ -619,6 +619,7 @@ fn run_replace_answer(app: &mut VectorcraftApp, answered: Option<(DialogResult<P
     {
         let all: Vec<String> = r.files.iter().chain(&r.allowed).cloned().collect();
         crate::io::save::allow_replacing(app, &all);
+        crate::io::own_file::note_approved(app, &r.files);
         let ReplaceFiles { scope, automated, then, .. } = r;
         let result = as_answered(app, scope, automated, |app| match question {
             Some(question) => run_answered(app, question, false, then),

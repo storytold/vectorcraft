@@ -92,7 +92,7 @@ log = { workspace = true }
 brotli-decompressor = { version = "6", default-features = false, features = ["std"] }
 # The digest of a document file's bytes as a save streams them (`src/io/save.rs`), the same SHA-256
 # the file watcher takes. Already in Cargo.lock.
-sha2 = { version = "0.10", default-features = false }
+sha2 = { workspace = true }
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 # Expire failures in the DWG conversion cache with the page clock.
@@ -150,8 +150,12 @@ vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-testkit = { workspace = true }
 # FreeHand data built in code, for the clipboard tests.
 vectorcraft-freehand = { workspace = true, features = ["synth"] }
-vectorcraft-doc = { workspace = true, features = ["swatch-scans", "visual-box-count", "image-room"] }
+vectorcraft-doc = { workspace = true, features = ["swatch-scans", "symbol-read-count", "visual-box-count", "image-room"] }
+# A folder whose flush does not answer, for the Data Recovery tests.
+vectorcraft-format = { workspace = true, features = ["test-access"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
+# The offsets the effect dialog's preview makes on its own threads.
+vectorcraft-effects = { workspace = true, features = ["work-count"] }
 # A variable font built in code (no font file is committed).
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }

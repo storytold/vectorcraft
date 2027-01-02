@@ -1012,6 +1012,51 @@ fn effect_commands_refuse_an_undefaulted_parameter_of_the_wrong_type() {
     assert_eq!(st.doc.layers[0].children().unwrap()[0].appearance.effects[0].params["width"], json!("10 pt"));
 }
 
+/// A word that is none of an effect's choices is refused where the effect is applied and edited, also in a batch, and
+/// the document stays as it was. An effect that stores one takes an edit of another value, and a saved step with one
+/// still plays.
+#[test]
+fn effect_commands_refuse_a_word_that_is_no_choice() {
+    use vectorcraft_render::effects::choice_words;
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.history.undo.len(), st.doc.clone())
+    };
+    let before = state(&s);
+    let apply = |effect: &str, params| json!({"effect": effect, "params": params});
+    for (effect, key) in [
+        ("path.offsetPath", "joins"),
+        ("distort.zigZag", "points"),
+        ("warp.arc", "orientation"),
+        ("texture.grain", "grainType"),
+        ("addon.path.split", "anchors"),
+    ] {
+        let words = choice_words(effect, key).unwrap().words.join(", ");
+        for (command, value) in [("effect.apply", json!("sideways")), ("appearance.addEffect", json!(null))] {
+            let e = s.execute(command, &apply(effect, json!({key: value}))).unwrap_err().to_string();
+            assert!(e.contains(key) && e.contains(&words), "{command} {effect}: {e}");
+            assert_eq!(state(&s), before, "{command} {effect}");
+        }
+    }
+    let step = json!({"command": "effect.setParams", "params": {"index": 0, "params": {"joins": "sideways"}}});
+    let batch = json!({"commands": [{"command": "effect.apply", "params": apply("path.offsetPath", json!({}))}, step]});
+    assert!(s.execute("command.batch", &batch).unwrap_err().to_string().contains("joins"));
+    assert_eq!(state(&s), before);
+
+    s.execute("effect.apply", &apply("path.offsetPath", json!({"joins": "Round"}))).unwrap();
+    let applied = state(&s);
+    assert!(s.execute("effect.setParams", &json!({"index": 0, "params": {"joins": "sideways"}})).unwrap_err().to_string().contains("joins"));
+    assert_eq!(state(&s), applied);
+    s.replay("effect.setParams", &json!({"index": 0, "params": {"joins": "sideways"}})).unwrap();
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"offset": 4}})).unwrap();
+    let st = s.doc().unwrap();
+    let stored = &st.doc.layers[0].children().unwrap()[0].appearance.effects[0].params;
+    assert_eq!((&stored["joins"], stored["offset"].as_f64()), (&json!("sideways"), Some(4.0)));
+}
+
 #[test]
 fn on_art_effects_require_a_whole_path() {
     let mut s = Session::new();

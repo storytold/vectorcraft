@@ -19,6 +19,10 @@
 //!   point: fills are polygons cut to the picture's frame, strokes their filled outlines, and images
 //!   24-bit pixel maps over white (see `pict`).
 //!
+//! In all three, opaque white art in Difference or Exclusion becomes an inversion of the art below it under
+//! the conditions in `docs/mcp.md`. All other art in a blending mode is written as it shows over nothing,
+//! with a warning.
+//!
 //! [`import`] reads either format (an EMF with its EMF+ records too, through `craft_metafile`)
 //! into a document of one artboard (the picture's frame) and one layer: paths with fills and
 //! strokes, clipping, images and text. Records it doesn't read are skipped, with one warning.
@@ -41,14 +45,19 @@ mod bytes;
 mod dib;
 mod encode;
 mod import;
+mod note_kind;
 mod pict;
 mod scene;
 mod source;
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use craft_geom::Rect;
+pub use note_kind::is_loss;
 pub use source::ReadError;
-use vectorcraft_doc::Document;
 use vectorcraft_doc::source::Source;
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_baked_lobe_fallbacks, with_lobe_fallback};
 
 /// A metafile format: the Windows metafiles, and QuickDraw pictures, which [`export`] writes and
@@ -181,7 +190,9 @@ fn write_region(doc: &Document, region: Rect, kind: Kind) -> Result<Output, Stri
 
 /// The scene of `doc` over `region` as the writer of `kind` takes it.
 fn scene_for(doc: &Document, region: Rect, kind: Kind) -> scene::Scene<'_> {
-    scene::Scene::new(doc, region, kind == Kind::Emf).with_outlined_pen(kind == Kind::Pict)
+    scene::Scene::new(doc, region, kind == Kind::Emf)
+        .with_outlined_pen(kind == Kind::Pict)
+        .with_inversions(encode::units_per_point(region, kind), encode::most_units(kind))
 }
 
 /// A fill or a stroke of the visible art, in document space ([`painted_layers`]).
@@ -223,6 +234,9 @@ pub struct PaintedLayers {
     /// Visible images that could be decoded were left out (one that can't be decoded has its own
     /// warning).
     pub images: bool,
+    /// The lists hold paths of a group of the document that does not clip. The groups in the art of
+    /// symbols, brushes and live objects do not count.
+    pub groups: bool,
     /// The swatches the paints name: the document's, and those of the documents it places. Each solid
     /// color is as the document shows it ([`vectorcraft_doc::inks::shown_solid`]).
     pub swatches: Vec<vectorcraft_color::Swatch>,
@@ -246,16 +260,20 @@ pub fn painted_layers(doc: &Document, region: Rect) -> Result<PaintedLayers, Str
 fn painted_layers_inner(doc: &Document, region: Rect) -> Result<PaintedLayers, String> {
     check_regions(&[region])?;
     let layers = vectorcraft_effects::WrittenLayers { non_printing: true, ..Default::default() };
+    let mut groups = HashSet::new();
+    plain_groups(&doc.layers, &mut groups);
     let drawn = doc.with_open_fills_hidden();
     let baked = vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(&drawn), false, layers);
     let doc = baked.as_ref().unwrap_or(&drawn);
-    let (by_layer, mut warnings) = scene::Scene::new(doc, region.abs(), false).run_by_layer();
-    let mut out = PaintedLayers::default();
+    let (by_layer, mut warnings, groups) = scene::Scene::new(doc, region.abs(), false).with_groups(groups).run_by_layer();
+    let mut out = PaintedLayers { groups, ..PaintedLayers::default() };
     for (layer, ops) in doc.layers.iter().zip(by_layer) {
         let mut painted = Vec::with_capacity(ops.len());
         for op in ops {
             match op {
-                scene::Op::Fill { path, rule, rgb, paint } => painted.push(Painted::Fill { path, rule, rgb, paint }),
+                scene::Op::Fill { path, rule, rgb, paint, .. } => painted.push(Painted::Fill { path, rule, rgb, paint }),
+                // This scene has no inversions: it leaves the art that would be one white.
+                scene::Op::Invert { path, rule } => painted.push(Painted::Fill { path, rule, rgb: [255; 3], paint: None }),
                 scene::Op::Stroke { path, pen } => painted.push(Painted::Stroke {
                     path,
                     rgb: pen.rgb,
@@ -279,6 +297,19 @@ fn painted_layers_inner(doc: &Document, region: Rect) -> Result<PaintedLayers, S
     out.warnings = warnings;
     out.swatches = doc.swatches_iter().map(|s| shown_swatch(doc, s)).collect();
     Ok(out)
+}
+
+/// Adds the ids of the groups in `nodes` that do not clip, at any depth of layers and groups. Baking
+/// keeps the id of a group on the art it makes of it.
+fn plain_groups(nodes: &[Arc<Node>], ids: &mut HashSet<NodeId>) {
+    for n in nodes {
+        if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } = &n.kind {
+            if matches!(n.kind, NodeKind::Group { clip: false, .. }) {
+                ids.insert(n.id);
+            }
+            plain_groups(children, ids);
+        }
+    }
 }
 
 /// Swatch `s` with a solid color as `doc` shows it ([`vectorcraft_doc::inks::shown_solid`]).

@@ -133,7 +133,28 @@ pub struct RegionCoverage {
     pub coverage_bands: bool,
 }
 
+/// The most pixels of a frame that a renderer of [`Renderer::for_pictures`] rasterizes on the calling
+/// thread. Starting worker threads takes longer than drawing the art of one object at this size.
+const CALLING_THREAD_PIXELS: u32 = 1 << 20;
+
 impl Renderer {
+    /// A new renderer for pictures of single objects, images or thumbnails, which are many and mostly
+    /// small. A renderer starts its worker threads again for each new frame size. This one starts them
+    /// only for a frame of more than 2²⁰ pixels, supersampling included, and rasterizes a smaller one,
+    /// and composes its ink planes, on the calling thread. The colors of a large CMYK image can still be
+    /// converted on more threads. The pixels are those of a renderer of [`Self::new`].
+    pub fn for_pictures() -> Self {
+        Self { for_pictures: true, ..Self::new() }
+    }
+
+    /// The worker threads that rasterize a frame of `w` × `h` pixels and compose its ink planes.
+    pub(crate) fn frame_threads(&self, w: u16, h: u16) -> u16 {
+        let small = u32::from(w) * u32::from(h) <= CALLING_THREAD_PIXELS;
+        if self.for_pictures && small { 0 } else { self.threads }
+    }
+
+    /// A new renderer for the canvas and for whole pages: it draws a frame of any size on
+    /// [`default_threads`] worker threads. [`Self::for_pictures`] makes one for many small pictures.
     pub fn new() -> Self {
         // Envelopes map type from its glyphs here too, without an engine session.
         vectorcraft_text::register_envelope_ink();
@@ -146,6 +167,7 @@ impl Renderer {
             painted_clips: FrameCache::new(lru::CLIP_BUDGET, 64),
             letters_grids: FrameCache::new(lru::LETTERS_GRID_BUDGET, 1024),
             threads: default_threads(),
+            for_pictures: false,
             geom: PtrMap::default(),
             outline_plain: PtrMap::default(),
             outline_sources: PtrMap::default(),
@@ -172,6 +194,7 @@ impl Renderer {
             effect_strokes: FrameCache::new(lru::made_budget(lru::EFFECT_STROKE_BUDGET), 0),
             cur: None,
             made_again: false,
+            brush_overprints: false,
             made_strokes: 0,
             in_made_art: false,
             made_drawn: 0,
@@ -593,7 +616,7 @@ impl Renderer {
                     drop(k);
                     P::from_bytes(cmy)
                 } else {
-                    let (pixels, composed) = ink::compose_as(&cmy, &k, &rich, opts, threads);
+                    let (pixels, composed) = ink::compose_as(&cmy, &k, &rich, opts, self.frame_threads(w, h));
                     self.stats.ink_threads = composed;
                     pixels
                 }
@@ -640,7 +663,7 @@ impl Renderer {
     fn editor_visibility(&self, frame: &Frame, w: u16, h: u16) -> [Vec<u8>; 2] {
         [0, 255].map(|value| {
             let probe = Frame { editor_probe: Some(value), editor_marks: None, blended_editor_marks: None, ..*frame };
-            let mut renderer = Renderer::new();
+            let mut renderer = Renderer { threads: self.threads, for_pictures: self.for_pictures, ..Renderer::new() };
             renderer.hairline = self.hairline;
             renderer.draft_three_d(frame.opts.three_d_draft);
             let _crossed = renderer.cross_placed(&probe);
@@ -895,7 +918,9 @@ impl Renderer {
     fn draw_frame<P: FramePixels>(&mut self, f: &Frame, w: u16, h: u16) -> P {
         #[cfg(test)]
         FRAME_DRAWS.set(FRAME_DRAWS.get().saturating_add(1));
-        let (threads, opts) = (self.threads, f.opts);
+        let (threads, opts) = (self.frame_threads(w, h), f.opts);
+        // The rasterizer of a web build has no worker threads, whatever is asked for.
+        self.stats.threads = if cfg!(target_arch = "wasm32") { 0 } else { threads };
         let kept = self.contexts.iter().position(|(t, c)| *t == threads && c.width() == w && c.height() == h);
         let mut ctx = match kept.map(|i| self.contexts.remove(i)) {
             Some((_, mut c)) => {
@@ -1182,7 +1207,20 @@ impl Renderer {
     /// [`Self::render_node`] with the pixels in words of four bytes, as [`Self::render_words`]
     /// returns them.
     pub fn render_node_words(&mut self, doc: &Document, n: &Arc<Node>, w: u16, h: u16, view: Affine) -> Option<Rendered<Vec<u32>>> {
-        self.node(doc, n, (w, h), view, &RenderOptions::default(), false)
+        self.render_node_words_with(doc, n, w, h, view, &RenderOptions::default())
+    }
+
+    /// [`Self::render_node_words`] with `opts`, such as [`RenderOptions::for_preview`].
+    pub fn render_node_words_with(
+        &mut self,
+        doc: &Document,
+        n: &Arc<Node>,
+        w: u16,
+        h: u16,
+        view: Affine,
+        opts: &RenderOptions,
+    ) -> Option<Rendered<Vec<u32>>> {
+        self.node(doc, n, (w, h), view, opts, false)
     }
 
     /// A placed bitmap uses display ink while effects retain the source document's color mode.
@@ -1297,6 +1335,7 @@ impl Renderer {
         display: bool,
     ) -> P {
         let px = 1.0 / view.determinant().abs().sqrt().max(1e-12);
+        self.stats.threads = 0;
         let mut ctx = single_threaded_context(w, h);
         ctx.set_aliasing_threshold(opts.anti_alias.threshold());
         let symbols = doc.symbol_boxes().quick().with_darkened_files(proof::overprints(opts)).with_brush_check(vectorcraft_brush::is_brush);

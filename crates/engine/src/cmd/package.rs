@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 
 use crate::EngineError;
 
-use super::fileio::{ReplaceCheck, create_dir, document_path, replaced, replaces_reply, share_file, shown_link, shown_path, write_file};
+use super::fileio::{
+    ReplaceCheck, check_replaceable, create_dir, document_path, replaced, replaces_reply, share_file, shown_link, shown_path, write_file,
+};
 use super::links::{LinkBase, LinkPlace, LinkedBytes, LinkedFile, ShownLink, link_place, linked_files};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param, unique_name};
 
@@ -27,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Package",
         [],
         None,
-        "{folder?, name?: (default: \"<document> Folder\"), copyLinks?: true, linksFolder?: true (the linked files go in Links/, else next to the document), relink?: true (the packaged document links to the copies), copyFonts?: true (the fonts its type uses go in Fonts/; fonts whose licence doesn't allow embedding are left out, and so is a font used from a document's own Fonts folder when its file is outside the automation read roots), report?: true (<document> Report.txt)} copy the saved document as it is now into folder/name as <document>.vectorcraft with its linked files and fonts; the open document doesn't change → {folder, files: [paths relative to folder/name], links, fonts (counts copied), missingLinks: [file names not found], skippedFonts: [{font, reason}], warnings: [nested files copied unchanged, nested files that lost something when their links were relinked, or cycles/depth stopped]}; no folder → the same with {name: \"<name>.zip\", dataBase64} (a zip of the files in <name>/) instead of folder. The warnings and the report name a file outside the automation read roots by its file name. Under automation read roots, the package is refused, before any file is written, while the document, or a linked native document or a linked PDF, .ai or EPS file's native document, links a JavaScript file outside them (svgInteractivity; a URL is not checked), or while a linked native document, or a linked PDF, .ai or EPS file that carries one, can't be read to check it (a damaged file, or a PDF that needs a password to open); a PDF or EPS file without editing data is copied. \
+        "{folder?, name?: (default: \"<document> Folder\"), copyLinks?: true, linksFolder?: true (the linked files go in Links/, else next to the document), relink?: true (the packaged document links to the copies), copyFonts?: true (the fonts its type uses go in Fonts/; fonts whose licence doesn't allow embedding are left out, and so is a font used from a document's own Fonts folder when its file is outside the automation read roots), report?: true (<document> Report.txt)} copy the saved document as it is now into folder/name as <document>.vectorcraft with its linked files and fonts; the open document doesn't change → {folder, files: [paths relative to folder/name], links, fonts (counts copied), missingLinks: [file names not found], skippedFonts: [{font, reason}], warnings: [content beyond the packaged document's canvas, nested files copied unchanged, nested files that lost something when their links were relinked, or cycles/depth stopped]}; no folder → the same with {name: \"<name>.zip\", dataBase64} (a zip of the files in <name>/) instead of folder. The warnings and the report name a file outside the automation read roots by its file name. Under automation read roots, the package is refused, before any file is written, while the document, or a linked native document or a linked PDF, .ai or EPS file's native document, links a JavaScript file outside them (svgInteractivity; a URL is not checked), or while a linked native document, or a linked PDF, .ai or EPS file that carries one, can't be read to check it (a damaged file, or a PDF that needs a password to open); a PDF or EPS file without editing data is copied. \
         A package holds up to 10000 copies of linked files, including placed documents and their linked files. \
         Links to one file share a copy, but of a file that is missing or can't be read, each different version the documents hold is a copy of its own and counts as one. Files listed in missingLinks, fonts and the packaged document do not count. The command refuses packages over this limit before writing anything.",
         has_doc,
@@ -113,6 +115,13 @@ fn relative_in_package(document: &str, asset: &str) -> String {
     let mut out = vec![".."; a.len() - common];
     out.extend_from_slice(&b[common..]);
     out.join("/")
+}
+
+/// Where the package entry `rel` goes under `root`. `rel` names its folders with `/`, whatever the
+/// platform, so each part is joined on its own: a path joined in one step keeps the `/` as it is on
+/// Windows, and the refusals that name the path would show both separators.
+fn package_path(root: &Path, rel: &str) -> PathBuf {
+    rel.split('/').filter(|part| !part.is_empty()).fold(root.to_path_buf(), |path, part| path.join(part))
 }
 
 fn safe_asset_name(name: &str) -> String {
@@ -909,7 +918,9 @@ fn collect_and_write(
     }
     let mut entries = std::mem::take(&mut collector.entries);
     let doc = super::links::with_previews_apart(&doc);
-    let bytes = vectorcraft_format::save_with(&doc, &vectorcraft_format::SaveOptions::for_doc(&doc)).map_err(|e| bad(C, e.to_string()))?;
+    let (bytes, warning) =
+        super::fileio::save_attachment(&doc, &vectorcraft_format::SaveOptions::for_doc(&doc)).map_err(|e| bad(C, e.to_string()))?;
+    collector.warnings.extend(warning.map(str::to_owned));
     entries.insert(0, (doc_name.clone(), share_file(bytes)));
     let mut taken = std::mem::take(&mut collector.taken);
     let lines = collector.sections.concat();
@@ -935,12 +946,13 @@ fn collect_and_write(
         Some(root) => {
             // Never replace the open document, a file it was read from when reading it left things
             // out, or a file it links to: the folder may be the document's own.
-            let paths: Vec<String> = entries.iter().map(|(rel, _)| root.join(rel).to_string_lossy().into_owned()).collect();
+            let paths: Vec<String> = entries.iter().map(|(rel, _)| package_path(&root, rel).to_string_lossy().into_owned()).collect();
             let lossy = lossy_sources.iter().flat_map(|source| source.files()).map(|f| f.file.clone());
             let sources: Vec<String> = std::iter::once(doc_path).chain(lossy).chain(copied_sources).collect();
             let unlisted = lossy_sources.into_iter().filter(|source| !source.lists_every_file()).collect();
             let guard = PackageDestinations { paths: paths.iter().map(PathBuf::from).collect(), sources, unlisted };
             guard.check_remaining(0)?;
+            check_replaceable(paths.iter().map(String::as_str))?;
             let check = guard.checking();
             *destinations = Some(guard);
             let replaced = replaced(replace_check.as_ref(), paths.iter().map(String::as_str));
@@ -948,7 +960,7 @@ fn collect_and_write(
                 return Ok(replaces_reply(&replaced));
             }
             for (rel, bytes) in &entries {
-                let path = root.join(rel);
+                let path = package_path(&root, rel);
                 if let Some(dir) = path.parent() {
                     create_dir(&dir.to_string_lossy())?;
                 }

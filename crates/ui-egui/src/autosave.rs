@@ -66,6 +66,15 @@ pub(crate) fn saving(app: &VectorcraftApp, uid: u64) -> bool {
     app.autosave.saving.contains(&uid)
 }
 
+/// Document `uid`'s save compares its file again, because another version is there than the one it compared first. What
+/// would have canceled its automatic save then, if it is one, cancels it now too ([`overtaken`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn compares_again(app: &mut VectorcraftApp, uid: u64) {
+    if saving(app, uid) && !app.autosave.started.contains(&uid) {
+        app.autosave.started.push(uid);
+    }
+}
+
 /// Document `uid`'s save was canceled before it wrote: its automatic save, if it was one, has ended. A later save
 /// is not taken for it.
 #[cfg(not(target_arch = "wasm32"))]
@@ -231,7 +240,7 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
     if busy(app) {
         if agents_can_act(app) && !app.autosave.waited_for_agent {
             app.autosave.waited_for_agent = true;
-            app.status(tl!("Saving changes to the file automatically waits until the agent's request ends.").to_string());
+            app.status("Saving changes to the file automatically waits until the agent's request ends.");
         }
         return Some(RETRY);
     }
@@ -340,7 +349,7 @@ pub(crate) fn save_front(app: &mut VectorcraftApp) -> bool {
         }
         Err(e) => {
             app.autosave.saving.retain(|u| *u != uid);
-            let line = crate::i18n::fmt(tl!("Couldn't save {title} automatically: {error}"), &[("title", &title), ("error", &e)]);
+            let line = crate::i18n::fmt("Couldn't save {title} automatically: {error}", &[("title", &title), ("error", &e)]);
             log::warn!("vectorcraft: {line}");
             app.status(line);
             false

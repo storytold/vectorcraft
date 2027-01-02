@@ -14,8 +14,11 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 
 BRANCH = "version/next"
+# GitHub works out whether a pull request conflicts after it is asked: how often to ask, and the seconds in between.
+ASKS, WAIT = 6, 5
 FILES = ["Cargo.toml", "Cargo.lock"]
 AUTHOR = ["-c", "user.name=github-actions[bot]", "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com"]
 # git asks the GitHub CLI for the token, so the token is in no command line and no file.
@@ -47,8 +50,9 @@ def run(*command):
 
 def workspace_version(manifest):
     """The version in [workspace.package] of the root Cargo.toml."""
-    section = re.search(r"^\[workspace\.package\]\s*$(.*?)(?=^\[|\Z)", manifest, re.MULTILINE | re.DOTALL)
-    version = section and re.search(r'^version\s*=\s*"([^"]+)"', section[1], re.MULTILINE)
+    after = re.split(r"^\[workspace\.package\]\s*$", manifest, maxsplit=1, flags=re.MULTILINE)
+    section = re.split(r"^\[", after[-1], maxsplit=1, flags=re.MULTILINE)[0]
+    version = len(after) == 2 and re.search(r'^version\s*=\s*"([^"]+)"', section, re.MULTILINE)
     if not version:
         raise CommandError("Cargo.toml has no version in [workspace.package]")
     return version[1]
@@ -63,6 +67,17 @@ def open_pull(repository):
         return next((pull for pull in json.loads(answer) if not pull["isCrossRepository"]), None)
     except (ValueError, KeyError, TypeError) as error:
         raise CommandError(f"the list of pull requests cannot be read: {error!r}") from error
+
+
+def pull_with_state(repository):
+    """The open pull request, asked for again while GitHub does not know yet whether it conflicts with main."""
+    for asked in range(ASKS):
+        if asked:
+            time.sleep(WAIT)
+        pull = open_pull(repository)
+        if not pull or pull["mergeable"] != "UNKNOWN":
+            break
+    return pull
 
 
 def push(title):
@@ -87,8 +102,9 @@ def publish(repository, version):
     title = f"Version: main is {version}"
     by_hand = f"cargo xtask version set {version}"
     try:
-        pull = open_pull(repository)
-        current = pull and pull["mergeable"] != "CONFLICTING" and branch_is_current(version)
+        pull = pull_with_state(repository)
+        # A state that stays unknown can hide a conflict, so the branch is then made again.
+        current = pull and pull["mergeable"] == "MERGEABLE" and branch_is_current(version)
         if current and pull["title"] == title:
             return f"Pull request #{pull['number']} already raises main to {version}.", None
         if not current:

@@ -505,6 +505,120 @@ fn a_restored_copy_still_counts_as_the_file_it_was_converted_from() {
     }
 }
 
+/// The restored copy of an opened template keeps the format of the template's file. One copied after
+/// the document was saved under a name has only that file.
+#[test]
+fn a_restored_copy_keeps_the_format_of_an_opened_template() {
+    const FILE: &str = "/art/Card.vctemplate";
+    for saved in [false, true] {
+        let (mut s, store) = session();
+        let st = s.doc_mut().unwrap();
+        st.links_from = Some(FILE.into());
+        st.links_format = Some("template");
+        if saved {
+            st.path = Some("/art/Named.vectorcraft".into());
+        }
+        s.execute("file.recovery.save", &json!({})).unwrap();
+        drop(s);
+
+        let mut s = relaunch(&store);
+        assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+        let st = s.doc().unwrap();
+        let expected = if saved { (Some("/art/Named.vectorcraft"), None) } else { (Some(FILE), Some("template")) };
+        assert_eq!((st.links_from.as_deref(), st.links_format), expected, "saved: {saved}");
+    }
+}
+
+/// The name of the one copy `file.recovery.save` writes now, `None` when the copies are current.
+fn copied(s: &mut Session) -> Option<String> {
+    let r = s.execute("file.recovery.save", &json!({})).unwrap();
+    let saved = r["saved"].as_array().unwrap();
+    assert!(saved.len() < 2, "{r}");
+    saved.first().map(|copy| copy["file"].as_str().unwrap().to_string())
+}
+
+/// Save a Copy can give the file of an opened template another format. The copy is then written again, so
+/// the restored document still refuses to replace that file through a link. The web build has no links.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_restored_copy_protects_the_format_a_save_a_copy_gave_the_opened_template() {
+    use super::lossy_exports::REPLACES_DRAWING;
+
+    let dir = vectorcraft_testkit::TempDir::new("recovery-template-format");
+    let (drawing, link) = (dir.join("Card.vctemplate"), dir.join("alias.vctemplate"));
+    session().0.execute("file.saveAsTemplate", &json!({"path": drawing})).unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let mut s = relaunch(&store);
+    s.execute("document.open", &json!({"path": drawing})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 5, "height": 5})).unwrap();
+    let copy = copied(&mut s);
+    assert!(copy.is_some());
+    s.execute("file.saveCopy", &json!({"path": drawing, "format": "svg"})).unwrap();
+    assert_eq!(copied(&mut s), copy, "the copy records the file's new format");
+    assert_eq!(copied(&mut s), None, "and is written for it once");
+    drop(s);
+
+    let mut s = relaunch(&store);
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    assert_eq!(copied(&mut s), None, "the restored document has its copy");
+    std::fs::hard_link(&drawing, &link).unwrap();
+    let svg = std::fs::read(&drawing).unwrap();
+    let e = s.execute("file.saveAsTemplate", &json!({"path": link})).unwrap_err().to_string();
+    assert!(e.contains(REPLACES_DRAWING), "{e}");
+    assert_eq!(std::fs::read(&link).unwrap(), svg);
+}
+
+/// Save a Copy over the file an import left things out of ends the protection of that file, also for the
+/// restored document.
+#[test]
+fn a_restored_copy_does_not_protect_an_imported_file_that_was_written_over() {
+    let dir = vectorcraft_testkit::TempDir::new("recovery-import-replaced");
+    let file = dir.join("Poster.svg").to_string_lossy().into_owned();
+    std::fs::write(&file, b"the original").unwrap();
+    let (mut s, store) = session();
+    let st = s.doc_mut().unwrap();
+    st.imported_from = Some(file.clone());
+    st.import_losses = vec!["hidden layers".into()];
+    let copy = copied(&mut s);
+    s.execute("file.saveCopy", &json!({"path": file, "acknowledgeLoss": true})).unwrap();
+    assert_eq!(s.doc().unwrap().imported_from, None);
+    assert_eq!(copied(&mut s), copy);
+    drop(s);
+
+    let mut s = relaunch(&store);
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    let st = s.doc().unwrap();
+    assert_eq!((st.imported_from.as_deref(), st.import_losses.len()), (None, 0));
+}
+
+/// A Save As that ends after newer edits were copied leaves those edits unsaved and gives the document
+/// another file: the restored document has that file.
+#[test]
+fn a_restored_copy_has_the_file_a_save_as_gave_the_document_after_it_was_copied() {
+    use crate::cmd::fileio::{SaveMode, save_job, save_plan};
+
+    let dir = vectorcraft_testkit::TempDir::new("recovery-save-as");
+    let [first, second] = ["first", "second"].map(|name| dir.join(format!("{name}.vectorcraft")).to_string_lossy().into_owned());
+    let (mut s, store) = session();
+    s.execute("document.save", &json!({"path": first})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 100, "y": 10, "width": 20, "height": 20})).unwrap();
+    let uid = s.doc().unwrap().uid;
+    let plan = save_plan(&s, SaveMode::SaveAs, &json!({"path": second})).unwrap();
+    let job = save_job(&mut s, plan).unwrap();
+    job.write(|_, _| Ok(())).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 130, "y": 10, "width": 20, "height": 20})).unwrap();
+    let copy = copied(&mut s);
+    assert!(copy.is_some());
+    job.complete(&mut s, uid);
+    assert!(s.doc().unwrap().is_dirty(), "the newer edit is not in the saved file");
+    assert_eq!(copied(&mut s), copy);
+    drop(s);
+
+    let mut s = relaunch(&store);
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    assert_eq!(s.doc().unwrap().path, Some(second));
+}
+
 /// A file replaced between its read and its conversion has other contents than the document, so
 /// opening it again reads it.
 #[test]
@@ -2122,6 +2236,33 @@ fn a_dialog_preview_on_a_saved_document_writes_no_copy() {
     assert!(copies(store.as_ref()).is_empty());
 }
 
+/// A title that a dialog previews is not the document's yet: no copy is written for it, and one that other
+/// changes need has the title from before.
+#[test]
+fn a_recovery_copy_has_no_title_that_a_dialog_previews() {
+    fn preview_a_title(s: &mut Session) {
+        s.begin_interaction("File Info").unwrap();
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+        s.preview("file.info", &json!({"title": "Previewed"})).unwrap();
+        assert_eq!(s.doc().unwrap().title(), "Previewed", "the preview is on show");
+    }
+
+    let (mut s, store) = session();
+    let title = s.doc().unwrap().title();
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    preview_a_title(&mut s);
+    let unchanged = s.execute("file.recovery.save", &json!({})).unwrap();
+    assert!(unchanged["saved"].as_array().unwrap().is_empty(), "{unchanged}");
+    s.cancel_interaction().unwrap();
+
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    preview_a_title(&mut s);
+    let moved = s.execute("file.recovery.save", &json!({})).unwrap();
+    assert_eq!(moved["saved"].as_array().unwrap().len(), 1, "{moved}");
+    drop(s);
+    assert_eq!(offered(&mut relaunch(&store)), [title]);
+}
+
 /// A save written in the background, or a recovery copy, that finishes while a dialog previews its
 /// values on the saved document leaves no copy behind.
 #[test]
@@ -2534,7 +2675,8 @@ fn copies_from_before_images_were_kept_apart_still_restore() {
     let mut s = relaunch(&store);
     assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
     assert_eq!(images_of(&s), images);
-    assert_eq!(s.doc().unwrap().title(), "Untitled-1 [Recovered]");
+    // Named as the recovery prompt names it, from the details, not after the document's own title.
+    assert_eq!(s.doc().unwrap().title(), "Old [Recovered]");
 }
 
 /// Under automation read roots, `file.recovery.save`, `file.recovery.list` and
@@ -3128,4 +3270,147 @@ fn shared_root_unlistable_sibling_does_not_hide_unrelated_drafts() {
     assert_eq!(r["warnings"].as_array().unwrap().len(), 1);
     assert_eq!(restored(r), 1);
     assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+/// A copy that opens without its file is named as the recovery prompt names it (the document's
+/// tab when the copy was written), not after a title stored inside the document, such as the name
+/// of the file it was imported from. A copy of that recovered document opens under the same name.
+#[test]
+fn a_copy_opened_without_its_file_is_named_as_the_prompt_names_it() {
+    let scratch = crate::tests_links::Folder::new("recovery-copy-title");
+    let root = &scratch.0;
+    let mut first = other_app(root);
+    first.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+    Arc::make_mut(&mut first.doc_mut().unwrap().doc).title = "input".into();
+    first.execute("file.saveAs", &json!({"path": root.join("sample.vectorcraft")})).unwrap();
+    first.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+    first.execute("file.recovery.save", &json!({})).unwrap();
+    let area = root.join(first.recovery.own_area().unwrap());
+    drop(first);
+    // An older version's folder: no marker, lock or records, so the draft opens only as a copy.
+    for entry in std::fs::read_dir(&area).unwrap().flatten() {
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    let mut next = other_app(root);
+    let list = next.execute("file.recovery.list", &json!({})).unwrap();
+    assert_eq!((&list["copies"][0]["title"], &list["copies"][0]["copyOnly"]), (&json!("sample.vectorcraft"), &json!(true)));
+    let r = next.execute("file.recovery.restore", &json!({})).unwrap();
+    assert_eq!(r["restored"][0]["title"], "sample [Recovered]");
+    assert_eq!(next.doc().unwrap().title(), "sample [Recovered]");
+    assert_eq!(next.doc().unwrap().doc.info_title(), "input", "File Info and exports keep the document's title");
+    // That document's own copy, after another crash.
+    next.execute("shape.ellipse", &json!({"x": 12, "y": 12, "width": 4, "height": 4})).unwrap();
+    let saved = next.execute("file.recovery.save", &json!({})).unwrap();
+    let file = saved["saved"][0]["file"].as_str().unwrap().to_string();
+    drop(next);
+    let mut third = other_app(root);
+    let r = third.execute("file.recovery.restore", &json!({"file": file})).unwrap();
+    assert_eq!(r["restored"][0]["title"], "sample [Recovered]");
+    assert_eq!(third.doc().unwrap().doc.info_title(), "input");
+}
+
+#[test]
+fn restoring_a_draft_keeps_its_file_info_title() {
+    let (mut s, store) = session();
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.title = "input".into();
+    doc.metadata.title = Some("File Info title".into());
+    let saved = s.execute("file.recovery.save", &json!({})).unwrap();
+    let entry = format!("{}.json", saved["saved"][0]["file"].as_str().unwrap());
+    drop(s);
+    let details = json!({"title": "sample.vectorcraft", "name": "sample", "format": "vectorcraft"});
+    store.write(&entry, details.to_string().as_bytes()).unwrap();
+
+    let mut s = relaunch(&store);
+    assert_eq!(offered(&mut s), ["sample.vectorcraft"]);
+    let r = s.execute("file.recovery.restore", &json!({})).unwrap();
+    assert_eq!(r["restored"][0]["title"], "sample [Recovered]");
+    assert_eq!(s.doc().unwrap().doc.metadata.title.as_deref(), Some("File Info title"));
+}
+
+/// Older details give only the tab title. Without details, the copy uses its stored title or, if
+/// that is empty, its file name in the store.
+#[test]
+fn older_or_missing_details_still_name_the_recovered_copy() {
+    let details = [
+        ("input.v3", Some("sample.vectorcraft"), Some("sample")),
+        ("input.v3", Some("sample.v2 [Recovered]"), Some("sample.v2")),
+        ("input.v3", Some("sample.v2 [Converted]"), Some("sample.v2")),
+        ("draft [Converted]", Some("draft [Converted]"), Some("draft [Converted]")),
+        ("input.v3", None, Some("input.v3")),
+        ("", None, None),
+    ];
+    for (own, title, want) in details {
+        let (mut s, store) = session();
+        Arc::make_mut(&mut s.doc_mut().unwrap().doc).title = own.into();
+        let saved = s.execute("file.recovery.save", &json!({})).unwrap();
+        let file = saved["saved"][0]["file"].as_str().unwrap();
+        let entry = format!("{file}.json");
+        drop(s);
+        match title {
+            Some(title) => store.write(&entry, json!({"title": title, "format": "vectorcraft"}).to_string().as_bytes()).unwrap(),
+            None => store.remove(&entry).unwrap(),
+        }
+        let mut s = relaunch(&store);
+        let r = s.execute("file.recovery.restore", &json!({})).unwrap();
+        let name = want.unwrap_or_else(|| file.split_once('/').unwrap().1);
+        assert_eq!(r["restored"][0]["title"], format!("{name} [Recovered]"), "{own:?}, {title:?}");
+    }
+}
+
+#[test]
+fn restoring_an_empty_title_keeps_the_original_path() {
+    let dir = vectorcraft_testkit::TempDir::new("recovery-empty-title");
+    let path = dir.join("sample.vectorcraft");
+    let (mut s, store) = session();
+    s.execute("file.saveAs", &json!({"path": path})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 12, "y": 12, "width": 4, "height": 4})).unwrap();
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).title.clear();
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    drop(s);
+
+    let mut s = relaunch(&store);
+    let r = s.execute("file.recovery.restore", &json!({})).unwrap();
+    assert_eq!(restored(r), 1);
+    let st = s.doc().unwrap();
+    assert_eq!(st.doc.title, "sample");
+    assert_eq!(st.path.as_deref(), Some(path.to_str().unwrap()));
+}
+
+/// A document without a file keeps every part of its name through one recovery after another,
+/// whether or not a new copy was written in between. Only a file extension the app knows goes.
+#[test]
+fn a_name_with_a_dot_survives_repeated_recoveries() {
+    let names = [
+        ("sample.v2", "sample.v2"),
+        ("logo.svg.vectorcraft", "logo.svg"),
+        ("art.png", "art"),
+        ("notes.template", "notes.template"),
+        ("draft [Converted]", "draft [Converted]"),
+    ];
+    for (title, name) in names {
+        let (mut s, store) = session();
+        Arc::make_mut(&mut s.doc_mut().unwrap().doc).title = title.into();
+        s.execute("file.recovery.save", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().title(), title);
+        drop(s);
+        let mut prompt = title.to_string();
+        let shown = format!("{name} [Recovered]");
+        for new_copy in [false, true, false] {
+            let mut s = relaunch(&store);
+            assert_eq!(offered(&mut s), [prompt.as_str()], "{title}");
+            let r = s.execute("file.recovery.restore", &json!({})).unwrap();
+            assert_eq!(r["restored"][0]["title"], shown.as_str(), "{title}");
+            let unsaved = s.execute("document.save", &json!({})).unwrap();
+            assert_eq!(unsaved["name"], format!("{name}.vectorcraft"), "{title}");
+            if new_copy {
+                s.execute("shape.ellipse", &json!({"x": 12, "y": 12, "width": 4, "height": 4})).unwrap();
+                let saved = s.execute("file.recovery.save", &json!({})).unwrap();
+                assert_eq!(saved["saved"][0]["title"], shown.as_str(), "{title}");
+            }
+            prompt.clone_from(&shown);
+        }
+    }
 }

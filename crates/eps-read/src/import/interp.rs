@@ -402,10 +402,12 @@ impl<'a> Interp<'a> {
             system.borrow_mut().insert(Key::name(name), Obj::Dict(fonts.clone()));
         }
         let (user, global, status, error) = (new_dict(), new_dict(), new_dict(), new_dict());
-        // Programs older than language level 2 ask statusdict for these, with the same values as
-        // systemdict's (PostScript Language Reference Supplement for versions 3010 and 3011, §6.2,
-        // <https://web.archive.org/web/2016/http://partners.adobe.com/public/developer/en/ps/PS3010and3011.Supplement.pdf>).
-        status.borrow_mut().extend([(Key::name("product"), product), (Key::name("revision"), revision)]);
+        // Programs older than language level 2 ask statusdict for the product and its revision, with the same
+        // values as systemdict's (PostScript Language Reference Supplement for versions 3010 and 3011, §6.2,
+        // <https://web.archive.org/web/2016/http://partners.adobe.com/public/developer/en/ps/PS3010and3011.Supplement.pdf>),
+        // and for how many process colors the device prints in. Without that number they take it for a device
+        // that prints in black alone.
+        status.borrow_mut().extend([(Key::name("product"), product), (Key::name("revision"), revision), (Key::name("processcolors"), Obj::Int(4))]);
         // Errors don't reach the program's handler, but prologs wrap the one they find.
         error.borrow_mut().insert(Key::name("handleerror"), Obj::proc(vec![]));
         // The standard dictionaries are values in systemdict, so `get`, `load` and `where` find
@@ -1603,8 +1605,13 @@ impl<'a> Interp<'a> {
             },
             Bitshift => {
                 let (s, v) = (self.pop_int()?, self.pop_int()?);
-                let r = if s >= 0 { v.checked_shl(s.min(63) as u32) } else { v.checked_shr(s.saturating_neg().min(63) as u32) };
-                self.push(Obj::Int(r.unwrap_or(0)))?;
+                let bits = v as u64;
+                let r = if s >= 0 {
+                    u32::try_from(s).ok().and_then(|n| bits.checked_shl(n))
+                } else {
+                    u32::try_from(s.unsigned_abs()).ok().and_then(|n| bits.checked_shr(n))
+                };
+                self.push(Obj::Int(r.unwrap_or(0) as i64))?;
             }
             Exec => {
                 let o = self.pop()?;

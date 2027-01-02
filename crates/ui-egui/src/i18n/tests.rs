@@ -161,6 +161,41 @@ fn a_paste_message_translates_the_feature_it_dropped() {
     assert_eq!(message_in(&catalog, de, "Opened with 1 note: Opacity"), "Offen: Opacity");
 }
 
+/// A status message with only a plain row shows by it, with the names of the glyph and the fonts as they are. Its own
+/// `@msg` row comes first, and a label that is no status message gets no message row.
+#[test]
+fn a_status_message_shows_by_its_plain_row() {
+    let glyph = "{glyph} is a glyph of {font}, not of the font the selected text is set in ({text_font}).";
+    let rows = format!(
+        "\tNo unused symbols\tAlle Symbole verwendet\n\tCopied finding\tKopiert\n\tLayers\tEbenen\n\t{glyph}\t{{glyph}}: {{font}}, nicht {{text_font}}\n\
+         @msg\tCopied finding\tErgebnis kopiert\n@msg\tType\tSchrift"
+    );
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), with_status_rows(rows))], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(catalog.check_all(), [""; 0]);
+    let de = catalog.from_code("de").expect("German offered in the fixture");
+    let shown = |status: &str| message_in(&catalog, de, status);
+    assert_eq!(shown("No unused symbols"), "Alle Symbole verwendet");
+    assert_eq!(shown("Copied finding"), "Ergebnis kopiert");
+    assert_eq!(shown("Layers"), "Layers");
+    let status = fmt(glyph, &[("glyph", "Type"), ("font", "Type"), ("text_font", "Type")]);
+    assert_eq!(shown(&status), "Type: Type, nicht Type");
+}
+
+/// Each text of [`STATUS_ROWS`] is one the interface shows, some catalog translates it, and it has a message row in each
+/// catalog that has its plain row.
+#[test]
+fn the_plain_rows_of_status_messages_are_message_rows() {
+    let (literals, messages, catalog) = (tl_literals(), message_literals(), shared());
+    for text in STATUS_ROWS {
+        assert!(literals.contains(*text) || messages.contains(*text), "no status shows {text:?}");
+        let translated = |lang: &Lang| catalog.get(*lang, "@msg", text).is_some();
+        assert!(Lang::all().any(|lang| translated(&lang)), "no catalog has a row for {text:?}");
+        let untranslated: Vec<_> = Lang::all().filter(|lang| has(*lang, text) && !translated(lang)).map(LangExt::code).collect();
+        assert_eq!(untranslated, [""; 0], "{text:?}");
+    }
+}
+
 /// The report lists a label translated only where it is drawn, and the paste message around it.
 #[test]
 fn untranslated_report_checks_the_features_a_paste_drops() {
@@ -237,6 +272,43 @@ fn the_cmyk_warning_translates_converted_and_kept_image_counts() {
     assert!(shown.starts_with("ce document CMJN contient 2 couleurs RVB et 1 image RVB :"), "{shown}");
     assert!(shown.contains("il contient aussi 3 images RVB enregistrées en RVB"), "{shown}");
     assert!(shown.ends_with("ou le paramètre prédéfini PDF/X-1a:2001"), "{shown}");
+    let shown = message(lang("ru"), warning);
+    assert!(shown.starts_with("в этом документе CMYK есть 2 цвета RGB и 1 изображение RGB: они преобразуются в CMYK"), "{shown}");
+    assert!(shown.contains("; кроме того, в нём есть 3 изображения RGB, которые записываются в RGB, а не в CMYK"), "{shown}");
+    assert!(shown.ends_with("или набор PDF/X-1a:2001"), "{shown}");
+}
+
+/// The Russian rows for messages that the importers and the script host fill with words of their own
+/// leave none of those words in English.
+#[test]
+fn russian_messages_translate_the_words_the_code_fills_in() {
+    for (english, russian) in [
+        ("`miterLimit` must be from 1 to 500, not 0.5", "`miterLimit` должно быть от 1 до 500, а не 0.5"),
+        ("transform: must be a list of 6 numbers", "transform: нужен список из чисел, всего 6"),
+        ("notify: give onClick, onChange or onChanging", "notify: укажите onClick, onChange или onChanging"),
+        (
+            "font styles that aren't available were written in the closest style: Arial Bold was drawn in Inter Regular, \
+             Lora Bold was drawn in Lora Regular (pick a style the family has)",
+            "недоступные начертания шрифтов записаны в ближайшем начертании: Arial Bold заменено на Inter Regular, \
+             Lora Bold заменено на Lora Regular (выберите начертание, которое есть в семействе)",
+        ),
+        (
+            "2 pictures in the Word document were left out: missing from the document or damaged",
+            "пропущено 2 рисунка документа Word; причина: файл отсутствует в документе или повреждён",
+        ),
+        (
+            "the Word document's endnotes were placed after its text, numbered from i",
+            "концевые сноски из документа Word помещены после его текста, нумерация с i",
+        ),
+        ("internal error: its thread stopped (please report this bug)", "внутренняя ошибка: поток остановился (пожалуйста, сообщите об этой ошибке)"),
+        ("the RTF file's fields without a result were left out", "поля файла RTF без результата пропущены"),
+        (
+            "linked image 'a.svg' is too large to read: a placeholder keeps its place until it is relinked",
+            "связанное изображение 'a.svg' слишком велико для чтения: его место занимает заполнитель, пока связь не восстановлена",
+        ),
+    ] {
+        assert_eq!(message(lang("ru"), english), russian);
+    }
 }
 
 /// The languages that are not English, the source language, and have complete catalogs.
@@ -718,9 +790,9 @@ fn web_offers_a_language_only_when_its_scripts_have_a_face() {
     assert!(has_face_for("lo", &[&["Laoo"]]));
 }
 
-/// The web build embeds only its Japanese interface face and serves the rest (the `startup` and
-/// `demand` lines of `crates/text/web-fonts.txt`): with those, it offers every language the
-/// craft-fonts checkout has faces for, and it has a face for Gujarati, Lao, Hebrew and Chinese where
+/// The web build embeds its Japanese interface face and serves the other interface faces (the
+/// `startup`, `demand` and `background+interface` lines of `crates/text/web-fonts.txt`). With those,
+/// it offers every language the craft-fonts checkout has faces for, including Korean, Gujarati, Lao, Hebrew and Chinese where
 /// the checkout has one. An older checkout that lacks a face leaves that language out on the web only.
 #[test]
 fn web_serves_a_face_for_every_offered_language() {
@@ -729,9 +801,9 @@ fn web_serves_a_face_for_every_offered_language() {
         eprintln!("skipped: built without craft-fonts");
         return;
     }
-    let mut web: Vec<&[&str]> = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts).collect();
+    let mut web: Vec<&[&str]> = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.interface).map(|w| w.scripts).collect();
     web.push(&["Jpan"]);
-    for (code, script) in [("gu", "Gujr"), ("lo", "Laoo"), ("he", "Hebr"), ("zh-hans", "Hans"), ("zh-hant", "Hans")] {
+    for (code, script) in [("ko", "Kore"), ("gu", "Gujr"), ("lo", "Laoo"), ("he", "Hebr"), ("zh-hans", "Hans"), ("zh-hant", "Hans")] {
         if has(script) {
             assert!(has_face_for(code, &web), "{code}: the checkout has a {script} face, but the web does not serve it");
         }
@@ -928,7 +1000,7 @@ fn web_offers_arabic_with_the_served_arabic_face() {
         eprintln!("skipped: built without craft-fonts, or one without an Arabic face");
         return;
     }
-    let mut web: Vec<&[&str]> = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts).collect();
+    let mut web: Vec<&[&str]> = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.interface).map(|w| w.scripts).collect();
     web.push(&["Jpan"]);
     assert!(has_face_for("ar", &web), "a served Arabic face counts on the web");
     assert!(offered_codes(true, &web).contains(&"ar"));
@@ -3290,6 +3362,31 @@ fn quoted(app: &mut App, quote: char) {
     }
 }
 
+/// The scan reads the template of a message that [`fmt`] fills in, in the call that shows it, through a local, in an
+/// error and through a constant. A template in `tl!` is a label, which [`tl_literals`] lists.
+#[test]
+fn message_scan_reads_the_templates_that_fmt_fills_in() {
+    let code = r#"
+fn show(app: &mut VectorcraftApp, name: &str) -> Result<(), String> {
+    app.status(crate::i18n::fmt("“{name}” is being opened.", &[("name", name)]));
+    app.status(i18n::fmt("Copied {code}", &[("code", name)]));
+    let line = fmt("Couldn't save {title}: {error}", &[("title", name), ("error", name)]);
+    app.status(line);
+    app.status(crate::i18n::fmt(tl!("Shown {n} times"), &[("n", name)]));
+    app.status(crate::i18n::fmt(MOVED, &[("folder", name)]));
+    Err(crate::i18n::fmt("{family} can't be downloaded", &[("family", name)]))
+}
+"#;
+    let consts = [("MOVED".to_string(), vec!["Moved to {folder}".to_string()])].into();
+    let found: std::collections::BTreeSet<String> = source_messages(code, &[], &consts).into_iter().collect();
+    let want = ["Copied {code}", "Couldn't save {title}: {error}", "Moved to {folder}", "{family} can't be downloaded", "“{name}” is being opened."];
+    assert_eq!(found.iter().collect::<Vec<_>>(), want);
+    let ui = message_literals_in(&["ui-egui"]);
+    for m in ["“{name}” is being opened.", "Copied {code}", "Couldn't save {title} automatically: {error}"] {
+        assert!(ui.contains(m), "the scan skips {m:?}");
+    }
+}
+
 /// The scan leaves out each test module whose `cfg` is `test` or `all(test, …)`, also when more attributes or a `pub`
 /// stand before its `mod`, and reads the code after it. It reads a declaration of a test file and a module that is not
 /// only for tests.
@@ -3513,6 +3610,9 @@ const MESSAGE_MARKERS: &[&str] = &[
     "Toast::own(",
 ];
 
+/// The calls whose first argument is a message with `{name}` places: `format!` and [`fmt`], by each path to it.
+const TEMPLATE_CALLS: [&str; 4] = ["format!(", "crate::i18n::fmt(", "i18n::fmt(", "fmt("];
+
 /// Helpers that make an error from a message, by crate, with the number of arguments before the
 /// message: the engine's `bad(cmd, msg)` (`EngineError::BadParams`), `err(msg)` (`cmd/fileio`)
 /// and `error(msg)` (`cmd/dimension.rs`), the same `err(msg)` and `bad(cmd, msg)` in the importers and the crates split
@@ -3527,7 +3627,7 @@ const MESSAGE_MARKERS: &[&str] = &[
 /// `.type_error(msg)`, `.throw(kind, msg)` and the XPath evaluator's `.error(msg)`, with the reasons
 /// it gives for a property it cannot define or assign (`.reject_bool(throw, key, why)` and
 /// `.reject(throw, key, why)`), and the interface's `unavailable(tool, reason)` (a tool's place that
-/// no toolbar can show, which Help puts in the status bar) and `let label = format!(…)`, also as
+/// no toolbar can show, which Help puts in the status bar), `tell(app, msg)` (Compare Fonts) and `let label = format!(…)`, also as
 /// `let label = if converts { format!(…)` for a drawing that is converted first, the name of a job
 /// that the status bar and the progress window show with `…` after it (`opening.rs`, `io/save.rs`). A helper that starts with `.` is a method of any receiver; any other
 /// is a function, not a type's own function of the same name (`Grays::param(C, p)`).
@@ -3562,6 +3662,7 @@ const ERROR_HELPERS: &[(&str, &str, usize)] = &[
     ("js", ".reject_bool(", 2),
     ("js", ".reject(", 2),
     ("ui-egui", "unavailable(", 1),
+    ("ui-egui", "tell(", 1),
     ("ui-egui", "let label = format!(", 0),
     ("ui-egui", "let label = if converts { format!(", 0),
 ];
@@ -3735,9 +3836,9 @@ fn named_const<'a>(rest: &str, consts: &'a std::collections::BTreeMap<String, Ve
 /// [`closure_returns`]) or the handler a `.map_err(name)` names returns (see [`handler_returns`]),
 /// the values of a local that a `.status(name)` shows (see [`status_locals`]),
 /// and the message argument of each call in `helpers` (a call and the number of arguments before
-/// its message), a literal (raw ones included), a `format!` string or the name of one of `consts` (see
-/// [`str_consts`]), each one with or without a `&` before it. A key's name alone (`` `tint` ``)
-/// is not a message. A `format!` string and an `#[error(…)]` string are format strings (see
+/// its message), a literal (raw ones included), the text of one of [`TEMPLATE_CALLS`] or the name of one of
+/// `consts` (see [`str_consts`]), each one with or without a `&` before it. A key's name alone (`` `tint` ``)
+/// is not a message. The text of a template call and an `#[error(…)]` string are format strings (see
 /// [`as_template`]); in any other literal or constant every brace is literal (see
 /// [`as_literal_key`]). A marker, variant, `.map_err` or helper call inside a string or character
 /// literal is text and gives no message (see [`literal_spans`]).
@@ -3804,7 +3905,7 @@ fn marked_source_messages(
     for (rest, takes_format) in after_markers.chain(in_errors).chain(in_status_locals).chain(in_helpers) {
         let rest = rest.trim_start();
         let rest = rest.strip_prefix('&').map_or(rest, str::trim_start);
-        let formatted = rest.strip_prefix("format!(").map(str::trim_start);
+        let formatted = TEMPLATE_CALLS.iter().find_map(|call| rest.strip_prefix(call)).map(str::trim_start);
         let format = takes_format || formatted.is_some();
         let rest = formatted.unwrap_or(rest);
         let lits = match leading_text(rest) {
@@ -4545,6 +4646,26 @@ fn a_failed_job_without_its_own_row_translates_its_parts() {
         assert!(problems.is_empty(), "{problems:?}");
         let de = catalog.from_code("de").expect("German offered in the fixture");
         assert_eq!(message_in(&catalog, de, "Saving a.png failed: not a file"), want);
+    }
+}
+
+/// The code that starts some errors is for a client that reads them. A message shows the reason alone, also as the
+/// error of a job.
+#[test]
+fn a_message_leaves_out_the_code_for_a_client() {
+    use vectorcraft_engine::{CHANGED_ON_DISK, EngineError, READ_ONLY_LOCATION};
+
+    for (error, code) in
+        [(EngineError::ReadOnlyLocation("/art/logo.svg: not a file".into()), READ_ONLY_LOCATION), (EngineError::ChangedOnDisk, CHANGED_ON_DISK)]
+    {
+        let error = error.to_string();
+        let reason = error.strip_prefix(code).and_then(|reason| reason.strip_prefix(": ")).unwrap();
+        for lang in ["en", "de"].map(lang) {
+            assert_eq!(message(lang, &error), message(lang, reason), "{error}");
+            let job = |error: &str| message(lang, &format!("Exporting logo.svg failed: {error}"));
+            assert_eq!(job(&error), job(reason), "{error}");
+        }
+        assert_eq!(message(lang("en"), &error), reason);
     }
 }
 

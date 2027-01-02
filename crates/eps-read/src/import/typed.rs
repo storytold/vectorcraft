@@ -5,9 +5,8 @@
 use std::ops::Range;
 
 use craft_geom::Vec2;
-use unicode_bidi_mirroring::get_mirrored;
 use vectorcraft_doc::{ParaDirection, TextObject};
-use vectorcraft_text::retype::is_nonspacing_mark;
+use vectorcraft_text::{mirrored_char, retype::is_nonspacing_mark};
 
 /// The characters of a string's codes in the order they are typed ([`Self::of`]).
 pub(super) struct Typed<'a> {
@@ -19,8 +18,8 @@ pub(super) struct Typed<'a> {
     pub text: String,
     /// Which of the shown characters each typed one is, when the text has right-to-left ones.
     order: Option<Vec<usize>>,
-    /// Which of the shown characters are set right to left, then.
-    right_to_left: Vec<bool>,
+    /// Where the layout draws each of the shown characters, counted from the left, then.
+    drawn_at: Vec<usize>,
     /// The paragraph direction the text shows in as the file draws it, then.
     direction: Option<ParaDirection>,
     /// Is the text laid out with its codes in the order the file shows them in? Some text of both
@@ -40,15 +39,15 @@ impl<'a> Typed<'a> {
         let turned = if vertical || shown.contains(breaks_paragraph) { None } else { vectorcraft_text::logical_order(shown) };
         let Some((order, rtl)) = turned.filter(|(order, _)| order.len() == shown.chars().count()) else {
             let text = shown.to_string();
-            return Self { shown, codes, text, order: None, right_to_left: vec![], direction: None, in_place: true, mirrors: false };
+            return Self { shown, codes, text, order: None, drawn_at: vec![], direction: None, in_place: true, mirrors: false };
         };
         let mut chars: Vec<char> = shown.chars().collect();
-        let right_to_left = vectorcraft_text::set_right_to_left(shown);
+        let right_to_left = vectorcraft_text::set_right_to_left(shown, None);
         let mut mirrors = false;
         let mut start = 0;
         for &(_, n) in codes.iter().filter(|(_, n)| *n > 0) {
             if let (1, Some(true), Some(c)) = (n, right_to_left.get(start), chars.get_mut(start))
-                && let Some(bracket) = get_mirrored(*c)
+                && let Some(bracket) = mirrored_char(*c)
             {
                 *c = bracket;
                 mirrors = true;
@@ -68,7 +67,13 @@ impl<'a> Typed<'a> {
         let drawn = vectorcraft_text::drawn_order(&text, direction);
         let code_drawn = |j: &usize| typed.get(*j).and_then(|i| code_of.get(*i));
         let in_place = drawn.iter().map(code_drawn).eq(code_of.iter().map(Some));
-        Self { shown, codes, text, order: Some(typed), right_to_left, direction, in_place, mirrors }
+        let mut drawn_at = vec![0; typed.len()];
+        for (place, j) in drawn.iter().enumerate() {
+            if let Some(at) = typed.get(*j).and_then(|i| drawn_at.get_mut(*i)) {
+                *at = place;
+            }
+        }
+        Self { shown, codes, text, order: Some(typed), drawn_at, direction, in_place, mirrors }
     }
 
     /// Return the characters in the order the codes are shown.
@@ -102,10 +107,12 @@ impl<'a> Typed<'a> {
         self.direction == Some(ParaDirection::RightToLeft)
     }
 
-    /// Which of the shown characters `own` of one code is drawn at the code's right end: the last, or the
-    /// first of right-to-left ones.
+    /// Which of the shown characters `own` of one code the layout draws at the code's right end: the last, or
+    /// the first of right-to-left ones. In a code of both directions it can be one between them.
     pub fn right_end(&self, own: Range<usize>) -> usize {
-        if self.right_to_left.get(own.start) == Some(&true) { own.start } else { own.end.saturating_sub(1) }
+        let last = own.end.saturating_sub(1);
+        // Of equal places, as in text with nothing right to left, the last is taken.
+        own.max_by_key(|&i| self.drawn_at.get(i)).unwrap_or(last)
     }
 
     /// `values`, one for each typed character, in the order the characters are shown in.
@@ -256,6 +263,16 @@ mod tests {
         // The lam is drawn at the ligature's right end, and the last letter of a Latin one is.
         assert_eq!(typed.right_end(0..2), 0);
         assert_eq!(Typed::of("fi", &[(0, 2)], false).right_end(0..2), 1);
+    }
+
+    /// A code of both directions ends at the right with the character that is drawn there: the letter of
+    /// `Aא1`, drawn after the number, and the number of `1א`, which is drawn as `א1`.
+    #[test]
+    fn a_code_of_both_directions_ends_with_the_character_drawn_last() {
+        for (shown, right) in [("Aא1", 1), ("1א", 0), ("אA", 0)] {
+            let n = shown.chars().count();
+            assert_eq!(Typed::of(shown, &[(0, n)], false).right_end(0..n), right, "{shown}");
+        }
     }
 
     /// Visit a group only once even when many marks precede its base.

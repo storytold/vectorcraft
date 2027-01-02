@@ -64,6 +64,16 @@ pub(super) fn settle(_: &mut VectorcraftApp, _: &mut State, ask: Ask) -> Result<
     match ask {}
 }
 
+/// Lists `fonts` in the dialog.
+pub(super) fn set_fonts(state: &mut State, fonts: Vec<Value>) {
+    state.fonts = fonts;
+}
+
+/// No download ends here.
+pub(super) fn ended(_: &VectorcraftApp) -> Option<bool> {
+    None
+}
+
 pub(super) fn finish(_: &mut VectorcraftApp) {}
 
 pub(super) fn follow(_: &mut VectorcraftApp) {}

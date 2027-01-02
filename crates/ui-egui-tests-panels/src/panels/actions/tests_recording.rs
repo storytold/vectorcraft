@@ -362,7 +362,8 @@ fn replayed_save_as_remembers_only_explicit_compression() {
 /// Save As, Save a Copy and Save given while an action records are its steps, as the engine
 /// commands they stand for with their paths (none for a Save of the document's own file), in the
 /// order they were given, also with Background Save on, and playing the action writes the files
-/// again.
+/// again. While the recorded document is open, playing the action on another one stops at the
+/// Save As and writes nothing: the file is the recorded document's.
 #[test]
 fn saves_while_recording_are_steps_that_write_the_files_again() {
     let dir = scratch_folder("saves");
@@ -394,6 +395,12 @@ fn saves_while_recording_are_steps_that_write_the_files_again() {
     }
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
     let last = set_actions(&app, 0).len() - 1;
+    let refused = play(&mut app, 0, last).unwrap_err();
+    assert!(refused.starts_with("action step 1 (`file.saveAs`) failed"), "{refused}");
+    assert!(!std::path::Path::new(&poster).exists() && !std::path::Path::new(&copy).exists(), "the refused action writes nothing");
+    assert_eq!(app.session.doc().unwrap().path, None, "the document keeps no file");
+    let recorded = app.session.documents().iter().position(|d| d.path.as_ref() == Some(&poster)).expect("the recorded document is open");
+    app.session.execute("file.close", &json!({"index": recorded})).unwrap();
     play(&mut app, 0, last).unwrap();
     assert!(std::path::Path::new(&poster).is_file() && std::path::Path::new(&copy).is_file(), "playing the action writes both files");
     let _ = std::fs::remove_dir_all(&dir);
@@ -526,6 +533,8 @@ fn a_save_without_a_recognized_extension_records_its_resolved_format() {
     assert_eq!(steps[0].params["path"], json!(path));
     let written = std::fs::read(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
+    // The recorded document, whose file this is, closes before the action saves another one there.
+    app.session.execute("file.close", &json!({})).unwrap();
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
     let last = set_actions(&app, 0).len() - 1;
     play(&mut app, 0, last).unwrap();

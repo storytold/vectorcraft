@@ -175,6 +175,7 @@ impl VectorcraftApp {
                 rotate_view_tool: None,
                 rotate_view_ran: false,
                 selection_box: None,
+                key_object_box: None,
                 selection_angle: None,
                 selection_page_bounds: None,
                 selection_bounds: None,
@@ -213,6 +214,7 @@ impl VectorcraftApp {
                 brush_rest: None,
                 brush_press: false,
                 escaped_press: false,
+                drag_took: Vec::new(),
                 screen_press: None,
                 screen_sample: None,
                 press_selection: None,
@@ -477,6 +479,13 @@ impl VectorcraftApp {
     pub fn set_agents(&mut self, agents: crate::agents::Agents) {
         self.agents = Some(Box::new(agents));
         self.check_file_services();
+    }
+
+    /// The roots of a window started with `--control` and without folders: any file while the person has “Let agents use
+    /// files outside their folders” on, and none once it is off.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn any_file_roots(&self) -> Arc<AutomationRoots> {
+        self.agents.as_ref().map_or_else(AutomationRoots::none, |agents| agents.any_file())
     }
 
     /// Has the host's file services check every path against the roots in force ([`file_access`]), and
@@ -852,6 +861,7 @@ impl VectorcraftApp {
         screen_color::tick(self, ctx);
         crate::color_fields::begin_frame(self, ctx);
         let script_was_running = self.session.script_running();
+        let filter_was_running = plugin_runs::any_running(self);
         // Once a frame: work that finishes during a frame's first pass is applied in the next frame, not in a second
         // pass of this one.
         if ctx.current_pass_index() == 0 && self.poll_finished_work() {
@@ -865,6 +875,7 @@ impl VectorcraftApp {
                 ctx.request_repaint();
             }
         }
+        self.wake_deferred_fonts(ctx, filter_was_running);
         if ctx.current_pass_index() == 0 {
             unsaved::pump_waiting(self, ctx);
         }
@@ -881,7 +892,8 @@ impl VectorcraftApp {
         // A palette event whose run starts on the next frame. While a run goes on, the block below
         // asks for its frames, and a run that waits for the person goes on at their next input. An
         // event that waits for an open undo group asks for no frame; the pass that ends the group
-        // asks for the next one (`ui_frame`).
+        // asks for the next one (`ui_frame`). Nor does one that waits for the installed fonts: the
+        // end of their scan asks for it (`watch_fonts`).
         if crate::script_palettes::can_start(self) {
             ctx.request_repaint();
         }
@@ -996,8 +1008,8 @@ impl VectorcraftApp {
         prefs_dialog::apply_prefs_resets(self);
         // And an export preset deleted outside `Self::run` is applied nowhere.
         panels::asset_export::drop_deleted_presets(self);
-        // Interface state loaded or merged from another window this frame brings its workspace's units.
-        crate::workspaces::sync_units(self);
+        // Interface state loaded or merged from another window this frame brings its workspace's units and options.
+        crate::workspaces::sync_options(self);
         panels::transform::sync_size_units(self);
         // Last, so the messages of this frame count as the start's while its work goes on.
         crate::start_notices::poll(self);

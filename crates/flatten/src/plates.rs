@@ -13,7 +13,7 @@ pub fn with_brush_art(d: &Document) -> Cow<'_, Document> {
     if !d.mounted_art.is_empty() {
         return Cow::Borrowed(d);
     }
-    let art = StoredArt::read(d);
+    let mut art = StoredArt::read(d);
     if art.is_empty() {
         return Cow::Borrowed(d);
     }

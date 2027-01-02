@@ -1,15 +1,10 @@
 //! The arguments of `vectorcraft-cli mcp`, all checked before a session starts or anything is connected.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::Path;
 
 use craft::automation::agents::WhenAppClosed;
-use vectorcraft_engine::file_access::AutomationRoots;
-use vectorcraft_engine::shell::{Shell, flatpak_folder};
-
-const READ_ROOT: &str = "--automation-read-root";
-const WRITE_ROOT: &str = "--automation-write-root";
+use vectorcraft_engine::session_files::{FolderCommand, Program, READ_ROOT, SessionFiles, WRITE_ROOT};
 
 /// The options that take a value, for `help_requested`.
 pub const VALUED: [&str; 4] = ["--connect", "--when-closed", READ_ROOT, WRITE_ROOT];
@@ -30,18 +25,9 @@ pub enum Mode {
 pub struct McpArgs {
     /// Where the server runs tool calls.
     pub mode: Mode,
-    /// The files the agent may use.
-    pub files: Files,
-}
-
-/// The files the agent may use.
-#[derive(Debug)]
-pub enum Files {
-    /// Those in the folders given, to open files from and to save them to; both kinds have at least one.
-    Folders(Arc<AutomationRoots>),
-    /// Any file: no folder was given, and “Let agents use files outside their folders” is on. With `--connect` the
-    /// setting is the one of the app, which has not been asked yet.
-    Any,
+    /// The files the agent may use. With `--connect`, the setting that allows any file is the one of the app, which has
+    /// not been asked yet.
+    pub files: SessionFiles,
 }
 
 /// The arguments as written, before they are checked against each other.
@@ -109,7 +95,7 @@ impl Given {
             return Err("use either --connect or --headless".into());
         }
         if safe_mode && self.connect.is_some() {
-            return Err("--safe-mode runs a headless session without plug-ins; a running app loads its own: start it with `vectorcraft --safe-mode --control <port>`".into());
+            return Err("--safe-mode runs a headless session without plug-ins; a running app loads its own: start it with `vectorcraft --safe-mode --control <port> --automation-read-root <dir> --automation-write-root <dir>`".into());
         }
         let when_closed = self
             .when_closed
@@ -126,28 +112,18 @@ impl Given {
         })
     }
 
-    /// The folders given, opened. `Err` when a kind has none, with `example` (a whole command line), or
-    /// when one isn't an existing folder.
-    fn roots(&self, example: impl FnOnce() -> String) -> Result<Arc<AutomationRoots>, String> {
-        let missing = match (self.read_roots.is_empty(), self.write_roots.is_empty()) {
-            (false, false) => None,
-            (true, true) => Some("neither was given"),
-            (true, false) => Some("--automation-read-root is missing"),
-            (false, true) => Some("--automation-write-root is missing"),
-        };
-        if let Some(missing) = missing {
-            return Err(format!(
+    /// The files of the folders given ([`SessionFiles::new`]). `Err` when a kind has none, with `example` (a whole
+    /// command line, or why there is none for the folders given), or when one isn't an existing folder.
+    fn files(&self, any_file: impl FnOnce() -> bool, example: impl FnOnce() -> Result<String, String>) -> Result<SessionFiles, String> {
+        SessionFiles::new(&self.read_roots, &self.write_roots, any_file, |missing| {
+            let hint = example().map_or_else(|why| why, |line| format!("For example (make the folders first if they aren't there):\n  {line}"));
+            format!(
                 "mcp needs --automation-read-root, a folder the agent may open files from, and --automation-write-root, a folder it may save files to: {missing}.\n\
-                 For example (make the folders first if they aren't there):\n  {}\n\
+                 {hint}\n\
                  VectorCraft has this setup ready to copy in Preferences › AI Integrations, while Let AI agents use this window and Allow Agent Control are on.\n\
-                 Without either folder, mcp starts only while “Let agents use files outside their folders” is on in that page: an agent can then open, change and replace any file that you can.",
-                example()
-            ));
-        }
-        let paths = |dirs: &[String]| dirs.iter().map(PathBuf::from).collect::<Vec<_>>();
-        let (read, write) = (paths(&self.read_roots), paths(&self.write_roots));
-        let (read, write): (Vec<&Path>, Vec<&Path>) = (read.iter().map(PathBuf::as_path).collect(), write.iter().map(PathBuf::as_path).collect());
-        Ok(AutomationRoots::new(&read, &write)?.unwrap_or_else(AutomationRoots::none))
+                 Without either folder, mcp starts only while “Let agents use files outside their folders” is on in that page: an agent can then open, change and replace any file that you can."
+            )
+        })
     }
 }
 
@@ -156,85 +132,39 @@ impl Given {
 pub fn parse(args: &[String], safe_mode: bool, any_file: impl FnOnce() -> bool) -> Result<McpArgs, String> {
     let given = Given::parse(args)?;
     let mode = given.mode(safe_mode)?;
-    if given.read_roots.is_empty() && given.write_roots.is_empty() && (matches!(mode, Mode::Connect(_)) || any_file()) {
-        return Ok(McpArgs { mode, files: Files::Any });
-    }
-    let roots = given.roots(|| {
+    let any_file = || matches!(mode, Mode::Connect(_)) || any_file();
+    let files = given.files(any_file, || {
         let folder = vectorcraft_mcp::agents::default_folder().unwrap_or_else(|| "agent-files".into());
         let exe = std::env::current_exe().unwrap_or_else(|_| "vectorcraft-cli".into());
         example(&exe, |key| std::env::var_os(key), &given, safe_mode, &folder)
     })?;
-    Ok(McpArgs { mode, files: Files::Folders(roots) })
+    Ok(McpArgs { mode, files })
 }
 
-/// A command line for this install with defaults for the missing kinds of folders.
-fn example(exe: &Path, env: impl Fn(&str) -> Option<OsString>, given: &Given, safe_mode: bool, default: &Path) -> String {
-    let env = |key: &str| env(key).filter(|value| !value.is_empty());
-    let resolved = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    // Child processes inherit these variables, so check where this program runs.
-    let flatpak = env("FLATPAK_ID").filter(|_| exe.starts_with("/app")).and_then(|id| id.into_string().ok());
-    let image = env("APPIMAGE").filter(|_| env("APPDIR").is_some_and(|mount| resolved(exe).starts_with(resolved(Path::new(&mount)))));
-    let default = [default.to_str().unwrap_or("agent-files").to_owned()];
-    let folders = [&given.read_roots, &given.write_roots].map(|roots| if roots.is_empty() { default.as_slice() } else { roots.as_slice() });
-    let flatpak_folders = flatpak.as_ref().map(|_| {
-        folders.map(|roots| {
-            roots
-                .iter()
-                .map(|folder| {
-                    std::path::absolute(folder).ok().and_then(|path| path.into_os_string().into_string().ok()).unwrap_or_else(|| folder.clone())
-                })
-                .collect::<Vec<_>>()
-        })
-    });
-    let [read, write] = flatpak_folders.as_ref().map_or(folders, |roots| roots.each_ref().map(Vec::as_slice));
-    let mut words: Vec<String> = match (flatpak, image) {
-        (Some(id), _) => {
-            let mut words = vec!["flatpak".into(), "run".into()];
-            let mut seen = std::collections::BTreeSet::new();
-            words.extend(read.iter().chain(write).filter(|folder| seen.insert(*folder)).filter_map(|folder| flatpak_folder(folder)));
-            words.extend(["--command=vectorcraft-cli".into(), id]);
-            words
-        }
-        (None, Some(image)) => match image.into_string() {
-            Ok(image) => vec![image, "--cli".into()],
-            Err(_) => vec!["vectorcraft-cli".into()],
-        },
-        (None, None) => vec![exe.to_str().unwrap_or("vectorcraft-cli").to_owned()],
-    };
+/// A command line for this install with defaults for the missing kinds of folders. `Err` when a Flatpak can't be given
+/// one of the folders.
+fn example(exe: &Path, env: impl Fn(&str) -> Option<OsString>, given: &Given, safe_mode: bool, default: &Path) -> Result<String, String> {
+    let mut options: Vec<String> = Vec::new();
     if safe_mode {
-        words.push("--safe-mode".into());
+        options.push("--safe-mode".into());
     }
-    words.push("mcp".into());
+    options.push("mcp".into());
     if given.headless {
-        words.push("--headless".into());
+        options.push("--headless".into());
     }
     for (flag, value) in [("--when-closed", &given.when_closed), ("--connect", &given.connect)] {
         if let Some(value) = value {
-            words.extend([flag.into(), value.clone()]);
+            options.extend([flag.into(), value.clone()]);
         }
     }
-    for (flag, folders) in [(READ_ROOT, read), (WRITE_ROOT, write)] {
-        for folder in folders {
-            if folder.starts_with('-') {
-                words.push(format!("{flag}={folder}"));
-            } else {
-                words.extend([flag.into(), folder.clone()]);
-            }
-        }
-    }
-    line(&words, Shell::HERE)
-}
-
-/// `words` as a command line for `shell`.
-fn line(words: &[String], shell: Shell) -> String {
-    let quoted: Vec<String> = words.iter().map(|word| shell.quoted(word)).collect();
-    // PowerShell runs a quoted program only after `&`, and prints its name otherwise.
-    let call = shell == Shell::Windows && quoted.first().is_some_and(|program| program.starts_with(['"', '\'']));
-    format!("{}{}", if call { "& " } else { "" }, quoted.join(" "))
+    FolderCommand { program: Program::Cli, options, read: &given.read_roots, write: &given.write_roots }.line(exe, env, default)
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use vectorcraft_engine::shell::{Shell, flatpak_folder};
+
     use super::*;
 
     fn words(args: &[&str]) -> Vec<String> {
@@ -294,23 +224,14 @@ mod tests {
         let modes: [(&[&str], bool); _] = [(&[], false), (&["--headless"], false), (&[], true), (&["--connect", "127.0.0.1:1"], false)];
         for (mode, safe_mode) in modes {
             let start = |folders: &[&str]| parse(&words(&[mode, folders].concat()), safe_mode, || true).map(|args| args.files);
-            assert!(matches!(start(&[]), Ok(Files::Any)), "{mode:?}");
+            assert!(matches!(start(&[]), Ok(SessionFiles::Any)), "{mode:?}");
             for (folder, missing) in [(&read, "--automation-write-root is missing"), (&write, "--automation-read-root is missing")] {
                 assert!(start(&[folder.as_str()]).is_err_and(|e| e.contains(missing)), "{mode:?}: {folder}");
             }
-            assert!(matches!(start(&[read.as_str(), write.as_str()]), Ok(Files::Folders(roots)) if !roots.grants_any_file()), "{mode:?}");
+            assert!(matches!(start(&[read.as_str(), write.as_str()]), Ok(SessionFiles::Folders(roots)) if !roots.grants_any_file()), "{mode:?}");
         }
         // The setting of this computer says nothing about the app that --connect names.
-        assert!(matches!(parse(&words(&["--connect", "127.0.0.1:1"]), false, || false), Ok(McpArgs { files: Files::Any, .. })));
-    }
-
-    /// Each path is one word, and PowerShell runs a quoted program instead of printing it.
-    #[test]
-    fn a_program_with_a_space_in_its_path_runs() {
-        let command = words(&["/My Apps/vectorcraft-cli", "mcp"]);
-        assert_eq!(line(&command, Shell::Posix), "'/My Apps/vectorcraft-cli' mcp");
-        assert_eq!(line(&command, Shell::Windows), r#"& "/My Apps/vectorcraft-cli" mcp"#);
-        assert_eq!(line(&words(&["flatpak", "run"]), Shell::Windows), "flatpak run");
+        assert!(matches!(parse(&words(&["--connect", "127.0.0.1:1"]), false, || false), Ok(McpArgs { files: SessionFiles::Any, .. })));
     }
 
     /// The example runs the tool as this install does.
@@ -319,7 +240,7 @@ mod tests {
         let line = |exe: &str, vars: &[(&str, &str)]| {
             let env = |key: &str| vars.iter().find(|(name, _)| *name == key).map(|(_, value)| OsString::from(value));
             let given = Given { read_roots: words(&["/work/in"]), write_roots: words(&["/work/out"]), ..Given::default() };
-            example(Path::new(exe), env, &given, false, Path::new("/work/default"))
+            example(Path::new(exe), env, &given, false, Path::new("/work/default")).unwrap()
         };
         let folders = "mcp --automation-read-root /work/in --automation-write-root /work/out";
         assert_eq!(line("/usr/bin/vectorcraft-cli", &[]), format!("/usr/bin/vectorcraft-cli {folders}"));
@@ -340,12 +261,54 @@ mod tests {
     fn the_flatpak_example_uses_absolute_folders() {
         let given = Given { read_roots: words(&["project"]), ..Given::default() };
         let env = |key: &str| (key == "FLATPAK_ID").then(|| "ai.storyteller.vectorcraft".into());
-        let hint = example(Path::new("/app/bin/vectorcraft-cli"), env, &given, false, Path::new("/work/out"));
+        let hint = example(Path::new("/app/bin/vectorcraft-cli"), env, &given, false, Path::new("/work/out")).unwrap();
         let read = std::env::current_dir().unwrap().join("project");
         let read = read.to_str().unwrap();
         let grant = flatpak_folder(read).unwrap();
         assert!(hint.contains(&Shell::HERE.quoted(&grant)));
         assert!(hint.contains(&format!("{READ_ROOT} {}", Shell::HERE.quoted(read))));
+    }
+
+    /// Flatpak refuses `..`, and what it leads to after a link isn't what the path reads like.
+    #[cfg(unix)]
+    #[test]
+    fn the_flatpak_example_follows_links_and_parent_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(base.join("far/sub")).unwrap();
+        std::fs::create_dir(base.join("far/in")).unwrap();
+        std::fs::create_dir(base.join("in")).unwrap();
+        std::os::unix::fs::symlink(base.join("far/sub"), base.join("link")).unwrap();
+        std::fs::write(base.join("file"), "").unwrap();
+        let env = |key: &str| (key == "FLATPAK_ID").then(|| "ai.storyteller.vectorcraft".into());
+        let hint = |folder: &str| {
+            let given = Given { read_roots: vec![folder.to_owned()], ..Given::default() };
+            example(Path::new("/app/bin/vectorcraft-cli"), env, &given, false, Path::new("/work/out"))
+        };
+        let path = |rest: &str| format!("{}/{rest}", base.display());
+        let read = path("far/in");
+        let words = [
+            "flatpak",
+            "run",
+            &flatpak_folder(&read).unwrap(),
+            "--filesystem=/work/out:create",
+            "--command=vectorcraft-cli",
+            "ai.storyteller.vectorcraft",
+            "mcp",
+            READ_ROOT,
+            &read,
+            WRITE_ROOT,
+            "/work/out",
+        ]
+        .map(str::to_owned);
+        assert_eq!(hint(&path("link/../in")), Ok(Shell::HERE.line(&words)));
+        for refused in [path("missing/../in"), path("file"), "/".to_owned()] {
+            let why = hint(&refused).unwrap_err();
+            assert!(why.starts_with(&format!("Flatpak can't open `{refused}` to the tool.")), "{why}");
+            let given = Given { read_roots: vec![refused.clone()], ..Given::default() };
+            let error = given.files(|| false, || hint(&refused)).unwrap_err();
+            assert_eq!(error.lines().nth(1), Some(why.as_str()));
+        }
     }
 
     #[test]
@@ -369,7 +332,8 @@ mod tests {
         for (options, safe_mode, command) in cases {
             for (roots, expected) in folders {
                 let given = Given::parse(&words(&[options, roots].concat())).unwrap();
-                let error = given.roots(|| example(Path::new("vectorcraft-cli"), |_| None, &given, safe_mode, Path::new("DEFAULT"))).unwrap_err();
+                let error =
+                    given.files(|| false, || example(Path::new("vectorcraft-cli"), |_| None, &given, safe_mode, Path::new("DEFAULT"))).unwrap_err();
                 assert_eq!(error.lines().nth(2), Some(format!("  vectorcraft-cli {command} {expected}").as_str()));
             }
         }
@@ -403,7 +367,7 @@ mod tests {
         let given = Given::parse(&words(&["--automation-read-root=-in", "--automation-write-root=-out"])).unwrap();
         assert_eq!(given.read_roots, ["-in"]);
         assert_eq!(given.write_roots, ["-out"]);
-        let hint = example(Path::new("vectorcraft-cli"), |_| None, &given, false, Path::new("DEFAULT"));
+        let hint = example(Path::new("vectorcraft-cli"), |_| None, &given, false, Path::new("DEFAULT")).unwrap();
         assert_eq!(hint, "vectorcraft-cli mcp --automation-read-root=-in --automation-write-root=-out");
     }
 
@@ -424,13 +388,13 @@ mod tests {
         let default = Path::new(&path);
         let given = Given::default();
         let expected = "vectorcraft-cli mcp --automation-read-root agent-files --automation-write-root agent-files";
-        assert_eq!(example(Path::new(&path), |_| None, &given, false, default), expected);
+        assert_eq!(example(Path::new(&path), |_| None, &given, false, default).unwrap(), expected);
         let env = |key: &str| match key {
             "APPIMAGE" => Some(path.clone()),
             "APPDIR" => Some("/tmp/.mount_Vector".into()),
             _ => None,
         };
-        assert_eq!(example(Path::new("/tmp/.mount_Vector/bin/vectorcraft-cli"), env, &given, false, default), expected);
+        assert_eq!(example(Path::new("/tmp/.mount_Vector/bin/vectorcraft-cli"), env, &given, false, default).unwrap(), expected);
     }
 
     #[cfg(unix)]
@@ -449,7 +413,7 @@ mod tests {
                 "APPDIR" => Some(appdir.as_os_str().to_owned()),
                 _ => None,
             };
-            let hint = example(exe, env, &Given::default(), false, Path::new("DEFAULT"));
+            let hint = example(exe, env, &Given::default(), false, Path::new("DEFAULT")).unwrap();
             assert_eq!(hint, "VectorCraft.AppImage --cli mcp --automation-read-root DEFAULT --automation-write-root DEFAULT");
         }
     }

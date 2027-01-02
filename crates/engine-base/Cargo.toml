@@ -17,15 +17,12 @@ vectorcraft-doc = { workspace = true }
 log = { workspace = true }
 serde_json = { workspace = true }
 # The contents of the files a batch wrote (`file_access`).
-sha2 = { version = "0.10", default-features = false }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # Whether two paths name one file (`file_access`). Already in Cargo.lock (walkdir).
 same-file = "1.0.6"
-# The volume and index of a file, to recognize a file that a batch wrote (`file_access`). Already
-# in Cargo.lock (same-file).
-winapi-util = "0.1.11"
 
 [dev-dependencies]
 vectorcraft-engine-base = { path = ".", features = ["test-access"] }

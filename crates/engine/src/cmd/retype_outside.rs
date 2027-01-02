@@ -2,20 +2,34 @@
 //! glyph, since the stroke runs along it
 //! ([`stroke_boundary`](vectorcraft_render::effects::stroke_boundary)), so the shape has other contours than
 //! the glyph and matches none. The stroked outlines that match nothing are compared here with the outsides of
-//! the glyphs of the fonts compared, exactly.
+//! the glyphs of the fonts compared ([`read`]) and of the installed fonts a search reads ([`ByFace`]), exactly.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use kurbo::{BezPath, PathEl, Shape};
-use vectorcraft_text::retype::{GlyphMatch, MAX_ELEMENTS, RetypeIndex, Script, glyphs_of_several_contours, is_plain};
+use vectorcraft_text::retype::{GlyphMatch, MAX_ELEMENTS, MAX_FACES, RetypeIndex, Script, glyphs_of_several_contours, is_plain};
 use vectorcraft_text::{FontDb, FontFace};
 
 use super::super::Result;
+use super::installed::Sought;
 use super::{Piece, inks};
 
-/// The glyphs drawn to compare their hulls, at most, shared out equally among the fonts.
+/// The glyphs [`read`] draws to compare their hulls, shared out equally among the fonts. Each font has at least
+/// [`MAX_DRAWN_OF_FACE`] while fewer than [`MAX_DRAWN_IN_ALL`] are drawn.
 const MAX_DRAWN: usize = 1 << 17;
+
+/// The glyphs [`ByFace`] or [`read`] draws to compare their hulls, at most, in all: as many as one search of the
+/// installed fonts draws for its other comparisons.
+const MAX_DRAWN_IN_ALL: usize = 500_000;
+
+/// Those a search draws of one font, at most: a font of thousands of ideographs leaves some to the fonts after it.
+const MAX_DRAWN_OF_FACE: usize = 1 << 12;
+
+/// The glyphs drawn of each of `faces` fonts compared together, at most.
+fn share_of(faces: usize) -> usize {
+    (MAX_DRAWN / faces.max(1)).max(MAX_DRAWN_OF_FACE)
+}
 
 /// The attempts to work out a glyph's outside, at most.
 const MAX_OUTSIDES: usize = 4096;
@@ -30,8 +44,6 @@ pub(super) struct Outsides {
     pub(super) found: Vec<(usize, Vec<GlyphMatch>)>,
     /// Whether a limit left any glyphs out.
     pub(super) limited: bool,
-    /// Whether a limit left out glyphs that an outline without a match may match.
-    pub(super) limited_unmatched: bool,
     /// The number of each piece compared, those that match nothing included.
     compared: Vec<usize>,
 }
@@ -51,6 +63,18 @@ impl Outsides {
         self.found.iter().any(|(i, _)| *i == piece)
     }
 
+    /// Adds what the pieces that these leave without a match match in other fonts.
+    pub(super) fn extend(&mut self, other: Outsides) {
+        self.found.extend(other.found);
+        self.limited |= other.limited;
+        self.compared.extend(other.compared);
+    }
+
+    /// Whether a limit left out glyphs that a piece compared without an exact match in `found` may match.
+    pub(super) fn limited_unmatched(&self, found: &[Vec<Vec<GlyphMatch>>]) -> bool {
+        self.limited && self.compared.iter().any(|piece| found.get(*piece).is_some_and(|parts| no_exact(parts)))
+    }
+
     /// Whether a limit left out glyphs for a piece compared that is none of `united`, the pieces read as
     /// united letters: such a piece is several glyphs and not the outside of one.
     pub(super) fn limited_beside(&self, united: &HashSet<usize>) -> bool {
@@ -61,6 +85,98 @@ impl Outsides {
 /// Whether the shape with the candidates `parts` matches no glyph exactly.
 pub(super) fn no_exact(parts: &[Vec<GlyphMatch>]) -> bool {
     !parts.iter().flatten().any(|m| m.exact)
+}
+
+/// Whether `pc` is an outline with a stroke, which may be the outside of a glyph.
+pub(super) fn is_stroked(pc: &Piece) -> bool {
+    pc.image.is_none() && !matches!(pc.appearance.stroke_paint(), vectorcraft_color::Paint::None)
+}
+
+/// A glyph of a face, under its character, with its outside in font units.
+type Outside = (Arc<FontFace>, u32, char, BezPath);
+
+/// The outsides of the glyphs of `face` whose hull is that of one of the shapes of these `shapes` ([`roundness`]),
+/// among the characters of `script` alone when one is given, and whether `drawn` (the glyphs left to draw) and
+/// `attempts` (the outsides left to work out) were enough for all of them.
+fn outsides_of(
+    db: &FontDb,
+    face: &Arc<FontFace>,
+    script: Option<Script>,
+    shapes: &[f64],
+    drawn: &mut usize,
+    attempts: &mut usize,
+) -> Result<(Vec<Outside>, bool)> {
+    let mut outsides = vec![];
+    for (gid, ch) in glyphs_of_several_contours(db, face, script) {
+        let Some(left) = drawn.checked_sub(1) else { return Ok((outsides, false)) };
+        *drawn = left;
+        let outline = db.outline_uncached(face, gid);
+        // The number of contours is not known before for a face that no index keeps.
+        if outline.subpaths().nth(1).is_none() {
+            continue;
+        }
+        let Some(own) = roundness(&outline) else { continue };
+        if !shapes.iter().any(|shape| (own - shape).abs() <= SAME_HULL * shape) {
+            continue;
+        }
+        let Some(left) = attempts.checked_sub(1) else { return Ok((outsides, false)) };
+        *attempts = left;
+        vectorcraft_doc::cancel::check()?;
+        if let Some(outside) = vectorcraft_render::effects::stroke_boundary(&outline) {
+            outsides.push((face.clone(), gid, ch, outside));
+        }
+    }
+    Ok((outsides, true))
+}
+
+/// The stroked shapes of one search, compared with the outsides of the glyphs of one face after another.
+pub(super) struct ByFace {
+    /// The number of each stroked shape and its [`roundness`].
+    wanted: Vec<(usize, f64)>,
+    /// The glyphs left to draw.
+    drawn: usize,
+    /// Those drawn of one face, at most.
+    of_face: usize,
+    /// The outsides left to work out.
+    attempts: usize,
+}
+
+impl ByFace {
+    /// For a search, which reads any number of faces.
+    pub(super) fn new(shapes: &[Sought]) -> Self {
+        let wanted = shapes.iter().enumerate().filter(|(_, s)| s.stroked && !is_plain(s.path)).filter_map(|(k, s)| Some((k, roundness(s.path)?)));
+        Self { wanted: wanted.collect(), drawn: MAX_DRAWN_IN_ALL, of_face: MAX_DRAWN_OF_FACE, attempts: MAX_OUTSIDES }
+    }
+
+    /// For `faces` faces, each compared as far as [`read`] compares it among as many.
+    pub(super) fn among(shapes: &[Sought], faces: usize) -> Self {
+        Self { of_face: share_of(faces), ..Self::new(shapes) }
+    }
+
+    /// Which of `shapes` whose number is `open` are the outside of a glyph of `face`, by number, and whether every
+    /// glyph was compared with them.
+    pub(super) fn fits(
+        &mut self,
+        db: &FontDb,
+        face: &Arc<FontFace>,
+        shapes: &[Sought],
+        script: Option<Script>,
+        open: impl Fn(usize) -> bool,
+    ) -> Result<(Vec<usize>, bool)> {
+        let wanted: Vec<(usize, f64)> = self.wanted.iter().copied().filter(|(k, _)| open(*k)).collect();
+        if wanted.is_empty() {
+            return Ok((vec![], true));
+        }
+        let hulls: Vec<f64> = wanted.iter().map(|(_, own)| *own).collect();
+        let share = self.drawn.min(self.of_face);
+        let mut drawn = share;
+        let (outsides, complete) = outsides_of(db, face, script, &hulls, &mut drawn, &mut self.attempts)?;
+        self.drawn -= share - drawn;
+        let index = RetypeIndex::of_outlines(outsides);
+        let is_outside = |s: &Sought| !super::candidates(&[&index], s.path, false, false, s.fill, 0.0).is_empty();
+        let fits = wanted.iter().map(|(k, _)| *k).filter(|k| shapes.get(*k).is_some_and(is_outside)).collect();
+        Ok((fits, complete))
+    }
 }
 
 /// The stroked outlines of `pieces` whose number is `open` that match the outside of a glyph of `faces`, among
@@ -78,54 +194,48 @@ fn read_with_outside_limit(
     script: Option<Script>,
     max_outsides: usize,
 ) -> Result<Outsides> {
-    let stroked = |pc: &Piece| pc.image.is_none() && !matches!(pc.appearance.stroke_paint(), vectorcraft_color::Paint::None);
     let wanted: Vec<(usize, &Piece, f64)> = pieces
         .iter()
         .enumerate()
-        .filter(|(i, pc)| stroked(pc) && open(*i) && !is_plain(&pc.path))
+        .filter(|(i, pc)| is_stroked(pc) && open(*i) && !is_plain(&pc.path))
         .filter_map(|(i, pc)| Some((i, pc, roundness(&pc.path)?)))
         .collect();
     if wanted.is_empty() || faces.is_empty() {
         return Ok(Outsides::default());
     }
+    let hulls: Vec<f64> = wanted.iter().map(|(_, _, own)| *own).collect();
     let mut limited = false;
-    let mut attempts = 0;
-    let mut outsides = vec![];
-    for face in faces {
-        vectorcraft_doc::cancel::check()?;
-        for (drawn, (gid, ch)) in glyphs_of_several_contours(db, face, script).into_iter().enumerate() {
-            if drawn >= MAX_DRAWN / faces.len() {
-                limited = true;
-                break;
-            }
-            let outline = db.outline_uncached(face, gid);
-            let Some(own) = roundness(&outline) else { continue };
-            if !wanted.iter().any(|(_, _, shape)| (own - shape).abs() <= SAME_HULL * shape) {
-                continue;
-            }
-            if attempts >= max_outsides {
-                limited = true;
-                break;
-            }
+    let mut attempts = max_outsides;
+    let mut left = MAX_DRAWN_IN_ALL;
+    // One index holds at most `MAX_FACES` faces. All of them share the limits.
+    let mut indexes = vec![];
+    for group in faces.chunks(MAX_FACES) {
+        let mut outsides = vec![];
+        for face in group {
             vectorcraft_doc::cancel::check()?;
-            attempts += 1;
-            if let Some(outside) = vectorcraft_render::effects::stroke_boundary(&outline) {
-                outsides.push((face.clone(), gid, ch, outside));
-            }
+            // At least as many as a search draws of a font, which may have loaded this one for a late glyph.
+            let share = share_of(faces.len()).min(left);
+            let mut drawn = share;
+            let (of_face, complete) = outsides_of(db, face, script, &hulls, &mut drawn, &mut attempts)?;
+            left -= share - drawn;
+            outsides.extend(of_face);
+            limited |= !complete;
+        }
+        if !outsides.is_empty() {
+            indexes.push(RetypeIndex::of_outlines(outsides));
         }
     }
-    let index = RetypeIndex::of_outlines(outsides);
+    let indexes: Vec<&RetypeIndex> = indexes.iter().collect();
     let mut found = vec![];
     for (i, pc, _) in &wanted {
         vectorcraft_doc::cancel::check()?;
-        let glyphs = super::candidates(&[&index], &pc.path, false, false, pc.filled.then_some(pc.nonzero), 0.0);
+        let glyphs = super::candidates(&indexes, &pc.path, false, false, pc.filled.then_some(pc.nonzero), 0.0);
         if !glyphs.is_empty() {
             found.push((*i, glyphs));
         }
     }
-    let limited_unmatched = limited && found.len() < wanted.len();
     let compared = wanted.iter().map(|(i, _, _)| *i).collect();
-    Ok(Outsides { found, limited, limited_unmatched, compared })
+    Ok(Outsides { found, limited, compared })
 }
 
 /// The area of the convex hull of `path` over the square of the hull's length, independent of size,
@@ -153,4 +263,4 @@ fn roundness(path: &BezPath) -> Option<f64> {
 
 #[cfg(test)]
 #[path = "retype_outside_tests.rs"]
-mod tests;
+pub(super) mod tests;

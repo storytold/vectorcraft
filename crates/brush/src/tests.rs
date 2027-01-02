@@ -6,6 +6,7 @@ use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, O
 use super::*;
 
 mod placed_libraries;
+mod stored_entries;
 
 fn line(x0: f64, y0: f64, x1: f64, y1: f64) -> BezPath {
     let mut bp = BezPath::new();
@@ -2221,7 +2222,7 @@ fn library_defaults_store_and_find() {
     store(&mut d, &lib);
     assert!(find(&d, "Chain").is_none());
     assert_eq!(library(&d).len(), lib.len());
-    assert_eq!(unique_name(&lib, "Arrow"), "Arrow 2");
+    assert_eq!(unique_name(&d, &lib, "Arrow"), "Arrow 2");
 }
 
 /// A stored library that repeats a name reads with the first brush of that name as stored and each
@@ -2294,7 +2295,7 @@ fn stored_brush_art_mounts_and_writes_back_only_what_changed() {
         list.insert(1, odd.clone());
     }
     let stored = d.unknown[DOC_KEY].clone();
-    let art = StoredArt::read(&d);
+    let mut art = StoredArt::read(&d);
     art.mount(&mut d);
     let owners: Vec<&serde_json::Value> = d.mounted_art.iter().map(|(_, o)| o).collect();
     assert_eq!(
@@ -2324,7 +2325,7 @@ fn stored_brush_art_mounts_and_writes_back_only_what_changed() {
     assert_eq!(find(&d, "Dots").unwrap().art()[0].name.as_deref(), Some("changed"));
     // Mounting again gives the same ids and changes nothing, so writing back leaves the library as it is.
     let again = d.unknown[DOC_KEY].clone();
-    let art = StoredArt::read(&d);
+    let mut art = StoredArt::read(&d);
     art.mount(&mut d);
     assert_eq!(d.mounted_art.iter().map(|(n, _)| n.id).collect::<Vec<_>>(), ids);
     art.write_back(&mut d);
@@ -2405,7 +2406,7 @@ fn brush_art_written_back_finds_its_renamed_entry_and_numbers_added_art() {
         |n: &str| Brush { name: n.into(), kind: BrushKind::Scatter(Scatter { art: numbered(linked_art(2.0, 2.0), &mut 50), ..Default::default() }) };
     // Two brushes the same apart from the ids mounting gives the second.
     d.unknown.insert(DOC_KEY.into(), serde_json::to_value([scatter("Dots"), scatter("Dots")]).unwrap());
-    let art = StoredArt::read(&d);
+    let mut art = StoredArt::read(&d);
     art.mount(&mut d);
     assert_eq!(d.mounted_art[0].0.id, NodeId(50));
     let second = d.mounted_art[1].0.id;
@@ -4906,6 +4907,115 @@ fn tile_colors_follow_the_stroke_and_its_brush_settings() {
     assert_eq!(fill(&brush(Colorization::Tints, 25.0), &white), Some(Paint::solid(Color::gray(0.25))), "the darkest copy");
 }
 
+/// Under a white stroke the marks of a brush decide where they paint anything but whites in the colors that the
+/// stroke gives them. Pattern tiles count only where the path can draw them.
+#[test]
+fn the_marks_of_a_brush_decide_where_they_paint_more_than_whites() {
+    let doc = Document::new(100.0, 100.0);
+    let white = Paint::solid(Color::gray(0.0));
+    let stroke = StrokeLayer::new(white.clone(), 1.0);
+    let marks_overprint = |brush: &Brush, path: &BezPath, stroke: &StrokeLayer| {
+        let n = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(path), Appearance::default());
+        brush.marks_overprint(&doc, &n, stroke, &mut |p| *p == white)
+    };
+    let straight = line(0.0, 0.0, 100.0, 0.0);
+    let black = |colorization: Colorization, brightness_jitter: f64| {
+        let marks = Scatter { art: rect_art(4.0, 4.0), colorization, brightness_jitter, ..Default::default() };
+        Brush { name: "a".into(), kind: BrushKind::Scatter(marks) }
+    };
+    for (name, brush, want) in [
+        ("marks in their own colors", black(Colorization::None, 0.0), true),
+        ("tints of the white", black(Colorization::Tints, 0.0), false),
+        ("tints that can get darker", black(Colorization::Tints, 25.0), true),
+        ("a pen", calli(0.0, 1.0, 4.0), false),
+    ] {
+        assert_eq!(marks_overprint(&brush, &straight, &stroke), want, "{name}");
+    }
+    let mut side = rect_art(4.0, 4.0);
+    side.appearance.fill_mut().unwrap().paint = white.clone();
+    let pattern = Brush {
+        name: "Corners".into(),
+        kind: BrushKind::Pattern(PatternBrush {
+            side,
+            outer_corner: Some(rect_art(4.0, 4.0)),
+            colorization: Colorization::None,
+            ..Default::default()
+        }),
+    };
+    let corner = BezPath::from_svg("M0 50 L50 50 L50 0").unwrap();
+    assert!(!marks_overprint(&pattern, &straight, &stroke));
+    let dash = vectorcraft_doc::Dash { pattern: vec![7.0, 4.0], offset: 0.0, align_corners: false };
+    let dashed = StrokeLayer { dash: Some(dash), ..stroke.clone() };
+    assert!(!marks_overprint(&pattern, &straight, &dashed));
+    assert!(marks_overprint(&pattern, &corner, &stroke));
+}
+
+/// A blend with Specified Distance has more steps in a larger copy and fewer in a smaller one, also in a symbol, so the
+/// copies along the path decide and not its tile. Like other art, they count as ink past a limit. Where effects can change
+/// the path, the tile counts too.
+#[test]
+fn the_steps_of_a_blend_in_the_copies_decide_where_they_paint_more_than_whites() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect, Symbol};
+
+    let mut doc = Document::new(100.0, 100.0);
+    let white = Paint::solid(Color::gray(0.0));
+    let mut hidden = rect_art(4.0, 4.0);
+    hidden.visible = false;
+    let mut shown = rect_art(4.0, 4.0);
+    shown.appearance.fill_mut().unwrap().paint = white.clone();
+    // From `first` to a white mark 10 pt beside it.
+    let blend = |first: &Node, distance: f64| {
+        let mut second = shown.clone();
+        second.transform(Affine::translate((10.0, 0.0)), false);
+        let children = vec![Arc::new(first.clone()), Arc::new(second)];
+        let spec = BlendSpec { spacing: BlendSpacing::Distance(distance), ..Default::default() };
+        Node::new(NodeId(0), NodeKind::Blend { children, spec: Box::new(spec) })
+    };
+    for distance in [5.0, 10.0] {
+        doc.symbols.push(Symbol { name: format!("{distance} pt"), art: Arc::new(blend(&hidden, distance)), dynamic: false });
+    }
+    // Scattered at a `size` in percent.
+    let scattered =
+        |art: Node, size: f64| Brush { name: "a".into(), kind: BrushKind::Scatter(Scatter { art, size: (size, size), ..Default::default() }) };
+    let brush = |first: &Node, distance: f64, size: f64| scattered(blend(first, distance), size);
+    let along = |path: &BezPath| Node::path(NodeId(0), craft_geom::PathData::from_bezpath(path), Appearance::default());
+    let path = |length: f64| along(&line(0.0, 0.0, length, 0.0));
+    let marks_overprint =
+        |brush: &Brush, n: &Node, width: f64| brush.marks_overprint(&doc, n, &StrokeLayer::new(white.clone(), width), &mut |p| *p == white);
+    for (distance, size, width, want) in [
+        (10.0, 100.0, 1.0, false),
+        (10.0, 200.0, 1.0, true),
+        (10.0, 100.0, 2.0, true),
+        (5.0, 100.0, 1.0, true),
+        (5.0, 50.0, 1.0, false),
+        (5.0, 50.0, 2.0, true),
+    ] {
+        let symbol = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: format!("{distance} pt"), xf: Affine::IDENTITY });
+        for (name, art) in [("a blend", blend(&hidden, distance)), ("a symbol", symbol)] {
+            let brush = scattered(art, size);
+            assert_eq!(marks_overprint(&brush, &path(100.0), width), want, "{name}, steps of {distance} pt, {size}% at {width} pt");
+        }
+    }
+    for (length, want) in [(100.0, false), (20_000.0, true)] {
+        assert_eq!(marks_overprint(&brush(&shown, 10.0, 100.0), &path(length), 1.0), want, "white marks along {length} pt");
+    }
+    let mut offset = path(100.0);
+    offset.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 40}), visible: true });
+    for (distance, size, want) in [(5.0, 50.0, true), (10.0, 50.0, false), (10.0, 200.0, true)] {
+        assert_eq!(marks_overprint(&brush(&hidden, distance, size), &offset, 1.0), want, "an effect, steps of {distance} pt, {size}%");
+    }
+    // White sides, with the blend at the corners. The path without a corner has more sides than are looked at.
+    let (outer_corner, colorization) = (Some(blend(&hidden, 10.0)), Colorization::None);
+    let sides = PatternBrush { side: shown.clone(), outer_corner, colorization, ..Default::default() };
+    let pattern = Brush { name: "b".into(), kind: BrushKind::Pattern(sides) };
+    let corner = along(&BezPath::from_svg("M0 50 L50 50 L50 0").unwrap());
+    for (name, n, width, want) in
+        [("no corner", &path(20_000.0), 1.0, false), ("a corner", &corner, 1.0, false), ("a larger corner", &corner, 2.0, true)]
+    {
+        assert_eq!(marks_overprint(&pattern, n, width), want, "{name}");
+    }
+}
+
 #[test]
 fn clipped_text_frame_paints_participate_in_brush_overprint() {
     use vectorcraft_doc::{BrushPlate, TextKind, TextObject, overprint::DiscardWhite};
@@ -4928,14 +5038,97 @@ fn clipped_text_frame_paints_participate_in_brush_overprint() {
         clip.set_clipping_path(true);
         let mut art = Node::new(NodeId(2), NodeKind::Group { children: vec![Arc::new(clip)], clip: true });
 
-        assert_eq!(brush_has_knockout(&art, &plate), knocks_out);
+        assert_eq!(brush_has_knockout(&art, &|paint: &Paint| plate.discards_white(paint)), knocks_out);
         if knocks_out {
-            darken_brush_paints(&mut art, &plate);
+            darken_brush_paints(&mut art, &|paint: &Paint| plate.discards_white(paint));
             let frame = art.children().unwrap()[0].clip_paint().background.unwrap();
             let blend = |paint: &Paint| if plate.discards_white(paint) { BlendMode::Normal } else { BlendMode::Darken };
             assert_eq!(frame.appearance.fill().unwrap().blend, blend(&fill));
             assert_eq!(frame.appearance.stroke().unwrap().blend, blend(&stroke));
         }
+    }
+}
+
+/// A preview draws a brush piece's hidden root and skips its hidden members.
+#[test]
+fn preview_overprints_include_a_hidden_brush_root() {
+    let white = Paint::solid(Color::WHITE);
+    let discards = |paint: &Paint| paint == &white;
+    let look = Appearance {
+        items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))), AppearanceItem::Fill(FillLayer::new(white.clone()))],
+        ..Appearance::default()
+    };
+    let mut piece = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+    piece.visible = false;
+    let mut group = Node::group(NodeId(2), vec![Arc::new(piece.clone())]);
+    group.isolate = true;
+    assert!(!art_knocks_out(&group, &discards));
+    darken_overprinting_art(std::slice::from_mut(&mut group), &discards, &|_| false);
+    assert_eq!(group.blend, BlendMode::Darken);
+    assert_eq!(group.children().unwrap()[0].appearance, piece.appearance);
+
+    assert!(!brush_has_knockout(&piece, &discards));
+    assert!(art_knocks_out(&piece, &discards));
+    darken_overprinting_art(std::slice::from_mut(&mut piece), &discards, &|_| false);
+    assert_eq!(piece.appearance.items[0].blend(), BlendMode::Darken);
+    assert_eq!(piece.appearance.items[1].blend(), BlendMode::Normal);
+}
+
+/// White spaces in preview knock out where an underline can draw.
+#[test]
+fn preview_white_spaces_knock_out_only_with_a_drawn_bar() {
+    use vectorcraft_doc::TextRun;
+
+    let white = Paint::solid(Color::WHITE);
+    let discards = |paint: &Paint| paint == &white;
+    let style = CharStyle { font_family: "Source Sans 3".into(), ..Default::default() };
+    let mut t = TextObject::point(Point::ZERO, "i", style.clone());
+    t.runs.push(TextRun::new("   ", CharStyle { fill: white.clone(), ..style.clone() }));
+    t.runs.push(TextRun::new("i", style));
+    for (underline, vertical, knocks_out) in [(false, false, false), (true, false, true), (true, true, false)] {
+        t.runs[1].style.underline = underline;
+        t.vertical = vertical;
+        let art = Node::new(NodeId(1), NodeKind::Text(Box::new(t.clone())));
+        assert_eq!(art_knocks_out(&art, &discards), knocks_out, "underline {underline}, vertical {vertical}");
+        assert!(brush_has_knockout(&art, &discards));
+    }
+}
+
+/// White characters whose fill or stroke is at 0% opacity don't knock out, in preview or on the plates.
+#[test]
+fn white_characters_at_no_opacity_do_not_knock_out() {
+    let white = Paint::solid(Color::WHITE);
+    let discards = |paint: &Paint| paint == &white;
+    let style = CharStyle { font_family: "Source Sans 3".into(), stroke_width: 1.0, ..Default::default() };
+    for (fill, stroke, fill_opacity, stroke_opacity, knocks_out) in [
+        (white.clone(), Paint::None, 0.0, 1.0, false),
+        (white.clone(), Paint::None, 0.01, 0.0, true),
+        (Paint::None, white.clone(), 1.0, 0.0, false),
+        (Paint::None, white.clone(), 0.0, 0.01, true),
+        (white.clone(), white.clone(), 0.0, 0.0, false),
+    ] {
+        let style = CharStyle { fill, stroke, fill_opacity, stroke_opacity, ..style.clone() };
+        let art = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "i", style))));
+        assert_eq!(art_knocks_out(&art, &discards), knocks_out, "fill {fill_opacity}, stroke {stroke_opacity}");
+        assert_eq!(brush_has_knockout(&art, &discards), knocks_out, "fill {fill_opacity}, stroke {stroke_opacity}");
+    }
+}
+
+/// White characters that draw nothing don't knock out in preview. A soft hyphen can draw a hyphen.
+#[test]
+fn preview_white_format_controls_do_not_knock_out() {
+    let white = Paint::solid(Color::WHITE);
+    let discards = |paint: &Paint| paint == &white;
+    let style = CharStyle { font_family: "Source Sans 3".into(), fill: white.clone(), ..Default::default() };
+    for (text, knocks_out) in [("\u{200B}", false), (" \u{200B}", false), ("\u{FEFF}", false), ("\u{200B}i", true), ("\u{AD}", true)] {
+        let art = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, text, style.clone()))));
+        assert_eq!(art_knocks_out(&art, &discards), knocks_out, "{text:?}");
+        // The plates count every white run where they decide how the groups of the brush blend, so the preview does.
+        let mut group = Node::group(NodeId(2), vec![]);
+        group.isolate = true;
+        let mut pieces = [group, art];
+        darken_overprinting_art(&mut pieces, &discards, &|_| false);
+        assert_eq!(pieces[0].blend, BlendMode::Normal, "the group beside {text:?}");
     }
 }
 
@@ -4957,7 +5150,7 @@ fn a_clipping_path_counts_above_or_below_the_art_it_clips() {
     for (order, children) in [("below", vec![clip.clone(), art.clone()]), ("above", vec![art, clip])] {
         let children = children.into_iter().map(Arc::new).collect();
         let group = Node::new(NodeId(3), NodeKind::Group { children, clip: true });
-        assert!(brush_has_knockout(&group, &plate), "the white fill, {order}");
+        assert!(brush_has_knockout(&group, &|paint: &Paint| plate.discards_white(paint)), "the white fill, {order}");
         // The room for a 1 pt stroke, out to the points its art runs to at the right angles.
         let reach = reach_within(&Document::new(1.0, 1.0).symbol_boxes(), &group);
         assert!((reach - 24.0 * std::f64::consts::SQRT_2).abs() < 1e-9, "the 1 pt stroke's reach, {order}: {reach}");
@@ -5318,6 +5511,40 @@ fn reach_follows_the_strokes_own_brush_settings() {
     assert!((50.0..100.0).contains(&room), "{room}");
 }
 
+/// The room tells when the brush art can have live effects: visible ones on the art, on a fill, on an object
+/// in it or in a mask, or in the art of a symbol.
+#[test]
+fn room_tells_whether_the_brush_art_can_have_live_effects() {
+    use std::sync::Arc;
+
+    let effect = |visible| vec![vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": 40}), visible }];
+    let plain = rect_art(10.0, 4.0);
+    let with = |visible| {
+        let mut n = plain.clone();
+        n.appearance.effects = effect(visible);
+        n
+    };
+    let mut on_fill = plain.clone();
+    *on_fill.appearance.items[0].effects_mut() = effect(true);
+    let masked = plain.clone().with_mask(Some(Box::new(OpacityMask::new(with(true), true))));
+    let stamp = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+    let arts = [
+        ("plain art", plain.clone(), false),
+        ("a hidden effect", with(false), false),
+        ("an effect", with(true), true),
+        ("an effect on the fill", on_fill, true),
+        ("an effect in a group", Node::group(NodeId(0), vec![Arc::new(plain.clone()), Arc::new(with(true))]), true),
+        ("an effect in a mask", masked, true),
+        ("a symbol", stamp, true),
+    ];
+    for (what, art, can) in arts {
+        let brush = Brush { name: String::new(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+        let (d, n) = reach_scene(brush, &line(0.0, 0.0, 200.0, 0.0));
+        let boxes = d.symbol_boxes();
+        assert_eq!(reach_and_effects(&boxes, &n, Default::default()), (reach(&boxes, &n), can), "{what}");
+    }
+}
+
 /// A small brush, and one the document lacks, are given the least room; a stroke without a paint
 /// draws no brush art and is given none.
 #[test]
@@ -5494,6 +5721,30 @@ fn the_art_of_a_placed_files_brush_is_made_in_the_file_and_then_placed() {
             assert!(near(got.x1, want.x1, 1e-6) && near(got.y1, want.y1, 1e-6), "{}: {got:?}, not {want:?}", brush.name);
         }
     }
+}
+
+#[test]
+fn the_effects_of_a_placed_files_brush_apply_where_it_is_placed() {
+    let doc = Document::new(100.0, 100.0);
+    let brush = art_brush(rect_art(10.0, 4.0), ArtScale::Stretch);
+    let path = line(0.0, 20.0, 80.0, 20.0);
+    let moved = StrokeLayer { brush_placement: Some("a file".into()), brush_space: Some(Box::new(Affine::scale(2.0))), ..stroke(2.0) };
+    let original = stroke_pieces(&doc, &brush, &path, &moved);
+    let offset = Vec2::new(0.0, 10.0);
+    let effects = |mut pieces: Vec<Node>| {
+        assert_eq!(bounds(&pieces), bounds(&original));
+        for piece in &mut pieces {
+            piece.transform(Affine::translate(offset), false);
+        }
+        pieces
+    };
+    let mut used = 0;
+    let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
+    budget.effects = Some(&effects);
+    let (baked, _) = drawing_pieces_with_budget(&doc, &brush, &path, &moved, None, (Vec2::ZERO, None), &mut budget);
+    let (got, want) = (bounds(&baked), bounds(&original) + offset);
+    assert!(got.center().distance(want.center()) < 1e-6, "{got:?}, expected {want:?}");
+    assert!(near(got.width(), want.width(), 1e-6) && near(got.height(), want.height(), 1e-6), "{got:?}, expected {want:?}");
 }
 
 /// Whether a Scatter brush places a copy, and how far random values reach, are those of the path in its
@@ -6802,12 +7053,12 @@ fn copies_of_brush_art_stop_at_their_own_limit() {
         assert_eq!(within(&brush, 34), (3, 6, 0), "{name}");
         assert_eq!(within(&brush, 33), (2, 4, 0), "{name}");
     }
-    // A piece of more nodes than the anchor count of a stroke looks at takes only its own four anchors.
+    // A piece of thousands of nodes takes only its own four anchors.
     let mut members = vec![Arc::new(rect_art(10.0, 4.0))];
     members.extend(std::iter::repeat_n(instance("Brushed"), 10_001));
     let [_, (_, many), _] = brushes_of(&Node::group(NodeId(0), members));
     let mut left = AMPLE;
-    let made = stroke_pieces_within_objects(&doc, &many, &line(0.0, 0.0, 100.0, 0.0), &stroke(1.0), &mut left, &mut Known::new());
+    let made = stroke_pieces_within_objects(&doc, &many, &line(0.0, 0.0, 10.0, 0.0), &stroke(1.0), &mut left, &mut Known::new());
     assert_eq!((made.len(), left), (1, PieceRoom { objects: AMPLE.objects - 2, copied: AMPLE.copied - 10_003, points: AMPLE.points - 4 }));
     // Instances don't bend, so these brushes make no piece. Each try still copies the art.
     for (name, brush) in brushes_of(&Node::group(NodeId(0), vec![instance("Plain")])).into_iter().filter(|(name, _)| *name != "scatter") {
@@ -7055,11 +7306,173 @@ fn contours_drawn_one_by_one_share_the_limit_on_anchors() {
     let contours = [line(0.0, 10.0, 100.0, 10.0), line(150.0, 40.0, 250.0, 60.0)];
     let mut whole = BezPath::new();
     whole.extend(contours.iter().flatten());
-    for brush in [scatter_brush(100.0), scaled_pattern(PatternFit::Stretch, false, 100.0, None, None)] {
+    let bristle = Brush { name: "b".into(), kind: BrushKind::Bristle(Bristle::default()) };
+    for brush in [
+        scatter_brush(100.0),
+        scaled_pattern(PatternFit::Stretch, false, 100.0, None, None),
+        art_brush(rect_art(10.0, 4.0), ArtScale::Stretch),
+        calli(0.0, 50.0, 12.0),
+        bristle,
+    ] {
+        let draw = |anchors: usize| {
+            let mut values = ContourValues { anchors, ..Default::default() };
+            let before = strokes_cut();
+            let drawn = contours.each_ref().map(|contour| contour_pieces(&doc, &brush, &whole, contour, &stroke(1.0), &mut values).len());
+            (drawn, strokes_cut() != before)
+        };
+        let (all, cut) = draw(0);
+        assert!(all[0] >= 1 && all[1] >= 1 && !cut, "{}: {all:?}, cut: {cut}", brush.name);
         // Room for one more piece.
-        let mut values = ContourValues { anchors: 1_999_999, ..Default::default() };
-        let drawn = contours.each_ref().map(|contour| contour_pieces(&doc, &brush, &whole, contour, &stroke(1.0), &mut values).len());
-        assert_eq!(drawn, [1, 0], "{}", brush.name);
+        assert_eq!(draw(1_999_999), ([1, 0], true), "{}", brush.name);
+        assert_eq!(with_placement_scale(8.0, || draw(1_999_999)), ([1, 0], true), "{}, enlarged", brush.name);
+    }
+}
+
+/// An outline refined for an enlarged placement counts toward the limit of the stroke as others do.
+#[test]
+fn refined_outlines_count_their_anchors() {
+    let doc = Document::new(1.0, 1.0);
+    let bp = line(0.0, 0.0, 50.0, 0.0);
+    for brush in [calli(0.0, 50.0, 12.0), Brush { name: "b".into(), kind: BrushKind::Bristle(Bristle::default()) }] {
+        let mut values = ContourValues { anchors: 7, ..Default::default() };
+        let art = with_placement_scale(8.0, || contour_pieces(&doc, &brush, &bp, &bp, &stroke(1.0), &mut values));
+        assert!(!art.is_empty(), "{}", brush.name);
+        assert_eq!(values.anchors, 7 + anchors(&art), "{}", brush.name);
+    }
+}
+
+/// A pattern whose last corner tile reaches the limit is cut only when the path has room for more tiles.
+#[test]
+fn a_corner_tile_that_covers_the_path_cuts_no_stroke() {
+    let doc = Document::new(1.0, 1.0);
+    let mut brush = pattern_brush(PatternFit::Stretch, true);
+    // The corner tile is 6 pt wide.
+    let draw = |brush: &Brush, leg: f64, anchors: usize| {
+        let mut bp = BezPath::new();
+        bp.move_to((0.0, 0.0));
+        bp.line_to((leg, 0.0));
+        bp.line_to((leg, leg));
+        let mut values = ContourValues { anchors, ..Default::default() };
+        let before = strokes_cut();
+        (contour_pieces(&doc, brush, &bp, &bp, &stroke(1.0), &mut values).len(), strokes_cut() != before)
+    };
+    assert_eq!([draw(&brush, 2.0, 0), draw(&brush, 2.0, 1_999_999)], [(1, false); 2]);
+    assert_eq!([draw(&brush, 13.0, 0), draw(&brush, 13.0, 1_999_999)], [(3, false), (1, true)]);
+    let BrushKind::Pattern(pattern) = &mut brush.kind else { panic!("pattern brush") };
+    pattern.end = Some(rect_art(2.0, 4.0));
+    assert_eq!([draw(&brush, 2.0, 0), draw(&brush, 2.0, 1_999_999)], [(1, false); 2]);
+}
+
+/// A stroke at its limit is cut only where a copy would have been placed.
+#[test]
+fn a_contour_too_short_for_a_copy_cuts_no_stroke() {
+    let doc = Document::new(1.0, 1.0);
+    let brush = scatter_brush(100.0);
+    let cut = |length: f64| {
+        let bp = line(0.0, 0.0, length, 0.0);
+        let mut values = ContourValues { anchors: 2_000_000, ..Default::default() };
+        let before = strokes_cut();
+        assert_eq!(contour_pieces(&doc, &brush, &bp, &bp, &stroke(1.0), &mut values).len(), 0);
+        strokes_cut() != before
+    };
+    assert_eq!([cut(0.01), cut(50.0)], [false, true]);
+}
+
+#[test]
+fn a_contour_too_short_for_a_bristle_strand_cuts_no_stroke() {
+    let doc = Document::new(1.0, 1.0);
+    let brush = Brush { name: "b".into(), kind: BrushKind::Bristle(Bristle::default()) };
+    for (length, cuts) in [(5e-7, 0), (50.0, 1)] {
+        let bp = line(0.0, 0.0, length, 0.0);
+        let mut values = ContourValues { anchors: 2_000_000, ..Default::default() };
+        let before = strokes_cut();
+        assert!(contour_pieces(&doc, &brush, &bp, &bp, &stroke(1.0), &mut values).is_empty());
+        assert_eq!(strokes_cut() - before, cuts);
+    }
+}
+
+/// Scatter stops at the first refused copy across all tracks.
+#[test]
+fn scatter_stops_after_the_first_refused_copy() {
+    let doc = Document::new(1.0, 1.0);
+    let brush = scatter_brush(100.0);
+    let mut path = line(0.0, 0.0, 0.01, 0.0);
+    for y in [10.0, 20.0, 30.0] {
+        path.move_to((0.0, y));
+        path.line_to((50.0, y));
+    }
+    let mut values = ContourValues { anchors: 2_000_000, ..Default::default() };
+    let before = strokes_cut();
+    assert!(contour_pieces(&doc, &brush, &path, &path, &stroke(1.0), &mut values).is_empty());
+    assert_eq!(strokes_cut() - before, 1);
+}
+
+/// A calligraphic stroke records a refusal when the budget has no room for another subpath.
+#[test]
+fn a_calligraphic_stroke_stops_at_the_limit_on_anchors() {
+    let doc = Document::new(1.0, 1.0);
+    let brush = calli(30.0, 50.0, 4.0);
+    let draw = |subpaths: usize| {
+        let mut bp = BezPath::new();
+        for i in 0..subpaths {
+            let y = i as f64 * 10.0;
+            bp.move_to((0.0, y));
+            bp.line_to((100.0, y));
+        }
+        let before = strokes_cut();
+        (anchors(&stroke_pieces(&doc, &brush, &bp, &stroke(1.0))), strokes_cut() != before)
+    };
+    let (each, _) = draw(1);
+    assert_eq!(draw(50), (50 * each, false));
+    let fitting = 2_000_000_usize.div_ceil(each);
+    assert_eq!(draw(fitting), (fitting * each, false), "the last subpath is made whole");
+    assert_eq!(draw(fitting + 3), (fitting * each, true));
+}
+
+/// Art of more than 10,000 objects is placed as often as the path asks for while it fits the limit.
+#[test]
+fn art_of_many_objects_is_placed_on_the_whole_path() {
+    let doc = Document::new(1.0, 1.0);
+    let many = Node::group(NodeId(0), (0..10_001).map(|_| Arc::new(rect_art(10.0, 4.0))).collect());
+    let (few, many) = (brushes_of(&rect_art(10.0, 4.0)), brushes_of(&many));
+    let bp = five_lines();
+    let short = line(0.0, 0.0, 50.0, 0.0);
+    for ((name, few), (_, many)) in few.into_iter().zip(many) {
+        let path = if name == "art" { &bp } else { &short };
+        let before = strokes_cut();
+        let wanted = stroke_pieces(&doc, &few, path, &stroke(1.0)).len();
+        assert_eq!((wanted, stroke_pieces(&doc, &many, path, &stroke(1.0)).len()), (5, 5), "{name}");
+        assert_eq!(strokes_cut(), before, "{name}: nothing is cut");
+    }
+}
+
+/// Copies of art with fewer anchors than objects take their objects off the limit.
+#[test]
+fn objects_without_anchors_count_toward_the_limit_of_a_stroke() {
+    let doc = Document::new(1.0, 1.0);
+    let instance = || Arc::new(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Gone".into(), xf: Affine::IDENTITY }));
+    let mut members = vec![Arc::new(rect_art(10.0, 4.0))];
+    members.extend((0..20).map(|_| instance()));
+    let [_, (_, brush), _] = brushes_of(&Node::group(NodeId(0), members));
+    // An instance of a missing symbol measures 20 pt square, so the copies are 20 pt apart.
+    let path = line(0.0, 0.0, 200.0, 0.0);
+    let copies = |anchors: usize| {
+        let mut values = ContourValues { anchors, ..Default::default() };
+        contour_pieces(&doc, &brush, &path, &path, &stroke(1.0), &mut values).len()
+    };
+    // 22 objects and 4 anchors a copy.
+    assert_eq!([copies(0), copies(2_000_000 - 44), copies(2_000_000 - 45)], [10, 2, 3]);
+}
+
+/// Refusing a piece at the caller's limit leaves the cut count alone.
+#[test]
+fn a_callers_limit_counts_no_cut_stroke() {
+    let doc = Document::new(1.0, 1.0);
+    for (name, brush) in brushes_of(&rect_art(10.0, 4.0)) {
+        let before = strokes_cut();
+        let mut left = 1;
+        assert_eq!(stroke_pieces_within(&doc, &brush, &five_lines(), &stroke(1.0), &mut left).len(), 1, "{name}");
+        assert_eq!((left, strokes_cut()), (0, before), "{name}");
     }
 }
 
@@ -7239,7 +7652,8 @@ fn tapered_stroke_scales_proportionally_at_100_50_and_10_percent() {
 }
 
 /// [`Brush::drawn_art`] gives the tiles of a Pattern brush that [`stroke_pieces`] makes pieces of: each
-/// tile has a color of its own here. All tiles count without a path or for a stroke with an effect.
+/// tile has a color of its own here. Dashes in the stroke change neither. All tiles count without a path or for a
+/// stroke with an effect.
 #[test]
 fn drawn_art_is_the_tiles_that_the_path_takes() {
     let colors = [10, 60, 110, 160, 210].map(|gray| Color::rgb8(gray, gray, gray));
@@ -7286,6 +7700,11 @@ fn drawn_art_is_the_tiles_that_the_path_takes() {
             let pieces = art_colors(&stroke_pieces(&doc, &brush, path, &stroke(1.0)));
             let seen: Vec<usize> = (0..5).filter(|i| pieces.iter().any(|c| c.to_hex() == colors[*i].to_hex())).collect();
             assert_eq!(drawn, seen, "{what}");
+            let dash = Some(vectorcraft_doc::Dash { pattern: vec![5.0, 5.0], ..Default::default() });
+            let dashed = StrokeLayer { dash, ..stroke(1.0) };
+            let shown: Vec<usize> = brush.drawn_art(&n, &dashed, || n.stroke_path()).into_iter().map(|(i, _)| i).collect();
+            assert_eq!(shown, seen, "{what}, with dashes");
+            assert_eq!(art_colors(&stroke_pieces(&doc, &brush, path, &dashed)), pieces, "{what}, with dashes");
             // The path as a placed file that is reflected shows it, where its turns go the other way.
             let flip = Affine::scale_non_uniform(-1.0, 1.0);
             let placed = StrokeLayer { brush_placement: Some("a file".into()), brush_space: Some(Box::new(flip)), ..stroke(1.0) };

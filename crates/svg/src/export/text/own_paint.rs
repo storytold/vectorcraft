@@ -2,13 +2,14 @@
 //! characters have that paint, where SVG text draws the same picture. So is filled type over or
 //! under a stroke of the object's own.
 
-use super::{Affine, AppearanceItem, BlendMode, CharStyle, FontDb, Justify, Node, PLACE_TOLERANCE, Paint, TextKind, TextObject, uneven_scale};
+use super::{
+    Affine, AppearanceItem, BlendMode, CharStyle, FontDb, FontsWithLayout, Justify, Node, PLACE_TOLERANCE, Paint, TextKind, TextObject, uneven_scale,
+};
 use crate::css::{FaceNames, settings_suit};
 use crate::export::nodes::is_similarity;
 use vectorcraft_doc::{ParaStyle, StrokeLayer, TextRun};
 use vectorcraft_effects::{glyphs_overlap, stroke};
-use vectorcraft_text::embed::Embedding;
-use vectorcraft_text::{FontMatch, TextLayout};
+use vectorcraft_text::{FontMatch, PositionedGlyph, TextLayout};
 
 /// Type painted by its object's own fill and stroke, ready to be written as text.
 pub(super) struct OwnPaint {
@@ -78,6 +79,7 @@ pub(super) fn own_paint(n: &Node, t: &TextObject, lay: &TextLayout, to_user: Aff
     if let Some(f) = fill {
         for r in &mut text.runs {
             r.style.fill = f.paint.clone();
+            r.style.fill_opacity = 1.0;
             r.style.fill_source_inks = f.source_inks.clone();
         }
     }
@@ -86,7 +88,8 @@ pub(super) fn own_paint(n: &Node, t: &TextObject, lay: &TextLayout, to_user: Aff
         if (painted || fill.is_some()) && glyphs_overlap(lay, s, width) {
             return None;
         }
-        let drawn = StrokeLayer { width, ..s.clone() };
+        // The element has the opacity of a stroke alone.
+        let drawn = StrokeLayer { width, opacity: 1.0, ..s.clone() };
         for r in &mut text.runs {
             r.style.set_stroke_layer(&drawn);
         }
@@ -153,7 +156,7 @@ fn shaped_alike(t: &TextObject, lay: &TextLayout) -> bool {
 /// Whether `c` is of a script written from left to right that a Standard composer sets unshaped
 /// (the Indic scripts, Mongolian and Phags-pa). Type with right-to-left characters is written by
 /// its own rules.
-fn is_complex(c: char) -> bool {
+pub(super) fn is_complex(c: char) -> bool {
     matches!(c, '\u{900}'..='\u{dff}' | '\u{1800}'..='\u{18af}' | '\u{1cd0}'..='\u{1cff}' | '\u{a840}'..='\u{a87f}' | '\u{a8e0}'..='\u{a8ff}')
 }
 
@@ -180,15 +183,15 @@ pub(super) fn named_fonts_draw(t: &TextObject, lay: &TextLayout) -> bool {
 }
 
 /// Whether the settings written for `t`, which are those of each run's own font, are also the ones that
-/// every other font drawing characters of the run in `lay` needs, where the file holds that font whole.
-/// A subset has no features and no axes.
-pub(super) fn settings_suit_other_fonts(t: &TextObject, lay: &TextLayout) -> bool {
+/// every other font drawing some of `glyphs`, which show its characters, needs, where the file can hold that
+/// font with its layout features (`fonts`). A subset has no features and no axes.
+pub(super) fn settings_suit_other_fonts<'g>(t: &TextObject, glyphs: impl IntoIterator<Item = &'g PositionedGlyph>, fonts: &FontsWithLayout) -> bool {
     let db = FontDb::global();
     let carried = super::carried_faces(db, t);
     let separate = t.source_spacing_in_use().is_some_and(|spacing| spacing.separate);
     // The run and font of the glyph before.
     let mut last = None;
-    lay.glyphs.iter().all(|g| {
+    glyphs.into_iter().all(|g| {
         let at = Some((g.run, g.font_id));
         if std::mem::replace(&mut last, at) == at {
             return true;
@@ -200,8 +203,7 @@ pub(super) fn settings_suit_other_fonts(t: &TextObject, lay: &TextLayout) -> boo
             return true;
         }
         let Some(drawn) = db.face_by_id(g.font_id) else { return true };
-        let whole = drawn.embedding() == Embedding::Whole && drawn.variations().is_empty();
-        !whole || settings_suit(st, own.as_ref(), &drawn, separate)
+        settings_suit(st, own.as_ref(), &drawn, separate) || !fonts.may_hold(&drawn, g)
     })
 }
 

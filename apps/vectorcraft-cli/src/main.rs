@@ -76,9 +76,10 @@ mod system_fonts;
 mod windows_cores;
 
 use craft::automation::agents::WhenAppClosed;
-use mcp_args::{Files, McpArgs, Mode};
+use mcp_args::{McpArgs, Mode};
 use serde_json::{Value, json};
 use vectorcraft_engine::file_access::{self, AutomationRoots};
+use vectorcraft_engine::session_files::SessionFiles;
 use vectorcraft_mcp::agents::{AnyFileSession, LiveBackend, LiveConfig};
 use vectorcraft_mcp::{Backend, Headless, Remote, Server};
 
@@ -401,12 +402,6 @@ fn accepting_grants(mut h: Headless, allow: bool) -> Headless {
     h
 }
 
-/// Whether “Let agents use files outside their folders” is on now in the desktop app's settings folder. A run without
-/// preferences reads none.
-fn files_outside_folders() -> bool {
-    std::env::var_os("VECTORCRAFT_NO_PREFS").is_none() && prefs_dir::prefs_dir().is_some_and(|dir| agent_settings::files_outside_folders(&dir))
-}
-
 /// The stderr line `mcp --connect` prints: the flag works for one more release.
 const CONNECT_DEPRECATED: &str = "vectorcraft-cli: --connect is deprecated and will be removed in a later release; plain `vectorcraft-cli mcp` finds the open VectorCraft window while agents may use it (Preferences › AI Integrations)";
 
@@ -421,14 +416,14 @@ fn mcp(args: &[String], safe_mode: bool) -> Result<(), String> {
     if help_requested(args, &mcp_args::VALUED) {
         return help();
     }
-    let McpArgs { mode, files } = mcp_args::parse(args, safe_mode, files_outside_folders)?;
-    let any_file = matches!(files, Files::Any);
+    let McpArgs { mode, files } = mcp_args::parse(args, safe_mode, agent_settings::any_file_is_on)?;
+    let any_file = matches!(files, SessionFiles::Any);
     let connects = matches!(mode, Mode::Connect(_));
     let roots = match files {
-        Files::Folders(roots) => roots,
+        SessionFiles::Folders(roots) => roots,
         // The app opens and saves the files: this process needs none.
-        Files::Any if connects => AutomationRoots::none(),
-        Files::Any => AutomationRoots::any_file(files_outside_folders),
+        SessionFiles::Any if connects => AutomationRoots::none(),
+        SessionFiles::Any => AutomationRoots::any_file(agent_settings::any_file_is_on),
     };
     // Every thread of this process, not only the server's: nothing reaches past the roots.
     file_access::confine_process(Arc::clone(&roots));
@@ -565,8 +560,13 @@ fn convert(args: &[String]) -> Result<(), String> {
         h.call("app.open", json!({"path": input})).map_err(|e| format!("open {input}: {e}"))?
     };
     let (command, mut params) = if template {
-        // Save as Template writes every artboard, with the .ai options.
-        ("file.saveAsTemplate", json!({"path": output, "format": "ait", "outlineText": outline_text, "acknowledgeLoss": replace_lossy}))
+        // Save as Template writes every artboard, with the .ai options. It does not read
+        // `outlineText` and warns about it, so that goes out only with --outline-text.
+        let mut params = json!({"path": output, "format": "ait", "acknowledgeLoss": replace_lossy});
+        if outline_text {
+            params["outlineText"] = json!(true);
+        }
+        ("file.saveAsTemplate", params)
     } else {
         let params = json!({"path": output, "artboard": artboard, "range": range, "acknowledgeLoss": replace_lossy});
         let mut params = with_pixel_scale(params, &output, &size);
@@ -742,6 +742,7 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
         }
     }
     let [input, output] = <[&str; 2]>::try_from(files).map_err(|_| "thumbnail needs IN and OUT")?;
+    vectorcraft_engine::file_access::check_name(output)?;
     // A DWG worker ends by then too, so the exit below leaves no conversion running.
     vectorcraft_engine::dwg::use_own_worker_for(THUMBNAIL_TIME);
     limit_thumbnail_time(std::thread::Builder::new())?;
@@ -772,11 +773,11 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
 /// Writes the PNG `png` to `output`. `output` is compared with `input` once more right before it is
 /// replaced: it can have become another name of the drawing since `thumbnail` started.
 fn write_thumbnail(input: &str, output: &str, png: &[u8]) -> Result<(), String> {
-    let rename = |tmp: &Path, out: &Path| {
+    let checked_replace = |tmp: &Path, out: &Path| {
         refuse_input_as_thumbnail(input, output).map_err(std::io::Error::other)?;
-        std::fs::rename(tmp, out)
+        replace(tmp, out)
     };
-    write_whole(Path::new(output), png, rename, &mut std::io::stderr()).map_err(|e| format!("{output}: {e}"))
+    write_whole(Path::new(output), png, checked_replace, &mut std::io::stderr()).map_err(|e| format!("{output}: {e}"))
 }
 
 /// An error when `output` is the file `input`, under any name: a thumbnail would replace the drawing.
@@ -803,6 +804,14 @@ fn refuse_input_in_another_format(input: &str, output: &str) -> Result<(), Strin
         ));
     }
     Ok(())
+}
+
+/// Puts `tmp` in place of `out`. On Windows `out` keeps its access control list, attributes and streams.
+fn replace(tmp: &Path, out: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    return vectorcraft_format::replace_keeping_permissions(tmp, out);
+    #[cfg(not(windows))]
+    std::fs::rename(tmp, out)
 }
 
 /// Ends the process once [`THUMBNAIL_TIME`] is up, wherever the work is: OUT is written whole or not
@@ -837,7 +846,8 @@ fn embedded_thumbnail(input: &str, size: u32) -> Option<Vec<u8>> {
 /// Writes `bytes` to a temporary file beside `out` and moves it over `out` with `rename`. When the
 /// temporary file can't be written or `rename` fails, this returns the error, removes the temporary
 /// file and leaves `out` unchanged; it never copies into `out`. When the temporary file can't be
-/// removed, a message on `log` (stderr) names it, and the error returned is still the first one.
+/// removed, a message on `log` (stderr) names it, and the error returned is still the first one. An
+/// error of `rename` that names the file with the new content removes nothing.
 fn write_whole(out: &Path, bytes: &[u8], rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>, log: &mut impl Write) -> std::io::Result<()> {
     let name = out.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file name"))?;
     let mut tmp_name = std::ffi::OsString::from(".");
@@ -849,7 +859,7 @@ fn write_whole(out: &Path, bytes: &[u8], rename: impl FnOnce(&Path, &Path) -> st
     let written = f.write_all(bytes).and_then(|()| vectorcraft_format::sync_file(&f));
     drop(f);
     let written = written.and_then(|()| rename(&tmp, out));
-    if written.is_err() {
+    if written.as_ref().is_err_and(|e| !vectorcraft_format::names_kept_content(e)) {
         // Best effort: the temporary file is all there is to clean up.
         if let Err(e) = std::fs::remove_file(&tmp) {
             let _ = writeln!(log, "vectorcraft-cli: can't remove {}: {e}", tmp.display());
@@ -1210,7 +1220,21 @@ mod thumbnail_time_tests {
 
 #[cfg(test)]
 mod write_whole_tests {
-    use super::write_whole;
+    use super::{replace, write_whole};
+
+    #[test]
+    fn a_temporary_file_that_the_error_names_is_kept() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let out = dir.path().join("out.png");
+        let mut kept = None;
+        let refuse = |tmp: &std::path::Path, _: &std::path::Path| {
+            kept = Some(tmp.to_path_buf());
+            Err(std::io::Error::other(vectorcraft_format::OverwriteError(format!("the new content is kept in {}", tmp.display()))))
+        };
+        assert!(write_whole(&out, b"new picture", refuse, &mut std::io::sink()).is_err());
+        let kept = kept.unwrap_or_else(|| panic!("nothing was put in place"));
+        assert_eq!(std::fs::read(kept).unwrap_or_else(|e| panic!("{e}")), b"new picture");
+    }
 
     #[test]
     fn a_failed_rename_leaves_out_unchanged_and_no_temporary_file() {
@@ -1293,7 +1317,7 @@ mod write_whole_tests {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let out = dir.path().join("out.png");
         std::fs::write(&out, b"old").unwrap_or_else(|e| panic!("{e}"));
-        write_whole(&out, b"new picture", |tmp, out| std::fs::rename(tmp, out), &mut std::io::sink()).unwrap_or_else(|e| panic!("{e}"));
+        write_whole(&out, b"new picture", replace, &mut std::io::sink()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(std::fs::read(&out).unwrap_or_else(|e| panic!("{e}")), b"new picture");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap_or_else(|e| panic!("{e}")).count(), 1);
     }

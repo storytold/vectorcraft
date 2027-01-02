@@ -5,7 +5,7 @@ pub use vectorcraft_ui_dialogs::{
     circle_options, live_paint_bucket, live_paint_selection, pathfinder_options, save_brush_library, save_style_library, save_swatch_library,
     save_symbol_library, symbol_delete, three_point_arc_options,
 };
-pub(crate) use vectorcraft_ui_dialogs::{set_rules, simplify_slider, smooth_slider, tool_options};
+pub(crate) use vectorcraft_ui_dialogs::{row_color, set_rules, simplify_slider, smooth_slider, tool_options};
 
 pub mod action_batch {
     #[cfg(test)]
@@ -129,6 +129,7 @@ pub mod edit_views {
     mod tests;
 }
 pub(crate) mod effect;
+mod offset_preview;
 pub(crate) mod effect_adjust {
     #[cfg(test)]
     pub(crate) use vectorcraft_ui_dialogs::effect_adjust::testing::*;
@@ -213,6 +214,12 @@ pub mod graph_design;
 pub mod graph_type;
 pub mod graphic_style_options {
     pub use vectorcraft_ui_dialogs::graphic_style_options::*;
+
+    #[cfg(test)]
+    mod tests;
+}
+pub mod guide_grid {
+    pub use vectorcraft_ui_dialogs::guide_grid::*;
 
     #[cfg(test)]
     mod tests;
@@ -593,6 +600,8 @@ mod tests_plugin_import;
 mod tests_plugin_tool;
 #[cfg(test)]
 mod tests_raster_formats;
+#[cfg(test)]
+mod tests_tool_reset;
 
 #[cfg(test)]
 mod tests_custom_rows;

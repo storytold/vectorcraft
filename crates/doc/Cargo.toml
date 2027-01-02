@@ -44,7 +44,7 @@ craft-texture = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # The hash of a generated art object's art, which its file holds (`generated`).
-sha2 = { version = "0.10", default-features = false }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 chrono = { workspace = true }
 # Field text in Devanagari, Gujarati and other Unicode digits (`units`).
@@ -53,6 +53,10 @@ craft-i18n = { workspace = true }
 # The free space on the disk of the temporary files a read writes (`source`; MIT OR Apache-2.0). Already in Cargo.lock.
 [target.'cfg(any(unix, windows))'.dependencies]
 fs4 = "1.1"
+
+# The volume and index of a file (`source::file_id`). Already in Cargo.lock (same-file).
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
 
 [dev-dependencies]
 flate2 = { workspace = true }

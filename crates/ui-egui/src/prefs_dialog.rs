@@ -23,6 +23,7 @@ use vectorcraft_engine::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPEC
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
 use crate::i18n::LangExt as _;
+use crate::workspaces::options;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod agent_setup;
@@ -525,8 +526,8 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
     for (k, v) in &fields {
         draft.set(k, v);
     }
-    draft.set("__smartGuides", &app.ui.view.smart_guides);
-    draft.set("__snapToGrid", &app.ui.view.snap_to_grid);
+    draft.set("__smartGuides", &options::shared_switch(&app.ui, "smartGuides"));
+    draft.set("__snapToGrid", &options::shared_switch(&app.ui, "snapToGrid"));
     draft.set("__taskBar", &app.ui.task_bar);
     if let Some(agents) = agent_settings(app) {
         draft.set(model::AGENTS_KEY, &agents);
@@ -679,7 +680,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         return;
     }
     if let Some(request) = out.pick_color {
-        w.nested.open(ColorPickerDialog::from_request(request).swatch_view(crate::dialogs::color_picker::swatch_view(app)));
+        w.nested.open(crate::dialogs::color_picker::with_screen_swatches(app, ColorPickerDialog::from_request(request)));
     }
     if out.closed.is_none() {
         app.prefs = Some(w);
@@ -970,7 +971,7 @@ fn export_preferences(app: &mut VectorcraftApp) {
 /// Import Preferences…: the preferences in a file picked in an open dialog are applied (`prefs.import`), and the
 /// window shows them ([`imported`]). On an error nothing changes and the status bar says why.
 fn import_preferences(app: &mut VectorcraftApp) {
-    let request = PickRequest::open("preferences").filter("Preferences", &["json"]);
+    let request = PickRequest::open("preferences").filter(file_asks::filter_name(crate::i18n::current(), "Preferences"), &["json"]);
     file_asks::ask(app, request, Owner::Free, |app, picked| {
         let params = match picked {
             Picked::Paths(paths) => {
@@ -1067,8 +1068,8 @@ fn apply_prefs_resets_to(app: &mut VectorcraftApp, mut w: Option<&mut PrefsWindo
             continue;
         }
         match key {
-            "__smartGuides" => app.ui.view.smart_guides = value,
-            "__snapToGrid" => app.ui.view.snap_to_grid = value,
+            "__smartGuides" => options::set_shared_switch(&mut app.ui, "smartGuides", value),
+            "__snapToGrid" => options::set_shared_switch(&mut app.ui, "snapToGrid", value),
             _ => app.ui.task_bar = value,
         }
         // The window shows the reset row, so OK keeps it.

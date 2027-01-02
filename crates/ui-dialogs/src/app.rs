@@ -4,7 +4,7 @@ mod calls;
 mod hooks;
 mod records;
 
-use craft::color_ui::ui::PickerSwatches;
+use craft::color_ui::ui::ColorPickerDialog;
 use craft::ui::shell::WindowDialogs;
 use craft_geom::Rect;
 use serde_json::Value;
@@ -15,7 +15,7 @@ pub use hooks::{HostHooks, ThenPath, ThenPicked};
 pub use records::HostRecords;
 
 use crate::host::{HeldHost, Record, window_dialogs};
-use crate::{indexed_color, live_paint_gaps, option_form, repeater_options, simplify_slider, tool_options};
+use crate::{guide_grid, indexed_color, live_paint_gaps, option_form, repeater_options, simplify_slider, tool_options};
 
 /// The app as the dialogs of this crate see it. `vectorcraft-ui-egui` implements it for its app.
 pub trait HostApp: HeldHost + HostCalls + HostHooks + HostRecords {
@@ -30,6 +30,9 @@ pub trait HostApp: HeldHost + HostCalls + HostHooks + HostRecords {
 
     /// What the dialogs of this crate keep between frames, to change.
     fn open_dialogs_mut(&mut self) -> &mut OpenDialogs;
+
+    /// Sets ruler guide visibility and returns its previous value.
+    fn set_guides_visible(&mut self, visible: bool) -> bool;
 
     /// Runs command `id`, a UI command or an engine one, as a menu or a shortcut does.
     fn run(&mut self, id: &str, params: Value) -> Result<Value, String>;
@@ -74,8 +77,8 @@ pub trait HostApp: HeldHost + HostCalls + HostHooks + HostRecords {
     /// The canvas of the window that shows the active document, for a dialog that previews on it.
     fn preview_canvas(&self) -> Option<egui::Id>;
 
-    /// The document's swatches as the Color Picker lists them.
-    fn picker_swatches(&self) -> PickerSwatches;
+    /// `picker`, a Color Picker for a screen color, with the document's swatches and the swatch libraries.
+    fn with_picker_swatches(&self, picker: ColorPickerDialog) -> ColorPickerDialog;
 
     /// Opens Simplify's dialog at `tolerance`, for the strip's More Options button.
     fn open_simplify_options(&mut self, tolerance: f64);
@@ -103,6 +106,8 @@ pub struct OpenDialogs {
     pub strip: Option<simplify_slider::Strip>,
     /// The open Indexed Color dialog's live preview.
     pub indexed: Option<indexed_color::Open>,
+    /// The open Guide Grid dialog's live preview.
+    pub guide_grid: Option<guide_grid::Open>,
     /// The open Gap Options dialog's live preview.
     pub gaps: Option<live_paint_gaps::Open>,
     /// The open Repeat Options dialog of a Repeater.

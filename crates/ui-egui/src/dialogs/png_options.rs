@@ -144,22 +144,10 @@ fn heading(label: &str) -> String {
 }
 
 pub(super) fn normalize(id: &str, fields: &mut DialogFields) {
-    normalize_colors(fields);
     match id {
         "bmp" => tiff_bmp_tga::normalize_bmp(fields),
         "tga" => tiff_bmp_tga::normalize_tga(fields),
         _ => {}
-    }
-}
-
-/// The picker answers a colour row with a colour value; the dialog keeps one representation, the
-/// `"#rrggbb"` text the export reads.
-pub(super) fn normalize_colors(fields: &mut DialogFields) {
-    for key in ["background", "matte", "backgroundColor"] {
-        if let Some([r, g, b]) = fields.color(key) {
-            let to8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
-            fields.set(key, format!("#{:02x}{:02x}{:02x}", to8(r), to8(g), to8(b)));
-        }
     }
 }
 

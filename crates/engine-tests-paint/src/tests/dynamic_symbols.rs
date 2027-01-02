@@ -7,7 +7,7 @@
 use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Node, NodeKind};
+use vectorcraft_doc::{Node, NodeKind, SYMBOL_VARIANTS};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::tooling::{UiRequest, ViewInfo};
@@ -47,6 +47,26 @@ fn a_dynamic_instance_paints_one_object_its_own_way_and_stays_linked() {
     let svg = s.execute("document.export", &json!({"format": "svg"})).unwrap();
     let svg = String::from_utf8(vectorcraft_format::base64_decode(svg["dataBase64"].as_str().unwrap()).unwrap()).unwrap();
     assert!(svg.to_ascii_lowercase().contains("#ff0000") || svg.contains("rgb(255,0,0)"), "{svg}");
+}
+
+/// Instances show the first of two symbols of one name, as a file can have. When it becomes static, they drop their
+/// own changes, although the second is still dynamic.
+#[test]
+fn changes_go_when_the_first_symbol_of_a_repeated_name_becomes_static() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [1], "fill": "#ff0000"})).unwrap();
+    s.edit("Repeat Symbol", |d, _| {
+        let again = d.symbol("Pair").unwrap().clone();
+        d.symbols.push(again);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(overrides(&s, inst), 1);
+    s.execute("symbol.options", &json!({"name": "Pair", "type": "static"})).unwrap();
+    let types: Vec<bool> = s.doc().unwrap().doc.symbols.iter().filter(|symbol| symbol.name == "Pair").map(|symbol| symbol.dynamic).collect();
+    assert_eq!(types, [false, true]);
+    assert_eq!(overrides(&s, inst), 0);
 }
 
 /// A radial gradient given without a vector to an object selected in an instance fits that object with
@@ -816,6 +836,8 @@ fn commands_on_the_selection_leave_a_picked_objects_instance_alone() {
         (s, inst, other, plugin["id"].clone())
     };
     let (mut s, inst, other, plugin) = setup();
+    let not_offered = |id: &str| find_command(id).unwrap().offered(&s).unwrap_err();
+    assert_eq!(not_offered("object.clippingMask.release"), not_offered("object.ungroup"), "one reason for a picked object");
     let doc = s.doc().unwrap().doc.clone();
     // Each command runs on its own copy of the setup, compared with that copy as it was, so every
     // command that fails is reported.
@@ -2024,6 +2046,33 @@ fn a_cut_instance_is_pasted_linked_after_its_replacement_symbol_was_numbered() {
     assert_eq!(variants.iter().map(|(_, v)| v.swaps[0].symbol.as_str()).collect::<Vec<_>>(), ["Star 2"]);
 }
 
+/// A pasted instance with a replaced nested symbol draws the art that its symbol has now, with the replacement in it.
+/// Paste centers it by that art, in one undo step.
+#[test]
+fn a_cut_instance_is_centered_by_the_art_its_symbol_has_at_the_paste() {
+    let mut s = session();
+    let (inst, _) = card(&mut s);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    let was = s.doc().unwrap().doc.bounds_of(&[inst], true).unwrap();
+    s.execute("select.set", &json!({"ids": [inst.0]})).unwrap();
+    s.execute("edit.cut", &json!({})).unwrap();
+    s.edit("Move", |d, _| {
+        // The square moves 40 pt as the instances draw it. The art has units of its own.
+        let by = d.symbol_natural_xf("Card").inverse() * craft_geom::Point::new(40.0, 0.0);
+        let sym = d.symbols.iter_mut().find(|y| y.name == "Card").ok_or(EngineError::Other("no symbol".into()))?;
+        let square = &mut std::sync::Arc::make_mut(&mut sym.art).children_mut().unwrap()[1];
+        std::sync::Arc::make_mut(square).transform(craft_geom::Affine::translate(by.to_vec2()), false);
+        Ok(())
+    })
+    .unwrap();
+    let undo = undo_steps(&s);
+    let pasted = s.execute("edit.paste", &json!({"center": [100, 50]})).unwrap()["ids"][0].as_u64().unwrap();
+    let b = s.doc().unwrap().doc.bounds_of(&[NodeId(pasted)], true).unwrap();
+    assert!((b.width() - was.width() - 40.0).abs() < 1e-6, "CONTROL: it draws the wider art: {b:?} from {was:?}");
+    assert!((b.center() - craft_geom::Point::new(100.0, 50.0)).hypot() < 1e-6, "{b:?}");
+    assert_eq!(undo_steps(&s), undo + 1);
+}
+
 /// Pasting a cut instance after its symbol's art was put in another order keeps what the instance
 /// showed, as an instance of an ordinary symbol.
 #[test]
@@ -2288,9 +2337,15 @@ fn a_mapped_graphic_follows_a_renamed_variant() {
     s.execute("select.set", &json!({"ids": [solid.0]})).unwrap();
     s.execute("effect.apply", &json!({"effect": "threeD.extrude", "item": null})).unwrap();
     s.execute("threeD.mapGraphic", &json!({"symbol": "Card [0: Star]", "ids": [solid.0]})).unwrap();
+    s.edit("Variant record", |d, _| {
+        d.unknown.get_mut(SYMBOL_VARIANTS).unwrap()["Card [0: Star]"]["later"] = json!(true);
+        Ok(())
+    })
+    .unwrap();
     s.execute("symbol.options", &json!({"name": "Star", "newName": "Sun"})).unwrap();
     assert_eq!(symbols(&s), ["Sun", "Dot", "Card", "Card [0: Sun]"]);
     assert_eq!(node(&s, solid).appearance.effects[0].params["graphics"][0]["symbol"], "Card [0: Sun]");
+    assert_eq!(s.doc().unwrap().doc.unknown[SYMBOL_VARIANTS]["Card [0: Sun]"]["later"], json!(true));
 }
 
 /// The variant goes with its last instance, whichever command removes that, and Undo brings both back.
@@ -2371,11 +2426,12 @@ fn a_linked_image_in_a_changed_instances_symbol_is_one_link() {
 }
 
 /// Redefining the replaced nested symbol at another size leaves the replacement as it is, and so does
-/// replacing with the same symbol again.
+/// replacing with the same symbol again. Redefining the replacement gives it the size of its new art.
 #[test]
-fn a_replacement_keeps_its_size_when_the_replaced_symbol_is_redefined() {
+fn a_replacement_has_the_size_of_its_own_symbol_when_either_symbol_is_redefined() {
+    let gap = |a: [f64; 6], b: [f64; 6]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
     let mut s = session();
-    let (inst, _) = card(&mut s);
+    let (inst, other) = card(&mut s);
     s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
     let variant = |s: &Session| {
         let d = &s.doc().unwrap().doc;
@@ -2387,10 +2443,76 @@ fn a_replacement_keeps_its_size_when_the_replaced_symbol_is_redefined() {
     let was = variant(&s);
     assert_eq!(was.1, "Star");
     let big = id(&s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 90, "height": 60})).unwrap());
-    s.execute("symbol.update", &json!({"name": "Dot", "ids": [big.0]})).unwrap();
-    assert_eq!(variant(&s), was);
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [big.0], "keepArt": true})).unwrap();
+    let now = variant(&s);
+    assert_eq!((&now.0, &now.1), (&was.0, &was.1));
+    assert!(gap(now.2, was.2) < 1e-9, "{now:?} for {was:?}");
     s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
-    assert_eq!(variant(&s), was);
+    let again = variant(&s);
+    assert_eq!((&again.0, &again.1), (&was.0, &was.1));
+    assert!(gap(again.2, was.2) < 1e-9, "{again:?} for {was:?}");
+    // Redefined again, at a size whose ratios are rounded: the same replacement on the other instance finds
+    // the variant there is.
+    let small = id(&s.execute("shape.rectangle", &json!({"x": 200, "y": 300, "width": 34, "height": 34})).unwrap());
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [small.0], "keepArt": true})).unwrap();
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [other.0], "path": [0]})).unwrap();
+    assert!(matches!(node(&s, other).kind, NodeKind::SymbolInstance { symbol, .. } if symbol == was.0));
+    // Star was 20 × 20, and its new art is 90 × 60.
+    s.execute("symbol.update", &json!({"name": "Star", "ids": [big.0]})).unwrap();
+    let [a, b, c, d, e, f] = was.2;
+    let larger = variant(&s);
+    assert!(gap(larger.2, [a * 4.5, b * 4.5, c * 3.0, d * 3.0, e, f]) < 1e-9, "{larger:?} for {was:?}");
+}
+
+/// Redefining a dynamic symbol keeps the changes of an instance in another symbol's art to the objects
+/// that the new art still has, and drops the others.
+#[test]
+fn redefining_the_symbol_fits_the_changes_of_an_instance_in_another_symbols_art() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [1], "fill": "#ff0000"})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Badge", "ids": [inst.0]})).unwrap();
+    let nested = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        d.symbols.iter().find(|y| y.name == "Badge").unwrap().art.extras().symbol_overrides.len()
+    };
+    let (a, b) = (square(&mut s, 10.0), square(&mut s, 120.0));
+    s.execute("symbol.update", &json!({"name": "Pair", "ids": [a.0, b.0]})).unwrap();
+    assert_eq!(nested(&s), 1);
+    // Art of one object has nothing at path [1].
+    let c = square(&mut s, 10.0);
+    s.execute("symbol.update", &json!({"name": "Pair", "ids": [c.0]})).unwrap();
+    assert_eq!(nested(&s), 0);
+}
+
+/// Making a dynamic symbol static drops the changes of its instances in the art of another symbol and in
+/// an opacity mask, as it does on the layers. Undo brings them back.
+#[test]
+fn a_static_symbol_drops_the_changes_of_its_instances_in_stored_art() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [1], "fill": "#ff0000"})).unwrap();
+    let masked = square(&mut s, 10.0);
+    s.edit("Mask", |d, _| {
+        let mut art = d.node(inst).unwrap().clone();
+        art.id = d.alloc_id();
+        d.node_mut(masked).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        Ok(())
+    })
+    .unwrap();
+    s.execute("symbol.new", &json!({"name": "Badge", "ids": [inst.0], "keepArt": true})).unwrap();
+    // How many changes the instance on the layer, the one in the mask and the one in Badge have.
+    let changes = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let mask = &d.node(masked).unwrap().extras().mask.as_ref().unwrap().art;
+        let badge = &d.symbols.iter().find(|y| y.name == "Badge").unwrap().art;
+        [d.node(inst).unwrap(), &**mask, &**badge].map(|n| n.extras().symbol_overrides.len())
+    };
+    assert_eq!(changes(&s), [1, 1, 1]);
+    s.execute("symbol.options", &json!({"name": "Pair", "type": "static"})).unwrap();
+    assert_eq!(changes(&s), [0, 0, 0]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(changes(&s), [1, 1, 1]);
 }
 
 /// A connector to an instance with a replaced nested symbol follows it in the same edit of its
@@ -2414,6 +2536,63 @@ fn a_connector_follows_an_instance_with_a_replaced_nested_symbol_while_its_symbo
     let port = json!([port.x, port.y]);
     assert_ne!(port, before, "the wider art moves the port");
     assert_eq!(end(&mut s), port);
+}
+
+/// A connector in a dynamic symbol goes to the port of the nested symbol that replaces its own in one instance,
+/// and follows when that symbol is redefined. The connector in the symbol itself stays.
+#[test]
+fn a_connector_in_a_dynamic_symbol_goes_to_the_port_of_a_replacement() {
+    use vectorcraft_doc::connector::{Binding, Port};
+    let mut s = session();
+    let star = square(&mut s, 150.0);
+    s.execute("object.scale", &json!({"ids": [star.0], "sx": 50, "sy": 50})).unwrap();
+    let star = id(&s.execute("symbol.new", &json!({"name": "Star", "ids": [star.0]})).unwrap());
+    s.execute("edit.clear", &json!({"ids": [star.0]})).unwrap();
+    let dot = square(&mut s, 10.0);
+    let dot = id(&s.execute("symbol.new", &json!({"name": "Dot", "ids": [dot.0]})).unwrap());
+    let start = Binding { object: dot, port: Port::Right };
+    let wire = id(&s.execute("connector.create", &json!({"start": start, "end": [140, 30], "route": "straight"})).unwrap());
+    let inst = id(&s.execute("symbol.new", &json!({"name": "Wired", "ids": [dot.0, wire.0], "type": "dynamic"})).unwrap());
+    // Where the connector in the art of symbol `name` starts, and where the port is that it is attached to.
+    let start_and_port = |s: &Session, name: &str| {
+        let d = &s.doc().unwrap().doc;
+        let art = d.symbols.iter().find(|symbol| symbol.name == name).unwrap().art.clone();
+        let [nested, wire] = art.children().unwrap().as_slice() else { panic!("{name} has two objects") };
+        let bound = wire.extras().connector.unwrap().start.unwrap();
+        assert_eq!(bound.object, nested.id, "{name}");
+        (wire.path_data().unwrap().subpaths[0].anchors[0].p, bound.resolve_on(nested, &d.symbol_boxes()).unwrap().0)
+    };
+    let assert_attached = |s: &Session, name: &str| {
+        let (start, port) = start_and_port(s, name);
+        assert!(start.distance(port) < 1e-6, "{name}: {start:?} is off the port at {port:?}");
+        start
+    };
+    let own = assert_attached(&s, "Wired");
+
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    let NodeKind::SymbolInstance { symbol: variant, .. } = node(&s, inst).kind else { panic!("an instance") };
+    assert_ne!(variant, "Wired");
+    let small = assert_attached(&s, &variant);
+    assert!(small.x < own.x - 1.0, "the smaller replacement has its port further left: {small:?}, {own:?}");
+    assert_eq!(assert_attached(&s, "Wired"), own);
+
+    let large = square(&mut s, 150.0);
+    s.execute("symbol.update", &json!({"name": "Star", "ids": [large.0]})).unwrap();
+    let grown = assert_attached(&s, &variant);
+    assert!(grown.x > small.x + 1.0, "the port moves with the larger art: {grown:?}, {small:?}");
+    assert_eq!(assert_attached(&s, "Wired"), own);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(assert_attached(&s, &variant), small);
+
+    // Wider art in symbol editing mode moves the port too.
+    s.execute("symbol.edit", &json!({"name": "Star"})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let art = d.node(d.symbol_edit.as_ref().unwrap().layer).unwrap().children().unwrap()[0].id;
+    s.execute("object.scale", &json!({"ids": [art.0], "sx": 200, "sy": 100})).unwrap();
+    let edited = assert_attached(&s, &variant);
+    assert!(edited.x > small.x + 1.0, "the port moves with the wider art: {edited:?}, {small:?}");
+    assert_eq!(assert_attached(&s, "Wired"), own);
 }
 
 /// An instance in another symbol's art keeps its replacement there, and shows its symbol's own

@@ -25,6 +25,7 @@ mod candidates;
 mod composite;
 mod css_face;
 mod db;
+mod demand;
 mod dirs;
 mod document;
 mod face;
@@ -122,6 +123,9 @@ pub const MAX_FILE_FACES: usize = 4096;
 pub struct FontDb {
     faces: RwLock<Vec<Arc<FontFace>>>,
     bundled: std::sync::OnceLock<()>,
+    /// Optional craft-font subset for tests that model the web's selected `WEB_FONTS` rows.
+    #[cfg(test)]
+    test_craft_fonts: Option<Vec<crate::craft_fonts::StaticFont>>,
     outlines: Mutex<HashMap<(u32, u32), Arc<BezPath>>>,
     /// The glyphs Retype has read from the loaded faces.
     pub(crate) kept_glyphs: Mutex<crate::retype::KeptGlyphs>,
@@ -179,6 +183,9 @@ pub struct FontDb {
     /// Whether a host's indexes list any family: layout asks nothing of the host, and takes no
     /// lock for it, until one does.
     host_families_given: std::sync::atomic::AtomicBool,
+    /// The faces a web build serves for documents on demand, and the ones type asked for
+    /// ([`demand`]). `None` in a build that serves none.
+    demand: Option<Mutex<demand::DemandFaces>>,
     /// The folders and files whose Type 1 fonts [`FontDb::unavailable_fonts`] names
     /// ([`type1`]): those its scan reads when it was made for tests or with
     /// [`FontDb::with_font_dirs`], else [`system_font_dirs`].

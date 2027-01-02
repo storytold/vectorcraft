@@ -354,7 +354,7 @@ struct SymbolSource<'a> {
     uid: u64,
     reverts: u64,
     revision: u64,
-    /// The color settings and plug-ins the thumbnails are drawn with ([`super::picture_key`]).
+    /// What the thumbnails show besides the document ([`super::picture_key`]).
     pictures: u64,
     #[memo_props(covered_by = "revision", reason = "a document version's symbols are fixed")]
     doc: &'a Document,
@@ -419,7 +419,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let browser_id = ui.make_persistent_id(("symbols-browser", in_place));
     let list = PresetBrowser::<SymbolKey>::list_id(browser_id);
-    vectorcraft_ui_dialogs::panels::symbols::note_list(list);
+    crate::graphics::note_drawing(ui.ctx(), list);
     // A symbol dragged from this panel's list, of the contents of the document it shows.
     let ours = move |drag: &ListDrag<SymbolKey>| drag.list == list && (drag.grabbed.doc, drag.grabbed.reverts) == (uid, reverts);
     let svg = |name: &'static str| IconSpec::svg(IconId::new(name));
@@ -770,7 +770,7 @@ fn select_unused(app: &mut VectorcraftApp) -> Result<Value, String> {
     let r = app.run("symbol.unused", json!({}))?;
     let unused: Vec<String> = serde_json::from_value(r["names"].clone()).unwrap_or_default();
     if unused.is_empty() {
-        app.status(tl!("No unused symbols"));
+        app.status("No unused symbols");
     }
     set_picks(app, unused);
     Ok(Value::Null)

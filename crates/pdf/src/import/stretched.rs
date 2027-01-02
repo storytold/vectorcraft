@@ -6,7 +6,7 @@
 use vectorcraft_doc::stroke_geometry::stretched::{FileLine, LINE_OUTLINE, MAX_OUTLINE, MEAN_WEIGHTS, stretch};
 
 use super::state::{Builder, line_cap, mean_scale, stroke_layer};
-use super::{Affine, Appearance, AppearanceItem, Arc, BezPath, FillLayer, Node, Paint, PathData, StrokeLayer, StrokeProps};
+use super::{Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, FillLayer, Node, Paint, PathData, StrokeLayer, StrokeProps};
 use crate::import_text::outlines_glyph;
 
 /// How many objects back the type a line may belong to is looked for.
@@ -36,7 +36,13 @@ pub(super) fn same_ctm(a: Affine, b: Affine, stroked: bool) -> bool {
 impl Builder<'_> {
     /// The line `p` draws under the matrix `ctm`.
     fn file_line(&self, ctm: Affine, p: &StrokeProps) -> FileLine {
-        FileLine { xf: ctm, width: f64::from(p.line_width), cap: line_cap(p.line_cap), dashed: !p.dash_array.is_empty(), enlarged: self.enlarged }
+        FileLine {
+            xf: ctm,
+            width: f64::from(p.line_width),
+            cap: line_cap(p.line_cap),
+            dashed: !p.dash_array.is_empty(),
+            enlarged: self.art_size.enlarged,
+        }
     }
 
     /// Does the matrix `ctm` stretch the line `p` along `bp` (document space) so that no stroke has
@@ -52,7 +58,7 @@ impl Builder<'_> {
     /// note), a line no stroke of one weight draws is a stroke of the mean weight.
     pub(super) fn draw_line(&mut self, bp: &BezPath, ctm: Affine, p: &StrokeProps) -> DrawnLine {
         let line = self.file_line(ctm, p);
-        self.sized |= line.stretch().is_some();
+        self.art_size.sized |= line.stretch().is_some();
         if let Some(scales) = line.one_weight(bp) {
             return DrawnLine::Stroke(scales);
         }
@@ -125,6 +131,19 @@ impl Builder<'_> {
     /// takes.
     pub(super) fn unpainted_line(&mut self, along: BezPath, st: StrokeLayer) -> Node {
         self.line_outline(&BezPath::new(), Some(along), st)
+    }
+
+    /// Keeps the line `st` in `blend` along the path `along`, drawn next, which paints nothing, if `along`
+    /// follows a glyph ([`Self::unpainted_line`]). Its points took `charged` objects, which are free again
+    /// otherwise, and still have to take `due`.
+    pub(super) fn push_unpainted_line(&mut self, along: BezPath, st: StrokeLayer, blend: BlendMode, (charged, due): (usize, usize)) {
+        if !self.follows_glyph(&along) {
+            self.give_back(charged);
+        } else if self.charge(due) {
+            let mut n = self.unpainted_line(along, st);
+            n.blend = blend;
+            self.push_node(n);
+        }
     }
 
     /// Is nothing in `nodes` but lines that paint nothing ([`Self::unpainted_line`]), whose type is

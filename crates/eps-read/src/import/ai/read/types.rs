@@ -62,6 +62,55 @@ impl NodeRoom {
     }
 }
 
+/// How many times the parts that objects may hold are read, for the styles that their objects don't take.
+pub(super) const STYLE_READS: usize = 16;
+
+/// The room for the parts ([`crate::import::ai::style::ArtStyle::parts`]) of the graphic styles that the
+/// objects of an import take: each object holds its own.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StyleRoom {
+    /// The most parts the objects hold.
+    most: usize,
+    held: usize,
+    /// The parts of the styles read for an object, whether it took them or not.
+    read: usize,
+}
+
+impl StyleRoom {
+    /// The room for `most` parts.
+    pub(super) fn of(most: usize) -> Self {
+        Self { most, held: 0, read: 0 }
+    }
+
+    /// Counts the reading of a style of `parts` for one more object. Without room for the object to hold
+    /// them, or for reading them, it isn't counted and returns false.
+    pub(super) fn read(&mut self, parts: usize) -> bool {
+        let read = self.read.saturating_add(parts);
+        let fits = self.held.saturating_add(parts) <= self.most && read <= self.most.saturating_mul(STYLE_READS);
+        if fits {
+            self.read = read;
+        }
+        fits
+    }
+
+    /// Counts what the reader of a definition, lent this room, read since: `after` is what it has left. What
+    /// its objects hold counts once the definition is kept.
+    pub(super) fn take_reads(&mut self, after: Self) {
+        self.read = after.read;
+    }
+
+    /// An object took the style of `parts` that was read for it.
+    pub(super) fn hold(&mut self, parts: usize) {
+        self.held = self.held.saturating_add(parts);
+    }
+
+    /// The parts that the objects hold.
+    #[cfg(test)]
+    pub(super) fn held(&self) -> usize {
+        self.held
+    }
+}
+
 /// The most objects all the blends of one import may lay out to be checked (each twice) and made
 /// live; past it, blends keep their drawn steps. In a blend of type an object counts as more than one
 /// by the type, members and anchors in it, and in other blends by the members and anchors laid out past
@@ -79,6 +128,9 @@ pub(crate) const MAX_PLACED_ELSEWHERE: usize = 4096;
 /// The note for an image past the hard limits ([`super::raster::Limits`]) in a file without page
 /// art to replace it.
 pub(super) const IMAGE_TOO_LARGE: &str = "an image too large to read from the editing data was left out";
+
+/// The note for an image whose operands or samples can't be read.
+pub(super) const IMAGE_UNREAD: &str = "an image VectorCraft can't read was left out";
 
 /// What an image past the hard limits is, as the notes name it: with page art, its box becomes
 /// that art (#1479).
@@ -497,12 +549,50 @@ pub(super) struct Frame {
     pub(super) skipped: usize,
     /// [`Reader::left_out`] when it opened.
     pub(super) left_out: usize,
+    /// [`Reader::missing`] when it opened.
+    pub(super) missing: Missing,
     /// An opacity mask's art: the warnings about it ([`Reader::warn_once_shown`]).
     pub(super) notes: Vec<&'static str>,
     /// A dictionary in the art: the transparency (`Xy`) its art set last, which stays after it.
     pub(super) state: Option<ObjectState>,
     /// The last envelope whose dictionary was read in it, when it doesn't wait for its drawn art.
     pub(super) drawn_envelope: Option<DrawnEnvelope>,
+}
+
+/// What copies ([`Reader::reads_copies`]) lack of what their drawn looks show ([`Reader::missing`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Missing {
+    /// Objects that weren't read, with nothing in their place.
+    pub(super) objects: usize,
+    /// Objects with a fill or stroke whose pattern wasn't read.
+    pub(super) patterns: usize,
+    /// Paths with a fill or stroke whose gradient the file doesn't define.
+    pub(super) gradients: usize,
+}
+
+impl Missing {
+    /// Is nothing missing from the object or its paint?
+    pub(super) fn is_none(self) -> bool {
+        self == Self::default()
+    }
+
+    /// What is missing without `other`, which is part of it.
+    pub(super) fn without(self, other: Self) -> Self {
+        Self {
+            objects: self.objects.saturating_sub(other.objects),
+            patterns: self.patterns.saturating_sub(other.patterns),
+            gradients: self.gradients.saturating_sub(other.gradients),
+        }
+    }
+}
+
+/// What one copy lacks ([`Reader::missing_in`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MissingIn {
+    /// All that the object, or something in it, lacks, `counted` or not.
+    pub(super) missing: Missing,
+    /// It counts in [`Reader::missing`], for what the object is in: the object shows with that.
+    pub(super) counted: bool,
 }
 
 /// An envelope that stays its drawn art, from its dictionary to its plugin's `XP`.
@@ -649,11 +739,25 @@ impl UnreadMarks {
         self.marks.last().is_some_and(|(last, _)| *last == id)
     }
 
+    /// Is object `id` itself marked?
+    pub(super) fn is_marked(&self, id: NodeId) -> bool {
+        self.ids.contains(&id)
+    }
+
     /// Take the last mark off when it is that of one of `ids`: its kinds.
     pub(super) fn pop_of(&mut self, ids: &HashSet<NodeId>) -> Option<Vec<String>> {
         let (id, kinds) = self.marks.pop_if(|(id, _)| ids.contains(id))?;
         self.ids.remove(&id);
         Some(kinds)
+    }
+
+    /// Take the mark of `id` off: its kinds, none when it has no mark.
+    pub(super) fn take_off(&mut self, id: NodeId) -> Vec<String> {
+        if !self.ids.remove(&id) {
+            return vec![];
+        }
+        let at = self.marks.iter().rposition(|(marked, _)| *marked == id);
+        at.map(|at| self.marks.remove(at).1).unwrap_or_default()
     }
 
     /// The last mark, when it is that of `from`, becomes that of `to`.
@@ -809,6 +913,8 @@ pub(super) struct PendingEnvelope {
     pub(super) before: Option<Node>,
     /// The art in the dictionary's `AIDeformArtKey` block.
     pub(super) inner: Vec<Node>,
+    /// Both lack nothing that isn't read ([`Reader::missing_in`]).
+    pub(super) whole: bool,
     /// How many frames were open when the dictionary closed, and how many children the innermost
     /// had: its drawn art is the one child after them.
     pub(super) depth: usize,
@@ -942,6 +1048,8 @@ pub(super) struct Raster {
     pub(super) half: Option<u8>,
     /// Its image doesn't show (`1 Xw`, outside a compound path).
     pub(super) hidden: bool,
+    /// It is on `%_` lines.
+    pub(super) on_hidden_lines: bool,
     /// Its image has counted as one that isn't read ([`Reader::count_open_image`]).
     pub(super) counted: bool,
 }
@@ -976,11 +1084,13 @@ pub(super) struct Place {
     pub(super) included: bool,
     /// The data names the file for its page to include (`%%IncludeFile:`).
     pub(super) named: bool,
+    /// No `~` came before its `%AI5_EndPlace`.
+    pub(super) unterminated: bool,
     /// It is a raster file (`%%FileType: 1`), whose matrix takes its rows from a space with y down.
     pub(super) raster: bool,
     /// Its `` ` `` was read.
     pub(super) ticked: bool,
-    /// It began on a `%_` line, in a hidden object or on a layer that doesn't show.
+    /// It began on a `%_` line, hidden, or in a layer or a group that doesn't show.
     pub(super) hidden: bool,
     /// What it holds can't be read: operands of another shape, a second `` ` ``, a second nonempty
     /// included document body, or an included document that doesn't end.
@@ -1052,6 +1162,27 @@ pub struct PlacedEps {
     /// The EPS bytes stored under the placed document's key when it replaces the image.
     pub blob: vectorcraft_doc::ImageBlob,
 }
+
+/// A placed raster file that the data keeps no preview of: a linked image, once the page has a picture of it to show.
+#[derive(Clone, Debug)]
+pub struct UnreadLink {
+    /// The box in its place.
+    pub id: NodeId,
+    /// The path of the file, and that from the document's folder where the data has one.
+    pub link: vectorcraft_doc::LinkInfo,
+    /// Where its pixels can be: each takes a square of side 1, their first row along its top, to the document. They start
+    /// at the canvas point of art space's origin in the first, and at the corner of the file's box in the second.
+    pub places: [Affine; 2],
+    /// The opacity that the data gives it, from 0 to 1. Its box has none of its transparency.
+    pub opacity: f32,
+    /// The blending mode that the data gives it.
+    pub blend: BlendMode,
+    /// Whether its opacity and opacity mask define its knockout shape ([`Node::knockout_shape`]).
+    pub knockout_shape: bool,
+}
+
+/// The kind of the placed files that aren't read.
+pub(crate) const PLACED_FILES: &str = "placed files";
 
 /// The largest placed file kept from the bytes the data includes (the largest file File › Place
 /// reads).
@@ -1148,6 +1279,11 @@ pub(crate) const TYPE_STYLE_UNREAD: &str = "type whose appearance couldn't be ke
 /// the effects that aren't read, or without the style where more of it isn't.
 pub(crate) const APPEARANCE_LEFT_OUT: &str =
     "effects, fills or strokes that VectorCraft can't read and the file has no drawing of were left out of their objects";
+
+/// The note when an object has no [`StyleRoom`] for its style. It keeps its drawn look if it has one.
+/// Otherwise it keeps what it was written with and takes the style's transparency where the style applies.
+pub(crate) const STYLES_PAST_LIMIT: &str =
+    "objects whose graphic styles have more fills, strokes and effects together than VectorCraft reads came in without their live appearance";
 
 /// The note for definitions of symbols, patterns and brush art left out because the file has more of them
 /// ([`MAX_SYMBOLS`], [`MAX_PATTERNS`], [`crate::import::ai::brush::MAX_BRUSH_ART`]) or more objects

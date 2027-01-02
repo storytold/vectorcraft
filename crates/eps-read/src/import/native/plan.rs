@@ -9,8 +9,8 @@ use std::collections::btree_map::Entry;
 use super::ai::PaintRoom;
 use super::layers::closed_where_ends_meet;
 use super::slots::{
-    Content, MAX_PAIRS, OUTLINE_REACH, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, SlotInfo, assign, box_with_line, covered, extent, join_pieces,
-    letters, matched_box, path_glyph_box, private_use, region_boxes, same_type, word_pieces, words,
+    Content, MAX_PAIRS, OUTLINE_REACH, OutOfWork, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, PageType, SlotInfo, assign, box_with_line, covered,
+    extent, join_pieces, letters, lines_of_letters, matched_box, path_glyph_box, private_use, region_boxes, word_pieces, words,
 };
 use super::{Affine, Arc, Node, NodeId, NodeKind, Point, Rect, Story, TextKind, Texts};
 
@@ -152,31 +152,52 @@ impl<'a> StoryReads<'a> {
     pub(super) fn own_scale(&self, story: u32, frame: usize) -> Option<f64> {
         self.read.get(&story)?.as_ref()?.own_scale(frame)
     }
+
+    /// How much of its text the file shows in `t`, made from story `story` ([`Story::shown_text`]).
+    pub(super) fn shown_text(&self, story: u32, t: &vectorcraft_doc::TextObject) -> Option<vectorcraft_doc::ShownText> {
+        self.read.get(&story)?.as_ref()?.shown_text(t)
+    }
 }
 
 /// Match page objects to the nearest slot that `open` (the slots whose type wasn't made) has and
-/// whose story describes them, including hidden slots.
-fn match_page_objects(infos: &[SlotInfo], lines: &[Option<Vec<(String, Point)>>], open: &[bool], shown: &[Vec<Arc<Node>>]) -> Vec<Option<usize>> {
+/// whose story describes them, including hidden slots. Fails once `work` runs out, as a slot not looked at
+/// could be nearer than those found.
+fn match_page_objects(
+    lines: &[Option<Vec<(String, Point)>>],
+    open: &[bool],
+    shown: &[Vec<Arc<Node>>],
+    mut work: usize,
+) -> Result<Vec<Option<usize>>, OutOfWork> {
+    let mut owner = vec![None; shown.len()];
+    let slots: Vec<_> = lines
+        .iter()
+        .zip(open)
+        .enumerate()
+        .filter(|(_, (_, open))| **open)
+        .filter_map(|(k, (l, _))| Some((k, lines_of_letters(l.as_ref()?))))
+        .filter(|(_, l)| !l.is_empty())
+        .collect();
+    if slots.is_empty() {
+        return Ok(owner);
+    }
+    let objects: Vec<Vec<PageType>> = shown.iter().map(|object| object.iter().filter_map(|n| PageType::of(n)).collect()).collect();
     let mut pairs: Vec<(f64, usize, usize)> = vec![];
-    for (k, _) in infos.iter().enumerate() {
-        if !open.get(k).copied().unwrap_or(false) {
-            continue;
-        }
-        let Some(l) = lines.get(k).and_then(Option::as_ref) else { continue };
-        for (j, object) in shown.iter().enumerate() {
-            if let Some(d) = object.iter().filter_map(|n| same_type(n, l)).min_by(f64::total_cmp) {
-                pairs.push((d, k, j));
+    for (k, l) in &slots {
+        for (j, object) in objects.iter().enumerate() {
+            let mut nearest: Option<f64> = None;
+            for piece in object {
+                nearest = piece.along(l, &mut work)?.into_iter().chain(nearest).min_by(f64::total_cmp);
             }
+            pairs.extend(nearest.map(|d| (d, *k, j)));
         }
     }
     pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut owner = vec![None; shown.len()];
     for (_, k, j) in pairs {
         if let Some(o) = owner.get_mut(j).filter(|o| o.is_none()) {
             *o = Some(k);
         }
     }
-    owner
+    Ok(owner)
 }
 
 fn frame_text_from_art(info: &SlotInfo, node: &mut Node, region: &mut Option<Rect>) {
@@ -306,8 +327,8 @@ pub(super) fn make_slots(
         .collect()
 }
 
-/// The empty text object a slot of a blank story in an area frame or on a path comes in as, placed
-/// as [`make_slots`] places made type: its frame or path, the object's own where it has one
+/// The empty text object that a slot of a story that draws nothing in an area frame or on a path comes in
+/// as, placed as [`make_slots`] places made type: its frame or path, the object's own where it has one
 /// ([`Story::blank_frame_node`]). `None` for any other slot. The settings left out of its paragraphs
 /// are added to `notes`, as made type's are.
 pub(super) fn blank_frame(info: &SlotInfo, story: &Story, template: (f64, f64), to_doc: Affine, notes: &mut TypeNotes) -> Option<Made> {
@@ -338,8 +359,8 @@ pub(super) fn readable_all(infos: &[SlotInfo], made: &[Option<Made>]) -> bool {
     infos.iter().any(counted) && infos.iter().zip(made).all(|(i, m)| !counted(i) || m.is_some())
 }
 
-/// Is slot `k` one of a blank story (nothing but spaces and line ends)? Such a story has no type of
-/// its own.
+/// Is slot `k` one of a blank story (nothing but spaces and line ends)? The page has no type for such a
+/// story.
 fn blank_slot(stories: &[Option<Arc<Story>>], k: usize) -> bool {
     stories.get(k).and_then(Option::as_ref).is_some_and(|s| s.is_blank())
 }
@@ -3687,16 +3708,17 @@ fn reserve_fallback_matches(
 /// spare type goes by painting order into shown slots without made type, excluding blank stories,
 /// or with the nearest text object that has page type, else it is left out with a note. A look's
 /// copy is assigned separately by [`fill_look_slots`]. (When blank stories are all that isn't made,
-/// [`made_only`] fills the slots instead.)
+/// [`made_only`] fills the slots instead.) Fails when matching the page's type with the stories' lines
+/// takes more than `line_work`.
 pub(super) fn plan(
     infos: &[SlotInfo],
     stories: &[Option<Arc<Story>>],
     made: Vec<Option<Made>>,
-    template: Option<(f64, f64)>,
-    to_doc: Affine,
+    (template, to_doc): (Option<(f64, f64)>, Affine),
     pages: [&[Vec<Arc<Node>>]; 2],
     warn: &mut Vec<String>,
-) -> Vec<Content> {
+    line_work: usize,
+) -> Result<Vec<Content>, OutOfWork> {
     let [shown, hidden] = pages;
     let lines: Vec<Option<Vec<(String, Point)>>> = stories
         .iter()
@@ -3710,7 +3732,7 @@ pub(super) fn plan(
     let made_stories: std::collections::BTreeSet<u32> = infos.iter().zip(&made).filter(|(_, m)| m.is_some()).filter_map(|(i, _)| i.story).collect();
     // The page draws the steps of a blend, not its key objects' type.
     let open: Vec<bool> = infos.iter().zip(&made).map(|(i, m)| m.is_none() && !i.key && i.story.is_none_or(|s| !made_stories.contains(&s))).collect();
-    let owner = match_page_objects(infos, &lines, &open, shown);
+    let owner = match_page_objects(&lines, &open, shown, line_work)?;
     // Where the made type that doesn't show lies, and the letters of its lines (it has lines).
     let hidden_at: Vec<(Rect, Vec<String>)> = infos
         .iter()
@@ -3925,12 +3947,12 @@ pub(super) fn plan(
         }
     }
     fill_hidden(infos, stories, &mut content, hidden);
-    content
+    Ok(content)
 }
 
 /// The slots `open` that don't show and are to take the page's hidden type left over, by painting
-/// order: those of blank stories ([`blank_slot`]) only when no other slot is open, as such a story
-/// has no type of its own; the blank ones left out come in empty or not at all (see
+/// order: those of blank stories ([`blank_slot`]) only when no other slot is open, as the page has no
+/// type for such a story; the blank ones left out come in empty or not at all (see
 /// `settle_blank_stories`).
 fn readable_first(stories: &[Option<Arc<Story>>], open: Vec<usize>) -> Vec<usize> {
     let blank = |k: &usize| blank_slot(stories, *k);
@@ -4041,6 +4063,19 @@ mod tests {
         assert!(!redrawn_from_elsewhere(&frame, &reversed_from_start));
         let reversed_from_corner = polygon(&[(100.0, 100.0), (100.0, 0.0), (0.08, 0.0), (0.04, 0.0), (0.0, 0.0), (0.0, 100.0)]);
         assert!(redrawn_from_elsewhere(&frame, &reversed_from_corner));
+    }
+
+    /// [`super::plan`] of type within its limit.
+    fn plan(
+        infos: &[SlotInfo],
+        stories: &[Option<Arc<Story>>],
+        made: Vec<Option<Made>>,
+        template: Option<(f64, f64)>,
+        to_doc: Affine,
+        pages: [&[Vec<Arc<Node>>]; 2],
+        warn: &mut Vec<String>,
+    ) -> Vec<Content> {
+        super::plan(infos, stories, made, (template, to_doc), pages, warn, super::super::slots::MAX_LINE_WORK).unwrap()
     }
 
     fn made_only(
@@ -5907,6 +5942,66 @@ mod tests {
         let mut budget = MAX_PAIRS;
         Takes::default().take(&mut words, "onetwo", &mut budget).unwrap();
         assert_eq!(words.len(), 1);
+    }
+
+    /// The page's type is matched with the stories whose lines are where it is, searching only the lines on
+    /// its baseline. Nothing is matched once the work for it runs out.
+    #[test]
+    fn page_type_is_matched_with_story_lines_within_a_limit() {
+        let count = 40;
+        let place = |k: usize, line: usize| Point::new(20.0, (k * 10000 + line * 20) as f64);
+        let story = |k: usize| -> Vec<(String, Point)> { (0..100).rev().map(|line| ("Har bor!".to_string(), place(k, line))).collect() };
+        let lines: Vec<_> = (0..count).map(|k| Some(story(k))).collect();
+        let shown: Vec<_> = (0..count).map(|j| sized(1 + j as u64, &[("Harbor", 12.0)], place(j, 0))).collect();
+        let mut open = vec![true; count];
+        // Each object looks up a window in every story and searches its one matching line.
+        let work = count * count + count * (1 + 6 + 6);
+        assert!(work < super::super::slots::MAX_LINE_WORK);
+        let own: Vec<_> = (0..count).map(Some).collect();
+        assert_eq!(match_page_objects(&lines, &open, &shown, work), Ok(own.clone()));
+        assert_eq!(match_page_objects(&lines, &open, &shown, work - 1), Err(OutOfWork));
+        // The type of a slot whose type is made isn't looked for.
+        open[3] = false;
+        let others: Vec<_> = own.into_iter().map(|k| k.filter(|k| *k != 3)).collect();
+        assert_eq!(match_page_objects(&lines, &open, &shown, work), Ok(others));
+    }
+
+    /// A piece of a line lies along it from its start, on its baseline, and the nearest line counts.
+    #[test]
+    fn a_piece_of_a_line_is_found_along_its_baseline() {
+        let lines = lines_of_letters(&[
+            ("...".into(), Point::new(50.0, 50.0)),
+            ("ONE TWO".into(), Point::new(20.0, 50.0)),
+            ("ONE TWO".into(), Point::new(20.0, f64::NAN)),
+            ("ONE TWO".into(), Point::new(f64::INFINITY, 50.0)),
+        ]);
+        let found = |text: &str, x: f64, y: f64| {
+            let piece = PageType::of(&sized(1, &[(text, 12.0)], Point::new(x, y))[0]).unwrap();
+            piece.along(&lines, &mut 1000).unwrap().is_some()
+        };
+        assert!(found("ONE", 20.0, 50.0) && found("TWO", 50.0, 50.0));
+        assert!(!found("TWO", 50.0, 52.0), "off the baseline");
+        assert!(!found("ONE", 50.0, 50.0), "the line's first word lies at its start");
+        assert!(!found("TWO", 10.0, 50.0), "before the line");
+        assert!(!found("SIX", 20.0, 50.0));
+        for (x, y, cost) in [(50.0, 50.0, 11), (10.0, 50.0, 2), (5000.0, 50.0, 2), (50.0, 52.0, 1)] {
+            let piece = PageType::of(&sized(1, &[("TWO", 12.0)], Point::new(x, y))[0]).unwrap();
+            let mut work = cost;
+            assert!(piece.along(&lines, &mut work).is_ok(), "at ({x}, {y})");
+            assert_eq!(work, 0);
+            assert_eq!(piece.along(&lines, &mut (cost - 1)), Err(OutOfWork));
+        }
+        for direction in [-1.0, 1.0] {
+            let mut node = sized(1, &[("TWO", 12.0)], Point::ZERO).remove(0);
+            let NodeKind::Text(t) = &mut Arc::make_mut(&mut node).kind else { panic!("type") };
+            t.xf = Affine::new([0.0, direction, -direction, 0.0, 20.0, 50.0 + 30.0 * direction]);
+            let piece = PageType::of(&node).unwrap();
+            let mut work = 11;
+            assert!(piece.along(&lines, &mut work).unwrap().is_some());
+            assert_eq!(work, 0);
+        }
+        assert!(!found("TWO", 50.0, f64::NAN));
+        assert!(PageType::of(&sized(1, &[("!", 12.0)], Point::ZERO)[0]).is_none(), "no letters");
     }
 
     /// How far along its line from its first glyph the glyph at byte `byte` of `s`, a piece of type,

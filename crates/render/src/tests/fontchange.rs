@@ -75,6 +75,35 @@ fn type_redraws_when_its_font_becomes_available() {
     assert_eq!(after, Renderer::new().render(&d, 300, 150, Affine::IDENTITY, &opts).pixels, "as a new renderer draws it");
 }
 
+/// The copies of a scatter brush are as far apart as the type in it is wide, also after the font of
+/// that type becomes available.
+#[test]
+fn brush_copies_of_type_are_spaced_again_when_its_font_becomes_available() {
+    use craft_geom::shapes;
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
+    let _adding = adding_fonts();
+    const FAMILY: &str = "Copies Serif 4";
+    let style = CharStyle { size: 30.0, font_family: FAMILY.into(), ..Default::default() };
+    let art = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "Ham", style))));
+    let mut d = Document::new(300.0, 100.0);
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Words".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let mut line = Node::path(d.alloc_id(), shapes::line(Point::new(10.0, 50.0), Point::new(290.0, 50.0)), look);
+    line.appearance.stroke_mut().unwrap().brush = Some("Words".into());
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, line).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let mut r = Renderer::new();
+    r.render(&d, 300, 100, Affine::IDENTITY, &opts);
+    let before = r.brushes.library_key_now(&d, 1);
+    assert!(vectorcraft_text::FontDb::global().add_font(serif_as(FAMILY)) > 0);
+    assert_ne!(r.brushes.library_key_now(&d, 1), before, "rasters made with the brush are made again");
+    let after = r.render(&d, 300, 100, Affine::IDENTITY, &opts).pixels;
+    assert_eq!(after, Renderer::new().render(&d, 300, 100, Affine::IDENTITY, &opts).pixels, "as a new renderer draws it");
+}
+
 /// Cached cull bounds measure type again when its font becomes available.
 #[test]
 fn type_bounds_change_when_its_font_becomes_available() {
@@ -325,7 +354,7 @@ fn a_documents_own_composite_font_draws_without_being_registered() {
     );
     let thumbnail = |d: &Document, id| Renderer::new().render_thumbnail(d, id, 64).map(|r| r.pixels);
     assert_eq!(thumbnail(&composite, id), thumbnail(&plain, plain_id), "thumbnail");
-    let placed = |d: &Document| crate::placed_document::render_inside(&mut Renderer::new(), d, &d.layers[0], 300, 150, view).map(|r| r.pixels);
+    let placed = |d: &Document| crate::placed_document::render_inside(&mut Renderer::new(), d, &d.layers[0], 300, 150, view, false).map(|r| r.pixels);
     assert_eq!(placed(&composite), placed(&plain), "a placed document's art");
     // A page that places the document, drawn exactly (no bitmap of the placed art).
     let page = |d: &Document, id: NodeId, key: &str| {

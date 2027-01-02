@@ -254,6 +254,45 @@ fn a_click_on_a_palette_asks_for_the_frame_that_starts_its_run() {
     assert_eq!(app.session.script_palette_events_waiting(), 0);
 }
 
+/// A palette's handler cannot save another document to the file that a background Save As is still giving its document,
+/// and can once that save has failed. No command runs between the save's start or end and the click.
+#[test]
+fn a_palette_does_not_save_to_a_file_that_another_document_is_being_saved_to() {
+    let folder = crate::tests_folder::Folder::new("ui-palette-saving-elsewhere");
+    let script = folder.file(
+        "save.js",
+        b"#targetengine tools\nvar p = new Window('palette', 'Tools'); var go = p.add('button', undefined, 'Go'); \
+          var f = new File(Folder.userData.fsName + '/same.vectorcraft'); vc.log(f.fsName); \
+          go.onClick = function () { Folder.userData; try { app.activeDocument.saveAs(f); vc.log('saved'); } catch (e) { vc.log(String(e)); } }; p.show();",
+    );
+    let mut app = app();
+    app.session.attach_script_data(folder.join("Script Data"));
+    app.services.write_shared = Some(std::sync::Arc::new(|_: &str, _: &[u8]| Err("write failed".into())));
+    crate::testing::background::with_jobs(&mut app, std::sync::Arc::new(craft::host::InlineJobs));
+    app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({"path": script})).unwrap().unwrap();
+    run_to_end(&mut app);
+    let id = app.session.script_palettes()[0].id;
+    let path = app.session.script_report().unwrap()["log"][0].as_str().unwrap().to_string();
+    let click = |app: &mut VectorcraftApp| {
+        app.session.script_palette_event(id, UiEvent::Click(1)).unwrap();
+        script_runs::poll(app);
+        run_to_end(app);
+        app.session.script_report().unwrap()["log"][0].as_str().unwrap().to_string()
+    };
+
+    assert_eq!(app.run("file.saveAs", json!({"path": path})).unwrap()["background"], true);
+    assert!(app.session.set_active(0));
+    let refused = click(&mut app);
+    assert!(refused.contains("open in another document"), "{refused}");
+    assert_eq!(app.session.documents().iter().filter(|st| st.path.is_some()).count(), 0);
+
+    crate::background::wait_all(&mut app);
+    assert_eq!(click(&mut app), "saved", "the save that failed no longer keeps the file");
+    let files: Vec<_> = app.session.documents().iter().map(|st| st.path.is_some()).collect();
+    assert_eq!(files, [true, false]);
+}
+
 #[test]
 fn recorded_palette_events_keep_their_scopes_across_the_engine_handoff() {
     use vectorcraft_engine::file_access::{AutomationRoots, confine, unconfined};

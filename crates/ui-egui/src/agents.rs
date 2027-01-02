@@ -26,7 +26,7 @@ use craft::control::agents::{AgentFolders, folders_answer};
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::file_access::{self, Access, AutomationRoots};
-use vectorcraft_engine::shell::flatpak_folder;
+use vectorcraft_engine::shell::flatpak_path;
 
 use crate::VectorcraftApp;
 
@@ -119,7 +119,7 @@ impl Agents {
             connect_agents: false,
             save,
             reload: None,
-            default_folder: craft::control::agents::default_folder(APP_NAME),
+            default_folder: default_folder(),
             setup: None,
             setup_folders: None,
         }
@@ -139,20 +139,7 @@ impl Agents {
             (false, ..) => return Err(SetupProblem::AgentsOff),
         }
         let setup = self.setup.get_or_insert_with(AgentSetup::of_this_install).clone()?;
-        if setup.in_flatpak() {
-            let read = self.settings.read_folder();
-            let write = self.settings.write_folder();
-            let [read, write] = [read.as_deref(), write.as_deref()].map(|folder| folder.or(self.default_folder.as_deref()));
-            let (read, write) = (read.ok_or(SetupProblem::NoFolders)?, write.ok_or(SetupProblem::NoFolders)?);
-            // Flatpak can create folders outside the document portal.
-            for folder in [read, write] {
-                if !folder.is_absolute() || (flatpak_folder(folder.to_str().ok_or(SetupProblem::NotText)?).is_none() && !folder.is_dir()) {
-                    return Err(SetupProblem::NoFolders);
-                }
-            }
-            return setup.with_folders(read, write);
-        }
-        let (read, write) = self.setup_folders()?;
+        let (read, write) = self.setup_folders(setup.in_flatpak())?;
         setup.with_folders(read, write)
     }
 
@@ -164,12 +151,22 @@ impl Agents {
     }
 
     /// The folder agents may open files from and the one they may save to, by the saved settings. They are opened again
-    /// when the settings change, and on each call while one is missing.
-    fn setup_folders(&mut self) -> Result<(&std::path::Path, &std::path::Path), SetupProblem> {
+    /// when the settings change, and on each call while one can't be used. For a setup `in_flatpak` they may be missing:
+    /// the window can't see each one, and Flatpak can create it.
+    fn setup_folders(&mut self, in_flatpak: bool) -> Result<(&std::path::Path, &std::path::Path), SetupProblem> {
         if self.setup_folders.as_ref().is_none_or(|(settings, ..)| *settings != self.settings) {
-            let roots = roots_for(&self.settings, self.default_folder.as_deref()).map_err(|_| SetupProblem::NoFolders)?;
-            let folder = |access| roots.folders(access).next().map(std::path::Path::to_path_buf).ok_or(SetupProblem::NoFolders);
-            self.setup_folders = Some((self.settings.clone(), folder(Access::Read)?, folder(Access::Write)?));
+            let (read, write) = if in_flatpak {
+                let named = |folder: Option<PathBuf>| {
+                    let folder = folder.or_else(|| self.default_folder.clone()).filter(|folder| folder.is_absolute());
+                    folder.and_then(|folder| flatpak_path(&folder)).ok_or(SetupProblem::NoFolders)
+                };
+                (named(self.settings.read_folder())?, named(self.settings.write_folder())?)
+            } else {
+                let roots = roots_for(&self.settings, self.default_folder.as_deref()).map_err(|_| SetupProblem::NoFolders)?;
+                let folder = |access| roots.folders(access).next().map(std::path::Path::to_path_buf).ok_or(SetupProblem::NoFolders);
+                (folder(Access::Read)?, folder(Access::Write)?)
+            };
+            self.setup_folders = Some((self.settings.clone(), read, write));
         }
         self.setup_folders.as_ref().map(|(_, read, write)| (read.as_path(), write.as_path())).ok_or(SetupProblem::NoFolders)
     }
@@ -266,6 +263,12 @@ impl Agents {
         self.switch.allows(self.connect_agents)
     }
 
+    /// Whether the settings let automation control the window: agents may use VectorCraft ([`Self::allowed`]) and Allow
+    /// Agent Control is on.
+    pub(crate) fn lets_control(&self) -> bool {
+        self.allowed() && self.settings.allow_agent_control
+    }
+
     /// The saved settings with “Let AI agents use this window”, as `prefs.agents` answers and Preferences edits them.
     fn saved(&self) -> Value {
         let mut value = serde_json::to_value(&self.settings).unwrap_or_else(|_| json!({}));
@@ -282,6 +285,20 @@ impl Agents {
         self.connect_agents = connect_agents;
         Ok(())
     }
+
+    /// Takes the settings that another window saved since the last read ([`Self::with_reload`]).
+    fn follow_settings(&mut self) {
+        if let Some((settings, connect_agents)) = self.reload.as_ref().and_then(|reload| reload()) {
+            self.settings = settings;
+            self.connect_agents = connect_agents;
+        }
+    }
+}
+
+/// The agent folder of an empty setting (`Documents/ArtCraft/Agents/VectorCraft`), `None` without a home folder. It is not
+/// created here.
+pub fn default_folder() -> Option<PathBuf> {
+    craft::control::agents::default_folder(APP_NAME)
 }
 
 /// What agent requests may open and save with `settings`: the agent folders (`default` for an empty
@@ -336,16 +353,15 @@ pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     app.end_any_file(ctx);
     let Some(agents) = app.agents.as_mut() else { return };
-    if let Some((settings, connect_agents)) = agents.reload.as_ref().and_then(|reload| reload()) {
-        agents.settings = settings;
-        agents.connect_agents = connect_agents;
-    }
+    agents.follow_settings();
     let allowed = agents.allowed();
     let Some(link) = agents.link.as_mut() else { return };
     let update = link.sync(allowed.then_some(&agents.settings), &WindowHost::of(ctx));
     if update.stopped {
         app.channel = None;
         app.deferred_control = None;
+        // The next frame stops a script that automation started ([`stop_refused_script`]), also one that waits for an answer.
+        ctx.request_repaint();
     }
     if let Some(requests) = update.requests {
         app.channel = Some(ControlChannel::new(requests));
@@ -361,6 +377,22 @@ pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
         })
     });
     app.set_agent_folders(folders);
+}
+
+/// Before each slice of a script: stops a script that automation started once the saved settings no longer let automation
+/// control the window, and the slice ends the run with its changes undone. While the link manages the control channel,
+/// every request of automation runs under automation roots, so the scripts that automation started are the ones that
+/// started under them ([`vectorcraft_engine::Session::script_started_confined`]). A window started with `--control` keeps
+/// its scripts.
+pub(crate) fn stop_refused_script(app: &mut VectorcraftApp) {
+    if !app.session.script_started_confined() {
+        return;
+    }
+    let Some(agents) = app.agents.as_mut().filter(|agents| agents.link.is_some()) else { return };
+    agents.follow_settings();
+    if !agents.lets_control() {
+        app.session.script_request_stop();
+    }
 }
 
 /// Turns “Let agents use files outside their folders” on or off and saves it: Preferences calls this for what a person

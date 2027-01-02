@@ -29,6 +29,7 @@ use craft::ui::text::NumberField;
 use craft::ui::value_drag::SliderScale;
 use egui::{Color32, Response, Sense, Ui, vec2};
 use serde_json::{Value, json};
+use vectorcraft_color::Color;
 use vectorcraft_doc::Unit;
 use vectorcraft_effects::{
     CLASSIC_EXTRUDE, CLASSIC_ROTATE, GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, MAP_ART, MAP_INVISIBLE, MAP_RUNS, MAP_SHADE, MAX_MAPS,
@@ -39,6 +40,7 @@ use super::revolve::{
     BLEND_STEPS_RANGE, CLASSIC_BEVEL_HEIGHT_RANGE, CLASSIC_OFFSET_RANGE, DEPTH_RANGE, PERCENT_RANGE, Place, SWEEP_RANGE, bevel_row, c3, cap_row,
     light_editor, parse_rgb_hex,
 };
+use super::row_color;
 use super::set_rules::{outside, set_flag};
 use super::three_d::{Data, with_fields};
 use super::track_cube::{SHADE_DARK, SHADE_LIGHT};
@@ -188,32 +190,62 @@ pub(crate) fn surface_params(data: &Data, fields: &DialogFields, place: Place, e
     rows
 }
 
-/// The custom shading color of `fields` as its swatch draws it.
-fn shading_color(fields: &DialogFields) -> Srgba {
-    parse_shading_color(fields.text(SHADING_CUSTOM))
+/// The stored custom shading color, whose text holds numbers of the working RGB space; black when it is missing or
+/// malformed.
+pub fn parse_shading_color(stored: Option<&str>) -> Color {
+    stored.and_then(parse_rgb_hex).map_or(Color::BLACK, |c| Color::rgb(c.r, c.g, c.b))
 }
 
-/// Reads the stored custom shading color, defaulting to black when missing or malformed.
-pub fn parse_shading_color(stored: Option<&str>) -> Srgba {
-    stored.and_then(parse_rgb_hex).unwrap_or(Srgba::rgb(0.0, 0.0, 0.0))
+/// The display color of the stored custom shading color ([`parse_shading_color`]).
+pub fn shown_shading_color(stored: Option<&str>) -> Srgba {
+    Srgba::from_rgb_array(row_color::shown(&parse_shading_color(stored)))
+}
+
+/// Whether the stored custom shading color shows as the display color `rgb`. A malformed one does not, although it shades
+/// with black.
+pub fn shading_shows_as(stored: &str, rgb: [f32; 3]) -> bool {
+    parse_rgb_hex(stored).is_some() && row_color::same_color(shown_shading_color(Some(stored)).to_rgb_array(), rgb)
 }
 
 /// The custom shading color: a swatch button over the host's color picker. The swatch draws the rows' drawn color.
 fn shading_custom() -> Param {
     Param::custom(SHADING_CUSTOM, tl!("Color"), |ui, fields, cx: &mut CustomContext| {
-        // The picker answers with a colour; the effect keeps text.
-        if let Some(rgb) = fields.color(SHADING_CUSTOM) {
-            fields.set(SHADING_CUSTOM, Srgba::from_rgb_array(rgb).to_hex());
+        let picked = row_color::take_picked(fields, SHADING_CUSTOM);
+        if let Some(rgb) = picked.filter(|rgb| fields.text(SHADING_CUSTOM).is_none_or(|stored| !shading_shows_as(stored, *rgb))) {
+            fields.set(SHADING_CUSTOM, row_color::stored_text(rgb));
         }
-        let color = shading_color(fields);
+        let stored = fields.text(SHADING_CUSTOM);
+        let color = shown_shading_color(stored);
         let fill = if fields.is_mixed(SHADING_CUSTOM) { Mixed::Mixed } else { Mixed::Same(color) };
         let swatch = Swatch::new(tl!("Color"), fill).drawn(cx.drawn_color(color)).show(ui);
         if swatch.clicked {
-            cx.pick_color(SHADING_CUSTOM, color);
+            let held = stored.and_then(parse_rgb_hex).map(|_| color.to_rgb_array());
+            cx.pick_color(&row_color::ask_key(SHADING_CUSTOM, held), color);
         }
         swatch.response
     })
     .opens_with("#000000")
+    .on_set(set_shading_custom)
+}
+
+/// Sets the custom shading color from outside its swatch on every page. It takes `#rrggbb` text in the working RGB
+/// space or a display color as three numbers from 0 to 1. A `null` value removes the field and restores the default.
+pub(crate) fn set_shading_custom(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    if value.is_null() {
+        fields.remove(key);
+        return Ok(());
+    }
+    if let Some(text) = value.as_str().filter(|text| parse_rgb_hex(text).is_some()) {
+        fields.set(key, text);
+        return Ok(());
+    }
+    if let Some([r, g, b]) = value.as_array().map(Vec::as_slice)
+        && let [Some(r), Some(g), Some(b)] = [r, g, b].map(|v| v.as_f64().filter(|n| (0.0..=1.0).contains(n)))
+    {
+        fields.set(key, row_color::stored_text([r as f32, g as f32, b as f32]));
+        return Ok(());
+    }
+    Err(format!("{}: it takes #rrggbb or three display sRGB numbers from 0 to 1", FieldRefusal::Rejects(&value).message(key)))
 }
 
 /// The dialog's maps, read as the effect reads them.
@@ -534,7 +566,8 @@ fn flat_view(ui: &mut Ui, fields: &mut DialogFields, flat: &Flat) -> Response {
             let at = egui::Rect::from_two_pos(view.to_screen(quad[0]), view.to_screen(quad[2]));
             let paint = |cx: &ContentPainterCx<'_>, rect: egui::Rect| crate::panels::symbols::paint_symbol_art(cx, rect, doc, &keys, &m.symbol, art);
             // Decorative: the Art box below is the surface's accessible control.
-            Picture::painter("", ThumbAspect::SQUARE, paint).show_at(ui, at);
+            let picture = Picture::painter("", ThumbAspect::SQUARE, paint).show_at(ui, at);
+            crate::graphics::note_drawing(ui.ctx(), picture.id);
         }
         let rules = BoxRules::default().with_scale(ScaleRule::Free).with_aspect_linked(false).with_allow(BoxAllow::new(true, false, false));
         let output = TransformBox::new(tl!("Art box"), Bind::bound(&mut state), rect, 0.0)

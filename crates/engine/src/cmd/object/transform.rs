@@ -6,14 +6,16 @@ use super::{
 };
 use crate::DocState;
 use crate::cmd::oncanvas::{holding, is_drawn, measured_doc, stored_transform_in};
+use crate::cmd::relative_point::{RelativePoint, pivot_box};
 use crate::cmd::shaper::Released;
 use crate::cmd::textwrap_results::warn_dropped;
+use crate::history::TransformAgain;
 use crate::session::EditValidation;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use vectorcraft_doc::hit::{HeldKeys, drawn_transforms};
+use vectorcraft_doc::hit::{HeldKeys, drawn_transforms, transform_each_key};
 use vectorcraft_doc::pattern::{MaskScope, characters_use_pattern, transform_character_patterns, transform_patterns_only_with};
-use vectorcraft_doc::{AngledGuides, RepeaterExtent, TransformedMasks};
+use vectorcraft_doc::{AngledGuides, IdMap, RepeaterExtent, TransformedMasks};
 
 /// An error unless the `origin` param is omitted, null, or `[x, y]` with two finite numbers. An
 /// omitted or null `origin` gives the transform's default point.
@@ -56,36 +58,29 @@ fn named_pivot(s: &mut Session, p: &Value, cmd: &str, page: bool) -> Result<Pivo
     Ok(if page { Pivot::Page } else { Pivot::Box })
 }
 
-/// An error unless `originRel` is omitted, null, or `[rx, ry]` with two finite numbers (offset
-/// from the target's oriented bounding-box center in fractions of its width and height).
+/// An error unless `originRel` is omitted, null, or a place that [`RelativePoint::from_param`] reads.
 fn check_origin_rel(p: &Value, cmd: &str) -> Result<()> {
     match p.get("originRel") {
         None | Some(Value::Null) => Ok(()),
-        Some(v) => match point_param(p, "originRel") {
-            Some(o) if v.as_array().is_some_and(|a| a.len() == 2) && o.x.is_finite() && o.y.is_finite() => Ok(()),
-            _ => Err(bad(cmd, "originRel must be [x, y] with two numbers")),
-        },
+        Some(v) if RelativePoint::from_param(v).is_some() => Ok(()),
+        Some(_) => Err(bad(cmd, "originRel must be [rx, ry] or [rx, ry, dx, dy], all numbers (dx and dy can be null)")),
     }
 }
 
-/// Express `o` relative to the oriented bounding box of `ids`, in fractions of its width and
-/// height from its center. Zero-width or zero-height axes yield `0.0`.
-pub(crate) fn relative_pivot(s: &Session, ids: &[NodeId], o: Point) -> Option<[f64; 2]> {
-    let b = s.transform_box(ids)?;
-    let local_o = b.to_local(o);
-    let local_c = b.rect.center();
-    let (w, h) = (b.rect.width(), b.rect.height());
-    let rx = if w.abs() > 1e-9 { (local_o.x - local_c.x) / w } else { 0.0 };
-    let ry = if h.abs() > 1e-9 { (local_o.y - local_c.y) / h } else { 0.0 };
-    (rx.is_finite() && ry.is_finite()).then_some([rx, ry])
+/// Notes where the `origin` param lies beside the objects `ids` for the Action Studio list
+/// ([`Session::rotate_pivot_rel`]), before the command transforms them.
+fn note_pivot(s: &mut Session, p: &Value, ids: &[NodeId]) {
+    if s.depth == s.note_depth {
+        s.rotate_pivot_rel = point_param(p, "origin").and_then(|origin| RelativePoint::of_objects(s, ids, false, origin));
+    }
 }
 
-/// Resolve an `originRel` offset against the oriented bounding box of `ids`.
-pub(crate) fn resolve_relative_pivot(s: &Session, ids: &[NodeId], rel: Point) -> Option<Point> {
-    let b = s.transform_box(ids)?;
-    let local_c = b.rect.center();
-    let p = b.to_doc() * Point::new(local_c.x + rel.x * b.rect.width(), local_c.y + rel.y * b.rect.height());
-    (p.x.is_finite() && p.y.is_finite()).then_some(p)
+/// The matrix's fixed point relative to the key object, or to the whole selection when no key applies.
+fn matrix_relative_pivot(s: &Session, p: &Value, ids: &[NodeId], key: Option<NodeId>, m: Affine) -> Option<RelativePoint> {
+    let drawn = key.is_some() && is_drawn(p);
+    let ids = key.as_ref().map_or(ids, std::slice::from_ref);
+    let fixed = rotation_from_matrix(m).map(|(_, pivot)| pivot).or_else(|| fixed_point_for_box(m, pivot_box(s, ids, drawn)?))?;
+    RelativePoint::of_objects(s, ids, drawn, fixed)
 }
 
 /// Find a fixed point of affine transform `m` relative to box `b`: the unique fixed point when
@@ -194,9 +189,9 @@ fn objects_center(s: &Session, st: &DocState, p: &Value, ids: &[NodeId], shown: 
 fn rotate_origin(s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
     let pivot = choice(p, "object.rotate", "pivot", &["shape", "box", "page"])?;
     let has_origin = point_param(p, "origin").is_some();
-    let rel = (!has_origin).then(|| point_param(p, "originRel")).flatten();
+    let rel = p.get("originRel").filter(|_| !has_origin).and_then(RelativePoint::from_param);
     if let Some(rel) = rel
-        && let Some(resolved) = resolve_relative_pivot(s, ids, rel)
+        && let Some(resolved) = rel.in_objects(s, ids, false)
     {
         return Ok(resolved);
     }
@@ -296,7 +291,9 @@ pub(crate) struct ExtentUse {
 }
 
 impl ExtentUse {
-    pub(crate) fn of(doc: &Document, paths: &HashMap<NodeId, Vec<usize>>, extent: RepeaterExtent) -> Self {
+    /// `extent` for the objects at `paths`, the Repeaters in them and in the linked masks of the compounds around them
+    /// included. An `extent` other than [`RepeaterExtent::Own`] stays as it is.
+    pub(crate) fn of(doc: &Document, paths: &IdMap<Vec<usize>>, extent: RepeaterExtent) -> Self {
         let RepeaterExtent::Own(unset) = extent else { return Self { extent, undecided: None, counts_by_default: false } };
         let (mut counts, mut undecided) = (false, false);
         let objects = paths.values().filter_map(|path| doc.node_at(path));
@@ -488,7 +485,7 @@ fn walk_extent_repeaters(mut pending: Vec<&Node>, extent: RepeaterExtent) -> imp
 /// fitting trial measures the art with these. A transform that scales (by its mean scale) takes
 /// [`scaling_options`], and one that [`can_resize_repeater_extent`] resizes the Repeaters in the objects at `paths` of
 /// `doc` as [`repeater_extent`] says.
-pub(super) fn trial_scaling(s: &Session, p: &Value, xf: Affine, doc: &Document, paths: &HashMap<NodeId, Vec<usize>>) -> Scaling {
+pub(super) fn trial_scaling(s: &Session, p: &Value, xf: Affine, doc: &Document, paths: &IdMap<Vec<usize>>) -> Scaling {
     let mut sc = if Scaling::factor(xf).is_some() { scaling_options(s, p) } else { Scaling::default() };
     if can_resize_repeater_extent(xf) {
         sc.repeater_extent = ExtentUse::of(doc, paths, repeater_extent(s, p)).extent;
@@ -513,16 +510,34 @@ pub(crate) fn transform_patterns(s: &mut Session, p: &Value, ids: &[NodeId]) -> 
     transform_patterns_at(s, p, &paths)
 }
 
-/// [`transform_patterns`] with `paths`, the places of the objects in the document's tree, found already.
-fn transform_patterns_at(s: &mut Session, p: &Value, paths: &HashMap<NodeId, Vec<usize>>) -> Result<bool> {
-    let on = bool_or(p, "patterns", s.prefs.transform_pattern_tiles);
+/// Resolve for trial artwork and any objects transformed separately in the current document.
+pub(crate) fn transform_patterns_with_trial(s: &mut Session, p: &Value, doc: &Document, art: NodeId, separate: &[NodeId]) -> Result<bool> {
+    let uses = doc.node(art).is_some_and(uses_pattern_tiles);
     let d = &s.doc()?.doc;
+    let paths = d.index_paths(separate.iter().copied());
+    let uses = uses || paths.values().filter_map(|path| d.node_at(path)).any(uses_pattern_tiles);
+    Ok(note_transform_patterns(s, p, uses))
+}
+
+/// [`transform_patterns`] with `paths`, the places of the objects in the document's tree, found already.
+fn transform_patterns_at(s: &mut Session, p: &Value, paths: &IdMap<Vec<usize>>) -> Result<bool> {
+    let d = &s.doc()?.doc;
+    let uses = paths.values().filter_map(|p| d.node_at(p)).any(uses_pattern_tiles);
+    Ok(note_transform_patterns(s, p, uses))
+}
+
+fn uses_pattern_tiles(node: &Node) -> bool {
     // Type flattened to a line keeps its tiles in place but still uses their pattern.
-    let uses = || paths.values().filter_map(|p| d.node_at(p)).any(vectorcraft_doc::pattern::uses_pattern_with_linked_masks);
-    if has_pattern_tiles_at(d, paths) || uses() {
+    vectorcraft_doc::pattern::keeps_pattern_transform(node) || vectorcraft_doc::pattern::uses_pattern_with_linked_masks(node)
+}
+
+fn note_transform_patterns(s: &mut Session, p: &Value, uses: bool) -> bool {
+    // test-lint: allow ignored-type the commands check it with `check_switches`
+    let on = bool_or(p, "patterns", s.prefs.transform_pattern_tiles);
+    if uses {
         s.note_journal("patterns", json!(on));
     }
-    Ok(on)
+    on
 }
 
 /// The objects of `ids` in which Transform Patterns has something to move
@@ -536,7 +551,7 @@ pub(crate) fn with_pattern_tiles(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
 /// Whether Transform Patterns has something to move in the objects at `paths`: the tiles of a
 /// pattern, those in the art of their linked opacity masks included, or generated art, which keeps
 /// the transform for the tiles of the art it draws next.
-fn has_pattern_tiles_at(d: &Document, paths: &HashMap<NodeId, Vec<usize>>) -> bool {
+fn has_pattern_tiles_at(d: &Document, paths: &IdMap<Vec<usize>>) -> bool {
     paths.values().filter_map(|p| d.node_at(p)).any(vectorcraft_doc::pattern::keeps_pattern_transform)
 }
 
@@ -779,7 +794,8 @@ pub(super) fn apply_checked_transform(
 
 /// Apply a Set Bounds edit and report pixel alignment for a page reference or explicit origin.
 pub(super) fn apply_bounds_transform(s: &mut Session, ids: Vec<NodeId>, xf: Affine, p: &Value, anchors: bool, warn_on_snap: bool) -> Result<Value> {
-    apply_transform_moving_guides(s, "Transform", ids, xf, p, anchors, Placing { warn_on_snap, ..Placing::default() })
+    let placing = Placing { warn_on_snap, ..Placing::default() }.with_key(s, p, &ids)?;
+    apply_transform_moving_guides(s, "Transform", ids, xf, p, anchors, placing)
 }
 
 /// [`apply_transform`] for a command that only ever moves, by `(dx, dy)`: its journal entry gets no `guideBox`, as a
@@ -793,6 +809,8 @@ type TransformCheck<'a> = dyn Fn(&Document, &[NodeId]) -> Result<()> + 'a;
 /// How [`apply_transform_moving_guides`] places and checks its targets.
 #[derive(Clone, Copy, Default)]
 struct Placing<'a> {
+    /// The key object that takes the matrix when each other object transforms about its own center.
+    each_key: Option<NodeId>,
     /// The selected ruler guides move by this instead of by the transform's translation.
     guides: Option<Vec2>,
     /// Each copy goes directly below its original instead of above it.
@@ -803,6 +821,17 @@ struct Placing<'a> {
     warn_on_snap: bool,
     /// Check the whole objects after the edit refreshes their geometry.
     check: Option<&'a TransformCheck<'a>>,
+}
+
+impl Placing<'_> {
+    /// Resolve and record the per-object mode of a command that accepts `keyObjectEach`.
+    fn with_key(mut self, s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<Self> {
+        self.each_key = transforms_each_by(s, p, ids)?;
+        if bool_or(p, KEY_OBJECT_EACH, false) {
+            s.note_journal(KEY_OBJECT_EACH, json!(self.each_key.is_some()));
+        }
+        Ok(self)
+    }
 }
 
 /// Whether the transform moves selected ruler guides along with the objects.
@@ -852,6 +881,47 @@ pub(super) fn transform_selected_guides(
     }
 }
 
+/// The switch of `object.transform` and `object.setBounds` that transforms each selected object about its own center,
+/// measured by the key object ([`transforms_each_by`]).
+pub(crate) const KEY_OBJECT_EACH: &str = "keyObjectEach";
+
+/// The key object of a transform of the selected `ids` with params `p` that gives each of them a transform of its own
+/// ([`KEY_OBJECT_EACH`]). `None` without the switch, for `ids` given by the caller, for copies and pattern tiles
+/// alone, and for a selection without a key object to measure by ([`transform_each_key`]): one transform then takes
+/// them all.
+pub(crate) fn transforms_each_by(s: &Session, p: &Value, ids: &[NodeId]) -> Result<Option<NodeId>> {
+    // test-lint: allow ignored-type `object.transform` and `object.transformAgain` checked it, and `object.setBounds` has no `copy`
+    if !bool_or(p, KEY_OBJECT_EACH, false) || bool_or(p, "copy", false) || !transforms_objects(p) || p.get("ids").is_some_and(|ids| !ids.is_null()) {
+        return Ok(None);
+    }
+    let st = s.doc()?;
+    Ok(transform_each_key(&st.doc, &st.selection).filter(|key| ids.contains(key)))
+}
+
+/// The transform each object of a step takes on the canvas.
+struct OwnTransforms {
+    /// The transform of an object that has none of its own.
+    shared: Affine,
+    own: HashMap<NodeId, Affine>,
+}
+
+impl OwnTransforms {
+    /// `xf` for every object. With a key object (`each_key`), the key object takes `xf` and each other object of `ids`
+    /// scales, turns, slants and reflects as much about the center of its own bounding box ([`Session::box_centers`],
+    /// with `drawn` where the canvas shows it). A move goes to all of them.
+    fn new(s: &Session, ids: &[NodeId], each_key: Option<NodeId>, xf: Affine, drawn: bool) -> Self {
+        let Some(key) = each_key.filter(|_| !is_translation(xf)) else { return Self { shared: xf, own: HashMap::new() } };
+        let linear = xf.with_translation(Vec2::ZERO);
+        let others: Vec<NodeId> = ids.iter().copied().filter(|id| *id != key).collect();
+        let own = s.box_centers(&others, drawn).into_iter().map(|(id, center)| (id, about(center, linear))).collect();
+        Self { shared: xf, own }
+    }
+
+    fn of(&self, id: &NodeId) -> Affine {
+        self.own.get(id).copied().unwrap_or(self.shared)
+    }
+}
+
 /// [`apply_transform`], with the selected ruler guides moved by `placing.guides` instead of by the
 /// translation `xf` when given (a nudge along a turned Constrain Angle moves the art along it and
 /// the guides along the page's axes), and with each copy directly below its original with
@@ -865,7 +935,7 @@ fn apply_transform_moving_guides(
     anchors: bool,
     placing: Placing<'_>,
 ) -> Result<Value> {
-    let Placing { guides, below, pure_move, warn_on_snap, check } = placing;
+    let Placing { each_key, guides, below, pure_move, warn_on_snap, check } = placing;
     let copy = bool_or(p, "copy", false);
     let areas = bool_or(p, "typeAreas", false);
     let objects = transforms_objects(p);
@@ -948,6 +1018,7 @@ fn apply_transform_moving_guides(
         let doc = &s.doc()?.doc;
         let frames: HashMap<NodeId, Affine> =
             if drawn && objects { drawn_transforms(doc, ids.iter().copied()).into_iter().collect() } else { HashMap::new() };
+        let own = OwnTransforms::new(s, &ids, each_key, xf, drawn);
         // Where blends draw older envelopes, whose contents turn from there also without `drawn`.
         let corners = doc.corner_placements(ids.iter().copied().filter(|_| objects && !is_translation));
         let copied_keys = HeldKeys::of(doc, ids.iter().copied().filter(|_| drawn && objects && copy));
@@ -956,7 +1027,7 @@ fn apply_transform_moving_guides(
             let ancestors = doc.ancestry(id)?;
             let moved = ids.iter().find(|id| ancestors.contains(id)).filter(|_| objects && !copy)?;
             let frame = frames.get(moved).copied().unwrap_or(Affine::IDENTITY);
-            Some((stored_transform_in(frame, xf), sc))
+            Some((stored_transform_in(frame, own.of(moved)), sc))
         };
         let mesh_effect = crate::cmd::globaledit::MeshEffect::Transform(&transform_mesh);
         let outer_suppression = s.suppress_step_subject;
@@ -1022,6 +1093,7 @@ fn apply_transform_moving_guides(
                     on_area_before.push(*id);
                 }
                 let frame = frame_for(id);
+                let xf = own.of(id);
                 let by = stored_transform_in(frame, xf);
                 if !(objects && areas && resize_type_area(n, by, sc.patterns.then_some(xf))) {
                     // A frame out of reach is refused: transforming the object would scale its type.
@@ -1105,8 +1177,9 @@ fn apply_transform_moving_guides(
         s.note_journal("guideBox", json!(turn_box));
         s.note_journal("guideLines", json!(guide_lines));
     }
+    let in_batch = s.batch_stash.is_some();
     let st = s.doc_mut()?;
-    if st.interaction.is_none() && !no_tiles {
+    if TransformAgain::keeps_step(st, in_batch) && !no_tiles {
         let mut options = json!({ "copy": copy, "typeAreas": areas, "patterns": sc.patterns, "objects": objects });
         // Without repeaterExtent, Transform Again resizes each Repeater as its own choice says.
         if let Some(on) = repeater_extent_option(p) {
@@ -1115,6 +1188,10 @@ fn apply_transform_moving_guides(
         // A shear's repeat keeps the boxes' angles too.
         if sc.keep_box_angle {
             options["keepBoxAngle"] = json!(true);
+        }
+        // Transform Again repeats what this step did, not a request that no key object could take.
+        if each_key.is_some() {
+            options[KEY_OBJECT_EACH] = json!(true);
         }
         // Only non-translations need the guide options for Transform Again.
         if !is_translation {
@@ -1143,7 +1220,7 @@ fn apply_transform_moving_guides(
                 options[key] = json!(true);
             }
         }
-        crate::history::TransformAgain::record(st, edited, Some(LastTransform::Matrix(xf, options)), None);
+        TransformAgain::record_step(st, in_batch, edited, Some(LastTransform::Matrix(xf, options)), None);
     }
     let mut reply = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() });
     if warn_on_snap && snapped {
@@ -1272,7 +1349,7 @@ pub(super) fn transform(s: &mut Session, p: &Value) -> Result<Value> {
 /// For a Set Bounds preview rewritten to a matrix, keep the warning context of the original edit.
 pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_snap: bool) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.transform")?;
-    check_switches(p, &["anchors", "releaseOutside", "interpolate", "drawBehind"], "object.transform")?;
+    check_switches(p, &["anchors", "releaseOutside", "interpolate", "drawBehind", KEY_OBJECT_EACH], "object.transform")?;
     // An Alt-drag copy in Draw Behind goes directly below its original.
     let below = bool_or(p, "drawBehind", false) && bool_or(p, "copy", false) && s.draw_mode == crate::DrawMode::Behind;
     let m = matrix_param(p, "matrix").ok_or_else(|| bad("object.transform", "missing matrix [a,b,c,d,e,f]"))?;
@@ -1288,13 +1365,9 @@ pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_sn
         Some(v) => (outermost_once(&s.doc()?.doc, v), false),
         None => (selected_roots_to_transform(s)?, bool_or(p, "anchors", false)),
     };
+    let placing = Placing { below, warn_on_snap, ..Placing::default() }.with_key(s, p, &ids)?;
     if s.depth == s.note_depth {
-        s.rotate_pivot_rel = if p.get("ids").is_none() && !anchors {
-            let fixed = rotation_from_matrix(m).map(|(_, pivot)| pivot).or_else(|| s.transform_box(&ids).and_then(|b| fixed_point_for_box(m, b)));
-            fixed.and_then(|pivot| relative_pivot(s, &ids, pivot))
-        } else {
-            None
-        };
+        s.rotate_pivot_rel = if p.get("ids").is_none() && !anchors { matrix_relative_pivot(s, p, &ids, placing.each_key, m) } else { None };
     }
     // Shaper's Construction mode: an original shape moved wholly outside its group's bounds leaves
     // the group.
@@ -1309,7 +1382,7 @@ pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_sn
     if grouped {
         s.begin_named_undo_group(None);
     }
-    let mut r = apply_transform_moving_guides(s, "Transform", ids, m, p, anchors, Placing { below, warn_on_snap, ..Placing::default() });
+    let mut r = apply_transform_moving_guides(s, "Transform", ids, m, p, anchors, placing);
     let released = match &r {
         Ok(_) if !moved.is_empty() => crate::cmd::shaper::release_outside(s, &moved),
         _ => Ok(Released::None),
@@ -1359,10 +1432,11 @@ pub(crate) fn along_constrain_angle(dx: f64, dy: f64, deg: f64) -> (f64, f64) {
 pub(crate) use vectorcraft_tools::nudge_step;
 
 /// Returns the page offsets for art and anchors, then for ruler guides, with y down.
-/// Uses the keyboard increment and constrain angle unless `gridDelta` gives the offsets.
+/// Uses the keyboard increment of `s` ([`Session::keyboard_increment`]) and its constrain angle
+/// unless `gridDelta` gives the offsets.
 /// Returns an error for a nonnumeric `dx` or `dy`, a non-boolean `big` or `fine`,
 /// or a `gridDelta` other than an array of two finite numbers.
-pub fn nudge_distance(prefs: &crate::Prefs, p: &Value) -> Result<(Vec2, Vec2)> {
+pub fn nudge_distance(s: &Session, p: &Value) -> Result<(Vec2, Vec2)> {
     check_numbers(p, &["dx", "dy"], "object.nudge")?;
     check_switches(p, &["big", "fine"], "object.nudge")?;
     // The canvas records its resolved grid displacement so actions replay the move independently
@@ -1374,10 +1448,10 @@ pub fn nudge_distance(prefs: &crate::Prefs, p: &Value) -> Result<(Vec2, Vec2)> {
             .ok_or_else(|| bad("object.nudge", "gridDelta must be [dx, dy] with finite numbers"))?;
         return Ok((delta.to_vec2(), delta.to_vec2()));
     }
-    let k = nudge_step(prefs.keyboard_increment, bool_or(p, "big", false), bool_or(p, "fine", false));
+    let k = nudge_step(s.keyboard_increment(), bool_or(p, "big", false), bool_or(p, "fine", false));
     let (dx, dy) = (f64_or(p, "dx", 0.0) * k, f64_or(p, "dy", 0.0) * k);
     // Guides keep to the page's axes; art and anchors move along the constrain angle's.
-    let (ax, ay) = along_constrain_angle(dx, dy, prefs.constrain_angle);
+    let (ax, ay) = along_constrain_angle(dx, dy, s.prefs.constrain_angle);
     Ok((Vec2::new(ax, ay), Vec2::new(dx, dy)))
 }
 
@@ -1386,7 +1460,7 @@ pub fn nudge_distance(prefs: &crate::Prefs, p: &Value) -> Result<(Vec2, Vec2)> {
 pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.nudge")?;
     check_switches(p, &["interpolate"], "object.nudge")?;
-    let (Vec2 { x: dx, y: dy }, Vec2 { x: gx, y: gy }) = nudge_distance(&s.prefs, p)?;
+    let (Vec2 { x: dx, y: dy }, Vec2 { x: gx, y: gy }) = nudge_distance(s, p)?;
     let objects = transforms_objects(p);
     let with = p.get("with").is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty));
     let mesh_points = crate::cmd::given(p, "meshPoints").is_some();
@@ -1459,9 +1533,7 @@ pub(super) fn rotate(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("object.rotate", "absolute needs objects selected: ruler guides have no bounding box angle"));
     }
     let o = rotate_origin(s, p, &ids)?;
-    if s.depth == s.note_depth {
-        s.rotate_pivot_rel = point_param(p, "origin").and_then(|origin| relative_pivot(s, &ids, origin));
-    }
+    note_pivot(s, p, &ids);
     let mut angle = f64_or(p, "angle", 0.0);
     if bool_or(p, "absolute", false) {
         angle = craft_geom::normalize_deg(angle - measured_doc(s.doc()?, p, &ids).bbox_angle(&ids));
@@ -1479,9 +1551,7 @@ pub(super) fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     let pivot = named_pivot(s, p, "object.scale", page)?;
     let ids = selected_roots_to_transform(s)?;
     let o = pivot_origin(s, p, &ids, pivot)?;
-    if s.depth == s.note_depth {
-        s.rotate_pivot_rel = point_param(p, "origin").and_then(|origin| relative_pivot(s, &ids, origin));
-    }
+    note_pivot(s, p, &ids);
     let sx = f64_req(p, "sx", "object.scale")?;
     let (sx, sy) = scale_factors(sx, f64_or(p, "sy", sx)).map_err(|e| bad("object.scale", e))?;
     let frame = basis_frame(s, p, &ids, page)?;
@@ -1527,9 +1597,7 @@ pub(super) fn reflect(s: &mut Session, p: &Value) -> Result<Value> {
     let pivot = named_pivot(s, p, "object.reflect", page)?;
     let ids = selected_roots_to_transform(s)?;
     let o = pivot_origin(s, p, &ids, pivot)?;
-    if s.depth == s.note_depth {
-        s.rotate_pivot_rel = point_param(p, "origin").and_then(|origin| relative_pivot(s, &ids, origin));
-    }
+    note_pivot(s, p, &ids);
     // A named axis is one of the `basis` frame's (see [`basis_frame`]); an angle is a line on the page.
     let named = reflect_axis(p.get("axis")).map_err(|e| bad("object.reflect", e))?;
     let m = match named {
@@ -1614,9 +1682,7 @@ pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let ids = selected_roots_to_transform(s)?;
     let o = pivot_origin(s, p, &ids, pivot)?;
-    if s.depth == s.note_depth {
-        s.rotate_pivot_rel = point_param(p, "origin").and_then(|origin| relative_pivot(s, &ids, origin));
-    }
+    note_pivot(s, p, &ids);
     let m = shear_matrix(p.get("axis"), t).map_err(|e| bad("object.shear", e))?;
     // A shear slants the axes instead of turning them: the boxes keep their angles. The flag is
     // recorded in the journal, and a saved step without it (recorded before shears kept the
@@ -1651,16 +1717,64 @@ fn without_turned_edges(with: Vec<Value>, turned: impl Fn(&NodeId) -> bool) -> V
     with.into_iter().filter_map(kept).collect()
 }
 
-/// The last transform on the selection, with the options `last_transform` keeps for it; an option
-/// that `p` sets to true or false (a recorded Transform Again's) takes precedence. A Transform
-/// Each is repeated by running it again (its transform is per object, about each one's bounds).
+/// Transform Again acts on the selection, except after a move or copy of artboards, which it repeats
+/// on the artboards that one left. A step of a batch can repeat a transform of the batch or the one before it, so
+/// either can be that move, and [`transform_again`] checks the selection for the one it repeats.
+pub(super) fn can_transform_again(s: &Session) -> std::result::Result<(), String> {
+    let artboards = |in_batch| s.active().is_some_and(|st| matches!(st.transform_to_repeat(in_batch), (Some(LastTransform::Artboards(_)), None)));
+    if artboards(false) || s.batch_stash.is_some() && artboards(true) { Ok(()) } else { super::has_selection_or_guides(s) }
+}
+
+/// Whether Transform Again repeats the last transform that an earlier step of its batch or action made. A command run
+/// directly in an open preview does not know the preview's transform, so it notes `inBatch: false` for the replay of
+/// the batch that the journal makes of the two. `inBatch: true` outside a batch is an error.
+fn repeats_batch_step(s: &mut Session, p: &Value) -> Result<bool> {
+    let in_batch = s.batch_stash.is_some();
+    let asked = crate::cmd::switch_or(p, "inBatch", in_batch, "object.transformAgain")?;
+    if asked && !in_batch {
+        return Err(bad("object.transformAgain", "`inBatch: true` needs a step of a batch or an action"));
+    }
+    if !in_batch && !s.previewing && s.doc()?.interaction.is_some() {
+        s.note_journal("inBatch", json!(false));
+    }
+    Ok(asked)
+}
+
+/// Object → Transform → Transform Again (⌘D): the last move or copy of artboards on those artboards, else the last
+/// transform of objects on the selection. `artboards: false` skips a move of artboards and repeats the transform of
+/// objects before it. As a step of a batch or an action, it repeats the last transform of the steps before it, if any.
 pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.transformAgain")?;
-    check_switches(p, &["interpolate", "onePlane", "skipPastHorizon"], "object.transformAgain")?;
-    if let Some(again) = s.doc()?.last_perspective.clone() {
+    let own_switches = ["interpolate", "onePlane", "skipPastHorizon", KEY_OBJECT_EACH, "artboards", "lockedAndHidden"];
+    check_switches(p, &own_switches, "object.transformAgain")?;
+    let in_batch = repeats_batch_step(s, p)?;
+    let (last, perspective) = s.doc()?.transform_to_repeat(in_batch);
+    let (mut last, mut perspective) = (last.cloned(), perspective.cloned());
+    if perspective.is_none()
+        && let Some(LastTransform::Artboards(again)) = last
+    {
+        // A saved step without `artboards` predates the repeat of artboard moves. A command that a filter plug-in
+        // calls cannot note it, so its replay repeats what the live call did.
+        let saved = s.replaying() && s.keeps_notes();
+        if crate::cmd::switch_or(p, "artboards", !saved, "object.transformAgain")? {
+            s.note_journal("artboards", json!(true));
+            return crate::cmd::xform::artboards_again(s, &again, p);
+        }
+        (last, perspective) = (again.objects, again.perspective);
+    } else if crate::cmd::switch_or(p, "artboards", false, "object.transformAgain")? {
+        return Err(bad("object.transformAgain", "the last transform was not a move or copy of artboards"));
+    }
+    super::has_selection_or_guides(s).map_err(EngineError::Other)?;
+    if let Some(again) = perspective {
         return crate::cmd::distortcmds::transform_again(s, &again, p);
     }
-    let last = s.doc()?.last_transform.clone().ok_or_else(|| EngineError::Other("no previous transform".into()))?;
+    objects_again(s, p, last.ok_or_else(|| EngineError::Other("no previous transform".into()))?)
+}
+
+/// `last` on the selection, with the options it keeps; an option that `p` sets to true or false (a recorded Transform
+/// Again's) takes precedence. A Transform Each is repeated by running it again (its transform is per object, about
+/// each one's bounds).
+fn objects_again(s: &mut Session, p: &Value, last: LastTransform) -> Result<Value> {
     let legacy_guide_box = s.replaying() && p.get("guideBox").is_none_or(Value::is_null);
     let legacy_guide_lines = s.replaying() && p.get("guideLines").is_none_or(Value::is_null);
     let legacy_art_strokes = s.replaying() && p.get("symbolArtStrokes").is_none_or(Value::is_null);
@@ -1727,13 +1841,15 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
                 return crate::cmd::path::move_anchors_again(s, &q, guides);
             }
             let ids = selected_roots_to_transform(s)?;
-            apply_transform_moving_guides(s, "Transform Again", ids, m, &options, true, Placing { guides, ..Placing::default() })
+            let placing = Placing { guides, ..Placing::default() }.with_key(s, &options, &ids)?;
+            apply_transform_moving_guides(s, "Transform Again", ids, m, &options, true, placing)
         }
         LastTransform::Each(params) => {
             let params = merge(params);
             keep_whole(s, &params);
             crate::cmd::menucmds::transform_each_again(s, &params)
         }
+        LastTransform::Artboards(again) => crate::cmd::xform::artboards_again(s, &again, p),
     }
 }
 

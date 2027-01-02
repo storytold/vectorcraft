@@ -72,7 +72,7 @@ pub const LEGACY_NAMES: &[(&str, &str)] = &[("Adobe RGB (1998) compatible", WIDE
 pub const GAMUT_THRESHOLD: f32 = 2.0;
 
 /// ICC rendering intent.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Intent {
     Perceptual,
@@ -648,6 +648,16 @@ fn register_parsed_icc(p: IccProfile, working: Option<&ColorSettings>) -> Result
     Ok(info)
 }
 
+/// The SHA-256 of `bytes` as 64 lower-case hexadecimal digits.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut digits = String::with_capacity(64);
+    for b in Sha256::digest(bytes) {
+        let _ = write!(digits, "{b:02x}");
+    }
+    digits
+}
+
 /// Register a native document's carried bytes without shadowing an installed profile.
 /// Built-ins and explicitly registered names retain precedence. Carried bytes use a deterministic
 /// document identity so later OS installations cannot collide with their names.
@@ -656,7 +666,7 @@ pub fn register_document_icc(bytes: &[u8], name: &str) -> Result<(ProfileInfo, O
     if registered_or_builtin(name) {
         return profile(name).map(|info| (info, None)).ok_or_else(|| CmsError::UnknownProfile(name.into()));
     }
-    let digest = format!("{:x}", Sha256::digest(bytes));
+    let digest = sha256_hex(bytes);
     let saved = document_profile_identity(name);
     if let Some((label, recorded)) = saved
         && recorded != digest
@@ -969,6 +979,11 @@ impl Cms {
     }
     pub fn rgb_is_srgb(&self) -> bool {
         matches!(self.rgb, RgbSpace::Srgb)
+    }
+
+    /// Whether the working CMYK space uses the uncalibrated Device CMYK formula.
+    pub fn cmyk_is_device(&self) -> bool {
+        matches!(self.cmyk, CmykSpace::Device)
     }
 
     /// Whether RGB numbers in `profile` already use the ICC profile held by this context. A built-in
@@ -2229,7 +2244,7 @@ thread_local! {
 
 fn conversion_flags(cms: &Cms) -> u8 {
     let rgb = if cms.rgb_is_srgb() { RGB_IS_SRGB } else { 0 };
-    let cmyk = if matches!(cms.cmyk, CmykSpace::Device) { CMYK_IS_DEVICE } else { 0 };
+    let cmyk = if cms.cmyk_is_device() { CMYK_IS_DEVICE } else { 0 };
     rgb | cmyk
 }
 

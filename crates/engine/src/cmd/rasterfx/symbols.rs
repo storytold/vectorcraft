@@ -16,7 +16,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::live::shows_hidden_members;
-use vectorcraft_doc::{Document, Node, NodeKind, Symbol};
+use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_doc::{Document, Node, NodeKind, Symbol, symbol_overrides};
 use vectorcraft_render::effects;
 
 use super::inline::StagedGraphics;
@@ -48,9 +49,10 @@ impl StagedSymbols {
     /// Those of `d`, in which instances change parts of the symbols `overridden`.
     pub fn of(d: &Document, overridden: &BTreeSet<String>) -> Self {
         let mut shown_by: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let repainted = repainted_symbols(d);
         for s in &d.symbols {
             let mut shown = vec![];
-            shown_symbols(&s.art, (false, true), true, &mut shown);
+            drawn_symbols(&s.art, (false, true, ClipGraphics::of_symbol(repainted.contains(s.name.as_str()))), true, &mut shown);
             for symbol in shown {
                 shown_by.entry(symbol).or_default().insert(&s.name);
             }
@@ -64,7 +66,7 @@ impl StagedSymbols {
         let free = (0..=used.len()).find(|i| !used.contains(i)).unwrap_or_default();
         found.prefix = format!("{LIVE}{free}:");
         let moving = |s: &Symbol| found.moving.contains(&s.name);
-        let groups = named(&|s| moving(s) && drawn(&s.art, true) && found.keeps_groups(d, &s.art, false));
+        let groups = named(&|s| moving(s) && drawn(&s.art, true) && found.keeps_groups(d, &s.art, (false, repainted.contains(s.name.as_str()))));
         let parts = named(&|s| moving(s) && overridden.contains(&s.name) && found.keeps_parts(&s.art, true));
         found.groups = with_symbols_around(&shown_by, groups);
         found.parts = with_symbols_around(&shown_by, parts);
@@ -81,9 +83,18 @@ impl StagedSymbols {
         holds_stage(n) || self.shows_moving(n)
     }
 
-    /// Does type in `n` show a symbol inline whose art holds an image that moves?
+    /// Does type in `n` show a symbol inline whose art holds an image that moves? Type in a clipping path of
+    /// `n` that only clips draws no graphics and does not count, unless it is in live art ([`drawn_symbols`]).
     pub fn shows_moving_inline(&self, n: &Node) -> bool {
-        effects::inline_symbols(n).any(|symbol| self.moves(symbol)) || n.children().is_some_and(|ch| ch.iter().any(|c| self.shows_moving_inline(c)))
+        self.draws_moving_inline(n, false)
+    }
+
+    /// [`Self::shows_moving_inline`] of `n`, which with `in_live` is in live art.
+    fn draws_moving_inline(&self, n: &Node, in_live: bool) -> bool {
+        let in_live = in_live || vectorcraft_doc::live::is_live(n);
+        let clip = if in_live { None } else { n.unpainted_clip_index() };
+        effects::inline_symbols(n).any(|symbol| self.moves(symbol))
+            || n.children().is_some_and(|ch| ch.iter().enumerate().any(|(at, c)| clip != Some(at) && self.draws_moving_inline(c, in_live)))
     }
 
     /// Is `n`, or an object inside it, an instance of a symbol whose art holds an image that moves, or type
@@ -99,7 +110,13 @@ impl StagedSymbols {
     /// members show? One whose own fills and strokes alone draw more than its members does not count: they paint
     /// nothing for a symbol instance.
     pub fn reshapes_nested(&self, n: &Node) -> bool {
-        reshapes_art(n) && n.children().is_some_and(|ch| ch.iter().any(|c| self.shows_drawn_moving(c)))
+        self.reshapes_drawn_symbols(n, ClipGraphics::Painted)
+    }
+
+    /// [`Self::reshapes_nested`] with the inline graphics that `graphics` tells.
+    fn reshapes_drawn_symbols(&self, n: &Node, graphics: ClipGraphics) -> bool {
+        let clip = graphics.left_out(n);
+        reshapes_art(n) && n.children().is_some_and(|ch| ch.iter().enumerate().any(|(at, c)| self.shows_drawn_moving(c, graphics.member(at, clip))))
     }
 
     /// Group `n` as [`effects::drawn_container_before_raster`] makes it, with the instances of symbols whose art
@@ -147,13 +164,14 @@ impl StagedSymbols {
     }
 
     /// Does `n` draw an instance of a symbol whose art holds an image that moves, or show one inline in type?
+    /// `graphics` tells which inline graphics count.
     /// The effects of a group do not reshape the symbols in the opacity masks of its members.
-    fn shows_drawn_moving(&self, n: &Node) -> bool {
+    fn shows_drawn_moving(&self, n: &Node, graphics: ClipGraphics) -> bool {
         if self.moving.is_empty() {
             return false;
         }
         let mut shown = vec![];
-        shown_symbols(n, (false, false), false, &mut shown);
+        drawn_symbols(n, (false, false, graphics), false, &mut shown);
         shown.iter().any(|symbol| self.moves(symbol))
     }
 
@@ -167,19 +185,20 @@ impl StagedSymbols {
     /// moves in it: one whose own effects, fills or strokes change more than the place of the image, or an
     /// object with crop marks around it? Or an object that builds from the outlines of live art or reshapes it
     /// ([`Self::reshapes_own_art`]), which only the layers keep until its effects are evaluated? `in_blend`: a
-    /// blend around `n` can show its hidden members. The opacity masks in `n` count too.
-    fn keeps_groups(&self, d: &Document, n: &Node, in_blend: bool) -> bool {
+    /// blend around `n` can show its hidden members. `repainted`: an instance gives parts of the art a
+    /// paint ([`repainted_symbols`]). The opacity masks in `n` count too.
+    fn keeps_groups(&self, d: &Document, n: &Node, (in_blend, repainted): (bool, bool)) -> bool {
         (reshapes_members(n) && n.children().into_iter().flatten().any(|c| holds_shown_stage(c)))
-            || self.reshapes_shown(d, n)
-            || mask_art(n).is_some_and(|art| self.keeps_groups(d, art, false))
-            || any_drawn_member(n, in_blend, &|c, in_blend| self.keeps_groups(d, c, in_blend))
+            || self.reshapes_shown(d, n, ClipGraphics::of_symbol(in_blend || repainted))
+            || mask_art(n).is_some_and(|art| self.keeps_groups(d, art, (false, false)))
+            || any_drawn_member(n, in_blend, &|c, in_blend| self.keeps_groups(d, c, (in_blend, repainted)))
     }
 
     /// Do the own effects of `n` draw more than the finished images that move in the symbols it shows:
-    /// effects that reshape the images ([`Self::reshapes_nested`], [`Self::reshapes_own_art`]) or build from
-    /// the outlines of live art, or crop marks around them?
-    fn reshapes_shown(&self, d: &Document, n: &Node) -> bool {
-        self.reshapes_nested(n)
+    /// effects that reshape the images ([`Self::reshapes_drawn_symbols`], [`Self::reshapes_own_art`]) or build
+    /// from the outlines of live art, or crop marks around them?
+    fn reshapes_shown(&self, d: &Document, n: &Node, graphics: ClipGraphics) -> bool {
+        self.reshapes_drawn_symbols(n, graphics)
             || self.reshapes_own_art(n)
             || (effects::has_outer_crop_marks(n) && super::holds_moved_members(self, n))
             || builds_from_outlines(d, n, self)
@@ -200,7 +219,7 @@ impl StagedSymbols {
 
     /// [`Self::reshapes_member`] for `n` itself, its opacity mask included.
     fn reshapes_drawn(&self, d: &Document, n: &Node, in_blend: bool) -> bool {
-        self.reshapes_shown(d, n)
+        self.reshapes_shown(d, n, ClipGraphics::of_symbol(in_blend))
             || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.placed_apart(symbol, false))
             || effects::inline_symbols(n).any(|symbol| self.placed_apart(symbol, false))
             || mask_art(n).is_some_and(|art| self.reshapes_drawn(d, art, false))
@@ -313,22 +332,86 @@ fn with_symbols_around(shown_by: &BTreeMap<&str, BTreeSet<&str>>, names: BTreeSe
     found
 }
 
-/// Add to `found` the symbols that `n`, art of a symbol, shows, inline in type too. A blend can show its
-/// hidden members, so all objects in live art count. `in_live`: `n` is in live art. `root`: it is the whole
-/// art. `masks`: the art of opacity masks counts too.
-fn shown_symbols<'a>(n: &'a Node, (in_live, root): (bool, bool), masks: bool, found: &mut Vec<&'a str>) {
+/// The symbols of `d` with an instance that gives a part of the art a fill or stroke
+/// ([`symbol_overrides::gives_paint`]), in the art of the files placed in it too.
+fn repainted_symbols(d: &Document) -> HashSet<String> {
+    fn collect(art: &Node, names: &mut HashSet<String>) {
+        walk_with_masks(art, &mut |n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                && symbol_overrides::gives_paint(n)
+            {
+                names.insert(symbol.clone());
+            }
+        });
+    }
+
+    let mut names = HashSet::new();
+    for art in d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)).chain(d.patterns.iter().flat_map(|p| &p.art)) {
+        collect(art, &mut names);
+    }
+    let repaints = |art: &Node| {
+        let mut found = false;
+        walk_with_masks(art, &mut |n| found |= symbol_overrides::gives_paint(n));
+        found
+    };
+    // The art of a file has the names of this document once it is taken out.
+    for art in d.placed_files_where(repaints).iter().filter_map(|key| d.placed_file_art(key)) {
+        collect(&art, &mut names);
+    }
+    names
+}
+
+/// Which inline graphics of the type in an object count as drawn. Type in a clipping path without a fill or
+/// stroke only clips, and draws none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClipGraphics {
+    /// All of them: a step of a blend, or an instance with overrides, can paint type that only clips.
+    All,
+    /// Those of type that does not only clip.
+    Painted,
+    /// None: the object is in a clipping path that only clips.
+    Unpainted,
+}
+
+impl ClipGraphics {
+    /// Those of art whose type gets other paints than its own when `repainted`.
+    fn of_symbol(repainted: bool) -> Self {
+        if repainted { Self::All } else { Self::Painted }
+    }
+
+    /// The place in `n` of the clipping path whose graphics are left out.
+    fn left_out(self, n: &Node) -> Option<usize> {
+        if self == Self::Painted { n.unpainted_clip_index() } else { None }
+    }
+
+    /// Those of the member at `at` of an object, `clip` being [`Self::left_out`] of the object.
+    fn member(self, at: usize, clip: Option<usize>) -> Self {
+        if clip == Some(at) { Self::Unpainted } else { self }
+    }
+}
+
+/// Add to `found` the symbols that `n`, art of a symbol, shows, inline in type too as `graphics` tells. A
+/// blend can show its hidden members and paint type that only clips in one of its keys, so all objects in
+/// live art count. `in_live`: `n` is in live art. `root`: it is the whole art. `masks`: the art of opacity
+/// masks counts too.
+fn drawn_symbols<'a>(n: &'a Node, (in_live, root, graphics): (bool, bool, ClipGraphics), masks: bool, found: &mut Vec<&'a str>) {
     if !in_live && !drawn(n, root) {
         return;
     }
     if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
         found.push(symbol);
     }
-    found.extend(effects::inline_symbols(n));
+    if graphics != ClipGraphics::Unpainted {
+        found.extend(effects::inline_symbols(n));
+    }
     if masks && let Some(art) = mask_art(n) {
-        shown_symbols(art, (false, true), masks, found);
+        drawn_symbols(art, (false, true, ClipGraphics::Painted), masks, found);
     }
     let in_live = in_live || vectorcraft_doc::live::is_live(n);
-    n.children().into_iter().flatten().for_each(|c| shown_symbols(c, (in_live, false), masks, found));
+    let clip = if in_live { None } else { graphics.left_out(n) };
+    for (at, c) in n.children().into_iter().flatten().enumerate() {
+        drawn_symbols(c, (in_live, false, graphics.member(at, clip)), masks, found);
+    }
 }
 
 /// Is `holds` true for a member of `n` that staging looks at ([`drawn`])? The steps of a blend can show hidden

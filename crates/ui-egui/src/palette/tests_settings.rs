@@ -128,6 +128,17 @@ fn the_repeaters_resize_option_opens_its_panel_by_either_name() {
     }
 }
 
+/// The Repeater panel's flip buttons and the settings it shares with Repeat Options are found by the panel's labels.
+#[test]
+fn the_repeaters_settings_are_found_by_the_panels_labels() {
+    let built = built_for(&listing());
+    for name in ["Flip", "Rotation", "Minimum Scale", "Maximum Scale", "Tone Rotation"] {
+        let id = format!("panel:repeater#{name}");
+        assert_eq!(label(&built, &id), format!("{name}, in Repeater"));
+        assert!(ranked(&built, &format!("{name} repeater")).contains(&id), "{name}");
+    }
+}
+
 /// A preference whose control is on a panel or in a dialog is found by its own name, which opens that panel or dialog
 /// and not Preferences.
 #[test]
@@ -576,6 +587,16 @@ fn a_row_shown_only_for_some_values_is_listed() {
     let built = built_for(&listing());
     let id = format!("effect:{}#Cyan Angle", vectorcraft_effects::addons::halftone::HALFTONE);
     assert!(built.by_id.contains_key(&id));
+}
+
+/// Guide Grid shows these rows only for some ways to make columns, rows and gutters.
+#[test]
+fn guide_grid_lists_the_rows_it_shows_only_for_some_choices() {
+    let built = built_for(&listing());
+    let rows = ["Columns", "Column Width", "Align Columns", "Rows", "Row Height", "Align Rows", "Units Across and Down", "Units per Gutter"];
+    for row in rows {
+        assert_eq!(label(&built, &format!("guide.grid#{row}")), format!("{row}, in Guide Grid"));
+    }
 }
 
 /// Free Distort's one row has the dialog's own name, so the effect's result stands for it.

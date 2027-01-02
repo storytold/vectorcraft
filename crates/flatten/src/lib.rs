@@ -78,8 +78,10 @@ pub mod expand;
 mod fades;
 pub mod families;
 mod files;
+pub mod gradient_inks;
 pub mod inks;
 pub mod intertwine;
+mod kept_regions;
 pub mod loops;
 pub mod names;
 mod options;
@@ -114,6 +116,7 @@ pub use apply::{
 };
 pub use clear_art::{draws_nothing, without_clear_art};
 pub use files::{live_instance_warning, unread_warning};
+pub use kept_regions::RegionRoom;
 pub use options::{FlattenOptions, OverWhite, can_hold_group_effects};
 pub use presets::{FlattenerPreset, PRESET_EXTS, PRESET_FORMAT};
 pub use replaced::FlattenedArt;
@@ -151,6 +154,7 @@ pub mod testing {
     pub use super::compose::with_source_preparations;
     pub use super::families::PASSES;
     pub use super::files::{Files, Holds, places_files};
+    pub use super::kept_regions::regions_made;
     pub use super::placed::live_art::with_placed_art;
     pub use super::repeats::finish_copies;
     pub use super::spots::repainted::with_copied_objects;

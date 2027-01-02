@@ -16,6 +16,32 @@ use super::{
     count_left_out_instance, made, one_deeper, only_clips, placed_fits, placed_have_room, with_clipping_path,
 };
 
+thread_local! {
+    static KEEP_INLINE_GRAPHICS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Keep the symbols named by inline graphics when the caller only keeps the baked layers.
+pub(super) fn without_baking_inline_graphics<T>(bake: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            KEEP_INLINE_GRAPHICS.set(self.0);
+        }
+    }
+    let _restore = Restore(KEEP_INLINE_GRAPHICS.replace(true));
+    bake()
+}
+
+/// Whether the symbols named by inline graphics are kept ([`without_baking_inline_graphics`]).
+pub(super) fn keeps_inline_graphics() -> bool {
+    KEEP_INLINE_GRAPHICS.get()
+}
+
+/// Sets [`keeps_inline_graphics`] on this thread.
+pub(super) fn set_keeps_inline_graphics(on: bool) {
+    KEEP_INLINE_GRAPHICS.set(on);
+}
+
 /// The symbols made for inline graphics so far.
 pub(super) type Baked = HashMap<GraphicKey, Graphic>;
 
@@ -101,9 +127,13 @@ pub fn reserved_symbol_names(d: &Document) -> HashSet<String> {
 /// Type `n` with the inline graphics that show one of [`Placing::symbols`] showing symbols of their own,
 /// whose art is baked as the type places it. `None` for other objects, and when every graphic stays as it
 /// is: in a clipping path that only clips, as graphics add nothing to the region, in an object that the export
-/// leaves out, and where the art does not fit in the limits on the art of symbol instances. Type that also
-/// paints as a clipping path draws its graphics with that paint, as ordinary art.
+/// leaves out, where the art does not fit in the limits on the art of symbol instances, and when the
+/// caller keeps the graphics as they are. Type that also paints as a clipping path draws its graphics
+/// with that paint, as ordinary art.
 pub(super) fn bake_inline_graphics(d: &mut Document, n: &Node) -> Option<Node> {
+    if KEEP_INLINE_GRAPHICS.get() {
+        return None;
+    }
     let placing = PLACING.with(|p| p.borrow().clone())?;
     if only_clips() || UNWRITTEN.get() || !inline_symbols(n).any(|symbol| placing.symbols.contains(symbol)) {
         return None;

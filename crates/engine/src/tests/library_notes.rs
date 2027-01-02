@@ -14,10 +14,15 @@ fn notes_of_what_was_left_out_come_first() {
     let mut loaded = load("Kit.svg", plain).unwrap();
     let damaged = "the file was read up to an error (undefined): what follows it was left out";
     let left_out = vectorcraft_pdf::OFF_ARTBOARD_NOTE;
-    let given = ["a font", damaged, "a color profile", left_out];
-    loaded.warnings = given.map(String::from).to_vec();
-    loaded.format = crate::cmd::fileio::format("eps").unwrap();
-    assert_eq!(loaded.take_library_notes(), [damaged, left_out, "a font", "a color profile"]);
+    let preview = "this file's PostScript couldn't be read (undefined): its preview is shown";
+    let unread = "this file's editing data can't be read: it opened as plain artwork";
+    let stale = "this file was changed in another app after it was saved with its editing data: it opened as plain artwork";
+    let given = ["a font", damaged, "a color profile", left_out, preview, unread, stale];
+    for format in ["eps", "ai", "ait"] {
+        loaded.warnings = given.map(String::from).to_vec();
+        loaded.format = crate::cmd::fileio::format(format).unwrap();
+        assert_eq!(loaded.take_library_notes(), [damaged, left_out, preview, unread, stale, "a font", "a color profile"], "{format}");
+    }
 }
 
 /// The note of a linked image that is past the limit.

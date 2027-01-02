@@ -138,7 +138,7 @@ fn selection_hint(minimum: usize) -> &'static str {
 }
 
 /// A Shape Mode button activated: Alt makes a compound shape of the selection in `mode`; with
-/// members of compound shapes selected they take `mode`, and nothing runs when they all have it
+/// members of compound shapes selected they take `mode`, and an explanatory status appears when they all have it
 /// already; otherwise operation `op` runs. With the Compound Shapes add-on's setting on, a click on
 /// the selection (not on members) makes the compound shape and Alt gives the permanent result.
 /// Every Shape Mode button goes through here: this panel's, the Properties panel's and the
@@ -149,6 +149,8 @@ pub(crate) fn shape_mode(app: &mut VectorcraftApp, op: &str, mode: ShapeMode, me
             crate::menus::invoke(app, "object.compoundShape.make", json!({"mode": mode.name()}));
         } else if !vectorcraft_engine::cmd::selected_member_modes(&app.session).iter().all(|m| *m == mode) {
             crate::menus::invoke(app, "object.compoundShape.setMode", json!({"mode": mode.name()}));
+        } else {
+            app.status("Members already use this mode. For a permanent result, select their containing compound shapes and choose Expand Compound Shape in the Pathfinder panel.");
         }
     } else if alt != app.ui.shape_modes_compound {
         if super::selection_len(app) >= 2 {

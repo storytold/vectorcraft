@@ -6,7 +6,8 @@ use craft_geom::{Point, Rect};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind};
 
-use crate::import_pict;
+use super::pict_export::polys;
+use crate::{Kind, export, import_pict};
 
 /// Big-endian words.
 fn be(v: &[i16]) -> Vec<u8> {
@@ -439,6 +440,29 @@ fn an_inverted_shape_is_a_white_difference_over_white_paper() {
     assert_eq!(blends(&p.document), [(WHITE, BlendMode::Normal), red, (WHITE, BlendMode::Difference), red]);
     let v = paths(&p.document);
     assert_eq!(v[0].geometric_bounds(), v[2].geometric_bounds(), "the paper is as large as the shape");
+}
+
+/// A picture with an inverted shape, opened and exported: the new picture inverts the shape too.
+#[test]
+fn an_inverted_shape_of_an_opened_picture_is_exported_inverted() {
+    let ops = [fg(0xFFFF, 0, 0), (0x31, rect(0, 0, 20, 20)), (0x33, rect(10, 10, 30, 30)), (0x31, rect(40, 40, 50, 50))];
+    let opened = import_pict(&v2([0, 0, 50, 50], &ops)).unwrap().document;
+    let out = export(&opened, opened.artboards[0].rect, Kind::Pict).unwrap();
+    assert!(out.warnings.is_empty() && !out.changes_look, "{:?}", out.warnings);
+    // The paper and the first red square are painted, the shape is inverted, and the second square is
+    // painted. The box of a polygon follows its size, in 16 units a point.
+    let drawn = polys(&out.bytes);
+    assert_eq!(drawn.iter().map(|(opcode, _)| *opcode).collect::<Vec<_>>(), [0x0071, 0x0071, 0x0073, 0x0071]);
+    assert_eq!(drawn[2].1[2..10], rect(160, 160, 480, 480));
+    let inverted = |d: &Document| {
+        let found = paths(d).into_iter().filter(|n| n.blend == BlendMode::Difference);
+        found.filter_map(|n| n.geometric_bounds()).collect::<Vec<_>>()
+    };
+    let again = import_pict(&out.bytes).unwrap();
+    assert!(again.warnings.is_empty(), "{:?}", again.warnings);
+    let (before, after) = (inverted(&opened), inverted(&again.document));
+    assert_eq!((before.len(), after.len()), (1, 1));
+    assert!(near(before[0], after[0], 0.01), "{before:?} {after:?}");
 }
 
 #[test]

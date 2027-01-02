@@ -17,7 +17,7 @@ pub struct LivePreview {
     shown: bool,
     /// The baseline revision the last preview ran on. An edit to it or a change to the owner's selection snapshot
     /// reruns the preview, including one that failed. Save dates leave the baseline revision alone.
-    baseline_revision: u64,
+    baseline_revision: Option<u64>,
     owner: Option<Owner>,
 }
 
@@ -92,7 +92,7 @@ impl LivePreview {
         self.shown = answer.is_ok();
         self.owner = app.session().active().and_then(|state| {
             let interaction = state.interaction.as_ref()?;
-            self.baseline_revision = interaction.revision;
+            self.baseline_revision = Some(interaction.revision);
             Some(Owner {
                 document: (state.uid, state.reverts),
                 selection: Arc::downgrade(&interaction.selection),
@@ -120,7 +120,7 @@ impl LivePreview {
         // A command from outside the dialog took a shown preview off its interaction: it runs again.
         let taken_off = app.session().active().and_then(|state| state.interaction.as_ref()).is_some_and(|it| {
             (self.shown && it.preview.is_none())
-                || self.baseline_revision != it.revision
+                || self.baseline_revision != Some(it.revision)
                 || self.owner.as_ref().is_some_and(|owner| owner.selection.as_ptr() != Arc::as_ptr(&it.selection))
         });
         if self.ran_last(cmd, params) && !taken_off {
@@ -143,6 +143,11 @@ impl LivePreview {
     /// Did this preview last run `cmd` with `params`?
     fn ran_last(&self, cmd: &str, params: &Value) -> bool {
         self.previewed.as_ref().is_some_and(|(c, p)| c == cmd && p == params)
+    }
+
+    /// Reruns the preview on its next pass while keeping ownership of the interaction.
+    pub(crate) fn invalidate(&mut self) {
+        self.baseline_revision = None;
     }
 
     /// After [`LivePreview::due`] found nothing to run: whether that is because `cmd` refused `params` the last time it

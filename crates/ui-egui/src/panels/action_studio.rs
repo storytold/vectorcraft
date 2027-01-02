@@ -562,7 +562,7 @@ fn row_control(label: &str, row: &str) -> String {
 fn open_color_editor(app: &mut VectorcraftApp, id: u64) {
     let color = app.session.active().and_then(|st| st.action_studio.find_entry(id).and_then(|e| color_value_of(&e.command, &e.params, &st.doc)));
     let Some(c) = color else {
-        app.status(tl!("The entry has no single color to edit"));
+        app.status("The entry has no single color to edit");
         return;
     };
     if let Err(e) = crate::dialogs::color_picker::open_for_action_studio(app, id, c) {
@@ -1050,7 +1050,7 @@ fn show_panel(app: &mut VectorcraftApp, ui: &mut Ui) {
             Act::Save(id) => save_as_action(app, id),
             Act::CopyColor(hex) => {
                 ui.ctx().copy_text(hex.clone());
-                app.status(crate::i18n::fmt(tl!("Copied {code}"), &[("code", &hex)]));
+                app.status(crate::i18n::fmt("Copied {code}", &[("code", &hex)]));
             }
             Act::ColorEdit(id) => open_color_editor(app, id),
             Act::EffectSettings(id) => {
@@ -1397,7 +1397,7 @@ fn delete_selected(app: &mut VectorcraftApp, ids: &[u64]) {
         }
     }
     if kept {
-        app.status(tl!("Locked items stay in the list"));
+        app.status("Locked items stay in the list");
     }
 }
 
@@ -1448,7 +1448,7 @@ fn group_or_ungroup(app: &mut VectorcraftApp, selected: &[u64], selection: &mut 
         return;
     }
     if entries.len() < 2 {
-        app.status(tl!("Select two or more entries to group"));
+        app.status("Select two or more entries to group");
         return;
     }
     let out = match app.run("actionStudio.group", json!({ "id": entries[1], "target": entries[0] })) {
@@ -1459,7 +1459,7 @@ fn group_or_ungroup(app: &mut VectorcraftApp, selected: &[u64], selection: &mut 
         }
     };
     let Some(group) = out["group"].as_u64() else {
-        app.status(tl!("Locked entries stay out of groups"));
+        app.status("Locked entries stay out of groups");
         return;
     };
     for (offset, id) in entries[2..].iter().enumerate() {
@@ -1485,7 +1485,7 @@ fn ungroup_groups(app: &mut VectorcraftApp, groups: &[u64]) {
             continue;
         };
         if locked {
-            app.status(tl!("Locked groups stay grouped"));
+            app.status("Locked groups stay grouped");
             continue;
         }
         for child_id in children {
@@ -1612,7 +1612,7 @@ fn save_as_action(app: &mut VectorcraftApp, id: u64) {
     let name = out["name"].as_str().unwrap_or("Action Studio").to_string();
     let steps: Vec<Value> = out["steps"].as_array().cloned().unwrap_or_default();
     if steps.is_empty() {
-        return app.status(tl!("Nothing to save: the entry has no steps.").to_string());
+        return app.status("Nothing to save: the entry has no steps.");
     }
     let name = app.ui.actions.unique_name(&name);
     let batch = craft::automation::actions::ActionStep::new("command.batch", json!({ "label": name, "commands": steps }));
@@ -2815,6 +2815,17 @@ mod tests {
         assert_eq!(previewed["color"], "#0000ff", "the preview draws an edited color");
         let updated = confirm_with(&mut app, dialog, entry, "color", json!([0.0, 1.0, 0.0]));
         assert_eq!(updated["color"], "#00ff00", "an edited color replaces the recorded one");
+    }
+
+    /// The command reads inks above 1 as percent, and the Color row shows the color that it draws the dots in.
+    #[test]
+    fn vector_halftone_settings_show_the_color_that_the_command_draws() {
+        use craft::ui::patterns::form_dialogs::HostedParamDialog;
+
+        let (mut app, entry) = recorded_halftone(json!({ "frequency": 15.0, "color": { "model": "cmyk", "c": 50, "m": 0, "y": 0, "k": 0 } }));
+        let dialog = open_halftone(&mut app, entry);
+        let shown = app.dialogs().unwrap().with(|h| h.get_by_id::<HostedParamDialog>(dialog).unwrap().fields().color("color"));
+        assert_eq!(shown, Some(crate::dialogs::row_color::shown(&Color::cmyk(0.5, 0.0, 0.0, 0.0))));
     }
 
     #[test]

@@ -29,6 +29,24 @@ mod rotatectrl;
 mod shapewidgets;
 mod svg;
 
+/// Runs `name`, its full path in the crate, in a child process so the test can change process-wide
+/// settings. Returns true in the child and checks the child's result in the parent.
+fn in_own_process(name: &str) -> bool {
+    const CHILD: &str = "VECTORCRAFT_TEST_OWN_PROCESS";
+    if std::env::var_os(CHILD).is_some_and(|v| v == name) {
+        return true;
+    }
+    let output =
+        std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"]).env(CHILD, name).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+        "{name} failed in its own process:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    false
+}
+
 fn server() -> Server {
     Server::new(Box::new(Headless::with_document()))
 }
@@ -2178,6 +2196,27 @@ fn headless_methods_refuse_params_of_the_wrong_type() {
     assert_ne!(h.call("document.json", json!({})).unwrap(), before, "null mods keep the packet's");
 }
 
+/// A picture is not written over a read-only file, as an export is not.
+#[test]
+fn headless_render_and_screenshot_leave_a_read_only_file_unchanged() {
+    let mut h = Headless::new();
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 40, "height": 40}})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("headless-render-readonly");
+    let path = dir.join("render.png");
+    std::fs::write(&path, b"old").unwrap();
+    let original = std::fs::metadata(&path).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    for method in ["ui.render", "ui.screenshot"] {
+        std::fs::set_permissions(&path, readonly.clone()).unwrap();
+        let result = h.call(method, json!({"path": path.to_str().unwrap()}));
+        std::fs::set_permissions(&path, original.clone()).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.starts_with(vectorcraft_engine::READ_ONLY_LOCATION), "{method}: {error}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old", "{method}");
+    }
+}
+
 /// Place a red PNG and cut its pixel data short after the first `IDAT` chunk's type, as a document
 /// saved with a damaged image holds it: the renderer can't decode it, so it draws nothing.
 fn place_undecodable_png(session: &mut vectorcraft_engine::Session) {
@@ -2279,6 +2318,9 @@ fn headless_render_draws_artboard_colors_and_leaves_out_the_editing_layer() {
 /// sets it, whatever the canvas shows (`blackOnScreen`): every pixel is a PNG export's.
 #[test]
 fn headless_render_draws_pure_cmyk_black_as_the_black_output_preference_sets_it() {
+    if !in_own_process("tests::headless_render_draws_pure_cmyk_black_as_the_black_output_preference_sets_it") {
+        return;
+    }
     let mut h = Headless::new();
     for (command, params) in [
         ("file.new", json!({"width": 20, "height": 20, "colorMode": "cmyk"})),
@@ -3014,6 +3056,38 @@ fn modified_plane_keys_keep_their_commands() {
     assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["handledBy"], "tool", "{r}");
     let r = call(&mut s, 4, "press_key", json!({"key": "3", "mods": {"cmd": true}}));
     assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["command"], "object.hide", "{r}");
+}
+
+/// B while a Rotate drag runs switches it to the bounding box, with Alt held for a copy too: the release leaves the art
+/// where it was and makes no copy.
+#[test]
+fn b_turns_only_the_bounding_box_of_a_rotate_drag() {
+    for alt in [false, true] {
+        let mut s = server();
+        let r = call(&mut s, 1, "draw_shape", json!({"shape": "rectangle", "x": 100, "y": 100, "width": 80, "height": 40}));
+        assert_eq!(r["isError"], false, "{r}");
+        let bounds = |s: &mut Server| {
+            let doc: Value = serde_json::from_str(&text_of(&call(s, 9, "inspect_document", json!({})))).unwrap();
+            doc["layers"][0]["children"].as_array().unwrap().iter().map(|child| child["bounds"].clone()).collect::<Vec<_>>()
+        };
+        let before = bounds(&mut s);
+        assert_eq!((before.len(), before[0].is_null()), (1, false));
+        let mods = json!({"alt": alt});
+        let drag = json!([{"kind": "down", "x": 180, "y": 120, "mods": mods.clone()}, {"kind": "drag", "x": 150, "y": 190, "mods": mods.clone()}]);
+        let r = call(&mut s, 2, "pointer_gesture", json!({"tool": "rotate", "events": drag}));
+        assert_eq!(r["isError"], false, "{r}");
+        assert_ne!(bounds(&mut s), before);
+        let r = call(&mut s, 3, "press_key", json!({"key": "b", "mods": mods.clone()}));
+        assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["handledBy"], "tool", "{r}");
+        let r = call(&mut s, 4, "pointer_gesture", json!({"events": [{"kind": "up", "x": 150, "y": 190, "mods": mods}]}));
+        assert_eq!(r["isError"], false, "{r}");
+        assert_eq!(bounds(&mut s), before, "alt {alt}");
+        let doc: Value = serde_json::from_str(&text_of(&call(&mut s, 10, "inspect_document", json!({})))).unwrap();
+        assert!(doc["layers"][0]["children"][0]["rotation"].as_f64().is_some_and(|angle| angle != 0.0), "alt {alt}: {doc}");
+        // With no drag, B chooses the Paintbrush.
+        let r = call(&mut s, 5, "press_key", json!({"key": "b"}));
+        assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["tool"], "paintbrush", "{r}");
+    }
 }
 
 /// A click on one of two selected objects makes it the key object: `pointer_gesture` replies

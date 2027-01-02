@@ -2,13 +2,13 @@
 //! placement an edit of a key keeps.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Vec2};
 
 use super::{PlacedBlend, placed_chain, placed_key_transform, placed_keys};
-use crate::{Document, Node, NodeId, NodeKind};
+use crate::{Document, IdMap, IdSet, Node, NodeId, NodeKind, Selection};
 
 /// Whether `n` is a blend that can draw its keys away from where they are stored: one with a stored
 /// spine, or with Align to Path.
@@ -33,6 +33,43 @@ pub(super) fn lineage_at<'a>(doc: &'a Document, path: &[usize]) -> Option<Vec<&'
     Some(nodes)
 }
 
+/// Whether blends that can draw their keys away from where they are stored hold the objects of one
+/// document. Each container's answer is worked out once, for all the objects in it.
+struct Placing<'a> {
+    doc: &'a Document,
+    known: IdMap<bool>,
+}
+
+impl<'a> Placing<'a> {
+    fn new(doc: &'a Document) -> Self {
+        Self { doc, known: IdMap::default() }
+    }
+    /// Whether such a blend holds object `id`, at any depth. False for an id the document does not hold.
+    fn holds(&mut self, id: NodeId) -> bool {
+        let doc = self.doc;
+        doc.parent_of(id).is_some_and(|up| {
+            *self.known.entry(up).or_insert_with(|| {
+                #[cfg(test)]
+                PLACING_READS.with(|c| c.set(c.get() + 1));
+                lineage(doc, up).is_some_and(|nodes| nodes.iter().any(|n| places_keys(n)))
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many containers [`Placing`] worked an answer out for on this thread.
+    pub(crate) static PLACING_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The objects of `ids`, in their order, that a blend which can draw its keys away from where they are stored
+/// holds at any depth. No blend moves the objects left out.
+pub fn held_by_placing_blends(doc: &Document, ids: impl IntoIterator<Item = NodeId>) -> Vec<NodeId> {
+    let mut placing = Placing::new(doc);
+    ids.into_iter().filter(|id| placing.holds(*id)).collect()
+}
+
 /// `n` with the keys of every blend in it, itself included, where the blends draw them: `None` when
 /// no key moves. A blend's generated steps and an envelope's contents are not part of it. `n` itself
 /// is taken to stand where it is drawn ([`drawn_object`] places it by the blends that hold it).
@@ -47,6 +84,13 @@ pub fn placed_within(n: &Node) -> Option<Node> {
         return own.map(|placed| (*placed).clone());
     }
     let mut out = here.clone();
+    // Steps are made from the keys as stored, also when the blend moves none of its own keys.
+    if let NodeKind::Blend { children, spec } = &mut out.kind
+        && spec.turns_steps()
+        && spec.stored_keys.is_empty()
+    {
+        spec.stored_keys.clone_from(children);
+    }
     let children = out.children_mut()?;
     for (i, c) in moved {
         if let Some(slot) = children.get_mut(i) {
@@ -70,7 +114,18 @@ pub fn drawn_object(doc: &Document, id: NodeId) -> Option<Cow<'_, Node>> {
 /// with its [`super::drawn_transform`]. Looks all of `ids` up in at most one walk of the tree, also
 /// those that `doc` does not hold.
 pub fn drawn_transforms(doc: &Document, ids: impl IntoIterator<Item = NodeId>) -> Vec<(NodeId, Affine)> {
-    let paths = doc.index_paths(ids);
+    let mut paths = doc.index_paths(ids);
+    // No blend moves the objects of a container that no such blend is or holds: read each container once.
+    let mut known: HashMap<Vec<usize>, bool> = HashMap::new();
+    paths.retain(|_, path| {
+        let Some((_, up)) = path.split_last() else { return false };
+        if let Some(places) = known.get(up) {
+            return *places;
+        }
+        let places = lineage_at(doc, up).is_some_and(|nodes| nodes.iter().any(|n| places_keys(n)));
+        known.insert(up.to_vec(), places);
+        places
+    });
     let moved = |(id, path): (NodeId, Vec<usize>)| Some((id, super::lineage_transform(&lineage_at(doc, &path)?)));
     paths.into_iter().filter_map(moved).filter(|(_, m)| *m != Affine::IDENTITY).collect()
 }
@@ -88,7 +143,7 @@ pub fn drawn_as_stored(doc: &Document, id: NodeId) -> bool {
 /// stored ([`placed_within`] places them). The result is for measuring: the blends in it would turn
 /// a placed key again.
 pub fn drawn_document(doc: &Document, ids: impl IntoIterator<Item = NodeId>) -> Cow<'_, Document> {
-    let ids: HashSet<NodeId> = ids.into_iter().collect();
+    let ids: IdSet = ids.into_iter().collect();
     let mut moved = drawn_transforms(doc, ids.iter().copied());
     moved.retain(|(id, _)| doc.ancestry(*id).is_some_and(|up| !up.iter().any(|a| a != id && ids.contains(a))));
     if moved.is_empty() {
@@ -110,13 +165,26 @@ pub fn outermost(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     if ids.len() < 2 {
         return ids.to_vec();
     }
-    let listed: HashSet<NodeId> = ids.iter().copied().collect();
+    let listed: IdSet = ids.iter().copied().collect();
     let paths = doc.index_paths(ids.iter().copied());
     let inside_another = |id: &NodeId| {
         let ancestors = paths.get(id).and_then(|path| doc.ancestry_at(path)).unwrap_or_default();
         ancestors.iter().take_while(|ancestor| *ancestor != id).any(|ancestor| listed.contains(ancestor))
     };
     ids.iter().copied().filter(|id| !inside_another(id)).collect()
+}
+
+/// The key object that Transform Each measures a drag of `selection` by, when each selected object can
+/// transform about a center of its own: two or more whole objects are selected, with no anchors and no
+/// ruler guides, and the key object is one of them and not inside another. A key object without bounds,
+/// such as an empty group, has no box to drag and counts as no key object.
+pub fn transform_each_key(doc: &Document, selection: &Selection) -> Option<NodeId> {
+    let key = selection.key?;
+    if !selection.anchors.is_empty() || !selection.guides.is_empty() || selection.objects.len() < 2 {
+        return None;
+    }
+    let roots = outermost(doc, &selection.objects);
+    (roots.len() > 1 && roots.contains(&key) && doc.oriented_bounds(&[key], false).is_some()).then_some(key)
 }
 
 /// A blend's key as the blend drew it before an edit of what the key holds.
@@ -141,13 +209,14 @@ pub struct HeldKeys(Vec<HeldKey>);
 impl HeldKeys {
     /// The turned keys of `doc` that hold the objects `ids`, or are them.
     pub fn of(doc: &Document, ids: impl IntoIterator<Item = NodeId>) -> Self {
-        let mut seen = HashSet::new();
+        let mut seen = IdSet::default();
         let mut keys = vec![];
+        let mut placing = Placing::new(doc);
         for id in ids {
-            let Some(nodes) = lineage(doc, id) else { continue };
-            if !nodes.split_last().is_some_and(|(_, holders)| holders.iter().any(|n| places_keys(n))) {
+            if !placing.holds(id) {
                 continue;
             }
+            let Some(nodes) = lineage(doc, id) else { continue };
             let mut outer = Affine::IDENTITY;
             for (at, pair) in placed_chain(&nodes).windows(2).enumerate() {
                 let [(blend, placement), (key, _)] = pair else { continue };

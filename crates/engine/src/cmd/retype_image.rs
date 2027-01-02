@@ -548,15 +548,15 @@ fn first_margin(source: &tr::Raster, seen: Rect, around: Rect, paints_light: boo
 /// them, in the place of what `alone`, the trace of `seen` alone, has of them. A trace that takes the other tone
 /// as the first ink gives none. First ink that goes on past `margin` goes on past `alone` too, which asks for a wider
 /// round. `false` when `alone` keeps a shape that touches a side of `seen` inside the `image`, where it may be cut off,
-/// and when `margin`, or `alone` without it, shows that a letter in the other ink may lie across such a side. `alone`
-/// has no such letter: cut off there, it is no part inside the first ink but a notch in it.
+/// and when a letter in the other ink may lie across such a side. `margin` tells that ([`inks::Groups::take_across`]), or
+/// `alone` without it. `alone` has no such letter: cut off there, it is no part inside the first ink but a notch in it.
 fn completed(alone: &mut Traced, margin: Option<Traced>, seen: Rect, image: Rect) -> Result<bool> {
     let (letters, others, goes_on) = alone;
     others.alone = true;
     let whole: Vec<BezPath> = match margin {
         Some((read, other, past)) if other.light == others.light => {
             *goes_on |= past;
-            others.across = other.across;
+            others.take_across(&other);
             read.into_iter().filter(|path| path.bounding_box().overlaps(seen)).collect()
         }
         _ => vec![],
@@ -753,7 +753,7 @@ pub(super) fn letters_around(source: &tr::Raster, seen: Rect, around: Rect, max:
             None => inks::letters(&raster, dark, &parts, lies)?,
         };
         // A part all around `seen` is not read, so it does not show by itself that the crop cuts a letter on it.
-        read.across |= (around == seen || read.goes_on) && parts.iter().any(|p| lies(p.bounding_box()).all_around);
+        read.across |= (around == seen || read.cut_letter) && parts.iter().any(|p| lies(p.bounding_box()).all_around);
         read
     } else {
         inks::Groups::default()
