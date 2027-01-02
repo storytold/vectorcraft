@@ -17247,7 +17247,10 @@ art of the blends, repeats, symbol instances and effects in it.
 When a compound shape, or a group around it, is selected, `object.path.outlineStroke`, `object.expand` and
 `object.flattenTransparency` leave the strokes of its members: the compound shape does not draw them, and outlines would
 change its area. A member selected on its own is outlined by `object.path.outlineStroke` and `object.expand`, for example
-a line that has to add an area to the shape.
+a line that has to add an area to the shape. The strokes of the members do not stay when these two commands outline a stroke of
+the compound shape's own, one that is visible and has paint and a width above 0. The path of the shape's area and the outline
+of that stroke then take the place of the shape and its members. When the shape also has a visible geometry or Pathfinder
+effect, the art that the canvas draws for it takes their place, with the strokes in that art outlined.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.expandAppearance","params":{"ids":[12]}}}
@@ -17335,7 +17338,9 @@ when the swatch is renamed, when the art is pasted beside the same ink, and when
 When the swatch takes another color, or the stop another ink on pasting or another tint through
 `edit.colors.adjustBalance`, the stop shows the color of its new mix. So it does when the swatch is renamed to or from
 `Cyan`, `Magenta`, `Yellow` or `Black`, because the ink then prints on another plate. When
-its swatch is no longer a spot color, the stop loses its process plates and shows a tint of the swatch.
+its swatch becomes a global process color, the stop loses its process plates and shows a tint of the swatch. When the swatch
+is no longer global either, or `swatch.edit` with `anyKind: true` replaces its paint with one of another kind, the stop loses
+its process plates and its link to the swatch, and keeps the color it shows.
 A spot stop separates on its plate. A linear or radial gradient whose stops are all tints of one spot ink (or
 paper white, 0 %) exports to PDF as a Separation shading, and one that mixes spot inks with each other or with other
 colors exports as a DeviceN shading of the spot and process inks. A spot swatch named exactly `Cyan`, `Magenta`,
@@ -17427,7 +17432,9 @@ EPS export and print output do not flatten it. Exports to PDF 1.3, PDF/X-1a and 
 Group is on for the page and Opacity & Mask Define Knockout Shape is off for the layer.
 An object, group or sublayer at 0% opacity is not counted either, and does not make the art
 below it count, unless `object.flattenTransparency` counts it as transparency. The report on the whole document measures
-the group around it without it, and exports that flatten transparency leave it out. Paths made into guides are not counted.
+the group around it without it, and exports that flatten transparency leave it out. A report on `ids` counts a named object
+at 0% opacity in `allAffected` when `strokesToOutlines` outlines its strokes or `textToOutlines` outlines its type. Paths made
+into guides are not counted.
 A layer whose art paints nothing is not counted, with transparency of its own or without: the objects in it are. The report takes a layer in
 `ids` as `object.flattenTransparency` does. A report on `ids` can include the art of template
 layers. The command returns `counts` of transparent objects, all affected objects, patterns, outlined strokes and type, rasterized
@@ -17692,7 +17699,9 @@ and those of the object shape the outline of the clip group, the gradient fits t
 box, as the canvas paints the fill; the expanded art does not keep them. Copies that a Transform effect of the object
 makes and that the canvas paints one by one, such as copies with a gradient, a shadow or an opacity below 100, become
 separate objects, each with its own expanded fill. Gradient fills expand first and pattern fills after
-them. In each of these two steps, the expanded fills of all the copies of one path can hold 4,000,000 objects together.
+them. In each of these two steps, the art that replaces one path can hold 4,000,000 objects. The expanded fills of all its
+copies count together with the fills and strokes that stay and with the objects of opacity masks, and an expanded image
+counts once for each place where it is drawn.
 Copies that the first step made into separate objects count one by one in the second. The fills that a step would take
 past the limit stay, with the warning for effects that could not be applied in full. With `fill: false` gradient and pattern fills stay live.
 `object.expand.info` answers which options have something to expand in the selection
@@ -17714,7 +17723,8 @@ only their art or that group holds it, which Fill and Stroke reach only with `ob
 expands only with `stroke` on, since that makes the shape a path; the objects, type, fills and strokes that `object.expand`
 leaves to keep the faces of a 3D effect around the selection do not count, nor do the symbol instances, placed documents,
 blends, Repeats, Intertwine groups, envelopes, type and strokes that it leaves because a fill or stroke of a group around
-them stays), and
+them stays; the count of objects that the paths of such a fill or stroke would make is not checked, so what stays only because
+they would be more than a command can make still counts), and
 `object.mesh.create` on a gradient-filled object colours the mesh points as the gradient paints them, with the colors Object › Expand gives them.
 `object.expand`, `effect.expandAppearance`, `type.createOutlines` and `object.path.outlineStroke` turn a dimension whose
 art they change into a plain group of that art, in the same undo step. `object.expand`, `effect.expandAppearance` and
@@ -17895,7 +17905,9 @@ document keeps 100 such files besides the first. With more, every other file tha
 For these three commands and `file.saveAsTemplate`, `acknowledgeLoss` can also be a list of up to 2,000 paths, which accepts the
 loss of those files alone, for a save that writes a file per artboard. When such a save would replace a file the document was
 read from beside the saved path, the desktop app asks (`{"pending": "replaceFiles"}`) and says what replacing it loses; OK
-accepts that loss, and Cancel writes nothing. Give the real path of each refused file, absolute and
+accepts that loss, and Cancel writes nothing. When another program makes an artboard's file lead to such a file while the save
+is writing, the question comes after some files are written and says so. Cancel then keeps those files and skips only the
+remaining ones. Give the real path of each refused file, absolute and
 without links or `..` (on Windows in its extended form, such as `\\?\C:\art.svg`). The refusal can name the file by another
 path. The real path of another hard link to the file counts too, and any other spelling does not.
 Any other `acknowledgeLoss` is an error, also for a new file: a value of another type, a longer list, or a list with a
@@ -18114,8 +18126,8 @@ compound path and its open member count as the same path), while both skip the c
 A compound path named with other IDs must have exactly one open member path, and with two IDs, `subpaths` requires
 the IDs of the paths themselves.
 Join and Average & Join (`path.averageJoin`) keep the first of the open paths they join, with its ID and appearance. When one of the others is
-the clipping path of a group or a layer, or is in a compound path or group that is one, they keep that one instead, and the
-group or layer goes on clipping. When one clipping path is inside another, they keep the path in the inner one. Joining
+the clipping path of a group or a layer, or is in a compound path or group that is one, and the first path is not in that
+clipping path too, they keep that one instead, and the group or layer goes on clipping. When one clipping path is inside another, they keep the path in the inner one. Joining
 paths of different clipping paths, neither inside the other, is refused with
 `the paths to join are in different clipping paths`.
 A joined path of three or more anchors whose own two ends lie on one another (less than 0.000001 pt apart) is closed in the
@@ -18195,7 +18207,7 @@ Outline view, the repeat also moves points that a clipping mask hides in the oth
 `splits: [[subpath, segment, x, y], ...]` gives segments of the path an anchor at (x, y), which moves with the others, in the
 same undo step. (x, y) must be on the segment: no farther from it than 1/5000 of the length of its ends and handles in a
 row, from 0.002 to 0.25 pt. An end of the segment that is as near moves instead of a new anchor, and so does a new anchor
-of the same segment. A point past an end is not on the segment. The curve keeps its shape within that distance. A move that changes nothing adds no anchor.
+of the same segment. A point past an end is not on the segment, unless it is within 0.002 pt of that end, which then moves. The curve keeps its shape within that distance. A move that changes nothing adds no anchor.
 During a drag, a point that is no longer on its segment is skipped.
 `onEdges` in an item works as in `follow`, for the segments that the move changes. With `splits` or `onEdges`, `anchors` can be left out.
 A bad `with` is refused in the same way. A path locked or hidden during a
@@ -18637,8 +18649,9 @@ both scrubbed, and trims and joins those. Only when it finds none does it join t
 whose path it can remove: not one on a clipping path that the first path is not in. With more than 64 open subpaths among the
 paths it works on, also ones the scrub does not touch, it does not look for crossings and only joins ends. When the first end is on a clipping path, the
 other path is added to that one. It does not trim a crossing of a clipping path with a path outside it. When nothing is left
-to join it returns `{id: null}`. Two paths in the same clipping path, and two ends of one path, join as elsewhere. A compound
-path whose only member was joined to another path is removed with it.
+to join it returns `{id: null}`. Two paths in the same clipping path, and two ends of one path, join as elsewhere. The first
+path is kept. The other one is removed when it has no other subpaths, and so is its compound path when it was the only member.
+A compound path stays when its member is the path that is kept.
 
 `path.freehand` with `dot: true` draws a dot: its one point becomes a new open path of one zero-length segment (two
 corner anchors at the point), with the current stroke. So that the dot shows, a butt cap becomes round, and the dot
@@ -19394,8 +19407,8 @@ one set of marks: around the object without its copies when Crop Marks is listed
 all the copies when it is listed after it. The marks of an object with a 3D effect go around the art that the 3D effect
 draws, on whichever side of that effect Crop Marks is listed: around each copy that a Transform effect after both makes,
 and around all the copies that one listed before the 3D effect makes. The marks around each copy of type or a symbol
-instance in perspective are on the plane with the copy. Both are drawn above all the copies. When a copy or its marks
-reach past the horizon, when the 3D effect is on a fill or stroke, when a symbol in perspective shows an object with a
+instance in perspective are on the plane with the copy. Both are drawn above all the copies. When the art that a copy shows
+or its marks reach past the horizon (art that a clipping path hides does not count), when the 3D effect is on a fill or stroke, when a symbol in perspective shows an object with a
 3D effect, or when the copies with their marks go past the limits on what effects make, one set goes around the object
 without its copies. With the 3D effect on a fill or stroke and Crop Marks listed after the Transform effect, that set
 goes around all the copies.
@@ -19405,7 +19418,8 @@ type path whose own effects change its shape, those in the art of a symbol insta
 included, unless the own fill or stroke of a group or layer around the type paints them. When an effect of that fill or
 stroke moves it, the marks include the characters where it paints them and not where they lie unpainted.
 A Transform effect without copies listed after Crop Marks moves the marks with the object. The
-geometry effects listed between the two, such as Offset Path or Pathfinder, then count too. The marks
+geometry effects listed between the two, such as Offset Path, then count too, and so does a Pathfinder effect listed
+after Crop Marks, also when it is listed after the Transform effect. The marks
 of type whose letters keep their shapes go around the type's own box, such as its area frame, where Transform effects put it.
 `object.rasterize` makes its image large enough for the marks around each copy.
 SVG and PDF export can keep type whose copies carry only Crop Marks as type when every Transform effect only moves the
@@ -19751,8 +19765,10 @@ Corners that equal the corners of the box being warped (`from`, or the selection
 VectorCraft's own.
 
 An envelope, a repeat and other live objects have no points of their own to warp, so each one moves as a whole, with
-the affine map that is closest to the warp at the center of the art it draws. An envelope can draw the art of a symbol
-instance past its own shape, and that art counts, also when the envelope is in a repeat. If the box of the
+the affine map that is closest to the warp at the center of the art it draws. For an envelope, that is the center of the
+box of its own shape, also when the art in it is smaller or to one side. An envelope can draw the art of a symbol
+instance past its own shape, and that art counts, also when the envelope is in a repeat: the box then holds the art as the
+envelope bends it, together with the envelope's shape when part of the art is on it. If the box of the
 art, with 1 pt added on each side, reaches past the warp's horizon, the object counts by the shapes of its envelopes.
 When the center is at or past the horizon, the distort is an error and nothing changes. This rule is VectorCraft's own.
 
@@ -20761,8 +20777,10 @@ reply is `{warning}`, which says that the bounds are approximate.
 An object counts for every artboard its bounds overlap, also when it reaches past the artboard's edge or only its brush
 art is on the artboard. A group counts whole, and so does a clipping layer without a Pathfinder effect. Each piece that
 a layer's Pathfinder effect makes counts on its own, and each contour of a path it makes counts alone, unless the path
-has a visible effect: then the path counts whole. A clipping layer with the Trap effect counts where its clipping path
-shows its art, each contour of that path alone. When the layer also
+has a visible effect: then the path counts whole. A clipping layer with the Trap effect, and without a Pathfinder effect that
+replaces its members, counts where its clipping path shows its art, each contour of that path alone, unless the path has a
+visible effect: then it counts whole. What the stroke of the clipping path and the effects of that stroke, such as a Drop
+Shadow, draw outside the clipping path counts too. When the layer also
 has a Transform effect, or clips, the piece counts with the layer's shadow, glow, blur or feather around it.
 Rasterize with Create Clipping Mask cuts the effects listed before it to the boxes of the pieces' outlines, and so does
 Feather, but for a Drop Shadow or Outer Glow with no Rasterize between it and the Feather; the
@@ -22418,7 +22436,8 @@ fraction `0.1` requires `t: 0.85`). A path or compound path with no closed subpa
 `object.puppetWarp {ids?, pins, moved, angles?, expand?}` warps art as rigidly as possible so that each pin (a point
 on the art) lands on its `moved` point. The mesh covers the art and about `expand` points around it. The mesh uses
 whole cells, so its edge is approximate. Every pin must be on the mesh. A pin off the mesh is an error that names it,
-and nothing changes. `angles` (degrees, or null for a free pin; as long as `pins`) holds the turn the art takes around
+and nothing changes. A saved step without `rest: true`, as in an action, is not checked when it plays: one with a pin off the
+mesh still warps the art. `angles` (degrees, or null for a free pin; as long as `pins`) holds the turn the art takes around
 a pin, as Alt-dragging near a selected pin with the Puppet Warp tool does: one pin with
 `angles: [90]` turns the art a quarter turn around it. `press_key` Escape between two `pointer_gesture` calls of a
 pin drag or a turn cancels it: the art, its pins and the selected pins go back to how the press found them, and no
@@ -23270,9 +23289,11 @@ one copy of the objects is over the limit. Cut also fails when one paste would e
 the pieces of a cut path. The limit also applies to `object.transform`, `layer.move`, and `artboard.move` with
 `copy: true`, and to the copies that `addon.contour.set` and `addon.pathtools.shape.duplicateReverseSlice` make.
 Artboard copies count the artwork from all artboards in the command together. A mask that only one of
-the objects has does not count.
-Copy keeps objects over the limit on VectorCraft's own clipboard, but offers other apps only the text of type, and the
-status bar says so: `clipboard.flavours` lists no other format, and `clipboard.exportSvg`, `clipboard.exportPng` and
+the objects has does not count. A mask that a path or its copy takes along when `layer.move` puts it outside its compound path
+counts for each of these paths, the first one included.
+Copy keeps objects over the limit on VectorCraft's own clipboard, but offers other apps only their text, and only when all of
+them are type or groups of type. The status bar says so: `clipboard.flavours` lists no other format, and none at all when
+other art is copied too, and `clipboard.exportSvg`, `clipboard.exportPng` and
 `clipboard.exportPdf` are errors. A library graphic has a mask for each object, so `library.add` and the `document.save`
 of a graphic that `library.editGraphic` opened have the same limit.
 
@@ -23281,8 +23302,9 @@ Copies of that art have the same limit: `object.pattern.edit`, `object.pattern.s
 `symbol.edit`, `symbol.duplicate`, a replacement in a dynamic symbol (`symbol.replace` with `path`), `symbol.saveLibrary`,
 `brush.saveLibrary`, `library.add`, `graphicStyle.addFromLibrary`, `swatch.library.load`, a recolor that makes a new
 pattern of the tile (`edit.colors.*` and `recolor.apply`), and a paste or an import that brings the pattern or symbol into
-another document. An object that uses such a pattern or symbol still pastes into its own document, unless the color
-profiles of that document changed after the copy, but other apps get no art of it. The commands that make a definition of
+another document. An object that uses such a pattern or symbol still pastes into its own document, but other apps get no art
+of it. The paste into its own document has the limit too when the color profiles of that document changed after the copy, or
+when the document no longer has the pattern or symbol and the paste brings it back. The commands that make a definition of
 objects count the masks these share: `object.pattern.make`, `object.pattern.replaceArt`, `symbol.new`, `symbol.update`,
 `symbol.duplicateLinked`, `brush.new`, `brush.replaceArt` and the commands that make a graph design. A change of the fonts
 measures the type in a shared mask once, and the objects still share the mask.
