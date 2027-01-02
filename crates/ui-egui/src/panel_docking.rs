@@ -153,8 +153,9 @@ pub(crate) struct Runtime {
 }
 
 /// The keyboard as the user picked a tab of the open flyout.
-#[derive(Clone, Copy)]
 struct TabKeys {
+    /// The panel of the tab. Another panel that a command opens as the flyout keeps the focus it takes.
+    panel: String,
     /// The number of the frame of the pick.
     frame: u64,
     /// The stop outside the flyout that had the focus; `None` when a control of the flyout or nothing had it.
@@ -1525,7 +1526,7 @@ fn open_flyout_rect(app: &VectorcraftApp, ctx: &egui::Context) -> Option<egui::R
 /// Decides who has the keyboard after the user opened a flyout or picked another panel for it in this pass. A click on an
 /// icon gives the keys back to the canvas or the type being edited, as a focused icon would take Space and the arrows. A
 /// tab of the open flyout leaves the focus where it is: [`give_keys_back`] takes it from the flyout of the picked panel.
-fn settle_keys_of_pick(app: &mut VectorcraftApp, ctx: &egui::Context) {
+fn settle_keys_of_pick(app: &mut VectorcraftApp, ctx: &egui::Context, panel: &str) {
     let last_button = |event: &egui::Event| match event {
         egui::Event::PointerButton { pos, pressed, .. } => Some((*pos, *pressed)),
         _ => None,
@@ -1540,7 +1541,7 @@ fn settle_keys_of_pick(app: &mut VectorcraftApp, ctx: &egui::Context) {
         }
         let stop = focus::focused_rec(ctx).filter(|_| !in_flyout).map(|rec| rec.stop);
         let keys = stop.map(|stop| stop.part.map_or(FocusTarget::Id(stop.id), |part| FocusTarget::Part(stop.id, part)));
-        app.dock_rt.tab_keys = Some(TabKeys { frame: ctx.cumulative_frame_nr(), keys });
+        app.dock_rt.tab_keys = Some(TabKeys { panel: panel.to_owned(), frame: ctx.cumulative_frame_nr(), keys });
     } else if !pressed {
         // A press of this pass focuses the icon only as the pass ends. A press after the click moves the focus itself.
         app.dock_rt.release_keys = ctx.input(|i| i.pointer.any_pressed());
@@ -1558,8 +1559,8 @@ fn settle_keys_of_pick(app: &mut VectorcraftApp, ctx: &egui::Context) {
 /// the press decides where the focus goes. Call it in the pass that moved the focus: with Auto-Collapse Iconic Panels, a
 /// flyout that the focus leaves in a later pass closes.
 fn give_keys_back(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    let Some(TabKeys { frame, keys }) = app.dock_rt.tab_keys else { return };
-    if ctx.cumulative_frame_nr() > frame + 1 {
+    let Some(&TabKeys { ref panel, frame, keys }) = app.dock_rt.tab_keys.as_ref() else { return };
+    if ctx.cumulative_frame_nr() > frame + 1 || app.ui.open_panel.as_ref() != Some(panel) {
         app.dock_rt.tab_keys = None;
         return;
     }
@@ -2993,8 +2994,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     // A command of this pass that opened or closed a flyout wins over the area's own change, and so does one that shows the
     // hidden panels again: the flyout it names opens in the next pass, also when this pass closed it.
     if app.ui.open_panel == flyout_before && !app.dock_rt.queued_in_pass {
-        if flyout.is_some() && flyout != flyout_before {
-            settle_keys_of_pick(app, &ctx);
+        if let Some(panel) = flyout.as_deref().filter(|_| flyout != flyout_before) {
+            settle_keys_of_pick(app, &ctx, panel);
         }
         app.ui.open_panel = flyout;
     }

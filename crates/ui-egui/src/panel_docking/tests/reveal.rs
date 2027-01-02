@@ -300,6 +300,17 @@ fn a_click_on_a_tab_of_a_flyout_leaves_the_keyboard_alone() {
         assert_eq!(h.app.ui.open_panel.as_deref(), Some("graphicStyles"), "{case}: the click shows the panel of the tab");
         assert!(!focus::has_any(&h.ctx), "{case}: after the click, {:?}", h.focused_node());
     }
+
+    // A command that opens another flyout before the next frame gives the keyboard to that panel.
+    let mut h = with_selection();
+    h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+    h.frames(2);
+    let tab = h.tab("graphicStyles").expect("the Graphic Styles tab is drawn").center();
+    h.frame(vec![Event::PointerMoved(tab), button(tab, true)]);
+    h.frame(vec![button(tab, false)]);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("graphicStyles"), "the click picks the tab");
+    open_flyout(&mut h, "color");
+    assert!(focus::has_any(&h.ctx), "a control of Color has the keyboard");
 }
 
 /// The dock compares the flyout with the panel once it has drawn both, and asks for the frames that this takes: for a
