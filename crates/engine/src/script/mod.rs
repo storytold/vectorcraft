@@ -321,7 +321,7 @@ struct World {
     last_gradient: crate::GradientPaint,
     recent_colors: Vec<crate::Color>,
     pending_paint: Option<crate::Paint>,
-    paints_outside_groups: Option<cmd::paint::PaintMemory>,
+    paints_outside_groups: Option<cmd::paint::GroupPaints>,
     choices: Choices,
     journal: Journal,
     /// The Concept to Vector jobs, and the number of the first job made after the run started.
@@ -558,7 +558,7 @@ pub(crate) struct Savepoint {
     last_gradient: crate::GradientPaint,
     recent_colors: Vec<crate::Color>,
     pending_paint: Option<crate::Paint>,
-    paints_outside_groups: Option<cmd::paint::PaintMemory>,
+    paints_outside_groups: Option<cmd::paint::GroupPaints>,
     choices: Choices,
     journal: usize,
     concept_jobs: std::collections::VecDeque<cmd::conceptvector::Job>,

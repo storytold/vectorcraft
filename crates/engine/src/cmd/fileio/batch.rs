@@ -1104,10 +1104,10 @@ fn run_steps(
             (standalone_paints && super::super::select::loads_paints(&id, &params)).then(|| s.active().map(|d| d.selection.clone())).flatten();
         // Keep the preceding edit's marker in this step's stack frame. A shape trail can
         // run its own steps using the same stash.
-        let step_in_group = s.active().is_some_and(super::super::paint::groups_paints);
+        let step_group = s.active().filter(|st| super::super::paint::groups_paints(st)).map(|st| st.uid);
         let kept = s.batch_stash.as_mut().is_some_and(|stash| {
             stash.noted = false;
-            stash.step_in_group = step_in_group;
+            stash.step_group = step_group;
             std::mem::take(&mut stash.characters_edited)
         });
         // Record restoration before a tab switch when the step can run after the departing

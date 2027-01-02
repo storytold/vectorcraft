@@ -291,11 +291,13 @@ impl Session {
         let mut held_first = None;
         let mut edits_dropped = false;
         let mut preview_discarded = false;
+        let mut closed = vec![];
         for st in &mut self.docs {
             if only.is_some_and(|uid| uid != st.uid) {
                 continue;
             }
             let Some(mut g) = st.undo_group.take() else { continue };
+            closed.push(st.uid);
             let group_step = g.has_undo_step(&st.history);
             // The journal drops the canceled group's entries.
             let dropped = cancel && (group_step || st.history.redo.iter().chain(&g.redo).any(|e| e.group_redo));
@@ -400,7 +402,7 @@ impl Session {
         if preview_discarded {
             self.set_pending_paint(None);
         }
-        self.end_paints_outside_groups(edits_dropped);
+        self.end_paints_outside_groups(&closed, edits_dropped);
         for (uid, edits) in swatches_restored {
             self.deliver_swatch_changes(uid, &edits, Delivery::Undo);
         }

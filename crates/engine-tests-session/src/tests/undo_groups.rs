@@ -7,7 +7,23 @@ use vectorcraft_engine_test_support::session;
 use super::{history_document::steps, plugin_tools::steps as labels};
 use crate::*;
 
-include!("../../../engine/src/tests/support/journal.rs");
+/// A new session after a playback of the journal of `s` as saved steps.
+fn replayed(s: &Session) -> Session {
+    let mut played = Session::new();
+    for (id, params) in &s.journal {
+        played.replay(id, params).unwrap_or_else(|e| panic!("{id} {params}: {e}"));
+    }
+    played
+}
+
+/// Every open document of `s`, as JSON.
+fn documents(s: &Session) -> Vec<Value> {
+    s.documents().iter().map(|st| serde_json::to_value(&*st.doc).unwrap()).collect()
+}
+
+fn rect_step(x: i32) -> Value {
+    step("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20}))
+}
 
 fn step(command: &str, params: Value) -> Value {
     json!({"command": command, "params": params})
@@ -247,6 +263,13 @@ fn a_cancel_brings_back_the_steps_to_redo() {
             selected: &[10],
             steps: (1, 1),
         },
+        Case {
+            name: "Redo in the batch after the cancel",
+            commands: undone(&[batch(&[begin(), r90.clone(), cancel(), redo()])]),
+            lefts: &[10, 50],
+            selected: &[50],
+            steps: (2, 0),
+        },
         Case { name: "two fills before the group give the color from before", commands: colored(&[]), lefts: &[10], selected: &[10], steps: (2, 1) },
         Case { name: "Redo after two fills before the group", commands: colored(&[redo()]), lefts: &[10, 50], selected: &[50], steps: (3, 0) },
         Case {
@@ -384,6 +407,62 @@ fn a_cancel_keeps_the_color_applied_before_the_group() {
             assert!(!recent.iter().any(|color| color == absent), "{name}, {when}: {recent:?}");
         }
     }
+}
+
+/// With a group open in each of two documents, a cancel takes back the colors of the canceled group only, whether the
+/// other group is still open, was kept or is canceled as well.
+#[test]
+fn a_cancel_keeps_the_color_applied_in_the_group_of_another_document() {
+    type End = fn(&mut Session, UndoScope, UndoScope);
+    let [green, red, blue] = ["#00ff00", "#ff0000", "#0000ff"];
+    let new = step("file.new", json!({"width": 200, "height": 100}));
+    let rows: [(&str, End, &[&str]); _] = [
+        (
+            "the second, after the first is kept",
+            |s, first, _| {
+                s.end_undo_scope(first, false);
+                s.end_undo_group(true);
+            },
+            &[red, green],
+        ),
+        ("the second, while the first is open", |s, _, second| s.end_undo_scope(second, true), &[red, green]),
+        ("the first, while the second is open", |s, first, _| s.end_undo_scope(first, true), &[blue, green]),
+        ("both at once", |s, _, _| s.end_undo_group(true), &[green]),
+    ];
+    for (name, end, colors) in rows {
+        let mut s = played(&[rect_step(10), fill(green)]);
+        let first = s.begin_undo_scope().unwrap();
+        s.begin_undo_group();
+        play(&mut s, &[fill(red), new.clone(), rect_step(20)]);
+        let second = s.begin_undo_scope().unwrap();
+        s.begin_undo_group();
+        play(&mut s, &[fill(blue)]);
+        end(&mut s, first, second);
+        let recent: Vec<String> = s.recent_colors.iter().map(|color| color.to_hex()).collect();
+        assert_eq!(recent, colors, "{name}: the recent colors");
+        assert_eq!(s.last_solid.to_hex(), colors[0], "{name}: the last color");
+    }
+}
+
+/// A cancel gives the recent colors from before its group, also when the open group of another document applied more
+/// colors than the list holds, one of them twice, and the last ones in a batch.
+#[test]
+fn a_cancel_keeps_a_full_list_of_recent_colors_from_the_group_of_another_document() {
+    let mut s = played(&[rect_step(10), fill("#ffffff")]);
+    s.begin_undo_group();
+    let reds: Vec<Value> = (0..Session::RECENT_MAX + 5).map(|at| fill(&format!("#{:02x}0000", at * 4))).collect();
+    play(&mut s, &reds);
+    play(&mut s, &[reds[20].clone(), batch(&[fill("#00ff00"), fill("#00ffff")])]);
+    let before = (s.last_solid, s.recent_colors.clone());
+    assert_eq!(before.1.len(), Session::RECENT_MAX, "the list is full");
+
+    play(&mut s, &[step("file.new", json!({"width": 200, "height": 100})), rect_step(20)]);
+    let second = s.begin_undo_scope().unwrap();
+    s.begin_undo_group();
+    play(&mut s, &[fill("#0000ff")]);
+    assert_eq!(s.last_solid.to_hex(), "#0000ff", "the second group applied its color");
+    s.end_undo_scope(second, true);
+    assert_eq!((s.last_solid, s.recent_colors), before);
 }
 
 /// A cancel also takes back the color that an `action.batch` step of the group remembered as it ended.

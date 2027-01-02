@@ -770,7 +770,7 @@ pub(crate) struct Saved {
     last_solid: vectorcraft_color::Color,
     last_gradient: vectorcraft_color::GradientPaint,
     recent_colors: Vec<vectorcraft_color::Color>,
-    paints_outside_groups: Option<super::paint::PaintMemory>,
+    paints_outside_groups: Option<super::paint::GroupPaints>,
     recent_urls: Vec<String>,
     global_edit_options: super::globaledit::Options,
     select_similar: &'static str,

@@ -728,9 +728,9 @@ pub(crate) struct BatchStash {
     /// Each of its `standalonePaints` steps updates the last color, the last gradient and the recent colors as it ends.
     /// Otherwise only the last paint of the batch does, as it ends.
     pub(crate) remembers_each_paint: bool,
-    /// The current step started in a document with an open undo group, whose cancel takes back the paints that the step
-    /// applies ([`crate::cmd::paint::groups_paints`]).
-    pub(crate) step_in_group: bool,
+    /// The document ([`crate::DocState::uid`]) with an open undo group that the current step started in. A cancel of that
+    /// group takes back the paints that the step applies ([`crate::cmd::paint::groups_paints`]).
+    pub(crate) step_group: Option<u64>,
 }
 
 impl BatchStash {
