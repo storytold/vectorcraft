@@ -3933,8 +3933,9 @@ fn overridden_symbols(d: &Document) -> BTreeSet<String> {
     })
 }
 
-/// [`overridden_symbols`] for the instances that `changes` is true for and those that a Repeat recolors.
-fn changed_symbols(d: &Document, changes: &dyn Fn(&Node) -> bool) -> BTreeSet<String> {
+/// The names of the symbols that the instances in `art` show: of those that `changes` is true for and those that a Repeat
+/// recolors.
+fn symbols_changed_in(art: &Node, changes: &dyn Fn(&Node) -> bool) -> BTreeSet<String> {
     fn collect(n: &Node, sampled: bool, changes: &dyn Fn(&Node) -> bool, names: &mut BTreeSet<String>) {
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
             && (sampled || changes(n))
@@ -3960,23 +3961,23 @@ fn changed_symbols(d: &Document, changes: &dyn Fn(&Node) -> bool) -> BTreeSet<St
     }
 
     let mut names = BTreeSet::new();
+    collect(art, false, changes, &mut names);
+    names
+}
+
+/// [`overridden_symbols`] for the instances that `changes` is true for and those that a Repeat recolors.
+fn changed_symbols(d: &Document, changes: &dyn Fn(&Node) -> bool) -> BTreeSet<String> {
+    let changed_in = |art: &Node| symbols_changed_in(art, changes);
     let art = d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)).chain(d.patterns.iter().flat_map(|p| &p.art));
-    for root in art {
-        collect(root, false, changes, &mut names);
-    }
+    let mut names: BTreeSet<String> = art.flat_map(|art| changed_in(art)).collect();
     // The art of a placed file, and that of its brushes, takes the names that this document has for the file's
     // symbols once it is taken out.
-    let holds_change = |art: &Node| {
-        let mut found = BTreeSet::new();
-        collect(art, false, changes, &mut found);
-        !found.is_empty()
-    };
-    for art in d.placed_files_where(holds_change).iter().filter_map(|key| d.placed_file_art(key)) {
-        collect(&art, false, changes, &mut names);
+    for art in d.placed_files_where(|art| !changed_in(art).is_empty()).iter().filter_map(|key| d.placed_file_art(key)) {
+        names.extend(changed_in(&art));
     }
     let mounted = vectorcraft_brush::mounted_libraries(d).flat_map(|(_, brushes)| brushes.into_values());
     for brush in vectorcraft_brush::library(d).into_iter().chain(mounted) {
-        brush.art().into_iter().for_each(|art| collect(art, false, changes, &mut names));
+        names.extend(brush.art().into_iter().flat_map(changed_in));
     }
     // Reversed: the first symbol of a name stays in the map.
     let art_of: HashMap<&str, &Node> = d.symbols.iter().rev().map(|s| (s.name.as_str(), &*s.art)).collect();
@@ -7784,24 +7785,44 @@ mod tests {
 
     /// An instance that gives the framed type of its symbol another color or another stroke width gets an image of
     /// its own, in a layer and in a placed file. An instance without changes stays an instance, which shows the
-    /// image in the symbol and takes none from the limit.
+    /// image in the symbol and takes none from the limit. "Around" shows the type beside type of its own, and its
+    /// instances do the same. "Holder" has an instance that changes the type. Its instances share that image until
+    /// one of them changes another part of it.
     #[test]
     fn only_the_instance_that_changes_framed_type_gets_an_image_of_its_own() {
         use std::sync::Arc;
         use vectorcraft_color::{Color, Paint};
-        use vectorcraft_doc::{Symbol, SymbolOverride};
+        use vectorcraft_doc::{Appearance, Node, Symbol, SymbolOverride};
 
+        let white = |path: Vec<u32>| vec![SymbolOverride { path, fill: Some(Paint::solid(Color::WHITE)), ..Default::default() }];
         let (mut file, text) = framed_type_that_mixes();
-        file.symbols.push(Symbol { dynamic: true, name: "S".into(), art: Arc::new(text) });
-        for (byte, what) in [(93, "color"), (94, "strokes")] {
-            let [plain, mut changed] = [(); 2].map(|()| instance_of(&mut file, "S"));
-            if what == "color" {
-                let fill = Some(Paint::solid(Color::WHITE));
-                changed.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![], fill, ..Default::default() }];
-            } else {
-                changed.extras_mut().art_stroke_scale = Some(2.0);
-            }
-            let key = format!("engine-changed-frame-{what}");
+        let mut own = text.clone();
+        own.id = file.alloc_id();
+        let [inner, mut white_inner] = [(); 2].map(|()| instance_of(&mut file, "S"));
+        white_inner.extras_mut().symbol_overrides = white(vec![]);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let square = Node::path(file.alloc_id(), square, Appearance::default_art());
+        let around = Node::group(file.alloc_id(), vec![Arc::new(own), Arc::new(inner)]);
+        let holder = Node::group(file.alloc_id(), vec![Arc::new(square), Arc::new(white_inner)]);
+        for (name, art) in [("S", text), ("Around", around), ("Holder", holder)] {
+            file.symbols.push(Symbol { dynamic: true, name: name.into(), art: Arc::new(art) });
+        }
+        // The second of two instances gives a part another color or scales the strokes. The numbers are those of the
+        // instances that are left, of the images beside them and of the images in the symbol.
+        for (byte, name, part, strokes, [left, beside, shared]) in [
+            (93, "S", Some(vec![]), None, [1, 1, 1]),
+            (94, "S", None, Some(2.0), [1, 1, 1]),
+            (95, "Around", Some(vec![0]), None, [2, 1, 1]),
+            (96, "Around", Some(vec![1]), None, [1, 2, 1]),
+            (97, "Around", None, Some(2.0), [1, 2, 1]),
+            (98, "Holder", None, None, [2, 0, 1]),
+            (99, "Holder", Some(vec![0]), None, [0, 2, 0]),
+        ] {
+            let what = format!("{name}, another color at {part:?}, strokes scaled by {strokes:?}");
+            let [plain, mut changed] = [(); 2].map(|()| instance_of(&mut file, name));
+            changed.extras_mut().symbol_overrides = part.map(white).unwrap_or_default();
+            changed.extras_mut().art_stroke_scale = strokes;
+            let key = format!("engine-changed-frame-{byte}");
             let (host, _) = placing(&key, byte, file.clone(), vec![plain.clone(), changed.clone()]);
             let mut doc = file.clone();
             for n in [plain, changed] {
@@ -7820,10 +7841,10 @@ mod tests {
                         changes.push(super::moved::changes_symbol_art(n));
                     }
                 });
-                assert_eq!(changes, [false], "{what}, {place}: the instance without changes is left");
-                assert_eq!(images_and_effects(&art).0, 1, "{what}, {place}: images beside it");
-                let symbol = out.symbols.iter().find(|s| s.name.ends_with('S')).expect("the symbol of both");
-                assert_eq!(images_and_effects(&symbol.art).0, 1, "{what}, {place}: images in the symbol");
+                assert_eq!(changes, vec![false; left], "{what}, {place}: only instances without changes are left");
+                assert_eq!(images_and_effects(&art).0, beside, "{what}, {place}: images beside them");
+                let symbol = out.symbols.iter().find(|s| s.name.ends_with(name)).expect("the symbol of both");
+                assert_eq!(images_and_effects(&symbol.art).0, shared, "{what}, {place}: images in the symbol");
             }
         }
     }

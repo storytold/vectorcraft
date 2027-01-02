@@ -267,9 +267,10 @@ pub(crate) fn outline_shows_direction(s: &StrokeLayer) -> bool {
 
 /// Does Outline Stroke need each copy on a path that `rule` fills as it is, to draw `stroke` along it? It does
 /// when the outline shows which way the copy runs ([`outline_shows_direction`]). Copies that fill by the even-odd
-/// rule are put together as one outline ([`Copied`]), without the lines inside it, so there it does for any stroke.
+/// rule are put together as one outline ([`Copied`]), without the lines inside it, so there it does for any stroke. Along
+/// a path without a stroke, Outline Stroke draws a plain one.
 pub(crate) fn outlines_each(stroke: Option<&StrokeLayer>, rule: FillRule) -> bool {
-    stroke.is_some_and(|s| rule == FillRule::EvenOdd || outline_shows_direction(s))
+    rule == FillRule::EvenOdd || stroke.is_some_and(outline_shows_direction)
 }
 
 /// Do the effects `later` than a Transform effect take the copies that it puts on one path, which `rule` fills,

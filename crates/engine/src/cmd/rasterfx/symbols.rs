@@ -28,7 +28,10 @@ use vectorcraft_render::effects;
 use super::inline::StagedGraphics;
 use super::moved::changes_symbol_art;
 use super::report::{FlattenReport, Target};
-use super::{builds_from_outlines, changed_symbols, holds_shown_stage, holds_stage, is_container, moves_live_images, staged_masks, staged_whole};
+use super::{
+    builds_from_outlines, changed_symbols, holds_shown_stage, holds_stage, is_container, moves_live_images, staged_masks, staged_whole,
+    symbols_changed_in,
+};
 
 /// Starts the export's name for a symbol with live art, before a number that no symbol has after it.
 const LIVE: &str = "\0live art ";
@@ -41,11 +44,11 @@ pub(super) struct StagedSymbols {
     /// Those of `moving` with groups that staging leaves live in the symbol, also through its instances.
     groups: BTreeSet<String>,
     /// Those of `moving` with adjusted and live objects and groups that staging leaves as they are
-    /// ([`FlattenReport::keeps_parts`]), also through its instances. A symbol with changed parts that shows one of
-    /// `framed` counts too.
+    /// ([`FlattenReport::keeps_parts`]), also through its instances. A symbol with changed parts whose art holds an
+    /// instance that changes one of `framed` counts too.
     parts: BTreeSet<String>,
-    /// Those of `moving` with type that becomes one image with its painted frame, and with an instance that changes
-    /// the art ([`changes_symbol_art`]).
+    /// Those of `moving` with type that becomes one image with its painted frame, also through its instances, and with
+    /// an instance that changes the art ([`changes_symbol_art`]).
     framed: BTreeSet<String>,
     /// Starts the names of the symbols with live art. Empty before the document is looked at.
     prefix: String,
@@ -81,9 +84,12 @@ impl StagedSymbols {
         let mut parts = named(&|s| moving(s) && overridden.contains(&s.name) && found.keeps_parts(&s.art, to, true));
         // Another width of the strokes shows in such type too.
         let changed = changed_symbols(d, &changes_symbol_art);
-        let framed = named(&|s| moving(s) && changed.contains(&s.name) && frames_type(&s.art, to, true));
-        let around = framed.iter().filter_map(|name| shown_by.get(name.as_str())).flatten().map(|name| (*name).to_string()).collect();
-        parts.extend(with_symbols_around(&shown_by, around).into_iter().filter(|name| changed.contains(name)));
+        let mut framed = with_symbols_around(&shown_by, named(&|s| moving(s) && frames_type(&s.art, to, true)));
+        framed.retain(|name| changed.contains(name));
+        // Staging leaves the instances in the art of an overridden symbol as they are, so one that changes framed type would
+        // show the image in its own symbol there.
+        let changes_framed = |art: &Node| !symbols_changed_in(art, &changes_symbol_art).is_disjoint(&framed);
+        parts.extend(named(&|s| moving(s) && overridden.contains(&s.name) && changes_framed(&s.art)));
         found.framed = framed;
         found.groups = with_symbols_around(&shown_by, groups);
         found.parts = with_symbols_around(&shown_by, parts);
@@ -198,8 +204,8 @@ impl StagedSymbols {
         self.parts.contains(symbol) || (!groups_live && self.groups.contains(symbol))
     }
 
-    /// Does instance `n` of `symbol` change parts of it that hold type with a painted frame, which is one image in
-    /// the symbol? Such an instance is staged as the group of its art.
+    /// Does instance `n` change the art of `symbol`, which shows type with a painted frame that is one image there?
+    /// Such an instance is staged as the group of its art.
     pub fn changes_framed_type(&self, n: &Node, symbol: &str) -> bool {
         self.framed.contains(symbol) && changes_symbol_art(n)
     }
