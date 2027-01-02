@@ -585,15 +585,15 @@ impl Placing {
     fn definitions(&mut self, doc: &mut Document, roots: &[DefinitionRoot]) -> bool {
         let mut changed = false;
         for &root in roots {
-            let (budget, limited) = (self.budget, self.limited);
+            let before = (self.budget, self.limited, self.undistorted, self.art_left_out);
             let Some(placed) = self.definition_subtree(doc, root.art(doc)) else { continue };
             if self.heights.replace_definition(doc, root, &placed) {
                 *root.art_mut(doc) = placed;
                 changed = true;
                 continue;
             }
-            self.budget = budget;
-            self.limited = limited;
+            // The refused art does not print, so what it lost is no loss of the job.
+            (self.budget, self.limited, self.undistorted, self.art_left_out) = before;
             if Self::splittable_children(root.art(doc)) == 0 {
                 self.limited = true;
                 continue;
@@ -664,7 +664,7 @@ impl Placing {
         path: &mut Vec<usize>,
         slots: std::ops::Range<usize>,
     ) -> bool {
-        let (budget, limited) = (self.budget, self.limited);
+        let before = (self.budget, self.limited, self.undistorted, self.art_left_out);
         let Some(children) = Self::definition_branch(root.art(doc), path).and_then(|n| n.children()) else { return false };
         let level = path.len() + 2;
         let replacements: Vec<_> = slots.clone().filter_map(|i| self.subtree(doc, &children[i], None).map(|child| (i, child))).collect();
@@ -683,8 +683,7 @@ impl Placing {
             }
             return true;
         }
-        self.budget = budget;
-        self.limited = limited;
+        (self.budget, self.limited, self.undistorted, self.art_left_out) = before;
         if slots.len() == 1 {
             path.push(slots.start);
             let changed = self.retry_definition_branch(doc, root, counts, path);
@@ -2421,40 +2420,58 @@ mod repeater_review_tests {
         assert_eq!(with_repeater_allowance(0, || warned(&tiled, OutputMode::Separations)), 1, "the pattern's Repeater prints undistorted");
     }
 
-    /// Separations expand an envelope that holds a recolored symbol instance. A placed file in it whose baked art
-    /// does not fit is expanded as the file has it, and the job says that its effects can be missing.
-    #[test]
-    fn separations_warn_of_placed_file_effects_that_do_not_fit() {
-        use craft_geom::{Affine, Rect, shapes};
-        use vectorcraft_color::{Color, Paint};
-        use vectorcraft_doc::symbol_overrides::SymbolOverride;
-        use vectorcraft_doc::{Appearance, Effect, EnvelopeKind, ImageBlob, LinkInfo, NodeId, PlacedDocument, Symbol};
-        const KEY: &str = "separated-file-effects";
-        let square = |id, size| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art());
-        let frame = Rect::new(0.0, 0.0, 100.0, 100.0);
-        let mut doc = Document::new(100.0, 100.0);
-        doc.raise_next_id(10_000);
-        doc.symbols.push(Symbol { name: "Ink".into(), dynamic: true, art: Arc::new(square(900, 10.0)) });
-        let mut instance = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Ink".into(), xf: Affine::IDENTITY });
-        instance.extras_mut().symbol_overrides.push(SymbolOverride { fill: Some(Paint::solid(Color::BLACK)), ..Default::default() });
+    /// Object `id`, a square with its top-left corner at the origin.
+    fn square_at_origin(id: u64, size: f64) -> Node {
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, size, size));
+        Node::path(vectorcraft_doc::NodeId(id), path, vectorcraft_doc::Appearance::default_art())
+    }
 
-        let mut moved = square(902, 10.0);
-        moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20}), visible: true });
-        let placed = PlacedDocument {
-            link: LinkInfo::new("placed.vectorcraft"),
-            key: KEY.into(),
+    /// Object `id` of `doc`, the placed file `key` with one square that an effect moves.
+    fn file_with_an_effect(doc: &mut Document, key: &str, id: u64) -> Node {
+        let mut moved = square_at_origin(902, 10.0);
+        let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20}), visible: true };
+        moved.appearance.effects.push(effect);
+        let placed = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("placed.vectorcraft"),
+            key: key.into(),
             bounding: false,
             page_box: Default::default(),
             width: 100.0,
             height: 100.0,
-            xf: Affine::IDENTITY,
+            xf: craft_geom::Affine::IDENTITY,
             placement: Default::default(),
         };
-        let blob = ImageBlob::new("application/json", vec![48]);
-        let read = (Document::new(100.0, 100.0), Node::group(NodeId(0), vec![Arc::new(moved)]), frame);
+        let blob = vectorcraft_doc::ImageBlob::new("application/json", vec![48]);
+        let art = Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(moved)]);
+        let read = (Document::new(100.0, 100.0), art, craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0));
         vectorcraft_doc::placed_document::prime(&placed, blob.bytes.clone(), read);
-        doc.images.insert(KEY.into(), blob);
-        let file = Node::new(NodeId(903), NodeKind::PlacedDocument(Box::new(placed)));
+        doc.images.insert(key.into(), blob);
+        Node::new(vectorcraft_doc::NodeId(id), NodeKind::PlacedDocument(Box::new(placed)))
+    }
+
+    /// `doc` where baking made 1,000 objects of its placed file `key`.
+    fn with_a_large_baked_file(doc: &Document, key: &str) -> Document {
+        let mut doc = doc.with_placed_art().into_owned();
+        let squares = (0..1000).map(|i| Arc::new(square_at_origin(1000 + i, 5.0))).collect();
+        doc.bake_placed_art(key, Node::group(vectorcraft_doc::NodeId(0), squares));
+        doc
+    }
+
+    /// Separations expand an envelope that holds a recolored symbol instance. A placed file in it whose baked art
+    /// does not fit is expanded as the file has it, and the job says that its effects can be missing.
+    #[test]
+    fn separations_warn_of_placed_file_effects_that_do_not_fit() {
+        use craft_geom::Affine;
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::symbol_overrides::SymbolOverride;
+        use vectorcraft_doc::{EnvelopeKind, NodeId, Symbol};
+        const KEY: &str = "separated-file-effects";
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raise_next_id(10_000);
+        doc.symbols.push(Symbol { name: "Ink".into(), dynamic: true, art: Arc::new(square_at_origin(900, 10.0)) });
+        let mut instance = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Ink".into(), xf: Affine::IDENTITY });
+        instance.extras_mut().symbol_overrides.push(SymbolOverride { fill: Some(Paint::solid(Color::BLACK)), ..Default::default() });
+        let file = file_with_an_effect(&mut doc, KEY, 903);
         let envelope = NodeKind::Envelope {
             content: vec![Arc::new(Node::group(NodeId(904), vec![Arc::new(file), Arc::new(instance)]))],
             kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
@@ -2464,10 +2481,8 @@ mod repeater_review_tests {
             editing: false,
         };
         doc.insert(doc.default_layer(), 0, Node::new(NodeId(905), envelope)).unwrap();
-        let mut doc = doc.with_placed_art().into_owned();
-        // More objects than the smaller limit below.
-        doc.bake_placed_art(KEY, Node::group(NodeId(0), (0..1000).map(|i| Arc::new(square(1000 + i, 5.0))).collect()));
-
+        // Baking made more objects than the smaller limit below.
+        let doc = with_a_large_baked_file(&doc, KEY);
         let warnings = |limit| {
             let mut placed = doc.clone();
             let losses = place_repainted_instances_bounded(&mut placed, true, limit);
@@ -2476,6 +2491,35 @@ mod repeater_review_tests {
         };
         assert_eq!(warnings(1_000_000), Vec::<String>::new(), "the baked art fits");
         assert_eq!(warnings(900), [vectorcraft_effects::ART_LEFT_OUT], "the file shows its own art");
+    }
+
+    /// The art of a pattern that would draw too deep once it is expanded stays as it is, so what the refused art
+    /// lost gives no warning. The same Repeater in a pattern with less depth is expanded, and warns.
+    #[test]
+    fn a_refused_pattern_gives_no_warning_of_what_its_art_lost() {
+        use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
+        use vectorcraft_doc::repeater::{BackdropMode, BoundaryDistortion};
+        use vectorcraft_doc::{Effect, PatternDef, RepeatKind, RepeatSpec};
+        for (depth, fits) in [(3, true), (MAX_DRAWN_DEPTH - 1, false)] {
+            let mut doc = Document::new(100.0, 100.0);
+            doc.raise_next_id(10_000);
+            let deep = depth_chain(&mut doc, square_at_origin(900, 10.0), depth);
+            let mut spec = RepeatSpec::repeater(vec![Arc::new(deep)], Arc::new(square_at_origin(904, 20.0)));
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("the sampled Repeater") };
+            grid.distorted = true;
+            grid.backdrop.colorizer = BackdropMode::BackdropContent;
+            let effects = vec![Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20}), visible: true }];
+            grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects }));
+            let repeat = Arc::new(Node::new(doc.alloc_id(), NodeKind::Repeat(spec)));
+            doc.patterns.push(PatternDef::new("Tile", vec![repeat]));
+            let mut user = square_at_origin(905, 20.0);
+            user.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+            doc.insert(doc.default_layer(), 0, user).unwrap();
+
+            let losses = place_repainted_instances_bounded(&mut doc, true, 100_000);
+            assert_eq!(matches!(doc.patterns[0].art[0].kind, NodeKind::Group { .. }), fits, "the pattern is expanded at depth {depth}");
+            assert_eq!((losses.undistorted, losses.placement_limited), (fits, !fits), "depth {depth}");
+        }
     }
 
     #[test]

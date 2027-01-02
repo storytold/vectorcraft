@@ -149,7 +149,8 @@ fn a_corner_on_an_edge_marks_that_edge() {
 
 /// A press on a corner that a shape selected whole shares with a shape that is not selected picks the corner in both
 /// and lets go of the rest of the selection. The pointer there marks the edge of another selected shape below the
-/// corner, which then stays and gets an anchor. With all three shapes selected, or with Shift, nothing is marked.
+/// corner, which then stays and gets an anchor. With all three shapes selected, or with Shift, nothing is marked. A
+/// pointer that stays there searches for no shared points again.
 #[test]
 fn a_shared_corner_of_a_selected_shape_marks_the_edge_that_stays() {
     let (mut d, rect) = doc_with_rect();
@@ -175,6 +176,9 @@ fn a_shared_corner_of_a_selected_shape_marks_the_edge_that_stays() {
         let c = ToolContext { highlight_anchors: false, ..cx(&d, &sel, &p) };
         let mut t = DirectSelectionTool::shared_points();
         t.pointer(&c, &PointerEvent::new(PointerKind::Move, corner.x, corner.y).with_mods(mods));
+        let searched = shared::SEARCHES.get();
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, corner.x + 0.5, corner.y).with_mods(mods));
+        assert_eq!(shared::SEARCHES.get(), searched, "{what}: the pointer stays at the corner");
         let lines = t.edge_hover.as_ref().map_or_else(Vec::new, |hover| hover.overlays(&c));
         let boxes: Vec<Rect> = lines
             .iter()
