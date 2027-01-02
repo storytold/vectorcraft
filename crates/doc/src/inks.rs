@@ -595,10 +595,12 @@ fn effect_mode(e: &Effect) -> Option<BlendMode> {
 
 /// Whether node `n` itself (not its children, its opacity mask or the art of its symbol) blends with Hue,
 /// Saturation, Color or Luminosity, which mix the inks of a color with each other: as an object, in a visible
-/// fill or stroke, or in a visible shadow or glow. A fill or stroke at 0% opacity and a stroke without a weight
-/// show nothing, unless an effect of that stroke paints by itself. A symbol instance passes the effects of its
-/// topmost fill and topmost stroke to its art when the row is visible and has positive opacity.
+/// fill or stroke, or in a visible shadow or glow. Effects that create pixels can draw for a fill or stroke at
+/// 0% opacity or for a stroke without weight. The resulting image uses the row's mode, and shadows and glows
+/// can draw with their own modes. A symbol instance passes the effects of its topmost fill and topmost stroke
+/// to its art when the row is visible and has positive opacity.
 pub fn blends_inks_together(n: &Node) -> bool {
+    let is_instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
     let mixes = |mode: BlendMode| !mode.is_separable();
     let effects = |list: &[Effect]| {
         list.iter().any(|e| {
@@ -611,7 +613,10 @@ pub fn blends_inks_together(n: &Node) -> bool {
         AppearanceItem::Stroke(s) if s.width <= 0.0 => i.paints_without_input(),
         _ => i.visible() && !i.paint().is_none(),
     };
-    let item = |i: &AppearanceItem| i.opacity() > 0.0 && paints(i) && (mixes(i.blend()) || effects(i.effects()));
+    let item = |i: &AppearanceItem| {
+        let draws = if i.opacity() > 0.0 { paints(i) } else { !is_instance && i.paints_without_input() };
+        draws && (mixes(i.blend()) || effects(i.effects()))
+    };
     let appearance = |ap: &Appearance| effects(&ap.effects) || ap.items.iter().any(item);
     let instance_effects = || {
         let ap = &n.appearance;
@@ -621,7 +626,7 @@ pub fn blends_inks_together(n: &Node) -> bool {
     mixes(n.blend)
         || appearance(&n.appearance)
         || n.type_path_shape().is_some_and(|frame| appearance(&frame.appearance))
-        || matches!(n.kind, NodeKind::SymbolInstance { .. }) && instance_effects()
+        || is_instance && instance_effects()
 }
 
 /// Apply `f` to every colour in the document's art and symbol definitions.
@@ -912,6 +917,13 @@ mod tests {
             *n = Node::new(n.id, NodeKind::Text(Box::new(text)));
         }
 
+        fn rasterize_clear_fill(n: &mut Node) -> &mut crate::FillLayer {
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.opacity = 0.0;
+            fill.effects.push(Effect { id: "rasterize".into(), params: serde_json::json!({"background": "white"}), visible: true });
+            fill
+        }
+
         type Change = fn(&mut Node);
         let cases: [(&str, bool, Change); _] = [
             ("separable modes", false, |_| {}),
@@ -942,6 +954,10 @@ mod tests {
             ("the shadow of a fill", true, |n| {
                 n.appearance.items[0].effects_mut().push(shadow("luminosity"));
             }),
+            ("the shadow of a rasterized fill at 0% opacity", true, |n| {
+                rasterize_clear_fill(n).effects.push(shadow("luminosity"));
+            }),
+            ("the rasterized fill's own mode at 0% opacity", true, |n| rasterize_clear_fill(n).blend = BlendMode::Hue),
             ("the shadow of an unpainted instance fill", true, |n| instance_with_shadow(n, true)),
             ("the shadow of a hidden instance fill", false, |n| instance_with_shadow(n, false)),
             ("the shadow of an instance stroke without a weight", true, |n| {

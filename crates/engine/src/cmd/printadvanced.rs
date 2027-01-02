@@ -358,7 +358,7 @@ pub(crate) struct FlatPlates<'a> {
 
 /// What [`FlatPlates`] makes the process plates from.
 enum ProcessPlates {
-    /// The first process plate determines whether the job needs a page.
+    /// The printed process plates have yet to be checked for transparency.
     Unmade,
     /// The process plates show no transparency. Each takes the outline options by itself.
     NoTransparency,
@@ -381,13 +381,14 @@ impl<'a> FlatPlates<'a> {
     pub(crate) fn of_sheet(&mut self, sheet: usize, output: &mut PreparedNotes) -> Result<Option<Document>> {
         let plan = self.plan;
         let Some(sheet) = plan.sheets.get(sheet) else { return Ok(None) };
-        let Some(plate) = sheet.plate.and_then(|i| plan.plates.get(i)) else { return Ok(None) };
+        let Some(index) = sheet.plate else { return Ok(None) };
+        let Some(plate) = plan.plates.get(index) else { return Ok(None) };
         let pages = super::print::sheet_areas(plan.sheets.iter().filter(|other| other.plate == sheet.plate));
         let Some(ink) = sheet.ink.as_ref().filter(|ink| !ink.spot) else {
             return flatten_plate(plate, self.preset, self.level, &pages, output);
         };
         if matches!(self.process, ProcessPlates::Unmade) {
-            self.process = self.process_page(plate, &pages, output)?;
+            self.process = self.process_page(index, &pages, output)?;
             output.process_plates_apart |= matches!(self.process, ProcessPlates::Each);
         }
         self.left = self.left.saturating_sub(1);
@@ -402,10 +403,27 @@ impl<'a> FlatPlates<'a> {
     }
 
     /// The page of the process inks, flattened for the parts `pages` of the document that the sheets of each
-    /// process plate print. `plate` is one of these plates. There is no page when it shows no transparency.
-    fn process_page(&self, plate: &Document, pages: &[Rect], output: &mut PreparedNotes) -> Result<ProcessPlates> {
-        let o = plate_options(plate, self.preset, self.level)?;
-        if !document_shows_transparency(plate, &o, pages) {
+    /// process plate print. The scan starts at plate `first` and stops at the first printed process plate
+    /// that shows transparency.
+    fn process_page(&self, first: usize, pages: &[Rect], output: &mut PreparedNotes) -> Result<ProcessPlates> {
+        let plan = self.plan;
+        let process = plan.sheets.iter().filter(|sheet| sheet.ink.as_ref().is_some_and(|ink| !ink.spot)).filter_map(|sheet| sheet.plate);
+        let mut seen = BTreeSet::new();
+        let mut transparent = false;
+        for index in std::iter::once(first).chain(process).filter(|&index| seen.insert(index)) {
+            let Some(plate) = plan.plates.get(index) else { continue };
+            let o = plate_options(plate, self.preset, self.level)?;
+            let areas = if index == first {
+                Cow::Borrowed(pages)
+            } else {
+                Cow::Owned(super::print::sheet_areas(plan.sheets.iter().filter(|sheet| sheet.plate == Some(index))))
+            };
+            if document_shows_transparency(plate, &o, &areas) {
+                transparent = true;
+                break;
+            }
+        }
+        if !transparent {
             return Ok(ProcessPlates::NoTransparency);
         }
         // The images of a CMYK page that are made for art with alpha are in screen colors.
@@ -2025,6 +2043,42 @@ fn a_process_page_is_made_when_plates_show_transparency() {
         assert_eq!(matches!(plates.process, ProcessPlates::Page(_)), needs_page, "opacity {opacity}");
         assert!(!notes.process_plates_apart);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn process_plates_flatten_apart_when_only_a_later_plate_shows_transparency() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{Appearance, ColorMode};
+    use vectorcraft_pdf::{PrintOptions, plan};
+
+    let mut set = PrintSettings::default();
+    set.output.mode = OutputMode::Separations;
+    let opts = PrintOptions { settings: set, postscript: true, ..Default::default() };
+    let preset = FlattenOptions::default();
+    let mut doc = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+    let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let square = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0));
+    let mut appearance = Appearance::basic(black, Paint::None, 0.0);
+    let fill = appearance.fill_mut().unwrap();
+    fill.overprint = true;
+    fill.opacity = 0.5;
+    let node = Node::path(doc.alloc_id(), square, appearance);
+    doc.insert(doc.default_layer(), 0, node).unwrap();
+
+    let job = plan(&doc, &opts).unwrap();
+    for (sheet, name, transparent) in [(job.order[0], "Cyan", false), (job.order[3], "Black", true)] {
+        let sheet = &job.sheets[sheet];
+        assert_eq!(sheet.ink.as_ref().unwrap().name, name);
+        let plate = &job.plates[sheet.plate.unwrap()];
+        let options = plate_options(plate, &preset, Level::Three).unwrap();
+        let pages = super::print::sheet_areas(job.sheets.iter().filter(|other| other.plate == sheet.plate));
+        assert_eq!(document_shows_transparency(plate, &options, &pages), transparent, "{name}");
+    }
+    let mut plates = FlatPlates::new(&job, &opts.settings, &preset, Level::Three);
+    let mut notes = PreparedNotes::default();
+    let _ = plates.of_sheet(job.order[0], &mut notes).unwrap();
+    assert!(notes.process_plates_apart);
 }
 
 #[cfg(test)]
