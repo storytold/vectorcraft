@@ -180,6 +180,15 @@ pub fn find_preset(name: &str, saved: &[PdfPreset]) -> Option<PdfPreset> {
     vectorcraft_pdf::builtin_preset(name, APP).or_else(|| saved.iter().find(|p| p.name.eq_ignore_ascii_case(name.trim())).cloned())
 }
 
+/// The name in `names` ([`presets`]) of the preset that [`find_preset`] finds by `name`, for a list that shows the presets
+/// by name. `None` when no preset has it.
+pub fn listed_name<'a>(name: &str, names: &'a [String]) -> Option<&'a str> {
+    let name = name.trim();
+    let default = name.eq_ignore_ascii_case("default").then(|| default_preset_name(APP));
+    let name = default.as_deref().unwrap_or(name);
+    names.iter().find(|listed| listed.eq_ignore_ascii_case(name)).map(String::as_str)
+}
+
 fn preset(cmd: &str, name: &str, saved: &[PdfPreset]) -> Result<PdfSettings> {
     find_preset(name, saved)
         .map(|p| p.settings)
