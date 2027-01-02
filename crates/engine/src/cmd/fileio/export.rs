@@ -1361,13 +1361,13 @@ pub(super) fn note_all_shaded_faces(doc: &Document, held: HeldArt, warnings: &mu
 /// Template layers are excluded. An empty region list checks the whole document.
 pub(crate) fn shows_incomplete_effect(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> bool {
     let scoped = vectorcraft_brush::with_placed_brushes(doc);
-    loses_effect_in(&scoped, &held_art_over(&scoped, regions, held), held)
+    loses_effect_in(&scoped, &held_art_over(&raster_art_over_any(&scoped, regions), &[], held), held)
 }
 
-/// `doc` with the art that `held` lets a file hold over `regions`, including sources whose raster padding
-/// overlaps a region. Template layers are left out. An empty region list includes the whole document.
+/// `doc` with the art shown in `regions` ([`shown_art`]) that `held` lets a file hold. Template layers are left
+/// out. An empty region list includes the whole document.
 fn held_art_over(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> Document {
-    let mut shown = shown_art(&raster_art_over_any(doc, regions), &[], held.hidden);
+    let mut shown = shown_art(doc, regions, held.hidden);
     if let Some(layers) = super::pdf::without_left_out(&shown.layers, held.non_printing) {
         shown.layers = layers;
     }
@@ -1377,8 +1377,9 @@ fn held_art_over(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) ->
 /// Add [`INCOMPLETE_EFFECTS`](vectorcraft_render::effects::INCOMPLETE_EFFECTS) to `warnings`, once, when an
 /// effect in the art over `areas` that `held` lets a picture of `doc` hold could not be applied in full. The
 /// renderer applies effects as it draws and does not count those it leaves incomplete, so this bakes the art
-/// to find them. The art over the areas is looked at only when the whole document has such an effect. The art
-/// of a brush counts for the strokes that draw with it. An empty list shows no art.
+/// to find them. The art over the areas is looked at only when the whole document has such an effect. Members of
+/// a clip group outside its clipping path do not count. The art of a brush counts for the strokes that draw
+/// with it. An empty list shows no art.
 pub(crate) fn note_incomplete_effects(doc: &Document, areas: &[craft_geom::Rect], held: HeldArt, warnings: &mut Vec<String>) {
     use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
 

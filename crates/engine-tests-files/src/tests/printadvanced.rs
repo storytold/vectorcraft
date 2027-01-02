@@ -358,6 +358,37 @@ fn an_image_warns_of_an_effect_left_incomplete_in_the_art_an_object_draws_with()
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// An image shows the members of a clip group only inside its clipping path, so an incomplete effect of a member
+/// outside the path gives no warning.
+#[test]
+fn an_image_warns_of_an_incomplete_effect_in_a_clip_group_only_inside_its_clipping_path() {
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+
+    for (x, want) in [(20.0, 1), (100.0, 0)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let [clip, member, whole] = [10.0, x, 15.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
+        s.edit("Set Up", |d, _| {
+            d.node_mut(clip).unwrap().set_clipping_path(true);
+            let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+            d.node_mut(member).unwrap().appearance.effects = vec![absent];
+            let group = d.alloc_id();
+            d.wrap(&[clip, member, whole], |children| Node::new(group, NodeKind::Group { children, clip: true })).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        for (command, params) in [
+            ("document.export", json!({"format": "png", "artboard": 0})),
+            ("document.export", json!({"format": "psd", "artboard": 0})),
+            ("document.exportForWeb", json!({"format": "png24"})),
+        ] {
+            let out = s.execute(command, &params).unwrap();
+            let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+            assert_eq!(warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count(), want, "a member at {x}, {command} {params}");
+        }
+    }
+}
+
 /// Save for Web tells of an incomplete effect in the slices that it writes, and a PSD of one on a hidden layer that it
 /// keeps.
 #[test]
