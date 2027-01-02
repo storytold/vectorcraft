@@ -111,20 +111,6 @@ pub(super) fn crosshatch_reach(len: f64, passes: u32) -> f64 {
 /// the surroundings they are found against, softened tones and the settled cells.
 pub(super) const INK_CELLS: f64 = SETTLE_CELLS + 8.0;
 
-/// How far Dark Strokes, Ink Outlines (its strokes `len` long) and Sumi-e (its outlines as `width`
-/// and `pressure` say) carry the object's colors.
-pub(super) fn dark_carry() -> f64 {
-    diagonal_reach(LIGHT_LENGTH, 1)
-}
-
-pub(super) fn ink_carry(len: f64) -> f64 {
-    diagonal_reach(INK_LENGTH * len, 1) + 3.0 * CELL
-}
-
-pub(super) fn sumi_carry(width: f64, pressure: f64) -> f64 {
-    diagonal_reach(SUMI_LENGTH, 1) + FRAC_1_SQRT_2 * sumi_outline(width, pressure) + 2.0 * CELL
-}
-
 /// The longest shift (points) Spatter gives along each axis at Spray Radius `radius` (0..25).
 fn spatter_shift(radius: f64) -> f64 {
     1.4 * radius.clamp(0.0, 25.0).sqrt()

@@ -496,14 +496,148 @@ fn outsets_follow_the_object() {
     assert_eq!(fx("blur.smart", json!({"radius": 4})).outset(b), 0.0);
     // The edge modes also read the copy blurred over a wide radius's samples, and take colors from it.
     let edges = fx("blur.smart", json!({"radius": 4, "quality": "low", "blurMode": "edgeOnly"}));
-    assert_eq!((edges.reach(1.0), edges.carries(b)), (Some(5.0), 5.0));
+    assert_eq!((edges.reach(1.0), edges.carries(b, 1.0)), (Some(5.0), 5.0));
     // Two passes, each along the rows and the columns, look 2.5 standard deviations far.
     let low = fx("blur.smart", json!({"radius": 4, "quality": "low"}));
     let reach = 5.0 * 6f64.sqrt();
-    assert!((low.reach(1.0).unwrap() - reach).abs() < 1e-9 && (low.carries(b) - reach).abs() < 1e-9, "{:?}", low.reach(1.0));
+    assert!((low.reach(1.0).unwrap() - reach).abs() < 1e-9 && (low.carries(b, 1.0) - reach).abs() < 1e-9, "{:?}", low.reach(1.0));
     assert_eq!(fx("sharpen.unsharpMask", json!({})).outset(b), 0.0);
     assert_eq!(spin.reach(1.0), None);
     assert_eq!(fx("sharpen.unsharpMask", json!({"radius": 2})).reach(1.0), Some(6.0));
+}
+
+/// A filter that mixes the colors of neighboring pixels says so, also when it keeps the object's
+/// coverage. Each one draws two fields of gray squares that differ in the left half alone: the pixels
+/// that change in the right half lie within the distance that the filter names.
+#[test]
+fn filters_carry_colors_as_far_as_the_art_beside_them_changes_them() {
+    let (w, h) = (96, 48);
+    let bounds = Rect::new(0.0, 0.0, w as f64, h as f64);
+    for (id, params) in [
+        ("artistic.smudgeStick", json!({"intensity": 0})),
+        ("artistic.smudgeStick", json!({"intensity": 10})),
+        ("artistic.filmGrain", json!({"intensity": 10})),
+        ("brushStrokes.darkStrokes", json!({})),
+        ("artistic.sponge", json!({})),
+        ("artistic.paintDaubs", json!({})),
+        ("artistic.paletteKnife", json!({})),
+        ("artistic.dryBrush", json!({})),
+        ("artistic.cutout", json!({})),
+        ("artistic.fresco", json!({})),
+        ("artistic.watercolor", json!({})),
+        ("sketch.stamp", json!({})),
+        ("sketch.basRelief", json!({})),
+        ("sketch.chrome", json!({})),
+        ("sketch.notePaper", json!({})),
+        ("sketch.plaster", json!({})),
+        ("sketch.tornEdges", json!({})),
+        ("pixelate.colorHalftone", json!({})),
+        ("blur.radial", json!({"amount": 100})),
+    ] {
+        let effect = fx(id, params);
+        let drawn = |left: u64| {
+            let tone = |x: usize, y: usize| pixelate::rand(if x < w / 2 { left } else { 1 }, (x / 4) as i64, (y / 4) as i64, 0);
+            let mut out = image(w, h, |x, y| grey((255.0 * tone(x, y)) as u8));
+            effect.apply(&mut out, w, h, &space(w, h));
+            out
+        };
+        let (one, other) = (drawn(2), drawn(3));
+        let changed = (w / 2..w).filter(|x| (0..h).any(|y| at(&one, w, *x, y) != at(&other, w, *x, y))).max();
+        let far = changed.map_or(0, |x| x + 1 - w / 2);
+        let carries = effect.carries(bounds, 1.0);
+        assert!(far > 0, "{id}: the left half changes the right one");
+        assert!(far as f64 <= carries + 1.0, "{id} changes {far} pixels and says {carries}");
+    }
+}
+
+/// Filters that work in cells of the raster grid carry colors farther where its lines are farther apart,
+/// and those that decide each pixel by itself carry none.
+#[test]
+fn the_distance_of_carried_colors_follows_the_raster_grid() {
+    let b = Rect::new(0.0, 0.0, 100.0, 50.0);
+    let carries = |id: &str, line: f64| fx(id, json!({})).carries(b, line);
+    assert!((carries("pixelate.colorHalftone", 2.0) - 2.0 * carries("pixelate.colorHalftone", 1.0)).abs() < 1e-9);
+    assert_eq!((carries("video.deinterlace", 1.0), carries("video.deinterlace", 3.0)), (2.0, 6.0));
+    for id in ["pixelate.mezzotint", "texture.grain", "texture.texturizer", "video.ntscColors"] {
+        assert_eq!(carries(id, 1.0), 0.0, "{id}");
+    }
+    // The whole object's pieces and tones decide these.
+    for id in ["artistic.cutout", "artistic.fresco", "artistic.watercolor", "sketch.chrome", "brushStrokes.inkOutlines", "brushStrokes.sumiE"] {
+        assert_eq!(carries(id, 1.0), 100.0, "{id}");
+    }
+    // Intensity lightens a share of the object's tones.
+    let lightened = |id: &str, intensity: f64| fx(id, json!({"intensity": intensity})).carries(b, 1.0);
+    assert_eq!([0.0, 1.0].map(|i| lightened("artistic.filmGrain", i)), [0.0, 100.0]);
+    let near = lightened("artistic.smudgeStick", 0.0);
+    assert!(near > 0.0 && near < 50.0, "{near}");
+    assert_eq!(lightened("artistic.smudgeStick", 1.0), 100.0);
+}
+
+/// In pixels five points wide the slopes and the softenings of the Sketch filters read the pixels beside
+/// a pixel, and the distance that the filter names holds them.
+#[test]
+fn the_distance_of_carried_colors_holds_the_pixels_beside_a_wide_one() {
+    let (w, h, px) = (40, 20, 5.0);
+    let bounds = Rect::new(0.0, 0.0, px * w as f64, px * h as f64);
+    let wide = PixelSpace {
+        to_doc: Affine::scale(px),
+        px,
+        center: bounds.center(),
+        size: bounds.size().to_vec2(),
+        extent: 0.5 * bounds.width().hypot(bounds.height()),
+        ..space(w, h)
+    };
+    for (id, params) in
+        [("sketch.basRelief", json!({"detail": 15, "smoothness": 1})), ("sketch.notePaper", json!({})), ("sketch.plaster", json!({"smoothness": 1}))]
+    {
+        let effect = fx(id, params);
+        // Gray rows, black and white by turns in the column beside the right half in one of the two.
+        let drawn = |beside: [u8; 2]| {
+            let mut out = image(w, h, |x, y| grey(if x + 1 == w / 2 { beside[y / 4 % 2] } else { 40 + 160 * (y / 4 % 2) as u8 }));
+            effect.apply(&mut out, w, h, &wide);
+            out
+        };
+        let (one, other) = (drawn([0, 255]), drawn([255, 0]));
+        let changed = (w / 2..w).filter(|x| (0..h).any(|y| at(&one, w, *x, y) != at(&other, w, *x, y))).max();
+        // From the middle of the last pixel that changes to the column.
+        let far = px * (changed.map_or(0, |x| x + 1 - w / 2) as f64 - 0.5);
+        let carries = RasterFx::Pixel(effect.clone()).carries_on(bounds, crate::PixelGrid { px, line: 1.0 });
+        assert!(far > 0.0, "{id}: the column changes the pixels beside it");
+        assert!(far <= carries, "{id} changes pixels {far} points away and says {carries}");
+    }
+
+    // A 4 × 4 raster at 5 pt per pixel has a center 10√2 pt from a corner and 10 pt from a side.
+    // The 35° spin has an outset of 10√2 - 10 = 4.14 pt and a spin chord of
+    // 20√2 sin(35° / 4) = 4.30 pt. The chord is larger, so a spin mixes colors up to 4.30 pt apart.
+    // The 40% zoom has an outset of 10√2 × (exp(ln(1.4)) - 1) = 5.66 pt.
+    //
+    // In pixels relative to the blur center, spin samples from (1.5, 0.5) at angles from -17.5° to
+    // 17.5°. At 13.125° through 17.5° the sample is between the centers at x = 0.5 and 1.5,
+    // y = 0.5 and 1.5. Bilinear interpolation gives the input at (0.5, 1.5) at least 0.05 weight.
+    // Zoom scales (1.5, 1.5) by exp(t × ln(1.4)) for t from -0.5 to 0.5. For t from -0.5 to
+    // -0.375, both coordinates are between 1.26 and 1.33, so the input at (0.5, 0.5) has
+    // a weight greater than 0.03. Best quality takes at least four of its 32 samples in each
+    // interval, enough for the output to change even after rounding to a byte.
+    //
+    // Both input centers are 5√2 = 7.07 pt from their output centers. The stated distance is the
+    // spin chord or the zoom outset, 5√2 pt for interpolation and 5 pt for partial coverage
+    // together: 16.37 pt for spin and 17.73 pt for zoom.
+    let side = 4;
+    let bounds = Rect::new(0.0, 0.0, px * side as f64, px * side as f64);
+    let coarse = PixelSpace { center: bounds.center(), size: bounds.size().to_vec2(), extent: 0.5 * bounds.width().hypot(bounds.height()), ..wide };
+    let grid = crate::PixelGrid { px, line: 1.0 };
+    for (method, amount, (sx, sy), (tx, ty)) in [("spin", 35, (2, 3), (3, 2)), ("zoom", 40, (2, 2), (3, 3))] {
+        let effect = fx("blur.radial", json!({"method": method, "amount": amount, "quality": "best"}));
+        let drawn = |tone| {
+            let mut out = image(side, side, |x, y| grey(if (x, y) == (sx, sy) { tone } else { 0 }));
+            effect.apply(&mut out, side, side, &coarse);
+            at(&out, side, tx, ty)
+        };
+        assert_ne!(drawn(0), drawn(255), "{method}: the diagonal input changes the output");
+        let far = px * (sx.abs_diff(tx) as f64).hypot(sy.abs_diff(ty) as f64);
+        let carries = RasterFx::Pixel(effect).carries_on(bounds, grid);
+        assert!(far <= carries, "{method} changes a pixel {far} points away and says {carries}");
+    }
 }
 
 #[test]
@@ -3089,7 +3223,7 @@ fn brush_strokes_outsets() {
         assert_eq!(f.reach(1.0).is_none(), whole, "{id}");
         assert!(f.reach(1.0).is_none_or(|r| r > 0.0), "{id}");
         // Within the shape, the strokes and the spray carry colors along.
-        assert!(f.carries(b) > 1.0, "{id}: {}", f.carries(b));
+        assert!(f.carries(b, 1.0) > 1.0, "{id}: {}", f.carries(b, 1.0));
     }
 }
 

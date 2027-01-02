@@ -22,10 +22,11 @@ pub use vectorcraft_tools::builder::is_live_group;
 
 use super::analysis::{
     Clips, Faces, LiveClipWork, OutlineOutput, OutlinedInPlace, Scratch, TOO_MANY_GRAPHICS, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clear_shape,
-    clip_outline_path, clips_by, clips_nothing_shown, clips_unpainted_art, drop_hidden_art, effects_bounds, effects_grid, effects_mix_members,
-    effects_source, enclosing_transparency, finite, flatten_groups, fully_transparent, has_effects, holds_graphics, holds_live_type, masked,
-    members_beside_clip, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, painted_clipping_piece,
-    painted_clips, reach, region_unpainted, shows_nothing, shows_see_through_pixels, shows_transparent_tiles,
+    clip_outline_path, clips_by, clips_nothing_shown, clips_unpainted_art, depends_on_source_kinds, drop_hidden_art, effects_bounds, effects_grid,
+    effects_mix_members, effects_source, enclosing_transparency, finite, flatten_groups, fully_transparent, has_effects, holds_graphics,
+    holds_live_type, masked, members_beside_clip, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping, painted,
+    painted_clipping_piece, painted_clips, reach, region_unpainted, shows_nothing, shows_see_through_pixels, shows_transparent_tiles,
+    source_kind_matters,
 };
 use super::clear_art::{DrawnDefinitions, drawn_root, draws_nothing, without_clear_art};
 use super::compose::{
@@ -4911,6 +4912,9 @@ fn draws_bitmap_itself(n: &Node) -> bool {
 struct BitmapReach {
     /// One of the brushes can paint see-through art ([`can_paint_see_through`]).
     see_through_brush: bool,
+    /// A live object would make other art of its sources once they are replaced by their art
+    /// ([`super::analysis::reads_source_kinds`]).
+    source_kinds: bool,
     all_resources: bool,
     patterns: HashSet<String>,
     symbols: HashSet<String>,
@@ -4953,11 +4957,12 @@ fn bitmap_appearance_resources<'a>(
 }
 
 /// Whether only the renderer can draw the coverage of `art` of `doc`: the art draws a transparent
-/// Bitmap ([`reaches_transparent_bitmap`]), or a stroke in it names a brush that can paint
-/// see-through art, which [`opaque`] does not reach.
+/// Bitmap ([`reaches_transparent_bitmap`]), a stroke in it names a brush that can paint
+/// see-through art, which [`opaque`] does not reach, or a blend or Repeat in it would make other
+/// shapes of outlined type ([`super::analysis::reads_source_kinds`]).
 fn needs_rendered_coverage(doc: &Document, art: &[Node]) -> bool {
     let mut seen = BitmapReach::default();
-    reaches_transparent_bitmap(doc, doc, "", art.iter(), &mut seen, &BrushLookup::default()) || seen.see_through_brush
+    reaches_transparent_bitmap(doc, doc, "", art.iter(), &mut seen, &BrushLookup::default()) || seen.see_through_brush || seen.source_kinds
 }
 
 /// [`reaches_transparent_bitmap`] for `art` of `doc`.
@@ -4966,7 +4971,8 @@ fn uses_transparent_bitmap(doc: &Document, art: &[Node]) -> bool {
     reaches_transparent_bitmap(doc, doc, "", art.iter(), &mut BitmapReach::default(), &BrushLookup::default())
 }
 
-/// Walk a batch of art, collecting referenced brushes and placements for later traversal.
+/// Walks a batch of art and collects referenced brushes and placements for later traversal.
+/// Only child nodes inherit whether an ancestor reads its source kinds.
 fn walk_bitmap_nodes<'a>(
     doc: &'a Document,
     namespace: &str,
@@ -4976,21 +4982,22 @@ fn walk_bitmap_nodes<'a>(
     brushes: &mut Vec<Arc<Brush>>,
     placements: &mut Vec<vectorcraft_doc::PlacedDocument>,
 ) -> bool {
-    let mut pending: Vec<&'a Node> = roots.collect();
-    while let Some(n) = pending.pop() {
+    let mut pending: Vec<(&Node, bool)> = roots.map(|n| (n, false)).collect();
+    while let Some((n, has_source_reader)) = pending.pop() {
         if draws_bitmap_itself(n) {
             return true;
         }
+        seen.source_kinds = seen.source_kinds || (has_source_reader && source_kind_matters(n));
         if !seen.all_resources && can_paint_new_resources(n) {
             seen.all_resources = true;
             for p in &doc.patterns {
                 if seen.patterns.insert(p.name.clone()) {
-                    pending.extend(p.art.iter().map(Arc::as_ref));
+                    pending.extend(p.art.iter().map(|art| (art.as_ref(), false)));
                 }
             }
             for s in &doc.symbols {
                 if seen.symbols.insert(s.name.clone()) {
-                    pending.push(&s.art);
+                    pending.push((s.art.as_ref(), false));
                 }
             }
             for b in vectorcraft_brush::library(doc) {
@@ -5039,20 +5046,21 @@ fn walk_bitmap_nodes<'a>(
             if seen.patterns.insert(name.to_owned())
                 && let Some(p) = doc.pattern(name)
             {
-                pending.extend(p.art.iter().map(Arc::as_ref));
+                pending.extend(p.art.iter().map(|art| (art.as_ref(), false)));
             }
         }
         for name in symbols {
             if let Some(s) = doc.symbols.iter().find(|s| s.name == name)
                 && seen.symbols.insert(name)
             {
-                pending.push(&s.art);
+                pending.push((s.art.as_ref(), false));
             }
         }
         if let Some(mask) = &n.extras().mask {
-            pending.push(&mask.art);
+            pending.push((mask.art.as_ref(), false));
         }
-        pending.extend(n.children().into_iter().flatten().map(Arc::as_ref));
+        let children_are_sources = has_source_reader || depends_on_source_kinds(n);
+        pending.extend(n.children().into_iter().flatten().map(|child| (child.as_ref(), children_are_sources)));
     }
     false
 }
@@ -5061,7 +5069,8 @@ fn walk_bitmap_nodes<'a>(
 /// symbols, brushes and placed documents it uses, each followed through its own art. A painted
 /// plug-in can reference any resource in its document. `top` holds the files of placed documents,
 /// with their local placement keys qualified by `namespace`. When it returns `false`, `seen` tells
-/// whether any of those brushes can paint see-through art.
+/// whether any of those brushes can paint see-through art, and whether any of that art is a live
+/// object that [`reads_source_kinds`](super::analysis::reads_source_kinds).
 fn reaches_transparent_bitmap<'a>(
     top: &Document,
     doc: &'a Document,
@@ -5091,6 +5100,7 @@ fn reaches_transparent_bitmap<'a>(
             reaches_transparent_bitmap(top, &source.doc, &namespace, std::iter::once(source.art.as_ref()), &mut inner, &BrushLookup::default());
         seen.placements = inner.placements;
         seen.see_through_brush |= inner.see_through_brush;
+        seen.source_kinds |= inner.source_kinds;
         if found {
             return true;
         }
@@ -10979,6 +10989,55 @@ mod tests {
             id: "rasterize".into(),
             params: json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": ppi}),
             visible: true,
+        }
+    }
+
+    /// Coverage of a blend of a shape and type covers the steps that the blend draws, wherever the blend is.
+    #[test]
+    fn flatten_coverage_keeps_the_steps_of_a_blend_with_type() {
+        use vectorcraft_doc::{BlendSpacing, BlendSpec, CharStyle, RepeatSpec, TextObject};
+
+        let region = Rect::new(0.0, 0.0, 120.0, 60.0);
+        let live_options = FlattenOptions { preserve_alpha: true, anti_alias: true, ..Default::default() };
+        for what in ["an object", "a symbol", "a pattern", "a key of a blend", "a Repeat"] {
+            let draw = |opacity: f32| {
+                let mut d = Document::new(region.width(), region.height());
+                let black = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                let shape = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(4.0, 14.0, 34.0, 44.0)), black());
+                let text = TextObject::point(craft_geom::Point::new(74.0, 44.0), "A", CharStyle { size: 40.0, ..Default::default() });
+                let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+                let steps = |n| BlendSpec { spacing: BlendSpacing::Steps(n), ..Default::default() };
+                let mut blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![Arc::new(shape), Arc::new(text)], spec: steps(3).into() });
+                blend.opacity = opacity;
+                let art = match what {
+                    "a symbol" => {
+                        d.symbols.push(Symbol { name: "Steps".into(), art: Arc::new(blend), dynamic: false });
+                        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Steps".into(), xf: Default::default() })
+                    }
+                    "a pattern" => {
+                        d.patterns.push(PatternDef::new("Steps", vec![Arc::new(blend)]));
+                        let paint = Paint::Pattern { pattern: "Steps".into(), xf: Affine::IDENTITY };
+                        Node::path(d.alloc_id(), shapes::rectangle(region), Appearance::basic(paint, Paint::None, 0.0))
+                    }
+                    "a key of a blend" => {
+                        let dot = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(110.0, 2.0, 116.0, 8.0)), black());
+                        Node::new(d.alloc_id(), NodeKind::Blend { children: vec![Arc::new(blend), Arc::new(dot)], spec: steps(1).into() })
+                    }
+                    "a Repeat" => Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(blend)], 4.0, 4.0))),
+                    _ => blend,
+                };
+                (d, art)
+            };
+            let (d, opaque_art) = draw(1.0);
+            let live = coverage_png(&d, &[opaque_art], region, &live_options);
+            assert!(live.pixels().filter(|p| p.0[3] == 255).count() > 1000, "{what}: the blend draws");
+            for opacity in [1.0, 0.5] {
+                let (d, art) = draw(opacity);
+                let flat = flatten_coverage_png(&d, &[art], region);
+                assert_eq!(flat.dimensions(), live.dimensions());
+                let changed = live.pixels().zip(flat.pixels()).filter(|(a, b)| a.0[3].abs_diff(b.0[3]) > 32).count();
+                assert_eq!(changed, 0, "{what} at opacity {opacity}: pixels that the coverage covers in another way");
+            }
         }
     }
 

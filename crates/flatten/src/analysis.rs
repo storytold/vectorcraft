@@ -1326,7 +1326,11 @@ impl Scratch {
             NodeKind::Text(_) => self.outlined_type(n, faces),
             NodeKind::SymbolInstance { symbol, .. } => self.instance_art(n, symbol, output, faces),
             NodeKind::PlacedDocument(p) => self.placed_art(n, p, output),
-            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) if !self.preparing => {
+            // Its members are converted next, so a live object that reads them as they are is
+            // evaluated first.
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_)
+                if !self.preparing || (!self.inspecting && reads_source_kinds(n)) =>
+            {
                 let Some((expanded, failures)) = self.live_art(n, output) else {
                     if self.clipping {
                         self.clip_refused = true;
@@ -1482,9 +1486,13 @@ impl Scratch {
             if let Some(previous) = previous_failed_bakes {
                 self.failed_bakes = previous;
             }
-            if let Some(ch) = Arc::make_mut(&mut m).children_mut() {
+            let made = Arc::make_mut(&mut m);
+            // An envelope maps from the box of its content, and the members as art can have another one.
+            let source = vectorcraft_doc::live::envelope_source(made);
+            if let Some(ch) = made.children_mut() {
                 *ch = children;
             }
+            vectorcraft_doc::live::keep_envelope_source(made, source);
         }
         self.preserve_strokes = previous;
         self.faces = outer_faces;
@@ -2399,6 +2407,36 @@ fn clip_around_art(children: &mut [Arc<Node>], at: usize) {
     (path.visible, path.name) = (clip.visible, clip.name.clone());
     path.set_clipping_path(clip.is_clipping_path());
     *clip = Arc::new(path);
+}
+
+/// Returns whether the live object can draw differently depending on the kinds of its sources.
+/// A blend uses the kinds of its keys. A Repeat other than a Mirror places copies by the bounds of its source.
+pub(super) fn depends_on_source_kinds(n: &Node) -> bool {
+    use vectorcraft_doc::pattern::RepeatKind;
+
+    match &n.kind {
+        NodeKind::Blend { .. } => true,
+        NodeKind::Repeat(spec) => !matches!(spec.kind, RepeatKind::Mirror { .. }),
+        _ => false,
+    }
+}
+
+/// Returns whether replacing the source with its art can change how a live object uses it.
+pub(super) fn source_kind_matters(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
+}
+
+/// Returns whether a live object has type, symbol instances, or placed documents in its sources
+/// and can draw differently when those sources are replaced by their art.
+pub(super) fn reads_source_kinds(n: &Node) -> bool {
+    let mut pending: Vec<&Node> = n.children().filter(|_| depends_on_source_kinds(n)).into_iter().flatten().map(Arc::as_ref).collect();
+    while let Some(n) = pending.pop() {
+        if source_kind_matters(n) {
+            return true;
+        }
+        pending.extend(n.children().into_iter().flatten().map(Arc::as_ref));
+    }
+    false
 }
 
 /// What [`Scratch::plain_start`] makes of an object before its members are converted.
@@ -3831,12 +3869,9 @@ pub fn painted(n: &Node) -> Option<Rect> {
     craft_geom::union_opt(Some(b), drawn)
 }
 
-/// Where the effects `fx` on art over `bounds` paint: each around what the ones before it painted.
-fn effects_spread(fx: &[effects::RasterFx], bounds: Rect) -> Rect {
-    fx.iter().fold(bounds, |b, fx| {
-        let o = fx.outset(b);
-        b.inflate(o, o)
-    })
+/// Returns the painted bounds after applying each effect in order with raster grid spacing `line`.
+fn effects_spread(fx: &[effects::RasterFx], bounds: Rect, line: f64) -> Rect {
+    fx.iter().fold(bounds, |b, fx| fx.spread(b, line))
 }
 
 /// The largest pixels that the effects `fx` on art over `bounds` run on when it is drawn on `grid`:
@@ -3845,7 +3880,7 @@ fn effects_pixels(fx: &[effects::RasterFx], bounds: Rect, grid: effects::PixelGr
     if fx.is_empty() {
         return grid;
     }
-    effects::PixelGrid { px: vectorcraft_render::effect_pixel(effects_spread(fx, bounds), grid.px), ..grid }
+    effects::PixelGrid { px: vectorcraft_render::effect_pixel(effects_spread(fx, bounds, grid.line), grid.px), ..grid }
 }
 
 /// The largest pixels that art over `bounds` with the effects `fx` is drawn in on `grid`: a
@@ -3875,7 +3910,7 @@ fn each_effect(
     far: impl Fn(&effects::RasterFx, Rect, effects::PixelGrid) -> f64,
 ) -> Vec<f64> {
     let grid = effects_pixels(fx, bounds, grid);
-    fx.iter().enumerate().map(|(i, one)| far(one, effects_spread(&fx[..i], bounds), grid.before(&fx[i + 1..]))).collect()
+    fx.iter().enumerate().map(|(i, one)| far(one, effects_spread(&fx[..i], bounds, grid.line), grid.before(&fx[i + 1..]))).collect()
 }
 
 /// How far the raster effects of the group or layer `n`, drawn on `grid`, and those of its fills and
@@ -3904,14 +3939,21 @@ pub(super) fn effects_bounds(symbols: &vectorcraft_doc::SymbolBoxes, n: &Node, b
 /// Where art in `n` can lie that `n` or its effects and those of its fills and strokes paint on
 /// `shown`. `bounds` is where `n` paints without its effects, and `whole` what its own effects run
 /// on ([`effects_bounds`]). A shadow is also cast by the effects before it in the list, and the
-/// effects of `n` apply to what its fills and strokes paint with theirs. `n` is drawn on `grid`.
+/// effects of `n` apply to what its fills and strokes paint with theirs. An effect whose pixels
+/// anything in the object can decide reads all of it when it paints on `shown`. `n` is drawn on `grid`.
 pub(super) fn effects_source(n: &Node, shown: Rect, (bounds, whole): (Rect, Rect), grid: effects::PixelGrid) -> Rect {
     let own = effects_grid(&effects::raster_effects_of(&n.appearance.effects, n.id.0), whole, grid);
     let before = |shown: Rect, fx: &[Effect], bounds: Rect, grid: effects::PixelGrid| {
         let fx = effects::raster_effects_of(fx, n.id.0);
         let reads = effects_reads(&fx, bounds, grid);
-        fx.iter().zip(reads).rev().fold(shown, |shown, (fx, reads)| {
-            shown.union(match fx {
+        // The edge of what an effect paints can color a pixel in part.
+        let edge = effects_grid(&fx, bounds, grid).px.max(1.0);
+        fx.iter().zip(reads).enumerate().rev().fold(shown, |shown, (i, (one, reads))| {
+            shown.union(match one {
+                _ if one.reads_whole_object(grid.line) => {
+                    let on_shown = touch(&shown, &effects_spread(&fx[..=i], bounds, grid.line).inflate(edge, edge));
+                    if on_shown { effects_spread(&fx[..i], bounds, grid.line) } else { shown }
+                }
                 effects::RasterFx::DropShadow { dx, dy, .. } => {
                     let reach = reads - dx.abs().max(dy.abs());
                     (shown - craft_geom::Vec2::new(*dx, *dy)).inflate(reach, reach)
@@ -4803,9 +4845,9 @@ mod tests {
             n.appearance.effects = vec![Effect { id: id.into(), params: serde_json::json!({"radius": radius}), visible: true }];
             let source = effects_source(&n, page, (page, page), grid);
             assert_eq!(source, page.inflate(reach, reach), "{id} with radius {radius} on {px} pt pixels");
-            // Only Unsharp Mask takes colors from there.
+            // Feather takes no colors from there.
             let carries = effects_carry(&effects::raster_effects(&n.appearance.effects), page, grid);
-            assert_eq!(carries, [if id == "sharpen.unsharpMask" { reach } else { 0.0 }], "{id} with radius {radius} on {px} pt pixels");
+            assert_eq!(carries, [if id == "stylize.feather" { 0.0 } else { reach }], "{id} with radius {radius} on {px} pt pixels");
         }
         // Inner Glow blurs the outline around the art, unless it is at zero opacity. Outer Glow also grows it by
         // a quarter of a grid pixel, which reads the whole pixels that this reaches into.
@@ -4822,6 +4864,48 @@ mod tests {
             let source = effects_source(&n, page, (page, page), effects::PixelGrid { px, line: 1.0 });
             assert_eq!(source, page.inflate(reach, reach), "{id} at {opacity}% with blur {blur} on {px} pt pixels");
         }
+    }
+
+    /// Filters that turn a share of the object's tones black, or cut it in flat pieces, read the art
+    /// that lies far past the page, with what a blur before them paints around it.
+    #[test]
+    fn the_source_of_an_effect_that_reads_the_whole_object_is_the_whole_object() {
+        let page = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let object = Rect::new(-50.0, -20.0, 900.0, 300.0);
+        let grid = effects::PixelGrid { px: 1.0, line: 1.0 };
+        let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+        let source_in = |object: Rect, list: Vec<Effect>, grid: effects::PixelGrid| {
+            let mut n = Node::group(vectorcraft_doc::NodeId(1), vec![]);
+            n.appearance.effects = list;
+            effects_source(&n, page, (object, object), grid)
+        };
+        let source = |list: Vec<Effect>| source_in(object, list, grid);
+        for id in ["brushStrokes.darkStrokes", "brushStrokes.sumiE", "artistic.cutout", "artistic.fresco", "artistic.smudgeStick", "sketch.chrome"] {
+            let filter = effect(id, serde_json::json!({}));
+            assert_eq!(source(vec![filter.clone()]), object, "{id}");
+            let blur = effect("blur.gaussian", serde_json::json!({"radius": 10}));
+            // An object beside the page paints nothing on it, unless a blur after the filter spreads it there.
+            let beside = Rect::new(20.0, 0.0, 90.0, 10.0);
+            assert_eq!(source_in(beside, vec![filter.clone()], grid), page, "{id} beside the page");
+            assert_eq!(source_in(beside, vec![filter.clone(), blur.clone()], grid).x1, beside.x1, "{id} beside the page before a blur");
+            assert_eq!(source(vec![filter, blur.clone()]), object.union(page.inflate(15.0, 15.0)), "{id} before a blur");
+            let filter = effect(id, serde_json::json!({}));
+            assert_eq!(source(vec![blur, filter]), object.inflate(30.0, 30.0), "{id} after a blur");
+        }
+        // Without an intensity, Smudge Stick takes its tones from nearby.
+        let near = source(vec![effect("artistic.smudgeStick", serde_json::json!({"intensity": 0}))]);
+        assert!(near.x1 > page.x1 && near.x1 < 100.0, "{near:?}");
+
+        // Each glow extends the painted bounds by 3 pt for blur and 2 pt for silhouette growth (one quarter of 8 pt).
+        // After five glows, Cutout's left edge is at 34 - 5 * 5 = 9 pt, inside the page. Blur alone and the 8 pt
+        // allowance for partial pixel coverage would give 34 - 5 * 3 - 8 = 11 pt, outside the page.
+        // Local reads include one 8 pt pixel for blur and one for growth per glow, so the right edge is only 10 + 5 * 16 = 90 pt.
+        let beside = Rect::new(34.0, 0.0, 200.0, 10.0);
+        let coarse = effects::PixelGrid { px: 8.0, line: 8.0 };
+        let mut list = vec![effect("stylize.outerGlow", serde_json::json!({"blur": 2, "opacity": 75})); 5];
+        list.push(effect("artistic.cutout", serde_json::json!({})));
+        let glowed = source_in(beside, list, coarse);
+        assert_eq!(glowed.union(beside), glowed);
     }
 
     /// The renderer filters what a member's blurs and a fill's paint past the object too, so the
@@ -4853,7 +4937,8 @@ mod tests {
     }
 
     /// A zoomed Radial Blur of 100 paints half the diagonal of what it runs on past it, so each one
-    /// makes a square 1 + √2 times as wide, and the next one paints that much farther.
+    /// makes a square 1 + √2 times as wide, and the next one paints that much farther. Each distance
+    /// also holds the √2 pixels that the blur interpolates across and one pixel for the art's edge.
     #[test]
     fn effects_are_measured_around_what_the_ones_before_them_paint() {
         let zoom = Effect { id: "blur.radial".into(), params: serde_json::json!({"amount": 100, "method": "zoom"}), visible: true };
@@ -4863,9 +4948,10 @@ mod tests {
         let wider = 1.0 + std::f64::consts::SQRT_2;
         let carries = effects_carry(&fx, square(side), grid);
         let first = side * std::f64::consts::FRAC_1_SQRT_2;
-        assert!((carries[0] - first).abs() < 1e-6 && (carries[1] - first * wider).abs() < 1e-6, "{carries:?}");
         let px = vectorcraft_render::effect_pixel(square(side * wider * wider), grid.px);
         assert!(px > grid.px, "the art is drawn in larger pixels");
+        let beside = (std::f64::consts::SQRT_2 + 1.0) * px;
+        assert!((carries[0] - first - beside).abs() < 1e-6 && (carries[1] - first * wider - beside).abs() < 1e-6, "{carries:?}");
         assert!((effects_pixels(&fx, square(side), grid).px - px).abs() < 1e-9, "the pixels of what both paint: {px}");
     }
 

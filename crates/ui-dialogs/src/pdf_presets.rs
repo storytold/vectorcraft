@@ -109,7 +109,7 @@ fn run(app: &mut VectorcraftApp, event: &ManagerEvent, current: &str) -> Result<
             let above = preset_manager::above(i, builtin_presets(APP).len());
             Ok(app.session().pdf_presets().get(above).map(|p| p.name.clone()))
         }
-        ManagerAction::Import => preset_manager::import(app, KEY, "pdf.preset.import", "PDF presets", PRESET_EXTS),
+        ManagerAction::Import => preset_manager::import(app, KEY, "pdf.preset.import", "PDF presets", "PDF presets", PRESET_EXTS),
         ManagerAction::Export => preset_manager::export(app, "pdf.preset.export", PRESET_FORMAT, current),
     }
 }

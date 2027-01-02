@@ -94,7 +94,9 @@ fn run(app: &mut VectorcraftApp, event: &ManagerEvent, current: &str) -> Result<
             let above = preset_manager::above(i, FlattenOptions::PRESETS.len());
             Ok(app.session().flattener_presets().get(above).map(|p| p.name.clone()))
         }
-        ManagerEvent::Action(ManagerAction::Import) => preset_manager::import(app, KEY, "flattener.presets.import", "Flattener presets", PRESET_EXTS),
+        ManagerEvent::Action(ManagerAction::Import) => {
+            preset_manager::import(app, KEY, "flattener.presets.import", "flattener presets", "Flattener presets", PRESET_EXTS)
+        }
         ManagerEvent::Action(ManagerAction::Export) => preset_manager::export(app, "flattener.presets.export", PRESET_FORMAT, current),
         // A new name that is taken or a built-in one is refused by the command.
         ManagerEvent::Rename(name) if name.trim() == current => Ok(None),

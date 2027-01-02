@@ -57,7 +57,7 @@ use super::faces::{KeptFaces, Unexpanded};
 use super::intertwine::{Arrivals, fit_expanded_wraps};
 use super::menucmds::squash;
 use super::object::as_clipping_path;
-use super::pathops::{assemble, node_path, outlinable, outline_stroke_except, replace_leaves, styled_copy, with_transparency, with_trim_param};
+use super::pathops::{assemble, node_path, outlinable, outline_stroke_except, replace_leaves, styled_copy, with_item_look, with_trim_param};
 use super::place::document::Passes;
 use super::textwrap_results::{WRAPS_DROPPED, append_warning, fit_made_wraps, note_dropped, warn_dropped, with_dropped};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_selection, number_or, switch_or, text_param};
@@ -2199,7 +2199,7 @@ fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node
 }
 
 /// Gradient fill `f` (gradient `g`) of path `l` (outline `path`, box `bounds`) as art, with the
-/// fill's opacity, blend mode and effects other than geometry effects ([`fill_effects`]).
+/// fill's opacity, blend mode and effects other than geometry effects ([`fill_effects`], [`with_item_look`]).
 fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &FillLayer, g: &GradientPaint, to: GradientTo) -> Option<Node> {
     let (content, inks) = noting_inks(|| {
         if g.gradient.kind == GradientKind::Freeform {
@@ -2220,8 +2220,7 @@ fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &F
         let children = std::iter::once(clip).chain(content).map(Arc::new).collect();
         Node::new(d.alloc_id(), NodeKind::Group { children, clip: true })
     };
-    let mut art = with_transparency(d, art, f.opacity, f.blend);
-    art.appearance.effects = fill_effects(l, f);
+    let art = with_item_look(d, art, f.opacity, f.blend, fill_effects(l, f), |_, _| false);
     note_inks(inks);
     Some(art)
 }

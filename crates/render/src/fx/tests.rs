@@ -5,6 +5,8 @@ use serde_json::json;
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node};
 
+use vectorcraft_effects::PixelGrid;
+
 use super::{DRAG_PIXEL_BUDGET, Drawn, PIXEL_BUDGET, drag_scale, filter_region, filter_region_within, pan_margin};
 use crate::tests_fontchange::{fonts_steady, with_fonts_unchanged};
 use crate::{RenderOptions, Rendered, Renderer, effects};
@@ -11230,7 +11232,7 @@ fn a_view_keeps_the_content_that_glass_after_it_shifts_in() {
     let fx = |id: &str, params: serde_json::Value| vectorcraft_effects::raster_effects(&[Effect { id: id.into(), params, visible: true }]);
     let glass = fx("distort.glass", json!({"distortion": 20}));
     let whole = view.inflate(1000.0, 1000.0);
-    let window = |fx: &[_], px: f64| super::raster::carried_window(view, whole, fx, 1.0, px);
+    let window = |fx: &[_], px: f64| super::raster::carried_window(view, whole, fx, PixelGrid { px, line: 1.0 }, 1.0);
     assert_eq!(window(&glass, 0.0), view.inflate(60.0, 60.0));
     let shadow = fx("stylize.dropShadow", json!({}));
     let past = window(&shadow, 0.0).x1 - view.x1;
@@ -11249,7 +11251,7 @@ fn the_window_before_a_narrow_step_reaches_the_adjacent_pixel() {
     let view = Rect::new(0.0, 0.0, 10.0, 10.0);
     let whole = view.inflate(100.0, 100.0);
     let fx = |id: &str, params: serde_json::Value| vectorcraft_effects::raster_effects(&[Effect { id: id.into(), params, visible: true }]);
-    let window = |fx: &[_], px: f64| super::raster::carried_window(view, whole, fx, 1.0, px);
+    let window = |fx: &[_], px: f64| super::raster::carried_window(view, whole, fx, PixelGrid { px, line: 1.0 }, 1.0);
     for (id, params) in [
         ("blur.gaussian", json!({"radius": 0.5})),
         ("stylize.dropShadow", json!({"x": 0, "y": 0, "blur": 0.5})),
@@ -11276,6 +11278,56 @@ fn the_window_before_a_narrow_step_reaches_the_adjacent_pixel() {
     // Craquelure softens tones that it has softened, and reads its surface a pixel farther.
     let past = window(&fx("texture.craquelure", json!({"crackSpacing": 5})), 12.0).x1 - view.x1;
     assert!(past >= 3.0 * 12.0 - 1e-9, "{past} pt around the view, for pixels 12 pt wide");
+}
+
+/// The effects look along the axes of their raster, which are those of the view. In a turned view
+/// the content drawn for them holds every pixel that they look at, and in an upright one no more.
+#[test]
+fn a_turned_view_keeps_the_content_that_the_effects_after_it_look_at() {
+    use crate::frame::turned_by;
+    let fx = vectorcraft_effects::raster_effects(&[Effect { id: "distort.glass".into(), params: json!({"distortion": 20}), visible: true }]);
+    let whole = Rect::new(-1e4, -1e4, 1e4, 1e4);
+    for scale in [0.5, 2.0] {
+        for degrees in [0.0_f64, 30.0, 45.0, 90.0, 200.0] {
+            let view = Affine::rotate(degrees.to_radians()) * Affine::scale(scale);
+            let back = view.inverse();
+            let shown = Rect::new(0.0, 0.0, 100.0, 100.0);
+            // Pixels of no size, so that the distance of the filter counts alone.
+            let grid = PixelGrid { px: 0.0, line: 1.0 };
+            let window = super::raster::carried_window(back.transform_rect_bbox(shown), whole, &fx, grid, turned_by(view));
+            // Glass takes colors from 60 pt away.
+            let looked = back.transform_rect_bbox(shown.inflate(60.0 * scale, 60.0 * scale));
+            let left = [looked.x0 - window.x0, looked.y0 - window.y0, window.x1 - looked.x1, window.y1 - looked.y1];
+            for more in left {
+                assert!(more.abs() < 1e-6, "{degrees} degrees at {scale}: {window:?} for {looked:?}");
+            }
+        }
+    }
+    // Mirrored views measure the same.
+    assert!((turned_by(Affine::FLIP_Y * Affine::rotate(std::f64::consts::FRAC_PI_4)) - std::f64::consts::SQRT_2).abs() < 1e-9);
+    assert_eq!(turned_by(Affine::scale(0.0)), 1.0, "a view that shows nothing");
+}
+
+#[test]
+fn a_whole_tile_side_covers_the_window_in_device_pixels() {
+    use super::raster::whole_tile_side;
+
+    let turned = Affine::rotate(std::f64::consts::FRAC_PI_6);
+    let sheared = Affine::new([4.0, 0.0, 3.0, 1.0, 0.0, 0.0]);
+    for view in [Affine::scale(2.0), turned, Affine::FLIP_Y * turned, sheared] {
+        let px = view.determinant().abs().sqrt().recip();
+        let device_side = std::cell::Cell::new(0.0);
+        let side = whole_tile_side(32, px, view, |rect| {
+            let device = view.transform_rect_bbox(rect);
+            device_side.set(device.width().max(device.height()));
+            rect
+        });
+        assert!(f64::from(side) >= device_side.get(), "{view:?}: {side} pixels for a {} pixel window", device_side.get());
+    }
+
+    // The inverse bounds a 32-pixel tile by a 32-unit square. The forward view makes it 4 * 32 + 3 * 32 = 224 pixels wide.
+    assert_eq!(whole_tile_side(32, 0.5, sheared, |rect| rect), 224);
+    assert_eq!(whole_tile_side(32, 1.0, Affine::scale(0.0), |rect| rect), 32);
 }
 
 /// Zoomed out to an eighth, Crosshatch's hatching reaches as many pixels as at full size, so a view
@@ -11316,7 +11368,7 @@ fn the_window_before_a_brush_stroke_filter_grows_by_its_pixels() {
     let view = Rect::new(0.0, 0.0, 10.0, 10.0);
     let crosshatch = Effect { id: "brushStrokes.crosshatch".into(), params: json!({"strength": 3}), visible: true };
     let after = vectorcraft_effects::raster_effects(&[crosshatch]);
-    let past = |px: f64| carried_window(view, view, &after, 1.0, px).x1 - view.x1;
+    let past = |px: f64| carried_window(view, view, &after, PixelGrid { px, line: 1.0 }, 1.0).x1 - view.x1;
     let (small, wide) = (past(1.0), past(8.0));
     assert!(wide - small >= 7.0 * 8.0, "{small} with pixels a point wide, {wide} with 8 points");
 }
@@ -11377,7 +11429,7 @@ fn a_raster_cropped_to_the_view_holds_the_neighbor_of_a_narrow_step() {
     assert!((widest - wide).abs() < 1e-6, "{widest} px at most for a pixel {wide} px wide");
     // The content kept before a split holds that pixel too.
     let (view, whole) = (Rect::new(0.0, 0.0, side, side), Rect::new(-1e6, -1e6, 1e6, 1e6));
-    let past = split_window(view, whole, std::slice::from_ref(&blur), 1.0, 1.0, (side, side), budget).x1 - view.x1;
+    let past = split_window(view, whole, std::slice::from_ref(&blur), PixelGrid::default(), 1.0, (side, side), budget).x1 - view.x1;
     assert!(past >= wide - 1e-6, "{past} px kept around the view for a pixel {wide} px wide");
 
     // Craquelure blurs what it has blurred, and reads its surface a pixel farther.
@@ -11541,10 +11593,11 @@ fn the_window_before_a_brush_stroke_filter_counts_the_raster_past_the_view() {
     let (margin, widest) = view_margin(&after, 1.0, px, size, budget).unwrap();
     assert!(widest > 1.1, "{widest}");
     // Two device pixels of the margin are the raster's own.
-    let past = split_window(visible, whole, &after, 1.0, px, size, budget).x1 - visible.x1;
+    let grid = PixelGrid { px, line: 1.0 };
+    let past = split_window(visible, whole, &after, grid, 1.0, size, budget).x1 - visible.x1;
     assert!(past >= (margin - 2.0) * px - 1e-6, "{past} pt around the view, where the filter's raster looks at {margin} px of {px} pt");
     let many = vec![after[0].clone(); 10];
-    assert_eq!(split_window(visible, whole, &many, 1.0, px, size, budget), whole, "no raster within the budget holds their pixels");
+    assert_eq!(split_window(visible, whole, &many, grid, 1.0, size, budget), whole, "no raster within the budget holds their pixels");
 }
 
 /// The content drawn for the effects after it holds what they look at past the view, and all of the
@@ -11553,7 +11606,8 @@ fn the_window_before_a_brush_stroke_filter_counts_the_raster_past_the_view() {
 fn the_window_before_an_effect_that_looks_at_the_whole_object_is_the_whole_content() {
     let (view, whole) = (Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(-500.0, -300.0, 900.0, 700.0));
     let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
-    let window = |effects: &[Effect]| super::raster::carried_window(view, whole, &vectorcraft_effects::raster_effects(effects), 1.0, 1.0);
+    let window =
+        |effects: &[Effect]| super::raster::carried_window(view, whole, &vectorcraft_effects::raster_effects(effects), PixelGrid::default(), 1.0);
     // Unsharp Mask keeps the object's shape and looks at three radii around a pixel.
     assert_eq!(window(&[effect("sharpen.unsharpMask", json!({"radius": 10}))]), view.inflate(30.0, 30.0));
     let shadow = effect("stylize.dropShadow", json!({}));

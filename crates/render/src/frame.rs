@@ -543,6 +543,15 @@ std::thread_local! {
     static SOURCE_NODES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The longest side of a device square's document bounds, relative to the side of a document
+/// square of the same area. This is 1 for an upright, uniformly scaled view and can exceed √2
+/// with shear or uneven scaling. A singular view uses 1.
+pub(crate) fn turned_by(view: Affine) -> f64 {
+    let [a, b, c, d, _, _] = view.as_coeffs();
+    let wide = (c.abs() + d.abs()).max(a.abs() + b.abs()) / view.determinant().abs().sqrt();
+    if wide.is_finite() { wide.max(1.0) } else { 1.0 }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Frame<'a> {
     /// Drawing with a renderer that has worker threads: vello filter layers must be rendered offscreen, as
@@ -621,6 +630,11 @@ impl Frame<'_> {
     /// The size of this frame's own pixels in document units, which raster effects measure in.
     pub(crate) fn own_px(&self) -> f64 {
         self.px * self.coarser
+    }
+
+    /// The factor that expands a square in this frame's pixels to cover its document bounds ([`turned_by`]).
+    pub(crate) fn turned(&self) -> f64 {
+        turned_by(self.view)
     }
 
     /// This frame for art that is drawn through `map`, which does not flatten it.

@@ -172,9 +172,17 @@ pub fn above(saved: Option<usize>, built_ins: usize) -> usize {
     (saved.unwrap_or(0) + built_ins).saturating_sub(1)
 }
 
-/// Ask for a preset file and run `command` on it. Select the first imported preset if the manager
-/// that opened the picker is still open.
-pub fn import(app: &mut VectorcraftApp, key: &'static str, command: &'static str, filter: &str, exts: &[&str]) -> Result<Option<String>, String> {
+/// Ask for a preset file and run `command` on it. The status bar says which presets (`what`) it added
+/// and shows its warnings. Select the first imported preset if the manager that opened the picker is
+/// still open.
+pub fn import(
+    app: &mut VectorcraftApp,
+    key: &'static str,
+    command: &'static str,
+    what: &'static str,
+    filter: &str,
+    exts: &[&str],
+) -> Result<Option<String>, String> {
     let id = dialog_id(key);
     let opening = with_manager(app, id, |manager| Arc::clone(&manager.opening));
     let request = PickRequest::open(key).filter(filter, exts);
@@ -182,7 +190,7 @@ pub fn import(app: &mut VectorcraftApp, key: &'static str, command: &'static str
         let mut params = file_asks::open_params(&picked).ok_or("cancelled")?;
         // Preset import commands take the file contents without the browser's suggested name.
         params.remove("name");
-        let imported = app.run(command, Value::Object(params))?;
+        let imported = crate::io::import_presets(app, command, what, Value::Object(params))?;
         if let (Some(opening), Some(first)) = (opening, imported["imported"].get(0).and_then(Value::as_str)) {
             with_manager(app, id, |manager| {
                 if Arc::ptr_eq(&opening, &manager.opening) {

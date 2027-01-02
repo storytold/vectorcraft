@@ -13455,7 +13455,14 @@ too, and a paper white in it knocks out while `discardWhiteOverprint` is on. The
 itself paper white too, in both previews, in PDF files and in composite print with Overprints set to Simulate. Art that
 paints only solid paper white there, such as tints of the stroke's paint, knocks out with such a stroke, and so does a
 calligraphic or bristle brush, which draws in the paint of the stroke. The steps of a blend in the art count as they are
-drawn. Simulate darkens the art of a stroke with a visible effect of its own as one picture, and so do both previews
+drawn. Outline Stroke, Expand, Expand Appearance, Expand Brush Strokes and a flattened page keep this: the fills,
+strokes, type and colorized images in the art that they make of an overprinting Normal stroke overprint. Symbol
+instances, meshes and placed files in that art have no overprint of their own, so they knock out. The art that they make
+of a stroke below 100% opacity isolates its blending when the stroke knocks out, or when something in the art has a
+blend mode of its own. The shadows, glows and blurs of a fill or stroke that becomes other art stay around the art that
+has its opacity and blend mode, so that art can be in one or more groups with these effects. Expand Brush Strokes
+makes its art without the shadows, glows and blurs of the stroke.
+Simulate darkens the art of a stroke with a visible effect of its own as one picture, and so do both previews
 where the effect makes pixels of it, such as Gaussian Blur: a white in that art can leave the ink below it.
 Where many blending groups are nested around a see-through stroke, its art covers the ink below it as a whole when it
 has a paper white that knocks out. An object in the art with a blend mode of its own keeps it, and the art of a stroke with
@@ -15418,6 +15425,11 @@ regions that overprint or keep alpha, into that margin, or from one line of type
 `clipComplexRegions: false`, the image is extended only when no path painted over it overprints or keeps alpha. An
 area also keeps its own outline when the extended outline cannot be resolved, when a spread gradient would exceed the
 output limits over the larger area, or when the group is so complex that the work limit for it is reached.
+A blend of a shape and type, a symbol instance or a placed document keeps the steps that the page shows, and a Repeat of
+such art keeps its copies in place, in flattened art and in the images made of it. When a filter mixes the
+colors of neighboring pixels, as Mosaic Tiles, Sponge and Bas Relief do, the area that a color of its content can change
+is as much larger as the distance over which the filter mixes colors. Filters that set their tones from the whole object,
+such as Cutout, Fresco and Chrome, read all of it, also the part outside the page.
 A placed document flattens as the art it shows. A fill or stroke of its own is not drawn, so it does not change the flat
 art. Subject to the raster/vector balance, solid paths become regions, eligible gradients stay gradient-filled as above, and other complex parts become an image. An affected group clipped by a filled or
 stroked path that paints no brush stroke is rasterized to preserve that paint and its clipping boundary. With `balance: 0`
@@ -17373,8 +17385,10 @@ ones, each with its `options`. `flattener.presets.save {name?, newName?, preset?
 preset (a change starts from the preset's own options; `newName` renames it; built-in presets can't change);
 `flattener.presets.delete {name}` deletes one. `flattener.presets.export {names?, path?}` writes them as a
 `.vcflattener` JSON file (without `path` it returns `data`), and `flattener.presets.import {path? | data? |
-dataBase64?, replace?}` adds a file's presets (names in use get a number unless `replace`). Saved presets live with
-the preferences and work as `preset` in `object.flattenTransparency` (and anywhere else flattener options are taken).
+dataBase64?, replace?}` adds a file's presets (names in use get a number unless `replace`). An option in the
+file that no flattener preset has is left out, and the answer's `warnings` name it with its preset; they name up to 20
+options of each of 20 presets, and count the rest. Saved presets live with the preferences and work as `preset` in
+`object.flattenTransparency` (and anywhere else flattener options are taken).
 
 ```json
 {"name":"run_command","arguments":{"command":"flattener.presets.save","params":{"name":"Press","preset":"high","balance":60}}}

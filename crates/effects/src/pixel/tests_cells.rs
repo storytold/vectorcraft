@@ -73,7 +73,7 @@ fn cells_and_smart_blur_keep_the_objects_outline() {
         assert!(new.iter().zip(old).all(|(n, o)| n[3] == o[3]), "{id} {p}: coverage");
         assert!(new.iter().all(|n| n[..3].iter().all(|v| *v <= n[3])), "{id} {p}: premultiplied");
         assert_eq!(fx(id, p.clone()).outset(Rect::new(0.0, 0.0, 120.0, 90.0)), 0.0, "{id} {p}");
-        assert!(fx(id, p.clone()).carries(Rect::new(0.0, 0.0, 120.0, 90.0)) > 0.0, "{id} {p}");
+        assert!(fx(id, p.clone()).carries(Rect::new(0.0, 0.0, 120.0, 90.0), 1.0) > 0.0, "{id} {p}");
     }
 }
 

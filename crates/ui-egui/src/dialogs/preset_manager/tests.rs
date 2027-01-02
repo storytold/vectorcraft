@@ -184,6 +184,30 @@ fn an_import_selects_its_preset_while_a_queued_edit_updates_the_original() {
     assert_eq!(app.session.prefs.flattener_presets, [expected_original, expected_import]);
 }
 
+/// Import… of a file with an option that no preset has shows the option in the status bar.
+#[test]
+fn an_import_shows_the_unknown_options_of_the_file() {
+    let mut app = app();
+    let picker = crate::tests_picks::scripted(&mut app);
+    flattener_presets::open(&mut app, None).unwrap();
+    let ctx = app.ui_ctx.clone().expect("a window");
+    let id = craft::ui::dialog::dialog_id(flattener_presets::KEY);
+    let dialogs = app.dialogs().expect("a window");
+    dialogs.with(|h| h.get_mut_by_id::<PresetManager>(id).unwrap().queue(ManagerEvent::Action(ManagerAction::Import)));
+    pump(&mut app, &ctx);
+    let file = json!({"format": PRESET_FORMAT, "presets": [{"name": "Press", "options": {"balance": 40, "overprintMode": 1}}]}).to_string();
+    picker.answer_contents(&[(&format!("press.{PRESET_FORMAT}"), file.as_bytes())]);
+    crate::tests_picks::poll(&mut app, &ctx);
+    pump(&mut app, &ctx);
+
+    assert_eq!(selected(&app, flattener_presets::KEY), Some(json!("Press")));
+    // Each part is translated by itself.
+    let parts = app.status_parts();
+    let [added, unknown] = parts.as_slice() else { panic!("the imported presets and one warning: {parts:?}") };
+    assert!(added.contains("Press") && !added.contains("overprintMode"), "{added}");
+    assert!(unknown.contains("`overprintMode`"), "{unknown}");
+}
+
 /// Selecting the same preset while a rename is queued keeps later edits on the renamed preset.
 #[test]
 fn reselecting_the_same_preset_keeps_edits_after_a_rename() {

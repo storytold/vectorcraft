@@ -9,6 +9,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::frame::turned_by;
+
 pub(super) use vectorcraft_doc::appearance::MAX_RASTERIZE;
 
 pub(super) fn shadow_filter(dx: f64, dy: f64, blur: f64, color: peniko::Color) -> Filter {
@@ -1321,14 +1323,14 @@ pub(super) fn widest_pixel((w, h): (f64, f64), pixels: f64, budget: f64) -> Opti
     Some(p.max(w.max(h) / free_side).max(1.0)).filter(|p| p.is_finite())
 }
 
-/// The part of the content (document units) that the effects `after` it need to draw `visible`, with
-/// raster grid lines `line` apart and pixels `px` document units wide: what they paint into it and
-/// what they look at around that, or all of the content, which lies in `whole`, when one of them
-/// looks anywhere in the object.
-pub(super) fn carried_window(visible: Rect, whole: Rect, after: &[RasterFx], line: f64, px: f64) -> Rect {
-    let grid = effects::PixelGrid { px, line };
+/// The part of the content (document units) that the effects `after` it need to draw `visible` on
+/// `grid`: what they paint into it and what they look at around that, or all of the content, which lies
+/// in `whole`, when one of them looks anywhere in the object. They look along the axes of their
+/// raster, which spans `turned` times as far along those of the document ([`Frame::turned`]).
+pub(super) fn carried_window(visible: Rect, whole: Rect, after: &[RasterFx], grid: effects::PixelGrid, turned: f64) -> Rect {
     let window = after.iter().try_fold(visible, |w, fx| {
-        let o = fx.carries(w).max(looks_around(fx, line)?) + fx.narrow_step_extra(grid) + fx.pixels_around() * px;
+        let looks = fx.carries(w, grid.line).max(looks_around(fx, grid.line)?);
+        let o = turned * (looks + fx.narrow_step_extra(grid) + fx.pixels_around() * grid.px);
         Some(w.inflate(o, o))
     });
     window.unwrap_or(whole)
@@ -1346,14 +1348,31 @@ pub(super) fn inner_glows_look_around(painted: bool, fx: &[RasterFx], px: f64) -
 }
 
 /// The part of the content that the effects `after` it need ([`carried_window`]) in a view of
-/// `size` device pixels, `px` document units wide, which shows `visible`. Their raster goes past
+/// `size` device pixels, those of `grid`, which shows `visible`. Their raster goes past
 /// the view and holds `budget` pixels, so its pixels can be wider than the view's alone would be.
 /// All of the content when no such raster holds what they look at ([`view_margin`]).
-pub(super) fn split_window(visible: Rect, whole: Rect, after: &[RasterFx], line: f64, px: f64, size: (f64, f64), budget: f64) -> Rect {
-    match view_margin(after, line, px, size, budget) {
-        Some((_, widest)) => carried_window(visible, whole, after, line, px * widest),
+pub(super) fn split_window(
+    visible: Rect,
+    whole: Rect,
+    after: &[RasterFx],
+    grid: effects::PixelGrid,
+    turned: f64,
+    size: (f64, f64),
+    budget: f64,
+) -> Rect {
+    match view_margin(after, grid.line, grid.px, size, budget) {
+        Some((_, widest)) => carried_window(visible, whole, after, effects::PixelGrid { px: grid.px * widest, ..grid }, turned),
         None => whole,
     }
+}
+
+/// Bounds the longer side in pixels of the content that `taken_from` gives for a whole tile of
+/// `side` pixels, with `px` document units per pixel before accounting for the view's shape.
+/// The inverse view sizes the document window, and the forward view bounds the result in pixels.
+pub(super) fn whole_tile_side(side: u32, px: f64, view: Affine, taken_from: impl Fn(Rect) -> Rect) -> u32 {
+    let side = f64::from(side) * px * turned_by(view);
+    let window = taken_from(Rect::new(0.0, 0.0, side, side));
+    (turned_by(view.inverse()) * window.width().max(window.height()) / px).ceil() as u32
 }
 
 /// The content of an object with Photoshop-style effects as filtered pixels, drawn at
