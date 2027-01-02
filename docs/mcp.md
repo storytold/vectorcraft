@@ -13726,7 +13726,8 @@ checks every fill and stroke, since it draws a plane for each. Revolve on a grou
 image and checks each member's surface fill or stroke; a visible member's surface below 100% opacity, its own opacity
 included, or in a blending mode other than Normal draws the shaded faces. Revolve on a fill or stroke draws that
 fill's or stroke's surface as an image under the effects after it. The status bar and
-the command result's `warning` field report when the shaded faces are drawn instead. A `render` that is not an
+the command result's `warning` field report when the shaded faces are drawn instead. `warning` also reports an inline
+graphic of type that the solid leaves out, and `warningDetails` lists the same warnings as separate strings. A `render` that is not an
 object, another key, another value, and `render` on Extrude & Bevel (Classic), Revolve (Classic) or Rotate (Classic)
 are refused before the document changes. In wireframe mode the graphics' art is not checked against the graphics
 limits, so art too complex for the shaded surface does not refuse the wireframe. See
@@ -13926,7 +13927,8 @@ Outline Stroke and plug-in effects on a group, symbol instance or live object re
 effect on an object around it builds the faces. Those faces leave out the own fills and strokes of a group or layer and, on
 any object, the raster effects, color adjustments, Pathfinder effects, Crop Marks, Vector Bevel, Vector Halftone and 3D
 effects, the effects of its fills and strokes, and the art of its brushes. They draw all characters of type in its own fills
-and strokes, or else in those of its first painted characters, and leave out its inline graphics. Expand Appearance leaves an
+and strokes, or else in those of its first painted characters, and its inline graphics beside them, except a graphic that
+builds no solid ([Inline graphics in type](#inline-graphics-in-type)). Expand Appearance leaves an
 object with any of these, and type that it would outline in more than one fill or stroke or that has inline graphics, color
 glyphs or a painted frame or type path, as it is, with a warning, or an error when nothing else expands,
 because its expanded art would make other faces or an image, from which a 3D effect builds nothing. It also leaves an object
@@ -15300,7 +15302,7 @@ run's) in `stroke.set` terms. `stroke.set` on a group leaves the images and symb
 
 A document symbol can sit in a line of type like a character (beyond Illustrator; like InDesign's inline
 anchored objects), e.g. mana symbols in card rules text. `text.insertInline {id?, at?, symbol?, scale?: 1,
-shift?: 0}` inserts one at byte offset `at` in text `id` and returns `{id, caret}`. The default target is the text being edited.
+shift?: 0}` inserts one at byte offset `at` in text `id` and returns `{id, caret, warning?}`. The default target is the text being edited.
 If `at` is omitted, it replaces the Type tool's selection in that text or appends to a target outside the current edit.
 It uses the Symbols panel's current symbol if `symbol` is omitted. A live call rejects an offset past the end of the frame.
 A saved step uses the end of the frame. When typing is in progress in a frame of the target's thread, the command commits
@@ -15335,6 +15337,15 @@ on the canvas and in exports. Warp leaves an inline graphic containing an image 
 and its mask unchanged, and Expand Appearance keeps that type editable. The effects take their reference box from the letters and the type's painted frame,
 without the graphics, or from the graphics when the type has neither letters nor a painted frame.
 With visible Crop Marks and no painted fill or stroke on the frame, the effects use the bounds of the group containing the frame and the characters.
+
+A 3D effect on the type, or on an object around it, builds each graphic beside the letters in the graphic's own colors. It
+leaves out a graphic that builds no solid, such as one with an image in its art, and an effect on a fill or stroke of the
+type builds from the letters alone. `text.insertInline`, `effect.apply`, `effect.setParams` and `effect.expandAppearance`
+then give the reason in `warning`, and `assets.export3D` gives it in `warnings`. When several objects around the type have
+3D effects, the outermost one whose solids can be built draws the type and decides. `text.insertInline` warns about the
+inserted graphic alone, in the frame that shows it after the insertion. For a symbol instance that it makes an image of,
+`effect.expandAppearance` warns only about the type that the instance draws, so hidden type in the art of the symbol gives
+no warning unless the steps of a blend show it.
 
 ## Flatten Transparency
 

@@ -660,6 +660,120 @@ fn saved_documents_keep_inline_graphics() {
     assert_eq!(t.cached_bounds, obj(&s, id).cached_bounds);
 }
 
+/// Inserting a graphic with an image into type with a 3D effect, editing the effect, exporting the solid and
+/// expanding it each warn that the graphic is left out, and so does applying an effect to type that has the graphic.
+/// A graphic that is built gives no warning.
+#[test]
+fn commands_warn_when_a_solid_leaves_out_an_inline_graphic() {
+    const LEFT_OUT: &str = "An inline graphic is left out of the solid.";
+    for (symbol, left_out) in [("Dot", false), ("Photo", true)] {
+        let mut s = session();
+        circle_symbol(&mut s, "Dot", 10.0);
+        let image = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
+        let instance = s.execute("symbol.new", &json!({"name": "Photo", "ids": [image.0]})).unwrap()["id"].clone();
+        s.execute("edit.clear", &json!({"ids": [instance]})).unwrap();
+        let id = text(&mut s, "H");
+        let extrude = json!({"ids": [id.0], "effect": "threeD.extrude", "item": null, "params": {"depth": 20}});
+        let applied = s.execute("effect.apply", &extrude).unwrap();
+        assert!(!applied.to_string().contains(LEFT_OUT), "type without graphics: {applied}");
+        for (command, params) in [
+            ("text.insertInline", json!({"id": id.0, "at": 1, "symbol": symbol})),
+            ("effect.setParams", json!({"ids": [id.0], "index": 0, "item": null, "params": {"depth": 10}})),
+            ("assets.add3D", json!({"ids": [id.0]})),
+            ("assets.export3D", json!({})),
+            ("effect.expandAppearance", json!({"ids": [id.0]})),
+        ] {
+            let reply = s.execute(command, &params).unwrap_or_else(|e| panic!("{command}, {symbol}: {e}"));
+            let warned = [&reply["warning"], &reply["warnings"]].iter().any(|text| text.to_string().contains(LEFT_OUT));
+            assert_eq!(warned, left_out && command != "assets.add3D", "{command}, {symbol}: {}, {}", reply["warning"], reply["warnings"]);
+        }
+        let id = text(&mut s, "H");
+        s.execute("text.insertInline", &json!({"id": id.0, "at": 1, "symbol": symbol})).unwrap();
+        let applied = s.execute("effect.apply", &json!({"ids": [id.0], "effect": "threeD.extrude", "item": null, "params": {"depth": 20}})).unwrap();
+        assert_eq!(applied["warning"].to_string().contains(LEFT_OUT), left_out, "effect.apply, {symbol}: {applied}");
+    }
+}
+
+/// Expanding a blurred instance makes an image of its symbol's art, in which a solid leaves out a graphic, so the
+/// command warns. An instance that stays an instance beside an object that expands gives no warning, and neither does
+/// hidden type in the art, which the instance does not draw.
+#[test]
+fn expanding_an_instance_warns_of_a_graphic_left_out_in_its_symbol() {
+    const LEFT_OUT: &str = "An inline graphic is left out of the solid.";
+    for (symbol, blurred, hidden, warned) in
+        [("Photo", true, false, true), ("Photo", false, false, false), ("Dot", true, false, false), ("Photo", true, true, false)]
+    {
+        let what = format!("{symbol}, blurred: {blurred}, hidden: {hidden}");
+        let mut s = session();
+        circle_symbol(&mut s, "Dot", 10.0);
+        let image = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
+        let instance = s.execute("symbol.new", &json!({"name": "Photo", "ids": [image.0]})).unwrap()["id"].clone();
+        s.execute("edit.clear", &json!({"ids": [instance]})).unwrap();
+        let id = text(&mut s, "H");
+        s.execute("text.insertInline", &json!({"id": id.0, "at": 1, "symbol": symbol})).unwrap();
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "threeD.extrude", "item": null, "params": {"depth": 20}})).unwrap();
+        let solid = s.execute("symbol.new", &json!({"name": "Solid", "ids": [id.0]})).unwrap()["id"].as_u64().unwrap();
+        if hidden {
+            s.edit("Hide the type beside a dot", |d, _| {
+                let mut art = Node::clone(&d.symbol("Solid").unwrap().art);
+                art.visible = false;
+                let dot = symbol_instance(d, "Dot", Affine::IDENTITY);
+                set_symbol_art(d, "Solid", vec![dot, Arc::new(art)]);
+                Ok(())
+            })
+            .unwrap();
+        }
+        let other = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        s.execute("effect.apply", &json!({"ids": [other], "effect": "path.offsetPath", "params": {"offset": 5}, "item": null})).unwrap();
+        if blurred {
+            s.execute("effect.apply", &json!({"ids": [solid], "effect": "blur.gaussian", "params": {"radius": 3}, "item": null})).unwrap();
+        }
+        let reply = s.execute("effect.expandAppearance", &json!({"ids": [solid, other]})).unwrap();
+        let stays = s.doc().unwrap().doc.node(NodeId(solid)).is_some_and(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }));
+        assert_eq!(stays, !blurred, "{what}");
+        assert_eq!(reply["warning"].to_string().contains(LEFT_OUT), warned, "{what}: {reply}");
+    }
+}
+
+/// The warning of an insertion is about the inserted graphic alone, in the frame that shows it: the first frame of a
+/// story has a 3D effect on its fill and a graphic already, and the second frame has one on the type itself.
+#[test]
+fn an_insertion_warns_of_the_inserted_graphic_in_its_own_frame() {
+    const LEFT_OUT: &str = "An inline graphic is left out of the solid.";
+    const LETTERS_ALONE: &str = "leaves out the inline graphics";
+    // The symbol, whether it goes in the first frame, where, the graphics in each frame afterward, and the warning.
+    for (symbol, in_first, at, counts, warning) in [
+        ("Dot", false, 1, [1, 1], None),
+        ("Photo", false, 1, [1, 1], Some(LEFT_OUT)),
+        ("Dot", true, 1, [2, 0], Some(LETTERS_ALONE)),
+        ("Dot", true, 8, [1, 1], None),
+        ("Photo", true, 8, [1, 1], Some(LEFT_OUT)),
+    ] {
+        let what = format!("{symbol} at {at}, in the first frame: {in_first}");
+        let (mut s, first, second) = threaded_inline_story();
+        let image = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 8, 8);
+        let instance = s.execute("symbol.new", &json!({"name": "Photo", "ids": [image.0]})).unwrap()["id"].clone();
+        s.execute("edit.clear", &json!({"ids": [instance]})).unwrap();
+        s.execute("text.insertInline", &json!({"id": first.0, "at": 0, "symbol": "Dot"})).unwrap();
+        assert_eq!(obj(&s, first).plain_text(), format!("{INLINE_CHAR}Aaaa\n"), "{what}");
+        s.edit("Add effects", |d, _| {
+            let effect = || vectorcraft_doc::Effect { id: "threeD.extrude".into(), params: json!({"depth": 20}), visible: true };
+            let mut filled = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            filled.fill_mut().unwrap().effects.push(effect());
+            d.node_mut(first).unwrap().appearance = filled.into();
+            d.node_mut(second).unwrap().appearance.effects.push(effect());
+            Ok(())
+        })
+        .unwrap();
+        let id = if in_first { first } else { second };
+        let reply = s.execute("text.insertInline", &json!({"id": id.0, "at": at, "symbol": symbol})).unwrap();
+        assert_eq!([first, second].map(|frame| inline_count(&obj(&s, frame))), counts, "{what}");
+        let told = reply["warning"].as_str();
+        assert_eq!(told.is_some(), warning.is_some(), "{what}: {told:?}");
+        assert!(warning.is_none_or(|warning| told.is_some_and(|told| told.contains(warning))), "{what}: {told:?}");
+    }
+}
+
 #[test]
 fn create_outlines_turns_inline_graphics_into_symbol_instances() {
     let mut s = session();

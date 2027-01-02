@@ -4,8 +4,10 @@
 //! flat-colored pieces Expand cuts it into, an Intertwine its members with the parts raised over
 //! others, a placed document the art of its file inside its crop, a clipping group (or a layer with a
 //! clipping mask) its art inside the clipping path, a compound shape the area its members make, in
-//! its own paint. Each becomes a plain group of that art, keeping its transparency, so the solids
-//! build from what the object shows. Images build no solid: they are traced first.
+//! its own paint, type its letters with the art of its inline graphics beside them. Each becomes a
+//! plain group of that art, keeping its transparency, so the solids build from what the object
+//! shows. Images build no solid: they are traced first. An inline graphic that holds one is left out
+//! of the solids of its type ([`left_out_graphics`]).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -13,18 +15,26 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect, SubPath};
 use craft_pathops as po;
-use vectorcraft_doc::color::Paint;
+use vectorcraft_doc::color::{BlendMode, Paint};
 use vectorcraft_doc::intertwine::tier_areas;
 use vectorcraft_doc::live::PlacementCharges;
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::placed_document::{BrushOwners, KnownFiles};
 use vectorcraft_doc::swatches::{node_paints, override_paints};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeKind, PlacedDocument, SymbolBoxes, fewest_solid_members};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, Document, FillLayer, InlineBounds, InlineMeasured, MAX_INLINE_DEPTH, Node, NodeId, NodeKind, PlacedDocument, Symbol,
+    SymbolBoxes, TextObject, fewest_solid_members,
+};
 use vectorcraft_three_d::{spend_boolean_work, spend_face_work, spend_geometry_work};
 
-use super::{Adrift, MAX_MEMBERS, Room, Scope, bent_type, carried, is_container, members_apart, mesh_paint, profile, region, solid_paints};
+use super::{
+    Adrift, MAX_MEMBERS, Room, Scope, bent_type, builds_revolve, built_label, carried, is_container, members_apart, mesh_paint, profile, region,
+    solid_paints,
+};
 use crate::geometry::ANCHOR_WORK;
-use crate::{GeomContext, is_geometry, is_pathfinder};
+use crate::live::makes_solid;
+use crate::reshape::inline_run_pieces;
+use crate::{GeomContext, is_geometry, is_pathfinder, is_three_d};
 
 /// The deepest nesting of objects that [`resolves`] takes resolved for one 3D effect.
 const MAX_DEPTH: usize = 64;
@@ -49,6 +59,10 @@ const SHOWN_AREA: f64 = 1e-9;
 /// than this, so it is far below [`po::DEFAULT_PRECISION`], and a strip of the image much
 /// narrower than a hundredth of a point still counts as shown.
 const CUT_PRECISION: f64 = 1e-6;
+
+/// What [`left_out_graphics`] gives for a 3D effect on a fill or stroke of type.
+pub(super) const LETTERS_ALONE: &str =
+    "A 3D effect on a fill or stroke of type leaves out the inline graphics. Apply the effect to the type itself to build them too.";
 
 /// The error for an image a 3D effect is asked to build from.
 pub(crate) fn image_refusal(label: &str) -> String {
@@ -182,11 +196,35 @@ fn builds_area(n: &Node) -> bool {
     n.is_compound_shape() && n.appearance.items.iter().any(crate::paints)
 }
 
-/// Is `n`, or a visible member of `n` at any depth of its groups and layers, one [`resolves`] takes?
+/// Is `n` type that shows inline graphics?
+fn shows_graphics(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().filter_map(|run| run.inline.as_ref()).any(|art| !art.symbol.is_empty()))
+}
+
+/// Is `n` the art of an inline graphic, which the solids of its type leave out when it builds none?
+fn is_graphic(n: &Node) -> bool {
+    n.extras().inline_art && is_container(n)
+}
+
+/// Do the 3D effects of `n` build from its letters alone: is `n` type with them on its fills and strokes, and
+/// none on the type itself? `fx` is one that is checked for the type itself.
+fn builds_letters(n: &Node, fx: Option<Fx<'_>>) -> bool {
+    matches!(n.kind, NodeKind::Text(_)) && fx.is_none() && !n.appearance.effects.iter().any(|e| e.visible && is_three_d(&e.id))
+}
+
+/// Do the solids of the 3D effects of `n` take the inline graphics of the type in `n`, `n` itself included? An
+/// effect on a fill or stroke of type builds from the letters alone. A graphic that builds no solid
+/// ([`solids_leave_out`]) is left out of the others too.
+pub fn solids_take_graphics(n: &Node) -> bool {
+    !builds_letters(n, None)
+}
+
+/// Is `n`, or a visible member of `n` at any depth of its groups and layers, one [`resolves`] takes, type
+/// that shows inline graphics, or the art of one?
 pub(super) fn needs(n: &Node) -> bool {
     let mut stack = vec![n];
     while let Some(n) = stack.pop() {
-        if resolves(n) {
+        if resolves(n) || shows_graphics(n) || is_graphic(n) {
             return true;
         }
         if is_container(n) {
@@ -197,13 +235,14 @@ pub(super) fn needs(n: &Node) -> bool {
 }
 
 /// `n` as a 3D effect builds from it: unchanged when neither it nor a visible member of its groups
-/// is one [`resolves`] takes, otherwise a group with `n`'s id, appearance and transparency holding
-/// that art (a symbol instance's symbol art from `doc`). A Shaper group becomes a plain group
-/// without its original shapes, which are not drawn, so the first piece of the art made from it is
-/// not taken for them. An error names what can't be resolved: an image, a missing symbol, a placed
-/// document whose file isn't read, art nested or numbering past the limits, or a clipping path too
-/// complex to cut the art with. `label` is the effect's name. The art is cut for the solid effect `n`
-/// carries ([`resolve_for`]).
+/// is one [`resolves`] takes or type with inline graphics, otherwise a group with `n`'s id, appearance
+/// and transparency holding that art (a symbol instance's symbol art from `doc`). A Shaper group
+/// becomes a plain group without its original shapes, which are not drawn, so the first piece of the
+/// art made from it is not taken for them. An error names what can't be resolved: an image, a missing
+/// symbol, a placed document whose file isn't read, art nested or numbering past the limits, or a
+/// clipping path too complex to cut the art with. In an inline graphic, these leave out the graphic
+/// alone ([`left_out_graphics`]). `label` is the effect's name. The art is cut for the solid effect
+/// `n` carries ([`resolve_for`]).
 pub(crate) fn resolve<'a>(doc: Option<&Document>, n: &'a Node, label: &str) -> Result<Cow<'a, Node>, String> {
     resolve_for(doc, n, label, carried_solid(n))
 }
@@ -222,21 +261,183 @@ fn carried_solid(n: &Node) -> Option<Fx<'_>> {
 /// Pathfinder effects of an object that they do nothing on ([`ignores_pathfinder`]) are hidden in the
 /// group: they keep their places in the list, by which callers name the 3D effect.
 pub(crate) fn resolve_for<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>) -> Result<Cow<'a, Node>, String> {
-    resolve_with(doc, n, label, fx, false, false)
+    resolve_with(doc, n, label, fx, (false, false), &mut LeftOut::default())
+}
+
+/// [`resolve_for`] for a 3D effect `fx` on a fill or stroke of `n`, which builds from the letters of type
+/// alone.
+pub(super) fn resolve_for_item<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Fx<'_>) -> Result<Cow<'a, Node>, String> {
+    if shows_graphics(n) { Ok(recolored(doc, n, false)) } else { resolve_for(doc, n, label, Some(fx)) }
+}
+
+/// [`resolve`] for the 3D effects of `n` itself (`item` `None`), or for those on its fill or stroke `item`,
+/// which build from the letters of type alone, as [`resolve_for_item`] does.
+pub(super) fn resolve_at<'a>(doc: Option<&Document>, n: &'a Node, item: Option<usize>) -> Result<Cow<'a, Node>, String> {
+    if item.is_some() && shows_graphics(n) { Ok(recolored(doc, n, false)) } else { resolve(doc, n, "") }
 }
 
 /// The plain art of `n` for its Revolve (`revolves`) or its other 3D effect, with the object's own color
 /// adjustments applied.
 pub(super) fn resolve_recolored<'a>(doc: Option<&Document>, n: &'a Node, revolves: bool) -> Result<Cow<'a, Node>, String> {
     let fx = if revolves { None } else { carried_solid(n) };
-    resolve_with(doc, n, "", fx, false, true)
+    resolve_with(doc, n, "", fx, (false, true), &mut LeftOut::default())
+}
+
+/// The inline graphics that a caller asks about: those of some of the type in a solid.
+struct Sought<'a> {
+    doc: &'a Document,
+    /// The type with the graphics.
+    texts: HashSet<NodeId>,
+    /// The text run of the one graphic asked about, `None` for all of them.
+    run: Option<usize>,
+    /// The symbol instances and live objects in the object and around it. The solid can hold copies of their type
+    /// under ids that the document does not have.
+    copiers: HashSet<NodeId>,
+}
+
+/// Does a solid hold the art of `n` as copies: is `n` a symbol instance or a live object?
+fn copies_art(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) || resolves_live(n)
+}
+
+impl<'a> Sought<'a> {
+    /// The graphics of the type in the object that `around` ends with, after the objects around it, or only the one
+    /// in text run `run` of that object.
+    fn of(doc: &'a Document, around: &[&Node], run: Option<usize>) -> Self {
+        let mut copiers: HashSet<NodeId> = around.iter().filter(|n| copies_art(n)).map(|n| n.id).collect();
+        let mut texts = HashSet::new();
+        if let Some(object) = around.last() {
+            object.walk(&mut |n| {
+                if copies_art(n) {
+                    copiers.insert(n.id);
+                }
+                if shows_graphics(n) {
+                    texts.insert(n.id);
+                }
+            });
+        }
+        Self { doc, texts, run, copiers }
+    }
+
+    /// Does the object show no inline graphic?
+    fn is_empty(&self) -> bool {
+        self.texts.is_empty() && self.copiers.is_empty()
+    }
+
+    /// Is the graphic in `run` of type `text` one of them? `None` for a run that is not known. `copier` is the
+    /// instance or live object whose art holds the type.
+    fn takes(&self, (text, run): GraphicAt, copier: Option<NodeId>) -> bool {
+        if self.texts.contains(&text) {
+            return self.run.is_none() || run.is_none() || run == self.run;
+        }
+        copier.is_some_and(|id| self.copiers.contains(&id)) && self.doc.node(text).is_none()
+    }
+}
+
+/// The type and the text run of an inline graphic, `None` for a run that is not known and for all the graphics of
+/// the type.
+type GraphicAt = (NodeId, Option<usize>);
+
+/// What [`resolve_with`] tells of the inline graphics that are left out.
+#[derive(Default)]
+struct LeftOut<'a> {
+    /// The graphics asked about, `None` for all of them.
+    sought: Option<&'a Sought<'a>>,
+    /// Why the first of them that is left out builds no solid.
+    why: Option<String>,
+    /// The graphics that are left out, of the type that the solid does not hold as a copy.
+    graphics: Vec<GraphicAt>,
+}
+
+/// Why the solids of `n` leave out an inline graphic of its type, in English, to be translated when displayed.
+/// `None` when they leave none out, for an object without a 3D effect and for one whose solids can't be built.
+pub fn left_out_graphics(doc: &Document, n: &Node) -> Option<String> {
+    if doc.symbols.is_empty() || !makes_solid(n) {
+        return None;
+    }
+    drawn_left_out(doc, n).flatten()
+}
+
+/// [`left_out_graphics`] for `n`, an object with a 3D effect, and `None` when its solids can't be built, so that the
+/// objects in it are drawn.
+pub fn drawn_left_out(doc: &Document, n: &Node) -> Option<Option<String>> {
+    drawn_left_out_of(doc, n, None)
+}
+
+/// [`drawn_left_out`] for the graphics `sought`, `None` for all of them.
+fn drawn_left_out_of(doc: &Document, n: &Node, sought: Option<&Sought<'_>>) -> Option<Option<String>> {
+    graphics_left_out(doc, n, sought).ok().filter(|_| draws_solid(doc, n))
+}
+
+/// [`left_out_graphics`] for the graphics in the object that `around` ends with, after the objects around it from
+/// the outermost one in. The outermost of them whose solids can be built draws them, so an effect that can't
+/// build leaves the answer to the next one. With `run`, the object is type, and only the graphic in that text run
+/// of it counts.
+pub fn left_out_where_drawn(doc: &Document, around: &[&Node], run: Option<usize>) -> Option<String> {
+    let object = *around.last()?;
+    if doc.symbols.is_empty() || !around.iter().any(|n| makes_solid(n)) {
+        return None;
+    }
+    let sought = Sought::of(doc, around, run);
+    if sought.is_empty() {
+        return None;
+    }
+    // All the graphics in the solids of the object itself are its own.
+    let all = |n: &Node| run.is_none() && std::ptr::eq(n, object);
+    let mut solids = around.iter().copied().filter(|n| makes_solid(n));
+    solids.find_map(|n| drawn_left_out_of(doc, n, (!all(n)).then_some(&sought))).flatten()
+}
+
+/// Do the solids of `n`, an object with a 3D effect, build within the limits, so that they are drawn?
+fn draws_solid(doc: &Document, n: &Node) -> bool {
+    super::rendered::three_d_bounds_art_in(Some(doc), n).is_some()
+}
+
+/// [`left_out_graphics`] for `n`, an object with a 3D effect, and the graphics `sought`, `None` for all of them. An
+/// error when its solids can't be built from its art.
+fn graphics_left_out(doc: &Document, n: &Node, sought: Option<&Sought<'_>>) -> Result<Option<String>, String> {
+    if builds_letters(n, None) {
+        return Ok(shows_graphics(n).then(|| LETTERS_ALONE.into()));
+    }
+    let revolves = builds_revolve(n);
+    let fx = if revolves { None } else { carried_solid(n) };
+    let mut left_out = LeftOut { sought, ..LeftOut::default() };
+    resolve_with(Some(doc), n, built_label(n, revolves), fx, (false, false), &mut left_out)?;
+    Ok(left_out.why.map(|why| format!("An inline graphic is left out of the solid. {why}")))
+}
+
+/// The inline graphics that the solids of `n`, an object with a 3D effect, leave out where they stand: each with its
+/// type and text run, or type without a run for all of its graphics. The type in the art of a symbol instance or a
+/// live object is not looked at, as the solids can hold it more than once. Empty when the solids can't be built.
+pub fn graphics_left_out_at(doc: &Document, n: &Node) -> HashSet<(NodeId, Option<usize>)> {
+    let fx = if builds_revolve(n) { None } else { carried_solid(n) };
+    let mut left_out = LeftOut::default();
+    match resolve_with(Some(doc), n, "", fx, (false, false), &mut left_out) {
+        Ok(_) => left_out.graphics.into_iter().collect(),
+        Err(_) => HashSet::new(),
+    }
+}
+
+/// Do the solids of type leave out an inline graphic of the symbol of `doc` named `symbol`, as they do one with an
+/// image in its art or with art past the limits of one object? No for one that is built without a graphic in the type
+/// of its own art, and for a symbol that `doc` does not hold.
+pub fn solids_leave_out(doc: &Document, symbol: &str) -> bool {
+    let Some(symbol) = doc.symbols.iter().find(|s| s.name == symbol) else { return false };
+    let mut art = Node::clone(&symbol.art);
+    art.visible = true;
+    let mut graphic = Node::group(NodeId(0), vec![Arc::new(art)]);
+    graphic.extras_mut().inline_art = true;
+    let holder = Node::group(NodeId(0), vec![Arc::new(graphic)]);
+    let mut left_out = LeftOut::default();
+    let built = resolve_with(Some(doc), &holder, "", None, (false, false), &mut left_out);
+    left_out.why.is_some() && built.is_ok_and(|art| !kids(&art).iter().any(|part| is_graphic(part)))
 }
 
 /// [`resolve`] for the meshes of the solids, with the gradients of the art placed where it is
 /// painted without the 3D effect ([`mesh_paint::settled`]). The color adjustments of the object are applied
 /// too, as nothing recolors the meshes afterward.
 pub(super) fn resolve_placed<'a>(doc: Option<&Document>, n: &'a Node, label: &str) -> Result<Cow<'a, Node>, String> {
-    let resolved = resolve_with(doc, n, label, carried_solid(n), true, true)?;
+    let resolved = resolve_with(doc, n, label, carried_solid(n), (true, true), &mut LeftOut::default())?;
     Ok(mesh_paint::settled(&resolved, false).map_or(resolved, Cow::Owned))
 }
 
@@ -244,23 +445,46 @@ pub(super) fn resolve_placed<'a>(doc: Option<&Document>, n: &'a Node, label: &st
 /// is set. Type in it that an envelope has bent is joined into one object first
 /// ([`bent_type::joined`]), as [`Resolver::content`] joins the type that the envelopes in it bend. The color
 /// adjustments of its fills, strokes and members are applied, and with `own`, so are those of the object itself.
-fn resolve_with<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>, place: bool, own: bool) -> Result<Cow<'a, Node>, String> {
+/// `left_out` is given why the first inline graphic it asks about that is left out builds no solid.
+fn resolve_with<'a>(
+    doc: Option<&Document>,
+    n: &'a Node,
+    label: &str,
+    fx: Option<Fx<'_>>,
+    (place, own): (bool, bool),
+    left_out: &mut LeftOut<'_>,
+) -> Result<Cow<'a, Node>, String> {
     match bent_type::joined(n) {
-        Some(joined) => resolve_plain(doc, &joined, label, fx, place, own).map(|art| Cow::Owned(art.into_owned())),
-        None => resolve_plain(doc, n, label, fx, place, own),
+        Some(joined) => resolve_plain(doc, &joined, label, fx, (place, own), left_out).map(|art| Cow::Owned(art.into_owned())),
+        None => resolve_plain(doc, n, label, fx, (place, own), left_out),
     }
+}
+
+/// `n`, art that needs nothing resolved, with the color adjustments that [`resolve_with`] applies.
+fn recolored<'a>(doc: Option<&Document>, n: &'a Node, own: bool) -> Cow<'a, Node> {
+    let plain = without_originals(n);
+    crate::adjust::solid_source_recolored(doc, &plain, own).map_or(plain, Cow::Owned)
 }
 
 /// The plain art of `n` with its fill, stroke and member adjustments applied, and with `own` also
 /// its object adjustments. Swatches come from the document that supplies the art, with its placed resources.
-fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>, place: bool, own: bool) -> Result<Cow<'a, Node>, String> {
-    if !needs(n) {
-        let plain = without_originals(n);
-        return Ok(crate::adjust::solid_source_recolored(doc, &plain, own).map_or(plain, Cow::Owned));
+/// Type stays type when its 3D effects build from its letters alone ([`builds_letters`]), also because none of its
+/// inline graphics builds a solid.
+fn resolve_plain<'a>(
+    doc: Option<&Document>,
+    n: &'a Node,
+    label: &str,
+    fx: Option<Fx<'_>>,
+    (place, own): (bool, bool),
+    left_out: &mut LeftOut<'_>,
+) -> Result<Cow<'a, Node>, String> {
+    if !needs(n) || builds_letters(n, fx) {
+        return Ok(recolored(doc, n, own));
     }
     let _shapes = crate::TypeOnOnePath::enter();
     let every_fill = fx.is_some_and(|(id, _)| super::is_plane(id));
     let unmounted = doc.is_some_and(|d| shows_placed_document(&d.symbol_boxes(), n));
+    let sought = left_out.sought;
     let resolver = |room| Resolver {
         host: doc,
         unmounted,
@@ -276,6 +500,16 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
         apart: false,
         shown: None,
         file: None,
+        inlines: 0,
+        measured: Default::default(),
+        runs: Default::default(),
+        graphic: None,
+        copier: copies_art(n).then_some(n.id),
+        wasted: 0,
+        left_out: None,
+        graphics_out: vec![],
+        sought,
+        sought_out: None,
     };
     let room = Room::of(n, fx.map_or(crate::REVOLVE, |(id, _)| id));
     let charges = PlacementCharges::now();
@@ -298,7 +532,7 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
         shapes.is_ok_and(|shapes| carried::past_limits(fx, &shapes))
     };
     let refused = match &children {
-        Ok(kids) => r.apart && past(kids),
+        Ok(kids) => r.apart && (r.left_out.is_some() || past(kids)),
         Err(_) => r.apart,
     };
     if refused {
@@ -310,10 +544,18 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
     }
     #[cfg(test)]
     WORK.with(|w| w.set(r.work));
+    let children = children?;
+    if left_out.why.is_none() {
+        left_out.why = if sought.is_some() { r.sought_out.take() } else { r.left_out.take() };
+    }
+    left_out.graphics.append(&mut r.graphics_out);
+    if matches!(n.kind, NodeKind::Text(_)) && !children.iter().any(|c| is_graphic(c)) {
+        return Ok(recolored(doc, n, own));
+    }
     let mut out = n.clone();
     out.extras_mut().shaper = None;
     out.extras_mut().compound_shape = false;
-    out.kind = NodeKind::Group { children: children?, clip: false };
+    out.kind = NodeKind::Group { children, clip: false };
     if ignores_pathfinder(n) {
         for e in out.appearance.effects.iter_mut().filter(|e| is_pathfinder(&e.id)) {
             e.visible = false;
@@ -387,6 +629,41 @@ struct Resolver<'a> {
     shown: Option<Shown>,
     /// Inside the art of a placed document, the name of its file, for the refusal of an image there.
     file: Option<String>,
+    /// How many inline graphics, one inside another, hold the art being listed.
+    inlines: u32,
+    /// The bounds of the symbols that inline graphics show, measured once for all the type in the art.
+    measured: InlineMeasured,
+    /// The text runs of the inline graphics that are listed next ([`Self::graphic`]), in their order. Empty for
+    /// graphics that the evaluation of a live object made.
+    runs: std::vec::IntoIter<usize>,
+    /// The type and the text run of the inline graphic being listed, the outermost of those one inside another.
+    graphic: Option<GraphicAt>,
+    /// The symbol instance or live object whose art is being listed, the outermost of those one inside another.
+    copier: Option<NodeId>,
+    /// The objects visited for graphics that then passed [`MAX_WORK`] and are not in [`Self::work`]. Past that
+    /// limit too, no more graphics are listed.
+    wasted: usize,
+    /// Why the first inline graphic left out builds no solid ([`Self::graphic`]).
+    left_out: Option<String>,
+    /// The graphics left out of type that is in no art of [`Self::copier`].
+    graphics_out: Vec<GraphicAt>,
+    /// The graphics that the caller asks about, and why the first of them that is left out builds no solid.
+    sought: Option<&'a Sought<'a>>,
+    sought_out: Option<String>,
+}
+
+/// The inline graphics of one text ([`Resolver::placed_graphics`]).
+struct PlacedGraphics {
+    /// The art of each, in a group with the id of the text.
+    graphics: Vec<Arc<Node>>,
+    /// The text run of each of `graphics`.
+    runs: Vec<usize>,
+    /// The text runs of the graphics that take more objects than there is room for.
+    over: Vec<usize>,
+    /// How many objects were read and copied for the graphics.
+    made: usize,
+    /// The text with the current sizes of the graphics, when it holds other ones.
+    resolved: Option<TextObject>,
 }
 
 /// The clipping paths around the art being listed, outermost first, with the box of what they
@@ -411,6 +688,7 @@ impl Resolver<'_> {
     fn mount(&mut self) {
         if std::mem::take(&mut self.unmounted) {
             self.mounted = self.host.and_then(Document::with_read_resources);
+            self.measured = InlineMeasured::default();
         }
     }
 
@@ -572,13 +850,20 @@ impl Resolver<'_> {
                 // A member in perspective shows on its plane, its own geometry effects applied first
                 // ([`Self::list`] leaves them out). An instance with a 3D effect of its own, a member or
                 // the one the solid is made for, has the solid of its flat art.
-                if let Some(h) = n.projection().filter(|_| depth > 0 && !crate::live::makes_solid(n)) {
+                if let Some(h) = n.projection().filter(|_| depth > 0 && !makes_solid(n)) {
                     let mut member = Node::group(n.id, vec![Arc::new(placed)]);
                     member.appearance.effects = crate::reshape::geometry_effects(n).into_iter().cloned().collect();
                     self.draw_on_plane(&mut member, h)?;
                     placed = member;
                 }
                 Ok(self.list(&[Arc::new(placed)], depth + 1)?.0)
+            }
+            NodeKind::Text(t) => {
+                let outer = std::mem::take(&mut self.runs);
+                let members = self.type_parts(n, t)?;
+                let listed = self.list(&members, depth + 1);
+                self.runs = outer;
+                Ok(listed?.0)
             }
             NodeKind::Blend { children, spec } => {
                 // Counted before the steps are made, so a blend past the limit is never expanded.
@@ -705,11 +990,129 @@ impl Resolver<'_> {
         Ok(self.list(&art, depth + 1)?.0)
     }
 
+    /// The parts that the solids of type `n` (`t`) are built from: its letters ([`letters_alone`]) and, after
+    /// them, the group of each of its inline graphics ([`Self::placed_graphics`]), whose text runs go in [`Self::runs`].
+    fn type_parts(&mut self, n: &Node, t: &TextObject) -> Result<Vec<Arc<Node>>, String> {
+        let known = std::mem::take(&mut self.measured);
+        let Some(doc) = self.doc().filter(|_| self.inlines < MAX_INLINE_DEPTH) else {
+            // Type in inline graphics nested as deep as type draws them has none.
+            self.measured = known;
+            return Ok(vec![Arc::new(letters_alone(n, None))]);
+        };
+        let bounds = doc.inline_bounds().knowing(known);
+        let placed = self.placed_graphics(n, t, doc, &bounds);
+        self.measured = if matches!(&placed, Ok(Some(_))) { bounds.into_measured() } else { bounds.into_known() };
+        let Some(placed) = placed? else {
+            self.note_left_out((n.id, None), self.too_much_work());
+            return Ok(vec![Arc::new(letters_alone(n, None))]);
+        };
+        self.spend(placed.made)?;
+        for run in placed.over {
+            self.note_left_out((n.id, Some(run)), self.too_much_work());
+        }
+        self.runs = placed.runs.into_iter();
+        Ok(std::iter::once(Arc::new(letters_alone(n, placed.resolved))).chain(placed.graphics).collect())
+    }
+
+    /// The inline graphics of type `n` (`t`), each where the type shows it with the `bounds` of `doc`. One whose art
+    /// takes more objects than [`MAX_WORK`] has left after those before it is left out alone. `None` when none of them
+    /// fits, and when finding their sizes takes more objects than that.
+    fn placed_graphics(&self, n: &Node, t: &TextObject, doc: &Document, bounds: &InlineBounds<'_>) -> Result<Option<PlacedGraphics>, String> {
+        let room = MAX_WORK.saturating_sub(self.work);
+        let Some(measured) = bounds.measure_within(t, room as u64) else { return Ok(None) };
+        let t = bounds.resolve(t);
+        // Counted before the art is copied, so graphics past the limit are never copied.
+        let mut made = usize::try_from(measured).unwrap_or(room);
+        let mut sizes: HashMap<*const Symbol, usize> = HashMap::new();
+        let (mut runs, mut over) = (vec![], vec![]);
+        let graphics = inline_run_pieces(&doc.symbol_boxes(), &t, &vectorcraft_text::laid_out(&t), &mut |run, symbol, placement| {
+            let size = *sizes.entry(std::ptr::from_ref(symbol)).or_insert_with(|| symbol.art.count_with_masks());
+            let Some(with) = made.checked_add(size).filter(|with| *with <= room) else {
+                over.push(run);
+                return Ok(None);
+            };
+            made = with;
+            runs.push(run);
+            self.spend_anchors(anchors_to_place(&symbol.art))?;
+            let mut art = Node::clone(&symbol.art);
+            // The canvas draws an inline graphic whatever the visibility of its symbol's art.
+            art.visible = true;
+            placement.place(&mut art);
+            let mut graphic = Node::group(n.id, vec![Arc::new(art)]);
+            graphic.extras_mut().inline_art = true;
+            Ok::<_, String>(Some(Arc::new(graphic)))
+        })?;
+        if graphics.is_empty() && !over.is_empty() {
+            return Ok(None);
+        }
+        let resolved = match t {
+            Cow::Owned(t) => Some(t),
+            Cow::Borrowed(_) => None,
+        };
+        Ok(Some(PlacedGraphics { graphics, runs, over, made, resolved }))
+    }
+
+    /// Keep `why`, the reason the inline graphic `at` (its type and text run) builds no solid, when it is the first.
+    /// One in the art of another graphic counts as that one.
+    fn note_left_out(&mut self, at: GraphicAt, why: String) {
+        if self.graphic.is_none() && self.copier.is_none() {
+            self.graphics_out.push(at);
+        }
+        let at = self.graphic.unwrap_or(at);
+        if self.sought_out.is_none() && self.sought.is_some_and(|sought| sought.takes(at, self.copier)) {
+            self.sought_out = Some(why.clone());
+        }
+        self.left_out.get_or_insert(why);
+    }
+
+    /// The inline graphic `c` of type, a group that [`is_graphic`] takes, with plain art. `None` when it shows
+    /// nothing, and when a solid can't be built from it, which [`Self::left_out`] then tells: the solids of the
+    /// type are built without it.
+    fn graphic(&mut self, c: &Node, depth: usize) -> Result<Option<Arc<Node>>, String> {
+        let (leaves, work) = (self.leaves, self.work);
+        let at = (c.id, self.runs.next());
+        if self.wasted > MAX_WORK {
+            self.note_left_out(at, self.too_much_work());
+            return Ok(None);
+        }
+        let outer = (self.graphic, std::mem::take(&mut self.runs));
+        self.graphic = outer.0.or(Some(at));
+        self.inlines += 1;
+        let listed = self.inside(c, |r| r.list(c.editing_children(), depth + 1));
+        self.inlines -= 1;
+        (self.graphic, self.runs) = outer;
+        let built = listed.and_then(|(kids, _)| {
+            let mut graphic = with_effects(wrap(c, kids), c);
+            graphic.extras_mut().inline_art = true;
+            if all_build(&graphic) { Ok(graphic) } else { members_apart(&graphic, self.label, self.room).map(|_| graphic) }
+        });
+        match built {
+            Ok(graphic) => Ok((!kids(&graphic).is_empty()).then(|| Arc::new(graphic))),
+            Err(why) => {
+                self.leaves = leaves;
+                if self.work > MAX_WORK {
+                    // The letters and the rest of the art are built with the room there was before the graphic.
+                    self.wasted = self.wasted.saturating_add(MAX_WORK.saturating_sub(work)).saturating_add(1);
+                    self.work = work;
+                }
+                self.note_left_out(at, why);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Type `c` with inline graphics as plain art: a group of its parts ([`Self::type_parts`]) with its
+    /// transparency and effects, or `c` itself when none of its graphics builds a solid.
+    fn type_member(&mut self, c: &Arc<Node>, depth: usize) -> Result<Arc<Node>, String> {
+        let parts = self.inside(c, |r| r.content(c, depth))?;
+        Ok(if parts.iter().any(|part| is_graphic(part)) { Arc::new(with_effects(wrap(c, parts), c)) } else { c.clone() })
+    }
+
     /// The visible members of `children` as plain art: images refused, guides and the original
     /// shapes of a Shaper group among them left out, objects that [`resolves`] takes resolved into
-    /// groups with their transparency and geometry effects, groups holding them rebuilt. Also whether
-    /// any member changed: a group whose members did not is kept as it is. Each object is visited
-    /// once.
+    /// groups with their transparency and geometry effects, type with inline graphics made a group of
+    /// its parts, groups holding them rebuilt. Also whether any member changed: a group whose members
+    /// did not is kept as it is. Each object is visited once.
     fn list(&mut self, children: &[Arc<Node>], depth: usize) -> Result<(Vec<Arc<Node>>, bool), String> {
         let mut out = Vec::with_capacity(children.len());
         let mut changed = false;
@@ -729,13 +1132,28 @@ impl Resolver<'_> {
                 return Err(self.no_images());
             }
             if resolves(c) {
-                let kids = self.inside(c, |r| r.content(c, depth))?;
+                let copier = self.copier;
+                self.copier = copier.or(copies_art(c).then_some(c.id));
+                let listed = self.inside(c, |r| r.content(c, depth));
+                self.copier = copier;
+                let kids = listed?;
                 let mut shown = with_effects(wrap(c, kids), c);
-                if c.projection().is_some() && !crate::live::makes_solid(c) {
+                if c.projection().is_some() && !makes_solid(c) {
                     // Its art is on its plane, with its geometry effects applied.
                     shown.appearance.effects.retain(|e| !is_geometry(&e.id));
                 }
                 out.push(Arc::new(shown));
+                changed = true;
+                continue;
+            }
+            if shows_graphics(c) {
+                let shown = self.type_member(c, depth)?;
+                changed |= !Arc::ptr_eq(&shown, c);
+                out.push(shown);
+                continue;
+            }
+            if is_graphic(c) {
+                out.extend(self.graphic(c, depth)?);
                 changed = true;
                 continue;
             }
@@ -794,15 +1212,17 @@ impl Resolver<'_> {
         self.spend(1)?;
         if is_container(n) {
             let mut kids = vec![];
-            if n.appearance.effects.iter().any(|e| e.visible && is_geometry(&e.id)) {
+            if n.appearance.effects.iter().any(|e| e.visible && is_geometry(&e.id)) || carried::plane_of(n).is_some() {
                 // The group's geometry effects reshape its members together before the clip cuts
-                // them, as they are drawn: each member becomes its reshaped outline.
+                // them, as they are drawn: each member becomes its reshaped outline. Type with inline
+                // graphics in perspective then goes on its plane with them.
                 if nested_past(n, MAX_DEPTH.saturating_sub(depth)) {
                     return Err(self.too_deep());
                 }
                 let mut shapes = members_apart(n, self.label, self.room)?;
                 carried::reshape(&n.appearance.effects, &mut shapes, &GeomContext::of(n), self.room);
                 carried::pin_frames(&mut shapes);
+                carried::onto_plane(n, &mut shapes);
                 // Copies cut as shapes of their own count beside the objects counted already.
                 self.count_apart(shapes.iter().filter(|s| s.is_copy).count())?;
                 let mut cut = vec![];
@@ -900,6 +1320,40 @@ impl Resolver<'_> {
             }
         }
         Ok((!pieces.is_empty()).then(|| wrap(n, pieces)))
+    }
+}
+
+/// The letters of type `n` with its fills, strokes and type path, and without its inline graphics, which
+/// keep their room in the lines. `resolved` is the text of `n` with the current sizes of its graphics, when
+/// `n` holds other ones. The group of the letters and the graphics has the transparency and the
+/// effects of `n`. The letters keep the Pathfinder effects that combine them, and a 3D effect, which tells that
+/// the solid is that of the flat type ([`carried::plane_of`]).
+fn letters_alone(n: &Node, resolved: Option<TextObject>) -> Node {
+    let combined = n.combines_letters();
+    let mut letters = n.clone();
+    if let Some(t) = resolved {
+        letters.kind = NodeKind::Text(Box::new(t));
+    }
+    (letters.opacity, letters.blend) = (1.0, BlendMode::Normal);
+    if let Some(extras) = letters.extras_if_any() {
+        extras.mask = None;
+        extras.exclude_effect_paint = false;
+    }
+    letters.appearance.effects.retain(|e| is_three_d(&e.id) || combined && is_pathfinder(&e.id));
+    if let NodeKind::Text(t) = &mut letters.kind {
+        t.runs.iter_mut().filter_map(|run| run.inline.as_mut()).for_each(|art| art.symbol.clear());
+    }
+    letters
+}
+
+/// Does each shape in `n`, plain art, have the outline that a solid is built from ([`super::members`])? Type
+/// is outlined to answer.
+fn all_build(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => n.editing_children().iter().filter(|c| c.visible && !c.is_guide()).all(|c| all_build(c)),
+        NodeKind::Path { clipping, .. } => !clipping,
+        NodeKind::Compound { .. } => true,
+        _ => profile(n).is_some(),
     }
 }
 
@@ -1147,4 +1601,70 @@ fn wrap(n: &Node, children: Vec<Arc<Node>>) -> Node {
 fn with_effects(mut g: Node, n: &Node) -> Node {
     g.appearance = n.appearance.clone();
     g
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::{Affine, Point, shapes};
+    use vectorcraft_doc::{CharStyle, InlineArt, Symbol, TextRun, color::Color};
+
+    #[test]
+    fn rejected_inline_placements_keep_earlier_measurements() {
+        let mut doc = Document::new(100.0, 100.0);
+        let square = Arc::new(Node::path(
+            NodeId(1),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        ));
+        let group = Node::group(NodeId(2), vec![square.clone(), square]);
+        let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "B".into(), xf: Affine::IDENTITY });
+        for (name, art) in [("A", instance), ("B", group)] {
+            doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        let text = |name| {
+            let style = CharStyle::default();
+            let mut t = TextObject::point(Point::new(20.0, 40.0), "H", style.clone());
+            t.runs.push(TextRun::inline(InlineArt::new(name), style));
+            t
+        };
+        let (a, b) = (text("A"), text("B"));
+        let node = |t: &TextObject| Node::new(NodeId(4), NodeKind::Text(Box::new(t.clone())));
+        let mut r = Resolver {
+            host: Some(&doc),
+            unmounted: false,
+            mounted: None,
+            label: "Extrude",
+            every_fill: false,
+            place: false,
+            room: Room::of(&node(&a), super::super::EXTRUDE),
+            leaves: 0,
+            work: 0,
+            nodes: Default::default(),
+            cuts: 0,
+            apart: false,
+            shown: None,
+            file: None,
+            inlines: 0,
+            measured: Default::default(),
+            runs: Default::default(),
+            graphic: None,
+            copier: None,
+            wasted: 0,
+            left_out: None,
+            graphics_out: vec![],
+            sought: None,
+            sought_out: None,
+        };
+        let places = |r: &mut Resolver<'_>, t| r.type_parts(&node(t), t).unwrap().iter().any(|n| is_graphic(n));
+        assert!(places(&mut r, &a));
+        let charged = r.measured.clone();
+        // There is room to place the instance once its bounds are known, but measuring
+        // them again needs to read B's art, and placing B itself cannot fit either.
+        r.work = MAX_WORK - 1;
+        assert!(doc.inline_bounds().measure_within(&a, 1).is_none());
+        assert!(!places(&mut r, &b));
+        assert_eq!(r.measured, charged);
+        assert!(places(&mut r, &a));
+    }
 }

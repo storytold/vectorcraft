@@ -4319,11 +4319,21 @@ pub fn darkens_as_picture(run: &vectorcraft_doc::TextRun, picture: &Node) -> boo
 
 /// The art that `place_inline` makes of the inline graphics of type laid out as `t` in `layout`, whose
 /// symbols are looked up in `symbols`.
-fn inline_pieces<E>(
+pub(crate) fn inline_pieces<E>(
     symbols: &SymbolBoxes,
     t: &TextObject,
     layout: &vectorcraft_text::TextLayout,
     place_inline: &mut impl FnMut(&vectorcraft_doc::Symbol, InlinePlacement) -> Result<Option<Arc<Node>>, E>,
+) -> Result<Vec<Arc<Node>>, E> {
+    inline_run_pieces(symbols, t, layout, &mut |_, symbol, placement| place_inline(symbol, placement))
+}
+
+/// [`inline_pieces`], with `place_inline` also given the index of the text run that holds the graphic.
+pub(crate) fn inline_run_pieces<E>(
+    symbols: &SymbolBoxes,
+    t: &TextObject,
+    layout: &vectorcraft_text::TextLayout,
+    place_inline: &mut impl FnMut(usize, &vectorcraft_doc::Symbol, InlinePlacement) -> Result<Option<Arc<Node>>, E>,
 ) -> Result<Vec<Arc<Node>>, E> {
     let doc = symbols.document();
     let mut pieces = vec![];
@@ -4331,7 +4341,7 @@ fn inline_pieces<E>(
         let Some(run) = t.runs.get(inline.run) else { continue };
         let Some(art) = run.inline.as_ref() else { continue };
         let Some(symbol) = symbols.symbol(&art.symbol) else { continue };
-        let Some(mut picture) = place_inline(symbol, doc.inline_placement(&art.symbol, t.xf * inline.xf))? else { continue };
+        let Some(mut picture) = place_inline(inline.run, symbol, doc.inline_placement(&art.symbol, t.xf * inline.xf))? else { continue };
         if darkens_as_picture(run, &picture) {
             Arc::make_mut(&mut picture).blend = vectorcraft_doc::color::BlendMode::Darken;
         }

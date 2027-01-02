@@ -2,11 +2,13 @@
 //! (beyond Illustrator; InDesign's inline anchored objects). See [`vectorcraft_doc::InlineArt`].
 
 use serde_json::{Value, json};
-use vectorcraft_doc::text::INLINE_MAX_SCALE;
-use vectorcraft_doc::{Document, InlineArt, InlineMeasured, NodeId, NodeKind, TextRun};
+use vectorcraft_doc::text::{INLINE_CHAR, INLINE_MAX_SCALE};
+use vectorcraft_doc::{Document, InlineArt, InlineMeasured, Node, NodeId, NodeKind, TextRun};
+use vectorcraft_render::effects;
 use vectorcraft_text::edit;
 
 use super::brushsym::current_symbol;
+use super::textwrap_results::append_warning;
 use super::typecmd::refresh_bounds;
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, id_param, in_range, str_param};
 
@@ -16,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Insert Inline Symbol",
         ["Type"],
         None,
-        "{id?: text id (default: the text the Type tool edits), at?: byte offset (omit to replace the Type tool's selection in the text being edited or append to another target; a live call rejects an offset past the end of the frame; a saved step uses the end of the frame), symbol?: symbol name (default: the Symbols panel's current symbol), scale?: art height ÷ font size = 1 (0 < scale ≤ 100), shift?: pt raise = 0} Place a document symbol inline as one character (U+FFFC). When typing is in progress in a frame of the target's thread, the command commits the typing before checking an explicit offset. The art is `scale` × the font size tall. Its vertical center is at the middle of the cap height plus `shift`. Typing, Backspace and Delete over it remove it whole → {id, caret}",
+        "{id?: text id (default: the text the Type tool edits), at?: byte offset (omit to replace the Type tool's selection in the text being edited or append to another target; a live call rejects an offset past the end of the frame; a saved step uses the end of the frame), symbol?: symbol name (default: the Symbols panel's current symbol), scale?: art height ÷ font size = 1 (0 < scale ≤ 100), shift?: pt raise = 0} Place a document symbol inline as one character (U+FFFC). When typing is in progress in a frame of the target's thread, the command commits the typing before checking an explicit offset. The art is `scale` × the font size tall. Its vertical center is at the middle of the cap height plus `shift`. Typing, Backspace and Delete over it remove it whole → {id, caret, warning? (the 3D effect of the type, or of an object around it, leaves the graphic out of its solid, and why)}",
         has_doc,
         insert_inline
     )]
@@ -148,7 +150,8 @@ fn insert_inline(s: &mut Session, p: &Value) -> Result<Value> {
         len
     };
     let (a, b) = range(len)?;
-    let caret = s.edit("Insert Inline Symbol", |d, _| {
+    let frames = if story.is_empty() { vec![id] } else { story };
+    let (caret, before) = s.edit("Insert Inline Symbol", |d, _| {
         let mut art = InlineArt { scale, baseline_shift: shift, ..InlineArt::new(symbol.clone()) };
         art.bounds = d.inline_art_bounds(&symbol);
         let styles = vectorcraft_doc::text::TypeStyles::of(d);
@@ -159,10 +162,52 @@ fn insert_inline(s: &mut Session, p: &Value) -> Result<Value> {
         let caret = edit::replace_text(t, a, b, "", Some(&[TextRun::inline(art, style)]));
         around.follow(t, caret, true, &styles);
         refresh_bounds(t);
-        Ok(caret)
+        Ok((caret, graphics_before(d, &frames, (id, caret.saturating_sub(INLINE_CHAR.len_utf8())))))
     })?;
     if from_tool {
         s.set_tool_option("select", &json!({"start": caret, "end": caret}));
     }
-    Ok(json!({"id": id.0, "caret": caret}))
+    let mut reply = json!({"id": id.0, "caret": caret});
+    // The insertion can move the graphic to another frame of its story.
+    let d = &s.doc()?.doc;
+    if let Some(why) = nth_graphic(d, &frames, before).and_then(|(frame, run)| left_out_of_solid(d, frame, run)) {
+        append_warning(&mut reply, &why);
+    }
+    Ok(reply)
+}
+
+/// How many inline graphics the story in `frames` has before byte `at` of its frame `id`.
+fn graphics_before(d: &Document, frames: &[NodeId], (id, at): (NodeId, usize)) -> usize {
+    let mut count = 0;
+    for frame in frames {
+        let Some(t) = super::threads::text_of(d, *frame) else { continue };
+        let mut start = 0;
+        for run in &t.runs {
+            if *frame == id && start >= at {
+                break;
+            }
+            count += usize::from(run.inline.is_some());
+            start += run.text.len();
+        }
+        if *frame == id {
+            break;
+        }
+    }
+    count
+}
+
+/// The frame and the text run of the inline graphic that `before` others come before in the story in `frames`.
+fn nth_graphic(d: &Document, frames: &[NodeId], before: usize) -> Option<(NodeId, usize)> {
+    let runs = |frame: &NodeId| super::threads::text_of(d, *frame).map_or(&[][..], |t| t.runs.as_slice());
+    let graphics = frames.iter().flat_map(|frame| runs(frame).iter().enumerate().map(move |(run, r)| (*frame, run, r)));
+    graphics.filter(|(.., r)| r.inline.is_some()).nth(before).map(|(frame, run, _)| (frame, run))
+}
+
+/// Why a 3D effect leaves the inline graphic in text run `run` of the type `frame` out of its solids. The effect that
+/// draws a frame is its own or that of an object around it, the outermost one whose solids can be built.
+fn left_out_of_solid(d: &Document, frame: NodeId, run: usize) -> Option<String> {
+    let around: Vec<&Node> = d.ancestry(frame).into_iter().flatten().filter_map(|id| d.node(id)).collect();
+    let solids = around.iter().copied().filter(|n| effects::has_solid(n) || effects::has_revolve(n));
+    let within = effects::three_d_document(d, solids);
+    effects::left_out_where_drawn(&within, &around, Some(run))
 }

@@ -233,8 +233,9 @@ pub use solids::{
 };
 pub use solids::{
     GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, GRAPHICS_NOT_TAKEN, MAX_THREE_D_MEMBERS, SymbolArt, any_placed_document, appearance_graphic_symbols,
-    draws_mapped_symbols, exports_three_d, graphic_fitting_scale, graphic_frame_at, graphic_side_size, graphics_reshaped_after, painted_type_path,
-    rename_appearance_graphic_symbol, shown_graphic_symbols, shows_placed_document, takes_three_d_art, three_d_document,
+    drawn_left_out, draws_mapped_symbols, exports_three_d, graphic_fitting_scale, graphic_frame_at, graphic_side_size, graphics_left_out_at,
+    graphics_reshaped_after, left_out_graphics, left_out_where_drawn, painted_type_path, rename_appearance_graphic_symbol, shown_graphic_symbols,
+    shows_placed_document, solids_leave_out, solids_take_graphics, takes_three_d_art, three_d_document,
 };
 pub use solids::{
     MAP_ART, MAP_ART_NOT_TAKEN, MAP_INVISIBLE, MAP_RUNS, MAP_SHADE, MAX_MAP_SURFACE, MAX_MAPS, MAX_REACH_STEPS, MAX_RUN_SURFACES, MapSurface,

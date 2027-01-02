@@ -12602,8 +12602,8 @@ fn copies_in_omitted_instances_leave_room_for_visible_instances() {
     assert!(matches!(visible.kind, NodeKind::Group { .. }), "the visible instance fits");
 }
 
-/// The outlines of type have the art of its inline graphics, which the faces of a 3D effect leave out, and that of
-/// its color glyphs, which the faces draw in one paint.
+/// The outlines of type have the art of its inline graphics, each in its own colors, and that of its color
+/// glyphs, which the faces of a 3D effect draw in one paint.
 #[test]
 fn type_with_graphics_or_color_glyphs_has_more_than_one_look() {
     use vectorcraft_doc::{InlineArt, TextRun};

@@ -14,7 +14,7 @@ use super::{
 };
 use crate::node_checks::{paints_past_clip, rasterizes_on_white};
 use crate::view_items::ViewItems;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::ArtChange;
 use vectorcraft_doc::contour_corners::painted_box;
 use vectorcraft_doc::symbol_overrides::{
@@ -3367,28 +3367,60 @@ fn three_d_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<ThreeDBounds> {
 /// and strokes and the art of its brushed strokes (a stroke without a 3D effect of its own keeps
 /// its brush): the art itself, which Rasterize and exports take, not the room culling leaves.
 pub(crate) fn three_d_art_bounds(symbols: &SymbolBoxes, art: &Node) -> Option<Rect> {
+    // Hold each mask art alive while its address is in the cache. Evaluated groups can make new masks.
+    type MaskExtents = HashMap<*const Node, (Arc<Node>, Option<Rect>)>;
+
     // A group whose only appearance is raster effects, as a copy that carries them is.
     fn only_raster(n: &Node) -> bool {
         n.projection().is_none() && n.appearance.items.is_empty() && n.appearance.effects.iter().all(|e| !e.visible || effects::is_raster(&e.id))
     }
-    fn pieces(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-        match &n.kind {
-            _ if ViewItems::leave_out(n) => None,
+    fn pieces(symbols: &SymbolBoxes, n: &Node, masks: &mut MaskExtents) -> Option<Rect> {
+        if ViewItems::leave_out(n) {
+            return None;
+        }
+        // Fill and stroke effects can leave a Transform on a surface group inside the 3D art.
+        // Evaluate it before walking the members so their transformed masks still limit the bounds. With a
+        // raster effect, a Transform moves the image that the effect makes, room around the art included,
+        // and the group is measured whole.
+        let shown = &n.appearance.effects;
+        let transforms = effects::has_geometry(shown) && !shown.iter().any(|e| e.visible && effects::is_raster(&e.id));
+        let evaluated = if matches!(n.kind, NodeKind::Group { clip: false, .. }) && transforms {
+            effects::measuring_three_d_members(|| effects::drawn_container(Some(symbols.document()), n))
+        } else {
+            None
+        };
+        let n = evaluated.as_ref().unwrap_or(n);
+        let bounds = match &n.kind {
             NodeKind::Group { children, clip: false } if !has_object_fx(n) || only_raster(n) => children
                 .iter()
                 .filter(|c| c.visible)
-                .fold(None, |acc, c| craft_geom::union_opt(acc, pieces(symbols, c)))
+                .fold(None, |acc, c| craft_geom::union_opt(acc, pieces(symbols, c, masks)))
                 .map(|b| spread(symbols, &effects::raster_effects_of(&n.appearance.effects, n.id.0), b)),
             // The art its brushed strokes draw, not the room culling leaves for it.
             _ => craft_geom::union_opt(unspiked_bounds(symbols, n), crate::brush_fx::art_bounds(symbols, n)),
-        }
+        }?;
+        // The area outside the mask art is transparent when the mask clips, with inversion
+        // exchanging what happens outside a clipped and an unclipped mask.
+        let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled && m.clip != m.invert) else {
+            return Some(bounds);
+        };
+        let key = Arc::as_ptr(&mask.art);
+        let extent = match masks.get(&key) {
+            Some((_, extent)) => *extent,
+            None => {
+                let extent = pieces(symbols, &mask.drawn_art(), masks);
+                masks.insert(key, (Arc::clone(&mask.art), extent));
+                extent
+            }
+        };
+        extent.map(|extent| bounds.intersect(extent)).filter(|&b| has_area(b))
     }
     let mut art = art.clone();
     // The Transform effects left keep the reference points they have with the raster effects.
     effects::pin_transforms(&mut art);
     art.appearance.effects.retain(|e| effects::is_geometry(&e.id));
     let art = effects::evaluate_container(Some(symbols.document()), &art).unwrap_or(art);
-    pieces(symbols, &art)
+    pieces(symbols, &art, &mut HashMap::new())
 }
 
 /// `b`, the bounds of what `n` draws, grown by how far `n`'s own raster effects paint past it: those
@@ -5448,6 +5480,68 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Document, Effect, NodeId, RepeatKind, RepeatSpec};
+
+    #[test]
+    fn three_d_bounds_stop_at_the_clipping_opacity_mask() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::OpacityMask;
+
+        let doc = Document::new(100.0, 100.0);
+        let backing = Rect::new(10.0, 10.0, 40.0, 40.0);
+        let mask = Rect::new(20.0, 0.0, 30.0, 30.0);
+        let square = |r, color| Node::path(NodeId(1), shapes::rectangle(r), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        let mut art = Node::group(NodeId(2), vec![Arc::new(square(backing, Color::BLACK))]);
+        let mut coverage = square(mask, Color::WHITE);
+        coverage.visible = false; // The root of a mask still draws.
+        art.extras_mut().mask = Some(Box::new(OpacityMask::new(coverage, true)));
+        let measure = |art: &Node| three_d_art_bounds(&doc.symbol_boxes(), art);
+        assert_eq!(measure(&art), Some(backing.intersect(mask)));
+        art.extras_mut().mask.as_mut().unwrap().invert = true;
+        assert_eq!(measure(&art), Some(backing));
+        art.extras_mut().mask.as_mut().unwrap().clip = false;
+        assert_eq!(measure(&art), Some(backing.intersect(mask)));
+        art.extras_mut().mask.as_mut().unwrap().disabled = true;
+        assert_eq!(measure(&art), Some(backing));
+    }
+
+    #[test]
+    fn three_d_bounds_follow_masks_in_a_transformed_surface() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::OpacityMask;
+
+        let doc = Document::new(200.0, 100.0);
+        let backing = Rect::new(10.0, 10.0, 50.0, 50.0);
+        let coverage = Rect::new(20.0, 25.0, 35.0, 40.0);
+        let square = |r, color| Node::path(NodeId(1), shapes::rectangle(r), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        let mut layer = Node::group(NodeId(2), vec![Arc::new(square(backing, Color::BLACK))]);
+        layer.extras_mut().mask = Some(Box::new(OpacityMask::new(square(coverage, Color::WHITE), true)));
+        // The Transform following a fill's 3D effect belongs to the surface group.
+        let mut surface = Node::group(NodeId(3), vec![Arc::new(layer)]);
+        surface.appearance.effects.push(effects::new_effect("distort.transform", &json!({"moveH": 60, "moveV": 10})).unwrap());
+        let art = Node::group(NodeId(4), vec![Arc::new(surface)]);
+        let moved = Affine::translate((60.0, 10.0)).transform_rect_bbox(coverage);
+        assert_eq!(three_d_art_bounds(&doc.symbol_boxes(), &art), Some(moved));
+    }
+
+    /// A Transform after Rasterize scales the image with the room added around the art.
+    #[test]
+    fn three_d_bounds_hold_the_scaled_room_of_a_rasterized_surface() {
+        use vectorcraft_color::{Color, Paint};
+
+        let doc = Document::new(200.0, 200.0);
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(80.0, 80.0, 120.0, 120.0)), black);
+        let mut surface = Node::group(NodeId(2), vec![Arc::new(square)]);
+        for (id, params) in
+            [(effects::RASTERIZE, json!({"background": "white", "addAround": 20})), ("distort.transform", json!({"scaleH": 200, "scaleV": 200}))]
+        {
+            surface.appearance.effects.push(effects::new_effect(id, &params).unwrap());
+        }
+        let art = Node::group(NodeId(3), vec![Arc::new(surface)]);
+        // The 40 pt square with 20 pt on each side is 80 pt wide, and twice that after the Transform.
+        let b = three_d_art_bounds(&doc.symbol_boxes(), &art).unwrap();
+        assert!(b.x0 <= 20.5 && b.y0 <= 20.5 && b.x1 >= 179.5 && b.y1 >= 179.5, "{b:?}");
+    }
 
     /// A long alternating list uses the same number of splits as the renderer.
     #[test]

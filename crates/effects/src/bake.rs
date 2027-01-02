@@ -3422,6 +3422,11 @@ fn settle(doc: &Document, art: &mut Node, clipping: bool, bent: Option<bool>) ->
         if solid && let Some(joined) = crate::solids::bent_type::joined(art) {
             *art = joined;
             one_object = true;
+            // The path of the letters has the fills and strokes, which the group around it and the inline
+            // graphics names for its effects.
+            if art.children().into_iter().flatten().any(|c| c.extras().inline_art) {
+                art.appearance.items.clear();
+            }
         }
         art.extras_mut().bent_type = None;
     }
@@ -3594,9 +3599,9 @@ fn splits_solids(doc: &Document, n: &Node, made: MadeArt) -> bool {
 /// Would outlining type `n` give the surrounding 3D effect different paints? Its faces use the type's
 /// own paints or those of the first painted outline ([`crate::solids::solid_paints`]). The outlines keep
 /// each character's paints, with a separate filled path for a stroke under uneven scaling, and have the art of
-/// inline graphics and color glyphs. The faces leave out the graphics and the glyphs that are images, and draw other
-/// color glyphs in one paint. A painted frame or type path becomes a path of its own, and the faces draw it and the
-/// letters in one paint: that of the type, or else that of the frame.
+/// inline graphics and color glyphs. The faces leave out the glyphs that are images and a graphic that holds one,
+/// and draw other color glyphs in one paint. A painted frame or type path becomes a path of its own, and the faces
+/// draw it and the letters in one paint: that of the type, or else that of the frame.
 pub fn paints_type_in_more_than_one_look(n: &Node) -> bool {
     let NodeKind::Text(t) = &n.kind else { return false };
     if t.runs.iter().any(|run| run.inline.is_some()) {

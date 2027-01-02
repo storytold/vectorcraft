@@ -17,7 +17,7 @@ fn square(id: u64, r: Rect, paint: Paint) -> Node {
 }
 
 /// A document with symbol "Mark": a red 10 × 10 square.
-fn document() -> Document {
+pub(super) fn document() -> Document {
     let mut d = Document::new(1000.0, 1000.0);
     d.symbols.push(Symbol {
         dynamic: false,
@@ -29,7 +29,7 @@ fn document() -> Document {
 
 /// A gray 100 × 100 square at (0, 0), extruded 50 pt, seen from above (its top wall faces the
 /// viewer, its front edge at the bottom of the page), with `params` over that.
-fn object(params: Value) -> Node {
+pub(super) fn object(params: Value) -> Node {
     let mut p = json!({"rotationX": -90.0, "rotationY": 0.0, "rotationZ": 0.0, "shade": false});
     if let (Some(p), Some(extra)) = (p.as_object_mut(), params.as_object()) {
         p.extend(extra.clone());
@@ -39,7 +39,8 @@ fn object(params: Value) -> Node {
     n
 }
 
-fn is_red(p: &Paint) -> bool {
+/// Is the paint a shade of red, by its red and green channels?
+pub(super) fn is_red(p: &Paint) -> bool {
     p.color().is_some_and(|c| c.to_rgb()[0] > 0.3 && c.to_rgb()[1] < 0.1)
 }
 
@@ -189,6 +190,7 @@ fn a_piece_cut_from_a_face_draws_its_own_part() {
             membrane: None,
             plane: Some(vectorcraft_three_d::DepthPlane { normal, offset, center: Point::ZERO, eye: None }),
             cell: None,
+            cuts: vec![],
         }
     };
     let wall = facet(0.0, [0.0, 0.0, 1.0], 0.0);

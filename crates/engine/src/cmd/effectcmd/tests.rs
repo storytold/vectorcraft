@@ -390,6 +390,106 @@ fn an_image_past_the_pixels_left_stays_unmade() {
     assert!(super::raster_image(&mut d, &n, rows, false, &mut budget).is_err(), "no image is left");
 }
 
+/// An effect on a fill of type leaves out its inline graphics. In a group with a 3D effect, editing that effect and
+/// expanding the group warn of it only when the group draws its members, because of an image beside the type.
+#[test]
+fn the_effect_that_draws_type_decides_the_warning_about_its_graphics() {
+    use std::sync::Arc;
+
+    use craft_geom::{Affine, Point, Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, ImageObject, InlineArt, Node, Symbol, TextObject, TextRun};
+
+    const LETTERS_ALONE: &str = "leaves out the inline graphics";
+    for beside_image in [false, true] {
+        let mut d = Document::new(300.0, 300.0);
+        let black = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let dot = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), black());
+        d.symbols.push(Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
+        let style = CharStyle { size: 40.0, ..Default::default() };
+        let mut text = TextObject::point(Point::new(20.0, 60.0), "H", style.clone());
+        text.runs.push(TextRun::inline(InlineArt::new("Dot"), style));
+        let mut type_ = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        type_.appearance = black().into();
+        let extrude = || effects::new_effect(effects::EXTRUDE, &json!({"depth": 20})).unwrap();
+        type_.appearance.fill_mut().unwrap().effects.push(extrude());
+        let item = type_.appearance.items.iter().position(|item| matches!(item, AppearanceItem::Fill(_))).unwrap();
+        let id = type_.id;
+        let mut members = vec![Arc::new(type_)];
+        if beside_image {
+            let image =
+                ImageObject { key: "k".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+            members.push(Arc::new(Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)))));
+        }
+        let mut group = Node::group(d.alloc_id(), members);
+        group.appearance.effects.push(extrude());
+        let around = group.id;
+        let layer = d.default_layer().unwrap();
+        d.insert(Some(layer), 0, group).unwrap();
+
+        let told: Vec<NodeId> = super::without_graphics(&d, &[around]).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(told, if beside_image { vec![id] } else { vec![] }, "beside an image: {beside_image}");
+        let told: Vec<NodeId> = super::without_graphics(&d, &[id]).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(told, [id], "the type alone expands its own effect");
+
+        let mut s = Session::new();
+        s.add_document(d, None);
+        let edit = json!({"ids": [id.0], "index": 0, "item": item, "params": {"depth": 10}});
+        let reply = s.execute("effect.setParams", &edit).unwrap();
+        assert_eq!(reply["warning"].to_string().contains(LETTERS_ALONE), beside_image, "{reply}");
+        if !beside_image {
+            let reply = s.execute("effect.expandAppearance", &json!({"ids": [around.0]})).unwrap();
+            assert!(!reply.to_string().contains(LETTERS_ALONE), "{reply}");
+        }
+    }
+}
+
+/// Type whose solid leaves out an inline graphic counts in the art of a symbol where an instance draws it: as the art
+/// itself also when it is hidden, but as a hidden object in the art only when the steps of a blend can show it.
+#[test]
+fn hidden_type_in_a_symbol_counts_only_where_it_is_drawn() {
+    use std::sync::Arc;
+
+    use craft_geom::{Affine, Point, Rect, shapes};
+    use vectorcraft_doc::{Appearance, CharStyle, Document, ImageObject, InlineArt, Node, Symbol, TextObject, TextRun};
+
+    let solid_type = |visible: bool| {
+        let style = CharStyle { size: 40.0, ..Default::default() };
+        let mut text = TextObject::point(Point::new(20.0, 60.0), "H", style.clone());
+        text.runs.push(TextRun::inline(InlineArt::new("Photo"), style));
+        let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+        n.appearance.effects.push(effects::new_effect(effects::EXTRUDE, &json!({"depth": 20})).unwrap());
+        n.visible = visible;
+        Arc::new(n)
+    };
+    let square = || Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+    let group = |members: Vec<Arc<Node>>| Arc::new(Node::group(NodeId(3), members));
+    let blend = |children: Vec<Arc<Node>>| Arc::new(Node::new(NodeId(4), NodeKind::Blend { children, spec: Box::default() }));
+    let instance = |visible: bool| {
+        let mut n = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY });
+        n.visible = visible;
+        Arc::new(n)
+    };
+    for (what, art, told) in [
+        ("hidden art", solid_type(false), true),
+        ("type in a group", group(vec![square(), solid_type(true)]), true),
+        ("hidden type in a group", group(vec![square(), solid_type(false)]), false),
+        ("an instance of hidden art", group(vec![instance(true)]), true),
+        ("a hidden instance", group(vec![square(), instance(false)]), false),
+        ("hidden type in a group in a blend", blend(vec![group(vec![solid_type(false)]), square()]), true),
+        ("a blend of one hidden object", blend(vec![solid_type(false)]), false),
+    ] {
+        let mut d = Document::new(300.0, 300.0);
+        let photo =
+            ImageObject { key: "k".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let photo = Arc::new(Node::new(NodeId(0), NodeKind::Image(Box::new(photo))));
+        for (name, art) in [("Photo", photo), ("Type", solid_type(false)), ("Solid", art)] {
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art });
+        }
+        assert_eq!(super::symbol_without_graphics(&d, "Solid").is_some(), told, "{what}");
+    }
+}
+
 /// A 10 pt square whose fill makes 19 copies of it, 20 pt apart.
 fn copying_square(d: &mut vectorcraft_doc::Document) -> vectorcraft_doc::Node {
     let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));

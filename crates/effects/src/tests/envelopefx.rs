@@ -1856,6 +1856,42 @@ fn a_3d_effect_builds_the_faces_of_bent_type_once() {
     }
 }
 
+/// The faces that a 3D effect builds of bent type show its inline graphic in the graphic's own color, also
+/// when the type is expanded into a document.
+#[test]
+fn a_3d_effect_builds_the_inline_graphic_of_bent_type() {
+    let reddish = |color: Color| {
+        let [r, g, b] = color.to_rgb();
+        r > g + 0.1 && r > b + 0.1
+    };
+    let shows_red = |rows: &[(Rect, Paint)]| {
+        rows.iter().any(|(_, paint)| match paint {
+            Paint::Gradient(g) => g.gradient.stops.iter().any(|stop| reddish(stop.color)),
+            paint => paint.color().is_some_and(reddish),
+        })
+    };
+    let mark = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(red(), Paint::None, 0.0));
+    let mut doc = Document::new(400.0, 400.0);
+    doc.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+    for effect in [extrude(), fx(crate::REVOLVE, json!({ "segments": 8 }))] {
+        for graphic in [false, true] {
+            let what = format!("{}, with a graphic: {graphic}", effect.id);
+            let mut object = two_run_type(102);
+            if graphic {
+                let NodeKind::Text(t) = &mut object.kind else { panic!("type") };
+                let style = t.runs[0].style.clone();
+                let mut art = vectorcraft_doc::InlineArt::new("Mark");
+                art.bounds = doc.inline_art_bounds("Mark");
+                t.runs.push(vectorcraft_doc::TextRun::inline(art, style));
+            }
+            let bent = squeezed(on_a_page(with_effects(&object, std::slice::from_ref(&effect))), EnvelopeOptions::default());
+            let art = expand_live_deep(Some(&doc), &bent);
+            assert_eq!(shows_red(&face_colors(&doc, &art)), graphic, "{what}");
+            assert_eq!(shows_red(&face_colors(&doc, &settled(&doc, &art))), graphic, "{what}, expanded");
+        }
+    }
+}
+
 /// Type with a 3D effect on one of its own fills bends as the one object it is outside an envelope: its
 /// other fill stays flat beside the faces, wherever its characters are listed, the paint of its
 /// characters is left out, and a Pathfinder effect of the type combines the flat fill with the faces. A

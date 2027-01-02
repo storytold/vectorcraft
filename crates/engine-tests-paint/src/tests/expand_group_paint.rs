@@ -713,7 +713,7 @@ fn create_outlines_keeps_type_whose_outlines_would_change_the_faces() {
     both_sides.appearance.set_contents_at(1);
     stays_for_the_faces(&mut in_3d_group(both_sides, "threeD.extrude"), COMMAND, json!({}), "paint on both sides");
 
-    // The faces leave out the graphics in type, and the outlines have an instance for each.
+    // The outlines of type have a symbol instance for each graphic in it.
     let mut with_graphic = type_of_two_runs(100, red);
     let NodeKind::Text(t) = &mut with_graphic.kind else { panic!("type") };
     let style = t.runs[0].style.clone();

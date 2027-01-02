@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use craft_geom::{Affine, FillRule, PathData, Rect};
+use craft_geom::{Affine, FillRule, Homography, PathData, Rect};
 use vectorcraft_doc::color::{GradientKind, Paint};
 use vectorcraft_doc::live::{EffectCopies, PlacementCharges};
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeId, NodeKind};
@@ -188,14 +188,29 @@ pub(super) fn profile_of(n: &Node, path: PathData, rule: FillRule, items: Vec<Ap
     Profile { one_color: Adrift::of(n), fit, frame, is_type, whole_outline, whole, ..Profile::new(path, rule, items) }
 }
 
-/// Draw `shapes`, what the geometry effects of object `n` left of it, on the plane of `n` when it is type in
-/// perspective, as the canvas draws it for the effects of the groups around it. Type with a 3D effect of
-/// its own has the solid of its flat art, and other objects stay as they are.
-pub(super) fn onto_plane(n: &Node, shapes: &mut [Profile]) {
+/// The letters of the type that `n` stands for, a group that holds them beside the art of the inline graphics of
+/// the type ([`super::source`]). `None` for other objects.
+pub(super) fn letters_beside_graphics(n: &Node) -> Option<&Node> {
+    let children = n.children().filter(|_| super::is_container(n))?;
+    let letters = children.iter().find(|c| matches!(c.kind, NodeKind::Text(_)))?;
+    children.iter().any(|c| c.extras().inline_art).then_some(&**letters)
+}
+
+/// The plane that `n`, type in perspective or the group of its letters and inline graphics, is drawn on for
+/// the effects of the groups around it. Type with a 3D effect of its own has the solid of its flat art, and
+/// other objects have no plane here.
+pub(super) fn plane_of(n: &Node) -> Option<Homography> {
+    let n = letters_beside_graphics(n).unwrap_or(n);
     if !matches!(n.kind, NodeKind::Text(_)) || crate::live::makes_solid(n) {
-        return;
+        return None;
     }
-    let Some(h) = n.projection() else { return };
+    n.projection()
+}
+
+/// Draw `shapes`, what the geometry effects of object `n` left of it, on its plane ([`plane_of`]), as the
+/// canvas draws it for the effects of the groups around it.
+pub(super) fn onto_plane(n: &Node, shapes: &mut [Profile]) {
+    let Some(h) = plane_of(n) else { return };
     for s in shapes.iter_mut() {
         // Once a count is refused, so is every later one, and the 3D effect builds nothing.
         let read = s.path.anchor_count();
@@ -386,6 +401,8 @@ impl Own<'_> {
 /// run on the shapes of its members in a second call, so [`pin_frames`] places the gradients that are
 /// still fitted to a type path after the last one.
 ///
+/// The effects of type measure its letters without its inline graphics ([`measured`]).
+///
 /// Returns the Transform effects that were left out, their results past the budget
 /// ([`Carry::skipped`]).
 pub(super) fn reshape(fx: &[Effect], shapes: &mut Vec<Profile>, ctx: &GeomContext, room: Room) -> Carry {
@@ -394,21 +411,19 @@ pub(super) fn reshape(fx: &[Effect], shapes: &mut Vec<Profile>, ctx: &GeomContex
     if visible.is_empty() {
         return left_out;
     }
-    let Some(mut b) = union_bounds(shapes) else { return left_out };
+    let Some(mut b) = measured_bounds(shapes, Affine::IDENTITY) else { return left_out };
     shapes.iter_mut().for_each(|s| s.reshaped = true);
     let order = optimize_geometry_effects(&visible, offsets_first(ctx));
     // What the object's own Transform effects do to the raster effects of the fill or stroke.
     let owner = ctx.item.and(ctx.appearance).and_then(|a| ctx.ran.or_else(|| crate::raster::contents_step(&a.effects, ctx.seed)));
     let mut ran = Cow::Borrowed(fx);
     for e in order {
-        b = union_bounds(shapes).unwrap_or(b);
+        b = measured_bounds(shapes, Affine::IDENTITY).unwrap_or(b);
         let index = fx.iter().position(|x| std::ptr::eq(x, e));
         let mut p = crate::raster::geometry_params(&ran, index.and_then(|i| ran.get(i)).unwrap_or(e), owner, ctx.seed);
-        crate::distort::pin_reference(&e.id, &mut p, ctx.seed, |back| {
-            shapes.iter().filter_map(|s| s.path.transformed(back).bounds()).reduce(|a, c| a.union(c))
-        });
+        crate::distort::pin_reference(&e.id, &mut p, ctx.seed, |back| measured_bounds(shapes, back));
         let stroked = |s: &Profile| s.stroke_scale.map(|scale| stroked_box(&e.id, &p, &s.path, b, ctx, scale));
-        let b = shapes.iter().filter_map(stroked).fold(b, |out, painted| out.union(painted));
+        let b = measured(shapes).filter_map(stroked).fold(b, |out, painted| out.union(painted));
         let step = Move::of(&e.id, &p, b, ctx.seed);
         if let Some(apart) = step.and_then(|step| copies_apart(shapes, step, room)) {
             *shapes = apart;
@@ -481,6 +496,19 @@ pub(super) fn reshape(fx: &[Effect], shapes: &mut Vec<Profile>, ctx: &GeomContex
         }
     }
     left_out
+}
+
+/// Those of `shapes` that the effects of their object measure: all of them, and of type with inline graphics
+/// its letters, when it has any ([`Profile::beside`]).
+fn measured(shapes: &[Profile]) -> impl Iterator<Item = &Profile> {
+    let letters = shapes.iter().any(|s| !s.beside && s.path.bounds().is_some());
+    shapes.iter().filter(move |s| !(letters && s.beside))
+}
+
+/// The box of the [`measured`] of `shapes` moved by `map`. `None` for shapes without bounds.
+fn measured_bounds(shapes: &[Profile], map: Affine) -> Option<Rect> {
+    let bounds = |s: &Profile| if map == Affine::IDENTITY { s.path.bounds() } else { s.path.transformed(map).bounds() };
+    measured(shapes).filter_map(bounds).reduce(|a, c| a.union(c))
 }
 
 /// Place the gradients without a place of type that geometry effects reshaped on the box they fit

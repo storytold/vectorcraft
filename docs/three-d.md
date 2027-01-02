@@ -478,6 +478,12 @@ solids are ([Groups](#groups)), turned about one shared axis.
 - A symbol instance builds from its symbol's art where the instance places it. Redefining the symbol reshapes the
   solid. An instance of a symbol that is not in the document, a symbol that holds an instance of itself, or art
   nested more than 64 levels deep is refused.
+- Type with [inline graphics](mcp.md#inline-graphics-in-type) builds each graphic beside its letters, where the type
+  shows it and in the graphic's own colors. A graphic that builds no solid, such as one with an image in its art, is left
+  out. The letters and the other graphics are built, and the command gives a warning with the reason. A graphic whose art
+  has more objects than a solid can still read is left out the same way. When finding the sizes of the graphics alone takes too many objects, only the letters are built. A 3D effect on a
+  fill or stroke of type builds from the letters alone and gives a warning too, unless a 3D effect on an object around
+  the type draws it. Effects that take a reference box take it from the letters.
 - Inside a 3D group, the geometry effects of a clipping group, a live object or a symbol instance reshape the art it shows,
   as a group's do. Inside a clipping group, a group's geometry effects reshape its members before the clip cuts them.
 - A placed document builds from the art of its file inside its crop, with the symbols and patterns of that file, also
@@ -836,7 +842,8 @@ panel shows Cancelling… until the background work stops. A request that waits 
 or when it times out, after at most two minutes. While an archive is being read, Cancel takes effect before
 the next texture. An archive is applied only to the drawing that started the download. Choose Download and Add to keep an editable document material. Select Also save to User Library
 before downloading to keep the package for other drawings. Each downloaded material carries its source asset and [CC0 license](https://docs.ambientcg.com/license/)
-when saved in the drawing or exported as a ZIP material package. No provider account is needed. Disconnect stops further requests.
+when saved in the drawing or exported as a ZIP material package. A picture of the material that lies beside its maps in
+the archive, named like the material with its number (`Metal001.png`), is not read as a map. No provider account is needed. Disconnect stops further requests.
 
 ## Graphics
 
@@ -913,9 +920,19 @@ These rules are VectorCraft's own:
   that runs past the end of the profile reaches the curved rim of the cap and stops there. On a group or layer the
   graphics go once, on the side of the member with the longest profile. Curves
   are cut into straight pieces within 0.05 pt before they are mapped, and an opaque part is cut up to 0.875 pt
-  past each edge its face shares with another face, so the later face's art covers the seam between them; a
-  translucent part, one with a blending mode other than Normal, one filled with a pattern, or one whose gradient has a transparent stop or point, is cut at the
-  edge. A graphic larger than the half of the side seen from the front starts
+  past each edge its face shares with another face, so the later face's art covers the seam between them. Past the edge
+  the part lies where the graphic is on the other face, within 0.05 pt. A
+  translucent part, one with a blending mode other than Normal, one filled with a pattern, or one whose gradient has a
+  transparent stop or point, is drawn over all the faces at once, with the parts above it, and its opacity and blending
+  mode apply once to the whole part, so no lines show between the faces. It does not show on a face where a nearer face
+  covers it, and a material's highlight lies over it. Such a part is drawn on each face and cut at the edge on a surface
+  painted with a pattern or with a gradient that has a transparent stop or point, on a surface whose faces cover one
+  another when one of these parts is filled with a pattern, and when the art on a solid would take more than 256 layers
+  or 524,288 faces counted once for each layer. It is also cut at the edge on a Revolve of a group, a layer or an object
+  with several surfaces when any of the surfaces has a pattern, a transparent gradient stop or point, an opacity below
+  100%, a blending mode other than Normal, or a member around it with transparency of its own. A part filled with a pattern whose tile is not all opaque paths is always
+  cut at the edge. Faces that carry art are drawn after the faces beside them that they do not cover, so the seams of
+  those faces lie below the art. A graphic larger than the half of the side seen from the front starts
   scaled to fit it. The panel shows no handle for a Revolve's graphics; X and Y move them. Expand Appearance keeps
   every face of a surface with graphics.
 - On Extrude & Bevel a graphic on the Side lies on the walls and bevels, unrolled flat. X runs along the art's own
@@ -929,7 +946,7 @@ These rules are VectorCraft's own:
   with several solids (a fill and its stroke's outline, or the members of a group or layer) they go once, on the
   side of the solid with the longest outline. Each piece of the side that shows its outside to the viewer draws the
   part of the graphic that falls on it, shaded as the piece is, cut as on Revolve; a
-  piece of a stroke's face cut where it passes through a wall draws the part within its own outline, and an opaque part also over the edges it shares. A graphic larger than the
+  piece of a stroke's face cut where it passes through a wall draws the part within its own outline, and an opaque part also over the edges it shares and, past the ends of the wall, over the cut. A graphic larger than the
   part of the side unrolled about X = 0 that does not reach its cut starts scaled to fit it. The blue handle sits on the graphic's center while that point is on a
   piece the viewer sees, and dragging it moves the graphic over the visible part of the side. Export 3D Object writes
   the side as a texture laid out the same way ([3D assets in mcp.md](mcp.md#3d-assets)).
@@ -958,6 +975,9 @@ These rules are VectorCraft's own:
   paints in the parts take up to 256 MiB per object, apart from those of the surfaces). Commands refuse a graphic
   past either limit. A loaded file
   draws the object without a graphic past the first limit, and without all of its graphics past the second.
+  The art past the edges of the faces takes up to 500,000 points more for each surface, with up to 16,000,000 points
+  cut, and up to 16 MiB per object for copies of gradients. Art past these limits goes over the edges at the scale of
+  its own face.
   When the painted surfaces of Extrude & Bevel or Rotate that carry the graphics are themselves past a limit, such as
   the 256 MiB that the copies of their paints take together, a loaded file draws the object without the 3D effect and
   its graphics, and commands refuse the graphics.
@@ -1034,7 +1054,9 @@ The order, the seam and the sizes below are VectorCraft's own:
 - A map's X and Y place the center of the art from the center of the surface laid out flat, so a map follows the
   center when the surface changes size. A map past the object's surface count draws nothing and stays in the effect.
 - Mapped art is drawn on the parts of its surface that face the viewer, clipped to the surface, and over a wall, a
-  bevel or Revolve's side it bends with the facets. The Wireframe surface draws no mapped art.
+  bevel or Revolve's side it bends with the facets. Translucent art, patterns and blending modes lie over the facets as
+  a graphic's do ([Graphics](#graphics)). Commands refuse maps whose art is too complex to draw together, and a loaded
+  file draws the object without them. The Wireframe surface draws no mapped art.
 - Export 3D Object writes each mapped surface as a mesh (in glTF, a primitive of the object's one mesh) with a texture of
   the surface laid out flat, without lighting, so Shade Artwork does not change the file.
   With Invisible Geometry it writes the mapped surfaces alone, clear around the

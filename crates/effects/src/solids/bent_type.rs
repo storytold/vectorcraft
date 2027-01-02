@@ -2,12 +2,13 @@
 //! a group of outlines ([`vectorcraft_doc::NodeExtras::bent_type`]): one for the characters of each
 //! run, one for the type's own fills and strokes below them and one for those above. Outside an
 //! envelope a 3D effect takes all of them as one outline ([`super::profile`]) in one paint
-//! ([`super::solid_paints`]), and here they are joined the same way.
+//! ([`super::solid_paints`]), and here they are joined the same way. The art of the type's inline
+//! graphics stays beside the joined outline.
 
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, SubPath};
-use vectorcraft_doc::{Appearance, AppearanceItem, BentType, Node};
+use vectorcraft_doc::{Appearance, AppearanceItem, BentType, Node, NodeKind};
 
 use super::is_container;
 
@@ -46,15 +47,19 @@ fn joined_at(n: &Node, depth: usize) -> Option<Node> {
 /// those fills and strokes. Where Distort Appearance or Distort Pattern Fills made the only one of
 /// them art of its own, the group keeps that art alone. Other type becomes a group of one path in the
 /// paint of its first painted outline, so that the effects on it are given no stroke, as the type
-/// gives them none. `None` when no single paint covers every outline: an own outline is missing, one
-/// of two is art of its own, or the only one is and the type has a painted frame, or the first
-/// painted characters are pattern tiles.
+/// gives them none. With inline graphics, the result is a group in each case, with their art above
+/// that of the letters. It then also names the fills and strokes of the type, which its effects are
+/// given. `None` when no single paint covers every outline: an own outline is missing, one of two is
+/// art of its own, or the only one is and the type has a painted frame, or the first painted
+/// characters are pattern tiles.
 fn one_object(n: &Node, own_paint: usize) -> Option<Node> {
     let children = n.children()?;
     let own: Vec<&Arc<Node>> = children.iter().filter(|c| c.extras().bent_type == Some(BentType::OwnPaint)).collect();
     if own.len() < own_paint {
         return None;
     }
+    let graphics: Vec<Arc<Node>> = children.iter().filter(|c| c.extras().inline_art).cloned().collect();
+    let beside_graphics = |letters: Node| std::iter::once(Arc::new(letters)).chain(graphics.iter().cloned()).collect::<Vec<_>>();
     let mut out = n.clone();
     unmark(&mut out);
     if own.iter().any(|c| c.path_data().is_none()) {
@@ -65,7 +70,7 @@ fn one_object(n: &Node, own_paint: usize) -> Option<Node> {
         }
         let mut art = Node::clone(only);
         unmark(&mut art);
-        *out.children_mut()? = vec![Arc::new(art)];
+        *out.children_mut()? = beside_graphics(art);
         return Some(out);
     }
     let subpaths: Vec<SubPath> = children.iter().flat_map(|c| outline_of(c)).collect();
@@ -76,12 +81,16 @@ fn one_object(n: &Node, own_paint: usize) -> Option<Node> {
     let shape = |items: Vec<AppearanceItem>| crate::group::shape_node(n.id, path, FillRule::NonZero, Appearance { items, ..Default::default() });
     let items: Vec<AppearanceItem> = own.iter().flat_map(|c| c.appearance.items.iter().cloned()).collect();
     if items.iter().any(crate::paints) {
-        out.appearance.items = items;
         out.appearance.contents_index = None;
-        out.extras_mut().type_outlines = false;
-        out.kind = shape(vec![]).kind;
+        if graphics.is_empty() {
+            out.extras_mut().type_outlines = false;
+            out.kind = shape(vec![]).kind;
+        } else {
+            out.kind = NodeKind::Group { children: beside_graphics(shape(items.clone())), clip: false };
+        }
+        out.appearance.items = items;
     } else {
-        *out.children_mut()? = vec![Arc::new(shape(first_paints(children)?))];
+        *out.children_mut()? = beside_graphics(shape(first_paints(children)?));
     }
     Some(out)
 }
@@ -94,8 +103,8 @@ fn unmark(n: &mut Node) {
     }
 }
 
-/// Is `c`, in the art of bent type, an inline graphic or a piece of a bent image (a bitmap glyph)? A 3D
-/// effect takes neither from type outside an envelope ([`super::profile`]), and neither here.
+/// Is `c`, in the art of bent type, an inline graphic or a piece of a bent image (a bitmap glyph)? Neither is a
+/// part of the outline of the letters, here and outside an envelope ([`super::profile`]).
 fn is_left_out(c: &Node) -> bool {
     c.extras().inline_art || c.extras().warp_piece
 }

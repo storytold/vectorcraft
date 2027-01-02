@@ -12,7 +12,7 @@
 //! On Revolve the graphics lie on the swept side surface, unrolled flat
 //! ([`vectorcraft_three_d::SurfaceCell`]): x and y are the offset of the graphic's center from the
 //! middle of that surface, x around the axis and y along the profile, and each face of the side
-//! draws the part of the graphics that falls on it ([`surface_parts`]). Graphics on Extrude &
+//! draws the part of the graphics that falls on it ([`surface_art`]). Graphics on Extrude &
 //! Bevel's side (face `side`) lie on its walls and bevels unrolled the same way, x along the
 //! outline and y from the front toward the back, drawn on the pieces of the side of the solid with
 //! the longest outline.
@@ -38,8 +38,9 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, FillLayer, InlineBounds, InlinePlacement, Node, NodeId, NodeKind, Scaling, Symbol, SymbolBoxes,
     VariantBases,
 };
-use vectorcraft_three_d::{DepthPlane, FaceMap, Facet, PlanarFace};
+use vectorcraft_three_d::{DepthPlane, FaceMap, Facet, FacetCut, PlanarFace};
 
+use layers::{Outline, SurfaceArt};
 use map_art::{MeshMap, SurfaceMap};
 
 /// The effect parameter that holds the graphics.
@@ -382,6 +383,8 @@ fn placed_anchors(art: &Node) -> usize {
 /// uncached reads without capacity.
 pub struct SymbolArt<'a> {
     doc: Option<&'a Document>,
+    /// The bytes of the tints on the surfaces of the object drawn so far ([`lap::PatchWork::paints`]).
+    tint_bytes: usize,
     /// Work charged by successful and failed reads, capped at [`MAX_WORK`].
     work: usize,
     read: HashMap<&'a str, Result<Arc<Vec<Piece>>, String>>,
@@ -397,7 +400,7 @@ impl<'a> SymbolArt<'a> {
     /// Start an evaluation with the document that supplies its symbols, if available.
     pub fn new(doc: Option<&'a Document>) -> Self {
         let boxes = doc.map(|d| d.symbol_boxes().quick());
-        Self { doc, work: 0, read: HashMap::new(), boxes, measured: HashSet::new(), inline_bounds: doc.map(Document::inline_bounds) }
+        Self { doc, tint_bytes: 0, work: 0, read: HashMap::new(), boxes, measured: HashSet::new(), inline_bounds: doc.map(Document::inline_bounds) }
     }
 
     /// The document used to resolve the effect's graphics.
@@ -1144,7 +1147,7 @@ pub(crate) fn validate_surface_symbols(symbols: &mut SymbolArt<'_>, p: &Value, f
     Err("The graphics are too complex: simplify the symbols' art".into())
 }
 
-/// A face of a surface that graphics are drawn on ([`surface_parts`]): a face of Revolve's swept
+/// A face of a surface that graphics are drawn on ([`surface_art`]): a face of Revolve's swept
 /// side, a piece of Extrude & Bevel's walls and bevels, or a piece of Inflate's front or back.
 pub(crate) trait SurfaceFace {
     /// Where the face lies on the surface, when it carries graphics and shows the surface's outside
@@ -1154,6 +1157,10 @@ pub(crate) trait SurfaceFace {
     /// its curved outline, when its edges along an end are curved, or the outline of a piece cut
     /// from a larger face.
     fn curved(&self) -> Option<Cow<'_, PathData>>;
+    /// The cuts near this piece ([`Facet::cuts`]).
+    fn cuts(&self) -> &[FacetCut] {
+        &[]
+    }
     /// The width of the stroke the face is drawn with over the seams between it and its neighbors.
     fn seam(&self) -> f64;
     /// The material's highlight over the face and the parts on it.
@@ -1206,6 +1213,9 @@ impl SurfaceFace for Facet {
         let cut = self.surface.as_ref().is_some_and(|c| self.contours.len() != 1 || self.contours.first() != Some(&c.page));
         cut.then(|| Cow::Owned(self.path()))
     }
+    fn cuts(&self) -> &[FacetCut] {
+        &self.cuts
+    }
     fn rgb_light(&self) -> Option<vectorcraft_three_d::RgbGradient> {
         self.rgb_gradient
     }
@@ -1242,6 +1252,9 @@ impl SurfaceFace for OnFace<'_> {
         let cut = self.facet.surface.as_ref().is_some_and(|c| self.facet.contours.len() != 1 || self.facet.contours.first() != Some(&c.page));
         cut.then(|| Cow::Owned(self.facet.path()))
     }
+    fn cuts(&self) -> &[FacetCut] {
+        &self.facet.cuts
+    }
     fn rgb_light(&self) -> Option<vectorcraft_three_d::RgbGradient> {
         self.facet.rgb_gradient
     }
@@ -1258,6 +1271,197 @@ fn drawn_cell<F: SurfaceFace>(face: &F) -> Option<&vectorcraft_three_d::SurfaceC
     face.outer_cell().filter(|cell| cell.uv.len() == cell.page.len() && (3..=4).contains(&cell.uv.len()))
 }
 
+/// One of the triangles that a cell is cut into, each with a map of its own.
+struct Triangle {
+    /// Which of them it is, whether or not the other one is drawn.
+    number: usize,
+    /// The indices of its corners in the cell.
+    corners: [usize; 3],
+    /// The map from the unrolled surface onto the page.
+    map: Affine,
+    /// Its corners on the unrolled surface, wound as [`map_art::clip_convex`] reads its window.
+    window: [Point; 3],
+    /// Its corners on the page.
+    page: Vec<Point>,
+}
+
+/// The triangles of `cell` that have an area on the page, in drawing order.
+fn triangles(cell: &vectorcraft_three_d::SurfaceCell) -> [Option<Triangle>; 2] {
+    let triangles: &[[usize; 3]] = if cell.uv.len() == 3 { &[[0, 1, 2]] } else { &[[0, 1, 2], [0, 2, 3]] };
+    let mut drawn = triangles.iter().enumerate().filter_map(|(number, corners)| {
+        let pick = |of: &[Point]| corners.iter().map(|k| of.get(*k).copied()).collect::<Option<Vec<Point>>>();
+        let (uv, page) = (pick(&cell.uv)?, pick(&cell.page)?);
+        if lap::turn(&page) == 0.0 {
+            return None;
+        }
+        Some(Triangle { number, corners: *corners, map: triangle_map(&uv, &page)?, window: counterclockwise(&uv)?, page })
+    });
+    [drawn.next(), drawn.next()]
+}
+
+/// The edges of the cells of `faces`, a surface's faces, for the laps of the art on them. With
+/// `mapped`, they hold the maps of the cells too, and the index there of each face that has a cell
+/// comes with them.
+fn surface_edges<F: SurfaceFace>(faces: &[F], mapped: bool) -> (lap::Edges, Vec<Option<usize>>) {
+    let mut edges = lap::Edges::default();
+    let add = |face: &F| {
+        let cell = drawn_cell(face)?;
+        let curved = face.curved();
+        let own = lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: curved.as_deref(), highlighted: false };
+        if !mapped {
+            edges.add(own);
+            return None;
+        }
+        let part = |t: Triangle| {
+            let place = lap::Place { map: map_art::Mapper::Affine(t.map), paint: t.map };
+            lap::Part { number: t.number, uv: t.window.to_vec(), place }
+        };
+        Some(edges.add_mapped(own, triangles(cell).into_iter().flatten().map(part).collect(), face.cuts()))
+    };
+    let ids = faces.iter().map(add).collect();
+    (edges, ids)
+}
+
+/// The pieces of the graphics on a surface, by where they lie on it.
+struct Listed {
+    pieces: Vec<Unrolled>,
+    /// The box of all of them.
+    all: Rect,
+    /// The pieces whose bounds reach across each of [`SURFACE_BUCKETS`] equal parts of the box's
+    /// width.
+    buckets: Vec<Vec<usize>>,
+    /// For each piece, the last search that came across it.
+    seen: Vec<usize>,
+    searches: usize,
+    /// The pieces looked at in all searches.
+    looked: usize,
+}
+
+impl Listed {
+    /// `None` without pieces.
+    fn new(pieces: Vec<Unrolled>) -> Option<Self> {
+        let all = pieces.iter().map(|p| p.bounds).reduce(|a, b| a.union(b))?;
+        let seen = vec![0; pieces.len()];
+        let mut listed = Self { pieces, all, buckets: vec![vec![]; SURFACE_BUCKETS], seen, searches: 0, looked: 0 };
+        for (k, p) in listed.pieces.iter().enumerate() {
+            let buckets = listed.bucket(p.bounds.x0)..=listed.bucket(p.bounds.x1);
+            for b in listed.buckets.get_mut(buckets).into_iter().flatten() {
+                b.push(k);
+            }
+        }
+        Some(listed)
+    }
+
+    /// The bucket of the surface's x `x`.
+    fn bucket(&self, x: f64) -> usize {
+        let width = (self.all.width() / SURFACE_BUCKETS as f64).max(1e-9);
+        (((x - self.all.x0) / width).floor().max(0.0) as usize).min(SURFACE_BUCKETS - 1)
+    }
+
+    /// The pieces whose bounds meet `area`, each once, in the graphics' drawing order.
+    fn near(&mut self, area: Rect) -> Vec<usize> {
+        if !area.overlaps(self.all) {
+            return vec![];
+        }
+        self.searches += 1;
+        let mut near = vec![];
+        for b in self.buckets.get(self.bucket(area.x0)..=self.bucket(area.x1)).into_iter().flatten() {
+            self.looked = self.looked.saturating_add(b.len());
+            for &k in b {
+                let Some(slot) = self.seen.get_mut(k) else { continue };
+                if *slot != self.searches {
+                    *slot = self.searches;
+                    near.push(k);
+                }
+            }
+        }
+        near.retain(|k| self.pieces.get(*k).is_some_and(|p| p.bounds.overlaps(area)));
+        near.sort_unstable();
+        near
+    }
+
+    /// Does one of the pieces need a patch on a face with these strips? No past the limits of `work`,
+    /// where each piece looked at counts as a point cut.
+    fn take_patch(&mut self, strips: &lap::Strips, work: &mut lap::PatchWork) -> bool {
+        let looked = self.looked;
+        let near = self.near(strips.area);
+        work.cut(self.looked.saturating_sub(looked)).is_some()
+            && near.into_iter().any(|k| self.pieces.get(k).is_some_and(|piece| strips.take(piece, work)))
+    }
+}
+
+/// What the parts of the graphics on one surface have taken, against its limits.
+#[derive(Default)]
+struct Spent {
+    /// The points drawn, against [`MAX_SURFACE_POINTS`].
+    drawn: usize,
+    /// The points cut, against [`MAX_SURFACE_CUTS`].
+    cut_points: usize,
+    /// The steps of the sweeps ([`lap::charge_sweep`]).
+    clear_work: usize,
+    patches: lap::PatchWork,
+}
+
+impl Spent {
+    /// Count `points` points drawn. `None` past the limit.
+    fn draw(&mut self, points: usize) -> Option<()> {
+        self.drawn = self.drawn.saturating_add(points);
+        (self.drawn <= MAX_SURFACE_POINTS).then_some(())
+    }
+}
+
+/// What the art on one triangle of a face is cut to.
+struct TriangleCuts<'a> {
+    map: Affine,
+    /// The triangle on the unrolled surface.
+    own: &'a [Point],
+    /// The windows that an opaque part is cut to, and one that lies under clear art. `None` where the
+    /// outline that goes with it is missing.
+    windows: [Option<&'a [Point]>; 2],
+    /// The box of all of those.
+    reach: Rect,
+    /// The part of the face's outline on the triangle's side of the diagonal, when its parts are cut
+    /// to one, and the same outlines with the strips of the two windows.
+    exact_rim: Option<PathData>,
+    rims: [Option<PathData>; 2],
+}
+
+impl TriangleCuts<'_> {
+    /// The part of `piece` on the triangle, drawn on the page, and the rule to fill it under. `level`
+    /// says which of the windows an opaque piece takes. An empty path where nothing of the piece falls
+    /// on the triangle, and `None` past the limits.
+    fn part(&self, piece: &Unrolled, level: Option<usize>, spent: &mut Spent) -> Option<(PathData, FillRule)> {
+        let window = level.and_then(|l| self.windows.get(l).copied().flatten()).unwrap_or(self.own);
+        let rim = level.and_then(|l| self.rims.get(l)).and_then(Option::as_ref).or(self.exact_rim.as_ref());
+        // Each contour is cut only where its own bounds reach the triangle. Each bounds test counts as
+        // one point cut, whether or not the contour reaches it.
+        spent.cut_points = spent.cut_points.saturating_add(piece.boxes.len());
+        if spent.cut_points > MAX_SURFACE_CUTS {
+            return None;
+        }
+        let mut contours = vec![];
+        let mut points = 0usize;
+        for (polygon, _) in piece.polygons.iter().zip(&piece.boxes).filter(|(_, b)| b.overlaps(self.reach)) {
+            spent.cut_points = spent.cut_points.saturating_add(polygon.len());
+            if spent.cut_points > MAX_SURFACE_CUTS {
+                return None;
+            }
+            let cut = map_art::clip_convex(polygon, window);
+            if !cut.is_empty() {
+                points = points.saturating_add(cut.len());
+                contours.push(cut);
+            }
+        }
+        spent.draw(points)?;
+        let cuts = vec![lap::Cuts { contours, window, own: self.own }];
+        let work = (&mut spent.cut_points, &mut spent.clear_work);
+        let (path, rule) = lap::part(cuts, &|_, q| self.map * q, piece.rule, (rim, self.exact_rim.as_ref()), work)?;
+        let path = PathData::from_bezpath(&path);
+        spent.draw(anchors(&path).saturating_sub(points))?;
+        Some((path, rule))
+    }
+}
+
 /// The parts of the graphics on `face` of `graphics` (the front of Revolve; Extrude & Bevel's side;
 /// Inflate's front or back) that fall on each of `faces`, a surface's faces in drawing order, for
 /// an object with id `id`: for each face, the nodes to draw right after it. Only faces of the
@@ -1271,59 +1475,90 @@ fn drawn_cell<F: SurfaceFace>(face: &F) -> Option<&vectorcraft_three_d::SurfaceC
 /// `copies`, the bytes of the copies of the object's graphics so far, past Revolve's budget for
 /// them: commands refuse such graphics, and a loaded file draws the surface without them.
 /// The effect shares `symbols` across its surfaces.
-pub(crate) fn surface_parts<F: SurfaceFace>(
+///
+/// With `layered`, for a surface whose paint [`layers::takes_layers`], the pieces from the first one on
+/// that is not opaque go on layers over all of the faces ([`layers::Plan`]), and the other ones right
+/// after their faces.
+pub(crate) fn surface_art<F: SurfaceFace>(
     symbols: &mut SymbolArt<'_>,
     id: NodeId,
     (graphics, face): (&[MappedGraphic], PlanarFace),
     faces: &[F],
     shade: &dyn Fn(&F, vectorcraft_doc::color::Color) -> Paint,
     copies: &mut usize,
+    layered: bool,
+) -> Option<SurfaceArt> {
+    surface_art_over(symbols, id, (graphics, face), faces, shade, copies, layered.then_some(0))
+}
+
+/// [`surface_art`] over the `below` layers of art that `faces` have already, and without layers of its own
+/// when that is `None`. The limits on layers count both.
+pub(crate) fn surface_art_over<F: SurfaceFace>(
+    symbols: &mut SymbolArt<'_>,
+    id: NodeId,
+    (graphics, face): (&[MappedGraphic], PlanarFace),
+    faces: &[F],
+    shade: &dyn Fn(&F, vectorcraft_doc::color::Color) -> Paint,
+    copies: &mut usize,
+    below: Option<usize>,
+) -> Option<SurfaceArt> {
+    let Some(mut listed) = Listed::new(unrolled(symbols, graphics, face)?) else { return Some(SurfaceArt::default()) };
+    let overlapping = || layers::overlapping(&faces.iter().filter(|face| drawn_cell(*face).is_some()).map(outline).collect::<Vec<_>>());
+    let plan = below.and_then(|below| layers::Plan::of(&mut listed.pieces, (faces.len(), below), symbols.document(), &overlapping));
+    let mut spent = Spent { patches: lap::PatchWork::with_paints(symbols.tint_bytes), ..Spent::default() };
+    let out = draw_surface_parts((&mut listed, plan.as_ref()), id, faces, shade, copies, &mut spent);
+    symbols.tint_bytes = spent.patches.paints();
+    out.map(SurfaceArt::drawn)
+}
+
+/// The parts of [`surface_art`] on each face, all of them drawn right after it.
+#[cfg(test)]
+pub(crate) fn surface_parts<F: SurfaceFace>(
+    symbols: &mut SymbolArt<'_>,
+    id: NodeId,
+    on: (&[MappedGraphic], PlanarFace),
+    faces: &[F],
+    shade: &dyn Fn(&F, vectorcraft_doc::color::Color) -> Paint,
+    copies: &mut usize,
 ) -> Option<Vec<Vec<Arc<Node>>>> {
-    let mut out: Vec<Vec<Arc<Node>>> = vec![vec![]; faces.len()];
-    let pieces = unrolled(symbols, graphics, face)?;
-    let Some(all) = pieces.iter().map(|p| p.bounds).reduce(|a, b| a.union(b)) else { return Some(out) };
-    // Each piece listed in the buckets of the surface's x its bounds reach across.
-    let width = (all.width() / SURFACE_BUCKETS as f64).max(1e-9);
-    let bucket = |x: f64| (((x - all.x0) / width).floor().max(0.0) as usize).min(SURFACE_BUCKETS - 1);
-    let mut buckets: Vec<Vec<usize>> = vec![vec![]; SURFACE_BUCKETS];
-    for (k, p) in pieces.iter().enumerate() {
-        for b in buckets.get_mut(bucket(p.bounds.x0)..=bucket(p.bounds.x1)).into_iter().flatten() {
-            b.push(k);
-        }
-    }
-    let mut seen = vec![usize::MAX; pieces.len()];
-    let mut drawn = 0usize;
-    let mut cut_points = 0usize;
-    let mut clear_work = 0usize;
-    // The pieces looked at to find those near each face.
-    let mut looked = 0usize;
+    let art = surface_art(symbols, id, on, faces, shade, copies, false)?;
+    Some(if art.is_empty() { vec![vec![]; faces.len()] } else { art.parts })
+}
+
+/// The drawn outline of `face`.
+pub(crate) fn outline<F: SurfaceFace>(face: &F) -> Outline {
+    Outline::new(face.outline_path(), face.seam())
+}
+
+/// The [`surface_art`] of the pieces in `listed`, drawn as the plan that comes with them says, with what
+/// it takes and the tints on it counted in `spent`.
+fn draw_surface_parts<F: SurfaceFace>(
+    (listed, plan): (&mut Listed, Option<&layers::Plan>),
+    id: NodeId,
+    faces: &[F],
+    shade: &dyn Fn(&F, vectorcraft_doc::color::Color) -> Paint,
+    copies: &mut usize,
+    spent: &mut Spent,
+) -> Option<SurfaceArt> {
+    let mut out = SurfaceArt::on(faces.len());
+    out.add_layers(plan);
     let copied = *copies;
-    let mut triangle_id = 0usize;
-    let mut edges = lap::Edges::default();
-    for face in faces {
-        if let Some(cell) = drawn_cell(face) {
-            edges.add(lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: face.curved().as_deref(), highlighted: false });
-        }
-    }
-    for (face, parts) in faces.iter().zip(out.iter_mut()) {
+    let clear = plan.is_none() && !listed.pieces.iter().all(takes_lap);
+    let (edges, ids) = surface_edges(faces, listed.pieces.iter().any(takes_lap));
+    for (index, (face, at)) in faces.iter().zip(ids).enumerate() {
         let Some(cell) = drawn_cell(face) else { continue };
-        let triangles: &[[usize; 3]] = if cell.uv.len() == 3 { &[[0, 1, 2]] } else { &[[0, 1, 2], [0, 2, 3]] };
         let curved = face.curved();
-        // How far an opaque part reaches, and one under clear art.
-        let highlighted = crate::lighting::shows_highlight(face.highlight());
+        // How far an opaque part reaches, and one under clear art. Over layers the highlight of the
+        // material is not on the faces.
+        let highlighted = !out.lifts() && crate::lighting::shows_highlight(face.highlight());
         let reaching = edges.reach(lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: curved.as_deref(), highlighted }, face.seam());
-        let mut mapped = triangles.iter().filter_map(|corners| {
-            let pick = |of: &[Point]| corners.iter().map(|k| of.get(*k).copied()).collect::<Option<Vec<Point>>>();
-            let (uv, page) = (pick(&cell.uv)?, pick(&cell.page)?);
-            if lap::turn(&page) == 0.0 {
-                return None;
-            }
-            Some((corners, triangle_map(&uv, &page)?, counterclockwise(&uv)?, page))
-        });
-        let mapped = [mapped.next(), mapped.next()];
+        let laps = lap::Laps::of(face.seam(), highlighted, &reaching);
+        let at = at.filter(|_| !spent.patches.spent());
+        let strips = at.and_then(|at| edges.strips(at, laps[0].with_diagonal(reaching[0].diagonal)));
+        let patched = at.filter(|_| strips.is_some_and(|strips| listed.take_patch(&strips, &mut spent.patches)));
+        let mapped = triangles(cell);
         let split = mapped.get(1).is_some_and(Option::is_some);
-        for (half, (corners, map, window, page)) in mapped.into_iter().flatten().enumerate() {
-            triangle_id += 1;
+        for (half, Triangle { number, corners, map, window, page }) in mapped.into_iter().flatten().enumerate() {
             // A face along an end cap's ring has that edge curved on the page: its parts are cut
             // from a larger triangle and then to the face's own outline, so they reach the curve
             // where the graphic runs past the end of the profile. Two drawable triangles split
@@ -1339,7 +1574,7 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
                     _ if curved.is_some() => None,
                     (Some(face), Some(line)) => Some(lap::beside(face, lap::moved(line, past(reach.diagonal)))),
                     (Some(face), None) => Some(face.clone()),
-                    (None, _) => reach.triangle(&cell.page, *corners, past(reach.diagonal)),
+                    (None, _) => reach.triangle(&cell.page, corners, past(reach.diagonal)),
                 };
                 let back = map.inverse();
                 let mut lapped: Vec<Point> = part.into_iter().flatten().map(|p| back * p).collect();
@@ -1354,32 +1589,24 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
                     window.to_vec()
                 }
             });
-            // The pieces are looked up over the whole of the window they are cut to.
+            // The pieces are looked up over the whole of the windows they are cut to.
             let Some(reach) = windows.iter().flatten().map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b)) else { continue };
-            if reach.x1 < all.x0 || reach.x0 > all.x1 || reach.y1 < all.y0 || reach.y0 > all.y1 {
-                continue;
-            }
-            // The pieces near the triangle, each once, in the graphics' drawing order.
-            let mut near = vec![];
-            for b in buckets.get(bucket(reach.x0)..=bucket(reach.x1)).into_iter().flatten() {
-                looked = looked.saturating_add(b.len());
-                for &k in b {
-                    let Some(slot) = seen.get_mut(k) else { continue };
-                    if *slot != triangle_id {
-                        *slot = triangle_id;
-                        near.push(k);
-                    }
-                }
-            }
-            near.retain(|k| {
-                pieces
-                    .get(*k)
-                    .is_some_and(|p| p.bounds.x1 >= reach.x0 && p.bounds.x0 <= reach.x1 && p.bounds.y1 >= reach.y0 && p.bounds.y0 <= reach.y1)
+            let patches = patched.and_then(|at| {
+                let [alone, under] = &reaching;
+                let alone = laps[0].with_diagonal(past(alone.diagonal));
+                let under = laps[1].with_diagonal(past(under.diagonal));
+                edges.patches(at, Some(number), [Some(alone), clear.then_some(under)], &mut spent.patches)
             });
+            let on_patches = || patches.iter().flatten().flatten();
+            let mut numbers = listed.near(on_patches().map(lap::Patch::bounds).fold(reach, |a, b| a.union(b)));
+            let on = |piece: &Unrolled| piece.bounds.overlaps(reach) || on_patches().any(|patch| patch.meets(piece.bounds));
+            numbers.retain(|k| listed.pieces.get(*k).is_some_and(on));
+            let near = planned_levels(&listed.pieces, &numbers, plan, 0);
             if near.is_empty() {
                 continue;
             }
-            near.sort_unstable();
+            let on_patch =
+                patches.as_ref().and_then(|both| lap::patched(both.each_ref().map(Option::as_ref), near.iter().copied(), &mut spent.patches));
             // The part of an outline on the triangle's side of the diagonal, `lap` past it.
             let half_of = |outline: &PathData, lap: f64| match diagonal {
                 Some(line) => {
@@ -1391,10 +1618,7 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
                 None => Some(outline.clone()),
             };
             let exact_rim = curved.as_deref().map(|outline| half_of(outline, 0.0).unwrap_or_default());
-            // The pieces before the last one that is not opaque lie under clear art.
-            let opaque = |k: &usize| pieces.get(*k).is_some_and(takes_lap);
-            let clear = near.iter().rposition(|k| !opaque(k));
-            let used = [clear.is_none_or(|c| c + 1 < near.len()), clear.is_some_and(|c| near.iter().take(c).any(opaque))];
+            let used = [0, 1].map(|level| on_patch.is_none() && near.iter().any(|(_, l)| *l == Some(level)));
             let mut rims = [None, None];
             // Whether the windows need no outline, or have one.
             let mut kept = [true, true];
@@ -1406,66 +1630,42 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
                     && (past(reach.diagonal) > 0.0 || curved.as_deref() != Some(&outline))
                 {
                     // The cut along the diagonal counts as a sweep of the outline and four corners.
-                    if diagonal.is_none() || lap::charge_sweep(anchors(&outline).saturating_add(4), &mut clear_work) {
+                    if diagonal.is_none() || lap::charge_sweep(anchors(&outline).saturating_add(4), &mut spent.clear_work) {
                         *rim = half_of(&outline, reach.diagonal);
                     }
                     *kept = rim.is_some();
                 }
             }
-            for (place, k) in near.into_iter().enumerate() {
-                let Some(piece) = pieces.get(k) else { continue };
-                let level = takes_lap(piece).then(|| usize::from(clear.is_some_and(|c| place < c)));
-                let own = window.as_slice();
-                let lapped = level.filter(|l| kept.get(*l).is_some_and(|kept| *kept));
-                let window = lapped.and_then(|l| windows.get(l)).map_or(own, Vec::as_slice);
-                let rim = level.and_then(|l| rims.get(l)).and_then(Option::as_ref).or(exact_rim.as_ref());
-                // Each contour is cut only where its own bounds reach the triangle. Each bounds test
-                // counts as one point cut, whether or not the contour reaches it.
-                cut_points = cut_points.saturating_add(piece.boxes.len());
-                if cut_points > MAX_SURFACE_CUTS {
-                    return None;
-                }
-                let mut contours = vec![];
-                let mut points = 0usize;
-                for (polygon, b) in piece.polygons.iter().zip(&piece.boxes) {
-                    if b.x1 < reach.x0 || b.x0 > reach.x1 || b.y1 < reach.y0 || b.y0 > reach.y1 {
-                        continue;
-                    }
-                    cut_points = cut_points.saturating_add(polygon.len());
-                    if cut_points > MAX_SURFACE_CUTS {
-                        return None;
-                    }
-                    let cut = map_art::clip_convex(polygon, window);
-                    if !cut.is_empty() {
-                        points = points.saturating_add(cut.len());
-                        contours.push(cut);
-                    }
-                }
-                drawn = drawn.saturating_add(points);
-                if drawn > MAX_SURFACE_POINTS {
-                    return None;
-                }
-                let cuts = vec![lap::Cuts { contours, window, own }];
-                let (path, rule) = lap::part(cuts, &|_, q| map * q, piece.rule, (rim, exact_rim.as_ref()), (&mut cut_points, &mut clear_work))?;
-                if path.elements().is_empty() {
+            let [alone, under] = &windows;
+            let windows = [kept[0].then_some(alone.as_slice()), kept[1].then_some(under.as_slice())];
+            let cuts = TriangleCuts { map, own: &window, windows, reach, exact_rim, rims };
+            let mut on_patch = on_patch.unwrap_or_default().into_iter();
+            for ((piece, level), k) in near.into_iter().zip(numbers) {
+                let reaches = level.and_then(|l| reaching.get(l)).map_or(0.0, |reach| reach.most().max(past(reach.diagonal)));
+                let (shown, reaches) = match on_patch.next().flatten() {
+                    Some(shown) => (shown, reaches.max(laps[0].own)),
+                    None => (lap::Shown::from(cuts.part(piece, level, spent)?), reaches),
+                };
+                spent.draw(shown.own)?;
+                if shown.is_empty() {
                     continue;
                 }
-                let path = PathData::from_bezpath(&path);
-                drawn = drawn.saturating_add(anchors(&path).saturating_sub(points));
-                if drawn > MAX_SURFACE_POINTS {
+                let coverage = plan.and_then(|plan| plan.coverage(k));
+                if !copies_paints(copies, piece, coverage) || plan.is_some_and(|plan| !plan.reserve_backing(k, &piece.paint, copies)) {
                     return None;
                 }
-                // Each part copies its paint into its fill.
-                if !crate::revolve::paint_copies_add(copies, 1, &piece.paint) {
-                    return None;
-                }
-                let reaches = level.and_then(|l| reaching.get(l)).map_or(0.0, |reach| reach.most().max(past(reach.diagonal)));
-                parts.push(Arc::new(surface_piece(id, piece, (path, rule), (map, reaches), face, shade)));
+                let part = |(path, rule, map): (PathData, FillRule, Affine)| layers::Part {
+                    face: index,
+                    piece: k,
+                    coverage: coverage.map(|paint| Arc::new(layers::coverage(id, paint, (path.clone(), rule), map * piece.place))),
+                    node: Arc::new(surface_piece(id, piece, (path, rule), (map, reaches), face, shade)),
+                };
+                out.draw(plan.and_then(|plan| plan.layer(k)), shown.parts(map).map(part));
             }
         }
     }
     let copied = copies.saturating_sub(copied) / COPIED_BYTES;
-    worked(faces.len().saturating_add(looked).saturating_add(cut_points).saturating_add(drawn).saturating_add(copied));
+    worked(faces.len().saturating_add(listed.looked).saturating_add(spent.cut_points).saturating_add(spent.drawn).saturating_add(copied));
     Some(out)
 }
 
@@ -1536,6 +1736,31 @@ fn takes_lap(piece: &Unrolled) -> bool {
         _ => false,
     };
     piece.opacity >= 1.0 && piece.blend == BlendMode::Normal && !clear
+}
+
+/// `near`, the pieces near a face in drawing order, each with the lap it takes ([`takes_lap`]): 0 for
+/// an opaque piece on its own, 1 for one under art that is not opaque, and `None` for the others.
+fn levels(near: Vec<&Unrolled>) -> Vec<(&Unrolled, Option<usize>)> {
+    // The pieces before the last one that is not opaque lie under clear art.
+    let clear = near.iter().rposition(|piece| !takes_lap(piece));
+    let under = |place: usize| usize::from(clear.is_some_and(|c| place < c));
+    near.into_iter().enumerate().map(|(place, piece)| (piece, takes_lap(piece).then(|| under(place)))).collect()
+}
+
+/// The pieces `near` of `pieces`, each with the lap it takes on a face: [`levels`] without a plan. With
+/// one, 0 for a piece drawn right after the face, `on_layers` for one on a layer, and `None` for one whose
+/// parts end at the edges ([`layers::Plan::laps`]).
+fn planned_levels<'p>(pieces: &'p [Unrolled], near: &[usize], plan: Option<&layers::Plan>, on_layers: usize) -> Vec<(&'p Unrolled, Option<usize>)> {
+    let near = near.iter().filter_map(|k| Some((*k, pieces.get(*k)?)));
+    let Some(plan) = plan else { return levels(near.map(|(_, piece)| piece).collect()) };
+    near.map(|(k, piece)| (piece, plan.laps(k).then(|| if plan.layer(k).is_some() { on_layers } else { 0 }))).collect()
+}
+
+/// Counts the copies of the paint of `piece` and of its `coverage` in one of its parts. A part with a
+/// coverage has a stroke in the paint of `piece` too. `false` when they take `copies` past the allowance.
+fn copies_paints(copies: &mut usize, piece: &Unrolled, coverage: Option<&Paint>) -> bool {
+    let rim = coverage.map(|_| &piece.paint);
+    std::iter::once(&piece.paint).chain(rim).chain(coverage).all(|paint| crate::revolve::paint_copies_add(copies, 1, paint))
 }
 
 /// A region far larger than the face on the side of the line through `a` and `b` that `toward` is
@@ -1640,7 +1865,7 @@ fn in_triangle(t: &[Point; 3], q: Point) -> bool {
 }
 
 /// The pieces of Extrude & Bevel's side that show their outside to the viewer, as the graphics are
-/// drawn on them ([`surface_parts`]): each piece's corners on the side unrolled and on the page, the
+/// drawn on them ([`surface_art`]): each piece's corners on the side unrolled and on the page, the
 /// outline its parts are cut to when that is not the polygon of its corners, and its depth (larger
 /// is nearer).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1673,7 +1898,7 @@ impl SideFrame {
     /// Point `p` of the side unrolled mapped onto the page, or with `from_page` a page point mapped
     /// onto the side unrolled, through the nearest piece whose drawn part holds it: within the
     /// triangle of its corners on the same side of its diagonal from corner 0 to corner 2, grown and
-    /// cut to its outline as [`surface_parts`] cuts the parts. `None` when no piece holds it.
+    /// cut to its outline as [`surface_art`] cuts the parts. `None` when no piece holds it.
     fn map(&self, p: Point, from_page: bool) -> Option<Point> {
         let mut best: Option<(Point, f64)> = None;
         for piece in &self.pieces {
@@ -1710,7 +1935,7 @@ impl SideFrame {
 }
 
 /// The pieces of Inflate's front and puffed back that show their outside to the viewer, as the
-/// graphics are drawn on them ([`surface_parts`]): each piece's face, its corners in the art's plane
+/// graphics are drawn on them ([`surface_art`]): each piece's face, its corners in the art's plane
 /// (offsets from the center of the object's bounds) and on the page, its depth (larger is nearer)
 /// and its plane, for its depth at a point of the page. The other facets the viewer sees (the
 /// sides, and pieces that show the surface's inside) are kept as `covers`, for where they hide
@@ -2065,6 +2290,9 @@ pub fn with_graphic(p: &Value, g: &MappedGraphic) -> Value {
 #[path = "lap.rs"]
 mod lap;
 
+#[path = "layers.rs"]
+pub(crate) mod layers;
+
 #[path = "map_art.rs"]
 pub(crate) mod map_art;
 
@@ -2075,3 +2303,7 @@ mod tests;
 #[cfg(test)]
 #[path = "tests_graphics_side.rs"]
 mod tests_side;
+
+#[cfg(test)]
+#[path = "tests_graphics_edges.rs"]
+mod tests_edges;

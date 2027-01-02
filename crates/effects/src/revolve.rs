@@ -9,6 +9,7 @@ use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeId, NodeKind};
 use vectorcraft_three_d::{Edge, PlanarFace, Revolve, RevolveBudget, SolidFaces, SurfaceKind};
 
+use crate::solids::graphics::layers::{self, Outline, Over, SurfaceArt};
 use crate::solids::graphics::map_art::{MapArt, MapBudget, MapSource, MeshMaps, SolidLayout, flat_center, surface_maps};
 use crate::solids::graphics::{self, SymbolArt};
 use crate::solids::wireframe::{WireFace, wireframe_params};
@@ -185,13 +186,26 @@ pub(crate) fn validate_in(doc: Option<&Document>, n: &Node, id: &str, p: &Value)
     let [shape] = shapes.as_slice() else { return check_shapes(doc, id, p, &shapes, b) };
     let wire = wireframe_params(id, p);
     let mut options = Revolve { fill_rule: shape.rule, ..art_options(id, p) };
-    check_map_symbols(doc, id, p, &shapes, b, &mut options, &mut 0)?;
+    let layered = takes_layers(&shapes, true);
+    check_map_symbols(doc, id, p, (&shapes, layered), b, &mut options, &mut 0)?;
     check_surface(&shape.path, b, options, surface_item(&shape.items).filter(|_| !wire), &mut 0, &mut RevolveBudget::default())?;
     if wire {
         return Ok(());
     }
-    check_graphics(doc, id, &shape.path, b, options, p, &mut 0)?;
+    check_graphics(doc, id, (&shape.path, layered), b, options, p, &mut 0)?;
     check_shadow(p, [(&shape.path, rule)], b, options)
+}
+
+/// Does the mapped art on the surfaces of `shapes` that is not opaque go on layers over their faces? It
+/// does where every surface is painted with a paint that [`layers::takes_layers`]. `alone` says that
+/// the one surface is drawn whole, in its opacity and blending mode. The faces of several surfaces go in
+/// one order, and then every surface has to be opaque and blend normally too.
+fn takes_layers(shapes: &[Profile], alone: bool) -> bool {
+    shapes.iter().all(|s| {
+        surface_item(&s.items).map(paint_of).is_none_or(|(paint, opacity, blend)| {
+            layers::takes_layers(&paint) && (alone || (opacity >= 1.0 && blend == Default::default() && s.scopes.is_empty()))
+        })
+    })
 }
 
 /// An error when the surfaces of `shapes`, the members of a group or the copies of one object, swept
@@ -199,7 +213,8 @@ pub(crate) fn validate_in(doc: Option<&Document>, n: &Node, id: &str, p: &Value)
 /// paints, graphics and shadow.
 fn check_shapes(doc: Option<&Document>, id: &str, p: &Value, shapes: &[Profile], b: Rect) -> Result<(), String> {
     let mut options = shared_options(shapes, art_options(id, p))?;
-    check_map_symbols(doc, id, p, shapes, b, &mut options, &mut 0)?;
+    let layered = takes_layers(shapes, false);
+    check_map_symbols(doc, id, p, (shapes, layered), b, &mut options, &mut 0)?;
     let mut copies = 0;
     // In wireframe mode the edges are drawn with no paint copies, graphics or shadow.
     let wire = wireframe_params(id, p);
@@ -218,7 +233,7 @@ fn check_shapes(doc: Option<&Document>, id: &str, p: &Value, shapes: &[Profile],
     // Without graphics, or without the document they draw from, no shape is measured for them.
     if let Some(doc) = doc.filter(|_| id == REVOLVE && !crate::solids::mapped_graphics(p).is_empty()) {
         match graphics_member(shapes, b, options).and_then(|k| shapes.get(k)) {
-            Some(s) => check_graphics(Some(doc), id, &s.path, b, ruled(s), p, &mut 0)?,
+            Some(s) => check_graphics(Some(doc), id, (&s.path, layered), b, ruled(s), p, &mut 0)?,
             // With no shape to carry them, the graphics' art must still fit its limits.
             None => {
                 let mut symbols = SymbolArt::new(Some(doc));
@@ -233,11 +248,19 @@ fn check_shapes(doc: Option<&Document>, id: &str, p: &Value, shapes: &[Profile],
 
 /// An error when the graphics in Revolve (`id`) parameters `p`, with the symbols of `doc`, are past
 /// their limits on the surface of `path` about the axis of `b`: their art, or the parts they draw
-/// on its faces ([`crate::solids::graphics::surface_parts`]), whose paint copies count after
-/// `copies`, the bytes of the copies of the object's graphics so far ([`Copies`]). The parts'
-/// copies are added to `copies` when they fit, as drawing adds them. Without `doc` nothing is
+/// on its faces and, when `layered`, over them ([`crate::solids::graphics::surface_art`]), whose paint
+/// copies count after `copies`, the bytes of the copies of the object's graphics so far ([`Copies`]). The
+/// parts' copies are added to `copies` when they fit, as drawing adds them. Without `doc` nothing is
 /// drawn, and nothing is checked.
-fn check_graphics(doc: Option<&Document>, id: &str, path: &PathData, b: Rect, options: Revolve, p: &Value, copies: &mut usize) -> Result<(), String> {
+fn check_graphics(
+    doc: Option<&Document>,
+    id: &str,
+    (path, layered): (&PathData, bool),
+    b: Rect,
+    options: Revolve,
+    p: &Value,
+    copies: &mut usize,
+) -> Result<(), String> {
     let graphics = crate::solids::mapped_graphics(p);
     let Some(doc) = doc.filter(|_| id == REVOLVE && !graphics.is_empty()) else { return Ok(()) };
     let mut symbols = SymbolArt::new(Some(doc));
@@ -245,7 +268,7 @@ fn check_graphics(doc: Option<&Document>, id: &str, path: &PathData, b: Rect, op
     graphics::validate_surface_symbols(&mut symbols, p, PlanarFace::Front)?;
     let faces = vectorcraft_three_d::revolve(path, b, options)?;
     let mut used = *copies;
-    match graphics::surface_parts(&mut symbols, NodeId(0), (&graphics, PlanarFace::Front), &faces, &|_, c| Paint::solid(c), &mut used) {
+    match graphics::surface_art(&mut symbols, NodeId(0), (&graphics, PlanarFace::Front), &faces, &|_, c| Paint::solid(c), &mut used, layered) {
         Some(_) => {
             *copies = used;
             Ok(())
@@ -279,12 +302,13 @@ fn check_shadow<'a>(p: &Value, paths: impl IntoIterator<Item = (&'a PathData, Fi
         .try_for_each(|(path, rule)| caster.revolve_with_budget(path, rule, b, Revolve { fill_rule: rule, ..options }, &mut sweep).map(|_| ()))
 }
 
-/// Lay out the mapped surfaces and check their art against the shared drawing limits.
+/// Lay out the mapped surfaces of `shapes` and check their art against the shared drawing limits, with
+/// the art that is not opaque on layers when `layered` ([`takes_layers`]).
 fn check_map_symbols(
     doc: Option<&Document>,
     id: &str,
     p: &Value,
-    shapes: &[Profile],
+    (shapes, layered): (&[Profile], bool),
     b: Rect,
     options: &mut Revolve,
     copies: &mut usize,
@@ -296,7 +320,7 @@ fn check_map_symbols(
     if let Some(numbered) = &numbered {
         *options = numbered.options;
     }
-    let Some(art) = MapArt::of(doc, id, p) else { return Ok(()) };
+    let Some(art) = map_art_of(doc, id, p, (shapes, layered)) else { return Ok(()) };
     let mut symbols = SymbolArt::new(doc);
     graphics::validate_symbols(&mut symbols, p)?;
     if let Some(numbered) = numbered {
@@ -307,12 +331,21 @@ fn check_map_symbols(
         for (shape, layout) in shapes.iter().zip(&numbered.layouts).filter(|(_, l)| !l.surfaces.is_empty()) {
             let facets = sweep.facets(&shape.path, b, Revolve { fill_rule: shape.rule, ..*options })?;
             let facets = ordered_facets(facets);
-            art.parts(NodeId(0), &facets, layout, &|_, c| c, &mut budget, &mut used)
+            art.art_on(NodeId(0), &facets, layout, &|_, c| c, &mut budget, &mut used)
                 .ok_or("The mapped art is too complex for this surface: simplify the symbols' art")?;
         }
         *copies = used;
     }
     Ok(())
+}
+
+/// Revolve (Classic)'s maps in parameters `p` of effect `id`, for the surfaces of `shapes`, whose art that
+/// is not opaque goes on layers over the faces when `layered` ([`takes_layers`]). With Invisible Geometry
+/// the art on one surface shows through the art on another, so only that on a lone surface does.
+fn map_art_of<'d>(doc: Option<&'d Document>, id: &str, p: &Value, (shapes, layered): (&[Profile], bool)) -> Option<MapArt<'d>> {
+    let mut art = MapArt::of(doc, id, p)?;
+    art.layered = layered && !(art.invisible && shapes.len() > 1);
+    Some(art)
 }
 
 /// [`validate_revolve`] for a Revolve with parameters `p` at index `index` of the effects of
@@ -355,7 +388,9 @@ pub(crate) fn validate_item_of(doc: Option<&Document>, n: &Node, id: &str, p: &V
         let shape = own.item(moved, item, effects.get(..at).unwrap_or(effects)).ok_or(EMPTY)?;
         let b = shape.path.bounds().ok_or(EMPTY)?;
         let mut options = Revolve { fill_rule: shape.rule, ..art_options(kind, &params) };
-        let maps = check_map_symbols(doc, kind, &params, std::slice::from_ref(&shape), b, &mut options, &mut graphic_copies);
+        let shapes = std::slice::from_ref(&shape);
+        let layered = takes_layers(shapes, true);
+        let maps = check_map_symbols(doc, kind, &params, (shapes, layered), b, &mut options, &mut graphic_copies);
         if edited {
             maps?;
         }
@@ -367,7 +402,7 @@ pub(crate) fn validate_item_of(doc: Option<&Document>, n: &Node, id: &str, p: &V
         }
         // The graphics of every item add their paints' copies to the graphics' budget, as they
         // are drawn; only the edited item's graphics are refused here.
-        let graphics = check_graphics(doc, kind, &path, b, options, &params, &mut graphic_copies);
+        let graphics = check_graphics(doc, kind, (&path, layered), b, options, &params, &mut graphic_copies);
         if edited {
             graphics?;
         }
@@ -558,13 +593,15 @@ fn group_shadow(
 /// ([`crate::solids::surface_order`]). `copies` counts
 /// the bytes of the paint copies of every surface and graphic of the object. Revolve (Classic) draws every face
 /// with its classic surface, as Extrude & Bevel (Classic) does. Revolve's graphics, with the
-/// symbols of `doc`, are drawn on the faces of the side ([`crate::solids::graphics::surface_parts`]):
+/// symbols of `doc`, are drawn on the faces of the side ([`crate::solids::graphics::surface_art`]):
 /// a face with a part of a graphic is a group of the face and that part. With `cast`, the sweep
 /// that draws the surface also keeps the faces its shadow is cast from ([`SolidFaces`]). Revolve
 /// (Classic) draws the mapped art `maps` on its numbered surfaces
 /// ([`crate::solids::classic::surface`]). The last value is whether the faces
 /// go over an underlay of themselves ([`seals`]): the caller seals them ([`sealed_surface`],
-/// [`sealed_runs`]) in the order it draws them.
+/// [`sealed_runs`]) in the order it draws them. The last one of all is the mapped art over the faces,
+/// which holds the art that is not opaque when `layered` ([`takes_layers`]): the caller draws it
+/// ([`Over::whole`], [`layers::drawn_over`]).
 /// `dropped` is set if the numbered sweep or its shadow faces fail, or the mapped art exceeds its drawing limits.
 /// A surface painted with a pattern takes no material highlight: a white coverage paint does not
 /// keep the transparency of the pattern's tiles.
@@ -583,8 +620,9 @@ fn surface(
     copies: &mut Copies,
     cast: bool,
     maps: Option<PlacedMaps<'_, '_>>,
+    layered: bool,
     dropped: &mut bool,
-) -> Option<(Vec<Drawn>, Node, Option<SolidFaces>, bool)> {
+) -> Option<(Vec<Drawn>, Node, Option<SolidFaces>, bool, Over)> {
     #[cfg(test)]
     crate::solids::SOLIDS_BUILT.with(|n| n.set(n.get() + 1));
     // A loaded file or a profile edited past the limits keeps drawing its source path instead
@@ -613,9 +651,9 @@ fn surface(
         // left out.
         let mapped =
             maps.map(|PlacedMaps { art, layout, budget }| crate::solids::classic::Mapped { art, layout, budget, copies: &mut copies.graphics });
-        let (art, left_out) = crate::solids::classic::surface(n, &facets, &paint, (opacity, blend), &p, mapped);
+        let (art, over, left_out) = crate::solids::classic::surface(n, &facets, &paint, (opacity, blend), &p, mapped);
         *dropped |= left_out;
-        return Some((drawn, art, kept, false));
+        return Some((drawn, art, kept, false, over));
     }
     let colored = colored(&options);
     let (faces, kept) = if cast {
@@ -647,19 +685,19 @@ fn surface(
     // Graphics past the limits are left out, and the surface draws without them and their paints'
     // copies.
     let mut used = copies.graphics;
-    let mut parts = if graphics.is_empty() {
-        vec![]
+    let mut art = if graphics.is_empty() {
+        SurfaceArt::default()
     } else {
         let mut symbols = SymbolArt::new(doc);
-        match graphics::surface_parts(&mut symbols, n.id, (&graphics, PlanarFace::Front), &faces, &shade, &mut used) {
-            Some(parts) => {
+        match graphics::surface_art(&mut symbols, n.id, (&graphics, PlanarFace::Front), &faces, &shade, &mut used, layered) {
+            Some(art) => {
                 copies.graphics = used;
-                parts
+                art
             }
-            None => vec![],
+            None => SurfaceArt::default(),
         }
     };
-    let drawn = parts.iter().any(|p| !p.is_empty());
+    let drawn = !art.is_empty();
     // Visibility is an expansion option, never a change to live geometry or export baking.
     // Keep all faces for paints whose coverage we cannot prove opaque. A bounded visibility
     // failure also retains the complete surface rather than losing any of the user's art. With
@@ -696,8 +734,15 @@ fn surface(
             (faces, keys)
         }
     };
-    // A material's highlight goes over each face and the parts of graphics drawn on it.
-    let lights: Vec<_> = faces.iter().map(|face| (face.path.clone(), face.highlight)).collect();
+    // A material's highlight goes over each face and the parts of graphics drawn on it, or over the
+    // layers of graphics on all of the faces.
+    let lifted = art.lifts();
+    let over = if graphics.is_empty() {
+        Over::default()
+    } else {
+        art.over(faces.iter().map(|f| Outline::new(f.path.clone(), SEAM_WIDTH).lit(f.highlight.filter(|_| lifted))).collect())
+    };
+    let lights: Vec<_> = faces.iter().map(|face| (face.path.clone(), face.highlight.filter(|_| !lifted))).collect();
     let children = faces
         .into_iter()
         .map(|face| {
@@ -748,7 +793,7 @@ fn surface(
     let children = if drawn {
         children
             .into_iter()
-            .zip(parts.iter_mut().map(std::mem::take).chain(std::iter::repeat_with(Vec::new)))
+            .zip(art.parts.into_iter().chain(std::iter::repeat_with(Vec::new)))
             .map(|(face, part)| if part.is_empty() { face } else { Arc::new(Node::group(n.id, std::iter::once(face).chain(part).collect())) })
             .collect()
     } else {
@@ -773,7 +818,7 @@ fn surface(
         let coverage = Node::path(n.id, craft_geom::shapes::rectangle(bounds), Appearance::basic(mask, Paint::None, 0.0));
         group.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(coverage, true)));
     }
-    Some((keys, group, kept, seal))
+    Some((keys, group, kept, seal, over))
 }
 
 /// Plain `surface` ([`surface`]: a group of its faces) over an underlay of its faces when `seal`
@@ -789,7 +834,7 @@ fn sealed_surface(id: NodeId, surface: Node, seal: bool) -> Node {
 /// The faces `run` of one surface, in drawing order, over an underlay of themselves, all clipped
 /// once to the faces' outline, as [`crate::lighting::sealed`] draws them. A face drawn with a part
 /// of a graphic, a group of the face and that part, takes its face's underlay and stays in the
-/// order with its part; the part is cut to its face's outline ([`crate::solids::graphics::surface_parts`]),
+/// order with its part; the part is cut to its face's outline ([`crate::solids::graphics::surface_art`]),
 /// so the clip keeps it. `None` when [`crate::lighting::underlay`] does not take the faces.
 fn sealed_run(id: NodeId, run: &[Arc<Node>]) -> Option<Node> {
     let facet = |face: &Arc<Node>| {
@@ -870,15 +915,17 @@ fn object_surface(
     let cast = casts(fx, opacity);
     let mut options = rule_options(fx, shape.rule);
     let p = merged_params(&fx.id, &fx.params);
-    let numbered = map_layout(&fx.id, &p, std::slice::from_ref(shape), b, options);
-    let art = numbered.as_ref().and_then(|_| MapArt::of(doc, &fx.id, &p));
+    let shapes = std::slice::from_ref(shape);
+    let layered = takes_layers(shapes, true);
+    let numbered = map_layout(&fx.id, &p, shapes, b, options);
+    let art = numbered.as_ref().and_then(|_| map_art_of(doc, &fx.id, &p, (shapes, layered)));
     options = numbered.as_ref().map_or(options, |numbered| numbered.options);
     copies.sweep = RevolveBudget::default();
     let (mut budget, mut dropped) = (MapBudget::default(), false);
     let layout = numbered.as_ref().and_then(|numbered| numbered.layouts.first());
     let maps = art.as_ref().zip(layout).map(|(art, layout)| PlacedMaps { art, layout, budget: &mut budget });
     let trim = expand && !later.iter().any(|e| e.visible && is_geometry(&e.id));
-    let mut built = surface(doc, n, &shape.path, b, options, fx, paint, opacity, blend, trim, copies, cast, maps, &mut dropped);
+    let mut built = surface(doc, n, &shape.path, b, options, fx, paint, opacity, blend, trim, copies, cast, maps, layered, &mut dropped);
     if dropped {
         crate::note_incomplete_effect();
         if expand {
@@ -887,10 +934,10 @@ fn object_surface(
         if built.is_none() {
             options.map_runs = false;
             let (paint, _, _) = paint_of(item);
-            built = surface(doc, n, &shape.path, b, options, fx, paint, opacity, blend, trim, copies, cast, None, &mut dropped);
+            built = surface(doc, n, &shape.path, b, options, fx, paint, opacity, blend, trim, copies, cast, None, layered, &mut dropped);
         }
     }
-    built.map(|(_, art, kept, seal)| (sealed_surface(n.id, art, seal), kept))
+    built.map(|(_, art, kept, seal, over)| (over.whole(n.id, art, |art| sealed_surface(n.id, art, seal)), kept))
 }
 
 /// Revolve (Classic)'s mapped art for one of the shapes it sweeps ([`surface`]).
@@ -1058,7 +1105,7 @@ enum SideArt<'a> {
 /// `item`, its fill or stroke, at the shape's opacity (1 for an object of its own), as meshes. When
 /// `art` puts art on the side, the side's triangles are a mesh of their own with the point of the
 /// unrolled side surface each corner shows ([`crate::MeshGraphics`]), the points the canvas places
-/// the graphics by ([`crate::solids::graphics::surface_parts`]), after a mesh of the rest (the end
+/// the graphics by ([`crate::solids::graphics::surface_art`]), after a mesh of the rest (the end
 /// caps and the cut sides); Map Art gives each numbered surface with a map a mesh of its own
 /// ([`crate::solids::split_mapped`]). As on the canvas, the item's opacity and the shape's apply to
 /// the side and its graphics or Map Art together. With Invisible Geometry only the surfaces with a map
@@ -1841,8 +1888,9 @@ fn shapes_art(doc: Option<&Document>, n: &Node, swept: Swept, expand: bool, buil
     let longest = if mapped { graphics_member(shapes, b, options) } else { None };
     // Revolve (Classic)'s mapped art goes on the surfaces numbered through every member. With
     // Invisible Geometry a member that carries none leaves its faces out too.
+    let layered = takes_layers(shapes, false);
     let numbered = map_layout(&fx.id, &p, shapes, b, options);
-    let map_art = numbered.as_ref().and_then(|_| MapArt::of(doc, &fx.id, &p));
+    let map_art = numbered.as_ref().and_then(|_| map_art_of(doc, &fx.id, &p, (shapes, layered)));
     let mut options = numbered.as_ref().map_or(options, |numbered| numbered.options);
     let layouts = numbered.as_ref().map_or(&[][..], |numbered| numbered.layouts.as_slice());
     // Member `k`'s surface with its opacity and blending mode; `None` for a member with no fill or
@@ -1856,7 +1904,7 @@ fn shapes_art(doc: Option<&Document>, n: &Node, swept: Swept, expand: bool, buil
         let doc = doc.filter(|_| longest == Some(k));
         let cast = casts(fx, opacity * s.opacity);
         let options = Revolve { fill_rule: s.rule, ..options };
-        Some((opacity, blend, surface(doc, n, &s.path, b, options, fx, paint, opacity, blend, trim, copies, cast, maps, dropped)))
+        Some((opacity, blend, surface(doc, n, &s.path, b, options, fx, paint, opacity, blend, trim, copies, cast, maps, layered, dropped)))
     };
     // If a numbered sweep fails or the art exceeds the shared limits, every member draws without maps.
     let all = |options: Revolve, with_art: bool| {
@@ -1887,8 +1935,8 @@ fn shapes_art(doc: Option<&Document>, n: &Node, swept: Swept, expand: bool, buil
             continue;
         };
         opaque &= opacity >= 1.0 && blend == Default::default() && s.scopes.is_empty();
-        let (depths, art, faces, seal) = built?;
-        surfaces.push((depths, art, s.scopes.as_slice()));
+        let (depths, art, faces, seal, over) = built?;
+        surfaces.push((depths, art, s.scopes.as_slice(), over));
         kept.push(faces);
         seals.push(seal);
     }
@@ -1898,20 +1946,24 @@ fn shapes_art(doc: Option<&Document>, n: &Node, swept: Swept, expand: bool, buil
     if surfaces.is_empty() {
         return None;
     }
-    let plain = surfaces.iter().all(|(depths, s, _)| matches!(&s.kind, NodeKind::Group { children, clip: false } if children.len() == depths.len()));
+    let plain = surfaces.iter().all(|(depths, s, ..)| matches!(&s.kind, NodeKind::Group { children, clip: false } if children.len() == depths.len()));
     // A classic surface whose gradient has transparent stops carries an opacity mask: its faces go
     // in runs, as a transparent member's do, and each run carries the mask.
-    let masks: Vec<Option<Box<vectorcraft_doc::OpacityMask>>> = surfaces.iter().map(|(_, s, _)| s.extras().mask.clone()).collect();
+    let masks: Vec<Option<Box<vectorcraft_doc::OpacityMask>>> = surfaces.iter().map(|(_, s, ..)| s.extras().mask.clone()).collect();
     let opaque = opaque && masks.iter().all(Option::is_none);
     let children = if !plain {
-        scoped(n.id, surfaces.into_iter().map(|(_, s, scopes)| (scopes, Arc::new(s))).collect(), 0)
+        scoped(n.id, surfaces.into_iter().map(|(_, s, scopes, over)| (scopes, Arc::new(over.whole(n.id, s, |s| s)))).collect(), 0)
     } else {
         let count = surfaces.len();
         let mut faces = vec![];
-        for (member, (drawn, s, scopes)) in surfaces.into_iter().enumerate() {
+        let mut overs = Vec::with_capacity(count);
+        for (member, (drawn, s, scopes, over)) in surfaces.into_iter().enumerate() {
+            overs.push(over);
             let (opacity, blend) = (s.opacity, s.blend);
             if let NodeKind::Group { children, .. } = s.kind {
-                faces.extend(drawn.into_iter().zip(children).map(|(drawn, face)| (drawn, member, opacity, blend, scopes, face)));
+                // Each face with its member and its place among the faces of that member.
+                let drawn = drawn.into_iter().zip(children).enumerate();
+                faces.extend(drawn.map(|(k, (drawn, face))| (drawn, (member, k), opacity, blend, scopes, face)));
             }
         }
         // A stable sort: faces at the same depth keep the members' order. Overlapping faces, of one
@@ -1920,7 +1972,13 @@ fn shapes_art(doc: Option<&Document>, n: &Node, swept: Swept, expand: bool, buil
         let order = crate::solids::surface_order(faces.iter().map(|(d, ..)| (d.points.as_slice(), d.plane, d.depth)));
         let faces = in_order(faces, &order);
         if opaque {
-            vec![Arc::new(Node::group(n.id, sealed_runs(n.id, faces.into_iter().map(|(_, member, .., face)| (member, face)).collect(), seal)))]
+            // The faces with mapped art go as late as they can, and the layers of mapped art over all
+            // of the faces.
+            let places: Vec<(usize, usize)> = faces.iter().map(|(_, place, ..)| *place).collect();
+            let around = layers::around_art(&overs, &places);
+            let over = layers::drawn_over(n.id, &overs, &in_order(places, &around));
+            let faces = in_order(faces, &around).into_iter().map(|(_, (member, _), .., face)| (member, face)).collect();
+            vec![Arc::new(Node::group(n.id, sealed_runs(n.id, faces, seal).into_iter().chain(over).collect()))]
         } else {
             // An opaque member's face goes in the order on its own. The faces of a member with
             // transparency share a run, one group with the opacity and blending mode of its fill or
@@ -1942,7 +2000,7 @@ fn shapes_art(doc: Option<&Document>, n: &Node, swept: Swept, expand: bool, buil
             let mut last_run = vec![None; count];
             // Past this many tests a face starts a run of its own, which never draws out of order.
             let mut budget = MAX_OVERLAP_TESTS;
-            for (_, member, opacity, blend, scopes, face) in faces {
+            for (_, (member, _), opacity, blend, scopes, face) in faces {
                 let paints = opacity > 0.0 && scopes.iter().all(|s| s.opacity > 0.0);
                 let Some(cover) = Coverage::of(&face).filter(|_| paints) else {
                     // A face that paints nothing goes in the order on its own and overlaps nothing.
@@ -2697,7 +2755,7 @@ mod tests {
         let path = n.path_data().unwrap();
         let fx = n.appearance.effects.first().unwrap();
         let (paint, opacity, blend) = paint_of(n.appearance.items.first().unwrap());
-        let (_, art, _, seal) = surface(
+        let (_, art, _, seal, _) = surface(
             None,
             n,
             path,
@@ -2711,6 +2769,7 @@ mod tests {
             &mut Copies::default(),
             false,
             None,
+            false,
             &mut false,
         )
         .unwrap();
@@ -2973,9 +3032,8 @@ mod tests {
                     .map(|s| {
                         let (paint, opacity, blend) = paint_of(surface_item(&s.items).unwrap());
                         let cast = casts(&fx, opacity * s.opacity);
-                        surface(None, &g, &s.path, b, options, &fx, paint, opacity, blend, false, &mut Copies::default(), cast, None, &mut false)
-                            .unwrap()
-                            .2
+                        let copies = &mut Copies::default();
+                        surface(None, &g, &s.path, b, options, &fx, paint, opacity, blend, false, copies, cast, None, false, &mut false).unwrap().2
                     })
                     .collect();
                 assert_eq!(kept.len(), 2, "{id} {params}");
@@ -3012,7 +3070,7 @@ mod tests {
                 .map(|s| {
                     let (paint, opacity, blend) = paint_of(surface_item(&s.items).unwrap());
                     let cast = casts(&fx, opacity * s.opacity);
-                    surface(None, g, &s.path, b, options, &fx, paint, opacity, blend, false, &mut Copies::default(), cast, None, &mut false)
+                    surface(None, g, &s.path, b, options, &fx, paint, opacity, blend, false, &mut Copies::default(), cast, None, false, &mut false)
                         .unwrap()
                         .2
                 })

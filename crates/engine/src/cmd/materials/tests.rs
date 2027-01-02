@@ -29,6 +29,43 @@ fn an_effect_of_a_group_does_not_stop_a_material() {
     }
 }
 
+/// The picture of a material beside its maps, whose name starts like theirs, is no second texture set, in
+/// the top folder of an archive and in one of its own. Two materials in one archive are refused, and so is
+/// a map that is named only by its role beside the maps of a material.
+#[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
+#[test]
+fn a_picture_beside_the_maps_of_a_material_is_not_a_second_set() {
+    let archive = |names: &[&str]| {
+        let mut zip = craft_zip::Writer::new();
+        for name in names {
+            zip.add(name, &png(), craft_zip::Compression::Stored).unwrap();
+        }
+        zip.finish().unwrap()
+    };
+    let import = |names: &[&str]| super::formats::import("Material.zip", archive(names), |path| Err(format!("{path} is in the archive")));
+    for names in [
+        ["Metal001_1K-JPG_Color.png", "Metal001_1K-JPG_Roughness.png", "Metal001.png"],
+        ["Metal001.png", "Metal001_1K-JPG_Color.png", "Metal001_1K-JPG_Roughness.png"],
+        ["Steel/Metal001.png", "Steel/Metal001_1K-JPG_Color.png", "Steel/Metal001_1K-JPG_Roughness.png"],
+    ] {
+        let imported = import(&names).unwrap_or_else(|e| panic!("{names:?}: {e}"));
+        let roles: Vec<Role> = imported.preset.surface.maps.keys().copied().collect();
+        assert_eq!(roles, [Role::BaseColor, Role::Roughness], "{names:?}");
+    }
+    for names in [
+        ["Metal001_1K-JPG_Color.png", "Metal002_1K-JPG_Color.png", "Metal001.png"],
+        ["Metal001_1K-JPG_Color.png", "Metal001_1K-JPG_Roughness.png", "Metal0.png"],
+        ["Steel/Metal001_1K-JPG_Color.png", "Steel/Metal001_1K-JPG_Roughness.png", "Metal001.png"],
+        ["Old_Metal_Stone_Color.png", "Old_Metal_Stone_Roughness.png", "Old_Metal.png"],
+        ["Metal128_Stone_Color.png", "Metal128_Stone_Roughness.png", "Metal128.png"],
+        ["Old_Metal128_Stone_Color.png", "Old_Metal128_Stone_Roughness.png", "Old_Metal128.png"],
+        ["Old9128_Metal128_Stone_Color.png", "Old9128_Metal128_Stone_Roughness.png", "Old9128_Metal128.png"],
+        ["Old8_Metal128_Stone_Color.png", "Old8_Metal128_Stone_Roughness.png", "Old8_Metal128.png"],
+    ] {
+        assert_eq!(import(&names).err().as_deref(), Some(super::formats::ONE_TEXTURE_SET), "{names:?}");
+    }
+}
+
 /// The document would keep an AVIF map as it is, which only builds with the decoder could draw.
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
 #[test]
