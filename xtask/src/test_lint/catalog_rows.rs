@@ -11,17 +11,23 @@
 //! language and then, for a region (`pt-br`), in the one of its parent. It leaves out a row that the app
 //! drops when it reads the catalog. Strings that a test collects while it runs, such as the menus of the
 //! Command Palette's results that share a name, are not checked.
+//!
+//! The step also looks for the messages that the tests expect in the sources ([`listed_messages`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use super::flow::{Span, unborrowed};
-use super::{calls_at, in_regions, item_at, literals_in, mask, matching, read_all, skip_ws, split_args, test_regions, tests_in, unescape, words};
+use super::{
+    calls_at, in_regions, item_at, listed_messages, literals_in, mask, matching, read_all, skip_ws, split_args, test_regions, tests_in, unescape,
+    words,
+};
 
 /// Where the catalogs are, one `<code>.tsv` for each language.
 const CATALOGS: &str = "crates/ui-egui/src/i18n/";
 
-const I18N_TESTS: &str = "crates/ui-egui/src/i18n/tests.rs";
+/// The tests of the interface's catalogs, with the lists of the crates, the calls and the texts that they read.
+pub(super) const I18N_TESTS: &str = "crates/ui-egui/src/i18n/tests.rs";
 const PALETTE: &str = "crates/ui-egui/src/palette.rs";
 
 /// The catalogs whose languages translate status and error messages: a constant of [`I18N_TESTS`].
@@ -71,7 +77,7 @@ enum Strings {
 
 /// The strings of a value.
 #[derive(Clone, Copy)]
-enum Pick {
+pub(super) enum Pick {
     /// The value is a string, or a list of strings.
     All,
     /// The value is a list of tuples whose field at this index is a string or a list of strings.
@@ -166,10 +172,20 @@ const LISTS: &[List] = &[
     },
 ];
 
-/// `cargo xtask catalog-rows`: fails when a catalog lacks a row that a test needs.
+/// `cargo xtask catalog-rows`: fails when a catalog lacks a row that a test needs, or a crate a message that a test
+/// expects of it.
 pub fn run(root: &Path) -> Result<(), String> {
-    let is_catalog = |p: &String| p.strip_prefix(CATALOGS).is_some_and(|name| !name.contains('/') && name.ends_with(".tsv"));
-    let catalogs: Vec<String> = crate::repo_files(root)?.into_iter().filter(is_catalog).collect();
+    let files = crate::repo_files(root)?;
+    match (rows_for_tests(root, &files), listed_messages::check(root, &files)) {
+        (Err(rows), Err(messages)) => Err(format!("{rows}\n{messages}")),
+        (rows, messages) => rows.and(messages),
+    }
+}
+
+/// Fails when a catalog lacks a row that a test needs. `files` are the files of the tree at `root`.
+fn rows_for_tests(root: &Path, files: &[String]) -> Result<(), String> {
+    let is_catalog = |p: &&String| p.strip_prefix(CATALOGS).is_some_and(|name| !name.contains('/') && name.ends_with(".tsv"));
+    let catalogs: Vec<String> = files.iter().filter(is_catalog).cloned().collect();
     let files: BTreeSet<&str> = LISTS.iter().flat_map(|list| [list.test.0, list.file]).chain([I18N_TESTS]).collect();
     let files: Vec<String> = files.into_iter().map(str::to_owned).collect();
     let Checked { strings, languages, missing } = check(LISTS, &read_all(root, &files)?, &read_all(root, &catalogs)?)?;
@@ -299,13 +315,13 @@ fn row(line: &str) -> Option<((String, String), String)> {
 }
 
 /// The English text of the row of a message that is not a format string.
-fn doubled(message: &str) -> String {
+pub(super) fn doubled(message: &str) -> String {
     message.replace('{', "{{").replace('}', "}}")
 }
 
 /// Whether a message can be matched with this template: it has literal text, and text between any two
 /// placeholders. `{{` and `}}` are literal braces, and so is a `{` that nothing closes.
-fn matchable(template: &str) -> bool {
+pub(super) fn matchable(template: &str) -> bool {
     let (mut rest, mut literal, mut after_placeholder) = (template, false, false);
     while let Some(c) = rest.chars().next() {
         let doubled = rest.starts_with("{{") || rest.starts_with("}}");
@@ -355,7 +371,7 @@ fn placeholders(text: &str) -> Vec<&str> {
 
 /// A value written in a source.
 #[derive(Debug, PartialEq, Eq)]
-enum Value {
+pub(super) enum Value {
     Text(String),
     /// An array or a tuple.
     List(Vec<Value>),
@@ -396,7 +412,7 @@ impl<'a> Source<'a> {
     }
 
     /// The value of the constant `name`, or of the local `name` of the function `within`.
-    fn value(&self, name: &str, within: Option<&str>) -> Result<Value, String> {
+    pub(super) fn value(&self, name: &str, within: Option<&str>) -> Result<Value, String> {
         let m = &self.m;
         let span = match within {
             None => Some((0, m.len())),
@@ -414,10 +430,10 @@ impl<'a> Source<'a> {
     }
 
     /// The value written in `from..to`.
-    fn read(&self, from: usize, to: usize) -> Value {
+    pub(super) fn read(&self, from: usize, to: usize) -> Value {
         let m = &self.m;
         let (start, to) = unborrowed(m, (from, to));
-        if let Some(text) = self.text(start, to) {
+        if let Some(text) = self.text(start, to).or_else(|| self.joined(start, to)) {
             return Value::Text(text);
         }
         if start < to && matches!(m[start], b'[' | b'(') && matching(m, start) == Some(to - 1) {
@@ -425,6 +441,18 @@ impl<'a> Source<'a> {
             return Value::List(parts.into_iter().filter(|&(a, b)| !m[a..b].trim_ascii().is_empty()).map(|(a, b)| self.read(a, b)).collect());
         }
         Value::Other(self.src.get(start..to).unwrap_or_default().to_owned())
+    }
+
+    /// The text of the `concat!` of string literals that is all of `from..to`.
+    fn joined(&self, from: usize, to: usize) -> Option<String> {
+        let m = &self.m;
+        let open = skip_ws(m, from + m.get(from..to)?.strip_prefix(b"concat!").map(|_| "concat!".len())?);
+        let close = matching(m, open).filter(|&close| close + 1 == to)?;
+        let literal = |span| {
+            let (from, to) = unborrowed(m, span);
+            self.text(from, to)
+        };
+        split_args(m, open + 1, close).into_iter().map(literal).collect()
     }
 
     /// The string literal, raw or not, that is all of `from..to`.
@@ -482,7 +510,7 @@ fn end_of(m: &[u8], from: usize, to: usize) -> Option<usize> {
 
 /// A format string as the English text of its row: a placeholder without its format, and one without a name
 /// as `{_1}`, `{_2}` and so on.
-fn template(format: &str) -> String {
+pub(super) fn template(format: &str) -> String {
     let (mut out, mut rest, mut unnamed) = (String::new(), format, 0);
     while let Some((before, after)) = rest.split_once('{') {
         out.push_str(before);
@@ -509,7 +537,7 @@ fn template(format: &str) -> String {
 }
 
 /// The strings that `pick` takes from `value`.
-fn texts(value: &Value, pick: Pick) -> Result<Vec<String>, String> {
+pub(super) fn texts(value: &Value, pick: Pick) -> Result<Vec<String>, String> {
     let parts = |paths: Vec<String>| -> Vec<String> { paths.iter().flat_map(|path| path.split(" › ")).map(str::to_owned).collect() };
     let field = |at: usize| match value {
         Value::List(rows) => rows
@@ -535,6 +563,25 @@ fn texts(value: &Value, pick: Pick) -> Result<Vec<String>, String> {
 }
 
 impl Value {
+    /// The values of each row of a list of rows, as strings and as the code of numbers and names. An error when it
+    /// is no such list.
+    pub(super) fn rows(&self) -> Result<Vec<Vec<&str>>, String> {
+        let Value::List(rows) = self else { return Err(format!("not a list of rows: {}", self.show())) };
+        let values = rows.iter().map(|row| match row {
+            Value::List(fields) => fields.iter().map(Value::written).collect(),
+            other => Err(format!("not a row of values: {}", other.show())),
+        });
+        values.collect()
+    }
+
+    /// The string, or the code of a number or a name.
+    fn written(&self) -> Result<&str, String> {
+        match self {
+            Value::Text(text) | Value::Other(text) => Ok(text),
+            list @ Value::List(_) => Err(format!("a field of a row is {}", list.show())),
+        }
+    }
+
     fn show(&self) -> String {
         match self {
             Value::Text(text) => format!("{text:?}"),
