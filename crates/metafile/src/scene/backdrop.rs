@@ -122,14 +122,14 @@ impl Backdrop {
 
     /// Does one of the fills read from `ops` cover `area`, the area of `op`, in the units of `device`? A convex
     /// polygon around the area does, if the area still lies in it once the writer has rounded the points of both.
-    /// If `op` is a fill that is inverted by its own outline, one with the same outline does too, when the outline has
+    /// If `op` is a fill, one with the same outline does too, when the outline has
     /// at most [`MAX_MATCHING_POINTS`] points, flattened to within a quarter of a device unit. The covering fill must
     /// not be clipped by more than `op` is.
     pub fn covers(&self, ops: &[Op], op: &Op, area: &BezPath, device: &Device) -> bool {
         let around = || std::iter::once(None).chain(self.clips.iter().copied().map(Some));
         let hash = outline_hash(op);
         let same = |clip: Option<usize>| self.outlines.get(&(clip, hash)).and_then(|at| ops.get(*at)).is_some_and(|o| same_outline(o, op));
-        if matches!(op, Op::Fill { wide: None, .. }) && around().any(same) {
+        if matches!(op, Op::Fill { .. }) && around().any(same) {
             let mut points = 0;
             flatten((device.to_dev * area).iter(), 0.25, |el| points += usize::from(matches!(el, PathEl::MoveTo(_) | PathEl::LineTo(_))));
             if points <= MAX_MATCHING_POINTS {
@@ -208,7 +208,7 @@ mod tests {
     use super::*;
 
     fn fill(path: BezPath) -> Op {
-        Op::Fill { path, rule: FillRule::NonZero, rgb: [255; 3], paint: None, wide: None }
+        Op::Fill { path, rule: FillRule::NonZero, rgb: [255; 3], paint: None }
     }
 
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Op {

@@ -23,7 +23,7 @@ use craft_geom::{FillRule, PathData};
 use craft_metafile::write::{Image, PICT_MAX_POLY_POINTS as MAX_POLY_POINTS, PictWriter};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
 
-use crate::scene::{Op, Pen};
+use crate::scene::{LEAST_WIDTH, Op, Pen};
 
 /// The largest 16-bit coordinate.
 const MAX_I16: f64 = 32767.0;
@@ -31,6 +31,10 @@ const MAX_I16: f64 = 32767.0;
 const MAX_SCALE: f64 = 16.0;
 /// Curves are flattened to within this many device units.
 const FLATNESS: f64 = 0.25;
+/// A distance in device units that is too short to see and longer than the errors of the arithmetic.
+const NUDGE: f64 = 1e-6;
+/// The errors of the arithmetic are shorter than this distance in device units.
+const ROUNDING: f64 = 1e-9;
 /// Times the flatness is raised (four-fold each time) for a fill with too many points before it
 /// is split into several polygons.
 const COARSER: u32 = 3;
@@ -189,16 +193,33 @@ impl Writer {
         })
     }
 
-    /// A stroke's outline (`vectorcraft_effects::stroke::line_outline`, with its dashes, caps,
-    /// joins and miter limit), filled non-zero in its color as [`Writer::fill`] fills. A stroke
-    /// thinner than a device unit is written one unit wide.
+    /// A stroke's outline ([`Pen::outline`], with its dashes, caps, joins and miter limit), filled
+    /// non-zero in its color as [`Writer::fill`] fills. It is at least [`LEAST_WIDTH`] device units
+    /// wide, or one unit along a path of level and upright lines, so that the two sides of a line
+    /// never round to the same units.
     fn stroke(&mut self, path: &BezPath, pen: &Pen) {
         if !(pen.width.is_finite() && pen.width > 0.0) {
             return;
         }
-        let width = pen.width.max(1.0 / self.k);
-        let outline = vectorcraft_effects::stroke::line_outline(path, &pen.layer(width), width, FLATNESS / self.k);
+        let unit = 1.0 / self.k;
+        let outline = if !self.is_level_or_upright(path) {
+            pen.outline(path, LEAST_WIDTH, unit)
+        } else if pen.width * self.k > 1.0 + ROUNDING {
+            pen.outline(path, 1.0, unit)
+        } else {
+            // Both sides of a line one unit wide can lie halfway between two units. The move makes them
+            // round the same way.
+            Affine::translate((NUDGE * unit, NUDGE * unit)) * pen.outline(path, 1.0, unit)
+        };
         self.fill(&outline, FillRule::NonZero, Ink::Color(pen.rgb));
+    }
+
+    /// Does each segment of `path` run straight across or straight down?
+    fn is_level_or_upright(&self, path: &BezPath) -> bool {
+        path.segments().all(|s| {
+            let b = s.bounding_box();
+            b.width().min(b.height()) * self.k < NUDGE
+        })
     }
 
     /// The figures of `path` (document space) in device units, flattened to within `flatness`

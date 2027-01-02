@@ -17,6 +17,7 @@ mod import;
 mod invert;
 mod pict;
 mod pict_export;
+mod thin_strokes;
 
 /// Add `n` (with a fresh id) on top of `d`'s first layer.
 pub(crate) fn add(d: &mut Document, mut n: Node) {

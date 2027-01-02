@@ -275,12 +275,19 @@ fn a_thin_stroke_on_one_side_of_its_path_is_inverted_wide_enough_to_show() {
             let widths = inverted_widths(&ops, SHAPE.perimeter(0.1));
             assert!(widths.len() == 1 && limits.contains(&widths[0]) && warnings.is_empty(), "{align:?}, {name}: {widths:?}, {warnings:?}");
         }
-        // It keeps its width where it is wide enough, and where it is not inverted.
+        // It keeps its width where it is wide enough.
         let (ops, _) = written(&page(vec![ground(), difference(framed(SHAPE, 1.0, align))]), true);
         assert!((15.0..17.0).contains(&inverted_widths(&ops, SHAPE.perimeter(0.1))[0]), "{align:?}: {ops:?}");
+        // One that is not inverted is painted as wide.
         let (ops, _) = written(&page(vec![ground(), plain()]), true);
         let normal = fills(&ops).iter().find(|(_, rgb)| *rgb == WHITE).map(|(p, _)| p.area().abs()).expect("the white outline");
-        assert!((normal / (SHAPE.perimeter(0.1) * 0.05) - 1.0).abs() < 0.01, "{align:?}: {normal}");
+        assert!(limits.contains(&(16.0 * normal / SHAPE.perimeter(0.1))), "{align:?}: {normal}");
+        // A thin red stroke is painted over the same area that the white one inverts.
+        let mut below = plain();
+        below.appearance.stroke_mut().unwrap().paint = red();
+        let (ops, warnings) = written(&page(vec![below, difference(plain())]), true);
+        let widths = inverted_widths(&ops, SHAPE.perimeter(0.1));
+        assert!(widths.len() == 1 && limits.contains(&widths[0]) && warnings.is_empty(), "{align:?}: {widths:?}, {warnings:?}");
     }
 }
 
@@ -460,7 +467,7 @@ fn stay_white<const N: usize>(cases: [(&str, Vec<Node>); N]) {
         for clips in [true, false] {
             let (ops, warnings) = written(&d, clips);
             assert!(inverted(&ops).is_empty(), "{name}, clips={clips}");
-            let plain = Scene::new(&d, PAGE, clips).run().0;
+            let plain = Scene::new(&d, PAGE, clips).with_units(16.0).run().0;
             assert!(!ops.is_empty() && fills(&ops) == fills(&plain), "{name}, clips={clips}: as for a writer that can't invert");
             let strokes = |ops: Vec<Op>| {
                 ops.into_iter().filter_map(|op| if let Op::Stroke { path, pen } = op { Some((path, pen)) } else { None }).collect::<Vec<_>>()
@@ -488,13 +495,13 @@ fn other_art_in_a_blending_mode_stays_as_it_is_with_a_warning() {
     let mut squares = BezPath::new();
     (0..1000).for_each(|_| squares.extend(SHAPE.to_path(0.1)));
     let squares = path(PathData::from_bezpath(&squares), white(), Paint::None, 0.0);
-    // Its outline is filled, and would be inverted wider than it is.
+    // Its outline is filled, wider than it is.
     let thin = || framed(SHAPE, 0.05, StrokeAlign::Inside);
-    let mut red_thin = thin();
-    red_thin.appearance.stroke_mut().unwrap().paint = red();
+    let mut red_outside = framed(SHAPE, 0.05, StrokeAlign::Outside);
+    red_outside.appearance.stroke_mut().unwrap().paint = red();
     stay_white([
         ("a thin stroke over nothing", vec![difference(thin())]),
-        ("a thin stroke over the same stroke", vec![red_thin, difference(thin())]),
+        ("a thin stroke beside another one", vec![red_outside, difference(thin())]),
         ("a thin stroke and a blue shape", vec![ground(), difference(group(vec![thin(), rect(half, blue())]))]),
         ("nothing below", vec![shape()]),
         ("a rectangle below half of it", vec![rect(half, red()), shape()]),
