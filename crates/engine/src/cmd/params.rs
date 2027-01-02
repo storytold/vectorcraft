@@ -1051,6 +1051,7 @@ fn check_settings_object(id: &str, params: &Value) -> Result<()> {
 fn check_print_settings(id: &str, params: &Value) -> Result<()> {
     const INK: [&str; 5] = ["name", "print", "frequency", "angle", "convertToProcess"];
     let Some(Value::Object(given)) = params.get("settings") else { return Ok(()) };
+    // test-lint: allow letter-paper only the keys of the settings are read
     let mut tree = serde_json::to_value(vectorcraft_pdf::PrintSettings::default()).unwrap_or_default();
     // The settings are written without these two while they have no value. The options are named by the printer's driver.
     if let Some(settings) = tree.as_object_mut() {

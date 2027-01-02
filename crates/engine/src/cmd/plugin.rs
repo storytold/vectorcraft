@@ -257,7 +257,9 @@ pub(crate) fn changes_installed(id: &str, p: &Value) -> bool {
     const FOLDER: &str = "pluginsFolder";
     match id {
         "plugin.install" | "plugin.remove" | "plugin.reload" | "plugin.retry" => true,
+        // test-lint: allow ignored-type `prefs.set` refuses a `key` of another type
         "prefs.set" => str_param(p, "key") == Some(FOLDER) || p.get("values").is_some_and(|values| values.get(FOLDER).is_some()),
+        // test-lint: allow ignored-type `prefs.reset` refuses a `category` of another type
         "prefs.reset" => str_param(p, "category")
             .is_none_or(|category| super::prefscmds::spec(FOLDER).is_some_and(|pref| pref.category.eq_ignore_ascii_case(category))),
         _ => false,
