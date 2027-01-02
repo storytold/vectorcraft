@@ -792,31 +792,28 @@ pub(in crate::ai_editing) fn wraps_held(
 /// with twice its work for the groups the writer can add, and all the art after it hold none.
 fn stored_wraps_held(
     doc: &Document,
-    mut left: usize,
+    left: usize,
     styled: &HashMap<NodeId, Arc<Node>>,
     has_style: &mut dyn FnMut(&Node) -> bool,
     held: &mut HashSet<NodeId>,
 ) {
-    let mut masks: Vec<&Arc<Node>> = vec![];
+    let mut room = WrapRoom { left, least: left, full: false, fitted: HashMap::new(), unfitted: HashSet::new(), arts: vec![] };
     for layer in &doc.layers {
-        vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| masks.extend(n.extras().mask.as_deref().map(|m| &m.art)));
+        room.take_masks(layer);
     }
     let none = HashMap::new();
-    let symbols = doc.symbols.iter().map(|s| (&s.art, &none, crate::symbol_guides::definition_xf(doc, &s.name) == Affine::IDENTITY));
-    let arts = masks.into_iter().map(|art| (art, styled, true)).chain(symbols);
+    let masks = std::mem::take(&mut room.arts).into_iter().map(|(art, fits)| (art, styled, fits));
+    let symbols = doc.symbols.iter().map(|s| {
+        let fits = room.take(&s.art, crate::symbol_guides::definition_xf(doc, &s.name) == Affine::IDENTITY);
+        (&s.art, &none, fits)
+    });
     // Type that the reader wraps otherwise somewhere: copies of a mask or a symbol share the ids in its art.
     let mut lost = vec![];
-    let mut full = false;
-    for (art, styled, own_size) in arts {
-        let units = vectorcraft_doc::text::symbol_wrap_copy_units(art, true).saturating_mul(2);
-        let stack = own_size && matches!(art.kind, NodeKind::Group { clip: false, .. }) && art.extras().wrap.is_none();
-        let rest = left.checked_sub(units);
-        full |= units > 0 && rest.is_none();
-        let Some(rest) = rest.filter(|_| stack && units > 0 && !full) else {
+    for (art, styled, fits) in masks.chain(symbols) {
+        if !fits {
             art.walk(&mut |n| lost.extend(matches!(&n.kind, NodeKind::Text(t) if !t.wrap.is_empty()).then_some(n.id)));
             continue;
-        };
-        left = rest;
+        }
         let mut plain_in = HashSet::new();
         plain_containers(art, false, &mut plain_in);
         let mut checked: HashMap<NodeId, bool> = HashMap::new();
@@ -834,6 +831,88 @@ fn stored_wraps_held(
         });
     }
     lost.iter().for_each(|id| _ = held.remove(id));
+}
+
+/// The room that [`stored_wraps_held`] gives to the art of opacity masks and symbols, in the order of the
+/// document. The art of a mask that objects share takes its room for each of them. It is looked at again only
+/// where a copy has no room, so the work follows the masks there are, however often they are used. It stays
+/// in memory and unchanged meanwhile.
+struct WrapRoom<'a> {
+    left: usize,
+    /// The least that was left once an art's need was taken off, since the mask being looked at started.
+    least: usize,
+    /// Some art had no room, so all the art after it has none.
+    full: bool,
+    /// The masks that had room, by the address of their art: the room that had to be left for it and the
+    /// masks in it, and how much of that they took.
+    fitted: HashMap<*const Node, (usize, usize)>,
+    /// The masks in `arts` that had no room, by the address of their art.
+    unfitted: HashSet<*const Node>,
+    /// The art of the masks, with whether its type can be held: once for the copies that had room, and once
+    /// for those that had none.
+    arts: Vec<(&'a Arc<Node>, bool)>,
+}
+
+impl<'a> WrapRoom<'a> {
+    /// Takes the room of `art` itself. True when its type can be held: `art` is a stack of `own_size` with type
+    /// in it, and has room.
+    fn take(&mut self, art: &Arc<Node>, own_size: bool) -> bool {
+        let units = vectorcraft_doc::text::symbol_wrap_copy_units(art, true).saturating_mul(2);
+        let stack = own_size && matches!(art.kind, NodeKind::Group { clip: false, .. }) && art.extras().wrap.is_none();
+        let rest = self.left.checked_sub(units).filter(|_| !self.full);
+        let Some(rest) = rest else {
+            self.full = true;
+            return false;
+        };
+        self.least = self.least.min(rest);
+        if !stack || units == 0 {
+            return false;
+        }
+        self.left = rest;
+        true
+    }
+
+    /// Takes the room of the masks in `n`, each before those in its own art.
+    fn take_masks(&mut self, n: &'a Node) {
+        if let Some(m) = n.extras().mask.as_deref() {
+            self.take_mask(&m.art);
+        }
+        for c in n.children().into_iter().flatten() {
+            self.take_masks(c);
+        }
+    }
+
+    fn take_mask(&mut self, art: &'a Arc<Node>) {
+        let key = Arc::as_ptr(art);
+        if self.full {
+            if self.unfitted.insert(key) {
+                self.arts.push((art, false));
+                self.take_masks(art);
+            }
+            return;
+        }
+        let known = self.fitted.get(&key).copied();
+        if let Some((need, taken)) = known
+            && let Some(rest) = self.left.checked_sub(need)
+        {
+            self.least = self.least.min(rest);
+            self.left = self.left.saturating_sub(taken);
+            return;
+        }
+        let (before, outer) = (self.left, std::mem::replace(&mut self.least, self.left));
+        let fits = self.take(art, true);
+        if self.full {
+            self.unfitted.insert(key);
+        }
+        if self.full || known.is_none() {
+            self.arts.push((art, fits));
+        }
+        self.take_masks(art);
+        if !self.full {
+            self.fitted.insert(key, (before.saturating_sub(self.least), before.saturating_sub(self.left)));
+        }
+        self.least = self.least.min(outer);
+    }
 }
 
 /// Adds to `out` the objects with text wrap options and the text objects in `n` (a top-level layer

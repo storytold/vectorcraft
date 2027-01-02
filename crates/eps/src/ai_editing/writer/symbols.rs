@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use craft_geom::Affine;
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::swatches::walk_with_masks_once;
 use vectorcraft_doc::{AppearanceItem, Document, Knockout, Node, NodeId, NodeKind, StrokeLayer, Symbol, SymbolExportType, SymbolOverride};
 use vectorcraft_eps_read::ai_editing::{DYNAMIC_KEY, MAX_OVERRIDES_BYTES, OVERRIDES_KEY, PATTERN_SPACE_KEY, VARIANT_KEY};
 
@@ -387,7 +388,7 @@ impl<'d> PlacedSymbols<'d> {
     pub(super) fn of(art: &'d Node, resources: &ResourceSymbols<'d>) -> Self {
         let (mut asked, mut drawn) = (vec![], vec![]);
         let (mut seen_asked, mut seen_drawn) = (HashSet::new(), HashSet::new());
-        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+        walk_with_masks_once(art, &mut HashSet::new(), &mut |n| {
             if !resources.brushes.is_empty() {
                 let frame = match &n.kind {
                     NodeKind::Text(t) => t.type_path_paint.as_deref(),
@@ -612,7 +613,7 @@ impl Writer<'_> {
         // length of their own don't scale.
         let (mut scale, mut fixed) = (1.0, matches!(self.symbol_grids.get(symbol), Some(Err(true))) || self.shaped_symbols.sized.contains(symbol));
         let art = symbol_guides::definition_art(self.symbol_doc, sym);
-        vectorcraft_doc::swatches::walk_with_masks(&art, &mut |m| {
+        walk_with_masks_once(&art, &mut HashSet::new(), &mut |m| {
             fixed |= redrawn(m);
             if let NodeKind::SymbolInstance { symbol, xf } = &m.kind {
                 let xf = *xf * self.definition_xf(symbol).inverse();
@@ -885,7 +886,7 @@ impl Writer<'_> {
         let mut used = vec![];
         if let Some(sym) = doc.symbols.iter().find(|s| s.name == name) {
             let pattern = |p: &Paint| matches!(p, Paint::Pattern { .. });
-            vectorcraft_doc::swatches::walk_with_masks(&sym.art, &mut |m| {
+            walk_with_masks_once(&sym.art, &mut HashSet::new(), &mut |m| {
                 own |= vectorcraft_doc::pattern::uses_pattern(m, None);
                 match &m.kind {
                     NodeKind::Text(t) => {
@@ -1122,7 +1123,7 @@ impl Writer<'_> {
         self.rebound_symbol(name, rebound);
         // Objects the writing doesn't pass through one by one (clipping paths, a clipping group's
         // own path) count as well.
-        vectorcraft_doc::swatches::walk_with_masks(&sym.art, &mut |m| self.wrote_fixed |= redrawn(m));
+        walk_with_masks_once(&sym.art, &mut HashSet::new(), &mut |m| self.wrote_fixed |= redrawn(m));
         // Effects that change its shape have their own size in each instance.
         self.wrote_fixed |= self.unbaked_type.contains_key(name) || self.shaped_symbols.sized.contains(name);
         let (pattern, fixed, gradient_art, freeform) = (self.wrote_pattern, self.wrote_fixed || uncut, self.wrote_gradient_art, self.wrote_freeform);

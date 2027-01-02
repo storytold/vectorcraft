@@ -373,7 +373,7 @@ impl Writer<'_> {
         let outer = (std::mem::replace(&mut self.full_size, counted), std::mem::replace(&mut self.full_size_drawn, self.drawn));
         // Its strokes and effects are scaled here, and those of its unlinked opacity masks where the
         // masks are written ([`Self::mask_art_in_layer`]).
-        crate::ai_editing::unmark_design_copies(&mut art);
+        crate::ai_editing::unmark_design_copies(&mut art, &mut ChangedMasks::default());
         crate::import::scale_art(Arc::make_mut(&mut art), 1.0 / self.canvas_scale, true);
         self.node(&art);
         (self.full_size, self.full_size_drawn) = outer;

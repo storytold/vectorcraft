@@ -5,6 +5,9 @@
 //! written with the overprint. The paint of a symbol's art is in the symbol's definition, which other
 //! instances share: an instance in such art is written as its art.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 use vectorcraft_doc::{AppearanceItem, FillLayer, Node, NodeKind, PatternDef, StrokeLayer, tile_overprint};
 
@@ -72,7 +75,7 @@ impl Writer<'_> {
             let Some(symbol) = doc.symbols.iter().find(|s| s.name == name) else { return true };
             // The objects first: they bound the art whose anchors are counted.
             let Some(objects) = left.0.checked_sub(symbol_art_objects(&symbol.art)) else { return false };
-            let charged = anchors_held(&symbol.art).saturating_add(self.anchors_repeated(&symbol.art));
+            let charged = anchors_held(&symbol.art).saturating_add(self.anchors_repeated(&symbol.art, &mut HashMap::new()));
             let Some(anchors) = left.1.checked_sub(charged) else { return false };
             *left = (objects, anchors);
             self.take_symbol_art(&symbol.art, nest + 1, left)
@@ -82,8 +85,9 @@ impl Writer<'_> {
     /// The anchors that the paths and compound paths in `n`, those of its opacity masks included, are
     /// charged for beyond the once that [`anchors_held`] counts them: each fill and stroke written as an
     /// object of its own repeats its path. The tiles, brush art and outlines that a paint can be written
-    /// as aren't known before they are made ([`Self::marked_instance`]).
-    fn anchors_repeated(&self, n: &Node) -> usize {
+    /// as aren't known before they are made ([`Self::marked_instance`]). `masks`: the anchors of the art of
+    /// the masks looked at, by its address, which count for each object that has the mask.
+    fn anchors_repeated(&self, n: &Node, masks: &mut HashMap<*const Node, usize>) -> usize {
         let compound = matches!(n.kind, NodeKind::Compound { .. });
         let anchors = match &n.kind {
             NodeKind::Path { path, guide: false, .. } => anchor_count(&path.subpaths),
@@ -93,8 +97,12 @@ impl Writer<'_> {
         let own = if anchors == 0 { 0 } else { anchors.saturating_mul(self.paint_objects(n).saturating_sub(1)) };
         // A compound path paints its members, which have no paint of their own.
         let members = if compound { None } else { n.children() };
-        let mask = n.extras().mask.as_deref().map(|m| &*m.art);
-        members.into_iter().flatten().map(|c| &**c).chain(mask).fold(own, |sum, c| sum.saturating_add(self.anchors_repeated(c)))
+        let sum = members.into_iter().flatten().fold(own, |sum, c| sum.saturating_add(self.anchors_repeated(c, masks)));
+        let Some(mask) = n.extras().mask.as_deref() else { return sum };
+        let art = Arc::as_ptr(&mask.art);
+        let held = masks.get(&art).copied().unwrap_or_else(|| self.anchors_repeated(&mask.art, masks));
+        masks.insert(art, held);
+        sum.saturating_add(held)
     }
 
     /// The path objects that the fills and strokes of path or compound path `n` are written as: one for

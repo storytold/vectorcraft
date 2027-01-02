@@ -428,8 +428,9 @@ fn has_length(e: &Effect) -> bool {
 
 /// Note in `kept`, by id, whether baking keeps the shape of each object of `n`, the art of its opacity
 /// masks included: no effect of the object, or of one around it (`reshaped`), changes its geometry.
-/// Objects with one id keep theirs only when all of them do.
-fn note_kept_shapes(n: &Node, reshaped: bool, kept: &mut HashMap<NodeId, bool>) {
+/// Objects with one id keep theirs only when all of them do. `seen`: the art of the masks looked at, by its
+/// address, with the `reshaped` it was looked at with.
+fn note_kept_shapes(n: &Node, reshaped: bool, seen: &mut HashSet<(*const Node, bool)>, kept: &mut HashMap<NodeId, bool>) {
     let reshaped = reshaped
         || if members(n).is_some() {
             // What the container has itself, whatever its members hold.
@@ -442,16 +443,19 @@ fn note_kept_shapes(n: &Node, reshaped: bool, kept: &mut HashMap<NodeId, bool>) 
             vectorcraft_effects::needs_reshaping(n)
         };
     kept.entry(n.id).and_modify(|k| *k &= !reshaped).or_insert(!reshaped);
-    n.children().into_iter().flatten().for_each(|c| note_kept_shapes(c, reshaped, kept));
-    if let Some(m) = n.extras().mask.as_ref() {
-        note_kept_shapes(&m.art, reshaped, kept);
+    n.children().into_iter().flatten().for_each(|c| note_kept_shapes(c, reshaped, seen, kept));
+    if let Some(m) = n.extras().mask.as_ref()
+        && seen.insert((Arc::as_ptr(&m.art), reshaped))
+    {
+        note_kept_shapes(&m.art, reshaped, seen, kept);
     }
 }
 
 /// Whether placement cuts an object of `art` or of its linked masks that baking has reshaped: one that
 /// `kept` ([`note_kept_shapes`]) doesn't tell keeps its shape. Type that still has its geometry effects
-/// is baked after placement ([`Writer::placed_type`]).
-fn cut_by_guides(art: &Node, map: NineSliceMap, doc: &Document, kept: &HashMap<NodeId, bool>) -> bool {
+/// is baked after placement ([`Writer::placed_type`]). `seen`: the art of the masks looked at for the same
+/// placement, by its address.
+fn cut_by_guides(art: &Node, map: NineSliceMap, doc: &Document, kept: &HashMap<NodeId, bool>, seen: &mut HashSet<*const Node>) -> bool {
     if map.one_cell(art, doc).is_some() || (is_type(art) && vectorcraft_effects::needs_reshaping(art)) {
         return false;
     }
@@ -476,8 +480,8 @@ fn cut_by_guides(art: &Node, map: NineSliceMap, doc: &Document, kept: &HashMap<N
             &[]
         }
     };
-    children.iter().filter(|c| !c.is_ruler_guide()).any(|c| cut_by_guides(c, map, doc, kept))
-        || art.extras().mask.as_ref().is_some_and(|m| m.linked && cut_by_guides(&m.art, map, doc, kept))
+    children.iter().filter(|c| !c.is_ruler_guide()).any(|c| cut_by_guides(c, map, doc, kept, seen))
+        || (art.extras().mask.as_ref()).is_some_and(|m| m.linked && seen.insert(Arc::as_ptr(&m.art)) && cut_by_guides(&m.art, map, doc, kept, seen))
 }
 
 impl<'a> Writer<'a> {
@@ -600,8 +604,8 @@ impl<'a> Writer<'a> {
         let Some(map) = map else { return };
         let Some(source) = self.live.symbols.iter().find(|s| s.name == symbol) else { return };
         let mut kept = HashMap::new();
-        note_kept_shapes(&source.art, false, &mut kept);
-        if kept.values().any(|k| !k) && cut_by_guides(art, map, live, &kept) {
+        note_kept_shapes(&source.art, false, &mut HashSet::new(), &mut kept);
+        if kept.values().any(|k| !k) && cut_by_guides(art, map, live, &kept, &mut HashSet::new()) {
             self.warn(SYMBOL_SLICE_EFFECTS);
         }
     }
