@@ -366,6 +366,27 @@ mod tests {
     }
 
     #[test]
+    fn short_dock_scrolls_to_delete_original_curve() {
+        let room = egui::vec2(234.0, 160.0);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let mut panel = Panel::showing(app, |app, ui| crate::dock::panel_body(app, ui, ID));
+        panel.room(room);
+        panel.frame();
+        panel.frame();
+        assert!(!read_options(&panel.app()).delete_original);
+        assert!(panel.rect("Delete Original Curve").top() >= room.y, "Delete Original Curve starts below the short viewport");
+
+        panel.scroll_at(egui::pos2(room.x * 0.5, room.y * 0.5), -600.0);
+        panel.frame();
+        assert!(panel.rect("Delete Original Curve").bottom() <= room.y + 0.5, "scrolling brings Delete Original Curve into view");
+
+        panel.click("Delete Original Curve");
+        panel.frame();
+        assert!(read_options(&panel.app()).delete_original, "clicking Delete Original Curve after scrolling toggles it on");
+    }
+
+    #[test]
     fn live_preview_emits_overlays_by_default_while_panel_is_visible() {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
