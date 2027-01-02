@@ -2367,7 +2367,8 @@ nothing else is selected, because the paint commands leave it out. With other ob
 and stroke weight for new art, `paint.swap` and `color.contrast` pass over that art and use the other objects, also when
 a row of that art is the Appearance panel's active item. An object without paint, such as an empty group, counts as
 another object too: with only such objects beside the art, the proxies show the paint for new art and no "?". The same
-holds in the Gradient tool when only that art is selected.
+holds in the Gradient tool when only that art is selected. A Live Paint group without faces does not count for the fill,
+and one without edges does not count for the stroke.
 
 In the app's Color panel, RGB, HSB and Web Safe RGB values describe the active document's RGB space: its assigned
 profile when it has one, otherwise the working RGB space of Edit › Color Settings. The Color Picker's RGB values
