@@ -559,7 +559,7 @@ fn inline_styles(svg: &str, xml: &roxmltree::Document, marked: bool, edits: &mut
     if !marked && !super::text::needs_inline_styles(xml) {
         return Ok(());
     }
-    if xml.descendants().any(|n| n.is_element() && matches!(n.tag_name().name(), "text" | "flowRoot")) {
+    if xml.descendants().any(|n| n.is_element() && matches!(n.tag_name().name(), "text" | "flowRoot" | "foreignObject")) {
         let text_edits = Edits { list: edits.list.clone(), styles: edits.styles.clone(), ..Default::default() };
         found.text_source = Some(text_edits.apply(svg).into_owned());
     }

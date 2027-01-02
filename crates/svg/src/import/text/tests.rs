@@ -1,13 +1,58 @@
 use super::*;
 use vectorcraft_doc::Document;
 
+#[test]
+fn html_label_quota_does_not_expose_hidden_text() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject id="a" width="160" height="40">
+        <div xmlns="http://www.w3.org/1999/xhtml">A<span style="visibility:visible">B</span></div>
+        </foreignObject><use href="#a" visibility="hidden"/></svg>"##;
+    let xml = roxmltree::Document::parse(svg).unwrap();
+    let t = xml.root_element().first_element_child().unwrap();
+    let u = t.next_sibling_element().unwrap();
+    let cx = Ctx::new(&xml, 96.0);
+    let mut slots = TextSlots { texts: vec![cx.label(t).unwrap().0], ..Default::default() };
+    assert_eq!(slots.texts[0].obj.plain_text(), "AB");
+    let mut inst = Instances { work: Instances::most(), ..Default::default() };
+    let mut warnings = vec![];
+    assert_eq!(use_slot(&cx, &xml, &mut slots, &mut inst, 0, t, u, &mut warnings), None);
+    assert!(inst.omitted.contains(&0));
+    let mut available = Instances::default();
+    let i = use_slot(&cx, &xml, &mut slots, &mut available, 0, t, u, &mut warnings).unwrap();
+    assert_eq!(slots.texts[i].obj.plain_text(), "B");
+}
+
+#[test]
+fn html_label_svg_uses_the_host_width_before_resolving_percentages() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="120">
+        <defs><svg id="s" width="100" height="80"><foreignObject width="50%" height="100%">
+        <div xmlns="http://www.w3.org/1999/xhtml">A</div></foreignObject></svg></defs>
+        <use href="#s" width="200" height="80"/></svg>"##;
+    let xml = roxmltree::Document::parse(svg).unwrap();
+    let (_, slots) = prepare(svg, &xml, None, 96.0, &foreign_object::shown(&xml), &mut vec![]);
+    assert!(slots.texts.iter().any(|t| t.marker == Rect::new(0.0, 0.0, 100.0, 80.0)));
+}
+
+#[test]
+fn html_label_symbol_without_viewbox_uses_each_host_size() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="120">
+        <symbol id="s"><foreignObject width="100%" height="100%">
+        <div xmlns="http://www.w3.org/1999/xhtml">A</div></foreignObject></symbol>
+        <use href="#s" width="50" height="40"/><use href="#s" width="60%" height="50%"/></svg>"##;
+    let xml = roxmltree::Document::parse(svg).unwrap();
+    let (_, slots) = prepare(svg, &xml, None, 96.0, &foreign_object::shown(&xml), &mut vec![]);
+    let frames: Vec<_> = slots.texts.iter().map(|t| t.marker).collect();
+    for (w, h) in [(50.0, 40.0), (120.0, 60.0)] {
+        assert!(frames.contains(&Rect::new(0.0, 0.0, w, h)), "{frames:?}");
+    }
+}
+
 /// The texts [`prepare`] builds from `body` and how many times it read a `<textPath>`'s path.
 fn prepared(body: &str) -> (usize, u64, Vec<String>) {
     let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400">{body}</svg>"#);
     let xml = roxmltree::Document::parse(&svg).unwrap();
     let mut warnings = vec![];
     let before = TEXT_PATH_READS.get();
-    let (_, slots) = prepare(&svg, &xml, None, 96.0, &mut warnings);
+    let (_, slots) = prepare(&svg, &xml, None, 96.0, &[], &mut warnings);
     (slots.texts.len(), TEXT_PATH_READS.get() - before, warnings)
 }
 
@@ -212,7 +257,7 @@ fn copies_of_groups_with_text_stay_within_the_limits() {
         let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400">{body}</svg>"#);
         let xml = roxmltree::Document::parse(&svg).unwrap();
         let mut warnings = vec![];
-        let (src, slots) = prepare(&svg, &xml, None, 96.0, &mut warnings);
+        let (src, slots) = prepare(&svg, &xml, None, 96.0, &[], &mut warnings);
         (src.len() - svg.len(), slots.has_copies, warnings.iter().any(|w| w == copies::LIMIT))
     };
     let uses: String = (101..=140).map(|i| format!(r##"<use href="#g" font-size="{i}"/>"##)).collect();
@@ -241,7 +286,7 @@ fn uses_in_definitions_that_show_pass_their_properties_on() {
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400"><defs><g id="g"><text y="9">x</text></g></defs>{body}</svg>"##
         );
         let xml = roxmltree::Document::parse(&svg).unwrap();
-        prepare(&svg, &xml, None, 96.0, &mut vec![]).1.has_copies
+        prepare(&svg, &xml, None, 96.0, &[], &mut vec![]).1.has_copies
     };
     let shows = r##"<use href="#g" font-size="30"/>"##;
     let mask = format!(r#"<mask id="m">{shows}</mask>"#);
@@ -320,7 +365,7 @@ fn languages(body: &str) -> (Vec<Vec<Option<String>>>, u64) {
     let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400">{body}</svg>"#);
     let xml = roxmltree::Document::parse(&svg).unwrap();
     let before = LANGUAGE_READS.get();
-    let (_, slots) = prepare(&svg, &xml, None, 96.0, &mut vec![]);
+    let (_, slots) = prepare(&svg, &xml, None, 96.0, &[], &mut vec![]);
     let runs = slots.texts.iter().map(|t| t.obj.runs.iter().map(|r| r.style.language.clone()).collect()).collect();
     (runs, LANGUAGE_READS.get() - before)
 }
@@ -357,7 +402,7 @@ fn id_walks(body: &str) -> u64 {
     let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400">{body}</svg>"#);
     let xml = roxmltree::Document::parse(&svg).unwrap();
     let before = ID_WALKS.get();
-    prepare(&svg, &xml, None, 96.0, &mut vec![]);
+    prepare(&svg, &xml, None, 96.0, &[], &mut vec![]);
     ID_WALKS.get() - before
 }
 

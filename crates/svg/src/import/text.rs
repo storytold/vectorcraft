@@ -57,7 +57,7 @@ pub(super) use copies::{needs_inline_styles, uses_of_texts};
 use super::budget::first_ids;
 use super::convert::made_up;
 use super::css::{self, Styles, XNode};
-use super::foreign_object::usvg_reads;
+use super::foreign_object::{self, Placement, is_foreign, usvg_reads};
 use super::{DEFAULT_FONT_SIZE, Edits, PT_PER_IN, budget, circles, depth, href, links, vector_effect};
 use crate::chunks::{self, Past};
 use crate::xml_escape;
@@ -667,6 +667,8 @@ pub(super) struct PendingText {
     pub under: Option<(StrokeLayer, Option<usize>)>,
     /// The placeholder rectangle in the element's user space.
     marker: Rect,
+    /// Visible XHTML text that overrides inherited visibility.
+    force_visible: bool,
 }
 
 /// The texts [`prepare`] replaced, by placeholder index.
@@ -735,14 +737,15 @@ pub(super) fn prepare<'s>(
     xml: &roxmltree::Document,
     original_xml: Option<&roxmltree::Document>,
     dpi: f64,
+    foreign: &[Placement],
     warnings: &mut Vec<String>,
 ) -> (Cow<'s, str>, TextSlots) {
     let mut found = vec![];
-    let mut made = replaced(svg, xml, original_xml, dpi, true, &mut found);
+    let mut made = replaced(svg, xml, original_xml, dpi, foreign, true, &mut found);
     // The copies can take an SVG past the limits on what usvg makes of it: it opens without them.
     if made.1.has_copies && !is_within_limits(&made.0) {
         found = vec![copies::LIMIT.to_string()];
-        made = replaced(svg, xml, original_xml, dpi, false, &mut found);
+        made = replaced(svg, xml, original_xml, dpi, foreign, false, &mut found);
     }
     warnings.append(&mut found);
     made
@@ -777,6 +780,7 @@ fn replaced<'s>(
     xml: &roxmltree::Document,
     original_xml: Option<&roxmltree::Document>,
     dpi: f64,
+    foreign: &[Placement],
     copying: bool,
     warnings: &mut Vec<String>,
 ) -> (Cow<'s, str>, TextSlots) {
@@ -792,8 +796,16 @@ fn replaced<'s>(
     let mut copied = 0;
     // The slot of each text, by element, for the `<use>` elements below.
     let mut slot_of = HashMap::new();
+    let mut switches = HashMap::new();
     let mut inst = Instances::default();
+    let mut missing = foreign.iter().filter(|v| **v != Placement::Hidden).count();
+    let mut shown = foreign.iter();
     for (t, style_t) in xml.descendants().filter(is_text).zip(style_xml.descendants().filter(is_text)) {
+        let html = is_foreign(t);
+        let placement = if html { shown.next().copied().unwrap_or(Placement::Hidden) } else { Placement::Inline };
+        if html && (placement == Placement::Hidden || t.ancestors().skip(1).any(|a| a.is_element() && !usvg_reads(a))) {
+            continue;
+        }
         let label = text_label(t);
         // CSS Masking Module Level 1 §6.1 (https://www.w3.org/TR/css-masking-1/#ClipPathElement):
         // text is clip path content only as a child of the `<clipPath>`.
@@ -808,37 +820,77 @@ fn replaced<'s>(
         if cx.css.own(style_t, "display").as_deref() == Some("none") || r.start < copied {
             continue;
         }
-        let built = if flowed { cx.build_flow(style_t, &label, warnings) } else { cx.build(style_xml, style_t, &label, warnings) };
+        let built = if html {
+            let Some((text, simplified)) = cx.label(style_t) else { continue };
+            if text.label_overflows() {
+                // A reference can supply a smaller font or a larger viewport.
+                // Keep the template, but never emit it as a fitted source.
+                let visible = text.force_visible || !matches!(cx.prop(style_t, "visibility").as_deref(), Some("hidden" | "collapse"));
+                inst.templates.insert(slots.texts.len(), visible);
+            } else if simplified {
+                inst.simplified.insert(slots.texts.len());
+            }
+            missing -= 1;
+            Some((text, vec![]))
+        } else if flowed {
+            cx.build_flow(style_t, &label, warnings)
+        } else {
+            cx.build(style_xml, style_t, &label, warnings)
+        };
         let Some((text, paints)) = built else { continue };
         let mut out = String::new();
         let index = slots.texts.len();
-        if clip_child {
+        let inline = if let Placement::Switch(selection) = placement {
+            let selected = cx.selects_label(style_t, selection);
+            switches.insert(t.id(), (selection, selected));
+            selected
+        } else {
+            true
+        };
+        let template = inst.templates.get(&index);
+        if inline && template == Some(&true) && !t.ancestors().any(|a| a.has_tag_name("defs") || a.has_tag_name("symbol")) {
+            inst.omitted.insert(index);
+        }
+        let inline = inline && template.is_none();
+        if clip_child && template.is_none() {
             let id = format!("{}{index}-c", slots.prefix);
             let props = clip_props(&cx.css, Some(style_t), None);
             clip_placeholder(&mut out, q, &id, &own_transform(&cx.css, style_t), &props, t, text.marker);
             // A `<use>` elsewhere can still show the text by its id: the clip path leaves out this
             // group (a group isn't clip path content), but the `<use>` finds it.
             if t.attribute("id").is_some() {
-                placeholder(&mut out, q, &cx.css, t, style_t, &slots.prefix, index, text.marker, &paints, true);
+                placeholder(&mut out, q, &cx.css, t, style_t, &slots.prefix, index, &text, &paints, true);
             }
-        } else {
-            placeholder(&mut out, q, &cx.css, t, style_t, &slots.prefix, index, text.marker, &paints, true);
+        } else if inline {
+            placeholder(&mut out, q, &cx.css, t, style_t, &slots.prefix, index, &text, &paints, true);
         }
         copied = r.end;
-        edits.push((r, out));
+        if inline {
+            edits.push((r, out));
+        }
         slot_of.insert(t.id(), index);
         // Where a `<use>` passes on the same as is passed on here, this slot serves.
-        if let Some(around) = style_t.parent_element() {
-            inst.memo.insert((index, cx.environment(around)), None);
+        if template.is_none()
+            && let Some(around) = style_t.parent_element()
+        {
+            inst.memo.insert((index, cx.environment(around)), Some(index));
         }
         slots.texts.push(text);
         inst.paints.push(paints);
     }
+    if !slots.texts.is_empty() {
+        clip_uses(svg, xml, style_xml, &cx, &slot_of, &mut slots, &mut inst, &mut edits, warnings);
+        copies::text_uses(svg, xml, style_xml, &cx, copying, &slot_of, switches, &mut slots, &mut inst, &mut edits, warnings);
+    }
+    warnings.extend(foreign_object::warning(missing + inst.omitted.len()));
+    match inst.simplified.len() {
+        0 => {}
+        1 => warnings.push("1 HTML label (foreignObject) was imported with simplified HTML styling".into()),
+        n => warnings.push(format!("{n} HTML labels (foreignObject) were imported with simplified HTML styling")),
+    }
     if slots.texts.is_empty() {
         return (Cow::Borrowed(svg), slots);
     }
-    clip_uses(svg, xml, style_xml, &cx, &slot_of, &mut slots, &mut inst, &mut edits, warnings);
-    copies::text_uses(svg, xml, style_xml, &cx, copying, &slot_of, &mut slots, &mut inst, &mut edits, warnings);
     quote_for_entities(svg, &mut edits);
     (Cow::Owned(edited(svg, 0..svg.len(), edits)), slots)
 }
@@ -863,12 +915,13 @@ fn holds(outer: &Range<usize>, inner: &Range<usize>) -> bool {
     outer.start <= inner.start && inner.end <= outer.end
 }
 
-/// Is `n` a text the import reads: a `<text>` or `<flowRoot>` outside style sheets?
+/// A candidate for editable text, including XHTML labels that can be shown by a `<use>`.
 fn is_text(n: &XNode) -> bool {
-    n.is_element()
-        && matches!(n.tag_name().name(), "text" | "flowRoot")
-        && n.tag_name().namespace() == Some(SVG_NS)
-        && !n.ancestors().any(|a| a.has_tag_name("style"))
+    is_foreign(*n)
+        || n.is_element()
+            && matches!(n.tag_name().name(), "text" | "flowRoot")
+            && n.tag_name().namespace() == Some(SVG_NS)
+            && !n.ancestors().any(|a| a.has_tag_name("style"))
 }
 
 /// The part `within` of `svg` with `edits` made: what takes the place of each range, an empty range
@@ -954,7 +1007,10 @@ fn clip_uses(
             continue;
         }
         let style_t = style_ids.get(id).copied().filter(|s| s.tag_name() == t.tag_name());
-        let i = style_t.map_or(shared, |s| use_slot(cx, style_xml, slots, inst, shared, s, style_u, warnings));
+        let Some(i) = style_t.map_or(Some(shared), |s| use_slot(cx, style_xml, slots, inst, shared, s, style_u, warnings)) else {
+            edits.push((u.range(), String::new()));
+            continue;
+        };
         let Some(marker) = slots.texts.get(i).map(|text| text.marker) else { continue };
         let placed = use_placement(cx, u, style_u);
         let text_xf = match style_t {
@@ -996,10 +1052,17 @@ fn clip_uses(
 /// The slots made for texts as `<use>` elements show them ([`instance_slot`]).
 #[derive(Default)]
 struct Instances {
+    /// Count a simplified XHTML label only once, even through multiple uses.
+    simplified: HashSet<usize>,
+    /// Like the source warning, count a label with omitted copies only once.
+    omitted: HashSet<usize>,
+    /// Overflowing source slots and whether they are visible in their original styles.
+    /// Even a hidden template may fit and be visible in a differently styled use.
+    templates: HashMap<usize, bool>,
     /// The `url(#…)` paints of each slot, by index.
     paints: Vec<Vec<String>>,
     /// The slot made for each text's slot and what the text inherits ([`Ctx::environment`]);
-    /// `None` where the text's own slot serves.
+    /// `None` where reusing the text's own slot would show different content.
     memo: HashMap<(usize, usize), Option<usize>>,
     /// The nodes, text bytes and text path elements of the texts built so far, up to
     /// [`Instances::most`].
@@ -1070,17 +1133,17 @@ fn use_slot(
     style_t: XNode,
     style_u: XNode,
     warnings: &mut Vec<String>,
-) -> usize {
+) -> Option<usize> {
     // A `<use>` inside the text it shows would make the text inherit from itself.
     if cx.lineage(style_u).any(|a| a == style_t) {
-        return shared;
+        return Some(shared);
     }
     instance_slot(&cx.instance(style_t, style_u), style_xml, slots, inst, shared, style_t, warnings)
 }
 
 /// The slot of text `style_t` (slot `shared`) in the styles `shown` of what a `<use>` shows. When
 /// what it inherits there changes it, it gets a new slot; otherwise the result is `shared`. Copies
-/// of the text that inherit the same share one.
+/// of the text that inherit the same share one. None omits a copy that cannot safely use the source.
 fn instance_slot(
     shown: &Ctx,
     style_xml: &roxmltree::Document,
@@ -1089,11 +1152,11 @@ fn instance_slot(
     shared: usize,
     style_t: XNode,
     warnings: &mut Vec<String>,
-) -> usize {
-    let Some(around) = shown.parent(style_t) else { return shared };
+) -> Option<usize> {
+    let Some(around) = shown.parent(style_t) else { return Some(shared) };
     let key = (shared, shown.environment(around));
     if let Some(slot) = inst.memo.get(&key) {
-        return slot.unwrap_or(shared);
+        return *slot;
     }
     let label = text_label(style_t);
     let work = if inst.work < Instances::most() {
@@ -1106,20 +1169,53 @@ fn instance_slot(
         1
     };
     if !inst.takes(work, warnings) {
-        return shared;
+        if is_foreign(style_t) {
+            inst.omitted.insert(shared);
+            return None;
+        }
+        return Some(shared);
     }
     let mut found = vec![];
-    let built = if style_t.tag_name().name() == "flowRoot" {
+    let built = if is_foreign(style_t) {
+        // A visible descendant can override a hidden use. Falling back to the
+        // source when the copy overflows must preserve visible text and geometry.
+        let built = match shown.label(style_t) {
+            Some((text, _)) if text.label_overflows() => {
+                if inst.templates.contains_key(&shared)
+                    || slots.texts.get(shared).is_none_or(|s| s.marker != text.marker || s.obj.plain_text() != text.obj.plain_text())
+                {
+                    inst.omitted.insert(shared);
+                    inst.memo.insert(key, None);
+                    return None;
+                }
+                None
+            }
+            None if inst.templates.contains_key(&shared) => return None,
+            other => other,
+        };
+        if built.as_ref().map_or_else(
+            || {
+                slots.texts.get(shared).is_some_and(|t| t.force_visible)
+                    || !matches!(shown.prop(style_t, "visibility").as_deref(), Some("hidden" | "collapse"))
+            },
+            |(_, simplified)| *simplified,
+        ) {
+            inst.simplified.insert(shared);
+        }
+        built.map(|(text, _)| (text, vec![]))
+    } else if style_t.tag_name().name() == "flowRoot" {
         shown.build_flow(style_t, &label, &mut found)
     } else {
         shown.build(style_xml, style_t, &label, &mut found)
     };
     let differs = |(text, paints): &(PendingText, Vec<String>)| {
-        slots
-            .texts
-            .get(shared)
-            .is_none_or(|old| old.obj != text.obj || old.servers != text.servers || old.rest != text.rest || old.under != text.under)
-            || inst.paints.get(shared) != Some(paints)
+        slots.texts.get(shared).is_none_or(|old| {
+            old.force_visible != text.force_visible
+                || old.obj != text.obj
+                || old.servers != text.servers
+                || old.rest != text.rest
+                || old.under != text.under
+        }) || inst.paints.get(shared) != Some(paints)
     };
     let slot = built.filter(differs).map(|(text, paints)| {
         for w in found {
@@ -1131,8 +1227,9 @@ fn instance_slot(
         inst.paints.push(paints);
         slots.texts.len() - 1
     });
+    let slot = Some(slot.unwrap_or(shared));
     inst.memo.insert(key, slot);
-    slot.unwrap_or(shared)
+    slot
 }
 
 /// The transform `<use>` `u` places what it shows with: its own, then its `x`/`y` offset (in its
@@ -1290,7 +1387,7 @@ fn placeholder(
     style_t: XNode,
     prefix: &str,
     index: usize,
-    b: Rect,
+    text: &PendingText,
     paints: &[String],
     with_id: bool,
 ) {
@@ -1298,7 +1395,11 @@ fn placeholder(
     if let Some(id) = t.attribute("id").filter(|_| with_id) {
         let _ = write!(out, " id=\"{}\"", xml_escape(id));
     }
-    conditions(out, t);
+    // The browser conditions have already been checked for an XHTML label. Its native
+    // replacement no longer needs the XHTML extension.
+    if !super::foreign_object::is_foreign(t) {
+        conditions(out, t);
+    }
     // The text's own non-inherited properties, overriding any rule that matches the `<g>`. The
     // transform too: a `transform` declaration in a rule or `style` beats the attribute.
     let transform = own_transform(css, style_t);
@@ -1308,10 +1409,15 @@ fn placeholder(
     {
         let _ = write!(style, "{p}:{};", css.own(style_t, p).as_deref().unwrap_or(initial));
     }
-    if let Some(v) = css.own(style_t, "visibility") {
+    // Only explicit visibility inside the label overrides a hidden ancestor. Other
+    // placeholders must still inherit visibility from each use.
+    if text.force_visible {
+        style.push_str("visibility:visible;");
+    } else if let Some(v) = css.own(style_t, "visibility") {
         let _ = write!(style, "visibility:{v};");
     }
     let _ = write!(out, " style=\"{}display:inline\">", xml_escape(&style));
+    let b = text.marker;
     let d = format!("M{} {}H{}V{}H{}Z", b.x0, b.y0, b.x1, b.y1, b.x0);
     // The character style carries fill opacity. The paths only identify text or resolve paint servers.
     const REST: &str = "stroke:none;fill-opacity:1;opacity:1;display:inline;marker:none;clip-path:none;mask:none;filter:none";
@@ -1428,6 +1534,10 @@ fn measures_viewports(xml: &roxmltree::Document) -> bool {
     xml.descendants().any(|n| {
         if n.is_text() {
             return n.parent().is_some_and(|p| p.has_tag_name("style")) && n.text().is_some_and(sets_stroke);
+        }
+        // An XHTML label may take its percentage frame from a style sheet.
+        if is_foreign(n) {
+            return true;
         }
         let in_region = n.parent_element().is_some_and(|p| p.tag_name().name() == "flowRegion");
         let is_placed = in_region || matches!(n.tag_name().name(), "text" | "tspan" | "textPath" | "a" | "use");
@@ -1695,6 +1805,10 @@ impl Ctx {
     /// Element `n` and the elements it inherits from, nearest first.
     fn lineage<'a, 'i>(&self, n: XNode<'a, 'i>) -> impl Iterator<Item = XNode<'a, 'i>> {
         std::iter::successors(Some(n), |a| self.parent(*a))
+    }
+
+    fn selects_label(&self, label: XNode, selection: foreign_object::Selection) -> bool {
+        label.parent_element().is_some_and(|switch| selection.selects(|name| self.prop(switch, name)))
     }
 
     /// An inherited property: the nearest specified value other than `inherit`.
@@ -2372,7 +2486,7 @@ impl Ctx {
         }
         let marker = Rect::new(b.x0, b.y0, b.x1.max(b.x0 + 1.0), b.y1.max(b.y0 + 1.0));
         let name = t.attribute("id").unwrap_or("").to_string();
-        Some((PendingText { name, obj, servers, rest: vec![], paints: 0, non_scaling: false, under: None, marker }, Vec::new()))
+        Some((PendingText { name, obj, servers, rest: vec![], paints: 0, non_scaling: false, under: None, marker, force_visible: false }, Vec::new()))
     }
 
     /// Read one `<text>`: the pending text and its `url(#…)` paints.
@@ -2678,7 +2792,7 @@ impl Ctx {
         let marker = Rect::new(b.x0, b.y0, b.x1.max(b.x0 + 1.0), b.y1.max(b.y0 + 1.0));
         let name = t.attribute("id").unwrap_or("").to_string();
         let non_scaling = vector_effect::is_non_scaling(&self.css, t);
-        Some((PendingText { name, obj, servers, rest, paints: paints.len(), non_scaling, under, marker }, paints))
+        Some((PendingText { name, obj, servers, rest, paints: paints.len(), non_scaling, under, marker, force_visible: false }, paints))
     }
 }
 
@@ -3581,5 +3695,6 @@ fn assemble(cells: &[Cell], breaks: &[Break]) -> (Runs, Vec<usize>) {
 }
 
 mod copies;
+mod labels;
 #[cfg(test)]
 mod tests;

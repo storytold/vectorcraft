@@ -792,6 +792,9 @@ impl Files {
         let mut nothing = None;
         // A filter without an id applies to nothing.
         for filter in xml.descendants().filter(|n| n.has_tag_name((super::SVG_NS, "filter")) && n.has_attribute("id")) {
+            if filter.ancestors().any(super::foreign_object::is_foreign) {
+                continue;
+            }
             let links: Vec<FilterLink> = filter.children().filter_map(FilterLink::of).collect();
             let Some(found) = self.read_filter_files(svg, filter, &links, reading, &mut files) else { continue };
             let Ok(mut data) = self.data.lock() else { break };
@@ -975,6 +978,9 @@ impl Files {
         let mut sources: HashMap<String, Source> = HashMap::new();
         let nested = !reading.active.is_empty();
         for n in xml.descendants().filter(|n| n.is_element() && n.tag_name().name() == "image") {
+            if n.ancestors().any(super::foreign_object::is_foreign) {
+                continue;
+            }
             let Some(h) = file_href(n) else { continue };
             if !sources.contains_key(h) {
                 let (path, file) = target(h, folder);

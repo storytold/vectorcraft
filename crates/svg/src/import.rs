@@ -359,7 +359,7 @@ fn import_after(
     let (svg, found) = prepass(svg, &scan.markers, &xml, opts, before.read, intact, depth::MAX_ELEMENT_DEPTH - height)?;
     // In the XML as written: the prepass's edits show the undisplayed objects, and HTML may be painted
     // with a custom property.
-    let foreign = foreign_object::note(written.as_ref().unwrap_or(&xml)).or(before.foreign);
+    let foreign = foreign_object::shown(original);
     let rewritten = matches!(svg, Cow::Owned(_));
     // The prepass's edits are in the text: the XML is read again only when it made any.
     let xml = match &svg {
@@ -373,9 +373,11 @@ fn import_after(
     let units = RootUnits::of(xml.root_element(), sizing);
     let root_name = root_layer_name(xml.root_element());
     warnings.extend(found.warnings);
-    warnings.extend(foreign);
+    if foreign.iter().all(|v| *v == foreign_object::Placement::Hidden) {
+        warnings.extend(before.foreign);
+    }
     let text_xml = found.text_source.as_deref().map(parse).transpose()?;
-    let (src, slots) = text::prepare(svg, &xml, text_xml.as_ref(), units.dpi, &mut warnings);
+    let (src, slots) = text::prepare(svg, &xml, text_xml.as_ref(), units.dpi, &foreign, &mut warnings);
     let prepared = match &src {
         Cow::Borrowed(_) => None,
         Cow::Owned(prepared) => Some(parse(prepared)?),

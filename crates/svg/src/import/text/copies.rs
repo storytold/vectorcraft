@@ -87,6 +87,9 @@ fn has_sheets(xml: &roxmltree::Document) -> bool {
     xml.descendants().filter(is_sheet).any(|n| n.children().any(|c| c.is_text() && c.text().is_some_and(|t| !t.trim().is_empty())))
 }
 
+/// Which contexts select each switch label, and whether it is selected in the source.
+type Switches = HashMap<roxmltree::NodeId, (foreign_object::Selection, bool)>;
+
 /// Replace what each `<use>` outside clip paths shows of the texts, where it passes other
 /// properties on to them (see the module docs).
 #[allow(clippy::too_many_arguments)]
@@ -97,6 +100,7 @@ pub(super) fn text_uses(
     cx: &Ctx,
     copying: bool,
     slot_of: &HashMap<roxmltree::NodeId, usize>,
+    switches: Switches,
     slots: &mut TextSlots,
     inst: &mut Instances,
     edits: &mut Vec<(Range<usize>, String)>,
@@ -115,12 +119,14 @@ pub(super) fn text_uses(
         copying,
         has_sheets: has_sheets(xml),
         holders: holding(xml, &ids, |n| slot_of.contains_key(&n.id())),
+        checked: HashSet::new(),
         left_out: LeftOut::of(xml, &ids),
         ids,
         style_ids: first_ids(style_xml),
         styled,
         slot_of,
         reader: Reader {
+            switches,
             slot_of,
             css: if std::ptr::addr_eq(xml, style_xml) { cx.css.clone() } else { Rc::new(Styles::new(xml)) },
             displayed: RefCell::default(),
@@ -149,6 +155,7 @@ pub(super) fn text_uses(
     for u in shown {
         let Some(q) = qualifier(svg, u) else { continue };
         match uses.shown(cx, u) {
+            Some(Shown::Omitted) => uses.edits.push((u.range(), String::new())),
             Some(Shown::Text(i)) => {
                 if let Some(out) = uses.text_group(q, cx, u, i, u.attribute("id")) {
                     uses.edits.push((u.range(), out));
@@ -242,6 +249,7 @@ fn displayed<'a, 'i>(
 
 /// What of the XML usvg's text comes from is read and shows.
 struct Reader<'r> {
+    switches: Switches,
     slot_of: &'r HashMap<roxmltree::NodeId, usize>,
     /// The styles of the XML as usvg reads it.
     css: Rc<Styles>,
@@ -250,6 +258,10 @@ struct Reader<'r> {
 }
 
 impl Reader<'_> {
+    fn reference_only(&self, n: XNode) -> bool {
+        self.switches.get(&n.id()).is_some_and(|&(_, inline)| !inline)
+    }
+
     /// Is element `n` read: by usvg, or as a text with a slot (`slot_of`)?
     fn reads(&self, n: &XNode) -> bool {
         is_part(n) || self.slot_of.contains_key(&n.id())
@@ -260,27 +272,32 @@ impl Reader<'_> {
         *self.displayed.borrow_mut().entry(n.id()).or_insert_with(|| is_definition(n.tag_name().name()) || self.css.display_in_usvg(*n) != "none")
     }
 
+    // A converted label no longer requires the XHTML extension, just like its placeholder.
+    fn accepts(&self, n: XNode) -> bool {
+        usvg_reads(n) || is_foreign(n) && self.slot_of.contains_key(&n.id())
+    }
+
     /// Does element `n` show where something shows what it stands in, or links to it? Not one that isn't
     /// displayed or whose conditions don't hold, which usvg doesn't look at in a definition either.
     fn shows(&self, n: &XNode) -> bool {
-        self.reads(n) && (is_definition(n.tag_name().name()) || usvg_reads(*n)) && self.displays(n)
+        self.reads(n) && (is_definition(n.tag_name().name()) || self.accepts(*n)) && self.displays(n)
     }
 
     /// The children of `n` that stand in it, displayed or not: none in a shape, a text or a `<use>`, and
     /// in a `<switch>` only the first whose conditions hold.
-    fn standing<'a, 'i>(&self, n: XNode<'a, 'i>) -> impl Iterator<Item = XNode<'a, 'i>> {
+    fn standing<'a, 'i>(&self, n: XNode<'a, 'i>, selects: impl Fn(XNode<'a, 'i>) -> bool) -> impl Iterator<Item = XNode<'a, 'i>> {
         let name = svg_name(n);
         let holds = name.is_some_and(|name| name != "use" && !SHAPES.contains(&name));
         let is_switch = name == Some("switch");
         n.children()
-            .filter(move |c| holds && self.reads(c) && (!is_switch || usvg_reads(*c)))
+            .filter(move |c| holds && self.reads(c) && (!is_switch || selects(*c) && self.accepts(*c)))
             .take(if is_switch { 1 } else { usize::MAX })
-            .filter(|c| !is_definition(c.tag_name().name()) && usvg_reads(*c))
+            .filter(|c| !is_definition(c.tag_name().name()) && self.accepts(*c))
     }
 
     /// The children of `n` that show in it ([`Self::standing`]).
     fn children<'a, 'i>(&self, n: XNode<'a, 'i>) -> impl Iterator<Item = XNode<'a, 'i>> {
-        self.standing(n).filter(move |c| self.displays(c))
+        self.standing(n, |c| !self.reference_only(c)).filter(move |c| self.displays(c))
     }
 }
 
@@ -324,6 +341,8 @@ impl LeftOut {
 /// What a `<use>` shows in place of what it links to.
 #[derive(Clone, Copy, PartialEq)]
 enum Shown {
+    /// Reusing the source would expose text hidden in this instance.
+    Omitted,
     /// The text it links to, as the text of this slot.
     Text(usize),
     /// The copy with this number of the element it links to ([`Uses::copy_id`]).
@@ -331,6 +350,7 @@ enum Shown {
 }
 
 /// What stands for a part of an element in a copy of it.
+#[derive(PartialEq)]
 enum Part {
     /// The element with its own start tag, but for its id.
     Element,
@@ -371,6 +391,8 @@ struct Uses<'r, 'a, 'i, 'b, 'j> {
     has_sheets: bool,
     /// The elements that hold or show a text that has a slot.
     holders: HashSet<roxmltree::NodeId>,
+    /// Nodes already checked for missing labels in unchanged references.
+    checked: HashSet<roxmltree::NodeId>,
     left_out: LeftOut,
     ids: HashMap<&'a str, XNode<'a, 'i>>,
     style_ids: HashMap<&'b str, XNode<'b, 'j>>,
@@ -410,8 +432,10 @@ impl<'r, 'a, 'i, 'b, 'j> Uses<'r, 'a, 'i, 'b, 'j> {
         let target = link_target(u, &self.ids).filter(|t| self.reader.shows(t))?;
         let Some(&shared) = self.slot_of.get(&target.id()) else { return self.copy(cx, u, target).map(Shown::Copy) };
         let (style_u, style_t) = (*self.styled.get(&u.id())?, *self.styled.get(&target.id())?);
-        let i = use_slot(cx, self.style_xml, self.slots, self.inst, shared, style_t, style_u, self.warnings);
-        (i != shared).then_some(Shown::Text(i))
+        let Some(i) = use_slot(cx, self.style_xml, self.slots, self.inst, shared, style_t, style_u, self.warnings) else {
+            return Some(Shown::Omitted);
+        };
+        (i != shared || self.reader.reference_only(target)).then_some(Shown::Text(i))
     }
 
     /// Can `<use>` `u` show its text otherwise in the styles `cx` than where it stands, or place it
@@ -458,7 +482,7 @@ impl<'r, 'a, 'i, 'b, 'j> Uses<'r, 'a, 'i, 'b, 'j> {
     fn text(&self, q: &str, t: XNode<'a, 'i>, i: usize) -> Option<String> {
         let mut out = String::new();
         let (text, paints) = (self.slots.texts.get(i)?, self.inst.paints.get(i)?);
-        placeholder(&mut out, q, &self.cx.css, t, *self.styled.get(&t.id())?, &self.slots.prefix, i, text.marker, paints, false);
+        placeholder(&mut out, q, &self.cx.css, t, *self.styled.get(&t.id())?, &self.slots.prefix, i, text, paints, false);
         Some(out)
     }
 
@@ -492,6 +516,23 @@ impl<'r, 'a, 'i, 'b, 'j> Uses<'r, 'a, 'i, 'b, 'j> {
         let (shown, style_c) = self.as_shown(cx, u, c)?;
         let key = (c.id(), shown.environment(style_c));
         if self.cx.environment(style_c) == key.1 {
+            // No instance will be built to report an overflowing label. Walk only
+            // displayed children, including the selected branch of each switch.
+            if !self.inst.templates.is_empty() {
+                let mut todo = vec![c];
+                while let Some(n) = todo.pop() {
+                    if !self.checked.insert(n.id()) {
+                        continue;
+                    }
+                    if let Some(&slot) = self.slot_of.get(&n.id()) {
+                        if self.inst.templates.get(&slot) == Some(&true) {
+                            self.inst.omitted.insert(slot);
+                        }
+                    } else {
+                        todo.extend(self.reader.children(n));
+                    }
+                }
+            }
             return None;
         }
         // An entity holds it: each place that repeats it would show the same copy.
@@ -590,6 +631,7 @@ impl<'r, 'a, 'i, 'b, 'j> Uses<'r, 'a, 'i, 'b, 'j> {
             match part {
                 Part::Element => self.start_tag(n, id, &mut edits),
                 Part::Use => match self.shown(cx, n) {
+                    Some(Shown::Omitted) => edits.push((n.range(), String::new())),
                     None => self.start_tag(n, id, &mut edits),
                     Some(Shown::Copy(shown)) => {
                         self.start_tag(n, id, &mut edits);
@@ -607,8 +649,16 @@ impl<'r, 'a, 'i, 'b, 'j> Uses<'r, 'a, 'i, 'b, 'j> {
     }
 
     /// The elements in `n`, which itself stands as `held` says, each with how it does.
-    fn held(&self, n: XNode<'a, 'i>, held: Held) -> Vec<(XNode<'a, 'i>, Held)> {
-        let mut standing = self.reader.standing(n).peekable();
+    fn held(&self, cx: &Ctx, n: XNode<'a, 'i>, held: Held) -> Vec<(XNode<'a, 'i>, Held)> {
+        let mut standing = self
+            .reader
+            .standing(n, |c| {
+                self.reader
+                    .switches
+                    .get(&c.id())
+                    .is_none_or(|&(selection, _)| self.styled.get(&c.id()).is_some_and(|t| cx.selects_label(*t, selection)))
+            })
+            .peekable();
         let mut held_there = |c: &XNode| {
             if standing.next_if(|s| s.id() == c.id()).is_none() {
                 Held::LeftOut
@@ -627,6 +677,7 @@ impl<'r, 'a, 'i, 'b, 'j> Uses<'r, 'a, 'i, 'b, 'j> {
     fn parts(&mut self, cx: &Ctx, c: XNode<'a, 'i>, asking: bool) -> Option<Parts<'r, 'a, 'i>> {
         let range = c.range();
         let mut parts = vec![];
+        let mut differs = false;
         let mut todo = vec![(c, Held::Shown)];
         while let Some((n, held)) = todo.pop() {
             self.read = self.read.saturating_add(1);
@@ -650,9 +701,13 @@ impl<'r, 'a, 'i, 'b, 'j> Uses<'r, 'a, 'i, 'b, 'j> {
                 (Held::Shown, None) if is_use(&n) => Part::Use,
                 _ => Part::Element,
             };
+            // A switch can change branches without any change to the label's text.
+            if let Some(&(_, inline)) = self.reader.switches.get(&n.id()) {
+                differs |= inline == matches!(held, Held::LeftOut);
+            }
             if asking {
-                let differs = match part {
-                    Part::Text(shared) => self.instance(cx, n, shared)? != shared,
+                differs |= match part {
+                    Part::Text(shared) => self.instance(cx, n, shared)? != Part::Text(shared),
                     Part::Use => self.differs(cx, n),
                     Part::Element | Part::Nothing | Part::Undisplayed(_) => false,
                 };
@@ -662,7 +717,7 @@ impl<'r, 'a, 'i, 'b, 'j> Uses<'r, 'a, 'i, 'b, 'j> {
             }
             // What is in the others is replaced with them, or usvg doesn't read it.
             if matches!(part, Part::Element) && !is_use(&n) {
-                todo.extend(self.held(n, held).into_iter().rev());
+                todo.extend(self.held(cx, n, held).into_iter().rev());
             }
             parts.push((n, q.unwrap_or_default(), part));
         }
@@ -670,13 +725,12 @@ impl<'r, 'a, 'i, 'b, 'j> Uses<'r, 'a, 'i, 'b, 'j> {
             return None;
         }
         // Only now that all of it can be copied: building the texts takes from the work left for them.
-        let mut differs = false;
         for (n, _, part) in &mut parts {
             match part {
                 Part::Text(i) => {
                     let shared = *i;
-                    *i = self.instance(cx, *n, shared)?;
-                    differs |= *i != shared;
+                    *part = self.instance(cx, *n, shared)?;
+                    differs |= *part != Part::Text(shared);
                 }
                 Part::Use => differs |= self.differs(cx, *n),
                 Part::Element | Part::Nothing | Part::Undisplayed(_) => {}
@@ -686,9 +740,9 @@ impl<'r, 'a, 'i, 'b, 'j> Uses<'r, 'a, 'i, 'b, 'j> {
     }
 
     /// The slot of text `t`, whose own is `shared`, in the styles `cx` ([`instance_slot`]).
-    fn instance(&mut self, cx: &Ctx, t: XNode<'a, 'i>, shared: usize) -> Option<usize> {
+    fn instance(&mut self, cx: &Ctx, t: XNode<'a, 'i>, shared: usize) -> Option<Part> {
         let style_t = *self.styled.get(&t.id())?;
-        Some(instance_slot(cx, self.style_xml, self.slots, self.inst, shared, style_t, self.warnings))
+        Some(instance_slot(cx, self.style_xml, self.slots, self.inst, shared, style_t, self.warnings).map_or(Part::Nothing, Part::Text))
     }
 
     /// The edits that make the start tag of element `n` that of its copy: with the id `id` or none.
@@ -730,12 +784,13 @@ mod tests {
             copying: true,
             has_sheets: false,
             holders: HashSet::from([group.id()]),
+            checked: HashSet::new(),
             left_out: LeftOut::of(&xml, &ids),
             ids,
             style_ids: first_ids(&xml),
             styled: HashMap::from([(text.id(), text), (use_node.id(), use_node)]),
             slot_of: &slot_of,
-            reader: Reader { slot_of: &slot_of, css: cx.css.clone(), displayed: RefCell::default() },
+            reader: Reader { switches: HashMap::new(), slot_of: &slot_of, css: cx.css.clone(), displayed: RefCell::default() },
             slots: &mut slots,
             inst: &mut inst,
             edits: &mut edits,

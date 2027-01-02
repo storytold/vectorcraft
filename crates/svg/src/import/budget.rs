@@ -63,6 +63,7 @@ use std::ops::Bound;
 use usvg::roxmltree;
 
 use super::circles::Listed;
+use super::foreign_object::is_foreign;
 use super::{MAX_NODES, SVG_NS, XNode, css};
 use crate::{MAX_ELEMENT_DEPTH, SvgError, chunks};
 
@@ -623,16 +624,18 @@ impl<'a, 'i> Measure<'a, 'i> {
     }
 
     /// The elements usvg makes inside element `n` (its children, or what a `<use>` shows; a `<text>` is
-    /// measured as one), and the one element a `<use>` shows alone.
+    /// measured as one), and the one element a `<use>` shows alone. Native HTML labels
+    /// also cost text bytes per copy, even though usvg skips the original element.
     fn parts(&self, n: XNode<'a, 'i>) -> (Vec<XNode<'a, 'i>>, Option<XNode<'a, 'i>>) {
         match svg_name(n) {
             Some("text") => (vec![], None),
             Some("use") => match self.shows(n) {
                 Shows::All(link) => (vec![link], None),
                 Shows::Bare(link) => (vec![], Some(link)),
-                Shows::Nothing => (vec![], None),
+                Shows::Nothing => (self.target(n).filter(|t| is_foreign(*t)).into_iter().collect(), None),
             },
-            _ => (n.children().filter(is_part).collect(), None),
+            None => (vec![], None),
+            _ => (n.children().filter(|t| is_part(t) || is_foreign(*t)).collect(), None),
         }
     }
 
@@ -689,10 +692,20 @@ impl<'a, 'i> Measure<'a, 'i> {
     /// a copy of each run of text and of the text each `<tref>` shows.
     fn text(&mut self, t: XNode<'a, 'i>) -> Cost {
         let mut cost = self.own(t);
+        let html = is_foreign(t);
         for d in t.descendants().skip(1) {
             if d.is_text() {
                 let len = d.text().map_or(0, str::len) as u64;
                 cost = cost.add(Cost { elements: 1, bytes: COPY + len, ..Cost::default() });
+            } else if html && d.tag_name().namespace() == Some("http://www.w3.org/1999/xhtml") {
+                // Before CSS resolution, any supported wrapper can be a block.
+                // Bound both boundaries even when adjacent breaks later collapse.
+                let bytes = match d.tag_name().name() {
+                    "br" => 1,
+                    "div" | "p" | "span" => 2,
+                    _ => 0,
+                };
+                cost.bytes = cost.bytes.saturating_add(bytes);
             } else if svg_name(d).is_some() {
                 cost = cost.add(self.own(d));
                 if svg_name(d) == Some("tref") {
@@ -1301,7 +1314,7 @@ fn walk_costs<'a, 'i>(m: &mut Measure<'a, 'i>, xml: &'a roxmltree::Document<'i>,
                     *around = around.add(*cost);
                     continue;
                 }
-                if svg_name(n).is_none_or(|name| name == "style") {
+                if !(is_part(&n) || is_foreign(n)) {
                     continue;
                 }
                 if shows && !open.insert(n.id()) {
@@ -1320,6 +1333,7 @@ fn walk_costs<'a, 'i>(m: &mut Measure<'a, 'i>, xml: &'a roxmltree::Document<'i>,
             Step::Leave(n, bare) => {
                 let mut cost = Made::of(match svg_name(n) {
                     Some("text") => m.text(n),
+                    None if is_foreign(n) => m.text(n),
                     _ => m.own(n),
                 });
                 if let Some(link) = bare {
@@ -1730,6 +1744,35 @@ mod tests {
             let xml = roxmltree::Document::parse(&text).unwrap();
             let height = super::super::depth::height(&xml, usize::MAX).unwrap_or(0);
             assert!(measure(&xml, NO_LIMITS, height).is_ok(), "{height} {text}");
+        }
+    }
+
+    #[test]
+    fn html_label_copies_include_generated_breaks() {
+        let repeated = |body: &str| {
+            svg(&format!(
+                "<foreignObject id='a'><div xmlns='http://www.w3.org/1999/xhtml'>{body}</div></foreignObject>{}",
+                "<use href='#a'/>".repeat(10)
+            ))
+        };
+        let (_, base) = cost(&repeated("A<!---->B"));
+        for (split, breaks) in [("A<br/><br/>B", 2), ("<div>A</div><div>B</div>", 1)] {
+            assert!(cost(&repeated(split)).1 >= base + 11 * breaks, "{split}");
+        }
+    }
+
+    #[test]
+    fn html_label_copies_count_toward_the_import_byte_limit() {
+        let label = format!(
+            r#"<foreignObject id="label" width="100" height="40"><div xmlns="http://www.w3.org/1999/xhtml">{}</div></foreignObject>"#,
+            "a".repeat(32768)
+        );
+        for id in ["group", "label"] {
+            let uses = format!("<use href='#{id}'/>").repeat(2048);
+            let input = svg(&format!("<defs><g id='group'>{label}</g></defs>{uses}"));
+            let xml = roxmltree::Document::parse(&input).unwrap();
+            let result = check(&xml, Cost { bytes: MAX_COPIED_STYLES, ..NO_LIMITS }, MAX_ELEMENT_DEPTH);
+            assert!(matches!(result, Err(SvgError::StylesTooLarge(_))), "{id}");
         }
     }
 
