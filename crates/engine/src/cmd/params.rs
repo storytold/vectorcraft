@@ -636,11 +636,10 @@ pub(crate) fn check_edited_effect_params(id: &str, effect: &str, params: &Value,
     check_effect_ranges(id, effect, given, stored)
 }
 
-/// Each number that command `id` gives effect `effect` in `given` lies in the range the effect takes it from
-/// ([`vectorcraft_render::effects::taken_range`]). Mosaic Tiles and Patchwork take the sizes that scaling the object
-/// gave them too, by the `_scaled` among `given` or among the parameters `stored` of the effects the command edits. A
-/// number that one of those effects has already passes, and so does any number in a saved step that plays: the effect
-/// draws the nearer end of the range.
+/// Checks each number in `given` against the range for `effect` ([`vectorcraft_render::effects::taken_range`]).
+/// Mosaic Tiles and Patchwork use `_scaled` to extend the ranges for sizes that scale with the object.
+/// An edit uses the stored ranges only when `given` omits `_scaled`. A number equal to a stored value
+/// always passes. Saved steps skip range checks, and the effect draws with values clamped to its range.
 fn check_effect_ranges(id: &str, effect: &str, given: &serde_json::Map<String, Value>, stored: &[&Value]) -> Result<()> {
     if super::is_reading_saved_step() {
         return Ok(());
@@ -651,7 +650,8 @@ fn check_effect_ranges(id: &str, effect: &str, given: &serde_json::Map<String, V
         let Some(range) = vectorcraft_render::effects::taken_range(effect, key, &params) else { continue };
         let kept = |kept: &&Value| {
             kept.get(key).and_then(Value::as_f64) == Some(number)
-                || vectorcraft_render::effects::taken_range(effect, key, kept).is_some_and(|range| range.contains(&number))
+                || (!given.contains_key("_scaled")
+                    && vectorcraft_render::effects::taken_range(effect, key, kept).is_some_and(|range| range.contains(&number)))
         };
         if !range.contains(&number) && !stored.iter().any(kept) {
             return Err(bad(id, format!("`{key}` must be from {} to {}", range.start(), range.end())));
@@ -1302,7 +1302,8 @@ fn check_export_options(id: &str, params: &Value, plugins_change: bool) -> Resul
             keys.extend(super::fileio::EXPORT_PARAMS);
             keys.extend(FORMATS.iter().filter(|f| f.write).flat_map(|f| f.options).map(|o| o.name));
             if !plugins_change {
-                check_exporter_params(id, "", given, given.get("format").and_then(Value::as_str))?;
+                let format = given.get("format").and_then(Value::as_str).or_else(|| (id == "document.serialize").then_some("vectorcraft"));
+                check_exporter_params(id, "", given, format)?;
             }
             NO_FORMAT
         }
@@ -1578,8 +1579,10 @@ impl crate::Session {
     /// once the steps before it ran). A batch step that puts the selection back may also name the new art it restores.
     pub fn check_params(&self, id: &str, params: &Value) -> Result<()> {
         let documented = without_restored_new_art(id, params, self.restoring_selection)?;
-        // A plug-in that is still loading is installed before a command of a plug-in runs, which checks the params again.
-        check_params_in(id, documented.as_ref().unwrap_or(params), false, &mut self.plugins_loading())?;
+        // Commands that run during plug-in loading check against the installed plug-ins.
+        // Commands that wait check again after loading finishes, and batch steps are checked again as they run.
+        let mut plugins_change = self.plugins_loading() && (matches!(id, "command.batch" | "action.batch") || crate::waits_for_plugin_loads(id));
+        check_params_in(id, documented.as_ref().unwrap_or(params), false, &mut plugins_change)?;
         if let ("effect.setParams", Some(given)) = (id, params.get("params")) {
             let edited = super::effectcmd::set_params_edited(self, params);
             // Values that a new effect takes are right for every edited effect of its kind. Others are compared with

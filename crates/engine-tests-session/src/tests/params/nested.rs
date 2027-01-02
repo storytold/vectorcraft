@@ -120,13 +120,18 @@ fn a_stored_effect_number_outside_its_range_is_not_given_to_another_object() {
     assert_eq!(stored(&s.doc().unwrap().doc)["offset"].as_f64(), Some(5.0));
 }
 
-/// A tile size that scaling the object took past the range passes, and a larger one is refused.
+/// An edit can use a tile size within the scaled range while it keeps that range.
+/// An edit that supplies a size outside the applicable range is refused without changing the effect.
 #[test]
 fn a_scaled_tile_size_is_taken_up_to_the_size_it_reached() {
     let (mut s, _) = square();
     s.execute("effect.apply", &json!({"effect": "texture.mosaicTiles", "params": {"tileSize": 60}})).unwrap();
     s.execute("object.scale", &json!({"sx": 200, "sy": 200, "strokes": true})).unwrap();
     assert_eq!(stored(&s.doc().unwrap().doc)["tileSize"].as_f64(), Some(120.0));
+    let before = state(&s);
+    let e = s.execute("effect.setParams", &json!({"index": 0, "params": {"tileSize": 110, "_scaled": {}}})).unwrap_err().to_string();
+    assert!(e.contains("`tileSize` must be from"), "{e}");
+    assert_eq!(state(&s), before);
     s.execute("effect.setParams", &json!({"index": 0, "params": {"tileSize": 110}})).unwrap();
     let before = state(&s);
     let e = s.execute("effect.setParams", &json!({"index": 0, "params": {"tileSize": 121}})).unwrap_err().to_string();

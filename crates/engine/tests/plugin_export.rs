@@ -239,9 +239,9 @@ fn export_for_screens_takes_an_exporter_s_format_and_params() {
     s.execute("document.exportForScreens", &settings).unwrap();
 }
 
-/// A parameter that the exporter doesn't declare is refused with the nearest one it declares, in
-/// each command that exports and in each place that holds `params`, and nothing is written. A
-/// replayed step and a saved preset with such a parameter export without it.
+/// Export commands refuse undeclared plug-in parameters, suggest the nearest declared name, and write nothing.
+/// Serialization without a format uses the native format even when the path has a plug-in extension.
+/// Replayed steps and saved presets export without undeclared plug-in parameters.
 #[test]
 fn a_parameter_the_exporter_does_not_declare_is_refused() {
     let dir = tmp_dir("undeclared");
@@ -274,6 +274,7 @@ fn a_parameter_the_exporter_does_not_declare_is_refused() {
         assert!(matches!(e, EngineError::BadParams { .. }), "{cmd}: {e}");
         assert!(e.to_string().contains(&want), "{cmd}: {e}");
     }
+    s.execute("document.serialize", &json!({"path": file, "params": params})).unwrap();
     // A name that is near no parameter is answered with the parameters there are.
     for (format, why) in [(format, "`params` takes: density"), ("plugin.test.undeclared.none", "the plug-in takes no parameters")] {
         let e = s.execute("document.export", &json!({"format": format, "params": {"zzzzzzzz": 1}})).unwrap_err();
