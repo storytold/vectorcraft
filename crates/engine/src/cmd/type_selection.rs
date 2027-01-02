@@ -17,7 +17,7 @@ use crate::action_art::PICKED_ART;
 pub const TYPE_SELECTION: &str = "typeSelection";
 
 /// The param that names the text for a replay of the journal, `{id, start, end}` or `{ids}`. An action leaves it out
-/// ([`crate::command_sets::REPLAY_ONLY`]).
+/// ([`crate::command_sets::REPLAY_ONLY`]), except for text that an earlier step of the action made.
 pub(crate) const SELECTED_TEXT: &str = "selectedText";
 
 /// The param with the kerning, Auto or Optical, that a caret at the start of a line got as no space before the line.
@@ -95,6 +95,24 @@ pub(crate) fn takes_selection(p: &Value) -> bool {
     p.get(TYPE_SELECTION) == Some(&Value::Bool(true)) && !TARGET_KEYS.iter().any(|key| names_target(p, key))
 }
 
+/// Whether a reference of `params` ([`PICKED_ART`]) stands for type in their [`SELECTED_TEXT`], which an earlier step of
+/// the action made.
+pub(crate) fn picks_selected_text(params: &Value) -> bool {
+    params.get(PICKED_ART).and_then(Value::as_object).is_some_and(stand_for_selected_text)
+}
+
+/// Whether one of the references `picked` ([`PICKED_ART`]) stands for type in [`SELECTED_TEXT`].
+fn stand_for_selected_text(picked: &Map<String, Value>) -> bool {
+    let text = format!("/{SELECTED_TEXT}/");
+    picked.keys().any(|at| at.starts_with(&text))
+}
+
+/// Whether the references `picked` of a step of `command` stand for type that the step took as the Type tool's
+/// selection, so that its journal entry can have [`TYPE_SELECTION`].
+pub(crate) fn picked_as_selection(command: &str, picked: &Map<String, Value>) -> bool {
+    takes(command, TYPE_SELECTION) && stand_for_selected_text(picked)
+}
+
 /// Takes the text named by a recorded step's `params` out of them when it is what the Type tool had
 /// selected. Text that an earlier step of the action made ([`PICKED_ART`]) stays named: the action
 /// does not select its characters when it plays.
@@ -102,8 +120,8 @@ pub(crate) fn leave_out_target(params: &mut Value) {
     if params.get(TYPE_SELECTION) != Some(&Value::Bool(true)) {
         return;
     }
-    let made_by_a_step =
-        params.get(PICKED_ART).and_then(Value::as_object).is_some_and(|picked| picked.keys().any(|at| at == "/id" || at.starts_with("/ids/")));
+    let made_by_a_step = picks_selected_text(params)
+        || params.get(PICKED_ART).and_then(Value::as_object).is_some_and(|picked| picked.keys().any(|at| at == "/id" || at.starts_with("/ids/")));
     if let Some(fields) = params.as_object_mut() {
         if made_by_a_step {
             fields.remove(TYPE_SELECTION);
@@ -407,6 +425,25 @@ mod tests {
         leave_out_target(&mut made);
         assert_eq!((&made["id"], &made["start"], &made["end"]), (&json!(7), &json!(1), &json!(3)));
         assert_eq!(made.get(TYPE_SELECTION), None);
+        for (command, text, place) in
+            [(RANGE_STYLE, json!({"ids": [7, 8]}), "/selectedText/ids/0"), (CHANGE_CASE, json!({"id": 7, "start": 1, "end": 3}), "/selectedText/id")]
+        {
+            let mut selected = json!({"size": 20, "typeSelection": true, "selectedText": text});
+            crate::command_sets::strip_replay_only(command, &mut selected);
+            let mut made = selected.clone();
+            leave_out_target(&mut selected);
+            assert_eq!(selected, json!({"size": 20, "typeSelection": true}), "{command}");
+            made[PICKED_ART] = json!({(place): "0123456789abcdef:0/1"});
+            leave_out_target(&mut made);
+            assert_eq!((&made[SELECTED_TEXT], made.get(TYPE_SELECTION)), (&text, None), "{command}");
+            // The step of an action that is recorded again while it plays.
+            let played = made.clone();
+            crate::command_sets::strip_replay_only(command, &mut made);
+            assert_eq!(made, played, "{command}");
+            let mut unmarked = json!({"size": 20, "selectedText": text});
+            crate::command_sets::strip_replay_only(command, &mut unmarked);
+            assert_eq!(unmarked, json!({"size": 20}), "{command}");
+        }
         let mut named = json!({"id": 7, "start": 1, "end": 3});
         leave_out_target(&mut named);
         assert_eq!(named, json!({"id": 7, "start": 1, "end": 3}));

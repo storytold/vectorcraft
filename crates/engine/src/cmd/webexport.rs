@@ -753,6 +753,8 @@ pub struct WebRender {
     pub scale: f64,
     /// The art as measured for `region`, when it follows the art.
     art: Option<Rect>,
+    /// The slices of the document, when they were laid out with the image ([`render_with_slices`]).
+    slices: Option<Vec<SliceArea>>,
     /// The warning for measuring the image region with clipping paths open.
     region_warning: Option<&'static str>,
 }
@@ -768,7 +770,17 @@ pub fn render(doc: &Document, s: &WebSettings, rich_black: bool) -> std::result:
     let (art, region_warning) = super::rasterfx::with_opened_clip_warning(|| art_measured(&drawn, s));
     let (region, scale) = region_of(&doc, s, art)?;
     let img = draw_area(&mut vectorcraft_render::Renderer::for_pictures(), &drawn, s, rich_black, (region, scale));
-    Ok(WebRender { rgba: img.to_straight(), width: img.width, height: img.height, region, scale, art, region_warning })
+    Ok(WebRender { rgba: img.to_straight(), width: img.width, height: img.height, region, scale, art, slices: None, region_warning })
+}
+
+/// [`render`] for an image that [`image_files`] divides later: the slices of `doc` are laid out with the
+/// linked files as the image shows them, whatever becomes of those files. An export without slices
+/// ([`WebSettings::without_slices`]) has no layout.
+pub fn render_with_slices(doc: &Document, s: &WebSettings, rich_black: bool) -> std::result::Result<WebRender, String> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
+    let r = render(doc, s, rich_black)?;
+    Ok(WebRender { slices: (!s.without_slices()).then(|| laid_out_slices(doc, &r)), ..r })
 }
 
 /// Draw `doc`, which has no template sublayers, with `renderer` as [`render`] does, over a region at a scale ([`region`]).
@@ -1207,6 +1219,12 @@ fn slice_areas(doc: &Document, s: &WebSettings, r: &WebRender) -> Vec<SliceArea>
     if s.without_slices() {
         return vec![];
     }
+    r.slices.clone().unwrap_or_else(|| laid_out_slices(doc, r))
+}
+
+/// The slices of `doc` as web output cuts them, over the art as it was measured for the image `r` when
+/// the image follows it.
+fn laid_out_slices(doc: &Document, r: &WebRender) -> Vec<SliceArea> {
     match r.art {
         Some(art) => doc.without_edit_modes().slice_layout(|_| Some(art)),
         None => vectorcraft_render::encode::output_slice_layout(doc),
@@ -1477,6 +1495,7 @@ fn export_document(s: &mut Session, p: &Value) -> Result<Value> {
     super::fileio::will_write_beside(folders.iter().map(String::as_str));
     let uncut_before = uncut_strokes();
     let counts = art_counts();
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let (WebFiles { files, size: (width, height), drawn, shown, warnings: page_warnings }, mut warnings) =
         render_with_warnings(|| export_files(&st.doc, &selected, &settings, rich, (&name, &stem), when)).map_err(|e| bad(C, e))?;
@@ -1605,6 +1624,29 @@ fn written_art_warnings(
         warnings.extend(without_lobe_fallback(|| vectorcraft_render::without_rasterize_band_fallbacks(|| areas.iter().find_map(cut_in))));
     }
     warnings
+}
+
+/// The rendering includes a slice layout only when the export saves slices.
+#[cfg(test)]
+#[test]
+fn slices_are_laid_out_only_with_an_image_that_they_divide() {
+    use vectorcraft_doc::{Slice, SliceOptions};
+
+    let mut doc = Document::new(100.0, 100.0);
+    let id = doc.alloc_id();
+    doc.slices.push(Slice { id, rect: Rect::new(10.0, 10.0, 40.0, 40.0), options: SliceOptions::default() });
+
+    let all = WebSettings::default();
+    let none = WebSettings { slices: SliceScope::None, ..WebSettings::default() };
+    let background = WebSettings {
+        output: WebOutput::Html,
+        output_settings: OutputSettings { page_view: PageView::Background, ..OutputSettings::default() },
+        ..WebSettings::default()
+    };
+    let layout = |settings: &WebSettings| render_with_slices(&doc, settings, false).unwrap().slices;
+    assert!(layout(&all).is_some_and(|slices| slices.iter().any(|slice| slice.id == Some(id))));
+    assert!(layout(&none).is_none());
+    assert!(layout(&background).is_none());
 }
 
 /// A brush stroke cut at its limit is reported for the images that show it: not without an image, and not
@@ -1829,6 +1871,7 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
     let doc = &st.doc;
     let uncut_before = uncut_strokes();
     let counts = art_counts();
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let (r, mut warnings) = render_with_warnings(|| render(doc, settings, rich)).map_err(|e| bad(cmd, e))?;
     let look_up = count_images || slice.is_some();
@@ -2280,6 +2323,7 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = &st.doc;
     let uncut_before = uncut_strokes();
     let counts = art_counts();
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let (r, mut warnings) = render_with_warnings(|| render(doc, &settings, rich)).map_err(|e| bad(O, e))?;
     let (areas, slice_warning) = super::rasterfx::with_opened_clip_warning(|| slice_areas(doc, &settings, &r));

@@ -797,6 +797,31 @@ const DIALOGS: &[Dialog] = &[
             "Auto Unroll:",
         ],
     ),
+    dialog(
+        "ui.labelPrintDialog",
+        &[
+            "Printer:",
+            "Connection:",
+            "Address:",
+            "Serial Port:",
+            "Speed (bits per second):",
+            "Flow Control:",
+            "Language:",
+            "Resolution (dpi):",
+            "Darkness:",
+            "Width (mm):",
+            "Length (mm):",
+            "Labels:",
+            "Gap (mm):",
+            "Copies:",
+            "Print:",
+            "Artboard:",
+            "Size:",
+            "Rotation:",
+            "Dither:",
+            "Threshold:",
+        ],
+    ),
     titled(
         "document.rasterEffectsSettings",
         "Document Raster Effects Settings",
@@ -1474,7 +1499,10 @@ fn setting_shown(app: &VectorcraftApp, target: &str, label: &str) -> bool {
             | "Vector Quality:"
             | "Smoothing:"
             | "Auto Unroll:",
-        ) => !cfg!(target_arch = "wasm32"),
+        )
+        | ("ui.labelPrintDialog", "Printer:" | "Connection:" | "Address:" | "Serial Port:" | "Speed (bits per second):" | "Flow Control:") => {
+            !cfg!(target_arch = "wasm32")
+        }
         #[cfg(not(target_arch = "wasm32"))]
         ("ui.cutDialog", "Cutter:") => vectorcraft_cut::device::USB,
         #[cfg(target_arch = "wasm32")]

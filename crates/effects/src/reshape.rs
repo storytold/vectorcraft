@@ -10247,16 +10247,17 @@ fn apply_row_effects(doc: Option<&Document>, art: &mut Node) {
 /// paints a shape, for each copy that its own Transform effects make, and once the art of its opacity
 /// mask, which those effects leave alone.
 pub(crate) fn image_art_nodes(n: &Node) -> u64 {
-    let mut pieces = 1;
-    for e in geometry_effects(n) {
-        let bends = || crate::warp::bends(&e.id, &merged_params(&e.id, &e.params));
-        if e.id.strip_prefix("warp.").and_then(crate::warp::WarpStyle::from_id).is_some() && bends() {
-            pieces = vectorcraft_doc::live::mesh_warp_cost(WARP_IMAGE_CELLS) as u64;
-        }
-    }
+    let pieces = if warp_cuts(n) { vectorcraft_doc::live::mesh_warp_cost(WARP_IMAGE_CELLS) as u64 } else { 1 };
     let rows = n.appearance.items.iter().filter(|i| shapes_image(i)).count() as u64;
     let mask = n.extras().mask.as_deref().map_or(0, |m| m.art.count_with_masks()) as u64;
     own_transform_copies(n).saturating_mul(pieces + rows + 2).saturating_add(mask)
+}
+
+/// Whether a Warp effect of image `n` bends it, which cuts the image into pieces.
+fn warp_cuts(n: &Node) -> bool {
+    geometry_effects(n).iter().any(|e| {
+        e.id.strip_prefix("warp.").and_then(crate::warp::WarpStyle::from_id).is_some() && crate::warp::bends(&e.id, &merged_params(&e.id, &e.params))
+    })
 }
 
 /// How many times `n` is drawn after its own visible Transform effects, itself included, before the
@@ -10792,7 +10793,8 @@ pub fn run_effects_on_flat_art(doc: &Document, n: &Node, art: &mut Node, reserve
     }
 }
 
-/// Count the copies the flat pass adds, including packed subpaths when `path_members` is set.
+/// Count the copies and the pieces of warped images that the flat pass adds, including packed subpaths when
+/// `path_members` is set.
 fn flat_copy_growth(doc: Option<&Document>, n: &Node, clipping: bool, path_members: bool) -> u64 {
     if crate::live::makes_solid(n) {
         return 0;
@@ -10802,7 +10804,7 @@ fn flat_copy_growth(doc: Option<&Document>, n: &Node, clipping: bool, path_membe
             flat_members(n, clipping).fold(0u64, |sum, (_, c, clipping)| sum.saturating_add(flat_copy_growth(doc, c, clipping, path_members)))
         }
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => flat_row_copy_growth(n, path_members),
-        NodeKind::Image(_) if doc.is_some() && !clipping && own_transform_copies(n) > 1 => {
+        NodeKind::Image(_) if doc.is_some() && !clipping && (own_transform_copies(n) > 1 || warp_cuts(n)) => {
             return image_art_nodes(n).saturating_sub(n.count_with_masks() as u64);
         }
         _ => return 0,
@@ -18284,6 +18286,35 @@ mod inline_member_tests {
             assert!(live_effects_as_drawn(Some(&doc), &mut repeat, &outline_text, &SymbolNodes::default(), &frame, true), "{what}");
             assert!(INLINES_DROPPED.replace(false), "{what}: the Warp cannot bend the mask");
             assert_eq!(crate::group::PlacedTotal::placed().0 - before, images / 2 * made, "{what}");
+        }
+    }
+
+    /// The pieces that a Warp cuts an image into count before the flat art is made, without Transform copies
+    /// too. An image that no Warp bends, and one that only clips, adds nothing.
+    #[test]
+    fn the_pieces_of_a_warped_image_count_before_flat_art_is_made() {
+        let doc = Document::new(100.0, 100.0);
+        let pixels =
+            ImageObject { key: "k".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let image = |effects: Vec<(&str, serde_json::Value)>| {
+            let mut n = Node::new(NodeId(1), NodeKind::Image(Box::new(pixels.clone())));
+            n.appearance.effects = effects.into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+            n
+        };
+        let arc = |bend: i32| ("warp.arc", serde_json::json!({"bend": bend, "version": 1}));
+        let copies = ("distort.transform", serde_json::json!({"moveH": 5, "copies": 1}));
+        // 200 pieces of three objects and the frame, in place of the image.
+        for (what, effects, added) in [
+            ("no effect", vec![], 0),
+            ("no bend", vec![arc(0)], 0),
+            ("a bend", vec![arc(50)], 601),
+            ("a bend and a copy", vec![arc(50), copies], 2 * 602 - 1),
+        ] {
+            let image = image(effects);
+            assert_eq!(flat_copy_growth(Some(&doc), &image, false, false), added, "{what}");
+            assert_eq!(flat_copy_growth(Some(&doc), &image, true, false), 0, "{what}: a clipping image");
+            let group = Node::group(NodeId(2), vec![Arc::new(image)]);
+            assert_eq!(flat_copy_growth(Some(&doc), &group, false, true), added, "{what}: in a group");
         }
     }
 

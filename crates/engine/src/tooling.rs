@@ -379,6 +379,8 @@ impl UiRequest {
 pub(crate) enum HeldInput {
     Pointer(PointerEvent),
     Key(ToolKey, Mods),
+    /// The button is up although the release of the held press did not come. The tool is not told.
+    ButtonUp,
 }
 
 /// Where the pointer went with the button up after the input held for an edit
@@ -1453,7 +1455,8 @@ impl Session {
     /// Feed a pointer event to the active tool. Returns requests for the UI. While the tool computes
     /// an edit on another thread, a press and what follows it are held and made once the edit is
     /// applied, in order ([`Session::tool_poll`]); moves of the pointer with no button held go to
-    /// the tool at once.
+    /// the tool at once. A move after a held press whose release did not come also holds that the
+    /// button is up, for the hover once the press is made.
     pub fn pointer(&mut self, ev: &PointerEvent, view: ViewInfo) -> Result<Vec<UiRequest>> {
         if self.script_running() {
             return if ev.kind == PointerKind::Move { Ok(vec![]) } else { Err(EngineError::Busy) };
@@ -1467,6 +1470,10 @@ impl Session {
             return Ok(vec![]);
         }
         if ev.kind == PointerKind::Move {
+            // A move has no button down, so the queued press ends here although its release never came.
+            if self.queued_pointer_held() {
+                self.held_input.push_back((n, HeldInput::ButtonUp, view));
+            }
             self.held_hover = (!self.held_input.is_empty()).then_some(HeldHover { moved: Some((*ev, view)), next: self.input_count });
         }
         let r = self.pointer_now(ev, view);
@@ -1649,6 +1656,10 @@ impl Session {
                     r
                 }),
                 HeldInput::Key(key, mods) => self.tool_key_now(key, mods, view),
+                HeldInput::ButtonUp => {
+                    self.pointer_held = false;
+                    Ok(vec![])
+                }
             };
             self.note_edit_start(n);
             if self.held_hover.is_some_and(|hover| hover.moved.is_none()) && !self.pointer_held {
@@ -1781,7 +1792,7 @@ impl Session {
         let keep: Vec<bool> = (self.held_input.iter().enumerate())
             .map(|(j, (_, input, _))| match input {
                 _ if j < from => true,
-                HeldInput::Pointer(_) => false,
+                HeldInput::Pointer(_) | HeldInput::ButtonUp => false,
                 HeldInput::Key(key, _) => !held || self.plane_key(*key).is_some(),
             })
             .collect();
@@ -2337,12 +2348,23 @@ impl Session {
         r
     }
 
-    /// Reports whether the last queued press or release is a press.
+    /// Reports whether the queued input leaves the button down. A release ends a press, and a move ends it until a
+    /// drag goes on with it.
     fn queued_pointer_held(&self) -> bool {
-        self.held_input.iter().rev().find_map(|(_, input, _)| match input {
-            HeldInput::Pointer(ev) if matches!(ev.kind, PointerKind::Down | PointerKind::Up) => Some(ev.kind),
-            _ => None,
-        }) == Some(PointerKind::Down)
+        let (mut pressed, mut held) = (false, false);
+        for (_, input, _) in &self.held_input {
+            match input {
+                HeldInput::Pointer(ev) => match ev.kind {
+                    PointerKind::Down => (pressed, held) = (true, true),
+                    PointerKind::Drag => held = pressed,
+                    PointerKind::Up => (pressed, held) = (false, false),
+                    _ => {}
+                },
+                HeldInput::ButtonUp => held = false,
+                HeldInput::Key(..) => {}
+            }
+        }
+        held
     }
 
     /// Drops the edit the active tool, or the tool Cmd lent the selection tool's drag away from,

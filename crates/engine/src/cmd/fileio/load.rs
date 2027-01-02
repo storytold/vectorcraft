@@ -5155,7 +5155,7 @@ fn folder_has_file(folder: &std::path::Path, id: (u64, u64)) -> Option<bool> {
     let mut folders = vec![folder.to_path_buf()];
     let mut seen = 0_usize;
     let mut whole = true;
-    let readable = |path: &std::path::Path| path.to_str().is_some_and(|path| crate::file_access::check_read(path).is_ok());
+    let readable = |path: &std::path::Path| crate::file_access::check_read(path).is_ok();
     while let Some(folder) = folders.pop() {
         let Some(entries) = readable(&folder).then(|| std::fs::read_dir(&folder).ok()).flatten() else {
             whole = false;

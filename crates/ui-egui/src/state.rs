@@ -1330,6 +1330,11 @@ pub struct UiState {
     /// `machine`, the layout fields, and `presets`, each machine's tool settings by machine id.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub cut: Value,
+    /// What Print Label keeps (null: never used): `last`, the fields of its last Done, Dry Run or Print Label, and
+    /// `printers`, the printers sent to, the one used last first, each with its `id` and the fields of its connection,
+    /// language and label.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub label_print: Value,
     /// The Recolor Artwork Preserve checkboxes confirmed last (`preserveWhite`, `preserveBlack`,
     /// `preserveGrays`; null: never used): its dialog opens with them (#2960).
     #[serde(default, skip_serializing_if = "Value::is_null")]
@@ -2114,6 +2119,7 @@ impl Default for UiState {
             eps_options: Value::Null,
             hpgl_options: Value::Null,
             cut: Value::Null,
+            label_print: Value::Null,
             recolor_preserve: Value::Null,
             rearrange_artboards_spacing: Value::Null,
             dxf_import: Value::Null,

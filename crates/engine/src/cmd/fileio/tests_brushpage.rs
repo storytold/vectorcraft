@@ -372,24 +372,84 @@ fn assets_measured_together_are_measured_as_they_are_alone() {
     assert_eq!(crate::cmd::place::document::OUTPUT_LOADS.take(), [key], "a crop counts the hidden objects in the art");
 }
 
+/// A document with the file of [`placed_nib_session`] that was opened while the file was not there, so
+/// nothing has been read of it, with its objects selected.
+struct UnreadNib {
+    s: Session,
+    /// Where the document looks for the file.
+    path: std::path::PathBuf,
+    /// What the file holds.
+    bytes: Vec<u8>,
+    /// The folder of the file and of the document.
+    dir: vectorcraft_testkit::TempDir,
+}
+
+impl UnreadNib {
+    /// Opens the document, with what `add` adds to it, in the folder `name`. The file is not put back yet.
+    fn open(name: &str, add: impl FnOnce(&mut Session)) -> Self {
+        let (mut s, _, dir) = placed_nib_session(name);
+        add(&mut s);
+        let (path, parent) = (dir.join("nib.vectorcraft"), dir.join("parent.vectorcraft"));
+        s.execute("document.save", &json!({"path": parent.to_string_lossy()})).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"path": parent.to_string_lossy()})).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        let previews: Vec<bool> = s.doc().unwrap().doc.images.values().map(|blob| blob.is_proxy()).collect();
+        assert_eq!(previews, [true], "the document has only the preview");
+        let nib = Self { s, path, bytes, dir };
+        nib.forget();
+        nib
+    }
+
+    /// Lets go of the art that was read of the file, by preparing the document with previews only.
+    fn forget(&self) {
+        let doc = &self.s.doc().unwrap().doc;
+        drop(vectorcraft_doc::placed_document::with_previews(|| doc.with_placed_art().into_owned()));
+    }
+
+    fn put_back(&self) {
+        std::fs::write(&self.path, &self.bytes).unwrap();
+    }
+
+    /// Removes the file, and lets go of the art that was read of it.
+    fn remove(&self) {
+        std::fs::remove_file(&self.path).unwrap();
+        self.forget();
+    }
+}
+
 /// One export looks for a missing placed file once at each path, however many files it writes and also
 /// when it measures the art first. The next export looks for it again.
 #[test]
 fn the_files_of_one_export_look_for_a_missing_placed_file_once() {
+    assert_one_export_looks_once("missing-placed-nib", false);
+}
+
+/// One export reads a placed file once, however many files it writes and also when it measures the art
+/// first. The next export reads it again.
+#[test]
+fn the_files_of_one_export_read_a_placed_file_once() {
+    assert_one_export_looks_once("read-placed-nib", true);
+}
+
+/// Checks that each of two runs of every export looks for a placed file, and once at each path. The file is
+/// `there`, or missing.
+fn assert_one_export_looks_once(name: &str, there: bool) {
     use crate::cmd::place::document::LINKED_TRIES;
 
-    let (mut s, _, dir) = placed_nib_session("missing-placed-nib");
-    // The placed file is on the cut layer, which both files of a paired export hold.
-    let line = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 40})).unwrap()["id"].clone();
-    s.execute("addon.packaging.setRole", &json!({"ids": [line], "role": "cut"})).unwrap();
-    s.execute("layer.new", &json!({"name": "Artwork", "top": true})).unwrap();
-    s.execute("shape.rectangle", &json!({"x": 120, "y": 20, "width": 60, "height": 40})).unwrap();
-    let parent = dir.join("parent.vectorcraft");
-    s.execute("document.save", &json!({"path": parent.to_string_lossy()})).unwrap();
-    std::fs::remove_file(dir.join("nib.vectorcraft")).unwrap();
-    let mut s = Session::new();
-    s.execute("document.open", &json!({"path": parent.to_string_lossy()})).unwrap();
-    s.execute("select.all", &json!({})).unwrap();
+    let nib = UnreadNib::open(name, |s| {
+        // The placed file is on the cut layer, which both files of a paired export hold.
+        let line = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 40})).unwrap()["id"].clone();
+        s.execute("addon.packaging.setRole", &json!({"ids": [line], "role": "cut"})).unwrap();
+        s.execute("layer.new", &json!({"name": "Artwork", "top": true})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 120, "y": 20, "width": 60, "height": 40})).unwrap();
+    });
+    if there {
+        nib.put_back();
+    }
+    let UnreadNib { mut s, dir, .. } = nib;
     let cut = s.doc().unwrap().doc.layers.iter().find(|l| l.name.as_deref() != Some("Artwork")).unwrap().id.0;
     for export in ["first", "second"] {
         for (command, params) in [
@@ -397,6 +457,8 @@ fn the_files_of_one_export_look_for_a_missing_placed_file_once() {
             ("document.exportPdf", json!({"useArtboards": false})),
             ("document.exportSelection", json!({"format": "pdf"})),
             ("document.serialize", json!({"format": "vectorcraft", "includeLinked": true})),
+            ("labelPrint.preview", json!({"selection": true})),
+            ("labelPrint.dryRun", json!({"selection": true})),
             ("cut.exportPdfs", json!({"folder": dir.to_string_lossy(), "name": export, "cut": cut, "marks": null})),
         ] {
             LINKED_TRIES.take();
@@ -409,6 +471,47 @@ fn the_files_of_one_export_look_for_a_missing_placed_file_once() {
             assert_eq!(all, tried.len(), "{export} {command}: {tried:?}");
         }
     }
+}
+
+/// A prepared export writes a placed file as it was read to measure the art, also once the file has been
+/// removed: the page has the size of the file's brush art and shows it.
+#[test]
+fn a_prepared_export_draws_the_placed_file_it_was_measured_with() {
+    let mut nib = UnreadNib::open("prepared-placed-nib", |_| ());
+    let params = json!({"fullDocument": true, "formats": [{"format": "png"}, {"format": "svg"}]});
+    let files = |nib: &mut UnreadNib| nib.s.execute("document.exportForScreens", &params).unwrap()["files"].clone();
+    let with_preview = files(&mut nib);
+
+    nib.put_back();
+    let prepared = nib.s.prepare_screen_export("document.exportForScreens", &params).unwrap();
+    nib.remove();
+    let written = prepared.write(&mut |path, _| panic!("{path} is written without a folder")).unwrap();
+    let (w, h) = png_size(&b64(&written["files"][0]));
+    assert!((w - PLACED_NIB.width()).abs() <= 1.0 && (h - PLACED_NIB.height()).abs() <= 1.0, "{w} × {h}");
+
+    nib.put_back();
+    let with_file = files(&mut nib);
+    assert_eq!(written["files"], with_file);
+    assert_ne!(with_preview[0], with_file[0], "the preview alone gives another picture");
+}
+
+/// A prepared selection in the app's own format holds a linked file as it was read to measure the
+/// selection, also once the file has been removed.
+#[test]
+fn a_prepared_selection_holds_the_placed_file_it_was_measured_with() {
+    let mut nib = UnreadNib::open("selected-placed-nib", |_| ());
+    nib.put_back();
+    let (_, waiting) = nib.s.prepare_native_selection(&json!({"format": "vectorcraft", "includeLinked": true})).unwrap();
+    nib.remove();
+    let mut file = Vec::new();
+    let mut stream = |_: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
+        file.clear();
+        fill(&mut file).map_err(|e| crate::EngineError::Other(e.to_string()))
+    };
+    waiting.unwrap().write_with("selection.vectorcraft", &mut stream, &|| Ok(())).unwrap();
+    let saved = vectorcraft_format::load(&file).unwrap();
+    let held: Vec<bool> = saved.images.values().map(|blob| *blob.bytes == nib.bytes).collect();
+    assert_eq!(held, [true]);
 }
 
 /// The file of an object whose link is broken is not taken from another object's link to the same

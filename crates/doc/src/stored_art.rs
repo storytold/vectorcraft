@@ -927,14 +927,8 @@ impl Document {
         }
     }
 
-    /// Is the art at `root` a symbol variant's ([`Document::variant_base`])? It is worked out from
-    /// its base symbol's art, so its objects are drawn but never listed or changed by their ids.
-    pub fn is_variant_art(&self, root: StoredRoot) -> bool {
-        matches!(root, StoredRoot::Symbol(i) if self.symbols.get(i).is_some_and(|s| self.variant_base(&s.name).is_some()))
-    }
-
     /// Where object `id` is stored: the root, and the steps from it. The art of symbol variants is
-    /// passed over ([`Self::is_variant_art`]).
+    /// passed over ([`VariantLookup::is_variant_art`]).
     fn stored_path(&self, id: NodeId) -> Option<(StoredPlace, Vec<Step>)> {
         if let Some(path) = self.index_path(id) {
             let (first, rest) = path.split_first()?;
@@ -976,7 +970,7 @@ impl Document {
 
     /// Stored object `id` (see [`Self::visit_stored`]) with its place: one in the layer tree as
     /// [`Self::node`] finds it, else the first in visiting order. The objects of a symbol variant's art
-    /// are not found ([`Self::is_variant_art`]).
+    /// are not found ([`VariantLookup::is_variant_art`]).
     pub fn stored_node(&self, id: NodeId) -> Option<(&Arc<Node>, StoredPlace)> {
         let (place, steps) = self.stored_path(id)?;
         let root = self.stored_roots().find(|(_, r)| *r == place.root)?.0;
@@ -1430,10 +1424,12 @@ mod tests {
         let mut seen = vec![];
         d.visit_stored(|n, _| seen.push(n.id.0));
         assert_eq!(seen, [d.layers[0].id.0, 10, 11, 12, 15, 16, 17, 13, 14]);
-        assert_eq!([0, 1].map(|i| d.is_variant_art(StoredRoot::Symbol(i))), [false, true]);
+        let variants = VariantLookup::default();
+        assert_eq!([0, 1, 2].map(|i| variants.is_variant_art(&d, StoredRoot::Symbol(i))), [false, true, false]);
         assert_eq!([12, 15, 16, 17].map(|id| d.stored_node(NodeId(id)).is_some()), [true, true, false, false]);
         assert!(d.stored_node_mut(NodeId(16)).is_none());
-        assert_eq!([12, 16, 17].map(|id| d.variant_source(NodeId(id))), [None, Some(NodeId(12)), Some(NodeId(15))]);
+        let ids = HashSet::from([16, 17].map(NodeId));
+        assert_eq!(d.variant_sources(&ids), HashMap::from([(NodeId(16), NodeId(12)), (NodeId(17), NodeId(15))]));
     }
 
     /// A clip group's marked object is its clipping path wherever it lies in the group, and the object

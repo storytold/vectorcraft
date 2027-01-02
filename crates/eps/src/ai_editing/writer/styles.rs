@@ -4942,7 +4942,7 @@ impl Writer<'_> {
         })
         .unwrap_or_else(|| art.clone());
         if !types.by_place.is_empty()
-            && let Some(live) = self.live.symbols.iter().find(|s| s.name == symbol)
+            && let Some(live) = self.live_lookup.symbol(self.live, symbol)
         {
             let all = with_live_type(&live.art, &unbaked, &mut vec![], &mut |place, _, n| {
                 let before = types.by_place.get(place)?;

@@ -474,11 +474,11 @@ impl Disk {
     /// writes, and one whose text was read from outside the read roots gives no more of it. Text that only the script
     /// wrote (`w`) it can still read.
     pub fn hold_to_roots(&mut self) {
-        let writable = |real: &Path| crate::file_access::check_write_unrecorded(&shown(real)).is_ok();
+        let writable = |real: &Path| crate::file_access::check_write_unrecorded(&crate::paths::plain(real.to_path_buf())).is_ok();
         let ids = self.open.iter().filter(|(_, o)| o.target.as_deref().is_some_and(|t| !writable(t))).map(|(id, _)| *id).collect();
         self.end_writes(ids);
         for o in self.open.values_mut().filter(|o| o.loaded) {
-            if o.read_from.as_deref().is_some_and(|p| crate::file_access::check_read(&shown(p)).is_err()) {
+            if o.read_from.as_deref().is_some_and(|p| crate::file_access::check_read(&crate::paths::plain(p.to_path_buf())).is_err()) {
                 o.unreadable = true;
             }
         }
@@ -610,7 +610,7 @@ impl Disk {
             let made = (0..64).find_map(|_| {
                 let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
                 let dir = base.join(format!("VectorCraft Script {}-{n}", std::process::id()));
-                crate::file_access::check_write(&dir.to_string_lossy()).ok()?;
+                crate::file_access::check_write(&dir).ok()?;
                 std::fs::create_dir(&dir).ok().and_then(|()| std::fs::canonicalize(&dir).ok())
             })?;
             self.grant(made.clone(), true, true);
@@ -636,10 +636,10 @@ impl Disk {
                 }
                 _ => self.temp_dir()?.join("userData"),
             };
-            crate::file_access::check_write(&dir.to_string_lossy()).ok()?;
+            crate::file_access::check_write(&dir).ok()?;
             // Each missing folder above it that is made on the way must be inside the write roots too.
             for missing in dir.ancestors().skip(1).take_while(|a| !a.as_os_str().is_empty() && std::fs::symlink_metadata(a).is_err()) {
-                crate::file_access::check_write(&missing.to_string_lossy()).ok()?;
+                crate::file_access::check_write(missing).ok()?;
             }
             // The data folder that holds the folder, and then the folder, are folders where they are
             // named, not links; the folder is made only once the data folder is checked.
@@ -830,7 +830,7 @@ impl Disk {
         let p = self.checked(path)?;
         if p.file_name().is_none() {
             let real = std::fs::canonicalize(p).map_err(|_| ACCESS_DENIED)?;
-            let writable = crate::file_access::check_write(&crate::paths::plain(real.clone()).to_string_lossy()).is_ok();
+            let writable = crate::file_access::check_write(&crate::paths::plain(real.clone())).is_ok();
             return if self.writes.allows(&real) && writable { Ok(real) } else { Err(ACCESS_DENIED) };
         }
         let real = self.target(path, true)?;
@@ -2525,7 +2525,7 @@ fn create(host: &Host, a: &[Data]) -> Result<Data, HostError> {
         .ancestors()
         .skip(1)
         .take_while(|a| !a.as_os_str().is_empty() && std::fs::symlink_metadata(a).is_err())
-        .any(|a| !disk.writes.allows(a) || crate::file_access::check_write(&crate::paths::plain(a.to_path_buf()).to_string_lossy()).is_err());
+        .any(|a| !disk.writes.allows(a) || crate::file_access::check_write(&crate::paths::plain(a.to_path_buf())).is_err());
     if outside {
         return Ok(error(ACCESS_DENIED));
     }

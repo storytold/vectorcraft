@@ -975,6 +975,40 @@ mod tests {
         }
     }
 
+    /// Crop marks outside the isolated group stay where they are, so a slice moved in that group snaps to them.
+    #[test]
+    fn a_moved_object_slice_snaps_to_the_crop_marks_outside_the_isolated_group() {
+        use std::sync::Arc;
+
+        let (mut d, id) = doc_with_rect();
+        let bounds = d.node(id).unwrap().geometric_bounds().unwrap();
+        let mut object = d.remove(id).unwrap();
+        Arc::make_mut(&mut object).extras_mut().slice = Some(Box::default());
+        let mut around = |object: Arc<Node>, x: f64| {
+            let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.3);
+            let mark = Rect::new(bounds.x0 + x, bounds.y0 - 40.0, bounds.x0 + x + 10.0, bounds.y0 - 20.0);
+            let mut marks = Node::group(d.alloc_id(), vec![Arc::new(Node::path(d.alloc_id(), shapes::rectangle(mark), look))]);
+            marks.name = Some(vectorcraft_doc::marks::TrimMarks::GROUP_NAME.into());
+            Node::group(d.alloc_id(), vec![object, Arc::new(marks)])
+        };
+        // The slice's left side goes 3.5 pt right, 0.5 pt from the outer mark and far from the inner one.
+        let inner = around(object, 50.0);
+        let inner_id = inner.id;
+        let outer = around(Arc::new(inner), 4.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, outer).unwrap();
+        let p = paint();
+        let mut sel = Selection::default();
+        sel.set_slices([id]);
+        for (isolation, expected) in [(None, 3.5), (Some(inner_id), 4.0)] {
+            let c = ToolContext { isolation, ..cx(&d, &sel, &p) };
+            let mut t = SliceSelectionTool::default();
+            t.pointer(&c, &ev(PointerKind::Down, 120.0, 130.0));
+            let m = moved_by(&t.pointer(&c, &ev(PointerKind::Drag, 123.5, 130.0)));
+            assert!(by(m, expected, 0.0), "{isolation:?}: {m:?}");
+        }
+    }
+
     /// A moved object slice snaps by its object's geometry, as the object moved with the Selection
     /// tool does, and not by the slice's rectangle, which takes in the stroke.
     #[test]

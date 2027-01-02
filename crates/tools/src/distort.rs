@@ -262,7 +262,7 @@ fn without_art(n: &Node, symbols: &SymbolBoxes, left_out: &dyn Fn(&Node) -> bool
         missing.push('?');
     }
     let mut n = n.clone();
-    leave_out_art(&mut n, left_out, &missing, symbols.document());
+    leave_out_art(&mut n, left_out, &missing, symbols);
     measure(&n)
 }
 
@@ -272,17 +272,17 @@ fn is_behind(n: &Node, symbols: &SymbolBoxes) -> bool {
 }
 
 /// Makes the symbol instances in `n` that `left_out` holds for instances of the symbol `missing`. They
-/// keep the name that a Repeater's template in `doc` finds them by, an instance of a symbol's variant
-/// the symbol's.
-fn leave_out_art(n: &mut Node, left_out: &dyn Fn(&Node) -> bool, missing: &str, doc: &Document) {
+/// keep the name that a Repeater's template in the document of `symbols` finds them by, an instance of a
+/// symbol's variant the symbol's.
+fn leave_out_art(n: &mut Node, left_out: &dyn Fn(&Node) -> bool, missing: &str, symbols: &SymbolBoxes) {
     if left_out(n) {
-        n.name = vectorcraft_doc::repeater_template::template_name_in(n, Some(doc)).map(str::to_string);
+        n.name = vectorcraft_doc::repeater_template::template_name_in(n, |symbol| symbols.base_symbol(symbol)).map(str::to_string);
         if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind {
             *symbol = missing.into();
         }
     }
     for c in n.children_mut().into_iter().flatten() {
-        leave_out_art(Arc::make_mut(c), left_out, missing, doc);
+        leave_out_art(Arc::make_mut(c), left_out, missing, symbols);
     }
 }
 
@@ -680,7 +680,7 @@ mod tests {
         }
         d.unknown.insert(SYMBOL_VARIANTS.into(), serde_json::json!({"Changed": {"of": "Base", "swaps": []}}));
         let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Changed".into(), xf: Affine::IDENTITY });
-        leave_out_art(&mut n, &|_| true, "?", &d);
+        leave_out_art(&mut n, &|_| true, "?", &d.symbol_boxes());
         assert_eq!(n.name.as_deref(), Some("Base"));
     }
 
@@ -698,10 +698,36 @@ mod tests {
         for (symbol, own, want) in [("Card", None, "Card"), ("Card variant", None, "Card"), ("Card variant", Some("Ace"), "Ace")] {
             let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
             n.name = own.map(str::to_string);
-            leave_out_art(&mut n, &|_| true, "?", &d);
+            leave_out_art(&mut n, &|_| true, "?", &d.symbol_boxes());
             assert_eq!(n.name.as_deref(), Some(want), "{symbol} {own:?}");
             assert!(matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "?"));
         }
+    }
+
+    /// Many instances that each draw a variant of one symbol, measured without their art, take the name of the
+    /// symbol with one read of the document's symbols.
+    #[test]
+    fn many_variants_left_out_are_named_with_one_read_of_the_symbols() {
+        use vectorcraft_doc::{Symbol, SymbolVariant, symbols_read};
+        const COUNT: usize = 100;
+        let mut d = Document::new(100.0, 100.0);
+        let art = Arc::new(Node::group(d.alloc_id(), vec![]));
+        let mut instances = vec![];
+        for i in 0..COUNT {
+            let name = format!("Card {i}");
+            d.symbols.push(Symbol { dynamic: true, name: name.clone(), art: art.clone() });
+            d.set_symbol_variant(&name, Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+            instances.push(Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY })));
+        }
+        // The base symbol is the last one, so that a search for it passes all the others.
+        d.symbols.push(Symbol { dynamic: true, name: "Card".into(), art });
+        let mut group = Node::group(d.alloc_id(), instances);
+        let before = symbols_read();
+        leave_out_art(&mut group, &|n| matches!(n.kind, NodeKind::SymbolInstance { .. }), "?", &d.symbol_boxes());
+        let (read, held) = (symbols_read() - before, d.symbols.len());
+        assert!(read <= held, "{read} symbols read, {held} in the document");
+        let names: Vec<Option<&str>> = group.children().into_iter().flatten().map(|n| n.name.as_deref()).collect();
+        assert_eq!(names, vec![Some("Card"); COUNT]);
     }
 
     #[test]

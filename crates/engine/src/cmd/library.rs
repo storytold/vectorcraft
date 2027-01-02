@@ -572,8 +572,7 @@ impl Libraries {
             let mut files = links_to(&path);
             files.retain(|link| self.get(&stem_of(link)).is_none());
             files.push(path);
-            crate::file_access::unconfined(|| files.iter().try_for_each(|file| crate::file_access::check_write_unrecorded(file)))
-                .map_err(EngineError::Other)?;
+            crate::file_access::unconfined(|| files.iter().try_for_each(crate::file_access::check_write_unrecorded)).map_err(EngineError::Other)?;
             for file in &files {
                 remove_file(file)?;
             }
@@ -2687,16 +2686,20 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
     // or spot color the pattern's art links to keeps the library's color, as Add to Swatches brings
     // a library pattern's colors.
     let current = s.doc()?.doc.clone();
-    let mut found = super::patternlib::probe_import(&current, &doc, &name, &clip, &Default::default())?;
+    let probed = |doc: &vectorcraft_doc::Document, name: &str, clip: &Clipboard| {
+        let def = doc.pattern(name).ok_or_else(damaged)?;
+        super::patternlib::probe_import(&current, def, clip, &Default::default(), &mut Default::default())
+    };
+    let mut found = probed(&doc, &name, &clip)?;
     // A pattern the document does not hold under its stored name is used under the name the document
     // has it by, such as one the item had before, else it comes in under the item's name. One with
     // the item's colors goes before one linked to the document's own, which is the item's only
     // under its stored name, the item's name or a numbered copy of one: under another name it is a
     // pattern of other colors. A step recorded before items were named has no name.
     let item = data.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty());
-    let stored = current.pattern(&super::patternlib::imported_name(&found.2, &name)).is_some();
+    let stored = found.reused;
     if let Some(item) = item
-        && (!stored || found.2.merged > 0)
+        && (!stored || found.imported.merged > 0)
     {
         let mut linked = stored.then(|| name.clone());
         let mut own = None;
@@ -2717,10 +2720,10 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
             super::patternlib::rename_pattern(&mut doc, &name, &new);
             name = new;
             clip = painted(&doc, &name);
-            found = super::patternlib::probe_import(&current, &doc, &name, &clip, &Default::default())?;
+            found = probed(&doc, &name, &clip)?;
         }
     }
-    let (choices, probe, imported) = found;
+    let super::patternlib::Probe { choices, doc: probe, imported, .. } = found;
     drop(current);
     let target = super::patternlib::imported_name(&imported, &name);
     let paint = vectorcraft_doc::pattern::pattern_paint(&target);

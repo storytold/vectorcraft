@@ -379,6 +379,7 @@ impl VectorcraftApp {
             export_dialogs: Default::default(),
             cut_dialog: None,
             canceled_cut_worker: None,
+            label_print: Default::default(),
             package_document: None,
             web_export: Default::default(),
             flattener_preview: Default::default(),

@@ -18,7 +18,7 @@ use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::symbol_overrides::SymbolOverride;
 use vectorcraft_doc::{
-    Document, Node, NodeId, NodeKind, Selection, SymbolEdit, SymbolRegistration, TextKind, TextObject, TransformedMasks, TypeFragment,
+    Document, Node, NodeId, NodeKind, Selection, SymbolEdit, SymbolRegistration, TextKind, TextObject, TransformedMasks, TypeFragment, VariantLookup,
 };
 
 use super::brushsym::{fit_parts, natural_size, place_xf};
@@ -48,10 +48,10 @@ fn selected_instances(st: &crate::DocState) -> Vec<NodeId> {
 }
 
 /// The symbol and transform of instance `id`; an instance of a variant counts as one of its base
-/// symbol ([`Document::base_symbol`]).
-fn instance_of(d: &Document, id: NodeId) -> Option<(String, Affine)> {
+/// symbol ([`VariantLookup::base_symbol`]). `variants` are those of `d`.
+fn instance_of(d: &Document, variants: &VariantLookup, id: NodeId) -> Option<(String, Affine)> {
     match &d.node(id)?.kind {
-        NodeKind::SymbolInstance { symbol, xf } => Some((d.base_symbol(symbol).to_string(), *xf)),
+        NodeKind::SymbolInstance { symbol, xf } => Some((variants.base_symbol(d, symbol).to_string(), *xf)),
         _ => None,
     }
 }
@@ -77,9 +77,10 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
     let view_center = super::optional_point(p, "viewCenter", C)?;
     let ids = super::ids_param(p, "ids", C)?;
     let given = object_param(p, "id", C)?.map(|i| vec![i]).or_else(|| ids.filter(|v| !v.is_empty()));
+    let variants = VariantLookup::default();
     let (name, xf, instance) = match given {
         Some(ids) => {
-            let symbols = ids.iter().map(|id| instance_of(&st.doc, *id)).collect::<Option<Vec<_>>>();
+            let symbols = ids.iter().map(|id| instance_of(&st.doc, &variants, *id)).collect::<Option<Vec<_>>>();
             let symbols = symbols.ok_or_else(|| bad(C, "select a symbol instance"))?;
             let (name, xf) = symbols.first().cloned().ok_or_else(|| bad(C, "select a symbol instance"))?;
             if symbols.iter().any(|(n, _)| *n != name) {
@@ -94,7 +95,7 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(super::brushsym::part_only());
             }
             let picked = if named.is_some() { vec![] } else { selected_instances(st) };
-            let symbols: Vec<(String, Affine)> = picked.iter().filter_map(|id| instance_of(&st.doc, *id)).collect();
+            let symbols: Vec<(String, Affine)> = picked.iter().filter_map(|id| instance_of(&st.doc, &variants, *id)).collect();
             match symbols.first() {
                 Some((first, xf)) => {
                     if symbols.iter().any(|(n, _)| n != first) {
@@ -542,7 +543,7 @@ fn expanded_instances(old: (&[Arc<Node>], bool), new: &[Arc<Node>], root_kept: b
 
 /// Whether `n` or its subtree (opacity masks included) holds an instance of one of the symbols
 /// `names` with appearance changes.
-fn holds_changed_instance(n: &Node, names: &[String]) -> bool {
+fn holds_changed_instance(n: &Node, names: &HashSet<String>) -> bool {
     let mut found = false;
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
         found |= matches!(&m.kind, NodeKind::SymbolInstance { symbol, .. } if names.contains(symbol)) && !m.extras().symbol_overrides.is_empty();
@@ -552,7 +553,7 @@ fn holds_changed_instance(n: &Node, names: &[String]) -> bool {
 
 /// Apply `f` to the appearance changes of each instance of the symbols `names` in `n` and its
 /// subtree (opacity masks included), copying only the shared nodes on the way to one.
-fn each_changed_instance(n: &mut Node, names: &[String], f: &mut dyn FnMut(&mut Vec<SymbolOverride>)) {
+fn each_changed_instance(n: &mut Node, names: &HashSet<String>, f: &mut dyn FnMut(&mut Vec<SymbolOverride>)) {
     if matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if names.contains(symbol)) && !n.extras().symbol_overrides.is_empty() {
         f(&mut n.extras_mut().symbol_overrides);
     }

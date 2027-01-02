@@ -1443,6 +1443,8 @@ fn run_ui_part11(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "ui.packageDialog" => crate::dialogs::package::open(app),
         "ui.cutDialog" => crate::dialogs::cut::open(app),
         "ui.cutDryRun" => crate::dialogs::cut::dry_run(app),
+        "ui.labelPrintDialog" => crate::dialogs::label_print::open(app),
+        "ui.labelPrintDryRun" => crate::dialogs::label_print::dry_run(app),
         crate::panels::actions::RENAME_ACTION => crate::panels::actions::rename_action(app, p),
         crate::panels::actions::INCLUDE_STEPS => crate::panels::actions::include_steps(app, p),
         crate::panels::actions::STEP_DIALOGS => crate::panels::actions::set_step_dialogs(app, p),

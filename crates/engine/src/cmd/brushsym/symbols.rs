@@ -32,11 +32,35 @@ pub(crate) fn natural_size(d: &Document, name: &str) -> (f64, f64) {
     stored_natural_size(d, name).unwrap_or((2.0 * HALF, 2.0 * HALF))
 }
 
-/// Make what shows symbol `from` show symbol `to` (its instances, the inline graphics of type and the
-/// graphics mapped onto 3D objects and type paths): in the layers, the art of symbols, patterns, graph
-/// designs and brushes, their opacity masks, and graphic styles. With `bases`, the document's before
-/// the rename, the areas of Repeater templates keep the art they take by the symbol's name.
-pub(super) fn rename_everywhere(d: &mut Document, from: &str, to: &str, bases: Option<&VariantBases>) {
+/// Make what shows symbol `from` show symbol `to` ([`rename_shown`]). The areas of Repeater templates keep
+/// the art they take by the symbol's name: `bases` gives the document's base symbols before the rename.
+fn rename_everywhere(d: &mut Document, from: &str, to: &str, bases: &VariantBases) {
+    let renamed = |art: &Node| vectorcraft_render::effects::with_symbol_renamed(art, from, to, Some(bases));
+    rename_shown(d, &|name| (name == from).then_some(to), &renamed);
+}
+
+/// Make what shows each variant in `names` show the symbol that stands there for its name ([`rename_shown`]).
+/// The areas of Repeater templates take a variant's instances by its base symbol's name, which stays, so
+/// they are left as they are.
+pub(super) fn show_renamed(d: &mut Document, names: &HashMap<String, String>) {
+    let renamed = |art: &Node| vectorcraft_render::effects::with_symbols_renamed(art, names);
+    rename_shown(d, &|name| names.get(name).map(String::as_str), &renamed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`rename_shown`] has gone through a document on this thread.
+    pub(super) static RENAME_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Rename symbols in all that shows them (their instances, the inline graphics of type and the graphics
+/// mapped onto 3D objects and type paths): in the layers, the art of symbols, patterns, graph designs and
+/// brushes, their opacity masks, and graphic styles. `new_name` gives the new name of a symbol, and `None`
+/// for one that keeps its name. `renamed` gives a tree with the new names in it, and `None` for one that they
+/// do not change.
+fn rename_shown<'t>(d: &mut Document, new_name: &dyn Fn(&str) -> Option<&'t str>, renamed: &dyn Fn(&Node) -> Option<Node>) {
+    #[cfg(test)]
+    RENAME_WALKS.with(|n| n.set(n.get() + 1));
     let patterns = d.patterns.iter_mut().chain(d.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
     let trees = d
         .layers
@@ -45,31 +69,32 @@ pub(super) fn rename_everywhere(d: &mut Document, from: &str, to: &str, bases: O
         .chain(d.graph_designs.iter_mut().map(|g| &mut g.art))
         .chain(patterns.flat_map(|p| p.art.iter_mut()));
     for art in trees {
-        if let Some(renamed) = vectorcraft_render::effects::with_symbol_renamed(art, from, to, bases) {
+        if let Some(renamed) = renamed(art) {
             *art = Arc::new(renamed);
         }
     }
-    let styled =
-        |g: &vectorcraft_doc::GraphicStyle| vectorcraft_render::effects::appearance_graphic_symbols(&g.appearance).iter().any(|name| name == from);
+    let styled = |g: &vectorcraft_doc::GraphicStyle| {
+        vectorcraft_render::effects::appearance_graphic_symbols(&g.appearance).iter().any(|name| new_name(name).is_some())
+    };
     if d.graphic_styles.iter().any(styled) {
         for style in d.graphic_styles.iter_mut() {
-            vectorcraft_render::effects::rename_appearance_graphic_symbol(&mut style.appearance, from, to);
+            vectorcraft_render::effects::rename_appearance_graphic_symbols(&mut style.appearance, new_name);
         }
     }
-    rename_in_brushes(d, from, to, bases);
+    rename_in_brushes(d, renamed);
 }
 
-/// Renames symbol `from` to `to` in the art of the stored brushes (the default ones show no
-/// symbols). An entry that does not name it, or that does not parse, stays as it was read; a
-/// changed one keeps the fields that its brush doesn't have ([`brush::update_entry`]).
-fn rename_in_brushes(d: &mut Document, from: &str, to: &str, bases: Option<&VariantBases>) {
+/// [`rename_shown`] in the art of the stored brushes (the default ones show no symbols). An entry whose
+/// art `renamed` does not change, or that does not parse, stays as it was read; a changed one keeps the
+/// fields that its brush doesn't have ([`brush::update_entry`]).
+fn rename_in_brushes(d: &mut Document, renamed: &dyn Fn(&Node) -> Option<Node>) {
     let Some(stored) = d.unknown.get_mut(brush::DOC_KEY).and_then(Value::as_array_mut) else { return };
     for entry in stored {
         let Ok(was) = brush::Brush::from_json(entry.clone()) else { continue };
         let mut b = was.clone();
         let mut changed = false;
         for art in b.art_mut() {
-            if let Some(renamed) = vectorcraft_render::effects::with_symbol_renamed(art, from, to, bases) {
+            if let Some(renamed) = renamed(art) {
                 *art = renamed;
                 changed = true;
             }
@@ -313,13 +338,26 @@ pub fn current_symbol(d: &Document) -> Option<String> {
 
 pub(super) fn symbol_list(s: &mut Session, _: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
+    // The instances on the layers by the symbol that the panel lists them under. One whose symbol the
+    // document does not have is under none, also when it is stored as a variant.
+    let variants = VariantLookup::default();
+    let mut instances: HashMap<&str, usize> = HashMap::new();
+    if !d.symbols.is_empty() {
+        d.walk(|n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                && variants.place(d, symbol).is_some()
+            {
+                *instances.entry(variants.base_symbol(d, symbol)).or_default() += 1;
+            }
+        });
+    }
     let list: Vec<Value> = d
         .listed_symbols()
         .map(|sym| {
             let (w, h) = natural_size(d, &sym.name);
             json!({
                 "name": sym.name,
-                "instances": family_instances(d, &sym.name).len(),
+                "instances": instances.get(sym.name.as_str()).copied().unwrap_or_default(),
                 "size": [w, h],
                 "registration": d.symbol_registration(&sym.name).0,
                 "exportType": d.symbol_export_type(&sym.name).id(),
@@ -561,7 +599,7 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(sym) = d.symbols.iter_mut().find(|x| x.name == name) {
                 sym.name = n.clone();
             }
-            rename_everywhere(d, &name, n, Some(&bases));
+            rename_everywhere(d, &name, n, &bases);
             d.rename_symbol_settings(&name, n);
             d.rename_in_symbol_variants(&name, n);
             super::variants::rename_variants(d, n);
@@ -674,7 +712,7 @@ fn break_links(d: &mut Document, ids: &[NodeId], cmd: &str) -> Result<Vec<(NodeI
 }
 
 /// The symbols whose instances a command expands in the art of others too, and the copies that it measures.
-type Nested<'a> = (&'a [String], &'a mut Settled);
+type Nested<'a> = (&'a HashSet<String>, &'a mut Settled);
 
 /// Replace instance `id` with its art as [`break_links`] does. Returns the art's id, or `None` when
 /// `id` stays as it is. The command expands the instances of `nested` in that art later.
@@ -767,14 +805,14 @@ pub(crate) fn instances_outside_envelopes(d: &Document, roots: &[NodeId]) -> Vec
 
 /// [`expandable_instances`], without `enveloped` leaving out those in envelopes.
 fn instances_under(d: &Document, roots: &[NodeId], enveloped: bool) -> Vec<NodeId> {
-    fn collect(d: &Document, n: &Node, clip: InstanceClip, enveloped: bool, out: &mut Vec<NodeId>) {
+    fn collect(held: &dyn Fn(&str) -> bool, n: &Node, clip: InstanceClip, enveloped: bool, out: &mut Vec<NodeId>) {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
                 if !clip.adds_nothing
                     && n.appearance.effects.is_empty()
                     && n.appearance.items.iter().all(|i| i.effects().is_empty())
                     && n.projection().is_none()
-                    && d.symbols.iter().any(|s| &s.name == symbol)
+                    && held(symbol)
                 {
                     out.push(n.id);
                 }
@@ -784,14 +822,16 @@ fn instances_under(d: &Document, roots: &[NodeId], enveloped: bool) -> Vec<NodeI
             _ => {
                 let clip_at = n.clipping_path_index();
                 for (i, c) in n.children().into_iter().flatten().enumerate() {
-                    collect(d, c, clip.member(n, clip_at == Some(i)), enveloped, out);
+                    collect(held, c, clip.member(n, clip_at == Some(i)), enveloped, out);
                 }
             }
         }
     }
+    let symbols = VariantLookup::default();
+    let held = |name: &str| symbols.place(d, name).is_some();
     let mut out = vec![];
     for n in roots.iter().filter_map(|r| d.node(*r)) {
-        collect(d, n, InstanceClip::of(d, n.id), enveloped, &mut out);
+        collect(&held, n, InstanceClip::of(d, n.id), enveloped, &mut out);
     }
     out
 }
@@ -973,7 +1013,7 @@ fn fit_all_overrides(d: &mut Document, name: &str) -> Result<()> {
 /// their opacity masks included. Trees without such an instance stay shared. With `wrap`, area type in the
 /// changed brush art is wrapped again, which fails when it exceeds the limit of `wrap`. The caller wraps
 /// the type in the other art ([`refresh_stored_inline_wrap`]).
-fn edit_instances(d: &mut Document, names: &[String], mut wrap: Option<&mut WrapRefreshBudget>, f: &mut dyn FnMut(&mut Node)) -> Result<()> {
+fn edit_instances(d: &mut Document, names: &HashSet<String>, mut wrap: Option<&mut WrapRefreshBudget>, f: &mut dyn FnMut(&mut Node)) -> Result<()> {
     let mut masks = ChangedMasks::default();
     for tree in d.art_roots_mut() {
         if places_any(tree, names) {
@@ -1007,7 +1047,7 @@ fn edit_instances(d: &mut Document, names: &[String], mut wrap: Option<&mut Wrap
 
 /// [`edit_instances`] for the tree `n`. `masks` is for all the trees of one pass, whose objects go on
 /// sharing their opacity masks.
-fn edit_instances_in(n: &mut Node, names: &[String], masks: &mut ChangedMasks, f: &mut dyn FnMut(&mut Node)) {
+fn edit_instances_in(n: &mut Node, names: &HashSet<String>, masks: &mut ChangedMasks, f: &mut dyn FnMut(&mut Node)) {
     if instance_of(n, names) {
         f(n);
     }
@@ -1029,13 +1069,13 @@ fn edit_instances_in(n: &mut Node, names: &[String], masks: &mut ChangedMasks, f
 }
 
 /// Is `n` an instance of one of the symbols `names`?
-fn instance_of(n: &Node, names: &[String]) -> bool {
+fn instance_of(n: &Node, names: &HashSet<String>) -> bool {
     matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if names.contains(symbol))
 }
 
 /// Does `n`, or a node under it (opacity masks included), place one of the symbols `names`? A mask that
 /// objects share is looked at once.
-fn places_any(n: &Node, names: &[String]) -> bool {
+fn places_any(n: &Node, names: &HashSet<String>) -> bool {
     let mut found = false;
     vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |m| found |= instance_of(m, names));
     found
@@ -1060,7 +1100,7 @@ fn stored_brushes(d: &Document) -> Vec<brush::Brush> {
 /// designs, pattern tiles (with the tile that pattern editing's Cancel puts back) and the art of the
 /// stored brushes. The symbol being edited is left out: its art is on the editing layer, and
 /// [`crate::cmd::symboledit::sync`] writes it back.
-fn each_stored_art(d: &Document, names: &[String], f: &mut impl FnMut(&Node)) {
+fn each_stored_art(d: &Document, names: &HashSet<String>, f: &mut impl FnMut(&Node)) {
     d.walk(|n| {
         if let Some(mask) = n.extras().mask.as_deref() {
             f(&mask.art);
@@ -1078,7 +1118,7 @@ fn is_edited(d: &Document, name: &str) -> bool {
 }
 
 /// Does stored art of `d` ([`each_stored_art`]) place one of the symbols `names`?
-fn placed_in_stored_art(d: &Document, names: &[String]) -> bool {
+fn placed_in_stored_art(d: &Document, names: &HashSet<String>) -> bool {
     let mut found = false;
     each_stored_art(d, names, &mut |n| found |= places_any(n, names));
     found
@@ -1091,7 +1131,7 @@ fn placed_in_stored_art(d: &Document, names: &[String]) -> bool {
 /// the art of one in an Intertwine group can't be intertwined, naming command `cmd`. Area type in the art
 /// wraps around the wrap objects that this leaves there, within the budget of `wraps`. Returns
 /// whether the own paint of a group around an instance paints the art put in its place.
-fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, left: &mut u64, wraps: &mut StoredWraps, cmd: &str) -> Result<bool> {
+fn take_from_stored_art(d: &mut Document, names: &HashSet<String>, expand: bool, left: &mut u64, wraps: &mut StoredWraps, cmd: &str) -> Result<bool> {
     wraps.earlier = std::mem::take(&mut wraps.unsettled);
     if expand {
         let mut found = vec![];
@@ -1111,6 +1151,7 @@ fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, left: 
         wraps,
         in_dynamic: false,
         in_variant: false,
+        variants: VariantLookup::default(),
         stored_art: StoredArt::LayerMask,
         placed: vec![],
         rewrapped: vec![],
@@ -1144,7 +1185,7 @@ fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, left: 
     }
     // The appearance changes and replacements of the instances follow the objects of the changed art;
     // those of a variant's instances follow with its base's.
-    changed.retain(|(name, _)| d.variant_base(name).is_none());
+    changed.retain(|(name, _)| take.variants.base(d, name).is_none());
     for (name, old) in &changed {
         crate::cmd::symboledit::follow_art_change(d, name, old);
     }
@@ -1199,13 +1240,14 @@ fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, left: 
 /// Each variant of a symbol that stays, which shows another symbol in place of an instance of
 /// `names`, becomes an ordinary symbol that keeps its art: worked out again from its base, it would
 /// lose that replacement once the instance is gone.
-fn keep_replacements(d: &mut Document, names: &[String]) {
+fn keep_replacements(d: &mut Document, names: &HashSet<String>) {
+    let mut variants = VariantLookup::default();
     for (variant, v) in d.symbol_variants() {
-        let Some(base) = d.symbols.iter().find(|sym| sym.name == v.of).filter(|sym| !names.contains(&sym.name)) else { continue };
+        let Some(base) = variants.symbol(d, &v.of).filter(|sym| !names.contains(&sym.name)) else { continue };
         let at = |path: &[u32]| vectorcraft_doc::symbol_overrides::part(&base.art, path).is_some_and(|n| instance_of(n, names));
         let lost = v.swaps.iter().any(|swap| at(&swap.path));
         if lost {
-            d.set_symbol_variant(&variant, None);
+            variants.set(d, &variant, None);
         }
     }
 }
@@ -1223,7 +1265,7 @@ enum StoredArt {
 
 /// What [`take_from_stored_art`] takes out of the art it goes through, and what it puts there.
 struct Take<'a> {
-    names: &'a [String],
+    names: &'a HashSet<String>,
     /// Expand the instances; else they go.
     expand: bool,
     /// The objects that paint conversion and instance expansion can still add.
@@ -1235,6 +1277,8 @@ struct Take<'a> {
     /// The art is a variant's, whose type wraps once its base symbol is settled
     /// ([`super::variants::derive_changed_variants`]).
     in_variant: bool,
+    /// Looks up the document's variants while the art of its symbols is gone through.
+    variants: VariantLookup,
     stored_art: StoredArt,
     /// The ids of the art put in place of instances.
     placed: Vec<NodeId>,
@@ -1334,7 +1378,7 @@ fn art_without_instances(d: &mut Document, art: &Node, take: &mut Take) -> Node 
 /// variant loses do not count: the variant takes those that its base symbol has in the end. Its type is
 /// wrapped again only when its wrap objects or its area type changed.
 fn symbol_without_instances(d: &mut Document, name: &str, art: &Arc<Node>, take: &mut Take) -> Arc<Node> {
-    take.in_variant = d.variant_base(name).is_some();
+    take.in_variant = take.variants.base(d, name).is_some();
     if !take.in_variant {
         return Arc::new(art_without_instances(d, art, take));
     }
@@ -1480,7 +1524,7 @@ impl Settled {
     /// share options. `convert` makes paths of the own
     /// paint of the groups around the instances ([`before_stored`]). `None` when `n` holds no such instance,
     /// and when the copies would make too many objects or take more than [`MAX_DELETE_ROUNDS`] rounds.
-    fn of(&mut self, d: &Document, n: &Node, names: &[String], convert: bool) -> Option<Node> {
+    fn of(&mut self, d: &Document, n: &Node, names: &HashSet<String>, convert: bool) -> Option<Node> {
         if self.left == 0 || !places_any(n, names) {
             return None;
         }
@@ -1509,7 +1553,7 @@ impl Settled {
     }
 
     /// Whether type can run into, or inside, the joined area of the copy of `n` that [`Self::of`] gives.
-    fn joins(&mut self, d: &Document, n: &Node, names: &[String], convert: bool) -> bool {
+    fn joins(&mut self, d: &Document, n: &Node, names: &HashSet<String>, convert: bool) -> bool {
         self.of(d, n, names, convert).is_some_and(|n| pieces_join(&n))
     }
 
@@ -1524,7 +1568,7 @@ impl Settled {
 /// Expand one level of the instances of `names` in `n` for [`Settled::of`], but not those in opacity masks.
 /// Returns whether it expanded any, or `None` when they would make more than `left` objects. `solid`: a 3D
 /// effect around `n` builds faces from it.
-fn expand_level(d: &mut Document, n: &mut Node, names: &[String], left: &mut u64, solid: bool) -> Option<bool> {
+fn expand_level(d: &mut Document, n: &mut Node, names: &HashSet<String>, left: &mut u64, solid: bool) -> Option<bool> {
     if instance_of(n, names) {
         let Some(rest) = left.checked_sub(expanded_bound(d, n)) else {
             *left = 0;
@@ -1555,7 +1599,7 @@ fn expand_level(d: &mut Document, n: &mut Node, names: &[String], left: &mut u64
 const MAX_DELETE_ROUNDS: usize = 256;
 
 /// The instances of the symbols `names` on the layers of `d`.
-fn layer_instances(d: &Document, names: &[String]) -> Vec<NodeId> {
+fn layer_instances(d: &Document, names: &HashSet<String>) -> Vec<NodeId> {
     let mut v = vec![];
     d.walk(|n| {
         if instance_of(n, names) {
@@ -1567,16 +1611,16 @@ fn layer_instances(d: &Document, names: &[String]) -> Vec<NodeId> {
 
 /// Delete Symbol's instances of `names`, on the layers and in stored art (the symbols that stay,
 /// patterns, brushes): replaced by their art, or taken out when `expand` is false. Every instance goes
-/// before any definition, whatever the order of `names`: expanding an instance of one symbol can bring
-/// out instances of another being deleted (nested in its art), which expand in turn while their
-/// definitions are still there. Each round expands one level of nesting, so the rounds are capped, and
-/// all of them together may make `left` objects. `made` gets the ids of the art made on the layers and
-/// of the groups that lose wrap options. A later round can replace some of that art. Area type in stored art
-/// is wrapped again within the budget of `wraps`. Returns whether the own paint of a group around an
-/// instance can't become paths, so that it paints the new art. An error leaves `d` part way.
+/// before any definition: expanding an instance of one symbol can bring out instances of another being
+/// deleted (nested in its art), which expand in turn while their definitions are still there. Each round
+/// expands one level of nesting, so the rounds are capped, and all of them together may make `left`
+/// objects. `made` gets the ids of the art made on the layers and of the groups that lose wrap options. A
+/// later round can replace some of that art. Area type in stored art is wrapped again within the budget of
+/// `wraps`. Returns whether the own paint of a group around an instance can't become paths, so that it
+/// paints the new art. An error leaves `d` part way.
 fn take_instances(
     d: &mut Document,
-    names: &[String],
+    names: &HashSet<String>,
     expand: bool,
     mut left: u64,
     wraps: &mut StoredWraps,
@@ -1629,9 +1673,10 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => {
             let a = v.as_array().ok_or_else(|| bad(C, "names must be an array of symbol names"))?;
             let mut names = Vec::with_capacity(a.len());
+            let mut seen = HashSet::new();
             for n in a {
                 let n = n.as_str().ok_or_else(|| bad(C, "names must be an array of symbol names"))?;
-                if !names.iter().any(|x: &String| x == n) {
+                if seen.insert(n) {
                     names.push(n.to_string());
                 }
             }
@@ -1653,10 +1698,9 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
     for (name, v) in d.symbol_variants() {
         of_base.entry(v.of).or_default().push(name);
     }
-    let mut family: Vec<String> = Vec::with_capacity(names.len());
-    let mut bases = HashSet::new();
-    for base in names.iter().map(|n| variants.base_symbol(d, n)).filter(|base| bases.insert(*base)) {
-        family.push(base.to_string());
+    let mut family = HashSet::new();
+    for base in names.iter().map(|n| variants.base_symbol(d, n)) {
+        family.insert(base.to_string());
         family.extend(of_base.remove(base).unwrap_or_default());
     }
     let names = family;
@@ -1684,7 +1728,7 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
         } else {
             clear(d)?
         };
-        remove_symbols(d, &names.iter().cloned().collect());
+        remove_symbols(d, &names);
         super::variants::derive_changed_variants(d, &wraps.variants, &mut wraps.budget)?;
         super::variants::without_edited_variants(d, |d| fit_made_wraps(&before, d, made))?;
         super::variants::derive_edited_variants(&before, d, &wraps.variants, &mut wraps.budget)?;
@@ -1791,12 +1835,11 @@ const RESET_TOLERANCE: f64 = 1e-9;
 /// own scale, without rotation, shear or reflection, with the center of its art's bounding box
 /// where it is. `None` when [`reset_transformation_changes`] is false for `n`.
 fn reset_transformation(boxes: &vectorcraft_doc::SymbolBoxes, n: &Node) -> Option<Affine> {
-    let d = boxes.document();
-    if !reset_transformation_changes(d, n) {
+    if !reset_transformation_changes(boxes, n) {
         return None;
     }
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
-    let scale = d.symbol_natural_xf(symbol);
+    let scale = boxes.document().symbol_natural_xf(symbol);
     // The art's box in symbol space (the ±HALF square when the art cannot be measured): its
     // center keeps its place on the page.
     let art = boxes.art_bounds(symbol).unwrap_or_else(|| craft_geom::Rect::new(-HALF, -HALF, HALF, HALF));
@@ -1804,16 +1847,16 @@ fn reset_transformation(boxes: &vectorcraft_doc::SymbolBoxes, n: &Node) -> Optio
     Some(Affine::translate(center - scale * art.center()) * scale)
 }
 
-/// Does Reset Transformation change `n`? True for an instance of a symbol `d` holds, not in
-/// perspective, whose scale, rotation, shear or reflection differs from the symbol's own scale
-/// (its stored natural size, or the art unscaled when that size is not positive and finite).
+/// Does Reset Transformation change `n`? True for an instance of a symbol that the document of `boxes`
+/// holds, not in perspective, whose scale, rotation, shear or reflection differs from the symbol's own
+/// scale (its stored natural size, or the art unscaled when that size is not positive and finite).
 /// It does not measure the art.
-pub fn reset_transformation_changes(d: &Document, n: &Node) -> bool {
+pub fn reset_transformation_changes(boxes: &vectorcraft_doc::SymbolBoxes, n: &Node) -> bool {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return false };
-    if n.extras().perspective.is_some() || !d.symbols.iter().any(|s| s.name == *symbol) {
+    if n.extras().perspective.is_some() || boxes.symbol(symbol).is_none() {
         return false;
     }
-    let natural = d.symbol_natural_xf(symbol).as_coeffs();
+    let natural = boxes.document().symbol_natural_xf(symbol).as_coeffs();
     xf.as_coeffs()[..4].iter().zip(&natural[..4]).any(|(a, b)| (a - b).abs() > RESET_TOLERANCE)
 }
 
@@ -2428,6 +2471,23 @@ mod tests {
 
     use super::*;
 
+    /// Taking a symbol out of the art of many variants reads the document's symbols a few times, not once for each
+    /// variant. The variants keep their own replacements.
+    #[test]
+    fn a_symbol_leaves_the_art_of_many_variants_with_a_few_reads_of_the_symbols() {
+        use super::super::variants::tests::{COUNT, change_each, many_cards};
+        let (mut d, ids) = many_cards();
+        change_each(&mut d, &ids);
+        let names = HashSet::from(["Moon".to_string()]);
+        let before = vectorcraft_doc::symbols_read();
+        take_instances(&mut d, &names, false, 1_000, &mut StoredWraps::new(), "symbol.delete", &mut vec![]).unwrap();
+        let read = vectorcraft_doc::symbols_read() - before;
+        assert!(read <= 15 * d.symbols.len(), "{read} symbols read, {} in the document", d.symbols.len());
+        let left = d.symbols.iter().filter(|sym| sym.name.starts_with("Card")).map(|sym| sym.art.children().unwrap().len());
+        assert_eq!(left.collect::<Vec<_>>(), vec![1; COUNT + 1]);
+        assert_eq!(d.symbol_variants().len(), COUNT);
+    }
+
     /// The art stored for an instance in perspective has no mark that a document does not save: the
     /// Pathfinder effect of a path in pieces stays only to combine the faces of its 3D effect.
     #[test]
@@ -2565,7 +2625,7 @@ mod tests {
         let d = &s.doc().unwrap().doc;
         let mut costs = vec![];
         d.walk(|n| costs.extend(Some(expanded_bound(d, n)).filter(|c| *c > 0)));
-        let names = ["Dot".to_string()];
+        let names = HashSet::from(["Dot".to_string()]);
         each_stored_art(d, &names, &mut |n| n.walk(&mut |c| costs.extend(Some(expanded_bound(d, c)).filter(|c| *c > 0))));
         assert_eq!(costs.len(), 2, "one instance on the layer, one in the tile");
         let both: u64 = costs.iter().sum();
@@ -2640,7 +2700,7 @@ mod tests {
     /// For each area type in the stored art of `s`, the number of outlines in each shape it wraps around.
     fn stored_shapes(s: &Session) -> Vec<Vec<usize>> {
         let mut found = vec![];
-        each_stored_art(&s.doc().unwrap().doc, &[], &mut |n| {
+        each_stored_art(&s.doc().unwrap().doc, &HashSet::new(), &mut |n| {
             vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
                 if let NodeKind::Text(t) = &m.kind {
                     found.push(t.wrap.iter().map(|shape| shape.path.subpaths.len()).collect());
@@ -2692,7 +2752,7 @@ mod tests {
         // The size of the shape that each area type wraps around.
         let sizes = |s: &Session| {
             let mut found = vec![];
-            each_stored_art(&s.doc().unwrap().doc, &[], &mut |n| {
+            each_stored_art(&s.doc().unwrap().doc, &HashSet::new(), &mut |n| {
                 vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
                     if let NodeKind::Text(t) = &m.kind {
                         assert_eq!(t.wrap.len(), 1);
@@ -2786,7 +2846,7 @@ mod tests {
         let tile = vectorcraft_doc::PatternDef::new("Tile", [text, over, plain].map(Arc::new).to_vec());
         d.patterns = vec![tile.clone()];
         d.pattern_edit = Some(vectorcraft_doc::PatternEdit { pattern: "Tile".into(), layer: d.layers[0].id, original: Some(tile) });
-        let names = ["Outer", "Dot"].map(String::from);
+        let names = HashSet::from(["Outer", "Dot"].map(String::from));
         take_instances(&mut d, &names, true, 100, &mut StoredWraps::new(), "symbol.delete", &mut vec![]).unwrap();
         let original = d.pattern_edit.unwrap().original.unwrap();
         for tile in [&d.patterns[0], &original] {
@@ -2814,7 +2874,7 @@ mod tests {
         masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
         d.insert(Some(d.layers[0].id), 0, masked).unwrap();
 
-        let names = ["Outer", "Dot"].map(String::from);
+        let names = HashSet::from(["Outer", "Dot"].map(String::from));
         take_instances(&mut d, &names, true, 100, &mut StoredWraps::new(), "symbol.delete", &mut vec![]).unwrap();
         let owner = &d.layers[0].children().unwrap()[0];
         let mask = owner.extras().mask.as_ref().unwrap();
@@ -2843,7 +2903,7 @@ mod tests {
         copy.name = "Stroke Copy".into();
         d.unknown.insert(brush::DOC_KEY.into(), json!([stroke, copy]));
 
-        let names = ["Outer", "Dot"].map(String::from);
+        let names = HashSet::from(["Outer", "Dot"].map(String::from));
         take_instances(&mut d, &names, true, 100, &mut StoredWraps::new(), "symbol.delete", &mut vec![]).unwrap();
         let brushes = stored_brushes(&d);
         assert_eq!(brushes.len(), 2);
@@ -2879,7 +2939,7 @@ mod tests {
         let library = [stroke("Small", vec![inside.clone()]), stroke("Large", vec![inside, more])];
         d.unknown.insert(brush::DOC_KEY.into(), json!(library));
 
-        let names = ["Outer", "Dot"].map(String::from);
+        let names = HashSet::from(["Outer", "Dot"].map(String::from));
         {
             let _limit = crate::cmd::textwrap::FitLimit::for_edits(0);
             take_instances(&mut d, &names, true, 100, &mut StoredWraps::new(), "symbol.delete", &mut vec![]).unwrap();
@@ -3215,7 +3275,7 @@ mod tests {
     /// makes none.
     #[test]
     fn measured_copies_expand_instances_until_the_objects_run_out() {
-        let names = ["Dot".to_string()];
+        let names = HashSet::from(["Dot".to_string()]);
         let mut d = Document::new(100.0, 100.0);
         let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(-5.0, -5.0, 5.0, 5.0));
         let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
@@ -3253,7 +3313,7 @@ mod tests {
                 });
                 art = Node::group(NodeId(level * 10), masked.to_vec());
             }
-            assert_eq!(places_any(&art, &[symbol.to_string()]), found, "{symbol}");
+            assert_eq!(places_any(&art, &HashSet::from([symbol.to_string()])), found, "{symbol}");
         }
     }
 

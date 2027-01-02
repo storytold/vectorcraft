@@ -1118,6 +1118,67 @@ fn shape_builder_pointer_leaves_after_a_drag_held_for_a_merge() {
     }
 }
 
+/// A move has no button down, so a held press whose release never came ends at it: a leave after the move clears the
+/// swatches, and they stay cleared once the press and the move are replayed. A drag after the move goes on with the press.
+#[test]
+fn shape_builder_pointer_leaves_after_a_move_ends_a_held_press() {
+    use PointerKind::{Down, Drag, Move};
+    let v = ViewInfo::default();
+    let chips = |s: &mut Session| s.overlays(v).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Swatch { .. })).count();
+    for (events, left) in [(&[Down, Move][..], true), (&[Down, Drag, Move, Move], true), (&[Down], false), (&[Down, Move, Drag], false)] {
+        let mut s = session();
+        s.select_tool("shapeBuilder", v).unwrap();
+        let values = json!({"pickColorFrom": "swatches", "cursorSwatchPreview": true});
+        s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": values})).unwrap();
+        square_row(&mut s);
+        click_row(&mut s, v);
+        for (i, kind) in (0_u8..).zip(events) {
+            s.pointer(&PointerEvent::new(*kind, 75.0 + 20.0 * f64::from(i), 10.0), v).unwrap();
+        }
+        assert!(chips(&mut s) > 0, "{events:?}: the hover before the leave");
+        s.pointer_left(v);
+        assert_eq!(chips(&mut s) == 0, left, "{events:?}: at once");
+        // The tool can wait for the release, which never comes, also after the events are replayed.
+        for _ in 0..8 {
+            if s.input_applied(0, s.input_count()) {
+                break;
+            }
+            s.tool_poll(v, true).unwrap();
+        }
+        assert!(s.input_applied(0, s.input_count()), "{events:?}");
+        if left {
+            assert_eq!(chips(&mut s), 0, "{events:?}: after the replay");
+        }
+        s.drop_tool_press(v).unwrap();
+    }
+}
+
+/// A move with Alt during a held drag without Alt does not turn the drag's merge into an erase.
+#[test]
+fn shape_builder_keeps_the_mode_of_a_held_drag_when_a_move_comes_during_it() {
+    use PointerKind::{Down, Drag, Move, Up};
+    let v = ViewInfo::default();
+    let built = |with_move: bool| {
+        let mut s = session();
+        square_row(&mut s);
+        click_row(&mut s, v);
+        for (kind, x) in [(Down, 75.0), (Move, 85.0), (Drag, 95.0), (Up, 95.0)] {
+            let mut ev = PointerEvent::new(kind, x, 10.0);
+            ev.mods.alt = kind == Move;
+            if with_move || kind != Move {
+                s.pointer(&ev, v).unwrap();
+            }
+        }
+        while s.tool_waiting() {
+            s.tool_poll(v, true).unwrap();
+        }
+        (layer_children(&s), undated(&s))
+    };
+    let (merged, moved) = (built(false), built(true));
+    assert!(merged.0 > 1, "the merges leave the other squares");
+    assert_eq!(moved, merged);
+}
+
 /// A move after a drag held for a merge keeps the cursor swatches at the pointer while the drag is replayed and once its
 /// own merge is applied. A click held after the move takes them to where it was made, once it is replayed; a press held
 /// after it and dropped does not.

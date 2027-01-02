@@ -1,4 +1,5 @@
 use super::{NodeId, Value, cmd, find_command};
+use crate::cmd::type_selection::{SELECTED_TEXT, TYPE_SELECTION, picks_selected_text};
 
 /// The commands that act on the active artboard (#693), which the app passes as their `artboard`:
 /// Paste in Place, in Front and in Back paste onto it, Align to Artboard aligns to it, Distribute
@@ -135,16 +136,19 @@ pub(crate) fn svg_source_unchanged(id: &str, result: &Value) -> bool {
 /// `p`, the params of command `id` and those of a `command.batch`'s steps, without their [`REPLAY_ONLY`] values or batch step flags for files already written,
 /// and those of an `action.batch`'s New Swatch steps without their library.
 /// A `select.all` `editing` id becomes true: the action does not name the frame of this document.
-/// References to art ([`crate::action_art::PICKED_ART`]) go with the ids they stand for.
+/// References to art ([`crate::action_art::PICKED_ART`]) go with the ids they stand for. A step keeps the
+/// `selectedText` that a reference stands for. One with `typeSelection` keeps it too:
+/// [`crate::cmd::type_selection::leave_out_step_targets`] leaves that out unless an earlier step made the text.
 pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     let strip = |id: &str, p: &mut Value| {
         let referring = p.get(crate::action_art::PICKED_ART).is_some().then(|| p.clone());
+        let keeps_text = p.get(TYPE_SELECTION) == Some(&Value::Bool(true)) || picks_selected_text(p);
         if let Value::Object(m) = p {
             if id == "document.editSvgSource" && m.contains_key("recorded") {
                 m.retain(|key, _| key == "recorded");
                 return;
             }
-            m.retain(|k, _| !REPLAY_ONLY.iter().any(|&(c, key)| c == id && key == k));
+            m.retain(|k, _| (keeps_text && k == SELECTED_TEXT) || !REPLAY_ONLY.iter().any(|&(c, key)| c == id && key == k));
             if id == "plugin.run" && m.contains_key("params") && m.get("useSelection").and_then(Value::as_bool) == Some(true) {
                 m.remove(crate::cmd::plugin::RESOLVED_SELECTION_IDS);
             }
@@ -276,6 +280,8 @@ const WAITS_FOR_FONT_SCAN: &[&str] = &[
     "document.preflight",
     "document.removeInstalledFont",
     "document.serialize",
+    "labelPrint.dryRun",
+    "labelPrint.preview",
     "object.repeater.geometry.copy",
     "print.preview",
     "script.palette.event",
@@ -314,6 +320,8 @@ const WRITES_ARTWORK: &[&str] = &[
     "ui.cssProperties.copySelected",
     "ui.cutDialog",
     "ui.cutDryRun",
+    "ui.labelPrintDialog",
+    "ui.labelPrintDryRun",
     "ui.packageDialog",
     "ui.savePdfDialog",
 ];
@@ -334,6 +342,8 @@ const READS_LAYOUT: &[&str] = &[
     "document.json",
     "document.preflight",
     "document.serialize",
+    "labelPrint.dryRun",
+    "labelPrint.preview",
     "print.preview",
     "webExport.optimizeToFileSize",
 ];

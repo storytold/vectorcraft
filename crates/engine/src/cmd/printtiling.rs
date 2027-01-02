@@ -10,7 +10,7 @@ use vectorcraft_doc::placed_document::PlacedFiles;
 use vectorcraft_pdf::{TileOrigin, TilingPage};
 
 use super::fileio::pdf::pdf_error;
-use super::print::{settings, to_json};
+use super::print::{STARTING_PAPER, check_recorded_paper, saved, settings, settings_over, starting_paper, to_json};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, index, recorded_switch_or, switch_or};
 
 const SET: &str = "print.tiling.set";
@@ -103,8 +103,11 @@ fn region_holding(regions: &[(Option<usize>, Rect)], at: Point) -> Option<&(Opti
 }
 
 fn set_origin(s: &mut Session, p: &Value) -> Result<Value> {
+    check_recorded_paper(SET, s, p)?;
     let doc = &s.doc()?.doc;
-    let current = settings(SET, s, doc, &json!({}))?;
+    let mut start = saved(s, doc);
+    let paper = doc.print_setup.is_none().then(|| starting_paper(s, p, &mut start));
+    let current = settings_over(SET, start, &json!({}))?;
     let mut set = current.clone();
     set.tile_origin = if recorded_switch_or(p, "reset", false, SET)? {
         TileOrigin::default()
@@ -127,6 +130,9 @@ fn set_origin(s: &mut Session, p: &Value) -> Result<Value> {
     set.check().map_err(|e| pdf_error(SET, e))?;
     if set != current {
         let stored = to_json(&set)?;
+        if let Some(paper) = paper {
+            s.note_journal(STARTING_PAPER, paper);
+        }
         s.edit("Print Tiling", |d, _| {
             d.print_setup = Some(stored);
             Ok(())

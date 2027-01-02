@@ -26,7 +26,8 @@ use vectorcraft_doc::separated::{InkPlate, PlatesStopped, Separated};
 use vectorcraft_doc::swatches::{ShownArt, node_paints};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, Knockout, MAX_INLINE_DEPTH, MeshCorner, Node, NodeKind, PatternDef,
-    PlacedDocument, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol, cancel,
+    PlacedDocument, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol,
+    VariantLookup, cancel,
 };
 
 pub(super) use vectorcraft_doc::swatches::override_paints;
@@ -865,9 +866,13 @@ impl<'m, 'a> IsolatedCopies<'m, 'a> {
         if drawn.isolated {
             self.point_at_copies(n, drawn.repainted);
         }
-        let repeat = matches!(n.kind, NodeKind::Repeat(_)).then_some(self.masks.doc);
+        let repeat = matches!(n.kind, NodeKind::Repeat(_));
         for c in n.children_mut().into_iter().flatten() {
-            keep_template_name(c, repeat, |c| self.visit(c, drawn));
+            let name = if repeat { self.masks.template_name(c) } else { None };
+            self.visit(c, drawn);
+            if repeat {
+                self.masks.keep_template_name(c, name);
+            }
         }
     }
 
@@ -1988,6 +1993,8 @@ fn keep_unsliced_copies(source: &Document, d: &mut Document, copies: &BTreeMap<S
 /// Copies named definitions once per plate, preserving sharing and cycles.
 struct MaskArt<'a> {
     doc: &'a Document,
+    /// The symbol variants of [`Self::doc`].
+    variants: VariantLookup,
     taken: BTreeSet<String>,
     symbol_defs: BTreeMap<&'a str, &'a Symbol>,
     pattern_defs: BTreeMap<&'a str, &'a PatternDef>,
@@ -2161,6 +2168,19 @@ impl MaskBrushes {
 }
 
 impl<'a> MaskArt<'a> {
+    /// The name by which a Template Repeater of the document finds the area that its source `n` fills.
+    fn template_name(&self, n: &Node) -> Option<String> {
+        template_name_in(n, |symbol| self.variants.base_symbol(self.doc, symbol)).map(str::to_owned)
+    }
+
+    /// Makes `n`, a source of a repeat that can show a copy of its symbol now, keep the `name` that
+    /// [`Self::template_name`] gave for it before.
+    fn keep_template_name(&self, n: &mut Arc<Node>, name: Option<String>) {
+        if template_name_in(n, |symbol| self.variants.base_symbol(self.doc, symbol)) != name.as_deref() {
+            Arc::make_mut(n).name = name;
+        }
+    }
+
     /// `placed`: the art of the files placed in `doc` ([`MaskBrushes::used_placed_art`]).
     fn new<'p>(doc: &'a Document, brush_resources: &'a MaskBrushes, placed: impl Iterator<Item = &'p Arc<Node>>) -> Self {
         let mut symbol_defs = BTreeMap::new();
@@ -2203,6 +2223,7 @@ impl<'a> MaskArt<'a> {
         }
         Self {
             doc,
+            variants: VariantLookup::default(),
             taken,
             symbol_defs,
             pattern_defs,
@@ -2624,22 +2645,13 @@ fn keep_mask_art(n: &mut Arc<Node>, masks: &mut MaskArt<'_>) {
     if let Some(mask) = node.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
         masks.prepare_copy(&mut mask.art);
     }
-    let repeat = matches!(node.kind, NodeKind::Repeat(_)).then_some(masks.doc);
+    let repeat = matches!(node.kind, NodeKind::Repeat(_));
     for child in node.children_mut().into_iter().flatten() {
-        keep_template_name(child, repeat, |child| keep_mask_art(child, masks));
-    }
-}
-
-/// Runs `change`, which can point `n` at a copy of its symbol. When `n` is in a repeat of the document
-/// `repeat`, it keeps the name by which a Template Repeater finds the area it fills.
-fn keep_template_name(n: &mut Arc<Node>, repeat: Option<&Document>, change: impl FnOnce(&mut Arc<Node>)) {
-    if repeat.is_none() {
-        return change(n);
-    }
-    let name = template_name_in(n, repeat).map(str::to_owned);
-    change(n);
-    if template_name_in(n, repeat) != name.as_deref() {
-        Arc::make_mut(n).name = name;
+        let name = if repeat { masks.template_name(child) } else { None };
+        keep_mask_art(child, masks);
+        if repeat {
+            masks.keep_template_name(child, name);
+        }
     }
 }
 
@@ -2985,6 +2997,42 @@ mod mask_tests {
             let copy = if masked { "Star.opacity-mask" } else { "Star.isolated" };
             assert_eq!(sources, [(copy.to_owned(), Some("Star".to_owned()))], "masked: {masked}");
         }
+    }
+
+    /// Many sources of a repeat that each draw a variant of one symbol keep its name on copies of their
+    /// symbols, with one read of the document's symbols.
+    #[test]
+    fn many_sources_that_draw_variants_are_named_with_one_read_of_the_symbols() {
+        use vectorcraft_doc::{NodeId, SymbolVariant, symbols_read};
+
+        const COUNT: usize = 100;
+        let mut doc = Document::new(100.0, 100.0);
+        let art = Arc::new(Node::group(doc.alloc_id(), vec![]));
+        let symbols: Vec<String> = (0..COUNT).map(|i| format!("Star {i}")).collect();
+        for name in &symbols {
+            doc.symbols.push(Symbol { name: name.clone(), art: art.clone(), dynamic: true });
+            doc.set_symbol_variant(name, Some(&SymbolVariant { of: "Star".into(), swaps: vec![] }));
+        }
+        // The base symbol is the last one, so that a search for it passes all the others.
+        doc.symbols.push(Symbol { name: "Star".into(), art, dynamic: true });
+        let instance = |symbol: String| Arc::new(Node::new(NodeId(1), NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::IDENTITY }));
+        let brushes = MaskBrushes::new(&doc);
+        let masks = MaskArt::new(&doc, &brushes, std::iter::empty());
+        let before = symbols_read();
+        let mut names = vec![];
+        for symbol in &symbols {
+            let name = masks.template_name(&instance(symbol.clone()));
+            let mut copy = instance(format!("{symbol}.isolated"));
+            masks.keep_template_name(&mut copy, name);
+            // A source that has its name already is not copied.
+            let kept = copy.clone();
+            masks.keep_template_name(&mut copy, Some("Star".to_owned()));
+            assert!(Arc::ptr_eq(&copy, &kept), "{symbol}");
+            names.push(copy.name.clone());
+        }
+        let (read, held) = (symbols_read() - before, doc.symbols.len());
+        assert!(read <= held, "{read} symbols read, {held} in the document");
+        assert_eq!(names, vec![Some("Star".to_owned()); COUNT]);
     }
 
     #[test]

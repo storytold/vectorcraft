@@ -92,11 +92,16 @@ pub(crate) fn is_listed(family: &str, style: &str) -> bool {
     !family.trim().is_empty() && !vectorcraft_text::is_generic_family(family) && family.len() <= MAX_NAME && style.len() <= MAX_NAME
 }
 
+/// Whether a caller is shown `path` whole: always without automation read roots, with them only when
+/// it may read the path.
+fn is_shown_whole(path: &Path) -> bool {
+    crate::file_access::current().is_none() || crate::file_access::check_read(path).is_ok()
+}
+
 /// `path` as a caller is shown it: with automation read roots, a path outside them is given as its
 /// file name.
 pub(crate) fn shown(path: &Path) -> String {
-    let readable = crate::file_access::current().is_none() || path.to_str().is_some_and(|p| crate::file_access::check_read(p).is_ok());
-    let shown = if readable { Some(path.as_os_str()) } else { path.file_name() };
+    let shown = if is_shown_whole(path) { Some(path.as_os_str()) } else { path.file_name() };
     shown.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
@@ -195,10 +200,9 @@ pub fn fonts_next_to_document(st: &DocState, rules: Option<&findfiles::Rules>) -
     // absolute against the working folder when the path is relative. It is
     // offered when a search may start there, as far as the rules tell without listing a folder.
     let beside = st.path.as_deref().or(st.links_from.as_deref());
-    let dir = Path::new(beside?).parent()?.join("Fonts");
-    let dir = super::fileio::absolute_path(&dir.to_string_lossy());
+    let dir = super::fileio::absolute_path_of(&Path::new(beside?).parent()?.join("Fonts"));
     // A confined caller is offered only a folder it may read.
-    if crate::file_access::check_read(&dir).is_err() || !Path::new(&dir).is_dir() {
+    if crate::file_access::check_read(&dir).is_err() || !dir.is_dir() {
         return None;
     }
     let system;
@@ -209,7 +213,9 @@ pub fn fonts_next_to_document(st: &DocState, rules: Option<&findfiles::Rules>) -
             &system
         }
     };
-    std::fs::canonicalize(&dir).is_ok_and(|c| rules.refusal_unlisted(&c).is_none()).then_some(dir)
+    let offered = std::fs::canonicalize(&dir).is_ok_and(|c| rules.refusal_unlisted(&c).is_none());
+    // The offer is text, which can't name a folder whose path is not valid Unicode.
+    if offered { dir.into_os_string().into_string().ok() } else { None }
 }
 
 fn missing(s: &mut Session, _: &Value) -> Result<Value> {
@@ -421,16 +427,13 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("`{}` is not a font file the last text.findFontFiles search found", f.display())));
     }
     for f in &files {
-        crate::file_access::check_read(&f.to_string_lossy()).map_err(EngineError::Other)?;
+        crate::file_access::check_read(f).map_err(EngineError::Other)?;
     }
-    // VectorCraft's own Fonts folder: no automation root applies to it.
-    crate::file_access::unconfined(|| super::fileio::create_dir(&dir.to_string_lossy()))?;
-    let report = copy_into(&files, dir);
-    // The caller sees the Fonts folder and the copies in it only where its read roots reach.
-    let readable = |p: &Path| crate::file_access::current().is_none() || p.to_str().is_some_and(|p| crate::file_access::check_read(p).is_ok());
+    let report = copy_into_own(&files, dir)?;
+    // With automation read roots, the caller sees the Fonts folder and the paths of the copies in it only inside them.
     let pairs = |v: &[(PathBuf, PathBuf)]| v.iter().map(|(from, to)| json!({ "from": from.to_string_lossy(), "to": shown(to) })).collect::<Vec<_>>();
     let mut out = json!({
-        "folder": readable(dir).then(|| dir.to_string_lossy()), "copied": pairs(&report.copied), "kept": pairs(&report.kept),
+        "folder": is_shown_whole(dir).then(|| dir.to_string_lossy()), "copied": pairs(&report.copied), "kept": pairs(&report.kept),
         "skipped": report.skipped.iter().map(|(file, why)| json!({ "file": shown(file), "reason": why })).collect::<Vec<_>>(),
     });
     if !report.copied.is_empty() || !report.kept.is_empty() {
@@ -481,6 +484,13 @@ fn add_font_files_includes_the_rescan_warning_in_the_copy_report() {
         include_rescan_result(&mut out, &scan);
         assert!(out.get("warning").is_none());
     }
+}
+
+/// [`copy_into`] VectorCraft's own Fonts folder `dir`, which is made when it isn't there. No automation root
+/// applies to making it.
+pub(crate) fn copy_into_own(files: &[PathBuf], dir: &Path) -> Result<CopyReport> {
+    crate::file_access::unconfined(|| super::fileio::create_dir(dir))?;
+    Ok(copy_into(files, dir))
 }
 
 /// Copy `files` into `dir`, never replacing a file there ([`super::fileio::copy_new`]): the names
@@ -550,7 +560,7 @@ fn copy_one(from: &Path, dir: &Path, total: &mut u64) -> std::result::Result<sup
 /// the script gate and the write guard do.
 #[cfg(not(target_arch = "wasm32"))]
 fn create_copy(from: &std::fs::File, to: &Path, fork: Option<&[u8]>) -> std::io::Result<()> {
-    crate::file_access::unconfined(|| crate::file_access::check_write_unrecorded(&to.to_string_lossy()))
+    crate::file_access::unconfined(|| crate::file_access::check_write_unrecorded(to))
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
     let Some(fork) = fork else { return vectorcraft_format::write_new_with(to, |f| copy_capped(from, f)) };
     vectorcraft_format::write_new_with(to, |_| Ok(()))?;

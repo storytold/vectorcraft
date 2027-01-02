@@ -773,7 +773,7 @@ which is false when the installed font already matches, and `families` and `face
 automation roots, because the store is outside them, and neither runs in a script. A font that you made available to
 other programs can only be removed by your own click in Create Font, and an install by automation leaves those
 programs' copy as it was: the result then has a `warning`, and your own click on **Update** brings the copy up to
-date.
+date. With two or more warnings, `warningDetails` lists each one on its own.
 Neither command needs a download setting: nothing is fetched or sent.
 
 ### Import font outlines
@@ -3845,7 +3845,7 @@ others for each chunk of the drawing, linked files included; a file whose art is
 and a mask, holds a filter, nests too deeply, is in an XML entity or takes styles that can't be kept is left out, with one
 of the `warnings`. A `<use>` of a `<symbol>` or an `<svg>` shows nothing when its `width` or `height` is zero, and neither does
 a nested `<svg>` of zero size or one of them whose `viewBox` has no width or height; what is defined in it can still be used.
-A nested `<svg>` of zero size in an XML entity is shown, with one of the `warnings`. When the elements of one that a `<use>` shows at another size nest too deeply, the copy is left out, with one of the `warnings`. A `<use>` in an SVG that an `<image>` shows doesn't show the art of another file: it is left
+A nested `<svg>` of zero size in an XML entity is shown, with one of the `warnings`. One that an `!important` `display` rule of a style sheet applies to may be shown too, with one of the `warnings`, when the style sheet can't be moved into the elements. When the elements of one that a `<use>` shows at another size nest too deeply, the copy is left out, with one of the `warnings`. A `<use>` in an SVG that an `<image>` shows doesn't show the art of another file: it is left
 out and counted too.
 Each reason an `<image>` is left out, but for `visibility="hidden"`, gives one of the `warnings`: a damaged data URL or
 one of a type that isn't read, a TIFF with more pixels than may be decoded, an SVG image that can't be read or has no
@@ -22952,7 +22952,8 @@ start every document with the defaults.
   `customized`, `unusable` and `path`.
 - `file.newProfiles.edit {name}` opens the profile as a document and returns `document.open`'s result. A category
   without a file gets the shipped profile written first. File › Save keeps the changes, and the next `file.new` reads
-  them. A profile whose file is a link or a folder gives an error instead.
+  them. The command gives an error and writes nothing when the profile's file is a link or a folder, or when the path
+  of the folder is not valid Unicode.
 - `file.newProfiles.reset {name}` deletes the category's file, so the shipped profile applies again, and returns
   `{name, reset}`. `reset` is false when there was no file. A link is removed and the file it leads to is kept; a
   folder is not deleted, and the command gives an error. A copy of the profile that is open stays open.
@@ -25502,7 +25503,9 @@ selects, and the selected objects that are object slices. `slice.list` reports b
 stays on the object in the group, which has a new id, so it covers the object without its marks. The group stands for
 that slice: selecting the group selects the slice, and `slices` takes the id of either one. `object.slice.make` adds no
 second slice to the group, `object.slice.move` moves the marks too, and `object.slice.release` selects the group,
-or in isolation mode the outermost such group inside the isolated object, or else the object. This holds while the group
+or in isolation mode the outermost such group inside the isolated object, or else the object. In isolation mode
+`object.slice.move` leaves the marks outside the isolated object where they are. `object.slice.release` does not select
+the group of a hidden or locked object. This holds while the group
 has just the object and, above it, its marks, the marks are unfilled lines in a group with the name `Trim Marks`, and
 neither group is a clipping group (VectorCraft's own rule).
 `object.slice.release` (an object slice leaves its object, a user slice becomes an unpainted rectangle),
@@ -25796,7 +25799,7 @@ The result contains `checks` for `fonts`, `text`, `links` and `resolution`, each
 (`passed`, `failed`, `notChecked`), finding `count` and `notChecked` count. `findings` give a
 `code`, canvas `ids` and `name`; link findings also carry `sourceId`, and resolution findings
 carry `effectivePpi` and `threshold`. `outputWarnings` carries the Print preview's output/settings
-warnings. For PDF in a CMYK document it carries the PDF export's warning about the document's RGB
+warnings, and those about linked images that print without the color they are given. For PDF in a CMYK document it carries the PDF export's warning about the document's RGB
 colors and images with the default settings: Output › Color conversion › No conversion writes RGB
 images in RGB, and Convert to destination with a CMYK destination, or a PDF/X-1a preset, writes them
 in CMYK. The PDF warning uses the same linked image contents as PDF export. Preflight rechecks
@@ -26600,6 +26603,88 @@ pen when that art draws nothing. When the export refuses the options or the artb
 chosen and the dialog shows why. OK checks the options and the artboard choice, and remembers the options for the
 next export; a canceled save panel writes nothing and keeps the options remembered before. When another document has
 become the active one since the dialog opened, OK closes it and writes nothing.
+
+## Labels for printers that are not installed
+
+`labelPrint.preview` draws an artboard or the selection as the black and white dots of a label, and
+`labelPrint.dryRun` gives the job that prints it. They are for label, receipt and other thermal printers that read
+TSPL, ZPL or ESC/POS and that the system does not list. A printer that the system lists is used with File › Print….
+Neither command changes the document or talks to a printer.
+
+Both take `language` (`tspl`, the default, `zpl` or `escpos`: the language in the printer's manual), `dpi` (203 by
+default; 203, 300 and 600 stand for print heads of 8, 12 and 24 dots per mm), the label's `width` (50 mm by default)
+and `length` in mm (without it, the label is as long as the picture), and what prints: the active artboard,
+`artboard` (an index) or `selection: true`. Art selected while a symbol or an opacity mask
+is edited prints too. Layers that do not print are left out, also when the selection is measured, and transparent areas
+stay white. Without a length, a TSPL printer is told that each label is as long as the picture, so
+enter the real length for separate labels: a warning says so unless `stock` is `continuous`. An ESC/POS label of more
+than 1,024 dots across has a warning too, since many receipt printers take no more.
+
+`size` is `fit` (the default: as large as the label allows) or `actual`, which is an error when the art does not fit.
+`turn` turns the picture clockwise by 0, 90, 180 or 270 degrees. `dither` is `diffusion` (the default), `pattern` or
+`none`; with `none`, each pixel darker than `threshold` (1 to 255, 128 by default) prints. Use `none` for bar codes
+and small text, whose edges a dither breaks up. `darkness` (0 to 15 in TSPL, 0 to 30 in ZPL), and `stock` (`gap` for
+separate labels or `continuous`) stay as the printer is set when they are left out; ESC/POS takes neither. In ZPL, a
+given `darkness` also sets the relative darkness, which the printer adds to it, to 0. `gap` is the
+space between separate labels in mm, which TSPL sends with `stock: "gap"`. `copies` is 1 to 1,000.
+
+`labelPrint.preview` returns `language`, the label's `width` and `length` in dots, `black` (the dots that print) and
+`warnings`, and with `image: true` the label as a PNG in `dataBase64`, a pixel a dot. `labelPrint.dryRun` returns the
+job's commands as `transcript`, with the data of a picture as its size, `bytes`, `width`, `length` and `warnings`, and
+with `data: true` the job itself in `dataBase64`. A blank label is an error there and a warning in the preview.
+
+```json
+{"name":"run_command","arguments":{"command":"labelPrint.preview","params":{"width":50,"length":30,"image":true}}}
+{"name":"run_command","arguments":{"command":"labelPrint.dryRun","params":{"language":"zpl","width":100,"length":150,"dither":"none"}}}
+```
+
+File › Print Label… (`ui.labelPrintDialog`) opens the `labelPrint` dialog. Its fields have the names of the keys above;
+`stock` is also `printer` (as the printer is set), `artboard` is `active` or an index as text, `turn` is text, and
+`source` is `artboard` or `selection`. Settings that the language does not take are hidden. The dialog shows the dots
+that will print, and makes them again when a field, the selection or the document changes. Dry Run
+(`ui.labelPrintDryRun`) shows the commands of the job that prints these dots, and Print Label sends that job. When a
+linked file has changed since, open the dialog again to read it. Done, Dry Run and Print Label remember the settings on
+this computer, except for `artboard`, which is `active` when the dialog opens again; the document keeps none of them.
+Done and Dry Run by a control or MCP request leave the remembered `connection`, `address`, `serialPort`, `baud` and
+`flow` as they were.
+
+Print Label, in the desktop app only, sends the job of `labelPrint.dryRun` to the printer. It is experimental: it has
+not been tried on a printer. `connection` is `network` (`address`: `host` or `host:port`, port 9100 by default, a raw
+socket) or `serial` (`serialPort`, `baud`, 115200 by default, and `flow`: `software`, the default, `hardware` or
+`none`). Use the speed that the printer's manual gives. A Bluetooth printer that the system has paired as a serial port
+is reached as one. Serial ports are not available in the Flatpak, and printers on USB are not reached: use File › Print…
+for those. Most printers can print their own settings with their address. On macOS, the system asks at the first job
+whether VectorCraft may reach devices on the local network.
+
+`printer` lists the last 12 printers that Print Label was pressed for, also when the send failed, as
+`network:<address>` or `serial:<port>`. Choosing one loads the `connection`, `address`, `serialPort`, `baud`, `flow`,
+`language`, `dpi`, `darkness`, `width`, `length`, `stock` and `gap` last used with it, except for the fields that the
+same `ui.dialog.set` request gives. The other fields, such as `copies`, stay as they are. A field that the dialog does not show yet is refused: choose the
+printer, the connection or the language first, and set the fields that it shows in a later request.
+
+The job goes out in the background while the dialog shows its progress. Connecting over the network may take 5 seconds
+and opening a serial port 20 seconds, and a cancel ends either. The send fails when the printer takes no data for a
+minute. The dialog then reports the bytes sent and the address or serial port
+they went to, or why the send stopped. What the printer answers is not read, so the dialog cannot tell whether a label
+came out. When the connection fails after a part of the job went out, turn the printer off and on before the next label.
+
+After the last byte, the connection stays until a network printer closes its side or a serial port has sent everything
+out, because the end of the job can still wait in this computer. The button is Stop Waiting then. It ends the wait, which
+can cut off the end, and the result says that the printer has not confirmed that it took all of the job. Some network
+printers never close their side: stop waiting once the label has come out. A serial port that the system is
+still opening for a job, or that still sends one, takes no other job until then, also after a cancel.
+
+While a job goes out, the button is Cancel Printing. Until the commands that print have begun, a cancel makes the
+printer drop what it has received. A small label often goes out at once, so a cancel can come too late. An ESC/POS
+printer prints while it receives, so a part of the label can come out. A message says so, also when the dialog has
+closed. A cancel does not take back settings: the printer
+keeps the darkness, and in TSPL the label size and the gap, that a job has set. Done is refused while a job goes out, and
+closing the dialog cancels it if the commands that print have not begun. If they have, the connection stays for up to ten
+minutes, and Print Label shows the same send when it opens again.
+
+Only the person at the keyboard starts a send or stops the wait for the printer: a press of Print Label or Stop Waiting
+by a control or MCP request, or by input they inject, is refused. Automation can preview and dry-run a label, and cancel
+one that is being sent.
 
 ## Cut jobs
 
@@ -28086,7 +28171,8 @@ current ones): the copies, artboards, paper, orientation, placement, scaling and
 bleed, composite, separations or In-RIP Separations output, graphics and colour management options of File › Print. The paper it keeps
 (`media`, `width`, `height`) is also kept in the preferences: File › Print opens and the print commands start on it for a document with no print
 settings of its own, such as a new document or an opened PDF or SVG. With none kept, that document is on the
-paper of the system's region: Letter in such regions as the United States, Canada and Mexico, and A4 elsewhere. A headless server keeps the paper only until it ends. `print.preview
+paper of the system's region: Letter in such regions as the United States, Canada and Mexico, and A4 elsewhere. A headless server keeps the paper only until it ends. A recorded `print.setup`
+or `print.tiling.set` step that takes its paper from the preferences or the region plays back on that same paper. Its journal entry holds that paper as `recordedPaper`. Outside a replay both commands accept the key, refuse a value that is no paper, and otherwise run as they do without it. `print.preview
 {settings?, format?}` lays the job out without printing. It reports `pages` and one copy's `sheets`, each with its page size,
 scale, the `transform` from the document onto the page (pt, y down), the document `area` it prints, its `trim` box on the page
 and, with copies per sheet, each copy's artboard on the page (`copies`) and its offset from the first copy in page
@@ -32355,7 +32441,9 @@ read (it is too large) or holds another format or version, it is left as it is; 
 `plugin.setEnabled` returns `saved: false` when its change isn't in the plug-in folder: the session has none (a server
 confined with `--automation-read-root` or `--automation-write-root`), the list there can't be read or written, or it
 already holds 1,000 plug-ins, as another window may have saved it. The
-change stays in the process and is saved with the next change that saves, and the app shows a status message. When
+change stays in the process and is saved with the next change that saves, or when the command is given again with the
+plug-in's `id` or its `file`, and the app shows a status message. A later choice for the same plug-in replaces the one
+that isn't saved yet: a plug-in turned off while the list was full, and then turned on, stays on once the list has room. When
 Disable and Continue can't save the plug-in it turns off, this launch skips it and the next launch asks again.
 
 ```json
@@ -32684,6 +32772,7 @@ drawn just before it stays. One sharp turn alone, a step of two right angles and
 as drawn. These are VectorCraft's own values. `path.freehand` itself fits the points it is given.
 
 `tool.settings {tool?}` opens the settings of a tool, or of the active tool without `tool`, in the desktop app.
+Edit › Keyboard Shortcuts lists it as Tool Settings…, for the active tool, with no default shortcut.
 It does what the last row of the menu that a right click on the tool's button opens does. For
 `selection` this is Selection Tool Settings (dialog `selectionToolSettings`), whose fields are the preferences
 `marqueeSelection`, `objectSelectionByPathOnly`, `typeSelectionByPathOnly`, `selectInsideUnfilledShapes`,

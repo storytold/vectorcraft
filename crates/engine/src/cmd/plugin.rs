@@ -2131,11 +2131,7 @@ fn load_path(path: &str) -> Result<(Plugin, Vec<u8>)> {
     let file = std::path::Path::new(path);
     let opened = opened_check(crate::file_access::ScopeHandle::capture());
     let bytes = if registry::is_js_package(file) {
-        let allow = |script: &std::path::Path| match script.to_str() {
-            Some(script) => crate::file_access::check_read(script),
-            None => Err(format!("automation path rejected: {} isn't valid text", script.display())),
-        };
-        registry::read_js_package_bound(file, &allow, &opened).map_err(err)?
+        registry::read_js_package_bound(file, &crate::file_access::check_read, &opened).map_err(err)?
     } else {
         let bound = |f: &std::fs::File| registry::check_opened(&opened, f, file);
         crate::store::read_capped_checked(file, limits.max_module_bytes as u64, bound).map_err(EngineError::Other)?
@@ -2662,19 +2658,7 @@ fn start_folder_files_here(s: &Session, folder: &str, only: Option<&std::path::P
     let scope = crate::file_access::ScopeHandle::capture_now();
     let check_opened = opened_check(scope.clone());
     let opened = move |path: Option<&std::path::Path>| check_opened(path).map_err(mark_folder_denial);
-    let allow = move |f: &std::path::Path| {
-        scope
-            .clone()
-            .run(|| match f.to_str() {
-                Some(f) => crate::file_access::check_read(f),
-                // A lossy name would check another file than the one loaded, so such a file loads only
-                // where no read is checked: without roots and outside a script's command.
-                None if crate::file_access::current().is_some() => Err(format!("automation path rejected: {} isn't valid text", f.display())),
-                None if crate::file_access::in_script_command() => Err(format!("Script file access denied: {} isn't valid text", f.display())),
-                None => Ok(()),
-            })
-            .map_err(mark_folder_denial)
-    };
+    let allow = move |f: &std::path::Path| scope.clone().run(|| crate::file_access::check_read(f)).map_err(mark_folder_denial);
     // The modules start loading once the loads queued before them are done.
     let listed = match only {
         Some(file) => registry::FolderLoad::list_file(file, allow, opened),
@@ -3143,6 +3127,8 @@ fn listed_file(s: &Session, file: String) -> String {
     let mut listed: Vec<String> = safe_mode::disabled()
         .into_iter()
         .chain(safe_mode::previous())
+        // One whose unsaved choice is given again or replaced can be in no list any more.
+        .chain(safe_mode::unsaved_choices())
         .filter_map(|i| i.file)
         .chain(registry::list().iter().filter_map(|p| p.source().map(str::to_string)))
         .chain(failed_loads(s).into_iter().map(|(f, _, _)| f))
@@ -3187,7 +3173,10 @@ fn set_enabled(s: &mut Session, p: &Value) -> Result<Value> {
     // The list is changed and saved in one turn on the plug-in store, so that an install in another
     // process doesn't change the store in between.
     let turn = s.plugin_store_turn().ok();
-    if enabled && !safe_mode::disabled().iter().any(|i| items.iter().any(|item| i.same(item))) {
+    // A plug-in that is on here, while the list that says so could not be saved, can be turned on again to save it, by
+    // its id or its file. One whose turning off waits for room in the list can be turned on, and then no longer waits.
+    let listed = |list: Vec<safe_mode::Item>| list.iter().any(|i| items.iter().any(|item| i.same(item)));
+    if enabled && !listed(safe_mode::disabled()) && !listed(safe_mode::unsaved_choices()) {
         return Err(bad(C, "that plug-in isn't disabled (see plugin.safeMode)"));
     }
     let mut changed = false;
@@ -3475,7 +3464,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Enable on Re-launch",
             [],
             None,
-            "{id | file: a plug-in as plugin.safeMode's disabled lists it or as plugin.list's source or failed names it (under automation read roots, a file outside them by the file name shown, when no other listed file has it), enabled: bool} turn a plug-in on or off for the next launch (Help › Safe Mode's Enable on Re-launch); nothing loads, unloads or is uninstalled now. Turning on by id also turns on the file the plug-in is stored in. Turning on one that isn't disabled is an error. plugin.install of a disabled plug-in turns it on → {changed, saved: false when the change isn't in the plug-in folder for the next launch (a session without one, or the list there can't be read or written or is full; it is saved with the next change that saves), disabled}",
+            "{id | file: a plug-in as plugin.safeMode's disabled lists it or as plugin.list's source or failed names it (under automation read roots, a file outside them by the file name shown, when no other listed file has it), enabled: bool} turn a plug-in on or off for the next launch (Help › Safe Mode's Enable on Re-launch); nothing loads, unloads or is uninstalled now. Turning on by id also turns on the file the plug-in is stored in. Turning on one that isn't disabled is an error, except one turned on or off earlier, named by its id or its file, whose change isn't saved yet: the last choice is the one that is saved. plugin.install of a disabled plug-in turns it on → {changed, saved: false when the change isn't in the plug-in folder for the next launch (a session without one, or the list there can't be read or written or is full; it is saved with the next change that saves), disabled}",
             always,
             set_enabled
         ),

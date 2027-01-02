@@ -115,7 +115,8 @@ impl Realm {
     /// source parsed ([`Realm::set_source_parsed`]) and the rejections noted since
     /// [`Realm::join_run`]. With a `depth` above 0 it counts that many nested runs under it, and none
     /// of its host functions can wait. A depth at or above the re-entry limit ends the call
-    /// with [`LimitKind::Reentry`]. A built-in function or a proxy runs here, for at most
+    /// with [`LimitKind::Reentry`]. A call that cannot begin leaves `fuel` as it is
+    /// ([`Realm::fuel_left`]). A built-in function or a proxy runs here, for at most
     /// [`Realm::set_unbroken_fuel`].
     pub fn start_call(&mut self, name: &str, args: Vec<Data>, fuel: u64, depth: usize) -> Result<(), RunError> {
         self.end();
@@ -124,7 +125,10 @@ impl Realm {
             self.interp.fuel = fuel;
             return self.outcome(Err(Abrupt::Limit(LimitKind::Reentry))).map(drop);
         }
-        self.reset_run()?;
+        if let Err(e) = self.reset_run() {
+            self.interp.fuel = fuel;
+            return Err(e);
+        }
         let cap = if depth == 0 { fuel.min(self.unbroken_fuel) } else { fuel };
         let interp = &mut self.interp;
         interp.fuel = cap;

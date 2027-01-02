@@ -1378,6 +1378,111 @@ fn convert_to_artboards_records_its_offset() {
     assert_eq!(older.doc().unwrap().doc.artboards[1].rect, craft_geom::Rect::new(1000.0, 0.0, 1100.0, 50.0));
 }
 
+/// The commands that save print settings in a document without any record the paper that they start on, so a
+/// replay saves the same one whatever paper the region and the preferences then give. They record none when the
+/// document has settings already, and a live call takes the paper of the preferences.
+#[test]
+fn saved_print_settings_keep_their_paper_in_a_replay() {
+    use vectorcraft_engine::cmd::print::Region;
+
+    let steps = [
+        ("print.setup", json!({"settings": {"copies": 3}})),
+        ("print.setup", json!({"preset": "[Default]"})),
+        ("print.tiling.set", json!({"origin": [10, 10]})),
+    ];
+    for (id, params) in steps {
+        for kept in [None, Some("a5")] {
+            let case = format!("{id} {params}, kept: {kept:?}");
+            let mut s = Session::new();
+            s.use_print_region(&Region::from_tag("de-DE"));
+            s.execute("file.new", &json!({"width": 300, "height": 200, "created": null})).unwrap();
+            s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+            if let Some(media) = kept {
+                s.prefs.last_print_paper.insert("media".into(), json!(media));
+            }
+            s.execute(id, &params).unwrap();
+            // The [Default] preset is on the paper of the region.
+            let paper = kept.filter(|_| params.get("preset").is_none()).unwrap_or("a4");
+            let media = |s: &Session| s.doc().unwrap().doc.print_setup.as_ref().unwrap()["media"].clone();
+            assert_eq!(media(&s), paper, "{case}");
+            s.execute("print.setup", &json!({"settings": {"reverse": true}})).unwrap();
+            assert_eq!(s.journal.last().unwrap().1, json!({"settings": {"reverse": true}}), "{case}: saved settings have a paper");
+
+            let mut replay = Session::new();
+            for (id, p) in &s.journal {
+                replay.replay(id, p).unwrap_or_else(|e| panic!("{case}: {id}: {e}"));
+            }
+            assert_eq!(documents(&replay), documents(&s), "{case}");
+
+            // Run live, the recorded step starts on the paper of the preferences and records that one.
+            let recorded = s.journal.iter().find(|(step, _)| step == id).unwrap().1.clone();
+            assert_eq!(recorded["recordedPaper"]["media"], paper, "{case}");
+            let mut live = Session::new();
+            live.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+            live.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+            live.execute(id, &recorded).unwrap();
+            assert_eq!(media(&live), "letter", "{case}");
+            let set = live.doc().unwrap().doc.print_setup.clone().unwrap();
+            let started = json!({"media": "letter", "width": set["width"], "height": set["height"]});
+            assert_eq!(live.journal.last().unwrap().1["recordedPaper"], started, "{case}: the paper of this run, whole");
+
+            // A step of an older version has no paper, and takes that of the preferences.
+            let mut older = Session::new();
+            older.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+            older.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+            older.replay(id, &params).unwrap();
+            assert_eq!(media(&older), "letter", "{case}");
+        }
+    }
+}
+
+/// Outside a replay, `print.setup` and `print.tiling.set` refuse a recorded paper that a replay could not start on,
+/// and record nothing. With a paper that reads, a step that saves no settings replays to the same document.
+#[test]
+fn a_recorded_paper_that_does_not_read_is_refused_outside_a_replay() {
+    let good = json!({"media": "a4", "width": 595.0, "height": 842.0});
+    let bad = [
+        json!("a4"),
+        json!([595, 842]),
+        json!({"media": "a4", "width": "595", "height": 842.0}),
+        json!({"media": "a4", "width": null, "height": 842.0}),
+        json!({"media": "no such paper", "width": 595.0, "height": 842.0}),
+        // One without all three keys would take the others from the paper that the replay has.
+        json!({"media": "a4", "width": 595.0}),
+        json!({"width": -1.0}),
+        json!({}),
+        json!({"media": "custom", "width": -1.0, "height": 842.0}),
+    ];
+    for (id, step) in [("print.setup", json!({})), ("print.tiling.set", json!({"reset": true}))] {
+        let with = |paper: &serde_json::Value| {
+            let mut params = step.clone();
+            params["recordedPaper"] = paper.clone();
+            params
+        };
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200, "created": null})).unwrap();
+        let before = s.journal.len();
+        for paper in &bad {
+            match s.execute(id, &with(paper)) {
+                Err(vectorcraft_engine::EngineError::BadParams { cmd, msg }) => {
+                    assert_eq!(cmd, id, "{paper}");
+                    assert!(msg.starts_with("recordedPaper "), "{id} {paper}: {msg}");
+                }
+                other => panic!("{id} {paper}: {other:?}"),
+            }
+        }
+        assert_eq!(s.journal.len(), before, "{id}: a refused step is not recorded");
+        s.execute(id, &with(&good)).unwrap();
+        assert_eq!(s.doc().unwrap().doc.print_setup, None, "{id} saves nothing");
+        assert_eq!(s.journal.last().unwrap(), &(id.to_string(), with(&good)), "{id}: the step keeps the paper it was given");
+        let mut replay = Session::new();
+        for (step, p) in &s.journal {
+            replay.replay(step, p).unwrap_or_else(|e| panic!("{id}: {step}: {e}"));
+        }
+        assert_eq!(documents(&replay), documents(&s), "{id}");
+    }
+}
+
 #[test]
 fn a_batch_that_opens_a_new_document_is_journaled_and_replays() {
     let mut s = Session::new();

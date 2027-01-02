@@ -112,8 +112,8 @@ pub use encode::{
 };
 pub(crate) use encode::{anti_alias, background, encode_with_notes_and_base, encode_with_warnings_and_base, folder_of, with_single_artboard};
 pub(crate) use export::{
-    EXPORT_PARAMS, HeldArt, HiddenArtwork, ObjectCrops, OutputCrops, drawn_definitions, drawn_ids, ids_with_masks, shown_art, shows_blend_left_out,
-    shows_incomplete_effect,
+    EXPORT_PARAMS, HeldArt, HiddenArtwork, ObjectCrops, OutputCrops, drawn_definitions, drawn_ids, ids_with_masks, selected_artwork, shown_art,
+    shows_blend_left_out, shows_incomplete_effect,
 };
 pub use export::{
     NativeSelection, encode_native_into, expand_export_presets, export_doc, export_source, for_format, selection_doc, selection_page_params,
@@ -270,9 +270,9 @@ pub(crate) use access::naming_refused;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::{FOLDERS_SILENT, WRITES_LEAVE};
 pub(crate) use access::{
-    Left, UNNAMED, WriteFailed, absolute_path, create_dir, create_dir_noted, document_path, file_created, file_stamp, folder_flushed, hash_file,
-    naming_as, naming_in_error, read_document_file, read_file, read_file_head, shown_link, shown_path, source_stamp, write_file, write_file_leaving,
-    write_new_file,
+    Left, UNNAMED, WriteFailed, absolute_path, absolute_path_of, create_dir, create_dir_noted, document_path, file_created, file_stamp,
+    folder_flushed, hash_file, naming_as, naming_in_error, read_document_file, read_file, read_file_head, read_file_head_stamped, shown_link,
+    shown_path, source_stamp, write_file, write_file_leaving, write_new_file,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::{Placed, copy_new, file_metadata, hash_file_from_metadata, hash_read_allowed};

@@ -204,7 +204,9 @@ impl MappedArt {
                 None => Some(&n.appearance.effects),
             };
             let Some(e) = list.and_then(|list| list.get(index)) else { continue };
-            let reads = !names(&e.params).is_empty() || !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+            // A plug-in effect is given the paints, which a Duotone on a fill or stroke links to a swatch of the document.
+            let reads =
+                !names(&e.params).is_empty() || effects::has_plugin_effect(n) || !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
             let before = effects::graphics_work();
             let built = self.within_geometry(|| {
                 with_previews(|| {

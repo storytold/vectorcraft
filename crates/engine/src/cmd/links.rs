@@ -45,7 +45,7 @@ use vectorcraft_doc::source_icc::{InkSource, watch_inks_within};
 use vectorcraft_doc::swatches::{colorizes_transparency_with, is_process_black};
 use vectorcraft_doc::{
     Appearance, ChangedMasks, ColorMode, DataValue, Document, GraySource, ImageBlob, ImageObject, LinkInfo, LinkedPixels, Node, NodeId, NodeKind,
-    PageBox, PlacedDocument, PlacementOptions, Selection, StoredPlace, StoredRoot,
+    PageBox, PlacedDocument, PlacementOptions, Selection, StoredPlace, StoredRoot, VariantLookup,
 };
 pub use vectorcraft_flatten::plates::with_brush_art;
 pub(super) use vectorcraft_flatten::plates::{document_plate_usage, mapped_plate_names, rename_image_plates, visit_plate_images};
@@ -214,7 +214,7 @@ struct Group {
     /// The stored objects showing it: in the layers, in opacity-mask art and in the art of symbols,
     /// graph designs and patterns ([`Document::visit_stored`]), each once.
     ids: Vec<NodeId>,
-    /// The copies of those objects in the art of symbol variants ([`Document::is_variant_art`]),
+    /// The copies of those objects in the art of symbol variants ([`VariantLookup::is_variant_art`]),
     /// which that art draws and no command lists or changes.
     copies: Vec<NodeId>,
     /// Those of `ids` that can show image files only ([`stays_image`]).
@@ -612,9 +612,10 @@ fn groups_where(
         }
     };
     let mut seen = std::collections::HashSet::new();
+    let variants = VariantLookup::default();
     d.visit_stored_where(include, |n, place| {
         let Some(of) = linked(n) else { return };
-        let copy = d.is_variant_art(place.root);
+        let copy = variants.is_variant_art(d, place.root);
         if copy && ids.is_some() {
             return;
         }
@@ -871,7 +872,8 @@ pub(crate) fn keep_time_read(link: &mut LinkInfo, read: Option<crate::SourceStam
 
 fn keep_time_read_with(link: &mut LinkInfo, read: Option<crate::SourceStamp>, current: impl FnOnce(&str) -> Option<crate::SourceStamp>) {
     let time = read.filter(|stamp| link.size == Some(stamp.size)).and_then(|stamp| stamp.link_time);
-    if link.modified.is_some() && (link.modified != time || current(&link.path) != read) {
+    let unchanged = |path: &str| current(path).zip(read).is_some_and(|(now, read)| now.unchanged_since(&read));
+    if link.modified.is_some() && (link.modified != time || !unchanged(&link.path)) {
         link.modified = None;
     }
 }
@@ -1494,7 +1496,7 @@ pub(super) enum OutputArt<'a> {
     },
     AllWithReadableLinks(&'a SvgLinkChecks),
     /// Visible art for print, with the notes from the linked raster reads.
-    Print(&'a RefCell<ProfileNotes>),
+    Print(&'a RefCell<ImageNotes>),
     /// All the art but the placed documents whose keys are not given.
     Placed(&'a std::collections::HashSet<String>),
 }
@@ -1510,6 +1512,21 @@ impl OutputArt<'_> {
             Self::All | Self::Editable { .. } | Self::AllWithReadableLinks(_) => true,
             Self::Print(_) => mask.map_or(n.visible || symbol_root, |mask| !mask.disabled) && !n.is_template(),
             Self::Placed(keys) => !matches!(&n.kind, NodeKind::PlacedDocument(p) if !keys.contains(&p.key)),
+        }
+    }
+
+    /// How many notes of images [`Self::Print`] has so far.
+    pub(super) fn image_notes(self) -> usize {
+        if let Self::Print(notes) = self { notes.borrow().0.len() } else { 0 }
+    }
+
+    /// Notes that the images of the notes after the first `before` ([`Self::image_notes`]) are in the placed
+    /// file with the key `file`, or in one that it places.
+    pub(super) fn notes_are_in_file(self, before: usize, file: &str) {
+        if let Self::Print(notes) = self {
+            for note in notes.borrow_mut().0.iter_mut().skip(before) {
+                note.placed_in.get_or_insert_with(|| file.to_owned());
+            }
         }
     }
 
@@ -1784,19 +1801,12 @@ pub(super) fn output_linked_images_with_cache<'a>(
             let blobs = recovered_blobs(doc, &mut recovered, &held);
             // SVG hrefs for the exported document can follow a readable source independently
             // of the verified pixels used for output.
-            let mut printed = match art {
-                OutputArt::Print(notes) => Some(notes.borrow_mut()),
-                _ => None,
-            };
-            use_raster_sources(
-                doc,
-                (&recovered, &included),
-                base,
-                (&svg_candidates, svg_checks),
-                verify_primary,
-                decoded,
-                printed.as_deref_mut().unwrap_or(&mut notes),
-            );
+            let mut found = ImageNotes::default();
+            use_raster_sources(doc, (&recovered, &included), base, (&svg_candidates, svg_checks), verify_primary, decoded, &mut found);
+            match art {
+                OutputArt::Print(printed) => printed.borrow_mut().0.append(&mut found.0),
+                _ => found.0.into_iter().for_each(|n| notes.add(&n.path, n.note)),
+            }
             let update_masks = !recovered.is_empty();
             for recovered in recovered.into_values() {
                 if recovered.unread {
@@ -1895,10 +1905,44 @@ struct RecoveredImage {
 }
 
 impl RecoveredImage {
-    fn report_color(&self, notes: &mut ProfileNotes, included: bool, loss: Option<&str>) {
-        if included && let Some(note) = joined_image_notes(self.color_note.as_deref(), loss) {
-            notes.add(&self.link.path, note);
+    /// Adds to `notes` what the file leaves off of an image, whose id is `image` ([`ImageNotes`]).
+    fn report_color(&self, notes: &mut ImageNotes, image: Option<NodeId>, loss: Option<&str>) {
+        if let Some(note) = joined_image_notes(self.color_note.as_deref(), loss) {
+            notes.0.push(ImageNote { image, placed_in: None, path: self.link.path.clone(), note });
         }
+    }
+}
+
+/// What the linked file at `path` leaves off of an image that shows it.
+#[derive(Clone, Debug)]
+struct ImageNote {
+    /// The image's id in the document or in the placed file that holds it. The strokes of a brush draw the
+    /// images in its art under the ids that they have there. It is `None` for an image without an id.
+    image: Option<NodeId>,
+    /// The key of the placed file that holds the image, whose objects have ids of its own. For a file placed in
+    /// another one it is the key that it has there.
+    placed_in: Option<String>,
+    path: String,
+    note: String,
+}
+
+/// The color notes of linked files for each image that shows one.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ImageNotes(Vec<ImageNote>);
+
+impl ImageNotes {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The warnings for the images that `prints` takes, by the key of the placed file that holds them and
+    /// their id, and for those without an id, each file once ([`ProfileNotes::warnings`]).
+    pub(crate) fn warnings(&self, prints: impl Fn(Option<&str>, NodeId) -> bool) -> Vec<String> {
+        let mut notes = ProfileNotes::default();
+        for n in self.0.iter().filter(|n| n.image.is_none_or(|id| prints(n.placed_in.as_deref(), id))) {
+            notes.add(&n.path, n.note.clone());
+        }
+        notes.warnings()
     }
 }
 
@@ -2006,8 +2050,9 @@ fn use_raster_sources(
     (svg_candidates, svg_checks): (&SvgHrefCandidates, Option<&SvgLinkChecks>),
     verify_primary: bool,
     decoded: &mut OutputImageCache,
-    refused: &mut ProfileNotes,
+    refused: &mut ImageNotes,
 ) {
+    let own_id = |n: &Node| (n.id.0 != 0).then_some(n.id);
     let pick = |n: &Node| {
         matches!(&n.kind, NodeKind::Image(im) if im.link.as_ref().is_some_and(|link|
             sources.contains_key(&(im.key.clone(), link.pixels.clone())) || svg_candidates.contains_key(&n.id)))
@@ -2096,14 +2141,18 @@ fn use_raster_sources(
         im.key.clone_from(&source.image.key);
         // Only a source never read has its colors here.
         let Some(colors) = colors.get(&key) else {
-            source.report_color(refused, included.contains(&n.id), None);
+            if included.contains(&n.id) {
+                source.report_color(refused, own_id(n), None);
+            }
             return (out, ClipTo::Keep);
         };
         let img = &source.image;
         // A hidden image takes the pixels too, but its color is not missing from a print.
         let mut settle = |out: &mut Node| {
             let loss = colors.settle(out, awaits_file_color(n));
-            source.report_color(refused, included.contains(&n.id), loss);
+            if included.contains(&n.id) {
+                source.report_color(refused, own_id(n), loss);
+            }
         };
         if n.is_distorted_image() {
             let link = im.link.clone();
@@ -6069,9 +6118,10 @@ fn other_instances(doc: &Document, base: LinkBase, ids: &[NodeId], there: impl F
     };
     let mut given: BTreeSet<NodeId> = ids.iter().copied().collect();
     let mut more = vec![];
+    let variants = VariantLookup::default();
     doc.visit_stored(|n, place| {
         if let Some((l, key, _)) = linked(n)
-            && !doc.is_variant_art(place.root)
+            && !variants.is_variant_art(doc, place.root)
             && same_file(l, key)
             && n.id.0 != 0
             && given.insert(n.id)
@@ -6398,9 +6448,8 @@ fn copy_into_folder(from: &str, bytes: &[u8], dir: &Path) -> Result<(String, boo
     // Each name it takes is checked against the automation roots in force. The folder is the
     // document's, so a refusal names it and the file as the request may see them.
     let create = |to: &Path| {
-        let to_text = to.to_string_lossy();
-        crate::file_access::check_write(&to_text).map_err(|e| {
-            let e = fileio::naming_in_error(EngineError::Other(e), &to_text);
+        crate::file_access::check_write(to).map_err(|e| {
+            let e = fileio::naming_in_error(EngineError::Other(e), &to.to_string_lossy());
             std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
         })?;
         fileio::write_new_file_with(&to.to_string_lossy(), |f| f.write_all(bytes))
@@ -6412,10 +6461,7 @@ fn copy_into_folder(from: &str, bytes: &[u8], dir: &Path) -> Result<(String, boo
     // A name is looked up when it or the folder may be written or read. Reading is enough: the same file
     // there is used, which writes nothing.
     let may_look = |to: &Path| {
-        [dir, to]
-            .into_iter()
-            .map(Path::to_string_lossy)
-            .any(|path| crate::file_access::check_write_unguarded(&path).is_ok() || crate::file_access::check_read(&path).is_ok())
+        [dir, to].into_iter().any(|path| crate::file_access::check_write_unguarded(path).is_ok() || crate::file_access::check_read(path).is_ok())
     };
     match fileio::copy_new(source, dir, may_look, create, same) {
         Ok(Some(fileio::Placed::Copied(to))) => Ok((to.to_string_lossy().into_owned(), true)),
@@ -6771,8 +6817,9 @@ fn list_scanned(s: &Session, p: &Value, scanned: Option<Scanned>) -> Result<Valu
     let doc = with_brush_art(&st.doc);
     let (mut objects, mut nested) = (vec![], vec![]);
     let mut seen = std::collections::HashSet::new();
+    let variants = VariantLookup::default();
     doc.visit_stored(|n, place| {
-        let listed = matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)) && n.id.0 != 0 && !doc.is_variant_art(place.root);
+        let listed = matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)) && n.id.0 != 0 && !variants.is_variant_art(&doc, place.root);
         if listed && seen.insert(n.id) {
             if place.in_layers() { objects.push((n, place)) } else { nested.push((n, place)) }
         }
@@ -7834,7 +7881,7 @@ fn writable_folder(path: &str) -> Result<()> {
 fn write_numbered(dir: &str, name: &str, bytes: &[u8]) -> Result<String> {
     use std::io::Write as _;
     let create = |to: &Path| {
-        crate::file_access::check_write(&to.to_string_lossy()).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+        crate::file_access::check_write(to).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         fileio::write_new_file_with(&to.to_string_lossy(), |f| f.write_all(bytes))
     };
     match fileio::copy_new(Path::new(name), Path::new(dir), |_| true, create, |_, _| false) {
@@ -8677,7 +8724,13 @@ mod tests {
             }
             set_time(&path, 1_700_000_005, 0);
             assert_eq!(time(stamp), None, "{name}: replaced since the read");
-            assert_eq!(time(crate::SourceFile::stamp_of(&path)), Some(1_700_000_005_000), "{name}: read again");
+            let stamp = crate::SourceFile::stamp_of(&path);
+            assert_eq!(time(stamp), Some(1_700_000_005_000), "{name}: read again");
+            let other = dir.file("other");
+            write(&other, &bytes);
+            set_time(&other, 1_700_000_005, 0);
+            std::fs::rename(&other, &path).unwrap();
+            assert_eq!(time(stamp), None, "{name}: replaced by a file of the same size and time");
         }
     }
 

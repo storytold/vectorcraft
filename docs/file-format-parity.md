@@ -432,7 +432,8 @@ private editing data. VectorCraft:
   don't fit is written without them: a blend as its key objects, and repeated art once. In a copy of a symbol's art, it
   is left out with that copy, but for type whose own Transform makes the copies in an instance on the layers: that type
   keeps the Transform, its drawn look is written without the copies, with a warning, and the rest of the instance's art
-  stays. Later objects keep the room that is left.
+  stays. In an instance that has color adjustments or a Transform, such type is written as its outlines, with the
+  warning for type. Later objects keep the room that is left.
   Each object left out counts as the room it was tried with, and each path and type object left out of a copy of the art of
   a symbol, a brush or a pattern as its own anchors and bytes, at most the limit. Once these add up to twice the limit,
   no more copies are tried.
@@ -502,7 +503,8 @@ private editing data. VectorCraft:
   tiles of a large canvas, in patterns that an envelope distorts and in art cut to a clipping object, type in the art of
   a symbol instance that is in perspective or has geometry effects, color adjustments
   or effects on a fill or stroke of its own, or in a group or another instance with color adjustments or with geometry
-  effects other than Transform (type without a thread, outside live objects and nested symbols, stays type
+  effects other than Transform (type without a thread, outside live objects and nested symbols, that is no clipping path and whose own Transforms make
+  no more copies than there is room for, stays type
   in the art of an instance on the layers, a large canvas aside, that has only color adjustments and Transforms that
   move it without copies), mirrored type, turned or unevenly scaled area type and type on a path, area type in an open frame,
   type on an open path whose ends meet, area type whose wrap cannot be reconstructed from plain saved paths, compound paths, groups or blends without a spine of their own, point type of only white space without an underline or a strikethrough on a space or a tab, type of only white space that has a painted frame or path or draws a tab leader or a list marker, threads of

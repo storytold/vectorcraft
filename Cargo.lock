@@ -9301,6 +9301,7 @@ dependencies = [
  "vectorcraft-graph",
  "vectorcraft-import",
  "vectorcraft-js",
+ "vectorcraft-label-print",
  "vectorcraft-metafile",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
@@ -9787,6 +9788,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vectorcraft-label-print"
+version = "0.28.0-dev"
+dependencies = [
+ "serialport",
+ "thiserror 2.0.21",
+ "vectorcraft-label-print",
+]
+
+[[package]]
 name = "vectorcraft-mcp"
 version = "0.28.0-dev"
 dependencies = [
@@ -10254,6 +10264,7 @@ dependencies = [
  "vectorcraft-eps",
  "vectorcraft-format",
  "vectorcraft-freehand",
+ "vectorcraft-label-print",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
  "vectorcraft-quicklook",

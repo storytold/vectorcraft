@@ -74,6 +74,7 @@ pub(crate) mod intertwine;
 #[cfg(test)]
 pub(crate) use intertwine::expand_intertwines;
 pub mod kinsokusets;
+pub mod labelprint;
 pub(crate) mod layer;
 mod layerpanel;
 pub mod library;
@@ -564,6 +565,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(scripts::specs());
         v.extend(cut::specs());
         v.extend(cutjob::specs());
+        v.extend(labelprint::specs());
         v.extend(paired_pdf::specs());
         v.extend(halftone::specs());
         v.extend(perspgrid::specs());
