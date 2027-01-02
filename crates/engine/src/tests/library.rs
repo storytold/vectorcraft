@@ -697,6 +697,7 @@ fn a_library_is_not_saved_without_a_lock_file() {
     let file = dir.join("Brand.vclibrary");
     let mut library: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(library["groups"][0]["name"], "First");
+    let _ = std::fs::remove_file(dir.join("libraries.lock"));
     std::fs::create_dir(dir.join("libraries.lock")).unwrap();
 
     library["name"] = json!("Client");

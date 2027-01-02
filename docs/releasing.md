@@ -484,6 +484,10 @@ is more than 10 % (`LIMIT_PERCENT` in `release.yml`) larger than in the release 
 published release is another one, the job warns when a download is that much larger than in it. The draft
 stays, and can be published when the growth is expected.
 
+The 50 % in `release.yml` is a waiver for 0.28.0 only, against v0.27.0, recorded for the shipped-code growth of
+that cycle (+31 % to +49.4 %). It does not carry over to later releases: the limit and the size budget are to be
+revisited before 0.29.0, in follow-ups #17340, #17341 and #17342.
+
 Between releases, `download-sizes.yml` watches the size of `main`. Each night `release.yml` builds the installers
 of `main`, without those for macOS, and makes no release. `.github/scripts/nightly_sizes.py` then compares them,
 platform by platform, with the ones built for the last published release that is not a pre-release. The run fails on

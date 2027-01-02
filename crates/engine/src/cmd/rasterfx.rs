@@ -3972,6 +3972,7 @@ struct Carried {
     held: super::fileio::HiddenArtwork,
     output_files: Option<super::links::OutputFiles>,
     read_limit: Option<usize>,
+    type_edges: bool,
 }
 
 impl Carried {
@@ -3984,6 +3985,7 @@ impl Carried {
             held: hidden::held_artwork(),
             output_files: super::links::captured_output_files(),
             read_limit: super::fileio::read_limit(),
+            type_edges: super::fonts::type_edges_checked(),
         }
     }
 
@@ -3995,6 +3997,7 @@ impl Carried {
         hidden::set_held_artwork(self.held);
         super::links::set_captured_output_files(self.output_files.clone());
         super::fileio::set_read_limit(self.read_limit);
+        super::fonts::set_type_edges_checked(self.type_edges);
     }
 }
 
