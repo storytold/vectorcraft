@@ -1062,6 +1062,16 @@ impl Document {
         Ok(made)
     }
 
+    /// The rule of [`Self::keep_template_sources`] for a command that changes the nodes `ids` names in
+    /// several edits: fail when a Template Repeater around them had a source to place in `before`, the
+    /// document as it was before the first of these edits, and has none now. The document stays as it
+    /// is.
+    pub fn check_template_sources_kept(&self, before: &Self, ids: &[NodeId]) -> Result<(), DocError> {
+        let paths = before.index_paths(ids.iter().copied());
+        let templates = before.templates_with_source(paths.values().filter_map(|path| path.split_last()).map(|(_, up)| up));
+        self.templates_keep_source(&templates)
+    }
+
     /// The Template Repeaters at or above the index paths `parents` that have a source to place, with
     /// a copy of the document. `None` when there are none.
     fn before_losing_sources<'a>(&self, parents: impl Iterator<Item = &'a [usize]>) -> Option<(Vec<NodeId>, Self)> {

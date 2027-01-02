@@ -57,7 +57,7 @@ pub(crate) fn outline_placed(doc: Option<&Document>, n: &Node, clip_slices: bool
             let sym = doc.symbols.iter().find(|s| s.name == *symbol)?;
             let counted = OnceCell::new();
             let source_count = || *counted.get_or_init(|| sym.art.count_with_masks());
-            let shown = || vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+            let shown = || crate::stained_art(doc, &sym.art, n);
             // Art that `fits` turns down is not placed, so it takes no placement work. The instance's
             // own colors can change how many pieces the guides make.
             let fitting = match fits {

@@ -7,9 +7,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::placed_document::MAX_DEPTH;
-use vectorcraft_doc::{Document, LayerColor, Node, NodeId, NodeKind, PlacedDocument, Symbol, SymbolIndex, symbol_overrides};
+use vectorcraft_doc::{Document, LayerColor, Node, NodeId, NodeKind, PlacedDocument, Symbol, SymbolIndex};
 use vectorcraft_eps::HiddenObjects;
 use vectorcraft_render::DrawMark;
+use vectorcraft_render::effects::stained_art;
 use vectorcraft_render::effects::stroke::{note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
 
 use super::super::super::Affine;
@@ -435,7 +436,7 @@ impl Placer<'_> {
     /// Transform effect stays in it (the ids give those their look) or no rendering is left for it.
     fn expanded(&mut self, d: &mut Document, inst: &Node, symbol: &str, xf: Affine, nest: u32) -> Result<Option<Node>, Full> {
         let Some(art) = self.symbols.get(symbol).cloned() else { return Ok(None) };
-        let art = symbol_overrides::instance_art(&art, inst);
+        let art = stained_art(d, &art, inst);
         if keeps_seeded(&art) {
             self.work = self.work.saturating_sub(art.count_with_masks());
             self.refuse(inst, symbol);

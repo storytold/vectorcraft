@@ -2046,7 +2046,7 @@ impl Renderer {
         let mut recolored_source = false;
         let symbol = match &a.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
-                symbols.symbol(symbol).map(|s| converted_type_marked(symbols, crate::brush_fx::instance_art(&s.art, a)))
+                symbols.symbol(symbol).map(|s| converted_type_marked(symbols, effects::stained_art(doc, &s.art, a)))
             }
             _ => None,
         };

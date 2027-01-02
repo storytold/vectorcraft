@@ -723,6 +723,20 @@ fn strokes_in_type_and_symbols_are_kept() {
     assert!(shows(&out.above[0], (25.0, 0.5)) && !shows(&out.above[0], (35.0, 0.5)));
 }
 
+/// The fill of an instance stains the strokes of its art with the color that an adjustment gives that fill: black turns
+/// white, and a white stroke with no art under it is drawn below the dots.
+#[test]
+fn strokes_that_an_adjusted_stain_makes_white_are_kept() {
+    let mut d = Document::new(100.0, 100.0);
+    d.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(leaf(5, 0.0, vec![stroke(BLACK)])), dynamic: false });
+    let mut placed = Node::new(NodeId(8), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    placed.appearance.set_fill(Paint::solid(BLACK));
+    let invert = vectorcraft_doc::Effect { id: crate::addons::color::INVERT.into(), params: json!({}), visible: true };
+    placed.appearance.fill_mut().unwrap().effects.push(invert);
+    let out = without_white_strokes(&d, vec![placed], &RULES);
+    assert_eq!((out.below.len(), out.above.len()), (1, 0));
+}
+
 /// A Pathfinder effect on a symbol instance does nothing: the white strokes of its art are kept,
 /// and its opaque art still hides the strokes under it.
 #[test]

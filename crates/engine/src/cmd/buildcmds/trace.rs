@@ -1862,14 +1862,17 @@ impl TraceRun {
 }
 
 /// Put `tracing` in place of `target`, an image or its earlier tracing. The paths can cover less than the
-/// image, so the envelopes around them keep the boxes that they map from.
+/// image, so the envelopes around them keep the boxes that they map from. The tracing does not take the
+/// image's name: fails when that leaves a Template Repeater around it without a source to place.
 fn put_tracing(d: &mut Document, target: NodeId, mut tracing: Node) -> Result<()> {
     let (parent, index, _) = d.position(target).ok_or(EngineError::NoNode(target))?;
     crate::cmd::object::mark_replacement(d, &[target], &mut tracing);
-    d.keep_envelope_sources(&[target], |d| -> Result<()> {
-        d.remove(target)?;
-        d.insert(parent, index, tracing)?;
-        Ok(())
+    d.keep_template_sources(&[target], |d| {
+        d.keep_envelope_sources(&[target], |d| -> Result<()> {
+            d.remove(target)?;
+            d.insert(parent, index, tracing)?;
+            Ok(())
+        })
     })
 }
 

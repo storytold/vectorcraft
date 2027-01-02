@@ -3873,6 +3873,14 @@ fn bake_charged(d: &mut Document, n: &Node) -> Option<Node> {
     charged_to_repeaters(n.id, |_| Ok(bake_object(d, n))).ok().flatten()
 }
 
+/// Symbol instance `n`, whose fills or strokes have color adjustments, with these applied to their paints, baked. Its
+/// fill stains the art of its symbol with the adjusted color. `None` when there are no such adjustments.
+#[inline(never)]
+fn bake_adjusted_instance(d: &mut Document, n: &Node) -> Option<Node> {
+    let adjusted = crate::adjust::rows_recolored(d, n)?;
+    Some(bake_shown_or_hidden(d, &adjusted).unwrap_or(adjusted))
+}
+
 /// [`bake_object`] once a hidden `n` is counted apart. While an object bakes, each object around it keeps the
 /// frame of this function and of those down to [`bake_member`] on the stack, up to [`MAX_DRAWN_DEPTH`] times.
 /// A frame has room for every [`Node`] that its function names, so what only some objects make is made in
@@ -3884,6 +3892,10 @@ fn bake_shown_or_hidden(d: &mut Document, n: &Node) -> Option<Node> {
             FACES.set(faces);
             bake_object(d, n)
         });
+    }
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) && crate::adjust::recolors_rows(n) {
+        FACES.set(faces);
+        return bake_adjusted_instance(d, n);
     }
     let _showing = Showing::enter(n);
     // Inside an object the export leaves out, effects are baked but no instance is placed.

@@ -54,7 +54,8 @@ fn centerline(s: &mut Session, p: &Value) -> Result<Value> {
     let prepared = handed.and_then(|found| found.strokes_of(&shapes)).unwrap_or_else(|| trace(&shapes))?;
     drop(shapes);
     vectorcraft_doc::cancel::check()?;
-    let ids = s.edit("Centerline", |doc, selection| {
+    let replaced: Vec<NodeId> = if keep { vec![] } else { prepared.iter().map(|(source, _)| *source).collect() };
+    let ids = s.edit_keeping_template_sources("Centerline", &replaced, |doc, selection| {
         let mut ids = vec![];
         for (source, lines) in prepared {
             let (parent, index, _) = doc.position(source).ok_or(crate::EngineError::NoNode(source))?;

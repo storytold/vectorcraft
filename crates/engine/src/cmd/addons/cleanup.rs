@@ -414,7 +414,8 @@ fn rejoin(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !kept.is_empty() {
         let ids: Vec<NodeId> = kept.iter().map(|k| k.0).collect();
-        s.edit("Rejoin Path Pieces", |d, sel| {
+        let joined = [&ids[..], &gone[..]].concat();
+        s.edit_keeping_template_sources("Rejoin Path Pieces", &joined, |d, sel| {
             for (id, sp) in &kept {
                 set_path(d, *id, PathData::single(sp.clone()));
             }

@@ -1587,7 +1587,7 @@ pub(super) fn join_scrub(s: &mut Session, p: &Value) -> Result<Value> {
     let targets = target_paths(st, &st.selection, poly_bounds(&pts, tol));
     // Paths that cross with their ends scrubbed are trimmed there and joined (#5844).
     if let Some(TrimJoin { a: (ida, sa), b: (idb, sb), joined }) = trim_join(&st.doc, &targets, &pts, tol)? {
-        s.edit("Join", |d, sel| {
+        s.edit_keeping_template_sources("Join", &[ida, idb], |d, sel| {
             let missing = || crate::EngineError::Other("Join: a subpath went missing".into());
             *path_mut(d, ida)?.subpaths.get_mut(sa).ok_or_else(missing)? = joined;
             let pbm = path_mut(d, idb)?;
@@ -1653,7 +1653,7 @@ pub(super) fn join_scrub(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mid = pa.midpoint(pb);
     let merge = pa.distance(pb) <= tol;
-    s.edit("Join", |d, sel| {
+    s.edit_keeping_template_sources("Join", &[ida, idb], |d, sel| {
         if ida == idb && sa == sb {
             let path = path_mut(d, ida)?;
             let sp = &mut path.subpaths[sa];

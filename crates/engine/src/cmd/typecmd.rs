@@ -9,8 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, AreaFit, ChangedMasks, Document, Justify, Node, NodeId, NodeKind, PerspectiveAttachment, RubyAlign, RubyPosition,
-    RubySpan, TextObject,
+    Appearance, AppearanceItem, AreaFit, ChangedMasks, Document, Justify, Node, NodeId, NodeKind, RubyAlign, RubyPosition, RubySpan, TextObject,
 };
 use vectorcraft_flatten::own_paint::{PaintScope, outlines_add_shapes};
 
@@ -880,7 +879,7 @@ fn outlines_on_plane(d: &mut Document, holder: Option<NodeId>, n: &Node, outline
     // The copies of raised members in inline graphics keep their marks only inside an operation.
     effects::settle_raised_copies(&mut g);
     effects::fresh_ids(d, &mut g, &mut std::collections::HashSet::from([n.id]));
-    g.extras_mut().perspective = plane_attachment(n);
+    g.extras_mut().perspective = n.drawn_plane();
     d.adopt_pixels(&mut g);
     Ok(g)
 }
@@ -925,12 +924,6 @@ fn region_texts(n: &Node, out: &mut Vec<NodeId>) {
     }
 }
 
-/// The attachment to the perspective plane of type `n` for art already drawn on that plane.
-fn plane_attachment(n: &Node) -> Option<Box<PerspectiveAttachment>> {
-    let plane = n.extras().perspective.as_deref().filter(|a| !a.plane.is_empty());
-    plane.map(|a| Box::new(PerspectiveAttachment::new(&a.plane, a.depth)))
-}
-
 /// The region that type `n` in a clipping path clips to, as a path with `id` (an empty one when it
 /// clips everything away), attached to the perspective plane of the type.
 fn region_path(n: &Node, id: NodeId) -> Node {
@@ -940,7 +933,7 @@ fn region_path(n: &Node, id: NodeId) -> Node {
     });
     path.id = id;
     path.set_clipping_path(n.is_clipping_path());
-    path.extras_mut().perspective = plane_attachment(n);
+    path.extras_mut().perspective = n.drawn_plane();
     path
 }
 
@@ -1179,7 +1172,7 @@ fn outline_runs_in_place(d: &mut Document, n: &Node, pieces: &HashSet<NodeId>, p
     let (mut g, wrap_dropped) = super::flatten::carry_with_wrap(d, n, runs, true);
     note_dropped(take_joinable_wrap(&mut g, n) || wrap_dropped);
     (g.visible, g.locked) = (n.visible, n.locked);
-    g.extras_mut().perspective = plane_attachment(n);
+    g.extras_mut().perspective = n.drawn_plane();
     let gid = g.id;
     let (par, idx, _) = d.position(n.id).ok_or(EngineError::NoNode(n.id))?;
     d.remove(n.id)?;
@@ -1562,7 +1555,7 @@ fn outline_filled_type(d: &mut Document, id: NodeId) -> Result<Option<bool>> {
     if reshaped && dropped {
         return Err(EngineError::Other(REPEATER_OUTLINE_EFFECTS.into()));
     }
-    if let Some(plane) = plane_attachment(&n) {
+    if let Some(plane) = n.drawn_plane() {
         letters.extras_mut().perspective = Some(plane);
     }
     note_dropped(letters.take_text_wrap(&n));
@@ -1693,7 +1686,7 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>, 
                         queue.push_front((id, seed, if id == parts.id { runs.take() } else { None }));
                     } else {
                         // Already outlined, where the plane shows it.
-                        piece.extras_mut().perspective = plane_attachment(&n);
+                        piece.extras_mut().perspective = n.drawn_plane();
                         out.push(id);
                         if selected.contains(&id) {
                             new_sel.push(id);
