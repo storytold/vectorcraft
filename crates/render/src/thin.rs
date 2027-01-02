@@ -207,7 +207,7 @@ pub(crate) fn with_smooth_edges(ctx: &mut RenderContext, smooth: bool, draw: imp
 
 /// `path` to clip to with smooth edges, filled by the rule it has: when it has a shape thinner than a pixel
 /// under the transform `view`.
-pub(crate) fn smooth_clip<'p>(view: Affine, path: &'p BezPath, outline: Outline) -> Option<Cow<'p, BezPath>> {
+pub(crate) fn smooth_clip(view: Affine, path: &BezPath, outline: Outline) -> Option<Cow<'_, BezPath>> {
     let pixels = view * path;
     let shapes = Shapes::new(&pixels, outline);
     let fine = match shapes.split() {
