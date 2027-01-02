@@ -462,20 +462,22 @@ fn invisible_group_paint_leaves_room_to_plot_a_later_blend() {
 }
 
 /// A placed file whose baked art takes more than what is left of the limit is drawn as the file has
-/// it, with a warning.
+/// it, and counts as art left out.
 #[test]
 fn a_placed_file_whose_baked_art_does_not_fit_is_drawn_as_the_file_has_it() {
+    // The plotted runs, whether art counts as left out, and whether the plot leaves out live art.
     let draw = |baked: Option<(usize, u64)>| {
         let d = crate::tests::with_placed_file("hpgl-baked-too-large", baked.map(|(n, _)| n));
         let mut walk = Walk::new(&d, d.artboards[0].rect, 0.1);
         walk.generated = baked.map_or(0, |(_, generated)| generated);
+        let before = vectorcraft_effects::art_left_out();
         walk.node(&d.layers[0], false);
-        (walk.runs.len(), [vectorcraft_effects::REPEATER_UNDISTORTED, LIVE_LEFT_OUT].map(|w| walk.warned(w)))
+        (walk.runs.len(), [vectorcraft_effects::art_left_out() != before, walk.warned(LIVE_LEFT_OUT)])
     };
-    let (own, warned) = draw(None);
-    assert!(own > 0 && warned == [false; 2]);
-    let (all, warned) = draw(Some((200, 0)));
-    assert!(all > own && warned == [false; 2]);
+    let (own, left_out) = draw(None);
+    assert!(own > 0 && left_out == [false; 2]);
+    let (all, left_out) = draw(Some((200, 0)));
+    assert!(all > own && left_out == [false; 2]);
     // More than the whole limit, and more than what other art left of it.
     for baked in [(1_200, 0), (200, 900)] {
         assert_eq!(draw(Some(baked)), (own, [true, false]), "{baked:?}");

@@ -619,8 +619,9 @@ impl<'a> Scene<'a> {
         if !matches!(n.kind, NodeKind::Layer { clip: false, .. }) && !self.whole_tiles {
             match n.visual_bounds_with(&self.symbols) {
                 Some(b) if !overlaps(b, self.region) => {
-                    // Off the region, an object is still written when its type, or the brush art along
-                    // its strokes or those of the objects in it, can paint past its box onto the region.
+                    // Off the region, an object is still written when its type, the art of a file placed in
+                    // it, or the brush art along its strokes or those of the objects in it can paint past
+                    // its box onto the region.
                     off = true;
                     let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
                     if !overlaps(b.inflate(reach, reach), self.region) && !self.brush_art_reaches_region(n) {
@@ -1582,7 +1583,9 @@ fn cropped(img: &Image, xf: Affine, clip: Rect) -> Option<(Image, u32, u32)> {
 fn tiles_apart(def: &vectorcraft_doc::PatternDef) -> bool {
     use vectorcraft_doc::TileType;
     let tiling = matches!(def.tile_type, TileType::Grid | TileType::BrickByRow { .. } | TileType::BrickByColumn { .. });
-    let inside = shown_art(def).all(|a| painted_bounds(a).is_some_and(|b| def.tile.inflate(INSIDE_TOL, INSIDE_TOL).contains_rect(b)));
+    let tile = def.tile.inflate(INSIDE_TOL, INSIDE_TOL);
+    let inside =
+        def.file_art.is_none_or(|b| tile.contains_rect(b)) && shown_art(def).all(|a| painted_bounds(a).is_some_and(|b| tile.contains_rect(b)));
     tiling && shown_art(def).next().is_some() && inside
 }
 

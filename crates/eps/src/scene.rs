@@ -1253,9 +1253,9 @@ impl<'a> Scene<'a> {
             return;
         }
         // Off the region, an object is still written when brush art painted along its brushed
-        // strokes, or those of the objects in it, can reach the region, or when its type can
-        // paint past its box onto the region. Brush art along glyphs starts where they end, so the
-        // two add up. So does what live effects in the art add.
+        // strokes, or those of the objects in it, can reach the region, or when its type or the art
+        // of a file placed in it can paint past its box onto the region. Brush art along glyphs
+        // starts where they end, so the two add up. So does what live effects in the art add.
         let off = |b: Rect, reach: f64| !overlaps(b.inflate(1.0 + reach, 1.0 + reach), self.region);
         let reach = || {
             vectorcraft_brush::reach_within(&self.symbols, n)

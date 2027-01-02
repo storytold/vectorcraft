@@ -13,10 +13,24 @@ use vectorcraft_text::test_fonts::wedge_type;
 
 use crate::*;
 
-fn wedge(origin: Point, mitered: bool) -> Arc<Node> {
+/// Point type at `origin` with one wedge glyph that points right. With `mitered`, a black stroke
+/// extends the tip.
+pub(super) fn wedge(origin: Point, mitered: bool) -> Arc<Node> {
     let stroke = if mitered { Paint::solid(Color::BLACK) } else { Paint::None };
     let style = CharStyle { stroke, stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
     Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(wedge_type(origin, style).unwrap()))))
+}
+
+/// Area type with the glyph of [`wedge`] at (40, 100), which hangs 20 pt past the left of its area, and the boxes of
+/// the area and of the glyph.
+pub(super) fn hanging() -> (Node, Rect, Rect) {
+    let mut text = (*wedge(Point::new(40.0, 100.0), false)).clone();
+    let NodeKind::Text(t) = &mut text.kind else { panic!("expected type") };
+    let glyphs = t.cached_bounds.unwrap();
+    let area = Rect::new(glyphs.x0 + 20.0, glyphs.y0, glyphs.x1 + 20.0, glyphs.y1);
+    t.kind = TextKind::Area { frame: shapes::rectangle(area) };
+    let [area, glyphs] = [area, glyphs].map(|b| t.xf.transform_rect_bbox(b));
+    (text, area, glyphs)
 }
 
 fn square() -> Arc<Node> {
@@ -64,7 +78,7 @@ fn a_scaled_symbol_holds_the_spikes_its_types_own_stroke_covers_at_its_size() {
 }
 
 /// Unstroked type that shows the symbol named `symbol` as an inline graphic at its natural size.
-fn inline_graphic(d: &Document, symbol: &str) -> Arc<Node> {
+pub(super) fn inline_graphic(d: &Document, symbol: &str) -> Arc<Node> {
     let size = d.inline_art_bounds(symbol).unwrap().height();
     let mut t = TextObject::point(Point::new(40.0, 100.0), "", CharStyle::default());
     t.runs = vec![TextRun::inline(InlineArt::new(symbol), CharStyle { size, ..Default::default() })];
@@ -126,10 +140,7 @@ fn the_reach_of_type_holds_its_miter_spikes_in_every_object() {
 #[test]
 fn an_instance_that_only_moves_type_leaves_the_room_the_type_needs() {
     let mut d = Document::new(200.0, 200.0);
-    let mut text = (*wedge(Point::new(40.0, 100.0), false)).clone();
-    let NodeKind::Text(t) = &mut text.kind else { panic!("expected type") };
-    let glyphs = t.cached_bounds.unwrap();
-    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(glyphs.x0 + 20.0, glyphs.y0, glyphs.x1 + 20.0, glyphs.y1)) };
+    let (mut text, ..) = hanging();
     text.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
     let instance = |symbol: &str, xf| Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
     d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text.clone()) });

@@ -16222,29 +16222,35 @@ instances or of those in other objects, and an object whose masks do not fit the
 symbol instance in the art of another, the outer instance can still be written with its own effects. The Repeaters in the enabled opacity
 masks that the file holds (SVG other than SVG Tiny, PDF and print) count with the object that has the mask, for each
 object with that mask, and formats without masks do not count them. Those in the pattern tiles that its art uses (SVG,
-PDF, print, EPS and EMF) count after those in the layers. Print as Bitmap draws each Repeater with its distortion and
-effects, so it gives no such warning. A legacy
-`.ai` file (`aiVersion: "7"`) holds each distorted Repeater in the art of a linked placed document undistorted, with the
-same warning. It also holds those in the pattern tiles it writes that way, even when they fit. In the other files, a Repeater in the art of a
+PDF, print, EPS, EMF and legacy `.ai`) count after those in the layers. Print as Bitmap draws each Repeater with its distortion and
+effects, so it gives no such warning. A Repeater in the art of a
 linked placed document keeps its distortion within the same limit, which counts it before the document's own Repeaters,
-and once however often the file is placed, also when the file is only in an opacity mask of the document. The Repeaters of
+and once however often the file is placed, also when the file is only in an opacity mask, a pattern tile or the art of a
+brush of the document. The Repeaters of
 a file that does not draw count after the document's own: one placed only at 0% opacity, only with an empty frame,
 only among the original shapes of a Shaper group, only in a Repeater without copies or among the sources of a Template
-Repeater that no area draws, or only in opacity masks when the export leaves those out, as SVG Tiny 1.2, EPS, DXF, EMF, WMF, PICT and HP-GL do. A file at 0% opacity that a visible blend
+Repeater that no area draws, only in the art of brushes whose strokes do not paint, or only in opacity masks or pattern tiles that the export leaves out. SVG Tiny 1.2, EPS, DXF, DWG, EMF,
+WMF, PICT, CMX, HP-GL and legacy `.ai` leave out the masks, DXF, DWG, WMF, PICT, CMX and HP-GL leave out the tiles, and
+every export leaves out a tile inside four others. A file at 0% opacity that a visible blend
 of two or more keys can show in its steps counts as one that draws. So does one in an inline graphic that fits in its type,
 also where the export leaves the graphic out, as HP-GL does in type without geometry effects and PDF does for graphics
-more than four deep in one another. A Repeater in an opacity mask or a pattern tile of the
-placed art is written undistorted, with the warning, when the export writes that mask or tile. An export that leaves the
-mask or tile out does not write the Repeater and gives no warning about it. A file that is placed only in pattern tiles
-of the document is written undistorted too. Where a PDF file or print job has no room left
-for the distorted copies of a file, it writes the art as the file holds it, without live geometry effects, when that art
+more than four deep in one another. The Repeaters in a pattern tile of the placed art, and those of a file that has them
+only in opacity masks, count after those in the layers of the document. An export that leaves the
+mask or tile out does not write the Repeater and gives no warning about it.
+Exports apply the geometry effects and color adjustments in the art of a linked placed document at the size of the file,
+and then scale and turn the result with the placed document. An HP-GL plot applies them to the placed art instead, except
+those of a file with a distorted Repeater. They count toward the same limits as those of the document. When the placed
+document is scaled by different amounts in width and height, a distance such as that of Offset Path stretches with it,
+and can look different from the canvas, which scales it by the mean of the two. Where a PDF file or print job has no room left
+for the art of a file with its effects applied, it writes the art as the file holds it, without live geometry effects, when that art
 fits in what is left, and leaves out the copies of a Repeater that do not fit either. When that art does not fit, the
 placed document is left out. In both cases a warning says that the placed artwork exceeded the limit. Every other export,
 and every expansion of a Repeat, blend, envelope or placed document into its art, may also make 4,000,000 objects. If the art
-does not fit, the placed files with the most objects once distorted are written with the art as they hold it until the rest fits. When
+does not fit, the placed files that have the most objects with their effects applied are written with the art as they hold it until the rest fits. When
 eight such tries are not enough, all of them are. When nothing fits, the export writes the try in which the limit leaves
-out the fewest objects, and the earlier one, with more distortion, where that is equal. A placed document that is left out
-counts with the art its file holds, without the copies that a Repeater or distortion in it makes. `warnings` says when a Repeater was written without its distortion.
+out the fewest objects, and the earlier one, with the effects of more files, where that is equal. A placed document that is left out
+counts with the art its file holds, without the copies that a Repeater or distortion in it makes. `warnings` says when a Repeater was
+written without its distortion, and when other files were written without their effects.
 When a file whose art holds a distorted Repeater is placed in another placed file, the distances of effects such as Roughen
 in it do not follow the Transform effects around it. Outside placed documents, the
 art of an EPS file keeps the distortion, as an image when the Repeater does not fit. Print as Bitmap and flattened transparency draw such a Repeater. The exception is a Repeater
@@ -17607,6 +17613,17 @@ holds brushed objects by the largest such room among them (of a clip group, only
 Ignore Artboards frames the page around the art with the same room for brushed objects and for instances whose art holds
 brushed strokes, and warns when the page may cut off live effects in brush art that can't be measured. The SVG of an
 artboard also keeps an object whose effects paint onto the artboard, and an object that holds an instance when the effects in the symbol's art, or the instance's own, paint onto it.
+Exports and printing also count the art that an effect in the file of a linked placed document moves past the document's box. For
+such a document, Skip Blank Artboards looks at where the art is and not at the box, and the page of Ignore Artboards holds both.
+Both also count letters that reach past the box of the text object, symbol instance, live object or linked placed document they
+are in. Letters and brush art in an object with too much art to measure (more than 100,000 objects and anchors in it, or
+2,000,000 in all such objects) count with the room that they can take on each side of it. So do the letters of a placed
+document in an inline graphic. Skip Blank Artboards then also prints an artboard that only this room reaches.
+Printing and the exports that write pattern tiles also draw copies of a tile whose placed files, or the letters in those files,
+paint into the filled area or the next tile. They leave out the copies that only such art reaches from when the fill would need
+more than 250,000 tile positions with them. That count includes a few positions on each side of the filled area where no copy
+draws, so these copies can be left out when fewer than 250,000 copies would draw. The canvas, image exports, Print as Bitmap and
+envelopes with Distort Pattern Fills leave out all the copies that only such art reaches from.
 
 ## Expand
 
@@ -33246,8 +33263,9 @@ and EPS previews draw the envelope as the canvas does. Legacy version 7 `.ai` fi
 art when Distort Appearance is on. The art of PDF, `.ai`, SVG, EPS, EMF, WMF, PICT, CMX, DXF, DWG and HP-GL files,
 printing and Flatten Transparency also draw envelopes, blends and repeats as the canvas does when their contents have
 geometry effects. They write such an object as a group of the art it draws, also in the editing data of `.ai` files,
-where the reply's `warnings` reports it. Flatten Transparency does so only for objects it flattens and keeps the others
-as they are. The objects made this way in the art of one export, with the copies of distorted Repeaters, can number
+where the reply's `warnings` reports it. In the art of an export that writes opacity masks, a repeat, or an envelope
+without Distort Appearance, is such a group too when only the art of the masks in it has geometry effects. Flatten
+Transparency makes groups only of the objects it flattens and keeps the others as they are. The objects made this way in the art of one export, with the copies of distorted Repeaters, can number
 4,000,000 at most. Past that limit, which is VectorCraft's own, the geometry effects of the contents apply first, and
 the envelope, blend or repeat is then made from the result. An envelope, blend or repeat used as a clipping path
 whose contents have geometry effects is written as the region that the canvas clips to. Separations also print a blend between different spot colors, and a live object that holds

@@ -91,6 +91,42 @@ fn rect_node(r: Rect, fill: Color) -> Node {
     Node::path(NodeId(0), shapes::rectangle(r), Appearance::basic(Paint::solid(fill), Paint::None, 0.0))
 }
 
+/// An object of `d` that places by `xf` a file with the art `art`, whose box is `frame`. Reads are kept by
+/// `key`, so each test has its own.
+pub(crate) fn placed_file(d: &mut Document, key: &str, art: Node, frame: Rect, xf: Affine) -> Node {
+    placed_file_of(d, key, (doc(frame.width(), frame.height()), art), frame, xf)
+}
+
+/// [`placed_file`] with the definitions of `file`, such as its brushes.
+pub(crate) fn placed_file_of(d: &mut Document, key: &str, (file, art): (Document, Node), frame: Rect, xf: Affine) -> Node {
+    let p = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new(format!("{key}.vectorcraft")),
+        key: key.into(),
+        bounding: true,
+        page_box: Default::default(),
+        width: frame.width(),
+        height: frame.height(),
+        xf,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+    vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (file, art, frame));
+    d.images.insert(key.into(), blob);
+    Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)))
+}
+
+/// The box of the black square that [`file_moving_its_art`] shows.
+const MOVED_ART: Rect = Rect::new(215.0, 45.0, 225.0, 55.0);
+
+/// A file of 20 × 20 pt placed at (-60, 40), left of the first artboard. An effect on its layer moves the
+/// black square in it to [`MOVED_ART`].
+fn file_moving_its_art(d: &mut Document, key: &str) -> Node {
+    let mut layer = Node::group(NodeId(0), vec![Arc::new(rect_node(Rect::new(5.0, 5.0, 15.0, 15.0), Color::BLACK))]);
+    let right = serde_json::json!({"moveH": 270.0});
+    layer.appearance.effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params: right, visible: true }];
+    placed_file(d, key, layer, Rect::new(0.0, 0.0, 20.0, 20.0), Affine::translate((-60.0, 40.0)))
+}
+
 fn leaves(d: &Document) -> Vec<&Node> {
     let mut out = vec![];
     d.walk(|n| {
@@ -592,6 +628,16 @@ fn symbol_art_effects_are_written_where_they_draw() {
     let l = leaves(&out);
     assert_eq!(l.len(), 1);
     assert!(close(l[0].geometric_bounds().unwrap(), Rect::new(110.0, 40.0, 120.0, 50.0), 0.01), "{:?}", l[0].geometric_bounds());
+}
+
+/// A file placed off the page is written when an effect in it moves its art onto the page.
+#[test]
+fn a_placed_file_whose_art_reaches_the_page_is_written() {
+    let mut d = doc(300.0, 100.0);
+    let file = file_moving_its_art(&mut d, "pdf-art-on-the-page");
+    add(&mut d, file);
+    let boxes: Vec<_> = leaves(&roundtrip(&d)).iter().filter_map(|n| n.geometric_bounds()).collect();
+    assert!(matches!(boxes[..], [b] if close(b, MOVED_ART, 0.01)), "{boxes:?}");
 }
 
 /// An instance of a symbol with 9-slice guides, scaled to 200 × 150, is written as the canvas

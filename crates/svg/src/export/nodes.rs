@@ -6229,7 +6229,7 @@ mod placed_art_tests {
     use super::*;
     use vectorcraft_color::Color;
     use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, NodeId, PlacedDocument};
-    use vectorcraft_effects::REPEATER_UNDISTORTED;
+    use vectorcraft_effects::art_left_out;
 
     /// A document prepared for export that places a file with a red square, of which baking made
     /// `baked` blue ones.
@@ -6265,20 +6265,20 @@ mod placed_art_tests {
     }
 
     /// A placement whose baked art makes more objects than an expansion may is written as the file has
-    /// it, with a warning.
+    /// it, and counts as art left out.
     #[test]
     fn a_placed_file_whose_baked_art_does_not_fit_is_written_as_the_file_has_it() {
         let written = |d: &Document, room| {
             let write = || super::super::write(d, d, &Default::default(), None, "", (None, None), None).0;
+            let before = art_left_out();
             let out = vectorcraft_doc::live::with_generation_budget(room, write);
-            let warned = out.warnings.iter().any(|w| w == REPEATER_UNDISTORTED);
-            (out.svg, warned)
+            (out.svg, art_left_out() != before)
         };
         let (own, baked) = (with_placed_file(None), with_placed_file(Some(200)));
-        let (plain, warned) = written(&own, 1_000);
-        assert!(plain.contains("#ff0000") && !warned);
-        let (all, warned) = written(&baked, 1_000);
-        assert!(all.contains("#0000ff") && !all.contains("#ff0000") && !warned);
+        let (plain, counted) = written(&own, 1_000);
+        assert!(plain.contains("#ff0000") && !counted);
+        let (all, counted) = written(&baked, 1_000);
+        assert!(all.contains("#0000ff") && !all.contains("#ff0000") && !counted);
         assert_eq!(written(&baked, 150), (plain, true));
     }
 }

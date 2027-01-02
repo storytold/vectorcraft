@@ -597,25 +597,166 @@ fn artboard_range_skip_blank_and_ignore() {
     assert!(preview(&doc(100.0, 100.0, &[]), &settings(json!({"artboards": "ignore"}))).is_err(), "no art");
 }
 
+/// Art that an effect in a placed file moves off the box of the file prints where it is, in a symbol too. Of
+/// the artboards, the one that it is on prints, and the one that the box is on is as blank as the others. The
+/// page for all the art holds the box and the art and no more.
+#[test]
+fn art_moved_off_the_box_of_a_placed_file_prints() {
+    let mut d = doc(100.0, 100.0, &[]);
+    d.artboards.extend([artboard(2, 200.0), artboard(3, 400.0), artboard(4, -100.0)]);
+    let file = super::file_moving_its_art(&mut d, "print-art-on-an-artboard");
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "File".into(), art: Arc::new(file.clone()) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "File".into(), xf: craft_geom::Affine::IDENTITY });
+    let (blank, ignore) = (json!({"skipBlank": true}), json!({"artboards": "ignore"}));
+    for (what, shown) in [("an instance", instance), ("the file", file.clone())] {
+        let mut d = d.clone();
+        d.insert(d.default_layer(), 0, shown).unwrap();
+        let artboards: Vec<_> = preview(&d, &settings(blank.clone())).unwrap().sheets.iter().map(|s| s.artboard).collect();
+        assert_eq!(artboards, [Some(1)], "{what}");
+        let all = crate::print::print_regions(&d, &settings(ignore.clone())).unwrap();
+        let held = Rect::new(-60.0, 40.0, super::MOVED_ART.x1, 60.0);
+        assert!(matches!(all[..], [(None, r)] if near(r, held)), "{what}: {all:?}");
+        let printed = crate::print::printed_document(&d, &settings(json!({})));
+        assert!(crate::print::prints_art_in(&printed, d.artboards[1].rect), "{what}");
+        assert!(!crate::print::prints_art_in(&printed, d.artboards[3].rect), "{what}");
+    }
+    d.insert(d.default_layer(), 0, file).unwrap();
+    for picked in [blank, ignore] {
+        let paths: Vec<_> = pages(&job(&d, picked.clone()).bytes).iter().map(|(_, paths)| paths.len()).collect();
+        assert_eq!(paths, [1], "{picked}");
+    }
+}
+
+/// The letters of area type print where they reach past its frame, and so they do in a group of a placed file whose
+/// box is that frame, in a symbol and in a live object.
 #[test]
 fn print_includes_glyph_ink_that_reaches_past_an_area_text_frame() {
-    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+    use vectorcraft_doc::{CharStyle, RepeatKind, RepeatSpec, Symbol, TextKind, TextObject};
 
     let blank = settings(json!({"skipBlank": true}));
     let ignore = settings(json!({"artboards": "ignore"}));
-    for (ink_left, prints) in [(96.0, true), (102.0, false)] {
-        let mut d = doc(100.0, 100.0, &[]);
-        let frame = Rect::new(102.0, 10.0, 150.0, 70.0);
+    let frame = Rect::new(102.0, 10.0, 150.0, 70.0);
+    for (ink_left, prints, key) in [(96.0, true, "print-letters-past-the-box"), (102.0, false, "print-letters-in-the-box")] {
         let mut text = TextObject::point(craft_geom::Point::ZERO, "j", CharStyle::default());
         text.kind = TextKind::Area { frame: shapes::rectangle(frame) };
         // Use measured ink that is independent of which fonts the test machine has installed.
         text.cached_bounds = Some(Rect::new(ink_left, 30.0, 110.0, 50.0));
-        let id = d.alloc_id();
-        d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+        for holder in ["the layer", "a placed file", "a symbol", "a Repeat"] {
+            let mut d = doc(100.0, 100.0, &[]);
+            let shown = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text.clone())));
+            let shown = match holder {
+                "a placed file" => {
+                    let art = Node::group(d.alloc_id(), vec![Arc::new(shown)]);
+                    super::placed_file(&mut d, key, art, frame, craft_geom::Affine::translate((frame.x0, frame.y0)))
+                }
+                "a symbol" => {
+                    d.symbols.push(Symbol { dynamic: false, name: "Letters".into(), art: Arc::new(shown) });
+                    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Letters".into(), xf: craft_geom::Affine::IDENTITY })
+                }
+                "a Repeat" => {
+                    let mut once = RepeatSpec::grid(vec![Arc::new(shown)], 0.0, 0.0);
+                    let RepeatKind::Grid { rows, cols, .. } = &mut once.kind else { panic!("expected a grid") };
+                    (*rows, *cols) = (1, 1);
+                    Node::new(d.alloc_id(), NodeKind::Repeat(once))
+                }
+                _ => shown,
+            };
+            d.insert(d.default_layer(), 0, shown).unwrap();
 
-        assert_eq!(crate::print::print_regions(&d, &blank).is_ok(), prints);
-        let all = crate::print::print_regions(&d, &ignore).unwrap();
-        assert_eq!(all, [(None, Rect::new(ink_left, frame.y0, frame.x1, frame.y1))]);
+            assert_eq!(crate::print::print_regions(&d, &blank).is_ok(), prints, "ink from {ink_left}, in {holder}");
+            let all = crate::print::print_regions(&d, &ignore).unwrap();
+            assert_eq!(all, [(None, Rect::new(ink_left, frame.y0, frame.x1, frame.y1))], "in {holder}");
+        }
+    }
+}
+
+/// Skip Blank Artboards prints an artboard that only letters or brush art reach, also when they are in a placed file,
+/// or in a symbol that shows one, with more art than print makes to look at.
+#[test]
+fn skip_blank_keeps_an_artboard_that_letters_or_brush_art_of_a_large_file_reach() {
+    use vectorcraft_doc::{CharStyle, NodeId, Symbol, TextKind, TextObject};
+
+    // The box of the file, right of the artboard, which ends at x 100.
+    let frame = Rect::new(102.0, 10.0, 150.0, 70.0);
+    let black = || rgb(0.0, 0.0, 0.0);
+    let letters = |ink_left: f64| {
+        let mut text = TextObject::point(craft_geom::Point::ZERO, "j", CharStyle::default());
+        text.kind = TextKind::Area { frame: shapes::rectangle(frame) };
+        text.cached_bounds = Some(Rect::new(ink_left, 30.0, 110.0, 50.0));
+        Node::new(NodeId(1), NodeKind::Text(Box::new(text)))
+    };
+    let line = |brush: Option<&str>| {
+        let mut look = Appearance::basic(Paint::None, black(), 1.0);
+        look.stroke_mut().unwrap().brush = brush.map(str::to_owned);
+        Node::path(NodeId(1), shapes::line((101.0, 30.0).into(), (101.0, 50.0).into()), look)
+    };
+    let filled = |path| Arc::new(Node::path(NodeId(2), path, Appearance::basic(black(), Paint::None, 0.0)));
+    let star = filled(shapes::star(craft_geom::Point::new(126.0, 40.0), 20.0, 10.0, 1000, 0.0));
+    let stars = Arc::new(Node::group(NodeId(3), vec![star; 60]));
+    assert!(vectorcraft_doc::pattern::art_size(&stars) > vectorcraft_effects::MAX_LOOKED_AT);
+    // This passes the box of the file on the other side, so print looks at the art of the file and not at the box.
+    let past = filled(shapes::rectangle(Rect::new(140.0, 30.0, 150.25, 50.0)));
+    let prints = |d: &Document| crate::print::print_regions(d, &settings(json!({"skipBlank": true}))).is_ok();
+    for (what, art, expected) in [
+        ("letters on the artboard", letters(96.0), true),
+        ("letters beside the artboard", letters(102.0), false),
+        ("brush art on the artboard", line(Some("3 pt. Round")), true),
+        ("a line beside the artboard", line(None), false),
+    ] {
+        let large = [stars.clone(), Arc::new(art)];
+        for in_a_symbol in [false, true] {
+            let mut d = doc(100.0, 100.0, &[]);
+            let in_file = large.iter().filter(|_| !in_a_symbol).chain([&past]).cloned().collect();
+            let key = format!("print-large-art-{what}-{in_a_symbol}");
+            let place = craft_geom::Affine::translate((frame.x0, frame.y0));
+            let mut shown = super::placed_file(&mut d, &key, Node::group(NodeId(4), in_file), frame, place);
+            if in_a_symbol {
+                let art = Node::group(NodeId(5), large.iter().cloned().chain([Arc::new(shown)]).collect());
+                d.symbols.push(Symbol { dynamic: false, name: "Large".into(), art: Arc::new(art) });
+                shown = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Large".into(), xf: craft_geom::Affine::IDENTITY });
+            }
+            // The same art counts in each place by itself.
+            let mut far = shown.clone();
+            far.id = d.alloc_id();
+            far.transform(craft_geom::Affine::translate((500.0, 0.0)), false);
+            d.insert(d.default_layer(), 0, far).unwrap();
+            assert!(!prints(&d), "{what}, far from the artboard, in a symbol: {in_a_symbol}");
+            d.insert(d.default_layer(), 1, shown).unwrap();
+            assert_eq!(prints(&d), expected, "{what}, in a symbol: {in_a_symbol}");
+        }
+    }
+}
+
+/// Skip Blank Artboards prints an artboard that the brush art of a placed file reaches, also when the file holds more
+/// objects than print looks at, and whether or not its other art passes its box. Without a brush those objects take
+/// no room round them.
+#[test]
+fn skip_blank_keeps_an_artboard_that_brush_art_among_many_objects_of_a_file_reaches() {
+    use vectorcraft_doc::NodeId;
+
+    // The box of the file, right of the artboard, which ends at x 100.
+    let frame = Rect::new(102.0, 10.0, 150.0, 70.0);
+    let black = || rgb(0.0, 0.0, 0.0);
+    let dot = Node::path(NodeId(2), shapes::rectangle(Rect::new(120.0, 40.0, 121.0, 41.0)), Appearance::basic(black(), Paint::None, 0.0));
+    let dot = Arc::new(dot);
+    let dots = Arc::new(Node::group(NodeId(3), vec![dot; 400]));
+    let many = Arc::new(Node::group(NodeId(4), vec![dots; 250]));
+    assert!(many.count() > vectorcraft_effects::MAX_LOOKED_AT);
+    for (what, x, width, brush, prints) in [
+        ("a brushed line beside the box", 101.0, 1.0, Some("3 pt. Round"), true),
+        ("a plain line beside the box", 101.0, 1.0, None, false),
+        ("a brushed line in the box", 104.5, 4.0, Some("3 pt. Round"), true),
+        ("a plain line in the box", 104.5, 4.0, None, false),
+    ] {
+        let mut look = Appearance::basic(Paint::None, black(), width);
+        look.stroke_mut().unwrap().brush = brush.map(str::to_owned);
+        let line = Node::path(NodeId(1), shapes::line((x, 30.0).into(), (x, 50.0).into()), look);
+        let art = Node::group(NodeId(5), vec![many.clone(), Arc::new(line)]);
+        let mut d = doc(100.0, 100.0, &[]);
+        let place = craft_geom::Affine::translate((frame.x0, frame.y0));
+        let shown = super::placed_file(&mut d, &format!("print-many-objects-{what}"), art, frame, place);
+        d.insert(d.default_layer(), 0, shown).unwrap();
+        assert_eq!(crate::print::print_regions(&d, &settings(json!({"skipBlank": true}))).is_ok(), prints, "{what}");
     }
 }
 

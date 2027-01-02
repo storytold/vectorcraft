@@ -501,12 +501,18 @@ pub(super) struct TileRun {
 /// A box round the coordinates object `n` is written with, which can lie far outside the box it
 /// shows in: the members a clipping path hides and the art of opacity masks are written, and so are
 /// the control points of curves. On each axis those of a cubic lie within 5 times half its box's
-/// side from the box's center. Art hidden inside a symbol is not counted.
+/// side from the box's center. Art hidden inside a symbol or a placed file is not counted.
 fn written_box(n: &vectorcraft_doc::Node, symbols: &SymbolBoxes) -> Rect {
-    let mut b = n.visual_bounds_with(symbols);
+    let mut b = box_with_files(n, symbols);
     add_hidden_boxes(n, symbols, &mut b);
     let b = b.unwrap_or_default();
     b.inflate(2.0 * b.width(), 2.0 * b.height())
+}
+
+/// The box that `n` shows in, with the art that the files placed in it paint past their boxes
+/// ([`vectorcraft_effects::file_art_box`]).
+fn box_with_files(n: &vectorcraft_doc::Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    craft_geom::union_opt(n.visual_bounds_with(symbols), vectorcraft_effects::file_art_box(symbols, n))
 }
 
 /// Add to `b` the boxes of the opacity mask art and clipped members that are written with object
@@ -514,7 +520,7 @@ fn written_box(n: &vectorcraft_doc::Node, symbols: &SymbolBoxes) -> Rect {
 /// written.
 fn add_hidden_boxes(n: &vectorcraft_doc::Node, symbols: &SymbolBoxes, b: &mut Option<Rect>) {
     if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
-        *b = craft_geom::union_opt(*b, mask.art.visual_bounds_with(symbols));
+        *b = craft_geom::union_opt(*b, box_with_files(&mask.art, symbols));
         add_hidden_boxes(&mask.art, symbols, b);
     }
     if matches!(n.kind, vectorcraft_doc::NodeKind::Compound { .. }) {
@@ -522,7 +528,7 @@ fn add_hidden_boxes(n: &vectorcraft_doc::Node, symbols: &SymbolBoxes, b: &mut Op
     }
     for member in n.children().into_iter().flatten().filter(|member| member.visible) {
         if n.clips() {
-            *b = craft_geom::union_opt(*b, member.visual_bounds_with(symbols));
+            *b = craft_geom::union_opt(*b, box_with_files(member, symbols));
         }
         add_hidden_boxes(member, symbols, b);
     }
@@ -2479,7 +2485,7 @@ impl Exporter<'_> {
             CellOverprint::KnockOut => crate::forms::mark_cell(&mut cs, false),
             CellOverprint::Overprint(_) => crate::forms::mark_cell(&mut cs, true),
         }
-        let boxes: Vec<Rect> = def.art.iter().filter_map(|n| n.visual_bounds_with(&self.symbols)).collect();
+        let boxes: Vec<Rect> = def.art.iter().filter_map(|n| box_with_files(n, &self.symbols)).collect();
         let reaches_out = def.offsets_covering(cell).into_iter().any(|o| {
             let shift = def.instance_xf(o).translation();
             boxes.iter().any(|&b| cell.intersect(b + shift) != b + shift)
@@ -3652,6 +3658,33 @@ mod tests {
         ] {
             assert_eq!(written_box(&n, &doc.symbol_boxes()).x1 > 1e6, far, "{name}");
         }
+    }
+
+    /// The box also holds the art of a placed file that lies past the box the file is placed by, in an
+    /// object, in its opacity mask and in what its clipping path hides.
+    #[test]
+    fn the_written_box_holds_the_art_past_the_box_of_a_placed_file() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Document, Node, NodeId, OpacityMask, placed_document::SourceArt};
+        const KEY: &str = "pdf-written-box";
+        let square = |x: f64| {
+            let r = craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0));
+            Node::path(NodeId(0), r, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+        };
+        let mut doc = Document::new(10.0, 10.0);
+        let placed = crate::tests::placed_file(&mut doc, KEY, square(0.0), Rect::new(0.0, 0.0, 20.0, 20.0), Affine::IDENTITY);
+        doc.insert(doc.default_layer(), 0, placed.clone()).unwrap();
+        let mut doc = doc.with_placed_art().into_owned();
+        doc.bake_placed_art(KEY, square(1e6));
+        let group = Node::group(NodeId(0), vec![Arc::new(placed.clone())]);
+        let mut clipped = Node::group(NodeId(0), vec![Arc::new(square(0.0)), Arc::new(placed.clone())]);
+        clipped.set_clips(true);
+        let masked = square(0.0).with_mask(Some(Box::new(OpacityMask::new(placed.clone(), true))));
+        let objects = [("the file", placed), ("a group", group), ("a clipped member", clipped), ("a mask", masked)];
+        let far = || objects.each_ref().map(|(name, n)| (*name, written_box(n, &doc.symbol_boxes()).x1 > 1e6));
+        assert_eq!(far(), objects.each_ref().map(|(name, _)| (*name, true)));
+        let _source = SourceArt::show();
+        assert_eq!(far(), objects.each_ref().map(|(name, _)| (*name, false)));
     }
 
     /// A far placement is moved by the whole periods that bring it nearest 0: none for a period

@@ -3206,18 +3206,19 @@ fn a_distorted_repeater_in_tiles_is_reported_only_where_the_tiles_are_written() 
     }
 }
 
-/// A placed file whose baked art makes more objects than an expansion may is written as the file has
-/// it, with a warning.
-#[test]
-fn a_placed_file_whose_baked_art_does_not_fit_is_written_as_the_file_has_it() {
-    let squares = |fill: Paint, n| {
-        let square = Arc::new(path(shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), fill, Paint::None, 0.0));
-        Node::group(NodeId(0), vec![square; n])
-    };
+/// `n` squares at (`x`, 10) with sides of 10 pt.
+fn squares_at(x: f64, fill: Paint, n: usize) -> Node {
+    let square = Arc::new(path(shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 20.0)), fill, Paint::None, 0.0));
+    Node::group(NodeId(0), vec![square; n])
+}
+
+/// A document prepared for export that places the 100 × 100 pt file `key` with a red square, of which
+/// baking made `baked`.
+fn with_placed_square(key: &str, baked: Node) -> Document {
     let p = vectorcraft_doc::PlacedDocument {
         link: vectorcraft_doc::LinkInfo::new("squares.vectorcraft"),
-        key: "metafile-baked-too-large".into(),
-        bounding: false,
+        key: key.into(),
+        bounding: true,
         page_box: Default::default(),
         width: 100.0,
         height: 100.0,
@@ -3225,18 +3226,60 @@ fn a_placed_file_whose_baked_art_does_not_fit_is_written_as_the_file_has_it() {
         placement: Default::default(),
     };
     let blob = ImageBlob::new("application/json", vec![48]);
-    let read = (Document::new(100.0, 100.0), squares(red(), 1), Rect::new(0.0, 0.0, 100.0, 100.0));
+    let read = (Document::new(100.0, 100.0), squares_at(10.0, red(), 1), Rect::new(0.0, 0.0, 100.0, 100.0));
     vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), read);
-    let mut d = doc_with(100.0, 100.0, vec![Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(p.clone())))]);
-    d.images.insert(p.key.clone(), blob);
+    let mut d = doc_with(100.0, 100.0, vec![Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(p)))]);
+    d.images.insert(key.into(), blob);
     let mut d = d.with_placed_art().into_owned();
-    d.bake_placed_art(&p.key, squares(blue(), 200));
+    d.bake_placed_art(key, baked);
+    d
+}
+
+/// A region off the box that a file is placed by holds the art that baking moved onto it.
+#[test]
+fn a_region_off_the_box_of_a_placed_file_holds_its_baked_art() {
+    let d = with_placed_square("metafile-baked-off-the-box", squares_at(120.0, blue(), 1));
+    let fills = || {
+        let (ops, _) = crate::scene::Scene::new(&d, Rect::new(115.0, 5.0, 135.0, 25.0), true).run();
+        ops.iter().filter(|op| matches!(op, crate::scene::Op::Fill { .. })).count()
+    };
+    assert_eq!(fills(), 1);
+    let _source = vectorcraft_doc::placed_document::SourceArt::show();
+    assert_eq!(fills(), 0, "the file has its art in its box");
+}
+
+/// A placed file in the left tile can paint over a fill in the tile to its right.
+#[test]
+fn overlapping_tiles_with_a_placed_file_keep_their_paint_order() {
+    let mut d = with_placed_square("metafile-overlapping-tiles", squares_at(95.0, blue(), 1));
+    let placed = d.layers[0].children().unwrap()[0].id;
+    let art = vec![d.remove(placed).unwrap(), Arc::new(squares_at(0.0, red(), 1))];
+    let mut def = PatternDef::new("Placed", art);
+    def.tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+    def.file_art = Some(Rect::new(95.0, 10.0, 105.0, 20.0));
+    d.patterns.push(def);
+    let page = Rect::new(0.0, 0.0, 200.0, 100.0);
+    let area = Rect::new(5.0, 0.0, 200.0, 100.0);
+    add(&mut d, path(shapes::rectangle(area), pattern("Placed"), Paint::None, 0.0));
+
+    let (ops, _) = crate::scene::Scene::new(&d, page, true).run();
+    let point = Point::new(102.0, 15.0);
+    let colors: Vec<_> = fills(&ops).into_iter().filter_map(|(path, rgb)| (kurbo::Shape::winding(path, point) != 0).then_some(rgb)).collect();
+    assert_eq!(colors, [[255, 0, 0], [0, 0, 255]]);
+}
+
+/// A placed file whose baked art makes more objects than an expansion may is written as the file has
+/// it, and counts as art left out.
+#[test]
+fn a_placed_file_whose_baked_art_does_not_fit_is_written_as_the_file_has_it() {
+    let d = with_placed_square("metafile-baked-too-large", squares_at(10.0, blue(), 200));
     for (room, reds, blues) in [(1_000, 0, 200), (150, 1, 0)] {
         let run = || crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
-        let (ops, warnings) = vectorcraft_doc::live::with_generation_budget(room, run);
+        let before = vectorcraft_effects::art_left_out();
+        let (ops, _) = vectorcraft_doc::live::with_generation_budget(room, run);
         let filled = |color: [u8; 3]| ops.iter().filter(|op| matches!(op, crate::scene::Op::Fill { rgb, .. } if *rgb == color)).count();
         assert_eq!((filled([255, 0, 0]), filled([0, 0, 255])), (reds, blues), "room for {room}");
-        assert_eq!(warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED), reds > 0, "room for {room}: {warnings:?}");
+        assert_eq!(vectorcraft_effects::art_left_out() != before, reds > 0, "room for {room}");
     }
 }
 

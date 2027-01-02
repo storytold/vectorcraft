@@ -339,7 +339,7 @@ pub(crate) struct LeftOut {
     group_effects: u64,
     /// [`effects::blend_steps_left_out`].
     blend_steps: u64,
-    /// [`effects::files_shown_unbaked`].
+    /// [`effects::files_shown_undistorted`].
     files: u64,
     /// [`effects::art_left_out`].
     art: u64,
@@ -354,7 +354,7 @@ impl LeftOut {
         Self {
             group_effects: effects::group_effects_left_out(),
             blend_steps: effects::blend_steps_left_out(),
-            files: effects::files_shown_unbaked(),
+            files: effects::files_shown_undistorted(),
             art: effects::art_left_out(),
             incomplete: effects::incomplete_bakes(),
             incomplete_brush_art: effects::incomplete_brush_art(),

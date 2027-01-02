@@ -1122,8 +1122,8 @@ fn is_plain_container(n: &Node) -> bool {
 /// ([`vectorcraft_render::effects::incomplete_bakes`]) can be in the art over `regions` that `held` lets the
 /// file hold, including sources whose raster padding reaches a region. It is when baking that art alone
 /// leaves one incomplete, or when baking it with the other art before it does and that other art alone leaves
-/// none, because the two share a limit. Pattern tiles share limits with all layers. Placed files are
-/// baked before the layers, and clipping copies are checked across the whole document.
+/// none, because the two share a limit. Pattern tiles and the art of placed files share limits with all
+/// layers, and clipping copies are checked across the whole document.
 /// Template layers are excluded. An empty region list checks the whole document.
 pub(crate) fn shows_incomplete_effect(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> bool {
     let scoped = vectorcraft_brush::with_placed_brushes(doc);
@@ -1155,8 +1155,10 @@ pub(super) fn loses_effect_in(doc: &Document, shown: &Document, held: HeldArt) -
 fn shows_incomplete_resource(doc: &Document, shown: &Document, held: HeldArt, all: vectorcraft_render::effects::WrittenLayers) -> bool {
     use vectorcraft_render::effects::{drawn_files, drawn_patterns, resources_left_incomplete};
 
-    let painted = if held.tiles { drawn_patterns(shown, held.masks) } else { HashSet::new() };
-    let placed = drawn_files(shown, all);
+    // With the patterns of the placed files, whose tiles are baked with those of the document.
+    let mounted = shown.with_placed_art();
+    let painted = if held.tiles { drawn_patterns(&mounted, held.masks) } else { HashSet::new() };
+    let placed = drawn_files(&mounted, all);
     if painted.is_empty() && placed.is_empty() && !doc.any_node(|n| n.clips() || matches!(n.kind, NodeKind::PlacedDocument(_))) {
         return false;
     }
