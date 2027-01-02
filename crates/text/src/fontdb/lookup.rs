@@ -1,5 +1,4 @@
 use craft::font_catalog::{FaceInfo, Match, Source};
-use craft::font_instructions::FaceOutlines;
 #[cfg(not(target_arch = "wasm32"))]
 use unicode_script::{Script, UnicodeScript};
 
@@ -1065,9 +1064,8 @@ impl FontDb {
     pub fn outline_uncached(&self, face: &FontFace, gid: u32) -> BezPath {
         let mut pen = FlipPen(BezPath::new());
         if let Some(font) = face.skrifa() {
-            let programs = face.programs.get_or_init(|| FaceOutlines::new(font.clone(), face.location.clone()).programs().clone());
             // Keep the prefix emitted before a malformed glyph reports an error.
-            let _ = FaceOutlines::with_programs(font, face.location.clone(), programs.clone()).draw(super::GlyphId::new(gid), &mut pen);
+            let _ = face.instructed_outlines(font).draw(super::GlyphId::new(gid), &mut pen);
         }
         // An outline past MAX_OUTLINE_ELEMENTS comes back empty.
         pen.finish()
@@ -1143,7 +1141,7 @@ impl FontDb {
             let (art, used) = crate::svg_glyph::svg_glyph(&f, gid, face.upem, foreground.color, stroke);
             (art.map(ColourContent::Art), used)
         } else {
-            crate::colr::colour_glyph(&f, face.location(), face.upem, gid, foreground)
+            crate::colr::colour_glyph(&face.instructed_outlines(f), face.upem, gid, foreground)
         };
         let key = (face.id, gid, if used { coloured } else { None });
         self.colours.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keep(key, content.clone());
@@ -1497,6 +1495,7 @@ mod nearest_face_tests {
 mod shared_outline_tests {
     use super::super::glyph_pen::FlipPen;
     use super::*;
+    use craft::font_instructions::FaceOutlines;
     use skrifa::instance::Size;
     use skrifa::outline::DrawSettings;
     use skrifa::{GlyphId, MetadataProvider};

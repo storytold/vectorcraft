@@ -17,7 +17,7 @@ const INPUT: [&str; 3] = ["path", "name", "dataBase64"];
 const SAME_FILE: &str = "sameFileAs";
 
 /// The drawing that `fields` describe, what it leaves out, and the files and folders it was read from.
-pub(super) fn import(fields: &Map<String, Value>) -> crate::Result<(Document, String, Vec<String>)> {
+pub(super) fn import(fields: &Map<String, Value>) -> crate::Result<(Document, Vec<String>, Vec<String>)> {
     if fields.keys().any(|key| !matches!(key.as_str(), "sources" | "characters" | "glyphs")) {
         return Err(bad(CMD, "Give the font options in the entries of sources."));
     }
@@ -69,7 +69,7 @@ pub(super) fn import(fields: &Map<String, Value>) -> crate::Result<(Document, St
             paths.push(path.to_owned());
         }
     }
-    Ok((doc, limitations(chosen.iter().map(|(_, font, _)| *font)), paths))
+    Ok((doc, limitations(chosen.iter().map(|(_, font, selection)| (*font, selection.characters.as_str()))), paths))
 }
 
 /// The characters and glyph names that an object asks for.

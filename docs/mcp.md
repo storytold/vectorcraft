@@ -847,6 +847,10 @@ stops the import with the name of its glyph.
 `path` or both `name` and `dataBase64`. It returns the new document
 `index`, the number of `glyphs`, and a `warning` about omitted font
 features. Local files may be up to 32 MiB.
+Some older TrueType fonts, most of them Chinese and Japanese, place the
+strokes of a character with instructions. Their glyphs are imported with
+the strokes in place. When the instructions cannot run, `warning` also says
+that strokes may be misplaced.
 For a UFO source, `path` can also name the folder, and `glyphs` takes a list
 of the names of glyphs without a character. `characters` and `glyphs` hold 1
 to 256 together, and either can be left out. Pass the optional

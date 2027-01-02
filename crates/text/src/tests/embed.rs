@@ -7,8 +7,8 @@ use skrifa::raw::{FontData, FontRead, TableProvider};
 
 use crate::embed::Embedding;
 use crate::test_fonts::{
-    CONJUNCT_FAMILY, THAI_MARK_FAMILY, THAI_VARIABLE_FAMILY, VARIABLE_FAMILY, conjunct_font, remapped_source_sans, source_sans_gid, thai_mark_font,
-    thai_variable_font, variable_font,
+    CONJUNCT_FAMILY, INSTRUCTED_FAMILY, THAI_MARK_FAMILY, THAI_VARIABLE_FAMILY, VARIABLE_FAMILY, conjunct_font, instructed_font,
+    remapped_source_sans, source_sans_gid, thai_mark_font, thai_variable_font, variable_font,
 };
 use crate::*;
 
@@ -117,6 +117,32 @@ fn a_subset_holds_only_the_glyphs_used_and_maps_their_characters() {
     let (words, rest) = e.data.as_chunks::<4>();
     assert!(rest.is_empty());
     assert_eq!(words.iter().fold(0u32, |s, w| s.wrapping_add(u32::from_be_bytes(*w))), 0xb1b0_afba);
+}
+
+/// A viewer needs the instructions of a font that places its strokes with them: a subset keeps those of its glyphs and
+/// the tables that they use.
+#[test]
+fn a_subset_keeps_the_instructions_of_its_glyphs() {
+    use skrifa::raw::tables::glyf::Glyph;
+    let db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(db.add_font(instructed_font().unwrap()), 1);
+    let face = db.face(INSTRUCTED_FAMILY, "Regular").unwrap();
+    let embedded = face.embed(&['A']).unwrap();
+    assert!(embedded.subset);
+    let (font, source) = (skrifa::FontRef::new(&embedded.data).unwrap(), face.skrifa().unwrap());
+    let program = |font: &skrifa::FontRef<'_>| {
+        let gid = font.charmap().map('A').unwrap();
+        match font.loca(None).unwrap().get_glyf(gid, &font.glyf().unwrap()).unwrap() {
+            Some(Glyph::Composite(glyph)) => glyph.instructions().unwrap().to_vec(),
+            _ => panic!("a composite glyph expected"),
+        }
+    };
+    assert_eq!(program(&font), program(&source));
+    for tag in [b"cvt ", b"fpgm", b"prep"] {
+        let table = |font: &skrifa::FontRef<'_>| font.table_data(Tag::new(tag)).map(|data| data.as_bytes().to_vec());
+        assert!(table(&source).is_some_and(|data| !data.is_empty()));
+        assert_eq!(table(&font), table(&source), "{}", String::from_utf8_lossy(tag));
+    }
 }
 
 #[test]

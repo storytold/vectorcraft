@@ -3787,6 +3787,98 @@ fn with_colr(base: &[u8], name: Vec<u8>, colr: &write_fonts::tables::colr::Colr)
     Some(builder.build())
 }
 
+/// The family of [`instructed_font`], one of those whose glyphs are drawn with their instructions.
+pub const INSTRUCTED_FAMILY: &str = "DFKai-SB";
+
+/// A program that never ends by itself: it jumps back to its first instruction (PUSHW\[0\] -3, JMPR).
+pub const ENDLESS_PROGRAM: [u8; 4] = [0xB8, 0xFF, 0xFD, 0x1C];
+
+/// A control value program that turns the instructions of the glyphs off (PUSHB\[1\] 1 1, INSTCTRL).
+pub const INSTRUCTIONS_OFF_PROGRAM: [u8; 4] = [0xB1, 1, 1, 0x8E];
+
+/// The most parts of a glyph that is drawn with its instructions.
+const MAX_INSTRUCTED_PARTS: usize = 128;
+
+/// A TrueType font of family [`INSTRUCTED_FAMILY`], 1,000 units an em, whose instructions move strokes into place.
+/// Glyph 1 is a square of 100 units at the origin. Glyphs 2 to 4 (`A`, `B` and `C`) store two of them in that place,
+/// and their programs move the second one right by 300 units. The program of `B` also moves the first one by 50. All
+/// are 500 units wide. The `hmtx` table says 900 for `C`, which takes the metrics of its first part. Glyph 5 (`D`)
+/// has more parts than are drawn with instructions. `None` when it can't be built.
+pub fn instructed_font() -> Option<Vec<u8>> {
+    // PUSHB[0] 0, POP.
+    instructed_font_with_prep(&[0xB0, 0, 0x21])
+}
+
+/// [`instructed_font`] with `prep` as its control value program.
+pub fn instructed_font_with_prep(prep: &[u8]) -> Option<Vec<u8>> {
+    use write_fonts::tables::cmap::Cmap;
+    let words = |values: &[u16]| values.iter().flat_map(|value| value.to_be_bytes()).collect::<Vec<u8>>();
+    // The outline's four points on the curve, each a two-byte step from the one before.
+    let square = [words(&[1, 0, 0, 100, 100, 3, 0]), vec![1; 4], words(&[0, 100, 0, 100u16.wrapping_neg(), 0, 0, 100, 0])].concat();
+    // PUSHB[0] 4, SLOOP, PUSHB[3] the square's points, PUSHW[0] the distance in 1/64 pixel, SHPIX.
+    let shift = |first: u8, by: i16| {
+        let [high, low] = (by * 64).to_be_bytes();
+        vec![0xB0, 4, 0x17, 0xB3, first, first + 1, first + 2, first + 3, 0xB8, high, low, 0x38]
+    };
+    // Two parts at the origin, then the length of the program, which starts with SVTCA[x].
+    let moved = |first_part: u16, shifts: &[Vec<u8>]| {
+        let program = [vec![0x01], shifts.concat()].concat();
+        [words(&[1u16.wrapping_neg(), 0, 0, 100, 100, first_part, 1, 0, 0, 0x0103, 1, 0, 0, program.len() as u16]), program].concat()
+    };
+    // Word offsets, instructions after the last part, another part after this one and, for `C`, this part's metrics.
+    let (plain, with_metrics) = (0x0123, 0x0323);
+    let many = [
+        words(&[1u16.wrapping_neg(), 0, 0, 100, 100]),
+        words(&[plain, 1, 0, 0]).repeat(MAX_INSTRUCTED_PARTS),
+        words(&[0x0103, 1, 0, 0, 13]),
+        vec![0x01],
+        shift(4, 300),
+    ]
+    .concat();
+    let glyphs =
+        [vec![], square, moved(plain, &[shift(4, 300)]), moved(plain, &[shift(0, 50), shift(4, 300)]), moved(with_metrics, &[shift(4, 300)]), many];
+    let count = glyphs.len() as u8;
+    let (mut glyf, mut loca) = (Vec::new(), vec![0; 4]);
+    for glyph in glyphs {
+        glyf.extend(glyph);
+        glyf.resize(glyf.len().next_multiple_of(4), 0);
+        loca.extend((glyf.len() as u32).to_be_bytes());
+    }
+    let mut head = vec![0; 54];
+    // The units of an em, and long `loca` offsets.
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+    head[51] = 1;
+    let mut hhea = vec![0; 36];
+    hhea[35] = count;
+    let mut maxp = vec![0; 32];
+    (maxp[1], maxp[5]) = (1, count);
+    let mappings = [('A', 2), ('B', 3), ('C', 4), ('D', 5)].map(|(ch, gid)| (ch, write_fonts::types::GlyphId::new(gid)));
+    let mut font = FontBuilder::new();
+    font.add_table(&Cmap::from_mappings(mappings).ok()?).ok()?;
+    let tables = [
+        (b"head", head),
+        (b"hhea", hhea),
+        (b"hmtx", words(&[500, 0, 500, 0, 500, 0, 500, 0, 900, 0, 500, 0])),
+        (b"maxp", maxp),
+        (b"glyf", glyf),
+        (b"loca", loca),
+        (b"name", name_table(&[(1, INSTRUCTED_FAMILY), (2, "Regular")])?),
+        (b"cvt ", words(&[40])),
+        // PUSHB[0] 1, POP.
+        (b"fpgm", vec![0xB0, 1, 0x21]),
+        (b"prep", prep.to_vec()),
+    ];
+    for (tag, data) in tables {
+        font.add_raw(Tag::new(tag), data);
+    }
+    Some(font.build())
+}
+
+/// [`instructed_font`] with the color glyphs of `colr` and [`colr_font`]'s palette. `None` when it can't be built.
+pub fn instructed_colr_font(colr: &write_fonts::tables::colr::Colr) -> Option<Vec<u8>> {
+    with_colr(&instructed_font()?, name_table(&[(1, INSTRUCTED_FAMILY), (2, "Regular")])?, colr)
+}
+
 /// The character whose glyph [`svg_font`]'s first document draws.
 pub const SVG_CHAR: char = 'E';
 
