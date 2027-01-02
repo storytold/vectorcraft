@@ -10451,7 +10451,8 @@ ordinary path with the compound's paint, transparency, opacity mask and fill rul
 graphic style while it has that style's look, and otherwise to no style. A gradient fitted to the compound keeps the compound's fit. Copy takes the whole compound when the compound itself is selected, or when every member is
 selected whole outside isolation mode, which includes the one member of a compound of one. In an isolated compound
 path each member is taken as itself. `edit.cut` removes the same objects it copies, so cutting one member leaves the
-other members in the compound, a compound of one member included. When Clear deletes every anchor or segment of every
+other members in the compound, a compound of one member included. A cut of every member also removes the compound, and
+each compound path around it that is then empty. When Clear deletes every anchor or segment of every
 member, it also removes the compound. With a copied member still selected, `edit.pasteInFront` puts the path into the
 compound, just above the member.
 

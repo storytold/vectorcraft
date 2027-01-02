@@ -2273,8 +2273,12 @@ pub(super) fn remove_empty_compounds(d: &mut Document, mut compounds: BTreeSet<N
         compounds = empty.iter().filter_map(|id| compound_around(d, *id)).collect();
         match empty.as_slice() {
             [] => break,
-            [id] => drop(d.remove(*id)?),
-            _ => drop(d.remove_many(&empty)?),
+            [id] => {
+                d.remove(*id)?;
+            }
+            _ => {
+                d.remove_many(&empty)?;
+            }
         }
         removed.extend(empty);
     }
