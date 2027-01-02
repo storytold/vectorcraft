@@ -5810,6 +5810,23 @@ fn a_placed_files_scatter_copies_and_random_reach_are_those_of_its_file() {
     let reflected = |art: &Node| art.visual_bounds().map(|b| Rect::new(b.x0, b.y1 - 100.0, b.x1, b.y1 + b.height() - 100.0));
     let got = random_reach(&turned, &path, &stroke(1.0), reflected).unwrap();
     assert!(near(got, 10.0 * copy + 96.0, 1e-6), "{got}");
+
+    // An effect that reflects the art at its lower edge and moves it up by the height that the largest even
+    // stretch gives the art leaves that one in place. It takes art of another height past its outlines: art that
+    // the placement stretches along the path only or turns, and a copy that the brush turns.
+    let quarter = Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
+    let (upright, any) = ((0.0, 0.0), (-180.0, 180.0));
+    for (placed, scale, rotation, past) in
+        [(Affine::IDENTITY, 1.0, upright, 0.0), (longer, 4.0, upright, 12.0), (quarter, 1.0, upright, 6.0), (Affine::IDENTITY, 1.0, any, 6.0)]
+    {
+        let BrushKind::Scatter(s) = &mut turned.kind else { panic!("scatter brush") };
+        (s.size, s.rotation) = ((100.0, 100.0), rotation);
+        s.modes = Some([Variation::Fixed, Variation::Random, Variation::Fixed, Variation::Random]);
+        let up = 4.0 * scale;
+        let reflected = |art: &Node| art.visual_bounds().map(|b| Rect::new(b.x0, b.y1 - up, b.x1, b.y1 + b.height() - up));
+        let got = random_reach(&turned, &(placed * &path), &moved(placed), reflected).unwrap();
+        assert!(near(got, copy * scale + past, 1e-6), "{placed:?}, {rotation:?}: {got}");
+    }
 }
 
 /// A coordinate next to the middle between two steps of the random values takes the same step in the document

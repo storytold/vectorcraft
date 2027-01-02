@@ -2352,9 +2352,10 @@ pub(crate) fn scatter_can_place(sc: &Scatter, art_width: f64, bp: &BezPath, weig
 
 /// The farthest a copy of scatter brush `sc` can paint past `bp` with any random values: how far the
 /// outlines of the largest copy reach, turned any way, at the largest offset, and how far its effects
-/// reach past them. `art_box` measures the brush's artwork with its effects at the sizes of the smallest and
-/// the largest copy: a distance that changes evenly with the size is the longest at one of them. `None`
-/// when no value is random, when no copy can be placed and when the artwork has no box at either size.
+/// reach past them. `effects_past` gives that distance for a copy of the brush's artwork and the box of the
+/// copy's outlines. It gets the smallest and the largest copy, as a distance that changes evenly with the
+/// size is the longest at one of them, and both also a quarter turn around when the brush turns its copies.
+/// `None` when no value is random, when no copy can be placed and when no copy has a distance.
 pub(crate) fn random_reach(
     sc: &Scatter,
     bp: &BezPath,
@@ -2362,7 +2363,7 @@ pub(crate) fn random_reach(
     stroke: &StrokeLayer,
     doc: Option<&Document>,
     mut left: Option<&mut usize>,
-    art_box: impl Fn(&Node) -> Option<Rect>,
+    effects_past: impl Fn(&Node, Rect) -> Option<f64>,
 ) -> Option<f64> {
     let modes = sc.modes();
     if !modes.contains(&Variation::Random) {
@@ -2396,15 +2397,19 @@ pub(crate) fn random_reach(
     let off = ends(sc.scatter, scatter_mode).1 / 100.0 * b.height().max(1e-3) * size;
     let (stroked, c) = (art.visual_bounds().map_or(b, |a| a.union(b)), b.center());
     let corner = (c.x - stroked.x0).max(stroked.x1 - c.x).hypot((c.y - stroked.y0).max(stroked.y1 - c.y));
-    // How far the effects of a copy of that size reach past its outlines.
-    let effects_at = |size: f64| {
+    let effects_at = |placed: Affine| {
         let mut copy = Node::clone(&art);
-        copy.transform(Affine::scale(size), true);
-        let shown = Affine::scale(1.0 / size).transform_rect_bbox(art_box(&copy)?).union(stroked);
-        Some((stroked.x0 - shown.x0).max(shown.x1 - stroked.x1).hypot((stroked.y0 - shown.y0).max(shown.y1 - stroked.y1)) * size)
+        copy.transform(placed, true);
+        effects_past(&copy, placed.transform_rect_bbox(stroked))
     };
-    let smallest = if least < size { effects_at(least) } else { None };
-    let effects = effects_at(size).into_iter().chain(smallest).reduce(f64::max)?;
+    let turns = sc.rotation_relative_to_path || sc.rotation != (0.0, 0.0);
+    let quarter = turns.then_some(Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]));
+    let sizes = [Some(size), Some(least).filter(|least| *least < size)];
+    let copies = sizes.into_iter().flatten().flat_map(|size| {
+        let upright = Affine::scale(size);
+        [Some(upright), quarter.map(|quarter| quarter * upright)].into_iter().flatten()
+    });
+    let effects = copies.filter_map(effects_at).reduce(f64::max)?;
     Some(off + corner * size + effects)
 }
 

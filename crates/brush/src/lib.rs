@@ -2540,9 +2540,10 @@ pub fn scatter_places_copy(brush: &Brush, art_width: f64, bp: &BezPath, stroke: 
 /// The farthest that `brush` can paint past `bp` with any random values: they come from where the
 /// path lies, so the same path drawn elsewhere takes others. `art_box` measures the artwork of a
 /// scatter brush with its effects, and gives `None` for artwork that paints nothing. It gets the
-/// artwork at the sizes of the smallest and the largest copy, scaled by the placement for a stroke of a
-/// placed file. The stroke's own brush settings apply as in [`stroke_pieces`]. `None` for a brush without
-/// random values and when the brush draws nothing along `bp`.
+/// artwork at the sizes of the smallest and the largest copy, and also a quarter turn around when the brush
+/// turns its copies. For a stroke of a placed file it gets each of them scaled evenly by the most that the
+/// placement stretches, and as the placement draws it. The stroke's own brush settings apply as in
+/// [`stroke_pieces`]. `None` for a brush without random values and when the brush draws nothing along `bp`.
 pub fn random_reach(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, art_box: impl Fn(&Node) -> Option<Rect>) -> Option<f64> {
     random_reach_measured(brush, bp, stroke, None, None, art_box)
 }
@@ -2561,26 +2562,43 @@ fn random_reach_measured(
     art_box: impl Fn(&Node) -> Option<Rect>,
 ) -> Option<f64> {
     let Some((stroke, placed)) = file_stroke(stroke) else {
-        return own_random_reach(brush, bp, stroke, doc, left, art_box);
+        return own_random_reach(brush, bp, stroke, doc, left, |copy, outlines| Some(reach_past(outlines, art_box(copy)?)));
     };
     let stretch = vectorcraft_doc::image_quad::max_stretch(placed);
-    // Effects use the placed size: some keep their distances there, and others grow with the art.
-    let box_in_file = |art: &Node| {
-        let mut shown = art.clone();
-        vectorcraft_doc::placed_document::place_file_art(&mut shown, Affine::scale(stretch));
-        art_box(&shown).map(|b| Affine::scale(1.0 / stretch).transform_rect_bbox(b))
+    let even = Affine::scale(stretch);
+    let [a, b, c, d, ..] = placed.as_coeffs();
+    let drawn = Affine::new([a, b, c, d, 0.0, 0.0]);
+    let is_even = drawn.as_coeffs().iter().zip(even.as_coeffs()).all(|(a, b)| (a - b).abs() <= 1e-9 * stretch);
+    // Effects use the placed size: some keep their distances there, and others grow with the art. An effect
+    // can also take an unevenly stretched or a turned copy farther than an evenly enlarged one.
+    let effects_in_file = |copy: &Node, outlines: Rect| {
+        let past = |placed: Affine| {
+            let mut shown = copy.clone();
+            vectorcraft_doc::placed_document::place_file_art(&mut shown, placed);
+            Some(reach_past(placed.transform_rect_bbox(outlines), art_box(&shown)?) / stretch)
+        };
+        let as_drawn = if is_even { None } else { past(drawn) };
+        past(even).into_iter().chain(as_drawn).reduce(f64::max)
     };
-    own_random_reach(brush, &(placed.inverse() * bp), &stroke, doc, left, box_in_file).map(|reach| reach * stretch)
+    own_random_reach(brush, &(placed.inverse() * bp), &stroke, doc, left, effects_in_file).map(|reach| reach * stretch)
 }
 
-/// [`random_reach`] of a stroke whose art is made in the coordinates of `bp`.
+/// How far `shown` reaches past `outlines`: the longer distance of each direction, taken together.
+fn reach_past(outlines: Rect, shown: Rect) -> f64 {
+    let across = (outlines.x0 - shown.x0).max(shown.x1 - outlines.x1).max(0.0);
+    let down = (outlines.y0 - shown.y0).max(shown.y1 - outlines.y1).max(0.0);
+    across.hypot(down)
+}
+
+/// [`random_reach`] of a stroke whose art is made in the coordinates of `bp`. `effects_past` gives how far the
+/// effects of a scatter brush's copy reach past the box of its outlines.
 fn own_random_reach(
     brush: &Brush,
     bp: &BezPath,
     stroke: &StrokeLayer,
     doc: Option<&Document>,
     left: Option<&mut usize>,
-    art_box: impl Fn(&Node) -> Option<Rect>,
+    effects_past: impl Fn(&Node, Rect) -> Option<f64>,
 ) -> Option<f64> {
     let brush = with_stroke_settings(brush, stroke);
     let w = stroke_weight(stroke);
@@ -2588,7 +2606,7 @@ fn own_random_reach(
     match &brush.kind {
         BrushKind::Calligraphic(c) => calli::random_reach(c, w, stroke).filter(|_| drawn()),
         BrushKind::Bristle(b) => drawn().then(|| calli::bristle_reach(b, w, stroke)),
-        BrushKind::Scatter(s) => warp::random_reach(s, bp, w, stroke, doc, left, art_box),
+        BrushKind::Scatter(s) => warp::random_reach(s, bp, w, stroke, doc, left, effects_past),
         BrushKind::Art(_) | BrushKind::Pattern(_) => None,
     }
 }

@@ -250,7 +250,7 @@ mod tests {
         let st = stroke();
         let mut left = 4;
         let before = LAYOUTS.with(std::cell::Cell::get);
-        let skip = |_: &Node| panic!("art_box called without a possible copy");
+        let skip = |_: &Node, _: Rect| panic!("effects measured without a possible copy");
         assert_eq!(crate::warp::random_reach(&scatter, &line(400.0), 1.0, &st, Some(&doc), Some(&mut left), skip), None);
         assert_eq!(left, 0);
         assert_eq!(LAYOUTS.with(std::cell::Cell::get), before);
@@ -258,7 +258,7 @@ mod tests {
         left = 100;
         assert_eq!(crate::warp::random_reach(&scatter, &line(1.0), 1.0, &st, Some(&doc), Some(&mut left), skip), None);
         assert!(left > 0);
-        assert!(crate::warp::random_reach(&scatter, &line(400.0), 1.0, &st, Some(&doc), Some(&mut left), Node::visual_bounds).is_some());
+        assert!(crate::warp::random_reach(&scatter, &line(400.0), 1.0, &st, Some(&doc), Some(&mut left), |_, _| Some(0.0)).is_some());
     }
 
     #[test]
