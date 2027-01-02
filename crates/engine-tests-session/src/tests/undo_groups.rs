@@ -1,0 +1,384 @@
+//! An undo group that begins, ends or is canceled in a `command.batch`: a cancel takes back what was done since the
+//! group began, and everything from before it stays. The journal plays back to the same state.
+
+use serde_json::{Value, json};
+use vectorcraft_engine_test_support::session;
+
+use super::{history_document::steps, plugin_tools::steps as labels};
+use crate::*;
+
+include!("../../../engine/src/tests/support/journal.rs");
+
+fn step(command: &str, params: Value) -> Value {
+    json!({"command": command, "params": params})
+}
+
+fn begin() -> Value {
+    step("edit.undoGroup.begin", json!({}))
+}
+
+fn end() -> Value {
+    step("edit.undoGroup.end", json!({}))
+}
+
+fn cancel() -> Value {
+    step("edit.undoGroup.end", json!({"cancel": true}))
+}
+
+fn undo() -> Value {
+    step("edit.undo", json!({}))
+}
+
+fn redo() -> Value {
+    step("edit.redo", json!({}))
+}
+
+fn fill(color: &str) -> Value {
+    step("paint.setFill", json!({"color": color}))
+}
+
+fn move_by(dx: i32) -> Value {
+    step("object.move", json!({"dx": dx, "dy": 0}))
+}
+
+fn batch(commands: &[Value]) -> Value {
+    step("command.batch", json!({"label": "Steps", "commands": commands}))
+}
+
+/// Runs each command in a new session with one document.
+fn played(commands: &[Value]) -> Session {
+    let mut s = session();
+    play(&mut s, commands);
+    s
+}
+
+fn play(s: &mut Session, commands: &[Value]) {
+    for command in commands {
+        let id = command["command"].as_str().unwrap();
+        s.execute(id, &command["params"]).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+}
+
+/// The rectangle that the first command of a new session makes.
+fn first_rect() -> NodeId {
+    played(&[rect_step(10)]).doc().unwrap().selection.objects[0]
+}
+
+fn select_first() -> Value {
+    step("select.set", json!({"ids": [first_rect().0]}))
+}
+
+/// The left edge of `node`, in whole points.
+fn left(node: &vectorcraft_doc::Node) -> i64 {
+    node.geometric_bounds().unwrap().x0.round() as i64
+}
+
+/// The left edges of the paths of document `index`, from left to right.
+fn lefts(s: &Session, index: usize) -> Vec<i64> {
+    let mut lefts = Vec::new();
+    s.documents()[index].doc.walk(|node| {
+        if matches!(node.kind, NodeKind::Path { .. }) {
+            lefts.push(left(node));
+        }
+    });
+    lefts.sort_unstable();
+    lefts
+}
+
+fn selected_lefts(s: &Session) -> Vec<i64> {
+    let st = s.doc().unwrap();
+    st.selection.objects.iter().map(|id| left(st.doc.node(*id).unwrap())).collect()
+}
+
+/// What a list of commands leaves.
+struct Case {
+    name: &'static str,
+    commands: Vec<Value>,
+    /// The left edges of the objects, and of the selected ones.
+    lefts: &'static [i64],
+    selected: &'static [i64],
+    /// The undo and redo steps.
+    steps: (usize, usize),
+}
+
+fn check(cases: Vec<Case>) {
+    for Case { name, commands, lefts: objects, selected, steps: kept } in cases {
+        let s = played(&commands);
+        let again = replayed(&s);
+        assert_eq!(documents(&again), documents(&s), "{name}: the journal gives the same document");
+        for (s, when) in [(&s, "run"), (&again, "played back")] {
+            assert_eq!(lefts(s, 0), objects, "{name}, {when}: the objects");
+            assert_eq!(selected_lefts(s), selected, "{name}, {when}: the selected objects");
+        }
+        assert_eq!(steps(&s), kept, "{name}: the undo and redo steps");
+        assert_eq!(steps(&again), kept, "{name}, played back: the undo and redo steps");
+    }
+}
+
+/// The steps of the batch from before the group stay, with the selection from when the group began.
+#[test]
+fn a_canceled_group_keeps_what_the_batch_did_before_it() {
+    let [r10, r30, r50, r90] = [10, 30, 50, 90].map(rect_step);
+    check(vec![
+        Case {
+            name: "begun and canceled in one batch",
+            commands: vec![r10.clone(), batch(&[begin(), r50.clone(), cancel()])],
+            lefts: &[10],
+            selected: &[10],
+            steps: (1, 0),
+        },
+        Case {
+            name: "after an edit of the same batch",
+            commands: vec![batch(&[r10.clone(), begin(), r50.clone(), cancel()])],
+            lefts: &[10],
+            selected: &[10],
+            steps: (1, 0),
+        },
+        Case {
+            name: "between two edits of the same batch",
+            commands: vec![r10.clone(), batch(&[r30.clone(), begin(), r50.clone(), cancel(), r90.clone()])],
+            lefts: &[10, 30, 90],
+            selected: &[90],
+            steps: (2, 0),
+        },
+        Case {
+            name: "between two edits of the same batch, then Undo",
+            commands: vec![r10.clone(), batch(&[r30.clone(), begin(), r50.clone(), cancel(), r90.clone()]), undo()],
+            lefts: &[10],
+            selected: &[10],
+            steps: (1, 1),
+        },
+        Case {
+            name: "canceled after the batch that made the first object",
+            commands: vec![batch(&[r10.clone(), begin(), r50.clone()]), cancel()],
+            lefts: &[10],
+            selected: &[10],
+            steps: (1, 0),
+        },
+        Case {
+            name: "canceled after the batch",
+            commands: vec![r10.clone(), batch(&[r50.clone(), begin(), r90.clone()]), cancel()],
+            lefts: &[10, 50],
+            selected: &[50],
+            steps: (2, 0),
+        },
+        Case {
+            name: "after an Undo in the batch",
+            commands: vec![r10.clone(), batch(&[undo(), r50.clone(), begin(), r90.clone()]), cancel()],
+            lefts: &[50],
+            selected: &[50],
+            steps: (1, 0),
+        },
+        Case {
+            name: "the second group of a batch whose first group is kept",
+            commands: vec![r10.clone(), batch(&[begin(), r30.clone(), end(), begin(), r50.clone()]), cancel()],
+            lefts: &[10, 30],
+            selected: &[30],
+            steps: (2, 0),
+        },
+        Case {
+            name: "the second group of a batch whose first group is canceled too",
+            commands: vec![r10.clone(), batch(&[begin(), r30.clone(), cancel(), begin(), r50.clone()]), cancel()],
+            lefts: &[10],
+            selected: &[10],
+            steps: (1, 0),
+        },
+        Case {
+            name: "a selection made in the batch before the group",
+            commands: vec![r10.clone(), r50.clone(), batch(&[select_first(), begin(), fill("#ff0000")]), cancel()],
+            lefts: &[10, 50],
+            selected: &[10],
+            steps: (2, 0),
+        },
+        Case {
+            name: "a selection made in the batch before the group, with an Undo and a Redo in the group",
+            commands: vec![r10, r50, batch(&[select_first(), begin(), fill("#ff0000"), undo(), redo()]), cancel()],
+            lefts: &[10, 50],
+            selected: &[10],
+            steps: (2, 0),
+        },
+    ]);
+}
+
+/// A batch step that cancels a group begun before the batch takes back the group's edits, also those of the batch.
+#[test]
+fn a_batch_cancels_a_group_begun_before_it() {
+    let [r10, r30, r50, r90] = [10, 30, 50, 90].map(rect_step);
+    check(vec![
+        Case {
+            name: "the batch made the group's first edit",
+            commands: vec![r10.clone(), begin(), batch(&[r50.clone(), cancel()])],
+            lefts: &[10],
+            selected: &[10],
+            steps: (1, 0),
+        },
+        Case {
+            name: "the group has an edit from before the batch",
+            commands: vec![r10.clone(), begin(), r30.clone(), batch(&[r50.clone(), cancel(), r90.clone()])],
+            lefts: &[10, 90],
+            selected: &[90],
+            steps: (2, 0),
+        },
+        Case {
+            name: "the batch begins another group, which is canceled after it",
+            commands: vec![r10, begin(), batch(&[r30, cancel(), r50, begin(), r90]), cancel()],
+            lefts: &[10, 50],
+            selected: &[50],
+            steps: (2, 0),
+        },
+    ]);
+}
+
+/// The steps to redo that the batch cleared come back with a cancel when the batch's own edits before the group take each
+/// other back.
+#[test]
+fn a_cancel_brings_back_the_steps_to_redo() {
+    let [r10, r50, r90] = [10, 50, 90].map(rect_step);
+    let undone = |last: &[Value]| [&[r10.clone(), r50.clone(), undo()][..], last].concat();
+    let colored = |last: &[Value]| {
+        let batch = batch(&[fill("#00ff00"), fill("#ff0000"), begin(), fill("#0000ff")]);
+        [&[r10.clone(), fill("#ff0000"), r50.clone(), undo(), select_first(), batch, cancel()][..], last].concat()
+    };
+    check(vec![
+        Case {
+            name: "only the group edited",
+            commands: undone(&[batch(&[begin(), r90.clone(), cancel()])]),
+            lefts: &[10],
+            selected: &[10],
+            steps: (1, 1),
+        },
+        Case { name: "two fills before the group give the color from before", commands: colored(&[]), lefts: &[10], selected: &[10], steps: (2, 1) },
+        Case { name: "Redo after two fills before the group", commands: colored(&[redo()]), lefts: &[10, 50], selected: &[50], steps: (3, 0) },
+        Case {
+            name: "a move and the move back are steps of their own",
+            commands: undone(&[batch(&[move_by(5), begin(), end(), move_by(-5), begin(), r90.clone()]), cancel()]),
+            lefts: &[10],
+            selected: &[10],
+            steps: (1, 1),
+        },
+        Case {
+            name: "Redo after a move and the move back",
+            commands: undone(&[batch(&[move_by(5), begin(), end(), move_by(-5), begin(), r90.clone()]), cancel(), redo()]),
+            lefts: &[10, 50],
+            selected: &[50],
+            steps: (2, 0),
+        },
+    ]);
+}
+
+/// A group that begins and ends in one batch stays in the batch's undo step. One that is still open after the batch is an
+/// undo step of its own.
+#[test]
+fn a_group_left_open_by_a_batch_is_an_undo_step_of_its_own() {
+    let [r10, r30, r50] = [10, 30, 50].map(rect_step);
+    let pairs: Vec<Value> = std::iter::repeat_n([begin(), r30.clone(), end()], 20).flatten().collect();
+    let canceled: Vec<Value> = std::iter::repeat_n([begin(), r30.clone(), cancel()], 20).flatten().collect();
+    check(vec![
+        Case {
+            name: "ended in the batch",
+            commands: vec![batch(&[r30.clone(), begin(), r50.clone(), end()]), undo()],
+            lefts: &[],
+            selected: &[],
+            steps: (0, 1),
+        },
+        Case {
+            name: "ended after the batch",
+            commands: vec![batch(&[r30.clone(), begin(), r50.clone()]), end(), undo()],
+            lefts: &[30],
+            selected: &[30],
+            steps: (1, 1),
+        },
+        Case {
+            name: "twenty groups ended in the batch",
+            commands: vec![r10.clone(), batch(&pairs), undo()],
+            lefts: &[10],
+            selected: &[10],
+            steps: (1, 1),
+        },
+        Case { name: "twenty groups canceled in the batch", commands: vec![r10, batch(&canceled)], lefts: &[10], selected: &[10], steps: (1, 0) },
+    ]);
+
+    let rectangle = labels(&played(&[rect_step(50)])).concat();
+    let fill_first = [select_first(), begin(), select_first(), rect_step(50), fill("#ff0000")];
+    assert_eq!(labels(&played(&[batch(&[r30.clone(), begin(), r50.clone()])])), ["Steps", rectangle.as_str()], "named by its first edit");
+    assert_eq!(labels(&played(&[rect_step(10), batch(&fill_first)])), [rectangle.as_str(); 2], "a selection does not name it");
+    let named = step("edit.undoGroup.begin", json!({"label": "Art"}));
+    assert_eq!(labels(&played(&[batch(&[r30, named, r50])])), ["Steps", "Art"], "named by its label");
+}
+
+/// The active Appearance row, the selected gradient stop, isolation and what Transform Again repeats are those from when
+/// the group began, and a playback of the journal gives the same ones.
+#[test]
+fn a_cancel_restores_the_state_from_the_begin() {
+    let row = |index: usize| step("appearance.setActiveItem", json!({"index": index}));
+    let add_fill = || step("appearance.addFill", json!({}));
+    let s = played(&[rect_step(10), add_fill(), row(0), batch(&[row(2), begin(), add_fill()]), cancel()]);
+    assert_eq!(s.appearance_item(), Some(2), "the row chosen in the batch before the group");
+    assert_eq!(replayed(&s).appearance_item(), Some(2), "the row after playback");
+
+    let stop = |index: usize| step("gradient.selectStop", json!({"index": index}));
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}]);
+    let gradient = step("paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}}));
+    let turn = step("paint.editGradient", json!({"angle": 45}));
+    let s = played(&[rect_step(10), gradient, stop(1), batch(&[stop(2), begin(), turn]), cancel()]);
+    assert_eq!(s.selected_stop(), Some(2), "the stop selected in the batch before the group");
+    assert_eq!(replayed(&s).selected_stop(), Some(2), "the stop after playback");
+
+    let leave = step("object.exitIsolation", json!({"all": true}));
+    let group = [rect_step(10), step("object.group", json!({}))];
+    let made = played(&group).doc().unwrap().selection.objects[0];
+    let isolate = step("object.isolate", json!({"id": made.0}));
+    let s = played(&[&group[..], &[isolate, batch(&[leave, begin(), rect_step(90)]), cancel()]].concat());
+    assert_eq!(s.doc().unwrap().isolation, None, "isolation ended before the group");
+    assert_eq!(replayed(&s).doc().unwrap().isolation, None, "isolation after playback");
+
+    let again = step("object.transformAgain", json!({}));
+    check(vec![Case {
+        name: "Transform Again repeats the move from before the group",
+        commands: vec![rect_step(10), move_by(5), batch(&[begin(), move_by(40), cancel(), again])],
+        lefts: &[20],
+        selected: &[20],
+        steps: (3, 0),
+    }]);
+}
+
+/// A batch that fails after its step canceled a group leaves everything as it was before the batch, with the group open.
+#[test]
+fn a_batch_that_fails_after_a_cancel_leaves_the_group_open() {
+    let wrong = step("gradient.selectStop", json!({"index": 99}));
+    for commands in [
+        vec![rect_step(50), cancel(), wrong.clone()],
+        vec![rect_step(50), cancel(), begin(), rect_step(90), wrong.clone()],
+        vec![rect_step(50), cancel(), begin(), rect_step(90), cancel(), rect_step(70), wrong],
+    ] {
+        let mut s = played(&[rect_step(10), begin(), rect_step(30)]);
+        let entries = s.journal.len();
+        s.execute("command.batch", &batch(&commands)["params"]).unwrap_err();
+        assert_eq!(lefts(&s, 0), [10, 30], "{commands:?}");
+        assert_eq!((selected_lefts(&s), steps(&s)), (vec![30], (2, 0)), "{commands:?}");
+        assert_eq!(s.journal.len(), entries, "{commands:?}: the journal");
+        play(&mut s, &[cancel()]);
+        assert_eq!((lefts(&s, 0), steps(&s)), (vec![10], (1, 0)), "{commands:?}: the group was open");
+        assert_eq!(documents(&replayed(&s)), documents(&s), "{commands:?}: the journal after the cancel");
+    }
+}
+
+/// A group belongs to the document it began in. The edits of the batch in a document that was open before stay.
+#[test]
+fn a_cancel_keeps_the_edits_of_another_document() {
+    let activate = |index: usize| step("document.activate", json!({"index": index}));
+    let new = step("file.new", json!({"width": 200, "height": 100}));
+    let open = [rect_step(10), new, rect_step(20), activate(0)];
+    let before = [begin(), rect_step(30), batch(&[rect_step(50), activate(1), rect_step(60), cancel()])];
+    let inside = [batch(&[rect_step(30), begin(), rect_step(50), activate(1), rect_step(60), cancel()])];
+    for (name, commands, first) in [("begun before the batch", &before[..], vec![10]), ("begun in the batch", &inside[..], vec![10, 30])] {
+        let s = played(&[&open[..], commands].concat());
+        let again = replayed(&s);
+        assert_eq!(documents(&again), documents(&s), "{name}: the journal gives the same documents");
+        for (s, when) in [(&s, "run"), (&again, "played back")] {
+            assert_eq!((lefts(s, 0), lefts(s, 1)), (first.clone(), vec![20, 60]), "{name}, {when}");
+            assert_eq!((selected_lefts(s), steps(s)), (vec![60], (2, 0)), "{name}, {when}: the second document");
+            assert_eq!(s.documents()[0].history.undo.len(), first.len(), "{name}, {when}: the first document's undo steps");
+        }
+    }
+}

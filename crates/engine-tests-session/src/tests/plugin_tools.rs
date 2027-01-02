@@ -83,7 +83,8 @@ fn works(said: Vec<String>) {
     assert!(said.is_empty(), "the tool said {said:?}");
 }
 
-fn steps(s: &Session) -> Vec<String> {
+/// The names of the active document's undo steps, oldest first.
+pub(super) fn steps(s: &Session) -> Vec<String> {
     s.doc().unwrap().history.undo.iter().map(|e| e.label.clone()).collect()
 }
 
