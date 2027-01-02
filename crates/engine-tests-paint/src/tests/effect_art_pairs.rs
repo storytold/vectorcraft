@@ -322,11 +322,11 @@ fn painted(picture: &vectorcraft_render::Rendered) -> Vec<(u32, u32)> {
     (0..200).flat_map(|y| (0..200).map(move |x| (x, y))).filter(|&(x, y)| picture.pixel(x, y) != [255, 255, 255, 255]).collect()
 }
 
-/// The pixels that `marked` paints outside the box of what `art` paints: its crop marks, when `art` is the
-/// same object without them.
+/// The pixels that `marked` paints more than 2 pixels outside the box of what `art` paints: its crop marks, when
+/// `art` is the same object without them.
 fn crop_mark_pixels(marked: &vectorcraft_render::Rendered, art: &vectorcraft_render::Rendered) -> Vec<(u32, u32)> {
     let art = painted(art);
-    let span = |side: fn(&(u32, u32)) -> u32| art.iter().map(side).min().unwrap()..=art.iter().map(side).max().unwrap();
+    let span = |side: fn(&(u32, u32)) -> u32| art.iter().map(side).min().unwrap().saturating_sub(2)..=art.iter().map(side).max().unwrap() + 2;
     let (across, down) = (span(|p| p.0), span(|p| p.1));
     painted(marked).into_iter().filter(|(x, y)| !across.contains(x) || !down.contains(y)).collect()
 }
@@ -376,13 +376,14 @@ fn two_effects_that_make_art_expand_as_the_canvas_draws_them() {
         let Some(marked) = [(first, second), (second, first)].into_iter().find_map(|(a, b)| (a == effects::CROP_MARKS).then_some(b)) else {
             continue;
         };
-        let marks = crop_mark_pixels(&canvas, &render(&small_square(&[marked]).0));
+        let unmarked = render(&small_square(&[marked]).0);
+        let marks = crop_mark_pixels(&canvas, &unmarked);
         assert!(marks.len() > 100, "{first}, {second}: {} pixels of crop marks", marks.len());
         // One of the eight marks is twice this share of their pixels.
         for (way, picture) in [("exported", &export), ("expanded", &expansion)] {
-            let lost = unpainted(&marks, picture);
-            if lost * 16 > marks.len() {
-                differ.push(format!("{first}, {second}: {lost} of {} pixels of crop marks not {way}", marks.len()));
+            let (lost, added) = (unpainted(&marks, picture), unpainted(&crop_mark_pixels(picture, &unmarked), &canvas));
+            if lost.max(added) * 16 > marks.len() {
+                differ.push(format!("{first}, {second}: {lost} of {} pixels of crop marks not {way}, {added} added", marks.len()));
             }
         }
     }
