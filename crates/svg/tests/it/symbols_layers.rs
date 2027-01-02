@@ -2691,6 +2691,25 @@ fn art_an_entity_hides_in_one_place_only_stays_visible_in_the_other() {
     assert_eq!(w, ["hidden art was left out: an XML entity shows it elsewhere too"]);
 }
 
+/// A pattern that a drawn one takes its content from counts as drawn by its `xml:id` as by its `id`, also when a
+/// style sheet names the drawn one. A `<use>` shows nothing by an `xml:id`.
+#[test]
+fn art_an_entity_shows_through_an_xml_id_counts_as_shown() {
+    let shared = "hidden art was left out: an XML entity shows it elsewhere too";
+    let patterns = r##"<pattern id="inner" width="9" height="9">&u;</pattern><pattern id="outer" href="#inner"/>"##;
+    let by_attribute = format!(r#"{patterns}<rect width="50" height="50" fill="url(#outer)"/>"#);
+    let by_rule = format!(r#"<style>.p{{fill:url(#outer)}}</style>{patterns}<rect class="p" width="50" height="50"/>"#);
+    let by_use = r##"<symbol id="mark">&u;</symbol><use href="#mark"/>"##.to_string();
+    for (shown, by_id, by_xml_id) in [(by_attribute, true, true), (by_rule, true, true), (by_use, true, false)] {
+        for (shown, want) in [(shown.replace(" id=", " xml:id="), by_xml_id), (shown, by_id)] {
+            let body = beside_art(&format!("<style>g g{{display:none}}</style><g>&u;</g>{shown}"));
+            let svg = format!(r#"<!DOCTYPE svg [<!ENTITY u "<g><rect width='9' height='9'/></g>">]>{body}"#);
+            let (_, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
+            assert_eq!(w.iter().filter(|w| *w == shared).count(), usize::from(want), "{shown}: {w:?}");
+        }
+    }
+}
+
 /// A hidden group of an entity that holds nothing to draw is left out without a warning.
 #[test]
 fn an_empty_group_an_entity_hides_in_one_place_gives_no_warning() {

@@ -815,11 +815,11 @@ fn is_drawn(n: XNode) -> bool {
     matches!(n.tag_name().namespace(), None | Some(SVG_NS))
 }
 
-/// Is `n` in an element that only defines something, with no id, on that element or inside it around `n`, that
-/// is one of the names `linked`?
-fn is_unused_definition(n: XNode, linked: &HashSet<&str>) -> bool {
+/// Is `n` in an element that only defines something, when neither that element nor one inside it around `n` is
+/// one of the elements `linked`?
+fn is_unused_definition(n: XNode, linked: &HashSet<roxmltree::NodeId>) -> bool {
     for ancestor in n.ancestors() {
-        if ancestor.attributes().any(|a| a.name() == "id" && linked.contains(a.value())) {
+        if linked.contains(&ancestor.id()) {
             return false;
         }
         if only_defines(ancestor) {
@@ -834,33 +834,43 @@ fn only_defines(n: XNode) -> bool {
     matches!(n.tag_name().name(), "defs" | "symbol" | "clipPath" | "mask" | "marker" | "pattern")
 }
 
-/// The ids that what may be drawn links to: `sheet_ids`, those that the style sheets name, and those that an element
-/// names which is in no definition or in one that such a link leads to. An `<a>` draws nothing of its target.
-fn linked_ids<'a>(xml: &'a roxmltree::Document, sheet_ids: &'a [String]) -> HashSet<&'a str> {
+/// The elements that what may be drawn links to: those with `sheet_ids`, the ids that the style sheets name, and those
+/// that an element names which is in no definition or in one that such a link leads to. An `<a>` draws nothing of its
+/// target. As usvg reads links, a `<use>` or `<tref>` finds an element by its `id` alone, and any other link also by
+/// its `xml:id` ([`depth::kept_id`]).
+fn linked_elements(xml: &roxmltree::Document, sheet_ids: &[String]) -> HashSet<roxmltree::NodeId> {
     let root = xml.root_element();
-    let mut named: HashMap<&str, Vec<XNode>> = HashMap::new();
+    // Each id is taken out when the first link to it is followed.
+    let (mut kept, mut copied): (HashMap<&str, Vec<XNode>>, HashMap<&str, Vec<XNode>>) = Default::default();
     for n in root.descendants() {
+        if let Some(id) = depth::kept_id(n) {
+            kept.entry(id).or_default().push(n);
+        }
         if let Some(id) = n.attribute("id") {
-            named.entry(id).or_default().push(n);
+            copied.entry(id).or_default().push(n);
         }
     }
     let (mut linked, mut seen, mut todo) = (HashSet::new(), HashSet::new(), vec![root]);
-    for id in sheet_ids {
-        if linked.insert(id.as_str()) {
-            todo.extend(named.get(id.as_str()).into_iter().flatten());
-        }
+    for n in sheet_ids.iter().filter_map(|id| kept.remove(id.as_str())).flatten() {
+        linked.insert(n.id());
+        todo.push(n);
     }
     while let Some(n) = todo.pop() {
         if !seen.insert(n.id()) {
             continue;
         }
         todo.extend(n.children().filter(|c| c.is_element() && !only_defines(*c)));
-        let link = if n.tag_name().name() == "a" { None } else { href(n).and_then(|h| h.trim().strip_prefix('#')) };
-        for id in n.attributes().flat_map(|a| depth::urls(a.value())).chain(link) {
-            if linked.insert(id) {
-                todo.extend(named.get(id).into_iter().flatten());
-            }
+        let mut targets: Vec<XNode> = n.attributes().flat_map(|a| depth::urls(a.value())).filter_map(|id| kept.remove(id)).flatten().collect();
+        if let Some(id) = href(n).and_then(|h| h.trim().strip_prefix('#')) {
+            let found = match n.tag_name().name() {
+                "a" => None,
+                "use" | "tref" => copied.remove(id),
+                _ => kept.remove(id),
+            };
+            targets.extend(found.into_iter().flatten());
         }
+        linked.extend(targets.iter().map(XNode::id));
+        todo.extend(targets);
     }
     linked
 }
@@ -878,8 +888,8 @@ fn stylesheet_url_ids(css: &css::Styles) -> impl Iterator<Item = String> {
 }
 
 /// The source positions of entity elements displayed in at least one place. Definitions count when what may be drawn
-/// links to them or to a group around them ([`linked_ids`]). An element in a hidden one is not displayed, unless such a
-/// link names it or one between the two.
+/// links to them or to a group around them ([`linked_elements`]). An element in a hidden one is not displayed, unless
+/// such a link names it or one between the two.
 fn displayed_entities<'a, 'input>(
     xml: &'a roxmltree::Document<'input>,
     css: &css::Styles,
@@ -891,12 +901,11 @@ fn displayed_entities<'a, 'input>(
         return HashSet::new();
     }
     let sheet_ids: Vec<String> = stylesheet_url_ids(css).collect();
-    let referenced = linked_ids(xml, &sheet_ids);
+    let referenced = linked_elements(xml, &sheet_ids);
     let (mut hidden, mut displayed) = (HashSet::new(), HashSet::new());
     // A parent comes before its children.
     for n in root.descendants().filter(XNode::is_element) {
-        let is_referenced = n.attribute("id").is_some_and(|id| referenced.contains(id));
-        let in_hidden = !is_referenced && n.parent().is_some_and(|parent| hidden.contains(&parent.id()));
+        let in_hidden = !referenced.contains(&n.id()) && n.parent().is_some_and(|parent| hidden.contains(&parent.id()));
         if in_hidden || is_hidden(n) {
             hidden.insert(n.id());
         } else if in_entity(n) && !is_unused_definition(n, &referenced) {
