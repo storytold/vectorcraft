@@ -1081,6 +1081,109 @@ fn the_search_for_left_out_art_looks_again_when_more_is_left_to_copy() {
     assert!(draws(), "what the look found is kept");
 }
 
+/// An instance that is too large for what is left to copy takes nothing of it, so a symbol that drew nothing
+/// with more left can draw with less.
+#[test]
+fn the_search_for_left_out_art_looks_again_when_less_is_left_to_copy() {
+    let bare = |id: u64| Node::path(NodeId(id), rect(10.0, 10.0, 60.0, 40.0), Appearance::basic(Paint::None, Paint::None, 1.0));
+    let changed = |id: u64, symbol: &str, change: vectorcraft_doc::SymbolOverride| {
+        let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        n.extras_mut().symbol_overrides.push(change);
+        Arc::new(n)
+    };
+    let mut d = doc_with(|_| vec![]);
+    let mut add = |name: &str, art: Node| d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: name.into(), art: Arc::new(art) });
+    add("large", Node::group(NodeId(900), (901..905).map(|id| Arc::new(bare(id))).collect()));
+    add("small", bare(910));
+    let faded = vectorcraft_doc::SymbolOverride { opacity: Some(0.5), ..Default::default() };
+    let painted = vectorcraft_doc::SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() };
+    add("both", Node::group(NodeId(920), vec![changed(921, "large", faded), changed(922, "small", painted)]));
+    let both = Node::new(NodeId(930), NodeKind::SymbolInstance { symbol: "both".into(), xf: Affine::IDENTITY });
+    let large = d.symbols[0].art.count_with_masks();
+    let seen = left_out::SeenSymbols::new(large);
+    let draws = || left_out::draws(&d, &Default::default(), &both, 0, &seen);
+    assert!(!draws(), "the large instance takes all that is left");
+    assert_eq!(seen.left.get(), 0);
+    seen.left.set(large - 1);
+    assert!(draws(), "the small instance is copied");
+    assert_eq!(seen.left.get(), large - 2);
+}
+
+/// Symbols that hold each other in a circle draw what one of them paints, in whatever order they are looked
+/// at: what the look at one finds of those in it, while it counts as drawing nothing in its own art, does
+/// not stay.
+#[test]
+fn the_search_for_left_out_art_finds_what_symbols_in_a_circle_draw() {
+    let instance = |id: u64, symbol: &str| Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY }));
+    for painted in [true, false] {
+        let mut d = doc_with(|_| vec![]);
+        let stroke = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+        let path = Node::path(NodeId(900), rect(10.0, 10.0, 60.0, 40.0), Appearance::basic(Paint::None, stroke, 1.0));
+        let mut add = |name: &str, members: Vec<Arc<Node>>| {
+            let art = Arc::new(Node::group(NodeId(910), members));
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art });
+        };
+        add("painted", vec![instance(920, "back"), instance(921, "through"), Arc::new(path)]);
+        add("back", vec![instance(922, "painted")]);
+        add("through", vec![instance(923, "back")]);
+        for order in [["painted", "back", "through"], ["through", "back", "painted"], ["back", "painted", "through"]] {
+            let seen = left_out::SeenSymbols::new(0);
+            let found = order.map(|symbol| left_out::draws(&d, &Default::default(), &instance(930, symbol), 0, &seen));
+            assert_eq!(found, [painted; 3], "{order:?}");
+        }
+    }
+}
+
+/// Art with only a blur draws no lines, so it does not count as off the artboard. Its paths have no paint.
+#[test]
+fn a_blur_without_paint_does_not_count_as_off_the_artboard() {
+    let blur = || vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true };
+    let holders: [(&str, Holder); _] = [("path", |_, n| n), ("group", in_group), ("symbol", in_symbol)];
+    for (what, holder) in holders {
+        for painted in [true, false] {
+            for blurs_path in [true, false] {
+                let d = doc_with(|d| {
+                    let stroke = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+                    let mut path = Node::path(d.alloc_id(), rect(300.0, 10.0, 360.0, 40.0), Appearance::basic(Paint::None, stroke, 1.0));
+                    if blurs_path {
+                        path.appearance.effects.push(blur());
+                    }
+                    let mut held = holder(d, path);
+                    if !blurs_path {
+                        held.appearance.effects.push(blur());
+                    }
+                    vec![stroked(d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK), held]
+                });
+                let out = plot(&d, &opts(&d));
+                // The art of a symbol is not looked at for paths without paint.
+                let want = LeftOut { off: painted, unpainted: !painted && what != "symbol", hidden: false };
+                assert_eq!((out.empty, out.left_out), (false, want), "{what}, painted: {painted}, blur on the path: {blurs_path}");
+            }
+        }
+    }
+}
+
+/// An instance whose art its box does not measure counts as off the artboards by the art that would plot: a
+/// path without paint on an artboard does not count for it, and a painted one does.
+#[test]
+fn a_path_without_paint_on_an_artboard_does_not_keep_an_instance_on_it() {
+    for (painted, off) in [(false, true), (true, false)] {
+        let mut d = doc_with(|d| {
+            let stroke = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+            let on_second = Node::path(d.alloc_id(), rect(300.0, 10.0, 360.0, 40.0), Appearance::basic(Paint::None, stroke, 1.0));
+            let mut beyond = stroked(d, rect(600.0, 10.0, 660.0, 40.0), Color::BLACK);
+            let params = serde_json::json!({ "moveV": 5.0 });
+            beyond.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            let art = Node::group(d.alloc_id(), vec![Arc::new(on_second), Arc::new(beyond)]);
+            vec![stroked(d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK), in_symbol(d, art)]
+        });
+        let second = vectorcraft_doc::Artboard { id: 2, rect: Rect::new(280.0, 0.0, 480.0, 100.0), ..d.artboards[0].clone() };
+        d.artboards.push(second);
+        let out = plot(&d, &opts(&d));
+        assert_eq!((out.empty, out.left_out), (false, LeftOut { off, ..LeftOut::default() }), "painted: {painted}");
+    }
+}
+
 /// What moves the line of [`placed_past_box`] out of the box of its file.
 #[derive(Clone, Copy, PartialEq)]
 enum Moved {
@@ -1199,6 +1302,94 @@ fn a_stroked_clipping_path_around_a_placed_file_with_too_many_objects_is_plotted
     let out = plot(&d, &opts(&d));
     assert!(!out.empty, "{}", text(&out));
     assert!(out.warnings.iter().any(|w| w == FILES_LEFT_OUT), "{:?}", out.warnings);
+}
+
+/// The Crop Marks of a group that holds only a file with too many objects are plotted, and the file is not.
+#[test]
+fn the_crop_marks_around_a_placed_file_with_too_many_objects_are_plotted() {
+    let d = doc_with(|d| {
+        let mut file = Document::new(10.0, 10.0);
+        let large = placed_lines(&mut file, "too many marked", 20.0, 1_100);
+        // Mounting the outer file reads the inner one again, under this name.
+        let NodeKind::PlacedDocument(p) = &large.kind else { panic!("a placed document") };
+        let mounted = vectorcraft_doc::PlacedDocument { key: format!("placed:hpgl-past-marked frame/{}", p.key), ..(**p).clone() };
+        let read = p.art_read(Some(&file)).0.expect("the inner file");
+        let art = (Document::clone(&read.doc), Node::clone(&read.art), read.frame);
+        vectorcraft_doc::placed_document::prime(&mounted, file.images[&p.key].bytes.clone(), art);
+        let mut group = Node::group(file.alloc_id(), vec![Arc::new(large)]);
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "cropMarks".into(), params: serde_json::json!({}), visible: true });
+        vec![place_in_box(d, "marked frame", 20.0, file, vec![group])]
+    });
+    let out = plot(&d, &opts(&d));
+    assert!(out.warnings.iter().any(|w| w == FILES_LEFT_OUT), "{:?}", out.warnings);
+    let lines = polylines_of(&text(&out));
+    assert!((1..=8).contains(&lines.len()), "the marks at the corners and not the 1,100 lines: {lines:?}");
+}
+
+/// The warning about a placed file with too many objects goes by the art that each instance of a symbol
+/// shows: an instance that shows the file gives it, whatever the symbol and another instance do.
+#[test]
+fn an_instance_that_shows_a_placed_file_with_too_many_objects_gives_a_warning() {
+    for clear in [true, false] {
+        // The opacity that each instance gives the file, and whether one of them shows it.
+        for (given, shown) in [(vec![None], !clear), (vec![Some(0.0)], false), (vec![Some(1.0)], true), (vec![Some(0.0), Some(1.0)], true)] {
+            let d = doc_with(|d| {
+                let mut large = placed_lines(d, "off, in an instance", -535.0, 1_100);
+                if clear {
+                    large.opacity = 0.0;
+                }
+                let held = in_group(d, large);
+                let instance = in_symbol(d, held);
+                let of_opacity = |d: &mut Document, opacity: &Option<f32>| {
+                    let mut n = Node::new(d.alloc_id(), instance.kind.clone());
+                    if opacity.is_some() {
+                        let change = vectorcraft_doc::SymbolOverride { path: vec![0], opacity: *opacity, ..Default::default() };
+                        n.extras_mut().symbol_overrides.push(change);
+                    }
+                    n
+                };
+                given.iter().map(|opacity| of_opacity(d, opacity)).collect()
+            });
+            let out = plot(&d, &opts(&d));
+            assert_eq!(out.warnings.iter().any(|w| w == FILES_LEFT_OUT), shown, "clear: {clear}, {given:?}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// An instance whose symbol has more objects than may be copied leaves the copies to the instances after it,
+/// and a symbol with exactly as many is copied.
+#[test]
+fn a_symbol_too_large_to_copy_does_not_hide_a_later_instance_that_shows_a_large_file() {
+    let limit = super::left_out::MAX_INSTANCE_COPIES;
+    let unpainted = |d: &mut Document, count: usize| -> Vec<Arc<Node>> {
+        let path = |_| Arc::new(Node::path(d.alloc_id(), rect(0.0, 0.0, 5.0, 5.0), Appearance::basic(Paint::None, Paint::None, 1.0)));
+        (0..count).map(path).collect()
+    };
+    // An instance of a new symbol with `art`, which shows the first member of it.
+    let instance = |d: &mut Document, name: &str, art: Vec<Arc<Node>>| {
+        let art = Node::group(d.alloc_id(), art);
+        let size = art.count_with_masks();
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        let change = vectorcraft_doc::SymbolOverride { path: vec![0], opacity: Some(1.0), ..Default::default() };
+        n.extras_mut().symbol_overrides.push(change);
+        (n, size)
+    };
+    for (before, beside, shown) in [(limit, 0, true), (0, limit - 2, true), (0, limit - 1, false)] {
+        let d = doc_with(|d| {
+            let art = unpainted(d, before);
+            let (first, first_size) = instance(d, "first", art);
+            let mut file = placed_lines(d, "off, after a large symbol", -535.0, 1_100);
+            file.opacity = 0.0;
+            let mut art = vec![Arc::new(file)];
+            art.extend(unpainted(d, beside));
+            let (second, second_size) = instance(d, "second", art);
+            assert_eq!((first_size, second_size), (before + 1, beside + 2), "each group and its members");
+            if before > 0 { vec![first, second] } else { vec![second] }
+        });
+        let out = plot(&d, &opts(&d));
+        assert_eq!(out.warnings.iter().any(|w| w == FILES_LEFT_OUT), shown, "{before} before, {beside} beside: {:?}", out.warnings);
+    }
 }
 
 /// A placed file with too many objects gives no warning where no plot would show it: hidden or at 0%
@@ -2605,6 +2796,19 @@ fn the_fills_and_strokes_of_a_group_plot_each_outline_once() {
     assert_eq!(out.pens, [[255, 0, 0]]);
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert_eq!(lines.iter().filter(|line| line.first() != line.last()).count(), 1, "{lines:?}");
+
+    // A fill of the open part alone: the stroke draws both parts, and the fill the open one closed.
+    mixed.setup.dont_fill_open_paths = false;
+    let parts = vectorcraft_doc::Effect { id: vectorcraft_doc::open_fills::OPEN_PARTS.into(), params: Default::default(), visible: true };
+    let layer = mixed.layers[0].id;
+    let group = mixed.node(layer).unwrap().children().unwrap()[0].id;
+    mixed.node_mut(group).unwrap().appearance.fill_mut().unwrap().effects.push(parts);
+    let out = plot(&mixed, &opts(&mixed));
+    let lines = polylines_of(&text(&out));
+    assert_eq!(out.pens.len(), 2, "{:?}", out.pens);
+    let open = |line: &Vec<_>| line.first() != line.last();
+    assert_eq!(lines.iter().map(|line| (line.len(), open(line))).filter(|(_, open)| *open).collect::<Vec<_>>(), [(3, true)], "{lines:?}");
+    assert_eq!(lines.len(), 3, "{lines:?}");
 
     // A fill and two strokes, the upper of which moves its outline: the lower one draws for the fill.
     let mut stacked = both.clone();

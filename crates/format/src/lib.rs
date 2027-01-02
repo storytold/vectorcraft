@@ -2128,7 +2128,8 @@ mod tests {
         assert_eq!(notes(&wire), Lost { mockups: 3, ..Lost::default() }.notes(), "one warning for the drawing and its brushes");
     }
 
-    /// An image in the art of a stored brush whose distortion can't be used is in the warning too.
+    /// An image in the art of a stored brush whose distortion can't be used is in the warning too, but not
+    /// one of an entry that can't be read as a brush.
     #[test]
     fn an_unusable_distortion_in_a_stored_brush_is_in_the_warning() {
         use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
@@ -2147,10 +2148,15 @@ mod tests {
         brush["art"]["image_quad"] = serde_json::json!("corners");
         let mut d = Document::new(100.0, 100.0);
         d.add_layer(None);
-        d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), serde_json::json!([brush]));
-        let wire = serde_json::json!({"format": "vectorcraft", "version": VERSION, "document": d});
-        let loaded = load_file(&serde_json::to_vec(&wire).unwrap()).unwrap();
-        assert_eq!(loaded.depth_notes, Lost { distortions: 1, ..Lost::default() }.notes());
+        let mut refused = brush.clone();
+        refused["width"] = serde_json::json!("bad");
+        assert_eq!([&brush, &refused].map(vectorcraft_brush::is_brush), [true, false]);
+        for (entries, distortions) in [(serde_json::json!([brush, refused]), 1), (serde_json::json!([refused]), 0)] {
+            d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), entries.clone());
+            let wire = serde_json::json!({"format": "vectorcraft", "version": VERSION, "document": d});
+            let loaded = load_file(&serde_json::to_vec(&wire).unwrap()).unwrap();
+            assert_eq!(loaded.depth_notes, Lost { distortions, ..Lost::default() }.notes(), "{entries}");
+        }
     }
 
     /// A document past a read budget is refused after one read, also in a file whose preference

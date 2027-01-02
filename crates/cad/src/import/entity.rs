@@ -1479,7 +1479,8 @@ pub(super) fn multiline(raw: &str, l: &Lines<'_>) -> Option<TextItem> {
     }
     let height = Some(l.height).filter(|h| *h > 0.0)?;
     let leading = height * LINE_SPACING * Some(l.spacing).filter(|f| *f > 0.0).unwrap_or(1.0);
-    let lines = s.lines().count().max(1) as f64;
+    // An empty last paragraph is a line too.
+    let lines = s.split('\n').count() as f64;
     let attach = l.attach - 1;
     let justify = [Justify::Left, Justify::Center, Justify::Right].get((attach % 3) as usize).copied().unwrap_or_default();
     // The first baseline below the attachment point: under the top, around the middle, above

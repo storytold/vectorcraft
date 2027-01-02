@@ -210,6 +210,9 @@ fn a_puppet_warp_starts_an_older_envelopes_axes_and_keeps_its_rest_shape() {
         let (was, drawn) = (outline_frame(&s, e), contents(&s, e, &CONTENTS));
         run(&mut s, warp(rest, [265.0, 275.0]));
         let turn = outline_frame(&s, e) * was.inverse();
+        let changed: f64 = turn.as_coeffs()[..4].iter().zip([1.0, 0.0, 0.0, 1.0]).map(|(is, was)| (is - was).abs()).sum();
+        assert!(changed > 0.1, "from rest: {rest}: the outline turns");
+        assert!(has_corner_axes(&stored(&s, e)), "from rest: {rest}");
         let want: Vec<Point> = drawn.iter().map(|p| turn * *p).collect();
         assert_at(&contents(&s, e, &CONTENTS), &want, &format!("from rest: {rest}"));
         if rest {
