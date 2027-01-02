@@ -12,9 +12,11 @@
 
 use std::sync::Arc;
 
-use craft::ui::contract::Bind;
+use craft::ui::buttons::Button;
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::dialog::DialogId; // PLAN: assumed path of `DialogId` in the craft_ui facade
-use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
+use craft::ui::layout_components::Row;
+use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::memory::SaveKey;
 use serde_json::{Map, Value, json};
 
@@ -25,6 +27,96 @@ use super::rotation_guides::RotationGuides;
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 use crate::panels::transform::on_canvas;
+
+/// Rotate's direction lock: the field the direction row keeps, and the two locked values. Empty is unlocked, so
+/// the signed angle applies as entered; a lock applies its sign to the angle's magnitude.
+const DIRECTION: &str = "direction";
+const CLOCKWISE: &str = "clockwise";
+const COUNTERCLOCKWISE: &str = "counterclockwise";
+
+/// The direction lock `f` holds, when it is one of the two locked values.
+fn direction_lock(f: &DialogFields) -> Option<&'static str> {
+    match f.text(DIRECTION) {
+        Some(CLOCKWISE) => Some(CLOCKWISE),
+        Some(COUNTERCLOCKWISE) => Some(COUNTERCLOCKWISE),
+        _ => None,
+    }
+}
+
+/// `angle` as a locked direction turns it: the lock's sign on the magnitude, so a negative entry under a
+/// counterclockwise lock still turns counterclockwise. Unlocked, the signed angle as entered; zero stays zero.
+fn locked_angle(angle: f64, lock: Option<&str>) -> f64 {
+    if angle == 0.0 {
+        return 0.0;
+    }
+    match lock {
+        Some(CLOCKWISE) => -angle.abs(),
+        Some(COUNTERCLOCKWISE) => angle.abs(),
+        _ => angle,
+    }
+}
+
+/// Accepts a direction set from outside the row: empty, or one of the two locked values.
+fn set_direction(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    let id = value.as_str().filter(|id| id.is_empty() || *id == CLOCKWISE || *id == COUNTERCLOCKWISE);
+    fields.set(key, FieldValue::Text(id.ok_or_else(|| format!("`{key}`: it takes `clockwise`, `counterclockwise` or empty"))?.to_owned()));
+    Ok(())
+}
+
+/// The Rotate direction row: a Clockwise and a Counterclockwise button beside the Angle, with a visible text cue
+/// beside them. Unlocked, the cue names the way the entered angle turns (and zero says no direction), without
+/// pressing either button; selecting one locks that direction, and selecting the locked one again unlocks it, so
+/// the lock is exclusive and the typed magnitude is never changed by it. The cue is text, not colour alone, and
+/// the locked button's pressed state stays the lock's only signal.
+fn direction_row() -> Param {
+    Param::custom(DIRECTION, tl!("Direction"), move |ui, fields, _cx: &mut CustomContext| {
+        let lock = direction_lock(fields);
+        let angle = fields.number("angle").unwrap_or(0.0);
+        let indicated = if angle > 0.0 {
+            Some(COUNTERCLOCKWISE)
+        } else if angle < 0.0 {
+            Some(CLOCKWISE)
+        } else {
+            None
+        };
+        let cue = match lock {
+            Some(CLOCKWISE) => tl!("Locked clockwise"),
+            Some(COUNTERCLOCKWISE) => tl!("Locked counterclockwise"),
+            _ => match indicated {
+                Some(CLOCKWISE) => tl!("Clockwise"),
+                Some(COUNTERCLOCKWISE) => tl!("Counterclockwise"),
+                _ => tl!("No direction"),
+            },
+        };
+        let mut clicked: Option<&'static str> = None;
+        let mut response = None;
+        Row::new().show(ui, |ui, _| {
+            for (id, label) in [(CLOCKWISE, tl!("Clockwise")), (COUNTERCLOCKWISE, tl!("Counterclockwise"))] {
+                let tip = if lock == Some(id) {
+                    tl!("Locked: every angle rotates this way. Select again to unlock.")
+                } else if lock.is_none() && indicated == Some(id) {
+                    tl!("The angle rotates this way. Select to lock this direction.")
+                } else {
+                    tl!("Select to lock this direction for every angle.")
+                };
+                let out = Button::new(label).id_salt(id).selected(lock == Some(id)).tooltip(tip).show(ui);
+                if out.clicked() {
+                    clicked = Some(id);
+                }
+                response = Some(out.response.clone());
+            }
+            ui.label(cue);
+        });
+        if let Some(id) = clicked {
+            fields.set(DIRECTION, FieldValue::Text(if lock == Some(id) { String::new() } else { id.to_owned() }));
+        }
+        response.unwrap_or_else(|| ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover()))
+    })
+    .opens_with(FieldValue::Text(String::new()))
+    .companions(["angle"])
+    .on_set(set_direction)
+    .not_remembered()
+}
 
 /// Where Move keeps its Copy and Transform Objects boxes between runs.
 const MOVE_KEY: SaveKey = SaveKey::new("vectorcraft.move");
@@ -348,6 +440,12 @@ fn opening(app: &VectorcraftApp, kind: Kind) -> Value {
 /// Patterns are decided by the journal and the preference, not by what the dialog remembers.
 fn rows(app: &VectorcraftApp, kind: Kind, opening: &Map<String, Value>) -> Vec<Param> {
     let mut rows = grid_params(kind.dialog_kind(), opening, general_lengths(app));
+    if kind == Kind::Rotate {
+        // The direction row is the custom one below; drop any generated row of the same key so it is not drawn twice.
+        rows.retain(|row| row.key != DIRECTION);
+        let after_angle = rows.iter().position(|row| row.key == "angle").map_or(0, |at| at + 1);
+        rows.insert(after_angle, direction_row());
+    }
     if kind == Kind::Move {
         rows = rows.into_iter().map(Param::not_remembered).collect();
     }
@@ -476,7 +574,7 @@ fn command(app: &VectorcraftApp, kind: Kind, f: &DialogFields, origin: Option<&V
     let axis = f.text("axis").unwrap_or("");
     let mut params = match kind {
         Kind::Move => json!({"dx": number("dx", 0.0), "dy": number("dy", 0.0)}),
-        Kind::Rotate => json!({"angle": number("angle", 0.0)}),
+        Kind::Rotate => json!({"angle": locked_angle(number("angle", 0.0), direction_lock(f))}),
         Kind::Scale => {
             let sx = number("sx", 100.0);
             let sy = if f.bool("uniform").unwrap_or(false) { sx } else { number("sy", 100.0) };

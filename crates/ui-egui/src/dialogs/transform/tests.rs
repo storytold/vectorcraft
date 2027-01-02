@@ -29,6 +29,31 @@ impl Rig {
         crate::dialogs::host::pump(&mut self.app, &self.ctx);
     }
 
+    /// One frame with `events` in its input, then the pump as in `frame`.
+    fn frame_events(&mut self, events: Vec<egui::Event>) {
+        let host = self.app.dialogs().unwrap();
+        let mut out = self.ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| host.with(|h| h.run(ui)));
+        out.textures_delta.clear();
+        crate::dialogs::host::pump(&mut self.app, &self.ctx);
+    }
+
+    /// A key press and release in one frame.
+    fn key(&mut self, key: egui::Key) {
+        let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        self.frame_events(vec![event(true), event(false)]);
+    }
+
+    /// The first object's bounding-box angle: the preview turns it with the object, with the sign of the angle.
+    fn bbox_angle(&self) -> f64 {
+        self.app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].bbox_angle
+    }
+
+    /// A preview angle is derived geometry, so compare it signed with a tight absolute tolerance.
+    fn assert_bbox_angle(&self, expected: f64, what: &str) {
+        let actual = self.bbox_angle();
+        assert!((actual - expected).abs() < 1e-6, "{what}: bbox_angle actual {actual}, expected {expected}");
+    }
+
     fn id(&self) -> egui::Id {
         self.app.object_dialogs.transform.as_ref().unwrap().id
     }
@@ -72,6 +97,15 @@ impl Rig {
     fn flag(&self, key: &str) -> bool {
         let id = self.id();
         self.app.dialogs().unwrap().with(|h| h.get_by_id::<HostedParamDialog>(id).and_then(|d| d.fields().bool(key))).unwrap()
+    }
+
+    fn direction(&self) -> String {
+        let id = self.id();
+        self.app
+            .dialogs()
+            .unwrap()
+            .with(|h| h.get_by_id::<HostedParamDialog>(id).and_then(|d| d.fields().text("direction")).map(str::to_owned))
+            .unwrap()
     }
 
     fn bounds(&self) -> craft_geom::Rect {
@@ -276,6 +310,136 @@ fn rotate_at_zero_with_copy_still_copies() {
     rig.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(objects(&rig), 1);
     assert!(rig.app.session.prefs.rotation_angle_ticks);
+}
+
+/// Rotate unlocked keeps the signed angle as entered: a negative angle turns clockwise, a positive one
+/// counterclockwise, and the direction field stays unlocked.
+#[test]
+fn rotate_unlocked_keeps_the_signed_angle() {
+    let mut rig = Rig::new();
+    rig.open("object.rotate");
+    assert_eq!(rig.direction(), "", "it opens unlocked");
+    rig.set("angle", json!(-30));
+    assert_eq!(rig.direction(), "");
+    rig.confirm();
+    assert_eq!(rig.last_command().1["angle"], json!(-30.0));
+    rig.open("object.rotate");
+    rig.set("angle", json!(30));
+    rig.confirm();
+    assert_eq!(rig.last_command().1["angle"], json!(30.0));
+}
+
+/// A clockwise lock applies its sign to the magnitude: a negative entry stays clockwise and a positive one
+/// turns clockwise too, and the typed angle is never rewritten by the lock.
+#[test]
+fn rotate_clockwise_lock_uses_the_magnitude() {
+    let mut rig = Rig::new();
+    rig.open("object.rotate");
+    rig.set("direction", json!("clockwise"));
+    assert_eq!(rig.direction(), "clockwise");
+    rig.set("angle", json!(-45));
+    rig.confirm();
+    assert_eq!(rig.last_command().1["angle"], json!(-45.0));
+    rig.open("object.rotate");
+    rig.set("direction", json!("clockwise"));
+    rig.set("angle", json!(45));
+    assert_eq!(rig.number("angle"), 45.0, "the lock does not rewrite the typed magnitude");
+    rig.confirm();
+    assert_eq!(rig.last_command().1["angle"], json!(-45.0));
+}
+
+/// A counterclockwise lock turns a negative entry counterclockwise, and switching the lock keeps the typed
+/// magnitude while the preview is running: the preview's geometry flips to the new locked direction.
+#[test]
+fn rotate_counterclockwise_lock_uses_the_magnitude_and_lock_change_keeps_it() {
+    let mut rig = Rig::new();
+    rig.open("object.rotate");
+    rig.set("direction", json!("counterclockwise"));
+    rig.set("angle", json!(-30));
+    assert!(rig.app.session.in_interaction(), "the preview runs");
+    rig.assert_bbox_angle(30.0, "a negative entry previews counterclockwise under the lock");
+    rig.confirm();
+    assert_eq!(rig.last_command().1["angle"], json!(30.0));
+
+    // A fresh rectangle, so the second preview sequence starts unrotated.
+    let mut rig = Rig::new();
+    rig.open("object.rotate");
+    rig.set("angle", json!(45));
+    rig.assert_bbox_angle(45.0, "an unlocked positive entry previews as entered");
+    rig.set("direction", json!("clockwise"));
+    assert_eq!(rig.number("angle"), 45.0, "changing the lock does not change the magnitude");
+    rig.assert_bbox_angle(-45.0, "the preview flips to the new locked direction");
+    assert!(rig.app.session.in_interaction());
+    // A direct typed edit under the lock previews with the locked sign, magnitude as typed.
+    rig.set("angle", json!(-20));
+    assert_eq!(rig.number("angle"), -20.0);
+    rig.assert_bbox_angle(-20.0, "a direct typed edit under the lock previews with the locked sign");
+    rig.set("direction", json!("counterclockwise"));
+    assert_eq!(rig.number("angle"), -20.0);
+    rig.assert_bbox_angle(20.0, "the preview flips back without rewriting the typed angle");
+    rig.confirm();
+    assert_eq!(rig.last_command().1["angle"], json!(20.0));
+}
+
+/// The direction buttons work by keyboard: Tab moves from the Angle field to Clockwise, then to
+/// Counterclockwise, and Space activates the focused one, locking, switching and unlocking in turn.
+#[test]
+fn rotate_direction_buttons_work_by_keyboard() {
+    let mut rig = Rig::new();
+    rig.open("object.rotate");
+    rig.set("angle", json!(30));
+    rig.key(egui::Key::Tab);
+    rig.key(egui::Key::Space);
+    assert_eq!(rig.direction(), "clockwise", "Space on the focused Clockwise button locks it");
+    rig.key(egui::Key::Space);
+    assert_eq!(rig.direction(), "", "Space on the locked button unlocks it");
+    rig.key(egui::Key::Tab);
+    rig.key(egui::Key::Space);
+    assert_eq!(rig.direction(), "counterclockwise", "Tab then Space locks Counterclockwise");
+    rig.key(egui::Key::Space);
+    assert_eq!(rig.direction(), "", "Space on the locked Counterclockwise button unlocks it");
+    // Shift+Tab moves back to Clockwise, whose Space switches the lock.
+    let shift_tab = |pressed| egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::SHIFT };
+    rig.frame_events(vec![shift_tab(true), shift_tab(false)]);
+    rig.key(egui::Key::Space);
+    assert_eq!(rig.direction(), "clockwise", "Shift+Tab then Space switches the lock to Clockwise");
+    rig.cancel();
+    assert_eq!(rig.size(), (60.0, 20.0));
+}
+
+/// A locked direction goes through Copy the same way as OK, and a locked zero still turns nothing.
+#[test]
+fn rotate_lock_applies_to_copy_and_zero_stays_zero() {
+    let mut rig = Rig::new();
+    let steps = rig.undo_steps();
+    rig.open("object.rotate");
+    rig.set("direction", json!("clockwise"));
+    rig.set("angle", json!(30));
+    rig.set("copy", json!(true));
+    rig.confirm();
+    assert_eq!(rig.last_command().1["angle"], json!(-30.0));
+    assert_eq!(rig.app.session.doc().unwrap().doc.layers[0].children().unwrap().len(), 2);
+    assert_eq!(rig.undo_steps(), steps + 1);
+
+    rig.open("object.rotate");
+    rig.set("direction", json!("clockwise"));
+    rig.set("angle", json!(0));
+    rig.confirm();
+    assert_eq!(rig.undo_steps(), steps + 1, "a locked zero adds no undo step");
+}
+
+/// Cancelling a locked rotation restores the art and history, as an unlocked cancel does.
+#[test]
+fn cancelling_a_locked_rotate_restores() {
+    let mut rig = Rig::new();
+    let steps = rig.undo_steps();
+    rig.open("object.rotate");
+    rig.set("direction", json!("clockwise"));
+    rig.set("angle", json!(90));
+    assert!(rig.app.session.in_interaction());
+    rig.cancel();
+    assert!(!rig.app.session.in_interaction());
+    assert_eq!((rig.size(), rig.undo_steps()), ((60.0, 20.0), steps));
 }
 
 /// With nothing selected, or no document, the Rotate tool's options open for the angle ticks alone: OK saves them and
