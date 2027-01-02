@@ -64,6 +64,7 @@ type FileAnswerKey = (usize, usize, Asked, ([bool; 3], [bool; 2]), [Option<usize
 /// the files placed in that one.
 type FileAnswers = HashMap<FileAnswerKey, (Weak<Document>, Option<u64>, bool)>;
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     static FILE_ANSWERS: RefCell<FileAnswers> = RefCell::default();
 }

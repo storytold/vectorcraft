@@ -583,6 +583,12 @@ impl RetainedProfile {
         let _restore = Restore(RETAINED_PROFILES.with(|kept| kept.replace(profiles)));
         f()
     }
+
+    /// The profiles [`Self::with_lookups`] has in effect on this thread, to carry to another thread that does
+    /// part of the work. Empty outside it.
+    pub fn lookups() -> Vec<Self> {
+        RETAINED_PROFILES.with(|kept| kept.borrow().clone())
+    }
 }
 
 /// Every picker profile: built-in first, then explicitly loaded profiles,
@@ -1979,6 +1985,7 @@ thread_local! {
     /// The settings [`with_active`] put in place of the active settings on this thread.
     static SCOPED: RefCell<Option<Arc<Cms>>> = const { RefCell::new(None) };
     /// The conversion flags of [`SCOPED`], with [`SCOPED_SET`] when a context is present.
+    // Not carried: `with_active` sets it together with `SCOPED`, which is carried.
     static SCOPED_FLAGS: Cell<u8> = const { Cell::new(0) };
 }
 

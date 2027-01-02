@@ -9,6 +9,7 @@ use std::rc::{Rc, Weak};
 
 use crate::Renderer;
 
+// Not carried: a renderer belongs to the thread that made it.
 thread_local! {
     /// The [`KeptRenderer`]s of this thread.
     static KEPT: RefCell<Vec<Weak<RefCell<Renderer>>>> = const { RefCell::new(Vec::new()) };

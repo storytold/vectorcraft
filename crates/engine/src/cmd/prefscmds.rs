@@ -26,6 +26,7 @@ struct FolderRoots {
     keys: Vec<&'static str>,
 }
 
+// Not carried: one command sets it and reads it, on one thread.
 thread_local! {
     /// What [`with_folder_roots`] put in force on this thread.
     static FOLDER_ROOTS: RefCell<Option<FolderRoots>> = const { RefCell::new(None) };

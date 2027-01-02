@@ -17,6 +17,7 @@ struct Found {
     objects: Vec<NodeId>,
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     static FOUND: RefCell<Option<Found>> = const { RefCell::new(None) };
 }

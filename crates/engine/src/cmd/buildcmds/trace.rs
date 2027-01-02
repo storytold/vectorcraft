@@ -1121,6 +1121,7 @@ struct SampledInks {
     shown: ShownInks,
 }
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     /// Reuse the expensive CMYK display table across sampler clicks with the same settings.
     static SAMPLED_INKS: std::cell::RefCell<Option<SampledInks>> = const { std::cell::RefCell::new(None) };

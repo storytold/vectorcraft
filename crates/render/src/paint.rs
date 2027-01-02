@@ -122,6 +122,7 @@ thread_local! {
     /// nothing), on this thread, counted for exports to report.
     static DECODE_FAILURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Images decoded, or tried, on this thread ([`image_decodes`]).
+    // Not carried: only tests read it.
     static DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The content keys of the images there was no room to decode on this thread
     /// ([`Undecoded::NoRoom`]), each with [`decode_failures`] as its last failure was counted: the
@@ -136,6 +137,7 @@ thread_local! {
     /// [`decode_failures`] as the last image was refused by [`refuse_inks`] on this thread.
     static INKS_UNREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The room [`with_decode_room`] leaves on this thread.
+    // Not carried: only tests set it.
     static DECODE_ROOM: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 

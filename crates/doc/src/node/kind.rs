@@ -301,6 +301,7 @@ mod kind_de {
     /// them is counted (#3587).
     pub const MAX_BUFFERED_VALUES: usize = if cfg!(target_arch = "wasm32") { 4 << 20 } else { 32 << 20 };
 
+    // Not carried: one call sets them and reads them, on one thread.
     std::thread_local! {
         /// Values the fields buffered on this thread may still hold, and the budget they come from.
         static VALUES_LEFT: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };

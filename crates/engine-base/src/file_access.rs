@@ -876,6 +876,7 @@ pub fn check_write(path: &str) -> Result<(), String> {
 pub type WriteGuard = std::rc::Rc<dyn Fn(&Path) -> Result<(), String>>;
 
 thread_local! {
+    // Not carried: an export returns its bytes, and the thread that asked for them writes the file.
     static WRITE_GUARD: RefCell<Option<WriteGuard>> = const { RefCell::new(None) };
 }
 
@@ -912,6 +913,7 @@ pub type WriteRecord = std::rc::Rc<dyn Fn(&Path)>;
 
 #[cfg(not(target_arch = "wasm32"))]
 thread_local! {
+    // Not carried: an export returns its bytes, and the thread that asked for them writes the file.
     static WRITE_RECORD: RefCell<Option<WriteRecord>> = const { RefCell::new(None) };
 }
 
@@ -1014,6 +1016,7 @@ type WrittenContents = std::collections::HashMap<PathBuf, NotedWrite>;
 
 #[cfg(not(target_arch = "wasm32"))]
 thread_local! {
+    // Not carried: an export returns its bytes, and the thread that asked for them writes the file.
     static WRITTEN_CONTENTS: RefCell<Option<WrittenContents>> = const { RefCell::new(None) };
 }
 
@@ -1082,6 +1085,7 @@ pub fn wrote_contents(path: &str, bytes: &[u8]) -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 thread_local! {
+    // Not carried: an export returns its bytes, and the thread that asked for them writes the file.
     static WRITING_AGAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1165,6 +1169,7 @@ fn stamp(path: &str) -> Stamp {
 thread_local! {
     /// The paths [`check_write`] allowed on this thread while they are being recorded, each with
     /// its file's stamp at that moment.
+    // Not carried: an export returns its bytes, and the thread that asked for them writes the file.
     static WRITES: std::cell::RefCell<Option<Vec<(String, Stamp)>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -1775,6 +1780,7 @@ pub struct ScriptEntry {
 
 thread_local! {
     /// How many paths [`ScriptScope::locate`] has asked the file system about on this thread.
+    // Not carried: only tests read it.
     static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

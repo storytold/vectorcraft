@@ -528,6 +528,7 @@ fn content_hash(text: &crate::TextObject) -> Option<[u64; 2]> {
     Some([a.finish(), b.finish()])
 }
 
+// Not carried: a cache, which costs only time where it is empty.
 std::thread_local! {
     /// The type [`type_ink`] measured on this thread.
     static TYPE_INKS: std::cell::RefCell<TypeInks> = std::cell::RefCell::new(TypeInks::default());
@@ -1094,6 +1095,7 @@ struct KeptGrid {
 /// How many grids [`warp_grid`] keeps on one thread.
 const WARP_GRID_KEPT: usize = 1024;
 
+// Not carried: a cache, which costs only time where it is empty.
 std::thread_local! {
     /// The grids [`warp_grid`] built on this thread, by the addresses of their envelopes' content.
     static WARP_GRIDS_KEPT: std::cell::RefCell<std::collections::HashMap<Vec<usize>, KeptGrid>> = Default::default();

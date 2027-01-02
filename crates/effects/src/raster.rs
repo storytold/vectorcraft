@@ -2137,6 +2137,7 @@ pub(crate) fn scale_stored(e: &mut Effect, s: f64) {
     }
 }
 
+// Not carried: one effect sets them and reads them, on one thread.
 thread_local! {
     /// The linear part of the Transform effects of the groups, layers and live objects whose members
     /// are being evaluated ([`LaterGroups`]), which those apply to the members' raster effects once

@@ -96,6 +96,7 @@ fn gradient_bytes(paint: &Paint) -> Option<usize> {
     (g.freeform.is_none() && g.contour.is_none()).then(|| size_of_val(&**g) + size_of_val(g.gradient.stops.as_slice()) + names)
 }
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     static SHARED: RefCell<Shared> = RefCell::default();
 }

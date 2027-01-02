@@ -831,6 +831,7 @@ pub(super) fn stroke_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath
 /// The brush art bounds of objects by their address, `None` for one that is not measured yet.
 type LiveBrushArt = BTreeMap<*const Node, Option<Option<Rect>>>;
 
+// Not carried: one drawing sets it and reads it, on one thread.
 thread_local! {
     /// The objects of the measure under way whose brush art [`keep_live_brush_art`] keeps. Empty outside
     /// [`keeping_live_brush_art`].

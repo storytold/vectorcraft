@@ -225,6 +225,7 @@ impl NodeBudget {
     }
 }
 
+// Not carried: one call sets it and reads it, on one thread.
 std::thread_local! {
     /// The budget of the document being read on this thread ([`with_node_budget`]).
     static NODES_LEFT: std::cell::Cell<Option<NodeBudget>> = const { std::cell::Cell::new(None) };
