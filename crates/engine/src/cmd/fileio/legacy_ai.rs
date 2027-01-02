@@ -1154,7 +1154,7 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
         // Use the same matching and stretch estimate as the clipboard budget.
         fn between(self, a: &Node, b: &Node, depth: usize) -> Self {
             use vectorcraft_doc::blend::{member_pairs_of, step_stretches};
-            if depth > vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+            if depth > vectorcraft_doc::depth::MAX_DRAWN_DEPTH || crate::cancel::is_cancelled() {
                 return Self::Unknown;
             }
             if let Some(pairs) = member_pairs_of(a, b) {
@@ -1228,8 +1228,16 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
             a.checked_add(b).filter(|&total| total <= self.limit)
         }
 
+        fn add_cost(&self, total: &mut Cost, extra: Cost) -> Option<()> {
+            let own = self.add(total.own, extra.own)?;
+            let expanded = self.add(total.expanded, extra.expanded)?;
+            self.add(own, expanded)?;
+            *total = Cost { own, expanded };
+            Some(())
+        }
+
         fn node(&mut self, n: &'a Node, depth: usize, placement: Placement, mut draw: Draw) -> Option<Cost> {
-            if depth > vectorcraft_doc::depth::MAX_DRAWN_DEPTH || self.limit == 0 {
+            if depth > vectorcraft_doc::depth::MAX_DRAWN_DEPTH || self.limit == 0 || crate::cancel::is_cancelled() {
                 return None;
             }
             let placement = if let Placement::Exact(bits) = placement {
@@ -1347,7 +1355,7 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
         }
 
         fn pair_stains(a: &Node, b: &Node, depth: usize) -> bool {
-            if depth > vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+            if depth > vectorcraft_doc::depth::MAX_DRAWN_DEPTH || crate::cancel::is_cancelled() {
                 return true;
             }
             let stains = |inst: &Node, other: &Node| {
@@ -1364,36 +1372,60 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
             })
         }
 
-        // A paired group makes each member with Lerp::step, which sets
-        // visible=true even for hidden keys. Charge the additional drawn art
-        // of those members, but keep hidden handling for ordinary copies.
-        fn hidden_blend_members(&mut self, a: &'a Node, b: &'a Node, depth: usize, placement: Placement, draw: Draw, cost: &mut Cost) -> Option<()> {
-            if depth > vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+        // A paired group can both reveal hidden members and share a member of
+        // one key with several members of the other. The key's existing cost
+        // covers its first structural visit; later uses are whole extra copies.
+        fn blend_member_extra(
+            &mut self,
+            member: &'a Node,
+            key: &'a Node,
+            repeated: bool,
+            depth: usize,
+            placement: Placement,
+            draw: Draw,
+        ) -> Option<Cost> {
+            if repeated {
+                return self.node(member, depth, placement, draw);
+            }
+            if member.visible || std::ptr::eq(member, key) {
+                return Some(Cost::default());
+            }
+            // Lerp::step makes even a hidden paired member visible. The
+            // structural visits (including transformed linked masks) were
+            // counted already, so add only the newly drawn work.
+            let hidden = self.node(member, depth, placement, Draw { shown: false, ..draw })?;
+            let drawn = self.node(member, depth, placement, draw)?;
+            Some(Cost { own: drawn.own.checked_sub(hidden.own)?, expanded: drawn.expanded.checked_sub(hidden.expanded)? })
+        }
+
+        fn blend_member_copies(&mut self, a: &'a Node, b: &'a Node, depth: usize, placement: Placement, draw: Draw, cost: &mut Cost) -> Option<()> {
+            if depth > vectorcraft_doc::depth::MAX_DRAWN_DEPTH || crate::cancel::is_cancelled() {
                 return None;
             }
             let Some(pairs) = vectorcraft_doc::blend::member_pairs_of(a, b) else { return Some(()) };
+            // A key was counted once, independently of the other key. Use
+            // separate sets at each group: equal pointers across sides do not
+            // consume each other's first visit, and nested groups have their
+            // own pairing (including a path standing in for a group of one).
+            let mut seen = [HashSet::new(), HashSet::new()];
             for (left, right) in pairs {
-                for (member, key) in [(left, a), (right, b)] {
-                    if let Some(member) = member
-                        && !member.visible
-                        && !std::ptr::eq(member, key)
-                    {
-                        // The structural visits (including transformed linked
-                        // masks) were charged already. Only the difference
-                        // between a hidden and a drawn member is added.
-                        let hidden = self.node(member, depth + 1, placement, Draw { shown: false, ..draw })?;
-                        let drawn = self.node(member, depth + 1, placement, draw)?;
-                        cost.own = self.add(cost.own, drawn.own.checked_sub(hidden.own)?)?;
-                        cost.expanded = self.add(cost.expanded, drawn.expanded.checked_sub(hidden.expanded)?)?;
+                if crate::cancel::is_cancelled() {
+                    return None;
+                }
+                for ((member, key), seen) in [(left, a), (right, b)].into_iter().zip(&mut seen) {
+                    if let Some(member) = member {
+                        let repeated = !seen.insert(std::ptr::from_ref(member));
+                        let extra = self.blend_member_extra(member, key, repeated, depth + 1, placement, draw)?;
+                        self.add_cost(cost, extra)?;
                     }
                 }
                 match (left, right) {
-                    (Some(left), Some(right)) => self.hidden_blend_members(left, right, depth + 1, placement, draw, cost)?,
+                    (Some(left), Some(right)) => self.blend_member_copies(left, right, depth + 1, placement, draw, cost)?,
                     // An unmatched group blends against its collapsed copy.
                     // Count hidden descendants on both sides as an upper bound,
                     // since those descendants also become visible in the step.
                     (Some(member), None) | (None, Some(member)) => {
-                        self.hidden_blend_members(member, member, depth + 1, placement, draw, cost)?;
+                        self.blend_member_copies(member, member, depth + 1, placement, draw, cost)?;
                     }
                     (None, None) => {}
                 }
@@ -1410,6 +1442,9 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
             draw: Draw,
             total: &mut Cost,
         ) -> Option<()> {
+            if crate::cancel::is_cancelled() {
+                return None;
+            }
             let mut steps = placement.steps(children, spec);
             if draw.recolored && placement != Placement::Unknown && matches!(spec.spacing, vectorcraft_doc::BlendSpacing::SmoothColor) {
                 // Like the clipboard budget, include uniform paint: keys that
@@ -1435,12 +1470,11 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
                 let copied = placement.between(&pair[0], &pair[1], depth + 1);
                 let recolored = draw.recolored || Self::pair_stains(&pair[0], &pair[1], depth + 1);
                 let copied_draw = Draw { recolored, ..draw.copy() };
-                let a = self.node(&pair[0], depth + 1, copied, copied_draw)?;
-                let b = self.node(&pair[1], depth + 1, copied, copied_draw)?;
-                let mut step = Cost { own: self.add(a.own, b.own)?, expanded: self.add(a.expanded, b.expanded)? };
-                self.hidden_blend_members(&pair[0], &pair[1], depth + 1, copied, copied_draw, &mut step)?;
-                total.own = self.add(total.own, step.own.checked_mul(steps)?)?;
-                total.expanded = self.add(total.expanded, step.expanded.checked_mul(steps)?)?;
+                let mut step = self.node(&pair[0], depth + 1, copied, copied_draw)?;
+                let other = self.node(&pair[1], depth + 1, copied, copied_draw)?;
+                self.add_cost(&mut step, other)?;
+                self.blend_member_copies(&pair[0], &pair[1], depth + 1, copied, copied_draw, &mut step)?;
+                self.add_cost(total, Cost { own: step.own.checked_mul(steps)?, expanded: step.expanded.checked_mul(steps)? })?;
             }
             Some(())
         }
@@ -1521,7 +1555,7 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
             depth: usize,
             total: &mut usize,
         ) -> Option<()> {
-            if depth > vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+            if depth > vectorcraft_doc::depth::MAX_DRAWN_DEPTH || crate::cancel::is_cancelled() {
                 return None;
             }
             let first = forced.unwrap_or(*at);
@@ -2775,6 +2809,86 @@ mod flatten_budget_tests {
             // visits per intermediate step, even though the stored group hides it.
             assert!(flatten_work(&d, &images, 27).is_none());
             assert_eq!(flatten_work(&d, &images, 31), Some((31, false)));
+        }
+    }
+
+    #[test]
+    fn legacy_ai_flattening_charges_each_shared_symbol_member_of_a_blend_step() {
+        use craft_geom::shapes;
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, blend};
+
+        fn check_case(nested: bool, reverse: bool, hidden: bool, paths: usize) {
+            let mut d = Document::new(100., 100.);
+            let layer = d.layers[0].id;
+            let fill = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.);
+            let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0., 0., 10., 10.)), fill.clone());
+            symbol(&mut d, "leaf", art);
+            let children = (0..3).map(|_| Arc::new(instance(&mut d, "leaf"))).collect();
+            let art = Node::group(d.alloc_id(), children);
+            symbol(&mut d, "shared", art);
+            let mut member = instance(&mut d, "shared");
+            member.visible = !hidden;
+            let one = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+            let many = (0..paths)
+                .map(|i| {
+                    let x = i as f64 * 4.;
+                    Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 20., x + 4., 24.)), fill.clone()))
+                })
+                .collect();
+            let many = Node::group(d.alloc_id(), many);
+            // Also count sharing inside a matched nested group.
+            let mut enclose = |n: Node| {
+                if nested { Arc::new(Node::group(d.alloc_id(), vec![Arc::new(n)])) } else { Arc::new(n) }
+            };
+            let mut keys = [enclose(one), enclose(many)];
+            if reverse {
+                keys.swap(0, 1);
+            }
+            let step = blend::lerp_node(&keys[0], &keys[1], if reverse { 0.75 } else { 0.25 });
+            let mut visible = 0;
+            step.walk(&mut |n| {
+                if n.visible && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+                    visible += 1;
+                }
+            });
+            assert_eq!(visible, paths, "each shared instance is visible in the step");
+            let blend = Node::new(
+                d.alloc_id(),
+                NodeKind::Blend {
+                    children: keys.into_iter().collect(),
+                    spec: Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..Default::default() }),
+                },
+            );
+            d.insert(Some(layer), 0, blend).unwrap();
+            let image = partial_image(&mut d, 10.);
+            d.insert(Some(layer), 1, image).unwrap();
+            let images = see_through_images(&d, SeeThrough::Flatten);
+            assert_eq!(images.len(), 1);
+
+            // The shared symbol expands to a group, three
+            // instances and three leaves: seven visits per use.
+            // Each extra paired use also copies the instance itself.
+            let outer = if nested { 2 } else { 0 };
+            let art = 7;
+            let original = paths + 6 + outer + if hidden { 0 } else { art };
+            let step = paths + 3 + outer + art + (paths - 1) * (1 + art);
+            let limit = original + 2 * step;
+            assert_eq!(flatten_work(&d, &images, limit), Some((limit, false)));
+            assert!(flatten_work(&d, &images, limit - 1).is_none());
+            if paths > 1 {
+                let old = original + 2 * (paths + 3 + outer + if hidden { paths * art } else { art });
+                assert!(flatten_work(&d, &images, old).is_none(), "a budget missing repeated member visits must refuse");
+            }
+        }
+        for nested in [false, true] {
+            for reverse in [false, true] {
+                for hidden in [false, true] {
+                    for paths in [1, 20] {
+                        check_case(nested, reverse, hidden, paths);
+                    }
+                }
+            }
         }
     }
 
