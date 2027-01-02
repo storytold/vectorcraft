@@ -1616,7 +1616,14 @@ pub(super) fn draws_art(doc: &Document, name: &str) -> bool {
 
 /// The bounds of the art symbol `name` of `doc` draws as a graphic, in the symbol's coordinates.
 pub(super) fn art_bounds(doc: &Document, name: &str) -> Option<Rect> {
-    SymbolArt::new(Some(doc)).pieces(name)?.ok()?.iter().filter_map(|p| p.path.bounds()).reduce(|a, b| a.union(b))
+    whole_and_drawn_bounds(doc, name).map(|(whole, _)| whole)
+}
+
+/// [`art_bounds`], and the bounds of each piece of that art that draws something ([`draws`]).
+pub(super) fn whole_and_drawn_bounds(doc: &Document, name: &str) -> Option<(Rect, Vec<Rect>)> {
+    let pieces = SymbolArt::new(Some(doc)).pieces(name)?.ok()?;
+    let whole = pieces.iter().filter_map(|p| p.path.bounds()).reduce(|a, b| a.union(b))?;
+    Some((whole, pieces.iter().filter(|p| p.draws).filter_map(|p| p.path.bounds()).collect()))
 }
 
 /// Where a 3D object's graphics are drawn: the bounds its solids are built with (the graphics'

@@ -1424,9 +1424,17 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
             }
             let mut ap = Appearance { items: items.to_vec(), ..Default::default() };
             ap.pin_gradients(tb);
-            // Past the limit on copies, the fills and strokes share the path that strokes follow.
-            let one_path = one_path || !vectorcraft_render::effects::take_row_copies(&all, &[&ap.items]);
-            let rows = if one_path { vec![(all.stroke(), ap.items.as_slice())] } else { all.rows(&ap.items) };
+            // Past the limit on copies, hidden fills and strokes go on the paths of those that draw, and
+            // past it without them all share the path that strokes follow.
+            let rows = if one_path {
+                vec![(all.stroke(), ap.items.as_slice())]
+            } else if vectorcraft_render::effects::take_kept_row_copies(&all, &ap.items) {
+                all.kept_rows(&ap.items)
+            } else if vectorcraft_render::effects::take_row_copies(&all, &[&ap.items]) {
+                all.rows(&ap.items)
+            } else {
+                vec![(all.stroke(), ap.items.as_slice())]
+            };
             let piece = |(path, items): (&kurbo::BezPath, &[AppearanceItem])| {
                 let ap = Appearance { items: items.to_vec(), ..Default::default() };
                 Arc::new(Node::path(d.alloc_id(), PathData::from_bezpath(path).transformed(t.xf), ap))

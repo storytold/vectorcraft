@@ -35,6 +35,38 @@ fn a_long_tracked_line_is_checked_in_time() {
     assert!(long <= 20 * short, "450 glyphs: {long} laid out; 45 glyphs: {short}");
 }
 
+/// Create Outlines gives a hidden fill of type the contours that it fills once it is shown, also above a
+/// stroke, and a hidden stroke the outside of the letters.
+#[test]
+fn outlined_type_keeps_hidden_fills_and_strokes_on_the_paths_they_paint() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{AppearanceItem, CharStyle, FillLayer, StrokeLayer};
+
+    let red = || Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let plain = CharStyle { size: 100.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+    let crossed = vectorcraft_text::test_fonts::crossed_type(kurbo::Point::new(50.0, 200.0), true, plain).unwrap();
+    let fill = |visible: bool| AppearanceItem::Fill(FillLayer { visible, ..FillLayer::new(red()) });
+    let stroke = |visible: bool| AppearanceItem::Stroke(StrokeLayer { visible, ..StrokeLayer::new(red(), 4.0) });
+
+    let mut s = session();
+    let id = NodeId(s.execute("text.create", &json!({"x": 50, "y": 200, "text": "a"})).unwrap()["id"].as_u64().unwrap());
+    let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+    n.kind = NodeKind::Text(Box::new(crossed));
+    n.appearance.items = vec![fill(true), stroke(true), fill(false), stroke(false)];
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let group = s.execute("type.createOutlines", &json!({})).unwrap()["ids"][0].as_u64().unwrap();
+    let mut rows = vec![];
+    s.doc().unwrap().doc.node(NodeId(group)).unwrap().walk(&mut |n| {
+        if let (Some(path), [item]) = (n.path_data(), n.appearance.items.as_slice())
+            && *item.paint() == red()
+        {
+            rows.push((item.is_fill(), item.visible(), path.subpaths.len()));
+        }
+    });
+    // The contours of the two letters, and their outside for strokes.
+    assert_eq!(rows, [(true, true, 4), (false, true, 2), (true, false, 4), (false, false, 2)]);
+}
+
 /// A marquee at the corner of the bounds of a turned image does not reach the image.
 #[test]
 fn a_marquee_reaches_a_turned_image_only_where_the_image_lies() {

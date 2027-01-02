@@ -881,6 +881,133 @@ fn a_clear_gradient_hides_the_mapped_symbols_on_its_face_beside_a_visible_stroke
     assert!(crate::draws_mapped_symbols(&d, &line));
 }
 
+/// An object draws one of its 3D effects, so the symbol of another one does not show.
+#[test]
+fn only_the_three_d_effect_that_is_drawn_shows_its_mapped_symbol() {
+    let d = document();
+    let effect = |id: &str, maps: bool, visible: bool| {
+        let maps = if maps { json!([{"surface": 1, "symbol": "Mark"}]) } else { json!([]) };
+        let mut e = object(id, json!({"mapArt": maps})).appearance.effects[0].clone();
+        e.visible = visible;
+        e
+    };
+    let (mapped, plain) = (effect(CLASSIC_EXTRUDE, true, true), effect(CLASSIC_EXTRUDE, false, true));
+    let (revolved, plain_revolve) = (effect(CLASSIC_REVOLVE, true, true), effect(CLASSIC_REVOLVE, false, true));
+    let cases = [
+        ("the first of two", vec![mapped.clone(), plain.clone()], true),
+        ("the second of two", vec![plain.clone(), mapped.clone()], false),
+        ("after a hidden one", vec![effect(CLASSIC_EXTRUDE, false, false), mapped.clone()], true),
+        ("before Revolve", vec![mapped.clone(), plain_revolve], false),
+        ("Revolve after another", vec![plain.clone(), revolved], true),
+    ];
+    for (what, effects, drawn) in cases {
+        let mut n = object(CLASSIC_EXTRUDE, json!({}));
+        n.appearance.effects.clone_from(&effects);
+        assert_eq!(crate::draws_mapped_symbols(&d, &n), drawn, "{what}, on the object");
+        n.appearance.effects.clear();
+        n.appearance.fill_mut().unwrap().effects = effects;
+        assert_eq!(crate::draws_mapped_symbols(&d, &n), drawn, "{what}, on the fill");
+    }
+    let mut both = object(CLASSIC_EXTRUDE, json!({}));
+    both.appearance.fill_mut().unwrap().effects = vec![mapped];
+    assert!(!crate::draws_mapped_symbols(&d, &both), "on the fill of an object with an effect of its own");
+    // Revolve on a stroke leaves the 3D effect of the fill beside it.
+    both.appearance.effects.clear();
+    let stroke = StrokeLayer { effects: vec![effect(CLASSIC_REVOLVE, false, true)], ..StrokeLayer::new(Paint::solid(RED), 4.0) };
+    both.appearance.items.push(AppearanceItem::Stroke(stroke));
+    assert!(crate::draws_mapped_symbols(&d, &both), "on the fill beside a stroke with Revolve");
+    // Revolve sweeps no more than 1,280 edges in 128 segments. Past that the other 3D effect is drawn.
+    let comb = |teeth: usize| {
+        let mut b = BezPath::new();
+        b.move_to((0.0, 100.0));
+        for i in 0..=teeth {
+            b.line_to((i as f64 * 100.0 / teeth as f64, if i % 2 == 0 { 0.0 } else { 10.0 }));
+        }
+        b.line_to((100.0, 100.0));
+        b.close_path();
+        let mut n = object(CLASSIC_EXTRUDE, json!({"mapArt": [{"surface": 1, "symbol": "Mark"}]}));
+        if let NodeKind::Path { path, .. } = &mut n.kind {
+            *path = PathData::from_bezpath(&b);
+        }
+        n.appearance.effects.push(crate::new_effect(CLASSIC_REVOLVE, &json!({"segments": 128})).unwrap());
+        n
+    };
+    assert_eq!([20, 1400].map(|teeth| crate::draws_mapped_symbols(&d, &comb(teeth))), [false, true], "beside a Revolve of each size");
+}
+
+/// The graphics on the side of a group go on its member with the longest outline, and show only with it.
+#[test]
+fn graphics_on_the_side_show_with_the_member_that_carries_them() {
+    let d = document();
+    let params = json!({"rotationX": -30, "rotationY": -40, "graphics": [{"symbol": "Mark", "face": "side"}]});
+    let gray = Color::rgb(0.5, 0.5, 0.5);
+    for (clear, drawn) in [(None, true), (Some(0), false), (Some(1), true)] {
+        let mut members = [square(1, Rect::new(0.0, 0.0, 100.0, 100.0), gray), square(2, Rect::new(0.0, 200.0, 50.0, 250.0), gray)];
+        if let Some(n) = clear.and_then(|k: usize| members.get_mut(k)) {
+            n.opacity = 0.0;
+        }
+        let mut g = Node::group(NodeId(9), members.map(Arc::new).to_vec());
+        g.appearance.effects.clone_from(&object(crate::EXTRUDE, params.clone()).appearance.effects);
+        assert_eq!(crate::draws_mapped_symbols(&d, &g), drawn, "clear member: {clear:?}");
+    }
+}
+
+/// A bevel inside the outline makes the cap smaller and its holes wider, and art over the bevel is not drawn.
+#[test]
+fn graphics_over_an_inside_bevel_do_not_show() {
+    let d = document();
+    let graphic = |face: &str, x: f64, bevel: Value| {
+        let mut p = json!({"rotationY": if face == "back" { 180 } else { 0 }, "graphics": [{"symbol": "Mark", "x": x, "face": face}]});
+        p.as_object_mut().unwrap().extend(bevel.as_object().unwrap().clone());
+        object(crate::EXTRUDE, p)
+    };
+    let bevel = |width: f64, both: bool| json!({"bevel": "classic", "bevelInside": true, "bevelWidth": width, "bevelBothSides": both});
+    // The symbol is 10 pt wide, and the cap inside a bevel of 20 pt runs from 20 to 80.
+    let cases = [
+        ("front", 42.0, json!({}), true),
+        ("front", 42.0, bevel(20.0, false), false),
+        ("front", 30.0, bevel(20.0, false), true),
+        ("back", 42.0, bevel(20.0, false), true),
+        ("back", 42.0, bevel(20.0, true), false),
+        ("back", 30.0, bevel(20.0, true), true),
+    ];
+    for (face, x, bevel, drawn) in cases {
+        let n = graphic(face, x, bevel.clone());
+        assert_eq!(crate::draws_mapped_symbols(&d, &n), drawn, "{face}, moved by {x}, {bevel}");
+    }
+    // The hole from 30 to 70 is one from 20 to 80 in the cap.
+    let holed = PathData::from_bezpath(&BezPath::from_svg("M0 0L100 0L100 100L0 100Z M30 30L70 30L70 70L30 70Z").unwrap());
+    for (x, bevel, drawn) in [(24.0, json!({}), true), (24.0, bevel(10.0, false), false), (32.0, bevel(10.0, false), true)] {
+        let mut n = graphic("front", x, bevel.clone());
+        set_outline(&mut n, &holed, FillRule::EvenOdd);
+        assert_eq!(crate::draws_mapped_symbols(&d, &n), drawn, "beside a hole, moved by {x}, {bevel}");
+    }
+}
+
+/// Clear art of a symbol sets its place on a flat face and does not make it show there.
+#[test]
+fn clear_art_on_a_flat_face_does_not_show_the_symbol() {
+    let mut d = document();
+    let mut wide = square(0, Rect::new(0.0, 0.0, 100.0, 10.0), BLUE);
+    wide.appearance.fill_mut().unwrap().opacity = 0.0;
+    let art = Node::group(NodeId(0), vec![Arc::new(wide), Arc::new(square(0, Rect::new(90.0, 0.0, 100.0, 10.0), RED))]);
+    d.symbols.push(Symbol { dynamic: false, name: "Half".into(), art: Arc::new(art) });
+    // The clear art is on the face either way. The red square ends at its right edge, or starts 50 pt past it.
+    for (x, drawn) in [(0.0, true), (60.0, false)] {
+        let cases = [
+            (CLASSIC_EXTRUDE, json!({"mapArt": [{"surface": 1, "symbol": "Half", "x": x}]})),
+            (crate::EXTRUDE, json!({"graphics": [{"symbol": "Half", "x": x}]})),
+            (crate::EXTRUDE, json!({"bevel": "classic", "bevelInside": true, "graphics": [{"symbol": "Half", "x": x}]})),
+            (crate::INFLATE, json!({"volume": 0, "graphics": [{"symbol": "Half", "x": x}]})),
+            (crate::ROTATE, json!({"graphics": [{"symbol": "Half", "x": x}]})),
+        ];
+        for (id, params) in cases {
+            let n = object(id, params);
+            assert_eq!(crate::draws_mapped_symbols(&d, &n), drawn, "{id} {}", n.appearance.effects[0].params);
+        }
+    }
+}
+
 #[test]
 fn the_points_drawn_on_earlier_surfaces_leave_the_next_symbol_its_own_allowance() {
     let d = document();
