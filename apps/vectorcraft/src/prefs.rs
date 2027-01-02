@@ -2355,6 +2355,9 @@ action_sets = [{ name = "Mine", actions = [{ name = 7, steps = [["client.secret"
             assert_eq!(sorted(workspaces.set.saved.iter().map(|workspace| workspace.name.clone()).collect()), both);
             assert_ne!(workspaces.set.saved[0].id, workspaces.set.saved[1].id);
             assert_eq!(workspaces.records.len(), 2);
+            // The workspace of the window that saved last is current.
+            let current = workspaces.set.find(&workspaces.set.current).unwrap();
+            assert_eq!(current.name, both[1 - first]);
         }
     }
 }

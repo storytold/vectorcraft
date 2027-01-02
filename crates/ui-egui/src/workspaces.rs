@@ -174,9 +174,11 @@ impl Workspaces {
     /// Give saved workspaces that share an id one each, with a copy of the record kept under the shared
     /// id. Two copies of the app that are open together can each save a workspace, and names such as
     /// "Type 2" and "Type-2" give both the same id. The workspace whose name is the id keeps it, else the
-    /// first in the list, so that [`resolve`] finds each one by its name.
+    /// first in the list, so that [`resolve`] finds each one by its name. Of those with the current id, the
+    /// first stays current: a merge puts the workspace of the copy that saved last before the other's.
     fn separate_ids(&mut self) {
         let set = &mut self.set;
+        let current = set.saved.iter().position(|w| w.id == set.current);
         let mut taken: BTreeSet<String> = set.builtin.iter().chain(&set.saved).flat_map(|w| [w.id.to_lowercase(), w.name.to_lowercase()]).collect();
         let mut keepers: BTreeMap<String, usize> = BTreeMap::new();
         for (at, workspace) in set.saved.iter().enumerate() {
@@ -195,6 +197,9 @@ impl Workspaces {
             }
             taken.insert(id.to_lowercase());
             workspace.id = id;
+        }
+        if let Some(workspace) = current.and_then(|at| set.saved.get(at)) {
+            set.current.clone_from(&workspace.id);
         }
     }
 
@@ -1231,6 +1236,7 @@ mod tests {
             assert_eq!(find(&editor.ui, name).unwrap().name, name);
         }
         assert_ne!(id_of(&editor.ui, "My Plan"), id_of(&editor.ui, "My-Plan"));
+        assert_eq!(current_name(&editor.ui), "My Plan");
     }
 
     #[test]

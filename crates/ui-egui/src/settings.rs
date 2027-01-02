@@ -49,7 +49,7 @@ impl Settings for AppSettings {
             ["ui", "workspaces", "set", "saved"] => MergeRule::Entries {
                 key: |v| {
                     let workspace = v.as_inline_table()?;
-                    Some(format!("{}\n{}", workspace.get("id")?.as_str()?, folded_name(workspace.get("name")?.as_str()?)))
+                    Some(format!("{}\n{}", workspace.get("id")?.as_str()?, workspace.get("name")?.as_str()?.to_lowercase()))
                 },
             },
             ["ui", "workspaces", "edit_order"] | ["ui", "favorite_fonts"] => MergeRule::Entries { key: |v| v.as_str().map(str::to_owned) },
@@ -78,7 +78,7 @@ const BY_NAME_ASCII_CASE: MergeRule = MergeRule::Entries {
     key: |v| Some(v.as_inline_table().and_then(|entry| entry.get("name")?.as_str()).unwrap_or_default().trim().to_ascii_lowercase()),
 };
 
-/// Entries whose names are the same when they differ only in the case of any letter.
+/// Entries whose names are the same when they differ only in the case of any letter, or in the two small sigmas.
 const BY_NAME_ANY_CASE: MergeRule =
     MergeRule::Entries { key: |v| Some(folded_name(v.as_inline_table().and_then(|entry| entry.get("name")?.as_str()).unwrap_or_default().trim())) };
 
@@ -94,7 +94,15 @@ const PREFERENCE_LISTS: &[(&str, MergeRule)] = &[
     ("pdfPresets", BY_NAME_ASCII_CASE),
     ("webExportPresets", BY_NAME_ASCII_CASE),
     ("printPresets", BY_NAME_ASCII_CASE),
-    ("widthProfiles", BY_NAME_ANY_CASE),
+    (
+        "widthProfiles",
+        MergeRule::Entries {
+            key: |v| {
+                let name = v.as_inline_table().and_then(|entry| entry.get("name")?.as_str()).unwrap_or_default().trim();
+                Some(name.chars().flat_map(char::to_lowercase).collect())
+            },
+        },
+    ),
     ("perspectivePresets", BY_NAME_ANY_CASE),
     ("guideGridPresets", BY_NAME_ANY_CASE),
     ("screenExportPresets", BY_NAME),
@@ -729,6 +737,8 @@ mod tests {
         for (key, first, second, kept) in [
             ("tracePresets", "Sketch", "SKETCH", 1),
             ("widthProfiles", "Élan", "élan", 1),
+            ("widthProfiles", "σ", "ς", 2),
+            ("perspectivePresets", "σ", "ς", 1),
             ("screenExportPresets", "Web", "web", 2),
             ("importMatches", "Red", "Red", 1),
         ] {
