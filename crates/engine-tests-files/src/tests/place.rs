@@ -1479,7 +1479,8 @@ fn hpgl_place_info_reports_the_pages_kept_for_placement() {
     let at_edge = with(plot(27), json!({"at": [3_000_000, 0]}));
     let info = s.execute("file.place.info", &at_edge).unwrap();
     assert!(leaves_out_pages(&info), "{info}");
-    let placed = s.execute("file.place", &at_edge).unwrap();
+    // Only a saved step places art there, off the drawing area.
+    let placed = s.replay("file.place", &at_edge).unwrap();
     let group = node(&s, &placed["ids"][0]);
     assert_eq!(group.children().unwrap().len(), 2);
     let (width, height) = size(&info);

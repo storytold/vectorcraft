@@ -2201,6 +2201,25 @@ pub fn check_paste(id: &str, p: &Value) -> Result<()> {
     super::clipboard::check_paste_answers(p, id)
 }
 
+/// For each object of `clip`: whether a paste into `doc` must not put it off the drawing area. Only an object that
+/// was copied from there in this document (`same_doc`) may be.
+fn placed_from_drawing_area(doc: &Document, clip: &Clipboard, same_doc: bool) -> Vec<bool> {
+    let symbols = (!doc.symbols.is_empty()).then(|| doc.symbol_boxes());
+    let area = doc.drawing_area();
+    let was_off = |n: &Node| !doc.canvas.is_infinite() && Document::node_falls_off_rect(n, area, symbols.as_ref());
+    clip.nodes.iter().map(|n| !same_doc || !was_off(n)).collect()
+}
+
+/// An error when `dv` moves an artboard of `clip` off the drawing area of `doc`. Artboards copied from there in this
+/// document (`same_doc`) can go anywhere, and so can those of a saved step.
+fn check_artboards_at(doc: &Document, clip: &Clipboard, dv: Vec2, same_doc: bool) -> Result<()> {
+    let fit_moved_by = |dv: Vec2| doc.new_artboards_fit_drawing_area(&clip.artboards.iter().map(|a| a.rect + dv).collect::<Vec<_>>());
+    if super::is_reading_saved_step() || fit_moved_by(dv) || (same_doc && !fit_moved_by(Vec2::ZERO)) {
+        return Ok(());
+    }
+    Err(bad("edit.paste", crate::ARTBOARD_OFF_DRAWING_AREA_ERR))
+}
+
 /// Insert clipboard resources atomically in the active editable context using the requested placement mode.
 fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, choices: &SwatchChoices) -> Result<Value> {
     let off = s.prefs.paste_offset;
@@ -2226,6 +2245,8 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         };
         (&clip.artboards, dv)
     });
+    boards.filter(|_| boards_at.is_some()).map_or(Ok(()), |(_, dv)| check_artboards_at(&st.doc, clip, dv, same_doc))?;
+    let checked = placed_from_drawing_area(&st.doc, clip, same_doc);
     // Drawing modes (#3705): Draw Inside puts what Paste, Paste in Place and Paste on All
     // Artboards bring inside the object it draws into; Draw Behind puts what Paste in Place and
     // Paste on All Artboards bring behind the selection, as Paste in Back does. Paste in Front and
@@ -2333,6 +2354,8 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         // Objects pasted into each parent so far (keeps their order in front and back pastes).
         let mut placed: BTreeMap<Option<NodeId>, usize> = BTreeMap::new();
         let mut new_ids = vec![];
+        // The pasted objects that must not end up off the drawing area.
+        let mut on_area: Vec<NodeId> = vec![];
         let parts: Vec<Arc<Node>> = clip.nodes.iter().cloned().map(Arc::new).collect();
         for xf in placements {
             let mut frames = HashMap::new();
@@ -2342,6 +2365,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                 if !clip.text_threads.is_empty() {
                     pasted_frame_ids(n, &c, &mut frames);
                 }
+                let before = new_ids.len();
                 // A pasted object never goes in as a clip group's clipping path, so a copied clipping
                 // path comes back as an ordinary path that the path commands work on (#9227).
                 c.set_clipping_path(false);
@@ -2427,6 +2451,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                     *placed.entry(par).or_default() += 1;
                     new_ids.push(d.insert(par, idx, c)?);
                 }
+                on_area.extend(new_ids.iter().skip(before).filter(|_| checked[k]));
             }
             d.text_threads.extend(copied_threads(&clip.text_threads, &frames));
         }
@@ -2467,6 +2492,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         // Pasted type arrives without the layout bounds cache: fill it so boxes and alignment are
         // right away (opening the file later would, but paste must not depend on a reopen).
         super::typecmd::refresh_bounds_of(d, &new_ids);
+        super::object::ensure_placed_on_drawing_area(d, &on_area)?;
         Ok((new_ids, imported, artboards, into))
     };
     let (ids, imported, artboards, into) = run_paste(s, mode, center, put)?;
@@ -2908,7 +2934,13 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let roots = selected_roots(s)?;
     let dx = number_or(p, "dx", 0.0, "edit.duplicate")?;
     let dy = number_or(p, "dy", 0.0, "edit.duplicate")?;
-    let ids = s.edit("Duplicate", |d, sel| duplicate_in(d, sel, &roots, Affine::translate((dx, dy))))?;
+    let ids = s.edit("Duplicate", |d, sel| {
+        let on_area: IdSet = super::object::on_drawing_area(d, &roots).into_iter().collect();
+        let ids = duplicate_in(d, sel, &roots, Affine::translate((dx, dy)))?;
+        let kept_on: Vec<NodeId> = roots.iter().zip(&ids).filter(|(root, _)| on_area.contains(root)).map(|(_, copy)| *copy).collect();
+        super::object::ensure_placed_on_drawing_area(d, &kept_on)?;
+        Ok(ids)
+    })?;
     Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }))
 }
 

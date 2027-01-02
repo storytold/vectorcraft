@@ -256,8 +256,8 @@ pub(crate) fn check_images_in(cmd: &str, format: &str, d: &vectorcraft_doc::Docu
 /// plug-in's file, as
 /// [`names_linked_scripts`] counts them with `d`'s artboards) and that document names a file
 /// outside them ([`crate::cmd::links::names_hidden_file`]: a linked image or placed file, the
-/// relative path kept of one taken from `base`, a data set's image, or stored brushes that can't be
-/// read), or the file also holds the art of placed documents ([`copies_art`]) and a linked image in
+/// relative path kept of one taken from `base`, a data set's image, a path in a stored brush of an
+/// unknown type, or a stored brush library or entry that isn't one of brushes), or the file also holds the art of placed documents ([`copies_art`]) and a linked image in
 /// that art lies outside them. The error names no file or folder.
 pub(crate) fn check_native_images(
     cmd: &str,

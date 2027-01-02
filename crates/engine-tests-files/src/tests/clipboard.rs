@@ -2126,8 +2126,8 @@ fn paths_pasted_into_a_compound_path_are_centered_without_their_strokes() {
     assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
 }
 
-/// Next to the largest coordinate there is no room to center the paths by the size they get. They stay where they fit,
-/// the paste is not refused, and its reply has a warning, also when they are a quarter of a point off.
+/// Next to the largest coordinate there is no room to center the paths by the size they get. They stay where they fit, a
+/// saved step that pastes them there plays, and its reply has a warning, also when they are a quarter of a point off.
 #[test]
 fn a_paste_with_no_room_to_center_the_objects_leaves_them_where_they_fit() {
     for off in [4.5, 0.25] {
@@ -2135,7 +2135,7 @@ fn a_paste_with_no_room_to_center_the_objects_leaves_them_where_they_fit() {
         let compound = stroked_squares_for_a_compound_path(&mut s, off);
         let (steps, edge) = (s.doc().unwrap().history.undo.len(), -doc(&s).coord_limit());
         // The squares start 30 pt left of their own center, which is `off` right of the center of their strokes.
-        let reply = s.execute("edit.paste", &json!({"center": [edge + 30.0 - off + 0.1, 150]})).unwrap();
+        let reply = s.replay("edit.paste", &json!({"center": [edge + 30.0 - off + 0.1, 150]})).unwrap();
         assert_eq!(reply["warnings"], json!([crate::PASTE_NOT_CENTERED]), "{off}");
         let ids = ids_of(&reply);
         assert_eq!(ids.iter().map(|id| doc(&s).parent_of(*id)).collect::<Vec<_>>(), [Some(compound); 2], "{off}");
@@ -2145,8 +2145,9 @@ fn a_paste_with_no_room_to_center_the_objects_leaves_them_where_they_fit() {
     }
 }
 
-/// At the largest coordinate and past it there is no room for the objects around the point. Paste and Libraries are not
-/// refused there: the objects go to the nearest place where they fit, in one undo step, and the reply has a warning.
+/// At the largest coordinate and past it there is no room for the objects around the point. Paste and Libraries refuse
+/// such a point, as it is off the drawing area, and leave the document as it was. A saved step that has it plays: the
+/// objects go to the nearest place where they fit, in one undo step, and the reply has a warning.
 #[test]
 fn objects_centered_past_the_largest_coordinate_go_where_they_fit() {
     let mut s = session();
@@ -2165,7 +2166,10 @@ fn objects_centered_past_the_largest_coordinate_go_where_they_fit() {
             [("edit.paste", json!({"center": center})), ("library.use", json!({"kind": "graphic", "item": item, "center": center}))]
         {
             let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
-            let reply = s.execute(command, &params).unwrap();
+            let refused = s.execute(command, &params).unwrap_err().to_string();
+            assert!(refused.contains(crate::OFF_DRAWING_AREA_ERR), "{command} {center:?}: {refused}");
+            assert_eq!((&s.doc().unwrap().doc, s.doc().unwrap().history.undo.len()), (&before, steps), "{command} {center:?}");
+            let reply = s.replay(command, &params).unwrap();
             assert_eq!(reply["warnings"], json!([crate::PASTE_NOT_CENTERED]), "{command} {center:?}");
             let b = doc(&s).bounds_of(&ids_of(&reply), false).unwrap();
             assert!((b.width() - 40.0).abs() < 1e-6 && (b.height() - 20.0).abs() < 1e-6, "{command} {center:?}: {b:?}");

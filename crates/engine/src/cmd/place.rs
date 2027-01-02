@@ -1108,7 +1108,7 @@ fn place_vector(p: &Value, cmd: &str, name: String, read: VectorRead, page: usiz
         // An SVG with `crop: "crop"` asked for is framed and clipped by its viewBox (its artboard),
         // as a PDF by its page: art drawn on a shared canvas keeps its place and scale (#788). By
         // default, as Illustrator places one, it is its art's bounds.
-        let framed = matches!(format.id, "svg" | "svgz") && crop && ["crop", "cropTo"].iter().any(|key| p.get(*key).is_some());
+        let framed = matches!(format.id, "svg" | "svgz") && crop && ["crop", "cropTo"].iter().any(|key| super::given(p, key).is_some());
         let frame = doc.artboards.first().map(|a| a.rect).filter(|_| framed);
         let mut nodes: Vec<Node> = layers.iter().flat_map(|l| layer_objects(l, false)).collect();
         if drawing {
@@ -3076,6 +3076,9 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         }
         let id = d.insert(into, index, node)?;
         super::links::note_new_links(d, id);
+        // Art that replaces an object, or goes on the first artboard, has its place from the document.
+        let placed_at = Some(id).filter(|_| old.is_none() && (at.is_some() || rect.is_some()));
+        super::object::ensure_placed_on_drawing_area(d, placed_at.as_slice())?;
         // `parent` is no tracing before the art goes in (`art_parent`); an image first in an
         // ordinary group named as one makes it one.
         if named.and_then(|g| d.node(g)).is_some_and(super::is_trace_group) {

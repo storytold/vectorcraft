@@ -37,11 +37,21 @@ fn install(s: &mut Session, src: &str) -> Value {
 
 /// `file.place` of a file `name` holding `bytes`, with more params `extra`.
 fn place(s: &mut Session, name: &str, bytes: &[u8], extra: Value) -> Result<Value, EngineError> {
+    s.execute("file.place", &place_params(name, bytes, &extra))
+}
+
+/// [`place`] as a saved step, which also places art off the drawing area.
+fn place_saved(s: &mut Session, name: &str, bytes: &[u8], extra: &Value) -> Result<Value, EngineError> {
+    s.replay("file.place", &place_params(name, bytes, extra))
+}
+
+/// The params of [`place`].
+fn place_params(name: &str, bytes: &[u8], extra: &Value) -> Value {
     let mut p = json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)});
     if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
         p.extend(extra.clone());
     }
-    s.execute("file.place", &p)
+    p
 }
 
 /// A session with a new document holding one rectangle, selected.
@@ -85,7 +95,7 @@ fn placing_importer_checks_the_transformed_bounds_before_editing() {
                 assert_eq!(state(&mut s), before);
             }
         }
-        let inside = place(&mut s, "Art.tpc", b"?", json!({"at": [4_000_000.0 - half_width, 400.0], "importer": importer}));
+        let inside = place_saved(&mut s, "Art.tpc", b"?", &json!({"at": [4_000_000.0 - half_width, 400.0], "importer": importer}));
         assert!(inside.is_ok(), "{index}: {inside:?}");
         assert_eq!(s.doc().unwrap().history.undo.len(), before.0 + 1);
     }
@@ -106,7 +116,7 @@ fn cropped_svg_placement_checks_art_outside_its_frame_before_editing() {
         }
     }
     let mut s = with_document();
-    assert!(place(&mut s, "cropped.svg", svg, json!({"at": [3_999_930.0, 400.0], "crop": "crop"})).is_ok());
+    place_saved(&mut s, "cropped.svg", svg, &json!({"at": [3_999_930.0, 400.0], "crop": "crop"})).unwrap();
 }
 
 /// A placed group: its name, the names of its children, and its bounds as `(x0, y0, x1, y1)`.

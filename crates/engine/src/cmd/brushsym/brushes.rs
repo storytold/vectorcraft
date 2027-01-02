@@ -192,16 +192,50 @@ const TILES: [(&str, &str); 5] = [
 
 /// The parameter error of command `cmd` for a field of `params` that a brush of type `ty` does not take, in
 /// `colorization` and an Art brush's `scale` too. `more` names the fields that the command reads beside those of the
-/// definition. The `name` and `type` that `brush.get` gives pass. So does every field in a saved step.
+/// definition. The `name` that `brush.get` gives passes here ([`check_name`]), and so does its `type` when it is `ty`.
+/// In a saved step every field passes.
 fn check_fields(cmd: &str, ty: &str, params: &Value, more: &[&str]) -> Result<()> {
-    let Value::Object(given) = params else { return Ok(()) };
-    if is_reading_saved_step() {
+    if params.is_null() || is_reading_saved_step() {
         return Ok(());
     }
+    let Value::Object(given) = params else { return Err(bad(cmd, "`params` must be an object")) };
     let mut keys = [brush::definition_keys(ty), more].concat();
     let why = format!("the params of a {ty} brush are: {}", keys.join(", "));
     keys.extend(["name", "type"]);
-    check_option_keys(cmd, "params.", given, &keys, &why, &field_trees())
+    check_option_keys(cmd, "params.", given, &keys, &why, &field_trees())?;
+    match given.get("type").filter(|other| !other.is_null() && other.as_str() != Some(ty)) {
+        Some(other) => Err(bad(cmd, format!("`params.type` is {other}, but the brush is a {ty} brush, and a brush keeps its type"))),
+        None => Ok(()),
+    }
+}
+
+/// The parameter error of command `cmd` for a `name` in `params` that is none of `names`: `key` is the parameter that
+/// sets the name of the brush. In a saved step every name passes.
+fn check_name(cmd: &str, params: &Value, names: &[&str], key: &str) -> Result<()> {
+    match params.get("name").filter(|name| !name.is_null() && !is_reading_saved_step()) {
+        Some(name) if !names.iter().any(|known| name.as_str() == Some(*known)) => {
+            Err(bad(cmd, format!("`params.name` does not set the name of a brush; use `{key}`")))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The parameter error of command `cmd` for a field of `params` that sets the art, frame, swatch or source of a tile
+/// that `params` also chooses ([`TILES`]), when the choice put another value in `made`, the definition. In a saved
+/// step every field passes.
+fn check_tile_fields(cmd: &str, params: &Value, made: &Value) -> Result<()> {
+    if is_reading_saved_step() {
+        return Ok(());
+    }
+    for (tile, art) in TILES.into_iter().filter(|(tile, _)| params.get(tile).is_some()) {
+        let source = art.replace("_corner", "_source");
+        for field in [art.to_string(), format!("{art}_frame"), format!("{art}_swatch"), source] {
+            if params.get(&field).is_some_and(|value| *value != made[&field]) {
+                return Err(bad(cmd, format!("`params.{field}` has no effect beside `params.{tile}`; give one of them")));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The brush fields that are objects, key by key.
@@ -444,6 +478,8 @@ pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
     let mut v = json!({"name": name, "type": ty});
     if let Some(params) = p.get("params") {
         check_fields(C, ty, params, &[])?;
+        // A definition that `brush.get` gave has the name of its own brush, and `name` names the new one.
+        given.map_or_else(|| check_name(C, params, &[], "name"), |_| Ok(()))?;
         merge(&mut v, &with_key_color(params, C)?);
         v["name"] = json!(name);
         v["type"] = json!(ty);
@@ -729,6 +765,7 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
         let ty = lib[i].kind.type_id();
         let tile_fields = if ty == "pattern" { TILES.map(|(tile, _)| tile).to_vec() } else { vec![] };
         check_fields(C, ty, params, &tile_fields)?;
+        check_name(C, params, &[name.as_str(), str_param(p, "newName").unwrap_or(&name)], "newName")?;
         merge(&mut v, &with_key_color(params, C)?);
         if ty == "pattern" {
             // Resolve all Original choices against the brush before any tile can clear the art
@@ -791,6 +828,7 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
             }
+            check_tile_fields(C, params, &v)?;
         }
     }
     let new_name = trimmed_param(p, "newName", C)?.filter(|n| *n != name).map(str::to_string);

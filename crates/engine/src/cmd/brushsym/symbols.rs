@@ -635,6 +635,8 @@ pub(super) fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
     let name = resolve_symbol(d, p, "symbol.place")?;
     let centre = d.artboards.first().map(|a| a.rect.center()).unwrap_or(Point::ZERO);
     let at = Point::new(number_or(p, "x", centre.x, "symbol.place")?, number_or(p, "y", centre.y, "symbol.place")?);
+    // A place that the caller gives is checked. The middle of the first artboard is not.
+    let placed_at = crate::cmd::given(p, "x").or_else(|| crate::cmd::given(p, "y")).map(|_| at);
     let size = natural_size(d, &name);
     let reg = d.symbol_registration(&name);
     let spot = match crate::cmd::create::art_parent(s, p, "symbol.place")? {
@@ -644,6 +646,7 @@ pub(super) fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.edit("Place Symbol Instance", |d, sel| {
         let id = d.alloc_id();
         spot.insert(d, Node::new(id, NodeKind::SymbolInstance { symbol: name.clone(), xf: place_xf(at, size, reg) }))?;
+        crate::cmd::object::ensure_placed_on_drawing_area(d, placed_at.map(|_| id).as_slice())?;
         sel.set([id]);
         Ok(id)
     })?;

@@ -694,7 +694,8 @@ fn leave_art(e: &mut Effect) {
     }
 }
 
-/// The effect an apply request names, including the older `id` parameter.
+/// The effect an apply request names, including the older `id` parameter, which is read when
+/// `effect` is not a string: left out, null, or another value in a saved step.
 pub(crate) fn requested_effect(p: &Value) -> Option<&str> {
     str_param(p, "effect").or_else(|| str_param(p, "id"))
 }
@@ -719,6 +720,9 @@ pub fn validate_effect_params(cmd: &str, id: &str, params: &Value) -> Result<()>
 /// A Pathfinder effect on loose objects groups them first. → `{ids, index, item}`.
 pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "effect.apply";
+    if !super::is_reading_saved_step() {
+        super::text_or_null(p, "effect", C)?;
+    }
     let id = requested_effect(p).ok_or_else(|| bad(C, "missing `effect` id"))?;
     // An effect given as `id` names no objects: the targets are read with that `id` left out.
     // The legacy alias has always applied to each path, even when the selection is loose.

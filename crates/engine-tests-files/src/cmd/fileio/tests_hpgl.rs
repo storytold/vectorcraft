@@ -118,7 +118,8 @@ fn file_place_places_every_page_of_a_plot_larger_than_the_canvas() {
         if let (Some(o), Some(extra)) = (params.as_object_mut(), p.as_object()) {
             o.extend(extra.clone());
         }
-        let r = s.execute("file.place", &params).unwrap();
+        // Only a saved step places art at a point off the drawing area.
+        let r = if p.get("at").is_some() { s.replay("file.place", &params) } else { s.execute("file.place", &params) }.unwrap();
         let doc = &s.doc().unwrap().doc;
         let group = doc.node(vectorcraft_doc::NodeId(r["ids"][0].as_u64().unwrap())).unwrap();
         let NodeKind::Group { children, .. } = &group.kind else { panic!("a group, got {:?}", group.kind) };
@@ -182,7 +183,7 @@ fn file_place_keeps_the_pages_of_a_plot_that_fit_where_replace_or_a_moved_artboa
     let bounds = placed(&s, &r);
     assert_eq!(bounds.len(), 10, "{r}");
     assert!(bounds.iter().all(on_canvas), "a page lies past the canvas");
-    // A page that ends a quarter point inside the canvas's edge is kept.
+    // A page that a saved step puts a quarter point inside the canvas's edge is kept.
     let line = json!({"name": "line.plt", "dataBase64": b64(b"IN;SP1;PA0,0;PD1000,0;PU;")});
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
@@ -190,7 +191,7 @@ fn file_place_keeps_the_pages_of_a_plot_that_fit_where_replace_or_a_moved_artboa
     let width = placed(&s, &r)[0].width();
     let mut edge = line.clone();
     edge["at"] = json!([vectorcraft_doc::MAX_COORD - width / 2.0 - 0.25, 0]);
-    let r = s.execute("file.place", &edge).unwrap();
+    let r = s.replay("file.place", &edge).unwrap();
     assert_eq!(placed(&s, &r).len(), 1, "{r}");
 
     let mut s = Session::new();

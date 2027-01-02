@@ -962,6 +962,16 @@ impl Document {
         self.canvas.is_infinite() || fits(r, self.drawing_area())
     }
 
+    /// Would new artboards with rectangles `rects` all fit within the document's drawing area? A new artboard that
+    /// makes the document a large canvas ([`Self::is_large_canvas`]) makes the drawing area large. Always `true` on an
+    /// infinite canvas.
+    pub fn new_artboards_fit_drawing_area(&self, rects: &[Rect]) -> bool {
+        let large = self.is_large_canvas() || rects.iter().any(|r| r.width().max(r.height()) > crate::DRAWING_AREA_SIDE);
+        let half = if large { crate::LARGE_CANVAS_HALF } else { crate::DRAWING_AREA_HALF };
+        let area = Rect::from_center_size(self.drawing_area().center(), (2.0 * half, 2.0 * half));
+        self.canvas.is_infinite() || rects.iter().all(|r| fits(*r, area))
+    }
+
     /// Would any new rectangle in `now` move its artboard from inside the drawing area to outside it?
     /// A move changes both edges on either axis by more than 1e-6 pt. The new sizes determine whether
     /// the drawing area is large ([`Self::is_large_canvas`]). Always `false` on an infinite canvas.

@@ -4455,18 +4455,23 @@ fn names_hidden_image(d: &Document, base: LinkBase, link: bool) -> bool {
 /// of one, which is followed from the file the document was read from and from the document's own
 /// folder, or a data set's image? Links in the layers, symbols, graph designs, patterns, the pattern
 /// being edited as it was before, opacity masks and the art of the stored brushes are all checked,
-/// as [`with_hidden_paths_named`] checks them. A stored brush library that is not a list, or holds
-/// an entry that does not read as a brush, counts as naming one: the native document carries it as
-/// it is, and its links cannot be checked. Always `false` without read roots in force.
+/// as [`with_hidden_paths_named`] checks them. A stored brush of a type this version does not read
+/// is written as it is, so its fields are searched for file paths ([`unread_brush_names_file`]). A
+/// stored brush library that is not a list, or holds any other entry that does not read as a brush,
+/// counts as naming a file. Always `false` without read roots in force.
 pub(crate) fn names_hidden_file(d: &Document, base: LinkBase) -> bool {
     if crate::file_access::current().is_none() {
         return false;
     }
-    let unread = |list: &Vec<Value>| list.iter().any(|raw| vectorcraft_brush::Brush::from_json(raw.clone()).is_err());
-    if d.unknown.get(vectorcraft_brush::DOC_KEY).is_some_and(|v| v.as_array().is_none_or(unread)) {
+    let relative_hidden = |r: &str| [base.relative, base.doc].into_iter().any(|from| !path_shown(r, from));
+    let text_hidden = |key: &str, text: &str| match key {
+        "relative" => relative_hidden(text),
+        _ => [base.relative, base.doc].into_iter().any(|from| file_hidden(text, from)),
+    };
+    let unread = |raw: &Value| vectorcraft_brush::Brush::from_json(raw.clone()).is_err() && unread_brush_names_file(raw, &text_hidden);
+    if d.unknown.get(vectorcraft_brush::DOC_KEY).is_some_and(|v| v.as_array().is_none_or(|list| list.iter().any(unread))) {
         return true;
     }
-    let relative_hidden = |r: &str| [base.relative, base.doc].into_iter().any(|from| !path_shown(r, from));
     let hidden = |l: &LinkInfo| file_hidden(&l.path, base.doc) || l.relative.as_deref().is_some_and(relative_hidden);
     let image_hidden = |v: &DataValue| matches!(v, DataValue::Image(path) if file_hidden(path, base.doc));
     if d.variables.datasets.iter().any(|set| set.values.values().any(image_hidden)) {
@@ -4480,6 +4485,35 @@ pub(crate) fn names_hidden_file(d: &Document, base: LinkBase) -> bool {
     d.visit_images(|_, im| found |= im.link.as_ref().is_some_and(hidden));
     d.visit_placed(|_, p| found |= hidden(&p.link));
     found
+}
+
+/// Does `raw`, a stored brush entry that does not read as a brush, count as naming a file that
+/// `hidden` (given a field's name and its text) keeps from the caller? An entry with a name and a
+/// type this version does not read does when a field other than its name holds such a path
+/// ([`names_file`]). Every other entry does, whatever it holds.
+fn unread_brush_names_file(raw: &Value, hidden: &dyn Fn(&str, &str) -> bool) -> bool {
+    let text = |key: &str| raw.get(key).and_then(Value::as_str);
+    let (Some(fields), Some(_), Some(kind)) = (raw.as_object(), text("name"), text("type")) else {
+        return true;
+    };
+    let unknown_type = vectorcraft_brush::definition_keys(kind).is_empty();
+    !unknown_type || fields.iter().any(|(key, value)| key != "name" && names_file(value, key, hidden))
+}
+
+/// Does `value`, the field `key` of a stored entry whose fields have no known meaning, hold a path
+/// that `hidden` keeps from the caller, at any depth? Each text of a `path` or `relative` field is
+/// taken as a path, and so is any other text or field name with a `/`, `\` or `:` in it.
+fn names_file(value: &Value, key: &str, hidden: &dyn Fn(&str, &str) -> bool) -> bool {
+    let like_path = |text: &str| text.contains(['/', '\\', ':']);
+    if like_path(key) && hidden("", key) {
+        return true;
+    }
+    match value {
+        Value::String(text) => (matches!(key, "path" | "relative") || like_path(text)) && hidden(key, text),
+        Value::Array(items) => items.iter().any(|item| names_file(item, key, hidden)),
+        Value::Object(fields) => fields.iter().any(|(key, item)| names_file(item, key, hidden)),
+        _ => false,
+    }
 }
 
 /// The linked JavaScript file `f` of the open document `st`, or of a document that is no longer open (`None`), as a
