@@ -12,7 +12,7 @@
 //! `if !cfg!(windows) { return … }`.
 
 use super::command_params::literal;
-use super::flow::{Callable, Source, Span, arguments, bare, callables, receiver, source, unborrowed};
+use super::flow::{Callable, Source, Span, arguments, bare, callables, path_before, receiver, source, unborrowed};
 use super::loops::{checked_open, shipped};
 use super::name_scopes::binders;
 use super::types::{after_attributes, plain_name};
@@ -98,7 +98,7 @@ fn part_of(m: &[u8], all: &[Callable], whole: Span, mut value: Span, mut rest: S
             let Some(open) = m[from..to].iter().position(|&c| c == b'{').map(|open| from + open) else { return Some(value) };
             if matching(m, open)? + 1 != to || !is_struct_path(&m[from..open]) {
                 // The struct is in a branch, as in `if a { Link { text: … } } else { … }`.
-                let given = |at: usize| field_at(m, (at, at + name.len()));
+                let given = |at: usize| field_at(m, (at, at + name.len()), from);
                 return words(m, name, from, to).into_iter().filter_map(given).find(|&field| of_path(m, in_block(m, all, whole, field)));
             }
             value = split_args(m, open + 1, to - 1).into_iter().find_map(|(from, to)| {
@@ -113,20 +113,34 @@ fn part_of(m: &[u8], all: &[Callable], whole: Span, mut value: Span, mut rest: S
     }
 }
 
-/// What a struct gives its field with the name at `name`: the code after the `:`, or the name itself in `Link { text }`.
-/// `None` for a name that is no field, and for one in the pattern of a `let`.
-fn field_at(m: &[u8], name: Span) -> Option<Span> {
+/// What a struct that the code from `from` can have as its value gives its field with the name at `name`: the code after
+/// the `:`, or the name itself in `Link { text }`. `None` for a name that is no field, and for one in the pattern of a
+/// `let`.
+fn field_at(m: &[u8], name: Span, from: usize) -> Option<Span> {
     let (at, end) = name;
-    let next = skip_ws(m, end);
-    if m.get(next) == Some(&b':') {
-        return (m.get(next + 1) != Some(&b':')).then(|| (next + 1, arm_end(m, next + 1)));
-    }
-    let is_entry = matches!(before_name(m, at).last(), Some(b'{' | b',' | b']')) && matches!(m.get(next), Some(b',' | b'}'));
+    let is_entry = matches!(before_name(m, at).last(), Some(b'{' | b',' | b']'));
     let open = enclosing_open(m, at).filter(|&open| is_entry && m[open] == b'{')?;
-    // `Link { text }`, and not the block of `if own { text }`.
     let head = turbofish_head(m[..open].trim_ascii_end());
     let start = head.len() - head.iter().rev().take_while(|&&c| name_byte(c)).count();
-    (head.get(start).is_some_and(u8::is_ascii_uppercase) && !binders(m).let_declares(&m[at..end], at)).then_some(name)
+    if !is_result(m, (start, open), from) {
+        return None;
+    }
+    let next = skip_ws(m, end);
+    match m.get(next)? {
+        b':' => (m.get(next + 1) != Some(&b':')).then(|| (next + 1, arm_end(m, next + 1))),
+        // `Link { text }`, and not the block of `if own { text }`.
+        b',' | b'}' => (head.get(start).is_some_and(u8::is_ascii_uppercase) && !binders(m).let_declares(&m[at..end], at)).then_some(name),
+        _ => None,
+    }
+}
+
+/// Whether the struct with its name at `start` and its `{` at `open` can be the value of the code from `from`. It is not
+/// when it is in a statement with a `;`, or the value of a field (`Link { label: Label { … } }`).
+fn is_result(m: &[u8], (start, open): Span, from: usize) -> bool {
+    let inside = |at: &usize| enclosing_open(m, *at).is_some_and(|around| around >= from);
+    let in_statement = |at: usize| m.get(arm_end(m, at)) == Some(&b';');
+    let in_field = m[..path_before(m, start).0].trim_ascii_end().ends_with(b":");
+    !in_field && !std::iter::successors(Some(open), |&at| enclosing_open(m, at)).take_while(inside).any(in_statement)
 }
 
 /// The value that `part` of `value` has: what it reads of the local that it starts with ([`part_of`]), when a block in
@@ -355,6 +369,10 @@ mod tests {
             r#"    let link = { let text = dir.to_string_lossy(); if let Kind { text } = kind { Link { id: text } } else { none() } }; link.text.replace('\\', "/")"#,
             r#"    let link = { let text = dir.to_string_lossy(); match kind { Kind { text } => Link { id: text }, _ => none() } }; link.text.replace('\\', "/")"#,
             r#"    let link = { let text = dir.to_string_lossy(); if own { text } else { none() } }; link.text.replace('\\', "/")"#,
+            // Another struct in the branch has the text.
+            r#"    let link = if own { let text = dir.to_string_lossy(); let label = Label { text }; Link { text: name(), label } } else { none() }; link.text.replace('\\', "/")"#,
+            r#"    let link = if own { let label = Label { text: dir.to_string_lossy() }; Link { text: name(), label } } else { none() }; link.text.replace('\\', "/")"#,
+            r#"    let link = if own { Link { label: kit::Label { text: dir.to_string_lossy() }, text: name() } } else { none() }; link.text.replace('\\', "/")"#,
             // A local with a raw name gets another value.
             r##"    let mut r#type = dir.to_string_lossy(); r#type = name(); r#type.replace('\\', "/")"##,
             r##"    let mut r#type = dir.to_string_lossy(); (r#type, id) = name(); r#type.replace('\\', "/")"##,

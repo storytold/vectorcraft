@@ -44,6 +44,8 @@ struct Grown {
     /// `Shape`, or `Kind::Sized` for a variant.
     name: String,
     path: String,
+    /// The modules that lead to the declaration, as [`modules_of`] gives them, with the ones inside the file.
+    modules: Vec<String>,
     /// The new fields.
     new: Vec<String>,
     /// The older ones that an initializer has to have.
@@ -115,7 +117,7 @@ fn on_main(root: &Path, main: &str) -> Result<Vec<Hit>, String> {
         let Some(old) = before.get(path) else { return true };
         let Some(line) = hunks.get(path).map_or(Some(line), |hunks| hunks.base_line(line)) else { return true };
         let lines = Lines::new(old);
-        !initializers(path, &mask(old), &grown.name, &grown.path).iter().any(|(at, _)| lines.of(*at) == line)
+        !initializers(path, &mask(old), &grown.name, &grown.modules).iter().any(|(at, _)| lines.of(*at) == line)
     };
     let note = |grown: &Grown| format!("`{}` needs {} on {main} ({})", grown.name, listed(&grown.new), grown.path);
     lacking(root, &types, &read_all(root, &own)?, &note, &is_new)
@@ -151,7 +153,12 @@ fn grown(before: &HashMap<String, String>, after: &[(String, String)]) -> Vec<Gr
             let new: Vec<String> = needed().filter(|name| !was_there(name)).collect();
             let kept: BTreeSet<String> = needed().filter(|name| was_there(name)).collect();
             let known = now.iter().chain(old).map(|(name, _)| name.clone()).collect();
-            (!new.is_empty() && (!kept.is_empty() || old.is_empty())).then(|| Grown { name, path: path.clone(), new, kept, known })
+            (!new.is_empty() && (!kept.is_empty() || old.is_empty())).then(|| {
+                let m = mask(src);
+                let open = declared(&m).into_iter().find(|(own, _)| *own == name).map_or(0, |(_, open)| open);
+                let modules = modules_at(path, &m, open);
+                Grown { name, path: path.clone(), modules, new, kept, known }
+            })
         };
         types_of(src).into_iter().filter_map(grew).collect()
     });
@@ -196,7 +203,7 @@ fn lacking(
             return vec![];
         }
         let m = mask(src);
-        let of_type = |of: usize| initializers(path, &m, &types[of].name, &types[of].path).into_iter().map(move |(at, given)| (of, at, given));
+        let of_type = |of: usize| initializers(path, &m, &types[of].name, &types[of].modules).into_iter().map(move |(at, given)| (of, at, given));
         let given: Vec<(usize, usize, BTreeSet<String>)> = named.into_iter().flat_map(of_type).collect();
         let lacks = |grown: &Grown, given: &BTreeSet<String>| {
             given.is_subset(&grown.known) && given.is_superset(&grown.kept) && grown.new.iter().any(|name| !given.contains(name))
@@ -420,13 +427,16 @@ fn modules_of(path: &str) -> Vec<String> {
     [format!("vectorcraft_{of_crate}")].into_iter().chain(modules).collect()
 }
 
-/// Each `*` in the file `path` of the module that the file `declared_in` holds, as an import of the type `name` itself:
+/// The modules that lead to the code at `at` of the file `path`: [`modules_of`] and the ones inside the file.
+fn modules_at(path: &str, m: &[u8], at: usize) -> Vec<String> {
+    modules_of(path).into_iter().chain(inline_modules(m, at).0.into_iter().map(|(_, module)| module)).collect()
+}
+
+/// Each `*` in the file `path` of the module `declared_in`, as an import of the type `name` itself:
 /// `self::crate::shape::Shape` for `use crate::shape::*;`. The `self` marks a path of the workspace.
-fn named_globs(path: &str, m: &[u8], name: &str, declared_in: &str) -> Vec<(usize, String)> {
-    let (own, wanted) = (modules_of(path), modules_of(declared_in));
+fn named_globs(path: &str, m: &[u8], name: &str, declared_in: &[String]) -> Vec<(usize, String)> {
     let leads = |at: usize, glob: &str| {
-        let inner = inline_modules(m, at).0.into_iter().map(|(_, module)| module);
-        let mut modules: Vec<String> = own.iter().cloned().chain(inner).collect();
+        let mut modules = modules_at(path, m, at);
         for (index, part) in glob.trim_start_matches("::").split("::").enumerate() {
             match part {
                 "self" => {}
@@ -436,7 +446,7 @@ fn named_globs(path: &str, m: &[u8], name: &str, declared_in: &str) -> Vec<(usiz
                 _ => modules.push(part.to_owned()),
             }
         }
-        modules == wanted
+        modules == declared_in
     };
     let named =
         |(at, import): (usize, String)| import.strip_suffix("::*").filter(|glob| leads(at, glob)).map(|glob| (at, format!("self::{glob}::{name}")));
@@ -444,8 +454,8 @@ fn named_globs(path: &str, m: &[u8], name: &str, declared_in: &str) -> Vec<(usiz
 }
 
 /// Each `name { … }` of `m`, the code of the file `path`, that writes all its fields: where its name is, and the fields.
-/// The file `declared_in` has the type.
-fn initializers(path: &str, m: &[u8], name: &str, declared_in: &str) -> Vec<(usize, BTreeSet<String>)> {
+/// The module `declared_in` has the type.
+fn initializers(path: &str, m: &[u8], name: &str, declared_in: &[String]) -> Vec<(usize, BTreeSet<String>)> {
     let (last, of_enum) = (last_name(name), name.split_once("::").map(|(of_enum, _)| of_enum));
     let of_file = of_enum.unwrap_or(last);
     // An import of the name itself in the same block comes later in the list, and so before the `*`.
@@ -601,6 +611,7 @@ mod tests {
         let made = |name: &str, new: &str, kept: &[&str], known: &[&str]| Grown {
             name: name.to_owned(),
             path: SHAPE.to_owned(),
+            modules: vec!["vectorcraft_a".to_owned(), "shape".to_owned()],
             new: vec![new.to_owned()],
             kept: set(kept),
             known: set(known),
@@ -614,6 +625,11 @@ mod tests {
             grown(&before, &after(&format!("{new}mod other {{\n    struct Shape {{ a: u8 }}\n    enum Kind {{ Sized {{ a: u8 }} }}\n}}\n"))),
             []
         );
+        // A type in a module inside the file.
+        let inside = |src: &str| format!("use other::Shape;\nmod inner {{\n{src}}}\n");
+        let found = grown(&HashMap::from([(SHAPE.to_owned(), inside(OLD))]), &after(&inside(&new)));
+        let modules: Vec<_> = found.iter().map(|grown| (grown.name.as_str(), grown.modules.join("::"))).collect();
+        assert_eq!(modules, ["Kind::Sized", "Shape"].map(|name| (name, "vectorcraft_a::shape::inner".to_owned())));
         assert_eq!(grown(&HashMap::new(), &after(&new)), [], "a new file");
         let empty = HashMap::from([(SHAPE.to_owned(), "struct Shape {}\n".to_owned())]);
         assert_eq!(grown(&empty, &after("struct Shape {\n    r: u8,\n}\n")), [made("Shape", "r", &[], &["r"])], "its first field");
@@ -622,7 +638,7 @@ mod tests {
     #[test]
     fn the_initializers_and_the_patterns_of_a_type_are_read() {
         let fields = |src: &str, name: &str| {
-            let found = initializers(USES, &mask(src), name, "crates/b/src/shape.rs");
+            let found = initializers(USES, &mask(src), name, &modules_of("crates/b/src/shape.rs"));
             found.into_iter().map(|(_, given)| given.into_iter().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>()
         };
         for src in [
@@ -777,16 +793,23 @@ mod tests {
         let own = "struct Shape { w: u8, h: u8 }\nmod tests { type Shape = Other; fn f() { use super::*; Shape { w, h } } }";
         let other = "type Shape = Other; fn f() { use vectorcraft_text_import::shape::*; Shape { w, h } }";
         let root = "type Shape = Other; fn f() { use crate::*; Shape { w, h } }";
-        for (path, src, declared_in, count) in [
-            (SHAPE, own, SHAPE, 1),
-            (USES, other, "crates/text-import/src/shape.rs", 1),
-            (USES, other, "crates/text-import/src/shape/mod.rs", 1),
-            ("crates/b/tests/uses.rs", other, "crates/text-import/src/shape.rs", 1),
-            (USES, other, SHAPE, 0),
-            (USES, root, "crates/b/src/lib.rs", 1),
-            (USES, root, "crates/a/src/lib.rs", 0),
+        let inner = "type Shape = Other; fn f() { use vectorcraft_text_import::shape::inner::*; Shape { w, h } }";
+        let there = "crates/text-import/src/shape.rs";
+        for (path, src, declared_in, module, count) in [
+            (SHAPE, own, SHAPE, "", 1),
+            (SHAPE, own, SHAPE, "inner", 0),
+            (USES, other, there, "", 1),
+            (USES, other, "crates/text-import/src/shape/mod.rs", "", 1),
+            ("crates/b/tests/uses.rs", other, there, "", 1),
+            (USES, other, SHAPE, "", 0),
+            (USES, other, there, "inner", 0),
+            (USES, inner, there, "inner", 1),
+            (USES, root, "crates/b/src/lib.rs", "", 1),
+            (USES, root, "crates/a/src/lib.rs", "", 0),
         ] {
-            assert_eq!(initializers(path, &mask(src), "Shape", declared_in).len(), count, "{path} {declared_in} {src}");
+            let mut modules = modules_of(declared_in);
+            modules.extend((!module.is_empty()).then(|| module.to_owned()));
+            assert_eq!(initializers(path, &mask(src), "Shape", &modules).len(), count, "{path} {declared_in} {module} {src}");
         }
     }
 
