@@ -1976,20 +1976,14 @@ fn put_replacement(
     d.carry_set_densities(template, &replacement, &BTreeMap::new());
     let Some(target) = d.node(id) else { return false };
     let apart = (!shared_masks.is_empty()).then(|| in_place_of(target, template, replacement.clone(), shared_masks));
-    let mut replacement = in_place_of(target, template, replacement, &HashSet::new());
-    let new_art = *target != replacement;
-    let before = d.set_densities_of(std::slice::from_ref(&replacement));
-    d.carry_set_densities(template, &replacement, densities);
+    let replacement = in_place_of(target, template, replacement, &HashSet::new());
     // An identical replacement changes nothing: leave the object and the undo history alone instead of counting an update.
-    if !new_art && before == d.set_densities_of(std::slice::from_ref(&replacement)) {
+    if *target == replacement && d.carried_set_densities(template, &replacement, densities) {
         return false;
     }
     // Any other one leaves the ids and the densities of shared mask art to the other objects that hold it.
-    if let Some(apart) = apart {
-        d.carry_set_densities(&replacement, &replacement, &before);
-        d.carry_set_densities(template, &apart, densities);
-        replacement = apart;
-    }
+    let replacement = apart.unwrap_or(replacement);
+    d.carry_set_densities(template, &replacement, densities);
     if d.node(id) != Some(&replacement)
         && let Some(target) = d.node_mut(id)
     {
@@ -3723,6 +3717,59 @@ mod tests {
             let densities = &s.doc().unwrap().doc.unknown[Document::SYMBOL_SET_DENSITY_KEY];
             let want = json!({ own.0.to_string(): 2.0, shared.0.to_string(): 9.0, copied.0.to_string(): 2.0 });
             assert_eq!(densities, &want, "moved: {moved}");
+        }
+    }
+
+    /// Two objects in a replaced group whose opacity masks have the same art each take the density of the template's
+    /// mask at the same place. The masks stay as they are when both have that density already.
+    #[test]
+    fn shape_replacement_compares_the_density_of_each_mask_that_shares_its_art() {
+        for (own, changed) in [([9.0, 2.0], true), ([2.0, 9.0], true), ([9.0, 9.0], false)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+            let [template, target] = [10, 210].map(|x| {
+                let parts = [x, x + 50].map(|x| {
+                    let made = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 40, "height": 40})).unwrap();
+                    NodeId(made["id"].as_u64().unwrap())
+                });
+                s.execute("select.set", &json!({"ids": parts.map(|id| id.0)})).unwrap();
+                let group = s.execute("object.group", &json!({})).unwrap();
+                (NodeId(group["id"].as_u64().unwrap()), parts)
+            });
+            s.edit("Set Masks", |d, _| {
+                let sets = [d.alloc_id(), d.alloc_id()];
+                let shared = d.alloc_id();
+                let [first, second, both] = [sets[0], sets[1], shared].map(|set| vectorcraft_doc::OpacityMask::new(Node::group(set, vec![]), true));
+                for (id, mask) in template.1.into_iter().zip([first, second]).chain(target.1.map(|id| (id, both.clone()))) {
+                    d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(mask));
+                }
+                let record = json!({ sets[0].0.to_string(): own[0], sets[1].0.to_string(): own[1], shared.0.to_string(): 9.0 });
+                d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), record);
+                Ok(())
+            })
+            .unwrap();
+            let masks = |s: &Session| target.1.map(|id| s.doc().unwrap().doc.node(id).unwrap().extras().mask.as_ref().unwrap().art.id);
+            let densities = |s: &Session| {
+                let record = &s.doc().unwrap().doc.unknown[Document::SYMBOL_SET_DENSITY_KEY];
+                masks(s).map(|id| record[id.0.to_string()].clone())
+            };
+            let shared = masks(&s);
+            assert_eq!(shared[0], shared[1]);
+            assert_eq!(densities(&s), [json!(9.0), json!(9.0)]);
+
+            let value = ConditionValue::ObjectType { value: ObjectKind::Group };
+            let group = SearchCondition { field: ConditionField::Type, op: ConditionOp::Is, value };
+            let query = SearchQuery { scope: SearchScope::Selection, roots: Some(vec![target.0.0]), ..joined(vec![group], LogicOp::And) };
+            // The second time nothing is left to change.
+            for updated in [usize::from(changed), 0] {
+                let steps = s.doc().unwrap().history.undo.len();
+                let result = execute_search_replace(&mut s, &query, &ReplaceAction::Shape(template.0.0)).unwrap();
+                assert_eq!(result, SearchReplaceResult { matched: 1, updated, skipped: 0 }, "{own:?}");
+                assert_eq!(s.doc().unwrap().history.undo.len(), steps + updated, "{own:?}");
+                assert_eq!(densities(&s), own.map(|density| json!(density)), "{own:?}");
+                let now = masks(&s);
+                assert_eq!((now[0] != now[1], now == shared), (changed, !changed), "{own:?}: {now:?}");
+            }
         }
     }
 

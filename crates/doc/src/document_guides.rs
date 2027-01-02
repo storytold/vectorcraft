@@ -1428,6 +1428,17 @@ impl Document {
         });
     }
 
+    /// Whether each object in `copy`, a copy of `source`, has the Symbol Set Density that `densities` holds for the
+    /// object at the same place in `source`, or none where it holds none. Opacity masks are included. Objects of
+    /// `copy` with the same id are compared one by one, so [`Self::carry_set_densities`] has nothing to record when
+    /// this is true.
+    pub fn carried_set_densities(&self, source: &Node, copy: &Node, densities: &BTreeMap<NodeId, serde_json::Value>) -> bool {
+        let own = self.set_densities_of(std::slice::from_ref(copy));
+        let mut same = true;
+        each_copied(source, copy, |s, c| same &= densities.get(&s.id) == own.get(&c.id));
+        same
+    }
+
     /// What `reid` makes of `art`: a copy with new ids and the same tree. `art` is not in the document yet, and
     /// a command gave the objects in it with ids from `first` on their ids, `first` being what
     /// [`Self::peek_next_id`] was before. [`Self::reid`] does not find the symbol sets among those in the

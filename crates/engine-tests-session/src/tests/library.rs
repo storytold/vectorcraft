@@ -476,14 +476,20 @@ fn a_library_gradient_with_a_shape_out_of_range_is_put_in_range() {
     let good = gradient(&paint_of(&s, &a, false)).clone();
     let shape = good.own_shape().expect("an aspect ratio and a focal point");
     // Where the focal point is in the gradient, in radii along and across its vector.
-    let place = |shape: &GradientGeom| shape.unit_frame().zip(shape.focal).map_or(Point::ZERO, |(frame, focal)| frame.inverse() * focal);
+    let place = |shape: &GradientGeom| shape.unit_frame().zip(shape.focal).map(|(frame, focal)| frame.inverse() * focal);
     let with_focal_at = |shape: GradientGeom, place: Point| GradientGeom { focal: shape.unit_frame().map(|frame| frame * place), ..shape };
     let off_center = Point::new(0.3, 0.5);
-    for (what, shape, want) in [
-        ("a huge aspect ratio", with_focal_at(GradientGeom { aspect: 1e4, ..shape }, off_center), Some(off_center)),
-        ("a focal point far away", GradientGeom { focal: Some(Point::new(50.0, -40.0)), ..shape }, None),
-        ("a focal point on the edge", with_focal_at(shape, Point::new(0.0, 1.0)), None),
-        ("a vector without a length", GradientGeom { end: shape.start, ..shape }, None),
+    let far = GradientGeom { focal: Some(Point::new(50.0, -40.0)), ..shape };
+    let toward = place(&far).expect("a place outside the gradient").to_vec2();
+    assert!(toward.hypot() > 1.0, "{toward:?}");
+    // A focal point that is pulled into the gradient is at 0.99 radii in the same direction.
+    let pulled_in = (toward * (0.99 / toward.hypot())).to_point();
+    let widest = *GradientGeom::ASPECT_RANGE.end();
+    for (what, shape, aspect, want) in [
+        ("a huge aspect ratio", with_focal_at(GradientGeom { aspect: 1e4, ..shape }, off_center), widest, Some(off_center)),
+        ("a focal point far away", far, shape.aspect, Some(pulled_in)),
+        ("a focal point on the edge", with_focal_at(shape, Point::new(0.0, 1.0)), shape.aspect, Some(Point::new(0.0, 0.99))),
+        ("a vector without a length", GradientGeom { end: shape.start, ..shape }, shape.aspect, None),
     ] {
         let paint = GradientPaint { shape: Some(shape), geom: None, ..good.clone() };
         let file = json!({"name": "Odd", "gradients": [{"name": "Odd", "gradient": paint}]});
@@ -494,12 +500,14 @@ fn a_library_gradient_with_a_shape_out_of_range_is_put_in_range() {
         let data = run(&mut s, "library.export", json!({"library": lib}))["data"].clone();
         let file: Value = serde_json::from_str(data.as_str().unwrap()).unwrap();
         let kept: GradientPaint = serde_json::from_value(file["gradients"][0]["gradient"].clone()).unwrap();
-        let [got, kept] = [used, kept].map(|paint| paint.own_shape().unwrap_or_else(|| panic!("{what}: a round gradient")));
-        assert!(GradientGeom::ASPECT_RANGE.contains(&got.aspect.abs()), "{what}: {}", got.aspect);
-        let (got, kept) = (place(&got), place(&kept));
-        assert!(got.to_vec2().hypot() <= 1.0, "{what}: the focal point is at {got:?}");
-        assert!(got.distance(want.unwrap_or(got)) < 1e-6, "{what}: the focal point is at {got:?}");
-        assert!(kept.distance(got) < 1e-6, "{what}: the focal point is at {kept:?} in the library and at {got:?} on the object");
+        for (at, paint) in [("in the library", kept), ("on the object", used)] {
+            let got = paint.own_shape().unwrap_or_else(|| panic!("{what} {at}: a round gradient"));
+            assert!((got.aspect - aspect).abs() < 1e-6, "{what} {at}: {} is not {aspect}", got.aspect);
+            match (place(&got), want) {
+                (Some(focal), Some(want)) => assert!(focal.distance(want) < 1e-6, "{what} {at}: {focal:?} is not {want:?}"),
+                (focal, want) => assert_eq!(focal, want, "{what} {at}"),
+            }
+        }
     }
 }
 

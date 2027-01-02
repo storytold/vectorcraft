@@ -3665,7 +3665,7 @@ pub(crate) fn set_image_from_path(
 /// an image nor a placed document.
 fn placed_page_of(d: &Document, id: NodeId, path: &str, doc_path: Option<&str>) -> Result<(u32, bool, PageBox)> {
     // A path that isn't followed or may not be read is not looked at.
-    let may_look = |path: &str| fileio::may_read(path).is_ok();
+    let may_look = |path: &str| crate::file_access::check_read(path).is_ok();
     let shows_it = |link: &LinkInfo| {
         may_look(path) && fileio::document_path(&link.path, doc_path).is_ok_and(|shown| may_look(&shown) && fileio::same_file(&shown, path))
     };
