@@ -65,7 +65,7 @@ fn a_slice_moves_with_its_crop_marks_inside_the_isolation() {
         groups.push(group);
     }
     let layer = d.layers[0].id;
-    d.insert(Some(layer), 0, node).unwrap();
+    d.insert(Some(layer), 0, Node::clone(&node)).unwrap();
     let [inner, outer] = groups[..] else { panic!("two groups") };
     for (isolation, expected) in
         [(None, outer), (Some(layer), outer), (Some(plain), outer), (Some(outer), outer), (Some(inner), inner), (Some(object), object)]

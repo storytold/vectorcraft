@@ -932,9 +932,10 @@ fn a_moved_slice_leaves_the_crop_marks_outside_the_isolated_group() {
         let was = [marks(&s, NodeId(outer)), marks(&s, inner)];
         run(&mut s, "object.slice.move", json!({"slices": [object.0], "dx": 10, "dy": 0}));
         assert_eq!(rect_of(&mut s, object.0), [110.0, 100.0, 50.0, 40.0], "{isolated:?}");
-        let moved = [marks(&s, NodeId(outer)) - was[0], marks(&s, inner) - was[1]];
-        let expected = [if isolated == Some("inner") { 0.0 } else { 10.0 }, 10.0];
-        assert!(moved.iter().zip(expected).all(|(m, e)| (m - e).abs() < 1e-6), "{isolated:?}: {moved:?}");
+        let [outer_by, inner_by] = [marks(&s, NodeId(outer)) - was[0], marks(&s, inner) - was[1]];
+        let expected = if isolated == Some("inner") { 0.0 } else { 10.0 };
+        assert!((outer_by - expected).abs() < 1e-6, "{isolated:?}: the outer marks moved by {outer_by}");
+        assert!((inner_by - 10.0).abs() < 1e-6, "{isolated:?}: the inner marks moved by {inner_by}");
     }
 }
 

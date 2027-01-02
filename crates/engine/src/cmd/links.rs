@@ -1513,6 +1513,21 @@ impl OutputArt<'_> {
         }
     }
 
+    /// How many notes of images [`Self::Print`] has so far.
+    pub(super) fn image_notes(self) -> usize {
+        if let Self::Print(notes) = self { notes.borrow().0.len() } else { 0 }
+    }
+
+    /// Notes that the images of the notes after the first `before` ([`Self::image_notes`]) are in the placed
+    /// file with the key `file`, or in one that it places.
+    pub(super) fn notes_are_in_file(self, before: usize, file: &str) {
+        if let Self::Print(notes) = self {
+            for note in notes.borrow_mut().0.iter_mut().skip(before) {
+                note.placed_in.get_or_insert_with(|| file.to_owned());
+            }
+        }
+    }
+
     /// The art to prepare in the files that placed documents show. The keys of [`Self::Placed`] are
     /// those of the document that places them, so all the art in the files counts.
     pub(super) fn in_placed_files(self) -> Self {
@@ -1788,7 +1803,7 @@ pub(super) fn output_linked_images_with_cache<'a>(
             use_raster_sources(doc, (&recovered, &included), base, (&svg_candidates, svg_checks), verify_primary, decoded, &mut found);
             match art {
                 OutputArt::Print(printed) => printed.borrow_mut().0.append(&mut found.0),
-                _ => found.0.into_iter().for_each(|(_, path, note)| notes.add(&path, note)),
+                _ => found.0.into_iter().for_each(|n| notes.add(&n.path, n.note)),
             }
             let update_masks = !recovered.is_empty();
             for recovered in recovered.into_values() {
@@ -1891,28 +1906,38 @@ impl RecoveredImage {
     /// Adds to `notes` what the file leaves off of an image, whose id is `image` ([`ImageNotes`]).
     fn report_color(&self, notes: &mut ImageNotes, image: Option<NodeId>, loss: Option<&str>) {
         if let Some(note) = joined_image_notes(self.color_note.as_deref(), loss) {
-            notes.0.push((image, self.link.path.clone(), note));
+            notes.0.push(ImageNote { image, placed_in: None, path: self.link.path.clone(), note });
         }
     }
 }
 
-/// The color notes of linked files for each image that shows one: the image's id in the document or in the
-/// placed file that holds it, the path of its file and the note. The id is `None` for an image without one
-/// of its own and for one in the art of a brush, whose strokes draw it under other ids.
+/// What the linked file at `path` leaves off of an image that shows it.
+#[derive(Clone, Debug)]
+struct ImageNote {
+    /// The image's id in the document or in the placed file that holds it. It is `None` for an image without
+    /// one of its own and for one in the art of a brush, whose strokes draw it under other ids.
+    image: Option<NodeId>,
+    /// The key of the placed file that holds the image, whose objects have ids of its own.
+    placed_in: Option<String>,
+    path: String,
+    note: String,
+}
+
+/// The color notes of linked files for each image that shows one.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ImageNotes(Vec<(Option<NodeId>, String, String)>);
+pub(crate) struct ImageNotes(Vec<ImageNote>);
 
 impl ImageNotes {
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    /// The warnings for the images that `prints` takes and for those without an id, each file once
-    /// ([`ProfileNotes::warnings`]).
-    pub(crate) fn warnings(&self, prints: impl Fn(NodeId) -> bool) -> Vec<String> {
+    /// The warnings for the images that `prints` takes, by the key of the placed file that holds them and
+    /// their id, and for those without an id, each file once ([`ProfileNotes::warnings`]).
+    pub(crate) fn warnings(&self, prints: impl Fn(Option<&str>, NodeId) -> bool) -> Vec<String> {
         let mut notes = ProfileNotes::default();
-        for (_, path, note) in self.0.iter().filter(|(image, ..)| image.is_none_or(&prints)) {
-            notes.add(path, note.clone());
+        for n in self.0.iter().filter(|n| n.image.is_none_or(|id| prints(n.placed_in.as_deref(), id))) {
+            notes.add(&n.path, n.note.clone());
         }
         notes.warnings()
     }

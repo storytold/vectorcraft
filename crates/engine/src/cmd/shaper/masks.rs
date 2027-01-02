@@ -60,8 +60,9 @@ pub(super) struct Gesture<'a> {
 }
 
 impl Gesture<'_> {
-    /// Tests the polyline and its samples against the map with the same tolerance.
-    fn hits(&self, map: &BuilderMap) -> Touched {
+    /// Tests the polyline and its samples against the map with the same tolerance. The further places that it
+    /// tests along [`Self::coarse_lines`] count in `work` before they are tested.
+    fn hits(&self, map: &BuilderMap, work: &mut Work) -> Result<Touched> {
         let tolerance = Some(self.tolerance);
         let mut hits = map.hits_along(self.points, tolerance);
         for point in self.samples {
@@ -71,13 +72,18 @@ impl Gesture<'_> {
             let near = Rect::from_points(line.p0, line.p1).inflate(self.tolerance, self.tolerance);
             for (piece, _) in map.lines.iter().chain(&map.edges).filter(|(_, bounds)| near.overlaps(*bounds)) {
                 for seg in piece.path.to_bezpath().segments() {
-                    for point in self.approaches(line, &seg) {
+                    let mut places = self.approaches(line, &seg);
+                    places.sort_by(|a, b| line.p0.distance(*a).total_cmp(&line.p0.distance(*b)));
+                    // Other pieces can be nearer at those places, and this one between them.
+                    let between: Vec<Point> = places.iter().zip(places.iter().skip(1)).map(|(a, b)| a.midpoint(*b)).collect();
+                    for point in places.into_iter().chain(between) {
+                        work.check(map.lines.len() + map.edges.len())?;
                         hits.add(map.hit(point, tolerance));
                     }
                 }
             }
         }
-        hits
+        Ok(hits)
     }
 
     /// The lines of the polyline that are too long for samples less than the tolerance apart.
@@ -268,7 +274,7 @@ impl SourceMasks {
     /// tolerance.
     pub(super) fn strokes_along(&self, map: &BuilderMap, gesture: &Gesture<'_>) -> Result<Touched> {
         let shown = (!self.masks.iter().all(AncestorClips::is_empty)).then(|| self.shown_strokes(map, gesture.area)).transpose()?;
-        Ok(gesture.hits(shown.as_ref().unwrap_or(map)))
+        gesture.hits(shown.as_ref().unwrap_or(map), &mut Work::default())
     }
 
     /// Clips lines and edges, preserving their indices.
@@ -624,11 +630,24 @@ mod tests {
             assert_eq!(gesture.nears_outline(&masks, &path, &mut Work::default()).unwrap(), reached, "{path:?}");
             let bounds = path.bounds().unwrap();
             let pieces = vec![(craft_pathops::Shape::new(path, FillRule::NonZero, 0), bounds)];
-            let hits = gesture.hits(&BuilderMap { lines: pieces.clone(), ..Default::default() });
+            let hits = gesture.hits(&BuilderMap { lines: pieces.clone(), ..Default::default() }, &mut Work::default()).unwrap();
             assert_eq!((hits.lines.len(), hits.edges.len()), (usize::from(reached), 0), "a line: {bounds:?}");
-            let hits = gesture.hits(&BuilderMap { edges: pieces, ..Default::default() });
+            let hits = gesture.hits(&BuilderMap { edges: pieces, ..Default::default() }, &mut Work::default()).unwrap();
             assert_eq!((hits.lines.len(), hits.edges.len()), (0, usize::from(reached)), "an edge: {bounds:?}");
         }
+
+        // The first line runs along the scribble, and two others are nearer at its ends.
+        let level = |from: f64, to: f64, y: f64| {
+            let path = PathData::single(SubPath::polyline(&[Point::new(from, y), Point::new(to, y)], false));
+            let bounds = path.bounds().unwrap();
+            (craft_pathops::Shape::new(path, FillRule::NonZero, 0), bounds)
+        };
+        let map = BuilderMap { lines: vec![level(51.0, 51.8, 50.08), level(50.9, 51.1, 50.04), level(51.7, 51.9, 50.04)], ..Default::default() };
+        let mut hits = gesture.hits(&map, &mut Work::default()).unwrap();
+        hits.lines.sort_unstable();
+        assert_eq!(hits.lines, [0, 1, 2]);
+        let Err(refused) = gesture.hits(&map, &mut Work { parts: 0, checks: MAX_CHECKS }) else { panic!("the tests exceed the limit") };
+        assert!(refused.to_string().contains(TOO_MANY_CROSSINGS), "{refused}");
     }
 
     /// A scribble inside the hole of a masked Even-Odd compound path misses its fill and outline.

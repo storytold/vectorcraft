@@ -1414,6 +1414,16 @@ fn saved_print_settings_keep_their_paper_in_a_replay() {
             }
             assert_eq!(documents(&replay), documents(&s), "{case}");
 
+            // Run live, the recorded step starts on the paper of the preferences and records that one.
+            let recorded = s.journal.iter().find(|(step, _)| step == id).unwrap().1.clone();
+            assert_eq!(recorded["recordedPaper"]["media"], paper, "{case}");
+            let mut live = Session::new();
+            live.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+            live.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+            live.execute(id, &recorded).unwrap();
+            assert_eq!(media(&live), "letter", "{case}");
+            assert_eq!(live.journal.last().unwrap().1["recordedPaper"]["media"], "letter", "{case}");
+
             // A step of an older version has no paper, and takes that of the preferences.
             let mut older = Session::new();
             older.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();

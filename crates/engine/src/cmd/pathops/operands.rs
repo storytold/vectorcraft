@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -561,10 +561,24 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
             if out.total >= 2 {
                 return;
             }
-            let mut graphics = t.runs.iter().filter_map(|r| r.inline.as_ref());
-            // A graphic without a symbol draws nothing.
-            let shown = graphics.by_ref().take(MAX_COUNTED_GRAPHICS).filter(|g| out.d.symbol(&g.symbol).is_some()).take(2).count();
-            out.cut_short |= shown < 2 && graphics.next().is_some();
+            // A graphic without a symbol draws nothing. Each name is looked up among all the symbols, a missing one once.
+            let (mut shown, mut missing) = (0, HashSet::new());
+            for graphic in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
+                if shown >= 2 || out.cut_short {
+                    break;
+                }
+                let name = graphic.symbol.as_str();
+                if missing.contains(name) {
+                    continue;
+                }
+                if out.d.symbol(name).is_some() {
+                    shown += 1;
+                } else if missing.len() < MAX_COUNTED_GRAPHICS {
+                    missing.insert(name);
+                } else {
+                    out.cut_short = true;
+                }
+            }
             out.total += if shown == 0 { 1 } else { shown + usize::from(out.total + shown < 2 && draws_letters(t)) };
             out.copied = out.total == 1 && is_copied(leaf, around);
             return;
@@ -576,12 +590,20 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
         {
             let here = Around(leaf, around);
             let around = around.map(|_| &here);
+            // The symbols in which this type found no shape, which have none in its other graphics either.
+            let mut blank = HashSet::new();
             for graphic in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
                 // Each name is looked up among all the symbols.
                 if out.total >= 2 || out.cut_short {
                     break;
                 }
-                count_symbol(&graphic.symbol, around, out);
+                let before = out.total;
+                if !blank.contains(graphic.symbol.as_str()) {
+                    count_symbol(&graphic.symbol, around, out);
+                    if out.total == before {
+                        blank.insert(graphic.symbol.as_str());
+                    }
+                }
             }
             out.total += usize::from(out.total < 2 && draws_letters(t));
             return;
@@ -757,16 +779,29 @@ mod tests {
         let square = Arc::new(Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
         let mut d = Document::new(400.0, 400.0);
         d.symbols.push(Symbol { name: "Square".into(), art: square, dynamic: false });
-        d.symbols.push(Symbol { name: "Empty".into(), art: Arc::new(Node::group(NodeId(901), vec![])), dynamic: false });
-        // The first effect takes the shapes of the graphics, and the second combines each graphic into one.
-        for (effect, blank) in [("distort.transform", "Empty"), ("pathfinder.divide", "No such symbol")] {
-            for (blanks, squares, expected) in [(1, 1, 1), (MAX_COUNTED_GRAPHICS, 2, 2)] {
+        for i in 0..=MAX_COUNTED_GRAPHICS {
+            d.symbols.push(Symbol { name: format!("Empty {i}"), art: Arc::new(Node::group(NodeId(1000 + i as u64), vec![])), dynamic: false });
+        }
+        // The first effect takes the shapes of the graphics, and the second combines each graphic into one shape
+        // with the type. For the second the blank graphics have no symbol.
+        for (effect, blank, alone) in [("distort.transform", "Empty", 0), ("pathfinder.divide", "Missing", 1)] {
+            let limit = MAX_COUNTED_GRAPHICS;
+            // How many graphics are blank, of how many names, before how many squares, and the count.
+            for (blanks, names, squares, expected) in [
+                (1, 1, 1, 1),
+                (limit, limit, 2, 2),
+                (limit + 1, limit + 1, 2, 2),
+                (2 * limit, 1, 2, 2),
+                (2 * limit, 1, 1, 1),
+                (2 * limit, 1, 0, alone),
+            ] {
                 let mut text = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
-                let graphics = std::iter::repeat_n(blank, blanks).chain(std::iter::repeat_n("Square", squares));
+                let graphics = (0..blanks).map(|i| format!("{blank} {}", i % names)).chain(std::iter::repeat_n("Square".to_owned(), squares));
                 text.runs.extend(graphics.map(|name| TextRun::inline(InlineArt::new(name), CharStyle::default())));
                 let mut group = Node::group(NodeId(930), vec![Arc::new(Node::new(NodeId(920), NodeKind::Text(Box::new(text))))]);
                 group.appearance.effects.push(vectorcraft_doc::Effect { id: effect.into(), params: serde_json::json!({}), visible: true });
-                assert_eq!(shape_count(&d, &group, OperandTaker::Pathfinder), expected, "{effect}: {blanks} and {squares}");
+                let case = format!("{effect}: {blanks} of {names} names and {squares}");
+                assert_eq!(shape_count(&d, &group, OperandTaker::Pathfinder), expected, "{case}");
             }
         }
     }

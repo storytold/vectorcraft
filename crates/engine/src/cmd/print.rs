@@ -88,7 +88,7 @@ pub const PAPER: [&str; 3] = ["media", "width", "height"];
 
 /// The key under which a command that saves print settings notes in its journal entry the paper that it
 /// started from, when that came from the preferences or the region ([`starting_paper`]).
-pub(super) const STARTING_PAPER: &str = "recordedPaper";
+pub(crate) const STARTING_PAPER: &str = "recordedPaper";
 
 /// The paper ([`PAPER`]'s keys) of `start`, settings of `s` as JSON whose paper comes from the preferences or
 /// the region. In a replay `start` first takes the paper that `p`, the recorded step, started from.
@@ -524,7 +524,10 @@ pub struct PreparedPrintArt {
 
 /// The warnings of `notes` for the images among `objects`, those that print.
 fn printed_color_warnings(notes: &ImageNotes, objects: &PrintedObjects) -> Vec<String> {
-    notes.warnings(|id| objects.ids.contains(&id) || objects.in_files.values().any(|ids| ids.contains(&id)))
+    notes.warnings(|file, id| match file {
+        Some(file) => objects.in_files.get(file).is_some_and(|ids| ids.contains(&id)),
+        None => objects.ids.contains(&id),
+    })
 }
 
 /// The print preview and the prepared artwork used for its sheet layout.

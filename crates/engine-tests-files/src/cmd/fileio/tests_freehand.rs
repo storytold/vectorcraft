@@ -834,21 +834,40 @@ fn printing_warns_only_of_the_color_of_pictures_on_its_sheets() {
     }
 }
 
-/// A picture in a placed document that prints gives the warning too.
+/// A picture in a placed document that prints gives the warning too. One on no sheet gives none, also when
+/// printed objects of the document have the same ids as the pictures in the file.
 #[test]
 fn printing_warns_once_of_color_left_off_inside_a_placed_document() {
     let dir = vectorcraft_testkit::TempDir::new("freehand-placed-print-alpha");
     let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
     let mut s = open_colored(&dir, &red, false);
+    let pictures = linked_ids(&s);
     let placed = dir.join("mark.vectorcraft");
     s.execute("document.save", &json!({"path": placed})).unwrap();
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     let r = s.execute("file.place", &json!({"path": placed, "link": true})).unwrap();
     assert_eq!(r["linked"], true, "{r}");
+    let placement = s.doc().unwrap().selection.objects.clone();
     write_gray_with_alpha(&dir.join("logo.png"));
-    for (command, params) in [("print.preview", json!({})), ("file.print", json!({"format": "pdf"}))] {
-        let r = s.execute(command, &params).unwrap();
-        assert_eq!(notes_of(&r, "logo.png"), 1, "{command}: {r}");
+    for on_sheet in [true, false] {
+        if !on_sheet {
+            s.execute("object.move", &json!({"dx": 4000, "dy": 0})).unwrap();
+            s.edit("Same ids", |d, _| {
+                let layer = d.default_layer();
+                for id in pictures.iter().map(|id| vectorcraft_doc::NodeId(*id)).filter(|id| !placement.contains(id)) {
+                    assert!(d.node(id).is_none(), "{id:?} is free");
+                    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 60.0, 60.0));
+                    d.insert(layer, 0, vectorcraft_doc::Node::path(id, square, vectorcraft_doc::Appearance::default_art()))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert!(pictures.iter().any(|id| s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(*id)).is_some_and(|n| n.path_data().is_some())));
+        }
+        for (command, params) in [("print.preview", json!({})), ("file.print", json!({"format": "pdf"}))] {
+            let r = s.execute(command, &params).unwrap();
+            assert_eq!(notes_of(&r, "logo.png"), usize::from(on_sheet), "{command}, on the sheet: {on_sheet}: {r}");
+        }
     }
 }
 

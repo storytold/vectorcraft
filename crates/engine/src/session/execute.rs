@@ -41,8 +41,19 @@ fn add_warning(fields: &mut serde_json::Map<String, Value>, warning: &str) -> bo
 }
 
 /// The keys whose noted value replaces the one the params give ([`Session::note_journal`]).
-const NOTE_WINS: [&str; 10] =
-    ["defaultsOnly", "editing", "commands", "with", "follow", "meshPoints", "kerning", "kerningBefore", "story", crate::cmd::KEY_OBJECT_EACH];
+const NOTE_WINS: [&str; 11] = [
+    "defaultsOnly",
+    "editing",
+    "commands",
+    "with",
+    "follow",
+    "meshPoints",
+    "kerning",
+    "kerningBefore",
+    "story",
+    crate::cmd::KEY_OBJECT_EACH,
+    crate::cmd::print::STARTING_PAPER,
+];
 
 /// A command's result `r` with the warnings of the edits it made and of the previews that settling
 /// an interaction applied before it ran: `previewWarning` holds them joined. When the command gives no warning of its own,

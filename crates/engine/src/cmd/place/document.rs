@@ -1932,7 +1932,10 @@ fn recover_placed(
     }
     let mut apply = |out: &mut Cow<'_, Document>, p: &PlacedDocument, file: LoadedPlacedFile| match file {
         LoadedPlacedFile::Document(file) => {
-            if let Some(file) = finish_placed_file(*file, equal_files(&places, &p.key), base, warnings, remaining, in_files) {
+            let before = art.image_notes();
+            let file = finish_placed_file(*file, equal_files(&places, &p.key), base, warnings, remaining, in_files);
+            art.notes_are_in_file(before, &p.key);
+            if let Some(file) = file {
                 apply_placed_file(out, p, file, &mut recovered, &mut previews);
             }
         }
