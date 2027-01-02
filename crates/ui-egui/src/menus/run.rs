@@ -1530,6 +1530,9 @@ fn run_ui_part12(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "print.printerOptions" => crate::print::printer_options(app, p),
         "print.printerSetup" => {
             let printer = s("printer").filter(|n| !n.is_empty());
+            if app.services.print.as_ref().is_some_and(|service| service.setup_holds_the_app()) {
+                crate::unsaved::copy_before_dialog(app);
+            }
             match app.services.print.as_mut() {
                 Some(service) => service.setup(printer.as_deref()).map(|sheet| crate::print::sheet_json(&sheet)),
                 None => Err("printing isn't available here".into()),

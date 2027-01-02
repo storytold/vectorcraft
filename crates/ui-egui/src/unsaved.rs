@@ -595,13 +595,22 @@ fn quit_unseen(app: &mut VectorcraftApp) {
 
 /// Keeps the unsaved changes in recovery copies and then gives work on the font store its time with `wait`, or drops the
 /// copies when nothing is unsaved. With `one_limit` all copies together wait for another writer for [`copy_wait`] at most,
-/// else those with the applied SVG Source drafts wait anew.
+/// else those with the applied SVG Source drafts wait anew. A plug-in run that holds the documents ends first, and what
+/// it did to them is taken back.
 fn keep_changes(app: &mut VectorcraftApp, one_limit: bool, wait: impl FnOnce(&mut VectorcraftApp)) {
+    crate::plugin_runs::release_documents(app);
     if !any_dirty(app) && app.background.idle() {
         // Nothing unsaved is left: no recovery copies either.
         vectorcraft_engine::cmd::recovery::forget_all(&mut app.session);
         return;
     }
+    copy_with_drafts(app, one_limit);
+    wait(app);
+}
+
+/// Writes recovery copies of the unsaved changes, with the valid SVG Source drafts applied. `one_limit` is as in
+/// [`keep_changes`].
+fn copy_with_drafts(app: &mut VectorcraftApp, one_limit: bool) {
     // The copies come before the drafts, which can take long to apply, and once more with the applied drafts.
     let mut left = copy_wait();
     copy_changes(app, &mut left);
@@ -611,27 +620,41 @@ fn keep_changes(app: &mut VectorcraftApp, one_limit: bool, wait: impl FnOnce(&mu
         }
         copy_changes(app, &mut left);
     }
-    wait(app);
+}
+
+/// Writes recovery copies of the unsaved changes before a system dialog opens that holds the app until it is closed. No
+/// frame runs meanwhile, so [`VectorcraftApp::session_ends`] can't write them when the session ends then. SVG Source
+/// drafts stay as they are and are not in the copies.
+pub(crate) fn copy_before_dialog(app: &mut VectorcraftApp) {
+    if any_dirty(app) {
+        copy_changes(app, &mut copy_wait());
+    }
 }
 
 /// Applies the SVG Source drafts, which a recovery copy does not hold, as a save does → whether there were any. A draft
-/// that is not valid can't be kept.
+/// that is not valid can't be kept. The document in front stays in front.
 fn apply_drafts(app: &mut VectorcraftApp) -> bool {
     let drafts: Vec<u64> = app.session.documents().iter().map(|d| d.uid).filter(|uid| app.ui.svg_source_editor.dirty_for(*uid)).collect();
+    let front = app.session.active().map(|d| d.uid);
     for uid in &drafts {
-        let Some(i) = position(app, *uid) else { continue };
-        app.session.set_active(i);
+        // The draft is applied to the document in front.
+        if !position(app, *uid).is_some_and(|i| app.session.set_active(i)) {
+            continue;
+        }
         match crate::panels::svg_source::prepare_for_save(app, |_| Ok(())) {
             Ok(None) => {}
             Ok(Some(_)) => log::warn!("an SVG Source draft that is not valid was left out of the recovery copies"),
             Err(e) => log::warn!("an SVG Source draft was left out of the recovery copies: {e}"),
         }
     }
+    if let Some(i) = front.and_then(|uid| position(app, uid)) {
+        app.session.set_active(i);
+    }
     !drafts.is_empty()
 }
 
 /// See [`VectorcraftApp::session_ends`]. An app that is only asked to close goes on with its copies, as with periodic
-/// ones, until the window is closed.
+/// ones, until the window is closed. A draft applied for them is an undo step, and the close asks about it.
 pub(crate) fn session_ends(app: &mut VectorcraftApp, closes: bool) {
     if closes {
         #[cfg(not(target_arch = "wasm32"))]
@@ -641,17 +664,20 @@ pub(crate) fn session_ends(app: &mut VectorcraftApp, closes: bool) {
         keep_changes(app, true, |app| background::wait_awaited_for(app, std::time::Duration::ZERO, copy_wait()));
         app.close_waits.quit_now = true;
         app.status("quit");
-    } else if any_dirty(app) {
-        copy_changes(app, &mut copy_wait());
+    } else {
+        crate::plugin_runs::release_documents(app);
+        if any_dirty(app) {
+            copy_with_drafts(app, true);
+        }
     }
 }
 
-/// Writes recovery copies of the changes made since the last ones, before the app closes without a
+/// Writes recovery copies of the changes made since the last ones, before the app can end without a
 /// question about them. A copy still being written in the background may never end: they wait for it
 /// for `left` at most, and the time they waited comes off it.
 fn copy_changes(app: &mut VectorcraftApp, left: &mut std::time::Duration) {
     if let Err(e) = vectorcraft_engine::cmd::recovery::save_within(&mut app.session, left) {
-        log::warn!("vectorcraft: no recovery copies before quitting: {e}");
+        log::warn!("vectorcraft: not every unsaved change has a recovery copy: {e}");
     }
 }
 

@@ -1196,6 +1196,19 @@ pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
     json!({ "cancelled": n })
 }
 
+/// Cancels the run that holds the documents, if there is one, and puts them back as they were when it started. The other
+/// runs go on.
+pub(crate) fn release_documents(app: &mut VectorcraftApp) {
+    let held = app.session.plugin_calls_open();
+    let Some(i) = app.plugin_runs.running.iter().position(|r| held && r.holds()) else { return };
+    let r = app.plugin_runs.running.remove(i);
+    r.progress.cancel();
+    finish_worker(app, r, Some(Err(EngineError::Cancelled.to_string())));
+    if let Some(ctx) = &app.ui_ctx {
+        ctx.request_repaint();
+    }
+}
+
 /// The progress window's Continue in Background: the runs go on, shown in the status bar only →
 /// `{hidden: n}`. A run that holds the documents stays shown, and one that waits for the fonts is shown again
 /// when it starts to hold them.

@@ -283,6 +283,11 @@ pub trait PrintService {
     fn setup(&mut self, _printer: Option<&str>) -> Result<DriverSheet, String> {
         Err("there are no printer settings to open here".into())
     }
+    /// Whether [`PrintService::setup`] can show a dialog that holds the app until it is closed (a Windows driver's own
+    /// dialog). Recovery copies of the unsaved changes are then written before it opens.
+    fn setup_holds_the_app(&self) -> bool {
+        false
+    }
     /// The driver's paper sizes, in its order, without waiting for a program. The dialog polls
     /// pending lookups and offers its own sizes until the driver returns a nonempty list.
     /// `fresh` is set when the dialog opens or the printer changes: the driver is read again,
