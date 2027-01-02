@@ -1,5 +1,6 @@
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
+use vectorcraft_doc::{Effect, Node};
 use vectorcraft_render::effects;
 
 use crate::{NodeId, Session};
@@ -1573,7 +1574,7 @@ fn safe_mode_preflight_checks_the_paths_of_a_clipping_group() {
 /// the test of the live sources stays within the complexity limit.
 fn pathfinder_and_compound_bake(holds: &dyn Fn(&Node) -> bool, blend: Node, source: Node, geometry: Effect, subtract: Effect) {
     use std::sync::Arc;
-    use vectorcraft_doc::{Appearance, Effect, Node};
+    use vectorcraft_doc::Appearance;
     let shape = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0));
     let clipped = |art: &Node| {
         let clip = Arc::new(Node::path(NodeId(109), shape(), Appearance::default()));
