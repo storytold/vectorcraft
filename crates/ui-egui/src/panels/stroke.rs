@@ -341,8 +341,6 @@ struct EditedParts {
     scales: (bool, bool),
     /// The places of the changed, added and removed lengths in the dash pattern.
     lengths: BTreeSet<usize>,
-    /// Where the gesture added lengths to the end of the pattern or removed them from there.
-    resized: Option<usize>,
     offset: bool,
     align_corners: bool,
 }
@@ -355,25 +353,25 @@ impl EditedParts {
         let (was, now) = (was.dash.clone().unwrap_or_default(), now.dash.clone().unwrap_or_default());
         let (old, new) = (&was.pattern, &now.pattern);
         self.lengths.extend((0..old.len().max(new.len())).filter(|&at| old.get(at) != new.get(at)));
-        if old.len() != new.len() {
-            let end = old.len().min(new.len());
-            self.resized = Some(self.resized.map_or(end, |at| at.min(end)));
-        }
         self.offset |= was.offset != now.offset;
         self.align_corners |= was.align_corners != now.align_corners;
     }
 
     /// Puts the changed parts of `dash` that are still as in `last`, the gesture's last dashes, back to those in `held`, the
-    /// dashes from before it. A length that the gesture added stays when another one was added after it. Dashed lengths stay
-    /// as they are when the lengths put back would mix with a command's to a pattern that draws solid.
+    /// dashes from before it. A length that the gesture added stays when one of a command comes after it. The lengths that the
+    /// gesture removed from the end come back unless a command changed how many there are. Dashed lengths stay as they are
+    /// when the lengths put back would mix with a command's to a pattern that draws solid.
     fn restore_dash(&self, dash: &mut Dash, last: &Dash, held: &Dash) {
         let mut mixed = Dash { pattern: dash.pattern.clone(), ..*dash };
-        if let Some(at) = self.resized
-            && let Some(tail) = dash.pattern.get(at..)
-            && last.pattern.get(at..) == Some(tail)
-        {
+        for at in (held.pattern.len()..dash.pattern.len()).rev() {
+            if !self.lengths.contains(&at) || dash.pattern.get(at) != last.pattern.get(at) {
+                break;
+            }
             mixed.pattern.truncate(at);
-            mixed.pattern.extend(held.pattern.iter().skip(at));
+        }
+        if dash.pattern.len() == last.pattern.len() {
+            let after = held.pattern.iter().enumerate().skip(last.pattern.len());
+            mixed.pattern.extend(after.take_while(|(at, _)| self.lengths.contains(at)).map(|(_, length)| *length));
         }
         for &at in &self.lengths {
             if let (Some(length), Some(last), Some(held)) = (mixed.pattern.get_mut(at), last.pattern.get(at), held.pattern.get(at))
@@ -1861,6 +1859,18 @@ mod tests {
             ("dash", vec![12.0, 12.0, 5.0, 5.0], vec![(own, scales, vec![12.0]), (other, scales, vec![20.0])], (scales, vec![20.0, 12.0, 5.0, 5.0])),
             ("dash", vec![12.0], vec![(own, scales, vec![12.0, 3.0]), (other, scales, vec![20.0, 3.0])], (scales, vec![20.0])),
             ("dash", vec![12.0], vec![(own, scales, vec![12.0, 3.0]), (other, scales, vec![12.0, 3.0, 9.0])], (scales, vec![12.0, 3.0, 9.0])),
+            (
+                "dash",
+                vec![12.0],
+                vec![(own, scales, vec![12.0, 3.0]), (other, scales, vec![12.0, 3.0, 9.0]), (own, scales, vec![12.0, 4.0, 9.0])],
+                (scales, vec![12.0, 4.0, 9.0]),
+            ),
+            (
+                "dash",
+                vec![12.0, 12.0],
+                vec![(own, scales, vec![12.0, 12.0, 0.0, 25.0]), (other, scales, vec![12.0, 12.0, 9.0, 25.0])],
+                (scales, vec![12.0, 12.0, 9.0]),
+            ),
             ("dash", vec![0.0, 12.0], vec![(own, scales, vec![25.0, 12.0]), (other, scales, vec![25.0, 0.0])], (scales, vec![25.0, 0.0])),
         ] {
             let case = format!("{control} {start:?}, then {edits:?}");

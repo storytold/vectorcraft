@@ -1111,8 +1111,8 @@ fn a_step_taken_back_by_a_command_that_records_none_is_dropped_from_a_batch() {
     }
 }
 
-/// A batch takes back its own edits and then moves the square in an undo group that it leaves open. A cancel of the group
-/// brings back the step to redo from before the batch.
+/// A batch takes back its own edits and then moves the square in an undo group that it leaves open, with the move done or
+/// undone. A cancel of the group brings back the step to redo from before the batch.
 #[test]
 fn canceling_a_group_after_edits_that_take_each_other_back_keeps_redo() {
     let hide = json!({"command": "perspective.grid.set", "params": {"visible": false}});
@@ -1124,19 +1124,23 @@ fn canceling_a_group_after_edits_that_take_each_other_back_keeps_redo() {
         json!({"command": "edit.undo", "params": {}}),
         json!({"command": "edit.redo", "params": {}}),
     ];
-    for edits in [[move_by(1), move_by(-1)], [hide, show]] {
+    let moves = [move_by(1), move_by(-1)];
+    let grid = [hide, show];
+    for (edits, moved) in [(&moves, true), (&moves, false), (&grid, true), (&grid, false)] {
+        let grouped = if moved { &grouped[..] } else { &grouped[..3] };
         let (mut s, square) = moved_square();
         run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
         run(&mut s, "object.move", json!({"dx": 1, "dy": 0}));
         run(&mut s, "edit.undo", json!({}));
         let count = steps(&s);
-        let commands: Vec<&Value> = edits.iter().chain(&grouped).collect();
+        let commands: Vec<&Value> = edits.iter().chain(grouped).collect();
         run(&mut s, "command.batch", json!({ "commands": commands }));
-        assert_eq!((left_edge(&s, square), steps(&s)), (Some(19.0), (count.0 + 1, 0)), "{edits:?}");
+        let after = if moved { (Some(19.0), (count.0 + 1, 0)) } else { (Some(15.0), (count.0, 1)) };
+        assert_eq!((left_edge(&s, square), steps(&s)), after, "{edits:?}, moved: {moved}");
         run(&mut s, "edit.undoGroup.end", json!({"cancel": true}));
-        assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), count), "{edits:?}: canceled");
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), count), "{edits:?}, moved: {moved}, canceled");
         run(&mut s, "edit.redo", json!({}));
-        assert_eq!(left_edge(&s, square), Some(16.0), "{edits:?}: Redo");
+        assert_eq!(left_edge(&s, square), Some(16.0), "{edits:?}, moved: {moved}, Redo");
     }
 }
 
