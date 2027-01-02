@@ -695,6 +695,9 @@ mod tests {
         use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts, ImageBlob};
         use vectorcraft_text::{FILE_NO_LIGATURE, FileFontInfo, FileGlyph, build_file_font};
 
+        if !crate::testing::in_own_process("panels::opentype::tests::a_document_folder_font_does_not_hide_embedded_ligature_settings") {
+            return;
+        }
         let family = "Embedded Ligature Panel Fixture";
         let info = FileFontInfo { family: family.into(), style: "Regular".into(), ..Default::default() };
         let outline = craft_geom::Shape::to_path(&craft_geom::Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
