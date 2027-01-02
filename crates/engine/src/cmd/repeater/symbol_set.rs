@@ -260,9 +260,9 @@ struct MaskCopies {
     first: HashMap<*const Node, Arc<Node>>,
     /// How many objects the copies of each mask after the first hold, for all the masks.
     objects: usize,
-    /// The objects of the largest mask in `objects` that is of no shape, as the masks of a placed document in
-    /// an envelope are. Its first copy does not count.
-    largest_other: usize,
+    /// How many objects each mask in the symbols that is of no shape holds, as the masks of a placed document in
+    /// an envelope are. Masks of one size count as copies of one mask.
+    other_sizes: HashSet<usize>,
 }
 
 impl MaskCopies {
@@ -278,22 +278,22 @@ impl MaskCopies {
             mask.art.walk(&mut |_| size += 1);
             let first = match marked_source(&mask.art, sources) {
                 Some(source) => self.first.insert(Arc::as_ptr(source), Arc::clone(source)).is_none(),
-                None => {
-                    self.largest_other = self.largest_other.max(size);
-                    false
-                }
+                None => self.other_sizes.insert(size),
             };
             if !first {
                 copies = copies.saturating_add(size);
             }
         });
         self.objects = self.objects.saturating_add(copies);
-        check_mask_objects(self.objects.saturating_sub(self.largest_other))
+        check_mask_objects(self.objects)
     }
 }
 
-/// The start of the name that [`mark_masks`] gives.
-const MASK_MARK: &str = "\0mask ";
+/// The name that [`mark_masks`] gives the art of a mask at `place` in its sources. The address of `source`, which
+/// stays in memory, tells it from a name in the document.
+fn mask_mark(source: &Arc<Node>, place: usize) -> String {
+    format!("\0mask {:p} {place}", Arc::as_ptr(source))
+}
 
 /// Adds the art of each opacity mask in `n` to `sources`, and names the root of the art in `n` after its place
 /// there. The name stays on each copy that a Repeat or an envelope makes of the art, where the id changes. `marked`
@@ -305,7 +305,7 @@ fn mark_masks(n: &mut Node, marked: &mut HashMap<*const Node, Arc<Node>>, source
             Some(art) => Arc::clone(art),
             None => {
                 let mut art = Node::clone(&source);
-                art.name = Some(format!("{MASK_MARK}{}", sources.len()));
+                art.name = Some(mask_mark(&source, sources.len()));
                 sources.push(Arc::clone(&source));
                 mark_masks(&mut art, marked, sources);
                 let art = Arc::new(art);
@@ -321,8 +321,9 @@ fn mark_masks(n: &mut Node, marked: &mut HashMap<*const Node, Arc<Node>>, source
 
 /// The mask art in `sources` that [`mark_masks`] named `n` after.
 fn marked_source<'a>(n: &Node, sources: &'a [Arc<Node>]) -> Option<&'a Arc<Node>> {
-    let place = n.name.as_deref()?.strip_prefix(MASK_MARK)?;
-    sources.get(place.parse::<usize>().ok()?)
+    let name = n.name.as_deref().filter(|name| name.starts_with('\0'))?;
+    let place = name.rsplit(' ').next()?.parse::<usize>().ok()?;
+    sources.get(place).filter(|source| name == mask_mark(source, place))
 }
 
 /// Gives the art that [`mark_masks`] named, in `n` and its opacity masks, the name it has in `sources`.
