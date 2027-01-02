@@ -33,6 +33,8 @@ pub struct PropertiesUi {
     /// The cache of `appearance_section::edited_strokes_profiled`, keyed by (document uid, revision,
     /// active Appearance row).
     pub edited_profiled: Option<(ProfiledKey, bool)>,
+    /// The cache of `appearance_section::shared_opacity`, keyed by (document uid, revision).
+    shared_opacity: Option<((u64, u64), Option<f64>)>,
     /// The Quick Actions last listed, with the [`quick_actions_key`] they were listed at.
     quick_actions: Option<(u64, Arc<[quick_actions::Shown]>)>,
     /// The content, the icon preferences and whether Snap Options is hidden, as the sections were last measured for them.
@@ -598,7 +600,11 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
     // that is neither a clip group nor a clipping path.
     let ungroups =
         has_group && (!app.session.prefs.ungroup_keeps_clipping_masks || vectorcraft_engine::cmd::selection_has_ungroup_target(&app.session));
-    let is_live = matches!(kind, Some(NodeKind::Path { live: Some(l), .. }) if !matches!(**l, LiveShape::Path { .. }));
+    // Expand Shape turns every live shape among the selected objects into a plain path.
+    let is_live = app.session.active().is_some_and(|st| {
+        let live = |n: &Node| matches!(&n.kind, NodeKind::Path { live: Some(l), .. } if !matches!(**l, LiveShape::Path { .. }));
+        vectorcraft_engine::cmd::selected_root_ids(&app.session).iter().any(|id| st.doc.node(*id).is_some_and(live))
+    });
     // Blend Options for one selected blend, Merge Live Paint for a Live Paint group selected with more to merge into
     // it, as the Properties panel overview lists them
     // (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/properties-panel-overview.html>,

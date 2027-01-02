@@ -3424,6 +3424,287 @@ fn an_unfinished_font_size_stays_when_typing_is_kept() {
     }
 }
 
+/// How many undo and redo steps the document has.
+fn history_depth(app: &VectorcraftApp) -> (usize, usize) {
+    (undo_steps(app), app.session.active().unwrap().history.redo.len())
+}
+
+/// Replaces what the focused number field holds with `text`, or with nothing.
+fn retype(p: &mut crate::tests::panel_harness::Panel, text: &str) {
+    p.key(egui::Key::A, egui::Modifiers::COMMAND);
+    if text.is_empty() {
+        p.key(egui::Key::Backspace, egui::Modifiers::NONE);
+    } else {
+        p.type_text(text);
+    }
+    p.frame();
+}
+
+/// The bars' Font Size field is blank while the selected texts differ in size. A size typed there and deleted again
+/// gives each text its own size back at once. Enter or Escape in the blank field then adds no undo step and keeps the
+/// redo steps, and the next number sets every text in one undo step.
+#[test]
+fn a_cleared_font_size_gives_each_text_its_own_size_back() {
+    use crate::tests::panel_harness::Panel;
+    for (bar, draw) in BARS {
+        let (mut app, a, b) = two_texts();
+        app.run("text.setStyle", json!({"ids": [b], "size": 24})).unwrap();
+        app.run("text.setStyle", json!({"ids": [b], "size": 36})).unwrap();
+        app.run("edit.undo", json!({})).unwrap();
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        let depth = history_depth(&app);
+        assert_eq!(depth.1, 1, "{bar}: a step to redo");
+        let mut p = Panel::new(app, draw);
+        let sizes = |p: &Panel| [a, b].map(|id| run_sizes(&p.app(), id)[0].1);
+        for end in [egui::Key::Enter, egui::Key::Escape] {
+            p.focus(tl!("Font Size"));
+            retype(&mut p, "30");
+            assert_eq!(sizes(&p), [30.0; 2], "{bar}, {end:?}: typed");
+            retype(&mut p, "");
+            assert_eq!(sizes(&p), [12.0, 24.0], "{bar}, {end:?}: cleared");
+            p.key(end, egui::Modifiers::NONE);
+            assert_eq!((sizes(&p), history_depth(&p.app())), ([12.0, 24.0], depth), "{bar}, {end:?}: left blank");
+        }
+        p.focus(tl!("Font Size"));
+        for text in ["30", "", "18"] {
+            retype(&mut p, text);
+        }
+        p.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!((sizes(&p), undo_steps(&p.app())), ([18.0; 2], depth.0 + 1), "{bar}: the next number");
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(sizes(&p), [12.0, 24.0], "{bar}: one undo takes it back");
+    }
+}
+
+/// Deleting a size typed for characters of two sizes gives each its own size back, and the characters typed on the
+/// canvas just before stay, as an undo step of their own.
+#[test]
+fn a_cleared_font_size_keeps_the_typing_before_it() {
+    use crate::tests::panel_harness::Panel;
+    for real_time in [true, false] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.run("prefs.set", json!({"key": "realTimeDrawing", "value": real_time})).unwrap();
+        let id = app.run("text.create", json!({"x": 20, "y": 40, "text": "Abcd", "size": 12})).unwrap()["id"].as_u64().unwrap();
+        app.run("text.setRangeStyle", json!({"id": id, "start": 2, "end": 4, "size": 24})).unwrap();
+        let undo = undo_steps(&app);
+        edit_range(&mut app, id, 4, 4);
+        app.session.tool_text("ef", vectorcraft_engine::ViewInfo::default()).unwrap();
+        assert_eq!(app.session.tool_options()["typing"], json!(true));
+        app.session.set_tool_option("select", &json!({"start": 0, "end": 6}));
+        let mut p = Panel::new(app, task_bar);
+        // The text, and the size of each of its characters.
+        let text = |p: &Panel| {
+            let app = p.app();
+            (story_frame(&app, id).plain_text(), story_bytes(&app, &[id], |s| s.size))
+        };
+        p.focus(tl!("Font Size"));
+        retype(&mut p, "30");
+        assert_eq!(text(&p), ("Abcdef".to_owned(), vec![30.0; 6]), "typed, real time {real_time}");
+        retype(&mut p, "");
+        let own = ("Abcdef".to_owned(), vec![12.0, 12.0, 24.0, 24.0, 24.0, 24.0]);
+        assert_eq!(text(&p), own, "cleared, real time {real_time}");
+        p.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(text(&p), own, "left blank, real time {real_time}");
+        assert_eq!(undo_steps(&p.app()), undo + 1, "the typing is the one step, real time {real_time}");
+    }
+}
+
+/// In one frame of a threaded story, where a typed size is a preview, deleting the size takes the preview off. The field
+/// left blank adds no undo step, and the next number sets the selected characters in one.
+#[test]
+fn a_cleared_font_size_takes_its_preview_off_threaded_text() {
+    use crate::tests::panel_harness::Panel;
+    for (bar, draw) in BARS {
+        let (mut app, a, b, c) = three_frame_story(60);
+        app.run("text.setRangeStyle", json!({"id": a, "start": 0, "end": 3, "size": 24})).unwrap();
+        app.run("text.setRangeStyle", json!({"id": a, "start": 0, "end": 3, "size": 36})).unwrap();
+        app.run("edit.undo", json!({})).unwrap();
+        edit_range(&mut app, a, 0, 9);
+        let sizes = |p: &Panel| story_bytes(&p.app(), &[a, b, c], |s| s.size);
+        let depth = history_depth(&app);
+        let mut p = Panel::new(app, draw);
+        let own = sizes(&p);
+        assert_eq!(distinct(own[..9].iter().copied()), [24.0, 12.0], "{bar}: two sizes are selected");
+        for end in [egui::Key::Enter, egui::Key::Escape] {
+            p.focus(tl!("Font Size"));
+            retype(&mut p, "20");
+            assert!(p.app().session.in_interaction(), "{bar}, {end:?}: the typed size is a preview");
+            assert_eq!(off(&sizes(&p), 0..9, 20.0, 12.0), [], "{bar}, {end:?}: typed");
+            retype(&mut p, "");
+            assert_eq!(sizes(&p), own, "{bar}, {end:?}: cleared");
+            p.key(end, egui::Modifiers::NONE);
+            assert_eq!((sizes(&p) == own, history_depth(&p.app())), (true, depth), "{bar}, {end:?}: left blank");
+            assert!(!p.app().session.in_interaction(), "{bar}, {end:?}: no preview stays open");
+        }
+        p.focus(tl!("Font Size"));
+        for text in ["20", "", "18"] {
+            retype(&mut p, text);
+        }
+        p.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(off(&sizes(&p), 0..9, 18.0, 12.0), [], "{bar}: the next number");
+        assert_eq!(undo_steps(&p.app()), depth.0 + 1, "{bar}: it is one undo step");
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(sizes(&p), own, "{bar}: one undo takes it back");
+    }
+}
+
+/// The field stays blank after the typed size is deleted in one frame of a threaded story whose characters share a
+/// size, so the next number is typed into an empty field.
+#[test]
+fn a_cleared_font_size_stays_blank_over_threaded_text() {
+    use crate::tests::panel_harness::Panel;
+    for (bar, draw) in BARS {
+        let (mut app, a, b, c) = three_frame_story(60);
+        edit_range(&mut app, a, 0, 9);
+        let undo = undo_steps(&app);
+        let sizes = |p: &Panel| story_bytes(&p.app(), &[a, b, c], |s| s.size);
+        let mut p = Panel::new(app, draw);
+        p.focus(tl!("Font Size"));
+        retype(&mut p, "20");
+        assert_eq!(off(&sizes(&p), 0..9, 20.0, 12.0), [], "{bar}: typed");
+        retype(&mut p, "");
+        assert_eq!(distinct(sizes(&p)), [12.0], "{bar}: cleared");
+        assert!(!p.app().session.in_interaction(), "{bar}: no preview stays open over the blank field");
+        // Nothing is selected first: the digits join what the field holds.
+        p.type_text("18");
+        p.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(off(&sizes(&p), 0..9, 18.0, 12.0), [], "{bar}: the next number");
+        assert_eq!(undo_steps(&p.app()), undo + 1, "{bar}: it is one undo step");
+    }
+}
+
+/// Feeds one event of a Font Size field of the bars.
+fn feed_size(app: &mut VectorcraftApp, event: EditEvent<Option<f64>>) {
+    apply_text_number(app, &event, |app, size| style(app, json!({ "size": size })));
+}
+
+/// A command that another caller runs while a size is typed leaves the size on the texts when the number is deleted.
+/// The end of the edit, by a commit of the blank field or by a cancel, gives each text its own size back. A command that
+/// changed the document stays as an undo step of its own, or in one step with the size when it cannot run again.
+#[test]
+fn a_cleared_font_size_goes_back_at_the_end_after_another_command() {
+    let commands = [
+        ("paint.toggleActive", json!({}), [12.0, 24.0], 0),
+        ("paint.setFill", json!({"color": "#ff0000"}), [12.0, 24.0], 1),
+        ("object.move", json!({"dx": 5, "dy": 0}), [30.0; 2], 1),
+    ];
+    for (command, params, left, steps) in commands {
+        for commit in [true, false] {
+            let case = format!("{command}, commit {commit}");
+            let (mut app, a, b) = two_texts();
+            app.run("text.setStyle", json!({"ids": [b], "size": 24})).unwrap();
+            app.run("select.set", json!({"ids": [a, b]})).unwrap();
+            let sizes = |app: &VectorcraftApp| [a, b].map(|id| run_sizes(app, id)[0].1);
+            // The fill and the place of each text.
+            let looks = |app: &VectorcraftApp| {
+                [a, b].map(|id| {
+                    let text = block_text(app, NodeId(id));
+                    (text.runs[0].style.fill.clone(), text.xf)
+                })
+            };
+            let (undo, active, before) = (undo_steps(&app), app.session.fill_active, looks(&app));
+            feed_size(&mut app, EditEvent::begin(scrub(), Mixed::Same(None), "Font Size".into(), None));
+            feed_size(&mut app, EditEvent::update(scrub(), Some(30.0)));
+            assert_eq!(sizes(&app), [30.0; 2], "{case}: typed");
+            app.run(command, params.clone()).unwrap();
+            let after = looks(&app);
+            let changed = [0, 1].map(|i| (after[i].0 != before[i].0, after[i].1 != before[i].1));
+            assert_eq!(changed, [(command == "paint.setFill", command == "object.move"); 2], "{case}: what the command changes");
+            feed_size(&mut app, EditEvent::update(scrub(), None));
+            assert_eq!(sizes(&app), [30.0; 2], "{case}: the size stays until the edit ends");
+            let end = if commit {
+                EditEvent::commit(scrub(), Mixed::Same(None), None)
+            } else {
+                EditEvent::cancel(scrub(), craft::behavior::CancelReason::Escape, None)
+            };
+            feed_size(&mut app, end);
+            assert!(app.edit_scopes.is_empty(), "{case}: no undo scope stays open");
+            assert_eq!((sizes(&app), undo_steps(&app)), (left, undo + steps), "{case}: ended");
+            assert_eq!(looks(&app), after, "{case}: the other command's change stays");
+            assert_eq!(app.session.fill_active != active, command == "paint.toggleActive", "{case}: the other command's toggle stays");
+            if steps > 0 {
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!((sizes(&app), looks(&app)), ([12.0, 24.0], before), "{case}: one undo takes the step back");
+            }
+        }
+    }
+}
+
+/// A size typed in one frame of a threaded story stays, as an undo step of its own, when the number is deleted after the
+/// Type tool's range changed. The characters of the new range keep their size.
+#[test]
+fn a_cleared_font_size_keeps_its_preview_after_the_type_range_changes() {
+    // The field shows the size that the characters share, or is blank over two sizes.
+    for shown in [Some(12.0), None] {
+        let (mut app, a, b, c) = three_frame_story(60);
+        if shown.is_none() {
+            app.run("text.setRangeStyle", json!({"id": a, "start": 0, "end": 3, "size": 24})).unwrap();
+        }
+        edit_range(&mut app, a, 0, 9);
+        let sizes = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| s.size);
+        let (own, undo) = (sizes(&app), undo_steps(&app));
+        feed_size(&mut app, EditEvent::begin(scrub(), Mixed::Same(shown), "Font Size".into(), None));
+        feed_size(&mut app, EditEvent::update(scrub(), Some(20.0)));
+        assert!(app.session.in_interaction(), "{shown:?}: the typed size is a preview");
+        app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 10, "caret": 14}));
+        feed_size(&mut app, EditEvent::update(scrub(), shown));
+        assert!(!app.session.in_interaction(), "{shown:?}: the preview ends");
+        assert_eq!(off(&sizes(&app), 0..9, 20.0, 12.0), [], "{shown:?}: the first range keeps the typed size");
+        feed_size(&mut app, EditEvent::commit(scrub(), Mixed::Same(shown), shown));
+        assert_eq!(off(&sizes(&app), 0..9, 20.0, 12.0), [], "{shown:?}: the end of the edit changes nothing");
+        assert_eq!(undo_steps(&app), undo + 1, "{shown:?}: the typed size is one undo step");
+        assert!(app.edit_previews.is_empty() && app.settled_previews.is_empty(), "{shown:?}: the edit leaves no record");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(sizes(&app), own, "{shown:?}: one undo takes it back");
+    }
+}
+
+/// Deleting the number leaves the preview of another edit open when that edit took over from the typed size.
+#[test]
+fn a_cleared_font_size_leaves_another_edits_preview_open() {
+    for shown in [Some(12.0), None] {
+        let (mut app, a, b, c) = three_frame_story(60);
+        if shown.is_none() {
+            app.run("text.setRangeStyle", json!({"id": a, "start": 0, "end": 3, "size": 24})).unwrap();
+        }
+        edit_range(&mut app, a, 0, 9);
+        let sizes = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| s.size);
+        feed_size(&mut app, EditEvent::begin(scrub(), Mixed::Same(shown), "Font Size".into(), None));
+        feed_size(&mut app, EditEvent::update(scrub(), Some(20.0)));
+        app.session.commit_interaction().unwrap();
+        app.begin_interaction("Move").unwrap();
+        let other = |app: &VectorcraftApp| app.session.active().unwrap().interaction.as_ref().map(|open| open.label.clone());
+        for event in [EditEvent::update(scrub(), shown), EditEvent::commit(scrub(), Mixed::Same(shown), shown)] {
+            feed_size(&mut app, event);
+            assert_eq!(other(&app).as_deref(), Some("Move"), "{shown:?}: the other edit goes on");
+            assert_eq!(off(&sizes(&app), 0..9, 20.0, 12.0), [], "{shown:?}: the kept size stays");
+        }
+        assert!(app.edit_previews.is_empty(), "{shown:?}: the edit leaves no record");
+    }
+}
+
+/// Another edit can show its own preview in the interaction of a typed size. Deleting the number and leaving the field
+/// blank keep that preview, and the interaction stays open for it.
+#[test]
+fn a_cleared_font_size_leaves_a_later_preview_of_its_interaction() {
+    let (mut app, a, b, c) = three_frame_story(60);
+    app.run("text.setRangeStyle", json!({"id": a, "start": 0, "end": 3, "size": 24})).unwrap();
+    edit_range(&mut app, a, 0, 9);
+    let steps = undo_steps(&app);
+    feed_size(&mut app, EditEvent::begin(scrub(), Mixed::Same(None), "Font Size".into(), None));
+    feed_size(&mut app, EditEvent::update(scrub(), Some(20.0)));
+    app.session.preview("text.setRangeStyle", &json!({"id": a, "start": 0, "end": 9, "size": 30})).unwrap();
+    for event in [EditEvent::update(scrub(), None), EditEvent::commit(scrub(), Mixed::Same(None), None)] {
+        feed_size(&mut app, event);
+        let sizes = story_bytes(&app, &[a, b, c], |s| s.size);
+        assert_eq!(off(&sizes, 0..9, 30.0, 12.0), [], "the later preview stays on show");
+        assert!(app.session.active().unwrap().interaction.is_some(), "its interaction stays open");
+        assert_eq!(undo_steps(&app), steps, "nothing is recorded");
+    }
+    assert!(app.edit_previews.is_empty(), "the edit leaves no record");
+}
+
 #[test]
 fn successive_range_style_previews_style_the_same_characters_after_reflow() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());

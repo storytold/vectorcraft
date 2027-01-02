@@ -3076,6 +3076,50 @@ fn filled_lines_with_a_marker_design_keep_a_default_fill_beside_their_stroke_in_
     }
 }
 
+/// The Stroke proxy compares the weight of a graph design's art with those of the other selected objects. The Stroke
+/// panel leaves the art out.
+#[test]
+fn the_stroke_proxy_counts_the_weight_of_a_graph_designs_art() {
+    let (mut s, _, _, art, mark) = design_art();
+    s.edit("Looks", |d, _| {
+        for (id, width) in [(art, 2.0), (mark, 7.0)] {
+            d.node_mut(id).unwrap().appearance = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width).into();
+        }
+        Ok(())
+    })
+    .unwrap();
+    for picked in [[art, mark], [mark, art]] {
+        s.execute("select.set", &json!({"ids": picked.map(|id| id.0)})).unwrap();
+        let st = s.active().unwrap();
+        assert_eq!((st.proxy_weight_mixed(), st.stroke_mixed().weight), (true, false), "{picked:?}");
+    }
+}
+
+/// An arrowhead counts for the Stroke panel's arrowhead controls only on a stroke that `stroke.set` changes, so one on
+/// the art of a graph design does not, whatever is selected with it.
+#[test]
+fn an_arrowhead_of_a_graph_designs_art_does_not_count() {
+    let (mut s, _, _, art, mark) = design_art();
+    let head = vectorcraft_doc::Arrowhead::ALL[0].clone();
+    for headed in [art, mark] {
+        s.edit("Heads", |d, _| {
+            for id in [art, mark] {
+                let mut look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+                look.stroke_mut().unwrap().start_arrow = (id == headed).then(|| head.clone());
+                d.node_mut(id).unwrap().appearance = look.into();
+            }
+            Ok(())
+        })
+        .unwrap();
+        for picked in [vec![art], vec![art, mark], vec![mark, art]] {
+            let ids: Vec<u64> = picked.iter().map(|id| id.0).collect();
+            s.execute("select.set", &json!({ "ids": ids })).unwrap();
+            let counts = headed == mark && picked.contains(&mark);
+            assert_eq!(s.active().unwrap().stroke_mixed().has_arrowhead, (counts, false), "{picked:?}, the head on {headed:?}");
+        }
+    }
+}
+
 /// A series drawn with a graph design keeps its fill in an `.ai` file: the columns have it once the design is taken off.
 #[test]
 fn a_fill_under_a_graph_design_is_kept_in_an_ai_file() {

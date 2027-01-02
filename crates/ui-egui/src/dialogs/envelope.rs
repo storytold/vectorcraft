@@ -13,14 +13,15 @@
 //!
 //! The Control bar's envelope controls ([`control_bar`]) live here too.
 //!
-//! They open with the selected envelope's values (`object.envelope.info`); the menu items and
-//! shortcuts of Make with Warp and Make with Mesh open the Reset variant while an envelope is
-//! selected, as the reference app's do.
+//! They open with the selected envelope's values (`object.envelope.info`). A field in which the
+//! selected envelopes differ opens mixed, and each envelope keeps its own value until one is set.
+//! The menu items and shortcuts of Make with Warp and Make with Mesh open the Reset variant while
+//! an envelope is selected, as the reference app's do.
 
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use craft::behavior::IconId;
+use craft::behavior::{IconId, Mixed};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{Radio, RadioGroup};
 use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _, clicked};
@@ -33,6 +34,7 @@ use craft::ui::pickers::Select;
 use craft::ui::runtime::env::Label;
 use craft::ui::text::NumberField;
 use serde_json::{Map, Value, json};
+use vectorcraft_doc::live::EnvelopeOptions;
 use vectorcraft_doc::{EnvelopeKind, NodeKind};
 
 use super::form::{fields_of, json_of};
@@ -127,18 +129,75 @@ fn params(kind: &str, fields: &DialogFields) -> Vec<Param> {
             count("cols", row_label(tl!("Columns:"))),
             check("maintainShape", row_label(tl!("Maintain Envelope Shape")), true).visible_when("reset", true),
         ],
+        _ => {
+            // Gradients and patterns bend only with the appearance, which some of the envelopes bend while it is mixed.
+            let with_appearance = |row: Param| if fields.is_mixed("distortAppearance") { row } else { row.enabled_when("distortAppearance", true) };
+            vec![
+                Param::section(row_label(tl!("Rasters"))),
+                check("antiAlias", row_label(tl!("Anti-Alias")), true),
+                Param::section(row_label(tl!("Preserve Shape Using:"))),
+                choices("preserveShape", [("clippingMask", row_label(tl!("Clipping Mask"))), ("transparency", row_label(tl!("Transparency")))]),
+                Param::new("fidelity", row_label(tl!("Fidelity:")), ParamKind::range(0.0, 100.0, 50.0, craft::ui::value_drag::SliderScale::Linear)),
+                check("distortAppearance", row_label(tl!("Distort Appearance")), false),
+                with_appearance(check("distortLinearGradients", row_label(tl!("Distort Linear Gradients")), false)),
+                with_appearance(check("distortPatternFills", row_label(tl!("Distort Pattern Fills")), false)),
+            ]
+        }
+    }
+}
+
+/// The settings that the dialog `kind` shows for an envelope, by their keys. An envelope of another kind has the values
+/// that Reset with Warp and Reset with Mesh give it where they are left out, and a warp percentage outside -100..100 has
+/// the nearest value in that range, as Reset with Warp takes it.
+fn settings(kind: &str, shape: &EnvelopeKind, options: &EnvelopeOptions, fidelity: f64) -> Vec<(&'static str, Value)> {
+    match kind {
+        WARP => {
+            let (style, numbers, horizontal) = match shape {
+                EnvelopeKind::Warp { style, bend, h, v, horizontal, .. } => {
+                    (static_style(style), [*bend, *h, *v].map(|n| n.clamp(-100.0, 100.0)), *horizontal)
+                }
+                _ => ("arc", [50.0, 0.0, 0.0], true),
+            };
+            let [bend, h, v] = numbers;
+            vec![("style", json!(style)), ("horizontal", json!(horizontal)), ("bend", json!(bend)), ("h", json!(h)), ("v", json!(v))]
+        }
+        MESH => {
+            let (rows, cols) = match shape {
+                EnvelopeKind::Mesh { rows, cols, .. } => (*rows, *cols),
+                _ => (4, 4),
+            };
+            vec![("rows", json!(rows)), ("cols", json!(cols))]
+        }
         _ => vec![
-            Param::section(row_label(tl!("Rasters"))),
-            check("antiAlias", row_label(tl!("Anti-Alias")), true),
-            Param::section(row_label(tl!("Preserve Shape Using:"))),
-            choices("preserveShape", [("clippingMask", row_label(tl!("Clipping Mask"))), ("transparency", row_label(tl!("Transparency")))]),
-            Param::new("fidelity", row_label(tl!("Fidelity:")), ParamKind::range(0.0, 100.0, 50.0, craft::ui::value_drag::SliderScale::Linear)),
-            check("distortAppearance", row_label(tl!("Distort Appearance")), false),
-            // Gradients and patterns bend only with the appearance.
-            check("distortLinearGradients", row_label(tl!("Distort Linear Gradients")), false).enabled_when("distortAppearance", true),
-            check("distortPatternFills", row_label(tl!("Distort Pattern Fills")), false).enabled_when("distortAppearance", true),
+            ("antiAlias", json!(options.anti_alias)),
+            ("preserveShape", json!(options.preserve_shape.id())),
+            ("fidelity", json!(fidelity)),
+            ("distortAppearance", json!(options.distort_appearance)),
+            ("distortLinearGradients", json!(options.distort_linear_gradients)),
+            ("distortPatternFills", json!(options.distort_pattern_fills)),
         ],
     }
+}
+
+/// The keys of the dialog `kind` in which the selected envelopes differ. As in the commands that the dialog runs, a
+/// selected object stands for itself or the nearest envelope around it, and an object of a symbol instance's art stands
+/// for none.
+fn differing(app: &VectorcraftApp, kind: &str) -> Vec<&'static str> {
+    let Some(st) = app.session.active().filter(|st| st.selection.symbol_part.is_none()) else { return vec![] };
+    let mut find = st.doc.nearest_finder();
+    let mut envelopes =
+        st.selection.objects.iter().filter_map(|id| match &find.nearest(*id, |n| matches!(n.kind, NodeKind::Envelope { .. }))?.kind {
+            NodeKind::Envelope { kind: shape, options, fidelity, .. } => Some(settings(kind, shape, options, *fidelity)),
+            _ => None,
+        });
+    let Some(first) = envelopes.next() else { return vec![] };
+    let mut differs = vec![false; first.len()];
+    for own in envelopes {
+        for ((differs, (_, value)), (_, other)) in differs.iter_mut().zip(&first).zip(&own) {
+            *differs |= value != other;
+        }
+    }
+    first.into_iter().zip(differs).filter(|(_, differs)| *differs).map(|((key, _), _)| key).collect()
 }
 
 /// Does the menu item of command `id` open one of these dialogs?
@@ -146,7 +205,8 @@ pub fn opens(id: &str) -> bool {
     matches!(id, MAKE_WARP | RESET_WARP | MAKE_MESH | RESET_MESH | OPTIONS_CMD)
 }
 
-/// Open the dialog command `id`'s menu item opens, with the selected envelope's values.
+/// Open the dialog command `id`'s menu item opens, with the selected envelope's values. The fields in which several
+/// selected envelopes differ open mixed.
 pub fn open(app: &mut VectorcraftApp, id: &str) -> Result<Value, String> {
     let info = app.session.execute("object.envelope.info", &json!({})).map_err(|e| e.to_string())?;
     let envelope = !info["id"].is_null();
@@ -194,7 +254,10 @@ fn open_dialog(app: &mut VectorcraftApp, kind: &'static str, values: Map<String,
             dialogs.with(|host| host.cancel_by_id(&ctx, id));
         }
     }
-    let fields = fields_of(&params(kind, &DialogFields::new()), &values);
+    let mut fields = fields_of(&params(kind, &DialogFields::new()), &values);
+    for key in differing(app, kind) {
+        fields.set_mixed(key);
+    }
     let canvas = preview_canvas(app);
     let dialog = HostedParamDialog::command(&ctx, kind, fields, move |fields| {
         let reset = fields.bool("reset").unwrap_or(false);
@@ -241,22 +304,23 @@ fn accept(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> 
     }
 }
 
-/// The command OK runs, its parameters and the preview's undo label.
+/// The command OK runs, its parameters and the preview's undo label. A mixed field has no value in `f` and stays out of
+/// the parameters, so each envelope keeps its own value.
 fn command(kind: &str, f: &Map<String, Value>) -> (&'static str, Value, &'static str) {
-    let num = |k: &str, d: f64| f.get(k).and_then(Value::as_f64).unwrap_or(d);
+    let given = |keys: &[&str]| Value::Object(keys.iter().filter_map(|key| Some(((*key).to_owned(), f.get(*key)?.clone()))).collect());
     let flag = |k: &str, d: bool| f.get(k).and_then(Value::as_bool).unwrap_or(d);
     let reset = flag("reset", false);
     match kind {
         WARP => {
-            let style = f.get("style").and_then(Value::as_str).unwrap_or("arc");
-            let horizontal = f.get("horizontal").and_then(Value::as_str) != Some("vertical");
-            let p = json!({"style": style, "horizontal": horizontal, "bend": num("bend", 50.0), "h": num("h", 0.0), "v": num("v", 0.0)});
+            let mut p = given(&["style", "bend", "h", "v"]);
+            if let Some(orientation) = f.get("horizontal").and_then(Value::as_str) {
+                p["horizontal"] = json!(orientation != "vertical");
+            }
             if reset { (RESET_WARP, p, "Reset with Warp") } else { (MAKE_WARP, p, "Make Envelope") }
         }
         MESH => {
-            let p = json!({"rows": num("rows", 4.0), "cols": num("cols", 4.0)});
+            let mut p = given(&["rows", "cols"]);
             if reset {
-                let mut p = p;
                 p["maintainShape"] = json!(flag("maintainShape", true));
                 (RESET_MESH, p, "Reset with Mesh")
             } else {
@@ -264,11 +328,7 @@ fn command(kind: &str, f: &Map<String, Value>) -> (&'static str, Value, &'static
             }
         }
         _ => {
-            let preserve = f.get("preserveShape").and_then(Value::as_str).unwrap_or("clippingMask");
-            let mut p = json!({"fidelity": num("fidelity", 50.0), "preserveShape": preserve});
-            for k in ["antiAlias", "distortAppearance", "distortLinearGradients", "distortPatternFills"] {
-                p[k] = json!(flag(k, false));
-            }
+            let p = given(&["fidelity", "preserveShape", "antiAlias", "distortAppearance", "distortLinearGradients", "distortPatternFills"]);
             (OPTIONS_CMD, p, "Envelope Options")
         }
     }
@@ -294,28 +354,78 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     app.effect_dialogs.envelope = Some(open);
 }
 
-/// What the Control bar shows for the selected envelope.
-#[derive(Clone, Debug, PartialEq)]
-enum Bar {
-    Warp { style: String, bend: f64, h: f64, v: f64, horizontal: bool },
-    Mesh { rows: u32, cols: u32 },
+/// The settings that the Control bar shows for the selected envelopes. One in which they differ is mixed, or `None` for a
+/// number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Bar {
+    /// The settings of the selected warps. Envelopes of another kind beside them have none of these settings, and
+    /// setting one leaves them as they are.
+    Warp { style: Mixed<&'static str>, bend: Option<f64>, h: Option<f64>, v: Option<f64>, horizontal: Mixed<bool> },
+    /// The rows and columns while every selected envelope is a mesh: setting them makes each selected envelope a mesh.
+    Mesh { rows: Option<u32>, cols: Option<u32> },
+    /// No settings: no warp is selected, and a top object shapes at least one of the envelopes.
     TopObject,
 }
 
-/// The selected envelope (or the one whose contents are selected), whether its contents are being
-/// edited, and its settings.
-fn bar_of(app: &VectorcraftApp) -> Option<(bool, Bar)> {
-    let st = app.session.active()?;
-    let env = st.selection.objects.first().and_then(|id| vectorcraft_doc::live::envelope_of(&st.doc, *id))?;
-    let NodeKind::Envelope { kind, editing, .. } = &env.kind else { return None };
-    let bar = match &**kind {
-        EnvelopeKind::Warp { style, bend, h, v, horizontal, .. } => {
-            Bar::Warp { style: style.clone(), bend: *bend, h: *h, v: *v, horizontal: *horizontal }
+/// What [`bar_of`] finds, for (document uid, revision).
+pub(crate) type BarCache = ((u64, u64), Option<(Mixed<bool>, Bar)>);
+
+/// Whether the contents of the selected envelopes are being edited, and the settings of the envelopes. `None` without an
+/// envelope. As in the commands that the bar runs, a selected object stands for itself or the nearest envelope around
+/// it, and an object of a symbol instance's art stands for none.
+fn bar_of(app: &VectorcraftApp) -> Option<(Mixed<bool>, Bar)> {
+    let st = app.session.active().filter(|st| st.selection.symbol_part.is_none())?;
+    let mut find = st.doc.nearest_finder();
+    let (mut edited, mut top_object) = (vec![], false);
+    let (mut warps, mut grids) = (vec![], vec![]);
+    for id in &st.selection.objects {
+        let envelope = find.nearest(*id, |n| matches!(n.kind, NodeKind::Envelope { .. }));
+        let Some(NodeKind::Envelope { kind, editing, .. }) = envelope.map(|n| &n.kind) else { continue };
+        edited.push(*editing);
+        match &**kind {
+            EnvelopeKind::Warp { style, bend, h, v, horizontal, .. } => warps.push((static_style(style), [*bend, *h, *v], *horizontal)),
+            EnvelopeKind::Mesh { rows, cols, .. } => grids.push((*rows, *cols)),
+            EnvelopeKind::TopObject { .. } => top_object = true,
         }
-        EnvelopeKind::Mesh { rows, cols, .. } => Bar::Mesh { rows: *rows, cols: *cols },
-        EnvelopeKind::TopObject { .. } => Bar::TopObject,
+    }
+    if edited.is_empty() {
+        return None;
+    }
+    let editing = shared(&edited, |editing| *editing).map_or(Mixed::Mixed, Mixed::Same);
+    let bar = if !warps.is_empty() {
+        let number = |k: usize| shared(&warps, |(_, numbers, _)| numbers[k]);
+        Bar::Warp {
+            style: shared(&warps, |(style, ..)| *style).map_or(Mixed::Mixed, Mixed::Same),
+            bend: number(0),
+            h: number(1),
+            v: number(2),
+            horizontal: shared(&warps, |(.., horizontal)| *horizontal).map_or(Mixed::Mixed, Mixed::Same),
+        }
+    } else if top_object {
+        Bar::TopObject
+    } else {
+        Bar::Mesh { rows: shared(&grids, |(rows, _)| *rows), cols: shared(&grids, |(_, cols)| *cols) }
     };
-    Some((*editing, bar))
+    Some((editing, bar))
+}
+
+/// What `of` gives for every one of `items`; `None` when it differs between them, and without items.
+fn shared<T, V: PartialEq>(items: &[T], of: impl Fn(&T) -> V) -> Option<V> {
+    let first = of(items.first()?);
+    items.iter().all(|item| of(item) == first).then_some(first)
+}
+
+/// [`bar_of`], looked up once per (document uid, revision): the bar asks for it on every pass.
+fn shown_bar(app: &mut VectorcraftApp) -> Option<(Mixed<bool>, Bar)> {
+    let key = app.session.active().map(|st| (st.uid, st.revision))?;
+    if let Some((kept, bar)) = app.canvas.envelope_bar
+        && kept == key
+    {
+        return bar;
+    }
+    let bar = bar_of(app);
+    app.canvas.envelope_bar = Some((key, bar));
+    bar
 }
 
 /// One member of the bar's envelope group: it leaves the bar whole, with the others of its rank, when the row is short.
@@ -323,11 +433,18 @@ fn member(ui: &mut egui::Ui, mut body: impl FnMut(&mut egui::Ui)) {
     Row::new().gap(Gap::Item).fit_rank(crate::chrome::rank::GROUP).show(ui, |ui, _| body(ui));
 }
 
-/// A labelled whole-number field of the bar over `range`; the value a commit gave.
-fn field(ui: &mut egui::Ui, key: &'static str, caption: Label, value: f64, range: RangeInclusive<f64>, unit: Option<&'static str>) -> Option<f64> {
+/// A labelled whole-number field of the bar over `range`, blank without a `value`; the value a commit gave.
+fn field(
+    ui: &mut egui::Ui,
+    key: &'static str,
+    caption: Label,
+    value: Option<f64>,
+    range: RangeInclusive<f64>,
+    unit: Option<&'static str>,
+) -> Option<f64> {
     let mut committed = None;
     Field::new(caption.clone()).id_salt(key).show(ui, |ui, _| {
-        let mut number = NumberField::new(caption.clone(), Bind::given(Some(value))).range(range.clone()).commit_decimals(0);
+        let mut number = NumberField::new(caption.clone(), Bind::given(value)).range(range.clone()).commit_decimals(0);
         if let Some(unit) = unit {
             number = number.unit(unit);
         }
@@ -339,37 +456,41 @@ fn field(ui: &mut egui::Ui, key: &'static str, caption: Label, value: f64, range
 }
 
 /// The Control bar's envelope controls (as in the reference app) while an envelope, or content
-/// whose envelope is being edited, is selected: Edit Envelope / Edit Contents; a warp's style,
-/// orientation, bend and distortions, or a mesh's rows and columns; Reset Envelope Shape; and
-/// Envelope Options. Each control is a member of the bar that leaves it whole when the row is short.
+/// whose envelope is being edited, is selected: Edit Envelope / Edit Contents, both off while the
+/// contents of only some selected envelopes are being edited; the style, orientation, bend and
+/// distortions of the selected warps, or the rows and columns of the selected meshes; Reset Envelope
+/// Shape; and Envelope Options. A setting in which the envelopes differ is mixed or blank, and a
+/// value set there goes to each of them. Each control is a member of the bar that leaves it whole
+/// when the row is short.
 pub fn control_bar(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
-    let Some((editing, bar)) = bar_of(app) else { return };
+    let Some((editing, bar)) = shown_bar(app) else { return };
     let mut run: Option<(&'static str, Value)> = None;
     let mut options = false;
     Row::new().gap(Gap::Item).fit_rank(crate::chrome::rank::EDIT_MODE).show(ui, |ui, _| {
         Divider::vertical().show(ui);
         for (contents, icon, tip) in [(false, "dc-mesh", tl!("Edit Envelope")), (true, "shapes", tl!("Edit Contents"))] {
             let name = row_label(tip);
-            let button = IconButton::new(IconId::new(icon)).label(name.clone()).tooltip(name).selected(editing == contents).show(ui);
-            if clicked(&button) && editing != contents {
+            let on = editing == Mixed::Same(contents);
+            let button = IconButton::new(IconId::new(icon)).label(name.clone()).tooltip(name).selected(on).show(ui);
+            if clicked(&button) && !on {
                 run = Some(("object.envelope.editContents", json!({ "editing": contents })));
             }
         }
     });
-    match &bar {
+    match bar {
         Bar::Warp { style, bend, h, v, horizontal } => {
             member(ui, |ui| {
                 let entries = style_entries(false);
                 let caption = row_label(tl!("Style:"));
                 Field::new(caption.clone()).id_salt("style").show(ui, |ui, _| {
-                    let pick = Select::new(caption.clone(), Bind::given(static_style(style)), &entries).show(ui);
+                    let pick = Select::new(caption.clone(), Bind::given(style), &entries).show(ui);
                     if let Some(&id) = pick.events.committed() {
                         run = Some((OPTIONS_CMD, json!({ "style": id })));
                     }
                 });
             });
             member(ui, |ui| {
-                let group = RadioGroup::new(row_label(tl!("Warp Options")), Bind::given(*horizontal)).show(ui, |ui, _| {
+                let group = RadioGroup::<bool>::new(row_label(tl!("Warp Options")), Bind::given(horizontal)).show(ui, |ui, _| {
                     Row::new().gap(Gap::Item).show(ui, |ui, _| {
                         Radio::new(true).label(row_label(tl!("Horizontal"))).show(ui);
                         Radio::new(false).label(row_label(tl!("Vertical"))).show(ui);
@@ -379,7 +500,7 @@ pub fn control_bar(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                     run = Some((OPTIONS_CMD, json!({ "horizontal": h })));
                 }
             });
-            for (key, label, value) in [("bend", tl!("Bend:"), *bend), ("h", tl!("H:"), *h), ("v", tl!("V:"), *v)] {
+            for (key, label, value) in [("bend", tl!("Bend:"), bend), ("h", tl!("H:"), h), ("v", tl!("V:"), v)] {
                 member(ui, |ui| {
                     if let Some(n) = field(ui, key, row_label(label), value, -100.0..=100.0, Some("%")) {
                         run = Some((OPTIONS_CMD, json!({ key: n.round().clamp(-100.0, 100.0) })));
@@ -388,9 +509,9 @@ pub fn control_bar(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             }
         }
         Bar::Mesh { rows, cols } => {
-            for (key, label, value) in [("rows", tl!("Rows:"), *rows), ("cols", tl!("Columns:"), *cols)] {
+            for (key, label, value) in [("rows", tl!("Rows:"), rows), ("cols", tl!("Columns:"), cols)] {
                 member(ui, |ui| {
-                    if let Some(n) = field(ui, key, row_label(label), f64::from(value), 1.0..=50.0, None) {
+                    if let Some(n) = field(ui, key, row_label(label), value.map(f64::from), 1.0..=50.0, None) {
                         run = Some((RESET_MESH, json!({ key: n.round().clamp(1.0, 50.0), "maintainShape": true })));
                     }
                 });
@@ -775,6 +896,120 @@ mod tests {
         assert_eq!(app.session.execute("object.envelope.info", &json!({})).unwrap()["distortAppearance"], json!(false));
     }
 
+    /// A drawing with two warp envelopes selected. They differ in style, bend, fidelity and Anti-Alias.
+    fn app_with_two_envelopes() -> (VectorcraftApp, [NodeId; 2]) {
+        let (mut app, _) = app_with_rect();
+        app.run(MAKE_WARP, json!({"style": "arch", "bend": 30, "h": 10})).unwrap();
+        app.run(OPTIONS_CMD, json!({"fidelity": 80, "antiAlias": false})).unwrap();
+        let first = envelope(&app).0;
+        app.run("shape.rectangle", json!({"x": 10, "y": 210, "width": 80, "height": 60})).unwrap();
+        app.run(MAKE_WARP, json!({"style": "flag", "bend": -20, "h": 10})).unwrap();
+        app.run(OPTIONS_CMD, json!({"fidelity": 40, "antiAlias": true})).unwrap();
+        let second = envelope(&app).0;
+        app.run("select.set", json!({"ids": [first.0, second.0]})).unwrap();
+        (app, [first, second])
+    }
+
+    fn undo_steps(app: &VectorcraftApp) -> usize {
+        app.session.doc().unwrap().history.undo.len()
+    }
+
+    /// The fields of the dialog `id` without a value, of `keys`.
+    fn without_value(app: &VectorcraftApp, id: DialogId, keys: &[&'static str]) -> Vec<&'static str> {
+        let fields = json_fields(app, id);
+        keys.iter().copied().filter(|key| fields.get(*key).is_none_or(Value::is_null)).collect()
+    }
+
+    #[test]
+    fn reset_warp_on_differing_envelopes_sets_only_the_fields_given() {
+        let (mut app, ids) = app_with_two_envelopes();
+        let warps = |app: &VectorcraftApp| {
+            ids.map(|id| match &app.session.doc().unwrap().doc.node(id).unwrap().kind {
+                NodeKind::Envelope { kind, .. } => match &**kind {
+                    EnvelopeKind::Warp { style, bend, h, .. } => (style.to_string(), *bend, *h),
+                    k => panic!("{k:?}"),
+                },
+                k => panic!("{k:?}"),
+            })
+        };
+        let (made, steps) = (warps(&app), undo_steps(&app));
+        open(&mut app, RESET_WARP).unwrap();
+        let id = dialog(&app);
+        assert_eq!(without_value(&app, id, &["style", "horizontal", "bend", "h", "v"]), ["style", "bend"]);
+        pump(&mut app);
+        accept(&mut app, id);
+        assert!(open_ids(&app).is_empty());
+        assert_eq!((warps(&app), undo_steps(&app)), (made, steps), "OK keeps each envelope's warp and records no step");
+
+        open(&mut app, RESET_WARP).unwrap();
+        let id = dialog(&app);
+        set(&app, id, "bend", json!(45));
+        pump(&mut app);
+        accept(&mut app, id);
+        assert_eq!(warps(&app), [("arch".to_string(), 45.0, 10.0), ("flag".to_string(), 45.0, 10.0)], "each envelope keeps its style");
+        assert_eq!(undo_steps(&app), steps + 1);
+    }
+
+    #[test]
+    fn reset_mesh_on_differing_envelopes_sets_only_the_counts_given() {
+        let (mut app, ids) = app_with_two_envelopes();
+        for (id, rows) in ids.into_iter().zip([2, 3]) {
+            app.run("select.set", json!({"ids": [id.0]})).unwrap();
+            app.run(RESET_MESH, json!({"rows": rows, "cols": 2})).unwrap();
+        }
+        app.run("select.set", json!({"ids": [ids[0].0, ids[1].0]})).unwrap();
+        let steps = undo_steps(&app);
+        open(&mut app, RESET_MESH).unwrap();
+        let id = dialog(&app);
+        assert_eq!(without_value(&app, id, &["rows", "cols"]), ["rows"]);
+        pump(&mut app);
+        accept(&mut app, id);
+        assert!(open_ids(&app).is_empty());
+        assert_eq!(undo_steps(&app), steps, "OK keeps each envelope's mesh and records no step");
+
+        open(&mut app, RESET_MESH).unwrap();
+        let id = dialog(&app);
+        set(&app, id, "cols", json!(5));
+        pump(&mut app);
+        accept(&mut app, id);
+        let counts = ids.map(|id| match &app.session.doc().unwrap().doc.node(id).unwrap().kind {
+            NodeKind::Envelope { kind, .. } => match &**kind {
+                EnvelopeKind::Mesh { rows, cols, .. } => (*rows, *cols),
+                k => panic!("{k:?}"),
+            },
+            k => panic!("{k:?}"),
+        });
+        assert_eq!(counts, [(2, 5), (3, 5)], "each envelope keeps its rows");
+    }
+
+    #[test]
+    fn envelope_options_on_differing_envelopes_set_only_the_fields_given() {
+        let (mut app, ids) = app_with_two_envelopes();
+        let options = |app: &VectorcraftApp| {
+            ids.map(|id| match &app.session.doc().unwrap().doc.node(id).unwrap().kind {
+                NodeKind::Envelope { options, fidelity, .. } => (options.anti_alias, options.preserve_shape.id().to_string(), *fidelity),
+                k => panic!("{k:?}"),
+            })
+        };
+        let keys = ["antiAlias", "preserveShape", "fidelity", "distortAppearance", "distortLinearGradients", "distortPatternFills"];
+        let (made, steps) = (options(&app), undo_steps(&app));
+        open(&mut app, OPTIONS_CMD).unwrap();
+        let id = dialog(&app);
+        assert_eq!(without_value(&app, id, &keys), ["antiAlias", "fidelity"]);
+        pump(&mut app);
+        accept(&mut app, id);
+        assert!(open_ids(&app).is_empty());
+        assert_eq!((options(&app), undo_steps(&app)), (made, steps), "OK keeps each envelope's options and records no step");
+
+        open(&mut app, OPTIONS_CMD).unwrap();
+        let id = dialog(&app);
+        set(&app, id, "preserveShape", json!("transparency"));
+        pump(&mut app);
+        accept(&mut app, id);
+        assert_eq!(options(&app), [(false, "transparency".to_string(), 80.0), (true, "transparency".to_string(), 40.0)]);
+        assert_eq!(undo_steps(&app), steps + 1);
+    }
+
     #[test]
     fn edit_contents_reads_edit_envelope_while_editing() {
         let (mut app, _) = app_with_rect();
@@ -798,7 +1033,7 @@ mod tests {
     fn the_control_bar_switches_to_edit_contents_and_back() {
         let (mut app, rect) = app_with_rect();
         app.run(MAKE_WARP, json!({"style": "arch"})).unwrap();
-        assert!(bar_of(&app).is_some_and(|(editing, bar)| !editing && matches!(bar, Bar::Warp { ref style, .. } if style == "arch")));
+        assert!(matches!(bar_of(&app), Some((Mixed::Same(false), Bar::Warp { style: Mixed::Same("arch"), .. }))));
         let app = Rc::new(RefCell::new(app));
         let shown = Rc::clone(&app);
         let mut fixture = craft::ui::testing::Fixture::new(move |ui| crate::chrome::control_bar(&mut shown.borrow_mut(), ui));
@@ -807,10 +1042,10 @@ mod tests {
         let contents = fixture.by_label("Edit Contents").expect("the Edit Contents button");
         fixture.click(&contents);
         assert_eq!(app.borrow().session.doc().unwrap().selection.objects, vec![rect], "Edit Contents selects the content");
-        assert!(bar_of(&app.borrow()).is_some_and(|(editing, _)| editing), "the content keeps the envelope's controls");
+        assert_eq!(bar_of(&app.borrow()).map(|(editing, _)| editing), Some(Mixed::Same(true)), "the content keeps the envelope's controls");
         fixture.frame(Vec::new());
         let envelope = fixture.by_label("Edit Envelope").expect("the Edit Envelope button");
         fixture.click(&envelope);
-        assert!(bar_of(&app.borrow()).is_some_and(|(editing, _)| !editing));
+        assert_eq!(bar_of(&app.borrow()).map(|(editing, _)| editing), Some(Mixed::Same(false)));
     }
 }

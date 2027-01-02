@@ -123,6 +123,49 @@ fn reset_with_warp_and_mesh_switch_the_kind_and_keep_the_content() {
     assert!(s.execute("object.envelope.resetWithMesh", &json!({})).is_err());
 }
 
+/// Envelope Options, Reset with Warp and Reset with Mesh record no undo step when every selected envelope has the values
+/// already, and change the others in one step.
+#[test]
+fn reset_and_options_record_a_step_only_for_changed_envelopes() {
+    let mut s = session();
+    let (_, a) = enveloped(&mut s, "object.envelope.makeWithWarp", json!({"style": "arch", "bend": 30}));
+    let (_, b) = enveloped(&mut s, "object.envelope.makeWithWarp", json!({"style": "arch", "bend": 60}));
+    s.execute("object.envelope.options", &json!({"fidelity": 80})).unwrap();
+    sel(&mut s, &[a, b]);
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    let bends = |s: &Session| {
+        [a, b].map(|e| match kind(s, e) {
+            EnvelopeKind::Warp { bend, .. } => bend,
+            k => panic!("{k:?}"),
+        })
+    };
+    let before = steps(&s);
+    s.execute("object.envelope.resetWithWarp", &json!({"style": "arch"})).unwrap();
+    s.execute("object.envelope.options", &json!({"antiAlias": EnvelopeOptions::NEW.anti_alias})).unwrap();
+    assert_eq!((steps(&s), bends(&s)), (before, [30.0, 60.0]), "each envelope keeps its own bend");
+
+    s.execute("object.envelope.options", &json!({"fidelity": 80})).unwrap();
+    assert_eq!((steps(&s), [a, b].map(|e| options(&s, e).1)), (before + 1, [80.0, 80.0]));
+    s.execute("object.envelope.resetWithWarp", &json!({"bend": 60})).unwrap();
+    assert_eq!((steps(&s), bends(&s)), (before + 2, [60.0, 60.0]));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(bends(&s), [30.0, 60.0]);
+
+    let flat = json!({"rows": 2, "cols": 3, "maintainShape": false});
+    s.execute("object.envelope.resetWithMesh", &flat).unwrap();
+    let before = steps(&s);
+    s.execute("object.envelope.resetWithMesh", &flat).unwrap();
+    assert_eq!(steps(&s), before);
+    assert!(matches!(kind(&s, b), EnvelopeKind::Mesh { rows: 2, cols: 3, .. }));
+
+    // The mesh of `a` stores handles now, and the one of `b` stores none.
+    s.execute("object.envelope.setMeshPoint", &json!({"id": a.0, "index": 0, "x": 180, "y": 60, "handle": live::H_RIGHT})).unwrap();
+    let (edited, before) = ([a, b].map(|e| kind(&s, e)), steps(&s));
+    s.execute("object.envelope.resetWithMesh", &json!({})).unwrap();
+    s.execute("object.envelope.resetWithMesh", &json!({"rows": 2, "cols": 3, "maintainShape": true})).unwrap();
+    assert_eq!(([a, b].map(|e| kind(&s, e)), steps(&s)), (edited, before), "a mesh with the given counts keeps its handles");
+}
+
 /// `object.mesh.addLine` at a point a mesh envelope already has (one stored without handles) adds
 /// no line and records no undo step, with or without a `color`; a point between its lines adds
 /// them as one step.

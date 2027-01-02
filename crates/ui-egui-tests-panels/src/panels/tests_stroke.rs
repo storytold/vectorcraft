@@ -1,9 +1,11 @@
-//! Headless frames of the Stroke panel: its Dashed Line section, its row layout, and what its number fields edit.
+//! Headless frames of the Stroke panel: its Dashed Line section, its row layout, what its number fields edit, and what
+//! its arrowhead and profile controls show for several strokes.
 
+use craft::behavior::Mixed;
 use craft::ui::contract::Role;
 use egui::{Key, Modifiers};
 use serde_json::json;
-use vectorcraft_doc::NodeId;
+use vectorcraft_doc::{ArrowAlign, NodeId, WidthProfile};
 
 use crate::tests::panel_harness::Panel;
 // PLAN: assumed path of object-panels-w8's `Panel` harness (op.A15).
@@ -1210,4 +1212,250 @@ fn the_control_bar_weight_steps_once_per_wheel_notch() {
     let shifted_pair = [vec![line(1.0, Modifiers::SHIFT), line(1.0, Modifiers::SHIFT)]];
     assert_eq!(weight_after_wheel(72.0, &shifted_pair), 90.0, "two notches with Shift in one frame step twice");
     assert_eq!(weight_after_wheel(72.0, &[vec![line(2.0, Modifiers::SHIFT)]]), 90.0, "an event of two lines with Shift steps twice");
+}
+
+/// An arrowhead menu reads Mixed while the selected strokes have different heads at its end. The arrow keys try a head
+/// on every stroke, and Escape gives each its own back. A picked head goes to that end of each stroke in one undo step
+/// and leaves the other end alone.
+#[test]
+fn an_arrowhead_menu_of_different_strokes_is_mixed_and_sets_its_end_of_each() {
+    let menus = ["Start arrowhead", "End arrowhead"];
+    for (at, menu) in menus.into_iter().enumerate() {
+        let (mut app, a, b) = two_lines();
+        // The first line has no head at this end.
+        for (id, head) in [(a, None), (b, Some("Barbed"))] {
+            let mut ends = [Some("Triangle"); 2];
+            ends[at] = head;
+            run(&mut app, "stroke.set", json!({"ids": [id.0], "startArrow": ends[0], "endArrow": ends[1]}));
+        }
+        run(&mut app, "select.set", json!({"ids": [a.0, b.0]}));
+        let mut p = Panel::new(app, stroke::show);
+        // The heads at both ends of each line, and how many undo steps there are.
+        let state = |p: &Panel| {
+            let app = p.app();
+            let heads = [a, b].map(|id| {
+                let st = stroke_of(&app, id);
+                [st.start_arrow, st.end_arrow].map(|head| head.map(|head| head.label()))
+            });
+            (heads, undo_steps(&app))
+        };
+        let (own, count) = state(&p);
+        let mut faces = ["Triangle"; 2];
+        faces[at] = "Mixed";
+        assert_eq!(menus.map(|name| p.value_role(name, Role::COMBO_BOX)), faces.map(|face| Some(face.to_owned())), "{menu}");
+
+        p.focus_role(menu, Role::COMBO_BOX);
+        p.key(Key::ArrowDown, Modifiers::ALT);
+        p.key(Key::ArrowDown, Modifiers::NONE);
+        let (tried, _) = state(&p);
+        assert_ne!(tried[1][at], own[1][at], "{menu}: the keys try another head");
+        assert_eq!(tried[0], tried[1], "{menu}: both lines show the tried head");
+        p.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(state(&p), (own, count), "{menu}: Escape");
+
+        p.click_role(menu, Role::COMBO_BOX);
+        p.click("Notched Arrow");
+        let mut picked = [Some("Triangle"); 2];
+        picked[at] = Some("Notched Arrow");
+        assert_eq!(state(&p), ([picked; 2], count + 1), "{menu}: a picked head");
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(state(&p), (own, count), "{menu}: Undo");
+    }
+}
+
+/// The arrowhead Scale fields and the Align buttons are on while any selected stroke has an arrowhead. No Align button
+/// is lit while the strokes differ in the alignment, and a click on either one aligns every stroke in one undo step. The
+/// same controls and Swap are on when the line selected first has no stroke at all, and the menu of the end where the
+/// other line has a head reads Mixed.
+#[test]
+fn arrowhead_scale_and_align_count_every_selected_stroke() {
+    let (mut app, a, b) = two_lines();
+    run(&mut app, "stroke.set", json!({"ids": [a.0], "startArrow": null}));
+    run(&mut app, "stroke.set", json!({"ids": [b.0], "arrowAlign": "tip"}));
+    run(&mut app, "select.set", json!({"ids": [a.0, b.0]}));
+    let mut p = Panel::new(app, stroke::show);
+    let (extend, tip) = ("Tip extends past the end point", "Tip on the end point");
+    let enabled = |p: &Panel| {
+        let fields = ["Scale 1", "Scale 2"].map(|name| p.enabled_role(name, Role::SPIN_BUTTON));
+        (fields, [extend, tip].map(|name| p.enabled_role(name, Role::RADIO_BUTTON)))
+    };
+    let lit = |p: &Panel| [extend, tip].map(|name| p.toggled_role(name, Role::RADIO_BUTTON) == Some(Mixed::Same(true)));
+    let state = |p: &Panel| {
+        let app = p.app();
+        ([a, b].map(|id| stroke_of(&app, id).arrow_align), undo_steps(&app))
+    };
+    let (own, count) = state(&p);
+    assert_eq!(own, [ArrowAlign::Extend, ArrowAlign::Tip]);
+    assert_eq!(enabled(&p), ([true; 2], [true; 2]), "the second line has a head");
+    for (name, align, on) in [(extend, ArrowAlign::Extend, [true, false]), (tip, ArrowAlign::Tip, [false, true])] {
+        assert_eq!(lit(&p), [false; 2], "{name}: the lines differ");
+        p.click_role(name, Role::RADIO_BUTTON);
+        assert_eq!((state(&p), lit(&p)), (([align; 2], count + 1), on), "{name}");
+        p.app().run("edit.undo", json!({})).unwrap();
+        p.frame();
+        assert_eq!(state(&p), (own, count), "{name}: Undo");
+    }
+    p.app().run("select.set", json!({"ids": [a.0]})).unwrap();
+    p.frame();
+    assert_eq!(enabled(&p), ([false; 2], [false; 2]), "the first line has no head");
+
+    // Without a stroke, the first line gives the buttons no alignment and the fields no scale.
+    let index = p.app().session.active().unwrap().doc.node(a).unwrap().appearance.items.iter().position(|item| !item.is_fill()).unwrap();
+    p.app().run("appearance.removeItem", json!({"index": index, "ids": [a.0]})).unwrap();
+    let stroke = |p: &Panel| p.app().session.active().unwrap().doc.node(a).unwrap().appearance.stroke().map(|st| st.arrow_align);
+    let swap = |p: &Panel| p.enabled("Swap start and end arrowheads");
+    for (ids, on) in [([b.0, a.0], [false, true]), ([a.0, b.0], [false; 2])] {
+        p.app().run("select.set", json!({ "ids": ids })).unwrap();
+        p.frame();
+        assert_eq!(stroke(&p), None);
+        assert_eq!((enabled(&p), swap(&p), lit(&p)), (([true; 2], [true; 2]), true, on), "{ids:?}");
+    }
+    let mixed_heads = |p: &Panel| ["Start arrowhead", "End arrowhead"].map(|name| p.value_role(name, Role::COMBO_BOX).as_deref() == Some("Mixed"));
+    assert_eq!(mixed_heads(&p), [true, false], "the second line has a head at its start");
+    p.click("Swap start and end arrowheads");
+    assert_eq!((stroke(&p), mixed_heads(&p)), (None, [false, true]), "Swap puts it at the end");
+    p.app().run("edit.undo", json!({})).unwrap();
+    p.frame();
+    let count = undo_steps(&p.app());
+    p.click_role(extend, Role::RADIO_BUTTON);
+    assert_eq!((state(&p), lit(&p)), (([ArrowAlign::Extend; 2], count + 1), [true, false]), "a click aligns both lines");
+    p.app().run("edit.undo", json!({})).unwrap();
+    p.app().run("stroke.set", json!({"ids": [b.0], "startArrow": null})).unwrap();
+    p.frame();
+    assert_eq!(stroke(&p), None);
+    assert_eq!((enabled(&p), swap(&p)), (([false; 2], [false; 2]), false), "no line has a head");
+}
+
+/// The ids of the width profiles of `lines`, and how many undo steps there are.
+fn profiles(p: &Panel, lines: [NodeId; 2]) -> ([&'static str; 2], usize) {
+    let app = p.app();
+    (lines.map(|id| WidthProfile::id_of(stroke_of(&app, id).profile.as_ref())), undo_steps(&app))
+}
+
+/// Whether Flip Along and Flip Across are on.
+fn flips(p: &Panel) -> [bool; 2] {
+    ["Flip Along", "Flip Across"].map(|name| p.enabled(name))
+}
+
+/// Flip Along and Flip Across are on while any selected stroke has a width profile, and flip the strokes that have one.
+/// With nothing selected, and with an empty layer targeted in the Layers panel, they are on while the next object's stroke
+/// has one.
+#[test]
+fn flip_buttons_count_the_profile_of_every_selected_stroke() {
+    let (mut app, a, b) = two_lines();
+    run(&mut app, "select.set", json!({"ids": [a.0, b.0]}));
+    let mut p = Panel::new(app, stroke::show);
+    assert_eq!(flips(&p), [false; 2], "two uniform strokes");
+    p.app().run("stroke.set", json!({"ids": [b.0], "profile": "taperStart"})).unwrap();
+    p.frame();
+    assert_eq!(flips(&p), [true; 2], "the second stroke has a profile");
+    let (own, count) = profiles(&p, [a, b]);
+    assert_eq!(own, ["uniform", "taperStart"]);
+    p.click("Flip Along");
+    assert_eq!(profiles(&p, [a, b]), (["uniform", "taperEnd"], count + 1));
+
+    p.app().run("select.set", json!({"ids": []})).unwrap();
+    for (profile, on) in [("uniform", false), ("taperStart", true)] {
+        p.app().run("stroke.set", json!({ "profile": profile })).unwrap();
+        p.frame();
+        assert_eq!(flips(&p), [on; 2], "{profile} for the next object");
+    }
+
+    let layer = p.app().run("layer.new", json!({})).unwrap()["id"].as_u64().unwrap();
+    p.app().run("layer.target", json!({"id": layer})).unwrap();
+    for (profile, on) in [("uniform", false), ("taperStart", true)] {
+        p.app().run("stroke.set", json!({ "profile": profile })).unwrap();
+        p.frame();
+        assert_eq!(flips(&p), [on; 2], "{profile} for the next object, an empty layer targeted");
+    }
+}
+
+/// A bristle brush does not use the width profile of its stroke. Flip Along and Flip Across are off while no other selected
+/// stroke has a profile, whichever stroke was selected first.
+#[test]
+fn flip_buttons_leave_out_a_profile_that_a_brush_does_not_use() {
+    let (mut app, a, b) = two_lines();
+    run(&mut app, "stroke.set", json!({"ids": [b.0], "profile": "taperStart"}));
+    run(&mut app, "brush.apply", json!({"ids": [b.0], "name": "Bristle Round"}));
+    let mut p = Panel::new(app, stroke::show);
+    for (profile, on) in [("uniform", false), ("taperEnd", true)] {
+        p.app().run("stroke.set", json!({"ids": [a.0], "profile": profile})).unwrap();
+        assert_eq!(profiles(&p, [a, b]).0, [profile, "taperStart"]);
+        for ids in [[a.0, b.0], [b.0, a.0]] {
+            p.app().run("select.set", json!({ "ids": ids })).unwrap();
+            p.frame();
+            assert_eq!(flips(&p), [on; 2], "{profile} without a brush, {ids:?}");
+        }
+    }
+}
+
+/// The Profile select of the Stroke panel, the Properties panel and the Control bar reads Mixed while the selected
+/// strokes have different width profiles. A picked profile goes to each of them in one undo step.
+#[test]
+fn a_profile_select_of_different_strokes_is_mixed_and_sets_each() {
+    type Show = fn(&mut VectorcraftApp, &mut egui::Ui);
+    let hosts: [(&str, Show, egui::Vec2); _] = [
+        ("the Stroke panel", stroke::show, egui::vec2(300.0, 1600.0)),
+        ("the Properties panel", properties::show, egui::vec2(300.0, 1600.0)),
+        ("the Control bar", crate::chrome::control_bar, egui::vec2(2400.0, 900.0)),
+    ];
+    for (host, show, room) in hosts {
+        let (mut app, a, b) = two_lines();
+        run(&mut app, "select.set", json!({"ids": [a.0, b.0]}));
+        run(&mut app, "stroke.set", json!({"profile": "wave"}));
+        let mut p = Panel::new(app, show);
+        p.room(room).frame();
+        let face = |p: &Panel| p.value_role("Profile", Role::COMBO_BOX);
+        assert_eq!(face(&p).as_deref(), Some("Wave"), "{host}: one profile");
+        p.app().run("stroke.set", json!({"ids": [b.0], "profile": "pinch"})).unwrap();
+        p.frame();
+        let (own, count) = profiles(&p, [a, b]);
+        assert_eq!((own, face(&p).as_deref()), (["wave", "pinch"], Some("Mixed")), "{host}");
+
+        p.click_role("Profile", Role::COMBO_BOX);
+        p.click("Taper End");
+        assert_eq!(profiles(&p, [a, b]), (["taperEnd"; 2], count + 1), "{host}: a picked profile");
+        assert_eq!(face(&p).as_deref(), Some("Taper End"), "{host}: a picked profile");
+        p.app().run("edit.undo", json!({})).unwrap();
+        p.frame();
+        assert_eq!((profiles(&p, [a, b]), face(&p).as_deref()), ((own, count), Some("Mixed")), "{host}: Undo");
+    }
+}
+
+/// The arrow keys in the open Profile list try a profile on every selected stroke, and Escape gives each its own back.
+#[test]
+fn keys_in_a_mixed_profile_list_try_a_profile_on_each_stroke() {
+    let (mut app, a, b) = two_lines();
+    run(&mut app, "stroke.set", json!({"ids": [b.0], "profile": "wave"}));
+    run(&mut app, "select.set", json!({"ids": [a.0, b.0]}));
+    let mut p = Panel::new(app, stroke::show);
+    let (own, count) = profiles(&p, [a, b]);
+    assert_eq!(own, ["uniform", "wave"]);
+    p.focus_role("Profile", Role::COMBO_BOX);
+    p.key(Key::ArrowDown, Modifiers::ALT);
+    p.key(Key::ArrowDown, Modifiers::NONE);
+    let ([first, second], _) = profiles(&p, [a, b]);
+    assert_eq!(first, second, "both lines show the tried profile");
+    assert_ne!(second, "wave", "the keys try another profile");
+    p.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(profiles(&p, [a, b]), (own, count), "Escape");
+}
+
+/// The Control bar's Profile drop-down is as wide while it reads Mixed as with the picture of one profile, and the word
+/// lies inside it.
+#[test]
+fn a_mixed_profile_keeps_the_width_of_the_control_bar_s_picture() {
+    let (mut app, a, b) = two_lines();
+    run(&mut app, "stroke.set", json!({"ids": [b.0], "profile": "wave"}));
+    let mut p = Panel::new(app, crate::chrome::control_bar);
+    p.room(egui::vec2(2400.0, 900.0)).frame();
+    let face = |p: &Panel| p.rect_role("Profile", Role::COMBO_BOX);
+    let pictured = face(&p).size();
+    p.app().run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
+    p.frame();
+    p.frame();
+    let mixed = face(&p);
+    assert_eq!(mixed.size(), pictured);
+    let words: Vec<bool> = p.painted_runs("Mixed").into_iter().map(|(rect, ..)| mixed.contains_rect(rect)).collect();
+    assert_eq!(words, [true], "{mixed:?}: {:?}", p.painted_runs("Mixed"));
 }

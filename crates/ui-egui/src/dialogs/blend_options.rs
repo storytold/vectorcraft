@@ -11,11 +11,13 @@
 //!
 //! Fields: `spacing` (`smooth` | `steps` | `distance`), `steps` (1..1000), `distance` (pt),
 //! `orientation` (`page` | `path`), `preview`, and `__target` (`blend` or `defaults`, from
-//! `object.blend.info`, or `make`).
+//! `object.blend.info`, or `make`). A field in which the selected blends differ opens without a
+//! value, and each blend keeps its own value until one is set.
 
-use craft::behavior::IconId;
+use craft::behavior::{IconId, Mixed};
 use craft::ui::choice::Segmented;
 use std::collections::HashSet;
+use std::mem::discriminant;
 use std::sync::{Arc, Weak};
 
 use craft::ui::contract::{Bind, Entry, Show as _};
@@ -24,7 +26,7 @@ use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue,
 use craft::ui::runtime::env::LengthUnits;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::live::{BlendDefaults, BlendOrientation, BlendSpacing};
-use vectorcraft_doc::{NodeId, Selection};
+use vectorcraft_doc::{BlendSpec, NodeId, NodeKind, Selection};
 
 use super::form;
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
@@ -177,7 +179,7 @@ fn make_options(app: &VectorcraftApp) -> (BlendSpacing, BlendOrientation) {
                 !ancestors[..ancestors.len().saturating_sub(1)].iter().any(|ancestor| st.selection.objects.contains(ancestor))
             })
             .find_map(|id| match &st.doc.node(id)?.kind {
-                vectorcraft_doc::NodeKind::Blend { spec, .. } => Some((spec.spacing, spec.orientation)),
+                NodeKind::Blend { spec, .. } => Some((spec.spacing, spec.orientation)),
                 _ => None,
             })
     });
@@ -325,7 +327,30 @@ fn ok_make(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String>
     app.run(CMD, defaults).map(|_| ())
 }
 
-/// Open Blend Options on the selected blend's options (else those new blends start with).
+/// The fields in which the blends `ids` differ. Blends of different spacing modes share neither count; blends of one
+/// mode can differ in the count of that mode.
+fn differing(app: &VectorcraftApp, ids: &[NodeId]) -> Vec<&'static str> {
+    let Some(st) = app.session.active() else { return vec![] };
+    let spec = |id: &NodeId| match &st.doc.node(*id)?.kind {
+        NodeKind::Blend { spec, .. } => Some(&**spec),
+        _ => None,
+    };
+    let blends: Vec<&BlendSpec> = ids.iter().filter_map(spec).collect();
+    let Some((first, rest)) = blends.split_first() else { return vec![] };
+    let mut keys = vec![];
+    if rest.iter().any(|blend| discriminant(&blend.spacing) != discriminant(&first.spacing)) {
+        keys.extend(["spacing", "steps", "distance"]);
+    } else if rest.iter().any(|blend| blend.spacing != first.spacing) {
+        keys.push(if matches!(first.spacing, BlendSpacing::Steps(_)) { "steps" } else { "distance" });
+    }
+    if rest.iter().any(|blend| blend.orientation != first.orientation) {
+        keys.push("orientation");
+    }
+    keys
+}
+
+/// Open Blend Options on the options of the selected blends (else those new blends start with). An option in which
+/// the blends differ opens mixed.
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     retire(app);
     let mut info = app.session.execute("object.blend.info", &json!({})).map_err(|e| e.to_string())?;
@@ -337,6 +362,11 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     fields.set("steps", FieldValue::Int(o.get("steps").and_then(Value::as_f64).map_or(5, |n| n.round() as i64)));
     fields.set("distance", FieldValue::Number(o.get("distance").and_then(Value::as_f64).unwrap_or(10.0)));
     fields.set("orientation", FieldValue::Json(o.get("orientation").cloned().unwrap_or_else(|| json!("page"))));
+    let blends = app.session.selected_blend_ids();
+    for key in differing(app, &blends) {
+        fields.set_mixed(key);
+        o.remove(key);
+    }
     fields.set("__opened", FieldValue::Json(Value::Object(o.clone())));
     fields.set("__target", FieldValue::Text(target.clone()));
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
@@ -365,8 +395,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         return Err("no window".into());
     }
     if on_blend && let Some(document) = document {
-        app.object_dialogs.blend =
-            Some(Open { opening, document, blends: app.session.selected_blend_ids(), preview: LivePreview::default(), preview_selection: None });
+        app.object_dialogs.blend = Some(Open { opening, document, blends, preview: LivePreview::default(), preview_selection: None });
     }
     Ok(Value::Null)
 }
@@ -376,7 +405,8 @@ fn dialog<'a>(on_blend: bool, lengths: LengthUnits, canvas: Option<egui::Id>) ->
     ParamDialog::new(KIND, tl!("Blend Options"), option_params(lengths)).previews_on(on_blend, canvas)
 }
 
-/// The rows. Steps shows with Smooth Color, disabled, and with Specified Steps.
+/// The rows. Steps shows with Smooth Color, disabled, and with Specified Steps. Neither count shows while the spacing
+/// is mixed.
 fn option_params(lengths: LengthUnits) -> Vec<Param> {
     let spacing = SPACING.iter().map(|(value, label)| ((*value).to_owned(), tl!(label).into())).collect();
     vec![
@@ -398,43 +428,44 @@ fn orientation(fields: &DialogFields) -> &'static str {
     }
 }
 
-/// The Align to Page / Align to Path buttons.
+/// The Align to Page / Align to Path buttons, neither of them on while the orientation is mixed.
 fn orientation_row(ui: &mut egui::Ui, fields: &mut DialogFields, _cx: &mut CustomContext) -> egui::Response {
     let entries = [
         Entry::new("page", tl!("Align to Page")).icon(IconId::new("dc-blend-align-page")),
         Entry::new("path", tl!("Align to Path")).icon(IconId::new("dc-blend-align-path")),
     ];
-    let shown = orientation(fields);
-    let mut value = shown;
-    let response = Segmented::new(tl!("Orientation:"), Bind::bound(&mut value), &entries).show(ui).response;
-    if value != shown {
+    let held = if fields.is_mixed("orientation") { Mixed::Mixed } else { Mixed::Same(orientation(fields)) };
+    let out = Segmented::new(tl!("Orientation:"), Bind::given(held), &entries).show(ui);
+    if let Some(&value) = out.events.committed().filter(|&&value| held != Mixed::Same(value)) {
         fields.set("orientation", FieldValue::Json(json!(value)));
     }
-    response
+    out.response
 }
 
 /// `object.blend.options` parameters from the fields differing from the values the dialog opened with,
-/// so each selected blend keeps its own values for the rest. Spacing and its count go together.
+/// so each selected blend keeps its own values for the rest. Spacing and its count go together, and a count left mixed
+/// stays out.
 fn params(fields: &DialogFields) -> Value {
     let opened = |k: &str| match fields.get("__opened") {
         Some(FieldValue::Json(o)) => o.get(k).cloned().unwrap_or(Value::Null),
         _ => Value::Null,
     };
-    let mode = fields.text("spacing").unwrap_or_default();
-    let count = match mode {
-        "steps" => Some(("steps", fields.int("steps").unwrap_or(5).clamp(1, 1000) as f64)),
-        "distance" => Some(("distance", fields.number("distance").unwrap_or(10.0))),
-        _ => None,
-    };
     let mut p = json!({});
-    if opened("spacing") != json!(mode) || count.is_some_and(|(k, v)| opened(k).as_f64() != Some(v)) {
-        p["spacing"] = json!(mode);
-        if let Some((k, v)) = count {
-            p[k] = json!(v);
+    if let Some(mode) = fields.text("spacing") {
+        let count = match mode {
+            "steps" if !fields.is_mixed("steps") => Some(("steps", fields.int("steps").unwrap_or(5).clamp(1, 1000) as f64)),
+            "distance" if !fields.is_mixed("distance") => Some(("distance", fields.number("distance").unwrap_or(10.0))),
+            _ => None,
+        };
+        if opened("spacing") != json!(mode) || count.is_some_and(|(k, v)| opened(k).as_f64() != Some(v)) {
+            p["spacing"] = json!(mode);
+            if let Some((k, v)) = count {
+                p[k] = json!(v);
+            }
         }
     }
     let orientation = orientation(fields);
-    if opened("orientation") != json!(orientation) {
+    if !fields.is_mixed("orientation") && opened("orientation") != json!(orientation) {
         p["orientation"] = json!(orientation);
     }
     p
@@ -512,8 +543,6 @@ fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
 mod tests {
     use super::*;
     use craft::ui::dialog::DialogHost;
-    use vectorcraft_doc::NodeKind;
-    use vectorcraft_doc::live::BlendSpacing;
     use vectorcraft_engine::Session;
 
     include!("../tests/support/dialogs/blend_options/tests.rs");

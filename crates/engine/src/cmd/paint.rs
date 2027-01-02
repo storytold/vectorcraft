@@ -2512,16 +2512,17 @@ impl Session {
     }
 
     /// The picked gradient mesh points that the Transparency panel's opacity (`transparency.set`
-    /// without `ids` or `item`) fades instead of their objects: `None` unless every target is a
-    /// gradient mesh with points picked, and while the Appearance panel's active item takes the
-    /// opacity (outside opacity mask editing).
+    /// without `ids` or `item`) fades instead of their objects: `None` unless every target
+    /// ([`super::opacitymask::edited_transparency_targets`]) is a gradient mesh with points picked, and while the
+    /// Appearance panel's active item ([`Self::edited_appearance_item`]) takes the opacity (outside opacity mask
+    /// editing).
     pub fn mesh_points_picked(&self) -> Option<Vec<(NodeId, Vec<usize>)>> {
         if !self.can_pick_mesh_points() {
             return None;
         }
         let st = self.active()?;
-        let ids = super::opacitymask::transparency_targets(self, &Value::Null).ok()?;
-        if st.doc.mask_edit.is_none() && self.appearance_item().is_some() {
+        let ids = super::opacitymask::edited_transparency_targets(self).ok()?;
+        if st.doc.mask_edit.is_none() && self.edited_appearance_item().is_some() {
             return None;
         }
         self.mesh_points_picked_on(&ids)

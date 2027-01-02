@@ -292,13 +292,14 @@ pub(crate) fn input_schema(schema: &Value) -> Value {
 
 impl CommandSpec {
     /// Whether menus, controls and the command catalog offer the command, else why not: its [`Self::enabled`] check,
-    /// and for Ungroup and Release Clipping Mask also an object in the selection that they act on with default
-    /// parameters. [`Session::execute`] asks `enabled` alone, since its caller can pass `ids` or `includeClipGroups`.
+    /// and for Ungroup, Release Clipping Mask and Make Opacity Mask also an object in the selection that they act on with
+    /// default parameters. [`Session::execute`] asks `enabled` alone, since its caller can pass `ids` or `includeClipGroups`.
     pub fn offered(&self, s: &Session) -> std::result::Result<(), String> {
         (self.enabled)(s)?;
         match self.id {
             "object.ungroup" => object::can_ungroup_selection(s),
             "object.clippingMask.release" => object::can_release_clipping_selection(s),
+            "transparency.makeOpacityMask" => opacitymask::can_make_for_selection(s),
             _ => Ok(()),
         }
     }
@@ -1028,7 +1029,9 @@ pub(crate) use docinfo::path_metrics_measured;
 pub use docinfo::{CATEGORIES, OBJECT_LABELS, PathMetrics, byte_size, ppi_number};
 pub use docmenu::guide_indexes;
 pub use edit::{PASTE_NOT_CENTERED, check_paste};
-pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
+pub(crate) use edit::{
+    Unrecorded, UnrecordedParts, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress,
+};
 /// The Layers panel refuses the drops `layer.move` refuses, into a locked layer or group, and turns
 /// its menus' entries off where the command would refuse.
 pub use layer::{can_collect_in_new, can_collect_selection, can_toggle_layer_clip, locked_within};

@@ -437,6 +437,9 @@ pub struct VectorcraftApp {
     pub(crate) text_preview: bool,
     /// The gestures whose previews or undo scopes another edit ends, ignored until they end or are removed.
     pub(crate) settled_previews: HashSet<GestureId>,
+    /// The latest gesture of a number field that sets the type, and the number the field showed when it began
+    /// ([`panels::character::apply_text_number`]).
+    pub(crate) text_number_start: Option<(GestureId, f64)>,
     /// The parameter dialog of a command, while one is open.
     pub(crate) command_dialog: dialogs::command::CommandDialog,
     /// The open dialogs of the Effect menu.
