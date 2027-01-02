@@ -1696,8 +1696,10 @@ fn with_effects_off(n: &Node) -> Node {
     }
     if let NodeKind::Repeat(r) = &mut n.kind
         && let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut r.kind
+        && grid.distorted
     {
-        // The copies are laid out as before, and no effect of the boundary distorts them.
+        // The copies are laid out as before, and no effect of the boundary distorts them. Copies that are not distorted
+        // are laid out in the outline that is stored here.
         grid.boundary_distortion = None;
     }
     vectorcraft_doc::swatches::node_paints_mut(&mut n).for_each(without_pattern);
@@ -3835,10 +3837,28 @@ pub(crate) fn png_dimensions(bytes: &[u8]) -> (u32, u32) {
 
 #[cfg(test)]
 mod placement_tests {
-    use super::{PlacedInstances, placement_count, with_art_of_instances};
-    use craft_geom::{Affine, Rect, shapes};
+    use super::{PlacedInstances, placement_count, with_art_of_instances, with_effects_off};
+    use craft_geom::{Affine, FillRule, Rect, shapes};
     use std::sync::Arc;
-    use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, OpacityMask, Symbol};
+    use vectorcraft_doc::repeater::BoundaryDistortion;
+    use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, OpacityMask, RepeatKind, RepeatSpec, Symbol};
+
+    /// A Repeater whose copies are not distorted lays them out in the outline that its boundary had with its effects, also
+    /// when it is measured without effects. One that distorts them draws them without the distortion then.
+    #[test]
+    fn a_repeater_without_its_effects_keeps_the_outline_it_lays_its_copies_out_in() {
+        let square = |id, side| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default()));
+        let outline = (shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), FillRule::NonZero);
+        let stored = Some(Box::new(BoundaryDistortion { outline: Some(outline), effects: vec![] }));
+        for (distorted, want) in [(false, &stored), (true, &None)] {
+            let mut spec = RepeatSpec::repeater(vec![square(1, 5.0)], square(2, 40.0));
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+            (grid.distorted, grid.boundary_distortion) = (distorted, stored.clone());
+            let off = with_effects_off(&Node::new(NodeId(3), NodeKind::Repeat(spec)));
+            let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(grid), .. }) = &off.kind else { panic!("a Repeater") };
+            assert_eq!(&grid.boundary_distortion, want, "distorted {distorted}");
+        }
+    }
 
     #[test]
     fn placement_count_stops_at_the_limit_for_nested_shared_masks() {
