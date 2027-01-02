@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use vectorcraft_doc::cancel::Cancelled;
-
 #[cfg(not(target_arch = "wasm32"))]
-use super::load::open_file_id;
+use vectorcraft_doc::source::open_file_id;
+
 use super::load::{entry_identity, file_id};
 use super::save::created_file_key;
 use crate::{EngineError, Result};

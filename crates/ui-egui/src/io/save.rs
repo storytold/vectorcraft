@@ -4285,6 +4285,9 @@ fn write_claimed(
         // the save wrote when it ran before, which may have changed since the OK, is checked again too.
         let mut done_files = Vec::new();
         let mut late = None;
+        // The place of the version that the write of the document's file noted. The files after it do not change it.
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut own_newest = own_file.newest();
         let changed = |p: &str| {
             let was = rewritten.iter().find(|(path, _)| path == p);
             was.is_some_and(|(_, was)| version_of(p).is_some_and(|now| was.as_ref() != Some(&now)))
@@ -4296,6 +4299,10 @@ fn write_claimed(
             }
             own_file.check(p)?;
             let (written, taken) = own_file.replacing(p, || fileio::asking_if_taken(write));
+            #[cfg(not(target_arch = "wasm32"))]
+            if own_path.as_deref() == Some(p) {
+                own_newest = own_file.newest();
+            }
             if taken && written.is_err() {
                 late = Some(p.to_string());
                 return Err(EngineError::Cancelled);
@@ -4377,7 +4384,7 @@ fn write_claimed(
             let is_own = document_file.as_deref().is_some_and(|own| fileio::same_file(path, own));
             wrote_own.store(is_own, std::sync::atomic::Ordering::Relaxed);
             let stamp = written_stamp(Path::new(path), digest, || read_back || fileio::is_given_up());
-            *stamped.lock().unwrap_or_else(PoisonError::into_inner) = stamp.map(|s| (s, digest, own_file.newest()));
+            *stamped.lock().unwrap_or_else(PoisonError::into_inner) = stamp.map(|s| (s, digest, own_newest));
         }
         #[cfg(target_arch = "wasm32")]
         let _ = digest;

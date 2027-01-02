@@ -356,6 +356,24 @@ fn the_picked_file_of_a_write_given_up_on_is_refused_without_a_lookup() {
     }
 }
 
+/// The refusal of a file picked in the Variables panel calls Export Data Sets an export and Save Variable Library a save.
+#[test]
+fn the_variables_panel_says_what_a_write_given_up_on_refuses() {
+    for (row, title) in [("ui.variables.exportDataSets", "Can't export"), ("ui.variables.saveLibrary", "Can't save")] {
+        let mut stuck = Stuck::new();
+        stuck.give_up_on(At::Filled, |stuck| stuck.run("file.saveCopy", NEW));
+        stuck.app.services.exists = Some(Arc::new(|path: &str| Path::new(path).exists()));
+        let picker = picks::scripted(&mut stuck.app);
+        let ctx = stuck.app.ui_ctx.clone().unwrap();
+        crate::panels::variables::run(&mut stuck.app, row, &json!({})).unwrap().unwrap();
+        picker.answer_saved(&stuck.path(NEW), None);
+        picks::poll(&mut stuck.app, &ctx);
+        stuck.end();
+        let told = &stuck.app.told.0;
+        assert!(matches!(&told[..], [(message, why)] if message.starts_with(title) && why.contains(UNENDED_WRITE)), "{row}: {told:?}");
+    }
+}
+
 /// A request's export over the document's own file waits for the canceled save of that file, and is refused once the app
 /// gives up on that save.
 #[test]
@@ -499,6 +517,39 @@ fn a_late_write_leaves_the_app_the_version_of_the_documents_file() {
         background::wait_all(&mut stuck.app);
         assert_eq!((io::save::asks(&stuck.app, uid), stuck.is_dirty()), (false, false), "{case}: {}", stuck.app.ui.status);
     }
+}
+
+/// A copy over the document's file with a file for each artboard, which may only write, replaced the document's file before
+/// the app gave up on it. When it comes to its next file after the document was saved again, the app keeps the version of
+/// that save.
+#[test]
+fn a_late_copy_of_several_files_leaves_the_version_of_a_later_save() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
+    let name = "own.eps";
+    let mut stuck = Stuck::with(app(Gate::default()).0);
+    let own = stuck.path(name);
+    stuck.app.session.execute("file.new", &json!({"width": 50, "height": 50, "artboards": 2})).unwrap();
+    let save = |stuck: &mut Stuck| {
+        rect(&mut stuck.app);
+        stuck.app.session.execute("document.save", &json!({"path": own})).unwrap();
+        io::save::engine_saves(&mut stuck.app);
+        assert!(io::save::wait_for_contents(&stuck.app).is_some(), "the app knows the saved version");
+        std::fs::read(&own).unwrap()
+    };
+    let first = save(&mut stuck);
+    rect(&mut stuck.app);
+    let roots = AutomationRoots::new(&[], &[&stuck.dir]).unwrap();
+    let copy = json!({"path": own, "options": {"useArtboards": true}});
+    stuck.give_up_on(At::Replaced, |stuck| confine(roots.as_ref(), || stuck.app.run("file.saveCopy", copy)));
+    let copied = std::fs::read(&own).unwrap();
+    assert_ne!(copied, first, "the copy replaced the file");
+    let later = save(&mut stuck);
+    assert_ne!(later, copied);
+    stuck.end();
+    assert_eq!(stuck.written(), [name], "the copy wrote none of its other files");
+    assert_eq!(std::fs::read(&own).unwrap(), later);
+    assert!(io::save::wait_for_contents(&stuck.app).is_some(), "the app knows the version of the later save");
 }
 
 /// Work that has to be done at once waits for a canceled write no longer than the app gives it.
