@@ -75,11 +75,15 @@ mod profile_root;
 #[cfg(not(any(target_os = "macos", windows)))]
 mod quit_windows;
 mod screen_density;
+#[cfg(any(not(target_os = "macos"), test))]
+mod session_end;
 #[cfg(not(target_os = "macos"))]
 mod single_instance;
 #[cfg(windows)]
 mod system_fonts;
 mod tablet;
+#[cfg(not(any(target_os = "macos", windows)))]
+mod unix_session_end;
 mod window_frame;
 mod windows_alt_codes;
 #[cfg(windows)]
@@ -1301,6 +1305,11 @@ fn main() -> std::process::ExitCode {
                 let wayland_pen = wayland_reader.map(|reader| reader.start(ctx));
                 app.host = Arc::new(host);
                 app.adopt_context(&cc.egui_ctx);
+                #[cfg(not(any(target_os = "macos", windows)))]
+                unix_session_end::watch(session_end::note(), {
+                    let ctx = cc.egui_ctx.clone();
+                    move || ctx.request_repaint()
+                });
                 // A nightly is updated by the Launcher: it never checks for a stable release, which
                 // would install this program's own updater over the nightly build.
                 app.set_startup_update_check(!nightly);

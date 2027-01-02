@@ -215,6 +215,30 @@ fn the_end_of_the_session_keeps_copies_of_unsaved_changes() {
     }
 }
 
+/// A window that closes before the person was asked (the display server went away) leaves a copy of the unsaved changes.
+/// After the answer Don't Save it leaves none, and without changes it leaves none and does not count as the end of the
+/// session.
+#[test]
+fn a_window_that_closes_unasked_keeps_copies_of_unsaved_changes() {
+    for (edited, answered, kept) in [(true, false, 1), (true, true, 0), (false, false, 0)] {
+        let case = format!("edited: {edited}, answered: {answered}");
+        let mut app = app(Gate::default()).0;
+        let store = recovery(&mut app);
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        if edited {
+            rect(&mut app);
+        }
+        frame(&mut app);
+        if answered {
+            assert!(matches!(app.close_decision(), CloseDecision::Hold), "{case}");
+            answer(&mut app, CloseAnswer::DontSave);
+            assert!(app.quits(), "{case}");
+        }
+        app.closes_unasked();
+        assert_eq!((copies(&store), app.quits()), (kept, edited), "{case}");
+    }
+}
+
 /// The copies made when the app closes without a question hold the SVG Source draft, also of a document without other
 /// changes that is not in front. A draft that is not valid leaves the copy of the document's other changes.
 #[test]

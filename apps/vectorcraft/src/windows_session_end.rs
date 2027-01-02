@@ -14,9 +14,7 @@
 //!
 //! Window procedures have no safe API, hence the scoped `unsafe_code` allowance in `window`.
 
-use std::cell::Cell;
-
-use vectorcraft_ui_egui::VectorcraftApp;
+use super::session_end::{Ends, note};
 
 /// `WM_ENDSESSION` (`winuser.h`): whether the session ends (`wParam`) and why (`lParam`).
 const WM_ENDSESSION: u32 = 0x0016;
@@ -24,37 +22,6 @@ const WM_ENDSESSION: u32 = 0x0016;
 const ENDSESSION_CLOSEAPP: u32 = 0x0000_0001;
 /// A flag of `lParam`: the user signs out.
 const ENDSESSION_LOGOFF: u32 = 0x8000_0000;
-
-/// What ends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Ends {
-    /// The session, and the app with it.
-    Session,
-    /// Only the app, for an installer, which then closes the window. That close asks about unsaved changes.
-    App,
-}
-
-thread_local! {
-    /// What the window of this thread was told ends, until a frame takes it.
-    static TOLD: Cell<Option<Ends>> = const { Cell::new(None) };
-}
-
-/// What ends, when Windows has said so since the last call.
-fn take() -> Option<Ends> {
-    TOLD.take()
-}
-
-/// The part of a frame that keeps recovery copies of the unsaved changes when Windows has said that the
-/// session or the app ends → whether the app closes now.
-pub(crate) fn in_frame(app: &mut VectorcraftApp, ctx: &egui::Context) -> bool {
-    let Some(ends) = take() else { return false };
-    app.session_ends(ends == Ends::Session);
-    let closes = app.quits();
-    if closes {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-    }
-    closes
-}
 
 /// What a window message says ends, if it says so.
 fn ends(message: u32, wparam: usize, lparam: isize) -> Option<Ends> {
@@ -72,9 +39,10 @@ fn ends(message: u32, wparam: usize, lparam: isize) -> Option<Ends> {
 /// for the next frame.
 fn received(message: u32, wparam: usize, lparam: isize, draws: [&dyn Fn(); 2]) {
     let Some(ends) = ends(message, wparam, lparam) else { return };
-    TOLD.set(Some(ends));
+    let note = note();
+    note.tell(ends);
     for draw in draws {
-        if TOLD.get().is_some() {
+        if note.waits() {
             draw();
         }
     }
@@ -125,7 +93,12 @@ mod window {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
+    use vectorcraft_ui_egui::VectorcraftApp;
+
     use super::*;
+    use crate::session_end::in_frame;
 
     const WM_QUERYENDSESSION: u32 = 0x0011;
     /// The sign-out flag as a 64-bit `lParam`, with and without its sign extended.
@@ -159,13 +132,13 @@ mod tests {
             let draw = |way: usize, runs: bool| {
                 count[way].set(count[way].get() + 1);
                 if runs {
-                    taken.set(take());
+                    taken.set(note().take());
                 }
             };
             received(WM_ENDSESSION, 1, 0, [&|| draw(0, redraws), &|| draw(1, paints)]);
             let runs = redraws || paints;
             assert_eq!((count.map(Cell::into_inner), taken.get()), (calls, runs.then_some(Ends::Session)), "{redraws} {paints}");
-            assert_eq!(take(), (!runs).then_some(Ends::Session), "{redraws} {paints}: the next frame");
+            assert_eq!(note().take(), (!runs).then_some(Ends::Session), "{redraws} {paints}: the next frame");
         }
     }
 
@@ -213,7 +186,7 @@ mod tests {
         /// The window's own procedure: a paint message runs a frame, as the event loop's does.
         unsafe extern "system" fn frames(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
             if message == WM_PAINT {
-                FRAMES.set(take());
+                FRAMES.set(note().take());
             }
             // SAFETY: the message goes on as it was received.
             unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }

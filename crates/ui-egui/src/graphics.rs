@@ -82,6 +82,15 @@ impl VectorcraftApp {
         crate::unsaved::session_ends(self, closes);
     }
 
+    /// The window closes. When that was not decided here ([`Self::quits`]) and changes are unsaved (the display
+    /// server went away, or the window failed), recovery copies of them are written as at the end of the session
+    /// ([`Self::session_ends`]).
+    pub fn closes_unasked(&mut self) {
+        if !self.quits() && crate::unsaved::any_dirty(self) {
+            self.session_ends(true);
+        }
+    }
+
     /// Whether the host closes the window now: Quit has nothing left to ask or to wait for, whatever
     /// the status bar shows since.
     pub fn quits(&self) -> bool {
