@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use super::{Affine, Arc, BezPath, FillRule, Ink, Node, Pixmap, Shape, images, ink, paint};
-use craft_geom::{PathEl, Point, Vec2};
+use craft_geom::{Line, PathEl, Point, Rect, Vec2};
 use vectorcraft_doc::{AppearanceItem, NodeKind};
 
 /// `key`'s pixels in the shared image store; `touch` marks them used.
@@ -182,10 +182,19 @@ pub(crate) fn plain_image(n: &Node, im: &vectorcraft_doc::ImageObject, region: O
 /// half a pixel of the output past the frame. The paint repeats the image's edge
 /// pixels past the frame, and an image pixel can cover any length of the page. `None` where a clip
 /// layer draws it.
+///
+/// `around` is a clip that the paint is clipped by besides. Where it ends at the frame too, at most
+/// half a point or half a pixel of the output past it, the region isn't cut: two edges in one place would
+/// smooth the image's edge twice. Less than a point from the two ends of the region's side, `around`
+/// may go on. The box of what the region has farther out than that must lie outside `around` everywhere,
+/// its separate parts included. The pieces of a mesh-warped image in a file have such a
+/// clip around them, the outline of the whole image ([`crate::joined_warp_pieces`]), where a piece's
+/// neighbors show beside it.
 pub(crate) fn image_clip_area<'a>(
     n: &Node,
     im: &vectorcraft_doc::ImageObject,
     region: &'a (BezPath, FillRule),
+    around: Option<&(BezPath, FillRule)>,
     view: Affine,
 ) -> Option<Cow<'a, (BezPath, FillRule)>> {
     if !plain_image(n, im, Some(&region.0)) {
@@ -194,16 +203,92 @@ pub(crate) fn image_clip_area<'a>(
     if inside_frame(im, &region.0, Vec2::new(1e-6, 1e-6)) {
         return Some(Cow::Borrowed(region));
     }
-    if let Some(area) = cut_to_frame(im, &region.0) {
+    // Half a pixel of the output, and at most one of the image.
+    let half = across_sides(view * im.xf, 0.5);
+    let slack = Vec2::new(half.x.min(1.0), half.y.min(1.0));
+    // The pieces of a mesh-warped image, and so their outline, reach past the image by as much as they overlap.
+    let overlap = across_sides(im.xf, vectorcraft_doc::image_quad::Density::PAGE.overlap);
+    let shows = |ring: &[Point], crossings: &[Point], side: Vec2| {
+        let (Some(around), Some(&edge)) = (around, crossings.first()) else { return true };
+        let beside = Vec2::new(side.x * slack.x.max(overlap.x), side.y * slack.y.max(overlap.y));
+        crossings.windows(2).any(|c| fills_between(around, Line::new(im.xf * (c[0] + beside), im.xf * (c[1] + beside))))
+            || farther_out(ring, edge, side, beside.hypot()).is_some_and(|area| fills_in(around, im.xf, area))
+    };
+    if let Some(area) = cut_to_frame(im, &region.0, &shows) {
         return Some(Cow::Owned((area, region.1)));
     }
-    inside_frame(im, &region.0, output_slack(view * im.xf)).then_some(Cow::Borrowed(region))
+    inside_frame(im, &region.0, slack).then_some(Cow::Borrowed(region))
 }
+
+/// Does `area` fill any part of `line` but [`LINE_ENDS`] at each end, a quarter of it at most? An area
+/// that crosses the line more than [`MAX_CROSSINGS`] times counts as one that does.
+fn fills_between((path, rule): &(BezPath, FillRule), line: Line) -> bool {
+    /// In points: what the neighbors of a mesh-warped image's piece can take of the side that the piece
+    /// has in common with the image, as they overlap it.
+    const LINE_ENDS: f64 = 1.5 * vectorcraft_doc::image_quad::Density::PAGE.overlap;
+    /// Each part between two crossings is looked up in the whole path.
+    const MAX_CROSSINGS: usize = 32;
+    let length = line.p0.distance(line.p1);
+    let end = if length > 0.0 { (LINE_ENDS / length).min(0.25) } else { 0.25 };
+    let crossings = path.segments().flat_map(|s| s.intersect_line(line)).map(|hit| hit.line_t);
+    let mut at: Vec<f64> = crossings.filter(|t| *t > end && *t < 1.0 - end).take(MAX_CROSSINGS + 1).collect();
+    if at.len() > MAX_CROSSINGS {
+        return true;
+    }
+    at.extend([end, 1.0 - end]);
+    at.sort_by(f64::total_cmp);
+    at.windows(2).any(|part| {
+        // Crossings in one place, as at a corner, have nothing between them.
+        part[1] - part[0] > 1e-9 && fills(path, *rule, line.p0.lerp(line.p1, 0.5 * (part[0] + part[1])))
+    })
+}
+
+/// Does `path` fill point `p`?
+fn fills(path: &BezPath, rule: FillRule, p: Point) -> bool {
+    let winding = path.winding(p);
+    match rule {
+        FillRule::NonZero => winding != 0,
+        FillRule::EvenOdd => winding % 2 != 0,
+    }
+}
+
+/// The box of what the closed polygon `ring` has more than `distance` out of an image, on the side of its
+/// frame through `edge` with the direction `side` out of the image. All of it is in the image's pixels.
+/// `None` for a ring that ends there, give or take the rounding of a file's coordinates.
+fn farther_out(ring: &[Point], edge: Point, side: Vec2, distance: f64) -> Option<Rect> {
+    /// How much farther than `distance` a ring that ends there can reach, as a part of it.
+    const ROUNDING: f64 = 0.1;
+    let out = |p: Point| (p - edge).dot(side) - distance;
+    if !ring.iter().any(|p| out(*p) > ROUNDING * distance) {
+        return None;
+    }
+    let (past, _) = part_within(ring, out);
+    let first = *past.first()?;
+    Some(past.iter().fold(Rect::from_points(first, first), |area, p| area.union_pt(*p)))
+}
+
+/// Does `area`, a box that `xf` places, hold anything that the clip fills? An edge of the clip whose own box
+/// reaches into the area counts as such.
+fn fills_in((path, rule): &(BezPath, FillRule), xf: Affine, area: Rect) -> bool {
+    let to_area = xf.inverse();
+    let reaches_in = path.segments().any(|s| {
+        let b = (to_area * s).bounding_box();
+        b.x0 < area.x1 && b.x1 > area.x0 && b.y0 < area.y1 && b.y1 > area.y0
+    });
+    // Without an edge in it, the area is filled everywhere or nowhere.
+    reaches_in || fills(path, *rule, xf * area.center())
+}
+
+/// Whether anything shows past a side of an image's frame: of a closed polygon that crosses the side, given
+/// the points where it does, in order, and the direction out of the image. All of it is in the image's
+/// pixels.
+type ShowsPast<'a> = &'a dyn Fn(&[Point], &[Point], Vec2) -> bool;
 
 /// `region` without what lies outside image `im`'s frame, for a region with straight sides only.
 /// Both fill rules fill the result as they fill the region inside the frame. `None` for a region with
-/// curves, and for one that lies outside the frame.
-fn cut_to_frame(im: &vectorcraft_doc::ImageObject, region: &BezPath) -> Option<BezPath> {
+/// curves, and for one that lies outside the frame. A part of the region keeps what it has past a side
+/// of the frame when nothing `shows` there.
+fn cut_to_frame(im: &vectorcraft_doc::ImageObject, region: &BezPath, shows: ShowsPast) -> Option<BezPath> {
     let mut rings: Vec<Vec<Point>> = vec![];
     let mut closed = false;
     for el in (im.xf.inverse() * region).elements() {
@@ -223,10 +308,10 @@ fn cut_to_frame(im: &vectorcraft_doc::ImageObject, region: &BezPath) -> Option<B
     let (w, h) = (f64::from(im.width), f64::from(im.height));
     let mut area = BezPath::new();
     for mut ring in rings {
-        ring = cut_ring(&ring, |p| p.x);
-        ring = cut_ring(&ring, |p| w - p.x);
-        ring = cut_ring(&ring, |p| p.y);
-        ring = cut_ring(&ring, |p| h - p.y);
+        ring = cut_ring(ring, |p| p.x, Vec2::new(-1.0, 0.0), shows);
+        ring = cut_ring(ring, |p| w - p.x, Vec2::new(1.0, 0.0), shows);
+        ring = cut_ring(ring, |p| p.y, Vec2::new(0.0, -1.0), shows);
+        ring = cut_ring(ring, |p| h - p.y, Vec2::new(0.0, 1.0), shows);
         for (i, p) in ring.iter().enumerate() {
             if i == 0 { area.move_to(*p) } else { area.line_to(*p) }
         }
@@ -237,30 +322,40 @@ fn cut_to_frame(im: &vectorcraft_doc::ImageObject, region: &BezPath) -> Option<B
     (!area.elements().is_empty()).then(|| im.xf * area)
 }
 
-/// The closed polygon `ring` without its part where `depth`, a distance from a line, is negative.
-fn cut_ring(ring: &[Point], depth: impl Fn(Point) -> f64) -> Vec<Point> {
+/// The closed polygon `ring` without its part where `depth`, a distance from a line, is negative: the
+/// part on `side` of the line. The whole `ring` when it crosses the line and nothing `shows` past it.
+fn cut_ring(ring: Vec<Point>, depth: impl Fn(Point) -> f64, side: Vec2, shows: ShowsPast) -> Vec<Point> {
+    let (kept, crossings) = part_within(&ring, depth);
+    if crossings.is_empty() || shows(&ring, &crossings, side) { kept } else { ring }
+}
+
+/// The part of the closed polygon `ring` where `depth`, a distance from a line, isn't negative, and the
+/// points where the ring crosses the line.
+fn part_within(ring: &[Point], depth: impl Fn(Point) -> f64) -> (Vec<Point>, Vec<Point>) {
     let mut kept = Vec::with_capacity(ring.len() + 2);
-    let Some(mut from) = ring.last().copied() else { return kept };
+    let mut crossings = vec![];
+    let Some(mut from) = ring.last().copied() else { return (kept, crossings) };
     for &to in ring {
         let (a, b) = (depth(from), depth(to));
         if (a < 0.0) != (b < 0.0) {
-            kept.push(from.lerp(to, a / (a - b)));
+            let crossing = from.lerp(to, a / (a - b));
+            crossings.push(crossing);
+            kept.push(crossing);
         }
         if b >= 0.0 {
             kept.push(to);
         }
         from = to;
     }
-    kept
+    (kept, crossings)
 }
 
-/// Half a pixel of the output, measured square to the sides of an image drawn with `m`, in the
-/// image's own pixels, and at most one of those: across its left and right sides (`x`), and across
-/// its top and bottom (`y`).
-fn output_slack(m: Affine) -> Vec2 {
+/// A `distance` measured square to the sides of an image that `m` places, in the image's own pixels:
+/// across its left and right sides (`x`), and across its top and bottom (`y`).
+fn across_sides(m: Affine, distance: f64) -> Vec2 {
     let [a, b, c, d, _, _] = m.as_coeffs();
     let det = (a * d - b * c).abs();
-    Vec2::new((0.5 * c.hypot(d) / det).min(1.0), (0.5 * a.hypot(b) / det).min(1.0))
+    Vec2::new(distance * c.hypot(d) / det, distance * a.hypot(b) / det)
 }
 
 /// Is `region` inside image `im`'s frame (within `slack` pixels of the image on each axis)?

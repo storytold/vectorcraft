@@ -650,6 +650,8 @@ fn rows(catalog: &Arc<Catalog>, fields: &DialogFields) -> Vec<Param> {
     ];
     rows.extend(connection_rows(catalog, fields));
     rows.extend(panel_rows(&machine));
+    // The Cutter Panel section hides with its head, so the preview stands after its end.
+    rows.push(Param::section_end("previewRow"));
     rows.push(
         Param::custom("preview", tl!("Preview:"), move |ui, fields, cx| preview_ui(ui, fields, cx, &shown_preview))
             .companions([PREVIEW, ERROR, TRANSCRIPT, PATH, SENDING, SENT, EARLIER, CHANGED, EARLIER_PANEL])

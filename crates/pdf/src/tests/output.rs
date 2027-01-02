@@ -2258,13 +2258,26 @@ fn the_cmyk_document_warning_counts_only_rgb_images_that_are_written() {
         assert_eq!(w, None, "{settings}");
     }
 
-    // A color JPEG without its Huffman tables: its pixels can't be decoded for the conversion,
-    // so its JPEG data is written as it is, in RGB.
-    let mut untabled = jpeg.clone();
-    while let Some((p, len)) = segment(&untabled, 0xC4) {
-        untabled.drain(p..p + len);
-    }
-    let (w, text) = warning(&jpeg_doc(untabled), to_cmyk);
+    // `jpeg` without its segments with marker `m`.
+    let without = |m: u8| {
+        let mut bytes = jpeg.clone();
+        while let Some((p, len)) = segment(&bytes, m) {
+            bytes.drain(p..p + len);
+        }
+        assert!(bytes.len() < jpeg.len(), "the JPEG has no segment {m:#x}");
+        bytes
+    };
+
+    // A color JPEG without its Huffman tables is decoded with the standard ones and converted.
+    let (w, text) = warning(&jpeg_doc(without(0xC4)), to_cmyk.clone());
+    assert!(text.contains("/Subtype/Image") && text.contains("/ColorSpace/DeviceCMYK"), "the JPEG was not converted");
+    let w = w.unwrap();
+    assert!(w.contains("1 RGB image") && w.contains("converted to CMYK"), "{w}");
+    assert!(!w.contains("written in RGB"), "{w}");
+
+    // A color JPEG without its quantization tables, which have no standard values: its pixels can't
+    // be decoded for the conversion, so its JPEG data is written as it is, in RGB.
+    let (w, text) = warning(&jpeg_doc(without(0xDB)), to_cmyk);
     assert!(
         text.contains("/Subtype/Image") && text.contains("/DCTDecode") && !text.contains("/ColorSpace/DeviceCMYK"),
         "the JPEG was not written as it is"
