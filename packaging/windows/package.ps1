@@ -18,8 +18,10 @@
   zip, `regsvr32 vectorcraft_thumbnail_handler.dll` registers it for the current user.
 
   The binaries link the C runtime statically (+crt-static), so neither the MSI nor the portable
-  zip needs the Visual C++ redistributable. Signing is delegated to sign.ps1 (skipped with a
-  warning when no signing secrets are set).
+  zip needs the Visual C++ redistributable. Signing is delegated to the shared script that
+  release.yml and windows-arm64.yml name in CRAFT_SIGN_SCRIPT (craft-common-actions
+  setup-windows-signing); without it, or without signing secrets, the files are left unsigned
+  with a warning.
 
   -BuildStage builds or packages a part of it (see packaging/build-stage.sh); the default does all
   of it.
@@ -183,7 +185,11 @@ try {
   Invoke-Native 'cargo xtask font-folder --packaged' { cargo run -q --locked -p xtask --target $HostTarget -- font-folder --packaged $Fonts @FontPrograms }
 } finally { Pop-Location }
 
-& (Join-Path $PSScriptRoot 'sign.ps1') (Join-Path $Stage 'vectorcraft.exe') (Join-Path $Stage 'vectorcraft-cli.exe') (Join-Path $Stage $HandlerDll)
+function Invoke-Sign {
+  if ($env:CRAFT_SIGN_SCRIPT) { & $env:CRAFT_SIGN_SCRIPT @args }
+  else { Write-Warning "CRAFT_SIGN_SCRIPT is not set; left unsigned: $($args -join ', ')" }
+}
+Invoke-Sign (Join-Path $Stage 'vectorcraft.exe') (Join-Path $Stage 'vectorcraft-cli.exe') (Join-Path $Stage $HandlerDll)
 
 # Documentation and dependency licences shared by the MSI and portable ZIP.
 $Docs = Join-Path $Stage 'docs'
@@ -250,7 +256,7 @@ Invoke-Native 'wix build' {
 & (Join-Path $PSScriptRoot 'check-install-policy.ps1') -MsiPath $Msi
 # wix writes its debug symbols (.wixpdb) next to the MSI; keep them out of the release assets.
 Remove-Item -Force -ErrorAction SilentlyContinue ([IO.Path]::ChangeExtension($Msi, '.wixpdb'))
-& (Join-Path $PSScriptRoot 'sign.ps1') $Msi
+Invoke-Sign $Msi
 
 # ---- portable zip ------------------------------------------------------------------------------
 $Portable = Join-Path $TargetDir "windows-package\vectorcraft-$Version-windows-$Arch-portable"
