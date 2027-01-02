@@ -4158,9 +4158,132 @@ impl Drop for OnDeepStack {
 /// Runs the work of an export of `doc` on a deep stack when `doc` draws deeper than a small stack is
 /// sized for ([`vectorcraft_doc::depth::draws_past_max_depth`]): the recursion of such a document needs the
 /// room of a thread of its own. Any other document runs where it is asked for, as it always has.
-fn on_deep_stack<T: Send>(doc: &Document, work: impl Fn() -> T + Sync) -> T {
+pub(super) fn on_deep_stack<T: Send>(doc: &Document, work: impl Fn() -> T + Sync) -> T {
     let deep = !ON_DEEP_STACK.get() && vectorcraft_doc::depth::draws_past_max_depth(doc);
     on_deep_stack_if(deep, work)
+}
+
+/// How many symbols and patterns nested in one another the SVG writer has room for on a small stack.
+const SMALL_STACK_ART_LEVELS: usize = 9;
+
+/// [`on_deep_stack`] for work that writes `doc` as SVG. The writer takes more of the stack for each symbol or
+/// pattern it enters than for a group, so a long chain of them gets a thread of its own too, however few
+/// objects deep each one is. The art of the files that `doc` places counts, of those read already
+/// ([`vectorcraft_doc::depth::draws_deep_with_files`]).
+pub(super) fn on_deep_stack_for_svg<T: Send>(doc: &Document, work: impl Fn() -> T + Sync) -> T {
+    let deep = !ON_DEEP_STACK.get() && vectorcraft_doc::depth::draws_deep_with_files(doc, SMALL_STACK_ART_LEVELS);
+    on_deep_stack_if(deep, work)
+}
+
+/// [`on_deep_stack_for_svg`] that reads the files that `doc` places before it decides, so that those nothing has read
+/// yet count too.
+pub(super) fn on_deep_stack_for_svg_with_files<T: Send>(doc: &Document, work: impl Fn() -> T + Sync) -> T {
+    let deep = !ON_DEEP_STACK.get() && {
+        let _reads = doc.nest_placed_reads();
+        // Mounting the files reads them, and the scope keeps what was read.
+        drop(doc.with_placed_art());
+        vectorcraft_doc::depth::draws_deep_with_files(doc, SMALL_STACK_ART_LEVELS)
+    };
+    on_deep_stack_if(deep, work)
+}
+
+/// A document of its own that places a file in `dir` of a green square in `levels` symbols nested in one another
+/// ([`placing_unread`]), so in one `dir` each number of `levels` is for one document only.
+#[cfg(test)]
+pub(super) fn placing_unread_symbols(dir: &std::path::Path, levels: usize, stored: bool) -> Document {
+    let (mut file, art) = nested_symbols(levels);
+    let layer = file.layers[0].id;
+    file.insert(Some(layer), 0, art).unwrap();
+    placing_unread(dir, &format!("symbols-{levels}"), &file, stored)
+}
+
+/// A document of its own that places `file`, saved in `dir` under `name`. The document holds the file when `stored` is
+/// set, else a preview of it. Nothing has read the file yet. Make a session before it is read: the first one sets how
+/// placed files are read.
+#[cfg(test)]
+pub(super) fn placing_unread(dir: &std::path::Path, name: &str, file: &Document, stored: bool) -> Document {
+    use craft_geom::Affine;
+    use vectorcraft_doc::placed_document::key_for;
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PageBox, PlacedDocument, links::hash_bytes};
+
+    let path = dir.join(format!("{name}.vectorcraft"));
+    // Files with the same content share one read. The name of a layer gives each file content of its own.
+    let mut file = file.clone();
+    Arc::make_mut(&mut file.layers[0]).name = Some(path.to_string_lossy().into_owned());
+    let bytes = vectorcraft_format::save_file(&file);
+    std::fs::write(&path, &bytes).unwrap();
+    let hash = hash_bytes(&bytes);
+    let key = key_for(&hash, 1, false, PageBox::Crop);
+    let blob = if stored {
+        ImageBlob::new("application/json", bytes)
+    } else {
+        let mut preview = ImageBlob::png(crate::tests_links::png(1, 1, crate::tests_links::RED));
+        preview.proxy = Some(preview.bytes.clone());
+        preview
+    };
+    let placed = PlacedDocument {
+        key: key.clone(),
+        link: LinkInfo { page: Some(1), hash: Some(hash), ..LinkInfo::new(path.to_string_lossy()) },
+        bounding: false,
+        page_box: PageBox::Crop,
+        width: 100.0,
+        height: 100.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let mut doc = Document::new(100.0, 100.0);
+    doc.images.insert(key, blob);
+    let placed = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, placed).unwrap();
+    assert!(!vectorcraft_doc::depth::draws_deep_with_files(&doc, 1), "the file {name} is read already");
+    doc
+}
+
+/// A document of its own that places a file, read under `key`, of a green square in `levels` symbols nested in
+/// one another. `key` is for one document only.
+#[cfg(test)]
+pub(super) fn placing_nested_symbols(key: &str, levels: usize) -> Document {
+    use craft_geom::{Affine, Rect};
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument};
+
+    let (file, art) = nested_symbols(levels);
+    let p = PlacedDocument {
+        link: LinkInfo::new("symbols.vectorcraft"),
+        key: key.into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 100.0,
+        height: 100.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+    vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 100.0, 100.0)));
+    let mut doc = Document::new(100.0, 100.0);
+    doc.images.insert(p.key.clone(), blob);
+    let placed = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, placed).unwrap();
+    doc
+}
+
+/// A document with a green square in `levels` symbols nested in one another, and the instance of the outermost
+/// one, which the layers do not hold.
+#[cfg(test)]
+fn nested_symbols(levels: usize) -> (Document, Node) {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Symbol};
+
+    let mut doc = Document::new(100.0, 100.0);
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0));
+    let mut art = Node::path(doc.alloc_id(), square, Appearance::basic(Paint::solid(Color::rgb8(0, 255, 0)), Paint::None, 0.0));
+    for level in 0..levels {
+        let symbol = format!("s{level}");
+        doc.symbols.push(Symbol { dynamic: false, name: symbol.clone(), art: Arc::new(art) });
+        art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::IDENTITY });
+    }
+    (doc, art)
 }
 
 /// [`on_deep_stack`] for work that is deep when `deep` is set, and that does not run on a deep stack already.
@@ -4572,6 +4695,52 @@ mod tests {
         let deep = nested_document(vectorcraft_doc::depth::MAX_DEPTH);
         let here = std::thread::current().id();
         assert_ne!(super::on_deep_stack(&deep, || std::thread::current().id()), here);
+    }
+
+    /// A document with more than nine symbols in one another is written as SVG on a thread of its own, also
+    /// when it draws no deeper than a small stack is sized for.
+    #[test]
+    fn an_svg_of_many_nested_symbols_is_written_on_a_thread_of_its_own() {
+        use vectorcraft_doc::{Appearance, Document, Node, NodeKind, Symbol};
+
+        for (levels, moves) in [(9, false), (10, true)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut art = Node::path(doc.alloc_id(), Default::default(), Appearance::default());
+            for level in 0..levels {
+                let symbol = format!("s{level}");
+                doc.symbols.push(Symbol { dynamic: false, name: symbol.clone(), art: std::sync::Arc::new(art) });
+                art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::IDENTITY });
+            }
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, art).unwrap();
+            assert!(!vectorcraft_doc::depth::draws_past_max_depth(&doc), "{levels} levels");
+            let here = std::thread::current().id();
+            assert_eq!(super::on_deep_stack_for_svg(&doc, || std::thread::current().id()) != here, moves, "{levels} levels");
+        }
+    }
+
+    /// So is one of a document without symbols that places a file with many. The file counts as one level.
+    #[test]
+    fn an_svg_of_nested_symbols_in_a_placed_file_is_written_on_a_thread_of_its_own() {
+        for (levels, moves) in [(8, false), (9, true)] {
+            let doc = super::placing_nested_symbols(&format!("deep-stack-symbols-{levels}"), levels);
+            let here = std::thread::current().id();
+            assert_eq!(super::on_deep_stack_for_svg(&doc, || std::thread::current().id()) != here, moves, "{levels} levels");
+        }
+    }
+
+    /// Files that nothing has read yet count too, also one that a placed file places. Each file is one level.
+    #[test]
+    fn nested_symbols_count_through_two_files_that_nothing_has_read() {
+        let dir = vectorcraft_testkit::TempDir::new("deep-stack-two-files");
+        // The first session sets how placed files are read.
+        let _session = crate::Session::new();
+        for (levels, moves) in [(7, false), (8, true)] {
+            let inner = super::placing_unread_symbols(&dir, levels, true);
+            let doc = super::placing_unread(&dir, &format!("places-{levels}"), &inner, true);
+            let here = std::thread::current().id();
+            assert_eq!(super::on_deep_stack_for_svg_with_files(&doc, || std::thread::current().id()) != here, moves, "{levels} levels");
+        }
     }
 
     /// Blends between spot colors stay live in a separation that is made on a deep stack, as they do on the

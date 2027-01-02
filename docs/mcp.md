@@ -10189,6 +10189,12 @@ a plain group with masks, so that its elements blend with the art below it, when
 - the masks stay within the limits above on elements, shapes and nesting, and none has to go around several elements of
   which one blends.
 
+A knockout group without its mark is written this way too inside the filter of a raster effect, such as a drop shadow,
+inside an opacity mask, or when it is a clipping group. When the file is opened, its elements then blend with the group's
+shadow, also with Isolate Blending on, or with the art below the masked or clipping group when Isolate Blending is off.
+A clipping group whose clipping path has a visible fill has no such mark. SVG viewers isolate all of these groups. The
+export reports the blend modes that a group with Isolate Blending off loses there.
+
 An object with an opacity mask has its blend mode written on the mask's group. When that is Normal and the object isn't
 isolated, the group gets the blend mode of the only fill or stroke that a path or compound path paints, if neither the
 object nor that fill or stroke has a visible effect. For a group, it gets the one of the only member that the group paints, or the one found
@@ -17890,6 +17896,13 @@ For SVG saves, Show Code and Show in Browser use the output units resolved by th
 
 SVG and SVGZ export preserve the sides of an uneven width profile when a symbol instance is mirrored.
 An instance whose stroke needs this correction is written as its own art so SVG viewers draw it as on the canvas.
+So is a scaled, turned or mirrored instance whose symbol holds a placed document, so that the document's effects and
+stroke weights have the size that they have on the canvas.
+SVG and SVGZ export write symbols nested up to 49 deep in one another, with a warning when deeper ones are left out. The
+limit is 9 in the web app, which opens less deeply nested files. It is also 9 where the file could otherwise not be
+opened again, because the filters, masks and groups in the symbols nest it too deep, the symbols add up to too many
+objects, or reading the patterns, masks and filters of every copy takes too much work. When 9 levels are also too many
+for that, the export keeps the deeper symbols and warns that VectorCraft can't open the file.
 
 After an SVG or SVGZ file opens with a warning about something the document left out or changed (an image, a color, a
 linked file that wasn't found, a script, a filter, editing or variable data…), a save or export to its own path needs

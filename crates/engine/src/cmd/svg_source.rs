@@ -70,8 +70,10 @@ fn encode(st: &crate::DocState, cmd: &str) -> Result<Projection> {
     checked_projection(&st.doc, cmd)
 }
 
+/// The SVG Source of `doc`. A deeply nested document gets the room that its recursion needs
+/// ([`super::rasterfx::on_deep_stack_for_svg_with_files`]).
 fn checked_projection(doc: &Document, cmd: &str) -> Result<Projection> {
-    project_within(doc, MAX_BYTES).map_err(|_| bad(cmd, "SVG Source is limited to 1 MiB"))
+    super::rasterfx::on_deep_stack_for_svg_with_files(doc, || project_within(doc, MAX_BYTES)).map_err(|_| bad(cmd, "SVG Source is limited to 1 MiB"))
 }
 
 fn query(s: &mut Session, _: &Value) -> Result<Value> {
@@ -2321,6 +2323,58 @@ mod tests {
         assert!(reopened.doc().unwrap().doc.svg_source_id(retained, "C").is_none(), "retained IDs for removed nodes are omitted when saving");
         let projected = reopened.execute(QUERY, &json!({})).unwrap();
         assert!(marked_element(projected["source"].as_str().unwrap(), new_path).contains("id=\"C-2\""));
+    }
+
+    /// Symbols nested 49 deep, as many as the SVG writer puts in one another, are in the SVG Source that a
+    /// thread with a 640 KB stack asks for, and so are 30 that draw no deeper than one is sized for.
+    #[test]
+    fn deeply_nested_symbols_are_in_the_source_on_a_small_stack() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Symbol};
+        for (levels, grouped) in [(49, true), (30, false)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0));
+            let mut art = Node::path(doc.alloc_id(), square, Appearance::basic(Paint::solid(Color::rgb8(0, 255, 0)), Paint::None, 0.0));
+            for level in 0..levels {
+                let symbol = format!("s{level}");
+                if grouped {
+                    art = Node::group(doc.alloc_id(), vec![Arc::new(art)]);
+                }
+                doc.symbols.push(Symbol { dynamic: false, name: symbol.clone(), art: Arc::new(art) });
+                art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::IDENTITY });
+            }
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), usize::MAX, art).unwrap();
+            assert_eq!(vectorcraft_doc::depth::draws_past_max_depth(&doc), grouped, "{levels} levels");
+            let source = move || checked_projection(&doc, QUERY).map(|projection| projection.source).map_err(|e| e.to_string());
+            let source = std::thread::Builder::new().stack_size(640 << 10).spawn(source).unwrap().join().unwrap().unwrap();
+            assert!(source.contains("#00ff00"), "the art of the innermost of {levels} symbols is written: {source}");
+        }
+    }
+
+    /// So are 30 symbols nested in one another in a placed file.
+    #[test]
+    fn nested_symbols_of_a_placed_file_are_in_the_source_on_a_small_stack() {
+        let doc = super::super::rasterfx::placing_nested_symbols("svg-source-symbols-30", 30);
+        let source = move || checked_projection(&doc, QUERY).map(|projection| projection.source).map_err(|e| e.to_string());
+        let source = std::thread::Builder::new().stack_size(640 << 10).spawn(source).unwrap().join().unwrap().unwrap();
+        assert!(source.contains("#00ff00"), "the art of the innermost symbol is written: {source}");
+    }
+
+    /// They count too when the source is the first to read the placed file, linked or held by the document.
+    #[test]
+    fn nested_symbols_of_a_placed_file_that_nothing_has_read_get_a_deep_stack() {
+        let dir = vectorcraft_testkit::TempDir::new("svg-source-placed-symbols");
+        // The first session sets how placed files are read.
+        let _session = Session::new();
+        for (levels, stored, moves) in [(8, false, false), (9, false, true), (10, true, true)] {
+            let doc = super::super::rasterfx::placing_unread_symbols(&dir, levels, stored);
+            let here = std::thread::current().id();
+            let there = super::super::rasterfx::on_deep_stack_for_svg_with_files(&doc, || std::thread::current().id());
+            assert_eq!(there != here, moves, "{levels} levels");
+            let source = checked_projection(&doc, QUERY).map(|projection| projection.source).map_err(|e| e.to_string()).unwrap();
+            assert!(source.contains("#00ff00"), "{levels} levels: {source}");
+        }
     }
 
     #[test]
