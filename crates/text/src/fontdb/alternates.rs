@@ -25,7 +25,7 @@ pub struct GlyphAlternate {
 /// (PostScript Language Reference, 3rd edition, appendix E.12 "Symbol Encoding Vector"). The degree and
 /// plus-minus signs have the same code in both encodings.
 /// <https://github.com/adobe-type-tools/agl-aglfn/blob/master/glyphlist.txt>
-const SYMBOL_SIGNS: [(char, char, u32); 12] = [
+const SYMBOL_SIGNS: &[(char, char, u32)] = &[
     ('¬', '¬', 0xD8),
     ('®', '®', 0xD2),
     ('©', '©', 0xD3),
