@@ -187,11 +187,39 @@ impl RecoveryStore for HeldStore {
     }
 }
 
-/// A recovery copy that does not end holds neither the second close of a window without graphics nor Quit Without
-/// Waiting, which asks about the document that has no copy.
+/// The end of the session keeps copies of unsaved changes and closes without the question, also when that is open. A
+/// request that the app closes keeps them too, and the close after it asks. Without unsaved changes there are no copies.
+#[test]
+fn the_end_of_the_session_keeps_copies_of_unsaved_changes() {
+    for (edited, asked, closes) in
+        [(true, false, true), (true, true, true), (true, false, false), (true, true, false), (false, false, true), (false, false, false)]
+    {
+        let case = format!("edited: {edited}, asked: {asked}, closes: {closes}");
+        let mut app = app(Gate::default()).0;
+        let store = recovery(&mut app);
+        app.now_override = Some(0.0);
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        if edited {
+            rect(&mut app);
+        }
+        frame(&mut app);
+        if asked {
+            assert!(matches!(app.close_decision(), CloseDecision::Hold), "{case}");
+        }
+        assert_eq!(copies(&store), 0, "{case}: before");
+        app.session_ends(closes);
+        assert_eq!((copies(&store), app.quits()), (usize::from(edited), closes), "{case}");
+        let goes = matches!(app.close_decision(), CloseDecision::Close);
+        assert_eq!((goes, asks_to_save(&app)), (closes || !edited, asked || edited && !closes), "{case}: the close after it");
+        assert_eq!(copies(&store), usize::from(edited), "{case}: after the close");
+    }
+}
+
+/// A recovery copy that does not end holds neither the second close of a window without graphics, nor the end of the
+/// session, nor Quit Without Waiting, which asks about the document that has no copy.
 #[test]
 fn a_stuck_recovery_copy_does_not_hold_the_app() {
-    for quit in [false, true] {
+    for (quit, session) in [(false, false), (false, true), (true, false)] {
         let gate = Gate::default();
         let mut app = app(Gate::default()).0;
         let (entered, stores) = std::sync::mpsc::sync_channel(1);
@@ -212,11 +240,15 @@ fn a_stuck_recovery_copy_does_not_hold_the_app() {
             press(&mut app, PromptChoice::Alternate);
             assert!(asks_to_save(&app) && !app.quits());
         } else {
-            app.close_without_questions();
-            app.close_without_questions();
+            if session {
+                app.session_ends(true);
+            } else {
+                app.close_without_questions();
+                app.close_without_questions();
+            }
             assert!(matches!(app.close_decision(), CloseDecision::Close));
         }
-        assert!(!store.listed.load(std::sync::atomic::Ordering::SeqCst), "quit: {quit}");
+        assert!(!store.listed.load(std::sync::atomic::Ordering::SeqCst), "quit: {quit}, the end of the session: {session}");
         gate.open();
     }
 }

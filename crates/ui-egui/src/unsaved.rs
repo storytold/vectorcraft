@@ -590,6 +590,18 @@ fn quit_unseen(app: &mut VectorcraftApp) {
     app.status("quit");
 }
 
+/// See [`VectorcraftApp::session_ends`]. An app that is only asked to close goes on with its copies, as with periodic
+/// ones, until the window is closed.
+pub(crate) fn session_ends(app: &mut VectorcraftApp, closes: bool) {
+    if closes {
+        #[cfg(not(target_arch = "wasm32"))]
+        app.leave_pending_update();
+        quit_unseen(app);
+    } else if any_dirty(app) {
+        copy_changes(app);
+    }
+}
+
 /// Writes recovery copies of the changes made since the last ones, before the app closes without a
 /// question about them. A copy still being written in the background may never end: they wait for it
 /// for [`copy_wait`] at most.

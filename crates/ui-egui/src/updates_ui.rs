@@ -103,6 +103,17 @@ impl VectorcraftApp {
         let Some(updater) = self.updates_rt.updater.as_mut() else { return };
         updater.start_pending_update();
     }
+
+    /// The session ends: an update that is ready is not installed when the app closes, since the system
+    /// would stop its install helper halfway.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn leave_pending_update(&mut self) {
+        self.updates_rt.allowed = false;
+        if let Some(updater) = self.updates_rt.updater.take() {
+            // Dropping it starts the helper.
+            std::mem::forget(updater);
+        }
+    }
 }
 
 /// The result dialog of a check; its status comes from [`pump`].
@@ -674,6 +685,21 @@ mod tests {
         app.start_pending_update();
         assert!(app.updates_rt.updater.is_none(), "a pass or the exit hook built an updater");
         assert!(app.updates_rt.updater().is_some(), "a use builds the updater");
+    }
+
+    /// At the end of the session the app lets its updater go and builds no other, so closing starts no install helper. An
+    /// app that is only asked to close keeps it.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn the_end_of_the_session_leaves_an_update_for_the_next_start() {
+        let mut app = VectorcraftApp::new(Session::new(), crate::Services::default());
+        app.updates_rt = Runtime::for_identity(crate::os_window::LaunchIdentity::Stable);
+        app.updates_rt.updater = Some(isolated_updater("1.0.0", "session-end"));
+        app.session_ends(false);
+        assert!(app.updates_rt.updater.is_some(), "the app goes on");
+        app.session_ends(true);
+        assert!(app.updates_rt.updater.is_none(), "closing drops an updater");
+        assert!(app.updates_rt.updater().is_none(), "closing builds an updater");
     }
 
     /// A nightly keeps no updater: its check points at ArtCraft Launcher, and no frame or exit
