@@ -2,8 +2,8 @@
 
 use super::flow::Span;
 use super::{
-    File, after_let, blank, bound_at, cfg_expr_value, cfg_spans_of, is_ident, is_test_file, let_binding, let_pattern_end, loop_open, matching, norm,
-    norm_words, pattern_names, skip_ws, statement_end, words,
+    File, after_let, blank, bound_at, cfg_expr_value, cfg_spans_of, integer_literal, is_ident, is_test_file, let_binding, let_pattern_end, loop_open,
+    matching, norm, norm_words, pattern_names, skip_ws, statement_end, words,
 };
 
 /// A `for`, `while` or `loop`.
@@ -64,9 +64,7 @@ impl Loop {
 
     /// The label in front of the loop: `rows` of `'rows: for row in rows {`.
     pub(super) fn label<'a>(&self, m: &'a [u8]) -> Option<&'a [u8]> {
-        let before = m[..self.start].trim_ascii_end().strip_suffix(b":")?.trim_ascii_end();
-        let from = before.len() - before.iter().rev().take_while(|&&c| is_ident(c)).count();
-        before[..from].ends_with(b"'").then(|| &before[from..])
+        label_before(m, self.start)
     }
 
     /// Just past the `in` of a `for`.
@@ -74,16 +72,46 @@ impl Loop {
         self.counted.then(|| list_start(m, self.start + "for".len())).flatten()
     }
 
+    /// What a `for` goes over, without the `&` and the `&mut` before it, the methods of [`SAME_LENGTH`] and the
+    /// parentheses around it.
+    fn list(&self, m: &[u8]) -> Option<String> {
+        let written = norm_words(&m[self.over(m)?..self.open]);
+        let mut over = written.as_str();
+        loop {
+            let list = over.trim_start_matches('&');
+            // `&mut [a]`, but not `&mutants`.
+            let borrowed = list.strip_prefix("mut").filter(|rest| !rest.bytes().next().is_some_and(is_ident));
+            let list = borrowed.map_or(list, str::trim_start);
+            let list = SAME_LENGTH.iter().find_map(|method| list.strip_suffix(method)).unwrap_or(list);
+            let is_grouped = list.starts_with('(') && matching(list.as_bytes(), 0) == Some(list.len() - 1);
+            let list = if is_grouped { &list[1..list.len() - 1] } else { list };
+            if list.len() == over.len() {
+                return Some(list.to_owned());
+            }
+            over = list;
+        }
+    }
+
+    /// Whether the code shows that the loop has a pass: a `loop`, or a `for` over an array written out with at least
+    /// one item.
+    pub(super) fn has_pass(&self, m: &[u8]) -> bool {
+        let Some(list) = self.list(m) else { return is_word(m, self.start, b"loop") };
+        if !list.starts_with('[') || matching(list.as_bytes(), 0) != Some(list.len() - 1) {
+            return false;
+        }
+        let items = list[1..list.len() - 1].trim();
+        // `[item; 3]` has the number of its items after the `;`.
+        match items.get(statement_end(items.as_bytes(), 0) + 1..) {
+            Some(count) => integer_literal(count.trim()).is_some_and(|count| count > 0),
+            None => !items.is_empty(),
+        }
+    }
+
     /// Whether the code says how often the loop runs: a `for` over an array or a range written out,
     /// or over a constant.
     pub(super) fn is_fixed(&self, m: &[u8]) -> bool {
-        let Some(over) = self.over(m) else { return false };
-        let over = norm_words(&m[over..self.open]);
-        let mut over = over.trim_start_matches('&');
-        while let Some(list) = SAME_LENGTH.iter().find_map(|method| over.strip_suffix(method)) {
-            over = list;
-        }
-        let over = over.strip_prefix('(').and_then(|o| o.strip_suffix(')')).unwrap_or(over);
+        let Some(over) = self.list(m) else { return false };
+        let over = over.as_str();
         // `[a, b]`, but not `[a].into_iter().chain(items)`.
         if over.starts_with('[') {
             return matching(over.as_bytes(), 0) == Some(over.len() - 1);
@@ -210,6 +238,19 @@ pub(super) fn goes_on(m: &[u8], end: usize, of: &Loop, all: &[Loop]) -> bool {
     left.is_none_or(|left| left.start > of.start)
 }
 
+/// The label in front of the loop or the block that starts at `at`: `rows` of `'rows: {`.
+pub(super) fn label_before(m: &[u8], at: usize) -> Option<&[u8]> {
+    let before = m[..at].trim_ascii_end().strip_suffix(b":")?.trim_ascii_end();
+    let from = before.len() - before.iter().rev().take_while(|&&c| is_ident(c)).count();
+    before[..from].ends_with(b"'").then(|| &before[from..])
+}
+
+/// The braces of the blocks in `m` that have a label, as `'setup: { … }`.
+pub(super) fn labeled_blocks(m: &[u8]) -> Vec<Span> {
+    let opens = (0..m.len()).filter(|&at| m[at] == b'{' && label_before(m, at).is_some());
+    opens.filter_map(|open| Some((open, matching(m, open)?))).collect()
+}
+
 /// The label at `at`: `rows` of `'rows`.
 pub(super) fn label(m: &[u8], at: usize) -> Option<&[u8]> {
     let name = m.get(at..)?.strip_prefix(b"'")?;
@@ -262,6 +303,7 @@ mod tests {
         for src in [
             "for x in [1, 2] {}",
             "for x in &[1, 2] {}",
+            "for x in &mut [1, 2] {}",
             "for i in 0..64 {}",
             "for i in 1..=MAX {}",
             "for k in Kind::ALL {}",
@@ -284,6 +326,34 @@ mod tests {
         ] {
             let (one, m) = only(src);
             assert!(!one.is_fixed(m), "{src}");
+        }
+    }
+
+    #[test]
+    fn a_loop_over_an_array_with_an_item_has_a_pass() {
+        for (src, has_pass) in [
+            ("for x in [a] {}", true),
+            ("for x in &[a, b] {}", true),
+            ("for x in &mut [a] {}", true),
+            ("for x in (&mut [a, b]).iter_mut() {}", true),
+            ("for x in &mut [] {}", false),
+            ("for x in &mut items {}", false),
+            ("for (i, x) in [a, b].iter().enumerate() {}", true),
+            ("for x in [a; 3] {}", true),
+            ("for x in [[0; 0]; 2usize] {}", true),
+            ("for x in [[0; 0], [0; 0]] {}", true),
+            ("loop {}", true),
+            ("for x in [] {}", false),
+            ("for x in [a; 0] {}", false),
+            ("for x in [a; 0_usize] {}", false),
+            // The number of items is not known here.
+            ("for x in [a; COUNT] {}", false),
+            ("for x in [a, b].iter().filter(is_new) {}", false),
+            ("for x in items {}", false),
+            ("while more() {}", false),
+        ] {
+            let (one, m) = only(src);
+            assert_eq!(one.has_pass(m), has_pass, "{src}");
         }
     }
 

@@ -591,8 +591,15 @@ impl Scope {
                 Some([scope_at(m, at), vec![name]].concat())
             })
             .collect();
+        Scope::of_items(file, statics, |_| true)
+    }
+
+    /// Resolve the supplied scoped items through the modules and imports active in one build.
+    pub(super) fn of_items(file: &File, statics: BTreeSet<Vec<String>>, active: impl Fn(usize) -> bool) -> Scope {
+        let m = &file.m;
         let files = words(m, b"mod", 0, m.len())
             .into_iter()
+            .filter(|&at| active(at))
             .filter_map(|at| {
                 let from = skip_ws(m, at + "mod".len());
                 let to = from + m[from..].iter().take_while(|&&c| is_ident(c)).count();
@@ -601,7 +608,7 @@ impl Scope {
             })
             .collect();
         let mut imports = vec![];
-        for at in words(m, b"use", 0, m.len()) {
+        for at in words(m, b"use", 0, m.len()).into_iter().filter(|&at| active(at)) {
             let from = at + "use".len();
             // `impl Trait + use<'a>` captures a lifetime.
             if m.get(skip_ws(m, from)) == Some(&b'<') {

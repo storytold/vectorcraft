@@ -27,6 +27,7 @@ use vectorcraft_doc::{
 use super::{ClipLimit, item_effects, makes_copies};
 use crate::reshape::{geometry_copies, geometry_makes_copies};
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// Whether a limit has left art with live effects in it since [`noting_left`] started.
     static LEFT: Cell<bool> = const { Cell::new(false) };

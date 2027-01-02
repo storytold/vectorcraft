@@ -30,6 +30,7 @@ pub(crate) const PACKED: u64 = 4 << 20;
 /// The bytes a buffer may grow by between two looks at the free memory.
 const STEP: u64 = 4 << 20;
 
+// Not carried: an import runs on one thread from start to end.
 thread_local! {
     /// The drawing that this thread imports; `None` while it imports none.
     static CURRENT: Cell<Option<Drawing>> = const { Cell::new(None) };

@@ -109,9 +109,12 @@
 //!   of the library's order gives it a brush of another type ([`default_brush`]);
 //! * `path-text`: an assertion in test code that compares the text of a path (`.display()`,
 //!   `.to_string_lossy()`, `.to_str()`) with a literal of several names, or the text of a path one
-//!   `join` built from several names (`dir.join("a/b.png")`): Windows writes `\` between names. In
-//!   the code that reads and writes files ([`os_paths`] lists it), also `==` or `!=` on the text
-//!   of a path, unless the other side is a literal;
+//!   `join` built from several names (`dir.join("a/b.png")`) or from a value that can hold several
+//!   (`dir.join(reply["path"].as_str().unwrap())`): Windows writes `\` between names. It follows the
+//!   text through locals, loops, the closures of an iterator chain, and lists and maps that are compared.
+//!   An `assert_eq!` or `assert_ne!` that gives only one side to `vectorcraft_testkit::portable_path` is
+//!   reported too. In the code that reads and writes files ([`os_paths`] lists it), also `==` or `!=`
+//!   on the text of a path, unless the other side is a literal;
 //! * `path-format`: `format!` that writes a separator after the text of a path
 //!   (`format!("{}/a.png", dir.display())`), in test code and in that file code;
 //! * `verbatim-path`: the text of a path straight from `canonicalize`, in test code and in that
@@ -374,6 +377,9 @@
 //! `ignored-type` also reads code that ships: a command param of another type that counts as left out,
 //! so the command runs with its default and gives no error ([`ignored_type`]).
 //!
+//! `inherited-access` reads the tests that run on Windows too: one that compares the whole access list of a
+//! file, which can hold entries of the folder that the file is in ([`inherited_access`]).
+//!
 //! `hex-alpha` also reads code that ships: a hex color from a param or a dialog field that loses its alpha part
 //! without an error ([`hex_alpha`]).
 //!
@@ -472,6 +478,9 @@
 //! directly with a list, whichever lines a change has ([`direct_files`]). It does the same with the engine
 //! functions that write a file without looking at the open drawings ([`drawing_write`]).
 //!
+//! Every run also looks for state of one thread that an export on the thread with the larger stack does not
+//! get, in the crates that an export runs through ([`carried_state`]).
+//!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit` or `crates/testkit-core`), an item under `#[cfg(test)]` or
 //! `#[cfg(all(test, …))]`, or a test function.
@@ -509,6 +518,7 @@ mod brush_reach;
 mod build_folder;
 mod builtin_workspace;
 mod cache_key;
+mod carried_state;
 pub mod catalog_rows;
 mod clamped_param;
 mod cleared_cache;
@@ -565,6 +575,7 @@ pub mod icons;
 mod idle_frame;
 mod ignored_type;
 mod inexact_turn;
+mod inherited_access;
 mod inverted_rect;
 mod joined_values;
 mod joined_warning;
@@ -740,6 +751,7 @@ pub enum Rule {
     ExactRounding,
     UnseenMove,
     CacheKey,
+    InheritedAccess,
     UnlistedParam,
     UnreadParams,
     UnknownCommand,
@@ -897,6 +909,7 @@ impl Rule {
         Rule::ExactRounding,
         Rule::UnseenMove,
         Rule::CacheKey,
+        Rule::InheritedAccess,
         Rule::UnlistedParam,
         Rule::UnreadParams,
         Rule::UnknownCommand,
@@ -1054,6 +1067,7 @@ impl Rule {
             Rule::ExactRounding => "exact-rounding",
             Rule::UnseenMove => "unseen-move",
             Rule::CacheKey => "cache-key",
+            Rule::InheritedAccess => "inherited-access",
             Rule::UnlistedParam => "unlisted-param",
             Rule::UnreadParams => "unread-params",
             Rule::UnknownCommand => "unknown-command",
@@ -1202,7 +1216,9 @@ impl Rule {
             Rule::UnreadStroke => {
                 "start the closure with `stroke.brush.as_ref()?;`, which gives no art for a stroke without a brush, and give the stroke of the test a brush"
             }
-            Rule::PathText => "compare `Path`s, or join each name separately (dir.join(\"a\").join(\"b.png\")): Windows writes `\\` between names",
+            Rule::PathText => {
+                "compare `Path`s, give both sides to `vectorcraft_testkit::portable_path`, or join each name separately (dir.join(\"a\").join(\"b.png\")): Windows writes `\\` between names"
+            }
             Rule::PathFormat => "build the path with `Path::join`, one name at a time",
             Rule::VerbatimPath => {
                 "take the Windows `\\\\?\\` prefix off with `vectorcraft_engine::cmd::findfiles::plain` (or get the path from `real_path` there)"
@@ -1255,6 +1271,9 @@ impl Rule {
             }
             Rule::CacheKey => {
                 "give each test a key of its own: the cache of placed files is the whole process's, and `cargo test` runs the tests of a crate in one"
+            }
+            Rule::InheritedAccess => {
+                "protect the file first (`icacls <file> /inheritance:r /grant:r \"<user>:(F)\"`, or `D:P` in SDDL), or compare only the entries that the test sets: the other entries come from the folder and differ between computers"
             }
             Rule::UnlistedParam => {
                 "use the command that takes the parameter, or the name the params text gives it; when the command reads the parameter, add it to the text"
@@ -1689,7 +1708,8 @@ fn route_gate_changed(
 /// An `unnamed-area` hit also counts if the area lost its `widget_info`.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts, and an `untargeted-field`
 /// hit if the field lost its target.
-/// An `unmade-folder` hit also counts if the test lost the line that made the folder.
+/// An `unmade-folder` hit also counts if the test lost the line that made the folder, and an
+/// `inherited-access` hit if it lost the line that protected the file.
 /// `joined-values`, `default-extras`, `letter-paper`, `brush-reach` and `bare-decoder` read the code that ships as well.
 /// A `short-limit` hit also counts if the local or the constant that it reads got a shorter time, or if
 /// the test starts to need the outcome.
@@ -1747,6 +1767,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::ShortLimit
             | Rule::UnlistedParam
             | Rule::MissingParam
+            | Rule::InheritedAccess
     )
 }
 
@@ -1862,6 +1883,7 @@ fn tree_problems(root: &Path, repo: &[String], files: &[String]) -> Vec<String> 
         whole_file::check(root, repo),
         direct_files::check(root, repo),
         drawing_write::check(root, repo),
+        carried_state::check(root, repo),
         shared_method::check(root, files),
     ];
     checks.into_iter().filter_map(Result::err).collect()
@@ -4493,6 +4515,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(exact_rounding::hits(&file));
     hits.extend(unseen_move::hits(&file));
     hits.extend(cache_key::hits(&file));
+    hits.extend(inherited_access::hits(&file, inherited_cfgs));
     hits.extend(command_params::hits(&file, &ctx.params));
     hits.extend(unread_params::hits(&file));
     hits.extend(session_fonts::hits(&file));

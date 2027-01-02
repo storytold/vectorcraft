@@ -44,6 +44,7 @@ fn stored_entries(doc: &Document) -> u64 {
     type Kept = RefCell<Vec<(Weak<Map<String, Value>>, u64)>>;
     /// How many versions are remembered. The oldest goes first.
     const VERSIONS: usize = 8;
+    // Not carried: a cache, which costs only time where it is empty.
     thread_local! {
         static KEPT: Kept = const { RefCell::new(Vec::new()) };
     }

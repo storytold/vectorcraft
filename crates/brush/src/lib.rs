@@ -1918,6 +1918,7 @@ fn stored_brush(doc: &Document, name: &str) -> Option<Brush> {
     Some(Brush { name: name.to_owned(), ..brush })
 }
 
+// Not carried: only tests read it.
 thread_local! {
     static LIBRARY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

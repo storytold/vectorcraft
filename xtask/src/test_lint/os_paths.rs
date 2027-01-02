@@ -2,15 +2,20 @@
 //! between names, and `std::fs::canonicalize` there returns paths that start with `\\?\`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use super::flow::{Callable, callables, closure_around, runs, value_runs};
+use super::loops::loops;
+use super::shared_process::{Scope, scope_at, type_head};
+use super::short_limit::arms;
 use super::{
-    BindingFlow, File, Hit, Rule, Target, WINDOWS_TARGET, after_let, angle_end, assignment_reaches, async_move_copy_end, blank, block_close,
-    block_tail, cfg_spans_of, cfg_value_in_build, cfgs_at, closure_body_end, closure_body_start, closure_call_sites, closure_params_end,
-    conditional_body, contains, enclosing_open, exits_before, expression_call, find, guard_arg_count, ident_char, in_regions, inner_binding,
-    is_assert_macro, is_assignment, is_ident, is_test_file, item_at, let_binding_for, macro_calls, matching, move_closure_copy_end, name_at,
-    norm_words, parenthesized_closure_binding_head, pattern_names, runs_with_assertion_within, skip_turbofish, skip_ws, split_args,
-    strip_closure_keywords, tuple_elements, unescape, value_bindings_for, words,
+    BindingFlow, File, Hit, Rule, Target, WINDOWS_TARGET, after_let, angle_end, annotation_start, assignment_reaches, async_move_copy_end, blank,
+    block_close, block_tail, calls_at, cfg_spans_of, cfg_value_in_build, cfgs_at, closure_body_end, closure_body_start, closure_call_sites,
+    closure_params_end, conditional_body, contains, enclosing_open, exits_before, expression_call, find, guard_arg_count, ident_char, in_regions,
+    inner_binding, is_assert_macro, is_assignment, is_ident, is_test_file, item_at, let_binding_for, let_pattern_end, macro_calls, matching,
+    move_closure_copy_end, name_at, norm, norm_words, parenthesized_closure_binding_head, pattern_names, runs_with_assertion_within, skip_turbofish,
+    skip_ws, split_args, statement_end, statement_start, strip_closure_keywords, tuple_elements, unescape, value_bindings_for, words,
 };
 
 /// The engine's and the app's code that reads, writes and grants access to files. The
@@ -76,18 +81,68 @@ const KEPT: &[&[u8]] = &[
     b"with_file_name",
 ];
 
+/// Methods whose result holds the items of the list they are called on.
+const LISTED: &[&[u8]] = &[
+    b"as_slice",
+    b"collect",
+    b"copied",
+    b"filter",
+    b"inspect",
+    b"into_iter",
+    b"into_keys",
+    b"iter",
+    b"keys",
+    b"peekable",
+    b"rev",
+    b"skip",
+    b"take",
+    b"to_vec",
+];
+
+/// Methods that give one item of the list they are called on.
+const ONE_ITEM: &[&[u8]] = &[b"first", b"last", b"next"];
+
+/// Methods whose result has the same items in the same places.
+const SAME_ITEMS: &[&[u8]] = &[b"as_ref", b"as_slice", b"borrow", b"clone", b"to_owned", b"to_vec"];
+
+/// Other methods that leave a list as it is.
+const LOOKS: &[&[u8]] = &[b"get", b"is_empty", b"join", b"len"];
+
+/// Methods that give each item of a list, or the value of an `Option`, to a closure.
+const PER_ITEM: &[&[u8]] = &[
+    b"all",
+    b"and_then",
+    b"any",
+    b"filter",
+    b"filter_map",
+    b"find",
+    b"find_map",
+    b"flat_map",
+    b"for_each",
+    b"is_none_or",
+    b"is_some_and",
+    b"map",
+    b"position",
+];
+
+/// The function of `vectorcraft-testkit-core` that gives the text of a path with `/` between its names.
+const SHARED: &[u8] = b"portable_path";
+
 /// Calls that take the `\\?\` prefix off the path they are given.
 const PLAIN: &[&[u8]] = &[b"plain", b"plain_path", b"unprefixed", b"without_verbatim"];
 
 /// Calls whose arguments an assertion compares with the rest of its operand.
 const COMPARED_CALLS: &[&[u8]] = &[b"contains", b"ends_with", b"eq", b"json!", b"starts_with", b"vec!"];
 
+/// Functions that make a list without items.
+const EMPTY_LISTS: &[&[u8]] = &[b"Vec::new", b"Vec::with_capacity", b"BTreeSet::new", b"HashSet::new"];
+
 /// What an expression is known to be.
 #[derive(Clone, Default)]
 struct Value {
     /// A known path.
     path: bool,
-    /// A path that a `join` of several names separated by `/` built.
+    /// A path that a `join` or a `push` of several names separated by `/` built.
     slash: bool,
     /// A path straight from `canonicalize`.
     raw: bool,
@@ -95,22 +150,88 @@ struct Value {
     text: bool,
     /// One name of a path.
     name: bool,
+    /// A path that a `join` or a `push` built with a value that can hold several names.
+    mixed: bool,
+    /// A text, or a list of texts, that is known to hold no separator, or a path made from one.
+    plain: bool,
+    /// A text that is written out with a separator, or a `format!` that can write one.
+    several: bool,
+    /// A value out of a reply (`reply["files"]`), which can hold several names.
+    given: bool,
+    /// The text of a path from [`SHARED`].
+    shared: bool,
+    /// A text that is from [`SHARED`] in one case, or for one item of a list, and not in another.
+    partly: bool,
+    /// A list that the code writes out, whose facts are those of its items.
+    list: bool,
+    /// Such a list without items so far.
+    empty: bool,
+    /// What is known about each item of a tuple or a list that the code writes out, in their order. There are none
+    /// when no item is or has a text of a path or of a reply, and when the places of the items are not known.
+    items: Vec<Value>,
     /// The bindings the value comes from.
     bound: Vec<(usize, usize)>,
 }
 
 impl Value {
-    /// Facts that can reach a use from either alternative.
-    fn either(mut self, other: Self) -> Self {
+    /// Facts that can reach a use from either alternative. A list without items adds none to those of the other.
+    fn either(mut self, mut other: Self) -> Self {
+        if self.empty {
+            std::mem::swap(&mut self, &mut other);
+        }
+        if other.empty {
+            self.comes_from(other.bound);
+            return self;
+        }
+        self.partly |= other.partly || (self.shared && other.is_not_shared()) || (other.shared && self.is_not_shared());
+        self.list &= other.list;
+        self.plain = self.single() && other.single();
+        self.mixed |= other.mixed;
+        self.several |= other.several;
+        self.given |= other.given;
+        self.shared |= other.shared;
         self.path |= other.path;
         self.slash |= other.slash;
         self.raw |= other.raw;
         self.text |= other.text;
         self.name &= other.name;
-        self.bound.extend(other.bound);
+        let paired = self.items.len() == other.items.len();
+        self.items = if paired { self.items.into_iter().zip(other.items).map(|(one, other)| one.either(other)).collect() } else { vec![] };
+        self.comes_from(other.bound);
+        self
+    }
+
+    /// Adds `bound` to the bindings the value comes from, each of them once.
+    fn comes_from(&mut self, bound: Vec<(usize, usize)>) {
+        self.bound.extend(bound);
         self.bound.sort_unstable();
         self.bound.dedup();
-        self
+    }
+
+    /// What is known about an item of the list.
+    fn item(self) -> Self {
+        Self { list: false, empty: false, items: vec![], ..self }
+    }
+
+    /// Whether it is the text of a path or of a reply without [`SHARED`].
+    fn is_not_shared(&self) -> bool {
+        (self.text || self.given) && !self.shared
+    }
+
+    /// Whether a `join` with this value adds one name.
+    fn single(&self) -> bool {
+        self.name || self.plain
+    }
+
+    /// Whether the path can hold `/` between two names on Windows.
+    fn two_separators(&self) -> bool {
+        self.slash || self.mixed
+    }
+
+    /// Whether anything is known.
+    fn known(&self) -> bool {
+        let of_path = self.path || self.slash || self.raw || self.text || self.mixed;
+        of_path || self.name || self.plain || self.several || self.given || self.shared || self.list || !self.items.is_empty()
     }
 }
 
@@ -119,9 +240,58 @@ impl Value {
 struct Local {
     name: String,
     body: (usize, usize),
+    /// Where the local is declared, also for the value that a later assignment gives it. The parameters of a
+    /// function have the `{` of its body.
+    decl: usize,
     from: usize,
     to: usize,
+    /// The places in `from..to` that the value does not reach: the other branches beside the one of a `push`.
+    except: Vec<(usize, usize)>,
     value: Value,
+}
+
+impl Local {
+    /// Whether the local has this value at `at`.
+    fn holds_at(&self, at: usize) -> bool {
+        self.from <= at && at < self.to && !in_regions(&self.except, at)
+    }
+}
+
+/// What the parameter of a closure or the pattern of a `for` loop takes from a list.
+struct Element {
+    /// The names, and the place of each in a tuple pattern.
+    names: Vec<(String, Option<usize>)>,
+    /// The list.
+    list: (usize, usize),
+    /// Where the closure or the loop starts, and where the names are visible.
+    decl: usize,
+    from: usize,
+    to: usize,
+}
+
+/// A call `name.push(…)` or `name.insert(…)`.
+struct Addition<'a> {
+    name: &'a str,
+    /// From the name through the call.
+    span: (usize, usize),
+    /// The parentheses of its arguments.
+    args: (usize, usize),
+}
+
+/// A `push` to the path or the list in the local `name`, or an `insert` into it.
+struct Push<'a> {
+    name: &'a str,
+    /// The parentheses of its arguments.
+    args: (usize, usize),
+    /// From the name through the call.
+    span: (usize, usize),
+    /// Where the `push` runs: the call of the closure it is in, or the `push` itself.
+    call: usize,
+    /// The calls of the closures it is in, and the conditions around them.
+    calls: Vec<(usize, usize)>,
+    /// From here on the path has the names, up to `scope`.
+    done: usize,
+    scope: usize,
 }
 
 /// An expression: a name, a path or a call, and the methods called on it.
@@ -131,6 +301,15 @@ struct Chain {
     value: Value,
     /// Where a path of it turns into text, and the path that does.
     text_at: Option<(usize, Value)>,
+}
+
+/// What an assertion compares with something else.
+#[derive(Clone, Copy)]
+enum Side<'a> {
+    /// An operand, or an item that is written out in it.
+    Code((usize, usize)),
+    /// An item of the list or the tuple in a local, and the value of that local.
+    Item { value: &'a Value, local: &'a Value },
 }
 
 struct Source<'a> {
@@ -144,19 +323,41 @@ struct Source<'a> {
     target: Target,
     excluded: Vec<(usize, usize)>,
     branches: Vec<Branch>,
+    constants: OnceCell<Constants>,
+    /// What is known about the initializers followed so far, by where each starts. It is `None` while one is followed.
+    initializers: RefCell<HashMap<usize, Option<Value>>>,
+    /// The functions and the named closures of the file.
+    callables: OnceCell<Vec<Callable>>,
+}
+
+struct Constants {
+    scope: Scope,
+    /// What is known about each constant, by its path from the crate. One with several definitions that a
+    /// condition chooses from can have any of them.
+    values: HashMap<Vec<String>, Value>,
+    /// The constants of each `impl` and `trait`: its head up to the `{`, the name and the value.
+    associated: Vec<((usize, usize), String, Value)>,
+    /// Where the initializer of each declaration starts. It ends with the declaration.
+    initializers: HashMap<(usize, usize), usize>,
 }
 
 /// A branch and the conditions selecting it, including preceding else-if tests.
 struct Branch {
+    /// The first `if` of the branches it belongs to.
+    chain: usize,
     body: usize,
     taken: bool,
     gates: Vec<(usize, usize)>,
 }
 
+/// Whether the code `m` turns a path into text or resolves one.
+fn reads_path(m: &[u8]) -> bool {
+    TO_TEXT.iter().any(|w| !words(m, w, 0, m.len()).is_empty()) || contains(m, b"canonicalize") || contains(m, SHARED)
+}
+
 /// The hits of the rules on paths in `file`, whose module the `module_cfgs` predicates gate.
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let file_access = !is_test_file(file.path) && FILE_ACCESS.iter().any(|p| file.path.starts_with(p));
-    let reads_path = |m: &[u8]| TO_TEXT.iter().any(|w| !words(m, w, 0, m.len()).is_empty()) || contains(m, b"canonicalize");
     if (!file_access && file.regions.is_empty()) || !reads_path(&file.m) {
         return vec![];
     }
@@ -173,21 +374,29 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         .flat_map(|target| [true, false].into_iter().filter(move |&test| test || file_access).map(move |test| (target, test)))
     {
         let (excluded, branches) = windows_branches(file, test_build, &target);
-        let source =
-            Source { file, m: without_shown_text(&file.m), functions: functions.clone(), cfgs: &cfgs, test_build, target, excluded, branches };
+        let source = Source {
+            file,
+            m: without_shown_text(&file.m),
+            functions: functions.clone(),
+            cfgs: &cfgs,
+            test_build,
+            target,
+            excluded,
+            branches,
+            constants: OnceCell::new(),
+            initializers: RefCell::default(),
+            callables: OnceCell::new(),
+        };
         let runs_on_windows = |at: usize| {
             let off = |p: &str| cfg_value_in_build(p, &target, test_build) == Some(false);
-            (test_build || !in_test(at))
-                && !in_regions(&source.excluded, at)
-                && !module_cfgs.iter().any(|p| off(p))
-                && !cfgs_at(&cfgs, at).iter().any(|(p, _, _)| off(p))
+            (test_build || !in_test(at)) && source.active(at) && !module_cfgs.iter().any(|p| off(p))
         };
         let chains = source.chains(&|at| file_access || in_test(at));
         let mut found = source.compared_text(&chains, &in_test);
         found.extend(source.verbatim_text(&chains));
         found.extend(source.verbatim_results(&in_test));
         found.extend(source.formatted(&|at| file_access || in_test(at)));
-        found.extend(source.text_equality(&chains, &|at, value| if in_test(at) { value.slash } else { file_access }));
+        found.extend(source.text_equality(&chains, &|at, value| if in_test(at) { value.two_separators() } else { file_access }));
         hits.extend(found.into_iter().filter(|&(at, _)| runs_on_windows(at)));
     }
     let mut merged: BTreeMap<_, Hit> = BTreeMap::new();
@@ -202,6 +411,39 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
             .or_insert(hit);
     }
     merged.into_values().collect()
+}
+
+/// What a test build for one target runs of the branches of a file.
+pub(super) struct Branches {
+    /// The bodies that a `cfg!` keeps from running, each from its `{` to its `}`.
+    pub(super) excluded: Vec<(usize, usize)>,
+    /// The `{` of the branches that a `cfg!` makes sure to run.
+    pub(super) taken: Vec<usize>,
+    /// The `{` of the branches of each `if` that has an `else` at its end, without the excluded ones: one of them
+    /// runs.
+    pub(super) complete: Vec<Vec<usize>>,
+}
+
+/// The [`Branches`] of `file` in a test build for `target`.
+pub(super) fn cfg_branches(file: &File, target: &Target) -> Branches {
+    let (excluded, branches) = windows_branches(file, true, target);
+    let taken = branches.iter().filter(|branch| branch.taken).map(|branch| branch.body).collect();
+    let is_else = |branch: &Branch| file.m[..branch.body].trim_ascii_end().ends_with(b"else");
+    let whole = branches.chunk_by(|one, next| one.chain == next.chain).filter(|chain| chain.last().is_some_and(is_else));
+    let runs = |body: &usize| !excluded.iter().any(|(open, _)| open == body);
+    let complete = whole.map(|chain| chain.iter().map(|branch| branch.body).filter(runs).collect()).collect();
+    Branches { excluded, taken, complete }
+}
+
+/// The items of the tuple or the array that is the whole of `from..to`, else none.
+pub(super) fn listed_items(m: &[u8], (from, to): (usize, usize)) -> Vec<(usize, usize)> {
+    let start = skip_ws(m, from).min(to);
+    let end = start + m[start..to].trim_ascii_end().len();
+    if m[start..end].starts_with(b"[") && matching(m, start) == Some(end - 1) {
+        split_args(m, start + 1, end - 1)
+    } else {
+        tuple_elements(m, from, to)
+    }
 }
 
 /// Excluded branch bodies and the dependencies of every branch, for one target and build mode.
@@ -238,7 +480,7 @@ fn windows_branches(file: &File, test: bool, target: &Target) -> (Vec<(usize, us
             if reachable == Some(false) || holds == Some(false) {
                 excluded.push((body, end));
             }
-            known.push(Branch { body, taken: reachable == Some(true) && holds == Some(true), gates: gates.clone() });
+            known.push(Branch { chain: at, body, taken: reachable == Some(true) && holds == Some(true), gates: gates.clone() });
             reachable = match (reachable, holds) {
                 (Some(false), _) | (_, Some(true)) => Some(false),
                 (reach, Some(false)) => reach,
@@ -289,6 +531,15 @@ impl Source<'_> {
             .filter(move |branch| branch.body < at && matching(&self.m, branch.body).is_some_and(|end| at < end))
             .flat_map(|branch| branch.gates.iter().copied())
             .chain(cfgs_at(self.cfgs, at).into_iter().map(|(_, from, to)| (from, to)))
+    }
+
+    /// Whether this Windows build can include the code at `at`.
+    fn active(&self, at: usize) -> bool {
+        !in_regions(&self.excluded, at)
+            && !self
+                .cfgs
+                .iter()
+                .any(|cfg| cfg.span.0 <= at && at <= cfg.span.1 && cfg_value_in_build(&cfg.pred, &self.target, self.test_build) == Some(false))
     }
 
     /// `hit` with its span through the last line of the argument `last`.
@@ -372,20 +623,357 @@ impl Source<'_> {
     /// The value of the local `name` at `at`, unless a loop, match arm or closure there binds the
     /// name too.
     fn local(&self, name: &[u8], at: usize, locals: &[Local]) -> Value {
-        let Some(l) = locals.iter().rev().find(|l| l.name.as_bytes() == name && l.from <= at && at < l.to) else { return Value::default() };
-        if !(l.value.path || l.value.slash || l.value.raw || l.value.text || l.value.name) {
+        let Some(own) = locals.iter().rposition(|l| l.name.as_bytes() == name && l.holds_at(at)) else { return Value::default() };
+        let l = &locals[own];
+        if !l.value.known() || self.is_shadowed(l, at) {
             return Value::default();
         }
-        let body = &self.m[l.body.0..=l.body.1];
-        let active = |offset| {
-            let at = l.body.0 + offset;
-            !in_regions(&self.excluded, at)
-                && !cfgs_at(self.cfgs, at).iter().any(|(p, _, _)| cfg_value_in_build(p, &self.target, self.test_build) == Some(false))
+        let mut value = value_at(locals, own, at);
+        if !value.items.is_empty() {
+            let changes = self.item_changes(l, at);
+            if !changes.is_empty() {
+                value.items.clear();
+                value.comes_from(changes);
+            }
+        }
+        value
+    }
+
+    /// Whether the name of `local` is that of another local at `at`, which got its value after this one did.
+    fn is_shadowed(&self, local: &Local, at: usize) -> bool {
+        let start = local.body.0;
+        let body = &self.m[start..=local.body.1];
+        let active = |offset| self.active(start + offset);
+        let inner = let_binding_for(body, local.name.as_bytes(), at - start, &active).max(inner_binding(body, &local.name, at - start));
+        inner.is_some_and(|inner| start + inner > local.from)
+    }
+
+    /// The code before `until` that can put other items in the places of the list in `local`, with what it depends on
+    /// to run: a method that is not known to only read the list, as `reverse` or `get_mut`, `name[0] = text;`, or a
+    /// `&mut name`.
+    fn item_changes(&self, local: &Local, until: usize) -> Vec<(usize, usize)> {
+        let (m, name) = (&self.m, local.name.as_bytes());
+        let only_reads = |method: &[u8]| [SAME_ITEMS, LISTED, ONE_ITEM, KEPT, PER_ITEM, LOOKS].iter().any(|known| known.contains(&method));
+        let is_change = |&at: &usize| {
+            let next = skip_ws(m, at + name.len());
+            let is_changed = match m.get(next) {
+                Some(b'.') => {
+                    let (start, end) = name_at(m, skip_ws(m, next + 1));
+                    !only_reads(&m[start..end])
+                }
+                Some(b'[') => skip_ws(m, statement_start(m, local.from, at)) == at,
+                _ => false,
+            };
+            is_changed || m[..at].trim_ascii_end().ends_with(b"&mut")
         };
-        let shadowed = let_binding_for(body, name, at - l.body.0, &active)
-            .max(inner_binding(body, &l.name, at - l.body.0))
-            .is_some_and(|inner| l.body.0 + inner > l.from);
-        if shadowed { Value::default() } else { l.value.clone() }
+        // Not a field of the name, nor a local of a function in the body. The body can be that of a closure.
+        let around = self.function(local.body.0 + 1);
+        let is_own = |&at: &usize| {
+            let head = m[..at].trim_ascii_end();
+            let is_field = head.ends_with(b".") && !head.ends_with(b"..");
+            !is_field && self.function(at) == around && !self.is_shadowed(local, at)
+        };
+        let changes = words(m, name, local.from, until).into_iter().filter(is_change).filter(is_own);
+        changes.flat_map(|at| self.runs_until(at, until, local.decl, &mut BTreeSet::new())).collect()
+    }
+
+    /// The code at `at` and the conditions around it when it can run before `until`, and for code in a closure also
+    /// what runs the closure. There is none when nothing runs it before, or only in another branch than that of
+    /// `until`. `decl` is where the local is declared that the code changes, and `seen` has the code looked at.
+    fn runs_until(&self, at: usize, until: usize, decl: usize, seen: &mut BTreeSet<usize>) -> Vec<(usize, usize)> {
+        let m = &self.m;
+        if !self.active(at) || !seen.insert(at) || in_regions(&self.other_branches(at, decl), until) {
+            return vec![];
+        }
+        let all = self.callables.get_or_init(|| callables(m));
+        let mut found = vec![];
+        match closure_around(m, all, at).filter(|(span, _)| !(span.0 <= until && until <= span.1)) {
+            None if until <= at => return vec![],
+            None => {}
+            Some((span, own)) => {
+                let calls = own.map_or_else(|| value_runs(self.file, all, span, 0), |own| runs(self.file, all, own));
+                found.extend(calls.into_iter().flat_map(|call| self.runs_until(call, until, decl, seen)));
+                if found.is_empty() {
+                    return vec![];
+                }
+            }
+        }
+        found.push((at, at + m[at..return_operand_end(m, at)].trim_ascii_end().len()));
+        found.extend(self.branch_gates(at));
+        found
+    }
+
+    /// The string literals in the code of `from..to` that this Windows build can run: where each starts, and its text.
+    fn literals(&self, from: usize, to: usize) -> Vec<(usize, Cow<'_, str>)> {
+        let (mut out, mut i) = (vec![], from);
+        while let Some(quote) = find(&self.m[..to], b"\"", i) {
+            // Start at the raw prefix so its backslashes stay literal.
+            let hashes = self.m[..quote].iter().rev().take_while(|&&c| c == b'#').count();
+            let at = quote.checked_sub(hashes + 1).filter(|&at| self.m[at] == b'r').unwrap_or(quote);
+            let Some((text, end)) = self.literal_text(at) else { break };
+            if self.active(at) {
+                out.push((at, text));
+            }
+            i = end;
+        }
+        out
+    }
+
+    /// The constants and statics that can be used by name in this build.
+    fn constants(&self) -> Constants {
+        let m = &self.m;
+        let declarations = [b"const".as_slice(), b"static"]
+            .into_iter()
+            .flat_map(|keyword| words(m, keyword, 0, m.len()).into_iter().map(move |at| (at, at + keyword.len())));
+        let items = declarations.filter_map(|(start, after)| {
+            let (from, to) = name_at(m, after);
+            let colon = skip_ws(m, to);
+            // The `const N: usize` of a generic parameter has no value of its own.
+            let is_parameter = matches!(m[..start].trim_ascii_end().last(), Some(b'<' | b','));
+            if is_parameter || !is_constant(&m[from..to]) || m.get(colon) != Some(&b':') || !self.active(start) {
+                return None;
+            }
+            let eq = let_pattern_end(m, colon + 1);
+            if !is_assignment(m, eq) {
+                return None;
+            }
+            let end = statement_end(m, eq + 1);
+            let name = String::from_utf8_lossy(&m[from..to]).into_owned();
+            let several = self.literals(eq + 1, end).iter().any(|(_, text)| text.contains(['/', '\\']));
+            let bound = std::iter::once((start, end)).chain(self.branch_gates(start)).collect();
+            Some(((start, end), eq + 1, name, Value { plain: !several, several, bound, ..Value::default() }))
+        });
+        let (mut values, mut associated, mut initializers) = (HashMap::<Vec<String>, Value>::new(), vec![], HashMap::new());
+        for ((start, end), initializer, name, value) in items {
+            initializers.insert((start, end), initializer);
+            if let Some(head) = type_head(m, start) {
+                associated.push((head, name, value));
+                continue;
+            }
+            let mut path = scope_at(&self.file.m, start);
+            path.push(name);
+            let value = match values.remove(&path) {
+                Some(other) => other.either(value),
+                None => value,
+            };
+            values.insert(path, value);
+        }
+        let scope = Scope::of_items(self.file, values.keys().cloned().collect(), |at| self.active(at));
+        let values = values.into_iter().map(|(path, value)| (scope.crate_path(&path), value)).collect();
+        Constants { scope, values, associated, initializers }
+    }
+
+    /// The `value` of a constant with what other constants bring that its declarations name, as `STEM` in
+    /// `const ALIAS: &str = STEM;`.
+    fn with_named_constants(&self, mut value: Value, initializers: &HashMap<(usize, usize), usize>) -> Value {
+        let own: Vec<_> = value.bound.iter().filter_map(|declared| Some((*initializers.get(declared)?, declared.1))).collect();
+        for (from, to) in own {
+            let named = self.initializer(from, to);
+            value.several |= named.several;
+            value.plain &= !named.several;
+            value.comes_from(named.bound);
+        }
+        value
+    }
+
+    /// What is known about the initializer in `from..to`. One that leads back to itself adds nothing.
+    fn initializer(&self, from: usize, to: usize) -> Value {
+        let known = self.initializers.borrow().get(&from).cloned();
+        if let Some(known) = known {
+            return known.unwrap_or_default();
+        }
+        self.initializers.borrow_mut().insert(from, None);
+        let value = self.value(from, to, &[]);
+        self.initializers.borrow_mut().insert(from, Some(value.clone()));
+        value
+    }
+
+    /// The constant that `path`, as `Case::NAME` or `Self::NAME`, names at `at` in an `impl` or a `trait` of this file.
+    fn associated(&self, path: &str, at: usize, constants: &[((usize, usize), String, Value)]) -> Option<Value> {
+        let (owner, name) = path.rsplit_once("::")?;
+        let owner = owner.rsplit("::").next()?;
+        let of_owner = |&(from, open): &(usize, usize)| match owner {
+            "Self" => matching(&self.m, open).is_some_and(|close| open < at && at < close),
+            _ => !words(&self.m, owner.as_bytes(), from, open).is_empty(),
+        };
+        constants.iter().filter(|(head, own, _)| own == name && of_owner(head)).map(|(_, _, value)| value.clone()).reduce(Value::either)
+    }
+
+    /// The initializer of the constant that `path` names at `at`.
+    fn constant(&self, path: &[u8], at: usize) -> Value {
+        let path = String::from_utf8_lossy(path);
+        let Constants { scope, values, associated, initializers } = self.constants.get_or_init(|| self.constants());
+        let Some(value) = scope.leads_to(self.file, &path, at).and_then(|name| values.get(&name)).cloned() else {
+            let value = self.associated(&path, at, associated).unwrap_or(Value { plain: true, ..Value::default() });
+            return self.with_named_constants(value, initializers);
+        };
+        let mut value = self.with_named_constants(value, initializers);
+        for span in scope.led_by(self.file, &path, at) {
+            value.bound.push(span);
+            value.bound.extend(self.branch_gates(span.0));
+        }
+        value
+    }
+
+    /// The items of the list, the tuple or the arguments in the brackets at `open` and `close`. A text of a path
+    /// among them stands for all of them, and so does a path in a list.
+    fn parts(&self, open: usize, close: usize, locals: &[Local]) -> Value {
+        let items = split_args(&self.m[..close], open + 1, close);
+        // A comma makes `(value,)` a tuple, and changes nothing after the argument of a call.
+        let head = self.m[..open].trim_ascii_end();
+        let is_tuple = self.m[open + 1..close].trim_ascii_end().ends_with(b",") && (grouping_paren(&self.m, open) || head.ends_with(b"=>"));
+        if let ([(from, to)], b'(', false) = (items.as_slice(), self.m[open], is_tuple) {
+            return self.value(*from, *to, locals);
+        }
+        let values: Vec<_> = items.into_iter().map(|(from, to)| self.value(from, to, locals)).collect();
+        let plain = !values.is_empty() && values.iter().all(Value::single);
+        let list = self.m[open] == b'[';
+        let empty = list && values.is_empty();
+        // The items of a tuple or of the arguments are different things: each has to be from one source itself. In
+        // `json!`, a list can be a row with a path and other values of a reply.
+        let has = |is: &dyn Fn(&Value) -> bool| values.iter().any(is);
+        let mixed = list && has(&|value| value.shared) && has(&Value::is_not_shared);
+        let partly = has(&|value| value.partly) || mixed && (has(&|value| value.text && !value.shared) || !self.in_json(open));
+        // An item can be a tuple that has such a text among its own items.
+        let items = if has(&|value| value.shared || value.is_not_shared() || !value.items.is_empty()) { values.clone() } else { vec![] };
+        let (texts, others): (Vec<_>, Vec<_>) = values.into_iter().partition(|value| value.text || value.shared);
+        let all = texts.into_iter().reduce(Value::either).or_else(|| others.into_iter().filter(|_| list).reduce(Value::either));
+        let all = all.unwrap_or_default();
+        Value { plain, name: false, raw: false, list, empty, partly, items, ..all }
+    }
+
+    /// Whether the bracket at `open` is in a `json!`, or is its own.
+    fn in_json(&self, open: usize) -> bool {
+        let m = &self.m;
+        std::iter::successors(Some(open), |&at| enclosing_open(m, at))
+            .take_while(|&at| m[at] != b'{' || matches!(m[..at].trim_ascii_end().last(), Some(b'(' | b'[' | b',' | b':')))
+            .any(|at| m[..at].ends_with(b"json!"))
+    }
+
+    /// The text that the `format!` with its arguments in `open..=close` writes. It is one name when its template
+    /// holds no separator, and no value out of a reply, path or text with a separator is written into it.
+    fn formatted_text(&self, open: usize, close: usize, locals: &[Local]) -> Value {
+        let m = &self.m[..close];
+        let args = split_args(m, open + 1, close);
+        let Some((template, _)) = args.first().and_then(|&(from, _)| self.literal_text(skip_ws(m, from))) else {
+            return Value { several: true, ..Value::default() };
+        };
+        let args: Vec<_> = args[1..].iter().map(|&(from, to)| format_argument(m, from, to)).collect();
+        // `{{` writes a brace.
+        let shown = template.replace("{{", "");
+        let names = shown.split('{').skip(1).filter_map(|rest| rest.split([':', '}']).next()).map(|name| name.trim().as_bytes());
+        // A name that is no argument is that of a local or a constant.
+        let captured = names.filter(|name| !name.is_empty() && !args.iter().any(|(own, _, _)| own == name));
+        let captured = captured.map(|name| if is_constant(name) { self.constant(name, open) } else { self.local(name, open, locals) });
+        let mut text = Value { several: template.contains(['/', '\\']), ..Value::default() };
+        for value in captured.chain(args.iter().map(|&(_, from, to)| self.value(from, to, locals))) {
+            text.several |= value.several || value.given || value.text || value.shared || value.path;
+            text.comes_from(value.bound);
+        }
+        Value { plain: !text.several, ..text }
+    }
+
+    /// What the call of the function `path`, whose last name is `name`, returns for the arguments in `open..=close`.
+    fn called(&self, path: &[u8], name: &[u8], (open, close): (usize, usize), locals: &[Local]) -> Value {
+        let argument = || split_args(&self.m[..close], open + 1, close).first().map(|&(f, t)| self.value(f, t, locals)).unwrap_or_default();
+        let is = |ctor: &[u8]| path.strip_suffix(ctor).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(b"::"));
+        if name == b"canonicalize" {
+            Value { raw: true, ..Value::default() }
+        } else if name == SHARED {
+            Value { shared: true, ..Value::default() }
+        } else if is(b"Path::new") || is(b"PathBuf::from") {
+            let argument = argument();
+            Value { path: true, plain: argument.single(), text: false, name: false, given: false, ..argument }
+        } else if is(b"OsStr::new") || is(b"OsString::from") || name[0].is_ascii_uppercase() {
+            argument()
+        } else if EMPTY_LISTS.iter().any(|&list| is(list)) {
+            Value { list: true, empty: true, ..Value::default() }
+        } else {
+            Value::default()
+        }
+    }
+
+    /// The literal, the name, the bracket or the call at `i`, without the methods called on it, and where it ends.
+    fn first(&self, mut i: usize, to: usize, locals: &[Local]) -> Option<(Value, usize)> {
+        let m = &self.m[..to];
+        if let Some((text, end)) = self.literal_text(i).filter(|(_, end)| *end <= to) {
+            let several = text.contains(['/', '\\']);
+            return Some((Value { name: !several, several, ..Value::default() }, end));
+        }
+        if matches!(m.get(i), Some(b'(' | b'[')) {
+            let close = matching(m, i)?;
+            return Some((self.parts(i, close, locals), close + 1));
+        }
+        let start = i;
+        let mut last = i;
+        let mut path = false;
+        loop {
+            last = if i > start { i } else { last };
+            i += m[i..].iter().take_while(|&&c| is_ident(c) || c >= 0x80).count();
+            if i == last || !m[i..].starts_with(b"::") {
+                break;
+            }
+            path = true;
+            i += 2;
+        }
+        let name = &m[last..i];
+        let &initial = name.first()?;
+        Some(match m.get(i) {
+            Some(b'(') => {
+                let close = matching(m, i)?;
+                (self.called(&m[start..i], name, (i, close), locals), close + 1)
+            }
+            Some(b'!') if matches!(m.get(i + 1), Some(b'(' | b'[' | b'{')) => {
+                let Some(close) = matching(m, i + 1) else { return Some((Value::default(), m.len())) };
+                let value = match name {
+                    b"vec" | b"json" => self.parts(i + 1, close, locals),
+                    b"format" => self.formatted_text(i + 1, close, locals),
+                    _ => Value::default(),
+                };
+                (value, close + 1)
+            }
+            _ if initial.is_ascii_digit() => (Value { plain: true, ..Value::default() }, i),
+            _ if is_constant(name) => (self.constant(&m[start..i], start), i),
+            _ if !path => (self.local(name, start, locals), i),
+            _ => (Value::default(), i),
+        })
+    }
+
+    /// The path `value` after `join` with the argument in the parentheses at `open`. A list of texts that
+    /// `join` puts together stays a text.
+    fn joined(&self, mut value: Value, open: usize, locals: &[Local]) -> Value {
+        value.slash |= self.slash_argument(open);
+        let start = skip_ws(&self.m, open + 1);
+        if let Some(close) = matching(&self.m, open).filter(|&close| start < close && !value.text && !self.literal_after(start)) {
+            let argument = self.value(open + 1, close, locals);
+            if !argument.single() && !self.slash_argument(open) {
+                value.mixed = true;
+                value.slash |= argument.slash;
+                value.comes_from(argument.bound);
+            }
+        }
+        Value { name: false, plain: false, several: false, given: false, ..value.item() }
+    }
+
+    /// What the method with the argument at `open` returns for `value` when that argument is no closure
+    /// that can be followed, as the name of a function.
+    fn mapped_by_name(&self, open: usize, value: &Value) -> Value {
+        let argument = matching(&self.m, open).map_or(&b""[..], |close| self.m[open + 1..close].trim_ascii());
+        if argument.contains(&b'|') {
+            return Value::default();
+        }
+        let shared = argument.strip_suffix(SHARED).is_some_and(|head| head.is_empty() || head.ends_with(b"::"));
+        Value { shared, given: value.given && !shared, plain: value.single() && !shared, ..Value::default() }
+    }
+
+    /// The item of `value` at the index in the brackets at `open`.
+    fn indexed(&self, value: Value, open: usize) -> Value {
+        match self.m.get(skip_ws(&self.m, open + 1)) {
+            _ if value.given => value.item(),
+            Some(b'"') => Value { given: true, ..Value::default() },
+            Some(c) if c.is_ascii_digit() => value.item(),
+            _ => Value::default(),
+        }
     }
 
     /// The expression at `at`, read up to `to`.
@@ -395,68 +983,16 @@ impl Source<'_> {
         while matches!(m.get(i), Some(b'&' | b'*')) || m[i..].starts_with(b"mut ") {
             i = skip_ws(m, i + if m[i] == b'm' { 4 } else { 1 });
         }
-        let mut value = Value::default();
-        if let Some((text, end)) = self.literal_text(i).filter(|(_, end)| *end <= to) {
-            value.name = !text.contains(['/', '\\']);
-            i = end;
-        } else if m.get(i) == Some(&b'(') {
-            let Some(close) = matching(m, i) else { return Chain { at, end: i, value, text_at: None } };
-            if split_args(m, i + 1, close).len() == 1 {
-                value = self.value(i + 1, close, locals);
-            }
-            i = close + 1;
-        } else {
-            let start = i;
-            let mut last = i;
-            let mut path = false;
-            loop {
-                last = if i > start { i } else { last };
-                i += m[i..].iter().take_while(|&&c| is_ident(c) || c >= 0x80).count();
-                if i == last || !m[i..].starts_with(b"::") {
-                    break;
-                }
-                path = true;
-                i += 2;
-            }
-            let name = &m[last..i];
-            if name.is_empty() {
-                return Chain { at, end: i, value, text_at: None };
-            }
-            match m.get(i) {
-                Some(b'(') => {
-                    let Some(close) = matching(m, i) else { return Chain { at, end: i, value, text_at: None } };
-                    let argument = || split_args(m, i + 1, close).first().map(|&(f, t)| self.value(f, t, locals)).unwrap_or_default();
-                    let built = [b"Path::new".as_slice(), b"PathBuf::from"]
-                        .iter()
-                        .any(|&ctor| m[start..i].strip_suffix(ctor).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(b"::")));
-                    if name == b"canonicalize" {
-                        value.raw = true;
-                    } else if built {
-                        value = Value { path: true, text: false, name: false, ..argument() };
-                    } else if [b"OsStr::new".as_slice(), b"OsString::from"]
-                        .iter()
-                        .any(|&ctor| m[start..i].strip_suffix(ctor).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(b"::")))
-                        || name[0].is_ascii_uppercase()
-                    {
-                        value = argument();
-                    }
-                    i = close + 1;
-                }
-                Some(b'!') if matches!(m.get(i + 1), Some(b'(' | b'[' | b'{')) => i = matching(m, i + 1).map_or(m.len(), |close| close + 1),
-                _ if !path => {
-                    value = self.local(name, start, locals);
-                }
-                _ => {}
-            }
-        }
+        let Some((mut value, end)) = self.first(i, to, locals) else { return Chain { at, end: i, value: Value::default(), text_at: None } };
+        i = end;
         let mut text_at = None;
         loop {
             let next = skip_ws(m, i);
             match m.get(next) {
                 Some(b'?') => i = next + 1,
                 Some(b'[') if next == i => {
+                    value = self.indexed(value, i);
                     i = matching(m, i).map_or(m.len(), |close| close + 1);
-                    value = Value::default();
                 }
                 Some(b'.') if m.get(next + 1) != Some(&b'.') => {
                     let name_at = skip_ws(m, next + 1);
@@ -472,25 +1008,27 @@ impl Source<'_> {
                         i = end;
                         continue;
                     }
+                    if !SAME_ITEMS.contains(&name) {
+                        value.items.clear();
+                    }
                     match name {
                         b"canonicalize" => value = Value { raw: true, ..Value::default() },
-                        b"join" => {
-                            value.slash |= self.slash_argument(open);
-                            value.name = false;
-                        }
+                        b"join" => value = self.joined(value, open, locals),
                         _ if TO_TEXT.contains(&name) => {
-                            if !value.name && (name != b"to_str" || value.path || value.slash || value.raw) {
+                            if !value.name && (name != b"to_str" || value.path || value.two_separators() || value.raw) {
                                 text_at = Some((name_at, value.clone()));
-                                value.path = false;
-                                value.text = true;
+                                value = Value { path: false, text: true, plain: false, given: false, ..value };
                             }
                         }
-                        // What a closure returns for the path in an `Option` or a `Result`.
-                        b"map" | b"and_then" => {
-                            let inner = matching(m, open).and_then(|close| self.closure(open, close, value, locals));
-                            value = inner.as_ref().map(|c| c.value.clone()).unwrap_or_default();
+                        // What a closure returns for the path in an `Option` or a `Result`, or for each item of a list.
+                        b"map" | b"and_then" | b"filter_map" | b"flat_map" => {
+                            let inner = matching(m, open).and_then(|close| self.closure(open, close, value.clone(), locals));
+                            value = inner.as_ref().map_or_else(|| self.mapped_by_name(open, &value), |c| c.value.clone());
                             text_at = text_at.or(inner.and_then(|c| c.text_at));
                         }
+                        // A text or a list of a reply. `String::as_str` returns no `Option`.
+                        b"as_array" => value = Value { given: true, ..Value::default() },
+                        b"as_str" if self.unwrapped(open) => value.given = true,
                         // Bytes to hash name the file; they are not shown or used as a path.
                         b"as_bytes" => (text_at, value) = (None, Value::default()),
                         _ if ONE_NAME.contains(&name) => value = Value { name: true, ..Value::default() },
@@ -498,7 +1036,7 @@ impl Source<'_> {
                         b"contains" | b"ends_with" | b"eq" | b"starts_with" if value.text && self.single_name_argument(open) => {
                             value = Value::default();
                         }
-                        b"unwrap_or" | b"unwrap_or_else" => {
+                        b"unwrap_or" | b"unwrap_or_else" | b"chain" => {
                             if let Some(close) = matching(m, open) {
                                 let fallback = if name == b"unwrap_or_else" {
                                     self.closure(open, close, Value::default(), locals).map(|c| c.value).unwrap_or_default()
@@ -508,7 +1046,8 @@ impl Source<'_> {
                                 value = value.either(fallback);
                             }
                         }
-                        _ if KEPT.contains(&name) => {}
+                        _ if ONE_ITEM.contains(&name) => value = value.item(),
+                        _ if KEPT.contains(&name) || LISTED.contains(&name) => {}
                         _ => value = Value::default(),
                     }
                     i = matching(m, open).map_or(m.len(), |close| close + 1);
@@ -519,8 +1058,14 @@ impl Source<'_> {
         Chain { at, end: i, value, text_at }
     }
 
+    /// Whether the value of the call with the parentheses at `open` is unwrapped at once.
+    fn unwrapped(&self, open: usize) -> bool {
+        let Some(after) = matching(&self.m, open).map(|close| &self.m[skip_ws(&self.m, close + 1)..]) else { return false };
+        after.starts_with(b"?") || after.strip_prefix(b".").is_some_and(|after| after.starts_with(b"unwrap") || after.starts_with(b"expect("))
+    }
+
     /// The expression that the closure `[move] |name| …` in `open..=close` returns for an
-    /// argument that is `value`.
+    /// argument that is `value`. The name can have a `&` before it and a type after it.
     fn closure(&self, open: usize, close: usize, value: Value, outer: &[Local]) -> Option<Chain> {
         let m = &self.m;
         let mut bar = skip_ws(m, open + 1);
@@ -529,16 +1074,21 @@ impl Source<'_> {
             bar = skip_ws(m, end);
         }
         let end = bar + 1 + m[bar..close].strip_prefix(b"|")?.iter().position(|&c| c == b'|')?;
-        let name = m[bar + 1..end].trim_ascii();
-        if !name.iter().all(|&c| is_ident(c) || c >= 0x80) {
-            return None;
-        }
+        let name = plain_name(&m[bar + 1..end])?;
         let mut locals = outer.to_vec();
         if !name.is_empty() {
-            locals.push(Local { name: String::from_utf8_lossy(name).into_owned(), body: (open, close), from: end, to: close, value });
+            locals.push(Local {
+                name: String::from_utf8_lossy(name).into_owned(),
+                body: (open, close),
+                decl: end,
+                from: end,
+                to: close,
+                except: vec![],
+                value: value.item(),
+            });
         }
         let body = skip_ws(m, end + 1);
-        let locals = if m.get(body) == Some(&b'{') { self.binding_values(body, matching(m, body)?, locals) } else { locals };
+        let locals = if m.get(body) == Some(&b'{') { self.binding_values(body, matching(m, body)?, locals, vec![]) } else { locals };
         let (from, to) = block_tail(m, end + 1, close);
         let chain = self.chain(from, to, &locals);
         (skip_ws(&m[..to], chain.end) >= to).then_some(chain)
@@ -546,8 +1096,112 @@ impl Source<'_> {
 
     /// The value of the whole expression in `from..to`.
     fn value(&self, from: usize, to: usize, locals: &[Local]) -> Value {
+        self.whole(from, to, locals).unwrap_or_default()
+    }
+
+    /// [`Self::value`], or `None` when more than one expression is in `from..to`. A range has numbers.
+    fn whole(&self, from: usize, to: usize, locals: &[Local]) -> Option<Value> {
+        if let Some(value) = self.either_branch(from, to, locals) {
+            return Some(value);
+        }
         let chain = self.chain(from, to, locals);
-        if skip_ws(&self.m[..to], chain.end) >= to { chain.value } else { Value::default() }
+        let end = skip_ws(&self.m[..to], chain.end);
+        if end >= to {
+            return Some(chain.value);
+        }
+        self.m[end..to].starts_with(b"..").then(|| Value { plain: true, ..Value::default() })
+    }
+
+    /// What is known about any value of the `if … { } else { }` that is the whole of `from..to`. A branch that
+    /// does not run on Windows gives no value.
+    fn either_branch(&self, from: usize, to: usize, locals: &[Local]) -> Option<Value> {
+        let m = &self.m[..to];
+        let mut at = skip_ws(m, from);
+        if !m.get(at..)?.starts_with(b"if ") {
+            return None;
+        }
+        let mut branches = vec![];
+        loop {
+            let conditional = m.get(at..)?.starts_with(b"if ");
+            let body = if conditional { conditional_body(m, at + 2)? } else { at };
+            let close = matching(m, body).filter(|_| m[body] == b'{')?;
+            branches.push((body, close));
+            let next = skip_ws(m, close + 1);
+            if !conditional {
+                if next < to {
+                    return None;
+                }
+                break;
+            }
+            at = skip_ws(m, next + m.get(next..)?.starts_with(b"else").then_some(4)?);
+        }
+        let runs = branches.into_iter().filter(|branch| !self.excluded.contains(branch));
+        let values = runs.map(|(open, close)| {
+            let (from, to) = block_tail(m, open, close + 1);
+            self.value(from, to, locals)
+        });
+        Some(values.reduce(Value::either).unwrap_or_default())
+    }
+
+    /// The names that the closures and `for` loops in `open..close` take from a list, in the order of the lists.
+    fn elements(&self, open: usize, close: usize) -> Vec<Element> {
+        let m = &self.m;
+        let loops = words(m, b"for", open + 1, close).into_iter().filter_map(|at| {
+            let body = conditional_body(&m[..close], at + 3)?;
+            let within = *words(m, b"in", at + 3, body).first()?;
+            Some(Element { names: element_names(&m[at + 3..within]), list: (within + 2, body), decl: at, from: body, to: matching(m, body)? })
+        });
+        let closures = closure_spans(&m[..close], open + 1).into_iter().filter_map(|(pipe, body, end)| {
+            let head = m[..pipe].trim_ascii_end();
+            let before = head.strip_suffix(b"move").unwrap_or(head).trim_ascii_end().strip_suffix(b"(")?.trim_ascii_end();
+            let start = before.iter().rposition(|&c| !is_ident(c)).map_or(0, |i| i + 1);
+            let list = before[..start].trim_ascii_end().strip_suffix(b".").filter(|_| PER_ITEM.contains(&&before[start..]))?.len();
+            let params = closure_params_end(m, pipe, close)?;
+            Some(Element {
+                names: element_names(&m[pipe + 1..params]),
+                list: (operand_boundary(m, list, true), list),
+                decl: pipe,
+                from: body,
+                to: end,
+            })
+        });
+        let mut out: Vec<_> = loops.chain(closures).filter(|element| !element.names.is_empty()).collect();
+        out.sort_by_key(|element| (element.list.1, element.decl));
+        out
+    }
+
+    /// Adds to `locals` what is known about the names of `element` in the function with the braces `body`.
+    fn add_element(&self, element: &Element, body: (usize, usize), locals: &mut Vec<Local>) {
+        let (from, to) = element.list;
+        // The list of a closure can follow `let name =` or `return`.
+        let mut starts = (from..to).filter(|&i| {
+            let first = is_ident(self.m[i]) || self.m[i] >= 0x80;
+            matches!(self.m[i], b'[' | b'(' | b'"') || first && !i.checked_sub(1).is_some_and(|j| is_ident(self.m[j]) || self.m[j] >= 0x80)
+        });
+        let Some((start, list)) = starts.find_map(|start| Some((start, self.whole(start, to, locals)?))) else { return };
+        for (name, place) in &element.names {
+            let mut value = match place {
+                Some(place) if !list.plain && !list.given => self.column(start, to, *place, locals),
+                _ => list.clone().item(),
+            };
+            if value.known() {
+                value.bound.push((element.decl, element.from));
+                locals.push(Local { name: name.clone(), body, decl: element.decl, from: element.from, to: element.to, except: vec![], value });
+            }
+        }
+    }
+
+    /// What is known about the values at `place` of the tuples in the list literal that starts at `start`.
+    fn column(&self, start: usize, to: usize, place: usize, locals: &[Local]) -> Value {
+        let m = &self.m[..to];
+        let open = if m[start..].starts_with(b"vec!") { skip_ws(m, start + 4) } else { start };
+        let Some(close) = matching(m, open).filter(|_| m[open] == b'[') else { return Value::default() };
+        if contains(&m[close..], b"enumerate") || contains(&m[close..], b"zip") || contains(&m[close..], b"map") {
+            return Value::default();
+        }
+        let cells = split_args(m, open + 1, close).into_iter().map(|(from, to)| tuple_elements(m, from, to).get(place).copied());
+        let values = cells.map(|cell| cell.map(|(from, to)| self.value(from, to, locals)).unwrap_or_default());
+        values.reduce(Value::either).unwrap_or_default()
     }
 
     /// The path parameters of the function at `at` whose body is `open..=close`.
@@ -572,14 +1226,16 @@ impl Source<'_> {
                 }
                 let last = start + signature[start..to].trim_ascii_end().len() - 1;
                 let value = Value { path: true, bound: vec![(start, last)], ..Value::default() };
-                Some(Local { name: name.to_owned(), body: (open, close), from: open, to: close, value })
+                Some(Local { name: name.to_owned(), body: (open, close), decl: open, from: open, to: close, except: vec![], value })
             })
             .collect()
     }
 
-    /// The parameters and locals of the function, in the order their values complete.
+    /// The parameters and locals of the function, in the order their values complete. In a test, also the names
+    /// that take the items of a list.
     fn locals(&self, at: usize, open: usize, close: usize) -> Vec<Local> {
-        self.binding_values(open, close, self.path_parameters(at, open, close))
+        let elements = if in_regions(&self.file.regions, at) { self.elements(open, close) } else { vec![] };
+        self.binding_values(open, close, self.path_parameters(at, open, close), elements)
     }
 
     /// When a captured write takes effect outside its deferred body. Each crossed closure
@@ -629,14 +1285,26 @@ impl Source<'_> {
         assignment_reaches(m, at, to, known).then_some((at, at))
     }
 
+    /// What the write at `at` in a closure depends on to run: the call `completion` and the conditions around it,
+    /// and the same for the calls of the closures between the two.
+    fn calls_to(&self, at: usize, completion: (usize, usize), known: &[usize], deferred: (&[(usize, usize, usize)], &[u8])) -> Vec<(usize, usize)> {
+        let between = deferred.0.iter().filter(|&&(_, body, until)| body <= at && at < until && until < completion.0);
+        let inner =
+            between.filter_map(|&(_, body, until)| self.assignment_completion(at, body, until, known, deferred)).filter(|&(call, _)| at < call);
+        let mut bound = vec![];
+        for (call, end) in std::iter::once(completion).chain(inner) {
+            bound.push((call, end - 1));
+            bound.extend(self.branch_gates(call));
+        }
+        bound
+    }
+
     /// Extend parameter values with active declarations and assignments in the body.
-    fn binding_values(&self, open: usize, close: usize, mut out: Vec<Local>) -> Vec<Local> {
+    /// `elements` are the names that closures and loops in the body take from a list.
+    fn binding_values(&self, open: usize, close: usize, mut out: Vec<Local>, elements: Vec<Element>) -> Vec<Local> {
         let m = &self.m;
         let body = &m[open..=close];
-        let active = |at| {
-            !in_regions(&self.excluded, at)
-                && !cfgs_at(self.cfgs, at).iter().any(|(p, _, _)| cfg_value_in_build(p, &self.target, self.test_build) == Some(false))
-        };
+        let active = |at| self.active(at);
         let cfg_blocks: Vec<_> = self
             .cfgs
             .iter()
@@ -726,12 +1394,45 @@ impl Source<'_> {
         let dependencies: Vec<_> = dependencies.collect();
         bindings.extend(dependencies);
         bindings.sort_by_key(|(_, _, completion)| completion.1);
+        let mut pushes: Vec<Push> = vec![];
+        for Addition { name, span: (at, end), args } in self.pushes(open, close).into_iter().filter(|addition| active(addition.span.0)) {
+            for &scope in scopes.iter().filter(|&&scope| scope > at) {
+                // A `push` under a condition can have run when the block is over. One in a closure counts when
+                // the closure is sure to run, as an assignment there does.
+                let deferred = closures.iter().any(|&(_, body, until)| body <= at && at < until && until < scope);
+                let completion =
+                    if deferred { self.assignment_completion(at, open, scope, &known, (&closures, &execution)) } else { Some((at, end)) };
+                let Some((call, done)) = completion else { continue };
+                if !pushes.iter().any(|other| other.span.0 == at && other.done == done) {
+                    let calls = if deferred { self.calls_to(at, (call, done), &known, (&closures, &execution)) } else { vec![] };
+                    pushes.push(Push { name, args, span: (at, end), call, calls, done, scope });
+                }
+            }
+        }
+        pushes.sort_by_key(|push| (push.done, push.span.0));
+        let mut pushes = pushes.into_iter().peekable();
+        let mut elements = elements.into_iter().peekable();
+        // The names and the writes before `until`, in the order in which they get their values.
+        let mut before = |until: (usize, usize), out: &mut Vec<Local>| {
+            loop {
+                let next = pushes.peek().map(|push| (push.done, push.span.0)).filter(|&next| next < until);
+                let limit = next.unwrap_or(until);
+                if let Some(element) = elements.next_if(|element| (element.list.1, element.decl) < limit) {
+                    self.add_element(&element, (open, close), out);
+                } else if let Some(push) = pushes.next_if(|_| next.is_some()) {
+                    self.push_names(&push, out);
+                } else {
+                    break;
+                }
+            }
+        };
         for (((at, names, from, end), decl, _), scope, completion) in bindings {
+            before((completion.1, at), &mut out);
             let scope_end = (open + block_close(body, decl - open)).min(scope);
             let tuple = if names.iter().any(|(_, pos)| pos.is_some()) { tuple_elements(m, from, end) } else { vec![] };
             for (name, pos) in names {
                 let (from, to) = pos.and_then(|pos| pos.element(tuple.len())).and_then(|i| tuple.get(i).copied()).unwrap_or((from, end));
-                let previous = out.iter().rev().find(|l| l.name == name && l.from <= at && at < l.to);
+                let previous = out.iter().rev().find(|l| l.name == name && l.holds_at(at));
                 let mut value = if active(at) { self.value(from, to, &out) } else { previous.map(|l| l.value.clone()).unwrap_or_default() };
                 // An enclosing gated block cannot leave an older declaration visible inside
                 // its shadow's scope. Only a gate on the declaration itself can omit that shadow.
@@ -752,26 +1453,119 @@ impl Source<'_> {
                 }
                 value.bound.extend(self.branch_gates(at));
                 if end < completion.0 {
-                    value.bound.push((completion.0, completion.1 - 1));
-                    value.bound.extend(self.branch_gates(completion.0));
-                    // Nested calls inside an outer callback also contribute to the write.
-                    for &(_, body, until) in &closures {
-                        if body <= at
-                            && at < until
-                            && until < completion.0
-                            && let Some((call, end)) = self.assignment_completion(at, body, until, &known, (&closures, &execution))
-                            && at < call
-                        {
-                            value.bound.push((call, end - 1));
-                            value.bound.extend(self.branch_gates(call));
-                        }
-                    }
+                    value.bound.extend(self.calls_to(at, completion, &known, (&closures, &execution)));
                 }
                 let to = if active(at) { scope_end } else { previous.map_or(scope_end, |l| l.to.min(scope)) };
-                out.push(Local { name, body: (open, close), from: completion.1, to, value });
+                out.push(Local { name, body: (open, close), decl, from: completion.1, to, except: vec![], value });
             }
         }
+        before((usize::MAX, 0), &mut out);
         out
+    }
+
+    /// The calls `name.push(…)` and `name.insert(…)` in the body, in their order.
+    fn pushes(&self, open: usize, close: usize) -> Vec<Addition<'_>> {
+        let m = &self.m;
+        let calls = calls_at(m, open + 1, close).into_iter().filter(|(_, name, method)| *method && matches!(name.as_str(), "push" | "insert"));
+        let pushes = calls.filter_map(|(at, method, _)| {
+            let args = skip_ws(m, at + method.len());
+            let end = matching(m, args)? + 1;
+            let before = m[..at].trim_ascii_end().strip_suffix(b".")?.trim_ascii_end();
+            let start = before.iter().rposition(|&c| !is_ident(c)).map_or(0, |i| i + 1);
+            // `self.path.push` changes a field, which has no local.
+            let whole = start < before.len() && !before[..start].trim_ascii_end().ends_with(b".");
+            let name = std::str::from_utf8(&before[start..]).ok().filter(|_| whole)?;
+            Some(Addition { name, span: (start, end), args: (args, end - 1) })
+        });
+        pushes.collect()
+    }
+
+    /// Adds to `locals` what the path or the list in a local is after `push`. One name changes nothing that is known
+    /// about a path.
+    fn push_names(&self, push: &Push, locals: &mut Vec<Local>) {
+        let seen = |at: usize| locals.iter().rposition(|own| own.name == push.name && own.holds_at(at));
+        let (Some(pushed), Some(own)) = (seen(push.span.0), seen(push.call)) else { return };
+        // At the call of a closure, the name can be that of another local.
+        if locals[pushed].decl != locals[own].decl || self.makes_os_string(locals[own].decl) {
+            return;
+        }
+        let (mut value, own) = (value_at(locals, pushed, push.span.0), locals[own].clone());
+        let added = self.parts(push.args.0, push.args.1, locals);
+        if value.list {
+            value = value.either(Value { plain: added.single(), name: false, raw: false, list: true, empty: false, ..added });
+        } else {
+            let is_path = (value.path || value.two_separators()) && !value.text;
+            if self.slash_argument(push.args.0) {
+                value.slash = true;
+            } else if added.text && added.two_separators() {
+                value = Value { path: false, ..value.either(added) };
+            } else if is_path && !added.single() {
+                value.mixed = true;
+                value.slash |= added.slash;
+                value.comes_from(added.bound);
+            } else if !is_path && (added.shared || value.shared && added.is_not_shared()) {
+                value = value.either(added);
+            } else {
+                return;
+            }
+            (value.plain, value.name, value.several) = (false, false, false);
+        }
+        value.items.clear();
+        value.bound.push(push.span);
+        value.bound.extend(self.branch_gates(push.span.0));
+        value.bound.extend(&push.calls);
+        let except = self.other_branches(push.call, own.decl);
+        locals.push(Local { from: push.done, to: own.to.min(push.scope), except, value, ..own });
+    }
+
+    /// The branches of each `if` and the arms of each `match` around `at` that do not run when the code at `at`
+    /// does, each from its condition or pattern. In a loop that starts after `decl`, they can run in a later pass.
+    fn other_branches(&self, at: usize, decl: usize) -> Vec<(usize, usize)> {
+        let m = &self.m;
+        let Some((_, open, _)) = self.function(at) else { return vec![] };
+        // Where the condition, the body and the end of each branch are.
+        let mut groups: Vec<Vec<(usize, usize, usize)>> = vec![];
+        for own in self.branches.iter().filter(|own| open < own.body && own.body < at) {
+            if matching(m, own.body).is_some_and(|end| at < end) {
+                let chain = self.branches.iter().filter(|branch| branch.chain == own.chain);
+                let parts = chain.filter_map(|branch| {
+                    let condition = branch.gates.last().filter(|gate| gate.1 == branch.body).map_or(branch.body, |gate| gate.0);
+                    Some((condition, branch.body, matching(m, branch.body)?))
+                });
+                groups.push(parts.collect());
+            }
+        }
+        for keyword in words(m, b"match", open, at) {
+            let Some(body) = conditional_body(m, keyword + "match".len()).filter(|&body| body < at) else { continue };
+            groups.push(arms(m, body).into_iter().map(|((pattern, _), (body, end))| (pattern, body, end)).collect());
+        }
+        let around = |&(_, body, end): &(usize, usize, usize)| body <= at && at < end;
+        groups.retain(|group| group.len() > 1 && group.iter().any(around));
+        if groups.is_empty() {
+            return vec![];
+        }
+        let passes: Vec<_> = loops(m).into_iter().filter(|pass| decl < pass.start && pass.repeats(at)).collect();
+        groups.retain(|group| !passes.iter().any(|pass| pass.repeats(group[0].1)));
+        groups.into_iter().flatten().filter(|branch| !around(branch)).map(|(from, _, end)| (from, end)).collect()
+    }
+
+    /// Whether the `let` at `decl` makes an `OsString`: its `push` adds the text as it is, without a separator.
+    fn makes_os_string(&self, decl: usize) -> bool {
+        let m = &self.m;
+        // A parameter has the `{` of the body, and is a path.
+        if !m[decl..].starts_with(b"let") {
+            return false;
+        }
+        let pattern = decl + "let".len();
+        let end = statement_end(m, decl);
+        let eq = let_pattern_end(m, pattern).min(end);
+        let annotation = annotation_start(m, pattern, eq);
+        if annotation < eq {
+            return norm(&m[annotation..eq]).ends_with("OsString");
+        }
+        let made = norm(&m[(eq + 1).min(end)..end]);
+        made.split('(').next().is_some_and(|call| call.contains("OsString::"))
+            || ["into_os_string()", "to_os_string()", "as_os_str().to_owned()"].iter().any(|call| made.ends_with(call))
     }
 
     /// The innermost function that holds `at`.
@@ -784,6 +1578,7 @@ impl Source<'_> {
         let m = &self.m;
         let mut locals: HashMap<usize, Vec<Local>> = HashMap::new();
         let mut out = vec![];
+        let read: HashMap<usize, bool> = self.functions.iter().map(|&(_, open, close)| (open, reads_path(&m[open..close]))).collect();
         for i in 0..m.len() {
             let starts =
                 (m[i].is_ascii_alphabetic() || m[i] == b'_' || m[i] >= 0x80) && !i.checked_sub(1).is_some_and(|j| is_ident(m[j]) || m[j] >= 0x80);
@@ -794,9 +1589,10 @@ impl Source<'_> {
             if before.ends_with(b"::") || (before.ends_with(b".") && !before.ends_with(b"..")) {
                 continue;
             }
-            let Some((at, open, close)) = self.function(i) else { continue };
+            let Some((at, open, close)) = self.function(i).filter(|(_, open, _)| read[open]) else { continue };
             let chain = self.chain(i, close, locals.entry(open).or_insert_with(|| self.locals(at, open, close)));
-            if chain.value.text || chain.text_at.is_some() {
+            let value = &chain.value;
+            if value.text || value.shared || value.given || !value.items.is_empty() || chain.text_at.is_some() {
                 out.push(chain);
             }
         }
@@ -823,11 +1619,20 @@ impl Source<'_> {
             let start = name.len() - name.iter().rev().take_while(|&&c| is_ident(c) || c >= 0x80).count();
             let callee = &before[start..];
             match self.m[i] {
-                b'{' => matches!(before.last(), Some(b'(' | b'[' | b',' | b':')),
+                b'{' => matches!(before.last(), Some(b'(' | b'[' | b',' | b':')) || self.is_branch_value(i, at),
                 _ if callee.is_empty() || callee == b"!" => true,
                 _ => COMPARED_CALLS.contains(&callee) || callee[0].is_ascii_uppercase(),
             }
         })
+    }
+
+    /// Whether the value of the `if` or `else` branch with the `{` at `open` starts at `at`, and this Windows build
+    /// can run the branch.
+    fn is_branch_value(&self, open: usize, at: usize) -> bool {
+        let m = &self.m;
+        let Some(close) = matching(m, open).filter(|_| self.branches.iter().any(|branch| branch.body == open)) else { return false };
+        let (from, _) = block_tail(m, open, close + 1);
+        from <= at && self.active(at) && m[from..at].iter().all(|&c| c == b'&' || c == b'*' || c.is_ascii_whitespace())
     }
 
     /// Assertions on the text of a path whose names `/` separates.
@@ -848,29 +1653,90 @@ impl Source<'_> {
             for (n, &(from, to)) in operands.iter().enumerate() {
                 let compared = chains.iter().filter(|c| from <= c.at && c.at < to && c.value.text && self.exposed(from, c.at));
                 texts.extend(compared.map(|c| (n, &c.value)));
-                let mut i = from;
-                while let Some(quote) = find(&self.m[..to], b"\"", i) {
-                    // Start at the raw prefix so its backslashes stay literal.
-                    let hashes = self.m[..quote].iter().rev().take_while(|&&c| c == b'#').count();
-                    let at = quote.checked_sub(hashes + 1).filter(|&at| self.m[at] == b'r').unwrap_or(quote);
-                    let Some((value, end)) = self.literal_text(at) else { break };
-                    if several_names(&value) && self.exposed(from, at) {
-                        literals.push(n);
-                    }
-                    i = end;
-                }
+                literals.extend(self.literals(from, to).iter().filter(|(at, text)| several_names(text) && self.exposed(from, *at)).map(|_| n));
             }
             let beside = |n: usize| literals.iter().any(|&l| if args.len() == 1 { l == n } else { l != n });
-            let mut offending = texts.into_iter().filter(|&(n, v)| v.slash || beside(n)).peekable();
-            if offending.peek().is_none() {
-                continue;
-            }
-            let bound: Vec<_> = offending.flat_map(|(_, value)| value.bound.iter().copied()).collect();
-            let note = format!("{}! compares the text of a path whose names `/` separates", call.name);
+            let separated = texts.iter().any(|&(n, v)| v.slash || beside(n));
+            let offending: Vec<_> = texts.into_iter().filter(|&(n, v)| v.two_separators() || beside(n)).map(|(_, value)| value).collect();
+            let one_side = self.one_side(chains, args);
+            let (values, what) = match (offending.is_empty(), separated) {
+                (false, true) => (offending, "the text of a path whose names `/` separates"),
+                (false, false) => (offending, "the text of a path joined with a value that can hold `/`"),
+                (true, _) if !one_side.is_empty() => (one_side, "a text from `portable_path` with a text that is not from it"),
+                _ => continue,
+            };
+            let bound: Vec<_> = values.iter().flat_map(|value| value.bound.iter().copied()).collect();
+            let note = format!("{}! compares {what}", call.name);
             let (at, hit) = self.found(call.at, Rule::PathText, &note, &bound);
             out.push((at, self.through(hit, last)));
         }
         out
+    }
+
+    /// The texts of an `assert_eq!` or `assert_ne!` with the operands `args` that one operand has from [`SHARED`]
+    /// while the other has, or can have, the text of a path or of a reply without it. Two tuples or arrays are
+    /// compared item by item, also through a local that has one which is written out.
+    fn one_side<'a>(&self, chains: &'a [Chain], args: &[(usize, usize)]) -> Vec<&'a Value> {
+        let &[left, right] = args else { return vec![] };
+        self.one_side_of(chains, Side::Code(left), Side::Code(right))
+    }
+
+    fn one_side_of<'a>(&self, chains: &'a [Chain], left: Side<'a>, right: Side<'a>) -> Vec<&'a Value> {
+        let (of_left, of_right) = (self.items(chains, left), self.items(chains, right));
+        if !of_left.is_empty() && of_left.len() == of_right.len() {
+            return of_left.into_iter().zip(of_right).flat_map(|(left, right)| self.one_side_of(chains, left, right)).collect();
+        }
+        let compared = |side: Side<'a>| match side {
+            Side::Code((from, to)) => {
+                let texts: Vec<_> = chains.iter().filter(|c| from <= c.at && c.at < to && self.exposed(from, c.at)).collect();
+                let partly = self.partly_shared(&texts, from);
+                (texts.into_iter().map(|c| (&c.value, &c.value)).collect::<Vec<_>>(), partly)
+            }
+            Side::Item { value, local } => (vec![(value, local)], value.partly),
+        };
+        let ((in_left, left_partly), (in_right, right_partly)) = (compared(left), compared(right));
+        let shared = |texts: &[(&Value, &Value)]| texts.iter().any(|(value, _)| value.shared);
+        let other = |texts: &[(&Value, &Value)], partly: bool| partly || !shared(texts) && texts.iter().any(|(value, _)| value.is_not_shared());
+        let one = shared(&in_left) && other(&in_right, right_partly) || shared(&in_right) && other(&in_left, left_partly);
+        if one { in_left.into_iter().chain(in_right).map(|(_, local)| local).collect() } else { vec![] }
+    }
+
+    /// The items of the tuple or the array that is the whole of `side`, or that the local there has, else none.
+    fn items<'a>(&self, chains: &'a [Chain], side: Side<'a>) -> Vec<Side<'a>> {
+        let (value, local) = match side {
+            Side::Item { value, local } => (value, local),
+            Side::Code((from, to)) => {
+                let m = &self.m;
+                let start = from + m[from..to].iter().take_while(|&&c| matches!(c, b'&' | b'*') || c.is_ascii_whitespace()).count();
+                let written = match m[start..to].iter().position(|&c| c == b'!').map(|len| &m[start..start + len]) {
+                    Some(b"vec") => listed_items(m, (start + "vec!".len(), to)),
+                    Some(b"json") => return self.items(chains, Side::Code(block_tail(m, start + "json!".len(), to))),
+                    _ => listed_items(m, (start, to)),
+                };
+                if !written.is_empty() {
+                    return written.into_iter().map(Side::Code).collect();
+                }
+                let is_whole = |c: &&Chain| c.at == start && skip_ws(&m[..to], c.end) >= to && !m[c.at..c.end].contains(&b'!');
+                let Some(own) = chains.iter().find(is_whole) else { return vec![] };
+                (&own.value, &own.value)
+            }
+        };
+        value.items.iter().map(|value| Side::Item { value, local }).collect()
+    }
+
+    /// Whether one of `texts`, those of the operand at `from`, is only in part from [`SHARED`], or the operand is an
+    /// array or an `if` with an item or a branch from it and another one that is not.
+    fn partly_shared(&self, texts: &[&Chain], from: usize) -> bool {
+        let m = &self.m;
+        let start = from + m[from..].iter().take_while(|&&c| c == b'&' || c.is_ascii_whitespace()).count();
+        let is_item = |c: &&&Chain| {
+            let around = enclosing_open(m, c.at);
+            let in_branch = self.branches.iter().any(|branch| branch.chain == start && around == Some(branch.body));
+            in_branch || m.get(start) == Some(&b'[') && around == Some(start)
+        };
+        let items: Vec<&Value> = texts.iter().filter(is_item).map(|c| &c.value).collect();
+        let mixed = items.iter().any(|item| item.shared) && items.iter().any(|item| item.is_not_shared());
+        mixed || texts.iter().any(|c| c.value.partly)
     }
 
     /// `==` and `!=` on the text of a path `checked` accepts there, unless the other side is a
@@ -946,7 +1812,7 @@ impl Source<'_> {
         let mut out = vec![];
         for &(at, open, close) in self.functions.iter().filter(|&&(at, _, _)| in_test(at)) {
             let signature = &m[at..open];
-            if !contains(signature, b"->") || signature.trim_ascii_end().ends_with(b"bool") {
+            if !contains(signature, b"->") || signature.trim_ascii_end().ends_with(b"bool") || !contains(&m[open..close], b"canonicalize") {
                 continue;
             }
             let locals = self.locals(at, open, close);
@@ -989,7 +1855,8 @@ impl Source<'_> {
             let Some(&first) = call.args.first() else { continue };
             let Some((template, _)) = self.literal_text(skip_ws(m, first.0)) else { continue };
             let places = before_separator(&template);
-            let Some((at, open, close)) = self.function(call.at).filter(|_| !places.is_empty()) else { continue };
+            let used = |&(_, open, close): &(usize, usize, usize)| !places.is_empty() && reads_path(&m[open..close]);
+            let Some((at, open, close)) = self.function(call.at).filter(used) else { continue };
             let locals = &*locals.entry(open).or_insert_with(|| self.locals(at, open, close));
             let args: Vec<_> = call.args[1..].iter().map(|&(from, to)| format_argument(m, from, to)).collect();
             for (place, name) in places {
@@ -1010,8 +1877,31 @@ impl Source<'_> {
     }
 }
 
+/// The name that the parameter or pattern `param` binds, without a `&` or `mut` before it and a type after it. It is
+/// empty for a closure without parameters.
+fn plain_name(param: &[u8]) -> Option<&[u8]> {
+    let mut name = param.split(|&c| c == b':').next()?.trim_ascii();
+    while let Some(rest) = name.strip_prefix(b"&").or_else(|| name.strip_prefix(b"mut ")) {
+        name = rest.trim_ascii_start();
+    }
+    name.iter().all(|&c| is_ident(c) || c >= 0x80).then_some(name)
+}
+
+/// The names that the `pattern` of a loop or a closure binds, and the place of each in a tuple. Other patterns
+/// give none.
+fn element_names(pattern: &[u8]) -> Vec<(String, Option<usize>)> {
+    let text = |name: &[u8]| String::from_utf8_lossy(name).into_owned();
+    let pattern = pattern.trim_ascii();
+    let bare = pattern.strip_prefix(b"&").unwrap_or(pattern);
+    if let Some(inner) = bare.strip_prefix(b"(").and_then(|inner| inner.strip_suffix(b")")) {
+        let places = split_args(inner, 0, inner.len()).into_iter().enumerate();
+        return places.filter_map(|(i, (from, to))| Some((text(plain_name(&inner[from..to])?), Some(i)))).collect();
+    }
+    plain_name(pattern).filter(|name| !name.is_empty()).map(|name| (text(name), None)).into_iter().collect()
+}
+
 /// The bodies of the closures in `m` from `from`.
-fn closure_bodies(m: &[u8], from: usize) -> Vec<(usize, usize)> {
+pub(super) fn closure_bodies(m: &[u8], from: usize) -> Vec<(usize, usize)> {
     closure_spans(m, from).into_iter().map(|(_, body, close)| (body, close)).collect()
 }
 
@@ -1109,7 +1999,7 @@ fn operand_boundary(m: &[u8], from: usize, backward: bool) -> usize {
 }
 
 /// The exclusive end of a return operand, including balanced block expressions.
-fn return_operand_end(m: &[u8], mut at: usize) -> usize {
+pub(super) fn return_operand_end(m: &[u8], mut at: usize) -> usize {
     while let Some(&c) = m.get(at) {
         match c {
             b';' | b',' | b')' | b']' | b'}' => return at,
@@ -1145,9 +2035,24 @@ fn condition_clauses(m: &[u8], from: usize, to: usize) -> Vec<(usize, usize)> {
 /// The optional name and the value range of a format argument.
 fn format_argument(m: &[u8], from: usize, to: usize) -> (&[u8], usize, usize) {
     let start = skip_ws(&m[..to], from);
+    let start = if m[start..to].starts_with(b"r#") { start + 2 } else { start };
     let end = start + m[start..to].iter().take_while(|&&c| is_ident(c) || c >= 0x80).count();
     let eq = skip_ws(&m[..to], end);
     if start < end && is_assignment(&m[..to], eq) { (&m[start..end], eq + 1, to) } else { (b"", from, to) }
+}
+
+/// Whether `name` is written as the name of a constant, as `STEM` or `N`.
+fn is_constant(name: &[u8]) -> bool {
+    name.first().is_some_and(u8::is_ascii_uppercase) && !name.iter().any(u8::is_ascii_lowercase)
+}
+
+/// What `locals[own]` is at `at`. After the branches of an `if` or a `match`, that includes what a `push` in
+/// another of them made of it.
+fn value_at(locals: &[Local], own: usize, at: usize) -> Value {
+    let local = &locals[own];
+    let same = |other: &&Local| other.name == local.name && other.decl == local.decl;
+    let beside = locals[..own].iter().filter(same).filter(|other| other.holds_at(at) && in_regions(&other.except, local.from));
+    beside.fold(local.value.clone(), |value, other| Value { path: value.path, ..value.either(other.value.clone()) })
 }
 
 /// Whether the literal `text` names a file in a folder: a `/` between two names, and neither a URL
@@ -1197,6 +2102,13 @@ mod tests {
         hits_in("crates/x/src/tests.rs", &format!("#[test]\nfn t() {{\n    {body}\n}}\n"))
     }
 
+    /// The lines from 3 to 11 whose change counts as a change of the `path-text` hit in a test with `body` from line 3.
+    fn counted(body: &str) -> Vec<usize> {
+        let hits = lint_file("crates/x/src/tests.rs", &format!("#[test]\nfn t() {{\n    {body}\n}}\n"), &Ctx::default());
+        let hit = hits.iter().find(|hit| hit.rule == Rule::PathText).unwrap();
+        (3..12).filter(|&line| touches(hit, Some(&[line].into()))).collect()
+    }
+
     #[test]
     fn path_text_reports_the_text_of_a_path_one_join_built() {
         let hit = [(3, "path-text")];
@@ -1221,6 +2133,90 @@ mod tests {
     }
 
     #[test]
+    fn path_text_reports_the_text_of_a_path_one_push_built() {
+        let text = "assert_eq!(link(&s), p.to_string_lossy());";
+        assert_eq!(in_test(&format!("let mut p = root.clone();\n    p.push(\"main/b.png\");\n    {text}")), [(5, "path-text")]);
+        assert_eq!(in_test(&format!("let mut p = root.clone();\n    p.push(format!(\"main/{{n}}.png\"));\n    {text}")), [(5, "path-text")]);
+        let later =
+            "let mut p = root.clone();\n    p.push(\"main/b.png\");\n    let shown = p.display().to_string();\n    assert_eq!(link(&s), shown);";
+        assert_eq!(in_test(later), [(6, "path-text")], "a local that holds the text");
+        assert_eq!(in_test(&format!("let mut p = root.clone();\n    {text}\n    p.push(\"main/b.png\");")), [], "read before the push");
+        assert_eq!(
+            in_test(&format!("let mut p = root.clone();\n    p.push(\"main\");\n    p.push(\"b.png\");\n    {text}")),
+            [],
+            "one name at a time"
+        );
+        assert_eq!(
+            in_test(&format!("let mut p = root.clone();\n    p.push(\"main/b.png\");\n    p = root.join(\"b.png\");\n    {text}")),
+            [],
+            "set again"
+        );
+        assert_eq!(in_test(&format!("let p = root.clone();\n    s.p.push(\"main/b.png\");\n    {text}")), [], "the field of another value");
+        let inner = "let p = root.clone();\n    {\n        let mut p = root.clone();\n        p.push(\"main/b.png\");\n    }\n    ";
+        assert_eq!(in_test(&format!("{inner}{text}")), [], "another path of that name");
+        assert_eq!(in_test("let mut names = vec![];\n    names.push(\"main/b.png\");\n    assert_eq!(names, [\"main/b.png\"]);"), [], "a list");
+    }
+
+    /// The `push` of an `OsString` adds the text as it is, with the same slash on every system.
+    #[test]
+    fn path_text_leaves_out_a_push_to_an_os_string() {
+        let pushed = |made: &str| in_test(&format!("let mut p{made};\n    p.push(\"main/b.png\");\n    assert_eq!(link(&s), p.to_string_lossy());"));
+        for made in [
+            " = OsString::new()",
+            " = std::ffi::OsString::from(\"card\")",
+            ": OsString = start()",
+            " = root.clone().into_os_string()",
+            " = name.to_os_string()",
+            " = root.as_os_str().to_owned()",
+        ] {
+            assert_eq!(pushed(made), [], "{made}");
+        }
+        for made in [
+            " = PathBuf::from(OsString::from(\"card\"))",
+            ": PathBuf = start()",
+            ": PathBuf = \"card\".into()",
+            ": PathBuf = OsString::from(\"card\").into()",
+            " = root.join(name.to_os_string())",
+        ] {
+            assert_eq!(pushed(made), [(5, "path-text")], "{made}");
+        }
+    }
+
+    #[test]
+    fn path_text_follows_a_push_in_a_closure_that_runs() {
+        let text = "assert_eq!(link(&s), p.to_string_lossy());";
+        let after = |code: &str| in_test(&format!("let mut p = root.clone();\n    {code}\n    {text}"));
+        assert_eq!(after("let mut add = || p.push(\"main/b.png\");\n    add();"), [(6, "path-text")], "the closure runs");
+        assert_eq!(after("let _later = || p.push(\"main/b.png\");"), [], "the closure does not run");
+        assert_eq!(after("let _later = || { p.push(\"main/b.png\"); };"), [], "nor does one with braces");
+        assert_eq!(after("if deep { p.push(\"main/b.png\"); }"), [(5, "path-text")], "a push that can have run");
+        let set = "p = root.join(\"c.png\");";
+        let in_order = |first: &str, second: &str| after(&format!("let mut change = || {{ {first} {second} }};\n    change();"));
+        assert_eq!(in_order(set, "p.push(\"main/b.png\");"), [(6, "path-text")], "set, then pushed");
+        assert_eq!(in_order("p.push(\"main/b.png\");", set), [], "pushed, then set");
+        assert_eq!(in_order("let mut p = root.clone();", "p.push(\"main/b.png\");"), [], "a path of the closure");
+    }
+
+    /// A change of the `push` or of any call that runs it counts as a change of the hit.
+    #[test]
+    fn a_hit_depends_on_each_call_that_runs_the_push() {
+        let src = "#[test]\nfn t() {\n    let mut p = root.clone();\n    let mut outer = || {\n        let mut inner = ||\n            p.push(\"main/b.png\");\n        inner();\n    };\n    outer();\n    keep();\n    assert_eq!(link(&s), p.to_string_lossy());\n}\n";
+        let hits = lint_file("crates/x/src/tests.rs", src, &Ctx::default());
+        let hit = hits.iter().find(|hit| hit.rule == Rule::PathText).unwrap();
+        let counted: Vec<usize> = (4..12).filter(|&line| touches(hit, Some(&[line].into()))).collect();
+        assert_eq!(counted, [6, 7, 9, 11]);
+    }
+
+    /// Two paths of one `let`, and the text of the one with two names inside a longer condition.
+    #[test]
+    fn path_text_reports_a_path_of_a_tuple_in_a_status() {
+        let body = "let (document, image) = (root.join(\"card.vectorcraft\"), root.join(\"Links/pic.png\"));\n    \
+                    assert!(status.contains(refusal) && status.contains(&*image.to_string_lossy()), \"{status}\");\n    \
+                    assert!(status.contains(&*document.to_string_lossy()), \"{status}\");";
+        assert_eq!(in_test(body), [(4, "path-text")]);
+    }
+
+    #[test]
     fn path_text_leaves_out_paths_and_names_joined_one_at_a_time() {
         assert_eq!(in_test("assert_eq!(link(&s), base.join(\"main\").join(\"b.png\").to_string_lossy());"), []);
         assert_eq!(in_test("assert_eq!(found, base.join(\"main/b.png\"));"), [], "two paths");
@@ -1231,6 +2227,575 @@ mod tests {
         assert_eq!(in_test("assert_eq!(names.join(\"/\"), shown.to_string_lossy());"), [], "a list joined into text");
         let shadowed = "let p = base.join(\"main/b.png\");\n    let seen: Vec<String> = all.iter().map(|p| p.to_string_lossy().into_owned()).collect();\n    assert_eq!(seen.len(), 1);";
         assert_eq!(in_test(shadowed), []);
+    }
+
+    /// A list and a map of the texts of the files that a reply names, compared with what was written.
+    #[test]
+    fn path_text_reports_the_files_of_a_reply_compared_as_text() {
+        let list = "let want: Vec<(String, Vec<u8>)> = at_once[\"files\"]\n        .as_array()\n        .unwrap()\n        .iter()\n        \
+                    .map(|f| root.join(f.as_str().unwrap()))\n        .map(|p| (p.to_string_lossy().into_owned(), std::fs::read(&p).unwrap()))\n        \
+                    .collect();\n    assert_eq!(want.len(), 3, \"{at_once}\");\n    assert_eq!(*files.lock().unwrap(), want);";
+        assert_eq!(in_test(list), [(11, "path-text")]);
+        let map = "let on_disk: BTreeMap<String, Vec<u8>> = want[\"files\"]\n        .as_array()\n        .unwrap()\n        .iter()\n        \
+                   .map(|f| root.join(f.as_str().unwrap()))\n        .map(|f| (f.to_string_lossy().into_owned(), std::fs::read(&f).unwrap()))\n        \
+                   .collect();\n    assert_eq!(on_disk.len(), 4, \"{want}\");\n    \
+                   assert_eq!(files.keys().collect::<Vec<_>>(), on_disk.keys().collect::<Vec<_>>());\n    \
+                   for (path, bytes) in &on_disk {\n        assert!(files[path] == *bytes, \"{path} differs\");\n    }";
+        assert_eq!(in_test(map), [(11, "path-text")]);
+        let paths = list.replace("p.to_string_lossy().into_owned()", "p.clone()");
+        assert_eq!(in_test(&paths), [], "a list of paths");
+        let shared = list.replace("p.to_string_lossy().into_owned()", "portable_path(&p)");
+        assert_eq!(in_test(&shared), [], "the shared function");
+    }
+
+    #[test]
+    fn path_text_reports_a_path_joined_with_a_value_of_several_names() {
+        let compared = "assert_eq!(shown, p.to_string_lossy());";
+        for value in [
+            "reply[\"path\"].as_str().unwrap()",
+            "reply[\"files\"][0].as_str().unwrap()",
+            "&row.path",
+            "name_of(3)",
+            "if web { \"a.svg\" } else { \"sub/a.svg\" }",
+            "format!(\"{}.bak\", reply[\"path\"].as_str().unwrap())",
+            "if cfg!(unix) { \"a.svg\" } else { \"sub/a.svg\" }",
+        ] {
+            assert_eq!(in_test(&format!("let p = root.join({value});\n    {compared}")), [(4, "path-text")], "{value}");
+        }
+        for name in [
+            "if web { \"a.svg\" } else if pdf { \"a.pdf\" } else { \"b.pdf\" }",
+            "if cfg!(windows) { \"a.svg\" } else { \"sub/a.svg\" }",
+            "if cfg!(windows) { \"a.svg\" } else if pdf { \"sub/a.pdf\" } else { \"sub/b.pdf\" }",
+            "\"a.svg\"",
+            "FILE_NAME",
+            "arrowheads::FILE_NAME",
+            "format!(\"{i}.svg\")",
+            "other.file_name().unwrap()",
+            "\"\"",
+        ] {
+            assert_eq!(in_test(&format!("let p = root.join({name});\n    {compared}")), [], "{name}");
+        }
+        for (name, value) in [("PLACE", "PLACE"), ("N", "N"), ("N", "format!(\"{N}.bak\")")] {
+            let constant = |text: &str| {
+                let test = format!("#[test]\nfn t() {{\n    assert_eq!(shown, root.join({value}).to_string_lossy());\n}}\n");
+                hits_in("crates/x/src/tests.rs", &format!("const {name}: &str = \"{text}\";\n{test}"))
+            };
+            assert_eq!(constant("sub/a.png"), [(4, "path-text")], "{value}");
+            assert_eq!(constant("a.png"), [], "{value}");
+        }
+        // A generic parameter of the name does not take the value of the item after its function.
+        let generic = "const N: &str = \"a.svg\";\nfn of<const N: usize>(row: [u8; N]) {}\nstatic OTHER: &str = \"sub/a.svg\";\n";
+        let test = "#[test]\nfn t() {\n    assert_eq!(shown, root.join(N).to_string_lossy());\n}\n";
+        assert_eq!(hits_in("crates/x/src/tests.rs", &format!("{generic}{test}")), []);
+        for (value, hits) in [
+            ("if cfg!(windows) { \"a\" } else { \"sub/a\" }", vec![]),
+            ("if cfg!(windows) { \"sub/a\" } else { \"a\" }", vec![(4, "path-text")]),
+            ("if cfg!(debug_assertions) { \"sub/a\" } else { \"a\" }", vec![(4, "path-text")]),
+        ] {
+            let src = format!("const STEM: &str = {value};\n#[test]\nfn t() {{\n    assert_eq!(shown, root.join(STEM).to_string_lossy());\n}}\n");
+            assert_eq!(hits_in("crates/x/src/tests.rs", &src), hits, "{value}");
+        }
+        let pushed = "let mut p = PathBuf::from(&root);\n    p.push(reply[\"path\"].as_str().unwrap());\n    ";
+        assert_eq!(in_test(&format!("{pushed}{compared}")), [(5, "path-text")], "a push");
+        let given = "let p = root.join(reply[\"path\"].as_str().unwrap());\n    ";
+        assert_eq!(in_test(&format!("{given}assert!(p.to_str().unwrap() == shown);")), [(4, "path-text")], "beside ==");
+        for fine in [
+            "assert_eq!(Path::new(&shown), p);",
+            "assert_eq!(a, b, \"{}\", p.display());",
+            "let out = run(json!({\"path\": p.to_string_lossy()}));\n    assert_eq!(out[\"n\"], 1);",
+            "assert_eq!(p.file_name().unwrap().to_string_lossy(), \"a.svg\");",
+            "let all = vec![p.display().to_string()];\n    assert_eq!(all.len(), 1);",
+        ] {
+            assert_eq!(in_test(&format!("{given}{fine}")), [], "{fine}");
+        }
+    }
+
+    #[test]
+    fn path_text_follows_loops_and_lists() {
+        let each = |list: &str| in_test(&format!("for name in {list} {{\n        assert_eq!(shown, root.join(name).to_string_lossy());\n    }}"));
+        assert_eq!(each("reply[\"files\"].as_array().unwrap().iter().filter_map(|f| f.as_str())"), [(4, "path-text")]);
+        assert_eq!(each("[\"a.svg\", \"sub/b.svg\"]"), [(4, "path-text")], "one of the literals has two names");
+        for list in ["[\"a.svg\", \"b.svg\"]", "NAMES", "[\"a.svg\"].iter()"] {
+            assert_eq!(each(list), [], "{list}");
+        }
+        let pair = |first: &str| {
+            in_test(&format!(
+                "for (name, size) in [(\"{first}\", size(1)), (\"b.svg\", size(2))] {{\n        assert_eq!(shown, root.join(name).to_string_lossy());\n    }}"
+            ))
+        };
+        assert_eq!(pair("sub/a.svg"), [(4, "path-text")]);
+        assert_eq!(pair("a.svg"), []);
+        let filled = |name: &str| {
+            in_test(&format!(
+                "let mut want = vec![];\n    for f in reply[\"files\"].as_array().unwrap() {{\n        want.push(root.join({name}).display().to_string());\n    }}\n    assert_eq!(written, want);"
+            ))
+        };
+        assert_eq!(filled("f.as_str().unwrap()"), [(7, "path-text")], "a list filled in a loop");
+        assert_eq!(filled("\"a.svg\""), []);
+        // The names that a test adds to a list one by one.
+        let added = |start: &str, adds: &str| {
+            in_test(&format!(
+                "let mut names = {start}; {adds}\n    for n in names {{\n        assert_eq!(shown, root.join(n).to_string_lossy());\n    }}"
+            ))
+        };
+        let hit = [(5, "path-text")];
+        for start in ["vec![]", "Vec::new()", "vec![\"b.svg\"]"] {
+            assert_eq!(added(start, "names.push(\"a.svg\");"), [], "{start}");
+            assert_eq!(added(start, "names.insert(0, \"a.svg\");"), [], "{start}");
+            assert_eq!(added(start, "if web { names.push(\"a.svg\"); }"), [], "{start}");
+            assert_eq!(added(start, "names.push(\"a.svg\"); names.push(\"sub/a.svg\");"), hit, "{start}");
+            assert_eq!(added(start, "names.push(\"a.svg\"); names.push(reply[\"path\"].as_str().unwrap());"), hit, "{start}");
+            assert_eq!(added(start, "names.push(name_of(3)); names.push(\"a.svg\");"), hit, "{start}");
+        }
+        assert_eq!(added("names_of(3)", "names.push(\"a.svg\");"), hit, "a list with other names");
+        let any = |list: &str| in_test(&format!("assert!({list}.iter().any(|n| root.join(n).to_string_lossy() == shown));"));
+        assert_eq!(any("reply[\"files\"].as_array().unwrap()"), [(3, "path-text")]);
+        assert_eq!(any("[\"a.svg\", \"b.svg\"]"), []);
+    }
+
+    /// A `push` reaches what runs after it, and no other branch of the same `if` or `match`.
+    #[test]
+    fn path_text_keeps_a_push_out_of_the_other_branches() {
+        let compared = "assert_eq!(shown, p.to_string_lossy());";
+        let after = |code: &str| in_test(&format!("let mut p = PathBuf::from(&root);\n    {code}"));
+        for name in ["\"sub/a.png\"", "reply[\"path\"].as_str().unwrap()"] {
+            let other = format!("if web {{\n        p.push({name});\n    }} else {{\n        {compared}\n    }}");
+            assert_eq!(after(&other), [], "{name} in the other branch");
+            let arm = format!("match web {{\n        true => p.push({name}),\n        false => {{ {compared} }}\n    }}");
+            assert_eq!(after(&arm), [], "{name} in the other arm");
+            let condition = format!("if web {{\n        p.push({name});\n    }} else if p.to_string_lossy() == shown {{\n        keep();\n    }}");
+            assert_eq!(after(&condition), [], "{name} before a later condition");
+            let later = format!("if web {{\n        p.push({name});\n    }} else {{\n        p.push(\"a.png\");\n    }}\n    {compared}");
+            assert_eq!(after(&later), [(9, "path-text")], "{name} before the comparison");
+            let own = format!("if web {{\n        p.push(\"a.png\");\n    }} else {{\n        p.push({name});\n        {compared}\n    }}");
+            assert_eq!(after(&own), [(8, "path-text")], "{name} in the same branch");
+            let pass = format!(
+                "for web in [true, false] {{\n        if web {{\n            p.push({name});\n        }} else {{\n            {compared}\n        }}\n    }}"
+            );
+            assert_eq!(after(&pass), [(8, "path-text")], "{name} in an earlier pass");
+        }
+    }
+
+    /// The literal that gives a path its names counts as a part of the hit, and so does each `push` that can.
+    #[test]
+    fn a_hit_depends_on_the_names_that_a_path_is_joined_with() {
+        let compared = "assert_eq!(shown, p.to_string_lossy());";
+        let pushed = format!("let suffix = \"sub/a.png\";\n    keep();\n    let mut p = PathBuf::from(&root);\n    p.push(suffix);\n    {compared}");
+        assert_eq!(counted(&pushed), [3, 5, 6, 7]);
+        let joined = format!("let suffix = \"sub/a.png\";\n    keep();\n    let p = root.join(suffix);\n    {compared}");
+        assert_eq!(counted(&joined), [3, 5, 6]);
+        let written = format!("let stem = \"sub/a\";\n    keep();\n    let p = root.join(format!(\"{{stem}}.png\"));\n    {compared}");
+        assert_eq!(counted(&written), [3, 5, 6]);
+        let pushes = "let mut p = PathBuf::from(&root);\n    if web {\n        p.push(first);\n    } else {\n        p.push(second);\n";
+        let after = counted(&format!("{pushes}    }}\n    {compared}"));
+        assert!(after.contains(&5) && after.contains(&7), "{after:?}");
+        let within = counted(&format!("{pushes}        {compared}\n    }}"));
+        assert!(!within.contains(&5) && within.contains(&7), "{within:?}");
+    }
+
+    /// A path joined with itself comes from each binding once.
+    #[test]
+    fn a_path_joined_with_itself_names_each_binding_once() {
+        let joins = "    let p = p.join(&p);\n".repeat(8);
+        let src = format!("#[test]\nfn t() {{\n    let p = root.join(first);\n{joins}    assert_eq!(shown, p.to_string_lossy());\n}}\n");
+        let hits = lint_file("crates/x/src/tests.rs", &src, &Ctx::default());
+        let hit = hits.iter().find(|hit| hit.rule == Rule::PathText).unwrap();
+        assert!(hit.gates.len() < 64, "{} lines for 9 bindings", hit.gates.len());
+    }
+
+    /// A text with a separator keeps it in a `format!`.
+    #[test]
+    fn path_text_follows_a_separator_through_a_format() {
+        let named = |stem: &str| {
+            in_test(&format!("let stem = {stem};\n    let p = root.join(format!(\"{{stem}}.png\"));\n    assert_eq!(shown, p.to_string_lossy());"))
+        };
+        for stem in ["\"sub/a\"", "format!(\"sub/{i}\")"] {
+            assert_eq!(named(stem), [(5, "path-text")], "{stem}");
+        }
+        for stem in ["\"a\"", "format!(\"a{i}\")"] {
+            assert_eq!(named(stem), [], "{stem}");
+        }
+        let written = |text: &str| {
+            in_test(&format!("let stem = \"sub/a\";\n    let p = root.join(format!({text}));\n    assert_eq!(shown, p.to_string_lossy());"))
+        };
+        assert_eq!(written("\"{stem:?}.png\""), [(5, "path-text")]);
+        assert_eq!(written("\"{{stem}}.png\""), [], "braces that are written");
+        assert_eq!(written("\"{stem}.png\", stem = \"b\""), [], "an argument of that name");
+    }
+
+    #[test]
+    fn path_text_uses_constants_from_the_windows_build() {
+        for name in [r#"format!("{STEM}.png")"#, r#"format!("{name}.png", name = STEM)"#, "STEM"] {
+            let compared = format!("#[test]\nfn t() {{\n    let p = root.join({name});\n    assert_eq!(shown, p.to_string_lossy());\n}}\n");
+            for (off, on) in [("unix", "windows"), ("not(test)", "test")] {
+                let check = |disabled, active| {
+                    let src =
+                        format!("#[cfg({off})]\nconst STEM: &str = \"{disabled}\";\n#[cfg({on})]\nconst STEM: &str = \"{active}\";\n{compared}");
+                    hits_in("crates/x/src/tests.rs", &src)
+                };
+                assert_eq!(check("sub/a", "a"), [], "{off}, {name}");
+                assert_eq!(check("a", "sub/a"), [(8, "path-text")], "{on}, {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn path_text_uses_the_constant_in_scope_at_the_join() {
+        let check = |src: &str| hits_in("crates/x/src/tests.rs", src);
+        let declarations = r#"#[cfg(unix)]
+const STEM: &str = "a";
+mod helper { pub(super) const STEM: &str = "sub/a"; }
+#[cfg(windows)]
+const STEM: &str = "a";
+"#;
+        for name in [r#"format!("{STEM}.png")"#, r#"format!("{name}.png", name = STEM)"#, "STEM"] {
+            let compared = format!("assert_eq!(shown, root.join({name}).to_string_lossy());");
+            let tests = format!(
+                "#[test]\nfn t() {{\n    {compared}\n    {{\n        {compared}\n        const STEM: &str = \"sub/b\";\n    }}\n    {compared}\n}}\n"
+            );
+            assert_eq!(check(&format!("{declarations}{tests}")), [(10, "path-text")], "{name}");
+
+            let imports = r#"mod plain { pub(super) const STEM: &str = "a"; }
+mod nested { pub(super) static STEM: &str = "sub/a"; }
+#[cfg(unix)]
+use plain::STEM;
+#[cfg(windows)]
+use nested::STEM;
+"#;
+            let test = format!("#[test]\nfn t() {{\n    {compared}\n}}\n");
+            assert_eq!(check(&format!("{imports}{test}")), [(9, "path-text")], "{name}");
+        }
+        for name in [r#"format!("{}.png", helper::STEM)"#, "helper::STEM"] {
+            let test = format!("#[test]\nfn t() {{\n    assert_eq!(shown, root.join({name}).to_string_lossy());\n}}\n");
+            assert_eq!(check(&format!("{declarations}{test}")), [(8, "path-text")], "{name}");
+        }
+    }
+
+    #[test]
+    fn path_text_knows_the_constants_of_a_type_and_those_that_a_feature_chooses() {
+        let test = |name: &str| format!("#[test]\nfn t() {{\n    assert_eq!(shown, root.join({name}).to_string_lossy());\n}}\n");
+        let owned = "impl Plain { const STEM: &str = \"a\"; }\nimpl Kit for Case { const STEM: &str = \"sub/a\"; }\n";
+        assert_eq!(hits_in("crates/x/src/tests.rs", &format!("{owned}{}", test("Case::STEM"))), [(5, "path-text")]);
+        assert_eq!(hits_in("crates/x/src/tests.rs", &format!("{owned}{}", test("Plain::STEM"))), []);
+        let chosen = |one: &str, other: &str| {
+            let src = format!(
+                "#[cfg(feature = \"web\")]\nconst STEM: &str = \"{one}\";\n#[cfg(not(feature = \"web\"))]\nconst STEM: &str = \"{other}\";\n{}",
+                test("STEM")
+            );
+            hits_in("crates/x/src/tests.rs", &src)
+        };
+        for (one, other) in [("sub/a", "alt/a"), ("sub/a", "a"), ("a", "sub/a")] {
+            assert_eq!(chosen(one, other), [(7, "path-text")], "{one}, {other}");
+        }
+        assert_eq!(chosen("a", "b"), []);
+    }
+
+    #[test]
+    fn path_text_follows_a_constant_through_its_aliases() {
+        let stem = r#"const STEM: &str = "sub/a.png";"#;
+        for (aliases, name, count) in [
+            ("const ALIAS: &str = STEM;", "ALIAS", 1),
+            ("const N: &str = STEM;", "N", 1),
+            ("const ALIAS: &str = OTHER; const OTHER: &str = (STEM);", "ALIAS", 1),
+            ("static ALIAS: &&str = &STEM;", "ALIAS", 1),
+            ("const FILES: &[&str] = &[\"b.png\", STEM];", "FILES[1]", 1),
+            ("mod names { pub(super) const OTHER: &str = super::STEM; } const ALIAS: &str = names::OTHER;", "ALIAS", 1),
+            ("impl Case { const OWN: &str = STEM; const ALIAS: &str = Self::OWN; }", "Case::ALIAS", 1),
+            ("const ALIAS: &str = STEM;", "format!(\"{ALIAS}.bak\")", 1),
+            // A number that comes from the text holds no separator.
+            ("const SIZE: usize = STEM.len();", "format!(\"{SIZE}.png\")", 0),
+            // Names that lead back to themselves end the search.
+            ("const ALIAS: &str = OTHER; const OTHER: &str = ALIAS;", "ALIAS", 0),
+        ] {
+            let check = |stem: &str| {
+                let test = format!("#[test]\nfn t() {{\n    assert_eq!(shown, root.join({name}).to_string_lossy());\n}}\n");
+                hits_in("crates/x/src/tests.rs", &format!("{stem} {aliases}\n{test}"))
+            };
+            assert_eq!(check(stem), vec![(4, "path-text"); count], "{aliases}, {name}");
+            assert_eq!(check(&stem.replace("sub/", "")), [], "{aliases}, {name}");
+        }
+    }
+
+    #[test]
+    fn a_hit_depends_on_the_constant_behind_an_alias() {
+        let src = "const STEM: &str = \"sub/a.png\";\nconst ALIAS: &str = STEM;\nconst OTHER: &str = \"b\";\n#[test]\nfn t() {\n    assert_eq!(shown, root.join(ALIAS).to_string_lossy());\n}\n";
+        let hits = lint_file("crates/x/src/tests.rs", src, &Ctx::default());
+        let hit = hits.iter().find(|hit| hit.rule == Rule::PathText).unwrap();
+        let counted: Vec<usize> = (1..=3).filter(|&line| touches(hit, Some(&[line].into()))).collect();
+        assert_eq!(counted, [1, 2]);
+    }
+
+    #[test]
+    fn path_text_counts_changes_to_the_constant_that_supplies_a_separator() {
+        for name in [r#"format!("{STEM}.png")"#, r#"format!("{name}.png", name = STEM)"#, "STEM"] {
+            let src = format!(
+                "#[cfg(windows)]\nconst STEM: &str =\n    \"sub/a\";\nconst OTHER: &str = \"unused\";\n#[test]\nfn t() {{\n    let p = root.join({name});\n    assert_eq!(shown, p.to_string_lossy());\n}}\n"
+            );
+            assert_eq!(hits_in("crates/x/src/tests.rs", &src.replace("sub/a", "a")), [], "{name}");
+            let hits = lint_file("crates/x/src/tests.rs", &src, &Ctx::default());
+            let hit = hits.iter().find(|hit| hit.rule == Rule::PathText).unwrap();
+            for line in [1, 2, 3] {
+                assert!(touches(hit, Some(&[line].into())), "{name}, line {line}");
+            }
+            assert!(!touches(hit, Some(&[4].into())), "{name}");
+        }
+    }
+
+    #[test]
+    fn format_rules_give_raw_named_arguments_precedence_over_captures() {
+        assert_eq!(
+            in_test(r#"let stem = "sub/a"; let p = root.join(format!("{stem}.png", r#stem = "b")); assert_eq!(shown, p.to_string_lossy());"#),
+            []
+        );
+        assert_eq!(in_test(r#"let stem = dir.display(); format!("{stem}/a.png", r#stem = "b");"#), []);
+        assert_eq!(in_test(r#"let stem = "b"; format!("{stem}/a.png", r#stem = dir.display());"#), [(3, "path-format")]);
+    }
+
+    /// A name means what the innermost closure, loop or `let` around it gives it, however the closure is written.
+    #[test]
+    fn path_text_takes_the_name_that_is_in_force() {
+        let names = "let names: Vec<&str> = reply[\"files\"].as_array().unwrap().iter().filter_map(|f| f.as_str()).collect();\n    ";
+        let hit = [(4, "path-text")];
+        for closure in [
+            "|n| root.join(n).display().to_string()",
+            "|&n| root.join(n).display().to_string()",
+            "move |n: &str| { let p = root.join(n); p.display().to_string() }",
+        ] {
+            assert_eq!(in_test(&format!("{names}assert_eq!(written, names.iter().map({closure}).collect::<Vec<_>>());")), hit, "{closure}");
+            assert_eq!(in_test(&format!("{names}assert_eq!(written, [\"a.svg\"].iter().map({closure}).collect::<Vec<_>>());")), [], "{closure}");
+        }
+        let inner = "for n in &names {\n        for n in [\"a.svg\"] {\n            assert_eq!(shown, root.join(n).to_string_lossy());\n        }\n        assert_eq!(shown, root.join(n).to_string_lossy());\n    }";
+        assert_eq!(in_test(&format!("{names}{inner}")), [(8, "path-text")]);
+        let bound = "for n in &names {\n        let n = \"a.svg\";\n        assert_eq!(shown, root.join(n).to_string_lossy());\n    }";
+        assert_eq!(in_test(&format!("{names}{bound}")), []);
+        for list in ["[]", "[\"a.svg\"]", "0..3"] {
+            let each = format!("for n in {list} {{\n        assert_eq!(shown, root.join(format!(\"{{n}}\")).to_string_lossy());\n    }}");
+            assert_eq!(in_test(&each), [], "{list}");
+        }
+    }
+
+    /// The code that reads and writes files can compare a text that it was given.
+    #[test]
+    fn path_text_follows_lists_in_tests_only() {
+        let src =
+            "fn other(t: &str) -> Option<String> {\n    real(t).map(|real| plain(real).to_string_lossy().into_owned()).filter(|real| real != t)\n}\n";
+        assert_eq!(hits_in("crates/engine/src/file_access.rs", src), []);
+    }
+
+    /// The text of `portable_path` has `/` on Windows too, so the other side needs it as well.
+    #[test]
+    fn path_text_reports_a_comparison_with_one_side_from_the_shared_function() {
+        for other in ["reply[\"path\"]", "q.to_string_lossy()", "reply[\"path\"].as_str().unwrap()"] {
+            assert_eq!(in_test(&format!("assert_eq!({other}, portable_path(&p));")), [(3, "path-text")], "{other}");
+            assert_eq!(in_test(&format!("assert_ne!(portable_path(&p), {other});")), [(3, "path-text")], "{other}");
+        }
+        for other in ["portable_path(reply[\"path\"].as_str().unwrap())", "vectorcraft_testkit::portable_path(q)", "\"sub/a.svg\"", "want"] {
+            assert_eq!(in_test(&format!("assert_eq!({other}, portable_path(root.join(reply[\"name\"].as_str().unwrap())));")), [], "{other}");
+        }
+        let lists = "let want: Vec<String> = paths.iter().map(portable_path).collect();\n    assert_eq!(reply[\"files\"], json!(want));";
+        assert_eq!(in_test(lists), [(4, "path-text")], "a list of them");
+    }
+
+    #[test]
+    fn path_text_follows_the_shared_function_into_a_list_that_a_test_fills() {
+        for (list, add) in [
+            ("vec![]", "push(portable_path(&p))"),
+            ("Vec::new()", "push(portable_path(&p))"),
+            ("vec![]", "insert(0, portable_path(&p))"),
+            ("BTreeSet::new()", "insert(portable_path(&p))"),
+            ("BTreeMap::new()", "insert(portable_path(&p), 3)"),
+        ] {
+            let filled = |other: &str| in_test(&format!("let mut xs = {list};\n    xs.{add};\n    assert_eq!({other}, json!(xs));"));
+            assert_eq!(filled("reply[\"files\"]"), [(5, "path-text")], "{list}, {add}");
+            assert_eq!(filled("json!([portable_path(&q)])"), [], "{list}, {add}");
+        }
+    }
+
+    /// A path that a method takes out of a list changes as a path, and the list that a method gives back does not.
+    #[test]
+    fn path_text_follows_one_item_of_a_list() {
+        let pushed = |item: &str| {
+            in_test(&format!("let mut p = [PathBuf::from(\"out\")]{item};\n    p.push(\"sub/a.png\");\n    assert_eq!(shown, p.to_string_lossy());"))
+        };
+        for item in ["[0]", ".first().unwrap().clone()", ".last().cloned().unwrap()", ".into_iter().next().unwrap()"] {
+            assert_eq!(pushed(item), [(5, "path-text")], "{item}");
+        }
+        let text =
+            |item: &str| in_test(&format!("let text = vec![root.join(\"sub/a.png\").display().to_string()]{item};\n    assert_eq!(shown, text);"));
+        for item in ["", ".first().unwrap()", ".iter().rev().next().unwrap()"] {
+            assert_eq!(text(item), [(4, "path-text")], "{item}");
+        }
+        let names = |from: &str| {
+            in_test(&format!(
+                "let mut names = [\"a.svg\"]{from};\n    names.push(\"sub/b.svg\");\n    for n in names {{\n        assert_eq!(shown, root.join(n).to_string_lossy());\n    }}"
+            ))
+        };
+        assert_eq!(names(".to_vec()"), [(6, "path-text")]);
+    }
+
+    /// Two lists are compared by the places of their items, also when a local has one of them.
+    #[test]
+    fn path_text_compares_the_items_of_a_list_in_a_local() {
+        let (same, mixed) = ("[portable_path(&p), q.to_string_lossy().into_owned()]", "[portable_path(&p), portable_path(&q)]");
+        let other = "[portable_path(&r), s.to_string_lossy().into_owned()]";
+        let hit = [(4, "path-text")];
+        for (list, compared) in [
+            (same.to_owned(), "actual"),
+            (same.to_owned(), "&actual"),
+            (same.to_owned(), "actual.clone()"),
+            (format!("vec!{same}"), "actual"),
+            (format!("json!({same})"), "actual"),
+            (format!("json!({same})"), "json!(actual)"),
+            (format!("if web {{ {same} }} else {{ {other} }}"), "actual"),
+        ] {
+            let against = |want: &str| in_test(&format!("let actual = {list};\n    assert_eq!({compared}, {want});"));
+            assert_eq!(against(other), [], "{list}, {compared}");
+            assert_eq!(against(&format!("vec!{other}")), [], "{list}, {compared}");
+            assert_eq!(against(mixed), hit, "{list}, {compared}");
+        }
+        let both = |want: &str| in_test(&format!("let (actual, want) = ({same}, {want});\n    assert_eq!(actual, want);"));
+        assert_eq!(both(other), []);
+        assert_eq!(both(mixed), hit);
+        let pair = |want: &str| in_test(&format!("let actual = (reply[\"path\"].as_str().unwrap(), 3);\n    assert_eq!(actual, {want});"));
+        assert_eq!(pair("(portable_path(&q), 3)"), hit);
+        assert_eq!(pair("(name, size(&portable_path(&q)))"), []);
+        // The places are not known after another item comes in, or in another order.
+        for change in ["actual.insert(0, portable_path(&s));", "actual.push(portable_path(&s));"] {
+            let changed = format!("let mut actual = vec!{same}; {change}\n    assert_eq!(actual, [portable_path(&q), portable_path(&r)]);");
+            assert_eq!(in_test(&changed), hit, "{change}");
+        }
+        for (change, hits) in [
+            ("actual.reverse();", vec![(5, "path-text")]),
+            ("if web { actual.swap(0, 1); }", vec![(5, "path-text")]),
+            ("actual[1] = portable_path(&s);", vec![(5, "path-text")]),
+            ("turn(&mut actual);", vec![(5, "path-text")]),
+            ("let first = actual.get_mut(0).unwrap(); *first = s.display().to_string();", vec![(5, "path-text")]),
+            ("let mut turn = || actual.reverse(); turn();", vec![(5, "path-text")]),
+            ("run(|| actual.reverse());", vec![(5, "path-text")]),
+            ("keep(&actual);", vec![]),
+            ("keep(actual.len());", vec![]),
+            // Code that does not run on Windows or at all, and another value of the name.
+            ("if cfg!(unix) { actual.reverse(); }", vec![]),
+            ("let _turn = || actual.reverse();", vec![]),
+            ("let turn = || actual.reverse(); drop(turn);", vec![]),
+            ("{ let mut actual = names(); actual.reverse(); }", vec![]),
+            ("fn turn(actual: &mut [String]) { actual.reverse(); }", vec![]),
+            ("reply.actual.reverse();", vec![]),
+        ] {
+            let changed = format!("let mut actual = {same};\n    {change}\n    assert_eq!(actual, {other});");
+            assert_eq!(in_test(&changed), hits, "{change}");
+        }
+        // The list is a local of a closure, which returns it.
+        for (change, hits) in [
+            ("actual.reverse();", vec![(8, "path-text")]),
+            ("actual[1] = portable_path(&s);", vec![(8, "path-text")]),
+            ("keep(&actual);", vec![]),
+            ("if cfg!(unix) { actual.reverse(); }", vec![]),
+            ("{ let mut actual = names(); actual.reverse(); }", vec![]),
+            ("fn turn(actual: &mut [String]) { actual.reverse(); }", vec![]),
+        ] {
+            let list = format!("let mut actual = {same};\n        {change}\n        actual");
+            let changed = format!("let got = Some(p).map(|p| {{\n        {list}\n    }});\n    assert_eq!(got, Some({other}));");
+            assert_eq!(in_test(&changed), hits, "{change}");
+        }
+        let turned = format!("let actual: Vec<_> = {same}.into_iter().rev().collect();\n    assert_eq!(actual, {other});");
+        assert_eq!(in_test(&turned), hit);
+        let beside = format!("let mut actual = {same};\n    if web {{ actual.reverse(); }} else {{ assert_eq!(actual, {other}); }}");
+        assert_eq!(in_test(&beside), [], "the change is in the other branch");
+    }
+
+    /// The code that changes the places of the items counts as a part of the hit, and so does what runs it.
+    #[test]
+    fn a_hit_depends_on_the_change_of_a_list() {
+        for (change, lines) in [
+            ("keep();\n    actual.reverse();\n    keep();", vec![3, 5, 7]),
+            ("let mut turn = || actual.reverse();\n    keep();\n    turn();", vec![3, 4, 6, 7]),
+            ("if web {\n        actual.reverse();\n    }", vec![3, 4, 5, 7]),
+            ("keep();\n    if cfg!(unix) { actual.reverse(); }\n    actual.swap(0, 1);", vec![3, 6, 7]),
+        ] {
+            let list = "let mut actual = [portable_path(&p), q.to_string_lossy().into_owned()];";
+            let compared = "assert_eq!(actual, [portable_path(&r), s.to_string_lossy().into_owned()]);";
+            assert_eq!(counted(&format!("{list}\n    {change}\n    {compared}")), lines, "{change}");
+        }
+    }
+
+    /// A tuple in a tuple or a list is compared item by item, also when a local has the outer one.
+    #[test]
+    fn path_text_compares_the_items_of_a_tuple_in_a_local() {
+        let reply = "reply[\"path\"].as_str().unwrap().to_owned()";
+        for (list, want, hits) in [
+            (format!("(({reply}, 3), 4)"), "((portable_path(&p), 3), 4)", vec![(4, "path-text")]),
+            (format!("(({reply}, 3), 4)"), "((name, 3), size(&portable_path(&p)))", vec![]),
+            (format!("(4, (3, ({reply}, 2)))"), "(4, (3, (portable_path(&p), 2)))", vec![(4, "path-text")]),
+            (format!("vec![({reply}, 3)]"), "[(portable_path(&p), 3)]", vec![(4, "path-text")]),
+            (format!("[({reply}, portable_path(&q))]"), "[(name, portable_path(&p))]", vec![]),
+        ] {
+            assert_eq!(in_test(&format!("let actual = {list};\n    assert_eq!(actual, {want});")), hits, "{list}, {want}");
+        }
+    }
+
+    /// The comma in `(value,)` makes a tuple with one item, which `(value)` is not.
+    #[test]
+    fn path_text_keeps_a_tuple_with_one_item_apart_from_a_group() {
+        let raw = "q.to_string_lossy().into_owned()";
+        let both = format!("[portable_path(&p), {raw}]");
+        for (text, want, hits) in [
+            (format!("({both},)"), format!("({both},)"), vec![]),
+            (format!("({both})"), both.clone(), vec![]),
+            (format!("(({both},), 3)"), format!("(({both},), 3)"), vec![]),
+            (format!("({raw},)"), "(portable_path(&p),)".to_owned(), vec![(4, "path-text")]),
+            (format!("({raw})"), "portable_path(&p)".to_owned(), vec![(4, "path-text")]),
+        ] {
+            assert_eq!(in_test(&format!("let actual = {text};\n    assert_eq!(actual, {want});")), hits, "{text}, {want}");
+        }
+        // The comma after the argument of a call makes no tuple.
+        let pushed = "let mut paths = vec![];\n    paths.push(root.join(\"sub/a.png\"),);\n    assert_eq!(shown, paths[0].to_string_lossy());";
+        assert_eq!(in_test(pushed), [(5, "path-text")]);
+    }
+
+    /// A side that is from `portable_path` in one case only is not the same on every system.
+    #[test]
+    fn path_text_reports_a_side_that_is_only_in_part_from_the_shared_function() {
+        let raw = "q.to_string_lossy().into_owned()";
+        for text in [
+            format!("if web {{ portable_path(&p) }} else {{ {raw} }}"),
+            format!("if web {{ {raw} }} else {{ portable_path(&p) }}"),
+            "if web { portable_path(&p) } else { reply[\"path\"].as_str().unwrap().to_owned() }".to_owned(),
+            format!("vec![portable_path(&p), {raw}]"),
+            "vec![portable_path(&p), reply[\"path\"].as_str().unwrap().to_owned()]".to_owned(),
+        ] {
+            let compared = format!("let text = {text};\n    assert_eq!(text, portable_path(&q));");
+            assert_eq!(in_test(&compared), [(4, "path-text")], "{text}");
+        }
+        for list in [format!("[portable_path(&p), {raw}]"), format!("&[{raw}, portable_path(&p)]"), format!("vec![{raw}, portable_path(&p)]")] {
+            assert_eq!(in_test(&format!("assert_eq!({list}, want.map(portable_path));")), [(3, "path-text")], "{list}");
+        }
+        for (left, right, hits) in [
+            (format!("[portable_path(&p), {raw}]"), "[portable_path(&q), r.to_string_lossy().into_owned()]", vec![]),
+            (format!("(portable_path(&p), {raw})"), "(portable_path(&q), reply[\"name\"].as_str().unwrap())", vec![]),
+            (format!("vec![{raw}, portable_path(&p)]"), "&[portable_path(&q), portable_path(&r)]", vec![(3, "path-text")]),
+            (format!("({raw}, 3)"), "(portable_path(&q), 3)", vec![(3, "path-text")]),
+        ] {
+            assert_eq!(in_test(&format!("assert_eq!({left}, {right});")), hits, "{left}, {right}");
+        }
+        let branches = |one: &str, other: &str| in_test(&format!("assert_eq!(if web {{ {one} }} else {{ {other} }}, portable_path(&r));"));
+        assert_eq!(branches("portable_path(&p)", raw), [(3, "path-text")], "one branch");
+        assert_eq!(branches(raw, raw), [(3, "path-text")], "neither branch");
+        assert_eq!(branches("portable_path(&p)", "portable_path(&q)"), [], "both branches");
+        let filled = format!("let mut xs = vec![portable_path(&p)];\n    xs.push({raw});\n    assert_eq!(xs, [portable_path(&q)]);");
+        assert_eq!(in_test(&filled), [(5, "path-text")], "a list that the test fills");
+        // The parts of a tuple are compared each with its own, and both branches can be from the function.
+        for text in [
+            "(portable_path(&p), reply[\"name\"].as_str().unwrap())",
+            "(portable_path(&p), q.to_string_lossy().into_owned())",
+            "json!([portable_path(&p), reply[\"name\"]])",
+            "json!([{\"row\": {\"cells\": [portable_path(&p), reply[\"name\"]]}}])",
+            "if web { portable_path(&p) } else { portable_path(&q) }",
+            "if cfg!(windows) { portable_path(&p) } else { q.to_string_lossy().into_owned() }",
+        ] {
+            let compared = format!("let text = {text};\n    assert_eq!(text, (portable_path(&q), name));");
+            assert_eq!(in_test(&compared), [], "{text}");
+        }
     }
 
     #[test]

@@ -15,6 +15,7 @@ use crate::Result;
 /// [`pieces_keep`] or the wrap budget of an edit.
 pub const WRAPS_DROPPED: &str = "Text Wrap: wrapping text around the new art would take too much work, so text wrap options were removed from it";
 
+// Not carried: one call sets them and reads them, on one thread.
 thread_local! {
     /// Whether [`note_dropped`] was called with `true` in the running [`with_dropped`].
     static DROPPED: Cell<bool> = const { Cell::new(false) };

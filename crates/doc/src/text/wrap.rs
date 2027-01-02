@@ -239,6 +239,7 @@ impl KeptOverlaps {
     }
 }
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     /// The overlaps [`OverlapBudget::area`] has measured.
     static OVERLAPS: RefCell<KeptOverlaps> = RefCell::default();

@@ -647,6 +647,7 @@ impl ImageBlob {
 
     fn decoded_with_profile(&self, srgb: bool) -> Option<CachedImage> {
         type CachedPixels = ((String, bool), CachedImage);
+        // Not carried: a cache, which costs only time where it is empty.
         thread_local! {
             static LAST: std::cell::RefCell<Option<CachedPixels>> = const { std::cell::RefCell::new(None) };
         }

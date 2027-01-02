@@ -439,6 +439,7 @@ mod tests {
         let dir = vectorcraft_testkit::TempDir::new("windows-denies-writing");
         let path = dir.join("doc.vectorcraft");
         std::fs::write(&path, b"old").unwrap();
+        make_private(&path);
         icacls(&path, &["/deny", &format!("{}:(WD,AD)", me())]);
         let own = access(&path);
         let refused = write_atomic(&path, b"new").unwrap_err();

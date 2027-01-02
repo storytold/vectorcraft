@@ -226,6 +226,7 @@ impl Paths {
 /// object and look the next one up, again and again).
 const MISSES_PER_REBUILD: u32 = 4;
 
+// Not carried: only tests read it.
 thread_local! {
     /// [`tree_walks`] of this thread.
     static TREE_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -244,6 +245,7 @@ pub(crate) fn note_tree_walk() {
     TREE_WALKS.set(TREE_WALKS.get().saturating_add(1));
 }
 
+// Not carried: only tests read it.
 thread_local! {
     /// [`path_lookups`] of this thread.
     static PATH_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -263,6 +265,7 @@ pub(crate) fn note_path_lookup() {
 /// The deepest index path [`Paths::node_in`] follows without copying it.
 const NODE_IN_DEPTH: usize = 32;
 
+// Not carried: only tests read it.
 thread_local! {
     /// [`path_copies`] of this thread.
     static PATH_COPIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };

@@ -220,6 +220,7 @@ impl Reading {
     }
 }
 
+// Not carried: one call sets it and reads it, on one thread.
 thread_local! {
     static READING: RefCell<Option<Reading>> = const { RefCell::new(None) };
 }

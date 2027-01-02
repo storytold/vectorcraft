@@ -12360,6 +12360,7 @@ pub fn blend_matches(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<BlendPairMatch
     if matches.iter().all(|p| p.contours.is_empty()) { vec![] } else { matches }
 }
 
+// Not carried: one call sets it and reads it, on one thread.
 std::thread_local! {
     /// Whether [`SingleStrokes`] is on for this thread.
     static SINGLE_STROKES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

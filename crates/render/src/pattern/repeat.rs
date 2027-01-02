@@ -23,6 +23,7 @@ type AveragedKey = (usize, u16, u16);
 /// from being used again.
 type AveragedTiles = FrameCache<AveragedKey, (Weak<Pixmap>, Arc<Pixmap>), std::hash::RandomState>;
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     /// The tiles averaged down for the paints on this thread.
     static AVERAGED: RefCell<AveragedTiles> = RefCell::new(FrameCache::new(lru::AVERAGED_TILE_BUDGET, usize::MAX));

@@ -365,6 +365,7 @@ impl Writing {
     }
 }
 
+// Not carried: files are written on the thread that asked for the export.
 thread_local! {
     static WRITING: RefCell<Option<Writing>> = const { RefCell::new(None) };
 }

@@ -252,6 +252,7 @@ type EpsChecks = Vec<((String, usize), Option<Vec<String>>)>;
 /// The most open-check results kept during one outer check; no file bytes are retained.
 const MAX_EPS_CHECKS: usize = 64;
 
+// Not carried: an import runs on one thread from start to end.
 std::thread_local! {
     /// How many included EPS files [`readable_eps`] is reading inside one another on this thread.
     static READING_EPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

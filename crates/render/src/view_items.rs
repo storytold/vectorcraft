@@ -18,6 +18,7 @@ pub(crate) struct ViewItems {
 /// [`ViewItems::charge`] admits.
 type Measuring = Option<(ViewItems, u64)>;
 
+// Not carried: one drawing sets it and reads it, on one thread.
 thread_local! {
     static MEASURING: Cell<Measuring> = const { Cell::new(None) };
 }

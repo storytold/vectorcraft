@@ -272,7 +272,7 @@ fn qualifies(file: &File, pos: usize, own: &str) -> bool {
 }
 
 /// Whether `path` before the name at `pos` (`super`, `Kind`, `crate::names`) leads to the item declared at `at`.
-fn leads_to(file: &File, path: &str, at: usize, pos: usize) -> bool {
+pub(super) fn leads_to(file: &File, path: &str, at: usize, pos: usize) -> bool {
     let m = &file.m;
     let names = |at| inline_module_blocks(m, at).into_iter().map(|(_, name)| String::from_utf8_lossy(name).into_owned()).collect::<Vec<_>>();
     let modules = names(at);

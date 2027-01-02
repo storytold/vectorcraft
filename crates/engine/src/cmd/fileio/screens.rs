@@ -1134,6 +1134,7 @@ pub(crate) fn fold(name: &str) -> String {
         .collect()
 }
 
+// Not carried: files are written on the thread that asked for the export.
 thread_local! {
     /// The [`fold`]ed names the exports run by [`sharing_names`] on this thread have taken so far.
     static SHARED_NAMES: std::cell::RefCell<Option<HashSet<String>>> = const { std::cell::RefCell::new(None) };

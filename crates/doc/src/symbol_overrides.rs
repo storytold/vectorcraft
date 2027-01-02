@@ -1083,6 +1083,7 @@ fn scale_strokes_in(n: &mut Node, k: f64, outer: MaskScope) {
     }
 }
 
+// Not carried: one call sets it and reads it, on one thread.
 thread_local! {
     static TRACK_INKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
