@@ -1081,6 +1081,69 @@ fn edits_that_take_each_other_back_leave_no_step_beside_a_choice() {
     }
 }
 
+/// A batch hides the perspective grid as an edit and leaves isolation, which makes that edit an undo step. Showing the grid
+/// again records no step, so the batch leaves none and keeps the step to redo. A grid that stays hidden keeps the step.
+#[test]
+fn a_step_taken_back_by_a_command_that_records_none_is_dropped_from_a_batch() {
+    let hide = json!({"command": "perspective.grid.set", "params": {"visible": false}});
+    let leave = json!({"command": "object.exitIsolation", "params": {}});
+    let show = json!({"command": "perspective.grid.show", "params": {"visible": true}});
+    for (commands, shown) in [(json!([hide, leave, show]), true), (json!([hide, show, leave]), true), (json!([hide, leave]), false)] {
+        let (mut s, square) = isolated_square();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+        run(&mut s, "object.move", json!({"ids": [square.0], "dx": 1, "dy": 0}));
+        run(&mut s, "edit.undo", json!({}));
+        let (to_undo, to_redo) = steps(&s);
+        assert!(s.doc().unwrap().isolation.is_some() && to_redo == 1, "{commands}");
+        run(&mut s, "command.batch", json!({ "commands": commands }));
+        assert!(s.doc().unwrap().isolation.is_none(), "{commands}");
+        let visible = run(&mut s, "perspective.grid.get", json!({}))["grid"]["visible"].clone();
+        let left = if shown { (to_undo, 1) } else { (to_undo + 1, 0) };
+        assert_eq!((visible, steps(&s)), (json!(shown), left), "{commands}");
+        if shown {
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(left_edge(&s, square), Some(11.0), "{commands}: Redo");
+        } else {
+            run(&mut s, "edit.undo", json!({}));
+            let visible = run(&mut s, "perspective.grid.get", json!({}))["grid"]["visible"].clone();
+            assert_eq!(visible, json!(true), "{commands}: Undo");
+        }
+    }
+}
+
+/// A batch takes back its own edits and then moves the square in an undo group that it leaves open, with the move done or
+/// undone. A cancel of the group brings back the step to redo from before the batch.
+#[test]
+fn canceling_a_group_after_edits_that_take_each_other_back_keeps_redo() {
+    let hide = json!({"command": "perspective.grid.set", "params": {"visible": false}});
+    let show = json!({"command": "perspective.grid.show", "params": {"visible": true}});
+    // The steps before an Undo step are undo steps of their own until the batch ends.
+    let grouped = [
+        json!({"command": "edit.undoGroup.begin", "params": {}}),
+        move_by(4),
+        json!({"command": "edit.undo", "params": {}}),
+        json!({"command": "edit.redo", "params": {}}),
+    ];
+    let moves = [move_by(1), move_by(-1)];
+    let grid = [hide, show];
+    for (edits, moved) in [(&moves, true), (&moves, false), (&grid, true), (&grid, false)] {
+        let grouped = if moved { &grouped[..] } else { &grouped[..3] };
+        let (mut s, square) = moved_square();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+        run(&mut s, "object.move", json!({"dx": 1, "dy": 0}));
+        run(&mut s, "edit.undo", json!({}));
+        let count = steps(&s);
+        let commands: Vec<&Value> = edits.iter().chain(grouped).collect();
+        run(&mut s, "command.batch", json!({ "commands": commands }));
+        let after = if moved { (Some(19.0), (count.0 + 1, 0)) } else { (Some(15.0), (count.0, 1)) };
+        assert_eq!((left_edge(&s, square), steps(&s)), after, "{edits:?}, moved: {moved}");
+        run(&mut s, "edit.undoGroup.end", json!({"cancel": true}));
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), count), "{edits:?}, moved: {moved}, canceled");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(left_edge(&s, square), Some(16.0), "{edits:?}, moved: {moved}, Redo");
+    }
+}
+
 /// A batch that changes the cell size of the perspective grid and hides the grid: Undo brings back the cell size and leaves
 /// the grid hidden.
 #[test]

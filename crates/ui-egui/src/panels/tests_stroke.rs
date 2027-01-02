@@ -3,7 +3,7 @@
 use craft::ui::contract::Role;
 use egui::{Key, Modifiers};
 use serde_json::json;
-use vectorcraft_doc::NodeId;
+use vectorcraft_doc::{Dash, NodeId};
 
 use crate::tests::panel_harness::Panel;
 // PLAN: assumed path of object-panels-w8's `Panel` harness (op.A15).
@@ -131,6 +131,40 @@ fn escape_in_a_stroke_field_keeps_an_option_set_on_new_art_meanwhile() {
         let after = p.app().session.new_art_stroke();
         assert_eq!(read(&after), read(&before), "{name}: Escape");
         assert_ne!(after.cap, before.cap, "{name}: the cap set while the number was typed");
+    }
+}
+
+/// Escape in a scale or dash field takes back the number typed for new art when a command has changed another part of the
+/// same option. That part stays as the command set it, and so does the typed part when the command changed it too.
+#[test]
+fn escape_in_a_stroke_field_keeps_the_other_parts_of_its_option() {
+    let dash = |dash: f64, gap: f64, offset: f64, align_corners: bool| Some(Dash { pattern: vec![dash, gap], offset, align_corners });
+    let own = dash(12.0, 12.0, 0.0, false);
+    for (name, command, params, scales, dashes) in [
+        ("Scale 1", "stroke.setAdvanced", json!({"arrowScale": [null, 70]}), (100.0, 70.0), own.clone()),
+        ("Scale 2", "stroke.setAdvanced", json!({"arrowScale": [70, null]}), (70.0, 100.0), own.clone()),
+        ("Scale 1", "stroke.setAdvanced", json!({"arrowScale": [30, 70]}), (30.0, 70.0), own),
+        ("Dash 1", "stroke.set", json!({"dash": [25, 30]}), (100.0, 100.0), dash(12.0, 30.0, 0.0, false)),
+        ("Gap 1", "stroke.set", json!({"dash": [30, 25]}), (100.0, 100.0), dash(30.0, 12.0, 0.0, false)),
+        ("Dash 1", "stroke.set", json!({"dashOffset": 3}), (100.0, 100.0), dash(12.0, 12.0, 3.0, false)),
+        ("Dash 1", "stroke.set", json!({"alignDashes": true}), (100.0, 100.0), dash(12.0, 12.0, 0.0, true)),
+        ("Dash 1", "stroke.set", json!({"dash": [40, 30]}), (100.0, 100.0), dash(40.0, 30.0, 0.0, false)),
+        ("Dash offset", "stroke.set", json!({"dash": [12, 30]}), (100.0, 100.0), dash(12.0, 30.0, 0.0, false)),
+    ] {
+        let (mut app, ..) = two_lines();
+        run(&mut app, "select.none", json!({}));
+        let head = serde_json::to_value(&vectorcraft_doc::Arrowhead::ALL[0]).unwrap();
+        run(&mut app, "stroke.set", json!({"dash": [12, 12], "startArrow": head}));
+        let mut p = Panel::new(app, stroke::show);
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        let before = p.app().session.new_art_stroke();
+        p.type_text("25");
+        assert_ne!(p.app().session.new_art_stroke(), before, "{name}: typed");
+        p.app().run(command, params.clone()).unwrap();
+        p.key(Key::Escape, Modifiers::NONE);
+        let after = p.app().session.new_art_stroke();
+        assert_eq!((after.arrow_scale, after.dash), (scales, dashes), "{name} beside {command} {params}");
     }
 }
 

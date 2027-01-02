@@ -24,8 +24,14 @@ nothing. Before, most of the settings below showed the values of the first selec
   of meshes, compare the selected envelopes. They show for an envelope anywhere in the selection. Rows and Columns show only
   while every selected envelope is a mesh. While the contents of only some of the envelopes are edited, neither Edit Envelope nor
   Edit Contents is highlighted, and either of them goes to every selected envelope.
+- **Escape in the Stroke panel:** Escape in an arrowhead scale or in a dash field puts back only the part that was typed. The
+  other scale, and the other dashes and gaps, keep what a command set meanwhile.
+- **Undo of a batch:** A batch also leaves no undo step, and keeps the steps to redo, when a command that records no step takes
+  back what its only step did. When such a batch goes on with an edit in an undo group that it leaves open, canceling the group
+  brings back the steps to redo.
 
-Tests: `crates/ui-egui-tests-panels/src/panels/transform/shape/tests.rs`,
+Tests: `crates/ui-egui/src/panels/stroke.rs`, `crates/ui-egui/src/panels/tests_stroke.rs`,
+`crates/engine-tests-session/src/tests/unchanged_edits.rs`, `crates/ui-egui-tests-panels/src/panels/transform/shape/tests.rs`,
 `crates/ui-egui-tests-panels/src/panels/properties/tests.rs`, `crates/ui-egui-tests-panels/src/panels/transparency.rs`,
 `crates/ui-egui-tests-panels/src/panels/tests_stroke.rs`, `crates/ui-egui-tests-panels/src/panels/tests_blend.rs`,
 `crates/ui-egui/src/panels/tests_strokedepth.rs`, `crates/ui-egui-tests-canvas/src/chrome/tests.rs`,
