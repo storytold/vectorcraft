@@ -2111,7 +2111,8 @@ fn item_is_image(item: &AppearanceItem, which: Which) -> bool {
 
 /// Do the raster effects on the active fill and stroke of instance `n` of `symbol`, which the fills and strokes of its
 /// art take ([`effects::has_instance_row_raster`]), make images of every fill and stroke of the type in that art?
-/// `false` when the art holds no type, or an instance of another symbol.
+/// `false` when the art holds no type, or an instance of another symbol. It is one answer for the whole instance: where
+/// some type in the art keeps a fill or stroke as vector art, all of its type counts as such.
 fn row_images_hold_type(doc: &Document, n: &Node, symbol: &str, which: Which) -> bool {
     if !effects::has_instance_row_raster(n) {
         return false;

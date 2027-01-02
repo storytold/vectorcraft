@@ -27,8 +27,8 @@ use crate::group::cuts_members;
 /// makes images of such objects takes them out of `doc` first.
 ///
 /// The type in a symbol is looked at where each instance places it, as the scale of the instance can decide whether it
-/// stays type. Once the art placed for this passes [`crate::SYMBOL_ART_MAX_NODES`] objects, the type of further
-/// instances is looked at as the symbol holds it.
+/// stays type. Art that would take what is placed for this past [`crate::SYMBOL_ART_MAX_NODES`] objects is looked at as
+/// the symbol holds it.
 pub fn type_outlined_by_effects(doc: &Document) -> usize {
     let (found, symbols, placing_matters) = Default::default();
     let mut search = Search { doc, found, symbols, placing_matters, room: crate::SYMBOL_ART_MAX_NODES, depth: 0 };
@@ -109,7 +109,10 @@ impl<'a> Search<'a> {
             return;
         }
         let art = if overrides.is_empty() { Cow::Borrowed(&*symbol.art) } else { Cow::Owned(instance_art(&symbol.art, n)) };
-        let moved = linear.and_then(|_| doc.place_symbol_art(name, &art, xf));
+        let room = self.room;
+        let moved = linear
+            .filter(|_| art.count_with_masks() as u64 <= room)
+            .and_then(|_| doc.place_symbol_art_reserving(name, &art, xf, |pieces| pieces <= room));
         if let Some(moved) = &moved {
             self.room = self.room.saturating_sub(moved.count_with_masks() as u64);
         }

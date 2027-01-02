@@ -1503,6 +1503,9 @@ fn encode_carrying_at(
     Ok((r.bytes, notes))
 }
 
+/// What [`write_pages`] gives.
+type WrittenPages = (vectorcraft_pdf::ExportReport, Option<FlattenOptions>, OutputNotes, bool, HashSet<NodeId>);
+
 /// The PDF pages `opts` export of `doc`, the art they draw ([`pdf_art`]), over `regions`: its
 /// transparency flattened when the file needs that ([`moved_images`], [`flatten_for`]), then its raster
 /// effects drawn and the pages written, with the links of the objects as they are before flattening. →
@@ -1516,7 +1519,7 @@ fn write_pages(
     p: &Value,
     regions: &[craft_geom::Rect],
     hidden: super::export::HiddenArtwork,
-) -> Result<(vectorcraft_pdf::ExportReport, Option<FlattenOptions>, OutputNotes, bool, HashSet<NodeId>)> {
+) -> Result<WrittenPages> {
     // The pages are drawn without template sublayers; the editing data keeps them.
     let doc = &*doc.without_template_sublayers();
     // The transparency flattener can extend an opaque image and its clip past the source art.
