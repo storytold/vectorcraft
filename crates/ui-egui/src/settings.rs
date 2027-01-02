@@ -696,6 +696,13 @@ mod tests {
     /// What a window does to its UI state before it saves.
     type Change<'a> = &'a dyn Fn(&mut UiState);
 
+    /// `names` in order, for a list whose order the two windows decide.
+    fn sorted<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+        let mut names: Vec<&str> = names.collect();
+        names.sort_unstable();
+        names
+    }
+
     /// Settings with the UI state `ui`.
     fn settings_of(ui: UiState) -> AppSettings {
         AppSettings { ui: Box::new(ui), unread_actions: false }
@@ -941,8 +948,8 @@ mod tests {
             assert_eq!(ui.recent_files, files);
             assert_eq!(ui.recent_fonts, fonts);
             assert_eq!(ui.recent_commands, moves.map(moved));
-            assert_eq!(ui.favorite_fonts.iter().map(String::as_str).collect::<BTreeSet<_>>(), ["Font A", "Font B"].into());
-            assert_eq!(ui.library_panels.iter().map(|panel| panel.id.as_str()).collect::<BTreeSet<_>>(), ["a", "b"].into());
+            assert_eq!(sorted(ui.favorite_fonts.iter().map(String::as_str)), ["Font A", "Font B"]);
+            assert_eq!(sorted(ui.library_panels.iter().map(|panel| panel.id.as_str())), ["a", "b"]);
         }
     }
 
@@ -966,10 +973,9 @@ mod tests {
         for (first, second) in orders {
             let dir = TempDir::new("settings-two-windows-sets");
             let ui = saved_by_two(&dir, &start, first, second).ui;
-            let both: BTreeSet<&str> = ["a", "b"].into();
-            assert_eq!(ui.shortcut_sets.sets().keys().map(String::as_str).collect::<BTreeSet<_>>(), both);
-            assert_eq!(ui.glyphs_panel.recent.iter().map(|recent| recent.glyph.as_str()).collect::<BTreeSet<_>>(), both);
-            assert_eq!(ui.workspaces.edit_order.iter().map(String::as_str).collect::<BTreeSet<_>>(), both);
+            assert_eq!(sorted(ui.shortcut_sets.sets().keys().map(String::as_str)), ["a", "b"]);
+            assert_eq!(sorted(ui.glyphs_panel.recent.iter().map(|recent| recent.glyph.as_str())), ["a", "b"]);
+            assert_eq!(sorted(ui.workspaces.edit_order.iter().map(String::as_str)), ["a", "b"]);
         }
     }
 
