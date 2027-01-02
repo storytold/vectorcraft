@@ -74,6 +74,7 @@ mod tile_work;
 mod touching;
 pub mod trap;
 mod type_combine;
+mod type_draws;
 mod type_overlap;
 mod type_paths;
 mod type_reach;
@@ -251,6 +252,7 @@ pub use tile_work::{
 pub use touching::{TooManyEdges, WIDEST_CLOSED_GAP, close_gaps, close_shape_gaps, joining_precision};
 pub use trap::TRAP;
 pub use type_combine::{combined_type_outline, combined_type_pieces, has_letters};
+pub use type_draws::{drawn_runs, is_empty_type, type_draws};
 pub use type_overlap::{glyphs_overlap, run_fills_overlap, run_strokes_overlap, split_run_fills_overlap};
 pub use type_paths::{TypeOnOnePath, TypePaths, outlines_as_one_path, pieces_of_rows};
 pub use type_reach::{

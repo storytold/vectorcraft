@@ -904,6 +904,44 @@ fn clipping_type_stays_with_the_art_it_hides() {
     assert_eq!(pixel(&s), WHITE);
 }
 
+/// White space that draws a line or a tab leader is no empty text: the check leaves it out, and Fix removes the type
+/// of plain spaces beside it in one undo step.
+#[test]
+fn type_whose_white_space_draws_is_not_empty() {
+    use vectorcraft_doc::{TabAlign, TabStop, TextObject};
+
+    type Case = (&'static str, &'static str, fn(&mut TextObject), bool);
+    let cases: [Case; _] = [
+        ("plain spaces", "  ", |_| {}, false),
+        ("underlined spaces", "  ", |t| t.runs[0].style.underline = true, true),
+        ("struck spaces", "  ", |t| t.runs[0].style.strikethrough = true, true),
+        (
+            "a tab with a leader",
+            "\t",
+            |t| t.para.tabs = vec![TabStop { position: 100.0, align: TabAlign::Left, leader: ".".into(), align_on: '.' }],
+            true,
+        ),
+    ];
+    let mut s = session();
+    let ids = cases.map(|(_, characters, mark, _)| {
+        let id = id_of(&s.execute("text.create", &json!({"x": 20, "y": 80, "text": "Type", "size": 20})).unwrap());
+        change(&mut s, id, |n| {
+            let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+            t.runs[0].text = characters.into();
+            mark(t);
+        });
+        id
+    });
+    select(&mut s, &[]);
+    assert_eq!(found(&mut s, "emptyText", "document"), 1);
+    let steps = undo_steps(&s);
+    let fixed = s.execute("addon.cleanup.fix", &json!({"kinds": ["emptyText"], "scope": "document"})).unwrap();
+    assert_eq!((&fixed["fixed"]["emptyText"], undo_steps(&s)), (&json!(1), steps + 1), "{fixed}");
+    for ((what, _, _, stays), id) in cases.into_iter().zip(ids) {
+        assert_eq!(node(&s, id).is_some(), stays, "{what}");
+    }
+}
+
 /// Type set twice in the same place (from a PDF, or for a fake bold) is a duplicate within a point:
 /// Show selects the upper copy and Fix removes it. Other text, or the same text further off, stays.
 #[test]

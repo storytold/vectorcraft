@@ -18822,6 +18822,12 @@ groups' clipping and look. The offset of a path keeps the path's fills, strokes,
 blending, knockout and opacity mask. In the groups of offsets above those last two, whose result is drawn without the
 opacity masks, isolated blending and knockout of their paths, it has none of these three.
 
+`object.path.cleanUp` with `emptyTextPaths`, which is on by default, removes type without characters and type whose white
+space would draw nothing given character paint and enough room. White space that would draw an underline, a
+strikethrough, a tab leader, a list marker, a ruby reading or a shape of its font stays regardless of character fill
+and stroke. Vertical type and type on a path show no underline or strikethrough. Type with crop marks, or with a painted
+frame or path, also stays.
+
 `object.path.cleanUp` with `hairlineSlivers: true` also removes hairline slivers: closed paths and compound paths with
 a visible fill, no visible stroke and no effect, so thin that no circle `sliverWidth` across fits inside their fill
 (Unpainted Objects covers shapes with no paint). A compound path is measured as one fill, so a compound path with one
@@ -34386,7 +34392,7 @@ envelopes, graphs, symbols), are left out.
 
 | Kind | Finds | Fix |
 |---|---|---|
-| `emptyText` | Text with no characters, or only spaces (not clipping paths) | Removes it |
+| `emptyText` | Text with no characters or only white space that would draw nothing given character paint and enough room. The check ignores character fill and stroke and skips clipping paths and text with crop marks or a painted frame or path. | Removes it |
 | `strayPoints` | Paths of one anchor (not clipping paths) | Removes them |
 | `unpainted` | Paths and compound paths with no fill and no stroke | Removes them |
 | `zeroOpacity` | Objects at 0 % opacity | Removes them |

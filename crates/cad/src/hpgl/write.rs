@@ -49,7 +49,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::coverage::draws_color;
 use vectorcraft_doc::inks::shown_rgb8;
 use vectorcraft_doc::node::ClipPaint;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes, TextObject};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes, TextObject, TextRun};
 use vectorcraft_effects::ArtAllowance;
 
 use crate::MAX_NEST;
@@ -2070,11 +2070,14 @@ pub fn plots_nothing(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n
             NodeKind::Image(_) => !adds_plot_art(doc, n),
             NodeKind::Mesh(m) => !adds_plot_art(doc, n) && m.points.iter().all(|p| p.opacity <= 0.0),
             NodeKind::Path { .. } | NodeKind::Compound { .. } => unpainted(),
-            // Type whose characters paint nothing is laid out: its own fills and strokes, its type
-            // path or its paragraph shading can still draw. Type with visible effects counts as drawn.
+            // Type whose characters paint nothing is laid out: its own fills and strokes or its type
+            // path can still draw. Type with visible effects counts as drawn, and so does type with an
+            // inline graphic, which has paints of its own and which the plot warns of.
             NodeKind::Text(t) => {
                 if shown(&n.appearance.effects)
-                    || t.runs.iter().any(|r| draws_color(&r.style.fill) || (r.style.has_stroke() && draws_color(&r.style.stroke)))
+                    || t.runs.iter().any(|r| r.inline.is_some())
+                    || (t.runs.iter().any(run_paints)
+                        && t.runs.iter().zip(vectorcraft_effects::drawn_runs(t)).any(|(r, drawn)| drawn && run_paints(r)))
                     || n.appearance.items.iter().any(|i| shown(i.effects()))
                     || t.type_path_appearance().is_some_and(|a| shown(&a.effects) || a.items.iter().any(|i| shown(i.effects())))
                     || vectorcraft_effects::needs_bake(n)
@@ -2086,6 +2089,11 @@ pub fn plots_nothing(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n
             }
             _ => false,
         }
+}
+
+/// Whether the characters of `r` have a fill or stroke that paints in a plot.
+fn run_paints(r: &TextRun) -> bool {
+    draws_color(&r.style.fill) || (r.style.has_stroke() && draws_color(&r.style.stroke))
 }
 
 /// `nodes` (the children of a clipping container when `clipping`) without the layers and

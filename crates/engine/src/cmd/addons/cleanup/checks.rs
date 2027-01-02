@@ -10,6 +10,7 @@ use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::live::generation_refusals;
 use vectorcraft_doc::repeater_template::template_name_in;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, Selection};
+use vectorcraft_render::effects::is_empty_type;
 
 use super::super::super::edit::outermost;
 use super::super::super::layer::{empty_artboards, remove_artboards};
@@ -126,7 +127,7 @@ impl Kind {
         let removable = !place.clips && !is_guide_or_clip(n);
         let gone = |is: bool| is.then(Vec::new);
         match self {
-            Kind::EmptyText => gone(removable && matches!(&n.kind, NodeKind::Text(t) if t.plain_text().trim().is_empty())),
+            Kind::EmptyText => gone(removable && is_empty_type(n)),
             Kind::StrayPoints => gone(removable && matches!(&n.kind, NodeKind::Path { path, .. } if path.anchor_count() <= 1)),
             Kind::Unpainted => gone(removable && !place.in_compound && is_shape(n) && !is_painted(&n.appearance)),
             Kind::ZeroOpacity => gone(removable && !place.in_compound && n.opacity <= 0.0),

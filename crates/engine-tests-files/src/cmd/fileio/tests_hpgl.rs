@@ -477,6 +477,19 @@ fn a_plot_of_the_arts_bounds_leaves_out_the_layers_it_does_not_plot() {
     assert!(e.contains("no visible art"), "{e}");
 }
 
+/// Type of plain spaces doesn't move a plot of the art's bounds either. The line of underlined spaces is
+/// plotted and measured.
+#[test]
+fn a_plot_of_the_arts_bounds_counts_spaces_that_draw() {
+    let mut s = two_boards();
+    let plot = |s: &mut Session| s.execute("document.export", &json!({"format": "hpgl", "useArtboards": false})).map(|v| bytes(&v));
+    let alone = plot(&mut s).unwrap();
+    let spaces = s.execute("text.create", &json!({"x": 500, "y": -400, "text": "   "})).unwrap()["id"].clone();
+    assert_eq!(plot(&mut s).unwrap(), alone, "plain spaces");
+    s.execute("text.setFormat", &json!({"ids": [spaces], "underline": true})).unwrap();
+    assert_ne!(plot(&mut s).unwrap(), alone, "underlined spaces");
+}
+
 /// A placed image in a symbol's art doesn't move a plot of the art's bounds either, and a
 /// document whose only other visible art is an instance of that symbol is refused.
 #[test]

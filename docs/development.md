@@ -872,6 +872,12 @@ A TIFF file can hold several images, and the first of them can be a small previe
 
 - `brush-reach` reads code that ships under `crates/`, skipping `crates/brush`. It skips `apps/`. It reports each use of the three functions through `vectorcraft_brush::`. It does not report a result compared with 0, which only asks whether there is a brush. It also does not report a function that calls `draws_live_brush_art`, `reach_past_paths`, `reach_past_paths_within`, `live_art_reach` or a method `reach` with three or more arguments, as that of `BrushArtBaker` takes. The rule does not check which object those calls get, and it does not follow an imported name. When the code draws no brush art, or its caller adds the effects, write `// test-lint: allow brush-reach <reason>` on the line above.
 
+### Type of only white space
+
+Type whose text is only white space can draw. Spaces and tabs with an underline or a strikethrough have a bar, a tab can have a leader, a space that starts a list paragraph has the marker of the list before it, and some fonts have a shape for a space. In `crates/effects`, `is_empty_type` tells whether a type object is empty, `type_draws` whether it draws anything, and `drawn_runs` which of its runs do.
+
+- `blank-type` reports `plain_text()` followed by `trim()`, `trim_start()` or `trim_end()` and `is_empty()` in the code that ships. It does not find a text that is kept in a local first, or the same question about the text of one run. When only the characters matter, write `// test-lint: allow blank-type <reason>` on the line above.
+
 ### The clipping path of a group
 
 Files keep the clipping path of a clip group or clipping layer first among its members, under the art. An open document keeps it on top and marks it, except in art that it mounts only for a time, which keeps the order of a file. Take it with `Node::clipping_path` or `Node::clipping_path_index`. For a list of members, use `clipping_path_in` or `split_clipping_path` of `vectorcraft_doc`.
