@@ -593,8 +593,10 @@ fn an_export_tells_when_a_group_inside_resource_art_reshapes_faces() {
 /// The art of a scatter, art or pattern brush counts for each file that shows a stroke with the brush, like the art of a
 /// symbol: the brush can be the only thing with a 3D effect, and the art of an art brush can be a group that reshapes the
 /// faces of an object in it. A stroke that is hidden or that uses no brush gives no reason. Neither does a stroke in the
-/// art of a brush, which draws without a brush of its own, nor a start tile, which a closed path does not draw. An object
-/// that is hidden or off the artboard counts only for a file with an editing copy.
+/// art of a brush, which draws without a brush of its own, nor a start tile, which a closed path does not draw. A hidden
+/// object counts for a file with an editing copy and for a version 7 `.ai` file, which holds it in a hidden layer. An
+/// object off the artboard counts only for a file with an editing copy, which a PDF with such an object has by default.
+/// The objects in the art of a brush can all have the same id, as they have here.
 #[test]
 fn an_export_tells_of_the_shaded_faces_in_the_art_of_the_brushes_it_draws_with() {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, PatternBrush, Scatter};
@@ -652,12 +654,13 @@ fn an_export_tells_of_the_shaded_faces_in_the_art_of_the_brushes_it_draws_with()
             Ok(())
         })
         .unwrap();
+        let off = place == "off";
         for (params, want) in [
-            (json!({"format": "svg"}), shown),
+            (json!({"format": "svg", "artboard": 0}), shown),
             (json!({"format": "png", "artboard": 0}), shown),
-            (json!({"format": "pdf", "artboard": 0}), shown),
+            (json!({"format": "pdf", "artboard": 0}), if off { all } else { shown }),
             (json!({"format": "ai"}), all),
-            (json!({"format": "ai", "aiVersion": "7"}), all),
+            (json!({"format": "ai", "aiVersion": "7"}), if off { shown } else { all }),
         ] {
             let reply = s.execute("document.export", &params).unwrap();
             let got = reasons(&reply);

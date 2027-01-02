@@ -1258,6 +1258,7 @@ pub(super) fn holds_rendered_effects(doc: &Document) -> bool {
 }
 
 /// `doc` with the art of each of `brushes` as a symbol, and with an instance of each symbol in one group in front.
+/// Objects in the art of a brush can share an id, so each one gets an id of its own.
 fn with_brushes_as_symbols(mut doc: Document, brushes: Vec<Arc<Node>>) -> Document {
     let existing: HashSet<String> = doc.symbols.iter().map(|s| s.name.clone()).collect();
     let mut instances = vec![];
@@ -1268,6 +1269,7 @@ fn with_brushes_as_symbols(mut doc: Document, brushes: Vec<Arc<Node>>) -> Docume
         }
         let instance = NodeKind::SymbolInstance { symbol: name.clone(), xf: craft_geom::Affine::IDENTITY };
         instances.push(Arc::new(Node::new(doc.alloc_id(), instance)));
+        let art = Arc::new(doc.reid(&art));
         doc.symbols.push(Symbol { name, art, dynamic: false });
     }
     let id = doc.alloc_id();
