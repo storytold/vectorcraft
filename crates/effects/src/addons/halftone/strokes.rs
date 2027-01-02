@@ -1156,7 +1156,7 @@ pub(super) fn drawn_art(doc: &Document, n: &Node) -> Option<Node> {
             if !reserve_placement_work(|| sym.art.count_with_masks()) {
                 return None;
             }
-            let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+            let art = crate::stained_art(doc, &sym.art, n);
             crate::reshape::as_art(of, n, Some(&art))
         }
         NodeKind::PlacedDocument(_) => None,

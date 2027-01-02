@@ -3064,16 +3064,18 @@ fn reserve_added_images(d: &Document, n: &Node, drawn: &Node, report: &mut Flatt
 }
 
 /// Symbol instance `n` as the group of the art that the canvas draws for it, when that art holds an image
-/// that moves ([`holds_stage`]) and the symbol cannot hold the image for `n`: `n` has a color adjustment,
-/// which recolors the art here, or staging leaves groups or changed parts live in the symbol
-/// ([`StagedSymbols::placed_apart`]). When the staging budget has room, [`staged`] makes the images.
-/// Otherwise the bake makes those of a recolored instance from its moved art, and any other instance shows the
-/// images in its symbol. `None` for that instance and any other object, for an instance whose placement exceeds
-/// the remaining work, for one with raster effects on a clipping path in it, and inside the art of its own
-/// symbol or of [`MAX_DEPTH`] placed instances.
+/// that moves ([`holds_stage`]) and the symbol cannot hold the image for `n`: `n` has a color adjustment, which
+/// recolors the art here, or staging leaves groups or changed parts live in the symbol
+/// ([`StagedSymbols::placed_apart`]). An adjustment of its fill changes the color that stains the art. When the
+/// staging budget has room, [`staged`] makes the images. Otherwise the bake makes those of a recolored instance
+/// from its moved art, and any other instance shows the images in its symbol. `None` for that instance and any
+/// other object, for an instance whose placement exceeds the remaining work, for one with raster effects on a
+/// clipping path in it, and inside the art of its own symbol or of [`MAX_DEPTH`] placed instances.
 fn placed_instance(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let adjusted = effects::has_adjustment(n);
+    let shown = effects::with_adjusted_rows(out, n);
+    let n = &*shown;
     let apart = report.symbols.placed_apart(symbol, report.groups_live);
     if report.keeps_parts || !(adjusted || apart) || !effects::keeps_canvas_type(n) {
         return None;
@@ -3088,7 +3090,8 @@ fn placed_instance(out: &mut Document, n: &Node, report: &mut FlattenReport) -> 
     let mut art = placed_instance_art(out, &source, n, report)?;
     let mut budget = report.live_raster;
     let reserved = reserve_stage_images(out, &art, 1, report.spot_plates.as_ref(), &mut budget).is_some();
-    if adjusted {
+    // The art already has the stain of an adjusted fill.
+    if has_own_adjustment(n) {
         art = effects::adjust_in_document(out, &art, None)?;
     }
     if !reserved {

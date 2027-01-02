@@ -549,8 +549,20 @@ fn holds_instance(n: &Node) -> bool {
 }
 
 /// `n`, an object of `d`, with the adjustments of its fills and strokes applied to their paints.
-pub(crate) fn with_adjusted_rows<'a>(d: &Document, n: &'a Node) -> std::borrow::Cow<'a, Node> {
+pub fn with_adjusted_rows<'a>(d: &Document, n: &'a Node) -> std::borrow::Cow<'a, Node> {
     rows_recolored(d, n).map_or(std::borrow::Cow::Borrowed(n), std::borrow::Cow::Owned)
+}
+
+/// The art `art` of its symbol as instance `n` of `d` shows it
+/// ([`vectorcraft_doc::symbol_overrides::instance_art`]), stained by the color that the adjustments of the
+/// instance's fill give that fill.
+pub fn stained_art(d: &Document, art: &Node, n: &Node) -> Node {
+    vectorcraft_doc::symbol_overrides::instance_art(art, &with_adjusted_rows(d, n))
+}
+
+/// Does a color adjustment recolor the paint of a fill or stroke of `n` ([`rows_recolored`])?
+pub(crate) fn recolors_rows(n: &Node) -> bool {
+    n.appearance.items.iter().any(|item| color_map(item.effects()).is_some())
 }
 
 /// `n`, the art that a 3D effect builds its solids from, with the color adjustments of its fills and
@@ -951,9 +963,10 @@ fn color_mask_keys<'a>(n: &'a Node, out: &mut Vec<&'a str>) {
 }
 
 /// [`adjust`] for export and Expand Appearance: recoloured embedded images become new images in
-/// `d` (named by their content), and a symbol instance stands for its symbol's art: `symbol_art`
-/// when given, otherwise the symbol's art with the instance's own appearance changes, stained by
-/// the instance's fill ([`vectorcraft_doc::symbol_overrides::instance_art`]).
+/// `d` (named by their content), and a symbol instance with color adjustments of its own stands for its
+/// symbol's art: `symbol_art` when given, otherwise the symbol's art with the instance's own appearance
+/// changes and its stain ([`stained_art`]). An instance that has them on its fills and strokes alone stays
+/// one, with the adjusted paints.
 pub fn adjust_in_document(d: &mut Document, n: &Node, symbol_art: Option<Node>) -> Option<Node> {
     adjust_noting_images(d, n, symbol_art, &mut |_| {})
 }
@@ -978,9 +991,8 @@ fn recolored_blob(source: &ImageBlob, map: &ColorMap, embedded: bool) -> Option<
 pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Option<Node>, added: &mut dyn FnMut(&str)) -> Option<Node> {
     let art;
     let src = match &n.kind {
-        NodeKind::SymbolInstance { symbol, .. } if has_adjustment(n) => {
-            let symbol = symbol_art
-                .or_else(|| d.symbols.iter().find(|s| s.name == *symbol).map(|s| vectorcraft_doc::symbol_overrides::instance_art(&s.art, n)));
+        NodeKind::SymbolInstance { symbol, .. } if n.appearance.effects.iter().any(visible_adjustment) => {
+            let symbol = symbol_art.or_else(|| d.symbols.iter().find(|s| s.name == *symbol).map(|s| stained_art(d, &s.art, n)));
             art = crate::reshape::as_art(Some(d), n, symbol.as_ref())?;
             &art
         }

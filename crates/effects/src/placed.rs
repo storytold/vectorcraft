@@ -1757,7 +1757,7 @@ fn drawn_instance(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
     if !vectorcraft_doc::live::reserve_placement_work(|| source.count_with_masks().saturating_add(1)) {
         return None;
     }
-    let art = symbol_overrides::instance_art(source, n);
+    let art = crate::stained_art(symbols.document(), source, n);
     instance_as_art(Some(symbols.document()), n, Some(&art))
 }
 
@@ -2152,6 +2152,24 @@ mod mask_tests {
             assert_eq!(member.url(), Some(url));
             assert_eq!(member.extras().shape_mode, vectorcraft_doc::ShapeMode::Subtract, "{url}");
         }
+    }
+
+    /// The art that an instance draws has the stain of its fill, in the color that an adjustment gives that fill: red
+    /// turns green.
+    #[test]
+    fn the_art_of_an_instance_has_its_adjusted_stain() {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.symbols.push(Symbol { name: "Square".into(), art: Arc::new(square(20)), dynamic: false });
+        let mut n = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+        n.appearance.set_fill(vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)));
+        let hue = Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true };
+        n.appearance.fill_mut().unwrap().effects.push(hue);
+
+        let art = drawn_instance(&doc.symbol_boxes(), &n).unwrap();
+
+        let mut fills = vec![];
+        art.walk(&mut |c| fills.extend(c.path_data().and_then(|_| c.appearance.fill_paint().color()).map(|color| color.to_hex())));
+        assert_eq!(fills, ["#00ff00"]);
     }
 
     /// The art of an instance with an effect of its own counts toward the symbol art limit wherever it

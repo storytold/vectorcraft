@@ -371,19 +371,27 @@ fn solo_plate_color_glyphs_keep_dynamic_instance_paints() {
 fn solo_plate_colr_foregrounds_keep_live_adjustments() {
     let _adding = crate::tests_fontchange::adding_fonts();
     vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
-    for scope in ["text", "group", "symbol", "missing-symbol"] {
+    for scope in ["text", "group", "symbol", "stained-symbol", "missing-symbol"] {
         let mut doc = Document::new(160.0, 160.0);
-        let style =
-            CharStyle { font_family: colr_family(false).into(), size: 100.0, fill: Paint::solid(Color::rgb(0.0, 1.0, 1.0)), ..Default::default() };
+        // The stain gives the yellow foreground its Cyan.
+        let fill = if scope == "stained-symbol" { Color::rgb(1.0, 1.0, 0.0) } else { Color::rgb(0.0, 1.0, 1.0) };
+        let style = CharStyle { font_family: colr_family(false).into(), size: 100.0, fill: Paint::solid(fill), ..Default::default() };
         let text = TextObject::point(Point::new(20.0, 120.0), &COLOUR_CHAR.to_string(), style);
         let node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
         let mut node = match scope {
             "group" => Node::group(doc.alloc_id(), vec![Arc::new(node)]),
-            "symbol" | "missing-symbol" => {
-                if scope == "symbol" {
+            "symbol" | "stained-symbol" | "missing-symbol" => {
+                if scope != "missing-symbol" {
                     doc.symbols.push(vectorcraft_doc::Symbol { name: "Adjusted".into(), art: Arc::new(node), dynamic: true });
                 }
-                Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Adjusted".into(), xf: Affine::IDENTITY })
+                let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Adjusted".into(), xf: Affine::IDENTITY });
+                if scope == "stained-symbol" {
+                    // An adjustment of the fill turns its red to cyan.
+                    let hue = vectorcraft_doc::Effect { id: "adjust.hueSaturation".into(), params: serde_json::json!({"hue": 180}), visible: true };
+                    instance.appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+                    instance.appearance.fill_mut().unwrap().effects.push(hue);
+                }
+                instance
             }
             _ => node,
         };

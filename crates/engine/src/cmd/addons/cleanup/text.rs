@@ -358,23 +358,21 @@ fn combine_text(s: &mut Session, p: &Value) -> Result<Value> {
         let reason = skipped.first().map_or("Select two or more one-line point type objects on one baseline to combine", |(_, reason)| *reason);
         return Err(EngineError::Other(reason.into()));
     }
-    let combined: usize = made.iter().map(|m| m.2.len()).sum();
+    let gone: Vec<NodeId> = made.iter().flat_map(|m| m.2.iter().copied()).collect();
     let ids: Vec<u64> = made.iter().map(|m| m.0.0).collect();
-    s.edit("Combine Point Text", |d, sel| {
-        let mut gone = vec![];
-        for (id, mut t, others) in made {
+    s.edit_keeping_template_sources("Combine Point Text", &gone, |d, sel| {
+        for (id, mut t, _) in made {
             refresh_bounds(&mut t);
             if let Some(n) = d.node_mut(id) {
                 n.kind = NodeKind::Text(Box::new(t));
             }
-            gone.extend(others);
         }
         d.remove_many(&gone)?;
         let editable = d.editable();
         sel.set(ids.iter().map(|i| NodeId(*i)).filter(|id| editable(*id)));
         Ok(())
     })?;
-    Ok(with_contour_scale_warning(json!({ "ids": ids, "combined": combined }), &skipped))
+    Ok(with_contour_scale_warning(json!({ "ids": ids, "combined": gone.len() }), &skipped))
 }
 
 fn join_text(s: &mut Session, p: &Value) -> Result<Value> {
@@ -468,7 +466,7 @@ fn join_text(s: &mut Session, p: &Value) -> Result<Value> {
     let id = top.id;
     let gone: Vec<NodeId> = lines.iter().flatten().map(|p| p.id).filter(|g| *g != id).collect();
     let count = lines.len();
-    s.edit("Join Point Text", |d, sel| {
+    s.edit_keeping_template_sources("Join Point Text", &gone, |d, sel| {
         if let Some(n) = d.node_mut(id) {
             n.kind = NodeKind::Text(Box::new(m));
         }

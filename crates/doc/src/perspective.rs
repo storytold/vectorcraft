@@ -50,6 +50,13 @@ impl Node {
         matches!(self.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. }).then(|| a.homography()).flatten()
     }
 
+    /// The attachment to this object's perspective plane for art of it that is already drawn on that
+    /// plane. `None` for an object on no plane.
+    pub fn drawn_plane(&self) -> Option<Box<PerspectiveAttachment>> {
+        let attached = self.extras().perspective.as_deref().filter(|a| !a.plane.is_empty())?;
+        Some(Box::new(PerspectiveAttachment::new(&attached.plane, attached.depth)))
+    }
+
     /// The box on the page that type in perspective is drawn in
     /// ([`crate::TextObject::projected_box`]). `None` when the type does not project in front of the
     /// viewer, for type without bounds, and for an object that is not type in perspective.
