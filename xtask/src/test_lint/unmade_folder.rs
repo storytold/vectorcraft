@@ -152,7 +152,7 @@ fn tag_of(file: &File, all: &OnceCell<Vec<Callable>>, (from, to): Span) -> Optio
         let leaves: Vec<(usize, String)> = import_leaves(m).collect();
         return Some(import_at(m, &leaves, &name, start).map_or_else(|| name.into_owned(), |(_, path)| path));
     };
-    // `retag(&mut tag)` can give it a text that the code here does not show.
+    // `retag(&mut tag)` and `tag.clone_from(&other)` can give it a text that the code here does not show.
     let lent = lent(m, all, &name, (bound, start)).last();
     let write = writes(m, all, &name, (bound, start)).last().filter(|&(at, _)| lent.is_none_or(|lent| lent < at));
     let (at, value) = match (write, source) {
@@ -414,6 +414,13 @@ mod tests {
             ("let mut tag = \"a\";", "\"a\"", "retag(&mut tag);", "tag", 1),
             ("let mut tag = \"a\"; tag = \"b\";", "\"b\"", "retag(& mut (tag));", "tag", 1),
             ("let mut tag = \"a\";", "\"a\"", "let held = &mut tag; *held = \"b\";", "tag", 1),
+            // So can a method or a `write!` that borrows it without a `&mut` in the code.
+            ("let mut tag = \"a\";", "\"a\"", "tag.clone_from(&\"b\");", "tag", 1),
+            ("let mut tag = String::from(\"a\");", "&tag", "tag.push_str(\"b\");", "&tag", 1),
+            ("let mut tag = String::from(\"a\");", "&tag", "write!(tag, \"b\").unwrap();", "&tag", 1),
+            ("let mut tag = \"a\"; tag.clone_from(&\"b\");", "tag", "", "tag", 0),
+            ("let mut tag = \"a\";", "\"a\"", "note(tag.len()); write!(out, \"{}\", tag).unwrap();", "tag", 0),
+            ("let mut tag = \"a\";", "\"a\"", "other.tag.push_str(\"b\"); tag.to_owned().push_str(\"b\");", "tag", 0),
             ("let mut tag = \"a\"; retag(&mut tag);", "tag", "", "tag", 0),
             ("let mut tag = \"a\"; retag(&mut tag);", "\"b\"", "tag = \"b\";", "tag", 0),
             ("let mut tag = \"a\";", "\"a\"", "read(&tag); { let mut tag = \"x\"; retag(&mut tag); }", "tag", 0),
@@ -437,6 +444,7 @@ mod tests {
             ("let mut tag = name(); tag = \"a\";", "\"a\"", "for _ in 0..2 {", "tag = \"b\";", 1),
             ("let mut tag = \"a\";", "\"a\"", "while other() {", "if known { tag = \"b\"; }", 1),
             ("let mut tag = \"a\";", "\"a\"", "loop {", "retag(&mut tag);", 1),
+            ("let mut tag = \"a\";", "\"a\"", "for _ in 0..2 {", "tag.clone_from(&\"b\");", 1),
             ("let mut tag = name();", "tag", "for _ in 0..2 {", "tag = other();", 1),
             // The tag is the same in each turn, or there is no other turn.
             ("let mut tag = \"a\";", "\"a\"", "for _ in 0..2 {", "", 0),

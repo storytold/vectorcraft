@@ -24,6 +24,7 @@ use std::collections::BTreeSet;
 
 use super::flow::{Span, arguments, binds, block_expression, plain_let, receiver};
 use super::loops::{constant, goes_on, is_word, loops, shipped};
+use super::os_paths::is_group;
 use super::{
     File, Hit, Rule, calls_at, contains, enclosing_open, find_all, is_ident, let_binding, matching, name_byte, norm, norm_words, skip_ws,
     statement_end, statement_start, words,
@@ -134,8 +135,8 @@ pub(super) fn searched(m: &[u8], at: usize) -> Option<String> {
 /// Whether the value `m[at..end]`, in a closure of the chain `m`, tells how often something is done: it is in the end of
 /// a range (`0..list.len()`), or in the argument of `take` or `repeat_n`. A `take` of the chain itself only leaves out
 /// entries, and the `min` of the value and a constant is a fixed number. A block gives on the value of its last expression,
-/// and a local of the block the one of its `let`. An index or a slice (`kept[..n]`) is not followed. `followed` has the
-/// place of each `let` whose local was looked at.
+/// and a local of the block the one of its `let`. An index or a slice (`kept[..n]`) is not followed, and neither is a range
+/// that [`only_contains`] holds for. `followed` has the place of each `let` whose local was looked at.
 fn counts_turns(m: &[u8], (mut at, mut end): Span, followed: &mut BTreeSet<usize>) -> bool {
     while let Some(open) = enclosing_open(m, at).filter(|&open| matches!(m[open], b'(' | b'{')) {
         if has_fixed_limit(m, open, end) {
@@ -147,7 +148,11 @@ fn counts_turns(m: &[u8], (mut at, mut end): Span, followed: &mut BTreeSet<usize
         let in_closure = m[from] == b'|' || enclosing_open(m, open).is_some();
         let head = &m[..open];
         let word = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
-        if in_closure && (matches!(&head[word..], b"take" | b"repeat_n") || (from..at).any(|i| m[i..at].starts_with(b"..") && own(&i))) {
+        let in_range = (from..at).any(|i| m[i..at].starts_with(b"..") && own(&i));
+        if in_range && only_contains(m, open, at) {
+            return false;
+        }
+        if in_closure && (in_range || matches!(&head[word..], b"take" | b"repeat_n")) {
             return true;
         }
         if m[from] == b'|' {
@@ -163,6 +168,26 @@ fn counts_turns(m: &[u8], (mut at, mut end): Span, followed: &mut BTreeSet<usize
         };
     }
     false
+}
+
+/// Whether the code only calls `contains` on the range with its end at `at`, in the brackets from `open`. That compares a
+/// number with both ends and goes through nothing: `(0..n).contains(&i)`, or `r.contains(&i)` after `let r = 0..n;`.
+fn only_contains(m: &[u8], mut open: usize, at: usize) -> bool {
+    let asks = |end: usize| m[end..].starts_with(b".contains(");
+    let groups = |open: usize| is_group(m, open) || m[..open].ends_with(b"=>");
+    let mut end = at;
+    while let Some(close) = matching(m, open).filter(|_| m[open] == b'(' && groups(open)) {
+        end = close + 1;
+        if asks(end) {
+            return true;
+        }
+        // The range alone in the group, as in `(&(0..n))` and `let r = (0..n);`.
+        let Some(around) = enclosing_open(m, open).filter(|_| matches!(m.get(end), Some(b')' | b';'))) else { return false };
+        open = around;
+    }
+    let block = matching(m, open).filter(|_| m[open] == b'{').map(|close| (open, close));
+    let uses = block.and_then(|block| Some((block, local_at(m, open, at)?))).map(|(block, local)| (uses_of(m, block, &local, end), local.1.len()));
+    uses.is_some_and(|(uses, len)| uses.into_iter().all(|at| asks(at + len)))
 }
 
 /// Whether the value that ends at `end`, in the brackets from `open`, goes into a `min` with a constant:
@@ -191,15 +216,23 @@ fn value_of_block(m: &[u8], (open, close): Span, end: usize) -> Option<Span> {
 
 /// Whether the value `m[at..end]` is the one that a `let` of the block `open..close` gives a local, and [`counts_turns`]
 /// holds for a use of that local.
-fn local_counts_turns(m: &[u8], (open, close): Span, (at, end): Span, followed: &mut BTreeSet<usize>) -> bool {
+fn local_counts_turns(m: &[u8], block: Span, (at, end): Span, followed: &mut BTreeSet<usize>) -> bool {
+    let local = local_at(m, block.0, at).filter(|&(start, _)| followed.insert(start));
+    local.is_some_and(|local| uses_of(m, block, &local, end).into_iter().any(|at| counts_turns(m, (at, at + local.1.len()), followed)))
+}
+
+/// Where the `let` starts whose statement has the code at `at`, in the block from `open`, and the name of its local.
+fn local_at(m: &[u8], open: usize, at: usize) -> Option<(usize, String)> {
     let start = skip_ws(m, statement_start(m, open, at));
-    let local = is_word(m, start, b"let").then(|| plain_let(m, start)).flatten().filter(|_| followed.insert(start));
-    local.is_some_and(|(name, _)| {
-        // A later `let` of the name has a value of its own, and the name in its pattern is no use of this one.
-        let is_use = |&at: &usize| !binds(m, at) && let_binding(&m[open..], name.as_bytes(), at - open) == Some(start - open);
-        let uses = words(m, name.as_bytes(), statement_end(m, end), close);
-        uses.into_iter().filter(is_use).any(|at| counts_turns(m, (at, at + name.len()), followed))
-    })
+    let (name, _) = is_word(m, start, b"let").then(|| plain_let(m, start)).flatten()?;
+    Some((start, name))
+}
+
+/// Where the block `open..close` uses the local that [`local_at`] gives, whose value has its end at `end`.
+fn uses_of(m: &[u8], (open, close): Span, (start, name): &(usize, String), end: usize) -> Vec<usize> {
+    // A later `let` of the name has a value of its own, and the name in its pattern is no use of this one.
+    let is_use = |&at: &usize| !binds(m, at) && let_binding(&m[open..], name.as_bytes(), at - open) == Some(start - open);
+    words(m, name.as_bytes(), statement_end(m, end), close).into_iter().filter(is_use).collect()
 }
 
 /// Whether the code in `span` compares the length of `list` with a limit: `list.len() < 64`,
@@ -263,6 +296,10 @@ mod tests {
             "for i in items {\n    if !out.iter().take(1).flat_map(|_| (0..n.min(out.len() - 1)).rev()).any(|j| out[j].name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(1).flat_map(|_| 0..é8.min(out.len())).any(|j| out[j].name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(1).flat_map(|_| kept.iter().take(out.len())).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
+            // The range is walked, also when something else asks what it contains.
+            "for i in items {\n    if !out.iter().take(8).filter(|o| (0..out.len()).any(|k| k == o.at)).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().take(8).filter(|o| all_of(0..out.len()).contains(&o.at)).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().take(8).filter(|o| { let r = 0..out.len(); r.contains(&o.at) && r.rev().any(|k| k == o.at) }).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             // The closure has a block.
             "for i in items {\n    if !out.iter().take(1).flat_map(|_| { 0..out.len() }).any(|j| out[j].name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(1).flat_map(|_| 0..{ note(1); out.len() }).any(|j| out[j].name == i.name) {\n        out.push(i);\n    }\n}",
@@ -303,6 +340,12 @@ mod tests {
             "for i in items {\n    if !out.iter().take(8).filter(|o| (0..9).contains(&o.at) && o.at < out.len()).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(8).filter(|_| !out.is_empty()).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(8).filter(|o| o.at < ats[out.len() - 1]).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
+            // `contains` compares a number with both ends of the range.
+            "for i in items {\n    if !out.iter().take(8).filter(|o| (0..out.len()).contains(&o.at)).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().take(8).filter(|o| !(&(0..out.len())).contains(&o.at)).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().take(8).filter(|o| match o.at { 0 => false, at => (0..out.len()).contains(&at) }).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().take(8).filter(|o| { let r = 0..out.len(); r.contains(&o.at) }).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().take(8).filter(|o| { let n = out.len(); let r = (0..n); r.contains(&o.at) }).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             // The length in a block tells nothing about the turns.
             "for i in items {\n    if !out.iter().take(8).filter(|o| { o.at < out.len() }).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(8).filter(|o| { let n = out.len(); o.at < n }).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
@@ -329,7 +372,7 @@ mod tests {
     #[test]
     fn a_long_chain_of_locals_is_followed_once() {
         let chain: Vec<String> = (1..64).map(|n| format!("let n{n} = n{0} + n{0};", n - 1)).collect();
-        for (last, count) in [("o.at < n63", 0), ("(0..n63).contains(&o.at)", 1)] {
+        for (last, count) in [("o.at < n63", 0), ("(0..n63).contains(&o.at)", 0), ("(0..n63).any(|k| k == o.at)", 1)] {
             let lets = chain.join(" ");
             let body = format!(
                 "for i in items {{\n    if !out.iter().take(8).filter(|o| {{ let n0 = out.len(); {lets} {last} }}).any(|o| o.name == i.name) {{\n        \

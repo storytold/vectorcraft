@@ -80,25 +80,25 @@ impl Code<'_> {
 
     /// Whether `function` calls one of `names` before the code at the given offset runs.
     fn calls_one_of(&self, names: &[&str], function: Span, before: usize) -> bool {
-        let is_before = |at: usize| {
-            let run = self.run_of(before, at, &mut vec![]);
-            at < run && runs_before(self.m, &self.all, at, run)
-        };
+        // Both can run in one call of a closure around them, where the order of the code in that closure counts.
+        let is_before = |at: usize| self.run_of(before, at, &mut vec![]).into_iter().any(|run| at < run && runs_before(self.m, &self.all, at, run));
         self.calls.iter().any(|(at, name, _)| names.contains(&name.as_str()) && self.owner(*at) == Some(function) && is_before(*at))
     }
 
-    /// Where the code at `at` runs first: where the closure around it that does not hold `other` runs, also through more
-    /// closures. It is `at` itself when no closure is around it or nothing runs the closure. `seen` has the closures
-    /// around the code that runs it.
-    fn run_of(&self, at: usize, other: usize, seen: &mut Vec<usize>) -> usize {
+    /// The way to the first run of the code at `at`: where the outermost closure around it that does not hold `other` runs,
+    /// then where that one runs the next closure, and `at` itself at the end. It is only `at` when no closure is around it
+    /// or nothing runs the closure. `seen` has the closures around the code that runs it.
+    fn run_of(&self, at: usize, other: usize, seen: &mut Vec<usize>) -> Vec<usize> {
         let around = closure_around(self.m, &self.all, at).filter(|(span, _)| !(span.0 <= other && other < span.1) && !seen.contains(&span.0));
-        let Some((span, own)) = around else { return at };
+        let Some((span, own)) = around else { return vec![at] };
         seen.push(span.0);
         // The call that gets a closure without a name runs it.
         let places = own.map_or_else(|| vec![span.0], |own| runs(self.file, &self.all, own));
-        let first = places.into_iter().map(|place| self.run_of(place, other, seen)).min();
+        // Of two places in one closure, the first one in it runs first.
+        let mut way = places.into_iter().map(|place| self.run_of(place, other, seen)).min().unwrap_or_default();
         seen.pop();
-        first.unwrap_or(at)
+        way.push(at);
+        way
     }
 
     /// Where a new object gets the appearance of another one as it is.
@@ -257,6 +257,16 @@ mod tests {
             ("let outer = || copy();\n    settle();\n    outer();", vec![]),
             ("let outer = || copy();\n    outer();\n    settle();", vec![4]),
             ("let outer = || n.iter().for_each(|_| copy());\n    settle();\n    outer();", vec![]),
+            // One closure calls both.
+            ("let mut outer = || { settle(); copy(); };\n    outer();", vec![]),
+            ("let mut outer = || { copy(); settle(); };\n    outer();", vec![4]),
+            ("let mut outer = || { copy(); settle(); copy(); };\n    outer();", vec![4]),
+            ("let mut outer = || { settle(); copy(); };\n    copy();\n    outer();", vec![4]),
+            ("let mut both = || { settle(); copy(); };\n    let mut outer = || both();\n    outer();", vec![]),
+            ("let one = || settle();\n    let two = || copy();\n    let mut outer = || { one(); two(); };\n    outer();", vec![]),
+            ("let one = || settle();\n    let two = || copy();\n    let mut outer = || { two(); one(); };\n    outer();", vec![4]),
+            ("n.iter().for_each(|_| { settle(); copy(); });", vec![]),
+            ("n.iter().for_each(|_| { copy(); settle(); });", vec![4]),
             // A borrow that is dropped runs nothing.
             ("let _ = &copy;\n    settle();\n    copy();", vec![]),
             ("settle_own(n);\n    copy();", vec![]),

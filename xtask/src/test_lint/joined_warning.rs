@@ -196,7 +196,7 @@ fn gives_text(m: &[u8], function: &Callable) -> bool {
 /// Whether the function whose body ends at `body_end` returns the text of the `join` at `at`: as its
 /// last value, through the blocks and the `match` arms around it, or with `return`. `Some(…)`,
 /// `then(|| …)` and `then_some(…)` pass the text on. A `return` in a closure without a name gives the text to what
-/// takes the closure.
+/// takes the closure. A closure that is called where it is written, as in `(|| …)()`, gives it to that call.
 fn returned(m: &[u8], all: &[Callable], body_end: usize, at: usize) -> bool {
     // A comma after the last argument is a part of the call.
     let past = |at: usize| {
@@ -209,6 +209,11 @@ fn returned(m: &[u8], all: &[Callable], body_end: usize, at: usize) -> bool {
     let mut from = at;
     let mut end = find(m, b"(", at).and_then(after);
     while let Some(next) = end.filter(|&next| next < body_end) {
+        // Of the groups that pass the text on, only one with a closure can be called.
+        if m[from] == b'(' && m[next] == b'(' {
+            end = after(next);
+            continue;
+        }
         let last = matches!(m[next], b')' | b'}');
         let Some(open) = enclosing_open(m, from).filter(|&open| last || m[open] == b'{') else { return false };
         if !passes_text(m, open) {
@@ -356,6 +361,10 @@ mod tests {
             "Some(\n    parts.join(\"; \"),\n)",
             "match a {\n    true => return Some(parts.join(\"; \")),\n    false => {}\n}\nNone",
             "(!parts.is_empty()).then(|| {\n    return parts.join(\"; \");\n})",
+            // A closure that is called where it is written.
+            "(|| {\n    return Some(parts.join(\"; \"));\n})()",
+            "return (|| Some(parts.join(\"; \")))();",
+            "(move |parts: Vec<String>| {\n    if a { return None; }\n    Some(parts.join(\"; \"))\n})(parts)",
             // The `=>` of the condition is not the one of an arm with the `return`.
             "if a {\n    return is(match b {\n        true => c,\n        _ => d,\n    })\n    .then(|| parts.join(\"; \"));\n}\nNone",
         ] {
@@ -373,6 +382,8 @@ mod tests {
             // The closure returns the text, and the function does not.
             "consume(|| {\n    return Some(parts.join(\"; \"));\n});\nNone",
             "consume(move |parts| {\n    if a { return Some(parts.join(\"; \")); }\n    None\n});\nNone",
+            "consume((|| {\n    return Some(parts.join(\"; \"));\n})());\nNone",
+            "(|| {\n    return Some(parts.join(\"; \"));\n})();\nNone",
             "lookup(&parts.join(\"; \"))",
             "return lookup(parts.join(\"; \"), a);",
             "Some(format!(\"objects left: {}\", parts.join(\"; \")))",
