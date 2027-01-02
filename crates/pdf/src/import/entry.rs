@@ -944,7 +944,7 @@ fn read_pages(
     let mut turns = Turns::default();
     // The empty layers of the pages of a `.ai` that draw nothing.
     let mut blank_pages = HashSet::new();
-    let mut links = Links::new(opts, route);
+    let mut links = Links::new(original, opts, route);
     let mut bounding_source = None;
     let (mut first_trim_transform, mut trims_apart) = (None, false);
     // The top-level groups in the order the pages mark them, bottom first.
