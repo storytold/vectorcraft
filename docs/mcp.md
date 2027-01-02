@@ -26601,6 +26601,87 @@ chosen and the dialog shows why. OK checks the options and the artboard choice, 
 next export; a canceled save panel writes nothing and keeps the options remembered before. When another document has
 become the active one since the dialog opened, OK closes it and writes nothing.
 
+## Labels for printers that are not installed
+
+`labelPrint.preview` draws an artboard or the selection as the black and white dots of a label, and
+`labelPrint.dryRun` gives the job that prints it. They are for label, receipt and other thermal printers that read
+TSPL, ZPL or ESC/POS and that the system does not list. A printer that the system lists is used with File › Print….
+Neither command changes the document or talks to a printer.
+
+Both take `language` (`tspl`, the default, `zpl` or `escpos`: the language in the printer's manual), `dpi` (203 by
+default; 203, 300 and 600 stand for print heads of 8, 12 and 24 dots per mm), the label's `width` (50 mm by default)
+and `length` in mm (without it, the label is as long as the picture), and what prints: the active artboard,
+`artboard` (an index) or `selection: true`. Art selected while a symbol or an opacity mask
+is edited prints too. Layers that do not print are left out, also when the selection is measured, and transparent areas
+stay white. Without a length, a TSPL printer is told that each label is as long as the picture, so
+enter the real length for separate labels: a warning says so unless `stock` is `continuous`. An ESC/POS label of more
+than 1,024 dots across has a warning too, since many receipt printers take no more.
+
+`size` is `fit` (the default: as large as the label allows) or `actual`, which is an error when the art does not fit.
+`turn` turns the picture clockwise by 0, 90, 180 or 270 degrees. `dither` is `diffusion` (the default), `pattern` or
+`none`; with `none`, each pixel darker than `threshold` (1 to 255, 128 by default) prints. Use `none` for bar codes
+and small text, whose edges a dither breaks up. `darkness` (0 to 15 in TSPL, 0 to 30 in ZPL), and `stock` (`gap` for
+separate labels or `continuous`) stay as the printer is set when they are left out; ESC/POS takes neither. `gap` is the
+space between separate labels in mm, which TSPL sends with `stock: "gap"`. `copies` is 1 to 1,000.
+
+`labelPrint.preview` returns `language`, the label's `width` and `length` in dots, `black` (the dots that print) and
+`warnings`, and with `image: true` the label as a PNG in `dataBase64`, a pixel a dot. `labelPrint.dryRun` returns the
+job's commands as `transcript`, with the data of a picture as its size, `bytes`, `width`, `length` and `warnings`, and
+with `data: true` the job itself in `dataBase64`. A blank label is an error there and a warning in the preview.
+
+```json
+{"name":"run_command","arguments":{"command":"labelPrint.preview","params":{"width":50,"length":30,"image":true}}}
+{"name":"run_command","arguments":{"command":"labelPrint.dryRun","params":{"language":"zpl","width":100,"length":150,"dither":"none"}}}
+```
+
+File › Print Label… (`ui.labelPrintDialog`) opens the `labelPrint` dialog. Its fields have the names of the keys above;
+`stock` is also `printer` (as the printer is set), `artboard` is `active` or an index as text, `turn` is text, and
+`source` is `artboard` or `selection`. Settings that the language does not take are hidden. The dialog shows the dots
+that will print, and makes them again when a field, the selection or the document changes. Dry Run
+(`ui.labelPrintDryRun`) shows the commands of the job that prints these dots, and Print Label sends that job. When a
+linked file has changed since, open the dialog again to read it. Done, Dry Run and Print Label remember the settings on
+this computer, except for `artboard`, which is `active` when the dialog opens again; the document keeps none of them.
+Done and Dry Run by a control or MCP request leave the remembered `connection`, `address`, `serialPort`, `baud` and
+`flow` as they were.
+
+Print Label, in the desktop app only, sends the job of `labelPrint.dryRun` to the printer. It is experimental: it has
+not been tried on a printer. `connection` is `network` (`address`: `host` or `host:port`, port 9100 by default, a raw
+socket) or `serial` (`serialPort`, `baud`, 115200 by default, and `flow`: `software`, the default, `hardware` or
+`none`). Use the speed that the printer's manual gives. A Bluetooth printer that the system has paired as a serial port
+is reached as one. Serial ports are not available in the Flatpak, and printers on USB are not reached: use File › Print…
+for those. Most printers can print their own settings with their address. On macOS, the system asks at the first job
+whether VectorCraft may reach devices on the local network.
+
+`printer` lists the last 12 printers that Print Label was pressed for, also when the send failed, as
+`network:<address>` or `serial:<port>`. Choosing one loads the `connection`, `address`, `serialPort`, `baud`, `flow`,
+`language`, `dpi`, `darkness`, `width`, `length`, `stock` and `gap` last used with it, except for the fields that the
+same `ui.dialog.set` request gives. The other fields, such as `copies`, stay as they are. A field that the dialog does not show yet is refused: choose the
+printer, the connection or the language first, and set the fields that it shows in a later request.
+
+The job goes out in the background while the dialog shows its progress. Connecting over the network may take 5 seconds
+and opening a serial port 20 seconds, and a cancel ends either. The send fails when the printer takes no data for a
+minute. The dialog then reports the bytes sent and the address or serial port
+they went to, or why the send stopped. What the printer answers is not read, so the dialog cannot tell whether a label
+came out. When the connection fails after a part of the job went out, turn the printer off and on before the next label.
+
+After the last byte, the connection stays until a network printer closes its side or a serial port has sent everything
+out, because the end of the job can still wait in this computer. The button is Stop Waiting then. It ends the wait, which
+can cut off the end, and the result says that the printer has not confirmed that it took all of the job. Some network
+printers never close their side: stop waiting once the label has come out. A serial port that the system is
+still opening for a job, or that still sends one, takes no other job until then, also after a cancel.
+
+While a job goes out, the button is Cancel Printing. Until the commands that print have begun, a cancel makes the
+printer drop what it has received. A small label often goes out at once, so a cancel can come too late. An ESC/POS
+printer prints while it receives, so a part of the label can come out. A message says so, also when the dialog has
+closed. A cancel does not take back settings: the printer
+keeps the darkness, and in TSPL the label size and the gap, that a job has set. Done is refused while a job goes out, and
+closing the dialog cancels it if the commands that print have not begun. If they have, the connection stays for up to ten
+minutes, and Print Label shows the same send when it opens again.
+
+Only the person at the keyboard starts a send or stops the wait for the printer: a press of Print Label or Stop Waiting
+by a control or MCP request, or by input they inject, is refused. Automation can preview and dry-run a label, and cancel
+one that is being sent.
+
 ## Cut jobs
 
 `cut.preview` and `cut.export` plan how a vinyl cutter or pen plotter cuts the selected objects, or the objects

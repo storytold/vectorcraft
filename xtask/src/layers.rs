@@ -93,6 +93,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("flatten", Class::Layer(4)),
     ("text-import", Class::Layer(4)),
     ("testkit-core", Class::Testkit),
+    ("label-print", Class::Layer(3)),
 ];
 
 /// Explicit orderings *within* a layer (earlier may be used by later).

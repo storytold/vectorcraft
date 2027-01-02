@@ -6,6 +6,10 @@
 <dict>
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
+  <!-- The system shows this text when it asks whether the app may reach devices on the local
+       network, at the first job sent to one. -->
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>VectorCraft connects to label printers and plotters on your network when you send a job to them.</string>
   <!-- UI translations are embedded in Rust; declare them for AppKit's system dialogs (open and
        save panels, overwrite confirmation). Keep in sync with the interface languages. -->
   <key>CFBundleLocalizations</key>

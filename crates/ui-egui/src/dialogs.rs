@@ -106,6 +106,7 @@ pub mod custom_dictionary;
 pub mod cut;
 pub mod dimension;
 pub(crate) mod document_setup;
+pub mod label_print;
 mod duotone {
     #[cfg(test)]
     pub(crate) use vectorcraft_ui_dialogs::duotone::testing::*;

@@ -53,6 +53,7 @@ mod fontlist;
 mod glyphbounds;
 mod inline;
 mod interactivity;
+mod labelprint;
 mod legacy_ai;
 mod linkfiles;
 pub(super) mod links;
