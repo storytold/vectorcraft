@@ -988,7 +988,10 @@ fn a_letter_that_does_not_fit_the_better_font_of_its_line_stays_in_its_own() {
         assert_eq!(read, pieces.iter().map(|pc| pc.id).collect::<Vec<_>>(), "{text}: every shape once, in order");
         (before, glyphs(&reading.lines), reading.beside)
     };
-    let rows: [(&str, &str, Option<usize>, &str, &str, &[usize]); _] = [
+    // The first three are what `read` takes. The lines follow as they are read and then in better fonts, and then the places
+    // of those that stand beside the line before them.
+    type Row = (&'static str, &'static str, Option<usize>, &'static str, &'static str, &'static [usize]);
+    let rows: [Row; _] = [
         ("Tom", "r22", None, "Tom Regular", "T Regular, om Bold", &[1]),
         ("omT", "22r", None, "omT Regular", "om Bold, T Regular", &[1]),
         ("omTom", "22r22", None, "omTom Regular", "om Bold, T Regular, om Bold", &[1, 2]),
