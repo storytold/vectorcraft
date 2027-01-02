@@ -297,15 +297,16 @@ fn an_import_of_a_file_being_reopened_leaves_the_closed_tab_for_its_read() {
     }
 }
 
-/// Confirms the open dialogs, then runs the frame's pump.
+/// Presses OK in each open dialog, which closes once the app has accepted the answer.
 fn confirm_dialogs(app: &mut VectorcraftApp) {
-    let ctx = app.ui_ctx.clone().unwrap();
-    app.dialogs().unwrap().with(|h| {
-        for d in h.open_dialogs() {
-            assert!(h.confirm_by_id(&ctx, d.id));
-        }
-    });
-    crate::dialogs::host::pump(app, &ctx);
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+
+    let asked = open_dialogs(app);
+    assert!(!asked.is_empty(), "a dialog asks");
+    for dialog in asked {
+        answer_dialog(app, dialog.id, &[], true);
+        assert!(open_dialogs(app).iter().all(|open| open.id != dialog.id), "{:?} closes: {}", dialog.key, app.ui.status);
+    }
 }
 
 /// A PDF with two pages, which asks for the pages to open.

@@ -2180,13 +2180,16 @@ pub(super) mod tests {
                     assert_eq!((app.session.documents().len(), app.opening.converting.len()), (0, 0));
                     return;
                 };
+                let noted = app.opening.read_stamps[&(plan.clone(), false)].expect("the stamp of the drawing asked about");
+                let now = vectorcraft_engine::SourceFile::stamp_of(&plan).unwrap();
+                assert_eq!(noted.differs_from(now), change != "replaced", "{change}: whether the file counts as changed");
                 host::confirm(&mut app, KIND).unwrap();
                 let w = app.session.doc().unwrap().doc.artboards[0].rect.width();
                 assert!((w - width * Unit::Millimeters.points()).abs() < 1e-6, "{change}: {w}");
-                // The open document comes to the front when the file is still the one it was made from.
+                // The file can open with other import options, so it is converted for them again.
                 app.services.read = Some(Box::new(read));
                 io::open_file(&mut app, &plan, true).unwrap();
-                assert_eq!(app.opening.converting.len(), usize::from(change != "replaced"), "{change}");
+                assert_eq!((app.session.documents().len(), app.opening.converting.len()), (1, 1), "{change}");
             });
         }
     }
