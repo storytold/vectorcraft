@@ -109,7 +109,9 @@ fn raster_effects_of_art_in_a_spot_ink_are_one_image() {
 }
 
 /// A 300 pt document with one object in #6c5124 and a fill over that, or a stroke for "stroke", which has
-/// `settings` of `appearance.setItem` and effect `id` with `params`. "framed" is type with a painted frame.
+/// `settings` of `appearance.setItem` and effect `id` with `params`. "framed" is type with a painted frame, and "on a
+/// path" is type with a painted path. In "group" the fill is one of a group around a rectangle. "whole group" is the
+/// same with the effect on the group.
 fn mixed(mode: &str, kind: &str, settings: &Value, (id, params): (&str, &Value)) -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 300, "height": 300, "colorMode": mode})).unwrap();
@@ -118,12 +120,20 @@ fn mixed(mode: &str, kind: &str, settings: &Value, (id, params): (&str, &Value))
         "framed" => {
             ("text.create", json!({"x": 10, "y": 10, "text": "I", "size": 200, "font": "Source Sans 3", "area": {"width": 260, "height": 280}}))
         }
+        "on a path" => {
+            let line = s.execute("shape.line", &json!({"x1": 40, "y1": 180, "x2": 260, "y2": 180})).unwrap()["id"].clone();
+            ("text.createInPath", json!({"path": line, "mode": "onPath", "text": "I", "size": 200, "font": "Source Sans 3"}))
+        }
         _ => ("shape.rectangle", json!({"x": 40, "y": 40, "width": 50, "height": 120})),
     };
-    let made = NodeId(s.execute(command, &art).unwrap()["id"].as_u64().unwrap());
+    let mut made = NodeId(s.execute(command, &art).unwrap()["id"].as_u64().unwrap());
     s.execute("paint.setFill", &json!({"color": "#6c5124"})).unwrap();
-    if kind == "path" {
+    let grouped = ["group", "whole group"].contains(&kind);
+    if kind == "path" || grouped {
         s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    }
+    if grouped {
+        made = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
     }
     if kind != "stroke" {
         s.execute("appearance.addFill", &json!({})).unwrap();
@@ -132,9 +142,12 @@ fn mixed(mode: &str, kind: &str, settings: &Value, (id, params): (&str, &Value))
     let mut settings = settings.clone();
     settings["index"] = json!(at);
     s.execute("appearance.setItem", &settings).unwrap();
-    s.execute("effect.apply", &json!({"effect": id, "item": at, "params": params})).unwrap();
-    if kind == "framed" {
-        s.execute("paint.setFill", &json!({"ids": [made.0], "typePaths": true, "color": "#ffe680"})).unwrap();
+    let item = if kind == "whole group" { Value::Null } else { json!(at) };
+    s.execute("effect.apply", &json!({"effect": id, "item": item, "params": params})).unwrap();
+    for (framed, command) in [("framed", "paint.setFill"), ("on a path", "paint.setStroke")] {
+        if kind == framed {
+            s.execute(command, &json!({"ids": [made.0], "typePaths": true, "color": "#ffe680"})).unwrap();
+        }
     }
     s
 }
@@ -155,7 +168,10 @@ fn fills_that_mix_have_the_colors_of_the_canvas_in_a_metafile() {
     let blue = "#2060d0";
     let (multiply, sixty) = (json!({"color": blue, "blend": "multiply"}), json!({"color": blue, "opacity": 60}));
     let stops = json!([{"offset": 0, "color": blue}, {"offset": 1, "color": blue}]);
-    let (gradient, stroke) = (json!({"gradient": {"kind": "linear", "stops": stops}, "opacity": 60}), json!({"color": blue, "weight": 12}));
+    let faded = |kind: &str| json!({"gradient": {"kind": kind, "stops": stops}, "opacity": 60});
+    let (gradient, contour, stroke) = (faded("linear"), faded("contour"), json!({"color": blue, "weight": 12}));
+    let mut contour_stroke = contour.clone();
+    contour_stroke["weight"] = json!(12);
     let (usual, red) = (json!({}), json!({"color": "#ff0000", "mode": "multiply", "x": 6, "y": 6, "blur": 0, "opacity": 100}));
     // The last column is the color where the fill or its shadow lies over #6c5124. A shadow is as opaque as its fill.
     for (kind, settings, effect, params, want) in [
@@ -170,18 +186,87 @@ fn fills_that_mix_have_the_colors_of_the_canvas_in_a_metafile() {
         ("path", &sixty, feather, &usual, [62, 90, 139]),
         ("path", &sixty, shadow, &usual, [43, 75, 133]),
         ("path", &gradient, shadow, &red, [62, 71, 131]),
+        ("path", &contour, shadow, &red, [62, 71, 131]),
+        ("stroke", &contour_stroke, shadow, &red, [62, 71, 131]),
         ("stroke", &stroke, shadow, &red, [108, 0, 0]),
         ("stroke", &stroke, shadow, &usual, [108, 81, 36]),
+        ("group", &multiply, feather, &usual, [14, 30, 29]),
+        ("group", &multiply, shadow, &red, [14, 0, 0]),
+        ("group", &sixty, feather, &usual, [62, 90, 139]),
+        ("whole group", &multiply, shadow, &usual, [14, 30, 29]),
     ] {
         let mut s = mixed("rgb", kind, settings, (effect, params));
-        let near = |p: [u8; 4]| want.iter().zip(p).all(|(w, c)| c.abs_diff(*w) <= 8);
-        let canvas = render_artboard(&s.doc().unwrap().doc).count(near);
-        assert!(canvas > 400, "{kind} {settings} {effect}: {canvas}");
-        for format in ["wmf", "emf", "pict"] {
-            // The pixels at the edges of an image mix.
-            let file = render_artboard(&opened_again(&mut s, format)).count(near);
-            assert!(file * 4 > canvas * 3, "{kind} {settings} {effect} {params} {format}: {file} of {canvas} pixels");
+        check_mixed_color(&mut s, want, &format!("{kind} {settings} {effect} {params}"));
+    }
+}
+
+/// The canvas of `s` shows `want`, and its WMF, EMF and PICT files show it in the same places.
+fn check_mixed_color(s: &mut Session, want: [u8; 3], case: &str) {
+    let near = |p: [u8; 4]| want.iter().zip(p).all(|(w, c)| c.abs_diff(*w) <= 8);
+    let canvas = render_artboard(&s.doc().unwrap().doc).count(near);
+    assert!(canvas > 400, "{case}: {canvas}");
+    for format in ["wmf", "emf", "pict"] {
+        // The pixels at the edges of an image mix.
+        let file = render_artboard(&opened_again(s, format)).count(near);
+        assert!(file * 4 > canvas * 3, "{case} {format}: {file} of {canvas} pixels");
+    }
+}
+
+/// Type with a painted frame or path has the colors of the canvas in a metafile when a fill of it multiplies and has a
+/// Feather, also when an effect that is not a raster effect changes all of the type, and when it is in a clip group, a
+/// symbol or a pattern tile.
+#[test]
+fn framed_type_with_a_geometry_effect_has_the_colors_of_the_canvas_in_a_metafile() {
+    let multiply = json!({"color": "#2060d0", "blend": "multiply"});
+    let moved = ("distort.transform", json!({"moveH": 5}));
+    let offset = ("path.offsetPath", json!({"offset": 3}));
+    for (kind, (effect, params), place) in [
+        ("framed", &moved, "page"),
+        ("framed", &offset, "page"),
+        ("on a path", &moved, "page"),
+        ("framed", &moved, "clip group"),
+        ("framed", &moved, "symbol"),
+        ("framed", &moved, "pattern"),
+    ] {
+        let mut s = mixed("rgb", kind, &multiply, ("stylize.feather", &json!({})));
+        let id = art_nodes(&s.doc().unwrap().doc)[0].id.0;
+        s.execute("effect.apply", &json!({"ids": [id], "effect": effect, "item": null, "params": params})).unwrap();
+        let page = json!({"x": 0, "y": 0, "width": 300, "height": 300});
+        match place {
+            "clip group" => {
+                s.execute("shape.rectangle", &page).unwrap();
+                s.execute("select.all", &json!({})).unwrap();
+                s.execute("object.clippingMask.make", &json!({})).unwrap();
+            }
+            "symbol" => {
+                s.execute("symbol.new", &json!({"name": "Framed", "ids": [id]})).unwrap();
+            }
+            "pattern" => {
+                s.execute("object.pattern.make", &json!({"name": "Framed", "ids": [id], "edit": false})).unwrap();
+                s.execute("edit.clear", &json!({"ids": [id]})).unwrap();
+                let filled = s.execute("shape.rectangle", &page).unwrap()["id"].clone();
+                s.execute("paint.setFill", &json!({"ids": [filled], "swatch": "Framed"})).unwrap();
+            }
+            _ => {}
         }
+        check_mixed_color(&mut s, [14, 30, 29], &format!("{kind} {effect} {place}"));
+    }
+}
+
+/// A group whose fill multiplies over its members has no image in a metafile when neither has a raster effect. The
+/// export warns about the blend mode.
+#[test]
+fn a_group_without_raster_effects_stays_paths_in_a_metafile() {
+    let multiply = json!({"color": "#2060d0", "blend": "multiply"});
+    let mut s = mixed("rgb", "group", &multiply, ("stylize.feather", &json!({})));
+    s.execute("edit.undo", &json!({})).unwrap();
+    for format in ["wmf", "emf", "pict"] {
+        let exported = s.execute("document.export", &json!({"format": format})).unwrap();
+        assert!(exported["warnings"].to_string().contains("blending modes"), "{format}: {exported}");
+        let d = opened_again(&mut s, format);
+        let count = |kind: fn(&NodeKind) -> bool| art_nodes(&d).iter().filter(|n| kind(&n.kind) && !n.is_clipping_path()).count();
+        let found = [count(|k| matches!(k, NodeKind::Path { .. })), count(|k| matches!(k, NodeKind::Image(_)))];
+        assert_eq!(found, [2, 0], "paths and images, {format}");
     }
 }
 

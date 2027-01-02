@@ -2016,8 +2016,8 @@ fn exports_with_frame(doc: &Document, n: &Node, which: Which) -> bool {
 }
 
 /// Does staging make type `n` and its painted frame one image? Its fills and strokes then blend with the frame in it
-/// ([`image_needs_frame`]), would copy too many outlines ([`rows_over_budget`]), or mix in a way that a file which
-/// keeps `mixing` loses ([`rows_mix`]). So does type whose frame holds an image that moves ([`holds_stage`]), where the
+/// ([`image_needs_frame`]), would copy too many outlines ([`rows_over_budget`]), or mix in a way that the file `to`
+/// loses ([`rows_mix`]). So does type whose frame holds an image that moves ([`holds_stage`]), where the
 /// white behind the images of its characters would cover the frame ([`exports_with_frame`]).
 fn staged_with_frame(n: &Node, to: Target) -> bool {
     let mixes = || effects::has_type_row_raster(n) && rows_mix(n, to.mixing);
@@ -7654,13 +7654,34 @@ mod tests {
         assert_eq!(taken, [2, 1, 1]);
     }
 
-    /// In a metafile, staging makes one image of type and its painted frame when a fill of the type multiplies over
-    /// them. The limit on images counts it.
-    #[test]
-    fn framed_type_whose_fills_mix_reserves_the_image_that_staging_makes() {
-        use super::Mixing;
+    /// A blue fill that multiplies and has a Feather.
+    fn multiplied_fill() -> vectorcraft_doc::AppearanceItem {
         use vectorcraft_color::{BlendMode, Color, Paint};
-        use vectorcraft_doc::{Appearance, AppearanceItem, Effect, FillLayer};
+        use vectorcraft_doc::{AppearanceItem, Effect, FillLayer};
+
+        let mut fill = FillLayer::new(Paint::solid(Color::rgb8(32, 96, 208)));
+        fill.blend = BlendMode::Multiply;
+        fill.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 5.0}), visible: true });
+        AppearanceItem::Fill(fill)
+    }
+
+    /// A group with a brown square and [`multiplied_fill`] over it.
+    fn group_that_mixes(doc: &mut vectorcraft_doc::Document) -> vectorcraft_doc::Node {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Node};
+
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 90.0, 90.0));
+        let brown = Appearance::basic(Paint::solid(Color::rgb8(108, 81, 36)), Paint::None, 0.0);
+        let member = Node::path(doc.alloc_id(), square, brown);
+        let mut group = Node::group(doc.alloc_id(), vec![std::sync::Arc::new(member)]);
+        group.appearance.items.push(multiplied_fill());
+        group
+    }
+
+    /// A document, and area type of it with a white frame and [`multiplied_fill`] over its characters.
+    fn framed_type_that_mixes() -> (vectorcraft_doc::Document, vectorcraft_doc::Node) {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::Appearance;
 
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
@@ -7668,19 +7689,142 @@ mod tests {
         let id = vectorcraft_doc::NodeId(s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap());
         let doc = (*s.doc().unwrap().doc).clone();
         let mut text = doc.node(id).unwrap().clone();
-        let mut upper = FillLayer::new(Paint::solid(Color::rgb8(32, 96, 208)));
-        upper.blend = BlendMode::Multiply;
-        upper.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 5.0}), visible: true });
-        text.appearance.items.push(AppearanceItem::Fill(upper));
+        text.appearance.items.push(multiplied_fill());
         let NodeKind::Text(t) = &mut text.kind else { panic!("area type") };
         t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0)));
-        let full = super::FlattenReport::new(super::Which::All, &doc).live_raster;
-        let taken = [Mixing::Kept, Mixing::Translucent, Mixing::Opaque].map(|mixing| {
+        (doc, text)
+    }
+
+    /// How many images the limit counts for `n` in a file that keeps blend modes, in an EMF, and in a WMF or PICT.
+    fn stage_images_reserved(doc: &vectorcraft_doc::Document, n: &vectorcraft_doc::Node) -> [usize; 3] {
+        use super::Mixing;
+
+        let full = super::FlattenReport::new(super::Which::All, doc).live_raster;
+        [Mixing::Kept, Mixing::Translucent, Mixing::Opaque].map(|mixing| {
             let mut budget = super::LiveRasterBudget { mixing, ..full };
-            super::reserve_stage_images(&doc, &text, 1, None, &mut budget).unwrap();
+            super::reserve_stage_images(doc, n, 1, None, &mut budget).unwrap();
             full.images - budget.images
+        })
+    }
+
+    /// A metafile has one image of a group or layer whose fill multiplies over the members, and the limit on images
+    /// counts it. There is none for a template layer, and none for a fill without a raster effect.
+    #[test]
+    fn a_group_whose_fill_mixes_reserves_one_image_for_a_metafile() {
+        use vectorcraft_doc::{Document, Node};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let group = group_that_mixes(&mut doc);
+        let mut layer = Node::clone(&doc.layers[0]);
+        layer.appearance = group.appearance.clone();
+        layer.children_mut().unwrap().push(group.children().unwrap()[0].clone());
+        let mut template = layer.clone();
+        let NodeKind::Layer { template: on, .. } = &mut template.kind else { panic!("a layer") };
+        *on = true;
+        let mut vector = group.clone();
+        vector.appearance.items[0].effects_mut().clear();
+        for (what, n, want) in
+            [("group", &group, [0, 1, 1]), ("layer", &layer, [0, 1, 1]), ("template", &template, [0; 3]), ("no effect", &vector, [0; 3])]
+        {
+            assert_eq!(stage_images_reserved(&doc, n), want, "{what}");
+        }
+    }
+
+    /// An instance that gives a member of the symbol's group another color shows that color under the fill of the
+    /// group, in one image that takes the place of the instance.
+    #[test]
+    fn an_instance_with_changed_parts_keeps_them_in_the_image_of_a_group_whose_fill_mixes() {
+        use std::sync::Arc;
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Document, Symbol, SymbolOverride};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let art = group_that_mixes(&mut doc);
+        doc.symbols.push(Symbol { dynamic: true, name: "S".into(), art: Arc::new(art) });
+        let mut instance = instance_of(&mut doc, "S");
+        let fill = Some(Paint::solid(Color::WHITE));
+        instance.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], fill, ..Default::default() }];
+        doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
+
+        let mut report = super::FlattenReport::new(super::Which::All, &doc);
+        report.mixing = super::Mixing::Opaque;
+        report.live_raster.mixing = super::Mixing::Opaque;
+        let out = super::staged_document(&doc, &mut report).unwrap();
+        assert_eq!(images_and_effects(&out.layers[0]), (1, vec![]));
+        let area = craft_geom::Rect::new(50.0, 50.0, 51.0, 51.0);
+        let drawn = vectorcraft_render::Renderer::new().render_region(&out, area, 1.0, false);
+        // Blue that multiplies with white stays blue.
+        let off = [32, 96, 208, 255].iter().zip(&drawn.pixels[..4]).map(|(want, got)| got.abs_diff(*want)).max();
+        assert!(off < Some(4), "{:?}", &drawn.pixels[..4]);
+    }
+
+    /// Whether type with a painted frame needs staging in a file depends on how its fills mix, also when a Transform
+    /// effect moves all of it, in a group, in an opacity mask, and in a placed file.
+    #[test]
+    fn moved_framed_type_whose_fills_mix_is_found_wherever_it_is() {
+        use super::Mixing;
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Effect, Node, OpacityMask};
+
+        let (mut doc, mut text) = framed_type_that_mixes();
+        text.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0));
+        let masked = Node::path(doc.alloc_id(), square, Appearance::default_art());
+        let masked = masked.with_mask(Some(Box::new(OpacityMask::new(text.clone(), true))));
+        let group = Node::group(doc.alloc_id(), vec![Arc::new(text.clone())]);
+        let files = [Mixing::Kept, Mixing::Translucent, Mixing::Opaque];
+        for (place, n) in [("alone", &text), ("group", &group), ("mask", &masked)] {
+            let found = files.map(|mixing| super::holds_stage(n, super::Target { mixing, ..blending(&doc) }));
+            assert_eq!(found, [false, true, true], "{place}");
+        }
+
+        let (host, _) = placing("engine-file-framed-type", 92, doc.clone(), vec![text]);
+        let staged = files.map(|mixing| {
+            let mut report = super::FlattenReport::new(super::Which::All, &host);
+            (report.mixing, report.live_raster.mixing) = (mixing, mixing);
+            super::staged_document(&host, &mut report).is_some()
         });
-        assert_eq!(taken, [0, 1, 1]);
+        assert_eq!(staged, [false, true, true], "placed file");
+    }
+
+    /// An EMF holds the opacity of a gradient and of its stops, except in a contour gradient, which is one opaque
+    /// color there. A WMF or PICT holds none of them. The black shadow of each fill has one color with its blend mode
+    /// and without it.
+    #[test]
+    fn a_contour_gradient_that_fades_mixes_in_an_emf() {
+        use super::Mixing;
+        use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+        use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 90.0, 90.0));
+        let id = doc.alloc_id();
+        for (kind, opacity, stop, want) in [
+            (GradientKind::Linear, 0.6, 1.0, [false, true]),
+            (GradientKind::Linear, 1.0, 0.6, [false, true]),
+            (GradientKind::Freeform, 0.6, 1.0, [false, true]),
+            (GradientKind::Conic, 1.0, 0.6, [false, true]),
+            (GradientKind::Contour, 0.6, 1.0, [true, true]),
+            (GradientKind::Contour, 1.0, 0.6, [true, true]),
+            (GradientKind::Contour, 1.0, 1.0, [false, false]),
+        ] {
+            let stops = [0.0, 1.0].map(|offset| GradientStop { opacity: stop, ..GradientStop::new(offset, Color::WHITE) });
+            let mut fill = FillLayer::new(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, stops.to_vec())))));
+            fill.opacity = opacity;
+            fill.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+            let mut n = Node::path(id, square.clone(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            n.appearance.items.push(AppearanceItem::Fill(fill));
+            let mixes = [Mixing::Translucent, Mixing::Opaque].map(|mixing| super::rows_mix(&n, mixing));
+            assert_eq!(mixes, want, "{kind:?}, opacity {opacity}, stops {stop}");
+        }
+    }
+
+    /// In a metafile, staging makes one image of type and its painted frame when a fill of the type multiplies over
+    /// them. The limit on images counts it.
+    #[test]
+    fn framed_type_whose_fills_mix_reserves_the_image_that_staging_makes() {
+        let (doc, text) = framed_type_that_mixes();
+        assert_eq!(stage_images_reserved(&doc, &text), [0, 1, 1]);
     }
 
     /// The painted frame of type holds an image that moves, and a stroke of the type has a shadow whose white
