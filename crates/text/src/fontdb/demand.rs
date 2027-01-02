@@ -43,8 +43,12 @@ impl DemandFaces {
 
 /// Whether `face` is made for text with the character `c`, by its script tags and the scripts that use
 /// `c`. A face for Chinese, Japanese or Korean is not made for the letters of other alphabets and the
-/// symbols that it also maps.
+/// symbols that it also maps. A face for symbols (`Zsym`) is made for those of every script
+/// ([`is_symbol`]), and not for the letters and accents that it also maps.
 fn is_made_for(face: &ServedFace, c: char) -> bool {
+    if face.has_script("Zsym") && is_symbol(c) {
+        return true;
+    }
     c.script_extension().iter().any(|script| match script {
         Script::Han => face.is_cjk(),
         Script::Bopomofo => ["Bopo", "Hans", "Hant"].iter().any(|tag| face.has_script(tag)),
@@ -53,11 +57,37 @@ fn is_made_for(face: &ServedFace, c: char) -> bool {
     })
 }
 
-/// Whether `face` shapes the script of `c`, or the script needs no shaping.
-fn shapes(face: &FontFace, c: char) -> bool {
-    let tags = script_gsub_tags(c);
-    tags.is_empty() || face.has_gsub_script(tags)
+/// Whether `c` is a symbol by its general category: a symbol, a number such as `①`, a bracket such as `❨`
+/// or a mark that encloses a character. Braille patterns are symbols, and so are the two marks that are only
+/// written with symbols and numbers: the stroke of the Phaistos disc and the Coptic thousands mark.
+fn is_symbol(c: char) -> bool {
+    use unicode_general_category::{GeneralCategory as G, get_general_category};
+    matches!(c, '\u{101FD}' | '\u{102E0}')
+        || matches!(
+            get_general_category(c),
+            G::MathSymbol
+                | G::CurrencySymbol
+                | G::ModifierSymbol
+                | G::OtherSymbol
+                | G::DecimalNumber
+                | G::LetterNumber
+                | G::OtherNumber
+                | G::OpenPunctuation
+                | G::ClosePunctuation
+                | G::EnclosingMark
+        )
 }
+
+/// The scripts beside [`SHAPED_SCRIPTS`](super::names::SHAPED_SCRIPTS) that the faces on the `demand` lines
+/// shape, with their OpenType `GSUB` script tags.
+const SERVED_SHAPED_SCRIPTS: &[(Script, &[&[u8; 4]])] = &[
+    (Script::Bengali, &[b"bng2", b"beng"]),
+    (Script::Gurmukhi, &[b"gur2", b"guru"]),
+    (Script::Oriya, &[b"ory2", b"orya"]),
+    (Script::Telugu, &[b"tel2", b"telu"]),
+    (Script::Kannada, &[b"knd2", b"knda"]),
+    (Script::Malayalam, &[b"mlm2", b"mlym"]),
+];
 
 /// Whether [`FontDb::fallback_for_style`] takes `served` before the loaded `face`, which has the
 /// character `c` and does not shape its script.
@@ -96,6 +126,23 @@ impl FontDb {
         })
     }
 
+    /// The `GSUB` script tags of a loaded face that shapes the script of `c`, empty when the script needs no
+    /// shaping. A build that serves faces on demand has more such scripts ([`SERVED_SHAPED_SCRIPTS`]).
+    pub(super) fn shaping_tags(&self, c: char) -> &'static [&'static [u8; 4]] {
+        let tags = script_gsub_tags(c);
+        if !tags.is_empty() || self.demand.is_none() {
+            return tags;
+        }
+        let script = c.script();
+        SERVED_SHAPED_SCRIPTS.iter().find(|(shaped, _)| *shaped == script).map_or(&[], |(_, tags)| *tags)
+    }
+
+    /// Whether `face` shapes the script of `c`, or the script needs no shaping.
+    fn shapes(&self, face: &FontFace, c: char) -> bool {
+        let tags = self.shaping_tags(c);
+        tags.is_empty() || face.has_gsub_script(tags)
+    }
+
     /// `face` is the best loaded face for the grapheme cluster `cluster`, which the font of its type does
     /// not draw. When it does not draw and shape all of the cluster, ask for the served face that does,
     /// or else for one that has the first character if `face` lacks it. `whole` is false for a cluster
@@ -108,7 +155,7 @@ impl FontDb {
         }
         let draws_all = |face: Option<&FontFace>, has: &dyn Fn(char) -> bool| crate::coverage::undrawn(cluster, whole, face, has).is_empty();
         let drawn = draws_all(Some(face), &|c| face.covers(c));
-        let unshaped: Vec<char> = if drawn { cluster.chars().filter(|&c| !shapes(face, c)).collect() } else { vec![] };
+        let unshaped: Vec<char> = if drawn { cluster.chars().filter(|&c| !self.shapes(face, c)).collect() } else { vec![] };
         if drawn && unshaped.is_empty() {
             return;
         }
@@ -161,6 +208,7 @@ mod tests {
     const DEVANAGARI: &str = "Noto Sans Devanagari";
     const GUJARATI: &str = "Demand Gujarati";
     const HEBREW: &str = "Demand Hebrew";
+    const SYMBOLS: &str = "Demand Symbols";
     /// A web font that is not on a `demand` line.
     const KOREAN: &str = "Demand Korean";
     const NOTHING: [&str; 0] = [];
@@ -182,6 +230,11 @@ mod tests {
 
     /// A database with the font [`LOADED`], which maps `loaded`, and served faces for five scripts.
     fn serving(loaded: &str) -> FontDb {
+        serving_also(loaded, None)
+    }
+
+    /// [`serving`] with the served face `also` after the others.
+    fn serving_also(loaded: &str, also: Option<(ServedFace, WebFont)>) -> FontDb {
         let (faces, lines): (Vec<_>, Vec<_>) = [
             served(KOREAN, &["Hang", "Kore"], "한", false),
             served(CHINESE, &["Hans", "Latn"], "字汉语ㄅ한ĸ★", true),
@@ -190,6 +243,7 @@ mod tests {
             served(HEBREW, &["Hebr"], "\u{5D1}\u{5B7}\u{5BC}", true),
         ]
         .into_iter()
+        .chain(also)
         .unzip();
         let mut db = FontDb::empty();
         db.demand = DemandFaces::of(&faces, &lines);
@@ -245,6 +299,33 @@ mod tests {
         assert_eq!(asked(&db), [CHINESE], "Bopomofo is written with Chinese");
     }
 
+    /// The symbol face maps every character here. The Chinese face, which is listed first, has the star.
+    #[test]
+    fn a_symbol_of_any_script_asks_for_the_symbol_face_and_a_letter_does_not() {
+        let characters = "aĸ\u{326}\u{20DD}\u{101FD}\u{102E0}\u{E000}★√①❨⠿𐅀🯰";
+        for (text, families) in [
+            ("★", &[SYMBOLS][..]),
+            ("√", &[SYMBOLS]),
+            ("①", &[SYMBOLS]),
+            ("❨", &[SYMBOLS]),
+            // A Braille pattern, a Greek number and a segmented digit.
+            ("⠿", &[SYMBOLS]),
+            ("𐅀", &[SYMBOLS]),
+            ("🯰", &[SYMBOLS]),
+            ("a\u{20DD}", &[SYMBOLS]),
+            // The stroke of the Phaistos disc and the Coptic thousands mark.
+            ("a\u{101FD}", &[SYMBOLS]),
+            ("a\u{102E0}", &[SYMBOLS]),
+            ("ĸ", &[]),
+            ("a\u{326}", &[]),
+            ("\u{E000}", &[]),
+        ] {
+            let db = serving_also("a", Some(served(SYMBOLS, &["Zsym"], characters, true)));
+            lay_out(&db, LOADED, text);
+            assert_eq!(asked(&db), families, "{text:?}");
+        }
+    }
+
     #[test]
     fn a_character_of_several_scripts_is_left_to_a_face_asked_for() {
         let db = serving("字");
@@ -270,6 +351,21 @@ mod tests {
             assert_eq!(kept.add_font(bytes), 1);
             assert_eq!(lay_out(&kept, LOADED, "क"), [family]);
             assert_eq!(asked(&kept), NOTHING, "{family}");
+        }
+    }
+
+    /// A loaded font has the letter of each script and does not shape it.
+    #[test]
+    fn a_letter_of_each_listed_indian_script_asks_for_the_face_that_shapes_it() {
+        const SERVED: &str = "Demand Indian";
+        let scripts: [(&str, &'static [&'static str]); 6] =
+            [("ক", &["Beng"]), ("ਕ", &["Guru"]), ("କ", &["Orya"]), ("క", &["Telu"]), ("ಕ", &["Knda"]), ("ക", &["Mlym"])];
+        for (letter, tags) in scripts {
+            let db = serving_also("字", Some(served(SERVED, tags, letter, true)));
+            let unshaped = "Demand Unshaped";
+            assert_eq!(db.add_font(font(unshaped, letter)), 1);
+            assert_eq!(lay_out(&db, LOADED, letter), [unshaped]);
+            assert_eq!(asked(&db), [SERVED], "{letter}");
         }
     }
 
@@ -424,11 +520,23 @@ mod tests {
         assert_eq!(asked(&db), NOTHING, "the document's composite font has the name");
     }
 
-    /// The fonts that a web build loads by itself draw neither Simplified Chinese nor Hindi, which
-    /// needs shaping. The faces on the `demand` lines of its font list do.
+    /// The fonts that a web build loads by itself draw none of this type. The faces on the `demand` lines
+    /// of its font list do, and shape the words of India, each of which has a conjunct. They come before
+    /// a font loaded earlier that has the letters of these words and does not shape them.
     #[test]
-    fn the_listed_faces_draw_chinese_and_hindi_documents() {
-        let scripts = [("汉语", "Noto Sans CJK SC"), ("हिन्दी", DEVANAGARI)];
+    fn the_listed_faces_draw_documents_that_the_loaded_fonts_do_not() {
+        let scripts = [
+            ("汉语", "Noto Sans CJK SC", false),
+            ("हिन्दी", DEVANAGARI, true),
+            ("অক্ষর", "Noto Sans Bengali", true),
+            ("ਪ੍ਰੇਮ", "Noto Sans Gurmukhi", true),
+            ("ଅକ୍ଷର", "Noto Sans Oriya", true),
+            ("అక్షరం", "Noto Sans Telugu", true),
+            ("ಅಕ್ಷರ", "Noto Sans Kannada", true),
+            ("അക്ഷരം", "Noto Sans Malayalam", true),
+            ("⚕", "Noto Sans Symbols", false),
+            ("♞", "Noto Sans Symbols 2", false),
+        ];
         let face = |family: &str| crate::CRAFT_FONTS.iter().find(|face| face.family == family && face.style == "Regular");
         let bytes = |family: &str| crate::craft_fonts::font_of(face(family)?).bytes().ok();
         let loads = crate::WEB_FONTS.iter().filter(|line| !line.demand).map(|line| line.family);
@@ -441,8 +549,11 @@ mod tests {
             Some(ServedFace { family, style, scripts, index: 0, url, size: 0, integrity, coverage })
         });
         db.demand = DemandFaces::of(&on_demand.collect::<Vec<_>>(), crate::WEB_FONTS);
+        let words = scripts.iter().filter(|(.., has_conjunct)| *has_conjunct).flat_map(|(text, ..)| text.chars());
+        let letters: String = words.collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        assert_eq!(db.add_font(font("Demand Unshaped", &letters)), 1);
 
-        for (text, family) in scripts {
+        for (text, family, has_conjunct) in scripts {
             if face(family).is_none() {
                 assert!(std::env::var_os("CRAFT_FONTS_REQUIRED").is_none(), "{family} is required");
                 eprintln!("skipped: built without {family} (set CRAFT_FONTS_DIR to a craft-fonts checkout that includes it)");
@@ -450,7 +561,8 @@ mod tests {
             }
             lay_out(&db, crate::FALLBACK_FAMILY, text);
             assert_eq!(asked(&db), [family]);
-            assert_eq!(db.add_font(bytes(family).expect("the face unpacks").to_vec()), 1);
+            // A variable font adds a face for each of its named styles.
+            assert!(db.add_font(bytes(family).expect("the face unpacks").to_vec()) > 0);
             let style = CharStyle { font_family: crate::FALLBACK_FAMILY.into(), ..CharStyle::default() };
             let glyphs = crate::layout(&db, &TextObject::point(kurbo::Point::ZERO, text, style)).glyphs;
             assert!(!glyphs.is_empty());
@@ -460,10 +572,10 @@ mod tests {
                 assert_eq!(db.face_by_id(glyph.font_id).expect("the glyph has a face").family, family);
             }
             let characters = text.chars().count();
-            if family == DEVANAGARI {
-                assert!(glyphs.len() < characters, "{} glyphs: a half letter is one glyph for two characters", glyphs.len());
+            if has_conjunct {
+                assert!(glyphs.len() < characters, "{text}: {} glyphs: a conjunct has fewer glyphs than characters", glyphs.len());
             } else {
-                assert_eq!(glyphs.len(), characters);
+                assert_eq!(glyphs.len(), characters, "{text}");
             }
         }
     }

@@ -867,7 +867,7 @@ impl FontDb {
         accepts: &dyn Fn(&FontFace) -> bool,
     ) -> Option<Arc<FontFace>> {
         let faces = self.read_faces().clone();
-        let tags = script_gsub_tags(c);
+        let tags = self.shaping_tags(c);
         // The covering faces of each family, whatever the case of its name, with whether they shape
         // the script; the families in load order.
         let mut places = std::collections::HashMap::new();
