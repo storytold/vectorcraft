@@ -946,7 +946,7 @@ impl DocState {
         }
         let read = if proxy { proxy_strokes } else { edited_by_stroke_set };
         let part = self.selected_symbol_part();
-        let mut nodes = vec![];
+        let (mut nodes, mut only_design_art) = (vec![], false);
         let type_paths = self.selection.is_type_paths();
         let item = if type_paths { item } else { None };
         let shapes: Vec<Node> =
@@ -967,7 +967,7 @@ impl DocState {
                 }
             }
             if !proxy {
-                nodes = without_design_art(&self.doc, nodes);
+                (nodes, only_design_art) = without_design_art(&self.doc, nodes);
             }
         }
         let mut strokes = vec![];
@@ -985,7 +985,9 @@ impl DocState {
                 }
             }
         }
-        compare_strokes(&strokes, can_align)
+        let mixed = compare_strokes(&strokes, can_align);
+        // No command changes an arrowhead of that art.
+        if only_design_art { StrokeMixed { has_arrowhead: (false, false), ..mixed } } else { mixed }
     }
 }
 
@@ -994,12 +996,12 @@ fn varied_profile(st: &StrokeLayer) -> Option<&WidthProfile> {
     st.profile.as_ref().filter(|p| p.preset_id() != Some("uniform"))
 }
 
-/// `nodes` without the art of graph designs drawn in graph series, which `stroke.set` leaves out; all of them when they
-/// are all such art.
-fn without_design_art<'a>(d: &Document, nodes: Vec<&'a Node>) -> Vec<&'a Node> {
+/// `nodes` without the art of graph designs drawn in graph series, which `stroke.set` leaves out; all of them, with
+/// `true`, when they are all such art.
+fn without_design_art<'a>(d: &Document, nodes: Vec<&'a Node>) -> (Vec<&'a Node>, bool) {
     let mut counts = super::graph::SeriesCounts::default();
     let kept: Vec<&Node> = nodes.iter().copied().filter(|n| !d.is_graph_design_art_with(n.id, |group| counts.is_group(d, group))).collect();
-    if kept.is_empty() { nodes } else { kept }
+    if kept.is_empty() { (nodes, true) } else { (kept, false) }
 }
 
 /// Which values `strokes` do not share and at which ends any of them has an arrowhead, with `can_align` for whether

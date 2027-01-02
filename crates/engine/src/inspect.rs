@@ -595,7 +595,8 @@ pub struct StrokeMixed {
     pub start_arrow: bool,
     /// The arrowhead at the end.
     pub end_arrow: bool,
-    /// Whether any of the strokes has an arrowhead at the start and at the end, also when it is the only stroke.
+    /// Whether any of the strokes that `stroke.set` changes has an arrowhead at the start and at the end, also when it
+    /// is the only stroke.
     pub has_arrowhead: (bool, bool),
     /// The arrowhead scale at the start and at the end.
     pub arrow_scale: (bool, bool),
