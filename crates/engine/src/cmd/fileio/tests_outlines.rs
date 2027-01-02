@@ -134,6 +134,7 @@ fn type_in_patterns_designs_brushes_and_envelopes_becomes_outlines() {
         start: Some(Binding { object: d.alloc_id(), port: Port::Left }),
         end: None,
         keep_copied_route: false,
+        radius: None,
     });
     let over = label(&mut d, "Hi", (20.0, 60.0), Color::BLACK);
     let scatter = Scatter { art: group(&mut d, vec![under, over]), ..Scatter::default() };

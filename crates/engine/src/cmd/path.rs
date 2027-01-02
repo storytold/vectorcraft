@@ -2373,6 +2373,8 @@ pub(super) fn reverse_subpaths(n: &mut Node, flip: &[bool]) {
     {
         if let Some(connector) = &mut extras.connector {
             std::mem::swap(&mut connector.start, &mut connector.end);
+            // The waypoints run from the start to the end, as the path does.
+            extras.connector_waypoints.reverse();
         }
         if let Some(delta) = &mut extras.port_segment_delta {
             *delta = -*delta;
@@ -2421,13 +2423,56 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let mut turned = Vec::new();
+    // An elbow that turns keeps its corners, which its waypoints would not give from the other end. They are read
+    // before any path turns.
+    let corners: Vec<(NodeId, Vec<Point>)> = {
+        let boxes = d.symbol_boxes();
+        let turns = |n: &Node| n.path_data().map(flip_of).is_some_and(|flip| flip.first() == Some(&true));
+        let kept = |id: &NodeId| d.node(*id).filter(|n| turns(n)).and_then(|n| super::connector::corners_to_keep(&d, &boxes, n)).map(|c| (*id, c));
+        if d.connectors { ids.iter().filter_map(kept).collect() } else { Vec::new() }
+    };
     for id in &ids {
         // A path that keeps its direction keeps its live shape too.
         let Some(flip) = d.node(*id).and_then(Node::path_data).map(flip_of).filter(|f| f.contains(&true)) else { continue };
         if let Some(n) = d.node_mut(*id) {
+            if let Some((_, corners)) = corners.iter().find(|(connector, _)| connector == id) {
+                n.extras_mut().connector_waypoints.clone_from(corners);
+            }
             reverse_subpaths(n, &flip);
         }
         turned.push((*id, flip));
+    }
+    // A connector's end on the outline of a path that turned keeps its place: the segments are counted the other
+    // way now.
+    if d.connectors && !turned.is_empty() {
+        let before = &s.doc()?.doc;
+        let mut ends = Vec::new();
+        d.walk(|n| {
+            let Some(connector) = n.extras().connector else { return };
+            let kept = |end: Option<vectorcraft_doc::connector::Binding>| {
+                end.map(|end| if turned.iter().any(|(id, _)| *id == end.object) { end.on_edited_outline(before, &d, true) } else { end })
+            };
+            let now = vectorcraft_doc::connector::Connector { start: kept(connector.start), end: kept(connector.end), ..connector };
+            if now != connector {
+                ends.push((n.id, now));
+            }
+        });
+        for (id, connector) in ends {
+            if let Some(n) = d.node_mut(id) {
+                n.extras_mut().connector = Some(connector);
+            }
+        }
+    }
+    // A label keeps its place on a connector that now runs the other way.
+    let reversed = |id: NodeId| turned.iter().any(|(turned, flip)| *turned == id && flip.first() == Some(&true));
+    let mut labels = Vec::new();
+    if d.connectors {
+        d.walk(|n| labels.extend(n.extras().connector_label.filter(|label| reversed(label.connector)).map(|_| n.id)));
+    }
+    for id in labels {
+        if let Some(label) = d.node_mut(id).and_then(Node::extras_if_any).and_then(|extras| extras.connector_label.as_mut()) {
+            label.at = 1.0 - label.at;
+        }
     }
     if !turned.is_empty() {
         s.edit("Reverse Path Direction", |doc, sel| {
@@ -3925,6 +3970,11 @@ fn remove_path_parts(
             let gone = selection.guides.clone();
             d.retain_guides(selection, |g| !g.id.is_some_and(|id| gone.contains(&id)));
         }
+        // The label of a smart connector that is deleted goes with it. The pieces another path is left in are
+        // new objects, so the labels are not left for the edit to tell what replaced their connector.
+        let mut labels = Vec::new();
+        d.walk(|node| labels.extend(node.extras().connector_label.map(|label| (node.id, label.connector))));
+        labels.retain(|(_, connector)| d.node(*connector).is_some());
         super::edit::remove_point_picks(d, picks)?;
         let reshaped = |id: NodeId| picks.iter().any(|(o, _)| *o == id);
         let targets: BTreeSet<NodeId> = whole.into_iter().filter(|id| !reshaped(*id) && d.node(*id).is_some_and(|n| !n.is_layer())).collect();
@@ -4006,6 +4056,11 @@ fn remove_path_parts(
                 let up = d.parent_of(p).filter(|u| matches!(d.node(*u).map(|n| &n.kind), Some(NodeKind::Compound { .. })));
                 d.remove(p)?;
                 compounds.extend(up);
+            }
+        }
+        for (label, connector) in labels {
+            if d.node(connector).is_none() && d.node(label).is_some() {
+                d.remove(label)?;
             }
         }
         super::edit::release_empty_clips(d, clipped);

@@ -4562,7 +4562,7 @@ mod naming_tests {
         let dot = instance("Dot");
         let mut wire = Node::path(NodeId(2), route(50.0), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
         let start = Some(Binding { object: dot.id, port: Port::Right });
-        wire.extras_mut().connector = Some(Connector { route: Route::Straight, start, end: None, keep_copied_route: false });
+        wire.extras_mut().connector = Some(Connector { route: Route::Straight, start, end: None, keep_copied_route: false, radius: None });
         let mut mark = square(2.0);
         mark.id = NodeId(3);
         let on_path = ObjectsOnPath::new(wire.id, &[&mark], CENTER, 0.0);
@@ -4665,7 +4665,7 @@ mod naming_tests {
         };
         let wire = |id, route, path, start, end| {
             let mut wire = Node::path(id, path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
-            wire.extras_mut().connector = Some(Connector { route, start, end, keep_copied_route: false });
+            wire.extras_mut().connector = Some(Connector { route, start, end, keep_copied_route: false, radius: None });
             wire
         };
         let pin = Symbol { name: "Pin".into(), art: Arc::new(square(2.0)), dynamic: false };

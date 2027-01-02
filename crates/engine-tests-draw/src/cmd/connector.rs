@@ -228,13 +228,6 @@ mod tests {
         }
     }
 
-    fn two_boxes(session: &mut Session) -> (Value, Value) {
-        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
-        let left = session.execute("shape.rectangle", &json!({"x": 80, "y": 100, "width": 60, "height": 60})).unwrap()["id"].clone();
-        let right = session.execute("shape.rectangle", &json!({"x": 340, "y": 240, "width": 60, "height": 60})).unwrap()["id"].clone();
-        (left, right)
-    }
-
     #[test]
     fn reversing_a_connector_reverses_both_live_bindings_and_undo_restores_them() {
         let mut session = Session::new();
@@ -1072,7 +1065,8 @@ mod tests {
                 let outer = doc.alloc_id();
                 let mut node =
                     Node::path(outer, Route::Straight.path(Point::new(450.0, 80.0), end, Vec2::ZERO, direction), Appearance::default_art());
-                node.extras_mut().connector = Some(Connector { route: Route::Straight, start: None, end: Some(binding), keep_copied_route: false });
+                node.extras_mut().connector =
+                    Some(Connector { route: Route::Straight, start: None, end: Some(binding), keep_copied_route: false, radius: None });
                 doc.insert(Some(layer), usize::MAX, node)?;
                 Ok((outer, binding))
             })

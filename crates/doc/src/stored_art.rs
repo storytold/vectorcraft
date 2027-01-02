@@ -191,10 +191,12 @@ fn renumber(root: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, next: &mut imp
     }
 }
 
-/// Whether `n`, anything below it or their opacity-mask art is a connector or a linked dimension.
+/// Whether `n`, anything below it or their opacity-mask art is a connector, a connector's label or a linked
+/// dimension.
 pub(crate) fn holds_link(n: &Node) -> bool {
     let extras = n.extras();
     extras.connector.is_some()
+        || extras.connector_label.is_some()
         || extras.dimension.as_ref().is_some_and(|d| d.source.is_some())
         || extras.mask.as_ref().is_some_and(|m| holds_link(&m.art))
         || n.children().into_iter().flatten().any(|c| holds_link(c))
@@ -250,6 +252,11 @@ fn follow_links_in(old: &Node, new: &mut Arc<Node>, ids: &HashMap<NodeId, NodeId
         && let Some(dimension) = Arc::make_mut(new).extras_if_any().and_then(|e| e.dimension.as_mut())
     {
         dimension.source = source;
+    }
+    if let Some(was) = new.extras().connector_label
+        && let Some(connector) = ids.get(&was.connector).copied().filter(|id| *id != was.connector)
+    {
+        Arc::make_mut(new).extras_mut().connector_label = Some(crate::connector::Label { connector, ..was });
     }
     if let (Some(was), Some(is)) = (&old.extras().mask, &new.extras().mask) {
         let mut art = Arc::clone(&is.art);
@@ -2023,7 +2030,7 @@ mod tests {
         use crate::connector::{Binding, Connector, Port, Route};
         let to = |object| Some(Binding { object: NodeId(object), port: Port::Top });
         let mut n = rect(id);
-        n.extras_mut().connector = Some(Connector { route: Route::Straight, start: to(start), end: to(end), keep_copied_route: false });
+        n.extras_mut().connector = Some(Connector { route: Route::Straight, start: to(start), end: to(end), keep_copied_route: false, radius: None });
         Arc::new(n)
     }
 

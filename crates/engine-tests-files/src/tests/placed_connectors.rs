@@ -181,7 +181,7 @@ pub(super) fn linked_nodes(d: &mut Document) -> Vec<Arc<Node>> {
     let mut wire = Node::path(d.alloc_id(), line, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
     let to = |n: &Node, port| Some(Binding { object: n.id, port });
     wire.extras_mut().connector =
-        Some(Connector { route: Route::Elbow, start: to(&a, Port::Right), end: to(&b, Port::Left), keep_copied_route: false });
+        Some(Connector { route: Route::Elbow, start: to(&a, Port::Right), end: to(&b, Port::Left), keep_copied_route: false, radius: None });
     [a, b, wire].into_iter().map(Arc::new).collect()
 }
 

@@ -490,6 +490,9 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut Counted) -> usize {
             .as_ref()
             .map_or(0, |g| ALLOC + size_of::<crate::generated::GeneratedArt>() + g.plugin.capacity() + g.name.capacity() + map_bytes(&g.params));
         b += e.intertwine.as_deref().map_or(0, |a| ALLOC + size_of::<PathData>() + path_bytes(a));
+        if e.connector_waypoints.capacity() > 0 {
+            b += ALLOC + e.connector_waypoints.capacity() * size_of::<craft_geom::Point>();
+        }
         if e.intertwine_tiers.capacity() > 0 {
             b += ALLOC + e.intertwine_tiers.capacity() * size_of::<PathData>();
             b += e.intertwine_tiers.iter().map(path_bytes).sum::<usize>();

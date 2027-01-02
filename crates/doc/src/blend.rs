@@ -9283,7 +9283,12 @@ impl Lerp {
             }
         };
         n.id = if keep_ids { base.id } else { NodeId(0) };
-        keep_connector(&mut n, base, keep_ids);
+        keep_connector(&mut n, [a, b], base, t, keep_ids);
+        // A step made from a connector's label is type like any other: the connector keeps the one label it has.
+        // With the ids kept, a copy of the steps links it again where its connector is in the blend too.
+        if !keep_ids {
+            drop_labels(&mut n);
+        }
         self.combine_members(&mut n, t);
         let mut appearance = made.unwrap_or_else(|| {
             self.appearance_on(t, tc, || n.flat_geometric_bounds(), |hull| n.path_data().map_or(0.0, |path| ring_width(path, hull)), None)
@@ -9342,14 +9347,47 @@ fn copies_blend_paint(a: &Node, b: &Node) -> bool {
     paired && a.is_compound_shape() != b.is_compound_shape()
 }
 
-/// Gives path step `n` the connector of the key object `base` it is made from, when it keeps the ids of the
-/// key's objects (`keep_ids`), which the connector names.
-fn keep_connector(n: &mut Node, base: &Node, keep_ids: bool) {
+/// Gives path step `n` at `t` between the key objects `a` and `b` the connector of `base`, the one of them it is
+/// made from, when it keeps the ids of the key's objects (`keep_ids`), which the connector names. Its waypoints
+/// lie between those of the keys when both have as many, and are otherwise those of `base`, placed as the step
+/// is.
+fn keep_connector(n: &mut Node, [a, b]: [&Node; 2], base: &Node, t: f64, keep_ids: bool) {
     if keep_ids
         && n.path_data().is_some()
         && let Some(connector) = base.extras().connector
     {
         n.extras_mut().connector = Some(connector);
+        let (from, to) = (&a.extras().connector_waypoints, &b.extras().connector_waypoints);
+        // A step that is a copy of its key has the waypoints of the key where the copy was placed.
+        if !n.extras().connector_waypoints.is_empty() || (from.is_empty() && to.is_empty()) {
+            return;
+        }
+        let waypoints: Vec<Point> = if from.len() == to.len() {
+            from.iter().zip(to).map(|(p, q)| p.lerp(*q, t)).collect()
+        } else if let (Some(ba), Some(bb), Some(bn)) = (a.geometric_bounds(), b.geometric_bounds(), base.geometric_bounds()) {
+            let placed = copy_placement((ba, bb), bn, t);
+            base.extras().connector_waypoints.iter().map(|p| placed * *p).collect()
+        } else {
+            base.extras().connector_waypoints.clone()
+        };
+        if waypoints.iter().all(|p| p.is_finite()) {
+            n.extras_mut().connector_waypoints = waypoints;
+        }
+    }
+}
+
+/// Takes the link to a connector from `n` and the objects in it that are labels.
+fn drop_labels(n: &mut Node) {
+    let mut any = false;
+    n.walk(&mut |node| any |= node.extras().connector_label.is_some());
+    if !any {
+        return;
+    }
+    if n.extras().connector_label.is_some() {
+        n.extras_mut().connector_label = None;
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        drop_labels(Arc::make_mut(child));
     }
 }
 

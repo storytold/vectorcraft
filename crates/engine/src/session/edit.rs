@@ -149,6 +149,10 @@ pub(super) fn refresh_repeater_dependents(
         let rerouted = reroute_connectors_after_art(doc, selection)?;
         snapped |= rerouted.as_ref().is_some_and(|(_, snap)| *snap);
         let route_changed = rerouted.is_some();
+        if route_changed && doc.connectors {
+            // The labels of the connectors routed again here go with them in the same step.
+            cmd::connector::refresh_labels(None, doc, selection);
+        }
         let current = Arc::make_mut(doc);
         cmd::maskedit::discard_invalid_editor(current);
         wrap.refresh_layers(&laid_out, current)?;
@@ -207,10 +211,15 @@ fn refresh_path_attachments(
     let current = Arc::make_mut(doc);
     let placed = cmd::objects_on_path::refresh(before, current);
     let mut snapped = cmd::keep_aligned_in(current, &placed);
+    // Read before the connectors refresh: the edit that deletes the last connector still has its label to remove.
+    let connectors = doc.connectors;
     if let Some(before_route) = cmd::connector::refresh(doc, Some((before, before_sel)), selection, bound_art) {
         let current = Arc::make_mut(doc);
         let placed = cmd::objects_on_path::refresh(&before_route, current);
         snapped |= cmd::keep_aligned_in(current, &placed);
+    }
+    if connectors {
+        cmd::connector::refresh_labels(Some(before), doc, selection);
     }
     snapped
 }
@@ -295,6 +304,10 @@ fn refresh_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selecti
     wrap.refresh_layers(&first_route, current)?;
     if !current.text_threads.is_empty() {
         cmd::fileio::reflow_edited_threads(&first_route, current);
+    }
+    if doc.connectors {
+        // The labels of the connectors routed again here go with them in the same step.
+        cmd::connector::refresh_labels(None, doc, selection);
     }
     Ok(snapped)
 }

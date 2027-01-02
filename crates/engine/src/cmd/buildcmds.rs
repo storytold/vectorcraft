@@ -1608,8 +1608,13 @@ mod tests {
         let line = Route::Straight.path(Point::new(30.0, 5.0), Point::new(60.0, 5.0), across, -across);
         let mut wire = Node::path(d.alloc_id(), line, look);
         let end = |object: NodeId, port: Port| Some(Binding { object, port });
-        wire.extras_mut().connector =
-            Some(Connector { route: Route::Straight, start: end(low.id, Port::Right), end: end(high.id, Port::Left), keep_copied_route: false });
+        wire.extras_mut().connector = Some(Connector {
+            route: Route::Straight,
+            start: end(low.id, Port::Right),
+            end: end(high.id, Port::Left),
+            keep_copied_route: false,
+            radius: None,
+        });
         let mid_id = mid.id;
         let originals = [low.id, high.id];
         let mut shaper = Node::group(d.alloc_id(), [source, low, mid, wire, high].map(Arc::new).to_vec());

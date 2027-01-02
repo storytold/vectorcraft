@@ -414,6 +414,8 @@ fn above(s: &mut Session, lock: bool) -> Result<Value> {
         Some(root) => super::edit::selected_roots_inside(s, root, false)?,
         None => selected_roots(s)?,
     };
+    // The label of a selected smart connector counts as selected with it.
+    let roots = super::connector::with_labels_after(d, &roots);
     let symbols = d.symbol_boxes();
     // `selected` holds each selected object's visual bounds, by layer (the isolated object in
     // isolation mode), with the index there of its ancestor directly inside it. Symbol instances
@@ -454,6 +456,11 @@ fn above(s: &mut Session, lock: bool) -> Result<Value> {
             }
         }
     }
+    // The label of a smart connector above is locked or hidden with it.
+    let hits: BTreeSet<NodeId> = super::connector::with_labels_after(d, &hits.iter().copied().collect::<Vec<_>>())
+        .into_iter()
+        .filter(|id| isolation.is_some() || !roots.contains(id))
+        .collect();
     // When there is no object above, or every one is locked (Lock) or hidden (Hide) already, the
     // document and its undo history stay as they are, and selected objects that are hidden or
     // locked are deselected.
@@ -575,6 +582,8 @@ fn unselected_art(s: &mut Session, lock: bool) -> Result<Value> {
     };
     let guides_locked = s.menu.guides_locked;
     let st = s.doc()?;
+    // The label of a selected smart connector counts as selected with it.
+    let roots = super::connector::with_labels_after(&st.doc, &roots);
     let selection: Vec<NodeId> = match iso {
         Some(root) => st.selection.objects.iter().copied().filter(|id| super::inside_isolation(&st.doc, root, *id)).collect(),
         None => st.selection.objects.to_vec(),
@@ -1410,6 +1419,8 @@ fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, "Don't Fill Open Paths hides the fills, and nothing else would be drawn"));
         }
     }
+    // A smart connector's label is in the image with it.
+    let roots = super::connector::with_labels_once(&st.doc, &roots);
     let nodes: Vec<Node> = roots.iter().filter_map(|id| st.doc.node(*id).cloned()).collect();
     let failed = vectorcraft_render::decode_failures();
     let mut image = rasterize_whole_art(&st.doc, nodes, p, C)?;

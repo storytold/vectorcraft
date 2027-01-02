@@ -9214,7 +9214,7 @@ pub(crate) mod tests {
         };
         let to = |id| Some(Binding { object: NodeId(id), port: Port::Top });
         let mut wire = rect(61);
-        wire.extras_mut().connector = Some(Connector { route: Route::Straight, start: to(60), end: to(70), keep_copied_route: false });
+        wire.extras_mut().connector = Some(Connector { route: Route::Straight, start: to(60), end: to(70), keep_copied_route: false, radius: None });
         let mut measure = rect(62);
         measure.extras_mut().dimension = Some(Box::new(Dimension {
             mode: Default::default(),

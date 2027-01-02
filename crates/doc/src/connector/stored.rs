@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use craft_geom::{Affine, PathData, Point, Vec2};
 
-use super::{Binding, Connector, PLACED_ROUNDING, PortFrame};
+use super::{Attachment, Binding, Connector, PLACED_ROUNDING, PortFrame};
 use crate::dependencies::dependency_order;
 use crate::objects_on_path::guide_of;
 use crate::{Node, NodeId, NodeKind, SymbolBoxes};
@@ -20,12 +20,15 @@ pub struct Space<'s, 'd> {
     pub actual: Affine,
 }
 
+/// An object at the size its art is drawn at, with its port frame.
+type Measured<'a> = (Cow<'a, Node>, PortFrame);
+
 /// The objects in one piece of stored art that connectors can be attached to.
 struct Objects<'a, 's, 'd> {
     space: Space<'s, 'd>,
     by_id: HashMap<NodeId, &'a Node>,
-    /// The port frames measured so far, at the size the art is drawn at.
-    frames: RefCell<HashMap<NodeId, Option<PortFrame>>>,
+    /// The objects measured so far, at the size the art is drawn at, each with its port frame.
+    frames: RefCell<HashMap<NodeId, Option<Measured<'a>>>>,
 }
 
 impl<'a, 's, 'd> Objects<'a, 's, 'd> {
@@ -37,21 +40,32 @@ impl<'a, 's, 'd> Objects<'a, 's, 'd> {
         Self { space, by_id, frames: RefCell::default() }
     }
 
-    /// The port of `binding` and the direction away from the object, at the size the art is drawn at.
-    fn port(&self, binding: Binding) -> Option<(Point, Vec2)> {
-        let known = self.frames.borrow().get(&binding.object).copied();
-        let frame = known.unwrap_or_else(|| {
-            let frame = self.by_id.get(&binding.object).and_then(|target| {
+    /// The port of each end of a connector and the direction away from the object, at the size the art is drawn
+    /// at, as [`super::attach`] finds them on the layers: an automatic end takes the side that suits the other
+    /// end, and an outline end its place on the outline. `ends` has each end's binding and the point it is at now.
+    fn ports(&self, ends: [(Option<Binding>, Point); 2]) -> [Option<(Point, Vec2)>; 2] {
+        for (binding, _) in ends {
+            let Some(binding) = binding else { continue };
+            if self.frames.borrow().contains_key(&binding.object) {
+                continue;
+            }
+            let measured = self.by_id.get(&binding.object).and_then(|target| {
                 let mut target = Cow::Borrowed(*target);
                 if self.space.actual != Affine::IDENTITY {
                     target.to_mut().transform(self.space.actual, false);
                 }
-                PortFrame::of(&target, self.space.boxes)
+                let frame = PortFrame::of(&target, self.space.boxes)?;
+                Some((target, frame))
             });
-            self.frames.borrow_mut().insert(binding.object, frame);
-            frame
+            self.frames.borrow_mut().insert(binding.object, measured);
+        }
+        let frames = self.frames.borrow();
+        let [first, second] = ends.map(|(binding, _)| {
+            let Some(binding) = binding else { return Vec::new() };
+            let Some(Some((target, frame))) = frames.get(&binding.object) else { return Vec::new() };
+            frame.choices(target, binding.port)
         });
-        frame?.resolve(binding.port)
+        super::cheapest([&first, &second], [ends[0].1, ends[1].1]).map(|end| end.map(|end| (end.at, end.direction)))
     }
 }
 
@@ -70,9 +84,12 @@ impl<'a, 's, 'd> Before<'a, 's, 'd> {
 }
 
 /// The routes that [`Targets::moved_routes`] finds in stored art.
+#[derive(Default)]
 pub struct MovedRoutes {
     /// The new paths of connectors, by id.
     pub routes: HashMap<NodeId, PathData>,
+    /// The waypoints of those that went along with both ends of their connector, to store with its new path.
+    pub waypoints: HashMap<NodeId, Vec<Point>>,
     /// Connectors to route again because of a turn that are on a guide with a new route. They are routed after they
     /// are placed on it.
     late: HashSet<NodeId>,
@@ -150,30 +167,38 @@ impl<'a, 's, 'd> Targets<'a, 's, 'd> {
         let deferred: Vec<_> = found.keys().copied().filter(follows).collect();
         let mut late = HashSet::new();
         for id in deferred {
-            if found.remove(&id).is_some_and(|(_, turned)| turned) {
+            if found.remove(&id).is_some_and(|(_, turned, _)| turned) {
                 late.insert(id);
             }
         }
-        let routes: HashMap<_, _> = found.into_iter().map(|(id, (route, _))| (id, route)).collect();
+        let mut waypoints = HashMap::new();
+        let routes: HashMap<_, _> = found
+            .into_iter()
+            .map(|(id, (route, _, moved))| {
+                waypoints.extend(moved.map(|moved| (id, moved)));
+                (id, route)
+            })
+            .collect();
         let guides = self.guided.0.values().flatten().any(|guide| routes.contains_key(guide));
-        MovedRoutes { routes, late, guides, wires: self.wires.len() }
+        MovedRoutes { routes, waypoints, late, guides, wires: self.wires.len() }
     }
 
     /// The route of the connector `id` with the path `path` when a port that it is attached to on one of the
     /// moving objects is not at its end, or any port when the connector itself moves along a guide. An end
     /// without a target here, or on a held one, stays where it is.
     pub fn moved_route(&self, id: NodeId, connector: Connector, path: &PathData) -> Option<PathData> {
-        self.route(id, connector, path, None).map(|(route, _)| route)
+        self.route(id, connector, path, None).map(|(route, ..)| route)
     }
 
     /// [`Self::moved_route`], or with `before` the route of a connector when it or a port that can move was turned
     /// since then, unless [`Connector::keep_copied_route`] is set, as on the layers. Positions wait for the next
-    /// pass without `before`, which measures the symbol boxes again. Returns the route and whether a turn
-    /// prompted it.
+    /// pass without `before`, which measures the symbol boxes again. Returns the route, whether a turn
+    /// prompted it, and the waypoints to store with it where they moved: they go along when both ends move
+    /// alike, as on the layers.
     ///
     /// A path that differs from its route is no reason by itself: opacity masks and tiles that were turned as a
     /// whole hold connectors that are drawn turned without that mark.
-    fn route(&self, id: NodeId, connector: Connector, path: &PathData, before: Option<&Before>) -> Option<(PathData, bool)> {
+    fn route(&self, id: NodeId, connector: Connector, path: &PathData, before: Option<&Before>) -> Option<(PathData, bool, Option<Vec<Point>>)> {
         if self.circular.contains(&id) || (connector.keep_copied_route && before.is_some()) {
             return None;
         }
@@ -186,14 +211,22 @@ impl<'a, 's, 'd> Targets<'a, 's, 'd> {
         if !away && !turned {
             return None;
         }
-        let mut route = between(connector, at, &attached);
+        let mut waypoints = self.waypoints(id);
+        let by = |i: usize| attached[i].as_ref().map_or(Vec2::ZERO, |end| end.port - at[i]);
+        let shift = by(0);
+        let moved = away && !waypoints.is_empty() && shift != Vec2::ZERO && shift.is_finite() && (by(1) - shift).hypot() < 1e-6;
+        if moved {
+            waypoints.iter_mut().for_each(|waypoint| *waypoint += shift);
+        }
+        let mut route = between(connector, at, &attached, &waypoints);
         if !away && same_path(&route, &path.transformed(actual)) {
             return None;
         }
         if actual != Affine::IDENTITY {
             route.transform(actual.inverse());
         }
-        Some((route, turned))
+        let back = actual.inverse();
+        Some((route, turned, moved.then(|| waypoints.into_iter().map(|waypoint| back * waypoint).collect())))
     }
 
     /// [`Self::moved_route`], or the route of a connector that is placed along another one, or attached to an
@@ -208,25 +241,36 @@ impl<'a, 's, 'd> Targets<'a, 's, 'd> {
         }
         let actual = self.space.actual;
         let at = ends(path)?.map(|end| actual * end);
-        Some(between(connector, at, &self.attached(id, connector, at, None)).transformed(actual.inverse()))
+        Some(between(connector, at, &self.attached(id, connector, at, None), &self.waypoints(id)).transformed(actual.inverse()))
+    }
+
+    /// The waypoints the connector `id` keeps, where they are drawn.
+    fn waypoints(&self, id: NodeId) -> Vec<Point> {
+        let kept = self.objects.by_id.get(&id).map(|node| node.extras().connector_waypoints.as_slice()).unwrap_or_default();
+        kept.iter().map(|waypoint| self.space.actual * *waypoint).collect()
     }
 
     /// The attached ends of the connector `id`, whose path has its ends at `at`.
     fn attached(&self, id: NodeId, connector: Connector, at: [Point; 2], before: Option<&Before>) -> [Option<RouteEnd>; 2] {
-        [(connector.start, at[0]), (connector.end, at[1])].map(|(binding, at)| self.end(id, binding?, at, before))
+        let ends = [(connector.start, at[0]), (connector.end, at[1])];
+        let now = self.objects.ports(ends);
+        let was = before.map(|before| before.objects.ports(ends));
+        [0, 1].map(|i| self.end(id, ends[i].0?, at[i], now[i], was.map(|was| was[i])))
     }
 
-    /// The end of the connector `id` at `at`, which is attached by `binding`.
-    fn end(&self, id: NodeId, binding: Binding, at: Point, before: Option<&Before>) -> Option<RouteEnd> {
+    /// The end of the connector `id` at `at`, which is attached by `binding`: its port is `now`, and was `was`
+    /// before, when there is a before (`None` when there is none).
+    fn end(&self, id: NodeId, binding: Binding, at: Point, now: Option<(Point, Vec2)>, was: Option<Option<(Point, Vec2)>>) -> Option<RouteEnd> {
         let follows = self.moving.contains(&binding.object);
         let stays = self.held.contains(&binding.object) && (!follows || self.holding.contains(&id));
         let moves = follows || self.moving.contains(&id);
-        let (port, dir) = self.objects.port(binding)?;
-        let was = before.filter(|_| follows && !stays).and_then(|before| before.objects.port(binding));
+        let (port, dir) = now?;
+        let before = was.is_some();
+        let was = was.flatten().filter(|_| follows && !stays);
         Some(RouteEnd {
             port: if stays { at } else { port },
             dir,
-            away: before.is_none() && moves && !stays && port.distance(at) >= PLACED_ROUNDING,
+            away: !before && moves && !stays && port.distance(at) >= PLACED_ROUNDING,
             turned: was.is_some_and(|(_, was)| dir != was),
         })
     }
@@ -246,12 +290,14 @@ impl<'a, 's, 'd> Targets<'a, 's, 'd> {
     }
 }
 
-/// The route of `connector` between the ports of its ends `attached`, or `at` for an end that has none.
-fn between(connector: Connector, at: [Point; 2], attached: &[Option<RouteEnd>; 2]) -> PathData {
+/// The route of `connector` between the ports of its ends `attached`, or `at` for an end that has none, through
+/// the `waypoints` it keeps and with its own corner radius.
+fn between(connector: Connector, at: [Point; 2], attached: &[Option<RouteEnd>; 2], waypoints: &[Point]) -> PathData {
     let [start, end] = attached;
     let (a, a_dir) = start.as_ref().map_or((at[0], Vec2::ZERO), |end| (end.port, end.dir));
     let (b, b_dir) = end.as_ref().map_or((at[1], Vec2::ZERO), |end| (end.port, end.dir));
-    connector.route.path(a, b, a_dir, b_dir)
+    let (from, to) = (Attachment { at: a, direction: a_dir }, Attachment { at: b, direction: b_dir });
+    connector.route.path_through(from, to, waypoints, connector.radius)
 }
 
 /// Whether the connector paths `a` and `b` have the same points and handles, but for [`PLACED_ROUNDING`].

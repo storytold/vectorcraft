@@ -34,6 +34,7 @@ window.swatchLibrary {"library":*}
 window.symbolLibrary {"library":*}
 
 reason: the Options dialog of a feature whose own command has the icon
+connector.set
 object.blend.options
 object.envelope.options
 object.repeat.options

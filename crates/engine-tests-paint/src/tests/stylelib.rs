@@ -870,6 +870,7 @@ fn a_library_pattern_keeps_its_connector_attached_and_is_reused_on_repeat() {
                 start: Some(Binding { object: a.id, port: Port::Right }),
                 end: Some(Binding { object: b.id, port: Port::Left }),
                 keep_copied_route: false,
+                radius: None,
             });
             let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(a), Arc::new(clip)], clip: true });
             d.patterns.push(PatternDef::new("Joints", [clipped, b, wire].into_iter().map(Arc::new).collect()));

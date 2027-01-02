@@ -467,7 +467,8 @@ fn symbol_art_roots(s: &Session, p: &Value, keep_art: bool, cmd: &str) -> Result
     if !keep_art && let Some(ids) = given_objects(s, p, cmd)? {
         editable_roots(&s.doc()?.doc, &ids, cmd)?;
     }
-    art_roots(s, p, cmd)
+    // A smart connector's label goes into the symbol with it.
+    Ok(super::connector::with_labels_once(&s.doc()?.doc, &art_roots(s, p, cmd)?))
 }
 
 /// The objects `cmd` takes ([`art_roots`]) as one art node (a group for several objects), ids kept, joined
@@ -476,6 +477,8 @@ fn symbol_art_roots(s: &Session, p: &Value, keep_art: bool, cmd: &str) -> Result
 pub(crate) fn selection_art(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Node>> {
     let roots = art_roots(s, p, cmd)?;
     let d = &s.doc()?.doc;
+    // A smart connector's label is in the art with it.
+    let roots = super::connector::with_labels_read(d, &roots);
     check_shared_masks(roots.iter().filter_map(|id| d.node(*id)))?;
     let (art, flows_between_layers) = joined_art(d, roots.iter().filter_map(|id| d.node(*id).cloned()).collect());
     if flows_between_layers {

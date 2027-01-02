@@ -545,6 +545,21 @@ pub(crate) fn weight_number(app: &VectorcraftApp, weight: Option<f64>, target: &
     }
 }
 
+/// The Corner Radius field of the selected smart connectors, blank when they differ. `target` is the selection
+/// it edits ([`edit_target`]): a value typed and not entered does not go to the next selection.
+pub(crate) fn connector_radius_number(radius: Option<f64>, target: &EditTarget) -> NumberField<'static> {
+    NumberField::new(tl!("Corner Radius:"), Bind::given(radius)).range(0.0..=1000.0).edit_target(target)
+}
+
+/// Applies the edits of a Corner Radius field ([`connector_radius_number`]) to the selected connectors: the art
+/// shows each value of a scrub, a wheel run and typing as it comes, the gesture is one undo step, and Escape
+/// leaves the radius as it was.
+pub(crate) fn apply_connector_radius(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>) {
+    apply_number(app, edit, |app, radius, phase| {
+        super::live_run(app, "Corner Radius", "connector.set", json!({"radius": radius}), phase);
+    });
+}
+
 /// The document edit state and session destination before a preview.
 /// A field drops its unfinished value when either changes.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -898,11 +913,13 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
 }
 
-/// The arrowhead rows: the start and end heads with Swap, the two scales with their link, and the alignment. `target`
-/// is the current edit target used to track scale gestures.
-fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, target: EditTarget) {
-    let mut gesture = app.ui.stroke_panel.scale_gesture.clone();
-    let scale_target = gesture_target(&mut gesture, target.clone());
+/// The start and the end arrowhead of `st`, each a list of the heads drawn as the canvas draws them; a pick sets
+/// that head on the selection's stroke. Where `tip` is set, the first head a stroke gets has its tip on the end point
+/// (a smart connector's head touches the shape its end is attached to); a stroke that has a head keeps the alignment
+/// it has, which is one for both ends. Returns whether either was used. The Stroke panel and a smart connector's
+/// Contextual Task Bar show them. A head that `mixed` marks (the start, the end) differs among the selected objects
+/// and is shown as mixed.
+pub(crate) fn arrow_selects(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, tip: bool, mixed: [bool; 2]) -> bool {
     let mut updated = false;
     let entries: Vec<Entry<Option<Arrowhead>>> = std::iter::once(None)
         .chain(Arrowhead::ALL.iter().cloned().map(Some))
@@ -916,36 +933,55 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
         (st.and_then(|s| s.start_arrow.clone()), true, tl!("Start arrowhead"), "startArrow"),
         (st.and_then(|s| s.end_arrow.clone()), false, tl!("End arrowhead"), "endArrow"),
     ];
+    // A stroke with a head has its alignment already, and the other head is drawn by it.
+    let tip = tip && mixed == [false, false] && heads.iter().all(|(head, ..)| head.is_none());
+    for (head, start, label, key) in &heads {
+        let (start, key) = (*start, *key);
+        let shown = if mixed[usize::from(!start)] { Mixed::Mixed } else { Mixed::Same(head.clone()) };
+        let select = Select::new(*label, Bind::given(shown), &entries)
+            .picture(move |a, cx, rect| arrow_thumb(cx, rect, a.as_ref(), start))
+            .picture_only()
+            .picture_aspect(ThumbAspect::new(ARROWHEAD_ASPECT.0, ARROWHEAD_ASPECT.1))
+            // The rows' pictures are a size up from a picker's usual, so the heads are told apart at a glance (#13762).
+            .decorate(move |a, row| {
+                let head = a.clone();
+                row.thumb_aspect(ThumbSize::Medium, ThumbAspect::new(ARROWHEAD_ASPECT.0, ARROWHEAD_ASPECT.1), move |cx, rect| {
+                    arrow_thumb(cx, rect, head.as_ref(), start)
+                })
+            });
+        // A head outside the list (one an opened file brought) is drawn and named on the face, not listed.
+        let listed = entries.iter().any(|entry| entry.value() == Some(head));
+        let select = if listed { select } else { select.unlisted_label(unlisted_arrow_name(head.as_ref())) };
+        let out = with_values(
+            ui,
+            |values| {
+                values.set(ChosenOption::Accent);
+            },
+            |ui| select.show(ui),
+        );
+        // A custom head goes with its art, as document.inspect reports it.
+        apply_select(app, key, &out, |app, a| {
+            let mut params = json!({ key: a });
+            if tip && a.is_some() {
+                params["arrowAlign"] = json!("tip");
+            }
+            set(app, params);
+        });
+        updated |= out.events.iter().next().is_some();
+    }
+    updated
+}
+
+/// The arrowhead rows: the start and end heads with Swap, the two scales with their link, and the alignment. `target`
+/// is the current edit target used to track scale gestures.
+fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, target: EditTarget) {
+    let mut gesture = app.ui.stroke_panel.scale_gesture.clone();
+    let scale_target = gesture_target(&mut gesture, target.clone());
+    let mut updated = false;
     Field::new(tl!("Arrowheads")).show(ui, |ui, _| {
         // The two heads share the width the Swap button leaves, on one line.
         Grid::new(&ARROWHEAD_COLUMNS).sizing(Sizing::FillWidth).show(ui, |ui, _| {
-            for (head, start, label, key) in &heads {
-                let (start, key) = (*start, *key);
-                let select = Select::new(*label, Bind::given(head.clone()), &entries)
-                    .picture(move |a, cx, rect| arrow_thumb(cx, rect, a.as_ref(), start))
-                    .picture_only()
-                    .picture_aspect(ThumbAspect::new(ARROWHEAD_ASPECT.0, ARROWHEAD_ASPECT.1))
-                    // The rows' pictures are a size up from a picker's usual, so the heads are told apart at a glance (#13762).
-                    .decorate(move |a, row| {
-                        let head = a.clone();
-                        row.thumb_aspect(ThumbSize::Medium, ThumbAspect::new(ARROWHEAD_ASPECT.0, ARROWHEAD_ASPECT.1), move |cx, rect| {
-                            arrow_thumb(cx, rect, head.as_ref(), start)
-                        })
-                    });
-                // A head outside the list (one an opened file brought) is drawn and named on the face, not listed.
-                let listed = entries.iter().any(|entry| entry.value() == Some(head));
-                let select = if listed { select } else { select.unlisted_label(unlisted_arrow_name(head.as_ref())) };
-                let out = with_values(
-                    ui,
-                    |values| {
-                        values.set(ChosenOption::Accent);
-                    },
-                    |ui| select.show(ui),
-                );
-                // A custom head goes with its art, as document.inspect reports it.
-                apply_select(app, key, &out, |app, a| set(app, json!({ key: a })));
-                updated |= out.events.iter().next().is_some();
-            }
+            updated |= arrow_selects(app, ui, st, false, [false; 2]);
             let swap = IconButton::new(IconId::new("arrow-left-right")).label(tl!("Swap start and end arrowheads")).enabled(st.is_some()).show(ui);
             if swap.clicked() {
                 super::run_or_report(app, "stroke.setAdvanced", json!({"swapArrows": true}));

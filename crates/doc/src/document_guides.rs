@@ -39,6 +39,7 @@ impl ConnectorScopes {
         let at = self.next;
         self.next += 1;
         let mut found = restore_connector(source, copy, |id| self.target(at, source.id, id));
+        restore_label(source, copy, |id| self.target(at, source.id, id));
         let group = matches!(source.kind, NodeKind::Group { .. });
         if group {
             self.groups.push(at..self.subtree_ends[at]);
@@ -55,7 +56,7 @@ impl ConnectorScopes {
     }
 
     /// Points the connectors of `n`, a tree that kept its shape while some of its nodes got new IDs, at
-    /// the new IDs of their targets. `source` is the tree with the IDs from before. A target that is not
+    /// the new IDs of their targets, and each connector label at the new ID of its connector. `source` is the tree with the IDs from before. A target that is not
     /// in the tree stays. A dimension whose target repeats without one next to it measures the first.
     fn follow(&mut self, source: &Node, n: &mut Node) {
         let at = self.next;
@@ -66,6 +67,7 @@ impl ConnectorScopes {
             Some(targets) => self.target(at, source.id, id).or_else(|| (kept_id && targets.iter().any(|&(_, new)| new == id)).then_some(id)),
         };
         restore_connector(source, n, renamed);
+        restore_label(source, n, renamed);
         if self.dimensions
             && let Some(mut measured) = source.extras().dimension.as_ref().and_then(|d| d.source.clone())
             && let Some(dimension) = n.extras_if_any().and_then(|e| e.dimension.as_mut())
@@ -147,12 +149,31 @@ fn restore_connector(source: &Node, copy: &mut Node, target: impl Fn(NodeId) -> 
         _ => connector.keep_copied_route || was_fully_bound,
     };
     copy.extras_mut().connector = Some(connector);
+    // A copy that was laid out without the connector, as a step of a blend is, takes its waypoints too.
+    let waypoints = &source.extras().connector_waypoints;
+    if copy.extras().connector_waypoints.is_empty() && !waypoints.is_empty() {
+        copy.extras_mut().connector_waypoints = waypoints.clone();
+    }
     true
+}
+
+/// A label copied with its connector labels the copy: `target` has the copy of the connector.
+fn restore_label(source: &Node, copy: &mut Node, target: impl Fn(NodeId) -> Option<NodeId>) {
+    if let Some(mut label) = source.extras().connector_label
+        && let Some(connector) = target(label.connector)
+    {
+        label.connector = connector;
+        copy.extras_mut().connector_label = Some(label);
+    }
 }
 
 fn restore_unique_connectors(source: &Node, copy: &mut Node, renamed: &HashMap<NodeId, Option<NodeId>>) -> bool {
     // Placement can repeat a source ID on clipped pieces.
-    let mut found = renamed.get(&source.id) == Some(&Some(copy.id)) && restore_connector(source, copy, |id| renamed.get(&id).copied().flatten());
+    let whole = renamed.get(&source.id) == Some(&Some(copy.id));
+    let mut found = whole && restore_connector(source, copy, |id| renamed.get(&id).copied().flatten());
+    if whole {
+        restore_label(source, copy, |id| renamed.get(&id).copied().flatten());
+    }
     if let (Some(a), Some(b)) = (source.children(), copy.children_mut()) {
         for (source, copy) in a.iter().zip(b) {
             found |= restore_unique_connectors(source, Arc::make_mut(copy), renamed);
@@ -1689,6 +1710,8 @@ impl Document {
         // The copied curve keeps its appearance. A copied binding could point to an unrelated id.
         if let Some(e) = n.extras_if_any() {
             e.connector = None;
+            // A copy of a label is type like any other: its connector keeps the one label it has.
+            e.connector_label = None;
         }
         // Text copied without the path it follows follows none. With its group, the copy of the group
         // points it at the copy of the path.

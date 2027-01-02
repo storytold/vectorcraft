@@ -833,6 +833,8 @@ pub(super) const DENIED: &[&str] = &[
     "conceptVector.results",
     "connector.create",
     "connector.get",
+    "connector.label",
+    "connector.set",
     "effect.refreshDeferred",
     "graphicStyle.setOptions",
     #[cfg(not(target_arch = "wasm32"))]

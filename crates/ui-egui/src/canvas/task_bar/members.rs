@@ -18,7 +18,10 @@ use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::NodeKind;
 
-use super::{Chip, Offer, TASK_BAR_CONSTRAIN, TASK_BAR_DIMENSION_TYPE, TASK_BAR_FIDELITY, TASK_BAR_TRANSFORM_MODE, TASK_BAR_UNITE, icon_only};
+use super::{
+    Chip, Offer, TASK_BAR_CONNECTOR, TASK_BAR_CONSTRAIN, TASK_BAR_DIMENSION_TYPE, TASK_BAR_FIDELITY, TASK_BAR_TRANSFORM_MODE, TASK_BAR_UNITE,
+    icon_only,
+};
 use crate::dock::inputs::generation;
 use crate::field_grid::bar_lines;
 use crate::panels::properties::{focus_off_canvas, previewing_type};
@@ -72,7 +75,7 @@ impl Shown {
         });
         let type_shown = if offer.fonts { type_shown(app, ctx) } else { None };
         let tool = (offer.fidelity, offer.transform.clone(), offer.dimension.clone());
-        let offered = (offer.actions.clone(), offer.chips.clone(), tool, offer.shape.is_some());
+        let offered = (offer.actions.clone(), offer.chips.clone(), tool, offer.shape.is_some(), offer.connector.clone());
         // Only a chip that shows pictures its paint. The color conversions in use change how it does.
         let pictured = |chip, paint, mixed| {
             let digest = || stroke::paint_digest(&color::indicator_paint(app, paint));
@@ -237,6 +240,8 @@ fn row(p: &mut MembersProps<'_>, ui: &mut Ui) -> bool {
                     p.picked.send(Picked::Run("tool.setOption", json!({"tool": "smooth", "values": {"fidelity": x}}), false));
                 }
             }
+        } else if *cmd == TASK_BAR_CONNECTOR {
+            crate::toolbar::connector_bar(app, ui);
         } else if *cmd == TASK_BAR_CONSTRAIN {
             if let Some((mode, on)) = &offer.transform
                 && let Some(on) = free_transform::constrain_toggle(ui, *on, mode)

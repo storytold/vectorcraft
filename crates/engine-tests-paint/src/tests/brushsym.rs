@@ -3407,6 +3407,7 @@ fn dot_wired_to_square(d: &mut Document) -> Vec<std::sync::Arc<Node>> {
         start: Some(Binding { object: dot.id, port: Port::Right }),
         end: Some(Binding { object: square.id, port: Port::Left }),
         keep_copied_route: false,
+        radius: None,
     });
     [dot, square, wire].map(std::sync::Arc::new).into()
 }
@@ -3462,7 +3463,7 @@ fn stored_wires() -> (Session, NodeId, [NodeId; 2]) {
             let route = Route::Straight.path(Point::new(0.0, 100.0), Point::new(80.0, 100.0), Vec2::ZERO, Vec2::ZERO);
             let mut wire = Node::path(d.alloc_id(), route, vectorcraft_doc::Appearance::default_art());
             let end = Some(Binding { object: held.id, port: Port::Left });
-            wire.extras_mut().connector = Some(Connector { route: Route::Straight, start: None, end, keep_copied_route: false });
+            wire.extras_mut().connector = Some(Connector { route: Route::Straight, start: None, end, keep_copied_route: false, radius: None });
             let outer = Node::group(d.alloc_id(), vec![Arc::new(held), Arc::new(wire)]);
             // Outer comes before the symbol whose size its connector depends on.
             for (name, art) in [("Outer", outer), ("Badge", badge)] {
@@ -3560,7 +3561,7 @@ fn level_wire(d: &mut Document, [from, to]: [f64; 2], ends: [Option<(NodeId, vec
     let route = Route::Straight.path(Point::new(from, 100.0), Point::new(to, 100.0), Vec2::ZERO, Vec2::ZERO);
     let mut wire = Node::path(d.alloc_id(), route, vectorcraft_doc::Appearance::default_art());
     let [start, end] = ends.map(|end| end.map(|(object, port)| Binding { object, port }));
-    wire.extras_mut().connector = Some(Connector { route: Route::Straight, start, end, keep_copied_route: false });
+    wire.extras_mut().connector = Some(Connector { route: Route::Straight, start, end, keep_copied_route: false, radius: None });
     std::sync::Arc::new(wire)
 }
 
@@ -3568,6 +3569,51 @@ fn level_wire(d: &mut Document, [from, to]: [f64; 2], ends: [Option<(NodeId, vec
 fn compound_of(id: NodeId, child: std::sync::Arc<Node>) -> std::sync::Arc<Node> {
     let kind = NodeKind::Compound { children: vec![child], rule: craft_geom::FillRule::NonZero };
     std::sync::Arc::new(Node::new(id, kind))
+}
+
+/// In the art of a symbol, the waypoint of a connector goes along when both its ends move alike with a redefined
+/// symbol, and its label is at its place on the new route, as on the layers.
+#[test]
+fn a_waypoint_and_a_label_in_stored_art_follow_the_new_route_of_their_connector() {
+    let mut s = session();
+    let square = rect(&mut s, 20.0, 220.0, 40.0, 40.0);
+    let left = made(s.execute("symbol.new", &json!({"name": "Dot", "ids": [square.0]})).unwrap());
+    s.execute("select.set", &json!({"ids": [left.0]})).unwrap();
+    s.execute("edit.duplicate", &json!({})).unwrap();
+    let right = s.doc().unwrap().selection.objects[0];
+    s.execute("object.move", &json!({"ids": [right.0], "dx": 260.0, "dy": 0.0})).unwrap();
+    let ends = json!({"start": {"object": left.0, "port": "top"}, "end": {"object": right.0, "port": "top"}, "route": "elbow"});
+    let wire = made(s.execute("connector.create", &ends).unwrap());
+    s.execute("connector.set", &json!({"id": wire.0, "waypoints": [[170, 150]]})).unwrap();
+    let label = made(s.execute("connector.label", &json!({"id": wire.0, "text": "yes"})).unwrap());
+    s.execute("symbol.new", &json!({"name": "Hub", "ids": [left.0, right.0, wire.0, label.0]})).unwrap();
+    // The ends and the waypoint of the connector in Hub, and how far its label is from its place on the route.
+    let read = |s: &Session| {
+        let hub = s.doc().unwrap().doc.symbol("Hub").unwrap().art.clone();
+        let (mut wire, mut off) = (None, None);
+        hub.walk(&mut |node| {
+            if node.extras().connector.is_some() {
+                wire = Some((node.path_data().unwrap().clone(), node.extras().connector_waypoints.clone()));
+            }
+        });
+        let (route, waypoints) = wire.unwrap();
+        hub.walk(&mut |node| {
+            if let Some(label) = node.extras().connector_label {
+                off = Some(label.center(&route).distance(node.geometric_bounds().unwrap().center()));
+            }
+        });
+        let anchors = &route.subpaths[0].anchors;
+        ([anchors[0].p, anchors.last().unwrap().p], waypoints[0], off.unwrap())
+    };
+    let (was, waypoint, off) = read(&s);
+    assert!(off < 1e-6, "the label starts on its place: {off}");
+    let tall = rect(&mut s, 300.0, 300.0, 40.0, 90.0);
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [tall.0], "keepArt": true})).unwrap();
+    let (now, moved, off) = read(&s);
+    let shift = now[0] - was[0];
+    assert!(shift.hypot() > 1.0 && ((now[1] - was[1]) - shift).hypot() < 1e-6, "both ends move alike: {was:?} to {now:?}");
+    assert!((moved - waypoint - shift).hypot() < 1e-6, "the waypoint goes along: {waypoint:?} to {moved:?}, ends by {shift:?}");
+    assert!(off < 1e-6, "the label is on its place on the new route: {off}");
 }
 
 /// In the art of a symbol, a connector attached to a compound path follows when the connector in that path

@@ -4,7 +4,7 @@ use crate::swatch_state::Delivery;
 pub(super) use vectorcraft_flatten::placed::pasted_frame_ids;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, Vec2};
@@ -1647,6 +1647,16 @@ fn cut(s: &mut Session, p: &Value) -> Result<Value> {
 fn cut_direct_selection(s: &mut Session, roots: &[NodeId]) -> Result<Value> {
     let st = s.doc()?;
     let sel = st.selection.clone();
+    // The label of a smart connector that is cut goes with it, as it was copied with it. The pieces a cut path is
+    // left in are new objects, so the labels are not left for the edit to tell what replaced their connector.
+    let mut labeled = super::connector::with_labels(&st.doc, roots);
+    let mut labels = HashSet::new();
+    let mut at = 0;
+    labeled.retain(|id| {
+        at += 1;
+        at <= roots.len() || labels.insert(*id)
+    });
+    let roots = &labeled[..];
     s.edit("Cut", |d, selection| {
         // The selected ruler guides were copied too (#3226): they go in the same undo step.
         let gone = selection.guides.clone();
@@ -2336,7 +2346,8 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         let parts: Vec<Arc<Node>> = clip.nodes.iter().cloned().map(Arc::new).collect();
         for xf in placements {
             let mut frames = HashMap::new();
-            // A pasted connector is attached to the objects pasted with it.
+            // Copied together, so that a pasted smart connector is a connector too: attached to the objects pasted
+            // with it that it joined, and free at an end whose object was not copied.
             let copies = d.reid_connector_parts(&parts);
             for (k, (n, mut c)) in clip.nodes.iter().zip(copies).enumerate() {
                 if !clip.text_threads.is_empty() {
@@ -2450,7 +2461,11 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         if !imported.added_designs.is_empty() {
             super::graph::refresh_graphs(d, &imported.added_designs, &new_ids, &imported.added_symbols, &imported.added_patterns)?;
         }
-        sel.set(new_ids.iter().copied());
+        // A label pasted with its connector goes where the connector goes: the connector is what is selected.
+        // The connector can be inside a pasted group.
+        let pasted = |id: NodeId| new_ids.contains(&id) || d.ancestry(id).is_some_and(|chain| chain.iter().any(|up| new_ids.contains(up)));
+        let with_connector = |id: &NodeId| d.node(*id).and_then(|n| n.extras().connector_label).is_some_and(|label| pasted(label.connector));
+        sel.set(new_ids.iter().copied().filter(|id| !with_connector(id)));
         // Copied ruler guides (#3226): on the layer new art goes to, moved as the objects are (a
         // paste of guides alone keeps them where they were, but onto another artboard or every
         // artboard as the in-place pastes put art); they are selected with the objects.
@@ -2927,10 +2942,16 @@ pub(crate) fn duplicate_beside(
     xf: Affine,
     below: bool,
 ) -> Result<Vec<NodeId>> {
-    let out = copy_beside(d, roots, below, |_, _, c| {
+    // A smart connector's label is copied with it. The copies asked for are the ones selected and returned: the
+    // label goes where its connector goes.
+    let all = super::connector::with_labels(d, roots);
+    let mut out = copy_beside(d, &all, below, |_, _, c| {
         c.transform(xf, true);
         super::object::keep_pixel_aligned(c, true.into());
     })?;
+    if all.len() > roots.len() && out.len() == all.len() {
+        out.truncate(roots.len());
+    }
     sel.set(out.iter().copied());
     Ok(out)
 }
@@ -2994,7 +3015,8 @@ fn copy_round(d: &mut Document, roots: &[NodeId], below: bool, change: &mut impl
         let mut copies = Vec::with_capacity(roots.len());
         let mut out = Vec::with_capacity(roots.len());
         let sources: Vec<(NodeId, Arc<Node>)> = roots.iter().filter_map(|id| Some((*id, Arc::new(d.node_at(paths.get(id)?)?.clone())))).collect();
-        // Copied together, so a connector stays bound to the objects copied with it.
+        // Copied together, so that a smart connector's copy is a connector too: attached to the copies of the
+        // objects it joins where they are copied with it, and free at an end whose object is not.
         let parts: Vec<Arc<Node>> = sources.iter().map(|(_, n)| Arc::clone(n)).collect();
         let made = d.reid_connector_parts(&parts);
         for ((id, n), mut c) in sources.into_iter().zip(made) {

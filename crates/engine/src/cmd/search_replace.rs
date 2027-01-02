@@ -1813,6 +1813,12 @@ fn remap_copied_refs(node: &mut Node, renamed: &HashMap<NodeId, NodeId>) {
             }
         }
     }
+    // The label of a copied smart connector names the copy.
+    if let Some(label) = node.extras_if_any().and_then(|e| e.connector_label.as_mut())
+        && let Some(id) = renamed.get(&label.connector)
+    {
+        label.connector = *id;
+    }
     if let Some(made) = node.trace_made() {
         let mut ids = Vec::new();
         for range in made.to_json().as_array().into_iter().flatten() {
@@ -3930,11 +3936,13 @@ mod tests {
                 start: Some(Binding { object: left, port: Port::Right }),
                 end: Some(Binding { object: right, port: Port::Left }),
                 keep_copied_route: false,
+                radius: None,
             });
             Ok(())
         })
         .unwrap();
-        let template = NodeId(s.execute("object.group", &json!({"ids": [left.0, right.0, wire.0]})).unwrap()["id"].as_u64().unwrap());
+        let label = s.execute("connector.label", &json!({"id": wire.0, "text": "yes"})).unwrap()["id"].as_u64().unwrap();
+        let template = NodeId(s.execute("object.group", &json!({"ids": [left.0, right.0, wire.0, label]})).unwrap()["id"].as_u64().unwrap());
         let target = NodeId(s.execute("shape.rectangle", &json!({"x": 100, "y": 10, "width": 100, "height": 60})).unwrap()["id"].as_u64().unwrap());
         let query = SearchQuery {
             scope: SearchScope::Selection,
@@ -3962,10 +3970,39 @@ mod tests {
             });
             found.expect("copied connector")
         };
+        let (mut wires, mut labeled) = (Vec::new(), Vec::new());
+        replacement.walk(&mut |n| {
+            wires.extend(n.extras().connector.map(|_| n.id));
+            labeled.extend(n.extras().connector_label.map(|label| label.connector));
+        });
+        assert!(!labeled.is_empty() && labeled.iter().all(|wire| wires.contains(wire)), "the copied label names the copied connector: {labeled:?}");
         assert!(copied_ids.contains(&connector.start.unwrap().object));
         assert!(copied_ids.contains(&connector.end.unwrap().object));
         assert_ne!(connector.start.unwrap().object, left);
         assert_ne!(connector.end.unwrap().object, right);
+        // A replaced group with the structure of the template gives its ids to the copies: the label of the copy
+        // names the connector under the id it has then, and stays a label.
+        s.execute("select.set", &json!({"ids": [template.0]})).unwrap();
+        s.execute("edit.duplicate", &json!({})).unwrap();
+        let alike = s.doc().unwrap().selection.objects[0];
+        s.execute("object.move", &json!({"ids": [alike.0], "dx": 0.0, "dy": 150.0})).unwrap();
+        let query = SearchQuery {
+            scope: SearchScope::Selection,
+            roots: Some(vec![alike.0]),
+            conditions: vec![SearchCondition {
+                field: ConditionField::Type,
+                op: ConditionOp::Is,
+                value: ConditionValue::ObjectType { value: ObjectKind::Group },
+            }],
+            ..Default::default()
+        };
+        execute_search_replace(&mut s, &query, &ReplaceAction::Shape(template.0)).unwrap();
+        let (mut wires, mut labeled) = (Vec::new(), Vec::new());
+        s.doc().unwrap().doc.node(alike).unwrap().walk(&mut |n| {
+            wires.extend(n.extras().connector.map(|_| n.id));
+            labeled.extend(n.extras().connector_label.map(|label| label.connector));
+        });
+        assert!(!labeled.is_empty() && labeled.iter().all(|wire| wires.contains(wire)), "the label names the connector beside it: {labeled:?}");
     }
 
     #[test]

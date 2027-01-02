@@ -520,6 +520,8 @@ fn pattern_make(s: &mut Session, p: &Value) -> Result<Value> {
     if roots.is_empty() {
         return Err(bad(C, "select the art for the pattern tile"));
     }
+    // A smart connector's label is in the tile with it.
+    let roots = super::connector::with_labels_read(&s.doc()?.doc, &roots);
     let tt = tile_type_param(p, C, TileType::Grid)?;
     check_numbers(p, &["width", "height"], C)?;
     let (w, h) = (p.get("width").and_then(Value::as_f64), p.get("height").and_then(Value::as_f64));
@@ -685,6 +687,8 @@ fn pattern_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
     super::variablecmds::settle_typing(s)?;
     let roots = readable_roots(s, p, C)?;
     let d = &s.doc()?.doc;
+    // A smart connector's label is in the tile with it.
+    let roots = super::connector::with_labels_read(d, &roots);
     let def = d.pattern(&name).ok_or_else(|| bad(C, format!("no pattern `{name}`")))?;
     let (src, flows_between_layers) = joined_objects(d, &roots);
     let (src, marked) = tile_and_art(src);
@@ -1376,6 +1380,8 @@ fn make_repeat(s: &mut Session, p: &Value, cmd: &str, label: &str, make: impl Fn
     if roots.is_empty() {
         return Err(EngineError::Other("select the art to repeat".into()));
     }
+    // A smart connector's label is repeated with it.
+    let roots = super::connector::with_labels_once(&s.doc()?.doc, &roots);
     check_repeat_parent(&s.doc()?.doc, &roots, cmd)?;
     let id = s.edit(label, |d, sel| {
         let id = d.alloc_id();

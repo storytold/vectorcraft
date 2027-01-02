@@ -1367,6 +1367,9 @@ fn make_plan(s: &Session, p: &Value) -> Result<MakePlan> {
         return Err(bad(C, "each object must be editable"));
     }
     let boundary = boundary::chosen(s, p, &roots, mode, C)?;
+    // A smart connector's label is repeated with it. The boundary is chosen first, among the objects asked for: a
+    // label that lies above them is not taken for it.
+    let roots = super::connector::with_labels_once(doc, &roots);
     super::patterncmds::check_repeat_parent(doc, &roots, C)?;
     let shapes: Vec<Arc<Node>> = roots.iter().filter(|id| Some(**id) != boundary).filter_map(|id| doc.node(*id).cloned().map(Arc::new)).collect();
     let source_bounds = vectorcraft_doc::live::nodes_bounds(&shapes).unwrap_or(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));

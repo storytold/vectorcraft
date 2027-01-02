@@ -32,3 +32,11 @@ fn only_shaper_fill(session: &Session, group: NodeId) -> NodeId {
     assert!(fills.next().is_none());
     fill
 }
+
+/// A new document with two boxes, the right one lower than the left → (left, right).
+fn two_boxes(session: &mut Session) -> (Value, Value) {
+    session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+    let left = session.execute("shape.rectangle", &json!({"x": 80, "y": 100, "width": 60, "height": 60})).unwrap()["id"].clone();
+    let right = session.execute("shape.rectangle", &json!({"x": 340, "y": 240, "width": 60, "height": 60})).unwrap()["id"].clone();
+    (left, right)
+}

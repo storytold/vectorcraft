@@ -273,7 +273,9 @@ pub fn export_source<'a>(st: &'a DocState, p: &Value) -> Result<Cow<'a, Document
     if !switch_or(p, "selectedOnly", false, "document.export")? {
         return Ok(Cow::Borrowed(&*st.doc));
     }
-    let keep: HashSet<NodeId> = edit::roots_in_paint_order(&st.doc, &st.selection.objects).into_iter().collect();
+    let roots = edit::roots_in_paint_order(&st.doc, &st.selection.objects);
+    // A smart connector is written with its label.
+    let keep: HashSet<NodeId> = crate::cmd::connector::with_labels_read(&st.doc, &roots).into_iter().collect();
     if keep.is_empty() {
         return Err(bad("document.export", "select something to export (or turn off selectedOnly)"));
     }
@@ -2223,7 +2225,8 @@ fn source<'a>(s: &'a Session, f: &Format, p: &Value, cmd: &str) -> Result<(Cow<'
 /// them. HP-GL and formats that apply no clips use their own crops ([`CropKind`]). The error for
 /// a selection with no exportable artwork names `cmd`.
 pub fn selection_doc(st: &DocState, cmd: &str, format: &str) -> Result<(Document, craft_geom::Rect)> {
-    let ids = artwork_of(st);
+    // A smart connector is written with its label.
+    let ids = crate::cmd::connector::with_labels_read(&st.doc, &artwork_of(st));
     let doc = &st.doc;
     let kind = CropKind::of(format);
     let isolated = match kind {

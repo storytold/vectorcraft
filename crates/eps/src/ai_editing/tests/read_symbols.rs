@@ -286,7 +286,19 @@ fn a_copy_whose_objects_have_other_ids_goes() {
         let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) });
         let mut holder = Node::group(doc.alloc_id(), clipped);
         holder.extras_mut().clip_paint_bounds = Some(Box::new(bounds));
-        Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap().extend([Arc::new(holder), Arc::new(blend)]);
+        // A connector attached to one of the squares, and its label, which names the connector.
+        let line = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M 10 5 L 60 5").unwrap());
+        let mut wire = Node::path(doc.alloc_id(), line, Default::default());
+        let start =
+            Some(vectorcraft_doc::connector::Binding { object: holder.children().unwrap()[0].id, port: vectorcraft_doc::connector::Port::Right });
+        let route = vectorcraft_doc::connector::Route::Straight;
+        wire.extras_mut().connector = Some(vectorcraft_doc::connector::Connector { route, start, end: None, keep_copied_route: false, radius: None });
+        let mut label = square(&mut doc, Rect::new(30.0, 0.0, 40.0, 10.0), Color::BLACK);
+        let placed = craft_geom::Point::new(35.0, 5.0);
+        label.extras_mut().connector_label =
+            Some(vectorcraft_doc::connector::Label { connector: wire.id, at: 0.5, offset: craft_geom::Vec2::ZERO, placed });
+        doc.connectors = true;
+        Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap().extend([Arc::new(holder), Arc::new(blend), Arc::new(wire), Arc::new(label)]);
         let placing = repeat_of(&mut doc, "S");
         put(&mut doc, placing);
         let reading = read_instance(&mut doc, "S");
@@ -308,6 +320,8 @@ fn a_copy_whose_objects_have_other_ids_goes() {
             bounds.paint = vec![third];
         }
         drop(extras);
+        let link = |art: &Node| art.children().unwrap().iter().find_map(|n| n.extras().connector_label).map(|label| label.connector);
+        assert_ne!(link(&art), link(&doc.symbols[0].art), "the label of the copy names the copy of the connector");
         apart.symbols[1].art = Arc::new(art);
 
         let left_out = join(&mut apart, &doc, &copies, std::iter::empty());

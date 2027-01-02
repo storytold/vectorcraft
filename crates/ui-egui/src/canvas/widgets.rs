@@ -89,7 +89,9 @@ pub(super) fn bounding_box(app: &mut VectorcraftApp, tool: &str) -> Option<Shown
     // The box the Selection tool's handles are on ([`vectorcraft_tools::select::transform_selection_box`]).
     let key_box = if tool == "selection" && app.session.prefs.transform_key_object_each { app.key_object_box() } else { None };
     let st = app.session.active()?;
-    let selected_whole = !st.selection.is_empty() && st.selection.anchors.is_empty();
+    // Smart connectors show their own handles in place of the box.
+    let selected_whole =
+        !st.selection.is_empty() && st.selection.anchors.is_empty() && !vectorcraft_tools::connector_edit::only_connectors(&st.doc, &st.selection);
     let first = st.selection.objects.first().map(|id| st.doc.layer_color(*id));
     let (obox, color) = if let Some((b, color)) = deferred {
         (b, Some(color))

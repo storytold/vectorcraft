@@ -448,6 +448,61 @@ fn new_backdrop_samples_in_a_symbol_route_the_connectors_to_it_in_stored_art() {
     assert_eq!(end(&s), was);
 }
 
+/// A pattern in the boundary of a Repeater in symbol Badge changes the size of Badge. The label of a connector
+/// attached to an instance of Badge is at its place on the new route, on the layers and, while symbol Hub is
+/// edited with the connector in it, in the art of Hub too.
+#[test]
+fn a_label_follows_its_connector_to_a_symbol_that_new_backdrop_samples_resize() {
+    for in_symbol in [false, true] {
+        let mut s = session();
+        let (boundary, square) = shapes(&mut s);
+        s.execute("paint.setStroke", &json!({"ids": [boundary.0, square.0], "none": true})).unwrap();
+        let tile = rect(&mut s, 120.0, 0.0, 20.0, 20.0);
+        s.execute("paint.setStroke", &json!({"ids": [tile.0], "none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [tile.0], "color": "#ffffff"})).unwrap();
+        s.execute("object.pattern.make", &json!({"ids": [tile.0], "name": "Backdrop", "edit": false})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [boundary.0], "swatch": "Backdrop"})).unwrap();
+        select(&mut s, &[boundary, square]);
+        let options = json!({"scaling": "backdropContent", "scaleMin": 20, "scaleMax": 100, "clipped": false, "spaceX": 2.5, "spaceY": 2.5});
+        let repeater = id_of(&s.execute("object.repeater.make", &options).unwrap());
+        let badge = id_of(&s.execute("symbol.new", &json!({"name": "Badge", "ids": [repeater.0]})).unwrap());
+        let end = json!({"object": badge.0, "port": "right"});
+        let wire = id_of(&s.execute("connector.create", &json!({"start": [200, 50], "end": end})).unwrap());
+        let label = id_of(&s.execute("connector.label", &json!({"id": wire.0, "text": "yes"})).unwrap());
+        if in_symbol {
+            let hub = id_of(&s.execute("symbol.new", &json!({"name": "Hub", "ids": [badge.0, wire.0, label.0]})).unwrap());
+            s.execute("symbol.edit", &json!({"id": hub.0})).unwrap();
+        }
+        // In `art`, where the connector ends and how far its label is from its place on the route.
+        fn read(art: &vectorcraft_doc::Node) -> (craft_geom::Point, f64) {
+            let (mut route, mut off) = (None, None);
+            art.walk(&mut |n| {
+                if n.extras().connector.is_some() {
+                    route = n.path_data().cloned();
+                }
+            });
+            let route = route.unwrap();
+            art.walk(&mut |n| {
+                if let Some(label) = n.extras().connector_label {
+                    off = Some(label.center(&route).distance(n.geometric_bounds().unwrap().center()));
+                }
+            });
+            (route.subpaths[0].anchors.last().unwrap().p, off.unwrap())
+        }
+        let state = |s: &Session| {
+            let d = &s.doc().unwrap().doc;
+            if in_symbol { read(&d.symbol("Hub").unwrap().art) } else { read(&d.layers[0]) }
+        };
+        let (was, off) = state(&s);
+        assert!(off < 1e-6, "in a symbol {in_symbol}: the label starts on its place: {off}");
+        s.execute("paint.setFill", &json!({"ids": [tile.0], "color": "#000000"})).unwrap();
+        s.execute("object.pattern.replaceArt", &json!({"ids": [tile.0], "name": "Backdrop"})).unwrap();
+        let (now, off) = state(&s);
+        assert!(now.distance(was) > 1e-3, "in a symbol {in_symbol}: larger copies move the port: {was:?} to {now:?}");
+        assert!(off < 1e-6, "in a symbol {in_symbol}: the label is on its place on the new route: {off}");
+    }
+}
+
 /// An edit of a Repeater's boundary made without the memory to sample it is refused, so the copies
 /// don't keep the colors of the earlier boundary, and is made once there is memory.
 #[test]

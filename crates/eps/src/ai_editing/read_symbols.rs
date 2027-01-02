@@ -270,6 +270,9 @@ fn without_ids_in(n: &Node, places: &HashMap<NodeId, NodeId>) -> Node {
         if let Some(connector) = e.connector.as_mut() {
             [&mut connector.start, &mut connector.end].into_iter().flatten().for_each(|link| name(&mut link.object));
         }
+        if let Some(label) = e.connector_label.as_mut() {
+            name(&mut label.connector);
+        }
         if let Some(on_path) = e.objects_on_path.as_mut() {
             name(&mut on_path.path);
             on_path.members.iter_mut().for_each(|m| name(&mut m.id));
