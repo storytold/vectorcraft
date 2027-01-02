@@ -1967,6 +1967,39 @@ fn a_hidden_fill_shows_no_handles_for_its_graphics() {
     assert!(!shown(&mut app), "the hidden fill draws no graphic, so it has no handle");
 }
 
+/// The handles are for work on the canvas, so they stay while Shift+Tab hides the panels. They go in Presentation Mode and
+/// when the panel closes, as Shift+Tab closes one that is in a flyout.
+#[test]
+fn a_graphics_handles_stay_while_the_panels_are_hidden() {
+    let (mut app, ctx) = materials_app();
+    app.run("threeD.mapGraphic", json!({"symbol": "Graphic"})).unwrap();
+    show_panel(&mut app);
+    let frames = |app: &mut VectorcraftApp| {
+        for _ in 0..3 {
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0)));
+            crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect, ..Default::default() });
+        }
+    };
+    let shown = |app: &mut VectorcraftApp| handles::graphic_handles(app).is_some_and(|(_, _, handles)| !handles.is_empty());
+    frames(&mut app);
+    app.run("window.panels", json!({})).unwrap();
+    frames(&mut app);
+    assert!(!crate::panel_docking::panels_shown(&app), "Shift+Tab hides the panels");
+    assert!(shown(&mut app), "the handles stay");
+    app.ui.screen_mode = 3;
+    assert!(!shown(&mut app), "Presentation Mode shows no handles");
+    app.ui.screen_mode = 0;
+    app.run("window.panel.close", json!({"panel": super::ID})).unwrap();
+    assert!(!shown(&mut app), "a closed panel shows no handles");
+
+    app.run("window.panel.dock", json!({"panel": super::ID, "icon": true})).unwrap();
+    app.run("window.panel.activate", json!({"panel": super::ID})).unwrap();
+    frames(&mut app);
+    assert!(shown(&mut app), "the flyout shows the panel");
+    app.run("window.panels", json!({})).unwrap();
+    assert!(!shown(&mut app), "Shift+Tab closes the flyout");
+}
+
 #[test]
 fn a_click_on_a_graphics_handle_records_no_undo_step() {
     let (mut app, _) = materials_app();

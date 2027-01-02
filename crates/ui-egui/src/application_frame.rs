@@ -12,7 +12,7 @@
 use craft::ui::runtime::env::Env;
 use craft::ui::runtime::overlay::{self, OpenFilter};
 use craft::ui::runtime::windows::WindowHost;
-use craft::ui::shell::{EDGE_REVEAL_STRIP, ScreenMode, chrome_state};
+use craft::ui::shell::{EDGE_REVEAL_STRIP, ScreenMode};
 use craft::ui::style::StyleCx;
 use egui::{Order, Pos2, Rect, Shape, Vec2, vec2};
 use serde_json::{Value, json};
@@ -460,7 +460,7 @@ pub(crate) fn note_layers(app: &mut VectorcraftApp, ctx: &egui::Context) {
         })
         .collect();
     // The pointer at a side of the screen shows the panels that Tab or Shift+Tab hid.
-    let chrome = chrome_state(ctx, egui::ViewportId::ROOT);
+    let chrome = crate::panel_docking::chrome(app);
     if chrome.chrome_hidden || chrome.panels_hidden {
         let window = ctx.content_rect();
         over.push(window.with_max_x(window.left() + EDGE_REVEAL_STRIP));

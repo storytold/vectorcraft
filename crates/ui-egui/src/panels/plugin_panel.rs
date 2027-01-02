@@ -150,7 +150,7 @@ fn open_panels(ui: &UiState) -> Vec<String> {
 
 /// `window.pluginPanel {id}`: show panel plug-in `id`'s panel as `window.panel` does (floating the
 /// first time, else where it was, with its group when they were hidden together; refused in
-/// Presentation Mode), and leave it be when it shows. → `{open: id, panel}`
+/// Presentation Mode). One that shows stays open and comes to the front. → `{open: id, panel}`
 pub(crate) fn open_command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let id = p.get("id").and_then(Value::as_str).ok_or("missing `id`: a panel plug-in (see plugin.list)")?;
     check_panel_plugin(id)?;

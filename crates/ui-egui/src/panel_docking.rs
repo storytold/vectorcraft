@@ -37,7 +37,7 @@ use craft::ui::runtime::env::{BodyMode, Env, PaneEdge, RevealEdge, ShellCx};
 use craft::ui::runtime::focus;
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use craft::ui::runtime::windows::WindowHost;
-use craft::ui::shell::chrome_state;
+use craft::ui::shell::{ChromeState, chrome_state};
 use craft::ui::style::StyleCx;
 use craft::ui::tabs::PanelTabLook;
 use serde::{Deserialize, Serialize};
@@ -80,8 +80,10 @@ const BESIDE_DOCK: SplitSize = SplitSize::Ratio(0.5);
 pub(crate) struct Runtime {
     /// Where the dock area floats panels, as it was last drawn.
     space: Option<FloatSpace<String>>,
-    /// A panel a command showed: its floating window comes forward on the next frame.
+    /// A panel a command showed: its floating window comes forward in the first pass that shows it ([`take_raise`]).
     raise: Option<String>,
+    /// The panel last taken from `raise`, with the number of the frame that took it ([`take_raise`]).
+    raising: Option<(u64, String)>,
     /// A click whose press and release came in one pass opened a flyout: the next pass takes the focus off its icon.
     release_keys: bool,
     /// A closed panel that a command run inside the dock pass opens: it comes into view once the pass has ended and its
@@ -98,6 +100,10 @@ pub(crate) struct Runtime {
     floating_visible: Option<(u8, bool)>,
     /// The shell visibility the current dock pass uses, also read by the floating document canvases.
     shell: Option<ShellCx>,
+    /// What the main window hides, while its shell's pass runs ([`chrome`]).
+    pass_chrome: Option<ChromeState>,
+    /// A command of the shell pass that runs now queued a chrome toggle, which the shell takes in its next pass.
+    queued_in_pass: bool,
     /// A queued chrome toggle must reach the shell before a capture reads its visibility.
     visibility_pending: bool,
     /// The queued chrome toggles hold a Tab, which may hide the bars in the next pass ([`note_tab`]).
@@ -161,10 +167,13 @@ pub(crate) fn ask_float_room(app: &mut VectorcraftApp, ui: &egui::Ui, panel: &st
     }
 }
 
-/// Ends a [`FloatGrowth`] when another workspace layout replaces the one its window opened in: a window of the new layout
-/// keeps the height it was saved with.
-pub(crate) fn end_float_growth(app: &mut VectorcraftApp) {
+/// Ends what commands still ask of a floating window when another workspace layout replaces the one the window is in: its
+/// [`FloatGrowth`], since a window of the new layout keeps the height it was saved with, and the request to bring it
+/// forward ([`take_raise`]).
+pub(crate) fn end_float_requests(app: &mut VectorcraftApp) {
     app.dock_rt.float_growth = None;
+    app.dock_rt.raise = None;
+    app.dock_rt.raising = None;
 }
 
 /// Makes the window of a [`MEASURED_FLOATS`] panel that was just floated as much taller as its content asked for, inside
@@ -226,7 +235,7 @@ pub(crate) fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         "flyout": app.ui.open_panel,
         "focused": app.dock_rt.focused.as_ref().filter(|p| layout.contains(p)),
         "autoCollapse": app.session.prefs.auto_collapse_icon_panels,
-        "panelsShown": panels_shown(app),
+        "panelsShown": panels_shown(app) && !bars_alone(app),
         "peek": peek,
         "columns": columns,
         "windows": windows,
@@ -392,6 +401,26 @@ pub(crate) fn apply(app: &mut VectorcraftApp, ctx: Option<&egui::Context>, actio
         },
         None => actions,
     };
+    let closed = change_workspace(app, ctx, actions)?;
+    settle(app);
+    Ok(closed)
+}
+
+/// Applies the changes that commands asked a dock pass for, all or none, and returns the panels they closed. `reveal`,
+/// the panel that the last of the commands showed, comes into view ([`reveal_now`]) before [`settle`], which drops a
+/// request for the keyboard focus in a panel that does not show.
+fn apply_requested(app: &mut VectorcraftApp, actions: Vec<Action<String>>, reveal: Option<String>) -> Result<Vec<String>, String> {
+    let closed = change_workspace(app, None, actions)?;
+    if let Some(panel) = reveal {
+        reveal_now(app, panel);
+    }
+    settle(app);
+    Ok(closed)
+}
+
+/// Changes the workspace by `actions`, all or none, and returns the panels they closed. A moved tool rail is sized with the
+/// theme of `ctx`. The caller runs [`settle`] after it.
+fn change_workspace(app: &mut VectorcraftApp, ctx: Option<&egui::Context>, actions: Vec<Action<String>>) -> Result<Vec<String>, String> {
     let moved: BTreeSet<String> = actions
         .iter()
         .filter_map(|action| match action {
@@ -430,7 +459,6 @@ pub(crate) fn apply(app: &mut VectorcraftApp, ctx: Option<&egui::Context>, actio
         app.ui.dock_workspace = Arc::new(next);
         closed
     };
-    settle(app);
     Ok(closed)
 }
 
@@ -468,29 +496,94 @@ fn settle(app: &mut VectorcraftApp) {
     crate::panels::properties::cancel_inactive_focus(app);
 }
 
-/// Do the panels show: neither Tab nor Shift+Tab hides them in the main window, as its shell's
-/// last pass left it, and Presentation Mode is off? With no window yet nothing hides them.
+/// What Tab, Shift+Tab and an edge reveal hide and show in the main window: as its shell's last pass left it or, while the
+/// shell draws, as this pass has it. [`chrome_state`] reads nothing as hidden during the shell's pass, so the commands that
+/// a bar or a panel runs while it is drawn ask here. With no window yet nothing is hidden.
+pub(crate) fn chrome(app: &VectorcraftApp) -> ChromeState {
+    app.dock_rt.pass_chrome.unwrap_or_else(|| app.ui_ctx.as_ref().map(|ctx| chrome_state(ctx, egui::ViewportId::ROOT)).unwrap_or_default())
+}
+
+/// Starts the pass of the main window's shell. Until [`end_shell_pass`], [`chrome`] answers with what the last pass left,
+/// and from the first bar on with the visibility of this pass ([`note_shell`]).
+pub(crate) fn begin_shell_pass(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    app.dock_rt.pass_chrome = Some(chrome_state(ctx, egui::ViewportId::ROOT));
+    app.dock_rt.queued_in_pass = false;
+}
+
+/// Ends the pass of the main window's shell: [`chrome`] reads what the pass left.
+pub(crate) fn end_shell_pass(app: &mut VectorcraftApp) {
+    app.dock_rt.pass_chrome = None;
+}
+
+/// Records the visibility that `shell` gives its bars and the dock in this pass, which [`chrome`] then answers with. Each
+/// bar and the dock calls it before it draws, so the commands that their controls run know what shows. The shell took the
+/// toggles queued before its pass, and takes one that a command of this pass queues in the next.
+pub(crate) fn note_shell(app: &mut VectorcraftApp, shell: Option<&ShellCx>) {
+    let body_only = crate::application_frame::shell_mode(app).body_only();
+    let runtime = &mut app.dock_rt;
+    if let (Some(chrome), Some(shell)) = (&mut runtime.pass_chrome, shell) {
+        // The screen mode can show the body only too, and then Tab hides nothing.
+        chrome.hidden = shell.body_mode() == BodyMode::Only && !body_only;
+        chrome.chrome_hidden = shell.chrome_hidden();
+        chrome.panels_hidden = shell.panels_hidden();
+        chrome.revealed = [RevealEdge::Top, RevealEdge::Start, RevealEdge::End].into_iter().find(|edge| shell.edge_revealed(*edge));
+    }
+    runtime.shell = shell.cloned();
+    runtime.floating_visible = Some((app.ui.screen_mode, shell.is_none_or(|shell| shell.panels_hidden() || shell.floating_visible())));
+    runtime.visibility_pending = runtime.queued_in_pass;
+    runtime.tab_pending &= runtime.queued_in_pass;
+}
+
+/// Do the panels show: neither Tab nor Shift+Tab hides them in the main window ([`chrome`]), and
+/// Presentation Mode is off?
 pub(crate) fn panels_shown(app: &VectorcraftApp) -> bool {
-    let chrome = app.ui_ctx.as_ref().map(|ctx| chrome_state(ctx, egui::ViewportId::ROOT)).unwrap_or_default();
+    let chrome = chrome(app);
     !chrome.hidden && !chrome.chrome_hidden && !chrome.panels_hidden && app.ui.screen_mode < 3
 }
 
 /// Whether Tab hides the main window's panels, toolbars and Control bar (Shift+Tab leaves the
 /// toolbars).
 pub(crate) fn tab_hidden(app: &VectorcraftApp) -> bool {
-    app.ui_ctx.as_ref().is_some_and(|ctx| {
-        let chrome = chrome_state(ctx, egui::ViewportId::ROOT);
-        chrome.hidden || chrome.chrome_hidden
-    })
+    let chrome = chrome(app);
+    chrome.hidden || chrome.chrome_hidden
 }
 
-/// Ends Tab and Shift+Tab hiding the panels in the main window; nothing while they show.
+/// Whether Shift+Tab hides the panels that Tab shows over the full-screen canvas: the bars stay, and so do the panels
+/// docked at the start edge, such as the Tools panel.
+pub(crate) fn bars_alone(app: &VectorcraftApp) -> bool {
+    app.ui.screen_mode().body_only() && app.dock_rt.shell.as_ref().is_some_and(|shell| shell.dock_flipped() && tab_reveals(shell))
+}
+
+/// Ends Tab and Shift+Tab hiding the panels in the main window; nothing while they show. A toggle still queued may hide
+/// them, so then it always asks.
 pub(crate) fn show_panels(app: &mut VectorcraftApp) {
+    let chrome = chrome(app);
+    let hidden = chrome.hidden || chrome.chrome_hidden || chrome.panels_hidden || bars_alone(app);
     let Some(ctx) = &app.ui_ctx else { return };
-    let chrome = chrome_state(ctx, egui::ViewportId::ROOT);
-    if chrome.hidden || chrome.chrome_hidden || chrome.panels_hidden {
+    if hidden || app.dock_rt.visibility_pending {
         request_chrome_toggle(ctx, egui::ViewportId::ROOT, ChromeToggle::ShowPanels);
+        // The shell takes the toggle in its next pass.
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
         invalidate_visibility(app);
+    }
+}
+
+/// Whether Tab and Shift+Tab leave the place of `panel` in view: its dock, its floating window or the space beside the
+/// canvas. While they hide the panels, a command that runs as the main window draws finds the docks of a revealed window
+/// edge and the tool rails that Shift+Tab keeps in view; outside the pass none is.
+fn place_in_view(app: &VectorcraftApp, panel: &str) -> bool {
+    let bars_alone = bars_alone(app);
+    if panels_shown(app) && !bars_alone {
+        return true;
+    }
+    (bars_alone || app.dock_rt.pass_chrome.is_some()) && app.dock_rt.shell.as_ref().is_some_and(|shell| place_shown(layout_of(&app.ui), shell, panel))
+}
+
+/// Ends Tab and Shift+Tab hiding the panels ([`show_panels`]) when they hide the place of `panel` ([`place_in_view`]), so a
+/// command run from a revealed window edge or from a tool rail leaves the other panels hidden when its panel is there too.
+fn show_panels_for(app: &mut VectorcraftApp, panel: &str) {
+    if app.dock_rt.visibility_pending || !place_in_view(app, panel) {
+        show_panels(app);
     }
 }
 
@@ -531,6 +624,7 @@ pub(crate) fn note_tab(app: &mut VectorcraftApp) {
 /// A command queued a visibility change that the next shell pass will apply.
 pub(crate) fn invalidate_visibility(app: &mut VectorcraftApp) {
     app.dock_rt.visibility_pending = true;
+    app.dock_rt.queued_in_pass = app.dock_rt.pass_chrome.is_some();
 }
 
 /// Whether a command queued a visibility change that the next shell pass has still to apply.
@@ -864,9 +958,10 @@ pub(crate) fn open(ui: &UiState, panel: &str) -> bool {
     layout_of(ui).panel_state(&panel.to_owned()) != PanelState::Hidden
 }
 
-/// Can `panel` be seen? The Window menu's check marks follow this.
+/// Can `panel` be seen: in front of its group, which is not minimized, or in the open flyout? The Window menu's check marks
+/// follow this. Tab and Shift+Tab hide the panels as [`place_in_view`] says.
 pub(crate) fn visible(app: &VectorcraftApp, panel: &str) -> bool {
-    panels_shown(app) && showing(&app.ui, panel) && !(panel == "tools" && home_hides_floating_tools(app))
+    app.ui.screen_mode < 3 && showing(&app.ui, panel) && !(panel == "tools" && home_hides_floating_tools(app)) && place_in_view(app, panel)
 }
 
 /// Home omits the floating Tools palette from the dock frame without closing its layout entry.
@@ -911,12 +1006,28 @@ fn hides_rail(layout: &Layout<String>, shell: &ShellCx, panel: &str) -> bool {
 
 /// Whether the dock draws the body of a panel, including during a temporary edge reveal.
 pub(crate) fn panel_body_shown(app: &VectorcraftApp, panel: &str) -> bool {
-    let layout = layout_of(&app.ui);
-    if app.ui.screen_mode >= 3 || !showing(&app.ui, panel) || group_minimized(layout, panel) {
-        return false;
+    in_front(app, panel) && app.dock_rt.shell.as_ref().map_or_else(|| panels_shown(app), |shell| place_shown(layout_of(&app.ui), shell, panel))
+}
+
+/// Whether the dock draws the body of a panel, or draws it once the shell has taken the chrome toggle that a command queued
+/// ([`visibility_pending`]).
+pub(crate) fn panel_body_expected(app: &VectorcraftApp, panel: &str) -> bool {
+    panel_body_shown(app, panel) || (visibility_pending(app) && in_front(app, panel))
+}
+
+/// Whether `panel` has a body to draw where its place is in view: it is in front of its group or in the open flyout, its
+/// group is not minimized to the title bar, and Presentation Mode is off.
+fn in_front(app: &VectorcraftApp, panel: &str) -> bool {
+    app.ui.screen_mode < 3 && showing(&app.ui, panel) && !group_minimized(layout_of(&app.ui), panel)
+}
+
+/// Whether `shell` shows the place that `layout` gives `panel`: its dock, its floating window or the space beside the
+/// canvas. The panel can still be behind another tab there.
+fn place_shown(layout: &Layout<String>, shell: &ShellCx, panel: &str) -> bool {
+    // Shift+Tab keeps the tool rails, and closes flyouts from icon columns, even on a revealed edge.
+    if shell.panels_hidden() && is_rail(panel) {
+        return true;
     }
-    let Some(shell) = app.dock_rt.shell.as_ref() else { return panels_shown(app) };
-    // Shift+Tab closes flyouts from icon columns, even on a revealed edge.
     if shell.panels_hidden() && layout.opens_in_flyout(&panel.to_owned()) {
         return false;
     }
@@ -1103,16 +1214,19 @@ fn place_panel(app: &mut VectorcraftApp, panel: &str) -> Result<Value, String> {
     app.dock_rt.reveal = None;
     app.addon_panels.options_focus = None;
     let was_visible = visible(app, panel);
-    show_panels(app);
     let id = panel.to_owned();
     let layout = layout_of(&app.ui);
     if layout.opens_in_flyout(&id) {
-        if !was_visible && flyout_tab(layout, panel).as_deref() != Some(panel) {
+        if was_visible {
+            app.ui.open_panel = None;
+            return Ok(json!({"open": null}));
+        }
+        if flyout_tab(layout, panel).as_deref() != Some(panel) {
             // The flyout binding shows the requested panel, but does not update the workspace's active tab.
             let ctx = app.ui_ctx.clone();
             apply(app, ctx.as_ref(), vec![Action::activate(id.clone())])?;
         }
-        app.ui.open_panel = if was_visible { None } else { Some(id) };
+        reveal_now(app, id);
         return Ok(json!({"open": app.ui.open_panel}));
     }
     // A floating panel in front of its window hides again, as an icon panel's flyout does: its
@@ -1231,37 +1345,41 @@ pub(crate) fn flyout_tab(layout: &Layout<String>, panel: &str) -> Option<String>
         .map(|front| front.to_string())
 }
 
-/// Show `panel` as `window.panel` does, but leave it be when it can be seen already ([`visible`]):
-/// a command that opens a panel to work in (Edit › Color Settings…) never puts it away. A flyout
-/// keeps the name of the icon that opened it after another of its tabs is clicked, so a panel whose
-/// flyout is open with another tab in front comes to the front of it. In Presentation Mode the
-/// panel comes to the front of its group and shows when the mode ends.
+/// Brings `panel` into view for a command that opens it to work in (Edit › Color Settings…, a tool's options). The panel
+/// shows as `window.panel` shows it, and a group minimized to its title bar opens. One that can be seen already
+/// ([`visible`]) stays open: an open flyout that can lie over it closes ([`flyout_covers`]), and a floating panel comes in
+/// front of the others. A flyout keeps the name of the icon that opened it after another of its tabs is clicked, so a
+/// panel whose flyout is open with another tab in front comes to the front of it. Presentation Mode and Full Screen Mode
+/// stay on: the panel comes to the front of its group and shows when the mode ends, and in Full Screen Mode also once Tab
+/// shows the panels.
 pub(crate) fn reveal_panel(app: &mut VectorcraftApp, panel: &str) -> Result<Value, String> {
-    if visible(app, panel) {
-        app.dock_rt.reveal = None;
-        if flyout_tab(layout_of(&app.ui), panel).is_some_and(|front| front != panel) {
-            let ctx = app.ui_ctx.clone();
-            apply(app, ctx.as_ref(), vec![Action::activate(panel.to_owned())])?;
-        }
-        return Ok(json!({"open": panel}));
-    }
     // A tool rail (the Tools panel, a toolbar made with New Toolbar) comes back as a Window-menu panel does.
     let id = panel_id(panel).ok_or_else(|| format!("unknown panel `{panel}`"))?;
-    place_panel(app, &id)
+    let shown = if visible(app, &id) {
+        if flyout_tab(layout_of(&app.ui), &id).is_some_and(|front| front != id) {
+            let ctx = app.ui_ctx.clone();
+            apply(app, ctx.as_ref(), vec![Action::activate(id.clone())])?;
+        }
+        reveal_now(app, id.clone());
+        json!({"open": id})
+    } else {
+        place_panel(app, &id)?
+    };
+    expand_group(app, &id)?;
+    Ok(shown)
 }
 
-/// [`reveal_panel`] for the panel that holds a tool's options, which must show its content: a panel that floats already
-/// also comes in front of the other floating panels, with an open flyout closed, and a group minimized to its title bar
-/// opens.
-pub(crate) fn reveal_tool_panel(app: &mut VectorcraftApp, panel: &str) -> Result<Value, String> {
-    let shown = if visible(app, panel) && floating_window(layout_of(&app.ui), panel).is_some() {
-        reveal_now(app, panel.to_owned());
-        json!({"open": panel})
-    } else {
-        reveal_panel(app, panel)?
-    };
-    expand_group(app, panel)?;
-    Ok(shown)
+/// Whether the open flyout can lie over `panel`, which is not in it. A flyout opens from its icon column towards the
+/// canvas, over the floating panels and over the dock columns further in on its side. In a narrow window it can also reach
+/// the dock on the other side of the canvas, which this does not tell.
+fn flyout_covers(app: &VectorcraftApp, panel: &str) -> bool {
+    let layout = layout_of(&app.ui);
+    let slot = |panel: &str| column_of(layout, panel).and_then(|(slot, _)| slot);
+    match (app.ui.open_panel.as_deref().and_then(slot), slot(panel)) {
+        (_, None) => true,
+        (Some((edge, icons)), Some((side, column))) => edge == side && column > icons,
+        (None, Some(_)) => false,
+    }
 }
 
 /// Expand the group holding `panel` if it is minimized.
@@ -1914,21 +2032,20 @@ pub(crate) fn run(app: &mut VectorcraftApp, actions: Vec<Action<String>>, reveal
     Ok(result(app, closed))
 }
 
-/// Brings `panel` into view when the layout holds it: the panels show, and its flyout opens or its floating window comes
-/// forward.
+/// Brings `panel` into view when the layout holds it: the panels show when Tab or Shift+Tab hides its place
+/// ([`show_panels_for`]), and its flyout opens or its floating window comes forward.
 fn reveal_now(app: &mut VectorcraftApp, panel: String) {
     if !layout_of(&app.ui).contains(&panel) {
         return;
     }
     app.dock_rt.reveal = None;
-    show_panels(app);
+    show_panels_for(app, &panel);
     if layout_of(&app.ui).opens_in_flyout(&panel) {
         app.ui.open_panel = Some(panel);
     } else {
-        // An open flyout is a popup layer of the main window, and palette windows stay hidden while one shows: a
-        // floating window revealed with a flyout open (a built-in workspace opens its panel's flyout) would open
-        // hidden, so the flyout closes.
-        if floating_window(layout_of(&app.ui), &panel).is_some() {
+        // An open flyout is a popup layer of the main window. It covers a floating window there and hides a palette
+        // window that it overlaps (a built-in workspace opens its panel's flyout), so it closes.
+        if flyout_covers(app, &panel) {
             app.ui.open_panel = None;
         }
         app.dock_rt.raise = Some(panel);
@@ -2472,7 +2589,7 @@ pub(crate) fn floating_window_shown(app: &VectorcraftApp, panel: &str) -> Option
     if app.dock_rt.visibility_pending || app.dock_rt.floating_visible.is_some_and(|(mode, _)| mode != app.ui.screen_mode) {
         return None;
     }
-    let chrome = app.ui_ctx.as_ref().map(|ctx| chrome_state(ctx, egui::ViewportId::ROOT)).unwrap_or_default();
+    let chrome = chrome(app);
     Some(
         app.ui.screen_mode < 3
             && app.dock_rt.floating_visible.is_none_or(|(_, visible)| visible)
@@ -2505,21 +2622,30 @@ pub(crate) fn continue_move(app: &mut VectorcraftApp, panel: &str, grab: egui::V
     app.dock_rt.hand_over = Some((panel.to_owned(), grab));
 }
 
+/// Takes the panel whose floating window a command asked to bring forward ([`reveal_now`]), in the first pass that shows
+/// the window. The request waits while a full screen mode hides the window, and while a bar that is drawn before the dock
+/// has asked for the hidden panels, which the next pass shows. The shell can draw the dock several times in one frame, as
+/// when the bars come back, and only the last drawing counts, so each drawing of the frame numbered `frame` gets the panel.
+fn take_raise(app: &mut VectorcraftApp, shell: Option<&ShellCx>, frame: u64) -> Option<String> {
+    let in_view = |panel: &String| app.ui.screen_mode < 3 && shell.is_none_or(|shell| place_shown(layout_of(&app.ui), shell, panel));
+    if app.dock_rt.raise.as_ref().is_some_and(in_view) {
+        app.dock_rt.raising = app.dock_rt.raise.take().map(|panel| (frame, panel));
+    }
+    app.dock_rt.raising.as_ref().filter(|(taken, _)| *taken == frame).map(|(_, panel)| panel.clone())
+}
+
 /// Draw the canvas, the tool rails and the panels below the bars, and apply what the user did to
 /// them. Tab and Shift+Tab hide the panels through the window's shell; Shift+Tab keeps the rails.
-/// Presentation Mode hides every panel and rail; the canvas stays. `shell` gives the visibility of this pass;
-/// [`chrome_state`] is for code outside its pass.
+/// Presentation Mode hides every panel and rail; the canvas stays. `shell` gives the visibility of this pass, which
+/// [`chrome`] answers with from here on.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&ShellCx>) {
     let keeps_tools = shell.is_some_and(|shell| shell.panels_hidden());
-    app.dock_rt.shell = shell.cloned();
-    app.dock_rt.floating_visible = Some((app.ui.screen_mode, shell.is_none_or(|shell| shell.panels_hidden() || shell.floating_visible())));
-    app.dock_rt.visibility_pending = false;
-    app.dock_rt.tab_pending = false;
+    note_shell(app, shell);
     let ctx = ui.ctx().clone();
     if std::mem::take(&mut app.dock_rt.release_keys) {
         focus::release_keyboard(&ctx);
     }
-    let raise = app.dock_rt.raise.take();
+    let raise = take_raise(app, shell, ctx.cumulative_frame_nr());
     // A tab let go outside the window floats in the pass after its session ended.
     let drag_now = dock_drag(&ctx);
     let dragging = std::mem::replace(&mut app.dock_rt.dragged, drag_now) || drag_now;
@@ -2614,8 +2740,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
         refloat_at_remembered(app, before.layout(), &output.actions, output.float_space.as_ref(), dragging, os_windows);
     }
     drop(before);
-    // A command of this pass that opened or closed a flyout wins over the area's own change.
-    if app.ui.open_panel == flyout_before {
+    // A command of this pass that opened or closed a flyout wins over the area's own change, and so does one that shows the
+    // hidden panels again: the flyout it names opens in the next pass, also when this pass closed it.
+    if app.ui.open_panel == flyout_before && !app.dock_rt.queued_in_pass {
         // A click on an icon gives the keys back to the canvas or the type being edited. A focused icon would take
         // Space and the arrows. A tab in the flyout keeps the focus its click gave it.
         let last_button = |event: &egui::Event| match event {
@@ -2647,7 +2774,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     let reveal = app.dock_rt.reveal.take();
     if !output.requested.is_empty() {
         let before_requested = float_host(app).then(|| Arc::clone(&app.ui.dock_workspace));
-        match apply(app, None, output.requested) {
+        match apply_requested(app, output.requested, reveal) {
             Ok(closed) => {
                 if let Some(before_requested) = before_requested {
                     remember_departed_native_floats(
@@ -2661,9 +2788,6 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
                 }
                 let count = closed.iter().filter(|panel| pending_strip_closures.contains(panel)).count();
                 crate::toolbar::announce_closed_strips(app, count);
-                if let Some(panel) = reveal {
-                    reveal_now(app, panel);
-                }
             }
             Err(error) => app.status(error),
         }

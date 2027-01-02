@@ -642,12 +642,8 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, ap
     if hide {
         run = Some(("window.taskBar", json!({})));
     }
-    // The Swatches panel shows where it is docked, floating or closed. A panel in an icon column
-    // toggles when activated, so an open flyout stays as it is.
-    if show_swatches
-        && app.ui.open_panel.as_deref() != Some("swatches")
-        && let Err(e) = app.run("window.panel.activate", json!({ "panel": "swatches" }))
-    {
+    // The Swatches panel shows where it is docked, floating or closed, and an open flyout of it stays open.
+    if show_swatches && let Err(e) = crate::panel_docking::reveal_panel(app, "swatches") {
         app.status(e);
     }
     match run {

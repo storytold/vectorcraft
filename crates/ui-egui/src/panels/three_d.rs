@@ -719,7 +719,7 @@ pub(crate) fn open_materials(app: &mut VectorcraftApp) -> Result<Value, String> 
     if app.ui.screen_mode >= 3 {
         return Err("panels can't be shown in Presentation Mode".into());
     }
-    let result = crate::panel_docking::reveal_tool_panel(app, ID)?;
+    let result = crate::panel_docking::reveal_panel(app, ID)?;
     app.three_d.page = "materials".into();
     Ok(result)
 }
@@ -919,10 +919,7 @@ pub(crate) fn can_export_3d_shown(app: &mut VectorcraftApp) -> bool {
 pub(crate) fn export_3d_object(app: &mut VectorcraftApp) -> Result<(), String> {
     use super::asset_export;
     asset_export::add_3d(app, None)?;
-    if !crate::panel_docking::visible(app, asset_export::ID) {
-        app.run("window.panel", json!({"panel": asset_export::ID}))?;
-    }
-    Ok(())
+    crate::panel_docking::reveal_panel(app, asset_export::ID).map(drop)
 }
 
 /// Does 3D effect `id` take render settings (`render`)? Extrude & Bevel, Revolve, Inflate and Rotate
