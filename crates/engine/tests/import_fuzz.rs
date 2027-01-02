@@ -10088,6 +10088,45 @@ fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
     }
 }
 
+/// Symbols nested 49 deep, as many as SVG export writes, are exported from a thread with a 640 KB stack,
+/// down to the art of the innermost one, which the file shows when it is opened again. So are 30 that draw no
+/// deeper than such a stack is sized for.
+#[test]
+fn symbols_nested_up_to_the_svg_limit_export_on_a_small_stack() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node, NodeKind, Symbol};
+    for (levels, grouped) in [(49, true), (30, false)] {
+        let mut doc = nested_document(1);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0));
+        let mut art = Node::path(doc.alloc_id(), square, Appearance::basic(Paint::solid(Color::rgb8(0, 255, 0)), Paint::None, 0.0));
+        // Each symbol is an instance of the next one, in a group or by itself, under the layer.
+        for level in 0..levels {
+            let symbol = format!("s{level}");
+            if grouped {
+                art = Node::group(doc.alloc_id(), vec![std::sync::Arc::new(art)]);
+            }
+            doc.symbols.push(Symbol { dynamic: false, name: symbol.clone(), art: std::sync::Arc::new(art) });
+            art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::IDENTITY });
+        }
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, art).unwrap();
+        assert!(!doc.clone().limit_depth(), "within the caps");
+        assert_eq!(vectorcraft_doc::depth::draws_past_max_depth(&doc), grouped, "{levels} levels");
+        let export = move || vectorcraft_engine::cmd::fileio::encode(&doc, "svg", &json!({})).unwrap();
+        let svg = std::thread::Builder::new().stack_size(640 << 10).spawn(export).unwrap().join().unwrap();
+        let text = String::from_utf8_lossy(&svg);
+        assert!(text.contains("#00ff00"), "the art of the innermost of {levels} symbols is written: {text}");
+        let loaded = vectorcraft_engine::cmd::fileio::load("symbols.svg", &svg).unwrap();
+        let cut = [vectorcraft_doc::depth::merged_note(), vectorcraft_doc::depth::symbols_note()];
+        assert!(!loaded.warnings.iter().any(|w| cut.contains(w)), "{levels} levels open whole: {:?}", loaded.warnings);
+        let mut opened = loaded.doc;
+        assert!(!opened.limit_depth(), "{levels} levels open within the caps");
+        // Beside the red art of the document.
+        let shown = vectorcraft_doc::depth::with_deep_stack(|| vectorcraft_testkit::raster::render_artboard(&opened).over_white(15, 15));
+        assert_eq!(shown, [0, 255, 0], "the opened file shows the art of the innermost of {levels} symbols");
+    }
+}
+
 #[test]
 fn a_pattern_painting_its_own_tile_opens_without_the_paint() {
     on_a_small_stack(|| {

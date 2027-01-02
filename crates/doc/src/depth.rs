@@ -11,12 +11,13 @@
 //! the art of the layers, the symbols, the patterns, the graph designs and the pattern that pattern
 //! editing's Cancel puts back.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData};
 use vectorcraft_color::{BlendMode, Paint};
 
+use crate::placed_document::{self, ReadDocument};
 use crate::{CanvasKind, Document, Knockout, Node, NodeKind, PatternDef, ShapeMode, Symbol};
 
 /// The deepest an object may be: a top-level layer is 1 deep, what it holds 2, and so on (the art
@@ -103,23 +104,95 @@ impl Carried {
 /// so its exports run on [`with_deep_stack`]. Any other document stays on the thread that asks, as it did
 /// before.
 pub fn draws_past_max_depth(doc: &Document) -> bool {
+    drawn_height(doc, None).is_none_or(|height| height > MAX_DEPTH)
+}
+
+/// How deep `doc` draws, as [`draws_past_max_depth`] counts it, and `art`, which has its resources in
+/// `doc`. `None` when a symbol or pattern draws itself, or draws deeper than [`MAX_DRAWN_DEPTH`].
+fn drawn_height(doc: &Document, art: Option<&Arc<Node>>) -> Option<usize> {
     let heights = heights_by(&doc.symbols, &doc.patterns, uses_with_lines);
-    // One without a height draws itself, or draws deeper than [`MAX_DRAWN_DEPTH`].
-    if heights.values().any(|h| h.is_none_or(|h| h > MAX_DEPTH)) {
-        return true;
+    let mut deepest = 0;
+    for height in heights.values() {
+        deepest = deepest.max((*height)?);
     }
     let original = doc.pattern_edit.as_ref().and_then(|e| e.original.as_ref());
-    let art = doc.layers.iter().chain(doc.graph_designs.iter().map(|g| &g.art)).chain(original.iter().flat_map(|p| &p.art));
+    let roots = doc.layers.iter().chain(doc.graph_designs.iter().map(|g| &g.art)).chain(original.iter().flat_map(|p| &p.art)).chain(art);
     // Without recursion, as the document may be drawn too deep for it here.
-    let mut stack: Vec<(&Node, usize)> = art.map(|n| (&**n, 1)).collect();
+    let mut stack: Vec<(&Node, usize)> = roots.map(|n| (&**n, 1)).collect();
     while let Some((n, d)) = stack.pop() {
         let used = uses_with_lines(n).filter_map(|used| heights.get(&used).copied().flatten()).max();
-        if d + used.unwrap_or(0) > MAX_DEPTH {
-            return true;
-        }
+        deepest = deepest.max(d + used.unwrap_or(0));
         stack.extend(held(n).map(|c| (c, d + 1)));
     }
-    false
+    Some(deepest)
+}
+
+/// Does `doc` draw deeper than [`MAX_DEPTH`] ([`draws_past_max_depth`]), or do its symbols and patterns use
+/// one another in a chain of more than `levels` ([`nests_art_past`]), with the art of the files it places?
+/// The art of a file counts under the deepest object and the longest chain of the document that places it,
+/// wherever it is placed there, and the file itself counts as one more of each. The files that count are
+/// those read already: no file is read here. A file that places itself has no end.
+pub fn draws_deep_with_files(doc: &Document, levels: usize) -> bool {
+    let size = size_with_files(doc, None, levels + 1, placed_document::MAX_DEPTH, &mut HashMap::new());
+    size.is_none_or(|[height, chain]| height > MAX_DEPTH || chain > levels)
+}
+
+/// What [`size_with_files`] gave for each file, by the address of its read, which the map keeps alive.
+/// `None` while the file is measured, and for one without a size.
+type FileSizes = HashMap<*const ReadDocument, (Arc<ReadDocument>, Option<[usize; 2]>)>;
+
+/// How deep `doc` draws and how long the longest chain of its symbols and patterns is, as
+/// [`draws_deep_with_files`] counts them, each document's own chain up to `most`. `file` is the key and the
+/// art of the file that `doc` has the resources of. `None` without an end, and with more than `files_left`
+/// files placed in one another.
+fn size_with_files(doc: &Document, file: Option<(&str, &Arc<Node>)>, most: usize, files_left: usize, sizes: &mut FileSizes) -> Option<[usize; 2]> {
+    let (height, chain) = (drawn_height(doc, file.map(|(_, art)| art))?, art_levels(doc, most));
+    let mut deepest = [0, 0];
+    for (key, read) in placed_document::reads_at_hand(doc, file) {
+        let at = Arc::as_ptr(&read);
+        let size = match sizes.get(&at) {
+            Some((_, size)) => *size,
+            None => {
+                sizes.insert(at, (read.clone(), None));
+                let size = size_with_files(&read.doc, Some((key.as_str(), &read.art)), most, files_left.checked_sub(1)?, sizes);
+                sizes.insert(at, (read, size));
+                size
+            }
+        };
+        let [height, chain] = size?;
+        deepest = [deepest[0].max(height + 1), deepest[1].max(chain + 1)];
+    }
+    Some([height + deepest[0], chain + deepest[1]])
+}
+
+/// Do symbols and patterns of `doc` use one another in a chain of more than `levels`, the symbols that type
+/// draws in its lines included? One that uses itself makes a chain without an end.
+pub fn nests_art_past(doc: &Document, levels: usize) -> bool {
+    art_levels(doc, levels + 1) > levels
+}
+
+/// How many symbols and patterns the longest chain of [`nests_art_past`] has in `doc`, counted up to `most`.
+fn art_levels(doc: &Document, most: usize) -> usize {
+    let mut uses_of: HashMap<Def, HashSet<Def>> = HashMap::new();
+    for (def, art) in definitions(&doc.symbols, &doc.patterns) {
+        let mut used = HashSet::new();
+        // Without recursion, as in [`draws_past_max_depth`].
+        let mut stack: Vec<&Node> = art.iter().map(|n| &**n).collect();
+        while let Some(n) = stack.pop() {
+            used.extend(uses_with_lines(n));
+            stack.extend(held(n));
+        }
+        // (The first of two of one name is the one drawn.)
+        uses_of.entry(def).or_insert(used);
+    }
+    // Those that start a chain of one, then of two, and so on.
+    let mut starts: HashSet<Def> = uses_of.keys().copied().collect();
+    let mut levels = 0;
+    while levels < most && !starts.is_empty() {
+        levels += 1;
+        starts = uses_of.iter().filter(|(_, used)| !used.is_disjoint(&starts)).map(|(def, _)| *def).collect();
+    }
+    levels
 }
 
 /// Run `f` where recursion has room: on a thread of its own with a 16 MB stack (the main thread
@@ -495,6 +568,12 @@ fn held(n: &Node) -> impl Iterator<Item = &Node> {
     n.children().into_iter().flatten().chain(n.extras().mask.as_ref().map(|m| &m.art)).map(|c| &**c)
 }
 
+/// Each of a document's `symbols` and `patterns` with its art.
+fn definitions<'a>(symbols: &'a [Symbol], patterns: &'a [PatternDef]) -> impl Iterator<Item = (Def<'a>, &'a [Arc<Node>])> {
+    (symbols.iter().map(|s| ((false, s.name.as_str()), std::slice::from_ref(&s.art))))
+        .chain(patterns.iter().map(|p| ((true, p.name.as_str()), &p.art[..])))
+}
+
 /// [`Heights`] of a document's `symbols` and `patterns`, with what an object [`uses`].
 fn heights<'a>(symbols: &'a [Symbol], patterns: &'a [PatternDef]) -> Heights<'a> {
     heights_by(symbols, patterns, uses)
@@ -506,10 +585,8 @@ fn heights<'a>(symbols: &'a [Symbol], patterns: &'a [PatternDef]) -> Heights<'a>
 fn heights_by<'a, U: Iterator<Item = Def<'a>>>(symbols: &'a [Symbol], patterns: &'a [PatternDef], uses: impl Fn(&'a Node) -> U) -> Heights<'a> {
     // Each one's own depth, and what its art uses with the deepest use of each.
     type Own<'a> = (usize, Vec<(Def<'a>, usize)>);
-    let arts = (symbols.iter().map(|s| ((false, s.name.as_str()), std::slice::from_ref(&s.art))))
-        .chain(patterns.iter().map(|p| ((true, p.name.as_str()), &p.art[..])));
     let mut own: HashMap<Def, Own> = HashMap::new();
-    for (def, art) in arts {
+    for (def, art) in definitions(symbols, patterns) {
         let (mut deepest, mut used) = (0, HashMap::<Def, usize>::new());
         let mut stack: Vec<(&Node, usize)> = art.iter().map(|n| (&**n, 1)).collect();
         while let Some((n, d)) = stack.pop() {
@@ -827,7 +904,8 @@ mod tests {
     use vectorcraft_color::cms;
 
     use super::*;
-    use crate::{CharStyle, InlineArt, NodeId, OpacityMask, TextObject, TextRun};
+    use crate::placed_document::prime;
+    use crate::{CharStyle, ImageBlob, InlineArt, NodeId, OpacityMask, TextObject, TextRun};
 
     /// A thread with a deep stack converts colors as the thread that asked for it does.
     #[test]
@@ -867,6 +945,113 @@ mod tests {
     fn only_a_document_drawing_past_max_depth_is_deep() {
         assert!(!draws_past_max_depth(&doc(nested(MAX_DEPTH - 2))));
         assert!(draws_past_max_depth(&doc(nested(MAX_DEPTH))));
+    }
+
+    /// A chain of symbols is as long as the symbols in it, whether an instance or a line of type draws the
+    /// next one and however many groups are around it. One that draws itself has no end.
+    #[test]
+    fn a_chain_of_symbols_is_measured_in_symbols() {
+        let typed = |id: u64, name: &str| {
+            let mut t = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
+            t.runs.push(TextRun::inline(InlineArt::new(name), CharStyle::default()));
+            Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
+        };
+        for (what, groups, in_type) in [("instances", 0, false), ("instances in groups", 3, false), ("type", 0, true)] {
+            for (count, past) in [(9, false), (10, true)] {
+                let mut d = Document::new(100.0, 100.0);
+                for i in 0..count {
+                    let next = format!("s{}", i + 1);
+                    let art = match i + 1 == count {
+                        true => nested(0),
+                        false if in_type => typed(1, &next),
+                        false => instance(1, &next),
+                    };
+                    let art = (0..groups).fold(art, |inner, _| Arc::new(Node::group(NodeId(2), vec![inner])));
+                    d.symbols.push(Symbol { dynamic: false, name: format!("s{i}"), art });
+                }
+                assert_eq!(nests_art_past(&d, 9), past, "{count} symbols, {what}");
+            }
+        }
+        let mut d = Document::new(100.0, 100.0);
+        d.symbols.push(Symbol { dynamic: false, name: "a".into(), art: instance(1, "a") });
+        assert!(nests_art_past(&d, 9), "a symbol that draws itself");
+    }
+
+    /// The symbols and the objects of a placed file count under those of the document that places it, and so
+    /// do those of a file in a file. A file that places itself has no end.
+    #[test]
+    fn placed_files_count_toward_a_deep_document() {
+        let placed = |key: &str| crate::PlacedDocument {
+            link: crate::LinkInfo::new("part.vectorcraft"),
+            key: key.into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 10.0,
+            height: 10.0,
+            xf: craft_geom::Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        // `count` symbols in one another around `art`.
+        let chained = |count: usize, art: Arc<Node>| {
+            let mut d = Document::new(100.0, 100.0);
+            let mut art = art;
+            for i in 0..count {
+                d.symbols.push(Symbol { dynamic: false, name: format!("s{i}"), art });
+                art = instance(1, &format!("s{i}"));
+            }
+            (d, art)
+        };
+        let shows = |key: &str| Arc::new(Node::new(NodeId(3), NodeKind::PlacedDocument(Box::new(placed(key)))));
+        // `d` with the file `key` of the art `art`, which has its resources in `file`.
+        let with_file = |mut d: Document, key: &str, (file, art): (Document, Arc<Node>)| {
+            d.keep_placed_read(&placed(key), Arc::new(vec![1]), (file, Node::clone(&art), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)));
+            d
+        };
+        // The file is one level itself.
+        for (own, in_file, past) in [(0, 8, false), (0, 9, true), (4, 4, false), (5, 4, true)] {
+            let (host, _) = chained(own, shows("depth-file"));
+            let host = with_file(host, "depth-file", chained(in_file, nested(0)));
+            assert!(!nests_art_past(&host, 9), "{own} symbols, {in_file} in the file");
+            assert_eq!(draws_deep_with_files(&host, 9), past, "{own} symbols, {in_file} in the file");
+        }
+        for (in_inner, past) in [(4, false), (5, true)] {
+            let (outer, art) = chained(3, shows("depth-inner"));
+            let outer = with_file(outer, "depth-inner", chained(in_inner, nested(0)));
+            let host = with_file(doc(shows("depth-outer")), "depth-outer", (outer, art));
+            assert_eq!(draws_deep_with_files(&host, 9), past, "3 symbols in a file, {in_inner} in the file it places");
+        }
+        // The files that an export mounted, under their keys, or under a name with a number where a symbol of the
+        // document has the plain one.
+        let frame = craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0);
+        for (own, number) in [(0, ""), (1, "~2")] {
+            for (in_inner, past) in [(4 - own, false), (5 - own, true)] {
+                let (outer_key, inner_key) = (format!("depth-mounted-{own}-{in_inner}"), "depth-mounted-inner");
+                let [outer_blob, inner_blob] = ["outer", "inner"].map(|file| ImageBlob::new("application/json", file.into()));
+                let start = format!("placed:{outer_key}{number}/");
+                let (inner, art) = chained(in_inner, nested(0));
+                prime(&placed(&format!("{start}{inner_key}")), inner_blob.bytes.clone(), (inner, Node::clone(&art), frame));
+                let (mut outer, art) = chained(3, shows(inner_key));
+                outer.images.insert(inner_key.into(), inner_blob);
+                prime(&placed(&outer_key), outer_blob.bytes.clone(), (outer, Node::clone(&art), frame));
+                let mut host = doc(shows(&outer_key));
+                host.images.insert(outer_key.clone(), outer_blob);
+                host.symbols.extend((0..own).map(|_| Symbol { dynamic: false, name: format!("placed:{outer_key}/s0"), art: nested(0) }));
+                let _reads = host.nest_placed_reads();
+                let mounted = host.with_placed_art().symbols.iter().filter(|s| s.name.starts_with(&start)).count();
+                assert_eq!(mounted, 3, "the symbols of the file are mounted as {start}");
+                assert_eq!(draws_deep_with_files(&host, 9), past, "{in_inner} symbols in the file that {start} places");
+            }
+        }
+        for (levels, past) in [(MAX_DEPTH - 6, false), (MAX_DEPTH, true)] {
+            let host = with_file(doc(shows("depth-groups")), "depth-groups", chained(0, nested(levels)));
+            assert!(!draws_past_max_depth(&host), "{levels} groups in the file");
+            assert_eq!(draws_deep_with_files(&host, 9), past, "{levels} groups in the file");
+        }
+        // Only the file read for drawing is found again in its own art.
+        let own = placed("depth-itself");
+        let read = (Document::new(100.0, 100.0), Node::clone(&shows("depth-itself")), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        prime(&own, Arc::new(vec![1]), read);
+        assert!(draws_deep_with_files(&doc(shows("depth-itself")), 9), "a file that places itself");
     }
 
     /// A symbol in a line of type is drawn under the type, and so is one in the type of that symbol.

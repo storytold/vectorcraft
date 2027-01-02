@@ -3,8 +3,10 @@
 use std::collections::HashMap;
 
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Props as _, Show as _, Sizing};
-use craft::ui::display::Text;
+use craft::ui::contract::{Bind, Politeness, Props as _, Scroll, Show as _, ShowContainer as _, Sizing, announce};
+use craft::ui::display::{Shade, Text};
+use craft::ui::layout_components::Stack;
+use craft::ui::style::TypeRole;
 use craft::ui::text::TextField;
 use serde_json::json;
 
@@ -26,9 +28,28 @@ struct Draft {
     draft: String,
     try_at: Option<f64>,
     error: Option<String>,
+    /// What `source` does not keep of the drawing, in English.
+    warnings: Vec<String>,
+    /// Those of `warnings` that screen readers have been told.
+    announced: Vec<String>,
 }
 
 impl Draft {
+    /// Tells screen readers the warnings that were not in the notes before.
+    fn announce_warnings(&mut self, ui: &egui::Ui) {
+        if self.error.is_some() {
+            self.announced.clear();
+            return;
+        }
+        if self.announced == self.warnings || ui.is_sizing_pass() {
+            return;
+        }
+        for warning in self.warnings.iter().filter(|w| !self.announced.contains(w)) {
+            announce(ui.ctx(), crate::i18n::msg(warning), Politeness::Polite);
+        }
+        self.announced.clone_from(&self.warnings);
+    }
+
     fn dirty(&self) -> bool {
         (self.try_at.is_some() || self.error.is_some()) && self.draft != self.source
     }
@@ -62,7 +83,9 @@ impl Editor {
         if self.current.key.is_some_and(|(owner, _)| owner == uid) {
             return;
         }
-        let restored = self.parked.remove(&uid).unwrap_or_default();
+        let mut restored = self.parked.remove(&uid).unwrap_or_default();
+        // Returning to a parked draft announces its notes again.
+        restored.announced.clear();
         let leaving = std::mem::replace(&mut self.current, restored);
         // A clean projection can be regenerated. Keep typed text for open documents, also when its
         // apply changed nothing and it no longer counts as unsaved.
@@ -82,11 +105,13 @@ fn load(app: &mut VectorcraftApp, editor: &mut Draft, key: (u64, u64)) {
             editor.identity = result["identity"].as_str().unwrap_or_default().to_owned();
             editor.source = result["source"].as_str().unwrap_or_default().to_owned();
             editor.draft.clone_from(&editor.source);
+            editor.warnings = crate::io::notes_of(&result);
             editor.error = None;
         }
         Err(error) => {
             editor.source.clear();
             editor.draft.clear();
+            editor.warnings.clear();
             editor.error = Some(error);
         }
     }
@@ -103,6 +128,12 @@ fn apply_pending(app: &mut VectorcraftApp, editor: &mut Draft, key: (u64, u64)) 
         Ok(result) if result["changed"].as_u64() == Some(0) => {
             editor.key = Some(key);
             editor.error = None;
+            // The draft stays. A newer document can lose something else in the same source.
+            if revision != key.1
+                && let Ok(shown) = app.run("document.svgSource", json!({}))
+            {
+                editor.warnings = crate::io::notes_of(&shown);
+            }
         }
         Ok(_) => {
             if let Some(next) = app.session.active().map(|st| (st.uid, st.revision)) {
@@ -175,7 +206,11 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         load(app, &mut editor, key);
     }
     let now = ui.input(|i| i.time);
-    let lines = ((ui.available_height() - 38.0) / 18.0).clamp(4.0, 40.0) as usize;
+    // An error takes the place of the notes. The field keeps at least four lines beside either.
+    let noted = editor.error.is_none() && !editor.warnings.is_empty();
+    let room = ui.available_height();
+    let notes_room = (room / 3.0).clamp(36.0, 72.0);
+    let lines = ((room - 38.0 - if noted { notes_room } else { 0.0 }) / 18.0).clamp(4.0, 40.0) as usize;
     let field = TextField::new(tl!("SVG Source"), Bind::given(editor.draft.clone()))
         .id_salt(key.0)
         .lines(lines)
@@ -199,8 +234,15 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(try_at - now));
         }
     }
+    editor.announce_warnings(ui);
     if let Some(error) = &editor.error {
         Text::new(error.clone()).show(ui);
+    } else if !editor.warnings.is_empty() {
+        Stack::new().label(tl!("Notes")).fill_width().scroll(Scroll::vertical()).room_height(notes_room).show(ui, |ui, _| {
+            for warning in &editor.warnings {
+                Text::new(crate::i18n::msg(warning)).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+            }
+        });
     }
     app.ui.svg_source_editor.current = editor;
 }
@@ -242,6 +284,135 @@ mod tests {
 
         let painted = panel.texts().into_iter().find(|(text, _)| text.contains(FIRST_PATH)).expect("the source is painted");
         assert!(painted.1.intersects(clip), "the painted SVG overlaps the visible editor");
+    }
+
+    /// The notes under the source belong to the source shown: they go with the art they are about, while
+    /// another document is in front, and while an error takes their place. A note that appears is announced
+    /// once. The field keeps four lines of room.
+    #[test]
+    fn the_notes_under_the_source_follow_the_document() {
+        const SOURCE: &str = "SVG Source";
+        const INPUT: Role = Role::MULTILINE_TEXT_INPUT;
+        const NOTE: &str = "symbols nested too deep in one another are left out";
+        let mut app = crate::tests_labels::app();
+        let made = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let mut nested = vectorcraft_doc::Document::clone(&app.session.active().unwrap().doc);
+        let square = vectorcraft_doc::NodeId(made["id"].as_u64().unwrap());
+        let mut art = nested.node(square).unwrap().clone();
+        // The file holds 49 symbols in one another.
+        for level in 0..52 {
+            let symbol = format!("Level {level}");
+            art.id = nested.alloc_id();
+            nested.symbols.push(vectorcraft_doc::Symbol { name: symbol.clone(), art: std::sync::Arc::new(art), dynamic: false });
+            let kind = vectorcraft_doc::NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::IDENTITY };
+            art = vectorcraft_doc::Node::new(nested.alloc_id(), kind);
+        }
+        let instance = art.id;
+        let layer = nested.layers[0].id;
+        nested.insert(Some(layer), usize::MAX, art).unwrap();
+        app.session.add_document(nested, None);
+
+        let noted = |panel: &Panel| !panel.painted(NOTE).is_empty();
+        let told = |panel: &Panel| panel.statuses().iter().filter(|status| status.contains(NOTE)).count();
+        let mut panel = Panel::new(app, show);
+        for height in [150.0, 360.0] {
+            panel.room(egui::vec2(300.0, height)).frame();
+            panel.frame();
+            assert!(noted(&panel), "the loss is named at a height of {height}");
+            assert!(panel.rect_role(SOURCE, INPUT).height() >= 72.0, "the field keeps its lines at a height of {height}");
+        }
+
+        let source = panel.value_role(SOURCE, INPUT).unwrap();
+        panel.click_role(SOURCE, INPUT);
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text(&format!("{source}<unfinished"));
+        panel.advance(0.4);
+        panel.frame();
+        panel.frame();
+        let error = panel.app().ui.svg_source_editor.current.error.clone().unwrap();
+        assert_eq!((panel.painted(&error).len(), noted(&panel)), (1, false), "the error takes the place of the notes: {error}");
+        panel.advance(0.4);
+        panel.frame();
+        assert_eq!(told(&panel), 0, "the earlier announcement has expired");
+        panel.click("Refresh");
+        panel.frame();
+        assert_eq!((noted(&panel), told(&panel)), (true, 1), "the refreshed source shows and announces the note");
+
+        assert!(panel.app().session.set_active(0));
+        panel.frame();
+        panel.frame();
+        assert!(!noted(&panel), "the other document has nothing to report");
+        assert!(panel.app().session.set_active(1));
+        panel.frame();
+        panel.frame();
+        assert!(noted(&panel), "the note is back with its document");
+
+        panel.app().run("select.set", json!({"ids": [instance.0]})).unwrap();
+        panel.app().run("edit.clear", json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert!(!noted(&panel), "the note goes with the symbol");
+        panel.advance(0.4);
+        panel.frame();
+        assert_eq!(told(&panel), 0, "the note is gone");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        panel.frame();
+        assert_eq!(told(&panel), 1, "the returning note is announced");
+        panel.advance(0.4);
+        panel.frame();
+        panel.click("Refresh");
+        panel.frame();
+        assert_eq!((noted(&panel), told(&panel)), (true, 0), "the same note is not announced again");
+    }
+
+    #[test]
+    fn returning_to_a_parked_draft_announces_its_notes_again() {
+        const SOURCE: &str = "SVG Source";
+        const INPUT: Role = Role::MULTILINE_TEXT_INPUT;
+        const NOTE: &str = "Repeated data attribute keys were written only once in SVG";
+        let mut session = Session::new();
+        session.add_document(vectorcraft_doc::Document::new(100.0, 100.0), None);
+        session.add_document(vectorcraft_doc::Document::new(100.0, 100.0), None);
+        assert!(session.set_active(0));
+        let mut app = VectorcraftApp::new(session, Default::default());
+        let uid = app.session.active().unwrap().uid;
+        let made = app.run("path.create", json!({"d":"M10 10 L50 10"})).unwrap();
+        let id = vectorcraft_doc::NodeId(made["id"].as_u64().unwrap());
+        app.run("object.setPixelAligned", json!({"id": id.0, "on": true})).unwrap();
+        let add_data = |app: &mut VectorcraftApp, value: &str| {
+            app.session
+                .edit("Add data", |doc, _| {
+                    doc.node_mut(id).unwrap().edit_attrs(|attrs| attrs.data.push(("note".into(), value.into())));
+                    Ok(())
+                })
+                .unwrap();
+        };
+        add_data(&mut app, "first");
+        // Pixel alignment puts the edited path back where it was.
+        stage_draft_for_test(&mut app, |source| source.replace("M10 10.5 L50 10.5", "M10 10.7 L50 10.7"));
+        let typed = app.ui.svg_source_editor.current.draft.clone();
+        add_data(&mut app, "second");
+        prepare_for_save(&mut app, |_| Ok(())).unwrap();
+        let editor = &app.ui.svg_source_editor;
+        assert!(!editor.pending_for(uid));
+        assert_ne!(editor.current.draft, editor.current.source);
+
+        let told = |panel: &Panel| panel.statuses().iter().filter(|status| status.contains(NOTE)).count();
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(400.0, 360.0)).frame();
+        assert_eq!(told(&panel), 1);
+        assert_eq!(panel.value_role(SOURCE, INPUT).as_deref(), Some(typed.as_str()));
+
+        assert!(panel.app().session.set_active(1));
+        panel.frame();
+        panel.advance(0.4);
+        panel.frame();
+        assert_eq!(told(&panel), 0);
+
+        assert!(panel.app().session.set_active(0));
+        panel.frame();
+        assert_eq!(told(&panel), 1);
+        assert_eq!(panel.value_role(SOURCE, INPUT).as_deref(), Some(typed.as_str()));
     }
 
     #[test]
@@ -294,6 +465,34 @@ mod tests {
         assert_eq!(panel.value_role(SOURCE, INPUT).as_deref(), Some(invalid.as_str()));
         let source = panel.app().run("document.svgSource", json!({})).unwrap();
         assert_eq!(source["source"].as_str().unwrap(), other);
+    }
+
+    /// A draft that changes nothing stays in the panel when the document gets newer. The notes are about the
+    /// newer document then, also when its source has the same text.
+    #[test]
+    fn a_draft_that_changed_nothing_gets_the_notes_of_the_newer_document() {
+        const NOTE: &str = "Repeated data attribute keys were written only once in SVG";
+        let mut app = crate::tests_labels::app();
+        let made = app.run("path.create", json!({"d":"M10 10 L50 10"})).unwrap();
+        let id = vectorcraft_doc::NodeId(made["id"].as_u64().unwrap());
+        app.run("object.setPixelAligned", json!({"id": id.0, "on": true})).unwrap();
+        let add_data = |app: &mut VectorcraftApp, value: &str| {
+            let edit = app.session.edit("Add data", |doc, _| {
+                doc.node_mut(id).unwrap().edit_attrs(|attrs| attrs.data.push(("note".into(), value.into())));
+                Ok(())
+            });
+            edit.unwrap();
+        };
+        add_data(&mut app, "first");
+        // Pixel alignment puts the edited path back where it was.
+        stage_draft_for_test(&mut app, |source| source.replace("M10 10.5 L50 10.5", "M10 10.7 L50 10.7"));
+        let staged = app.ui.svg_source_editor.current.clone();
+        assert!(staged.warnings.is_empty(), "{:?}", staged.warnings);
+        add_data(&mut app, "second");
+        prepare_for_save(&mut app, |_| Ok(())).unwrap();
+        let current = &app.ui.svg_source_editor.current;
+        assert_eq!((current.error.as_deref(), &current.draft), (None, &staged.draft));
+        assert_eq!(current.warnings, [NOTE]);
     }
 
     #[test]
@@ -407,7 +606,7 @@ mod tests {
             let key = app.session.active().map(|st| (st.uid, st.revision));
             let draft = if valid { source.replace(before, expected) } else { format!("{source}<unfinished") };
             let identity = original["identity"].as_str().unwrap().to_owned();
-            app.ui.svg_source_editor.current = Draft { key, identity, source, draft, try_at: Some(0.3), error: None };
+            app.ui.svg_source_editor.current = Draft { key, identity, source, draft, try_at: Some(0.3), ..Default::default() };
             if name == "first.vectorcraft" {
                 app.run("select.none", json!({})).unwrap();
                 assert_ne!(app.session.active().map(|st| (st.uid, st.revision)), key);

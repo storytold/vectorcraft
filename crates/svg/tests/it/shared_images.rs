@@ -175,6 +175,33 @@ fn every_object_that_shares_an_image_is_observed() {
     assert_eq!(seen.into_inner(), ["pic", "pic", "other"]);
 }
 
+/// The image observer hears only of images that are in the file: an image in the innermost of thirty
+/// nested symbols is left out when the blurs on the instances would nest the file too deep to be read.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_image_left_out_with_its_nested_symbol_is_not_observed() {
+    for (blurs, want) in [(0, vec!["pic"]), (8, vec![])] {
+        let mut d = page();
+        let mut art = picture(&mut d, "pic", 10.0, 10.0);
+        for level in 0..30 {
+            let symbol = format!("Level {level}");
+            d.symbols.push(Symbol { name: symbol.clone(), art: Arc::new(art), dynamic: false });
+            art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol, xf: Affine::IDENTITY });
+            let blur = vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1.0}), visible: true };
+            art.appearance.effects = vec![blur; blurs];
+        }
+        add(&mut d, art);
+        let (svg, seen) = vectorcraft_doc::depth::with_deep_stack(|| {
+            let seen = std::cell::RefCell::new(vec![]);
+            let observe = |key: &str, _: &ImageBlob| seen.borrow_mut().push(key.to_string());
+            let svg = export_full_observing_images(&d, &ExportOptions::default(), None, Some(&observe)).svg;
+            (svg, seen.take())
+        });
+        assert_eq!(svg.contains(DATA), blurs == 0, "{blurs} blurs: {svg}");
+        assert_eq!(seen, want, "{blurs} blurs");
+    }
+}
+
 /// Named images that sit in no named layer open as objects of one layer, not as a layer each, when
 /// they share their pixels too.
 #[test]

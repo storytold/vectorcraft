@@ -2,7 +2,8 @@ use super::drawn::{DrawnPlace, DrawnSearch};
 use super::filter_box::{instance_brush_box, raster_paint_box, type_brush_box, with_live_brush_art, without_template_layers};
 use super::glow::inner_glow_filter;
 use super::nodes::{
-    MASK, MAX_SYMBOL_NEST, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, node_appearances, paints_nothing, preserves_stroke_width,
+    ArtNesting, ArtPosition, MASK, MAX_INLINE_NEST, NESTED_SYMBOLS, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, node_appearances,
+    paints_nothing, preserves_stroke_width,
 };
 use super::outlined::{EffectGroup, ListedFx};
 use super::output::sanitize_id;
@@ -78,14 +79,24 @@ impl PeriodRoom {
 
 /// Which of the defs `written` for one placement of a pattern serves art in `nest` pattern tiles, in an
 /// opacity mask when `in_mask`, with clips as fine as `stretch` ([`Writer::clip_stretch`]) and images of
-/// `sizes`. `None` when another one is written for it.
-fn serving_pattern<'w>(written: &'w [WrittenPattern], nest: u32, in_mask: bool, stretch: f64, sizes: &ImageSizes) -> Option<&'w WrittenPattern> {
-    let serving = || written.iter().filter(|w| w.nesting.serves(nest) && w.in_mask.is_none_or(|m| m == in_mask));
-    // Past the limit, a definition for another tile size can serve in the same mask context.
+/// `sizes`. `at` is where the art is among symbols and inline graphics. `None` when another one is written
+/// for it.
+fn serving_pattern<'w>(
+    written: &'w [WrittenPattern],
+    nest: u32,
+    at: ArtPosition,
+    in_mask: bool,
+    stretch: f64,
+    sizes: &ImageSizes,
+) -> Option<&'w WrittenPattern> {
+    let serving = || written.iter().filter(|w| w.nesting.serves(nest) && w.art.serves(at) && w.in_mask.is_none_or(|m| m == in_mask));
+    // Past the limit, a definition for another tile size can serve in the same mask context. One that lacks
+    // nested art comes after all others.
     let best = serving().max_by(|a, b| {
         let fine = |w: &WrittenPattern| w.fine_for.min(stretch);
+        let whole = a.art.is_whole(at).cmp(&b.art.is_whole(at));
         let served = a.sampled.serves(sizes).cmp(&b.sampled.serves(sizes));
-        fine(a).total_cmp(&fine(b)).then(served).then_with(|| a.sampled.fallback_cmp(&b.sampled, sizes))
+        whole.then(fine(a).total_cmp(&fine(b))).then(served).then_with(|| a.sampled.fallback_cmp(&b.sampled, sizes))
     });
     best.filter(|w| (w.fine_for >= stretch && w.sampled.serves(sizes)) || nest >= MAX_TILE_DEPTH || serving().count() >= MAX_IMAGE_SIZES)
 }
@@ -94,6 +105,8 @@ fn serving_pattern<'w>(written: &'w [WrittenPattern], nest: u32, in_mask: bool, 
 pub const CMYK_IMAGES: &str = "SVG has only RGB colors: CMYK images are written as sRGB";
 /// The warning for CMYK images the file only links to.
 const CMYK_LINKS: &str = "SVG links to CMYK images: browsers show them in other colors or not at all. Embed the images to write them as sRGB";
+/// SVG Source always links its images and uses this warning for CMYK links.
+const CMYK_SOURCE_LINKS: &str = "SVG links to CMYK images: browsers show them in other colors or not at all";
 /// The warning for embedded CMYK images whose inks there isn't enough memory for.
 pub const CMYK_NO_MEMORY: &str =
     "there isn't enough memory for the inks of a CMYK image: it isn't written with the colors the canvas shows, and browsers may not show it";
@@ -711,7 +724,7 @@ impl<'a> Writer<'a> {
     pub(super) fn note_image(&mut self, im: &vectorcraft_doc::ImageObject) {
         if let Some(link) = self.external_image_link(im) {
             if self.doc.image_blob(im).is_some_and(ImageBlob::is_cmyk) {
-                self.warn(CMYK_LINKS);
+                self.warn(if self.opts.editor_markers { CMYK_SOURCE_LINKS } else { CMYK_LINKS });
             }
             if let Some(observe) = self.observe_image {
                 observe(self.doc, &im.key, super::ImageSource::External { link, blob: self.doc.image_blob(im) });
@@ -831,7 +844,8 @@ impl<'a> Writer<'a> {
         let (in_mask, stretch) = (masked || self.canvas_space.in_mask, self.clip_stretch());
         let (_, sizes) = self.pattern_sizes(def, m);
         let written = [key, own].map(|key| self.patterns.get(&key).map_or(&[][..], Vec::as_slice));
-        written.iter().any(|written| serving_pattern(written, self.pattern_nest, in_mask, stretch, &sizes).is_some())
+        let at = self.art_position(true);
+        written.iter().any(|written| serving_pattern(written, self.pattern_nest, at, in_mask, stretch, &sizes).is_some())
     }
 
     /// How much the patterns around the art being written enlarge Tiny's clips outside strokes, which are
@@ -862,7 +876,7 @@ impl<'a> Writer<'a> {
             // and some others that way (see [`Self::text_node`]).
             type_outlines: true,
             type_strokes: TypeStrokes::InType,
-            inline_depth: MAX_SYMBOL_NEST,
+            inline_depth: MAX_INLINE_NEST,
             clear: true,
             trimmed_outlines: true,
             clipped_strokes: true,
@@ -911,9 +925,10 @@ impl<'a> Writer<'a> {
         let (drawn, sizes) = self.pattern_sizes(def, m);
         let in_mask = self.canvas_space.in_mask;
         let written = self.patterns.get(&key).map_or(&[][..], Vec::as_slice);
-        if let Some(written) = serving_pattern(written, nest, in_mask, stretch, &sizes) {
+        let at = self.art_position(true);
+        if let Some(written) = serving_pattern(written, nest, at, in_mask, stretch, &sizes) {
             self.pattern_reach = self.pattern_reach.max(nest + written.nesting.levels);
-            let (id, finest) = (written.id.clone(), written.fine_for);
+            let (id, finest, art) = (written.id.clone(), written.fine_for, written.art);
             self.fine_clips += usize::from(finest.is_finite());
             self.canvas_space.images.count(&written.sampled);
             self.canvas_space.mask_images += usize::from(written.in_mask.is_some());
@@ -923,11 +938,17 @@ impl<'a> Writer<'a> {
             if finest < stretch {
                 self.warn(stroke::OUTSIDE_CLIP_INEXACT);
             }
+            self.note_art_nesting(art, at);
             self.warn_shared_blends(&id, true);
             return Ok(Some(id));
         }
         // Only a pattern that paints nothing gets here this deep.
         if nest >= MAX_TILE_DEPTH {
+            return Ok(None);
+        }
+        if ArtNesting::none_fits(written.iter().map(|w| &w.art), at) {
+            self.warn(NESTED_SYMBOLS);
+            self.art_cut = true;
             return Ok(None);
         }
         if let Some(warning) = self.period_refusal(def, m) {
@@ -971,6 +992,7 @@ impl<'a> Writer<'a> {
         // The tile is its own picture: no knockout mask is around its art.
         let saved_levels = std::mem::take(&mut self.knockout_levels);
         let links = std::mem::take(&mut self.links);
+        let enclosing_art = self.start_art_nesting();
         self.shared_art(&id, true, |w| {
             let offsets = def.offsets_covering(Rect::new(0.0, 0.0, pw, ph));
             // Another object or copy in the tile can be below the art.
@@ -982,6 +1004,7 @@ impl<'a> Writer<'a> {
                 }
             }
         });
+        let art = self.end_art_nesting(enclosing_art, at);
         self.links = links;
         self.knockout_levels = saved_levels;
         self.pattern_nest -= 1;
@@ -990,7 +1013,7 @@ impl<'a> Writer<'a> {
         let fine_for = if self.fine_clips > clips { stretch } else { f64::INFINITY };
         let sampled = self.canvas_space.images.sampled_since(images, &sizes);
         let in_mask = (self.canvas_space.mask_images > mask_images).then_some(in_mask);
-        self.patterns.entry(key).or_default().push(WrittenPattern { id: id.clone(), nesting, fine_for, sampled, in_mask });
+        self.patterns.entry(key).or_default().push(WrittenPattern { id: id.clone(), nesting, art, fine_for, sampled, in_mask });
         self.masks = masks;
         self.shared_masks = shared_masks;
         self.filter_context = enclosing_filter;
@@ -1700,8 +1723,9 @@ impl<'a> Writer<'a> {
     /// filters have no SVG equivalent: they are left out with a warning (exports from the app turn
     /// such objects into images first). An SVG filter (Effect › SVG Filters) that is the last
     /// effect is written as its own `<filter>` element; elsewhere in the stack it is left out
-    /// like them. `isolated`: `n` has nothing below it ([`Writer::wrapped`]).
-    pub(super) fn filtered(&mut self, n: &Node, isolated: bool) {
+    /// like them. `isolated`: `n` has nothing below it ([`Writer::wrapped`]), and `on_import`: it does
+    /// once the file is imported ([`Writer::blends_on_import`]).
+    pub(super) fn filtered(&mut self, n: &Node, isolated: bool, on_import: bool) {
         let mut inner = n.clone();
         // The Transform effects left keep the reference points they have with the raster effects.
         vectorcraft_effects::pin_transforms(&mut inner);
@@ -1744,10 +1768,11 @@ impl<'a> Writer<'a> {
         let isolates = opened.iter().any(|group| group.isolates);
         if isolates {
             self.warn_lost_blends(n, isolated);
+            self.warn_lost_shadow_blends(n);
         }
         let enclosing_filter = live_filter_written
             .then(|| std::mem::replace(&mut self.filter_context, super::FilterContext { active: true, symbol_depends_on_filter: None }));
-        self.wrapped = isolated || isolates;
+        (self.wrapped, self.blends_on_import) = (isolated || isolates, isolates || on_import);
         self.node_body(&inner);
         if let Some(context) = enclosing_filter {
             self.filter_context = context;
@@ -2503,6 +2528,13 @@ pub(super) fn has_halo(f: &vectorcraft_effects::RasterFx) -> bool {
     matches!(f, RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } if *opacity > 0.0)
 }
 
+/// Whether the canvas draws art with the raster effects `fx` straight over a shadow or glow of theirs
+/// ([`has_halo`]). An effect listed before it that changes pixels makes a picture of the art first, in
+/// which the blend modes of the art have nothing below them.
+pub(super) fn halo_below_art(fx: &[vectorcraft_effects::RasterFx]) -> bool {
+    fx.iter().take_while(|f| !vectorcraft_effects::changes_pixels(f)).any(has_halo)
+}
+
 /// The primitives of a Feather with the wide fade: a rise from the outline, from a blur that is half
 /// there, times the blurred silhouette over the part of its range that the canvas uses. The silhouette
 /// is solid (alpha × 255 makes any alpha full), so translucent art fades as opaque art does.
@@ -2790,15 +2822,42 @@ mod period_room_tests {
         let written = |in_mask: Option<bool>, fine_for: f64| WrittenPattern {
             id: "pattern".into(),
             nesting: PatternNesting { at: 0, levels: 1 },
+            art: ArtNesting::default(),
             fine_for,
             sampled: crate::export::SampledFor { canvas: None, page: None },
             in_mask,
         };
-        let serves = |defs: &[WrittenPattern]| [false, true].map(|in_mask| serving_pattern(defs, 0, in_mask, 2.0, &sizes).is_some());
+        let at = ArtPosition::default();
+        let serves = |defs: &[WrittenPattern]| [false, true].map(|in_mask| serving_pattern(defs, 0, at, in_mask, 2.0, &sizes).is_some());
         assert_eq!(serves(&[written(None, f64::INFINITY)]), [true, true]);
         assert_eq!(serves(&[written(Some(false), f64::INFINITY)]), [true, false]);
         assert_eq!(serves(&[written(Some(true), 2.0)]), [false, true]);
         assert_eq!(serves(&[written(None, 1.0)]), [false, false]);
+    }
+
+    /// When the file takes no more definitions, art uses a tile that lacks nested art only where no other
+    /// one is written.
+    #[test]
+    fn a_pattern_def_without_its_nested_art_is_used_last() {
+        let sizes = ImageSizes::of(Affine::IDENTITY, Affine::IDENTITY);
+        let written = |id: &str, cut_at: Option<(u32, u32)>| WrittenPattern {
+            id: id.into(),
+            nesting: PatternNesting { at: 0, levels: 1 },
+            art: ArtNesting { cut_at, ..Default::default() },
+            fine_for: f64::INFINITY,
+            sampled: crate::export::SampledFor { canvas: None, page: None },
+            in_mask: None,
+        };
+        let used = |ids: &[(&str, Option<(u32, u32)>)], any_art: bool| {
+            let defs: Vec<_> = ids.iter().map(|(id, cut_at)| written(id, *cut_at)).collect();
+            let at = ArtPosition { any_art, ..Default::default() };
+            serving_pattern(&defs, 0, at, false, 2.0, &sizes).map(|w| w.id.clone())
+        };
+        let (cut, whole) = (("cut", Some((9, 0))), ("whole", None));
+        assert_eq!(used(&[cut, whole], true).as_deref(), Some("whole"));
+        assert_eq!(used(&[whole, cut], true).as_deref(), Some("whole"));
+        assert_eq!(used(&[cut], true).as_deref(), Some("cut"));
+        assert_eq!(used(&[cut], false), None);
     }
 }
 

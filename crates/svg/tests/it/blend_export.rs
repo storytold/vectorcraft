@@ -9,6 +9,7 @@ use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, Node, NodeId, NodeKind, OpacityMask, TextObject};
 use vectorcraft_svg::{ExportOptions, export};
 use vectorcraft_testkit::raster::{Image, render_artboard};
+use vectorcraft_text::test_fonts::{COLOUR_CHAR, colour_bitmap_family, colour_bitmap_font};
 
 fn rect(d: &mut Document, r: Rect, rgb: [u8; 3]) -> Node {
     Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::rgb8(rgb[0], rgb[1], rgb[2])), Paint::None, 0.0))
@@ -1120,10 +1121,12 @@ fn type_painted_as(d: &mut Document, r: Rect, look: &Node, framed: bool) -> Node
 }
 
 /// Where the blend mode can't go on the element that SVG isolates, for the art beside it or an effect,
-/// or as type also paints its characters, the export warns. With Isolate Blending on, nothing is lost.
+/// or as type also paints its characters, the export warns. With Isolate Blending on, nothing below the
+/// object is lost, and a fill still loses the blend with the shadow of its own.
 #[test]
 fn a_blend_mode_that_stays_in_an_object_that_svg_isolates_is_reported() {
     let warning = "blend modes inside some translucent, clipped or filtered objects do not blend with the art below the object";
+    let own_shadow = "blend modes of some fills and strokes with effects of their own do not blend with the art below them";
     let r = Rect::new(0.0, 0.0, 20.0, 20.0);
     for case in ["half group", "clip group", "shadowed group", "half path", "half path with a shadowed fill", "half type", "half type in a frame"] {
         for isolate in [false, true] {
@@ -1159,7 +1162,12 @@ fn a_blend_mode_that_stays_in_an_object_that_svg_isolates_is_reported() {
             add(&mut d, yellow);
             add(&mut d, object);
             let (warnings, svg) = lost_blends(&d);
-            let want: &[&str] = if isolate { &[] } else { &[warning] };
+            let want: &[&str] = match (isolate, case == "half path with a shadowed fill") {
+                (false, false) => &[warning],
+                (false, true) => &[warning, own_shadow],
+                (true, false) => &[],
+                (true, true) => &[own_shadow],
+            };
             assert_eq!(warnings, want, "{case}, isolated {isolate}: {svg}");
         }
     }
@@ -1294,13 +1302,18 @@ fn shadowed_object(d: &mut Document, case: &str, effect: Effect) -> Node {
             object.appearance.items[0].effects_mut().push(blur);
         }
         "isolated type over its characters" => object = type_painted_as(d, r, &object, false),
-        "isolated type without character paint" | "isolated type over its frame alone" => {
+        "isolated type without character paint" | "isolated emoji without character paint" | "isolated type over its frame alone" => {
             let framed = case == "isolated type over its frame alone";
             let mut t = type_painted_as(d, r, &yellow, framed);
             t.appearance = object.appearance.clone();
             object = t;
             let NodeKind::Text(t) = &mut object.kind else { panic!("type") };
             t.runs.iter_mut().for_each(|run| run.style.fill = Paint::None);
+            if case == "isolated emoji without character paint" {
+                vectorcraft_text::FontDb::global().add_font(colour_bitmap_font(false).unwrap());
+                t.runs[0].text = COLOUR_CHAR.to_string();
+                t.runs[0].style.font_family = colour_bitmap_family(false).into();
+            }
         }
         "empty type" | "empty type in a painted frame" => {
             let mut t = type_painted_as(d, r, &yellow, case != "empty type");
@@ -1327,10 +1340,12 @@ fn shadowed_object(d: &mut Document, case: &str, effect: Effect) -> Node {
     object
 }
 
-/// The canvas draws the shadow or glow of a fill in a mode of its own beside the paint. SVG isolates the two
-/// together, so the export warns, unless the fill has nothing below it or doesn't show. The fill of
-/// isolated type can be over its frame or its characters. A blurred fill that also has a transparent Bitmap
-/// Rasterize is reported too.
+/// The canvas draws the shadow or glow of a fill in a mode of its own beside the paint, and blends the paint
+/// with a shadow or outer glow. SVG isolates the two together, so the export warns, also where the fill has
+/// nothing else below it. It doesn't warn about a fill that doesn't show, nor about one with nothing below it
+/// and a clear shadow or an inner glow, which is above the paint. The fill of isolated type can be over its
+/// frame or its characters, and over an emoji whose characters have no paint. A blurred fill that also has a
+/// transparent Bitmap Rasterize is reported too.
 #[test]
 fn a_blending_fill_with_a_shadow_of_its_own_is_reported() {
     let warning = "blend modes of some fills and strokes with effects of their own do not blend with the art below them";
@@ -1340,8 +1355,10 @@ fn a_blending_fill_with_a_shadow_of_its_own_is_reported() {
     for (case, effect, lost) in [
         ("blurred fill", bitmap, true),
         ("isolated type over its frame alone", drop_shadow(), true),
-        ("isolated instance of a type frame", drop_shadow(), false),
-        ("member of an isolated knockout group", drop_shadow(), false),
+        ("isolated instance of a type frame", drop_shadow(), true),
+        ("isolated instance of a type frame", clear_shadow(), false),
+        ("member of an isolated knockout group", drop_shadow(), true),
+        ("member of an isolated knockout group", clear_shadow(), false),
         ("path without points", drop_shadow(), false),
         ("empty type", drop_shadow(), false),
         ("empty type in a painted frame", drop_shadow(), true),
@@ -1350,11 +1367,20 @@ fn a_blending_fill_with_a_shadow_of_its_own_is_reported() {
         ("fill", effect("stylize.innerGlow"), true),
         ("blurred fill", drop_shadow(), true),
         ("isolated type over its characters", drop_shadow(), true),
-        ("isolated type without character paint", drop_shadow(), false),
+        ("isolated type over its characters", clear_shadow(), true),
+        ("isolated type without character paint", drop_shadow(), true),
+        ("isolated type without character paint", clear_shadow(), false),
+        ("isolated emoji without character paint", clear_shadow(), true),
         ("type frame", drop_shadow(), true),
-        ("isolated fill", drop_shadow(), false),
-        ("isolated type frame", drop_shadow(), false),
-        ("only member of an isolated group", drop_shadow(), false),
+        ("isolated fill", drop_shadow(), true),
+        ("isolated fill", effect("stylize.outerGlow"), true),
+        ("isolated fill", effect("stylize.innerGlow"), false),
+        ("isolated fill", clear_shadow(), false),
+        ("isolated fill", Effect { visible: false, ..drop_shadow() }, false),
+        ("isolated type frame", drop_shadow(), true),
+        ("isolated type frame", clear_shadow(), false),
+        ("only member of an isolated group", drop_shadow(), true),
+        ("only member of an isolated group", clear_shadow(), false),
         ("fill over another in an isolated path", drop_shadow(), true),
         ("clear fill", drop_shadow(), false),
         ("hidden fill", drop_shadow(), false),
@@ -1362,7 +1388,7 @@ fn a_blending_fill_with_a_shadow_of_its_own_is_reported() {
     ] {
         let mut d = Document::new(20.0, 20.0);
         let yellow = rect(&mut d, r, YELLOW);
-        let what = format!("{case}, {}, shown {}", effect.id, effect.visible);
+        let what = format!("{case}, {} {}, shown {}", effect.id, effect.params, effect.visible);
         let object = shadowed_object(&mut d, case, effect);
         add(&mut d, yellow);
         add(&mut d, object);
@@ -2104,8 +2130,9 @@ fn blend_modes_that_a_stroke_leaves_out_of_its_brush_tile_are_not_reported() {
 
 /// The canvas draws Multiply brush art straight onto the yellow below when shadows and glows are the
 /// stroke's only effects. SVG isolates the art with the shadow or glow, so the export warns and marks the
-/// filter's group. A blur makes a picture of the brush art, which blends with nothing below it on the canvas
-/// either.
+/// filter's group. A blur makes a picture of the brush art, which blends with no art below it on the canvas
+/// either. The picture holds the shadow when the shadow is listed before the blur, and the file loses the blend
+/// with that.
 #[test]
 fn brush_art_that_blends_beside_a_shadow_or_glow_of_its_stroke_is_reported() {
     use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
@@ -2118,7 +2145,7 @@ fn brush_art_that_blends_beside_a_shadow_or_glow_of_its_stroke_is_reported() {
     // A blur or Feather of radius 0 changes nothing on the canvas.
     let clear = |id: &str| Effect { params: serde_json::json!({"radius": 0}), ..effect(id) };
     // The effects of the stroke, whether its path isolates, whether the canvas blends the brush art with the
-    // yellow, and whether the file loses that. In an isolated path, it loses the blend with the shadow.
+    // yellow, and whether the file loses that or the blend with the shadow.
     for (effects, isolated, blends, lost) in [
         (vec![drop_shadow()], false, true, true),
         (vec![effect("stylize.outerGlow")], false, true, true),
@@ -2127,19 +2154,20 @@ fn brush_art_that_blends_beside_a_shadow_or_glow_of_its_stroke_is_reported() {
         (vec![effect("stylize.innerGlow")], true, false, false),
         (vec![hidden], false, true, false),
         (vec![blur.clone()], false, false, false),
-        (vec![drop_shadow(), blur], false, false, false),
+        (vec![blur.clone(), drop_shadow()], false, false, false),
+        (vec![drop_shadow(), blur], false, false, true),
         (vec![drop_shadow(), clear("blur.gaussian")], false, true, true),
         (vec![clear("blur.gaussian"), drop_shadow()], false, true, true),
         (vec![drop_shadow(), clear("stylize.feather")], false, true, true),
         (vec![clear("stylize.feather")], false, true, true),
     ] {
         let case = format!("{:?}, isolated: {isolated}", effects.iter().map(|e| (&e.id, &e.params, e.visible)).collect::<Vec<_>>());
-        let drawn = |blend: BlendMode| {
+        let drawn = |blend: BlendMode, fill: Paint| {
             let mut d = Document::new(20.0, 20.0);
             let (yellow, mut art) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [0, 255, 255]));
             art.blend = blend;
             store(&mut d, &[Brush { name: "Brush".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
-            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            let mut look = Appearance::basic(fill, Paint::solid(Color::BLACK), 1.0);
             let stroke = look.stroke_mut().unwrap();
             stroke.brush = Some("Brush".into());
             stroke.effects.clone_from(&effects);
@@ -2149,16 +2177,368 @@ fn brush_art_that_blends_beside_a_shadow_or_glow_of_its_stroke_is_reported() {
             add(&mut d, line);
             (lost_blends(&d), render_artboard(&d))
         };
-        let ((plain, svg), without) = drawn(BlendMode::Normal);
+        let ((plain, svg), without) = drawn(BlendMode::Normal, Paint::None);
         assert_eq!((plain, svg.contains("data-vc-blend-through")), (vec![], false), "{case}, art without a blend mode: {svg}");
-        let ((warnings, svg), with) = drawn(BlendMode::Multiply);
+        let ((warnings, svg), with) = drawn(BlendMode::Multiply, Paint::None);
         let want: &[&str] = if lost { &[warning] } else { &[] };
         assert_eq!(warnings, want, "{case}: {svg}");
+        if lost {
+            let ((warnings, svg), _) = drawn(BlendMode::Multiply, Paint::solid(Color::BLACK));
+            assert_eq!(warnings, want, "{case}, with a fill below the stroke: {svg}");
+        }
         let differs = (0..20).any(|x| !within(with.over_white(x, 10), without.over_white(x, 10), 8));
         assert_eq!(differs, blends, "{case}: the canvas");
-        if lost {
+        // A picture of the brush art blends with nothing below its group.
+        if lost && (blends || isolated) {
             assert!(svg.contains("data-vc-blend-through"), "{case}: {svg}");
         }
+    }
+}
+
+const LOST_BELOW_OBJECT: &str = "blend modes inside some translucent, clipped or filtered objects do not blend with the art below the object";
+const LOST_ON_SHADOW: &str = "blend modes inside some objects with a shadow or glow do not blend with that shadow or glow";
+
+/// A page with a group `kind` that has `effects`: a small red square and a cyan one that is `member`.
+fn group_with_effects(kind: &str, member: &str, effects: &[Effect]) -> Document {
+    let mut d = Document::new(40.0, 40.0);
+    let red = rect(&mut d, Rect::new(5.0, 5.0, 10.0, 10.0), [200, 0, 0]);
+    let mut cyan = rect(&mut d, Rect::new(5.0, 5.0, 25.0, 25.0), [0, 255, 255]);
+    match member {
+        "Multiply" => cyan.blend = BlendMode::Multiply,
+        "Multiply fill" => multiply_fills(&mut cyan),
+        "hidden Multiply" => (cyan.blend, cyan.visible) = (BlendMode::Multiply, false),
+        _ => {}
+    }
+    let mut group = Node::group(d.alloc_id(), vec![red.into(), cyan.into()]);
+    group.appearance.effects.extend(effects.iter().cloned());
+    group.isolate = kind.starts_with("isolated");
+    if kind == "isolated knockout" {
+        group.knockout = vectorcraft_doc::Knockout::On;
+    }
+    if kind == "alone in an isolated group" {
+        group = Node::group(d.alloc_id(), vec![group.into()]);
+        group.isolate = true;
+    }
+    let yellow = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0), YELLOW);
+    add(&mut d, yellow);
+    add(&mut d, group);
+    d
+}
+
+/// Every warning of `d` about a blend mode that the file does not apply, and the SVG.
+fn all_lost_blends(d: &Document, opts: &ExportOptions) -> (Vec<String>, String) {
+    let (svg, mut warnings) = vectorcraft_svg::export_with_report(d, opts);
+    warnings.retain(|w| w.contains("do not blend with"));
+    (warnings, svg)
+}
+
+/// A Multiply object in a group blends on the canvas with the shadow or outer glow of the group, also where
+/// nothing else is below. The file draws it over them in Normal mode, so the export warns. A blur or Feather
+/// listed before the shadow makes a picture of the group first, which blends with nothing. A group over other
+/// art loses the blend with that art too.
+#[test]
+fn a_blend_mode_in_a_group_with_a_shadow_or_glow_is_reported() {
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let glow = effect("stylize.outerGlow", serde_json::json!({"blur": 3, "opacity": 100, "color": "#000000", "mode": "normal"}));
+    let blur = effect("blur.gaussian", serde_json::json!({"radius": 1}));
+    let feather = effect("stylize.feather", serde_json::json!({"radius": 1}));
+    let no_blur = effect("blur.gaussian", serde_json::json!({"radius": 0}));
+    // The effects of the group, what its cyan object is, and whether that blends with the shadow or glow.
+    let cases = [
+        (vec![drop_shadow()], "Multiply", true),
+        (vec![drop_shadow()], "Multiply fill", true),
+        (vec![drop_shadow()], "hidden Multiply", false),
+        (vec![drop_shadow()], "Normal", false),
+        (vec![glow.clone()], "Multiply", true),
+        (vec![glow], "Normal", false),
+        (vec![blur.clone()], "Multiply", false),
+        (vec![clear_shadow()], "Multiply", false),
+        (vec![Effect { visible: false, ..drop_shadow() }], "Multiply", false),
+        (vec![blur.clone(), drop_shadow()], "Multiply", false),
+        (vec![feather, drop_shadow()], "Multiply", false),
+        (vec![no_blur, drop_shadow()], "Multiply", true),
+        (vec![drop_shadow(), blur], "Multiply", true),
+    ];
+    for (effects, member, on_shadow) in cases {
+        for kind in ["isolated", "isolated knockout", "alone in an isolated group", "over other art"] {
+            let case = format!("{kind}, {member}, {:?}", effects.iter().map(|e| (&e.id, &e.params, e.visible)).collect::<Vec<_>>());
+            let d = group_with_effects(kind, member, &effects);
+            let (warnings, svg) = all_lost_blends(&d, &ExportOptions::default());
+            let filtered = effects.iter().any(|e| e.visible);
+            let mut want = vec![];
+            if kind == "over other art" && filtered && member.starts_with("Multiply") {
+                want.push(LOST_BELOW_OBJECT);
+            }
+            if on_shadow {
+                want.push(LOST_ON_SHADOW);
+            }
+            assert_eq!(warnings, want, "{case}: {svg}");
+            if kind != "over other art" {
+                // Cyan multiplied by the black shadow or glow is black.
+                let (canvas, file) = (render_artboard(&d).over_white(22, 22), resvg_render(&svg, 40, 40).over_white(22, 22));
+                assert_eq!(!within(canvas, file, 60), on_shadow, "{case}: canvas {canvas:?}, file {file:?}\n{svg}");
+            }
+        }
+    }
+}
+
+/// The fill of an object with a blur of its own blends inside the picture that the blur makes, and a fully
+/// transparent object shows nothing. Neither blends with the shadow of the group. The blend mode of the object
+/// itself applies to the picture.
+#[test]
+fn a_blend_mode_that_stays_in_a_member_is_not_reported_for_the_shadow_of_its_group() {
+    let blur = Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1}), visible: true };
+    for (member, blurred, opacity, on_shadow) in
+        [("Multiply fill", false, 1.0, true), ("Multiply fill", true, 1.0, false), ("Multiply", true, 1.0, true), ("Multiply", false, 0.0, false)]
+    {
+        let mut d = group_with_effects("isolated", member, &[drop_shadow()]);
+        let cyan = d.layers[0].children().unwrap().last().unwrap().children().unwrap().last().unwrap().id;
+        let cyan = d.node_mut(cyan).unwrap();
+        cyan.opacity = opacity;
+        if blurred {
+            cyan.appearance.effects.push(blur.clone());
+        }
+        let (warnings, svg) = all_lost_blends(&d, &ExportOptions::default());
+        let case = format!("{member}, blurred: {blurred}, opacity {opacity}");
+        assert_eq!(warnings.iter().filter(|w| *w == LOST_ON_SHADOW).count(), usize::from(on_shadow), "{case}: {warnings:?}\n{svg}");
+        let (canvas, file) = (render_artboard(&d).over_white(22, 22), resvg_render(&svg, 40, 40).over_white(22, 22));
+        assert_eq!(!within(canvas, file, 60), on_shadow, "{case}: canvas {canvas:?}, file {file:?}\n{svg}");
+    }
+}
+
+#[test]
+fn an_empty_path_does_not_blend_with_its_shadow_or_its_groups_shadow() {
+    let mut object_doc = Document::new(40.0, 40.0);
+    let mut object = rect(&mut object_doc, Rect::new(5.0, 5.0, 25.0, 25.0), [0, 255, 255]);
+    let object_id = object.id;
+    multiply_fills(&mut object);
+    object.appearance.effects.push(drop_shadow());
+    add(&mut object_doc, object);
+
+    let group_doc = group_with_effects("isolated", "Multiply fill", &[drop_shadow()]);
+    let group = group_doc.layers[0].children().unwrap().last().unwrap();
+    let member_id = group.children().unwrap().last().unwrap().id;
+    let opts = ExportOptions::default();
+    for (case, mut doc, id) in [("object", object_doc, object_id), ("group member", group_doc, member_id)] {
+        let NodeKind::Path { path, .. } = &mut doc.node_mut(id).unwrap().kind else { panic!("expected a path") };
+        let shape = std::mem::take(path);
+        let (warnings, svg) = all_lost_blends(&doc, &opts);
+        assert_eq!(warnings.iter().filter(|w| *w == LOST_ON_SHADOW).count(), 0, "empty {case}: {warnings:?}\n{svg}");
+
+        let NodeKind::Path { path, .. } = &mut doc.node_mut(id).unwrap().kind else { panic!("expected a path") };
+        *path = shape;
+        let (warnings, svg) = all_lost_blends(&doc, &opts);
+        assert_eq!(warnings.iter().filter(|w| *w == LOST_ON_SHADOW).count(), 1, "restored {case}: {warnings:?}\n{svg}");
+    }
+}
+
+/// A Multiply member blends with its group's shadow only when the member shows art.
+#[test]
+fn transparent_paint_does_not_blend_with_its_groups_shadow() {
+    let opts = ExportOptions::default();
+    for nested in [false, true] {
+        let mut d = group_with_effects("isolated", "Multiply", &[drop_shadow()]);
+        let group = d.layers[0].children().unwrap().last().unwrap();
+        let group_id = group.id;
+        let mut cyan = Node::clone(group.children().unwrap().last().unwrap());
+        let cyan_id = cyan.id;
+        if nested {
+            cyan.blend = BlendMode::Normal;
+            let mut member = Node::group(d.alloc_id(), vec![cyan.into()]);
+            member.blend = BlendMode::Multiply;
+            *d.node_mut(group_id).unwrap().children_mut().unwrap().last_mut().unwrap() = member.into();
+        }
+        for (opacity, expected) in [(0.0, 0), (1.0, 1)] {
+            d.node_mut(cyan_id).unwrap().appearance.fill_mut().unwrap().opacity = opacity;
+            let (warnings, svg) = all_lost_blends(&d, &opts);
+            let shadow_warnings = warnings.iter().filter(|w| *w == LOST_ON_SHADOW).count();
+            assert_eq!(shadow_warnings, expected, "nested {nested}, opacity {opacity}: {warnings:?}\n{svg}");
+        }
+    }
+}
+
+/// A Multiply member, or a Multiply fill of one, blends with the shadow of the group only when its paint shows on
+/// the canvas, and such a fill also with a shadow of the member itself. A gradient that is clear at every stop shows
+/// nothing, as the fill of a path, of characters or of a type frame, and neither does a brushed stroke at 0% opacity. A
+/// brush draws its own art on a stroke with a clear gradient, an emoji has colors of its own, and a filter with a flood
+/// paints over clear art.
+#[test]
+fn a_member_with_clear_paint_does_not_blend_with_its_groups_shadow() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+
+    let gradient = |opacity: f32| {
+        let stops = [0.0, 1.0].map(|at| GradientStop { opacity, ..GradientStop::new(at, Color::rgb8(0, 255, 255)) });
+        Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()))))
+    };
+    let filled = |paint: Paint| Appearance::basic(paint, Paint::None, 0.0);
+    let with_filtered_fill = |paint: Paint, opacity: f32, effects: Vec<Effect>| {
+        let mut look = filled(Paint::solid(Color::rgb8(0, 255, 255)));
+        look.items.push(AppearanceItem::Fill(FillLayer { blend: BlendMode::Multiply, opacity, effects, ..FillLayer::new(paint) }));
+        look
+    };
+    let with_multiply_fill = |paint: Paint| with_filtered_fill(paint, 1.0, vec![]);
+    let brushed = |paint: Paint, opacity: f32| {
+        let mut look = Appearance::basic(Paint::None, paint, 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.opacity) = (Some("Dots".into()), opacity);
+        look
+    };
+    let typed = |fill: Paint| {
+        let style = CharStyle { size: 20.0, fill, ..CharStyle::default() };
+        NodeKind::Text(Box::new(TextObject::point(Point::new(5.0, 25.0), "HH", style)))
+    };
+    vectorcraft_text::FontDb::global().add_font(colour_bitmap_font(false).unwrap());
+    let emoji = || {
+        let style = CharStyle { font_family: colour_bitmap_family(false).into(), size: 20.0, fill: gradient(0.0), ..CharStyle::default() };
+        NodeKind::Text(Box::new(TextObject::point(Point::new(5.0, 25.0), &COLOUR_CHAR.to_string(), style)))
+    };
+    // Area type whose frame has a clear gradient, with `effects` on the frame's fill.
+    let framed = |text: &str, effects: Vec<Effect>| {
+        let mut t = TextObject::point(Point::ZERO, text, CharStyle { size: 8.0, fill: gradient(0.0), ..CharStyle::default() });
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(5.0, 5.0, 25.0, 25.0)) };
+        let mut frame = filled(gradient(0.0));
+        *frame.items[0].effects_mut() = effects;
+        t.type_path_paint = Some(Box::new(frame));
+        NodeKind::Text(Box::new(t))
+    };
+    let filter = |xml: &str| vec![Effect { id: "svg.filter".into(), params: serde_json::json!({ "xml": xml }), visible: true }];
+    let flood = || filter(r##"<filter id="Flood"><feFlood flood-color="#ff0000"/></filter>"##);
+    let blur = || filter(r#"<filter id="Soft"><feGaussianBlur stdDeviation="1"/></filter>"#);
+    let (black, plain) = (Paint::solid(Color::BLACK), Appearance::default());
+    // The member's kind when it is no path, its fills and strokes, its own blend mode, and whether it blends with the shadow.
+    let cases = [
+        ("a gradient", None, filled(gradient(1.0)), BlendMode::Multiply, true),
+        ("a clear gradient", None, filled(gradient(0.0)), BlendMode::Multiply, false),
+        ("a fill with a gradient", None, with_multiply_fill(gradient(1.0)), BlendMode::Normal, true),
+        ("a fill with a clear gradient", None, with_multiply_fill(gradient(0.0)), BlendMode::Normal, false),
+        ("a clear fill that a filter paints", None, with_filtered_fill(gradient(0.0), 1.0, flood()), BlendMode::Normal, true),
+        ("a clear fill with a filter that blurs", None, with_filtered_fill(gradient(0.0), 1.0, blur()), BlendMode::Normal, false),
+        ("a fill at 0% that a filter paints", None, with_filtered_fill(gradient(1.0), 0.0, flood()), BlendMode::Normal, true),
+        ("a fill at 0% with a filter that blurs", None, with_filtered_fill(gradient(1.0), 0.0, blur()), BlendMode::Normal, false),
+        ("type with a gradient", Some(typed(gradient(1.0))), plain.clone(), BlendMode::Multiply, true),
+        ("type with a clear gradient", Some(typed(gradient(0.0))), plain.clone(), BlendMode::Multiply, false),
+        ("an emoji with a clear gradient", Some(emoji()), plain.clone(), BlendMode::Multiply, true),
+        ("a type frame with a clear gradient", Some(framed("HH", vec![])), plain.clone(), BlendMode::Multiply, false),
+        ("a type frame that a filter paints", Some(framed("HH", flood())), plain.clone(), BlendMode::Multiply, true),
+        ("an empty type frame with a clear gradient", Some(framed("", vec![])), plain.clone(), BlendMode::Multiply, false),
+        ("an empty type frame that a filter paints", Some(framed("", flood())), plain, BlendMode::Multiply, true),
+        ("a brushed stroke", None, brushed(black.clone(), 1.0), BlendMode::Multiply, true),
+        ("a brushed stroke at 0%", None, brushed(black, 0.0), BlendMode::Multiply, false),
+        ("a brushed stroke with a clear gradient", None, brushed(gradient(0.0), 1.0), BlendMode::Multiply, true),
+    ];
+    for (case, kind, look, blend, on_shadow) in cases {
+        // The fills of the member blend with a shadow of the member itself as well.
+        for own in [false, true].into_iter().filter(|own| !own || blend == BlendMode::Normal) {
+            let shadow = [drop_shadow()];
+            let (of_group, of_member): (&[Effect], &[Effect]) = if own { (&[], &shadow) } else { (&shadow, &[]) };
+            let mut d = group_with_effects("isolated", "Normal", of_group);
+            let art = rect(&mut d, Rect::new(0.0, 0.0, 4.0, 4.0), [0, 255, 255]);
+            store(&mut d, &[Brush { name: "Dots".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            let cyan = d.layers[0].children().unwrap().last().unwrap().children().unwrap().last().unwrap().id;
+            let cyan = d.node_mut(cyan).unwrap();
+            if let Some(kind) = &kind {
+                cyan.kind = kind.clone();
+            }
+            cyan.appearance = look.clone().into();
+            cyan.appearance.effects.extend_from_slice(of_member);
+            cyan.blend = blend;
+            let (warnings, svg) = all_lost_blends(&d, &ExportOptions::default());
+            let what = format!("{case}, a shadow of its own: {own}");
+            assert_eq!(warnings.iter().filter(|w| *w == LOST_ON_SHADOW).count(), usize::from(on_shadow), "{what}: {warnings:?}\n{svg}");
+            if !on_shadow {
+                let (canvas, file) = (render_artboard(&d).over_white(22, 22), resvg_render(&svg, 40, 40).over_white(22, 22));
+                assert!(within(canvas, file, 60), "{what}: canvas {canvas:?}, file {file:?}\n{svg}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_empty_clipping_region_hides_blending_with_the_groups_shadow() {
+    use craft_geom::{BezPath, PathData};
+
+    let opts = ExportOptions::default();
+    let mut line = BezPath::new();
+    line.move_to((5.0, 5.0));
+    line.line_to((25.0, 5.0));
+    let area = shapes::rectangle(Rect::new(5.0, 5.0, 25.0, 25.0));
+    for (path, expected) in [(PathData::from_bezpath(&line), 0), (area, 1)] {
+        let mut d = group_with_effects("isolated", "Multiply", &[drop_shadow()]);
+        let group = d.layers[0].children().unwrap().last().unwrap();
+        let group_id = group.id;
+        let cyan = group.children().unwrap().last().unwrap().clone();
+        let clip = Node::path(d.alloc_id(), path, Appearance::basic(Paint::None, Paint::None, 0.0));
+        let mut clipped = Node::group(d.alloc_id(), vec![clip.into(), cyan]);
+        clipped.set_clips(true);
+        *d.node_mut(group_id).unwrap().children_mut().unwrap().last_mut().unwrap() = clipped.into();
+
+        let (warnings, svg) = all_lost_blends(&d, &opts);
+        assert_eq!(warnings.iter().filter(|w| *w == LOST_ON_SHADOW).count(), expected, "{warnings:?}\n{svg}");
+    }
+}
+
+#[test]
+fn blur_without_paint_does_not_blend_with_its_groups_shadow() {
+    let opts = ExportOptions::default();
+    for radius in [0, 2] {
+        let mut d = group_with_effects("isolated", "Multiply", &[drop_shadow()]);
+        let group = d.layers[0].children().unwrap().last().unwrap();
+        let cyan_id = group.children().unwrap().last().unwrap().id;
+        let cyan = d.node_mut(cyan_id).unwrap();
+        cyan.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: serde_json::json!({ "radius": radius }), visible: true });
+        let fill = std::mem::replace(&mut cyan.appearance.fill_mut().unwrap().paint, Paint::None);
+
+        let (warnings, svg) = all_lost_blends(&d, &opts);
+        assert_eq!(warnings.iter().filter(|w| *w == LOST_ON_SHADOW).count(), 0, "unpainted, radius {radius}: {warnings:?}\n{svg}");
+
+        d.node_mut(cyan_id).unwrap().appearance.fill_mut().unwrap().paint = fill;
+        let (warnings, svg) = all_lost_blends(&d, &opts);
+        assert_eq!(warnings.iter().filter(|w| *w == LOST_ON_SHADOW).count(), 1, "painted, radius {radius}: {warnings:?}\n{svg}");
+    }
+}
+
+/// The loss is reported once for two such groups and for a symbol that holds one. It is not reported for a
+/// hidden group that the options keep in the file, or for SVG Tiny, which has no blend modes at all.
+#[test]
+fn a_blend_mode_lost_on_a_shadow_is_reported_once_for_art_that_shows() {
+    use vectorcraft_svg::Profile;
+
+    let defaults = ExportOptions::default;
+    let cases = [
+        ("one group", defaults(), true),
+        ("two groups", defaults(), true),
+        ("a symbol", defaults(), true),
+        ("a hidden group", ExportOptions { hidden_layers: true, ..defaults() }, false),
+        ("SVG Tiny", ExportOptions { profile: Profile::Tiny12, ..defaults() }, false),
+    ];
+    for (case, opts, reported) in cases {
+        let mut d = group_with_effects("isolated", "Multiply", &[drop_shadow()]);
+        let mut group = Node::clone(d.layers[0].children().unwrap().last().unwrap());
+        match case {
+            "two groups" => {
+                let mut cyan = rect(&mut d, Rect::new(5.0, 5.0, 25.0, 25.0), [0, 255, 255]);
+                cyan.blend = BlendMode::Multiply;
+                let mut second = Node::group(d.alloc_id(), vec![cyan.into()]);
+                second.isolate = true;
+                second.appearance.effects.push(drop_shadow());
+                add(&mut d, second);
+            }
+            "a symbol" => {
+                let shown = group.id;
+                group.id = d.alloc_id();
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: group.into() });
+                let kind = NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY };
+                *d.node_mut(shown).unwrap() = Node::new(shown, kind);
+            }
+            "a hidden group" => d.node_mut(group.id).unwrap().visible = false,
+            _ => {}
+        }
+        let (warnings, svg) = all_lost_blends(&d, &opts);
+        let want: &[&str] = if reported { &[LOST_ON_SHADOW] } else { &[] };
+        assert_eq!(warnings, want, "{case}: {svg}");
+        assert_eq!(svg.contains("<use "), case == "a symbol", "{case}: {svg}");
     }
 }
 
@@ -2692,6 +3072,79 @@ fn drop_shadow() -> vectorcraft_doc::Effect {
         id: "stylize.dropShadow".into(),
         params: serde_json::json!({"x": 15, "y": 15, "blur": 0, "opacity": 100}),
         visible: true,
+    }
+}
+
+/// [`drop_shadow`] at 0% opacity, which draws nothing.
+fn clear_shadow() -> Effect {
+    Effect { params: serde_json::json!({"x": 15, "y": 15, "blur": 0, "opacity": 0}), ..drop_shadow() }
+}
+
+/// The shadow distances and stroke widths of a placed document in a symbol are those of the same document
+/// placed on the page at the size that the instances around it give it.
+#[test]
+fn a_placed_document_in_a_symbol_keeps_the_size_of_its_shadow_and_stroke() {
+    use craft_geom::Affine;
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument, Symbol, placed_document};
+
+    fn numbers(svg: &str, before: &str) -> Vec<f64> {
+        svg.split(before).skip(1).map(|rest| rest.split_once('"').unwrap().0.parse().unwrap()).collect()
+    }
+    let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+    for scale in [1.0, 0.5] {
+        let mut written = vec![];
+        for symbols in 0..3 {
+            let mut d = Document::new(100.0, 100.0);
+            let mut art = rect(&mut d, Rect::new(5.0, 5.0, 15.0, 15.0), YELLOW);
+            art.appearance = Appearance::basic(Paint::solid(Color::rgb8(255, 255, 0)), Paint::solid(Color::BLACK), 4.0).into();
+            art.appearance.effects.push(drop_shadow());
+            // A symbol holds its art in a small square, which its instances enlarge.
+            let small = if symbols == 0 { scale } else { 0.1 };
+            let placed = PlacedDocument {
+                link: LinkInfo::new("/art/shadow.vectorcraft"),
+                key: format!("svg-placed-shadow {symbols} {scale}"),
+                bounding: false,
+                page_box: Default::default(),
+                width: 40.0,
+                height: 40.0,
+                xf: Affine::scale(small),
+                placement: Default::default(),
+            };
+            let blob = ImageBlob::new("application/json", placed.key.as_bytes().to_vec());
+            placed_document::prime(&placed, blob.bytes.clone(), (Document::new(40.0, 40.0), art, page));
+            d.images.insert(placed.key.clone(), blob);
+            let mut shown = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+            for level in 0..symbols {
+                let symbol = format!("Badge {level}");
+                d.symbols.push(Symbol { dynamic: false, name: symbol.clone(), art: shown.into() });
+                let xf = Affine::scale(if level + 1 == symbols { scale / small / 0.5_f64.powi(level) } else { 0.5 });
+                shown = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol, xf });
+            }
+            add(&mut d, shown);
+            let svg = export(&d, &ExportOptions::default());
+            written.push((numbers(&svg, "<feOffset dx=\""), numbers(&svg, " stroke-width=\"")));
+        }
+        let want = (vec![15.0 * scale], vec![4.0 * scale]);
+        assert_eq!(written, [want.clone(), want.clone(), want], "at {scale}, on the page, in a symbol and in two");
+    }
+}
+
+/// Art in twelve symbols inside one another is in the file, and looks the same when it is opened again.
+#[test]
+fn art_in_twelve_nested_symbols_opens_as_on_the_canvas() {
+    let mut d = Document::new(40.0, 40.0);
+    let mut art = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), [18, 171, 52]);
+    for level in 0..12 {
+        let symbol = format!("Level {level}");
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: symbol.clone(), art: art.into() });
+        art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::translate((1.0, 1.0)) });
+    }
+    add(&mut d, art);
+    let svg = export(&d, &ExportOptions::default());
+    let (back, _) = vectorcraft_svg::import_with_report(&svg).unwrap();
+    let (canvas, opened) = (render_artboard(&d), render_artboard(&back));
+    for (at, want) in [(17, [18, 171, 52]), (5, [255; 3])] {
+        assert_eq!((canvas.over_white(at, at), opened.over_white(at, at)), (want, want), "at {at}: {svg}");
     }
 }
 
@@ -3234,7 +3687,6 @@ fn nested_knockout_groups_define_each_mask_once() {
     }
     use Case::*;
     for case in [Plain, Translucent, KnockoutShape, Masked, MaskedKnockoutShape, InMaskArt, InClipGroup, InSymbol, InPinnedSymbol] {
-        // Symbols nest at most eight deep.
         for levels in [1, 2, 3, 6] {
             let element = |d: &mut Document, mut group: Node, level: usize| match case {
                 Plain => group,
@@ -3515,8 +3967,8 @@ fn members_of_a_knockout_clip_group_knock_out_the_fill_of_the_clipping_path() {
         ("nested", [115, 100, 125], [200, 0, 0], 1),
         // The whole group at half opacity.
         ("faded", [191, 191, 241], [228, 128, 128], 1),
-        // Multiply with the white page, in an isolated group instead of a mask.
-        ("blending", [0, 0, 200], [200, 0, 0], 0),
+        // Multiply with the white page.
+        ("blending", [0, 0, 200], [200, 0, 0], 1),
     ] {
         let mut d = Document::new(40.0, 40.0);
         let mut blue = blue_member(&mut d, if case == "blending" { 1.0 } else { 0.5 });

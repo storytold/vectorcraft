@@ -110,6 +110,14 @@ fn parse(svg: &str) -> Result<roxmltree::Document<'_>, SvgError> {
         .map_err(|e| SvgError::Parse(e.to_string()))
 }
 
+/// Whether import refuses `svg`, an exported file, because it is past a limit ([`linked_uses::fits`]): its
+/// elements nest too deep, they are too many with references followed, or reading and converting its
+/// patterns, masks, clip paths, filters and markers at each use takes too much. The limits are those of
+/// opening `svg` by itself ([`chunks::reading`]).
+pub(crate) fn refused(svg: &str) -> bool {
+    chunks::reading(svg, || !linked_uses::fits(svg))
+}
+
 /// The texts [`Source::read`] makes of an SVG: with only colors usvg reads, then with its custom
 /// properties worked out.
 #[derive(Default)]
@@ -408,7 +416,7 @@ fn import_after(
     let spent = spent.add(budget::moves_left_out(moves, read));
     let reuse = reuse.map_err(|_| SvgError::EndlessLinks)?;
     let once = circles::Usage::ONCE;
-    let spent = spent.add(reuse.cost(spent.elements, once)).conversions_within(vectorcraft_render::installed_memory())?;
+    let spent = reuse.within_limits(spent)?;
     let files = found.files;
     files.note_outside(read.input_text(), None, reuse.outside);
     files.note_stretching(read);
