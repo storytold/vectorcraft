@@ -337,10 +337,12 @@ fn has_own_size(root: XNode) -> bool {
     root.has_attribute("viewBox") || is_length("width") && is_length("height")
 }
 
-/// What the unnamed groups around a layer add to it.
+/// What the unnamed groups and the `<a>` around a layer add to it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Around {
     Nothing,
+    /// Only the link of an `<a>`.
+    Link,
     Mask,
     Filter,
 }
@@ -376,18 +378,20 @@ fn top_layers<'a, 'input>(
     // The layers with a look that loose art must stay out of.
     let mut composited = HashSet::new();
     let is_read = |n: &XNode| is_drawn(*n) && !left_out.unread.contains(&n.id());
-    for g in xml.descendants().filter(|n| is_read(n) && matches!(n.tag_name().name(), "g" | "switch")) {
+    for g in xml.descendants().filter(|n| is_read(n) && matches!(n.tag_name().name(), "a" | "g" | "switch")) {
         let Some(around) = g.parent_element().and_then(|p| open.get(&p.id())).map(|p| p.around) else { continue };
         let (masked, filtered) = (has(g, "mask", "none"), has(g, "filter", "none"));
         let (fades, blends) = (has(g, "opacity", "1"), has(g, "mix-blend-mode", "normal"));
+        // Is there no look around it?
+        let no_look = matches!(around, Around::Nothing | Around::Link);
         // A look that import can't put together with that of the groups around it.
-        if blends && around != Around::Nothing || fades && around == Around::Filter {
+        if blends && !no_look || fades && around == Around::Filter {
             continue;
         }
         let is_marked = marked_layer(g);
         if is_marked || g.attribute("id").is_some_and(|id| !id.is_empty()) {
             let plain = !masked && !fades && !blends;
-            let reads = if is_marked { !masked || around == Around::Nothing } else { plain && around == Around::Nothing };
+            let reads = if is_marked { !masked || no_look } else { plain && around == Around::Nothing };
             if reads && !filtered && g.tag_name().name() == "g" && g.range().start > root.range().start {
                 layers.push((g, around));
                 if !plain || around != Around::Nothing {
@@ -407,10 +411,12 @@ fn top_layers<'a, 'input>(
                 && (is_holder(*n) || n.attribute("visibility") != Some("hidden"))
         });
         let holds_one = members.nth(1).is_none();
+        let has_look = masked || filtered || fades || blends;
         let inside = match (masked, filtered) {
             _ if has(g, "clip-path", "none") => None,
-            (false, false) => (!fades && !blends && (holds_one || around == Around::Nothing)).then_some(around),
-            (true, false) => (holds_one && !fades && around == Around::Nothing).then_some(Around::Mask),
+            _ if g.tag_name().name() == "a" => (holds_one && !has_look && around == Around::Nothing).then_some(Around::Link),
+            (false, false) => (!has_look && (holds_one || around == Around::Nothing)).then_some(around),
+            (true, false) => (holds_one && !fades && no_look).then_some(Around::Mask),
             (false, true) => holds_one.then_some(Around::Filter),
             (true, true) => None,
         };
@@ -435,7 +441,7 @@ fn stays(g: XNode, css: &css::Styles, edits: &Edits, found: &Found) -> bool {
 }
 
 /// Layer `g`, then the groups in `open` around it that import reads it from: those that hold nothing
-/// else, when they add a mask or a filter to it.
+/// else, when they add a link, a mask or a filter to it.
 fn read_from<'a, 'input>(g: XNode<'a, 'input>, around: Around, open: &Opened) -> impl Iterator<Item = XNode<'a, 'input>> {
     let holds_one = |n: &XNode| open.get(&n.id()).is_some_and(|o| o.holds_one);
     std::iter::successors(Some(g), move |n| n.parent_element().filter(|p| around != Around::Nothing && holds_one(p)))

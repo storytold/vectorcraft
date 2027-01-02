@@ -284,7 +284,7 @@ impl Writer<'_> {
     /// differ from it (spaces, punctuation, duplicates, the unique prefix).
     /// The id of `n`'s element (with its name when the id isn't it), then the object's own data
     /// as `data-*` attributes. Sublayers, and layers without an id or with opacity, a blend mode, a
-    /// mask or raster effects, also have their import marker ([`crate::import::SUBLAYER`]), and those in
+    /// mask, raster effects or a link, also have their import marker ([`crate::import::SUBLAYER`]), and those in
     /// [`Writer::guide_marks`] their number. An object written as
     /// several elements, such as the pieces of a bent image, has its id on the first; another one
     /// that has the name itself gets an id of its own from it, and the rest have none. An element

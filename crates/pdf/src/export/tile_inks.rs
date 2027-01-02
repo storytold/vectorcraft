@@ -198,7 +198,7 @@ fn overlap(painted: &[Painted], touching: f64) -> TileInks {
 
 /// A fill, a stroke or an object of brush art or pattern tiles that are drawn in one overprinting
 /// form.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Piece {
     /// The box of the object.
     area: Rect,
@@ -208,19 +208,24 @@ struct Piece {
     inks: InkSet,
 }
 
+/// The spot inks of all `pieces`.
+fn inks_of(pieces: &[Piece]) -> InkSet {
+    pieces.iter().fold(InkSet::default(), |inks, p| inks | p.inks.clone())
+}
+
 /// The spot inks of the pieces that a gradient of `pieces`, in paint order, reaches over. `None` when no
 /// gradient reaches over an earlier piece.
 fn gradient_covers(pieces: &[Piece]) -> Option<InkSet> {
-    let all = pieces.iter().fold(0, |inks, p| inks | p.inks);
-    let mut covered = None;
+    let all = inks_of(pieces);
+    let mut covered: Option<InkSet> = None;
     for (i, above) in pieces.iter().enumerate().filter(|(_, above)| above.gradient) {
         for below in pieces.iter().take(i) {
-            if covered.is_some_and(|inks: InkSet| below.inks & !inks == 0) {
+            if covered.as_ref().is_some_and(|inks| inks.has_all(&below.inks)) {
                 continue;
             }
             let shared = above.area.intersect(below.area);
             if shared.width() > TOUCHING && shared.height() > TOUCHING {
-                let inks = covered.unwrap_or(0) | below.inks;
+                let inks = covered.take().unwrap_or_default() | below.inks.clone();
                 if inks == all {
                     return Some(inks);
                 }
@@ -242,7 +247,7 @@ impl Exporter<'_> {
         let (mut found, mut drawn) = (Found::default(), vec![]);
         let compared = pieces.iter().all(|n| self.find_pieces(n, (&mut found, &mut drawn), 0, true).is_some());
         let inks = if compared { gradient_covers(&drawn)? } else { found.spots.art(self, pieces) };
-        Some(found.spots.named(inks))
+        Some(found.spots.named(&inks))
     }
 
     /// [`Self::gradient_covers_pieces`] for the tiles of `def`, over the instances that reach into
@@ -252,7 +257,7 @@ impl Exporter<'_> {
         let (mut found, mut drawn) = (Found::default(), vec![]);
         if !def.art.iter().all(|n| self.find_pieces(n, (&mut found, &mut drawn), 0, true).is_some()) {
             let inks = found.spots.art(self, def.art.iter().map(|n| &**n));
-            return Some(found.spots.named(inks));
+            return Some(found.spots.named(&inks));
         }
         if !drawn.iter().any(|p| p.gradient) {
             return None;
@@ -261,14 +266,14 @@ impl Exporter<'_> {
         let cell = compared_region(def, reach);
         let offsets = def.offsets_covering(cell);
         if offsets.is_empty() || offsets.len().saturating_mul(drawn.len()) > MAX_PIECES {
-            return Some(found.spots.named(drawn.iter().fold(0, |inks, p| inks | p.inks)));
+            return Some(found.spots.named(&inks_of(&drawn)));
         }
         let mut placed = vec![];
         for o in offsets {
             let shift = def.instance_xf(o).translation();
-            placed.extend(drawn.iter().map(|p| Piece { area: (p.area + shift).intersect(cell), ..*p }));
+            placed.extend(drawn.iter().map(|p| Piece { area: (p.area + shift).intersect(cell), ..p.clone() }));
         }
-        gradient_covers(&placed).map(|inks| found.spots.named(inks))
+        gradient_covers(&placed).map(|inks| found.spots.named(&inks))
     }
 
     /// Adds what `n` paints to `drawn`, in paint order. `None` when the art can't be compared by the boxes
@@ -294,13 +299,13 @@ impl Exporter<'_> {
                     let brushed = matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some());
                     let solid = matches!(i.paint(), Paint::Solid { .. }) && !brushed;
                     let gradient = !solid && !self.item_overprints(n, i);
-                    let inks = if prints { found.spots.item(self, i) } else { 0 };
+                    let inks = if prints { found.spots.item(self, i) } else { InkSet::default() };
                     drawn.push(Piece { area, gradient, inks });
                 }
             }
             NodeKind::Mesh(_) | NodeKind::Image(_) if !painted => {
                 let Some(area) = self.painted_box(n) else { return Some(()) };
-                let inks = if prints { found.spots.art(self, [n]) } else { 0 };
+                let inks = if prints { found.spots.art(self, [n]) } else { InkSet::default() };
                 drawn.push(Piece { area, gradient: matches!(n.kind, NodeKind::Mesh(_)), inks });
             }
             NodeKind::Group { .. } | NodeKind::Layer { .. } if !painted => {
@@ -319,7 +324,7 @@ impl Exporter<'_> {
                     return None;
                 }
                 let Some(area) = self.painted_box(n).filter(|_| !inside.is_empty()) else { return Some(()) };
-                drawn.push(Piece { area, gradient, inks: inside.iter().fold(0, |inks, p| inks | p.inks) });
+                drawn.push(Piece { area, gradient, inks: inks_of(&inside) });
             }
             NodeKind::SymbolInstance { symbol, xf } => {
                 let art = self.instance(n, symbol, *xf, found)?;
@@ -695,7 +700,7 @@ mod tests {
     use std::sync::Arc;
 
     use craft_geom::shapes;
-    use vectorcraft_color::{Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop};
+    use vectorcraft_color::{Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Swatch};
     use vectorcraft_doc::{Appearance, Document, NodeId, StrokeGradientMode};
 
     use super::*;
@@ -764,6 +769,25 @@ mod tests {
     /// A rectangle from `x0` to `x1`, 10 high.
     fn bar(x0: f64, x1: f64, paint: Paint) -> Node {
         Node::path(NodeId(0), shapes::rectangle(Rect::new(x0, 0.0, x1, 10.0)), Appearance::basic(paint, Paint::None, 0.0))
+    }
+
+    /// A gradient covers the spot inks of the bars below it, among the inks of 130 bars side by side.
+    #[test]
+    fn a_gradient_names_only_the_inks_it_covers_past_128_spot_inks() {
+        let names: Vec<String> = (0..130).map(|i| format!("Ink {i:03}")).collect();
+        let mut d = Document::new(1300.0, 10.0);
+        d.swatches.extend(names.iter().map(|name| Swatch { name: name.clone(), paint: cyan(), global: true, spot: true }));
+        let ink = |name: &String| Paint::Solid { color: Color::cmyk(1.0, 0.0, 0.0, 0.0), swatch: Some(name.clone()), tint: 1.0 };
+        let stops = vec![GradientStop::new(0.0, Color::cmyk(0.0, 1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 0.25, 0.0, 0.0))];
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let settings = crate::PdfSettings::default();
+        for (bars, (x0, x1)) in [(0..1, (0.0, 10.0)), (126..128, (1260.0, 1280.0)), (128..129, (1280.0, 1290.0)), (127..130, (1270.0, 1300.0))] {
+            let lefts = (0..).map(|i| 10.0 * f64::from(i));
+            let mut pieces: Vec<Node> = names.iter().zip(lefts).map(|(name, x)| bar(x, x + 10.0, ink(name))).collect();
+            pieces.push(bar(x0, x1, gradient.clone()));
+            let covered = Exporter::new(&d, &settings).gradient_covers_pieces(&pieces).unwrap();
+            assert_eq!(*covered, names[bars.clone()], "bars {bars:?}");
+        }
     }
 
     /// A document with the pattern "Tile", 10 × 10, of `art`.

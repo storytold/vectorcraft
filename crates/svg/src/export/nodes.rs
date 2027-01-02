@@ -4170,7 +4170,8 @@ impl Writer<'_> {
                 .mask_edit
                 .is_some_and(|edit| n.id == edit.layer || (self.knockout && self.doc.ancestry(n.id).is_some_and(|ids| ids.contains(&edit.layer))));
         let wrapped_layer = self.wrapped_layer;
-        if n.is_layer() && (n.extras().mask.as_deref().is_some_and(|m| !m.disabled) || has_raster(&n.appearance.effects)) {
+        let has_mask = n.extras().mask.as_deref().is_some_and(|m| !m.disabled);
+        if n.is_layer() && (self.links.open.is_some() || has_mask || has_raster(&n.appearance.effects)) {
             self.wrapped_layer = Some(n.id);
         }
         self.write_node_body(n);

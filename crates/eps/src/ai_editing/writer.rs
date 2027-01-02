@@ -135,6 +135,7 @@ pub(super) const STROKES: &str = "strokes a plain line can't draw (inside or out
 pub(super) const MASKED_SUBLAYERS: &str = "sublayers of layers with opacity masks are written as groups, without the color and the Template, Preview, Print and Dim Images settings that only layers have, in the editing data for other apps";
 pub(super) const DEEP_MASKS: &str =
     "opacity masks more than 8 deep in opacity masks, symbols, live objects and pattern tiles are left out of the editing data for other apps";
+pub(super) const DEEP_ART: &str = "the art of symbols and live objects more than 8 deep in opacity masks, symbols, live objects, brush art and pattern tiles is left out of the editing data for other apps";
 pub(super) const EFFECTS: &str = "live effects other than geometry effects are left out of the editing data for other apps";
 pub(super) const EFFECT_LOOKS: &str = "some shadows, glows, feathers and blurs show in other apps only once their object is edited: those of images, symbol instances, meshes, blends and envelopes, of the members of a group with effects or a style, of brushed strokes, strokes of varying width and dashes aligned to corners, of objects with patterns, several gradients, effects on a fill or stroke, other live effects beside them or two shadows, glows or blurs, and those past the first 33,554,432 pixels of them. Looks that need opacity masks nested too deep keep only their vector art. Feather looks that keep a gradient may show sharp color edges";
 pub(super) const CMYK_EFFECT_LOOKS: &str = "some effect looks in this CMYK document use RGB pixels and lose their original inks";
@@ -577,7 +578,7 @@ pub(super) struct Writer<'a> {
     /// How many times something was written another way at the object limit ([`Self::warn_of_limit`]).
     limits_told: usize,
     /// How many times a symbol's art, an instance's or an inline graphic's, was left out for
-    /// [`vectorcraft_doc::MAX_SYMBOL_NODES`].
+    /// [`vectorcraft_doc::MAX_SYMBOL_NODES`], and that or a live object's art for [`MAX_NEST`].
     symbols_left_out: usize,
     /// The objects of the pattern and symbol definitions written so far, which stay written when
     /// the art that first used them is not ([`Self::give_back`]).
@@ -1448,7 +1449,9 @@ impl<'a> Writer<'a> {
     /// and room for it is kept before the definition is written. Not in the art of an overprinting
     /// brush stroke ([`Self::expands_marked_symbols`]).
     fn live_instance_in_room(&mut self, n: &Node, symbol: &str, xf: Affine) -> bool {
-        if self.expands_marked_symbols() || !self.take_objects(1) {
+        // No instance can be written for some, such as an isolated one: those never stay live.
+        let never_live = self.in_overprinting_brush() && !self.may_be_live(n, symbol, xf);
+        if never_live || self.expands_marked_symbols() || !self.take_objects(1) {
             return false;
         }
         if self.live_instance(n, symbol, xf) {
@@ -1761,6 +1764,17 @@ impl<'a> Writer<'a> {
             return false;
         }
         self.symbol_nodes = total;
+        true
+    }
+
+    /// Whether the art of a symbol or a live object may be written in the art being written: not
+    /// more than [`MAX_NEST`] deep. Deeper art is left out, with a warning.
+    fn may_nest(&mut self) -> bool {
+        if self.nest >= MAX_NEST {
+            self.symbols_left_out += 1;
+            self.warn(DEEP_ART);
+            return false;
+        }
         true
     }
 
@@ -2512,8 +2526,8 @@ impl<'a> Writer<'a> {
             self.warn(symbols::MISSING_SYMBOL);
         }
         if let Some(sym) = doc.symbols.iter().find(|s| s.name == symbol)
-            && self.nest < MAX_NEST
             && !self.cut_away(n)
+            && self.may_nest()
             // An override can paint a clipping object of the art, or widen a stroke.
             && !self.copy_left_out([&*sym.art], n.extras().symbol_overrides.is_empty())
         {
@@ -2814,7 +2828,7 @@ impl<'a> Writer<'a> {
         let moved = bounds && self.wrap_on_bounds(n, state);
         // A gradient mesh's drawn look is paths, and a distorted image's is clipped copies of its
         // image, which hold nothing: they are written at any depth.
-        if self.nest < MAX_NEST || matches!(n.kind, NodeKind::Mesh(_)) || n.is_distorted_image() {
+        if matches!(n.kind, NodeKind::Mesh(_)) || n.is_distorted_image() || self.may_nest() {
             let written = vectorcraft_effects::WrittenArt { hidden: true, ..Default::default() };
             // Art that would come out different at the canvas's scale, such as blends with other
             // steps, is drawn at its own size and then scaled, an object at a time.
@@ -4186,12 +4200,12 @@ impl<'a> Writer<'a> {
         let (under, over) = pieces.split_at(pieces.len() - Self::pieces_above(&node, pieces));
         let anchors = self.outlines_made(pieces);
         let mut whole = self.glyphs(under);
-        if let Some(t) = resolved.as_ref().filter(|_| whole && self.nest < MAX_NEST && !self.cut_away(n)) {
+        if let Some(t) = resolved.as_ref().filter(|_| whole && !self.cut_away(n)) {
             let layout = vectorcraft_text::laid_out(t);
             for ig in &layout.inlines {
                 let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
                 let (from, xf, full) = self.symbol_placement(&art.symbol, t.xf * ig.xf);
-                let Some(sym) = from.symbols.iter().find(|x| x.name == art.symbol) else { continue };
+                let Some(sym) = from.symbols.iter().find(|x| x.name == art.symbol).filter(|_| self.may_nest()) else { continue };
                 // Strokes scale with the type, as on the canvas. Those of a large canvas's reduced art
                 // are at its scale already, so they take the scale that `xf` has besides it.
                 let mut placement = doc.inline_placement(&art.symbol, xf);
