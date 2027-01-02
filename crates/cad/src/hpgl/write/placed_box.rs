@@ -119,8 +119,8 @@ impl PlacedBoxes {
 
     /// Does the visible art of the document show a placed file with too many objects to be drawn, wherever
     /// it lies? Symbols without a visible instance do not count. An instance with overrides counts by the art
-    /// it shows, until [`MAX_INSTANCE_COPIES`] objects are copied for that. Later ones count by the art of
-    /// their symbols.
+    /// it shows, while the objects copied for that stay within [`MAX_INSTANCE_COPIES`]. One whose art does
+    /// not fit counts by the art of its symbol.
     pub(super) fn shows_oversized(&self, symbols: &SymbolBoxes) -> bool {
         if !self.any {
             return false;
@@ -130,6 +130,7 @@ impl PlacedBoxes {
         doc.layers.iter().for_each(|l| self.add_visible(symbols, l, false, &mut found));
         let mut looked = HashSet::new();
         let mut left = MAX_INSTANCE_COPIES;
+        let mut sizes: HashMap<String, usize> = HashMap::new();
         for _ in 0..MAX_NEST {
             let instances = std::mem::take(&mut found.instances);
             let mut names: Vec<String> = found.symbols.drain().filter(|name| looked.insert(name.clone())).collect();
@@ -139,10 +140,9 @@ impl PlacedBoxes {
             for n in &instances {
                 let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { continue };
                 let Some(s) = symbols.symbol(symbol) else { continue };
-                if left > 0 {
-                    left = left.saturating_sub(s.art.count_with_masks().max(1));
-                }
-                if left > 0 {
+                let size = *sizes.entry(symbol.clone()).or_insert_with(|| s.art.count_with_masks().max(1));
+                if size <= left {
+                    left -= size;
                     self.add_visible(symbols, &vectorcraft_brush::instance_art(&s.art, n), true, &mut found);
                 } else if looked.insert(symbol.clone()) {
                     names.push(symbol.clone());
@@ -175,8 +175,9 @@ impl PlacedBoxes {
 
     /// Is `n` a placed file with too many objects to be drawn, or does it show nothing but such files: in a
     /// group, a live object, a symbol or another placed file? A clipping path counts only when it paints.
-    /// What has Crop Marks shows the marks as well, except a file that is not drawn itself. Hidden members of a live object count, because it can draw them, and an instance with overrides can
-    /// show other art than its symbol.
+    /// What has Crop Marks shows the marks as well, except a file that is not drawn itself. Hidden members
+    /// of a live object count, because it can draw them, and an instance with overrides can show other art
+    /// than its symbol.
     pub(super) fn only_oversized(&self, symbols: &SymbolBoxes, n: &Node) -> bool {
         if !self.any {
             return false;

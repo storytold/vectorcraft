@@ -1356,6 +1356,42 @@ fn an_instance_that_shows_a_placed_file_with_too_many_objects_gives_a_warning() 
     }
 }
 
+/// An instance whose symbol has more objects than may be copied leaves the copies to the instances after it,
+/// and a symbol with exactly as many is copied.
+#[test]
+fn a_symbol_too_large_to_copy_does_not_hide_a_later_instance_that_shows_a_large_file() {
+    let limit = super::left_out::MAX_INSTANCE_COPIES;
+    let unpainted = |d: &mut Document, count: usize| -> Vec<Arc<Node>> {
+        let path = |_| Arc::new(Node::path(d.alloc_id(), rect(0.0, 0.0, 5.0, 5.0), Appearance::basic(Paint::None, Paint::None, 1.0)));
+        (0..count).map(path).collect()
+    };
+    // An instance of a new symbol with `art`, which shows the first member of it.
+    let instance = |d: &mut Document, name: &str, art: Vec<Arc<Node>>| {
+        let art = Node::group(d.alloc_id(), art);
+        let size = art.count_with_masks();
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        let change = vectorcraft_doc::SymbolOverride { path: vec![0], opacity: Some(1.0), ..Default::default() };
+        n.extras_mut().symbol_overrides.push(change);
+        (n, size)
+    };
+    for (before, beside, shown) in [(limit, 0, true), (0, limit - 2, true), (0, limit - 1, false)] {
+        let d = doc_with(|d| {
+            let art = unpainted(d, before);
+            let (first, first_size) = instance(d, "first", art);
+            let mut file = placed_lines(d, "off, after a large symbol", -535.0, 1_100);
+            file.opacity = 0.0;
+            let mut art = vec![Arc::new(file)];
+            art.extend(unpainted(d, beside));
+            let (second, second_size) = instance(d, "second", art);
+            assert_eq!((first_size, second_size), (before + 1, beside + 2), "each group and its members");
+            if before > 0 { vec![first, second] } else { vec![second] }
+        });
+        let out = plot(&d, &opts(&d));
+        assert_eq!(out.warnings.iter().any(|w| w == FILES_LEFT_OUT), shown, "{before} before, {beside} beside: {:?}", out.warnings);
+    }
+}
+
 /// A placed file with too many objects gives no warning where no plot would show it: hidden or at 0%
 /// opacity in a visible group, in a symbol without an instance, or in one with only a hidden instance.
 #[test]
