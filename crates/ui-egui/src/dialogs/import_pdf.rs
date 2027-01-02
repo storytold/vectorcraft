@@ -257,7 +257,9 @@ struct State {
     /// The Text choice was set with `ui.dialog.set`, also to the one shown: it stays when the file is
     /// unlocked, and the file `path` is set to takes it.
     text_as_set: bool,
-    /// OK reads the file without the fonts embedded in it: the place gives `embeddedFonts: false`, or Preferences say so.
+    /// The preview and OK read the file without the fonts embedded in it: the place gives `embeddedFonts: false`, or
+    /// Preferences said so when the dialog took the file ([`leaves_out_file_fonts`]). A file at [`Self::other_path`] takes
+    /// the preference at OK.
     without_file_fonts: bool,
 }
 
@@ -376,8 +378,10 @@ impl State {
         Ok(self.unlocked(&opened))
     }
 
-    /// Replaces the locked file with the file at the path set in the dialog and keeps its read scope.
+    /// Replaces the locked file with the file at the path set in the dialog and keeps its read scope. The file takes the
+    /// font preference as it is now.
     fn replace_file(&mut self, app: &VectorcraftApp, path: String, held: Held, origin: ReadOrigin) {
+        self.without_file_fonts = leaves_out_file_fonts(app, self.place.as_ref());
         self.linkable = can_link_pages(app, &path, held.source());
         self.file = DialogFile::new(held, origin);
         self.name.clone_from(&path);
@@ -1042,6 +1046,12 @@ fn place_options(p: &Value) -> vectorcraft_engine::Result<fileio::LoadOptions> {
     fileio::LoadOptions::from_params("file.place", &Value::Object(read.collect()))
 }
 
+/// Whether a file to open, or to place with the `file.place` params `place`, is read without the fonts embedded in it:
+/// the params say so, or they give no choice and Preferences say so now.
+fn leaves_out_file_fonts(app: &VectorcraftApp, place: Option<&Value>) -> bool {
+    app.session.prefs.with_pdf_font_choice(place.unwrap_or(&Value::Null))["embeddedFonts"] == false
+}
+
 /// Opens the dialog with `question` about the file `name` (`held`), as [`offer_with`] does.
 fn ask(
     app: &mut VectorcraftApp,
@@ -1076,7 +1086,7 @@ fn ask(
         start_crop: crop,
         locked,
         password_only: password_only && place.is_some(),
-        without_file_fonts: app.session.prefs.with_pdf_font_choice(place.unwrap_or(&Value::Null))["embeddedFonts"] == false,
+        without_file_fonts: leaves_out_file_fonts(app, place),
         // The Text choice and what it starts from follow in `start_text_as`.
         ..Default::default()
     };
@@ -1281,8 +1291,8 @@ fn judge(app: &mut VectorcraftApp, s: &mut State) -> Result<Next, String> {
 /// Opens the file at `path` in place of the locked file and returns whether it has pages to pick
 /// ([`State::unlock`]). A large unencrypted file of format `pdf` with a page count stays on disk.
 /// Other files are read whole, with the typed password if needed, so `.ai` and `.ait` placeholder
-/// pages can be checked first. `s` keeps its file when the replacement can't be read or unlocked
-/// or has only placeholder pages and unreadable editing data.
+/// pages can be checked first. `s` keeps its file when the replacement can't be read or unlocked,
+/// or has only placeholder pages and editing data that is unreadable or that the place leaves out.
 fn unlock_other(app: &mut VectorcraftApp, s: &mut State, place: &Value, path: String) -> Result<bool, String> {
     if !is_pdf_place_extension(&fileio::extension(&path)) {
         return Err(NOT_A_PDF.into());
@@ -1326,7 +1336,7 @@ fn unlock_other(app: &mut VectorcraftApp, s: &mut State, place: &Value, path: St
     {
         let asked = State { password: password.clone(), ..s.clone() };
         let options = fileio::LoadOptions { password: asked.password(), ..asked.given_options()? };
-        fileio::check_opens_placeholder(&path, &bytes, opened, &options).map_err(|e| e.to_string())?;
+        fileio::check_places_placeholder(&path, &bytes, opened, &options).map_err(|e| e.to_string())?;
     }
     s.replace_file(app, path, Held::Bytes(bytes), origin);
     s.password = password;
@@ -1432,6 +1442,10 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
             }
             p["textAsDefaultForAi"] = json!(true);
         }
+        // So does the font choice of the preview.
+        if own_file && p.get("embeddedFonts").is_none_or(Value::is_null) {
+            p["embeddedFonts"] = json!(!s.without_file_fonts);
+        }
         let path = s.path.as_deref().filter(|_| s.other_path().is_none());
         if path.is_some() {
             // Checks that the file on disk still matches the one the dialog showed.
@@ -1448,6 +1462,10 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
             // In particular, an unlocked editing copy may have reset the choice to Editable.
             p["textAsDefault"] = json!(s.text_as.id());
             p["textAsDefaultForAi"] = json!(true);
+        }
+        // The font choice of the preview belongs to this dialog too. Another file takes the preference at OK.
+        if other_path.is_none() {
+            p["embeddedFonts"] = json!(!s.without_file_fonts);
         }
         if let Some(pw) = s.password() {
             p["password"] = json!(pw);

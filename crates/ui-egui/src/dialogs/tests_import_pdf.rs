@@ -681,15 +681,13 @@ fn placing_a_pdf_page_asks_for_the_page_and_crop_box() {
 }
 
 /// The dialog of a place starts with the crop box given as `crop` or as `cropTo`, which wins over `crop`, and OK places with
-/// it. Without one, or with null, it starts with the crop box of the page.
+/// it. Without one, it starts with the crop box of the page.
 #[test]
 fn the_place_dialog_starts_with_the_crop_box_given() {
     for (given, shown, size) in [
         (json!({"crop": "art"}), "art", (true, 50.0, 60.0)),
         (json!({"cropTo": "bounding"}), "bounding", (false, 40.0, 40.0)),
         (json!({"cropTo": "art", "crop": "bounding"}), "art", (true, 50.0, 60.0)),
-        (json!({"cropTo": null, "crop": "bounding"}), "bounding", (false, 40.0, 40.0)),
-        (json!({"cropTo": null}), "crop", (true, 200.0, 200.0)),
         (json!({}), "crop", (true, 200.0, 200.0)),
     ] {
         let mut app = app();
@@ -714,6 +712,9 @@ fn a_place_with_a_wrong_crop_box_or_editing_data_opens_no_dialog() {
             (json!({"crop": "box"}), "cropTo"),
             (json!({"cropTo": "box"}), "cropTo"),
             (json!({"cropTo": 5}), "cropTo"),
+            (json!({"cropTo": null}), "`cropTo` must be a string"),
+            (json!({"cropTo": null, "crop": "bounding"}), "`cropTo` must be a string"),
+            (json!({"cropTo": "art", "crop": null}), "`crop` must be a string"),
             (json!({"editingData": "never"}), "editingData"),
             (json!({"embeddedFonts": "no"}), "embeddedFonts"),
         ] {
@@ -1643,7 +1644,8 @@ fn a_locked_place_keeps_its_file_when_the_path_set_is_refused() {
 }
 
 /// A locked place with `editingData: false` whose `path` was set to a `.ai` saved without PDF compatibility places the file
-/// linked, because a linked page is read with the editing data. An embedded place of it is refused and stays locked.
+/// linked, because a linked page is read with the editing data. An embedded place of it is refused and stays locked, and so
+/// is one of a `.ai` whose page can't be read.
 #[test]
 fn a_locked_place_without_editing_data_takes_an_ai_without_pdf_compatibility_only_linked() {
     for link in [true, false] {
@@ -1668,6 +1670,15 @@ fn a_locked_place_without_editing_data_takes_an_ai_without_pdf_compatibility_onl
         } else {
             let refusal = answer.unwrap_err();
             assert!(refusal.contains("only a placeholder page"), "{refusal}");
+            assert_eq!(field(&app, "__locked"), json!(true));
+            // A page that can't be read is refused for its own reason.
+            let damaged = dir.join("damaged.ai").to_string_lossy().into_owned();
+            let content = "/DecodeParms << /Predictor 12 /Columns 0 >>";
+            std::fs::write(&damaged, ai::ai_with_content(b"%AI12_CompressedData not zlib", ai::page_pdf(), content)).unwrap();
+            set(&mut app, "path", json!(damaged));
+            set(&mut app, "password", json!("first"));
+            let refusal = confirm(&mut app).unwrap_err();
+            assert!(refusal.contains("has decode parameters that can't be applied"), "{refusal}");
             assert_eq!(field(&app, "__locked"), json!(true));
         }
     }
@@ -2444,6 +2455,129 @@ fn the_text_choice_applies_to_embedded_places_only() {
     let placed = st.doc.node(st.selection.objects[0]).unwrap();
     assert!(!matches!(placed.kind, NodeKind::PlacedDocument(_)), "embedded: {:?}", placed.kind);
     assert_eq!(type_objects(&app), before, "placed as outlines");
+}
+
+/// Two pages, each showing "WAVE" in a font that the file embeds and that is not installed.
+fn embedded_font_pages() -> Vec<u8> {
+    let program =
+        std::fs::read(vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSerif4-Regular.ttf")).unwrap();
+    let hex: String = program.iter().map(|b| format!("{b:02x}")).collect();
+    let n = first_extra(2);
+    let resources = format!("/Font << /F1 {n} 0 R >>");
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, "BT /F1 20 Tf 1 0 0 1 10 40 Tm (WAVE) Tj ET") };
+    let font = format!(
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Zyxwvu-Serif /FirstChar 65 /LastChar 90 /Widths [{}] /Encoding /WinAnsiEncoding \
+         /FontDescriptor {} 0 R >>",
+        ["500"; 26].join(" "),
+        n + 1
+    );
+    let descriptor = format!(
+        "<< /Type /FontDescriptor /FontName /ABCDEF+Zyxwvu-Serif /Flags 34 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 900 \
+         /Descent -300 /CapHeight 660 /StemV 80 /FontFile2 {} 0 R >>",
+        n + 2
+    );
+    let file = format!("<< /Length {} /Filter /ASCIIHexDecode >>\nstream\n{hex}>\nendstream", hex.len() + 1);
+    pdf_with(&[page.clone(), page], &[&font, &descriptor, &file], None)
+}
+
+/// The type objects of the active document, and how many of them draw in a font of their file.
+fn type_in_file_fonts(app: &VectorcraftApp) -> (usize, usize) {
+    let mut drawn = 0;
+    app.session.active().unwrap().doc.walk(|node| drawn += usize::from(matches!(&node.kind, NodeKind::Text(t) if t.file_fonts.is_some())));
+    (type_objects(app), drawn)
+}
+
+/// OK reads the file with the font choice that the preview used, also when Use Fonts Embedded in Imported PDFs
+/// changed since the dialog opened: for a page to place, and for pages to open at once or in the background. An
+/// `embeddedFonts` that the place gives stays.
+#[test]
+fn ok_keeps_the_font_choice_of_the_preview() {
+    let bytes = embedded_font_pages();
+    for (given, at_open, used) in [(json!(null), true, true), (json!(null), false, false), (json!(true), false, true), (json!(false), true, false)] {
+        let mut app = app();
+        app.session.prefs.pdf_import_embedded_fonts = at_open;
+        let place = json!({"link": false, "embeddedFonts": given});
+        assert!(import_pdf::offer(&mut app, "two.pdf", &bytes, None, Some(&place)));
+        app.session.prefs.pdf_import_embedded_fonts = !at_open;
+        confirm(&mut app).unwrap();
+        opened(&mut app);
+        assert_eq!(type_in_file_fonts(&app), (1, usize::from(used)), "placed with {given}, at first {at_open}");
+    }
+    let open = |at_open: bool, path: Option<&str>| {
+        let mut app = app();
+        app.session.prefs.pdf_import_embedded_fonts = at_open;
+        io::open_bytes(&mut app, "two.pdf", &bytes, path.map(String::from)).unwrap();
+        // Linked pages show the fonts of their file whatever the choice is.
+        if path.is_some() {
+            set(&mut app, "linkPages", json!(false));
+        }
+        app.session.prefs.pdf_import_embedded_fonts = !at_open;
+        confirm(&mut app).unwrap();
+        crate::opening::tests::open_ready(&mut app);
+        opened(&mut app);
+        assert_eq!(type_in_file_fonts(&app), (2, if at_open { 2 } else { 0 }), "opened from {path:?}, at first {at_open}");
+    };
+    for at_open in [true, false] {
+        open(at_open, None);
+        crate::opening::tests::with_threads(|| open(at_open, Some("two.pdf")));
+    }
+}
+
+/// A file that the dialog's path was set to had no preview: OK reads it with the preference as it is then.
+#[test]
+fn a_replacement_pdf_takes_the_font_preference_at_ok() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-other-fonts");
+    let [read, other] = ["read.pdf", "other.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, text_pages(2)).unwrap();
+    std::fs::write(&other, embedded_font_pages()).unwrap();
+    for (place, at_ok) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut app = app_with_files();
+        app.session.prefs.pdf_import_embedded_fonts = !at_ok;
+        if place {
+            crate::place::run_for_user(&mut app, &json!({"path": read, "link": false})).unwrap();
+        } else {
+            io::open_file(&mut app, &read, false).unwrap();
+            set(&mut app, "linkPages", json!(false));
+        }
+        set(&mut app, "path", json!(other));
+        app.session.prefs.pdf_import_embedded_fonts = at_ok;
+        confirm(&mut app).unwrap();
+        crate::opening::tests::open_ready(&mut app);
+        opened(&mut app);
+        let objects = if place { 1 } else { 2 };
+        assert_eq!(type_in_file_fonts(&app), (objects, if at_ok { objects } else { 0 }), "place: {place}, at OK: {at_ok}");
+    }
+}
+
+/// A file that takes the place of a locked one takes the font preference as it is when it is unlocked, unless the
+/// place gives `embeddedFonts`. Its page is placed with that choice, at once or after its pages were shown.
+#[test]
+fn a_replacement_for_a_locked_pdf_takes_the_font_preference_when_unlocked() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-locked-other-fonts");
+    let [read, other] = ["read.pdf", "other.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, two_pages(false, Some("first"))).unwrap();
+    std::fs::write(&other, embedded_font_pages()).unwrap();
+    for (given, at_unlock, used) in [(json!(null), true, true), (json!(null), false, false), (json!(true), false, true), (json!(false), true, false)]
+    {
+        for shows_pages in [true, false] {
+            let case = format!("given {given}, at unlock {at_unlock}, shows pages: {shows_pages}");
+            let mut app = app_with_files();
+            app.session.prefs.pdf_import_embedded_fonts = !at_unlock;
+            let place = json!({"path": read, "link": false, "showImportOptions": shows_pages, "embeddedFonts": given});
+            crate::place::run_for_user(&mut app, &place).unwrap();
+            assert_eq!(field(&app, "__locked"), true, "{case}");
+            set(&mut app, "path", json!(other));
+            app.session.prefs.pdf_import_embedded_fonts = at_unlock;
+            confirm(&mut app).unwrap();
+            assert_eq!(is_open(&app), shows_pages, "{case}");
+            if shows_pages {
+                app.session.prefs.pdf_import_embedded_fonts = !at_unlock;
+                confirm(&mut app).unwrap();
+            }
+            opened(&mut app);
+            assert_eq!(type_in_file_fonts(&app), (1, usize::from(used)), "{case}");
+        }
+    }
 }
 
 #[test]

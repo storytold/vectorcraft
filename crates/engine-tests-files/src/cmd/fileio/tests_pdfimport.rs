@@ -289,7 +289,7 @@ fn load_options_read_pages_crop_and_password() {
 
 /// `cropTo` (and `crop`), `password`, `colorMode` and `textAs` given as anything but a string are an
 /// error naming the param: `document.open` opens nothing and `file.place` places nothing and records
-/// no undo step. Null is the same as leaving the param out.
+/// no undo step. `file.place` takes no `colorMode`, so it refuses a string there too.
 #[test]
 fn pdf_options_of_the_wrong_type_are_refused() {
     let bytes = three_pages();
@@ -321,11 +321,12 @@ fn pdf_options_of_the_wrong_type_are_refused() {
     s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
     let undo = s.doc().unwrap().history.undo.len();
     let nodes = s.doc().unwrap().doc.node_count();
-    for (key, v) in &wrong {
+    for (key, v) in wrong.iter().chain(&[("colorMode", json!("cmyk"))]) {
         let mut p = json!({"name": "pages.pdf", "dataBase64": b64(&bytes)});
         p[*key] = v.clone();
         let e = s.execute("file.place", &p).unwrap_err().to_string();
-        assert!(e.contains(&format!("`{key}` must be a string")), "{key}: {e}");
+        let why = if *key == "colorMode" { "unknown parameter `colorMode`; the command takes: ".into() } else { format!("`{key}` must be a string") };
+        assert!(e.contains(&why), "{key}: {e}");
         assert_eq!((s.doc().unwrap().history.undo.len(), s.doc().unwrap().doc.node_count()), (undo, nodes), "{key}: nothing placed");
     }
     // Null is refused; keys left out take their defaults, and valid strings read as before.
