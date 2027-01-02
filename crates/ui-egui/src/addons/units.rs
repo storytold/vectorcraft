@@ -1,5 +1,5 @@
-//! Unit Converter in the interface: its submenu (Object › Plug-ins › Unit Converter), which opens
-//! the panel, and the panel. The panel shows one length in every unit of
+//! Unit Converter in the interface: its submenu (Object › Plug-ins › Unit Converter), which shows or
+//! hides the panel, and the panel. The panel shows one length in every unit of
 //! [`Unit::EAST_ASIAN`], one number field each. A value typed in any field (units and arithmetic,
 //! as every number field reads them) updates the others; a length too large to show in every unit
 //! leaves them as they were. From Selection reads the selection's width and height
@@ -43,7 +43,7 @@ pub const SELECTION_SIZE: &str = "addon.units.selectionSize";
 
 /// Object › Plug-ins › Unit Converter.
 pub fn menu() -> Vec<Node> {
-    vec![cp("Unit Converter Panel", "window.panel", json!({ "panel": ID }))]
+    vec![cp("Unit Converter Panel", "window.panel", json!({ "panel": ID, "toggle": true }))]
 }
 
 /// The selection's side the fields show and Apply sets.

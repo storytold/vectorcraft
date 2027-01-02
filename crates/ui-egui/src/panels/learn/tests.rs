@@ -105,6 +105,30 @@ fn learn_locate_tool_finds_a_toolbar_that_shift_tab_leaves() {
     }
 }
 
+/// Marking a tool leaves the panels that Shift+Tab hides hidden, whether the tool is on a strip, on the Tools panel or in the
+/// All Tools drawer. That also holds for a Shift+Tab that the window has still to apply.
+#[test]
+fn learn_locate_tool_leaves_the_panels_hidden_by_shift_tab() {
+    for (tool, location) in [("addAnchor", "strip"), ("gradient", "toolbar"), ("rectangle", "allTools")] {
+        for applied in [true, false] {
+            let mut app = app();
+            let ctx = app.ui_ctx.clone().expect("a window");
+            app.run("file.new", json!({})).unwrap();
+            app.run("window.floatTools", json!({"tool": "pen"})).unwrap();
+            app.run("toolbar.removeTool", json!({"tool": "rectangle"})).unwrap();
+            shell_frame(&mut app, &ctx, vec![]);
+            assert_eq!(app.run("window.panels", json!({})).unwrap(), json!(false), "the panels hide");
+            if applied {
+                shell_frame(&mut app, &ctx, vec![]);
+            }
+            assert_eq!(app.run("learn.locateTool", json!({"tool": tool})).unwrap()["location"], location);
+            shell_frame(&mut app, &ctx, vec![]);
+            let panels_hidden = !crate::panel_docking::panels_shown(&app) && !crate::panel_docking::tab_hidden(&app);
+            assert!(panels_hidden, "{tool}: the panels stay hidden, Shift+Tab applied before: {applied}");
+        }
+    }
+}
+
 /// Floating windows stay hidden while a panel's flyout is open, so the flyout closes for a tool on a strip or on a
 /// floating Tools panel.
 #[test]

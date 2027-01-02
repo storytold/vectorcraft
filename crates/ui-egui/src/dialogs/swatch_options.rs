@@ -405,7 +405,7 @@ pub fn open(app: &mut VectorcraftApp, name: &str) -> Result<Value, String> {
         }
         Paint::Pattern { pattern, .. } => {
             app.run("object.pattern.edit", json!({"name": pattern}))?;
-            app.ui.open_panel = Some("patternOptions".into());
+            crate::panel_docking::reveal_panel(app, "patternOptions")?;
             Ok(Value::Null)
         }
         Paint::None => Err(format!("`{name}` has no options")),

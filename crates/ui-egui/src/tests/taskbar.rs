@@ -1774,6 +1774,25 @@ fn more_options_bar_actions_turns_an_action_off_and_on() {
     assert!(shows(&offer(&mut app).unwrap(), "Offset Path"));
 }
 
+/// More › Show Properties Panel opens the closed Properties panel, and leaves it in view while it floats.
+#[test]
+fn more_options_shows_the_properties_panel() {
+    let mut app = app();
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    let line = id(app.run("shape.line", json!({"x1": 50, "y1": 50, "x2": 200, "y2": 120})).unwrap());
+    select(&mut app, &[line]);
+    app.run("window.panel.float", json!({"panel": "properties"})).unwrap();
+    app.run("window.panel.close", json!({"panel": "properties"})).unwrap();
+    for before in ["closed", "floating"] {
+        assert_eq!(crate::panel_docking::visible(&app, "properties"), before == "floating");
+        on_canvas(&mut app, |rig| {
+            rig.click("More Options");
+            rig.click("Show Properties Panel");
+        });
+        assert!(crate::panel_docking::visible(&app, "properties"), "{before}: {}", app.ui.status);
+    }
+}
+
 /// Outside English, a bar's word takes VectorCraft's translation where its catalog has one and the framework's
 /// otherwise; a command that does not exist leaves its row to the framework.
 #[test]

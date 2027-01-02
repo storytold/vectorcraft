@@ -11,6 +11,9 @@ use serde_json::{Value, json};
 
 use crate::VectorcraftApp;
 
+/// Why no edge shows the panels that Shift+Tab hides beside the bars in Full Screen Mode.
+pub(super) const BARS_SHOW: &str = "a window edge can't show the panels while Tab shows the bars in Full Screen Mode";
+
 /// A side of the canvas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Edge {
@@ -89,6 +92,9 @@ pub(super) fn command(app: &mut VectorcraftApp, params: &Value) -> Result<Value,
     if app.ui.screen_mode >= 3 {
         return Err("panels can't be shown in Presentation Mode".into());
     }
+    if super::bars_alone(app) {
+        return Err(BARS_SHOW.into());
+    }
     if super::panels_shown(app) {
         return Err("the panels are not hidden".into());
     }
@@ -99,7 +105,7 @@ pub(super) fn command(app: &mut VectorcraftApp, params: &Value) -> Result<Value,
     }
     if let Some(ctx) = app.ui_ctx.clone() {
         // A flyout opened from the panels shown closes with them.
-        if edge.is_none() && craft::ui::shell::chrome_state(&ctx, egui::ViewportId::ROOT).revealed.is_some() {
+        if edge.is_none() && super::chrome(app).revealed.is_some() {
             app.ui.open_panel = None;
         }
         request_chrome_toggle(&ctx, egui::ViewportId::ROOT, ChromeToggle::Reveal(edge.map(Edge::reveal)));

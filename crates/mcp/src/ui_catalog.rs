@@ -1152,7 +1152,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.toolbar.custom",
         "Show Toolbar",
         "",
-        "{name: string, show?: bool} show (true), hide (false) or toggle (omitted) the toolbar made with New Toolbar called `name`, as its item under Window › Toolbars does (its title bar's × hides it); a strip hidden with it reopens if a current group of several tools starts with the strip's first tool; shown after Tab hid the toolbars, it shows alone and the others are turned off; returns the new state",
+        "{name: string, show?: bool} show (true), hide (false) or toggle (omitted) the toolbar made with New Toolbar called `name`, as its item under Window › Toolbars does (its title bar's × hides it); a strip hidden with it reopens if a current group of several tools starts with the strip's first tool; outside Full Screen Mode, one shown after Tab hid the panels and the toolbars shows with all of them again, and one shown after Shift+Tab leaves the panels hidden; returns the new state",
     ),
     (
         "window.toolbar.manage",
@@ -1269,13 +1269,13 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.panels.peek",
         "Show Hidden Panels at Edge",
         "",
-        "{side: left|right|null} while Tab or Shift+Tab hides the panels, show the docked panels on that side of the canvas over its edge, as resting the pointer on that edge of the window for 0.3 s does; they hide again 0.3 s after the pointer moves away from them, and null hides them now. Floating panels, the toolbar and the Control bar stay hidden, and Tab or Shift+Tab shows the panels for good. Fails and changes nothing while the panels show, in Presentation Mode, for any other side, or when no panel is docked on that side; returns the side shown or null",
+        "{side: left|right|null} while Tab or Shift+Tab hides the panels, show the docked panels on that side of the canvas over its edge, as resting the pointer on that edge of the window for 0.3 s does; they hide again 0.3 s after the pointer moves away from them, and null hides them now. Floating panels, the toolbar and the Control bar stay hidden, and Tab or Shift+Tab shows the panels for good. Fails and changes nothing while the panels show, in Full Screen Mode while Tab shows the bars, in Presentation Mode, for any other side, or when no panel is docked on that side; returns the side shown or null",
     ),
     (
         "window.panel",
         "Show Panel",
         "",
-        "{panel: id, toggle?: bool} e.g. layers, swatches, stroke (case-insensitive; display labels like \"Layers\" work too); toggle (the Window menu) hides a panel that can be seen, and shows it again where it was; with the dock hidden by Tab or Shift+Tab, the dock shows again with the panel in front, leaving the toolbar and Control bar as they are; fails and changes nothing in Presentation Mode, which hides every panel",
+        "{panel: id, toggle?: bool} e.g. layers, swatches, stroke (case-insensitive; display labels like \"Layers\" work too); toggle true (the Window menu) hides a panel that can be seen, and shows it again where it was; toggle false brings the panel into view and never hides it; without toggle, a panel that can be seen hides when it floats or its flyout is open, and any other shows; with the dock hidden by Tab or Shift+Tab, the dock shows again with the panel in front, and so do the toolbars and the Control bar that Tab hid; fails and changes nothing in Presentation Mode, which hides every panel",
     ),
     (
         "window.panel.layout",
@@ -1331,7 +1331,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.learn",
         "Learn",
         "",
-        "{show?: bool} show (true), hide (false) or toggle (omitted or null) the Learn panel, as Window › Learn does; any other value is an error and changes nothing; returns whether the panel shows",
+        "{show?: bool} show (true), hide (false) or toggle (omitted or null) the Learn panel, as Window › Learn does; true also brings a panel that shows already to the front; any other value is an error and changes nothing; returns whether the panel shows",
     ),
     (
         "learn.list",
@@ -1373,7 +1373,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "learn.locateTool",
         "Show Tool Location",
         "",
-        "{tool: a tool id, as tool.select takes} mark where that tool is for 3 seconds without choosing it, as the link on a tool's name in a Learn tutorial step does: its toolbar button, a row of its collapsed group's flyout (which opens), its group's torn-off strip (which comes to the front), or, when no shown toolbar holds it, its row in the All Tools drawer (which opens); a Tools panel hidden with Window › Tools shows again; Escape or the next locate removes the mark; a missing, non-string or unknown id is an error and changes nothing; returns {tool, location: toolbar|flyout|strip|allTools|unavailable, toolbar: the name of the toolbar made with New Toolbar that holds it, or null}, with reason when Presentation Mode or Tab hides the toolbars",
+        "{tool: a tool id, as tool.select takes} mark where that tool is for 3 seconds without choosing it, as the link on a tool's name in a Learn tutorial step does: its toolbar button, a row of its collapsed group's flyout (which opens), its group's torn-off strip (which comes to the front), or, when no shown toolbar holds it, its row in the All Tools drawer (which opens); a Tools panel hidden with Window › Tools shows again; outside Full Screen Mode the panels that Shift+Tab hides stay hidden; Escape or the next locate removes the mark; a missing, non-string or unknown id is an error and changes nothing; returns {tool, location: toolbar|flyout|strip|allTools|unavailable, toolbar: the name of the toolbar made with New Toolbar that holds it, or null}, with reason when Presentation Mode or Tab hides the toolbars",
     ),
     (
         "learn.openSample",
@@ -1862,7 +1862,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.pluginPanel",
         "Plug-in Panel",
         "",
-        "{id: a panel plug-in (plugin.list kind panel)} show the plug-in's panel as window.panel does (panel id `plugin:<id>`, which window.panel.* moves, docks and closes): floating the first time, else where it was, with its group when they were hidden together; one that shows is left be; refused in Presentation Mode. Window › Plug-ins lists them as window.panel {panel, toggle: true} items, which also hide them. Drawn for the first time since it opened (closed or hidden, it forgets what it showed), it sends the plug-in an open event (plugin.panelEvent) and shows its answer; its buttons, checkboxes, dropdowns and committed fields send events of their own → {open: id, panel}",
+        "{id: a panel plug-in (plugin.list kind panel)} show the plug-in's panel as window.panel does (panel id `plugin:<id>`, which window.panel.* moves, docks and closes): floating the first time, else where it was, with its group when they were hidden together; one that shows stays open and comes to the front; refused in Presentation Mode. Window › Plug-ins lists them as window.panel {panel, toggle: true} items, which also hide them. Drawn for the first time since it opened (closed or hidden, it forgets what it showed), it sends the plug-in an open event (plugin.panelEvent) and shows its answer; its buttons, checkboxes, dropdowns and committed fields send events of their own → {open: id, panel}",
     ),
     (
         "ui.proofSetupDialog",

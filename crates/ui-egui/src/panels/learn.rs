@@ -359,22 +359,21 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
     })
 }
 
-/// Whether the panel can be seen: it is the front panel, the dock is not hidden and no full screen
-/// mode hides the panels.
+/// Whether the panel can be seen ([`crate::panel_docking::visible`]): it is the front panel, the dock is not hidden and no
+/// full screen mode hides the panels.
 pub(crate) fn visible(app: &VectorcraftApp) -> bool {
-    // PLAN: assumed `pub(crate) fn panels_shown(app: &VectorcraftApp) -> bool` (ch.P2, chrome-w7).
-    crate::panel_docking::panels_shown(app) && crate::panel_docking::showing(&app.ui, ID)
+    crate::panel_docking::visible(app, ID)
 }
 
 /// `window.learn {show?}`: show the panel (true), hide it (false) or toggle it (omitted), as
 /// Window › Learn does → whether it shows ([`visible`]).
-/// Showing it also shows a hidden dock; in a full screen mode it makes the panel the front one.
+/// Showing it also shows a hidden dock; in a full screen mode it makes the panel the front one. `show: true` brings a panel
+/// that shows already to the front.
 fn toggle(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let shown = visible(app);
-    let show = crate::menus::opt_bool(p, "show")?.unwrap_or(!shown);
-    if show && !shown {
+    if crate::menus::opt_bool(p, "show")?.unwrap_or(!shown) {
         crate::panel_docking::reveal_panel(app, ID)?;
-    } else if !show && shown {
+    } else if shown {
         app.run("window.panel", json!({ "panel": ID, "toggle": true }))?;
     }
     Ok(json!(visible(app)))

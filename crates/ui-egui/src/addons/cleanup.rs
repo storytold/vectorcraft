@@ -104,7 +104,7 @@ fn modified(id: &str, mut p: Value, held: Mods) -> Value {
 
 /// Object › Plug-ins › Artwork Cleanup.
 pub fn menu() -> Vec<Node> {
-    let mut items = vec![cp("Document Health Check", "window.panel", json!({ "panel": ID })), Sep];
+    let mut items = vec![cp("Document Health Check", "window.panel", json!({ "panel": ID, "toggle": true })), Sep];
     items.extend(tools().into_iter().map(|(label, id, p)| cp(label, id, p)));
     items.extend([c("Release All Containers…", release::COMMAND), Sep, c("Fix All Issues", "addon.cleanup.fix"), Sep]);
     let by = |b: &str| json!({ "by": b });

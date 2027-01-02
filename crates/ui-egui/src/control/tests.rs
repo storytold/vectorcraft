@@ -1227,6 +1227,48 @@ fn the_method_table_routes_each_method_and_checks_its_params() {
     assert_eq!(app.view().map(|v| v.zoom), Some(crate::state::zoom_from_display_percent(100.0, app.print_ppi())));
 }
 
+/// `ui.set` ends with the error of the first value that the app refuses, and what comes after it stays as it was. Only
+/// `closePanel: true` closes an open flyout.
+#[test]
+fn ui_set_ends_at_the_first_value_it_refuses() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.ui.view.trim_view = true;
+    app.ui.open_panel = Some("color".into());
+    let (grid, guides, brightness) = (app.ui.view.grid, app.ui.view.smart_guides, app.ui.brightness);
+    for (params, error) in [
+        (json!([]), "the params must be an object, not []"),
+        (json!({"gird": true, "smartGuides": !guides}), "unknown parameter `gird`"),
+        (json!({"closePanel": 1, "smartGuides": !guides}), "`closePanel` must be true or false"),
+        (json!({"brightness": "light", "closePanel": 1}), "`closePanel` must be true or false"),
+        (json!({"status": 1, "smartGuides": !guides}), "`status` must be a string"),
+        (json!({"brightness": 1, "smartGuides": !guides}), "`brightness` must be a string"),
+        (json!({"brightness": "bright", "smartGuides": !guides}), "brightness must be dark|mediumDark|mediumLight|light"),
+        (json!({"panel": 1, "smartGuides": !guides}), "`panel` must be a string"),
+        (json!({"panel": "bogus", "smartGuides": !guides}), "unknown panel `bogus`"),
+        (json!({"grid": !grid, "smartGuides": !guides}), crate::menus::TRIM_VIEW_HIDES),
+    ] {
+        let reply = input_request(&mut app, "ui.set", params.clone());
+        assert!(reply["error"].as_str().is_some_and(|e| e.starts_with(error)), "{params}: {reply}");
+        assert_eq!((app.ui.view.grid, app.ui.view.smart_guides, app.ui.brightness), (grid, guides, brightness), "{params}");
+    }
+    for (close, open) in [(json!(false), Some("color")), (Value::Null, Some("color")), (json!(true), None)] {
+        let reply = input_request(&mut app, "ui.set", json!({"closePanel": close}));
+        assert_eq!((&reply["ok"], app.ui.open_panel.as_deref()), (&json!(true), open), "{reply}");
+    }
+}
+
+/// `ui.set {panel}` brings the panel into view, and leaves a floating panel that is in view where it is.
+#[test]
+fn ui_set_never_hides_the_panel_it_names() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    app.run("window.panel.float", json!({"panel": "layers"})).unwrap();
+    for run in ["first", "second"] {
+        let reply = input_request(&mut app, "ui.set", json!({"panel": "Layers"}));
+        assert_eq!(reply["ok"], true, "{run}: {reply}");
+        assert!(crate::panel_docking::visible(&app, "layers"), "{run}: {reply}");
+    }
+}
+
 /// `engine.commands` lists each UI command's default shortcut on this platform: Select Last
 /// Selection Tool shows Ctrl+` (`Cmd+~`) on Windows and Linux and none on macOS.
 #[test]

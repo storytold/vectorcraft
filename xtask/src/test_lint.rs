@@ -350,6 +350,10 @@
 //! `bare-decoder` also reads code that ships: a decoder that gets the bytes of an image file as they are, though
 //! a TIFF can hold several images or ask for too much memory ([`bare_decoder`]).
 //!
+//! `unseen-panel` also reads code that ships: a panel opened by the flyout of its icon alone, a read of what Tab
+//! and Shift+Tab hide that is wrong while the window draws, and the command that shows a panel run without saying
+//! whether it may hide the panel ([`unseen_panel`]).
+//!
 //! Two more rules read code that ships, for memory:
 //! - `copied-file`: all the bytes of a `&[u8]` parameter or of a `bytes` field, copied into a new `Arc`, a
 //!   dialog's file or, with `.into()`, another type that shares them ([`copied_file`]).
@@ -646,6 +650,7 @@ mod unread_params;
 mod unread_stroke;
 mod unseeded_random;
 mod unseen_move;
+mod unseen_panel;
 mod unsettled;
 mod untargeted_field;
 mod unwalked_chunk;
@@ -791,6 +796,7 @@ pub enum Rule {
     BrushReach,
     LetterPaper,
     BareDecoder,
+    UnseenPanel,
     JoinedValues,
     DefaultExtras,
     ReplacedWindow,
@@ -948,6 +954,7 @@ impl Rule {
         Rule::BrushReach,
         Rule::LetterPaper,
         Rule::BareDecoder,
+        Rule::UnseenPanel,
         Rule::JoinedValues,
         Rule::DefaultExtras,
         Rule::ReplacedWindow,
@@ -1105,6 +1112,7 @@ impl Rule {
             Rule::BrushReach => "brush-reach",
             Rule::LetterPaper => "letter-paper",
             Rule::BareDecoder => "bare-decoder",
+            Rule::UnseenPanel => "unseen-panel",
             Rule::JoinedValues => "joined-values",
             Rule::DefaultExtras => "default-extras",
             Rule::ReplacedWindow => "replaced-window",
@@ -1392,6 +1400,9 @@ impl Rule {
             }
             Rule::LetterPaper => {
                 "take the settings from the session, with `default_print_settings`, or with `first_print_settings` for a document that was never set up for printing: both are on the paper of the system's region. If only options other than the paper are read, say so in an allow comment"
+            }
+            Rule::UnseenPanel => {
+                "show the panel with `panel_docking::reveal_panel`, which brings it into view wherever it is, and read what is hidden from `panel_docking::chrome`, which also answers while the window draws. Give a row or a button that shows a panel `panel_docking::show_command`, and a row that shows and hides one `\"toggle\": true`. If the panel is always in a column of icons, or the code always runs outside the pass of the window's shell, say so in an allow comment"
             }
             Rule::BareDecoder => {
                 "take the reader from `vectorcraft_doc::cmyk::image_reader`, or give a decoder `vectorcraft_doc::cmyk::shown_image(bytes)?`: both read the image of a TIFF that the app shows, and refuse one that asks for too much memory. Where the bytes are always of one other format, name it: `ImageReader::with_format(…, ImageFormat::Png)`"
@@ -1690,7 +1701,8 @@ fn route_gate_changed(
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts, and an `untargeted-field`
 /// hit if the field lost its target.
 /// An `unmade-folder` hit also counts if the test lost the line that made the folder.
-/// `joined-values`, `default-extras`, `letter-paper`, `brush-reach` and `bare-decoder` read the code that ships as well.
+/// `joined-values`, `default-extras`, `letter-paper`, `brush-reach`, `bare-decoder` and `unseen-panel` read the code that
+/// ships as well.
 /// A `short-limit` hit also counts if the local or the constant that it reads got a shorter time, or if
 /// the test starts to need the outcome.
 /// An `unlisted-param` or `missing-param` hit also counts if an import gave the name of a function that runs
@@ -1707,6 +1719,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::BrushReach
             | Rule::LetterPaper
             | Rule::BareDecoder
+            | Rule::UnseenPanel
             | Rule::JoinedValues
             | Rule::DefaultExtras
             | Rule::ClipByPlace
@@ -4543,6 +4556,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(brush_reach::hits(&file, inherited_cfgs));
     hits.extend(letter_paper::hits(&file, inherited_cfgs));
     hits.extend(bare_decoder::hits(&file, inherited_cfgs));
+    hits.extend(unseen_panel::hits(&file, inherited_cfgs));
     hits.extend(joined_values::hits(&file, inherited_cfgs));
     hits.extend(default_extras::hits(&file, inherited_cfgs));
     hits.extend(replaced_window::hits(&file));

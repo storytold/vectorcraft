@@ -1,0 +1,22 @@
+- A command that opens a panel to work in, such as `ui.retype`, `edit.colorSettings {}` or `window.learn {show: true}`,
+  brings the panel into view also when it is open already. An open flyout that can lie over the panel closes: one over a
+  floating panel, or one over a docked column between its icons and the canvas. A floating panel comes in front of the
+  others, and a group minimized to its title bar opens. Tests:
+  `a_command_shows_its_floating_panel_over_an_open_flyout`, `the_flyout_closes_for_a_docked_panel_under_it` and
+  `a_command_opens_the_minimized_group_of_its_panel` in `crates/ui-egui/src/panel_docking/tests/reveal.rs`.
+- While Tab or Shift+Tab hides the panels, a double-click on a tool whose options are in a panel, and a link of the
+  Control bar that opens a panel, show the panels again with that panel in view. When a document is open, a double-click
+  on an add-on tool such as the Corner tool also gives the keyboard to the first of the tool's options. The Gradient and
+  Magic Wand tools leave the keyboard where it is. Focus Selection Properties (`window.focusSelectionProperties`) gives the Rotate field the keyboard
+  in the same way. Tests: `double_clicking_the_corner_tool_opens_its_panel_at_the_radius` and
+  `double_clicking_the_corner_tool_opens_the_flyout_that_shift_tab_closes` in
+  `crates/ui-egui/src/panel_docking/tests/tool_options.rs`, and
+  `a_control_bar_link_shows_its_panel_while_shift_tab_hides_the_panels` and
+  `a_focus_request_waits_for_the_panel_its_command_shows` in `reveal.rs` beside it.
+- In Full Screen Mode, the panels that Shift+Tab hides beside the bars count as hidden. The Window menu shows those
+  panels when you select their rows, and `window.panels.peek` says that no window edge shows them there. Test:
+  `a_command_shows_the_panels_that_shift_tab_hides_in_full_screen` in the same `reveal.rs`.
+- `ui.flattenerPreview` shows Flattener Preview also when the panel is closed, and refuses an unknown setting and one of
+  the wrong type. Object › Pattern › Make and Edit Pattern, and Swatch Options of a pattern swatch, show Pattern Options
+  also when it is closed. Tests: `flattener_preview_and_pattern_options_open_when_they_are_closed` in the same
+  `reveal.rs`, and `a_wrong_setting_is_refused` in `crates/ui-egui/src/panels/flattener_preview.rs`.

@@ -70,7 +70,7 @@ pub const ROLES: &[(&str, &str)] =
 pub fn menu() -> Vec<Node> {
     let make = |label, role: &str| cp(label, SET_ROLE, json!({ "role": role }));
     vec![
-        cp("Fold Lines", "window.panel", json!({ "panel": ID })),
+        cp("Fold Lines", "window.panel", json!({ "panel": ID, "toggle": true })),
         Sep,
         make("Make Cut Line", "cut"),
         make("Make Crease Line", "crease"),

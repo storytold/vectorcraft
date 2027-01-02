@@ -345,6 +345,29 @@ fn the_more_quick_actions_unite_row_shows_the_shortcut_for_a_permanent_unite() {
     assert_eq!(panel.menu_item_shortcut("Unite"), None);
 }
 
+/// Clicks `button` of `panel` while the panel `shown` is closed and while it floats: after both clicks it is in view.
+#[track_caller]
+pub(super) fn assert_button_shows(panel: &mut Panel, button: &str, shown: &str) {
+    panel.app().run("window.panel.float", json!({"panel": shown})).unwrap();
+    panel.app().run("window.panel.close", json!({"panel": shown})).unwrap();
+    for before in ["closed", "floating"] {
+        assert_eq!(crate::panel_docking::visible(&panel.app(), shown), before == "floating", "{shown}");
+        panel.click(button);
+        panel.frame();
+        assert!(crate::panel_docking::visible(&panel.app(), shown), "{button} while {shown} is {before}");
+    }
+}
+
+/// The More options button of the Pathfinder section opens the closed Pathfinder panel, and leaves it in view while it
+/// floats.
+#[test]
+fn more_pathfinder_options_never_hides_its_panel() {
+    let mut app = new_app();
+    let squares = [rect(&mut app, 20.0, 20.0, 40.0, 40.0), rect(&mut app, 40.0, 40.0, 40.0, 40.0)];
+    app.run("select.set", json!({"ids": squares})).unwrap();
+    assert_button_shows(&mut Panel::new(app, pathfinder_section), "More Pathfinder options", "pathfinder");
+}
+
 /// #6333: the Unite Quick Action is the Pathfinder panel's Shape Mode. A click unites the paths;
 /// Alt-click makes a compound shape; the Compound Shapes setting swaps the two; selected members of
 /// a compound shape take Add.

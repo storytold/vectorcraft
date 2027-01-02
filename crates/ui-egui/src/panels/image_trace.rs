@@ -623,10 +623,7 @@ fn trace_with(app: &mut VectorcraftApp, preset: &str) {
 
 /// Reveal the editable tracing controls, including fidelity, in the panel's current location.
 pub(crate) fn open_settings(app: &mut VectorcraftApp) {
-    // Icon panels toggle when activated, so an already open flyout must stay open.
-    if app.ui.open_panel.as_deref() != Some("imageTrace")
-        && let Err(e) = app.run("window.panel.activate", json!({ "panel": "imageTrace" }))
-    {
+    if let Err(e) = crate::panel_docking::reveal_panel(app, "imageTrace") {
         app.status(e);
         return;
     }

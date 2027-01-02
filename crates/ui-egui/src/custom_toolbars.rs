@@ -167,8 +167,8 @@ fn blank_name(ui: &UiState) -> String {
 
 /// Floats the panel of toolbar `id` `width` points wide (the dock's float width for it when `width` is
 /// not positive), at the first step from `first` of the cascade
-/// from `from` (16 right and 24 down a step) where no other toolbar's window sits, and shows the
-/// panels, which ends a Tab hide.
+/// from `from` (16 right and 24 down a step) where no other toolbar's window sits, and brings it into
+/// view, which ends a Tab hide.
 fn float_new(app: &mut VectorcraftApp, id: u32, from: [f32; 2], first: u32, width: f32) -> Result<(), String> {
     let layout = panel_docking::layout_of(&app.ui);
     let at = |n: u32| pos2(from[0] + 16.0 * n as f32, from[1] + 24.0 * n as f32);
@@ -177,8 +177,9 @@ fn float_new(app: &mut VectorcraftApp, id: u32, from: [f32; 2], first: u32, widt
         others.filter_map(|b| panel_docking::floating_window(layout, &panel_id(b.id))).any(|w| w.rect.min.distance(p) < 0.5)
     };
     let n = (first..=first + MAX as u32).find(|&n| !sits(at(n))).unwrap_or(first);
-    panel_docking::place_floating(app, &panel_id(id), at(n), width)?;
-    panel_docking::show_panels(app);
+    let panel = panel_id(id);
+    panel_docking::place_floating(app, &panel, at(n), width)?;
+    panel_docking::show_panels_for(app, &panel);
     Ok(())
 }
 
@@ -393,19 +394,19 @@ fn set_shown(app: &mut VectorcraftApp, name: &str, show: Option<bool>) -> Result
     // Shown whether or not Tab hides the panels now: showing one then ends the hide.
     let shown = panel_docking::showing(&app.ui, &panel);
     let show = show.unwrap_or(!shown);
-    if show && !shown {
-        // A hidden panel comes back where it was.
-        app.run("window.panel.dock", json!({ "panel": panel }))?;
-        crate::toolbar::strips_follow(app, &Owner::Toolbar(id), true);
-    } else if !show {
+    if !show {
         crate::toolbar::strips_follow(app, &Owner::Toolbar(id), false);
         close_panels(app, vec![panel]);
         close_drawer(&mut app.ui, &name, None);
+        return Ok(false);
     }
-    if show {
-        panel_docking::show_panels(app);
+    if !shown {
+        // A hidden panel comes back where it was.
+        app.run("window.panel.dock", json!({ "panel": panel }))?;
+        crate::toolbar::strips_follow(app, &Owner::Toolbar(id), true);
     }
-    Ok(show)
+    panel_docking::show_panels_for(app, &panel);
+    Ok(true)
 }
 
 // ---------- docking and floating ----------
@@ -489,10 +490,10 @@ fn dock(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             },
         };
         let ctx = app.ui_ctx.clone();
-        panel_docking::apply(app, ctx.as_ref(), vec![Action::move_panel(panel, to)])?;
+        panel_docking::apply(app, ctx.as_ref(), vec![Action::move_panel(panel.clone(), to)])?;
     }
     // A toolbar where it was asked to go shows too, which ends a Tab hide.
-    panel_docking::show_panels(app);
+    panel_docking::show_panels_for(app, &panel);
     placement(app, &name)
 }
 
@@ -523,7 +524,7 @@ fn float(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     }
     shown_again(app, id, hidden);
     // A toolbar floating already shows too, which ends a Tab hide.
-    panel_docking::show_panels(app);
+    panel_docking::show_panels_for(app, &panel);
     placement(app, &name)
 }
 
@@ -1649,6 +1650,82 @@ mod tests {
             window_frame(&mut app, &ctx, 3.5 + k as f64, 800.0);
             assert!(panel_docking::panels_shown(&app), "{command} ends the hide");
             assert!(shown(&app, "Mine"), "{command}: the other toolbars stay on");
+        }
+    }
+
+    /// Shift+Tab hides the panels and leaves the toolbars. Making, copying, showing, floating or docking a toolbar leaves the
+    /// panels hidden, and the toolbars count as shown.
+    #[test]
+    fn a_toolbar_shows_while_shift_tab_hides_the_panels() {
+        let mut app = app();
+        let ctx = crate::testing::ui_context();
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        for name in ["Mine", "Other"] {
+            app.run("window.toolbar.new", json!({"name": name})).unwrap();
+        }
+        app.run("window.toolbar.custom", json!({"name": "Other", "show": false})).unwrap();
+        window_frame(&mut app, &ctx, 0.0, 800.0);
+        window_frame(&mut app, &ctx, 0.1, 800.0);
+        app.run("window.panels", json!({})).unwrap();
+        for (k, (command, params)) in [
+            ("window.toolbar.new", json!({"name": "Third"})),
+            ("window.toolbar.duplicate", json!({"name": "Mine"})),
+            ("window.toolbar.custom", json!({"name": "Other", "show": true})),
+            ("window.toolbar.dock", json!({"name": "Mine"})),
+            ("window.toolbar.float", json!({"name": "Mine"})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            window_frame(&mut app, &ctx, 1.0 + k as f64, 800.0);
+            app.run(command, params).unwrap_or_else(|e| panic!("{command}: {e}"));
+            window_frame(&mut app, &ctx, 1.5 + k as f64, 800.0);
+            assert!(!panel_docking::panels_shown(&app) && !panel_docking::tab_hidden(&app), "{command}: the panels stay hidden");
+            assert!(shown(&app, "Mine"), "{command}");
+        }
+        let list = app.run("window.toolbar.list", json!({})).unwrap();
+        let toolbars: Vec<_> = list.as_array().unwrap().iter().map(|bar| (bar["name"].as_str().unwrap(), &bar["shown"])).collect();
+        assert_eq!(toolbars, [("Mine", &json!(true)), ("Other", &json!(true)), ("Third", &json!(true)), ("Mine Copy", &json!(true))]);
+
+        app.run("window.panels", json!({})).unwrap();
+        window_frame(&mut app, &ctx, 7.0, 800.0);
+        assert!(panel_docking::panels_shown(&app));
+        app.run("window.panels", json!({})).unwrap();
+        app.run("window.toolbar.custom", json!({"name": "Other", "show": true})).unwrap();
+        window_frame(&mut app, &ctx, 7.1, 800.0);
+        window_frame(&mut app, &ctx, 7.2, 800.0);
+        assert!(!panel_docking::panels_shown(&app));
+        assert!(shown(&app, "Other"));
+    }
+
+    /// Showing a visible toolbar keeps it and the panels in view when Tab is queued by automation or the menu.
+    #[test]
+    fn showing_a_toolbar_cancels_a_queued_tab() {
+        use craft::ui::runtime::commands::{ChromeCommand, CommandSet as _, FireSource};
+
+        for from_menu in [false, true] {
+            let mut app = app();
+            let ctx = crate::testing::ui_context();
+            app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+            app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+            window_frame(&mut app, &ctx, 0.0, 800.0);
+            window_frame(&mut app, &ctx, 0.1, 800.0);
+            if from_menu {
+                let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
+                let raw = egui::RawInput { time: Some(0.2), screen_rect, ..Default::default() };
+                crate::testing::part_frame(&mut app, &ctx, raw, |app, ui| {
+                    commands::fire(ui.ctx(), CommandRef::new(ChromeCommand::TogglePanels.id()), FireSource::Menu);
+                    app.tick(ui.ctx());
+                    app.ui(ui);
+                });
+            } else {
+                assert_eq!(app.run("window.dock", json!({})).unwrap(), json!(false), "the panels are to hide");
+            }
+            assert!(panel_docking::panels_shown(&app) && shown(&app, "Mine"), "Tab takes effect in the next frame");
+            app.run("window.toolbar.custom", json!({"name": "Mine", "show": true})).unwrap();
+            window_frame(&mut app, &ctx, 0.3, 800.0);
+            window_frame(&mut app, &ctx, 0.4, 800.0);
+            assert!(panel_docking::panels_shown(&app) && shown(&app, "Mine"), "The toolbar and panels stay visible (from_menu: {from_menu}).");
         }
     }
 

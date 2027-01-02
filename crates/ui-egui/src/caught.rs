@@ -173,6 +173,8 @@ impl VectorcraftApp {
     /// window. From the second such pass the part that failed stops.
     fn recover_pass(&mut self, ctx: &Context, msg: &str) {
         self.caught_panic(msg);
+        // The panic may have left the shell's pass before its end.
+        crate::panel_docking::end_shell_pass(self);
         if self.window_stopped() && !self.cancel_failing_dialog(ctx) {
             // The window that shows only the error has nothing left to stop, and another pass would panic as this one did.
             return;

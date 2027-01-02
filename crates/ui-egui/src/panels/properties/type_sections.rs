@@ -424,6 +424,37 @@ mod tests {
         assert_eq!(runs_in(&mut panel, 3), (0, 0), "the frames after it replay both sections");
     }
 
+    /// The More options buttons of the Character and Paragraph sections open their closed panel, and leave it in view while it
+    /// floats.
+    #[test]
+    fn more_options_never_hides_its_panel() {
+        let mut panel = selected_type(json!({"x": 40, "y": 140, "text": "Type"}), false);
+        for (button, id) in [("More Character options", "character"), ("More Paragraph options", "paragraph")] {
+            super::super::tests::assert_button_shows(&mut panel, button, id);
+        }
+    }
+
+    /// The tooltip of More Character options names the shortcut of the Character panel, also one that changes while the
+    /// section shows.
+    #[test]
+    fn more_options_names_the_shortcut_of_its_panel() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let button = "More Character options";
+        let shortcuts = ["Cmd+T", "Shift+F11"];
+        let tooltips = shortcuts.map(|keys| crate::keymap::with_keys(button, &[craft::keymap::Chord::parse(keys).unwrap()]));
+        let mut panel = selected_type(json!({"x": 40, "y": 140, "text": "Type"}), false);
+        for (keys, expected) in shortcuts.into_iter().zip(&tooltips) {
+            panel.app().run("shortcuts.set", json!({"id": "panel:character", "shortcut": keys, "force": true})).unwrap();
+            panel.frame_with(vec![egui::Event::PointerGone]);
+            panel.hover(button);
+            panel.advance(2.0);
+            panel.frame();
+            panel.frame();
+            let painted: Vec<_> = tooltips.iter().filter(|text| !panel.painted(text).is_empty()).collect();
+            assert_eq!(painted, [expected], "{keys}: {:?}", panel.texts());
+        }
+    }
+
     /// The whole Properties panel over the type that `text.create` makes from `create`, selected, after the frames that
     /// settle it. With `block`, Dynamic Text is on.
     fn selected_type(create: serde_json::Value, block: bool) -> Panel {

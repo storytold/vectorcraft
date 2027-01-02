@@ -26,12 +26,12 @@ impl OptionsFocus {
     }
 }
 
-/// Brings `panel` into view ([`panel_docking::reveal_tool_panel`]) and asks for the keyboard focus on the first option
-/// of `tool` in it. With no document open the panel has no options to focus.
+/// Brings `panel` into view ([`panel_docking::reveal_panel`]) and asks for the keyboard focus on the first option of
+/// `tool` in it. With no document open the panel has no options to focus.
 pub(crate) fn show(app: &mut VectorcraftApp, tool: &'static str, panel: &'static str) -> Result<Value, String> {
     // A refused command must not leave an earlier request waiting for its panel.
     app.addon_panels.options_focus = None;
-    let shown = panel_docking::reveal_tool_panel(app, panel)?;
+    let shown = panel_docking::reveal_panel(app, panel)?;
     if app.session.active().is_some() {
         app.addon_panels.options_focus = Some(OptionsFocus { tool, panel, flyout_frame: None });
         // The panel can be drawn already in this pass.
@@ -67,10 +67,11 @@ fn focus_main_window(ctx: &egui::Context) {
 }
 
 /// Drops a request that the panel cannot meet as the pass left it, out of view or with no document open, so the panel
-/// does not take the focus later. The layout changes of the pass's commands apply before this.
+/// does not take the focus later. The layout changes of the pass's commands apply before this. A panel hidden by Tab or
+/// Shift+Tab that a command of the pass showed comes into view in the next pass, and its request waits for that.
 pub(crate) fn drop_unmet(app: &mut VectorcraftApp) {
     let Some(request) = &app.addon_panels.options_focus else { return };
-    if app.session.active().is_none() || !panel_docking::panel_body_shown(app, request.panel) {
+    if app.session.active().is_none() || !panel_docking::panel_body_expected(app, request.panel) {
         app.addon_panels.options_focus = None;
     }
 }

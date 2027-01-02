@@ -105,7 +105,7 @@ fn adjustment_names(lang: crate::i18n::Lang) -> Vec<String> {
 pub fn menu() -> Vec<Node> {
     let cmd = |(label, id, p): (&'static str, &'static str, Value)| cp(label, id, p);
     vec![
-        cp("Color Effects Panel", "window.panel", json!({ "panel": ID })),
+        cp("Color Effects Panel", "window.panel", json!({ "panel": ID, "toggle": true })),
         Sep,
         cp("Exposure…", "effect.dialog", json!({ "effect": "addon.color.exposure" })),
         cp("Desaturate", "effect.apply", json!({ "effect": "addon.color.desaturate" })),

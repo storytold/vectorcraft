@@ -1360,7 +1360,7 @@ pub fn show_on_shape_creation(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if !drawn || !app.session.prefs.show_on_shape_creation || app.ui.screen_mode >= 3 || visible(app, "transform") {
         return;
     }
-    match app.run("window.panel", json!({ "panel": "transform" })) {
+    match app.run("window.panel", json!({ "panel": "transform", "toggle": false })) {
         Ok(_) => ctx.request_repaint(),
         Err(e) => app.status(e),
     }

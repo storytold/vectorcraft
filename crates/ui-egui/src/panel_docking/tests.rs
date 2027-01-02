@@ -15,6 +15,7 @@ mod font_menu;
 mod layers_keys;
 mod layers_locate;
 mod properties_popovers;
+mod reveal;
 mod slim_strip;
 mod stop_popover;
 mod tool_options;
@@ -1524,7 +1525,13 @@ fn presentation_panel_command_reports_unavailable_without_mutating_layout() {
     assert_eq!(checked(&h, &item), Some(false), "no check mark in Presentation Mode");
     let state = |h: &Harness| (h.layout(), panels_shown(&h.app), h.app.ui.open_panel.clone(), h.app.ui.dock_workspace.hidden().len());
     let before = state(&h);
-    for params in [item.clone(), json!({"panel": "layers"}), json!({"panel": "swatches"}), json!({"panel": "brushes"})] {
+    for params in [
+        item.clone(),
+        json!({"panel": "layers"}),
+        json!({"panel": "swatches"}),
+        json!({"panel": "swatches", "toggle": false}),
+        json!({"panel": "brushes"}),
+    ] {
         let error = h.app.run("window.panel", params.clone()).unwrap_err();
         assert_eq!(error, "panels can't be shown in Presentation Mode", "{params}");
         assert_eq!(state(&h), before, "{params} changed nothing");

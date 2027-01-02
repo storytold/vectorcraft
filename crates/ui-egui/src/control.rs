@@ -16,7 +16,7 @@
 //!   `ui.capsLock`: real input queued on the window host ([`synthetic::input_method`]), answered
 //!   once it was processed; `ui.drag {x, y, toX, toY, steps?}` is a held click, moves and a release
 //! - `ui.find`: the controls of the window's access tree that match a name or role
-//! - `ui.set {brightness?, panel?, dockTab?, rulers?, outline?, …}`
+//! - `ui.set {brightness?, panel?, status?, rulers?, outline?, …}`: the view flags, the panel in view and the status text
 //! - `ui.dialog.set` / `ui.dialog.confirm` / `ui.dialog.cancel`: answered by
 //!   `craft::automation::dialogs::dialog_reply` for the dialog asked for (`dialog`, default `"top"`), and by
 //!   `dialogs::simplify_slider::dialog_method` for the Simplify and Smooth sliders. A set with an `action` replies
@@ -1652,7 +1652,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             synthetic_input(app, ctx, method, &input_params(method, p))
         }
         "ui.find" => find_control(ctx, method, p),
-        "ui.set" => set_ui(app, p),
+        "ui.set" => wrap(set_ui(app, p)),
         "ui.dialog.set" | "ui.dialog.confirm" | "ui.dialog.cancel" if !p.is_object() && !p.is_null() => err("params must be an object"),
         "ui.dialog.set" | "ui.dialog.confirm" | "ui.dialog.cancel" => {
             // Create Object Mosaic and Width Point convert against the selection as it is now, and Transform Each limits its
@@ -2274,27 +2274,29 @@ fn queue_drag(app: &VectorcraftApp, ctx: &egui::Context, p: &Value) -> Result<()
     release.inject(&host, egui::ViewportId::ROOT, &map)
 }
 
-/// `ui.set`: view flags, panels and status.
-fn set_ui(app: &mut VectorcraftApp, p: &Value) -> Reply {
-    let s = |k: &str| p.get(k).and_then(Value::as_str);
-    // A flag of the wrong type is refused before anything is set.
-    let flags = ["rulers", "outline", "grid", "smartGuides", "boundingBox", "controlBar", "imageTracePreview"];
-    if let Some(e) = flags.iter().find_map(|k| crate::menus::opt_bool(p, k).err()) {
-        return err(e);
+/// `ui.set`: view flags, panels and status. An unknown name and a value of the wrong type are refused before anything is set,
+/// and the first command that fails ends the request with its error.
+fn set_ui(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    use crate::menus::{only_params, opt_bool, opt_text};
+    const FLAGS: [&str; 8] = ["rulers", "outline", "grid", "smartGuides", "boundingBox", "controlBar", "imageTracePreview", "closePanel"];
+    only_params(p, &[&["brightness", "panel", "status"][..], &FLAGS[..]].concat())?;
+    let (brightness, panel, status) = (opt_text(p, "brightness")?, opt_text(p, "panel")?, opt_text(p, "status")?);
+    for flag in FLAGS {
+        opt_bool(p, flag)?;
     }
     // Outline is a setting of the active document's view: without one, nothing is set.
     if p.get("outline").is_some_and(Value::is_boolean) && app.session.active().is_none() {
-        return err("no document");
+        return Err("no document".into());
     }
-    let mut r = Ok(Value::Null);
-    if let Some(b) = s("brightness") {
-        r = app.run("window.brightness", json!({"brightness": b}));
+    let mut done = Value::Null;
+    if let Some(brightness) = brightness {
+        done = app.run("window.brightness", json!({"brightness": brightness}))?;
     }
-    if let Some(pn) = s("panel") {
-        r = app.run("window.panel", json!({"panel": pn}));
+    if let Some(panel) = panel {
+        done = app.run("window.panel", json!({"panel": panel, "toggle": false}))?;
     }
-    if let Some(st) = s("status") {
-        app.status(st);
+    if let Some(status) = status {
+        app.status(status);
     }
     for (k, flag) in [
         ("rulers", "view.rulers"),
@@ -2312,7 +2314,7 @@ fn set_ui(app: &mut VectorcraftApp, p: &Value) -> Reply {
                 _ => app.ui.view.bounding_box,
             };
             if cur != want {
-                r = app.run(flag, json!({}));
+                done = app.run(flag, json!({}))?;
             }
         }
     }
@@ -2320,10 +2322,10 @@ fn set_ui(app: &mut VectorcraftApp, p: &Value) -> Reply {
         app.ui.control_bar = v;
     }
     if let Some(v) = p.get("imageTracePreview").and_then(Value::as_bool) {
-        r = app.run("imageTrace.preview", json!({"on": v}));
+        done = app.run("imageTrace.preview", json!({"on": v}))?;
     }
-    if p.get("closePanel").is_some() {
+    if p.get("closePanel").and_then(Value::as_bool) == Some(true) {
         app.ui.open_panel = None;
     }
-    wrap(r)
+    Ok(done)
 }
