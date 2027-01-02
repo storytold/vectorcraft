@@ -287,6 +287,14 @@ fn in_lines(path: &BezPath, tolerances: &[f64]) -> Option<BezPath> {
         let tolerance = if wider > 1.0 { few.min(tolerance * wider) } else { tolerance };
         if (bend > 0.0 && tolerance < COARSE) || bend > MAX_BEND || bend.is_nan() {
             divided = true;
+            // A curve gets the same lines in either of its two forms.
+            let el = match el {
+                PathEl::QuadTo(a, p) => {
+                    let cubic = QuadBez::new(from, a, p).raise();
+                    PathEl::CurveTo(cubic.p1, cubic.p2, cubic.p3)
+                }
+                el => el,
+            };
             craft_geom::flatten([PathEl::MoveTo(from), el], tolerance, |line| {
                 if matches!(line, PathEl::LineTo(_)) {
                     fine.push(line);
@@ -2007,6 +2015,39 @@ mod tests {
         let curved: Vec<f64> = path.iter().zip(tolerances).filter(|(el, _)| matches!(el, PathEl::CurveTo(..))).map(|(_, t)| t).collect();
         let [outer, shared, same, far] = curved[..] else { panic!("four curves, not {curved:?}") };
         assert!(outer == shared && shared == same && same < far, "{curved:?}");
+    }
+
+    /// The corners along an edge that two shapes share are the same when one has it as a quadratic curve and the
+    /// other as a cubic curve in the other direction.
+    #[test]
+    fn the_two_forms_of_a_shared_edge_have_the_same_corners() {
+        let quad = QuadBez::new((0.0, 0.3), (17.0, 12.3), (40.0, 0.3));
+        let cubic = quad.raise();
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.line_to(quad.p0);
+        path.quad_to(quad.p1, quad.p2);
+        path.close_path();
+        path.move_to(cubic.p3);
+        path.curve_to(cubic.p2, cubic.p1, cubic.p0);
+        path.line_to((0.0, 20.0));
+        path.close_path();
+        let drawn = in_lines(&path, &[]).expect("they are made into lines");
+        // The corners on the shared edge of each subpath, from left to right.
+        let mut edges = [vec![], vec![]];
+        let mut part = 0;
+        for el in drawn.iter() {
+            match el {
+                PathEl::ClosePath => part += 1,
+                PathEl::MoveTo(p) | PathEl::LineTo(p) if p.y > 0.0 && p.y < 20.0 => edges[part].push(p),
+                _ => {}
+            }
+        }
+        edges[1].reverse();
+        let [first, second] = edges;
+        assert!(first.len() > 8 && first.len() == second.len(), "{} and {} corners", first.len(), second.len());
+        let apart = first.iter().zip(&second).map(|(a, b)| a.distance(*b)).fold(0.0, f64::max);
+        assert!(apart < 1e-9, "{apart} apart");
     }
 
     /// A dot in the corner between four pixels covers half of each.
