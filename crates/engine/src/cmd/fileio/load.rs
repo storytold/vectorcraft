@@ -622,6 +622,17 @@ pub fn check_opens_placeholder(name: &str, bytes: &Arc<Vec<u8>>, opened: &vector
     load_shared_with(name, bytes, opts).map(|_| ())
 }
 
+/// Checks that `file.place` with `opts` has art to place from the file `name` of `bytes`, read as `opened`, none of
+/// whose pages holds art of its own ([`super::any_page_holds_art`]). Its art is then in its editing data alone, which has to
+/// open ([`check_opens_placeholder`]). With `editing_data` off a place reads only the pages, so the error is the one of a
+/// placeholder, also for a file whose VectorCraft document `document.open` restores ([`page_or_editing_data`]).
+pub fn check_places_placeholder(name: &str, bytes: &Arc<Vec<u8>>, opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Result<()> {
+    if !opts.editing_data {
+        return Err(err(vectorcraft_pdf::PdfError::PlaceholderOnly));
+    }
+    check_opens_placeholder(name, bytes, opened, opts)
+}
+
 /// The note on a file opened from its editing data because its PDF part can't be read (`e`).
 fn unread_pdf_part(e: &EngineError) -> String {
     format!("the PDF part couldn't be read ({e}): the file opened from its editing data")

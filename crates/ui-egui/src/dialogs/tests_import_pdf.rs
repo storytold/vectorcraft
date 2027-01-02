@@ -681,15 +681,13 @@ fn placing_a_pdf_page_asks_for_the_page_and_crop_box() {
 }
 
 /// The dialog of a place starts with the crop box given as `crop` or as `cropTo`, which wins over `crop`, and OK places with
-/// it. Without one, or with null, it starts with the crop box of the page.
+/// it. Without one, it starts with the crop box of the page.
 #[test]
 fn the_place_dialog_starts_with_the_crop_box_given() {
     for (given, shown, size) in [
         (json!({"crop": "art"}), "art", (true, 50.0, 60.0)),
         (json!({"cropTo": "bounding"}), "bounding", (false, 40.0, 40.0)),
         (json!({"cropTo": "art", "crop": "bounding"}), "art", (true, 50.0, 60.0)),
-        (json!({"cropTo": null, "crop": "bounding"}), "bounding", (false, 40.0, 40.0)),
-        (json!({"cropTo": null}), "crop", (true, 200.0, 200.0)),
         (json!({}), "crop", (true, 200.0, 200.0)),
     ] {
         let mut app = app();
@@ -714,6 +712,9 @@ fn a_place_with_a_wrong_crop_box_or_editing_data_opens_no_dialog() {
             (json!({"crop": "box"}), "cropTo"),
             (json!({"cropTo": "box"}), "cropTo"),
             (json!({"cropTo": 5}), "cropTo"),
+            (json!({"cropTo": null}), "`cropTo` must be a string"),
+            (json!({"cropTo": null, "crop": "bounding"}), "`cropTo` must be a string"),
+            (json!({"cropTo": "art", "crop": null}), "`crop` must be a string"),
             (json!({"editingData": "never"}), "editingData"),
             (json!({"embeddedFonts": "no"}), "embeddedFonts"),
         ] {

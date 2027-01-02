@@ -1281,8 +1281,8 @@ fn judge(app: &mut VectorcraftApp, s: &mut State) -> Result<Next, String> {
 /// Opens the file at `path` in place of the locked file and returns whether it has pages to pick
 /// ([`State::unlock`]). A large unencrypted file of format `pdf` with a page count stays on disk.
 /// Other files are read whole, with the typed password if needed, so `.ai` and `.ait` placeholder
-/// pages can be checked first. `s` keeps its file when the replacement can't be read or unlocked
-/// or has only placeholder pages and unreadable editing data.
+/// pages can be checked first. `s` keeps its file when the replacement can't be read or unlocked,
+/// or has only placeholder pages and editing data that is unreadable or that the place leaves out.
 fn unlock_other(app: &mut VectorcraftApp, s: &mut State, place: &Value, path: String) -> Result<bool, String> {
     if !is_pdf_place_extension(&fileio::extension(&path)) {
         return Err(NOT_A_PDF.into());
@@ -1326,7 +1326,7 @@ fn unlock_other(app: &mut VectorcraftApp, s: &mut State, place: &Value, path: St
     {
         let asked = State { password: password.clone(), ..s.clone() };
         let options = fileio::LoadOptions { password: asked.password(), ..asked.given_options()? };
-        fileio::check_opens_placeholder(&path, &bytes, opened, &options).map_err(|e| e.to_string())?;
+        fileio::check_places_placeholder(&path, &bytes, opened, &options).map_err(|e| e.to_string())?;
     }
     s.replace_file(app, path, Held::Bytes(bytes), origin);
     s.password = password;
