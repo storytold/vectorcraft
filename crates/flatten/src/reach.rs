@@ -62,6 +62,10 @@ const FEW: usize = 64;
 /// for each of the two, which is enough where they are not looked up in [`Cells`].
 const CONTOUR_LOOKS: usize = 16;
 
+/// The most comparisons it takes, for each area whose bounds come near those of another one, to look for
+/// those with a line near it.
+const OVER_LOOKS: usize = 256;
+
 #[cfg(test)]
 thread_local! {
     /// How many times [`Outline::roomy`] has looked for room around a contour on this thread.
@@ -265,6 +269,21 @@ impl Cells {
                     list.push(i);
                 }
             }
+        }
+        cells
+    }
+
+    /// The cells of the lines of all `outlines`. Each lists the outlines that have a line in it instead of
+    /// the lines.
+    fn of_areas(outlines: &[Outline]) -> Self {
+        let lines = || outlines.iter().enumerate().flat_map(|(i, outline)| outline.lines.iter().map(move |l| (i, l)));
+        let mut cells = Self::new(&lines().map(|(_, l)| (l.a, l.b)).collect::<Vec<_>>());
+        let areas: Vec<usize> = lines().map(|(i, _)| i).collect();
+        for list in &mut cells.lists {
+            for entry in list.iter_mut() {
+                *entry = areas.get(*entry).copied().unwrap_or_default();
+            }
+            list.dedup();
         }
         cells
     }
@@ -605,14 +624,28 @@ impl Outline {
     fn clear(&self, a: Point, b: Point, most: usize, work: &mut usize) -> f64 {
         /// How near a line can come to the way, in points: more than rounding can move either.
         const TOUCH: f64 = 1e-6;
+        self.clear_by(a, b, TOUCH, most, work)
+    }
+
+    /// How many of the `steps` from `a` to `b` come before the first line of the outline ([`Self::clear`]).
+    /// Unless the steps are `straight`, they go along a line of a curve: the places between are then within
+    /// twice [`FLAT`] of the straight way, and less than a step from where they are on it.
+    fn clear_steps(&self, a: Point, b: Point, steps: usize, straight: bool, most: usize, work: &mut usize) -> usize {
+        let clear = if straight { self.clear(a, b, most, work) } else { self.clear_by(a, b, 2.0 * FLAT, most, work) };
+        let count = (clear * steps as f64) as usize;
+        if straight || clear >= 1.0 { count } else { count.saturating_sub(1) }
+    }
+
+    /// [`Self::clear`] up to the first line that comes as near as `touch` to the way.
+    fn clear_by(&self, a: Point, b: Point, touch: f64, most: usize, work: &mut usize) -> f64 {
         let Some(cells) = self.cells.as_ref().filter(|cells| cells.size > 2.0 * STEP) else { return 0.0 };
         // The way is followed in parts no longer than a cell, so only the cells along it are looked at.
         let parts = (a.distance(b) / cells.size).ceil().max(1.0) as usize;
         let place = |i: usize| a.lerp(b, i as f64 / parts as f64);
         let free = |i: usize, left: &mut usize| {
             let (from, to) = (place(i), place(i + 1));
-            let window = Rect::from_points(from, to).inflate(TOUCH, TOUCH);
-            !self.any_near(window, left, |_, l| apart((l.a, l.b), (from, to)) <= TOUCH) && *left > 0
+            let window = Rect::from_points(from, to).inflate(touch, touch);
+            !self.any_near(window, left, |_, l| apart((l.a, l.b), (from, to)) <= touch) && *left > 0
         };
         with_most(most, work, |left| (0..parts).take_while(|i| free(*i, left)).count()) as f64 / parts as f64
     }
@@ -760,6 +793,8 @@ pub(super) struct Areas {
     bounds: Vec<Option<Rect>>,
     index: Columns,
     edges: Vec<Found>,
+    /// Which areas have a line in which place ([`Cells::of_areas`]), made when it is first needed.
+    together: Option<Cells>,
 }
 
 /// The edges of an area.
@@ -850,7 +885,7 @@ impl Areas {
         let bounds: Vec<_> = outlines.iter().map(|o| o.bounds).collect();
         let index = Columns::new(&bounds);
         let edges = outlines.iter().map(|_| Found::Open).collect();
-        Self { outlines, line, first_opaque, margin, bounds, index, edges }
+        Self { outlines, line, first_opaque, margin, bounds, index, edges, together: None }
     }
 
     /// `path`, the outline of area `k`, extended under the opaque areas painted after it: up to
@@ -874,6 +909,7 @@ impl Areas {
         }
         let window = self.window(k)?;
         // Those with nothing but their bounds near it don't matter.
+        let over = self.beside(k, over, work);
         let over: Vec<usize> = over.into_iter().filter(|i| self.outlines.get(*i).is_some_and(|o| o.meets(window, work))).collect();
         for &i in &over {
             if !self.find_edges(i, most, work) {
@@ -955,6 +991,36 @@ impl Areas {
         found
     }
 
+    /// Those of `over`, in ascending order, with a line near one of area `k`: only these can matter for how far
+    /// it goes. All of them when there are a [`FEW`] at most, and when it takes more than [`OVER_LOOKS`]
+    /// comparisons for each to find out.
+    fn beside(&mut self, k: usize, over: Vec<usize>, work: &mut usize) -> Vec<usize> {
+        if over.len() <= FEW {
+            return over;
+        }
+        let Some(outline) = self.outlines.get(k) else { return over };
+        let cells = self.together.get_or_insert_with(|| Cells::of_areas(&self.outlines));
+        let far = REACH + self.margin + STEP;
+        let mut found = vec![false; over.len()];
+        let looked = with_most(over.len() * OVER_LOOKS, work, |left| {
+            for l in &outline.lines {
+                for list in cells.lists_in(Rect::from_points(l.a, l.b).inflate(far, far)) {
+                    spend(left, 1 + list.len());
+                    for i in list {
+                        if let Some(there) = over.binary_search(i).ok().and_then(|at| found.get_mut(at)) {
+                            *there = true;
+                        }
+                    }
+                    if *left == 0 {
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+        if looked { over.into_iter().zip(found).filter_map(|(i, there)| there.then_some(i)).collect() } else { over }
+    }
+
     /// The area of `near`, all those near one area, at `p`: `likely` if that is one of those there.
     fn at(&self, p: Point, near: &[usize], likely: Option<usize>, work: &mut usize) -> Option<usize> {
         let place = Rect::from_points(p, p);
@@ -1014,14 +1080,13 @@ impl Areas {
                 let look = given - *work;
                 likely = now.or(likely);
                 let (mut start, mut a) = (l.t.0, l.a);
-                // The area beyond the first step of a straight line also lies beyond the next ones, up to
-                // where its outline comes in the way. Looking for that place takes at most half of what
-                // looking at those steps takes when each takes as much as the first.
+                // The area beyond the first step of a line also lies beyond the next ones, up to where its
+                // outline comes in the way. Looking for that place takes at most half of what looking at
+                // those steps takes when each takes as much as the first.
                 let straight = outline.curves.get(l.curve).is_some_and(|c| c.straight);
-                let there = now.filter(|_| steps > 2 && straight).and_then(|i| self.outlines.get(i));
+                let there = now.filter(|_| steps > 2).and_then(|i| self.outlines.get(i));
                 let most = look.saturating_mul(steps - 1) / 2;
-                let clear = there.map_or(0.0, |o| o.clear(outside(middle_of(0)), outside(middle_of(steps - 1)), most, work));
-                let same = (clear * (steps - 1) as f64) as usize;
+                let same = there.map_or(0, |o| o.clear_steps(outside(middle_of(0)), outside(middle_of(steps - 1)), steps - 1, straight, most, work));
                 let mut at = middle_of(same);
                 let mut beyond = |t: f64| {
                     let found = self.at(outside(t), near, likely, work);
@@ -2457,6 +2522,48 @@ mod tests {
                 assert!(holds(0.01) && !holds(-0.01), "at {at}, mirrored {mirrored}, reversed {reversed}");
             }
         }
+    }
+
+    /// What lies beyond a curve is found with a small part of the comparisons that looking at each of its
+    /// steps takes.
+    #[test]
+    fn the_steps_of_a_gentle_curve_are_not_all_looked_at() {
+        let disc = shapes::ellipse(Rect::new(0.0, 0.0, 400.0, 400.0));
+        let mut hole = disc.clone();
+        hole.reverse();
+        let mut around = shapes::rectangle(Rect::new(-50.0, -50.0, 450.0, 450.0));
+        around.subpaths.extend(hole.subpaths);
+        let mut areas = Areas::new([(&disc, 0), (&around, 0)].into_iter(), 1, 0.25);
+        let given = 10_000_000;
+        let mut work = given;
+        assert!(areas.find_edges(0, given, &mut work));
+        let edges = areas.edges_of(0);
+        assert!(edges.len() > FEW && edges.iter().all(|e| e.beyond == Some(1)), "{} edges", edges.len());
+        let steps = (edges.iter().map(|e| e.a.distance(e.b)).sum::<f64>() / STEP) as usize;
+        assert!(given - work < 4 * steps, "{} comparisons for {steps} steps", given - work);
+    }
+
+    /// Of 149 slanted strips over one that all have their bounds near it, only those with a line near it are
+    /// looked at, and it goes as far as [`REACH`] under the next one.
+    #[test]
+    fn areas_with_only_their_bounds_near_are_left_out() {
+        let side = |x: f64| (0..=100).map(move |i| 2.0 * f64::from(i)).map(move |y| Point::new(x + y, y));
+        let strip = |i: i32| {
+            let x = f64::from(i);
+            PathData::single(SubPath::polyline(&side(x).chain(side(x + 1.0).rev()).collect::<Vec<_>>(), true))
+        };
+        let strips: Vec<_> = (0..200).map(strip).collect();
+        let mut areas = Areas::new(strips.iter().map(|path| (path, 0)), 0, 0.25);
+        let (k, mut work) = (50, 10_000_000);
+        let over: Vec<usize> = areas.near(k, &mut work).into_iter().filter(|i| *i > k).collect();
+        assert_eq!(over.len(), 149);
+        let beside = areas.beside(k, over, &mut work);
+        assert!(beside.starts_with(&[51, 52]) && beside.len() < 20, "{beside:?}");
+
+        let wide = areas.extended(k, &strips[k], &mut work).unwrap();
+        let wide = Outline::new(&wide, MAX_LINES).unwrap();
+        let holds = |away: f64| wide.holds(Point::new(151.0, 100.0) + Vec2::new(1.0, -1.0) * (away / 2.0_f64.sqrt()), &mut 100_000);
+        assert!(holds(0.96) && !holds(1.04));
     }
 
     /// An area whose outline takes more lines than there may be is left out, and those painted after
