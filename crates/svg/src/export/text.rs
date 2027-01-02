@@ -1141,9 +1141,7 @@ impl Writer<'_> {
                 && face.glyph_for_sequence(c, selector).is_some_and(|gid| gid != face.glyph_for(c))
         };
         if used.chars.plain_sequences.iter().any(picks) {
-            self.warn(&format!(
-                "type in {name} is set by a Standard composer, which doesn't draw the forms that variation selectors pick: viewers show those forms"
-            ));
+            self.warn(&format!("some type in {name} is drawn without the forms that variation selectors pick: viewers may show those forms"));
         }
         Some(font)
     }

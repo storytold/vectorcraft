@@ -828,6 +828,56 @@ fn standard_variation_warning_uses_the_base_characters_style() {
     }
 }
 
+/// A letter keeps its usual form when its variation selector has another fill or follows a soft hyphen. Where
+/// other type in the font is drawn in the selected form, one warning says that viewers may show it there too. A
+/// selector in another font gives no warning. The font has no space, so the layout may have no glyph for the
+/// selector.
+#[test]
+fn a_selector_shaped_apart_from_its_character_warns_where_the_font_has_the_form() {
+    use skrifa::MetadataProvider;
+    use vectorcraft_doc::Composer;
+    use vectorcraft_text::test_fonts::{limited_font, source_sans_gid, with_variation_sequences};
+    const FAMILY: &str = "Split Fill Variation Test";
+    let font = limited_font(FAMILY, "SplitFillVariationTest-Regular", "Hx").unwrap();
+    let font = with_variation_sequences(&font, &[('H', '\u{fe00}', source_sans_gid('n'))]).unwrap();
+    let db = vectorcraft_text::FontDb::global();
+    assert_eq!(db.add_font(font), 1);
+    let usual = db.face(FAMILY, "Regular").unwrap().glyph_for('H');
+
+    let st = style(FAMILY, "Regular");
+    let red = CharStyle { fill: Paint::solid(Color::rgb8(255, 0, 0)), ..st.clone() };
+    let other_font = style("Source Sans 3", "Regular");
+    let paired = || text(Point::new(20.0, 120.0), &[("H\u{fe00}", st.clone())]);
+    let split_fill = [("H", st.clone()), ("\u{fe00}", red)];
+    let cases = [
+        ("another fill, alone", split_fill.to_vec(), false, 0),
+        ("another fill", split_fill.to_vec(), true, 1),
+        ("a soft hyphen", vec![("H\u{ad}\u{fe00}", st.clone())], true, 1),
+        ("another font", vec![("H", st.clone()), ("\u{fe00}", other_font)], true, 0),
+    ];
+    for (case, runs, beside_paired, warnings) in cases {
+        let mut apart = text(Point::new(20.0, 60.0), &runs);
+        let NodeKind::Text(t) = &mut apart.kind else { panic!("type") };
+        t.edit_paras(Some(0..1), |p| p.composer = Composer::EveryLine);
+        let laid = vectorcraft_text::laid_out(t);
+        assert_eq!(laid.glyphs.iter().find(|g| g.byte == 0).map(|g| g.gid), Some(usual), "{case}: the canvas");
+        let mut d = Document::new(300.0, 200.0);
+        add(&mut d, apart);
+        if beside_paired {
+            add(&mut d, paired());
+        }
+
+        let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+        let fonts = embedded(&o.svg);
+        let copies: Vec<_> = fonts.iter().filter(|f| f.0.contains(FAMILY)).collect();
+        assert_eq!(copies.len(), 1, "{case}: {:?}", o.warnings);
+        let copy = skrifa::FontRef::new(&copies[0].2).unwrap();
+        assert_eq!(copy.charmap().map_variant('H', '\u{fe00}').is_some(), beside_paired, "{case}");
+        let warned = o.warnings.iter().filter(|w| w.contains(FAMILY) && w.contains("variation selectors")).count();
+        assert_eq!(warned, warnings, "{case}: {:?}", o.warnings);
+    }
+}
+
 /// Two fonts of one family and style that a document carries for different type are each embedded
 /// under a family name of their own.
 #[test]

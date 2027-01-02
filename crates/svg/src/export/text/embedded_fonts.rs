@@ -2,8 +2,8 @@
 //! layout features for them.
 
 use super::{
-    Arc, BTreeMap, BTreeSet, FontDb, FontFace, HashMap, TextObject, drawn_hyphen, own_paint, shown_repeat, shown_text, standard_paragraphs,
-    without_soft_hyphens, xml_text_char,
+    Arc, BTreeMap, BTreeSet, FontDb, FontFace, HashMap, TextObject, drawn_hyphen, own_paint, shown_repeat, standard_paragraphs, without_soft_hyphens,
+    xml_text_char,
 };
 use vectorcraft_doc::Document;
 use vectorcraft_text::embed::{Embedding, variation_sequences};
@@ -19,7 +19,9 @@ pub(super) struct FontChars {
     /// The characters drawn in the form that a variation selector after them picks, and the selector
     /// ([`vectorcraft_text::embed::variation_sequences`]).
     pub(super) sequences: BTreeSet<(char, char)>,
-    /// The sequences of characters that a Standard composer draws in their usual form.
+    /// The sequences whose characters are drawn in their usual form: those of complex scripts that a
+    /// Standard composer sets, and those whose selector is shaped apart from its character, as in a
+    /// run with another fill.
     pub(super) plain_sequences: BTreeSet<(char, char)>,
     /// The characters of `written` and `composed` in the type that may use the font's layout features: all
     /// but `unshaped`.
@@ -141,23 +143,24 @@ pub(super) fn used_fonts(t: &TextObject, lay: &TextLayout) -> Vec<UsedFont> {
             let set = if usual_form { &mut chars.plain_sequences } else { &mut chars.sequences };
             set.insert((c, selector));
         }
-        // A selector in its own cluster follows the last character written on the same line.
-        if standard
-            && let Some(selector) = without_soft_hyphens(src).find_map(|(_, c)| xml_text_char(c))
-            && let Some(line) = lay.lines.get(g.line)
-            && let Some(before) = plain.get(line.start..g.byte)
-            && let Some((offset, base)) = without_soft_hyphens(before).rev().find_map(|(offset, c)| xml_text_char(c).map(|c| (offset, c)))
+        // A selector outside the glyph's cluster picks no form of its character. Type in another font is
+        // shaped apart in viewers too.
+        if let Some(base) = shown.chars().rev().find_map(xml_text_char)
+            && let Some((at, next)) = written_after(&plain, lay, g)
+            && first.get(run_ends.partition_point(|&end| end <= at)) == Some(&run)
         {
-            let pair: String = [base, selector].into_iter().collect();
-            if variation_sequences(&pair).next().is_some()
-                && let Some(run) = t.runs.get(run_ends.partition_point(|&end| end <= line.start + offset))
-                && let Some(base) = shown_text(base.encode_utf8(&mut [0; 4]), &run.style).chars().next_back()
-            {
-                chars.plain_sequences.insert((base, selector));
-            }
+            chars.plain_sequences.extend(variation_sequences(&String::from_iter([base, next])));
         }
     }
     used
+}
+
+/// The character written after the cluster of glyph `g` on its line, and its byte in `plain`, the text
+/// that `lay` lays out. Soft hyphens are not written. `None` for a glyph that the layout adds to the text.
+fn written_after(plain: &str, lay: &TextLayout, g: &PositionedGlyph) -> Option<(usize, char)> {
+    let end = g.byte + g.len;
+    let rest = plain.get(end..lay.lines.get(g.line)?.end).filter(|_| g.len > 0)?;
+    without_soft_hyphens(rest).find_map(|(offset, c)| Some((end + offset, xml_text_char(c)?)))
 }
 
 /// The ids of the fonts whose layout features some type of `doc` needs. That can be more than the file holds
