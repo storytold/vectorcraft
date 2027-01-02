@@ -35,10 +35,10 @@ const SAME_POINT: f64 = 1e-6;
 /// A path with more than [`MAX_CROSSED`] segments, or with crossings that are too tangled, is looked at from top to
 /// bottom first ([`sweep::winds_both_ways`]). That finds parts with room for a square with sides of about twice
 /// the same error. When it finds none, or takes more than half of [`MAX_WORK`] because very many edges lie side
-/// by side, about [`PLACES`] places on the path are looked at too. A narrower part between these places, and after
-/// a search that took too much a part of any size, can be missed. When the places take more than the rest of the
-/// work, the answer is that of the search from top to bottom, or without one whether the subpaths wind unlike
-/// ([`wind_unlike`]).
+/// by side, about [`PLACES`] places on the path are looked at too. A narrower part between these places can be
+/// missed. When the search took too much, a part of any size between them can be missed. When the places take more
+/// than the rest of the work, the answer is that of the search from top to bottom, or without one whether the
+/// subpaths wind unlike ([`wind_unlike`]).
 pub(crate) fn winds_both_ways(path: &PathData) -> bool {
     let (closed, outlines) = closed_outlines(path);
     let Some(aside) = precision(&outlines) else { return false };
