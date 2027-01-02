@@ -647,6 +647,7 @@ mod tests {
             "    let k = number_given(p, \"k\", C)?.and_then(|mut v| { v = in_range(v, \"k\", (0.0, 1.0), C).ok()?; Some(v.clamp(0.05, 0.95)) });",
             "    let k = number_given(p, \"k\", C)?.and_then(|v| Some(super::in_range(v / 100.0, \"k\", (0.0, 1.0), C).ok()?.clamp(0.05, 0.95)));",
             "    let k = number_given(p, \"k\", C)?.map(|v| -> Result<f64> { in_range(v, \"k\", UNIT, C)?; Ok(v.clamp(0.05, 0.95)) }).transpose()?;",
+            "    let k = number_given(p, \"k\", C)?.map(|v| -> Result<f64> { let _ = size(on && wide) + in_range(v, \"k\", UNIT, C)?; Ok(v.clamp(0.05, 0.95)) }).transpose()?;",
             "    let k = number_given(p, \"k\", C)?.map(|v| -> Result<f64> { if on { draw(); } in_range(v, \"k\", UNIT, C)?; Ok(v.clamp(0.05, 0.95)) }).transpose()?;",
             "    let k = number_given(p, \"k\", C)?.map(|v| in_range(v, \"k\", UNIT, C)).transpose()?.map(|v| v.clamp(0.05, 0.95));",
             "    let k = number_given(p, \"k\", C)?.map(|v| in_range(v, \"k\", UNIT, C)).transpose()?.unwrap_or(0.5).clamp(0.05, 0.95);",

@@ -40,14 +40,19 @@ pub(super) fn needed(files: &[(String, String)], codes: &[Code], specs: &[Spec])
     for (path, name, keys) in &placed {
         functions.entry(name.clone()).or_default().push((path.as_str(), keys.clone()));
     }
-    let imports = parallel::map(codes, |code| scoped_imports(&code.m));
+    let imports = parallel::map(codes, |code| (scoped_imports(&code.m), local_functions(&code.m, &wanted)));
     let keys = |(spec, run): &(&Spec, String)| {
         let (code, at) = (&codes[spec.code], spec.run.0);
         let (modules, _) = inline_modules(&code.m, at);
         // A module does not have the names of the one around it.
         let start = modules.last().map_or(0, |(open, _)| open + 1);
         let can_use = |scope: &Range<usize>| scope.start >= start && scope.contains(&at);
-        let visible: Vec<&str> = imports[spec.code].iter().filter(|(scope, _)| can_use(scope)).map(|(_, path)| path.as_str()).collect();
+        let (imports, locals) = &imports[spec.code];
+        // A function in the block of the command comes before the ones that `placed` has.
+        if locals.iter().any(|(scope, name)| name == run && can_use(scope)) {
+            return None;
+        }
+        let visible: Vec<&str> = imports.iter().filter(|(scope, _)| can_use(scope)).map(|(_, path)| path.as_str()).collect();
         let names: Vec<String> = modules.into_iter().map(|(_, name)| name).collect();
         let keys = of_run(&functions, &in_modules(&code.path, &names), run, &visible)?;
         (!keys.is_empty()).then(|| (spec.id.clone(), keys.clone()))
@@ -57,6 +62,21 @@ pub(super) fn needed(files: &[(String, String)], codes: &[Code], specs: &[Spec])
 
 /// The functions of each name: the file of each, as [`in_modules`] gives it, and the keys that it needs.
 type Functions<'a> = HashMap<String, Vec<(&'a str, BTreeSet<String>)>>;
+
+/// The functions among `wanted` that another block than the one of a module holds, each with that block.
+fn local_functions(m: &[u8], wanted: &HashSet<&str>) -> Vec<(Range<usize>, String)> {
+    let named = words(m, b"fn", 0, m.len()).into_iter().filter_map(|at| {
+        let (from, to) = plain_name(m, skip_ws(m, at + "fn".len()));
+        let name = std::str::from_utf8(&m[from..to]).ok().filter(|name| wanted.contains(name))?;
+        Some((at, name.to_owned()))
+    });
+    named.filter(|&(at, _)| !inline_modules(m, at).1).filter_map(|(at, name)| Some((import_scope(m, at)?, name))).collect()
+}
+
+/// The start of the module that holds `at`: after the `{` of an inline one, or the start of the file.
+pub(super) fn module_start(m: &[u8], at: usize) -> usize {
+    inline_modules(m, at).0.last().map_or(0, |(open, _)| open + 1)
+}
 
 /// The modules with a block around `at`, the outer one first: the `{` and the name of each. Also whether nothing
 /// else, such as a function or an `impl`, is around `at`.
@@ -276,11 +296,17 @@ fn statement_start(before: &[u8], mut at: usize) -> usize {
 
 /// Whether the code after `before`, the start of a statement, can be left out: it is in a closure, an arm or a
 /// condition, or under an attribute. The head of an `if`, a `match`, a `for` or a `while` runs each time the
-/// statement starts.
+/// statement starts. What a closed pair of brackets holds, as in `f(a && b) + `, decides nothing for the code after it.
 fn is_conditional(before: &[u8]) -> bool {
-    before.contains(&b'|')
-        || [&b"&&"[..], b"=>", b"#["].iter().any(|text| contains(before, text))
-        || [&b"else"[..], b"loop", b"async"].iter().any(|word| !words(before, word, 0, before.len()).is_empty())
+    let (mut around, mut at) = (vec![], 0);
+    while let Some(&c) = before.get(at) {
+        around.push(c);
+        let close = if matches!(c, b'(' | b'[' | b'{') { matching(before, at) } else { None };
+        at = close.unwrap_or(at + 1);
+    }
+    around.contains(&b'|')
+        || [&b"&&"[..], b"=>", b"#["].iter().any(|text| contains(&around, text))
+        || [&b"else"[..], b"loop", b"async"].iter().any(|word| !words(&around, word, 0, around.len()).is_empty())
 }
 
 #[cfg(test)]
@@ -444,6 +470,8 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
             format!("mod imported {{\nuse super::own::create;\n{}}}\n", command("b.imported", "create")),
             // This one does not compile without an import, so nothing is known of it.
             format!("mod unknown {{\n{}}}\n", command("b.unknown", "create")),
+            // The function in the block of the command is not read.
+            format!("mod local {{\nuse super::own::create;\nfn all() {{\n{}{}}}\n}}\n", handler("z"), command("b.local", "create")),
         ];
         let files = [("crates/engine/src/cmd/chart.rs".to_owned(), src.concat())];
         let (codes, specs) = specs(&files);
@@ -486,6 +514,9 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
             ("let _ = ready && { true } == bool_req(p, \"x\", C)?;", false),
             ("if ready && { true } == bool_req(p, \"x\", C)? { s.update(); }", false),
             ("let _ = { true } == bool_req(p, \"x\", C)?;", true),
+            // A condition or a closure in brackets that are closed before the read.
+            ("let _ = f64::from(u8::from(has_x && wide)) + f64_req(p, \"x\", C)?;", true),
+            ("let _ = rows.iter().any(|row| row.on) && bool_req(p, \"x\", C)?;", false),
             // The head of a statement with a block runs, and its block can be left out.
             ("match str_req(p, \"x\", C)? { \"a\" => s.a(), _ => s.b() }", true),
             ("if bool_req(p, \"x\", C)? { s.update(); }", true),
