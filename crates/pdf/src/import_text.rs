@@ -912,6 +912,8 @@ pub(crate) struct LineFacts {
     pub undrawn_ink: Vec<Rect>,
     /// [`TextLine::ink_areas`].
     pub ink_areas: Vec<OutlineArea>,
+    /// [`TextLine::has_type3`]. What such glyphs draw is not in [`ink`](Self::ink).
+    pub has_type3: bool,
     /// Horizontal point type: it ended in a space (as a line an editor wrapped in a frame does), or
     /// it [runs on](Self::runs_on).
     pub wraps: bool,
@@ -2734,8 +2736,8 @@ impl TextLine {
     pub fn finish(mut self) -> Option<(TextObject, f32, LineFacts)> {
         self.flush_stroke();
         let ink_turned = self.turned_ink().to_vec();
-        let mut facts =
-            LineFacts { ink: std::mem::take(&mut self.ink), ink_turned, ink_areas: std::mem::take(&mut self.ink_areas), ..LineFacts::default() };
+        let (ink, ink_areas) = (std::mem::take(&mut self.ink), std::mem::take(&mut self.ink_areas));
+        let mut facts = LineFacts { ink, ink_turned, ink_areas, has_type3: self.has_type3, ..LineFacts::default() };
         // Turned along a curve: type on a path through the glyphs.
         let path = if self.curved() { self.baseline_path() } else { None };
         let actual_advance = if path.is_none() && self.upright.is_none() { self.apply_actual_starts() } else { 0.0 };
@@ -4495,6 +4497,7 @@ mod tests {
         assert!(line.outlines_draw_text());
         line.has_type3 = true;
         assert!(!line.outlines_draw_text());
+        assert!(line.finish().is_some_and(|(_, _, facts)| facts.has_type3), "the finished line tells it");
     }
 
     /// Type of its own stroked in a column after a span whose see-through stroke it may touch is a

@@ -2152,10 +2152,13 @@ impl<'p> Builder<'p> {
     /// Adds the type `n`, whose strokes replace the fills below them within `reach`
     /// ([`Self::replaced_fills`]), in one knockout group with the art of its text object there. Warns when
     /// some of the fills may show through it, and adds it on its own when it can't go in such a group or the
-    /// line right before it takes its stroke ([`crate::import_lines::takes_stroke`]).
+    /// line right before it takes its stroke ([`crate::import_lines::takes_stroke`]). Only a line of the same
+    /// layer does, as the lines of each layer are matched apart.
     fn push_replacing_line(&mut self, n: Node, reach: Rect) {
         self.write_glyphs();
-        let last = self.stack.last().and_then(|f| f.children.last()).filter(|_| self.blend == BlendMode::Normal && self.mask.is_none());
+        let plain = self.blend == BlendMode::Normal && self.mask.is_none();
+        let one_layer = self.drawn_groups().last() == Some(&self.current_group());
+        let last = self.stack.last().and_then(|f| f.children.last()).filter(|_| plain && one_layer);
         if last.is_some_and(|below| crate::import_lines::takes_stroke(below, &n, &self.lines)) {
             self.push_node(n);
             return;
@@ -2251,12 +2254,17 @@ impl<'p> Builder<'p> {
         (elements, first)
     }
 
+    /// The optional content group that each object of the open frame was drawn in (`None`: in none).
+    fn drawn_groups(&self) -> &[Option<usize>] {
+        if self.stack.len() == 1 { &self.root_groups } else { self.stack.last().map_or(&[], |frame| &frame.child_groups) }
+    }
+
     /// Returns the lowest index from which all objects can join the knockout group, and whether the
     /// search was complete. A match must include type or a first drawing of a glyph. The search is
     /// incomplete if it hits its limit or stops at overlapping art that may contain a replaced glyph.
     fn replaced_from(&mut self, object: usize, reach: Rect) -> (Option<usize>, bool) {
         let Some(frame) = self.stack.last().filter(|_| self.mask.is_none()) else { return (None, false) };
-        let groups = if self.stack.len() == 1 { &self.root_groups } else { &frame.child_groups };
+        let groups = self.drawn_groups();
         let group = self.current_group();
         let mut looks_left = self.replaced_looks_left;
         let mut from = None;
@@ -4706,7 +4714,7 @@ impl<'p> Builder<'p> {
             fill: if stroke.is_none() { paint } else { None },
             stroke,
         };
-        let over = drawn_in.filter(|_| self.reads_type3_ink()).map(|paint| {
+        let over = drawn_in.filter(|_| self.reads_type3_ink(&text, &look)).map(|paint| {
             self.type3_sizes.read_ink(t3, paint);
             ctm * glyph_transform
         });

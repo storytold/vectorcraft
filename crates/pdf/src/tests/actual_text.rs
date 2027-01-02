@@ -562,6 +562,20 @@ fn actual_text_stays_on_one_line_after_a_nonempty_repeated_page_clip() {
     assert_eq!(lines(&open_artboard_clip_span(&content)), ["A", "BC"]);
 }
 
+/// The box that a space of a Type 3 font paints over one of another color at the same place is kept as art, so
+/// the inner artboard clip isn't empty. One drawn just as before adds nothing to it.
+#[test]
+fn a_type3_space_drawn_again_in_a_repeated_page_clip_counts_if_its_art_is_kept() {
+    for (color, want) in [("1 0 0 rg", &["A", "BC"][..]), ("0 g", &["A", "B", "C"])] {
+        let content = format!(
+            "0 g /Span << /ActualText (ABC) >> BDC q {ROUND_UPPER} BT /F1 20 Tf 10 80 Td (A) Tj ET Q \
+             q {OPEN_PAGE_CLIP} q {OPEN_PAGE_CLIP} BT /T3 20 Tf 10 40 Td ( ) Tj 0 0 Td {color} ( ) Tj ET Q \
+             BT /F1 20 Tf 15.56 40 Td (B) Tj ET Q BT /F1 20 Tf 28.9 40 Td (C) Tj ET EMC"
+        );
+        assert_eq!(lines(&open_artboard_clip_span(&content)), want, "the second space after {color}");
+    }
+}
+
 /// An open path around the artboard.
 const OPEN_PAGE_CLIP: &str = "0 0 m 100 0 l 100 100 l 0 100 l W n";
 
