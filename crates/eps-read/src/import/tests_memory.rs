@@ -563,7 +563,14 @@ fn clips_pattern_cells_and_masks_count_toward_what_a_file_may_draw() {
     // The pattern's two squares and the square it fills, a group, its clipping path and two squares, and an image
     // and its opacity mask.
     let both = format!("{clip} {pattern}");
-    for (body, objects) in [(pattern, 3), (clip, 4), (both.as_str(), 7), (masked, 2)] {
+    // The procedure of `kshow` draws a square and clips what follows to a smaller box. Its two squares are put after
+    // the three glyphs. The second glyph, the third one and the second square each start a group with its clipping
+    // path.
+    let kerned = "/T3 << /FontType 3 /FontMatrix [1 0 0 1 0 0] /FontBBox [0 0 20 20] /Encoding 256 array \
+        /BuildChar {pop pop 30 0 setcharwidth 0 0 20 20 rectfill} >> dup /Encoding get 0 1 255 {1 index exch /a put} for pop \
+        definefont pop /T3 findfont setfont /side 100 def 5 5 moveto \
+        {pop pop 0 0 5 5 rectfill currentpoint /side side 10 sub def 0 0 side side rectclip moveto} (abc) kshow";
+    for (body, objects) in [(pattern, 3), (clip, 4), (both.as_str(), 7), (masked, 2), (kerned, 11)] {
         let saved = super::tests::run_looking(body, |it| it.out.saved);
         let document = super::tests::read(body).document;
         let (held, anchors) = document.native_read_size();

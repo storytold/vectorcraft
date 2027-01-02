@@ -4,11 +4,10 @@
 //! the ruler origin and the objects an edit touches), so a file holding something beyond it could be
 //! opened but not edited: one object, artboard or guide out there made every move fail.
 
-use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use craft_geom::{Point, Rect, Size};
+use craft_geom::{Affine, Point, Rect};
 
 use crate::read_notes::CountedNote;
 use crate::{CanvasKind, Document, Node, NodeId, NodeKind, clipping_path_in};
@@ -32,14 +31,17 @@ pub struct BeyondCanvas {
     pub canvas: CanvasKind,
 }
 
-/// This describes how a document's art fits into another document.
+/// The art of a document as the placement in another document measures it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ArtPlacement {
-    /// The first artboard frames the art when this is true.
-    pub framed: bool,
-    /// The art scales to fit this box when a size is given.
-    pub into: Option<Size>,
-    /// This is the coordinate limit of the destination canvas.
+pub struct PlacementExtent {
+    /// The scale and rotation of the placement, which also moves the art so that the point it is placed by lies
+    /// at the origin.
+    pub xf: Affine,
+    /// The box around the objects that are placed and around their frame, in the document's coordinates.
+    pub placed: Rect,
+    /// That box grown to the objects beside the artboard, which the placement leaves out.
+    pub all: Rect,
+    /// The coordinate limit of the destination canvas.
     pub limit: f64,
 }
 
@@ -139,17 +141,6 @@ fn reach(n: &Node, far: &impl Fn(&Node) -> bool) -> Option<Picked> {
         }
     }
     (!inner.is_empty()).then_some(Picked(inner))
-}
-
-/// The box around the visible objects in `nodes` that have finite bounds. What clips its objects is measured whole.
-fn shown_extent(nodes: &[Arc<Node>]) -> Option<Rect> {
-    nodes.iter().filter(|n| n.visible && !n.is_guide()).fold(None, |extent, n| {
-        let bounds = match clipping(n) {
-            Some(false) => shown_extent(n.children().map(Vec::as_slice).unwrap_or_default()),
-            _ => n.geometric_bounds().filter(|r| rect_in_range(*r, f64::MAX)),
-        };
-        craft_geom::union_opt(extent, bounds)
-    })
 }
 
 /// Does `n`, whose objects beyond the canvas are `found`, clip by a path that reaches beyond it?
@@ -363,49 +354,23 @@ impl Document {
         self.bring_within(CanvasKind::Infinite.coord_limit())
     }
 
-    /// This keeps finite coordinates when the art and its frame fit the destination canvas after scaling
-    /// and centering. Otherwise, it removes anything beyond the infinite canvas.
-    pub fn bring_within_a_canvas_to_place(&mut self, placement: ArtPlacement) -> Vec<String> {
+    /// [`Document::bring_within_a_canvas`] for a document whose art is placed in another one. `measure` gets a
+    /// copy without the coordinates that are not finite, and returns the extent of its art, or `None` when no
+    /// extent limits it. This keeps all finite coordinates when there is no such limit, when the art fits the
+    /// destination canvas, or when the placed part fits and lies beyond the infinite canvas in this document.
+    /// Otherwise, it removes anything beyond the infinite canvas.
+    pub fn bring_within_a_canvas_to_place(&mut self, measure: impl FnOnce(Self) -> Option<PlacementExtent>) -> Vec<String> {
         if !self.has_beyond_canvas(CanvasKind::Infinite) {
             return self.bring_within_a_canvas();
         }
-        let art = self.finite_extent();
-        let board = self.artboards.first().map(|a| a.rect).filter(|_| placement.framed);
-        let frame = board.or_else(|| shown_extent(&self.layers)).or(art);
-        let fits = frame.is_none_or(|frame| {
-            if !rect_in_range(frame, f64::MAX) {
-                return false;
-            }
-            let k = placement.into.map_or(1.0, |into| {
-                [(into.width, frame.width()), (into.height, frame.height())]
-                    .into_iter()
-                    .filter_map(|(side, frame_side)| (frame_side > 1e-9).then_some(side / frame_side))
-                    .reduce(f64::min)
-                    .unwrap_or(1.0)
-            });
-            let x = frame.x0.midpoint(frame.x1);
-            let y = frame.y0.midpoint(frame.y1);
-            let extent = art.map_or(frame, |art| art.union(frame));
-            let reach = (extent.x0 - x).abs().max((extent.x1 - x).abs()).max((extent.y0 - y).abs()).max((extent.y1 - y).abs());
-            in_range(k * reach, placement.limit)
+        let mut finite = self.clone();
+        finite.drop_beyond(f64::MAX);
+        let canvas = CanvasKind::Infinite.coord_limit();
+        let keeps = measure(finite).is_none_or(|art| {
+            let fits = |r: Rect| rect_in_range(art.xf.transform_rect_bbox(r), art.limit);
+            fits(art.all) || (fits(art.placed) && !rect_in_range(art.placed, canvas))
         });
-        self.bring_within(if fits { f64::MAX } else { CanvasKind::Infinite.coord_limit() })
-    }
-
-    /// This returns the box around all objects with finite bounds.
-    fn finite_extent(&self) -> Option<Rect> {
-        let finite = |r: &Rect| rect_in_range(*r, f64::MAX);
-        let extent = Cell::new(None);
-        let measure = |n: &Node| {
-            if let Some(bounds) = n.geometric_bounds().filter(finite) {
-                extent.set(craft_geom::union_opt(extent.get(), Some(bounds)));
-            }
-            false
-        };
-        for layer in &self.layers {
-            reach(layer, &measure);
-        }
-        extent.get()
+        self.bring_within(if keeps { f64::MAX } else { canvas })
     }
 
     /// [`Document::bring_within_a_canvas`], which removes what lies beyond `limit`.
@@ -525,25 +490,43 @@ mod tests {
         }
     }
 
+    /// The box around the objects of `d`.
+    fn extent(d: &Document) -> Rect {
+        let objects = d.layers[0].children().unwrap();
+        objects.iter().filter_map(|n| n.geometric_bounds()).reduce(|a, b| a.union(b)).unwrap()
+    }
+
+    /// The transform that scales by `scale` and puts the center of `frame` at the origin.
+    fn centered(frame: Rect, scale: (f64, f64)) -> Affine {
+        Affine::scale_non_uniform(scale.0, scale.1) * Affine::translate(-frame.center().to_vec2())
+    }
+
     #[test]
     fn a_document_to_place_keeps_far_art_that_can_fit() {
-        let into = Some(Size::new(100.0, 100.0));
+        let (same, small) = ((1.0, 1.0), (1e-7, 1e-7));
         let wide = Some(Rect::new(0.0, 3e9, 3e9, 3e9 + 100.0));
-        let rows = [
-            ("far art", vec![3e9], false, None, None, (0, 0)),
-            ("far art with the artboard", vec![3e9], true, None, None, (1, 0)),
-            ("art too far apart", vec![0.0, 3e9], false, None, None, (1, 0)),
-            ("art too far apart, scaled", vec![0.0, 3e9], false, into, None, (0, 0)),
-            ("art that is not finite", vec![3e9, f64::INFINITY], false, into, None, (1, 0)),
-            ("wide artboard and its art, scaled", vec![3e9 + 10.0], true, into, wide, (0, 0)),
-            ("wide artboard and its art", vec![3e9 + 10.0], true, None, wide, (1, 1)),
+        let rows: [(&str, Vec<f64>, bool, (f64, f64), Option<Rect>, (usize, usize)); _] = [
+            ("far art", vec![3e9], false, same, None, (0, 0)),
+            ("far art with the artboard", vec![3e9], true, same, None, (1, 0)),
+            ("art too far apart", vec![0.0, 3e9], false, same, None, (1, 0)),
+            ("art too far apart, scaled", vec![0.0, 3e9], false, small, None, (0, 0)),
+            ("art too far apart, scaled down in that direction", vec![0.0, 3e9], false, (1000.0, 1e-7), None, (0, 0)),
+            ("art too far apart, scaled down in the other direction", vec![0.0, 3e9], false, (1e-7, 1.0), None, (1, 0)),
+            ("art that is not finite", vec![3e9, f64::INFINITY], false, small, None, (1, 0)),
+            ("wide artboard and its art, scaled", vec![3e9 + 10.0], true, small, wide, (0, 0)),
+            ("wide artboard and its art", vec![3e9 + 10.0], true, same, wide, (1, 1)),
         ];
-        for (what, tops, framed, into, board, (objects, artboards)) in rows {
+        for (what, tops, framed, scale, board, (objects, artboards)) in rows {
             let mut d = doc((10..).zip(&tops).map(|(id, y)| rect(id, *y)).collect());
             if let Some(board) = board {
                 d.artboards[0].rect = board;
             }
-            let notes = d.bring_within_a_canvas_to_place(ArtPlacement { framed, into, limit: MAX_COORD });
+            let notes = d.bring_within_a_canvas_to_place(|d| {
+                let art = extent(&d);
+                let frame = if framed { d.artboards[0].rect } else { art };
+                let all = art.union(frame);
+                Some(PlacementExtent { xf: centered(frame, scale), placed: all, all, limit: MAX_COORD })
+            });
             assert_eq!(notes, BeyondCanvas { objects, artboards, canvas: CanvasKind::Infinite, ..Default::default() }.notes(), "{what}");
             assert_eq!(ids(&d).len(), 1 + tops.len() - objects, "{what}: the layer and its objects");
             if let Some(board) = board.filter(|_| artboards == 0) {
@@ -558,9 +541,28 @@ mod tests {
         let mut hidden = rect(11, 3e9);
         Arc::make_mut(&mut hidden).visible = false;
         let mut d = doc(vec![rect(10, 0.0), hidden]);
-        let notes = d.bring_within_a_canvas_to_place(ArtPlacement { framed: false, into: Some(Size::new(100.0, 100.0)), limit: MAX_COORD });
+        let notes = d.bring_within_a_canvas_to_place(|d| {
+            let all = extent(&d);
+            Some(PlacementExtent { xf: centered(Rect::new(0.0, 0.0, 10.0, 10.0), (10.0, 10.0)), placed: all, all, limit: MAX_COORD })
+        });
         assert_eq!(notes, BeyondCanvas { objects: 1, canvas: CanvasKind::Infinite, ..Default::default() }.notes());
         assert_eq!(ids(&d).len(), 2, "the layer and the visible object");
+    }
+
+    /// An object beside the placed art that does not fit with it is removed, unless the placed art lies beyond
+    /// the infinite canvas too. Without an extent, all finite coordinates stay.
+    #[test]
+    fn far_art_beside_the_placed_art_goes_only_when_the_placed_art_stays() {
+        let rows: [(&str, Option<f64>, usize); _] = [("near", Some(0.0), 1), ("far", Some(3e9), 0), ("no extent", None, 0)];
+        for (what, placed, objects) in rows {
+            let mut d = doc(vec![rect(10, 0.0), rect(11, 3e9)]);
+            let notes = d.bring_within_a_canvas_to_place(|d| {
+                let placed = Rect::new(0.0, placed?, 10.0, placed? + 10.0);
+                Some(PlacementExtent { xf: centered(placed, (1.0, 1.0)), placed, all: extent(&d), limit: MAX_COORD })
+            });
+            assert_eq!(notes, BeyondCanvas { objects, canvas: CanvasKind::Infinite, ..Default::default() }.notes(), "{what}");
+            assert_eq!(ids(&d).len(), 3 - objects, "{what}: the layer and its objects");
+        }
     }
 
     #[test]

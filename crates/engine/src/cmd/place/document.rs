@@ -33,7 +33,7 @@ use vectorcraft_doc::placed_document::{
 use vectorcraft_doc::source::{Source as FileSource, SourceError, need_memory};
 use vectorcraft_doc::source_icc::{InkSource, note_inks, watch_inks};
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{ArtPlacement, ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
+use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
 use vectorcraft_flatten::gradient_inks::noting_inks;
 use vectorcraft_flatten::placed::group;
 use vectorcraft_pdf::CropTo;
@@ -46,6 +46,7 @@ use super::super::library::layers::{FLOWS_BETWEEN_LAYERS, join_layers};
 use super::super::links::{AlternatePaths, LinkBase, OutputSearch};
 use super::super::{EngineError, NodeId, Result, bad};
 use super::PdfArtUse;
+use super::fitting::ArtPlacement;
 use crate::file_access::ScopeHandle;
 
 /// The largest file placed without a look at the free memory, and the largest in the web app (bytes)
@@ -141,11 +142,6 @@ fn crop_to(b: PageBox) -> CropTo {
     }
 }
 
-/// A linked file keeps all finite coordinates because it is read without a destination canvas.
-pub(super) fn placement_of_link() -> ArtPlacement {
-    ArtPlacement { framed: false, into: None, limit: f64::MAX }
-}
-
 /// An artboard of a VectorCraft document, or a page of a PDF or `.ai` file, read as art to place.
 pub(crate) struct DocumentArt {
     /// The document, its layers taken: the art's resources.
@@ -226,7 +222,7 @@ fn opened_document_art(
     // what its PostScript draws.
     // Reading an EPS file can draw the placed documents in it, each read here in turn: what is read
     // is kept on the heap, and shown by a function of its own, so that a level takes little stack.
-    let o = fileio::LoadOptions { placement: Some(placement_of_link()), ..Default::default() };
+    let o = fileio::LoadOptions { placement: Some(ArtPlacement::Linked), ..Default::default() };
     let l = Box::new(fileio::load_with(name, bytes, &o)?);
     loaded_art(l, &file, base.map(|base| (base, hash_bytes(bytes))), page, bounding, cmd)
 }

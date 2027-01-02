@@ -2281,7 +2281,8 @@ on both canvases. A file of another format, such as SVG or PDF, opens on an infi
 lies past 4,000,000 pt. A DXF or DWG drawing that is too large for a standard canvas at its scale is refused with an
 error; `dxf: {"fit": true}` opens it scaled to the artboard. Objects, artboards and guides past 1,000,000,000 pt are removed from an opened, placed or pasted file,
 with a warning that gives their number. For embedded art, `file.place` keeps finite coordinates when the art and its frame
-fit the destination canvas after centering and any scaling from `rect` or `replace`. It reads linked files with all finite coordinates
+fit the destination canvas after centering and any scaling from `rect` or `replace`. Hidden and template layers, which are not placed, do not count, and a scale
+from `replace` that differs between the axes applies to each axis on its own. It reads linked files with all finite coordinates
 and refuses a placement whose resulting frame lies outside the canvas. `clipboard.importSvg` or `clipboard.importPdf` of a file
 with all its objects past 1,000,000,000 pt is an error that gives their number. `document.setup` `canvas` changes it in one undo step, and the same canvas again records nothing. A
 change to `standard` is refused, and changes nothing, while objects, artboards, guides, slices, the ruler origin

@@ -362,11 +362,11 @@ impl SavedSize {
     /// The most a file of one chunk may draw: what a native file may hold, with room for the layers.
     pub const MOST: Self = Self { objects: MAX_READ_NODES - (1 << 10), anchors: MAX_READ_ANCHORS };
 
-    /// An object with `anchors` anchors, in the clips and groups `chain`, drawn after one in those of `before`.
-    /// Each clip or group that the two don't share makes a group, and a clip adds its path.
-    fn of(anchors: usize, chain: &[Arc<Clip>], before: &[Arc<Clip>]) -> Self {
+    /// The groups and clipping paths around an object in the clips and groups `chain`, drawn after one in those of
+    /// `before`. Each clip or group that the two don't share makes a group, and a clip adds its path.
+    fn of_chain(chain: &[Arc<Clip>], before: &[Arc<Clip>]) -> Self {
         let shared = chain.iter().zip(before).take_while(|(a, b)| a.id == b.id).count();
-        chain.iter().skip(shared).fold(Self { objects: 1, anchors }, |size, clip| {
+        chain.iter().skip(shared).fold(Self::default(), |size, clip| {
             let path = clip.region.as_ref().map_or(Self::default(), |(path, _)| Self { objects: 1, anchors: path.elements().len() });
             size.plus(Self { objects: 1, anchors: 0 }).plus(path)
         })
@@ -894,7 +894,8 @@ impl Out {
         let is_near = node.visual_bounds().is_none_or(sane);
         if is_near {
             let before = self.drawn.last().map(|(chain, _)| chain.as_slice()).unwrap_or_default();
-            self.saved = self.saved.plus(SavedSize::of(anchors.unwrap_or(0), &chain, before)).plus(SavedSize::of_mask(&node));
+            let object = SavedSize { objects: 1, anchors: anchors.unwrap_or(0) };
+            self.saved = self.saved.plus(object).plus(SavedSize::of_chain(&chain, before)).plus(SavedSize::of_mask(&node));
         }
         if let Some(note) = self.past_room() {
             self.full = true;
@@ -966,6 +967,24 @@ impl Out {
             })
         });
         taken.collect()
+    }
+
+    /// The groups and clipping paths around the objects drawn since `start`, in the order they are in.
+    pub(in super::super) fn chains_since(&self, start: usize) -> SavedSize {
+        let mut before = start.checked_sub(1).and_then(|i| self.drawn.get(i)).map(|(chain, _)| chain.as_slice()).unwrap_or_default();
+        let mut size = SavedSize::default();
+        for (chain, _) in self.drawn.iter().skip(start) {
+            size = size.plus(SavedSize::of_chain(chain, before));
+            before = chain;
+        }
+        size
+    }
+
+    /// Count the groups and clipping paths around the objects drawn since `start`, which are now in another order,
+    /// in place of the ones they had before ([`Self::chains_since`]).
+    pub(in super::super) fn recount_chains(&mut self, start: usize, had: SavedSize) {
+        let others = SavedSize::default().plus_since(had, self.saved);
+        self.saved = others.plus(self.chains_since(start));
     }
 
     /// The objects drawn, `before` of them, were put in groups or in another order: a clip made

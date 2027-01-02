@@ -174,8 +174,15 @@ fn a_placed_file_keeps_far_art_that_fits_where_it_goes() {
         r#"<rect width="3100000000" height="3100000000"/></svg>"#,
     );
     let cropped_svg = json!({"name": "wide.svg", "crop": "crop", "dataBase64": vectorcraft_format::base64_encode(wide.as_bytes())});
+    let layer = |id: &str, display: &str, art: &str| {
+        let mark = r#"xmlns:i="http://www.inkscape.org/namespaces/inkscape" i:groupmode="layer""#;
+        format!(r#"<g {mark} id="{id}" display="{display}">{art}</g>"#)
+    };
+    // The near square is in a hidden layer, which is not placed.
+    let hidden_layer = svg(&format!("{}{}", layer("hidden", "none", NEAR), layer("shown", "inline", far)));
     let rect = json!([0, 10, 100, 100]);
     let rows: [(&str, Value, (&str, Value)); _] = [
+        ("SVG with a hidden layer", hidden_layer, ("at", json!([50, 60]))),
         ("SVG", svg(far), ("at", json!([50, 60]))),
         ("PDF", pdf, ("at", json!([50, 60]))),
         ("linked PDF", linked_pdf, ("at", json!([50, 60]))),
@@ -210,6 +217,43 @@ fn art_too_large_for_the_canvas_replaces_a_document_placed_small() {
     assert_eq!((objects(&s), canvas_notes(&reply)), (1, vec![]));
     let bounds = s.doc().unwrap().doc.art_bounds().unwrap();
     assert!((bounds.width() - 102_400.0).abs() < 1.0, "{bounds:?}");
+}
+
+/// A box scales the art by the size that it has with its strokes. A wide stroke makes a short line large, and the
+/// box then scales it so small that a hidden object far away is on the canvas too. With a thin stroke it is not.
+#[test]
+fn a_stroke_counts_toward_the_scale_that_keeps_far_art() {
+    for (weight, gone) in [(1000, 0), (1, 1)] {
+        let line = format!(r##"<path d="M0 50H10" fill="none" stroke="#000" stroke-width="{weight}"/>"##);
+        let hidden = |id: &str, x: f64| format!(r#"<rect id="{id}" display="none" x="{x}" y="50" width="1024" height="10"/>"#);
+        let svg = drawing(100.0, &format!(r#"{line}<g id="kept">{}{}</g>"#, hidden("near", 0.0), hidden("far", 3e9)));
+        let data = vectorcraft_format::base64_encode(svg.as_bytes());
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let reply = s.execute("file.place", &json!({"name": "line.svg", "dataBase64": data, "rect": [0, 0, 1, 1]})).unwrap();
+        assert_eq!(canvas_notes(&reply), removed(gone), "a stroke of {weight}");
+    }
+}
+
+/// The placed document that Replace swaps is 1% high and has its full width. Art takes that scale on each axis.
+#[test]
+fn far_art_that_replaces_a_stretched_document_is_measured_on_each_axis() {
+    let dir = vectorcraft_testkit::TempDir::new("replaced-stretched");
+    let path = dir.join("stretched.pdf");
+    std::fs::write(&path, crate::lossy_overwrite::pdf_drawing("10 10 80 80 re f")).unwrap();
+    let high = r#"<rect x="3000000000" y="3000000000" width="1024" height="10000000"/>"#.to_string();
+    let wide = format!(r#"{NEAR}<rect x="3000000000" width="1024" height="10"/>"#);
+    for (what, art, gone, (width, height)) in [("high", high, 0, (1024.0, 100_000.0)), ("wide", wide, 1, (10.0, 0.1))] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        s.execute("file.place", &json!({"path": path, "link": true, "rect": [0, 0, 100, 100]})).unwrap();
+        s.execute("object.scale", &json!({"sx": 100, "sy": 1})).unwrap();
+        let data = vectorcraft_format::base64_encode(drawing(100.0, &art).as_bytes());
+        let reply = s.execute("file.place", &json!({"name": "art.svg", "dataBase64": data, "replace": true})).unwrap();
+        assert_eq!((objects(&s), canvas_notes(&reply)), (1, removed(gone)), "{what}");
+        let bounds = s.doc().unwrap().doc.art_bounds().unwrap();
+        assert!((bounds.width() - width).abs() < 1.0 && (bounds.height() - height).abs() < 1.0, "{what}: {bounds:?}");
+    }
 }
 
 /// A group of hidden art can still be edited, so it is pasted when another object is removed.

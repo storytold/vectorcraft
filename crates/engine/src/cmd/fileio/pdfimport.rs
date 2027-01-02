@@ -6,11 +6,12 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
-use vectorcraft_doc::{ArtPlacement, Artboard, ColorMode, Document, LayerColor, LinkInfo, Node, NodeKind};
+use vectorcraft_doc::{Artboard, ColorMode, Document, LayerColor, LinkInfo, Node, NodeKind};
 use vectorcraft_pdf::{Choice, CropTo, ImportOptions, PdfError, TextAs};
 
 use super::super::colormgmt::Grays;
 use super::super::place::document;
+use super::super::place::fitting::ArtPlacement;
 use super::super::{Result, Session, bad, number_in, parse_range, text_param};
 use super::load::FileBytes;
 use super::reader::{Reading, Source};
@@ -259,7 +260,7 @@ impl LoadOptions {
     /// be placed, one that can hold its art where it goes. → the warnings for what was removed or reset.
     pub(super) fn bring_within_a_canvas(&self, doc: &mut Document) -> Vec<String> {
         match self.placement {
-            Some(placement) => doc.bring_within_a_canvas_to_place(placement),
+            Some(placement) => doc.bring_within_a_canvas_to_place(|doc| placement.extent(doc)),
             None => doc.bring_within_a_canvas(),
         }
     }

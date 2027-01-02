@@ -822,9 +822,14 @@ impl Interp<'_> {
     /// procedure drew between them (`kerned`, from [`Self::kern_apart`]) after them, outside it.
     fn group_shown(&mut self, start: usize, kerned: Vec<Range<usize>>, text: &str) {
         let before = self.out.drawn.len();
+        // What the clips around the objects add to the document depends on their order.
+        let chains = (!kerned.is_empty()).then(|| self.out.chains_since(start));
         let art = self.out.take_runs(start, kerned);
         self.group_glyphs(start, text);
         self.out.drawn.extend(art);
+        if let Some(chains) = chains {
+            self.out.recount_chains(start, chains);
+        }
         self.out.regrouped(before);
     }
 
