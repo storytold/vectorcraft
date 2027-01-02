@@ -244,7 +244,8 @@ fn the_gradients_of_many_merged_shapes_get_the_places_of_their_own_shapes() {
 }
 
 /// Merge draws the shapes of equal fills one after the other, and the two triangles of a square have the same box. A
-/// gradient does not get the place of the other triangle's, and a gradient that is partly covered still gets its own.
+/// gradient does not get the place of the other triangle's. A gradient that is partly covered gets the place that it has
+/// on its whole shape.
 #[test]
 fn equal_fills_apart_from_each_other_keep_the_places_of_their_own_shapes() {
     let doc = Document::new(600.0, 200.0);
@@ -265,13 +266,14 @@ fn equal_fills_apart_from_each_other_keep_the_places_of_their_own_shapes() {
             filled(3, Rect::new(x, 50.0, x + 40.0, 110.0), turned(30.0)),
             triangle(4, "M300 50 L300 110 L360 110 Z", turned(90.0)),
             triangle(5, "M300 50 L360 50 L360 110 Z", turned(30.0)),
-            left(),
-            black(6, RIGHT),
+            // The black shape leaves the piece from 25 to 100 points of it.
+            with(left(), vec![offset(15.0)]),
+            black(6, Rect::new(100.0, 20.0, 160.0, 140.0)),
         ]);
         let angles: Vec<f64> = drawn_rows(&doc, art.clone()).iter().filter_map(|row| gradient(&row.item)).map(|g| g.angle).collect();
         assert_eq!(angles, [30.0, 30.0, 90.0, 0.0], "the equal fills are drawn one after the other, rectangle at {x}");
         let pinned = pinned_as_drawn(&doc, &art).expect("the covered gradient is pinned");
-        assert_eq!(vectors(&pinned), [None, None, None, Some([40.0, 80.0, 100.0, 80.0])], "rectangle at {x}");
+        assert_eq!(vectors(&pinned), [None, None, None, GROWN], "rectangle at {x}");
     }
 }
 
