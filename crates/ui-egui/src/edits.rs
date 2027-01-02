@@ -59,6 +59,14 @@ impl OpenPreview {
     pub(crate) fn was_canceled(&self, state: &vectorcraft_engine::DocState) -> bool {
         state.uid == self.uid && state.was_canceled(&self.selection)
     }
+
+    /// Whether the document keeps what this last preview showed: the interaction ended without a cancel, and no other
+    /// preview replaced this one. False while the interaction is open, and once the document is closed.
+    pub(crate) fn was_kept(&self, app: &VectorcraftApp) -> bool {
+        !is_open(self, app)
+            && self.preview == app.session.preview_count()
+            && app.session.documents().iter().any(|state| state.uid == self.uid && !self.was_canceled(state))
+    }
 }
 
 /// The Type tool's target, measured against the text the gesture edits.
@@ -70,7 +78,7 @@ fn text_target(app: &VectorcraftApp) -> Option<(NodeId, usize, usize, bool)> {
 }
 
 /// The active document's open interaction, as an [`OpenPreview`].
-fn open_preview(app: &VectorcraftApp) -> Option<OpenPreview> {
+pub(crate) fn open_preview(app: &VectorcraftApp) -> Option<OpenPreview> {
     let st = app.session.active()?;
     let interaction = st.interaction.as_ref()?;
     Some(OpenPreview {

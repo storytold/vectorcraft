@@ -116,10 +116,10 @@ fn with_features(features: &[String], ligature: &LigatureText) -> Vec<String> {
 }
 
 /// Put glyph `gid` of `face` into the text at the Type tool's caret or in place of its selection
-/// (with the rest of a threaded story that Select All selected), as `way` says and in the font the
-/// panel shows, and leave the caret after it: one undo step. When the glyph is not drawn there, the
-/// status says why and nothing changes.
-pub(super) fn insert_glyph(app: &mut VectorcraftApp, face: &FontFace, gid: u32, way: Way) {
+/// (with the rest of a threaded story that Select All selected), as `way` says and in `font`, the
+/// font its cell is shown in ([`inserted_font`]), and leave the caret after it: one undo step. When
+/// the glyph is not drawn there, the status says why and nothing changes.
+pub(super) fn insert_glyph(app: &mut VectorcraftApp, face: &FontFace, gid: u32, way: Way, font: Option<&GlyphFont>) {
     let marked = marked_range(app);
     let (id, a, b) = match marked.map_or_else(|| character::text_editing_kept_in_story(app), |range| Ok(Some(range))) {
         Ok(Some(range)) => range,
@@ -128,7 +128,7 @@ pub(super) fn insert_glyph(app: &mut VectorcraftApp, face: &FontFace, gid: u32, 
     };
     let (lo, hi) = (a.min(b), a.max(b));
     let clear: Vec<NodeId> = character::text_story(app).unwrap_or_default().into_iter().filter(|f| *f != id).collect();
-    let (family, style) = inserted_font(app);
+    let (family, style) = inserted_font(app, font);
     let Some(doc) = app.session.active().map(command_text_doc) else { return };
     let Some(NodeKind::Text(text)) = doc.node(id).map(|n| &n.kind) else { return };
     let style = edit::with_insert_font(edit::typed_style(text, lo, hi, || TypeStyles::of(doc)), family, style);

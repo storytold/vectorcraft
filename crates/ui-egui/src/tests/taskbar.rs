@@ -231,6 +231,81 @@ fn the_task_bar_holds_its_place_while_a_font_size_previews_under_the_pointer() {
     });
 }
 
+/// An edit in the Shape Properties popover changes the bounds the bar hangs under. The bar and the popover stay where
+/// they are until the popover closes, and the bar then hangs under the edited shape. Another selection moves the bar at
+/// once.
+#[test]
+fn the_task_bar_holds_its_place_while_its_popover_edits_the_shape() {
+    let mut app = app();
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    let [wide, other] = [60, 160].map(|y| id(app.run("shape.rectangle", json!({"x": 60, "y": y, "width": 160, "height": 30})).unwrap()));
+    select(&mut app, &[wide]);
+    on_canvas(&mut app, |rig| {
+        let place = |rig: &mut Rig| {
+            let heading = rig.painted("Rectangle Properties:");
+            (offered(&mut rig.app()).expect("the bar hangs under the shape").anchor, heading)
+        };
+        rig.click("Shape Properties");
+        let open = place(rig);
+        assert_eq!(open.1.len(), 1, "the popover is open");
+        rig.type_into("0°", "90");
+        assert!(rig.has_text("90°"), "the shape is turned");
+        assert_eq!(place(rig), open, "the bar and its popover stay in place");
+        rig.click("Shape Properties");
+        let (turned, closed) = place(rig);
+        assert!(closed.is_empty(), "a second click closes the popover");
+        assert_ne!(turned, open.0, "the bar hangs under the turned shape");
+
+        rig.click("Shape Properties");
+        select(&mut rig.app(), &[other]);
+        assert_ne!(place(rig).0, turned, "the bar hangs under the shape selected now");
+    });
+}
+
+/// A menu opened from the bar holds it only under the art it hung under: another artboard selected with the Artboard tool
+/// moves the bar at once.
+#[test]
+fn the_task_bar_follows_another_artboard_while_its_menu_is_open() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100, "artboards": 3})).unwrap();
+    app.select_tool("artboard");
+    crate::panels::artboards::select(&mut app, 0);
+    on_canvas(&mut app, |rig| {
+        rig.click("More Options");
+        assert!(rig.target("Bar Actions").is_some(), "the menu is open");
+        let first = offered(&mut rig.app()).expect("the bar hangs under the first artboard").anchor;
+        crate::panels::artboards::select(&mut rig.app(), 1);
+        let second = offered(&mut rig.app()).expect("the bar hangs under the second artboard").anchor;
+        assert_ne!(second, first, "the bar moves to the artboard selected now");
+    });
+}
+
+/// The wheel over the bar's Font Size field resizes the type with each notch. The bar stays where it is, with the field
+/// under the pointer, until the run ends, and then hangs under the resized type.
+#[test]
+fn the_task_bar_holds_its_place_while_the_wheel_turns_its_font_size() {
+    use craft::ui::testing::pointer::{moved, wheel_lines};
+
+    let mut app = app();
+    let t = type_with_a_size_list(&mut app);
+    on_canvas(&mut app, |rig| {
+        let field = rig.painted("20 pt").into_iter().next().expect("the bar shows the size field").center();
+        rig.fx.click_at(field);
+        rig.settle();
+        let before = offered(&mut rig.app()).expect("the bar hangs under the selected type").anchor;
+        for _ in 0..4 {
+            rig.run_fired();
+            rig.fx.frame(vec![moved(field), wheel_lines(1.0)]);
+        }
+        rig.fx.frame(vec![]);
+        let size = sizes(&rig.app(), t)[0].1;
+        assert!(size > 20.0, "the notches resize the type: {size}");
+        assert_eq!(offered(&mut rig.app()).unwrap().anchor, before, "the bar stays under where the type was");
+        rig.fx.advance(craft::behavior::GESTURE_GAP * 2.0).idle(3);
+        assert_ne!(offered(&mut rig.app()).unwrap().anchor, before, "the bar hangs under the resized type");
+    });
+}
+
 #[test]
 fn selection_kinds_offer_their_actions() {
     let basic = |command: &'static str, params: serde_json::Value| {
@@ -1572,7 +1647,8 @@ fn the_task_bar_paint_palette_stays_with_its_originating_view() {
 }
 
 /// The Fill and Stroke chips show the paints the proxies show: a group's painted art, and "?" where
-/// the selected objects' paints differ. A click on a chip shows Swatches wherever it is, closed included.
+/// the selected objects' paints differ. A click on a chip shows Swatches wherever it is, closed included, and the
+/// open panel does not hold the bar.
 #[test]
 fn the_task_bar_chips_follow_the_proxies_and_show_swatches_anywhere() {
     let mut app = app();
@@ -1603,9 +1679,17 @@ fn the_task_bar_chips_follow_the_proxies_and_show_swatches_anywhere() {
     // Swatches closed: a click on the Stroke chip shows it.
     app.run("window.panel.close", json!({"panel": "swatches"})).unwrap();
     assert!(!crate::panel_docking::showing(&app.ui, "swatches"));
-    click(&mut app, "Stroke");
-    assert!(!app.session.fill_active, "the Stroke proxy is in front");
-    assert!(crate::panel_docking::showing(&app.ui, "swatches"), "the Swatches panel shows");
+    on_canvas(&mut app, |rig| {
+        rig.click("Stroke");
+        assert!(!rig.app().session.fill_active, "the Stroke proxy is in front");
+        assert!(crate::panel_docking::showing(&rig.app().ui, "swatches"), "the Swatches panel shows");
+        let before = offered(&mut rig.app()).unwrap().anchor;
+        let selections = rig.app().session.active().unwrap().selections;
+        rig.app().run("object.move", json!({"dx": 0, "dy": 40})).unwrap();
+        assert_eq!(rig.app().session.active().unwrap().selections, selections);
+        assert!(crate::panel_docking::showing(&rig.app().ui, "swatches"), "the Swatches panel stays open");
+        assert_ne!(offered(&mut rig.app()).unwrap().anchor, before, "the bar follows the moved art");
+    });
 }
 
 /// While a Type tool edits type, the Fill chip shows the selected characters' fill, and "?" where
