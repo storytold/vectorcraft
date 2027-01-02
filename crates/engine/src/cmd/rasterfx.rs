@@ -4500,8 +4500,9 @@ mod tests {
         let plain = super::export_pdf(&shallow, &opts);
         vectorcraft_doc::depth::fail_deep_threads(false);
         assert!(refused.is_err(), "the deep document is refused, so no PDF is made");
-        assert!(plain.is_ok(), "the shallow document is exported as before");
-        assert!(super::export_pdf(&deep, &opts).is_ok(), "with a deep thread available the deep document exports");
+        assert!(plain.is_ok(), "the shallow document is exported as before: {:?}", plain.err());
+        let exported = super::export_pdf(&deep, &opts);
+        assert!(exported.is_ok(), "with a deep thread available the deep document exports: {:?}", exported.err());
     }
 
     #[test]

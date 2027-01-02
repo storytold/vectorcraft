@@ -1328,6 +1328,6 @@ mod deep_refusal {
         let plain = encode(&shallow, &p, false, LinkBase::default());
         vectorcraft_doc::depth::fail_deep_threads(false);
         assert!(refused.is_err(), "the deep document is refused, so no SVG is written");
-        assert!(plain.is_ok(), "the shallow document is encoded as before");
+        assert!(plain.is_ok(), "the shallow document is encoded as before: {:?}", plain.err());
     }
 }
