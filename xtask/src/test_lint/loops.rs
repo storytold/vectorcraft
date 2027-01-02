@@ -2,8 +2,8 @@
 
 use super::flow::Span;
 use super::{
-    File, after_let, blank, bound_at, cfg_expr_value, cfg_spans_of, enclosing_open, is_ident, is_test_file, let_binding, let_pattern_end, loop_open,
-    matching, norm, norm_words, pattern_names, skip_ws, statement_end, words,
+    File, after_let, blank, bound_at, cfg_expr_value, cfg_spans_of, enclosing_open, int_literal, is_ident, is_test_file, let_binding,
+    let_pattern_end, loop_open, matching, norm, norm_words, pattern_names, skip_ws, split_args, statement_end, words,
 };
 
 /// A `for`, `while` or `loop`.
@@ -87,6 +87,31 @@ impl Loop {
             return matching(over.as_bytes(), 0) == Some(over.len() - 1);
         }
         over.split_once("..").map_or_else(|| constant(over), |(from, to)| constant(from) && constant(to.trim_start_matches('=')))
+    }
+
+    /// Whether the code says that the loop has no second pass: a `for` over `0..1`, `[first]`, `[0; 1]` or
+    /// `rows.iter().take(1)`.
+    pub(super) fn is_single(&self, m: &[u8]) -> bool {
+        let Some(over) = self.over(m) else { return false };
+        let over = norm(&m[over..self.open]);
+        let mut over = over.trim_start_matches('&');
+        while let Some(list) = SAME_LENGTH.iter().find_map(|method| over.strip_suffix(method)) {
+            over = list;
+        }
+        let at_most_one = |count: &str| int_literal(count).is_some_and(|count| count <= 1);
+        if over.strip_suffix(')').and_then(|head| head.rsplit_once(".take(")).is_some_and(|(_, count)| at_most_one(count)) {
+            return true;
+        }
+        let over = over.strip_prefix('(').and_then(|o| o.strip_suffix(')')).unwrap_or(over);
+        let list = over.as_bytes();
+        if over.starts_with('[') {
+            let Some(close) = matching(list, 0).filter(|&close| close == list.len() - 1) else { return false };
+            let count = (1..close).rfind(|&at| list[at] == b';' && enclosing_open(list, at) == Some(0));
+            return count.map_or_else(|| split_args(list, 1, close).len() <= 1, |at| at_most_one(&over[at + 1..close]));
+        }
+        let Some((from, to)) = over.split_once("..") else { return false };
+        let (to, last) = to.strip_prefix('=').map_or((to, 0), |to| (to, 1));
+        int_literal(from).zip(int_literal(to)).is_some_and(|(from, to)| to.saturating_add(last).saturating_sub(from) <= 1)
     }
 }
 
@@ -301,6 +326,34 @@ mod tests {
         ] {
             let (one, m) = only(src);
             assert!(!one.is_fixed(m), "{src}");
+        }
+    }
+
+    #[test]
+    fn a_loop_that_the_code_limits_to_one_pass_is_single() {
+        for (head, single) in [
+            ("for i in 0..1", true),
+            ("for i in (3..=3).rev()", true),
+            ("for i in 2..1", true),
+            ("for x in &[first]", true),
+            ("for x in [[1, 2]].iter()", true),
+            ("for x in [0u8; 1]", true),
+            ("for x in rows.iter().take(1).enumerate()", true),
+            ("for i in 0..2", false),
+            ("for i in 0..=1", false),
+            ("for i in 0..n", false),
+            ("for x in [1, 2]", false),
+            ("for x in [0u8; 2]", false),
+            ("for x in [0u8; COUNT]", false),
+            ("for x in [first].into_iter().chain(rows)", false),
+            ("for x in rows.iter().take(2)", false),
+            ("for x in rows.iter().skip(1)", false),
+            ("while more()", false),
+            ("loop", false),
+        ] {
+            let src = format!("{head} {{}}");
+            let (one, m) = only(&src);
+            assert_eq!(one.is_single(m), single, "{head}");
         }
     }
 

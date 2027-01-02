@@ -444,6 +444,27 @@ mod tests {
             ("let mut tag = \"a\";", "\"a\"", "for _ in 0..2 {", "{ let mut tag = \"x\"; tag = \"b\"; }", 0),
             ("let mut tag = \"a\";", "\"a\"", "loop {", "tag = \"b\"; break;", 0),
             ("let mut tag = \"a\";", "\"a\"", "if other() {", "tag = \"b\";", 0),
+            // All ways after the change leave the loop.
+            ("let mut tag = \"a\";", "\"a\"", "loop {", "tag = \"b\"; note(); break;", 0),
+            ("let mut tag = \"a\";", "\"a\"", "loop {", "retag(&mut tag); note(); return;", 0),
+            ("let mut tag = \"a\";", "\"a\"", "loop {", "if known { tag = \"b\"; } break;", 0),
+            ("let mut tag = \"a\";", "\"a\"", "loop {", "if known { tag = \"b\"; note(); break; }", 0),
+            ("let mut tag = \"a\";", "\"a\"", "loop {", "if known { tag = \"b\"; } else { continue; } break;", 0),
+            ("let mut tag = \"a\";", "\"a\"", "loop {", "match known { true => tag = \"b\", _ => continue } break;", 0),
+            ("let mut tag = \"a\";", "\"a\"", "loop {", "'set: { tag = \"b\"; if known { break 'set; } note(); } break;", 0),
+            ("let mut tag = \"a\";", "\"a\"", "loop {", "rows.iter().for_each(|_| { tag = \"b\"; return; }); break;", 0),
+            ("let mut tag = \"a\";", "\"a\"", "'all: loop {", "for _ in rows { if known { break 'all; } tag = \"b\"; } break;", 0),
+            // One of them goes on to the next turn.
+            ("let mut tag = \"a\";", "\"a\"", "loop {", "tag = \"b\"; if known { continue; } break;", 1),
+            ("let mut tag = \"a\";", "\"a\"", "loop {", "'set: { tag = \"b\"; if known { break 'set; } break; }", 1),
+            ("let mut tag = \"a\";", "\"a\"", "loop {", "for _ in rows { tag = \"b\"; break; } note();", 1),
+            ("let mut tag = \"a\";", "\"a\"", "loop {", "rows.iter().for_each(|_| { tag = \"b\"; return; }); note();", 1),
+            ("let mut tag = \"a\";", "\"a\"", "'all: loop {", "for _ in rows { if known { continue 'all; } tag = \"b\"; } break;", 1),
+            ("let mut tag = \"a\";", "\"a\"", "'all: loop {", "for _ in rows { if known { continue 'all; } tag = \"b\"; continue; } break;", 1),
+            // A loop that the code limits to one turn.
+            ("let mut tag = \"a\";", "\"a\"", "for _ in 0..1 {", "tag = \"b\";", 0),
+            ("let mut tag = \"a\";", "\"a\"", "for _ in rows.iter().take(1) {", "tag = \"b\";", 0),
+            ("let mut tag = \"a\";", "\"a\"", "for _ in 0..=1 {", "tag = \"b\";", 1),
         ] {
             let body = format!(
                 "{before}\nlet dir = temp_dir({first});\nstd::fs::create_dir(dir.join(\"doc\")).unwrap();\n{head}\nlet dir = temp_dir(tag);\n\

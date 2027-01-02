@@ -24,7 +24,7 @@
 
 use std::collections::BTreeSet;
 
-use super::flow::{Span, arguments, receiver, unborrowed};
+use super::flow::{Span, arguments, plain_let, receiver, unborrowed};
 use super::loops::{checked_open, is_word, shipped};
 use super::name_scopes::{Arm, binders};
 use super::{
@@ -306,7 +306,18 @@ fn of_known(m: &[u8], of: Span, known: &Known) -> bool {
     let scopes = binders(m);
     let bound =
         |at: usize| scopes.let_at(name, at, &|_| true).max(scopes.for_at(name, at)).max(scopes.arm_at(name, at)).max(scopes.closure_at(name, at));
-    bound(of.0) == bound(known.checked)
+    let checked = bound(known.checked);
+    let before = |at: &Option<usize>| at.filter(|&at| renames_itself(m, at, name)).map(bound);
+    std::iter::successors(Some(bound(of.0)), before).any(|at| at == checked)
+}
+
+/// Whether the `let` at `at` gives `name` to the object that it stood for before: `let n = n;` or `let n = &*n;`.
+fn renames_itself(m: &[u8], at: usize, name: &[u8]) -> bool {
+    let value = is_word(m, at, b"let").then(|| plain_let(m, at)).flatten().filter(|(bound, _)| bound.as_bytes() == name);
+    value.is_some_and(|(_, (from, to))| {
+        let ends_value = |end: usize| m[end..to].iter().all(|&c| c == b')' || c.is_ascii_whitespace());
+        words(m, name, from, to).first().is_some_and(|&start| starts_value(m, from, start) && ends_value(start + name.len()))
+    })
 }
 
 /// The receiver of the method that takes the closure starting at `pipe` as an argument.
@@ -498,6 +509,11 @@ mod tests {
             "if n.clips() {\nlet children = other.children()?; n.children().and_then(|children| children.first());\n}",
             "other.children().and_then(|children| {\nlet NodeKind::Group { children, clip: true } = &n.kind else { return None }; children.first()\n});",
             "match &n.kind { NodeKind::Group { children, clip: true } => { for children in batches { children.first(); }\nchildren.first() },\n_ => None,\n}",
+            // A new local of the name for the same object.
+            "if n.clips() {\nlet n = &*n; n.children()?.first();\n}",
+            "if n.clips() {\nlet n = n; let n: &mut Node = &mut *(n); n.children()?.first();\n}",
+            "if n.clips() {\nlet n = n; let children = n.children()?; children.first();\n}",
+            "let NodeKind::Group { clip: true, .. } = &n.kind else { return };\nlet n = &n; n.children().unwrap().first();",
             "// The members.\nart_members(n).iter().take(if n.clips() { 1 } else { usize::MAX })",
             "// The members.\nn.children()?.iter().take(if n.clips() { 1 } else { usize::MAX })",
             "match (&children[..], clip) {\n([edge, mesh], true) => edge.path(),\n_ => None,\n}",
@@ -534,6 +550,10 @@ mod tests {
             "if n.clips() { let n = other; n.children().unwrap().first(); }",
             "if n.clips() { let n = other; let children = n.children()?; children.first(); }",
             "if n.clips() { let n = other; n.children().and_then(|children| children.first()); }",
+            "if n.clips() { let n = other; let n = &*n; n.children().unwrap().first(); }",
+            "if n.clips() { let n = &n.parent; n.children().unwrap().first(); }",
+            "if n.clips() { let n = &*other(n); n.children().unwrap().first(); }",
+            "if n.clips() { for n in others { let n = &*n; n.children()?.first(); } }",
             "if n.clips() { for n in others { n.children()?.first(); } }",
             "if n.clips() { others.iter().map(|n| n.children()?.first()); }",
             "if n.clips() { match other { n => n.children()?.first() } }",
