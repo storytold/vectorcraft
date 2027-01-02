@@ -16263,7 +16263,8 @@ of two or more keys can show in its steps counts as one that draws. So does one 
 also where the export leaves the graphic out, as HP-GL does in type without geometry effects and PDF does for graphics
 more than four deep in one another. The Repeaters in a pattern tile of the placed art, and those of a file that has them
 only in opacity masks, count after those in the layers of the document. An export that leaves the
-mask or tile out does not write the Repeater and gives no warning about it.
+mask or tile out does not write the Repeater and gives no warning about it. The editing data of an `.ai` file or an editable
+EPS holds a Repeater in an opacity mask of the placed art undistorted, with the warning, even when it fits.
 Exports apply the geometry effects and color adjustments in the art of a linked placed document at the size of the file,
 and then scale and turn the result with the placed document. An HP-GL plot applies them to the placed art instead, except
 those of a file with a distorted Repeater. They count toward the same limits as those of the document. When the placed
@@ -24484,7 +24485,8 @@ holds is left out without a warning, its notes included, and neither its paragra
 numbers of the others. Some cells keep their text although the file marks them as merged: one that follows no merged
 cell, those of a row that has more or fewer cells than definitions (`\cellx`) or that the file doesn't end, a row's
 cells past the first 1,024, and those of tables nested more than 64 deep. The two limits are VectorCraft's own. A
-deleted cell in a row with more or fewer cells than definitions keeps its text too, with a warning.
+deleted cell in a row with more or fewer cells than definitions keeps its text too, with a warning when the row places
+any text, note or cell. A note, header or footer without text is left out, and its rows give no such warning.
 The file's 8-bit text (its bytes and `\'hh` escapes) is read in the code page of the font it is set in, which
 the font table names with `\cpg` or `\fcharset`, or else in the document's (`\ansicpg`, or the page of `\ansi`, `\mac`,
 `\pc` or `\pca`). The code pages read are 874 and 1250 to 1258 (Windows), 437, 737, 850, 852, 857 and 866 (DOS), 10000
@@ -26091,8 +26093,13 @@ edits stay unsaved, such as a `file.saveCopy` over an opened template, the next 
 goes when its document is saved, reverted or closed, so copies still there after the app quits were left
 by a crash, with two exceptions. When Windows ends the session while the app runs (a sign-out, a restart or a shutdown),
 the app writes copies of the changes made since the last ones, with a valid SVG Source draft applied, and closes without
-asking, and the next start offers them; without unsaved changes it leaves none. When an installer asks the app to close,
-the app writes them too and asks as usual when its window is closed. On macOS and Linux, when the folder of a saved file
+asking, and the next start offers them; without unsaved changes it leaves none. It waits about two seconds at most for a
+copy that is still being written. When that is not enough, or when a copy can't be written, the app closes anyway, and the
+next start offers the last earlier copy, if there is one. When an installer asks the app to close,
+the app writes the copies in the same way, which makes a valid SVG Source draft an undo step, and asks as usual when its
+window is closed. In both cases a plug-in that is changing the documents through commands is canceled first, and what it
+changed is taken back. On Windows the app can't write copies while the printer driver's dialog (`print.printerSetup`) is
+open, so while `autosaveRecovery` is on it writes them before the dialog opens, without SVG Source drafts. On macOS and Linux, when the folder of a saved file
 does not answer within two seconds, the save succeeds and the copy that the document has stays until that folder has been
 flushed to the disk, also after the document is closed or the app quits. The save does not make a copy: a document that was saved before the app started its
 first copy has none to keep. Changes made after such a save go into another copy beside the kept one. That copy goes when
@@ -26179,8 +26186,8 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
 
 - `separateArtboards: true` also writes each artboard of `range` (`"1-3, 5"`, default `"all"`) to
   `<name>-<artboard>.<ext>` beside the file: that artboard and the art touching it, also where geometry effects such as
-  Transform draw it. A layer whose own geometry effects draw on the artboard is kept whole. A frame of a threaded
-  story whose other frames are on other artboards is kept as other type is, with the text it shows.
+  Transform draw it and where a linked placed document draws past its box. A layer whose own geometry effects draw on the
+  artboard is kept whole. A frame of a threaded story whose other frames are on other artboards is kept as other type is, with the text it shows.
   The result's `files` lists every file written, the master file first (without a path: `files: [{name, dataBase64}]`).
   3 artboards give 4 files.
   `warnings` includes those that only the artboards' files give, naming up to three artboards

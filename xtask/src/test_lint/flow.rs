@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use super::loops::{Loop, goes_on, is_word, jump_target, loops};
+use super::loops::{Loop, is_word, jump_target, loops};
 use super::shared_process::{Scope, enclosing_brace, type_head};
 use super::thread_spawn::ends_with_word;
 use super::{
@@ -763,17 +763,64 @@ pub(super) fn writes<'a>(m: &'a [u8], all: &'a [Callable], name: &'a str, (from,
     })
 }
 
-/// The places before `pos` that borrow the local `name`, which is bound at `from`, with `&mut`. What gets the borrow can
-/// change the value.
+/// The methods of the standard library that change the text or the path they are called on.
+const CHANGES_TEXT: &[&str] = &[
+    "as_mut",
+    "as_mut_os_string",
+    "as_mut_str",
+    "clear",
+    "clone_from",
+    "drain",
+    "extend",
+    "get_mut",
+    "insert",
+    "insert_str",
+    "make_ascii_lowercase",
+    "make_ascii_uppercase",
+    "pop",
+    "push",
+    "push_str",
+    "remove",
+    "replace_range",
+    "retain",
+    "set_extension",
+    "set_file_name",
+    "split_off",
+    "truncate",
+    "write_char",
+    "write_str",
+];
+
+/// Whether the code borrows the local that ends at `end` to change it, without a `&mut`: as the receiver of one of
+/// [`CHANGES_TEXT`], or as what a `write!` writes to. `before` is the code before the local.
+fn is_changed_in_place(m: &[u8], before: &[u8], end: usize) -> bool {
+    let written = || {
+        let name = before.strip_suffix(b"(").and_then(|head| head.trim_ascii_end().strip_suffix(b"!")).map(<[u8]>::trim_ascii_end);
+        name.is_some_and(|name| ["write", "writeln"].iter().any(|own| ends_with_word(name, own)))
+    };
+    let dot = skip_ws(m, end);
+    if m.get(dot) != Some(&b'.') {
+        return m.get(dot) == Some(&b',') && written();
+    }
+    // `other.tag` is a field, and `..tag` is the end of a range.
+    let member = before.ends_with(b".") && !before.ends_with(b"..") || before.ends_with(b"::");
+    let method = skip_ws(m, dot + 1);
+    let method_end = method + m[method..].iter().take_while(|&&c| is_ident(c)).count();
+    !member && m.get(skip_ws(m, method_end)) == Some(&b'(') && CHANGES_TEXT.iter().any(|name| name.as_bytes() == &m[method..method_end])
+}
+
+/// The places before `pos` that borrow the local `name`, which is bound at `from`, to change it: with `&mut`, or with a
+/// call that borrows it by itself, as `name.push_str("b")` does. What gets the borrow can change the value.
 pub(super) fn lent<'a>(m: &'a [u8], all: &'a [Callable], name: &'a str, (from, pos): Span) -> impl Iterator<Item = usize> + 'a {
     words(m, name.as_bytes(), from, pos).into_iter().filter(move |&at| {
-        let mut head = before_name(m, at);
+        let before = before_name(m, at);
+        let mut head = before;
         while let Some(before) = head.strip_suffix(b"(") {
             head = before.trim_ascii_end();
         }
         let borrowed = head.strip_suffix(b"mut").map(<[u8]>::trim_ascii_end);
         let borrowed = borrowed.map(|head| head.strip_suffix(b"raw").map_or(head, <[u8]>::trim_ascii_end));
-        borrowed.is_some_and(|head| head.ends_with(b"&"))
+        (borrowed.is_some_and(|head| head.ends_with(b"&")) || is_changed_in_place(m, before, at + name.len()))
             && !binds(m, at)
             && binder(m, all, name, at).is_some_and(|(own, _)| own == from)
             && changes(m, all, at, pos)
@@ -782,15 +829,83 @@ pub(super) fn lent<'a>(m: &'a [u8], all: &'a [Callable], name: &'a str, (from, p
 
 /// The `{` of the innermost loop around `pos` that can change the local `name` for its next turn: it assigns or lends the
 /// local after `pos`. The local is bound at `from` and has the value that the code at `at` gives it. A loop that runs that
-/// code again in each turn is left out.
+/// code again in each turn is left out, and so is one that has no turn after the change.
 pub(super) fn changed_by_loop(m: &[u8], all: &[Callable], name: &str, (from, at): Span, pos: usize) -> Option<usize> {
     let found = loops(m);
     let changes_it = |turn: &&Loop| {
-        let goes_on_after = |place: usize| place > pos && goes_on(m, statement_end(m, place), turn, &found);
+        // The `place` of a change, and where the code after it starts.
+        let goes_on_after = |place: usize, after: usize| {
+            let start = skip_ws(m, statement_start(m, 0, place));
+            let leaves = is_word(m, start, b"break") || is_word(m, start, b"return");
+            place > pos && if leaves { jumps_to_next_turn(m, all, start, turn) } else { has_next_turn(m, all, after, turn) }
+        };
+        // The local has its new value when the whole assignment has run.
+        let assigned = |place: usize| statement_end(m, place).min(block_close(m, place));
         let body = (from, turn.close);
-        writes(m, all, name, body).any(|(place, _)| goes_on_after(place)) || lent(m, all, name, body).any(goes_on_after)
+        writes(m, all, name, body).any(|(place, _)| goes_on_after(place, assigned(place)))
+            || lent(m, all, name, body).any(|place| goes_on_after(place, place))
     };
-    found.iter().filter(|turn| turn.repeats(pos) && !turn.repeats(at)).filter(changes_it).map(|turn| turn.open).max()
+    let changed = found.iter().filter(|turn| turn.repeats(pos) && !turn.repeats(at) && !turn.is_single(m)).filter(changes_it);
+    changed.map(|turn| turn.open).max()
+}
+
+/// Whether the loop `turn` can start another turn when its code goes on at `at`. It cannot when all ways from there end
+/// with a `return` or with a `break` out of the loop.
+fn has_next_turn(m: &[u8], all: &[Callable], at: usize, turn: &Loop) -> bool {
+    let mut from = at.max(turn.open + 1);
+    while let Some(open) = enclosing_brace(m, from).filter(|&open| open >= turn.open) {
+        let (Some(close), Some((start, end))) = (matching(m, open), block_expression(m, open)) else { return true };
+        // What follows an arm in the braces of a `match` is another arm.
+        if !is_word(m, start, b"match") {
+            let is_last = |&jump: &usize| {
+                let starts = m[..jump].trim_ascii_end().last().is_some_and(|c| matches!(c, b';' | b'{' | b'}'));
+                starts && enclosing_open(m, jump) == Some(open)
+            };
+            let last = jumps(m, (from, close)).into_iter().find(is_last);
+            // An inner loop can run the code before `from` in its next turn.
+            let is_inner_loop = open > turn.open && [&b"for"[..], b"loop", b"while"].iter().any(|word| is_word(m, start, word));
+            let first = if is_inner_loop && last.is_none() { open + 1 } else { from };
+            if skips_to_next_turn(m, all, (first, last.unwrap_or(close)), turn) {
+                return true;
+            }
+            if let Some(last) = last {
+                return jumps_to_next_turn(m, all, last, turn);
+            }
+        }
+        if open == turn.open {
+            return true;
+        }
+        from = end;
+    }
+    true
+}
+
+/// The places of each `break`, `continue` and `return` in `m[from..to]`, in their order.
+fn jumps(m: &[u8], (from, to): Span) -> Vec<usize> {
+    let mut found: Vec<usize> = [&b"break"[..], b"continue", b"return"].iter().flat_map(|word| words(m, word, from, to)).collect();
+    found.sort_unstable();
+    found
+}
+
+/// Whether a `break` or a `continue` in `m[from..to]` goes past `to` and on to another turn of the loop `turn`.
+fn skips_to_next_turn(m: &[u8], all: &[Callable], (from, to): Span, turn: &Loop) -> bool {
+    let goes_past = |jump: usize| !is_word(m, jump, b"return") && jump_target(m, jump).is_none_or(|(_, close)| close > to);
+    jumps(m, (from, to)).into_iter().any(|jump| goes_past(jump) && jumps_to_next_turn(m, all, jump, turn))
+}
+
+/// Whether the loop `turn` can start another turn after the `break`, the `continue` or the `return` at `jump` in it.
+fn jumps_to_next_turn(m: &[u8], all: &[Callable], jump: usize, turn: &Loop) -> bool {
+    if is_word(m, jump, b"return") {
+        // A `return` in a closure ends only the closure.
+        let closure = closure_around(m, all, jump).filter(|(span, _)| span.0 > turn.open);
+        return closure.is_some_and(|(span, _)| has_next_turn(m, all, span.1 + 1, turn));
+    }
+    let Some((open, close)) = jump_target(m, jump) else { return true };
+    let goes_on = is_word(m, jump, b"continue");
+    if open > turn.open {
+        return goes_on && skips_to_next_turn(m, all, (open + 1, close), turn) || has_next_turn(m, all, close + 1, turn);
+    }
+    open == turn.open && goes_on
 }
 
 /// The `{` of each block around `at` that does not hold `pos`, the inner one first.
@@ -914,23 +1029,29 @@ fn changes(m: &[u8], all: &[Callable], at: usize, pos: usize) -> bool {
 /// Whether the code at `at` can run before `pos`. A closure around it that does not hold `pos` runs, unless all that its
 /// scope does with it is to drop it: a use after `pos` can come before it in the next turn of a loop. `idle` has the start of each closure that was found not to run.
 pub(super) fn can_run(m: &[u8], all: &[Callable], at: usize, pos: usize, idle: &mut BTreeSet<usize>) -> bool {
-    is_run(m, all, at, (pos, true), idle)
+    is_run(m, all, at, (pos, true), idle, &|_| true)
+}
+
+/// [`can_run`] by a use that `counts` of each closure on the way: it gets the span of a closure without a name, or of the
+/// name where the code uses a closure that has one.
+pub(super) fn can_run_by(m: &[u8], all: &[Callable], at: usize, pos: usize, counts: &dyn Fn(Span) -> bool) -> bool {
+    is_run(m, all, at, (pos, true), &mut BTreeSet::new(), counts)
 }
 
 /// Whether the code at `at` runs before `pos`, which comes after it. Unlike for [`can_run`], the name of a closure around
 /// `at` has to be used between the two.
 pub(super) fn runs_before(m: &[u8], all: &[Callable], at: usize, pos: usize) -> bool {
-    is_run(m, all, at, (pos, false), &mut BTreeSet::new())
+    is_run(m, all, at, (pos, false), &mut BTreeSet::new(), &|_| true)
 }
 
-/// [`can_run`] with `later` set, and [`runs_before`] without it.
-fn is_run(m: &[u8], all: &[Callable], at: usize, (pos, later): (usize, bool), idle: &mut BTreeSet<usize>) -> bool {
+/// [`can_run_by`] with `later` set, and [`runs_before`] without it. `idle` is the one of [`can_run`].
+fn is_run(m: &[u8], all: &[Callable], at: usize, (pos, later): (usize, bool), idle: &mut BTreeSet<usize>, counts: &dyn Fn(Span) -> bool) -> bool {
     let Some((span, own)) = closure_around(m, all, at).filter(|(span, _)| !(span.0 <= pos && pos <= span.1)) else { return true };
     // The search ends at the first closure that runs.
     if !idle.insert(span.0) {
         return false;
     }
-    let Some(own) = own else { return !is_dropped(m, all, span) && is_run(m, all, span.0, (pos, later), idle) };
+    let Some(own) = own else { return !is_dropped(m, all, span) && counts(span) && is_run(m, all, span.0, (pos, later), idle, counts) };
     let name = all[own].name.as_str();
     let is_use = |at: usize| {
         let head = m[..at].trim_ascii_end();
@@ -938,10 +1059,11 @@ fn is_run(m: &[u8], all: &[Callable], at: usize, (pos, later): (usize, bool), id
         !member && !binds(m, at) && binder(m, all, name, at).is_some_and(|(from, _)| from == span.0)
     };
     let end = all[own].scope.filter(|_| later).map_or(pos, |scope| scope.1).max(span.1);
-    name != "_"
-        && words(m, name.as_bytes(), span.1, end)
-            .into_iter()
-            .any(|at| is_use(at) && !is_dropped(m, all, (at, at + name.len())) && is_run(m, all, at, (pos, later), idle))
+    let is_counted = |at: usize| {
+        let used = (at, at + name.len());
+        is_use(at) && !is_dropped(m, all, used) && counts(used)
+    };
+    name != "_" && words(m, name.as_bytes(), span.1, end).into_iter().any(|at| is_counted(at) && is_run(m, all, at, (pos, later), idle, counts))
 }
 
 /// Whether the expression `m[from..to]` is what a call of the standard library's `drop` takes. A `drop` without a path is

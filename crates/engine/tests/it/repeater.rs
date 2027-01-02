@@ -275,8 +275,9 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
     if got != (0, 1) {
         wrong.push(format!("the EPS writer: {got:?}, not (0, 1)"));
     }
-    // The Repeater in the art of a placed document is baked too when it fits, but not one in an opacity
-    // mask or a pattern tile there. These count in the files that hold masks or patterns.
+    // The Repeater in the art of a placed document is baked too when it fits, also one in an opacity mask or
+    // a pattern tile there. These count in the files that hold masks or patterns. The editing data of an
+    // .ai or EPS file holds the one in a mask undistorted.
     let (mut masked, mut tiled) = (Document::clone(&doc), Document::clone(&doc));
     let layer = doc.default_layer().unwrap();
     let repeater = doc.node(layer).unwrap().children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Repeat(_))).unwrap().clone();
@@ -294,13 +295,13 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
     clear.node_mut(repeater.id).unwrap().opacity = 0.0;
     let path = std::env::temp_dir().join(format!("vectorcraft-placed-repeater-{}.vectorcraft", std::process::id()));
     // With each: the files that don't warn when the Repeater does not fit in the allowance, and
-    // whether it is baked when it does.
-    for (what, doc, without, bakes) in [
-        ("a placed document", &*doc, &[][..], true),
-        ("a mask in a placed document", &masked, &["tiny12", "ai7", "dxf", "emf", "wmf", "pict", "hpgl"][..], false),
-        ("a pattern in a placed document", &tiled, &["dxf", "wmf", "pict", "hpgl"][..], false),
+    // those that warn even when it does.
+    for (what, doc, without, unbaked) in [
+        ("a placed document", &*doc, &[][..], &[][..]),
+        ("a mask in a placed document", &masked, &["tiny12", "ai7", "dxf", "emf", "wmf", "pict", "hpgl"][..], &["ai", "eps"][..]),
+        ("a pattern in a placed document", &tiled, &["dxf", "wmf", "pict", "hpgl"][..], &[][..]),
         // These formats hold no opacity, so their writers leave the art out.
-        ("art at 0% opacity in a placed document", &clear, &["ai7", "emf", "wmf", "pict", "hpgl"][..], true),
+        ("art at 0% opacity in a placed document", &clear, &["ai7", "emf", "wmf", "pict", "hpgl"][..], &[][..]),
     ] {
         std::fs::write(&path, vectorcraft_format::save_file(doc)).unwrap();
         let mut s = session();
@@ -321,9 +322,7 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
                 out["warnings"].as_array().into_iter().flatten().filter(|w| *w == REPEATER_UNDISTORTED).count()
             };
             let got = (warned(), with_repeater_allowance(0, &mut warned));
-            let live = usize::from(!without.contains(&format));
-            // The legacy .ai writer doesn't bake the art of placed documents.
-            let expected = (if bakes && format != "ai7" { 0 } else { live }, live);
+            let expected = (usize::from(unbaked.contains(&format)), usize::from(!without.contains(&format)));
             if got != expected {
                 wrong.push(format!("{format}, in {what}: {got:?}, not {expected:?}"));
             }

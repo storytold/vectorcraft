@@ -382,13 +382,68 @@ fn masked_page(art: Node) -> Node {
 /// The boxes of the painted paths in the opacity masks that an export draws for the first object of `d`.
 fn written_mask_boxes(d: &Document) -> Vec<Rect> {
     let out = bake(d, Some((true, u64::MAX, ALL))).unwrap_or_else(|| d.clone());
+    mask_boxes(&out, &out.layers[0].children().unwrap()[0])
+}
+
+/// The boxes of the painted paths in the opacity masks of what a writer expands `n`, an object of `d`, into.
+fn mask_boxes(d: &Document, n: &Node) -> Vec<Rect> {
     let mut boxes = vec![];
-    crate::expand_live_deep(Some(&out), &out.layers[0].children().unwrap()[0]).walk(&mut |n| {
+    crate::expand_live_deep(Some(d), n).walk(&mut |n| {
         if let Some(mask) = &n.extras().mask {
-            boxes.extend(written_boxes(&out, &mask.art));
+            boxes.extend(written_boxes(d, &mask.art));
         }
     });
     boxes
+}
+
+/// An envelope with Distort Appearance off in the art of a Scatter brush bends a placed file before the effects in
+/// it apply, as it bends the same art without the file. So it does in a symbol that the brush stamps, and where the
+/// file is in an opacity mask or has one.
+#[test]
+fn an_envelope_in_scatter_brush_art_bends_placed_files_before_their_effects() {
+    use vectorcraft_brush::{BrushLookup, stroke_pieces_within};
+    const KEY: &str = "effects-bent-in-a-brush";
+    let page = Node::path(NodeId(898), shapes::rectangle(PAGE), Appearance::default_art());
+    let art = Node::group(NodeId(899), vec![Arc::new(page), Arc::new(moved_square(900))]);
+    // The boxes of what a writer draws along the line, or of the opacity masks there.
+    let boxes = |d: &Document, masks: bool| {
+        let scoped = vectorcraft_brush::with_placed_brushes(d);
+        let out = bake_document_placing_symbols(&scoped, true, ALL).unwrap_or_else(|| scoped.into_owned());
+        let line = out.node(NodeId(705)).unwrap();
+        let (brush, stroke) = BrushLookup::default().resolved_stroke(&out, line.appearance.stroke().unwrap()).unwrap();
+        let mut left = 100_000;
+        let pieces = stroke_pieces_within(&out, &brush, &line.path_data().unwrap().to_bezpath(), &stroke, &mut left);
+        let baked = BrushArtBaker::default().bake(&out, pieces);
+        baked.iter().flat_map(|n| if masks { mask_boxes(&out, n) } else { written_boxes(&out, n) }).collect::<Vec<_>>()
+    };
+    let without_file = |art: Node, hold: Hold| {
+        let mut d = doc_with(Node::group(NodeId(700), vec![]));
+        let stamp = hold(&mut d, art);
+        let line = in_a_brush(&mut d, stamp);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, line).unwrap();
+        d
+    };
+    let cases: [(&str, Node, Hold, bool); _] = [
+        ("a file", art.clone(), |_, n| bent(n, false), false),
+        ("a file in a symbol", art.clone(), |d, n| in_a_symbol(d, bent(n, false)), false),
+        ("a file in a mask", moved_square(900), |_, n| bent(masked_page(n), false), true),
+        ("a file with a mask", masked_page(moved_square(900)), |_, n| bent(n, false), true),
+    ];
+    for (what, art, hold, masks) in cases {
+        let want = boxes(&without_file(art.clone(), hold), masks);
+        let (d, _) = showing(KEY, Affine::IDENTITY, file_of(art), |d, n| {
+            let stamp = hold(d, n);
+            in_a_brush(d, stamp)
+        });
+        assert_boxes(&boxes(&d, masks), &want, what);
+    }
+    let [after, before] = [false, true].map(|distort| {
+        let hold: Hold = if distort { |_, n| bent(n, true) } else { |_, n| bent(n, false) };
+        boxes(&without_file(art.clone(), hold), false)
+    });
+    assert_eq!(after.len(), before.len());
+    assert!(after.iter().zip(&before).any(|(a, b)| !near_rect(*a, *b)), "the order of the bend and the effect shows: {after:?}");
 }
 
 /// On the canvas, the effects in the art of an opacity mask apply after a Repeat places the mask and after an

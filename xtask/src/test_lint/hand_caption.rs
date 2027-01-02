@@ -6,6 +6,7 @@
 //! shows one, `number_field(ui, caption, …)`, or makes one that is shown, `whole_number(caption, …).show(ui)`. A
 //! colon at the end of one of the two captions makes no difference. The control can also go into a local first
 //! (`let field = TextField::new(caption, …);`), when that statement shows the local or one that is made from it.
+//! A closure that a `let` stores and nothing calls is no use of the `ui`.
 //!
 //! A caption that is a cell of its own in a `Grid` is none, because the grid lines it up.
 //! The rule goes by the names `Text` and `Grid` and does not follow imports that rename them. It takes every
@@ -114,7 +115,9 @@ fn names_next_control(m: &[u8], src: &[u8], end: usize) -> Option<bool> {
             return Some(false);
         }
         let to = block_statement_close(code, from).unwrap_or_else(|| statement_end(code, from));
-        if !words(code, ui.as_bytes(), from, to).is_empty() {
+        // A closure that nothing calls draws nothing.
+        let stored = stored_closures(code, (from, to));
+        if words(code, ui.as_bytes(), from, to).into_iter().any(|at| !is_inside(&stored, at)) {
             return Some(caption.is_given_in((from, to)) || controls.iter().any(|control| control.is_shown(&caption, (from, to))));
         }
         let has_cfg = !words(code, b"cfg", attributes, from).is_empty();
@@ -629,6 +632,10 @@ mod tests {
             "let field = TextField::new(b, bind).label(a);\nfield.show(ui);",
             "let field = TextField::new(a, bind).label(a);\nfield.show(ui);",
             "#[cfg(windows)]\nlet field = TextField::new(a, bind);\n#[cfg(not(windows))]\nlet field = TextField::new(b, bind);\nfield.show(ui);",
+            // A closure that nothing calls comes before the control.
+            "let _draw = || TextField::new(a, bind).show(ui);\nTextField::new(a, bind).show(ui);",
+            "let _draw = || ui.separator();\nTextField::new(a, bind).show(ui);",
+            "let field = TextField::new(a, bind);\nlet _draw = || other.show(ui);\nfield.show(ui);",
         ] {
             assert_eq!(lines(&format!("Text::new(a).show(ui);\n{after}")), [1], "{after}");
         }
@@ -639,6 +646,8 @@ mod tests {
         for after in [
             "let field = TextField::new(b, bind);\nfield.show(ui);",
             "let field = TextField::new(a, bind);\nui.separator();\nfield.show(ui);",
+            "let _draw = || TextField::new(a, bind).show(ui);\nTextField::new(b, bind).show(ui);",
+            "let draw = || ui.separator();\ndraw();\nTextField::new(a, bind).show(ui);",
             "let field = TextField::new(a, bind);\nkeep(field);\nother.field.show(ui);",
             "let field = TextField::new(a, bind);\nlet field = TextField::new(b, bind);\nfield.show(ui);",
             "let field = TextField::new(a, bind);\nlet Some((field, _)) = other() else { return };\nfield.show(ui);",

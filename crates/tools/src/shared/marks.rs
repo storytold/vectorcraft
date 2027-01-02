@@ -76,12 +76,21 @@ impl EdgeHover {
 
     /// The edges that a drag of anchor `anchor.1` of path `anchor.0` adds an anchor to. `before` is what was found last.
     pub(crate) fn at_anchor(cx: &ToolContext, anchor: (NodeId, AnchorRef), before: Option<Self>) -> Self {
-        let under = (anchor.0, Under::Anchor(anchor.1));
-        if let Some(same) = before.filter(|before| before.under == under && before.stands(cx)) {
+        if let Some(same) = before.filter(|before| before.is_at(cx, anchor)) {
             return same;
         }
         let edges = under_anchor(cx, anchor.0, anchor.1).into_iter().map(|(id, segment)| (id, segment, false, false));
-        Self::marking(cx, under, EdgePress::Pick, edges)
+        Self::marking(cx, (anchor.0, Under::Anchor(anchor.1)), EdgePress::Pick, edges)
+    }
+
+    /// No edges, for anchor `anchor.1` of path `anchor.0`, whose drag moves the whole selection.
+    pub(crate) fn none_at(cx: &ToolContext, anchor: (NodeId, AnchorRef)) -> Self {
+        Self::marking(cx, (anchor.0, Under::Anchor(anchor.1)), EdgePress::Pick, std::iter::empty())
+    }
+
+    /// Whether this was found for anchor `anchor.1` of path `anchor.0` and still holds.
+    pub(crate) fn is_at(&self, cx: &ToolContext, anchor: (NodeId, AnchorRef)) -> bool {
+        self.under == (anchor.0, Under::Anchor(anchor.1)) && self.stands(cx)
     }
 
     /// The lines along `edges`: each with whether it lies on the first one for a part of the length only, and whether it

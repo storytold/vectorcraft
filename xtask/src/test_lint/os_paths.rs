@@ -1087,7 +1087,7 @@ fn grouped_operand(m: &[u8], mut start: usize, mut end: usize) -> (usize, usize)
 }
 
 /// The start or exclusive end of the operand next to the comparison.
-fn operand_boundary(m: &[u8], from: usize, backward: bool) -> usize {
+pub(super) fn operand_boundary(m: &[u8], from: usize, backward: bool) -> usize {
     let (open, close) = if backward { (b")]}", b"([{") } else { (b"([{", b")]}") };
     let len = if backward { from } else { m.len() - from };
     let mut brackets = vec![];

@@ -825,15 +825,14 @@ impl<'a> Walk<'a> {
     /// is its frame, which its glyphs can hang past, and type on a path's is its path, each grown by
     /// the type's own strokes. Type itself is measured by its glyphs without their strokes, as the
     /// plot draws center lines. An object that holds type is measured by how far that type can paint
-    /// past the object's box ([`vectorcraft_effects::type_reach_within`]), and the type in it again
-    /// when it is drawn.
+    /// past the object's box ([`PlacedBoxes::type_reach`]), and the type in it again when it is drawn.
     fn type_reaches(&self, n: &Node, b: Rect, area: Rect) -> bool {
         if let NodeKind::Text(t) = &n.kind
             && n.projection().is_none()
         {
             return glyphs_box(t).is_some_and(|glyphs| overlaps(glyphs, area));
         }
-        let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
+        let reach = self.placed.type_reach(&self.symbols, n);
         reach > 0.0 && overlaps(b.inflate(reach, reach), area)
     }
 
@@ -1215,7 +1214,7 @@ impl<'a> Walk<'a> {
             }
             _ => {
                 // Effects paint around the type that hangs past the box too, so the two add up.
-                let past = vectorcraft_effects::type_reach_within(&self.symbols, n) + self.inner_effects_reach(n, 0, 0);
+                let past = self.placed.type_reach(&self.symbols, n) + self.inner_effects_reach(n, 0, 0);
                 self.reach(n)?.inflate(past, past)
             }
         };

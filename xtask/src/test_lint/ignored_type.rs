@@ -18,17 +18,17 @@
 //! such as `check_numbers(p, &["size"], C)`, also when a loop or an iterator over a list of keys makes the
 //! call. These do not count as such a call: `p.get("size").is_some()`, a call in a function declared inside
 //! that function or in a closure that is not called, a call whose error the code drops
-//! (`let _ = switch_or(…);`), and another `bool_or`, `f64_or`, `str_param` or `and_then(Value::as_…)` read that does
-//! not lead to an error. An error that a `break` or a `continue` before it can skip, on the way to the read, does not
-//! count, and neither does an `if let None` in a condition that can leave it out for a param that was given.
+//! (`let _ = switch_or(…);`), a call in a closure whose own error the code drops (`check().ok();`), and another
+//! `bool_or`, `f64_or`, `str_param` or `and_then(Value::as_…)` read that does not lead to an error. An error that
+//! a `break` or a `continue` before it can skip, on the way to the read, does not count, and neither does an
+//! `if let None` in a condition that can leave it out for a param that was given.
 
-use std::collections::BTreeSet;
-
-use super::flow::{Callable, IN_ORDER, Span, arguments, callables, can_run, conditions, receiver, unborrowed};
+use super::flow::{Callable, IN_ORDER, Span, arguments, callables, can_run_by, conditions, receiver, unborrowed};
 use super::loops::{is_word, jump_target, shipped};
+use super::os_paths::grouping_paren;
 use super::{
     File, Hit, Rule, arm_end, block_arm_end, calls_at, closure_params_end, enclosing_open, int_literal, is_ident, let_pattern_end, match_arm_arrow,
-    matching, skip_turbofish, skip_ws, split_args, statement_end, statement_start, words,
+    matching, skip_turbofish, skip_ws, split_args, statement_end, statement_start, turbofish_head, words,
 };
 
 /// Where the commands read their params.
@@ -451,7 +451,9 @@ fn refuses(file: &File, m: &[u8], at: usize, param: &Param, used: usize) -> bool
 /// `let _ = switch_or(…);`, `switch_or(…).ok();` or `switch_or(…).unwrap_or(false)`. A `?` before that keeps it.
 fn drops_error(m: &[u8], at: usize, close: usize) -> bool {
     let path = m[..at].iter().rposition(|&c| !is_ident(c) && c != b':').map_or(0, |i| i + 1);
-    let before = m[..path].trim_ascii_end();
+    // A method is in the expression that starts with its receiver.
+    let start = if m[..path].trim_ascii_end().ends_with(b".") { receiver(m, path).0 } else { path };
+    let before = m[..start].trim_ascii_end();
     let is_statement = before.last().is_none_or(|c| matches!(c, b';' | b'{' | b'}'));
     let mut next = skip_ws(m, close + 1);
     while m.get(next) == Some(&b'.') {
@@ -468,6 +470,31 @@ fn drops_error(m: &[u8], at: usize, close: usize) -> bool {
     }
     let unnamed = before.strip_suffix(b"=").and_then(|before| before.trim_ascii_end().strip_suffix(b"_"));
     m.get(next) == Some(&b';') && unnamed.is_some_and(|before| follows_keyword(before, before.len(), b"let"))
+}
+
+/// Whether the code drops the error of the closure at `span`, or of the one whose name is there ([`drops_error`]): in its
+/// call (`check().ok();`, `(|| …)().ok();`), or in the call of a `try_for_each` or of a function that gets it. Another
+/// method, and a fallback after a function, can keep the error: `found.map(check).unwrap_or(Ok(()))`.
+fn drops_closure_error(m: &[u8], (mut from, mut to): Span) -> bool {
+    loop {
+        let next = skip_ws(m, to);
+        if m.get(next) == Some(&b'(') {
+            return matching(m, next).is_some_and(|close| drops_error(m, from, close));
+        }
+        let Some(open) = enclosing_open(m, from).filter(|&open| m[open] == b'(') else { return false };
+        let Some(close) = matching(m, open) else { return false };
+        if !grouping_paren(m, open) {
+            let head = turbofish_head(m[..open].trim_ascii_end());
+            let name = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
+            let is_method = head[..name].trim_ascii_end().ends_with(b".");
+            // The fallback after `Option::map(found, check)` or `catch_unwind(check)` is not for the error of the closure.
+            let end = statement_end(m, close + 1);
+            let has_fallback = || ["unwrap_or", "unwrap_or_default", "unwrap_or_else"].iter().any(|f| !words(m, f.as_bytes(), close, end).is_empty());
+            let gives_error = head[name..].starts_with(b"try_") || name < head.len() && !is_method && !has_fallback();
+            return gives_error && drops_error(m, name, close);
+        }
+        (from, to) = (open, close + 1);
+    }
 }
 
 /// Whether the loop or the iterator that goes through the list at `from..close` gives the key at `key` to a call that
@@ -610,7 +637,7 @@ fn is_params(m: &[u8], span: Span) -> bool {
 
 /// Whether the function around `read` gives the same object and key to a call that can refuse the value. A
 /// function declared in it does not count, and neither does a closure that is not called: nothing says that
-/// they run.
+/// they run. A closure whose error is dropped ([`drops_closure_error`]) does not refuse the value.
 fn checked(file: &File, m: &[u8], all: &[Callable], read: &Read) -> bool {
     let holds = |c: &&Callable| c.scope.is_none() && c.span.0 <= read.at && read.at < c.span.1;
     let Some(function) = all.iter().filter(holds).min_by_key(|c| c.span.1 - c.span.0) else { return false };
@@ -620,7 +647,7 @@ fn checked(file: &File, m: &[u8], all: &[Callable], read: &Read) -> bool {
     // A check after the read refuses the value too, so a closure can be called up to the end of the function.
     let runs = |at: usize| {
         !nested.iter().any(|&(from, to)| from <= at && at < to)
-            && [read.at, end].into_iter().any(|pos| can_run(m, all, at, pos, &mut BTreeSet::new()))
+            && [read.at, end].into_iter().any(|pos| can_run_by(m, all, at, pos, &|closure| !drops_closure_error(m, closure)))
     };
     (start..end).any(|at| m[at] == b'"' && file.src[at..].starts_with(key) && refusing(file, m, at, read, &runs) && runs(at))
 }
@@ -765,6 +792,18 @@ mod tests {
             "    match str_param(p, \"axis\") { None if !(p.get(\"axis\").is_none() && a) => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
             // A closure that is not called.
             "    let check = || check_switches(p, &[\"copy\"], C);\n    let copy = bool_or(p, \"copy\", false);",
+            // A closure whose error is dropped.
+            "    let check = || {\n        if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); }\n        Ok(())\n    };\n    check().ok();\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    let check = || check_switches(p, &[\"copy\"], C);\n    let _ = check();\n    let copy = bool_or(p, \"copy\", false);",
+            "    let check = || check_switches(p, &[\"copy\"], C);\n    check().unwrap_or_default();\n    let copy = bool_or(p, \"copy\", false);",
+            "    let check = || check_switches(p, &[\"copy\"], C);\n    let all = || { check()?; Ok(()) };\n    all().ok();\n    let copy = bool_or(p, \"copy\", false);",
+            "    let check = || check_switches(p, &[\"copy\"], C);\n    run(&check).ok();\n    let copy = bool_or(p, \"copy\", false);",
+            "    (|| check_switches(p, &[\"copy\"], C))().ok();\n    let copy = bool_or(p, \"copy\", false);",
+            "    let check = |_: &str| check_switches(p, &[\"copy\"], C);\n    names.try_for_each(check).unwrap_or_default();\n    let copy = bool_or(p, \"copy\", false);",
+            "    [\"copy\"].iter().try_for_each(|key| check(p, key)).ok();\n    let copy = bool_or(p, \"copy\", false);",
+            "    let _ = [\"copy\"].iter().try_for_each(|key| check(p, key));\n    let copy = bool_or(p, \"copy\", false);",
+            // A method whose error is dropped.
+            "    self.switch_or(p, \"copy\", false, C).ok();\n    let copy = bool_or(p, \"copy\", false);",
             // A check of another object.
             "    check_switches(params, &[\"copy\"], C)?;\n    let copy = bool_or(p, \"copy\", false);",
             "    check_switches((params), &[\"copy\"], C)?;\n    let copy = bool_or((p), \"copy\", false);",
@@ -850,6 +889,14 @@ mod tests {
             // A closure that is called, before the read or after it.
             "    let check = || check_switches(p, &[\"copy\"], C);\n    check()?;\n    let copy = bool_or(p, \"copy\", false);",
             "    let check = || check_switches(p, &[\"copy\"], C);\n    let copy = bool_or(p, \"copy\", false);\n    check()?;",
+            // The error of the closure is returned, also when another call drops it.
+            "    let check = || {\n        if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); }\n        Ok(())\n    };\n    check()?;\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    let check = || check_switches(p, &[\"copy\"], C);\n    check().ok();\n    check()?;\n    let copy = bool_or(p, \"copy\", false);",
+            "    let check = || check_switches(p, &[\"copy\"], C);\n    let all = || { check()?; Ok(()) };\n    all()?;\n    let copy = bool_or(p, \"copy\", false);",
+            "    let check = || check_switches(p, &[\"copy\"], C);\n    if let Err(error) = check() { return Err(error); }\n    let copy = bool_or(p, \"copy\", false);",
+            "    (|| check_switches(p, &[\"copy\"], C))()?;\n    let copy = bool_or(p, \"copy\", false);",
+            "    let checked = found.map(|_| check_switches(p, &[\"copy\"], C)).unwrap_or(Ok(()));\n    checked?;\n    let copy = bool_or(p, \"copy\", false);",
+            "    let checked = Option::map(found, |_| check_switches(p, &[\"copy\"], C)).unwrap_or(Ok(()));\n    checked?;\n    let copy = bool_or(p, \"copy\", false);",
             // A check of the same object under another name than `p`.
             "    text_param(&row, \"suffix\", C)?;\n    let suffix = str_param(&row, \"suffix\").unwrap_or(\"\");",
             // A `None` or a `_` in the guard or the body of another arm.

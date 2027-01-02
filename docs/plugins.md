@@ -1345,7 +1345,8 @@ answering, ends only once the system answers.
   document closes. Files dropped on the window are refused meanwhile, and a file picked in a file dialog that was
   already open is used once the run ends. The progress window shows without its usual delay, with Cancel only. While
   another dialog is open, the progress window does not show, and the filter's command calls and its output wait. Cancel
-  puts the documents back as they were, and so does the app when the run has not ended 5 s past its time budget.
+  puts the documents back as they were, and so does the app when the run has not ended 5 s past its time budget. An
+  edit typed in the SVG Source panel before the run, and not applied yet, can still be applied after that.
 - **The files are for that run only.** A handle has a meaning only in the run it was given to: another run's handles
   start at 1 again and name that run's own files. Nothing keeps the
   files: Preview is left out of a dialog with a `file` parameter, Apply Last Filter opens the dialog again for such a
