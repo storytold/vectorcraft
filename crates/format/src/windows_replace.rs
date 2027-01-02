@@ -49,10 +49,10 @@ fn removable(target: &Path) -> io::Result<()> {
     }
 }
 
-/// The error of a folder that takes a new file beside `target` and refuses to have it deleted: the
-/// temporary files of a save would stay there. A folder that takes no new file gives its error too. Any
-/// other error is left to the write itself. The file that is tried goes as it is closed, also where its
-/// access control list denies deleting, and also when this process ends
+/// This returns `PermissionDenied` if the folder does not allow creating or deleting a new file beside `target`.
+/// When no temporary name is free, this returns `AlreadyExists` so the caller uses the system's temporary folder.
+/// The write itself handles other errors. The test file is removed when it is closed or the process ends,
+/// even if its access control list denies deleting it
 /// (<https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew>).
 pub(crate) fn new_files_removable(target: &Path) -> io::Result<()> {
     const GENERIC_WRITE: u32 = 0x4000_0000;
@@ -71,7 +71,7 @@ pub(crate) fn new_files_removable(target: &Path) -> io::Result<()> {
         asked
     });
     match asked {
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(e),
+        Err(e) if matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists) => Err(e),
         _ => Ok(()),
     }
 }
@@ -342,7 +342,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
-    use crate::atomic::leave_files;
+    use crate::atomic::{leave_files, leave_next_files};
     use crate::{write_atomic, write_atomic_checked, write_atomic_with};
 
     const HIDDEN: u32 = 0x2;
@@ -529,6 +529,16 @@ mod tests {
         std::fs::create_dir(folder).unwrap();
         assert_eq!(new_files_removable(&path).map_err(|e| e.kind()), Ok(()));
         assert!(folder.is_dir(), "the folder stays");
+    }
+
+    /// The check reports when every temporary name it tried was taken.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
+    #[test]
+    fn no_temporary_name_is_free() {
+        let dir = vectorcraft_testkit::TempDir::new("windows-no-temp-name");
+        let path = dir.join("doc.vectorcraft");
+        leave_next_files(&path, "old", 100);
+        assert_eq!(new_files_removable(&path).map_err(|e| e.kind()), Err(io::ErrorKind::AlreadyExists));
     }
 
     /// The temporary file has that list, and the document is replaced with it, also when an ended process left

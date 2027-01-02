@@ -1731,10 +1731,16 @@ pub(crate) fn name_in_use(path: &Path) -> bool {
 /// `extension`, as a process with the same ID leaves them when it ends in a write. Each has the content `left`.
 #[cfg(test)]
 pub(crate) fn leave_files(target: &Path, extension: &str) -> Vec<PathBuf> {
+    leave_next_files(target, extension, 20)
+}
+
+/// [`leave_files`] for the next `count` names. The next name that [`temp_path`] gives is the first of them again.
+#[cfg(test)]
+pub(crate) fn leave_next_files(target: &Path, extension: &str, count: usize) -> Vec<PathBuf> {
     // Past the numbers that the other tests of the process take.
     let first = OWN_NUMBER.with(std::cell::Cell::get).unwrap_or(1 << 40);
     OWN_NUMBER.with(|own| own.set(Some(first)));
-    let files = (0..20).map(|_| temp_path(target).unwrap().with_extension(extension));
+    let files = (0..count).map(|_| temp_path(target).unwrap().with_extension(extension));
     let files = files.inspect(|file| std::fs::write(file, b"left").unwrap()).collect();
     OWN_NUMBER.with(|own| own.set(Some(first)));
     files
@@ -2939,7 +2945,10 @@ mod tests {
             }
         }
         assert_eq!(std::fs::read_dir(&*d).unwrap().count(), 0);
-        for name in ["draft.svg", "...", "a.", ".svg", "a/.svg"] {
+        for name in ["C:.", "C:..", "C:"] {
+            assert_eq!(crate::names_folder(Path::new(name)), cfg!(windows), "{name}");
+        }
+        for name in ["draft.svg", "...", "a.", ".svg", "a/.svg", "C:draft.svg"] {
             assert!(!crate::names_folder(Path::new(name)), "{name}");
         }
     }

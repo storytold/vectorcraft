@@ -105,12 +105,17 @@ use unpack::Limits;
 #[cfg(windows)]
 pub use windows_replace::put as replace_keeping_permissions;
 
-/// Whether `path` is written as the path of a folder: it ends in a separator (`drawing.svg/`), or its last
-/// name is `.` or `..`. `Path::file_name` ignores a separator and a `.` at the end, so a write to such a
+/// A path names a folder if it ends in a separator (`drawing.svg/`) or its last name is `.` or `..`.
+/// On Windows, an initial drive letter and colon are skipped, so `C:`, `C:.`, and
+/// `C:..` name folders. `Path::file_name` ignores a separator and a `.` at the end, so a write to such a
 /// path would make a file with the folder's name. Nothing on the disk is looked at.
 pub fn names_folder(path: &std::path::Path) -> bool {
     let is_separator = |byte: &u8| *byte == b'/' || (cfg!(windows) && *byte == b'\\');
-    let last = path.as_os_str().as_encoded_bytes().rsplit(is_separator).next().unwrap_or_default();
+    let path = match path.as_os_str().as_encoded_bytes() {
+        [drive, b':', rest @ ..] if cfg!(windows) && drive.is_ascii_alphabetic() => rest,
+        path => path,
+    };
+    let last = path.rsplit(is_separator).next().unwrap_or_default();
     matches!(last, b"" | b"." | b"..")
 }
 

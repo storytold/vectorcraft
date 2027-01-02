@@ -1495,8 +1495,9 @@ pub fn writable_format(format_param: Option<&str>, path: Option<&str>) -> std::r
     }
 }
 
-/// [`writable_format`] for command `cmd`.
+/// This rejects paths written as folders before calling [`writable_format`] for `cmd`.
 pub(super) fn writable(cmd: &str, format_param: Option<&str>, path: Option<&str>) -> Result<&'static Format> {
+    path.map_or(Ok(()), super::refuse_folder_path)?;
     writable_format(format_param, path).map_err(|e| bad(cmd, e))
 }
 

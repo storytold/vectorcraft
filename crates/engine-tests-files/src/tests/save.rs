@@ -52,11 +52,19 @@ fn a_save_and_an_export_refuse_the_path_of_a_folder() {
     std::fs::create_dir(d.join("there.svg")).unwrap();
     let there = path(&d, "there.svg");
     let separator = std::path::MAIN_SEPARATOR;
-    let written = [format!("{there}/"), format!("{there}{separator}"), path(&d, "missing/"), path(&d, "missing.svg/"), path(&d, "missing/.")];
+    let written = [
+        format!("{there}/"),
+        format!("{there}{separator}"),
+        path(&d, "missing/"),
+        path(&d, "missing.svg/"),
+        path(&d, "missing.unknown/"),
+        path(&d, "missing/."),
+    ];
     let commands = [
         ("document.save", json!({})),
         ("file.saveAs", json!({"format": "vectorcraft"})),
         ("file.saveCopy", json!({"format": "svg"})),
+        ("document.export", json!({})),
         ("document.export", json!({"format": "svg", "artboard": 0})),
         ("document.export", json!({"format": "pdf"})),
         ("document.exportForWeb", json!({"format": "png"})),
