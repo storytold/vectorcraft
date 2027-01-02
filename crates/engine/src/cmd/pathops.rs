@@ -220,7 +220,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clean Up…",
             ["Object", "Path"],
             None,
-            "{strayPoints?: true, unpaintedObjects?: true, emptyTextPaths?: true, hairlineSlivers?: false (closed paths and compound paths outside template layers with a visible fill, no visible stroke and no effect, whose fill no circle `sliverWidth` across fits inside; a compound path counts as one object, and guides, the clipping paths of groups and layers, objects at 0% opacity and their members, and the members of live and generated art stay), sliverWidth?: pt 0.001..3 (0.03 mm, VectorCraft's own default)} remove them from the visible, unlocked objects (not those on a locked artboard), as one undo step, except the clipping paths of groups and layers and what a group or compound path used as one holds → {removed, warning?: how many shapes hairlineSlivers could not measure (too complex, or past the run's limit of work) and left as they are}",
+            "{strayPoints?: true, unpaintedObjects?: true, emptyTextPaths?: true (type without characters, or with only white space that draws nothing; white space that shows an underline, a strikethrough, a tab leader, a list marker, a ruby reading or a shape of its font, or would with a paint and with room for all of the text, keeps the type, and so do crop marks and a painted frame or path), hairlineSlivers?: false (closed paths and compound paths outside template layers with a visible fill, no visible stroke and no effect, whose fill no circle `sliverWidth` across fits inside; a compound path counts as one object, and guides, the clipping paths of groups and layers, objects at 0% opacity and their members, and the members of live and generated art stay), sliverWidth?: pt 0.001..3 (0.03 mm, VectorCraft's own default)} remove them from the visible, unlocked objects (not those on a locked artboard), as one undo step, except the clipping paths of groups and layers and what a group or compound path used as one holds → {removed, warning?: how many shapes hairlineSlivers could not measure (too complex, or past the run's limit of work) and left as they are}",
             has_doc,
             clean_up
         ),
@@ -3886,7 +3886,7 @@ fn clean_up(s: &mut Session, p: &Value) -> Result<Value> {
                         visit(c, true, false, false, v, opts);
                     }
                 }
-                NodeKind::Text(t) if empty_text && t.plain_text().trim().is_empty() => v.push(n.id),
+                NodeKind::Text(_) if empty_text && vectorcraft_render::effects::is_empty_type(n) => v.push(n.id),
                 NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
                     let clip = n.clipping_path_index();
                     for (i, c) in children.iter().enumerate() {

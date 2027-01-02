@@ -557,6 +557,30 @@ fn a_plot_tells_why_art_is_left_out() {
     fn group(d: &mut Document, members: Vec<Node>, clip: bool) -> Node {
         Node::new(d.alloc_id(), NodeKind::Group { children: members.into_iter().map(Arc::new).collect(), clip })
     }
+    /// Black point type of `characters` at `x`, changed by `change`.
+    fn blank_type(d: &mut Document, characters: &str, x: f64, change: fn(&mut TextObject)) -> Node {
+        let style = CharStyle { size: 20.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(x, 50.0), characters, style);
+        change(&mut t);
+        Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
+    }
+    fn unseen(mut n: Node) -> Node {
+        n.visible = false;
+        n
+    }
+    fn underline(t: &mut TextObject) {
+        t.runs[0].style.underline = true;
+    }
+    fn strike(t: &mut TextObject) {
+        t.runs[0].style.strikethrough = true;
+    }
+    fn lead(t: &mut TextObject) {
+        use vectorcraft_doc::{TabAlign, TabStop};
+        t.para.tabs = vec![TabStop { position: 100.0, align: TabAlign::Left, leader: ".".into(), align_on: '.' }];
+    }
+    fn unpaint(t: &mut TextObject) {
+        t.runs[0].style.fill = Paint::None;
+    }
     let none = LeftOut::default();
     let second = Rect::new(280.0, 0.0, 480.0, 100.0);
     /// What is drawn, the art, whether there is a second artboard, whether the plot is empty, and why.
@@ -752,6 +776,52 @@ fn a_plot_tells_why_art_is_left_out() {
             false,
             none,
         ),
+        ("hidden plain spaces", |d| vec![unseen(blank_type(d, "   ", 10.0, |_| {}))], false, true, none),
+        ("hidden underlined spaces", |d| vec![unseen(blank_type(d, "   ", 10.0, underline))], false, true, LeftOut { hidden: true, ..none }),
+        ("hidden struck spaces", |d| vec![unseen(blank_type(d, "   ", 10.0, strike))], false, true, LeftOut { hidden: true, ..none }),
+        ("a hidden tab with a leader", |d| vec![unseen(blank_type(d, "\t", 10.0, lead))], false, true, LeftOut { hidden: true, ..none }),
+        ("plain spaces without paint", |d| vec![blank_type(d, "   ", 10.0, unpaint)], false, true, none),
+        (
+            "underlined spaces without paint",
+            |d| {
+                let look = |t: &mut TextObject| {
+                    underline(t);
+                    unpaint(t);
+                };
+                vec![blank_type(d, "   ", 10.0, look)]
+            },
+            false,
+            true,
+            LeftOut { unpainted: true, ..none },
+        ),
+        (
+            "plain black spaces and underlined spaces without paint",
+            |d| {
+                vec![blank_type(d, "   ", 10.0, |t| {
+                    let style = CharStyle { fill: Paint::None, underline: true, ..t.runs[0].style.clone() };
+                    t.runs.push(vectorcraft_doc::TextRun::new("   ", style));
+                })]
+            },
+            false,
+            true,
+            LeftOut { unpainted: true, ..none },
+        ),
+        (
+            "underlined black spaces in a frame too short to show them",
+            |d| {
+                vec![blank_type(d, "   ", 10.0, |t| {
+                    underline(t);
+                    t.kind = vectorcraft_doc::TextKind::Area { frame: rect(0.0, 0.0, 100.0, 2.0) };
+                })]
+            },
+            false,
+            true,
+            none,
+        ),
+        ("plain spaces on the artboard", |d| vec![blank_type(d, "   ", 10.0, |_| {})], false, true, none),
+        ("underlined spaces on the artboard", |d| vec![blank_type(d, "   ", 10.0, underline)], false, false, none),
+        ("plain spaces off the artboard", |d| vec![blank_type(d, "   ", 300.0, |_| {})], false, true, none),
+        ("underlined spaces off the artboard", |d| vec![blank_type(d, "   ", 300.0, underline)], false, true, LeftOut { off: true, ..none }),
     ];
     for (what, nodes, two, empty, left_out) in cases {
         let mut d = doc_with(nodes);
@@ -1484,17 +1554,21 @@ fn the_crop_marks_of_a_guide_are_left_out() {
     assert_eq!(text(&plot(&d, &opts(&d))), "IN;PU;SP0;");
 }
 
-/// Inline graphics in type are left out with a warning.
+/// Inline graphics in type are left out with a warning, beside a letter and beside spaces, whatever the paint of their
+/// own run is.
 #[test]
 fn inline_graphics_in_type_are_left_out_with_a_warning() {
-    let d = doc_with(|d| {
-        let style = CharStyle { size: 30.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
-        let mut t = TextObject::point(Point::new(10.0, 60.0), "O", style.clone());
-        t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("mark"), style));
-        vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]
-    });
-    let out = plot(&d, &opts(&d));
-    assert!(out.warnings.iter().any(|w| w == INLINE_GRAPHICS), "{:?}", out.warnings);
+    for (characters, paint) in [("O", Paint::solid(Color::BLACK)), ("  ", Paint::solid(Color::BLACK)), ("  ", Paint::None)] {
+        let d = doc_with(|d| {
+            let style = CharStyle { size: 30.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+            let mut t = TextObject::point(Point::new(10.0, 60.0), characters, style.clone());
+            let graphic = vectorcraft_doc::InlineArt::new("mark");
+            t.runs.push(vectorcraft_doc::TextRun::inline(graphic, CharStyle { fill: paint.clone(), ..style }));
+            vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]
+        });
+        let out = plot(&d, &opts(&d));
+        assert!(out.warnings.iter().any(|w| w == INLINE_GRAPHICS), "{characters:?}, {paint:?}: {:?}", out.warnings);
+    }
 }
 
 /// A gradient's pen is the average of its stops' colors.

@@ -3594,16 +3594,17 @@ fn splits_solids(doc: &Document, n: &Node, made: MadeArt) -> bool {
 /// Would outlining type `n` give the surrounding 3D effect different paints? Its faces use the type's
 /// own paints or those of the first painted outline ([`crate::solids::solid_paints`]). The outlines keep
 /// each character's paints, with a separate filled path for a stroke under uneven scaling, and have the art of
-/// inline graphics and color glyphs. The faces leave out the graphics and the glyphs that are images, and draw other
-/// color glyphs in one paint. A painted frame or type path becomes a path of its own, and the faces draw it and the
-/// letters in one paint: that of the type, or else that of the frame.
+/// inline graphics and color glyphs. White space counts where it draws ([`crate::drawn_runs`]), as underlined spaces
+/// do. The faces leave out the graphics and the glyphs that are images, and draw other color glyphs in one paint. A
+/// painted frame or type path becomes a path of its own, and the faces draw it and the letters in one paint: that of
+/// the type, or else that of the frame.
 pub fn paints_type_in_more_than_one_look(n: &Node) -> bool {
     let NodeKind::Text(t) = &n.kind else { return false };
     if t.runs.iter().any(|run| run.inline.is_some()) {
         return true;
     }
     let own = n.appearance.items.iter().any(paints);
-    let mut looks = t.runs.iter().filter(|run| run.inline.is_none() && !run.text.trim().is_empty()).filter_map(|run| {
+    let mut looks = t.runs.iter().zip(crate::drawn_runs(t)).filter(|(_, drawn)| *drawn).filter_map(|(run, _)| {
         let style = &run.style;
         let stroke = style.has_stroke().then_some((&style.stroke, style.stroke_opacity, style.stroke_width));
         let fill = (!style.fill.is_none()).then_some((&style.fill, style.fill_opacity));
