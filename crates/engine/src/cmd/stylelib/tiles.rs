@@ -101,13 +101,12 @@ fn rename_in(n: &Arc<Node>, to: &dyn Fn(&str) -> Option<String>, masks: &mut Cha
     out
 }
 
+/// What a pass makes of one tree, `None` when that is nothing new. It is given the masks that the pass has changed.
+type Rewrite<'a> = &'a dyn Fn(&Arc<Node>, &mut ChangedMasks) -> Option<Arc<Node>>;
+
 /// `n` with what `rewrite` makes of the art of its opacity mask and of its children, or `None` when that is nothing
 /// new. `masks` is for all the trees that one pass rewrites.
-pub(super) fn rewrite_members(
-    n: &Arc<Node>,
-    masks: &mut ChangedMasks,
-    rewrite: &dyn Fn(&Arc<Node>, &mut ChangedMasks) -> Option<Arc<Node>>,
-) -> Option<Arc<Node>> {
+pub(super) fn rewrite_members(n: &Arc<Node>, masks: &mut ChangedMasks, rewrite: Rewrite<'_>) -> Option<Arc<Node>> {
     let mut out = None;
     if let Some(mask) = n.extras().mask.as_deref()
         && let Some(art) = masks.changed(&mask.art, rewrite)
