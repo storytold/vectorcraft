@@ -1764,6 +1764,57 @@ fn a_contour_on_type_in_perspective_keeps_its_distance() {
 }
 
 #[test]
+fn a_contour_on_type_in_an_instance_in_perspective_keeps_its_distance() {
+    use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint};
+
+    // The art of the symbols is flat, and the instance alone is in perspective. What the contour adds to
+    // the box stays, so a negative width adds twice that to its magnitude.
+    let mut paint = GradientPaint::new(Gradient { kind: GradientKind::Contour, ..Gradient::default() });
+    paint.contour = Some(ContourGradient { direction: ContourDirection::Outward, distance: 14.0, ..ContourGradient::default() });
+    let contour = Paint::Gradient(Box::new(paint));
+    let mut wrong = vec![];
+    for (symbols, contour_on) in [(1, "the characters"), (2, "the characters"), (1, "the instance")] {
+        let mut s = session();
+        run(&mut s, "perspective.grid.show", json!({"visible": true}));
+        let mut id = NodeId(run(&mut s, "text.create", json!({"x": 220, "y": 200, "text": "HHH", "size": 48}))["id"].as_u64().unwrap());
+        for name in ["Type", "Outer"].into_iter().take(symbols) {
+            run(&mut s, "select.set", json!({"ids": [id.0]}));
+            id = NodeId(run(&mut s, "symbol.new", json!({"name": name, "type": "dynamic"}))["id"].as_u64().unwrap());
+        }
+        run(&mut s, "perspective.attach", json!({"ids": [id.0], "plane": "right"}));
+        let attached = Document::clone(&s.doc().unwrap().doc);
+        assert!(attached.node(id).unwrap().projection().is_some());
+        let in_perspective: Vec<bool> = attached.symbols.iter().map(|symbol| symbol.art.projection().is_some()).collect();
+        assert_eq!(in_perspective, vec![false; symbols], "the art stays flat");
+        let [(plain_start, plain), (start, end)] = [false, true].map(|with_contour| {
+            let mut d = attached.clone();
+            if with_contour && contour_on == "the instance" {
+                let fill = Some(contour.clone());
+                d.node_mut(id).unwrap().extras_mut().symbol_overrides.push(SymbolOverride { path: vec![], fill, ..Default::default() });
+            } else if with_contour {
+                let symbol = d.symbols.iter_mut().find(|symbol| symbol.name == "Type").unwrap();
+                let NodeKind::Text(text) = &mut Arc::make_mut(&mut symbol.art).kind else { panic!("the art is type") };
+                text.runs.iter_mut().for_each(|run| run.style.fill = contour.clone());
+            }
+            let mut s = Session::new();
+            s.add_document(d, None);
+            preview(&mut s, true);
+            run(&mut s, "select.set", json!({"ids": [id.0]}));
+            let start = s.transform_box(&[id]).unwrap().rect.width();
+            run(&mut s, "object.setBounds", json!({"width": -300, "proportional": false, "strokes": true, "symbolArtStrokes": true}));
+            (start, s.transform_box(&[id]).unwrap().rect.width())
+        });
+        let stays = start - plain_start;
+        assert!(stays > 1.0, "{symbols} symbols, {contour_on}: the contour widens {plain_start} to {start}");
+        assert!((plain - 300.0).abs() < 1e-3, "{symbols} symbols: nothing stays without a contour, {plain}");
+        if (end - (300.0 + 2.0 * stays)).abs() > 1e-3 {
+            wrong.push(format!("{symbols} symbols, {contour_on}: {start} became {end}, and {stays} stay"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
 fn a_negative_width_adds_twice_the_contour_distance_that_stays() {
     // The contour reaches 14 pt past each side of the 100 pt square. A negative width adds twice the
     // 28 pt that stay to its magnitude, whether strokes scale or not.
