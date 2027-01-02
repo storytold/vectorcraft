@@ -2737,8 +2737,9 @@ impl Renderer {
                 Some(fine) => (Cow::Owned(fine), rule),
                 None => self.widened(f.view, f, Cow::Borrowed(g), Outline::Fill(rule)),
             };
-            ctx.set_fill_rule(fill_rule(clip_rule));
-            crate::thin::with_smooth_edges(ctx, smooth, |ctx| ctx.push_clip_layer(&clip));
+            let taken = crate::thin::with_smooth_edges(ctx, smooth, |ctx| {
+                self.push_clipped_layer(ctx, Some((&*clip, clip_rule)), peniko::BlendMode::default(), 1.0)
+            });
             let before = content.loose.then(|| self.draw_work());
             // The area that the source of the glow is culled to, which can differ from the frame's.
             let mut visible = f.visible;
@@ -2826,7 +2827,7 @@ impl Renderer {
                 }
                 ctx.pop_layer();
             }
-            ctx.pop_layer();
+            self.pop_clipped_layer(ctx, taken);
             ctx.pop_layer();
         }
         // Keep the grid of the content draw for effects after a split.

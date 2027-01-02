@@ -13,6 +13,7 @@ mod brushartfx;
 mod changed;
 mod charstroke;
 mod clip;
+mod clipedges;
 mod clipped_art;
 mod cmykblend;
 mod colorize;
