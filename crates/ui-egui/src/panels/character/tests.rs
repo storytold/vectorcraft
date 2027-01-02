@@ -2568,7 +2568,7 @@ fn a_picked_family_row_sets_its_family_and_style_in_one_step() {
         let event = |change| EditEvent::set(Mixed::Mixed, change, "Character".into(), None);
         let mut edits = vec![event(CharacterChange::Family(family.into()))];
         edits.extend(styles.iter().map(|&style| event(CharacterChange::Style(style.into()))));
-        apply_character_events(&mut app, edits);
+        apply_character_events(&mut app, edits, false);
         assert_eq!(fonts(&app), vec![(family.to_owned(), want_style.to_owned()); 3], "{family}, {styles:?}");
         assert_eq!(undo_steps(&app), undo + steps, "{family}, {styles:?}");
         for _ in 0..steps {

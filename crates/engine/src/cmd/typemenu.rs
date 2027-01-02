@@ -2275,10 +2275,8 @@ fn insert_char(s: &mut Session, p: &Value) -> Result<Value> {
         let styles = TypeStyles::of(d);
         for id in &ids {
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
-            let own = t.runs.last().map_or_else(CharStyle::default, |r| r.style.clone());
-            let len = vectorcraft_text::edit::runs_len(&t.runs);
             // After a last paragraph break the text starts an empty paragraph, which can be in another style.
-            let own = vectorcraft_text::edit::ParagraphEdit::of(t, len, len).inserted(own, || styles.clone());
+            let own = vectorcraft_text::edit::appended_style(t, || styles.clone());
             if let Some(font) = &font {
                 let run = TextRun::new(text.clone(), in_font(font, own));
                 fonts.extend(super::fonts::run_fonts(&run));

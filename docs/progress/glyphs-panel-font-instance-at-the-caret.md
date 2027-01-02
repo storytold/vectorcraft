@@ -1,0 +1,3 @@
+# The Glyphs panel shows the font instance that typed text has
+
+The Glyphs panel draws its cells in the variable font settings and the font version that text typed at the Type tool's caret has, also before the first character, in empty text and at the start of a paragraph whose paragraph style sets them. An alternate picked in a cell's pop-up goes in there with the same settings. When the paragraph is set in another font than the one the panel shows, the status bar names both fonts and the text stays as it is. With a type object selected and no caret, the panel uses the settings at the end of the object's text, where an inserted glyph goes. Tests: `crates/ui-egui/src/panels/glyphs/tests.rs`.

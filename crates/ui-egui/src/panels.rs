@@ -2044,6 +2044,7 @@ pub(crate) fn try_live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, par
             }
         }
         let edit = app.session.preview(cmd, &params).map_err(|e| e.to_string());
+        app.note_previewed_fonts(cmd, &params, edit.as_ref().ok());
         match &edit {
             Ok(answer) => {
                 let warnings = command_warnings(answer);

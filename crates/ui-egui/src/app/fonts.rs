@@ -1,12 +1,91 @@
 use serde_json::{Value, json};
+use vectorcraft_doc::NodeId;
 
 use super::VectorcraftApp;
+use crate::edits::{self, OpenPreview};
 
 /// The most fonts Type › Recent Fonts lists (Preferences › Type › Number of Recent Fonts).
 pub const MAX_RECENT_FONTS: usize = 15;
 
 /// How often a frame looks whether the wheel run that fonts wait for has ended.
 const HELD_FONTS_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// What the live edits of fonts, such as those of the font fields, still have to tell Type › Recent Fonts.
+#[derive(Default)]
+pub(crate) struct LiveFonts {
+    /// The fonts the last live preview set, until its interaction ends.
+    previewed: Option<PreviewedFonts>,
+    /// The latest run of steps through the families with a closed font family field.
+    steps: Option<FontSteps>,
+    /// While such a step is applied, the recent fonts before the run it belongs to.
+    before_steps: Option<Vec<String>>,
+}
+
+/// The fonts a live preview set on some text, or on new type. They are recent fonts once the document keeps the preview.
+struct PreviewedFonts {
+    fonts: Vec<String>,
+    preview: OpenPreview,
+    /// [`LiveFonts::before_steps`] when the preview ran.
+    before_steps: Option<Vec<String>>,
+}
+
+/// A run of steps through the families on the same type, with no other edit and no change of the selection between
+/// them. It adds one recent font, the one the last step set.
+struct FontSteps {
+    /// The recent fonts before the run.
+    before: Vec<String>,
+    /// Where the last step left off.
+    place: StepPlace,
+}
+
+/// The type that a step sets, and the edit before it.
+#[derive(PartialEq)]
+struct StepPlace {
+    /// How many times another document became the active one ([`vectorcraft_engine::Session::activations`]).
+    activations: u64,
+    /// The document's count of selection changes ([`vectorcraft_engine::DocState::selections`]).
+    selections: u64,
+    /// The characters the Type tool selects.
+    text: Option<(NodeId, usize, usize)>,
+    /// Whether the Type tool selects a whole threaded story.
+    whole_story: bool,
+    /// The document's undo step ([`vectorcraft_engine::History::step`]).
+    step: (u64, u64),
+    /// The settings chosen for new type, without a preview on show. A change of them has no undo step
+    /// ([`vectorcraft_engine::DocState::chosen_new_type_attrs`]).
+    new_type: std::sync::Arc<serde_json::Map<String, Value>>,
+}
+
+/// The fonts that the command `id`, run with `params`, set on some text or on new type, as its `reply` tells: the font
+/// of a font menu or field, of Compare Fonts or of Find Font's Change. The steps of a `command.batch` count in the order
+/// they ran, except with `discard: true`, which undoes their edits.
+fn applied_fonts(id: &str, params: &Value, reply: &Value) -> Vec<String> {
+    if id == "command.batch" {
+        let (Some(steps), Some(results)) = (params["commands"].as_array(), reply["results"].as_array()) else { return vec![] };
+        if params["discard"] == true {
+            return vec![];
+        }
+        let fonts = |(step, result): (&Value, &Value)| applied_fonts(step["command"].as_str().unwrap_or_default(), &step["params"], result);
+        return steps.iter().zip(results).flat_map(fonts).collect();
+    }
+    let given = || params.get("font").and_then(Value::as_str).map(str::to_string);
+    let applied = match id {
+        "text.setStyle" | "text.setRangeStyle" | "text.newTypeStyle" if reply["fontChanged"] == true => given(),
+        // The command reads its family without the spaces around it.
+        "text.keepFont" if reply["fontChanged"] == true => given().map(|font| font.trim().to_string()),
+        // The family the text now carries: any name of it is stored as its own name. The name given stands for a
+        // composite font that a later step of the batch took out of use, by switching documents for one.
+        "text.replaceFont" if reply["runs"].as_u64().is_some_and(|n| n > 0) => {
+            let to = &params["to"];
+            to["family"].as_str().map(|family| {
+                let style = to["style"].as_str().unwrap_or("Regular");
+                vectorcraft_text::FontDb::global().stored_family(family, style).unwrap_or_else(|| family.to_string())
+            })
+        }
+        _ => None,
+    };
+    applied.into_iter().collect()
+}
 
 impl VectorcraftApp {
     /// Type › Recent Fonts: the fonts used last, newest first, as many as Preferences › Type ›
@@ -16,47 +95,100 @@ impl VectorcraftApp {
         self.ui.recent_fonts.get(..n).unwrap_or(&self.ui.recent_fonts)
     }
 
-    /// Puts `font` first in the recent fonts, dropping its earlier entry and anything past [`MAX_RECENT_FONTS`].
+    /// Puts `font` first in the recent fonts, dropping its earlier entry and anything past [`MAX_RECENT_FONTS`]. A later
+    /// step through the families with a closed font family field begins a new run.
     pub(crate) fn note_recent_font(&mut self, font: &str) {
+        self.live_fonts.steps = None;
+        if let Some(mut previewed) = self.live_fonts.previewed.take() {
+            // Missing Glyph Protection can leave the first characters in their font, so the fonts of all selected
+            // characters count. With no type selected it is the font of new type.
+            let selected = crate::panels::character::selected_fonts(self).into_iter().map(|(family, _)| family);
+            let families: Vec<String> = selected.chain(crate::panels::character::char_style(self).map(|style| style.font_family)).collect();
+            previewed.fonts.retain(|font| families.iter().any(|family| family.eq_ignore_ascii_case(font)));
+            previewed.before_steps = None;
+            self.live_fonts.previewed = Some(previewed);
+        }
         let r = &mut self.ui.recent_fonts;
         r.retain(|f| !f.eq_ignore_ascii_case(font));
         r.insert(0, font.to_string());
         r.truncate(MAX_RECENT_FONTS);
     }
 
-    /// After the command `id` ran with `params` and answered `reply`: a font it applied, with a font menu, Compare
-    /// Fonts or Find Font's Change, becomes the newest recent font when some text, or new type, took it. The steps of
-    /// a `command.batch` count in the order they ran, except with `discard: true`, which undoes their edits.
+    /// After the command `id` ran with `params` and answered `reply`: a font it applied becomes the newest recent font
+    /// when some text, or new type, took it.
     pub(crate) fn note_applied_font(&mut self, id: &str, params: &Value, reply: &Value) {
-        if id == "command.batch" {
-            if params["discard"] != true
-                && let (Some(steps), Some(results)) = (params["commands"].as_array(), reply["results"].as_array())
-            {
-                for (step, result) in steps.iter().zip(results) {
-                    self.note_applied_font(step["command"].as_str().unwrap_or_default(), &step["params"], result);
-                }
-            }
-            return;
-        }
-        let given = || params.get("font").and_then(Value::as_str).map(str::to_string);
-        let applied = match id {
-            "text.setStyle" | "text.setRangeStyle" | "text.newTypeStyle" if reply["fontChanged"] == true => given(),
-            // The command reads its family without the spaces around it.
-            "text.keepFont" if reply["fontChanged"] == true => given().map(|font| font.trim().to_string()),
-            // The family the text now carries: any name of it is stored as its own name. The name given stands for a
-            // composite font that a later step of the batch took out of use, by switching documents for one.
-            "text.replaceFont" if reply["runs"].as_u64().is_some_and(|n| n > 0) => {
-                let to = &params["to"];
-                to["family"].as_str().map(|family| {
-                    let style = to["style"].as_str().unwrap_or("Regular");
-                    vectorcraft_text::FontDb::global().stored_family(family, style).unwrap_or_else(|| family.to_string())
-                })
-            }
-            _ => None,
-        };
-        if let Some(font) = applied {
+        for font in applied_fonts(id, params, reply) {
             self.note_recent_font(&font);
         }
+    }
+
+    /// After a live edit previewed the command `id` with `params`, which answered `reply` (`None` when it failed): the
+    /// fonts it applied wait until the preview ends ([`Self::settle_live_fonts`]). They take the place of an earlier
+    /// preview's, which this one replaced in the document.
+    pub(crate) fn note_previewed_fonts(&mut self, id: &str, params: &Value, reply: Option<&Value>) {
+        let fonts = reply.map(|reply| applied_fonts(id, params, reply)).unwrap_or_default();
+        let before_steps = self.live_fonts.before_steps.clone();
+        let waits = !fonts.is_empty() || before_steps.is_some();
+        let preview = if waits { edits::open_preview(self) } else { None };
+        self.live_fonts.previewed = preview.map(|preview| PreviewedFonts { fonts, preview, before_steps });
+    }
+
+    /// Once the preview that [`Self::note_previewed_fonts`] noted has ended, its fonts become the newest recent fonts if
+    /// the document keeps it, whatever committed it: the release, a press on the canvas, another field's edit or a change
+    /// of document. A step through the families takes the recent font of the step before it away.
+    pub(crate) fn settle_live_fonts(&mut self) {
+        if self.live_fonts.previewed.as_ref().is_some_and(|previewed| edits::is_open(&previewed.preview, self)) {
+            return;
+        }
+        let Some(previewed) = self.live_fonts.previewed.take().filter(|previewed| previewed.preview.was_kept(self)) else {
+            if let Some(run) = &self.live_fonts.steps
+                && self.step_place().as_ref() != Some(&run.place)
+            {
+                self.live_fonts.steps = None;
+            }
+            return;
+        };
+        if let Some(before) = &previewed.before_steps
+            && !previewed.fonts.is_empty()
+        {
+            self.ui.recent_fonts.clone_from(before);
+        }
+        for font in &previewed.fonts {
+            self.note_recent_font(font);
+        }
+        let before = previewed.before_steps.filter(|_| self.live_fonts.before_steps.is_some());
+        self.live_fonts.steps = before.and_then(|before| Some(FontSteps { before, place: self.step_place()? }));
+    }
+
+    /// Applies with `apply` an event of a closed font family field: a step through the families by an arrow key or the
+    /// wheel. A run of steps on the same type adds one recent font. An edit that is still in progress in another field
+    /// ends the run.
+    pub(crate) fn font_step(&mut self, apply: impl FnOnce(&mut Self)) {
+        let place = self.step_place().filter(|_| !self.other_edit_open());
+        let run = self.live_fonts.steps.as_ref().filter(|run| Some(&run.place) == place.as_ref());
+        let before = run.map_or_else(|| self.ui.recent_fonts.clone(), |run| run.before.clone());
+        self.live_fonts.before_steps = Some(before);
+        apply(self);
+        self.live_fonts.before_steps = None;
+    }
+
+    /// Whether the document's open interaction is another edit than a step through the families.
+    fn other_edit_open(&self) -> bool {
+        let steps = self.live_fonts.previewed.as_ref().filter(|previewed| previewed.before_steps.is_some());
+        self.session.in_interaction() && !steps.is_some_and(|step| edits::is_open(&step.preview, self))
+    }
+
+    /// The [`StepPlace`] of a step taken now. `None` without a document.
+    fn step_place(&self) -> Option<StepPlace> {
+        let state = self.session.active()?;
+        Some(StepPlace {
+            activations: self.session.activations(),
+            selections: state.selections,
+            text: crate::panels::character::text_editing_for_preview(self),
+            whole_story: crate::panels::character::text_story(self).is_some(),
+            step: state.history.step(),
+            new_type: state.chosen_new_type_attrs().clone(),
+        })
     }
 }
 

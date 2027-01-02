@@ -1596,7 +1596,11 @@ the suite) keep the agent to the folders you give it:
   since text typed there is then set in it, unless the protection kept characters of other type the same command styles
   and the font draws none of them. A font given to `text.newTypeStyle` joins the list when new type was set in another
   family. The steps of a `command.batch` follow the same rules in the order they ran, except with `discard: true`, which
-  lists no font. Fonts set by a script, a panel plug-in or `action.batch` do not join the list.
+  lists no font. A family picked in a font field of a panel or a bar follows them too. The arrow keys and the wheel step
+  a closed font family field through the families, and a run of steps adds only the family it ends at. Another edit,
+  another document or a change of the selection between two steps ends the run, even when the same selection comes back,
+  and the families of both runs stay in the list. Fonts set by a script, a panel plug-in or `action.batch` do not join
+  the list.
 - `ui_inspect` (the control channel's `ui.inspect`) leaves out the paths outside the read roots: in `opening`, the
   documents still being read; in `ui.recent_files`, the recent files; a library panel's `path` in `ui.library_panels`;
   in a recorded action's steps in `ui.action_sets`, also in a batch step's commands, the `path`, `paths`, `file`,
@@ -31310,6 +31314,13 @@ overview](https://helpx.adobe.com/illustrator/desktop/design-with-text/special-c
 ```json
 {"name":"run_command","arguments":{"command":"text.glyphCategories","params":{"family":"Source Sans 3","style":"Regular"}}}
 ```
+
+The Glyphs panel's recently used glyphs keep the font they were picked from. Double-click a glyph in the row above the
+grid to insert it in that font, including while Alternates for Selection is shown. In the Show › Recently Used grid,
+double-clicking a cell or choosing Insert Glyph from its menu inserts the glyph in that font. The cell's alternates
+pop-up lists that font's alternates, which apply only to text set in that font. A glyph that older settings hold without
+a font is drawn and inserted in the font the panel shows, and it keeps that font once it is used. An agent inserts a
+literal character in a chosen font with `type.insert {text, font, style}`.
 
 ### Alternates as OpenType feature values
 

@@ -89,13 +89,11 @@ pub fn insertion_style(runs: &[TextRun], start: usize, end: usize) -> CharStyle 
     style
 }
 
-/// Sets the font for inserted text and clears its glyph choice. Keeps the retained face, version
-/// and variable font settings when the requested family and style name the same font.
-pub fn with_insert_font(mut style: CharStyle, family: String, face_style: String) -> CharStyle {
-    style.glyph_alternate = None;
-    let named = family.eq_ignore_ascii_case(&style.font_family) && face_style.eq_ignore_ascii_case(&style.font_style);
-    if named {
-        return style;
+/// Whether `family` and `face_style` name the font `style` asks for. They are its family and style
+/// in any case, or other names of the same face.
+pub fn names_font_of(style: &CharStyle, family: &str, face_style: &str) -> bool {
+    if family.eq_ignore_ascii_case(&style.font_family) && face_style.eq_ignore_ascii_case(&style.font_style) {
+        return true;
     }
     let db = crate::FontDb::global();
     // A composite font resolves to its base face, which is a different font.
@@ -103,7 +101,15 @@ pub fn with_insert_font(mut style: CharStyle, family: String, face_style: String
         Some((face, crate::FontMatch::Exact)) if db.composite_font(family).is_none() => Some(face.id()),
         _ => None,
     };
-    if !face(&family, &face_style).is_some_and(|id| face(&style.font_family, &style.font_style) == Some(id)) {
+    face(family, face_style).is_some_and(|id| face(&style.font_family, &style.font_style) == Some(id))
+}
+
+/// Sets the font for inserted text and clears its glyph choice. Keeps the retained face, version
+/// and variable font settings when the requested family and style name the same font
+/// ([`names_font_of`]).
+pub fn with_insert_font(mut style: CharStyle, family: String, face_style: String) -> CharStyle {
+    style.glyph_alternate = None;
+    if !names_font_of(&style, &family, &face_style) {
         style.font_family = family;
         style.font_style = face_style;
         style.file_font_id = None;
@@ -474,14 +480,7 @@ impl ParagraphEdit {
     /// into: at the start of a paragraph the look comes from the one before. `styles` is called only
     /// where the two are in different styles.
     pub fn inserted(&self, st: CharStyle, styles: impl FnOnce() -> TypeStyles) -> CharStyle {
-        if self.sampled == self.head {
-            return st;
-        }
-        let styles = styles();
-        if !styles.holds_chars() {
-            return st;
-        }
-        TypeChanges::new(styles.clone(), styles).follow(self.sampled.as_deref(), self.head.as_deref(), &st).unwrap_or(st)
+        follow_insertion_style(st, self.sampled.as_deref(), self.head.as_deref(), styles)
     }
 
     /// After the edit, which left the caret at `caret`: the characters before it, after it and, with
@@ -511,10 +510,37 @@ impl ParagraphEdit {
     }
 }
 
+/// `st`, the look of text in the paragraph style `from`, in the paragraph style `to`. `styles` is called
+/// only where the two differ.
+fn follow_insertion_style(st: CharStyle, from: Option<&str>, to: Option<&str>, styles: impl FnOnce() -> TypeStyles) -> CharStyle {
+    if from == to {
+        return st;
+    }
+    let styles = styles();
+    if !styles.holds_chars() {
+        return st;
+    }
+    TypeChanges::new(styles.clone(), styles).follow(from, to, &st).unwrap_or(st)
+}
+
 /// The look of text typed over `start..end` of `t`'s text: [`insertion_style`]'s, in the style of the
 /// paragraph the text goes into ([`ParagraphEdit::inserted`]).
 pub fn typed_style(t: &TextObject, start: usize, end: usize, styles: impl FnOnce() -> TypeStyles) -> CharStyle {
     ParagraphEdit::of(t, start, end).inserted(insertion_style(&t.runs, start, end), styles)
+}
+
+/// The look of text that `type.insert` adds after all of `t`'s text: the last run's, and after a last
+/// paragraph break, where the text starts an empty paragraph, in the style of that paragraph.
+pub fn appended_style(t: &TextObject, styles: impl FnOnce() -> TypeStyles) -> CharStyle {
+    let own = t.runs.last().map_or_else(CharStyle::default, |run| run.style.clone());
+    if t.paras.len() < 2 || !t.runs.iter().rev().find(|run| !run.text.is_empty()).is_some_and(|run| run.text.ends_with('\n')) {
+        return own;
+    }
+    // The last break belongs to the paragraph just before the final empty one.
+    let last = t.paragraph_count() - 1;
+    let from = t.para_at(last - 1).style_name.as_deref();
+    let to = t.para_at(last).style_name.as_deref();
+    follow_insertion_style(own, from, to, styles)
 }
 
 /// [`replace_text`] with plain text, whose characters, and those the edit moves into another

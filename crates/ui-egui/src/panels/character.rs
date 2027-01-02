@@ -38,7 +38,7 @@ use craft_geom::Point;
 use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::setup::{LANGUAGES, char_language_name};
-use vectorcraft_doc::text::TypeAntiAlias;
+use vectorcraft_doc::text::{TypeAntiAlias, TypeStyles};
 use vectorcraft_doc::{CharStyle, Document, NodeId, NodeKind, RubyAlign, RubyPosition, RubySpan, Selection, SymbolPart, TextKind, TextObject};
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::clipboard::Clipboard;
@@ -72,6 +72,22 @@ fn text_style_in(app: &VectorcraftApp, state: &DocState, doc: &vectorcraft_doc::
     }
     let NodeKind::Text(t) = &first_selected_text_node_in(doc, &state.selection)?.kind else { return None };
     Some((t.first_style(), t.para_at(0).clone()))
+}
+
+/// The character style of text typed at the Type tool's caret or over its selection, in the style of
+/// the paragraph it goes into ([`vectorcraft_text::edit::typed_style`]). Without them it is the style
+/// of text that `type.insert` adds to the first selected text object
+/// ([`vectorcraft_text::edit::appended_style`]).
+pub(crate) fn typed_style(app: &VectorcraftApp) -> Option<CharStyle> {
+    let state = app.session.active()?;
+    let doc = field_range_doc(app, state);
+    if let Some((id, a, b)) = editing_in(app, doc)
+        && let Some(NodeKind::Text(t)) = doc.node(id).map(|n| &n.kind)
+    {
+        return Some(vectorcraft_text::edit::typed_style(t, a, b, || TypeStyles::of(doc)));
+    }
+    let NodeKind::Text(t) = &first_selected_text_node_in(doc, &state.selection)?.kind else { return None };
+    Some(vectorcraft_text::edit::appended_style(t, || TypeStyles::of(doc)))
 }
 
 /// Whether the character settings chosen now are for the type the Type tools make next
@@ -2129,11 +2145,13 @@ fn apply(app: &mut VectorcraftApp, change: &CharacterChange) {
     }
 }
 
-/// Runs edits in order, pairing a family event with an immediately following style pick in one undo step.
-fn apply_character_events(app: &mut VectorcraftApp, edits: Vec<EditEvent<CharacterChange>>) {
+/// Runs edits in order, pairing a family event with an immediately following style pick in one undo step. `family_steps`:
+/// the font list is closed, so the family events are steps through the families ([`VectorcraftApp::font_step`]).
+fn apply_character_events(app: &mut VectorcraftApp, edits: Vec<EditEvent<CharacterChange>>, family_steps: bool) {
     let mut edits = edits.into_iter().peekable();
     while let Some(event) = edits.next() {
-        let row_style = if matches!(event.value(), Some(CharacterChange::Family(_)))
+        let family = matches!(event.value(), Some(CharacterChange::Family(_)));
+        let row_style = if family
             && let Some(EditEvent::Set { after: CharacterChange::Style(style), .. } | EditEvent::Commit { after: CharacterChange::Style(style), .. }) =
                 edits.peek()
         {
@@ -2143,7 +2161,11 @@ fn apply_character_events(app: &mut VectorcraftApp, edits: Vec<EditEvent<Charact
         } else {
             None
         };
-        apply_character_event(app, event, row_style);
+        if family && family_steps {
+            app.font_step(|app| apply_character_event(app, event, row_style));
+        } else {
+            apply_character_event(app, event, row_style);
+        }
     }
 }
 
@@ -2243,7 +2265,9 @@ pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: Char
     if let Some(owner) = style_picker.filter(|_| previews) {
         font_menu::apply_style_preview(app, owner, preview_face_style.map(|style| json!({"style": style})));
     }
-    apply_character_events(app, edits);
+    let family_field = picker.filter(|_| !edits.is_empty()).and_then(|picker| ui.ctx().read_response(picker));
+    let family_steps = family_field.is_some_and(|field| !font_menu::list_open(ui.ctx(), field.rect));
+    apply_character_events(app, edits, family_steps);
 }
 
 /// Whether the panel has type to set: a text-editing caret, selected type (in groups too), or the

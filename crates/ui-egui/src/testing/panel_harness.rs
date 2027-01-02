@@ -792,7 +792,8 @@ impl Panel {
         assert!(self.shows("Name"), "the name prompt opens");
     }
 
-    fn secondary_click_at(&mut self, at: Pos2) {
+    /// Right-clicks at `at`.
+    pub fn secondary_click_at(&mut self, at: Pos2) {
         let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
         self.frame_with(vec![Event::PointerMoved(at)]);
         self.frame_with(vec![button(true)]);
