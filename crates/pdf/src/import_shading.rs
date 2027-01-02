@@ -705,7 +705,8 @@ fn tint_axes(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&[String
 /// around the origin, as [`function_stops`] samples them. When the origin lies outside the domain
 /// (a conic whose center is off the painted area), the stops are read across the turns the domain
 /// shows, and the colors there extend to the rest of the sweep. Where that gives no gradient, an edge
-/// of the domain next to the origin is taken as running through it ([`without_slivers`]). Ink tints
+/// of the domain next to the origin is taken as running through it ([`without_slivers`]). The colors
+/// beside the y axis don't count, where the function can have one angle ([`BESIDE_AXIS`]). Ink tints
 /// that change along a ray are noted as lost. `None` when the color changes along a ray or doesn't
 /// change from ray to ray, the stops would be more than [`MAX_FUNCTION_STOPS`], or `budget` runs out
 /// (leaving [`AVERAGE_EVALUATIONS`] for [`function_average`]).
@@ -730,7 +731,7 @@ fn function_sweep(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&[S
 
 /// [`function_sweep`] read over `domain`, the shading's own or one without its slivers. `cutoffs` are the widths along x
 /// and y up to which a strip counts as a sliver, for a domain without them: each test ray is also read close to the origin
-/// ([`CLOSE_TO_ORIGIN`]) there, except within those widths or [`BESIDE_AXIS`] of the axes.
+/// ([`CLOSE_TO_ORIGIN`]) there, except within those widths of the axes.
 fn sweep_over(
     sp: &ShadingPattern,
     domain: [f32; 4],
@@ -751,10 +752,13 @@ fn sweep_over(
     let inner = 0.25 * (-x0).min(x1).min(-y0).min(y1);
     // Where the ray at angle `a` runs through the domain (from that circle around the origin).
     let ray = |a: f32| ray_in_domain(a, domain).map(|(near, far)| if around { (inner, far) } else { (near, far) });
+    // Where the function can have one angle of its own. A domain that ends there has rays that lie in it
+    // as a whole, and their colors count.
+    let beside = if domain.iter().all(|v| *v == 0.0 || v.abs() > BESIDE_AXIS) { BESIDE_AXIS } else { 0.0 };
     // Along each test ray (off round angles), the color near where it enters the domain, halfway
-    // through and near where it leaves is the same. Around the origin, the first is on the circle or
-    // beside the y axis, whichever is farther out. Outside, it is a little way in, off the origin when
-    // the domain's edge runs through it.
+    // through and near where it leaves is the same, but for the points beside the y axis. Around the
+    // origin, the first is on the circle. Outside, it is a little way in, off the origin when the
+    // domain's edge runs through it.
     let mut first = None;
     let mut turns = false;
     let mut lost_tints = false;
@@ -763,19 +767,25 @@ fn sweep_over(
         let a = a0 + (a1 - a0) * grid_at(i);
         let (dx, dy) = (a.cos(), a.sin());
         let (near, far) = ray(a)?;
-        let near = if around { near.max(BESIDE_AXIS / dx.abs()).min(0.25 * far) } else { near };
         let at = |f: f32| near + (far - near) * f;
-        let (c, tints) = sample(at(enter) * dx, at(enter) * dy)?;
-        let apart = |r: &f32, [w, h]: [f32; 2]| (r * dx).abs() > w.max(BESIDE_AXIS) && (r * dy).abs() > h.max(BESIDE_AXIS);
+        let apart = |r: &f32, [w, h]: [f32; 2]| (r * dx).abs() > w.max(BESIDE_AXIS) && (r * dy).abs() > h;
         let close = CLOSE_TO_ORIGIN.map(at).into_iter().filter(|r| cutoffs.is_some_and(|c| apart(r, c)));
-        // Around the origin, the stops are read at the last of the first three.
-        for r in [at(0.5), at(0.9), 0.25 * far].into_iter().take(if around { 3 } else { 2 }).chain(close) {
-            let (rgb, other) = sample(r * dx, r * dy)?;
-            if !same_rgb(rgb, c) {
+        // Around the origin, the stops are read at the last of the first four.
+        let along = [at(enter), at(0.5), at(0.9), 0.25 * far].into_iter().take(if around { 4 } else { 3 }).chain(close);
+        let mut entered: Option<([f32; 3], Tints)> = None;
+        for r in along.filter(|r| (r * dx).abs() >= beside) {
+            let (rgb, tints) = sample(r * dx, r * dy)?;
+            let Some((c, entered_tints)) = &entered else {
+                entered = Some((rgb, tints));
+                continue;
+            };
+            if !same_rgb(rgb, *c) {
                 return None;
             }
-            lost_tints |= !same_tints(&tints, &other);
+            lost_tints |= !same_tints(entered_tints, &tints);
         }
+        // A ray into a low strip under or over the origin can lie beside the y axis as a whole.
+        let Some((c, _)) = entered else { continue };
         match first {
             None => first = Some(c),
             Some(f) => turns |= !same_rgb(f, c),
@@ -787,12 +797,14 @@ fn sweep_over(
     }
     // The stops of turns `from..to` (as fractions of a turn from the space's x axis; `angle` gives
     // the angle of a turn), read halfway through the domain, or a quarter of the way to its edge
-    // around the origin; `by_color` as for [`function_stops`].
+    // around the origin, and beyond the strip beside the y axis where the domain reaches that far;
+    // `by_color` as for [`function_stops`].
     let mut read = |from: f32, to: f32, angle: &dyn Fn(f32) -> f32, by_color: bool| -> Option<(Vec<GradientStop>, bool)> {
         let point = |s: f32| {
             let a = angle(from + (to - from) * s);
             let (near, far) = ray(a).unwrap_or((0.0, 0.0));
             let r = if around { 0.25 * far } else { (near + far) / 2.0 };
+            let r = r.max((beside / a.cos().abs().max(f32::MIN_POSITIVE)).min(0.95 * far));
             (r * a.cos(), r * a.sin())
         };
         let (mut stops, loss) = function_stops(sp, function, colors, inks, budget, &point, by_color)?;
@@ -905,9 +917,9 @@ const SWEEP_SEAM: f32 = 1e-4;
 /// the colors along a ray in a strip that narrow can all differ.
 const SLIVER: f32 = 1e-2;
 
-/// How far from the y axis [`function_sweep`] starts to compare colors around the origin, in units of the shading's space.
-/// PDF export writes one angle for all the points within 0.0001 of that axis, where a division has no result.
-const BESIDE_AXIS: f32 = 2e-4;
+/// How far from the y axis [`function_sweep`] leaves colors out, in units of the shading's space. PDF export writes one
+/// angle for all the points within 0.0001 of that axis, where a division has no result.
+const BESIDE_AXIS: f32 = 1.05e-4;
 
 /// Where [`function_sweep`] also compares the colors along a ray in a domain without its slivers, as fractions of the way
 /// across the domain: art around the origin can end before the first of the other points, a twentieth of the way out.

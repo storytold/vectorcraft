@@ -4568,6 +4568,9 @@ fn a_function_based_shading_beside_the_origin_becomes_a_conic_gradient() {
         ("-0.004 50 -50 50", points_of, guarded, right),
         // The left edge 0.2 pt to the left of it: close to the center, a ray near the y axis is where the function has one angle.
         ("-0.004 1 -1 1", units, guarded, right),
+        // The top edge 0.2 pt and 0.02 pt above it: a ray into that strip can be next to the y axis as a whole.
+        ("-1 1 -1 0.004", units, guarded, below),
+        ("-1 1 -1 0.0004", units, guarded, below),
         // The angle uses the page offsets on the right, and the gray varies with x in the 0.004 pt strip on the left.
         ("-0.004 50 -10 10", "1 0 0 5 50 50", stretched, stretched_points),
         // The right edge a little to the right of it.
@@ -4607,14 +4610,18 @@ fn a_function_based_shading_with_other_colors_in_a_strip_a_disc_or_a_ring_is_no_
     let strip = "{ exch dup 0 lt { pop abs dup dup } { atan 360 div dup dup } ifelse }";
     let ring = "{ 2 copy dup mul exch dup mul add dup 0.09 gt exch 0.16 lt and { pop pop 1 0 0 } { exch atan 360 div dup dup } ifelse }";
     let plain = "{ exch atan 360 div dup dup }";
-    for (domain, program, conic) in [
-        ("-0.004 1 -1 1", strip, false),
-        ("-0.00002 1 -1 1", disc, false),
-        ("-1 1 -1 0.00002", disc, false),
-        ("-1 1 -1 1", ring, false),
-        ("-1 1 -1 1", plain, true),
+    // A disc of 15 pt in a space whose unit is 100,000 pt.
+    let small = "{ 2 copy dup mul exch dup mul add 0.0000000225 lt { pop pop 1 0 0 } { exch atan 360 div dup dup } ifelse }";
+    let units = "50 0 0 50 50 50";
+    for (domain, matrix, program, conic) in [
+        ("-0.004 1 -1 1", units, strip, false),
+        ("-0.00002 1 -1 1", units, disc, false),
+        ("-1 1 -1 0.00002", units, disc, false),
+        ("-0.000001 0.001 -0.001 0.001", "100000 0 0 100000 0 50", small, false),
+        ("-1 1 -1 1", units, ring, false),
+        ("-1 1 -1 1", units, plain, true),
     ] {
-        let r = function_shading(domain, "50 0 0 50 50 50", program);
+        let r = function_shading(domain, matrix, program);
         let found = all(&r.document)
             .into_iter()
             .any(|n| matches!(n.appearance.fill().map(|f| &f.paint), Some(Paint::Gradient(g)) if g.gradient.kind == GradientKind::Conic));
