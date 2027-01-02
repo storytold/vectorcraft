@@ -26611,8 +26611,9 @@ Neither command changes the document or talks to a printer.
 Both take `language` (`tspl`, the default, `zpl` or `escpos`: the language in the printer's manual), `dpi` (203 by
 default; 203, 300 and 600 stand for print heads of 8, 12 and 24 dots per mm), the label's `width` (50 mm by default)
 and `length` in mm (without it, the label is as long as the picture), and what prints: the active artboard,
-`artboard` (an index) or `selection: true`. Layers that do not print are left out, also when the selection is measured,
-and transparent areas stay white. Without a length, a TSPL printer is told that each label is as long as the picture, so
+`artboard` (an index) or `selection: true`. Art selected while a symbol or an opacity mask
+is edited prints too. Layers that do not print are left out, also when the selection is measured, and transparent areas
+stay white. Without a length, a TSPL printer is told that each label is as long as the picture, so
 enter the real length for separate labels: a warning says so unless `stock` is `continuous`. An ESC/POS label of more
 than 1,024 dots across has a warning too, since many receipt printers take no more.
 
@@ -26637,9 +26638,11 @@ File › Print Label… (`ui.labelPrintDialog`) opens the `labelPrint` dialog. I
 `stock` is also `printer` (as the printer is set), `artboard` is `active` or an index as text, `turn` is text, and
 `source` is `artboard` or `selection`. Settings that the language does not take are hidden. The dialog shows the dots
 that will print, and makes them again when a field, the selection or the document changes. Dry Run
-(`ui.labelPrintDryRun`) shows the job's commands. Done, Dry Run and Print Label remember the settings on this
-computer; the document keeps none of them. Done and Dry Run by a control or MCP request leave the remembered
-`connection`, `address`, `serialPort`, `baud` and `flow` as they were.
+(`ui.labelPrintDryRun`) shows the commands of the job that prints these dots, and Print Label sends that job. When a
+linked file has changed since, open the dialog again to read it. Done, Dry Run and Print Label remember the settings on
+this computer, except for `artboard`, which is `active` when the dialog opens again; the document keeps none of them.
+Done and Dry Run by a control or MCP request leave the remembered `connection`, `address`, `serialPort`, `baud` and
+`flow` as they were.
 
 Print Label, in the desktop app only, sends the job of `labelPrint.dryRun` to the printer. It is experimental: it has
 not been tried on a printer. `connection` is `network` (`address`: `host` or `host:port`, port 9100 by default, a raw
@@ -26649,25 +26652,28 @@ is reached as one. Serial ports are not available in the Flatpak, and printers o
 for those. Most printers can print their own settings with their address. On macOS, the system asks at the first job
 whether VectorCraft may reach devices on the local network.
 
-`printer` lists the printers that labels were sent to, up to 12, as `network:<address>` or
-`serial:<port>`. Choosing one loads the connection, language and label settings last used with it, except for the
-fields that the same `ui.dialog.set` request gives. A field that the dialog does not show yet is refused: choose the
+`printer` lists the last 12 printers that Print Label was pressed for, also when the send failed, as
+`network:<address>` or `serial:<port>`. Choosing one loads the `connection`, `address`, `serialPort`, `baud`, `flow`,
+`language`, `dpi`, `darkness`, `width`, `length`, `stock` and `gap` last used with it, except for the fields that the
+same `ui.dialog.set` request gives. The other fields, such as `copies`, stay as they are. A field that the dialog does not show yet is refused: choose the
 printer, the connection or the language first, and set the fields that it shows in a later request.
 
-The job goes out in the background while the dialog shows its progress. Connecting may take 5 seconds, and the send
-fails when the printer takes no data for a minute. The dialog then reports the bytes sent and the address or serial port
+The job goes out in the background while the dialog shows its progress. Connecting over the network may take 5 seconds
+and opening a serial port 20 seconds, and a cancel ends either. The send fails when the printer takes no data for a
+minute. The dialog then reports the bytes sent and the address or serial port
 they went to, or why the send stopped. What the printer answers is not read, so the dialog cannot tell whether a label
 came out. When the connection fails after a part of the job went out, turn the printer off and on before the next label.
 
 After the last byte, the connection stays until a network printer closes its side or a serial port has sent everything
 out, because the end of the job can still wait in this computer. The button is Stop Waiting then. It ends the wait, which
 can cut off the end, and the result says that the printer has not confirmed that it took all of the job. Some network
-printers never close their side: stop waiting once the label has come out. A serial port that still sends the end of a
-job takes no other one until it has finished.
+printers never close their side: stop waiting once the label has come out. A serial port that the system is
+still opening for a job, or that still sends one, takes no other job until then, also after a cancel.
 
 While a job goes out, the button is Cancel Printing. Until the commands that print have begun, a cancel makes the
 printer drop what it has received. A small label often goes out at once, so a cancel can come too late. An ESC/POS
-printer prints while it receives, so a part of the label can come out. A cancel does not take back settings: the printer
+printer prints while it receives, so a part of the label can come out. A message says so, also when the dialog has
+closed. A cancel does not take back settings: the printer
 keeps the darkness, and in TSPL the label size and the gap, that a job has set. Done is refused while a job goes out, and
 closing the dialog cancels it if the commands that print have not begun. If they have, the connection stays for up to ten
 minutes, and Print Label shows the same send when it opens again.

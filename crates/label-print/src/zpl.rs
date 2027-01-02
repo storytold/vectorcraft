@@ -29,8 +29,9 @@ pub(crate) fn job(label: &Bitmap, options: &Options) -> Job {
         out.line(format!("~SD{darkness:02}"));
     }
     out.line("^XA".into());
-    // The printer keeps the unit, the dot density, the label home, the orientation, the mirroring and
-    // the justification that an earlier format set. `^JMA` counts only before the first `^FS`.
+    // The printer keeps the unit, the dot density, the label home, the label shift, the orientation,
+    // the mirroring and the justification that an earlier format set. `^JMA` counts only before the
+    // first `^FS`.
     out.line("^MUD".into());
     out.line("^JMA".into());
     match options.stock {
@@ -41,6 +42,7 @@ pub(crate) fn job(label: &Bitmap, options: &Options) -> Job {
     out.line(format!("^PW{}", label.width()));
     out.line(format!("^LL{}", label.length()));
     out.line("^LH0,0".into());
+    out.line("^LS0".into());
     out.line("^PON".into());
     out.line("^PMN".into());
     out.line("^FWN,0".into());

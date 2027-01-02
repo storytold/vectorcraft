@@ -41,7 +41,7 @@ impl Job {
 
     /// What to send after the first `sent` bytes so that the printer drops the job and is ready for
     /// another one: the rest of the command it is reading, with a blank picture, and the
-    /// language's cancel command.
+    /// language's cancel command. An ESC/POS printer has printed the picture as far as it got it.
     pub fn drop_rest(&self, sent: usize) -> Vec<u8> {
         let mut out = Vec::new();
         if let Some(unit) = self.units.iter().find(|u| u.start < sent && sent < u.end) {

@@ -100,6 +100,31 @@ fn selected_art_that_does_not_print_does_not_change_the_label() {
 }
 
 #[test]
+fn selected_art_prints_while_a_symbol_or_an_opacity_mask_is_edited() {
+    for mask in [false, true] {
+        let mut s = half_black();
+        if mask {
+            filled(&mut s, (0.0, 0.0, 20.0, 20.0), "#ffffff");
+            s.execute("select.all", &json!({})).unwrap();
+            s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+            s.execute("transparency.editOpacityMask", &json!({})).unwrap();
+        } else {
+            s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+            s.execute("symbol.edit", &json!({"name": "Box"})).unwrap();
+        }
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!((doc.mask_edit.is_some(), doc.symbol_edit.is_some()), (mask, !mask));
+        // Away from the other art, and black all over.
+        filled(&mut s, (200.0, 0.0, 20.0, 10.0), "#000000");
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        assert!(black(&mut s, json!({"selection": true})) > 0.99, "mask: {mask}");
+        s.execute("labelPrint.dryRun", &json!({"selection": true})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!((doc.mask_edit.is_some(), doc.symbol_edit.is_some()), (mask, !mask), "the editing goes on");
+    }
+}
+
+#[test]
 fn grays_become_dots_by_the_threshold_or_a_dither() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 72, "height": 72})).unwrap();
@@ -163,4 +188,6 @@ fn a_wrong_parameter_is_refused_by_both_commands() {
             assert!(error.contains(expected), "{command} {params}: {error}");
         }
     }
+    let picture = s.execute("labelPrint.dryRun", &json!({"image": true})).unwrap_err().to_string();
+    assert!(picture.contains("`image` is for labelPrint.preview"), "{picture}");
 }

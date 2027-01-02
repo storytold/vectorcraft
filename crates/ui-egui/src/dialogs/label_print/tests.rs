@@ -215,6 +215,28 @@ fn print_label_sends_the_dry_run_s_job_and_remembers_the_printer() {
 }
 
 #[test]
+fn print_label_sends_the_label_shown_when_a_linked_file_has_changed_since() {
+    let dir = vectorcraft_testkit::TempDir::new("label-linked-file");
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    // The document holds only the preview of its linked picture, so each drawing reads the file.
+    let source = crate::dialogs::tests_print::reopen_linked_print_preview(&mut app, &dir);
+    reopen(&mut app);
+    let listener = listening(&mut app);
+    let shown = job(&mut app);
+    // The dark picture becomes white but for its left half.
+    let halves = image::RgbaImage::from_fn(600, 300, |x, _| image::Rgba(if x < 300 { [180, 20, 40, 255] } else { [255; 4] }));
+    halves.save(&source).unwrap();
+    assert_ne!(job(&mut app), shown, "a label drawn now has other dots");
+    send_pressed(&mut app);
+    let mut printer = accept_send(&app, &listener);
+    let mut got = Vec::new();
+    printer.read_to_end(&mut got).unwrap();
+    drop(printer);
+    assert!(got == shown, "the label sent is not the one shown");
+    wait_for_send(&mut app);
+}
+
+#[test]
 fn choosing_a_printer_loads_its_settings_but_for_the_fields_named_with_it() {
     let mut app = opened();
     app.ui.label_print = json!({"printers": [
@@ -376,26 +398,38 @@ fn closing_the_dialog_cancels_the_send_and_a_new_one_waits_for_it() {
     send_pressed(&mut app);
     let mut printer = accept_send(&app, &listener);
     let control = Arc::clone(&app.label_print.open.as_ref().unwrap().sending.as_ref().unwrap().control);
+    printer.read_exact(&mut [0]).expect("the send began");
     end(&mut app, false);
     assert!(!is_open(&app));
     assert!(control.canceled());
     assert_eq!(app.ui.status, "Closing Print Label canceled the label that was being sent.");
     std::io::copy(&mut printer, &mut std::io::sink()).unwrap();
     drop(printer);
+    app.session.take_toasts();
     wait_for_closing(&mut app);
+    let messages = |app: &mut VectorcraftApp| app.session.take_toasts().into_iter().map(|t| t.message).collect::<Vec<_>>();
+    let part = format!("{}: {PART_RECEIVED}", listener.local_addr().unwrap());
+    assert_eq!(app.ui.status, part, "a receipt printer has printed what it got");
+    assert_eq!(messages(&mut app), [&*part], "also when the status bar is hidden");
     // A send that is still ending, for as long as the test says.
     let ending = |app: &mut VectorcraftApp| {
         let (tell, done) = mpsc::channel();
         app.label_print.closing = Some(Sending { control: Arc::default(), to: "10.0.0.5".into(), done, thread: None });
         tell
     };
+    // A label that was canceled before anything went out needs no message.
+    let tell = ending(&mut app);
+    tell.send(Err(SendError::Canceled.to_string())).unwrap();
+    follow_closing(&mut app);
+    assert!(app.label_print.closing.is_none());
+    assert_eq!(app.ui.status, part);
+    assert!(messages(&mut app).is_empty());
     // Its printer could not be told to drop the label, which is said although the dialog has closed.
     let tell = ending(&mut app);
     tell.send(Err("turn it off and on".into())).unwrap();
     follow_closing(&mut app);
     assert_eq!(app.ui.status, "10.0.0.5: turn it off and on");
-    let shown: Vec<String> = app.session.take_toasts().into_iter().map(|t| t.message).collect();
-    assert_eq!(shown, ["10.0.0.5: turn it off and on"], "also when the status bar is hidden");
+    assert_eq!(messages(&mut app), ["10.0.0.5: turn it off and on"], "also when the status bar is hidden");
     // Print Label opens with a send that is still ending, and starts no other one until it has.
     let tell = ending(&mut app);
     reopen(&mut app);

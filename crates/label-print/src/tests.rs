@@ -94,13 +94,15 @@ fn read_zpl(bytes: &[u8]) -> Vec<Printed> {
 
 /// [`read_zpl`] on a printer that keeps the settings of the commands `before`, as the ZPL guide says
 /// of each: `^MUM` measures in mm of 8 dots (PDF page 312), `^JMB` draws each dot twice as large (269),
-/// `^FWN,1` puts fields to the left of their origin (201 and 208), and `^POI` and `^PMY` turn and
-/// mirror the label (322 and 319). `^JM` counts only before the first `^FS`.
+/// `^LS4` moves fields 4 dots to the left, `^FWN,1` puts fields to the left of their origin (201 and
+/// 208), and `^POI` and `^PMY` turn and mirror the label (322 and 319). `^JM` counts only before the
+/// first `^FS`.
 fn read_zpl_after(before: &str, bytes: &[u8]) -> Vec<Printed> {
     let text = std::str::from_utf8(bytes).expect("ZPL is text");
     let text = &*format!("{before}{text}");
     let (mut out, mut format, mut origin) = (Vec::new(), None::<Printed>, (0, 0));
-    let (mut unit, mut size, mut to_the_left, mut turned, mut mirrored, mut ended) = (1u32, 1u32, false, false, false, false);
+    let (mut unit, mut size, mut shift) = (1u32, 1u32, 0u32);
+    let (mut to_the_left, mut turned, mut mirrored, mut ended) = (false, false, false, false);
     let starts: Vec<usize> = text.match_indices(['^', '~']).map(|(at, _)| at).collect();
     for (i, at) in starts.iter().enumerate() {
         let command = text[*at..starts.get(i + 1).copied().unwrap_or(text.len())].trim_end();
@@ -111,6 +113,7 @@ fn read_zpl_after(before: &str, bytes: &[u8]) -> Vec<Printed> {
             ("^XZ", _) => out.extend(format.take()),
             ("^MU", _) => unit = if rest == "M" { 8 } else { 1 },
             ("^JM", _) if !ended => size = if rest == "B" { 2 } else { 1 },
+            ("^LS", _) => shift = rest.parse().unwrap_or_default(),
             ("^FW", _) => to_the_left = rest.ends_with(",1"),
             ("^PO", _) => turned = rest == "I",
             ("^PM", _) => mirrored = rest == "Y",
@@ -124,7 +127,7 @@ fn read_zpl_after(before: &str, bytes: &[u8]) -> Vec<Printed> {
                 read_graphic(rest, (0, 0), &mut field);
                 // Only the picture's own dots are placed, each at the settings that hold now.
                 f.dots.extend(field.into_iter().map(|(x, y)| {
-                    let (x, y) = (origin.0 + size * x, origin.1 + size * y);
+                    let (x, y) = ((origin.0 + size * x).wrapping_sub(shift), origin.1 + size * y);
                     let x = if to_the_left { x.wrapping_sub(f.width) } else { x };
                     (if turned || mirrored { f.width.wrapping_sub(x + 1) } else { x }, if turned { f.length.wrapping_sub(y + 1) } else { y })
                 }));
@@ -228,7 +231,8 @@ fn a_small_label_is_written_in_the_forms_of_the_manuals() {
     tspl.extend_from_slice(&[0xFF, 0xBF, 0xFF]);
     tspl.extend_from_slice(b"\r\nPRINT 1,1\r\n");
     // ZPL guide, PDF pages 215 (^GF), 319 (^PM) and 322 (^PO).
-    let zpl = b"^XA\r\n^MUD\r\n^JMA\r\n^PW24\r\n^LL24\r\n^LH0,0\r\n^PON\r\n^PMN\r\n^FWN,0\r\n^FO0,2^GFA,3,3,3,0040,^FS\r\n^PQ1\r\n^XZ\r\n".to_vec();
+    let zpl =
+        b"^XA\r\n^MUD\r\n^JMA\r\n^PW24\r\n^LL24\r\n^LH0,0\r\n^LS0\r\n^PON\r\n^PMN\r\n^FWN,0\r\n^FO0,2^GFA,3,3,3,0040,^FS\r\n^PQ1\r\n^XZ\r\n".to_vec();
     let mut escpos = vec![0x1B, 0x40, 0x1D, 0x76, 0x30, 0, 3, 0, 24, 0];
     escpos.extend((0..72).map(|i| if i == 7 { 0x40 } else { 0 }));
     escpos.extend_from_slice(&[0x1B, 0x64, 3]);
@@ -241,7 +245,7 @@ fn a_small_label_is_written_in_the_forms_of_the_manuals() {
 fn a_zpl_label_comes_out_right_whatever_an_earlier_format_set() {
     let marks = label(24, 24, &[(9, 2), (20, 11)]);
     let job = job(&marks, &options(Language::Zpl, 24, 24)).unwrap();
-    for before in ["^MUM", "^JMB", "^FWN,1", "^POI", "^PMY"] {
+    for before in ["^MUM", "^JMB", "^LS4", "^FWN,1", "^POI", "^PMY"] {
         let spoiled = "^XA^PW24^LL24^FO1,1^GFA,3,3,3,0040,^FS^XZ";
         assert_ne!(read_zpl_after(before, spoiled.as_bytes()), read_zpl(spoiled.as_bytes()), "{before} changes a label that leaves it");
         assert_eq!(read_zpl_after(before, job.bytes()), prints(Language::Zpl, &marks, 1), "{before}");

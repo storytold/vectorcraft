@@ -34,9 +34,14 @@ const NO_PROGRESS: &str = "the printer takes no more data. Check the paper and t
 
 /// A byte pipe to a printer.
 pub trait Port {
-    /// Writes the start of `bytes` and returns how many bytes were taken: 0 when the printer took
-    /// none within the port's wait.
+    /// Writes the start of `bytes` and returns how many bytes were taken: 0 when the printer is not
+    /// known to have taken any within the port's wait. After a 0, the same bytes are written again, or
+    /// [`Self::settle`] is called.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize>;
+    /// Waits, up to the port's wait, for a piece that the last [`Self::write`] left unfinished.
+    /// Returns how many bytes of it were taken: `None` while that is not known, and 0 when no piece was
+    /// left.
+    fn settle(&mut self) -> io::Result<Option<usize>>;
     /// Ends the job at the first call, and waits up to [`FINISH_WAIT`] for the printer to take the
     /// rest of it. `None` while the printer may still be taking it: closing the port then can cut
     /// off the end. Otherwise whether the printer is known to have taken all of it.
@@ -46,6 +51,9 @@ pub trait Port {
 impl<P: Port + ?Sized> Port for Box<P> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         (**self).write(bytes)
+    }
+    fn settle(&mut self) -> io::Result<Option<usize>> {
+        (**self).settle()
     }
     fn finish(&mut self) -> io::Result<Option<bool>> {
         (**self).finish()
@@ -189,7 +197,7 @@ pub fn send<P: Port>(open: impl FnOnce() -> io::Result<P>, job: &Job, control: &
     if control.canceled() {
         return Err(SendError::Canceled);
     }
-    let mut port = open().map_err(SendError::Open)?;
+    let mut port = open().map_err(|e| if control.canceled() { SendError::Canceled } else { SendError::Open(e) })?;
     control.set_stage(Stage::Sending);
     let written = write_job(&mut port, job, control);
     control.set_stage(Stage::Closing);
@@ -237,18 +245,41 @@ fn write_job<P: Port>(port: &mut P, job: &Job, control: &Control) -> Result<(), 
         }
         go_on
     };
-    let failed = |e: io::Error| if control.progress().0 > 0 { SendError::WriteInPart(e) } else { SendError::Write(e) };
     let (cancelable, rest) = job.bytes().split_at_checked(job.commit()).unwrap_or((job.bytes(), Default::default()));
-    if write(port, cancelable, IDLE_WRITES, go_on, count).map_err(failed)? && control.decide(COMMITTED) {
+    if write(port, cancelable, IDLE_WRITES, go_on, count).map_err(|e| failed(port, e, control))? && control.decide(COMMITTED) {
         control.set_stage(Stage::Closing);
-        return write_end(port, rest, IDLE_WRITES, control, count).map_err(failed);
+        return write_end(port, rest, IDLE_WRITES, control, count).map_err(|e| failed(port, e, control));
     }
+    control.set_stage(Stage::Closing);
+    settle(port, control, count).map_err(SendError::CanceledInPart)?;
     let (sent, _) = control.progress();
     if sent > 0 {
-        control.set_stage(Stage::Closing);
         write_end(port, &job.drop_rest(sent), IDLE_CANCEL_WRITES, control, |_| {}).map_err(SendError::CanceledInPart)?;
     }
     Err(SendError::Canceled)
+}
+
+/// The error of a write of the job that failed with `e`. The printer can hold a part of the job when
+/// it took one, or when it is not known what became of the last piece.
+fn failed<P: Port>(port: &mut P, e: io::Error, control: &Control) -> SendError {
+    let settled = matches!(port.settle(), Ok(Some(0)));
+    if settled && control.progress().0 == 0 { SendError::Write(e) } else { SendError::WriteInPart(e) }
+}
+
+/// Waits for the piece that a canceled write left unfinished, and tells `taken` how much of it went
+/// out. What makes the printer drop the job depends on it. Fails when that is still not known after
+/// [`IDLE_CANCEL_WRITES`] waits, or when the person stops waiting.
+fn settle<P: Port>(port: &mut P, control: &Control, taken: impl Fn(usize)) -> io::Result<()> {
+    for _ in 0..IDLE_CANCEL_WRITES {
+        if let Some(n) = port.settle()? {
+            taken(n);
+            return Ok(());
+        }
+        if control.stopped() {
+            return Err(io::Error::other(STOPPED));
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::TimedOut, NO_PROGRESS))
 }
 
 /// [`write`]s `bytes`, which end a job, unless the person stops waiting.

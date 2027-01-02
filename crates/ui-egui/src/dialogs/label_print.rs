@@ -14,8 +14,8 @@
 //! makes again whenever the fields, the selection or the document change, and shows the commands of
 //! the last Dry Run and the progress or result of a send.
 //!
-//! Dry Run (`ui.labelPrintDryRun`) runs `labelPrint.dryRun`. Print Label sends the same job to the
-//! printer in the background, and is Cancel while it can be canceled. Only the person at the
+//! Dry Run (`ui.labelPrintDryRun`) describes the job of the shown label as `labelPrint.dryRun` does.
+//! Print Label sends the same job to the printer in the background, and is Cancel while it can be canceled. Only the person at the
 //! keyboard starts a send. Done keeps the settings and closes. Print Label and Dry Run keep them
 //! too, and Print Label remembers the printer with the settings of its connection, language and
 //! label: choosing it in Printer loads them. Closing the dialog cancels a send that runs.
@@ -39,7 +39,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_engine::cmd::labelprint;
 use vectorcraft_engine::cmd::toast::{Level, Toast};
 use vectorcraft_label_print::send::{Control, SendError, Sent, Stage};
-use vectorcraft_label_print::{Bitmap, Language};
+use vectorcraft_label_print::{Bitmap, Job, Language};
 use vectorcraft_ui_dialogs::drawing_options::choice_param;
 
 use super::cut::{Made, preview_key};
@@ -86,6 +86,8 @@ const STOP_BY_PERSON: &str = "Only the person at the keyboard can stop waiting f
 const FAILED_SECONDS: f64 = 30.0;
 /// The error of a send whose thread ended without a result.
 const STOPPED: &str = "sending stopped";
+/// The warning after a send that failed or was canceled once it had begun to write.
+const PART_RECEIVED: &str = tl_later!("The printer may have received part of the label.");
 /// Why Done is refused while a send runs.
 const DONE_WHILE_SENDING: &str = "a label is being sent: wait for it to end, cancel it or stop waiting before closing Print Label";
 
@@ -124,6 +126,8 @@ struct Open {
     shown: Arc<Mutex<Shown>>,
     /// What the shown label was made from.
     made: Option<Made>,
+    /// The shown label, which Dry Run describes and Print Label sends.
+    label: Option<labelprint::Made>,
     /// Why the label of `made` is refused.
     error: Option<String>,
     /// Why the last Dry Run was refused, and what it was made from.
@@ -390,7 +394,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     if let Some(sending) = &sending {
         sending.control.set_window_closed(false);
     }
-    app.label_print.open = Some(Open { shown, made: None, error: None, refused: None, transcript: None, printer, sending });
+    app.label_print.open = Some(Open { shown, made: None, label: None, error: None, refused: None, transcript: None, printer, sending });
     show_sending(app);
     Ok(Value::Null)
 }
@@ -420,8 +424,9 @@ fn close(app: &mut VectorcraftApp, mut closed: Open) {
     follow_closing(app);
 }
 
-/// Says how the send of a dialog that has closed ended, once it has, unless it was canceled as
-/// [`close`] said.
+/// Says how the send of a dialog that has closed ended, once it has, and when a part of a label that
+/// was canceled or failed can have reached the printer. A cancel before that is not said again after
+/// [`close`].
 fn follow_closing(app: &mut VectorcraftApp) {
     let Some(sending) = app.label_print.closing.as_ref() else { return };
     let result = match sending.done.try_recv() {
@@ -430,15 +435,21 @@ fn follow_closing(app: &mut VectorcraftApp) {
         Err(mpsc::TryRecvError::Disconnected) => Err(STOPPED.to_string()),
     };
     let Some(sending) = app.label_print.closing.take() else { return };
-    match result {
-        Ok(sent) => app.status(filled_sent_text(sent_text(sent.confirmed), &sending.to, sent.bytes as u64)),
-        Err(message) if message == SendError::Canceled.to_string() => {}
-        Err(message) => {
-            let text = format!("{}: {message}", sending.to);
-            // The status bar can be hidden, and the printer may need the person before the next label.
-            app.session.toast(Toast { seconds: FAILED_SECONDS, ..Toast::own(text.clone(), Level::Error) });
-            app.status(text);
-        }
+    let message = match result {
+        Ok(sent) => return app.status(filled_sent_text(sent_text(sent.confirmed), &sending.to, sent.bytes as u64)),
+        Err(message) => message,
+    };
+    // The status bar can be hidden, and the printer may need the person before the next label.
+    let mut say = |message: &str, level: Level| {
+        let text = format!("{}: {message}", sending.to);
+        app.session.toast(Toast { seconds: FAILED_SECONDS, ..Toast::own(text.clone(), level) });
+        app.status(text);
+    };
+    if sending.control.started() {
+        say(PART_RECEIVED, Level::Warning);
+    }
+    if message != SendError::Canceled.to_string() {
+        say(&message, Level::Error);
     }
 }
 
@@ -531,7 +542,7 @@ pub(crate) fn dry_run(app: &mut VectorcraftApp) -> Result<Value, String> {
     let fields = fields_of(app).filter(|_| app.label_print.open.is_some()).ok_or("Print Label is not open")?;
     let fields = synced(app, fields);
     let p = label_params(app, &fields);
-    let reply = app.session.execute("labelPrint.dryRun", &p).map_err(|e| e.to_string())?;
+    let (reply, _) = shown_job(app, &p)?;
     remember(app, &fields, false);
     let commands = reply["transcript"].as_array().map(Vec::as_slice).unwrap_or_default();
     let first = commands.get(..SHOWN_LINES).unwrap_or(commands);
@@ -543,6 +554,20 @@ pub(crate) fn dry_run(app: &mut VectorcraftApp) -> Result<Value, String> {
         open.refused = None;
     }
     Ok(reply)
+}
+
+/// The job that prints the label of the params `p` as the preview shows it, after what
+/// labelPrint.dryRun returns for that label. The label is drawn only when it is not the one shown, so a linked
+/// file that has changed since does not change what prints.
+fn shown_job(app: &mut VectorcraftApp, p: &Value) -> Result<(Value, Job), String> {
+    show_picture(app, p);
+    let open = app.label_print.open.as_ref().ok_or("Print Label is not open")?;
+    if let Some(error) = &open.error {
+        return Err(error.clone());
+    }
+    let label = open.label.as_ref().ok_or("no document")?;
+    let job = labelprint::program(label, p).map_err(|e| e.to_string())?;
+    Ok((labelprint::described(label, &job), job))
 }
 
 /// Where `fields` send the label. An error names a value that is missing or out of range.
@@ -573,7 +598,7 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
         Connection::Serial { path, .. } => path.clone(),
     };
     let p = label_params(app, &fields);
-    let (_, job) = app.session.with_layout_now(|s| labelprint::program(s, &p)).map_err(|e| e.to_string())?;
+    let (_, job) = shown_job(app, &p)?;
     remember(app, &fields, true);
     let control = Arc::new(Control::default());
     let (tell, done) = mpsc::channel();
@@ -582,7 +607,7 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
     let thread = std::thread::Builder::new()
         .name("vectorcraft-label-send".into())
         .spawn(move || {
-            let sent = vectorcraft_label_print::send::send(|| connection.open(), &job, &shared).map_err(|e| e.to_string());
+            let sent = vectorcraft_label_print::send::send(|| connection.open(&shared), &job, &shared).map_err(|e| e.to_string());
             // The dialog may have closed, and the receiver with it.
             let _ = tell.send(sent);
             if let Some(ctx) = ctx {
@@ -807,10 +832,11 @@ fn show_picture(app: &mut VectorcraftApp, p: &Value) {
         }))
     });
     app.label_print.pictures += 1;
-    let image = preview.map_or_else(|| ColorImage::filled([1, 1], Color32::TRANSPARENT), |m| dots_image(&m.label));
+    let image = preview.as_ref().map_or_else(|| ColorImage::filled([1, 1], Color32::TRANSPARENT), |m| dots_image(&m.label));
     shown.lock().unwrap_or_else(PoisonError::into_inner).picture = Some((app.label_print.pictures, Arc::new(image)));
     set_field(app, PREVIEW, numbers);
     if let Some(open) = app.label_print.open.as_mut() {
+        open.label = preview;
         open.error = error;
     }
 }
@@ -929,7 +955,7 @@ fn send_ui(ui: &mut egui::Ui, sending: Option<&Value>, sent: Option<&Value>) {
         let message = printer.map_or_else(|| message.clone(), |printer| format!("{printer}: {message}"));
         Notice::new(Tone::Bad, message).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
         if s["started"] == json!(true) {
-            Notice::new(Tone::Warn, tl!("The printer may have received part of the label.").to_string()).layout(NoticeLayout::Inline).show(ui);
+            Notice::new(Tone::Warn, tl!(PART_RECEIVED).to_string()).layout(NoticeLayout::Inline).show(ui);
         }
     }
 }

@@ -1,7 +1,7 @@
 //! Label printing: `labelPrint.preview` draws an artboard or the selection as the dots of a label
 //! ([`vectorcraft_label_print`]), and `labelPrint.dryRun` gives the job that prints it as text and
 //! bytes. Neither changes the document or talks to a printer. [`made`] and [`program`] give the
-//! Print Label dialog the picture it shows and the job it sends.
+//! Print Label dialog the picture it shows and the job that prints that picture.
 
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
@@ -60,12 +60,23 @@ pub fn made(s: &Session, p: &Value) -> Result<Made> {
     made_for(s, p, PREVIEW)
 }
 
-/// The label that `p` asks for and the job that prints it: what the Print Label dialog's Send
-/// sends. Not a command, so automation can preview a label but not send one to a printer.
-pub fn program(s: &Session, p: &Value) -> Result<(Made, Job)> {
-    let made = made_for(s, p, DRY_RUN)?;
-    let job = label::job(&made.label, &made.options).map_err(|e| bad(DRY_RUN, e.to_string()))?;
-    Ok((made, job))
+/// The job that prints `made` as many times as `p` asks for (`copies`): what the Print Label dialog's
+/// Send sends. Not a command, so automation can preview a label but not send one to a printer.
+pub fn program(made: &Made, p: &Value) -> Result<Job> {
+    let copies = options(p, DRY_RUN)?.copies;
+    label::job(&made.label, &Options { copies, ..made.options.clone() }).map_err(|e| bad(DRY_RUN, e.to_string()))
+}
+
+/// What labelPrint.dryRun returns for `made` and its `job`, but for the job's bytes.
+pub fn described(made: &Made, job: &Job) -> Value {
+    json!({
+        "language": made.options.language.id(),
+        "transcript": job.transcript(),
+        "bytes": job.bytes().len(),
+        "width": made.label.width(),
+        "length": made.label.length(),
+        "warnings": made.warnings,
+    })
 }
 
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
@@ -88,16 +99,13 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn dry_run(s: &mut Session, p: &Value) -> Result<Value> {
+    if given(p, "image").is_some() {
+        return Err(bad(DRY_RUN, "`image` is for labelPrint.preview: this command gives the job, with `data` its bytes too"));
+    }
     let data = switch_or(p, "data", false, DRY_RUN)?;
-    let (made, job) = program(s, p)?;
-    let mut out = json!({
-        "language": made.options.language.id(),
-        "transcript": job.transcript(),
-        "bytes": job.bytes().len(),
-        "width": made.label.width(),
-        "length": made.label.length(),
-        "warnings": made.warnings,
-    });
+    let made = made_for(s, p, DRY_RUN)?;
+    let job = program(&made, p)?;
+    let mut out = described(&made, &job);
     if data {
         out["dataBase64"] = json!(vectorcraft_format::base64_encode(job.bytes()));
     }
@@ -162,7 +170,8 @@ fn options(p: &Value, cmd: &str) -> Result<Options> {
 }
 
 /// The art to print, as a document with one artboard, and that artboard's size: an artboard, or the
-/// selection in the size of what prints of it. Only the layers that print are in it.
+/// selection in the size of what prints of it, also art of a symbol or an opacity mask that is being
+/// edited. Only the layers that print are in it.
 fn art(s: &Session, p: &Value, cmd: &str) -> Result<(Document, craft_geom::Rect)> {
     let st = s.doc()?;
     let mut doc = (*st.doc).clone();
@@ -177,7 +186,13 @@ fn art(s: &Session, p: &Value, cmd: &str) -> Result<(Document, craft_geom::Rect)
         if selected && ids.is_empty() {
             return Err(bad(cmd, "the selected art is on layers that do not print"));
         }
-        return OutputCrops::of(&doc, &ids, LinkBase::of(st)).isolated(&ids, "Selection").ok_or_else(|| bad(cmd, "select something to print"));
+        let isolated = OutputCrops::of(&doc, &ids, LinkBase::of(st)).isolated(&ids, "Selection");
+        let (mut doc, area) = isolated.ok_or_else(|| bad(cmd, "select something to print"))?;
+        // Output leaves out the layer on which a symbol or an opacity mask is edited. Here it holds
+        // the selected art, so it prints as any other layer does.
+        doc.mask_edit = None;
+        doc.symbol_edit = None;
+        return Ok((doc, area));
     }
     let index = artboard_at(&st.doc, p, "artboard", cmd)?.unwrap_or_else(|| super::cutjob::active_artboard(st));
     let board = st.doc.artboards.get(index).ok_or_else(|| bad(cmd, "the document has no artboard"))?;

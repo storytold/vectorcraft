@@ -24,6 +24,10 @@ impl Port for Mock<'_> {
         Ok(taken)
     }
 
+    fn settle(&mut self) -> io::Result<Option<usize>> {
+        Ok(Some(0))
+    }
+
     /// Says whether the printer confirmed the job, and fails for `None`.
     fn finish(&mut self) -> io::Result<Option<bool>> {
         self.closes.map(Some).ok_or_else(|| io::ErrorKind::BrokenPipe.into())
@@ -122,6 +126,10 @@ impl Port for Slow<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         (self.at_write)();
         Ok(bytes.len())
+    }
+
+    fn settle(&mut self) -> io::Result<Option<usize>> {
+        Ok(Some(0))
     }
 
     fn finish(&mut self) -> io::Result<Option<bool>> {
@@ -246,6 +254,111 @@ fn a_cancel_before_any_byte_went_out_sends_nothing() {
     early.cancel();
     let result = send(|| -> io::Result<Mock<'_>> { panic!("the port is not opened") }, &job, &early);
     assert!(matches!(result, Err(SendError::Canceled)), "{result:?}");
+
+    // A cancel ends the opening, whose error is then no failure. Without one it is.
+    for canceled in [true, false] {
+        let control = Control::default();
+        let open = || -> io::Result<Mock<'_>> {
+            if canceled {
+                control.cancel();
+            }
+            Err(io::ErrorKind::TimedOut.into())
+        };
+        let result = send(open, &job, &control);
+        assert_eq!(matches!(result, Err(SendError::Canceled)), canceled, "{result:?}");
+        assert_eq!(matches!(result, Err(SendError::Open(_))), !canceled, "{result:?}");
+    }
+}
+
+/// A port that leaves a piece with the system.
+struct Unfinished<'a> {
+    /// The write that leaves its piece; those before it take all.
+    at: usize,
+    at_write: &'a dyn Fn(),
+    /// What becomes of the piece when it is asked for this many times.
+    becomes: &'a dyn Fn(u32) -> io::Result<Option<usize>>,
+    piece: Option<Vec<u8>>,
+    writes: usize,
+    asked: &'a Cell<u32>,
+    got: &'a RefCell<Vec<u8>>,
+}
+
+impl Port for Unfinished<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.piece.is_some() {
+            return Ok(0);
+        }
+        self.writes += 1;
+        if self.writes == self.at + 1 {
+            (self.at_write)();
+            self.piece = Some(bytes.to_vec());
+            return Ok(0);
+        }
+        self.got.borrow_mut().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn settle(&mut self) -> io::Result<Option<usize>> {
+        let Some(piece) = self.piece.take() else { return Ok(Some(0)) };
+        self.asked.set(self.asked.get() + 1);
+        let taken = (self.becomes)(self.asked.get())?;
+        match taken {
+            Some(n) => self.got.borrow_mut().extend_from_slice(&piece[..n]),
+            None => self.piece = Some(piece),
+        }
+        Ok(taken)
+    }
+
+    fn finish(&mut self) -> io::Result<Option<bool>> {
+        Ok(Some(true))
+    }
+}
+
+#[test]
+fn a_cancel_waits_for_the_piece_on_its_way_before_it_drops_the_job() {
+    let job = label_job();
+    for at in [0, 2] {
+        for (name, taken, stops, asks) in [
+            ("none of it", Some(Some(0)), false, 3),
+            ("a part", Some(Some(300)), false, 3),
+            ("a failure", None, false, 3),
+            ("no answer", Some(None), false, IDLE_CANCEL_WRITES),
+            ("no answer, and the person stops waiting", Some(None), true, 1),
+        ] {
+            let (control, asked, got) = (Control::default(), Cell::new(0), RefCell::default());
+            let becomes = |n| {
+                assert_eq!(control.stage(), Stage::Closing, "{name}: the person can stop the wait");
+                if stops {
+                    control.stop_waiting();
+                }
+                if n < 3 { Ok(None) } else { taken.ok_or_else(|| io::ErrorKind::BrokenPipe.into()) }
+            };
+            let port = Unfinished { at, at_write: &|| control.cancel(), becomes: &becomes, piece: None, writes: 0, asked: &asked, got: &got };
+            let result = send(|| Ok(port), &job, &control);
+            assert_eq!(asked.get(), asks, "{name}, write {at}");
+            let before = at * CHUNK_BYTES;
+            let Some(Some(taken)) = taken else {
+                assert!(matches!(result, Err(SendError::CanceledInPart(_))), "{name}, write {at}: {result:?}");
+                assert_eq!(*got.borrow(), job.bytes()[..before], "{name}: nothing follows a piece whose end is not known");
+                continue;
+            };
+            assert!(matches!(result, Err(SendError::Canceled)), "{name}, write {at}: {result:?}");
+            let part = before + taken;
+            let dropped = if part > 0 { job.drop_rest(part) } else { Vec::new() };
+            assert_eq!(*got.borrow(), [&job.bytes()[..part], &dropped].concat(), "{name}, write {at}");
+            assert_eq!(control.progress().0, part, "{name}, write {at}");
+        }
+    }
+}
+
+#[test]
+fn a_send_that_fails_with_a_piece_on_its_way_says_that_a_part_may_print() {
+    let job = label_job();
+    let (control, asked, got) = (Control::default(), Cell::new(0), RefCell::default());
+    let port = Unfinished { at: 0, at_write: &|| (), becomes: &|_| Ok(None), piece: None, writes: 0, asked: &asked, got: &got };
+    let result = send(|| Ok(port), &job, &control);
+    assert!(matches!(result, Err(SendError::WriteInPart(_))), "{result:?}");
+    assert_eq!(control.progress().0, 0);
 }
 
 #[test]

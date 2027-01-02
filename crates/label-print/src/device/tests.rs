@@ -17,7 +17,7 @@ fn printer<T: Send + 'static>(act: impl FnOnce(TcpStream) -> T + Send + 'static)
 /// A connection to `address`.
 fn connected(address: &str) -> NetworkPort {
     let address = address.to_string();
-    open_network(CONNECT_TIMEOUT, move || socket_addresses(&address)).unwrap()
+    open_network(CONNECT_TIMEOUT, &|| false, move || socket_addresses(&address)).unwrap()
 }
 
 /// Ends the job of `port` and waits until the printer has answered: whether it took the whole job.
@@ -41,7 +41,8 @@ fn a_network_printer_gets_the_job_also_when_it_talks_first() {
             stream.read_to_end(&mut got).unwrap();
             got
         });
-        let sent = send(|| Connection::Network { address }.open(), &job, &Control::default());
+        let control = Control::default();
+        let sent = send(|| Connection::Network { address }.open(&control), &job, &control);
         assert_eq!(sent.unwrap(), Sent { bytes: job.bytes().len(), confirmed: true });
         assert_eq!(printer.join().unwrap(), job.bytes(), "with {status} bytes of status");
     }
@@ -85,6 +86,31 @@ fn a_write_that_waits_for_a_slow_printer_loses_and_repeats_no_byte() {
     }
     assert!(finished(&mut port), "the printer closed its side");
     assert_eq!(printer.join().unwrap(), sent);
+}
+
+#[test]
+fn a_printer_that_reads_only_once_its_answers_are_taken_gets_the_whole_job() {
+    // Each side writes more than the system holds for the two of them.
+    const MANY: usize = 32 * 1024 * 1024;
+    let (address, printer) = printer(|mut stream| {
+        let status = vec![0x55; 65_536];
+        for _ in 0..MANY / status.len() {
+            stream.write_all(&status).unwrap();
+        }
+        io::copy(&mut stream, &mut io::sink()).unwrap()
+    });
+    let mut port = connected(&address);
+    let piece = pattern(0, 65_536);
+    let (mut sent, mut idle) = (0, 0);
+    while sent < MANY {
+        let n = port.write(&piece).unwrap();
+        idle = if n == 0 { idle + 1 } else { 0 };
+        assert!(idle < crate::send::IDLE_WRITES, "the printer took nothing after {sent} bytes");
+        sent += n;
+    }
+    // How much of the answers is left for the end differs, and with it whether the job is confirmed.
+    finished(&mut port);
+    assert_eq!(printer.join().unwrap(), sent as u64);
 }
 
 #[test]
@@ -169,13 +195,14 @@ fn a_printer_that_cannot_be_reached_says_what_to_check() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let address = listener.local_addr().unwrap().to_string();
     drop(listener);
-    let error = Connection::Network { address }.open().err().unwrap();
+    let control = Control::default();
+    let error = Connection::Network { address }.open(&control).err().unwrap();
     assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
     assert!(error.to_string().ends_with(UNREACHABLE), "{error}");
-    let empty = Connection::Network { address: " ".into() }.open().err().unwrap();
+    let empty = Connection::Network { address: " ".into() }.open(&control).err().unwrap();
     assert_eq!(empty.to_string(), "no network address was given");
     for baud in [0, 1199, 921_601] {
-        let error = Connection::Serial { path: "no-such-port".into(), baud, flow: Flow::None }.open().err().unwrap();
+        let error = Connection::Serial { path: "no-such-port".into(), baud, flow: Flow::None }.open(&control).err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{baud}");
     }
     for flatpak in [false, true] {
@@ -186,25 +213,29 @@ fn a_printer_that_cannot_be_reached_says_what_to_check() {
 }
 
 #[test]
-fn a_serial_port_that_still_sends_a_label_takes_no_other_one() {
-    let open = || Connection::Serial { path: "no-such-draining-port".into(), baud: 9600, flow: Flow::None }.open().err().unwrap();
-    // The second job on a port that two ended jobs still use.
-    let (first, second) = (Draining::new("no-such-draining-port"), Draining::new("no-such-draining-port"));
-    for held in [first, second] {
-        assert_eq!(open().kind(), io::ErrorKind::ResourceBusy);
-        drop(held);
+fn a_lookup_that_hangs_ends_at_the_limit_or_with_a_cancel() {
+    for (limit, canceled) in [(Duration::from_millis(1), false), (Duration::from_secs(60), true)] {
+        let (_held, never) = mpsc::channel::<()>();
+        let error = open_network(limit, &|| canceled, move || {
+            let _ = never.recv();
+            Ok(Vec::new())
+        });
+        let error = error.err().unwrap();
+        assert_eq!(error.kind() == io::ErrorKind::TimedOut, !canceled, "{error}");
     }
-    assert_ne!(open().kind(), io::ErrorKind::ResourceBusy);
 }
 
 #[test]
-fn a_lookup_that_hangs_ends_at_the_limit() {
-    let (_held, never) = mpsc::channel::<()>();
-    let error = open_network(Duration::from_millis(1), move || {
-        let _ = never.recv();
-        Ok(Vec::new())
+fn a_cancel_after_the_lookup_ends_the_connecting() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let control = std::sync::Arc::new(Control::default());
+    let looked_up = std::sync::Arc::clone(&control);
+    let error = open_network(CONNECT_TIMEOUT, &|| control.canceled(), move || {
+        looked_up.cancel();
+        Ok(vec![address, address])
     });
-    assert_eq!(error.err().unwrap().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(error.err().unwrap().to_string(), "connecting was canceled");
 }
 
 #[test]

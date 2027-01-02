@@ -2,14 +2,15 @@
 //! (port 9100 by default) and a serial port, which a Bluetooth printer that the system paired as a
 //! serial port also is.
 
+mod serial;
+
 use std::io::{self, Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::ops::RangeInclusive;
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Mutex, PoisonError};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::send::{FINISH_WAIT, Port};
+use crate::send::{Control, FINISH_WAIT, Port};
 
 /// The network port when an address gives none: the raw printing port.
 pub const NETWORK_PORT: u16 = 9100;
@@ -17,14 +18,14 @@ pub const NETWORK_PORT: u16 = 9100;
 pub const BAUDS: RangeInclusive<u32> = 1200..=921_600;
 /// How long resolving and connecting to a network address may take in total.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long opening a serial port may take. A paired Bluetooth printer connects only then.
+pub const SERIAL_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long one write waits for the printer to take data.
 const WRITE_WAIT: Duration = Duration::from_millis(500);
 /// The most bytes read and dropped while a network printer closes its side.
 const CLOSING_BYTES: usize = 1024 * 1024;
 /// How long to wait before a network connection that was not ready is tried again.
 const RETRY_WAIT: Duration = Duration::from_millis(10);
-/// Why a serial port does not open while it still sends the end of a job.
-const STILL_DRAINING: &str = "this serial port is still sending the end of the label before. Make the printer ready so that it takes the rest, or unplug it, and then send again";
 /// What to do when a network printer cannot be reached.
 #[cfg(not(target_os = "macos"))]
 const UNREACHABLE: &str = "Check the address and that the printer is on. It may be busy with another computer.";
@@ -69,12 +70,13 @@ pub enum Connection {
 }
 
 impl Connection {
-    /// Opens the port.
-    pub fn open(&self) -> io::Result<Box<dyn Port + Send>> {
+    /// Opens the port for the send of `control`. Fails as soon as that send is canceled.
+    pub fn open(&self, control: &Control) -> io::Result<Box<dyn Port + Send>> {
+        let canceled = || control.canceled();
         match self {
             Self::Network { address } => {
                 let address = address.clone();
-                let port = open_network(CONNECT_TIMEOUT, move || socket_addresses(&address)).map_err(|e| match e.kind() {
+                let port = open_network(CONNECT_TIMEOUT, &canceled, move || socket_addresses(&address)).map_err(|e| match e.kind() {
                     io::ErrorKind::InvalidInput => e,
                     kind => io::Error::new(kind, format!("{e}. {UNREACHABLE}")),
                 })?;
@@ -89,12 +91,9 @@ impl Connection {
                     Flow::Software => serialport::FlowControl::Software,
                     Flow::Hardware => serialport::FlowControl::Hardware,
                 };
-                if Draining::holds(path) {
-                    return Err(io::Error::new(io::ErrorKind::ResourceBusy, STILL_DRAINING));
-                }
-                let port = serialport::new(path, *baud).flow_control(flow).timeout(WRITE_WAIT).open();
-                let port = port.map_err(|e| serial_error(e.into(), std::path::Path::new("/.flatpak-info").exists()))?;
-                Ok(Box::new(SerialPort { path: path.clone(), port: Some(port), flushed: None }))
+                let port = serialport::new(path, *baud).flow_control(flow).timeout(WRITE_WAIT);
+                let open = move || port.open().map_err(|e| serial_error(e.into(), std::path::Path::new("/.flatpak-info").exists()));
+                Ok(Box::new(SerialPort(serial::Worker::open(path, SERIAL_OPEN_TIMEOUT, &canceled, open)?)))
             }
         }
     }
@@ -115,29 +114,20 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.to_string())
 }
 
-/// Runs `io` on another thread, which keeps what `io` holds until the system returns, and gives
-/// where its result arrives.
-fn in_background<T: Send + 'static>(io: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<mpsc::Receiver<io::Result<T>>> {
+/// Runs `io` on another thread and waits for it at most `limit`, or until `canceled` says so; past the
+/// limit, the error is `timeout`. The thread drops a result that comes later.
+fn bounded<T: Send + 'static>(
+    limit: Duration,
+    timeout: &str,
+    canceled: &dyn Fn() -> bool,
+    io: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
     let (tell, done) = mpsc::channel();
     std::thread::Builder::new().name("vectorcraft-label-io".into()).spawn(move || {
         // The send may have stopped waiting, and the receiver with it.
         let _ = tell.send(io());
     })?;
-    Ok(done)
-}
-
-/// The error of a thread that ended without a result.
-fn stopped() -> io::Error {
-    io::Error::other("the connection stopped")
-}
-
-/// Runs `io` [`in_background`] and waits for it at most `limit`; past it, the error is `timeout`.
-fn bounded<T: Send + 'static>(limit: Duration, timeout: &str, io: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
-    match in_background(io)?.recv_timeout(limit) {
-        Ok(result) => result,
-        Err(RecvTimeoutError::Timeout) => Err(io::Error::new(io::ErrorKind::TimedOut, timeout.to_owned())),
-        Err(RecvTimeoutError::Disconnected) => Err(stopped()),
-    }
+    serial::wait(&done, limit, timeout, canceled)
 }
 
 /// The socket addresses `host` or `host:port` resolves to, with [`NETWORK_PORT`] when no port is
@@ -158,10 +148,15 @@ fn socket_addresses(address: &str) -> io::Result<Vec<SocketAddr>> {
     if found.is_empty() { Err(invalid("the network address has no printer behind it")) } else { Ok(found) }
 }
 
-/// Resolves the address and connects to the first one that answers, both within `limit`.
-fn open_network(limit: Duration, resolve: impl FnOnce() -> io::Result<Vec<SocketAddr>> + Send + 'static) -> io::Result<NetworkPort> {
+/// Resolves the address and connects to the first one that answers, both within `limit` and until
+/// `canceled` says so.
+fn open_network(
+    limit: Duration,
+    canceled: &dyn Fn() -> bool,
+    resolve: impl FnOnce() -> io::Result<Vec<SocketAddr>> + Send + 'static,
+) -> io::Result<NetworkPort> {
     let deadline = Instant::now() + limit;
-    let addresses = bounded(limit, "looking up the network address took too long", resolve)?;
+    let addresses = bounded(limit, "looking up the network address took too long", canceled, resolve)?;
     let mut last = invalid("the network address has no printer behind it");
     for (index, address) in addresses.iter().enumerate() {
         // Leaves time for the other addresses when one drops connections silently.
@@ -169,13 +164,15 @@ fn open_network(limit: Duration, resolve: impl FnOnce() -> io::Result<Vec<Socket
         if wait.is_zero() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "connecting took too long"));
         }
-        match TcpStream::connect_timeout(address, wait) {
+        let address = *address;
+        match bounded(wait, "connecting took too long", canceled, move || TcpStream::connect_timeout(&address, wait)) {
             Ok(stream) => {
                 // A write that runs into a socket's own timeout may have sent a part of its bytes.
                 // One that would block has sent none, so it can be tried again.
                 stream.set_nonblocking(true)?;
                 return Ok(NetworkPort { stream: Some(stream), write_wait: WRITE_WAIT, ending: false, dropped: 0 });
             }
+            Err(e) if canceled() => return Err(e),
             Err(e) => last = e,
         }
     }
@@ -216,7 +213,21 @@ struct NetworkPort {
 impl Port for NetworkPort {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let stream = self.stream.as_mut().filter(|_| !self.ending).ok_or_else(closed)?;
-        Ok(ready_by(Instant::now() + self.write_wait, || stream.write(bytes))?.unwrap_or(0))
+        let taken = ready_by(Instant::now() + self.write_wait, || {
+            let taken = stream.write(bytes);
+            if taken.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock) {
+                // A printer whose answers nobody takes can stop reading the job. An error here comes
+                // back from the next write.
+                let _ = drain(stream, &mut 0);
+            }
+            taken
+        })?;
+        Ok(taken.unwrap_or(0))
+    }
+
+    /// A write that the socket would block on has taken no byte, so none is left unfinished.
+    fn settle(&mut self) -> io::Result<Option<usize>> {
+        Ok(Some(0))
     }
 
     /// Ends the job, and waits for the printer to close its side, which it does once it has read the
@@ -268,68 +279,22 @@ fn drain(input: &mut impl io::Read, dropped: &mut usize) -> io::Result<bool> {
     Ok(false)
 }
 
-struct SerialPort {
-    path: String,
-    port: Option<Box<dyn serialport::SerialPort>>,
-    /// The end of sending out what the port holds queued, once the job has ended.
-    flushed: Option<mpsc::Receiver<io::Result<()>>>,
-}
+/// A serial port on a thread of its own.
+struct SerialPort(serial::Worker);
 
 impl Port for SerialPort {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        match self.port.as_mut().ok_or_else(closed)?.write(bytes) {
-            // The port's wait ended before it took any byte.
-            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => Ok(0),
-            other => other,
-        }
+        self.0.write(bytes, WRITE_WAIT)
     }
 
-    /// Sends out what the port holds queued, on another thread, since the system can wait there
-    /// without an end. The thread keeps the port until then, also when the wait is given up, and lets
-    /// go of it before it gives the result.
+    fn settle(&mut self) -> io::Result<Option<usize>> {
+        self.0.settle(WRITE_WAIT)
+    }
+
+    /// Sends out what the system holds queued. The port's thread goes on with that, and keeps the
+    /// port, also when the wait is given up.
     fn finish(&mut self) -> io::Result<Option<bool>> {
-        if let Some(mut port) = self.port.take() {
-            let draining = Draining::new(&self.path);
-            self.flushed = Some(in_background(move || {
-                let result = port.flush();
-                drop(port);
-                drop(draining);
-                result
-            })?);
-        }
-        let Some(flushed) = &self.flushed else { return Ok(Some(false)) };
-        match flushed.recv_timeout(FINISH_WAIT) {
-            Ok(result) => result.map(|()| Some(true)),
-            Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => Err(stopped()),
-        }
-    }
-}
-
-/// The serial ports that still send out the end of a job, also when nobody waits for it any more.
-static DRAINING: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-/// Keeps a serial port in [`DRAINING`].
-struct Draining(String);
-
-impl Draining {
-    fn new(path: &str) -> Self {
-        DRAINING.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_owned());
-        Self(path.to_owned())
-    }
-
-    /// Whether the port `path` is still sending.
-    fn holds(path: &str) -> bool {
-        DRAINING.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|p| p == path)
-    }
-}
-
-impl Drop for Draining {
-    fn drop(&mut self) {
-        let mut draining = DRAINING.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(at) = draining.iter().position(|p| *p == self.0) {
-            draining.swap_remove(at);
-        }
+        Ok(self.0.finish(FINISH_WAIT)?.then_some(true))
     }
 }
 
