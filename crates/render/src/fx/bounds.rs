@@ -1985,14 +1985,6 @@ pub(crate) fn effect_cull_bounds_with_budget(symbols: &SymbolBoxes, n: &Node, pl
     output_bounds(symbols, n, &OutputWork::new(placements))
 }
 
-/// [`effect_cull_bounds_with_budget`] when the grids of placed files have used up the limit for their copies.
-#[cfg(test)]
-pub(crate) fn effect_cull_bounds_without_copies(symbols: &SymbolBoxes, n: &Node, placements: usize) -> Option<Rect> {
-    let work = OutputWork::new(placements);
-    work.copies.set(0);
-    output_bounds(symbols, n, &work)
-}
-
 fn output_bounds(symbols: &SymbolBoxes, n: &Node, work: &OutputWork) -> Option<Rect> {
     // Ordinary source geometry keeps the same conservative measure as cached viewport bounds.
     // Only boolean results and external art need the separate output traversal.
@@ -6071,6 +6063,20 @@ mod tests {
         assert_eq!(work.placed.borrow().len(), 3);
     }
 
+    /// A page of `width` by `height` points, placed by `xf` under `key`.
+    fn placed_page(key: &str, (width, height): (f64, f64), xf: Affine) -> vectorcraft_doc::PlacedDocument {
+        vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new(format!("{key}.vectorcraft")),
+            key: key.into(),
+            bounding: false,
+            page_box: Default::default(),
+            width,
+            height,
+            xf,
+            placement: Default::default(),
+        }
+    }
+
     /// A reflected placed file of 120 by 100 points, kept with `doc`, whose art is a grid of four copies and `more`. `file`
     /// has the resources of `more`.
     fn placed_grid(doc: &mut Document, file: Document, more: Option<Node>) -> Node {
@@ -6080,16 +6086,7 @@ mod tests {
         let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(tile)], 12.0, 8.0);
         let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid") };
         (*rows, *cols) = (2, 2);
-        let placed = vectorcraft_doc::PlacedDocument {
-            link: vectorcraft_doc::LinkInfo::new("grid-copies.vectorcraft"),
-            key: "grid-copies".into(),
-            bounding: false,
-            page_box: Default::default(),
-            width: 120.0,
-            height: 100.0,
-            xf: Affine::translate((160.0, 0.0)) * Affine::scale_non_uniform(-1.0, 1.0),
-            placement: Default::default(),
-        };
+        let placed = placed_page("grid-copies", (120.0, 100.0), Affine::translate((160.0, 0.0)) * Affine::scale_non_uniform(-1.0, 1.0));
         let grid = Node::new(NodeId(11), NodeKind::Repeat(grid));
         let art = Node::group(NodeId(12), std::iter::once(grid).chain(more).map(Arc::new).collect());
         doc.keep_placed_read(&placed, Arc::new(b"grid copies".to_vec()), (file, art, Rect::new(0.0, 0.0, 120.0, 100.0)));
@@ -6119,6 +6116,30 @@ mod tests {
         let past = measured(&work);
         assert_eq!((past.union(drawn), work.copies.get()), (past, 0), "the second has none: {past:?}");
         assert!(past.width() > 110.0, "its box is measured: {past:?}");
+    }
+
+    /// The extent of a placed file past the limit for copies holds what a file placed in it paints past its page, also while
+    /// there is room for placements.
+    #[test]
+    fn a_placed_file_past_the_limit_for_copies_keeps_the_paint_of_the_file_in_it() {
+        let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let look = Appearance::basic(black, vectorcraft_color::Paint::None, 0.0);
+        let tall = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 300.0)), look);
+        let inner = placed_page("inner", (40.0, 20.0), Affine::IDENTITY);
+        // The key that the file has as a part of the other one.
+        let nested = placed_page(&format!("{}grid-copies/inner", vectorcraft_doc::placed_document::RESOURCE_PREFIX), (40.0, 20.0), Affine::IDENTITY);
+
+        let mut doc = Document::new(400.0, 400.0);
+        doc.keep_placed_read(&nested, Arc::new(b"tall".to_vec()), (Document::new(40.0, 20.0), tall, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        let shown = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(inner)));
+        let n = placed_grid(&mut doc, Document::new(120.0, 100.0), Some(shown));
+        let _reads = doc.use_prepared_placed_reads();
+        for placements in [1, 2, OUTPUT_PLACEMENTS] {
+            let work = OutputWork::new(placements);
+            work.copies.set(0);
+            let bounds = cull_bounds_in(&doc.symbol_boxes(), &n, true, false, true, &work).expect("the file is drawn");
+            assert!((bounds.y1 - 300.0).abs() < 1e-6, "room for {placements} placements: {bounds:?}");
+        }
     }
 
     /// The extent of a placed file past the limit for copies holds the Rasterize image of an inline graphic in it, which

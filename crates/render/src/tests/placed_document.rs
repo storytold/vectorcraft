@@ -45,15 +45,6 @@ fn nested_extent_page(bytes: &[u8]) -> (Document, Node, Rect) {
         d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nested extent".into(), art: Arc::new(art) });
         art = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Nested extent".into(), xf: Affine::IDENTITY });
     }
-    if bytes.ends_with(b"grid") {
-        let tile = shapes::rectangle(Rect::new(2.0, 2.0, 6.0, 6.0));
-        let tile = Node::path(NodeId(4), tile, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
-        let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(tile)], 2.0, 2.0);
-        let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid") };
-        (*rows, *cols) = (2, 2);
-        let grid = Node::new(NodeId(5), NodeKind::Repeat(grid));
-        art = Node::group(NodeId(6), vec![Arc::new(grid), Arc::new(art)]);
-    }
     (d, art, Rect::new(0.0, 0.0, 40.0, 20.0))
 }
 
@@ -172,8 +163,7 @@ fn painted_page(d: &mut Document, bytes: &[u8]) -> Node {
 /// A file starting with `torn` reads as a 400×300 page with a Torn Edges rectangle.
 /// A file starting with `nested-extent` places a tall file under a prepared resource key;
 /// the `symbol` suffix wraps it in a symbol and the `bad` suffix makes the inner file unreadable.
-/// With the `nib` suffix the inner file is a `nib` file under a key of its own, and the `grid` suffix puts a
-/// plain grid of four squares below it.
+/// With the `nib` suffix the inner file is a `nib` file under a key of its own.
 /// A file starting with `places ` places the file whose key follows, of which it stores only a white
 /// preview, moved by an effect with `places-moved ` and in an envelope with `places-bent `; one
 /// starting with `later-ink` reads as [`spot_page`] with the ink "Later Ink".
@@ -5705,26 +5695,5 @@ fn exhausted_nested_placements_keep_prepared_read_keys() {
         let bounds = crate::fx::effect_cull_bounds_with_budget(&symbols, &many, 256).unwrap();
         let last_paint = moved.transform_rect_bbox(precise);
         assert!(bounds.union(last_paint) == bounds, "the last placement's distinct paint survives the exhausted shared budget");
-    }
-}
-
-/// A reflected file whose grid gets no room for its copies is measured by what the file placed beside the grid paints
-/// past its frame too, while there is room for placements.
-#[test]
-fn a_file_without_room_for_its_grid_keeps_the_paint_of_its_nested_file() {
-    let _serial = serial();
-    let d = doc_with("nested-output-grid", b"nested-extent-grid");
-    let prepared = d.with_placed_art();
-    let symbols = prepared.symbol_boxes();
-    let mut top = (**d.layers[0].children().unwrap().first().unwrap()).clone();
-    top.transform(Affine::scale_non_uniform(-1.0, 1.0), true);
-    let NodeKind::PlacedDocument(p) = &top.kind else { panic!("a placed document") };
-    assert!(effects::placed_art_as_drawn(&prepared, &top, p, &std::cell::Cell::new(0)).is_none(), "premise: the grid asks for its copies");
-
-    let precise = crate::fx::effect_cull_bounds_with_budget(&symbols, &top, 3).unwrap();
-    assert!(precise.y1 > top.geometric_bounds().unwrap().y1, "premise: the nested file paints past the outer frame");
-    for placements in [1, 2, 3] {
-        let bounds = crate::fx::effect_cull_bounds_without_copies(&symbols, &top, placements).unwrap();
-        assert!(bounds.union(precise) == bounds, "room for {placements} placements: {bounds:?}, {precise:?}");
     }
 }
