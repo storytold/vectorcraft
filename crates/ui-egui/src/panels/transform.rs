@@ -1192,6 +1192,23 @@ pub(crate) fn square_box_button(app: &VectorcraftApp, ui: &mut Ui) {
     IconButton::command(IconId::new(SQUARE_BOX_ICON), SQUARE_BOX).label(tl!("Keep Bounding Box Square to the Page")).selected(on).show(ui);
 }
 
+/// The Transform Each check box of the panel and of the Properties panel's Transform section, shown while a key object is
+/// set that the transform drags can measure by ([`VectorcraftApp::key_object_box`]). The Control bar has the same switch
+/// as a button, and the Essentials workspace hides that bar. Both run `object.transformEachByKey`, which a recorded
+/// action keeps.
+pub(crate) fn transform_each_check(app: &mut VectorcraftApp, ui: &mut Ui) {
+    if app.key_object_box().is_none() {
+        return;
+    }
+    let on = app.session.prefs.transform_key_object_each;
+    let out = Checkbox::new(Bind::given(on)).label(tl!("Transform Each")).show(ui);
+    apply_edits(app, &out, EditPath::Scope, |app, v, _| {
+        if let Err(e) = app.run("object.transformEachByKey", json!({ "on": *v })) {
+            app.status(e);
+        }
+    });
+}
+
 /// Whether the panel shows the object controls, whose options have two display sizes.
 pub(crate) fn has_object_options(app: &VectorcraftApp) -> bool {
     app.session.active().is_some() && tool_artboard(app).is_none() && selected_guides(app).is_none()
@@ -1223,6 +1240,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
         square_box_button(app, ui);
     });
+    transform_each_check(app, ui);
     // Live shape properties (a path with live corners is no shape), ruled off from the fields as the options are.
     if let Some(n) = first_selected(app)
         && let NodeKind::Path { live: Some(live), .. } = &n.kind
