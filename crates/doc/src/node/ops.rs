@@ -2084,10 +2084,9 @@ impl Node {
     /// none, but an instance in a compound shape does, and so does an image in a clipping path. Underlines and
     /// strikethroughs give none in a clipping path, in vertical type and in type on a path. An envelope, a Repeat and an
     /// Intertwine group give the shapes of the visible art in them, and a blend with steps those of hidden art and guides
-    /// too, except for the hidden members and guides of a compound shape. Images, symbol instances and clip groups count
-    /// in these live objects as they do outside them. Outside a clipping path, the painted frame or path of type in such
-    /// a live object is a shape as well. A clipped Repeater with art to copy gives its boundary, and an Intertwine group
-    /// its raised areas.
+    /// too. Images, symbol instances and clip groups count in these live objects as they do outside them. Outside a
+    /// clipping path, the painted frame or path of type in such a live object is a shape as well. A clipped Repeater with
+    /// art to copy gives its boundary, and an Intertwine group its raised areas.
     pub fn has_member_shapes(&self) -> bool {
         /// Whether type `n` in a live object gives a shape by what it draws: its characters, underlines and
         /// strikethroughs, or its painted frame or path. Crop Marks alone do not paint the frame.
@@ -2115,11 +2114,13 @@ impl Node {
             steps: bool,
         }
         /// Whether `n` has a box that a Repeater can copy, also when it is hidden or a guide. Type has one even when it
-        /// holds only spaces, and a clip group has that of its clipping path.
+        /// holds only spaces, and a clip group has that of the objects that its clipping path clips by.
         fn has_box(n: &Node) -> bool {
             match &n.kind {
                 NodeKind::Path { path, .. } => !path.is_empty(),
-                NodeKind::Group { .. } | NodeKind::Layer { .. } if n.clips() => clipping_path_gives(n, false),
+                NodeKind::Group { .. } | NodeKind::Layer { .. } if n.clips() => {
+                    n.clipping_path().is_some_and(|clip| clip.clip_objects().into_iter().any(|c| has_box(c)))
+                }
                 NodeKind::Group { .. }
                 | NodeKind::Layer { .. }
                 | NodeKind::Compound { .. }
@@ -2128,10 +2129,6 @@ impl Node {
                 | NodeKind::Repeat(_) => n.children().into_iter().flatten().any(|c| has_box(c)),
                 _ => true,
             }
-        }
-        /// Whether the clipping path of `n`, shown or hidden, gives a shape.
-        fn clipping_path_gives(n: &Node, steps: bool) -> bool {
-            n.clipping_path().is_some_and(|clip| gives(clip, Place { role: Role::ClippingPath, live: false, steps }))
         }
         /// Whether `n` gives a shape at the place `at`. Its own visibility does not count.
         fn gives(n: &Node, at: Place) -> bool {
@@ -2159,18 +2156,15 @@ impl Node {
         /// Whether the members of group or layer `n` at the place `at` give a shape.
         fn members(n: &Node, at: Place) -> bool {
             if n.clips() {
-                return clipping_path_gives(n, at.steps);
+                return n.clipping_path().is_some_and(|clip| gives(clip, Place { role: Role::ClippingPath, ..at }));
             }
-            let compound = n.is_compound_shape();
-            let at = if compound && at.role == Role::Member { Place { role: Role::CompoundMember, ..at } } else { at };
+            let at = if n.is_compound_shape() && at.role == Role::Member { Place { role: Role::CompoundMember, ..at } } else { at };
             if !at.steps {
                 return n.clip_members().any(|c| gives(c, at));
             }
-            // The steps of a compound shape leave out its hidden members and guides, and no step draws the art that a
-            // group keeps to be made again.
-            let drawn = |c: &Node| !compound || (c.visible && !c.is_guide());
+            // No step draws the art that a group keeps to be made again.
             let kept = usize::from(crate::blend::keeps_source(n));
-            n.children().into_iter().flatten().skip(kept).any(|c| drawn(c) && gives(c, at))
+            n.children().into_iter().flatten().skip(kept).any(|c| gives(c, at))
         }
         members(self, Place { role: Role::Member, live: false, steps: false })
     }

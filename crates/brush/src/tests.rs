@@ -5260,7 +5260,9 @@ fn a_group_s_own_white_knocks_out_for_the_whole_brush() {
         assert_eq!(art_knocks_out(&clipped, &discards), knocks_out, "clipped by {what}, preview");
     }
     let instance_shape = || compound_shape(group(vec![instance()]));
+    // The steps between these two draw what they make from the hidden path.
     let hidden_shape = || compound_shape(group(vec![hidden(bare())]));
+    let empty_shape = || compound_shape(group(vec![empty()]));
     // A Shaper group draws the members after its original shapes, here one without points.
     let shaped = || {
         let mut n = group(vec![group(vec![bare()]), empty()]);
@@ -5319,13 +5321,14 @@ fn a_group_s_own_white_knocks_out_for_the_whole_brush() {
         ("a blend of an image to a path", blend(image(), bare()), true),
         ("a compound shape of a blend of instances", compound_shape(group(vec![blend(instance(), instance())])), true),
         ("a blend of compound shapes of instances", blend(instance_shape(), instance_shape()), true),
-        ("a blend of compound shapes of hidden paths", blend(hidden_shape(), hidden_shape()), false),
+        ("a blend of a compound shape of a hidden path to one of a path without points", blend(hidden_shape(), empty_shape()), true),
         ("a blend of groups of hidden paths", blend(group(vec![hidden(bare())]), group(vec![hidden(bare())])), true),
         ("a blend of Shaper groups that draw no shape", blend(shaped(), shaped()), false),
         ("a blend of repeats of images", blend(grid(image()), grid(image())), false),
         ("a blend of clip groups without a clipping shape", blend(clip_group(empty(), bare()), clip_group(empty(), bare())), false),
         ("a blend of clip groups of a path", blend(clip_group(bare(), image()), clip_group(bare(), image())), true),
         ("a clipped Repeater of a clip group without a clipping shape", repeater(clip_group(empty(), bare()), true), false),
+        ("a clipped Repeater of art clipped by spaces in a frame", repeater(clip_group(framed_spaces(), bare()), true), true),
         ("a clipped Repeater of a clip group of a path", repeater(clip_group(bare(), image()), true), true),
         ("an Intertwine group of a path without points", intertwined(empty()), false),
         ("an Intertwine group of a path", intertwined(bare()), true),
