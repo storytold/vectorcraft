@@ -358,6 +358,8 @@ pub struct VectorcraftApp {
     pub(crate) scan_retry: app::fonts::ScanRetry,
     /// The font menu whose live preview the canvas shows, while one does.
     pub(crate) font_preview_owner: Option<font_menu::FontPreviewOwner>,
+    /// The fonts that live edits set, for Type › Recent Fonts.
+    pub(crate) live_fonts: app::fonts::LiveFonts,
     /// Saves and exports running in the background (Preferences → File Handling).
     pub background: background::Background,
     /// Documents being read off the UI thread ([`opening`]).

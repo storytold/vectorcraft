@@ -112,8 +112,9 @@ pub(crate) fn picker_settings(app: &VectorcraftApp) -> FontPickerSettings {
 }
 
 /// Writes back what the picker changed in `after` against `before`: the stars, and a Font Preview Size
-/// its row of buttons chose (written like Preferences does). Recents are not written: the font command a
-/// pick runs notes them, and Composite Fonts notes its picks when its OK is accepted.
+/// its row of buttons chose (written like Preferences does). Recents are not written: the app notes the fonts
+/// that text takes ([`VectorcraftApp::note_recent_font`]), and Composite Fonts notes its picks when its OK is
+/// accepted.
 pub(crate) fn store_picker_settings(app: &mut VectorcraftApp, before: &FontPickerSettings, after: FontPickerSettings) {
     if after.favorites != before.favorites {
         app.ui.favorite_fonts = after.favorites;
@@ -288,6 +289,12 @@ fn sample_texts(selected: Option<&str>) -> Vec<SampleText<'_>> {
         .collect()
 }
 
+/// Whether the list of the font family field shown at `field` was open on the last pass. While it is closed, the arrow
+/// keys and the wheel step the field through the families ([`VectorcraftApp::font_step`]).
+pub(crate) fn list_open(ctx: &egui::Context, field: Rect) -> bool {
+    craft::ui::runtime::overlay::open_popups(ctx).iter().any(|(_, opened_from, _)| opened_from.intersects(field))
+}
+
 /// The font family picker and the font style select of the Control bar and the Contextual Task Bar, applying what they
 /// pick to the selected or edited type, or to new type. They show a mixed value where the frames of an empty story
 /// selected whole differ ([`crate::panels::character::shown_font`]).
@@ -301,10 +308,15 @@ pub(crate) fn font_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     apply_preview(app, out.edit.response.id, out.preview, out.preview_style.as_deref());
     let style = out.picked_style;
+    let field = out.edit.response.rect;
     let mut applied = false;
     for event in out.edit.events {
         applied = true;
-        apply_family(app, event, style.clone());
+        if list_open(ui.ctx(), field) {
+            apply_family(app, event, style.clone());
+        } else {
+            app.font_step(|app| apply_family(app, event, style.clone()));
+        }
     }
     // A style row of the family the field shows sets no new family value.
     if !applied && let (Some(family), Some(style)) = (out.picked, style) {

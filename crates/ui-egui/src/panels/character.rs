@@ -2129,11 +2129,13 @@ fn apply(app: &mut VectorcraftApp, change: &CharacterChange) {
     }
 }
 
-/// Runs edits in order, pairing a family event with an immediately following style pick in one undo step.
-fn apply_character_events(app: &mut VectorcraftApp, edits: Vec<EditEvent<CharacterChange>>) {
+/// Runs edits in order, pairing a family event with an immediately following style pick in one undo step. `family_steps`:
+/// the font list is closed, so the family events are steps through the families ([`VectorcraftApp::font_step`]).
+fn apply_character_events(app: &mut VectorcraftApp, edits: Vec<EditEvent<CharacterChange>>, family_steps: bool) {
     let mut edits = edits.into_iter().peekable();
     while let Some(event) = edits.next() {
-        let row_style = if matches!(event.value(), Some(CharacterChange::Family(_)))
+        let family = matches!(event.value(), Some(CharacterChange::Family(_)));
+        let row_style = if family
             && let Some(EditEvent::Set { after: CharacterChange::Style(style), .. } | EditEvent::Commit { after: CharacterChange::Style(style), .. }) =
                 edits.peek()
         {
@@ -2143,7 +2145,11 @@ fn apply_character_events(app: &mut VectorcraftApp, edits: Vec<EditEvent<Charact
         } else {
             None
         };
-        apply_character_event(app, event, row_style);
+        if family && family_steps {
+            app.font_step(|app| apply_character_event(app, event, row_style));
+        } else {
+            apply_character_event(app, event, row_style);
+        }
     }
 }
 
@@ -2243,7 +2249,9 @@ pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: Char
     if let Some(owner) = style_picker.filter(|_| previews) {
         font_menu::apply_style_preview(app, owner, preview_face_style.map(|style| json!({"style": style})));
     }
-    apply_character_events(app, edits);
+    let family_field = picker.filter(|_| !edits.is_empty()).and_then(|picker| ui.ctx().read_response(picker));
+    let family_steps = family_field.is_some_and(|field| !font_menu::list_open(ui.ctx(), field.rect));
+    apply_character_events(app, edits, family_steps);
 }
 
 /// Whether the panel has type to set: a text-editing caret, selected type (in groups too), or the

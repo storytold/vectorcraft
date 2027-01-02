@@ -822,7 +822,10 @@ kept with the current workspace.
 The Contextual Task Bar's handle (the grip at its left end) lets you drag the bar within its placement area.
 The area leaves a gap at the canvas edges and excludes the scroll bar strips in modes that show them.
 These limits also apply when the window shrinks. Unpinned, the bar keeps that offset as it follows the selection, until
-another document becomes active. Its More Options (…) menu has Hide Bar (`window.taskBar`); Pin Bar Position
+another document becomes active. An edit made in the bar does not move it under the pointer: it stays where it is while
+one of its own menus, lists or popovers is open, and while a drag or a run of the wheel over one of its fields lasts. It
+then follows the edited art, and another selection of objects or of artboards moves it at once. Its More Options (…)
+menu has Hide Bar (`window.taskBar`); Pin Bar Position
 (`window.taskBar.pin {pinned?}`, omitted toggles, checked while pinned), which holds the bar where it is across
 selection changes (the handle still moves it) and, turned off, lets it follow the selection again from there; Reset
 Bar Position (`window.taskBar.reset`), which unpins it and puts it back under the selection; and Show Properties

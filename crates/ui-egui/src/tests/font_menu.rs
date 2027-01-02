@@ -1,6 +1,6 @@
 //! The font picker's glue: previews, picks, recents and the saved preferences.
 
-use craft::behavior::{EditEvent, GestureId, Mixed, Preview};
+use craft::behavior::{CancelReason, EditEvent, GestureId, Mixed, Preview};
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::Session;
@@ -8,8 +8,9 @@ use vectorcraft_text::FontDb;
 
 use crate::VectorcraftApp;
 use crate::font_menu::{
-    PickerHold, apply_family, apply_preview, end_previews, family_picker, family_sets, hold, picker_settings, sample_text, selected_text,
+    PickerHold, apply_family, apply_font, apply_preview, end_previews, family_picker, family_sets, hold, picker_settings, sample_text, selected_text,
 };
+use crate::panels::Live;
 
 include!("../tests/support/tests/font_menu.rs");
 
@@ -33,7 +34,11 @@ fn recent_fonts_follow_committed_choices_and_the_count_preference() {
     assert!(app.recent_fonts().is_empty());
     apply_preview(&mut app, owner(), Preview::Ended, None);
     assert!(app.recent_fonts().is_empty());
+    apply_font(&mut app, "Inter", Some("Medium"), Live::Released);
+    assert_eq!(first_style(&app, id.as_u64().unwrap()).font_style, "Medium");
+    assert!(app.recent_fonts().is_empty(), "the text is in that family already");
     apply_family(&mut app, set("Inter", "Source Serif 4"), None);
+    assert_eq!(app.recent_fonts(), ["Source Serif 4"], "a pick in a font field");
     app.run("text.setStyle", json!({"font": "Inter"})).unwrap();
     app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 6, "font": "Source Serif 4"})).unwrap();
     assert_eq!(app.recent_fonts(), ["Source Serif 4", "Inter"]);
@@ -448,6 +453,326 @@ fn the_wheel_over_the_family_field_steps_the_selected_type_through_the_families(
     assert_eq!(font_of(&app, id), "Inter");
 }
 
+/// The family a wheel run leaves the type in is a recent font, whatever ends the run. A family the run passed is none,
+/// and a canceled run adds none.
+#[test]
+fn a_wheel_run_the_document_keeps_adds_its_family_to_the_recent_fonts() {
+    type End = fn(&mut VectorcraftApp, GestureId);
+    fn release(app: &mut VectorcraftApp, run: GestureId) {
+        apply_family(app, EditEvent::commit(run, Mixed::Same("Inter".into()), "Source Serif 4".into()), None);
+    }
+    let ends: [(&str, End, &[&str]); _] = [
+        ("its release", release, &["Source Serif 4"]),
+        (
+            "a press on the canvas",
+            |app, run| {
+                crate::edits::commit_panel_preview(app, None).unwrap();
+                app.sync_views();
+                app.canvas.committed_preview = true;
+                release(app, run);
+            },
+            &["Source Serif 4"],
+        ),
+        ("an edit in another field", crate::edits::settle_open_preview, &["Source Serif 4"]),
+        ("another document", |app, _| _ = app.run("file.new", json!({})).unwrap(), &["Source Serif 4"]),
+        ("Escape", |app, run| apply_family(app, EditEvent::cancel(run, CancelReason::Escape, None), None), &[]),
+        (
+            "a last value that fails",
+            |app, _| {
+                let failed = crate::panels::try_live_run(app, "Font", "text.setStyle", json!({"font": 5}), Live::Dragging);
+                assert!(failed.is_err(), "the family is a text");
+                crate::edits::commit_panel_preview(app, None).unwrap();
+                app.sync_views();
+            },
+            &[],
+        ),
+        (
+            "another preview in its place",
+            |app, _| {
+                app.session.preview("text.setStyle", &json!({"size": 30})).unwrap();
+                crate::edits::commit_panel_preview(app, None).unwrap();
+                app.sync_views();
+            },
+            &[],
+        ),
+    ];
+    for (end, finish, recent) in ends {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        selected_inter(&mut app);
+        let run = GestureId::new(1);
+        apply_family(&mut app, EditEvent::begin(run, Mixed::Same("Inter".into()), "Font Family".into(), None), None);
+        for family in ["Source Sans 3", "Source Serif 4"] {
+            apply_family(&mut app, EditEvent::update(run, family.into()), None);
+            assert!(app.recent_fonts().is_empty(), "{end}: the run can still be canceled at {family}");
+        }
+        finish(&mut app, run);
+        assert_eq!(app.recent_fonts(), recent, "{end}");
+    }
+}
+
+/// Applies an arrow or wheel step from the closed family field.
+fn step_family(app: &mut VectorcraftApp, event: EditEvent<String>) {
+    app.font_step(|app| apply_family(app, event, None));
+}
+
+/// A wheel run previews a family on the selected type while a command sets another one for new type. Both are recent fonts
+/// once the run is kept, also when a change of document keeps it.
+#[test]
+fn a_wheel_commit_preserves_a_font_recorded_during_the_preview() {
+    for switch_document in [false, true] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let id = selected_inter(&mut app);
+        let run = GestureId::new(1);
+        step_family(&mut app, EditEvent::begin(run, Mixed::Same("Inter".into()), "Font Family".into(), None));
+        step_family(&mut app, EditEvent::update(run, "Source Serif 4".into()));
+        assert!(crate::font_menu::wheel_previews(&app));
+
+        app.run("text.newTypeStyle", json!({"font": "JetBrains Mono"})).unwrap();
+        assert!(app.session.in_interaction());
+        assert_eq!(app.recent_fonts(), ["JetBrains Mono"]);
+        if switch_document {
+            app.run("file.new", json!({})).unwrap();
+        } else {
+            crate::edits::commit_panel_preview(&mut app, None).unwrap();
+            app.sync_views();
+        }
+        assert_eq!(app.recent_fonts(), ["Source Serif 4", "JetBrains Mono"], "switch document: {switch_document}");
+        if switch_document {
+            app.run("document.activate", json!({"index": 0})).unwrap();
+        }
+        assert_eq!(font_of(&app, id), "Source Serif 4");
+    }
+}
+
+/// A command that overwrites a wheel preview's family for new type leaves only the command's family in Recent Fonts.
+#[test]
+fn a_wheel_commit_leaves_out_the_previewed_family_overwritten_for_new_type() {
+    use crate::panels::character::char_style;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({})).unwrap();
+    let run = GestureId::new(1);
+    let start = Mixed::Same(char_style(&app).unwrap().font_family);
+    step_family(&mut app, EditEvent::begin(run, start, "Font Family".into(), None));
+    step_family(&mut app, EditEvent::update(run, "Source Serif 4".into()));
+    assert!(crate::font_menu::wheel_previews(&app));
+    assert_eq!(char_style(&app).unwrap().font_family, "Source Serif 4");
+    assert!(app.recent_fonts().is_empty());
+
+    app.run("text.newTypeStyle", json!({"font": "JetBrains Mono"})).unwrap();
+    assert!(app.session.in_interaction());
+    crate::edits::commit_panel_preview(&mut app, None).unwrap();
+    app.sync_views();
+    assert_eq!(char_style(&app).unwrap().font_family, "JetBrains Mono");
+    assert_eq!(app.recent_fonts(), ["JetBrains Mono"]);
+}
+
+/// A batch that shows another document and comes back, or that edits the selected type, keeps an open wheel run. The next
+/// step begins another run.
+#[test]
+fn a_batch_switching_documents_or_editing_type_ends_an_open_wheel_run() {
+    for commands in [
+        json!([
+            {"command": "document.activate", "params": {"index": 1}},
+            {"command": "document.activate", "params": {"index": 0}}
+        ]),
+        json!([{"command": "text.setStyle", "params": {"size": 36}}]),
+    ] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let id = selected_inter(&mut app);
+        app.run("file.new", json!({})).unwrap();
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        let run = GestureId::new(1);
+        step_family(&mut app, EditEvent::begin(run, Mixed::Same("Inter".into()), "Font Family".into(), None));
+        step_family(&mut app, EditEvent::update(run, "JetBrains Mono".into()));
+        assert!(crate::font_menu::wheel_previews(&app));
+
+        app.run("command.batch", json!({"commands": commands})).unwrap();
+        assert!(!app.session.in_interaction());
+        assert_eq!(font_of(&app, id), "JetBrains Mono");
+        if let Some(size) = commands[0]["params"]["size"].as_f64() {
+            assert_eq!(first_style(&app, id).size, size);
+        }
+        assert_eq!(app.recent_fonts(), ["JetBrains Mono"]);
+
+        step_family(&mut app, set("JetBrains Mono", "Source Serif 4"));
+        assert_eq!(app.recent_fonts(), ["Source Serif 4", "JetBrains Mono"], "{commands}");
+    }
+}
+
+/// A wheel run that ends at the family it began with leaves the recent fonts as they were, and the steps after it go on
+/// with the run of the step before it.
+#[test]
+fn a_wheel_run_back_to_its_starting_family_preserves_the_previous_step() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let id = selected_inter(&mut app);
+    step_family(&mut app, set("Inter", "JetBrains Mono"));
+    assert_eq!(app.recent_fonts(), ["JetBrains Mono"]);
+
+    let run = GestureId::new(1);
+    let start = Mixed::Same("JetBrains Mono".into());
+    step_family(&mut app, EditEvent::begin(run, start.clone(), "Font Family".into(), None));
+    step_family(&mut app, EditEvent::update(run, "Source Serif 4".into()));
+    assert_eq!(font_of(&app, id), "Source Serif 4");
+    step_family(&mut app, EditEvent::update(run, "JetBrains Mono".into()));
+    assert_eq!(font_of(&app, id), "JetBrains Mono");
+    assert!(app.session.in_interaction());
+    step_family(&mut app, EditEvent::commit(run, start, "JetBrains Mono".into()));
+    assert!(!app.session.in_interaction());
+    assert_eq!(app.recent_fonts(), ["JetBrains Mono"]);
+
+    step_family(&mut app, set("JetBrains Mono", "Source Sans 3"));
+    assert_eq!(font_of(&app, id), "Source Sans 3");
+    assert_eq!(app.recent_fonts(), ["Source Sans 3"]);
+}
+
+/// The Character panel's controls, as wide as a docked panel.
+fn character_controls(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    ui.set_width(super::panel_harness::ROOM.x);
+    crate::panels::character::controls(app, ui, craft::text::ui::character::CharacterRows::PROPERTIES);
+}
+
+/// The arrow keys and the wheel step a closed family field through the families, and each step sets the type. Steps with
+/// no other edit between them add one recent font, the family they end at. A family picked from the open list is an entry
+/// of its own.
+#[test]
+fn a_run_of_steps_through_the_families_adds_one_recent_font() {
+    use egui::{Event, Key, Modifiers};
+
+    use super::panel_harness::Panel;
+
+    type Draw = fn(&mut VectorcraftApp, &mut egui::Ui);
+    let fields: [(&str, Draw); _] = [("Font Family", crate::font_menu::font_fields), ("Font family", character_controls)];
+    for (field, draw) in fields {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let id = selected_inter(&mut app);
+        // The Document filter gives the steps a fixed order: Inter, JetBrains Mono, Source Sans 3, Source Serif 4.
+        for font in ["JetBrains Mono", "Source Sans 3", "Source Serif 4"] {
+            app.run("text.create", json!({"x": 20, "y": 100, "text": "Ab", "font": font, "size": 12})).unwrap();
+        }
+        app.ui.font_filters.sets = vec!["document".into()];
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        let mut panel = Panel::new(app, draw);
+        let state = |panel: &Panel| {
+            let app = panel.app();
+            (font_of(&app, id), app.recent_fonts().to_vec())
+        };
+        let listed = |family: &str, recent: &[&str]| (family.to_owned(), recent.iter().map(|&font| font.to_owned()).collect::<Vec<_>>());
+        let arrow_down = |panel: &mut Panel| {
+            panel.key(Key::ArrowDown, Modifiers::NONE);
+            panel.frame();
+            panel.frame();
+        };
+
+        panel.focus(field);
+        arrow_down(&mut panel);
+        assert_eq!(state(&panel), listed("JetBrains Mono", &["JetBrains Mono"]), "{field}: the first step");
+        let at = panel.rect(field).center();
+        panel.frame_with(vec![Event::PointerMoved(at)]);
+        panel.frame_with(vec![craft::ui::testing::pointer::wheel_lines(-1.0)]);
+        panel.end_wheel();
+        assert_eq!(state(&panel), listed("Source Sans 3", &["Source Sans 3"]), "{field}: a step by the wheel goes on with the run");
+
+        panel.app().run("text.setStyle", json!({"size": 30})).unwrap();
+        arrow_down(&mut panel);
+        let recent = ["Source Serif 4", "Source Sans 3"];
+        assert_eq!(state(&panel), listed("Source Serif 4", &recent), "{field}: another edit ends the run");
+
+        panel.app().ui.font_filters.sets.clear();
+        panel.type_into(field, "JetBrains Mono");
+        panel.type_into(field, "Source Sans 3");
+        let recent = ["Source Sans 3", "JetBrains Mono", "Source Serif 4"];
+        assert_eq!(state(&panel), listed("Source Sans 3", &recent), "{field}: picks from the list");
+    }
+}
+
+/// Steps set new type while no type is selected. Two steps with nothing between them are one run, which adds one recent
+/// font. Anything that comes between them ends the run, and both families are recent fonts.
+#[test]
+fn a_run_of_steps_ends_at_anything_between_two_steps() {
+    use crate::edits::{EditPath, apply_event};
+
+    type Between = fn(&mut VectorcraftApp);
+    let both: &[&str] = &["Source Serif 4", "JetBrains Mono"];
+    let cases: [(&str, Between, &[&str]); _] = [
+        ("nothing", |_| (), &["Source Serif 4"]),
+        ("another setting for new type", |app| _ = app.run("text.newTypeStyle", json!({"size": 30})).unwrap(), both),
+        (
+            "an edit that is still open in another field",
+            |app| {
+                let size = EditEvent::update(GestureId::new(9), 30.0);
+                apply_event(app, &size, &EditPath::Preview, &mut |app, size, phase| {
+                    crate::panels::live_run(app, "Font Size", "text.newTypeStyle", json!({"size": size}), phase);
+                });
+                assert!(app.session.in_interaction(), "the edit is open");
+            },
+            both,
+        ),
+        (
+            "another document and back",
+            |app| {
+                app.run("file.new", json!({})).unwrap();
+                app.run("document.activate", json!({"index": 0})).unwrap();
+            },
+            both,
+        ),
+    ];
+    for (between, happens, recent) in cases {
+        for by_wheel in [false, true] {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({})).unwrap();
+            step_family(&mut app, set("Source Sans 3", "JetBrains Mono"));
+            assert_eq!(app.recent_fonts(), ["JetBrains Mono"], "{between}: the first step");
+            happens(&mut app);
+            if by_wheel {
+                let (run, before) = (GestureId::new(1), Mixed::Same("JetBrains Mono".to_string()));
+                step_family(&mut app, EditEvent::begin(run, before.clone(), "Font Family".into(), None));
+                for family in ["Inter", "Source Serif 4"] {
+                    step_family(&mut app, EditEvent::update(run, family.into()));
+                }
+                step_family(&mut app, EditEvent::commit(run, before, "Source Serif 4".into()));
+            } else {
+                step_family(&mut app, set("JetBrains Mono", "Source Serif 4"));
+            }
+            assert_eq!(app.recent_fonts(), recent, "{between}, by the wheel: {by_wheel}");
+        }
+    }
+
+    // A change of document keeps an open run of the wheel, and the first step in the new document begins another run.
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({})).unwrap();
+    let run = GestureId::new(1);
+    step_family(&mut app, EditEvent::begin(run, Mixed::Same("Source Sans 3".into()), "Font Family".into(), None));
+    step_family(&mut app, EditEvent::update(run, "JetBrains Mono".into()));
+    app.run("file.new", json!({})).unwrap();
+    assert_eq!(app.recent_fonts(), ["JetBrains Mono"], "the run the first document keeps");
+    step_family(&mut app, set("Source Sans 3", "Source Serif 4"));
+    assert_eq!(app.recent_fonts(), both, "a step in the new document");
+}
+
+/// Moving the caret away and restoring the same Type selection ends a run of font steps.
+#[test]
+fn restoring_the_same_type_range_starts_a_new_font_run() {
+    use crate::panels::character::text_editing_for_preview;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let id = selected_inter(&mut app);
+    app.session.select_tool("type", Default::default()).unwrap();
+    let select = |app: &mut VectorcraftApp, anchor: usize, caret: usize| {
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": anchor, "caret": caret}));
+        app.sync_views();
+        assert_eq!(text_editing_for_preview(app), Some((vectorcraft_doc::NodeId(id), anchor, caret)));
+    };
+
+    select(&mut app, 0, 2);
+    step_family(&mut app, set("Inter", "JetBrains Mono"));
+    assert_eq!(app.recent_fonts(), ["JetBrains Mono"]);
+    select(&mut app, 4, 4);
+    select(&mut app, 0, 2);
+    step_family(&mut app, set("JetBrains Mono", "Source Serif 4"));
+    assert_eq!(app.recent_fonts(), ["Source Serif 4", "JetBrains Mono"]);
+}
+
 /// #5253: a family stepped to keeps the type's style when it has that style, else takes the closest it has.
 #[test]
 fn a_family_stepped_to_keeps_the_style_it_has() {
@@ -630,6 +955,45 @@ fn story_families(app: &VectorcraftApp, frames: &[u64]) -> Vec<String> {
 /// The indexes of `families` that are not `family`.
 fn not_in(families: &[String], family: &str) -> Vec<usize> {
     families.iter().enumerate().filter(|(_, f)| *f != family).map(|(i, _)| i).collect()
+}
+
+/// Select All in a frame of threaded type whose text is all selected already selects the other frames too. A step before it
+/// and one after it are two runs, though the Type tool's range in the frame is the same.
+#[test]
+fn selecting_the_whole_story_ends_a_font_run_on_one_frame() {
+    use crate::panels::character::text_editing_for_preview;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+    let area = json!({
+        "x": 20, "y": 20, "text": "One line\n".repeat(20), "font": "Source Sans 3", "size": 12,
+        "attrs": {"leading": 20}, "area": {"width": 150, "height": 40}
+    });
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "at": [300, 200]})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    let len = frame_text(&app, a).len();
+    assert!(len > 0 && !frame_text(&app, b).is_empty());
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 0, "caret": len}));
+
+    step_family(&mut app, set("Source Sans 3", "JetBrains Mono"));
+    assert_eq!(app.recent_fonts(), ["JetBrains Mono"]);
+    assert_eq!(font_of(&app, b), "Source Sans 3");
+    let range = text_editing_for_preview(&app);
+    assert_eq!(range, Some((vectorcraft_doc::NodeId(a), 0, len)));
+    let place = |app: &VectorcraftApp| {
+        let state = app.session.active().unwrap();
+        (state.selections, state.history.step())
+    };
+    let before = place(&app);
+    app.run("select.all", json!({})).unwrap();
+    assert_eq!(text_editing_for_preview(&app), range);
+    assert_eq!(place(&app), before);
+
+    step_family(&mut app, set("JetBrains Mono", "Source Serif 4"));
+    assert_eq!(font_of(&app, b), "Source Serif 4");
+    assert_eq!(app.recent_fonts(), ["Source Serif 4", "JetBrains Mono"]);
 }
 
 /// A preview of a family over a Type tool range that reaches the end of a frame that threads on edits the whole

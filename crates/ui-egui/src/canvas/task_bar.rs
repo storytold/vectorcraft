@@ -1,4 +1,4 @@
-use craft::behavior::CanvasView;
+use craft::behavior::{CanvasView, GestureId};
 use craft::i18n::WordSet as _;
 use craft::ui::bars::BarEdge;
 use craft::ui::canvas::CanvasSpace;
@@ -7,6 +7,7 @@ use craft::ui::contract::{Bind, Gap};
 use craft::ui::menu::PanelRow;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::{Label, WordRows, WordsOverride, with_env};
+use craft::ui::runtime::overlay;
 use craft_geom::{Point, Rect};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_doc::text::TextKind;
@@ -460,7 +461,66 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
     Some(Offer { actions: items, listed, chips, fonts, fidelity, transform, dimension, anchor: vec![], shape })
 }
 
-/// What the bar offers and where it hangs, for this canvas view; `None` where it shows no bar.
+/// Where the bar hung on the last pass, and what can hold it there.
+pub(crate) struct Hung {
+    /// The document the bar showed for ([`vectorcraft_engine::DocState::uid`]).
+    uid: u64,
+    /// The document's count of selection changes ([`vectorcraft_engine::DocState::selections`]) when the bar took its
+    /// place.
+    selections: u64,
+    /// The artboards the bar hung under. Empty for a bar that hung under artwork.
+    artboards: Vec<usize>,
+    /// The document points the bar hung under ([`Offer::anchor`]).
+    points: Vec<Point>,
+    /// The overlay layer the bar was drawn in.
+    layer: Option<egui::Id>,
+    /// The latest edit that a field of the bar began.
+    edit: Option<GestureId>,
+}
+
+impl Hung {
+    /// Whether the bar keeps its place although the art under it can have changed. A live font preview holds the bar of
+    /// its document. A menu, list or popover opened from the bar holds it until it closes, and an edit that a field of
+    /// the bar began holds it until the edit ends, both only under the selection and the `artboards` the bar took its
+    /// place for.
+    fn holds(&self, app: &VectorcraftApp, artboards: &[usize]) -> bool {
+        let Some(st) = app.session.active().filter(|st| st.uid == self.uid) else { return false };
+        let same_art = st.selections == self.selections && self.artboards == artboards;
+        app.font_preview_owner.is_some() || (same_art && (self.edit_runs(app) || self.popup_open(app)))
+    }
+
+    /// Whether the edit that a field of the bar began is still in progress.
+    fn edit_runs(&self, app: &VectorcraftApp) -> bool {
+        self.edit
+            .is_some_and(|id| app.edit_previews.get(&id).is_some_and(|open| crate::edits::is_open(open, app)) || app.edit_scopes.contains_key(&id))
+    }
+
+    /// Whether anything opened from the bar was open on the last pass.
+    fn popup_open(&self, app: &VectorcraftApp) -> bool {
+        let (Some(ctx), Some(layer)) = (&app.ui_ctx, self.layer) else { return false };
+        let opened = overlay::family(ctx, layer);
+        overlay::open_popups(ctx).iter().any(|(popup, ..)| opened.contains(popup))
+    }
+}
+
+/// The edits in progress in the app's fields.
+fn edits_in_progress(app: &VectorcraftApp) -> Vec<GestureId> {
+    app.edit_previews.keys().chain(app.edit_scopes.keys()).copied().collect()
+}
+
+/// Notes what can hold the bar in the place it took in this pass: the overlay `layer` it was drawn in, and the edit one
+/// of its fields began, which is not among the edits that were in progress `before` the bar showed.
+fn note_holders(app: &mut VectorcraftApp, layer: Option<egui::Id>, before: &[GestureId]) {
+    let begun = edits_in_progress(app).into_iter().find(|edit| !before.contains(edit));
+    if let Some(hung) = &mut app.canvas.task_bar_anchor {
+        hung.layer = layer.or(hung.layer);
+        hung.edit = begun.or(hung.edit);
+    }
+}
+
+/// What the bar offers and where it hangs, for this canvas view; `None` where it shows no bar. An edit from a list,
+/// popover or field of the bar changes the bounds of the selected art, and the bar stays where it is until that edit is
+/// done ([`Hung::holds`]), so the list row, popover or field stays under the pointer.
 pub(crate) fn offered(app: &mut VectorcraftApp) -> Option<Offer> {
     let view = app.canvas_view()?;
     let (mut images, mut smooth) = (app.canvas.images_with_other_art, app.canvas.smooth_paths);
@@ -470,15 +530,14 @@ pub(crate) fn offered(app: &mut VectorcraftApp) -> Option<Offer> {
     let mut offer = offer?;
     let on_artboards = app.session.tool_id() == "artboard";
     let blank = !on_artboards && blank_canvas(app);
-    let uid = app.session.active()?.uid;
-    // A live font preview restyles the selected text, so its bounds follow the hovered family and would drag the bar,
-    // and the font list open from it, along. The bar stays where it hung before the preview began.
-    let held = app.font_preview_owner.and_then(|_| app.canvas.task_bar_anchor.take()).filter(|(held_uid, _)| *held_uid == uid);
-    offer.anchor = match held {
-        Some((_, points)) => points,
-        None => anchor(app, &view, on_artboards, blank),
+    let (uid, selections, boards) = app.session.active().map(|st| (st.uid, st.selections, st.doc.artboards.len()))?;
+    let artboards = if on_artboards || blank { crate::panels::artboards::picked(app, boards) } else { vec![] };
+    let hung = match app.canvas.task_bar_anchor.take() {
+        Some(hung) if hung.holds(app, &artboards) => hung,
+        _ => Hung { uid, selections, artboards, points: anchor(app, &view, on_artboards, blank), layer: None, edit: None },
     };
-    app.canvas.task_bar_anchor = (!offer.anchor.is_empty()).then(|| (uid, offer.anchor.clone()));
+    offer.anchor.clone_from(&hung.points);
+    app.canvas.task_bar_anchor = (!offer.anchor.is_empty()).then_some(hung);
     (!offer.anchor.is_empty()).then_some(offer)
 }
 
@@ -603,8 +662,10 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, ap
     let members = members::Shown::of(app, ui.ctx(), &offer, paints);
     let mut picked: Vec<Picked> = Vec::new();
     let area = super::bar_area(app, ui, space.view.rect);
-    // The layer the bar is drawn in. A bar without room for its rows only runs its body to measure it.
-    let mut layer = None;
+    // The layer the bar is drawn in, and its overlay, which a menu opened from the bar belongs to. A bar without room
+    // for its rows only runs its body to measure it.
+    let (mut layer, mut opener) = (None, None);
+    let edits = edits_in_progress(app);
     let pressed = pressed_layer(ui.ctx());
     let shown = TaskBar::new(tl!("Contextual Task Bar"), &offer.anchor, Bind::bound(&mut local))
         .grip(TaskBarGrip::Bar)
@@ -614,10 +675,11 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, ap
         .more_rows(more_rows(&offer))
         .show(ui, area, |ui, _| {
             if !craft::ui::runtime::measure::active(ui.ctx()) {
-                layer = Some(ui.layer_id());
+                (layer, opener) = (Some(ui.layer_id()), overlay::drawing_parent(ui.ctx()));
             }
             members::show(app, ui, &offer, &members, &mut picked);
         });
+    note_holders(app, opener, &edits);
     // A bar that lost its room still runs its body while it fades out, at the size it had. The half point allows for the
     // rounding of the bar's own rect.
     let rect = shown.output.rect;
@@ -922,3 +984,39 @@ const TASK_BAR_TO_SMOOTH: &str = "taskBar.toSmooth";
 
 /// The Contextual Task Bar's Unite button for two or more selected objects.
 const TASK_BAR_UNITE: &str = "taskBar.unite";
+
+#[cfg(test)]
+mod tests {
+    use craft::behavior::EditEvent;
+    use vectorcraft_engine::Session;
+
+    use super::{GestureId, VectorcraftApp, edits_in_progress, json, note_holders, offered};
+    use crate::edits;
+
+    /// A wheel run over the bar's Font Size field that is kept before its last event no longer holds the bar.
+    #[test]
+    fn the_task_bar_moves_when_font_size_commits_before_the_wheel_ends() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let id = app.run("text.create", json!({"x": 60, "y": 80, "text": "Hello", "size": 20})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let before = offered(&mut app).expect("the bar hangs under the selected type").anchor;
+        let bounds = app.selection_bounds().unwrap();
+        let edits_before = edits_in_progress(&app);
+        let wheel = GestureId::new(1);
+        edits::apply_number_event(&mut app, &EditEvent::update(wheel, Some(32.0)), &mut |app, size, phase| {
+            crate::panels::live_run(app, "Font Size", "text.setStyle", json!({"size": size}), phase);
+        });
+        note_holders(&mut app, None, &edits_before);
+        assert!(app.session.in_interaction());
+        assert_ne!(app.selection_bounds().unwrap(), bounds);
+        assert_eq!(offered(&mut app).unwrap().anchor, before);
+
+        edits::commit_panel_preview(&mut app, None).unwrap();
+        app.sync_views();
+        assert!(!app.session.in_interaction());
+        assert!(app.edit_previews.contains_key(&wheel), "the wheel has yet to send its final event");
+        assert_ne!(offered(&mut app).unwrap().anchor, before);
+    }
+}

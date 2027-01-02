@@ -1,6 +1,7 @@
 // PLAN: assumed `GlyphCell`, `CellInfo`, `AlternatePick`, the `GlyphSource` trait, `GlyphsPanelSettings`, `VcGlyphs`, `Fit`, `Pick`,
 // `activate`, `pick_alternate`, `marked_cell`, `menu_rows`, `menu_states` and `run` reach this module through `use super::*`
 // (type-w15 imports them in `glyphs.rs`).
+use craft::font_manager::glyphs::RecentGlyph;
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_text::FontDb;
@@ -53,9 +54,24 @@ fn popup_of(app: &mut VectorcraftApp, cell: GlyphCell) -> Vec<GlyphCell> {
     source(app).alternates(&family, &style, cell)
 }
 
-/// Use the popup of `cell` to pick `glyph`.
+/// Use the popup of `cell` of the browsed face to pick `glyph`.
 fn pick(app: &mut VectorcraftApp, cell: GlyphCell, glyph: GlyphCell) {
-    pick_alternate(app, cell, glyph);
+    pick_alternate(app, cell, glyph, None);
+}
+
+/// A double-click on `cell` of the browsed face.
+fn activate(app: &mut VectorcraftApp, cell: GlyphCell) {
+    super::activate(app, cell, None);
+}
+
+/// The insertion of `ch` from a cell of the browsed face.
+fn insert(app: &mut VectorcraftApp, ch: char) -> Option<Value> {
+    super::insert(app, ch, None)
+}
+
+/// A recent `glyph` that was picked from `family` Regular.
+fn recent_of(glyph: &str, family: &str) -> RecentGlyph {
+    RecentGlyph::new(glyph, GlyphFont::new(family, "Regular"))
 }
 
 /// The text color the cells of color glyphs are drawn in.
@@ -176,6 +192,45 @@ fn the_revision_follows_the_text_color_for_color_fonts_only() {
     assert_ne!(first, other, "another text color");
     let [first, _, other] = revisions(alternates_family(true), alternates_font(true));
     assert_eq!(first, other, "a font without color glyphs");
+
+    // The recent glyphs are drawn in their own fonts, whatever font the panel shows.
+    let mut app = browsing(alternates_family(true), alternates_font(true));
+    app.ui.glyphs_panel.recent = vec![recent_of("F", "Inter"), recent_of("F", colr_family(false))];
+    let first = source(&mut app).in_ink(INK).revision();
+    assert_ne!(source(&mut app).in_ink(Color32::WHITE).revision(), first, "a recent glyph of a color font");
+    app.ui.glyphs_panel.recent.reverse();
+    assert_eq!(source(&mut app).in_ink(INK).revision(), first, "another order of the recent glyphs keeps the pictures");
+    app.ui.glyphs_panel.recent = vec![recent_of("F", "Inter")];
+    let plain = source(&mut app).in_ink(INK).revision();
+    assert_eq!(source(&mut app).in_ink(Color32::WHITE).revision(), plain, "recent glyphs without colors");
+}
+
+/// The selected character's instance of a variable font draws the recent glyphs of the style it is set in. The pictures are
+/// made again when a character of another style is selected, and another order of the recent glyphs keeps them.
+#[test]
+fn the_revision_tells_which_face_draws_each_recent_font() {
+    use vectorcraft_text::test_fonts::{UNLISTED_VARIABLE_FAMILY as FAMILY, unlisted_variable_font};
+    FontDb::global().add_font(unlisted_variable_font().expect("the test font builds"));
+    let styles = ["Regular", "Unavailable Style"];
+    let (mut app, id) = editing("aa");
+    for (start, style) in styles.into_iter().enumerate() {
+        let font = json!({"id": id, "start": start, "end": start + 1, "font": FAMILY, "style": style, "fontAxes": {"wght": 650}});
+        app.run("text.setRangeStyle", font).unwrap();
+    }
+    app.ui.glyphs_font = Some(("Inter".into(), "Regular".into()));
+    app.ui.glyphs_panel.recent = styles.into_iter().map(|style| RecentGlyph::new("a", GlyphFont::new(FAMILY, style))).collect();
+    let faces = |source: &VcGlyphs| styles.map(|style| source.face_in(FAMILY, style).expect("a face").id());
+
+    select(&mut app, 0, 1);
+    let first = source(&mut app);
+    let [instance, base] = faces(&first);
+    assert_ne!(instance, base, "the selected character has an instance of its own");
+    select(&mut app, 1, 2);
+    let second = source(&mut app);
+    assert_eq!(faces(&second), [base, instance], "the instance belongs to the other style");
+    assert_ne!(second.revision(), first.revision(), "the pictures are made again");
+    app.ui.glyphs_panel.recent.reverse();
+    assert_eq!(source(&mut app).revision(), second.revision(), "another order of the recent glyphs");
 }
 
 /// The pictures of a font with color glyphs are made again when the color settings they are shown through change. The active
@@ -227,10 +282,15 @@ fn show_category(app: &mut VectorcraftApp, category: &str) {
 
 /// The glyph ids of the text `id`, in the order of its characters.
 fn glyph_ids(app: &VectorcraftApp, id: &Value) -> Vec<u32> {
+    drawn_glyphs(app, id).into_iter().map(|(_, gid)| gid).collect()
+}
+
+/// The face and glyph ids of the glyphs of text `id`, in the order of its characters.
+fn drawn_glyphs(app: &VectorcraftApp, id: &Value) -> Vec<(u32, u32)> {
     let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else { panic!("text") };
     let mut glyphs = vectorcraft_text::layout(FontDb::global(), text).glyphs;
     glyphs.sort_by_key(|g| g.byte);
-    glyphs.iter().map(|g| g.gid).collect()
+    glyphs.iter().map(|g| (g.font_id, g.gid)).collect()
 }
 
 /// The Type tool editing `text` set in the alternates test font.
@@ -264,7 +324,7 @@ fn threaded(text: &str, area: Value, frames: &[Value]) -> (VectorcraftApp, Vec<u
 
 /// What activating glyph `gid` of `face` would do to the selection ([`Fit::pick`], [`Fit::why`]).
 fn verdict(app: &mut VectorcraftApp, face: &vectorcraft_text::FontFace, gid: u32) -> Result<Pick, String> {
-    let fit = Fit::of(app, face);
+    let fit = Fit::of(app);
     fit.pick(face, gid).ok_or_else(|| fit.why(face, gid))
 }
 
@@ -1731,6 +1791,182 @@ fn a_character_goes_in_in_the_font_the_panel_shows() {
     assert_eq!(runs_of(&app, &id), [run("xyzw", &own)]);
 }
 
+/// The center of the grid's cell of the recent glyph `name`. The row above the grid shows the glyph first.
+fn grid_cell(panel: &mut crate::tests::panel_harness::Panel, name: &str) -> egui::Pos2 {
+    panel.frame();
+    let cells = panel.rects(name);
+    let [_, cell] = cells.as_slice() else { panic!("the row and the grid show the glyph: {cells:?}") };
+    cell.center()
+}
+
+/// A recent glyph is described, drawn and inserted in the font it was picked from while the panel shows the text's font: with a
+/// double-click in the row above the grid, also over the alternates of a selected character and where it has none, and with
+/// Insert Glyph in the menu of its cell in Recently Used. Each insertion is one undo step.
+#[test]
+fn a_recent_glyph_is_drawn_and_inserted_in_the_font_it_was_picked_from() {
+    use vectorcraft_text::test_fonts::alternates_family;
+    let (text, b) = ("ayz", GlyphCell::Char('B'));
+    let inter = FontDb::global().face("Inter", "Regular").expect("the bundled font");
+    let gid = inter.glyph_for('B');
+    let run = |text: &str, family: &str| (text.to_string(), format!("{family} Regular"));
+    for (category, caret) in [("Entire Font", 1), ("Alternates for Selection", 1), ("Alternates for Selection", 2), ("Recently Used", 1)] {
+        let case = format!("{category} at {caret}");
+        let (mut app, id) = basic_latin_of_the_alternates_font(text);
+        select(&mut app, caret, caret);
+        show_category(&mut app, category);
+        app.ui.glyphs_panel.recent = vec![recent_of("B", "Inter")];
+        let shown = source(&mut app);
+        assert_eq!(shown.describe("Inter", "Regular", b).gid, Some(gid), "{case}");
+        let drawn = shown.glyph("Inter", "Regular", b, 64);
+        assert_eq!(drawn, Some(outline_image(&inter, gid, 64, Color32::WHITE)), "{case}: the B of Inter");
+        assert_ne!(shown.glyph(alternates_family(true), "Regular", b, 64), drawn, "{case}: the panel's font has another B");
+        let note = shown.describe("Inter", "Regular", GlyphCell::Glyph(gid)).note.expect("a tooltip");
+        assert!(note.starts_with(&unencoded_tip(&inter, gid)), "{case}: the pop-up names a glyph of Inter: {note}");
+
+        let undo = undo_len(&app);
+        let mut panel = crate::tests::panel_harness::Panel::new(app, super::show);
+        if category == "Recently Used" {
+            let cell = grid_cell(&mut panel, "B, U+0042, Inter Regular");
+            panel.secondary_click_at(cell);
+            panel.click_menu_item("Insert Glyph");
+        } else {
+            panel.double_click("B, U+0042, Inter Regular");
+        }
+        let mut app = panel.app();
+        crate::panels::character::end_typing(&mut app);
+        let runs: Vec<_> = runs_of(&app, &id).into_iter().map(|(text, font, _)| (text, font)).collect();
+        let (before, after) = text.split_at(caret);
+        let own = alternates_family(true);
+        assert_eq!(runs, [run(before, own), run("B", "Inter"), run(after, own)], "{case}: {}", app.ui.status);
+        assert_eq!(undo_len(&app), undo + 1, "{case}: one undo step");
+    }
+}
+
+/// In Alternates for Selection a recent glyph is drawn in the face it is inserted in, also where the listing's face has the same
+/// family and style. Text in a style its font lacks is listed at its own axes under the closest style, and the recent glyphs of
+/// that style have its default instance. Text that names the font by its PostScript name has one instance for both. A recent glyph
+/// that was saved without a font has the one the panel shows, and keeps it once it is used.
+#[test]
+fn a_recent_glyph_over_a_listing_of_its_font_is_drawn_in_the_face_it_is_inserted_in() {
+    use vectorcraft_text::test_fonts::{VARIABLE_FAMILY as FAMILY, variable_font};
+    let db = FontDb::global();
+    db.add_font(variable_font().expect("the test font builds"));
+    let base = db.face(FAMILY, "Regular").expect("the test face");
+    let (l, n) = (base.glyph_for('l'), base.glyph_for('n'));
+    let picture = |face: &FontFace| outline_image(face, n, 64, Color32::WHITE);
+    for (family, style, same_instance) in [(FAMILY, "Unavailable Style", false), ("VaritestSans-Regular", "Regular", true)] {
+        for recent in [recent_of("n", FAMILY), RecentGlyph::from("n")] {
+            let case = format!("{family} {style}, {recent:?}");
+            let (mut app, id) = editing("l");
+            app.run("text.setRangeStyle", json!({"id": id, "font": family, "style": style, "fontAxes": {"wght": 700}})).unwrap();
+            select(&mut app, 1, 1);
+            show_category(&mut app, "Alternates for Selection");
+            app.ui.glyphs_panel.recent = vec![recent];
+            let instance = db.style_face(selected_target(&app).expect("the character").style).expect("the variable instance");
+            assert_ne!(picture(&instance), picture(&base), "{case}: the axes widen the n");
+            let used = if same_instance { &instance } else { &base };
+
+            let shown = source(&mut app);
+            assert_eq!(shown.font(), (FAMILY, "Regular"), "{case}: the names of the listing's face");
+            assert_eq!(shown.glyph(FAMILY, "Regular", GlyphCell::Glyph(n), 64), Some(picture(&instance)), "{case}: a cell of the listing");
+            assert_eq!(shown.glyph(FAMILY, "Regular", GlyphCell::Char('n'), 64), Some(picture(used)), "{case}: the recent glyph");
+
+            let mut panel = crate::tests::panel_harness::Panel::new(app, super::show);
+            panel.double_click("n, U+006E");
+            let mut app = panel.app();
+            crate::panels::character::end_typing(&mut app);
+            assert_eq!(drawn_glyphs(&app, &id), [(instance.id(), l), (used.id(), n)], "{case}: {}", app.ui.status);
+            assert_eq!(app.ui.glyphs_panel.recent, [recent_of("n", FAMILY)], "{case}: the font it was used in");
+        }
+    }
+}
+
+/// A recent glyph of a font that is not installed goes in under that font's name with the usual warning, also where the font
+/// that stands in for it has no glyph for the character: with a double-click and with Insert Glyph in the menu of its cell.
+#[test]
+fn a_recent_glyph_of_a_font_that_is_not_installed_is_inserted_with_a_warning() {
+    let family = "Unavailable Glyph Family";
+    let fallback = FontDb::global().face(family, "Regular").expect("a font stands in");
+    assert!(gid_of(&fallback, 'B').is_some() && gid_of(&fallback, '\u{E01}').is_none(), "it has a B and no Thai letter");
+    for (ch, by_menu) in [('B', false), ('\u{E01}', false), ('\u{E01}', true)] {
+        let case = format!("{ch}, with the menu: {by_menu}");
+        let (mut app, id) = editing("x");
+        let check = |app: &mut VectorcraftApp| {
+            assert!(app.ui.status.contains(family), "{case}: {}", app.ui.status);
+            crate::panels::character::end_typing(app);
+            let inserted = runs_of(app, &id).pop().map(|(text, font, _)| (text, font));
+            assert_eq!(inserted, Some((ch.to_string(), format!("{family} Regular"))), "{case}");
+        };
+        select(&mut app, 1, 1);
+        if by_menu {
+            show_category(&mut app, "Recently Used");
+            app.ui.glyphs_panel.recent = vec![recent_of(&ch.to_string(), family)];
+            let mut panel = crate::tests::panel_harness::Panel::new(app, super::show);
+            let cell = grid_cell(&mut panel, &format!("{ch}, U+0E01, {family} Regular"));
+            panel.secondary_click_at(cell);
+            panel.click_menu_item("Insert Glyph");
+            check(&mut panel.app());
+        } else {
+            super::activate(&mut app, GlyphCell::Char(ch), Some(&GlyphFont::new(family, "Regular")));
+            check(&mut app);
+        }
+    }
+}
+
+/// The pop-up of a recent glyph lists the alternates of the font it was picked from, and a pick draws the selected character of
+/// that font with one, while the panel shows another font.
+#[test]
+fn the_pop_up_of_a_recent_glyph_offers_the_alternates_of_its_font() {
+    use vectorcraft_text::test_fonts::{alternates_family, unencoded_glyphs};
+    let [_, u2, ..] = unencoded_glyphs().expect("unencoded glyphs");
+    let (mut app, id) = basic_latin_of_the_alternates_font("xay");
+    let family = alternates_family(true);
+    select(&mut app, 1, 2);
+    app.ui.glyphs_font = Some(("Inter".into(), "Regular".into()));
+    show_category(&mut app, "Recently Used");
+    app.ui.glyphs_panel.recent = vec![recent_of("a", family)];
+    let name = source(&mut app).describe(family, "Regular", GlyphCell::Glyph(u2)).name.expect("the glyph has a name");
+    let (plain, undo) = (glyph_ids(&app, &id), undo_len(&app));
+    let mut panel = crate::tests::panel_harness::Panel::new(app, super::show);
+    let cell = grid_cell(&mut panel, &format!("a, U+0061, {family} Regular"));
+    panel.frame_with(vec![egui::Event::PointerMoved(cell)]);
+    panel.frame();
+    panel.click("Show Alternates");
+    panel.click(&format!("{name}, glyph {u2}"));
+    let app = panel.app();
+    assert_eq!(glyph_ids(&app, &id), [plain[0], u2, plain[2]], "status: {}", app.ui.status);
+    assert_eq!(undo_len(&app), undo + 1, "one undo step");
+}
+
+/// A pick in the pop-up of a cell of Alternates for Selection is drawn in the face of the listing, also where the text asks for a
+/// style its font lacks and the panel names the closest one: on the selected character, and in the text's own font at a caret
+/// after a character that is drawn with the glyph already. Each pick is one undo step.
+#[test]
+fn a_pick_from_a_listed_alternate_is_drawn_in_the_face_of_the_listing() {
+    use vectorcraft_text::test_fonts::{VARIABLE_FAMILY as FAMILY, variable_font};
+    let db = FontDb::global();
+    db.add_font(variable_font().expect("the test font builds"));
+    let base = db.face(FAMILY, "Regular").expect("the test face");
+    let (plain, alternate) = (base.glyph_for('l'), gid_named(&base, "l.a"));
+    let (mut app, id) = editing("l");
+    app.run("text.setRangeStyle", json!({"id": id, "font": FAMILY, "style": "Unavailable Style", "fontAxes": {"wght": 700}})).unwrap();
+    select(&mut app, 0, 1);
+    show_category(&mut app, "Alternates for Selection");
+    let instance = db.style_face(selected_target(&app).expect("the selected character").style).expect("the variable instance").id();
+    assert_ne!(instance, base.id(), "the text has an instance of its own");
+    assert_eq!(source(&mut app).font(), (FAMILY, "Regular"), "the panel names the closest style");
+    // The panel reports the font it names with a pick.
+    let named = GlyphFont::new(FAMILY, "Regular");
+    let undo = undo_len(&app);
+    pick_alternate(&mut app, GlyphCell::Glyph(plain), GlyphCell::Glyph(alternate), Some(&named));
+    assert_eq!(drawn_glyphs(&app, &id), [(instance, alternate)], "{}", app.ui.status);
+    assert_eq!(undo_len(&app), undo + 1, "one undo step");
+    select(&mut app, 1, 1);
+    pick_alternate(&mut app, GlyphCell::Glyph(plain), GlyphCell::Glyph(alternate), Some(&named));
+    assert_eq!(drawn_glyphs(&app, &id), [(instance, alternate); 2], "{}", app.ui.status);
+    assert_eq!(undo_len(&app), undo + 2, "one more undo step");
+}
+
 #[test]
 fn appending_a_presentation_form_preserves_the_font_warning() {
     use vectorcraft_text::test_fonts::{ALIASED_JOINING_FAMILY, aliased_joining_font};
@@ -2009,7 +2245,7 @@ fn type_tool_glyph_insertion_reports_font_substitution() {
         assert_eq!(reply["warningDetails"], json!([reply["warning"]]));
         assert!(app.ui.status.contains("Unavailable Glyph Family 11735"), "{}", app.ui.status);
         let face = FontDb::global().face(ALIASED_JOINING_FAMILY, "Regular").unwrap();
-        insert_character(&mut app, &face, '\u{FE91}', face.glyph_for('\u{FE91}'));
+        insert_character(&mut app, &face, '\u{FE91}', None);
         assert!(app.ui.status.contains("Unavailable Glyph Family 11735"), "{}", app.ui.status);
         assert!(!app.ui.status.contains("instead of a presentation form"));
         crate::panels::character::end_typing(&mut app);
