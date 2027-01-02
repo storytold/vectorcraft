@@ -814,8 +814,9 @@ pub(crate) fn tile_depth() -> u32 {
 /// Run `f` with an off-screen renderer. Tiles inside no other share one renderer, and swatches
 /// another. A tile inside another has a renderer of its own, so that what it draws around a pattern
 /// nested past [`MAX_TILE_DEPTH`] (effect images, shadows, sampled art) is not used where that
-/// pattern can be drawn as tiles.
+/// pattern can be drawn as tiles. The art of a tile is in no group or layer around the object that it paints.
 fn with_tile_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> T {
+    let _apart = (vectorcraft_effects::TypeOnOnePath::separate(), vectorcraft_effects::JoinedCopies::separate());
     // The shared renderer can hold art drawn with an incomplete outline or geometry effect.
     let keep = !vectorcraft_effects::requires_complete_outlines()
         && !vectorcraft_effects::requires_whole_effects()

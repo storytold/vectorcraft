@@ -4312,6 +4312,46 @@ fn simulated_character_outlines_keep_random_transforms_in_masks_and_blends() {
     assert_eq!(drawn_turns(&doc.layers[0]), expected);
 }
 
+/// The group that takes the place of a blend has Knockout Group Off where a geometry effect reshapes the
+/// blend, as its steps draw without a knockout then, and keeps On otherwise: that of a type blend, and in
+/// outlined symbol art that of a blend that has a Transform effect with Random on in its keys.
+#[test]
+fn simulated_character_outlines_turn_the_knockout_of_a_reshaped_blend_off() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect, Knockout};
+
+    for in_symbol in [false, true] {
+        for (reshaped, want) in [(false, Knockout::On), (true, Knockout::Off)] {
+            let mut doc = Document::new(300.0, 100.0);
+            let keys = ["First key", "Second key"].map(|name| {
+                let art = if in_symbol { randomly_turned(&mut doc, name) } else { text(&mut doc, true, &[]) };
+                Arc::new(Node { opacity: 0.5, ..Node::group(doc.alloc_id(), vec![Arc::new(art)]) })
+            });
+            let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+            let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.into(), spec });
+            blend.name = Some("Blend".to_string());
+            blend.knockout = Knockout::On;
+            if reshaped {
+                blend.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveV": 8}), visible: true });
+            }
+            if in_symbol {
+                let letters = text(&mut doc, true, &[]);
+                let art = Node::group(doc.alloc_id(), vec![Arc::new(letters), Arc::new(blend)]);
+                define(&mut doc, "Artwork", art);
+                blend = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+            }
+            insert(&mut doc, blend);
+            outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+            let mut groups = vec![];
+            doc.layers[0].walk(&mut |n| {
+                if n.name.as_deref() == Some("Blend") {
+                    groups.push((matches!(n.kind, NodeKind::Group { .. }), n.knockout));
+                }
+            });
+            assert_eq!(groups, [(true, want)], "in a symbol: {in_symbol}, with a geometry effect: {reshaped}");
+        }
+    }
+}
+
 /// A blend that has a Transform effect with Random on in a key stays live in outlined symbol art when it is
 /// fully transparent, so its steps take none of the room for print artwork. It becomes a group when it
 /// draws, or when the fill of a group around it, in the symbol or around the instance, paints its shapes.

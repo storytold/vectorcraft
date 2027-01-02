@@ -1,7 +1,13 @@
 //! What the raster effects around the art of an object go by besides its pixels: the room that the art
-//! takes, and the box of what it paints.
+//! takes, and the box of what it paints. And the guides and template layers that are drawn beside the
+//! picture that raster filters make of it.
 
-use super::bounds::{cull_bounds, dotted, drawn_box, draws_in_outline, holds_outlined_layer, holds_view_items, node_bezpath, tight_bounds_each};
+use std::collections::BTreeMap;
+
+use super::bounds::{
+    cull_bounds, dotted, drawn_box, draws_in_outline, export_cull_bounds, holds_outlined_layer, holds_view_items, node_bezpath, node_holds,
+    paints_by_box, tight_bounds_each,
+};
 use super::brush_reach::{before_raster, brush_art_bounds_each};
 use super::entries::Content;
 use super::predicates::{has_object_fx, is_container, keeps_undrawn};
@@ -10,10 +16,180 @@ use crate::node_checks::may_draw;
 use crate::placed_document::{LayerMode, enter_layer};
 use crate::view_items::ViewItems;
 use craft_geom::union_opt;
+use vectorcraft_doc::color::{BlendMode, Paint};
+use vectorcraft_doc::{Appearance, AppearanceItem};
 use vectorcraft_effects::preview::clip_region_box;
 
 /// How many device pixels the raster of a chain of effects goes past what they can paint.
 pub(super) const AROUND_REACH: f64 = 2.0;
+
+/// The last part number, reserved for view items. Art that needs another part stays whole.
+const LAST_PART: usize = 31;
+
+/// The paths made into guides and the template layers that a frame shows in art with raster filters. The
+/// filters run on the art without them, as in an export, and they are drawn beside the picture. Each part is
+/// a copy of the art that holds only some of its members.
+pub(super) struct ShownItems {
+    /// The ones below all other members. The picture covers them.
+    pub(super) under: Option<Arc<Node>>,
+    /// The others, from the bottom up: a part with some of them, then one with the members that lie above
+    /// those and cover them, and so on.
+    pub(super) over: Vec<Arc<Node>>,
+}
+
+impl ShownItems {
+    /// The view items in `art` that `opts` shows, with knockout state `enclosing` around the art.
+    /// `None` when there are no visible items, taking them out would change the picture, or
+    /// the art needs more parts than [`LAST_PART`] allows. The filters then run on the whole art.
+    pub(super) fn of(symbols: &SymbolBoxes, art: &Node, opts: &crate::RenderOptions, enclosing: bool) -> Option<Self> {
+        let undrawn = ViewItems::left_out(opts);
+        let shown = ViewItems { templates: !undrawn.templates, guides: !undrawn.guides };
+        if !holds_view_items(symbols, art, shown) {
+            return None;
+        }
+        let mut parts = Parts { symbols, undrawn, shown, at: 0, art: false, over_art: vec![] }.split(art, enclosing, false)?;
+        let under = if parts.contains_key(&0) { None } else { parts.remove(&1) };
+        let first = parts.keys().copied().find(|part| part % 2 == 1);
+        let over = first.map(|first| parts.split_off(&first)).unwrap_or_default();
+        // View items in the isolated overlay lose the picture as a backdrop, and cover parts in the
+        // picture lose the view items under them.
+        if over.len() > 1 && over.values().any(|n| n.blends_through_in(symbols)) {
+            return None;
+        }
+        if under.is_none() && over.is_empty() {
+            return None;
+        }
+        Some(Self { under: under.map(Arc::new), over: over.into_values().map(Arc::new).collect() })
+    }
+}
+
+/// Takes art apart, from the bottom up, where it changes between view items and other members.
+struct Parts<'a, 'd> {
+    symbols: &'a SymbolBoxes<'d>,
+    /// The view items that the frame leaves out.
+    undrawn: ViewItems,
+    /// The view items that it shows.
+    shown: ViewItems,
+    /// The number of the part that holds the member reached last. Those of view items are odd.
+    at: usize,
+    /// Whether a member that is no view item was reached.
+    art: bool,
+    /// The boxes of the view items reached so far that lie above such a member.
+    over_art: Vec<Rect>,
+}
+
+/// Can what `n` paints itself, its members left out, show what lies under it? An image, a placed file, a pattern
+/// and a brush count, since their art is not read here.
+fn shows_below(n: &Node) -> bool {
+    let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
+    n.shows_own_transparency()
+        || n.visible
+            && (matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_))
+                || n.appearance.items.iter().any(|i| i.visible() && (matches!(i.paint(), Paint::Pattern { .. }) || brushed(i))))
+}
+
+impl Parts<'_, '_> {
+    /// The part number for the view item `c`, the next member. See [`Self::part_of`].
+    fn part_of_item(&mut self, c: &Node) -> Option<usize> {
+        let part = self.part_of(true)?;
+        if self.art {
+            self.over_art.extend(cull_bounds(self.symbols, c));
+        }
+        Some(part)
+    }
+
+    /// The part number for `c`, the next member, which is no view item. See [`Self::part_of`]. `None` also when
+    /// `c` can show a view item under it that lies above other members: the picture of the members alone
+    /// shows those there.
+    fn part_of_art(&mut self, c: &Node) -> Option<usize> {
+        let part = self.part_of(false)?;
+        self.art = true;
+        let meets = |b: Rect| self.over_art.iter().any(|o| o.x0 <= b.x1 && b.x0 <= o.x1 && o.y0 <= b.y1 && b.y0 <= o.y1);
+        let shows = || node_holds(self.symbols, "see-through art", c, shows_below) && cull_bounds(self.symbols, c).is_some_and(meets);
+        if !self.over_art.is_empty() && shows() { None } else { Some(part) }
+    }
+
+    /// The part number for the next member, a view item when `item`. `None` if it needs a new part
+    /// past [`LAST_PART`].
+    fn part_of(&mut self, item: bool) -> Option<usize> {
+        if (self.at % 2 == 1) != item {
+            if self.at == LAST_PART {
+                return None;
+            }
+            self.at += 1;
+        }
+        Some(self.at)
+    }
+
+    /// The copies of group or layer `n` that each hold its members of one part, by the number of the part.
+    /// `None` when a view item can't be taken out of `n`.
+    fn split(&mut self, n: &Node, enclosing: bool, nested: bool) -> Option<BTreeMap<usize, Node>> {
+        let plain = is_container(n)
+            && !has_object_fx(n)
+            && !effects::has_pathfinder(n)
+            && !n.is_compound_shape()
+            && n.extras().shaper.is_none()
+            && n.extras().trace.is_none();
+        if !plain {
+            return None;
+        }
+        let knockout = n.knocks_out(enclosing);
+        let (at, clip) = (n.clipping_path_index(), n.clipping_path());
+        let painted = clip.filter(|clip| clip.visible && clip.paints_as_clip());
+        let (bare, paint) = match painted {
+            Some(clip)
+                if matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+                    && clip.appearance.effects.is_empty()
+                    && !clip.strokes_as_clip() =>
+            {
+                let mut bare = Node::clone(clip);
+                bare.appearance = Appearance::default().into();
+                // The fill of the clipping path paints below what it clips.
+                (Some(Arc::new(bare)), Some(self.part_of_art(clip)?))
+            }
+            Some(_) => return None,
+            None => (None, None),
+        };
+        let mut members: BTreeMap<usize, Vec<Arc<Node>>> = BTreeMap::new();
+        if let Some(part) = paint {
+            members.entry(part).or_default();
+        }
+        for (i, c) in n.children()?.iter().enumerate() {
+            if Some(i) == at || !c.visible || c.is_ruler_guide() || self.undrawn.hold(c) {
+                continue;
+            }
+            let item = self.shown.hold(c);
+            if !item && holds_view_items(self.symbols, c, self.shown) {
+                for (part, copy) in self.split(c, knockout, true)? {
+                    members.entry(part).or_default().push(Arc::new(copy));
+                }
+            } else {
+                let part = if item { self.part_of_item(c)? } else { self.part_of_art(c)? };
+                members.entry(part).or_default().push(c.clone());
+            }
+        }
+        // The outer transparency group applies opacity, blend mode, isolation and mask to the picture
+        // and view items together.
+        let composites_together =
+            nested && (n.opacity < 1.0 || n.blend != BlendMode::Normal || n.isolate || n.extras().mask.as_deref().is_some_and(|mask| !mask.disabled));
+        if members.len() > 1 && (knockout || composites_together) {
+            return None;
+        }
+        let mut empty = n.clone();
+        *empty.children_mut()? = vec![];
+        let mut parts = BTreeMap::new();
+        for (part, mut members) in members {
+            // The mark of the clipping path, or its place as the first member, tells that it clips.
+            if let Some(clip) = bare.as_ref().filter(|_| Some(part) != paint).or(clip) {
+                members.insert(0, clip.clone());
+            }
+            let mut copy = empty.clone();
+            *copy.children_mut()? = members;
+            parts.insert(part, copy);
+        }
+        Some(parts)
+    }
+}
 
 /// `n`, a group or layer, without the members that paint nothing in it and in the groups and layers in
 /// it: those that are hidden, ruler guides, and those at 0% opacity or without paint ([`may_draw`]). In a
@@ -54,13 +230,24 @@ pub(super) fn centers_on_all(chain: &[RasterFx]) -> bool {
     chain.iter().any(|fx| matches!(fx, RasterFx::Pixel(PixelFx::RadialBlur { .. })))
 }
 
+/// Does a filter in `chain` lay a pattern about the center of the art? No chain counts that holds an effect
+/// placed by the layout box of type ([`paints_by_box`]).
+pub(super) fn lays_patterns(chain: &[RasterFx]) -> bool {
+    let plain =
+        |fx: &PixelFx| matches!(fx, PixelFx::UnsharpMask { .. } | PixelFx::SmartBlur { .. } | PixelFx::DeInterlace { .. } | PixelFx::NtscColors);
+    !paints_by_box(chain) && chain.iter().any(|fx| matches!(fx, RasterFx::Pixel(fx) if !plain(fx)))
+}
+
 /// The room that `shown`, the `art` of `a` or that art without what paints nothing in it
 /// ([`without_idle`]), takes with the raster effects of `a`. The patterns of those lie about its center.
-/// All of `art` counts when nothing in it paints. The room of a path that a Transform effect copies with
-/// its raster effects holds that of the path alone ([`lone_path_room`]), so the patterns lie on the copies
-/// as on the path.
-pub(super) fn art_room(symbols: &SymbolBoxes, a: &Node, art: &Node, shown: &Node) -> Option<Rect> {
-    let room = cull_bounds(symbols, shown).or_else(|| cull_bounds(symbols, art))?;
+/// All of `art` counts when nothing in it paints. With `letters`, type is measured by its outlines, so the
+/// patterns lie on it as on those. The room of a path that a Transform effect copies with its raster
+/// effects holds that of the path alone ([`lone_path_room`]), so the patterns lie on the copies as on the
+/// path.
+pub(super) fn art_room(symbols: &SymbolBoxes, a: &Node, (art, shown): (&Node, &Node), letters: bool) -> Option<Rect> {
+    let outlined = |n: &Node| letters.then(|| export_cull_bounds(symbols, n)).flatten();
+    let measure = |n: &Node| outlined(n).or_else(|| cull_bounds(symbols, n));
+    let room = measure(shown).or_else(|| measure(art))?;
     Some(lone_path_room(a, art).map_or(room, |alone| room.union(alone)))
 }
 
@@ -79,7 +266,8 @@ fn lone_path_room(a: &Node, art: &Node) -> Option<Rect> {
 
 /// The box of what `art` paints, as far as its clips show it, with type measured by its letters, strokes
 /// by the spikes and corners they draw, and brush art as it is made. Guides and template layers count with
-/// their room: the screen shows them in the picture, and an export draws the rest of it the same.
+/// their room: the screen shows those in the picture that [`ShownItems`] can't take out of it, and an export
+/// draws the rest of it the same.
 pub(super) fn painted_box(symbols: &SymbolBoxes, art: &Node) -> Option<Rect> {
     let plain = crate::brush_fx::without_brush_art(|| tight_bounds_each(&symbols.unmeasured(), |measure| box_in_clips(measure, art, None)));
     let brushed = brush_art_bounds_each(symbols, |measure| box_in_clips(measure, &before_raster(art), None));

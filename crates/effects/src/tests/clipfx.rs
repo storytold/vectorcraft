@@ -134,7 +134,7 @@ fn expand_art_expands_a_clipping_paths_brushed_stroke() {
         let mut group = clip_group(1, clip);
         let mut d = Document::new(400.0, 400.0);
         let mut calls = 0;
-        crate::expand_art(&mut d, &mut group, &mut |d, path, _, _| {
+        crate::expand_art(&mut d, &mut group, false, &mut |d, path, _, _| {
             calls += 1;
             Some(Node::path(d.alloc_id(), path.clone(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
         });
@@ -165,7 +165,7 @@ fn expand_art_expands_the_members_of_a_painted_clipping_group() {
     let mut group = clip_group(1, pieces);
     let mut d = Document::new(400.0, 400.0);
     let mut calls = 0;
-    crate::expand_art(&mut d, &mut group, &mut |d, path, _, _| {
+    crate::expand_art(&mut d, &mut group, false, &mut |d, path, _, _| {
         calls += 1;
         Some(Node::path(d.alloc_id(), path.clone(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
     });

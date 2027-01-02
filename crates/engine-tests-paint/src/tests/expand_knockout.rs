@@ -3,12 +3,13 @@
 
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, Knockout, Node, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, Effect, FillLayer, Knockout, Node, NodeKind, StrokeLayer};
 use vectorcraft_render::Rendered;
 
 use crate::*;
 
-fn session() -> Session {
+/// A 200 × 200 document whose raster effects become images at 72 ppi.
+pub(super) fn session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
     s.edit("Raster Effects", |d, _| {
@@ -19,15 +20,15 @@ fn session() -> Session {
     s
 }
 
-fn run(s: &mut Session, id: &str, p: Value) -> Value {
+pub(super) fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
 }
 
-fn made(s: &mut Session, id: &str, p: Value) -> NodeId {
+pub(super) fn made(s: &mut Session, id: &str, p: Value) -> NodeId {
     NodeId(run(s, id, p)["id"].as_u64().unwrap())
 }
 
-fn node(s: &Session, id: NodeId) -> Node {
+pub(super) fn node(s: &Session, id: NodeId) -> Node {
     s.doc().unwrap().doc.node(id).unwrap().clone()
 }
 
@@ -39,7 +40,7 @@ fn change(s: &mut Session, id: NodeId, f: impl FnOnce(&mut Node)) {
     .unwrap();
 }
 
-fn select(s: &mut Session, ids: &[NodeId]) {
+pub(super) fn select(s: &mut Session, ids: &[NodeId]) {
     run(s, "select.set", json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()}));
 }
 
@@ -61,7 +62,8 @@ fn set_knockout(s: &mut Session, id: NodeId) {
     run(s, "transparency.set", json!({"ids": [id.0], "knockout": "on"}));
 }
 
-fn render(s: &Session) -> Rendered {
+/// The artboard on white, one pixel for each point.
+pub(super) fn render(s: &Session) -> Rendered {
     render_document(&s.doc().unwrap().doc)
 }
 
@@ -71,13 +73,13 @@ fn render_document(d: &vectorcraft_doc::Document) -> Rendered {
 }
 
 /// Pixels whose color differs by more than 16 in a channel.
-fn differing(a: &Rendered, b: &Rendered) -> usize {
+pub(super) fn differing(a: &Rendered, b: &Rendered) -> usize {
     let (a, b) = (a.pixels.as_chunks::<4>().0, b.pixels.as_chunks::<4>().0);
     a.iter().zip(b).filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > 16)).count()
 }
 
 /// A square of side `side` at (`at`, `at`) with a solid fill.
-fn square(s: &mut Session, at: u32, side: u32, color: Color) -> NodeId {
+pub(super) fn square(s: &mut Session, at: u32, side: u32, color: Color) -> NodeId {
     let id = made(s, "shape.rectangle", json!({"x": at, "y": at, "width": side, "height": side}));
     change(s, id, |n| n.appearance = Appearance::basic(Paint::solid(color), Paint::None, 0.0).into());
     id
@@ -112,7 +114,7 @@ fn clipped_by_a_compound_path(s: &mut Session, art: NodeId) -> (NodeId, NodeId) 
 }
 
 /// Give `id` a hard black Drop Shadow, 20 pt to the right and down.
-fn cast_shadow(s: &mut Session, id: NodeId) {
+pub(super) fn cast_shadow(s: &mut Session, id: NodeId) {
     let params = json!({"x": 20, "y": 20, "blur": 0, "opacity": 100, "mode": "normal"});
     run(s, "effect.apply", json!({"ids": [id.0], "item": null, "effect": "stylize.dropShadow", "params": params}));
 }
@@ -467,6 +469,79 @@ fn an_expanded_path_stays_one_element_of_a_knockout_group() {
         assert_eq!(node(&s, id).knockout, Knockout::Off, "with a shadow: {shadow}");
         let diff = differing(&before, &render(&s));
         assert!(diff < 150, "with a shadow: {shadow}: {diff} pixels differ");
+    }
+}
+
+/// A fill or stroke that a group has of its own at 50% opacity shows the members under it where they knock
+/// each other out, and still does as an object among them. `inherited` is a neutral setting in a group whose
+/// own is On.
+#[test]
+fn a_see_through_fill_or_stroke_of_a_knockout_group_shows_the_members_after_it_expands() {
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let fill = FillLayer { opacity: 0.5, ..FillLayer::new(blue.clone()) };
+    let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 8}), visible: true };
+    for (what, item) in [
+        ("fill", AppearanceItem::Fill(fill.clone())),
+        ("stroke", AppearanceItem::Stroke(StrokeLayer { opacity: 0.5, ..StrokeLayer::new(blue, 30.0) })),
+        ("fill with an effect", AppearanceItem::Fill(FillLayer { effects: vec![offset], ..fill })),
+    ] {
+        for inherited in [false, true] {
+            let what = format!("{what}, inherited: {inherited}");
+            let mut s = session();
+            let red = square(&mut s, 40, 80, Color::rgb(1.0, 0.0, 0.0));
+            let id = group(&mut s, &[red]);
+            let knocking_out = if inherited { group(&mut s, &[id]) } else { id };
+            set_knockout(&mut s, knocking_out);
+            change(&mut s, id, |n| n.appearance.items.push(item.clone()));
+            let before = render(&s);
+            let [red, green, ..] = before.pixel(45, 45);
+            assert!(red < 200 && green < 64, "{what}: the square shows through the blue paint, and the page does not: {red}, {green}");
+            run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
+            let n = node(&s, id);
+            assert!(n.appearance.items.is_empty(), "{what}: it is an object now");
+            assert_eq!(n.children().map(|c| c.len()), Some(2), "{what}");
+            let diff = differing(&before, &render(&s));
+            assert!(diff < 150, "{what}: {diff} pixels differ");
+        }
+    }
+}
+
+/// A path whose one visible fill or stroke has 50% opacity shows the square under it in a knockout group, and
+/// so does the art that Object > Expand and Outline Stroke make of it.
+#[test]
+fn a_path_with_one_see_through_paint_shows_what_is_under_it_after_object_expand() {
+    let gradient = || {
+        let stops = json!([{"offset": 0, "color": "#0000ff"}, {"offset": 1, "color": "#0040ff"}]);
+        json!({"gradient": {"kind": "linear", "stops": stops}})
+    };
+    for (what, command) in [("gradient fill", "object.expand"), ("gradient stroke", "object.expand"), ("brush", "object.path.outlineStroke")] {
+        let mut s = session();
+        let red = square(&mut s, 40, 80, Color::rgb(1.0, 0.0, 0.0));
+        let id = square(&mut s, 60, 80, Color::rgb(0.0, 0.0, 1.0));
+        select(&mut s, &[id]);
+        let item = if what == "gradient fill" {
+            run(&mut s, "paint.setFill", gradient());
+            0
+        } else {
+            run(&mut s, "paint.setFill", json!({"none": true}));
+            run(&mut s, "paint.setStroke", if what == "brush" { json!({"color": "#0000ff"}) } else { gradient() });
+            run(&mut s, "stroke.set", json!({"weight": 30}));
+            if what == "brush" {
+                run(&mut s, "brush.apply", json!({"name": "Leaves"}));
+            }
+            1
+        };
+        run(&mut s, "transparency.set", json!({"ids": [id.0], "item": item, "opacity": 50}));
+        let around = group(&mut s, &[red, id]);
+        set_knockout(&mut s, around);
+        let before = render(&s);
+        let [red, green, ..] = before.pixel(65, 80);
+        assert!(red < 200 && green < 100, "{what}: the square shows through the paint, and the page does not: {red}, {green}");
+        select(&mut s, &[id]);
+        run(&mut s, command, json!({}));
+        assert!(!matches!(node(&s, around).children().unwrap()[1].kind, NodeKind::Path { .. }), "{what}: {command} makes other art of it");
+        let diff = differing(&before, &render(&s));
+        assert!(diff < 150, "{what}: {command}: {diff} pixels differ");
     }
 }
 

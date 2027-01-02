@@ -1598,11 +1598,31 @@ fn over_art(n: &Node) -> usize {
     effects::over_art_without_frame(n)
 }
 
+/// Does Expand Appearance make one image of the shadows and outer glows of `n`, a path, compound path, type,
+/// image or symbol instance, below all the copies that Transform effects make of it, although each copy carries
+/// them? It does with the white background of the Document Raster Effects Settings, as an image below each copy
+/// would cover the paint and the copies under it with white. White covers nothing in Multiply, Darken and Color
+/// Burn: when the shadows and glows that show all use the same one of those modes, which their images take, each
+/// copy has images of its own. Copies of the solids of a 3D effect do not count.
+pub(crate) fn copies_share_image(d: &Document, n: &Node) -> bool {
+    let other = || is_container(n) || vectorcraft_doc::live::is_live(n) || effects::has_solid(n) || effects::has_revolve(n);
+    if d.raster_effects.background != Background::White || other() {
+        return false;
+    }
+    let fx = raster_fx(n);
+    let carried = effects::copies_carry_raster(n) || effects::has_copied_row_raster(n);
+    let keeps_white = |mode| matches!(mode, BlendMode::Multiply | BlendMode::Darken | BlendMode::ColorBurn);
+    let mut modes = fx.iter().filter(|fx| effects::paints_with_mode(fx)).filter_map(RasterFx::mode);
+    let covers_nothing = modes.next().is_some_and(|mode| keeps_white(mode) && modes.all(|next| next == mode));
+    carried && fx.iter().all(RasterFx::is_below) && !covers_nothing
+}
+
 /// The place of the lowest fill or stroke of `n` whose shadows and outer glows Expand Appearance
 /// makes into images with the object that fill or stroke becomes, as they fall on the art under
-/// it; the number of fills and strokes when there is none. With raster effects that do not paint
-/// below what has them, every fill and stroke becomes an object where one image of them all would
-/// lose a blend mode ([`splits_for_blends`]), and none does otherwise.
+/// it; the number of fills and strokes when there is none, and when one image below the copies of
+/// `n` holds them all ([`copies_share_image`]). With raster effects that do not paint below what
+/// has them, every fill and stroke becomes an object where one image of them all would lose a blend
+/// mode ([`splits_for_blends`]), and none does otherwise.
 pub(crate) fn split_at(doc: &Document, n: &Node) -> usize {
     let items = &n.appearance.items;
     let has_fx = |i: &AppearanceItem| effects::draws_effects(n, i) && !effects::raster_effects(i.effects()).is_empty();
@@ -1614,6 +1634,9 @@ pub(crate) fn split_at(doc: &Document, n: &Node) -> usize {
         // An image that Transform effects move is made of the art before them.
         let splits = splits_for_blends(n) && effects::item_image_group(n).is_none() && casts_apart(n) && effects::type_row_split_fits(doc, n);
         return if splits { 0 } else { items.len() };
+    }
+    if copies_share_image(doc, n) {
+        return items.len();
     }
     let over = over_art(n);
     let at = match n.kind {
