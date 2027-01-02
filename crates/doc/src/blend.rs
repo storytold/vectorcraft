@@ -5572,8 +5572,10 @@ fn text_gives_shape(t: &TextObject) -> bool {
 }
 
 /// Can type `t` draw a shape from its characters, a ruby reading, a list marker, or with `bars` an
-/// underline or strikethrough? The paint of its frame or path does not count.
+/// underline or strikethrough? Vertical type and type on a path draw neither of those two. The paint
+/// of its frame or path does not count.
 pub(crate) fn has_letter_shapes(t: &TextObject, bars: bool) -> bool {
+    let bars = bars && !t.vertical && !matches!(t.kind, crate::TextKind::OnPath { .. });
     // Only ordinary, nonbreaking, and ideographic spaces, line feeds, and carriage returns are blank.
     // Tabs can draw leaders, and a font can draw other whitespace characters.
     let draws = |c: char| !matches!(c, ' ' | '\n' | '\r' | '\u{00a0}' | '\u{3000}');
@@ -24865,6 +24867,10 @@ mod tests {
         if let NodeKind::Text(t) = &mut ruby.kind {
             t.ruby.push(crate::RubySpan::new(0, 1, "Hi"));
         }
+        let mut vertical = text("  ", true);
+        if let NodeKind::Text(t) = &mut vertical.kind {
+            t.vertical = true;
+        }
         // The first member of a Shaper group holds its original shapes, which are not drawn.
         let shaper = |drawn: Node| {
             let mut n = group_of(vec![group_of(vec![square()]), drawn]);
@@ -24890,6 +24896,7 @@ mod tests {
             ("type with only spaces", text(" \n ", false), Add),
             ("type with only an Ogham space mark", text("\u{1680}", false), Intersect),
             ("type with underlined spaces", text("  ", true), Intersect),
+            ("vertical type with underlined spaces", vertical, Add),
             ("type", text("Hi", false), Intersect),
         ] {
             let shape = compound_shape_of(vec![(member, Intersect), (filled_square(20.0, 20.0, 40.0), Intersect)], Color::BLACK);

@@ -5157,6 +5157,40 @@ fn a_group_s_own_white_knocks_out_for_the_whole_brush() {
         let style = CharStyle { underline, strikethrough, ..Default::default() };
         Node::new(NodeId(11), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "  ", style))))
     };
+    // Underlined and struck through type that is vertical, or that runs on a path.
+    let barred = |s: &str, vertical: bool| {
+        let mut t = TextObject::point(Point::ZERO, s, CharStyle { underline: true, strikethrough: true, ..Default::default() });
+        t.vertical = vertical;
+        if !vertical {
+            let path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            t.kind = vectorcraft_doc::TextKind::OnPath { path, start: 0.0, end: None };
+        }
+        Node::new(NodeId(13), NodeKind::Text(Box::new(t)))
+    };
+    let hidden = |mut n: Node| {
+        n.visible = false;
+        n
+    };
+    let repeat = |kind: vectorcraft_doc::RepeatKind, source: Vec<Node>| {
+        let source = source.into_iter().map(Arc::new).collect();
+        Node::new(NodeId(14), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind, source }))
+    };
+    let grid = |source: Node| {
+        let (grid_type, flip_rows, flip_cols) = Default::default();
+        let kind = vectorcraft_doc::RepeatKind::Grid { h_spacing: 1.0, v_spacing: 1.0, rows: 2, cols: 2, grid_type, flip_rows, flip_cols };
+        repeat(kind, vec![source])
+    };
+    // A Repeater of a path without points in a square boundary.
+    let repeater = |clipped: bool| {
+        let mut options = vectorcraft_doc::repeater::RepeaterGrid::for_source(Rect::new(0.0, 0.0, 5.0, 5.0));
+        options.clipped = clipped;
+        repeat(vectorcraft_doc::RepeatKind::Repeater(Box::new(options)), vec![empty(), bare()])
+    };
+    let blend = |first: Node, second: Node| {
+        let children = vec![Arc::new(first), Arc::new(second)];
+        Node::new(NodeId(15), NodeKind::Blend { children, spec: Box::default() })
+    };
+    let intertwined = |n: Node| Node::new(NodeId(16), NodeKind::Intertwine { children: vec![Arc::new(n)] });
     // Area type of spaces in a painted frame: the frame has its own paint, which the group's fill does not take.
     let framed_spaces = || {
         let mut t = TextObject::point(Point::ZERO, "  ", CharStyle::default());
@@ -5178,6 +5212,17 @@ fn a_group_s_own_white_knocks_out_for_the_whole_brush() {
         ("a group of spaces", group(vec![text("  ")]), false),
         ("bent spaces", bent(text("  ")), false),
         ("an image", image(), true),
+        ("a repeat of a path", grid(bare()), true),
+        ("a repeat of a path without points", grid(empty()), false),
+        ("a repeat of underlined spaces", grid(decorated(true, false)), false),
+        ("a repeat of an image", grid(image()), true),
+        ("a clipped Repeater of a path without points", repeater(true), true),
+        ("a Repeater of a path without points", repeater(false), false),
+        ("a blend of paths without points", blend(empty(), empty()), false),
+        ("a blend of underlined spaces", blend(decorated(true, false), decorated(true, false)), false),
+        ("a blend to a path", blend(empty(), bare()), true),
+        ("an Intertwine group of a path without points", intertwined(empty()), false),
+        ("an Intertwine group of a path", intertwined(bare()), true),
     ];
     for (what, mut mask, knocks_out) in masks {
         mask.set_clipping_path(true);
@@ -5210,6 +5255,22 @@ fn a_group_s_own_white_knocks_out_for_the_whole_brush() {
         ("a compound shape of an instance", compound_shape(group(vec![instance()])), true),
         ("a bent image", bent(image()), false),
         ("a bent path", bent(bare()), true),
+        ("vertical underlined spaces", barred("  ", true), false),
+        ("vertical underlined type", barred("A", true), true),
+        ("underlined spaces on a path", barred("  ", false), false),
+        ("underlined type on a path", barred("A", false), true),
+        ("a repeat of a path", grid(bare()), true),
+        ("a repeat of a hidden path", grid(hidden(bare())), false),
+        ("a repeat of a path without points", grid(empty()), false),
+        ("a repeat of underlined spaces", grid(decorated(true, false)), true),
+        ("a repeat of an image", grid(image()), false),
+        ("a clipped Repeater of a path without points", repeater(true), true),
+        ("a Repeater of a path without points", repeater(false), false),
+        ("a blend of paths without points", blend(empty(), empty()), false),
+        ("a blend of underlined spaces", blend(decorated(true, false), decorated(true, false)), true),
+        ("a blend of hidden paths", blend(hidden(bare()), hidden(bare())), true),
+        ("an Intertwine group of a path without points", intertwined(empty()), false),
+        ("an Intertwine group of a path", intertwined(bare()), true),
     ];
     for (what, member, knocks_out) in members {
         let mut isolated = group(vec![square(black.clone())]);

@@ -2082,8 +2082,47 @@ impl Node {
     /// fills and strokes of groups in it, give no shape of their own. Paths and compound paths without points, type of
     /// spaces alone that draws no underline, strikethrough, ruby or list marker, images, symbol instances and guides give
     /// none, but an instance in a compound shape does, and so does an image in a clipping path. Underlines and
-    /// strikethroughs give none in a clipping path.
+    /// strikethroughs give none in a clipping path, in vertical type and in type on a path. An envelope, a Repeat and an
+    /// Intertwine group give the shapes of the visible art in them, and a blend with steps those of hidden art and guides
+    /// too. A clipped Repeater gives its boundary, and an Intertwine group its raised areas.
     pub fn has_member_shapes(&self) -> bool {
+        /// Whether the steps between the blended objects `keys` can have a shape. Steps draw the hidden objects and
+        /// guides in them. With `bars`, the underlines and strikethroughs of type count.
+        fn steps_have_shape(keys: &[Arc<Node>], bars: bool) -> bool {
+            let mut found = false;
+            for key in keys {
+                key.walk(&mut |n| {
+                    found |= match &n.kind {
+                        NodeKind::Path { path, .. } => !path.is_empty(),
+                        NodeKind::Text(text) => crate::blend::has_letter_shapes(text, bars),
+                        // The walk visits the objects in these.
+                        NodeKind::Group { .. }
+                        | NodeKind::Layer { .. }
+                        | NodeKind::Compound { .. }
+                        | NodeKind::Blend { .. }
+                        | NodeKind::Envelope { .. }
+                        | NodeKind::Repeat(_) => false,
+                        _ => true,
+                    };
+                });
+            }
+            found
+        }
+        /// Whether live object `n` gives a shape, where `gives` answers it for an object in it. `bars` is that of
+        /// [`steps_have_shape`].
+        fn live_gives(n: &Node, bars: bool, gives: &dyn Fn(&Node) -> bool) -> bool {
+            let shown = |nodes: &[Arc<Node>]| nodes.iter().any(|c| c.visible && gives(c));
+            match &n.kind {
+                NodeKind::Blend { children, .. } if children.len() > 1 => steps_have_shape(children, bars),
+                NodeKind::Blend { children, .. } | NodeKind::Envelope { content: children, .. } => shown(children),
+                NodeKind::Intertwine { children } => {
+                    shown(children) || children.iter().any(|c| c.visible && crate::intertwine::tier_areas(c).next().is_some())
+                }
+                // A clipped Repeater clips to its boundary.
+                NodeKind::Repeat(r) => shown(r.repeated()) || matches!(&r.kind, crate::RepeatKind::Repeater(g) if g.clipped),
+                _ => n.has_clip_shapes(),
+            }
+        }
         /// Whether `n` gives a shape to the region that it clips to. Type clips by its glyphs alone.
         fn clips_to_shape(n: &Node) -> bool {
             match &n.kind {
@@ -2091,8 +2130,7 @@ impl Node {
                 NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).any(|path| !path.is_empty()),
                 NodeKind::Text(text) => crate::blend::has_letter_shapes(text, false),
                 NodeKind::Group { .. } | NodeKind::Layer { .. } => n.clip_members().any(|c| clips_to_shape(c)),
-                NodeKind::Envelope { content, .. } => content.iter().any(|c| c.visible && clips_to_shape(c)),
-                _ => n.has_clip_shapes(),
+                _ => live_gives(n, false, &clips_to_shape),
             }
         }
         fn gives(n: &Node, in_compound: bool) -> bool {
@@ -2102,8 +2140,7 @@ impl Node {
                 NodeKind::Image(_) => false,
                 NodeKind::SymbolInstance { .. } => in_compound,
                 NodeKind::Group { .. } | NodeKind::Layer { .. } => members(n, in_compound),
-                NodeKind::Envelope { content, .. } => content.iter().any(|c| c.visible && gives(c, in_compound)),
-                _ => n.has_clip_shapes(),
+                _ => live_gives(n, true, &|c| gives(c, in_compound)),
             }
         }
         fn members(n: &Node, in_compound: bool) -> bool {
