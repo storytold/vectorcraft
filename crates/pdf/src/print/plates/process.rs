@@ -106,6 +106,8 @@ impl ProcessPage {
         cancel::check().map_err(|_| PdfError::Cancelled)?;
         let i = PROCESS_PLATES.iter().position(|name| *name == ink);
         let mut d = plate.clone();
+        // Type shows each symbol at the size that it has on the page.
+        d.keep_inline_sizes_of(flat);
         d.layers = flat.layers.iter().map(|n| self.gray(n, i)).collect();
         // Flattening leaves art at 0% opacity out of symbols and patterns.
         for ((symbol, made), page) in d.symbols.iter_mut().zip(&flat.symbols).zip(&self.art.symbols) {

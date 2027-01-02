@@ -122,11 +122,8 @@ pub(crate) struct PreparedNotes {
 impl PreparedNotes {
     /// Add what [`flatten_plate`] noted in `plate`, each loss once.
     fn add_plate(&mut self, plate: Self) {
-        for loss in plate.losses {
-            if !self.losses.contains(&loss) {
-                self.losses.push(loss);
-            }
-        }
+        let mut noted: HashSet<String> = self.losses.iter().cloned().collect();
+        self.losses.extend(plate.losses.into_iter().filter(|loss| noted.insert(loss.clone())));
         self.transparency_flattened |= plate.transparency_flattened;
         self.live_text |= plate.live_text;
         self.live_strokes |= plate.live_strokes;
