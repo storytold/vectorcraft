@@ -3956,7 +3956,7 @@ fn flatten_in_rgb(doc: &Document, clips: bool) -> (Option<Document>, LostImages)
 }
 
 /// What the engine and the crates below it count on a thread for the warnings and output of an export,
-/// carried to the thread that [`on_deep_stack`] runs the export on, and read back when it ends.
+/// carried to the thread that [`on_deep_stack_if`] runs the work on, and read back when it ends.
 #[derive(Clone)]
 struct Carried {
     effects: vectorcraft_render::effects::carry::Carried,
@@ -3965,6 +3965,8 @@ struct Carried {
     held: super::fileio::HiddenArtwork,
     output_files: Option<super::links::OutputFiles>,
     read_limit: Option<usize>,
+    #[cfg(test)]
+    reads: super::place::document::ReadCounts,
 }
 
 impl Carried {
@@ -3977,6 +3979,8 @@ impl Carried {
             held: hidden::held_artwork(),
             output_files: super::links::captured_output_files(),
             read_limit: super::fileio::read_limit(),
+            #[cfg(test)]
+            reads: super::place::document::ReadCounts::here(),
         }
     }
 
@@ -3988,16 +3992,18 @@ impl Carried {
         hidden::set_held_artwork(self.held);
         super::links::set_captured_output_files(self.output_files.clone());
         super::fileio::set_read_limit(self.read_limit);
+        #[cfg(test)]
+        self.reads.set();
     }
 }
 
 thread_local! {
-    /// Whether this thread is doing the work of an export on a deep stack ([`on_deep_stack_if`]), where an
-    /// export that the work starts runs where it is.
+    /// Whether this thread is doing work on a deep stack ([`on_deep_stack_if`]), where an export or a read
+    /// that the work starts runs where it is.
     static ON_DEEP_STACK: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Marks this thread as doing the work of an export on a deep stack, while it lives.
+/// Marks this thread as doing work on a deep stack, while it lives.
 struct OnDeepStack(bool);
 
 impl OnDeepStack {
@@ -4023,8 +4029,8 @@ fn on_deep_stack<T: Send>(doc: &Document, work: impl Fn() -> T + Sync) -> T {
 /// [`on_deep_stack`] for work that is deep when `deep` is set, and that does not run on a deep stack already.
 /// The counts and scopes of this thread that the work reads or notes (the engine's, those of the crates below
 /// it, the document's own and the text crate's) are put on that thread, and what the work leaves on it is put
-/// back here when it ends, so the warnings the export gives are the same.
-fn on_deep_stack_if<T: Send>(deep: bool, work: impl Fn() -> T + Sync) -> T {
+/// back here when it ends, so the warnings the work gives are the same.
+pub(super) fn on_deep_stack_if<T: Send>(deep: bool, work: impl Fn() -> T + Sync) -> T {
     if !deep || ON_DEEP_STACK.get() {
         return work();
     }

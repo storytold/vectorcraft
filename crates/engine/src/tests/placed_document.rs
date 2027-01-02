@@ -576,6 +576,25 @@ fn printing_a_recovered_placement_clips_a_never_read_raster() {
     assert!(s.doc().unwrap().doc.images[&p.key].is_proxy());
 }
 
+/// Each placed file read to be drawn inside another one takes the stack of a read and of a drawing, so those
+/// files are read on a thread with a deep stack, and only the outermost one where the document is opened.
+#[test]
+fn placed_files_inside_a_placed_file_are_read_on_a_deep_stack() {
+    use crate::cmd::place::document::READ_ON;
+
+    let dir = Folder::new("placed-eps-deep-stack");
+    let path = dir.file("deep.eps");
+    write(&path, vectorcraft_testkit::ai::nested_included_eps(3).as_bytes());
+    let mut s = session();
+    READ_ON.take();
+    open(&mut s, &path);
+    let here = std::thread::current().id();
+    let read_on = READ_ON.take();
+    assert!(read_on.len() > 1, "a file inside the placed one was read: {read_on:?}");
+    assert_eq!(read_on.first(), Some(&here), "the outermost file is read first");
+    assert_eq!(read_on.iter().filter(|thread| **thread == here).count(), 1, "the files inside it are read elsewhere");
+}
+
 /// Open checks and drawing must not recursively multiply each other's work.
 #[test]
 fn placed_eps_files_included_open_work_is_bounded() {
