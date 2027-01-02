@@ -24,7 +24,16 @@ pub fn register() {
     craft::ui::primitives::register_app_icons(&APP_ICONS);
     craft::ui::primitives::register_app_icons(&LUCIDE_APP_ICONS);
     craft::ui::primitives::register_app_icons(&CLASSIC_ICONS);
+    craft::ui::primitives::register_app_icons(&HALO_ICONS);
 }
+
+/// Panel icon for Shortcut Halo Settings, registered separately so `CLASSIC_ICONS` holds only `classic-*` drawings.
+const HALO: &[(&str, &[u8])] = &[
+    ("dc-shortcut-halo", br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2"/><circle cx="12" cy="4.2" r="1.8"/><circle cx="18.8" cy="8.1" r="1.8"/><circle cx="18.8" cy="15.9" r="1.8"/><circle cx="12" cy="19.8" r="1.8"/><circle cx="5.2" cy="15.9" r="1.8"/><circle cx="5.2" cy="8.1" r="1.8"/><path d="M12 10V6"/></svg>"#),
+];
+
+/// Shortcut Halo's own icon set, for `register_app_icons`.
+pub static HALO_ICONS: AppIcons = AppIcons::new("vectorcraft-halo", Some(1.5), HALO);
 
 /// Tool icons under names of their own: the framework's catalog has a `star` too and would draw it in place of the
 /// app's file, which both sets show. The Enclosing Lasso and Slice Selection tools have Classic drawings of their own.
@@ -32,7 +41,6 @@ const CLASSIC: &[(&str, &[u8])] = &[
     ("classic-lasso-enclosing", include_bytes!("../../../assets/icons/lasso-enclosing.svg")),
     ("classic-slice-select", include_bytes!("../../../assets/icons/slice-select.svg")),
     ("classic-star", include_bytes!("../../../assets/icons/star.svg")),
-    ("dc-shortcut-halo", br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2"/><circle cx="12" cy="4.2" r="1.8"/><circle cx="18.8" cy="8.1" r="1.8"/><circle cx="18.8" cy="15.9" r="1.8"/><circle cx="12" cy="19.8" r="1.8"/><circle cx="5.2" cy="15.9" r="1.8"/><circle cx="5.2" cy="8.1" r="1.8"/><path d="M12 10V6"/></svg>"#),
 ];
 
 /// The tool icons the app's set does not hold, for `register_app_icons`.
@@ -256,7 +264,7 @@ mod tests {
     #[test]
     fn every_app_icon_draws_its_outline_at_the_catalog_width() {
         let mut off = Vec::new();
-        for set in [&APP_ICONS, &LUCIDE_APP_ICONS, &CLASSIC_ICONS, &crate::custom_toolbars::icons::COMMAND_ICONS] {
+        for set in [&APP_ICONS, &LUCIDE_APP_ICONS, &CLASSIC_ICONS, &HALO_ICONS, &crate::custom_toolbars::icons::COMMAND_ICONS] {
             let declared = set.stroke_width.unwrap_or_else(|| panic!("{} declares its stroke width", set.name));
             for (name, bytes) in set.icons {
                 let Some(width) = root_stroke_width(&String::from_utf8_lossy(bytes)) else { continue };
@@ -577,7 +585,15 @@ mod tests {
             assert!(!catalog.contains(name), "{name} is in the catalog: the app's copy is refused");
         }
         // The command icon set registers after the others, so a name they have would refuse its icon.
-        let earlier = || APP_ICONS.icons.iter().chain(LUCIDE_APP_ICONS.icons).chain(CLASSIC_ICONS.icons).chain(crate::cursors::CURSOR_ICONS.icons);
+        let earlier = || {
+            APP_ICONS
+                .icons
+                .iter()
+                .chain(LUCIDE_APP_ICONS.icons)
+                .chain(CLASSIC_ICONS.icons)
+                .chain(HALO_ICONS.icons)
+                .chain(crate::cursors::CURSOR_ICONS.icons)
+        };
         let mut seen = std::collections::HashSet::new();
         for (name, _) in crate::custom_toolbars::icons::COMMAND_ICONS.icons {
             assert!(!catalog.contains(name) && !earlier().any(|(n, _)| n == name), "{name} would be refused");

@@ -23,7 +23,8 @@ use presentation::{escape_resets_rotation, rotation_escape, take_rotation_escape
 pub(crate) use switches::end as end_held_switches;
 
 /// The commands that the repeats of a held key do not run again.
-const ONCE_PER_PRESS: [&str; 3] = [crate::panels::actions::PLAY_ACTION, switches::TOGGLE, crate::scripts_menu::COMMAND];
+const ONCE_PER_PRESS: [&str; 4] =
+    [crate::panels::actions::PLAY_ACTION, switches::TOGGLE, crate::scripts_menu::COMMAND, crate::shortcut_halo::CMD_OPEN];
 
 /// Runs one command the key stage fired. A tool key chooses its tool (and starts or ends a hold), `Select All`
 /// with the Artboard tool selects artboards, Paste, Select All, Copy and Cut act on an open value box, and every other
@@ -49,6 +50,12 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         || crate::canvas::value_box::paste_command(app, ctx, fired)
         || crate::canvas::value_box::edit_command(app, ctx, fired)
     {
+        return;
+    }
+    // Shortcut Halo pick mode intercepts menu bar / context menu clicks before text-field handlers so
+    // items like Edit › Cut assign to the slot instead of editing a focused label field, while leaving
+    // keyboard shortcuts unaffected.
+    if fired.source == FireSource::Menu && crate::shortcut_halo::intercept_pick_command(app, &fired.command.id, &fired.command.params) {
         return;
     }
     // A menu's Select All (the macOS menu bar's, or the window's menu that gave the keys back) selects the text of the
@@ -223,6 +230,9 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     match menu_target(command).or_else(|| clicked_row(app, fired.source, command)) {
         Some((id, params)) => crate::menus::invoke(app, &id, params),
         None => crate::menus::invoke(app, &command.id, shortcut_params(command)),
+    }
+    if command.id == crate::shortcut_halo::CMD_OPEN && fired.source == FireSource::Key && fired.phase == FirePhase::Press {
+        crate::shortcut_halo::note_key_open(app, ctx, fired.mods);
     }
     #[cfg(windows)]
     if let Some(original_read) = original_read {
@@ -437,14 +447,14 @@ fn window_escape(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Op
         let _ = app.run("view.presentation", json!({}));
         return;
     }
+    // Shortcut Halo pick mode, open sub-folder fan, or overlay closes on Escape even when Home covers a document.
+    if crate::shortcut_halo::escape(app) {
+        return;
+    }
     if crate::menus::home_covers_document(app) {
         if matches!(app.ui.screen_mode, 1 | 2) && keys::escape_mods(ctx).is_some_and(|mods| mods.is_none()) {
             let _ = app.run("view.screenMode", json!({ "mode": 0 }));
         }
-        return;
-    }
-    // Shortcut Halo settings panel, open sub-folder fan, or overlay closes before the tool gets Escape.
-    if crate::shortcut_halo::escape(app) {
         return;
     }
     // Compare Fonts, whose copies hold the focus, ends before the tool gets the key.

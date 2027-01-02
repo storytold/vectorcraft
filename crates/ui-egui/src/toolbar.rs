@@ -857,7 +857,7 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
         // The native footer opener follows the same drawer, focus and customization path.
         out.edit_toolbar = tools_edit;
     }
-    if let Some(tool) = out.select.as_deref().filter(|tool| *tool != app.session.tool_id()) {
+    if let Some(tool) = out.select.as_deref().filter(|tool| crate::shortcut_halo::is_picking(app) || *tool != app.session.tool_id()) {
         // Not an error to report: a tool the command refuses stays unselected.
         app.run("tool.select", json!({ "tool": tool })).ok();
     }
