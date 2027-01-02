@@ -722,6 +722,114 @@ fn a_picture_tells_of_an_incomplete_effect_in_a_group_where_its_effect_draws_it(
     }
 }
 
+/// How often a PNG picture of the artboard tells of incomplete effects.
+fn picture_incomplete_warnings(s: &mut Session) -> usize {
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+
+    let out = s.execute("document.exportForWeb", &json!({"format": "png24"})).unwrap();
+    let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+    warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count()
+}
+
+/// A small square with the look `fill`, for the art of a brush or a pattern.
+fn square_art(fill: Paint) -> Node {
+    Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(fill, Paint::None, 0.0))
+}
+
+/// [`square_art`] in black with an effect that is not installed.
+fn incomplete_art() -> Node {
+    let mut art = square_art(Paint::solid(Color::BLACK));
+    let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+    art.appearance.effects.push(absent);
+    art
+}
+
+fn scatter_brush(name: &str, art: Node) -> vectorcraft_brush::Brush {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    Brush { name: name.into(), kind: BrushKind::Scatter(Scatter { art, ..Scatter::default() }) }
+}
+
+/// An incomplete effect in the pattern or brush of a group's member counts in a picture where the group draws the member.
+#[test]
+fn a_picture_tells_of_an_incomplete_pattern_or_brush_in_a_group_where_its_effect_draws_it() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_render::effects::new_effect;
+
+    for resource in ["fill", "stroke", "brush"] {
+        for (move_h, want) in [(5, 0), (-350, 1)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+            // The long object shows on the artboard wherever the effect moves it.
+            let long = super::rect(&mut s, 10.0, 60.0, 560.0, 20.0);
+            let object = super::rect(&mut s, 400.0, 20.0, 20.0, 20.0);
+            let group = s.execute("object.group", &json!({"ids": [long.0, object.0]})).unwrap()["id"].as_u64().unwrap();
+            s.edit("Set Up", |d, _| {
+                let black = Paint::solid(Color::BLACK);
+                d.patterns.push(PatternDef::new("Tile", vec![Arc::new(incomplete_art())]));
+                let mut look = match resource {
+                    "fill" => Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0),
+                    "stroke" => Appearance::basic(black, pattern_paint("Tile"), 1.0),
+                    _ => Appearance::basic(black.clone(), black, 1.0),
+                };
+                if resource == "brush" {
+                    vectorcraft_brush::store(d, &[scatter_brush("Mark", incomplete_art())]);
+                    look.stroke_mut().unwrap().brush = Some("Mark".into());
+                }
+                d.node_mut(object).unwrap().appearance = look.into();
+                d.node_mut(NodeId(group)).unwrap().appearance.effects = vec![new_effect("distort.transform", &json!({"moveH": move_h})).unwrap()];
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(picture_incomplete_warnings(&mut s), want, "{resource}, moved by {move_h}");
+        }
+    }
+}
+
+/// A pattern with an incomplete effect that a brush of the document uses counts when a stroke draws with that brush.
+#[test]
+fn a_picture_tells_of_an_incomplete_pattern_only_when_the_brush_that_uses_it_draws() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+
+    for (brush, painted, want) in [(None, true, 0), (Some("Plain"), true, 0), (Some("Patterned"), false, 0), (Some("Patterned"), true, 1)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let object = super::rect(&mut s, 40.0, 20.0, 60.0, 20.0);
+        s.edit("Set Up", |d, _| {
+            let black = Paint::solid(Color::BLACK);
+            d.patterns.push(PatternDef::new("Tile", vec![Arc::new(incomplete_art())]));
+            let brushes = [scatter_brush("Plain", square_art(black.clone())), scatter_brush("Patterned", square_art(pattern_paint("Tile")))];
+            vectorcraft_brush::store(d, &brushes);
+            let mut look = Appearance::basic(black.clone(), if painted { black } else { Paint::None }, 1.0);
+            look.stroke_mut().unwrap().brush = brush.map(str::to_owned);
+            d.node_mut(object).unwrap().appearance = look.into();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(picture_incomplete_warnings(&mut s), want, "brush: {brush:?}, a stroke with paint: {painted}");
+    }
+}
+
+/// The art of a brush with an incomplete effect counts when the stroke that uses the brush has paint.
+#[test]
+fn a_picture_tells_of_an_incomplete_brush_only_when_its_stroke_has_paint() {
+    for (painted, want) in [(false, 0), (true, 1)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let object = super::rect(&mut s, 40.0, 20.0, 60.0, 20.0);
+        s.edit("Set Up", |d, _| {
+            let black = Paint::solid(Color::BLACK);
+            vectorcraft_brush::store(d, &[scatter_brush("Mark", incomplete_art())]);
+            let mut look = Appearance::basic(black.clone(), if painted { black } else { Paint::None }, 1.0);
+            look.stroke_mut().unwrap().brush = Some("Mark".into());
+            d.node_mut(object).unwrap().appearance = look.into();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(picture_incomplete_warnings(&mut s), want, "a stroke with paint: {painted}");
+    }
+}
+
 /// The art of a placed file is distorted before the layers also when a symbol shows it beside the artboard. The
 /// Repeater that the symbol has besides is distorted after the one on the artboard, so it takes nothing from it.
 #[test]

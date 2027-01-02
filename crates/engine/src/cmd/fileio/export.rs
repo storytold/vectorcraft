@@ -805,7 +805,7 @@ fn drawn_resources(art: &Document) -> DrawnResources {
                 let type_path = if let NodeKind::Text(t) = &n.kind { t.type_path_appearance() } else { None };
                 for item in n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)) {
                     if let AppearanceItem::Stroke(stroke) = item
-                        && (in_blend || (stroke.visible && (stroke.opacity > 0.0 || stroke.opacity.is_nan())))
+                        && (in_blend || (stroke.visible && !stroke.paint.is_none() && (stroke.opacity > 0.0 || stroke.opacity.is_nan())))
                         && let Some((brush, stroke)) = brushes.resolved_stroke(art, stroke)
                     {
                         let path = || (!in_blend && matches!(n.kind, NodeKind::Path { .. })).then(|| n.stroke_path()).flatten();
@@ -1579,8 +1579,13 @@ pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom
             if !held.clear {
                 leave_out_clear_art(&mut shown);
             }
-            let incomplete = |doc: &Document| probing_bake(|| leaves_drawn_effect_incomplete(doc, held.written_layers()));
-            incomplete(&shown) || with_brush_art(&shown, held).is_some_and(|doc| incomplete(&doc))
+            let brush_art = with_brush_art(&shown, held);
+            // A bake counts the patterns and symbols of every brush in the library, also of those that no stroke uses.
+            let incomplete = |mut doc: Document| {
+                doc.unknown.remove(vectorcraft_brush::DOC_KEY);
+                probing_bake(|| leaves_drawn_effect_incomplete(&doc, held.written_layers()))
+            };
+            incomplete(shown) || brush_art.is_some_and(incomplete)
         };
         areas.map_or_else(|| shows_in(&[]), |areas| areas.chunks(1).any(shows_in))
     };
@@ -2487,7 +2492,8 @@ enum MembersElsewhere {
     Whole,
     /// Those that can have 3D effects in Rendered mode come out of the group.
     FacesOut,
-    /// They stay with their own effects turned off, so that the effects of the group still have all the members.
+    /// They stay without their own effects, patterns and brushes, so that the effects of the group still have all the
+    /// members.
     EffectsOff,
 }
 
@@ -2682,11 +2688,37 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         }
         Arc::new(out)
     }
-    /// `n` with its effects and those of the objects in it turned off, and without their opacity masks.
+    /// `n` with its effects and those of the objects in it turned off, and without their opacity masks and brushes. Black
+    /// takes the place of their patterns.
     fn with_effects_off(n: &Node) -> Node {
+        use vectorcraft_color::{Color, Paint};
+
+        fn turn_off(look: &mut vectorcraft_doc::Appearance) {
+            look.effects.iter_mut().for_each(|fx| fx.visible = false);
+            for item in &mut look.items {
+                item.effects_mut().iter_mut().for_each(|fx| fx.visible = false);
+                if let AppearanceItem::Stroke(stroke) = item {
+                    stroke.brush = None;
+                }
+            }
+        }
+        fn without_pattern(paint: &mut Paint) {
+            if matches!(paint, Paint::Pattern { .. }) {
+                *paint = Paint::solid(Color::BLACK);
+            }
+        }
+
         let mut n = n.clone().with_mask(None);
-        n.appearance.effects.iter_mut().for_each(|fx| fx.visible = false);
-        n.appearance.items.iter_mut().for_each(|item| item.effects_mut().iter_mut().for_each(|fx| fx.visible = false));
+        turn_off(&mut n.appearance);
+        if let NodeKind::Text(t) = &mut n.kind
+            && let Some(look) = &mut t.type_path_paint
+        {
+            turn_off(look);
+        }
+        vectorcraft_doc::swatches::node_paints_mut(&mut n).for_each(without_pattern);
+        if let Some(extras) = n.extras_if_any() {
+            extras.symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten().for_each(without_pattern);
+        }
         for c in n.children_mut().into_iter().flatten() {
             *c = Arc::new(with_effects_off(c));
         }
