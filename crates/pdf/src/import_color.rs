@@ -526,6 +526,14 @@ struct InkSpace {
     device_rgb: bool,
 }
 
+impl InkSpace {
+    /// Whether its colorants are process plates, with or without ones that paint nothing.
+    fn is_process(&self) -> bool {
+        self.colorants.iter().any(|c| matches!(c, Colorant::Process(_)))
+            && self.colorants.iter().all(|c| matches!(c, Colorant::Process(_) | Colorant::None))
+    }
+}
+
 struct Ink {
     /// The colorant name in the file.
     source: String,
@@ -843,13 +851,25 @@ impl<'p> Colors<'p> {
         debug_text(cs).map_or(Space::Other, |t| self.space_of(&t, n, inks))
     }
 
-    /// Note a colour painted in `space` (the document's colour mode follows the majority).
+    /// Note a colour painted in `space` (the document's colour mode follows the majority). A space of
+    /// process plates alone is CMYK; one with any other ink counts as neither.
     pub fn count(&mut self, space: Space) {
         match space {
             Space::Cmyk => self.cmyk += 1,
+            Space::Inks(i) if self.spaces.get(i).is_some_and(InkSpace::is_process) => self.cmyk += 1,
             Space::Rgb | Space::IccRgb | Space::Profiled | Space::Other => self.rgb += 1,
             Space::Gray | Space::Inks(_) => {}
         }
+    }
+
+    /// The colours noted in CMYK and in RGB so far ([`Colors::count`]), for [`Colors::restore_counts`].
+    pub fn counts(&self) -> (usize, usize) {
+        (self.cmyk, self.rgb)
+    }
+
+    /// Leave out the colours noted since [`Colors::counts`] gave `counts`.
+    pub fn restore_counts(&mut self, counts: (usize, usize)) {
+        (self.cmyk, self.rgb) = counts;
     }
 
     /// The document opens in CMYK when more process colours were CMYK than RGB.

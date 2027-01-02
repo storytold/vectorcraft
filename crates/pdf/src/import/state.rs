@@ -127,6 +127,14 @@ pub(super) struct MaskCopy {
     pub(super) depth: usize,
 }
 
+/// What a function-based shading comes in as.
+pub(super) struct FunctionRead {
+    pub(super) paint: Paint,
+    /// Its colors in CMYK and in RGB ([`Colors::counts`](crate::import_color::Colors::counts)) that do not
+    /// count yet, as it has painted only inside alpha masks.
+    pub(super) uncounted: (usize, usize),
+}
+
 /// The text object that an object drawn through a soft mask is of.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum OfText {
@@ -1189,17 +1197,23 @@ pub(super) struct Builder<'p> {
     pub(super) gray_masks: HashSet<NodeId>,
     /// What a copy of each mask holds, by its art ([`Builder::fresh_mask`]).
     pub(super) mask_copies: HashMap<NodeId, MaskCopy>,
-    /// (Each with the [`art_size`](Self::art_size) its art was read at.)
-    pub(super) masks: HashMap<u128, (Arc<MaskSpec>, ArtSize)>,
-    /// Pattern swatches made, and per (pattern, stroke, white) the readings that made them.
+    /// Each with the [`art_size`](Self::art_size) its art was read at, per (mask, [`in_alpha_mask`](Self::in_alpha_mask)).
+    /// Masks and patterns read only inside alpha masks are read again outside them, where their colors count.
+    pub(super) masks: HashMap<(u128, bool), (Arc<MaskSpec>, ArtSize)>,
+    /// The transfer functions of the masks read inside alpha masks, for when they are read again.
+    pub(super) mask_transfers: HashMap<u128, crate::import_transfer::Transfer>,
+    /// Pattern swatches made, and per (pattern, stroke, white, [`in_alpha_mask`](Self::in_alpha_mask)) the
+    /// readings that made them.
     pub(super) patterns: Vec<PatternDef>,
-    pub(super) pattern_keys: HashMap<(u128, bool, bool), PatternReadings>,
+    pub(super) pattern_keys: HashMap<(u128, bool, bool, bool), PatternReadings>,
     /// The swatches of `patterns` whose cells blend with what is below the pattern.
     pub(super) cell_blends: CellBlends,
     /// The swatches of `patterns` whose art hides what is below each of its objects.
     pub(super) opaque_cells: HashSet<String>,
     /// Per function-based shading (and the inks it paints with): what it comes in as, read once.
-    pub(super) function_paints: HashMap<(u128, Option<Vec<String>>), Paint>,
+    pub(super) function_paints: HashMap<(u128, Option<Vec<String>>), FunctionRead>,
+    /// Reading the art of an alpha soft mask, or of a mask or pattern inside one.
+    pub(super) in_alpha_mask: bool,
     /// What is left of the import's function evaluations for those shadings.
     pub(super) function_budget: FunctionBudget,
     /// What is left of the import's objects ([`super::entry::max_objects`]).
