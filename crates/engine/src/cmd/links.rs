@@ -1382,9 +1382,12 @@ fn plates_changed(g: &Group, f: &Found, scanned: Option<&BTreeSet<NodeId>>) -> b
 /// [`compare_file`] by the contents of the file, whatever its size and time tell.
 fn compare_contents(g: &Group, mut f: Found, prefer_bytes: bool) -> (Status, Option<Found>) {
     let l = &g.link;
+    // A known fingerprint answers the comparison even after the temporary source buffer was
+    // released. Only read a placed file again if it will actually be needed.
+    let known = g.document.is_some() && ProbeReads::hash(ProbeReads::key(&f).as_ref()).is_some();
     // Status checks keep the disk-only path; a read that will use the result can fingerprint
-    // the same buffer it decodes. Do not allocate merely for a changed size, nor over the room limit.
-    let keep = prefer_bytes && f.has_room() && l.size.is_none_or(|size| size == f.size);
+    // the same buffer it decodes. Do not allocate merely for a known hash, a changed size or over the room limit.
+    let keep = prefer_bytes && !known && f.has_room() && l.size.is_none_or(|size| size == f.size);
     if g.document.is_some()
         && !keep
         && let Some(same) = f.has_contents_of(l)
@@ -8506,6 +8509,38 @@ mod tests {
         check_pages(&reopened);
     }
 
+    /// An interleaved update of unchanged pages does not read their files again when a later group
+    /// has evicted the temporary bytes but the operation still knows the fingerprints.
+    #[test]
+    fn updating_interleaved_unchanged_pages_reads_each_file_once() {
+        let dir = Folder::new("interleaved-page-reads");
+        let paths = [dir.file("one.pdf"), dir.file("two.pdf")];
+        for (path, ink) in paths.iter().zip(["0 g 0 0 10 10 re f", "1 g 0 0 10 10 re f"]) {
+            write(path, &pdf(&[PdfPage::new(100.0, 50.0, ink), PdfPage::new(120.0, 50.0, ink)], None));
+            set_time(path, 1_000_000_000, 0);
+        }
+        let mut s = session();
+        for page in [1, 2] {
+            for path in &paths {
+                s.execute("file.place", &json!({"path": path, "link": true, "page": page})).unwrap();
+            }
+        }
+        let groups = groups(&s.doc().unwrap().doc, None);
+        assert_eq!(groups.len(), 4);
+        assert_eq!(groups[0].link.path, groups[2].link.path);
+        assert_eq!(groups[1].link.path, groups[3].link.path);
+        assert_ne!(groups[0].link.path, groups[1].link.path);
+        for path in &paths {
+            // A new time but identical content makes each group's comparison use the file hash.
+            set_time(path, 1_000_000_010, 0);
+        }
+        PROBE_READS.set(0);
+        let updated = s.execute("links.update", &json!({})).unwrap();
+        assert_eq!(updated["updated"], json!([]), "{updated}");
+        assert_eq!(updated["missing"], json!([]), "{updated}");
+        assert_eq!(PROBE_READS.get(), 2, "each of the two files is read once, not once per page");
+    }
+
     /// A hash-only comparison of an unchanged file refreshes both pages' metadata, including one
     /// found by its name beside the document rather than at its original path.
     #[test]
@@ -8562,6 +8597,11 @@ mod tests {
             assert!(limited.read().is_err());
             assert_eq!(limited.has_contents_of(&link), None);
         });
+        // Dropping the nested scope leaves the outer scope's fingerprint of the original file.
+        PROBE_READS.set(0);
+        let mut again = found_at(path.clone()).unwrap();
+        assert_eq!(again.has_contents_of(&link), Some(true));
+        assert_eq!(PROBE_READS.get(), 0, "the original fingerprint is still cached");
         // A new file with the same size (but a different exact timestamp) is not the cached one.
         write(&path, b"other");
         set_time(&path, 1_000_000_010, 0);
