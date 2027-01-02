@@ -46,16 +46,7 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     // Paste while a drawing tool's on-canvas value box has the keys types in its value instead of pasting objects
     // ([`crate::canvas::value_box::paste_command`]); Select All, Copy and Cut act on its value instead of on the
     // document ([`crate::canvas::value_box::edit_command`]).
-    if switches::run_held(app, ctx, fired)
-        || crate::canvas::value_box::paste_command(app, ctx, fired)
-        || crate::canvas::value_box::edit_command(app, ctx, fired)
-    {
-        return;
-    }
-    // Shortcut Halo pick mode intercepts menu bar / context menu clicks before text-field handlers so
-    // items like Edit › Cut assign to the slot instead of editing a focused label field, while leaving
-    // keyboard shortcuts unaffected.
-    if intercept_halo_pick(app, fired) {
+    if switches::run_held(app, ctx, fired) || intercept_halo_pick(app, fired) || handle_value_box(app, ctx, fired) {
         return;
     }
     // A menu's Select All (the macOS menu bar's, or the window's menu that gave the keys back) selects the text of the
@@ -267,6 +258,10 @@ fn note_halo_key_open(app: &mut VectorcraftApp, ctx: &egui::Context, command: &C
     if command.id == crate::shortcut_halo::CMD_OPEN && fired.source == FireSource::Key && fired.phase == FirePhase::Press {
         crate::shortcut_halo::note_key_open(app, ctx, fired.mods);
     }
+}
+
+fn handle_value_box(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) -> bool {
+    crate::canvas::value_box::paste_command(app, ctx, fired) || crate::canvas::value_box::edit_command(app, ctx, fired)
 }
 
 /// A menu's Cut, Copy or Paste that no framework part took, while an egui text field has the keys, goes to that
