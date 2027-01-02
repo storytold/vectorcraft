@@ -908,6 +908,27 @@ mod tests {
         assert_eq!(opacities.get(&look_id), Some(&1.0));
     }
 
+    /// The transparency written after a compound path takes the place of that of its parts also where the group that stands
+    /// for it has one of its own, here an isolated group.
+    #[test]
+    fn transparency_after_parts_in_an_isolated_group_replaces_theirs() {
+        let mut reader = Reader::new(&[]);
+        reader.open(Kind::Group, false).expect("open");
+        let parts = [10.0, 30.0].map(|y| {
+            let mut n = drawn_line(&mut reader, y, 8.0).1;
+            (n.opacity, n.blend) = (0.5, BlendMode::Multiply);
+            Arc::new(n)
+        });
+        let mut made = Node::group(reader.doc.alloc_id(), parts.into());
+        made.isolate = true;
+        let id = made.id;
+        reader.keep_part_states(&made);
+        reader.frames[0].children.push(made);
+        reader.replace_paths_transparency(id);
+        let looks: Vec<_> = reader.frames[0].children[0].children().into_iter().flatten().map(|n| (n.opacity, n.blend)).collect();
+        assert_eq!(looks, [(1.0, BlendMode::Normal); 2]);
+    }
+
     /// The parts' looks are the compound path's only where one path draws them all: fills that overlap would
     /// cut holes, and the path has one transparency and one opacity mask. A part without a look leaves the
     /// compound path without one.

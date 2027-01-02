@@ -153,6 +153,10 @@ impl Reader<'_> {
                 self.drawn_looks += usize::from(!hidden);
                 self.end_plugin_group(&plugin, drawn_ended);
                 self.keep_brushed_look(&object);
+                // One on `%_` lines counts once the object around it opens live.
+                if hidden {
+                    self.inner_looks.extend(self.frames.last().and_then(|f| f.children.last()).map(|look| look.id));
+                }
             }
         }
         // The tags that follow are the brushed path's.

@@ -269,7 +269,8 @@ fn focal_reach_and_margin(geom: &GradientGeom, error: f64) -> Option<(f64, f64)>
 }
 
 /// Moves the shared focal point inside on marks whose own focal points are inside within rounding error.
-/// Returns `None` if the point stays.
+/// Returns `None` if the point stays, as it does where a mark has its own focal point clearly outside: the moved one
+/// would take that mark's highlight inside too.
 fn with_focal_inside(
     kept: GradientGeom,
     drawn: &[(&GradientPaint, GradientGeom, Rect)],
@@ -282,7 +283,7 @@ fn with_focal_inside(
     let mut most = 1.0_f64;
     for (_, own, on) in drawn {
         if focal_reach_and_margin(own, error).is_some_and(|(reach, margin)| reach > 1.0 + margin) {
-            continue;
+            return None;
         }
         let (reach, margin) = focal_reach_and_margin(&place(kept, *on), error)?;
         if margin >= 1.0 {
@@ -523,8 +524,8 @@ fn vector_direction(radius: f64, on: Rect, drawn: &[(&GradientPaint, GradientGeo
 
 /// The one gradient that the fills (`fill`) or the strokes of the paths among `marks` painted with gradients have, as the
 /// graph draws it again on each mark. It is fitted to each mark's box, else in the same place relative to each box, else
-/// in the same place on the page. The focal point of a radial one is inside the ellipse on the marks that have theirs
-/// inside, where the allowances permit it. The placements are compared as a file gives them back ([`as_read`]), so that
+/// in the same place on the page. The focal point of a radial one is inside the ellipse on the marks where all of them
+/// have theirs inside and the allowances permit it. The placements are compared as a file gives them back ([`as_read`]), so that
 /// the marks of a graph and those read from its file share the same one. Paint boxes without area count for ramp matching
 /// only.
 /// `None` when no placement can be found or the ramps differ.
@@ -1279,8 +1280,8 @@ mod tests {
         }
     }
 
-    /// A highlight in one place on the page is also kept inside the circles it draws, and one that is outside on every mark
-    /// stays there.
+    /// A highlight in one place on the page is also kept inside the circles it draws, and one that is clearly outside on
+    /// every mark or on one of them stays there.
     #[test]
     fn a_highlight_moves_inside_only_for_the_marks_that_have_it_inside() {
         let place = |offset| GradientGeom { focal: Some(Point::new(offset, 0.0)), ..at((0.0, 0.0), (10.0, 0.0)) };
@@ -1290,6 +1291,10 @@ mod tests {
         assert_eq!(moved(10.004), None);
         let focal = moved(9.999).and_then(|kept| kept.focal).unwrap();
         assert!(focal.x < 10.0 && focal.x > 9.999, "{focal:?}");
+        for own in [[9.999, 10.004], [10.004, 9.999]] {
+            let marks = own.map(|own| (&paint, place(own), on));
+            assert_eq!(with_focal_inside(place(10.004), &marks, 1.0, |kept, _| kept), None, "{own:?}");
+        }
     }
 
     /// A highlight just inside its circle that a file's rounded numbers put just outside is inside again as the graph keeps

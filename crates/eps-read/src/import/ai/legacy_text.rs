@@ -1505,13 +1505,15 @@ impl Reader<'_> {
                     };
                     st.near_cmap = composite.is_some_and(|(_, cmap, _)| predefined_cmap::read_by_near(cmap));
                     st.unread_cmap = composite.filter(|_| cmap.is_none()).map(|(_, cmap, _)| cmap.clone());
-                    st.font_name_cut = cut;
                     st.cmap = cmap;
                     st.multibyte = multibyte;
                     // The installed face of that PostScript name, as type from a text document
                     // takes it; else the name split into a family and style.
                     // Without one, a family and style that are another installed font's keep the name.
-                    let (family, style, version, postscript) = super::super::super::text::document_font_kept(name, None, None);
+                    let ((family, style, version, postscript), fell_back) =
+                        super::super::super::text::document_font_with_fallback(name, None, None, name);
+                    // The name of an installed face is whole without what was cut off.
+                    st.font_name_cut = cut && fell_back;
                     st.style.font_family = family;
                     st.style.font_style = style;
                     st.style.font_version = version;
@@ -1800,7 +1802,6 @@ impl Reader<'_> {
         let decoded: String = decoded.chars().take(room).collect();
         st.chars += breaks + decoded.chars().count();
         t.uses_cut_font_name |= st.font_name_cut;
-        t.tabs_left_out |= st.tabs_cut;
         // A break read before these characters keeps the direction, layout rules and paragraph
         // attributes it was read with, and is the story's first character when nothing came before it.
         let brk = t.pending_break.take();
@@ -1948,8 +1949,10 @@ impl Reader<'_> {
     pub(super) fn end_text(&mut self, hidden: bool) -> Result<(), String> {
         let Some(mut t) = self.text.take() else { return Ok(()) };
         // A copy on `%_` lines is not the type the document shows, but the art of an enabled opacity mask on them shapes
-        // what shows, and a pattern's art is written on them.
-        let shows = !(t.hidden || hidden) || self.in_mask() || self.pattern.is_some();
+        // what shows, and a pattern's art is written on them. An object hidden by its own state doesn't show, but type that
+        // clips and the parts of a compound path shape what is drawn whatever that state is.
+        let hidden_object = t.gs.hidden && !t.clips && !self.in_compound();
+        let shows = !hidden_object && (!(t.hidden || hidden) || self.in_mask() || self.pattern.is_some());
         if t.unread_cmap && shows {
             self.warn_once_shown(super::super::super::text::UNREAD_CMAP);
         }

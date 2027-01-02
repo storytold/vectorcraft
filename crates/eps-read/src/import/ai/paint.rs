@@ -471,10 +471,12 @@ impl ColorNames {
         for (name, _, spot) in palette.colors() {
             kinds.entry(name).or_insert(spot);
         }
+        // A process swatch of the palette keeps its name, so a type color doesn't make that name a spot ink's.
+        let local: HashSet<&str> = palette.local_colors().collect();
         for (name, ink) in &self.inks {
             if let Entry::Vacant(kind) = kinds.entry(name.clone()) {
                 kind.insert(ink.spot);
-                if ink.rank == InkRank::MeshColor {
+                if ink.rank == InkRank::MeshColor && !local.contains(name.as_str()) {
                     names.process_of_mesh.insert(name.clone());
                 }
             }
