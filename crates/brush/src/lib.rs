@@ -1435,7 +1435,7 @@ impl BrushLookup {
     /// unknown or has no art of its own.
     pub fn pieces_along(&self, doc: &Document, path: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Option<Vec<Node>> {
         let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
-        Some(composited(brush.art_along(doc, Some(path), &stroke, left)?, &stroke, false))
+        Some(composited(brush.art_along(doc, Some(path), &stroke, left)?, &stroke, None))
     }
 
     /// The tiles that the stroke's pattern brush can draw along `path`, each once, with the art in them
@@ -1455,7 +1455,7 @@ impl BrushLookup {
         for tile in &mut tiles {
             tile.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
         }
-        Some(composited(tiles, &stroke, false))
+        Some(composited(tiles, &stroke, None))
     }
 
     /// Whether the stroke's scatter brush takes the size, spacing, scatter or rotation of its copies
@@ -1515,7 +1515,7 @@ impl BrushLookup {
     pub fn drawn_along(&self, doc: &Document, path: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Option<Vec<Node>> {
         let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
         if let Some(pieces) = brush.art_along(doc, Some(path), &stroke, left) {
-            return Some(composited(pieces, &stroke, false));
+            return Some(composited(pieces, &stroke, None));
         }
         if !shapes_fit(&brush, path, &stroke, *left) {
             *left = 0;
@@ -3267,10 +3267,11 @@ pub fn drawn_tile(doc: &Document, art: &Node) -> Option<Node> {
     nodes.pop()
 }
 
-/// Returns pieces for every brushed stroke of `n`, a path or compound path, in appearance order.
-/// A stroke's pieces share a group when its opacity is below 1 or it uses a blend mode other than Normal.
-/// The group is isolated unless its pieces are marked to overprint by [`keep_overprint`].
-/// Returns `None` if nothing is brushed.
+/// This function returns pieces for every brushed stroke of `n`, a path or compound path, in appearance order.
+/// A stroke's pieces share a group when its opacity is below 100 percent or it uses a blend mode other than Normal.
+/// The group is isolated unless [`keep_overprint`] marks its pieces to overprint and no blending inside the group reaches the art below it.
+/// A non-isolated group lets its pieces overprint the art below it.
+/// This function returns `None` if nothing is brushed.
 pub fn node_pieces(doc: &Document, n: &Node) -> Option<Vec<Node>> {
     node_pieces_made(&BrushLookup::default(), doc, n, None)
 }
@@ -3303,7 +3304,7 @@ fn node_pieces_made(brushes: &BrushLookup, doc: &Document, n: &Node, mut left: O
             _ => stroke_pieces(doc, &b, &bp, &st),
         };
         keep_overprint(doc, &mut pieces, &st);
-        out.extend(composited(pieces, &st, should_mark_overprint(doc, &st)));
+        out.extend(composited(pieces, &st, should_mark_overprint(doc, &st).then_some(doc)));
     }
     any.then_some(out)
 }
@@ -3320,16 +3321,18 @@ fn should_mark_overprint(doc: &Document, st: &StrokeLayer) -> bool {
     st.overprint && st.blend == BlendMode::Normal && !st.darkened && doc.brush_plate.is_none()
 }
 
-/// Groups the pieces when the stroke's opacity is below 1 or it uses a blend mode other than Normal.
-/// Pieces marked to overprint can still overprint art beneath the group because it is non-isolated.
-fn composited(pieces: Vec<Node>, st: &StrokeLayer, marked_overprint: bool) -> Vec<Node> {
+/// The pieces share a group when the stroke's opacity is below 100 percent or it uses a blend mode other than Normal.
+/// The group is isolated unless the pieces are marked to overprint and no blending inside the group reaches the art below it.
+/// When the pieces are marked, `overprint_doc` supplies the document for checking their blending.
+/// A non-isolated group lets its pieces overprint the art below it.
+fn composited(pieces: Vec<Node>, st: &StrokeLayer, overprint_doc: Option<&Document>) -> Vec<Node> {
     if st.opacity >= 1.0 && st.blend == BlendMode::Normal {
         return pieces;
     }
     let mut row = Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect());
     row.opacity = st.opacity;
     row.blend = st.blend;
-    row.isolate = !marked_overprint;
+    row.isolate = overprint_doc.is_none_or(|doc| row.blends_through_in(&doc.symbol_boxes()));
     vec![row]
 }
 

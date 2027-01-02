@@ -242,6 +242,57 @@ fn the_art_of_an_overprinting_brushed_stroke_overprints_after_each_expand_comman
     }
 }
 
+/// A translucent overprinting brush draws the same before and after expansion, including when a mark uses Multiply.
+#[test]
+fn an_overprinting_brush_matches_its_expanded_art() {
+    use std::sync::Arc;
+
+    use craft_geom::shapes;
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    use vectorcraft_color::BlendMode;
+    use vectorcraft_doc::{Appearance, ColorMode, Document};
+    use vectorcraft_render::{RenderOptions, Renderer};
+
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    let region = Rect::new(0.0, 0.0, 200.0, 200.0);
+    let cases: [(BlendMode, &[bool]); 2] = [(BlendMode::Normal, &[false, true]), (BlendMode::Multiply, &[false])];
+    for (blend, previews) in cases {
+        let mut s = session();
+        let rect = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 180, "height": 180}));
+        let rect = NodeId(rect["id"].as_u64().unwrap());
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.color_mode = ColorMode::Cmyk;
+        doc.node_mut(rect).unwrap().appearance = Appearance::basic(cyan.clone(), Paint::None, 0.0).into();
+        let backdrop = doc.clone();
+
+        let line = run(&mut s, "shape.line", json!({"x1": 30, "y1": 100, "x2": 170, "y2": 100}));
+        let line = NodeId(line["id"].as_u64().unwrap());
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 140.0, 20.0)), Appearance::basic(yellow.clone(), Paint::None, 0.0));
+        art.blend = blend;
+        let brush = Brush { name: "Bar".into(), kind: BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() }) };
+        vectorcraft_brush::store(doc, &[brush]);
+        let line_art = doc.node_mut(line).unwrap();
+        line_art.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+        let stroke = line_art.appearance.stroke_mut().unwrap();
+        stroke.brush = Some("Bar".into());
+        stroke.overprint = true;
+        stroke.opacity = 0.5;
+        let live = s.doc().unwrap().doc.clone();
+
+        run(&mut s, "object.expandBrush", json!({"ids": [line.0]}));
+        let expanded = &s.doc().unwrap().doc;
+        for &overprint_preview in previews {
+            let opts = RenderOptions { background: Some([255; 4]), artboards: false, overprint_preview, ..Default::default() };
+            let draw = |doc: &Document| Renderer::new().render_region_with(doc, region, 1.0, &opts);
+            let before = draw(&live);
+            assert!(differing(&before, &draw(&backdrop), 2) > 0, "{blend:?}, Overprint Preview {overprint_preview}: the stroke must draw");
+            assert_eq!(differing(&before, &draw(expanded), 2), 0, "{blend:?}, Overprint Preview {overprint_preview}");
+        }
+    }
+}
+
 /// Outlining the strokes of a linked path set to Subtract in a compound shape gives one linked object set
 /// to Subtract. The parts in it have neither, also those of the copies that a Transform effect with Scale
 /// Strokes & Effects makes.
