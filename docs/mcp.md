@@ -5258,7 +5258,7 @@ After `addPoint` without `ids`, `id` or `typePath` adds a point to several selec
 takes each gradient's newly added point, also when their point counts differ. Such an edit names no objects either: with
 `ids`, `id` or `typePath` it needs an `index`. After `splitLine`, or an `addPoint` that names its objects, an edit without
 `index` takes the new point's index in the first gradient for all of them, which can be an older point in a gradient with
-another point count. An explicit numeric index keeps its literal meaning.
+another point count. With type paths selected, it edits that point only in the frame and paint row on show. An explicit numeric index keeps its literal meaning.
 `opacity` and `spread` take 0 to 1, or a percentage up to 100, and `t` takes 0 to 1. A number outside its range is
 refused, also for the points of a paint's `freeform`. A saved step uses the nearest end of the range. With
 characters selected by the Type tool and no `ids`, `id` or `item`, `paint.editGradient`, `paint.setGradientGeom`,
@@ -16936,7 +16936,7 @@ and `layerRows`, the rows highlighted in the panel.
   with Ctrl/Cmd+Alt; both refused while an opacity mask is edited),
   `layer.delete {ids?}` (rows with what they hold; the
   last layer stays; it does not ask; when an object among them, shown or hidden, is on a locked artboard it is an error that lists up to 20
-  such objects, and nothing is deleted; guides, and new art there that is still selected, don't count), `ui.layerDelete {ids?|id?}` (the panel's trash, rows dropped on it, Delete
+  such objects, and nothing is deleted; an object in a group counts as its outermost group does; guides outside groups, and new art there that is still selected, don't count), `ui.layerDelete {ids?|id?}` (the panel's trash, rows dropped on it, Delete
   Selection, and Delete or Backspace on highlighted rows: when a layer or sublayer among the rows holds art, hidden,
   locked or nested art included, dialog `confirm` asks "Delete this layer and its artwork?" for one layer, else "Delete
   the selected items and their artwork?"; OK deletes the rows it asked about in that document, one undo step, and
