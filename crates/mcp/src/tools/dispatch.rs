@@ -386,6 +386,9 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
                     let result = b.call("engine.execute", json!({"command":id,"params":params}))?;
                     if let Some(group) = &mut group {
                         group.note_ended(Some(id), &params, &result);
+                        if goes_on(id, &params, &result) {
+                            background.push(results.len());
+                        }
                     }
                     Ok(result)
                 }
@@ -394,9 +397,6 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
         .unwrap_or_else(|e| Err(format!("internal error: {e}")));
         match result {
             Ok(v) => {
-                if atomic && goes_on(&step["id"], &step["params"], &v) {
-                    background.push(results.len());
-                }
                 let entry = json!({"ok": true, "result": v});
                 let size = entry.to_string().len();
                 if kept_bytes.saturating_add(size) > MAX_COMMAND_BATCH_BYTES {
@@ -440,13 +440,13 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
 /// Whether the work of `command`, run with `params`, goes on after its `reply`: in the background, or as the handler of a
 /// script palette's event, which the app runs once no undo group is open. A `command.batch` goes on when one of its steps
 /// does.
-fn goes_on(command: &Value, params: &Value, reply: &Value) -> bool {
-    let waits = match command.as_str() {
-        Some("script.palette.event") => reply["waiting"] == true,
-        Some("command.batch") => {
+fn goes_on(command: &str, params: &Value, reply: &Value) -> bool {
+    let waits = match command {
+        "script.palette.event" => reply["waiting"] == true,
+        "command.batch" => {
             let steps = params["commands"].as_array().into_iter().flatten();
             let replies = reply["results"].as_array().into_iter().flatten();
-            steps.zip(replies).any(|(step, reply)| goes_on(&step["command"], &step["params"], reply))
+            steps.zip(replies).any(|(step, reply)| goes_on(step["command"].as_str().unwrap_or_default(), &step["params"], reply))
         }
         _ => false,
     };

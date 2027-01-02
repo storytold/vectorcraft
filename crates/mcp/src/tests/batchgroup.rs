@@ -83,7 +83,10 @@ fn a_batch_whose_begin_and_end_are_lost_says_that_its_undo_step_may_be_open() {
 fn an_atomic_batch_lists_the_steps_that_go_on_in_the_background() {
     let event = json!({"palette": 1, "event": "click", "control": 1});
     let waiting = json!({"waiting": true, "merged": false, "waitingEvents": 1});
-    let nested = json!({"commands": [{"command": "edit.copy"}, {"command": "script.palette.event", "params": event}]});
+    let commands = json!([{"command": "edit.copy"}, {"command": "script.palette.event", "params": event}]);
+    let nested = json!({"commands": commands});
+    // The steps as an earlier step of the batch gave them.
+    let referred = json!({"commands": "$0.commands"});
     for (atomic, command, params, result, listed) in [
         (true, "ui.links.update", json!({}), json!({"background": true, "status": "Updating"}), json!([1])),
         (true, "ui.links.update", json!({}), json!({"updated": 1}), Value::Null),
@@ -92,6 +95,7 @@ fn an_atomic_batch_lists_the_steps_that_go_on_in_the_background() {
         (true, "script.palette.event", event.clone(), json!({"name": "Tools"}), Value::Null),
         (false, "script.palette.event", event, waiting.clone(), Value::Null),
         (true, "command.batch", nested.clone(), json!({"results": [{}, waiting]}), json!([1])),
+        (true, "command.batch", referred, json!({"results": [{}, waiting]}), json!([1])),
         (true, "command.batch", nested, json!({"results": [{}, {"name": "Tools"}]}), Value::Null),
         // The number of events that wait, as the list of the palettes has it.
         (true, "script.palettes", json!({}), json!({"palettes": [], "waiting": 1}), Value::Null),
@@ -100,7 +104,7 @@ fn an_atomic_batch_lists_the_steps_that_go_on_in_the_background() {
         let answer = |asked: &str, _: &Value| match asked {
             BEGIN => Ok(json!({"began": true})),
             _ if asked == command => Ok(result.clone()),
-            _ => Ok(json!({"ended": true})),
+            _ => Ok(json!({"ended": true, "commands": commands})),
         };
         let mut app = App { answer, asked: Vec::new() };
         let steps = json!([{"id": "edit.copy"}, {"id": command, "params": params}, {"id": "edit.copy"}]);

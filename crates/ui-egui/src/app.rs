@@ -298,7 +298,7 @@ impl VectorcraftApp {
             control_rotate_press: None,
             pointer_waits: Vec::new(),
             undo_group_heard: None,
-            undo_group_heard_before_wait: None,
+            undo_group_wait: None,
             request_arrived: None,
             context: 0,
             ui_ctx: None,

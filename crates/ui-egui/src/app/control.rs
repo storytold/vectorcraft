@@ -416,13 +416,13 @@ impl VectorcraftApp {
     fn end_idle_undo_group(&mut self, ctx: &egui::Context, ran: bool) {
         if self.session.undo_group_owner().is_none() {
             self.undo_group_heard = None;
-            self.undo_group_heard_before_wait = None;
+            self.undo_group_wait = None;
             return;
         }
         let busy = ran || self.undo_group_busy(ctx);
         let now = self.instant();
-        self.undo_group_heard_before_wait =
-            self.deferred_control.as_ref().and_then(|_| self.undo_group_heard_before_wait.or(self.undo_group_heard).or(Some(now)));
+        let waits = self.deferred_control.is_some();
+        self.undo_group_wait = waits.then(|| self.undo_group_wait.unwrap_or_else(|| (self.undo_group_heard.unwrap_or(now), now)));
         let heard = self.undo_group_heard.filter(|_| !busy).unwrap_or(now);
         let left = REPLY_DEADLINE.saturating_sub(now.saturating_duration_since(heard));
         // A group that could not be ended now waits as long again.
@@ -451,10 +451,14 @@ impl VectorcraftApp {
     }
 
     /// How long no control request had run or waited when the request that runs now arrived, at `arrived`. The time that
-    /// this request itself waited for a pass that could run it is no activity before it. `None` when nothing was heard yet.
+    /// this request itself waited for a pass that could run it is no activity before it, and no idle time either. `None`
+    /// when nothing was heard yet.
     fn undo_group_idle_before(&self, arrived: Instant) -> Option<std::time::Duration> {
-        let heard = self.undo_group_heard_before_wait.or(self.undo_group_heard)?;
-        Some(arrived.saturating_duration_since(heard))
+        if let Some((heard, since)) = self.undo_group_wait {
+            // A request without a deadline arrived when it was first read ([`Self::arrival`]).
+            return Some(arrived.min(since).saturating_duration_since(heard));
+        }
+        self.undo_group_heard.map(|heard| arrived.saturating_duration_since(heard))
     }
 
     /// When `req` arrived, which its deadline is [`REPLY_DEADLINE`] after. A request without a deadline arrives as it is
@@ -504,7 +508,7 @@ impl VectorcraftApp {
         if let Some(waited) = self.deferred_control.take() {
             return Some(waited);
         }
-        self.undo_group_heard_before_wait = None;
+        self.undo_group_wait = None;
         let mut req = self.channel.as_mut().and_then(ControlChannel::next_request)?;
         self.outside.asked = control::take_any_file(&mut req);
         Some(req)

@@ -2842,7 +2842,8 @@ fn a_request_that_waited_in_the_queue_counts_from_its_arrival() {
 }
 
 /// A request that waits for a frame counts as idle time what passed before it arrived. The wait itself neither hides that
-/// time nor adds to it, and the next request that waits counts from the one that ran before it.
+/// time nor adds to it, also for a request without a deadline, and the next request that waits counts from the one that ran
+/// before it.
 #[test]
 fn a_request_that_waits_for_a_frame_counts_the_idle_time_before_it() {
     let begin = ("edit.undoGroup.begin", json!({"owner": "b"}));
@@ -2857,26 +2858,29 @@ fn a_request_that_waits_for_a_frame_counts_the_idle_time_before_it() {
         (vec![(9.0, 15.0, &draw), (24.0, 30.0, &begin)], Some("a")),
         (vec![(9.0, 15.0, &draw), (25.0, 30.0, &begin)], Some("b")),
     ] {
-        let (mut app, tx) = controlled();
-        let ctx = app.ui_ctx().clone().expect("the app's window");
-        app.now_override = Some(0.0);
-        execute(&mut app, &tx, "edit.undoGroup.begin", json!({"owner": "a"}));
-        for (arrived, run, (command, params)) in &requests {
-            app.now_override = Some(*arrived);
-            let (mut req, reply) = ControlRequest::new("engine.execute", json!({"command": command, "params": params}));
-            req.deadline = Some(app.instant() + craft::automation::control::REPLY_DEADLINE);
-            tx.send(req).unwrap();
-            app.menus.set_behind(true);
-            app.run_control(&ctx);
-            assert!(reply.try_recv().is_err(), "{requests:?}: the request waits for a frame");
-            assert_eq!(app.session.undo_group_owner(), Some("a"), "{requests:?}: the group stays open during the wait");
-            app.menus.set_behind(false);
-            app.now_override = Some(*run);
-            app.run_control(&ctx);
-            let r = reply.try_recv().expect("the request has its reply");
-            assert_eq!(r["ok"], true, "{requests:?}: {r}");
+        for deadline in [true, false] {
+            let case = format!("{requests:?}, deadline: {deadline}");
+            let (mut app, tx) = controlled();
+            let ctx = app.ui_ctx().clone().expect("the app's window");
+            app.now_override = Some(0.0);
+            execute(&mut app, &tx, "edit.undoGroup.begin", json!({"owner": "a"}));
+            for (arrived, run, (command, params)) in &requests {
+                app.now_override = Some(*arrived);
+                let (mut req, reply) = ControlRequest::new("engine.execute", json!({"command": command, "params": params}));
+                req.deadline = deadline.then(|| app.instant() + craft::automation::control::REPLY_DEADLINE);
+                tx.send(req).unwrap();
+                app.menus.set_behind(true);
+                app.run_control(&ctx);
+                assert!(reply.try_recv().is_err(), "{case}: the request waits for a frame");
+                assert_eq!(app.session.undo_group_owner(), Some("a"), "{case}: the group stays open during the wait");
+                app.menus.set_behind(false);
+                app.now_override = Some(*run);
+                app.run_control(&ctx);
+                let r = reply.try_recv().expect("the request has its reply");
+                assert_eq!(r["ok"], true, "{case}: {r}");
+            }
+            assert_eq!(app.session.undo_group_owner(), owner, "{case}");
         }
-        assert_eq!(app.session.undo_group_owner(), owner, "{requests:?}");
     }
 }
 

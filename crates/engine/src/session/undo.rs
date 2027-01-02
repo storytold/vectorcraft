@@ -93,18 +93,18 @@ impl Session {
 
     /// The indexes of the open documents that the group of `edit.undoGroup.begin` holds.
     pub(crate) fn begun_undo_group_documents(&self) -> Vec<usize> {
-        let holds = |st: &DocState| st.undo_group.as_ref().is_some_and(|group| group.explicit);
-        self.docs.iter().enumerate().filter(|(_, st)| holds(st)).map(|(index, _)| index).collect()
+        let held = self.docs.iter().enumerate().filter(|(_, st)| st.undo_group.as_ref().is_some_and(|group| group.explicit));
+        held.map(|(index, _)| index).collect()
     }
 
     /// Records the documents held by a group begun beside a step after the first command that opens any of them.
     /// Playback opens the group in later documents as they open.
     pub(super) fn journal_begin_beside_step(&mut self) {
-        let documents = self.begun_undo_group_documents();
-        let Some(begun) = self.explicit_undo_group.as_mut().filter(|begun| !begun.recorded) else { return };
-        if documents.is_empty() {
+        if self.explicit_undo_group.as_ref().is_none_or(|begun| begun.recorded) {
             return;
         }
+        let documents = self.begun_undo_group_documents();
+        let Some(begun) = self.explicit_undo_group.as_mut().filter(|_| !documents.is_empty()) else { return };
         begun.recorded = true;
         let names = [("label", &begun.label), ("owner", &begun.owner)];
         let mut params: serde_json::Map<_, _> =
