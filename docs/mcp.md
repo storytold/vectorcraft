@@ -15430,7 +15430,8 @@ regions that overprint or keep alpha, into that margin, or from one line of type
 area also keeps its own outline when the extended outline cannot be resolved, when a spread gradient would exceed the
 output limits over the larger area, or when the group is so complex that the work limit for it is reached.
 A placed document flattens as the art it shows. A fill or stroke of its own is not drawn, so it does not change the flat
-art. Subject to the raster/vector balance, solid paths become regions, eligible gradients stay gradient-filled as above, and other complex parts become an image. An affected group clipped by a filled or
+art. Its unlinked opacity masks show the same as on the canvas, where an Offset Path on a group around it does not change
+them. Subject to the raster/vector balance, solid paths become regions, eligible gradients stay gradient-filled as above, and other complex parts become an image. An affected group clipped by a filled or
 stroked path that paints no brush stroke is rasterized to preserve that paint and its clipping boundary. With `balance: 0`
 and `clipComplexRegions: false`, the whole affected group is rasterized, including solid paths. Object and paint
 transparency inside placed art, including symbols, pattern tiles, and outlined brush strokes, counts. In a pattern tile
