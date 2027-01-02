@@ -3723,10 +3723,12 @@ styles and brushes.
 The folders are `%SystemRoot%\System32\spool\drivers\color` on Windows, the `ColorSync/Profiles` folders of `/System/Library`,
 `/Library` and `~/Library` on macOS, and `/usr/share/color/icc`, `/usr/local/share/color/icc`, `~/.local/share/icc` and
 `~/.color/icc` on Linux, each with up to 3 levels of subfolders. They are read at most every 5 seconds, or at once with `rescan: true`,
-which reads every file again. One reading looks at 100,000 entries and 1,000 files of up to 32 MB each; `warnings` says what was left
-out or could not be read, and the Separations Preview panel shows the same warnings. Edit › Color Settings, Assign Profile, Document
+which reads every file again. One reading looks at 100,000 entries and 1,000 files of up to 32 MB each. `warnings` names the folders and
+files that could not be read and says when a reading reached one of the two counts or, on Windows, the limit on checks for two paths
+of one file, and the Separations Preview panel shows the same warnings. A larger file, a file without a usable RGB or CMYK profile, a profile with the name of a built-in one or of another
+installed one, and deeper subfolders are left out without a warning. Edit › Color Settings, Assign Profile, Document
 Setup, Proof Setup and the profile lists of the export dialogs offer these profiles, and every command that takes a profile
-name accepts them. `edit.colorSettings` marks them with `"system": true`. A built-in profile or one of `color.loadProfile` keeps its name over an
+name accepts them, except `color.removeProfile`: the file of an installed profile is removed in the operating system. `edit.colorSettings` marks them with `"system": true`. A built-in profile or one of `color.loadProfile` keeps its name over an
 installed one. A profile that is in use stays as it was first read until the app starts again. A native file that carries a
 profile with the name of an installed one, but other contents, keeps its own. Installed profiles are not listed in the web build,
 in an `mcp` session that runs without a window, in an app started with `--control`, and in a window that agents may use; that
@@ -25052,7 +25054,8 @@ also before its formats are published. When the formats could not be written (an
 or refused the write), Paste uses the internal clipboard while the saved clipboard text still matches. A paste
 into a text field or type takes the copy's text, or nothing when the formats have no text. On macOS a later copy of the
 same text is noticed too, by the pasteboard's change count. Elsewhere the app notices a later
-copy only when it changes the clipboard's text. Paste reads the system clipboard when it held only a picture, or
+copy only when it changes the clipboard's text or, after a failed write that emptied the clipboard, when it puts
+other formats there, such as a picture alone. Paste reads the system clipboard when it held only a picture, or
 nothing that could be read, at the failed write. Once a paste has read the changed text, the older text coming back
 does not restore the copy. While a
 text field or the Type tool has the keyboard, the app waits for them. On Windows, editor paste shortcuts read
