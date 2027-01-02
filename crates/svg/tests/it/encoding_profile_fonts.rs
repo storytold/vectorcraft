@@ -763,6 +763,9 @@ fn a_variation_selector_picks_no_form_for_a_standard_composer() {
     }
 }
 
+/// A selector after a soft hyphen picks the form in the font of the character before the hyphen, also where
+/// that font has no glyph for the selector and another one draws it. A selector in type that names another font
+/// picks none.
 #[test]
 fn standard_variation_warning_skips_a_soft_hyphen() {
     use vectorcraft_doc::Composer;
@@ -774,9 +777,14 @@ fn standard_variation_warning_skips_a_soft_hyphen() {
 
     let st = style(FAMILY, "Regular");
     let embed = ExportOptions { embed_fonts: true, ..Default::default() };
-    for written in ["क\u{fe00}", "क\u{ad}\u{fe00}"] {
+    let other = style("Source Sans 3", "Regular");
+    for (written, pairs, warned) in [
+        (vec![("क\u{fe00}", st.clone())], 2, true),
+        (vec![("क\u{ad}\u{fe00}", st.clone())], 2, true),
+        (vec![("क", st.clone()), ("\u{ad}\u{fe00}", other)], 1, false),
+    ] {
         let mut d = Document::new(300.0, 200.0);
-        let mut standard = text(Point::new(20.0, 60.0), &[(written, st.clone())]);
+        let mut standard = text(Point::new(20.0, 60.0), &written);
         let NodeKind::Text(t) = &mut standard.kind else { panic!("type") };
         t.edit_paras(Some(0..1), |p| p.composer = Composer::StandardEveryLine);
         add(&mut d, standard);
@@ -786,8 +794,9 @@ fn standard_variation_warning_skips_a_soft_hyphen() {
         add(&mut d, shaped);
 
         let o = export_full(&d, &embed, None);
-        assert_eq!(o.svg.matches("क\u{fe00}").count(), 2, "{}", o.svg);
-        assert!(o.warnings.iter().any(|w| w.contains(FAMILY) && w.contains("variation selectors")), "{written:?}: {:?}", o.warnings);
+        assert_eq!(o.svg.matches("क\u{fe00}").count(), pairs, "{}", o.svg);
+        let warnings = o.warnings.iter().filter(|w| w.contains(FAMILY) && w.contains("variation selectors")).count();
+        assert_eq!(warnings, usize::from(warned), "{pairs} pairs: {:?}", o.warnings);
     }
 }
 

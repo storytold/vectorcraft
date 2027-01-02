@@ -115,6 +115,9 @@ pub(super) fn used_fonts(t: &TextObject, lay: &TextLayout) -> Vec<UsedFont> {
         .collect();
     let mut used: Vec<UsedFont> = vec![];
     let mut places: HashMap<(u32, usize), Option<usize>> = HashMap::new();
+    // The characters with a selector in its own cluster: where each is, the first run that names the
+    // selector's font, and the two characters.
+    let mut apart: Vec<(usize, usize, (char, char))> = vec![];
     for (i, g) in lay.glyphs.iter().enumerate().filter(|(_, g)| g.image.is_none() && g.colour.is_none()) {
         let (Some(st), Some(&run)) = (t.runs.get(g.run).map(|r| &r.style), first.get(g.run)) else { continue };
         let place = *places.entry((g.font_id, run)).or_insert_with(|| {
@@ -150,14 +153,33 @@ pub(super) fn used_fonts(t: &TextObject, lay: &TextLayout) -> Vec<UsedFont> {
         {
             let pair: String = [base, selector].into_iter().collect();
             if variation_sequences(&pair).next().is_some()
-                && let Some(run) = t.runs.get(run_ends.partition_point(|&end| end <= line.start + offset))
-                && let Some(base) = shown_text(base.encode_utf8(&mut [0; 4]), &run.style).chars().next_back()
+                && let Some(named) = t.runs.get(run_ends.partition_point(|&end| end <= line.start + offset))
+                && let Some(base) = shown_text(base.encode_utf8(&mut [0; 4]), &named.style).chars().next_back()
             {
-                chars.plain_sequences.insert((base, selector));
+                apart.push((line.start + offset, run, (base, selector)));
             }
         }
     }
+    if apart.is_empty() {
+        return used;
+    }
+    // The selector can be drawn in another font than the character, whose font has the form for the two.
+    let clusters = text_clusters(lay);
+    for (at, run, sequence) in apart {
+        let drawn = clusters.range(..=at).next_back().map(|(_, g)| g).filter(|g| at < g.byte + g.len);
+        let Some(g) = drawn.filter(|g| g.image.is_none() && g.colour.is_none() && first.get(g.run) == Some(&run)) else { continue };
+        if let Some(font) = places.get(&(g.font_id, run)).copied().flatten().and_then(|place| used.get_mut(place)) {
+            font.chars.plain_sequences.insert(sequence);
+        }
+    }
     used
+}
+
+/// A glyph of each cluster of the text that `lay` sets, by the byte offset where the cluster starts.
+/// List markers and the hyphens at line ends are not in the text.
+fn text_clusters(lay: &TextLayout) -> BTreeMap<usize, &PositionedGlyph> {
+    let in_text = lay.glyphs.iter().enumerate().filter(|&(i, g)| g.len > 0 && lay.marker_text(i).is_none());
+    in_text.map(|(_, g)| (g.byte, g)).collect()
 }
 
 /// The ids of the fonts whose layout features some type of `doc` needs. That can be more than the file holds
