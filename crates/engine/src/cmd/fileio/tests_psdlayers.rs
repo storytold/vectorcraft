@@ -3693,19 +3693,21 @@ fn a_solid_color_shape_follows_the_rgb_policy() {
 fn a_solid_color_shape_in_the_documents_rgb_space_keeps_its_numbers() {
     use super::tests_psdread::{icc_resource, near};
     use vectorcraft_color::cms;
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdlayers::a_solid_color_shape_in_the_documents_rgb_space_keeps_its_numbers") {
+        return;
+    }
     let icc = icc_resource(&cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap());
     let green = shape_of("Shape", &[(b"Rd  ", 0.0), (b"Grn ", 255.0), (b"Bl  ", 0.0)]);
     let f = file_in(16, 16, &[layer("Pixels", [0, 0, 2, 2], [0, 255, 0, 255]), green], 8, (false, false), 3, &icc);
     for rgb_policy in [cms::Policy::Off, cms::Policy::PreserveEmbedded, cms::Policy::Convert] {
-        let settings = cms::ColorSettings { rgb: cms::WIDE_GAMUT_RGB.into(), rgb_policy, ..Default::default() };
-        let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
-        let (s, r) = cms::with_active(std::sync::Arc::clone(&active), || open(&f, json!({})));
+        cms::set_active(&cms::ColorSettings { rgb: cms::WIDE_GAMUT_RGB.into(), rgb_policy, ..Default::default() }).unwrap();
+        let (s, r) = open(&f, json!({}));
         assert_eq!((&r["warnings"], s.doc().unwrap().is_dirty()), (&json!([]), false), "{rgb_policy:?}");
         let opened = [0, 1].map(|i| {
             let d = &s.doc().unwrap().doc;
             numbers_of(d, &d.layers[i].children().unwrap()[0])
         });
-        let (s, r) = cms::with_active(active, || place(&f, json!({"layers": true})));
+        let (s, r) = place(&f, json!({"layers": true}));
         let r = r.unwrap();
         assert_eq!(r["warnings"], json!([]), "{rgb_policy:?}");
         let group = placed(&s, &r);
@@ -3784,17 +3786,19 @@ fn placing_untagged_psd_layers_keeps_rgb_numbers_in_the_documents_profile() {
 fn a_solid_color_shape_keeps_a_color_outside_srgb_in_a_larger_rgb_space() {
     use super::tests_psdread::{icc_resource, near};
     use vectorcraft_color::cms;
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdlayers::a_solid_color_shape_keeps_a_color_outside_srgb_in_a_larger_rgb_space") {
+        return;
+    }
     let icc = icc_resource(&cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap());
     let green = shape_of("Shape", &[(b"Rd  ", 0.0), (b"Grn ", 255.0), (b"Bl  ", 0.0)]);
     let f = file_in(16, 16, &[layer("Pixels", [0, 0, 2, 2], [0, 255, 0, 255]), green], 8, (false, false), 3, &icc);
     // The numbers of the pixels and of the shape, opened and then placed.
     let colors = |rgb_policy| {
-        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), rgb_policy, ..Default::default() };
-        let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
-        let (s, _) = cms::with_active(std::sync::Arc::clone(&active), || open(&f, json!({})));
+        cms::set_active(&cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), rgb_policy, ..Default::default() }).unwrap();
+        let (s, _) = open(&f, json!({}));
         let d = &s.doc().unwrap().doc;
         let opened = [0, 1].map(|i| numbers_of(d, &d.layers[i].children().unwrap()[0]));
-        let (s, r) = cms::with_active(active, || place(&f, json!({"layers": true})));
+        let (s, r) = place(&f, json!({"layers": true}));
         let group = placed(&s, &r.unwrap());
         [opened, [0, 1].map(|i| numbers_of(&s.doc().unwrap().doc, &group.children().unwrap()[i]))]
     };
@@ -3816,13 +3820,15 @@ fn a_solid_color_shape_keeps_a_color_outside_srgb_in_a_larger_rgb_space() {
 fn a_solid_color_shape_that_cannot_be_converted_keeps_its_color_with_a_warning() {
     use super::tests_psdread::{icc_resource, near, one_way_rgb_profile};
     use vectorcraft_color::cms;
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdlayers::a_solid_color_shape_that_cannot_be_converted_keeps_its_color_with_a_warning") {
+        return;
+    }
     let icc = one_way_rgb_profile();
     let f = file_in(16, 16, &[shape_of("Shape", &CRIMSON)], 8, (false, false), 3, &icc_resource(&icc));
     let own = cms::IccProfile::from_bytes(None, &icc).unwrap();
     let crimson = [200.0, 40.0, 90.0].map(|v: f32| v / 255.0);
     let [r, g, b] = own.to_srgb(&crimson, cms::Intent::RelativeColorimetric).unwrap().map(|v| (v * 255.0).round() as u8);
-    let settings = cms::ColorSettings { intent: cms::Intent::Saturation, rgb_policy: cms::Policy::Convert, ..Default::default() };
-    let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+    cms::set_active(&cms::ColorSettings { intent: cms::Intent::Saturation, rgb_policy: cms::Policy::Convert, ..Default::default() }).unwrap();
     let check = |how: &str, s: &Session, shape: &Node, reply: &Value| {
         let got = numbers_of(&s.doc().unwrap().doc, shape);
         assert!(near(got, [r, g, b, 255], 1), "{how}: {got:?}, not {:?}", [r, g, b]);
@@ -3830,11 +3836,11 @@ fn a_solid_color_shape_that_cannot_be_converted_keeps_its_color_with_a_warning()
         assert_eq!(warnings.len(), 1, "{how}: {warnings:?}");
         assert!(warnings[0].as_str().unwrap().contains("did not change the image"), "{how}: {warnings:?}");
     };
-    let (s, reply) = cms::with_active(std::sync::Arc::clone(&active), || open(&f, json!({})));
+    let (s, reply) = open(&f, json!({}));
     let opened = s.doc().unwrap();
     check("opened", &s, &opened.doc.layers[0].children().unwrap()[0], &reply);
     assert!(!opened.is_dirty(), "no color was converted");
-    let (s, reply) = cms::with_active(active, || place(&f, json!({"layers": true})));
+    let (s, reply) = place(&f, json!({"layers": true}));
     let reply = reply.unwrap();
     check("placed", &s, &placed(&s, &reply).children().unwrap()[0], &reply);
 }
@@ -3920,10 +3926,12 @@ fn a_cmyk_color_shape_follows_the_cmyk_policy() {
 fn a_cmyk_color_shape_that_cannot_be_converted_keeps_its_inks_with_a_warning() {
     use super::tests_psdread::{icc_resource, one_way_ink_profile};
     use vectorcraft_color::{Color, cms};
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdlayers::a_cmyk_color_shape_that_cannot_be_converted_keeps_its_inks_with_a_warning") {
+        return;
+    }
     let shape = shape_of("Shape", &[(b"Cyn ", 25.0), (b"Mgnt", 50.0), (b"Ylw ", 75.0), (b"Blck", 10.0)]);
     let f = cmyk_file(16, 16, &[shape], 8, &icc_resource(&one_way_ink_profile()));
-    let settings = cms::ColorSettings { intent: cms::Intent::Saturation, cmyk_policy: cms::Policy::Convert, ..Default::default() };
-    let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+    cms::set_active(&cms::ColorSettings { intent: cms::Intent::Saturation, cmyk_policy: cms::Policy::Convert, ..Default::default() }).unwrap();
     let check = |how: &str, shape: &Node, reply: &Value| {
         let color = path_of(shape).1;
         let Color::Cmyk { c, m, y, k } = color else { panic!("{how}: {color:?}") };
@@ -3932,11 +3940,11 @@ fn a_cmyk_color_shape_that_cannot_be_converted_keeps_its_inks_with_a_warning() {
         assert_eq!(warnings.len(), 1, "{how}: {warnings:?}");
         assert!(warnings[0].as_str().unwrap().contains("did not change the image"), "{how}: {warnings:?}");
     };
-    let (s, reply) = cms::with_active(std::sync::Arc::clone(&active), || open(&f, json!({})));
+    let (s, reply) = open(&f, json!({}));
     let opened = s.doc().unwrap();
     check("opened", &opened.doc.layers[0].children().unwrap()[0], &reply);
     assert!(!opened.is_dirty(), "no color was converted");
-    let (s, reply) = cms::with_active(active, || place(&f, json!({"layers": true})));
+    let (s, reply) = place(&f, json!({"layers": true}));
     let reply = reply.unwrap();
     check("placed", &placed(&s, &reply).children().unwrap()[0], &reply);
 }
@@ -4034,32 +4042,29 @@ fn an_assigned_profile_keeps_the_numbers_of_a_solid_color_shape() {
 fn a_solid_color_shape_takes_the_color_settings_in_force_when_it_comes_in() {
     use super::tests_psdread::{icc_resource, near, swapped_rgb_profile};
     use vectorcraft_color::cms;
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdlayers::a_solid_color_shape_takes_the_color_settings_in_force_when_it_comes_in") {
+        return;
+    }
     let f = file_in(16, 16, &[shape_of("Shape", &CRIMSON)], 8, (false, false), 3, &icc_resource(&swapped_rgb_profile()));
-    let under = |rgb: &str, rgb_policy| {
-        let settings = cms::ColorSettings { rgb: rgb.into(), rgb_policy, ..Default::default() };
-        std::sync::Arc::new(cms::Cms::new(&settings).unwrap())
-    };
+    let under = |rgb: &str, rgb_policy| cms::ColorSettings { rgb: rgb.into(), rgb_policy, ..Default::default() };
     let keeps = under(cms::SRGB, cms::Policy::PreserveEmbedded);
     let off = under(cms::SRGB, cms::Policy::Off);
     let wide = under(cms::WIDE_GAMUT_RGB, cms::Policy::PreserveEmbedded);
-    let [r, g, b] = wide.srgb_to_rgb([40.0, 200.0, 90.0].map(|v| v / 255.0)).map(|v| (v * 255.0).round() as u8);
+    let [r, g, b] = cms::Cms::new(&wide).unwrap().srgb_to_rgb([40.0, 200.0, 90.0].map(|v| v / 255.0)).map(|v| (v * 255.0).round() as u8);
     assert!(r.abs_diff(40) > 10, "the spaces differ: {r}, {g}, {b}");
     for (what, before, now, want, warned) in [
         ("to Off", &keeps, &off, [200, 40, 90, 255], 1),
         ("from Off", &off, &keeps, [40, 200, 90, 255], 0),
         ("another working space", &keeps, &wide, [r, g, b, 255], 0),
     ] {
-        let mut read = cms::with_active(std::sync::Arc::clone(before), || {
-            let mut read = read_for_open("layers.psd", &f, None, &json!({}), false, false).unwrap();
-            read.finish_read().unwrap();
-            read
-        });
+        cms::set_active(before).unwrap();
+        let mut read = read_for_open("layers.psd", &f, None, &json!({}), false, false).unwrap();
+        read.finish_read().unwrap();
         let mut s = Session::new();
-        let r = cms::with_active(std::sync::Arc::clone(now), || {
-            assert!(read.read_left(), "{what}");
-            read.finish_read().unwrap();
-            open_read(&mut s, read).unwrap()
-        });
+        cms::set_active(now).unwrap();
+        assert!(read.read_left(), "{what}");
+        read.finish_read().unwrap();
+        let r = open_read(&mut s, read).unwrap();
         assert_eq!(r["warnings"].as_array().unwrap().len(), warned, "{what}: {r}");
         let d = &s.doc().unwrap().doc;
         let got = numbers_of(d, &d.layers[0].children().unwrap()[0]);
@@ -4068,8 +4073,10 @@ fn a_solid_color_shape_takes_the_color_settings_in_force_when_it_comes_in() {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
         let p = json!({"name": "layers.psd", "dataBase64": vectorcraft_format::base64_encode(&f), "layers": true});
-        let read = cms::with_active(std::sync::Arc::clone(before), || s.prepare_place(&p).unwrap().read().unwrap());
-        let r = cms::with_active(std::sync::Arc::clone(now), || s.place_read(read).unwrap());
+        cms::set_active(before).unwrap();
+        let read = s.prepare_place(&p).unwrap().read().unwrap();
+        cms::set_active(now).unwrap();
+        let r = s.place_read(read).unwrap();
         let got = numbers_of(&s.doc().unwrap().doc, &placed(&s, &r).children().unwrap()[0]);
         assert!(near(got, want, 1), "{what}, placed: {got:?}, not {want:?}");
     }
