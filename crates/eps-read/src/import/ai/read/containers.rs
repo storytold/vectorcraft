@@ -5612,17 +5612,22 @@ impl<'a> Reader<'a> {
         // Each way to draw it takes a check, until one draws alike or its effects need more than is left
         // for them: as its data gives it, mapped from the box of the symbols' art where it holds instances
         // and then from the box the document measures them by, each with the strokes of its paths at their
-        // own weight too, then all on the grid the file saves for a warp, which a warp that was scaled may
-        // need, since its data keeps its contents at another size.
-        let mut ways = std::collections::VecDeque::new();
+        // own weight too, then all on the grid the file saves for a warp. The data of a warp that was scaled
+        // keeps its contents at another size: where the warp has the grid's shape at the grid's size, it is
+        // tried with its contents at that size too, first where every way can be checked.
+        let scaled = on_grid.as_ref().map(|grid| crate::import::ai::envelope::scaled_to_grid(&kind, grid)).unwrap_or_default();
+        let (mut others, mut own) = (vec![], None);
         for kind in std::iter::once(kind).chain(on_grid) {
             let from_art = symbols.as_ref().and_then(|symbols| symbols.mapped_from_art(&p.obj, &kind, scale));
             for kind in from_art.into_iter().chain([kind]) {
                 let unbent = crate::import::ai::envelope::unbent_strokes(&kind);
-                ways.push_back((kind, true));
-                ways.extend(unbent.map(|kind| (kind, true)));
+                others.push((kind, true));
+                others.extend(unbent.map(|kind| (kind, true)));
             }
+            own.get_or_insert(others.len());
         }
+        let ways = scaled.in_order(others, own.unwrap_or(0), self.envelope_checks, |kind| (kind, true));
+        let mut ways = std::collections::VecDeque::from(ways);
         let on_layer = (layer, symbols.as_ref());
         let (mut alike, mut nearest) = (false, crate::import::ai::envelope::Nearest::default());
         while !alike

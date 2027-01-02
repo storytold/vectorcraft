@@ -74,8 +74,8 @@ pub(crate) use envelope::{
     ClipBoxes, MASKED_LOOKS_DRAWN, SymbolArt, TypedSettled, WARPED_TYPE_KEPT, WarpedType, shown_bounds, undrawn, without_clear_art,
 };
 pub use envelope::{
-    CopyChecks, GridPoint as EnvelopeGridPoint, KEEP_STROKE_WEIGHT_KEY, MAX_CHECKED, PLUGIN as DEFORM_PLUGIN, WARPED_TYPE_DRAWN, WarpedTypeSave,
-    copies as transform_copies, last_copy_shows, outline as envelope_outline, replaceable, upright as envelope_upright, warps,
+    CopyChecks, GridPoint as EnvelopeGridPoint, KEEP_STROKE_WEIGHT_KEY, MAX_CHECKED, MAX_CONTENT_SCALE, PLUGIN as DEFORM_PLUGIN, WARPED_TYPE_DRAWN,
+    WarpedTypeSave, copies as transform_copies, last_copy_shows, outline as envelope_outline, replaceable, upright as envelope_upright, warps,
 };
 pub use envelope::{MAX_PAGE_COMPARISONS, compared_pages, page_comparisons};
 pub(crate) use envelope::{MAX_SOLID as ENVELOPE_MAX_SOLID, fitted_any};

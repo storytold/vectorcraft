@@ -797,6 +797,32 @@ fn pieces_of_brushes_without_room_are_not_made() {
     assert!((1..=5).contains(&cut) && left_out, "{cut} pieces");
 }
 
+/// The pieces of brushes made to measure the strokes in an envelope are bounded for all strokes
+/// together: with room for ten anchors, 40 strokes make no more pieces than they have number.
+#[test]
+fn pieces_made_to_measure_an_envelope_are_bounded() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let mut doc = Document::new(400.0, 100.0);
+    let points = [(0.0, 0.0), (400.0, 0.0), (0.0, 100.0), (400.0, 100.0)].map(Point::from).to_vec();
+    let mut content = vec![Arc::new(square(&mut doc, Rect::new(0.0, 0.0, 400.0, 100.0), Color::WHITE))];
+    for k in 0..40 {
+        let y = 30.0 + f64::from(k);
+        let line = shapes::line((20.0, y).into(), (180.0, y).into());
+        let mut line = Node::path(doc.alloc_id(), line, Appearance::basic(Paint::None, solid(Color::BLACK), 1.0));
+        line.appearance.stroke_mut().unwrap().brush = Some("Dots".into());
+        content.push(Arc::new(line));
+    }
+    let kind = Box::new(EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] });
+    let kind = NodeKind::Envelope { content, kind, fidelity: 50.0, editing: false, options: EnvelopeOptions::NEW, frame: Box::default() };
+    let envelope = Node::new(doc.alloc_id(), kind);
+    put(&mut doc, envelope);
+    writer::PIECES_MADE.with(|c| c.set(0));
+    let out = with_copied_anchors(10, || export_ai_editing(&doc, &opts()).unwrap());
+    let made = writer::PIECES_MADE.with(std::cell::Cell::get);
+    assert!((1..=40).contains(&made), "{made} pieces");
+    assert!(out.warnings.iter().any(|w| w == writer::ENVELOPES), "{:?}", out.warnings);
+}
+
 /// Id 0, which the pieces of brushes have, isn't taken for a symbol instance's.
 #[test]
 fn id_0_is_no_symbol_instance() {

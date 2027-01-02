@@ -41368,6 +41368,219 @@ fn a_stroked_straight_line_mapping_from_its_stroke_is_read_back() {
     assert!(options.bounds_margin.iter().zip(margin).all(|(a, b)| (a - b).abs() < 1e-4), "{:?} {margin:?}", options.bounds_margin);
 }
 
+/// A warp that was scaled and keeps its stroke weight maps from a box that its strokes, at that weight,
+/// don't give at the size of its contents. It is read back as the same warp, its contents at their size.
+#[test]
+fn a_scaled_warp_that_keeps_its_stroke_weight_is_read_back() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, WARP_NET, envelope_content_boxes, envelope_stroke_margin};
+    let flag = EnvelopeKind::Warp { style: "flag".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
+    for editing in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let options = EnvelopeOptions { keep_stroke_weight: true, ..EnvelopeOptions::NEW };
+        let mut envelope = envelope_node(&mut doc, flag.clone(), 50.0, editing, options);
+        let NodeKind::Envelope { content, options, .. } = &mut envelope.kind else { unreachable_envelope() };
+        for c in content.iter_mut() {
+            let c = Arc::make_mut(c);
+            c.appearance = Appearance::basic(c.appearance.fill_paint(), solid(Color::BLACK), 4.0).into();
+        }
+        let (stroked, plain) = envelope_content_boxes(content, Affine::IDENTITY).unwrap();
+        // The margins of contents twice as large.
+        options.bounds_margin = envelope_stroke_margin(stroked, plain).unwrap().map(|m| m / 2.0);
+        let margin = options.bounds_margin;
+        assert_eq!(margin, [1.0_f32 / 60.0, 1.0 / 60.0, 1.0 / 120.0, 1.0 / 120.0]);
+        doc.insert(Some(layer), usize::MAX, envelope).unwrap();
+        let (back, warnings, notes) = envelope_back(&doc);
+        assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "editing {editing}: {warnings:?}");
+        let NodeKind::Envelope { content, kind, editing: e, options, .. } = &back.kind else { panic!("editing {editing}: {back:#?} {notes:?}") };
+        assert!(same_envelope_kind(&flag, kind), "editing {editing}: {kind:?}");
+        assert_eq!((*e, options.keep_stroke_weight), (editing, true));
+        for (got, want) in options.bounds_margin.iter().zip(margin) {
+            assert!((got - want).abs() < 1e-4, "editing {editing}: {:?}", options.bounds_margin);
+        }
+        let b = envelope_content_boxes(content, Affine::IDENTITY).unwrap().1;
+        for (got, want) in [(b.x0, 40.0), (b.y0, 20.0), (b.x1, 160.0), (b.y1, 80.0)] {
+            assert!((got - want).abs() < 1e-2, "editing {editing}: {b:?}");
+        }
+        assert!((content[0].appearance.stroke_width() - 4.0).abs() < 1e-3, "editing {editing}: {}", content[0].appearance.stroke_width());
+    }
+}
+
+/// A scaled warp is read back too when the stroke that gives its margins lies inside the other contents,
+/// where it reaches past them only at a smaller size, or reaches further past them there. Margins that
+/// the stroke gives at no size, or only at less than a thousandth of the size, are written as drawn art,
+/// with a warning.
+#[test]
+fn a_scaled_warp_with_a_stroke_inside_its_contents_is_read_back() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, WARP_NET, envelope_content_boxes};
+    let flag = EnvelopeKind::Warp { style: "flag".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
+    // The stroked path lies 10 pt inside contents of 120 × 60 pt. At a quarter of the size a stroke of
+    // 10 pt reaches 2.5 pt past them, and at half the size one of 24 pt reaches 7 pt.
+    let (quarter, half) = ([2.5 / 15.0, 2.5 / 15.0, 2.5 / 30.0, 2.5 / 30.0], [7.0 / 30.0, 7.0 / 30.0, 7.0 / 60.0, 7.0 / 60.0]);
+    let rows: [(f64, [f32; 4], bool); 5] = [
+        (10.0, quarter, true),
+        (24.0, half, true),
+        (24.0, [7.0 / 30.0, 6.0 / 30.0, 7.0 / 60.0, 7.0 / 60.0], false),
+        (24.0, [-0.1; 4], false),
+        (0.001, [0.5, 0.5, 0.25, 0.25], false),
+    ];
+    for (weight, margin, live) in rows {
+        let what = format!("{weight} pt, {margin:?}");
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let options = EnvelopeOptions { keep_stroke_weight: true, bounds_margin: margin, ..EnvelopeOptions::NEW };
+        let mut envelope = envelope_node(&mut doc, flag.clone(), 50.0, false, options);
+        let mut inner = square(&mut doc, Rect::new(50.0, 30.0, 150.0, 70.0), Color::BLACK);
+        inner.appearance = Appearance::basic(Paint::None, solid(Color::BLACK), weight).into();
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+        content.push(Arc::new(inner));
+        doc.insert(Some(layer), usize::MAX, envelope).unwrap();
+        let (program, _, warnings) = saved_as(&doc, AiVersion::Current);
+        assert_eq!(warnings.iter().any(|w| w == writer::ENVELOPES), !live, "{what}: {warnings:?}");
+        assert_eq!(program.contains("(AIDeformStyle)"), live, "{what}");
+        if !live {
+            continue;
+        }
+        let (back, _, notes) = envelope_back(&doc);
+        let NodeKind::Envelope { content, kind, options, .. } = &back.kind else { panic!("{what}: {back:#?} {notes:?}") };
+        assert!(same_envelope_kind(&flag, kind), "{what}: {kind:?}");
+        assert!(options.keep_stroke_weight, "{what}");
+        for (got, want) in options.bounds_margin.iter().zip(margin) {
+            assert!((got - want).abs() < 1e-4, "{what}: {:?}", options.bounds_margin);
+        }
+        let b = envelope_content_boxes(content, Affine::IDENTITY).unwrap().1;
+        for (got, want) in [(b.x0, 40.0), (b.y0, 20.0), (b.x1, 160.0), (b.y1, 80.0)] {
+            assert!((got - want).abs() < 1e-2, "{what}: {b:?}");
+        }
+        assert!((content[2].appearance.stroke_width() - weight).abs() < 1e-3, "{what}: {}", content[2].appearance.stroke_width());
+    }
+}
+
+/// A scaled warp that keeps its stroke weight and holds a stroke that the data holds as a filled outline,
+/// also one that a clipping group cuts, is written as its drawn art, with a warning: scaled back with the
+/// contents, the outline would have another weight.
+#[test]
+fn a_scaled_warp_with_outlined_strokes_is_written_as_drawn() {
+    use vectorcraft_doc::StrokeAlign;
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, WARP_NET, envelope_content_boxes, envelope_stroke_margin};
+    let black = |align| {
+        let stroke = StrokeLayer { align, ..StrokeLayer::new(solid(Color::BLACK), 4.0) };
+        Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() }
+    };
+    for (clipped, align, live) in [
+        (false, StrokeAlign::Center, true),
+        (false, StrokeAlign::Outside, false),
+        (true, StrokeAlign::Center, true),
+        (true, StrokeAlign::Outside, false),
+    ] {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let flag = EnvelopeKind::Warp { style: "flag".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
+        let options = EnvelopeOptions { keep_stroke_weight: true, ..EnvelopeOptions::NEW };
+        let mut envelope = envelope_node(&mut doc, flag, 50.0, false, options);
+        let NodeKind::Envelope { content, options, .. } = &mut envelope.kind else { unreachable_envelope() };
+        for c in content.iter_mut() {
+            Arc::make_mut(c).appearance = black(if clipped { StrokeAlign::Center } else { align }).into();
+        }
+        if clipped {
+            let edge = clipping(&mut doc, shapes::rectangle(Rect::new(70.0, 30.0, 130.0, 70.0)));
+            let mut member = square(&mut doc, Rect::new(80.0, 40.0, 120.0, 60.0), Color::BLACK);
+            member.appearance = black(align).into();
+            content.push(Arc::new(group(&mut doc, vec![edge, member], true)));
+        }
+        let (stroked, plain) = envelope_content_boxes(content, Affine::IDENTITY).unwrap();
+        options.bounds_margin = envelope_stroke_margin(stroked, plain).unwrap().map(|m| m / 2.0);
+        doc.insert(Some(layer), usize::MAX, envelope).unwrap();
+        let (program, _, warnings) = saved_as(&doc, AiVersion::Current);
+        assert_eq!(warnings.iter().any(|w| w == writer::ENVELOPES), !live, "clipped {clipped}, {align:?}: {warnings:?}");
+        assert_eq!(program.contains("(AIDeformStyle)"), live, "clipped {clipped}, {align:?}");
+    }
+}
+
+/// A stroke that the data holds as a filled outline is part of the box that an envelope maps from when
+/// it is read back. Where the outline reaches past that box, the envelope is written as its drawn art,
+/// with a warning. Where it doesn't, the envelope is written live: a stroke inside its path or inside
+/// the other contents, and a gradient stroke from version 16 on, which stays a stroke.
+#[test]
+fn an_envelope_that_outlined_strokes_enlarge_is_written_as_drawn() {
+    use vectorcraft_doc::StrokeAlign;
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeMap, EnvelopeOptions, WARP_NET};
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let stops = [(0.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5), (1.0, Color::rgb(0.0, 1.0, 0.0), 1.0, 0.5)];
+    let graded = StrokeLayer::new(gradient_paint(ramp(GradientKind::Linear, &stops), None, None), 4.0);
+    let sided = |align| StrokeLayer { align, ..StrokeLayer::new(solid(Color::BLACK), 4.0) };
+    let (outside, inside) = (sided(StrokeAlign::Outside), sided(StrokeAlign::Inside));
+    let nib = brush_line("Flat", 2.0);
+    // On the open path, one dash at its start: the end that reaches the box's side is in the gap.
+    let dashed = StrokeLayer { dash: Some(vectorcraft_doc::Dash { pattern: vec![10.0, 1000.0], ..Default::default() }), ..graded.clone() };
+    let (edge, middle) = (Rect::new(40.0, 20.0, 100.0, 80.0), Rect::new(80.0, 40.0, 120.0, 60.0));
+    // A flag moves each point straight up or down, and a low one by little. So the gradient keeps its box
+    // across, and an outline bent with the contents has nearly the width of a stroke drawn after the
+    // bend. The reader then compares two looks that differ only if the boxes do.
+    let flag = EnvelopeKind::Warp { style: "flag".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
+    let current = AiVersion::Current;
+    let rows = [
+        ("gradient", &graded, edge, "path", AiVersion::V15, false),
+        ("gradient", &graded, edge, "path", AiVersion::V14, false),
+        ("gradient", &graded, edge, "group", AiVersion::V15, false),
+        ("gradient", &graded, edge, "envelope", AiVersion::V15, false),
+        ("gradient", &graded, middle, "path", AiVersion::V15, true),
+        ("gradient", &graded, edge, "path", current, true),
+        ("dashed gradient", &dashed, edge, "open path", AiVersion::V15, false),
+        ("outside", &outside, edge, "path", current, false),
+        ("inside", &inside, edge, "path", current, true),
+        ("brushed", &nib, edge, "path", current, false),
+        ("brushed", &nib, middle, "path", current, true),
+    ];
+    for (name, stroke, at, holder, version, live) in rows {
+        for distort_appearance in [true, false] {
+            let what = format!("{name} {holder} at {at:?}, {version:?}, Distort Appearance {distort_appearance}");
+            let mut doc = Document::new(200.0, 100.0);
+            vectorcraft_brush::store(&mut doc, &nibs());
+            let layer = doc.layers[0].id;
+            let mut member = square(&mut doc, at, red);
+            let items = vec![AppearanceItem::Fill(FillLayer::new(solid(red))), AppearanceItem::Stroke(stroke.clone())];
+            member.appearance = Appearance { items, ..Appearance::default() }.into();
+            let options = EnvelopeOptions { distort_appearance, ..EnvelopeOptions::NEW };
+            let member = match holder {
+                "group" => Node::group(doc.alloc_id(), vec![Arc::new(member)]),
+                "open path" => {
+                    let points = [(100.0, 40.0), (100.0, 60.0), (40.0, 60.0)].map(kurbo::Point::from);
+                    let look = Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], ..Appearance::default() };
+                    Node::path(doc.alloc_id(), PathData::single(craft_geom::SubPath::polyline(&points, false)), look)
+                }
+                "envelope" => {
+                    let points = [(at.x0, at.y0), (at.x1, at.y0), (at.x0, at.y1), (at.x1, at.y1)].map(kurbo::Point::from).to_vec();
+                    let flat = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+                    let mut inner = envelope_node(&mut doc, flat, 50.0, false, options);
+                    let NodeKind::Envelope { content, .. } = &mut inner.kind else { unreachable_envelope() };
+                    *content = vec![Arc::new(member)];
+                    inner
+                }
+                _ => member,
+            };
+            let mut envelope = envelope_node(&mut doc, flag.clone(), 50.0, false, options);
+            let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+            *content = vec![Arc::new(square(&mut doc, Rect::new(60.0, 20.0, 160.0, 80.0), red)), Arc::new(member)];
+            if at == middle {
+                content[0] = Arc::new(square(&mut doc, Rect::new(40.0, 20.0, 160.0, 80.0), red));
+            }
+            let src = EnvelopeMap::of(&envelope).unwrap().src();
+            doc.insert(Some(layer), usize::MAX, envelope).unwrap();
+            let (program, back, warnings) = saved_as(&doc, version);
+            assert_eq!(warnings.iter().any(|w| w == writer::ENVELOPES), !live, "{what}: {warnings:?}");
+            assert_eq!(program.contains("(AIDeformStyle)"), live, "{what}");
+            if live {
+                let back = &back.layers[0].children().unwrap()[0];
+                assert!(matches!(&back.kind, NodeKind::Envelope { kind, .. } if same_envelope_kind(&flag, kind)), "{what}: {back:#?}");
+                let read = EnvelopeMap::of(back).unwrap_or_else(|| panic!("{what}: {back:#?}")).src();
+                assert!((read.origin() - src.origin()).hypot() < 1e-2, "{what}: {read:?}");
+                assert!((read.width() - src.width()).abs() < 1e-2 && (read.height() - src.height()).abs() < 1e-2, "{what}: {read:?}");
+            }
+        }
+    }
+}
+
 /// A test's stand-in for a node that must be an envelope.
 fn unreachable_envelope() -> ! {
     panic!("not an envelope")

@@ -23,9 +23,10 @@
 //! the option by the drawn art. In Edit Contents, the group holds the contents and the dictionary
 //! holds the mesh. If a mesh or top object draws its contents at the right size but in a different
 //! place, the reader also tries moving its grid onto the drawn art. A top
-//! object's outline is the edge of its one-patch mesh. A warp's mesh is a grid of its shape: a warp
-//! of type whose own warp doesn't come out as drawn opens as a mesh envelope on that grid where that
-//! does. Symbol instances in the contents are drawn as their symbols' art, and the envelope maps from the
+//! object's outline is the edge of its one-patch mesh. A warp's mesh is a grid of its shape. A warp that
+//! was scaled keeps its contents at their first size in the file: the reader scales them to where the
+//! warp has the shape of the grid. A warp that doesn't come out as drawn with that either opens as a mesh
+//! envelope on that grid where that does. Symbol instances in the contents are drawn as their symbols' art, and the envelope maps from the
 //! box of that art where the drawn art does ([`super::envelope_symbols`]). An envelope whose parts don't
 //! read, or that doesn't come out as drawn, keeps its drawn art.
 
@@ -36,13 +37,13 @@ use craft_geom::PathData;
 use kurbo::{Affine, BezPath, Point, Rect, Shape as _, Vec2};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::live::{
-    CornerAxes, EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, PreserveShape, default_fidelity, envelope_content_boxes,
-    envelope_content_boxes_with, envelope_margin_lengths, envelope_stroke_margin,
+    CornerAxes, EnvelopeKind, EnvelopeMap, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, PreserveShape, default_fidelity,
+    envelope_content_boxes, envelope_content_boxes_with, envelope_margin_lengths, envelope_stroke_margin,
 };
 use vectorcraft_doc::random_transform::{flag, num, number};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Arrowhead, CustomArrowhead, Document, Effect, ImageBlob, Knockout, LayerColor, LineCap, Node, NodeId, NodeKind,
-    PatternDef, StrokeAlign, StrokeLayer, SymbolBoxes,
+    PatternDef, Scaling, StrokeAlign, StrokeLayer, SymbolBoxes, TransformedMasks,
 };
 use vectorcraft_effects::EffectWork;
 use vectorcraft_render::Rendered;
@@ -389,6 +390,16 @@ const MAX_GRID: u32 = 50;
 /// How far, in points over width and height together, a saved size may lie from the contents'
 /// bounds with their strokes and still count as that box.
 const SAVED_SIZE_SLACK: f64 = 0.5;
+/// How far, as a share of the diagonal of a warp's saved grid, the warp at the grid's size may lie from
+/// the grid at any place checked and still count as the warp the grid was made from
+/// ([`scaled_to_grid`]). A grid that VectorCraft writes follows its warp within a third of that.
+const GRID_SLACK: f64 = 3e-3;
+/// The smallest meaningful difference in points when fitting a warp to its saved grid.
+const GRID_FIT_EPSILON: f64 = 0.01;
+/// How unlike the scales across and down may be, as a share of the larger, and still count as one.
+const EVEN_SCALE_SLACK: f64 = 1e-3;
+/// The most a warp's contents are scaled up or down to its saved grid ([`scaled_to_grid`]).
+pub const MAX_CONTENT_SCALE: f64 = 1e3;
 /// How far, in points over width and height together, what an envelope draws may differ in size
 /// from its drawn art and still count as that art moved, and how far it must lie from it to count
 /// as moved at all ([`moved_onto`]).
@@ -921,23 +932,172 @@ pub(super) fn saved_grid(o: &Obj, before: &Option<Node>, inner: &[Node], scale: 
     if is_warp(o) { live_on_saved_grid(o, before.clone(), inner.to_vec(), scale) } else { None }
 }
 
-/// Envelope `kind` with the strokes of its contents' paths at their own weight
-/// ([`EnvelopeOptions::keep_stroke_weight`]), as files draw them, for an envelope with Distort
-/// Appearance that holds a path with a stroke, itself or in an opacity mask, or a symbol instance,
-/// whose art can have one; `None` otherwise.
-pub(super) fn unbent_strokes(kind: &NodeKind) -> Option<NodeKind> {
-    let NodeKind::Envelope { content, options, .. } = kind else { return None };
+/// Warp `live`, read from its dictionary ([`live`]), with its contents scaled to the size at which it
+/// has the shape of `grid`, the mesh envelope on the grid its editing data saves ([`saved_grid`]). Files
+/// keep the contents of a warp that was scaled at their first size, and scale its grid and its drawn
+/// art. Contents with strokes have several ways, in the order to try them: with all strokes at their own
+/// weight, with only the strokes of type scaled, where paths have strokes too, and with all strokes
+/// scaled, which Distort Appearance then bends. Empty for an envelope that isn't a warp, where the warp
+/// has the grid's place and size already, and where it has another shape than the grid at every size.
+/// Type, and strokes that bend, are only scaled evenly.
+pub(super) fn scaled_to_grid(live: &NodeKind, grid: &NodeKind) -> ScaledWays {
+    let none = ScaledWays::default();
+    let (NodeKind::Envelope { content, kind, options, .. }, NodeKind::Envelope { kind: grid, .. }) = (live, grid) else { return none };
+    if !matches!(**kind, EnvelopeKind::Warp { .. }) {
+        return none;
+    }
+    let Some((to_grid, resized)) = onto_grid(content, kind, *options, grid) else { return none };
+    let (on_paths, on_type) = (content.iter().any(holds_stroke), content.iter().any(holds_type_stroke));
+    let strokes = options.distort_appearance && on_paths;
+    let [x, _, _, y, _, _] = to_grid.as_coeffs();
+    let even = (x - y).abs() <= x.max(y) * EVEN_SCALE_SLACK;
+    if !even && (strokes || content.iter().any(|c| super::blend::holds_type(c))) {
+        return none;
+    }
+    let common = Scaling { patterns: options.patterns(), stretch_corners: true, ..Scaling::default() };
+    let own_weight = Scaling { keep_type_strokes: true, ..common };
+    let bent = Scaling { strokes: true, effects: Some(vectorcraft_effects::scale_effect), symbol_art_strokes: true, ..common };
+    let scaled = |scaling: Scaling, keep: bool| {
+        let mut masks = TransformedMasks::default();
+        let mut kind = live.clone();
+        if let NodeKind::Envelope { content, options, .. } = &mut kind {
+            content.iter_mut().for_each(|c| Arc::make_mut(c).transform_with(to_grid, scaling, &mut masks));
+            options.keep_stroke_weight |= keep;
+        }
+        kind
+    };
+    let mut ways = vec![scaled(own_weight, strokes)];
+    if on_type && on_paths {
+        ways.push(scaled(Scaling { keep_type_strokes: false, ..own_weight }, strokes));
+    }
+    let kept = strokes && options.keep_stroke_weight;
+    if even && !kept && (on_paths || on_type) {
+        ways.push(scaled(bent, false));
+    }
+    // A bend can follow the contents' width alone, so scaled unevenly the warp can have another shape.
+    ways.retain(|way| lies_on_grid(way, grid));
+    ScaledWays { ways, resized }
+}
+
+/// Does warp `way` have the shape of `grid`, within [`GRID_SLACK`]?
+fn lies_on_grid(way: &NodeKind, grid: &EnvelopeKind) -> bool {
+    let (NodeKind::Envelope { content, kind, options, .. }, EnvelopeKind::Mesh { rows, cols, .. }) = (way, grid) else { return false };
+    let places = |kind: &EnvelopeKind| grid_places(content, kind, *options, (*rows, *cols));
+    let Some((own, saved)) = places(kind).zip(places(grid)) else { return false };
+    box_of(&saved).is_some_and(|b| farthest(&own, &saved, Affine::IDENTITY) <= grid_slack(b))
+}
+
+/// The ways to try a warp with its contents scaled to its saved grid ([`scaled_to_grid`]).
+#[derive(Default)]
+pub(super) struct ScaledWays {
+    pub ways: Vec<NodeKind>,
+    /// Whether resizing fits the grid much better than moving the warp alone.
+    resized: bool,
+}
+
+impl ScaledWays {
+    /// These ways, each made with `way`, and the `others` in the order to try them with `checks` checks
+    /// left. The first `own` of the others are the warp as its data gives it. The scaled ways come first
+    /// where the grid indicates a resize and every way can be checked. A fit that only moves the warp
+    /// comes after the warp's own ways, as does a resize when checks are limited.
+    pub fn in_order<T>(self, others: Vec<T>, own: usize, checks: usize, way: impl Fn(NodeKind) -> T) -> Vec<T> {
+        let first = self.resized && checks >= self.ways.len().saturating_add(others.len());
+        let at = if first { 0 } else { own.min(others.len()) };
+        let mut all = others;
+        all.splice(at..at, self.ways.into_iter().map(way));
+        all
+    }
+}
+
+/// The scale and move that take the contents `content` of warp `kind` with `options` to where the warp has
+/// the shape of `grid`: the one between the boxes of the two shapes, where every place checked on the
+/// warp, at the grid's lines and half way between them, then lies on the grid within [`GRID_SLACK`].
+/// The flag indicates whether the grid calls for resizing the warp beyond just moving it.
+/// `None` for a poor fit, a shape without a width or height, a scale past [`MAX_CONTENT_SCALE`], a warp
+/// that lies on the grid already, or a fit that changes the warp by no more than [`GRID_FIT_EPSILON`].
+fn onto_grid(content: &[Arc<Node>], kind: &EnvelopeKind, options: EnvelopeOptions, grid: &EnvelopeKind) -> Option<(Affine, bool)> {
+    let EnvelopeKind::Mesh { rows, cols, .. } = grid else { return None };
+    let places = |kind: &EnvelopeKind| grid_places(content, kind, options, (*rows, *cols));
+    let (own, saved) = (places(kind)?, places(grid)?);
+    let (from, to) = (box_of(&own)?, box_of(&saved)?);
+    let slack = grid_slack(to);
+    let distance = |a: Affine| farthest(&own, &saved, a);
+    let off = distance(Affine::IDENTITY);
+    let scale = [to.width() / from.width(), to.height() / from.height()];
+    if off <= GRID_FIT_EPSILON || !scale.iter().all(|s| (1.0 / MAX_CONTENT_SCALE..=MAX_CONTENT_SCALE).contains(s)) {
+        return None;
+    }
+    let to_grid = Affine::new([scale[0], 0.0, 0.0, scale[1], to.x0 - from.x0 * scale[0], to.y0 - from.y0 * scale[1]]);
+    let fit = distance(to_grid);
+    let changes = own.iter().any(|p| (to_grid * *p).distance(*p) > GRID_FIT_EPSILON);
+    if fit > slack || !changes {
+        return None;
+    }
+    // The writer's grid can differ slightly from its warp. A resize should explain the difference.
+    let moved = distance(Affine::translate(to.center() - from.center()));
+    let resized = moved > GRID_FIT_EPSILON && (moved > slack || moved > 10.0 * fit);
+    Some((to_grid, resized))
+}
+
+/// The places on an envelope of `kind` around `content` with `options` where it is compared with a saved
+/// grid of `rows` and `cols`: at the grid's lines and half way between them, row by row.
+fn grid_places(content: &[Arc<Node>], kind: &EnvelopeKind, options: EnvelopeOptions, (rows, cols): (u32, u32)) -> Option<Vec<Point>> {
+    let map = EnvelopeMap::new(content, kind, Affine::IDENTITY, options)?;
+    // Four places a side at least: a warp's curves are cubics.
+    let (down, across) = ((2 * rows).max(4), (2 * cols).max(4));
+    let share = |i: u32, n: u32| f64::from(i) / f64::from(n);
+    Some((0..=down).flat_map(|r| (0..=across).map(move |c| (share(c, across), share(r, down)))).map(|(u, v)| map.at(u, v)).collect())
+}
+
+/// The longest distance from a point of `from`, mapped by `a`, to the point of `to` with its index;
+/// infinite when one of them isn't finite.
+fn farthest(from: &[Point], to: &[Point], a: Affine) -> f64 {
+    from.iter().zip(to).fold(0.0_f64, |largest, (p, q)| {
+        let d = (a * *p).distance(*q);
+        if d.is_finite() { largest.max(d) } else { f64::INFINITY }
+    })
+}
+
+/// How far a warp may lie from a saved grid with the box `grid` and still count as having its shape.
+fn grid_slack(grid: Rect) -> f64 {
+    grid.width().hypot(grid.height()) * GRID_SLACK
+}
+
+/// The box of `points`, which are all finite; `None` otherwise.
+fn box_of(points: &[Point]) -> Option<Rect> {
+    let first = *points.first()?;
+    points.iter().all(|p| p.is_finite()).then(|| points.iter().fold(Rect::from_points(first, first), |b, p| b.union_pt(*p)))
+}
+
+/// Does `c`, an object in an envelope's contents, hold a path with a stroke, itself or in an opacity
+/// mask, or a symbol instance, whose art can have one?
+fn holds_stroke(c: &Arc<Node>) -> bool {
     let can_stroke = |n: &Node| match n.kind {
         NodeKind::Text(_) => false,
         NodeKind::SymbolInstance { .. } => true,
         _ => n.appearance.has_drawn_stroke(),
     };
-    let stroked = |c: &Arc<Node>| {
-        let mut any = false;
-        vectorcraft_doc::swatches::walk_with_masks(c, &mut |n| any |= can_stroke(n));
-        any
-    };
-    if !options.distort_appearance || options.keep_stroke_weight || !content.iter().any(stroked) {
+    let mut any = false;
+    vectorcraft_doc::swatches::walk_with_masks(c, &mut |n| any |= can_stroke(n));
+    any
+}
+
+/// Does `c`, an object in an envelope's contents, hold type with a stroke, on its characters or of the
+/// whole object, itself or in an opacity mask?
+fn holds_type_stroke(c: &Arc<Node>) -> bool {
+    let mut any = false;
+    vectorcraft_doc::swatches::walk_with_masks(c, &mut |n| {
+        any |= matches!(n.kind, NodeKind::Text(_)) && (n.appearance.has_drawn_stroke() || n.char_stroke_outsets() != Vec2::ZERO);
+    });
+    any
+}
+
+/// Envelope `kind` with the strokes of its contents' paths at their own weight
+/// ([`EnvelopeOptions::keep_stroke_weight`]), as files draw them, for an envelope with Distort
+/// Appearance that holds a path with a stroke ([`holds_stroke`]); `None` otherwise.
+pub(super) fn unbent_strokes(kind: &NodeKind) -> Option<NodeKind> {
+    let NodeKind::Envelope { content, options, .. } = kind else { return None };
+    if !options.distort_appearance || options.keep_stroke_weight || !content.iter().any(holds_stroke) {
         return None;
     }
     let mut kind = kind.clone();
@@ -2011,22 +2171,31 @@ impl WarpedType {
             super::clip_by_type(n, &self.type_clips, &typed, &mut |_| ());
         }
         // A warp that VectorCraft's own warp doesn't draw as its drawn art may still draw as the
-        // grid the file saves for it: then it opens as a mesh envelope on that grid.
+        // grid the file saves for it: then it opens as a mesh envelope on that grid. Where the warp has
+        // the grid's shape at another size, it is tried with its contents at that size too
+        // ([`ScaledWays::in_order`]).
         let on_grid = saved_grid(&obj, &before, &inner, scale);
+        let as_warp = live(&obj, before, inner, scale);
+        let scaled = as_warp.as_ref().zip(on_grid.as_ref()).map(|(warp, grid)| scaled_to_grid(warp, grid)).unwrap_or_default();
         // With Distort Appearance, a file's envelope may map its type from its glyphs grown by half
         // their strokes' weight or from the glyphs alone, and for type the size the file saves for
         // that box is often out of date (not the size of the type there now): each is checked.
         // After all of those, each is checked mapping from what its type paints, where that box is
         // another: it is measured only when such a check comes and one is left.
-        let kinds: Vec<NodeKind> = live(&obj, before, inner, scale).into_iter().chain(on_grid).collect();
+        let kinds: Vec<NodeKind> = as_warp.into_iter().chain(on_grid).collect();
         if kinds.is_empty() {
             return Err(TypeKept::Read);
         }
         // The strokes of paths beside the type are checked at their own weight after that.
         let unbent: Vec<NodeKind> = kinds.iter().filter_map(unbent_strokes).collect();
         let each = kinds.iter().chain(&unbent);
-        let mut ways: Vec<Way> = each.flat_map(|k| std::iter::once(Way::As(k.clone())).chain(with_strokes(k).map(Way::As))).collect();
+        let as_kind = |k: &NodeKind| std::iter::once(Way::As(k.clone())).chain(with_strokes(k).map(Way::As));
+        let mut ways: Vec<Way> = each.flat_map(as_kind).collect();
+        // The warp's own ways come before those on its grid.
+        let own = if scaled.ways.is_empty() { 0 } else { kinds.first().map_or(0, |k| as_kind(k).count()) };
         ways.extend(kinds.into_iter().chain(unbent).map(Way::Painted));
+        let spare = self.checks.saturating_sub(waiting + self.looks.len());
+        let ways = scaled.in_order(ways, own, spare, Way::As);
         // What the type paints, measured once: the kinds share their contents.
         let mut painted: Option<Option<Painted>> = None;
         let (id, layer) = (doc.alloc_id(), doc.alloc_id());
@@ -3868,6 +4037,160 @@ mod tests {
         }
         n.appearance = appearance.into();
         n
+    }
+
+    /// A Flag warp without a bend around `content`, and the mesh on its box scaled by `scale`.
+    fn flat_warp(content: Vec<Arc<Node>>, scale: (f64, f64)) -> (NodeKind, NodeKind) {
+        let warp = EnvelopeKind::Warp { style: "flag".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: vectorcraft_doc::live::WARP_NET };
+        let b = EnvelopeMap::new(&content, &warp, Affine::IDENTITY, EnvelopeOptions::NEW).unwrap().src();
+        let corners = [(b.x0, b.y0), (b.x1, b.y0), (b.x0, b.y1), (b.x1, b.y1)];
+        let points = corners.map(|(x, y)| Point::new(x * scale.0, y * scale.1)).to_vec();
+        let of = |kind| {
+            let mut made = envelope_of(content.clone());
+            if let NodeKind::Envelope { kind: k, .. } = &mut made {
+                **k = kind;
+            }
+            made
+        };
+        (of(warp), of(EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] }))
+    }
+
+    /// The points of a mesh envelope.
+    fn mesh_points(kind: &mut NodeKind) -> &mut Vec<Point> {
+        let NodeKind::Envelope { kind, .. } = kind else { panic!("not an envelope") };
+        let EnvelopeKind::Mesh { points, .. } = &mut **kind else { panic!("not a mesh") };
+        points
+    }
+
+    fn contents(kind: &NodeKind) -> &[Arc<Node>] {
+        let NodeKind::Envelope { content, .. } = kind else { panic!("not an envelope") };
+        content
+    }
+
+    /// A warp 1,000 pt wide and 1 pt high is scaled to a grid of twice its height, though no point of it
+    /// lies far from that grid for its length. On a grid of its own size it stays as it is.
+    #[test]
+    fn a_flat_warp_is_scaled_across_its_short_side() {
+        let mut flat = square_node(1, Some(1.0));
+        flat.transform_with(Affine::scale_non_uniform(25.0, 0.025), Scaling::default(), &mut TransformedMasks::default());
+        let content = vec![Arc::new(flat)];
+        let (warp, grid) = flat_warp(content.clone(), (1.0, 2.0));
+        let scaled = scaled_to_grid(&warp, &grid);
+        assert!(scaled.ways.len() == 1 && scaled.resized);
+        let b = contents(&scaled.ways[0])[0].geometric_bounds().unwrap();
+        assert!((b.width() - 1000.0).abs() < 1e-6 && (b.height() - 2.0).abs() < 1e-6, "{b:?}");
+        let (warp, grid) = flat_warp(content.clone(), (1.008, 1.0));
+        let scaled = scaled_to_grid(&warp, &grid);
+        assert_eq!(scaled.in_order(vec!["own", "grid"], 1, 3, |_| "fitted"), ["fitted", "own", "grid"]);
+
+        let (warp, mut grid) = flat_warp(content.clone(), (1.0, 1.0));
+        let points = mesh_points(&mut grid);
+        points[3].y -= 0.5;
+        assert!(scaled_to_grid(&warp, &grid).ways.is_empty());
+
+        let (warp, mut grid) = flat_warp(content.clone(), (1.0, 1.0));
+        let points = mesh_points(&mut grid);
+        for point in points {
+            point.x += 10.0;
+        }
+        let scaled = scaled_to_grid(&warp, &grid);
+        assert!(scaled.ways.len() == 1 && !scaled.resized);
+        assert_eq!(scaled.in_order(vec!["own", "grid"], 1, 3, |_| "fitted"), ["own", "fitted", "grid"]);
+
+        let (warp, grid) = flat_warp(content, (1.0, 1.0));
+        assert!(scaled_to_grid(&warp, &grid).ways.is_empty());
+    }
+
+    /// A warp is scaled to its grid only where the warp around the scaled contents has the grid's shape.
+    /// The height of an Arc's bend follows the contents' width, so scaled unevenly an Arc has another
+    /// shape than its scaled grid. A Flag has the same shape.
+    #[test]
+    fn a_warp_is_scaled_only_to_a_shape_it_has() {
+        let mut wide = square_node(1, Some(1.0));
+        wide.transform_with(Affine::scale_non_uniform(3.0, 1.5), Scaling::default(), &mut TransformedMasks::default());
+        let content = vec![Arc::new(wide)];
+        for (style, scale, fits) in [("arc", (0.5, 0.5), true), ("arc", (0.5, 2.0), false), ("arc", (2.0, 0.5), false), ("flag", (0.5, 2.0), true)] {
+            let (mut warp, mut saved) = flat_warp(content.clone(), scale);
+            let (NodeKind::Envelope { kind, .. }, NodeKind::Envelope { kind: grid, .. }) = (&mut warp, &mut saved) else { panic!("not envelopes") };
+            let EnvelopeKind::Warp { style: s, bend, .. } = &mut **kind else { panic!("not a warp") };
+            (*s, *bend) = (style.into(), 50.0);
+            let map = EnvelopeMap::new(&content, kind, Affine::IDENTITY, EnvelopeOptions::NEW).unwrap();
+            let to_grid = Affine::scale_non_uniform(scale.0, scale.1);
+            let m = GradientMesh::from_surface(4, 4, &|u, v| to_grid * map.at(u, v), &|_, _| Color::BLACK);
+            drop(map);
+            let (points, handles) = m.points.iter().map(|q| (q.p, q.handles)).unzip();
+            **grid = EnvelopeKind::Mesh { rows: 4, cols: 4, points, handles };
+            assert!(onto_grid(&content, kind, EnvelopeOptions::NEW, grid).is_some(), "{style} {scale:?}");
+            let scaled = scaled_to_grid(&warp, &saved);
+            assert_eq!(scaled.ways.len(), usize::from(fits), "{style} {scale:?}");
+            for way in &scaled.ways {
+                let b = contents(way)[0].geometric_bounds().unwrap();
+                assert!((b.width() - 120.0 * scale.0).abs() < 0.1 && (b.height() - 60.0 * scale.1).abs() < 0.1, "{style} {scale:?}: {b:?}");
+            }
+        }
+    }
+
+    /// A fitted candidate accounts for a small resize combined with a move.
+    #[test]
+    fn a_warp_with_a_sub_tenth_percent_resize_has_a_fitted_candidate() {
+        let mut wide = square_node(1, Some(1.0));
+        wide.transform_with(Affine::scale_non_uniform(25.0, 7.5), Scaling::default(), &mut TransformedMasks::default());
+        let (warp, mut grid) = flat_warp(vec![Arc::new(wide)], (1.0, 1.0009));
+        let points = mesh_points(&mut grid);
+        for point in points {
+            point.y += 2.75;
+        }
+        let scaled = scaled_to_grid(&warp, &grid);
+        let [fitted] = scaled.ways.as_slice() else { panic!("expected a fitted warp") };
+        let b = contents(fitted)[0].geometric_bounds().unwrap();
+        assert!((b.y0 - (75.0 * 1.0009 + 2.75)).abs() < 1e-6 && (b.height() - 300.0 * 1.0009).abs() < 1e-6, "{b:?}");
+    }
+
+    /// The strokes of type in a scaled warp are tried at their own weight and scaled with the type, with
+    /// and without the strokes of a path beside it.
+    #[test]
+    fn the_strokes_of_type_in_a_scaled_warp_are_tried_scaled_too() {
+        let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 4.0, ..CharStyle::default() };
+        let text = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 40.0), "HH", style)))));
+        let mut path = square_node(2, Some(1.0));
+        let mut look = (*path.appearance).clone();
+        look.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 4.0)));
+        path.appearance = look.into();
+        let weights = |kind: &NodeKind| {
+            let NodeKind::Envelope { options, .. } = kind else { panic!("not an envelope") };
+            let content = contents(kind);
+            let on_path = content.get(1).map(|n| n.appearance.stroke_width());
+            (content[0].char_stroke_outsets().x * 2.0, on_path, options.keep_stroke_weight)
+        };
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        let rows = [
+            (vec![text.clone()], vec![(4.0, None, false), (2.0, None, false)]),
+            (vec![text, Arc::new(path)], vec![(4.0, Some(4.0), true), (2.0, Some(4.0), true), (2.0, Some(2.0), false)]),
+        ];
+        for (content, want) in rows {
+            let (warp, grid) = flat_warp(content, (0.5, 0.5));
+            let got: Vec<_> = scaled_to_grid(&warp, &grid).ways.iter().map(weights).collect();
+            let alike = got
+                .iter()
+                .zip(&want)
+                .all(|(g, w)| close(g.0, w.0) && g.1.zip(w.1).is_none_or(|(g, w)| close(g, w)) && g.1.is_some() == w.1.is_some() && g.2 == w.2);
+            assert!(got.len() == want.len() && alike, "{got:?} {want:?}");
+        }
+    }
+
+    /// The scaled way of a warp comes first where it changes the size and every way can be checked. Where
+    /// not, it comes after the warp's own ways and before those on its grid.
+    #[test]
+    fn a_scaled_warp_waits_for_its_own_size_when_the_checks_are_few() {
+        for (resized, checks, want) in [
+            (true, 4, ["scaled", "own", "own stroked", "grid"]),
+            (true, 3, ["own", "own stroked", "scaled", "grid"]),
+            (false, 4, ["own", "own stroked", "scaled", "grid"]),
+        ] {
+            let scaled = ScaledWays { ways: vec![envelope_of(vec![])], resized };
+            let order = scaled.in_order(vec!["own", "own stroked", "grid"], 2, checks, |_| "scaled");
+            assert_eq!(order, want, "resized {resized}, {checks} checks");
+        }
     }
 
     /// A look holds the copies of a fill's Transform where it paints each fill as often as they repeat it,

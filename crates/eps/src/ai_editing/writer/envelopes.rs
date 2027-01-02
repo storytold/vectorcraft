@@ -18,14 +18,15 @@ use std::collections::HashSet;
 use std::fmt::Write;
 use std::sync::Arc;
 
-use craft_geom::{Affine, PathData};
-use kurbo::{CubicBez, ParamCurve, Point, Rect, Vec2};
+use craft_geom::{Affine, FillRule, PathData};
+use kurbo::{CubicBez, ParamCurve, Point, Rect, Shape as _, Vec2};
 use vectorcraft_doc::live::{
     Coons, CornerAxes, EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint, PreserveShape, WARP_NET,
-    envelope_content_boxes, envelope_content_boxes_with, envelope_grid, envelope_stroke_margin, top_object_orientation, top_object_subpath,
-    warp_grid,
+    envelope_content_boxes, envelope_content_boxes_with, envelope_grid, envelope_margin_lengths, envelope_stroke_margin, top_object_orientation,
+    top_object_subpath, warp_grid,
 };
-use vectorcraft_doc::{Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeId, NodeKind, Scaling, StrokeLayer, TransformedMasks};
+use vectorcraft_effects::stroke;
 
 use super::styles::{StyledMap, styled_contents};
 use super::texts::own_contents_strokes;
@@ -45,6 +46,15 @@ const MAX_GRID: usize = 50;
 const TOP_OBJECT_TOLERANCE: f64 = 1e-6;
 /// How far apart two bounds margins may be and still count as the same.
 const MARGIN_SLACK: f32 = 1e-5;
+/// How far, in points, a side of the box that the reader measures may lie from that of the box an
+/// envelope maps from.
+const BOX_SLACK: f64 = 1e-2;
+/// The most a warp's contents are scaled up or down to be written ([`sized_to_margin`]), the most the
+/// reader scales them back by.
+const MAX_CONTENT_SCALE: f64 = crate::import::MAX_CONTENT_SCALE;
+/// The most sizes of a warp's contents that are measured between two that are too large and too small
+/// ([`find_shrink`]).
+const SHRINK_STEPS: usize = 40;
 
 /// What an envelope's dictionary holds besides its contents: the entries before the contents' block,
 /// each on a line of its own, the kind (`AIDeformStyle`) and the grid that shapes it (`rows`, `cols`
@@ -54,6 +64,9 @@ pub(super) struct Record {
     keys: String,
     style: u8,
     grid: Option<(usize, usize, Vec<GridPoint>)>,
+    /// The contents it is written with, where they are written at another size than the envelope has
+    /// them at ([`sized_to_margin`]).
+    contents: Option<Vec<Arc<Node>>>,
     /// How many pages the reader compares the envelope with ([`Writer::page_comparisons_of`]).
     pages: usize,
 }
@@ -151,23 +164,116 @@ fn record(
         }
         EnvelopeKind::TopObject { path, corners, axes } => (3, Some(top_object_grid(path, *corners, axes.and_then(CornerAxes::frame))?)),
     };
+    let mut contents = None;
     if options.distort_appearance {
-        let (stroked, plain) = envelope_content_boxes(content, Affine::IDENTITY)?;
-        let margin = options.bounds_margin;
-        let same = |m: [f32; 4]| m.iter().zip(margin).all(|(a, b)| (a - b).abs() <= MARGIN_SLACK);
-        // The reader maps from the size written when it matches the contents' bounds with their
-        // strokes, and from their geometric bounds otherwise.
-        let size = if margin == [0.0; 4] {
-            plain
-        } else if stroked != plain && envelope_stroke_margin(stroked, plain).is_some_and(same) {
-            stroked
-        } else {
-            return None;
-        };
+        let (size, sized) = mapped_box(content, options, style == 1)?;
+        contents = sized;
         real(&mut keys, size.height(), "AIDeformArtHeightKey");
         real(&mut keys, size.width(), "AIDeformArtWidthKey");
     }
-    Some(Record { keys, style, grid, pages: 0 })
+    Some(Record { keys, style, grid, contents, pages: 0 })
+}
+
+/// The box that an envelope with Distort Appearance and `options` maps from as the reader finds it, and
+/// the contents to write where they aren't `content` itself (`warp`: [`sized_to_margin`]). The reader
+/// maps from the size written when it matches the contents' bounds with their strokes, and from their
+/// geometric bounds otherwise. `None` where it would map from another box.
+fn mapped_box(content: &[Arc<Node>], options: &EnvelopeOptions, warp: bool) -> Option<(Rect, Option<Vec<Arc<Node>>>)> {
+    let (stroked, plain) = envelope_content_boxes(content, Affine::IDENTITY)?;
+    if options.bounds_margin == [0.0; 4] {
+        return Some((plain, None));
+    }
+    if stroked != plain && has_margin(stroked, plain, options.bounds_margin) {
+        return Some((stroked, None));
+    }
+    if !warp || !options.keep_stroke_weight {
+        return None;
+    }
+    let (sized, size) = sized_to_margin(content, stroked, plain, options)?;
+    Some((size, Some(sized)))
+}
+
+/// Do contents with the bounds `plain`, and `stroked` with their strokes, have the bounds margin
+/// `margin`?
+fn has_margin(stroked: Rect, plain: Rect, margin: [f32; 4]) -> bool {
+    envelope_stroke_margin(stroked, plain).is_some_and(|m| m.iter().zip(margin).all(|(a, b)| (a - b).abs() <= MARGIN_SLACK))
+}
+
+/// The contents `content` of a warp, with the bounds `plain` and `stroked`, at the size at which their
+/// strokes, at their own weight, give the bounds margin of `options`, and their bounds with strokes at
+/// that size. A warp that was scaled and keeps its stroke weight has them at another size, and the
+/// reader takes the scale from the grid written for the warp. `None` where no such size exists.
+fn sized_to_margin(content: &[Arc<Node>], stroked: Rect, plain: Rect, options: &EnvelopeOptions) -> Option<(Vec<Arc<Node>>, Rect)> {
+    // The side with the largest margin gives the scale with the least rounding.
+    let margins = options.bounds_margin;
+    let side = (0..margins.len()).max_by(|a, b| margins[*a].total_cmp(&margins[*b]))?;
+    let margin_of = |stroked: Rect, plain: Rect| -> Option<f64> {
+        let reach = [plain.y0 - stroked.y0, stroked.y1 - plain.y1, plain.x0 - stroked.x0, stroked.x1 - plain.x1];
+        Some(reach[side] / envelope_margin_lengths(plain)?[side])
+    };
+    let scaling = Scaling { keep_type_strokes: true, patterns: options.patterns(), ..Scaling::default() };
+    let mut made = None;
+    find_shrink(margin_of(stroked, plain)?, f64::from(margins[side]), |shrink| {
+        let at = Affine::scale_about(1.0 / shrink, plain.center());
+        let mut masks = TransformedMasks::default();
+        let sized: Vec<Arc<Node>> = content
+            .iter()
+            .map(|c| {
+                let mut c = (**c).clone();
+                c.transform_with(at, scaling, &mut masks);
+                Arc::new(c)
+            })
+            .collect();
+        let (stroked, plain) = envelope_content_boxes(&sized, Affine::IDENTITY)?;
+        made = Some((sized, stroked, plain));
+        margin_of(stroked, plain)
+    })?;
+    let (sized, stroked, plain) = made?;
+    has_margin(stroked, plain, margins).then_some((sized, stroked))
+}
+
+/// Calls `margin_at` with numbers to divide the size of a warp's contents by, up to
+/// [`MAX_CONTENT_SCALE`] either way, and ends with the one where the margin that it returns is `target`,
+/// or as near to it as [`SHRINK_STEPS`] steps come. `margin` is the margin at the contents' own size.
+/// The margin grows with the number: in proportion to it for a stroke along the edge of the contents,
+/// and later and faster for a stroke inside them. `None` where the margin is not `target` at any size.
+fn find_shrink(margin: f64, target: f64, mut margin_at: impl FnMut(f64) -> Option<f64>) -> Option<()> {
+    let found = |margin: f64| (margin - target).abs() <= target * f64::from(f32::EPSILON);
+    let grows = margin < target;
+    let limits = (1.0 / MAX_CONTENT_SCALE, MAX_CONTENT_SCALE);
+    let (mut from, mut to) = ((1.0, margin), None);
+    for shrink in [(target / margin).clamp(limits.0, limits.1), if grows { limits.1 } else { limits.0 }] {
+        let tried = (shrink, margin_at(shrink)?);
+        if found(tried.1) {
+            return Some(());
+        }
+        if (tried.1 < target) != grows {
+            to = Some(tried);
+            break;
+        }
+        from = tried;
+    }
+    let mut to = to?;
+    for step in 0..SHRINK_STEPS {
+        // A straight line between the two ends hits the margin of one stroke. The middle brings the ends
+        // closer where several strokes give the margin in turn.
+        let shrink = if step % 2 == 0 { from.0 + (to.0 - from.0) * (target - from.1) / (to.1 - from.1) } else { f64::sqrt(from.0 * to.0) };
+        let tried = (shrink, margin_at(shrink)?);
+        if found(tried.1) {
+            break;
+        }
+        if (tried.1 < target) == grows {
+            from = tried;
+        } else {
+            to = tried;
+        }
+    }
+    Some(())
+}
+
+/// Are the sides of the two boxes within `slack` of each other?
+fn near_box(a: Rect, b: Rect, slack: f64) -> bool {
+    [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() <= slack)
 }
 
 /// Does an envelope with `options` map from its contents' bounds with their strokes, whose size it saves
@@ -456,7 +562,151 @@ impl Writer<'_> {
     /// ([`Self::contents_read_back`])?
     pub(super) fn recorded(&mut self, n: &Node) -> bool {
         let NodeKind::Envelope { content, kind, fidelity, editing, options, frame } = &n.kind else { return false };
-        self.contents_read_back(content) && record(n, content, kind, *fidelity, *editing, options, **frame).is_some()
+        self.contents_read_back(content)
+            && record(n, content, kind, *fidelity, *editing, options, **frame)
+                .is_some_and(|r| self.maps_as_written(content, r.contents.as_deref(), options))
+    }
+
+    /// Does the reader map an envelope with `options` around `content` from the box it maps from here,
+    /// with the strokes in `content` that are written as filled outlines counted as the paths they
+    /// become? Contents written at another size (`sized`, [`sized_to_margin`]) can't hold such strokes:
+    /// the reader scales the outlines with the contents, and keeps the weight of strokes.
+    fn maps_as_written(&mut self, content: &[Arc<Node>], sized: Option<&[Arc<Node>]>, options: &EnvelopeOptions) -> bool {
+        if let Some(sized) = sized {
+            return !self.outlines_strokes(sized);
+        }
+        let Some(written) = self.with_outlined_strokes(content) else { return true };
+        let boxes = |content: &[Arc<Node>]| envelope_content_boxes(content, Affine::IDENTITY);
+        let Some(((stroked, plain), (read_stroked, read_plain))) = boxes(content).zip(boxes(&written)) else { return false };
+        if maps_from_strokes(options) {
+            near_box(read_stroked, stroked, BOX_SLACK) || near_box(read_plain, stroked, BOX_SLACK)
+        } else {
+            near_box(read_plain, plain, BOX_SLACK)
+        }
+    }
+
+    /// Does an object in `content`, at any depth or in an opacity mask, have a stroke that is written as a
+    /// filled outline? An envelope with a stroke inside counts: its drawn art can hold the stroke bent,
+    /// as an outline.
+    fn outlines_strokes(&mut self, content: &[Arc<Node>]) -> bool {
+        let mut stroked: Vec<&Node> = vec![];
+        for c in content {
+            vectorcraft_doc::swatches::walk_with_masks(c, &mut |n| {
+                if matches!(n.kind, NodeKind::Envelope { .. }) || n.appearance.has_drawn_stroke() {
+                    stroked.push(n);
+                }
+            });
+        }
+        stroked.into_iter().any(|n| match &n.kind {
+            NodeKind::Path { guide: true, .. } => false,
+            NodeKind::Path { path, rule, .. } => self.outlined_strokes(n, path, *rule).is_some(),
+            NodeKind::Compound { rule, .. } => self.outlined_strokes(n, &super::compound_path(n), *rule).is_some(),
+            NodeKind::Envelope { .. } => {
+                let mut any = false;
+                vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| any |= n.appearance.has_drawn_stroke());
+                any
+            }
+            _ => n.appearance.painted_strokes().any(|s| !self.direct_stroke(s)),
+        })
+    }
+
+    /// An envelope's contents `content` with the strokes that are written as filled outlines
+    /// ([`Writer::item`]) as paths as large as those outlines, to measure them by; `None` when no stroke
+    /// in them is written so.
+    fn with_outlined_strokes(&mut self, content: &[Arc<Node>]) -> Option<Vec<Arc<Node>>> {
+        let made: Vec<Option<Arc<Node>>> = content.iter().map(|c| self.with_outlined_stroke(c)).collect();
+        if made.iter().all(Option::is_none) {
+            return None;
+        }
+        Some(made.into_iter().zip(content).map(|(made, c)| made.unwrap_or_else(|| c.clone())).collect())
+    }
+
+    /// [`Self::with_outlined_strokes`] for one object. A clipping group is measured by its clipping path,
+    /// whatever the strokes in it. An envelope, a blend, a repeat or an Intertwine in an envelope's
+    /// contents is written as its drawn art, which holds the outlines of its own objects' strokes.
+    fn with_outlined_stroke(&mut self, n: &Arc<Node>) -> Option<Arc<Node>> {
+        let (rest, outlines) = match &n.kind {
+            NodeKind::Path { guide: true, .. } => return None,
+            NodeKind::Path { path, rule, .. } => self.outlined_strokes(n, path, *rule)?,
+            NodeKind::Compound { rule, .. } => self.outlined_strokes(n, &super::compound_path(n), *rule)?,
+            NodeKind::Group { children, clip: false } => {
+                let made = self.with_outlined_strokes(children)?;
+                let mut out = (**n).clone();
+                *out.children_mut()? = made;
+                return Some(Arc::new(out));
+            }
+            NodeKind::Envelope { .. } | NodeKind::Blend { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
+                self.with_outlined_strokes(n.children()?)?;
+                (Some((**n).clone()), n.visual_bounds_with(&self.doc.symbol_boxes()).into_iter().collect())
+            }
+            _ => return None,
+        };
+        let mut children: Vec<Arc<Node>> = rest.into_iter().map(Arc::new).collect();
+        children.extend(outlines.into_iter().map(|b| Arc::new(Node::path(n.id, PathData::from_bezpath(&b.to_path(0.1)), Appearance::default()))));
+        Some(Arc::new(Node::new(n.id, NodeKind::Group { children, clip: false })))
+    }
+
+    /// Path or compound path `n`, of outline `path`, without its strokes that are written as filled
+    /// outlines, and the boxes of those outlines; `None` when it has no such stroke. A path with no other
+    /// paint isn't written itself, and isn't given.
+    fn outlined_strokes(&mut self, n: &Node, path: &PathData, rule: FillRule) -> Option<(Option<Node>, Vec<Rect>)> {
+        if path.is_empty() || !super::visible_items(n).iter().any(|i| matches!(i, AppearanceItem::Stroke(_))) {
+            return None;
+        }
+        // The paints as the contents are written with ([`Self::try_envelope`]); writing them warns.
+        let warned = self.warnings.len();
+        let flat = std::mem::replace(&mut self.flat_gradients, true);
+        let items = self.items(n, &path.to_bezpath());
+        self.flat_gradients = flat;
+        self.warnings.truncate(warned);
+        let (mut kept, mut outlines, mut outlined) = (vec![], vec![], false);
+        for item in items {
+            match item {
+                AppearanceItem::Stroke(s) if !self.direct_stroke(&s) => {
+                    outlined = true;
+                    outlines.extend(self.outline_box(path, rule, &s));
+                }
+                item => kept.push(item),
+            }
+        }
+        if !outlined {
+            return None;
+        }
+        let rest = (!kept.is_empty()).then(|| {
+            let mut rest = n.clone();
+            rest.appearance = Appearance { items: kept, ..(*n.appearance).clone() }.into();
+            rest
+        });
+        Some((rest, outlines))
+    }
+
+    /// The box of the filled paths that stroke `s` of `path` is written as: its brush's art, or its
+    /// outline. `None` when it draws nothing. Brush art that there is no room to measure whole
+    /// ([`Self::measure_room`]) is taken to reach past every other object.
+    fn outline_box(&mut self, path: &PathData, rule: FillRule, s: &StrokeLayer) -> Option<Rect> {
+        const UNMEASURED: Rect = Rect::new(-1e9, -1e9, 1e9, 1e9);
+        if let Some(name) = s.brush.as_deref() {
+            let doc = self.doc;
+            self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
+            if let Some(brush) = self.brushes.iter().flatten().find(|b| b.name == name) {
+                let most = self.copies_worth_making(true).min(self.measure_room());
+                if most == 0 {
+                    return Some(UNMEASURED);
+                }
+                let mut left = most;
+                let pieces = vectorcraft_brush::stroke_pieces_within(doc, brush, &path.to_bezpath(), s, &mut left);
+                let spent = if brush.has_art() { most - left } else { pieces.iter().map(vectorcraft_brush::piece_size).sum() };
+                self.measured_pieces = self.measured_pieces.saturating_add(spent);
+                #[cfg(test)]
+                super::PIECES_MADE.with(|c| c.set(c.get() + pieces.len()));
+                if left == 0 {
+                    return Some(UNMEASURED);
+                }
+                return vectorcraft_brush::pieces_bounds(&pieces);
+            }
+        }
+        let outline = stroke::outline_region(path, rule, s);
+        (!outline.is_empty()).then(|| outline.to_bezpath().bounding_box())
     }
 
     /// Envelope `n`, of transparency `xy`, as a live envelope (see the module's form), outside opacity
@@ -485,6 +735,9 @@ impl Writer<'_> {
             return None;
         }
         let record = record(n, content, kind, *fidelity, *editing, options, **frame)?;
+        if !self.maps_as_written(content, record.contents.as_deref(), options) {
+            return None;
+        }
         let pages = self.page_comparisons_of(n);
         self.pages_left(pages).then_some(Record { pages, ..record })
     }
@@ -502,6 +755,27 @@ impl Writer<'_> {
         self.page_comparisons += record.pages;
         // Definitions outlive a failed envelope write. Both attempts share the envelope's check.
         self.define_asked_symbols(n);
+        // Contents written at another size are bound to the variables of the objects they stand for.
+        let sized: Vec<_> = match &n.kind {
+            NodeKind::Envelope { content, .. } => {
+                record.contents.iter().flatten().zip(content).map(|(a, b)| (Arc::as_ptr(a), Arc::as_ptr(b))).collect()
+            }
+            _ => vec![],
+        };
+        self.widened.extend(sized.iter().copied());
+        let live = self.try_writes(record, n, xy);
+        for (made, _) in sized {
+            self.widened.remove(&made);
+        }
+        if !live {
+            self.checks_left += 1;
+            self.page_comparisons -= record.pages;
+        }
+        live
+    }
+
+    /// The attempts of [`Self::write_envelope`]: is the envelope written by one of them?
+    fn try_writes(&mut self, record: &Record, n: &Node, xy: Xy) -> bool {
         for move_strokes in [true, false] {
             match self.try_envelope(record, n, xy, move_strokes) {
                 EnvelopeWrite::Live => return true,
@@ -509,8 +783,6 @@ impl Writer<'_> {
                 EnvelopeWrite::Flatten => break,
             }
         }
-        self.checks_left += 1;
-        self.page_comparisons -= record.pages;
         false
     }
 
@@ -518,6 +790,7 @@ impl Writer<'_> {
     /// objects' own when `move_strokes` is set ([`Self::contents`]).
     fn try_envelope(&mut self, record: &Record, n: &Node, xy: Xy, move_strokes: bool) -> EnvelopeWrite {
         let NodeKind::Envelope { content, editing, options, .. } = &n.kind else { return EnvelopeWrite::Flatten };
+        let content = record.contents.as_ref().unwrap_or(content);
         let stroked = maps_from_strokes(options);
         let start = self.body.len();
         let (state, gs, charges, bound, assets) = (self.state, self.gs, self.charges(), self.bound.len(), self.asset_order.len());
@@ -623,8 +896,9 @@ impl Writer<'_> {
         let moved_strokes = own.is_some();
         let (made, ids) = own.unzip();
         // The type is bound to the variables of the object that it is written in place of.
+        let object = |n: &Arc<Node>| self.widened.get(&Arc::as_ptr(n)).copied().unwrap_or(Arc::as_ptr(n));
         let moved: Vec<_> =
-            made.iter().flatten().zip(content).filter(|(a, b)| !Arc::ptr_eq(a, b)).map(|(a, b)| (Arc::as_ptr(a), Arc::as_ptr(b))).collect();
+            made.iter().flatten().zip(content).filter(|(a, b)| !Arc::ptr_eq(a, b)).map(|(a, b)| (Arc::as_ptr(a), object(b))).collect();
         self.widened.extend(moved.iter().copied());
         let content = made.as_deref().unwrap_or(content);
         let own_strokes = std::mem::replace(&mut self.own_strokes, ids.unwrap_or_default());
@@ -696,6 +970,9 @@ impl Writer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vectorcraft_brush::{Bristle, Brush, BrushKind, Calligraphic};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Document;
 
     /// A closed outline through `points`, each side a straight segment.
     fn outline(points: &[(f64, f64)]) -> PathData {
@@ -714,6 +991,33 @@ mod tests {
     fn assert_near(got: Option<Point>, want: (f64, f64)) {
         let Some(got) = got else { panic!("no grid point") };
         assert!(got.distance(Point::new(want.0, want.1)) < 1e-9, "{got:?} is not {want:?}");
+    }
+
+    /// A brush without source art uses the preview budget, while a missing brush uses the ordinary outline.
+    #[test]
+    fn brushes_without_source_art_use_the_envelope_preview_budget() {
+        let doc = Document::new(100.0, 100.0);
+        let mut line = kurbo::BezPath::new();
+        line.move_to((10.0, 50.0));
+        line.line_to((90.0, 50.0));
+        let path = PathData::from_bezpath(&line);
+        let plain = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+        let missing = StrokeLayer { brush: Some("Missing brush".into()), ..plain.clone() };
+        for kind in [BrushKind::Calligraphic(Calligraphic::default()), BrushKind::Bristle(Bristle::default())] {
+            let name = kind.label().to_owned();
+            let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+            w.brushes = Some(vec![Brush { name: name.clone(), kind }]);
+            let brushed = StrokeLayer { brush: Some(name.clone()), ..plain.clone() };
+            let whole = w.outline_box(&path, FillRule::NonZero, &brushed).unwrap();
+            let plain_box = w.outline_box(&path, FillRule::NonZero, &plain).unwrap();
+
+            w.measured_pieces += w.measure_room() - 1;
+            assert_eq!(w.outline_box(&path, FillRule::NonZero, &brushed), Some(whole), "{name}: measure the whole stroke");
+            assert_eq!(w.measure_room(), 0, "{name}: charge the measured pieces");
+            assert!(w.outline_box(&path, FillRule::NonZero, &brushed).unwrap().width() > whole.width(), "{name}: skip the next preview");
+            assert_eq!(w.outline_box(&path, FillRule::NonZero, &plain), Some(plain_box));
+            assert_eq!(w.outline_box(&path, FillRule::NonZero, &missing), Some(plain_box));
+        }
     }
 
     /// A top object with two segments on each side is written as a 2 × 2 grid whose middle point
