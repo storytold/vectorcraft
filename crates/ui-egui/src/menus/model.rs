@@ -1083,6 +1083,7 @@ pub(crate) fn shown_framework_edits(
             def.defaults = keys;
         } else if EditCommands::from_ref(&def.command).is_some() || overrides.get(&def.command.id).is_some() {
             for key in defs.iter().filter(|own| own.command == def.command).flat_map(|own| &own.defaults) {
+                // test-lint: allow repeat-scan-in-loop the list holds the few default keys of one edit command
                 if !def.defaults.contains(key) {
                     def.defaults.push(key.clone());
                 }
