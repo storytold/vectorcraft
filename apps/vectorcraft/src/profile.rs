@@ -298,7 +298,8 @@ fn held_by_running_app(folder: &Path) -> bool {
 }
 
 /// Whether nothing has been saved in `data` and no copy into it is over or recorded: it isn't there,
-/// or a start ended before it had recorded what to copy.
+/// or a start ended before it had recorded what to copy. [`INSTANCE_LOCK`], which each start makes and
+/// leaves there, is not a setting.
 fn unused(data: &Path) -> bool {
     let entries = match std::fs::read_dir(data) {
         Ok(entries) => entries,
@@ -312,7 +313,7 @@ fn unused(data: &Path) -> bool {
             } else if name == COPY_LOCK {
                 !std::fs::metadata(entry.path()).is_ok_and(|found| found.is_file() && found.len() > 0)
             } else {
-                name.to_string_lossy().starts_with(WRITE_PROBE)
+                name == INSTANCE_LOCK || name.to_string_lossy().starts_with(WRITE_PROBE)
             }
         })
     })
@@ -1529,6 +1530,8 @@ mod tests {
         assert!(unused(&data));
         std::fs::create_dir_all(data.join(COPY_DIR)).unwrap();
         std::fs::write(data.join(".write-test-1"), b"").unwrap();
+        // The lock file that a start leaves, also one that ended before it saved a setting.
+        std::fs::write(data.join(INSTANCE_LOCK), b"").unwrap();
         portable_dir_in(&exe, Some(&previous)).unwrap();
         assert_eq!(std::fs::read(data.join("ui.json")).unwrap(), b"previous");
         assert!(!unused(&data));
