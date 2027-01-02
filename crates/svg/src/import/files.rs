@@ -1950,7 +1950,7 @@ impl Files {
         };
         let read = edited.as_ref().unwrap_or(&xml);
         let filters = Arc::new(super::fx::filter_metadata(read, text));
-        let filter_sources = super::fx::outlined_sources(read, &kept);
+        let filter_sources = Arc::new(super::fx::outlined_sources(read, &kept));
         let reuse = circles::measure(read);
         // As in the SVG holding it (`import`): found in the text usvg gets, whose rules decide what is drawn.
         let mut circles_opened = Edits::default();
@@ -2080,7 +2080,7 @@ pub(in crate::import) struct Groups {
     /// What export recorded on its filters.
     pub(in crate::import) filters: Arc<super::fx::RecordedFilters>,
     /// The filters needed by outlined effects that stay as SVG artwork.
-    pub(in crate::import) filter_sources: HashMap<String, super::fx::Source>,
+    pub(in crate::import) filter_sources: Arc<super::fx::Sources>,
 }
 
 /// The [`Groups`] of the SVG images read so far, found by the clip paths, filters and gradients in the

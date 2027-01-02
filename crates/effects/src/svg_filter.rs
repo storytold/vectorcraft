@@ -262,8 +262,8 @@ fn write_rebuilt(n: roxmltree::Node, out: &mut String) {
     out.push_str(&format!("</{name}>"));
 }
 
-/// The primitives a filter runs, as usvg reads them: the first elements of [`FILTER_ELEMENTS`].
-const PRIMITIVES: [&str; 17] = [
+/// The elements that usvg reads as the primitives of a filter. It skips any other child of a `<filter>`.
+pub const PRIMITIVES: [&str; 17] = [
     "feBlend",
     "feColorMatrix",
     "feComponentTransfer",
@@ -1310,6 +1310,9 @@ fn attribute_names(rest: &str) -> Vec<&str> {
 /// The side of the square object that [`filter_form`] reads a filter on, in user units.
 const FORM_SIDE: f32 = 10.0;
 
+/// How far rounding moves a length that is made from the object's box, as a share of the length.
+const LENGTH_ROUNDING: f32 = 1e-5;
+
 /// What a length of a primitive is a fraction of in units of the object's box.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Along {
@@ -1319,6 +1322,17 @@ enum Along {
     Y,
     /// The mean of both.
     Both,
+}
+
+impl Along {
+    /// The length of the whole, for a box of this width and height.
+    fn of(self, (w, h): (f32, f32)) -> f32 {
+        match self {
+            Along::X => w,
+            Along::Y => h,
+            Along::Both => (w + h) / 2.0,
+        }
+    }
 }
 
 /// A primitive as usvg reads it on an object.
@@ -1359,23 +1373,32 @@ impl PrimitiveForm {
     /// in units of it.
     fn reads_as(&self, written: &Self, box_size: Option<(f32, f32)>) -> bool {
         let same = |((drawn, _), (written, along)): (&(f32, Along), &(f32, Along))| {
-            let Some((w, h)) = box_size else { return drawn == written };
-            let side = match along {
-                Along::X => w,
-                Along::Y => h,
-                Along::Both => (w + h) / 2.0,
-            };
-            let expected = written / FORM_SIDE * side;
-            (expected - drawn).abs() <= 1e-5 * expected.abs().max(drawn.abs())
+            let Some(size) = box_size else { return drawn == written };
+            let expected = written / FORM_SIDE * along.of(size);
+            (expected - drawn).abs() <= LENGTH_ROUNDING * expected.abs().max(drawn.abs())
         };
         self.look == written.look && self.lengths.len() == written.lengths.len() && self.lengths.iter().zip(&written.lengths).all(same)
     }
+}
+
+/// Which numbers of a filter a [`FilterForm::sum`] adds up, and what the `<filter>` element gives them in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Units {
+    /// Whether the lengths of the primitives are in units of the object's box (`primitiveUnits`). `None` leaves them
+    /// out.
+    pub box_lengths: Option<bool>,
+    /// Whether the region is in units of the object's box (`filterUnits`). `None` leaves the region out.
+    pub box_region: Option<bool>,
+    /// Whether the subregions of the primitives are added too, in the units of the region.
+    pub subregions: bool,
 }
 
 /// A filter as usvg reads it on an object, to tell filters with the same primitives apart.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FilterForm {
     pub primitives: Vec<PrimitiveForm>,
+    /// Which of the primitives are floods that paint nothing. usvg also reads one without an area as such a flood.
+    pub clear: Vec<bool>,
     /// The name of each primitive's result, which the inputs of the later ones refer to.
     results: Vec<String>,
     /// Which of the primitives work in linear light.
@@ -1390,6 +1413,7 @@ impl FilterForm {
         let rect = |r: usvg::NonZeroRect| Rect::new(r.left().into(), r.top().into(), r.right().into(), r.bottom().into());
         Self {
             primitives: filter.primitives().iter().map(|p| PrimitiveForm::of(p.kind())).collect(),
+            clear: filter.primitives().iter().map(|p| is_clear(p.kind())).collect(),
             results: filter.primitives().iter().map(|p| p.result().to_string()).collect(),
             linear: filter.primitives().iter().map(|p| p.color_interpolation() == usvg::filter::ColorInterpolation::LinearRGB).collect(),
             region: rect(filter.rect()),
@@ -1430,6 +1454,72 @@ impl FilterForm {
     pub fn fills_region(&self) -> bool {
         self.subregions.iter().all(|r| is_rect_of(*r, self.region, None))
     }
+
+    /// Does a primitive have a result of this name?
+    pub fn has_result(&self, name: &str) -> bool {
+        self.results.iter().any(|r| r == name)
+    }
+
+    /// The looks of the primitives and the names of their results. They are the same in all forms whose primitives
+    /// differ only in their lengths.
+    pub fn kind(&self) -> Vec<String> {
+        self.primitives.iter().map(|p| &p.look).chain(&self.results).cloned().collect()
+    }
+
+    /// The sum of the numbers that `units` names in this form, which [`filter_form`] read. It sorts filters of one
+    /// [`kind`](Self::kind). It is infinite when infinite numbers of both signs have no sum.
+    pub fn sum(&self, units: Units) -> f64 {
+        let side = f64::from(FORM_SIDE);
+        let (sum, _) = self.sum_on(units, Rect::new(0.0, 0.0, side, side));
+        if sum.is_nan() { f64::INFINITY } else { sum }
+    }
+
+    /// The range that holds the [`sum`](Self::sum) of each filter that this one can be on an object with the box
+    /// `object`, when `units` are those of that filter. It holds every sum when one of the numbers is infinite, and
+    /// when one is a fraction of a width or a height that is zero.
+    pub fn sums_of(&self, units: Units, object: Rect) -> std::ops::RangeInclusive<f64> {
+        let (sum, off) = self.sum_on(units, object);
+        if off.is_finite() { sum - off..=sum + off } else { f64::NEG_INFINITY..=f64::INFINITY }
+    }
+
+    /// The sum of the numbers that `units` names, and the most that rounding moves it. A number in units of the
+    /// box counts as a fraction of `object`. Each one is multiplied by the square root of its place, so filters
+    /// with the same numbers in another order have different sums.
+    fn sum_on(&self, units: Units, object: Rect) -> (f64, f64) {
+        // Each number, and how far rounding moves it.
+        let mut numbers: Vec<(f64, f64)> = vec![];
+        if let Some(in_box) = units.box_region {
+            let subregions = self.subregions.iter().filter(|_| units.subregions);
+            for r in std::iter::once(&self.region).chain(subregions) {
+                for (sides, b) in [([r.x0, r.x1], [object.x0, object.x1]), ([r.y0, r.y1], [object.y0, object.y1])] {
+                    let (from, whole) = if in_box { (b[0], b[1] - b[0]) } else { (0.0, 1.0) };
+                    let off = rect_rounding(sides, in_box.then_some(b)) / whole;
+                    numbers.extend(sides.map(|v| ((v - from) / whole, off)));
+                }
+            }
+        }
+        if let Some(in_box) = units.box_lengths {
+            let size = (object.width() as f32, object.height() as f32);
+            numbers.extend(self.primitives.iter().flat_map(|p| &p.lengths).map(|&(length, along)| {
+                let length = f64::from(length);
+                if !in_box {
+                    return (length, 0.0);
+                }
+                let whole = f64::from(along.of(size));
+                let share = length / whole;
+                // Single precision rounds a subnormal number by a fixed step. This allows for that step in the fraction
+                // and in the length.
+                let absolute = f64::from(f32::MIN_POSITIVE) * (1.0 + 1.0 / whole);
+                (share, f64::from(LENGTH_ROUNDING) * share.abs() + absolute)
+            }));
+        }
+        // The doubled distance and the small share of each number cover the rounding of the sum itself.
+        let add = |(sum, most): (f64, f64), ((number, off), place): ((f64, f64), u32)| {
+            let times = f64::from(place).sqrt();
+            (sum + times * number, most + times * (2.0 * off + 1e-10 * number.abs()))
+        };
+        numbers.into_iter().zip(1..).fold((0.0, 0.0), add)
+    }
 }
 
 /// Is `r`, up to the rounding of single precision, the rectangle `w` that [`filter_form`] read? `object` is the
@@ -1437,12 +1527,17 @@ impl FilterForm {
 fn is_rect_of(r: Rect, w: Rect, object: Option<Rect>) -> bool {
     let along = |r: [f64; 2], w: [f64; 2], b: Option<[f64; 2]>| {
         let expected = b.map_or(w, |[from, to]| w.map(|v| from + v / f64::from(FORM_SIDE) * (to - from)));
-        let far = r.into_iter().chain(b.unwrap_or_default()).map(f64::abs).fold(0.0, f64::max);
-        // Rounding moves a side by one or two steps of single precision, and by a few more from a box.
-        let most = if b.is_some() { 8e-7 } else { 2.4e-7 };
-        r.iter().zip(expected).all(|(a, e)| (a - e).abs() <= most * far)
+        let most = rect_rounding(r, b);
+        r.iter().zip(expected).all(|(a, e)| (a - e).abs() <= most)
     };
     along([r.x0, r.x1], [w.x0, w.x1], object.map(|b| [b.x0, b.x1])) && along([r.y0, r.y1], [w.y0, w.y1], object.map(|b| [b.y0, b.y1]))
+}
+
+/// How far rounding moves the sides `r` of a rectangle along one axis: by one or two steps of single precision, and
+/// by a few more when they are made from the sides `b` of the object's box.
+fn rect_rounding(r: [f64; 2], b: Option<[f64; 2]>) -> f64 {
+    let far = r.into_iter().chain(b.unwrap_or_default()).map(f64::abs).fold(0.0, f64::max);
+    far * if b.is_some() { 8e-7 } else { 2.4e-7 }
 }
 
 /// Filter `xml` as usvg reads it on a square object of [`FORM_SIDE`] at the origin.
@@ -1586,6 +1681,15 @@ fn within_size(xml: &str) -> Result<(), String> {
 /// Filter `xml` with its `id` changed to `id` (written escaped), up to [`MAX_DRAWN_XML`] bytes.
 /// Callers check user input with [`check`] before using the result as a filter.
 pub fn with_id(xml: &str, id: &str) -> Option<String> {
+    let (before, after) = around_id(xml)?;
+    // The value may sit in single quotes: those are escaped too. A tab, line feed or carriage
+    // return is written as a character reference, which attribute-value normalization keeps.
+    let id = escaped(id).replace('\'', "&apos;").replace('\t', "&#9;").replace('\n', "&#10;").replace('\r', "&#13;");
+    Some(format!("{before}{id}{after}"))
+}
+
+/// The text of filter `xml`, of up to [`MAX_DRAWN_XML`] bytes, before and after the value of its `id`.
+pub fn around_id(xml: &str) -> Option<(&str, &str)> {
     if xml.len() > MAX_DRAWN_XML {
         return None;
     }
@@ -1594,10 +1698,7 @@ pub fn with_id(xml: &str, id: &str) -> Option<String> {
     let f = filter_element(&doc).ok()?;
     let at = f.attributes().find(|a| a.name() == "id" && a.namespace().is_none())?.range_value();
     let (start, end) = (at.start.checked_sub(head)?, at.end.checked_sub(head)?);
-    // The value may sit in single quotes: those are escaped too. A tab, line feed or carriage
-    // return is written as a character reference, which attribute-value normalization keeps.
-    let id = escaped(id).replace('\'', "&apos;").replace('\t', "&#9;").replace('\n', "&#10;").replace('\r', "&#13;");
-    Some(format!("{}{}{}", xml.get(..start)?, id, xml.get(end..)?))
+    Some((xml.get(..start)?, xml.get(end..)?))
 }
 
 /// usvg's options for drawing a filter: images only from `data:` URLs, and only the ones
