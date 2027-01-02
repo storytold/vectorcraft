@@ -196,11 +196,15 @@ fn has_unmeasured_region(n: &Node) -> bool {
 }
 
 /// Does `n` or an object in it clip to a path that [`has_unmeasured_region`] is true of, or that holds such an
-/// object? The box of `n` can then leave out art that it draws.
-fn clips_to_unmeasured_region(n: &Node) -> bool {
-    use std::ops::ControlFlow::{Break, Continue};
-    let unmeasured = |path: &Node| path.try_walk(&mut |c| if has_unmeasured_region(c) { Break(()) } else { Continue(()) }).is_break();
-    n.try_walk(&mut |c| if c.clipping_path().is_some_and(|p| unmeasured(p)) { Break(()) } else { Continue(()) }).is_break()
+/// object? The box of `n` can then leave out art that it draws. Hidden objects do not count, and a hidden
+/// clipping path does. `clips` tells whether `n` is a clipping path or a part of one.
+fn clips_to_unmeasured_region(n: &Node, clips: bool) -> bool {
+    let path = n.clipping_path_index();
+    let member = |(i, c): (usize, &Arc<Node>)| {
+        let clips = clips || path == Some(i);
+        (clips || c.visible) && clips_to_unmeasured_region(c, clips)
+    };
+    (clips && has_unmeasured_region(n)) || n.children().into_iter().flatten().enumerate().any(member)
 }
 
 /// The box that the clipping path of `n` shows at `place`. `None` without a clipping path, for one of type,
@@ -250,7 +254,7 @@ impl Search {
                 let past = |b: Rect| xf.transform_rect_bbox(b).intersect(clip).area() <= 0.0;
                 // The steps of a blend can lie past its keys and its spine.
                 let drawn = || if matches!(n.kind, NodeKind::Blend { .. }) { n.reach_bounds() } else { n.geometric_bounds() };
-                let measured = || !crate::inline::holds_instances(n) && !clips_to_unmeasured_region(n);
+                let measured = || !crate::inline::holds_instances(n) && !clips_to_unmeasured_region(n, false);
                 (measured() && drawn().is_some_and(past) && !lays_out_copies_into(n, place, clip)).then_some(Rect::ZERO)
             }
             (shown, _) => shown,
