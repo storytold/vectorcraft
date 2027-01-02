@@ -40,25 +40,44 @@ fn mark_materialized_samples(art: &Node, placed: &mut HashSet<NodeId>) {
 }
 
 /// The error of command `label` for copies past the expansion limit.
-fn past_expansion_limit(label: &str) -> EngineError {
+pub fn past_expansion_limit(label: &str) -> EngineError {
     EngineError::Other(format!("{label}: generated artwork exceeds the expansion limit"))
 }
 
 /// Live object `n`, its knockout settled ([`crate::envelope::settle_knockouts`]), as the group that
 /// `expanded` holds, with `n`'s own look; `solid` is as for [`crate::envelope::keep_own_look`]. Each copy
 /// in it gets its own ids, and what the copy records by id (the objects on a path, a connector's ends)
-/// names them.
-fn nested_group(d: &mut Document, n: &Node, solid: bool, expanded: Option<(Node, usize)>, label: &str) -> Result<Node> {
+/// names them. `mask_sources` notes the masks of the copies ([`RepeatExpansion::mask_source`]).
+fn nested_group(
+    d: &mut Document,
+    n: &Node,
+    solid: bool,
+    expanded: Option<(Node, usize)>,
+    mask_sources: &mut HashMap<NodeId, NodeId>,
+    label: &str,
+) -> Result<Node> {
     let (mut group, _) = expanded.ok_or_else(|| past_expansion_limit(label))?;
     crate::envelope::keep_own_look(d, n, &mut group, false, solid);
     // The existing mask keeps the IDs that seed its random effects.
     let mask = group.extras_if_any().and_then(|extras| extras.mask.take());
     let id = group.id;
+    let drawn = mask_roots(&group);
     let mut group = d.reid_placed_copies(n, group, |d, group| d.reid_drawn_with_connectors(group, id));
+    for (drawn, copy) in drawn.into_iter().zip(mask_roots(&group)) {
+        let source = mask_sources.get(&drawn).copied().unwrap_or(drawn);
+        mask_sources.insert(copy, source);
+    }
     if let Some(mask) = mask {
         group.extras_mut().mask = Some(mask);
     }
     Ok(group)
+}
+
+/// The id of the root of each opacity mask's art in `n`, in the order of [`walk_with_masks`].
+fn mask_roots(n: &Node) -> Vec<NodeId> {
+    let mut roots = vec![];
+    walk_with_masks(n, &mut |n| roots.extend(n.extras().mask.as_ref().map(|mask| mask.art.id)));
+    roots
 }
 
 /// Whether `n` is or holds a Repeat, the art of opacity masks included.
@@ -84,6 +103,8 @@ pub struct RepeatExpansion<'a> {
     copies_left: usize,
     symbols_left: u64,
     linked_sampled_symbols: Vec<NodeId>,
+    /// The ids that [`Self::mask_source`] gives, by the new id of the copy.
+    mask_sources: HashMap<NodeId, NodeId>,
     /// Whether the Repeats discard their own unused paint ([`crate::expand::discard_own_paint`]).
     pub painting: bool,
     /// The objects that stay as they are to keep the look of the art; `None` when Expand refuses them
@@ -108,6 +129,7 @@ impl<'a> RepeatExpansion<'a> {
             copies_left: vectorcraft_doc::live::max_generated(),
             symbols_left: crate::symbols::MAX_EXPAND_NODES as u64,
             linked_sampled_symbols: Vec::new(),
+            mask_sources: HashMap::new(),
             painting: false,
             kept: Some(HashSet::new()),
             left_to_envelopes: HashSet::new(),
@@ -236,6 +258,13 @@ impl<'a> RepeatExpansion<'a> {
         Ok(())
     }
 
+    /// The id that the root of an opacity mask's art had in the art given to [`Self::expand_nested`], where
+    /// `root` is its id in the copies. `root` itself when no copy gave it a new id. The masks of a Repeat's
+    /// copies in an envelope have the id 0.
+    pub fn mask_source(&self, root: NodeId) -> NodeId {
+        self.mask_sources.get(&root).copied().unwrap_or(root)
+    }
+
     /// [`Self::expand_nested`] of `art`, which is a clipping path or in one with `clipping`, and which
     /// a 3D effect around it builds faces from with `solid`. The copies have new ids, so the document
     /// does not tell their place.
@@ -267,11 +296,11 @@ impl<'a> RepeatExpansion<'a> {
         match &art.kind {
             NodeKind::Repeat(_) => {
                 let placed = vectorcraft_doc::live::expanded_repeat_group_charged(art, d, &mut self.copies_left);
-                *art = nested_group(d, art, solid, placed, label)?;
+                *art = nested_group(d, art, solid, placed, &mut self.mask_sources, label)?;
             }
             NodeKind::Blend { children, .. } if holds(children) => {
                 let placed = vectorcraft_doc::live::expanded_group_charged(art, Default::default(), &mut self.copies_left);
-                *art = nested_group(d, art, solid, placed, label)?;
+                *art = nested_group(d, art, solid, placed, &mut self.mask_sources, label)?;
             }
             NodeKind::Envelope { content, .. } if holds(content) => {
                 let left = &mut self.copies_left;

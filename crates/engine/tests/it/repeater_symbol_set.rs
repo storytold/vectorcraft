@@ -3,9 +3,9 @@
 use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
+use vectorcraft_doc::live::{GradientMesh, MeshAppearance, with_max_generated};
 use vectorcraft_doc::pattern::RepeatKind;
-use vectorcraft_doc::{Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, OpacityMask};
 use vectorcraft_engine::Session;
 
 const CONVERT: &str = "object.repeater.toSymbolSet";
@@ -357,6 +357,86 @@ fn a_shape_whose_paths_share_a_large_opacity_mask_is_refused() {
         assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &before));
         assert_eq!(undo_steps(&s), steps);
     }
+}
+
+/// An opacity mask whose art is a group and `objects` - 1 empty groups in it.
+fn mask_of(d: &mut Document, objects: usize) -> OpacityMask {
+    let members = (1..objects).map(|_| Arc::new(Node::group(d.alloc_id(), vec![]))).collect();
+    OpacityMask::new(Node::group(d.alloc_id(), members), true)
+}
+
+/// How many copies Repeater `id` places.
+fn placed_copies(s: &Session, id: NodeId) -> usize {
+    let NodeKind::Repeat(spec) = &node(s, id).kind else { panic!("a Repeater") };
+    spec.transforms(Some(&s.doc().unwrap().doc)).len()
+}
+
+/// Converting the selected Repeater fails with an error that contains `message`, and the document and its undo steps stay.
+fn refused_without_a_change(s: &mut Session, message: &str) {
+    let (before, steps) = (s.doc().unwrap().doc.clone(), undo_steps(s));
+    let error = s.execute(CONVERT, &json!({})).unwrap_err().to_string();
+    assert!(error.contains(message), "{error}");
+    assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &before));
+    assert_eq!(undo_steps(s), steps);
+}
+
+/// Each copy of a nested Repeater has its own copy of the shape's opacity mask in the symbol. The copies after the first
+/// hold at most 250,000 objects, over all the shapes that share the mask.
+#[test]
+fn the_mask_copies_of_nested_repeaters_count_together() {
+    for shapes in [1, 2] {
+        for over in [0, 1] {
+            let mut s = session();
+            let inner: Vec<NodeId> = (0..shapes).map(|_| inner_repeater(&mut s, (60.0, 20.0), (10.0, 8.0), &json!({"clipped": false}))).collect();
+            let copies: usize = inner.iter().map(|id| placed_copies(&s, *id)).sum();
+            assert!(copies > 2 * shapes, "{copies} copies in {shapes} Repeaters");
+            let outer = repeater_of(&mut s, &inner, (100.0, 100.0));
+            let masked: Vec<NodeId> = inner.iter().map(|id| node(&s, *id).children().unwrap()[0].id).collect();
+            s.edit("Shared Mask", |d, _| {
+                let mask = mask_of(d, 250_000 / (copies - 1) + over);
+                for id in &masked {
+                    d.node_mut(*id).unwrap().extras_mut().mask = Some(Box::new(mask.clone()));
+                }
+                Ok(())
+            })
+            .unwrap();
+            s.execute("select.set", &json!({"ids": [outer.0]})).unwrap();
+            if over == 0 {
+                convert(&mut s);
+                assert_eq!(s.doc().unwrap().doc.symbols.len(), shapes);
+            } else {
+                refused_without_a_change(&mut s, "opacity mask for these objects would hold too many objects");
+            }
+        }
+    }
+}
+
+/// The opacity masks of a nested Repeater that draws no copies are not in the symbol, so they do not count for its limit.
+/// The command goes through them, so they are within the limit on the objects that one Expand makes.
+#[test]
+fn the_masks_of_a_nested_repeater_without_copies_do_not_count() {
+    let mut s = session();
+    let inner = inner_repeater(&mut s, (60.0, 20.0), (4.0, 4.0), &json!({"clipped": false}));
+    s.execute("object.repeater.options", &json!({"ids": [inner.0], "geometry": "concentric", "radialOptions": {"innerRadius": 75}})).unwrap();
+    let tile = rect(&mut s, 0.0, 0.0, 10.0, 8.0);
+    s.execute("select.set", &json!({"ids": [inner.0, tile.0]})).unwrap();
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    let outer = repeater_of(&mut s, &[group], (100.0, 100.0));
+    let shape = node(&s, inner).children().unwrap()[0].id;
+    s.edit("Shared Mask", |d, _| {
+        let mask = mask_of(d, 1000);
+        let tile = d.node(shape).unwrap().clone().with_mask(Some(Box::new(mask)));
+        let children = (0..252).map(|_| Arc::new(Node { id: d.alloc_id(), ..tile.clone() })).collect();
+        *d.node_mut(shape).unwrap() = Node::group(shape, children);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(placed_copies(&s, inner), 0);
+    s.execute("select.set", &json!({"ids": [outer.0]})).unwrap();
+    with_max_generated(200_000, || refused_without_a_change(&mut s, "exceeds the expansion limit"));
+    convert(&mut s);
+    let [symbol] = &s.doc().unwrap().doc.symbols[..] else { panic!("one symbol") };
+    assert_eq!(symbol.art.count_with_masks(), symbol.art.count(), "no mask is in the symbol");
 }
 
 /// An unlinked opacity mask of a shape goes with each copy, as it does in the Repeater.

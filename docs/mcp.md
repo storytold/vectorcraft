@@ -15938,7 +15938,10 @@ steps to the page boxes of its keys, and the copies in a symbol turn with the in
 So is one that stretches or skews copies of a shape with any Repeat in it, because a live Repeat follows that only in part.
 Expand that object first to convert the Repeater. So is a call that places more objects than one Expand may place: the limit counts the instances, the group around each copy and the copies of the
 Repeats in the shapes, over all the targets together. Each object in a new symbol gets its own copy of an opacity mask
-that objects in the shapes share. When the copies after the first would hold more than 250,000 objects, the command is refused.
+that objects in the shapes share, and so does each copy that a Repeat in a shape draws. When the copies after the first
+of each mask would hold more than 250,000 objects in all the new symbols together, the command is refused. The masks of a
+Repeat that draws no copies are not in a symbol and do not count there. The objects that shared masks repeat in the
+shapes before the Repeats are expanded are also limited, to as many objects as one Expand may place.
 With the Selection tool and the edges and bounding box shown, a single editable Repeater selected whole shows spacing and
 shift handles in the `grid` geometry with Fixed Tile Count off. With Shift held, a drag of the spacing handle, between
 the center cell and its neighbor down and across, adds the same distance to `spaceX` and `spaceY`. The distance is twice
