@@ -108,9 +108,10 @@ pub static UI_EGUI: Split = Split { crates: &["vectorcraft-ui-egui"], pinned: &[
 ///
 /// The compiler builds the test harness of vectorcraft-ui-egui with nothing beside it
 /// (xtask/src/rustc_lock.rs), and that of vectorcraft-engine with one small crate at a time, so each
-/// has a build of its own. By the times of the Windows run 52356436674 of 2026-12-28, the tests of
-/// shards 1 and 2 add up to about 65 minutes each, of shard 3 to 90, of shard 4 to 109, of shard 5 to
-/// 84, of shard 6 to 129 and of shard 7 to 100. A runner's four cores run them in about 16 to 32.
+/// has a build of its own. By the times of the Windows runs of 2027-01-01 on GitHub's faster runners,
+/// the tests of shards 1, 2 and 4 add up to about 57 minutes each, of shard 3 to 69, of shard 5 to 52,
+/// of shard 6 to 59 and of shard 7 to 53. A runner's four cores run them in about 13 to 18 minutes.
+/// The slower runners take about 1.6 times as long for the same tests.
 pub const GROUPS: &[Group] = &[
     Group::Part(&UI_EGUI, 1),
     Group::Part(&UI_EGUI, 2),
@@ -120,7 +121,7 @@ pub const GROUPS: &[Group] = &[
         Targets::All,
         &["vectorcraft-engine-tests-draw", "vectorcraft-engine-tests-files", "vectorcraft-engine-tests-paint", "vectorcraft-engine-tests-session"],
     )]),
-    Group::Targets(&[(Targets::All, &["vectorcraft-eps", "vectorcraft-eps-read"])]),
+    Group::Targets(&[(Targets::All, &["vectorcraft-eps", "vectorcraft-eps-read", "vectorcraft-js", "vectorcraft-render"])]),
     Group::Rest,
 ];
 
