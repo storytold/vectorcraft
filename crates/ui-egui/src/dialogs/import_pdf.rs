@@ -257,7 +257,8 @@ struct State {
     /// The Text choice was set with `ui.dialog.set`, also to the one shown: it stays when the file is
     /// unlocked, and the file `path` is set to takes it.
     text_as_set: bool,
-    /// OK reads the file without the fonts embedded in it: the place gives `embeddedFonts: false`, or Preferences say so.
+    /// The preview and OK read the file without the fonts embedded in it: the place gives `embeddedFonts: false`, or
+    /// Preferences said so when the dialog opened. A file at [`Self::other_path`] takes the preference at OK.
     without_file_fonts: bool,
 }
 
@@ -1432,6 +1433,10 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
             }
             p["textAsDefaultForAi"] = json!(true);
         }
+        // So does the font choice of the preview.
+        if own_file && p.get("embeddedFonts").is_none_or(Value::is_null) {
+            p["embeddedFonts"] = json!(!s.without_file_fonts);
+        }
         let path = s.path.as_deref().filter(|_| s.other_path().is_none());
         if path.is_some() {
             // Checks that the file on disk still matches the one the dialog showed.
@@ -1448,6 +1453,10 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
             // In particular, an unlocked editing copy may have reset the choice to Editable.
             p["textAsDefault"] = json!(s.text_as.id());
             p["textAsDefaultForAi"] = json!(true);
+        }
+        // The font choice of the preview belongs to this dialog too. Another file takes the preference at OK.
+        if other_path.is_none() {
+            p["embeddedFonts"] = json!(!s.without_file_fonts);
         }
         if let Some(pw) = s.password() {
             p["password"] = json!(pw);
