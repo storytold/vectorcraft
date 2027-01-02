@@ -2696,6 +2696,18 @@ impl<'a> SymbolBoxes<'a> {
         .is_break()
     }
 
+    /// Whether this subtree holds a symbol instance whose paint overrides draw something that the box
+    /// of the symbol's art leaves out: a group that only they show, or a stroke or contour that
+    /// reaches farther than the paint the art has there.
+    pub fn overrides_paint_past_art(&self, node: &Node) -> bool {
+        use std::ops::ControlFlow::{Break, Continue};
+        node.try_walk(&mut |part| match &part.kind {
+            NodeKind::SymbolInstance { symbol, .. } if self.shown_art(part, symbol, true).is_some() => Break(()),
+            _ => Continue(()),
+        })
+        .is_break()
+    }
+
     /// Whether a uniform resize can change live layout, accounting for existing symbol scales.
     pub fn rebuilds_at_uniform_scale(&self, node: &Node, scale: f64) -> bool {
         if scale == 1.0 {

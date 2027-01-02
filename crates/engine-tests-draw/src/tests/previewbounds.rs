@@ -6,7 +6,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, Symbol};
+use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, Symbol, SymbolOverride};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;
@@ -1656,6 +1656,111 @@ fn the_w_and_h_fields_fit_a_sharp_contour_fill_in_a_symbol() {
         let b = s.transform_box(&[id]).unwrap().rect;
         assert!((b.width() - 240.0).abs() < 1e-3 && (b.height() - 500.0).abs() < 1e-3, "{symbol_type}: {b:?}");
     }
+}
+
+#[test]
+fn the_w_field_fits_a_stroke_that_an_instance_paints_on_the_art_of_its_symbol() {
+    // The symbol holds a 100 pt wide rectangle and, in its middle, a 20 pt one whose 120 pt stroke has no
+    // paint. The instance paints that stroke, so its box is 140 pt wide. The stroke sets the edges at
+    // 145 pt, and the wide rectangle does at 400 pt.
+    let mut wrong = vec![];
+    for hidden in [false, true] {
+        for width in [145.0, 400.0] {
+            let mut d = Document::new(600.0, 400.0);
+            let mut path = |x: f64, w: f64, weight: f64| {
+                let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, weight);
+                Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 100.0, x + w, 150.0)), look))
+            };
+            let members = vec![path(100.0, 100.0, 0.0), path(140.0, 20.0, 120.0)];
+            let art = Node::group(d.alloc_id(), members);
+            d.symbols.push(Symbol { dynamic: true, name: "Bars".into(), art: Arc::new(art) });
+            let mut top = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Bars".into(), xf: Affine::IDENTITY });
+            let stroke = Some(Paint::solid(Color::BLACK));
+            top.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![1], stroke, ..Default::default() });
+            if hidden {
+                let mut inner = Node::group(d.alloc_id(), vec![Arc::new(top)]);
+                inner.visible = false;
+                inner.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: shadow(7.0, 7.0, 5.0), visible: true });
+                top = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
+            }
+            let (layer, id) = (d.layers[0].id, top.id);
+            d.insert(Some(layer), 0, top).unwrap();
+            let mut s = Session::new();
+            s.add_document(d, None);
+            preview(&mut s, true);
+            run(&mut s, "select.set", json!({"ids": [id.0]}));
+            let start = s.transform_box(&[id]).unwrap().rect;
+            assert!((start.width() - 140.0).abs() < 1e-6, "hidden {hidden}: {start:?}");
+            if let Some(miss) = width_misses(&mut s, id, width) {
+                wrong.push(format!("hidden {hidden}: {miss}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_contour_that_an_instance_gives_to_type_scales_as_one_on_the_characters_does() {
+    // The distance of a contour on type grows with the type. With the strokes in symbol art scaled too,
+    // no part of the box stays, so a negative width adds nothing to its magnitude.
+    let gradient = json!({"kind": "contour", "contour": {"direction": "outward", "distance": 14.0}});
+    let [(start, on_characters), (instance_start, on_instance)] = [false, true].map(|by_instance| {
+        let mut s = session();
+        let text = run(&mut s, "text.create", json!({"x": 100, "y": 200, "text": "HHH", "size": 48}))["id"].clone();
+        if !by_instance {
+            run(&mut s, "paint.setFill", json!({"ids": [text], "gradient": gradient}));
+        }
+        run(&mut s, "select.set", json!({"ids": [text]}));
+        let id = NodeId(run(&mut s, "symbol.new", json!({"name": "Type", "type": "dynamic"}))["id"].as_u64().unwrap());
+        if by_instance {
+            run(&mut s, "symbol.instance.setAppearance", json!({"id": id.0, "path": [], "fill": {"gradient": gradient}}));
+        }
+        let NodeKind::Text(art) = &s.doc().unwrap().doc.symbols[0].art.kind else { panic!("the art is type") };
+        assert_eq!(art.runs[0].style.fill.contour().is_some(), !by_instance);
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        preview(&mut s, true);
+        let start = s.transform_box(&[id]).unwrap().rect;
+        run(&mut s, "object.setBounds", json!({"width": -300, "proportional": false, "strokes": true, "symbolArtStrokes": true}));
+        (start, s.transform_box(&[id]).unwrap().rect)
+    });
+    assert!(near(start, instance_start, 1e-6), "{start:?}, {instance_start:?}");
+    assert!((on_characters.width() - 300.0).abs() < 1e-3, "{start:?}: {on_characters:?}");
+    assert!(near(on_characters, on_instance, 1e-3), "{on_characters:?}, {on_instance:?}");
+}
+
+#[test]
+fn a_contour_on_type_in_perspective_keeps_its_distance() {
+    // In perspective the 14 pt of the contour don't grow with the type, as on a path. So a negative
+    // width adds twice the 28 pt that stay to its magnitude.
+    let gradient = json!({"kind": "contour", "contour": {"direction": "outward", "distance": 14.0}});
+    let mut wrong = vec![];
+    for contour_on in ["the characters", "the characters in symbol art", "the instance"] {
+        let mut s = session();
+        run(&mut s, "perspective.grid.show", json!({"visible": true}));
+        let text = run(&mut s, "text.create", json!({"x": 220, "y": 200, "text": "HHH", "size": 48}))["id"].clone();
+        run(&mut s, "perspective.attach", json!({"ids": [text], "plane": "right"}));
+        if contour_on != "the instance" {
+            run(&mut s, "paint.setFill", json!({"ids": [text], "gradient": gradient}));
+        }
+        run(&mut s, "select.set", json!({"ids": [text]}));
+        let mut id = NodeId(text.as_u64().unwrap());
+        if contour_on != "the characters" {
+            id = NodeId(run(&mut s, "symbol.new", json!({"name": "Type", "type": "dynamic"}))["id"].as_u64().unwrap());
+            assert!(s.doc().unwrap().doc.symbols[0].art.projection().is_some(), "the art stays in perspective");
+        }
+        if contour_on == "the instance" {
+            run(&mut s, "symbol.instance.setAppearance", json!({"id": id.0, "path": [], "fill": {"gradient": gradient}}));
+        }
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        preview(&mut s, true);
+        let start = s.transform_box(&[id]).unwrap().rect;
+        run(&mut s, "object.setBounds", json!({"width": -300, "proportional": false, "strokes": true, "symbolArtStrokes": true}));
+        let b = s.transform_box(&[id]).unwrap().rect;
+        if (b.width() - 356.0).abs() > 1e-3 || (b.height() - start.height()).abs() > 1e-3 {
+            wrong.push(format!("{contour_on}: {start:?} became {b:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]

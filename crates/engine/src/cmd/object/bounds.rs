@@ -908,6 +908,8 @@ fn fitted_size(
             || roots().any(|n| {
                 effects::preview::draws_geometry_for_resize(&symbols, n)
                     || symbols.draws_sliced_symbols(n)
+                    // Spans hold the objects of the symbol as it paints them.
+                    || symbols.overrides_paint_past_art(n)
                     || n.has_slanted_stroke_corners(&symbols, to_local)
                     || page && has_lone_anchors(n)
             })
@@ -1342,7 +1344,8 @@ fn walk_contour_art<'a>(symbols: &SymbolBoxes<'a>, roots: impl Iterator<Item = &
 }
 
 /// Whether any fill or stroke in the selected art has a contour accepted by `test`, and the names
-/// of the symbols referenced by the selection.
+/// of the symbols referenced by the selection. A contour on characters counts only in perspective,
+/// where its distance does not grow with the type.
 fn holds_contour<'a>(
     symbols: &SymbolBoxes<'a>,
     roots: impl Iterator<Item = &'a Node>,
@@ -1351,17 +1354,24 @@ fn holds_contour<'a>(
     let accepts = |paint: &vectorcraft_color::Paint| paint.contour().is_some_and(&test);
     let mut found = false;
     let names = walk_contour_art(symbols, roots, |part| {
+        let in_perspective = match &part.kind {
+            NodeKind::Text(text) if part.projection().is_some() => text.runs.as_slice(),
+            _ => &[],
+        };
         found = found
             || part.appearance.items.iter().any(|item| accepts(item.paint()))
+            || in_perspective.iter().any(|run| accepts(&run.style.fill) || accepts(&run.style.stroke))
             || part.extras().symbol_overrides.iter().filter(|o| o.tint.is_none()).flat_map(|o| [&o.fill, &o.stroke]).flatten().any(accepts);
     });
     (found, names)
 }
 
 /// Replace the outward contours of `ids` and their referenced symbols with plain color so their
-/// boxes leave out the contour distances.
+/// boxes leave out the contour distances. Type keeps the contours on its characters, also one that a
+/// symbol instance gives them, because their distances grow with the type. They don't in type in
+/// perspective, so it loses them too.
 fn without_contours(d: &Document, ids: &[NodeId], names: &HashSet<&str>) -> Document {
-    fn flatten(n: &mut Node) {
+    fn flatten(n: &mut Node, symbols: &SymbolBoxes<'_>) {
         let plain = |paint: &mut vectorcraft_color::Paint| {
             if paint.contour_outset() > 0.0 {
                 *paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
@@ -1370,23 +1380,40 @@ fn without_contours(d: &Document, ids: &[NodeId], names: &HashSet<&str>) -> Docu
         for item in &mut n.appearance.items {
             plain(item.paint_mut());
         }
-        if !n.extras().symbol_overrides.is_empty() {
-            for o in n.extras_mut().symbol_overrides.iter_mut().filter(|o| o.tint.is_none()) {
+        let in_perspective = n.projection().is_some();
+        if let NodeKind::Text(text) = &mut n.kind
+            && in_perspective
+        {
+            for run in &mut text.runs {
+                plain(&mut run.style.fill);
+                plain(&mut run.style.stroke);
+            }
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && !n.extras().symbol_overrides.is_empty()
+        {
+            let art = symbols.symbol(symbol).map(|symbol| &*symbol.art);
+            let grows_with_type = |path: &[u32]| {
+                art.and_then(|art| vectorcraft_doc::symbol_overrides::part(art, path))
+                    .is_some_and(|part| matches!(part.kind, NodeKind::Text(_)) && part.projection().is_none())
+            };
+            for o in n.extras_mut().symbol_overrides.iter_mut().filter(|o| o.tint.is_none() && !grows_with_type(&o.path)) {
                 [&mut o.fill, &mut o.stroke].into_iter().flatten().for_each(plain);
             }
         }
         for child in n.children_mut().into_iter().flatten() {
-            flatten(Arc::make_mut(child));
+            flatten(Arc::make_mut(child), symbols);
         }
     }
+    let symbols = d.symbol_boxes();
     let mut flat = d.clone();
     for id in ids {
         if let Some(n) = flat.node_mut(*id) {
-            flatten(n);
+            flatten(n, &symbols);
         }
     }
     for symbol in flat.symbols.iter_mut().filter(|symbol| names.contains(symbol.name.as_str())) {
-        flatten(Arc::make_mut(&mut symbol.art));
+        flatten(Arc::make_mut(&mut symbol.art), &symbols);
     }
     flat
 }
