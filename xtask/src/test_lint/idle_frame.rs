@@ -177,7 +177,7 @@ impl Runs<'_, '_> {
     /// does not get there.
     fn until(&mut self, body: Span, target: Span, span: Span) -> Option<Run> {
         if body == target {
-            return Some(self.to_frame(body, span, STEPS));
+            return Some(self.run_to_frame(body, span, STEPS));
         }
         if !self.left.insert(body) {
             return None;
@@ -196,7 +196,7 @@ impl Runs<'_, '_> {
 
     /// The run of `body` up to the frame that the value at `span` comes from. A function that gives the value is
     /// followed through at most `steps` others to its frame, which need not be the last one that it draws.
-    fn to_frame(&mut self, body: Span, span: Span, steps: usize) -> Run {
+    fn run_to_frame(&mut self, body: Span, span: Span, steps: usize) -> Run {
         let calls = calls_in_order(self.source.m, (body.0, span.1));
         // The last call that gives a frame. One that draws it itself needs no function.
         let gives = |(_, (call, part)): &(usize, &(Call, Part))| {
@@ -204,7 +204,7 @@ impl Runs<'_, '_> {
         };
         let last = calls.iter().enumerate().rev().find(gives).filter(|_| steps > 0);
         match last.and_then(|(at, (call, _))| Some((at, self.given(call)?))) {
-            Some((at, (called, value))) => self.of(&calls[..at]).then(self.to_frame(called, value, steps - 1)),
+            Some((at, (called, value))) => self.of(&calls[..at]).then(self.run_to_frame(called, value, steps - 1)),
             None => self.of(&calls),
         }
     }
