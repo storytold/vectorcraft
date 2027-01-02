@@ -9032,7 +9032,7 @@ mod tests {
         let mut turned = live_blend(keys());
         let NodeKind::Blend { spec, .. } = &mut turned.kind else { panic!("expected a blend") };
         spec.orientation = crate::BlendOrientation::AlignToPath;
-        assert_eq!(stand_in(&frame, turned), Some(red.clone()), "a key that turns can come into the clip");
+        assert_eq!(stand_in(&frame, turned), Some(red.clone()), "the place of a key along a path is not known");
         assert_eq!(stand_in(&frame, live_blend(vec![square(50.0, &red), square(-50.0, &red)])), None, "only the steps lie in the clip");
     }
 
