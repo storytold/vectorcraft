@@ -2794,10 +2794,11 @@ mod period_room_tests {
     #[test]
     fn the_lower_paint_of_a_path_takes_the_room_for_its_pattern_first() {
         use vectorcraft_doc::{Appearance, Document, Effect, NodeId};
+        type Change = fn(&mut [AppearanceItem]);
         let fx = |id: &str| Effect { id: id.into(), params: serde_json::json!({"radius": 1.0}), visible: true };
         let square = |size: f64| craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, size, size));
         let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
-        let written = |fill: Paint, limit: usize, change: fn(&mut [AppearanceItem])| {
+        let written = |fill: Paint, limit: usize, change: Change| {
             let mut d = Document::new(100.0, 100.0);
             for name in ["Above", "Below"] {
                 let mut art = Node::path(d.alloc_id(), square(65.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
@@ -2818,7 +2819,7 @@ mod period_room_tests {
         // Less than twice what one of them needs.
         let limit = (0..24).map(|k| 1 << k).find(|&limit| written(Paint::None, limit, |_| {}).contains("<pattern")).unwrap();
         // Each puts the items in order, the lower one first. An opacity of 0.0004 is written as 0.
-        let cases: [(&str, bool, bool, fn(&mut [AppearanceItem])); _] = [
+        let cases: [(&str, bool, bool, Change); _] = [
             ("the stroke below", true, true, |_| {}),
             ("a clear stroke below", true, false, |items| {
                 if let AppearanceItem::Stroke(s) = &mut items[0] {
