@@ -681,8 +681,8 @@ impl CanvasTool for SessionTool<'_> {
             return ToolAction::Claimed;
         }
         // Rearrange waiting for its click takes the press whole: the grid's top-left goes where it was pressed, and the
-        // tool gets no press, drag or release.
-        if crate::dialogs::rearrange_artboards::refresh_placement(&mut app) && !app.any_dialog_open() {
+        // tool gets no press, drag or release. A panel that an icon column shows beside it is no dialog.
+        if crate::dialogs::rearrange_artboards::refresh_placement(&mut app) && !app.dialog_has_keys() {
             let at = pointer_event(&self.ctx, PointerKind::Down, pointer, cx, self.rotate_ctrl(pointer.mods)).pos;
             app.session.tool_press_elsewhere();
             crate::dialogs::rearrange_artboards::place(&mut app, Some(at));

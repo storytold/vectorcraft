@@ -1063,6 +1063,20 @@ fn read_failed(e: ClipboardError) -> String {
     }
 }
 
+/// The message Paste shows when files are copied and none of them is art it can read.
+pub(crate) const NO_ART_IN_FILES: &str = "none of the copied files can be pasted";
+
+/// Checks a paste that found nothing to take. `files` is a read of the list of copied files
+/// ([`URI_LIST`]): with files copied, or a list that can't be read, the internal clipboard is older
+/// than what the system clipboard holds, and the error keeps it from being pasted.
+fn nothing_in_files(files: Result<Option<Flavor>, ClipboardReadError>) -> Result<(), String> {
+    match files {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err(NO_ART_IN_FILES.to_string()),
+        Err(error) => Err(read_failed(error.into_platform())),
+    }
+}
+
 /// [`engine_flavour`] for a read of what another app copied: a raw bitmap that can't be made a PNG
 /// can't be read ([`UNREADABLE`]); a type the engine has no name for is nothing to paste.
 fn pasted_flavour(f: Flavor) -> Result<Option<Flavour>, String> {
@@ -1299,7 +1313,10 @@ fn defer_system_flavour(mut read: DeferredClipboardRead, held: Option<Held>, des
                 _ if matched_saved_text && !forget => Ok(None),
                 // A copy was on offer: the internal clipboard is not what the clipboard holds.
                 Ok(None) if (undecodable || search.missed) && first_error.is_none() => Err(unreadable("no copy on offer can be read")),
-                Ok(None) => first_error.map_or(Ok(None), |error| Err(error.to_string())),
+                Ok(None) => match first_error {
+                    Some(error) => Err(error.to_string()),
+                    None => nothing_in_files(read(&[URI_LIST])).map(|()| None),
+                },
                 Err(error) => Err(first_error.unwrap_or(error).to_string()),
             }
         })();
@@ -2083,7 +2100,7 @@ impl VectorcraftApp {
     /// Before a paste: what another app put on the system clipboard replaces the internal
     /// clipboard (centred in the view). What we published ourselves keeps the lossless internal
     /// copy, and so does what we are still making the formats of. An error means nothing should be
-    /// pasted.
+    /// pasted: what was copied can't be read, or it is files and none of them is art.
     pub(crate) fn adopt_system_clipboard(&mut self) -> Result<(), String> {
         self.adopt_system_clipboard_or_defer(false).map(drop)
     }
@@ -2437,7 +2454,7 @@ impl VectorcraftApp {
                 return Ok(Some(SystemPaste::Copy(copy)));
             }
             Got::Undecodable => return Err(unreadable("no copy on offer decodes")),
-            Got::Other(None) => return Ok(None),
+            Got::Other(None) => return nothing_in_files(read(&[URI_LIST])).map(|()| None),
             Got::Other(first) => first,
         };
         let first = cells_before_picture(first, || self.cells_beside_picture(before));
@@ -2523,7 +2540,9 @@ impl VectorcraftApp {
     fn read_system_flavour_later(&mut self, mut search: ArtSearch, offer: &mut PastedOffer) -> Result<Option<MakeFlavour>, String> {
         let before = self.clipboard_change_count();
         let request = search.widen();
-        let Some(mut first) = self.clipboard.try_read_later(&request).map_err(read_failed)? else { return Ok(None) };
+        let Some(mut first) = self.clipboard.try_read_later(&request).map_err(read_failed)? else {
+            return nothing_in_files(self.clipboard.read(&[URI_LIST]).map_err(ClipboardReadError::from)).map(|()| None);
+        };
 
         // A busy text read may still finish with text that names a picture.
         let text = self.clipboard.read(&[TEXT]);
@@ -2585,6 +2604,7 @@ impl VectorcraftApp {
                 Err(error) => CopyCheck::Unreadable(error),
             }
         };
+        let files: PreparedAgain = self.clipboard.try_read_later(&[URI_LIST]).map(|read| read.map(|read| offer.checked(read)));
         Ok(Some(Box::new(move || {
             let result = first().map_err(read_failed).and_then(|first| {
                 if let Some((held, Err(error))) = &cells
@@ -2633,7 +2653,8 @@ impl VectorcraftApp {
                     }
                     Ok(Some(flavour))
                 });
-                Ok(chosen?.map(|f| search.paste(f)))
+                let Some(f) = chosen? else { return nothing_in_files(read_again(files)).map(|()| None) };
+                Ok(Some(search.paste(f)))
             });
             (result, false)
         })))
@@ -2758,9 +2779,9 @@ mod deferred_tests {
     use vectorcraft_engine::Session;
 
     use super::{
-        AICB, BITMAP, BUSY, CheckOffer, ClipboardError, ClipboardReadError, EMF, EPS, FREEHAND_9, Flavor, Flavour, MakeFlavour, OBJECTS,
-        OFFER_CHANGED, OfferState, PNG, PUBLIC_ORDER, PassedOver, PastedOffer, SVG, SystemPaste, TEXT, UNREADABLE, VectorcraftApp, channel,
-        defer_system_flavour, non_bitmap_paste_order, read_prepared,
+        AICB, ArtSearch, BITMAP, BUSY, CheckOffer, ClipboardError, ClipboardReadError, EMF, EPS, FREEHAND_9, Flavor, Flavour, MakeFlavour,
+        NO_ART_IN_FILES, OBJECTS, OFFER_CHANGED, OfferState, PNG, PUBLIC_ORDER, PassedOver, PastedOffer, SVG, SystemPaste, TEXT, UNREADABLE,
+        URI_LIST, VectorcraftApp, channel, defer_system_flavour, non_bitmap_paste_order, read_prepared,
     };
 
     #[test]
@@ -2834,8 +2855,23 @@ mod deferred_tests {
             {
                 return Err(error.clone());
             }
-            self.held.try_read_later(mimes, limit)
+            let read = self.held.try_read_later(mimes, limit)?;
+            // Copied files are looked through in the work, which finds no art in these.
+            Ok(read.or_else(|| self.held.has(&[URI_LIST]).then(|| -> TryLaterRead { Box::new(|| Ok(None)) })))
         }
+    }
+
+    /// The work that looks through copied files and finds no art fails the paste. Text copied beside them pastes.
+    #[test]
+    fn deferred_files_without_art_fail_the_paste() {
+        let list = Flavor::new(URI_LIST, b"file:///home/note.bin\r\n".to_vec());
+        let read = |flavors: &[Flavor]| {
+            let mut app = prepared_copy(flavors, None);
+            let make = app.read_system_flavour_later(ArtSearch::new(PUBLIC_ORDER), &mut PastedOffer::default()).unwrap();
+            run(make.expect("work that looks through the files")).0.map(|f| f.map(|f| f.data))
+        };
+        assert_eq!(read(std::slice::from_ref(&list)), Err(NO_ART_IN_FILES.to_string()));
+        assert_eq!(read(&[list, Flavor::text("words")]), Ok(Some(b"words".to_vec())));
     }
 
     fn prepared_copy(flavors: &[Flavor], failure: Option<ClipboardError>) -> VectorcraftApp {

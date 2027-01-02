@@ -125,8 +125,9 @@ pub(crate) fn close(app: &mut VectorcraftApp) -> bool {
 /// Watches the canvas's own press for a touch held still. The hold takes the press from the tool, which drops it as it
 /// drops one a second finger cancels, so nothing is drawn or moved. Returns the point of the hold in the pass that
 /// ended the press; a hold whose press ended out of sight (in Presentation Mode, or on another view's canvas) is
-/// dropped. A press no tool took (a color pick), one the tool keeps ([`keeps_press`]), one under a dialog, and a finger
-/// or palm that only navigates because a pen has been seen are left alone.
+/// dropped. A press no tool took (a color pick), one the tool keeps ([`keeps_press`]), one under a dialog or a menu, and
+/// a finger or palm that only navigates because a pen has been seen are left alone. A panel that an icon column shows
+/// beside it is no dialog: the Touch workspace opens one.
 pub(super) fn held(app: &mut VectorcraftApp, ui: &Ui, canvas: egui::Id, press: PressPhase) -> Option<Pos2> {
     let held = app.canvas.touch_hold.held.take();
     let uid = app.session.active()?.uid;
@@ -134,7 +135,7 @@ pub(super) fn held(app: &mut VectorcraftApp, ui: &Ui, canvas: egui::Id, press: P
         app.canvas.touch_hold.landed = None;
         let (of, held) = held?;
         let ended = matches!(press, PressPhase::Cancel { start, reason: PressCancel::Host, .. } if start == held);
-        return (ended && of == uid && !app.any_dialog_open()).then_some(held.origin);
+        return (ended && of == uid && !app.dialog_has_keys()).then_some(held.origin);
     }
     let (PressPhase::Held { start, pos, .. } | PressPhase::DragStart { start, pos, .. }) = press else { return None };
     let (touched, now) = ui.input(|i| (i.any_touches(), i.time));
@@ -143,7 +144,7 @@ pub(super) fn held(app: &mut VectorcraftApp, ui: &Ui, canvas: egui::Id, press: P
         || pos.distance(start.origin) > craft::ui::runtime::pointer::frame(ui.ctx()).slop.max(STILL)
         || !app.session.prefs.touch_gestures
         || crate::touch::finger_navigates_only()
-        || app.any_dialog_open()
+        || app.dialog_has_keys()
         || !ToolHost::in_gesture(ui.ctx(), canvas)
         || keeps_press(app)
     {

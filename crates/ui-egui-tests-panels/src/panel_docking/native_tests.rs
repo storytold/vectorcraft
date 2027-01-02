@@ -232,6 +232,77 @@ fn a_file_dropped_on_a_native_window_opens() {
     assert_eq!(h.app.session.documents().len(), documents + 1, "the SVG opens as a document");
 }
 
+/// A drawing dropped as `drawing.svg`, by its bytes.
+#[derive(Debug)]
+struct Drawing;
+
+impl egui::DroppedFile for Drawing {
+    fn path(&self) -> &std::path::Path {
+        std::path::Path::new("drawing.svg")
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        Ok(br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="10" height="10"/></svg>"#.to_vec())
+    }
+}
+
+/// The window system says where a file drag is, and a floating panel over the canvas has its point inside the main
+/// window's rect too. A drawing dropped there opens as a document, and the document below stays as it was. The next
+/// drawing, dropped on the canvas itself, is placed in the document.
+#[test]
+fn a_drawing_dropped_on_a_native_window_over_the_canvas_opens() {
+    let mut h = Harness::new();
+    let viewport = h.float("layers");
+    let held = || vec![egui::HoveredFile { path: Some("drawing.svg".into()), mime: String::new() }];
+    let window = h.host.borrow().windows[&viewport].rect;
+    let on_desktop = window.center();
+    let on_canvas = on_desktop - ORIGIN.to_vec2();
+    let in_window = (on_desktop - window.min).to_pos2();
+    let spot = h.app.drop_spot(Some(on_canvas));
+    assert!(matches!(spot, vectorcraft_ui_egui::place::DropSpot::Canvas(_)), "the window lies over the canvas: {spot:?}");
+
+    for dropped in [false, false, false, true] {
+        if let Some(window) = h.host.borrow_mut().windows.get_mut(&viewport) {
+            window.events.push(Event::PointerMoved(in_window));
+            if dropped {
+                window.dropped.push(Arc::new(Drawing));
+            } else {
+                window.hovered = held();
+            }
+        }
+        h.frame(vec![Event::PointerMoved(on_canvas)]);
+    }
+    for _ in 0..3 {
+        h.frame(vec![Event::PointerMoved(on_canvas)]);
+    }
+    let art = |h: &Harness| h.app.session.documents().iter().map(|st| st.doc.selectable_art().len()).collect::<Vec<_>>();
+    assert_eq!(art(&h), [0, 1], "the drawing opens as a document of its own");
+
+    h.app.run("window.panel.dock", json!({"panel": "layers"})).unwrap();
+    h.frames(3);
+    for (hovered_files, dropped_files) in
+        [(held(), vec![]), (held(), vec![]), (vec![], vec![Arc::new(Drawing) as egui::DroppedFileHandle]), (vec![], vec![])]
+    {
+        let (viewports, time) = {
+            let mut host = h.host.borrow_mut();
+            host.time += 0.05;
+            host.main_frames += 1;
+            (host.infos(), host.time)
+        };
+        let input = egui::RawInput {
+            time: Some(time),
+            events: vec![Event::PointerMoved(on_canvas)],
+            screen_rect: Some(SCREEN),
+            viewports,
+            focused: true,
+            hovered_files,
+            dropped_files,
+            ..Default::default()
+        };
+        crate::testing::app_frame(&mut h.app, &h.ctx, input);
+    }
+    assert_eq!(art(&h), [0, 2], "the drawing is placed on the canvas");
+}
+
 #[test]
 fn canvas_alternates_refresh_an_already_floating_glyphs_panel() {
     use vectorcraft_text::FontDb;

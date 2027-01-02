@@ -784,6 +784,42 @@ mod tests {
         assert_ne!(app.ui.status, PLACE_HINT);
     }
 
+    /// A panel that an icon column shows beside it is no dialog: a click on the canvas places the
+    /// artboards while it is open.
+    #[test]
+    fn a_click_on_the_canvas_places_the_artboards_beside_an_open_flyout() {
+        let mut app = app(3);
+        crate::workspaces::switch(&mut app, crate::workspaces::TOUCH).unwrap();
+        app.select_tool("artboard");
+        let ctx = app.ui_ctx().clone().unwrap();
+        let mut time = 0.0;
+        let mut frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+            time += 0.05;
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0)));
+            crate::testing::app_frame(app, &ctx, egui::RawInput { time: Some(time), screen_rect, events, ..Default::default() });
+        };
+        for _ in 0..4 {
+            frame(&mut app, vec![]);
+        }
+        open_selected(&mut app, &[0, 2]);
+        set(&app, &[("layout", json!("row")), ("spacing", json!(20))]).unwrap();
+        ok(&mut app);
+        frame(&mut app, vec![]);
+        crate::opening::tests::assert_only_the_flyout(&app);
+        let second = origins(&app)[1];
+        let pos = app.canvas_view().unwrap().to_screen(Point::new(50.0, 25.0));
+        let button =
+            |pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(&mut app, vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(&mut app, vec![button(false)]);
+        assert!(app.ui.rearrange_placement.is_none(), "the click places the artboards");
+        let placed = origins(&app);
+        assert_eq!(placed.len(), 3);
+        for (found, expected) in placed.iter().zip([(50.0, 25.0), second, (170.0, 25.0)]) {
+            assert!((found.0 - expected.0).abs() < 0.5 && (found.1 - expected.1).abs() < 0.5, "{found:?} for {expected:?}");
+        }
+    }
+
     /// The outline of a waiting placement follows the pointer: the first selected artboard's cell
     /// starts at the pointer, and a locked selected artboard has none.
     #[test]

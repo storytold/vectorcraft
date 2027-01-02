@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use craft::platform::clipboard::{ClipboardError, Flavor};
+use craft::platform::clipboard::{ClipboardError, Flavor, URI_LIST};
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::Session;
@@ -16,10 +16,11 @@ use vectorcraft_testkit::ai;
 
 use crate::VectorcraftApp;
 use crate::sysclip::{
-    ClipboardReadError, FORMATS_ONLY, PICTURE_INSTEAD, SystemPaste, engine_flavour, import_command, imports_as_image, registered_format,
+    ClipboardReadError, FORMATS_ONLY, NO_ART_IN_FILES, PICTURE_INSTEAD, SystemPaste, engine_flavour, import_command, imports_as_image,
+    registered_format,
 };
 use crate::tests_sysclip::{
-    app, blue_png, busy_after_text_read, capture_offers, copy_after_read_of, copy_before_next_text_read, copy_elsewhere, copy_rect, count,
+    Board, app, blue_png, busy_after_text_read, capture_offers, copy_after_read_of, copy_before_next_text_read, copy_elsewhere, copy_rect, count,
     defer_public_reads, defer_reads, host_paste, pasted, run, set_busy, system_read,
 };
 
@@ -119,6 +120,60 @@ impl Pasting {
     /// The width of what was pasted.
     fn width(&self) -> f64 {
         pasted(&self.app).iter().filter_map(|n| n.geometric_bounds()).reduce(|a, b| a.union(b)).unwrap().width()
+    }
+}
+
+/// The user's pastes read `board` whole on the paste worker, as on Windows.
+fn read_on_the_worker(app: &mut VectorcraftApp, board: &Arc<Mutex<Board>>) {
+    let board = Arc::clone(board);
+    app.services.clipboard_read_later = Some(Box::new(move |_| {
+        let board = Arc::clone(&board);
+        Some(Box::new(move |mimes: &[&str]| {
+            let board = board.lock().unwrap();
+            let found = mimes.iter().find_map(|m| board.flavours.iter().find(|f| f.mime == *m));
+            Ok(found.map(|f| Flavor::new(f.mime, f.data.clone())))
+        }))
+    }));
+}
+
+/// Copied files that are no art paste nothing and say so, however the paste reads the clipboard: neither
+/// art copied in the app nor art pasted before pastes in their place. What is copied after them pastes,
+/// the same art included.
+#[test]
+fn copied_files_without_art_paste_nothing() {
+    let files =
+        |names: &[&str]| -> Offer { vec![(URI_LIST, names.iter().map(|name| format!("file:///C:/{name}\r\n")).collect::<String>().into_bytes())] };
+    let art = || -> Offer {
+        let path = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M2 2h9v9h-9z"/></svg>"#;
+        files(&["art.svg"]).into_iter().chain([(SVG, path.to_vec())]).collect()
+    };
+    for way in WAYS {
+        let (mut app, board) = app();
+        if way == Way::Worker {
+            read_on_the_worker(&mut app, &board);
+        }
+        copy_rect(&mut app);
+        for (step, (offer, added)) in [
+            (files(&["note.bin"]), 0),
+            (art(), 1),
+            (files(&["note.bin"]), 0),
+            (files(&["note.bin", "other.bin"]), 0),
+            (files(&["folder/"]), 0),
+            (art(), 1),
+            (art(), 1),
+            (vec![(TEXT, b"words".to_vec())], 1),
+            (files(&["other.bin"]), 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let state = |app: &VectorcraftApp| (count(app), app.session.active().unwrap().history.undo.len());
+            let (objects, steps) = state(&app);
+            copy_elsewhere(&board, offer);
+            let said = paste_says(&mut app, way);
+            assert_eq!(state(&app), (objects + added, steps + added), "{way:?}, paste {step}: {said}");
+            assert_eq!(said.contains(NO_ART_IN_FILES), added == 0, "{way:?}, paste {step}: {said}");
+        }
     }
 }
 
