@@ -2201,6 +2201,19 @@ pub fn check_paste(id: &str, p: &Value) -> Result<()> {
     super::clipboard::check_paste_answers(p, id)
 }
 
+/// Detaches the connectors among the pasted `ids` from the compound paths of `gone`, whose paths went into
+/// another compound path.
+fn detach_pasted_connectors(d: &mut Document, ids: &[NodeId], gone: &std::collections::HashSet<NodeId>) {
+    if gone.is_empty() {
+        return;
+    }
+    for id in ids {
+        if let Some(n) = d.node_mut(*id) {
+            n.detach_connectors_from(gone);
+        }
+    }
+}
+
 /// Insert clipboard resources atomically in the active editable context using the requested placement mode.
 fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, choices: &SwatchChoices) -> Result<Value> {
     let off = s.prefs.paste_offset;
@@ -2433,13 +2446,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
             }
             d.text_threads.extend(copied_threads(&clip.text_threads, &frames));
         }
-        if !dissolved.is_empty() {
-            for id in &new_ids {
-                if let Some(n) = d.node_mut(*id) {
-                    n.detach_connectors_from(&dissolved);
-                }
-            }
-        }
+        detach_pasted_connectors(d, &new_ids, &dissolved);
         limit_pasted(d, clip, placed.keys().copied().flatten(), &mut new_ids, &mut imported.warnings)?;
         super::intertwine::check_placed(d, &new_ids, mode.label())?;
         let mut masks = TransformedMasks::default();

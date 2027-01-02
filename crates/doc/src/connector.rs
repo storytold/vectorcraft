@@ -723,9 +723,12 @@ mod tests {
             for (a, by) in expected.iter_mut().zip(want) {
                 (a.p, a.h_in, a.h_out) = (a.p + by, a.h_in + by, a.h_out + by);
             }
-            let connector = wire.extras_mut().connector.as_mut().unwrap();
-            connector.keep_copied_route = true;
-            connector.end = connector.end.filter(|_| attached);
+            {
+                let mut extras = wire.extras_mut();
+                let connector = extras.connector.as_mut().unwrap();
+                connector.keep_copied_route = true;
+                connector.end = connector.end.filter(|_| attached);
+            }
             for (part, by) in parts.iter_mut().zip(moved) {
                 Arc::make_mut(part).transform(Affine::translate(by), false);
             }

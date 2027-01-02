@@ -1596,13 +1596,13 @@ mod tests {
     #[test]
     fn the_first_fitting_prefix_is_found_among_ones_that_fit_worse() {
         let find = |len: usize, fits: &dyn Fn(usize) -> bool| {
-            let mut trials = vec![];
+            let mut trials = 0;
             let found = super::first_fitting(len, |count| {
-                trials.push(count);
+                assert!((1..=len).contains(&count), "{count} of {len}");
+                trials += 1;
                 Ok(fits(count))
             });
-            assert!(trials.iter().all(|count| (1..=len).contains(count)), "{trials:?} of {len}");
-            (found.unwrap(), trials.len())
+            (found.unwrap(), trials)
         };
         let cases: &[(usize, &[usize], Option<usize>)] = &[
             (0, &[], None),
