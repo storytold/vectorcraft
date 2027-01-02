@@ -23,9 +23,15 @@ fn a_gradient_that_loses_its_own_link_and_its_stops_counts_once() {
         ("swatch.editGroup", json!({"group": "Pair", "colors": [null, null, "#123456"]}), "relinked"),
     ] {
         let mut s = session();
-        grouped_swatch(&mut s, "Pair", "Ink", Color::rgb(1.0, 0.0, 0.0));
-        run(&mut s, "swatch.new", json!({"name": "Ramp", "gradient": ramp, "group": "Pair"}));
-        run(&mut s, "swatch.new", json!({"name": "Kept", "color": "#123456", "group": "Pair"}));
+        run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#ff0000", "global": true}));
+        run(&mut s, "swatch.new", json!({"name": "Ramp", "gradient": ramp}));
+        run(&mut s, "swatch.new", json!({"name": "Kept", "color": "#123456"}));
+        // New Swatch puts no gradient into a color group, and an opened file can have one there.
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let first = d.swatches.len() - 3;
+        let swatches = d.swatches.split_off(first);
+        assert!(swatches.iter().map(|w| w.name.as_str()).eq(["Ink", "Ramp", "Kept"]), "{command}: {swatches:?}");
+        d.swatch_groups.push(vectorcraft_color::SwatchGroup { name: "Pair".into(), swatches });
         let id = rect(&mut s);
         run(&mut s, "paint.setFill", json!({"swatch": "Ramp", "ids": [id.0]}));
         let links = |s: &Session| {

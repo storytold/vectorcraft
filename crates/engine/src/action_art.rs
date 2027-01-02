@@ -16,7 +16,7 @@ pub use vectorcraft_script::actions::{MADE_ART, MAX_ART_MARK_BYTES, MAX_ART_MARK
 use vectorcraft_script::actions::{add_mark, valid_marks};
 
 use crate::cmd::fileio::can_switch_document;
-use crate::cmd::type_selection::{SELECTED_TEXT, TYPE_SELECTION};
+use crate::cmd::type_selection::{SELECTED_TEXT, TYPE_SELECTION, picked_as_selection};
 use crate::journal::Journal;
 use crate::{DocState, Session};
 
@@ -803,14 +803,21 @@ impl ActionArt {
 
     /// Gives `params`, a step's journal entry in the batch that plays now, its marks again, and its
     /// references when the steps that made the art are in the same batch: a replay of the entry finds
-    /// no other steps, and the ids in it are those of this run.
-    pub(crate) fn keep_references(&self, params: &mut Value, step: &StepArt) {
+    /// no other steps, and the ids in it are those of this run. When an earlier batch made the type that
+    /// a step of `command` took as the Type tool's selection, the entry says so with [`TYPE_SELECTION`]
+    /// in place of the references: an action that records the playback then names the type only when
+    /// it records the step that made it too.
+    pub(crate) fn keep_references(&self, command: &str, params: &mut Value, step: &StepArt) {
+        let Some(params) = params.as_object_mut() else { return };
         let here = |reference: &Value| reference.as_str().and_then(parse_reference).is_some_and(|(mark, ..)| self.in_batch.contains(mark));
-        let picked = step.picked.as_ref().filter(|picked| picked.as_object().is_some_and(|picked| picked.values().all(here)));
-        for (key, value) in [(MADE_ART, step.marks.as_ref()), (PICKED_ART, picked)] {
-            if let (Some(value), Some(params)) = (value, params.as_object_mut()) {
-                params.insert(key.into(), value.clone());
-            }
+        if let Some(marks) = &step.marks {
+            params.insert(MADE_ART.into(), marks.clone());
+        }
+        let Some(picked) = step.picked.as_ref().and_then(Value::as_object) else { return };
+        if picked.values().all(here) {
+            params.insert(PICKED_ART.into(), Value::Object(picked.clone()));
+        } else if picked_as_selection(command, picked) {
+            params.insert(TYPE_SELECTION.into(), Value::Bool(true));
         }
     }
 }

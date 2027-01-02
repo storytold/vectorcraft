@@ -521,6 +521,58 @@ fn play_step_by_step(s: &mut Session, steps: &[(String, Value)]) -> Result<()> {
     Ok(())
 }
 
+/// An action recorded while another one plays step by step plays on the type that it makes itself, also when other
+/// type is selected then. One recorded after the type was made leaves the type to the selection.
+#[test]
+fn a_step_by_step_playback_is_recorded_with_its_selected_new_type() {
+    let create = |s: &mut Session, text: &str| {
+        let made = s.execute("text.create", &json!({"x": 20, "y": 200, "text": text, "size": 12})).unwrap();
+        NodeId(made["id"].as_u64().unwrap())
+    };
+    let look = |s: &Session, id: NodeId| match &s.doc().unwrap().doc.node(id).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => (t.plain_text(), t.runs[0].style.size),
+        _ => panic!("not type"),
+    };
+    let (mut s, _) = seeded();
+    let styled = recorded(&mut s, |s| {
+        let new = create(s, "Title");
+        s.doc_mut().unwrap().selection.objects = vec![new];
+        s.execute("text.setRangeStyle", &json!({"typeSelection": true, "size": 30})).unwrap();
+    });
+    let at = picking(&styled);
+    let style = styled[at].clone();
+    let (new, reference) = (&style.1["selectedText"]["ids"][0], &style.1[PICKED_ART]["/selectedText/ids/0"]);
+    assert!(new.is_u64() && reference.is_string(), "{style:?}");
+    let letters = json!({"case": "upper", "selectedText": {"id": new, "start": 1, "end": 3}, (PICKED_ART): {"/selectedText/id": reference}});
+    let case = ("type.changeCase".to_string(), letters);
+
+    for (step, text, size) in [(style, "Title", 30.0), (case, "TITle", 12.0)] {
+        let (mut play, _) = other_document();
+        let other = create(&mut play, "Other");
+        let mut steps = styled[..at].to_vec();
+        steps.extend([("select.set".to_string(), json!({"ids": [other.0]})), step.clone()]);
+        let again = recorded(&mut play, |s| play_step_by_step(s, &steps).unwrap());
+        let first = newest(&play);
+        play.replay("command.batch", &batch(&again)).unwrap();
+        let second = newest(&play);
+        assert!(first != other && second != first, "{}: each playback makes type", step.0);
+        for (id, run) in [(first, "the action"), (second, "the one recorded from it")] {
+            assert_eq!(look(&play, id), (text.to_string(), size), "{}: {run}", step.0);
+        }
+        assert_eq!(look(&play, other), ("Other".to_string(), 12.0), "{}: the selected type stays", step.0);
+
+        let (mut late, _) = other_document();
+        late.set_action_art(ActionArt::default());
+        late.replay("command.batch", &batch(&styled[..at])).unwrap();
+        let rest = recorded(&mut late, |s| {
+            s.replay("command.batch", &batch(std::slice::from_ref(&step))).unwrap();
+        });
+        let kept = &batch(&rest)["commands"][0]["params"];
+        assert_eq!((kept.get("selectedText"), kept.get(PICKED_ART)), (None, None), "{}: {kept}", step.0);
+        assert_eq!(kept["typeSelection"], true, "{}: {kept}", step.0);
+    }
+}
+
 /// After an Undo, new art gets the ids of the art undone. A step that names the undone art does not
 /// act on the new art, and one that names art put back by Redo acts on it.
 #[test]

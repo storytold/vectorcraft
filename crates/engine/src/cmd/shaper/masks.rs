@@ -61,23 +61,33 @@ pub(super) struct Gesture<'a> {
 
 impl Gesture<'_> {
     /// Tests the polyline and its samples against the map with the same tolerance. The further places that it
-    /// tests along [`Self::coarse_lines`] count in `work` before they are tested.
+    /// tests along [`Self::coarse_lines`] count in `work` before they are tested, each as the lines and edges
+    /// of the map and the segments of those near it. So do the segments that it compares with those lines.
     fn hits(&self, map: &BuilderMap, work: &mut Work) -> Result<Touched> {
         let tolerance = Some(self.tolerance);
         let mut hits = map.hits_along(self.points, tolerance);
         for point in self.samples {
             hits.add(map.hit(*point, tolerance));
         }
+        // Each line and edge with the box that a place near it is in and the number of its segments.
+        let pieces: Vec<_> = (map.lines.iter().chain(&map.edges))
+            .map(|(piece, bounds)| {
+                let segments: usize = piece.path.subpaths.iter().map(craft_geom::SubPath::segment_count).sum();
+                (piece, bounds.inflate(self.tolerance, self.tolerance), segments)
+            })
+            .collect();
+        let tests = |p: Point| pieces.len() + pieces.iter().filter(|(_, near, _)| near.contains(p)).map(|(.., segments)| segments).sum::<usize>();
         for line in self.coarse_lines() {
-            let near = Rect::from_points(line.p0, line.p1).inflate(self.tolerance, self.tolerance);
-            for (piece, _) in map.lines.iter().chain(&map.edges).filter(|(_, bounds)| near.overlaps(*bounds)) {
+            let along = Rect::from_points(line.p0, line.p1);
+            for (piece, _, segments) in pieces.iter().filter(|(_, near, _)| near.overlaps(along)) {
+                work.check(*segments)?;
                 for seg in piece.path.to_bezpath().segments() {
                     let mut places = self.approaches(line, &seg);
                     places.sort_by(|a, b| line.p0.distance(*a).total_cmp(&line.p0.distance(*b)));
                     // Other pieces can be nearer at those places, and this one between them.
                     let between: Vec<Point> = places.iter().zip(places.iter().skip(1)).map(|(a, b)| a.midpoint(*b)).collect();
                     for point in places.into_iter().chain(between) {
-                        work.check(map.lines.len() + map.edges.len())?;
+                        work.check(tests(point))?;
                         hits.add(map.hit(point, tolerance));
                     }
                 }
@@ -648,6 +658,36 @@ mod tests {
         assert_eq!(hits.lines, [0, 1, 2]);
         let Err(refused) = gesture.hits(&map, &mut Work { parts: 0, checks: MAX_CHECKS }) else { panic!("the tests exceed the limit") };
         assert!(refused.to_string().contains(TOO_MANY_CROSSINGS), "{refused}");
+    }
+
+    /// A place tested along a long scribble line counts each piece of the map and the segments of the pieces near it,
+    /// and the line counts the segments of the pieces that it passes.
+    #[test]
+    fn places_along_a_long_scribble_line_count_the_segments_near_them() {
+        let points = [Point::new(0.0, 50.0), Point::new(10_000.0, 50.0)];
+        let area = Rect::from_points(points[0], points[1]).inflate(0.1, 0.1);
+        let gesture = Gesture { points: &points, samples: &points, tolerance: 0.1, area };
+        let piece = |outline: &[Point]| {
+            let path = PathData::single(SubPath::polyline(outline, false));
+            let bounds = path.bounds().unwrap();
+            (craft_pathops::Shape::new(path, FillRule::NonZero, 0), bounds)
+        };
+        // Only the first end of these three segments is near the line. The other piece is far from it.
+        let passed = piece(&[Point::new(51.25, 50.05), Point::new(51.25, 90.0), Point::new(60.0, 90.0), Point::new(60.0, 95.0)]);
+        let far = piece(&[Point::new(51.25, 150.0), Point::new(51.25, 190.0), Point::new(60.0, 190.0)]);
+        let in_lines = BuilderMap { lines: vec![passed.clone(), far.clone()], ..Default::default() };
+        let in_edges = BuilderMap { lines: vec![far], edges: vec![passed], ..Default::default() };
+        for (map, found) in [(in_lines, (1, 0)), (in_edges, (0, 1))] {
+            // The three segments against the line, then one place against two pieces and three segments.
+            let mut work = Work { parts: 0, checks: MAX_CHECKS - 8 };
+            let hits = gesture.hits(&map, &mut work).unwrap();
+            assert_eq!((hits.lines.len(), hits.edges.len()), found);
+            assert_eq!(work.checks, MAX_CHECKS);
+            for left in [2, 7] {
+                let Err(refused) = gesture.hits(&map, &mut Work { parts: 0, checks: MAX_CHECKS - left }) else { panic!("{left} tests left") };
+                assert!(refused.to_string().contains(TOO_MANY_CROSSINGS), "{refused}");
+            }
+        }
     }
 
     /// A scribble inside the hole of a masked Even-Odd compound path misses its fill and outline.

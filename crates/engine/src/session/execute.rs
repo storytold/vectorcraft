@@ -1241,14 +1241,15 @@ impl Session {
             // (the steps a batch preview or shape trail ran, with their resolved params), and `with`
             // or `follow` (the paths a drag took along, without those locked or hidden during it),
             // `kerning` and `kerningBefore` (the one that the caret's place takes), and `story`
-            // (the Type tool selected the whole story).
+            // (the Type tool selected the whole story), and `recordedPaper` (the paper the print
+            // settings started on).
             // A noted `keep` replaces the given one whole: a patch beneath a drag adds to it what
             // the drag changed.
-            // An object noted for an object the params give (`effect.apply`'s `params`) is merged
+            // Another object noted for an object the params give (`effect.apply`'s `params`) is merged
             // by the same rule, so the keys the command filled in stay.
             Value::Object(m) if !note.is_empty() => {
                 for (k, v) in m {
-                    if k == "keep" && note.contains_key(k) {
+                    if (k == "keep" || NOTE_WINS.contains(&k.as_str())) && note.contains_key(k) {
                         continue;
                     }
                     if let (Some(Value::Object(resolved)), Value::Object(given)) = (note.get_mut(k), v) {
@@ -1259,7 +1260,7 @@ impl Session {
                         }
                         continue;
                     }
-                    if (!v.is_null() && !NOTE_WINS.contains(&k.as_str())) || !note.contains_key(k) {
+                    if !v.is_null() || !note.contains_key(k) {
                         note.insert(k.clone(), v.clone());
                     }
                 }

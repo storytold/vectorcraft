@@ -1422,7 +1422,9 @@ fn saved_print_settings_keep_their_paper_in_a_replay() {
             live.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
             live.execute(id, &recorded).unwrap();
             assert_eq!(media(&live), "letter", "{case}");
-            assert_eq!(live.journal.last().unwrap().1["recordedPaper"]["media"], "letter", "{case}");
+            let set = live.doc().unwrap().doc.print_setup.clone().unwrap();
+            let started = json!({"media": "letter", "width": set["width"], "height": set["height"]});
+            assert_eq!(live.journal.last().unwrap().1["recordedPaper"], started, "{case}: the paper of this run, whole");
 
             // A step of an older version has no paper, and takes that of the preferences.
             let mut older = Session::new();

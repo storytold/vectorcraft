@@ -980,7 +980,7 @@ fn run_steps(
                 .map_err(|e| step_error(&e.to_string()))?;
         }
         art.ran(s, &id, &step_art);
-        art.keep_references(&mut noted, &step_art);
+        art.keep_references(&id, &mut noted, &step_art);
         s.note_step_art(&step_art, results.len(), &id, &mut noted);
         hook(Step::Completed(&v));
         if !step_succeeded && let Some((guard, weight, chosen)) = previous_guards {

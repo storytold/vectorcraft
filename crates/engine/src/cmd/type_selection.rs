@@ -98,8 +98,19 @@ pub(crate) fn takes_selection(p: &Value) -> bool {
 /// Whether a reference of `params` ([`PICKED_ART`]) stands for type in their [`SELECTED_TEXT`], which an earlier step of
 /// the action made.
 pub(crate) fn picks_selected_text(params: &Value) -> bool {
+    params.get(PICKED_ART).and_then(Value::as_object).is_some_and(stand_for_selected_text)
+}
+
+/// Whether one of the references `picked` ([`PICKED_ART`]) stands for type in [`SELECTED_TEXT`].
+fn stand_for_selected_text(picked: &Map<String, Value>) -> bool {
     let text = format!("/{SELECTED_TEXT}/");
-    params.get(PICKED_ART).and_then(Value::as_object).is_some_and(|picked| picked.keys().any(|at| at.starts_with(&text)))
+    picked.keys().any(|at| at.starts_with(&text))
+}
+
+/// Whether the references `picked` of a step of `command` stand for type that the step took as the Type tool's
+/// selection, so that its journal entry can have [`TYPE_SELECTION`].
+pub(crate) fn picked_as_selection(command: &str, picked: &Map<String, Value>) -> bool {
+    takes(command, TYPE_SELECTION) && stand_for_selected_text(picked)
 }
 
 /// Takes the text named by a recorded step's `params` out of them when it is what the Type tool had

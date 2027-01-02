@@ -1138,13 +1138,18 @@ fn shape_builder_pointer_leaves_after_a_move_ends_a_held_press() {
         assert!(chips(&mut s) > 0, "{events:?}: the hover before the leave");
         s.pointer_left(v);
         assert_eq!(chips(&mut s) == 0, left, "{events:?}: at once");
-        while s.tool_waiting() {
+        // The tool can wait for the release, which never comes, also after the events are replayed.
+        for _ in 0..8 {
+            if s.input_applied(0, s.input_count()) {
+                break;
+            }
             s.tool_poll(v, true).unwrap();
         }
         assert!(s.input_applied(0, s.input_count()), "{events:?}");
         if left {
             assert_eq!(chips(&mut s), 0, "{events:?}: after the replay");
         }
+        s.drop_tool_press(v).unwrap();
     }
 }
 
@@ -1167,7 +1172,7 @@ fn shape_builder_keeps_the_mode_of_a_held_drag_when_a_move_comes_during_it() {
         while s.tool_waiting() {
             s.tool_poll(v, true).unwrap();
         }
-        (layer_children(&s), s.doc().unwrap().doc.clone())
+        (layer_children(&s), undated(&s))
     };
     let (merged, moved) = (built(false), built(true));
     assert!(merged.0 > 1, "the merges leave the other squares");
