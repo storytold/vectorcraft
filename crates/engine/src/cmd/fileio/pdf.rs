@@ -1071,7 +1071,7 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>
     // Keep the editable object tree independent of preview fallbacks used by the drawn pages.
     let (full, placed) = crate::cmd::place::document::full_documents(doc, base);
     let _reads = full.use_prepared_placed_reads();
-    let carries_copy = std::cell::Cell::new(false);
+    let carries_copy = std::sync::atomic::AtomicBool::new(false);
     // The editing data leaves out an Export for Screens folder outside the read roots.
     let native = |notes: &mut Vec<Note>| {
         let doc = super::access::for_native_file(doc, false);
@@ -1087,14 +1087,14 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>
         // A PDF's profiles are its `output.profiles`, on the pages.
         let (mut data, lost) = editor_data(cmd, &art, vectorcraft_eps::AiVersion::Current, false)?;
         data.editable_pdf = true;
-        carries_copy.set(true);
+        carries_copy.store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(Some((data, lost)))
     };
     let (bytes, drawn) = encode_carrying_at(cmd, &full, p, modified, true, native, private)?;
     // The editing copy holds all of the art, whatever the pages show. The native document of
     // Preserve Editing holds each linked file as its preview and its link, found or not, as a saved
     // VectorCraft document does without a note.
-    let previews = if carries_copy.get() { placed } else { page_preview_warnings(cmd, &full, p, &placed)? };
+    let previews = if carries_copy.load(std::sync::atomic::Ordering::Relaxed) { placed } else { page_preview_warnings(cmd, &full, p, &placed)? };
     let mut notes: Vec<Note> = previews.into_iter().map(Note::loss).collect();
     notes.extend(drawn);
     if notes.iter().any(|n| n.text.ends_with(SHOWN_SMALLER)) && options(cmd, &full, p)?.settings.standard == Standard::None {
@@ -1280,8 +1280,8 @@ pub(super) fn encode_carrying(
     cmd: &str,
     doc: &Document,
     p: &Value,
-    native: impl FnOnce() -> Result<Vec<u8>>,
-    private: impl FnOnce() -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>>,
+    native: impl Fn() -> Result<Vec<u8>> + Sync,
+    private: impl Fn() -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>> + Sync,
 ) -> Result<(Vec<u8>, Vec<Note>)> {
     encode_carrying_at(cmd, doc, p, None, false, |_| native().map(Some), |_| private())
 }
@@ -1314,9 +1314,29 @@ fn encode_carrying_at(
     p: &Value,
     modified: Option<i64>,
     bleed_check: bool,
-    native: impl FnOnce(&mut Vec<Note>) -> Result<Option<Vec<u8>>>,
-    private: impl FnOnce(&Document) -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>>,
+    native: impl Fn(&mut Vec<Note>) -> Result<Option<Vec<u8>>> + Sync,
+    private: impl Fn(&Document) -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>> + Sync,
 ) -> Result<(Vec<u8>, Vec<Note>)> {
+    // The whole writer runs on a deep thread where `doc` needs one, and is refused before anything is written where none
+    // can be started: its flattening, the page preparation included, never falls back to the caller's stack.
+    crate::cmd::rasterfx::on_deep_stack_refusing(doc, || encode_carrying_at_here(cmd, doc, p, modified, bleed_check, &native, &private))
+        .map_err(EngineError::Other)?
+}
+
+/// [`encode_carrying_at`] on the thread that runs it.
+fn encode_carrying_at_here<N, P>(
+    cmd: &str,
+    doc: &Document,
+    p: &Value,
+    modified: Option<i64>,
+    bleed_check: bool,
+    native: &N,
+    private: &P,
+) -> Result<(Vec<u8>, Vec<Note>)>
+where
+    N: Fn(&mut Vec<Note>) -> Result<Option<Vec<u8>>> + Sync,
+    P: Fn(&Document) -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>> + Sync,
+{
     let cut_before = vectorcraft_brush::strokes_cut();
     // The pages and the editing copy draw no fill in an open path when Document Setup says so; the
     // native document keeps it.

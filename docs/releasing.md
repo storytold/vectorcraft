@@ -363,7 +363,7 @@ packages only; the 32-bit ones are built by hand with `-Arch x86`.
   tests an MSI of its own, cross-compiled on an x64 runner: it installs that MSI on a Windows 11
   ARM64 runner, checks that both installed programs are ARM64, runs `vectorcraft-cli --version`
   natively and uninstalls.
-- **Signing:** `packaging/windows/sign.ps1` signs both `.exe` files and then the `.msi` with
+- **Signing:** the shared craft-common-actions script (`actions/setup-windows-signing/sign.ps1`) signs both `.exe` files and then the `.msi` with
   `signtool` (SHA-256, RFC 3161 timestamp), using whichever material is present:
   1. a `.pfx` certificate (`WINDOWS_CERTIFICATE`, base64, and `WINDOWS_CERTIFICATE_PASSWORD`), or
   2. Azure Trusted Signing (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`,
@@ -482,9 +482,18 @@ After it, the job *Download sizes* (`.github/scripts/release_sizes.py`) compares
 more with the same one of two releases: the one before it, which can be a release candidate and a draft,
 and the last published one that is not a pre-release. "Before" and "last" follow the version numbers, and
 nightly builds are left out. The job's summary has the sizes and the growth. The job fails when a download
-is more than 10 % (`LIMIT_PERCENT` in `release.yml`) larger than in the release before it. When the last
+is normally more than 10 % (`LIMIT_PERCENT` in `release.yml`) larger than in the release before it. When the last
 published release is another one, the job warns when a download is that much larger than in it. The draft
 stays, and can be published when the growth is expected.
+
+The limit is 10 % everywhere except for the 0.28.0 pre-release, which `release.yml` allows 50 %: a waiver
+recorded against v0.27.0 for the shipped-code growth of that cycle (+31 % to +49.4 %), for that pre-release
+only. The size job runs while the draft is built, before the pre-release flag is set at publication, so the
+waiver is bound in `release.yml` to version 0.28.0 built by 2027-01-16: that build is to be published as a
+pre-release only, the waiver lapses on its own after that date so a later stable 0.28.0 build is back at
+10 % and needs its own size decision, and later releases get 10 %. A pre-release promoted to stable is the
+same assets the waiver covered and gets no new size check. The limit and the size budget are to be revisited before 0.29.0, in follow-ups
+#17340, #17341 and #17342.
 
 Between releases, `download-sizes.yml` watches the size of `main`. Each night `release.yml` builds the installers
 of `main`, without those for macOS, and makes no release. `.github/scripts/nightly_sizes.py` then compares them,
@@ -506,7 +515,7 @@ A run on `release` needs the macOS and Windows secrets:
   missing.
 - **Windows:** the jobs fail before they build unless `WINDOWS_CERTIFICATE` and
   `WINDOWS_CERTIFICATE_PASSWORD` are both set, or all six `AZURE_*` secrets are.
-  `sign.ps1` uses the `.pfx` whenever `WINDOWS_CERTIFICATE` is set. Remove `WINDOWS_CERTIFICATE`
+  The shared `sign.ps1` uses the `.pfx` whenever `WINDOWS_CERTIFICATE` is set. Remove `WINDOWS_CERTIFICATE`
   when switching to Azure.
 - **Linux:** without `LINUX_SIGNING_KEY` the packages and `SHA256SUMS.txt` are unsigned. The
   draft-release job shows the warning; the packaging jobs do not.
@@ -521,7 +530,7 @@ The packaging scripts accept less when you run them yourself:
 | `KEYCHAIN_PASSWORD` | `import-cert.sh` makes a random one |
 | `APPLE_ID`, `APPLE_PASSWORD` or `APPLE_TEAM_ID` | warning; signed with the certificate, not notarized |
 | `WINDOWS_CERTIFICATE` and any `AZURE_*` value | warning, or a notice with `CRAFT_ALLOW_UNSIGNED=1`; unsigned |
-| `WINDOWS_CERTIFICATE_PASSWORD` | `sign.ps1` passes no password, and signing fails when the certificate has one |
+| `WINDOWS_CERTIFICATE_PASSWORD` | the shared `sign.ps1` passes no password, and signing fails when the certificate has one |
 
 The supervised nightly signer does not sign from `release`: it runs on `refs/heads/nightly-signer`,
 which only ever fast-forwards to reviewed main commits, and the `release` environment must admit

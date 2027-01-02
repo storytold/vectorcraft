@@ -367,3 +367,33 @@ fn type_an_opacity_mask_hides_past_the_edge_is_left_alone() {
     s.execute("transparency.disableOpacityMask", &json!({"id": id.0})).unwrap();
     assert_eq!(edge_warnings(&mut s, "pdf", &json!({})), [one(id)], "mask disabled");
 }
+
+/// A document that draws deeper than it may nest is exported on a deep thread, which must read the preference as
+/// the command's thread does: type over the edge is warned about there too. The depth comes from a symbol whose
+/// art is 21 deep, placed 12 deep in the layer (33 drawn, past MAX_DEPTH), so the type stays where it is.
+#[test]
+fn a_deep_export_warns_of_type_over_the_edge_too() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Node, NodeKind, Symbol};
+
+    let mut s = session(true);
+    let id = point(&mut s, 20.0, 100.0, LONG);
+    s.edit("Place a deep symbol instance", |d, _sel| {
+        // The symbol's art: an empty group in 20 groups, 21 deep, within MAX_DEPTH on its own.
+        let mut art = Node::group(d.alloc_id(), vec![]);
+        for _ in 0..20 {
+            art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+        }
+        d.symbols.push(Symbol { name: "deep".into(), art: Arc::new(art), dynamic: false });
+        // The instance, in 10 groups of the layer: 12 deep, so 12 + 21 = 33 drawn.
+        let mut outer = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "deep".into(), xf: Default::default() });
+        for _ in 0..10 {
+            outer = Node::group(d.alloc_id(), vec![Arc::new(outer)]);
+        }
+        d.insert(d.default_layer(), usize::MAX, outer)?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(vectorcraft_doc::depth::draws_past_max_depth(&s.doc().unwrap().doc), "the export needs a deep thread");
+    assert_eq!(edge_warnings(&mut s, "pdf", &json!({})), vec![one(id)]);
+}

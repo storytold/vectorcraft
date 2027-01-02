@@ -303,14 +303,23 @@ pub(super) fn encode(doc: &Document, p: &Value, compressed: bool, base: LinkBase
     if trims_inner_lobes() { with_raster_lobe_fallbacks(encode) } else { encode() }
 }
 
-/// Encode SVG files with prepared raster effects and warnings for the artwork they contain.
+/// Encode SVG files with prepared raster effects and warnings for the artwork they contain. The whole encode runs on
+/// a deep thread where `doc` needs one, and is refused before anything is written where none can be started.
 fn encode_flattening(
     doc: &Document,
     p: &Value,
     compressed: bool,
     base: LinkBase<'_>,
-    flatten: impl Fn(&Document, bool) -> (Option<Document>, LostImages, crate::cmd::rasterfx::BlendLosses),
+    flatten: impl Fn(&Document, bool) -> (Option<Document>, LostImages, crate::cmd::rasterfx::BlendLosses) + Sync,
 ) -> Result<Encoded, String> {
+    crate::cmd::rasterfx::on_deep_stack_refusing(doc, || encode_flattening_here(doc, p, compressed, base, &flatten))?
+}
+
+/// [`encode_flattening`] on the thread that runs it.
+fn encode_flattening_here<F>(doc: &Document, p: &Value, compressed: bool, base: LinkBase<'_>, flatten: &F) -> Result<Encoded, String>
+where
+    F: Fn(&Document, bool) -> (Option<Document>, LostImages, crate::cmd::rasterfx::BlendLosses) + Sync,
+{
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let (mut opts, boards, chosen) = plan(doc, p)?;
     // Preserve editing embeds the native document (once, shared by every file).
@@ -1007,7 +1016,6 @@ fn svg_reports_preparation_fallback_when_only_raster_padding_reaches_the_artboar
 fn svg_prepares_padding_sources_together_before_one_at_a_time() {
     use craft_geom::{Affine, Rect, shapes};
     use serde_json::json;
-    use std::cell::Cell;
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Effect, Node, NodeKind, Symbol, setup::Background};
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, note_lobe_fallback, with_trim_inner_lobes};
@@ -1032,10 +1040,10 @@ fn svg_prepares_padding_sources_together_before_one_at_a_time() {
             place(110.0);
         }
         let far: Vec<_> = (0..8).map(|i| place(700.0 + 40.0 * f64::from(i))).collect();
-        let preparations = Cell::new(0);
+        let preparations = std::sync::atomic::AtomicUsize::new(0);
         // Stand in for a stroke outline that keeps its lobes while the last far instance is prepared.
         let flatten = |d: &Document, filters| {
-            preparations.set(preparations.get() + 1);
+            preparations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if far.last().is_some_and(|id| d.node(*id).is_some()) {
                 note_lobe_fallback();
             }
@@ -1046,7 +1054,7 @@ fn svg_prepares_padding_sources_together_before_one_at_a_time() {
         assert!(!out.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES), "near={near}");
         // The document, the art over the artboard, the padding sources together, and with the
         // near instance each of the nine on its own.
-        assert_eq!(preparations.get(), if near { 12 } else { 3 }, "preparations, near={near}");
+        assert_eq!(preparations.load(std::sync::atomic::Ordering::Relaxed), if near { 12 } else { 3 }, "preparations, near={near}");
     }
 }
 
@@ -1178,14 +1186,14 @@ fn selected_svg_artboards_report_only_their_cut_brush_strokes() {
         assert_eq!(svg.warnings.iter().filter(|w| *w == STROKE_CUT).count(), count, "{params}");
     }
 
-    let preparations = std::cell::Cell::new(0);
+    let preparations = std::sync::atomic::AtomicUsize::new(0);
     let svg = encode_flattening(&doc, &json!({"artboard": 1}), false, LinkBase::default(), |_, _| {
-        preparations.set(preparations.get() + 1);
+        preparations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         (None, LostImages::default(), Default::default())
     })
     .unwrap();
     assert!(!svg.warnings.iter().any(|w| w == STROKE_CUT));
-    assert_eq!(preparations.get(), 1);
+    assert_eq!(preparations.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
 #[cfg(test)]
@@ -1291,4 +1299,41 @@ fn selected_artboards_report_only_their_raster_outline_fallbacks() {
             assert_eq!(svg.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES), included);
         }
     });
+}
+
+/// Where no deep thread can be started, the SVG of a deep document is refused before anything is written; the SVG of
+/// a shallow document is encoded as it always was.
+#[cfg(test)]
+mod deep_refusal {
+    use std::sync::Arc;
+
+    use vectorcraft_doc::{Appearance, Document, Node};
+
+    use super::{Encoded, LinkBase, encode};
+
+    /// A document nested `levels` groups deep in its first layer, built without the checks of an edit.
+    fn nested_document(levels: usize) -> Document {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut inner = Node::path(doc.alloc_id(), Default::default(), Appearance::default());
+        for _ in 0..levels {
+            inner = Node::group(doc.alloc_id(), vec![Arc::new(inner)]);
+        }
+        if let Some(children) = Arc::make_mut(&mut doc.layers[0]).children_mut() {
+            children.push(Arc::new(inner));
+        }
+        doc
+    }
+
+    #[test]
+    fn a_deep_svg_is_refused_where_no_deep_thread_can_start_and_a_shallow_one_is_not() {
+        let deep = nested_document(vectorcraft_doc::depth::MAX_DEPTH);
+        let shallow = Document::new(100.0, 100.0);
+        let p = serde_json::json!({});
+        vectorcraft_doc::depth::fail_deep_threads(true);
+        let refused: Result<Encoded, String> = encode(&deep, &p, false, LinkBase::default());
+        let plain = encode(&shallow, &p, false, LinkBase::default());
+        vectorcraft_doc::depth::fail_deep_threads(false);
+        assert!(refused.is_err(), "the deep document is refused, so no SVG is written");
+        assert!(plain.is_ok(), "the shallow document is encoded as before: {:?}", plain.err());
+    }
 }

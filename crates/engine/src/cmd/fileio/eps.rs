@@ -461,7 +461,10 @@ fn check_artwork_scope(doc: &Document, p: &Value, saving: bool) -> Result<()> {
 
 /// Encode the EPS artwork and collect drawing warnings for Save and Export.
 fn encode_document(doc: &Document, p: &Value, base: LinkBase<'_>, saving: bool) -> Result<Encoded> {
-    encode_with_drawing_warnings(|| encode_document_inner(doc, p, base, saving))
+    // The whole encode runs on a deep thread where `doc` needs one, and is refused before anything is written where
+    // none can be started: its flattening never falls back to the caller's stack.
+    crate::cmd::rasterfx::on_deep_stack_refusing(doc, || encode_with_drawing_warnings(|| encode_document_inner(doc, p, base, saving)))
+        .map_err(EngineError::Other)?
 }
 
 /// Return the encoded EPS with its outline and raster drawing warnings.

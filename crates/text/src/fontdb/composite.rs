@@ -62,13 +62,27 @@ static NEXT_LOAN: AtomicU64 = AtomicU64::new(1);
 /// composite fonts the guards of this thread lend lent there too: a file read under a guard is
 /// measured in the same fonts on that thread. This thread's [`FontWait`] is in effect there.
 pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
-    let loans = LENT.try_with(|l| l.borrow().clone()).unwrap_or_default();
-    let wait = FontWait::current();
-    vectorcraft_doc::depth::with_deep_stack(|| {
-        let _wait = wait.clone().enter();
-        let _lent: Vec<LentCompositeFonts> = loans.iter().map(LentCompositeFonts::again).collect();
-        f()
-    })
+    let (loans, wait) = (loans_here(), FontWait::current());
+    vectorcraft_doc::depth::with_deep_stack(|| run_with(&loans, &wait, &f))
+}
+
+/// [`with_deep_stack`] for work that can't run on a stack that is too small for it: refused
+/// ([`vectorcraft_doc::depth::NoDeepStack`]) where no such thread can be started, and not run.
+pub fn try_with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> Result<T, vectorcraft_doc::depth::NoDeepStack> {
+    let (loans, wait) = (loans_here(), FontWait::current());
+    vectorcraft_doc::depth::try_with_deep_stack(|| run_with(&loans, &wait, &f))
+}
+
+/// The composite fonts that the guards of this thread lend.
+fn loans_here() -> Vec<Loan> {
+    LENT.try_with(|l| l.borrow().clone()).unwrap_or_default()
+}
+
+/// `f`, with `loans` lent and `wait` in effect on this thread.
+fn run_with<T>(loans: &[Loan], wait: &FontWait, f: &impl Fn() -> T) -> T {
+    let _wait = wait.clone().enter();
+    let _lent: Vec<LentCompositeFonts> = loans.iter().map(LentCompositeFonts::again).collect();
+    f()
 }
 
 /// The composite fonts one guard lends, on the thread that made it.

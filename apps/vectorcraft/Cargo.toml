@@ -192,7 +192,7 @@ krilla = { workspace = true, features = ["simple-text"] }
 toml = "1"
 vectorcraft-addons = { workspace = true, features = ["test-access"] }
 vectorcraft-affinity = { workspace = true, features = ["synth"] }
-vectorcraft-doc = { workspace = true, features = ["generated-limit", "image-room", "locked-artboard-count", "spine-count", "swatch-scans", "symbol-read-count", "visual-box-count"] }
+vectorcraft-doc = { workspace = true, features = ["generated-limit", "image-room", "locked-artboard-count", "spine-count", "swatch-scans", "symbol-read-count", "visual-box-count", "deep-thread-fails"] }
 # `default` is the feature Cargo turns on for a crate that is itself selected.
 vectorcraft-engine = { workspace = true, features = ["default"] }
 vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }

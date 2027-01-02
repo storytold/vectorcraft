@@ -1055,6 +1055,16 @@ pub fn checking_type_edges<T>(on: bool, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Whether the exports on this thread warn about type over the edges of their pages ([`checking_type_edges`]).
+pub(super) fn type_edges_checked() -> bool {
+    TYPE_EDGES.get()
+}
+
+/// Puts the setting of [`type_edges_checked`] on this thread, for the work of a command that runs on a deep thread.
+pub(super) fn set_type_edges_checked(on: bool) {
+    TYPE_EDGES.set(on);
+}
+
 /// Text warnings for an output area, including text rasterized before its writer lays it out.
 /// `hidden`: the hidden objects the output holds.
 pub(super) fn export_text_warnings(d: &Document, layers: &[Arc<Node>], areas: &[Rect], hidden: HiddenArtwork) -> Vec<String> {
