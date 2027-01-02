@@ -442,22 +442,32 @@ impl TrapArt {
     }
 
     /// The traps between the shapes in `scopes`, `from` and `into` being places in `shapes`. One
-    /// failure of [`try_traps_between`] fails them all.
+    /// failure of [`try_traps_between`] fails them all, but [`TrapFailure::NoInk`] only when no scope has a trap.
+    /// Any failure counts as that in a scope without two fills that [`can_trap`].
     pub(super) fn traps(&self, scopes: &[Scope], options: &TrapOptions) -> std::result::Result<Vec<TrapPiece>, TrapFailure> {
         let mut out = vec![];
-        for Scope { frame, sources, shapes } in scopes {
+        let mut no_ink = false;
+        for scope in scopes {
+            let Scope { frame, sources, shapes } = scope;
             let shape = |source: usize| shapes.get(source).copied();
             let here = |a, b| shape(a).zip(shape(b)).is_some_and(|(a, b)| self.frame(a, b) == *frame);
             let around = |source, (a, b), below: Option<usize>| match (shape(source), shape(a), shape(b)) {
                 (Some(source), Some(a), Some(b)) => self.cover_around(source, (a, b), below.and_then(shape)),
                 _ => Cover::Opaque,
             };
-            for piece in try_traps_between(sources, options, here, around)? {
+            let made = match try_traps_between(sources, options, here, around) {
+                Err(failure) if failure == TrapFailure::NoInk || Self::able(std::slice::from_ref(scope)) < 2 => {
+                    no_ink = true;
+                    continue;
+                }
+                made => made?,
+            };
+            for piece in made {
                 let (Some(from), Some(into)) = (shape(piece.from), shape(piece.into)) else { continue };
                 out.push(TrapPiece { from, into, ..piece });
             }
         }
-        Ok(out)
+        if no_ink && out.is_empty() { Err(TrapFailure::NoInk) } else { Ok(out) }
     }
 
     /// The object that a trap from object `from` into object `into` goes above, and the steps around

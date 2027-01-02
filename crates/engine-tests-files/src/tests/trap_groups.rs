@@ -153,6 +153,57 @@ fn art_in_front_of_a_clip_group_leaves_the_traps_inside_it_whole() {
     assert_whole(&inner[0]);
 }
 
+/// Edges without a trap inside a clip group do not keep the traps outside it away, nor the other way round. The
+/// command fails only when there is no trap at all, and does not say then that the colors don't meet.
+#[test]
+fn edges_without_a_trap_on_one_side_of_a_clip_group_leave_the_traps_on_the_other() {
+    let paper = Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 0.0 };
+    for (what, below, beside, inside, outside) in
+        [("paper inside", BLUE, paper, 0, 1), ("paper outside", paper, BLUE, 1, 0), ("paper on both sides", paper, paper, 0, 0)]
+    {
+        let mut s = session();
+        let ground = rect(&mut s, Rect::new(10.0, 10.0, 90.0, 90.0), below);
+        let yellow = rect(&mut s, Rect::new(20.0, 20.0, 50.0, 80.0), YELLOW);
+        let right = rect(&mut s, Rect::new(50.0, 20.0, 80.0, 80.0), beside);
+        let [_, group] = clipped(&mut s, &[yellow, right]);
+        select(&mut s, &[ground, group]);
+        let error = s.execute("object.pathfinder.trap", &json!({"thickness": REACH})).err().map(|e| e.to_string());
+        assert_eq!(error.is_none(), inside + outside > 0, "{what}: {error:?}");
+        assert!(error.as_ref().is_none_or(|e| e.contains("a trap is not needed")), "{what}: {error:?}");
+        // The groups of traps next to the two rectangles and the clipping path, and next to the ground and the group.
+        assert_eq!((members(&s, group).len() - 3, top(&s).len() - 2), (inside, outside), "{what}");
+    }
+}
+
+/// A clip group in which only one fill can trap gets no traps inside it, also when its whole shapes are too complex
+/// to find what shows of them. The traps with the art around the group are still made.
+#[test]
+fn a_clip_group_with_one_fill_that_can_trap_leaves_the_traps_around_it() {
+    let mut s = session();
+    let ground = rect(&mut s, Rect::new(10.0, 10.0, 90.0, 90.0), BLUE);
+    // 1,100 yellow bars across and 1,100 bars down in front of them. Their edges cross 4,840,000 times, more than the
+    // path operations take. Inside the clipping path, 40 bars cross 40 others.
+    let [across, down] = [true, false].map(|across| {
+        let bar = |i: u32| {
+            let at = f64::from(i) * 0.5;
+            craft_geom::shapes::rectangle(if across { Rect::new(0.0, at, 550.0, at + 0.25) } else { Rect::new(at, 0.0, at + 0.25, 550.0) }).subpaths
+        };
+        let path = craft_geom::PathData::new((0..1100).flat_map(bar).collect());
+        let id = rect(&mut s, Rect::new(0.0, 0.0, 550.0, 550.0), YELLOW);
+        change(&mut s, id, |n| {
+            n.kind = NodeKind::Path { path, rule: craft_geom::FillRule::NonZero, live: None, clipping: false, guide: false };
+        });
+        id
+    });
+    let freeform = Gradient::new(GradientKind::Freeform, vec![GradientStop::new(0.0, YELLOW), GradientStop::new(1.0, RED)]);
+    change(&mut s, down, |n| n.appearance.set_fill(Paint::Gradient(Box::new(GradientPaint::new(freeform)))));
+    let [mask, group] = clipped(&mut s, &[across, down]);
+    select(&mut s, &[ground, group]);
+    s.execute("object.pathfinder.trap", &json!({"thickness": 0.1})).unwrap();
+    assert_eq!(members(&s, group), [across, down, mask]);
+    assert_eq!(top(&s).len(), 3, "the ground, the clip group and the traps above them");
+}
+
 /// Traps in a clip group inside another one are whole, and those between its members and other
 /// members of the outer one follow the inner clipping path only.
 #[test]

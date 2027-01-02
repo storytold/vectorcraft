@@ -5071,6 +5071,10 @@ mod tests {
             (4, "pathfinder.add", true, false),
             (1100, "pathfinder.subtract", true, true),
             (4, "pathfinder.subtract", true, false),
+            (1100, "pathfinder.hardMix", true, true),
+            (4, "pathfinder.hardMix", true, false),
+            (1100, "pathfinder.softMix", true, true),
+            (4, "pathfinder.softMix", true, false),
             (1100, "pathfinder.add", false, false),
             (4, "pathfinder.trap", true, false),
         ] {
