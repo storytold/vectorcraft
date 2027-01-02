@@ -53,7 +53,8 @@ fn stored_region(key: u64, outline: &BezPath) -> PathData {
 type Slot = Arc<OnceLock<(BezPath, PathData)>>;
 
 /// The areas of stroke outlines that several threads make for one command before it asks for them.
-/// They stay until [`RegionsAhead::clear`], also when they are more than the store of [`kept_region`] holds.
+/// They stay until [`RegionsAhead::clear`]. When they are full, more areas go to the store of [`kept_region`]
+/// only, which then still has the latest.
 #[derive(Debug)]
 pub struct RegionsAhead {
     /// The areas by the hash of their outlines.
@@ -76,8 +77,8 @@ impl RegionsAhead {
         Arc::new(Self { slots: Mutex::default(), bytes: AtomicUsize::new(0), budget, made: AtomicU64::new(0) })
     }
 
-    /// Runs `f`, in which [`kept_region`] adds every area it gives on this thread to these. Of several
-    /// threads that ask for the same area at once, one makes it and the others wait for it.
+    /// Runs `f`, in which [`kept_region`] adds the areas it gives on this thread to these until they are full.
+    /// Of several threads that ask for the same area at once, one makes it and the others wait for it.
     pub fn adding<T>(self: &Arc<Self>, f: impl FnOnce() -> T) -> T {
         let before = regions_made();
         let result = Ahead { regions: self.clone(), adds: true }.during(f);
@@ -90,7 +91,8 @@ impl RegionsAhead {
         Ahead { regions: self.clone(), adds: false }.during(f)
     }
 
-    /// Whether the areas take all the bytes they may. Those that are added after that are kept as well.
+    /// Whether the areas take all the bytes they may. Each thread that was making one then may have gone past
+    /// that by one area.
     #[must_use]
     pub fn is_full(&self) -> bool {
         self.bytes.load(Ordering::Relaxed) >= self.budget
@@ -109,7 +111,7 @@ impl RegionsAhead {
     }
 
     fn region(&self, key: u64, outline: &BezPath, adds: bool) -> PathData {
-        let slot = if adds { Some(self.locked().entry(key).or_default().clone()) } else { self.locked().get(&key).cloned() };
+        let slot = if adds && !self.is_full() { Some(self.locked().entry(key).or_default().clone()) } else { self.locked().get(&key).cloned() };
         let Some(slot) = slot else { return stored_region(key, outline) };
         let (from, region) = slot.get_or_init(|| {
             let region = stored_region(key, outline);
@@ -249,8 +251,8 @@ mod tests {
         assert_eq!(regions_made() - before, 3, "the store let go of it");
     }
 
-    /// The areas stay until they are cleared, also past the number of bytes that makes them full. A thread
-    /// that only reads adds none.
+    /// The areas stay until they are cleared, and none is added once they are full. A thread that only reads
+    /// adds none.
     #[test]
     fn areas_made_ahead_stay_until_cleared() {
         let ahead = RegionsAhead::new(1);
@@ -258,7 +260,7 @@ mod tests {
         assert_eq!(ahead.reading(|| kept_region(&shapes[0])), kept_region(&shapes[0]));
         assert!(ahead.locked().is_empty() && !ahead.is_full());
         ahead.adding(|| shapes.iter().for_each(|shape| assert!(!kept_region(shape).is_empty())));
-        assert_eq!(ahead.locked().len(), 2);
+        assert_eq!(ahead.locked().keys().copied().collect::<Vec<_>>(), [key_of(&shapes[0])]);
         assert!(ahead.is_full());
         ahead.clear();
         assert!(ahead.locked().is_empty() && !ahead.is_full());

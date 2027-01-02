@@ -43,14 +43,15 @@ impl<'a> Ahead<'a> {
     /// The strokes under `roots`, without those of the objects that `keeps` lists as keeping them.
     pub(super) fn new(d: &Document, brushes: &'a [Brush], roots: &[NodeId], keeps: &HashMap<NodeId, bool>) -> Self {
         let threads = vectorcraft_render::usable_threads().min(MAX_THREADS);
-        Self::with(d, brushes, objects_to_outline(d, roots, keeps), (threads, RegionsAhead::BUDGET))
+        Self::with(d, brushes, || objects_to_outline(d, roots, keeps), (threads, RegionsAhead::BUDGET))
     }
 
     /// The strokes of `objects`, made by `threads` threads until their areas take `budget` bytes, then again
-    /// when the edit is past those. One thread makes none ahead. Neither does a document that draws plug-in
-    /// effects, which run on the thread of the edit.
-    fn with(d: &Document, brushes: &'a [Brush], objects: Vec<Node>, (threads, budget): (usize, usize)) -> Self {
-        let threads = if threads < 2 || objects.len() < 2 || vectorcraft_render::draws_plugin_effects(d) { 0 } else { threads };
+    /// when the edit is past those. One thread makes none ahead and does not ask for the objects. Neither does
+    /// a document that draws plug-in effects, which run on the thread of the edit.
+    fn with(d: &Document, brushes: &'a [Brush], objects: impl FnOnce() -> Vec<Node>, (threads, budget): (usize, usize)) -> Self {
+        let objects = if threads < 2 || vectorcraft_render::draws_plugin_effects(d) { vec![] } else { objects() };
+        let threads = if objects.len() < 2 { 0 } else { threads };
         let places = objects.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
         Self { brushes, objects, places, end: 0, threads, regions: RegionsAhead::new(budget), around: Around::current() }
     }
@@ -169,7 +170,7 @@ mod tests {
     fn outlined(doc: &Document, ids: &[NodeId], threads: usize, budget: usize) -> (Document, Option<String>, u64) {
         let (mut d, before) = (doc.clone(), regions_made());
         let brushes = vectorcraft_brush::library(&d);
-        let objects = objects_to_outline(&d, ids, &HashMap::new());
+        let objects = || objects_to_outline(doc, ids, &HashMap::new());
         let result = Ahead::with(doc, &brushes, objects, (threads, budget)).outline(&mut d, ids, &mut |_, _| false);
         (d, result.err().map(|e| e.to_string()), regions_made() - before)
     }
@@ -213,16 +214,16 @@ mod tests {
         let (s, ids) = zigzags(&heights);
         let doc = document(&s);
         let objects = || objects_to_outline(&doc, &ids, &HashMap::new());
-        let mut all = Ahead::with(&doc, &[], objects(), (3, usize::MAX));
+        let mut all = Ahead::with(&doc, &[], objects, (3, usize::MAX));
         all.reach(&doc, ids[0]);
         assert_eq!(all.end, 8);
-        let mut batches = Ahead::with(&doc, &[], objects(), (3, 1));
+        let mut batches = Ahead::with(&doc, &[], objects, (3, 1));
         batches.reach(&doc, ids[0]);
         let first = batches.end;
         assert!((1..=3).contains(&first), "{first}");
         batches.reach(&doc, ids[first]);
         assert!((first + 1..=first + 3).contains(&batches.end), "{first}, {}", batches.end);
-        let mut alone = Ahead::with(&doc, &[], objects(), (1, usize::MAX));
+        let mut alone = Ahead::with(&doc, &[], || panic!("one thread does not ask for the objects"), (1, usize::MAX));
         alone.reach(&doc, ids[0]);
         assert_eq!(alone.end, 0, "one thread makes none ahead");
     }
@@ -286,7 +287,7 @@ mod tests {
         let mut doc = document(&s);
         node.id = ids[2];
         *doc.node_mut(ids[2]).unwrap() = node;
-        let mut ahead = Ahead::with(&doc, &[], objects_to_outline(&doc, &ids, &HashMap::new()), (2, usize::MAX));
+        let mut ahead = Ahead::with(&doc, &[], || objects_to_outline(&doc, &ids, &HashMap::new()), (2, usize::MAX));
         ahead.reach(&doc, ids[0]);
         assert_eq!(ahead.end, 3);
         for threads in [1, 2] {
