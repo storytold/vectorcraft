@@ -375,6 +375,48 @@ fn the_copies_of_a_fill_are_counted_on_the_faces_of_an_unlit_material() {
     }
 }
 
+/// The limit on the faces of an object counts the faces that are drawn. Colored light cuts the cells of an Inflate into
+/// triangles, and an unlit material leaves them whole, so a limit between the two counts refuses the lit material alone.
+/// A shape without a fill, whose outline is checked too, counts in the same way. The shadow has a limit of its own.
+#[test]
+fn the_faces_of_an_inflate_are_counted_as_its_material_shows_them() {
+    let doc = document();
+    let with = |grouped: bool, filled: bool, material: &Value, shadow: bool| {
+        let params = json!({"material": material, "lightColor": "#ff0000", "shadow": shadow});
+        let mut n = object(INFLATE, grouped, None, 1.0, &params);
+        let hide_fills = |look: &mut Appearance| look.items.retain(|item| filled || matches!(item, AppearanceItem::Stroke(_)));
+        match n.children_mut() {
+            Some(squares) => squares.iter_mut().for_each(|square| hide_fills(&mut Arc::make_mut(square).appearance)),
+            None => hide_fills(&mut n.appearance),
+        }
+        n
+    };
+    // The fewest faces that the limit has to allow for a command to accept `n`.
+    let counted = |n: &Node| {
+        let accepted = |limit: usize| {
+            let _limit = super::tests::FaceLimit::set(limit);
+            checked(&doc, n, None).is_ok()
+        };
+        let (mut refused, mut fits) = (0, MAX_OBJECT_FACES);
+        assert!(accepted(fits) && !accepted(refused));
+        while fits - refused > 1 {
+            let middle = refused.midpoint(fits);
+            *(if accepted(middle) { &mut fits } else { &mut refused }) = middle;
+        }
+        fits
+    };
+    let [lit, unlit] = [json!({}), json!({"unlit": true})];
+    for (grouped, filled) in [(false, true), (true, true), (false, false)] {
+        let [most, fewest] = [&lit, &unlit].map(|material| counted(&with(grouped, filled, material, false)));
+        assert!(fewest < most, "grouped {grouped}, filled {filled}: {fewest} faces without light, {most} with it");
+        let _limit = super::tests::FaceLimit::set(fewest.midpoint(most));
+        for (material, shadow, want) in [(&lit, false, false), (&unlit, false, true), (&lit, true, false), (&unlit, true, true)] {
+            let found = accepted_and_drawn(&doc, &with(grouped, filled, material, shadow), None);
+            assert_eq!(found, (want, want), "grouped {grouped}, filled {filled}, {material}, shadow {shadow}");
+        }
+    }
+}
+
 /// A command builds the surface of a Revolve once to check it, as it is drawn, also under an unlit material. Shading
 /// makes two faces where a surface without it has one, so a polygon with 700 sides is within the limit on faces only
 /// under the unlit material.

@@ -607,7 +607,7 @@ fn validate_solid_for(doc: Option<&Document>, n: &Node, id: &str, p: &Value, at:
         let shapes = solid_members(n, label, before, (id, p))?;
         let b = union_bounds(&shapes).ok_or_else(|| format!("{label} requires a group holding a shape with at least two anchors"))?;
         check_profiles(id, p, &shapes, b)?;
-        check_solids(id, p, &shapes)?;
+        check_solids(doc, id, p, &shapes)?;
         check_mapped_graphics(&mut symbols, n, id, p, &shapes)?;
         return check_membrane_graphics(&mut symbols, n, id, p, &shapes);
     }
@@ -625,7 +625,7 @@ fn validate_solid_for(doc: Option<&Document>, n: &Node, id: &str, p: &Value, at:
     };
     let b = union_bounds(&shapes).ok_or_else(anchors)?;
     check_profiles(id, p, &shapes, b)?;
-    check_solids(id, p, &shapes)?;
+    check_solids(doc, id, p, &shapes)?;
     check_mapped_graphics(&mut symbols, n, id, p, &shapes)?;
     check_membrane_graphics(&mut symbols, n, id, p, &shapes)
 }
@@ -729,9 +729,11 @@ fn check_mapped_graphics(symbols: &mut SymbolArt<'_>, n: &Node, id: &str, p: &Va
 /// every shape's, except with its shadow cast that of a shape with a visible fill, whose plane is
 /// the fill's; for Extrude & Bevel and Inflate the profile of a shape with no fill, whose solids
 /// are its strokes' outlines or none. A filled shape's profile is its fill's solid, which
-/// [`check_solids`] builds once, about the bounds the effect draws it about.
+/// [`check_solids`] builds once, about the bounds the effect draws it about. All are built as the
+/// shaded faces are ([`material::face_params`]).
 fn check_profiles(id: &str, p: &Value, shapes: &[Profile], b: Rect) -> Result<(), String> {
     let cast = casts_shadow(id, p);
+    let p = &*material::face_params(id, p);
     let fill = |s: &Profile| s.items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)) && (!is_plane(id) || visible(i, s.opacity)));
     shapes.iter().filter(|s| if is_plane(id) { !(cast && fill(s)) } else { !fill(s) }).try_for_each(|s| facets(id, &s.path, s.rule, b, p).map(|_| ()))
 }
@@ -741,8 +743,11 @@ fn check_profiles(id: &str, p: &Value, shapes: &[Profile], b: Rect) -> Result<()
 /// the shadow fit? The shadow is cast from the faces those same builds kept ([`cast_built`]), as
 /// [`art_for`] casts it: Extrude & Bevel and Inflate build each solid once, and Rotate builds the
 /// plane of each visible fill and stroke once. Rotate's planes are not counted, and without its
-/// shadow Rotate builds no plane here.
-fn check_solids(id: &str, p: &Value, shapes: &[Profile]) -> Result<(), String> {
+/// shadow Rotate builds no plane here. The solids of Extrude & Bevel and Inflate are those of the
+/// shaded faces ([`material::faces`], with the textures of `doc`). Faces built without Shading keep
+/// nothing to cast a shadow from, so the shadow of an unlit library surface is built on its own, as in
+/// [`shaded_art`].
+fn check_solids(doc: Option<&Document>, id: &str, p: &Value, shapes: &[Profile]) -> Result<(), String> {
     let Some(b) = union_bounds(shapes) else { return Ok(()) };
     let cast = casts_shadow(id, p);
     if is_plane(id) {
@@ -764,11 +769,15 @@ fn check_solids(id: &str, p: &Value, shapes: &[Profile]) -> Result<(), String> {
         }
         return cast_built(id, p, shapes, built).map(|_| ());
     }
-    let (parts, bounds) = beveled_parts(id, p, shapes, b);
-    if !cast {
-        return built_solids(id, p, &parts, bounds, object_face_limit()).try_for_each(|r| r.map(|_| ()));
+    let fx = Effect { id: id.into(), params: p.clone(), visible: true };
+    let faces = material::faces(doc, &fx, p, shapes);
+    let drawn = &faces.fx.params;
+    let (parts, bounds) = beveled_parts(id, drawn, &faces.shapes, b);
+    if !cast || faces.unlit {
+        built_solids(id, drawn, &parts, bounds, object_face_limit()).try_for_each(|r| r.map(|_| ()))?;
+        return if cast { cast_shadow(id, p, shapes).map(|_| ()) } else { Ok(()) };
     }
-    let built = built_solids_cast(id, p, &parts, bounds, object_face_limit(), true, false, None)
+    let built = built_solids_cast(id, drawn, &parts, bounds, object_face_limit(), true, false, None)
         .map(|r| r.map(|solid| solid.and_then(|(_, faces)| faces)))
         .collect::<Result<Vec<_>, String>>()?;
     cast_built(id, p, shapes, built).map(|_| ())

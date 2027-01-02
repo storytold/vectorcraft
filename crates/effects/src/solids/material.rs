@@ -97,10 +97,25 @@ pub(crate) struct Faces<'a> {
 pub(crate) fn faces<'a>(doc: Option<&Document>, fx: &'a Effect, p: &Value, shapes: &'a [Profile]) -> Faces<'a> {
     let (shapes, unlit) = painted(doc, &fx.id, p, shapes);
     let mut fx = Cow::Borrowed(fx);
-    if unlit && let Some(params) = fx.to_mut().params.as_object_mut() {
-        params.insert("shade".into(), Value::Bool(false));
+    if unlit {
+        turn_shading_off(&mut fx.to_mut().params);
     }
     Faces { fx, shapes, unlit }
+}
+
+/// The merged parameters `p` of 3D effect `id` as [`faces`] has them.
+pub(crate) fn face_params<'a>(id: &str, p: &'a Value) -> Cow<'a, Value> {
+    let mut p = Cow::Borrowed(p);
+    if surface(id, &p).is_some_and(|surface| surface.unlit) {
+        turn_shading_off(p.to_mut());
+    }
+    p
+}
+
+fn turn_shading_off(params: &mut Value) {
+    if let Some(params) = params.as_object_mut() {
+        params.insert("shade".into(), Value::Bool(false));
+    }
 }
 
 /// `shapes` as the shaded faces of 3D effect `id`, with the merged parameters `p`, show them, and whether

@@ -604,36 +604,55 @@ pub(crate) fn instance_shows_faces(doc: &Document, n: &Node, renders: fn(&Node) 
 /// Do the geometry effects around `n`, as if it were visible, have it drawn with the shaded faces of an object
 /// that `renders`: `n` itself, a member, one in the art that a symbol instance without geometry effects of its
 /// own places ([`draw_placed_three_d`]), or with `masks` one in a linked opacity mask of these? Members, symbol
-/// art and mask art at 0% opacity draw nothing and do not count, except in the art of an instance that overrides
-/// an opacity, which can show them. Each symbol is looked through once for the instances that do and once for the
-/// others. Their other overrides do not change effects.
+/// art and mask art at 0% opacity draw nothing and do not count, each with the opacity that the instance around it
+/// gives it. Each symbol is looked through once for all the instances that hide and show the same objects in it.
+/// Their other overrides do not change effects.
 pub(crate) fn places_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool, masks: bool) -> bool {
-    let (mut symbols, mut left) = (HashSet::new(), vec![(n, false)]);
-    while let Some((n, clear)) = left.pop() {
+    use vectorcraft_doc::symbol_overrides::{apply, opacity_switches, root_opacity};
+
+    let mut symbols = HashSet::new();
+    // Does `n` itself draw such faces? If not, what it holds goes into `left`.
+    let mut draws = |n: &Node, left: &mut Vec<Arc<Node>>| {
         if stays_shown(n) {
-            continue;
+            return false;
         }
         let masked = || masks && mask_draws_faces(doc, n, renders);
         if has_three_d(n) {
-            if (renders(n) || masked()) && draws_as_member(doc, n) {
-                return true;
-            }
-        } else if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
-            let clear = n.extras().symbol_overrides.iter().any(|o| o.opacity.is_some());
+            return (renders(n) || masked()) && draws_as_member(doc, n);
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            let overrides = &n.extras().symbol_overrides;
             if !crate::reshape::has_own_effects_art(n)
                 && !super::has_placed_mask(n)
-                && symbols.insert((symbol, clear))
                 && let Some(symbol) = doc.symbols.iter().find(|s| s.name == *symbol)
-                && (clear || symbol.art.opacity > 0.0)
+                && symbols.insert((symbol.name.as_str(), opacity_switches(&symbol.art, overrides)))
+                && root_opacity(&symbol.art, overrides) > 0.0
                 && !super::keeps_plain_instances(doc, symbol)
                 && !crate::reshape::holds_placed_mask(&symbol.art)
             {
-                left.push((&*symbol.art, clear));
+                let mut art = symbol.art.clone();
+                if overrides.iter().any(|o| o.opacity.is_some()) {
+                    apply(Arc::make_mut(&mut art), overrides);
+                }
+                left.push(art);
             }
-        } else if masked() {
+            return false;
+        }
+        if masked() {
             return true;
-        } else if reshapes_three_d_members(n) {
-            left.extend(art_members(n).filter(|c| c.visible && (clear || c.opacity > 0.0)).map(|c| (&**c, clear)));
+        }
+        if reshapes_three_d_members(n) {
+            left.extend(art_members(n).filter(|c| c.visible && c.opacity > 0.0).cloned());
+        }
+        false
+    };
+    let mut left = vec![];
+    if draws(n, &mut left) {
+        return true;
+    }
+    while let Some(n) = left.pop() {
+        if draws(&n, &mut left) {
+            return true;
         }
     }
     false

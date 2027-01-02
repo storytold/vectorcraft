@@ -13624,10 +13624,10 @@ the command result's `warning` field report when the shaded faces are drawn inst
 material can't be read, the warning tells of the texture.
 
 Each reason is also one warning of an export or a `file.print` job that holds such faces, those in symbols, pattern
-tiles and opacity masks included, and of `print.preview`, `document.exportForWeb.preview`,
+tiles, brushes and opacity masks included, and of `print.preview`, `document.exportForWeb.preview`,
 `document.exportForWeb.saveColorTable` and `webExport.optimizeToFileSize`. An object in a symbol counts with the paints,
-the opacity and the size that an instance gives it, and a symbol or a pattern that no object shows gives no reason. An
-object gives no reason where the object around it does not draw its faces: in a compound path or a compound shape, in a
+the opacity and the size that an instance gives it, and a symbol, a pattern or a brush that no object shows gives no
+reason. An object gives no reason where the object around it does not draw its faces: in a compound path or a compound shape, in a
 group, a layer or a symbol instance with a 3D effect of its own, and in a group or a layer whose Pathfinder effect gives
 the members other shapes. Under such a Pathfinder effect, the 3D effects on the fills and strokes of the members still
 count. A guide and an object without a fill or a stroke have no faces, so they give no warning of a texture either.
@@ -13768,7 +13768,9 @@ percentage of the symbol's size (1..10000; omitted, 100 or less so the graphic f
 Every object's 3D effect must be Extrude & Bevel (front only at a depth of 0; `front` and `back` need Cap on, and
 `side`, its walls and bevels, does not), Rotate (the Plane type, front only), Revolve (front only: its swept
 side) or Inflate (`front` or `back`, and `back` only with Both sides and Cap on), and `symbol` must name a document symbol; otherwise the command is refused and nothing changes. It returns `{ids, graphic, warning?}`:
-`warning` tells that an object in Rendered mode is drawn with its shaded faces, since its image can't show a graphic.
+`warning` tells why an object in Rendered mode is drawn with its shaded faces, as the command result of the 3D render
+mode does. It gives the first reason that applies: a texture of its library material can't be read, a later effect
+reshapes its paths, or its image can't show a graphic.
 A graphic is also refused when its art or the painted 3D surfaces under it are past the limits in [three-d.md](three-d.md#graphics).
 On Revolve and on Extrude & Bevel's side, `x` and `y` are measured on the side unrolled flat from its middle (on
 Extrude & Bevel, `x` along the outline, clockwise from its top, and `y` from the front toward the back), and a

@@ -349,7 +349,7 @@ fn written_strokes_warning(d: Document, hidden: HiddenObjects, before: u64) -> O
 /// images are left out.
 fn note_written_faces(source: &Document, hidden: HiddenObjects, omitted: &[NodeId], warnings: &mut Vec<String>) {
     // Taking out what the file does not hold copies the art, so a document without such an effect skips it.
-    if !source.any_node(vectorcraft_render::effects::rendered::renders) {
+    if !super::export::holds_rendered_effects(source) {
         return;
     }
     let mut d = source.clone();

@@ -590,6 +590,92 @@ fn an_export_tells_when_a_group_inside_resource_art_reshapes_faces() {
     }
 }
 
+/// The art of a scatter, art or pattern brush counts for each file that shows a stroke with the brush, like the art of a
+/// symbol: the brush can be the only thing with a 3D effect, and the art of an art brush can be a group that reshapes the
+/// faces of an object in it, or hold a stroke with another brush. A stroke that is hidden or that uses no brush gives no
+/// reason, and neither does a start tile, which a closed path does not draw. An object that is hidden or off the artboard
+/// counts only for a file with an editing copy.
+#[test]
+fn an_export_tells_of_the_shaded_faces_in_the_art_of_the_brushes_it_draws_with() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, PatternBrush, Scatter};
+
+    let square = |look: Vec<Effect>| {
+        let mut n = Node::path(NodeId(0), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+        n.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        n.appearance.effects = look;
+        n
+    };
+    let group_around = |look: Vec<Effect>| {
+        let mut group = Node::group(NodeId(0), vec![Arc::new(square(look))]);
+        group.appearance.effects = vec![offset()];
+        group
+    };
+    let brushed = |name: &str| {
+        let line = craft_geom::shapes::line((0.0, 0.0).into(), (20.0, 0.0).into());
+        let mut n = Node::path(NodeId(0), line, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+        n.appearance.stroke_mut().unwrap().brush = Some(name.into());
+        n
+    };
+    let scatter = |art: Node| BrushKind::Scatter(Scatter { art, ..Default::default() });
+    let art_brush = |art: Node| BrushKind::Art(ArtBrush { art, ..Default::default() });
+    let pattern = |side: Node, start: Option<Node>| BrushKind::Pattern(PatternBrush { side, start, ..Default::default() });
+    let mut wrong = vec![];
+    for (case, kind, place, [shown, all]) in [
+        ("a scatter brush that images show", scatter(square(image())), "over", [[0, 0], [0, 0]]),
+        ("a scatter brush", scatter(square(with_graphic())), "over", [[1, 0], [1, 0]]),
+        ("a scatter brush with an offset", scatter(square(reshaped())), "over", [[0, 1], [0, 1]]),
+        ("an art brush", art_brush(square(with_graphic())), "over", [[1, 0], [1, 0]]),
+        ("an art brush with a group that reshapes", art_brush(group_around(image())), "over", [[0, 1], [0, 1]]),
+        ("an art brush that draws with another brush", art_brush(brushed("Inner")), "over", [[1, 0], [1, 0]]),
+        ("a pattern brush", pattern(square(with_graphic()), None), "over", [[1, 0], [1, 0]]),
+        ("a start tile on a closed path", pattern(square(vec![]), Some(square(with_graphic()))), "over", [[0, 0], [0, 0]]),
+        ("a hidden stroke", scatter(square(with_graphic())), "hidden stroke", [[0, 0], [0, 0]]),
+        ("no brush on the stroke", scatter(square(with_graphic())), "no brush", [[0, 0], [0, 0]]),
+        ("a hidden object", scatter(square(with_graphic())), "hidden", [[0, 0], [1, 0]]),
+        ("an object off the artboard", scatter(square(with_graphic())), "off", [[0, 0], [1, 0]]),
+    ] {
+        let (mut s, [first, second, third]) = squares();
+        s.edit("Set Up", |d, _| {
+            d.remove(second).unwrap();
+            d.remove(third).unwrap();
+            let inner = Brush { name: "Inner".into(), kind: scatter(square(with_graphic())) };
+            vectorcraft_brush::store(d, &[Brush { name: "Raised".into(), kind }, inner]);
+            let n = d.node_mut(first).unwrap();
+            n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+            let stroke = n.appearance.stroke_mut().unwrap();
+            stroke.brush = (place != "no brush").then(|| "Raised".into());
+            stroke.visible = place != "hidden stroke";
+            n.visible = place != "hidden";
+            if place == "off" {
+                n.transform(Affine::translate((400.0, 0.0)), false);
+            }
+            Ok(())
+        })
+        .unwrap();
+        for (params, want) in [
+            (json!({"format": "svg"}), shown),
+            (json!({"format": "png", "artboard": 0}), shown),
+            (json!({"format": "pdf", "artboard": 0}), shown),
+            (json!({"format": "ai"}), all),
+            (json!({"format": "ai", "aiVersion": "7"}), all),
+        ] {
+            let reply = s.execute("document.export", &params).unwrap();
+            let got = reasons(&reply);
+            if got != want {
+                wrong.push(format!("{case}, {params}: {got:?}, not {want:?}"));
+            }
+            if params["format"] == "svg" && place == "over" {
+                let bytes = vectorcraft_format::base64_decode(reply["dataBase64"].as_str().unwrap()).unwrap();
+                let images = std::str::from_utf8(&bytes).unwrap().contains("<image");
+                if images != case.ends_with("that images show") {
+                    wrong.push(format!("{case}: images in the SVG: {images}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// An Offset Path on a group or layer reshapes the 3D faces in the art of a plain symbol instance.
 #[test]
 fn an_export_tells_when_an_offset_around_a_symbol_instance_reshapes_faces() {

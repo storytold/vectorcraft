@@ -761,6 +761,40 @@ fn a_rendered_object_in_the_symbol_of_an_instance_gives_its_group_the_warning() 
     }
 }
 
+/// A change of the opacity of one object in the art of an instance hides and shows that object alone. A rendered object
+/// beside it gives the group the warning when it is opaque in the art that the instance draws, and each instance counts
+/// for itself, in any order.
+#[test]
+fn a_rendered_object_gives_the_warning_with_the_opacity_that_an_instance_gives_it() {
+    let params =
+        serde_json::json!({"depth": 60, "rotationX": 45, "rotationY": -35.264, "rotationZ": 30, "render": {"mode": "rendered", "quality": "low"}});
+    let rendered = |opacity: f32| Node { opacity, ..square_with(1, vec![effect(crate::solids::EXTRUDE, params.clone())]) };
+    for (what, stored, changes, warns) in [
+        ("a change of the other object", 0.0, vec![vec![(1, 0.5)]], false),
+        ("a change that shows the object", 0.0, vec![vec![(0, 0.5)]], true),
+        ("changes that show the object and hide the other", 0.0, vec![vec![(0, 0.5), (1, 0.0)]], true),
+        ("a second change that hides the object again", 0.0, vec![vec![(0, 0.5), (0, 0.0)]], false),
+        ("a change that hides the object", 1.0, vec![vec![(0, 0.0)]], false),
+        ("a change of an object that is opaque", 1.0, vec![vec![(0, 0.5)]], true),
+        ("an instance that shows it below one that does not", 0.0, vec![vec![(0, 1.0)], vec![(1, 0.0)]], true),
+        ("an instance that shows it above one that does not", 0.0, vec![vec![(1, 0.0)], vec![(0, 1.0)]], true),
+    ] {
+        let art = vec![Arc::new(rendered(stored)), Arc::new(square_with(2, vec![]))];
+        let mut d = doc_with_symbols(vec![("two", Node::group(NodeId(21), art))]);
+        let instances = changes.into_iter().zip(5..).map(|(changes, id)| {
+            let mut n = instance_of(id, "two");
+            let change = |(at, to)| vectorcraft_doc::SymbolOverride { path: vec![at], opacity: Some(to), ..Default::default() };
+            n.extras_mut().symbol_overrides.extend(changes.into_iter().map(change));
+            Arc::new(n)
+        });
+        let group = Node::group(NodeId(10), instances.collect());
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, with_effect(group, offset_10())).unwrap();
+        let warning = crate::members_rendered_warning(&d, d.node(NodeId(10)).unwrap());
+        assert_eq!(warning.as_deref(), warns.then_some(crate::rendered::PATHS_ONLY), "{what}");
+    }
+}
+
 /// A rendered object at 0% opacity in a symbol, and the art of a symbol at 0%, give a group the warning when an
 /// instance of that symbol in it changes an opacity, which can show them. An instance without changes gives none,
 /// also inside an instance of another symbol that has a change. Here the group places them in a second symbol.

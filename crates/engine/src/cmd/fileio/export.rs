@@ -693,6 +693,23 @@ impl OverriddenArt {
 /// art, so a pattern that each instance of a symbol replaces does not count ([`OverriddenArt`]). With
 /// them, the keys of the placed files that all of this art shows.
 pub(crate) fn drawn_definitions(art: &Document) -> (HashSet<(bool, String)>, HashSet<String>) {
+    let drawn = drawn_resources(art);
+    (drawn.names, drawn.files)
+}
+
+/// What the layers of a document draw ([`drawn_resources`]).
+struct DrawnResources {
+    /// The symbols (`false`) and patterns (`true`), by name.
+    names: HashSet<(bool, String)>,
+    /// The keys of the placed files.
+    files: HashSet<String>,
+    /// The art of the brushes: the art of each scatter and art brush and each tile of a pattern brush that a stroke
+    /// draws with, once and without the hidden objects in it.
+    brushes: Vec<Arc<Node>>,
+}
+
+/// [`drawn_definitions`], with the art of the brushes that strokes draw with.
+fn drawn_resources(art: &Document) -> DrawnResources {
     /// The art of the symbols and patterns of `drawn` in `found` and not in `used`, and whether it is the
     /// root of a symbol. The first of a name is the one drawn.
     fn art_added(drawn: &Document, found: &HashSet<(bool, String)>, used: &HashSet<(bool, String)>) -> Vec<(Arc<Node>, bool)> {
@@ -721,6 +738,7 @@ pub(crate) fn drawn_definitions(art: &Document) -> (HashSet<(bool, String)>, Has
     drawn.unknown.remove(vectorcraft_brush::DOC_KEY);
     // Each brush tile counts once across all strokes.
     let (mut files, mut painting) = (HashSet::new(), HashSet::new());
+    let mut brush_art: Vec<Arc<Node>> = vec![];
     let mut used = HashSet::new();
     let mut look: Vec<_> = drawn.layers.iter().cloned().map(|n| (n, false)).collect();
     // Each round looks at the art that the round before it found.
@@ -742,12 +760,14 @@ pub(crate) fn drawn_definitions(art: &Document) -> (HashSet<(bool, String)>, Has
                     {
                         let path = || (!in_blend && matches!(n.kind, NodeKind::Path { .. })).then(|| n.stroke_path()).flatten();
                         let tiles = brush.drawn_art(n, &stroke, path);
-                        held.extend(
+                        let first = brush_art.len();
+                        brush_art.extend(
                             tiles
                                 .into_iter()
                                 .filter(|(tile, _)| painting.insert((Arc::as_ptr(&brush), *tile)))
                                 .filter_map(|(_, n)| shown_node(&Arc::new(n.clone()), HiddenArtwork::Omitted)),
                         );
+                        held.extend_from_slice(&brush_art[first..]);
                     }
                 }
             });
@@ -765,7 +785,7 @@ pub(crate) fn drawn_definitions(art: &Document) -> (HashSet<(bool, String)>, Has
         look.extend(art_added(&drawn, &found, &used));
         used = found;
     }
-    (overridden.names(used), files)
+    DrawnResources { names: overridden.names(used), files, brushes: brush_art }
 }
 
 /// `doc` without the symbols and patterns whose names nothing else in it holds: not its written artwork,
@@ -1144,13 +1164,14 @@ fn is_plain_container(n: &Node) -> bool {
 /// `areas` that `held` lets the file hold ([`vectorcraft_render::effects::rendered::rendered_warnings`]), each
 /// reason once. `None` checks the whole document, and an empty list no art ([`Encoded::areas`]). The art of a
 /// symbol counts as each instance draws it ([`with_art_of_instances`]), and all of it for an instance that is
-/// only partly over an area. Template layers, also those in symbols and pattern tiles, give no reason, and neither
-/// do 3D effects that the file does not show ([`without_unseen_faces`]), symbols and patterns that the art does not
-/// draw ([`with_drawn_definitions`]), the fills that Don't Fill Open Paths leaves out and the art of placed files.
+/// only partly over an area. The art of a brush counts for each stroke that draws with it, as that of a symbol.
+/// Template layers, also those in symbols and pattern tiles, give no reason, and neither do 3D effects that the file
+/// does not show ([`without_unseen_faces`]), symbols, patterns and brushes that the art does not draw with
+/// ([`resources_in_file`]), the fills that Don't Fill Open Paths leaves out and the art of placed files.
 pub(super) fn shaded_faces_warnings(doc: &Document, areas: Option<&[craft_geom::Rect]>, held: HeldArt) -> Vec<String> {
     let regions = areas.unwrap_or_default();
     // Finding the art over the regions measures every object, so a document without such an effect skips it.
-    if (areas.is_some() && regions.is_empty()) || !doc.any_node(renders) {
+    if (areas.is_some() && regions.is_empty()) || !holds_rendered_effects(doc) {
         return vec![];
     }
     let mut shown = shown_art(&doc.without_template_layers(), regions, held.hidden);
@@ -1186,12 +1207,9 @@ fn empty_non_printing_layers(doc: &mut Document) {
     }
 }
 
-/// `doc` with only the symbols and patterns that its layers draw ([`drawn_definitions`]) in a file that holds
-/// `held`. What objects at 0% opacity and placed files use does not count.
-fn with_drawn_definitions(mut doc: Document, held: HeldArt) -> Document {
-    if doc.symbols.is_empty() && doc.patterns.is_empty() {
-        return doc;
-    }
+/// What the layers of `doc` draw ([`drawn_resources`]) in a file that holds `held`. What objects at 0% opacity and
+/// placed files use does not count.
+fn resources_in_file(doc: &Document, held: HeldArt) -> DrawnResources {
     let mut art = doc.clone();
     art.edit_nodes_where(|n| matches!(n.kind, NodeKind::PlacedDocument(_)), |n| n.kind = NodeKind::Group { children: vec![], clip: false });
     if !held.masks {
@@ -1204,10 +1222,48 @@ fn with_drawn_definitions(mut doc: Document, held: HeldArt) -> Document {
     // draws nothing.
     art.symbols.iter_mut().filter(|s| s.art.opacity <= 0.0).for_each(|s| s.art = Arc::new(Node::group(NodeId(0), vec![])));
     art.edit_nodes_where(|n| n.extras().mask.as_ref().is_some_and(|m| m.art.opacity <= 0.0), |n| n.extras_mut().mask = None);
-    let (mut used, _) = drawn_definitions(&art);
+    drawn_resources(&art)
+}
+
+/// `doc` with only the symbols and patterns that its layers draw in a file that holds `held` ([`resources_in_file`]).
+fn with_drawn_definitions(mut doc: Document, held: HeldArt) -> Document {
+    if doc.symbols.is_empty() && doc.patterns.is_empty() {
+        return doc;
+    }
+    let mut used = resources_in_file(&doc, held).names;
     // The first of a name is the one drawn.
     doc.symbols.retain(|s| used.remove(&(false, s.name.clone())));
     doc.patterns.retain(|p| used.remove(&(true, p.name.clone())));
+    doc
+}
+
+/// Does an object of `doc` have a 3D effect in Rendered mode ([`renders`]), or one in the art of its stored brushes?
+pub(super) fn holds_rendered_effects(doc: &Document) -> bool {
+    let in_brushes = || {
+        let mut found = false;
+        for brush in vectorcraft_brush::library(doc) {
+            brush.art().into_iter().for_each(|art| vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| found = found || renders(n)));
+        }
+        found
+    };
+    doc.any_node(renders) || doc.unknown.contains_key(vectorcraft_brush::DOC_KEY) && in_brushes()
+}
+
+/// `doc` with the art of each of `brushes` as a symbol, and with an instance of each symbol in one group in front.
+fn with_brushes_as_symbols(mut doc: Document, brushes: Vec<Arc<Node>>) -> Document {
+    let existing: HashSet<String> = doc.symbols.iter().map(|s| s.name.clone()).collect();
+    let mut instances = vec![];
+    for (i, art) in brushes.into_iter().enumerate() {
+        let mut name = format!("\0brush {i}");
+        while existing.contains(&name) {
+            name.insert(0, '\0');
+        }
+        let instance = NodeKind::SymbolInstance { symbol: name.clone(), xf: craft_geom::Affine::IDENTITY };
+        instances.push(Arc::new(Node::new(doc.alloc_id(), instance)));
+        doc.symbols.push(Symbol { name, art, dynamic: false });
+    }
+    let id = doc.alloc_id();
+    doc.layers.push(Arc::new(Node::group(id, instances)));
     doc
 }
 
@@ -1215,8 +1271,16 @@ fn with_drawn_definitions(mut doc: Document, held: HeldArt) -> Document {
 fn shaded_faces_warnings_in(shown: &Document, held: HeldArt) -> Vec<String> {
     use vectorcraft_render::effects::three_d_document;
 
-    let drawn = with_art_of_instances(&shown.with_open_fills_hidden(), renders);
-    let shown = with_drawn_definitions(without_unseen_faces(&drawn, held), held);
+    let faces_in = |art: &Document| without_unseen_faces(&with_art_of_instances(&art.with_open_fills_hidden(), renders), held);
+    let mut drawn = faces_in(shown);
+    // The art of a brush counts as that of a symbol with an instance outside every group does.
+    if drawn.unknown.contains_key(vectorcraft_brush::DOC_KEY) {
+        let brushes = resources_in_file(&drawn, held).brushes;
+        if !brushes.is_empty() {
+            drawn = faces_in(&with_brushes_as_symbols(shown.clone(), brushes));
+        }
+    }
+    let shown = with_drawn_definitions(drawn, held);
     // Each tree of art with whether it is the layers.
     let mut trees: Vec<(Vec<Arc<Node>>, bool)> = shown.symbols.iter().map(|s| (vec![s.art.clone()], false)).collect();
     trees.extend(shown.patterns.iter().filter(|_| held.tiles).map(|p| (p.art.clone(), false)));
@@ -1283,7 +1347,7 @@ pub(crate) fn note_shaded_faces(doc: &Document, areas: Option<&[craft_geom::Rect
 /// [`note_shaded_faces`] for a file that holds `held` of all the art of `doc`, also of its template layers, as an
 /// editing copy for other apps does ([`HeldArt::editing_copy`]).
 pub(super) fn note_all_shaded_faces(doc: &Document, held: HeldArt, warnings: &mut Vec<String>) {
-    if doc.any_node(renders) {
+    if holds_rendered_effects(doc) {
         add_each(warnings, shaded_faces_warnings_in(&shown_art(doc, &[], held.hidden), held));
     }
 }
